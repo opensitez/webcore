@@ -45,6 +45,156 @@ struct DemoEntry {
 
 const DEMOS: &[DemoEntry] = &[
     DemoEntry {
+        file: "inline_margin_backgrounds.html",
+        title: "Inline Margin Backgrounds",
+        category: "CSS",
+    },
+    DemoEntry {
+        file: "box_alignment_grammar.html",
+        title: "Box Alignment Grammar",
+        category: "CSS",
+    },
+    DemoEntry {
+        file: "grid_template_areas.html",
+        title: "Grid Template Areas",
+        category: "CSS",
+    },
+    DemoEntry {
+        file: "positioned_percentage_basis.html",
+        title: "Positioned Percentage Basis",
+        category: "CSS",
+    },
+    DemoEntry {
+        file: "html_text_paint.html",
+        title: "HTML Fill And Stroke",
+        category: "CSS",
+    },
+    DemoEntry {
+        file: "text_paint_selection.html",
+        title: "Text Paint Selection",
+        category: "CSS",
+    },
+    DemoEntry {
+        file: "grid_track_grammar.html",
+        title: "Grid Track Grammar",
+        category: "CSS",
+    },
+    DemoEntry {
+        file: "filter_grammar.html",
+        title: "Filter Grammar",
+        category: "CSS",
+    },
+    DemoEntry {
+        file: "text_stroke.html",
+        title: "Text Stroke",
+        category: "CSS",
+    },
+    DemoEntry {
+        file: "deferred_scroll_cards.html",
+        title: "Deferred Scroll Cards",
+        category: "CSS",
+    },
+    DemoEntry {
+        file: "hover_block_decoration.html",
+        title: "Hover Block Decoration",
+        category: "CSS",
+    },
+    DemoEntry {
+        file: "css_number_grammar.html",
+        title: "CSS Number Grammar",
+        category: "CSS",
+    },
+    DemoEntry {
+        file: "media_length_queries.html",
+        title: "Media Length Queries",
+        category: "CSS",
+    },
+    DemoEntry {
+        file: "grid_intrinsic_row_floors.html",
+        title: "Grid Intrinsic Row Floors",
+        category: "CSS",
+    },
+    DemoEntry {
+        file: "generated_image_failures.html",
+        title: "CSS Image Failure States",
+        category: "CSS",
+    },
+    DemoEntry {
+        file: "content_image_replacement.html",
+        title: "Content Image Replacement",
+        category: "CSS",
+    },
+    DemoEntry {
+        file: "calculated_integer_precision.html",
+        title: "Calculated Integer Precision",
+        category: "CSS",
+    },
+    DemoEntry {
+        file: "calculated_opacity_context.html",
+        title: "Calculated Opacity Contexts",
+        category: "CSS",
+    },
+    DemoEntry {
+        file: "computed_viewport_dependencies.html",
+        title: "Computed Viewport Dependencies",
+        category: "CSS",
+    },
+    DemoEntry {
+        file: "logical_viewport_context.html",
+        title: "Logical Viewport Contexts",
+        category: "CSS",
+    },
+    DemoEntry {
+        file: "logical_viewport_late_consumers.html",
+        title: "Logical Viewport Border Images and Masks",
+        category: "CSS",
+    },
+    DemoEntry {
+        file: "block_in_inline_split.html",
+        title: "Block-In-Inline Splitting",
+        category: "CSS",
+    },
+    DemoEntry {
+        file: "formatting_context_isolation.html",
+        title: "Item Formatting Context Isolation",
+        category: "CSS",
+    },
+    DemoEntry {
+        file: "table_caption_bounds.html",
+        title: "Table Caption Bounds",
+        category: "CSS",
+    },
+    DemoEntry {
+        file: "table_fixed_box_offsets.html",
+        title: "Fixed Table Box Offsets",
+        category: "CSS",
+    },
+    DemoEntry {
+        file: "table_baseline_alignment.html",
+        title: "Table First Baseline Alignment",
+        category: "CSS",
+    },
+    DemoEntry {
+        file: "table_spacing.html",
+        title: "Table Spacing",
+        category: "CSS",
+    },
+    DemoEntry {
+        file: "decoration_caption_grammar.html",
+        title: "Decoration And Caption Grammar",
+        category: "CSS",
+    },
+    DemoEntry {
+        file: "table_multiple_caption_axes.html",
+        title: "Multiple Caption Axes",
+        category: "CSS",
+    },
+    DemoEntry {
+        file: "shape_margin_math.html",
+        title: "Float Shape Margin Math",
+        category: "CSS",
+    },
+    DemoEntry {
         file: "demo.html",
         title: "Demo Browser",
         category: "Hub",
@@ -67,6 +217,446 @@ const DEMOS: &[DemoEntry] = &[
     DemoEntry {
         file: "container.html",
         title: "Container Queries",
+        category: "CSS",
+    },
+    DemoEntry {
+        file: "containment_grammar.html",
+        title: "Containment Sizing Grammar",
+        category: "CSS",
+    },
+    DemoEntry {
+        file: "containment_axes.html",
+        title: "Containment Sizing Axes",
+        category: "CSS",
+    },
+    DemoEntry {
+        file: "flex_writing_axes.html",
+        title: "Flex Writing Axes",
+        category: "CSS",
+    },
+    DemoEntry {
+        file: "positioned_flex_axes.html",
+        title: "Positioned Flex Axes",
+        category: "CSS",
+    },
+    DemoEntry {
+        file: "overflow_clip_edges.html",
+        title: "Overflow Clip Edges",
+        category: "CSS",
+    },
+    DemoEntry {
+        file: "offscreen_paint.html",
+        title: "Offscreen Paint Bounds",
+        category: "CSS",
+    },
+    DemoEntry {
+        file: "containment_positioning.html",
+        title: "Containment Positioning and Paint",
+        category: "CSS",
+    },
+    DemoEntry {
+        file: "transformed_snap.html",
+        title: "Transformed Scroll Snap Areas",
+        category: "CSS",
+    },
+    DemoEntry {
+        file: "sticky_client_geometry.html",
+        title: "Sticky Client Geometry",
+        category: "CSS",
+    },
+    DemoEntry {
+        file: "client_box_fragments.html",
+        title: "Client Box Fragments",
+        category: "CSS",
+    },
+    DemoEntry {
+        file: "table_grid_heights.html",
+        title: "Table Grid Heights",
+        category: "CSS",
+    },
+    DemoEntry {
+        file: "filtered_nth_layout.html",
+        title: "Filtered Sibling Layout",
+        category: "CSS",
+    },
+    DemoEntry {
+        file: "natural_line_metrics.html",
+        title: "Natural Line Metrics",
+        category: "CSS",
+    },
+    DemoEntry {
+        file: "list_shorthand.html",
+        title: "List Shorthand Grammar",
+        category: "CSS",
+    },
+    DemoEntry {
+        file: "list_image_markers.html",
+        title: "Inside Image Markers",
+        category: "CSS",
+    },
+    DemoEntry {
+        file: "background_keywords.html",
+        title: "Background Keyword Tokens",
+        category: "CSS",
+    },
+    DemoEntry {
+        file: "counter_limits.html",
+        title: "Counter Representation Limits",
+        category: "CSS",
+    },
+    DemoEntry {
+        file: "counter_padding.html",
+        title: "Counter Padding",
+        category: "CSS",
+    },
+    DemoEntry {
+        file: "counter_inheritance.html",
+        title: "Counter Inheritance",
+        category: "CSS",
+    },
+    DemoEntry {
+        file: "counter_predefined.html",
+        title: "Predefined Counter Inheritance",
+        category: "CSS",
+    },
+    DemoEntry {
+        file: "counter_overrides.html",
+        title: "Direct Counter Overrides",
+        category: "CSS",
+    },
+    DemoEntry {
+        file: "time_units.html",
+        title: "CSS Timing Tokens",
+        category: "CSS",
+    },
+    DemoEntry {
+        file: "easing_boundaries.html",
+        title: "Discontinuous Easing Boundaries",
+        category: "CSS",
+    },
+    DemoEntry {
+        file: "aspect_ratio_values.html",
+        title: "Aspect Ratio Computed Values",
+        category: "CSS",
+    },
+    DemoEntry {
+        file: "viewport_backgrounds.html",
+        title: "Viewport Backgrounds and Masks",
+        category: "CSS",
+    },
+    DemoEntry {
+        file: "scroll_transform_extents.html",
+        title: "Transformed Scroll Extents",
+        category: "CSS",
+    },
+    DemoEntry {
+        file: "grid_positioned_scroll_extents.html",
+        title: "Final Grid Scroll Extents",
+        category: "CSS",
+    },
+    DemoEntry {
+        file: "svg_filter_graph.html",
+        title: "SVG Filter Graph Inputs",
+        category: "CSS",
+    },
+    DemoEntry {
+        file: "svg_filter_color_spaces.html",
+        title: "SVG Filter Color Spaces",
+        category: "CSS",
+    },
+    DemoEntry {
+        file: "font_weight_audit.html",
+        title: "Font Weight and Synthesis Audit",
+        category: "CSS",
+    },
+    DemoEntry {
+        file: "svg_stroke_distances.html",
+        title: "SVG Stroke Distances",
+        category: "CSS",
+    },
+    DemoEntry {
+        file: "svg_path_length.html",
+        title: "SVG Path Length Calibration",
+        category: "CSS",
+    },
+    DemoEntry {
+        file: "svg_path_metrics.html",
+        title: "SVG Adaptive Path Metrics",
+        category: "CSS",
+    },
+    DemoEntry {
+        file: "svg_text_path_calibration.html",
+        title: "SVG Text Path Calibration",
+        category: "CSS",
+    },
+    DemoEntry {
+        file: "svg_font_presentation.html",
+        title: "SVG Font Presentation",
+        category: "CSS",
+    },
+    DemoEntry {
+        file: "svg_foreign_object_alpha.html",
+        title: "SVG Foreign Object Alpha",
+        category: "CSS",
+    },
+    DemoEntry {
+        file: "font_family_tokens.html",
+        title: "Font Family Tokens",
+        category: "CSS",
+    },
+    DemoEntry {
+        file: "font_script_generics.html",
+        title: "Script Generic Families",
+        category: "CSS",
+    },
+    DemoEntry {
+        file: "svg_font_sizes.html",
+        title: "SVG Font Sizes",
+        category: "CSS",
+    },
+    DemoEntry {
+        file: "svg_length_context.html",
+        title: "SVG Length Contexts",
+        category: "CSS",
+    },
+    DemoEntry {
+        file: "full_bleed_inline_geometry.html",
+        title: "Full Bleed Inline Geometry",
+        category: "CSS",
+    },
+    DemoEntry {
+        file: "scrollbar_keywords.html",
+        title: "Scrollbar Keyword Grammar",
+        category: "CSS",
+    },
+    DemoEntry {
+        file: "hidden_scroll_offsets.html",
+        title: "Hidden Scroll Offsets",
+        category: "CSS",
+    },
+    DemoEntry {
+        file: "overflow_columns.html",
+        title: "Overflow Columns",
+        category: "CSS",
+    },
+    DemoEntry {
+        file: "font_relative_geometry.html",
+        title: "Font Relative Geometry",
+        category: "CSS",
+    },
+    DemoEntry {
+        file: "control_length_context.html",
+        title: "Control Length Context",
+        category: "CSS",
+    },
+    DemoEntry {
+        file: "font_face_features.html",
+        title: "Font Face Feature Defaults",
+        category: "CSS",
+    },
+    DemoEntry {
+        file: "ua_control_colors.html",
+        title: "UA Control Colors",
+        category: "CSS",
+    },
+    DemoEntry {
+        file: "text_overflow_clusters.html",
+        title: "Text Overflow Clusters",
+        category: "CSS",
+    },
+    DemoEntry {
+        file: "page_break_cssom.html",
+        title: "Page Break CSSOM",
+        category: "CSS",
+    },
+    DemoEntry {
+        file: "table_width_constraints.html",
+        title: "Table Width Constraints",
+        category: "CSS",
+    },
+    DemoEntry {
+        file: "streaming_table_structure.html",
+        title: "Streaming Table Structure",
+        category: "CSS",
+    },
+    DemoEntry {
+        file: "font_shorthand.html",
+        title: "Font Shorthand Validation",
+        category: "CSS",
+    },
+    DemoEntry {
+        file: "font_shorthand_reset.html",
+        title: "Font Shorthand Reset",
+        category: "CSS",
+    },
+    DemoEntry {
+        file: "viewport_transform_extents.html",
+        title: "Viewport Transform Extents",
+        category: "CSS",
+    },
+    DemoEntry {
+        file: "scroll_snap_far_extent.html",
+        title: "Far Positioned Scroll Extent",
+        category: "CSS",
+    },
+    DemoEntry {
+        file: "canvas_background_propagation.html",
+        title: "Canvas Background Propagation",
+        category: "CSS",
+    },
+    DemoEntry {
+        file: "canvas_background_containment.html",
+        title: "Contained Body Background",
+        category: "CSS",
+    },
+    DemoEntry {
+        file: "viewport_sticky_scrollports.html",
+        title: "Viewport And Local Sticky Scrollports",
+        category: "CSS",
+    },
+    DemoEntry {
+        file: "quirks_body_filling.html",
+        title: "Quirks Body Filling",
+        category: "CSS",
+    },
+    DemoEntry {
+        file: "root_canvas_geometry.html",
+        title: "Root Box And Canvas Geometry",
+        category: "CSS",
+    },
+    DemoEntry {
+        file: "absolute_static_flow.html",
+        title: "Absolute Static Flow Positions",
+        category: "CSS",
+    },
+    DemoEntry {
+        file: "repeated_gradient_grid.html",
+        title: "Small Repeated Gradient Tiles",
+        category: "CSS",
+    },
+    DemoEntry {
+        file: "dense_gradient_tiling.html",
+        title: "Dense Gradient Repeat Modes",
+        category: "CSS",
+    },
+    DemoEntry {
+        file: "dense_raster_tiling.html",
+        title: "Dense Raster Repeat Modes",
+        category: "CSS",
+    },
+    DemoEntry {
+        file: "will_change_filter_containing_blocks.html",
+        title: "Filter Hint Containing Blocks",
+        category: "CSS",
+    },
+    DemoEntry {
+        file: "svg_resource_slots.html",
+        title: "SVG Resource Slots",
+        category: "CSS",
+    },
+    DemoEntry {
+        file: "image_rendering.html",
+        title: "Image Rendering",
+        category: "CSS",
+    },
+    DemoEntry {
+        file: "image_filter_sampling.html",
+        title: "Filter Image Sampling",
+        category: "CSS",
+    },
+    DemoEntry {
+        file: "positioned_scroll_extents.html",
+        title: "Final Positioned Scroll Extents",
+        category: "CSS",
+    },
+    DemoEntry {
+        file: "cssom_scroll_metrics.html",
+        title: "Standards Scroll Metrics",
+        category: "CSS",
+    },
+    DemoEntry {
+        file: "cssom_scroll_metrics_quirks.html",
+        title: "Quirks Scroll Metrics",
+        category: "CSS",
+    },
+    DemoEntry {
+        file: "anonymous_symbols.html",
+        title: "Anonymous Counter Symbols",
+        category: "CSS",
+    },
+    DemoEntry {
+        file: "border_image_math.html",
+        title: "Border Image Math",
+        category: "CSS",
+    },
+    DemoEntry {
+        file: "transform_applicability.html",
+        title: "Transform Applicability",
+        category: "CSS",
+    },
+    DemoEntry {
+        file: "will_change_stacking.html",
+        title: "Will-change Stacking Contexts",
+        category: "CSS",
+    },
+    DemoEntry {
+        file: "grid_item_contexts.html",
+        title: "Grid Item Formatting Contexts",
+        category: "CSS",
+    },
+    DemoEntry {
+        file: "accent_color.html",
+        title: "Native Control Accents",
+        category: "Forms",
+    },
+    DemoEntry {
+        file: "gradient_masks.html",
+        title: "Gradient Masks",
+        category: "CSS",
+    },
+    DemoEntry {
+        file: "image_set_readback.html",
+        title: "Image Set Readback",
+        category: "CSS",
+    },
+    DemoEntry {
+        file: "language_ranges.html",
+        title: "Language Ranges",
+        category: "CSS",
+    },
+    DemoEntry {
+        file: "zero_font_size.html",
+        title: "Zero Font Size",
+        category: "CSS",
+    },
+    DemoEntry {
+        file: "logical_shorthand_readback.html",
+        title: "Logical Shorthand Readback",
+        category: "CSS",
+    },
+    DemoEntry {
+        file: "logical_size_inheritance.html",
+        title: "Logical Size Inheritance",
+        category: "CSS",
+    },
+    DemoEntry {
+        file: "mask_shorthand_geometry.html",
+        title: "Mask Shorthand Geometry",
+        category: "CSS",
+    },
+    DemoEntry {
+        file: "quotes_languages.html",
+        title: "Language Quotes",
+        category: "CSS",
+    },
+    DemoEntry {
+        file: "quotes_match_parent.html",
+        title: "Parent Quote Systems",
+        category: "CSS",
+    },
+    DemoEntry {
+        file: "sideways_axes.html",
+        title: "Sideways Writing Axes",
         category: "CSS",
     },
     DemoEntry {
@@ -103,6 +693,31 @@ const DEMOS: &[DemoEntry] = &[
         file: "contenteditable.html",
         title: "Contenteditable",
         category: "Editing",
+    },
+    DemoEntry {
+        file: "empty_editable_lines.html",
+        title: "Empty Editable Lines",
+        category: "Editing",
+    },
+    DemoEntry {
+        file: "inline_stacking_text.html",
+        title: "Inline Stacking Text",
+        category: "CSS",
+    },
+    DemoEntry {
+        file: "canvas_text_background.html",
+        title: "Canvas And Local Text Backgrounds",
+        category: "CSS",
+    },
+    DemoEntry {
+        file: "background_attachment.html",
+        title: "Background Attachment",
+        category: "CSS",
+    },
+    DemoEntry {
+        file: "background_text_clip.html",
+        title: "Text Background Painting Areas",
+        category: "CSS",
     },
     DemoEntry {
         file: "edit.html",
@@ -168,6 +783,546 @@ const DEMOS: &[DemoEntry] = &[
         file: "print.html",
         title: "Print",
         category: "Output",
+    },
+    DemoEntry {
+        file: "form_controls.html",
+        title: "HTML Control Audit",
+        category: "Controls",
+    },
+    DemoEntry {
+        file: "native_progress.html",
+        title: "Native Progress Lifecycle",
+        category: "Controls",
+    },
+    DemoEntry {
+        file: "default_controls.html",
+        title: "Default Form Controls",
+        category: "Controls",
+    },
+    DemoEntry {
+        file: "range_direction.html",
+        title: "Range Direction",
+        category: "Controls",
+    },
+    DemoEntry {
+        file: "slider_orientation.html",
+        title: "Slider Orientation",
+        category: "Controls",
+    },
+    DemoEntry {
+        file: "control_outline_repaint.html",
+        title: "Control Outline Repaint",
+        category: "Controls",
+    },
+    DemoEntry {
+        file: "outline_styles.html",
+        title: "Outline Styles",
+        category: "CSS",
+    },
+    DemoEntry {
+        file: "hover_fragment_cache.html",
+        title: "Hover Fragment Cache",
+        category: "CSS",
+    },
+    DemoEntry {
+        file: "textarea_wrap.html",
+        title: "Textarea Wrapping",
+        category: "Controls",
+    },
+    DemoEntry {
+        file: "implicit_submission.html",
+        title: "Implicit Submission",
+        category: "Controls",
+    },
+    DemoEntry {
+        file: "keyboard_activation.html",
+        title: "Keyboard Activation",
+        category: "Controls",
+    },
+    DemoEntry {
+        file: "grid_definite_growth.html",
+        title: "Definite Grid Growth",
+        category: "Layout",
+    },
+    DemoEntry {
+        file: "grid_fractional_rows.html",
+        title: "Fractional Grid Rows",
+        category: "Layout",
+    },
+    DemoEntry {
+        file: "grid_minmax_spans.html",
+        title: "Grid Minmax Spans",
+        category: "Layout",
+    },
+    DemoEntry {
+        title: "Grid Fit-Content Limits",
+        category: "Layout",
+        file: "grid_fit_content_limits.html",
+    },
+    DemoEntry {
+        file: "grid_intrinsic_functions.html",
+        title: "Grid Intrinsic Functions",
+        category: "Layout",
+    },
+    DemoEntry {
+        file: "grid_flexible_spans.html",
+        title: "Flexible Grid Spans",
+        category: "Layout",
+    },
+    DemoEntry {
+        file: "grid_flexible_span_groups.html",
+        title: "Flexible Grid Span Groups",
+        category: "Layout",
+    },
+    DemoEntry {
+        file: "grid_single_flexible_minimum.html",
+        title: "Single Flexible Track Minimum",
+        category: "Layout",
+    },
+    DemoEntry {
+        file: "grid_spanning_outer_minimum.html",
+        title: "Spanning Grid Outer Minimum",
+        category: "Layout",
+    },
+    DemoEntry {
+        file: "grid_intrinsic_cards_and_named_subgrid.html",
+        title: "Grid Cards and Named Subgrid",
+        category: "Layout",
+    },
+    DemoEntry {
+        file: "grid_finite_growth_limits.html",
+        title: "Finite Grid Growth Limits",
+        category: "Layout",
+    },
+    DemoEntry {
+        file: "grid_nonaffected_growth.html",
+        title: "Non-Affected Grid Track Growth",
+        category: "Layout",
+    },
+    DemoEntry {
+        file: "grid_spanning_growth.html",
+        title: "Grid Spanning Growth",
+        category: "Layout",
+    },
+    DemoEntry {
+        file: "grid_cyclic_rows.html",
+        title: "Cyclic Grid Rows",
+        category: "Layout",
+    },
+    DemoEntry {
+        file: "grid_height_limits.html",
+        title: "Grid Height Limits",
+        category: "Layout",
+    },
+    DemoEntry {
+        file: "flex_grid_boundaries.html",
+        title: "Flex / Grid Boundaries",
+        category: "Layout",
+    },
+    DemoEntry {
+        file: "multicol_balance.html",
+        title: "Multicolumn Balancing",
+        category: "Layout",
+    },
+    DemoEntry {
+        file: "break_spaces.html",
+        title: "Whitespace Wrapping",
+        category: "Layout",
+    },
+    DemoEntry {
+        file: "tab_sizes.html",
+        title: "Tab Sizes",
+        category: "Layout",
+    },
+    DemoEntry {
+        file: "cssom_snapshot.html",
+        title: "CSSOM Snapshots",
+        category: "CSS",
+    },
+    DemoEntry {
+        file: "url_function_tokens.html",
+        title: "URL Function Tokens",
+        category: "CSS",
+    },
+    DemoEntry {
+        file: "logical_box_inheritance.html",
+        title: "Logical Box Inheritance",
+        category: "CSS",
+    },
+    DemoEntry {
+        file: "logical_physical_order.html",
+        title: "Logical / Physical Order",
+        category: "CSS",
+    },
+    DemoEntry {
+        file: "logical_border_order.html",
+        title: "Logical Border Order",
+        category: "CSS",
+    },
+    DemoEntry {
+        file: "font_descriptor_math.html",
+        title: "Font Descriptor Math",
+        category: "CSS",
+    },
+    DemoEntry {
+        file: "font_keyframe_grammar.html",
+        title: "Font / Keyframe Grammar",
+        category: "CSS",
+    },
+    DemoEntry {
+        file: "background_blend_isolation.html",
+        title: "Background Blending",
+        category: "CSS",
+    },
+    DemoEntry {
+        file: "environment_tokens.html",
+        title: "Environment Tokens",
+        category: "CSS",
+    },
+    DemoEntry {
+        file: "declaration_grammar.html",
+        title: "Declaration Grammar",
+        category: "CSS",
+    },
+    DemoEntry {
+        file: "border_grammar.html",
+        title: "Border Grammar",
+        category: "CSS",
+    },
+    DemoEntry {
+        file: "css_wide_keywords.html",
+        title: "CSS-wide Keywords",
+        category: "CSS",
+    },
+    DemoEntry {
+        file: "color_grammar.html",
+        title: "Color Grammar",
+        category: "CSS",
+    },
+    DemoEntry {
+        file: "stylesheet_recovery.html",
+        title: "Stylesheet Recovery",
+        category: "CSS",
+    },
+    DemoEntry {
+        file: "dimension_units.html",
+        title: "Dimension Units",
+        category: "CSS",
+    },
+    DemoEntry {
+        file: "math_units.html",
+        title: "Math Units",
+        category: "CSS",
+    },
+    DemoEntry {
+        file: "math_exponential_edges.html",
+        title: "Math Exponential Edges",
+        category: "CSS",
+    },
+    DemoEntry {
+        file: "media_resolution.html",
+        title: "Media Resolution",
+        category: "CSS",
+    },
+    DemoEntry {
+        file: "marker_content.html",
+        title: "Marker Content",
+        category: "CSS",
+    },
+    DemoEntry {
+        file: "math_comments.html",
+        title: "Math Comments",
+        category: "CSS",
+    },
+    DemoEntry {
+        file: "custom_property_boundaries.html",
+        title: "Custom Property Boundaries",
+        category: "CSS",
+    },
+    DemoEntry {
+        file: "typed_registration_states.html",
+        title: "Registered Property States",
+        category: "CSS",
+    },
+    DemoEntry {
+        file: "radius_grammar.html",
+        title: "Radius Grammar",
+        category: "CSS",
+    },
+    DemoEntry {
+        file: "border_patterns.html",
+        title: "Border Patterns",
+        category: "CSS",
+    },
+    DemoEntry {
+        file: "outline_shorthand.html",
+        title: "Outline Components And Lengths",
+        category: "CSS",
+    },
+    DemoEntry {
+        file: "collapsed_table_origins.html",
+        title: "Collapsed Table Border Origins",
+        category: "CSS",
+    },
+    DemoEntry {
+        file: "table_spans.html",
+        title: "Table Span Layout",
+        category: "CSS",
+    },
+    DemoEntry {
+        file: "mutability_states.html",
+        title: "Mutability States",
+        category: "CSS",
+    },
+    DemoEntry {
+        file: "attribute_tokens.html",
+        title: "Attribute Tokens",
+        category: "CSS",
+    },
+    DemoEntry {
+        file: "class_tokens.html",
+        title: "Class Token Boundaries",
+        category: "CSS",
+    },
+    DemoEntry {
+        file: "tab_stops.html",
+        title: "Tab Stop Layout",
+        category: "CSS",
+    },
+    DemoEntry {
+        file: "whitespace_boundaries.html",
+        title: "Whitespace Boundaries",
+        category: "CSS",
+    },
+    DemoEntry {
+        file: "table_caption_intrinsics.html",
+        title: "Table Caption Intrinsics",
+        category: "CSS",
+    },
+    DemoEntry {
+        file: "native_disclosure.html",
+        title: "Native Disclosure",
+        category: "HTML",
+    },
+    DemoEntry {
+        file: "relative_selector_anchors.html",
+        title: "Relative Selector Anchors",
+        category: "CSS",
+    },
+    DemoEntry {
+        file: "nested_has_grammar.html",
+        title: "Relational Selector Grammar",
+        category: "CSS",
+    },
+    DemoEntry {
+        file: "condition_keyword_tokens.html",
+        title: "Conditional Keyword Tokens",
+        category: "CSS",
+    },
+    DemoEntry {
+        file: "line_box_metrics.html",
+        title: "Line Box Metrics",
+        category: "CSS",
+    },
+    DemoEntry {
+        file: "empty_inline_metrics.html",
+        title: "Empty Inline Metrics",
+        category: "CSS",
+    },
+    DemoEntry {
+        file: "signed_inline_margins.html",
+        title: "Signed Inline Margins",
+        category: "CSS",
+    },
+    DemoEntry {
+        file: "inline_flex_baselines.html",
+        title: "Inline Flex Baselines",
+        category: "CSS",
+    },
+    DemoEntry {
+        file: "atomic_inline_baselines.html",
+        title: "Atomic Inline Baselines",
+        category: "CSS",
+    },
+    DemoEntry {
+        file: "underline_positions.html",
+        title: "Underline Positions",
+        category: "CSS",
+    },
+    DemoEntry {
+        file: "underline_inheritance.html",
+        title: "Underline Inheritance",
+        category: "CSS",
+    },
+    DemoEntry {
+        file: "system_colors.html",
+        title: "Contextual System Colors",
+        category: "CSS",
+    },
+    DemoEntry {
+        file: "color_mix_alpha.html",
+        title: "Color Mix Alpha",
+        category: "CSS",
+    },
+    DemoEntry {
+        file: "content_visibility_counters.html",
+        title: "Content Visibility Counters",
+        category: "CSS",
+    },
+    DemoEntry {
+        file: "container_style_values.html",
+        title: "Container Style Values",
+        category: "CSS",
+    },
+    DemoEntry {
+        file: "svg_pattern_inheritance.html",
+        title: "SVG Pattern Inheritance",
+        category: "CSS",
+    },
+    DemoEntry {
+        file: "svg_fallback_viewport.html",
+        title: "SVG Fallback Viewports",
+        category: "CSS",
+    },
+    DemoEntry {
+        file: "multilingual_link_spacing.html",
+        title: "Multilingual Link Spacing",
+        category: "CSS",
+    },
+    DemoEntry {
+        file: "bad_declarations.html",
+        title: "Declaration Recovery",
+        category: "CSS",
+    },
+    DemoEntry {
+        file: "pseudo_resolved_style.html",
+        title: "Pseudo-element Styles",
+        category: "CSS",
+    },
+    DemoEntry {
+        file: "transition_reversal.html",
+        title: "Transition Reversal",
+        category: "CSS",
+    },
+    DemoEntry {
+        file: "variable_cascade.html",
+        title: "Variable Cascade",
+        category: "CSS",
+    },
+    DemoEntry {
+        file: "variable_tokens.html",
+        title: "Variable Tokens",
+        category: "CSS",
+    },
+    DemoEntry {
+        file: "radial_outside_centers.html",
+        title: "Radial Outside Centers",
+        category: "CSS",
+    },
+    DemoEntry {
+        file: "radial_subpixel_radii.html",
+        title: "Subpixel Radial Radii",
+        category: "CSS",
+    },
+    DemoEntry {
+        file: "radial_zero_radii.html",
+        title: "Degenerate Radial Gradients",
+        category: "CSS",
+    },
+    DemoEntry {
+        file: "repeating_gradients.html",
+        title: "Repeating Gradients",
+        category: "CSS",
+    },
+    DemoEntry {
+        file: "text_background_compositing.html",
+        title: "Text Background Compositing",
+        category: "CSS",
+    },
+    DemoEntry {
+        file: "fragment_decorations.html",
+        title: "Fragment Decorations",
+        category: "CSS",
+    },
+    DemoEntry {
+        file: "gradient_outside_stops.html",
+        title: "Outside Gradient Stops",
+        category: "CSS",
+    },
+    DemoEntry {
+        file: "gradient_function_tokens.html",
+        title: "Gradient Function Tokens",
+        category: "CSS",
+    },
+    DemoEntry {
+        file: "gradient_interpolation_spaces.html",
+        title: "Gradient Interpolation Spaces",
+        category: "CSS",
+    },
+    DemoEntry {
+        file: "gradient_gamut_output.html",
+        title: "Gradient Gamut Output",
+        category: "CSS",
+    },
+    DemoEntry {
+        file: "color_scheme_tokens.html",
+        title: "Color Scheme Tokens",
+        category: "CSS",
+    },
+    DemoEntry {
+        file: "box_length_grammar.html",
+        title: "Box Length Grammar",
+        category: "CSS",
+    },
+    DemoEntry {
+        file: "clip-path-geometry-box.html",
+        title: "Clip-path Geometry Boxes",
+        category: "CSS",
+    },
+    DemoEntry {
+        file: "animation_composition.html",
+        title: "Animation Composition",
+        category: "CSS",
+    },
+    DemoEntry {
+        file: "mixed_unit_animation.html",
+        title: "Mixed-unit Animation",
+        category: "CSS",
+    },
+    DemoEntry {
+        file: "streamed_components.html",
+        title: "Streamed CSS Components",
+        category: "CSS",
+    },
+    DemoEntry {
+        file: "streamed_group_rules.html",
+        title: "Streamed Group Rules",
+        category: "CSS",
+    },
+    DemoEntry {
+        file: "conditional_metadata.html",
+        title: "Conditional CSS Metadata",
+        category: "CSS",
+    },
+    DemoEntry {
+        file: "image_set_function_tokens.html",
+        title: "Image-set Function Tokens",
+        category: "CSS",
+    },
+    DemoEntry {
+        file: "border_image_reset.html",
+        title: "Border Image Reset",
+        category: "CSS",
+    },
+    DemoEntry {
+        file: "comma_components.html",
+        title: "Comma Components",
+        category: "CSS",
+    },
+    DemoEntry {
+        file: "conditional_keyframes.html",
+        title: "Conditional Keyframes",
+        category: "CSS",
     },
 ];
 
@@ -442,26 +1597,26 @@ impl DemoApp {
             r#"<div id="demo-menu" class="menu" style="display:{}"><div class="menu-head">Jump directly to any local demo</div><div class="demo-grid">"#,
             if self.menu_open { "block" } else { "none" }
         ));
-            for (index, demo) in DEMOS
-                .iter()
-                .enumerate()
-                .filter(|(_, demo)| demo.file != "demo.html")
-            {
-                let current = entry_for_url(&self.html_dir, &self.current_url)
-                    .is_some_and(|entry| entry.file == demo.file);
-                let class = if current {
-                    "demo-row active"
-                } else {
-                    "demo-row"
-                };
-                menu.push_str(&format!(
+        for (index, demo) in DEMOS
+            .iter()
+            .enumerate()
+            .filter(|(_, demo)| demo.file != "demo.html")
+        {
+            let current = entry_for_url(&self.html_dir, &self.current_url)
+                .is_some_and(|entry| entry.file == demo.file);
+            let class = if current {
+                "demo-row active"
+            } else {
+                "demo-row"
+            };
+            menu.push_str(&format!(
                     r#"<div data-demo-index="{index}" class="{class}"><b>{}</b><span>{}</span><em>{}</em></div>"#,
                     escape_html(demo.title),
                     escape_html(demo.category),
                     escape_html(demo.file)
                 ));
-            }
-            menu.push_str("</div></div>");
+        }
+        menu.push_str("</div></div>");
         let raw_title = self
             .view
             .title()
@@ -543,8 +1698,6 @@ display:flex;align-items:center;gap:6px;padding:0 7px;font-size:12px;cursor:poin
             if self.menu_open { "true" } else { "false" }
         )
     }
-
-
 
     fn draw(&mut self) {
         let chrome_height = self.chrome_height();
@@ -644,12 +1797,23 @@ impl ApplicationHandler<()> for DemoApp {
         _window_id: winit::window::WindowId,
         event: WindowEvent,
     ) {
-        if matches!(event, WindowEvent::ModifiersChanged(_)) {
+        if matches!(
+            event,
+            WindowEvent::ModifiersChanged(_) | WindowEvent::Focused(_)
+        ) {
             self.view.handle_window_event(&event);
         }
         let mut redraw = false;
         match event {
             WindowEvent::CloseRequested => event_loop.exit(),
+            WindowEvent::Focused(false) => {
+                self.modifiers = ModifiersState::empty();
+                let changed = self
+                    .chrome_renderer
+                    .handle_window_event(&WindowEvent::Focused(false), self.chrome_doc.as_mut());
+                self.chrome_dirty |= changed;
+                redraw |= changed;
+            }
             WindowEvent::ModifiersChanged(modifiers) => {
                 self.modifiers = modifiers.state();
             }
@@ -709,27 +1873,27 @@ impl ApplicationHandler<()> for DemoApp {
                         None
                     };
                     if let Some(action) = action {
-                    match action {
-                        ChromeHit::Menu => {
-                            self.set_menu_open(!self.menu_open);
-                        }
-                        ChromeHit::Demo(index) => {
-                            if let Some(demo) = DEMOS.get(index) {
-                                self.menu_open = false;
-                                self.navigate(file_url(&self.html_dir.join(demo.file)), true);
+                        match action {
+                            ChromeHit::Menu => {
+                                self.set_menu_open(!self.menu_open);
                             }
+                            ChromeHit::Demo(index) => {
+                                if let Some(demo) = DEMOS.get(index) {
+                                    self.menu_open = false;
+                                    self.navigate(file_url(&self.html_dir.join(demo.file)), true);
+                                }
+                            }
+                            ChromeHit::Home => self.go_home(),
+                            ChromeHit::Back => self.go_back(),
+                            ChromeHit::Forward => self.go_forward(),
+                            ChromeHit::Reload => self.reload(),
+                            ChromeHit::Print => {
+                                self.menu_open = false;
+                                self.print_preview = !self.print_preview;
+                                self.rebuild_chrome();
+                            }
+                            ChromeHit::None => {}
                         }
-                        ChromeHit::Home => self.go_home(),
-                        ChromeHit::Back => self.go_back(),
-                        ChromeHit::Forward => self.go_forward(),
-                        ChromeHit::Reload => self.reload(),
-                        ChromeHit::Print => {
-                            self.menu_open = false;
-                            self.print_preview = !self.print_preview;
-                            self.rebuild_chrome();
-                        }
-                        ChromeHit::None => {}
-                    }
                     }
                     redraw = true;
                 } else if y >= chrome_h {
@@ -1085,6 +2249,32 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn demo_catalog_covers_html_fixtures_without_duplicates() {
+        let html_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/html");
+        let mut catalog = std::collections::BTreeSet::new();
+        for demo in DEMOS {
+            assert!(catalog.insert(demo.file), "Duplicate demo: {}", demo.file);
+            assert!(
+                html_dir.join(demo.file).is_file(),
+                "Missing demo: {}",
+                demo.file
+            );
+        }
+        let fixtures: std::collections::BTreeSet<_> = std::fs::read_dir(html_dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .filter(|path| {
+                path.extension()
+                    .is_some_and(|extension| extension == "html")
+            })
+            .map(|path| path.file_name().unwrap().to_string_lossy().into_owned())
+            .collect();
+        let catalog: std::collections::BTreeSet<_> =
+            catalog.into_iter().map(str::to_owned).collect();
+        assert_eq!(catalog, fixtures);
+    }
 
     #[test]
     fn demo_dropdown_height_fits_all_entries() {

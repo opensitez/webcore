@@ -4,7 +4,7 @@ use std::sync::Arc;
 use winit::application::ApplicationHandler;
 use winit::event::{ElementState, MouseButton, WindowEvent};
 use winit::event_loop::{ControlFlow, EventLoop};
-use winit::keyboard::{Key, NamedKey};
+use winit::keyboard::{Key, ModifiersState, NamedKey};
 use winit::window::Window;
 
 use webcore::platform::Platform;
@@ -22,6 +22,7 @@ struct App {
     scale: f32,
     mouse_x: f32,
     mouse_y: f32,
+    modifiers: ModifiersState,
 }
 
 impl ApplicationHandler for App {
@@ -40,6 +41,8 @@ impl ApplicationHandler for App {
         self.width = platform.logical_width();
         self.height = platform.logical_height();
         self.doc = Some(self.renderer.load_html(HTML, self.width));
+        // This example explicitly opts into document-wide editing.
+        self.doc.as_mut().unwrap().editor.read_only = false;
         self.window = Some(window);
         self.platform = Some(platform);
     }
@@ -56,6 +59,7 @@ impl ApplicationHandler for App {
         };
         match event {
             WindowEvent::CloseRequested => event_loop.exit(),
+            WindowEvent::ModifiersChanged(modifiers) => self.modifiers = modifiers.state(),
             WindowEvent::Focused(focused) => {
                 if let Some(doc) = self.doc.as_mut() {
                     doc.editor.has_focus = focused;
@@ -67,7 +71,7 @@ impl ApplicationHandler for App {
                 self.scale = platform.scale_factor();
                 self.width = platform.logical_width();
                 self.height = platform.logical_height();
-                let mut engine = self.renderer.layout_engine();
+                let engine = self.renderer.layout_engine();
                 if let Some(doc) = self.doc.as_mut() {
                     engine.layout(doc, self.width);
                 }
@@ -126,16 +130,16 @@ impl ApplicationHandler for App {
                     Key::Named(NamedKey::Space) => Some(' '),
                     _ => None,
                 };
-                let mut engine = self.renderer.layout_engine();
+                let engine = self.renderer.layout_engine();
                 if let Some(doc) = self.doc.as_mut() {
                     if doc.process_key_event(
                         HtmlEventType::KeyDown,
                         key_code,
                         ch,
-                        false,
-                        false,
-                        false,
-                        false,
+                        self.modifiers.control_key(),
+                        self.modifiers.shift_key(),
+                        self.modifiers.alt_key(),
+                        self.modifiers.super_key(),
                     ) {
                         // Enter/Backspace/Delete can modify DOM structure → need full cascade.
                         // Plain character keys only change text → skip cascade for speed.
@@ -188,6 +192,13 @@ fn winit_key_to_code(key: &Key) -> u32 {
         Key::Named(NamedKey::Delete) => 46,
         Key::Named(NamedKey::ArrowLeft) => 37,
         Key::Named(NamedKey::ArrowRight) => 39,
+        Key::Named(NamedKey::ArrowUp) => 38,
+        Key::Named(NamedKey::ArrowDown) => 40,
+        Key::Named(NamedKey::Home) => 36,
+        Key::Named(NamedKey::End) => 35,
+        Key::Named(NamedKey::Tab) => 9,
+        Key::Named(NamedKey::Escape) => 27,
+        Key::Named(NamedKey::Space) => 32,
         Key::Character(s) => s.chars().next().map(|c| c as u32).unwrap_or(0),
         _ => 0,
     }
@@ -206,6 +217,7 @@ fn main() {
         scale: 1.0,
         mouse_x: 0.0,
         mouse_y: 0.0,
+        modifiers: ModifiersState::empty(),
     };
     event_loop.run_app(&mut app).unwrap();
 }

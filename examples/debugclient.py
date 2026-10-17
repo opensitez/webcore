@@ -406,67 +406,179 @@ def _cdp_ws_url(chrome_port):
 
 def _cdp_send_ws(ws_url, method, params=None):
     """Send a CDP command via WebSocket and return the result."""
-    import struct, random, hashlib, base64
-    # Parse ws://host:port/path
-    url = ws_url.replace('ws://', '')
-    hp, path = url.split('/', 1) if '/' in url else (url, '')
-    host, port_str = hp.split(':')
-    port = int(port_str)
-    path = '/' + path
+    return _cdp_send_ws_batch(ws_url, [(method, params or {})])[0]
 
-    s = socket.socket()
-    s.settimeout(5)
-    s.connect((host, port))
 
-    # WebSocket handshake
-    key = base64.b64encode(random.randbytes(16)).decode()
-    req = (f"GET {path} HTTP/1.1\r\n"
-           f"Host: {host}:{port}\r\n"
-           f"Upgrade: websocket\r\nConnection: Upgrade\r\n"
-           f"Sec-WebSocket-Key: {key}\r\n"
-           f"Sec-WebSocket-Version: 13\r\n\r\n")
-    s.sendall(req.encode())
-    resp = b''
-    while b'\r\n\r\n' not in resp:
-        resp += s.recv(4096)
+def _cdp_send_ws_batch(ws_url, commands):
+    """Keep session-scoped CDP state alive through the final command."""
+    import base64
+    import hashlib
+    import struct
+    from urllib.parse import urlsplit
 
-    # Send CDP command
-    msg = json.dumps({"id": 1, "method": method, "params": params or {}})
-    payload = msg.encode()
-    frame = bytearray([0x81])
-    mask_key = random.randbytes(4)
-    length = len(payload)
-    if length < 126:
-        frame.append(0x80 | length)
-    elif length < 65536:
-        frame.append(0x80 | 126)
-        frame.extend(struct.pack(">H", length))
-    else:
-        frame.append(0x80 | 127)
-        frame.extend(struct.pack(">Q", length))
-    frame.extend(mask_key)
-    frame.extend(bytearray(b ^ mask_key[i % 4] for i, b in enumerate(payload)))
-    s.sendall(bytes(frame))
+    url = urlsplit(ws_url)
+    if url.scheme != 'ws' or not url.hostname:
+        raise ValueError('Expected a local ws:// CDP endpoint')
+    max_message_bytes = 64 * 1024 * 1024
+    buffer = bytearray()
+    with socket.create_connection((url.hostname, url.port or 80), timeout=5) as connection:
+        def read(count):
+            while len(buffer) < count:
+                chunk = connection.recv(65536)
+                if not chunk:
+                    raise ConnectionError('CDP connection closed before response')
+                buffer.extend(chunk)
+            result = bytes(buffer[:count])
+            del buffer[:count]
+            return result
 
-    # Read response frame
-    data = b''
-    while len(data) < 2:
-        data += s.recv(65536)
-    plen = data[1] & 0x7F
-    offset = 2
-    if plen == 126:
-        while len(data) < 4: data += s.recv(65536)
-        plen = struct.unpack(">H", data[2:4])[0]
-        offset = 4
-    elif plen == 127:
-        while len(data) < 10: data += s.recv(65536)
-        plen = struct.unpack(">Q", data[2:10])[0]
-        offset = 10
-    while len(data) < offset + plen:
-        data += s.recv(65536)
-    result = json.loads(data[offset:offset+plen].decode())
-    s.close()
-    return result
+        def send_frame(opcode, payload):
+            length = len(payload)
+            frame = bytearray([0x80 | opcode])
+            if length < 126:
+                frame.append(0x80 | length)
+            elif length < 65536:
+                frame.extend(bytes([0x80 | 126]) + struct.pack('>H', length))
+            else:
+                frame.extend(bytes([0x80 | 127]) + struct.pack('>Q', length))
+            mask = os.urandom(4)
+            frame.extend(mask)
+            frame.extend(value ^ mask[index % 4] for index, value in enumerate(payload))
+            connection.sendall(frame)
+
+        key = base64.b64encode(os.urandom(16)).decode()
+        path = url.path or '/'
+        if url.query:
+            path += '?' + url.query
+        connection.sendall((f'GET {path} HTTP/1.1\r\nHost: {url.netloc}\r\n'
+            f'Upgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: {key}\r\n'
+            'Sec-WebSocket-Version: 13\r\n\r\n').encode())
+        while b'\r\n\r\n' not in buffer:
+            chunk = connection.recv(4096)
+            if not chunk:
+                raise ConnectionError('CDP WebSocket handshake closed')
+            buffer.extend(chunk)
+            if len(buffer) > 65536:
+                raise ValueError('Oversized CDP WebSocket handshake')
+        header, remaining = bytes(buffer).split(b'\r\n\r\n', 1)
+        buffer[:] = remaining
+        lines = header.decode('ascii').split('\r\n')
+        expected = base64.b64encode(hashlib.sha1(
+            (key + '258EAFA5-E914-47DA-95CA-C5AB0DC85B11').encode()).digest()).decode()
+        headers = {name.lower(): value.strip() for name, value in
+                   (line.split(':', 1) for line in lines[1:] if ':' in line)}
+        if len(lines[0].split()) < 2 or lines[0].split()[1] != '101' or headers.get('sec-websocket-accept') != expected:
+            raise ConnectionError('Invalid CDP WebSocket handshake')
+
+        def receive_message():
+            message = bytearray()
+            started = False
+            while True:
+                first, second = read(2)
+                final, opcode = bool(first & 0x80), first & 0x0f
+                if first & 0x70 or second & 0x80:
+                    raise ValueError('Invalid CDP WebSocket frame')
+                length = second & 0x7f
+                if length == 126:
+                    length = struct.unpack('>H', read(2))[0]
+                elif length == 127:
+                    length = struct.unpack('>Q', read(8))[0]
+                if length > max_message_bytes - len(message):
+                    raise ValueError('Oversized CDP WebSocket message')
+                payload = read(length)
+                if opcode in (8, 9, 10):
+                    if not final or length > 125:
+                        raise ValueError('Invalid CDP WebSocket control frame')
+                    if opcode == 8:
+                        raise ConnectionError('CDP WebSocket closed')
+                    if opcode == 9:
+                        send_frame(10, payload)
+                    continue
+                if (not started and opcode != 1) or (started and opcode != 0):
+                    raise ValueError('Expected CDP text/continuation frame')
+                started = True
+                message.extend(payload)
+                if final:
+                    return json.loads(message.decode())
+
+        results = []
+        for sequence, (method, params) in enumerate(commands, 1):
+            if callable(params):
+                params = params(results)
+            send_frame(1, json.dumps({'id': sequence, 'method': method, 'params': params}).encode())
+            while True:
+                response = receive_message()
+                if response.get('id') == sequence:
+                    if 'error' in response:
+                        raise RuntimeError(response['error'])
+                    results.append(response)
+                    break
+        return results
+
+
+def chrome_fonts(port, selector):
+    """Read actual rendered font usage, retaining DOM/CSS session node IDs."""
+    with DebugClient(port) as client:
+        page = client.raw({'cmd': 'compare-snapshot', 'selector': selector})
+    chrome_port = page.get('chrome_port')
+    if not chrome_port:
+        raise ValueError('GUI comparison has no Chrome connection')
+    ws = _cdp_ws_url(chrome_port)
+    if not ws:
+        raise ValueError('No Chrome page found')
+
+    def selected_node(results):
+        node = results[-1]['result']['nodeId']
+        if not node:
+            raise ValueError(f'No Chrome element matches {selector!r}')
+        return {'nodeId': node}
+
+    results = _cdp_send_ws_batch(ws, [
+        ('DOM.enable', {}),
+        ('CSS.enable', {}),
+        ('DOM.getDocument', {}),
+        ('DOM.querySelector', lambda prior: {
+            'nodeId': prior[-1]['result']['root']['nodeId'], 'selector': selector,
+        }),
+        ('CSS.getPlatformFontsForNode', selected_node),
+    ])
+    return {'selector': selector, 'fonts': results[-1]['result']['fonts']}
+
+
+def chrome_hover(port, selector):
+    """Move Chrome's real pointer to a visible element through CDP."""
+    with DebugClient(port) as client:
+        page = client.raw({'cmd': 'compare-snapshot', 'selector': selector})
+    chrome_port = page.get('chrome_port')
+    if not chrome_port:
+        raise ValueError('GUI comparison has no Chrome connection')
+    ws = _cdp_ws_url(chrome_port)
+    if not ws:
+        raise ValueError('No Chrome page found')
+    expression = '''(() => {
+        const node = document.querySelector(%s);
+        if (!node) return {error: 'No matching element'};
+        const rect = node.getBoundingClientRect();
+        const left = Math.max(0, rect.left), right = Math.min(innerWidth, rect.right);
+        const top = Math.max(0, rect.top), bottom = Math.min(innerHeight, rect.bottom);
+        if (left >= right || top >= bottom) return {error: 'Element is not visible'};
+        return {x: (left + right) / 2, y: (top + bottom) / 2};
+    })()''' % json.dumps(selector)
+
+    def pointer_position(prior):
+        evaluation = prior[-1]['result']
+        if 'exceptionDetails' in evaluation:
+            raise ValueError(evaluation['exceptionDetails'])
+        point = evaluation['result'].get('value', {})
+        if 'error' in point:
+            raise ValueError(point['error'])
+        return {'type': 'mouseMoved', 'x': point['x'], 'y': point['y']}
+
+    results = _cdp_send_ws_batch(ws, [
+        ('Runtime.evaluate', {'expression': expression, 'returnByValue': True}),
+        ('Input.dispatchMouseEvent', pointer_position),
+    ])
+    return {'selector': selector, 'position': results[0]['result']['result']['value']}
 
 def _cdp_eval(chrome_port, expression):
     """Evaluate JavaScript in Chrome via CDP."""
@@ -692,9 +804,25 @@ if __name__ == '__main__':
     if args and args[0] == 'compare':
         from page_compare import main
         main(args[1:])
+    elif args and args[0] == 'fonts':
+        import argparse
+        parser = argparse.ArgumentParser(description='Inspect actual Chrome font usage')
+        parser.add_argument('port', type=int)
+        parser.add_argument('--selector', required=True)
+        opts = parser.parse_args(args[1:])
+        print(json.dumps(chrome_fonts(opts.port, opts.selector), ensure_ascii=False, indent=2))
+    elif args and args[0] == 'chrome-hover':
+        import argparse
+        parser = argparse.ArgumentParser(description='Hover a visible Chrome element through CDP')
+        parser.add_argument('port', type=int)
+        parser.add_argument('--selector', required=True)
+        opts = parser.parse_args(args[1:])
+        print(json.dumps(chrome_hover(opts.port, opts.selector), ensure_ascii=False, indent=2))
     elif args and args[0] == 'send':
         port = int(args[1]) if len(args) > 1 else 9222
         cmd = args[2] if len(args) > 2 else '{}'
+        if cmd == '-':
+            cmd = json.dumps(json.load(sys.stdin))
         s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         s.settimeout(30)
         s.connect(('127.0.0.1', port))

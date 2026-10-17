@@ -50,6 +50,7 @@ impl DemoLive {
 
         let already_installed = view
             .document()
+            .as_deref()
             .and_then(|doc| doc.get_attribute(doc.root.node_id, "data-demo-live-installed"))
             .is_some_and(|installed| installed == file);
 
@@ -64,6 +65,7 @@ impl DemoLive {
         if file == "dom.html" {
             let interval_ms = view
                 .document()
+                .as_deref()
                 .and_then(|doc| doc.query_selector("#speed-slider").map(|id| doc.value(id)))
                 .and_then(|value| value.parse::<u64>().ok())
                 .unwrap_or_else(|| self.dom_state.lock().unwrap().interval_ms)
@@ -71,7 +73,7 @@ impl DemoLive {
             if self.last_dom_tick.elapsed() >= Duration::from_millis(interval_ms) {
                 self.last_dom_tick = Instant::now();
                 let mut seed = self.seed;
-                if let Some(doc) = view.document_mut() {
+                if let Some(doc) = view.document_mut().as_deref_mut() {
                     dom_tick(doc, &self.dom_state, &mut seed);
                     changed = true;
                 }
@@ -79,7 +81,7 @@ impl DemoLive {
             }
         }
         if file == "markdown.html" {
-            if let Some(doc) = view.document_mut() {
+            if let Some(doc) = view.document_mut().as_deref_mut() {
                 if update_markdown_preview(doc, &mut self.last_markdown_source) {
                     changed = true;
                 }
@@ -95,6 +97,7 @@ impl DemoLive {
         }
         let interval_ms = view
             .document()
+            .as_deref()
             .and_then(|doc| doc.query_selector("#speed-slider").map(|id| doc.value(id)))
             .and_then(|value| value.parse::<u64>().ok())
             .unwrap_or_else(|| self.dom_state.lock().unwrap().interval_ms)
@@ -104,7 +107,8 @@ impl DemoLive {
     }
 
     fn install(&mut self, file: &str, view: &mut BrowserView) -> bool {
-        let Some(doc) = view.document_mut() else {
+        let mut document = view.document_mut();
+        let Some(doc) = document.as_deref_mut() else {
             return false;
         };
         if !demo_document_ready(doc, file) {
@@ -3663,8 +3667,14 @@ mod tests {
         let mut seed = 1;
         install_graph(&mut doc, state, &mut seed);
 
-        assert_eq!(doc.get_attribute(node_id(&doc, "#card2 vybe-graph").unwrap(), "data-type"), Some("area".into()));
-        assert_eq!(doc.get_attribute(node_id(&doc, "#card4 vybe-graph").unwrap(), "data-type"), Some("line".into()));
+        assert_eq!(
+            doc.get_attribute(node_id(&doc, "#card2 vybe-graph").unwrap(), "data-type"),
+            Some("area".into())
+        );
+        assert_eq!(
+            doc.get_attribute(node_id(&doc, "#card4 vybe-graph").unwrap(), "data-type"),
+            Some("line".into())
+        );
 
         let has_color = |selector: &str, rgb: [u8; 3]| {
             let canvas = node_id(&doc, selector).unwrap();
@@ -3701,8 +3711,14 @@ mod tests {
         assert!(doc.class_list_contains(sidebar, "sb-item-active"));
         assert!(!doc.class_list_contains(previous, "sb-item-active"));
         assert!(painted_text(&doc, "#status-text").contains("sb-products"));
-        assert_ne!(doc.get_attribute(chart, "data-values").unwrap(), values_before);
-        assert_ne!(doc.get_node(canvas).unwrap().image_data.as_ref().unwrap(), &pixels_before);
+        assert_ne!(
+            doc.get_attribute(chart, "data-values").unwrap(),
+            values_before
+        );
+        assert_ne!(
+            doc.get_node(canvas).unwrap().image_data.as_ref().unwrap(),
+            &pixels_before
+        );
 
         let pricing = node_id(&doc, "#sb-pricing").unwrap();
         doc.dispatch_dom_event(&mut DomEvent::new("click", pricing));

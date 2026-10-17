@@ -8,7 +8,20 @@ import time
 from pathlib import Path
 
 
+CHROME_HIDDEN_BY = r"""((e, style, path) => {
+  let hiddenBy = style.visibility && style.visibility !== 'visible' ? `visibility:${style.visibility}` : '';
+  for(let n=e;n && !hiddenBy;n=n.parentElement) {
+    const a=getComputedStyle(n);
+    if(a.display==='none') hiddenBy=`display:none on ${path(n)}`;
+    else if(a.display !== 'contents' && a.opacity !== '' && Number(a.opacity)===0)
+      hiddenBy=`opacity:0 on ${path(n)}`;
+  }
+  return hiddenBy;
+})"""
+
+
 CHROME_SNAPSHOT = r"""(selector => {
+  const hiddenByFor = """ + CHROME_HIDDEN_BY + r""";
   const roots = selector ? [...document.querySelectorAll(selector)] : [document.documentElement];
   const chosen = new Set(roots.flatMap(e => [e, ...e.querySelectorAll('*')]));
   const idCounts = new Map();
@@ -52,23 +65,19 @@ CHROME_SNAPSHOT = r"""(selector => {
     props.overflow = [s.overflowX,s.overflowY];
     props.resolved_padding = ['Top','Right','Bottom','Left'].map(p => parseFloat(s['padding'+p]));
     props.resolved_margin = ['Top','Right','Bottom','Left'].map(p => parseFloat(s['margin'+p]));
-    const text = [...e.childNodes].filter(n=>n.nodeType===3).map(n=>n.textContent).join(' ').replace(/\s+/gu,' ').trim();
+    const text = [...e.childNodes].filter(n=>n.nodeType===3).map(n=>n.textContent).join('').replace(/\s+/gu,' ').trim();
     const attrs = Object.fromEntries(['href','src','alt','aria-label','role','name','type'].filter(k=>e.hasAttribute(k)).map(k=>[k,e.getAttribute(k)]));
-    let hiddenBy = s.visibility !== 'visible' ? `visibility:${s.visibility}` : '';
-    for(let n=e;n && !hiddenBy;n=n.parentElement) {
-      const a=getComputedStyle(n);
-      if(a.display==='none') hiddenBy=`display:none on ${path(n)}`;
-      else if(Number(a.opacity)===0) hiddenBy=`opacity:0 on ${path(n)}`;
-    }
+    const hiddenBy = hiddenByFor(e, s, path);
     return {path:path(e), anchor:anchor(e), text:[...text].slice(0,160).join(''), hidden_by:hiddenBy, attrs, id:e.id, tag:e.localName, class:e.getAttribute('class') || '',
       computed:props, rect:[r.x+scrollX,r.y+scrollY,r.width,r.height],
+      client_rect:[r.x,r.y,r.width,r.height],
       has_box:e.getClientRects().length > 0,
-      transformed: (()=>{for(let n=e;n;n=n.parentElement)if(getComputedStyle(n).transform!=='none')return true;return false})(),
+      transformed: (()=>{for(let n=e;n;n=n.parentElement){const t=getComputedStyle(n).transform;if(t && t!=='none')return true;}return false})(),
       colors:{color:color(s.color),background:color(s.backgroundColor)},
       image:e instanceof HTMLImageElement ? {src:e.currentSrc,width:e.naturalWidth,height:e.naturalHeight,decoded:e.complete && e.naturalWidth>0}:null};
   });
   return {url:location.href,ready:document.readyState,fonts:document.fonts.status,
-    viewport:{width:innerWidth,height:innerHeight,scroll_y:scrollY,dpr:devicePixelRatio},
+    viewport:{width:innerWidth,height:innerHeight,scroll_x:scrollX,scroll_y:scrollY,dpr:devicePixelRatio},
     elements,limitations:['Light DOM only; generated content, shadow roots, text runs, clipping and pixels are not compared.']};
 })"""
 
@@ -197,20 +206,43 @@ def compare_snapshots(web, chrome, tolerance=1.0):
                      'text_align','font_family','flex_direction','flex_wrap','overflow']:
             check(prop,w[prop],s[prop])
         if 'flex' in normalized(w['display']):
-            check('align_items',w['align_items'],'stretch' if s['align_items']=='normal' else s['align_items'])
-            check('justify_content',w['justify_content'],'flex-start' if s['justify_content']=='normal' else s['justify_content'])
+            check('align_items','stretch' if normalized(w['align_items'])=='normal' else w['align_items'],
+                  'stretch' if s['align_items']=='normal' else s['align_items'])
+            check('justify_content','flex-start' if normalized(w['justify_content'])=='normal' else w['justify_content'],
+                  'flex-start' if s['justify_content']=='normal' else s['justify_content'])
         check('visibility.visible',w['visibility']=='true',s['visibility']=='visible',0)
-        check('opacity',w['opacity'],float(s['opacity']),0.01)
-        check('font_size',w['font_size'],float(s['font_size'].removesuffix('px')),0.15)
+        def check_numeric(prop, a, raw, epsilon, suffix=''):
+            try:
+                b = float(str(raw).removesuffix(suffix))
+            except (ValueError, TypeError):
+                b = None
+            if b is None or not math.isfinite(b):
+                changes.append({'property':prop,'webcore':a,'chrome':raw,
+                                'interpretation':'Chrome computed numeric value is unavailable.'})
+                counts[prop] += 1
+            else:
+                check(prop,a,b,epsilon)
+        check_numeric('opacity',w['opacity'],s['opacity'],0.01)
+        check_numeric('font_size',w['font_size'],s['font_size'],0.15,'px')
         weight = re.search(r'\d+',w['font_weight'])
-        if weight: check('font_weight',int(weight.group()),int(s['font_weight']),0)
+        if weight: check_numeric('font_weight',int(weight.group()),s['font_weight'],0)
         for prop in ['resolved_padding','resolved_margin']:
             check(prop,w[prop],s[prop])
-        # Chrome client rects include transforms; Webcore's layout rectangles do not.
-        if c['has_box'] and not c['transformed'] and w['display'] not in ('None','Contents'):
-            offsets[path] = [w['box']['border'][i]-c['rect'][i] for i in (0,1)]
+        # Prefer CSSOM viewport geometry; retain compatibility with older snapshots.
+        client_rect = entry.get('client_rect')
+        chrome_rect = c['rect']
+        if client_rect is not None:
+            chrome_rect = c.get('client_rect')
+            if chrome_rect is None:
+                viewport = chrome.get('viewport',{})
+                chrome_rect = [c['rect'][0]-viewport.get('scroll_x',0),
+                               c['rect'][1]-viewport.get('scroll_y',0), *c['rect'][2:]]
+        if client_rect is None and not c['transformed']:
+            client_rect = w['box']['border']
+        if c['has_box'] and client_rect is not None and w['display'] not in ('None','Contents'):
+            offsets[path] = [client_rect[i]-chrome_rect[i] for i in (0,1)]
             for i, prop in enumerate(['x','y','width','height']):
-                check('geometry.'+prop,w['box']['border'][i],c['rect'][i])
+                check('geometry.'+prop,client_rect[i],chrome_rect[i])
         if c['has_box']:
             for prop in ['color','background']:
                 check(prop,entry['colors'][prop],c['colors'][prop],1)
@@ -279,24 +311,28 @@ def compare_snapshots(web, chrome, tolerance=1.0):
         'limitations':chrome.get('limitations',[]),'triage':actionable,'differences':differences}
 
 
-def run(client, selector=None, tolerance=1.0, sync_viewport=False):
+def run(client, selector=None, tolerance=1.0, sync_viewport=False, include_snapshots=False):
     request = {'cmd':'compare-snapshot'}
     if selector: request['selector'] = selector
     web = client.raw(request)
     if not web.get('ok'): raise RuntimeError(web)
     web['viewport'] = client.raw({'cmd':'viewport'})
+    expression = CHROME_SNAPSHOT + '(' + json.dumps(selector) + ')'
     if sync_viewport:
-        from debugclient import _cdp_send_ws, _cdp_ws_url
+        from debugclient import _cdp_send_ws_batch, _cdp_ws_url
         if not web.get('chrome_port'): raise RuntimeError('Start browser with --chrome')
         viewport = web['viewport']
-        result = _cdp_send_ws(_cdp_ws_url(web['chrome_port']),'Emulation.setDeviceMetricsOverride',
-                             {'width':round(viewport['width']),'height':round(viewport['height']),
-                              'deviceScaleFactor':1,'mobile':False})
-        if 'error' in result: raise RuntimeError(result['error'])
-        result = client.raw({'cmd':'chrome-eval','expression':f"window.scrollTo({float(viewport.get('scroll_x',0))},{float(viewport.get('scroll_y',0))})"})
-        if not result.get('ok'): raise RuntimeError(result)
-    expression = CHROME_SNAPSHOT + '(' + json.dumps(selector) + ')'
-    response = client.raw({'cmd':'chrome-eval','expression':expression})
+        results = _cdp_send_ws_batch(_cdp_ws_url(web['chrome_port']), [
+            ('Emulation.setDeviceMetricsOverride', {
+                'width':round(viewport['width']), 'height':round(viewport['height']),
+                'deviceScaleFactor':viewport.get('device_scale', 1), 'mobile':False}),
+            ('Runtime.evaluate', {'expression':f"window.scrollTo({{left:{float(viewport.get('scroll_x',0))},top:{float(viewport.get('scroll_y',0))},behavior:'instant'}})"}),
+            ('Page.getLayoutMetrics', {}),
+            ('Runtime.evaluate', {'expression':expression, 'returnByValue':True, 'awaitPromise':True}),
+        ])
+        response = {'ok':True, 'cdp':results[-1]}
+    else:
+        response = client.raw({'cmd':'chrome-eval','expression':expression})
     if not response.get('ok'): raise RuntimeError(response)
     result = response['cdp'].get('result',{})
     if 'exceptionDetails' in result: raise RuntimeError(result['exceptionDetails'])
@@ -304,6 +340,8 @@ def run(client, selector=None, tolerance=1.0, sync_viewport=False):
     if not isinstance(chrome,dict): raise RuntimeError('Chrome did not return a snapshot')
     report = compare_snapshots(web,chrome,tolerance)
     report['selector'] = selector
+    if include_snapshots:
+        report['snapshots'] = {'webcore':web, 'chrome':chrome}
     if not web['elements'] or not chrome['elements']:
         report['warnings'].append('Selection is empty in at least one engine; this is not a passing comparison.')
     return report
@@ -316,18 +354,22 @@ def main(args):
     parser.add_argument('--selector',help='Include every matching element and its descendants; default whole document')
     parser.add_argument('--tolerance',type=float,default=1.0,help='Geometry tolerance in CSS pixels')
     parser.add_argument('--out',help='Write the complete JSON report')
+    parser.add_argument('--include-snapshots',action='store_true',help='Include both raw engine snapshots in --out, including unchanged elements')
     parser.add_argument('--limit',type=int,default=20,help='Maximum differences printed; report file is never truncated')
     parser.add_argument('--only',choices=['all','missing','visibility','styles','layout'],default='all',help='Filter console output only; JSON file remains complete')
     parser.add_argument('--sync-viewport',action='store_true',help='Explicitly align Chrome CSS viewport and scroll with Webcore before comparing')
     options = parser.parse_args(args)
+    if options.include_snapshots and not options.out:
+        parser.error('--include-snapshots requires --out')
     if options.tolerance < 0 or not math.isfinite(options.tolerance): parser.error('tolerance must be finite and nonnegative')
     start = time.monotonic()
     with DebugClient(options.port) as client:
-        report = run(client,options.selector,options.tolerance,options.sync_viewport)
+        report = run(client,options.selector,options.tolerance,options.sync_viewport,options.include_snapshots)
     report['elapsed_ms'] = round((time.monotonic()-start)*1000,1)
     if options.out:
         Path(options.out).write_text(json.dumps(report,indent=2,ensure_ascii=False)+'\n')
     output = dict(report)
+    output.pop('snapshots',None)
     categories = {'missing':{'unmatched-webcore','unmatched-chrome'},'visibility':{'visibility-mismatch'},
                   'styles':{'style-or-cascade'},'layout':{'layout-or-resource'}}
     def selected(d): return options.only=='all' or d['kind'] in categories[options.only]

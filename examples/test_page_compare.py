@@ -1,6 +1,57 @@
 import copy
+import json
+import shutil
+import subprocess
 import unittest
-from page_compare import compare_snapshots
+from unittest.mock import patch
+from page_compare import CHROME_HIDDEN_BY, CHROME_SNAPSHOT, compare_snapshots, run
+
+
+@unittest.skipUnless(shutil.which('node'), 'Node.js required to exercise snapshot JavaScript')
+class SnapshotVisibilityTests(unittest.TestCase):
+    def hidden_reason(self, styles):
+        script = r"""
+const fs = require('fs');
+const styles = JSON.parse(fs.readFileSync(0, 'utf8'));
+let parent = null;
+for (let i = styles.length - 1; i >= 0; i--)
+  parent = {style: {display: 'block', opacity: '1', visibility: 'visible', ...styles[i]},
+            name: `node${i}`, parentElement: parent};
+global.getComputedStyle = node => node.style;
+const hiddenBy = """ + CHROME_HIDDEN_BY + r""";
+console.log(JSON.stringify(hiddenBy(parent, parent.style, node => node.name)));
+"""
+        result = subprocess.run(['node', '-e', script], input=json.dumps(styles),
+                                text=True, capture_output=True, check=True)
+        return json.loads(result.stdout)
+
+    def test_contents_opacity_does_not_hide_itself_or_descendants(self):
+        self.assertIn(CHROME_HIDDEN_BY, CHROME_SNAPSHOT)
+        for styles in ([{'display':'contents', 'opacity':'0'}],
+                       [{}, {'display':'contents', 'opacity':'0'}],
+                       [{}, {'display':'contents', 'opacity':'0'},
+                        {'display':'contents', 'opacity':'0'}]):
+            with self.subTest(styles=styles):
+                self.assertEqual(self.hidden_reason(styles), '')
+                web, chrome = snapshots()
+                chrome['elements'][0]['hidden_by'] = self.hidden_reason(styles)
+                self.assertFalse(compare_snapshots(web, chrome)['differences'])
+
+    def test_contents_does_not_mask_real_hidden_ancestors(self):
+        cases = [([{}, {'display':'contents', 'opacity':'0'}, {'opacity':'0'}],
+                  'opacity:0 on node2'),
+                 ([{}, {'display':'none', 'opacity':'0'}], 'display:none on node1'),
+                 ([{'opacity':'0'}, {'display':'contents', 'opacity':'0'}],
+                  'opacity:0 on node0'),
+                 ([{'visibility':'hidden'}, {'display':'contents', 'opacity':'0'}],
+                  'visibility:hidden')]
+        for styles, expected in cases:
+            with self.subTest(styles=styles):
+                self.assertEqual(self.hidden_reason(styles), expected)
+                web, chrome = snapshots()
+                chrome['elements'][0]['hidden_by'] = expected
+                report = compare_snapshots(web, chrome)
+                self.assertEqual(report['differences'][0]['kind'], 'visibility-mismatch')
 
 
 def snapshots():
@@ -23,10 +74,106 @@ def snapshots():
 
 
 class ComparisonTests(unittest.TestCase):
+    def test_raw_snapshot_export_is_opt_in_and_keeps_unchanged_elements(self):
+        for include in (False, True):
+            web, chrome = snapshots()
+            web['ok'] = True
+            chrome['viewport'] = {'width':800, 'height':600}
+            class Client:
+                def raw(self, request):
+                    if request['cmd'] == 'compare-snapshot':
+                        return web
+                    if request['cmd'] == 'viewport':
+                        return {'ok':True, 'width':800, 'height':600}
+                    if request['cmd'] == 'chrome-eval':
+                        return {'ok':True, 'cdp':{'result':{'result':{'value':chrome}}}}
+                    raise AssertionError(request)
+            report = run(Client(), include_snapshots=include)
+            self.assertFalse(report['differences'])
+            if include:
+                self.assertIs(report['snapshots']['webcore'], web)
+                self.assertIs(report['snapshots']['chrome'], chrome)
+                self.assertEqual(len(report['snapshots']['webcore']['elements']), 1)
+                self.assertEqual(len(report['snapshots']['chrome']['elements']), 1)
+                self.assertIn('viewport', report['snapshots']['webcore'])
+                json.dumps(report)
+            else:
+                self.assertNotIn('snapshots', report)
+
+    def test_synced_capture_uses_one_cdp_session_and_reported_device_scale(self):
+        web, chrome = snapshots()
+        web.update(ok=True, chrome_port=9585)
+        viewport = {'ok':True, 'width':800, 'height':600, 'device_scale':2,
+                    'scroll_x':10, 'scroll_y':20}
+        class Client:
+            def raw(self, request):
+                if request['cmd'] == 'compare-snapshot':
+                    return web
+                if request['cmd'] == 'viewport':
+                    return viewport
+                raise AssertionError('Synced capture must not use a second Chrome session')
+        chrome['viewport'] = dict(width=800, height=600, dpr=2, scroll_x=10, scroll_y=20)
+        response = {'result':{'result':{'value':chrome}}}
+        with patch('debugclient._cdp_ws_url', return_value='ws://127.0.0.1:9585/test'), \
+             patch('debugclient._cdp_send_ws_batch', return_value=[{}, {}, {}, response]) as batch:
+            report = run(Client(), sync_viewport=True)
+        self.assertTrue(report['ok'])
+        commands = batch.call_args.args[1]
+        self.assertEqual([method for method, _ in commands],
+                         ['Emulation.setDeviceMetricsOverride', 'Runtime.evaluate', 'Page.getLayoutMetrics', 'Runtime.evaluate'])
+        self.assertEqual(commands[0][1]['deviceScaleFactor'], 2)
+        self.assertEqual(commands[0][1]['height'], 600)
+        self.assertIn("left:10.0,top:20.0,behavior:'instant'", commands[1][1]['expression'])
+        self.assertNotIn('requestAnimationFrame', commands[1][1]['expression'])
+        self.assertNotIn('setTimeout', commands[1][1]['expression'])
+        self.assertTrue(commands[3][1]['returnByValue'])
+
+    def test_document_scroll_keeps_client_and_legacy_coordinates_distinct(self):
+        for chrome_has_client in (False, True):
+            with self.subTest(chrome_has_client=chrome_has_client):
+                web,chrome = snapshots()
+                web['elements'][0]['client_rect'] = [10,20,100,50]
+                web['elements'][0]['computed']['box']['border'] = [60,170,100,50]
+                chrome['viewport'].update(scroll_x=50,scroll_y=150)
+                chrome['elements'][0]['rect'] = [60,170,100,50]
+                if chrome_has_client:
+                    chrome['elements'][0]['client_rect'] = [10,20,100,50]
+                self.assertFalse(compare_snapshots(web,chrome)['differences'])
+                del web['elements'][0]['client_rect']
+                self.assertFalse(compare_snapshots(web,chrome)['differences'])
+
+    def test_client_rects_compare_scroll_and_transform_geometry(self):
+        web,chrome = snapshots()
+        web['elements'][0]['computed']['box']['border'] = [10,125,100,50]
+        web['elements'][0]['client_rect'] = [10,20,100,50]
+        chrome['elements'][0]['transformed'] = True
+        self.assertFalse(compare_snapshots(web,chrome)['differences'])
+        chrome['elements'][0]['rect'][0] = 30
+        changes = compare_snapshots(web,chrome)['differences'][0]['changes']
+        self.assertEqual([change['property'] for change in changes], ['geometry.x'])
+
+    def test_unavailable_numeric_style_does_not_abort_comparison(self):
+        for raw in ('', 'auto', 'NaN', 'Infinity'):
+            with self.subTest(raw=raw):
+                web,chrome = snapshots()
+                for prop in ('opacity','font_size','font_weight'):
+                    chrome['elements'][0]['computed'][prop] = raw
+                report = compare_snapshots(web,chrome)
+                changes = report['differences'][0]['changes']
+                self.assertEqual({x['property'] for x in changes},
+                                 {'opacity','font_size','font_weight'})
+                self.assertTrue(all('unavailable' in x['interpretation'] for x in changes))
+
     def test_identical(self):
         report = compare_snapshots(*snapshots())
         self.assertEqual(report['summary']['matched'],1)
         self.assertEqual(report['differences'],[])
+
+    def test_flex_normal_alignment_uses_its_contextual_behavior(self):
+        web,chrome = snapshots()
+        web['elements'][0]['computed'].update(display='Flex',align_items='Normal',justify_content='Normal')
+        chrome['elements'][0]['computed'].update(display='flex',align_items='stretch',justify_content='flex-start')
+        self.assertEqual(compare_snapshots(web,chrome)['differences'],[])
 
     def test_geometry_and_style_are_reported(self):
         web,chrome = snapshots()
