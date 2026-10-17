@@ -5401,8 +5401,8 @@ pub fn layout_table(
 
     // ── Position caption ──────────────────────────────────────────────────────
     let mut previous_bottom_margin = None;
-    let mut side_caption_left_h = 0.0;
-    let mut side_caption_right_h = 0.0;
+    let mut side_caption_left_h: f32 = 0.0;
+    let mut side_caption_right_h: f32 = 0.0;
     let mut side_widths_used = [0.0; 2];
     let mut previous_side_margins = [None; 2];
     for &ci in &caption_indices {
