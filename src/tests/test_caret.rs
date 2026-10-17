@@ -17,6 +17,494 @@ fn load_with_fonts(html: &str) -> Document {
 }
 
 #[test]
+fn zero_font_size_cascade_inheritance_and_root_units() {
+    let doc = load_with_fonts(
+        "<style>html{font-size:0}#zero{font-size:0}#px{font-size:0px}#percent{font-size:0%}\
+         #calc{font-size:calc(1px - 1px)}#em{font-size:2em}#rem{font-size:2rem}\
+         #restored{font-size:16px}</style><div id=zero><span id=em>EM</span>\
+         <span id=restored>Visible</span></div><p id=px>PX</p><p id=percent>Percent</p>\
+         <p id=calc>Calc</p><p id=rem>REM</p>",
+    );
+    for id in ["zero", "px", "percent", "calc", "em", "rem"] {
+        let node = doc.get_node(doc.get_element_by_id(id).unwrap()).unwrap();
+        assert_eq!(node.style.font_size_px(16.0, 16.0), 0.0, "{id}");
+    }
+    let restored = doc.get_node(doc.get_element_by_id("restored").unwrap()).unwrap();
+    assert_eq!(restored.style.font_size_px(0.0, 0.0), 16.0);
+    assert!(restored.layout.content_rect.w > 0.0);
+}
+
+#[test]
+fn zero_font_size_preserves_line_height_spacing_and_carets() {
+    for scale in [1.0, 2.0] {
+        let mut renderer = Renderer::new();
+        renderer.set_scale(scale);
+        let doc = renderer.load_html(
+            "<style>body{margin:0}#row{font-size:0;line-height:24px;letter-spacing:3px;word-spacing:5px}</style>\
+             <div id=row>AB C</div>", 400.0,
+        );
+        let node = doc.get_node(doc.get_element_by_id("row").unwrap()).unwrap();
+        let line = &node.layout.line_cache[0];
+        assert_eq!(line.height, 24.0);
+        assert!((line.width - 17.0).abs() < 0.01, "{}", line.width);
+        assert!(!line.char_x.is_empty());
+        for (offset, expected) in [(0, 0.0), (1, 3.0), (2, 6.0), (3, 14.0), (4, 17.0)] {
+            assert!((line.char_x[offset] - expected).abs() < 0.01,
+                "scale={scale} byte={offset}: {:?}", line.char_x);
+        }
+    }
+}
+
+#[test]
+fn viewport_hidden_overflow_does_not_paint_a_scrollbar_track() {
+    for scale in [1.0, 2.0] {
+        for (overflow, visible) in [
+            ("", true), ("html{overflow:auto}", true),
+            ("html{overflow:hidden}", false), ("html{overflow:clip}", false),
+            ("body{overflow:hidden}", false), ("body{overflow:clip}", false),
+        ] {
+            let mut renderer = Renderer::new();
+            renderer.set_scale(scale);
+            let html = format!("<style>body{{margin:0;background:white}}{overflow}</style><div style='height:300px'></div>");
+            let mut doc = renderer.load_html(&html, 100.0);
+            let mut pixels = tiny_skia::Pixmap::new((100.0 * scale) as u32,
+                (100.0 * scale) as u32).unwrap();
+            renderer.render(&mut doc, &mut pixels, scale);
+            let x = (90.0 * scale) as usize;
+            let pixel = pixels.pixels()[x];
+            let white = (pixel.red(), pixel.green(), pixel.blue()) == (255, 255, 255);
+            assert_eq!(white, !visible, "scale={scale}, overflow={overflow}");
+        }
+    }
+}
+
+#[test]
+fn zero_font_size_paint_controls_and_nonzero_descendants_do_not_panic() {
+    for scale in [1.0, 2.0] {
+        let mut renderer = Renderer::new();
+        renderer.set_scale(scale);
+        // This assertion checks glyph ink, not the viewport scrollbar track.
+        let mut doc = renderer.load_html(
+            "<style>html{overflow:hidden}body{margin:0;background:white}#hidden{font-size:0;line-height:24px;letter-spacing:3px}\
+             #host{font-size:0}#visible{font-size:16px}input,textarea{font-size:0;line-height:20px;letter-spacing:3px}\
+             #pseudo::before{content:'generated';font-size:0}</style>\
+             <div id=hidden>Zero glyphs</div><div id=host><span id=visible>Visible descendant</span></div>\
+             <div id=pseudo></div><input value='AB C'><textarea>AB\nCD</textarea>", 400.0,
+        );
+        let mut pixels = tiny_skia::Pixmap::new((400.0 * scale) as u32, (200.0 * scale) as u32).unwrap();
+        renderer.render(&mut doc, &mut pixels, scale);
+        let visible = doc.get_node(doc.get_element_by_id("visible").unwrap()).unwrap();
+        assert!(visible.layout.content_rect.w > 0.0);
+        let hidden = doc.get_node(doc.get_element_by_id("hidden").unwrap()).unwrap();
+        assert_eq!(hidden.style.font_size_px(16.0, 16.0), 0.0);
+        let end_y = ((hidden.layout.content_rect.y + 20.0) * scale) as u32;
+        for y in 0..end_y.min(pixels.height()) {
+            for x in 0..pixels.width() {
+                let pixel = pixels.pixels()[(y * pixels.width() + x) as usize];
+                assert_eq!((pixel.red(), pixel.green(), pixel.blue()), (255, 255, 255),
+                    "scale={scale}, pixel=({x},{y}), zero-font box={:?}",
+                    hidden.layout.content_rect);
+            }
+        }
+    }
+}
+
+#[test]
+fn normal_myanmar_selection_cluster_extent_matches_every_shaped_glyph() {
+    use cosmic_text::{Attrs, Buffer, Metrics, Shaping};
+    use crate::layout::inline_layout::{css_font_spans, font_size_adjust_scale,
+        resolve_css_family, stretch_from_percent, weight_from_style};
+
+    let text = "မြန်မာဘာသာ";
+    for scale in [1.0, 2.0] {
+        let mut renderer = Renderer::new();
+        renderer.set_scale(scale);
+        let mut doc = renderer.load_html(&format!(
+            "<style>body{{margin:0}}p{{font:20px/30px 'Noto Sans Myanmar',sans-serif;white-space:nowrap}}</style>\
+             <p id=label><a href=myanmar>{text}</a></p>"
+        ), 900.0);
+        let id = doc.get_element_by_id("label").unwrap();
+        let node = doc.get_node(id).unwrap();
+        let flat = collect_flat_text(node);
+        assert_eq!(flat, text);
+        let line = node.layout.line_cache[0].clone();
+        let style = &node.layout.inline_runs[0].style;
+        let font_px = style.font_size_px(16.0, 16.0)
+            * font_size_adjust_scale(&renderer.font_system, &style.font_family) * scale;
+        let family = resolve_css_family(&renderer.font_system, &style.font_family);
+        let attrs = Attrs::new().family(family.as_family())
+            .weight(weight_from_style(style.font_weight, &style.rare().font_variation_settings))
+            .stretch(stretch_from_percent(style.font_stretch));
+        let spans = css_font_spans(&mut renderer.font_system, text, &style.font_family, &attrs);
+        let mut buffer = Buffer::new(&mut renderer.font_system, Metrics::new(font_px, font_px * 1.2));
+        buffer.set_rich_text(&mut renderer.font_system,
+            spans.iter().map(|(text, attrs)| (*text, attrs.as_attrs())), &attrs, Shaping::Advanced, None);
+        buffer.shape_until_scroll(&mut renderer.font_system, false);
+        let mut clusters = std::collections::BTreeMap::<(usize, usize), Vec<(f32, f32, u16)>>::new();
+        for run in buffer.layout_runs() {
+            for glyph in run.glyphs {
+                clusters.entry((glyph.start, glyph.end)).or_default()
+                    .push((glyph.x / scale, glyph.w / scale, glyph.glyph_id));
+            }
+        }
+        let first = clusters.get(&(0, "မြ".len())).expect("initial Myanmar cluster");
+        assert!(first.len() >= 2, "must exercise the shared-cluster glyph case: {clusters:?}");
+        let first_right = first.iter().map(|(x, width, _)| x + width).fold(f32::NEG_INFINITY, f32::max);
+        assert!(first_right > first[0].0 + first[0].1 + 0.05,
+            "first-glyph-only caret mapping must understate this cluster: {first:?}");
+        for (&(start, end), glyphs) in &clusters {
+            let left = glyphs.iter().map(|(x, _, _)| *x).fold(f32::INFINITY, f32::min);
+            let right = glyphs.iter().map(|(x, width, _)| x + width).fold(f32::NEG_INFINITY, f32::max);
+            let cached_left = get_caret_x(&flat, &node.layout.inline_runs, &line, start) - line.x;
+            let cached_right = get_caret_x(&flat, &node.layout.inline_runs, &line, end) - line.x;
+            assert!((cached_left - left).abs() < 0.05 && (cached_right - right).abs() < 0.05,
+                "scale={scale} cluster={} bytes={start}..{end} glyphs={glyphs:?}: cached={cached_left}..{cached_right}, full advance={left}..{right}",
+                &text[start..end]);
+        }
+        let y = line.y + line.height / 2.0;
+        let left_point = (line.x + 0.01, y);
+        let right_point = (line.x + first_right - 0.01, y);
+        assert!(doc.editor.handle_mouse_event(&doc.root, HtmlEventType::MouseDown, left_point, 0));
+        assert!(doc.editor.handle_mouse_event(&doc.root, HtmlEventType::MouseMove, right_point, 0));
+        assert_eq!(doc.editor.selection_segments(&doc.root), vec![(id, 0, "မြ".len())],
+            "drag must select the whole initial Myanmar cluster at scale={scale}");
+    }
+}
+
+#[test]
+fn normal_myanmar_selection_preserves_painted_glyphs_in_styled_bidi_line() {
+    use unicode_segmentation::UnicodeSegmentation;
+    let labels = [
+        ("English", false), ("Ænglisc", false), ("अंगिका", false), ("العربية", true),
+        ("Basa Bali", false), ("беларуская (тарашкевіца)", false), ("български", false),
+        ("Banjar", false), ("বাংলা", false), ("català", false), ("کوردی", true),
+        ("Zazaki", false), ("Ελληνικά", false), ("Esperanto", false), ("español", false),
+        ("euskara", false), ("فارسی", true), ("suomi", false), ("français", false),
+        ("galego", false), ("ગુજરાતી", false), ("עברית", true), ("हिन्दी", false),
+        ("հայերեն", false), ("Bahasa Indonesia", false), ("italiano", false),
+        ("日本語", false), ("Jawa", false), ("ಕನ್ನಡ", false), ("한국어", false),
+        ("lietuvių", false), ("македонски", false), ("मराठी", false),
+        ("Bahasa Melayu", false), ("Mirandés", false), ("မြန်မာဘာသာ", false),
+        ("مازِرونی", true), ("閩南語 / Bân-lâm-gí", false), ("नेपाली", false),
+        ("नेपाल भाषा", false), ("occitan", false), ("ਪੰਜਾਬੀ", false), ("پښتو", true),
+        ("português", false), ("română", false), ("سنڌي", true), ("Soomaaliga", false),
+        ("தமிழ்", false), ("Türkçe", false), ("ئۇيغۇرچە / Uyghurche", true),
+        ("اردو", true), ("vèneto", false), ("中文", false),
+    ];
+    let links = labels.iter().map(|(text, rtl)| format!(
+        "<span lang=en><bdi dir={}><a>{text}</a></bdi></span>", if *rtl { "rtl" } else { "ltr" }
+    )).collect::<Vec<_>>().join("&nbsp;<b>·</b> ");
+    for (scale, alignment) in [(1.0, "left"), (2.0, "left"), (1.0, "center"), (2.0, "center")] {
+        let mut renderer = Renderer::new();
+        renderer.set_scale(scale);
+        let mut doc = renderer.load_html(&format!(
+            "<style>body{{margin:0;background:white}}#languages{{font:16px/26px sans-serif;color:#3366cc;width:565px;text-align:{alignment}}}\
+             bdi{{white-space:nowrap}}a{{color:inherit;text-decoration:none}}::selection{{background:white;color:#3366cc}}</style>\
+             <div id=languages>{links}</div>"),
+            900.0,
+        );
+        let id = doc.get_element_by_id("languages").unwrap();
+        let flat = collect_flat_text(doc.get_node(id).unwrap());
+        let start = flat.find("မြန်မာဘာသာ").unwrap();
+        let end = start + "မြန်မာဘာသာ".len();
+        assert!(doc.get_node(id).unwrap().layout.line_cache.len() > 1);
+        doc.editor.read_only = true;
+        let mut before = tiny_skia::Pixmap::new((900.0 * scale) as u32, (300.0 * scale) as u32).unwrap();
+        renderer.render(&mut doc, &mut before, scale);
+        let node = doc.get_node(id).unwrap();
+        let line = node.layout.line_cache.iter().find(|line| start >= line.text_start
+            && end <= line.text_start + line.text_length).unwrap().clone();
+        let runs = node.layout.inline_runs.clone();
+        let mut ranges = vec![(start, end), (start, start + "မြ".len())];
+        ranges.extend("မြန်မာဘာသာ".grapheme_indices(true)
+            .map(|(offset, cluster)| (start + offset, start + offset + cluster.len())));
+        for (start, end) in ranges {
+            let y = line.y + line.height / 2.0;
+            let left = get_caret_x(&flat, &runs, &line, start) + line.text_x_offset + 0.01;
+            let right = get_caret_x(&flat, &runs, &line, end) + line.text_x_offset - 0.01;
+            doc.editor.handle_mouse_event(&doc.root, HtmlEventType::MouseDown, (left, y), 0);
+            doc.editor.handle_mouse_event(&doc.root, HtmlEventType::MouseMove, (right, y), 0);
+            doc.editor.handle_mouse_event(&doc.root, HtmlEventType::MouseUp, (right, y), 0);
+            assert_eq!(doc.editor.selection_segments(&doc.root), vec![(id, start, end)],
+                "{alignment} scale={scale}");
+            for _ in 0..2 {
+                let mut selected = tiny_skia::Pixmap::new(before.width(), before.height()).unwrap();
+                renderer.render(&mut doc, &mut selected, scale);
+                let changed = before.pixels().iter().zip(selected.pixels())
+                    .filter(|(a, b)| a != b).count();
+                assert_eq!(changed, 0,
+                    "selecting bytes {start}..{end} with unchanged colors must preserve original glyph placement: {alignment} scale={scale}");
+            }
+            assert_eq!(doc.get_node(id).unwrap().layout.line_cache.iter()
+                .find(|cached| cached.text_start == line.text_start).unwrap().char_x, line.char_x);
+        }
+    }
+}
+
+#[test]
+fn normal_mixed_script_links_hit_test_both_sides_of_rtl_segments() {
+    let doc = load_with_fonts(
+        "<style>body{margin:0}p{font:20px/30px sans-serif;white-space:nowrap}</style>\
+         <p id=languages><a href=latin>Deutsch</a> <a href=arabic>العربية</a> \
+         <a href=myanmar>မြန်မာဘာသာ</a> <a href=english>English</a></p>",
+    );
+    let node = doc.get_node(doc.get_element_by_id("languages").unwrap()).unwrap();
+    let flat = collect_flat_text(node);
+    let line = &node.layout.line_cache[0];
+    assert!(!line.char_x.is_empty());
+    let segment = line.visual_segments.iter().find(|segment| segment.level & 1 != 0)
+        .expect("Arabic visual segment");
+    assert!(segment.width > 1.0);
+    let inset = 0.01;
+    assert_eq!(get_offset_from_x(&flat, &node.layout.inline_runs, line,
+        line.x + segment.x + inset), segment.logical_start + segment.length,
+        "the left edge of an RTL link is its logical end");
+    assert_eq!(get_offset_from_x(&flat, &node.layout.inline_runs, line,
+        line.x + segment.x + segment.width - inset), segment.logical_start,
+        "the right edge of an RTL link is its logical start");
+}
+
+#[test]
+fn normal_mixed_script_drag_selection_keeps_graphemes_and_cached_geometry() {
+    use unicode_segmentation::UnicodeSegmentation;
+    for direction in ["ltr", "rtl"] {
+        let mut renderer = Renderer::new();
+        let mut doc = renderer.load_html(&format!(
+            "<style>body{{margin:0}}p{{font:20px/30px sans-serif;white-space:nowrap}}</style>\
+             <p id=languages dir={direction}><a href=latin>Deutsch</a> <a href=arabic>العربية</a> \
+             <a href=myanmar>မြန်မာဘာသာ</a> <a href=english>English</a></p>"
+        ), 900.0);
+        let id = doc.get_element_by_id("languages").unwrap();
+        let original = doc.get_node(id).unwrap().layout.line_cache[0].clone();
+        assert!(!original.char_x.is_empty(), "layout must retain shaped caret geometry");
+        for relayout in [false, true] {
+            if relayout {
+                crate::dom::propagate_dirty_to_root(&mut doc.root, id);
+                renderer.layout_engine().layout_no_cascade(&mut doc, 900.0);
+            }
+            let node = doc.get_node(id).unwrap();
+            let flat = collect_flat_text(node);
+            let line = node.layout.line_cache[0].clone();
+            assert_eq!(line.char_x, original.char_x, "{direction}");
+            let boundaries: Vec<_> = flat.grapheme_indices(true).map(|(at, _)| at)
+                .chain(std::iter::once(flat.len())).collect();
+            for step in 0..240 {
+                let x = line.x + line.width * step as f32 / 239.0;
+                let offset = get_offset_from_x(&flat, &node.layout.inline_runs, &line, x);
+                assert!(boundaries.contains(&offset), "{direction} {flat:?} x={x} offset={offset}");
+            }
+            let segment = line.visual_segments.iter().find(|segment| segment.level & 1 != 0).unwrap();
+            let start = segment.logical_start;
+            let end = start + segment.length;
+            let y = line.y + line.height / 2.0;
+            let right = (line.x + segment.x + segment.width - 0.01, y);
+            let left = (line.x + segment.x + 0.01, y);
+            assert!(doc.editor.handle_mouse_event(&doc.root, HtmlEventType::MouseDown, right, 0));
+            assert_eq!(doc.editor.caret_box, Some(id));
+            assert_eq!(doc.editor.caret_local, start, "{direction}");
+            assert!(doc.editor.handle_mouse_event(&doc.root, HtmlEventType::MouseMove, left, 0));
+            assert_eq!(doc.editor.selection_segments(&doc.root), vec![(id, start, end)], "{direction}");
+            doc.editor.handle_mouse_event(&doc.root, HtmlEventType::MouseUp, left, 0);
+            assert_eq!(doc.get_node(id).unwrap().layout.line_cache[0].char_x, line.char_x,
+                "hit testing must not change shaped cache data");
+        }
+    }
+}
+
+#[test]
+fn icann_related_block_flow_cached_and_forced_layouts_do_not_overlap() {
+    let html = include_str!("../../examples/html/icann_related_block_flow.html");
+    let mut renderer = Renderer::new();
+    let mut doc = renderer.load_html(html, 900.0);
+    let geometry = |doc: &Document| {
+        ["article", "related", "card"].map(|id| {
+            doc.get_node(doc.get_element_by_id(id).unwrap()).unwrap().layout.border_rect
+        })
+    };
+    let initial = geometry(&doc);
+    assert!(initial[0].h > 300.0, "fixture must retain the long article");
+    assert!(initial[1].y >= initial[0].bottom(), "related host overlaps article: {initial:?}");
+    assert!(initial[2].y >= initial[0].bottom(), "related card overlaps article: {initial:?}");
+    // No flex/grid exists in this fixture: compare ordinary cached layout
+    // against a forced subtree layout without altering performance memo code.
+    for force in [false, true, false, true] {
+        if force {
+            crate::frame::mark_font_layout_dirty(&mut doc.root);
+        }
+        renderer.layout_engine().layout_no_cascade(&mut doc, 900.0);
+        let current = geometry(&doc);
+        for (before, after) in initial.iter().zip(current.iter()) {
+            assert!((before.x - after.x).abs() < 0.01, "{initial:?} vs {current:?}");
+            assert!((before.y - after.y).abs() < 0.01, "{initial:?} vs {current:?}");
+            assert!((before.w - after.w).abs() < 0.01, "{initial:?} vs {current:?}");
+            assert!((before.h - after.h).abs() < 0.01, "{initial:?} vs {current:?}");
+        }
+        assert!(current[2].y >= current[0].bottom());
+    }
+}
+
+#[test]
+fn inline_content_auto_margin_centers_max_width_after_font_relayout() {
+    for content in ["Text", "<span>Text</span>", "<iti-host><iti-label>Text</iti-label></iti-host>"] {
+        let html = format!(
+            "<style>body{{margin:0}}#case{{box-sizing:border-box;max-width:1200px;padding:0 15px;margin:0 auto}}</style><div id=case>{content}</div>"
+        );
+        let mut renderer = Renderer::new();
+        let mut doc = renderer.load_html(&html, 1280.0);
+        for (width, relayout) in [(1280.0, false), (1280.0, true), (1000.0, true), (1280.0, true)] {
+            if relayout {
+                crate::frame::mark_font_layout_dirty(&mut doc.root);
+                renderer.layout_engine().layout_no_cascade(&mut doc, width);
+            }
+            let node = doc.get_node(doc.get_element_by_id("case").unwrap()).unwrap();
+            assert!(!node.layout.line_cache.is_empty(), "must exercise inline-content layout");
+            let border_width = width.min(1200.0);
+            let margin = (width - border_width) / 2.0;
+            assert!((node.layout.border_rect.w - border_width).abs() < 0.01);
+            assert!((node.layout.border_rect.x - margin).abs() < 0.01);
+            assert!((node.layout.resolved_margin_left - margin).abs() < 0.01);
+            assert!((node.layout.resolved_margin_right - margin).abs() < 0.01);
+            assert!((node.layout.content_rect.x - margin - 15.0).abs() < 0.01);
+        }
+    }
+}
+
+#[test]
+fn inline_content_auto_margin_preserves_single_auto_and_explicit_width() {
+    for (width, margins, left, right) in [
+        ("auto", "0 20px 0 auto", 60.0, 20.0),
+        ("auto", "0 auto 0 20px", 20.0, 60.0),
+        ("1200px", "0 auto", 40.0, 40.0),
+    ] {
+        let html = format!(
+            "<style>body{{margin:0}}#case{{width:{width};max-width:1200px;margin:{margins}}}</style><div id=case>Text</div>"
+        );
+        let mut renderer = Renderer::new();
+        let doc = renderer.load_html(&html, 1280.0);
+        let node = doc.get_node(doc.get_element_by_id("case").unwrap()).unwrap();
+        assert!((node.layout.border_rect.w - 1200.0).abs() < 0.01);
+        assert!((node.layout.border_rect.x - left).abs() < 0.01);
+        assert!((node.layout.resolved_margin_left - left).abs() < 0.01);
+        assert!((node.layout.resolved_margin_right - right).abs() < 0.01);
+    }
+}
+
+#[test]
+fn inline_content_auto_margin_excludes_inline_blocks_and_floats() {
+    for mode in ["display:inline-block", "float:left", "float:right"] {
+        let html = format!(
+            "<style>body{{margin:0}}#case{{{mode};width:200px;max-width:1200px;margin:0 auto}}</style><div id=case>Text</div>"
+        );
+        let mut renderer = Renderer::new();
+        let mut doc = renderer.load_html(&html, 1280.0);
+        for relayout in [false, true] {
+            if relayout {
+                crate::frame::mark_font_layout_dirty(&mut doc.root);
+                renderer.layout_engine().layout_no_cascade(&mut doc, 1280.0);
+            }
+            let node = doc.get_node(doc.get_element_by_id("case").unwrap()).unwrap();
+            assert!((node.layout.border_rect.w - 200.0).abs() < 0.01);
+            assert_eq!(node.layout.resolved_margin_left, 0.0);
+            assert_eq!(node.layout.resolved_margin_right, 0.0);
+        }
+    }
+}
+
+#[test]
+fn atomic_inline_block_child_keeps_unicode_line_offsets_on_font_relayout() {
+    let fixture = include_str!("../../examples/html/icann_atomic_unicode_offsets.html");
+    for inline_block in [false, true] {
+        let html = if inline_block {
+            format!("{fixture}<style>#atomic{{display:inline-block}}</style>")
+        } else {
+            fixture.to_owned()
+        };
+        let mut renderer = Renderer::new();
+        let mut doc = renderer.load_html(&html, 900.0);
+        for relayout in [false, true] {
+            let context = format!("inline_block={inline_block}, font_relayout={relayout}");
+            if relayout {
+                crate::frame::mark_font_layout_dirty(&mut doc.root);
+                renderer.layout_engine().layout_no_cascade(&mut doc, 900.0);
+            }
+            let id = doc.get_element_by_id("case").unwrap();
+            let node = doc.get_node(id).unwrap();
+            assert_eq!(collect_flat_text(node), " \u{2013}Z", "{context}");
+            let atomic_id = doc.get_element_by_id("atomic").unwrap();
+            let atomic = node.effective_children().iter()
+                .find(|child| child.node_id == atomic_id).unwrap();
+            assert_eq!(collect_flat_text(atomic), "AA", "{context}");
+            assert_eq!(crate::layout::inline_layout::flat_text_child_range(node, atomic), Some((0, 0)), "{context}");
+            let paragraph = if inline_block {
+                assert_eq!(atomic.used_display(), Display::InlineBlock, "{context}");
+                node
+            } else {
+                // CSS2 9.2.1.1 splits the ordinary inline anchor around its
+                // block child. The following text owns an anonymous paragraph.
+                assert_eq!(atomic.used_display(), Display::Inline, "{context}");
+                assert!(node.layout.line_cache.is_empty(), "{context}");
+                let mut paragraphs = node.effective_children().iter().filter(|child|
+                    child.tag == "anonymous-block" && collect_flat_text(child) == " \u{2013}Z");
+                let paragraph = paragraphs.next().unwrap_or_else(|| panic!("{context}: following Unicode paragraph"));
+                assert!(paragraphs.next().is_none(), "{context}: one canonical Unicode paragraph");
+                paragraph
+            };
+            let flat = collect_flat_text(paragraph);
+            assert_eq!(flat, " \u{2013}Z", "{context}");
+            assert!(!paragraph.layout.line_cache.is_empty(), "{context}");
+            let mut unicode_lines = 0;
+            for line in &paragraph.layout.line_cache {
+                assert!(flat.is_char_boundary(line.text_start), "{context}: {line:?}");
+                assert!(flat.is_char_boundary(line.text_start + line.text_length), "{context}: {line:?}");
+                if line.text_length == 0 {
+                    // Atomic-only lines have box geometry, not shaped text carets.
+                    assert!(line.char_x.is_empty(), "{context}: {line:?}");
+                } else {
+                    // After an inline-block the separating space is inside the
+                    // line; after the split block it is leading and collapses.
+                    let expected = if inline_block { " \u{2013}Z" } else { "\u{2013}Z" };
+                    assert_eq!(&flat[line.text_start..line.text_start + line.text_length], expected,
+                        "{context}: {line:?}");
+                    assert_eq!(line.char_x.len(), line.text_length + 1, "{context}: {line:?}");
+                    assert!(line.char_x.iter().all(|x| x.is_finite()), "{context}: {line:?}");
+                    assert!(line.char_x.last().unwrap() > line.char_x.first().unwrap(), "{context}: {line:?}");
+                    let before_space = get_caret_x(&flat, &paragraph.layout.inline_runs, line, 0);
+                    let visible_start = get_caret_x(&flat, &paragraph.layout.inline_runs, line, 1);
+                    if inline_block {
+                        assert!(visible_start > before_space, "{context}: visible separator must advance: {line:?}");
+                        assert!((before_space + line.text_x_offset - atomic.layout.border_rect.right()).abs() < 0.01,
+                            "{context}: text origin must follow atomic box: {line:?}");
+                    } else {
+                        assert_eq!(before_space, visible_start, "{context}: collapsed leading space must not advance: {line:?}");
+                        // The excluded source boundary ties the visible start;
+                        // hit testing canonically returns the retained boundary.
+                        assert_eq!(get_offset_from_x(&flat, &paragraph.layout.inline_runs, line, before_space), 1,
+                            "{context}: collapsed source boundary tie: {line:?}");
+                    }
+                    let mut previous_x = None;
+                    for offset in flat.char_indices().map(|(offset, _)| offset)
+                        .chain(std::iter::once(flat.len()))
+                        .filter(|offset| *offset >= line.text_start
+                            && *offset <= line.text_start + line.text_length)
+                    {
+                        let x = get_caret_x(&flat, &paragraph.layout.inline_runs, line, offset);
+                        assert!(x.is_finite(), "{context}: offset={offset}, {line:?}");
+                        if let Some(previous) = previous_x {
+                            assert!(x > previous, "{context}: offset={offset}, {line:?}");
+                        }
+                        previous_x = Some(x);
+                        assert_eq!(get_offset_from_x(&flat, &paragraph.layout.inline_runs, line, x), offset,
+                            "{context}: offset={offset}, {line:?}");
+                    }
+                    unicode_lines += 1;
+                }
+            }
+            assert_eq!(unicode_lines, 1, "{context}: Unicode text must remain shaped on one line");
+        }
+    }
+}
+
+#[test]
 fn editable_shaped_hit_testing_never_splits_a_visible_grapheme() {
     use unicode_segmentation::UnicodeSegmentation;
     for text in ["ae\u{301}b", "a👩‍💻b", "a🇲🇦b", "مَرْحَبًا"] {
@@ -252,77 +740,171 @@ fn user_select_all_selects_the_whole_element() {
 
 #[test]
 fn anonymous_inline_selection_respects_restored_and_excluded_spans() {
+  for block_label in [false, true] {
     for (parent, child, allowed) in [("text", "none", false), ("none", "text", true)] {
         let mut doc = load_with_fonts(&format!(
-            "<label id=l style='user-select:{parent}'><span style='user-select:{child}'>inline text</span><input style='display:block'></label>"
+            "<label id=l style='user-select:{parent};display:{}'><span style='user-select:{child}'>inline text</span><input style='display:block'></label>",
+            if block_label { "block" } else { "inline" },
         ));
         let id = doc.get_element_by_id("l").unwrap();
-        let owner = doc.get_node(id).unwrap();
-        let fragment = owner
-            .children
-            .iter()
-            .find(|node| node.node_id == 0 && !node.layout.line_cache.is_empty())
-            .expect("anonymous text fragment");
+        let (owner_id, fragment) = split_label_selection_paragraph(&doc, id, block_label);
         let line = &fragment.layout.line_cache[0];
         let flat = collect_flat_text(fragment);
+        assert_eq!(flat, "inline text");
+        assert_eq!(line.text_x_offset, 0.0, "no atomic prefix in label paragraph: {line:?}");
         let point = (
-            get_caret_x(&flat, &fragment.layout.inline_runs, line, 2),
+            get_caret_x(&flat, &fragment.layout.inline_runs, line, 2) + line.text_x_offset,
             line.y + line.height / 2.0,
         );
+        let hit = crate::layout::hit_test::point_to_hit(&doc.root, point, 0).unwrap();
+        assert_eq!((hit.node_id, hit.local_offset), (owner_id, 2), "block_label={block_label}/{parent}/{child}");
         assert_eq!(
             doc.editor
                 .handle_mouse_event(&doc.root, HtmlEventType::MouseDown, point, 0),
             allowed,
-            "{parent}/{child}"
+            "block_label={block_label}/{parent}/{child}"
         );
         if allowed {
-            assert_eq!(doc.editor.caret_box, Some(id));
+            assert_eq!(doc.editor.caret_box, Some(owner_id));
+        } else {
+            assert_eq!(doc.editor.caret_box, None);
         }
+    }
+  }
+}
+
+fn split_label_selection_paragraph(doc: &Document, label_id: u32, block_label: bool) -> (u32, &WebCore) {
+    let label = doc.get_node(label_id).unwrap();
+    if block_label {
+        let fragment = label.children.iter()
+            .find(|node| node.node_id == 0 && !node.layout.line_cache.is_empty())
+            .expect("block label retains its anonymous text paragraph");
+        (label_id, fragment)
+    } else {
+        // CSS2 9.2.1.1 promotes the block inside the inline label to the
+        // surrounding block flow. Text is owned by that containing paragraph.
+        let body = crate::dom::query_selector(&doc.root, "body").unwrap();
+        assert!(label.layout.line_cache.is_empty());
+        assert!(!body.layout.line_cache.is_empty());
+        assert_ne!(body.node_id, 0);
+        assert_ne!(body.node_id, label_id);
+        (body.node_id, body)
     }
 }
 
 #[test]
 fn anonymous_inline_selection_highlight_excludes_none() {
-    let mut doc = load_with_fonts(
-        "<label id=l style='user-select:none'><span style='user-select:text'>first</span><span style='user-select:none'>excluded</span><span style='user-select:text'>last</span><input style='display:block'></label>",
-    );
+  for block_label in [false, true] {
+    let mut renderer = Renderer::new();
+    let mut doc = renderer.load_html(&format!(
+        "<style>body{{margin:0;background:white;color:black;font:16px/20px Arial}}\
+         ::selection{{background:#00ff00;color:black}}</style>\
+         <label id=l style='user-select:none;display:{}'><span style='user-select:text'>first</span><span style='user-select:none'>excluded</span><span style='user-select:text'>last</span><input style='display:block'></label>",
+        if block_label { "block" } else { "inline" },
+    ), 900.0);
     let id = doc.get_element_by_id("l").unwrap();
-    doc.editor.set_caret_from_hit(id, 0, false);
-    doc.editor.set_caret_from_hit(id, 17, true);
+    let (owner_id, paragraph) = split_label_selection_paragraph(&doc, id, block_label);
+    let flat = collect_flat_text(paragraph);
+    assert_eq!(flat, "firstexcludedlast");
+    let line = paragraph.layout.line_cache[0].clone();
+    let xs = [0, 5, 13, 17].map(|offset|
+        get_caret_x(&flat, &paragraph.layout.inline_runs, &line, offset) + line.text_x_offset);
+    let mut before = tiny_skia::Pixmap::new(900, 120).unwrap();
+    renderer.render(&mut doc, &mut before, 1.0);
+    doc.editor.set_caret_from_hit(owner_id, 0, false);
+    doc.editor.set_caret_from_hit(owner_id, 17, true);
     assert_eq!(
         doc.editor.selection_segments(&doc.root),
-        vec![(id, 0, 5), (id, 13, 17)]
+        vec![(owner_id, 0, 5), (owner_id, 13, 17)],
+        "block_label={block_label}",
     );
+    renderer.invalidate_display_list();
+    let mut after = tiny_skia::Pixmap::new(900, 120).unwrap();
+    renderer.render(&mut doc, &mut after, 1.0);
+    let changes = |left: f32, right: f32| {
+        let mut count = 0;
+        for y in line.y.ceil().max(0.0) as u32..(line.y + line.height).floor().min(120.0) as u32 {
+            for x in left.ceil().max(0.0) as u32..right.floor().min(900.0) as u32 {
+                let index = (y * 900 + x) as usize;
+                count += usize::from(before.pixels()[index] != after.pixels()[index]);
+            }
+        }
+        count
+    };
+    assert_eq!(changes(xs[1], xs[2]), 0, "excluded text pixels: block_label={block_label}");
+    assert!(changes(xs[0], xs[1]) > 0, "first selection must paint: block_label={block_label}");
+    assert!(changes(xs[2], xs[3]) > 0, "last selection must paint: block_label={block_label}");
+  }
 }
 
 #[test]
 fn anonymous_inline_atomic_selection_keeps_real_owner_offsets() {
+  for block_label in [false, true] {
     let mut doc = load_with_fonts(
-        "<label id=l>prefix <span style='user-select:all'>atomic <b>text</b></span><input style='display:block'></label>",
+        &format!("<label id=l style='display:{}'>prefix <span style='user-select:all'>atomic <b>text</b></span><input style='display:block'></label>",
+            if block_label { "block" } else { "inline" }),
     );
     let id = doc.get_element_by_id("l").unwrap();
-    let owner = doc.get_node(id).unwrap();
-    let fragment = owner
-        .children
-        .iter()
-        .find(|node| node.node_id == 0 && !node.layout.line_cache.is_empty())
-        .expect("anonymous text fragment");
+    let (owner_id, fragment) = split_label_selection_paragraph(&doc, id, block_label);
     let line = &fragment.layout.line_cache[0];
     let flat = collect_flat_text(fragment);
+    assert_eq!(flat, "prefix atomic text");
+    assert_eq!(line.text_x_offset, 0.0, "no atomic prefix in label paragraph: {line:?}");
     let start = flat.find("atomic").unwrap();
+    assert_eq!(start, 7);
     let point = (
-        get_caret_x(&flat, &fragment.layout.inline_runs, line, start + 2),
+        get_caret_x(&flat, &fragment.layout.inline_runs, line, start + 2) + line.text_x_offset,
         line.y + line.height / 2.0,
     );
+    let hit = crate::layout::hit_test::point_to_hit(&doc.root, point, 0).unwrap();
+    assert_eq!((hit.node_id, hit.local_offset), (owner_id, start + 2), "block_label={block_label}");
     assert!(
         doc.editor
             .handle_mouse_event(&doc.root, HtmlEventType::MouseDown, point, 0)
     );
-    assert_eq!(doc.editor.caret_box, Some(id));
+    assert_eq!(doc.editor.caret_box, Some(owner_id));
     assert_eq!(
         doc.editor.selection_segments(&doc.root),
-        vec![(id, start, start + "atomic text".len())]
+        vec![(owner_id, start, start + "atomic text".len())],
+        "block_label={block_label}",
     );
+  }
+}
+
+#[test]
+fn split_inline_text_hits_preserve_paragraph_links_and_native_controls() {
+    let mut renderer = Renderer::new();
+    let mut doc = renderer.load_html(
+        "<style>body{margin:0;font:16px/20px Arial}#host{width:320px}\
+         #panel{height:32px}#control{display:block;width:300px;height:32px}</style>\
+         <div id=host><a id=link href='/target'>prefix<div id=panel>block</div>suffix</a>\
+         <label id=wrapper>label<input id=control value='editable'></label></div>",
+        400.0,
+    );
+    let host_id = doc.get_element_by_id("host").unwrap();
+    let host = doc.get_node(host_id).unwrap();
+    let flat = collect_flat_text(host);
+    assert!(flat.starts_with("prefixsuffix"));
+    let line = host.layout.line_cache.iter().find(|line|
+        line.text_start <= 2 && line.text_start + line.text_length > 2).unwrap();
+    let point = (get_caret_x(&flat, &host.layout.inline_runs, line, 2) + line.text_x_offset,
+        line.y + line.height / 2.0);
+    let hit = crate::layout::hit_test::point_to_hit(&doc.root, point, 0).unwrap();
+    assert_eq!((hit.node_id, hit.local_offset), (host_id, 2));
+    assert_eq!(crate::layout::hit_test::hit_test_link(&doc.root, point, 0).as_deref(), Some("/target"));
+    assert!(doc.editor.handle_mouse_event(&doc.root, HtmlEventType::MouseDown, point, 0));
+    assert_eq!(doc.editor.caret_box, Some(host_id));
+    let control_id = doc.get_element_by_id("control").unwrap();
+    let control = doc.get_node(control_id).unwrap().layout.border_rect;
+    let control_point = (control.right() - 4.0, control.y + control.h / 2.0);
+    let wrapper = doc.get_node(doc.get_element_by_id("wrapper").unwrap()).unwrap();
+    assert!(!wrapper.layout.box_fragments.iter().any(|fragment|
+        control_point.0 >= fragment.x && control_point.0 < fragment.right()
+            && control_point.1 >= fragment.y && control_point.1 < fragment.bottom()));
+    assert_eq!(crate::layout::hit_test::point_to_hit(&doc.root, control_point, 0).unwrap().node_id,
+        control_id, "native text hit must cross the split wrapper's fragment bounds");
+    assert_eq!(crate::layout::hit_test::hit_test_box_at(&doc.root, control_point, 0), control_id,
+        "native pointer targeting must remain unchanged");
 }
 
 #[test]

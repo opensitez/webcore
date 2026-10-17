@@ -44,7 +44,9 @@ pub(crate) struct InlineSvgSource {
 pub(crate) fn build_inline_svg_source(attrs: &AttrMap, body: &str) -> InlineSvgSource {
     let mut svg_tag = String::from("<svg");
     for (k, v) in attrs.iter() {
-        svg_tag.push_str(&format!(" {}=\"{}\"", k, escape_svg_attr(v)));
+        svg_tag.push_str(&format!(
+            " {}=\"{}\"", html_svg_attribute_name(k), escape_svg_attr(v)
+        ));
     }
     if !svg_tag.contains("xmlns=") {
         svg_tag.push_str(" xmlns=\"http://www.w3.org/2000/svg\"");
@@ -89,7 +91,7 @@ fn serialize_svg_dom_node(node: &WebCore) -> String {
     out.push_str(&node.tag);
     for (name, value) in &node.attributes {
         out.push(' ');
-        out.push_str(name);
+        out.push_str(html_svg_attribute_name(name));
         out.push_str("=\"");
         out.push_str(&escape_svg_attr(value));
         out.push('"');
@@ -115,6 +117,72 @@ fn escape_svg_text(value: &str) -> String {
         .replace('>', "&gt;")
 }
 
+// HTML foreign-content tokens lowercase these names. Restore their SVG spelling
+// only at the HTML-DOM serialization boundary; XML parsing remains case-sensitive.
+pub(crate) fn html_svg_attribute_name(name: &str) -> &str {
+    match name {
+        "attributename" => "attributeName",
+        "attributetype" => "attributeType",
+        "basefrequency" => "baseFrequency",
+        "baseprofile" => "baseProfile",
+        "calcmode" => "calcMode",
+        "clippathunits" => "clipPathUnits",
+        "diffuseconstant" => "diffuseConstant",
+        "edgemode" => "edgeMode",
+        "filterunits" => "filterUnits",
+        "glyphref" => "glyphRef",
+        "gradienttransform" => "gradientTransform",
+        "gradientunits" => "gradientUnits",
+        "kernelmatrix" => "kernelMatrix",
+        "kernelunitlength" => "kernelUnitLength",
+        "keypoints" => "keyPoints",
+        "keysplines" => "keySplines",
+        "keytimes" => "keyTimes",
+        "lengthadjust" => "lengthAdjust",
+        "limitingconeangle" => "limitingConeAngle",
+        "markerheight" => "markerHeight",
+        "markerunits" => "markerUnits",
+        "markerwidth" => "markerWidth",
+        "maskcontentunits" => "maskContentUnits",
+        "maskunits" => "maskUnits",
+        "numoctaves" => "numOctaves",
+        "pathlength" => "pathLength",
+        "patterncontentunits" => "patternContentUnits",
+        "patterntransform" => "patternTransform",
+        "patternunits" => "patternUnits",
+        "pointsatx" => "pointsAtX",
+        "pointsaty" => "pointsAtY",
+        "pointsatz" => "pointsAtZ",
+        "preservealpha" => "preserveAlpha",
+        "preserveaspectratio" => "preserveAspectRatio",
+        "primitiveunits" => "primitiveUnits",
+        "refx" => "refX",
+        "refy" => "refY",
+        "repeatcount" => "repeatCount",
+        "repeatdur" => "repeatDur",
+        "requiredextensions" => "requiredExtensions",
+        "requiredfeatures" => "requiredFeatures",
+        "specularconstant" => "specularConstant",
+        "specularexponent" => "specularExponent",
+        "spreadmethod" => "spreadMethod",
+        "startoffset" => "startOffset",
+        "stddeviation" => "stdDeviation",
+        "stitchtiles" => "stitchTiles",
+        "surfacescale" => "surfaceScale",
+        "systemlanguage" => "systemLanguage",
+        "tablevalues" => "tableValues",
+        "targetx" => "targetX",
+        "targety" => "targetY",
+        "textlength" => "textLength",
+        "viewbox" => "viewBox",
+        "viewtarget" => "viewTarget",
+        "xchannelselector" => "xChannelSelector",
+        "ychannelselector" => "yChannelSelector",
+        "zoomandpan" => "zoomAndPan",
+        _ => name,
+    }
+}
+
 fn escape_svg_attr(value: &str) -> String {
     escape_svg_text(value).replace('"', "&quot;")
 }
@@ -123,6 +191,88 @@ fn escape_svg_attr(value: &str) -> String {
 mod tests {
     use super::*;
     use crate::svg::{SvgElementKind, parse_svg_document};
+
+    fn find_svg(node: &WebCore) -> Option<&WebCore> {
+        if node.tag == "svg" { return Some(node); }
+        node.children.iter().find_map(find_svg)
+    }
+
+    fn streamed_svg(markup: &str, chunk_size: usize) -> crate::frame::EngineFrame {
+        let mut frame = crate::frame::EngineFrame::empty(40.0, 20.0);
+        frame.start_streaming("https://svg-serialization.test/");
+        for chunk in markup.as_bytes().chunks(chunk_size) {
+            frame.feed_html_chunk(chunk);
+        }
+        frame.finish_loading();
+        frame
+    }
+
+    fn raster(doc: &crate::svg::SvgDocument, width: u32, height: u32) -> Vec<u8> {
+        crate::svg::rasterize_svg_document_to_rgba(
+            doc, width, height, (width as f32, height as f32),
+            crate::types::Color::BLACK, Some(crate::types::Color::BLACK), None,
+        ).unwrap()
+    }
+
+    #[test]
+    fn html_svg_gradient_units_static_streaming_and_dom_roundtrip_match() {
+        for (units, x2) in [("userSpaceOnUse", "20"), ("objectBoundingBox", "1")] {
+            let markup = format!(r##"<svg width="20" height="10" viewBox="0 0 20 10" preserveAspectRatio="none"><defs><linearGradient id="g" gradientUnits="{units}" gradientTransform="translate(0 0)" spreadMethod="pad" x1="0" y1="0" x2="{x2}" y2="0"><stop stop-color="red"/><stop offset="1" stop-color="blue"/></linearGradient></defs><rect width="20" height="10" fill="url(#g)"/></svg>"##);
+            let static_doc = crate::parse_html(&markup);
+            let native = find_svg(&static_doc.root).unwrap().svg_document.as_ref().unwrap();
+            let expected = raster(native, 20, 10);
+            for chunk_size in [1, 7, markup.len()] {
+                let frame = streamed_svg(&markup, chunk_size);
+                let svg = find_svg(&frame.doc.root).unwrap();
+                let streamed = svg.svg_document.as_ref().unwrap();
+                assert_eq!(streamed.root.attr("viewBox"), Some("0 0 20 10"));
+                assert_eq!(streamed.root.attr("preserveAspectRatio"), Some("none"));
+                let gradient = &streamed.root.children[0].children[0];
+                assert_eq!(gradient.kind, SvgElementKind::LinearGradient);
+                assert_eq!(gradient.attr("gradientUnits"), Some(units));
+                assert_eq!(gradient.attr("gradientTransform"), Some("translate(0 0)"));
+                assert_eq!(gradient.attr("spreadMethod"), Some("pad"));
+                assert_eq!(raster(streamed, 20, 10), expected, "{units}, chunk {chunk_size}");
+                let roundtrip = parse_svg_document(&build_inline_svg_source_from_node(svg).markup).unwrap();
+                assert_eq!(raster(&roundtrip, 20, 10), expected);
+            }
+            let left = (5 * 20 + 1) * 4;
+            let right = (5 * 20 + 18) * 4;
+            assert!(i16::from(expected[left]) > i16::from(expected[right]) + 100);
+            assert!(i16::from(expected[right + 2]) > i16::from(expected[left + 2]) + 100);
+        }
+    }
+
+    #[test]
+    fn mixed_dom_svg_attribute_spellings_roundtrip_without_changing_values() {
+        let mut attrs = AttrMap::new();
+        attrs.insert("viewbox", "1 2 30 40");
+        attrs.insert("preserveAspectRatio", "xMidYMid meet");
+        attrs.insert("data-note", "gradientunits & viewbox");
+        let source = build_inline_svg_source(&attrs, "<g/>");
+        let doc = parse_svg_document(&source.markup).unwrap();
+        assert_eq!(doc.root.attr("viewBox"), Some("1 2 30 40"));
+        assert_eq!(doc.root.attr("preserveAspectRatio"), Some("xMidYMid meet"));
+        assert_eq!(doc.root.attr("data-note"), Some("gradientunits & viewbox"));
+        let xml = parse_svg_document("<svg><linearGradient gradientunits='userSpaceOnUse'/></svg>").unwrap();
+        assert_eq!(xml.root.children[0].attr("gradientUnits"), None);
+        assert_eq!(xml.root.children[0].attr("gradientunits"), Some("userSpaceOnUse"));
+    }
+
+    #[test]
+    fn aws_chat_icon_user_space_gradient_survives_streamed_dom_serialization() {
+        let markup = r##"<svg width="20" height="20" viewBox="0 0 20 20" fill="none" xmlns="http://www.w3.org/2000/svg"><path d="M17.5 1H2.5C1.12 1 0 2.12 0 3.5V13.5C0 14.88 1.12 16 2.5 16H6V19C6 19.38 6.21 19.72 6.55 19.89C6.69 19.96 6.84 20 7 20C7.21 20 7.42 19.93 7.6 19.8L12.67 16H17.5C18.88 16 20 14.88 20 13.5V3.5C20 2.12 18.88 1 17.5 1ZM18 13.5C18 13.78 17.78 14 17.5 14H12.33C12.11 14 11.9 14.07 11.73 14.2L8 17V15C8 14.45 7.55 14 7 14H2.5C2.22 14 2 13.78 2 13.5V3.5C2 3.22 2.22 3 2.5 3H17.5C17.78 3 18 3.22 18 3.5V13.5Z" fill="url(#paint0_linear_3029_1053)"/><defs><lineargradient id="paint0_linear_3029_1053" x1="-4.46667" y1="10.4221" x2="24.6" y2="10.4601" gradientUnits="userSpaceOnUse"><stop stop-color="#F299FF"/><stop offset="1" stop-color="#00F5E4"/></lineargradient></defs></svg>"##;
+        let expected = raster(&parse_svg_document(markup).unwrap(), 20, 20);
+        let frame = streamed_svg(markup, 11);
+        let svg = find_svg(&frame.doc.root).unwrap();
+        let actual = raster(svg.svg_document.as_ref().unwrap(), 20, 20);
+        assert_eq!(actual, expected);
+        let left = (10 * 20) * 4;
+        let right = (10 * 20 + 19) * 4;
+        assert!(actual[left + 3] > 200 && actual[right + 3] > 200);
+        assert!(i16::from(actual[left]) > i16::from(actual[right]) + 60);
+        assert!(i16::from(actual[right + 1]) > i16::from(actual[left + 1]) + 30);
+    }
 
     #[test]
     fn root_attribute_escaping_roundtrips_without_injection() {

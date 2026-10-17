@@ -4,7 +4,7 @@
 //! tiny_skia Pixmap, handling fills, borders, text, images, clips,
 //! opacity, and transforms.
 
-use super::display_list::{DisplayList, ImageRef, PaintCmd};
+use super::display_list::{BorderImageSource, DisplayList, GradientPaint, ImageRef, PaintCmd};
 use crate::types::{
     Color, GradientDirection, Rect, reduce_shape_box_radii as reduce_corner_radii_xy,
 };
@@ -15,9 +15,11 @@ use cosmic_text::{
 use rayon::prelude::*;
 use std::collections::HashMap;
 use std::sync::Arc;
+use webcanvas::fonts::{FontSynthesis, GlyphRasterCache, GlyphRasterOptions};
 use tiny_skia::{
     Color as SkColor, FillRule, Paint, PathBuilder, Pixmap, Point, Rect as SkRect, Transform,
 };
+use crate::profile::{FillProfileBatch, FillStat};
 
 /// Replay a display list onto a pixmap (no text — use replay_with_text for full rendering).
 pub fn replay(list: &DisplayList, pixmap: &mut Pixmap, scale: f32) {
@@ -34,40 +36,9 @@ pub fn replay(list: &DisplayList, pixmap: &mut Pixmap, scale: f32) {
     );
 }
 
-#[inline]
-pub(crate) fn rgba_is_opaque(rgba: &[u8]) -> bool {
-    rgba_alpha_matches::<255>(rgba)
-}
-
-pub(super) fn rgba_is_transparent(rgba: &[u8]) -> bool {
-    rgba_alpha_matches::<0>(rgba)
-}
-
-fn rgba_alpha_matches<const ALPHA: u8>(rgba: &[u8]) -> bool {
-    #[cfg(target_arch = "aarch64")]
-    {
-        return unsafe { rgba_alpha_matches_neon::<ALPHA>(rgba) };
-    }
-    #[cfg(not(target_arch = "aarch64"))]
-    rgba.chunks_exact(4).all(|pixel| pixel[3] == ALPHA)
-}
-
-#[cfg(target_arch = "aarch64")]
-#[target_feature(enable = "neon")]
-unsafe fn rgba_alpha_matches_neon<const ALPHA: u8>(rgba: &[u8]) -> bool {
-    use std::arch::aarch64::*;
-    let mut offset = 0;
-    while offset + 64 <= rgba.len() {
-        let channels = unsafe { vld4q_u8(rgba.as_ptr().add(offset)) };
-        if vminvq_u8(vceqq_u8(channels.3, vdupq_n_u8(ALPHA))) != 255 {
-            return false;
-        }
-        offset += 64;
-    }
-    rgba[offset..]
-        .chunks_exact(4)
-        .all(|pixel| pixel[3] == ALPHA)
-}
+pub(crate) use crate::gpu::software::{
+    blit_opaque_unscaled_image, rgba_is_opaque, rgba_is_transparent,
+};
 
 #[test]
 fn rgba_opacity_check_covers_vector_and_tail_pixels() {
@@ -105,6 +76,8 @@ fn opaque_aligned_fill_matches_tiny_skia_with_binary_clip() {
         false,
         Transform::identity(),
     );
+    let mask = SharedClipMask { id: 0, mask: Arc::new(mask),
+        coverage: tiny_skia::IntRect::from_xywh(8, 8, 29, 24) };
     for clip in [None, Some(&mask)] {
         let mut expected = Pixmap::new(48, 40).unwrap();
         let mut actual = Pixmap::new(48, 40).unwrap();
@@ -116,7 +89,7 @@ fn opaque_aligned_fill_matches_tiny_skia_with_binary_clip() {
             SkRect::from_xywh(rect.x, rect.y, rect.w, rect.h).unwrap(),
             &paint,
             transform,
-            clip,
+            clip.map(|clip| clip.mask.as_ref()),
         );
         assert!(fill_opaque_aligned_rect(
             &mut actual,
@@ -125,7 +98,7 @@ fn opaque_aligned_fill_matches_tiny_skia_with_binary_clip() {
             transform,
             clip,
         ));
-        assert_eq!(actual.data(), expected.data());
+        assert_fill_pixels_equal(&actual, &expected, "aligned binary clip");
     }
     assert!(!fill_opaque_aligned_rect(
         &mut Pixmap::new(48, 40).unwrap(),
@@ -134,6 +107,79 @@ fn opaque_aligned_fill_matches_tiny_skia_with_binary_clip() {
         Transform::from_translate(0.5, 0.0),
         None,
     ));
+}
+
+#[test]
+fn opaque_aligned_fill_fractional_mask_keeps_exact_pixels_and_bounded_work() {
+    for scale in [1.0, 2.0] {
+        for alpha in [0, 120, 255] {
+            let mut mask = tiny_skia::Mask::new((512.0 * scale) as u32,
+                (384.0 * scale) as u32).unwrap();
+            let clip = SkRect::from_xywh(10.25, 20.5, 37.5, 13.25).unwrap();
+            mask.fill_path(&PathBuilder::from_rect(clip), FillRule::Winding, true,
+                Transform::from_scale(scale, scale));
+            let coverage = mask_coverage_region(&mask).unwrap();
+            let mask = SharedClipMask { id: 0, mask: Arc::new(mask), coverage: Some(coverage) };
+            let mut expected = Pixmap::new(mask.mask.width(), mask.mask.height()).unwrap();
+            expected.fill(SkColor::from_rgba8(20, 60, 90, alpha));
+            let mut actual = expected.clone();
+            let color = Color::rgb(180, 70, 110);
+            let rect = Rect::new(-20.0, -10.0, 1000.0, 800.0);
+            let transform = Transform::from_scale(scale, scale);
+            let mut paint = Paint::default();
+            paint.set_color(to_sk_color(&color));
+            expected.fill_rect(SkRect::from_xywh(rect.x, rect.y, rect.w, rect.h).unwrap(),
+                &paint, transform, Some(mask.mask.as_ref()));
+            CLIPPED_FILL_WORK.with(|work| work.set(ClippedFillWork::default()));
+            assert!(fill_opaque_aligned_rect(&mut actual, rect, color, transform, Some(&mask)));
+            assert_fill_pixels_equal(&actual, &expected, "fractional mask bounded raster");
+            let work = CLIPPED_FILL_WORK.with(|work| work.get());
+            let support = coverage.width() as usize * coverage.height() as usize;
+            assert_eq!(work.paint_pixels, support);
+            assert!(support * 100 < actual.width() as usize * actual.height() as usize);
+        }
+    }
+}
+
+#[test]
+fn opaque_fill_offsurface_fractional_edges_preserve_visible_coverage() {
+    for scale in [1.0, 2.0] {
+        let width = (96.0 * scale) as u32;
+        let height = (80.0 * scale) as u32;
+        let mut mask = tiny_skia::Mask::new(width, height).unwrap();
+        mask.fill_path(&PathBuilder::from_rect(SkRect::from_xywh(20.25, 18.5, 37.5, 23.25).unwrap()),
+            FillRule::Winding, true, Transform::from_scale(scale, scale));
+        let coverage = mask_coverage_region(&mask).unwrap();
+        let clip = SharedClipMask { id: 0, mask: Arc::new(mask), coverage: Some(coverage) };
+        for clip in [None, Some(&clip)] {
+            for rect in [
+                Rect::new(-0.25, -0.5, 600.5, 500.75),
+                Rect::new(10.0, 12.0, 600.25, 30.0),
+                Rect::new(-300.25, 12.0, 340.25, 30.0),
+                Rect::new(10.0, -200.25, 30.0, 240.25),
+                Rect::new(10.0, 12.0, 30.0, 600.25),
+            ] {
+                for alpha in [0, 120, 255] {
+                    let mut expected = Pixmap::new(width, height).unwrap();
+                    expected.fill(SkColor::from_rgba8(20, 60, 90, alpha));
+                    let mut actual = expected.clone();
+                    let color = Color::rgb(180, 70, 110);
+                    let mut paint = Paint::default();
+                    paint.set_color(to_sk_color(&color));
+                    let transform = Transform::from_scale(scale, scale);
+                    expected.fill_rect(SkRect::from_xywh(rect.x, rect.y, rect.w, rect.h).unwrap(),
+                        &paint, transform, clip.map(|clip| clip.mask.as_ref()));
+                    assert!(fill_opaque_aligned_rect(&mut actual, rect, color, transform, clip),
+                        "offsurface edges: DPR={scale}, {rect:?}");
+                    assert_fill_pixels_equal(&actual, &expected, "offsurface fractional edges");
+                }
+            }
+        }
+        let mut pixels = Pixmap::new(width, height).unwrap();
+        assert!(!fill_opaque_aligned_rect(&mut pixels, Rect::new(30.25, 25.0, 10.0, 10.0),
+            Color::rgb(180, 70, 110), Transform::from_scale(scale, scale), Some(&clip)),
+            "visible fractional edges must retain canonical antialiasing");
+    }
 }
 
 #[test]
@@ -151,6 +197,8 @@ fn opaque_rounded_band_fill_matches_tiny_skia() {
     );
     let path =
         rounded_rect_path_corners_xy(rect.x, rect.y, rect.w, rect.h, radius, radius).unwrap();
+    let mask = SharedClipMask { id: 0, mask: Arc::new(mask),
+        coverage: tiny_skia::IntRect::from_xywh(8, 8, 29, 24) };
     for clip in [None, Some(&mask)] {
         let mut expected = Pixmap::new(48, 40).unwrap();
         let mut actual = Pixmap::new(48, 40).unwrap();
@@ -158,7 +206,8 @@ fn opaque_rounded_band_fill_matches_tiny_skia() {
         actual.fill(tiny_skia::Color::from_rgba8(40, 30, 20, 255));
         let mut paint = Paint::default();
         paint.set_color(to_sk_color(&color));
-        expected.fill_path(&path, &paint, FillRule::Winding, transform, clip);
+        expected.fill_path(&path, &paint, FillRule::Winding, transform,
+            clip.map(|clip| clip.mask.as_ref()));
         assert!(fill_opaque_rounded_rect_bands(
             &mut actual,
             rect,
@@ -168,63 +217,240 @@ fn opaque_rounded_band_fill_matches_tiny_skia() {
             transform,
             clip,
         ));
-        assert_eq!(actual.data(), expected.data());
+        assert_fill_pixels_equal(&actual, &expected, "rounded binary clip");
     }
 }
 
-pub(super) fn blit_opaque_unscaled_image(
-    target: &mut Pixmap,
-    rgba: &[u8],
-    width: u32,
-    height: u32,
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, Default)]
+struct ClippedFillWork {
+    mask_test_pixels: usize,
+    paint_pixels: usize,
+    // Mask samples copied into the original full-width corner band.
+    corner_pixels: usize,
+}
+
+#[cfg(test)]
+fn assert_fill_pixels_equal(actual: &Pixmap, expected: &Pixmap, context: &str) {
+    assert_eq!((actual.width(), actual.height()), (expected.width(), expected.height()), "{context}");
+    if actual.data() == expected.data() { return; }
+    let mut first = None;
+    let mut count = 0;
+    for (index, (a, e)) in actual.data().chunks_exact(4).zip(expected.data().chunks_exact(4)).enumerate() {
+        if a != e {
+            count += 1;
+            if first.is_none() {
+                first = Some((index % actual.width() as usize, index / actual.width() as usize,
+                    [a[0], a[1], a[2], a[3]], [e[0], e[1], e[2], e[3]]));
+            }
+        }
+    }
+    panic!("{context}: {count} differing pixels; first (x,y,actual,expected)={first:?}");
+}
+
+#[cfg(test)]
+thread_local! {
+    static CLIPPED_FILL_FULL_BOUNDS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static CLIPPED_FILL_WORK: std::cell::Cell<ClippedFillWork> = std::cell::Cell::new(ClippedFillWork::default());
+}
+
+fn fill_clip_bounds(clip: Option<&SharedClipMask>, width: u32, height: u32) -> Option<tiny_skia::IntRect> {
+    let viewport = tiny_skia::IntRect::from_xywh(0, 0, width, height)?;
+    #[cfg(test)]
+    if CLIPPED_FILL_FULL_BOUNDS.with(|flag| flag.get()) { return Some(viewport); }
+    match clip {
+        Some(clip) => {
+            let coverage = clip.coverage?;
+            tiny_skia::IntRect::from_ltrb(coverage.x().max(0), coverage.y().max(0),
+                coverage.right().min(viewport.right()), coverage.bottom().min(viewport.bottom()))
+        }
+        None => Some(viewport),
+    }
+}
+
+struct FillWork {
+    route: FillStat,
+    batch: FillProfileBatch,
+}
+
+impl Default for FillWork {
+    fn default() -> Self {
+        Self { route: FillStat::Empty, batch: FillProfileBatch::default() }
+    }
+}
+
+#[derive(Default)]
+struct FillInstrumentation<'a> {
+    work: Option<&'a mut FillWork>,
+}
+
+impl FillInstrumentation<'_> {
+    #[inline(always)]
+    fn count<const PROFILE: bool>(&mut self, stat: FillStat, count: u64) {
+        if PROFILE && let Some(work) = &mut self.work { work.batch.count(stat, count); }
+    }
+
+    #[inline(always)]
+    fn route<const PROFILE: bool>(&mut self, route: FillStat) {
+        if PROFILE && let Some(work) = &mut self.work { work.route = route; }
+    }
+
+    #[inline(always)]
+    fn reject<const PROFILE: bool>(&mut self, reason: FillStat) -> bool {
+        self.count::<PROFILE>(reason, 1);
+        false
+    }
+}
+
+#[derive(Clone, Copy)]
+struct SlowFill {
+    command: usize,
+    background_color: bool,
+    route: FillStat,
+    elapsed: std::time::Duration,
+    rect: Rect,
     transform: Transform,
-) -> bool {
-    if transform.sx != 1.0
-        || transform.sy != 1.0
-        || transform.kx != 0.0
-        || transform.ky != 0.0
-        || !transform.tx.is_finite()
-        || !transform.ty.is_finite()
-        || transform.tx.fract() != 0.0
-        || transform.ty.fract() != 0.0
-        || !rgba_is_opaque(rgba)
-    {
-        return false;
-    }
-    let left = transform.tx as i64;
-    let top = transform.ty as i64;
-    let x0 = left.max(0);
-    let y0 = top.max(0);
-    let x1 = left
-        .saturating_add(i64::from(width))
-        .min(i64::from(target.width()));
-    let y1 = top
-        .saturating_add(i64::from(height))
-        .min(i64::from(target.height()));
-    if x0 >= x1 || y0 >= y1 {
-        return true;
-    }
-    let copy_bytes = (x1 - x0) as usize * 4;
-    let source_stride = width as usize * 4;
-    let target_stride = target.width() as usize * 4;
-    let source_x = (x0 - left) as usize * 4;
-    let target_x = x0 as usize * 4;
-    let target_bytes = target.data_mut();
-    for y in y0..y1 {
-        let source = (y - top) as usize * source_stride + source_x;
-        let destination = y as usize * target_stride + target_x;
-        target_bytes[destination..destination + copy_bytes]
-            .copy_from_slice(&rgba[source..source + copy_bytes]);
-    }
-    true
+    alpha: u8,
+    radii: ([f32; 4], [f32; 4]),
+    target: (u32, u32),
+    support: Option<tiny_skia::IntRect>,
+    geometry_pixels: u64,
+    support_pixels: u64,
+    raster_pixels: u64,
 }
 
+const SLOW_FILL_MIN_DURATION: std::time::Duration = std::time::Duration::from_millis(1);
+const MAX_SLOW_FILL_SAMPLES: usize = 4;
+
+fn remember_slow_fill(samples: &mut [Option<SlowFill>; MAX_SLOW_FILL_SAMPLES], sample: SlowFill) {
+    if sample.elapsed < SLOW_FILL_MIN_DURATION { return; }
+    if let Some(slot) = samples.iter_mut().find(|slot| slot.is_none()) {
+        *slot = Some(sample);
+    } else if let Some(slot) = samples.iter_mut()
+        .min_by_key(|slot| slot.as_ref().map(|sample| sample.elapsed))
+        && slot.as_ref().is_some_and(|old| old.elapsed < sample.elapsed)
+    {
+        *slot = Some(sample);
+    }
+}
+
+struct ReplayFillProfile {
+    epoch: u64,
+    batch: FillProfileBatch,
+    slow: [Option<SlowFill>; MAX_SLOW_FILL_SAMPLES],
+}
+
+impl ReplayFillProfile {
+    fn new_if(enabled: bool, width: u32, height: u32, scale: f32, dirty: Option<Rect>) -> Option<Self> {
+        enabled.then(|| {
+            let mut batch = FillProfileBatch::default();
+            batch.count(FillStat::Replay, 1);
+            batch.count(FillStat::TargetPixels, u64::from(width) * u64::from(height));
+            if let Some(dirty) = dirty {
+                batch.count(FillStat::DirtyPixels,
+                    fill_area(dirty, Transform::from_scale(scale, scale), width, height, None));
+            }
+            Self { epoch: crate::profile::epoch(), batch, slow: [None; MAX_SLOW_FILL_SAMPLES] }
+        })
+    }
+
+    fn add(&mut self, work: &FillWork, sample: SlowFill) {
+        self.batch.elapsed(work.route, sample.elapsed);
+        for stat in FillStat::ALL {
+            self.batch.count(stat, work.batch.stats[stat as usize].count);
+        }
+        if !sample.background_color {
+            let timing = &mut self.batch.raster_fill;
+            let nanos = sample.elapsed.as_nanos().min(u64::MAX as u128) as u64;
+            timing.count = timing.count.saturating_add(1);
+            timing.total_ns = timing.total_ns.saturating_add(nanos);
+            timing.max_ns = timing.max_ns.max(nanos);
+        }
+        remember_slow_fill(&mut self.slow, sample);
+    }
+}
+
+impl Drop for ReplayFillProfile {
+    fn drop(&mut self) {
+        let resources = self.slow.iter().flatten().map(|sample| crate::profile::ResourceTiming {
+            kind: "replay-fill",
+            source: match sample.route {
+                FillStat::Aligned => "aligned",
+                FillStat::FractionalMask => "fractional-mask",
+                FillStat::Rounded => "rounded-bands",
+                FillStat::GenericRect => "generic-rect",
+                FillStat::GenericRounded => "generic-rounded",
+                _ => "empty",
+            },
+            url: format!("command:{} kind:{} rect:{:?} transform:{:?} alpha:{} radii:{:?} target:{:?} support:{:?} geometry_aabb_px:{} support_aabb_px:{} raster_aabb_px:{}",
+                sample.command, if sample.background_color { "background-color" } else { "fill-rect" },
+                sample.rect, sample.transform, sample.alpha, sample.radii, sample.target, sample.support,
+                sample.geometry_pixels, sample.support_pixels, sample.raster_pixels),
+            bytes: sample.raster_pixels.saturating_mul(4).min(usize::MAX as u64) as usize,
+            duration_ns: sample.elapsed.as_nanos().min(u64::MAX as u128) as u64,
+        });
+        crate::profile::record_fill_batch(self.epoch, &self.batch, resources);
+    }
+}
+
+fn paint_fill<const PROFILE: bool>(target: &mut Pixmap, rect: Rect, color: Color,
+    radius: [f32; 4], radius_y: [f32; 4], transform: Transform,
+    clip: Option<&SharedClipMask>, work: &mut FillInstrumentation<'_>) {
+    let mut paint = Paint::default();
+    paint.set_color(to_sk_color(&color));
+    let max_r = radius[0].max(radius[1]).max(radius[2]).max(radius[3]);
+    if max_r <= 0.5
+        && fill_opaque_aligned_rect_impl::<PROFILE>(target, rect, color, transform, clip, work)
+    { return; }
+    if max_r > 0.5 {
+        if fill_opaque_rounded_rect_bands_impl::<PROFILE>(target, rect, color, radius, radius_y,
+            transform, clip, work)
+        { return; }
+        if let Some(path) = rounded_rect_path_corners_xy(rect.x, rect.y, rect.w, rect.h, radius, radius_y) {
+            target.fill_path(&path, &paint, FillRule::Winding, transform, clip.map(|clip| clip.mask.as_ref()));
+            work.route::<PROFILE>(FillStat::GenericRounded);
+        } else {
+            work.reject::<PROFILE>(FillStat::RejectPath);
+            return;
+        }
+    } else if let Some(r) = SkRect::from_xywh(rect.x, rect.y, rect.w, rect.h) {
+        target.fill_rect(r, &paint, transform, clip.map(|clip| clip.mask.as_ref()));
+        work.route::<PROFILE>(FillStat::GenericRect);
+    } else {
+        work.reject::<PROFILE>(FillStat::RejectPath);
+        return;
+    }
+    if PROFILE {
+        work.count::<PROFILE>(FillStat::RasterPixels, fill_area(rect, transform, target.width(), target.height(), None));
+    }
+}
+
+fn fill_area(rect: Rect, transform: Transform, width: u32, height: u32,
+    clip: Option<&SharedClipMask>) -> u64 {
+    let rect = crate::types::transformed_rect(rect, transform);
+    if ![rect.x, rect.y, rect.right(), rect.bottom()].into_iter().all(f32::is_finite) { return 0; }
+    let Some(bounds) = fill_clip_bounds(clip, width, height) else { return 0; };
+    let left = rect.x.floor().max(bounds.x() as f32);
+    let top = rect.y.floor().max(bounds.y() as f32);
+    let right = rect.right().ceil().min(bounds.right() as f32);
+    let bottom = rect.bottom().ceil().min(bounds.bottom() as f32);
+    ((right - left).max(0.0) as u64).saturating_mul((bottom - top).max(0.0) as u64)
+}
+
+#[cfg(test)]
 fn fill_opaque_aligned_rect(
     target: &mut Pixmap,
     rect: Rect,
     color: Color,
     transform: Transform,
-    mask: Option<&tiny_skia::Mask>,
+    clip: Option<&SharedClipMask>,
+) -> bool {
+    fill_opaque_aligned_rect_impl::<false>(target, rect, color, transform, clip, &mut FillInstrumentation::default())
+}
+
+fn fill_opaque_aligned_rect_impl<const PROFILE: bool>(
+    target: &mut Pixmap, rect: Rect, color: Color, transform: Transform,
+    clip: Option<&SharedClipMask>, work: &mut FillInstrumentation<'_>,
 ) -> bool {
     if color.a != 255
         || transform.kx != 0.0
@@ -232,45 +458,89 @@ fn fill_opaque_aligned_rect(
         || transform.sx <= 0.0
         || transform.sy <= 0.0
     {
-        return false;
+        return work.reject::<PROFILE>(if color.a != 255 { FillStat::RejectAlpha }
+            else if transform.kx != 0.0 || transform.ky != 0.0 { FillStat::RejectAffine }
+            else { FillStat::RejectScale });
     }
-    let aligned = |value: f32| {
-        let rounded = value.round();
-        (value.is_finite() && (value - rounded).abs() < 0.0001).then_some(rounded as i64)
-    };
-    let Some(left) = aligned(rect.x * transform.sx + transform.tx) else {
-        return false;
-    };
-    let Some(top) = aligned(rect.y * transform.sy + transform.ty) else {
-        return false;
-    };
-    let Some(right) = aligned(rect.right() * transform.sx + transform.tx) else {
-        return false;
-    };
-    let Some(bottom) = aligned(rect.bottom() * transform.sy + transform.ty) else {
-        return false;
-    };
     let tw = target.width() as usize;
     let th = target.height() as usize;
-    let x0 = left.clamp(0, tw as i64) as usize;
-    let y0 = top.clamp(0, th as i64) as usize;
-    let x1 = right.clamp(0, tw as i64) as usize;
-    let y1 = bottom.clamp(0, th as i64) as usize;
+    let mask = clip.map(|clip| clip.mask.as_ref());
+    if mask.is_some_and(|mask| mask.width() != target.width() || mask.height() != target.height()) {
+        return work.reject::<PROFILE>(FillStat::RejectMask);
+    }
+    let Some(bounds) = fill_clip_bounds(clip, target.width(), target.height()) else { return true; };
+    // Edges outside proven paint coverage cannot contribute antialiasing.
+    // Test only the visible intersection, without rounding visible geometry.
+    let aligned = |value: f32, minimum: i32, maximum: i32| {
+        if !value.is_finite() { return None; }
+        let value = value.clamp(minimum as f32, maximum as f32);
+        let rounded = value.round();
+        ((value - rounded).abs() < 0.0001).then_some(rounded as i64)
+    };
+    let Some(left) = aligned(rect.x * transform.sx + transform.tx, bounds.x(), bounds.right()) else {
+        return work.reject::<PROFILE>(FillStat::RejectEdges);
+    };
+    let Some(top) = aligned(rect.y * transform.sy + transform.ty, bounds.y(), bounds.bottom()) else {
+        return work.reject::<PROFILE>(FillStat::RejectEdges);
+    };
+    let Some(right) = aligned(rect.right() * transform.sx + transform.tx, bounds.x(), bounds.right()) else {
+        return work.reject::<PROFILE>(FillStat::RejectEdges);
+    };
+    let Some(bottom) = aligned(rect.bottom() * transform.sy + transform.ty, bounds.y(), bounds.bottom()) else {
+        return work.reject::<PROFILE>(FillStat::RejectEdges);
+    };
+    let x0 = left.clamp(bounds.x() as i64, bounds.right() as i64) as usize;
+    let y0 = top.clamp(bounds.y() as i64, bounds.bottom() as i64) as usize;
+    let x1 = right.clamp(bounds.x() as i64, bounds.right() as i64) as usize;
+    let y1 = bottom.clamp(bounds.y() as i64, bounds.bottom() as i64) as usize;
     if x0 >= x1 || y0 >= y1 {
         return true;
     }
     let coverage = mask.map(tiny_skia::Mask::data);
     if coverage.is_some_and(|data| data.len() != tw * th) {
-        return false;
+        return work.reject::<PROFILE>(FillStat::RejectMask);
     }
     let mut full_rows = Vec::new();
     if let Some(coverage) = coverage {
         full_rows.reserve(y1 - y0);
         for y in y0..y1 {
+            #[cfg(test)]
+            CLIPPED_FILL_WORK.with(|work| {
+                let mut value = work.get();
+                value.mask_test_pixels += x1 - x0;
+                work.set(value);
+            });
             let row = &coverage[y * tw + x0..y * tw + x1];
-            let full = row.iter().all(|&value| value == 255);
-            if !full && row.iter().any(|&value| value != 0 && value != 255) {
-                return false;
+            let mut inspected = 0;
+            let full = row.iter().all(|&value| {
+                if PROFILE { inspected += 1; }
+                value == 255
+            });
+            let fractional = !full && row.iter().any(|&value| {
+                if PROFILE { inspected += 1; }
+                value != 0 && value != 255
+            });
+            work.count::<PROFILE>(FillStat::MaskBytes, inspected);
+            if fractional {
+                // Integer-aligned geometry has no edge coverage to preserve
+                // outside this intersection. Keep fractional mask blending in
+                // tiny-skia, but raster only its proven nonzero support.
+                let mut paint = Paint::default();
+                paint.set_color(to_sk_color(&color));
+                target.fill_rect(SkRect::from_ltrb(x0 as f32, y0 as f32,
+                    x1 as f32, y1 as f32).unwrap(), &paint,
+                    Transform::identity(), mask);
+                if PROFILE {
+                    work.route::<PROFILE>(FillStat::FractionalMask);
+                    work.count::<PROFILE>(FillStat::RasterPixels, ((x1 - x0) as u64) * ((y1 - y0) as u64));
+                }
+                #[cfg(test)]
+                CLIPPED_FILL_WORK.with(|work| {
+                    let mut value = work.get();
+                    value.paint_pixels += (x1 - x0) * (y1 - y0);
+                    work.set(value);
+                });
+                return true;
             }
             full_rows.push(full);
         }
@@ -279,26 +549,42 @@ fn fill_opaque_aligned_rect(
         .expect("opaque color");
     let pixels = target.pixels_mut();
     for y in y0..y1 {
+        #[cfg(test)]
+        CLIPPED_FILL_WORK.with(|work| {
+            let mut value = work.get();
+            value.paint_pixels += x1 - x0;
+            work.set(value);
+        });
         let row_start = y * tw;
         if coverage.is_none() || full_rows[y - y0] {
             pixels[row_start + x0..row_start + x1].fill(pixel);
+            work.count::<PROFILE>(FillStat::DirectPixels, (x1 - x0) as u64);
         } else if let Some(coverage) = coverage {
             let mut x = x0;
+            let mut inspected = 0;
             while x < x1 {
-                while x < x1 && coverage[row_start + x] == 0 {
+                while x < x1 {
+                    if PROFILE { inspected += 1; }
+                    if coverage[row_start + x] != 0 { break; }
                     x += 1;
                 }
                 let start = x;
-                while x < x1 && coverage[row_start + x] == 255 {
+                while x < x1 {
+                    if PROFILE { inspected += 1; }
+                    if coverage[row_start + x] != 255 { break; }
                     x += 1;
                 }
                 pixels[row_start + start..row_start + x].fill(pixel);
+                work.count::<PROFILE>(FillStat::DirectPixels, (x - start) as u64);
             }
+            work.count::<PROFILE>(FillStat::MaskBytes, inspected);
         }
     }
+    work.route::<PROFILE>(FillStat::Aligned);
     true
 }
 
+#[cfg(test)]
 fn fill_opaque_rounded_rect_bands(
     target: &mut Pixmap,
     rect: Rect,
@@ -306,7 +592,15 @@ fn fill_opaque_rounded_rect_bands(
     radius: [f32; 4],
     radius_y: [f32; 4],
     transform: Transform,
-    mask: Option<&tiny_skia::Mask>,
+    clip: Option<&SharedClipMask>,
+) -> bool {
+    fill_opaque_rounded_rect_bands_impl::<false>(target, rect, color, radius, radius_y, transform, clip,
+        &mut FillInstrumentation::default())
+}
+
+fn fill_opaque_rounded_rect_bands_impl<const PROFILE: bool>(
+    target: &mut Pixmap, rect: Rect, color: Color, radius: [f32; 4], radius_y: [f32; 4],
+    transform: Transform, clip: Option<&SharedClipMask>, work: &mut FillInstrumentation<'_>,
 ) -> bool {
     if color.a != 255
         || transform.kx != 0.0
@@ -314,8 +608,11 @@ fn fill_opaque_rounded_rect_bands(
         || transform.sx <= 0.0
         || transform.sy <= 0.0
     {
-        return false;
+        return work.reject::<PROFILE>(if color.a != 255 { FillStat::RejectAlpha }
+            else if transform.kx != 0.0 || transform.ky != 0.0 { FillStat::RejectAffine }
+            else { FillStat::RejectScale });
     }
+    let (radius, radius_y) = reduce_corner_radii_xy(rect.w, rect.h, radius, radius_y);
     let top = rect.y * transform.sy + transform.ty;
     let bottom = rect.bottom() * transform.sy + transform.ty;
     let left = rect.x * transform.sx + transform.tx;
@@ -324,13 +621,13 @@ fn fill_opaque_rounded_rect_bands(
         .iter()
         .any(|v| !v.is_finite() || (v.round() - v).abs() > 0.0001)
     {
-        return false;
+        return work.reject::<PROFILE>(FillStat::RejectEdges);
     }
     let band = (radius_y.iter().copied().fold(0.0_f32, f32::max) * transform.sy).ceil() as i64;
     let top = top.round() as i64;
     let bottom = bottom.round() as i64;
     if band <= 0 || top + band >= bottom - band {
-        return false;
+        return work.reject::<PROFILE>(FillStat::RejectInterior);
     }
     let center_top = top + band;
     let center_bottom = bottom - band;
@@ -340,23 +637,81 @@ fn fill_opaque_rounded_rect_bands(
         rect.w,
         (center_bottom - center_top) as f32 / transform.sy,
     );
-    // The fast interior path requires a binary clip; keep antialiased clips on tiny-skia.
+    // The interior helper uses direct writes for binary coverage and bounded
+    // tiny-skia rasterization for antialiased coverage.
     let Some(path) = rounded_rect_path_corners_xy(rect.x, rect.y, rect.w, rect.h, radius, radius_y)
     else {
-        return false;
+        return work.reject::<PROFILE>(FillStat::RejectPath);
     };
     let tw = target.width() as usize;
     let th = target.height() as usize;
-    if let Some(clip) = mask {
-        if clip.data().len() != tw * th {
-            return false;
+    let mask = clip.map(|clip| clip.mask.as_ref());
+    if let Some(mask) = mask {
+        if mask.width() != target.width() || mask.height() != target.height() {
+            return work.reject::<PROFILE>(FillStat::RejectMask);
         }
     }
-    if !fill_opaque_aligned_rect(target, center, color, transform, mask) {
+    let Some(bounds) = fill_clip_bounds(clip, target.width(), target.height()) else { return true; };
+    let Some(bounds) = tiny_skia::IntRect::from_ltrb(
+        bounds.x().max(left.round() as i32), bounds.y().max(top as i32),
+        bounds.right().min(right.round() as i32), bounds.bottom().min(bottom as i32),
+    ) else { return true; };
+    // Keep the original full-width corner scan-conversion extent. Cropping
+    // the path itself changes tiny-skia's antialiasing at curved boundaries.
+    // Only mask copies are bounded by known coverage, never the rounded path.
+    let mut clipped_bands = Vec::new();
+    if let Some(mask) = mask {
+        for (start, end) in [(top, center_top), (center_bottom, bottom)] {
+            let band_start = start.clamp(0, th as i64) as usize;
+            let band_end = end.clamp(0, th as i64) as usize;
+            let start = band_start.max(bounds.y() as usize);
+            let end = band_end.min(bounds.bottom() as usize);
+            if start >= end || band_start >= band_end { continue; }
+            let x = bounds.x() as usize;
+            let width = bounds.width() as usize;
+            let Some(mut cropped_mask) = tiny_skia::Mask::new(tw as u32, (band_end - band_start) as u32)
+                else { return work.reject::<PROFILE>(FillStat::RejectAllocation); };
+            for y in start..end {
+                let source = y * tw + x;
+                let destination = (y - band_start) * tw + x;
+                cropped_mask.data_mut()[destination..destination + width]
+                    .copy_from_slice(&mask.data()[source..source + width]);
+                work.count::<PROFILE>(FillStat::CornerMaskBytes, width as u64);
+            }
+            clipped_bands.push((band_start, band_end, width * (end - start), cropped_mask));
+        }
+    }
+    if !fill_opaque_aligned_rect_impl::<PROFILE>(target, center, color, transform, clip, work) {
         return false;
     }
     let mut paint = Paint::default();
     paint.set_color(to_sk_color(&color));
+    if mask.is_some() {
+        for (start, end, copied_pixels, mask) in clipped_bands {
+            let mut local = transform;
+            local.ty -= start as f32;
+            #[cfg(test)]
+            CLIPPED_FILL_WORK.with(|work| {
+                let mut value = work.get();
+                value.corner_pixels += copied_pixels;
+                work.set(value);
+            });
+            #[cfg(not(test))]
+            let _ = copied_pixels;
+            if let Some(mut band_target) = tiny_skia::PixmapMut::from_bytes(
+                &mut target.data_mut()[start * tw * 4..end * tw * 4],
+                tw as u32, (end - start) as u32,
+            ) {
+                band_target.fill_path(&path, &paint, FillRule::Winding, local, Some(&mask));
+                if PROFILE {
+                    work.count::<PROFILE>(FillStat::RasterPixels,
+                        fill_area(rect, local, tw as u32, (end - start) as u32, None));
+                }
+            }
+        }
+        work.route::<PROFILE>(FillStat::Rounded);
+        return true;
+    }
     for (start, end) in [(top, center_top), (center_bottom, bottom)] {
         let start = start.clamp(0, th as i64) as usize;
         let end = end.clamp(0, th as i64) as usize;
@@ -372,18 +727,339 @@ fn fill_opaque_rounded_rect_bands(
         ) else {
             continue;
         };
-        let band_mask = mask.and_then(|clip| {
-            let mut cropped = tiny_skia::Mask::new(tw as u32, (end - start) as u32)?;
-            cropped
-                .data_mut()
-                .copy_from_slice(&clip.data()[start * tw..end * tw]);
-            Some(cropped)
-        });
         let mut local = transform;
         local.ty -= start as f32;
-        band_target.fill_path(&path, &paint, FillRule::Winding, local, band_mask.as_ref());
+        band_target.fill_path(&path, &paint, FillRule::Winding, local, None);
+        if PROFILE {
+            work.count::<PROFILE>(FillStat::RasterPixels,
+                fill_area(rect, local, tw as u32, (end - start) as u32, None));
+        }
     }
+    work.route::<PROFILE>(FillStat::Rounded);
     true
+}
+
+#[cfg(test)]
+mod replay_fill_profile_tests {
+    use super::*;
+
+    fn paint<const PROFILE: bool>(rect: Rect, color: Color, radius: [f32; 4], transform: Transform,
+        clip: Option<&SharedClipMask>) -> (Pixmap, FillWork) {
+        let mut pixels = Pixmap::new(16, 16).unwrap();
+        pixels.fill(SkColor::from_rgba8(30, 50, 80, 130));
+        let mut expected = pixels.clone();
+        let mut reference = Paint::default();
+        reference.set_color(to_sk_color(&color));
+        let mask = clip.map(|clip| clip.mask.as_ref());
+        if radius.iter().any(|r| *r > 0.5) {
+            let path = rounded_rect_path_corners_xy(rect.x, rect.y, rect.w, rect.h, radius, radius).unwrap();
+            expected.fill_path(&path, &reference, FillRule::Winding, transform, mask);
+        } else {
+            expected.fill_rect(SkRect::from_xywh(rect.x, rect.y, rect.w, rect.h).unwrap(),
+                &reference, transform, mask);
+        }
+        let mut work = FillWork::default();
+        paint_fill::<PROFILE>(&mut pixels, rect, color, radius, radius, transform, clip,
+            &mut FillInstrumentation { work: Some(&mut work) });
+        assert_fill_pixels_equal(&pixels, &expected, "profiling must not change fill semantics");
+        (pixels, work)
+    }
+
+    fn count(work: &FillWork, stat: FillStat) -> u64 { work.batch.stats[stat as usize].count }
+
+    #[test]
+    fn aligned_and_fractional_mask_routes_count_observed_work_exactly() {
+        let rect = Rect::new(0.0, 0.0, 16.0, 16.0);
+        let mut mask = tiny_skia::Mask::new(16, 16).unwrap();
+        for y in 1..3 { mask.data_mut()[y * 16 + 1..y * 16 + 5].fill(255); }
+        let mut clip = SharedClipMask { id: 0, mask: Arc::new(mask),
+            coverage: tiny_skia::IntRect::from_xywh(1, 1, 4, 2) };
+        let (_, aligned) = paint::<true>(rect, Color::rgb(20, 80, 120), [0.0; 4],
+            Transform::identity(), Some(&clip));
+        assert_eq!(aligned.route, FillStat::Aligned);
+        assert_eq!(count(&aligned, FillStat::MaskBytes), 8);
+        assert_eq!(count(&aligned, FillStat::DirectPixels), 8);
+        assert_eq!(count(&aligned, FillStat::RasterPixels), 0);
+        Arc::get_mut(&mut clip.mask).unwrap().data_mut()[17] = 127;
+        let (_, fractional) = paint::<true>(rect, Color::rgb(20, 80, 120), [0.0; 4],
+            Transform::identity(), Some(&clip));
+        assert_eq!(fractional.route, FillStat::FractionalMask);
+        assert_eq!(count(&fractional, FillStat::MaskBytes), 2);
+        assert_eq!(count(&fractional, FillStat::DirectPixels), 0);
+        assert_eq!(count(&fractional, FillStat::RasterPixels), 8);
+        assert_eq!(fill_area(rect, Transform::identity(), 16, 16, None), 256);
+        assert_eq!(fill_area(rect, Transform::identity(), 16, 16, Some(&clip)), 8);
+    }
+
+    #[test]
+    fn rejection_routes_and_rounded_bands_preserve_exact_pixels() {
+        let rect = Rect::new(1.0, 1.0, 6.0, 6.0);
+        for (color, transform, reason) in [
+            (Color::rgba(20, 80, 120, 100), Transform::identity(), FillStat::RejectAlpha),
+            (Color::rgb(20, 80, 120), Transform::from_translate(0.25, 0.5), FillStat::RejectEdges),
+            (Color::rgb(20, 80, 120), Transform::from_row(1.0, 0.1, 0.2, 1.0, 0.0, 0.0), FillStat::RejectAffine),
+            (Color::rgb(20, 80, 120), Transform::from_row(-1.0, 0.0, 0.0, 1.0, 10.0, 0.0), FillStat::RejectScale),
+        ] {
+            let (_, work) = paint::<true>(rect, color, [0.0; 4], transform, None);
+            assert_eq!(work.route, FillStat::GenericRect);
+            assert_eq!(count(&work, reason), 1);
+            assert_eq!(count(&work, FillStat::DirectPixels), 0);
+            assert_eq!(count(&work, FillStat::RasterPixels), fill_area(rect, transform, 16, 16, None));
+        }
+        let (_, rounded) = paint::<true>(rect, Color::rgb(20, 80, 120), [1.0; 4], Transform::identity(), None);
+        assert_eq!(rounded.route, FillStat::Rounded);
+        assert_eq!(count(&rounded, FillStat::DirectPixels), 24);
+        assert_eq!(count(&rounded, FillStat::RasterPixels), 12);
+        let (_, generic) = paint::<true>(rect, Color::rgba(20, 80, 120, 100), [1.0; 4], Transform::identity(), None);
+        assert_eq!(generic.route, FillStat::GenericRounded);
+        assert_eq!(count(&generic, FillStat::RejectAlpha), 1);
+    }
+
+    #[test]
+    fn disabled_specialization_leaves_instrumentation_untouched() {
+        assert!(ReplayFillProfile::new_if(false, 16, 16, 1.0, Some(Rect::new(1.0, 1.0, 4.0, 2.0))).is_none());
+        for (color, radius, transform) in [
+            (Color::rgb(20, 80, 120), [0.0; 4], Transform::identity()),
+            (Color::rgb(20, 80, 120), [1.0; 4], Transform::identity()),
+            (Color::rgba(20, 80, 120, 100), [0.0; 4], Transform::from_translate(0.25, 0.5)),
+        ] {
+            let (_, work) = paint::<false>(Rect::new(1.0, 1.0, 6.0, 6.0), color, radius, transform, None);
+            assert_eq!(work.route, FillStat::Empty);
+            assert!(work.batch.stats.iter().all(|timing|
+                timing.count == 0 && timing.total_ns == 0 && timing.max_ns == 0));
+        }
+        // The production disabled path passes only this empty handle, never a
+        // FillWork/Timing array; generic specialization ignores even a live one.
+        assert!(FillInstrumentation::default().work.is_none());
+    }
+
+    #[test]
+    fn slow_fill_samples_obey_threshold_and_keep_only_the_slowest() {
+        let sample = SlowFill { command: 0, background_color: false, route: FillStat::Aligned,
+            elapsed: std::time::Duration::ZERO, rect: Rect::new(0.0, 0.0, 4.0, 2.0),
+            transform: Transform::identity(), alpha: 255, radii: ([0.0; 4], [0.0; 4]),
+            target: (16, 16), support: None, geometry_pixels: 8, support_pixels: 8, raster_pixels: 0 };
+        let mut samples = [None; MAX_SLOW_FILL_SAMPLES];
+        remember_slow_fill(&mut samples, sample);
+        assert!(samples.iter().all(Option::is_none));
+        for index in 0..MAX_SLOW_FILL_SAMPLES + 2 {
+            remember_slow_fill(&mut samples, SlowFill { command: index,
+                elapsed: SLOW_FILL_MIN_DURATION * (index as u32 + 1), ..sample });
+        }
+        assert_eq!(samples.iter().flatten().count(), MAX_SLOW_FILL_SAMPLES);
+        assert!(samples.iter().flatten().all(|sample| sample.command >= 2));
+    }
+}
+
+#[cfg(test)]
+mod clipped_fill_coverage_tests {
+    use super::*;
+
+    fn reference<R>(full: bool, run: impl FnOnce() -> R) -> (R, ClippedFillWork) {
+        struct Restore(bool, ClippedFillWork);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                CLIPPED_FILL_FULL_BOUNDS.with(|flag| flag.set(self.0));
+                CLIPPED_FILL_WORK.with(|work| work.set(self.1));
+            }
+        }
+        let _restore = Restore(CLIPPED_FILL_FULL_BOUNDS.with(|flag| flag.replace(full)),
+            CLIPPED_FILL_WORK.with(|work| work.replace(ClippedFillWork::default())));
+        let value = run();
+        (value, CLIPPED_FILL_WORK.with(|work| work.get()))
+    }
+
+    fn binary_clip(width: u32, height: u32, region: tiny_skia::IntRect) -> SharedClipMask {
+        let mut mask = tiny_skia::Mask::new(width, height).unwrap();
+        for y in region.y() as usize..region.bottom() as usize {
+            mask.data_mut()[y * width as usize + region.x() as usize
+                ..y * width as usize + region.right() as usize].fill(255);
+        }
+        SharedClipMask { id: 0, mask: Arc::new(mask), coverage: Some(region) }
+    }
+
+    fn canvas(width: u32, height: u32) -> Pixmap {
+        let mut pixels = Pixmap::new(width, height).unwrap();
+        pixels.fill(tiny_skia::Color::from_rgba8(31, 67, 103, 173));
+        pixels
+    }
+
+    fn unchanged_outside(before: &Pixmap, after: &Pixmap, region: tiny_skia::IntRect) {
+        for y in 0..before.height() as usize {
+            for x in 0..before.width() as usize {
+                if x < region.x() as usize || x >= region.right() as usize
+                    || y < region.y() as usize || y >= region.bottom() as usize
+                {
+                    let start = (y * before.width() as usize + x) * 4;
+                    assert_eq!(&before.data()[start..start + 4], &after.data()[start..start + 4],
+                        "outside coverage at {x},{y}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn clipped_fill_coverage_bounds_mask_checks_and_paint_work() {
+        let region = tiny_skia::IntRect::from_xywh(350, 230, 16, 12).unwrap();
+        let clip = binary_clip(768, 512, region);
+        let color = Color::rgb(17, 87, 153);
+        let run = |full| reference(full, || {
+            let mut pixels = canvas(768, 512);
+            assert!(fill_opaque_aligned_rect(&mut pixels, Rect::new(0.0, 0.0, 768.0, 512.0),
+                color, Transform::identity(), Some(&clip)));
+            pixels
+        });
+        let actual = run(false);
+        let expected = run(true);
+        assert_fill_pixels_equal(&actual.0, &expected.0, "aligned coverage count fixture");
+        assert_eq!(actual.1.mask_test_pixels, 192);
+        assert_eq!(actual.1.paint_pixels, 192);
+        assert_eq!(expected.1.mask_test_pixels, 393_216);
+        assert_eq!(expected.1.paint_pixels, 393_216);
+        unchanged_outside(&canvas(768, 512), &actual.0, region);
+    }
+
+    #[test]
+    fn clipped_fill_coverage_preserves_dpr_translation_and_rounded_pixels() {
+        for scale in [1.0, 1.5, 2.0, 3.0] {
+            let width = (128.0 * scale) as u32;
+            let height = (96.0 * scale) as u32;
+            let rect = Rect::new(2.0, 4.0, 100.0, 60.0);
+            let radius = [8.0, 5.0, 7.0, 3.0];
+            let radius_y = [4.0, 9.0, 2.0, 6.0];
+            let mut transform = Transform::from_scale(scale, scale);
+            transform.tx = 4.0;
+            transform.ty = 6.0;
+            let left = (2.0 * scale + 4.0) as i32;
+            let top = (4.0 * scale + 6.0) as i32;
+            let right = (102.0 * scale + 4.0) as i32;
+            let bottom = (64.0 * scale + 6.0) as i32;
+            for region in [
+                tiny_skia::IntRect::from_xywh(left + 1, top + 1, 20, 14).unwrap(),
+                tiny_skia::IntRect::from_xywh(right - 20, bottom - 14, 20, 14).unwrap(),
+                tiny_skia::IntRect::from_xywh(left + 30, top + 25, 16, 12).unwrap(),
+                tiny_skia::IntRect::from_ltrb(left, top, right, bottom).unwrap(),
+            ] {
+                for rounded in [false, true] {
+                    let clip = binary_clip(width, height, region);
+                    let color = Color::rgb(17, 87, 153);
+                    let before = canvas(width, height);
+                    let mut actual = canvas(width, height);
+                    let mut expected = canvas(width, height);
+                    let mut paint = Paint::default();
+                    paint.set_color(to_sk_color(&color));
+                    if rounded {
+                        let path = rounded_rect_path_corners_xy(rect.x, rect.y, rect.w, rect.h,
+                            radius, radius_y).unwrap();
+                        expected.fill_path(&path, &paint, FillRule::Winding, transform, Some(&clip.mask));
+                        assert!(fill_opaque_rounded_rect_bands(&mut actual, rect, color,
+                            radius, radius_y, transform, Some(&clip)));
+                    } else {
+                        expected.fill_rect(SkRect::from_xywh(rect.x, rect.y, rect.w, rect.h).unwrap(),
+                            &paint, transform, Some(&clip.mask));
+                        assert!(fill_opaque_aligned_rect(&mut actual, rect, color, transform, Some(&clip)));
+                    }
+                    assert_fill_pixels_equal(&actual, &expected, &format!("scale={scale} rounded={rounded}"));
+                    unchanged_outside(&before, &actual, region);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn clipped_fill_coverage_rounded_corner_work_is_local() {
+        let region = tiny_skia::IntRect::from_xywh(5, 5, 16, 12).unwrap();
+        let clip = binary_clip(768, 512, region);
+        let run = |full| reference(full, || {
+            let mut pixels = canvas(768, 512);
+            assert!(fill_opaque_rounded_rect_bands(&mut pixels, Rect::new(0.0, 0.0, 768.0, 512.0),
+                Color::rgb(17, 87, 153), [32.0; 4], [32.0; 4], Transform::identity(), Some(&clip)));
+            pixels
+        });
+        let actual = run(false);
+        let expected = run(true);
+        assert_fill_pixels_equal(&actual.0, &expected.0, "rounded corner coverage count fixture");
+        assert_eq!(actual.1.mask_test_pixels, 0);
+        assert_eq!(actual.1.corner_pixels, 192);
+        assert_eq!(expected.1.corner_pixels, 49_152);
+        unchanged_outside(&canvas(768, 512), &actual.0, region);
+    }
+
+    #[test]
+    fn clipped_fill_coverage_fractional_alpha_matches_canonical_raster() {
+        let region = tiny_skia::IntRect::from_xywh(30, 35, 16, 12).unwrap();
+        let mut clip = binary_clip(128, 96, region);
+        Arc::get_mut(&mut clip.mask).unwrap().data_mut()[40 * 128 + 35] = 127;
+        let rect = Rect::new(2.0, 4.0, 100.0, 60.0);
+        let color = Color::rgb(17, 87, 153);
+        for rounded in [false, true] {
+            let before = canvas(128, 96);
+            let mut pixels = canvas(128, 96);
+            let mut expected = canvas(128, 96);
+            let mut paint = Paint::default();
+            paint.set_color(to_sk_color(&color));
+            if rounded {
+                let path = rounded_rect_path_corners_xy(rect.x, rect.y, rect.w, rect.h,
+                    [8.0; 4], [8.0; 4]).unwrap();
+                expected.fill_path(&path, &paint, FillRule::Winding,
+                    Transform::identity(), Some(&clip.mask));
+            } else {
+                expected.fill_rect(SkRect::from_xywh(rect.x, rect.y, rect.w, rect.h).unwrap(),
+                    &paint, Transform::identity(), Some(&clip.mask));
+            }
+            let (_, work) = reference(false, || {
+                let accepted = if rounded {
+                    fill_opaque_rounded_rect_bands(&mut pixels, rect, color, [8.0; 4], [8.0; 4],
+                        Transform::identity(), Some(&clip))
+                } else {
+                    fill_opaque_aligned_rect(&mut pixels, rect, color, Transform::identity(), Some(&clip))
+                };
+                assert!(accepted);
+            });
+            assert_fill_pixels_equal(&pixels, &expected, "fractional coverage destination");
+            unchanged_outside(&before, &pixels, region);
+            assert_eq!(work.paint_pixels, 16 * 12);
+            assert_eq!(work.corner_pixels, 0);
+        }
+        // Fractional coverage confined to a corner remains handled by the
+        // original rounded path, not the binary-only interior fast path.
+        let region = tiny_skia::IntRect::from_xywh(2, 4, 12, 8).unwrap();
+        let mut clip = binary_clip(128, 96, region);
+        Arc::get_mut(&mut clip.mask).unwrap().data_mut()[7 * 128 + 6] = 127;
+        let mut actual = canvas(128, 96);
+        let mut expected = canvas(128, 96);
+        let mut paint = Paint::default();
+        paint.set_color(to_sk_color(&color));
+        let path = rounded_rect_path_corners_xy(rect.x, rect.y, rect.w, rect.h, [8.0; 4], [8.0; 4]).unwrap();
+        expected.fill_path(&path, &paint, FillRule::Winding, Transform::identity(), Some(&clip.mask));
+        assert!(fill_opaque_rounded_rect_bands(&mut actual, rect, color, [8.0; 4], [8.0; 4],
+            Transform::identity(), Some(&clip)));
+        assert_fill_pixels_equal(&actual, &expected, "fractional corner coverage");
+    }
+
+    #[test]
+    fn clipped_fill_coverage_empty_clip_and_unsupported_transforms_preserve_pixels() {
+        let clip = SharedClipMask { id: 0, mask: Arc::new(tiny_skia::Mask::new(128, 96).unwrap()), coverage: None };
+        let rect = Rect::new(2.0, 4.0, 100.0, 60.0);
+        let before = canvas(128, 96);
+        let mut pixels = canvas(128, 96);
+        let (_, work) = reference(false, || {
+            assert!(fill_opaque_aligned_rect(&mut pixels, rect, Color::rgb(1, 2, 3),
+                Transform::identity(), Some(&clip)));
+            assert!(fill_opaque_rounded_rect_bands(&mut pixels, rect, Color::rgb(1, 2, 3),
+                [8.0; 4], [8.0; 4], Transform::identity(), Some(&clip)));
+        });
+        assert_fill_pixels_equal(&pixels, &before, "empty coverage");
+        assert_eq!(work.mask_test_pixels + work.paint_pixels + work.corner_pixels, 0);
+        let mut skew = Transform::identity();
+        skew.kx = 0.25;
+        for transform in [Transform::from_translate(0.25, 0.5), skew, Transform::from_scale(-1.0, 1.0)] {
+            assert!(!fill_opaque_aligned_rect(&mut pixels, rect, Color::rgb(1, 2, 3), transform, None));
+            assert!(!fill_opaque_rounded_rect_bands(&mut pixels, rect, Color::rgb(1, 2, 3),
+                [8.0; 4], [8.0; 4], transform, None));
+            assert_fill_pixels_equal(&pixels, &before, "unsupported transform");
+        }
+    }
 }
 
 fn blit_opaque_scaled_image(
@@ -1941,46 +2617,123 @@ struct ShadowRasterKey {
     color: [u8; 4],
 }
 
+fn shadow_key_fingerprint(key: &ShadowRasterKey) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hash = std::collections::hash_map::DefaultHasher::new();
+    key.hash(&mut hash);
+    hash.finish()
+}
+
 #[derive(Default)]
 struct ShadowRasterCache {
-    entries: HashMap<ShadowRasterKey, (Arc<Pixmap>, u64)>,
+    entries: HashMap<ShadowRasterKey, (Arc<Pixmap>, u64, ShadowRasterInfo)>,
     bytes: usize,
     access: u64,
+}
+
+#[derive(Clone, Copy)]
+struct ShadowRasterInfo {
+    offset: (i32, i32),
+    interior: Option<tiny_skia::IntRect>,
 }
 
 impl ShadowRasterCache {
     const MAX_BYTES: usize = 32 * 1024 * 1024;
     const MAX_ENTRY_BYTES: usize = 8 * 1024 * 1024;
+    const MAX_ENTRIES: usize = 128;
 
-    fn get(&mut self, key: &ShadowRasterKey) -> Option<Arc<Pixmap>> {
+    fn get(&mut self, key: &ShadowRasterKey) -> Option<(Arc<Pixmap>, ShadowRasterInfo)> {
         self.access = self.access.wrapping_add(1);
-        let (pixmap, last_access) = self.entries.get_mut(key)?;
+        let (pixmap, last_access, offset) = self.entries.get_mut(key)?;
         *last_access = self.access;
-        Some(pixmap.clone())
+        Some((pixmap.clone(), *offset))
     }
 
-    fn insert(&mut self, key: ShadowRasterKey, pixmap: Arc<Pixmap>) {
+    #[cfg(test)]
+    fn insert(&mut self, key: ShadowRasterKey, pixmap: Arc<Pixmap>, offset: (i32, i32)) {
+        self.insert_with_info(key, pixmap, ShadowRasterInfo { offset, interior: None });
+    }
+
+    fn insert_with_info(&mut self, key: ShadowRasterKey, pixmap: Arc<Pixmap>, info: ShadowRasterInfo) {
+        let sample = crate::profile::is_enabled()
+            .then(|| (crate::profile::epoch(), std::time::Instant::now()));
         let bytes = pixmap.data().len();
         if bytes > Self::MAX_ENTRY_BYTES {
+            if let Some((epoch, started)) = sample {
+                let elapsed = started.elapsed();
+                crate::profile::record_resource_for(epoch, "shadow-cache-admission",
+                    &format!("key:{:016x} raster:{}x{} phase_bits:{:08x},{:08x}",
+                        shadow_key_fingerprint(&key), key.size[0], key.size[1],
+                        key.transform[4], key.transform[5]),
+                    "entry-byte-limit", bytes, elapsed);
+            }
             return;
         }
-        while self.bytes + bytes > Self::MAX_BYTES {
+        if let Some((old, _, _)) = self.entries.remove(&key) {
+            self.bytes -= old.data().len();
+        }
+        let mut evicted_entries = 0usize;
+        let mut evicted_bytes = 0usize;
+        let mut first_evicted_key = None;
+        let byte_pressure = self.bytes + bytes > Self::MAX_BYTES;
+        let entry_pressure = self.entries.len() >= Self::MAX_ENTRIES;
+        while self.bytes + bytes > Self::MAX_BYTES || self.entries.len() >= Self::MAX_ENTRIES {
             let Some(oldest) = self
                 .entries
                 .iter()
-                .min_by_key(|(_, (_, access))| *access)
+                .min_by_key(|(_, (_, access, _))| *access)
                 .map(|(key, _)| *key)
             else {
                 break;
             };
-            if let Some((old, _)) = self.entries.remove(&oldest) {
+            if let Some((old, _, _)) = self.entries.remove(&oldest) {
                 self.bytes -= old.data().len();
+                if sample.is_some() {
+                    evicted_entries += 1;
+                    evicted_bytes += old.data().len();
+                    first_evicted_key.get_or_insert(oldest);
+                }
             }
         }
         self.access = self.access.wrapping_add(1);
         self.bytes += bytes;
-        self.entries.insert(key, (pixmap, self.access));
+        self.entries.insert(key, (pixmap, self.access, info));
+        if let Some((epoch, started)) = sample.filter(|_| evicted_entries != 0) {
+            let elapsed = started.elapsed();
+            let reason = match (byte_pressure, entry_pressure) {
+                (true, true) => "byte-and-entry-limit",
+                (true, false) => "byte-limit",
+                _ => "entry-limit",
+            };
+            crate::profile::record_resource_for(epoch, "shadow-cache-eviction",
+                &format!(
+                    "insert_key:{:016x} first_evicted_key:{:016x} evicted:{evicted_entries} raster:{}x{} phase_bits:{:08x},{:08x} cache_entries:{} cache_bytes:{}",
+                    shadow_key_fingerprint(&key),
+                    first_evicted_key.as_ref().map_or(0, shadow_key_fingerprint),
+                    key.size[0], key.size[1], key.transform[4], key.transform[5],
+                    self.entries.len(), self.bytes,
+                ), reason, evicted_bytes, elapsed);
+        }
     }
+}
+
+fn compact_shadow_raster(pixmap: Pixmap) -> (Arc<Pixmap>, (i32, i32)) {
+    #[cfg(test)]
+    if FULL_SHADOW_CACHE_SURFACE.with(|full| full.get()) {
+        return (Arc::new(pixmap), (0, 0));
+    }
+    // Crop only the completed effect. Filtering/resampling never observes a
+    // changed input boundary, and the final blit retains its device origin.
+    if let Some(region) = layer_alpha_region(&pixmap) {
+        if (region.width() != pixmap.width() || region.height() != pixmap.height())
+            && let Some(cropped) = pixmap.clone_rect(region)
+        {
+            return (Arc::new(cropped), (region.x(), region.y()));
+        }
+    } else if let Some(empty) = Pixmap::new(1, 1) {
+        return (Arc::new(empty), (0, 0));
+    }
+    (Arc::new(pixmap), (0, 0))
 }
 
 thread_local! {
@@ -1999,6 +2752,8 @@ fn shaped_text_key(
     letter_spacing: f32,
     word_spacing: f32,
     small_caps: bool,
+    font_features: Option<&cosmic_text::FontFeatures>,
+    synthesis: FontSynthesis,
 ) -> u64 {
     use std::hash::{Hash, Hasher};
     let mut h = std::collections::hash_map::DefaultHasher::new();
@@ -2012,7 +2767,23 @@ fn shaped_text_key(
     letter_spacing.to_bits().hash(&mut h);
     word_spacing.to_bits().hash(&mut h);
     small_caps.hash(&mut h);
+    font_features.hash(&mut h);
+    synthesis.hash(&mut h);
     h.finish()
+}
+
+struct CachedTextBuffer {
+    buffer: Buffer,
+    raster_options: HashMap<fontdb::ID, GlyphRasterOptions>,
+}
+
+impl std::ops::Deref for CachedTextBuffer {
+    type Target = Buffer;
+    fn deref(&self) -> &Buffer { &self.buffer }
+}
+
+impl std::ops::DerefMut for CachedTextBuffer {
+    fn deref_mut(&mut self) -> &mut Buffer { &mut self.buffer }
 }
 
 fn shape_control_text(
@@ -2025,7 +2796,11 @@ fn shape_control_text(
     word_spacing: f32,
     scale: f32,
     layout: Option<super::display_list::ControlTextLayout>,
-) -> Buffer {
+    font_features: Option<&cosmic_text::FontFeatures>,
+    synthesis: FontSynthesis,
+) -> CachedTextBuffer {
+    let feature_attrs = font_features.map(|features| attrs.clone().font_features(features.clone()));
+    let attrs = feature_attrs.as_ref().unwrap_or(attrs);
     let mut buffer = Buffer::new(font_system, metrics);
     buffer.set_size(font_system, layout.map(|layout| layout.width * scale), None);
     buffer.set_wrap(
@@ -2049,11 +2824,14 @@ fn shape_control_text(
     pieces.push((rest, attrs.clone()));
     let spans: Vec<_> = pieces
         .iter()
-        .flat_map(|(s, a)| crate::layout::inline_layout::css_font_spans(font_system, s, family, a))
+        .flat_map(|(s, a)| crate::layout::inline_layout::resolved_css_font_spans(font_system, s, family, a, synthesis))
         .collect();
+    for span in &spans {
+        crate::fonts::prepare_variable_weight(font_system, &span.attrs.as_attrs());
+    }
     buffer.set_rich_text(
         font_system,
-        spans.iter().map(|(s, a)| (*s, a.as_attrs())),
+        spans.iter().map(|span| (span.text, span.attrs.as_attrs())),
         attrs,
         Shaping::Advanced,
         None,
@@ -2073,7 +2851,46 @@ fn shape_control_text(
         }
     }
     buffer.shape_until_scroll(font_system, false);
-    buffer
+    let mut raster_options = HashMap::new();
+    for glyph in buffer.layout_runs().flat_map(|run| run.glyphs.iter()) {
+        raster_options.entry(glyph.font_id).or_insert_with(||
+            crate::layout::inline_layout::resolve_shaped_glyph_synthesis(font_system,
+                glyph.physical((0.0, 0.0), 1.0).cache_key, &spans, attrs.weight, attrs.style, synthesis));
+    }
+    CachedTextBuffer { buffer, raster_options }
+}
+
+#[test]
+fn explicit_font_features_distinguish_empty_and_small_cap_shape_keys() {
+    let mut disabled = cosmic_text::FontFeatures::new();
+    disabled.disable(cosmic_text::FeatureTag::STANDARD_LIGATURES);
+    let mut enabled = cosmic_text::FontFeatures::new();
+    enabled.enable(cosmic_text::FeatureTag::STANDARD_LIGATURES);
+    for text in ["", "office"] {
+        for small_caps in [false, true] {
+            let key = |features| shaped_text_key(text, 16.0, 20.0, 400, 0,
+                "sans-serif", 100.0, 0.0, 0.0, small_caps, features, FontSynthesis::default());
+            assert_ne!(key(None), key(Some(&disabled)));
+            assert_ne!(key(Some(&disabled)), key(Some(&enabled)));
+            assert_eq!(key(Some(&disabled)), key(Some(&disabled.clone())));
+        }
+    }
+}
+
+#[test]
+fn control_feature_metadata_changes_retained_and_shaping_identity() {
+    let fonts = FontSystem::new();
+    let style = crate::types::ComputedStyle::default();
+    let typography = super::display_list_builder::control_typography(&style, 16.0, 16.0);
+    let mut changed = typography.clone();
+    let mut features = cosmic_text::FontFeatures::new();
+    features.disable(cosmic_text::FeatureTag::STANDARD_LIGATURES);
+    changed.font_features = Some(Arc::new(features));
+    assert_ne!(typography, changed);
+    for text in ["", "office"] {
+        assert_ne!(control_text_key(&fonts, text, &typography, 20.0, 1.0),
+            control_text_key(&fonts, text, &changed, 20.0, 1.0));
+    }
 }
 
 fn control_text_key(
@@ -2088,7 +2905,7 @@ fn control_text_key(
     control_layout_key(
         shaped_text_key(
             text,
-            (typography.font_size * size_adjust * scale).max(1.0),
+            (typography.font_size * size_adjust * scale).max(0.0),
             (line_height * scale).max(1.0),
             typography.font_weight,
             typography.font_style,
@@ -2097,6 +2914,8 @@ fn control_text_key(
             typography.letter_spacing,
             typography.word_spacing,
             false,
+            typography.font_features.as_deref(),
+            typography.font_synthesis,
         ),
         typography.layout,
         scale,
@@ -2118,6 +2937,85 @@ fn control_layout_key(
     hasher.finish()
 }
 
+fn with_zero_control_layout<R>(
+    fonts: &mut FontSystem,
+    text: &str,
+    typography: &super::display_list::PlaceholderTypography,
+    line_height: f32,
+    scale: f32,
+    read: impl FnOnce(&crate::types::WebCore) -> R,
+) -> R {
+    thread_local! {
+        static ZERO: std::cell::RefCell<(Option<crate::layout::inline_layout::FontCacheScope>,
+            std::collections::HashMap<u64, crate::types::WebCore>)> = Default::default();
+    }
+    let key = control_text_key(fonts, text, typography, line_height, scale);
+    let scope = crate::layout::inline_layout::font_cache_scope(fonts);
+    ZERO.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        if cache.0 != Some(scope) || cache.1.len() >= 128 {
+            cache.0 = Some(scope);
+            cache.1.clear();
+        }
+        let node = cache.1.entry(key).or_insert_with(|| {
+            // Use the ordinary inline engine, including its zero-glyph spacing/caret path.
+            let mut node = crate::types::WebCore::new("div");
+            let style = std::sync::Arc::make_mut(&mut node.style);
+            style.display = crate::types::Display::Block;
+            style.font_size = crate::types::CssLength::Px(0.0);
+            style.line_height = crate::types::CssLength::Px(line_height);
+            style.font_family = typography.font_family.clone();
+            style.letter_spacing = crate::types::CssLength::Px(typography.letter_spacing);
+            style.word_spacing = crate::types::CssLength::Px(typography.word_spacing);
+            style.white_space = if typography.layout.is_some_and(|layout| layout.wrap != cosmic_text::Wrap::None) {
+                crate::types::WhiteSpace::PreWrap
+            } else { crate::types::WhiteSpace::Pre };
+            if let Some(layout) = typography.layout {
+                style.text_align = match layout.align {
+                    cosmic_text::Align::Right => crate::types::TextAlign::Right,
+                    cosmic_text::Align::Center => crate::types::TextAlign::Center,
+                    _ => crate::types::TextAlign::Left,
+                };
+                if layout.wrap == cosmic_text::Wrap::Glyph {
+                    style.word_break = crate::types::WordBreak::BreakAll;
+                }
+            }
+            let mut child = crate::types::WebCore::new("#text");
+            child.text = text.to_string();
+            child.style = node.style.clone();
+            std::sync::Arc::make_mut(&mut child.style).display = crate::types::Display::Inline;
+            node.children.push(child);
+            let mut engine = crate::layout::LayoutEngine::new();
+            engine.font_system = Some(fonts as *mut _);
+            engine.scale = scale;
+            let width = typography.layout.map_or(1_000_000.0, |layout| layout.width);
+            engine.layout_inline(&mut node, width, 0.0, 0.0, 0.0, 16.0);
+            node
+        });
+        read(node)
+    })
+}
+
+#[test]
+fn zero_font_control_geometry_uses_shared_inline_spacing() {
+    let mut fonts = webcanvas::fonts::bootstrap_font_system();
+    let mut style = crate::types::ComputedStyle::default();
+    style.font_size = crate::types::CssLength::Px(0.0);
+    style.line_height = crate::types::CssLength::Px(24.0);
+    style.letter_spacing = crate::types::CssLength::Px(3.0);
+    style.word_spacing = crate::types::CssLength::Px(5.0);
+    let typography = super::display_list_builder::control_typography(&style, 0.0, 16.0);
+    for scale in [1.0, 2.0] {
+        with_zero_control_layout(&mut fonts, "AB C", &typography, 24.0, scale, |node| {
+            assert_eq!(node.children[0].style.display, crate::types::Display::Inline);
+            assert_eq!(node.layout.line_cache.len(), 1);
+        });
+        assert_eq!(painted_control_cursor(&mut fonts, "AB C", 4, &typography, 24.0, scale), Some((17.0, 0.0)));
+        assert_eq!(painted_control_extent(&mut fonts, "AB C", &typography, 24.0, scale), (17.0, 24.0));
+        assert_eq!(painted_control_hit(&mut fonts, "AB C", &typography, 24.0, scale, (13.9, 12.0)), Some(3));
+    }
+}
+
 /// Read the caret from the paint shaping model, even on a different replay thread.
 pub(super) fn painted_control_cursor(
     font_system: &mut FontSystem,
@@ -2128,6 +3026,14 @@ pub(super) fn painted_control_cursor(
     scale: f32,
 ) -> Option<(f32, f32)> {
     use cosmic_text::Edit;
+    if typography.font_size <= 0.0 {
+        return with_zero_control_layout(font_system, text, typography, line_height, scale, |node| {
+            let offset = text.char_indices().nth(character_index).map_or(text.len(), |(at, _)| at);
+            let line = node.layout.line_cache.iter().find(|line| offset <= line.text_start + line.text_length)
+                .or_else(|| node.layout.line_cache.last())?;
+            Some((crate::layout::hit_test::get_caret_x(text, &node.layout.inline_runs, line, offset), line.y))
+        });
+    }
     if text.is_empty() {
         let x = typography.layout.map_or(0.0, |layout| match layout.align {
             cosmic_text::Align::Right => layout.width,
@@ -2144,17 +3050,17 @@ pub(super) fn painted_control_cursor(
     let index = prefix.rsplit('\n').next().unwrap_or_default().len();
     SHAPED.with(|cell| {
         let mut cache = cell.borrow_mut();
-        let faces = font_system.db().len();
-        if cache.0 != faces || cache.1.len() > 8192 {
+        let scope = crate::layout::inline_layout::font_cache_scope(font_system);
+        if cache.0 != Some(scope) || cache.1.len() > 8192 {
             cache.1.clear();
-            cache.0 = faces;
+            cache.0 = Some(scope);
         }
         if !cache.1.contains_key(&key) {
             let resolved = crate::layout::inline_layout::resolve_css_family(
                 font_system,
                 &typography.font_family,
             );
-            let font_size = (typography.font_size * size_adjust * scale).max(1.0);
+            let font_size = (typography.font_size * size_adjust * scale).max(f32::MIN_POSITIVE);
             let attrs = Attrs::new()
                 .family(resolved.as_family())
                 .weight(CTextWeight(typography.font_weight))
@@ -2177,11 +3083,13 @@ pub(super) fn painted_control_cursor(
                 typography.word_spacing,
                 scale,
                 typography.layout,
+                typography.font_features.as_deref(),
+                typography.font_synthesis,
             );
             cache.1.insert(key, buffer);
         }
         let buffer = cache.1.get_mut(&key)?;
-        let mut editor = cosmic_text::Editor::new(buffer);
+        let mut editor = cosmic_text::Editor::new(&mut buffer.buffer);
         editor.set_cursor(cosmic_text::Cursor::new(line, index));
         editor
             .cursor_position()
@@ -2199,6 +3107,14 @@ pub(super) fn painted_control_hit(
 ) -> Option<usize> {
     if text.is_empty() {
         return Some(0);
+    }
+    if typography.font_size <= 0.0 {
+        return with_zero_control_layout(font_system, text, typography, line_height, scale, |node| {
+            let line = node.layout.line_cache.iter().rev().find(|line| point.1 >= line.y)
+                .or_else(|| node.layout.line_cache.first())?;
+            let byte = crate::layout::hit_test::get_offset_from_x(text, &node.layout.inline_runs, line, point.0);
+            Some(text[..byte].chars().count())
+        });
     }
     // Populate the same bounded shaping cache used by caret and value paint.
     painted_control_cursor(font_system, text, 0, typography, line_height, scale)?;
@@ -2254,6 +3170,13 @@ pub(crate) fn painted_control_extent(
     if text.is_empty() {
         return (0.0, line_height);
     }
+    if typography.font_size <= 0.0 {
+        return with_zero_control_layout(font_system, text, typography, line_height, scale, |node| {
+            node.layout.line_cache.iter().fold((0.0_f32, line_height), |(width, height), line| {
+                (width.max(line.width), height.max(line.y + line.height))
+            })
+        });
+    }
     painted_control_cursor(font_system, text, 0, typography, line_height, scale);
     let key = control_text_key(font_system, text, typography, line_height, scale);
     SHAPED.with(|cell| {
@@ -2290,6 +3213,17 @@ pub(super) fn painted_control_vertical_motion(
         scale,
     )?;
     let key = control_text_key(font_system, text, typography, line_height, scale);
+    if typography.font_size <= 0.0 {
+        return with_zero_control_layout(font_system, text, typography, line_height, scale, |node| {
+            let index = node.layout.line_cache.iter().position(|line| (line.y - y).abs() < f32::EPSILON)?;
+            let next = if down { index.checked_add(1)? } else { index.checked_sub(1)? };
+            let line = node.layout.line_cache.get(next)?;
+            let goal = previous.filter(|(index, old_key, _)| *index == character_index && *old_key == key)
+                .and_then(|(_, _, goal)| goal).unwrap_or(x * scale);
+            let byte = crate::layout::hit_test::get_offset_from_x(text, &node.layout.inline_runs, line, goal / scale);
+            Some((text[..byte].chars().count(), key, Some(goal)))
+        });
+    }
     if text.is_empty() {
         return Some((0, key, None));
     }
@@ -2339,6 +3273,20 @@ fn painted_control_selection(
     use unicode_segmentation::UnicodeSegmentation;
     if range.is_empty() {
         return Vec::new();
+    }
+    if typography.font_size <= 0.0 {
+        return with_zero_control_layout(font_system, text, typography, line_height, scale, |node| {
+            let start = text.char_indices().nth(range.start).map_or(text.len(), |(at, _)| at);
+            let end = text.char_indices().nth(range.end).map_or(text.len(), |(at, _)| at);
+            node.layout.line_cache.iter().filter_map(|line| {
+                let first = start.max(line.text_start);
+                let last = end.min(line.text_start + line.text_length);
+                if first >= last { return None; }
+                let a = crate::layout::hit_test::get_caret_x(text, &node.layout.inline_runs, line, first);
+                let b = crate::layout::hit_test::get_caret_x(text, &node.layout.inline_runs, line, last);
+                ((b-a).abs() > 0.0).then(|| Rect::new(a.min(b), line.y, (b-a).abs(), line.height))
+            }).collect()
+        });
     }
     let cursor = |offset: usize| {
         let prefix: String = text.chars().take(offset).collect();
@@ -2437,24 +3385,1115 @@ struct TextPaintSelection<'a> {
 struct SharedClipMask {
     id: u64,
     mask: Arc<tiny_skia::Mask>,
+    coverage: Option<tiny_skia::IntRect>,
 }
 
-/// Per-replay reuse: coordinates, transforms and parent coverage are immutable
-/// here. No mask survives a frame or consumes an unbounded global cache.
+// Physical-pixel guard for raster antialiasing, independent of CSS/device scale.
+const CLIP_RASTER_GUARD_PX: f32 = 2.0;
+
+#[cfg(test)]
+fn mask_coverage_region(mask: &tiny_skia::Mask) -> Option<tiny_skia::IntRect> {
+    mask_coverage_region_bounded(mask, None)
+}
+
+fn mask_coverage_region_bounded(
+    mask: &tiny_skia::Mask,
+    bounds: Option<Rect>,
+) -> Option<tiny_skia::IntRect> {
+    let (x0, y0, x1, y1) = bounds.map_or(
+        (0, 0, mask.width() as usize, mask.height() as usize),
+        |bounds| (
+            (bounds.x.floor() - CLIP_RASTER_GUARD_PX).clamp(0.0, mask.width() as f32) as usize,
+            (bounds.y.floor() - CLIP_RASTER_GUARD_PX).clamp(0.0, mask.height() as f32) as usize,
+            (bounds.right().ceil() + CLIP_RASTER_GUARD_PX).clamp(0.0, mask.width() as f32) as usize,
+            (bounds.bottom().ceil() + CLIP_RASTER_GUARD_PX).clamp(0.0, mask.height() as f32) as usize,
+        ),
+    );
+    if x0 >= x1 || y0 >= y1 {
+        return None;
+    }
+    let (mut left, mut top, mut right, mut bottom) = (mask.width(), mask.height(), 0, 0);
+    for y in y0..y1 {
+        let row = &mask.data()[y * mask.width() as usize + x0..y * mask.width() as usize + x1];
+        let Some(first) = row.iter().position(|alpha| *alpha != 0) else { continue; };
+        let last = row.iter().rposition(|alpha| *alpha != 0).unwrap();
+        left = left.min((x0 + first) as u32);
+        right = right.max((x0 + last + 1) as u32);
+        top = top.min(y as u32);
+        bottom = bottom.max(y as u32 + 1);
+    }
+    tiny_skia::IntRect::from_ltrb(left as i32, top as i32, right as i32, bottom as i32)
+}
+
+#[test]
+fn clip_mask_coverage_includes_partial_alpha_and_empty_masks() {
+    let mut mask = tiny_skia::Mask::new(9, 7).unwrap();
+    assert!(mask_coverage_region(&mask).is_none());
+    mask.data_mut()[2 * 9 + 3] = 1;
+    mask.data_mut()[4 * 9 + 6] = 255;
+    assert_eq!(mask_coverage_region(&mask), tiny_skia::IntRect::from_xywh(3, 2, 4, 3));
+    mask.data_mut().fill(255);
+    assert_eq!(mask_coverage_region(&mask), tiny_skia::IntRect::from_xywh(0, 0, 9, 7));
+}
+
+#[test]
+fn clipped_opacity_bounds_match_full_bounds_for_text_shadows_and_filters() {
+    for scale in [1.0, 2.0] {
+        for angle in [0.0_f32, 0.38] {
+            for filtered in [false, true] {
+                let mut commands = vec![
+                    PaintCmd::PushOpacity { alpha: 0.65 },
+                    PaintCmd::PushTransform { node_id: 1, transform: [
+                        angle.cos(), angle.sin(), -angle.sin(), angle.cos(), 30.0, 25.0,
+                    ] },
+                    PaintCmd::PushClip { rect: Rect::new(4.25, 2.5, 62.0, 35.0),
+                        radius: [7.0; 4], radius_y: [4.0; 4] },
+                    PaintCmd::PushOpacity { alpha: 0.7 },
+                ];
+                if filtered { commands.push(PaintCmd::PushFilter {
+                    filters: vec![(0, 3.0, 0.0, 0.0, Color::rgb(0, 0, 0))],
+                }); }
+                commands.push(PaintCmd::BoxShadow {
+                    rect: Rect::new(-8.0, -5.0, 85.0, 45.0), color: Color::rgba(160, 30, 80, 180),
+                    offset_x: 4.0, offset_y: 2.0, blur: 7.0, spread: 1.0, inset: false,
+                    radii: [6.0; 4], radii_y: [4.0; 4],
+                });
+                commands.push(PaintCmd::Text {
+                    font_features: None,
+                    font_synthesis: FontSynthesis::default(),
+                    selection: None,
+                    x: -2.0, y: 8.0, text: "Clipped WWii 123".into(), font_family: "sans-serif".into(),
+                    font_size: 20.0, font_weight: 400, font_style: 0, font_stretch: 100.0,
+                    line_height: 24.0, color: Color::rgb(10, 40, 180),
+                    decoration: Default::default(), letter_spacing: 0.0, word_spacing: 0.0, small_caps: false,
+                });
+                if filtered { commands.push(PaintCmd::PopFilter); }
+                commands.extend([PaintCmd::PopOpacity, PaintCmd::PopClip, PaintCmd::PopTransform, PaintCmd::PopOpacity]);
+                let render = |full| {
+                    FULL_CLIPPED_LAYER_BOUNDS.with(|flag| flag.set(full));
+                    let mut fonts = webcanvas::fonts::bootstrap_font_system();
+                    let mut cache = cosmic_text::SwashCache::new();
+                    let mut pixels = Pixmap::new(260, 190).unwrap();
+                    pixels.fill(tiny_skia::Color::WHITE);
+                    replay_commands_inner(&commands, &mut pixels, scale, Some((&mut fonts, &mut cache)),
+                        0.0, 0.0, None, None, None);
+                    FULL_CLIPPED_LAYER_BOUNDS.with(|flag| flag.set(false));
+                    pixels
+                };
+                let expected = render(true);
+                let actual = render(false);
+                assert_eq!(actual.data(), expected.data(), "scale={scale}, angle={angle}, filtered={filtered}");
+            }
+        }
+    }
+}
+
+/// Bounded reuse of immutable coverage across replays on a rendering thread.
+type ClipMaskKey = ([u32; 18], u64, u32, u32);
+
 #[derive(Default)]
 struct ClipMaskCache {
-    masks: HashMap<([u32; 18], u64), (SharedClipMask, u64)>,
+    masks: HashMap<ClipMaskKey, (SharedClipMask, u64)>,
+    // Metadata owns no bitmap: payload eviction need not invalidate descendants.
+    identities: HashMap<ClipMaskKey, (u64, u64)>,
     bytes: usize,
     next_id: u64,
     access: u64,
+}
+
+thread_local! {
+    static REPLAY_CLIP_MASKS: std::cell::RefCell<Option<ClipMaskCache>> =
+        std::cell::RefCell::new(Some(ClipMaskCache::default()));
+}
+
+#[cfg(test)]
+thread_local! {
+    static DISABLE_REDUNDANT_CLIP_REUSE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static DISABLE_EMPTY_CLIP_SKIP: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static EMPTY_CLIP_SKIPPED_COMMANDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static DISABLE_CLIP_STACK_DISPATCH: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static FAST_CLIP_STACK_COMMANDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static DISABLE_DAMAGE_CLIP_REUSE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static DAMAGE_CLIP_LOOKUPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static DISABLE_COMMAND_BOUNDS_REUSE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static COMMAND_BOUNDS_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+fn clip_has_empty_effective_output(mask: &SharedClipMask, dirty: Option<Rect>, scale: f32) -> bool {
+    let Some(coverage) = mask.coverage else { return true; };
+    let Some(dirty) = dirty else { return false; };
+    if !scale.is_finite() || scale <= 0.0 || dirty.w < 0.0 || dirty.h < 0.0 { return false; }
+    // Damage masks are built from separately scaled x/y/width/height. Use
+    // those same edges plus conservative AA padding, never layout/glyph ink.
+    let x = dirty.x * scale;
+    let y = dirty.y * scale;
+    let right = x + dirty.w * scale;
+    let bottom = y + dirty.h * scale;
+    if ![x, y, right, bottom].iter().all(|edge| edge.is_finite()) { return false; }
+    coverage.right() as f32 <= x.floor() - 2.0
+        || coverage.bottom() as f32 <= y.floor() - 2.0
+        || coverage.x() as f32 >= right.ceil() + 2.0
+        || coverage.y() as f32 >= bottom.ceil() + 2.0
+}
+
+fn clip_preserves_current_mask(
+    rect: &Rect,
+    radius: &[f32; 4],
+    radius_y: &[f32; 4],
+    ts: Transform,
+    pw: u32,
+    ph: u32,
+    parent: Option<&SharedClipMask>,
+) -> bool {
+    match parent {
+        Some(parent) => parent.mask.width() == pw && parent.mask.height() == ph
+            && parent.coverage.is_some_and(|coverage| {
+                simple_clip_contains_device_region(rect, radius, radius_y, ts, [
+                    coverage.x() as f32, coverage.y() as f32,
+                    coverage.right() as f32, coverage.bottom() as f32,
+                ])
+            }),
+        None => simple_clip_contains_viewport(rect, radius, radius_y, pw, ph, ts),
+    }
+}
+
+#[cfg(test)]
+struct ClipStackDispatchReference(bool, bool);
+
+#[cfg(test)]
+impl ClipStackDispatchReference {
+    fn new(disabled: bool) -> Self {
+        Self(
+            DISABLE_CLIP_STACK_DISPATCH.with(|flag| flag.replace(disabled)),
+            DISABLE_DAMAGE_CLIP_REUSE.with(|flag| flag.replace(disabled)),
+        )
+    }
+}
+
+#[cfg(test)]
+impl Drop for ClipStackDispatchReference {
+    fn drop(&mut self) {
+        DISABLE_CLIP_STACK_DISPATCH.with(|flag| flag.set(self.0));
+        DISABLE_DAMAGE_CLIP_REUSE.with(|flag| flag.set(self.1));
+    }
+}
+
+#[test]
+fn clip_stack_dispatch_matches_reference_at_dpr_dirty_filter_and_tile_origins() {
+    for scale in [1.0, 2.0] {
+        for angle in [0.0_f32, 0.38] {
+            for filtered in [false, true] {
+                for dirty in [None, Some(Rect::new(12.25, 10.5, 36.0, 24.0))] {
+                    let mut commands = vec![
+                        PaintCmd::PushTransform { node_id: 1, transform: [
+                            angle.cos(), angle.sin(), -angle.sin(), angle.cos(), 12.0, 8.0,
+                        ] },
+                        PaintCmd::PushOpacity { alpha: 0.65 },
+                        PaintCmd::PushClip { rect: Rect::new(4.25, 2.5, 48.0, 35.0),
+                            radius: [7.0; 4], radius_y: [4.0; 4] },
+                    ];
+                    if filtered {
+                        commands.push(PaintCmd::PushFilter {
+                            filters: vec![(0, 2.0, 0.0, 0.0, Color::BLACK)],
+                        });
+                    }
+                    // Fixed boundaries change the transform but retain the
+                    // existing mask; the containing clip must use device space.
+                    commands.push(PaintCmd::BeginFixedPosition);
+                    for _ in 0..32 {
+                        commands.push(PaintCmd::PushClip { rect: Rect::new(-100.0, -100.0, 400.0, 400.0),
+                            radius: [0.0; 4], radius_y: [0.0; 4] });
+                    }
+                    commands.push(PaintCmd::PushClip { rect: Rect::new(8.25, 5.5, 50.0, 38.0),
+                        radius: [3.0; 4], radius_y: [6.0; 4] });
+                    commands.push(PaintCmd::BoxShadow {
+                        rect: Rect::new(12.0, 8.0, 32.0, 20.0), color: Color::rgba(160, 30, 80, 180),
+                        offset_x: 4.0, offset_y: 2.0, blur: 4.0, spread: 1.0, inset: false,
+                        radii: [3.0; 4], radii_y: [2.0; 4],
+                    });
+                    commands.push(PaintCmd::Text {
+                        font_features: None,
+                        font_synthesis: FontSynthesis::default(),
+                        selection: None,
+                        x: 10.0, y: 12.0, text: "Stack WWii".into(), font_family: "sans-serif".into(),
+                        font_size: 14.0, font_weight: 400, font_style: 0, font_stretch: 100.0,
+                        line_height: 18.0, color: Color::rgb(10, 40, 180), decoration: Default::default(),
+                        letter_spacing: 0.0, word_spacing: 0.0, small_caps: false,
+                    });
+                    commands.push(PaintCmd::PopClip);
+                    for _ in 0..32 { commands.push(PaintCmd::PopClip); }
+                    commands.push(PaintCmd::EndFixedPosition);
+                    if filtered { commands.push(PaintCmd::PopFilter); }
+                    commands.extend([PaintCmd::PopClip, PaintCmd::PopOpacity, PaintCmd::PopTransform]);
+                    commands.push(PaintCmd::FillRect {
+                        rect: Rect::new(55.0, 45.0, 20.0, 15.0), color: Color::rgba(20, 200, 40, 90),
+                        radius: [0.0; 4], radius_y: [0.0; 4],
+                    });
+                    let mut fonts = webcanvas::fonts::bootstrap_font_system();
+                    let mut swash = cosmic_text::SwashCache::new();
+                    let mut render = |disabled| {
+                        let _reference = ClipStackDispatchReference::new(disabled);
+                        FAST_CLIP_STACK_COMMANDS.with(|count| count.set(0));
+                        let mut pixels = Pixmap::new((96.0 * scale) as u32, (72.0 * scale) as u32).unwrap();
+                        pixels.fill(tiny_skia::Color::from_rgba8(20, 40, 60, 160));
+                        replay_commands_inner(&commands, &mut pixels, scale, Some((&mut fonts, &mut swash)),
+                            8.25, 11.5, Some((0.0, 0.0)), dirty, None);
+                        (pixels, FAST_CLIP_STACK_COMMANDS.with(|count| count.get()))
+                    };
+                    let (expected, reference_count) = render(true);
+                    let (actual, fast_count) = render(false);
+                    assert_eq!(reference_count, 0);
+                    assert!(fast_count >= 64, "DPR={scale}, angle={angle}, filter={filtered}, dirty={dirty:?}");
+                    if let Some(index) = actual.data().chunks_exact(4).zip(expected.data().chunks_exact(4))
+                        .position(|(a, b)| a != b) {
+                        let at = index * 4;
+                        panic!("DPR={scale}, angle={angle}, filter={filtered}, dirty={dirty:?}: pixel ({},{}) {:?} != {:?}",
+                            index % actual.width() as usize, index / actual.width() as usize,
+                            &actual.data()[at..at + 4], &expected.data()[at..at + 4]);
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn clip_stack_dispatch_keeps_antialiased_edges_and_empty_mask_validation() {
+    let mut cache = ClipMaskCache::default();
+    let ts = Transform::identity();
+    let rect = Rect::new(8.25, 5.5, 30.0, 20.0);
+    let parent = cache.rect(&rect, &[0.0; 4], &[0.0; 4], 64, 48, ts, None).unwrap();
+    assert!(!clip_preserves_current_mask(&rect, &[0.0; 4], &[0.0; 4], ts, 64, 48, Some(&parent)));
+    assert!(!clip_preserves_current_mask(&Rect::new(6.0, 3.0, 35.0, 25.0),
+        &[8.0; 4], &[8.0; 4], ts, 64, 48, Some(&parent)));
+    assert!(!clip_preserves_current_mask(&Rect::new(0.0, 0.0, 100.0, 100.0),
+        &[0.0; 4], &[0.0; 4], Transform::from_rotate(12.0), 64, 48, Some(&parent)));
+    assert!(!clip_preserves_current_mask(&Rect::new(0.0, 0.0, 100.0, 100.0),
+        &[0.0; 4], &[0.0; 4], ts, 128, 96, Some(&parent)));
+    let empty = cache.share(tiny_skia::Mask::new(64, 48).unwrap());
+    assert!(!clip_preserves_current_mask(&rect, &[0.0; 4], &[0.0; 4], ts, 64, 48, Some(&empty)));
+}
+
+#[test]
+fn damage_clip_reuse_tracks_geometry_identity_and_filter_boundaries() {
+    for scale in [1.0, 2.0] {
+        let fill = PaintCmd::FillRect {
+            rect: Rect::new(0.0, 0.0, 64.0, 48.0), color: Color::rgba(100, 50, 180, 70),
+            radius: [0.0; 4], radius_y: [0.0; 4],
+        };
+        let mut commands = vec![
+            PaintCmd::PushClip { rect: Rect::new(4.25, 2.5, 48.0, 35.0),
+                radius: [7.0; 4], radius_y: [4.0; 4] },
+            PaintCmd::PushFilter { filters: vec![(0, 2.0, 0.0, 0.0, Color::BLACK)] },
+            fill.clone(), PaintCmd::PopFilter,
+        ];
+        commands.extend(vec![fill.clone(); 64]);
+        commands.push(PaintCmd::PushClip { rect: Rect::new(12.5, 8.25, 25.0, 20.0),
+            radius: [3.0; 4], radius_y: [5.0; 4] });
+        commands.extend(vec![fill.clone(); 64]);
+        commands.push(PaintCmd::PopClip);
+        commands.extend(vec![fill.clone(); 64]);
+        commands.push(PaintCmd::PopClip);
+        commands.push(fill);
+        let render = |disabled| {
+            let _reference = ClipStackDispatchReference::new(disabled);
+            DAMAGE_CLIP_LOOKUPS.with(|count| count.set(0));
+            let mut pixels = Pixmap::new((64.0 * scale) as u32, (48.0 * scale) as u32).unwrap();
+            pixels.fill(tiny_skia::Color::from_rgba8(30, 50, 70, 160));
+            replay_commands_inner(&commands, &mut pixels, scale, None, 0.0, 0.0, None,
+                Some(Rect::new(10.25, 6.5, 35.0, 28.0)), None);
+            (pixels, DAMAGE_CLIP_LOOKUPS.with(|count| count.get()))
+        };
+        let (expected, reference_lookups) = render(true);
+        let (actual, reused_lookups) = render(false);
+        assert!(reference_lookups > 192);
+        assert_eq!(reused_lookups, 5, "initial, outer, inner, restored outer, unclipped");
+        if let Some(index) = actual.data().chunks_exact(4).zip(expected.data().chunks_exact(4))
+            .position(|(a, b)| a != b) {
+            let at = index * 4;
+            panic!("DPR={scale}: pixel ({},{}) {:?} != {:?}",
+                index % actual.width() as usize, index / actual.width() as usize,
+                &actual.data()[at..at + 4], &expected.data()[at..at + 4]);
+        }
+    }
+}
+
+#[test]
+#[ignore = "release-only alternating clip stack dispatch benchmark"]
+fn benchmark_clip_stack_dispatch() {
+    use std::{hint::black_box, time::Instant};
+    assert!(!cfg!(debug_assertions), "run with --release");
+    let mut commands = vec![PaintCmd::PushClip {
+        rect: Rect::new(20.25, 20.5, 360.0, 260.0), radius: [8.0; 4], radius_y: [6.0; 4],
+    }];
+    for _ in 0..256 {
+        commands.push(PaintCmd::PushClip { rect: Rect::new(18.0, 18.0, 365.0, 265.0),
+            radius: [0.0; 4], radius_y: [0.0; 4] });
+    }
+    for _ in 0..257 { commands.push(PaintCmd::PopClip); }
+    let mut pixels = Pixmap::new(512, 512).unwrap();
+    let mut samples = [Vec::new(), Vec::new()];
+    for round in 0..9 {
+        for index in if round % 2 == 0 { [0, 1] } else { [1, 0] } {
+            let _reference = ClipStackDispatchReference::new(index == 0);
+            let start = Instant::now();
+            for _ in 0..128 {
+                replay_commands_inner(black_box(&commands), black_box(&mut pixels), 1.0, None,
+                    0.0, 0.0, None, None, None);
+            }
+            if round > 0 { samples[index].push(start.elapsed()); }
+        }
+    }
+    for samples in &mut samples { samples.sort_unstable(); }
+    eprintln!("128 x 514 clip commands: normal {:?}, direct {:?}, ratio {:.3}; profiling={}",
+        samples[0][4], samples[1][4], samples[0][4].as_secs_f64() / samples[1][4].as_secs_f64(),
+        crate::profile::is_enabled());
+}
+
+#[test]
+#[ignore = "release-only alternating combined damage mask benchmark"]
+fn benchmark_damage_clip_reuse() {
+    use std::{hint::black_box, time::Instant};
+    assert!(!cfg!(debug_assertions), "run with --release");
+    let mut commands = vec![
+        PaintCmd::PushClip { rect: Rect::new(20.25, 20.5, 360.0, 260.0),
+            radius: [8.0; 4], radius_y: [6.0; 4] },
+        PaintCmd::PushFilter { filters: vec![(0, 2.0, 0.0, 0.0, Color::BLACK)] },
+        PaintCmd::PopFilter,
+    ];
+    commands.extend(vec![PaintCmd::FillRect {
+        rect: Rect::new(30.25, 30.5, 2.0, 2.0), color: Color::rgba(100, 50, 180, 70),
+        radius: [0.0; 4], radius_y: [0.0; 4],
+    }; 256]);
+    commands.push(PaintCmd::PopClip);
+    let mut pixels = Pixmap::new(512, 512).unwrap();
+    let mut samples = [Vec::new(), Vec::new()];
+    for round in 0..9 {
+        for index in if round % 2 == 0 { [0, 1] } else { [1, 0] } {
+            let _reference = ClipStackDispatchReference::new(index == 0);
+            let start = Instant::now();
+            for _ in 0..128 {
+                replay_commands_inner(black_box(&commands), black_box(&mut pixels), 1.0, None,
+                    0.0, 0.0, None, Some(Rect::new(24.0, 24.0, 128.0, 128.0)), None);
+            }
+            if round > 0 { samples[index].push(start.elapsed()); }
+        }
+    }
+    for samples in &mut samples { samples.sort_unstable(); }
+    eprintln!("128 x 256 dirty draws: normal {:?}, reused {:?}, ratio {:.3}; profiling={}",
+        samples[0][4], samples[1][4], samples[0][4].as_secs_f64() / samples[1][4].as_secs_f64(),
+        crate::profile::is_enabled());
+}
+
+/// Validate a closed, independently balanced interval. Restrict draws to
+/// operations which honor the geometry mask; effects retain normal replay.
+fn empty_geometry_clip_interval(commands: &[PaintCmd]) -> Option<usize> {
+    let mut stack = [0u8; 64];
+    let mut depth = 1usize;
+    for (index, cmd) in commands.iter().enumerate() {
+        let push = match cmd {
+            PaintCmd::PushClip { .. }
+            | PaintCmd::PushClipPath { .. }
+            | PaintCmd::PushClipSvgPath { .. } => Some(0),
+            PaintCmd::PushTransform { .. } => Some(1),
+            PaintCmd::PushOpacity { .. } => Some(2),
+            PaintCmd::BeginFixedPosition => Some(3),
+            _ => None,
+        };
+        if let Some(kind) = push {
+            if depth == stack.len() { return None; }
+            stack[depth] = kind;
+            depth += 1;
+            continue;
+        }
+        let pop = match cmd {
+            PaintCmd::PopClip => Some(0),
+            PaintCmd::PopTransform => Some(1),
+            PaintCmd::PopOpacity => Some(2),
+            PaintCmd::EndFixedPosition => Some(3),
+            PaintCmd::FillRect { .. } | PaintCmd::Border { .. }
+            | PaintCmd::Image { .. } | PaintCmd::BackgroundImage { .. }
+            | PaintCmd::Gradient { .. } | PaintCmd::Text { .. }
+            | PaintCmd::TextShadow { .. } | PaintCmd::BoxShadow { .. } => None,
+            _ => return None,
+        };
+        if let Some(kind) = pop {
+            if stack[depth - 1] != kind { return None; }
+            depth -= 1;
+            if depth == 0 { return Some(index + 1); }
+        }
+    }
+    None
+}
+
+/// Prove a simple opacity interval contributes no pixels before borrowing a
+/// scratch surface. Unknown paint support and spatial effects stay on replay.
+fn empty_simple_opacity_interval(
+    commands: &[PaintCmd], ts: Transform, scale: f32, output: Rect, empty_output: bool,
+) -> Option<usize> {
+    if !scale.is_finite() || scale <= 0.0 { return None; }
+    let mut stack = [0u8; 64];
+    stack[0] = 1;
+    let mut depth = 1usize;
+    // Bound speculative lookahead; visible groups usually stop at their first draw.
+    for (index, command) in commands.iter().take(256).enumerate() {
+        let push = match command {
+            PaintCmd::PushClip { .. } | PaintCmd::PushClipPath { .. }
+                | PaintCmd::PushClipSvgPath { .. } => Some(0),
+            PaintCmd::PushOpacity { .. } => Some(1),
+            _ => None,
+        };
+        if let Some(kind) = push {
+            if depth == stack.len() { return None; }
+            stack[depth] = kind;
+            depth += 1;
+            continue;
+        }
+        let pop = match command {
+            PaintCmd::PopClip => Some(0),
+            PaintCmd::PopOpacity => Some(1),
+            PaintCmd::FillRect { rect, .. } | PaintCmd::Border { rect, .. }
+                | PaintCmd::Image { rect, .. } => {
+                if !empty_output {
+                    let bounds = transformed_bounds_to_viewport(ts, *rect, scale)?;
+                    let pad = 2.0 / scale;
+                    if !rect_outside_view(bounds, output.x - pad, output.y - pad,
+                        output.right() + pad, output.bottom() + pad) { return None; }
+                }
+                None
+            }
+            PaintCmd::BackgroundImage { clip, .. } | PaintCmd::Gradient { clip, .. } => {
+                if !empty_output {
+                    let bounds = transformed_bounds_to_viewport(ts, *clip, scale)?;
+                    let pad = 2.0 / scale;
+                    if !rect_outside_view(bounds, output.x - pad, output.y - pad,
+                        output.right() + pad, output.bottom() + pad) { return None; }
+                }
+                None
+            }
+            // No glyph-ink estimate: text and shadows are skippable only with
+            // a proven empty inherited output mask (or zero group opacity).
+            PaintCmd::Text { .. } | PaintCmd::TextShadow { .. } | PaintCmd::BoxShadow { .. }
+                if empty_output => None,
+            _ => return None,
+        };
+        if let Some(kind) = pop {
+            if stack[depth - 1] != kind { return None; }
+            depth -= 1;
+            if depth == 0 { return Some(index + 1); }
+        }
+    }
+    None
+}
+
+#[cfg(test)]
+struct EmptyOpacityReference(bool);
+
+#[cfg(test)]
+impl EmptyOpacityReference {
+    fn new(disabled: bool) -> Self {
+        Self(DISABLE_EMPTY_OPACITY_SKIP.with(|flag| flag.replace(disabled)))
+    }
+}
+
+#[cfg(test)]
+impl Drop for EmptyOpacityReference {
+    fn drop(&mut self) {
+        DISABLE_EMPTY_OPACITY_SKIP.with(|flag| flag.set(self.0));
+    }
+}
+
+#[test]
+fn empty_simple_opacity_skip_matches_reference_nested_text_shadow_clips_at_dpr() {
+    let fill = |rect| PaintCmd::FillRect {
+        rect, color: Color::rgba(40, 100, 180, 150), radius: [0.0; 4], radius_y: [0.0; 4],
+    };
+    let shadow = PaintCmd::TextShadow {
+        font_features: None,
+        font_synthesis: FontSynthesis::default(),
+        x: -12.25, y: 18.5, text: "Opacity shadow WWii 0123456789".into(),
+        font_family: "sans-serif".into(), font_size: 22.0, font_weight: 400,
+        font_style: 0, font_stretch: 100.0, line_height: 28.0,
+        color: Color::rgba(30, 10, 160, 180), blur: 5.0, letter_spacing: 0.5,
+        word_spacing: 0.0, small_caps: false,
+    };
+    let text = PaintCmd::Text {
+        font_features: None,
+        font_synthesis: FontSynthesis::default(),
+        selection: None,
+        x: -12.25, y: 16.5, text: "Opacity glyph WWii 0123456789".into(),
+        font_family: "sans-serif".into(), font_size: 22.0, font_weight: 400,
+        font_style: 0, font_stretch: 100.0, line_height: 28.0,
+        color: Color::rgb(20, 40, 180), decoration: Default::default(),
+        letter_spacing: 0.5, word_spacing: 0.0, small_caps: false,
+    };
+    let commands = vec![
+        PaintCmd::PushOpacity { alpha: 0.65 },
+        fill(Rect::new(2.25, 3.5, 130.0, 75.0)),
+        PaintCmd::PushOpacity { alpha: 0.4 }, PaintCmd::PopOpacity,
+        PaintCmd::PushOpacity { alpha: 0.7 },
+        fill(Rect::new(900.25, 800.5, 60.0, 40.0)), PaintCmd::PopOpacity,
+        PaintCmd::PushOpacity { alpha: 0.0 },
+        PaintCmd::PushClip { rect: Rect::new(8.25, 6.5, 120.5, 62.75),
+            radius: [7.0; 4], radius_y: [5.0; 4] },
+        shadow.clone(), text.clone(), PaintCmd::PopClip, PaintCmd::PopOpacity,
+        PaintCmd::PushOpacity { alpha: 0.55 },
+        PaintCmd::PushClip { rect: Rect::new(8.25, 6.5, 120.5, 62.75),
+            radius: [7.0; 4], radius_y: [5.0; 4] },
+        shadow, text, fill(Rect::new(50.25, 25.5, 45.0, 30.0)),
+        PaintCmd::PopClip, PaintCmd::PopOpacity, PaintCmd::PopOpacity,
+        fill(Rect::new(110.25, 40.5, 60.0, 30.0)),
+    ];
+    for scale in [1.0, 2.0] {
+        for scroll in [(0.0, 0.0), (5.25, 3.5)] {
+            for dirty in [None, Some(Rect::new(12.25, 10.5, 115.5, 60.75))] {
+                let mut fonts = webcanvas::fonts::bootstrap_font_system();
+                let mut swash = cosmic_text::SwashCache::new();
+                let mut images = Vec::new();
+                let mut work = Vec::new();
+                for disabled in [true, false] {
+                    let _reference = EmptyOpacityReference::new(disabled);
+                    EMPTY_OPACITY_WORK.with(|counts| counts.set([0; 3]));
+                    let mut image = Pixmap::new((192.0 * scale) as u32, (96.0 * scale) as u32).unwrap();
+                    image.fill(tiny_skia::Color::from_rgba8(80, 60, 40, 160));
+                    replay_commands_inner(&commands, &mut image, scale, Some((&mut fonts, &mut swash)),
+                        scroll.0, scroll.1, None, dirty, None);
+                    images.push(image);
+                    work.push(EMPTY_OPACITY_WORK.with(|counts| counts.get()));
+                }
+                if let Some(pixel) = images[0].data().chunks_exact(4).zip(images[1].data().chunks_exact(4))
+                    .position(|(expected, actual)| expected != actual) {
+                    let at = pixel * 4;
+                    panic!("opacity DPR={scale}, scroll={scroll:?}, dirty={dirty:?}: pixel ({},{}) {:?} != {:?}",
+                        pixel % images[0].width() as usize, pixel / images[0].width() as usize,
+                        &images[1].data()[at..at + 4], &images[0].data()[at..at + 4]);
+                }
+                assert!(work[1][0] < work[0][0], "surface acquisitions: {work:?}");
+                assert!(work[1][2] >= 3, "empty groups must be skipped: {work:?}");
+            }
+        }
+    }
+}
+
+#[test]
+fn empty_simple_opacity_skip_removes_acquisitions_and_pool_clears() {
+    let draw = PaintCmd::FillRect { rect: Rect::new(10.25, 10.5, 40.0, 30.0),
+        color: Color::rgba(100, 40, 180, 130), radius: [0.0; 4], radius_y: [0.0; 4] };
+    let mut commands = Vec::new();
+    for alpha in std::iter::once(0.65).chain(std::iter::repeat(0.0).take(32)) {
+        commands.extend([PaintCmd::PushOpacity { alpha }, draw.clone(), PaintCmd::PopOpacity]);
+    }
+    let mut work = Vec::new();
+    let mut images = Vec::new();
+    for disabled in [true, false] {
+        let _reference = EmptyOpacityReference::new(disabled);
+        EMPTY_OPACITY_WORK.with(|counts| counts.set([0; 3]));
+        let mut image = Pixmap::new(192, 96).unwrap();
+        replay_commands_inner(&commands, &mut image, 1.0, None, 0.0, 0.0, None, None, None);
+        images.push(image);
+        work.push(EMPTY_OPACITY_WORK.with(|counts| counts.get()));
+    }
+    assert!(images[0].data() == images[1].data(), "zero-opacity groups changed pixels");
+    assert_eq!((work[0][0], work[1][0], work[1][2]), (33, 1, 32));
+    assert!(work[0][1] > 0);
+    assert_eq!(work[1][1], 0);
+}
+
+#[test]
+fn empty_simple_opacity_proof_rejects_effects_malformed_stacks_and_unknown_ink() {
+    let output = Rect::new(0.0, 0.0, 192.0, 96.0);
+    let prove = |commands: &[PaintCmd], empty| empty_simple_opacity_interval(
+        commands, Transform::identity(), 1.0, output, empty);
+    assert_eq!(prove(&[PaintCmd::PushOpacity { alpha: 0.5 },
+        PaintCmd::PopOpacity, PaintCmd::PopOpacity], false), Some(3));
+    for commands in [
+        vec![PaintCmd::PushClip { rect: output, radius: [0.0; 4], radius_y: [0.0; 4] }, PaintCmd::PopOpacity],
+        vec![PaintCmd::PushOpacity { alpha: 0.5 }, PaintCmd::PopOpacity],
+        vec![PaintCmd::PushTransform { node_id: 1, transform: [1.0, 0.0, 0.0, 1.0, 0.0, 0.0] },
+            PaintCmd::PopTransform, PaintCmd::PopOpacity],
+        vec![PaintCmd::PushFilter { filters: Vec::new() }, PaintCmd::PopFilter, PaintCmd::PopOpacity],
+        vec![PaintCmd::BackdropFilter { rect: output, radii: [0.0; 4], radii_y: [0.0; 4],
+            filters: Vec::new() }, PaintCmd::PopOpacity],
+        vec![PaintCmd::PushBlendMode { mode: 1 }, PaintCmd::PopBlendMode, PaintCmd::PopOpacity],
+        vec![PaintCmd::PushMaskGroup { layers: Vec::new() }, PaintCmd::PopMask, PaintCmd::PopOpacity],
+    ] {
+        assert!(prove(&commands, true).is_none());
+    }
+    let shadow = PaintCmd::BoxShadow { rect: Rect::new(900.0, 800.0, 10.0, 10.0),
+        color: Color::BLACK, offset_x: 0.0, offset_y: 0.0, blur: 5.0, spread: 0.0,
+        inset: false, radii: [0.0; 4], radii_y: [0.0; 4] };
+    assert!(prove(&[shadow.clone(), PaintCmd::PopOpacity], false).is_none());
+    assert_eq!(prove(&[shadow, PaintCmd::PopOpacity], true), Some(2));
+    let text = PaintCmd::Text {
+        font_features: None,
+        font_synthesis: FontSynthesis::default(),
+        selection: None,
+        x: 900.0, y: 800.0, text: "Unbounded glyph ink".into(), font_family: "sans-serif".into(),
+        font_size: 22.0, font_weight: 400, font_style: 0, font_stretch: 100.0,
+        line_height: 28.0, color: Color::BLACK, decoration: Default::default(),
+        letter_spacing: 0.0, word_spacing: 0.0, small_caps: false,
+    };
+    assert!(prove(&[text, PaintCmd::PopOpacity], false).is_none());
+    assert!(prove(&[PaintCmd::PushOpacity { alpha: 0.0 },
+        PaintCmd::PushFilter { filters: Vec::new() }, PaintCmd::PopFilter,
+        PaintCmd::PopOpacity, PaintCmd::PopOpacity], true).is_none());
+    let mut too_deep = vec![PaintCmd::PushOpacity { alpha: 0.5 }; 64];
+    too_deep.extend(vec![PaintCmd::PopOpacity; 65]);
+    assert!(prove(&too_deep, true).is_none());
+}
+
+#[test]
+#[ignore = "release-only alternating empty opacity skip and noneligible overhead benchmark"]
+fn benchmark_empty_simple_opacity_skip_and_noneligible_overhead() {
+    use std::{hint::black_box, time::Instant};
+    assert!(!cfg!(debug_assertions), "run with --release");
+    for (mode, alpha, rect) in [
+        ("zero_alpha", 0.0, Rect::new(10.25, 10.5, 40.0, 30.0)),
+        ("offscreen_nonzero_alpha", 0.71, Rect::new(900.25, 800.5, 40.0, 30.0)),
+        ("visible_noneligible", 0.71, Rect::new(10.25, 10.5, 40.0, 30.0)),
+    ] {
+        let mut commands = Vec::new();
+        for _ in 0..64 {
+            commands.extend([
+                PaintCmd::PushOpacity { alpha },
+                PaintCmd::FillRect { rect,
+                    color: Color::rgba(100, 40, 180, 130), radius: [0.0; 4], radius_y: [0.0; 4] },
+                PaintCmd::PopOpacity,
+            ]);
+        }
+        let mut baseline = Pixmap::new(512, 512).unwrap();
+        let mut optimized = baseline.clone();
+        for (disabled, image) in [(true, &mut baseline), (false, &mut optimized)] {
+            let _reference = EmptyOpacityReference::new(disabled);
+            replay_commands_inner(&commands, image, 2.0, None, 0.0, 0.0, None, None, None);
+        }
+        assert!(baseline.data() == optimized.data(), "benchmark parity prerequisite, mode={mode}");
+        let mut samples = [Vec::new(), Vec::new()];
+        let mut work = [[0u64; 3]; 2];
+        for round in 0..9 {
+            for index in if round % 2 == 0 { [0, 1] } else { [1, 0] } {
+                let _reference = EmptyOpacityReference::new(index == 0);
+                EMPTY_OPACITY_WORK.with(|counts| counts.set([0; 3]));
+                let mut image = Pixmap::new(512, 512).unwrap();
+                let start = Instant::now();
+                for _ in 0..32 {
+                    replay_commands_inner(black_box(&commands), black_box(&mut image), 2.0,
+                        None, 0.0, 0.0, None, None, None);
+                }
+                if round > 0 {
+                    samples[index].push(start.elapsed());
+                    let counts = EMPTY_OPACITY_WORK.with(|counts| counts.get());
+                    for (total, count) in work[index].iter_mut().zip(counts) { *total += count; }
+                }
+            }
+        }
+        for samples in &mut samples { samples.sort_unstable(); }
+        eprintln!("DPR2 opacity mode={mode}: reference {:?}, optimized {:?}, ratio {:.3}; \
+            [acquisitions, cleared_pixels, skipped_groups] {:?} vs {:?}; profiling={}",
+            samples[0][4], samples[1][4], samples[0][4].as_secs_f64() / samples[1][4].as_secs_f64(),
+            work[0], work[1], crate::profile::is_enabled());
+    }
+}
+
+#[cfg(test)]
+struct EmptyClipReference(bool, bool);
+
+#[test]
+fn filter_output_retains_ancestor_overflow_clip_at_device_scale() {
+    let viewport = Rect::new(0.0, 0.0, 128.0, 96.0);
+    let source = vec![
+        PaintCmd::PushTransform { node_id: 1, transform: [1.01, 0.0, 0.0, 1.01, 0.0, 0.0] },
+        PaintCmd::PushFilter { filters: vec![(0, 6.0, 0.0, 0.0, Color::BLACK)] },
+        PaintCmd::FillRect { rect: viewport, color: Color::rgb(200, 40, 80),
+            radius: [0.0; 4], radius_y: [0.0; 4] },
+        PaintCmd::PopFilter,
+        PaintCmd::PopTransform,
+    ];
+    let clip_rect = Rect::new(32.0, 24.0, 64.0, 40.0);
+    for scale in [1.0, 2.0] {
+        for rounded in [false, true] {
+            for damage in [None, Some(Rect::new(20.0, 18.0, 84.0, 54.0))] {
+                let clip = PaintCmd::PushClip { rect: clip_rect,
+                    radius: [if rounded { 8.0 } else { 0.0 }; 4],
+                    radius_y: [if rounded { 8.0 } else { 0.0 }; 4] };
+                let mut filtered = Pixmap::new((128.0 * scale) as u32, (96.0 * scale) as u32).unwrap();
+                replay_commands_inner(&source, &mut filtered, scale, None, 0.0, 0.0,
+                    None, None, None);
+                let image = PaintCmd::Image { rect: viewport,
+                    data: ImageRef::Owned(filtered.data().to_vec(), filtered.width(), filtered.height()) };
+                let mut expected = filtered.clone();
+                expected.fill(tiny_skia::Color::TRANSPARENT);
+                replay_commands_inner(&[clip.clone(), image, PaintCmd::PopClip],
+                    &mut expected, scale, None, 0.0, 0.0, None, damage, None);
+                let mut commands = vec![clip];
+                commands.extend(source.clone());
+                commands.push(PaintCmd::PopClip);
+                let mut actual = expected.clone();
+                actual.fill(tiny_skia::Color::TRANSPARENT);
+                replay_commands_inner(&commands, &mut actual, scale, None, 0.0, 0.0,
+                    None, damage, None);
+                assert!(expected.data().chunks_exact(4).any(|pixel| pixel[3] != 0));
+                assert!(actual.data() == expected.data(),
+                    "filter output differs scale={scale} rounded={rounded} damage={damage:?}");
+            }
+        }
+    }
+}
+
+#[test]
+fn clipped_filter_retained_neighbor_hover_matches_full_repaint() {
+    let mut renderer = crate::Renderer::new();
+    let mut doc = renderer.load_html_vp("<style>body{margin:0;background:white}\
+        #holder{position:absolute;left:32px;top:24px;width:64px;height:40px}\
+        #wrapper{position:relative;width:100%;height:100%;overflow:hidden}\
+        #inner{position:absolute;inset:0;overflow:hidden}\
+        #image{width:128px;height:96px;margin-left:-32px;margin-top:-24px;\
+        background:#c82850;filter:blur(6px);transform:scale(1.01)}\
+        #neighbor{position:absolute;left:110px;top:2px;width:12px;height:12px;background:blue}\
+        #neighbor:hover{background:green}</style>\
+        <div id=holder><div id=wrapper><div id=inner><div id=image></div></div></div></div>\
+        <div id=neighbor></div>", 128.0, 96.0);
+    let build = |doc: &crate::Document| {
+        super::display_list_builder::build_display_list(&doc.root, 128.0, 96.0)
+    };
+    let initial = build(&doc);
+    let mut retained: Vec<_> = [1.0, 2.0].into_iter().map(|scale| {
+        let mut pixels = Pixmap::new((128.0 * scale) as u32, (96.0 * scale) as u32).unwrap();
+        replay_commands_inner(&initial.commands, &mut pixels, scale, None, 0.0, 0.0,
+            None, None, None);
+        pixels
+    }).collect();
+    for point in [(114.0, 4.0), (124.0, 90.0), (114.0, 4.0), (124.0, 90.0)] {
+        doc.process_mouse_event(crate::dom::HtmlEventType::MouseMove, point, 0);
+        renderer.layout_engine().layout(&mut doc, 128.0);
+        let updated = build(&doc);
+        for (pixels, scale) in retained.iter_mut().zip([1.0, 2.0]) {
+            // Two damage strips exercise a boundary through the blurred image
+            // as well as the unrelated hovered element; no full repaint heals it.
+            for dirty in [Rect::new(0.0, 48.0, 128.0, 48.0), Rect::new(100.0, 0.0, 28.0, 48.0)] {
+                replay_commands_inner(&updated.commands, pixels, scale, None, 0.0, 0.0,
+                    None, Some(dirty), None);
+            }
+            let mut full = Pixmap::new(pixels.width(), pixels.height()).unwrap();
+            replay_commands_inner(&updated.commands, &mut full, scale, None, 0.0, 0.0,
+                None, None, None);
+            assert!(pixels.data() == full.data(), "retained filter differs scale={scale} point={point:?}");
+            let outside = ((40.0 * scale) as usize * pixels.width() as usize + (20.0 * scale) as usize) * 4;
+            assert_eq!(&pixels.data()[outside..outside + 4], &[255; 4]);
+        }
+    }
+}
+
+#[cfg(test)]
+impl EmptyClipReference {
+    fn new(disabled: bool) -> Self {
+        Self(
+            DISABLE_EMPTY_CLIP_SKIP.with(|flag| flag.replace(disabled)),
+            DISABLE_COMMAND_BOUNDS_REUSE.with(|flag| flag.replace(disabled)),
+        )
+    }
+}
+
+#[cfg(test)]
+impl Drop for EmptyClipReference {
+    fn drop(&mut self) {
+        DISABLE_EMPTY_CLIP_SKIP.with(|flag| flag.set(self.0));
+        DISABLE_COMMAND_BOUNDS_REUSE.with(|flag| flag.set(self.1));
+    }
+}
+
+#[test]
+fn empty_geometry_clip_interval_requires_balanced_supported_state() {
+    let transform = PaintCmd::PushTransform {
+        node_id: 1, transform: [1.0, 0.0, 0.0, 1.0, 2.0, 3.0],
+    };
+    assert_eq!(empty_geometry_clip_interval(&[
+        transform.clone(), PaintCmd::PushOpacity { alpha: 0.5 },
+        PaintCmd::BeginFixedPosition, PaintCmd::EndFixedPosition,
+        PaintCmd::PopOpacity, PaintCmd::PopTransform, PaintCmd::PopClip,
+    ]), Some(7));
+    for commands in [
+        vec![PaintCmd::PopTransform, PaintCmd::PopClip],
+        vec![transform.clone(), PaintCmd::PopClip, PaintCmd::PopTransform],
+        vec![transform, PaintCmd::PopOpacity, PaintCmd::PopClip],
+        vec![PaintCmd::PushFilter { filters: vec![] }, PaintCmd::PopFilter, PaintCmd::PopClip],
+        vec![PaintCmd::PushBlendMode { mode: 1 }, PaintCmd::PopBlendMode, PaintCmd::PopClip],
+        vec![PaintCmd::PushOpacity { alpha: 0.5 }],
+    ] {
+        assert_eq!(empty_geometry_clip_interval(&commands), None);
+    }
+    let mut deep = vec![PaintCmd::PushOpacity { alpha: 0.5 }; 64];
+    deep.extend(vec![PaintCmd::PopOpacity; 64]);
+    deep.push(PaintCmd::PopClip);
+    assert_eq!(empty_geometry_clip_interval(&deep), None);
+}
+
+#[test]
+fn empty_geometry_clip_skip_preserves_pixels_and_following_state() {
+    for scale in [1.0, 2.0] {
+        for filtered in [false, true] {
+            for damaged in [false, true] {
+                let clip = |rect| PaintCmd::PushClip {
+                    rect, radius: [0.0; 4], radius_y: [0.0; 4],
+                };
+                let fill = |color| PaintCmd::FillRect {
+                    rect: Rect::new(0.0, 0.0, 64.0, 48.0), color,
+                    radius: [0.0; 4], radius_y: [0.0; 4],
+                };
+                let mut commands = Vec::new();
+                if filtered {
+                    commands.push(PaintCmd::PushFilter {
+                        filters: vec![(0, 2.0, 0.0, 0.0, Color::BLACK)],
+                    });
+                }
+                commands.extend([
+                    clip(Rect::new(2.25, 2.5, 20.0, 30.0)),
+                    clip(Rect::new(40.25, 2.5, 20.0, 30.0)),
+                    PaintCmd::PushTransform { node_id: 1,
+                        transform: [0.98, 0.2, -0.2, 0.98, 3.25, 2.5] },
+                    PaintCmd::PushOpacity { alpha: 0.65 },
+                    PaintCmd::BeginFixedPosition,
+                    fill(Color::rgba(200, 20, 40, 180)),
+                    PaintCmd::EndFixedPosition,
+                    PaintCmd::PopOpacity,
+                    PaintCmd::PopTransform,
+                    PaintCmd::PopClip,
+                    fill(Color::rgba(20, 200, 40, 150)),
+                    PaintCmd::PopClip,
+                ]);
+                if filtered { commands.push(PaintCmd::PopFilter); }
+                commands.push(fill(Color::rgba(20, 40, 200, 90)));
+                let render = |disabled| {
+                    let _reference = EmptyClipReference::new(disabled);
+                    EMPTY_CLIP_SKIPPED_COMMANDS.with(|count| count.set(0));
+                    let mut pixels = Pixmap::new((64.0 * scale) as u32, (48.0 * scale) as u32).unwrap();
+                    pixels.fill(tiny_skia::Color::from_rgba8(30, 50, 70, 160));
+                    replay_commands_inner(&commands, &mut pixels, scale, None, 0.0, 0.0,
+                        None, damaged.then_some(Rect::new(0.0, 0.0, 64.0, 48.0)), None);
+                    (pixels, EMPTY_CLIP_SKIPPED_COMMANDS.with(|count| count.get()))
+                };
+                let (expected, reference_skips) = render(true);
+                let (actual, skips) = render(false);
+                assert_eq!(reference_skips, 0);
+                assert_eq!(skips, if filtered { 0 } else { 8 });
+                if let Some(index) = actual.data().chunks_exact(4).zip(expected.data().chunks_exact(4))
+                    .position(|(a, b)| a != b) {
+                    let at = index * 4;
+                    panic!("DPR={scale}, filter={filtered}, damage={damaged}: pixel ({},{}) {:?} != {:?}",
+                        index % actual.width() as usize, index / actual.width() as usize,
+                        &actual.data()[at..at + 4], &expected.data()[at..at + 4]);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn dirty_effective_empty_clip_skip_matches_reference_with_sampling_and_state() {
+    for scale in [1.0, 2.0] {
+        for unrelated_filter in [false, true] {
+            for inside_filter in [false, true] {
+                let clip = |rect, radius| PaintCmd::PushClip { rect, radius: [radius; 4], radius_y: [radius; 4] };
+                let fill = |color| PaintCmd::FillRect { rect: Rect::new(0.0, 0.0, 256.0, 128.0),
+                    color, radius: [0.0; 4], radius_y: [0.0; 4] };
+                let mut commands = vec![fill(Color::rgba(100, 50, 180, 70))];
+                if unrelated_filter {
+                    commands.extend([PaintCmd::PushFilter { filters: vec![(0, 2.0, 0.0, 0.0, Color::BLACK)] },
+                        fill(Color::rgba(80, 140, 20, 50)), PaintCmd::PopFilter]);
+                }
+                commands.push(clip(Rect::new(108.25, 18.5, 80.0, 60.0), 9.0));
+                for _ in 0..12 { commands.push(clip(Rect::new(104.0, 12.0, 90.0, 80.0), 0.0)); }
+                commands.extend([
+                    PaintCmd::PushOpacity { alpha: 0.65 },
+                    PaintCmd::PushTransform { node_id: 1,
+                        transform: [0.98, 0.2, -0.2, 0.98, 3.25, 2.5] },
+                    PaintCmd::BeginFixedPosition,
+                ]);
+                if inside_filter {
+                    commands.push(PaintCmd::PushFilter { filters: vec![(0, 4.0, 0.0, 0.0, Color::BLACK)] });
+                }
+                commands.push(PaintCmd::TextShadow {
+                    font_features: None,
+                    font_synthesis: FontSynthesis::default(),
+                    x: 100.25, y: 24.5, text: "Outside dirty WWii".into(), font_family: "sans-serif".into(),
+                    font_size: 18.0, font_weight: 400, font_style: 0, font_stretch: 100.0,
+                    line_height: 24.0, color: Color::rgba(20, 10, 160, 180), blur: 9.0,
+                    letter_spacing: 0.5, word_spacing: 0.0, small_caps: false,
+                });
+                commands.push(fill(Color::rgba(200, 20, 40, 180)));
+                if inside_filter { commands.push(PaintCmd::PopFilter); }
+                commands.extend([PaintCmd::EndFixedPosition, PaintCmd::PopTransform, PaintCmd::PopOpacity]);
+                for _ in 0..13 { commands.push(PaintCmd::PopClip); }
+                commands.extend([
+                    clip(Rect::new(12.25, 18.5, 40.0, 55.0), 4.0),
+                    PaintCmd::PushOpacity { alpha: 0.4 }, fill(Color::rgba(20, 200, 40, 150)),
+                    PaintCmd::PopOpacity, PaintCmd::PopClip,
+                ]);
+                let mut fonts = webcanvas::fonts::bootstrap_font_system();
+                let mut swash = cosmic_text::SwashCache::new();
+                let mut render = |disabled| {
+                    let _reference = EmptyClipReference::new(disabled);
+                    EMPTY_CLIP_SKIPPED_COMMANDS.with(|count| count.set(0));
+                    let mut pixels = Pixmap::new((256.0 * scale) as u32, (128.0 * scale) as u32).unwrap();
+                    pixels.fill(tiny_skia::Color::from_rgba8(20, 40, 60, 160));
+                    replay_commands_inner(&commands, &mut pixels, scale, Some((&mut fonts, &mut swash)),
+                        0.0, 0.0, Some((0.0, 0.0)), Some(Rect::new(16.0, 20.0, 30.0, 40.0)), None);
+                    (pixels, EMPTY_CLIP_SKIPPED_COMMANDS.with(|count| count.get()))
+                };
+                let (expected, reference_skips) = render(true);
+                let (actual, skips) = render(false);
+                assert_eq!(reference_skips, 0);
+                if inside_filter { assert_eq!(skips, 0); } else { assert!(skips >= 32); }
+                if let Some(index) = actual.data().chunks_exact(4).zip(expected.data().chunks_exact(4))
+                    .position(|(a, b)| a != b) {
+                    let at = index * 4;
+                    panic!("DPR={scale}, unrelated_filter={unrelated_filter}, inside_filter={inside_filter}: pixel ({},{}) {:?} != {:?}",
+                        index % actual.width() as usize, index / actual.width() as usize,
+                        &actual.data()[at..at + 4], &expected.data()[at..at + 4]);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn dirty_effective_empty_clip_proof_keeps_boundary_sampling_pixels() {
+    let mut cache = ClipMaskCache::default();
+    let parent = cache.rect(&Rect::new(10.25, 8.5, 30.0, 20.0), &[5.0; 4], &[3.0; 4],
+        96, 72, Transform::identity(), None).unwrap();
+    assert!(!clip_has_empty_effective_output(&parent, Some(Rect::new(40.0, 8.0, 10.0, 20.0)), 1.0));
+    assert!(clip_has_empty_effective_output(&parent, Some(Rect::new(48.0, 8.0, 10.0, 20.0)), 1.0));
+    assert!(!clip_has_empty_effective_output(&parent, None, 1.0));
+    assert!(!clip_has_empty_effective_output(&parent, Some(Rect::new(f32::NAN, 8.0, 10.0, 20.0)), 1.0));
+    assert!(!clip_has_empty_effective_output(&parent, Some(Rect::new(48.0, 8.0, 10.0, 20.0)), f32::INFINITY));
+}
+
+#[test]
+fn command_bounds_reuse_preserves_pixels_and_halves_surviving_text_scans() {
+    let commands = vec![PaintCmd::Text {
+        font_features: None,
+        font_synthesis: FontSynthesis::default(),
+        selection: None,
+        x: 10.25, y: 12.5, text: "Bounds WWii 0123".into(), font_family: "sans-serif".into(),
+        font_size: 18.0, font_weight: 400, font_style: 0, font_stretch: 100.0,
+        line_height: 24.0, color: Color::rgb(10, 40, 180), decoration: Default::default(),
+        letter_spacing: 0.5, word_spacing: 1.0, small_caps: false,
+    }];
+    let mut fonts = webcanvas::fonts::bootstrap_font_system();
+    let mut swash = cosmic_text::SwashCache::new();
+    let mut render = |disabled| {
+        let _reference = EmptyClipReference::new(disabled);
+        COMMAND_BOUNDS_CALLS.with(|count| count.set(0));
+        let mut pixels = Pixmap::new(256, 96).unwrap();
+        replay_commands_inner(&commands, &mut pixels, 1.0, Some((&mut fonts, &mut swash)),
+            0.0, 0.0, None, None, None);
+        (pixels, COMMAND_BOUNDS_CALLS.with(|count| count.get()))
+    };
+    let (expected, reference_calls) = render(true);
+    let (actual, reused_calls) = render(false);
+    assert_eq!(reference_calls, 2);
+    assert_eq!(reused_calls, 1);
+    assert!(actual.data() == expected.data(), "pure command bounds reuse must be bit-exact");
+}
+
+#[test]
+#[ignore = "release-only alternating dirty empty-output replay benchmark"]
+fn benchmark_dirty_effective_empty_clip_skip() {
+    use std::{hint::black_box, time::Instant};
+    assert!(!cfg!(debug_assertions), "run with --release");
+    let mut commands = vec![PaintCmd::PushFilter { filters: vec![] }, PaintCmd::PopFilter];
+    for row in 0..4 {
+        for column in 0..8 {
+            let rect = Rect::new(column as f32 * 64.0 + 2.25, row as f32 * 128.0 + 2.5, 58.0, 120.0);
+            commands.push(PaintCmd::PushClip { rect, radius: [5.0; 4], radius_y: [3.0; 4] });
+            commands.push(PaintCmd::PushOpacity { alpha: 0.65 });
+            for _ in 0..8 {
+                commands.push(PaintCmd::PushClip { rect: Rect::new(rect.x - 2.0, rect.y - 2.0, 62.0, 124.0),
+                    radius: [0.0; 4], radius_y: [0.0; 4] });
+            }
+            commands.push(PaintCmd::FillRect { rect, color: Color::rgba(100, 50, 180, 70),
+                radius: [0.0; 4], radius_y: [0.0; 4] });
+            for _ in 0..8 { commands.push(PaintCmd::PopClip); }
+            commands.extend([PaintCmd::PopOpacity, PaintCmd::PopClip]);
+        }
+    }
+    let mut pixels = [Pixmap::new(512, 512).unwrap(), Pixmap::new(512, 512).unwrap()];
+    let mut samples = [Vec::new(), Vec::new()];
+    let dirty = Some(Rect::new(4.0, 4.0, 28.0, 60.0));
+    for round in 0..9 {
+        for index in if round % 2 == 0 { [0, 1] } else { [1, 0] } {
+            let _reference = EmptyClipReference::new(index == 0);
+            let start = Instant::now();
+            for _ in 0..32 {
+                replay_commands_inner(black_box(&commands), black_box(&mut pixels[index]), 1.0, None,
+                    0.0, 0.0, None, dirty, None);
+            }
+            if round > 0 { samples[index].push(start.elapsed()); }
+        }
+    }
+    assert!(pixels[0].data() == pixels[1].data(), "benchmark pixel parity prerequisite");
+    for samples in &mut samples { samples.sort_unstable(); }
+    eprintln!("32 x 32 clipped panes / small dirty region: normal {:?}, skipped {:?}, ratio {:.3}; profiling={}",
+        samples[0][4], samples[1][4], samples[0][4].as_secs_f64() / samples[1][4].as_secs_f64(),
+        crate::profile::is_enabled());
+}
+
+struct ReplayClipMasks {
+    cache: ClipMaskCache,
+    reusable: bool,
+}
+
+impl ReplayClipMasks {
+    fn acquire() -> Self {
+        REPLAY_CLIP_MASKS.with(|slot| {
+            let cache = slot.borrow_mut().take();
+            Self {
+                reusable: cache.is_some(),
+                cache: cache.unwrap_or_default(),
+            }
+        })
+    }
+}
+
+impl std::ops::Deref for ReplayClipMasks {
+    type Target = ClipMaskCache;
+    fn deref(&self) -> &Self::Target {
+        &self.cache
+    }
+}
+
+impl std::ops::DerefMut for ReplayClipMasks {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.cache
+    }
+}
+
+impl Drop for ReplayClipMasks {
+    fn drop(&mut self) {
+        if self.reusable {
+            REPLAY_CLIP_MASKS.with(|slot| {
+                *slot.borrow_mut() = Some(std::mem::take(&mut self.cache));
+            });
+        }
+    }
 }
 
 impl ClipMaskCache {
     const MIN_BYTES: usize = 8 * 1024 * 1024;
     const MAX_BYTES: usize = 32 * 1024 * 1024;
     // Gmail's nested clips exceed the old four-mask target on a 512px tile.
-    // This remains bounded by MAX_BYTES and lives only for one tile replay.
+    // This remains bounded by MAX_BYTES across tile and frame replays.
     const TARGET_REUSABLE_MASKS: usize = 96;
+    const MAX_IDENTITIES: usize = 96;
+
+    fn remember_identity(&mut self, key: ClipMaskKey, id: u64) {
+        self.identities.insert(key, (id, self.access));
+        if self.identities.len() > Self::MAX_IDENTITIES {
+            let oldest = self.identities.iter().min_by_key(|(_, (_, used))| *used)
+                .map(|(key, _)| *key);
+            if let Some(oldest) = oldest { self.identities.remove(&oldest); }
+        }
+    }
 
     fn budget(mask_bytes: usize) -> usize {
         mask_bytes
@@ -2463,11 +4502,31 @@ impl ClipMaskCache {
     }
 
     fn share(&mut self, mask: tiny_skia::Mask) -> SharedClipMask {
+        self.share_bounded(mask, None)
+    }
+
+    fn share_bounded(&mut self, mask: tiny_skia::Mask, bounds: Option<Rect>) -> SharedClipMask {
+        let coverage = mask_coverage_region_bounded(&mask, bounds);
+        self.share_with_coverage(mask, coverage)
+    }
+
+    fn share_with_coverage(&mut self, mask: tiny_skia::Mask, coverage: Option<tiny_skia::IntRect>) -> SharedClipMask {
         self.next_id += 1;
         SharedClipMask {
             id: self.next_id,
+            coverage,
             mask: Arc::new(mask),
         }
+    }
+
+    fn viewport(&mut self, clip: Rect, pw: u32, ph: u32, scale: f32) -> Option<SharedClipMask> {
+        if clip.w <= 0.0 || clip.h <= 0.0 {
+            return None;
+        }
+        // Preserve viewport raster arithmetic while keeping parent IDs stable
+        // across replays, so unchanged nested clips can hit the same cache.
+        let physical = Rect::new(clip.x * scale, clip.y * scale, clip.w * scale, clip.h * scale);
+        self.rect(&physical, &[0.0; 4], &[0.0; 4], pw, ph, Transform::identity(), None)
     }
 
     fn rect(
@@ -2480,8 +4539,34 @@ impl ClipMaskCache {
         ts: Transform,
         parent: Option<&SharedClipMask>,
     ) -> Option<SharedClipMask> {
-        let key = (
-            [
+        #[cfg(test)]
+        let reuse_parent = !DISABLE_REDUNDANT_CLIP_REUSE.with(|disabled| disabled.get());
+        #[cfg(not(test))]
+        let reuse_parent = true;
+        if reuse_parent {
+            if let Some(parent) = parent.filter(|parent| {
+                parent.mask.width() == pw && parent.mask.height() == ph
+            }) {
+                // Multiplying by 255 is exact, including the parent's partial
+                // alpha. Do not elide repeated fractional/rounded AA edges.
+                if parent.coverage.is_none_or(|coverage| {
+                    simple_clip_contains_device_region(rect, radius, radius_y, ts, [
+                        coverage.x() as f32, coverage.y() as f32,
+                        coverage.right() as f32, coverage.bottom() as f32,
+                    ])
+                }) {
+                    return Some(parent.clone());
+                }
+            }
+        }
+        let bounds = transformed_bounds_to_viewport(ts, *rect, 1.0);
+        let offscreen = bounds.is_some_and(|bounds| {
+            bounds.right() <= -CLIP_RASTER_GUARD_PX
+                || bounds.bottom() <= -CLIP_RASTER_GUARD_PX
+                || bounds.x >= pw as f32 + CLIP_RASTER_GUARD_PX
+                || bounds.y >= ph as f32 + CLIP_RASTER_GUARD_PX
+        });
+        let geometry = [
                 rect.x,
                 rect.y,
                 rect.w,
@@ -2500,23 +4585,44 @@ impl ClipMaskCache {
                 ts.sy,
                 ts.tx,
                 ts.ty,
-            ]
-            .map(f32::to_bits),
-            parent.map_or(0, |p| p.id),
+            ].map(f32::to_bits);
+        // Proven empty intersections share one immutable payload per surface
+        // size, regardless of the offscreen geometry or parent clip identity.
+        let key = (
+            if offscreen { [0; 18] } else { geometry },
+            if offscreen { 0 } else { parent.map_or(0, |p| p.id) },
+            pw,
+            ph,
         );
         self.access += 1;
         if let Some((mask, used)) = self.masks.get_mut(&key) {
             *used = self.access;
-            return Some(mask.clone());
+            let mask = mask.clone();
+            self.remember_identity(key, mask.id);
+            return Some(mask);
         }
         let _mask_build = crate::profile::is_enabled()
             .then(|| crate::profile::span(crate::profile::Phase::RasterClipMaskBuild));
-        let mut mask = build_clip_mask_with_transform(rect, radius, radius_y, pw, ph, ts)?;
-        if let Some(parent) = parent {
+        let mut mask = if offscreen {
+            tiny_skia::Mask::new(pw, ph)?
+        } else {
+            build_clip_mask_with_transform(rect, radius, radius_y, pw, ph, ts)?
+        };
+        if !offscreen && let Some(parent) = parent {
             multiply_clip_mask_by_parent(&mut mask, parent.mask.as_ref(), *rect, ts);
         }
         let bytes = mask.data().len();
-        let mask = self.share(mask);
+        let coverage = if offscreen { None } else { mask_coverage_region_bounded(&mask, bounds) };
+        // Full key equality establishes identical geometry and immutable parent
+        // coverage. Forgotten metadata receives a fresh, never recycled ID.
+        let mask = if let Some(&(id, _)) = self.identities.get(&key) {
+            SharedClipMask {
+                id, coverage, mask: Arc::new(mask),
+            }
+        } else {
+            self.share_with_coverage(mask, coverage)
+        };
+        self.remember_identity(key, mask.id);
         let budget = Self::budget(bytes);
         if bytes <= budget {
             while self.bytes + bytes > budget {
@@ -2569,6 +4675,291 @@ fn multiply_clip_mask_by_parent(
         let end = row * width + right;
         for (dst, src) in dst[start..end].iter_mut().zip(&src[start..end]) {
             *dst = (*dst as u16 * *src as u16 / 255) as u8;
+        }
+    }
+}
+
+#[test]
+fn redundant_rect_clips_reuse_parent_partial_alpha_without_building_masks() {
+    for scale in [1.0, 2.0] {
+        let size = ((96.0 * scale) as u32, (72.0 * scale) as u32);
+        let ts = Transform::from_scale(scale, scale);
+        let mut cache = ClipMaskCache::default();
+        let parent = cache.rect(&Rect::new(9.25, 7.5, 30.0, 20.0),
+            &[5.0; 4], &[3.0; 4], size.0, size.1, ts, None).unwrap();
+        assert!(parent.mask.data().iter().any(|alpha| *alpha > 0 && *alpha < 255));
+        let bytes = cache.bytes;
+        let entries = cache.masks.len();
+        let rect = Rect::new(8.0, 6.0, 34.0, 24.0);
+        let mut expected = build_clip_mask_with_transform(
+            &rect, &[0.0; 4], &[0.0; 4], size.0, size.1, ts).unwrap();
+        for (dst, src) in expected.data_mut().iter_mut().zip(parent.mask.data()) {
+            *dst = (*dst as u16 * *src as u16 / 255) as u8;
+        }
+        let mut current = parent.clone();
+        for _ in 0..32 {
+            current = cache.rect(&rect, &[0.0; 4], &[0.0; 4],
+                size.0, size.1, ts, Some(&current)).unwrap();
+            assert_eq!(current.id, parent.id);
+            assert!(Arc::ptr_eq(&current.mask, &parent.mask));
+        }
+        assert_eq!(cache.bytes, bytes);
+        assert_eq!(cache.masks.len(), entries);
+        assert!(current.mask.data() == expected.data(), "DPR={scale}: exact parent coverage");
+        let empty = cache.share(tiny_skia::Mask::new(size.0, size.1).unwrap());
+        let child = cache.rect(&rect, &[9.0; 4], &[9.0; 4],
+            size.0, size.1, ts, Some(&empty)).unwrap();
+        assert!(Arc::ptr_eq(&child.mask, &empty.mask));
+        assert!(child.mask.data().iter().all(|alpha| *alpha == 0));
+    }
+}
+
+#[test]
+fn redundant_clip_reuse_does_not_drop_fractional_rounded_or_rotated_edges() {
+    for scale in [1.0, 2.0] {
+        let size = ((96.0 * scale) as u32, (72.0 * scale) as u32);
+        let ts = Transform::from_scale(scale, scale);
+        let mut cache = ClipMaskCache::default();
+        let rect = Rect::new(9.25, 7.5, 30.0, 20.0);
+        let parent = cache.rect(&rect, &[0.0; 4], &[0.0; 4],
+            size.0, size.1, ts, None).unwrap();
+        for (child_rect, radius, child_ts) in [
+            (rect, [0.0; 4], ts),
+            (Rect::new(8.0, 6.0, 34.0, 24.0), [8.0; 4], ts),
+            (Rect::new(8.0, 6.0, 34.0, 24.0), [0.0; 4],
+                Transform::from_rotate(12.0).post_scale(scale, scale)),
+        ] {
+            let mut expected = build_clip_mask_with_transform(&child_rect,
+                &radius, &radius, size.0, size.1, child_ts).unwrap();
+            for (dst, src) in expected.data_mut().iter_mut().zip(parent.mask.data()) {
+                *dst = (*dst as u16 * *src as u16 / 255) as u8;
+            }
+            let actual = cache.rect(&child_rect, &radius, &radius,
+                size.0, size.1, child_ts, Some(&parent)).unwrap();
+            assert_ne!(actual.id, parent.id);
+            assert!(actual.mask.data() == expected.data(),
+                "DPR={scale}, radius={radius:?}, transform={child_ts:?}");
+        }
+    }
+}
+
+#[cfg(test)]
+struct RedundantClipReference(bool);
+
+#[cfg(test)]
+impl RedundantClipReference {
+    fn new(disabled: bool) -> Self {
+        Self(DISABLE_REDUNDANT_CLIP_REUSE.with(|flag| flag.replace(disabled)))
+    }
+}
+
+#[cfg(test)]
+impl Drop for RedundantClipReference {
+    fn drop(&mut self) {
+        DISABLE_REDUNDANT_CLIP_REUSE.with(|flag| flag.set(self.0));
+    }
+}
+
+#[test]
+fn redundant_nested_clips_match_reference_with_text_shadow_filter_and_tile_origins() {
+    for scale in [1.0, 2.0] {
+        for scroll in [(0.0, 0.0), (8.25, 11.5)] {
+            for filtered in [false, true] {
+                let mut commands = vec![PaintCmd::PushClip {
+                    rect: Rect::new(8.25, 4.5, 60.0, 50.0),
+                    radius: [7.0; 4], radius_y: [4.0; 4],
+                }];
+                for _ in 0..8 {
+                    commands.push(PaintCmd::PushClip { rect: Rect::new(6.0, 2.0, 65.0, 55.0),
+                        radius: [0.0; 4], radius_y: [0.0; 4] });
+                }
+                commands.push(PaintCmd::PushOpacity { alpha: 0.65 });
+                commands.push(PaintCmd::PushTransform { node_id: 1,
+                    transform: [0.98, 0.2, -0.2, 0.98, 3.25, 2.5] });
+                if filtered {
+                    commands.push(PaintCmd::PushFilter {
+                        filters: vec![(0, 2.0, 0.0, 0.0, Color::BLACK)],
+                    });
+                }
+                commands.push(PaintCmd::BoxShadow {
+                    rect: Rect::new(12.0, 8.0, 32.0, 20.0), color: Color::rgba(160, 30, 80, 180),
+                    offset_x: 4.0, offset_y: 2.0, blur: 4.0, spread: 1.0, inset: false,
+                    radii: [3.0; 4], radii_y: [2.0; 4],
+                });
+                commands.push(PaintCmd::Text {
+                    font_features: None,
+                    font_synthesis: FontSynthesis::default(),
+                    selection: None,
+                    x: 10.0, y: 12.0, text: "Nested clip WWii".into(), font_family: "sans-serif".into(),
+                    font_size: 14.0, font_weight: 400, font_style: 0, font_stretch: 100.0,
+                    line_height: 18.0, color: Color::rgb(10, 40, 180), decoration: Default::default(),
+                    letter_spacing: 0.0, word_spacing: 0.0, small_caps: false,
+                });
+                if filtered { commands.push(PaintCmd::PopFilter); }
+                commands.extend([PaintCmd::PopTransform, PaintCmd::PopOpacity]);
+                for _ in 0..9 { commands.push(PaintCmd::PopClip); }
+                let mut fonts = webcanvas::fonts::bootstrap_font_system();
+                let mut swash = cosmic_text::SwashCache::new();
+                let mut render = |disabled| {
+                    let _reference = RedundantClipReference::new(disabled);
+                    let mut pixels = Pixmap::new((96.0 * scale) as u32, (72.0 * scale) as u32).unwrap();
+                    pixels.fill(tiny_skia::Color::from_rgba8(20, 40, 60, 160));
+                    replay_commands_inner(&commands, &mut pixels, scale, Some((&mut fonts, &mut swash)),
+                        scroll.0, scroll.1, None, None, None);
+                    pixels
+                };
+                let expected = render(true);
+                let actual = render(false);
+                if let Some(index) = actual.data().chunks_exact(4).zip(expected.data().chunks_exact(4))
+                    .position(|(a, b)| a != b) {
+                    let at = index * 4;
+                    panic!("DPR={scale} scroll={scroll:?} filter={filtered}: pixel ({},{}) {:?} != {:?}",
+                        index % actual.width() as usize, index / actual.width() as usize,
+                        &actual.data()[at..at + 4], &expected.data()[at..at + 4]);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+#[ignore = "release-only alternating redundant clip cache benchmark"]
+fn benchmark_redundant_nested_rect_clip_reuse() {
+    use std::{hint::black_box, time::Instant};
+    assert!(!cfg!(debug_assertions), "run with --release");
+    let mut caches = [ClipMaskCache::default(), ClipMaskCache::default()];
+    let parents: Vec<_> = caches.iter_mut().map(|cache| {
+        cache.rect(&Rect::new(20.0, 20.0, 360.0, 260.0), &[8.0; 4], &[8.0; 4],
+            512, 512, Transform::identity(), None).unwrap()
+    }).collect();
+    let chain = |cache: &mut ClipMaskCache, parent: &SharedClipMask| {
+        let mut current = parent.clone();
+        for _ in 0..32 {
+            current = cache.rect(&Rect::new(20.0, 20.0, 360.0, 260.0), &[0.0; 4], &[0.0; 4],
+                512, 512, Transform::identity(), Some(&current)).unwrap();
+        }
+        current
+    };
+    let mut outputs = Vec::new();
+    for index in 0..2 {
+        let _reference = RedundantClipReference::new(index == 0);
+        outputs.push(chain(&mut caches[index], &parents[index]));
+    }
+    assert!(outputs[0].mask.data() == outputs[1].mask.data(), "benchmark parity prerequisite");
+    let mut samples = [Vec::new(), Vec::new()];
+    for round in 0..8 {
+        for index in if round % 2 == 0 { [0, 1] } else { [1, 0] } {
+            let _reference = RedundantClipReference::new(index == 0);
+            let start = Instant::now();
+            for _ in 0..128 {
+                black_box(chain(black_box(&mut caches[index]), black_box(&parents[index])));
+            }
+            samples[index].push(start.elapsed());
+        }
+    }
+    for samples in &mut samples { samples.sort_unstable(); }
+    eprintln!("512px tile, 128 x 32 nested clips: cache {:?}, parent reuse {:?}, ratio {:.3}; entries {} vs {}, bytes {} vs {}",
+        samples[0][4], samples[1][4], samples[0][4].as_secs_f64() / samples[1][4].as_secs_f64(),
+        caches[0].masks.len(), caches[1].masks.len(), caches[0].bytes, caches[1].bytes);
+}
+
+#[test]
+fn clip_cache_reuses_between_replays_without_reusing_wrong_surface_dimensions() {
+    let rect = Rect::new(8.0, 6.0, 34.0, 27.0);
+    let first = {
+        let mut cache = ReplayClipMasks::acquire();
+        cache
+            .rect(
+                &rect,
+                &[4.0; 4],
+                &[4.0; 4],
+                64,
+                64,
+                Transform::identity(),
+                None,
+            )
+            .unwrap()
+    };
+    let mut cache = ReplayClipMasks::acquire();
+    let second = cache
+        .rect(
+            &rect,
+            &[4.0; 4],
+            &[4.0; 4],
+            64,
+            64,
+            Transform::identity(),
+            None,
+        )
+        .unwrap();
+    assert!(Arc::ptr_eq(&first.mask, &second.mask));
+    let resized = cache
+        .rect(
+            &rect,
+            &[4.0; 4],
+            &[4.0; 4],
+            128,
+            64,
+            Transform::identity(),
+            None,
+        )
+        .unwrap();
+    assert_eq!(resized.mask.width(), 128);
+    assert!(!Arc::ptr_eq(&first.mask, &resized.mask));
+    // Nested replay must not borrow or overwrite the outer replay's cache.
+    let nested = ReplayClipMasks::acquire();
+    assert!(!nested.reusable);
+}
+
+#[test]
+fn damage_clip_cache_reuses_parent_and_nested_masks_between_replays() {
+    for scale in [1.0, 2.0] {
+        let damage = Rect::new(3.25, 7.5, 44.5, 30.25);
+        let child = Rect::new(6.5, 8.75, 33.0, 25.5);
+        let first = {
+            let mut cache = ReplayClipMasks::acquire();
+            let parent = cache.viewport(damage, 160, 120, scale).unwrap();
+            assert_eq!(parent.mask.data(), build_viewport_clip_mask(damage, 160, 120, scale).unwrap().data());
+            let nested = cache.rect(&child, &[4.0; 4], &[4.0; 4], 160, 120,
+                Transform::from_scale(scale, scale), Some(&parent)).unwrap();
+            (parent, nested)
+        };
+        let mut cache = ReplayClipMasks::acquire();
+        let parent = cache.viewport(damage, 160, 120, scale).unwrap();
+        let nested = cache.rect(&child, &[4.0; 4], &[4.0; 4], 160, 120,
+            Transform::from_scale(scale, scale), Some(&parent)).unwrap();
+        assert!(Arc::ptr_eq(&first.0.mask, &parent.mask));
+        assert!(Arc::ptr_eq(&first.1.mask, &nested.mask));
+        let moved = cache.viewport(Rect::new(damage.x + 1.0, damage.y, damage.w, damage.h),
+            160, 120, scale).unwrap();
+        assert_ne!(moved.id, parent.id);
+        let resized = cache.viewport(damage, 161, 120, scale).unwrap();
+        assert_ne!(resized.id, parent.id);
+    }
+}
+
+#[test]
+fn bounded_clip_coverage_matches_full_scan_at_each_dpr() {
+    for scale in [1.0, 2.0] {
+        let mut cache = ClipMaskCache::default();
+        for rect in [Rect::new(8.25, 6.5, 34.0, 27.0),
+            Rect::new(-20.25, -8.5, 30.0, 22.0),
+            Rect::new(300.0, 200.0, 12.0, 14.0)] {
+            for transform in [Transform::from_scale(scale, scale),
+                Transform::from_rotate(23.0).post_scale(scale, scale),
+                Transform::from_scale(-scale, scale).post_translate(100.0, 3.25)] {
+                for radius in [[0.0; 4], [8.0, 4.0, 6.0, 2.0]] {
+                    let parent = cache.share(build_clip_mask_with_transform(
+                        &Rect::new(2.5, 0.25, 100.0, 90.0), &[3.0; 4], &[3.0; 4],
+                        256, 192, Transform::from_scale(scale, scale)).unwrap());
+                    for parent in [None, Some(&parent)] {
+                        let clipped = cache.rect(&rect, &radius, &radius, 256, 192,
+                            transform, parent).unwrap();
+                        assert_eq!(clipped.coverage, mask_coverage_region(&clipped.mask),
+                            "scale={scale}, rect={rect:?}, transform={transform:?}, radius={radius:?}");
+                    }
+                }
+            }
         }
     }
 }
@@ -2700,6 +5091,170 @@ fn nested_viewport_clip_masks_remain_reusable_within_one_replay() {
 }
 
 #[test]
+fn clip_identity_metadata_preserves_child_hits_after_parent_payload_churn_at_dpr() {
+    for scale in [1.0, 2.0] {
+        let mut cache = ClipMaskCache::default();
+        let size = (1024.0 * scale) as u32;
+        let ts = Transform::from_scale(scale, scale);
+        let outer = Rect::new(13.25, 9.5, 160.5, 110.75);
+        let inner = Rect::new(25.5, 20.25, 100.25, 70.5);
+        let parent = cache.rect(&outer, &[7.0; 4], &[5.0; 4], size, size, ts, None).unwrap();
+        let child = cache.rect(&inner, &[4.0; 4], &[3.0; 4], size, size, ts, Some(&parent)).unwrap();
+        let payload_capacity = ClipMaskCache::budget((size as usize).pow(2)) / (size as usize).pow(2);
+        for index in 0..payload_capacity {
+            let hit = cache.rect(&inner, &[4.0; 4], &[3.0; 4], size, size, ts, Some(&parent)).unwrap();
+            assert!(Arc::ptr_eq(&child.mask, &hit.mask));
+            cache.rect(&Rect::new(200.25 + index as f32, 180.5, 50.0, 40.0),
+                &[0.0; 4], &[0.0; 4], size, size, ts, None).unwrap();
+            if !cache.masks.values().any(|(mask, _)| mask.id == parent.id) { break; }
+        }
+        assert!(!cache.masks.values().any(|(mask, _)| mask.id == parent.id));
+        assert!(cache.identities.values().any(|(id, _)| *id == parent.id));
+        let rebuilt = cache.rect(&outer, &[7.0; 4], &[5.0; 4], size, size, ts, None).unwrap();
+        assert_eq!(rebuilt.id, parent.id);
+        assert!(!Arc::ptr_eq(&rebuilt.mask, &parent.mask));
+        assert!(rebuilt.mask.data() == parent.mask.data(), "rebuilt parent pixels DPR={scale}");
+        let hit = cache.rect(&inner, &[4.0; 4], &[3.0; 4], size, size, ts, Some(&rebuilt)).unwrap();
+        assert!(Arc::ptr_eq(&child.mask, &hit.mask), "child must avoid rebuilding DPR={scale}");
+        assert_eq!(cache.bytes, cache.masks.values().map(|(mask, _)| mask.mask.data().len()).sum::<usize>());
+        assert!(cache.bytes <= ClipMaskCache::MAX_BYTES);
+
+        let reference_parent = build_clip_mask_with_transform(&outer, &[7.0; 4], &[5.0; 4], size, size, ts).unwrap();
+        let mut reference = build_clip_mask_with_transform(&inner, &[4.0; 4], &[3.0; 4], size, size, ts).unwrap();
+        for (dst, src) in reference.data_mut().iter_mut().zip(reference_parent.data()) {
+            *dst = (*dst as u16 * *src as u16 / 255) as u8;
+        }
+        let draw = |mask: &tiny_skia::Mask| {
+            let mut layer = Pixmap::new(size, size).unwrap();
+            let mut paint = Paint::default();
+            paint.set_color_rgba8(40, 100, 180, 150);
+            layer.fill_rect(SkRect::from_xywh(0.0, 0.0, size as f32, size as f32).unwrap(),
+                &paint, Transform::identity(), Some(mask));
+            let mut output = Pixmap::new(size, size).unwrap();
+            output.fill(tiny_skia::Color::from_rgba8(80, 60, 40, 160));
+            output.draw_pixmap(0, 0, layer.as_ref(), &tiny_skia::PixmapPaint {
+                opacity: 0.65, ..Default::default()
+            }, Transform::identity(), None);
+            output
+        };
+        let actual = draw(hit.mask.as_ref());
+        let expected = draw(&reference);
+        assert!(actual.data() == expected.data(), "strict clipped opacity RGBA DPR={scale}");
+    }
+}
+
+#[test]
+fn clip_identity_metadata_is_bounded_and_forgotten_payload_gets_fresh_id() {
+    let mut cache = ClipMaskCache::default();
+    let rect = Rect::new(5.25, 6.5, 30.0, 20.0);
+    let first = cache.rect(&rect, &[3.0; 4], &[2.0; 4], 64, 64, Transform::identity(), None).unwrap();
+    let key = *cache.masks.iter().find(|(_, (mask, _))| mask.id == first.id).unwrap().0;
+    let (removed, _) = cache.masks.remove(&key).unwrap();
+    cache.bytes -= removed.mask.data().len();
+    for index in 0..ClipMaskCache::MAX_IDENTITIES {
+        cache.rect(&Rect::new(7.25 + index as f32 * 0.125, 8.5, 25.0, 18.0),
+            &[3.0; 4], &[2.0; 4], 64, 64, Transform::identity(), None).unwrap();
+        assert!(cache.identities.len() <= ClipMaskCache::MAX_IDENTITIES);
+    }
+    assert!(!cache.identities.contains_key(&key));
+    let fresh = cache.rect(&rect, &[3.0; 4], &[2.0; 4], 64, 64, Transform::identity(), None).unwrap();
+    assert!(fresh.id > first.id);
+    assert!(fresh.mask.data() == first.mask.data());
+    assert_eq!(cache.identities.len(), ClipMaskCache::MAX_IDENTITIES);
+    // Metadata pressure did not impose a new bitmap admission/count limit.
+    assert!(cache.masks.len() > ClipMaskCache::MAX_IDENTITIES);
+}
+
+#[test]
+fn offscreen_clip_masks_share_empty_coverage_without_losing_partial_edges() {
+    for scale in [1.0, 2.0] {
+        let width = (96.0 * scale) as u32;
+        let height = (72.0 * scale) as u32;
+        let mut cache = ClipMaskCache::default();
+        let parent = cache.share(build_viewport_clip_mask(
+            Rect::new(0.0, 0.0, 96.0, 72.0), width, height, scale,
+        ).unwrap());
+        let mut previous: Option<SharedClipMask> = None;
+        for (x, y, shear) in [(200.0, 0.0, 0.0), (-200.0, 0.0, 0.2),
+            (0.0, 200.0, -0.3), (0.0, -200.0, 0.0)] {
+            let rect = Rect::new(0.0, 0.0, 25.0, 18.0);
+            let transform = Transform::from_row(scale, 0.0, shear * scale, scale, x * scale, y * scale);
+            let actual = cache.rect(&rect, &[6.0; 4], &[3.0; 4], width, height,
+                transform, Some(&parent)).unwrap();
+            let reference = build_clip_mask_with_transform(&rect, &[6.0; 4], &[3.0; 4],
+                width, height, transform).unwrap();
+            assert_eq!(actual.mask.data(), reference.data());
+            assert!(actual.coverage.is_none());
+            if let Some(previous) = &previous {
+                assert!(Arc::ptr_eq(&previous.mask, &actual.mask),
+                    "offscreen clips must reuse the same empty payload at DPR={scale}");
+            }
+            previous = Some(actual);
+        }
+        assert_eq!(cache.masks.len(), 1);
+        assert_eq!(cache.bytes, width as usize * height as usize);
+        let edge = Rect::new(-20.5, 8.25, 20.75, 25.5);
+        let transform = Transform::from_scale(scale, scale);
+        let actual = cache.rect(&edge, &[0.0; 4], &[0.0; 4], width, height, transform,
+            Some(&parent)).unwrap();
+        let reference = build_clip_mask_with_transform(&edge, &[0.0; 4], &[0.0; 4],
+            width, height, transform).unwrap();
+        assert_eq!(actual.mask.data(), reference.data());
+        assert!(actual.mask.data().iter().any(|alpha| *alpha != 0));
+        assert!(!Arc::ptr_eq(&previous.unwrap().mask, &actual.mask));
+    }
+}
+
+#[test]
+fn clip_identity_metadata_distinguishes_parent_coverage_transform_and_dimensions() {
+    for scale in [1.0, 2.0] {
+        let mut cache = ClipMaskCache::default();
+        let size = (96.0 * scale) as u32;
+        let rect = Rect::new(5.25, 6.5, 30.5, 20.75);
+        let ts = Transform::from_scale(scale, scale);
+        let mut parent_mask = tiny_skia::Mask::new(size, size).unwrap();
+        parent_mask.data_mut().fill(128);
+        let parent = cache.share(parent_mask.clone());
+        parent_mask.data_mut().fill(127);
+        let different_parent = cache.share(parent_mask);
+        let first = cache.rect(&rect, &[3.0; 4], &[2.0; 4], size, size, ts, Some(&parent)).unwrap();
+        let key = *cache.masks.iter().find(|(_, (mask, _))| mask.id == first.id).unwrap().0;
+        let (removed, _) = cache.masks.remove(&key).unwrap();
+        cache.bytes -= removed.mask.data().len();
+        for (transform, width, ancestor) in [
+            (ts, size, &different_parent),
+            (ts.post_translate(0.25, 0.5), size, &parent),
+            (ts, size + 1, &parent),
+        ] {
+            // A changed-sized parent is needed for the changed target dimensions.
+            let resized;
+            let ancestor = if width != size {
+                let mut mask = tiny_skia::Mask::new(width, size).unwrap();
+                mask.data_mut().fill(128);
+                resized = cache.share(mask);
+                &resized
+            } else { ancestor };
+            let changed = cache.rect(&rect, &[3.0; 4], &[2.0; 4], width, size, transform, Some(ancestor)).unwrap();
+            assert_ne!(changed.id, first.id);
+            let mut expected = build_clip_mask_with_transform(&rect, &[3.0; 4], &[2.0; 4], width, size, transform).unwrap();
+            for (dst, src) in expected.data_mut().iter_mut().zip(ancestor.mask.data()) {
+                *dst = (*dst as u16 * *src as u16 / 255) as u8;
+            }
+            assert!(changed.mask.data() == expected.data(), "changed exact key DPR={scale}, width={width}");
+        }
+        let rebuilt = cache.rect(&rect, &[3.0; 4], &[2.0; 4], size, size, ts, Some(&parent)).unwrap();
+        assert_eq!(rebuilt.id, first.id);
+        assert!(rebuilt.mask.data() == first.mask.data());
+        let unparented = cache.rect(&rect, &[3.0; 4], &[2.0; 4], size, size, ts, None).unwrap();
+        for (width, height) in [(size + 1, size), (size, size + 1)] {
+            let resized = cache.rect(&rect, &[3.0; 4], &[2.0; 4], width, height, ts, None).unwrap();
+            assert_ne!(resized.id, unparented.id);
+            assert_eq!((resized.mask.width(), resized.mask.height()), (width, height));
+        }
+    }
+}
+
+#[test]
 fn viewport_sized_nested_clip_preserves_parent_mask() {
     let commands = vec![
         PaintCmd::PushClip {
@@ -2738,25 +5293,55 @@ fn viewport_sized_nested_clip_preserves_parent_mask() {
 }
 
 thread_local! {
-    /// (font-DB face count, shaped buffers by text+attrs). See the note at the
+    /// (font-DB identity/revision, shaped buffers by text+attrs). See the note at the
     /// shaping site: this is the difference between re-shaping every visible
     /// text run on every frame and shaping each distinct one once.
-    static SHAPED: std::cell::RefCell<(usize, std::collections::HashMap<u64, Buffer>)> =
-        std::cell::RefCell::new((usize::MAX, std::collections::HashMap::new()));
+    static SHAPED: std::cell::RefCell<(Option<crate::layout::inline_layout::FontCacheScope>, std::collections::HashMap<u64, CachedTextBuffer>)> =
+        std::cell::RefCell::new((None, std::collections::HashMap::new()));
+    static RESOLVED_GLYPHS: std::cell::RefCell<(Option<crate::layout::inline_layout::FontCacheScope>, GlyphRasterCache)> =
+        Default::default();
 }
 
 /// The conservative document-space extent of a DRAWING command, or `None` for
 /// a command that must never be skipped (anything that manipulates a stack).
-fn cmd_bounds(cmd: &PaintCmd) -> Option<Rect> {
+pub(super) fn cmd_bounds(cmd: &PaintCmd) -> Option<Rect> {
+    #[cfg(test)]
+    COMMAND_BOUNDS_CALLS.with(|count| count.set(count.get() + 1));
     match cmd {
+        PaintCmd::FormElement { rect, tag, .. } if tag == "progress" || tag == "meter" => {
+            let support = crate::widgets::Gauge::BORDER_WIDTH / 2.0;
+            Some(Rect::new(rect.x - support, rect.y - support,
+                rect.w + 2.0 * support, rect.h + 2.0 * support))
+        }
+        PaintCmd::FormElement { rect, color, placeholder_color, file_button_color,
+            value_typography, placeholder_typography, file_button_typography, .. } => {
+            let visible_stroke = |typography: Option<&super::display_list::PlaceholderTypography>,
+                current: Color| typography.is_some_and(|style| {
+                    if let Some(paint) = &style.glyph_paint
+                        && let Some(layers) = &paint.strokes {
+                        return paint.stroke_opacity > 0.0 && layers.iter().any(|layer|
+                            layer.color.a != 0 && layer.geometry.width.is_finite()
+                                && layer.geometry.width > 0.0);
+                    }
+                    style.text_stroke_width.is_finite() && style.text_stroke_width > 0.0
+                        && style.text_stroke_color.unwrap_or(current).a != 0
+                });
+            // Native label glyph strokes can escape the control rectangle.
+            // Retain them until a canonical ink bound can prove rejection safe.
+            if visible_stroke(value_typography.as_deref(), *color)
+                || visible_stroke(placeholder_typography.as_ref()
+                    .or(value_typography.as_deref()), *placeholder_color)
+                || visible_stroke(file_button_typography.as_deref(), *file_button_color)
+            { None } else { Some(*rect) }
+        }
         PaintCmd::FillRect { rect, .. }
+        | PaintCmd::BackgroundColor { rect, .. }
         | PaintCmd::Border { rect, .. }
         | PaintCmd::BorderImage { rect, .. }
         | PaintCmd::Image { rect, .. }
         | PaintCmd::BackdropFilter { rect, .. }
         | PaintCmd::Outline { rect, .. }
-        | PaintCmd::ResizeGrip { rect, .. }
-        | PaintCmd::FormElement { rect, .. } => Some(*rect),
+        | PaintCmd::ResizeGrip { rect, .. } => Some(*rect),
         PaintCmd::Gradient { clip, .. } => Some(*clip),
         PaintCmd::BackgroundImage { clip, .. } => Some(*clip),
         PaintCmd::HorizontalRule { x1, y1, x2 } => {
@@ -2830,6 +5415,91 @@ fn cmd_bounds(cmd: &PaintCmd) -> Option<Rect> {
     }
 }
 
+fn background_sampling_transform(
+    space: super::display_list::BackgroundPaintSpace,
+    geometry: Transform, scale: f32, raster_origin: (f32, f32), viewport: (f32, f32),
+) -> Transform {
+    if space == super::display_list::BackgroundPaintSpace::Viewport {
+        Transform::from_scale(scale, scale)
+            .pre_translate(viewport.0 - raster_origin.0, viewport.1 - raster_origin.1)
+    } else {
+        geometry
+    }
+}
+
+fn background_sampling_clip(clip: Rect, geometry: Transform, sampling: Transform) -> Option<Rect> {
+    let inverse = sampling.invert()?;
+    let device = crate::types::transformed_rect(clip, geometry);
+    // The original geometry mask owns edge coverage. This sampling-space
+    // enclosure must not apply the same fractional edge a second time.
+    let device = Rect::new(device.x - 1.0, device.y - 1.0, device.w + 2.0, device.h + 2.0);
+    Some(crate::types::transformed_rect(device, inverse))
+}
+
+#[test]
+fn background_attachment_viewport_sampling_keeps_transformed_clip_and_tile_origin_separate() {
+    use super::display_list::BackgroundPaintSpace;
+    let clip = Rect::new(8.0, 8.0, 48.0, 32.0);
+    let viewport = Rect::new(0.0, 0.0, 64.0, 48.0);
+    for scale in [1.0, 1.5, 2.0] {
+        for raster in [(0.0, 0.0), (16.0, 8.0)] {
+            for fixed in [false, true] {
+                for bitmap in [false, true] {
+                    let background = |clip| if bitmap {
+                        PaintCmd::BackgroundImage {
+                            space: BackgroundPaintSpace::Viewport,
+                            container: viewport, clip,
+                            data: ImageRef::Owned(vec![255, 0, 0, 255, 0, 0, 255, 255,
+                                0, 255, 0, 255, 255, 255, 0, 255], 2, 2),
+                            size_mode: 3, draw_w: 64.0, draw_h: 48.0,
+                            pos_x: 0.0, pos_y: 0.0, repeat_x_mode: 1, repeat_y_mode: 1,
+                            radii: [0.0; 4], radii_y: [0.0; 4], blend_mode: 0,
+                        }
+                    } else {
+                        PaintCmd::Gradient {
+                            space: BackgroundPaintSpace::Viewport,
+                            rect: viewport, container: viewport, clip,
+                            repeat_x_mode: 1, repeat_y_mode: 1, gradient_type: 1,
+                            angle: 90.0, direction: GradientDirection::Angle(90.0),
+                            radial_center_x: 0.0, radial_center_y: 0.0,
+                            radial_radius_x: 0.0, radial_radius_y: 0.0,
+                            stops: vec![(Color::rgb(255, 0, 0), 0.0), (Color::rgb(0, 0, 255), 1.0)],
+                            radii: [0.0; 4], radii_y: [0.0; 4], opacity: 1.0, blend_mode: 0,
+                        }
+                    };
+                    let transform = PaintCmd::PushTransform {
+                        node_id: 1, transform: [1.25, 0.0, 0.0, 0.75, 7.0, 5.0],
+                    };
+                    let mut actual = vec![transform.clone(), background(clip), PaintCmd::PopTransform];
+                    // Independent reference: freeze only the geometry clip in
+                    // device space, then sample the untransformed viewport image.
+                    let mut expected = vec![transform, PaintCmd::PushClip {
+                        rect: clip, radius: [0.0; 4], radius_y: [0.0; 4],
+                    }, PaintCmd::PopTransform,
+                        background(Rect::new(-1024.0, -1024.0, 2048.0, 2048.0)), PaintCmd::PopClip];
+                    if fixed {
+                        for commands in [&mut actual, &mut expected] {
+                            commands.insert(0, PaintCmd::BeginFixedPosition);
+                            commands.push(PaintCmd::EndFixedPosition);
+                        }
+                    }
+                    let render = |commands: &[PaintCmd]| {
+                        let mut pixels = Pixmap::new((48.0 * scale) as u32, (40.0 * scale) as u32).unwrap();
+                        replay_commands_on_surface(commands, &mut pixels, scale, None,
+                            raster.0, raster.1, Some((5.25, 9.5)), None, None);
+                        pixels
+                    };
+                    let actual = render(&actual);
+                    let expected = render(&expected);
+                    assert!(actual.pixels().iter().any(|pixel| pixel.alpha() > 0));
+                    assert_eq!(actual.data(), expected.data(),
+                        "bitmap={bitmap} fixed={fixed} DPR={scale} raster={raster:?}");
+                }
+            }
+        }
+    }
+}
+
 fn rect_outside_view(rect: Rect, left: f32, top: f32, right: f32, bottom: f32) -> bool {
     rect.right() < left || rect.x > right || rect.bottom() < top || rect.y > bottom
 }
@@ -2877,13 +5547,13 @@ fn raster_gradient_stop_range(
         if color.a == 0 {
             let after = opaque.peek().map(|(color, _)| *color);
             if let Some(neighbor) = before {
-                result.push(tiny_skia::GradientStop::new(
+                result.push(RasterGradientStop::new(
                     position,
                     tiny_skia::Color::from_rgba8(neighbor.r, neighbor.g, neighbor.b, 0),
                 ));
             }
             if let Some(neighbor) = after {
-                result.push(tiny_skia::GradientStop::new(
+                result.push(RasterGradientStop::new(
                     position,
                     tiny_skia::Color::from_rgba8(neighbor.r, neighbor.g, neighbor.b, 0),
                 ));
@@ -2892,12 +5562,148 @@ fn raster_gradient_stop_range(
                 continue;
             }
         }
-        result.push(tiny_skia::GradientStop::new(
+        result.push(RasterGradientStop::new(
             position,
             tiny_skia::Color::from_rgba8(color.r, color.g, color.b, alpha),
         ));
     }
+    premultiplied_shader_stops(result)
+        .into_iter()
+        .map(|stop| tiny_skia::GradientStop::new(stop.position, stop.color))
+        .collect()
+}
+
+#[derive(Clone, Copy)]
+struct RasterGradientStop {
+    position: f32,
+    color: tiny_skia::Color,
+}
+
+impl RasterGradientStop {
+    fn new(position: f32, color: tiny_skia::Color) -> Self {
+        Self {
+            position: position.clamp(0.0, 1.0),
+            color,
+        }
+    }
+}
+
+fn premultiplied_shader_stops(stops: Vec<RasterGradientStop>) -> Vec<RasterGradientStop> {
+    // The backend interpolates straight RGBA. Split only where the resulting
+    // premultiplied quadratic differs from CSS's linear RGBA interpolation by
+    // more than half an 8-bit coverage unit. Equal-alpha/opaque spans stay exact.
+    const MAX_CHANNEL_ERROR: f32 = 0.5 / 255.0;
+    fn error(a: &RasterGradientStop, b: &RasterGradientStop) -> f32 {
+        let alpha_delta = b.color.alpha() - a.color.alpha();
+        [
+            b.color.red() - a.color.red(),
+            b.color.green() - a.color.green(),
+            b.color.blue() - a.color.blue(),
+        ]
+        .into_iter()
+        .map(|delta| (delta * alpha_delta).abs() * 0.25)
+        .fold(0.0_f32, f32::max)
+    }
+    fn append(a: &RasterGradientStop, b: &RasterGradientStop, out: &mut Vec<RasterGradientStop>) {
+        if error(a, b) <= MAX_CHANNEL_ERROR || b.position <= a.position {
+            out.push(b.clone());
+            return;
+        }
+        let alpha = (a.color.alpha() + b.color.alpha()) * 0.5;
+        let channel = |left: f32, right: f32| {
+            ((left * a.color.alpha() + right * b.color.alpha()) * 0.5 / alpha).clamp(0.0, 1.0)
+        };
+        let middle = RasterGradientStop::new(
+            (a.position + b.position) * 0.5,
+            tiny_skia::Color::from_rgba(
+                channel(a.color.red(), b.color.red()),
+                channel(a.color.green(), b.color.green()),
+                channel(a.color.blue(), b.color.blue()),
+                alpha,
+            )
+            .expect("interpolated color components are normalized"),
+        );
+        append(a, &middle, out);
+        append(&middle, b, out);
+    }
+    if stops.windows(2).all(|pair| {
+        pair[1].position <= pair[0].position || error(&pair[0], &pair[1]) <= MAX_CHANNEL_ERROR
+    }) {
+        return stops;
+    }
+    let mut result = Vec::with_capacity(stops.len());
+    if let Some(first) = stops.first() {
+        result.push(first.clone());
+    }
+    for pair in stops.windows(2) {
+        append(&pair[0], &pair[1], &mut result);
+    }
     result
+}
+
+#[test]
+fn gradient_shader_stops_bound_partial_alpha_interpolation_error() {
+    let a = Color::rgba(255, 0, 0, 64);
+    let b = Color::rgba(0, 0, 255, 192);
+    let stops = premultiplied_shader_stops(vec![
+        RasterGradientStop::new(0.0, tiny_skia::Color::from_rgba8(a.r, a.g, a.b, a.a)),
+        RasterGradientStop::new(1.0, tiny_skia::Color::from_rgba8(b.r, b.g, b.b, b.a)),
+    ]);
+    assert!(stops.len() > 2);
+    for pair in stops.windows(2) {
+        let midpoint = (pair[0].position + pair[1].position) * 0.5;
+        let alpha = (pair[0].color.alpha() + pair[1].color.alpha()) * 0.5;
+        let red = (pair[0].color.red() + pair[1].color.red()) * 0.5 * alpha;
+        let blue = (pair[0].color.blue() + pair[1].color.blue()) * 0.5 * alpha;
+        assert!((red - (1.0 - midpoint) * 64.0 / 255.0).abs() <= 0.5 / 255.0 + f32::EPSILON);
+        assert!((blue - midpoint * 192.0 / 255.0).abs() <= 0.5 / 255.0 + f32::EPSILON);
+    }
+    let opaque = raster_gradient_stop_range(
+        &[
+            (Color::rgba(255, 0, 0, 255), 0.0),
+            (Color::rgba(0, 0, 255, 255), 1.0),
+        ],
+        1.0,
+        0.0,
+        1.0,
+        false,
+    );
+    assert_eq!(opaque.len(), 2);
+    let hard = raster_gradient_stop_range(&[(a, 0.5), (b, 0.5)], 1.0, 0.0, 1.0, false);
+    assert_eq!(hard.len(), 2);
+    let mut pixels = Pixmap::new(256, 1).unwrap();
+    let mut paint = Paint::default();
+    paint.shader = tiny_skia::LinearGradient::new(
+        tiny_skia::Point::from_xy(0.0, 0.0),
+        tiny_skia::Point::from_xy(256.0, 0.0),
+        stops
+            .into_iter()
+            .map(|stop| tiny_skia::GradientStop::new(stop.position, stop.color))
+            .collect(),
+        tiny_skia::SpreadMode::Pad,
+        Transform::identity(),
+    )
+    .unwrap();
+    pixels.fill_rect(
+        SkRect::from_xywh(0.0, 0.0, 256.0, 1.0).unwrap(),
+        &paint,
+        Transform::identity(),
+        None,
+    );
+    for x in 0..256 {
+        let t = (x as f32 + 0.5) / 256.0;
+        let pixel = pixels.pixel(x, 0).unwrap();
+        let expected = [64.0 * (1.0 - t), 0.0, 192.0 * t, 64.0 + 128.0 * t];
+        for (actual, expected) in [pixel.red(), pixel.green(), pixel.blue(), pixel.alpha()]
+            .into_iter()
+            .zip(expected)
+        {
+            assert!(
+                (actual as f32 - expected).abs() <= 2.0,
+                "x={x}: actual={actual}, expected={expected}"
+            );
+        }
+    }
 }
 
 fn linear_gradient_geometry(
@@ -3122,6 +5928,22 @@ pub fn replay_with_scroll_clip(
     );
 }
 
+/// Refresh an isolated fixed layer without rebasing path/shader coordinates.
+pub(super) fn replay_fixed_region_with_original_coordinates(
+    list: &DisplayList,
+    pixmap: &mut Pixmap,
+    scale: f32,
+    font_system: &mut FontSystem,
+    swash_cache: &mut SwashCache,
+    clip: Rect,
+) {
+    replay_commands_on_surface(
+        &list.commands, pixmap, scale, Some((font_system, swash_cache)),
+        0.0, 0.0, Some((0.0, 0.0)),
+        Some(round_damage_clip_to_device_pixels(clip, scale)), None,
+    );
+}
+
 pub fn replay_with_scroll_clip_and_transform_overrides(
     list: &DisplayList,
     pixmap: &mut Pixmap,
@@ -3229,6 +6051,35 @@ pub fn replay_tile_with_scroll_and_transform_overrides(
     viewport_y: f32,
     transform_overrides: Option<&HashMap<u32, [f32; 6]>>,
 ) {
+    if scale.is_finite() && scale > 0.0
+        && let Some((pad_x, pad_y)) = tile_filter_sampling_padding(&list.commands, scale)
+        && (pad_x > 0 || pad_y > 0)
+        && let Some(width) = pad_x.checked_mul(2).and_then(|pad| pixmap.width().checked_add(pad))
+        && let Some(height) = pad_y.checked_mul(2).and_then(|pad| pixmap.height().checked_add(pad))
+        && tile_filter_allocation_fits(&list.commands, width, height)
+        && let Some(mut expanded) = Pixmap::new(width, height)
+    {
+        // Reconstruct same-list paint across tile boundaries. The initial
+        // backdrop outside the tile must be a uniform clear; arbitrary existing
+        // pixels outside this surface are unavailable. Only copy the center back.
+        let backdrop = pixmap.pixels()[0].demultiply();
+        expanded.fill(tiny_skia::Color::from_rgba8(
+            backdrop.red(), backdrop.green(), backdrop.blue(), backdrop.alpha()));
+        expanded.draw_pixmap(pad_x as i32, pad_y as i32, pixmap.as_ref(),
+            &tiny_skia::PixmapPaint { blend_mode: tiny_skia::BlendMode::Source,
+                ..tiny_skia::PixmapPaint::default() }, Transform::identity(), None);
+        replay_commands_inner(&list.commands, &mut expanded, scale,
+            Some((font_system, swash_cache)), tile_x - pad_x as f32 / scale,
+            tile_y - pad_y as f32 / scale, Some((viewport_x, viewport_y)), None,
+            transform_overrides);
+        let stride = expanded.width() as usize * 4;
+        let row_bytes = pixmap.width() as usize * 4;
+        for (row, pixels) in pixmap.data_mut().chunks_exact_mut(row_bytes).enumerate() {
+            let start = (row + pad_y as usize) * stride + pad_x as usize * 4;
+            pixels.copy_from_slice(&expanded.data()[start..start + row_bytes]);
+        }
+        return;
+    }
     replay_commands_inner(
         &list.commands,
         pixmap,
@@ -3242,6 +6093,128 @@ pub fn replay_tile_with_scroll_and_transform_overrides(
     );
 }
 
+// Account for the destination, layer/input copies, masks, and the backend's
+// four u32 planes plus four concurrent scratch planes, not just RGBA bytes.
+const MAX_TILE_FILTER_WORK_BYTES: u64 = 128 * 1024 * 1024;
+
+fn tile_filter_allocation_fits(commands: &[PaintCmd], width: u32, height: u32) -> bool {
+    let (mut depth, mut maximum_depth) = (0_u64, 0_u64);
+    for command in commands {
+        match command {
+            PaintCmd::PushFilter { .. } | PaintCmd::PushOpacity { .. } | PaintCmd::PushBlendMode { .. } => {
+                depth = depth.saturating_add(1);
+                maximum_depth = maximum_depth.max(depth);
+            }
+            PaintCmd::PopFilter | PaintCmd::PopOpacity | PaintCmd::PopBlendMode => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+    }
+    let bytes_per_pixel = 48_u64.saturating_add(maximum_depth.saturating_mul(8));
+    u64::from(width).checked_mul(u64::from(height))
+        .and_then(|pixels| pixels.checked_mul(bytes_per_pixel))
+        .is_some_and(|bytes| bytes <= MAX_TILE_FILTER_WORK_BYTES)
+}
+
+pub(super) fn tile_filters_fit_budget(commands: &[PaintCmd], width: u32, height: u32, scale: f32) -> bool {
+    let Some((pad_x, pad_y)) = tile_filter_sampling_padding(commands, scale) else { return false; };
+    if pad_x == 0 && pad_y == 0 { return true; }
+    let Some(width) = pad_x.checked_mul(2).and_then(|pad| width.checked_add(pad)) else { return false; };
+    let Some(height) = pad_y.checked_mul(2).and_then(|pad| height.checked_add(pad)) else { return false; };
+    tile_filter_allocation_fits(commands, width, height)
+}
+
+pub(super) fn tile_filter_sampling_padding(commands: &[PaintCmd], scale: f32) -> Option<(u32, u32)> {
+    let mut stack = Vec::new();
+    let mut current = (0.0_f64, 0.0_f64);
+    let mut maximum = current;
+    for command in commands {
+        match command {
+            PaintCmd::PushFilter { filters } => {
+                let padding = filter_sampling_padding(filters, scale)?;
+                stack.push(current);
+                current = (current.0 + padding.0, current.1 + padding.1);
+            }
+            PaintCmd::PopFilter => current = stack.pop().unwrap_or((0.0, 0.0)),
+            PaintCmd::BackdropFilter { filters, .. } => {
+                let padding = filter_sampling_padding(filters, scale)?;
+                maximum.0 = maximum.0.max(current.0 + padding.0);
+                maximum.1 = maximum.1.max(current.1 + padding.1);
+            }
+            _ => {}
+        }
+        maximum.0 = maximum.0.max(current.0);
+        maximum.1 = maximum.1.max(current.1);
+    }
+    if maximum.0 > i32::MAX as f64 || maximum.1 > i32::MAX as f64 { return None; }
+    Some((maximum.0.ceil() as u32, maximum.1.ceil() as u32))
+}
+
+#[test]
+fn tile_filter_halo_sums_nested_support_but_not_independent_siblings() {
+    let blur = |radius| PaintCmd::PushFilter { filters: vec![(0, radius, 0.0, 0.0, Color::BLACK)] };
+    assert_eq!(tile_filter_sampling_padding(&[
+        blur(20.0), blur(2.0), PaintCmd::PopFilter, PaintCmd::PopFilter,
+        blur(20.0), PaintCmd::PopFilter,
+    ], 1.0), Some((63, 63)));
+    assert_eq!(tile_filter_sampling_padding(&[PaintCmd::PushFilter {
+        filters: vec![(9, 2.0, -7.0, 4.0, Color::BLACK)],
+    }, PaintCmd::PopFilter], 1.0), Some((13, 10)));
+    assert_eq!(tile_filter_sampling_padding(&[PaintCmd::PushFilter {
+        filters: vec![(1, 2.0, 0.0, 0.0, Color::BLACK)],
+    }, PaintCmd::PopFilter], 1.0), Some((0, 0)));
+    for value in [f32::NAN, f32::INFINITY, f32::MAX] {
+        assert_eq!(tile_filter_sampling_padding(&[blur(value)], 1.0), None);
+    }
+}
+
+#[test]
+fn css_spatial_filters_use_device_scale_without_scaling_color_operations() {
+    let source = PaintCmd::FillRect {
+        rect: Rect::new(36.0, 28.0, 24.0, 20.0), color: Color::rgb(180, 80, 40),
+        radius: [0.0; 4], radius_y: [0.0; 4],
+    };
+    for scale in [1.0, 2.0] {
+        assert_eq!(filter_sampling_padding(&[(0, 2.0, 0.0, 0.0, Color::BLACK)], scale),
+            Some((6.0 * f64::from(scale), 6.0 * f64::from(scale))));
+        for shadow in [false, true] {
+            let filters = if shadow {
+                vec![(9, 6.0, 8.0, -4.0, Color::BLACK), (1, 0.75, 0.0, 0.0, Color::BLACK)]
+            } else {
+                vec![(0, 6.0, 0.0, 0.0, Color::BLACK), (6, 0.75, 0.0, 0.0, Color::BLACK)]
+            };
+            let mut expected = Pixmap::new((96.0 * scale) as u32, (80.0 * scale) as u32).unwrap();
+            replay_commands_inner(&[source.clone()], &mut expected, scale, None,
+                0.0, 0.0, None, None, None);
+            // Independent CSS-to-device conversion, not the replay helper or
+            // a tiled/untiled comparison sharing the same parameter mistake.
+            if shadow {
+                crate::canvas::effects::drop_shadow(&mut expected,
+                    8.0 * scale, -4.0 * scale, 6.0 * scale, Color::BLACK);
+                apply_pixel_filter(&mut expected, 1, 0.75);
+            } else {
+                crate::canvas::blur_pixmap(&mut expected, 6.0 * scale);
+                apply_pixel_filter(&mut expected, 6, 0.75);
+            }
+            let mut actual = expected.clone();
+            actual.fill(tiny_skia::Color::TRANSPARENT);
+            replay_commands_inner(&[PaintCmd::PushFilter { filters }, source.clone(), PaintCmd::PopFilter],
+                &mut actual, scale, None, 0.0, 0.0, None, None, None);
+            assert!(actual.data() == expected.data(), "CSS spatial filter scale={scale} shadow={shadow}");
+        }
+    }
+}
+
+#[test]
+fn tile_filter_halo_rejects_enormous_work_before_allocation() {
+    let blur = |radius| vec![PaintCmd::PushFilter {
+        filters: vec![(0, radius, 0.0, 0.0, Color::BLACK)],
+    }, PaintCmd::PopFilter];
+    assert!(tile_filters_fit_budget(&blur(20.0), 1024, 1024, 2.0));
+    assert!(!tile_filters_fit_budget(&blur(1_000_000.0), 1024, 1024, 2.0));
+    assert!(!tile_filters_fit_budget(&blur(20.0), u32::MAX, u32::MAX, 2.0));
+    assert!(!tile_filters_fit_budget(&blur(f32::INFINITY), 1024, 1024, 2.0));
+}
+
 /// Layer for blend mode / opacity compositing.
 struct Layer {
     pixmap: Pixmap,
@@ -3249,6 +6222,55 @@ struct Layer {
     alpha: f32,
     has_content: bool,
     paint_bounds: Option<Rect>,
+}
+
+fn include_paint_bounds(bounds: &mut Option<Rect>, rect: Rect) {
+    *bounds = Some(match *bounds {
+        Some(old) => {
+            let x = old.x.min(rect.x);
+            let y = old.y.min(rect.y);
+            Rect::new(x, y, old.right().max(rect.right()) - x, old.bottom().max(rect.bottom()) - y)
+        }
+        None => rect,
+    });
+}
+
+fn mark_layer_content(layers: &mut [Layer], bounds: Rect) {
+    // Filter input extents do not describe the composited output. Propagate
+    // through its enclosing layers only after cropping/filtering and clipping.
+    let first = layers.iter().rposition(|layer| layer.blend_mode == 254).unwrap_or(0);
+    #[cfg(test)]
+    let first = if FULL_FILTER_PARENT_LAYER_BOUNDS.with(|full| full.get()) { 0 } else { first };
+    for layer in &mut layers[first..] {
+        layer.has_content = true;
+        include_paint_bounds(&mut layer.paint_bounds, bounds);
+    }
+}
+
+fn filter_composite_bounds(
+    source: &Pixmap, x: i32, y: i32, surface: (u32, u32),
+    clip: Option<&SharedClipMask>, dirty: Option<(Rect, f32)>,
+) -> Option<Rect> {
+    let mut left = x.max(0);
+    let mut top = y.max(0);
+    let mut right = x.saturating_add(source.width() as i32).min(surface.0 as i32);
+    let mut bottom = y.saturating_add(source.height() as i32).min(surface.1 as i32);
+    if let Some(clip) = clip {
+        let coverage = clip.coverage?;
+        left = left.max(coverage.x());
+        top = top.max(coverage.y());
+        right = right.min(coverage.right());
+        bottom = bottom.min(coverage.bottom());
+    }
+    if let Some((dirty, scale)) = dirty {
+        left = left.max((dirty.x * scale).floor() as i32);
+        top = top.max((dirty.y * scale).floor() as i32);
+        right = right.min((dirty.right() * scale).ceil() as i32);
+        bottom = bottom.min((dirty.bottom() * scale).ceil() as i32);
+    }
+    (right > left && bottom > top).then(|| {
+        Rect::new(left as f32, top as f32, (right - left) as f32, (bottom - top) as f32)
+    })
 }
 
 fn layer_pixel_region(bounds: Option<Rect>, width: u32, height: u32) -> Option<tiny_skia::IntRect> {
@@ -3259,6 +6281,643 @@ fn layer_pixel_region(bounds: Option<Rect>, width: u32, height: u32) -> Option<t
         bounds.right().ceil().max(0.0).min(width as f32) as i32,
         bounds.bottom().ceil().max(0.0).min(height as f32) as i32,
     )
+}
+
+#[cfg(test)]
+thread_local! {
+    static FULL_FILTER_SURFACE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static FULL_BLEND_SURFACE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static DISABLE_FILTER_INPUT_POOL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static CLONE_FILTER_OPS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    // Filter pushes, nonempty operation-vector clones, copied operations.
+    static FILTER_OPS_WORK: std::cell::Cell<[u64; 3]> = const { std::cell::Cell::new([0; 3]) };
+    static LEGACY_TRANSLATED_SHADOW: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static FULL_SHADOW_CACHE_SURFACE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static OLD_SHADOW_CACHE_PADDING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static ENABLE_SUPPORT_SHADOW_CACHE_PADDING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static DISABLE_SHADOW_INTERIOR_BANDS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static FULL_CLIPPED_LAYER_BOUNDS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static FULL_FILTER_PARENT_LAYER_BOUNDS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static FULL_TEXT_LAYER_BOUNDS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static FULL_GAUGE_LAYER_BOUNDS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static OPACITY_COMPOSITE_PIXELS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    static DISABLE_EMPTY_OPACITY_SKIP: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    // Acquisitions, cleared device pixels, skipped groups.
+    static EMPTY_OPACITY_WORK: std::cell::Cell<[u64; 3]> = const { std::cell::Cell::new([0; 3]) };
+}
+
+fn layer_alpha_region(pixmap: &Pixmap) -> Option<tiny_skia::IntRect> {
+    let (width, height) = (pixmap.width(), pixmap.height());
+    let (mut left, mut top, mut right, mut bottom) = (width, height, 0, 0);
+    for (y, row) in pixmap.pixels().chunks_exact(width as usize).enumerate() {
+        let Some(first) = row.iter().position(|pixel| pixel.alpha() != 0) else {
+            continue;
+        };
+        let last = first + row[first..].iter().rposition(|pixel| pixel.alpha() != 0).unwrap();
+        left = left.min(first as u32);
+        top = top.min(y as u32);
+        right = right.max(last as u32 + 1);
+        bottom = y as u32 + 1;
+    }
+    if right == 0 {
+        return None;
+    }
+    tiny_skia::IntRect::from_ltrb(left as i32, top as i32, right as i32, bottom as i32)
+}
+
+#[derive(Default)]
+struct FilterInputPool {
+    surfaces: Vec<(Pixmap, Option<tiny_skia::IntRect>)>,
+    bytes: usize,
+}
+
+impl FilterInputPool {
+    const MAX_BYTES: usize = 16 * 1024 * 1024;
+    const MAX_SURFACES: usize = 2;
+
+    fn take(&mut self, width: u32, height: u32) -> Option<Pixmap> {
+        #[cfg(test)]
+        if DISABLE_FILTER_INPUT_POOL.with(|disabled| disabled.get()) {
+            return None;
+        }
+        let index = self
+            .surfaces
+            .iter()
+            .position(|(surface, _)| surface.width() == width && surface.height() == height)?;
+        let (mut surface, dirty) = self.surfaces.swap_remove(index);
+        self.bytes -= surface.data().len();
+        if let Some(region) = dirty {
+            clear_layer_region(&mut surface, region);
+        }
+        Some(surface)
+    }
+
+    fn put(&mut self, surface: Pixmap, dirty: Option<tiny_skia::IntRect>) {
+        #[cfg(test)]
+        if DISABLE_FILTER_INPUT_POOL.with(|disabled| disabled.get()) {
+            return;
+        }
+        let bytes = surface.data().len();
+        if self.surfaces.len() < Self::MAX_SURFACES
+            && bytes <= Self::MAX_BYTES.saturating_sub(self.bytes)
+        {
+            self.bytes += bytes;
+            self.surfaces.push((surface, dirty));
+        }
+    }
+}
+
+#[cfg(test)]
+fn filter_layer_region(
+    pixmap: &Pixmap,
+    filters: &[(u8, f32, f32, f32, Color)],
+) -> Option<tiny_skia::IntRect> {
+    let alpha = layer_alpha_region(pixmap)?;
+    filter_region_for_alpha(pixmap.width(), pixmap.height(), filters, alpha, 1.0)
+}
+
+fn filter_region_for_alpha(
+    width: u32,
+    height: u32,
+    filters: &[(u8, f32, f32, f32, Color)],
+    alpha: tiny_skia::IntRect,
+    scale: f32,
+) -> Option<tiny_skia::IntRect> {
+    let (left, top, right, bottom) = (alpha.left(), alpha.top(), alpha.right(), alpha.bottom());
+    let full = tiny_skia::IntRect::from_xywh(0, 0, width, height);
+    #[cfg(test)]
+    if FULL_FILTER_SURFACE.with(|full| full.get()) {
+        return full;
+    }
+
+    let Some((pad_x, pad_y)) = filter_sampling_padding(filters, scale) else { return full; };
+    let region = tiny_skia::IntRect::from_ltrb(
+        (f64::from(left) - pad_x).max(0.0) as i32,
+        (f64::from(top) - pad_y).max(0.0) as i32,
+        (f64::from(right) + pad_x).min(f64::from(width)) as i32,
+        (f64::from(bottom) + pad_y).min(f64::from(height)) as i32,
+    )?;
+    if u64::from(region.width()) * u64::from(region.height())
+        >= u64::from(width) * u64::from(height) * 3 / 4
+    {
+        full
+    } else {
+        Some(region)
+    }
+}
+
+fn physical_filter_parameters(kind: u8, value: f32, dx: f32, dy: f32, scale: f32) -> (f32, f32, f32) {
+    if kind == 0 || kind == 9 {
+        (value * scale, dx * scale, dy * scale)
+    } else {
+        (value, dx, dy)
+    }
+}
+
+fn filter_sampling_padding(filters: &[(u8, f32, f32, f32, Color)], scale: f32) -> Option<(f64, f64)> {
+    if !scale.is_finite() || scale <= 0.0 { return None; }
+    let (mut pad_x, mut pad_y) = (0.0_f64, 0.0_f64);
+    for &(kind, value, dx, dy, _) in filters {
+        let (value, dx, dy) = physical_filter_parameters(kind, value, dx, dy, scale);
+        if kind > 9 || !value.is_finite() || !dx.is_finite() || !dy.is_finite() {
+            return None;
+        }
+        if kind == 0 || kind == 9 {
+            let spread = f64::from(webcanvas::canvas::blur_support(value)?);
+            pad_x += spread;
+            pad_y += spread;
+            if kind == 9 {
+                pad_x += f64::from(dx.round()).abs();
+                pad_y += f64::from(dy.round()).abs();
+            }
+        }
+    }
+    Some((pad_x, pad_y))
+}
+
+fn apply_layer_filters(pm: &mut Pixmap, filters: &[(u8, f32, f32, f32, Color)], scale: f32) {
+    for &(kind, value, dx, dy, color) in filters {
+        let (value, dx, dy) = physical_filter_parameters(kind, value, dx, dy, scale);
+        if kind == 9 {
+            crate::canvas::effects::drop_shadow(pm, dx, dy, value, color);
+        } else {
+            apply_pixel_filter(pm, kind, value);
+        }
+    }
+}
+
+struct CompletedFilterEntry {
+    input: Vec<u8>,
+    output: Arc<Pixmap>,
+    filters: Vec<(u8, f32, f32, f32, Color)>,
+    scale: f32,
+    bytes: usize,
+}
+
+#[derive(Default)]
+struct CompletedFilterCache {
+    entries: Vec<CompletedFilterEntry>,
+    bytes: usize,
+}
+
+impl CompletedFilterCache {
+    const MAX_BYTES: usize = 8 * 1024 * 1024;
+    const MAX_ENTRIES: usize = 2;
+
+    fn entry_bytes(input_bytes: usize, operations: usize) -> Option<usize> {
+        input_bytes.checked_mul(2)?.checked_add(operations.checked_mul(
+            std::mem::size_of::<(u8, f32, f32, f32, Color)>())?)
+    }
+
+    fn get(&mut self, input: &Pixmap, filters: &[(u8, f32, f32, f32, Color)], scale: f32) -> Option<Arc<Pixmap>> {
+        let index = self.entries.iter().position(|entry|
+            entry.scale.to_bits() == scale.to_bits() && entry.filters.len() == filters.len()
+                && entry.filters.iter().zip(filters).all(|(a, b)| a.0 == b.0
+                    && a.1.to_bits() == b.1.to_bits() && a.2.to_bits() == b.2.to_bits()
+                    && a.3.to_bits() == b.3.to_bits() && a.4 == b.4)
+                && entry.output.width() == input.width() && entry.output.height() == input.height()
+                && entry.input.as_slice() == input.data())?;
+        let entry = self.entries.remove(index);
+        let output = entry.output.clone();
+        self.entries.push(entry);
+        Some(output)
+    }
+
+    fn insert(&mut self, input: Vec<u8>, output: Arc<Pixmap>, filters: &[(u8, f32, f32, f32, Color)], scale: f32) {
+        let Some(bytes) = Self::entry_bytes(input.len(), filters.len()) else { return; };
+        if bytes > Self::MAX_BYTES { return; }
+        while self.entries.len() >= Self::MAX_ENTRIES || self.bytes > Self::MAX_BYTES - bytes {
+            let old = self.entries.remove(0);
+            self.bytes -= old.bytes;
+        }
+        self.bytes += bytes;
+        self.entries.push(CompletedFilterEntry { input, output, filters: filters.to_vec(), scale, bytes });
+    }
+}
+
+thread_local! {
+    static COMPLETED_FILTER_CACHE: std::cell::RefCell<CompletedFilterCache> =
+        std::cell::RefCell::new(CompletedFilterCache::default());
+}
+
+#[cfg(test)]
+thread_local! {
+    static DISABLE_COMPLETED_FILTER_CACHE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    // Actual filter-chain executions and exact-input cache hits.
+    static COMPLETED_FILTER_WORK: std::cell::Cell<[u64; 2]> = const { std::cell::Cell::new([0; 2]) };
+    // Copied input bytes, cloned output bytes, moved output bytes.
+    static COMPLETED_FILTER_BYTES: std::cell::Cell<[u64; 3]> = const { std::cell::Cell::new([0; 3]) };
+}
+
+enum CompletedFilterOutput {
+    Owned(Pixmap),
+    Shared(Arc<Pixmap>),
+}
+
+impl CompletedFilterOutput {
+    fn pixmap(&self) -> &Pixmap {
+        match self { Self::Owned(pm) => pm, Self::Shared(pm) => pm }
+    }
+
+    fn into_owned(self) -> Option<Pixmap> {
+        match self { Self::Owned(pm) => Some(pm), Self::Shared(_) => None }
+    }
+}
+
+// Input has already been rasterized and canonically cropped. Ancestor clips
+// and damage remain output-only and are applied by the existing compositor.
+fn apply_completed_layer_filters(mut pm: Pixmap, filters: &[(u8, f32, f32, f32, Color)], scale: f32, cropped: bool) -> CompletedFilterOutput {
+    let admitted = cropped && !filters.is_empty() && scale.is_finite() && scale > 0.0
+        && CompletedFilterCache::entry_bytes(pm.data().len(), filters.len())
+            .is_some_and(|bytes| bytes <= CompletedFilterCache::MAX_BYTES);
+    #[cfg(test)]
+    let admitted = admitted && !DISABLE_COMPLETED_FILTER_CACHE.with(|disabled| disabled.get());
+    if admitted && let Some(output) = COMPLETED_FILTER_CACHE.with(|cache| cache.borrow_mut().get(&pm, filters, scale)) {
+        #[cfg(test)]
+        COMPLETED_FILTER_WORK.with(|work| { let mut counts = work.get(); counts[1] += 1; work.set(counts); });
+        return CompletedFilterOutput::Shared(output);
+    }
+    let input = admitted.then(|| pm.data().to_vec());
+    #[cfg(test)]
+    COMPLETED_FILTER_WORK.with(|work| { let mut counts = work.get(); counts[0] += 1; work.set(counts); });
+    apply_layer_filters(&mut pm, filters, scale);
+    if let Some(input) = input {
+        #[cfg(test)]
+        COMPLETED_FILTER_BYTES.with(|work| {
+            let mut counts = work.get();
+            counts[0] += input.len() as u64;
+            counts[2] += pm.data().len() as u64;
+            work.set(counts);
+        });
+        let output = Arc::new(pm);
+        COMPLETED_FILTER_CACHE.with(|cache| cache.borrow_mut().insert(input, output.clone(), filters, scale));
+        return CompletedFilterOutput::Shared(output);
+    }
+    CompletedFilterOutput::Owned(pm)
+}
+
+#[cfg(test)]
+fn without_completed_filter_cache<T>(f: impl FnOnce() -> T) -> T {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) { DISABLE_COMPLETED_FILTER_CACHE.with(|flag| flag.set(self.0)); }
+    }
+    let _restore = Restore(DISABLE_COMPLETED_FILTER_CACHE.with(|flag| flag.replace(true)));
+    f()
+}
+
+#[test]
+fn completed_filter_cache_exact_inputs_and_operation_changes() {
+    COMPLETED_FILTER_CACHE.with(|cache| *cache.borrow_mut() = CompletedFilterCache::default());
+    COMPLETED_FILTER_WORK.with(|work| work.set([0, 0]));
+    let mut source = Pixmap::new(48, 32).unwrap();
+    source.fill(SkColor::from_rgba8(70, 120, 190, 170));
+    let base = vec![(0, 2.0, 0.0, 0.0, Color::BLACK), (1, 0.7, 0.0, 0.0, Color::BLACK)];
+    let mut reversed = base.clone();
+    reversed.reverse();
+    let mut changed = base.clone();
+    changed[1].1 = 0.9;
+    for (index, (filters, scale, mutate)) in [
+        (base.clone(), 1.0, false), (base.clone(), 1.0, true),
+        (changed, 1.0, true), (reversed, 1.0, true), (base, 2.0, true),
+    ].into_iter().enumerate() {
+        if mutate { source.data_mut()[0] = 17; }
+        let mut expected = source.clone();
+        apply_layer_filters(&mut expected, &filters, scale);
+        for repeat in 0..2 {
+            let before = COMPLETED_FILTER_WORK.with(|work| work.get());
+            let output = apply_completed_layer_filters(source.clone(), &filters, scale, true);
+            let after = COMPLETED_FILTER_WORK.with(|work| work.get());
+            assert_eq!(after[1] - before[1], u64::from(repeat == 1), "variant={index} repeat={repeat}");
+            assert_eq!(output.pixmap().data(), expected.data());
+        }
+    }
+    assert_eq!(COMPLETED_FILTER_WORK.with(|work| work.get()), [5, 5]);
+}
+
+#[test]
+fn completed_filter_cache_cropped_moves_output_and_preserves_full_pool() {
+    COMPLETED_FILTER_CACHE.with(|cache| *cache.borrow_mut() = CompletedFilterCache::default());
+    COMPLETED_FILTER_WORK.with(|work| work.set([0, 0]));
+    COMPLETED_FILTER_BYTES.with(|work| work.set([0, 0, 0]));
+    let filters = [(1, 0.7, 0.0, 0.0, Color::BLACK)];
+    let mut full = Pixmap::new(80, 64).unwrap();
+    full.fill(SkColor::WHITE);
+    let full_pointer = full.data().as_ptr();
+    let cropped = full.clone_rect(tiny_skia::IntRect::from_xywh(8, 6, 32, 24).unwrap()).unwrap();
+    let crop_pointer = cropped.data().as_ptr();
+    let source = cropped.clone();
+    let bytes = cropped.data().len() as u64;
+    let mut pool = FilterInputPool::default();
+    pool.put(full, tiny_skia::IntRect::from_xywh(0, 0, 80, 64));
+    let output = apply_completed_layer_filters(cropped, &filters, 1.0, true);
+    assert!(matches!(&output, CompletedFilterOutput::Shared(_)));
+    assert_eq!(output.pixmap().data().as_ptr(), crop_pointer, "cropped allocation must move, not clone");
+    let repeated = apply_completed_layer_filters(source.clone(), &filters, 1.0, true);
+    assert_eq!(repeated.pixmap().data().as_ptr(), crop_pointer, "hit shares the moved output");
+    let recycled = pool.take(80, 64).unwrap();
+    assert_eq!(recycled.data().as_ptr(), full_pointer);
+    assert!(recycled.data().iter().all(|byte| *byte == 0));
+    let mut expected = source.clone();
+    apply_layer_filters(&mut expected, &filters, 1.0);
+    assert_eq!(output.pixmap().data(), expected.data());
+    assert_eq!(repeated.pixmap().data(), expected.data());
+    for _ in 0..2 {
+        let uncropped = source.clone();
+        let pointer = uncropped.data().as_ptr();
+        let owned = apply_completed_layer_filters(uncropped, &filters, 1.0, false).into_owned()
+            .expect("uncropped surfaces must remain mutable even when identical cache input exists");
+        assert_eq!(owned.data().as_ptr(), pointer);
+        assert_eq!(owned.data(), expected.data());
+        pool.put(owned, tiny_skia::IntRect::from_xywh(0, 0, 32, 24));
+        let reused = pool.take(32, 24).unwrap();
+        assert_eq!(reused.data().as_ptr(), pointer);
+        assert!(reused.data().iter().all(|byte| *byte == 0));
+    }
+    assert_eq!(COMPLETED_FILTER_BYTES.with(|work| work.get()), [bytes, 0, bytes]);
+    assert_eq!(COMPLETED_FILTER_WORK.with(|work| work.get()), [3, 1]);
+    assert_eq!(COMPLETED_FILTER_CACHE.with(|cache| cache.borrow().entries.len()), 1);
+    let fallback = without_completed_filter_cache(||
+        apply_completed_layer_filters(source, &filters, 1.0, true));
+    assert!(matches!(&fallback, CompletedFilterOutput::Owned(_)));
+    assert_eq!(fallback.pixmap().data(), expected.data());
+}
+
+#[test]
+fn completed_filter_cache_eviction_budget_dimensions_and_oversize() {
+    let filters = [(0, 1.0, 0.0, 0.0, Color::BLACK)];
+    let mut cache = CompletedFilterCache::default();
+    let small = Pixmap::new(8, 8).unwrap();
+    let other_dimensions = Pixmap::new(16, 4).unwrap();
+    cache.insert(small.data().to_vec(), Arc::new(small.clone()), &filters, 1.0);
+    assert!(cache.get(&other_dimensions, &filters, 1.0).is_none());
+    cache.insert(small.data().to_vec(), Arc::new(small.clone()), &filters, 2.0);
+    assert!(cache.get(&small, &filters, 1.0).is_some());
+    cache.insert(small.data().to_vec(), Arc::new(small.clone()), &filters, 3.0);
+    assert!(cache.get(&small, &filters, 2.0).is_none());
+    assert_eq!(cache.entries.len(), 2);
+    assert_eq!(cache.bytes, cache.entries.iter().map(|entry| entry.bytes).sum::<usize>());
+    let large = Pixmap::new(1024, 768).unwrap();
+    let small_bytes = CompletedFilterCache::entry_bytes(small.data().len(), filters.len()).unwrap();
+    let large_bytes = CompletedFilterCache::entry_bytes(large.data().len(), filters.len()).unwrap();
+    cache.insert(large.data().to_vec(), Arc::new(large.clone()), &filters, 1.0);
+    assert_eq!(cache.entries.len(), 2, "one large and the newer tiny entry fit");
+    assert!(cache.get(&small, &filters, 1.0).is_none(), "entry-limit eviction removes the oldest tiny entry");
+    assert_eq!(cache.entries[0].scale, 3.0);
+    assert_eq!(cache.entries[0].output.width(), small.width());
+    assert_eq!(cache.bytes, small_bytes + large_bytes);
+    assert!(cache.bytes <= CompletedFilterCache::MAX_BYTES);
+    assert!(large_bytes * 2 > CompletedFilterCache::MAX_BYTES);
+    cache.insert(large.data().to_vec(), Arc::new(large.clone()), &filters, 2.0);
+    assert_eq!(cache.entries.len(), 1, "two large entries exceed the byte budget");
+    assert!(cache.get(&small, &filters, 3.0).is_none());
+    assert!(cache.get(&large, &filters, 1.0).is_none());
+    assert!(cache.get(&large, &filters, 2.0).is_some());
+    assert_eq!(cache.bytes, large_bytes);
+    assert_eq!(cache.bytes, cache.entries.iter().map(|entry| entry.bytes).sum::<usize>());
+    assert!(cache.bytes <= CompletedFilterCache::MAX_BYTES);
+    let oversized = Pixmap::new(1024, 1024).unwrap();
+    COMPLETED_FILTER_CACHE.with(|cache| *cache.borrow_mut() = CompletedFilterCache::default());
+    COMPLETED_FILTER_WORK.with(|work| work.set([0, 0]));
+    assert!(matches!(apply_completed_layer_filters(oversized, &filters, 1.0, true), CompletedFilterOutput::Owned(_)));
+    assert!(COMPLETED_FILTER_CACHE.with(|cache| cache.borrow().entries.is_empty()));
+    assert_eq!(COMPLETED_FILTER_WORK.with(|work| work.get()), [1, 0]);
+}
+
+#[test]
+fn completed_filter_cache_nested_clip_damage_and_phase_pixel_parity() {
+    for scale in [1.0, 1.5, 2.0] {
+        for nested in [false, true] {
+            for dirty in [None, Some(Rect::new(8.0, 6.0, 34.0, 30.0))] {
+                COMPLETED_FILTER_CACHE.with(|cache| *cache.borrow_mut() = CompletedFilterCache::default());
+                let mut commands = vec![
+                    PaintCmd::PushClip { rect: Rect::new(5.0, 4.0, 42.0, 38.0), radius: [4.0; 4], radius_y: [4.0; 4] },
+                    PaintCmd::PushTransform { node_id: 1, transform: [1.0, 0.0, 0.0, 1.0, 0.25, 0.5] },
+                    PaintCmd::PushFilter { filters: vec![(0, 2.0, 0.0, 0.0, Color::BLACK)] },
+                ];
+                if nested { commands.push(PaintCmd::PushFilter { filters: vec![(1, 0.7, 0.0, 0.0, Color::BLACK)] }); }
+                commands.push(PaintCmd::FillRect { rect: Rect::new(12.0, 9.0, 23.0, 20.0), color: Color::rgba(170, 50, 110, 190), radius: [2.0; 4], radius_y: [2.0; 4] });
+                if nested { commands.push(PaintCmd::PopFilter); }
+                commands.extend([PaintCmd::PopFilter, PaintCmd::PopTransform, PaintCmd::PopClip]);
+                let mut expected = Pixmap::new(128, 112).unwrap();
+                expected.fill(SkColor::WHITE);
+                without_completed_filter_cache(|| replay_commands_inner(&commands, &mut expected, scale,
+                    None, 0.25, 0.5, None, dirty, None));
+                COMPLETED_FILTER_WORK.with(|work| work.set([0, 0]));
+                for _ in 0..2 {
+                    let mut actual = Pixmap::new(128, 112).unwrap();
+                    actual.fill(SkColor::WHITE);
+                    replay_commands_inner(&commands, &mut actual, scale, None, 0.25, 0.5, None, dirty, None);
+                    assert_eq!(actual.data(), expected.data(), "scale={scale} nested={nested} dirty={dirty:?}");
+                }
+                let stages = if nested { 2 } else { 1 };
+                assert_eq!(COMPLETED_FILTER_WORK.with(|work| work.get()), [stages, stages]);
+            }
+        }
+    }
+}
+
+#[test]
+fn completed_filter_cache_scroll_phase_and_backdrop_remain_canonical() {
+    let filtered = vec![
+        PaintCmd::PushFilter { filters: vec![(0, 2.0, 0.0, 0.0, Color::BLACK)] },
+        PaintCmd::FillRect { rect: Rect::new(12.25, 9.5, 23.5, 20.25), color: Color::rgba(170, 50, 110, 190), radius: [2.0; 4], radius_y: [2.0; 4] },
+        PaintCmd::PopFilter,
+    ];
+    for scale in [1.0, 1.5, 2.0] {
+        COMPLETED_FILTER_CACHE.with(|cache| *cache.borrow_mut() = CompletedFilterCache::default());
+        COMPLETED_FILTER_WORK.with(|work| work.set([0, 0]));
+        for scroll in [0.0, 0.375] {
+            let mut expected = Pixmap::new(128, 112).unwrap();
+            without_completed_filter_cache(|| replay_commands_inner(&filtered, &mut expected,
+                scale, None, scroll, scroll, None, None, None));
+            for _ in 0..2 {
+                let mut actual = Pixmap::new(128, 112).unwrap();
+                replay_commands_inner(&filtered, &mut actual, scale, None, scroll, scroll, None, None, None);
+                assert_eq!(actual.data(), expected.data(), "scale={scale} scroll={scroll}");
+            }
+        }
+        // Disabled oracle calls also increment execution counts.
+        assert_eq!(COMPLETED_FILTER_WORK.with(|work| work.get()), [4, 2]);
+    }
+    let backdrop = [PaintCmd::BackdropFilter {
+        rect: Rect::new(8.0, 7.0, 30.0, 26.0), radii: [3.0; 4], radii_y: [3.0; 4],
+        filters: vec![(0, 2.0, 0.0, 0.0, Color::BLACK)],
+    }];
+    COMPLETED_FILTER_CACHE.with(|cache| *cache.borrow_mut() = CompletedFilterCache::default());
+    COMPLETED_FILTER_WORK.with(|work| work.set([0, 0]));
+    for background in [SkColor::WHITE, SkColor::BLACK] {
+        let mut expected = Pixmap::new(64, 56).unwrap();
+        expected.fill(background);
+        let source = expected.clone();
+        without_completed_filter_cache(|| replay_commands_inner(&backdrop, &mut expected,
+            1.0, None, 0.0, 0.0, None, None, None));
+        for _ in 0..2 {
+            let mut actual = source.clone();
+            replay_commands_inner(&backdrop, &mut actual, 1.0, None, 0.0, 0.0, None, None, None);
+            assert_eq!(actual.data(), expected.data());
+        }
+    }
+    assert_eq!(COMPLETED_FILTER_WORK.with(|work| work.get()), [4, 2]);
+}
+
+#[test]
+#[ignore = "release-only alternating completed-filter cache benchmark"]
+fn benchmark_completed_filter_cache_alternating_workloads() {
+    assert!(!cfg!(debug_assertions), "run this ignored benchmark in release mode");
+    let chains = [
+        ("scalar", vec![(1, 0.8, 0.0, 0.0, Color::BLACK), (2, 1.1, 0.0, 0.0, Color::BLACK)]),
+        ("blur", vec![(0, 2.0, 0.0, 0.0, Color::BLACK)]),
+        ("blur-shadow", vec![(0, 2.0, 0.0, 0.0, Color::BLACK), (9, 1.0, 2.0, -1.0, Color::rgba(0, 0, 0, 140))]),
+    ];
+    for (width, height, iterations) in [(128, 96, 8usize), (1024, 1000, 2usize)] {
+        for (chain, filters) in &chains {
+            for workload in ["cold", "repeat", "changing", "uncropped"] {
+                let cropped = workload != "uncropped";
+                let mut base = Pixmap::new(width, height).unwrap();
+                base.fill(SkColor::from_rgba8(70, 120, 190, 255));
+                assert!(CompletedFilterCache::entry_bytes(base.data().len(), filters.len()).unwrap()
+                    <= CompletedFilterCache::MAX_BYTES);
+                let sources: Vec<_> = (0..iterations).map(|index| {
+                    let mut source = base.clone();
+                    if workload == "changing" {
+                        let offset = source.data().len() / 2 / 4 * 4;
+                        source.data_mut()[offset] = 40 + index as u8;
+                    }
+                    source
+                }).collect();
+                let expected: Vec<_> = sources.iter().map(|source| {
+                    let mut output = source.clone();
+                    apply_layer_filters(&mut output, filters, 1.0);
+                    output
+                }).collect();
+                // Warm algorithm/allocation paths; measured rounds start with
+                // an empty cache, so the repeat case includes its first miss.
+                let warm = apply_completed_layer_filters(base.clone(), filters, 1.0, cropped);
+                drop(std::hint::black_box(warm));
+                let mut samples = [Vec::new(), Vec::new()];
+                let mut work = [[0u64; 2]; 2];
+                let mut bytes = [[0u64; 3]; 2];
+                for round in 0..3 {
+                    let order = if round % 2 == 0 { [false, true] } else { [true, false] };
+                    for enabled in order {
+                        let run = || {
+                            COMPLETED_FILTER_CACHE.with(|cache| *cache.borrow_mut() = CompletedFilterCache::default());
+                            COMPLETED_FILTER_WORK.with(|counts| counts.set([0, 0]));
+                            COMPLETED_FILTER_BYTES.with(|counts| counts.set([0, 0, 0]));
+                            let mut elapsed = std::time::Duration::ZERO;
+                            for (source, reference) in sources.iter().zip(&expected) {
+                                if workload == "cold" {
+                                    COMPLETED_FILTER_CACHE.with(|cache| *cache.borrow_mut() = CompletedFilterCache::default());
+                                }
+                                let input = source.clone();
+                                let started = std::time::Instant::now();
+                                let output = apply_completed_layer_filters(std::hint::black_box(input),
+                                    std::hint::black_box(filters.as_slice()), 1.0, cropped);
+                                elapsed += started.elapsed();
+                                assert_eq!(output.pixmap().data(), reference.data(),
+                                    "size={width}x{height} chain={chain} workload={workload} enabled={enabled}");
+                                drop(std::hint::black_box(output));
+                            }
+                            (elapsed, COMPLETED_FILTER_WORK.with(|counts| counts.get()),
+                                COMPLETED_FILTER_BYTES.with(|counts| counts.get()))
+                        };
+                        let (elapsed, operations, copied) = if enabled { run() }
+                            else { without_completed_filter_cache(run) };
+                        let index = usize::from(enabled);
+                        let hits = if enabled && workload == "repeat" { iterations as u64 - 1 } else { 0 };
+                        assert_eq!(operations, [iterations as u64 - hits, hits]);
+                        let retained_bytes = if enabled && cropped {
+                            (iterations as u64 - hits) * base.data().len() as u64
+                        } else { 0 };
+                        assert_eq!(copied, [retained_bytes, 0, retained_bytes]);
+                        samples[index].push(elapsed.as_nanos() / iterations as u128);
+                        for (total, count) in work[index].iter_mut().zip(operations) { *total += count; }
+                        for (total, count) in bytes[index].iter_mut().zip(copied) { *total += count; }
+                    }
+                }
+                for index in 0..2 {
+                    samples[index].sort_unstable();
+                    eprintln!("completed-filter size={width}x{height} chain={chain} workload={workload} enabled={} median_ns_per_op={} executions={} hits={} input_copy_bytes={} output_clone_bytes={} output_move_bytes={} rounds=3 iterations={iterations} excludes_setup_checks_disposal=true",
+                        index == 1, samples[index][1], work[index][0], work[index][1],
+                        bytes[index][0], bytes[index][1], bytes[index][2]);
+                }
+            }
+        }
+    }
+    COMPLETED_FILTER_CACHE.with(|cache| *cache.borrow_mut() = CompletedFilterCache::default());
+}
+
+#[test]
+fn completed_filter_cache_backdrop_same_size_pixel_changes_miss() {
+    let commands = [PaintCmd::BackdropFilter {
+        rect: Rect::new(8.0, 7.0, 30.0, 26.0), radii: [3.0; 4], radii_y: [3.0; 4],
+        filters: vec![(0, 2.0, 0.0, 0.0, Color::BLACK), (1, 0.8, 0.0, 0.0, Color::BLACK)],
+    }];
+    COMPLETED_FILTER_CACHE.with(|cache| *cache.borrow_mut() = CompletedFilterCache::default());
+    let mut source = Pixmap::new(64, 56).unwrap();
+    source.fill(SkColor::from_rgba8(90, 120, 190, 255));
+    for value in [90, 180] {
+        source.data_mut()[(16 * 64 + 20) * 4] = value;
+        let mut expected = source.clone();
+        without_completed_filter_cache(|| replay_commands_inner(&commands, &mut expected,
+            1.0, None, 0.0, 0.0, None, None, None));
+        COMPLETED_FILTER_WORK.with(|work| work.set([0, 0]));
+        COMPLETED_FILTER_BYTES.with(|work| work.set([0, 0, 0]));
+        for repeat in 0..2 {
+            let mut actual = source.clone();
+            replay_commands_inner(&commands, &mut actual, 1.0, None, 0.0, 0.0, None, None, None);
+            assert_eq!(actual.data(), expected.data(), "background red={value} repeat={repeat}");
+            assert_eq!(COMPLETED_FILTER_WORK.with(|work| work.get()), [1, repeat]);
+        }
+        let bytes = COMPLETED_FILTER_BYTES.with(|work| work.get());
+        assert!(bytes[0] > 0);
+        assert_eq!(bytes, [bytes[0], 0, bytes[0]]);
+    }
+}
+
+#[test]
+fn completed_filter_cache_backdrop_phase_dpr_nested_layers_and_output_clip_parity() {
+    for scale in [1.0, 1.5, 2.0] {
+        for phase in [0.0, 0.375] {
+            for nested in [false, true] {
+                for rounded in [false, true] {
+                    for dirty in [None, Some(Rect::new(11.0, 8.0, 29.0, 25.0))] {
+                        let mut commands = vec![
+                            PaintCmd::PushClip { rect: Rect::new(4.0, 3.0, 60.0, 50.0), radius: [6.0; 4], radius_y: [6.0; 4] },
+                            PaintCmd::PushTransform { node_id: 7, transform: [1.0, 0.0, 0.0, 1.0, phase, phase * 0.5] },
+                        ];
+                        if nested { commands.push(PaintCmd::PushOpacity { alpha: 0.7 }); }
+                        commands.extend([
+                            PaintCmd::FillRect { rect: Rect::new(0.0, 0.0, 68.0, 56.0), color: Color::rgb(80, 120, 190), radius: [0.0; 4], radius_y: [0.0; 4] },
+                            PaintCmd::FillRect { rect: Rect::new(17.25, 16.5, 18.0, 11.0), color: Color::rgba(180, 50, 90, 190), radius: [2.0; 4], radius_y: [2.0; 4] },
+                            PaintCmd::BackdropFilter { rect: Rect::new(9.25, 7.5, 37.0, 31.0),
+                                radii: [if rounded { 5.0 } else { 0.0 }; 4],
+                                radii_y: [if rounded { 3.0 } else { 0.0 }; 4],
+                                filters: vec![(0, 2.0, 0.0, 0.0, Color::BLACK), (2, 1.1, 0.0, 0.0, Color::BLACK)] },
+                        ]);
+                        if nested { commands.push(PaintCmd::PopOpacity); }
+                        commands.extend([PaintCmd::PopTransform, PaintCmd::PopClip]);
+                        let mut expected = Pixmap::new(160, 144).unwrap();
+                        expected.fill(SkColor::WHITE);
+                        without_completed_filter_cache(|| replay_commands_inner(&commands, &mut expected,
+                            scale, None, phase * 0.25, phase, None, dirty, None));
+                        COMPLETED_FILTER_CACHE.with(|cache| *cache.borrow_mut() = CompletedFilterCache::default());
+                        COMPLETED_FILTER_WORK.with(|work| work.set([0, 0]));
+                        for repeat in 0..2 {
+                            let mut actual = Pixmap::new(160, 144).unwrap();
+                            actual.fill(SkColor::WHITE);
+                            replay_commands_inner(&commands, &mut actual, scale, None,
+                                phase * 0.25, phase, None, dirty, None);
+                            assert_eq!(actual.data(), expected.data(),
+                                "scale={scale} phase={phase} nested={nested} rounded={rounded} dirty={dirty:?} repeat={repeat}");
+                            assert_eq!(COMPLETED_FILTER_WORK.with(|work| work.get()), [1, repeat]);
+                        }
+                    }
+                }
+            }
+        }
+    }
 }
 
 fn clear_layer_region(pixmap: &mut Pixmap, region: tiny_skia::IntRect) {
@@ -3281,20 +6940,643 @@ fn composite_opacity_region(
     alpha: f32,
     region: tiny_skia::IntRect,
 ) {
-    // Equivalent to draw_pixmap, but retain the full source's coordinate system
-    // and restrict the raster bounds instead of copying a cropped bitmap.
+    composite_opacity_pixels(target, source.as_ref(), (0, 0), alpha, region);
+}
+
+fn composite_opacity_pixels(
+    target: &mut Pixmap,
+    source: tiny_skia::PixmapRef<'_>,
+    source_origin: (i32, i32),
+    alpha: f32,
+    region: tiny_skia::IntRect,
+) {
+    #[cfg(test)]
+    OPACITY_COMPOSITE_PIXELS.with(|pixels| {
+        pixels.set(pixels.get() + u64::from(region.width()) * u64::from(region.height()));
+    });
+    // Full and retained-region sources use the same sampler and SourceOver
+    // arithmetic. A cropped source keeps its original integer device origin.
     let paint = Paint {
         shader: tiny_skia::Pattern::new(
-            source.as_ref(),
+            source,
             tiny_skia::SpreadMode::Pad,
             tiny_skia::FilterQuality::Nearest,
             alpha,
-            Transform::identity(),
+            Transform::from_translate(source_origin.0 as f32, source_origin.1 as f32),
         ),
         anti_alias: false,
         ..Paint::default()
     };
     target.fill_rect(region.to_rect(), &paint, Transform::identity(), None);
+}
+
+// A hit may skip only a closed interval with no destination-dependent effects.
+// The outer opacity is deliberately absent from its child-raster key.
+fn retained_opacity_interval(commands: &[PaintCmd]) -> Option<(usize, bool)> {
+    let mut stack = [0u8; 64];
+    stack[0] = 1;
+    let mut depth = 1;
+    let mut needs_fonts = false;
+    for (index, command) in commands.iter().take(513).enumerate() {
+        // Images, gradients and paths are already resolved payloads; only
+        // glyph commands consult the replay font system.
+        needs_fonts |= matches!(command, PaintCmd::Text { .. } | PaintCmd::TextShadow { .. });
+        let push = match command {
+            PaintCmd::PushClip { .. } | PaintCmd::PushClipPath { .. }
+                | PaintCmd::PushClipSvgPath { .. } => Some(0),
+            PaintCmd::PushOpacity { .. } => Some(1),
+            PaintCmd::PushTransform { .. } => Some(2),
+            PaintCmd::BeginStackingContext { .. } => Some(3),
+            _ => None,
+        };
+        if let Some(kind) = push {
+            if depth == stack.len() { return None; }
+            stack[depth] = kind;
+            depth += 1;
+            continue;
+        }
+        let pop = match command {
+            PaintCmd::PopClip => Some(0),
+            PaintCmd::PopOpacity => Some(1),
+            PaintCmd::PopTransform => Some(2),
+            PaintCmd::EndStackingContext => Some(3),
+            PaintCmd::FillRect { .. } | PaintCmd::Border { .. } | PaintCmd::BorderImage { .. }
+                | PaintCmd::Image { .. } | PaintCmd::BackgroundImage { .. }
+                | PaintCmd::Gradient { blend_mode: 0, .. } | PaintCmd::Text { .. }
+                | PaintCmd::TextShadow { .. } | PaintCmd::BoxShadow { .. }
+                | PaintCmd::Outline { .. } => None,
+            _ => return None,
+        };
+        if let Some(kind) = pop {
+            if stack[depth - 1] != kind { return None; }
+            depth -= 1;
+            if depth == 0 { return Some((index + 1, needs_fonts)); }
+        }
+    }
+    None
+}
+
+#[cfg(test)]
+mod retained_opacity_raster_tests {
+    use super::*;
+    use super::super::compositor::{GroupRasterCache, GroupRasterScope};
+    use std::sync::Mutex;
+
+    fn fill(color: Color) -> PaintCmd {
+        PaintCmd::FillRect { rect: Rect::new(-2.25, 4.5, 54.75, 40.25),
+            color, radius: [4.5; 4], radius_y: [3.25; 4] }
+    }
+
+    fn text() -> PaintCmd {
+        PaintCmd::Text {
+            font_features: None, font_synthesis: FontSynthesis::default(), selection: None,
+            x: 4.25, y: 7.5, text: "Shared raster glyphs".into(),
+            font_family: "sans-serif".into(), font_size: 16.0, font_weight: 400,
+            font_style: 0, font_stretch: 100.0, line_height: 20.0,
+            color: Color::rgb(190, 50, 30), decoration: Default::default(),
+            letter_spacing: 0.0, word_spacing: 0.0, small_caps: false,
+        }
+    }
+
+    fn scene(alpha: f32, nested: bool) -> Vec<PaintCmd> {
+        let mut commands = vec![
+            PaintCmd::PushClip { rect: Rect::new(1.25, 2.5, 70.5, 58.25),
+                radius: [7.5; 4], radius_y: [5.25; 4] },
+            PaintCmd::PushOpacity { alpha },
+            PaintCmd::PushTransform { node_id: 7, transform: [1.0, 0.0, 0.0, 1.0, -1.25, 0.5] },
+            fill(Color::rgba(45, 130, 220, 180)),
+        ];
+        if nested { commands.push(PaintCmd::PushOpacity { alpha: 0.45 }); }
+        commands.extend([
+            PaintCmd::PushClip { rect: Rect::new(6.25, 5.5, 42.5, 29.25),
+                radius: [4.0; 4], radius_y: [6.0; 4] },
+            PaintCmd::Image { rect: Rect::new(8.5, 7.25, 36.25, 25.5),
+                data: ImageRef::Shared(Arc::new([180, 30, 80, 170].repeat(4)), 2, 2) },
+            PaintCmd::PopClip,
+        ]);
+        if nested { commands.push(PaintCmd::PopOpacity); }
+        commands.extend([PaintCmd::PopTransform, PaintCmd::PopOpacity, PaintCmd::PopClip]);
+        commands
+    }
+
+    fn pixels(commands: &[PaintCmd], scale: f32, scroll: (f32, f32),
+        dirty: Option<Rect>, fonts: Option<(&mut FontSystem, &mut SwashCache)>) -> Pixmap {
+        let mut pixels = Pixmap::new((96.0 * scale) as u32, (80.0 * scale) as u32).unwrap();
+        pixels.fill(SkColor::from_rgba8(32, 70, 45, 190));
+        replay_commands_on_surface(commands, &mut pixels, scale, fonts,
+            scroll.0, scroll.1, None, dirty, None);
+        pixels
+    }
+
+    fn counts(cache: &Arc<Mutex<GroupRasterCache>>) -> (usize, usize) {
+        let cache = cache.lock().unwrap();
+        (cache.admissions, cache.hits)
+    }
+
+    #[test]
+    fn retained_opacity_raster_font_snapshot_lazy_once_per_eligible_replay() {
+        use super::super::compositor::GROUP_RASTER_FONT_SNAPSHOTS;
+        let mut fonts = crate::layout::inline_layout::cache_test_font_system(false);
+        let mut swash = SwashCache::new();
+        let cache = Arc::new(Mutex::new(GroupRasterCache::default()));
+        let plain = vec![fill(Color::rgb(40, 100, 180))];
+        let unsupported = vec![
+            PaintCmd::PushOpacity { alpha: 0.6 },
+            PaintCmd::PushFilter { filters: vec![(1, 0.8, 0.0, 0.0, Color::BLACK)] },
+            fill(Color::rgb(40, 100, 180)),
+            PaintCmd::PopFilter, PaintCmd::PopOpacity,
+        ];
+        for commands in [&plain, &unsupported] {
+            GROUP_RASTER_FONT_SNAPSHOTS.with(|calls| calls.set(0));
+            let _owner = GroupRasterScope::enter(cache.clone());
+            pixels(commands, 1.0, (0.25, 1.5), None, Some((&mut fonts, &mut swash)));
+            assert_eq!(GROUP_RASTER_FONT_SNAPSHOTS.with(|calls| calls.get()), 0);
+            assert_eq!(counts(&cache), (0, 0));
+        }
+        let mut eligible = scene(0.6, true);
+        eligible.insert(7, text());
+        eligible.extend([
+            PaintCmd::PushOpacity { alpha: 0.7 },
+            fill(Color::rgb(120, 30, 180)), PaintCmd::PopOpacity,
+        ]);
+        for repeat in 0..2 {
+            let expected = pixels(&eligible, 1.0, (0.25, 1.5), None, Some((&mut fonts, &mut swash)));
+            GROUP_RASTER_FONT_SNAPSHOTS.with(|calls| calls.set(0));
+            let actual = {
+                let _owner = GroupRasterScope::enter(cache.clone());
+                pixels(&eligible, 1.0, (0.25, 1.5), None, Some((&mut fonts, &mut swash)))
+            };
+            assert_eq!(actual.data(), expected.data());
+            assert_eq!(GROUP_RASTER_FONT_SNAPSHOTS.with(|calls| calls.get()), 1);
+            assert_eq!(counts(&cache), (3, repeat * 2));
+        }
+    }
+
+    #[test]
+    fn retained_opacity_raster_pure_font_mutations_keep_hits_without_snapshots() {
+        use super::super::compositor::GROUP_RASTER_FONT_SNAPSHOTS;
+        for scale in [1.0, 2.0] {
+            let mut fonts = crate::layout::inline_layout::cache_test_font_system(false);
+            let mut swash = SwashCache::new();
+            let cache = Arc::new(Mutex::new(GroupRasterCache::default()));
+            let commands = vec![
+                PaintCmd::PushClip { rect: Rect::new(1.25, 2.5, 70.5, 58.25),
+                    radius: [7.5; 4], radius_y: [5.25; 4] },
+                PaintCmd::PushOpacity { alpha: 0.6 },
+                PaintCmd::PushTransform { node_id: 7, transform: [1.0, 0.0, 0.0, 1.0, -1.25, 0.5] },
+                fill(Color::rgba(45, 130, 220, 180)),
+                PaintCmd::PushOpacity { alpha: 0.45 },
+                fill(Color::rgba(190, 30, 80, 170)),
+                PaintCmd::PopOpacity, PaintCmd::PopTransform,
+                PaintCmd::PopOpacity, PaintCmd::PopClip,
+            ];
+            assert_eq!(retained_opacity_interval(&commands[2..]), Some((7, false)));
+            for frame in 0..4 {
+                if frame == 2 {
+                    fonts.db_mut().set_sans_serif_family("Rune Changed Pure Family");
+                    fonts.db_mut().set_serif_family("Rune Changed Pure Serif");
+                }
+                let expected = pixels(&commands, scale, (-0.25, 1.5),
+                    Some(Rect::new(5.25, 6.5, 25.0, 30.0)), Some((&mut fonts, &mut swash)));
+                GROUP_RASTER_FONT_SNAPSHOTS.with(|calls| calls.set(0));
+                let actual = {
+                    let _owner = GroupRasterScope::enter(cache.clone());
+                    pixels(&commands, scale, (-0.25, 1.5),
+                        Some(Rect::new(5.25, 6.5, 25.0, 30.0)), Some((&mut fonts, &mut swash)))
+                };
+                assert_eq!(actual.data(), expected.data());
+                assert_eq!(GROUP_RASTER_FONT_SNAPSHOTS.with(|calls| calls.get()), 0);
+                assert_eq!(counts(&cache), (2, frame));
+            }
+        }
+    }
+
+    #[test]
+    fn retained_opacity_raster_mixed_nested_font_dependency_is_transitive() {
+        use super::super::compositor::GROUP_RASTER_FONT_SNAPSHOTS;
+        let commands = vec![
+            PaintCmd::PushOpacity { alpha: 0.6 },
+            PaintCmd::PushOpacity { alpha: 0.3 },
+            fill(Color::rgba(40, 130, 180, 190)), PaintCmd::PopOpacity,
+            PaintCmd::PushOpacity { alpha: 0.4 },
+            text(),
+            PaintCmd::PopOpacity, PaintCmd::PopOpacity,
+        ];
+        assert_eq!(retained_opacity_interval(&commands[1..]), Some((7, true)));
+        assert_eq!(retained_opacity_interval(&commands[2..]), Some((2, false)));
+        assert_eq!(retained_opacity_interval(&commands[5..]), Some((2, true)));
+        let mut path = tiny_skia::PathBuilder::new();
+        path.move_to(0.0, 0.0); path.line_to(30.0, 0.0); path.line_to(15.0, 30.0); path.close();
+        assert_eq!(retained_opacity_interval(&[
+            PaintCmd::PushClipSvgPath { path: Arc::new(path.finish().unwrap()),
+                fill_rule: tiny_skia::FillRule::Winding, origin: (0.0, 0.0) },
+            PaintCmd::PopClip, PaintCmd::PopOpacity,
+        ]), Some((3, false)));
+        for scale in [1.0, 2.0] {
+            let mut fonts = crate::layout::inline_layout::cache_test_font_system(false);
+            let mut swash = SwashCache::new();
+            let cache = Arc::new(Mutex::new(GroupRasterCache::default()));
+            for frame in 0..3 {
+                if frame == 1 { fonts.db_mut().set_sans_serif_family("Rune Changed Mixed Family"); }
+                let expected = pixels(&commands, scale, (0.25, 1.5), None, Some((&mut fonts, &mut swash)));
+                GROUP_RASTER_FONT_SNAPSHOTS.with(|calls| calls.set(0));
+                let actual = {
+                    let _owner = GroupRasterScope::enter(cache.clone());
+                    pixels(&commands, scale, (0.25, 1.5), None, Some((&mut fonts, &mut swash)))
+                };
+                assert_eq!(actual.data(), expected.data());
+                assert_eq!(GROUP_RASTER_FONT_SNAPSHOTS.with(|calls| calls.get()), 1);
+                assert_eq!(counts(&cache), if frame == 0 { (3, 0) } else { (5, frame) });
+            }
+        }
+    }
+
+    #[test]
+    fn retained_opacity_raster_resolved_images_paths_ignore_fonts_but_authenticate_payloads() {
+        use super::super::compositor::GROUP_RASTER_FONT_SNAPSHOTS;
+        use super::super::display_list::GradientPaint;
+        let graphic = |kind: usize, changed: bool| -> Vec<PaintCmd> {
+            let rect = Rect::new(8.5, 7.25, 36.25, 25.5);
+            let red = if changed && kind != 2 { 220 } else { 30 };
+            let rgba = vec![red, 120, 200, 180, 180, 50, 80, 220,
+                25, 190, 90, 255, 210, 130, 40, 100];
+            let image = if kind == 0 { ImageRef::Owned(rgba, 2, 2) }
+                else { ImageRef::Shared(Arc::new(rgba), 2, 2) };
+            let sampled = image.clone().with_rendering(
+                if kind == 2 && changed { crate::types::ImageRendering::Auto }
+                else { crate::types::ImageRendering::Pixelated });
+            match kind {
+                0 | 1 => vec![PaintCmd::Image { rect, data: image }],
+                2 => vec![PaintCmd::Image { rect, data: sampled }],
+                3 => vec![PaintCmd::BackgroundImage { space: crate::renderer::display_list::BackgroundPaintSpace::Scroll,
+                    container: rect, clip: rect, data: sampled, size_mode: 0,
+                    draw_w: 12.25, draw_h: 10.5, pos_x: rect.x, pos_y: rect.y,
+                    repeat_x_mode: 1, repeat_y_mode: 1,
+                    radii: [3.0; 4], radii_y: [4.0; 4], blend_mode: 0,
+                }],
+                4 | 5 => vec![PaintCmd::BorderImage {
+                    rect, widths: [5.0; 4], slices: [0.5; 4],
+                    repeat_x_mode: 0, repeat_y_mode: 0, fill_center: true,
+                    data: if kind == 4 { BorderImageSource::Raster(sampled) }
+                        else { BorderImageSource::Gradient(Arc::new(GradientPaint {
+                            rect: Rect::new(0.0, 0.0, 16.0, 16.0), gradient_type: 1,
+                            angle: 90.0, direction: GradientDirection::Angle(90.0),
+                            radial_center_x: 0.5, radial_center_y: 0.5,
+                            radial_radius_x: 0.5, radial_radius_y: 0.5,
+                            stops: vec![(Color::rgba(red, 120, 200, 180), 0.0),
+                                (Color::rgb(180, 50, 80), 1.0)],
+                        })) },
+                }],
+                6 => {
+                    let mut path = tiny_skia::PathBuilder::new();
+                    path.move_to(3.25, 4.5); path.line_to(52.5, 4.5);
+                    path.line_to(if changed { 12.5 } else { 45.0 }, 48.0); path.close();
+                    vec![PaintCmd::PushClipSvgPath { path: Arc::new(path.finish().unwrap()),
+                        fill_rule: tiny_skia::FillRule::Winding, origin: (0.25, -0.5) },
+                        fill(Color::rgba(60, 150, 200, 180)), PaintCmd::PopClip]
+                }
+                _ => unreachable!(),
+            }
+        };
+        for scale in [1.0, 2.0] {
+            for kind in 0..7 {
+                let mut fonts = crate::layout::inline_layout::cache_test_font_system(false);
+                let mut swash = SwashCache::new();
+                let cache = Arc::new(Mutex::new(GroupRasterCache::default()));
+                let make_commands = |changed| {
+                    let mut commands = vec![PaintCmd::PushOpacity { alpha: 0.6 }];
+                    commands.extend(graphic(kind, changed));
+                    commands.push(PaintCmd::PopOpacity);
+                    commands
+                };
+                let base = make_commands(false);
+                let mut original_pixels = None;
+                assert_eq!(retained_opacity_interval(&base[1..]), Some((base.len() - 1, false)));
+                for frame in 0..4 {
+                    if frame == 1 {
+                        fonts.db_mut().set_sans_serif_family("Rune Changed Resolved Image Family");
+                        fonts.db_mut().set_serif_family("Rune Changed Resolved Image Serif");
+                    }
+                    let commands = if frame < 2 { base.clone() } else { make_commands(true) };
+                    let expected = pixels(&commands, scale, (0.25, 1.5), None, Some((&mut fonts, &mut swash)));
+                    if frame == 0 { original_pixels = Some(expected.data().to_vec()); }
+                    if frame == 2 {
+                        assert_ne!(expected.data(), original_pixels.as_ref().unwrap().as_slice(),
+                            "kind={kind} scale={scale}: changed payload must change the cold pixels");
+                    }
+                    GROUP_RASTER_FONT_SNAPSHOTS.with(|calls| calls.set(0));
+                    let actual = {
+                        let _owner = GroupRasterScope::enter(cache.clone());
+                        pixels(&commands, scale, (0.25, 1.5), None, Some((&mut fonts, &mut swash)))
+                    };
+                    assert_eq!(actual.data(), expected.data(), "kind={kind} scale={scale} frame={frame}");
+                    assert_eq!(GROUP_RASTER_FONT_SNAPSHOTS.with(|calls| calls.get()), 0);
+                    assert_eq!(counts(&cache), match frame {
+                        0 => (1, 0), 1 => (1, 1), 2 => (2, 1), _ => (2, 2),
+                    }, "kind={kind} scale={scale} frame={frame}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn retained_opacity_raster_alpha_sequence_nested_clips_exact_pixels_and_work() {
+        for scale in [1.0, 2.0] {
+            for nested in [false, true] {
+                let cache = Arc::new(Mutex::new(GroupRasterCache::default()));
+                for (index, alpha) in [0.25, 0.8, 0.4, 1.0, 0.25].into_iter().enumerate() {
+                    let commands = scene(alpha, nested);
+                    let expected = pixels(&commands, scale, (0.25, 1.5), None, None);
+                    let actual = {
+                        let _owner = GroupRasterScope::enter(cache.clone());
+                        pixels(&commands, scale, (0.25, 1.5), None, None)
+                    };
+                    assert_eq!(actual.data(), expected.data(), "scale={scale} nested={nested} alpha={alpha}");
+                    assert_eq!(counts(&cache), (if nested { 2 } else { 1 }, index));
+                }
+                let commands = scene(0.0, nested);
+                let expected = pixels(&commands, scale, (0.25, 1.5), None, None);
+                let actual = {
+                    let _owner = GroupRasterScope::enter(cache.clone());
+                    pixels(&commands, scale, (0.25, 1.5), None, None)
+                };
+                assert_eq!(actual.data(), expected.data());
+                // Zero-alpha image groups keep canonical traversal; their nested
+                // group can still reuse its raster before the outer result is discarded.
+                let hits = 4 + usize::from(nested);
+                assert_eq!(counts(&cache), (if nested { 2 } else { 1 }, hits));
+                // A missing opacity group must never blit its retained child.
+                let commands: Vec<_> = scene(1.0, false).into_iter().filter(|command|
+                    !matches!(command, PaintCmd::PushOpacity { .. } | PaintCmd::PopOpacity)).collect();
+                let expected = pixels(&commands, scale, (0.25, 1.5), None, None);
+                let actual = {
+                    let _owner = GroupRasterScope::enter(cache.clone());
+                    pixels(&commands, scale, (0.25, 1.5), None, None)
+                };
+                assert_eq!(actual.data(), expected.data());
+                assert_eq!(counts(&cache).1, hits);
+            }
+        }
+    }
+
+    #[test]
+    fn retained_opacity_raster_owner_versions_preserve_sibling_hits_and_exact_pixels() {
+        for scale in [1.0, 2.0] {
+            let cache = Arc::new(Mutex::new(GroupRasterCache::default()));
+            for frame in 0..24 {
+                let mut commands = Vec::new();
+                // Seven stable slots plus one changing slot exactly fill the cap.
+                for slot in 0..8 {
+                    let color = Color::rgba(if slot == 7 { 100 + frame as u8 } else { slot as u8 * 10 },
+                        90, 180, 180);
+                    commands.extend([
+                        PaintCmd::BeginStackingContext { node_id: slot + 1, z_index: 0 },
+                        PaintCmd::PushOpacity { alpha: 0.6 },
+                        fill(color), PaintCmd::PopOpacity, PaintCmd::EndStackingContext,
+                    ]);
+                }
+                let expected = pixels(&commands, scale, (0.25, 1.5), None, None);
+                let actual = {
+                    let _owner = GroupRasterScope::enter(cache.clone());
+                    pixels(&commands, scale, (0.25, 1.5), None, None)
+                };
+                assert_eq!(actual.data(), expected.data(), "scale={scale} frame={frame}");
+                assert_eq!(counts(&cache), (8 + frame, frame * 7));
+            }
+            // Shifting positions and repeating an owner cannot authorize a stale hit.
+            let commands = vec![
+                fill(Color::BLACK),
+                PaintCmd::BeginStackingContext { node_id: 8, z_index: 0 },
+                PaintCmd::PushOpacity { alpha: 0.6 }, fill(Color::rgb(200, 25, 40)),
+                PaintCmd::PopOpacity, PaintCmd::EndStackingContext,
+                PaintCmd::BeginStackingContext { node_id: 8, z_index: 0 },
+                PaintCmd::PushOpacity { alpha: 0.6 }, fill(Color::rgb(20, 200, 40)),
+                PaintCmd::PopOpacity, PaintCmd::EndStackingContext,
+            ];
+            for _ in 0..2 {
+                let expected = pixels(&commands, scale, (0.25, 1.5), None, None);
+                let actual = {
+                    let _owner = GroupRasterScope::enter(cache.clone());
+                    pixels(&commands, scale, (0.25, 1.5), None, None)
+                };
+                assert_eq!(actual.data(), expected.data());
+            }
+        }
+    }
+
+    #[test]
+    fn retained_opacity_raster_region_storage_is_exact_and_smaller_than_full_layers() {
+        for scale in [1.0, 2.0] {
+            for nested in [false, true] {
+                for dirty in [None, Some(Rect::new(5.25, 6.5, 25.0, 30.0))] {
+                    let cache = Arc::new(Mutex::new(GroupRasterCache::default()));
+                    for (repeat, alpha) in [0.35, 0.75].into_iter().enumerate() {
+                        let commands = scene(alpha, nested);
+                        let expected = pixels(&commands, scale, (-0.25, 1.5), dirty, None);
+                        let actual = {
+                            let _owner = GroupRasterScope::enter(cache.clone());
+                            pixels(&commands, scale, (-0.25, 1.5), dirty, None)
+                        };
+                        assert_eq!(actual.data(), expected.data(),
+                            "scale={scale} nested={nested} dirty={dirty:?} alpha={alpha}");
+                        let cache = cache.lock().unwrap();
+                        let admissions = if nested { 2 } else { 1 };
+                        assert_eq!((cache.admissions, cache.hits), (admissions, repeat));
+                        let bytes = cache.region_storage_bytes();
+                        assert!(bytes > 0);
+                        assert!(bytes < admissions * actual.data().len() / 2,
+                            "region storage {bytes} must be less than half the old full-layer copies");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn retained_opacity_raster_color_image_transform_clip_and_device_changes_miss() {
+        for scale in [1.0, 2.0] {
+            let base = scene(0.6, false);
+            let mut variants = Vec::new();
+            let mut color = base.clone();
+            if let PaintCmd::FillRect { color, .. } = &mut color[3] { *color = Color::rgb(220, 50, 30); }
+            variants.push((color, scale, (0.25, 1.5)));
+            let mut image = base.clone();
+            if let PaintCmd::Image { data, .. } = &mut image[5] {
+                *data = ImageRef::Shared(Arc::new([20, 190, 80, 170].repeat(4)), 2, 2);
+            }
+            variants.push((image, scale, (0.25, 1.5)));
+            let mut transform = base.clone();
+            if let PaintCmd::PushTransform { transform, .. } = &mut transform[2] { transform[4] += 0.25; }
+            variants.push((transform, scale, (0.25, 1.5)));
+            let mut clip = base.clone();
+            if let PaintCmd::PushClip { radius, .. } = &mut clip[0] { *radius = [1.0; 4]; }
+            variants.push((clip, scale, (0.25, 1.5)));
+            variants.push((base.clone(), scale, (-0.5, 2.25)));
+            variants.push((base.clone(), if scale == 1.0 { 2.0 } else { 1.0 }, (0.25, 1.5)));
+            for (commands, changed_scale, scroll) in variants {
+                let cache = Arc::new(Mutex::new(GroupRasterCache::default()));
+                {
+                    let _owner = GroupRasterScope::enter(cache.clone());
+                    pixels(&base, scale, (0.25, 1.5), None, None);
+                }
+                for repeat in 0..2 {
+                    let expected = pixels(&commands, changed_scale, scroll, None, None);
+                    let actual = {
+                        let _owner = GroupRasterScope::enter(cache.clone());
+                        pixels(&commands, changed_scale, scroll, None, None)
+                    };
+                    assert_eq!(actual.data(), expected.data());
+                    assert_eq!(counts(&cache), (2, repeat));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn retained_opacity_raster_font_environment_change_repaints_exactly() {
+        let mut fonts = crate::layout::inline_layout::cache_test_font_system(false);
+        let mut swash = SwashCache::new();
+        let cache = Arc::new(Mutex::new(GroupRasterCache::default()));
+        let commands = vec![PaintCmd::PushOpacity { alpha: 0.6 }, PaintCmd::Text {
+            font_features: None, font_synthesis: FontSynthesis::default(), selection: None,
+            x: 4.25, y: 7.5, text: "Shared raster glyphs".into(),
+            font_family: "sans-serif".into(), font_size: 16.0, font_weight: 400,
+            font_style: 0, font_stretch: 100.0, line_height: 20.0,
+            color: Color::rgb(190, 50, 30), decoration: Default::default(),
+            letter_spacing: 0.0, word_spacing: 0.0, small_caps: false,
+        }, PaintCmd::PopOpacity];
+        for scale in [1.0, 2.0] {
+            *cache.lock().unwrap() = GroupRasterCache::default();
+            for state in 0..2 {
+                if state == 1 { fonts.db_mut().set_sans_serif_family("Rune Changed Family"); }
+                else { fonts.db_mut().set_sans_serif_family("Rune Cache Fixture"); }
+                for repeat in 0..2 {
+                    let expected = pixels(&commands, scale, (0.0, 0.0), None, Some((&mut fonts, &mut swash)));
+                    let actual = {
+                        let _owner = GroupRasterScope::enter(cache.clone());
+                        pixels(&commands, scale, (0.0, 0.0), None, Some((&mut fonts, &mut swash)))
+                    };
+                    assert_eq!(actual.data(), expected.data());
+                    assert_eq!(counts(&cache), (state + 1, state + repeat));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn retained_opacity_raster_cropped_damage_keeps_origin_and_rounding_exact() {
+        for scale in [1.0, 1.5, 2.0] {
+            let cache = Arc::new(Mutex::new(GroupRasterCache::default()));
+            for clip in [Rect::new(5.25, 4.5, 25.0, 30.0), Rect::new(21.25, 12.5, 25.0, 30.0)] {
+                for alpha in [0.3, 0.8, 0.6] {
+                    let commands = scene(alpha, false);
+                    let mut expected = Pixmap::new((96.0 * scale) as u32, (80.0 * scale) as u32).unwrap();
+                    expected.fill(SkColor::from_rgba8(32, 70, 45, 190));
+                    let mut actual = expected.clone();
+                    replay_commands_inner(&commands, &mut expected, scale, None,
+                        0.25, 1.5, None, Some(clip), None);
+                    {
+                        let _owner = GroupRasterScope::enter(cache.clone());
+                        replay_commands_inner(&commands, &mut actual, scale, None,
+                            0.25, 1.5, None, Some(clip), None);
+                    }
+                    assert_eq!(actual.data(), expected.data(), "scale={scale} clip={clip:?} alpha={alpha}");
+                }
+            }
+            assert_eq!(counts(&cache), (2, 4));
+        }
+    }
+
+    #[test]
+    fn retained_opacity_raster_unsupported_effects_and_damage_keep_canonical_fallback() {
+        let draw = fill(Color::rgba(45, 130, 220, 180));
+        let intervals = [
+            vec![PaintCmd::PushFilter { filters: vec![(0, 1.0, 0.0, 0.0, Color::BLACK)] },
+                draw.clone(), PaintCmd::PopFilter],
+            vec![PaintCmd::PushBlendMode { mode: 1 }, draw.clone(), PaintCmd::PopBlendMode],
+            vec![PaintCmd::PushMaskGroup { layers: Vec::new() }, draw.clone(), PaintCmd::PopMask],
+            vec![draw.clone(), PaintCmd::BackdropFilter { rect: Rect::new(8.0, 8.0, 20.0, 20.0),
+                radii: [0.0; 4], radii_y: [0.0; 4],
+                filters: vec![(0, 1.0, 0.0, 0.0, Color::BLACK)] }],
+        ];
+        for scale in [1.0, 2.0] {
+            for interval in &intervals {
+                let mut commands = vec![PaintCmd::PushOpacity { alpha: 0.6 }];
+                commands.extend(interval.iter().cloned());
+                commands.push(PaintCmd::PopOpacity);
+                let cache = Arc::new(Mutex::new(GroupRasterCache::default()));
+                for _ in 0..2 {
+                    let expected = pixels(&commands, scale, (0.25, 1.5), None, None);
+                    let actual = {
+                        let _owner = GroupRasterScope::enter(cache.clone());
+                        pixels(&commands, scale, (0.25, 1.5), None, None)
+                    };
+                    assert_eq!(actual.data(), expected.data());
+                    assert_eq!(counts(&cache), (0, 0));
+                }
+            }
+            let cache = Arc::new(Mutex::new(GroupRasterCache::default()));
+            let commands = scene(0.6, true);
+            let dirty = Some(Rect::new(5.25, 4.5, 25.0, 30.0));
+            for (index, alpha) in [0.6, 0.25, 0.8].into_iter().enumerate() {
+                let commands = scene(alpha, true);
+                let expected = pixels(&commands, scale, (0.25, 1.5), dirty, None);
+                let actual = {
+                    let _owner = GroupRasterScope::enter(cache.clone());
+                    pixels(&commands, scale, (0.25, 1.5), dirty, None)
+                };
+                assert_eq!(actual.data(), expected.data());
+                assert_eq!(counts(&cache), (2, index));
+            }
+            // A clipped raster cannot serve a wider or full-surface repaint.
+            for changed in [Some(Rect::new(2.0, 3.0, 70.0, 60.0)), None] {
+                let expected = pixels(&commands, scale, (0.25, 1.5), changed, None);
+                let actual = {
+                    let _owner = GroupRasterScope::enter(cache.clone());
+                    pixels(&commands, scale, (0.25, 1.5), changed, None)
+                };
+                assert_eq!(actual.data(), expected.data());
+            }
+            assert_eq!(counts(&cache), (6, 2));
+        }
+        assert!(retained_opacity_interval(&[PaintCmd::PopClip, PaintCmd::PopOpacity]).is_none());
+        assert!(retained_opacity_interval(&[PaintCmd::PushOpacity { alpha: 0.5 }]).is_none());
+    }
+}
+
+fn composite_filter_damage(
+    target: &mut Pixmap,
+    source: &Pixmap,
+    x: i32,
+    y: i32,
+    dirty: Rect,
+    scale: f32,
+    clip: Option<&tiny_skia::Mask>,
+) {
+    let Some(region) = tiny_skia::IntRect::from_ltrb(
+        x.max((dirty.x * scale).floor() as i32).max(0),
+        y.max((dirty.y * scale).floor() as i32).max(0),
+        (x + source.width() as i32)
+            .min((dirty.right() * scale).ceil() as i32)
+            .min(target.width() as i32),
+        (y + source.height() as i32)
+            .min((dirty.bottom() * scale).ceil() as i32)
+            .min(target.height() as i32),
+    ) else {
+        return;
+    };
+    let paint = Paint {
+        shader: tiny_skia::Pattern::new(
+            source.as_ref(),
+            tiny_skia::SpreadMode::Pad,
+            tiny_skia::FilterQuality::Nearest,
+            1.0,
+            Transform::from_translate(x as f32, y as f32),
+        ),
+        anti_alias: false,
+        ..Paint::default()
+    };
+    target.fill_rect(region.to_rect(), &paint, Transform::identity(), clip);
 }
 
 #[test]
@@ -3332,6 +7614,125 @@ fn opacity_region_composite_matches_cropped_reference() {
                 reference.data(),
                 "opacity {opacity}, region {region:?}"
             );
+        }
+    }
+}
+
+#[cfg(test)]
+struct FilterParentBoundsReference(bool);
+
+#[cfg(test)]
+impl FilterParentBoundsReference {
+    fn new(full: bool) -> Self {
+        Self(FULL_FILTER_PARENT_LAYER_BOUNDS.with(|flag| flag.replace(full)))
+    }
+}
+
+#[cfg(test)]
+impl Drop for FilterParentBoundsReference {
+    fn drop(&mut self) {
+        FULL_FILTER_PARENT_LAYER_BOUNDS.with(|flag| flag.set(self.0));
+    }
+}
+
+#[test]
+fn filter_parent_bounds_remove_full_opacity_composites_and_pool_clears() {
+    let mut commands = vec![PaintCmd::PushClip {
+        rect: Rect::new(8.0, 6.0, 24.0, 20.0), radius: [0.0; 4], radius_y: [0.0; 4],
+    }];
+    for (x, y) in [(10.0, 8.0), (14.0, 12.0)] {
+        commands.extend([
+            PaintCmd::PushOpacity { alpha: 0.6 },
+            PaintCmd::PushFilter { filters: Vec::new() },
+            PaintCmd::FillRect { rect: Rect::new(x, y, 8.0, 6.0),
+                color: Color::rgba(180, 50, 90, 210), radius: [0.0; 4], radius_y: [0.0; 4] },
+            PaintCmd::PopFilter, PaintCmd::PopOpacity,
+        ]);
+    }
+    commands.push(PaintCmd::PopClip);
+    let render = |full| {
+        let _reference = FilterParentBoundsReference::new(full);
+        OPACITY_COMPOSITE_PIXELS.with(|count| count.set(0));
+        EMPTY_OPACITY_WORK.with(|count| count.set([0; 3]));
+        let mut pixels = Pixmap::new(64, 48).unwrap();
+        pixels.fill(tiny_skia::Color::from_rgba8(20, 70, 110, 200));
+        replay_commands_inner(&commands, &mut pixels, 1.0, None, 0.0, 0.0, None, None, None);
+        (pixels, OPACITY_COMPOSITE_PIXELS.with(|count| count.get()),
+            EMPTY_OPACITY_WORK.with(|count| count.get()[1]))
+    };
+    let (reference, reference_pixels, reference_clears) = render(true);
+    let (actual, actual_pixels, actual_clears) = render(false);
+    assert_eq!(actual.data(), reference.data());
+    assert_eq!((actual_pixels, actual_clears), (96, 48));
+    assert_eq!((reference_pixels, reference_clears), (6144, 3072));
+}
+
+#[test]
+fn filter_parent_bounds_preserve_nested_filter_clip_font_resize_mutation_pixels() {
+    let mut fonts = crate::layout::inline_layout::cache_test_font_system(false);
+    let mut cache = cosmic_text::SwashCache::new();
+    for (width, height, text, alpha) in [(160, 120, "fÁgj", 0.6),
+        (128, 96, "changed glyphs", 0.35), (160, 120, "fÁgj", 0.6)] {
+        for scale in [1.0, 1.25, 2.0] {
+            for nested in [false, true] {
+                for full_filter in [false, true] {
+                    for dirty in [None, Some(Rect::new(12.25, 9.5, 66.5, 49.25))] {
+                        let mut commands = vec![
+                            PaintCmd::PushClip { rect: Rect::new(9.0, 7.0, 98.0, 76.0),
+                                radius: [6.0; 4], radius_y: [4.0; 4] },
+                            PaintCmd::PushOpacity { alpha },
+                            PaintCmd::PushTransform { node_id: 1,
+                                transform: [1.0, 0.04, -0.03, 1.0, 3.25, -1.5] },
+                            PaintCmd::PushFilter { filters: vec![
+                                (0, 1.5, 0.0, 0.0, Color::BLACK),
+                                (9, 1.0, -2.0, 3.0, Color::rgba(10, 30, 80, 120))] },
+                        ];
+                        if nested { commands.extend([
+                            PaintCmd::PushOpacity { alpha: 0.7 },
+                            PaintCmd::PushFilter { filters: vec![(0, 0.75, 0.0, 0.0, Color::BLACK)] },
+                        ]); }
+                        commands.extend([
+                            PaintCmd::PushClip { rect: Rect::new(8.0, 5.0, 84.0, 60.0),
+                                radius: [3.0; 4], radius_y: [5.0; 4] },
+                            PaintCmd::FillRect { rect: Rect::new(14.0, 11.0, 22.0, 16.0),
+                                color: Color::rgba(150, 30, 70, 210), radius: [2.0; 4], radius_y: [2.0; 4] },
+                            PaintCmd::Text {
+                                font_features: None, selection: None, x: 15.25, y: 29.5, text: text.into(),
+                                font_synthesis: FontSynthesis::default(),
+                                font_family: "sans-serif".into(), font_size: 14.0, font_weight: 400,
+                                font_style: 1, font_stretch: 100.0, line_height: 17.0,
+                                color: Color::rgba(20, 70, 160, 185), letter_spacing: 0.25,
+                                word_spacing: 0.0, small_caps: false,
+                                decoration: super::display_list::TextDecoration::default() },
+                            PaintCmd::PopClip,
+                        ]);
+                        if nested { commands.extend([PaintCmd::PopFilter, PaintCmd::PopOpacity]); }
+                        commands.extend([PaintCmd::PopFilter, PaintCmd::PopTransform,
+                            PaintCmd::PopOpacity, PaintCmd::PopClip]);
+                        struct Restore(bool);
+                        impl Drop for Restore {
+                            fn drop(&mut self) { FULL_FILTER_SURFACE.with(|flag| flag.set(self.0)); }
+                        }
+                        let _restore = Restore(FULL_FILTER_SURFACE.with(|flag| flag.replace(full_filter)));
+                        let mut render = |full| {
+                            let _reference = FilterParentBoundsReference::new(full);
+                            OPACITY_COMPOSITE_PIXELS.with(|count| count.set(0));
+                            let mut pixels = Pixmap::new((width as f32 * scale) as u32,
+                                (height as f32 * scale) as u32).unwrap();
+                            pixels.fill(tiny_skia::Color::from_rgba8(30, 60, 100, 200));
+                            replay_commands_inner(&commands, &mut pixels, scale,
+                                Some((&mut fonts, &mut cache)), 2.25, 1.5, None, dirty, None);
+                            (pixels, OPACITY_COMPOSITE_PIXELS.with(|count| count.get()))
+                        };
+                        let (reference, reference_work) = render(true);
+                        let (actual, actual_work) = render(false);
+                        assert_eq!(actual.data(), reference.data(),
+                            "{width}x{height} DPR={scale}, nested={nested}, full={full_filter}, dirty={dirty:?}");
+                        assert!(actual_work < reference_work,
+                            "clipped filter output must reduce parent composites: {actual_work} vs {reference_work}");
+                    }
+                }
+            }
         }
     }
 }
@@ -3435,8 +7836,10 @@ fn replay_commands_inner(
     // the outward rounding used when clearing the retained surface so every
     // cleared edge pixel is completely repainted.
     let dirty_clip = dirty_clip.map(|clip| round_damage_clip_to_device_pixels(clip, scale));
-    // Bound intermediate opacity/blend surfaces as well as drawing. Filters
-    // retain the viewport surface because they may sample outside the damage.
+    // Bound intermediate opacity/blend surfaces as well as drawing. Spatial
+    // effects retain viewport coordinates and dimensions: text-shadow's blur
+    // input is bounded by the target, so cropping it discards convolution
+    // samples outside damage even though the final shadow is geometry-clipped.
     if let Some(clip) = dirty_clip.filter(|_| {
         scale.is_finite()
             && scale > 0.0
@@ -3444,7 +7847,7 @@ fn replay_commands_inner(
                 matches!(
                     cmd,
                     PaintCmd::PushFilter { .. } | PaintCmd::BackdropFilter { .. }
-                )
+                ) || matches!(cmd, PaintCmd::TextShadow { blur, .. } if *blur > 0.0)
             })
     }) {
         let left = (clip.x * scale).floor().max(0.0).min(pixmap.width() as f32) as i32;
@@ -3517,6 +7920,57 @@ fn round_damage_clip_to_device_pixels(clip: Rect, scale: f32) -> Rect {
 }
 
 #[test]
+fn dirty_blurred_text_shadow_preserves_full_target_sampling_at_dpr() {
+    for scale in [1.0, 2.0] {
+        for blur in [0.0, 5.0, 9.0] {
+            for scroll in [(0.0, 0.0), (12.5, 8.25)] {
+                let commands = vec![
+                    PaintCmd::FillRect { rect: Rect::new(0.0, 0.0, 512.0, 256.0),
+                        color: Color::rgba(30, 50, 70, 160), radius: [0.0; 4], radius_y: [0.0; 4] },
+                    PaintCmd::PushOpacity { alpha: 0.65 },
+                    PaintCmd::PushClip { rect: Rect::new(32.5, 24.25, 180.75, 55.5),
+                        radius: [3.0; 4], radius_y: [5.0; 4] },
+                    PaintCmd::TextShadow {
+                        font_features: None,
+                        font_synthesis: FontSynthesis::default(),
+                        x: -120.25, y: 28.5, text: "Long shadow WWii 0123456789 WWWWWW".into(),
+                        font_family: "sans-serif".into(), font_size: 28.0, font_weight: 400, font_style: 0,
+                        font_stretch: 100.0, line_height: 34.0, color: Color::rgba(20, 10, 160, 180),
+                        blur, letter_spacing: 0.5, word_spacing: 0.0, small_caps: false,
+                    },
+                    PaintCmd::PopClip, PaintCmd::PopOpacity,
+                ];
+                let mut fonts = webcanvas::fonts::bootstrap_font_system();
+                let mut swash = cosmic_text::SwashCache::new();
+                let mut expected = Pixmap::new((256.0 * scale) as u32, (120.0 * scale) as u32).unwrap();
+                replay_commands_inner(&commands, &mut expected, scale, Some((&mut fonts, &mut swash)),
+                    scroll.0, scroll.1, None, None, None);
+                let clip = round_damage_clip_to_device_pixels(
+                    Rect::new(30.0 - scroll.0, 22.0 - scroll.1, 186.0, 61.0), scale);
+                let mut actual = expected.clone();
+                let left = (clip.x * scale).round() as usize;
+                let top = (clip.y * scale).round() as usize;
+                let right = (clip.right() * scale).round() as usize;
+                let bottom = (clip.bottom() * scale).round() as usize;
+                let stride = actual.width() as usize * 4;
+                for row in top..bottom {
+                    actual.data_mut()[row * stride + left * 4..row * stride + right * 4].fill(0);
+                }
+                replay_commands_inner(&commands, &mut actual, scale, Some((&mut fonts, &mut swash)),
+                    scroll.0, scroll.1, None, Some(clip), None);
+                if let Some(index) = actual.data().chunks_exact(4).zip(expected.data().chunks_exact(4))
+                    .position(|(a, b)| a != b) {
+                    let at = index * 4;
+                    panic!("DPR={scale} blur={blur} scroll={scroll:?}: pixel ({},{}) {:?} != {:?}",
+                        index % actual.width() as usize, index / actual.width() as usize,
+                        &actual.data()[at..at + 4], &expected.data()[at..at + 4]);
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn bounded_opacity_matches_full_surface_compositing() {
     let angle = 0.4_f32;
     let commands = vec![
@@ -3579,10 +8033,88 @@ fn bounded_opacity_matches_full_surface_compositing() {
 }
 
 #[test]
+fn plain_gradient_tile_and_halo_precision_matches_backend_bound() {
+    // Measured all 24 cases: equivalent tile-local f32 shader matrices differ
+    // by at most one 8-bit level at quantization thresholds (including alpha).
+    // Keep the fast backend shader; this is not a spatial sampling tolerance.
+    const MAX_BACKEND_GRADIENT_PHASE_ERROR: u8 = 1;
+    for scale in [1.0, 2.0] {
+        for kind in [1, 2, 3, 4] {
+            let command = PaintCmd::Gradient { space: crate::renderer::display_list::BackgroundPaintSpace::Scroll,
+                rect: Rect::new(0.0, 0.0, 1280.0, 650.0),
+                container: Rect::new(0.0, 0.0, 1280.0, 650.0),
+                clip: Rect::new(0.0, 0.0, 1280.0, 650.0),
+                repeat_x_mode: 0, repeat_y_mode: 0, gradient_type: kind,
+                angle: 125.0, direction: GradientDirection::Angle(125.0),
+                radial_center_x: 500.0, radial_center_y: 290.0,
+                radial_radius_x: 700.0, radial_radius_y: 320.0,
+                stops: vec![(Color::rgba(53, 124, 187, 190), 0.0),
+                    (Color::rgba(220, 156, 66, 230), 1.0)],
+                radii: [0.0; 4], radii_y: [0.0; 4], opacity: 0.8, blend_mode: 0,
+            };
+            let mut full = Pixmap::new((1280.0 * scale) as u32, (650.0 * scale) as u32).unwrap();
+            replay_commands_inner(&[command.clone()], &mut full, scale, None,
+                0.0, 0.0, None, None, None);
+            for (origin_x, origin_y) in [(-57.0, -57.0), (455.0, -57.0), (455.0, 455.0)] {
+                let mut local = Pixmap::new((626.0 * scale) as u32, (626.0 * scale) as u32).unwrap();
+                replay_commands_inner(&[command.clone()], &mut local, scale, None,
+                    origin_x, origin_y, Some((0.0, 0.0)), None, None);
+                let (mut max_error, mut differences) = ([0_u8; 4], 0_usize);
+                for y in 0..local.height() {
+                    for x in 0..local.width() {
+                        let gx = x as i32 + (origin_x * scale) as i32;
+                        let gy = y as i32 + (origin_y * scale) as i32;
+                        if gx >= 0 && gy >= 0 && gx < full.width() as i32 && gy < full.height() as i32 {
+                            let local_offset = (y as usize * local.width() as usize + x as usize) * 4;
+                            let full_offset = (gy as usize * full.width() as usize + gx as usize) * 4;
+                            let a = &local.data()[local_offset..local_offset + 4];
+                            let b = &full.data()[full_offset..full_offset + 4];
+                            differences += usize::from(a != b);
+                            for channel in 0..4 {
+                                max_error[channel] = max_error[channel].max(a[channel].abs_diff(b[channel]));
+                            }
+                        }
+                    }
+                }
+                println!("plain-gradient kind={kind} DPR={scale} origin=({origin_x},{origin_y}) differing_pixels={differences} max_rgba_error={max_error:?}");
+                assert!(max_error.iter().all(|error| *error <= MAX_BACKEND_GRADIENT_PHASE_ERROR),
+                    "kind={kind} DPR={scale} origin=({origin_x},{origin_y}) max_rgba_error={max_error:?}");
+            }
+        }
+    }
+}
+
+#[test]
+fn small_repeated_gradient_paints_beyond_the_old_tile_limit() {
+    let gradient = PaintCmd::Gradient { space: crate::renderer::display_list::BackgroundPaintSpace::Scroll,
+        rect: Rect::new(-2.0, -2.0, 40.0, 2.0),
+        container: Rect::new(0.0, 0.0, 1000.0, 820.0),
+        clip: Rect::new(0.0, 0.0, 1000.0, 820.0),
+        repeat_x_mode: 1, repeat_y_mode: 1,
+        gradient_type: 1, angle: 90.0, direction: GradientDirection::Angle(90.0),
+        radial_center_x: 0.5, radial_center_y: 0.5,
+        radial_radius_x: 0.5, radial_radius_y: 0.5,
+        stops: vec![(Color::rgb(235, 235, 235), 0.0),
+            (Color::rgb(235, 235, 235), 0.05),
+            (Color::rgba(235, 235, 235, 0), 0.05),
+            (Color::rgba(235, 235, 235, 0), 1.0)],
+        radii: [0.0; 4], radii_y: [0.0; 4], opacity: 1.0, blend_mode: 0,
+    };
+    for scale in [1.0, 2.0] {
+        let mut pixels = Pixmap::new((1000.0 * scale) as u32, (820.0 * scale) as u32).unwrap();
+        replay_commands_inner(&[gradient.clone()], &mut pixels, scale,
+            None, 0.0, 0.0, None, None, None);
+        assert!(pixels.pixel((38.0 * scale) as u32, (400.0 * scale) as u32).unwrap().alpha() > 0);
+        assert_eq!(pixels.pixel((20.0 * scale) as u32, (400.0 * scale) as u32).unwrap().alpha(), 0);
+    }
+}
+
+#[test]
 fn opacity_gradient_uses_paint_clip_without_cropping_repeated_tiles() {
     for repeat in [0, 1] {
-        let gradient = PaintCmd::Gradient {
+        let gradient = PaintCmd::Gradient { space: crate::renderer::display_list::BackgroundPaintSpace::Scroll,
             rect: Rect::new(25.0, 20.0, 30.0, 18.0),
+            container: Rect::new(25.0, 20.0, 30.0, 18.0),
             clip: Rect::new(12.0, 10.0, 115.0, 72.0),
             repeat_x_mode: repeat,
             repeat_y_mode: repeat,
@@ -3821,6 +8353,40 @@ fn culled_blend_groups_preserve_nested_visible_content() {
 }
 
 #[test]
+fn translated_bitmap_mask_moves_with_its_content_at_device_scale() {
+    let mut bytes = vec![0; 20 * 20 * 4];
+    for y in 0_usize..20 {
+        for x in 0_usize..20 {
+            let ring = (x as i32 - 8).pow(2) + (y as i32 - 8).pow(2);
+            if (25..=49).contains(&ring) || (x >= 12 && y >= 12 && x.abs_diff(y) <= 1) {
+                let index = (y * 20 + x) * 4;
+                bytes[index..index + 4].fill(255);
+            }
+        }
+    }
+    let data = ImageRef::Owned(bytes, 20, 20);
+    let commands = |rect: Rect| vec![
+        PaintCmd::PushMask { rect, no_clip: false, origin: rect, tile: rect,
+            data: data.clone(), luminance: false, repeat_x_mode: 0, repeat_y_mode: 0 },
+        PaintCmd::FillRect { rect, color: Color::rgb(32,33,34), radius: [0.0;4], radius_y: [0.0;4] },
+        PaintCmd::PopMask,
+    ];
+    for scale in [1.0_f32, 2.0] {
+        let mut actual_commands = vec![PaintCmd::PushTransform { node_id: 1,
+            transform: [1.0,0.0,0.0,1.0,0.0,-9.0] }];
+        actual_commands.extend(commands(Rect::new(12.0,32.0,18.0,18.0)));
+        actual_commands.push(PaintCmd::PopTransform);
+        let mut actual = Pixmap::new((64.0*scale) as u32, (64.0*scale) as u32).unwrap();
+        let mut expected = actual.clone();
+        replay_commands_inner(&actual_commands, &mut actual, scale, None, 0.0,0.0,None,None,None);
+        replay_commands_inner(&commands(Rect::new(12.0,23.0,18.0,18.0)), &mut expected,
+            scale, None, 0.0,0.0,None,None,None);
+        assert!(expected.data().chunks_exact(4).any(|pixel| pixel[3] != 0));
+        assert!(actual.data() == expected.data(), "translated mask pixels differ at scale={scale}");
+    }
+}
+
+#[test]
 fn offscreen_mask_group_does_not_affect_visible_paint() {
     let fill = |rect, color| PaintCmd::FillRect {
         rect,
@@ -3964,7 +8530,7 @@ fn damage_surface_matches_viewport_replay_with_opacity_and_fixed_content() {
     }
 }
 
-fn replay_commands_on_surface(
+pub(crate) fn replay_commands_on_surface(
     commands: &[PaintCmd],
     pixmap: &mut Pixmap,
     scale: f32,
@@ -3981,19 +8547,40 @@ fn replay_commands_on_surface(
     let mut fixed_stack: Vec<(Transform, f32, f32, i32)> = Vec::new();
     let (mut active_scroll_x, mut active_scroll_y) = (scroll_x, scroll_y);
     let mut transform_stack: Vec<Transform> = Vec::new();
-    let mut filter_stack: Vec<Vec<(u8, f32, f32, f32, crate::types::Color)>> = Vec::new();
+    // Commands outlive this stack; filter operations are never mutated on replay.
+    #[cfg(not(test))]
+    let mut filter_stack: Vec<&[(u8, f32, f32, f32, Color)]> = Vec::new();
+    #[cfg(test)]
+    let mut filter_stack: Vec<std::borrow::Cow<'_, [(u8, f32, f32, f32, Color)]>> = Vec::new();
     let mut clip_stack: Vec<Rect> = Vec::new();
     let pw = pixmap.width();
     let ph = pixmap.height();
-    let mut clip_cache = ClipMaskCache::default();
+    let mut fill_profile = ReplayFillProfile::new_if(crate::profile::is_enabled(), pw, ph, scale, dirty_clip);
+    let mut clip_cache = ReplayClipMasks::acquire();
+    let defer_filter_damage = dirty_clip.is_some()
+        && commands
+            .iter()
+            .any(|cmd| matches!(cmd, PaintCmd::PushFilter { .. }));
     let mut clip_mask_stack: Vec<Option<SharedClipMask>> = dirty_clip
-        .map(|clip| build_viewport_clip_mask(clip, pw, ph, scale).map(|m| clip_cache.share(m)))
+        .filter(|_| !defer_filter_damage)
+        .map(|clip| clip_cache.viewport(clip, pw, ph, scale))
         .into_iter()
         .collect();
+    let mut filter_clip_depths = Vec::new();
     let mut layer_stack: Vec<Layer> = Vec::new();
     let mut opacity_surface_pool: Vec<(Pixmap, Option<tiny_skia::IntRect>)> = Vec::new();
-    let mut mask_stack: Vec<Vec<MaskLayer>> = Vec::new();
-    let mut text_gradient_stack: Vec<&PaintCmd> = Vec::new();
+    let mut blend_surface_pool: Vec<(Pixmap, Option<tiny_skia::IntRect>)> = Vec::new();
+    let mut filter_input_pool = FilterInputPool::default();
+    let mut mask_stack: Vec<(Vec<MaskLayer>, Transform)> = Vec::new();
+    let mut text_gradient_stack: Vec<(&PaintCmd, Transform, Transform)> = Vec::new();
+    let mut text_stroke_stack: Vec<TextStrokePaint<'_>> = Vec::new();
+    let mut glyph_paint_stack: Vec<&super::display_list::GlyphPaint> = Vec::new();
+    let group_raster_owner = super::compositor::group_raster_owner();
+    // Validate files only when an admissible group needs them. This exclusive
+    // font borrow uses one snapshot; cheap scope checks reject later lazy changes.
+    let mut group_raster_fonts = None;
+    let mut group_raster_fonts_ready = false;
+    let mut pending_group_rasters = HashMap::new();
 
     // ── Viewport culling ────────────────────────────────────────────────────
     //
@@ -4009,43 +8596,63 @@ fn replay_commands_on_surface(
     let inv_scale = 1.0 / scale.max(0.001);
     let view_w = (pw as f32) * inv_scale;
     let view_h = (ph as f32) * inv_scale;
-    let (clip_left, clip_top, clip_right, clip_bottom) = if let Some(clip) = dirty_clip {
-        let margin = DIRTY_CULL_MARGIN;
-        (
-            clip.x - margin,
-            clip.y - margin,
-            clip.right() + margin,
-            clip.bottom() + margin,
-        )
-    } else {
-        (
-            -CULL_MARGIN,
-            -CULL_MARGIN,
-            view_w + CULL_MARGIN,
-            view_h + CULL_MARGIN,
-        )
-    };
-    let (vis_left, vis_top, vis_right, vis_bot) = if let Some(clip) = dirty_clip {
-        let margin = DIRTY_CULL_MARGIN;
-        (
-            scroll_x + clip.x - margin,
-            scroll_y + clip.y - margin,
-            scroll_x + clip.right() + margin,
-            scroll_y + clip.bottom() + margin,
-        )
-    } else {
-        (
-            scroll_x - CULL_MARGIN,
-            scroll_y - CULL_MARGIN,
-            scroll_x + view_w + CULL_MARGIN,
-            scroll_y + view_h + CULL_MARGIN,
-        )
-    };
+    let (clip_left, clip_top, clip_right, clip_bottom) =
+        if let Some(clip) = dirty_clip.filter(|_| !defer_filter_damage) {
+            let margin = DIRTY_CULL_MARGIN;
+            (
+                clip.x - margin,
+                clip.y - margin,
+                clip.right() + margin,
+                clip.bottom() + margin,
+            )
+        } else {
+            (
+                -CULL_MARGIN,
+                -CULL_MARGIN,
+                view_w + CULL_MARGIN,
+                view_h + CULL_MARGIN,
+            )
+        };
+    let (vis_left, vis_top, vis_right, vis_bot) =
+        if let Some(clip) = dirty_clip.filter(|_| !defer_filter_damage) {
+            let margin = DIRTY_CULL_MARGIN;
+            (
+                scroll_x + clip.x - margin,
+                scroll_y + clip.y - margin,
+                scroll_x + clip.right() + margin,
+                scroll_y + clip.bottom() + margin,
+            )
+        } else {
+            (
+                scroll_x - CULL_MARGIN,
+                scroll_y - CULL_MARGIN,
+                scroll_x + view_w + CULL_MARGIN,
+                scroll_y + view_h + CULL_MARGIN,
+            )
+        };
     let mut transform_depth = 0i32;
     let mut skip_clip_depth = 0u32;
     let profile_replay = crate::profile::is_enabled();
+    let mut last_damage_clip: Option<(u64, Option<SharedClipMask>)> = None;
+    #[cfg(test)]
+    let reuse_damage_clip = !DISABLE_DAMAGE_CLIP_REUSE.with(|flag| flag.get());
+    #[cfg(not(test))]
+    let reuse_damage_clip = true;
+    #[cfg(test)]
+    let fast_clip_dispatch = !DISABLE_CLIP_STACK_DISPATCH.with(|flag| flag.get());
+    #[cfg(not(test))]
+    let fast_clip_dispatch = true;
+    #[cfg(test)]
+    let skip_empty = !DISABLE_EMPTY_CLIP_SKIP.with(|flag| flag.get());
+    #[cfg(not(test))]
+    let skip_empty = true;
+    #[cfg(test)]
+    let reuse_command_bounds = !DISABLE_COMMAND_BOUNDS_REUSE.with(|flag| flag.get());
+    #[cfg(not(test))]
+    let reuse_command_bounds = true;
 
-    for cmd in commands {
+    let mut command_iter = commands.iter().enumerate();
+    while let Some((command_index, cmd)) = command_iter.next() {
         match cmd {
             PaintCmd::BeginFixedPosition => {
                 fixed_stack.push((ts, active_scroll_x, active_scroll_y, transform_depth));
@@ -4090,6 +8697,49 @@ fn replay_commands_on_surface(
             continue;
         }
 
+        // Clip-only operations cannot draw or change layer paint bounds. Avoid
+        // draw culling and damage-mask lookup for an unchanged mask or a pop.
+        // Empty masks retain the validated subtree-skip path below.
+        if fast_clip_dispatch {
+            let handled = match cmd {
+                PaintCmd::PushClip { rect, radius, radius_y } => {
+                    let parent = clip_mask_stack.last().and_then(|mask| mask.as_ref());
+                    if clip_preserves_current_mask(rect, radius, radius_y, ts, pw, ph, parent) {
+                        let _timing = profile_replay
+                            .then(|| crate::profile::span(crate::profile::Phase::RasterClip));
+                        if skip_empty && filter_stack.is_empty()
+                            && parent.is_some_and(|mask| clip_has_empty_effective_output(mask, dirty_clip, scale))
+                            && let Some(count) = empty_geometry_clip_interval(&commands[command_index + 1..])
+                        {
+                            command_iter.nth(count - 1);
+                            #[cfg(test)]
+                            EMPTY_CLIP_SKIPPED_COMMANDS.with(|total| total.set(total.get() + count));
+                        } else {
+                            let mask = parent.cloned();
+                            clip_stack.push(*rect);
+                            clip_mask_stack.push(mask);
+                        }
+                        true
+                    } else {
+                        false
+                    }
+                }
+                PaintCmd::PopClip => {
+                    let _timing = profile_replay
+                        .then(|| crate::profile::span(crate::profile::Phase::RasterClip));
+                    clip_stack.pop();
+                    clip_mask_stack.pop();
+                    true
+                }
+                _ => false,
+            };
+            if handled {
+                #[cfg(test)]
+                FAST_CLIP_STACK_COMMANDS.with(|total| total.set(total.get() + 1));
+                continue;
+            }
+        }
+
         match cmd {
             PaintCmd::PushTransform { .. } => transform_depth += 1,
             PaintCmd::PopTransform => transform_depth -= 1,
@@ -4121,12 +8771,32 @@ fn replay_commands_on_surface(
         // document-to-viewport transform, so drawing commands outside the
         // visible band can still be skipped. Stack commands themselves keep
         // returning `None` from `cmd_y_range`, preserving layer/clip balance.
-        if let Some(bounds) = cmd_bounds(cmd) {
+        let tight_text_bounds = filter_stack.is_empty() && text_stroke_stack.is_empty() && matches!(cmd,
+            PaintCmd::Text { decoration, .. }
+                if !decoration.underline && !decoration.overline && !decoration.strikethrough);
+        #[cfg(test)]
+        let tight_text_bounds = tight_text_bounds && !FULL_TEXT_LAYER_BOUNDS.with(|full| full.get());
+        let command_bounds = cmd_bounds(cmd).map(|bounds| {
+            if matches!(cmd, PaintCmd::Text { .. } | PaintCmd::TextShadow { .. }
+                | PaintCmd::ListMarker { marker_type: 3, .. })
+                && let Some(stroke) = text_stroke_stack.last()
+            {
+                let pad = stroke.outset();
+                Rect::new(bounds.x - pad, bounds.y - pad, bounds.w + 2.0 * pad, bounds.h + 2.0 * pad)
+            } else { bounds }
+        });
+        let early_command_bounds = command_bounds;
+        #[cfg(test)]
+        let early_command_bounds = if FULL_GAUGE_LAYER_BOUNDS.with(|full| full.get())
+            && matches!(cmd, PaintCmd::FormElement { tag, .. }
+                if tag == "progress" || tag == "meter")
+        { None } else { early_command_bounds };
+        if let Some(bounds) = early_command_bounds {
             // These commands include their full paint extent (including shadow
             // blur). Unlike glyph bounds, they need no extra neighboring tile.
             // A surrounding filter can spread pixels beyond that extent.
             let bounded_paint = filter_stack.is_empty()
-                && matches!(
+                && (matches!(
                     cmd,
                     PaintCmd::FillRect { .. }
                         | PaintCmd::Border { .. }
@@ -4134,51 +8804,130 @@ fn replay_commands_on_surface(
                         | PaintCmd::BackgroundImage { .. }
                         | PaintCmd::Gradient { .. }
                         | PaintCmd::BoxShadow { .. }
-                );
-            if bounded_paint {
+                ) || matches!(cmd, PaintCmd::FormElement { tag, .. }
+                    if tag == "progress" || tag == "meter"));
+            let outside = |bounds: Rect| if bounded_paint {
                 if let Some(bounds) = transformed_bounds_to_viewport(ts, bounds, scale) {
                     let clip = dirty_clip.unwrap_or(Rect::new(0.0, 0.0, view_w, view_h));
                     // Preserve one device pixel at edges for antialiasing.
-                    if rect_outside_view(
+                    rect_outside_view(
                         bounds,
                         clip.x - inv_scale,
                         clip.y - inv_scale,
                         clip.right() + inv_scale,
                         clip.bottom() + inv_scale,
-                    ) {
-                        continue;
-                    }
-                }
+                    )
+                } else { false }
             } else if transform_depth == 0 {
-                if rect_outside_view(bounds, vis_left, vis_top, vis_right, vis_bot) {
-                    continue;
-                }
+                rect_outside_view(bounds, vis_left, vis_top, vis_right, vis_bot)
             } else if let Some(bounds) = transformed_bounds_to_viewport(ts, bounds, scale) {
-                if rect_outside_view(bounds, clip_left, clip_top, clip_right, clip_bottom) {
+                rect_outside_view(bounds, clip_left, clip_top, clip_right, clip_bottom)
+            } else { false };
+            if outside(bounds) {
+                if !matches!(cmd, PaintCmd::Text { .. }) {
                     continue;
                 }
+                // Average advances cannot prove a text run invisible. Reuse
+                // canonical cached ink only on the proposed-rejection path;
+                // unsupported cases retain the painter's glyph-level clipping.
+                let ink = if filter_stack.is_empty() && text_stroke_stack.is_empty()
+                    && ts.kx == 0.0 && ts.ky == 0.0
+                    && ts.sx == ts.sy && ts.sx > 0.0
+                {
+                    text_ctx.as_mut().and_then(|(fonts, glyphs)| text_command_ink_bounds(
+                        cmd, fonts, glyphs, ts.sx, (-ts.tx / ts.sx, -ts.ty / ts.sy)))
+                } else { None };
+                if ink.is_some_and(outside) { continue; }
             }
         }
-        // Get the current clip mask (topmost on the stack)
-        let clip_mask = clip_mask_stack
-            .last()
-            .and_then(|m| m.as_ref())
-            .map(|m| m.mask.as_ref());
+        // Spatial filters sample geometry, not the dirty rectangle. Intersect
+        // damage only for unfiltered drawing and the outermost filter output.
+        let geometry_clip = clip_mask_stack.last().and_then(|m| m.as_ref());
+        let damage_clip = if defer_filter_damage && filter_stack.is_empty() {
+            let parent_id = geometry_clip.map_or(0, |mask| mask.id);
+            // The damage rectangle/surface is constant during this replay.
+            // Mask IDs identify immutable coverage, not mutable stack slots.
+            // Failed allocations still retry, matching the original path.
+            if !reuse_damage_clip || last_damage_clip.as_ref().is_none_or(|(id, mask)| {
+                *id != parent_id || mask.is_none()
+            }) {
+                #[cfg(test)]
+                DAMAGE_CLIP_LOOKUPS.with(|count| count.set(count.get() + 1));
+                let mask = dirty_clip.and_then(|clip| {
+                    clip_cache.rect(
+                        &clip, &[0.0; 4], &[0.0; 4], pw, ph,
+                        Transform::from_scale(scale, scale), geometry_clip,
+                    )
+                });
+                last_damage_clip = Some((parent_id, mask));
+            }
+            last_damage_clip.as_ref().and_then(|(_, mask)| mask.as_ref())
+        } else {
+            None
+        };
+        let paint_clip = damage_clip.or(geometry_clip);
+        // A synthetic damage mask must not select a different AA/blend path
+        // for a wholly contained draw that full tile replay paints unmasked.
+        // CSS clips and layers retain their canonical masks.
+        let contained_numeric_damage = dirty_clip.is_some()
+            && clip_stack.is_empty() && clip_mask_stack.len() == 1
+            && layer_stack.is_empty() && filter_stack.is_empty() && mask_stack.is_empty()
+            && match cmd {
+                PaintCmd::FillRect { rect, .. } => Some(*rect),
+                PaintCmd::FormElement { tag, rect, .. }
+                    if tag == "progress" || tag == "meter" => {
+                        // Gauge strokes the track edge. Include its centered
+                        // stroke before proving damage fully contains the draw.
+                        let support = crate::widgets::Gauge::BORDER_WIDTH / 2.0;
+                        Some(Rect::new(rect.x - support, rect.y - support,
+                            rect.w + 2.0 * support, rect.h + 2.0 * support))
+                    }
+                PaintCmd::Border { rect, widths, styles, .. }
+                    if styles.iter().all(|style| matches!(style, 0 | 1))
+                        && widths.iter().all(|width| width.is_finite() && *width >= 0.0)
+                        && widths[1] + widths[3] < rect.w && widths[0] + widths[2] < rect.h => Some(*rect),
+                // Outline rect already includes width/offset and is the outer
+                // ink bound of the same inset solid-border painter below.
+                PaintCmd::Outline { rect, width, style: 1, .. }
+                    if width.is_finite() && *width > 0.0
+                        && 2.0 * *width < rect.w && 2.0 * *width < rect.h => Some(*rect),
+                _ => None,
+            }.and_then(|rect| transformed_bounds_to_viewport(ts, rect, scale))
+                .zip(dirty_clip).is_some_and(|(bounds, clip)| {
+                    let fringe = 1.0 / scale;
+                    scale.is_finite() && scale > 0.0
+                        && [bounds.x, bounds.y, bounds.right(), bounds.bottom(),
+                            clip.x, clip.y, clip.right(), clip.bottom(), fringe]
+                            .iter().all(|value| value.is_finite())
+                        // Full replay already clips to the raster surface;
+                        // support beyond its edges cannot require a damage mask.
+                        && (bounds.x - fringe).max(0.0) >= clip.x
+                        && (bounds.y - fringe).max(0.0) >= clip.y
+                        && (bounds.right() + fringe).min(pw as f32 / scale) <= clip.right()
+                        && (bounds.bottom() + fringe).min(ph as f32 / scale) <= clip.bottom()
+                });
+        let paint_clip = if contained_numeric_damage { None } else { paint_clip };
+        let clip_mask = paint_clip.map(|m| m.mask.as_ref());
 
         // Stack commands are retained across viewport culling, but an opacity
         // group containing only culled draws has nothing to composite. Mark
         // ancestors too so nested masks/filters preserve their parent content.
-        if let Some(bounds) = cmd_bounds(cmd) {
+        let layer_command_bounds = if reuse_command_bounds { command_bounds } else { cmd_bounds(cmd) };
+        let gauge_bounds = matches!(cmd, PaintCmd::FormElement { tag, .. }
+            if tag == "progress" || tag == "meter");
+        #[cfg(test)]
+        let gauge_bounds = gauge_bounds && !FULL_GAUGE_LAYER_BOUNDS.with(|flag| flag.get());
+        if let Some(bounds) = layer_command_bounds.filter(|_| !tight_text_bounds) {
             let bounded = filter_stack.is_empty()
-                && matches!(
+                && (matches!(
                     cmd,
                     PaintCmd::FillRect { .. }
                         | PaintCmd::Border { .. }
                         | PaintCmd::Image { .. }
                         | PaintCmd::BackgroundImage { .. }
                         | PaintCmd::Gradient { .. }
-                );
-            let bounds = if bounded {
+                ) || gauge_bounds);
+            let mut bounds = if bounded {
                 transformed_bounds_to_viewport(ts, bounds, scale)
                     .map(|r| {
                         Rect::new(
@@ -4194,28 +8943,32 @@ fn replay_commands_on_surface(
                 // bounds; their layout boxes are not guaranteed paint extents.
                 Rect::new(0.0, 0.0, pw as f32, ph as f32)
             };
-            for layer in &mut layer_stack {
-                layer.has_content = true;
-                layer.paint_bounds = Some(match layer.paint_bounds {
-                    Some(old) => {
-                        let x = old.x.min(bounds.x);
-                        let y = old.y.min(bounds.y);
-                        Rect::new(
-                            x,
-                            y,
-                            old.right().max(bounds.right()) - x,
-                            old.bottom().max(bounds.bottom()) - y,
-                        )
-                    }
-                    None => bounds,
-                });
+            let clip_bounded = filter_stack.is_empty() && matches!(cmd,
+                PaintCmd::FillRect { .. } | PaintCmd::Border { .. } | PaintCmd::Image { .. }
+                | PaintCmd::BackgroundImage { .. } | PaintCmd::Gradient { .. }
+                | PaintCmd::Text { .. } | PaintCmd::TextShadow { .. } | PaintCmd::BoxShadow { .. })
+                || filter_stack.is_empty() && gauge_bounds;
+            #[cfg(test)]
+            let clip_bounded = clip_bounded && !FULL_CLIPPED_LAYER_BOUNDS.with(|full| full.get());
+            if clip_bounded && let Some(clip) = paint_clip {
+                let Some(region) = clip.coverage else { continue; };
+                let x = bounds.x.max(region.x() as f32);
+                let y = bounds.y.max(region.y() as f32);
+                let right = bounds.right().min(region.right() as f32);
+                let bottom = bounds.bottom().min(region.bottom() as f32);
+                if right <= x || bottom <= y { continue; }
+                bounds = Rect::new(x, y, right - x, bottom - y);
             }
+            mark_layer_content(&mut layer_stack, bounds);
+        } else if matches!(cmd, PaintCmd::FormElement { .. }) {
+            // An unbounded control is still a drawing command. Its glyph
+            // stroke has no proven extent, so an opacity layer must retain it.
+            mark_layer_content(&mut layer_stack, Rect::new(0.0, 0.0, pw as f32, ph as f32));
         }
 
         let _command_timing = if profile_replay {
             use crate::profile::Phase;
             let phase = match cmd {
-                PaintCmd::FillRect { .. } => Some(Phase::RasterFill),
                 PaintCmd::Image { .. }
                 | PaintCmd::BackgroundImage { .. }
                 | PaintCmd::BorderImage { .. } => Some(Phase::RasterImage),
@@ -4244,294 +8997,71 @@ fn replay_commands_on_surface(
         };
 
         match cmd {
-            PaintCmd::PushTextGradient { .. } => {
-                text_gradient_stack.push(cmd);
+            PaintCmd::PushTextGradient { space, .. } => {
+                let sampling = background_sampling_transform(*space, ts, scale,
+                    (scroll_x, scroll_y), fixed_viewport_scroll.unwrap_or((scroll_x, scroll_y)));
+                text_gradient_stack.push((cmd, sampling, ts));
             }
             PaintCmd::PopTextGradient => {
                 text_gradient_stack.pop();
+            }
+            PaintCmd::PushTextStroke { width, color, stroke_first } => {
+                text_stroke_stack.push(TextStrokePaint::compatibility(*width, *color, *stroke_first));
+            }
+            PaintCmd::PopTextStroke => { text_stroke_stack.pop(); }
+            PaintCmd::PushGlyphPaint { paint } => {
+                text_stroke_stack.push(glyph_stroke_override(text_stroke_stack.last().copied(), paint));
+                glyph_paint_stack.push(paint);
+            }
+            PaintCmd::PopGlyphPaint => {
+                text_stroke_stack.pop();
+                glyph_paint_stack.pop();
             }
             PaintCmd::FillRect {
                 rect,
                 color,
                 radius,
                 radius_y,
+            } | PaintCmd::BackgroundColor {
+                rect, color, radius, radius_y, ..
             } => {
                 let alpha = 1.0;
                 let c = apply_opacity(color, alpha);
-                let mut paint = Paint::default();
-                paint.set_color(to_sk_color(&c));
                 let target = layer_stack
                     .last_mut()
                     .map(|l| &mut l.pixmap)
                     .unwrap_or(pixmap);
-                let max_r = radius[0].max(radius[1]).max(radius[2]).max(radius[3]);
-                if max_r <= 0.5 && fill_opaque_aligned_rect(target, *rect, c, ts, clip_mask) {
-                    continue;
-                }
-                if max_r > 0.5 {
-                    if fill_opaque_rounded_rect_bands(
-                        target, *rect, c, *radius, *radius_y, ts, clip_mask,
-                    ) {
-                        continue;
-                    }
-                    if let Some(path) = rounded_rect_path_corners_xy(
-                        rect.x, rect.y, rect.w, rect.h, *radius, *radius_y,
-                    ) {
-                        target.fill_path(&path, &paint, FillRule::Winding, ts, clip_mask);
-                    }
-                } else if let Some(r) = SkRect::from_xywh(rect.x, rect.y, rect.w, rect.h) {
-                    target.fill_rect(r, &paint, ts, clip_mask);
+                if let Some(profile) = &mut fill_profile {
+                    let mut work = FillWork::default();
+                    let geometry_pixels = fill_area(*rect, ts, target.width(), target.height(), None);
+                    let support_pixels = fill_area(*rect, ts, target.width(), target.height(), paint_clip);
+                    work.batch.count(FillStat::GeometryPixels, geometry_pixels);
+                    work.batch.count(FillStat::SupportPixels, support_pixels);
+                    let started = std::time::Instant::now();
+                    paint_fill::<true>(target, *rect, c, *radius, *radius_y, ts, paint_clip,
+                        &mut FillInstrumentation { work: Some(&mut work) });
+                    let elapsed = started.elapsed();
+                    profile.add(&work, SlowFill {
+                        command: command_index,
+                        background_color: matches!(cmd, PaintCmd::BackgroundColor { .. }),
+                        route: work.route, elapsed, rect: *rect, transform: ts, alpha: c.a,
+                        radii: (*radius, *radius_y), target: (target.width(), target.height()),
+                        support: paint_clip.and_then(|clip| clip.coverage),
+                        geometry_pixels, support_pixels,
+                        raster_pixels: work.batch.stats[FillStat::RasterPixels as usize].count,
+                    });
+                } else {
+                    paint_fill::<false>(target, *rect, c, *radius, *radius_y, ts, paint_clip,
+                        &mut FillInstrumentation::default());
                 }
             }
 
             PaintCmd::Border {
-                rect,
-                widths,
-                colors,
-                styles,
-                radii,
-                radii_y,
-                opacity,
+                rect, widths, colors, styles, radii, radii_y, opacity,
             } => {
-                let alpha = *opacity;
-                let target = layer_stack
-                    .last_mut()
-                    .map(|l| &mut l.pixmap)
-                    .unwrap_or(pixmap);
-                let max_r = radii[0].max(radii[1]).max(radii[2]).max(radii[3]);
-
-                // Uniform border with border-radius → use stroked rounded rect
-                let uniform_width =
-                    widths[0] == widths[1] && widths[1] == widths[2] && widths[2] == widths[3];
-                let uniform_color =
-                    colors[0] == colors[1] && colors[1] == colors[2] && colors[2] == colors[3];
-                let uniform_style = styles.iter().all(|style| *style == styles[0]);
-
-                let collapsed_inner =
-                    rect.w <= widths[1] + widths[3] || rect.h <= widths[0] + widths[2];
-                let straight_segment = max_r <= 0.5
-                    && (0..4).filter(|&side| widths[side] > 0.0).count() == 1
-                    && (widths[0] > 0.0 && (rect.h - widths[0]).abs() < 0.01
-                        || widths[3] > 0.0 && (rect.w - widths[3]).abs() < 0.01);
-                if straight_segment {
-                    let side = if widths[0] > 0.0 { 0 } else { 3 };
-                    paint_straight_border_segment(
-                        target,
-                        *rect,
-                        styles[side],
-                        apply_opacity(&colors[side], alpha),
-                        side == 0,
-                        ts,
-                        clip_mask,
-                    );
-                } else if !collapsed_inner
-                    && uniform_width
-                    && uniform_color
-                    && uniform_style
-                    && styles[0] == 4
-                    && widths[0] >= 3.0
-                    && colors[0].a != 0
-                {
-                    let stripe = widths[0] / 3.0;
-                    let mut paint = Paint::default();
-                    paint.set_color(to_sk_color(&apply_opacity(&colors[0], alpha)));
-                    paint.anti_alias = true;
-                    let mut stroke = tiny_skia::Stroke::default();
-                    stroke.width = stripe;
-                    // Two stripes and their intervening gap occupy the used border width.
-                    for inset in [stripe / 2.0, widths[0] - stripe / 2.0] {
-                        if let Some(path) = rounded_rect_path_corners_xy(
-                            rect.x + inset,
-                            rect.y + inset,
-                            rect.w - inset * 2.0,
-                            rect.h - inset * 2.0,
-                            radii.map(|radius| (radius - inset).max(0.0)),
-                            radii_y.map(|radius| (radius - inset).max(0.0)),
-                        ) {
-                            target.stroke_path(&path, &paint, &stroke, ts, clip_mask);
-                        }
-                    }
-                } else if !collapsed_inner
-                    && uniform_width
-                    && uniform_color
-                    && uniform_style
-                    && matches!(styles[0], 2 | 3)
-                    && widths[0] > 0.0
-                    && colors[0].a != 0
-                {
-                    let half = widths[0] / 2.0;
-                    if let Some(path) = rounded_rect_path_corners_xy(
-                        rect.x + half,
-                        rect.y + half,
-                        rect.w - widths[0],
-                        rect.h - widths[0],
-                        radii.map(|radius| (radius - half).max(0.0)),
-                        radii_y.map(|radius| (radius - half).max(0.0)),
-                    ) {
-                        paint_patterned_border_path(
-                            target,
-                            &path,
-                            widths[0],
-                            styles[0],
-                            apply_opacity(&colors[0], alpha),
-                            ts,
-                            clip_mask,
-                        );
-                    }
-                } else if max_r > 0.5 && collapsed_inner {
-                    // Border-only shapes have no centerline to stroke. Keep
-                    // their side wedges and clip them to the rounded exterior.
-                    if let (Some(path), Some(mut mask)) = (
-                        rounded_rect_path_corners_xy(
-                            rect.x, rect.y, rect.w, rect.h, *radii, *radii_y,
-                        ),
-                        tiny_skia::Mask::new(pw, ph),
-                    ) {
-                        mask.fill_path(&path, FillRule::Winding, true, ts);
-                        if let Some(clip) = clip_mask {
-                            for (pixel, clip) in mask.data_mut().iter_mut().zip(clip.data()) {
-                                *pixel = ((*pixel as u16 * *clip as u16 + 127) / 255) as u8;
-                            }
-                        }
-                        for side in 0..4 {
-                            if widths[side] <= 0.0 || colors[side].a == 0 {
-                                continue;
-                            }
-                            if let Some(path) = border_side_path(*rect, *widths, side) {
-                                let mut paint = Paint::default();
-                                paint.set_color(to_sk_color(&apply_opacity(&colors[side], alpha)));
-                                target.fill_path(&path, &paint, FillRule::Winding, ts, Some(&mask));
-                            }
-                        }
-                    }
-                } else if max_r > 0.5
-                    && uniform_width
-                    && uniform_color
-                    && uniform_style
-                    && styles[0] == 1
-                    && widths[0] > 0.0
-                    && colors[0].a != 0
-                {
-                    let bw = widths[0];
-                    let half = bw / 2.0;
-                    // Inset the path by half the border width so the stroke straddles the edge
-                    if let Some(path) = rounded_rect_path_corners(
-                        rect.x + half,
-                        rect.y + half,
-                        rect.w - bw,
-                        rect.h - bw,
-                        (radii[0] - half).max(0.0),
-                        (radii[1] - half).max(0.0),
-                        (radii[2] - half).max(0.0),
-                        (radii[3] - half).max(0.0),
-                        (radii_y[0] - half).max(0.0),
-                        (radii_y[1] - half).max(0.0),
-                        (radii_y[2] - half).max(0.0),
-                        (radii_y[3] - half).max(0.0),
-                    ) {
-                        let mut paint = Paint::default();
-                        paint.set_color(to_sk_color(&apply_opacity(&colors[0], alpha)));
-                        paint.anti_alias = true;
-                        let mut stroke = tiny_skia::Stroke::default();
-                        stroke.width = bw;
-                        target.stroke_path(&path, &paint, &stroke, ts, clip_mask);
-                    }
-                } else if max_r > 0.5 && widths.iter().any(|w| *w > 0.0) {
-                    for side in 0..4 {
-                        let bw = widths[side];
-                        let color = colors[side];
-                        if bw <= 0.0 || color.a == 0 {
-                            continue;
-                        }
-                        let half = bw / 2.0;
-                        if let Some(path) = rounded_rect_side_path(
-                            side,
-                            rect.x + half,
-                            rect.y + half,
-                            rect.w - bw,
-                            rect.h - bw,
-                            [
-                                (radii[0] - half).max(0.0),
-                                (radii[1] - half).max(0.0),
-                                (radii[2] - half).max(0.0),
-                                (radii[3] - half).max(0.0),
-                            ],
-                            [
-                                (radii_y[0] - half).max(0.0),
-                                (radii_y[1] - half).max(0.0),
-                                (radii_y[2] - half).max(0.0),
-                                (radii_y[3] - half).max(0.0),
-                            ],
-                        ) {
-                            if matches!(styles[side], 2 | 3) {
-                                paint_patterned_border_path(
-                                    target,
-                                    &path,
-                                    bw,
-                                    styles[side],
-                                    apply_opacity(&color, alpha),
-                                    ts,
-                                    clip_mask,
-                                );
-                                continue;
-                            }
-                            let mut paint = Paint::default();
-                            paint.set_color(to_sk_color(&apply_opacity(&color, alpha)));
-                            paint.anti_alias = true;
-                            let mut stroke = tiny_skia::Stroke::default();
-                            stroke.width = bw;
-                            target.stroke_path(&path, &paint, &stroke, ts, clip_mask);
-                        }
-                    }
-                } else {
-                    for side in 0..4 {
-                        if widths[side] <= 0.0 || colors[side].a == 0 {
-                            continue;
-                        }
-                        if matches!(styles[side], 4..=8) && !collapsed_inner {
-                            paint_square_border_bands(
-                                target,
-                                *rect,
-                                *widths,
-                                side,
-                                styles[side],
-                                apply_opacity(&colors[side], alpha),
-                                ts,
-                                clip_mask,
-                            );
-                            continue;
-                        }
-                        if matches!(styles[side], 2 | 3) && !collapsed_inner {
-                            let half = widths[side] / 2.0;
-                            if let Some(path) = rounded_rect_side_path(
-                                side,
-                                rect.x + half,
-                                rect.y + half,
-                                rect.w - widths[side],
-                                rect.h - widths[side],
-                                [0.0; 4],
-                                [0.0; 4],
-                            ) {
-                                paint_patterned_border_path(
-                                    target,
-                                    &path,
-                                    widths[side],
-                                    styles[side],
-                                    apply_opacity(&colors[side], alpha),
-                                    ts,
-                                    clip_mask,
-                                );
-                            }
-                            continue;
-                        }
-                        if let Some(path) = border_side_path(*rect, *widths, side) {
-                            let mut paint = Paint::default();
-                            paint.set_color(to_sk_color(&apply_opacity(&colors[side], alpha)));
-                            paint.anti_alias = true;
-                            target.fill_path(&path, &paint, FillRule::Winding, ts, clip_mask);
-                        }
-                    }
-                }
+                let target = layer_stack.last_mut().map(|l| &mut l.pixmap).unwrap_or(pixmap);
+                paint_border(target, rect, widths, colors, styles, radii, radii_y,
+                    *opacity, ts, clip_mask);
             }
 
             PaintCmd::BorderImage {
@@ -4543,11 +9073,7 @@ fn replay_commands_on_surface(
                 fill_center,
                 data,
             } => {
-                let (rgba, iw, ih) = match data {
-                    ImageRef::Owned(d, w, h) => (d.as_slice(), *w, *h),
-                    ImageRef::Shared(d, w, h) => (d.as_slice(), *w, *h),
-                };
-                if iw == 0 || ih == 0 || rect.w <= 0.0 || rect.h <= 0.0 {
+                if rect.w <= 0.0 || rect.h <= 0.0 {
                     continue;
                 }
                 let target = layer_stack
@@ -4556,9 +9082,7 @@ fn replay_commands_on_surface(
                     .unwrap_or(pixmap);
                 draw_border_image_stretch(
                     target,
-                    rgba,
-                    iw,
-                    ih,
+                    data,
                     rect,
                     widths,
                     slices,
@@ -4571,10 +9095,12 @@ fn replay_commands_on_surface(
             }
 
             PaintCmd::Image { rect, data } => {
-                let (rgba, iw, ih) = match data {
-                    ImageRef::Owned(d, w, h) => (d.as_slice(), *w, *h),
-                    ImageRef::Shared(d, w, h) => (d.as_slice(), *w, *h),
-                };
+                if data.rendering() != crate::types::ImageRendering::Auto {
+                    let target = layer_stack.last_mut().map(|l| &mut l.pixmap).unwrap_or(pixmap);
+                    super::image_sampling::draw_image(target, data, *rect, ts, clip_mask);
+                    continue;
+                }
+                let (rgba, iw, ih) = data.parts();
                 if iw == 0 || ih == 0 || rect.w <= 0.0 || rect.h <= 0.0 {
                     continue;
                 }
@@ -4609,6 +9135,8 @@ fn replay_commands_on_surface(
             }
 
             PaintCmd::Text {
+                font_features,
+                font_synthesis,
                 x,
                 y,
                 text,
@@ -4623,32 +9151,40 @@ fn replay_commands_on_surface(
                 word_spacing,
                 small_caps,
                 decoration,
+                selection,
             } => {
-                let text_gradient = if color.a == 0 {
-                    text_gradient_stack
-                        .last()
-                        .and_then(|gradient| TextGradientSampler::new(gradient, ts))
-                } else {
-                    None
-                };
-                let phys_x = ts.sx * *x + ts.kx * *y + ts.tx;
-                let phys_y = ts.ky * *x + ts.sy * *y + ts.ty;
-
-                // Skip text that is wildly off-screen (handles text-indent:-9999px)
-                if phys_x < -20000.0
-                    || phys_x > (pw as f32 + 20000.0)
-                    || phys_y < -20000.0
-                    || phys_y > (ph as f32 + 20000.0)
-                {
-                    continue;
-                }
-
+                let fill_override = glyph_paint_stack.last().map(|paint|
+                    apply_opacity(&paint.fill.unwrap_or(*color), paint.fill_opacity));
+                let color = fill_override.as_ref().unwrap_or(color);
+                let text_gradient = text_gradient_stack
+                    .last()
+                    .and_then(|&(gradient, sampling, coverage)| {
+                        TextGradientSampler::with_clip_transform(gradient, sampling, coverage)
+                    });
                 if let Some((ref mut fs, ref mut sc)) = text_ctx {
                     let target = layer_stack
                         .last_mut()
                         .map(|l| &mut l.pixmap)
                         .unwrap_or(pixmap);
-                    if transform_stack.is_empty() {
+                    let selection_rects: Vec<Rect> = selection.as_ref().map(|selection| {
+                        selection.rects.iter().filter_map(|rect| {
+                            transformed_bounds_to_viewport(ts, *rect, 1.0)
+                        }).collect()
+                    }).unwrap_or_default();
+                    if let Some(selection) = selection {
+                        let mut paint = Paint::default();
+                        paint.set_color(selection.background.to_tiny_skia());
+                        for rect in selection.rects.iter() {
+                            if let Some(rect) = SkRect::from_xywh(rect.x, rect.y, rect.w, rect.h) {
+                                target.fill_rect(rect, &paint, ts, clip_mask);
+                            }
+                        }
+                    }
+                    let selected_glyphs = selection.as_ref().map(|selection| TextPaintSelection {
+                        rects: &selection_rects,
+                        foreground: selection.foreground,
+                    });
+                    let ink_bounds = if transform_stack.is_empty() {
                         let (text_scale, text_x, text_y) = transformed_text_origin(&ts, *x, *y);
                         draw_text_cmd_with_gradient(
                             target,
@@ -4671,9 +9207,12 @@ fn replay_commands_on_surface(
                             *small_caps,
                             clip_mask,
                             text_gradient.as_ref(),
+                            selected_glyphs,
                             None,
-                            None,
-                        );
+                            font_features.as_deref(),
+                            *font_synthesis,
+                            text_stroke_stack.last().copied(),
+                        )
                     } else {
                         draw_transformed_text_cmd(
                             target,
@@ -4696,7 +9235,36 @@ fn replay_commands_on_surface(
                             *word_spacing,
                             *small_caps,
                             clip_mask,
-                        );
+                            text_gradient_stack.last().copied(),
+                            selection.as_ref(),
+                            font_features.as_deref(),
+                            *font_synthesis,
+                            text_stroke_stack.last().copied(),
+                        )
+                    };
+                    if tight_text_bounds {
+                        for &bounds in &selection_rects {
+                            mark_layer_content(&mut layer_stack, bounds);
+                        }
+                    }
+                    if tight_text_bounds && let Some(mut bounds) = ink_bounds {
+                        #[cfg(test)]
+                        let clip_ink_bounds = !FULL_CLIPPED_LAYER_BOUNDS.with(|full| full.get());
+                        #[cfg(not(test))]
+                        let clip_ink_bounds = true;
+                        // Glyph placement includes ink outside the mask used by
+                        // the painter. Only its surviving device region can
+                        // contribute to these unfiltered opacity/blend layers.
+                        if clip_ink_bounds && let Some(clip) = paint_clip {
+                            let Some(region) = clip.coverage else { continue; };
+                            let x = bounds.x.max(region.x() as f32);
+                            let y = bounds.y.max(region.y() as f32);
+                            let right = bounds.right().min(region.right() as f32);
+                            let bottom = bounds.bottom().min(region.bottom() as f32);
+                            if right <= x || bottom <= y { continue; }
+                            bounds = Rect::new(x, y, right - x, bottom - y);
+                        }
+                        mark_layer_content(&mut layer_stack, bounds);
                     }
                 }
             }
@@ -4750,6 +9318,19 @@ fn replay_commands_on_surface(
                 } else {
                     clip_cache.rect(rect, radius, radius_y, pw, ph, ts, parent)
                 };
+                // Empty output is sufficient only for a closed interval of
+                // mask-honoring draws. Filters inside or enclosing the interval
+                // must retain their input samples outside damage.
+                if skip_empty && filter_stack.is_empty()
+                    && mask.as_ref().is_some_and(|mask| clip_has_empty_effective_output(mask, dirty_clip, scale))
+                    && let Some(count) = empty_geometry_clip_interval(&commands[command_index + 1..])
+                {
+                    clip_stack.pop();
+                    command_iter.nth(count - 1);
+                    #[cfg(test)]
+                    EMPTY_CLIP_SKIPPED_COMMANDS.with(|total| total.set(total.get() + count));
+                    continue;
+                }
                 clip_mask_stack.push(mask);
             }
             PaintCmd::PushClipPath { points, even_odd } => {
@@ -4842,10 +9423,111 @@ fn replay_commands_on_surface(
             PaintCmd::PushOpacity { alpha } => {
                 let _opacity_timing = crate::profile::is_enabled()
                     .then(|| crate::profile::span(crate::profile::Phase::RasterOpacityPush));
+                #[cfg(test)]
+                let skip_empty_opacity = !DISABLE_EMPTY_OPACITY_SKIP.with(|flag| flag.get());
+                #[cfg(not(test))]
+                let skip_empty_opacity = true;
+                if skip_empty_opacity && filter_stack.is_empty() && mask_stack.is_empty()
+                    && layer_stack.iter().all(|layer| layer.blend_mode == 0)
+                {
+                    let empty_output = *alpha == 0.0
+                        || geometry_clip.is_some_and(|mask| clip_has_empty_effective_output(mask, dirty_clip, scale));
+                    let output = dirty_clip.unwrap_or(Rect::new(0.0, 0.0, view_w, view_h));
+                    if let Some(count) = empty_simple_opacity_interval(
+                        &commands[command_index + 1..], ts, scale, output, empty_output,
+                    ) {
+                        command_iter.nth(count - 1);
+                        #[cfg(test)]
+                        EMPTY_OPACITY_WORK.with(|work| {
+                            let mut counts = work.get(); counts[2] += 1; work.set(counts);
+                        });
+                        continue;
+                    }
+                }
+                let retained_candidate = if group_raster_owner.is_some()
+                    && dirty_clip.is_none_or(|clip| clip.w > 0.0 && clip.h > 0.0
+                        && [clip.x, clip.y, clip.w, clip.h].into_iter().all(f32::is_finite))
+                    && filter_stack.is_empty() && mask_stack.is_empty()
+                    && text_gradient_stack.is_empty()
+                    && transform_overrides.is_none_or(|overrides| overrides.is_empty())
+                    && layer_stack.iter().all(|layer| layer.blend_mode == 0)
+                    && alpha.is_finite() && *alpha > 0.0 && scale.is_finite() && scale > 0.0
+                {
+                    retained_opacity_interval(&commands[command_index + 1..]).and_then(|(count, needs_fonts)| {
+                        let children = &commands[command_index + 1..command_index + count];
+                        // These pixels depend on the actual viewport, not only
+                        // this tile's raster origin in GroupRasterContext.
+                        if children.iter().any(|command| matches!(command,
+                            PaintCmd::Gradient { space: super::display_list::BackgroundPaintSpace::Viewport, .. }
+                            | PaintCmd::BackgroundImage { space: super::display_list::BackgroundPaintSpace::Viewport, .. }
+                            | PaintCmd::PushTextGradient { space: super::display_list::BackgroundPaintSpace::Viewport, .. })) {
+                            return None;
+                        }
+                        let mut context = super::compositor::GroupRasterContext {
+                            geometry: [0, pw, ph, scale.to_bits(),
+                                ts.sx.to_bits(), ts.kx.to_bits(), ts.ky.to_bits(), ts.sy.to_bits(),
+                                ts.tx.to_bits(), ts.ty.to_bits(), scroll_x.to_bits(), scroll_y.to_bits(),
+                                active_scroll_x.to_bits(), active_scroll_y.to_bits(),
+                                transform_depth as u32, fixed_stack.len() as u32],
+                            fonts: None,
+                            damage: dirty_clip.map(|clip| [clip.x, clip.y, clip.w, clip.h].map(f32::to_bits)),
+                            clip: geometry_clip.map(|mask| mask.mask.clone()),
+                        };
+                        // Command/clip budget first; completed region bytes are
+                        // checked on pop before allocating retained pixels.
+                        super::compositor::GroupRasterCache::admission_bytes(&context, children, 0)?;
+                        if needs_fonts {
+                            if !group_raster_fonts_ready {
+                                group_raster_fonts = text_ctx.as_ref()
+                                    .map(|(fonts, _)| super::compositor::group_raster_fonts(fonts));
+                                group_raster_fonts_ready = true;
+                            }
+                            context.fonts = group_raster_fonts;
+                        }
+                        if context.fonts.as_ref().is_some_and(|(scope, _)|
+                            text_ctx.as_ref().is_none_or(|(fonts, _)|
+                                *scope != crate::layout::inline_layout::font_paint_cache_scope(fonts))) {
+                            return None;
+                        }
+                        Some((context, children, count))
+                    })
+                } else { None };
+                if let Some((context, children, count)) = retained_candidate.as_ref()
+                    && let Some(retained) = group_raster_owner.as_ref()
+                        .and_then(|owner| owner.lock().ok()?.get(context, children))
+                    && let Some(source) = tiny_skia::PixmapRef::from_bytes(retained.surface.pixels(),
+                        retained.surface.dimensions().0, retained.surface.dimensions().1)
+                {
+                    if profile_replay {
+                        crate::profile::record_count(crate::profile::Phase::RasterOpacityCacheHit, 1);
+                    }
+                    if retained.has_content {
+                        if let Some(bounds) = retained.bounds {
+                            mark_layer_content(&mut layer_stack, bounds);
+                        }
+                        if let Some(region) = retained.region {
+                            let target = layer_stack.last_mut().map(|layer| &mut layer.pixmap).unwrap_or(pixmap);
+                            composite_opacity_pixels(target, source, retained.origin, alpha.clamp(0.0, 1.0), region);
+                        }
+                    }
+                    command_iter.nth(count - 1);
+                    continue;
+                }
+                if profile_replay && retained_candidate.is_some() {
+                    crate::profile::record_count(crate::profile::Phase::RasterOpacityCacheMiss, 1);
+                }
                 if let Some((mut layer_pixmap, dirty_region)) = opacity_surface_pool
                     .pop()
                     .or_else(|| Pixmap::new(pw, ph).map(|pm| (pm, None)))
                 {
+                    #[cfg(test)]
+                    EMPTY_OPACITY_WORK.with(|work| {
+                        let mut counts = work.get();
+                        counts[0] += 1;
+                        counts[1] += dirty_region.map_or(0, |region|
+                            u64::from(region.width()) * u64::from(region.height()));
+                        work.set(counts);
+                    });
                     if let Some(region) = dirty_region {
                         clear_layer_region(&mut layer_pixmap, region);
                     }
@@ -4856,6 +9538,15 @@ fn replay_commands_on_surface(
                         has_content: false,
                         paint_bounds: None,
                     });
+                    if let Some((context, children, _)) = retained_candidate {
+                        let replacement = command_index.checked_sub(1)
+                            .and_then(|index| match &commands[index] {
+                                PaintCmd::BeginStackingContext { node_id, .. } if *node_id != 0 =>
+                                    Some((*node_id, command_index)),
+                                _ => None,
+                            });
+                        pending_group_rasters.insert(layer_stack.len(), (context, children, replacement));
+                    }
                 }
             }
             PaintCmd::PopOpacity => {
@@ -4866,16 +9557,53 @@ fn replay_commands_on_surface(
                         .has_content
                         .then(|| layer_pixel_region(layer.paint_bounds, pw, ph))
                         .flatten();
+                    if let Some((context, children, replacement)) = pending_group_rasters.remove(&(layer_stack.len() + 1))
+                        && context.fonts.as_ref().is_none_or(|(scope, _)|
+                            text_ctx.as_ref().is_some_and(|(fonts, _)|
+                                *scope == crate::layout::inline_layout::font_paint_cache_scope(fonts)))
+                        && let Some(capture_region) = region
+                        && super::compositor::GroupRasterCache::admission_bytes(&context, children,
+                            (capture_region.width() as usize).saturating_mul(capture_region.height() as usize).saturating_mul(4)).is_some()
+                        && let Some(owner) = group_raster_owner.as_ref()
+                        && let Some(cropped) = layer.pixmap.clone_rect(capture_region)
+                        && let Ok(surface) = accelerate::RgbaSurface::new(Arc::new(cropped.take()),
+                            capture_region.width(), capture_region.height())
+                        && let Ok(mut cache) = owner.lock()
+                    {
+                        cache.insert_for_owner(context, children, super::compositor::GroupRaster {
+                            surface, origin: (capture_region.x(), capture_region.y()),
+                            bounds: layer.paint_bounds, region, has_content: layer.has_content,
+                        }, replacement);
+                    }
                     if !layer.has_content || layer.alpha == 0.0 {
                         opacity_surface_pool.push((layer.pixmap, region));
                         continue;
                     }
+                    let layer_depth = layer_stack.len();
                     let target = layer_stack
                         .last_mut()
                         .map(|l| &mut l.pixmap)
                         .unwrap_or(pixmap);
                     if let Some(region) = region {
+                        let sample = profile_replay
+                            .then(|| (crate::profile::epoch(), std::time::Instant::now()));
                         composite_opacity_region(target, &layer.pixmap, layer.alpha, region);
+                        if let Some((epoch, started)) = sample {
+                            let elapsed = started.elapsed();
+                            crate::profile::record_resource_for(
+                                epoch,
+                                "opacity-layer",
+                                &format!(
+                                    "command:{command_index} region:{},{},{}x{} surface:{pw}x{ph} alpha:{} depth:{layer_depth} scroll:{active_scroll_x},{active_scroll_y}",
+                                    region.x(), region.y(), region.width(), region.height(), layer.alpha,
+                                ),
+                                "bounded-composite",
+                                (region.width() as usize)
+                                    .saturating_mul(region.height() as usize)
+                                    .saturating_mul(4),
+                                elapsed,
+                            );
+                        }
                     }
                     opacity_surface_pool.push((layer.pixmap, region));
                 }
@@ -4904,10 +9632,30 @@ fn replay_commands_on_surface(
             }
 
             PaintCmd::PushFilter { filters } => {
-                if let Some(layer_pixmap) = Pixmap::new(pw, ph) {
-                    // Store filter ops encoded in the blend_mode field won't work,
-                    // so we store them separately via a filter_stack
-                    filter_stack.push(filters.clone());
+                if let Some(layer_pixmap) = filter_input_pool
+                    .take(pw, ph)
+                    .or_else(|| Pixmap::new(pw, ph))
+                {
+                    #[cfg(not(test))]
+                    filter_stack.push(filters.as_slice());
+                    #[cfg(test)]
+                    {
+                        let clone = CLONE_FILTER_OPS.with(|flag| flag.get());
+                        FILTER_OPS_WORK.with(|work| {
+                            let mut counts = work.get();
+                            counts[0] += 1;
+                            if clone && !filters.is_empty() {
+                                counts[1] += 1;
+                                counts[2] += filters.len() as u64;
+                            }
+                            work.set(counts);
+                        });
+                        filter_stack.push(if clone {
+                            std::borrow::Cow::Owned(filters.clone())
+                        } else {
+                            std::borrow::Cow::Borrowed(filters.as_slice())
+                        });
+                    }
                     layer_stack.push(Layer {
                         pixmap: layer_pixmap,
                         blend_mode: 254,
@@ -4915,37 +9663,83 @@ fn replay_commands_on_surface(
                         has_content: false,
                         paint_bounds: None,
                     });
+                    // Ancestor clips constrain the filtered result, not the
+                    // input samples. Clips inside this filter still affect input.
+                    filter_clip_depths.push(clip_mask_stack.len());
+                    clip_mask_stack.push(None);
                 }
             }
             PaintCmd::PopFilter => {
                 let filters = filter_stack.pop().unwrap_or_default();
+                if let Some(depth) = filter_clip_depths.pop() {
+                    clip_mask_stack.truncate(depth);
+                }
+                let output_clip = clip_mask_stack.last().and_then(|mask| mask.as_ref()).cloned();
                 if let Some(layer) = layer_stack.pop() {
                     if !layer.has_content {
+                        filter_input_pool.put(layer.pixmap, None);
                         continue;
                     }
                     let mut pm = layer.pixmap;
-                    if !pm.pixels().iter().any(|pixel| pixel.alpha() != 0) {
+                    let Some(alpha_region) = layer_alpha_region(&pm) else {
+                        filter_input_pool.put(pm, None);
                         continue;
+                    };
+                    let Some(region) =
+                        filter_region_for_alpha(pm.width(), pm.height(), &filters, alpha_region, scale)
+                    else {
+                        filter_input_pool.put(pm, Some(alpha_region));
+                        continue;
+                    };
+                    let (mut x, mut y) = (0, 0);
+                    let mut cropped_input = false;
+                    if (region.width() != pm.width() || region.height() != pm.height())
+                        && let Some(cropped) = pm.clone_rect(region)
+                    {
+                        // Recycle the untouched full input, not the cropped or
+                        // expanded filtered output. Its exact alpha extent is known.
+                        let input = std::mem::replace(&mut pm, cropped);
+                        filter_input_pool.put(input, Some(alpha_region));
+                        cropped_input = true;
+                        x = region.x();
+                        y = region.y();
                     }
-                    for (filter_type, value, dx, dy, color) in &filters {
-                        if *filter_type == 9 {
-                            crate::canvas::effects::drop_shadow(&mut pm, *dx, *dy, *value, *color);
-                        } else {
-                            apply_pixel_filter(&mut pm, *filter_type, *value);
-                        }
+                    let filtered = apply_completed_layer_filters(pm, &filters, scale, cropped_input);
+                    let output = filtered.pixmap();
+                    let damage = (defer_filter_damage && filter_stack.is_empty())
+                        .then_some(dirty_clip).flatten().map(|dirty| (dirty, scale));
+                    if let Some(bounds) = filter_composite_bounds(
+                        output, x, y, (pw, ph), output_clip.as_ref(), damage,
+                    ) {
+                        mark_layer_content(&mut layer_stack, bounds);
                     }
                     let target = layer_stack
                         .last_mut()
                         .map(|l| &mut l.pixmap)
                         .unwrap_or(pixmap);
-                    target.draw_pixmap(
-                        0,
-                        0,
-                        pm.as_ref(),
-                        &tiny_skia::PixmapPaint::default(),
-                        Transform::identity(),
-                        None,
-                    );
+                    if defer_filter_damage && filter_stack.is_empty() {
+                        if let Some(dirty) = dirty_clip {
+                            composite_filter_damage(target, output, x, y, dirty, scale,
+                                output_clip.as_ref().map(|mask| mask.mask.as_ref()));
+                        }
+                    } else {
+                        target.draw_pixmap(
+                            x,
+                            y,
+                            output.as_ref(),
+                            &tiny_skia::PixmapPaint::default(),
+                            Transform::identity(),
+                            output_clip.as_ref().map(|mask| mask.mask.as_ref()),
+                        );
+                    }
+                    if !cropped_input {
+                        // Full-surface/failure fallback filtered in place. Clear
+                        // its whole extent on reuse; no additional alpha scan.
+                        if let Some(pm) = filtered.into_owned() {
+                            let full = tiny_skia::IntRect::from_xywh(0, 0, pm.width(), pm.height());
+                            filter_input_pool.put(pm, full);
+                        }
+                    }
                 }
             }
             PaintCmd::BackdropFilter {
@@ -4958,21 +9752,11 @@ fn replay_commands_on_surface(
                     .last_mut()
                     .map(|l| &mut l.pixmap)
                     .unwrap_or(pixmap);
-                let margin = filters
-                    .iter()
-                    .fold(0.0_f32, |margin, (kind, value, dx, dy, _)| {
-                        if *kind == 0 {
-                            margin + value.max(0.0) * 4.0
-                        } else if *kind == 9 {
-                            margin + dx.abs().max(dy.abs()) + value.max(0.0) * 4.0
-                        } else {
-                            margin
-                        }
-                    });
+                let margin = filter_sampling_padding(filters, scale)
+                    .map_or(pw.max(ph) as f32, |(x, y)| x.max(y) as f32);
                 let Some(bounds) = transformed_bounds_to_viewport(ts, *rect, 1.0) else {
                     continue;
                 };
-                let margin = margin * scale;
                 let left = (bounds.x - margin).floor().clamp(0.0, pw as f32) as i32;
                 let top = (bounds.y - margin).floor().clamp(0.0, ph as f32) as i32;
                 let right = (bounds.right() + margin).ceil().clamp(0.0, pw as f32) as i32;
@@ -4980,28 +9764,15 @@ fn replay_commands_on_surface(
                 let Some(region) = tiny_skia::IntRect::from_ltrb(left, top, right, bottom) else {
                     continue;
                 };
-                let Some(mut backdrop) = target.clone_rect(region) else {
+                let Some(backdrop) = target.clone_rect(region) else {
                     continue;
                 };
-                for (filter_type, value, dx, dy, color) in filters {
-                    if *filter_type == 9 {
-                        crate::canvas::effects::drop_shadow(
-                            &mut backdrop,
-                            *dx,
-                            *dy,
-                            *value,
-                            *color,
-                        );
-                    } else {
-                        apply_pixel_filter(&mut backdrop, *filter_type, *value);
-                    }
-                }
-                let parent = clip_mask_stack.last().and_then(|entry| entry.as_ref());
-                let mask = clip_cache.rect(rect, radii, radii_y, pw, ph, ts, parent);
+                let backdrop = apply_completed_layer_filters(backdrop, filters, scale, true);
+                let mask = clip_cache.rect(rect, radii, radii_y, pw, ph, ts, paint_clip);
                 target.draw_pixmap(
                     left,
                     top,
-                    backdrop.as_ref(),
+                    backdrop.pixmap().as_ref(),
                     &tiny_skia::PixmapPaint::default(),
                     Transform::identity(),
                     mask.as_ref().map(|mask| mask.mask.as_ref()),
@@ -5018,17 +9789,18 @@ fn replay_commands_on_surface(
                 repeat_y_mode,
             } => {
                 if let Some(layer_pixmap) = Pixmap::new(pw, ph) {
-                    mask_stack.push(vec![MaskLayer {
+                    mask_stack.push((vec![MaskLayer {
                         clip: *rect,
                         no_clip: *no_clip,
                         origin: *origin,
                         tile: *tile,
                         data: Some(data.clone()),
+                        gradient: None,
                         luminance: *luminance,
                         repeat_x_mode: *repeat_x_mode,
                         repeat_y_mode: *repeat_y_mode,
                         composite: 0,
-                    }]);
+                    }], ts));
                     layer_stack.push(Layer {
                         pixmap: layer_pixmap,
                         blend_mode: 253,
@@ -5040,7 +9812,7 @@ fn replay_commands_on_surface(
             }
             PaintCmd::PushMaskGroup { layers } => {
                 if let Some(layer_pixmap) = Pixmap::new(pw, ph) {
-                    mask_stack.push(
+                    mask_stack.push((
                         layers
                             .iter()
                             .map(|mask| MaskLayer {
@@ -5049,13 +9821,15 @@ fn replay_commands_on_surface(
                                 origin: mask.origin,
                                 tile: mask.tile,
                                 data: mask.data.clone(),
+                                gradient: mask.gradient.clone(),
                                 luminance: mask.luminance,
                                 repeat_x_mode: mask.repeat_x_mode,
                                 repeat_y_mode: mask.repeat_y_mode,
                                 composite: mask.composite,
                             })
                             .collect(),
-                    );
+                        ts,
+                    ));
                     layer_stack.push(Layer {
                         pixmap: layer_pixmap,
                         blend_mode: 253,
@@ -5067,7 +9841,7 @@ fn replay_commands_on_surface(
             }
             PaintCmd::PopMask => {
                 if let Some(layer) = layer_stack.pop() {
-                    if let Some(masks) = mask_stack.pop() {
+                    if let Some((masks, mask_transform)) = mask_stack.pop() {
                         if !layer.has_content {
                             continue;
                         }
@@ -5075,19 +9849,29 @@ fn replay_commands_on_surface(
                             .last_mut()
                             .map(|l| &mut l.pixmap)
                             .unwrap_or(pixmap);
-                        composite_masked_layers(
+                        composite_masked_layers_with_transform(
                             target,
                             &layer.pixmap,
                             &masks,
+                            mask_transform,
                             scale,
-                            active_scroll_x,
-                            active_scroll_y,
                         );
                     }
                 }
             }
             PaintCmd::PushBlendMode { mode } => {
-                if let Some(layer_pixmap) = Pixmap::new(pw, ph) {
+                #[cfg(test)]
+                let reuse_surface = !FULL_BLEND_SURFACE.with(|full| full.get());
+                #[cfg(not(test))]
+                let reuse_surface = true;
+                if let Some((mut layer_pixmap, dirty_region)) = reuse_surface
+                    .then(|| blend_surface_pool.pop())
+                    .flatten()
+                    .or_else(|| Pixmap::new(pw, ph).map(|pm| (pm, None)))
+                {
+                    if let Some(region) = dirty_region {
+                        clear_layer_region(&mut layer_pixmap, region);
+                    }
                     layer_stack.push(Layer {
                         pixmap: layer_pixmap,
                         blend_mode: *mode,
@@ -5099,7 +9883,9 @@ fn replay_commands_on_surface(
             }
             PaintCmd::PopBlendMode => {
                 if let Some(layer) = layer_stack.pop() {
+                    let region = layer_alpha_region(&layer.pixmap);
                     if !layer.has_content {
+                        blend_surface_pool.push((layer.pixmap, region));
                         continue;
                     }
                     // Composite into the current stacking context, not always
@@ -5108,7 +9894,18 @@ fn replay_commands_on_surface(
                         .last_mut()
                         .map(|l| &mut l.pixmap)
                         .unwrap_or(pixmap);
-                    blend_composite(target, &layer.pixmap, layer.blend_mode);
+                    if let Some(region) = region {
+                        #[cfg(test)]
+                        let full_surface = FULL_BLEND_SURFACE.with(|full| full.get());
+                        #[cfg(not(test))]
+                        let full_surface = false;
+                        if full_surface {
+                            blend_composite(target, &layer.pixmap, layer.blend_mode);
+                        } else {
+                            blend_composite_region(target, &layer.pixmap, layer.blend_mode, region);
+                        }
+                    }
+                    blend_surface_pool.push((layer.pixmap, region));
                 }
             }
 
@@ -5178,19 +9975,14 @@ fn replay_commands_on_surface(
                         .map(|l| &mut l.pixmap)
                         .unwrap_or(pixmap);
                     if *blur > 0.0 {
-                        if transform_depth == 0
+                        #[cfg(test)]
+                        let allow_translated_cache =
+                            !LEGACY_TRANSLATED_SHADOW.with(|legacy| legacy.get());
+                        #[cfg(not(test))]
+                        let allow_translated_cache = true;
+                        if (transform_depth == 0 || allow_translated_cache)
                             && paint_cached_outer_shadow(
-                                target,
-                                *rect,
-                                sr,
-                                *radii,
-                                *radii_y,
-                                *blur,
-                                *spread,
-                                c,
-                                scale,
-                                active_scroll_x,
-                                active_scroll_y,
+                                target, *rect, sr, *radii, *radii_y, *blur, *spread, c, scale, ts,
                                 clip_mask,
                             )
                         {
@@ -5286,21 +10078,22 @@ fn replay_commands_on_surface(
                                     clear_outer_shadow_interior(
                                         &mut layer, *rect, *radii, *radii_y, local_ts,
                                     );
-                                    let layer = Arc::new(layer);
+                                    let (layer, offset) = compact_shadow_raster(layer);
+                                    let info = ShadowRasterInfo {
+                                        offset,
+                                        interior: shadow_transparent_interior(&layer, *rect, *radii, *radii_y, local_ts, offset),
+                                    };
                                     SHADOW_RASTER_CACHE.with(|cache| {
-                                        cache.borrow_mut().insert(key, layer.clone())
+                                        cache.borrow_mut().insert_with_info(key, layer.clone(), info)
                                     });
-                                    Some(layer)
+                                    Some((layer, info))
                                 });
-                                if let Some(layer) = layer {
-                                    target.draw_pixmap(
-                                        dev_left as i32,
-                                        dev_top as i32,
-                                        layer.as_ref().as_ref(),
-                                        &tiny_skia::PixmapPaint::default(),
-                                        Transform::identity(),
-                                        clip_mask,
-                                    );
+                                if let Some((layer, offset)) = layer {
+                                    let _shadow_blit = crate::profile::is_enabled()
+                                        .then(|| crate::profile::span(crate::profile::Phase::RasterShadowBlit));
+                                    draw_cached_shadow(target, &layer,
+                                        dev_left as i32 + offset.offset.0,
+                                        dev_top as i32 + offset.offset.1, offset.interior, clip_mask);
                                 }
                             }
                         } else if let Some(mut layer) = Pixmap::new(pw, ph) {
@@ -5355,7 +10148,9 @@ fn replay_commands_on_surface(
             PaintCmd::BeginFixedPosition | PaintCmd::EndFixedPosition => {}
 
             PaintCmd::Gradient {
+                space,
                 rect,
+                container,
                 clip,
                 repeat_x_mode,
                 repeat_y_mode,
@@ -5372,10 +10167,24 @@ fn replay_commands_on_surface(
                 opacity: grad_opacity,
                 blend_mode,
             } => {
-                use tiny_skia::{LinearGradient, Point as SkPoint, RadialGradient, SpreadMode};
                 if stops.is_empty() {
                     continue;
                 }
+                let sampling = background_sampling_transform(*space, ts, scale,
+                    (scroll_x, scroll_y), fixed_viewport_scroll.unwrap_or((scroll_x, scroll_y)));
+                let viewport_mask = (*space == super::display_list::BackgroundPaintSpace::Viewport)
+                    .then(|| clip_cache.rect(clip, radii, radii_y, pw, ph, ts, paint_clip)).flatten();
+                let sampling_clip = if *space == super::display_list::BackgroundPaintSpace::Viewport {
+                    let Some(clip) = background_sampling_clip(*clip, ts, sampling) else { continue; };
+                    clip
+                } else { *clip };
+                let clip = &sampling_clip;
+                let zero_radii = [0.0; 4];
+                let radii = if viewport_mask.is_some() { &zero_radii } else { radii };
+                let radii_y = if viewport_mask.is_some() { &zero_radii } else { radii_y };
+                let paint_clip = viewport_mask.as_ref().or(paint_clip);
+                let clip_mask = viewport_mask.as_ref().map(|mask| mask.mask.as_ref()).or(clip_mask);
+                let ts = sampling;
                 let a2 = 1.0;
                 let combined_opacity = a2 * grad_opacity;
                 // `pw`/`ph` name the pixmap here; keep them before the gradient
@@ -5388,108 +10197,86 @@ fn replay_commands_on_surface(
                     continue;
                 }
 
-                let repeating = matches!(*gradient_type, 3 | 4);
-                let (dx, dy, half) = linear_gradient_geometry(*rect, *angle, *direction);
-                let physical_length = if matches!(*gradient_type, 1 | 3) {
-                    transformed_vector_length(ts, dx * half * 2.0, dy * half * 2.0)
-                } else {
-                    transformed_vector_length(ts, *radial_radius_x, 0.0)
-                        .min(transformed_vector_length(ts, 0.0, *radial_radius_y))
-                };
-                let average = repeating
-                    .then(|| repeating_gradient_average(stops, physical_length))
-                    .flatten();
-                let origin = if repeating { stops[0].1 } else { 0.0 };
-                let (sk_stops, stop_extent) = if repeating {
-                    let extent = stops.last().unwrap().1 - origin;
-                    (
-                        raster_gradient_stop_range(
-                            stops,
-                            combined_opacity,
-                            origin,
-                            extent.max(f32::MIN_POSITIVE),
-                            false,
-                        ),
-                        extent,
-                    )
-                } else {
-                    raster_gradient_stops(stops, combined_opacity)
-                };
-                let spread = if repeating {
-                    SpreadMode::Repeat
-                } else {
-                    SpreadMode::Pad
-                };
+                let prepared = PreparedGradientShader::new(*rect, *gradient_type, *angle,
+                    *direction, (*radial_center_x, *radial_center_y),
+                    (*radial_radius_x, *radial_radius_y), stops, combined_opacity);
 
-                // The gradient image is the size of the POSITIONING area
-                // (`background-origin`) and is drawn once per tile, so its
-                // geometry is measured from each tile's own origin.
-                let shader_for = |px: f32, py: f32| -> Option<tiny_skia::Shader<'static>> {
-                    if let Some(color) = average {
-                        return Some(tiny_skia::Shader::SolidColor(tiny_skia::Color::from_rgba8(
-                            color.r,
-                            color.g,
-                            color.b,
-                            (color.a as f32 * combined_opacity).clamp(0.0, 255.0) as u8,
-                        )));
-                    }
-                    match gradient_type {
-                        1 | 3 => {
-                            // The gradient line (css-images-3 §3.4.1): it runs through
-                            // the centre of the box in the direction of `angle` — 0deg
-                            // points up, angles turn clockwise — and is long enough that
-                            // its perpendicular endpoints touch the two opposite corners.
-                            if half <= 0.0 {
-                                return None;
+                let visible = visible_background_area(*clip, mask_w, mask_h, ts);
+                let xs = background_axis_tiles(*repeat_x_mode, rect.x, pw,
+                    container.x, container.w, visible.x, visible.w);
+                let ys = background_axis_tiles(*repeat_y_mode, rect.y, ph,
+                    container.y, container.h, visible.y, visible.h);
+                if xs.len() == 0 || ys.len() == 0 { continue; }
+                let image_transform = Transform::from_scale(xs.tile / rect.w, ys.tile / rect.h)
+                    .post_concat(ts);
+                let average = prepared.average_for(image_transform);
+
+                // A tiny repeated CSS image can cover a large area. Rasterize
+                // one device-resolution tile and let the shader repeat it,
+                // instead of dropping the background at the tile-count limit.
+                const MIN_PATTERN_REPEAT_TILES: usize = 16;
+                let repeat_tiles = xs.len().saturating_mul(ys.len());
+                let scale_x = ts.sx.hypot(ts.ky);
+                let scale_y = ts.kx.hypot(ts.sy);
+                let minified = (xs.step > 0.0 && xs.period() * scale_x < 0.5)
+                    || (ys.step > 0.0 && ys.period() * scale_y < 0.5);
+                if repeat_tiles >= MIN_PATTERN_REPEAT_TILES && !minified
+                {
+                    let period_x = xs.period();
+                    let period_y = ys.period();
+                    let tile_w = (period_x * scale_x).ceil().max(1.0);
+                    let tile_h = (period_y * scale_y).ceil().max(1.0);
+                    // The cached mask owns the painting edge coverage. Filling
+                    // beyond that edge avoids applying its antialiasing twice.
+                    let fill = paint_visible_rect(mask_w, mask_h, ts).unwrap_or(*clip);
+                    let fill = xs.single_clip(ys.single_clip(fill, false), true);
+                    let tile_transform = Transform::from_scale(
+                        tile_w / period_x * xs.tile / rect.w,
+                        tile_h / period_y * ys.tile / rect.h);
+                    let mut pattern_transform = ts.pre_scale(period_x / tile_w, period_y / tile_h);
+                    pattern_transform.tx = (f64::from(ts.sx) * xs.first
+                        + f64::from(ts.kx) * ys.first + f64::from(ts.tx)) as f32;
+                    pattern_transform.ty = (f64::from(ts.ky) * xs.first
+                        + f64::from(ts.sy) * ys.first + f64::from(ts.ty)) as f32;
+                    const MAX_PATTERN_TILE_PIXELS: f32 = 1024.0 * 1024.0;
+                    if tile_w.is_finite() && tile_h.is_finite() && tile_transform.is_finite()
+                        && pattern_transform.invert().is_some()
+                        && tile_w * tile_h <= MAX_PATTERN_TILE_PIXELS
+                        && let Some(mut tile) = Pixmap::new(tile_w as u32, tile_h as u32)
+                        && let Some(shader) = prepared.shader_at(0.0, 0.0, average)
+                        && let Some(tile_rect) = SkRect::from_xywh(0.0, 0.0, rect.w, rect.h)
+                        && let Some(fill_rect) = SkRect::from_xywh(fill.x, fill.y, fill.w, fill.h)
+                    {
+                        tile.fill_rect(tile_rect, &Paint { shader, anti_alias: xs.step > f64::from(xs.tile)
+                            || ys.step > f64::from(ys.tile),
+                            ..Paint::default() }, tile_transform, None);
+                        let paint = Paint {
+                            shader: tiny_skia::Pattern::new(tile.as_ref(), tiny_skia::SpreadMode::Repeat,
+                                tiny_skia::FilterQuality::Bilinear, 1.0,
+                                pattern_transform),
+                            anti_alias: true,
+                            ..Paint::default()
+                        };
+                        let mask = clip_cache.rect(clip, radii, radii_y, mask_w, mask_h, ts, paint_clip);
+                        let mask = mask.as_ref().map(|mask| mask.mask.as_ref()).or(clip_mask);
+                        let mut blend_layer = if *blend_mode != 0 { Pixmap::new(mask_w, mask_h) } else { None };
+                        let target = blend_layer.as_mut()
+                            .or_else(|| layer_stack.last_mut().map(|layer| &mut layer.pixmap))
+                            .unwrap_or(pixmap);
+                        if xs.step > 0.0 && ys.step > 0.0 {
+                            if let Some(device_rect) = SkRect::from_xywh(0.0,0.0,mask_w as f32,mask_h as f32) {
+                                target.fill_rect(device_rect, &paint, Transform::identity(), mask);
                             }
-                            let cx = px + pw / 2.0;
-                            let cy = py + ph / 2.0;
-
-                            LinearGradient::new(
-                                SkPoint::from_xy(
-                                    cx + dx * half * (2.0 * origin - 1.0),
-                                    cy + dy * half * (2.0 * origin - 1.0),
-                                ),
-                                SkPoint::from_xy(
-                                    cx + dx * half * (2.0 * (origin + stop_extent) - 1.0),
-                                    cy + dy * half * (2.0 * (origin + stop_extent) - 1.0),
-                                ),
-                                sk_stops.clone(),
-                                spread,
-                                Transform::identity(),
-                            )
+                        } else if let Some(path) = PathBuilder::from_rect(fill_rect).transform(ts) {
+                            target.fill_path(&path, &paint, FillRule::Winding, Transform::identity(), mask);
                         }
-                        2 | 4 => {
-                            let cx = px + *radial_center_x;
-                            let cy = py + *radial_center_y;
-                            let rx = *radial_radius_x;
-                            let ry = *radial_radius_y;
-                            // A canonical unit circle avoids the backend's small-radius
-                            // rejection. Its transform carries the CSS ellipse geometry.
-                            let center = SkPoint::from_xy(0.0, 0.0);
-                            // Shift by whole periods so the concentric shader never
-                            // receives a negative radius, without changing its phase.
-                            let start_radius = if repeating {
-                                origin.rem_euclid(stop_extent) / stop_extent
-                            } else {
-                                0.0
-                            };
-                            let transform =
-                                Transform::from_scale(rx * stop_extent, ry * stop_extent)
-                                    .post_translate(cx, cy);
-                            RadialGradient::new(
-                                center,
-                                start_radius,
-                                center,
-                                start_radius + 1.0,
-                                sk_stops.clone(),
-                                spread,
-                                transform,
-                            )
+                        if let Some(layer) = blend_layer {
+                            let target = layer_stack.last_mut().map(|layer| &mut layer.pixmap).unwrap_or(pixmap);
+                            blend_composite(target, &layer, *blend_mode);
                         }
-                        _ => None,
+                        continue;
                     }
-                };
+                }
 
                 // Like any background image, the gradient TILES across the
                 // PAINTING area (`background-clip`) when `background-repeat`
@@ -5497,9 +10284,7 @@ fn replay_commands_on_surface(
                 // transparent border shows the next repetition, not a gap.
                 // Without repetition only the positioning area is painted, and
                 // either way nothing is drawn outside the painting area.
-                let xs = background_axis_tiles(*repeat_x_mode, rect.x, pw, clip.x, clip.w.max(0.0));
-                let ys = background_axis_tiles(*repeat_y_mode, rect.y, ph, clip.y, clip.h.max(0.0));
-                let tiled = xs.len() > 1 || ys.len() > 1;
+                let tiled = *repeat_x_mode != 0 || *repeat_y_mode != 0;
 
                 let [r_tl, r_tr, r_br, r_bl] = radii;
                 let max_r = (*r_tl).max(*r_tr).max(*r_br).max(*r_bl);
@@ -5507,88 +10292,56 @@ fn replay_commands_on_surface(
                 // exact. Several tiles share one mask instead: a per-tile path
                 // would round every internal tile edge as well.
                 let tile_mask = if tiled && max_r > 0.0 {
-                    clip_cache.rect(
-                        clip,
-                        radii,
-                        radii_y,
-                        mask_w,
-                        mask_h,
-                        ts,
-                        clip_mask_stack.last().and_then(|m| m.as_ref()),
-                    )
+                    clip_cache.rect(clip, radii, radii_y, mask_w, mask_h, ts, paint_clip)
                 } else {
                     None
                 };
                 let tile_mask_ref = tile_mask.as_ref().map(|m| m.mask.as_ref()).or(clip_mask);
 
-                // A degenerate positioning area next to a large painting area
-                // would spin here, so the tile count is capped.
-                const MAX_TILES: usize = 4096;
-                if xs.len().saturating_mul(ys.len()) > MAX_TILES {
+                // Oversized, minified or backend-incompatible cells use bounded device-space sampling,
+                // never an omitted background or work proportional to tile count.
+                if repeat_tiles > 4096 || minified {
+                    let mask = clip_cache.rect(clip, radii, radii_y, mask_w, mask_h, ts, paint_clip);
+                    let mask = mask.as_ref().map(|m| m.mask.as_ref()).or(clip_mask);
+                    let target = layer_stack.last_mut().map(|l| &mut l.pixmap).unwrap_or(pixmap);
+                    paint_dense_gradient(target, &prepared, &xs, &ys, *clip, ts, mask, *blend_mode);
                     continue;
                 }
 
-                for (ty, tile_h) in ys {
-                    for (tx, tile_w) in &xs {
+                let mut blend_layer = if *blend_mode != 0 { Pixmap::new(mask_w, mask_h) } else { None };
+                let target = blend_layer.as_mut()
+                    .or_else(|| layer_stack.last_mut().map(|l| &mut l.pixmap)).unwrap_or(pixmap);
+                for (ty, tile_h) in ys.iter() {
+                    for (tx, tile_w) in xs.iter() {
                         // Only the part of the tile inside the painting area is drawn.
                         let fx = tx.max(clip.x);
                         let fy = ty.max(clip.y);
-                        let fw = (tx + *tile_w).min(clip.right()) - fx;
+                        let fw = (tx + tile_w).min(clip.right()) - fx;
                         let fh = (ty + tile_h).min(clip.bottom()) - fy;
                         if fw > 0.0 && fh > 0.0 {
-                            if let Some(shader) = shader_for(*tx, ty) {
+                            if let Some(mut shader) = prepared.shader_at(0.0, 0.0, average) {
+                                shader.transform(Transform::from_scale(tile_w / rect.w, tile_h / rect.h)
+                                    .post_translate(tx, ty));
                                 let mut paint = Paint::default();
                                 paint.anti_alias = true;
                                 paint.shader = shader;
-                                if *blend_mode != 0 {
-                                    if let Some(mut layer) = Pixmap::new(mask_w, mask_h) {
-                                        if max_r > 0.0 && !tiled {
-                                            if let Some(path) = rounded_rect_path_corners(
-                                                fx, fy, fw, fh, *r_tl, *r_tr, *r_br, *r_bl,
-                                                radii_y[0], radii_y[1], radii_y[2], radii_y[3],
-                                            ) {
-                                                layer.fill_path(
-                                                    &path,
-                                                    &paint,
-                                                    FillRule::Winding,
-                                                    ts,
-                                                    clip_mask,
-                                                );
-                                            }
-                                        } else if let Some(r) = SkRect::from_xywh(fx, fy, fw, fh) {
-                                            layer.fill_rect(r, &paint, ts, tile_mask_ref);
-                                        }
-                                        let target = layer_stack
-                                            .last_mut()
-                                            .map(|l| &mut l.pixmap)
-                                            .unwrap_or(pixmap);
-                                        blend_composite(target, &layer, *blend_mode);
+                                if max_r > 0.0 && !tiled {
+                                    if let Some(path) = rounded_rect_path_corners(
+                                        fx, fy, fw, fh, *r_tl, *r_tr, *r_br, *r_bl, radii_y[0],
+                                        radii_y[1], radii_y[2], radii_y[3],
+                                    ) {
+                                        target.fill_path(&path, &paint, FillRule::Winding, ts, clip_mask);
                                     }
-                                } else {
-                                    let target = layer_stack
-                                        .last_mut()
-                                        .map(|l| &mut l.pixmap)
-                                        .unwrap_or(pixmap);
-                                    if max_r > 0.0 && !tiled {
-                                        if let Some(path) = rounded_rect_path_corners(
-                                            fx, fy, fw, fh, *r_tl, *r_tr, *r_br, *r_bl, radii_y[0],
-                                            radii_y[1], radii_y[2], radii_y[3],
-                                        ) {
-                                            target.fill_path(
-                                                &path,
-                                                &paint,
-                                                FillRule::Winding,
-                                                ts,
-                                                clip_mask,
-                                            );
-                                        }
-                                    } else if let Some(r) = SkRect::from_xywh(fx, fy, fw, fh) {
-                                        target.fill_rect(r, &paint, ts, tile_mask_ref);
-                                    }
+                                } else if let Some(r) = SkRect::from_xywh(fx, fy, fw, fh) {
+                                    target.fill_rect(r, &paint, ts, tile_mask_ref);
                                 }
                             }
                         }
                     }
+                }
+                if let Some(layer) = blend_layer {
+                    let target = layer_stack.last_mut().map(|l| &mut l.pixmap).unwrap_or(pixmap);
+                    blend_composite(target, &layer, *blend_mode);
                 }
             }
 
@@ -5596,30 +10349,18 @@ fn replay_commands_on_surface(
                 rect,
                 width,
                 color,
-                style: _,
+                style,
                 offset: _,
                 radii,
                 radii_y,
             } => {
-                let a2 = 1.0;
-                let mut paint = Paint::default();
-                paint.set_color(to_sk_color(&apply_opacity(color, a2)));
-                paint.anti_alias = true;
-                let mut stroke = tiny_skia::Stroke::default();
-                stroke.width = *width;
                 let (rx, ry) = reduce_corner_radii_xy(rect.w, rect.h, *radii, *radii_y);
-                if let Some(path) =
-                    rounded_rect_path_corners_xy(rect.x, rect.y, rect.w, rect.h, rx, ry)
-                {
-                    let target = layer_stack
-                        .last_mut()
-                        .map(|l| &mut l.pixmap)
-                        .unwrap_or(pixmap);
-                    target.stroke_path(&path, &paint, &stroke, ts, clip_mask);
-                }
+                let target = layer_stack.last_mut().map(|l| &mut l.pixmap).unwrap_or(pixmap);
+                paint_border(target, rect, &[*width; 4], &[*color; 4], &[*style; 4],
+                    &rx, &ry, 1.0, ts, clip_mask);
             }
 
-            PaintCmd::ResizeGrip { rect, color, mode } => {
+            PaintCmd::ResizeGrip { rect, color, mode, from_left } => {
                 let a2 = 1.0;
                 let mut paint = Paint::default();
                 paint.set_color(to_sk_color(&apply_opacity(color, a2)));
@@ -5641,8 +10382,11 @@ fn replay_commands_on_surface(
                     let draw_diag = *mode == 1 || *mode == 2 || *mode == 3;
                     if draw_diag {
                         for inset in [3.0_f32, 6.0, 9.0] {
-                            pb.move_to(right - inset, bottom - 1.0);
-                            pb.line_to(right - 1.0, bottom - inset);
+                            if inset >= size { continue; }
+                            let edge = if *from_left { rect.x } else { right };
+                            let sign = if *from_left { 1.0 } else { -1.0 };
+                            pb.move_to(edge + sign * inset, bottom - 1.0);
+                            pb.line_to(edge + sign, bottom - inset);
                         }
                     }
                     if let Some(path) = pb.finish() {
@@ -5669,6 +10413,8 @@ fn replay_commands_on_surface(
             }
 
             PaintCmd::ListMarker {
+                font_features,
+                font_synthesis,
                 marker_type,
                 text_align,
                 x,
@@ -5723,36 +10469,20 @@ fn replay_commands_on_surface(
                     }
                     3 => {
                         // text marker
+                        let c = glyph_paint_stack.last().map_or(c, |paint|
+                            apply_opacity(&paint.fill.unwrap_or(c), paint.fill_opacity));
                         if let Some((ref mut fs, ref mut sc)) = text_ctx {
-                            let marker_x = if *text_align == crate::types::TextAlign::Right {
-                                let width =
-                                    crate::layout::inline_layout::measure_text_width_fs_attrs(
-                                        fs,
-                                        text,
-                                        *font_size,
-                                        cosmic_text::Weight(*font_weight),
-                                        match font_style {
-                                            1 => CTextStyle::Italic,
-                                            2 => CTextStyle::Oblique,
-                                            _ => CTextStyle::Normal,
-                                        },
-                                        1.0,
-                                        font_family,
-                                        crate::layout::inline_layout::stretch_from_percent(100.0),
-                                    );
-                                x - width
-                            } else {
-                                *x
-                            };
-                            let (text_scale, text_x, text_y) =
-                                transformed_text_origin(&ts, marker_x, *y);
-                            draw_text_cmd(
+                            let marker_x = list_marker_text_x(fs, *x, *text_align, text,
+                                font_family, *font_size, *font_weight, *font_style,
+                                font_features.as_deref());
+                            draw_transformed_text_cmd(
                                 target,
                                 *fs,
                                 *sc,
-                                text_scale,
-                                text_x,
-                                text_y,
+                                scale,
+                                ts,
+                                marker_x,
+                                *y,
                                 text,
                                 font_family,
                                 *font_size,
@@ -5766,29 +10496,34 @@ fn replay_commands_on_surface(
                                 0.0,
                                 false,
                                 clip_mask,
+                                None,
+                                None,
+                                font_features.as_deref(),
+                                *font_synthesis,
+                                text_stroke_stack.last().copied(),
                             );
                         }
                     }
                     4 => {
                         let side = (*size).max(*font_size * 0.75);
                         if let Some(image) = image {
-                            let (rgba, iw, ih) = match image {
-                                ImageRef::Owned(d, w, h) => (d.as_slice(), *w, *h),
-                                ImageRef::Shared(d, w, h) => (d.as_slice(), *w, *h),
-                            };
+                            let (rgba, iw, ih) = image.parts();
                             if iw > 0 && ih > 0 {
                                 if let Some(img_pixmap) =
                                     tiny_skia::PixmapRef::from_bytes(rgba, iw, ih)
                                 {
                                     let img_ts = ts.pre_translate(*x, *y);
-                                    target.draw_pixmap(
+                                    if image.rendering() != crate::types::ImageRendering::Auto {
+                                        super::image_sampling::draw_image(target, image,
+                                            Rect::new(*x, *y, iw as f32, ih as f32), ts, clip_mask);
+                                    } else { target.draw_pixmap(
                                         0,
                                         0,
                                         img_pixmap,
                                         &tiny_skia::PixmapPaint::default(),
                                         img_ts,
                                         clip_mask,
-                                    );
+                                    ); }
                                 }
                             }
                         } else {
@@ -5804,6 +10539,8 @@ fn replay_commands_on_surface(
             }
 
             PaintCmd::FormElement {
+                progress_animation,
+                font_synthesis,
                 tag,
                 input_type,
                 rect,
@@ -5814,6 +10551,7 @@ fn replay_commands_on_surface(
                 font_family,
                 color,
                 text_indent,
+                accent_color,
                 text_align,
                 direction,
                 placeholder_color,
@@ -5823,7 +10561,10 @@ fn replay_commands_on_surface(
                 file_button_background,
                 file_button_font_size,
                 file_button_font_weight,
+                file_button_font_synthesis,
+                file_button_typography,
                 file_button_font_family,
+                file_button_font_features,
                 checked,
                 value,
                 placeholder,
@@ -5831,6 +10572,7 @@ fn replay_commands_on_surface(
                 text_selection,
                 appearance_none,
                 vertical,
+                slider_orientation,
                 options,
                 selected,
                 selected_all,
@@ -5843,7 +10585,8 @@ fn replay_commands_on_surface(
                     crate::types::ComputedStyle::INITIAL_FONT_STRETCH_PERCENT,
                     |style| style.font_stretch,
                 );
-                let (form_scale, rect) = transformed_axis_aligned_rect(&ts, *rect);
+                let local_rect = *rect;
+                let (form_scale, rect) = transformed_axis_aligned_rect(&ts, local_rect);
                 let scale = form_scale;
                 let target = layer_stack
                     .last_mut()
@@ -5870,7 +10613,13 @@ fn replay_commands_on_surface(
                         let mut cb = crate::widgets::Checkbox::new("");
                         cb.checked = *checked;
                         cb.size = sz;
-                        cb.paint(target, bx, by, scale);
+                        if *checked && let Some(accent) = accent_color {
+                            let rgba = (accent.r, accent.g, accent.b, accent.a);
+                            cb.colors.background = rgba;
+                            cb.colors.border = rgba;
+                            cb.colors.foreground = crate::widgets::accent_contrast(*accent);
+                        }
+                        cb.paint_with_mask(target, bx, by, scale, clip_mask);
                     }
                     ("input", "radio") => {
                         if *appearance_none {
@@ -5883,7 +10632,11 @@ fn replay_commands_on_surface(
                         let mut rb = crate::widgets::Radio::new("");
                         rb.selected = *checked;
                         rb.size = sz;
-                        rb.paint(target, bx, by, scale);
+                        if *checked && let Some(accent) = accent_color {
+                            rb.colors.foreground = (accent.r, accent.g, accent.b, accent.a);
+                            rb.colors.border = rb.colors.foreground;
+                        }
+                        rb.paint_with_mask(target, bx, by, scale, clip_mask);
                     }
                     // **A LIST BOX, not a dropdown** — HTML §4.10.7: a
                     // `<select>` with `size` above one, or `multiple`, shows
@@ -5917,6 +10670,7 @@ fn replay_commands_on_surface(
                             let mut gauge =
                                 crate::widgets::Gauge::new((state.value / state.max) as f32);
                             gauge.indeterminate = state.indeterminate;
+                            gauge.animation_sample = *progress_animation;
                             gauge
                         } else {
                             let state = crate::html::forms::meter_state(attr);
@@ -5931,10 +10685,22 @@ fn replay_commands_on_surface(
                             );
                             gauge
                         };
-                        gauge.width = rect.w;
-                        gauge.height = rect.h;
-                        gauge.rtl = *direction == crate::types::Direction::RTL;
-                        gauge.paint_with_clip(target, rect.x, rect.y, scale, clip_mask);
+                        let affine = ts.kx != 0.0 || ts.ky != 0.0 || ts.sx != ts.sy
+                            || ts.sx <= 0.0 || ts.sy <= 0.0;
+                        let gauge_rect = if affine { local_rect } else { rect };
+                        gauge.width = gauge_rect.w;
+                        if tag == "progress"
+                            && let Some(accent) = accent_color
+                        {
+                            gauge.colors.accent = (accent.r, accent.g, accent.b, accent.a);
+                        }
+                        gauge.height = gauge_rect.h;
+                        (gauge.vertical, gauge.rtl) = slider_orientation.axes(*vertical, *direction);
+                        if affine {
+                            gauge.paint_with_transform(target, gauge_rect.x, gauge_rect.y, ts, clip_mask);
+                        } else {
+                            gauge.paint_with_clip(target, gauge_rect.x, gauge_rect.y, scale, clip_mask);
+                        }
                     }
                     // A list box is decided by DISPLAY SIZE (HTML §15.5.16),
                     // which defaults to 4 under `multiple` and 1 otherwise.
@@ -5992,7 +10758,7 @@ fn replay_commands_on_surface(
                                 text_color = crate::types::Color::rgba(255, 255, 255, 255);
                             }
                             if let Some((ref mut fs, ref mut sc)) = text_ctx {
-                                draw_text_cmd(
+                                draw_control_text_features(
                                     target,
                                     *fs,
                                     *sc,
@@ -6012,6 +10778,9 @@ fn replay_commands_on_surface(
                                     0.0,
                                     false,
                                     clip_mask,
+                                    value_typography.as_deref().and_then(|style| style.font_features.as_deref()),
+                                    value_typography.as_deref().map_or(*font_synthesis, |style| style.font_synthesis),
+                                    value_typography.as_deref(),
                                 );
                             }
                         }
@@ -6043,7 +10812,7 @@ fn replay_commands_on_surface(
                             pw,
                             ph,
                             Transform::from_scale(scale, scale),
-                            clip_mask_stack.last().and_then(|mask| mask.as_ref()),
+                            paint_clip,
                         );
                         if !*appearance_none {
                             // Draw dropdown chevron arrow using the element's text color
@@ -6077,7 +10846,7 @@ fn replay_commands_on_surface(
                                 let text_y = rect.y + (rect.h - line_h).max(0.0) / 2.0;
                                 let text_x = if rtl {
                                     let width =
-                                        crate::layout::inline_layout::measure_text_width_fs_attrs(
+                                        crate::layout::inline_layout::measure_text_width_fs_attrs_features(
                                             fs,
                                             display_text,
                                             *font_size,
@@ -6086,12 +10855,13 @@ fn replay_commands_on_surface(
                                             scale,
                                             font_family,
                                             cosmic_text::Stretch::Normal,
+                                            value_typography.as_deref().and_then(|style| style.font_features.as_deref()),
                                         );
                                     label_rect.right() - width
                                 } else {
                                     label_rect.x
                                 };
-                                draw_text_cmd(
+                                draw_control_text_features(
                                     target,
                                     *fs,
                                     *sc,
@@ -6114,6 +10884,9 @@ fn replay_commands_on_surface(
                                         .as_ref()
                                         .map(|mask| mask.mask.as_ref())
                                         .or(clip_mask),
+                                    value_typography.as_deref().and_then(|style| style.font_features.as_deref()),
+                                    value_typography.as_deref().map_or(*font_synthesis, |style| style.font_synthesis),
+                                    value_typography.as_deref(),
                                 );
                             }
                         }
@@ -6143,7 +10916,7 @@ fn replay_commands_on_surface(
                                 let c = apply_opacity(color, a2);
                                 let line_h = *font_size * 1.2;
                                 let text_y = rect.y + (rect.h - line_h).max(0.0) / 2.0;
-                                draw_text_cmd(
+                                draw_control_text_features(
                                     target,
                                     *fs,
                                     *sc,
@@ -6163,6 +10936,9 @@ fn replay_commands_on_surface(
                                     0.0,
                                     false,
                                     clip_mask,
+                                    value_typography.as_deref().and_then(|style| style.font_features.as_deref()),
+                                    value_typography.as_deref().map_or(*font_synthesis, |style| style.font_synthesis),
+                                    value_typography.as_deref(),
                                 );
                             }
                         }
@@ -6203,7 +10979,7 @@ fn replay_commands_on_surface(
                         }
                         if let Some((ref mut fs, ref mut sc)) = text_ctx {
                             let button_color = apply_opacity(file_button_color, a2);
-                            draw_text_cmd(
+                            draw_control_text_features(
                                 target,
                                 *fs,
                                 *sc,
@@ -6223,6 +10999,9 @@ fn replay_commands_on_surface(
                                 0.0,
                                 false,
                                 clip_mask,
+                                file_button_font_features.as_deref(),
+                                *file_button_font_synthesis,
+                                file_button_typography.as_deref(),
                             );
                             // ⛔ The empty case is a LABEL, not the value: a
                             // file control with nothing chosen has `value ==
@@ -6236,7 +11015,7 @@ fn replay_commands_on_surface(
                             let line_h = *font_size * 1.2;
                             let text_y = rect.y + (rect.h - line_h).max(0.0) / 2.0;
                             let c = apply_opacity(color, a2);
-                            draw_text_cmd(
+                            draw_control_text_features(
                                 target,
                                 *fs,
                                 *sc,
@@ -6256,6 +11035,9 @@ fn replay_commands_on_surface(
                                 0.0,
                                 false,
                                 clip_mask,
+                                value_typography.as_deref().and_then(|style| style.font_features.as_deref()),
+                                value_typography.as_deref().map_or(*font_synthesis, |style| style.font_synthesis),
+                                value_typography.as_deref(),
                             );
                         }
                     }
@@ -6359,11 +11141,9 @@ fn replay_commands_on_surface(
                                     typography.map_or(0.0, |style| style.letter_spacing);
                                 let word_spacing =
                                     typography.map_or(0.0, |style| style.word_spacing);
-                                let c = if value.is_empty() {
-                                    apply_opacity(placeholder_color, a2 * placeholder_alpha)
-                                } else {
-                                    apply_opacity(color, a2)
-                                };
+                                let current = if value.is_empty() { *placeholder_color } else { *color };
+                                let paint_opacity = a2 * placeholder_alpha;
+                                let (c, text_stroke) = control_text_paint(typography, current, paint_opacity);
                                 // Vertically center the text in the element
                                 let line_h = match typography {
                                     Some(style) => style.used_line_height(
@@ -6374,10 +11154,17 @@ fn replay_commands_on_surface(
                                             ),
                                     ),
                                     _ => {
-                                        crate::layout::inline_layout::font_metrics(
+                                        crate::layout::inline_layout::font_metrics_for_attrs(
                                             Some(*fs),
                                             text_font_family,
                                             text_font_size,
+                                            cosmic_text::Weight(text_font_weight),
+                                            match text_font_style {
+                                                1 => CTextStyle::Italic,
+                                                2 => CTextStyle::Oblique,
+                                                _ => CTextStyle::Normal,
+                                            },
+                                            crate::layout::inline_layout::stretch_from_percent(text_font_stretch),
                                         )
                                         .2
                                     }
@@ -6385,14 +11172,14 @@ fn replay_commands_on_surface(
                                 let text_y = if tag == "textarea" {
                                     rect.y
                                 } else {
-                                    rect.y + (rect.h - line_h).max(0.0) / 2.0
+                                    rect.y + (rect.h - line_h) / 2.0
                                 };
                                 let text_w = if typography
                                     .is_some_and(|style| style.layout.is_some())
                                 {
                                     0.0
                                 } else {
-                                    crate::layout::inline_layout::measure_text_width_fs_attrs(
+                                    crate::layout::inline_layout::measure_text_width_fs_attrs_features(
                                         fs,
                                         display_text,
                                         text_font_size,
@@ -6407,6 +11194,7 @@ fn replay_commands_on_surface(
                                         crate::layout::inline_layout::stretch_from_percent(
                                             text_font_stretch,
                                         ),
+                                        typography.and_then(|style| style.font_features.as_deref()),
                                     ) + letter_spacing
                                         * display_text.chars().count().saturating_sub(1) as f32
                                         + word_spacing
@@ -6437,7 +11225,7 @@ fn replay_commands_on_surface(
                                     pw,
                                     ph,
                                     Transform::from_scale(scale, scale),
-                                    clip_mask_stack.last().and_then(|mask| mask.as_ref()),
+                                    paint_clip,
                                 );
                                 let value_clip = control_clip
                                     .as_ref()
@@ -6482,8 +11270,10 @@ fn replay_commands_on_surface(
                                         }
                                     }
                                 }
-                                if let Some(shadow) =
-                                    typography.and_then(|style| style.shadow.as_ref())
+                                for shadow in typography
+                                    .map_or(&[][..], |style| style.shadow.as_ref())
+                                    .iter()
+                                    .rev()
                                 {
                                     paint_text_shadow(
                                         target,
@@ -6493,6 +11283,8 @@ fn replay_commands_on_surface(
                                         text_x + shadow.offset_x,
                                         text_y + shadow.offset_y,
                                         &ShadowText {
+                                            font_features: typography.and_then(|style| style.font_features.as_deref()),
+                                            font_synthesis: typography.map_or(*font_synthesis, |style| style.font_synthesis),
                                             text: display_text,
                                             font_family: text_font_family,
                                             font_size: text_font_size,
@@ -6509,6 +11301,7 @@ fn replay_commands_on_surface(
                                             word_spacing,
                                             small_caps: false,
                                             layout: typography.and_then(|style| style.layout),
+                                            stroke: control_text_paint(typography, current, 1.0).1,
                                         },
                                         clip_mask,
                                         transform_depth == 0,
@@ -6556,6 +11349,9 @@ fn replay_commands_on_surface(
                                         foreground: selection.foreground,
                                     }),
                                     typography.and_then(|style| style.layout),
+                                    typography.and_then(|style| style.font_features.as_deref()),
+                                    typography.map_or(*font_synthesis, |style| style.font_synthesis),
+                                    text_stroke,
                                 );
                             }
                         }
@@ -6573,6 +11369,9 @@ fn replay_commands_on_surface(
                         }
                     }
                     ("input", "range") => {
+                        if *appearance_none {
+                            continue;
+                        }
                         // Use Slider widget
                         // ⛔ The SPEC's number parser, the same one the click
                         // path uses. Rust's `parse` rejects the trailing junk
@@ -6603,7 +11402,11 @@ fn replay_commands_on_surface(
                         let mut slider = crate::widgets::Slider::new(min, max, val);
                         slider.width = rect.w;
                         slider.height = rect.h;
-                        slider.vertical = *vertical;
+                        (slider.vertical, slider.reversed) = slider_orientation.axes(*vertical, *direction);
+                        if let Some(accent) = accent_color {
+                            slider.colors.accent = (accent.r, accent.g, accent.b, accent.a);
+                            slider.colors.background = slider.colors.accent;
+                        }
                         slider.paint(target, rect.x, rect.y, scale);
                     }
                     // `<button>` takes its label from its CHILDREN, which the
@@ -6628,7 +11431,7 @@ fn replay_commands_on_surface(
                         if !label.is_empty() {
                             if let Some((ref mut fs, ref mut sc)) = text_ctx {
                                 let text_w =
-                                    crate::layout::inline_layout::measure_text_width_fs_attrs(
+                                    crate::layout::inline_layout::measure_text_width_fs_attrs_features(
                                         fs,
                                         label,
                                         *font_size,
@@ -6637,6 +11440,7 @@ fn replay_commands_on_surface(
                                         scale,
                                         font_family,
                                         crate::layout::inline_layout::stretch_from_percent(100.0),
+                                        value_typography.as_deref().and_then(|style| style.font_features.as_deref()),
                                     );
                                 let line_h = *font_size * 1.2;
                                 let c = apply_opacity(color, a2);
@@ -6645,7 +11449,7 @@ fn replay_commands_on_surface(
                                 if label_x + text_w <= rect.x || label_x >= rect.x + rect.w {
                                     continue;
                                 }
-                                draw_text_cmd(
+                                draw_control_text_features(
                                     target,
                                     *fs,
                                     *sc,
@@ -6665,6 +11469,9 @@ fn replay_commands_on_surface(
                                     0.0,
                                     false,
                                     clip_mask,
+                                    value_typography.as_deref().and_then(|style| style.font_features.as_deref()),
+                                    value_typography.as_deref().map_or(*font_synthesis, |style| style.font_synthesis),
+                                    value_typography.as_deref(),
                                 );
                             }
                         }
@@ -6678,7 +11485,7 @@ fn replay_commands_on_surface(
                                 // Vertically center the text in the element
                                 let line_h = *font_size * 1.2;
                                 let text_y = rect.y + (rect.h - line_h).max(0.0) / 2.0;
-                                draw_text_cmd(
+                                draw_control_text_features(
                                     target,
                                     *fs,
                                     *sc,
@@ -6698,6 +11505,9 @@ fn replay_commands_on_surface(
                                     0.0,
                                     false,
                                     clip_mask,
+                                    value_typography.as_deref().and_then(|style| style.font_features.as_deref()),
+                                    value_typography.as_deref().map_or(*font_synthesis, |style| style.font_synthesis),
+                                    value_typography.as_deref(),
                                 );
                             }
                         }
@@ -6706,6 +11516,8 @@ fn replay_commands_on_surface(
             }
 
             PaintCmd::TextShadow {
+                font_features,
+                font_synthesis,
                 x,
                 y,
                 text,
@@ -6735,6 +11547,8 @@ fn replay_commands_on_surface(
                         text_x,
                         text_y,
                         &ShadowText {
+                            font_features: font_features.as_deref(),
+                            font_synthesis: *font_synthesis,
                             text,
                             font_family,
                             font_size: *font_size,
@@ -6748,6 +11562,7 @@ fn replay_commands_on_surface(
                             word_spacing: *word_spacing,
                             small_caps: *small_caps,
                             layout: None,
+                            stroke: text_stroke_stack.last().copied(),
                         },
                         clip_mask,
                         transform_depth == 0,
@@ -6756,7 +11571,8 @@ fn replay_commands_on_surface(
             }
 
             PaintCmd::BackgroundImage {
-                container: _,
+                space,
+                container,
                 clip,
                 data,
                 size_mode: _,
@@ -6772,10 +11588,7 @@ fn replay_commands_on_surface(
             } => {
                 // Draw the background image, positioned in `container` and
                 // clipped to `clip`.
-                let (rgba, iw, ih) = match data {
-                    ImageRef::Owned(d, w, h) => (d.as_slice(), *w, *h),
-                    ImageRef::Shared(d, w, h) => (d.as_slice(), *w, *h),
-                };
+                let (rgba, iw, ih) = data.parts();
                 if iw == 0 || ih == 0 || *draw_w <= 0.0 || *draw_h <= 0.0 {
                     continue;
                 }
@@ -6784,21 +11597,19 @@ fn replay_commands_on_surface(
                 // negative. Nothing is painted outside the PAINTING area
                 // (`background-clip`); the tile grid below is still anchored in
                 // the POSITIONING area (css-backgrounds-3 §3.6, §3.7).
-                let bg_clip = if transform_depth > 0 {
-                    build_clip_mask_with_transform(clip, radii, radii_y, pw, ph, ts)
-                } else {
-                    build_clip_mask(
-                        clip,
-                        radii,
-                        radii_y,
-                        pw,
-                        ph,
-                        scale,
-                        active_scroll_x,
-                        active_scroll_y,
-                    )
-                };
-                let bg_clip_ref = bg_clip.as_ref().or(clip_mask);
+                let bg_clip = clip_cache.rect(clip, radii, radii_y, pw, ph, ts, paint_clip);
+                let bg_clip_ref = bg_clip
+                    .as_ref()
+                    .map(|mask| mask.mask.as_ref())
+                    .or(clip_mask);
+                let sampling = background_sampling_transform(*space, ts, scale,
+                    (scroll_x, scroll_y), fixed_viewport_scroll.unwrap_or((scroll_x, scroll_y)));
+                let sampling_clip = if *space == super::display_list::BackgroundPaintSpace::Viewport {
+                    let Some(clip) = background_sampling_clip(*clip, ts, sampling) else { continue; };
+                    clip
+                } else { *clip };
+                let clip = &sampling_clip;
+                let ts = sampling;
                 if let Some(img_pixmap) = tiny_skia::PixmapRef::from_bytes(rgba, iw, ih) {
                     let paint = tiny_skia::PixmapPaint {
                         quality: tiny_skia::FilterQuality::Bilinear,
@@ -6824,34 +11635,74 @@ fn replay_commands_on_surface(
                         if let Some(rect) = SkRect::from_xywh(clip.x, clip.y, clip.w, clip.h) {
                             target.fill_rect(rect, &fill, ts, bg_clip_ref);
                         }
+                    } else if *repeat_x_mode == 1 && *repeat_y_mode == 1
+                        && data.rendering() == crate::types::ImageRendering::Auto
+                        && *draw_w * ts.sx.hypot(ts.ky) >= 0.5
+                        && *draw_h * ts.kx.hypot(ts.sy) >= 0.5
+                    {
+                        // Repeat the borrowed source in image space: this has
+                        // no per-tile allocations/draws or internal tile seams.
+                        let fill = Paint {
+                            shader: tiny_skia::Pattern::new(img_pixmap, tiny_skia::SpreadMode::Repeat,
+                                paint.quality, 1.0, Transform::from_scale(*draw_w / iw as f32, *draw_h / ih as f32)
+                                    .post_translate(*pos_x, *pos_y)),
+                            anti_alias: false,
+                            ..Paint::default()
+                        };
+                        if let Some(rect) = SkRect::from_xywh(clip.x, clip.y, clip.w, clip.h) {
+                            target.fill_rect(rect, &fill, ts, bg_clip_ref);
+                        }
                     } else if *repeat_x_mode != 0 || *repeat_y_mode != 0 {
+                        let visible = visible_background_area(*clip, target.width(), target.height(), ts);
                         let xs = background_axis_tiles(
                             *repeat_x_mode,
                             *pos_x,
                             *draw_w,
-                            clip.x,
-                            clip.w.max(0.0),
+                            container.x,
+                            container.w,
+                            visible.x,
+                            visible.w,
                         );
                         let ys = background_axis_tiles(
                             *repeat_y_mode,
                             *pos_y,
                             *draw_h,
-                            clip.y,
-                            clip.h.max(0.0),
+                            container.y,
+                            container.h,
+                            visible.y,
+                            visible.h,
                         );
-                        for (ty, tile_h) in ys {
-                            for (tx, tile_w) in &xs {
-                                let tile_ts = ts
-                                    .pre_translate(*tx, ty)
-                                    .pre_scale(*tile_w / iw as f32, tile_h / ih as f32);
-                                target.draw_pixmap(0, 0, img_pixmap, &paint, tile_ts, bg_clip_ref);
+                        let small_tile = (xs.step > 0.0 && xs.tile * ts.sx.hypot(ts.ky) < 0.5)
+                            || (ys.step > 0.0 && ys.tile * ts.kx.hypot(ts.sy) < 0.5);
+                        if small_tile || data.rendering() == crate::types::ImageRendering::Pixelated
+                            || *repeat_x_mode == 3 || *repeat_y_mode == 3
+                            || xs.len().saturating_mul(ys.len()) >= 16 {
+                            paint_periodic_background(target, data, &xs, &ys, *clip, ts, bg_clip_ref);
+                        } else {
+                            for (ty, tile_h) in ys.iter() {
+                                for (tx, tile_w) in xs.iter() {
+                                    let tile_ts = ts
+                                        .pre_translate(tx, ty)
+                                        .pre_scale(tile_w / iw as f32, tile_h / ih as f32);
+                                    if data.rendering() == crate::types::ImageRendering::Auto {
+                                        target.draw_pixmap(0, 0, img_pixmap, &paint, tile_ts, bg_clip_ref);
+                                    } else {
+                                        super::image_sampling::draw_image(target, data,
+                                            Rect::new(tx, ty, tile_w, tile_h), ts, bg_clip_ref);
+                                    }
+                                }
                             }
                         }
                     } else {
                         let sx_img = draw_w / iw as f32;
                         let sy_img = draw_h / ih as f32;
                         let img_ts = ts.pre_translate(*pos_x, *pos_y).pre_scale(sx_img, sy_img);
-                        target.draw_pixmap(0, 0, img_pixmap, &paint, img_ts, bg_clip_ref);
+                        if data.rendering() == crate::types::ImageRendering::Auto {
+                            target.draw_pixmap(0, 0, img_pixmap, &paint, img_ts, bg_clip_ref);
+                        } else {
+                            super::image_sampling::draw_image(target, data,
+                                Rect::new(*pos_x, *pos_y, *draw_w, *draw_h), ts, bg_clip_ref);
+                        }
                     }
                     if let Some(layer) = blend_layer {
                         let target = layer_stack
@@ -6874,10 +11725,121 @@ struct MaskLayer {
     origin: Rect,
     tile: Rect,
     data: Option<ImageRef>,
+    gradient: Option<std::sync::Arc<GradientPaint>>,
     luminance: bool,
     repeat_x_mode: u8,
     repeat_y_mode: u8,
     composite: u8,
+}
+
+fn mask_local_alpha(mask: &MaskLayer, point: tiny_skia::Point,
+    gradient: Option<&TextGradientSampler<'_>>, gradient_scale: f32,
+    image: Option<&super::image_sampling::MaskSampler<'_>>) -> u32 {
+    if !mask.no_clip && (point.x < mask.clip.x || point.x >= mask.clip.right()
+        || point.y < mask.clip.y || point.y >= mask.clip.bottom()) {
+        return 0;
+    }
+    let Some(u) = mask_axis_sample(point.x, mask.origin.x, mask.origin.w,
+        mask.tile.x, mask.tile.w, mask.repeat_x_mode) else { return 0; };
+    let Some(v) = mask_axis_sample(point.y, mask.origin.y, mask.origin.h,
+        mask.tile.y, mask.tile.h, mask.repeat_y_mode) else { return 0; };
+    if let Some(gradient) = gradient {
+        let color = gradient.sample(u * mask.tile.w * gradient_scale - 0.5,
+            v * mask.tile.h * gradient_scale - 0.5);
+        return if mask.luminance {
+            ((u32::from(color.r) * 2126 + u32::from(color.g) * 7152 + u32::from(color.b) * 722)
+                * u32::from(color.a) + 1_275_000) / 2_550_000
+        } else { u32::from(color.a) };
+    }
+    image.map_or(0, |image| image.normalized_alpha(u, v, mask.luminance))
+}
+
+fn composite_masked_layers_with_transform(target: &mut Pixmap, layer: &Pixmap,
+    masks: &[MaskLayer], transform: Transform, scale: f32) {
+    if !transform.is_finite() { return; }
+    // Keep separable axis sampling for ordinary translation and uniform scale.
+    // The captured transform includes viewport scroll and fixed-position state.
+    if transform.kx == 0.0 && transform.ky == 0.0 && transform.sx == transform.sy
+        && transform.sx >= 0.001
+        && masks.iter().all(|mask| mask.data.as_ref().is_none_or(|data|
+            data.rendering() == crate::types::ImageRendering::Auto)) {
+        composite_masked_layers(target, layer, masks, transform.sx,
+            -transform.tx / transform.sx, -transform.ty / transform.sy);
+        return;
+    }
+    let Some(inverse) = transform.invert() else { return; };
+    if !inverse.is_finite() { return; }
+    let viewport = crate::types::transformed_rect(
+        Rect::new(0.0, 0.0, layer.width() as f32, layer.height() as f32), inverse);
+    let mut bounds: Option<Rect> = None;
+    for mask in masks {
+        if !mask.tile.w.is_finite() || !mask.tile.h.is_finite()
+            || mask.tile.w <= 0.0 || mask.tile.h <= 0.0 { continue; }
+        let rect = if mask.no_clip {
+            let (left, right) = mask_axis_paint_bounds(mask.origin.x, mask.origin.w,
+                mask.tile.x, mask.tile.w, mask.repeat_x_mode)
+                .unwrap_or((viewport.x, viewport.right()));
+            let (top, bottom) = mask_axis_paint_bounds(mask.origin.y, mask.origin.h,
+                mask.tile.y, mask.tile.h, mask.repeat_y_mode)
+                .unwrap_or((viewport.y, viewport.bottom()));
+            Rect::new(left, top, right - left, bottom - top)
+        } else { mask.clip };
+        if ![rect.x, rect.y, rect.w, rect.h].iter().all(|value| value.is_finite())
+            || rect.w <= 0.0 || rect.h <= 0.0 { continue; }
+        let rect = crate::types::transformed_rect(rect, transform);
+        if ![rect.x, rect.y, rect.w, rect.h].iter().all(|value| value.is_finite()) { continue; }
+        bounds = Some(if let Some(current) = bounds {
+            let left = current.x.min(rect.x);
+            let top = current.y.min(rect.y);
+            Rect::new(left, top, current.right().max(rect.right()) - left,
+                current.bottom().max(rect.bottom()) - top)
+        } else { rect });
+    }
+    let Some(bounds) = bounds else { return; };
+    let left = (bounds.x.floor() - 1.0).clamp(0.0, layer.width() as f32) as i32;
+    let right = (bounds.right().ceil() + 1.0).clamp(0.0, layer.width() as f32) as i32;
+    let top = (bounds.y.floor() - 1.0).clamp(0.0, layer.height() as f32) as i32;
+    let bottom = (bounds.bottom().ceil() + 1.0).clamp(0.0, layer.height() as f32) as i32;
+    let Some(region) = tiny_skia::IntRect::from_ltrb(left, top, right, bottom) else { return; };
+    let Some(mut masked) = layer.clone_rect(region) else { return; };
+    let gradient_scale = scale.max(0.001);
+    let image_scale = (transform.sx.hypot(transform.ky),transform.kx.hypot(transform.sy));
+    let samplers: Vec<_> = masks.iter().map(|mask| {
+        let gradient = mask.gradient.as_ref()
+            .map(|gradient| TextGradientSampler::for_mask(gradient, gradient_scale));
+        let image = mask.data.as_ref().and_then(|data| {
+            let (width, height) = data.dimensions();
+            if width == 0 || height == 0 { return None; }
+            super::image_sampling::MaskSampler::new(data,
+                (image_scale.0 * mask.tile.w / width as f32,
+                 image_scale.1 * mask.tile.h / height as f32))
+        });
+        (gradient, image)
+    }).collect();
+    let width = masked.width() as usize;
+    for (index, pixel) in masked.data_mut().chunks_exact_mut(4).enumerate() {
+        if pixel[3] == 0 { continue; }
+        let mut point = tiny_skia::Point::from_xy(
+            region.x() as f32 + (index % width) as f32 + 0.5,
+            region.y() as f32 + (index / width) as f32 + 0.5);
+        inverse.map_point(&mut point);
+        let mut alpha = 0;
+        for (index, mask) in masks.iter().enumerate().rev() {
+            let source = mask_local_alpha(mask, point, samplers[index].0.as_ref(),
+                gradient_scale, samplers[index].1.as_ref());
+            alpha = if index == masks.len() - 1 { source } else {
+                match mask.composite {
+                    1 => source * (255 - alpha) / 255,
+                    2 => source * alpha / 255,
+                    3 => (source * (255 - alpha) + alpha * (255 - source)) / 255,
+                    _ => source + alpha * (255 - source) / 255,
+                }
+            };
+        }
+        for channel in pixel { *channel = (u32::from(*channel) * alpha / 255) as u8; }
+    }
+    target.draw_pixmap(region.x(), region.y(), masked.as_ref(),
+        &tiny_skia::PixmapPaint::default(), Transform::identity(), None);
 }
 
 fn mask_axis_sample(
@@ -6945,10 +11907,7 @@ fn composite_masked_layer(
     let Some(data) = mask.data.as_ref() else {
         return;
     };
-    let (mask_rgba, mw, mh) = match data {
-        ImageRef::Owned(d, w, h) => (d.as_slice(), *w, *h),
-        ImageRef::Shared(d, w, h) => (d.as_slice(), *w, *h),
-    };
+    let (mw, mh) = data.dimensions();
     let rect = mask.clip;
     if mw == 0
         || mh == 0
@@ -6959,6 +11918,9 @@ fn composite_masked_layer(
         return;
     }
     let effective_scale = scale.max(0.001);
+    let Some(sampler) = super::image_sampling::MaskSampler::new(data,
+        (effective_scale * mask.tile.w / mw as f32,
+         effective_scale * mask.tile.h / mh as f32)) else { return; };
     let x_bounds = if mask.no_clip {
         mask_axis_paint_bounds(
             mask.origin.x,
@@ -7004,9 +11966,9 @@ fn composite_masked_layer(
     };
     let width = masked.width() as usize;
     let inv_scale = 1.0 / scale.max(0.001);
-    let x_samples: Vec<Option<usize>> = (0..width)
+    let x_samples: Vec<Option<f32>> = (0..width)
         .map(|x| {
-            let doc_x = (region.x() as usize + x) as f32 * inv_scale + scroll_x;
+            let doc_x = ((region.x() as usize + x) as f32 + 0.5) * inv_scale + scroll_x;
             if !mask.no_clip && (doc_x < rect.x || doc_x >= rect.right()) {
                 return None;
             }
@@ -7018,12 +11980,12 @@ fn composite_masked_layer(
                 mask.tile.w,
                 mask.repeat_x_mode,
             )
-            .map(|sample| (sample * mw as f32).floor().clamp(0.0, (mw - 1) as f32) as usize)
+            .map(|sample| sample * mw as f32)
         })
         .collect();
-    let y_samples: Vec<Option<usize>> = (0..masked.height() as usize)
+    let y_samples: Vec<Option<f32>> = (0..masked.height() as usize)
         .map(|y| {
-            let doc_y = (region.y() as usize + y) as f32 * inv_scale + scroll_y;
+            let doc_y = ((region.y() as usize + y) as f32 + 0.5) * inv_scale + scroll_y;
             if !mask.no_clip && (doc_y < rect.y || doc_y >= rect.bottom()) {
                 return None;
             }
@@ -7035,7 +11997,7 @@ fn composite_masked_layer(
                 mask.tile.h,
                 mask.repeat_y_mode,
             )
-            .map(|sample| (sample * mh as f32).floor().clamp(0.0, (mh - 1) as f32) as usize)
+            .map(|sample| sample * mh as f32)
         })
         .collect();
     for (i, px) in masked.data_mut().chunks_exact_mut(4).enumerate() {
@@ -7043,21 +12005,11 @@ fn composite_masked_layer(
             continue;
         }
         let mask_alpha = if let (Some(u), Some(v)) = (x_samples[i % width], y_samples[i / width]) {
-            let base = (v * mw as usize + u) * 4;
-            if mask.luminance {
-                let r = mask_rgba.get(base).copied().unwrap_or(0) as u32;
-                let g = mask_rgba.get(base + 1).copied().unwrap_or(0) as u32;
-                let b = mask_rgba.get(base + 2).copied().unwrap_or(0) as u32;
-                // Image decoders publish premultiplied RGBA, so these RGB
-                // channels already include the mask pixel's alpha.
-                ((r * 2126 + g * 7152 + b * 722 + 5000) / 10_000) as u8
-            } else {
-                mask_rgba.get(base + 3).copied().unwrap_or(0)
-            }
+            sampler.alpha(u, v, mask.luminance)
         } else {
             0
         };
-        let a = mask_alpha as u32;
+        let a = mask_alpha;
         px[0] = ((px[0] as u32 * a) / 255) as u8;
         px[1] = ((px[1] as u32 * a) / 255) as u8;
         px[2] = ((px[2] as u32 * a) / 255) as u8;
@@ -7081,7 +12033,9 @@ fn composite_masked_layers(
     scroll_x: f32,
     scroll_y: f32,
 ) {
-    if let [mask] = masks {
+    if let [mask] = masks
+        && mask.gradient.is_none()
+    {
         composite_masked_layer(target, layer, mask, scale, scroll_x, scroll_y);
         return;
     }
@@ -7104,12 +12058,15 @@ fn composite_masked_layers(
     };
     let mut bounds = (layer.width() as i32, 0, layer.height() as i32, 0);
     for mask in masks {
-        let Some(data) = mask.data.as_ref() else {
+        let (mw, mh) = if let Some(gradient) = &mask.gradient {
+            (
+                gradient.rect.w.max(0.0).ceil() as u32,
+                gradient.rect.h.max(0.0).ceil() as u32,
+            )
+        } else if let Some(data) = &mask.data {
+            data.dimensions()
+        } else {
             continue;
-        };
-        let (_, mw, mh) = match data {
-            ImageRef::Owned(bytes, w, h) => (bytes.as_slice(), *w, *h),
-            ImageRef::Shared(bytes, w, h) => (bytes.as_slice(), *w, *h),
         };
         if mw == 0 || mh == 0 || mask.tile.w <= 0.0 || mask.tile.h <= 0.0 {
             continue;
@@ -7153,26 +12110,25 @@ fn composite_masked_layers(
     let inv_scale = 1.0 / effective_scale;
 
     struct PreparedMask<'a> {
-        rgba: &'a [u8],
-        width: usize,
+        sampler: super::image_sampling::MaskSampler<'a>,
         luminance: bool,
-        x: Vec<Option<usize>>,
-        y: Vec<Option<usize>>,
+        x: Vec<Option<f32>>,
+        y: Vec<Option<f32>>,
     }
     let prepared: Vec<Option<PreparedMask<'_>>> = masks
         .iter()
         .map(|mask| {
             let data = mask.data.as_ref()?;
-            let (rgba, mw, mh) = match data {
-                ImageRef::Owned(bytes, w, h) => (bytes.as_slice(), *w, *h),
-                ImageRef::Shared(bytes, w, h) => (bytes.as_slice(), *w, *h),
-            };
+            let (mw, mh) = data.dimensions();
             if mw == 0 || mh == 0 || mask.tile.w <= 0.0 || mask.tile.h <= 0.0 {
                 return None;
             }
+            let sampler = super::image_sampling::MaskSampler::new(data,
+                (effective_scale * mask.tile.w / mw as f32,
+                 effective_scale * mask.tile.h / mh as f32))?;
             let x = (0..width)
                 .map(|x| {
-                    let doc_x = (region.x() as usize + x) as f32 * inv_scale + scroll_x;
+                    let doc_x = ((region.x() as usize + x) as f32 + 0.5) * inv_scale + scroll_x;
                     if !mask.no_clip && (doc_x < mask.clip.x || doc_x >= mask.clip.right()) {
                         return None;
                     }
@@ -7184,12 +12140,12 @@ fn composite_masked_layers(
                         mask.tile.w,
                         mask.repeat_x_mode,
                     )
-                    .map(|sample| (sample * mw as f32).floor().clamp(0.0, (mw - 1) as f32) as usize)
+                    .map(|sample| sample * mw as f32)
                 })
                 .collect();
             let y = (0..masked.height() as usize)
                 .map(|y| {
-                    let doc_y = (region.y() as usize + y) as f32 * inv_scale + scroll_y;
+                    let doc_y = ((region.y() as usize + y) as f32 + 0.5) * inv_scale + scroll_y;
                     if !mask.no_clip && (doc_y < mask.clip.y || doc_y >= mask.clip.bottom()) {
                         return None;
                     }
@@ -7201,15 +12157,72 @@ fn composite_masked_layers(
                         mask.tile.h,
                         mask.repeat_y_mode,
                     )
-                    .map(|sample| (sample * mh as f32).floor().clamp(0.0, (mh - 1) as f32) as usize)
+                    .map(|sample| sample * mh as f32)
                 })
                 .collect();
             Some(PreparedMask {
-                rgba,
-                width: mw as usize,
+                sampler,
                 luminance: mask.luminance,
                 x,
                 y,
+            })
+        })
+        .collect();
+
+    struct PreparedGradient<'a> {
+        sampler: TextGradientSampler<'a>,
+        x: Vec<Option<f32>>,
+        y: Vec<Option<f32>>,
+    }
+    let gradients: Vec<_> = masks
+        .iter()
+        .take(if masks.iter().any(|mask| mask.gradient.is_some()) {
+            masks.len()
+        } else {
+            0
+        })
+        .map(|mask| {
+            let gradient = mask.gradient.as_ref()?;
+            let sampler = TextGradientSampler::for_mask(gradient, effective_scale);
+            let axis = |start: f32, length: usize, horizontal: bool| {
+                (0..length)
+                    .map(|index| {
+                        let coordinate = (start + index as f32 + 0.5) * inv_scale
+                            + if horizontal { scroll_x } else { scroll_y };
+                        let (clip_start, clip_end, origin, extent, tile, tile_extent, repeat) =
+                            if horizontal {
+                                (
+                                    mask.clip.x,
+                                    mask.clip.right(),
+                                    mask.origin.x,
+                                    mask.origin.w,
+                                    mask.tile.x,
+                                    mask.tile.w,
+                                    mask.repeat_x_mode,
+                                )
+                            } else {
+                                (
+                                    mask.clip.y,
+                                    mask.clip.bottom(),
+                                    mask.origin.y,
+                                    mask.origin.h,
+                                    mask.tile.y,
+                                    mask.tile.h,
+                                    mask.repeat_y_mode,
+                                )
+                            };
+                        if !mask.no_clip && (coordinate < clip_start || coordinate >= clip_end) {
+                            return None;
+                        }
+                        mask_axis_sample(coordinate, origin, extent, tile, tile_extent, repeat)
+                            .map(|u| u * tile_extent * effective_scale - 0.5)
+                    })
+                    .collect()
+            };
+            Some(PreparedGradient {
+                sampler,
+                x: axis(region.x() as f32, width, true),
+                y: axis(region.y() as f32, masked.height() as usize, false),
             })
         })
         .collect();
@@ -7220,22 +12233,33 @@ fn composite_masked_layers(
         }
         let mut alpha = 0_u32;
         for (index, mask) in masks.iter().enumerate().rev() {
-            let source = prepared[index]
-                .as_ref()
-                .and_then(|sample| {
-                    let u = sample.x[i % width]?;
-                    let v = sample.y[i / width]?;
-                    let base = (v * sample.width + u) * 4;
-                    Some(if sample.luminance {
-                        let r = sample.rgba.get(base).copied().unwrap_or(0) as u32;
-                        let g = sample.rgba.get(base + 1).copied().unwrap_or(0) as u32;
-                        let b = sample.rgba.get(base + 2).copied().unwrap_or(0) as u32;
-                        (r * 2126 + g * 7152 + b * 722 + 5000) / 10_000
-                    } else {
-                        sample.rgba.get(base + 3).copied().unwrap_or(0) as u32
+            let source = if let Some(gradient) = gradients.get(index).and_then(Option::as_ref) {
+                match (gradient.x[i % width], gradient.y[i / width]) {
+                    (Some(x), Some(y)) => {
+                        let color = gradient.sampler.sample(x, y);
+                        if mask.luminance {
+                            ((u32::from(color.r) * 2126
+                                + u32::from(color.g) * 7152
+                                + u32::from(color.b) * 722)
+                                * u32::from(color.a)
+                                + 1_275_000)
+                                / 2_550_000
+                        } else {
+                            u32::from(color.a)
+                        }
+                    }
+                    _ => 0,
+                }
+            } else {
+                prepared[index]
+                    .as_ref()
+                    .and_then(|sample| {
+                        let u = sample.x[i % width]?;
+                        let v = sample.y[i / width]?;
+                        Some(sample.sampler.alpha(u, v, sample.luminance))
                     })
-                })
-                .unwrap_or(0);
+                    .unwrap_or(0)
+            };
             alpha = if index == masks.len() - 1 {
                 source
             } else {
@@ -7262,10 +12286,117 @@ fn composite_masked_layers(
     );
 }
 
+#[cfg(test)]
+fn reference_bilinear_mask_alpha_2x2(alpha: [u8; 4], x: f32, y: f32) -> u8 {
+    let x = x - 0.5;
+    let y = y - 0.5;
+    let left = x.floor();
+    let top = y.floor();
+    let fx = x - left;
+    let fy = y - top;
+    let at = |x: f32, y: f32| f32::from(alpha[(y.clamp(0.0, 1.0) as usize) * 2
+        + x.clamp(0.0, 1.0) as usize]);
+    let upper = at(left, top) * (1.0 - fx) + at(left + 1.0, top) * fx;
+    let lower = at(left, top + 1.0) * (1.0 - fx) + at(left + 1.0, top + 1.0) * fx;
+    (upper * (1.0 - fy) + lower * fy).round() as u8
+}
+
+#[test]
+fn bitmap_mask_filtering_single_and_group_share_centers_repeat_and_luminance() {
+    let bytes = std::sync::Arc::new(vec![0,0,0,0, 255,255,255,255, 64,64,64,64, 192,192,192,192]);
+    for scale in [1.0_f32, 1.5, 2.0] {
+        for (scroll_x, scroll_y) in [(0.0, 0.0), (0.375, 1.25)] {
+            for repeat in [0, 1, 2, 3] {
+                for no_clip in [false, true] {
+                    for luminance in [false, true] {
+                        let clip = Rect::new(1.25, 1.75, 16.5, 13.25);
+                        let mask = MaskLayer { clip, no_clip, origin: clip,
+                            tile: Rect::new(-0.375, 0.625, 6.5, 4.75),
+                            data: Some(ImageRef::Shared(bytes.clone(), 2, 2)), gradient: None,
+                            luminance, repeat_x_mode: repeat, repeat_y_mode: repeat, composite: 2 };
+                        let opaque = MaskLayer { clip, no_clip, origin: clip, tile: clip,
+                            data: Some(ImageRef::Owned(vec![255; 4], 1, 1)), gradient: None,
+                            luminance: false, repeat_x_mode: 1, repeat_y_mode: 1, composite: 0 };
+                        let mut layer = Pixmap::new((24.0 * scale) as u32, (20.0 * scale) as u32).unwrap();
+                        layer.fill(tiny_skia::Color::from_rgba8(120, 60, 30, 192));
+                        let mut single = Pixmap::new(layer.width(), layer.height()).unwrap();
+                        composite_masked_layer(&mut single, &layer, &mask, scale, scroll_x, scroll_y);
+                        let mut grouped = Pixmap::new(layer.width(), layer.height()).unwrap();
+                        composite_masked_layers(&mut grouped, &layer, &[mask, opaque], scale, scroll_x, scroll_y);
+                        assert_eq!(single.data(), grouped.data(),
+                            "DPR={scale} scroll=({scroll_x},{scroll_y}) repeat={repeat} no_clip={no_clip} luminance={luminance}");
+                    }
+                }
+            }
+        }
+    }
+    assert_eq!(std::sync::Arc::strong_count(&bytes), 1);
+}
+
+#[test]
+fn affine_bitmap_masks_match_inverse_coordinate_reference() {
+    let alphas = [255_u8, 0, 64, 192];
+    let data = ImageRef::Owned(alphas.iter().flat_map(|alpha| [*alpha; 4]).collect(), 2, 2);
+    let rect = Rect::new(8.0, 14.0, 12.0, 16.0);
+    for scale in [1.0_f32, 2.0] {
+        for css in [Transform::from_row(2.0,0.0,0.0,0.5,3.0,4.0),
+            Transform::from_row(0.0,1.0,-1.0,0.0,48.0,3.0),
+            Transform::from_row(1.0,0.25,0.5,1.0,5.0,-3.0),
+            Transform::from_row(-1.0,0.0,0.0,1.0,44.0,-4.0)] {
+            let transform = Transform::from_scale(scale, scale).pre_translate(-2.0,-3.0).pre_concat(css);
+            let inverse = transform.invert().unwrap();
+            for no_clip in [false, true] {
+                for luminance in [false, true] {
+                    let mask = MaskLayer { clip: rect, no_clip, origin: rect, tile: rect,
+                        data: Some(data.clone()), gradient: None, luminance,
+                        repeat_x_mode: u8::from(no_clip), repeat_y_mode: u8::from(no_clip), composite: 0 };
+                    let size = (64.0 * scale) as u32;
+                    let mut layer = Pixmap::new(size,size).unwrap();
+                    layer.fill(tiny_skia::Color::from_rgba8(255,255,255,255));
+                    let mut actual = Pixmap::new(size,size).unwrap();
+                    composite_masked_layers_with_transform(&mut actual, &layer, &[mask], transform, scale);
+                    for y in 0..size {
+                        for x in 0..size {
+                            let mut point = tiny_skia::Point::from_xy(x as f32 + 0.5, y as f32 + 0.5);
+                            inverse.map_point(&mut point);
+                            let inside = point.x >= rect.x && point.x < rect.right()
+                                && point.y >= rect.y && point.y < rect.bottom();
+                            let expected = if no_clip || inside {
+                                let u = (point.x - rect.x).rem_euclid(rect.w) / rect.w * 2.0;
+                                let v = (point.y - rect.y).rem_euclid(rect.h) / rect.h * 2.0;
+                                reference_bilinear_mask_alpha_2x2(alphas, u, v)
+                            } else { 0 };
+                            assert_eq!(actual.pixel(x,y).unwrap().alpha(), expected,
+                                "scale={scale} css={css:?} no_clip={no_clip} luminance={luminance} pixel=({x},{y})");
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn singular_and_malformed_mask_transforms_do_not_paint() {
+    let rect = Rect::new(4.0,4.0,12.0,12.0);
+    let mask = MaskLayer { clip: rect, no_clip: false, origin: rect, tile: rect,
+        data: Some(ImageRef::Owned(vec![255;4],1,1)), gradient: None, luminance: false,
+        repeat_x_mode: 0, repeat_y_mode: 0, composite: 0 };
+    let mut layer = Pixmap::new(24,24).unwrap();
+    layer.fill(tiny_skia::Color::WHITE);
+    for transform in [Transform::from_scale(0.0,1.0),
+        Transform::from_row(1.0,0.0,0.0,1.0,f32::NAN,0.0)] {
+        let mut target = Pixmap::new(24,24).unwrap();
+        composite_masked_layers_with_transform(&mut target, &layer,
+            std::slice::from_ref(&mask), transform, 1.0);
+        assert!(target.data().iter().all(|byte| *byte == 0));
+    }
+}
+
 #[test]
 fn cropped_mask_composite_matches_full_surface_reference() {
     let mask_bytes = vec![
-        255, 255, 255, 0, 255, 255, 255, 96, 255, 255, 255, 192, 255, 255, 255, 255,
+        0, 0, 0, 0, 96, 96, 96, 96, 192, 192, 192, 192, 255, 255, 255, 255,
     ];
     let mask = ImageRef::Owned(mask_bytes.clone(), 2, 2);
     let mut layer = Pixmap::new(100, 80).unwrap();
@@ -7282,18 +12413,16 @@ fn cropped_mask_composite_matches_full_surface_reference() {
                 let width = expected_layer.width() as usize;
                 let inv_scale = 1.0 / scale.max(0.001);
                 for (i, px) in expected_layer.data_mut().chunks_exact_mut(4).enumerate() {
-                    let doc_x = (i % width) as f32 * inv_scale + scroll_x;
-                    let doc_y = (i / width) as f32 * inv_scale + scroll_y;
+                    let doc_x = ((i % width) as f32 + 0.5) * inv_scale + scroll_x;
+                    let doc_y = ((i / width) as f32 + 0.5) * inv_scale + scroll_y;
                     let alpha = if doc_x >= rect.x
                         && doc_x < rect.right()
                         && doc_y >= rect.y
                         && doc_y < rect.bottom()
                     {
-                        let u =
-                            (((doc_x - rect.x) / rect.w) * 2.0).floor().clamp(0.0, 1.0) as usize;
-                        let v =
-                            (((doc_y - rect.y) / rect.h) * 2.0).floor().clamp(0.0, 1.0) as usize;
-                        mask_bytes[(v * 2 + u) * 4 + 3] as u32
+                        let u = ((doc_x - rect.x) / rect.w) * 2.0;
+                        let v = ((doc_y - rect.y) / rect.h) * 2.0;
+                        u32::from(reference_bilinear_mask_alpha_2x2([0, 96, 192, 255], u, v))
                     } else {
                         0
                     };
@@ -7321,6 +12450,7 @@ fn cropped_mask_composite_matches_full_surface_reference() {
                         origin: rect,
                         tile: rect,
                         data: Some(mask.clone()),
+                        gradient: None,
                         luminance: false,
                         repeat_x_mode: 0,
                         repeat_y_mode: 0,
@@ -7379,6 +12509,292 @@ fn border_side_path(rect: Rect, widths: [f32; 4], side: usize) -> Option<tiny_sk
     path.close();
     path.finish()
 }
+
+fn paint_border(
+    target: &mut Pixmap,
+    rect: &Rect,
+    widths: &[f32; 4],
+    colors: &[Color; 4],
+    styles: &[u8; 4],
+    radii: &[f32; 4],
+    radii_y: &[f32; 4],
+    opacity: f32,
+    ts: Transform,
+    clip_mask: Option<&tiny_skia::Mask>,
+) {
+    let alpha = opacity;
+    if styles.iter().all(|style| *style == 0) || alpha <= 0.0 {
+        return;
+    }
+    let pw = target.width();
+    let ph = target.height();
+    let max_r = radii[0].max(radii[1]).max(radii[2]).max(radii[3]);
+
+    // Uniform border with border-radius → use stroked rounded rect
+    let uniform_width =
+        widths[0] == widths[1] && widths[1] == widths[2] && widths[2] == widths[3];
+    let uniform_color =
+        colors[0] == colors[1] && colors[1] == colors[2] && colors[2] == colors[3];
+    let uniform_style = styles.iter().all(|style| *style == styles[0]);
+
+    // Solid neighbors must use the same inset contours as the bands. A
+    // narrow ellipse is still rounded, regardless of its device-pixel size.
+    let has_rounded_corner = radii.iter().zip(radii_y).any(|(x, y)| *x > 0.0 && *y > 0.0);
+    // A side stroke insets BOTH endpoints by half its width, even when the
+    // neighboring border is absent. Shared contours instead retain that
+    // neighbor's zero inset, so square joins reach the authored box edge.
+    let open_solid_border = widths.iter().any(|width| *width == 0.0)
+        && widths.iter().all(|width| width.is_finite() && *width >= 0.0)
+        && styles.iter().all(|style| matches!(style, 0 | 1));
+    let rounded_bands = has_rounded_corner
+        && (styles.iter().any(|style| matches!(style, 4..=8)) || open_solid_border);
+    if rounded_bands && styles.iter().all(|style| matches!(style, 0 | 1 | 4..=8)) {
+        paint_rounded_border_band_sides(target, rect, widths, styles,
+            &colors.map(|color| apply_opacity(&color, alpha)), radii, radii_y, ts, clip_mask);
+        return;
+    }
+
+    let collapsed_inner =
+        rect.w <= widths[1] + widths[3] || rect.h <= widths[0] + widths[2];
+    let uniform_centerline_fits = rect.w > widths[0] && rect.h > widths[0];
+    let straight_segment = max_r <= 0.5
+        && (0..4).filter(|&side| widths[side] > 0.0).count() == 1
+        && (widths[0] > 0.0 && (rect.h - widths[0]).abs() < 0.01
+            || widths[3] > 0.0 && (rect.w - widths[3]).abs() < 0.01);
+    if straight_segment {
+        let side = if widths[0] > 0.0 { 0 } else { 3 };
+        paint_straight_border_segment(
+            target,
+            *rect,
+            styles[side],
+            apply_opacity(&colors[side], alpha),
+            side == 0,
+            ts,
+            clip_mask,
+        );
+    } else if uniform_centerline_fits
+        && !collapsed_inner
+        && uniform_width
+        && uniform_color
+        && uniform_style
+        && styles[0] == 4
+        && widths[0] >= 3.0
+        && colors[0].a != 0
+    {
+        let stripe = widths[0] / 3.0;
+        let mut paint = Paint::default();
+        paint.set_color(to_sk_color(&apply_opacity(&colors[0], alpha)));
+        paint.anti_alias = true;
+        let mut stroke = tiny_skia::Stroke::default();
+        stroke.width = stripe;
+        // Two stripes and their intervening gap occupy the used border width.
+        for inset in [stripe / 2.0, widths[0] - stripe / 2.0] {
+            if let Some(path) = rounded_rect_path_corners_xy(
+                rect.x + inset,
+                rect.y + inset,
+                rect.w - inset * 2.0,
+                rect.h - inset * 2.0,
+                radii.map(|radius| (radius - inset).max(0.0)),
+                radii_y.map(|radius| (radius - inset).max(0.0)),
+            ) {
+                target.stroke_path(&path, &paint, &stroke, ts, clip_mask);
+            }
+        }
+    } else if uniform_centerline_fits
+        && uniform_width
+        && uniform_color
+        && uniform_style
+        && matches!(styles[0], 2 | 3)
+        && widths[0] > 0.0
+        && colors[0].a != 0
+    {
+        let half = widths[0] / 2.0;
+        if let Some(path) = rounded_rect_path_corners_xy(
+            rect.x + half,
+            rect.y + half,
+            rect.w - widths[0],
+            rect.h - widths[0],
+            radii.map(|radius| (radius - half).max(0.0)),
+            radii_y.map(|radius| (radius - half).max(0.0)),
+        ) {
+            paint_patterned_border_path(
+                target,
+                &path,
+                widths[0],
+                styles[0],
+                apply_opacity(&colors[0], alpha),
+                ts,
+                clip_mask,
+            );
+        }
+    } else if max_r > 0.5 && collapsed_inner {
+        // Border-only shapes have no centerline to stroke. Keep
+        // their side wedges and clip them to the rounded exterior.
+        if let (Some(path), Some(mut mask)) = (
+            rounded_rect_path_corners_xy(
+                rect.x, rect.y, rect.w, rect.h, *radii, *radii_y,
+            ),
+            tiny_skia::Mask::new(pw, ph),
+        ) {
+            mask.fill_path(&path, FillRule::Winding, true, ts);
+            if let Some(clip) = clip_mask {
+                for (pixel, clip) in mask.data_mut().iter_mut().zip(clip.data()) {
+                    *pixel = ((*pixel as u16 * *clip as u16 + 127) / 255) as u8;
+                }
+            }
+            for side in 0..4 {
+                if widths[side] <= 0.0 || colors[side].a == 0 {
+                    continue;
+                }
+                if matches!(styles[side], 4..=8) {
+                    paint_rounded_border_bands(target, rect, side, widths, styles[side],
+                        apply_opacity(&colors[side], alpha), radii, radii_y, ts, clip_mask);
+                    continue;
+                }
+                if let Some(path) = border_side_path(*rect, *widths, side) {
+                    let mut paint = Paint::default();
+                    paint.set_color(to_sk_color(&apply_opacity(&colors[side], alpha)));
+                    target.fill_path(&path, &paint, FillRule::Winding, ts, Some(&mask));
+                }
+            }
+        }
+    } else if uniform_centerline_fits
+        && uniform_width
+        && uniform_color
+        && uniform_style
+        && styles[0] == 1
+        && widths[0] > 0.0
+        && colors[0].a != 0
+    {
+        let bw = widths[0];
+        let half = bw / 2.0;
+        // Inset the path by half the border width so the stroke straddles the edge
+        if let Some(path) = rounded_rect_path_corners(
+            rect.x + half,
+            rect.y + half,
+            rect.w - bw,
+            rect.h - bw,
+            (radii[0] - half).max(0.0),
+            (radii[1] - half).max(0.0),
+            (radii[2] - half).max(0.0),
+            (radii[3] - half).max(0.0),
+            (radii_y[0] - half).max(0.0),
+            (radii_y[1] - half).max(0.0),
+            (radii_y[2] - half).max(0.0),
+            (radii_y[3] - half).max(0.0),
+        ) {
+            let mut paint = Paint::default();
+            paint.set_color(to_sk_color(&apply_opacity(&colors[0], alpha)));
+            paint.anti_alias = true;
+            let mut stroke = tiny_skia::Stroke::default();
+            stroke.width = bw;
+            target.stroke_path(&path, &paint, &stroke, ts, clip_mask);
+        }
+    } else if max_r > 0.5 && widths.iter().any(|w| *w > 0.0) {
+        for side in 0..4 {
+            let bw = widths[side];
+            let color = colors[side];
+            if bw <= 0.0 || color.a == 0 {
+                continue;
+            }
+            if matches!(styles[side], 4..=8) {
+                paint_rounded_border_bands(target, rect, side, widths, styles[side],
+                    apply_opacity(&color, alpha), radii, radii_y, ts, clip_mask);
+                continue;
+            }
+            let half = bw / 2.0;
+            if let Some(path) = rounded_rect_side_path(
+                side,
+                rect.x + half,
+                rect.y + half,
+                rect.w - bw,
+                rect.h - bw,
+                [
+                    (radii[0] - half).max(0.0),
+                    (radii[1] - half).max(0.0),
+                    (radii[2] - half).max(0.0),
+                    (radii[3] - half).max(0.0),
+                ],
+                [
+                    (radii_y[0] - half).max(0.0),
+                    (radii_y[1] - half).max(0.0),
+                    (radii_y[2] - half).max(0.0),
+                    (radii_y[3] - half).max(0.0),
+                ],
+                *widths,
+            ) {
+                if matches!(styles[side], 2 | 3) {
+                    paint_patterned_border_path(
+                        target,
+                        &path,
+                        bw,
+                        styles[side],
+                        apply_opacity(&color, alpha),
+                        ts,
+                        clip_mask,
+                    );
+                    continue;
+                }
+                let mut paint = Paint::default();
+                paint.set_color(to_sk_color(&apply_opacity(&color, alpha)));
+                paint.anti_alias = true;
+                let mut stroke = tiny_skia::Stroke::default();
+                stroke.width = bw;
+                target.stroke_path(&path, &paint, &stroke, ts, clip_mask);
+            }
+        }
+    } else {
+        for side in 0..4 {
+            if widths[side] <= 0.0 || colors[side].a == 0 {
+                continue;
+            }
+            if matches!(styles[side], 4..=8) && !collapsed_inner {
+                paint_square_border_bands(
+                    target,
+                    *rect,
+                    *widths,
+                    side,
+                    styles[side],
+                    apply_opacity(&colors[side], alpha),
+                    ts,
+                    clip_mask,
+                );
+                continue;
+            }
+            if matches!(styles[side], 2 | 3) && !collapsed_inner {
+                let half = widths[side] / 2.0;
+                if let Some(path) = rounded_rect_side_path(
+                    side,
+                    rect.x + half,
+                    rect.y + half,
+                    rect.w - widths[side],
+                    rect.h - widths[side],
+                    [0.0; 4],
+                    [0.0; 4],
+                    *widths,
+                ) {
+                    paint_patterned_border_path(
+                        target,
+                        &path,
+                        widths[side],
+                        styles[side],
+                        apply_opacity(&colors[side], alpha),
+                        ts,
+                        clip_mask,
+                    );
+                }
+                continue;
+            }
+            if let Some(path) = border_side_path(*rect, *widths, side) {
+                let mut paint = Paint::default();
+                paint.set_color(to_sk_color(&apply_opacity(&colors[side], alpha)));
+                paint.anti_alias = true;
+                target.fill_path(&path, &paint, FillRule::Winding, ts, clip_mask);
+            }
+        }
+    }
+}
+
 
 fn paint_patterned_border_path(
     target: &mut Pixmap,
@@ -7446,8 +12862,18 @@ fn paint_square_border_bands(
             target.fill_path(&path, &paint, FillRule::Winding, transform, clip_mask);
         }
     };
+    for_each_border_band(widths[side], side, style, color, &mut fill_band);
+}
+
+fn for_each_border_band(
+    width: f32,
+    side: usize,
+    style: u8,
+    color: Color,
+    mut fill_band: impl FnMut(f32, f32, Color),
+) {
     match style {
-        4 if widths[side] >= 3.0 => {
+        4 if width >= 3.0 => {
             fill_band(0.0, 1.0 / 3.0, color);
             fill_band(2.0 / 3.0, 1.0, color);
         }
@@ -7461,6 +12887,1041 @@ fn paint_square_border_bands(
             fill_band(0.0, 1.0, shade_border_color(color, is_light));
         }
         _ => fill_band(0.0, 1.0, color),
+    }
+}
+
+fn paint_rounded_border_bands(
+    target: &mut Pixmap,
+    rect: &Rect,
+    side: usize,
+    widths: &[f32; 4],
+    style: u8,
+    color: Color,
+    radii: &[f32; 4],
+    radii_y: &[f32; 4],
+    transform: Transform,
+    clip_mask: Option<&tiny_skia::Mask>,
+) {
+    let mut styles = [0; 4];
+    styles[side] = style;
+    paint_rounded_border_band_sides(target, rect, widths, &styles, &[color; 4],
+        radii, radii_y, transform, clip_mask);
+}
+
+fn paint_rounded_border_band_sides(
+    target: &mut Pixmap,
+    rect: &Rect,
+    widths: &[f32; 4],
+    styles: &[u8; 4],
+    colors: &[Color; 4],
+    radii: &[f32; 4],
+    radii_y: &[f32; 4],
+    transform: Transform,
+    clip_mask: Option<&tiny_skia::Mask>,
+) {
+    if ![rect.x, rect.y, rect.w, rect.h].iter().all(|v| v.is_finite())
+        || !widths.iter().all(|v| v.is_finite() && *v >= 0.0)
+        || !radii.iter().chain(radii_y).all(|v| v.is_finite() && *v >= 0.0)
+        || rect.w <= 0.0 || rect.h <= 0.0
+    {
+        return;
+    }
+    let (radii, radii_y) = border_corner_radii(rect.w, rect.h, *radii, *radii_y);
+    let mut bands: Vec<(f32, f32, Color, [bool; 4])> = Vec::new();
+    for side in 0..4 {
+        if widths[side] <= 0.0 || styles[side] == 0 || colors[side].a == 0 {
+            continue;
+        }
+        for_each_border_band(widths[side], side, styles[side], colors[side], |start, end, color| {
+            if let Some(band) = bands.iter_mut().find(|band|
+                band.0 == start && band.1 == end && band.2 == color)
+            {
+                band.3[side] = true;
+            } else {
+                let mut sides = [false; 4];
+                sides[side] = true;
+                bands.push((start, end, color, sides));
+            }
+        });
+    }
+    // Prepare each boundary once, not once per side/color. Partial-arc
+    // clipping is shared by all bands that meet at the same contour.
+    let mut contours: [Option<(f32, BorderContour)>; 5] = [None; 5];
+    let mut contour_count = 0;
+    let mut curve_collapse = None;
+    for &(start, end, _, _) in &bands {
+        for fraction in [start, end] {
+            if !contours.iter().flatten().any(|entry| entry.0 == fraction) {
+                contours[contour_count] = Some((fraction,
+                    rounded_border_band_contour(*rect, *widths, radii, radii_y,
+                        fraction, &mut curve_collapse)));
+                contour_count += 1;
+            }
+        }
+    }
+    for (start, end, color, mut sides) in bands {
+        let outer = &contours.iter().flatten().find(|entry| entry.0 == start).unwrap().1;
+        let inner = &contours.iter().flatten().find(|entry| entry.0 == end).unwrap().1;
+        let mut path = PathBuilder::new();
+        // Remove internal joins, including the wraparound left/top join, by
+        // walking whole contiguous runs before reversing the inner contour.
+        while sides.iter().any(|side| *side) {
+            let first = (0..4).find(|&side| sides[side] && !sides[(side + 3) % 4])
+                .unwrap_or(0);
+            let mut run = Vec::with_capacity(4);
+            let mut side = first;
+            while sides[side] {
+                sides[side] = false;
+                run.push((outer[side], inner[side]));
+                side = (side + 1) % 4;
+            }
+            let point = run[0].0.0[0];
+            path.move_to(point.x, point.y);
+            for &(outer, _) in &run {
+                for curve in [outer.0, outer.1] {
+                    path.line_to(curve[0].x, curve[0].y);
+                    path.cubic_to(curve[1].x, curve[1].y, curve[2].x, curve[2].y,
+                        curve[3].x, curve[3].y);
+                }
+            }
+            if run.len() == 4 {
+                path.close();
+                let point = run.last().unwrap().1.1[3];
+                path.move_to(point.x, point.y);
+            }
+            for &(_, inner) in run.iter().rev() {
+                for curve in [inner.1, inner.0] {
+                    path.line_to(curve[3].x, curve[3].y);
+                    path.cubic_to(curve[2].x, curve[2].y, curve[1].x, curve[1].y,
+                        curve[0].x, curve[0].y);
+                }
+            }
+            path.close();
+        }
+        if let Some(path) = path.finish() {
+            let mut paint = Paint::default();
+            paint.set_color(to_sk_color(&color));
+            paint.anti_alias = true;
+            target.fill_path(&path, &paint, FillRule::Winding, transform, clip_mask);
+        }
+    }
+}
+
+type BorderContour = [([Point; 4], [Point; 4]); 4];
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct BorderCurveCollapse {
+    fraction: f32,
+    point: Point,
+}
+
+// None is unexamined; Some(None) caches an unsupported/non-collapsing case.
+type BorderCurveCollapseCache = Option<Option<BorderCurveCollapse>>;
+
+fn border_curve_collapse(
+    rect: Rect,
+    widths: [f32; 4],
+    radii: [f32; 4],
+    radii_y: [f32; 4],
+) -> Option<BorderCurveCollapse> {
+    let mut rounded = (0..4).filter(|&corner| radii[corner] > 0.0 && radii_y[corner] > 0.0);
+    let corner = rounded.next()?;
+    if rounded.next().is_some() { return None; }
+    let near_x = if matches!(corner, 0 | 3) { 3 } else { 1 };
+    let near_y = if corner < 2 { 0 } else { 2 };
+    let (adjacent_x, opposite_x) = (widths[near_x] as f64, widths[(near_x + 2) % 4] as f64);
+    let (adjacent_y, opposite_y) = (widths[near_y] as f64, widths[(near_y + 2) % 4] as f64);
+    let (rx, ry, w, h) = (radii[corner] as f64, radii_y[corner] as f64,
+        rect.w as f64, rect.h as f64);
+    if opposite_x <= 0.0 || opposite_y <= 0.0
+        || rx * opposite_x <= adjacent_x * (w - rx)
+        || ry * opposite_y <= adjacent_y * (h - ry)
+    {
+        return None;
+    }
+    let curve = border_corner_curves(Rect::new(0.0, 0.0, 1.0, 1.0),
+        [0.0, 1.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0])[1];
+    // A point of the shrinking cubic reaches the opposite rectangle corner
+    // at these two fractions. The X fraction increases with t; Y decreases.
+    let fractions = |t| {
+        let point = split_border_cubic(curve, t).0[3];
+        let (x, y) = (point.x as f64, 1.0 - point.y as f64);
+        ((w - rx + rx * x) / (opposite_x + adjacent_x * x),
+         (h - ry + ry * y) / (opposite_y + adjacent_y * y))
+    };
+    let (first_x, first_y) = fractions(0.0);
+    let (last_x, last_y) = fractions(1.0);
+    if first_x >= first_y || last_x <= last_y { return None; }
+    let (mut low, mut high) = (0.0, 1.0);
+    for _ in 0..24 {
+        let mid = (low + high) * 0.5;
+        let (x, y) = fractions(mid);
+        if x < y { low = mid; } else { high = mid; }
+    }
+    let (x, y) = fractions((low + high) * 0.5);
+    let fraction = (x + y) * 0.5;
+    let rectangular_limit = (w / (adjacent_x + opposite_x))
+        .min(h / (adjacent_y + opposite_y));
+    if fraction <= 0.0 || fraction > 1.0 || fraction >= rectangular_limit { return None; }
+    let fraction = fraction as f32;
+    let point = Point::from_xy(
+        if matches!(corner, 0 | 3) { rect.right() - widths[1] * fraction }
+            else { rect.x + widths[3] * fraction },
+        if corner < 2 { rect.bottom() - widths[2] * fraction }
+            else { rect.y + widths[0] * fraction });
+    Some(BorderCurveCollapse { fraction, point })
+}
+
+fn rounded_border_band_contour(
+    rect: Rect,
+    widths: [f32; 4],
+    radii: [f32; 4],
+    radii_y: [f32; 4],
+    fraction: f32,
+    curve_collapse: &mut BorderCurveCollapseCache,
+) -> BorderContour {
+    if let Some(Some(collapse)) = *curve_collapse
+        && fraction >= collapse.fraction
+    {
+        return [([collapse.point; 4], [collapse.point; 4]); 4];
+    }
+    // Preserve the shared meeting line/point when opposing edges collapse.
+    let axis = |near: f32, far: f32, length: f32| {
+        let sum = near as f64 + far as f64;
+        if sum * fraction as f64 >= length as f64 {
+            let inset = (length as f64 * near as f64 / sum) as f32;
+            (inset, length - inset, 0.0)
+        } else {
+            let (near, far) = (near * fraction, far * fraction);
+            (near, far, (length - near - far).max(0.0))
+        }
+    };
+    let (left, right, w) = axis(widths[3], widths[1], rect.w);
+    let (top, bottom, h) = axis(widths[0], widths[2], rect.h);
+    let inner = Rect::new(rect.x + left, rect.y + top, w, h);
+    let (rx, ry) = square_border_corner_radii(
+        [radii[0] - left, radii[1] - right, radii[2] - right, radii[3] - left]
+            .map(|value| value.max(0.0)),
+        [radii_y[0] - top, radii_y[1] - top, radii_y[2] - bottom, radii_y[3] - bottom]
+            .map(|value| value.max(0.0)));
+    let mut rounded = (0..4).filter(|&corner| rx[corner] > 0.0 && ry[corner] > 0.0);
+    let mut empty = w == 0.0 || h == 0.0;
+    if let Some(corner) = rounded.next()
+        && rounded.next().is_none() && w > 0.0 && h > 0.0
+        && (rx[corner] > w || ry[corner] > h)
+    {
+        let mut corners = border_corner_curves(inner, rx, ry);
+        let curve = corners[corner];
+        if let Some((start, end)) = border_cubic_clip_rect(curve, inner) {
+            let clipped = border_cubic_section(curve, start, end);
+            corners[corner] = clipped;
+            let before = (corner + 3) % 4;
+            let after = (corner + 1) % 4;
+            // The large corner consumes the adjacent sharp corners. Join
+            // straight edges to its intersections, not to excluded vertices.
+            if start > 0.0 { corners[before] = [clipped[0]; 4]; }
+            if end < 1.0 { corners[after] = [clipped[3]; 4]; }
+            let mut sides = std::array::from_fn(|side|
+                border_side_curves(&corners, side, widths));
+            let split = border_corner_split(corner, widths).clamp(start, end);
+            sides[before].1 = border_cubic_section(curve, start, split);
+            sides[corner].0 = border_cubic_section(curve, split, end);
+            return sides;
+        }
+        empty = true;
+    }
+    if empty {
+        let collapse = *curve_collapse.get_or_insert_with(||
+            border_curve_collapse(rect, widths, radii, radii_y));
+        if let Some(collapse) = collapse && fraction >= collapse.fraction {
+            return [([collapse.point; 4], [collapse.point; 4]); 4];
+        }
+    }
+    // Multiple interacting large corners retain the existing fallback;
+    // they need a general contour intersection model.
+    let (rx, ry) = reduce_corner_radii_xy(w, h, rx, ry);
+    let corners = border_corner_curves(inner, rx, ry);
+    std::array::from_fn(|side| border_side_curves(&corners, side, widths))
+}
+
+fn border_cubic_clip_rect(curve: [Point; 4], rect: Rect) -> Option<(f32, f32)> {
+    let (mut start, mut end) = (0.0_f32, 1.0_f32);
+    for horizontal in [true, false] {
+        let coordinate = |point: Point| if horizontal { point.x } else { point.y };
+        let (a, b) = (coordinate(curve[0]), coordinate(curve[3]));
+        let (low, high) = if horizontal { (rect.x, rect.right()) }
+            else { (rect.y, rect.bottom()) };
+        if a.min(b) > high || a.max(b) < low { return None; }
+        if a == b { continue; }
+        let ascending = b > a;
+        let intersection = |bound: f32| {
+            let (mut lo, mut hi) = (0.0, 1.0);
+            for _ in 0..24 {
+                let mid = (lo + hi) * 0.5;
+                let value = coordinate(split_border_cubic(curve, mid).0[3]);
+                if (value < bound) == ascending { lo = mid; } else { hi = mid; }
+            }
+            (lo + hi) * 0.5
+        };
+        if ascending {
+            if a < low { start = start.max(intersection(low)); }
+            if b > high { end = end.min(intersection(high)); }
+        } else {
+            if a > high { start = start.max(intersection(high)); }
+            if b < low { end = end.min(intersection(low)); }
+        }
+    }
+    (start < end).then_some((start, end))
+}
+
+#[cfg(test)]
+mod rounded_band_tests {
+    use super::*;
+
+    fn joined_search_borders(with_pseudo: bool) -> (DisplayList, Vec<(Rect, [f32; 4], [f32; 4])>) {
+        let pseudo = if with_pseudo {
+            "#action::after{content:'';position:absolute;z-index:-1;left:0;top:-2px;\
+             width:48px;height:48px;border-radius:50%;background:#f1641e;transform:scale(.8)}"
+        } else { "" };
+        let html = format!("<!doctype html><style>body{{margin:0;background:white}}\
+            #group{{display:flex;position:relative;margin:16px;width:620px;height:48px}}\
+            #field,#action{{box-sizing:border-box;appearance:none;height:48px;padding:0;\
+                background:transparent;border:2px solid #312b36}}\
+            #field{{flex:1;min-width:0;border-right:0;border-radius:24px 0 0 24px}}\
+            #action{{position:relative;z-index:10;flex:none;width:48px;\
+                border-left:0;border-radius:0 24px 24px 0}}{pseudo}</style>\
+            <div id=group><input id=field><button id=action></button></div>");
+        let mut doc = crate::parse_html(&html);
+        let mut fonts = crate::layout::inline_layout::cache_test_font_system(false);
+        let mut engine = crate::layout::LayoutEngine::new();
+        engine.font_system = Some(&mut fonts);
+        engine.viewport_h = 96.0;
+        engine.layout(&mut doc, 680.0);
+        let list = super::super::display_list_builder::build_display_list(&doc.root, 680.0, 96.0);
+        let borders = list.commands.iter().filter_map(|command| match command {
+            PaintCmd::Border { rect, widths, radii, .. } => Some((*rect, *widths, *radii)),
+            _ => None,
+        }).collect::<Vec<_>>();
+        assert_eq!(borders.len(), 2, "author border command trace: {borders:?}");
+        assert_eq!(borders[0].1, [2.0, 0.0, 2.0, 2.0]);
+        assert_eq!(borders[0].2, [24.0, 0.0, 0.0, 24.0]);
+        assert_eq!(borders[1].1, [2.0, 2.0, 2.0, 0.0]);
+        assert_eq!(borders[1].2, [0.0, 24.0, 24.0, 0.0]);
+        assert_eq!(borders[0].0.right().to_bits(), borders[1].0.x.to_bits(),
+            "layout must join the authored boxes before replay: {borders:?}");
+        assert_eq!(borders[0].0.y.to_bits(), borders[1].0.y.to_bits());
+        assert_eq!(borders[0].0.h, 48.0);
+        assert_eq!(borders[1].0.h, 48.0);
+        if with_pseudo {
+            assert!(list.commands.iter().any(|command| matches!(command,
+                PaintCmd::PushTransform { .. })), "pseudo transform must reach replay");
+            assert!(list.commands.iter().any(|command| matches!(command,
+                PaintCmd::FillRect { color, .. } if *color == Color::rgb(241, 100, 30))),
+                "negative-z generated circle must reach replay");
+        }
+        (list, borders)
+    }
+
+    fn assert_joined_search_border_strip(pixels: &Pixmap, borders: &[(Rect, [f32; 4], [f32; 4])],
+        scale: f32, phase: &str) {
+        let input = borders[0].0;
+        let button = borders[1].0;
+        for y in [input.y, input.bottom() - 1.0] {
+            for x in (input.x + 26.0) as u32..(button.right() - 26.0) as u32 {
+                let pixel = pixels.pixel((x as f32 * scale) as u32, (y * scale) as u32).unwrap();
+                assert_eq!([pixel.red(), pixel.green(), pixel.blue(), pixel.alpha()],
+                    [49, 43, 54, 255],
+                    "{phase}: DPR={scale} x={x} y={y} border trace={borders:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn rounded_joined_search_border_commands_keep_straight_edges_without_pseudo() {
+        let (list, borders) = joined_search_borders(false);
+        for scale in [1.0, 2.0] {
+            let mut pixels = Pixmap::new((680.0 * scale) as u32, (96.0 * scale) as u32).unwrap();
+            replay(&list, &mut pixels, scale);
+            assert_joined_search_border_strip(&pixels, &borders, scale, "border-only replay");
+        }
+    }
+
+    #[test]
+    fn rounded_joined_search_border_commands_keep_edges_with_negative_z_transformed_pseudo() {
+        let (plain, borders) = joined_search_borders(false);
+        let (generated, generated_borders) = joined_search_borders(true);
+        assert_eq!(borders, generated_borders, "pseudo must not change border geometry/commands");
+        for scale in [1.0, 2.0] {
+            let mut before = Pixmap::new((680.0 * scale) as u32, (96.0 * scale) as u32).unwrap();
+            let mut after = before.clone();
+            replay(&plain, &mut before, scale);
+            replay(&generated, &mut after, scale);
+            assert_joined_search_border_strip(&before, &borders, scale, "before pseudo");
+            assert_joined_search_border_strip(&after, &borders, scale, "after pseudo");
+            assert_ne!(before.data(), after.data(), "the circle must actually change painted output");
+            let top = (borders[0].0.y * scale) as u32;
+            let bottom = ((borders[0].0.bottom() - 2.0) * scale) as u32;
+            for y in (top..top + (2.0 * scale) as u32)
+                .chain(bottom..bottom + (2.0 * scale) as u32) {
+                for x in (borders[0].0.x * scale) as u32..(borders[1].0.right() * scale) as u32 {
+                    assert_eq!(before.pixel(x, y), after.pixel(x, y),
+                        "pseudo overpaint: DPR={scale} x={x} y={y}");
+                }
+            }
+        }
+    }
+
+    const BOX: Rect = Rect { x: 12.0, y: 12.0, w: 200.0, h: 160.0 };
+    const WIDTHS: [f32; 4] = [18.0, 24.0, 15.0, 12.0];
+    const RX: [f32; 4] = [48.0, 54.0, 45.0, 51.0];
+    const RY: [f32; 4] = [42.0, 48.0, 51.0, 45.0];
+
+    #[test]
+    fn rounded_zero_width_solid_sides_preserve_large_mixed_contours_clip_and_alpha() {
+        for scale in [1.0, 2.0] {
+            for widths in [[2.0, 0.0, 2.0, 2.0], [2.0, 2.0, 2.0, 0.0],
+                [0.0, 3.0, 5.0, 2.0], [3.0, 2.0, 0.0, 4.0], [3.0, 0.0, 0.0, 4.0]] {
+                for (rx, ry) in [([0.0, 90.0, 60.0, 0.0], [0.0, 75.0, 65.0, 0.0]),
+                    ([90.0, 0.0, 0.0, 60.0], [75.0, 0.0, 0.0, 65.0]), (RX, RY)] {
+                    for (alpha, opacity) in [(255, 1.0), (180, 0.5)] {
+                        for clipped in [false, true] {
+                            let mut actual = Pixmap::new((240.0 * scale) as u32,
+                                (200.0 * scale) as u32).unwrap();
+                            let mut expected = actual.clone();
+                            let transform = Transform::from_row(scale, 0.0, 0.0, scale,
+                                3.25 * scale, 5.5 * scale);
+                            let mut clip = tiny_skia::Mask::new(actual.width(), actual.height()).unwrap();
+                            clip.fill_path(&PathBuilder::from_rect(SkRect::from_xywh(
+                                0.0, 0.0, 110.0 * scale, 200.0 * scale).unwrap()),
+                                FillRule::Winding, false, Transform::identity());
+                            let mask = clipped.then_some(&clip);
+                            let color = Color::rgba(49, 43, 54, alpha);
+                            let styles = widths.map(|width| if width == 0.0 { 0 } else { 1 });
+                            paint_border(&mut actual, &BOX, &widths, &[color; 4], &styles,
+                                &rx, &ry, opacity, transform, mask);
+                            paint_rounded_border_band_sides(&mut expected, &BOX, &widths, &styles,
+                                &[apply_opacity(&color, opacity); 4], &rx, &ry, transform, mask);
+                            assert_fill_pixels_equal(&actual, &expected, &format!(
+                                "zero-side solid DPR={scale} widths={widths:?} rx={rx:?} ry={ry:?} alpha={alpha} opacity={opacity} clipped={clipped}"));
+                            assert!(actual.pixels().iter().any(|pixel| pixel.alpha() > 0));
+                            assert!(actual.pixels().iter().all(|pixel|
+                                pixel.alpha() <= apply_opacity(&color, opacity).a),
+                                "same-color adjacent sides must not overdraw translucent joins");
+                            if clipped {
+                                assert!(actual.pixels().iter().zip(clip.data()).all(|(pixel, mask)|
+                                    *mask != 0 || pixel.alpha() == 0));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn rounded_empty_single_corner_interior_does_not_leave_a_phantom_hole() {
+        let rect = Rect::new(12.0, 12.0, 130.0, 130.0);
+        let mut failures = Vec::new();
+        for scale in [1.0, 2.0] {
+            for adjacent in [60.0, 75.0] {
+                let base = [adjacent, adjacent, 50.0, 50.0];
+                for corner in 0..4 {
+                    let reflect_x = matches!(corner, 0 | 3);
+                    let reflect_y = matches!(corner, 2 | 3);
+                    let mut widths = base;
+                    if reflect_x { widths.swap(1, 3); }
+                    if reflect_y { widths.swap(0, 2); }
+                    let mut radii = [0.0; 4];
+                    radii[corner] = 130.0;
+                    let expected_fraction = 130.0 / (adjacent + 50.0 * std::f32::consts::SQRT_2);
+                    let mut collapse_cache = None;
+                    let final_contour = rounded_border_band_contour(rect, widths,
+                        radii, radii, 1.0, &mut collapse_cache);
+                    let collapse = collapse_cache.unwrap().unwrap();
+                    assert!((collapse.fraction - expected_fraction).abs() < 0.00001);
+                    let expected_point = Point::from_xy(
+                        rect.x + if reflect_x { 130.0 - 50.0 * expected_fraction }
+                            else { 50.0 * expected_fraction },
+                        rect.y + if reflect_y { 50.0 * expected_fraction }
+                            else { 130.0 - 50.0 * expected_fraction });
+                    assert!((collapse.point.x - expected_point.x).abs() < 0.001
+                        && (collapse.point.y - expected_point.y).abs() < 0.001);
+                    assert_eq!(final_contour, [([collapse.point; 4], [collapse.point; 4]); 4]);
+                    let before = rounded_border_band_contour(rect, widths, radii, radii,
+                        expected_fraction - 0.05, &mut collapse_cache);
+                    assert_ne!(before, final_contour);
+                    let after = rounded_border_band_contour(rect, widths, radii, radii,
+                        (expected_fraction + 1.0) * 0.5, &mut collapse_cache);
+                    assert_eq!(after, final_contour);
+                    assert_eq!(collapse_cache, Some(Some(collapse)));
+                    for style in 4..=8 {
+                        for clipped in [false, true] {
+                            for (alpha, opacity) in [(255, 1.0), (180, 0.5)] {
+                                let mut pixels = Pixmap::new((180.0 * scale) as u32,
+                                    (180.0 * scale) as u32).unwrap();
+                                let mut mask = tiny_skia::Mask::new(pixels.width(), pixels.height()).unwrap();
+                                mask.fill_path(&PathBuilder::from_rect(SkRect::from_xywh(
+                                    0.0, 0.0, 110.0 * scale, 180.0 * scale).unwrap()),
+                                    FillRule::Winding, false, Transform::identity());
+                                let transform = Transform::from_row(scale, 0.0, 0.0, scale,
+                                    0.25 * scale, 0.5 * scale);
+                                let color = Color::rgba(100, 120, 140, alpha);
+                                paint_border(&mut pixels, &rect, &widths, &[color; 4], &[style; 4],
+                                    &radii, &radii, opacity, transform, clipped.then_some(&mask));
+                                // At the final inset even the closest rectangle
+                                // point (50,80) is outside the reduced circle:
+                                // 50^2 + 50^2 > (130-adjacent)^2. No hole remains.
+                                assert!(2.0 * 50.0_f32.powi(2) > (130.0_f32 - adjacent).powi(2));
+                                for (x, y, ink) in [(51.0, 77.0, true),
+                                    (28.0, 100.0, style != 4), (8.0, 118.0, true),
+                                    (120.0, 10.0, false)]
+                                {
+                                    let px = ((rect.x + if reflect_x { 130.0 - x } else { x }
+                                        + 0.25) * scale) as u32;
+                                    let py = ((rect.y + if reflect_y { 130.0 - y } else { y }
+                                        + 0.5) * scale) as u32;
+                                    let expected = if ink && (!clipped || px < (110.0 * scale) as u32)
+                                        { apply_opacity(&color, opacity).a as i32 } else { 0 };
+                                    let actual = pixels.pixel(px, py).unwrap().alpha();
+                                    if (actual as i32 - expected).abs() > 2 {
+                                        failures.push(format!("scale={scale} corner={corner} adjacent={adjacent} style={style} clipped={clipped} alpha={alpha} point={x},{y}: got={actual} expected={expected}"));
+                                    }
+                                }
+                                assert!(pixels.pixels().iter().zip(mask.data()).all(|(pixel, coverage)|
+                                    !clipped || *coverage != 0 || pixel.alpha() == 0));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assert!(failures.is_empty(), "empty curved interior regression: {failures:?}");
+    }
+
+    #[test]
+    fn rounded_single_large_corner_keeps_partial_inner_arcs_at_1x_2x() {
+        let rect = Rect::new(12.0, 12.0, 130.0, 130.0);
+        let color = Color::rgba(100, 120, 140, 180);
+        let mut failures = Vec::new();
+        for scale in [1.0, 2.0] {
+            for base in [[30.0; 4], [30.0, 36.0, 24.0, 18.0]] {
+                for corner in 0..4 {
+                    let reflect_x = matches!(corner, 0 | 3);
+                    let reflect_y = matches!(corner, 2 | 3);
+                    let mut widths = base;
+                    if reflect_x { widths.swap(1, 3); }
+                    if reflect_y { widths.swap(0, 2); }
+                    let mut radii = [0.0; 4];
+                    radii[corner] = 130.0;
+                    let mut curve_collapse = None;
+                    for fraction in [1.0 / 3.0, 0.5, 2.0 / 3.0, 1.0] {
+                        let contour = rounded_border_band_contour(rect, widths,
+                            radii, radii, fraction, &mut curve_collapse);
+                        let [top, right, bottom, left] = widths.map(|value| value * fraction);
+                        let inner = Rect::new(rect.x + left, rect.y + top,
+                            rect.w - left - right, rect.h - top - bottom);
+                        for side in 0..4 {
+                            let end = contour[side].1[3];
+                            let next = contour[(side + 1) % 4].0[0];
+                            assert!((end.x - next.x).abs() < 0.0001
+                                && (end.y - next.y).abs() < 0.0001);
+                            for curve in [contour[side].0, contour[side].1] {
+                                for point in curve {
+                                    assert!(point.x >= inner.x - 0.0001
+                                        && point.x <= inner.right() + 0.0001
+                                        && point.y >= inner.y - 0.0001
+                                        && point.y <= inner.bottom() + 0.0001,
+                                        "clipped contour: corner={corner} fraction={fraction} point={point:?}");
+                                }
+                            }
+                        }
+                    }
+                    for style in 4..=8 {
+                        for clipped in [false, true] {
+                            let mut pixels = Pixmap::new((180.0 * scale) as u32,
+                                (180.0 * scale) as u32).unwrap();
+                            let mut mask = tiny_skia::Mask::new(pixels.width(), pixels.height()).unwrap();
+                            mask.fill_path(&PathBuilder::from_rect(SkRect::from_xywh(
+                                0.0, 0.0, 110.0 * scale, 180.0 * scale).unwrap()),
+                                FillRule::Winding, false, Transform::identity());
+                            let transform = Transform::from_row(scale, 0.0, 0.0, scale,
+                                0.25 * scale, 0.5 * scale);
+                            paint_border(&mut pixels, &rect, &widths, &[color; 4], &[style; 4],
+                                &radii, &radii, 0.5, transform, clipped.then_some(&mask));
+                            // Independent inset domain: the ellipse keeps its center
+                            // at (0,130) while its radii lose right/top thickness.
+                            // Intersect it with the inset rectangle, rather than
+                            // shrinking the radius again to fit that rectangle.
+                            let inside = |x: f32, y: f32, fraction: f32| {
+                                x >= base[3] * fraction && x <= 130.0 - base[1] * fraction
+                                    && y >= base[0] * fraction && y <= 130.0 - base[2] * fraction
+                                    && (x / (130.0 - base[1] * fraction)).powi(2)
+                                        + ((y - 130.0) / (130.0 - base[0] * fraction)).powi(2) < 1.0
+                            };
+                            for (x, y) in [(48.0, 38.0), (45.0, 23.0), (60.0, 60.0)] {
+                                let expected_ink = if style == 4 {
+                                    inside(x, y, 0.0) && !inside(x, y, 1.0 / 3.0)
+                                        || inside(x, y, 2.0 / 3.0) && !inside(x, y, 1.0)
+                                } else { inside(x, y, 0.0) && !inside(x, y, 1.0) };
+                                let px = ((rect.x + if reflect_x { 130.0 - x } else { x }
+                                    + 0.25) * scale) as u32;
+                                let py = ((rect.y + if reflect_y { 130.0 - y } else { y }
+                                    + 0.5) * scale) as u32;
+                                let expected = if expected_ink && (!clipped || px < (110.0 * scale) as u32)
+                                    { 90 } else { 0 };
+                                let alpha = pixels.pixel(px, py).unwrap().alpha();
+                                if (alpha as i32 - expected).abs() > 2 {
+                                    failures.push(format!("scale={scale} corner={corner} widths={widths:?} style={style} clipped={clipped} point={x},{y}: alpha={alpha} expected={expected}"));
+                                }
+                            }
+                            assert!(pixels.pixels().iter().zip(mask.data()).all(|(pixel, coverage)|
+                                !clipped || *coverage != 0 || pixel.alpha() == 0));
+                        }
+                    }
+                }
+            }
+        }
+        assert!(failures.is_empty(), "partial inner arc regression: {failures:?}");
+    }
+
+    #[test]
+    fn rounded_narrow_inner_corners_are_square_at_1x_2x() {
+        let mut failures = Vec::new();
+        for scale in [1.0, 2.0] {
+            for clipped in [false, true] {
+                let mut actual = Pixmap::new((240.0 * scale) as u32,
+                    (200.0 * scale) as u32).unwrap();
+                let mut expected = actual.clone();
+                let transform = Transform::from_scale(scale, scale);
+                let mut mask = tiny_skia::Mask::new(actual.width(), actual.height()).unwrap();
+                mask.fill_path(&PathBuilder::from_rect(SkRect::from_xywh(
+                    0.0, 0.0, 206.0 * scale, 200.0 * scale).unwrap()),
+                    FillRule::Winding, false, Transform::identity());
+                let clip = clipped.then_some(&mask);
+                let color = Color::rgba(100, 120, 140, 180);
+                paint_border(&mut actual, &BOX, &WIDTHS, &[color; 4], &[7; 4],
+                    &RX, &[0.25; 4], 0.5, transform, clip);
+                let inner = [Point::from_xy(BOX.x + WIDTHS[3], BOX.y + WIDTHS[0]),
+                    Point::from_xy(BOX.right() - WIDTHS[1], BOX.y + WIDTHS[0]),
+                    Point::from_xy(BOX.right() - WIDTHS[1], BOX.bottom() - WIDTHS[2]),
+                    Point::from_xy(BOX.x + WIDTHS[3], BOX.bottom() - WIDTHS[2])];
+                // Independent inner reference: zero vertical radii give four
+                // sharp padding corners, not points along horizontal segments.
+                for side in 0..4 {
+                    let (first, last) = rounded_rect_side_curves(side, BOX.x, BOX.y,
+                        BOX.w, BOX.h, RX, [0.25; 4], WIDTHS).unwrap();
+                    let mut path = PathBuilder::new();
+                    path.move_to(first[0].x, first[0].y);
+                    for curve in [first, last] {
+                        path.line_to(curve[0].x, curve[0].y);
+                        path.cubic_to(curve[1].x, curve[1].y, curve[2].x, curve[2].y,
+                            curve[3].x, curve[3].y);
+                    }
+                    let end = inner[(side + 1) % 4];
+                    path.line_to(end.x, end.y);
+                    path.line_to(inner[side].x, inner[side].y);
+                    path.close();
+                    let shade = shade_border_color(apply_opacity(&color, 0.5),
+                        !matches!(side, 0 | 3));
+                    let mut paint = Paint::default();
+                    paint.set_color(to_sk_color(&shade));
+                    paint.anti_alias = true;
+                    expected.fill_path(&path.finish().unwrap(), &paint,
+                        FillRule::Winding, transform, clip);
+                }
+                for (x, y) in [(184, 28), (28, 28), (184, 159), (28, 159)] {
+                    if actual.pixel((x as f32 * scale) as u32, (y as f32 * scale) as u32)
+                        != expected.pixel((x as f32 * scale) as u32, (y as f32 * scale) as u32)
+                    {
+                        failures.push(format!("scale={scale} clipped={clipped} sample={x},{y}"));
+                    }
+                }
+                let curves = rounded_rect_side_curves(0, inner[0].x, inner[0].y,
+                    inner[1].x - inner[0].x, inner[3].y - inner[0].y,
+                    [36.0, 30.0, 21.0, 39.0], [0.0; 4], WIDTHS).unwrap();
+                if curves.0[0] != inner[0] || curves.1[3] != inner[1] {
+                    failures.push(format!("sharp inner endpoints: scale={scale}"));
+                }
+                assert!(actual.pixels().iter().zip(mask.data()).all(|(pixel, coverage)|
+                    !clipped || *coverage != 0 || pixel.alpha() == 0));
+            }
+        }
+        assert!(failures.is_empty(), "narrow inner corner regression: {failures:?}");
+    }
+
+    #[test]
+    fn rounded_nonuniform_followup_dispatch_preserves_shared_geometry_alpha_and_clip() {
+        let mut mismatches = Vec::new();
+        for scale in [1.0, 2.0] {
+            for (rx, ry) in [(RX, RY), ([0.25; 4], RY), (RX, [0.25; 4])] {
+                for styles in [[4; 4], [5; 4], [6; 4], [7; 4], [8; 4],
+                    [1, 4, 5, 6], [7, 1, 8, 7]]
+                {
+                    let mut actual = Pixmap::new((240.0 * scale) as u32,
+                        (200.0 * scale) as u32).unwrap();
+                    let mut expected = actual.clone();
+                    let transform = Transform::from_row(scale, 0.0, 0.0, scale,
+                        3.25 * scale, 5.5 * scale);
+                    let mut clip = tiny_skia::Mask::new(actual.width(), actual.height()).unwrap();
+                    clip.fill_path(&PathBuilder::from_rect(SkRect::from_xywh(
+                        0.0, 0.0, 110.0 * scale, 200.0 * scale).unwrap()),
+                        FillRule::Winding, false, Transform::identity());
+                    let color = Color::rgba(100, 120, 140, 180);
+                    paint_border(&mut actual, &BOX, &WIDTHS, &[color; 4], &styles,
+                        &rx, &ry, 0.5, transform, Some(&clip));
+                    paint_rounded_border_band_sides(&mut expected, &BOX, &WIDTHS,
+                        &styles, &[apply_opacity(&color, 0.5); 4], &rx, &ry,
+                        transform, Some(&clip));
+                    assert!(expected.pixels().iter().any(|pixel| pixel.alpha() == 90));
+                    assert!(actual.pixels().iter().zip(clip.data()).all(|(pixel, mask)|
+                        *mask != 0 || pixel.alpha() == 0));
+                    if actual.data() != expected.data() {
+                        mismatches.push(format!(
+                            "scale={scale} styles={styles:?} rx={rx:?} ry={ry:?}"));
+                    }
+                    if rx == RX && ry == RY {
+                        for fraction in [0.25, 0.75] {
+                            let point = corner_sample(0, fraction, 0.85);
+                            let pixel = actual.pixel(((point.x + 3.25) * scale) as u32,
+                                ((point.y + 5.5) * scale) as u32).unwrap().demultiply();
+                            let mut expected_color = apply_opacity(&color, 0.5);
+                            for_each_border_band(WIDTHS[0], 0, styles[0], expected_color,
+                                |start, end, shade| {
+                                    if fraction > start && fraction < end {
+                                        expected_color = shade;
+                                    }
+                                });
+                            assert!((pixel.alpha() as i32 - 90).abs() <= 2,
+                                "corner alpha: scale={scale} styles={styles:?} fraction={fraction}");
+                            assert!((pixel.red() as i32 - expected_color.r as i32).abs() <= 2
+                                && (pixel.green() as i32 - expected_color.g as i32).abs() <= 2
+                                && (pixel.blue() as i32 - expected_color.b as i32).abs() <= 2,
+                                "corner shade: scale={scale} styles={styles:?} fraction={fraction}");
+                        }
+                    }
+                }
+            }
+        }
+        assert!(mismatches.is_empty(), "shared contour dispatch: {mismatches:?}");
+    }
+
+    // Independent quarter-ellipse sample, with the same cubic approximation
+    // used throughout replay. Its center stays fixed until an inner radius clamps.
+    fn corner_sample(corner: usize, fraction: f32, t: f32) -> Point {
+        let horizontal = WIDTHS[if corner == 0 || corner == 3 { 3 } else { 1 }];
+        let vertical = WIDTHS[if corner < 2 { 0 } else { 2 }];
+        let rx = RX[corner] - horizontal * fraction;
+        let ry = RY[corner] - vertical * fraction;
+        let cx = if corner == 0 || corner == 3 { BOX.x + RX[corner] }
+            else { BOX.right() - RX[corner] };
+        let cy = if corner < 2 { BOX.y + RY[corner] }
+            else { BOX.bottom() - RY[corner] };
+        let k = 0.552_284_8;
+        let a = (1.0 - t).powi(3) + 3.0 * (1.0 - t).powi(2) * t
+            + 3.0 * (1.0 - t) * t * t * (1.0 - k);
+        let b = 3.0 * (1.0 - t).powi(2) * t * k
+            + 3.0 * (1.0 - t) * t * t + t.powi(3);
+        let (dx, dy) = match corner {
+            0 => (-a, -b), 1 => (b, -a), 2 => (a, b), _ => (-b, a),
+        };
+        Point::from_xy(cx + rx * dx, cy + ry * dy)
+    }
+
+    #[test]
+    fn rounded_nonuniform_bands_keep_corner_stripes_gaps_and_relief_at_1x_2x() {
+        let colors = [Color::rgba(120, 70, 160, 255), Color::rgba(40, 140, 90, 255),
+            Color::rgba(160, 90, 40, 255), Color::rgba(60, 100, 180, 255)];
+        for scale in [1, 2] {
+            for style in 4..=8 {
+                let mut pixels = Pixmap::new(240 * scale, 200 * scale).unwrap();
+                paint_border(&mut pixels, &BOX, &WIDTHS, &colors, &[style; 4],
+                    &RX, &RY, 1.0, Transform::from_scale(scale as f32, scale as f32), None);
+                for corner in 0..4 {
+                    for t in [0.15, 0.85] {
+                        let side = if t < 0.5 { (corner + 3) % 4 } else { corner };
+                        let fractions: &[f32] = if style == 4 { &[1.0 / 6.0, 0.5, 5.0 / 6.0] }
+                            else { &[0.25, 0.75] };
+                        for &fraction in fractions {
+                            let point = corner_sample(corner, fraction, t);
+                            let pixel = pixels.pixel((point.x * scale as f32) as u32,
+                                (point.y * scale as f32) as u32).unwrap().demultiply();
+                            if style == 4 && fraction == 0.5 {
+                                assert!(pixel.alpha() <= 8,
+                                    "gap: scale={scale} corner={corner} t={t}: {pixel:?}");
+                                continue;
+                            }
+                            let mut expected = colors[side];
+                            for_each_border_band(WIDTHS[side], side, style, colors[side],
+                                |start, end, color| {
+                                    if fraction > start && fraction < end { expected = color; }
+                                });
+                            assert!(pixel.alpha() >= 247,
+                                "band: scale={scale} style={style} corner={corner} t={t} f={fraction}: {pixel:?}");
+                            assert_eq!((pixel.red(), pixel.green(), pixel.blue()),
+                                (expected.r, expected.g, expected.b));
+                        }
+                    }
+                }
+                for (x, y) in [(12, 12), (100, 90), (220, 180)] {
+                    assert_eq!(pixels.pixel(x * scale, y * scale).unwrap().alpha(), 0);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn rounded_nonuniform_bands_preserve_transform_clip_and_opacity() {
+        for scale in [1, 2] {
+            let mut pixels = Pixmap::new(240 * scale, 200 * scale).unwrap();
+            let mut mask = tiny_skia::Mask::new(240 * scale, 200 * scale).unwrap();
+            mask.fill_path(&PathBuilder::from_rect(SkRect::from_xywh(0.0, 0.0,
+                110.0 * scale as f32, 200.0 * scale as f32).unwrap()),
+                FillRule::Winding, false, Transform::identity());
+            let transform = Transform::from_row(scale as f32, 0.0, 0.0, scale as f32,
+                3.0 * scale as f32, 5.0 * scale as f32);
+            paint_border(&mut pixels, &BOX, &WIDTHS, &[Color::rgba(100, 120, 140, 240); 4],
+                &[6; 4], &RX, &RY, 0.5, transform, Some(&mask));
+            for fraction in [0.25, 0.75] {
+                let p = corner_sample(0, fraction, 0.85);
+                let alpha = pixels.pixel(((p.x + 3.0) * scale as f32) as u32,
+                    ((p.y + 5.0) * scale as f32) as u32).unwrap().alpha();
+                assert!((alpha as i32 - 120).abs() <= 2);
+            }
+            assert!(pixels.pixels().iter().any(|pixel| pixel.alpha() > 0));
+            for y in 0..pixels.height() {
+                for x in 110 * scale..pixels.width() {
+                    assert_eq!(pixels.pixel(x, y).unwrap().alpha(), 0);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn rounded_nonuniform_band_inputs_are_safe_and_corner_contours_meet() {
+        for fraction in [0.0, 1.0 / 3.0, 0.5, 2.0 / 3.0, 1.0] {
+            let [top, right, bottom, left] = WIDTHS.map(|v| v * fraction);
+            let rx = [RX[0] - left, RX[1] - right, RX[2] - right, RX[3] - left];
+            let ry = [RY[0] - top, RY[1] - top, RY[2] - bottom, RY[3] - bottom];
+            for side in 0..4 {
+                let curves = |side| rounded_rect_side_curves(side, BOX.x + left, BOX.y + top,
+                    BOX.w - left - right, BOX.h - top - bottom, rx, ry, WIDTHS).unwrap();
+                assert_eq!(curves(side).1[3], curves((side + 1) % 4).0[0]);
+            }
+        }
+        let mut pixels = Pixmap::new(240, 200).unwrap();
+        for widths in [[f32::NAN, 24.0, 15.0, 12.0], [f32::INFINITY; 4], [-1.0; 4],
+            [0.0; 4]] {
+            paint_rounded_border_bands(&mut pixels, &BOX, 0, &widths, 4,
+                Color::rgba(120, 80, 40, 255), &RX, &RY, Transform::identity(), None);
+        }
+        for rect in [Rect::new(f32::NAN, 0.0, 200.0, 160.0),
+            Rect::new(0.0, 0.0, 0.0, 160.0), Rect::new(0.0, 0.0, f32::INFINITY, 160.0)] {
+            paint_rounded_border_bands(&mut pixels, &rect, 0, &WIDTHS, 4,
+                Color::rgba(120, 80, 40, 255), &RX, &RY, Transform::identity(), None);
+        }
+        for radii in [[f32::NAN; 4], [f32::INFINITY; 4], [-1.0; 4]] {
+            paint_rounded_border_bands(&mut pixels, &BOX, 0, &WIDTHS, 4,
+                Color::rgba(120, 80, 40, 255), &radii, &RY, Transform::identity(), None);
+        }
+        assert!(pixels.pixels().iter().all(|pixel| pixel.alpha() == 0));
+    }
+
+    #[test]
+    fn rounded_nonuniform_bands_handle_zero_sides_and_clamped_inner_radii() {
+        for scale in [1, 2] {
+            for widths in [WIDTHS, [18.0, 0.0, 15.0, 0.0]] {
+                let mut pixels = Pixmap::new(240 * scale, 200 * scale).unwrap();
+                paint_border(&mut pixels, &BOX, &widths, &[Color::rgba(120, 80, 40, 255); 4],
+                    &[4, 5, 7, 8], &[8.0, 54.0, 0.0, 51.0], &[42.0, 8.0, 0.0, 45.0],
+                    1.0, Transform::from_scale(scale as f32, scale as f32), None);
+                assert!(pixels.pixels().iter().any(|pixel| pixel.alpha() > 0));
+                assert_eq!(pixels.pixel(100 * scale, 90 * scale).unwrap().alpha(), 0);
+                for y in 0..pixels.height() {
+                    for x in 0..pixels.width() {
+                        if x < 12 * scale || x >= 212 * scale
+                            || y < 12 * scale || y >= 172 * scale
+                        {
+                            assert_eq!(pixels.pixel(x, y).unwrap().alpha(), 0);
+                        }
+                    }
+                }
+                if widths[1] == 0.0 {
+                    assert_eq!(pixels.pixel(211 * scale, 90 * scale).unwrap().alpha(), 0);
+                    assert_eq!(pixels.pixel(12 * scale, 90 * scale).unwrap().alpha(), 0);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn rounded_same_color_double_bands_have_no_internal_seams() {
+        for scale in [1.0, 2.0] {
+            for (rect, widths) in [
+                (Rect::new(16.0, 16.0, 60.0, 60.0), [30.0; 4]),
+                (Rect::new(16.0, 16.0, 80.0, 60.0), [30.0, 24.0, 30.0, 16.0]),
+                (Rect::new(16.0, 16.0, 60.0, 60.0), [42.0, 48.0, 42.0, 48.0]),
+                (Rect::new(16.0, 16.0, 160.0, 120.0), WIDTHS),
+            ] {
+                for (alpha, opacity) in [(255, 1.0), (180, 0.5)] {
+                    for transform in [Transform::from_scale(scale, scale),
+                        Transform::from_row(scale, 0.18 * scale, -0.12 * scale, scale,
+                            12.25 * scale, 3.5 * scale)]
+                    {
+                        for clipped in [false, true] {
+                            let mut actual = Pixmap::new((240.0 * scale) as u32,
+                                (200.0 * scale) as u32).unwrap();
+                            let mut expected = actual.clone();
+                            let mut mask = tiny_skia::Mask::new(actual.width(), actual.height()).unwrap();
+                            mask.fill_path(&PathBuilder::from_rect(SkRect::from_xywh(
+                                0.0, 0.0, 65.0 * scale, 200.0 * scale).unwrap()),
+                                FillRule::Winding, false, Transform::identity());
+                            let clip = clipped.then_some(&mask);
+                            let color = Color::rgba(20, 128, 40, alpha);
+                            paint_border(&mut actual, &rect, &widths, &[color; 4], &[4; 4],
+                                &[30.0; 4], &[30.0; 4], opacity, transform, clip);
+                            let resolved = apply_opacity(&color, opacity);
+                            let mut paint = Paint::default();
+                            paint.set_color(to_sk_color(&resolved));
+                            paint.anti_alias = true;
+                            // Reference: two whole annuli, never partitioned into sides.
+                            let contour = |fraction: f32| {
+                                let [top, right, bottom, left] = widths.map(|v| v * fraction);
+                                rounded_rect_path_corners_xy(rect.x + left, rect.y + top,
+                                    rect.w - left - right, rect.h - top - bottom,
+                                    [30.0 - left, 30.0 - right, 30.0 - right, 30.0 - left]
+                                        .map(|v| v.max(0.0)),
+                                    [30.0 - top, 30.0 - top, 30.0 - bottom, 30.0 - bottom]
+                                        .map(|v| v.max(0.0)))
+                            };
+                            for (start, end) in [(0.0, 1.0 / 3.0), (2.0 / 3.0, 1.0)] {
+                                let Some(outer) = contour(start) else { continue; };
+                                let mut ring = PathBuilder::new();
+                                ring.push_path(&outer);
+                                if let Some(inner) = contour(end) { ring.push_path(&inner); }
+                                expected.fill_path(&ring.finish().unwrap(), &paint,
+                                    FillRule::EvenOdd, transform, clip);
+                            }
+                            let mut interior_count = 0;
+                            for (index, (pixel, reference)) in actual.pixels().iter()
+                                .zip(expected.pixels()).enumerate()
+                            {
+                                let x = index as u32 % expected.width();
+                                let y = index as u32 / expected.width();
+                                let interior = reference.alpha() == resolved.a
+                                    && x > 0 && y > 0
+                                    && x + 1 < expected.width() && y + 1 < expected.height()
+                                    && (y - 1..=y + 1).all(|py| (x - 1..=x + 1).all(|px|
+                                        expected.pixel(px, py).unwrap().alpha() == resolved.a));
+                                if interior {
+                                    interior_count += 1;
+                                    assert!((pixel.alpha() as i32 - resolved.a as i32).abs() <= 1,
+                                        "internal seam: scale={scale} widths={widths:?} alpha={alpha} clipped={clipped} index={index} got={} expected={}",
+                                        pixel.alpha(), resolved.a);
+                                    let pixel = pixel.demultiply();
+                                    assert!((pixel.green() as i32 - resolved.g as i32).abs() <= 2);
+                                }
+                                if clipped && mask.data()[index] == 0 {
+                                    assert_eq!(pixel.alpha(), 0);
+                                }
+                            }
+                            assert!(interior_count > 50);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn rounded_same_shade_relief_bands_join_across_adjacent_sides() {
+        let rect = Rect::new(16.0, 16.0, 60.0, 60.0);
+        for scale in [1.0, 2.0] {
+            for style in 5..=8 {
+                for (alpha, opacity) in [(255, 1.0), (180, 0.5)] {
+                    for transform in [Transform::from_scale(scale, scale),
+                        Transform::from_row(scale, 0.18 * scale, -0.12 * scale, scale,
+                            12.25 * scale, 3.5 * scale)]
+                    {
+                        let mut pixels = Pixmap::new((120.0 * scale) as u32,
+                            (120.0 * scale) as u32).unwrap();
+                        let color = Color::rgba(100, 120, 140, alpha);
+                        paint_border(&mut pixels, &rect, &[30.0; 4], &[color; 4], &[style; 4],
+                            &[30.0; 4], &[30.0; 4], opacity, transform, None);
+                        // Outer and inner joins on the TL and BR diagonals.
+                        // These sides share shades, even though the whole ring does not.
+                        for value in [26.0, 40.0, 52.0, 66.0] {
+                            let x = transform.sx * value + transform.kx * value + transform.tx;
+                            let y = transform.ky * value + transform.sy * value + transform.ty;
+                            let pixel = pixels.pixel(x as u32, y as u32).unwrap();
+                            assert_eq!(pixel.alpha(), apply_opacity(&color, opacity).a,
+                                "same-shade join: scale={scale} style={style} value={value}");
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn rounded_bands_preserve_collapsed_and_oversized_inner_edges_at_1x_2x() {
+        let rect = Rect::new(12.0, 12.0, 60.0, 40.0);
+        let color = Color::rgba(120, 80, 160, 255);
+        for scale in [1, 2] {
+            for widths in [
+                [20.0, 30.0, 20.0, 30.0], // Both inner dimensions equal zero.
+                [20.0, 12.0, 20.0, 6.0],  // Collapsed horizontal line.
+                [9.0, 42.0, 12.0, 18.0],  // Collapsed vertical line.
+                [24.0, 42.0, 30.0, 36.0], // Both inner dimensions negative.
+                [30.0; 4],               // Uniform double shortcut must not run.
+                [200.0; 4],              // Even the first stripe reaches the center.
+            ] {
+                for style in 4..=8 {
+                    let transform = Transform::from_scale(scale as f32, scale as f32);
+                    let mut direct = Pixmap::new(96 * scale, 72 * scale).unwrap();
+                    paint_rounded_border_band_sides(&mut direct, &rect, &widths, &[style; 4],
+                        &[color; 4], &[8.0; 4], &[8.0; 4], transform, None);
+                    let mut replay = Pixmap::new(96 * scale, 72 * scale).unwrap();
+                    paint_border(&mut replay, &rect, &widths, &[color; 4], &[style; 4],
+                        &[8.0; 4], &[8.0; 4], 1.0, transform, None);
+                    assert_eq!(direct.data(), replay.data(),
+                        "dispatch: style={style} widths={widths:?} scale={scale}");
+                    let sample = |x, y| replay.pixel(x * scale, y * scale).unwrap().demultiply();
+                    let outer = sample(42, 14);
+                    assert_eq!(outer.alpha(), 255,
+                        "outer: style={style} widths={widths:?} scale={scale}");
+                    let expected = match style {
+                        5 | 7 => shade_border_color(color, false),
+                        6 | 8 => shade_border_color(color, true),
+                        _ => color,
+                    };
+                    assert_eq!((outer.red(), outer.green(), outer.blue()),
+                        (expected.r, expected.g, expected.b));
+                    if style == 4 && widths[0] <= 24.0 {
+                        let gap_y = (rect.y + widths[0] * 0.5) as u32;
+                        assert_eq!(sample(42, gap_y).alpha(), 0,
+                            "double gap: widths={widths:?} scale={scale}");
+                    }
+                    if style == 4 && widths == [24.0, 42.0, 30.0, 36.0] {
+                        assert_eq!(sample(40, 28).alpha(), 255,
+                            "visible inner stripe before the meeting point");
+                    }
+                    if matches!(style, 7 | 8) || widths[0] == 200.0 {
+                        assert!(sample(42, 26).alpha() >= 250,
+                            "collapsed contour coverage: style={style} widths={widths:?} scale={scale}");
+                    }
+                    for y in 0..replay.height() {
+                        for x in 0..replay.width() {
+                            if x < 12 * scale || x >= 72 * scale
+                                || y < 12 * scale || y >= 52 * scale
+                            {
+                                assert_eq!(replay.pixel(x, y).unwrap().alpha(), 0,
+                                    "no inverted contour spill outside border box");
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -7560,11 +14021,123 @@ fn shade_border_color(color: Color, lighter: bool) -> Color {
     Color::rgba(shade(color.r), shade(color.g), shade(color.b), color.a)
 }
 
+struct PreparedGradientShader<'a> {
+    rect: Rect,
+    kind: u8,
+    angle: f32,
+    line: (f32, f32, f32),
+    center: (f32, f32),
+    radii: (f32, f32),
+    authored_stops: &'a [(Color, f32)],
+    stops: Vec<tiny_skia::GradientStop>,
+    origin: f32,
+    extent: f32,
+    opacity: f32,
+}
+
+impl<'a> PreparedGradientShader<'a> {
+    fn new(rect: Rect, kind: u8, angle: f32, direction: GradientDirection,
+        center: (f32, f32), radii: (f32, f32), stops: &'a [(Color, f32)], opacity: f32) -> Self {
+        let repeating = matches!(kind, 3 | 4 | 6);
+        let origin = if repeating { stops.first().map_or(0.0, |stop| stop.1) } else { 0.0 };
+        let (prepared, extent) = if repeating {
+            let extent = stops.last().map_or(0.0, |stop| stop.1) - origin;
+            (raster_gradient_stop_range(stops, opacity, origin,
+                extent.max(f32::MIN_POSITIVE), false), extent)
+        } else { raster_gradient_stops(stops, opacity) };
+        Self { rect, kind, angle, line: linear_gradient_geometry(rect, angle, direction),
+            center, radii, authored_stops: stops, stops: prepared, origin, extent, opacity }
+    }
+
+    fn average_for(&self, transform: Transform) -> Option<Color> {
+        if !matches!(self.kind, 3 | 4 | 6) { return None; }
+        let length = gradient_sampling_length(self.kind, self.line, self.radii.0, self.radii.1, transform);
+        repeating_gradient_average(self.authored_stops, length)
+    }
+
+    fn shader_at(&self, x: f32, y: f32, average: Option<Color>) -> Option<tiny_skia::Shader<'static>> {
+        use tiny_skia::{LinearGradient, Point, RadialGradient, SpreadMode, SweepGradient};
+        if self.authored_stops.is_empty() { return None; }
+        if self.authored_stops.len() == 1 {
+            let color = self.authored_stops[0].0;
+            return Some(tiny_skia::Shader::SolidColor(tiny_skia::Color::from_rgba8(
+                color.r, color.g, color.b, (color.a as f32 * self.opacity).clamp(0.0, 255.0) as u8)));
+        }
+        let repeating = matches!(self.kind, 3 | 4 | 6);
+        if let Some(color) = average {
+            return Some(tiny_skia::Shader::SolidColor(tiny_skia::Color::from_rgba8(
+                color.r, color.g, color.b, (color.a as f32 * self.opacity).clamp(0.0, 255.0) as u8)));
+        }
+        let spread = if repeating { SpreadMode::Repeat } else { SpreadMode::Pad };
+        match self.kind {
+            1 | 3 => {
+                let (dx, dy, half) = self.line;
+                if half <= 0.0 { return None; }
+                let cx = x + self.rect.w / 2.0;
+                let cy = y + self.rect.h / 2.0;
+                LinearGradient::new(
+                    Point::from_xy(cx + dx * half * (2.0 * self.origin - 1.0),
+                        cy + dy * half * (2.0 * self.origin - 1.0)),
+                    Point::from_xy(cx + dx * half * (2.0 * (self.origin + self.extent) - 1.0),
+                        cy + dy * half * (2.0 * (self.origin + self.extent) - 1.0)),
+                    self.stops.clone(), spread, Transform::identity())
+            }
+            2 | 4 => {
+                // Preserve CSS ellipse geometry in the canonical unit-circle shader.
+                let center = Point::from_xy(0.0, 0.0);
+                let start = if repeating { self.origin.rem_euclid(self.extent) / self.extent } else { 0.0 };
+                RadialGradient::new(center, start, center, start + 1.0, self.stops.clone(), spread,
+                    Transform::from_scale(self.radii.0 * self.extent, self.radii.1 * self.extent)
+                        .post_translate(x + self.center.0, y + self.center.1))
+            }
+            5 | 6 => {
+                let cx = x + self.center.0;
+                let cy = y + self.center.1;
+                let origin = if repeating { self.origin.rem_euclid(self.extent) - self.extent } else { self.origin };
+                SweepGradient::new(Point::from_xy(cx, cy), origin * 360.0,
+                    (origin + self.extent) * 360.0, self.stops.clone(), spread,
+                    Transform::from_rotate_at(self.angle - 90.0, cx, cy))
+            }
+            _ => None,
+        }
+    }
+}
+
+enum BorderImagePatchSource<'a> {
+    Raster(&'a ImageRef),
+    Gradient(&'a PreparedGradientShader<'a>),
+}
+
+impl BorderImagePatchSource<'_> {
+    fn draw_patch(&self, target: &mut Pixmap, src: Rect, dst: Rect, transform: Transform,
+        clip: Option<&tiny_skia::Mask>) {
+        if src.w <= 0.0 || src.h <= 0.0 || dst.w <= 0.0 || dst.h <= 0.0 { return; }
+        match self {
+            Self::Raster(image) => {
+                if image.rendering() == crate::types::ImageRendering::Auto {
+                    let (rgba,w,h) = image.parts();
+                    draw_rgba_patch(target,rgba,w,h,src,dst,transform,clip);
+                } else {
+                    super::image_sampling::draw_image_region(target,image,src,dst,transform,clip,
+                        tiny_skia::PixmapPaint::default());
+                }
+            }
+            Self::Gradient(gradient) => {
+                let mapping = transform.pre_translate(dst.x, dst.y)
+                    .pre_scale(dst.w / src.w, dst.h / src.h).pre_translate(-src.x, -src.y);
+                if let Some(shader) = gradient.shader_at(0.0, 0.0, gradient.average_for(mapping))
+                    && let Some(rect) = SkRect::from_xywh(src.x, src.y, src.w, src.h) {
+                    let paint = Paint { shader, anti_alias: true, ..Paint::default() };
+                    target.fill_rect(rect, &paint, mapping, clip);
+                }
+            }
+        }
+    }
+}
+
 fn draw_border_image_stretch(
     target: &mut Pixmap,
-    rgba: &[u8],
-    iw: u32,
-    ih: u32,
+    source: &BorderImageSource,
     rect: &Rect,
     widths: &[f32; 4],
     slices: &[f32; 4],
@@ -7574,10 +14147,23 @@ fn draw_border_image_stretch(
     ts: Transform,
     clip_mask: Option<&tiny_skia::Mask>,
 ) {
-    let visible = border_image_visible_rect(target, ts).unwrap_or(*rect);
+    let prepared;
+    let (sw, sh, patch_source) = match source {
+        BorderImageSource::Raster(image) => {
+            let (iw, ih) = image.dimensions();
+            (iw as f32, ih as f32, BorderImagePatchSource::Raster(image))
+        }
+        BorderImageSource::Gradient(gradient) => {
+            prepared = PreparedGradientShader::new(gradient.rect, gradient.gradient_type,
+                gradient.angle, gradient.direction,
+                (gradient.radial_center_x, gradient.radial_center_y),
+                (gradient.radial_radius_x, gradient.radial_radius_y), &gradient.stops, 1.0);
+            (gradient.rect.w, gradient.rect.h, BorderImagePatchSource::Gradient(&prepared))
+        }
+    };
+    if sw <= 0.0 || sh <= 0.0 { return; }
+    let visible = paint_visible_rect(target.width(), target.height(), ts).unwrap_or(*rect);
     let widths = border_image_used_widths(*widths, *rect);
-    let sw = iw as f32;
-    let sh = ih as f32;
     let st = slices[0].clamp(0.0, sh);
     let sr = slices[1].clamp(0.0, sw);
     let sb = slices[2].clamp(0.0, sh);
@@ -7636,9 +14222,7 @@ fn draw_border_image_stretch(
                 };
                 draw_border_image_center(
                     target,
-                    rgba,
-                    iw,
-                    ih,
+                    &patch_source,
                     src,
                     dst,
                     src.w * scale_x,
@@ -7659,9 +14243,7 @@ fn draw_border_image_stretch(
             let horizontal = row != 1;
             draw_border_image_patch(
                 target,
-                rgba,
-                iw,
-                ih,
+                &patch_source,
                 src,
                 dst,
                 repeat_mode,
@@ -7674,10 +14256,10 @@ fn draw_border_image_stretch(
     }
 }
 
-fn border_image_visible_rect(target: &Pixmap, transform: Transform) -> Option<Rect> {
+fn paint_visible_rect(width: u32, height: u32, transform: Transform) -> Option<Rect> {
     let inverse = transform.invert()?;
-    let w = target.width() as f32;
-    let h = target.height() as f32;
+    let w = width as f32;
+    let h = height as f32;
     let mut corners = [
         Point::from_xy(-2.0, -2.0),
         Point::from_xy(w + 2.0, -2.0),
@@ -7717,9 +14299,7 @@ fn border_image_used_widths(widths: [f32; 4], rect: Rect) -> [f32; 4] {
 
 fn draw_border_image_center(
     target: &mut Pixmap,
-    rgba: &[u8],
-    iw: u32,
-    ih: u32,
+    source: &BorderImagePatchSource<'_>,
     src: Rect,
     dst: Rect,
     tile_w: f32,
@@ -7764,11 +14344,8 @@ fn draw_border_image_center(
             }
             let src_x = (visible_x - tile_x) / tile_w;
             let src_w = visible_w / tile_w;
-            draw_rgba_patch(
+            source.draw_patch(
                 target,
-                rgba,
-                iw,
-                ih,
                 Rect::new(
                     src.x + src.w * src_x,
                     src.y + src.h * src_y,
@@ -7785,9 +14362,7 @@ fn draw_border_image_center(
 
 fn draw_border_image_patch(
     target: &mut Pixmap,
-    rgba: &[u8],
-    iw: u32,
-    ih: u32,
+    source: &BorderImagePatchSource<'_>,
     src: Rect,
     dst: Rect,
     repeat_mode: u8,
@@ -7797,7 +14372,7 @@ fn draw_border_image_patch(
     clip_mask: Option<&tiny_skia::Mask>,
 ) {
     if repeat_mode == 0 {
-        draw_rgba_patch(target, rgba, iw, ih, src, dst, ts, clip_mask);
+        source.draw_patch(target, src, dst, ts, clip_mask);
         return;
     }
 
@@ -7867,7 +14442,7 @@ fn draw_border_image_patch(
                 Rect::new(dst.x, visible_start, dst.w, visible_len),
             )
         };
-        draw_rgba_patch(target, rgba, iw, ih, tile_src, tile_dst, ts, clip_mask);
+        source.draw_patch(target, tile_src, tile_dst, ts, clip_mask);
     }
 }
 
@@ -7969,6 +14544,54 @@ mod border_image_tiling_tests {
     }
 }
 
+#[test]
+fn raster_border_image_patch_keeps_fractional_source_coordinates() {
+    let pixels = [255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255];
+    let mut target = Pixmap::new(12, 8).unwrap();
+    draw_rgba_patch(&mut target, &pixels, 3, 1,
+        Rect::new(0.25, 0.0, 1.25, 1.0), Rect::new(3.0, 2.0, 5.0, 2.0),
+        Transform::identity(), None);
+    for x in 3..8 {
+        let pixel = target.pixel(x, 2).unwrap();
+        let expected = if x < 6 { (255, 0) } else { (0, 255) };
+        assert_eq!((pixel.red(), pixel.green()), expected, "destination x={x}");
+    }
+    assert_eq!(target.pixel(2, 2).unwrap().alpha(), 0);
+    assert_eq!(target.pixel(8, 2).unwrap().alpha(), 0);
+}
+
+#[test]
+fn raster_border_image_patch_matches_integer_crop_under_transforms_and_clip() {
+    let width = 7;
+    let height = 5;
+    let mut pixels = Vec::new();
+    for y in 0..height {
+        for x in 0..width {
+            pixels.extend_from_slice(&[x as u8 * 30, y as u8 * 40, 100, 255]);
+        }
+    }
+    let source = Rect::new(2.0, 1.0, 3.0, 3.0);
+    let dest = Rect::new(8.0, 6.0, 21.0, 15.0);
+    let mut crop = Vec::new();
+    for y in 1..4 {
+        let start = ((y * width + 2) * 4) as usize;
+        crop.extend_from_slice(&pixels[start..start + 12]);
+    }
+    let cropped = tiny_skia::PixmapRef::from_bytes(&crop, 3, 3).unwrap();
+    for transform in [Transform::identity(), Transform::from_scale(2.0, 2.0),
+        Transform::from_rotate_at(23.0, 20.0, 16.0), Transform::from_translate(-9.0, 4.0)] {
+        let mut actual = Pixmap::new(72, 56).unwrap();
+        let mut expected = actual.clone();
+        let mut mask = tiny_skia::Mask::new(72, 56).unwrap();
+        let path = tiny_skia::PathBuilder::from_rect(SkRect::from_xywh(4.0, 5.0, 47.0, 34.0).unwrap());
+        mask.fill_path(&path, FillRule::Winding, false, Transform::identity());
+        draw_rgba_patch(&mut actual, &pixels, width, height, source, dest, transform, Some(&mask));
+        expected.draw_pixmap(0, 0, cropped, &tiny_skia::PixmapPaint::default(),
+            transform.pre_translate(dest.x, dest.y).pre_scale(dest.w / 3.0, dest.h / 3.0), Some(&mask));
+        assert_eq!(actual.data(), expected.data(), "transform={transform:?}");
+    }
+}
+
 fn draw_rgba_patch(
     target: &mut Pixmap,
     rgba: &[u8],
@@ -7982,80 +14605,969 @@ fn draw_rgba_patch(
     if src.w <= 0.0 || src.h <= 0.0 || dst.w <= 0.0 || dst.h <= 0.0 {
         return;
     }
-    let x0 = src.x.floor().clamp(0.0, iw as f32) as u32;
-    let y0 = src.y.floor().clamp(0.0, ih as f32) as u32;
-    let x1 = (src.x + src.w).ceil().clamp(0.0, iw as f32) as u32;
-    let y1 = (src.y + src.h).ceil().clamp(0.0, ih as f32) as u32;
-    let pw = x1.saturating_sub(x0);
-    let ph = y1.saturating_sub(y0);
-    if pw == 0 || ph == 0 {
-        return;
-    }
-    let mut patch = Vec::with_capacity((pw * ph * 4) as usize);
-    for y in y0..y1 {
-        let start = ((y * iw + x0) * 4) as usize;
-        let end = ((y * iw + x1) * 4) as usize;
-        if let Some(row) = rgba.get(start..end) {
-            patch.extend_from_slice(row);
+    let Some(image) = tiny_skia::PixmapRef::from_bytes(rgba, iw, ih) else { return; };
+    let Some(region) = SkRect::from_xywh(src.x, src.y, src.w, src.h) else { return; };
+    // Keep the original image's texel coordinates and clip its sampling geometry,
+    // rather than rounding the slice and copying pixels into a temporary bitmap.
+    let paint = Paint {
+        shader: tiny_skia::Pattern::new(image, tiny_skia::SpreadMode::Pad,
+            tiny_skia::FilterQuality::Nearest, 1.0, Transform::identity()),
+        anti_alias: false,
+        ..Paint::default()
+    };
+    let mapping = ts.pre_translate(dst.x, dst.y)
+        .pre_scale(dst.w / src.w, dst.h / src.h).pre_translate(-src.x, -src.y);
+    target.fill_rect(region, &paint, mapping, clip_mask);
+}
+
+fn visible_background_area(clip: Rect, width: u32, height: u32, transform: Transform) -> Rect {
+    let Some(visible) = paint_visible_rect(width, height, transform) else { return clip; };
+    let x = clip.x.max(visible.x);
+    let y = clip.y.max(visible.y);
+    Rect::new(x, y, (clip.right().min(visible.right()) - x).max(0.0),
+        (clip.bottom().min(visible.bottom()) - y).max(0.0))
+}
+
+#[derive(Default)]
+struct BackgroundAxisTiles {
+    first: f64,
+    step: f64,
+    tile: f32,
+    count: usize,
+}
+
+impl BackgroundAxisTiles {
+    fn len(&self) -> usize { self.count }
+    fn period(&self) -> f32 { if self.step > 0.0 { self.step as f32 } else { self.tile } }
+    fn single_clip(&self, mut rect: Rect, horizontal: bool) -> Rect {
+        if self.step == 0.0 {
+            let start = self.first as f32;
+            if horizontal {
+                let end = rect.right().min(start + self.tile);
+                rect.x = rect.x.max(start);
+                rect.w = (end - rect.x).max(0.0);
+            } else {
+                let end = rect.bottom().min(start + self.tile);
+                rect.y = rect.y.max(start);
+                rect.h = (end - rect.y).max(0.0);
+            }
         }
+        rect
     }
-    if patch.len() != (pw * ph * 4) as usize {
-        return;
+    fn sample(&self, coordinate: f64) -> Option<f32> {
+        if self.count == 0 { return None; }
+        let offset = coordinate - self.first;
+        let offset = if self.step > 0.0 { offset.rem_euclid(self.step) } else { offset };
+        (offset >= 0.0 && offset < f64::from(self.tile))
+            .then_some((offset / f64::from(self.tile)) as f32)
     }
-    if let Some(patch_pixmap) = tiny_skia::PixmapRef::from_bytes(&patch, pw, ph) {
-        let img_ts = ts
-            .pre_translate(dst.x, dst.y)
-            .pre_scale(dst.w / pw as f32, dst.h / ph as f32);
-        target.draw_pixmap(
-            0,
-            0,
-            patch_pixmap,
-            &tiny_skia::PixmapPaint::default(),
-            img_ts,
-            clip_mask,
-        );
+    fn raster_sample(&self, coordinate: f64) -> Option<f32> {
+        if self.count == 0 { return None; }
+        let offset = coordinate - self.first;
+        let offset = if self.step > 0.0 {
+            let mut offset = offset.rem_euclid(self.step);
+            // A non-binary space period can leave a few arithmetic ULPs at
+            // an exact boundary. Snap only that roundoff, never CSS-sized
+            // intervals or periods below the coordinate's precision.
+            let error = 8.0 * f64::EPSILON * (coordinate.abs() + self.first.abs() + self.step);
+            if error < self.step * 1e-6 {
+                if offset <= error || self.step - offset <= error { offset = self.step; }
+                else if (offset - f64::from(self.tile)).abs() <= error { offset = f64::from(self.tile); }
+            }
+            if offset == 0.0 { self.step } else { offset }
+        } else { offset };
+        // Non-AA tiny-skia scan conversion rounds a boundary at a pixel
+        // center upward: the preceding tile owns that center, not the next.
+        (offset > 0.0 && offset <= f64::from(self.tile))
+            .then_some((offset / f64::from(self.tile)) as f32)
+    }
+    fn coverage(&self, coordinate: f64, extent: f64) -> f64 {
+        if self.count == 0 || extent <= 0.0 { return 0.0; }
+        let tile = f64::from(self.tile);
+        let start = coordinate - extent * 0.5;
+        if self.step == 0.0 {
+            return ((start + extent).min(self.first + tile) - start.max(self.first))
+                .max(0.0) / extent;
+        }
+        // Remove whole periods before integrating the two possible remainder
+        // spans. Work and precision are independent of the repetition count.
+        let offset = (start - self.first).rem_euclid(self.step);
+        let remainder = extent.rem_euclid(self.step);
+        let covered = (extent / self.step).floor() * tile
+            + (tile - offset).clamp(0.0, remainder)
+            + (remainder - (self.step - offset)).clamp(0.0, tile);
+        (covered / extent).clamp(0.0, 1.0)
+    }
+    #[cfg(test)]
+    fn is_empty(&self) -> bool { self.count == 0 }
+    fn iter(&self) -> impl DoubleEndedIterator<Item = (f32, f32)> + ExactSizeIterator + '_ {
+        (0..self.count).map(|i| ((self.first + i as f64 * self.step) as f32, self.tile))
     }
 }
 
-fn background_axis_tiles(mode: u8, pos: f32, tile: f32, start: f32, len: f32) -> Vec<(f32, f32)> {
-    if tile <= 0.0 || len <= 0.0 {
-        return Vec::new();
+fn paint_periodic_background(target: &mut Pixmap, data: &ImageRef,
+    xs: &BackgroundAxisTiles, ys: &BackgroundAxisTiles, clip: Rect,
+    transform: Transform, mask: Option<&tiny_skia::Mask>) {
+    if xs.len() == 0 || ys.len() == 0 { return; }
+    let Some(inverse) = transform.invert() else { return; };
+    let bounds = crate::types::transformed_rect(clip, transform);
+    let left = bounds.x.floor().clamp(0.0, target.width() as f32) as u32;
+    let top = bounds.y.floor().clamp(0.0, target.height() as f32) as u32;
+    let right = bounds.right().ceil().clamp(0.0, target.width() as f32) as u32;
+    let bottom = bounds.bottom().ceil().clamp(0.0, target.height() as f32) as u32;
+    if left >= right || top >= bottom { return; }
+    let (rgba, iw, ih) = data.parts();
+    let mode = data.rendering();
+    let nearest = matches!(mode, crate::types::ImageRendering::CrispEdges
+        | crate::types::ImageRendering::WebkitOptimizeContrast | crate::types::ImageRendering::OptimizeSpeed);
+    let scale = (xs.tile / iw as f32 * transform.sx.hypot(transform.ky),
+        ys.tile / ih as f32 * transform.kx.hypot(transform.sy));
+    let min_x = !nearest && xs.step > 0.0 && xs.tile * transform.sx.hypot(transform.ky) < 0.5;
+    let min_y = !nearest && ys.step > 0.0 && ys.tile * transform.kx.hypot(transform.sy) < 0.5;
+    let (width, height) = (if min_x { 1 } else { iw }, if min_y { 1 } else { ih });
+    // Integrate every source texel once, not a fixed number of samples that
+    // could miss narrow colored features. The decoded image remains borrowed.
+    let reduced = if min_x || min_y {
+        let mut sums = vec![[0_u64; 4]; width as usize * height as usize];
+        for (i, pixel) in rgba.chunks_exact(4).enumerate() {
+            let x = if min_x { 0 } else { i % iw as usize };
+            let y = if min_y { 0 } else { i / iw as usize };
+            for (sum, channel) in sums[y * width as usize + x].iter_mut().zip(pixel) {
+                *sum += u64::from(*channel);
+            }
+        }
+        let count = u64::from(if min_x { iw } else { 1 }) * u64::from(if min_y { ih } else { 1 });
+        sums.into_iter().flat_map(|sum| sum.map(|v| ((v + count / 2) / count) as u8)).collect::<Vec<_>>()
+    } else { Vec::new() };
+    let source = if reduced.is_empty() { rgba } else { &reduced };
+    let extent_x = f64::from(inverse.sx.abs()) + f64::from(inverse.kx.abs());
+    let extent_y = f64::from(inverse.ky.abs()) + f64::from(inverse.sy.abs());
+    let Some(mut scratch) = Pixmap::new(256.min(right - left), 256.min(bottom - top)) else { return; };
+    for y in (top..bottom).step_by(scratch.height() as usize) {
+        for x in (left..right).step_by(scratch.width() as usize) {
+            scratch.fill(SkColor::TRANSPARENT);
+            let stride = scratch.width() as usize;
+            for row in 0..scratch.height().min(bottom - y) {
+                for col in 0..scratch.width().min(right - x) {
+                    let px = f64::from(x + col) + 0.5;
+                    let py = f64::from(y + row) + 0.5;
+                    let lx = f64::from(inverse.sx) * px + f64::from(inverse.kx) * py + f64::from(inverse.tx);
+                    let ly = f64::from(inverse.ky) * px + f64::from(inverse.sy) * py + f64::from(inverse.ty);
+                    let axis_sample = |axis: &BackgroundAxisTiles, point| {
+                        if mode == crate::types::ImageRendering::Pixelated { axis.sample(point) }
+                        else { axis.raster_sample(point) }
+                    };
+                    let u = if min_x { Some(0.5) } else { axis_sample(xs, lx) };
+                    let v = if min_y { Some(0.5) } else { axis_sample(ys, ly) };
+                    let (Some(u), Some(v)) = (u, v) else { continue; };
+                    let coverage = if min_x { xs.coverage(lx, extent_x) } else { 1.0 }
+                        * if min_y { ys.coverage(ly, extent_y) } else { 1.0 };
+                    let pixel = super::image_sampling::sample_background_pixel(source, width, height,
+                        u * width as f32, v * height as f32, scale, mode);
+                    let offset = (row as usize * stride + col as usize) * 4;
+                    for (dst, src) in scratch.data_mut()[offset..offset + 4].iter_mut().zip(pixel) {
+                        *dst = (f64::from(src) * coverage).round() as u8;
+                    }
+                }
+            }
+            target.draw_pixmap(x as i32, y as i32, scratch.as_ref(), &tiny_skia::PixmapPaint::default(),
+                Transform::identity(), mask);
+        }
     }
-    let area_end = start + len;
+}
+
+fn paint_dense_gradient(target: &mut Pixmap, prepared: &PreparedGradientShader<'_>,
+    xs: &BackgroundAxisTiles, ys: &BackgroundAxisTiles, clip: Rect, transform: Transform,
+    mask: Option<&tiny_skia::Mask>, blend_mode: u8) {
+    let Some(inverse) = transform.invert() else { return; };
+    let bounds = crate::types::transformed_rect(clip, transform);
+    let left = bounds.x.floor().clamp(0.0, target.width() as f32) as i32;
+    let top = bounds.y.floor().clamp(0.0, target.height() as f32) as i32;
+    let right = bounds.right().ceil().clamp(0.0, target.width() as f32) as i32;
+    let bottom = bounds.bottom().ceil().clamp(0.0, target.height() as f32) as i32;
+    let Some(region) = tiny_skia::IntRect::from_ltrb(left, top, right, bottom) else { return; };
+    let Some(mut source) = Pixmap::new(region.width(), region.height()) else { return; };
+    let sampler = TextGradientSampler {
+        rect: Rect::new(0.0, 0.0, prepared.rect.w, prepared.rect.h),
+        clip: None,
+        background_color: Color::TRANSPARENT, gradient_type: prepared.kind,
+        angle: prepared.angle, line: prepared.line,
+        average: prepared.average_for(Transform::from_scale(xs.tile / prepared.rect.w,
+            ys.tile / prepared.rect.h).post_concat(transform)),
+        radial_center_x: prepared.center.0, radial_center_y: prepared.center.1,
+        radial_radius_x: prepared.radii.0, radial_radius_y: prepared.radii.1,
+        stops: prepared.authored_stops, inverse: Transform::identity(),
+    };
+    // Integrate subpixel cells in normalized image coordinates instead of
+    // aliasing their potentially enormous repetition count at pixel centers.
+    let minified_x = xs.step > 0.0 && xs.period() * transform.sx.hypot(transform.ky) < 0.5;
+    let minified_y = ys.step > 0.0 && ys.period() * transform.kx.hypot(transform.sy) < 0.5;
+    let samples_x = if minified_x { 8 } else { 1 };
+    let samples_y = if minified_y { 8 } else { 1 };
+    let coverage = if minified_x { f64::from(xs.tile) / xs.step } else { 1.0 }
+        * if minified_y { f64::from(ys.tile) / ys.step } else { 1.0 };
+    let sample = |u: Option<f32>, v: Option<f32>| {
+        let u = if minified_x { Some(0.5) } else { u };
+        let v = if minified_y { Some(0.5) } else { v };
+        let (Some(u),Some(v)) = (u,v) else { return tiny_skia::ColorU8::from_rgba(0,0,0,0).premultiply(); };
+        let mut sum = [0_u32;4];
+        for y in 0..samples_y {
+            for x in 0..samples_x {
+                let u = if minified_x { (x as f32 + 0.5) / samples_x as f32 } else { u };
+                let v = if minified_y { (y as f32 + 0.5) / samples_y as f32 } else { v };
+                let color = apply_opacity(&sampler.sample_point(tiny_skia::Point::from_xy(
+                    u * prepared.rect.w, v * prepared.rect.h)), prepared.opacity);
+                let pixel = tiny_skia::ColorU8::from_rgba(color.r,color.g,color.b,color.a).premultiply();
+                for (sum,value) in sum.iter_mut().zip([pixel.red(),pixel.green(),pixel.blue(),pixel.alpha()]) {
+                    *sum += u32::from(value);
+                }
+            }
+        }
+        let value = |i| (f64::from(sum[i]) * coverage / f64::from(samples_x * samples_y))
+            .round().clamp(0.0,255.0) as u8;
+        tiny_skia::PremultipliedColorU8::from_rgba(value(0),value(1),value(2),value(3)).unwrap()
+    };
+    let average = (minified_x && minified_y).then(|| sample(None,None));
+    let width = source.width() as usize;
+    for (i, pixel) in source.pixels_mut().iter_mut().enumerate() {
+        if let Some(average) = average { *pixel = average; continue; }
+        let x = f64::from(left) + (i % width) as f64 + 0.5;
+        let y = f64::from(top) + (i / width) as f64 + 0.5;
+        let local_x = f64::from(inverse.sx) * x + f64::from(inverse.kx) * y + f64::from(inverse.tx);
+        let local_y = f64::from(inverse.ky) * x + f64::from(inverse.sy) * y + f64::from(inverse.ty);
+        *pixel = sample(xs.sample(local_x),ys.sample(local_y));
+    }
+    if blend_mode == 0 {
+        target.draw_pixmap(left, top, source.as_ref(), &tiny_skia::PixmapPaint::default(),
+            Transform::identity(), mask);
+    } else if let Some(mut layer) = Pixmap::new(target.width(), target.height()) {
+        layer.draw_pixmap(left, top, source.as_ref(), &tiny_skia::PixmapPaint::default(),
+            Transform::identity(), mask);
+        blend_composite(target, &layer, blend_mode);
+    }
+}
+
+fn background_axis_tiles(mode: u8, pos: f32, tile: f32,
+    origin_start: f32, origin_len: f32, start: f32, len: f32) -> BackgroundAxisTiles {
+    if tile <= 0.0 || len <= 0.0
+        || ![pos, tile, origin_start, origin_len, start, len].into_iter().all(f32::is_finite) {
+        return BackgroundAxisTiles::default();
+    }
+    let area_end = f64::from(start) + f64::from(len);
+    let single = || {
+        BackgroundAxisTiles { first: f64::from(pos), step: 0.0, tile,
+            count: usize::from(f64::from(pos) < area_end
+                && f64::from(pos) + f64::from(tile) > f64::from(start)) }
+    };
     match mode {
         1 => {
-            let offset = ((pos - start) % tile + tile) % tile;
-            let first = start - (tile - offset) % tile;
-            let mut out = Vec::new();
-            let mut cursor = first;
-            while cursor < area_end {
-                out.push((cursor, tile));
-                cursor += tile;
-            }
-            out
+            // Indexed double-precision placement avoids a stalled f32 cursor
+            // when a fractional tile is smaller than a large document offset.
+            let step = f64::from(tile);
+            let offset = (f64::from(pos) - f64::from(start)).rem_euclid(step);
+            let first = f64::from(start) - (step - offset).rem_euclid(step);
+            let count = ((area_end - first) / step).ceil() as usize;
+            BackgroundAxisTiles { first, step, tile, count }
         }
         2 => {
-            if tile >= len {
-                return vec![(start + (len - tile) / 2.0, tile)];
+            if tile >= origin_len {
+                return single();
             }
-            let count = (len / tile).floor().max(1.0) as usize;
-            if count <= 1 {
-                return vec![(start + (len - tile) / 2.0, tile)];
+            let count = (f64::from(origin_len) / f64::from(tile)).floor().max(1.0);
+            if count <= 1.0 {
+                return single();
             }
-            let gap = (len - tile * count as f32) / (count - 1) as f32;
-            (0..count)
-                .map(|i| (start + i as f32 * (tile + gap), tile))
-                .collect()
+            let origin = f64::from(origin_start);
+            let tile64 = f64::from(tile);
+            let gap = (f64::from(origin_len) - tile64 * count).max(0.0) / (count - 1.0);
+            let step = tile64 + gap;
+            // The spacing comes from the positioning area, but the same
+            // pattern continues beyond it to cover the painting area.
+            let first = ((f64::from(start) - origin - tile64) / step).floor() + 1.0;
+            let end = ((area_end - origin) / step).ceil();
+            BackgroundAxisTiles { first: origin + first * step, step, tile,
+                count: (end - first).max(0.0) as usize }
         }
         3 => {
-            let count = (len / tile).round().max(1.0) as usize;
-            let rounded = len / count as f32;
-            (0..count)
-                .map(|i| (start + i as f32 * rounded, rounded))
-                .collect()
+            if origin_len <= 0.0 { return BackgroundAxisTiles::default(); }
+            let count = (f64::from(origin_len) / f64::from(tile)).round().max(1.0);
+            let rounded = (f64::from(origin_len) / count) as f32;
+            background_axis_tiles(1, pos, rounded, origin_start, origin_len, start, len)
         }
-        _ => vec![(pos, tile)],
+        _ => single(),
     }
+}
+
+#[test]
+fn background_tiles_bound_visible_work_without_changing_origin_phase() {
+    for mode in [1, 2, 3] {
+        let visible = background_axis_tiles(mode, 0.0, 30.0, 0.0, 1_000_000.0, 500_000.0, 100.0);
+        assert!(!visible.is_empty());
+        assert!(visible.len() <= 5, "mode={mode} count={}", visible.len());
+        assert!(visible.iter().all(|(x, w)| x < 500_100.0 && x + w > 500_000.0));
+    }
+    let tiny = background_axis_tiles(1, 0.0, 0.01, 0.0, 10_000_000.0, 1_000_000.0, 1.0);
+    assert!((100..=101).contains(&tiny.len()), "fractional placement must terminate");
+    let visible = visible_background_area(Rect::new(0.0,0.0,1_000_000.0,1_000_000.0),
+        200, 100, Transform::from_row(2.0,0.0,0.0,2.0,-1_000_000.0,-1_000_000.0));
+    assert!(visible.w <= 102.0 && visible.h <= 52.0);
+    assert!(visible.x > 499_998.0 && visible.y > 499_998.0);
+    let enormous = background_axis_tiles(1, 0.0, 1e-12, 0.0, 1e6, 0.0, 1e6);
+    assert!(enormous.len() > 1_000_000_000_000);
+    assert_eq!(enormous.iter().take(3).count(), 3,
+        "tile metadata must remain constant-space even for subpixel repetitions");
+    let space = background_axis_tiles(2,0.0,1e-20,0.0,100.0,0.0,100.0);
+    assert!((space.step / 1e-20_f32 as f64 - 1.0).abs() < 1e-6,
+        "spacing must not use a saturated integer tile count");
+}
+
+#[cfg(test)]
+fn dense_gradient_fixture(mode_x: u8, mode_y: u8, tile: Rect) -> PaintCmd {
+    PaintCmd::Gradient { space: crate::renderer::display_list::BackgroundPaintSpace::Scroll,
+        rect: tile, container: Rect::new(4.0, 4.0, 93.0, 77.0),
+        clip: Rect::new(0.0, 0.0, 104.0, 88.0),
+        repeat_x_mode: mode_x, repeat_y_mode: mode_y, gradient_type: 1,
+        angle: 90.0, direction: GradientDirection::Angle(90.0),
+        radial_center_x: tile.w / 2.0, radial_center_y: tile.h / 2.0,
+        radial_radius_x: tile.w / 2.0, radial_radius_y: tile.h / 2.0,
+        stops: vec![(Color::rgba(192, 64, 32, 128), 0.0),
+            (Color::rgba(192, 64, 32, 128), 1.0)],
+        radii: [4.0; 4], radii_y: [4.0; 4], opacity: 0.5, blend_mode: 0,
+    }
+}
+
+#[test]
+fn few_minified_gradient_tiles_preserve_constant_field_alpha() {
+    for scale in [1.0, 2.0] {
+        for horizontal in [true, false] {
+            let area = if horizontal { Rect::new(0.0, 0.0, 1.0, 4.0) }
+                else { Rect::new(0.0, 0.0, 4.0, 1.0) };
+            let tile = if horizontal { Rect::new(0.0, 0.0, 0.125, 4.0) }
+                else { Rect::new(0.0, 0.0, 4.0, 0.125) };
+            let render = |rect, repeat_x, repeat_y| {
+                let mut command = dense_gradient_fixture(repeat_x, repeat_y, rect);
+                if let PaintCmd::Gradient { container, clip, radii, radii_y, .. } = &mut command {
+                    *container = area;
+                    *clip = area;
+                    *radii = [0.0; 4];
+                    *radii_y = [0.0; 4];
+                }
+                let mut pixels = Pixmap::new((4.0 * scale) as u32, (4.0 * scale) as u32).unwrap();
+                replay_commands_inner(&[command], &mut pixels, scale, None, 0.0, 0.0, None, None, None);
+                pixels
+            };
+            let expected = render(area, 0, 0);
+            let actual = render(tile, u8::from(horizontal), u8::from(!horizontal));
+            assert_eq!(actual.data(), expected.data(),
+                "eight constant-color tiles must form the same field: horizontal={horizontal} DPR={scale}");
+        }
+    }
+}
+
+#[test]
+fn dense_gradient_modes_preserve_alpha_phase_clip_and_transform() {
+    for scale in [1.0, 2.0] {
+        for (mx, my) in [(1,1), (2,2), (3,3), (1,0), (0,1), (2,3), (3,2)] {
+            for tiny in [false, true] {
+                let size = if tiny { 1e-12 } else { 1.25 };
+                let tile = Rect::new(5.25, 6.5, size, if my == 0 { 24.0 } else { size });
+                let gradient = dense_gradient_fixture(mx, my, tile);
+                let render = |offset| {
+                    let mut pixels = Pixmap::new((120.0 * scale) as u32, (100.0 * scale) as u32).unwrap();
+                    let commands = vec![
+                        PaintCmd::PushTransform { node_id: 1,
+                            transform: [1.0, 0.125, 0.25, 1.0, offset + 2.0, 1.0] },
+                        PaintCmd::PushClip { rect: Rect::new(2.0, 2.0, 98.0, 80.0),
+                            radius: [0.0;4], radius_y: [0.0;4] },
+                        gradient.clone(), PaintCmd::PopClip, PaintCmd::PopTransform,
+                    ];
+                    replay_commands_inner(&commands, &mut pixels, scale, None, offset, 0.0, None, None, None);
+                    pixels
+                };
+                let original = render(0.0);
+                // Exactly representable translation retains the device phase.
+                let shifted = render(4096.0);
+                assert_eq!(original.data(), shifted.data(), "mode=({mx},{my}) tiny={tiny} DPR={scale}");
+                assert_eq!(original.pixel(0,0).unwrap().alpha(), 0);
+                if mx != 0 {
+                    assert!(original.pixels().iter().any(|p| p.alpha() >= 60),
+                        "dense background must not disappear mode=({mx},{my}) tiny={tiny}");
+                }
+                assert!(original.pixels().iter().all(|p| p.alpha() <= 64),
+                    "tiles must not accumulate alpha at seams");
+            }
+        }
+    }
+}
+
+#[test]
+fn dense_gradient_space_gaps_round_rescaling_and_large_cell_fallback() {
+    for scale in [1.0, 2.0] {
+        let mut space = dense_gradient_fixture(2, 1, Rect::new(41.0, 0.0, 30.0, 0.01));
+        if let PaintCmd::Gradient { container, radii, radii_y, .. } = &mut space {
+            *container = Rect::new(4.0, 0.0, 104.0, 80.0);
+            *radii = [0.0;4]; *radii_y = [0.0;4];
+        }
+        let mut pixels = Pixmap::new((120.0*scale) as u32,(100.0*scale) as u32).unwrap();
+        replay_commands_inner(&[space], &mut pixels, scale, None,0.0,0.0,None,None,None);
+        for (x, alpha) in [(8.0,64), (36.0,0), (44.0,64), (73.0,0), (80.0,64)] {
+            assert_eq!(pixels.pixel((x*scale) as u32,(10.0*scale) as u32).unwrap().alpha(), alpha);
+        }
+        let mut round = dense_gradient_fixture(3,1,Rect::new(4.0,0.0,30.0,0.01));
+        if let PaintCmd::Gradient { stops, radii, radii_y, .. } = &mut round {
+            *stops = vec![(Color::rgb(0,0,0),0.0),(Color::rgb(255,0,0),1.0)];
+            *radii = [0.0;4]; *radii_y = [0.0;4];
+        }
+        pixels.fill(SkColor::TRANSPARENT);
+        replay_commands_inner(&[round], &mut pixels, scale, None,0.0,0.0,None,None,None);
+        let x = (19.0*scale) as u32;
+        let p = pixels.pixel(x,(10.0*scale) as u32).unwrap();
+        let expected = ((x as f32 + 0.5) / scale - 4.0) / 31.0 * 127.5;
+        assert!((p.red() as f32 - expected).abs() <= 2.0, "round rescales gradient: {p:?} expected={expected}");
+
+        // A huge non-repeated axis prevents a bounded pattern allocation.
+        let huge = dense_gradient_fixture(0,1,Rect::new(-2_000_000.0,0.0,4_000_000.0,1e-12));
+        pixels.fill(SkColor::TRANSPARENT);
+        replay_commands_inner(&[huge], &mut pixels, scale, None,0.0,0.0,None,None,None);
+        assert_eq!(pixels.pixel((50.0*scale) as u32,(40.0*scale) as u32).unwrap().alpha(),64,
+            "large-cell fallback must cover the visible area");
+        assert_eq!(pixels.pixel((110.0*scale) as u32,(40.0*scale) as u32).unwrap().alpha(),0);
+    }
+}
+
+#[test]
+fn dense_gradient_transformed_edge_coverage_matches_mask_once() {
+    for scale in [1.0,2.0] {
+        for mode in [1,3] {
+            let command = dense_gradient_fixture(mode,mode,Rect::new(5.25,6.5,1.25,1.25));
+            let mut actual = Pixmap::new((120.0*scale) as u32,(110.0*scale) as u32).unwrap();
+            replay_commands_inner(&[
+                PaintCmd::PushTransform { node_id:1, transform:[1.0,0.125,0.25,1.0,2.0,1.0] },
+                command, PaintCmd::PopTransform,
+            ], &mut actual,scale,None,0.0,0.0,None,None,None);
+            let ts = Transform::from_row(scale,0.125*scale,0.25*scale,scale,2.0*scale,scale);
+            let mut cache = ClipMaskCache::default();
+            let mask = cache.rect(&Rect::new(0.0,0.0,104.0,88.0), &[4.0;4], &[4.0;4],
+                actual.width(),actual.height(),ts,None).unwrap();
+            let mut expected = actual.clone(); expected.fill(SkColor::TRANSPARENT);
+            let mut paint = Paint::default(); paint.set_color_rgba8(192,64,32,64);
+            expected.fill_rect(SkRect::from_xywh(0.0,0.0,expected.width() as f32,
+                expected.height() as f32).unwrap(), &paint,Transform::identity(),Some(mask.mask.as_ref()));
+            let mut max_error = [0_u8;4];
+            for (a,b) in actual.data().chunks_exact(4).zip(expected.data().chunks_exact(4)) {
+                for channel in 0..4 { max_error[channel] = max_error[channel].max(a[channel].abs_diff(b[channel])); }
+            }
+            // Pattern filtering and a solid shader can quantize one level apart.
+            assert!(max_error.iter().all(|error| *error <= 1),
+                "painting edge coverage must be applied once mode={mode} DPR={scale}; max_rgba_error={max_error:?}");
+        }
+    }
+}
+
+#[test]
+fn dense_gradient_scrolled_document_coordinates_preserve_fractional_phase() {
+    for scale in [1.0,2.0] {
+        for (mx,my,size) in [(1,1,2.0),(2,2,2.0),(3,3,2.0),(0,1,4_000_000.0)] {
+            let tile = if mx == 0 { Rect::new(-2_000_000.0,6.5,size,0.01) }
+                else { Rect::new(5.25,6.5,size,3.0) };
+            let mut command = dense_gradient_fixture(mx,my,tile);
+            if let PaintCmd::Gradient { stops, .. } = &mut command {
+                *stops = vec![(Color::rgba(255,0,0,64),0.0),(Color::rgba(0,0,255,192),1.0)];
+            }
+            let render = |offset| {
+                let mut command = command.clone();
+                if let PaintCmd::Gradient { rect,container,clip, .. } = &mut command {
+                    for rect in [rect,container,clip] { rect.x += offset; rect.y += offset; }
+                }
+                let mut pixels = Pixmap::new((120.0*scale) as u32,(100.0*scale) as u32).unwrap();
+                replay_commands_inner(&[command],&mut pixels,scale,None,offset,offset,None,None,None);
+                pixels
+            };
+            let original = render(0.0); let shifted = render(1_000_000.0);
+            let error = original.data().iter().zip(shifted.data()).map(|(a,b)| a.abs_diff(*b)).max().unwrap();
+            assert!(error <= 1,"large document coordinates must retain phase mode=({mx},{my}) DPR={scale} error={error}");
+        }
+    }
+}
+
+#[test]
+fn dense_gradient_extreme_minification_filters_premultiplied_alpha() {
+    for scale in [1.0,2.0] {
+        for mode in [1,2,3] {
+            for size in [1e-12,1e-20] {
+                for origin in [0.0,5.25] {
+                    let mut command = dense_gradient_fixture(mode,mode,Rect::new(origin,origin,size,size));
+                    if let PaintCmd::Gradient { stops, .. } = &mut command {
+                        *stops = vec![(Color::rgba(255,0,0,64),0.0),(Color::rgba(0,0,255,192),1.0)];
+                    }
+                    let mut pixels = Pixmap::new((104.0*scale) as u32,(88.0*scale) as u32).unwrap();
+                    replay_commands_inner(&[command],&mut pixels,scale,None,0.0,0.0,None,None,None);
+                    for y in (10.0*scale) as u32..(70.0*scale) as u32 {
+                        for x in (10.0*scale) as u32..(90.0*scale) as u32 {
+                            let p = pixels.pixel(x,y).unwrap();
+                            for (actual,expected) in [p.red(),p.green(),p.blue(),p.alpha()].into_iter().zip([16,0,48,64]) {
+                                assert!(actual.abs_diff(expected) <= 1,
+                                    "subpixel cells must not alias or interpolate unpremultiplied alpha: mode={mode} size={size} origin={origin} pixel={p:?}");
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn dense_gradient_kinds_keep_nonconstant_periodic_color_and_alpha() {
+    for scale in [1.0, 2.0] {
+        for kind in 1..=6 {
+            for mode in [1,2,3] {
+                let mut command = dense_gradient_fixture(mode,mode,Rect::new(4.0,4.0,4.0,4.0));
+                if let PaintCmd::Gradient { container, gradient_type, stops, opacity, .. } = &mut command {
+                    *container = Rect::new(4.0,4.0,96.0,80.0);
+                    *gradient_type = kind;
+                    *opacity = 1.0;
+                    *stops = vec![(Color::rgba(255,0,0,64),0.0),(Color::rgba(0,0,255,192),1.0)];
+                }
+                let mut pixels = Pixmap::new((104.0*scale) as u32,(88.0*scale) as u32).unwrap();
+                replay_commands_inner(&[command], &mut pixels, scale, None,0.0,0.0,None,None,None);
+                let stride = (4.0*scale) as u32;
+                let mut colors = std::collections::HashSet::new();
+                for y in (20.0*scale) as u32..(24.0*scale) as u32 {
+                    for x in (20.0*scale) as u32..(24.0*scale) as u32 {
+                        let p = pixels.pixel(x,y).unwrap();
+                        assert_eq!(Some(p),pixels.pixel(x+stride,y),"kind={kind} mode={mode}");
+                        assert_eq!(Some(p),pixels.pixel(x,y+stride));
+                        assert!((64..=192).contains(&p.alpha()));
+                        colors.insert((p.red(),p.blue(),p.alpha()));
+                    }
+                }
+                assert!(colors.len() > 1,"gradient must not become a solid fill kind={kind} mode={mode}");
+            }
+        }
+    }
+}
+
+#[test]
+#[ignore = "same-process ABBA dense-gradient pattern versus tile-loop benchmark"]
+fn benchmark_dense_gradient_pattern() {
+    let rect = Rect::new(0.0,0.0,2.0,2.0);
+    let mut command = dense_gradient_fixture(1,1,rect);
+    if let PaintCmd::Gradient { clip, radii, radii_y, .. } = &mut command {
+        *clip = Rect::new(0.0,0.0,320.0,180.0); *radii = [0.0;4]; *radii_y = [0.0;4];
+    }
+    let stops = [(Color::rgba(192,64,32,128),0.0),(Color::rgba(192,64,32,128),1.0)];
+    let prepared = PreparedGradientShader::new(rect,1,90.0,GradientDirection::Angle(90.0),
+        (1.0,1.0),(1.0,1.0),&stops,0.5);
+    let render = |pattern, pixels: &mut Pixmap| {
+        pixels.fill(SkColor::TRANSPARENT);
+        if pattern {
+            replay_commands_inner(std::slice::from_ref(&command), pixels,1.0,None,0.0,0.0,None,None,None);
+        } else {
+            for y in (0..180).step_by(2) {
+                for x in (0..320).step_by(2) {
+                    let paint = Paint { shader: prepared.shader_at(x as f32,y as f32,None).unwrap(),
+                        anti_alias: true, ..Paint::default() };
+                    pixels.fill_rect(SkRect::from_xywh(x as f32,y as f32,2.0,2.0).unwrap(),
+                        &paint,Transform::identity(),None);
+                }
+            }
+        }
+    };
+    let mut pixels = Pixmap::new(320,180).unwrap();
+    render(true,&mut pixels); let expected = pixels.clone();
+    render(false,&mut pixels); assert_eq!(expected.data(),pixels.data());
+    let mut totals = [std::time::Duration::ZERO;2];
+    for pattern in [true,false,false,true,true,false,false,true] {
+        let start = std::time::Instant::now();
+        for _ in 0..3 { render(pattern,&mut pixels); std::hint::black_box(pixels.data()); }
+        totals[usize::from(pattern)] += start.elapsed();
+    }
+    println!("dense gradient 320x180 alpha parity; pattern={:?} tile-loop={:?} (12 paints each)",totals[1],totals[0]);
+}
+
+#[test]
+fn repeated_raster_shader_preserves_alpha_clip_phase_and_scrolled_hidpi() {
+    use super::display_list::ImageRef;
+    fn background(offset: f32, tiny: bool) -> PaintCmd {
+        PaintCmd::BackgroundImage { space: crate::renderer::display_list::BackgroundPaintSpace::Scroll,
+            container: Rect::new(offset,0.0,24.0,16.0),
+            clip: Rect::new(offset,0.0,24.0,16.0),
+            data: ImageRef::Owned(if tiny { vec![64,16,0,128].repeat(4) }
+                else { vec![128,0,0,128, 0,255,0,255, 0,0,0,0, 0,0,255,255] },2,2),
+            size_mode:3, draw_w:if tiny { 1e-6 } else { 2.0 }, draw_h:if tiny { 1e-6 } else { 2.0 },
+            pos_x:offset+0.25, pos_y:0.75, repeat_x_mode:1, repeat_y_mode:1,
+            radii:[4.0;4], radii_y:[4.0;4], blend_mode:0,
+        }
+    }
+    for scale in [1.0,2.0] {
+        for tiny in [false,true] {
+            let mut original = Pixmap::new((32.0*scale) as u32,(24.0*scale) as u32).unwrap();
+            let commands = |offset| vec![
+                PaintCmd::PushOpacity { alpha:0.5 },
+                PaintCmd::PushClip { rect:Rect::new(offset+1.0,1.0,22.0,14.0), radius:[0.0;4],radius_y:[0.0;4] },
+                background(offset,tiny), PaintCmd::PopClip,PaintCmd::PopOpacity,
+            ];
+            replay_commands_inner(&commands(0.0),&mut original,scale,None,0.0,0.0,None,None,None);
+            let mut scrolled = original.clone();
+            scrolled.fill(SkColor::TRANSPARENT);
+            replay_commands_inner(&commands(1_000_000.0),&mut scrolled,scale,None,1_000_000.0,0.0,None,None,None);
+            let difference = original.data().chunks_exact(4).zip(scrolled.data().chunks_exact(4))
+                .enumerate().find(|(_, (expected, actual))| expected != actual);
+            assert!(difference.is_none(),
+                "phase must survive scroll DPR={scale} tiny={tiny}; first pixel difference={difference:?}");
+            assert_eq!(original.pixel(0,0).unwrap().alpha(),0,"rounded/parent clip must remain transparent");
+            assert_eq!(original.pixel((27.0*scale) as u32,(8.0*scale) as u32).unwrap().alpha(),0);
+            if tiny {
+                let pixel = original.pixel((8.0*scale) as u32,(8.0*scale) as u32).unwrap();
+                assert_eq!((pixel.red(),pixel.green(),pixel.blue(),pixel.alpha()),(32,8,0,64));
+            } else {
+                for y in (5.0*scale) as u32..(11.0*scale) as u32 {
+                    for x in (5.0*scale) as u32..(15.0*scale) as u32 {
+                        assert_eq!(original.pixel(x,y),original.pixel(x+(2.0*scale) as u32,y));
+                        assert_eq!(original.pixel(x,y),original.pixel(x,y+(2.0*scale) as u32));
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn minified_raster_single_axes_preserve_constant_premultiplied_field() {
+    use super::display_list::ImageRef;
+    for scale in [1.0, 2.0] {
+        for horizontal in [true, false] {
+            for mode in [1, 2, 3] {
+                let command = PaintCmd::BackgroundImage { space: crate::renderer::display_list::BackgroundPaintSpace::Scroll,
+                    container: Rect::new(0.0, 0.0, 1.0, 1.0),
+                    clip: Rect::new(0.0, 0.0, 1.0, 1.0),
+                    data: ImageRef::Owned(vec![64, 16, 0, 128], 1, 1),
+                    size_mode: 3,
+                    draw_w: if horizontal { 1.0 / 16384.0 } else { 1.0 },
+                    draw_h: if horizontal { 1.0 } else { 1.0 / 16384.0 },
+                    pos_x: 0.0, pos_y: 0.0,
+                    repeat_x_mode: if horizontal { mode } else { 0 },
+                    repeat_y_mode: if horizontal { 0 } else { mode },
+                    radii: [0.0; 4], radii_y: [0.0; 4], blend_mode: 0,
+                };
+                let mut pixels = Pixmap::new(scale as u32, scale as u32).unwrap();
+                replay_commands_inner(&[command], &mut pixels, scale, None, 0.0, 0.0, None, None, None);
+                for pixel in pixels.data().chunks_exact(4) {
+                    assert_eq!(pixel, &[64, 16, 0, 128],
+                        "mode={mode} horizontal={horizontal} DPR={scale}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn periodic_raster_matches_existing_source_sampling_policies() {
+    use crate::types::ImageRendering;
+    let rgba = vec![128, 0, 0, 128, 0, 255, 0, 255, 0, 0, 0, 0, 0, 0, 192, 192];
+    for scale in [1.0, 2.0] {
+        for mode in [1, 2, 3] {
+            for rendering in [ImageRendering::Auto, ImageRendering::Smooth,
+                ImageRendering::CrispEdges, ImageRendering::Pixelated,
+                ImageRendering::HighQuality, ImageRendering::OptimizeSpeed, ImageRendering::OptimizeQuality] {
+                let data = ImageRef::Shared(Arc::new(rgba.clone()), 2, 2).with_rendering(rendering);
+                let clip = Rect::new(0.0, 0.0, 40.0, 28.0);
+                let ts = Transform::from_scale(scale, scale);
+                // Legacy Pixelated cursors can overlap at exact boundaries;
+                // Round's f32 per-copy geometry can leave holes there. Both
+                // have independent constant-field seam regressions below.
+                let phase = if rendering == ImageRendering::Pixelated || mode == 3 { -1.125 } else { -1.25 };
+                let xs = background_axis_tiles(mode, phase, 3.25, 2.0, 33.0, clip.x, clip.w);
+                let ys = background_axis_tiles(0, 2.0, 17.0, 0.0, 25.0, clip.y, clip.h);
+                let mut actual = Pixmap::new((40.0 * scale) as u32, (28.0 * scale) as u32).unwrap();
+                let mut expected = actual.clone();
+                paint_periodic_background(&mut actual, &data, &xs, &ys, clip, ts, None);
+                for (y, h) in ys.iter() {
+                    for (x, w) in xs.iter() {
+                        super::image_sampling::draw_image(&mut expected, &data, Rect::new(x, y, w, h), ts, None);
+                    }
+                }
+                let error = actual.data().iter().zip(expected.data()).map(|(a, b)| a.abs_diff(*b)).max().unwrap();
+                let differences = actual.data().chunks_exact(4).zip(expected.data().chunks_exact(4))
+                    .enumerate().filter(|(_, (a, b))| a.iter().zip(*b).any(|(a,b)| a.abs_diff(*b) > 1))
+                    .take(6).map(|(i,(a,b))| (i % actual.width() as usize, i / actual.width() as usize, a, b)).collect::<Vec<_>>();
+                assert!(error <= 1, "policy={rendering:?} mode={mode} DPR={scale} max_error={error} first={differences:?}");
+                assert_eq!(data.parts().0, rgba.as_slice(), "sampling must not mutate shared source pixels");
+            }
+        }
+    }
+}
+
+#[test]
+fn periodic_raster_space_boundary_roundoff_does_not_fill_a_gap() {
+    let xs = background_axis_tiles(2, -1.25, 3.25, 2.0, 33.0, 0.0, 40.0);
+    assert_eq!(xs.raster_sample(31.75), None,
+        "a space tile's start at a pixel center belongs to the preceding gap");
+    let repeat = background_axis_tiles(1, -1.25, 3.25, 2.0, 33.0, 0.0, 40.0);
+    assert_eq!(repeat.raster_sample(8.5), Some(1.0));
+    let tiny = background_axis_tiles(1, 0.0, 1e-20, 0.0, 1.0, 0.0, 1.0);
+    assert_eq!(tiny.raster_sample(0.5), tiny.sample(0.5),
+        "roundoff correction must not replace unresolved tiny-period phase");
+}
+
+#[test]
+fn periodic_raster_round_boundary_centers_never_leave_alpha_holes() {
+    use crate::types::ImageRendering;
+    for scale in [1.0, 2.0] {
+        for horizontal in [true, false] {
+            for rendering in [ImageRendering::Auto, ImageRendering::CrispEdges, ImageRendering::Pixelated] {
+                let area = if horizontal { Rect::new(0.0, 0.0, 40.0, 8.0) }
+                    else { Rect::new(0.0, 0.0, 8.0, 40.0) };
+                let command = PaintCmd::BackgroundImage { space: crate::renderer::display_list::BackgroundPaintSpace::Scroll,
+                    container: Rect::new(0.0, 0.0, 33.0, 33.0), clip: area,
+                    data: ImageRef::Owned(vec![64, 16, 0, 128], 1, 1).with_rendering(rendering),
+                    size_mode: 3, draw_w: if horizontal { 3.25 } else { 24.0 },
+                    draw_h: if horizontal { 24.0 } else { 3.25 },
+                    pos_x: if horizontal { -1.25 } else { -8.0 },
+                    pos_y: if horizontal { -8.0 } else { -1.25 },
+                    repeat_x_mode: if horizontal { 3 } else { 0 },
+                    repeat_y_mode: if horizontal { 0 } else { 3 },
+                    radii: [0.0; 4], radii_y: [0.0; 4], blend_mode: 0,
+                };
+                let mut actual = Pixmap::new((area.w * scale) as u32, (area.h * scale) as u32).unwrap();
+                replay_commands_inner(&[command], &mut actual, scale, None, 0.0, 0.0, None, None, None);
+                for pixel in actual.data().chunks_exact(4) {
+                    assert_eq!(pixel, &[64, 16, 0, 128], "horizontal={horizontal} DPR={scale} policy={rendering:?}");
+                }
+                if horizontal && scale == 2.0 && rendering == ImageRendering::Auto {
+                    let mut legacy = actual.clone(); legacy.fill(SkColor::TRANSPARENT);
+                    let xs = background_axis_tiles(3, -1.25, 3.25, 0.0, 33.0, 0.0, 40.0);
+                    let data = ImageRef::Owned(vec![64, 16, 0, 128], 1, 1);
+                    for (x, w) in xs.iter() {
+                        super::image_sampling::draw_image(&mut legacy, &data, Rect::new(x, -8.0, w, 24.0),
+                            Transform::from_scale(scale, scale), None);
+                    }
+                    assert!(legacy.pixels().iter().any(|pixel| pixel.alpha() < 128),
+                        "the old per-copy round geometry must reproduce its boundary hole");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn periodic_raster_pixelated_boundary_centers_never_accumulate_alpha() {
+    use crate::types::ImageRendering;
+    let data = ImageRef::Owned(vec![64, 16, 0, 128], 1, 1).with_rendering(ImageRendering::Pixelated);
+    for scale in [1.0, 2.0] {
+        for horizontal in [true, false] {
+            let area = if horizontal { Rect::new(0.0, 0.0, 40.0, 8.0) }
+                else { Rect::new(0.0, 0.0, 8.0, 40.0) };
+            let repeated = background_axis_tiles(1, -1.25, 3.25, 0.0, 40.0, 0.0, 40.0);
+            let single = background_axis_tiles(0, -8.0, 24.0, 0.0, 8.0, 0.0, 8.0);
+            let (xs, ys) = if horizontal { (&repeated, &single) } else { (&single, &repeated) };
+            let mut actual = Pixmap::new((area.w * scale) as u32, (area.h * scale) as u32).unwrap();
+            let command = PaintCmd::BackgroundImage { space: crate::renderer::display_list::BackgroundPaintSpace::Scroll,
+                container: area, clip: area, data: data.clone(), size_mode: 3,
+                draw_w: if horizontal { 3.25 } else { 24.0 },
+                draw_h: if horizontal { 24.0 } else { 3.25 },
+                pos_x: if horizontal { -1.25 } else { -8.0 },
+                pos_y: if horizontal { -8.0 } else { -1.25 },
+                repeat_x_mode: u8::from(horizontal), repeat_y_mode: u8::from(!horizontal),
+                radii: [0.0; 4], radii_y: [0.0; 4], blend_mode: 0,
+            };
+            replay_commands_inner(&[command], &mut actual, scale, None, 0.0, 0.0, None, None, None);
+            for pixel in actual.data().chunks_exact(4) {
+                assert_eq!(pixel, &[64, 16, 0, 128], "horizontal={horizontal} DPR={scale}");
+            }
+            if horizontal && scale == 1.0 {
+                let mut legacy = actual.clone(); legacy.fill(SkColor::TRANSPARENT);
+                for (y, h) in ys.iter() {
+                    for (x, w) in xs.iter() {
+                        super::image_sampling::draw_image(&mut legacy, &data, Rect::new(x, y, w, h),
+                            Transform::identity(), None);
+                    }
+                }
+                assert!(legacy.pixels().iter().any(|pixel| pixel.alpha() > 128),
+                    "the old per-copy cursor must reproduce its overlapping seam");
+            }
+        }
+    }
+}
+
+#[test]
+fn periodic_raster_two_minified_axes_average_premultiplied_source() {
+    use crate::types::ImageRendering;
+    for rendering in [ImageRendering::Auto, ImageRendering::Smooth, ImageRendering::Pixelated, ImageRendering::HighQuality] {
+        for scale in [1.0, 2.0] {
+            for mode in [1, 2, 3] {
+                let command = PaintCmd::BackgroundImage { space: crate::renderer::display_list::BackgroundPaintSpace::Scroll,
+                    container: Rect::new(0.0, 0.0, 4.0, 4.0), clip: Rect::new(0.0, 0.0, 4.0, 4.0),
+                    data: ImageRef::Owned(vec![64, 0, 0, 64, 0, 0, 192, 192], 2, 1).with_rendering(rendering),
+                    size_mode: 3, draw_w: 1e-20, draw_h: 1e-20, pos_x: 0.25, pos_y: -0.5,
+                    repeat_x_mode: mode, repeat_y_mode: mode, radii: [0.0; 4], radii_y: [0.0; 4], blend_mode: 0,
+                };
+                let mut pixels = Pixmap::new((4.0 * scale) as u32, (4.0 * scale) as u32).unwrap();
+                replay_commands_inner(&[command], &mut pixels, scale, None, 0.0, 0.0, None, None, None);
+                for pixel in pixels.data().chunks_exact(4) {
+                    assert_eq!(pixel, &[32, 0, 96, 128], "mode={mode} DPR={scale} policy={rendering:?}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn periodic_raster_extreme_tiles_keep_mask_alpha_transform_and_cow() {
+    use crate::types::ImageRendering;
+    let bytes = Arc::new(vec![64, 16, 0, 128]);
+    for scale in [1.0, 2.0] {
+        for mode in [1, 2, 3] {
+            for horizontal in [true, false] {
+                for rendering in [ImageRendering::Auto, ImageRendering::CrispEdges, ImageRendering::Pixelated] {
+                    let command = |offset| PaintCmd::BackgroundImage { space: crate::renderer::display_list::BackgroundPaintSpace::Scroll,
+                        container: Rect::new(offset, offset, 32.0, 24.0),
+                        clip: Rect::new(offset, offset, 32.0, 24.0),
+                        data: ImageRef::Shared(bytes.clone(), 1, 1).with_rendering(rendering),
+                        size_mode: 3,
+                        draw_w: if horizontal { 1e-20 } else { 128.0 },
+                        draw_h: if horizontal { 128.0 } else { 1e-20 },
+                        pos_x: if horizontal { offset } else { offset - 64.0 },
+                        pos_y: if horizontal { offset - 64.0 } else { offset },
+                        repeat_x_mode: if horizontal { mode } else { 0 },
+                        repeat_y_mode: if horizontal { 0 } else { mode },
+                        radii: [3.0; 4], radii_y: [3.0; 4], blend_mode: 0,
+                    };
+                    let render = |offset| {
+                        let commands = [
+                            PaintCmd::PushTransform { node_id: 1, transform: [1.0, 0.125, 0.25, 1.0, 2.0, 1.0] },
+                            PaintCmd::PushOpacity { alpha: 0.5 },
+                            command(offset), PaintCmd::PopOpacity, PaintCmd::PopTransform,
+                        ];
+                        let mut pixels = Pixmap::new((48.0 * scale) as u32, (40.0 * scale) as u32).unwrap();
+                        replay_commands_inner(&commands, &mut pixels, scale, None, offset * 1.25, offset * 1.125, None, None, None);
+                        pixels
+                    };
+                    // The authored painting area is clipped once. A repeated
+                    // image fill of that rectangle would add a binary path
+                    // cutoff before the AA mask, so it is not an edge oracle.
+                    let mut expected = Pixmap::new((48.0 * scale) as u32, (40.0 * scale) as u32).unwrap();
+                    let ts = Transform::from_row(scale, 0.125 * scale, 0.25 * scale, scale, 2.0 * scale, scale);
+                    let mask = ClipMaskCache::default().rect(&Rect::new(0.0, 0.0, 32.0, 24.0),
+                        &[3.0; 4], &[3.0; 4], expected.width(), expected.height(), ts, None).unwrap();
+                    let mut paint = Paint::default();
+                    paint.set_color_rgba8(128, 32, 0, 64);
+                    expected.fill_rect(SkRect::from_xywh(0.0, 0.0, expected.width() as f32,
+                        expected.height() as f32).unwrap(), &paint, Transform::identity(), Some(mask.mask.as_ref()));
+                    for offset in [0.0, 1_000_000.0] {
+                        let actual = render(offset);
+                        let error = actual.data().iter().zip(expected.data()).map(|(a, b)| a.abs_diff(*b)).max().unwrap();
+                        let differences = actual.data().chunks_exact(4).zip(expected.data().chunks_exact(4))
+                            .enumerate().filter(|(_, (a, b))| a.iter().zip(*b).any(|(a,b)| a.abs_diff(*b) > 1))
+                            .take(6).map(|(i,(a,b))| (i % actual.width() as usize, i / actual.width() as usize, a, b)).collect::<Vec<_>>();
+                        assert!(error <= 1, "mask once/phase policy={rendering:?} horizontal={horizontal} mode={mode} DPR={scale} offset={offset} error={error} first={differences:?}");
+                    }
+                }
+            }
+        }
+    }
+    assert_eq!(*bytes, vec![64, 16, 0, 128]);
+    assert_eq!(Arc::strong_count(&bytes), 1);
+}
+
+#[test]
+fn periodic_raster_minified_space_integrates_gaps_and_all_source_texels() {
+    // One colored texel among many must contribute even if fixed quadrature
+    // points would miss it. Premultiplied color and alpha use the same weights.
+    let mut rgba = vec![0; 257 * 4];
+    rgba[101 * 4..102 * 4].copy_from_slice(&[128, 0, 0, 128]);
+    let data = ImageRef::Owned(rgba, 257, 1);
+    let xs = background_axis_tiles(1, 0.0, 1e-12, 0.0, 1.0, 0.0, 1.0);
+    let ys = background_axis_tiles(0, 0.0, 1.0, 0.0, 1.0, 0.0, 1.0);
+    let mut pixels = Pixmap::new(1, 1).unwrap();
+    paint_periodic_background(&mut pixels, &data, &xs, &ys, Rect::new(0.0, 0.0, 1.0, 1.0), Transform::identity(), None);
+    assert_eq!(pixels.data(), &[0, 0, 0, 0]);
+    // Increase the single texel's alpha so its exact mean rounds to one.
+    let mut rgba = vec![0; 257 * 4];
+    rgba[101 * 4..102 * 4].copy_from_slice(&[255, 0, 0, 255]);
+    let data = ImageRef::Owned(rgba, 257, 1);
+    paint_periodic_background(&mut pixels, &data, &xs, &ys, Rect::new(0.0, 0.0, 1.0, 1.0), Transform::identity(), None);
+    assert_eq!(pixels.data(), &[1, 0, 0, 1]);
+    let data = ImageRef::Owned(vec![64, 16, 0, 128], 1, 1);
+    let xs = background_axis_tiles(2, 50.0, 0.125, 0.0, 0.3125, 0.0, 1.0);
+    assert!((xs.coverage(0.5, 1.0) - 0.6875).abs() < 1e-12);
+    pixels.fill(SkColor::TRANSPARENT);
+    paint_periodic_background(&mut pixels, &data, &xs, &ys, Rect::new(0.0, 0.0, 1.0, 1.0), Transform::identity(), None);
+    assert_eq!(pixels.data(), &[44, 11, 0, 88]);
+}
+
+#[test]
+fn background_space_round_tiles_use_positioning_area_not_paint_clip() {
+    let tiles = background_axis_tiles(2, 40.0, 30.0, 20.0, 100.0, 0.0, 140.0);
+    assert_eq!(tiles.iter().collect::<Vec<_>>(),
+        vec![(-15.0,30.0),(20.0,30.0),(55.0,30.0),(90.0,30.0),(125.0,30.0)]);
+    assert_eq!(background_axis_tiles(2, 40.0, 70.0, 20.0, 100.0, 0.0, 140.0).iter().collect::<Vec<_>>(),
+        vec![(40.0, 70.0)], "one space tile uses background-position");
+    let tiles = background_axis_tiles(3, 20.0, 30.0, 20.0, 100.0, 0.0, 140.0);
+    assert!(tiles.iter().all(|(_, width)| (width - 100.0 / 3.0).abs() < 0.01));
+    assert!(tiles.iter().next().unwrap().0 < 0.0 && tiles.iter().next_back().unwrap().0 >= 120.0,
+        "round repetitions extend across the painting box");
+
+    for scale in [1.0, 2.0] {
+        for raster in [false, true] {
+            let origin = Rect::new(20.0, 10.0, 100.0, 60.0);
+            let clip = Rect::new(0.0, 0.0, 140.0, 80.0);
+            let command = if raster {
+                PaintCmd::BackgroundImage { space: crate::renderer::display_list::BackgroundPaintSpace::Scroll,
+                    container: origin, clip,
+                    data: super::display_list::ImageRef::Owned(vec![255, 0, 0, 255], 1, 1),
+                    size_mode: 3, draw_w:30.0, draw_h:20.0, pos_x:40.0, pos_y:10.0,
+                    repeat_x_mode:2, repeat_y_mode:0,
+                    radii:[0.0;4], radii_y:[0.0;4], blend_mode:0,
+                }
+            } else {
+                PaintCmd::Gradient { space: crate::renderer::display_list::BackgroundPaintSpace::Scroll,
+                    rect:Rect::new(40.0,10.0,30.0,20.0), container:origin, clip,
+                    repeat_x_mode:2, repeat_y_mode:0, gradient_type:1,
+                    angle:90.0, direction:crate::types::GradientDirection::Angle(90.0),
+                    radial_center_x:0.5, radial_center_y:0.5,
+                    radial_radius_x:0.5, radial_radius_y:0.5,
+                    stops:vec![(Color::rgb(255,0,0),0.0),(Color::rgb(255,0,0),1.0)],
+                    radii:[0.0;4], radii_y:[0.0;4], opacity:1.0, blend_mode:0,
+                }
+            };
+            let mut pixels = Pixmap::new((140.0 * scale) as u32, (80.0 * scale) as u32).unwrap();
+            replay_commands_inner(&[command], &mut pixels, scale, None,0.0,0.0,None,None,None);
+            for (x, painted) in [(5.0,true),(17.0,false),(22.0,true),(52.0,false),(56.0,true),(89.0,false),(91.0,true),(125.0,true)] {
+                assert_eq!(pixels.pixel((x * scale) as u32,(15.0 * scale) as u32).unwrap().alpha() > 0,
+                    painted,"raster={raster} scale={scale} x={x}");
+            }
+        }
+    }
+}
+
+#[test]
+#[ignore = "same-process ABBA repeated-raster paint benchmark"]
+fn benchmark_repeated_raster_shader() {
+    use super::display_list::ImageRef;
+    let command = |rendering| PaintCmd::BackgroundImage { space: crate::renderer::display_list::BackgroundPaintSpace::Scroll,
+        container:Rect::new(0.0,0.0,320.0,180.0), clip:Rect::new(0.0,0.0,320.0,180.0),
+        data:ImageRef::Owned(vec![64,16,0,128].repeat(4),2,2).with_rendering(rendering),
+        size_mode:3, draw_w:2.0, draw_h:2.0, pos_x:1.0, pos_y:3.0,
+        repeat_x_mode:1, repeat_y_mode:1, radii:[0.0;4], radii_y:[0.0;4], blend_mode:0,
+    };
+    let commands = [command(crate::types::ImageRendering::Auto),command(crate::types::ImageRendering::Smooth)];
+    let mut targets = [Pixmap::new(320,180).unwrap(),Pixmap::new(320,180).unwrap()];
+    let mut timings = [Vec::new(),Vec::new()];
+    for round in 0..4 {
+        for index in if round % 2 == 0 { [0,1,1,0] } else { [1,0,0,1] } {
+            targets[index].fill(SkColor::TRANSPARENT);
+            let start = std::time::Instant::now();
+            replay_commands_inner(std::slice::from_ref(&commands[index]),&mut targets[index],1.0,None,0.0,0.0,None,None,None);
+            timings[index].push(start.elapsed());
+            std::hint::black_box(targets[index].data());
+        }
+        assert_eq!(targets[0].data(),targets[1].data(),"native-size constant-alpha sampling must match");
+    }
+    for values in &mut timings { values.sort_unstable(); }
+    eprintln!("repeated-raster 320x180: repeat_shader={:?}, tiled_bilinear={:?}",
+        timings[0][timings[0].len()/2],timings[1][timings[1].len()/2]);
 }
 
 fn to_sk_color(c: &Color) -> SkColor {
@@ -8072,8 +15584,11 @@ fn apply_opacity(c: &Color, alpha: f32) -> Color {
 /// Samples an element's background in document coordinates at each glyph pixel.
 struct TextGradientSampler<'a> {
     rect: Rect,
+    // No extra inverse when coverage and sampling share the owner's space.
+    clip: Option<(Rect, Option<Transform>)>,
     background_color: Color,
     gradient_type: u8,
+    angle: f32,
     line: (f32, f32, f32),
     average: Option<Color>,
     radial_center_x: f32,
@@ -8085,9 +15600,46 @@ struct TextGradientSampler<'a> {
 }
 
 impl<'a> TextGradientSampler<'a> {
+    fn for_mask(gradient: &'a GradientPaint, scale: f32) -> Self {
+        let transform = Transform::from_scale(scale, scale);
+        let line = linear_gradient_geometry(gradient.rect, gradient.angle, gradient.direction);
+        let length = gradient_sampling_length(
+            gradient.gradient_type,
+            line,
+            gradient.radial_radius_x,
+            gradient.radial_radius_y,
+            transform,
+        );
+        Self {
+            rect: gradient.rect,
+            clip: None,
+            background_color: Color::TRANSPARENT,
+            gradient_type: gradient.gradient_type,
+            angle: gradient.angle,
+            line,
+            average: matches!(gradient.gradient_type, 3 | 4 | 6)
+                .then(|| repeating_gradient_average(&gradient.stops, length))
+                .flatten(),
+            radial_center_x: gradient.radial_center_x,
+            radial_center_y: gradient.radial_center_y,
+            radial_radius_x: gradient.radial_radius_x,
+            radial_radius_y: gradient.radial_radius_y,
+            stops: &gradient.stops,
+            inverse: Transform::from_scale(1.0 / scale, 1.0 / scale),
+        }
+    }
+
+    #[cfg(test)]
     fn new(command: &'a PaintCmd, transform: Transform) -> Option<Self> {
+        Self::with_clip_transform(command, transform, transform)
+    }
+
+    fn with_clip_transform(command: &'a PaintCmd, transform: Transform,
+        clip_transform: Transform) -> Option<Self> {
         let PaintCmd::PushTextGradient {
+            space: _,
             rect,
+            clip,
             background_color,
             gradient_type,
             angle,
@@ -8102,18 +15654,22 @@ impl<'a> TextGradientSampler<'a> {
             return None;
         };
         let line = linear_gradient_geometry(*rect, *angle, *direction);
-        let physical_length = if matches!(*gradient_type, 1 | 3) {
-            transformed_vector_length(transform, line.0 * line.2 * 2.0, line.1 * line.2 * 2.0)
-        } else {
-            transformed_vector_length(transform, *radial_radius_x, 0.0)
-                .min(transformed_vector_length(transform, 0.0, *radial_radius_y))
-        };
+        let physical_length = gradient_sampling_length(
+            *gradient_type,
+            line,
+            *radial_radius_x,
+            *radial_radius_y,
+            transform,
+        );
         Some(Self {
             rect: *rect,
+            clip: Some((*clip, if clip_transform == transform { None }
+                else { Some(clip_transform.invert()?) })),
             background_color: *background_color,
             gradient_type: *gradient_type,
+            angle: *angle,
             line,
-            average: matches!(*gradient_type, 3 | 4)
+            average: matches!(*gradient_type, 3 | 4 | 6)
                 .then(|| repeating_gradient_average(stops, physical_length))
                 .flatten(),
             radial_center_x: *radial_center_x,
@@ -8127,7 +15683,22 @@ impl<'a> TextGradientSampler<'a> {
 
     fn sample(&self, physical_x: f32, physical_y: f32) -> Color {
         let mut point = tiny_skia::Point::from_xy(physical_x + 0.5, physical_y + 0.5);
+        let physical_point = point;
         self.inverse.map_point(&mut point);
+        if let Some((clip, inverse)) = self.clip {
+            let coverage_point = if let Some(inverse) = inverse {
+                let mut coverage_point = physical_point;
+                inverse.map_point(&mut coverage_point);
+                coverage_point
+            } else { point };
+            if coverage_point.x < clip.x || coverage_point.x >= clip.right()
+                || coverage_point.y < clip.y || coverage_point.y >= clip.bottom()
+            { return Color::TRANSPARENT; }
+        }
+        self.sample_point(point)
+    }
+
+    fn sample_point(&self, point: tiny_skia::Point) -> Color {
         let rect = self.rect;
         if point.x < rect.x
             || point.x >= rect.right()
@@ -8147,6 +15718,11 @@ impl<'a> TextGradientSampler<'a> {
             let cx = rect.x + rect.w / 2.0;
             let cy = rect.y + rect.h / 2.0;
             ((point.x - cx) * dx + (point.y - cy) * dy) / (2.0 * half) + 0.5
+        } else if matches!(self.gradient_type, 5 | 6) {
+            let cx = rect.x + self.radial_center_x;
+            let cy = rect.y + self.radial_center_y;
+            ((point.x - cx).atan2(-(point.y - cy)) - self.angle.to_radians())
+                .rem_euclid(std::f32::consts::TAU) / std::f32::consts::TAU
         } else {
             let cx = rect.x + self.radial_center_x;
             let cy = rect.y + self.radial_center_y;
@@ -8154,13 +15730,32 @@ impl<'a> TextGradientSampler<'a> {
             let ry = self.radial_radius_y;
             (((point.x - cx) / rx).powi(2) + ((point.y - cy) / ry).powi(2)).sqrt()
         };
-        if matches!(self.gradient_type, 3 | 4) && self.stops.len() >= 2 {
+        if matches!(self.gradient_type, 3 | 4 | 6) && self.stops.len() >= 2 {
             let origin = self.stops[0].1;
             let period = self.stops.last().unwrap().1 - origin;
             position = origin + (position - origin).rem_euclid(period);
         }
         let foreground = sample_gradient_stops(self.stops, position);
         composite_text_background(foreground, self.background_color)
+    }
+}
+
+fn gradient_sampling_length(
+    kind: u8,
+    line: (f32, f32, f32),
+    rx: f32,
+    ry: f32,
+    transform: Transform,
+) -> f32 {
+    if matches!(kind, 5 | 6) {
+        return std::f32::consts::TAU * transformed_vector_length(transform, rx, 0.0)
+            .min(transformed_vector_length(transform, 0.0, ry));
+    }
+    if matches!(kind, 1 | 3) {
+        transformed_vector_length(transform, line.0 * line.2 * 2.0, line.1 * line.2 * 2.0)
+    } else {
+        transformed_vector_length(transform, rx, 0.0)
+            .min(transformed_vector_length(transform, 0.0, ry))
     }
 }
 
@@ -8187,8 +15782,9 @@ fn composite_text_background(foreground: Color, background: Color) -> Color {
 #[test]
 fn repeating_text_gradient_wraps_and_averages_like_background_paint() {
     for kind in [3, 4] {
-        let mut command = PaintCmd::PushTextGradient {
+        let mut command = PaintCmd::PushTextGradient { space: crate::renderer::display_list::BackgroundPaintSpace::Scroll,
             rect: Rect::new(0.0, 0.0, 100.0, 61.0),
+            clip: Rect::new(0.0, 0.0, 100.0, 61.0),
             background_color: Color::TRANSPARENT,
             gradient_type: kind,
             angle: 90.0,
@@ -8246,7 +15842,47 @@ fn sample_gradient_stops(stops: &[(Color, f32)], position: f32) -> Color {
     stops.last().map(|(color, _)| *color).unwrap_or(first)
 }
 
+fn trace_text_glyphs(
+    fonts: &mut FontSystem, cache: &mut GlyphRasterCache, buffer: &Buffer,
+    text: &str, family: &str, shape_identity: u64,
+    options: &HashMap<fontdb::ID, GlyphRasterOptions>,
+) {
+    static TARGET: std::sync::LazyLock<Option<String>> = std::sync::LazyLock::new(|| {
+        std::env::var("WEBCORE_PROFILE_TEXT_GLYPHS").ok().filter(|value| !value.is_empty())
+    });
+    let Some(target) = TARGET.as_ref() else { return; };
+    if !text.contains(target) { return; }
+    thread_local! {
+        static SEEN: std::cell::RefCell<std::collections::HashSet<String>> = Default::default();
+    }
+    let identity = format!("{:?} {shape_identity} {family} {text}",
+        crate::layout::inline_layout::font_cache_scope(fonts));
+    if !SEEN.with(|seen| {
+        let mut seen = seen.borrow_mut();
+        seen.len() < 64 && seen.insert(identity)
+    }) { return; }
+    let mut fresh = GlyphRasterCache::new();
+    for run in buffer.layout_runs() {
+        eprintln!("[text-glyphs] family={family:?} text={text:?} width={} baseline={}", run.line_w, run.line_y);
+        for glyph in run.glyphs.iter().take(32) {
+            let physical = glyph.physical((0.0, run.line_y), 1.0);
+            let resolved = options.get(&glyph.font_id).copied().unwrap_or_default();
+            let expected = fresh.image(fonts, physical.cache_key, resolved);
+            let actual = cache.image(fonts, physical.cache_key, resolved);
+            let bounds = |image: &Option<cosmic_text::SwashImage>| image.as_ref()
+                .map(|image| (image.placement.left, image.placement.top, image.placement.width, image.placement.height));
+            eprintln!("[text-glyph] cluster={:?} face={:?} selected={:?} weight={} synthesis={resolved:?} gid={} x={} advance={} raster_size={} cached={:?} fresh={:?} equal={}",
+                text.get(glyph.start..glyph.end), glyph.font_id,
+                fonts.db().face(glyph.font_id).map(|face| (face.families.first(), &face.post_script_name)),
+                glyph.font_weight.0, glyph.glyph_id, glyph.x, glyph.w,
+                f32::from_bits(physical.cache_key.font_size_bits), bounds(actual), bounds(expected),
+                actual.as_ref().map(|image| &image.data) == expected.as_ref().map(|image| &image.data));
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
+#[cfg(test)]
 fn blit_shaped_buffer_with_gradient(
     pixmap: &mut Pixmap,
     font_system: &mut FontSystem,
@@ -8255,29 +15891,58 @@ fn blit_shaped_buffer_with_gradient(
     _text: &str,
     phys_x: f32,
     phys_y: f32,
+    surface_origin: (i32, i32),
     _letter_spacing: f32,
     _word_spacing: f32,
     color: CTextColor,
     clip_mask: Option<&tiny_skia::Mask>,
     text_gradient: Option<&TextGradientSampler<'_>>,
     text_selection: Option<TextPaintSelection<'_>>,
-) {
-    struct PixmapTextRenderer<'a> {
-        pixmap: &'a mut Pixmap,
+) -> Option<Rect> {
+    shaped_buffer_ink::<true>(Some(pixmap), font_system, swash_cache, buf,
+        _text, phys_x, phys_y, surface_origin, _letter_spacing, _word_spacing,
+        color, clip_mask, text_gradient, text_selection, None)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn shaped_buffer_ink<const DRAW_PIXELS: bool>(
+    pixmap: Option<&mut Pixmap>,
+    font_system: &mut FontSystem,
+    swash_cache: &mut SwashCache,
+    buf: &mut Buffer,
+    _text: &str,
+    phys_x: f32,
+    phys_y: f32,
+    surface_origin: (i32, i32),
+    _letter_spacing: f32,
+    _word_spacing: f32,
+    color: CTextColor,
+    clip_mask: Option<&tiny_skia::Mask>,
+    text_gradient: Option<&TextGradientSampler<'_>>,
+    text_selection: Option<TextPaintSelection<'_>>,
+    resolved: Option<(&mut GlyphRasterCache, &HashMap<fontdb::ID, GlyphRasterOptions>)>,
+) -> Option<Rect> {
+    struct PixmapTextRenderer<'a, const DRAW_PIXELS: bool> {
+        pixmap: Option<&'a mut Pixmap>,
         font_system: &'a mut FontSystem,
         swash_cache: &'a mut SwashCache,
+        resolved: Option<(&'a mut GlyphRasterCache, &'a HashMap<fontdb::ID, GlyphRasterOptions>)>,
         origin_x: i32,
         origin_y: i32,
         color_alpha: u32,
         clip_mask: Option<&'a tiny_skia::Mask>,
         text_gradient: Option<&'a TextGradientSampler<'a>>,
         text_selection: Option<TextPaintSelection<'a>>,
+        ink_bounds: Option<Rect>,
     }
 
-    impl cosmic_text::Renderer for PixmapTextRenderer<'_> {
+    impl<const DRAW_PIXELS: bool> cosmic_text::Renderer for PixmapTextRenderer<'_, DRAW_PIXELS> {
         fn rectangle(&mut self, x: i32, y: i32, w: u32, h: u32, color: CTextColor) {
+            include_paint_bounds(&mut self.ink_bounds,
+                Rect::new((self.origin_x + x) as f32, (self.origin_y + y) as f32, w as f32, h as f32));
+            if !DRAW_PIXELS { return; }
             blit_text_pixel_rect(
-                self.pixmap,
+                self.pixmap.as_deref_mut().expect("drawing requires pixels"),
                 self.origin_x + x,
                 self.origin_y + y,
                 w,
@@ -8290,25 +15955,70 @@ fn blit_shaped_buffer_with_gradient(
         }
 
         fn glyph(&mut self, physical_glyph: cosmic_text::PhysicalGlyph, color: CTextColor) {
+            // Populate all paths, including gradients/selection, with isolated scaler state.
+            let image = if let Some((cache, options)) = self.resolved.as_mut() {
+                cache.image(self.font_system, physical_glyph.cache_key,
+                    options.get(&physical_glyph.cache_key.font_id).copied().unwrap_or_default())
+            } else {
+                webcanvas::fonts::glyph_image(self.font_system, self.swash_cache,
+                    physical_glyph.cache_key)
+            };
+            if let Some(image) = image {
+                include_paint_bounds(&mut self.ink_bounds, Rect::new(
+                    (i64::from(self.origin_x) + i64::from(physical_glyph.x)
+                        + i64::from(image.placement.left)) as f32,
+                    (i64::from(self.origin_y) + i64::from(physical_glyph.y)
+                        - i64::from(image.placement.top)) as f32,
+                    image.placement.width as f32,
+                    image.placement.height as f32,
+                ));
+            }
+            if !DRAW_PIXELS { return; }
+            let Some(image) = image else { return; };
+            if self.text_gradient.is_none() && self.text_selection.is_none() {
+                    if image.content == cosmic_text::SwashContent::Mask
+                        && crate::gpu::fonts::blit_mask(
+                            self.pixmap.as_deref_mut().expect("drawing requires pixels"),
+                            &image.data,
+                            image.placement.width,
+                            image.placement.height,
+                            i64::from(self.origin_x)
+                                + i64::from(physical_glyph.x)
+                                + i64::from(image.placement.left),
+                            i64::from(self.origin_y) + i64::from(physical_glyph.y)
+                                - i64::from(image.placement.top),
+                            [color.r(), color.g(), color.b(), self.color_alpha as u8],
+                            self.clip_mask,
+                            crate::gpu::fonts::BlendRounding::Separate,
+                        )
+                    {
+                        return;
+                    }
+            }
             let origin_x = self.origin_x;
             let origin_y = self.origin_y;
             let color_alpha = self.color_alpha;
             let clip_mask = self.clip_mask;
             let text_gradient = self.text_gradient;
+            let pixmap = self.pixmap.as_deref_mut().expect("drawing requires pixels");
             // Color glyphs carry their own RGB; selection foreground colors
             // apply to coverage masks, not intrinsic bitmap colors.
-            let selection = self.text_selection.filter(|_| {
-                !self
-                    .swash_cache
-                    .get_image(self.font_system, physical_glyph.cache_key)
-                    .as_ref()
-                    .is_some_and(|image| image.content == cosmic_text::SwashContent::Color)
-            });
-            self.swash_cache.with_pixels(
-                self.font_system,
-                physical_glyph.cache_key,
-                color,
-                |x, y, pixel_color| {
+            let selection = self.text_selection.filter(|_| image.content != cosmic_text::SwashContent::Color);
+            let stride = match image.content {
+                cosmic_text::SwashContent::Mask => 1,
+                cosmic_text::SwashContent::Color => 4,
+                cosmic_text::SwashContent::SubpixelMask => return,
+            };
+            let width = image.placement.width as usize;
+            if width == 0 { return; }
+            for (index, pixel) in image.data.chunks_exact(stride).enumerate() {
+                    let x = image.placement.left + (index % width) as i32;
+                    let y = -image.placement.top + (index / width) as i32;
+                    let pixel_color = if stride == 1 {
+                        CTextColor::rgba(color.r(), color.g(), color.b(), pixel[0])
+                    } else {
+                        CTextColor::rgba(pixel[0], pixel[1], pixel[2], pixel[3])
+                    };
                     let px = origin_x + physical_glyph.x + x;
                     let py = origin_y + physical_glyph.y + y;
                     let selected = selection.filter(|selection| {
@@ -8326,7 +16036,7 @@ fn blit_shaped_buffer_with_gradient(
                             )
                         });
                     blit_text_pixel_rect(
-                        self.pixmap,
+                        pixmap,
                         px,
                         py,
                         1,
@@ -8336,23 +16046,388 @@ fn blit_shaped_buffer_with_gradient(
                         clip_mask,
                         text_gradient,
                     );
-                },
-            );
+            }
         }
     }
 
-    let mut renderer = PixmapTextRenderer {
+    let mut renderer = PixmapTextRenderer::<DRAW_PIXELS> {
         pixmap,
         font_system,
         swash_cache,
-        origin_x: phys_x as i32,
-        origin_y: phys_y as i32,
+        resolved,
+        origin_x: -surface_origin.0,
+        origin_y: -surface_origin.1,
         color_alpha: color.a() as u32,
         clip_mask,
         text_gradient,
         text_selection,
+        ink_bounds: None,
     };
-    buf.render(&mut renderer, color);
+    // Include the complete physical origin before raster subpixel quantization.
+    // Rounding the origin and shaped baseline separately loses a pixel at
+    // fractional line/inline positions and gives the cache the wrong phase.
+    for run in buf.layout_runs() {
+        for glyph in run.glyphs {
+            cosmic_text::Renderer::glyph(&mut renderer,
+                glyph.physical((phys_x, phys_y + run.line_y), 1.0),
+                glyph.color_opt.unwrap_or(color));
+        }
+    }
+    renderer.ink_bounds
+}
+
+#[test]
+fn glyph_ink_bounds_preserve_opacity_pixels_and_reduce_composite_regions() {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            FULL_TEXT_LAYER_BOUNDS.with(|flag| flag.set(self.0));
+        }
+    }
+    for scale in [1.0, 2.0] {
+        for angle in [0.0_f32, 0.25] {
+            for filtered in [false, true] {
+                for decorated in [false, true] {
+                    let mut commands = vec![PaintCmd::PushOpacity { alpha: 0.7 }];
+                    for index in 0..6 {
+                        commands.push(PaintCmd::PushOpacity { alpha: 0.45 });
+                        commands.push(PaintCmd::PushTransform { node_id: index + 1, transform: [
+                            angle.cos(), angle.sin(), -angle.sin(), angle.cos(),
+                            12.25 + index as f32 * 22.0, 14.5 + index as f32 * 17.0,
+                        ] });
+                        commands.push(PaintCmd::PushClip { rect: Rect::new(-6.0, -4.0, 90.0, 40.0),
+                            radius: [3.0; 4], radius_y: [5.0; 4] });
+                        if filtered { commands.push(PaintCmd::PushFilter {
+                            filters: vec![(0, 2.0, 0.0, 0.0, Color::BLACK)],
+                        }); }
+                        let mut decoration = super::display_list::TextDecoration::default();
+                        decoration.underline = decorated;
+                        decoration.overline = decorated;
+                        decoration.strikethrough = decorated;
+                        decoration.color = Color::rgb(20, 60, 140);
+                        decoration.thickness = 2.0;
+                        commands.push(PaintCmd::Text {
+                            font_features: None,
+                            font_synthesis: FontSynthesis::default(),
+                            selection: None,
+                            x: -3.25, y: 0.5, text: if index % 2 == 0 { "fÁgj" } else { "  j" }.into(),
+                            font_family: "sans-serif".into(), font_size: 22.0, font_weight: 400,
+                            font_style: 1, font_stretch: 100.0, line_height: 25.0,
+                            color: Color::rgba(20, 70, 160, 185), letter_spacing: 0.25,
+                            word_spacing: 0.0, small_caps: false, decoration,
+                        });
+                        if filtered { commands.push(PaintCmd::PopFilter); }
+                        commands.extend([PaintCmd::PopClip, PaintCmd::PopTransform, PaintCmd::PopOpacity]);
+                    }
+                    commands.push(PaintCmd::PopOpacity);
+                    let render = |full| {
+                        let _restore = Restore(FULL_TEXT_LAYER_BOUNDS.with(|flag| flag.replace(full)));
+                        OPACITY_COMPOSITE_PIXELS.with(|pixels| pixels.set(0));
+                        let mut fonts = crate::layout::inline_layout::cache_test_font_system(false);
+                        let mut cache = cosmic_text::SwashCache::new();
+                        let mut pixels = Pixmap::new((256.0 * scale) as u32, (192.0 * scale) as u32).unwrap();
+                        pixels.fill(tiny_skia::Color::from_rgba8(45, 90, 120, 210));
+                        replay_commands_inner(&commands, &mut pixels, scale, Some((&mut fonts, &mut cache)),
+                            0.0, 0.0, None, Some(Rect::new(3.0, 2.0, 240.0, 180.0)), None);
+                        (pixels, OPACITY_COMPOSITE_PIXELS.with(|pixels| pixels.get()))
+                    };
+                    let (expected, reference_pixels) = render(true);
+                    let (actual, bounded_pixels) = render(false);
+                    assert!(expected.pixels().iter().any(|pixel| *pixel != expected.pixels()[0]),
+                        "the reference must paint real glyphs");
+                    assert_eq!(actual.data(), expected.data(),
+                        "scale={scale}, angle={angle}, filtered={filtered}, decorated={decorated}");
+                    if angle == 0.0 && !filtered && !decorated {
+                        assert!(bounded_pixels * 2 < reference_pixels,
+                            "ink bounds should reduce work: {bounded_pixels} vs {reference_pixels}");
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+struct TextInkClipReference(bool);
+
+#[cfg(test)]
+impl TextInkClipReference {
+    fn new(full: bool) -> Self {
+        Self(FULL_CLIPPED_LAYER_BOUNDS.with(|flag| flag.replace(full)))
+    }
+}
+
+#[cfg(test)]
+impl Drop for TextInkClipReference {
+    fn drop(&mut self) {
+        FULL_CLIPPED_LAYER_BOUNDS.with(|flag| flag.set(self.0));
+    }
+}
+
+#[cfg(test)]
+fn clipped_text_opacity_fixture(angle: f32, rounded: bool, filtered: bool, decorated: bool) -> Vec<PaintCmd> {
+    let radius = if rounded { 5.0 } else { 0.0 };
+    let mut commands = vec![
+        PaintCmd::PushOpacity { alpha: 0.7 },
+        PaintCmd::PushClip { rect: Rect::new(6.25, 4.5, 180.5, 130.25),
+            radius: [radius; 4], radius_y: [radius; 4] },
+    ];
+    // Sequential groups reuse scratch surfaces; the middle run is inside the
+    // viewport but completely outside its own nonempty clip.
+    for index in 0..3 {
+        commands.extend([
+            PaintCmd::PushOpacity { alpha: 0.45 },
+            PaintCmd::PushTransform { node_id: index + 1, transform: [
+                angle.cos(), angle.sin(), -angle.sin(), angle.cos(),
+                18.25 + index as f32 * 52.0, 10.5 + index as f32 * 34.0,
+            ] },
+            PaintCmd::PushClip { rect: Rect::new(4.5, 3.25, 24.5, 31.75),
+                radius: [radius; 4], radius_y: [radius; 4] },
+        ]);
+        if filtered { commands.push(PaintCmd::PushFilter {
+            filters: vec![(0, 2.0, 0.0, 0.0, Color::BLACK)],
+        }); }
+        let mut decoration = super::display_list::TextDecoration::default();
+        decoration.underline = decorated;
+        decoration.color = Color::rgb(20, 60, 140);
+        decoration.thickness = 2.0;
+        commands.push(PaintCmd::Text {
+            font_features: None,
+            font_synthesis: FontSynthesis::default(),
+            selection: None,
+            x: if index == 1 { 90.0 } else { -110.0 }, y: 2.5,
+            text: "WWii 0123 clipped glyphs WWii 0123 clipped glyphs WWii 0123".into(),
+            font_family: "sans-serif".into(), font_size: 22.0, font_weight: 400,
+            font_style: 1, font_stretch: 100.0, line_height: 26.0,
+            color: Color::rgba(20, 70, 160, 185), decoration,
+            letter_spacing: 0.25, word_spacing: 0.0, small_caps: false,
+        });
+        if filtered { commands.push(PaintCmd::PopFilter); }
+        commands.extend([PaintCmd::PopClip, PaintCmd::PopTransform, PaintCmd::PopOpacity]);
+    }
+    commands.extend([PaintCmd::PopClip, PaintCmd::PopOpacity]);
+    commands
+}
+
+#[test]
+fn clipped_text_ink_matches_reference_and_reduces_nested_opacity_work() {
+    let mut fonts = webcanvas::fonts::bootstrap_font_system();
+    let mut cache = cosmic_text::SwashCache::new();
+    for scale in [1.0, 1.25, 2.0] {
+        for angle in [0.0_f32, 0.2] {
+            for rounded in [false, true] {
+                for (filtered, decorated) in [(false, false), (true, false), (false, true)] {
+                    let commands = clipped_text_opacity_fixture(angle, rounded, filtered, decorated);
+                    for scroll in [(0.0, 0.0), (4.25, 2.5)] {
+                        for dirty in [None, Some(Rect::new(12.5, 8.5, 130.25, 110.75))] {
+                            let mut render = |full| {
+                                let _reference = TextInkClipReference::new(full);
+                                OPACITY_COMPOSITE_PIXELS.with(|pixels| pixels.set(0));
+                                EMPTY_OPACITY_WORK.with(|work| work.set([0; 3]));
+                                let mut pixels = Pixmap::new((256.0 * scale) as u32, (160.0 * scale) as u32).unwrap();
+                                pixels.fill(tiny_skia::Color::from_rgba8(45, 90, 120, 210));
+                                let background = pixels.pixels()[0];
+                                replay_commands_inner(&commands, &mut pixels, scale, Some((&mut fonts, &mut cache)),
+                                    scroll.0, scroll.1, None, dirty, None);
+                                assert!(pixels.pixels().iter().any(|pixel| *pixel != background),
+                                    "fixture must paint visible glyphs");
+                                (pixels, OPACITY_COMPOSITE_PIXELS.with(|pixels| pixels.get()),
+                                    EMPTY_OPACITY_WORK.with(|work| work.get()[1]))
+                            };
+                            let (expected, reference_work, reference_clears) = render(true);
+                            let (actual, bounded_work, bounded_clears) = render(false);
+                            assert!(actual.data() == expected.data(),
+                                "text clip parity DPR={scale}, angle={angle}, rounded={rounded}, filtered={filtered}, decorated={decorated}, scroll={scroll:?}, dirty={dirty:?}");
+                            if !filtered && !decorated {
+                                assert!(bounded_work < reference_work,
+                                    "clipped ink must reduce composite pixels: {bounded_work} vs {reference_work}, DPR={scale}, angle={angle}, dirty={dirty:?}");
+                                assert!(bounded_clears < reference_clears,
+                                    "pooled scratch clears must follow clipped ink: {bounded_clears} vs {reference_clears}");
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+#[ignore = "release-only alternating clipped/unclipped text opacity replay benchmark"]
+fn benchmark_clipped_text_ink_opacity_replay() {
+    use std::{hint::black_box, time::Instant};
+    assert!(!cfg!(debug_assertions), "run with the existing release test build");
+    assert!(!crate::profile::is_enabled(), "benchmark without command profiling");
+    let mut fonts = webcanvas::fonts::bootstrap_font_system();
+    let mut cache = cosmic_text::SwashCache::new();
+    for scale in [1.0, 2.0] {
+        for clipped in [true, false] {
+            let mut commands = clipped_text_opacity_fixture(0.0, true, false, false);
+            if !clipped { commands.retain(|command|
+                !matches!(command, PaintCmd::PushClip { .. } | PaintCmd::PopClip)); }
+            let mut output = [Pixmap::new((256.0 * scale) as u32, (160.0 * scale) as u32).unwrap(),
+                Pixmap::new((256.0 * scale) as u32, (160.0 * scale) as u32).unwrap()];
+            let mut samples = [Vec::new(), Vec::new()];
+            let mut work = [[0u64; 2]; 2];
+            for round in 0..9 {
+                for path in if round % 2 == 0 { [0, 1] } else { [1, 0] } {
+                    let _reference = TextInkClipReference::new(path == 0);
+                    OPACITY_COMPOSITE_PIXELS.with(|pixels| pixels.set(0));
+                    EMPTY_OPACITY_WORK.with(|work| work.set([0; 3]));
+                    let start = Instant::now();
+                    for _ in 0..16 {
+                        output[path].fill(tiny_skia::Color::from_rgba8(45, 90, 120, 210));
+                        replay_commands_inner(black_box(&commands), black_box(&mut output[path]), scale,
+                            Some((&mut fonts, &mut cache)), 0.0, 0.0, None, None, None);
+                    }
+                    let elapsed = start.elapsed();
+                    if round > 0 { samples[path].push(elapsed); }
+                    work[path] = [OPACITY_COMPOSITE_PIXELS.with(|pixels| pixels.get()),
+                        EMPTY_OPACITY_WORK.with(|work| work.get()[1])];
+                }
+                assert!(output[0].data() == output[1].data(), "benchmark pixel parity prerequisite");
+            }
+            for samples in &mut samples { samples.sort_unstable(); }
+            eprintln!("16 text-opacity replays DPR={scale} clipped={clipped}: original {:?}, bounded {:?}, ratio {:.3}; [composite pixels, pooled clear pixels] {:?} vs {:?}; no presentation/FPS measurement",
+                samples[0][4], samples[1][4], samples[0][4].as_secs_f64() / samples[1][4].as_secs_f64(),
+                work[0], work[1]);
+        }
+    }
+}
+
+#[test]
+fn bulk_glyph_mask_matches_browser_text_rounding_and_clipping() {
+    let coverage: Vec<u8> = (0..35).map(|i| (i * 41) as u8).collect();
+    for alpha in [0, 1, 127, 254, 255] {
+        for (x, y) in [(-3, -2), (0, 0), (8, 6), (20, 20)] {
+            for clipped in [false, true] {
+                let mut expected = Pixmap::new(11, 9).unwrap();
+                expected.fill(tiny_skia::Color::from_rgba8(51, 99, 143, 191));
+                let mut actual = expected.clone();
+                let mut clip = tiny_skia::Mask::new(11, 9).unwrap();
+                for (i, value) in clip.data_mut().iter_mut().enumerate() {
+                    *value = (i * 67) as u8;
+                }
+                let clip = clipped.then_some(&clip);
+                for row in 0..5 {
+                    for column in 0..7 {
+                        blit_text_pixel_rect(
+                            &mut expected,
+                            x + column,
+                            y + row,
+                            1,
+                            1,
+                            CTextColor::rgba(23, 117, 213, coverage[(row * 7 + column) as usize]),
+                            alpha,
+                            clip,
+                            None,
+                        );
+                    }
+                }
+                assert!(crate::gpu::fonts::blit_mask(
+                    &mut actual,
+                    &coverage,
+                    7,
+                    5,
+                    i64::from(x),
+                    i64::from(y),
+                    [23, 117, 213, alpha as u8],
+                    clip,
+                    crate::gpu::fonts::BlendRounding::Separate,
+                ));
+                assert_eq!(
+                    actual.data(),
+                    expected.data(),
+                    "alpha={alpha} position={x},{y} clip={clipped}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn text_clipped_background_composites_before_foreground_with_independent_coverage() {
+    let background = Color::rgba(27, 173, 89, 153);
+    let command = PaintCmd::PushTextGradient { space: crate::renderer::display_list::BackgroundPaintSpace::Scroll,
+        rect: Rect::new(0.0, 0.0, 4.0, 4.0),
+        clip: Rect::new(0.0, 0.0, 4.0, 4.0),
+        background_color: background,
+        gradient_type: 0,
+        angle: 0.0,
+        direction: GradientDirection::Angle(0.0),
+        radial_center_x: 0.0, radial_center_y: 0.0,
+        radial_radius_x: 0.0, radial_radius_y: 0.0,
+        stops: Vec::new(),
+    };
+    let gradient = TextGradientSampler::new(&command, Transform::identity()).unwrap();
+    for foreground_alpha in [0, 1, 64, 128, 254, 255] {
+        for coverage in [0, 1, 63, 128, 254, 255] {
+            for clip_alpha in [0, 127, 255] {
+                let mut expected = Pixmap::new(4, 4).unwrap();
+                expected.fill(tiny_skia::Color::from_rgba8(83, 57, 211, 191));
+                let mut actual = expected.clone();
+                let mut clip = tiny_skia::Mask::new(4, 4).unwrap();
+                clip.data_mut().fill(clip_alpha);
+                let foreground = CTextColor::rgba(211, 43, 17, coverage);
+                // The background clip and text opacity are applied separately.
+                // Reproduce their specified order without using a gradient scope.
+                let masked = u32::from(coverage) * u32::from(clip_alpha) / 255;
+                blit_text_pixel_rect(&mut expected, 1, 1, 2, 2,
+                    CTextColor::rgba(background.r, background.g, background.b,
+                        (masked * u32::from(background.a) / 255) as u8),
+                    255, None, None);
+                blit_text_pixel_rect(&mut expected, 1, 1, 2, 2,
+                    foreground, foreground_alpha, Some(&clip), None);
+                blit_text_pixel_rect(&mut actual, 1, 1, 2, 2,
+                    foreground, foreground_alpha, Some(&clip), Some(&gradient));
+                assert_eq!(actual.data(), expected.data(),
+                    "foreground={foreground_alpha} glyph={coverage} clip={clip_alpha}");
+            }
+        }
+    }
+}
+
+#[test]
+fn text_background_clip_keeps_foreground_and_owner_coordinates_independent() {
+    let clip = Rect::new(3.0, 2.0, 5.0, 4.0);
+    let command = PaintCmd::PushTextGradient {
+        space: super::display_list::BackgroundPaintSpace::Viewport,
+        rect: Rect::new(-100.0, -100.0, 300.0, 300.0), clip,
+        background_color: Color::rgb(255, 0, 0), gradient_type: 0,
+        angle: 0.0, direction: GradientDirection::Angle(0.0),
+        radial_center_x: 0.0, radial_center_y: 0.0,
+        radial_radius_x: 0.0, radial_radius_y: 0.0, stops: Vec::new(),
+    };
+    for scale in [1.0, 2.0] {
+        for owner in [Transform::from_scale(scale, scale),
+            Transform::from_scale(scale, scale).pre_translate(4.0, 3.0).pre_rotate(17.0),
+            Transform::from_row(scale, scale * 0.2, scale * 0.3, scale, 2.0, 1.0)]
+        {
+            // A fixed image and a transformed owner have different mappings.
+            let sampler = TextGradientSampler::with_clip_transform(&command,
+                Transform::from_translate(27.0, 31.0), owner).unwrap();
+            let mut pixels = Pixmap::new(40, 32).unwrap();
+            blit_text_pixel_rect(&mut pixels, 0, 0, 40, 32,
+                CTextColor::rgb(0, 0, 255), 128, None, Some(&sampler));
+            let inverse = owner.invert().unwrap();
+            let mut inside = 0;
+            let mut outside = 0;
+            for y in 0..32 {
+                for x in 0..40 {
+                    let mut point = tiny_skia::Point::from_xy(x as f32 + 0.5, y as f32 + 0.5);
+                    inverse.map_point(&mut point);
+                    let covered = point.x >= clip.x && point.x < clip.right()
+                        && point.y >= clip.y && point.y < clip.bottom();
+                    let expected = if covered { inside += 1; [127, 0, 128, 255] }
+                        else { outside += 1; [0, 0, 128, 128] };
+                    let offset = (y * 40 + x) * 4;
+                    assert_eq!(&pixels.data()[offset..offset + 4], &expected,
+                        "owner={owner:?}, pixel=({x},{y})");
+                }
+            }
+            assert!(inside > 0 && outside > 0);
+        }
+    }
 }
 
 fn blit_text_pixel_rect(
@@ -8371,7 +16446,7 @@ fn blit_text_pixel_rect(
         return;
     }
     let eff_a = ga as u32 * color_a / 255;
-    if eff_a == 0 {
+    if eff_a == 0 && text_gradient.is_none() {
         return;
     }
     let pix_w = pixmap.width() as i32;
@@ -8392,42 +16467,80 @@ fn blit_text_pixel_rect(
             }
             let idx = row + px_x as usize;
             let sampled = text_gradient.map(|gradient| gradient.sample(px_x as f32, py as f32));
-            let final_a = if let Some(m) = mask_data {
+            let mask_alpha = if let Some(m) = mask_data {
                 let mask_val = m.get(idx).copied().unwrap_or(0);
                 if mask_val == 0 {
                     continue;
                 }
-                (eff_a * mask_val as u32) / 255
+                u32::from(mask_val)
             } else {
-                eff_a
+                255
             };
-            let final_a = sampled
-                .as_ref()
-                .map_or(final_a, |sample| final_a * sample.a as u32 / 255);
-            if final_a == 0 {
-                continue;
-            }
-            let sa = final_a;
-            let ia = 255 - sa;
-            let (sr, sg, sb) = sampled
-                .map(|sample| (sample.r, sample.g, sample.b))
-                .unwrap_or((gc.r(), gc.g(), gc.b()));
-            let pr = sr as u32 * sa / 255;
-            let pg = sg as u32 * sa / 255;
-            let pb = sb as u32 * sa / 255;
             let dst = &mut pixels[idx];
-            let r = (pr + dst.red() as u32 * ia / 255) as u8;
-            let g = (pg + dst.green() as u32 * ia / 255) as u8;
-            let b = (pb + dst.blue() as u32 * ia / 255) as u8;
-            let a = (sa + dst.alpha() as u32 * ia / 255) as u8;
-            if let Some(p) = tiny_skia::PremultipliedColorU8::from_rgba(r, g, b, a) {
-                *dst = p;
+            let mut blend = |r: u8, g: u8, b: u8, alpha: u32| {
+                if alpha == 0 { return; }
+                let inverse = 255 - alpha;
+                let r = (u32::from(r) * alpha / 255 + u32::from(dst.red()) * inverse / 255) as u8;
+                let g = (u32::from(g) * alpha / 255 + u32::from(dst.green()) * inverse / 255) as u8;
+                let b = (u32::from(b) * alpha / 255 + u32::from(dst.blue()) * inverse / 255) as u8;
+                let a = (alpha + u32::from(dst.alpha()) * inverse / 255) as u8;
+                if let Some(pixel) = tiny_skia::PremultipliedColorU8::from_rgba(r, g, b, a) {
+                    *dst = pixel;
+                }
+            };
+            // Background and foreground are separate source-over operations;
+            // their glyph coverage must not be collapsed into one alpha.
+            if let Some(sample) = sampled {
+                let coverage = u32::from(ga) * mask_alpha / 255;
+                blend(sample.r, sample.g, sample.b, coverage * u32::from(sample.a) / 255);
             }
+            blend(gc.r(), gc.g(), gc.b(), eff_a * mask_alpha / 255);
         }
     }
 }
 
+#[derive(Clone, Copy)]
+struct TextStrokePaint<'a> {
+    width: f32,
+    color: Color,
+    stroke_first: bool,
+    layers: Option<&'a [super::display_list::GlyphStroke]>,
+    opacity: f32,
+}
+
+impl TextStrokePaint<'_> {
+    fn compatibility(width: f32, color: Color, stroke_first: bool) -> Self {
+        Self { width, color, stroke_first, layers: None, opacity: 1.0 }
+    }
+    fn outset(self) -> f32 {
+        self.layers.map_or(self.width * tiny_skia::Stroke::default().miter_limit, |layers|
+            layers.iter().filter(|layer| layer.color.a != 0).map(|layer|
+                layer.geometry.width * layer.geometry.miter_limit.max(1.0)).fold(0.0, f32::max))
+    }
+}
+
+fn glyph_stroke_override<'a>(base: Option<TextStrokePaint<'a>>,
+    paint: &'a super::display_list::GlyphPaint) -> TextStrokePaint<'a> {
+    let mut stroke = base.unwrap_or(TextStrokePaint { width: 0.0, color: Color::TRANSPARENT,
+        stroke_first: false, layers: None, opacity: 1.0 });
+    stroke.stroke_first = paint.order.stroke_before_fill();
+    if let Some(layers) = &paint.strokes {
+        stroke.layers = Some(layers);
+        stroke.width = layers.iter().filter(|layer| layer.color.a != 0)
+            .map(|layer| layer.geometry.width).fold(0.0, f32::max);
+        stroke.color = Color::WHITE;
+        stroke.opacity = paint.stroke_opacity;
+    } else { stroke.opacity *= paint.stroke_opacity; }
+    stroke
+}
+
+#[cfg(test)]
+#[path = "../tests/test_text_paint_order.rs"]
+mod text_paint_order_tests;
+
 struct ShadowText<'a> {
+    font_features: Option<&'a cosmic_text::FontFeatures>,
+    font_synthesis: FontSynthesis,
     text: &'a str,
     font_family: &'a str,
     font_size: f32,
@@ -8441,6 +16554,34 @@ struct ShadowText<'a> {
     word_spacing: f32,
     small_caps: bool,
     layout: Option<super::display_list::ControlTextLayout>,
+    stroke: Option<TextStrokePaint<'a>>,
+}
+
+#[test]
+fn text_stroke_shadow_colors_the_union_once() {
+    let mut fonts = crate::layout::inline_layout::cache_test_font_system(false);
+    let mut glyphs = SwashCache::new();
+    for scale in [1.0, 2.0] {
+        for stroke_alpha in [64, 128, 255] {
+            for blur in [0.0, 3.0] {
+                let shadow = ShadowText {
+                    font_features: None, font_synthesis: FontSynthesis::default(),
+                    text: "OUR", font_family: "sans-serif", font_size: 40.0,
+                    font_weight: 700, font_style: 0, font_stretch: 100.0,
+                    line_height: 60.0, color: Color::rgba(240, 80, 20, 128),
+                    blur, letter_spacing: 0.0, word_spacing: 0.0, small_caps: false,
+                    layout: None, stroke: Some(TextStrokePaint::compatibility(
+                        4.0, Color::rgba(255, 255, 255, stroke_alpha), false)),
+                };
+                let mut pixels = Pixmap::new((240.0 * scale) as u32, (120.0 * scale) as u32).unwrap();
+                paint_text_shadow(&mut pixels, &mut fonts, &mut glyphs, scale,
+                    20.25, 20.5, &shadow, None, true);
+                let max_alpha = pixels.pixels().iter().map(|p| p.alpha()).max().unwrap();
+                assert!(max_alpha > 0 && max_alpha <= 128,
+                    "overlapping silhouettes must not compound opacity: {max_alpha}");
+            }
+        }
+    }
 }
 
 #[test]
@@ -8458,13 +16599,17 @@ fn clipped_local_text_shadows_match_full_viewport_blurs() {
                 true,
                 Transform::from_scale(scale, scale),
             );
-            for (text, style, blur, wrap_width) in [
-                ("Video overlay", 0, 12.0, None),
-                ("Italic shadow", 1, 3.0, None),
-                ("alpha beta gamma delta epsilon", 0, 3.0, Some(100.0)),
-                ("First\nSecond\nThird", 0, 3.0, None),
+            for (text, style, blur, wrap_width, stroke_width) in [
+                ("Video overlay", 0, 12.0, None, None),
+                ("Italic shadow", 1, 3.0, None, None),
+                ("alpha beta gamma delta epsilon", 0, 3.0, Some(100.0), None),
+                ("First\nSecond\nThird", 0, 3.0, None, None),
+                ("Stroked shadow", 0, 3.0, None, Some(4.0)),
+                ("Stroked\nmultiline", 0, 3.0, Some(100.0), Some(4.0)),
             ] {
                 let shadow = ShadowText {
+                    font_features: None,
+                    font_synthesis: FontSynthesis::default(),
                     text,
                     font_family: "sans-serif",
                     font_size: 19.0,
@@ -8482,6 +16627,7 @@ fn clipped_local_text_shadows_match_full_viewport_blurs() {
                         wrap: cosmic_text::Wrap::WordOrGlyph,
                         align: cosmic_text::Align::Left,
                     }),
+                    stroke: stroke_width.map(|width| TextStrokePaint::compatibility(width, Color::WHITE, false)),
                 };
                 let mut expected = Pixmap::new(width, height).unwrap();
                 let mut actual = Pixmap::new(width, height).unwrap();
@@ -8529,6 +16675,8 @@ fn benchmark_clipped_text_shadow_fallback() {
     let mut mask = tiny_skia::Mask::new(2560, 1800).unwrap();
     mask.data_mut().fill(255);
     let shadow = ShadowText {
+        font_features: None,
+        font_synthesis: FontSynthesis::default(),
         text: "VP9 video playback",
         font_family: "sans-serif",
         font_size: 36.0,
@@ -8542,6 +16690,7 @@ fn benchmark_clipped_text_shadow_fallback() {
         word_spacing: 0.0,
         small_caps: false,
         layout: None,
+        stroke: None,
     };
     for local in [false, true] {
         paint_text_shadow(
@@ -8588,12 +16737,27 @@ fn paint_text_shadow(
     clip_mask: Option<&tiny_skia::Mask>,
     local_shadow: bool,
 ) {
+    if !scale.is_finite() || scale <= 0.0 {
+        return;
+    }
+    let stroke = shadow.stroke.filter(|stroke| stroke.width > 0.0 && stroke.opacity > 0.0);
+    let silhouette_color = if stroke.is_some() { Color::WHITE } else { shadow.color };
+    let layers = stroke.and_then(|stroke| stroke.layers).map(|layers|
+        layers.iter().map(|layer| super::display_list::GlyphStroke {
+            geometry: layer.geometry.clone(), color: Color::rgba(255, 255, 255, layer.color.a),
+            dash: layer.dash.clone(),
+        }).collect::<Vec<_>>());
+    let silhouette_stroke = stroke.map(|mut stroke| {
+        stroke.color = Color::rgba(255, 255, 255, stroke.color.a);
+        stroke.stroke_first = false;
+        if let Some(layers) = &layers { stroke.layers = Some(layers); }
+        stroke
+    });
     let draw = |pixmap: &mut Pixmap,
-                x: f32,
-                y: f32,
+                surface_origin: (i32, i32),
                 font_system: &mut FontSystem,
                 swash_cache: &mut SwashCache| {
-        draw_text_cmd_with_gradient(
+        draw_text_cmd_on_surface(
             pixmap,
             font_system,
             swash_cache,
@@ -8607,7 +16771,7 @@ fn paint_text_shadow(
             shadow.font_style,
             shadow.font_stretch,
             shadow.line_height,
-            &shadow.color,
+            &silhouette_color,
             &super::display_list::TextDecoration::default(),
             shadow.letter_spacing,
             shadow.word_spacing,
@@ -8616,9 +16780,13 @@ fn paint_text_shadow(
             None,
             None,
             shadow.layout,
+            surface_origin,
+            shadow.font_features,
+            shadow.font_synthesis,
+            silhouette_stroke,
         );
     };
-    if shadow.blur <= 0.0 {
+    if shadow.blur <= 0.0 && stroke.is_none() {
         draw_text_cmd_with_gradient(
             target,
             font_system,
@@ -8642,6 +16810,9 @@ fn paint_text_shadow(
             None,
             None,
             shadow.layout,
+            shadow.font_features,
+            shadow.font_synthesis,
+            None,
         );
         return;
     }
@@ -8652,6 +16823,11 @@ fn paint_text_shadow(
     let (left, top, width, height) = if local_shadow {
         let (text_width, text_height) = if shadow.layout.is_some() {
             let typography = super::display_list::PlaceholderTypography {
+                text_fill_color: None, text_stroke_width: 0.0, text_stroke_color: None,
+                paint_order: Default::default(),
+                glyph_paint: None,
+                font_features: shadow.font_features.map(|features| std::sync::Arc::new(features.clone())),
+                font_synthesis: shadow.font_synthesis,
                 opacity: 1.0,
                 font_size: shadow.font_size,
                 font_weight: shadow.font_weight,
@@ -8664,7 +16840,7 @@ fn paint_text_shadow(
                 word_spacing: shadow.word_spacing,
                 text_transform: crate::types::TextTransform::None,
                 decoration: Default::default(),
-                shadow: None,
+                shadow: std::sync::Arc::from([]),
                 layout: shadow.layout,
             };
             let (width, height) = painted_control_extent(
@@ -8676,7 +16852,7 @@ fn paint_text_shadow(
             );
             (shadow.layout.unwrap().width.max(width), height)
         } else {
-            let text_width = crate::layout::inline_layout::measure_text_width_fs_attrs(
+            let text_width = crate::layout::inline_layout::measure_text_width_fs_attrs_features(
                 font_system,
                 shadow.text,
                 shadow.font_size,
@@ -8689,6 +16865,7 @@ fn paint_text_shadow(
                 scale,
                 shadow.font_family,
                 crate::layout::inline_layout::stretch_from_percent(shadow.font_stretch),
+                shadow.font_features,
             ) + shadow.letter_spacing * shadow.text.chars().count() as f32
                 + shadow.word_spacing
                     * shadow.text.chars().filter(|c| c.is_whitespace()).count() as f32;
@@ -8698,7 +16875,8 @@ fn paint_text_shadow(
                     * shadow.text.split('\n').count() as f32,
             )
         };
-        let pad = (shadow.blur * 4.0 + 4.0).ceil();
+        let stroke_pad = stroke.map_or(0.0, TextStrokePaint::outset);
+        let pad = (shadow.blur * 4.0 + stroke_pad * scale + 4.0).ceil();
         let left = (x * scale - pad).floor().max(0.0) as u32;
         let top = (y * scale - pad).floor().max(0.0) as u32;
         let right = ((x + text_width.max(1.0)) * scale + pad)
@@ -8726,11 +16904,21 @@ fn paint_text_shadow(
     };
     draw(
         &mut layer,
-        x - left as f32 / scale.max(0.001),
-        y - top as f32 / scale.max(0.001),
+        (left as i32, top as i32),
         font_system,
         swash_cache,
     );
+    if stroke.is_some() {
+        // Color the completed silhouette once: overlapping fill and stroke
+        // coverage must not compound a translucent shadow's opacity.
+        for pixel in layer.data_mut().chunks_exact_mut(4) {
+            let alpha = (u16::from(pixel[3]) * u16::from(shadow.color.a) + 127) / 255;
+            pixel[0] = ((u16::from(shadow.color.r) * alpha + 127) / 255) as u8;
+            pixel[1] = ((u16::from(shadow.color.g) * alpha + 127) / 255) as u8;
+            pixel[2] = ((u16::from(shadow.color.b) * alpha + 127) / 255) as u8;
+            pixel[3] = alpha as u8;
+        }
+    }
     crate::canvas::blur_pixmap(&mut layer, shadow.blur);
     target.draw_pixmap(
         left as i32,
@@ -8742,6 +16930,33 @@ fn paint_text_shadow(
     );
 }
 
+#[test]
+fn logical_leading_space_moves_ltr_ink_but_not_rtl_ink() {
+    let mut fonts = FontSystem::new();
+    let mut glyphs = SwashCache::new();
+    for scale in [1.0, 2.0] {
+        for text in ["يحصد أغلب المقاعد", "ABC 2026"] {
+            let mut actual = Pixmap::new((300.0 * scale) as u32, (60.0 * scale) as u32).unwrap();
+            let mut expected = actual.clone();
+            let rtl = crate::layout::text::detect_paragraph_direction(text) == crate::types::Direction::RTL;
+            let advance = crate::layout::inline_layout::measure_text_width_fs_attrs(
+                &mut fonts, " ", 20.0, cosmic_text::Weight::NORMAL, CTextStyle::Normal,
+                scale, "sans-serif", cosmic_text::Stretch::Normal,
+            );
+            for (surface, sample, x) in [
+                (&mut actual, format!(" {text}"), 20.0),
+                (&mut expected, text.to_owned(), 20.0 + if rtl { 0.0 } else { advance }),
+            ] {
+                draw_text_cmd(surface, &mut fonts, &mut glyphs, scale, x, 10.0,
+                    &sample, "sans-serif", 20.0, 400, 0, 100.0, 30.0,
+                    &Color::rgb(0, 0, 0), &Default::default(), 0.0, 0.0, false, None);
+            }
+            assert_eq!(actual.data(), expected.data(), "{text}/{scale}");
+        }
+    }
+}
+
+#[cfg(test)]
 fn draw_text_cmd(
     pixmap: &mut Pixmap,
     font_system: &mut FontSystem,
@@ -8762,7 +16977,102 @@ fn draw_text_cmd(
     word_spacing: f32,
     _small_caps: bool,
     clip_mask: Option<&tiny_skia::Mask>,
-) {
+) -> Option<Rect> {
+    draw_text_cmd_features(
+        pixmap, font_system, swash_cache, scale, x, y, text, font_family,
+        font_size, font_weight, font_style, font_stretch, line_height, color,
+        decoration, _letter_spacing, word_spacing, _small_caps, clip_mask, None,
+        FontSynthesis::default(),
+    )
+}
+
+fn control_text_paint<'a>(
+    typography: Option<&'a super::display_list::PlaceholderTypography>, current: Color, opacity: f32,
+) -> (Color, Option<TextStrokePaint<'a>>) {
+    let mut fill = typography.and_then(|style| style.text_fill_color).unwrap_or(current);
+    let mut stroke = typography.and_then(|style| {
+        let width = style.text_stroke_width;
+        let color = apply_opacity(&style.text_stroke_color.unwrap_or(current), opacity);
+        (width.is_finite() && width > 0.0 && color.a != 0).then_some(
+            TextStrokePaint::compatibility(width, color, style.paint_order.stroke_before_fill()))
+    });
+    let mut fill_opacity = opacity;
+    if let Some(paint) = typography.and_then(|style| style.glyph_paint.as_deref()) {
+        if let Some(color) = paint.fill { fill = color; }
+        fill_opacity *= paint.fill_opacity;
+        let mut used = glyph_stroke_override(stroke, paint);
+        if paint.strokes.is_some() { used.opacity *= opacity; }
+        stroke = Some(used);
+    }
+    (apply_opacity(&fill, fill_opacity), stroke)
+}
+
+#[test]
+fn text_stroke_controls_reuse_shaping_but_repaint_glyphs() {
+    let mut fonts = crate::layout::inline_layout::cache_test_font_system(false);
+    let mut glyphs = SwashCache::new();
+    let base = super::display_list_builder::control_typography(
+        &crate::types::ComputedStyle::default(), 32.0, 32.0);
+    let mut painted = base.clone();
+    painted.text_fill_color = Some(Color::TRANSPARENT);
+    painted.text_stroke_width = 2.0;
+    painted.text_stroke_color = Some(Color::WHITE);
+    for scale in [1.0, 2.0] {
+        assert_eq!(control_text_key(&fonts, "Value", &base, 40.0, scale),
+            control_text_key(&fonts, "Value", &painted, 40.0, scale));
+        let mut render = |typography| {
+            let mut pixels = Pixmap::new((240.0 * scale) as u32, (80.0 * scale) as u32).unwrap();
+            pixels.fill(tiny_skia::Color::BLACK);
+            draw_control_text_features(&mut pixels, &mut fonts, &mut glyphs,
+                scale, 8.25, 10.5, "Value", "sans-serif", 32.0, 400, 0, 100.0,
+                40.0, &Color::BLACK, &Default::default(), 0.0, 0.0, false,
+                None, None, FontSynthesis::default(), Some(typography));
+            pixels
+        };
+        assert!(render(&base).pixels().iter().all(|pixel| pixel.red() == 0));
+        assert!(render(&painted).pixels().iter().any(|pixel| pixel.red() > 128));
+    }
+}
+
+fn draw_control_text_features(
+    pixmap: &mut Pixmap, font_system: &mut FontSystem, swash_cache: &mut SwashCache,
+    scale: f32, x: f32, y: f32, text: &str, font_family: &str, font_size: f32,
+    font_weight: u16, font_style: u8, font_stretch: f32, line_height: f32,
+    color: &Color, decoration: &super::display_list::TextDecoration,
+    letter_spacing: f32, word_spacing: f32, small_caps: bool,
+    clip_mask: Option<&tiny_skia::Mask>, font_features: Option<&cosmic_text::FontFeatures>,
+    synthesis: FontSynthesis, typography: Option<&super::display_list::PlaceholderTypography>,
+) -> Option<Rect> {
+    let (fill, stroke) = control_text_paint(typography, *color, 1.0);
+    draw_text_cmd_with_gradient(pixmap, font_system, swash_cache, scale, x, y,
+        text, font_family, font_size, font_weight, font_style, font_stretch,
+        line_height, &fill, decoration, letter_spacing, word_spacing, small_caps,
+        clip_mask, None, None, None, font_features, synthesis, stroke)
+}
+
+pub(super) fn draw_text_cmd_features(
+    pixmap: &mut Pixmap,
+    font_system: &mut FontSystem,
+    swash_cache: &mut SwashCache,
+    scale: f32,
+    x: f32,
+    y: f32,
+    text: &str,
+    font_family: &str,
+    font_size: f32,
+    font_weight: u16,
+    font_style: u8,
+    font_stretch: f32,
+    line_height: f32,
+    color: &Color,
+    decoration: &super::display_list::TextDecoration,
+    _letter_spacing: f32,
+    word_spacing: f32,
+    _small_caps: bool,
+    clip_mask: Option<&tiny_skia::Mask>,
+    font_features: Option<&cosmic_text::FontFeatures>,
+    synthesis: FontSynthesis,
+) -> Option<Rect> {
     draw_text_cmd_with_gradient(
         pixmap,
         font_system,
@@ -8786,7 +17096,73 @@ fn draw_text_cmd(
         None,
         None,
         None,
-    );
+        font_features,
+        synthesis,
+        None,
+    )
+}
+
+#[test]
+fn resolved_browser_text_synthesis_paints_and_reuses_independent_pixels() {
+    let mut fonts = crate::layout::inline_layout::cache_test_font_system(false);
+    let mut legacy = SwashCache::new();
+    let default = FontSynthesis::default();
+    let disabled = FontSynthesis { weight: false,
+        style: webcanvas::fonts::FontSynthesisStyle::None, ..default };
+    let mut render = |weight, style, policy| {
+        let mut pixels = Pixmap::new(256, 90).unwrap();
+        draw_text_cmd_features(&mut pixels, &mut fonts, &mut legacy, 1.0,
+            12.25, 16.5, "Hello Hgj", "Rune Cache Fixture", 28.0, weight, style,
+            100.0, 36.0, &Color::BLACK, &Default::default(), 0.0, 0.0, false,
+            None, None, policy);
+        assert!(pixels.pixels().iter().any(|pixel| pixel.alpha() != 0));
+        pixels
+    };
+    let plain = render(400, 0, default);
+    let bold = render(700, 0, default);
+    let italic = render(400, 1, default);
+    assert_ne!(bold.data(), plain.data());
+    assert_ne!(italic.data(), plain.data());
+    for _ in 0..3 {
+        assert_eq!(render(700, 0, disabled).data(), plain.data());
+        assert_eq!(render(400, 1, disabled).data(), plain.data());
+        assert_eq!(render(700, 0, default).data(), bold.data());
+        assert_eq!(render(400, 1, default).data(), italic.data());
+    }
+    let oblique_only = FontSynthesis {
+        style: webcanvas::fonts::FontSynthesisStyle::ObliqueOnly, ..default
+    };
+    assert_eq!(render(400, 1, oblique_only).data(), plain.data());
+    assert_eq!(render(400, 2, oblique_only).data(), italic.data());
+}
+
+#[test]
+fn fallback_script_paint_uses_the_css_line_baseline() {
+    for scale in [1.0, 2.0] {
+        let mut fonts = FontSystem::new();
+        let mut cache = SwashCache::new();
+        let text = "မြန်မာဘာသာ";
+        let family = crate::layout::inline_layout::resolve_css_family(&fonts, "sans-serif");
+        let attrs = Attrs::new().family(family.as_family());
+        let buffer = shape_control_text(&mut fonts, text,
+            Metrics::new(16.0 * scale, 26.0 * scale), &attrs, "sans-serif", 0.0, 0.0, scale, None, None, FontSynthesis::default());
+        let (asc, desc, _) = crate::layout::inline_layout::font_metrics(Some(&mut fonts), "sans-serif", 16.0);
+        let baseline = (asc + (26.0 - asc - desc) / 2.0) * scale;
+        let mut expected_top = f32::INFINITY;
+        for run in buffer.layout_runs() {
+            for glyph in run.glyphs {
+                let physical = glyph.physical((0.0, baseline), 1.0);
+                if let Some(image) = webcanvas::fonts::glyph_image(&mut fonts, &mut cache, physical.cache_key) {
+                    expected_top = expected_top.min((physical.y - image.placement.top) as f32);
+                }
+            }
+        }
+        let mut pixels = Pixmap::new((300.0 * scale) as u32, (100.0 * scale) as u32).unwrap();
+        let ink = draw_text_cmd(&mut pixels, &mut fonts, &mut cache, scale,
+            0.0, 20.0, text, "sans-serif", 16.0, 400, 0, 100.0, 26.0,
+            &Color::BLACK, &Default::default(), 0.0, 0.0, false, None).unwrap();
+        assert_eq!(ink.y, 20.0 * scale + expected_top, "scale={scale}");
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -8813,9 +17189,468 @@ fn draw_text_cmd_with_gradient(
     text_gradient: Option<&TextGradientSampler<'_>>,
     text_selection: Option<TextPaintSelection<'_>>,
     control_layout: Option<super::display_list::ControlTextLayout>,
+    font_features: Option<&cosmic_text::FontFeatures>,
+    synthesis: FontSynthesis,
+    stroke: Option<TextStrokePaint>,
+) -> Option<Rect> {
+    draw_text_cmd_on_surface(pixmap, font_system, swash_cache, scale, x, y,
+        text, font_family, font_size, font_weight, font_style, font_stretch,
+        line_height, color, decoration, _letter_spacing, word_spacing, _small_caps,
+        clip_mask, text_gradient, text_selection, control_layout, (0, 0), font_features, synthesis, stroke)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_text_cmd_on_surface(
+    pixmap: &mut Pixmap,
+    font_system: &mut FontSystem,
+    swash_cache: &mut SwashCache,
+    scale: f32,
+    x: f32,
+    y: f32,
+    text: &str,
+    font_family: &str,
+    font_size: f32,
+    font_weight: u16,
+    font_style: u8,
+    font_stretch: f32,
+    line_height: f32,
+    color: &Color,
+    decoration: &super::display_list::TextDecoration,
+    _letter_spacing: f32,
+    word_spacing: f32,
+    _small_caps: bool,
+    clip_mask: Option<&tiny_skia::Mask>,
+    text_gradient: Option<&TextGradientSampler<'_>>,
+    text_selection: Option<TextPaintSelection<'_>>,
+    control_layout: Option<super::display_list::ControlTextLayout>,
+    surface_origin: (i32, i32),
+    font_features: Option<&cosmic_text::FontFeatures>,
+    synthesis: FontSynthesis,
+    stroke: Option<TextStrokePaint>,
+) -> Option<Rect> {
+    text_cmd_ink::<true>(Some(pixmap), font_system, swash_cache, scale, x, y,
+        text, font_family, font_size, font_weight, font_style, font_stretch,
+        line_height, color, decoration, _letter_spacing, word_spacing, _small_caps,
+        clip_mask, text_gradient, text_selection, control_layout, surface_origin, font_features, synthesis, stroke)
+}
+
+// Use the same shaping, baseline and physical glyph placement as replay, but
+// stop before pixel writes. The origin must match the eventual raster phase.
+#[allow(clippy::too_many_arguments)]
+fn list_marker_text_x(
+    fonts: &mut FontSystem, x: f32, align: crate::types::TextAlign, text: &str,
+    family: &str, size: f32, weight: u16, style: u8,
+    features: Option<&cosmic_text::FontFeatures>,
+) -> f32 {
+    if align != crate::types::TextAlign::Right { return x; }
+    x - crate::layout::inline_layout::measure_text_width_fs_attrs_features(
+        fonts, text, size, cosmic_text::Weight(weight), match style {
+            1 => CTextStyle::Italic, 2 => CTextStyle::Oblique, _ => CTextStyle::Normal,
+        }, 1.0, family, crate::layout::inline_layout::stretch_from_percent(100.0), features)
+}
+
+fn list_marker_ink_bounds(
+    command: &PaintCmd, fonts: &mut FontSystem, glyphs: &mut SwashCache,
+    scale: f32, origin: (f32, f32),
+) -> Option<Rect> {
+    let PaintCmd::ListMarker { marker_type, text_align, x, y, size, color, text,
+        image, font_family, font_size, font_weight, font_style, line_height,
+        font_features, font_synthesis } = command else { return None; };
+    if ![scale, origin.0, origin.1, *x, *y, *size, *font_size, *line_height,
+        (*x - origin.0) * scale, (*y - origin.1) * scale]
+        .iter().all(|v| v.is_finite()) || scale <= 0.0 || *size < 0.0
+    { return None; }
+    let bounds = match marker_type {
+        0 | 1 => {
+            let radius = *size + if *marker_type == 1 { 0.5 } else { 0.0 };
+            Rect::new(x - radius, y - radius, radius * 2.0, radius * 2.0)
+        }
+        2 => Rect::new(x - size / 2.0, y - size / 2.0, *size, *size),
+        3 => {
+            if *font_size <= 0.0 || *line_height <= 0.0 { return None; }
+            let marker_x = list_marker_text_x(fonts, *x, *text_align, text,
+                font_family, *font_size, *font_weight, *font_style, font_features.as_deref());
+            if !marker_x.is_finite() || !((marker_x - origin.0) * scale).is_finite() {
+                return None;
+            }
+            let ink = text_cmd_ink::<false>(None, fonts, glyphs, scale,
+                marker_x - origin.0, *y - origin.1, text, font_family, *font_size,
+                *font_weight, *font_style, 100.0, *line_height, color,
+                &super::display_list::TextDecoration::default(), 0.0, 0.0, false,
+                None, None, None, None, (0, 0), font_features.as_deref(), *font_synthesis, None);
+            return Some(ink.map_or_else(Rect::default, |ink| Rect::new(
+                (ink.x - 2.0) / scale + origin.0, (ink.y - 2.0) / scale + origin.1,
+                (ink.w + 4.0) / scale, (ink.h + 4.0) / scale)));
+        }
+        4 => {
+            let (w, h) = if let Some(image) = image {
+                let (_, w, h) = image.parts(); (w as f32, h as f32)
+            } else {
+                let side = size.max(*font_size * 0.75); (side, side)
+            };
+            Rect::new(*x, *y, w, h)
+        }
+        _ => return None,
+    };
+    // Shape AA and image filtering are bounded in the original raster phase.
+    let pad = 2.0 / scale;
+    let bounds = Rect::new(bounds.x - pad, bounds.y - pad,
+        bounds.w + 2.0 * pad, bounds.h + 2.0 * pad);
+    [bounds.x, bounds.y, bounds.w, bounds.h, bounds.right(), bounds.bottom()]
+        .iter().all(|v| v.is_finite()).then_some(bounds)
+}
+
+pub(super) fn text_command_ink_bounds(
+    command: &PaintCmd,
+    font_system: &mut FontSystem,
+    swash_cache: &mut SwashCache,
+    scale: f32,
+    origin: (f32, f32),
+) -> Option<Rect> {
+    if matches!(command, PaintCmd::ListMarker { .. }) {
+        return list_marker_ink_bounds(command, font_system, swash_cache, scale, origin);
+    }
+    let PaintCmd::Text {
+        font_features, font_synthesis, selection: None, x, y, text, font_family, font_size,
+        font_weight, font_style, font_stretch, line_height, color, decoration,
+        letter_spacing, word_spacing, small_caps } = command else { return None; };
+    if decoration.underline || decoration.overline || decoration.strikethrough
+        || ![scale, origin.0, origin.1, *x, *y, *font_size, *font_stretch,
+            *line_height, *letter_spacing, *word_spacing, (*x - origin.0) * scale,
+            (*y - origin.1) * scale].iter().all(|v| v.is_finite())
+        || scale <= 0.0 || *font_size <= 0.0 || *line_height <= 0.0
+        || *font_stretch <= 0.0
+    { return None; }
+    let ink = text_cmd_ink::<false>(None, font_system, swash_cache, scale,
+        *x - origin.0, *y - origin.1, text, font_family, *font_size,
+        *font_weight, *font_style, *font_stretch, *line_height, color, decoration,
+        *letter_spacing, *word_spacing, *small_caps, None, None, None, None,
+        (0, 0), font_features.as_deref(), *font_synthesis, None);
+    Some(ink.map_or_else(Rect::default, |ink| Rect::new(
+        (ink.x - 2.0) / scale + origin.0, (ink.y - 2.0) / scale + origin.1,
+        (ink.w + 4.0) / scale, (ink.h + 4.0) / scale)))
+}
+
+#[cfg(test)]
+pub(super) fn list_marker_ink_test_command(kind: u8) -> PaintCmd {
+    PaintCmd::ListMarker {
+        font_features: None, font_synthesis: FontSynthesis::default(), marker_type: kind,
+        text_align: crate::types::TextAlign::Right,
+        x: 61.375, y: 25.625, size: 4.25, color: Color::rgb(140, 30, 80),
+        text: "123. fÁgj العربية".into(), image: None,
+        font_family: "UnavailableMarkerFamily, sans-serif".into(),
+        font_size: 20.0, font_weight: 400, font_style: 1, line_height: 25.5,
+    }
+}
+
+#[test]
+fn list_marker_ink_bounds_cover_canonical_shapes_glyphs_and_images_dpr_1_2() {
+    for scale in [1.0, 2.0] {
+        for origin in [(0.0, 0.0), (-3.125, -2.75), (12.375, 8.625), (-512.0, -512.0)] {
+            for kind in 0..6 {
+                for align in [crate::types::TextAlign::Left, crate::types::TextAlign::Right] {
+                    let mut command = list_marker_ink_test_command(kind.min(4));
+                    if let PaintCmd::ListMarker { text_align, x, y, image, .. } = &mut command {
+                        *text_align = align;
+                        *x += origin.0; *y += origin.1;
+                        if kind == 5 {
+                            // Larger than size/font: replay uses actual image dimensions.
+                            *image = Some(ImageRef::Owned([64, 16, 0, 128].repeat(47 * 9), 47, 9));
+                        }
+                    }
+                    let mut fonts = crate::layout::inline_layout::cache_test_font_system(false);
+                    let mut glyphs = SwashCache::new();
+                    let bounds = text_command_ink_bounds(&command, &mut fonts, &mut glyphs,
+                        scale, origin).expect("supported marker");
+                    let mut list = super::display_list::DisplayList::new();
+                    list.commands.push(command);
+                    let mut pixels = Pixmap::new((160.0 * scale) as u32, (100.0 * scale) as u32).unwrap();
+                    replay_with_scroll(&list, &mut pixels, scale, &mut fonts, &mut glyphs, origin.0, origin.1);
+                    let mut painted = 0;
+                    for (index, pixel) in pixels.data().chunks_exact(4).enumerate() {
+                        if pixel[3] == 0 { continue; }
+                        painted += 1;
+                        let x = (index % pixels.width() as usize) as f32 + 0.5;
+                        let y = (index / pixels.width() as usize) as f32 + 0.5;
+                        assert!(bounds.contains(x / scale + origin.0, y / scale + origin.1),
+                            "kind={kind} align={align:?} DPR={scale} origin={origin:?} pixel={x},{y} bounds={bounds:?}");
+                    }
+                    assert!(painted > 0, "marker fixture must paint kind={kind}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn list_marker_ink_bounds_reject_unknown_and_invalid_inputs() {
+    let mut fonts = crate::layout::inline_layout::cache_test_font_system(false);
+    let mut glyphs = SwashCache::new();
+    for case in 0..7 {
+        let mut command = list_marker_ink_test_command(3);
+        let mut scale = 1.0;
+        let mut origin = (0.0, 0.0);
+        if let PaintCmd::ListMarker { marker_type, x, size, font_size, line_height, .. } = &mut command {
+            match case {
+                0 => *marker_type = 255, 1 => *x = f32::NAN, 2 => *size = -1.0,
+                3 => *font_size = 0.0, 4 => *line_height = f32::INFINITY,
+                5 => scale = 0.0, _ => origin.0 = f32::NAN,
+            }
+        }
+        assert!(text_command_ink_bounds(&command, &mut fonts, &mut glyphs, scale, origin).is_none(), "case={case}");
+    }
+}
+
+#[test]
+fn text_command_ink_bounds_cover_canonical_fractional_scroll_rtl_and_fallback() {
+    for scale in [1.0, 1.25, 2.0] {
+        for origin in [(0.0, 0.0), (12.375, 8.625), (-3.125, -2.75), (-512.0, -512.0)] {
+            for (text, spacing) in [("  fÁgj", 0.0), ("שלום العربية", 0.0),
+                ("fÁgj 日本語\nfallback", 1.25)] {
+                let tile = origin.0 == -512.0;
+                let command = PaintCmd::Text {
+                    font_features: None,
+                    font_synthesis: FontSynthesis::default(),
+                    selection: None, x: -3.25 + if tile { origin.0 } else { 0.0 },
+                    y: 14.625 + if tile { origin.1 } else { 0.0 }, text: text.into(),
+                    font_family: "UnavailableInkTestFamily, sans-serif".into(),
+                    font_size: 22.0, font_weight: 400, font_style: 1,
+                    font_stretch: 100.0, line_height: 27.5, color: Color::BLACK,
+                    decoration: Default::default(), letter_spacing: 0.375,
+                    word_spacing: spacing, small_caps: false,
+                };
+                let mut fonts = crate::layout::inline_layout::cache_test_font_system(false);
+                let mut cache = SwashCache::new();
+                let bounds = text_command_ink_bounds(&command, &mut fonts, &mut cache,
+                    scale, origin).expect("plain text has canonical support");
+                let mut list = super::display_list::DisplayList::new();
+                list.commands.push(command);
+                let mut pixels = Pixmap::new((256.0 * scale) as u32, (128.0 * scale) as u32).unwrap();
+                if tile {
+                    replay_tile_with_scroll_and_transform_overrides(&list, &mut pixels,
+                        scale, &mut fonts, &mut cache, origin.0, origin.1, 0.0, 0.0, None);
+                } else {
+                    replay_with_scroll(&list, &mut pixels, scale, &mut fonts, &mut cache, origin.0, origin.1);
+                }
+                let mut painted = 0;
+                for (index, pixel) in pixels.data().chunks_exact(4).enumerate() {
+                    if pixel[3] == 0 { continue; }
+                    painted += 1;
+                    let x = (index % pixels.width() as usize) as f32 + 0.5;
+                    let y = (index / pixels.width() as usize) as f32 + 0.5;
+                    assert!(bounds.contains(x / scale + origin.0, y / scale + origin.1),
+                        "scale={scale} origin={origin:?} text={text:?} pixel=({x},{y}) bounds={bounds:?}");
+                }
+                assert!(painted > 0, "fixture must paint actual glyphs");
+            }
+        }
+    }
+}
+
+#[test]
+fn text_command_ink_bounds_reject_decorations_and_preserve_empty_support() {
+    let mut fonts = crate::layout::inline_layout::cache_test_font_system(false);
+    let mut cache = SwashCache::new();
+    let mut command = PaintCmd::Text {
+        font_features: None,
+        font_synthesis: FontSynthesis::default(),
+        selection: None, x: 1.25, y: -0.375, text: "   ".into(),
+        font_family: "sans-serif".into(), font_size: 20.0, font_weight: 400,
+        font_style: 0, font_stretch: 100.0, line_height: 24.0, color: Color::BLACK,
+        decoration: Default::default(), letter_spacing: 0.0, word_spacing: 0.0,
+        small_caps: false,
+    };
+    assert_eq!(text_command_ink_bounds(&command, &mut fonts, &mut cache, 1.0,
+        (0.0, 0.0)), Some(Rect::default()));
+    for kind in 0..3 {
+        if let PaintCmd::Text { decoration, .. } = &mut command {
+            *decoration = Default::default();
+            decoration.underline = kind == 0;
+            decoration.overline = kind == 1;
+            decoration.strikethrough = kind == 2;
+        }
+        assert!(text_command_ink_bounds(&command, &mut fonts, &mut cache, 1.0,
+            (0.0, 0.0)).is_none());
+    }
+}
+
+fn stroke_shaped_buffer<const DRAW_PIXELS: bool>(
+    pixmap: Option<&mut Pixmap>, fonts: &mut FontSystem, cache: &mut GlyphRasterCache,
+    buffer: &Buffer, options: &HashMap<fontdb::ID, GlyphRasterOptions>,
+    x: f32, y: f32, origin: (i32, i32), paint: TextStrokePaint<'_>, raster_scale: f32,
+    clip: Option<&tiny_skia::Mask>,
+    selection: Option<TextPaintSelection<'_>>,
+) -> Option<Rect> {
+    use swash::zeno::Command;
+    let width = paint.width * raster_scale;
+    let color = paint.color;
+    if !width.is_finite() || width <= 0.0 { return None; }
+    let mut path = tiny_skia::PathBuilder::new();
+    for run in buffer.layout_runs() {
+        for glyph in run.glyphs {
+            let physical = glyph.physical((x, y + run.line_y), 1.0);
+            let key = physical.cache_key;
+            let Some(commands) = cache.outline(fonts, key,
+                options.get(&key.font_id).copied().unwrap_or_default()) else { continue; };
+            let ox = physical.x as f32 + key.x_bin.as_float();
+            let oy = physical.y as f32 + key.y_bin.as_float();
+            for command in commands {
+                match *command {
+                    Command::MoveTo(p) => path.move_to(ox + p.x, oy - p.y),
+                    Command::LineTo(p) => path.line_to(ox + p.x, oy - p.y),
+                    Command::QuadTo(c, p) => path.quad_to(ox + c.x, oy - c.y, ox + p.x, oy - p.y),
+                    Command::CurveTo(a, b, p) => path.cubic_to(ox + a.x, oy - a.y,
+                        ox + b.x, oy - b.y, ox + p.x, oy - p.y),
+                    Command::Close => path.close(),
+                }
+            }
+        }
+    }
+    let path = path.finish()?;
+    let bounds = path.bounds();
+    // Miter joins can extend to the stroke's miter limit; damage must include
+    // that support, not only the fill's glyph bitmap rectangle.
+    let stroke = tiny_skia::Stroke { width, ..Default::default() };
+    let pad = paint.outset() * raster_scale + 1.0;
+    let ink = Rect::new(bounds.x() - origin.0 as f32 - pad, bounds.y() - origin.1 as f32 - pad,
+        bounds.width() + pad * 2.0, bounds.height() + pad * 2.0);
+    if DRAW_PIXELS {
+        let target = pixmap.expect("drawing requires pixels");
+        if let Some(layers) = paint.layers {
+            let source = path.transform(Transform::from_scale(1.0 / raster_scale, 1.0 / raster_scale))?;
+            let mut outlines = Vec::with_capacity(layers.len());
+            // The first specified layer is topmost; channel opacity is applied
+            // once after these layers have been composited together.
+            for layer in layers.iter().rev() {
+                if layer.color.a == 0 || layer.geometry.width <= 0.0 { continue; }
+                let dashed;
+                let path = if let Some(dash) = layer.dash.as_ref().map(|dash| &dash.pattern)
+                    .or(layer.geometry.dash.as_ref()) {
+                    let Some(path) = source.dash(dash, raster_scale) else { continue; };
+                    dashed = path;
+                    &dashed
+                } else { &source };
+                let Some(outline) = path.stroke(&layer.geometry, raster_scale)
+                    .and_then(|path| path.transform(Transform::from_scale(raster_scale, raster_scale)))
+                    else { continue; };
+                outlines.push((outline, layer.color));
+            }
+            paint_glyph_stroke_chunks(target, &outlines, paint.opacity, origin, clip, selection);
+        } else {
+            let outline = (path.stroke(&stroke, 1.0)?, color);
+            paint_glyph_stroke_chunks(target, std::slice::from_ref(&outline),
+                paint.opacity, origin, clip, selection);
+        }
+    }
+    Some(ink)
+}
+
+fn paint_glyph_stroke_chunks(
+    target: &mut Pixmap, outlines: &[(tiny_skia::Path, Color)], opacity: f32,
+    origin: (i32, i32), clip: Option<&tiny_skia::Mask>,
+    selection: Option<TextPaintSelection<'_>>,
 ) {
-    if text.is_empty() {
-        return;
+    // Keep scan conversion independent of the viewport, local layer and damage
+    // clip. Each chunk has a stable canonical extent and bounded allocation.
+    const MAX_STROKE_CHUNK_SIDE: i64 = 512;
+    const ANTIALIAS_SUPPORT: u32 = 1;
+    let coordinate = |value: f32| value.clamp(i32::MIN as f32, i32::MAX as f32) as i64;
+    let mut bounds = None;
+    for (outline, _) in outlines {
+        let rect = outline.bounds();
+        include_paint_bounds(&mut bounds, Rect::new(rect.x(), rect.y(), rect.width(), rect.height()));
+    }
+    let Some(bounds) = bounds else { return; };
+    let left = coordinate((bounds.x - ANTIALIAS_SUPPORT as f32).floor());
+    let top = coordinate((bounds.y - ANTIALIAS_SUPPORT as f32).floor());
+    let right = coordinate((bounds.right() + ANTIALIAS_SUPPORT as f32).ceil());
+    let bottom = coordinate((bounds.bottom() + ANTIALIAS_SUPPORT as f32).ceil());
+    let visible_left = left.max(origin.0 as i64);
+    let visible_top = top.max(origin.1 as i64);
+    let visible_right = right.min(origin.0 as i64 + target.width() as i64);
+    let visible_bottom = bottom.min(origin.1 as i64 + target.height() as i64);
+    if visible_right <= visible_left || visible_bottom <= visible_top { return; }
+    let first_x = (visible_left - left) / MAX_STROKE_CHUNK_SIDE;
+    let last_x = (visible_right - 1 - left) / MAX_STROKE_CHUNK_SIDE;
+    let first_y = (visible_top - top) / MAX_STROKE_CHUNK_SIDE;
+    let last_y = (visible_bottom - 1 - top) / MAX_STROKE_CHUNK_SIDE;
+    let mut paint = Paint::default();
+    for row in first_y..=last_y {
+        for column in first_x..=last_x {
+            let chunk_x = left + column * MAX_STROKE_CHUNK_SIDE;
+            let chunk_y = top + row * MAX_STROKE_CHUNK_SIDE;
+            let width = (right - chunk_x).min(MAX_STROKE_CHUNK_SIDE) as u32;
+            let height = (bottom - chunk_y).min(MAX_STROKE_CHUNK_SIDE) as u32;
+            let Some(mut pixels) = Pixmap::new(width + ANTIALIAS_SUPPORT * 2,
+                height + ANTIALIAS_SUPPORT * 2) else { return; };
+            for (outline, color) in outlines {
+                paint.set_color(color.to_tiny_skia());
+                pixels.fill_path(outline, &paint, tiny_skia::FillRule::Winding,
+                    Transform::from_translate(ANTIALIAS_SUPPORT as f32 - chunk_x as f32,
+                        ANTIALIAS_SUPPORT as f32 - chunk_y as f32), None);
+            }
+            // Keep raster clipping outside the chunk's owned pixels, then pack
+            // that interior in place without allocating a second bitmap.
+            let raster_stride = pixels.width() as usize * 4;
+            let stride = width as usize * 4;
+            for row in 0..height as usize {
+                let source = (row + ANTIALIAS_SUPPORT as usize) * raster_stride
+                    + ANTIALIAS_SUPPORT as usize * 4;
+                pixels.data_mut().copy_within(source..source + stride, row * stride);
+            }
+            let local_x = chunk_x - origin.0 as i64;
+            let local_y = chunk_y - origin.1 as i64;
+            if let Some(selection) = selection {
+                for rect in selection.rects {
+                    // The same physical pixel-center partition as glyph fill.
+                    let x0 = (rect.x - local_x as f32 - 0.5).ceil().clamp(0.0, width as f32) as usize;
+                    let x1 = (rect.right() - local_x as f32 - 0.5).ceil().clamp(x0 as f32, width as f32) as usize;
+                    let y0 = (rect.y - local_y as f32 - 0.5).ceil().clamp(0.0, height as f32) as usize;
+                    let y1 = (rect.bottom() - local_y as f32 - 0.5).ceil().clamp(y0 as f32, height as f32) as usize;
+                    for y in y0..y1 {
+                        pixels.data_mut()[y * stride + x0 * 4..y * stride + x1 * 4].fill(0);
+                    }
+                }
+            }
+            let packed = tiny_skia::PixmapRef::from_bytes(
+                &pixels.data()[..stride * height as usize], width, height).expect("packed RGBA chunk");
+            target.draw_pixmap(local_x as i32, local_y as i32, packed,
+                &tiny_skia::PixmapPaint { opacity, ..Default::default() }, Transform::identity(), clip);
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn text_cmd_ink<const DRAW_PIXELS: bool>(
+    mut pixmap: Option<&mut Pixmap>,
+    font_system: &mut FontSystem,
+    swash_cache: &mut SwashCache,
+    scale: f32,
+    x: f32,
+    y: f32,
+    text: &str,
+    font_family: &str,
+    font_size: f32,
+    font_weight: u16,
+    font_style: u8,
+    font_stretch: f32,
+    line_height: f32,
+    color: &Color,
+    decoration: &super::display_list::TextDecoration,
+    _letter_spacing: f32,
+    word_spacing: f32,
+    _small_caps: bool,
+    clip_mask: Option<&tiny_skia::Mask>,
+    text_gradient: Option<&TextGradientSampler<'_>>,
+    text_selection: Option<TextPaintSelection<'_>>,
+    control_layout: Option<super::display_list::ControlTextLayout>,
+    surface_origin: (i32, i32),
+    font_features: Option<&cosmic_text::FontFeatures>,
+    synthesis: FontSynthesis,
+    stroke: Option<TextStrokePaint>,
+) -> Option<Rect> {
+    if text.is_empty() || font_size <= 0.0 || scale <= 0.0 {
+        return None;
     }
     if control_layout.is_none()
         && word_spacing == 0.0
@@ -8826,11 +17661,12 @@ fn draw_text_cmd_with_gradient(
             .char_indices()
             .find_map(|(idx, ch)| (!ch.is_whitespace()).then_some(idx));
         let Some(visible_start) = visible_start else {
-            return;
+            return None;
         };
         let leading = &text[..visible_start];
         let visible = &text[visible_start..];
-        let leading_advance = crate::layout::inline_layout::measure_text_width_fs_attrs(
+        let rtl = crate::layout::text::detect_paragraph_direction(visible) == crate::types::Direction::RTL;
+        let leading_advance = crate::layout::inline_layout::measure_text_width_fs_attrs_features(
             font_system,
             leading,
             font_size,
@@ -8843,13 +17679,14 @@ fn draw_text_cmd_with_gradient(
             scale,
             font_family,
             crate::layout::inline_layout::stretch_from_percent(font_stretch),
+            font_features,
         ) + _letter_spacing * leading.chars().count() as f32;
-        draw_text_cmd_with_gradient(
+        return text_cmd_ink::<DRAW_PIXELS>(
             pixmap,
             font_system,
             swash_cache,
             scale,
-            x + leading_advance,
+            x + if rtl { 0.0 } else { leading_advance },
             y,
             visible,
             font_family,
@@ -8867,13 +17704,19 @@ fn draw_text_cmd_with_gradient(
             text_gradient,
             text_selection,
             control_layout,
+            surface_origin,
+            font_features,
+            synthesis,
+            stroke,
         );
-        return;
     }
     let sc = scale;
     let size_adjust =
         crate::layout::inline_layout::font_size_adjust_scale(font_system, font_family);
-    let phys_px = (font_size * size_adjust * sc).max(1.0);
+    let phys_px = font_size * size_adjust * sc;
+    if phys_px <= 0.0 {
+        return None;
+    }
     let phys_lh = (line_height * sc).max(1.0); // cosmic-text panics on 0
     let metrics = Metrics::new(phys_px, phys_lh);
 
@@ -8888,6 +17731,14 @@ fn draw_text_cmd_with_gradient(
         _ => CTextStyle::Normal,
     };
     let ct_stretch = crate::layout::inline_layout::stretch_from_percent(font_stretch);
+    let css_baseline = if control_layout.is_none() {
+        let (asc, desc, _) = crate::layout::inline_layout::font_metrics_for_attrs(
+            Some(font_system), font_family, font_size * size_adjust, ct_w, ct_s, ct_stretch,
+        );
+        Some(crate::layout::inline_layout::half_leading(asc, desc, line_height).0 * sc)
+    } else {
+        None
+    };
     let mut attrs = Attrs::new()
         .weight(ct_w)
         .style(ct_s)
@@ -8904,9 +17755,8 @@ fn draw_text_cmd_with_gradient(
     // Private-use code points have no portable meaning outside their icon font.
     // If that named face failed to load, a generic fallback may map the same
     // code point to an unrelated icon; show a missing-glyph square instead.
-    let missing_icon_font = matches!(
-        crate::layout::inline_layout::css_family_to_cosmic(font_family),
-        cosmic_text::Family::Name(_)
+    let missing_icon_font = crate::layout::inline_layout::with_first_css_family(
+        font_family, |family| matches!(family, cosmic_text::Family::Name(_)),
     ) && matches!(
         resolved,
         crate::layout::inline_layout::ResolvedFamily::Generic(_)
@@ -8927,13 +17777,9 @@ fn draw_text_cmd_with_gradient(
         None
     };
     let text_for_shape = fallback_text.as_deref().unwrap_or(text);
-    let phys_x = x * sc;
-    let phys_y = y * sc;
-    let ct_color = if text_gradient.is_some() {
-        CTextColor::rgba(255, 255, 255, 255)
-    } else {
-        CTextColor::rgba(color.r, color.g, color.b, color.a)
-    };
+    let phys_x = x * sc - surface_origin.0 as f32;
+    let phys_y = y * sc - surface_origin.1 as f32;
+    let ct_color = CTextColor::rgba(color.r, color.g, color.b, color.a);
 
     // ⛔ SHAPE ONCE, BLIT MANY. This built a `Buffer` and ran a full
     // cosmic-text shaping pass for EVERY text run on EVERY frame — so a page
@@ -8955,19 +17801,21 @@ fn draw_text_cmd_with_gradient(
             _letter_spacing,
             word_spacing,
             _small_caps,
+            font_features,
+            synthesis,
         ),
         control_layout,
         scale,
     );
 
+    let mut ink_bounds = None;
     let decoration_lines = SHAPED.with(|cell| {
         let mut map = cell.borrow_mut();
-        // A font load changes what any string shapes to, so the whole cache
-        // goes when the face count moves.
-        let faces = font_system.db().len();
-        if map.0 != faces {
+        // Equal-sized databases can select different glyphs and advances.
+        let scope = crate::layout::inline_layout::font_cache_scope(font_system);
+        if map.0 != Some(scope) {
             map.1.clear();
-            map.0 = faces;
+            map.0 = Some(scope);
         }
         // Bounded: a long session on many pages should not grow for ever.
         if map.1.len() > 8192 {
@@ -8985,25 +17833,63 @@ fn draw_text_cmd_with_gradient(
                 word_spacing,
                 sc,
                 control_layout,
+                font_features,
+                synthesis,
             );
             map.1.insert(key, buf);
         }
-        let buf = map.1.get_mut(&key).expect("just inserted");
-        blit_shaped_buffer_with_gradient(
-            pixmap,
+        let cached = map.1.get_mut(&key).expect("just inserted");
+        let buf = &mut cached.buffer;
+        // Fallback scripts must share the CSS baseline, not restart the line
+        // at the shaper's independently centered fallback-font baseline.
+        let baseline_shift = css_baseline.and_then(|baseline| {
+            buf.layout_runs().next().map(|run| baseline - run.line_y)
+        }).unwrap_or(0.0);
+        ink_bounds = RESOLVED_GLYPHS.with(|cell| {
+            const MAX_RESOLVED_GLYPH_BYTES: usize = 32 * 1024 * 1024;
+            let mut cache = cell.borrow_mut();
+            let scope = crate::layout::inline_layout::font_paint_cache_scope(font_system);
+            if cache.0 != Some(scope) || cache.1.allocated_bytes() > MAX_RESOLVED_GLYPH_BYTES {
+                cache.1.clear();
+                cache.0 = Some(scope);
+            }
+            trace_text_glyphs(font_system, &mut cache.1, buf, text_for_shape,
+                font_family, key, &cached.raster_options);
+            let stroke = stroke.filter(|stroke| stroke.width > 0.0
+                && stroke.width.is_finite() && stroke.color.a != 0 && stroke.opacity > 0.0);
+            let mut stroke_bounds = None;
+            if let Some(stroke) = stroke.filter(|stroke| stroke.stroke_first) {
+                stroke_bounds = stroke_shaped_buffer::<DRAW_PIXELS>(
+                    pixmap.as_deref_mut(), font_system, &mut cache.1, buf,
+                    &cached.raster_options, x * sc, y * sc + baseline_shift,
+                    surface_origin, stroke, sc, clip_mask, text_selection);
+            }
+            let mut bounds = shaped_buffer_ink::<DRAW_PIXELS>(
+            pixmap.as_deref_mut(),
             font_system,
             swash_cache,
             buf,
             text_for_shape,
-            phys_x,
-            phys_y,
+            x * sc,
+            y * sc + baseline_shift,
+            surface_origin,
             _letter_spacing * sc,
             word_spacing * sc,
             ct_color,
             clip_mask,
             text_gradient,
             text_selection,
-        );
+            Some((&mut cache.1, &cached.raster_options)),
+            );
+            if let Some(stroke) = stroke.filter(|stroke| !stroke.stroke_first) {
+                stroke_bounds = stroke_shaped_buffer::<DRAW_PIXELS>(
+                    pixmap.as_deref_mut(), font_system, &mut cache.1, buf,
+                    &cached.raster_options, x * sc, y * sc + baseline_shift,
+                    surface_origin, stroke, sc, clip_mask, text_selection);
+            }
+            if let Some(rect) = stroke_bounds { include_paint_bounds(&mut bounds, rect); }
+            bounds
+        });
         if !decoration.underline && !decoration.overline && !decoration.strikethrough {
             return Vec::new();
         }
@@ -9033,7 +17919,7 @@ fn draw_text_cmd_with_gradient(
                 };
                 (
                     run.line_w,
-                    run.line_y,
+                    run.line_y + baseline_shift,
                     if left.is_finite() { left } else { 0.0 },
                     source,
                 )
@@ -9041,8 +17927,43 @@ fn draw_text_cmd_with_gradient(
             .collect::<Vec<_>>()
     });
 
+    if !DRAW_PIXELS || decoration_lines.is_empty() {
+        return ink_bounds;
+    }
+    let pixmap = pixmap.expect("drawing requires pixels");
+    let from_font = matches!(
+        decoration.underline_position,
+        crate::types::TextUnderlinePosition::FromFont
+            | crate::types::TextUnderlinePosition::FromFontLeft
+            | crate::types::TextUnderlinePosition::FromFontRight
+    );
+    // Use the resolved first available family and cached variation-aware metrics.
+    // OpenType `post` offsets are y-up coordinates of the underline's top edge.
+    let font_underline_offset = if decoration.underline && from_font {
+        font_system.db().query(&cosmic_text::fontdb::Query {
+            families: &[attrs.family], weight: attrs.weight,
+            stretch: attrs.stretch, style: attrs.style,
+        })
+            .and_then(|id| font_system.get_font(id, attrs.weight))
+            .and_then(|font| {
+                let metrics = font.metrics();
+                let underline = metrics.underline?;
+                (metrics.units_per_em != 0 && underline.offset.is_finite())
+                    .then(|| -underline.offset * phys_px / f32::from(metrics.units_per_em))
+            })
+    } else {
+        None
+    };
+
     // Draw text decorations (underline, overline, strikethrough)
-    let thickness = (decoration.thickness * sc).max(1.0);
+    use super::display_list::DecorationThicknessSource;
+    let font_thickness = (decoration.thickness_source == DecorationThicknessSource::FirstAvailableFont).then(||
+        crate::layout::inline_layout::font_underline_thickness_ratio(font_system, font_family,
+            attrs.weight, attrs.style, attrs.stretch)).flatten();
+    let thickness = font_thickness.map(|ratio| ratio * phys_px).unwrap_or(decoration.thickness * sc);
+    let thickness = if font_thickness.is_some() || decoration.thickness_source == DecorationThicknessSource::OwnerFont {
+        thickness.round().max(1.0)
+    } else { thickness.max(1.0) };
     let mut paint = Paint::default();
     paint.set_color(to_sk_color(&Color::rgba(
         decoration.color.r,
@@ -9132,18 +18053,18 @@ fn draw_text_cmd_with_gradient(
             // Position underline below the baseline by default. `under` is lower,
             // on the under side of the em box, matching the authored intent for
             // scripts where baseline underlines cut through glyphs.
-            let offset = if decoration.underline_offset > 0.0 {
-                decoration.underline_offset * sc
-            } else {
-                thickness * 1.5
-            };
+            let offset = decoration.underline_offset
+                .map_or_else(|| if font_underline_offset.is_some() { 0.0 } else { thickness * 1.5 },
+                    |value| value * sc);
             let uy = if matches!(
                 decoration.underline_position,
                 crate::types::TextUnderlinePosition::Under
+                    | crate::types::TextUnderlinePosition::UnderLeft
+                    | crate::types::TextUnderlinePosition::UnderRight
             ) {
                 baseline_y + phys_px * 0.18 + offset
             } else {
-                baseline_y + offset
+                baseline_y + font_underline_offset.unwrap_or(0.0) + offset
             };
             if decoration.skip_ink {
                 for (start, width) in underline_skip_ink_segments(&line_text, line_x, line_w) {
@@ -9162,6 +18083,7 @@ fn draw_text_cmd_with_gradient(
             draw_deco_line(pixmap, line_x, line_w, sy, decoration.style);
         }
     }
+    ink_bounds
 }
 
 fn is_private_use_character(ch: char) -> bool {
@@ -9169,6 +18091,64 @@ fn is_private_use_character(ch: char) -> bool {
 }
 
 #[allow(clippy::too_many_arguments)]
+#[test]
+fn transformed_text_background_keeps_sampling_origin_and_transparent_foreground() {
+    let mut fonts = crate::layout::inline_layout::cache_test_font_system(false);
+    let mut glyphs = SwashCache::new();
+    let background = PaintCmd::PushTextGradient { space: crate::renderer::display_list::BackgroundPaintSpace::Scroll,
+        rect: Rect::new(16.0, 18.0, 140.0, 40.0),
+        clip: Rect::new(16.0, 18.0, 140.0, 40.0),
+        background_color: Color::rgb(0, 0, 255),
+        gradient_type: 0,
+        angle: 90.0,
+        direction: GradientDirection::Angle(90.0),
+        radial_center_x: 0.0, radial_center_y: 0.0,
+        radial_radius_x: 0.0, radial_radius_y: 0.0,
+        stops: Vec::new(),
+    };
+    for scale in [1.0, 2.0] {
+        for transform in [
+            Transform::from_scale(scale, scale).pre_translate(11.0, 13.0),
+            Transform::from_scale(scale, scale).pre_translate(34.0, 12.0).pre_rotate(13.0),
+            Transform::from_scale(scale, scale).pre_translate(12.0, 14.0).pre_scale(1.3, 0.8),
+        ] {
+            let mut draw = |color: Color, background: Option<&PaintCmd>| {
+                let mut pixels = Pixmap::new((300.0 * scale) as u32, (160.0 * scale) as u32).unwrap();
+                draw_transformed_text_cmd(&mut pixels, &mut fonts, &mut glyphs, scale,
+                    transform, 16.0, 18.0, "Layered", "Rune Cache Fixture", 28.0,
+                    400, 0, 100.0, 36.0, &color,
+                    &super::display_list::TextDecoration::default(), 0.0, 0.0, false,
+                    None, background.map(|background| (background, transform, transform)), None, None, FontSynthesis::default(), None);
+                pixels
+            };
+            let plain = draw(Color::rgb(0, 0, 255), None);
+            let clipped = draw(Color::TRANSPARENT, Some(&background));
+            assert!(plain.pixels().iter().any(|pixel| pixel.alpha() > 0));
+            assert_eq!(clipped.data(), plain.data(), "solid background transform={transform:?}");
+            let mut gradient = background.clone();
+            if let PaintCmd::PushTextGradient { gradient_type, background_color, stops, .. } = &mut gradient {
+                *gradient_type = 1;
+                *background_color = Color::TRANSPARENT;
+                *stops = vec![(Color::rgb(255, 0, 0), 0.0), (Color::rgb(0, 0, 255), 1.0)];
+            }
+            let painted = draw(Color::TRANSPARENT, Some(&gradient));
+            let sampler = TextGradientSampler::new(&gradient, transform).unwrap();
+            let mut checked = 0;
+            for (index, (mask, pixel)) in plain.pixels().iter().zip(painted.pixels()).enumerate() {
+                if mask.alpha() < 254 { continue; }
+                let expected = sampler.sample((index % plain.width() as usize) as f32,
+                    (index / plain.width() as usize) as f32);
+                for (actual, expected) in [(pixel.red(), expected.r), (pixel.blue(), expected.b)] {
+                    assert!(actual.abs_diff(expected) <= 4,
+                        "gradient transform={transform:?} pixel={index} actual={actual} expected={expected}");
+                }
+                checked += 1;
+            }
+            assert!(checked > 10, "sample full-coverage ink");
+        }
+    }
+}
+
 fn draw_transformed_text_cmd(
     pixmap: &mut Pixmap,
     font_system: &mut FontSystem,
@@ -9190,9 +18170,14 @@ fn draw_transformed_text_cmd(
     word_spacing: f32,
     small_caps: bool,
     clip_mask: Option<&tiny_skia::Mask>,
-) {
-    if text.is_empty() || scale <= 0.0 {
-        return;
+    text_background: Option<(&PaintCmd, Transform, Transform)>,
+    selection: Option<&super::display_list::NormalTextSelection>,
+    font_features: Option<&cosmic_text::FontFeatures>,
+    synthesis: FontSynthesis,
+    stroke: Option<TextStrokePaint>,
+) -> Option<Rect> {
+    if text.is_empty() || font_size <= 0.0 || scale <= 0.0 {
+        return None;
     }
 
     // Uniform, axis-aligned text can be rasterized directly at device size.
@@ -9202,7 +18187,12 @@ fn draw_transformed_text_cmd(
         && transform.sx > 0.0
     {
         let (raster_scale, text_x, text_y) = transformed_text_origin(&transform, x, y);
-        draw_text_cmd(
+        let rects: Vec<Rect> = selection.map(|selection| selection.rects.iter()
+            .filter_map(|rect| transformed_bounds_to_viewport(transform, *rect, 1.0)).collect())
+            .unwrap_or_default();
+        let gradient = text_background.and_then(|(background, sampling, coverage)|
+            TextGradientSampler::with_clip_transform(background, sampling, coverage));
+        return draw_text_cmd_with_gradient(
             pixmap,
             font_system,
             swash_cache,
@@ -9222,8 +18212,13 @@ fn draw_transformed_text_cmd(
             word_spacing,
             small_caps,
             clip_mask,
+            gradient.as_ref(),
+            selection.map(|selection| TextPaintSelection { rects: &rects, foreground: selection.foreground }),
+            None,
+            font_features,
+            synthesis,
+            stroke,
         );
-        return;
     }
 
     let ct_style = match font_style {
@@ -9231,7 +18226,7 @@ fn draw_transformed_text_cmd(
         2 => CTextStyle::Oblique,
         _ => CTextStyle::Normal,
     };
-    let measured = crate::layout::inline_layout::measure_text_width_fs_attrs(
+    let measured = crate::layout::inline_layout::measure_text_width_fs_attrs_features(
         font_system,
         text,
         font_size,
@@ -9240,11 +18235,13 @@ fn draw_transformed_text_cmd(
         1.0,
         font_family,
         crate::layout::inline_layout::stretch_from_percent(font_stretch),
+        font_features,
     );
     let spacing = letter_spacing * text.chars().count() as f32
         + word_spacing * text.chars().filter(|c| c.is_whitespace()).count() as f32;
     let line_h = line_height.max(font_size * 1.2).max(1.0);
-    let pad = line_h.max(font_size).max(1.0) * 2.0 + 8.0;
+    let stroke_pad = stroke.map_or(0.0, TextStrokePaint::outset);
+    let pad = line_h.max(font_size).max(1.0) * 2.0 + 8.0 + stroke_pad;
     let logical_w = (measured + spacing + pad * 2.0).max(1.0);
     let logical_h = (line_h + pad * 2.0).max(1.0);
     // Rasterize for the largest stretch of the full CSS-to-device transform,
@@ -9255,16 +18252,27 @@ fn draw_transformed_text_cmd(
         .min(MAX_TEXT_LAYER_SIDE / logical_w)
         .min(MAX_TEXT_LAYER_SIDE / logical_h);
     if !raster_scale.is_finite() || raster_scale <= 0.0 {
-        return;
+        return None;
     }
     let pix_w = (logical_w * raster_scale).ceil().max(1.0) as u32;
     let pix_h = (logical_h * raster_scale).ceil().max(1.0) as u32;
     let Some(mut layer) = Pixmap::new(pix_w, pix_h) else {
-        return;
+        return None;
     };
     layer.fill(tiny_skia::Color::TRANSPARENT);
 
-    draw_text_cmd(
+    let selection_rects: Vec<Rect> = selection.map(|selection| selection.rects.iter().map(|rect| {
+        Rect::new((rect.x - x + pad) * raster_scale, (rect.y - y + pad) * raster_scale,
+            rect.w * raster_scale, rect.h * raster_scale)
+    }).collect()).unwrap_or_default();
+    let gradient = text_background.and_then(|(background, sampling, coverage)| {
+        let layer_transform = Transform::from_scale(raster_scale, raster_scale)
+            .pre_translate(pad - x, pad - y);
+        let to_layer = transform.invert()?.post_concat(layer_transform);
+        TextGradientSampler::with_clip_transform(background, sampling.post_concat(to_layer),
+            coverage.post_concat(to_layer))
+    });
+    draw_text_cmd_with_gradient(
         &mut layer,
         font_system,
         swash_cache,
@@ -9284,6 +18292,12 @@ fn draw_transformed_text_cmd(
         word_spacing,
         small_caps,
         None,
+        gradient.as_ref(),
+        selection.map(|selection| TextPaintSelection { rects: &selection_rects, foreground: selection.foreground }),
+        None,
+        font_features,
+        synthesis,
+        stroke,
     );
 
     let origin_x = x - pad;
@@ -9302,6 +18316,8 @@ fn draw_transformed_text_cmd(
         image_transform,
         clip_mask,
     );
+    transformed_bounds_to_viewport(image_transform,
+        Rect::new(-1.0, -1.0, pix_w as f32 + 2.0, pix_h as f32 + 2.0), 1.0)
 }
 
 fn text_transform_raster_scale(transform: Transform) -> f32 {
@@ -9435,6 +18451,127 @@ fn outer_shadow_radii(
     (out_x, out_y)
 }
 
+fn shadow_cache_padding(sigma: f32) -> f32 {
+    let old = (sigma * 4.0 + 4.0).ceil();
+    #[cfg(test)]
+    if ENABLE_SUPPORT_SHADOW_CACHE_PADDING.with(|flag| flag.get())
+        && !OLD_SHADOW_CACHE_PADDING.with(|flag| flag.get())
+    {
+        return crate::canvas::blur_support(sigma)
+            .and_then(|support| support.checked_add(4))
+            .map_or(old, |padded| old.min(padded as f32));
+    }
+    // Support-sized allocations remain test-only until exact raster parity is
+    // established; changing the surface origin can change path antialiasing.
+    old
+}
+
+#[cfg(test)]
+fn clear_outer_shadow_interior_in_legacy_frame(
+    layer: &mut Pixmap,
+    rect: Rect,
+    radii: [f32; 4],
+    radii_y: [f32; 4],
+    mut transform: Transform,
+    guard: u32,
+) -> Option<()> {
+    // AA path clipping depends on the destination bounds. Rasterize exclusion
+    // in the unchanged legacy bounds, not in the support-sized shadow surface.
+    let width = layer.width().checked_add(guard.checked_mul(2)?)?;
+    let height = layer.height().checked_add(guard.checked_mul(2)?)?;
+    let mut full = tiny_skia::Mask::new(width, height)?;
+    let path = rounded_rect_path_corners_xy(rect.x, rect.y, rect.w, rect.h, radii, radii_y)?;
+    transform.tx += guard as f32;
+    transform.ty += guard as f32;
+    full.fill_path(&path, FillRule::Winding, true, transform);
+    let mut keep = tiny_skia::Mask::new(layer.width(), layer.height())?;
+    let stride = layer.width() as usize;
+    for (y, row) in keep.data_mut().chunks_exact_mut(stride).enumerate() {
+        let start = (y + guard as usize) * width as usize + guard as usize;
+        for (out, coverage) in row.iter_mut().zip(&full.data()[start..start + stride]) {
+            *out = 255 - *coverage;
+        }
+    }
+    drop(full);
+    layer.apply_mask(&keep);
+    Some(())
+}
+
+// Keep the candidate test-only until parity and cold/hit performance gates pass.
+const ENABLE_SHADOW_INTERIOR_BANDS: bool = cfg!(test);
+
+fn shadow_transparent_interior(
+    source: &Pixmap, rect: Rect, radii: [f32; 4], radii_y: [f32; 4],
+    ts: Transform, offset: (i32, i32),
+) -> Option<tiny_skia::IntRect> {
+    if !ENABLE_SHADOW_INTERIOR_BANDS { return None; }
+    #[cfg(test)]
+    if DISABLE_SHADOW_INTERIOR_BANDS.with(|disabled| disabled.get()) { return None; }
+    if ts.kx != 0.0 || ts.ky != 0.0 || ts.sx <= 0.0 || ts.sy <= 0.0 { return None; }
+    let rx = radii.into_iter().fold(0.0_f32, f32::max);
+    let ry = radii_y.into_iter().fold(0.0_f32, f32::max);
+    let left = ((rect.x + rx) * ts.sx + ts.tx - offset.0 as f32 + 2.0)
+        .ceil().clamp(0.0, source.width() as f32) as i32;
+    let top = ((rect.y + ry) * ts.sy + ts.ty - offset.1 as f32 + 2.0)
+        .ceil().clamp(0.0, source.height() as f32) as i32;
+    let right = ((rect.right() - rx) * ts.sx + ts.tx - offset.0 as f32 - 2.0)
+        .floor().clamp(0.0, source.width() as f32) as i32;
+    let bottom = ((rect.bottom() - ry) * ts.sy + ts.ty - offset.1 as f32 - 2.0)
+        .floor().clamp(0.0, source.height() as f32) as i32;
+    let region = tiny_skia::IntRect::from_ltrb(left, top, right, bottom)?;
+    let area = u64::from(region.width()) * u64::from(region.height());
+    if area < 4096 || area * 8 < u64::from(source.width()) * u64::from(source.height()) {
+        return None;
+    }
+    // Verify actual completed pixels, not a geometric assumption about AA.
+    let empty = source.pixels().chunks_exact(source.width() as usize)
+        .skip(top as usize).take(region.height() as usize)
+        .all(|row| row[left as usize..right as usize].iter().all(|pixel| pixel.alpha() == 0));
+    empty.then_some(region)
+}
+
+fn draw_cached_shadow(
+    target: &mut Pixmap, source: &Pixmap, x: i32, y: i32,
+    interior: Option<tiny_skia::IntRect>, clip: Option<&tiny_skia::Mask>,
+) {
+    let interior = if ENABLE_SHADOW_INTERIOR_BANDS { interior } else { None };
+    #[cfg(test)]
+    let interior = if DISABLE_SHADOW_INTERIOR_BANDS.with(|disabled| disabled.get()) { None } else { interior };
+    let Some(hole) = interior else {
+        target.draw_pixmap(x, y, source.as_ref(), &Default::default(), Transform::identity(), clip);
+        return;
+    };
+    if x.checked_add(source.width() as i32).is_none()
+        || y.checked_add(source.height() as i32).is_none()
+    {
+        target.draw_pixmap(x, y, source.as_ref(), &Default::default(), Transform::identity(), clip);
+        return;
+    }
+    let paint = Paint {
+        shader: tiny_skia::Pattern::new(source.as_ref(), tiny_skia::SpreadMode::Pad,
+            tiny_skia::FilterQuality::Nearest, 1.0, Transform::from_translate(x as f32, y as f32)),
+        anti_alias: false,
+        ..Paint::default()
+    };
+    // Nonoverlapping integer bands use precisely the original source shader
+    // and mask. The omitted rectangle contains only verified zero-alpha pixels.
+    for (left, top, right, bottom) in [
+        (0, 0, source.width() as i32, hole.top()),
+        (0, hole.bottom(), source.width() as i32, source.height() as i32),
+        (0, hole.top(), hole.left(), hole.bottom()),
+        (hole.right(), hole.top(), source.width() as i32, hole.bottom()),
+    ] {
+        let (Some(left), Some(top), Some(right), Some(bottom)) =
+            (x.checked_add(left), y.checked_add(top), x.checked_add(right), y.checked_add(bottom))
+        else { continue };
+        if let Some(region) = tiny_skia::IntRect::from_ltrb(left.max(0), top.max(0),
+            right.min(target.width() as i32), bottom.min(target.height() as i32))
+        {
+            target.fill_rect(region.to_rect(), &paint, Transform::identity(), clip);
+        }
+    }
+}
+
 fn paint_cached_outer_shadow(
     target: &mut Pixmap,
     rect: Rect,
@@ -9445,39 +18582,130 @@ fn paint_cached_outer_shadow(
     spread: f32,
     color: Color,
     scale: f32,
-    scroll_x: f32,
-    scroll_y: f32,
+    transform: Transform,
     clip_mask: Option<&tiny_skia::Mask>,
 ) -> bool {
-    let scroll_px_x = scroll_x * scale;
-    let scroll_px_y = scroll_y * scale;
-    if !scroll_px_x.is_finite()
-        || !scroll_px_y.is_finite()
-        || scroll_px_x.fract() != 0.0
-        || scroll_px_y.fract() != 0.0
+    // Preserve the existing device-axis blur kernel. Unsupported transforms
+    // continue through the existing fallback without allocating a cache raster.
+    let stretch = text_transform_raster_scale(transform);
+    if !scale.is_finite()
+        || scale <= 0.0
+        || !transform.is_finite()
+        || transform
+            .invert()
+            .is_none_or(|inverse| !inverse.is_finite())
+        || !stretch.is_finite()
+        || stretch > scale * (1.0 + 4.0 * f32::EPSILON)
+        || !blur.is_finite()
+        || blur <= 0.0
+        || !spread.is_finite()
+        || ![rect.x, rect.y, rect.w, rect.h, sr.x, sr.y, sr.w, sr.h]
+            .iter()
+            .all(|value| value.is_finite())
+        || rect.w <= 0.0
+        || rect.h <= 0.0
+        || sr.w <= 0.0
+        || sr.h <= 0.0
+        || radii
+            .iter()
+            .chain(radii_y.iter())
+            .any(|radius| !radius.is_finite())
     {
         return false;
     }
-    let pad = (blur * scale * 4.0 + 4.0).ceil();
-    let left = (sr.x * scale - pad).floor();
-    let top = (sr.y * scale - pad).floor();
-    let right = ((sr.x + sr.w) * scale + pad).ceil();
-    let bottom = ((sr.y + sr.h) * scale + pad).ceil();
-    if ![left, top, right, bottom].iter().all(|v| v.is_finite()) {
+    let pad = shadow_cache_padding(blur * scale);
+    let integer_translation = transform.sx == scale
+        && transform.sy == scale
+        && transform.kx == 0.0
+        && transform.ky == 0.0
+        && transform.tx.fract() == 0.0
+        && transform.ty.fract() == 0.0;
+    let (left, top, right, bottom, local_sr, local_rect, local_ts, draw_left, draw_top) =
+        if integer_translation {
+            let left = (sr.x * scale - pad).floor();
+            let top = (sr.y * scale - pad).floor();
+            let right = ((sr.x + sr.w) * scale + pad).ceil();
+            let bottom = ((sr.y + sr.h) * scale + pad).ceil();
+            // Rounded-path construction is float-sensitive. Keep its legacy
+            // coordinate frame even when testing a smaller allocation; shift
+            // the already-constructed path only by whole device pixels.
+            let geometry_pad = (blur * scale * 4.0 + 4.0).ceil();
+            let geometry_left = (sr.x * scale - geometry_pad).floor();
+            let geometry_top = (sr.y * scale - geometry_pad).floor();
+            (
+                left,
+                top,
+                right,
+                bottom,
+                Rect::new(sr.x - geometry_left / scale, sr.y - geometry_top / scale, sr.w, sr.h),
+                Rect::new(rect.x - geometry_left / scale, rect.y - geometry_top / scale, rect.w, rect.h),
+                Transform::from_row(scale, 0.0, 0.0, scale,
+                    geometry_left - left, geometry_top - top),
+                left + transform.tx,
+                top + transform.ty,
+            )
+        } else {
+            // Integer device translations (including tile origin) belong only
+            // to the final blit. Angle and fractional phase remain in the key.
+            let origin_x = transform.tx.floor();
+            let origin_y = transform.ty.floor();
+            let mut phase_ts = transform;
+            phase_ts.tx -= origin_x;
+            phase_ts.ty -= origin_y;
+            let Some(bounds) = transformed_bounds_to_viewport(phase_ts, sr, scale) else {
+                return false;
+            };
+            let left = (bounds.x * scale - pad).floor();
+            let top = (bounds.y * scale - pad).floor();
+            let right = ((bounds.x + bounds.w) * scale + pad).ceil();
+            let bottom = ((bounds.y + bounds.h) * scale + pad).ceil();
+            phase_ts.tx -= left;
+            phase_ts.ty -= top;
+            (
+                left,
+                top,
+                right,
+                bottom,
+                sr,
+                rect,
+                phase_ts,
+                left + origin_x,
+                top + origin_y,
+            )
+        };
+    if ![left, top, right, bottom, draw_left, draw_top]
+        .iter()
+        .all(|v| v.is_finite())
+        || draw_left.abs() >= i32::MAX as f32
+        || draw_top.abs() >= i32::MAX as f32
+        || !local_ts.is_finite()
+    {
         return false;
     }
     let width = (right - left) as u32;
     let height = (bottom - top) as u32;
     if width == 0
         || height == 0
-        || (width as usize) * (height as usize) * 4 > ShadowRasterCache::MAX_ENTRY_BYTES
+        || (width as usize)
+            .checked_mul(height as usize)
+            .and_then(|pixels| pixels.checked_mul(4))
+            .is_none_or(|bytes| bytes > ShadowRasterCache::MAX_ENTRY_BYTES)
     {
         return false;
     }
 
-    let local_sr = Rect::new(sr.x - left / scale, sr.y - top / scale, sr.w, sr.h);
-    let local_rect = Rect::new(rect.x - left / scale, rect.y - top / scale, rect.w, rect.h);
-    let local_ts = Transform::from_scale(scale, scale);
+    // These integer-origin bounds include the full blur/AA padding before any
+    // target clipping. A disjoint effect is handled without warming the cache
+    // or falling back to a viewport-cropped raster.
+    let draw_right = f64::from(draw_left) + f64::from(width);
+    let draw_bottom = f64::from(draw_top) + f64::from(height);
+    if f64::from(draw_left) >= f64::from(target.width())
+        || f64::from(draw_top) >= f64::from(target.height())
+        || draw_right <= 0.0 || draw_bottom <= 0.0
+    {
+        return true;
+    }
+
     let key = ShadowRasterKey {
         outer: [
             local_sr.x.to_bits(),
@@ -9498,7 +18726,14 @@ fn paint_cached_outer_shadow(
                 radii_y[i - 4].to_bits()
             }
         }),
-        transform: [scale.to_bits(), 0, 0, scale.to_bits(), 0, 0],
+        transform: [
+            local_ts.sx.to_bits(),
+            local_ts.kx.to_bits(),
+            local_ts.ky.to_bits(),
+            local_ts.sy.to_bits(),
+            local_ts.tx.to_bits(),
+            local_ts.ty.to_bits(),
+        ],
         size: [width, height],
         blur: (blur * scale).to_bits(),
         spread: spread.to_bits(),
@@ -9507,6 +18742,15 @@ fn paint_cached_outer_shadow(
     let layer = SHADOW_RASTER_CACHE
         .with(|cache| cache.borrow_mut().get(&key))
         .or_else(|| {
+            let miss_sample = crate::profile::is_enabled().then(|| {
+                let (entries, bytes) = SHADOW_RASTER_CACHE.with(|cache| {
+                    let cache = cache.borrow();
+                    (cache.entries.len(), cache.bytes)
+                });
+                (crate::profile::epoch(), std::time::Instant::now(), entries, bytes)
+            });
+            let shadow_build = crate::profile::is_enabled()
+                .then(|| crate::profile::span(crate::profile::Phase::RasterShadowBuild));
             let mut layer = Pixmap::new(width, height)?;
             let mut paint = Paint::default();
             paint.set_color(to_sk_color(&color));
@@ -9530,22 +18774,45 @@ fn paint_cached_outer_shadow(
                 layer.fill_rect(r, &paint, local_ts, None);
             }
             crate::canvas::blur_pixmap(&mut layer, blur * scale);
+            #[cfg(test)]
+            if pad < (blur * scale * 4.0 + 4.0).ceil() {
+                let guard = ((blur * scale * 4.0 + 4.0).ceil() - pad) as u32;
+                clear_outer_shadow_interior_in_legacy_frame(
+                    &mut layer, local_rect, radii, radii_y, local_ts, guard,
+                )?;
+            } else {
+                clear_outer_shadow_interior(&mut layer, local_rect, radii, radii_y, local_ts);
+            }
+            #[cfg(not(test))]
             clear_outer_shadow_interior(&mut layer, local_rect, radii, radii_y, local_ts);
-            let layer = Arc::new(layer);
-            SHADOW_RASTER_CACHE.with(|cache| cache.borrow_mut().insert(key, layer.clone()));
-            Some(layer)
+            let (layer, offset) = compact_shadow_raster(layer);
+            let info = ShadowRasterInfo {
+                offset,
+                interior: shadow_transparent_interior(&layer, local_rect, radii, radii_y, local_ts, offset),
+            };
+            drop(shadow_build);
+            if let Some((epoch, started, entries, bytes)) = miss_sample {
+                let elapsed = started.elapsed();
+                crate::profile::record_resource_for(epoch, "shadow-cache-miss",
+                    &format!(
+                        "key:{:016x} raster:{width}x{height} phase_bits:{:08x},{:08x} blur_bits:{:08x} cache_entries:{entries} cache_bytes:{bytes} stored:{}x{}",
+                        shadow_key_fingerprint(&key), key.transform[4], key.transform[5],
+                        key.blur, layer.width(), layer.height(),
+                    ), "outer-full-raster", layer.data().len(), elapsed);
+            }
+            SHADOW_RASTER_CACHE.with(|cache| cache.borrow_mut().insert_with_info(key, layer.clone(), info));
+            Some((layer, info))
         });
-    let Some(layer) = layer else {
+    let Some((layer, offset)) = layer else {
         return false;
     };
-    target.draw_pixmap(
-        (left - scroll_px_x) as i32,
-        (top - scroll_px_y) as i32,
-        layer.as_ref().as_ref(),
-        &tiny_skia::PixmapPaint::default(),
-        Transform::identity(),
-        clip_mask,
-    );
+    // Full padding is independent of viewport/tile extent; clipping occurs only
+    // after the transformed shape has been blurred and its interior excluded.
+    let _shadow_blit = crate::profile::is_enabled()
+        .then(|| crate::profile::span(crate::profile::Phase::RasterShadowBlit));
+    draw_cached_shadow(target, &layer,
+        (draw_left as i32).saturating_add(offset.offset.0),
+        (draw_top as i32).saturating_add(offset.offset.1), offset.interior, clip_mask);
     true
 }
 
@@ -9954,8 +19221,22 @@ fn blend_composite(dst: &mut Pixmap, src: &Pixmap, mode: u8) {
         blend_common_multiply(dst, src);
         return;
     }
+    dst.draw_pixmap(
+        0,
+        0,
+        src.as_ref(),
+        &tiny_skia::PixmapPaint {
+            blend_mode: layer_blend_mode(mode),
+            ..Default::default()
+        },
+        Transform::identity(),
+        None,
+    );
+}
+
+fn layer_blend_mode(mode: u8) -> tiny_skia::BlendMode {
     use tiny_skia::BlendMode;
-    let blend_mode = match mode {
+    match mode {
         2 => BlendMode::Screen,
         3 => BlendMode::Overlay,
         4 => BlendMode::Darken,
@@ -9971,26 +19252,51 @@ fn blend_composite(dst: &mut Pixmap, src: &Pixmap, mode: u8) {
         14 => BlendMode::Color,
         15 => BlendMode::Luminosity,
         _ => BlendMode::SourceOver,
+    }
+}
+
+fn blend_composite_region(dst: &mut Pixmap, src: &Pixmap, mode: u8, region: tiny_skia::IntRect) {
+    if dst.width() != src.width() || dst.height() != src.height() {
+        blend_composite(dst, src, mode);
+        return;
+    }
+    if mode == 1 {
+        blend_common_multiply_region(dst, src, region);
+        return;
+    }
+    let paint = Paint {
+        shader: tiny_skia::Pattern::new(
+            src.as_ref(),
+            tiny_skia::SpreadMode::Pad,
+            tiny_skia::FilterQuality::Nearest,
+            1.0,
+            Transform::identity(),
+        ),
+        blend_mode: layer_blend_mode(mode),
+        anti_alias: false,
+        ..Paint::default()
     };
-    dst.draw_pixmap(
-        0,
-        0,
-        src.as_ref(),
-        &tiny_skia::PixmapPaint {
-            blend_mode,
-            ..Default::default()
-        },
-        Transform::identity(),
-        None,
-    );
+    dst.fill_rect(region.to_rect(), &paint, Transform::identity(), None);
 }
 
 fn blend_common_multiply(dst: &mut Pixmap, src: &Pixmap) {
+    let Some(region) = tiny_skia::IntRect::from_xywh(0, 0, dst.width(), dst.height()) else {
+        return;
+    };
+    blend_common_multiply_region(dst, src, region);
+}
+
+fn blend_common_multiply_region(dst: &mut Pixmap, src: &Pixmap, region: tiny_skia::IntRect) {
     let pixels = src.pixels();
     let Some(common) = pixels
         .get(pixels.len() / 2)
         .filter(|pixel| pixel.alpha() != 0)
-        .or_else(|| pixels.iter().find(|pixel| pixel.alpha() != 0))
+        .or_else(|| {
+            pixels
+                .iter()
+                .skip(region.y() as usize * dst.width() as usize + region.x() as usize)
+                .find(|pixel| pixel.alpha() != 0)
+        })
     else {
         return;
     };
@@ -10008,7 +19314,22 @@ fn blend_common_multiply(dst: &mut Pixmap, src: &Pixmap) {
         }
     }
 
-    for (pixel, source) in dst.pixels_mut().iter_mut().zip(pixels) {
+    let width = dst.width() as usize;
+    let left = region.x() as usize;
+    let right = left + region.width() as usize;
+    let rows = dst
+        .pixels_mut()
+        .chunks_exact_mut(width)
+        .zip(pixels.chunks(width))
+        .skip(region.y() as usize)
+        .take(region.height() as usize);
+    for (pixel, source) in rows.flat_map(|(destination, source_row)| {
+        let start = left.min(source_row.len());
+        let end = right.min(source_row.len());
+        destination[start..end]
+            .iter_mut()
+            .zip(&source_row[start..end])
+    }) {
         if source.alpha() == 0 {
             continue;
         }
@@ -10051,15 +19372,2038 @@ fn blend_common_multiply(dst: &mut Pixmap, src: &Pixmap) {
 
 #[cfg(test)]
 #[test]
+fn translated_outer_shadow_cache_matches_full_padded_legacy_replay() {
+    struct RestoreLegacy(bool);
+    impl Drop for RestoreLegacy {
+        fn drop(&mut self) {
+            LEGACY_TRANSLATED_SHADOW.with(|legacy| legacy.set(self.0));
+        }
+    }
+    let transforms = [
+        [1.0, 0.0, 0.0, 1.0, 130.0, -16.0],
+        [1.0, 0.0, 0.0, 1.0, -4.0, 9.0],
+    ];
+    for scale in [1.0, 2.0] {
+        for (scroll_x, scroll_y) in [(0.0, 0.0), (1.0, 7.0)] {
+            for rect in [Rect::new(48.25, 65.5, 55.5, 42.25)] {
+                for transform in transforms {
+                    let mut commands = vec![PaintCmd::PushClip {
+                        rect: Rect::new(0.0, 0.0, 320.0, 240.0),
+                        radius: [7.0; 4],
+                        radius_y: [5.0; 4],
+                    }];
+                    // Sequential opacity groups also exercise surface recycling.
+                    for alpha in [0.65, 0.4] {
+                        commands.push(PaintCmd::PushOpacity { alpha });
+                        commands.push(PaintCmd::PushTransform {
+                            node_id: 1,
+                            transform,
+                        });
+                        commands.push(PaintCmd::BoxShadow {
+                            rect,
+                            color: Color::rgba(40, 15, 70, 173),
+                            offset_x: -7.0,
+                            offset_y: 4.0,
+                            blur: 4.0,
+                            spread: 3.0,
+                            inset: false,
+                            radii: [8.0; 4],
+                            radii_y: [6.0; 4],
+                        });
+                        commands.push(PaintCmd::PopTransform);
+                        commands.push(PaintCmd::PopOpacity);
+                    }
+                    commands.push(PaintCmd::PopClip);
+                    let mut expected =
+                        Pixmap::new((320.0 * scale) as u32, (240.0 * scale) as u32).unwrap();
+                    expected.fill(SkColor::from_rgba8(75, 90, 110, 170));
+                    let mut actual = expected.clone();
+                    {
+                        let _restore = RestoreLegacy(
+                            LEGACY_TRANSLATED_SHADOW.with(|legacy| legacy.replace(true)),
+                        );
+                        replay_commands_inner(
+                            &commands,
+                            &mut expected,
+                            scale,
+                            None,
+                            scroll_x,
+                            scroll_y,
+                            None,
+                            None,
+                            None,
+                        );
+                    }
+                    replay_commands_inner(
+                        &commands,
+                        &mut actual,
+                        scale,
+                        None,
+                        scroll_x,
+                        scroll_y,
+                        None,
+                        None,
+                        None,
+                    );
+                    if let Some((index, (a, b))) = actual
+                        .pixels()
+                        .iter()
+                        .zip(expected.pixels())
+                        .enumerate()
+                        .find(|(_, (a, b))| a != b)
+                    {
+                        panic!(
+                            "first differing pixel ({}, {}): actual={a:?} expected={b:?}; scale={scale} scroll={scroll_x},{scroll_y} rect={rect:?} transform={transform:?}",
+                            index % actual.width() as usize,
+                            index / actual.width() as usize
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn translated_outer_shadow_cache_reuses_raster_across_clipped_extents() {
+    for scale in [1.0, 2.0] {
+        SHADOW_RASTER_CACHE.with(|cache| *cache.borrow_mut() = ShadowRasterCache::default());
+        let mut target = Pixmap::new((320.0 * scale) as u32, (240.0 * scale) as u32).unwrap();
+        let rect = Rect::new(48.25, 65.5, 55.5, 42.25);
+        let sr = Rect::new(rect.x - 10.0, rect.y + 1.0, rect.w + 6.0, rect.h + 6.0);
+        let paint = |target: &mut Pixmap, x, y| {
+            paint_cached_outer_shadow(
+                target,
+                rect,
+                sr,
+                [8.0; 4],
+                [6.0; 4],
+                4.0,
+                3.0,
+                Color::rgba(40, 15, 70, 173),
+                scale,
+                Transform::from_row(scale, 0.0, 0.0, scale, x, y),
+                None,
+            )
+        };
+        assert!(paint(&mut target, 0.0, 0.0));
+        let first = SHADOW_RASTER_CACHE.with(|cache| {
+            let cache = cache.borrow();
+            assert_eq!(cache.entries.len(), 1);
+            cache.entries.values().next().unwrap().0.clone()
+        });
+        target.fill(SkColor::TRANSPARENT);
+        assert!(paint(&mut target, 130.0 * scale, -16.0 * scale));
+        SHADOW_RASTER_CACHE.with(|cache| {
+            let cache = cache.borrow();
+            assert_eq!(cache.entries.len(), 1);
+            assert!(Arc::ptr_eq(
+                &first,
+                &cache.entries.values().next().unwrap().0
+            ));
+        });
+        for (x, y) in [
+            (-60.0 * scale, 0.0),
+            (0.0, -80.0 * scale),
+            (300.0 * scale, 0.0),
+            (0.0, 220.0 * scale),
+        ] {
+            assert!(paint(&mut target, x, y), "scale={scale} offset={x},{y}");
+            SHADOW_RASTER_CACHE.with(|cache| {
+                let cache = cache.borrow();
+                assert_eq!(cache.entries.len(), 1);
+                assert!(Arc::ptr_eq(
+                    &first,
+                    &cache.entries.values().next().unwrap().0
+                ));
+            });
+        }
+        for (phase, (x, y)) in [(0.25, 0.0), (0.0, 0.5)].into_iter().enumerate() {
+            let existing_keys = SHADOW_RASTER_CACHE
+                .with(|cache| cache.borrow().entries.keys().copied().collect::<Vec<_>>());
+            target.fill(SkColor::TRANSPARENT);
+            assert!(paint(&mut target, x, y));
+            let phase_raster = SHADOW_RASTER_CACHE.with(|cache| {
+                let cache = cache.borrow();
+                assert_eq!(cache.entries.len(), phase + 2);
+                cache
+                    .entries
+                    .iter()
+                    .find(|(key, _)| !existing_keys.contains(key))
+                    .unwrap()
+                    .1
+                    .0
+                    .clone()
+            });
+            // Independently reproduce full-padded device-axis blur for this
+            // fractional phase; do not use the cache to construct expected pixels.
+            let ts = Transform::from_row(scale, 0.0, 0.0, scale, x, y);
+            let bounds = transformed_bounds_to_viewport(ts, sr, scale).unwrap();
+            let pad = (4.0 * scale * 4.0 + 4.0).ceil();
+            let left = (bounds.x * scale - pad).floor();
+            let top = (bounds.y * scale - pad).floor();
+            let right = ((bounds.x + bounds.w) * scale + pad).ceil();
+            let bottom = ((bounds.y + bounds.h) * scale + pad).ceil();
+            let mut source = Pixmap::new((right - left) as u32, (bottom - top) as u32).unwrap();
+            let mut raster_ts = ts;
+            raster_ts.tx -= left;
+            raster_ts.ty -= top;
+            let mut source_paint = Paint::default();
+            source_paint.set_color(to_sk_color(&Color::rgba(40, 15, 70, 173)));
+            let (rx, ry) = outer_shadow_radii(rect, [8.0; 4], [6.0; 4], 3.0);
+            let path = rounded_rect_path_corners_xy(sr.x, sr.y, sr.w, sr.h, rx, ry).unwrap();
+            source.fill_path(&path, &source_paint, FillRule::Winding, raster_ts, None);
+            crate::canvas::blur_pixmap(&mut source, 4.0 * scale);
+            clear_outer_shadow_interior(&mut source, rect, [8.0; 4], [6.0; 4], raster_ts);
+            let mut expected = Pixmap::new(target.width(), target.height()).unwrap();
+            expected.draw_pixmap(
+                left as i32,
+                top as i32,
+                source.as_ref(),
+                &tiny_skia::PixmapPaint::default(),
+                Transform::identity(),
+                None,
+            );
+            for repetition in 0..2 {
+                if repetition != 0 {
+                    target.fill(SkColor::TRANSPARENT);
+                    assert!(paint(&mut target, x, y));
+                }
+                if let Some((index, (a, b))) = target
+                    .pixels()
+                    .iter()
+                    .zip(expected.pixels())
+                    .enumerate()
+                    .find(|(_, (a, b))| a != b)
+                {
+                    panic!(
+                        "fractional phase scale={scale} offset={x},{y}: first pixel ({}, {}) actual={a:?} expected={b:?}",
+                        index % target.width() as usize,
+                        index / target.width() as usize
+                    );
+                }
+                SHADOW_RASTER_CACHE.with(|cache| {
+                    let cache = cache.borrow();
+                    assert_eq!(cache.entries.len(), phase + 2);
+                    assert!(
+                        cache
+                            .entries
+                            .values()
+                            .any(|(raster, _, _)| Arc::ptr_eq(&phase_raster, raster))
+                    );
+                });
+            }
+        }
+        let before = target.clone();
+        assert!(!paint(&mut target, f32::NAN, 0.0));
+        assert!(
+            target.data() == before.data(),
+            "rejected cache path painted pixels"
+        );
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn transformed_outer_shadow_cache_matches_full_padded_legacy_reference_and_tiles() {
+    fn assert_pixels(actual: &Pixmap, expected: &Pixmap, case: &str) {
+        if let Some((index, (a, b))) = actual
+            .pixels()
+            .iter()
+            .zip(expected.pixels())
+            .enumerate()
+            .find(|(_, (a, b))| a != b)
+        {
+            panic!(
+                "{case}: first pixel ({}, {}) actual={a:?} expected={b:?}",
+                index % actual.width() as usize,
+                index / actual.width() as usize
+            );
+        }
+    }
+    for scale in [1.0_f32, 2.0] {
+        for color in [Color::rgba(0, 0, 0, 220), Color::rgba(40, 15, 70, 173)] {
+            SHADOW_RASTER_CACHE.with(|cache| *cache.borrow_mut() = ShadowRasterCache::default());
+            let rect = Rect::new(36.25, 42.5, 60.5, 72.25);
+            let sr = Rect::new(rect.x - 9.0, rect.y + 5.0, rect.w + 4.0, rect.h + 4.0);
+            let radii = [8.0; 4];
+            let radii_y = [6.0; 4];
+            let blur = 12.0;
+            let spread = 2.0;
+            let pad = (blur * scale * 4.0 + 4.0).ceil();
+            let width = (256.0 * scale) as u32;
+            let height = (192.0 * scale) as u32;
+            let mut mask = tiny_skia::Mask::new(width, height).unwrap();
+            for (index, alpha) in mask.data_mut().iter_mut().enumerate() {
+                let x = index % width as usize;
+                let y = index / width as usize;
+                *alpha = if x < 3 || y < 2 {
+                    0
+                } else if (x + y) % 17 == 0 {
+                    96
+                } else {
+                    255
+                };
+            }
+            let mut first_angle_raster = None;
+            for angle in [0.0_f32, 12.0, -7.0, 0.0] {
+                let (sin, cos) = angle.to_radians().sin_cos();
+                for (x, y) in [(0.0, 0.0), (-40.0, -30.0), (150.0, 80.0), (0.25, 0.375)] {
+                    let ts = Transform::from_row(
+                        scale * cos,
+                        scale * sin,
+                        -scale * sin,
+                        scale * cos,
+                        x * scale,
+                        y * scale,
+                    );
+                    // Independent legacy order: transform the original shape,
+                    // blur in device axes, then clear the transformed interior.
+                    // Full padding replaces only the old viewport truncation.
+                    let bounds = transformed_bounds_to_viewport(ts, sr, scale).unwrap();
+                    let left = (bounds.x * scale - pad).floor();
+                    let top = (bounds.y * scale - pad).floor();
+                    let right = ((bounds.x + bounds.w) * scale + pad).ceil();
+                    let bottom = ((bounds.y + bounds.h) * scale + pad).ceil();
+                    let mut source =
+                        Pixmap::new((right - left) as u32, (bottom - top) as u32).unwrap();
+                    let mut raster_ts = ts;
+                    raster_ts.tx -= left;
+                    raster_ts.ty -= top;
+                    let mut paint = Paint::default();
+                    paint.set_color(to_sk_color(&color));
+                    let (rx, ry) = outer_shadow_radii(rect, radii, radii_y, spread);
+                    let path =
+                        rounded_rect_path_corners_xy(sr.x, sr.y, sr.w, sr.h, rx, ry).unwrap();
+                    source.fill_path(&path, &paint, FillRule::Winding, raster_ts, None);
+                    crate::canvas::blur_pixmap(&mut source, blur * scale);
+                    clear_outer_shadow_interior(&mut source, rect, radii, radii_y, raster_ts);
+                    let mut expected = Pixmap::new(width, height).unwrap();
+                    expected.fill(SkColor::from_rgba8(75, 90, 110, 170));
+                    expected.draw_pixmap(
+                        left as i32,
+                        top as i32,
+                        source.as_ref(),
+                        &tiny_skia::PixmapPaint::default(),
+                        Transform::identity(),
+                        Some(&mask),
+                    );
+                    let mut actual = Pixmap::new(width, height).unwrap();
+                    actual.fill(SkColor::from_rgba8(75, 90, 110, 170));
+                    assert!(paint_cached_outer_shadow(
+                        &mut actual,
+                        rect,
+                        sr,
+                        radii,
+                        radii_y,
+                        blur,
+                        spread,
+                        color,
+                        scale,
+                        ts,
+                        Some(&mask)
+                    ));
+                    let case =
+                        format!("scale={scale} angle={angle} offset={x},{y} color={color:?}");
+                    assert_pixels(&actual, &expected, &case);
+                    let cached_before_tiles = SHADOW_RASTER_CACHE.with(|cache| {
+                        cache
+                            .borrow()
+                            .entries
+                            .iter()
+                            .map(|(key, (raster, _, _))| (*key, raster.clone()))
+                            .collect::<Vec<_>>()
+                    });
+                    for (tile_x, tile_y) in [(0, 0), (32, 24), (192, 144)] {
+                        let tile_x = tile_x * scale as u32;
+                        let tile_y = tile_y * scale as u32;
+                        let tile_w = 64 * scale as u32;
+                        let tile_h = 48 * scale as u32;
+                        let mut tile = Pixmap::new(tile_w, tile_h).unwrap();
+                        tile.fill(SkColor::from_rgba8(75, 90, 110, 170));
+                        let mut tile_mask = tiny_skia::Mask::new(tile_w, tile_h).unwrap();
+                        let mut cropped = Pixmap::new(tile_w, tile_h).unwrap();
+                        for row in 0..tile_h as usize {
+                            let start = (tile_y as usize + row) * width as usize + tile_x as usize;
+                            let dst = row * tile_w as usize;
+                            tile_mask.data_mut()[dst..dst + tile_w as usize]
+                                .copy_from_slice(&mask.data()[start..start + tile_w as usize]);
+                            cropped.data_mut()[dst * 4..(dst + tile_w as usize) * 4]
+                                .copy_from_slice(
+                                    &expected.data()[start * 4..(start + tile_w as usize) * 4],
+                                );
+                        }
+                        let mut tile_ts = ts;
+                        tile_ts.tx -= tile_x as f32;
+                        tile_ts.ty -= tile_y as f32;
+                        assert!(paint_cached_outer_shadow(
+                            &mut tile,
+                            rect,
+                            sr,
+                            radii,
+                            radii_y,
+                            blur,
+                            spread,
+                            color,
+                            scale,
+                            tile_ts,
+                            Some(&tile_mask)
+                        ));
+                        assert_pixels(&tile, &cropped, &format!("{case} tile={tile_x},{tile_y}"));
+                    }
+                    SHADOW_RASTER_CACHE.with(|cache| {
+                        let cache = cache.borrow();
+                        assert_eq!(cache.entries.len(), cached_before_tiles.len(), "{case}");
+                        assert!(cache.bytes <= ShadowRasterCache::MAX_BYTES);
+                        for (key, raster) in &cached_before_tiles {
+                            assert!(
+                                Arc::ptr_eq(raster, &cache.entries.get(key).unwrap().0),
+                                "{case}"
+                            );
+                        }
+                        if angle == 0.0 && x == 0.0 && y == 0.0 {
+                            let region = layer_alpha_region(&source).unwrap();
+                            let cropped_reference = source.clone_rect(region).unwrap();
+                            let raster = &cache
+                                .entries
+                                .values()
+                                .find(|(raster, _, _)| {
+                                    raster.width() == cropped_reference.width()
+                                        && raster.height() == cropped_reference.height()
+                                        && raster.data() == cropped_reference.data()
+                                })
+                                .unwrap()
+                                .0;
+                            if let Some(first) = first_angle_raster.as_ref() {
+                                assert!(
+                                    Arc::ptr_eq(first, raster),
+                                    "repeated angle failed to reuse raster"
+                                );
+                            } else {
+                                first_angle_raster = Some(raster.clone());
+                            }
+                        }
+                    });
+                }
+            }
+            SHADOW_RASTER_CACHE.with(|cache| {
+                let cache = cache.borrow();
+                assert_eq!(
+                    cache.entries.len(),
+                    6,
+                    "three angles and two fractional phases must remain distinct"
+                );
+                assert!(cache.bytes <= ShadowRasterCache::MAX_BYTES);
+            });
+            for transform in [
+                Transform::from_scale(0.0, scale),
+                Transform::from_scale(scale * 1.2, scale),
+                Transform::from_translate(f32::NAN, 0.0),
+            ] {
+                let mut target = Pixmap::new(32, 32).unwrap();
+                let before = target.clone();
+                assert!(
+                    !paint_cached_outer_shadow(
+                        &mut target,
+                        rect,
+                        sr,
+                        radii,
+                        radii_y,
+                        blur,
+                        spread,
+                        color,
+                        scale,
+                        transform,
+                        None
+                    ),
+                    "accepted unsupported transform {transform:?}"
+                );
+                assert!(target.data() == before.data());
+            }
+            let mut target = Pixmap::new(32, 32).unwrap();
+            assert!(!paint_cached_outer_shadow(
+                &mut target,
+                rect,
+                sr,
+                radii,
+                radii_y,
+                10000.0,
+                spread,
+                color,
+                scale,
+                Transform::from_scale(scale, scale),
+                None
+            ));
+            assert!(target.data().iter().all(|byte| *byte == 0));
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn dirty_filter_sampling_matches_full_repaint_and_preserves_outside_pixels() {
+    struct RestoreReferencePaths(bool, bool);
+    impl Drop for RestoreReferencePaths {
+        fn drop(&mut self) {
+            FULL_FILTER_SURFACE.with(|full| full.set(self.0));
+            FULL_BLEND_SURFACE.with(|full| full.set(self.1));
+        }
+    }
+    let chains = [
+        vec![(0, 3.0, 0.0, 0.0, Color::BLACK)],
+        vec![(9, 5.0, 0.0, 4.0, Color::rgba(0, 0, 0, 150))],
+        vec![
+            (9, 2.0, -6.0, 3.0, Color::BLACK),
+            (0, 1.5, 0.0, 0.0, Color::BLACK),
+            (9, 2.5, 5.0, -4.0, Color::rgba(20, 10, 0, 120)),
+        ],
+    ];
+    for scale in [1.0, 2.0] {
+        for transformed in [false, true] {
+            for nested in [false, true] {
+                for filters in &chains {
+                    let mut commands = vec![
+                        PaintCmd::FillRect {
+                            rect: Rect::new(0.0, 0.0, 256.0, 184.0),
+                            color: Color::rgb(25, 40, 55),
+                            radius: [0.0; 4],
+                            radius_y: [0.0; 4],
+                        },
+                        PaintCmd::PushClip {
+                            rect: Rect::new(3.0, 2.0, 250.0, 179.0),
+                            radius: [9.0; 4],
+                            radius_y: [7.0; 4],
+                        },
+                    ];
+                    if transformed {
+                        commands.push(PaintCmd::PushTransform {
+                            node_id: 1,
+                            transform: [1.0, 0.02, -0.03, 1.0, 2.0, 1.0],
+                        });
+                    }
+                    commands.push(PaintCmd::PushFilter {
+                        filters: filters.clone(),
+                    });
+                    commands.push(PaintCmd::PushClip {
+                        rect: Rect::new(12.0, 12.0, 230.0, 154.0),
+                        radius: [8.0; 4],
+                        radius_y: [6.0; 4],
+                    });
+                    if nested {
+                        commands.push(PaintCmd::PushFilter {
+                            filters: vec![(9, 2.0, 3.0, -2.0, Color::BLACK)],
+                        });
+                    }
+                    commands.push(PaintCmd::BackgroundImage { space: crate::renderer::display_list::BackgroundPaintSpace::Scroll,
+                        container: Rect::new(12.0, 12.0, 230.0, 154.0),
+                        clip: Rect::new(12.0, 12.0, 230.0, 154.0),
+                        data: ImageRef::Owned(
+                            vec![
+                                255, 255, 255, 255, 230, 230, 230, 255, 230, 230, 230, 255, 255,
+                                255, 255, 255,
+                            ],
+                            2,
+                            2,
+                        ),
+                        size_mode: 3,
+                        draw_w: 8.0,
+                        draw_h: 8.0,
+                        pos_x: 12.0,
+                        pos_y: 12.0,
+                        repeat_x_mode: 1,
+                        repeat_y_mode: 1,
+                        radii: [0.0; 4],
+                        radii_y: [0.0; 4],
+                        blend_mode: 0,
+                    });
+                    commands.push(PaintCmd::PushBlendMode { mode: 2 });
+                    commands.push(PaintCmd::FillRect {
+                        rect: Rect::new(25.0, 25.0, 46.0, 85.0),
+                        color: Color::rgba(80, 30, 110, 140),
+                        radius: [5.0; 4],
+                        radius_y: [4.0; 4],
+                    });
+                    commands.push(PaintCmd::PopBlendMode);
+                    for x in [28.0, 36.0, 44.0, 190.0, 198.0] {
+                        commands.push(PaintCmd::FillRect {
+                            rect: Rect::new(x, 32.0, 4.0, 15.0),
+                            color: Color::BLACK,
+                            radius: [0.0; 4],
+                            radius_y: [0.0; 4],
+                        });
+                    }
+                    if nested {
+                        commands.push(PaintCmd::PopFilter);
+                    }
+                    commands.push(PaintCmd::PopClip);
+                    commands.push(PaintCmd::PopFilter);
+                    if transformed {
+                        commands.push(PaintCmd::PopTransform);
+                    }
+                    commands.push(PaintCmd::PopClip);
+                    let mut expected =
+                        Pixmap::new((256.0 * scale) as u32, (184.0 * scale) as u32).unwrap();
+                    {
+                        let _restore = RestoreReferencePaths(
+                            FULL_FILTER_SURFACE.with(|full| full.replace(true)),
+                            FULL_BLEND_SURFACE.with(|full| full.replace(true)),
+                        );
+                        replay_commands_inner(
+                            &commands,
+                            &mut expected,
+                            scale,
+                            None,
+                            0.0,
+                            0.0,
+                            None,
+                            None,
+                            None,
+                        );
+                    }
+                    for dirty in [
+                        Rect::new(80.0, 58.0, 84.0, 60.0),
+                        Rect::new(0.0, 0.0, 64.0, 50.0),
+                        Rect::new(196.0, 138.0, 60.0, 46.0),
+                    ] {
+                        let region = tiny_skia::IntRect::from_xywh(
+                            (dirty.x * scale) as i32,
+                            (dirty.y * scale) as i32,
+                            (dirty.w * scale) as u32,
+                            (dirty.h * scale) as u32,
+                        )
+                        .unwrap();
+                        let mut actual = expected.clone();
+                        clear_layer_region(&mut actual, region);
+                        replay_commands_inner(
+                            &commands,
+                            &mut actual,
+                            scale,
+                            None,
+                            0.0,
+                            0.0,
+                            None,
+                            Some(dirty),
+                            None,
+                        );
+                        for (index, (a, b)) in
+                            actual.pixels().iter().zip(expected.pixels()).enumerate()
+                        {
+                            let x = (index % actual.width() as usize) as i32;
+                            let y = (index / actual.width() as usize) as i32;
+                            if x < region.left()
+                                || x >= region.right()
+                                || y < region.top()
+                                || y >= region.bottom()
+                            {
+                                assert_eq!(
+                                    a, b,
+                                    "outside damage at {x},{y}; scale={scale} transform={transformed} nested={nested} dirty={dirty:?} filters={filters:?}"
+                                );
+                            }
+                        }
+                        if let Some((index, (a, b))) = actual
+                            .pixels()
+                            .iter()
+                            .zip(expected.pixels())
+                            .enumerate()
+                            .find(|(_, (a, b))| a != b)
+                        {
+                            panic!(
+                                "first differing pixel ({}, {}): actual={a:?} expected={b:?}; scale={scale} transform={transformed} nested={nested} dirty={dirty:?} filters={filters:?}",
+                                index % actual.width() as usize,
+                                index / actual.width() as usize
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn tiled_background_partial_repaint_preserves_retained_foreground() {
+    for scale in [1.0, 2.0] {
+        for tiled in [false, true] {
+            for transformed in [false, true] {
+                for ancestor_clip in [false, true] {
+                    let scene = |color| {
+                        let mut commands = Vec::new();
+                        if ancestor_clip {
+                            commands.push(PaintCmd::PushClip {
+                                rect: Rect::new(4.0, 3.0, 248.0, 177.0),
+                                radius: [12.0; 4],
+                                radius_y: [9.0; 4],
+                            });
+                        }
+                        if transformed {
+                            commands.push(PaintCmd::PushTransform {
+                                node_id: 1,
+                                transform: [1.0, 0.02, -0.03, 1.0, 2.0, 1.0],
+                            });
+                        }
+                        commands.push(PaintCmd::BackgroundImage { space: crate::renderer::display_list::BackgroundPaintSpace::Scroll,
+                            container: Rect::new(0.0, 0.0, 256.0, 184.0),
+                            clip: Rect::new(0.0, 0.0, 256.0, 184.0),
+                            data: if tiled {
+                                ImageRef::Owned(
+                                    vec![
+                                        32, 48, 64, 255, 200, 210, 220, 255, 200, 210, 220, 255,
+                                        32, 48, 64, 255,
+                                    ],
+                                    2,
+                                    2,
+                                )
+                            } else {
+                                ImageRef::Owned(vec![32, 48, 64, 255], 1, 1)
+                            },
+                            size_mode: 3,
+                            draw_w: 8.0,
+                            draw_h: 8.0,
+                            pos_x: 0.0,
+                            pos_y: 0.0,
+                            repeat_x_mode: 1,
+                            repeat_y_mode: 1,
+                            radii: [8.0; 4],
+                            radii_y: [6.0; 4],
+                            blend_mode: 0,
+                        });
+                        // Keep the foreground on the masked AA path in both full and damage replay.
+                        commands.push(PaintCmd::PushClip {
+                            rect: Rect::new(18.0, 16.0, 32.0, 24.0),
+                            radius: [0.0; 4],
+                            radius_y: [0.0; 4],
+                        });
+                        commands.push(PaintCmd::FillRect {
+                            rect: Rect::new(22.0, 20.0, 18.0, 13.0),
+                            color,
+                            radius: [0.0; 4],
+                            radius_y: [0.0; 4],
+                        });
+                        commands.push(PaintCmd::PopClip);
+                        // Foreground outside the dirty cull margin stands in for retained text.
+                        for x in [166.0, 174.0, 182.0] {
+                            commands.push(PaintCmd::FillRect {
+                                rect: Rect::new(x, 135.0, 5.0, 14.0),
+                                color: Color::rgba(240, 210, 30, 255),
+                                radius: [0.0; 4],
+                                radius_y: [0.0; 4],
+                            });
+                        }
+                        if transformed {
+                            commands.push(PaintCmd::PopTransform);
+                        }
+                        if ancestor_clip {
+                            commands.push(PaintCmd::PopClip);
+                        }
+                        // Filters keep damage replay on the full surface, reproducing the leak.
+                        commands.push(PaintCmd::PushFilter {
+                            filters: Vec::new(),
+                        });
+                        commands.push(PaintCmd::PopFilter);
+                        commands
+                    };
+                    let before = scene(Color::rgba(220, 30, 40, 255));
+                    let after = scene(Color::rgba(30, 200, 70, 255));
+                    let mut retained =
+                        Pixmap::new((256.0 * scale) as u32, (184.0 * scale) as u32).unwrap();
+                    let background = SkColor::from_rgba8(17, 29, 43, 255);
+                    retained.fill(background);
+                    replay_commands_inner(
+                        &before,
+                        &mut retained,
+                        scale,
+                        None,
+                        0.0,
+                        0.0,
+                        None,
+                        None,
+                        None,
+                    );
+                    let mut actual = retained.clone();
+                    let mut expected = Pixmap::new(actual.width(), actual.height()).unwrap();
+                    expected.fill(background);
+                    replay_commands_inner(
+                        &after,
+                        &mut expected,
+                        scale,
+                        None,
+                        0.0,
+                        0.0,
+                        None,
+                        None,
+                        None,
+                    );
+                    let dirty = Rect::new(12.0, 10.0, 48.0, 42.0);
+                    let device_dirty = tiny_skia::IntRect::from_xywh(
+                        (dirty.x * scale) as i32,
+                        (dirty.y * scale) as i32,
+                        (dirty.w * scale) as u32,
+                        (dirty.h * scale) as u32,
+                    )
+                    .unwrap();
+                    let mut clear = Paint::default();
+                    clear.set_color(background);
+                    actual.fill_rect(device_dirty.to_rect(), &clear, Transform::identity(), None);
+                    replay_commands_inner(
+                        &after,
+                        &mut actual,
+                        scale,
+                        None,
+                        0.0,
+                        0.0,
+                        None,
+                        Some(dirty),
+                        None,
+                    );
+                    for (index, (actual, retained)) in
+                        actual.pixels().iter().zip(retained.pixels()).enumerate()
+                    {
+                        let x = (index % expected.width() as usize) as i32;
+                        let y = (index / expected.width() as usize) as i32;
+                        if x < device_dirty.left()
+                            || x >= device_dirty.right()
+                            || y < device_dirty.top()
+                            || y >= device_dirty.bottom()
+                        {
+                            assert_eq!(
+                                actual, retained,
+                                "outside damage at {x},{y}: scale={scale} tiled={tiled} transform={transformed} ancestor={ancestor_clip}"
+                            );
+                        }
+                    }
+                    if let Some((index, (actual, expected))) = actual
+                        .pixels()
+                        .iter()
+                        .zip(expected.pixels())
+                        .enumerate()
+                        .find(|(_, (a, b))| a != b)
+                    {
+                        panic!(
+                            "first differing pixel ({}, {}): actual={actual:?} expected={expected:?}; scale={scale} tiled={tiled} transform={transformed} ancestor={ancestor_clip}",
+                            index % retained.width() as usize,
+                            index / retained.width() as usize
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn bounded_pop_blend_matches_full_surface() {
+    struct RestoreBlendSurface(bool);
+    impl Drop for RestoreBlendSurface {
+        fn drop(&mut self) {
+            FULL_BLEND_SURFACE.with(|full| full.set(self.0));
+        }
+    }
+    for scale in [1.0, 2.0] {
+        for mode in (0..=15).chain(std::iter::once(255)) {
+            for transformed in [false, true] {
+                for nested in [false, true] {
+                    let mut commands = Vec::new();
+                    // Disjoint successive layers exercise blend surface recycling.
+                    for (x, y) in [(13.25, 17.5), (116.5, 83.25), (-4.25, -3.5)] {
+                        commands.push(PaintCmd::PushBlendMode { mode });
+                        commands.push(PaintCmd::FillRect {
+                            rect: Rect::new(90.0, 70.0, 10.0, 10.0),
+                            color: Color::rgba(0, 0, 0, 0),
+                            radius: [0.0; 4],
+                            radius_y: [0.0; 4],
+                        });
+                        commands.push(PaintCmd::PopBlendMode);
+                        commands.push(PaintCmd::PushClip {
+                            rect: Rect::new(0.0, 0.0, 160.0, 120.0),
+                            radius: [8.0; 4],
+                            radius_y: [5.0; 4],
+                        });
+                        if transformed {
+                            commands.push(PaintCmd::PushTransform {
+                                node_id: 1,
+                                transform: [1.0, 0.1, -0.08, 1.0, 2.25, -1.5],
+                            });
+                        }
+                        commands.push(PaintCmd::PushBlendMode { mode });
+                        commands.push(PaintCmd::PushClip {
+                            rect: Rect::new(x - 1.0, y - 2.0, 33.0, 31.0),
+                            radius: [4.0; 4],
+                            radius_y: [3.0; 4],
+                        });
+                        if nested {
+                            commands.push(PaintCmd::PushOpacity { alpha: 0.63 });
+                            commands.push(PaintCmd::PushBlendMode {
+                                mode: (mode % 15) + 1,
+                            });
+                        }
+                        commands.push(PaintCmd::FillRect {
+                            rect: Rect::new(x, y, 30.5, 27.25),
+                            color: Color::rgba(210, 40, 95, 193),
+                            radius: [3.0; 4],
+                            radius_y: [2.0; 4],
+                        });
+                        commands.push(PaintCmd::FillRect {
+                            rect: Rect::new(x + 12.5, y + 8.25, 8.5, 11.0),
+                            color: Color::rgba(20, 180, 70, 117),
+                            radius: [0.0; 4],
+                            radius_y: [0.0; 4],
+                        });
+                        if nested {
+                            commands.push(PaintCmd::PopBlendMode);
+                            commands.push(PaintCmd::PopOpacity);
+                            commands.push(PaintCmd::PushFilter {
+                                filters: vec![(9, 2.0, 4.0, -3.0, Color::BLACK)],
+                            });
+                            commands.push(PaintCmd::FillRect {
+                                rect: Rect::new(x + 2.0, y + 3.0, 5.0, 6.0),
+                                color: Color::rgba(70, 150, 30, 180),
+                                radius: [0.0; 4],
+                                radius_y: [0.0; 4],
+                            });
+                            commands.push(PaintCmd::PopFilter);
+                        }
+                        commands.push(PaintCmd::PopClip);
+                        commands.push(PaintCmd::PopBlendMode);
+                        if transformed {
+                            commands.push(PaintCmd::PopTransform);
+                        }
+                        commands.push(PaintCmd::PopClip);
+                        commands.push(PaintCmd::PushOpacity { alpha: 0.8 });
+                        commands.push(PaintCmd::FillRect {
+                            rect: Rect::new(75.0, 45.0, 6.0, 8.0),
+                            color: Color::rgba(70, 100, 140, 165),
+                            radius: [0.0; 4],
+                            radius_y: [0.0; 4],
+                        });
+                        commands.push(PaintCmd::PopOpacity);
+                    }
+                    let mut expected =
+                        Pixmap::new((160.0 * scale) as u32, (120.0 * scale) as u32).unwrap();
+                    for (index, pixel) in expected.pixels_mut().iter_mut().enumerate() {
+                        let alpha = [0, 91, 173, 255][index % 4];
+                        *pixel = tiny_skia::PremultipliedColorU8::from_rgba(
+                            alpha / 2,
+                            alpha / 3,
+                            alpha / 4,
+                            alpha,
+                        )
+                        .unwrap();
+                    }
+                    let mut actual = expected.clone();
+                    {
+                        let _restore =
+                            RestoreBlendSurface(FULL_BLEND_SURFACE.with(|full| full.replace(true)));
+                        replay_commands_inner(
+                            &commands,
+                            &mut expected,
+                            scale,
+                            None,
+                            0.0,
+                            0.0,
+                            None,
+                            None,
+                            None,
+                        );
+                    }
+                    replay_commands_inner(
+                        &commands,
+                        &mut actual,
+                        scale,
+                        None,
+                        0.0,
+                        0.0,
+                        None,
+                        None,
+                        None,
+                    );
+                    assert_eq!(
+                        actual.data(),
+                        expected.data(),
+                        "scale={scale} mode={mode} transform={transformed} nested={nested}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn bounded_blend_region_matches_full_composite() {
+    let mut source = Pixmap::new(96, 72).unwrap();
+    assert!(layer_alpha_region(&source).is_none());
+    let region = tiny_skia::IntRect::from_xywh(19, 13, 31, 27).unwrap();
+    for y in 13..40 {
+        for x in 19..50 {
+            let alpha = ((x * 7 + y * 11) % 256) as u8;
+            source.pixels_mut()[y * 96 + x] =
+                tiny_skia::PremultipliedColorU8::from_rgba(alpha / 2, alpha / 3, alpha / 4, alpha)
+                    .unwrap();
+        }
+    }
+    for mode in (0..=15).chain(std::iter::once(255)) {
+        let mut expected = Pixmap::new(96, 72).unwrap();
+        for (index, pixel) in expected.pixels_mut().iter_mut().enumerate() {
+            let alpha = [0, 71, 181, 255][index % 4];
+            *pixel =
+                tiny_skia::PremultipliedColorU8::from_rgba(alpha / 3, alpha / 2, alpha / 5, alpha)
+                    .unwrap();
+        }
+        let mut actual = expected.clone();
+        blend_composite(&mut expected, &source, mode);
+        blend_composite_region(&mut actual, &source, mode, region);
+        assert_eq!(actual.data(), expected.data(), "mode={mode}");
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn bounded_pop_filter_matches_full_surface() {
+    struct RestoreFilterSurface(bool);
+    impl Drop for RestoreFilterSurface {
+        fn drop(&mut self) {
+            FULL_FILTER_SURFACE.with(|full| full.set(self.0));
+        }
+    }
+    let chains = [
+        vec![(0, 0.1, 0.0, 0.0, Color::BLACK)],
+        vec![(9, 3.0, 5.5, -4.5, Color::rgba(12, 45, 90, 180))],
+        vec![
+            (0, 2.0, 0.0, 0.0, Color::BLACK),
+            (9, 1.5, -7.0, 6.0, Color::rgba(80, 20, 0, 140)),
+            (0, 1.0, 0.0, 0.0, Color::BLACK),
+        ],
+        vec![
+            (9, 1.0, -6.0, -5.0, Color::BLACK),
+            (9, 2.0, 8.0, 7.0, Color::rgba(0, 50, 80, 180)),
+        ],
+        (1..=8)
+            .map(|kind| {
+                (
+                    kind,
+                    if kind == 4 { 37.0 } else { 0.65 },
+                    0.0,
+                    0.0,
+                    Color::BLACK,
+                )
+            })
+            .collect(),
+    ];
+    for scale in [1.0, 2.0] {
+        for (x, y) in [
+            (72.25, 55.5),
+            (-4.0, 55.0),
+            (72.0, -3.0),
+            (226.0, 55.0),
+            (72.0, 170.0),
+            (0.0, 0.0),
+            (225.0, 170.0),
+        ] {
+            for transformed in [false, true] {
+                for nested in [false, true] {
+                    for filters in &chains {
+                        let mut commands = vec![PaintCmd::PushClip {
+                            rect: Rect::new(0.0, 0.0, 240.0, 184.0),
+                            radius: [9.0; 4],
+                            radius_y: [7.0; 4],
+                        }];
+                        if transformed {
+                            commands.push(PaintCmd::PushTransform {
+                                node_id: 1,
+                                transform: [1.0, 0.08, -0.06, 1.0, 2.5, -1.25],
+                            });
+                        }
+                        commands.push(PaintCmd::PushFilter {
+                            filters: filters.clone(),
+                        });
+                        commands.push(PaintCmd::PushClip {
+                            rect: Rect::new(x - 2.0, y - 2.0, 22.0, 21.0),
+                            radius: [4.0; 4],
+                            radius_y: [3.0; 4],
+                        });
+                        if nested {
+                            commands.push(PaintCmd::PushFilter {
+                                filters: vec![(9, 1.0, 2.0, -3.0, Color::rgba(0, 0, 0, 170))],
+                            });
+                        }
+                        commands.push(PaintCmd::FillRect {
+                            rect: Rect::new(x, y, 18.5, 17.25),
+                            color: Color::rgba(210, 75, 30, 193),
+                            radius: [3.0; 4],
+                            radius_y: [2.0; 4],
+                        });
+                        if nested {
+                            commands.push(PaintCmd::PopFilter);
+                        }
+                        commands.push(PaintCmd::PopClip);
+                        commands.push(PaintCmd::PopFilter);
+                        if transformed {
+                            commands.push(PaintCmd::PopTransform);
+                        }
+                        commands.push(PaintCmd::PopClip);
+                        let mut expected =
+                            Pixmap::new((240.0 * scale) as u32, (184.0 * scale) as u32).unwrap();
+                        expected.fill(SkColor::from_rgba8(23, 51, 89, 160));
+                        let mut actual = expected.clone();
+                        {
+                            let _restore = RestoreFilterSurface(
+                                FULL_FILTER_SURFACE.with(|full| full.replace(true)),
+                            );
+                            replay_commands_inner(
+                                &commands,
+                                &mut expected,
+                                scale,
+                                None,
+                                0.0,
+                                0.0,
+                                None,
+                                None,
+                                None,
+                            );
+                        }
+                        replay_commands_inner(
+                            &commands,
+                            &mut actual,
+                            scale,
+                            None,
+                            0.0,
+                            0.0,
+                            None,
+                            None,
+                            None,
+                        );
+                        assert_eq!(
+                            actual.data(),
+                            expected.data(),
+                            "scale={scale} origin={x},{y} transform={transformed} nested={nested} filters={filters:?}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn shadow_interior_bands_match_single_blit_with_masks_edges_and_dpr() {
+    for scale in [1_u32, 2] {
+        let width = 192 * scale;
+        let height = 160 * scale;
+        let hole = tiny_skia::IntRect::from_ltrb((32 * scale) as i32, (32 * scale) as i32,
+            (160 * scale) as i32, (128 * scale) as i32).unwrap();
+        let mut source = Pixmap::new(width, height).unwrap();
+        for (index, pixel) in source.pixels_mut().iter_mut().enumerate() {
+            let x = (index % width as usize) as i32;
+            let y = (index / width as usize) as i32;
+            let a = if x >= hole.left() && x < hole.right() && y >= hole.top() && y < hole.bottom() {
+                0
+            } else { (index % 255 + 1) as u8 };
+            *pixel = tiny_skia::PremultipliedColorU8::from_rgba(a / 2, a / 3, a / 4, a).unwrap();
+        }
+        let border = Rect::new((hole.left() - 2) as f32 / scale as f32,
+            (hole.top() - 2) as f32 / scale as f32,
+            (hole.width() + 4) as f32 / scale as f32, (hole.height() + 4) as f32 / scale as f32);
+        assert_eq!(shadow_transparent_interior(&source, border, [0.0; 4], [0.0; 4],
+            Transform::from_scale(scale as f32, scale as f32), (0, 0)), Some(hole));
+        let target_w = 240 * scale;
+        let target_h = 220 * scale;
+        let mut mask = tiny_skia::Mask::new(target_w, target_h).unwrap();
+        for (index, value) in mask.data_mut().iter_mut().enumerate() {
+            *value = [0, 1, 96, 193, 254, 255][index % 6];
+        }
+        for clipped in [false, true] {
+            for (x, y) in [(0, 0), (-17, 21), (53, -28), (220, 180)] {
+                let mut expected = Pixmap::new(target_w, target_h).unwrap();
+                expected.fill(SkColor::from_rgba8(75, 90, 110, 170));
+                let mut actual = expected.clone();
+                expected.draw_pixmap(x, y, source.as_ref(), &Default::default(),
+                    Transform::identity(), clipped.then_some(&mask));
+                draw_cached_shadow(&mut actual, &source, x, y, Some(hole), clipped.then_some(&mask));
+                if let Some((index, (a, b))) = actual.pixels().iter()
+                    .zip(expected.pixels()).enumerate().find(|(_, (a, b))| a != b)
+                {
+                    panic!("shadow bands first pixel ({}, {}) actual={a:?} expected={b:?}; DPR={scale} offset={x},{y} clipped={clipped}",
+                        index % target_w as usize, index / target_w as usize);
+                }
+            }
+        }
+        let mut rejected = source.clone();
+        rejected.pixels_mut()[hole.top() as usize * width as usize + hole.left() as usize] =
+            tiny_skia::PremultipliedColorU8::from_rgba(0, 0, 0, 1).unwrap();
+        assert!(shadow_transparent_interior(&rejected, border, [0.0; 4], [0.0; 4],
+            Transform::from_scale(scale as f32, scale as f32), (0, 0)).is_none());
+        assert!(shadow_transparent_interior(&source, border, [0.0; 4], [0.0; 4],
+            Transform::from_rotate(3.0), (0, 0)).is_none());
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn shadow_cache_legacy_frame_exclusion_matches_destination_out() {
+    for color in [SkColor::from_rgba8(0, 0, 0, 180),
+        SkColor::from_rgba8(30, 75, 110, 193), SkColor::TRANSPARENT,
+        SkColor::from_rgba8(210, 75, 30, 255)]
+    {
+        let mut original = Pixmap::new(150, 173).unwrap();
+        original.fill(color);
+        let mut expected = original.clone();
+        let region = tiny_skia::IntRect::from_xywh(3, 3, 144, 167).unwrap();
+        let mut actual = original.clone_rect(region).unwrap();
+        let rect = Rect::new(14.25, 0.0, 60.5, 72.25);
+        clear_outer_shadow_interior(&mut expected, rect, [8.0; 4], [6.0; 4],
+            Transform::from_scale(2.0, 2.0));
+        let expected = expected.clone_rect(region).unwrap();
+        clear_outer_shadow_interior_in_legacy_frame(&mut actual, rect, [8.0; 4], [6.0; 4],
+            Transform::from_row(2.0, 0.0, 0.0, 2.0, -3.0, -3.0), 3).unwrap();
+        if let Some((index, (a, b))) = actual.pixels().iter()
+            .zip(expected.pixels()).enumerate().find(|(_, (a, b))| a != b)
+        {
+            panic!("legacy exclusion first pixel ({}, {}) actual={a:?} expected={b:?} color={color:?}",
+                index % actual.width() as usize, index / actual.width() as usize);
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn shadow_cache_support_padding_matches_old_reference_for_blurs_phases_and_tiles() {
+    struct Restore(bool, bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            ENABLE_SUPPORT_SHADOW_CACHE_PADDING.with(|flag| flag.set(self.0));
+            OLD_SHADOW_CACHE_PADDING.with(|flag| flag.set(self.1));
+        }
+    }
+    let _restore = Restore(
+        ENABLE_SUPPORT_SHADOW_CACHE_PADDING.with(|flag| flag.replace(true)),
+        OLD_SHADOW_CACHE_PADDING.with(|flag| flag.replace(false)),
+    );
+    for scale in [1.0_f32, 2.0] {
+        for blur in [0.001_f32, 0.125, 0.75, 2.0, 12.0, 52.8] {
+            let old_pad = (blur * scale * 4.0 + 4.0).ceil();
+            let new_pad = shadow_cache_padding(blur * scale);
+            assert!(new_pad <= old_pad);
+            assert!(new_pad >= crate::canvas::blur_support(blur * scale).unwrap() as f32 + 2.0);
+            for angle in [0.0_f32, 9.0] {
+                let (sin, cos) = angle.to_radians().sin_cos();
+                for (x, y) in [(0.0, 0.0), (130.1, -4.1), (-20.3, 3.7)] {
+                    SHADOW_RASTER_CACHE.with(|cache| *cache.borrow_mut() = ShadowRasterCache::default());
+                    let ts = Transform::from_row(scale * cos, scale * sin,
+                        -scale * sin, scale * cos, x * scale, y * scale);
+                    let rect = Rect::new(36.25, 42.5, 60.5, 72.25);
+                    let sr = Rect::new(27.25, 47.5, 64.5, 76.25);
+                    let color = Color::rgba(30, 75, 110, 193);
+                    // Reference keeps the old allocation, original coordinates,
+                    // device-axis kernel, and transformed interior subtraction.
+                    let bounds = transformed_bounds_to_viewport(ts, sr, scale).unwrap();
+                    let left = (bounds.x * scale - old_pad).floor();
+                    let top = (bounds.y * scale - old_pad).floor();
+                    let right = ((bounds.x + bounds.w) * scale + old_pad).ceil();
+                    let bottom = ((bounds.y + bounds.h) * scale + old_pad).ceil();
+                    let mut source = Pixmap::new((right - left) as u32, (bottom - top) as u32).unwrap();
+                    let mut raster_ts = ts;
+                    raster_ts.tx -= left;
+                    raster_ts.ty -= top;
+                    let mut paint = Paint::default();
+                    paint.set_color(to_sk_color(&color));
+                    let (rx, ry) = outer_shadow_radii(rect, [8.0; 4], [6.0; 4], 2.0);
+                    let path = rounded_rect_path_corners_xy(sr.x, sr.y, sr.w, sr.h, rx, ry).unwrap();
+                    source.fill_path(&path, &paint, FillRule::Winding, raster_ts, None);
+                    crate::canvas::blur_pixmap(&mut source, blur * scale);
+                    clear_outer_shadow_interior(&mut source, rect, [8.0; 4], [6.0; 4], raster_ts);
+                    let width = (256.0 * scale) as u32;
+                    let height = (192.0 * scale) as u32;
+                    let mut mask = tiny_skia::Mask::new(width, height).unwrap();
+                    for (index, value) in mask.data_mut().iter_mut().enumerate() {
+                        *value = [0, 96, 255][(index + index / width as usize) % 3];
+                    }
+                    let mut expected = Pixmap::new(width, height).unwrap();
+                    expected.fill(SkColor::from_rgba8(75, 90, 110, 170));
+                    expected.draw_pixmap(left as i32, top as i32, source.as_ref(),
+                        &tiny_skia::PixmapPaint::default(), Transform::identity(), Some(&mask));
+                    for (tile_x, tile_y, tile_w, tile_h) in [
+                        (0, 0, 256, 192), (0, 0, 64, 48),
+                        (128, 96, 64, 48), (192, 144, 64, 48),
+                    ] {
+                        let tile_x = tile_x * scale as u32;
+                        let tile_y = tile_y * scale as u32;
+                        let tile_w = tile_w * scale as u32;
+                        let tile_h = tile_h * scale as u32;
+                        let mut target = Pixmap::new(tile_w, tile_h).unwrap();
+                        target.fill(SkColor::from_rgba8(75, 90, 110, 170));
+                        let mut tile_mask = tiny_skia::Mask::new(tile_w, tile_h).unwrap();
+                        for row in 0..tile_h as usize {
+                            let start = (tile_y as usize + row) * width as usize + tile_x as usize;
+                            tile_mask.data_mut()[row * tile_w as usize..(row + 1) * tile_w as usize]
+                                .copy_from_slice(&mask.data()[start..start + tile_w as usize]);
+                        }
+                        let mut tile_ts = ts;
+                        tile_ts.tx -= tile_x as f32;
+                        tile_ts.ty -= tile_y as f32;
+                        let mut baseline = target.clone();
+                        OLD_SHADOW_CACHE_PADDING.with(|flag| flag.set(true));
+                        SHADOW_RASTER_CACHE.with(|cache| *cache.borrow_mut() = ShadowRasterCache::default());
+                        assert!(paint_cached_outer_shadow(&mut baseline, rect, sr, [8.0; 4], [6.0; 4],
+                            blur, 2.0, color, scale, tile_ts, Some(&tile_mask)));
+                        for (index, actual) in baseline.pixels().iter().enumerate() {
+                            let xx = index % tile_w as usize;
+                            let yy = index / tile_w as usize;
+                            let reference = &expected.pixels()[(tile_y as usize + yy) * width as usize + tile_x as usize + xx];
+                            if actual != reference {
+                                panic!("OLD padding baseline first pixel ({xx},{yy}) actual={actual:?} expected={reference:?}; scale={scale} blur={blur} angle={angle} phase={x},{y} tile={tile_x},{tile_y}");
+                            }
+                        }
+                        OLD_SHADOW_CACHE_PADDING.with(|flag| flag.set(false));
+                        SHADOW_RASTER_CACHE.with(|cache| *cache.borrow_mut() = ShadowRasterCache::default());
+                        assert!(paint_cached_outer_shadow(&mut target, rect, sr, [8.0; 4], [6.0; 4],
+                            blur, 2.0, color, scale, tile_ts, Some(&tile_mask)));
+                        for (index, actual) in target.pixels().iter().enumerate() {
+                            let xx = index % tile_w as usize;
+                            let yy = index / tile_w as usize;
+                            let reference = &expected.pixels()[(tile_y as usize + yy) * width as usize + tile_x as usize + xx];
+                            if actual != reference {
+                                panic!("support padding first pixel ({xx},{yy}) actual={actual:?} expected={reference:?}; scale={scale} blur={blur} angle={angle} phase={x},{y} tile={tile_x},{tile_y}");
+                            }
+                        }
+                        SHADOW_RASTER_CACHE.with(|cache| {
+                            let cache = cache.borrow();
+                            assert!(cache.bytes <= ShadowRasterCache::MAX_BYTES);
+                            assert!(cache.entries.len() <= ShadowRasterCache::MAX_ENTRIES);
+                        });
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn shadow_cache_support_padding_preserves_limits_and_admits_smaller_full_inputs() {
+    struct Restore(bool, bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            OLD_SHADOW_CACHE_PADDING.with(|flag| flag.set(self.0));
+            ENABLE_SUPPORT_SHADOW_CACHE_PADDING.with(|flag| flag.set(self.1));
+        }
+    }
+    let _restore = Restore(
+        OLD_SHADOW_CACHE_PADDING.with(|flag| flag.replace(true)),
+        ENABLE_SUPPORT_SHADOW_CACHE_PADDING.with(|flag| flag.replace(true)),
+    );
+    SHADOW_RASTER_CACHE.with(|cache| *cache.borrow_mut() = ShadowRasterCache::default());
+    let mut target = Pixmap::new(256, 192).unwrap();
+    let paint = |target: &mut Pixmap, blur| paint_cached_outer_shadow(target,
+        Rect::new(80.0, 90.0, 300.0, 336.0), Rect::new(62.4, 125.2, 229.6, 265.6),
+        [8.0; 4], [8.0; 4], blur, -35.2, Color::rgba(0, 0, 0, 220), 2.0,
+        Transform::from_scale(2.0, 2.0), None);
+    assert!(!paint(&mut target, 60.0), "old full input should exceed the 8 MiB guard");
+    OLD_SHADOW_CACHE_PADDING.with(|flag| flag.set(false));
+    assert!(paint(&mut target, 60.0), "supported full input should fit the same guard");
+    SHADOW_RASTER_CACHE.with(|cache| {
+        let cache = cache.borrow();
+        assert_eq!(cache.entries.len(), 1);
+        assert!(cache.bytes <= ShadowRasterCache::MAX_ENTRY_BYTES);
+    });
+    let before = target.clone();
+    assert!(!paint(&mut target, 1.0e8));
+    assert!(before.data() == target.data());
+}
+
+#[cfg(test)]
+#[test]
+fn shadow_cache_disjoint_padded_bounds_skip_allocation_and_preserve_edges() {
+    for scale in [1.0_f32, 2.0] {
+        for angle in [0.0_f32, 9.0, -11.0] {
+            let rect = Rect::new(16.25, 20.5, 30.5, 25.25);
+            let sr = Rect::new(14.25, 22.5, 34.5, 29.25);
+            let color = Color::rgba(30, 75, 110, 193);
+            let blur = 3.0;
+            let spread = 2.0;
+            let pad = shadow_cache_padding(blur * scale);
+            let (sin, cos) = angle.to_radians().sin_cos();
+            let phase = Transform::from_row(scale * cos, scale * sin,
+                -scale * sin, scale * cos, 0.25 * scale, 0.375 * scale);
+            let bounds = transformed_bounds_to_viewport(phase, sr, scale).unwrap();
+            let left = (bounds.x * scale - pad).floor();
+            let top = (bounds.y * scale - pad).floor();
+            let right = ((bounds.x + bounds.w) * scale + pad).ceil();
+            let bottom = ((bounds.y + bounds.h) * scale + pad).ceil();
+            let width = (96.0 * scale) as u32;
+            let height = (72.0 * scale) as u32;
+            let cases = [
+                (-right, 0.0, true), (-right + 1.0, 0.0, false),
+                (width as f32 - left, 0.0, true), (width as f32 - left - 1.0, 0.0, false),
+                (0.0, -bottom, true), (0.0, -bottom + 1.0, false),
+                (0.0, height as f32 - top, true), (0.0, height as f32 - top - 1.0, false),
+                (0.0, 0.0, false), (-20.0 * scale, -15.0 * scale, false),
+            ];
+            for clipped in [false, true] {
+                let mut mask = tiny_skia::Mask::new(width, height).unwrap();
+                for (index, value) in mask.data_mut().iter_mut().enumerate() {
+                    *value = [0, 96, 255][(index + index / width as usize) % 3];
+                }
+                for (dx, dy, disjoint) in cases {
+                    SHADOW_RASTER_CACHE.with(|cache| *cache.borrow_mut() = ShadowRasterCache::default());
+                    let mut ts = phase;
+                    ts.tx += dx;
+                    ts.ty += dy;
+                    // Independent full-padded legacy construction, including
+                    // cases that lie entirely outside the destination surface.
+                    let bounds = transformed_bounds_to_viewport(ts, sr, scale).unwrap();
+                    let old_pad = (blur * scale * 4.0 + 4.0).ceil();
+                    let ref_left = (bounds.x * scale - old_pad).floor();
+                    let ref_top = (bounds.y * scale - old_pad).floor();
+                    let ref_right = ((bounds.x + bounds.w) * scale + old_pad).ceil();
+                    let ref_bottom = ((bounds.y + bounds.h) * scale + old_pad).ceil();
+                    let mut source = Pixmap::new((ref_right - ref_left) as u32,
+                        (ref_bottom - ref_top) as u32).unwrap();
+                    let mut local_ts = ts;
+                    local_ts.tx -= ref_left;
+                    local_ts.ty -= ref_top;
+                    let mut paint = Paint::default();
+                    paint.set_color(to_sk_color(&color));
+                    let (rx, ry) = outer_shadow_radii(rect, [5.0; 4], [4.0; 4], spread);
+                    let path = rounded_rect_path_corners_xy(sr.x, sr.y, sr.w, sr.h, rx, ry).unwrap();
+                    source.fill_path(&path, &paint, FillRule::Winding, local_ts, None);
+                    crate::canvas::blur_pixmap(&mut source, blur * scale);
+                    clear_outer_shadow_interior(&mut source, rect, [5.0; 4], [4.0; 4], local_ts);
+                    let mut expected = Pixmap::new(width, height).unwrap();
+                    expected.fill(SkColor::from_rgba8(75, 90, 110, 170));
+                    let mut actual = expected.clone();
+                    expected.draw_pixmap(ref_left as i32, ref_top as i32, source.as_ref(),
+                        &tiny_skia::PixmapPaint::default(), Transform::identity(), clipped.then_some(&mask));
+                    assert!(paint_cached_outer_shadow(&mut actual, rect, sr, [5.0; 4], [4.0; 4],
+                        blur, spread, color, scale, ts, clipped.then_some(&mask)));
+                    if let Some((index, (a, b))) = actual.pixels().iter()
+                        .zip(expected.pixels()).enumerate().find(|(_, (a, b))| a != b)
+                    {
+                        panic!("shadow bounds first pixel ({}, {}) actual={a:?} expected={b:?}; scale={scale} angle={angle} offset={dx},{dy} clipped={clipped}",
+                            index % width as usize, index / width as usize);
+                    }
+                    SHADOW_RASTER_CACHE.with(|cache| {
+                        let cache = cache.borrow();
+                        if disjoint {
+                            assert!(cache.entries.is_empty(), "disjoint effect allocated a cache entry");
+                            assert_eq!(cache.bytes, 0);
+                            assert_eq!(cache.access, 0, "disjoint effect consulted the cache");
+                        } else {
+                            assert_eq!(cache.entries.len(), 1, "one-pixel overlap must not be culled");
+                        }
+                    });
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn row_alpha_bounds_match_flat_reference() {
+    for width in [1, 7, 64, 257] {
+        for height in [1, 3, 17] {
+            for pattern in 0..5 {
+                let mut pixmap = Pixmap::new(width, height).unwrap();
+                for (index, pixel) in pixmap.pixels_mut().iter_mut().enumerate() {
+                    let x = index % width as usize;
+                    let y = index / width as usize;
+                    let nonzero = match pattern {
+                        0 => false,
+                        1 => true,
+                        2 => (index * 37 + 9) % 43 == 0,
+                        3 => y % 3 == 1 && (x == 0 || x + 1 == width as usize),
+                        _ => x + 1 == width as usize && y + 1 == height as usize,
+                    };
+                    let alpha = if nonzero { (index % 255 + 1) as u8 } else { 0 };
+                    *pixel = tiny_skia::PremultipliedColorU8::from_rgba(
+                        alpha / 2, alpha / 3, alpha / 4, alpha,
+                    ).unwrap();
+                }
+                let (mut left, mut top, mut right, mut bottom) = (width, height, 0, 0);
+                for (index, pixel) in pixmap.pixels().iter().enumerate() {
+                    if pixel.alpha() != 0 {
+                        let x = (index % width as usize) as u32;
+                        let y = (index / width as usize) as u32;
+                        left = left.min(x);
+                        top = top.min(y);
+                        right = right.max(x + 1);
+                        bottom = bottom.max(y + 1);
+                    }
+                }
+                let expected = if right == 0 { None } else {
+                    tiny_skia::IntRect::from_ltrb(left as i32, top as i32, right as i32, bottom as i32)
+                };
+                assert_eq!(layer_alpha_region(&pixmap), expected,
+                    "width={width} height={height} pattern={pattern}");
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn shadow_cache_alpha_crop_matches_uncropped_hits_with_clip_and_device_phase() {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            FULL_SHADOW_CACHE_SURFACE.with(|flag| flag.set(self.0));
+        }
+    }
+    let _restore = Restore(FULL_SHADOW_CACHE_SURFACE.with(|flag| flag.replace(false)));
+    for scale in [1.0_f32, 2.0] {
+        for color in [
+            Color::rgba(0, 0, 0, 0),
+            Color::rgba(0, 0, 0, 180),
+            Color::rgba(30, 75, 110, 193),
+        ] {
+            for angle in [0.0_f32, 7.0, -12.0] {
+                for (x, y) in [(0.0, 0.0), (-40.0, -30.0), (150.0, 90.0), (0.25, 0.375)] {
+                    let (sin, cos) = angle.to_radians().sin_cos();
+                    let ts = Transform::from_row(
+                        scale * cos,
+                        scale * sin,
+                        -scale * sin,
+                        scale * cos,
+                        x * scale,
+                        y * scale,
+                    );
+                    let rect = Rect::new(36.25, 42.5, 60.5, 72.25);
+                    let sr = Rect::new(rect.x - 9.0, rect.y + 5.0, rect.w + 4.0, rect.h + 4.0);
+                    let width = (192.0 * scale) as u32;
+                    let height = (128.0 * scale) as u32;
+                    let mut mask = tiny_skia::Mask::new(width, height).unwrap();
+                    for (index, value) in mask.data_mut().iter_mut().enumerate() {
+                        *value = [0, 96, 255][(index + index / width as usize) % 3];
+                    }
+                    for clipped in [false, true] {
+                        let render = |full: bool| {
+                            FULL_SHADOW_CACHE_SURFACE.with(|flag| flag.set(full));
+                            SHADOW_RASTER_CACHE
+                                .with(|cache| *cache.borrow_mut() = ShadowRasterCache::default());
+                            let mut target = Pixmap::new(width, height).unwrap();
+                            target.fill(SkColor::from_rgba8(75, 90, 110, 170));
+                            let paint = |target: &mut Pixmap| {
+                                paint_cached_outer_shadow(
+                                    target,
+                                    rect,
+                                    sr,
+                                    [8.0; 4],
+                                    [6.0; 4],
+                                    12.0,
+                                    2.0,
+                                    color,
+                                    scale,
+                                    ts,
+                                    clipped.then_some(&mask),
+                                )
+                            };
+                            assert!(paint(&mut target));
+                            let first = SHADOW_RASTER_CACHE.with(|cache| {
+                                cache.borrow().entries.values().next().unwrap().0.clone()
+                            });
+                            target.fill(SkColor::from_rgba8(75, 90, 110, 170));
+                            assert!(paint(&mut target));
+                            SHADOW_RASTER_CACHE.with(|cache| {
+                                let cache = cache.borrow();
+                                assert_eq!(cache.entries.len(), 1);
+                                assert!(Arc::ptr_eq(
+                                    &first,
+                                    &cache.entries.values().next().unwrap().0
+                                ));
+                            });
+                            (target, first.data().len())
+                        };
+                        let (expected, full_bytes) = render(true);
+                        let (actual, cropped_bytes) = render(false);
+                        assert!(
+                            cropped_bytes < full_bytes,
+                            "expected transparent padding to be removed"
+                        );
+                        if let Some((index, (a, b))) = actual
+                            .pixels()
+                            .iter()
+                            .zip(expected.pixels())
+                            .enumerate()
+                            .find(|(_, (a, b))| a != b)
+                        {
+                            panic!(
+                                "shadow crop first pixel ({}, {}) actual={a:?} expected={b:?}; scale={scale} angle={angle} offset={x},{y} clipped={clipped} color={color:?}",
+                                index % width as usize,
+                                index / width as usize
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn shadow_key_fingerprint_tracks_exact_phase_and_geometry() {
+    let key = ShadowRasterKey {
+        outer: [0; 4], interior: [0; 4], radii: [0; 8],
+        transform: [1.0f32.to_bits(), 0, 0, 1.0f32.to_bits(), 0, 0],
+        size: [32, 24], blur: 10.0f32.to_bits(), spread: 0, color: [0, 0, 0, 180],
+    };
+    assert_eq!(shadow_key_fingerprint(&key), shadow_key_fingerprint(&key));
+    let mut shifted = key;
+    shifted.transform[4] = 0.25f32.to_bits();
+    assert_ne!(shadow_key_fingerprint(&key), shadow_key_fingerprint(&shifted));
+    let mut resized = key;
+    resized.size[0] += 1;
+    assert_ne!(shadow_key_fingerprint(&key), shadow_key_fingerprint(&resized));
+    let mut recolored = key;
+    recolored.color[3] -= 1;
+    assert_ne!(shadow_key_fingerprint(&key), shadow_key_fingerprint(&recolored));
+}
+
+#[cfg(test)]
+#[test]
+fn shadow_cache_empty_entries_stay_bounded_and_replacements_account_bytes() {
+    let mut cache = ShadowRasterCache::default();
+    let key = ShadowRasterKey {
+        outer: [0; 4],
+        interior: [0; 4],
+        radii: [0; 8],
+        transform: [0; 6],
+        size: [1, 1],
+        blur: 0,
+        spread: 0,
+        color: [0; 4],
+    };
+    for index in 0..ShadowRasterCache::MAX_ENTRIES + 8 {
+        let mut key = key;
+        key.outer[0] = index as u32;
+        let (pixels, offset) = compact_shadow_raster(Pixmap::new(32, 24).unwrap());
+        assert_eq!((pixels.width(), pixels.height()), (1, 1));
+        cache.insert(key, pixels, offset);
+        assert!(cache.entries.len() <= ShadowRasterCache::MAX_ENTRIES);
+        assert!(cache.bytes <= ShadowRasterCache::MAX_BYTES);
+    }
+    let (pixels, offset) = compact_shadow_raster(Pixmap::new(32, 24).unwrap());
+    cache.insert(key, pixels.clone(), offset);
+    cache.insert(key, pixels, offset);
+    let actual_bytes: usize = cache
+        .entries
+        .values()
+        .map(|(pixels, _, _)| pixels.data().len())
+        .sum();
+    assert_eq!(cache.bytes, actual_bytes);
+}
+
+#[cfg(test)]
+#[test]
+#[ignore = "alternating cold/hit microbenchmark; run coordinated in release"]
+fn benchmark_shadow_cache_alpha_crop_alternating_hits() {
+    benchmark_shadow_cache_variants(false, false);
+}
+
+#[cfg(test)]
+#[test]
+#[ignore = "alternating old/support-padding cold/hit benchmark; coordinated release run"]
+fn benchmark_shadow_cache_support_padding_alternating_cold_and_hits() {
+    benchmark_shadow_cache_variants(true, false);
+}
+
+#[cfg(test)]
+#[test]
+#[ignore = "alternating full-blit/interior-band cold/hit benchmark; coordinated release run"]
+fn benchmark_shadow_cache_interior_bands_alternating_cold_and_hits() {
+    benchmark_shadow_cache_variants(false, true);
+}
+
+#[cfg(test)]
+fn benchmark_shadow_cache_variants(padding_ab: bool, interior_ab: bool) {
+    fn median_ms(samples: &[std::time::Duration]) -> f64 {
+        let mut ns: Vec<_> = samples.iter().map(|sample| sample.as_nanos()).collect();
+        ns.sort_unstable();
+        let mid = ns.len() / 2;
+        (ns[mid - 1] + ns[mid]) as f64 / 2_000_000.0
+    }
+    struct Restore(bool, bool, bool, bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            FULL_SHADOW_CACHE_SURFACE.with(|flag| flag.set(self.0));
+            OLD_SHADOW_CACHE_PADDING.with(|flag| flag.set(self.1));
+            ENABLE_SUPPORT_SHADOW_CACHE_PADDING.with(|flag| flag.set(self.2));
+            DISABLE_SHADOW_INTERIOR_BANDS.with(|flag| flag.set(self.3));
+        }
+    }
+    let _restore = Restore(
+        FULL_SHADOW_CACHE_SURFACE.with(|flag| flag.replace(false)),
+        OLD_SHADOW_CACHE_PADDING.with(|flag| flag.replace(false)),
+        ENABLE_SUPPORT_SHADOW_CACHE_PADDING.with(|flag| flag.replace(padding_ab)),
+        DISABLE_SHADOW_INTERIOR_BANDS.with(|flag| flag.replace(!interior_ab)),
+    );
+    let experiment = if interior_ab { "full-blit-vs-interior-bands" }
+        else if padding_ab { "old-vs-support-padding" } else { "full-vs-alpha-crop" };
+    for scale in [1.0_f32, 2.0] {
+        for color in [Color::rgba(0, 0, 0, 220), Color::rgba(30, 75, 110, 193)] {
+            let width = (640.0 * scale) as u32;
+            let height = (480.0 * scale) as u32;
+            let mut mask = tiny_skia::Mask::new(width, height).unwrap();
+            mask.data_mut().fill(193);
+            let rect = Rect::new(80.0, 90.0, 300.0, 336.0);
+            let sr = Rect::new(62.4, 125.2, 229.6, 265.6);
+            let angle = if interior_ab { 0.0_f32 } else { 5.0_f32 };
+            let (sin, cos) = angle.to_radians().sin_cos();
+            let transforms = [0.0, 130.0, 0.25, -64.0].map(|x| {
+                Transform::from_row(
+                    scale * cos,
+                    scale * sin,
+                    -scale * sin,
+                    scale * cos,
+                    x * scale,
+                    0.375 * scale,
+                )
+            });
+            let mut cold_samples = [Vec::new(), Vec::new()];
+            let mut hit_samples = [Vec::new(), Vec::new()];
+            for round in 0..6 {
+                let order = if round % 2 == 0 {
+                    [true, false]
+                } else {
+                    [false, true]
+                };
+                for full in order {
+                    FULL_SHADOW_CACHE_SURFACE.with(|flag| flag.set(!padding_ab && !interior_ab && full));
+                    OLD_SHADOW_CACHE_PADDING.with(|flag| flag.set(padding_ab && full));
+                    DISABLE_SHADOW_INTERIOR_BANDS.with(|flag| flag.set(!interior_ab || full));
+                    SHADOW_RASTER_CACHE
+                        .with(|cache| *cache.borrow_mut() = ShadowRasterCache::default());
+                    let mut target = Pixmap::new(width, height).unwrap();
+                    let paint = |target: &mut Pixmap, ts| {
+                        paint_cached_outer_shadow(
+                            target,
+                            rect,
+                            sr,
+                            [8.0; 4],
+                            [8.0; 4],
+                            52.8,
+                            -35.2,
+                            color,
+                            scale,
+                            ts,
+                            Some(&mask),
+                        )
+                    };
+                    let cold_start = std::time::Instant::now();
+                    for ts in transforms {
+                        assert!(paint(&mut target, ts));
+                    }
+                    let cold_elapsed = cold_start.elapsed();
+                    cold_samples[usize::from(full)].push(cold_elapsed);
+                    let before = SHADOW_RASTER_CACHE.with(|cache| {
+                        if interior_ab && !full {
+                            assert!(cache.borrow().entries.values().all(|(_, _, info)| info.interior.is_some()),
+                                "interior-band benchmark must exercise verified retained holes");
+                        }
+                        cache
+                            .borrow()
+                            .entries
+                            .iter()
+                            .map(|(key, (pixels, _, _))| (*key, pixels.clone()))
+                            .collect::<Vec<_>>()
+                    });
+                    let start = std::time::Instant::now();
+                    for index in 0..64 {
+                        assert!(std::hint::black_box(paint(
+                            &mut target,
+                            transforms[index % transforms.len()]
+                        )));
+                    }
+                    let elapsed = start.elapsed();
+                    hit_samples[usize::from(full)].push(elapsed);
+                    SHADOW_RASTER_CACHE.with(|cache| {
+                        let cache = cache.borrow();
+                        assert_eq!(before.len(), 2, "cold warmup must build two distinct phases");
+                        assert_eq!(cache.entries.len(), before.len());
+                        for (key, pixels) in &before {
+                            assert!(Arc::ptr_eq(pixels, &cache.entries.get(key).unwrap().0),
+                                "benchmark rebuilt a raster instead of timing cache hits");
+                        }
+                        eprintln!("shadow experiment={experiment} scale={scale} color={color:?} round={round} baseline={full} cold_draws=4 cold={cold_elapsed:?} hit_draws=64 hit={elapsed:?} cached_bytes={}", cache.bytes);
+                    });
+                }
+            }
+            for full in [true, false] {
+                let index = usize::from(full);
+                eprintln!("shadow medians experiment={experiment} scale={scale} color={color:?} baseline={full} samples=6 cold_draws=4 cold_ms={:.3} hit_draws=64 hit_ms={:.3}",
+                    median_ms(&cold_samples[index]), median_ms(&hit_samples[index]));
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn filter_input_pool_clears_reuses_and_stays_bounded() {
+    let mut pool = FilterInputPool::default();
+    let mut input = Pixmap::new(64, 48).unwrap();
+    let mut paint = Paint::default();
+    paint.set_color(SkColor::from_rgba8(60, 90, 120, 170));
+    input.fill_rect(
+        SkRect::from_xywh(9.0, 7.0, 13.0, 11.0).unwrap(),
+        &paint,
+        Transform::identity(),
+        None,
+    );
+    let dirty = layer_alpha_region(&input).unwrap();
+    let address = input.data().as_ptr();
+    pool.put(input, Some(dirty));
+    assert!(pool.take(32, 24).is_none());
+    let input = pool.take(64, 48).unwrap();
+    assert_eq!(input.data().as_ptr(), address);
+    assert!(input.data().iter().all(|byte| *byte == 0));
+    assert_eq!(pool.bytes, 0);
+    pool.put(input, None);
+    for _ in 0..4 {
+        pool.put(Pixmap::new(64, 48).unwrap(), None);
+    }
+    assert_eq!(pool.surfaces.len(), FilterInputPool::MAX_SURFACES);
+    assert_eq!(pool.bytes, 64 * 48 * 4 * FilterInputPool::MAX_SURFACES);
+    let mut byte_limited = FilterInputPool::default();
+    for _ in 0..2 {
+        byte_limited.put(Pixmap::new(2048, 1536).unwrap(), None);
+    }
+    assert_eq!(byte_limited.surfaces.len(), 1);
+    assert!(byte_limited.bytes <= FilterInputPool::MAX_BYTES);
+    let before = byte_limited.bytes;
+    byte_limited.put(Pixmap::new(2048, 2049).unwrap(), None);
+    assert_eq!(byte_limited.bytes, before);
+    assert_eq!(byte_limited.surfaces.len(), 1);
+}
+
+#[cfg(test)]
+#[test]
+fn filter_input_pool_matches_fresh_surfaces_for_sequential_nested_and_dirty_filters() {
+    struct Restore(bool, bool, bool, [u64; 3]);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            DISABLE_FILTER_INPUT_POOL.with(|flag| flag.set(self.0));
+            FULL_FILTER_SURFACE.with(|flag| flag.set(self.1));
+            CLONE_FILTER_OPS.with(|flag| flag.set(self.2));
+            FILTER_OPS_WORK.with(|work| work.set(self.3));
+        }
+    }
+    for scale in [1.0, 2.0] {
+        for full in [false, true] {
+            for transformed in [false, true] {
+                for dirty in [None, Some(Rect::new(43.0, 29.0, 69.0, 51.0))] {
+                    let _restore = Restore(
+                        DISABLE_FILTER_INPUT_POOL.with(|flag| flag.replace(false)),
+                        FULL_FILTER_SURFACE.with(|flag| flag.replace(full)),
+                        CLONE_FILTER_OPS.with(|flag| flag.replace(true)),
+                        FILTER_OPS_WORK.with(|work| work.replace([0; 3])),
+                    );
+                    let mut commands = vec![PaintCmd::PushClip {
+                        rect: Rect::new(0.0, 0.0, 192.0, 128.0),
+                        radius: [7.0; 4],
+                        radius_y: [5.0; 4],
+                    }];
+                    if transformed {
+                        commands.push(PaintCmd::PushTransform {
+                            node_id: 1,
+                            transform: [1.0, 0.04, -0.03, 1.0, 1.25, -0.5],
+                        });
+                    }
+                    for stage in 0..6 {
+                        commands.push(PaintCmd::PushFilter {
+                            filters: if stage == 0 {
+                                vec![(1, 0.75, 0.0, 0.0, Color::BLACK)]
+                            } else if stage == 5 {
+                                vec![]
+                            } else {
+                                vec![
+                                    (0, 1.5, 0.0, 0.0, Color::BLACK),
+                                    (9, 2.0, -3.0, 4.0, Color::rgba(20, 40, 60, 150)),
+                                ]
+                            },
+                        });
+                        if stage == 4 {
+                            commands.push(PaintCmd::PushOpacity { alpha: 0.65 });
+                            commands.push(PaintCmd::PushFilter {
+                                filters: vec![(9, 1.0, 2.0, -2.0, Color::BLACK)],
+                            });
+                        }
+                        if stage != 2 {
+                            commands.push(PaintCmd::FillRect {
+                                rect: match stage {
+                                    0 => Rect::new(-2.0, -2.0, 196.0, 132.0),
+                                    1 => Rect::new(12.25, 15.5, 18.5, 12.25),
+                                    3 => Rect::new(80.0, 10.0, 20.0, 20.0),
+                                    4 => Rect::new(145.25, 90.5, 22.5, 16.25),
+                                    _ => Rect::new(-4.0, 72.0, 12.0, 28.0),
+                                },
+                                color: if stage == 3 {
+                                    Color::rgba(0, 0, 0, 0)
+                                } else {
+                                    Color::rgba(210, 75, 30, 193)
+                                },
+                                radius: [3.0; 4],
+                                radius_y: [2.0; 4],
+                            });
+                        }
+                        if stage == 4 {
+                            commands.push(PaintCmd::PopFilter);
+                            commands.push(PaintCmd::PopOpacity);
+                        }
+                        commands.push(PaintCmd::PopFilter);
+                    }
+                    if transformed {
+                        commands.push(PaintCmd::PopTransform);
+                    }
+                    commands.push(PaintCmd::PopClip);
+                    let mut expected =
+                        Pixmap::new((192.0 * scale) as u32, (128.0 * scale) as u32).unwrap();
+                    expected.fill(SkColor::from_rgba8(23, 51, 89, 160));
+                    let mut actual = expected.clone();
+                    let mut borrowed_fresh = expected.clone();
+                    DISABLE_FILTER_INPUT_POOL.with(|flag| flag.set(true));
+                    replay_commands_inner(
+                        &commands,
+                        &mut expected,
+                        scale,
+                        None,
+                        0.25,
+                        0.5,
+                        None,
+                        dirty,
+                        None,
+                    );
+                    assert_eq!(
+                        FILTER_OPS_WORK.with(|work| work.replace([0; 3])),
+                        [7, 6, 10],
+                    );
+                    CLONE_FILTER_OPS.with(|flag| flag.set(false));
+                    replay_commands_inner(
+                        &commands,
+                        &mut borrowed_fresh,
+                        scale,
+                        None,
+                        0.25,
+                        0.5,
+                        None,
+                        dirty,
+                        None,
+                    );
+                    assert_eq!(
+                        FILTER_OPS_WORK.with(|work| work.replace([0; 3])),
+                        [7, 0, 0],
+                    );
+                    assert!(
+                        borrowed_fresh.data() == expected.data(),
+                        "borrowed filter operations changed RGBA: scale={scale} full={full} transformed={transformed} dirty={dirty:?}",
+                    );
+                    DISABLE_FILTER_INPUT_POOL.with(|flag| flag.set(false));
+                    replay_commands_inner(
+                        &commands,
+                        &mut actual,
+                        scale,
+                        None,
+                        0.25,
+                        0.5,
+                        None,
+                        dirty,
+                        None,
+                    );
+                    assert_eq!(
+                        FILTER_OPS_WORK.with(|work| work.replace([0; 3])),
+                        [7, 0, 0],
+                    );
+                    if let Some((index, (a, b))) = actual
+                        .pixels()
+                        .iter()
+                        .zip(expected.pixels())
+                        .enumerate()
+                        .find(|(_, (a, b))| a != b)
+                    {
+                        panic!(
+                            "filter pool first pixel ({}, {}) actual={a:?} expected={b:?}; scale={scale} full={full} transformed={transformed} dirty={dirty:?}",
+                            index % actual.width() as usize,
+                            index / actual.width() as usize
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn bounded_pop_filter_empty_and_invalid_regions() {
+    let mut source = Pixmap::new(240, 184).unwrap();
+    assert!(filter_layer_region(&source, &[]).is_none());
+    source.pixels_mut()[80 * 240 + 100] =
+        tiny_skia::PremultipliedColorU8::from_rgba(30, 40, 50, 120).unwrap();
+    let region = filter_layer_region(
+        &source,
+        &[
+            (9, 3.0, 5.5, -4.5, Color::BLACK),
+            (0, 2.0, 0.0, 0.0, Color::BLACK),
+        ],
+    )
+    .unwrap();
+    assert!(region.width() < source.width() / 2);
+    assert!(region.height() < source.height() / 2);
+    let full = tiny_skia::IntRect::from_xywh(0, 0, 240, 184).unwrap();
+    for filter in [
+        (0, f32::NAN, 0.0, 0.0, Color::BLACK),
+        (9, 1.0, f32::INFINITY, 0.0, Color::BLACK),
+        (10, 1.0, 0.0, 0.0, Color::BLACK),
+        (0, f32::MAX, 0.0, 0.0, Color::BLACK),
+    ] {
+        assert_eq!(filter_layer_region(&source, &[filter]), Some(full));
+    }
+    let commands = [
+        PaintCmd::PushFilter {
+            filters: vec![(9, 2.0, 3.0, 4.0, Color::BLACK)],
+        },
+        PaintCmd::FillRect {
+            rect: Rect::new(20.0, 20.0, 10.0, 10.0),
+            color: Color::rgba(0, 0, 0, 0),
+            radius: [0.0; 4],
+            radius_y: [0.0; 4],
+        },
+        PaintCmd::PopFilter,
+    ];
+    let mut target = source.clone();
+    replay_commands_inner(
+        &commands,
+        &mut target,
+        1.0,
+        None,
+        0.0,
+        0.0,
+        None,
+        None,
+        None,
+    );
+    assert_eq!(target.data(), source.data());
+}
+
+#[cfg(test)]
+#[test]
 fn bounded_backdrop_filter_matches_full_surface() {
-    let mut original = Pixmap::new(96, 72).unwrap();
+    for scale in [1.0, 2.0] {
+    let width = (96.0 * scale) as u32;
+    let height = (72.0 * scale) as u32;
+    let mut original = Pixmap::new(width, height).unwrap();
     for (index, pixel) in original.pixels_mut().iter_mut().enumerate() {
-        let x = index % 96;
-        let y = index / 96;
+        let x = (index % width as usize) as f32 / scale;
+        let y = (index / width as usize) as f32 / scale;
         *pixel = tiny_skia::PremultipliedColorU8::from_rgba(
-            (x * 2) as u8,
-            (y * 3) as u8,
-            ((x + y) * 2) as u8,
+            (x * 2.0) as u8,
+            (y * 3.0) as u8,
+            ((x + y) * 2.0) as u8,
             255,
         )
         .unwrap();
@@ -10069,8 +21413,8 @@ fn bounded_backdrop_filter_matches_full_surface() {
         let mut bounded = original.clone();
         let mut expected = original.clone();
         let mut full_backdrop = expected.clone();
-        apply_pixel_filter(&mut full_backdrop, kind, value);
-        let mask = build_clip_mask(&rect, &[0.0; 4], &[0.0; 4], 96, 72, 1.0, 0.0, 0.0);
+        apply_pixel_filter(&mut full_backdrop, kind, if kind == 0 { value * scale } else { value });
+        let mask = build_clip_mask(&rect, &[0.0; 4], &[0.0; 4], width, height, scale, 0.0, 0.0);
         expected.draw_pixmap(
             0,
             0,
@@ -10087,7 +21431,7 @@ fn bounded_backdrop_filter_matches_full_surface() {
                 filters: vec![(kind, value, 0.0, 0.0, crate::types::Color::BLACK)],
             }],
             &mut bounded,
-            1.0,
+            scale,
             None,
             0.0,
             0.0,
@@ -10095,7 +21439,8 @@ fn bounded_backdrop_filter_matches_full_surface() {
             None,
             None,
         );
-        assert_eq!(bounded.data(), expected.data(), "filter kind {kind}");
+        assert_eq!(bounded.data(), expected.data(), "filter kind {kind} DPR={scale}");
+    }
     }
 }
 
@@ -10340,6 +21685,99 @@ fn transformed_text_origin(ts: &Transform, x: f32, y: f32) -> (f32, f32, f32) {
     (eff_scale, phys_x / eff_scale, phys_y / eff_scale)
 }
 
+#[test]
+fn gauge_css_affine_content_matches_vector_oracle_dpr1_dpr2() {
+    for scale in [1.0, 2.0] {
+        for tiled in [false, true] {
+            for [a, b, c, d, x, y] in [
+                [0.0, 1.0, -1.0, 0.0, 100.0, 10.0],
+                [-1.0, 0.0, 0.0, 1.0, 120.0, 10.0],
+                [2.0, 0.0, 0.0, 1.0, 10.0, 10.0],
+                [1.0, 0.4, 0.5, 1.0, 10.0, 10.0],
+            ] {
+                let mut renderer = crate::Renderer::from_font_system(
+                    crate::layout::inline_layout::cache_test_font_system(false));
+                renderer.use_tiles = tiled;
+                let html = format!("<style>html,body{{margin:0;background:white}}progress{{\
+                    display:block;position:absolute;left:0;top:0;margin:0;padding:0;border:0;\
+                    width:80px;height:20px;accent-color:red;transform-origin:0 0;\
+                    transform:matrix({a},{b},{c},{d},{x},{y})}}</style><progress value=.25></progress>");
+                let mut doc = renderer.load_html_vp(&html, 240.0, 160.0);
+                let mut actual = Pixmap::new((240.0 * scale) as u32, (160.0 * scale) as u32).unwrap();
+                renderer.render(&mut doc, &mut actual, scale);
+                let mut expected = Pixmap::new(actual.width(), actual.height()).unwrap();
+                expected.fill(tiny_skia::Color::WHITE);
+                let mut gauge = crate::widgets::Gauge::new(0.25);
+                gauge.width = 80.0;
+                gauge.height = 20.0;
+                gauge.colors.accent = (255, 0, 0, 255);
+                gauge.paint_with_transform(&mut expected, 0.0, 0.0,
+                    Transform::from_row(a * scale, b * scale, c * scale, d * scale,
+                        x * scale, y * scale), None);
+                let difference = actual.pixels().iter().zip(expected.pixels()).enumerate()
+                    .find(|(_, (a, b))| a != b);
+                assert!(difference.is_none(), "DPR={scale}, tiled={tiled}, matrix={a},{b},{c},{d},{x},{y}: {difference:?}");
+                assert!(actual.pixels().iter().any(|pixel|
+                    pixel.red() > 200 && pixel.green() < 30 && pixel.blue() < 30));
+            }
+        }
+    }
+}
+
+#[test]
+fn gauge_layer_bounds_match_full_reference_and_limit_opacity_composite_work() {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            FULL_GAUGE_LAYER_BOUNDS.with(|flag| flag.set(self.0));
+        }
+    }
+    for scale in [1.0, 2.0] {
+        for extra in ["", "transform:rotate(15deg)",
+            "width:96px;height:35px;overflow:hidden;border-radius:7px",
+            "width:60px;height:18px;overflow:hidden;border-radius:7px;transform:rotate(15deg)",
+            "filter:blur(2px)"] {
+            let mut renderer = crate::Renderer::from_font_system(
+                crate::layout::inline_layout::cache_test_font_system(false));
+            let doc = renderer.load_html_vp(&format!(
+                "<style>html,body{{margin:0;background:white}}#owner{{position:absolute;\
+                left:20.25px;top:20.5px;opacity:.6;{extra}}}progress{{display:block;\
+                margin:0;padding:0;border:0;width:80px;height:20px;accent-color:red}}</style>\
+                <div id=owner><progress value=.6></progress></div>"), 512.0, 384.0);
+            let list = super::display_list_builder::build_display_list(&doc.root, 512.0, 384.0);
+            let mut paint = |full, damage| {
+                let _restore = Restore(FULL_GAUGE_LAYER_BOUNDS.with(|flag| flag.replace(full)));
+                OPACITY_COMPOSITE_PIXELS.with(|count| count.set(0));
+                let mut pixels = Pixmap::new((512.0 * scale) as u32, (384.0 * scale) as u32).unwrap();
+                replay_commands_inner(&list.commands, &mut pixels, scale,
+                    Some((&mut renderer.font_system, &mut renderer.swash_cache)),
+                    0.0, 0.0, None, damage, None);
+                (pixels, OPACITY_COMPOSITE_PIXELS.with(|count| count.get()))
+            };
+            let (reference, full_work) = paint(true, None);
+            let (bounded, bounded_work) = paint(false, None);
+            let difference = bounded.pixels().iter().zip(reference.pixels()).enumerate()
+                .find(|(_, (actual, expected))| actual != expected);
+            assert!(difference.is_none(), "DPR={scale}, {extra}: {difference:?}");
+            assert!(bounded.pixels().iter().any(|pixel|
+                pixel.red() > pixel.green().saturating_add(20)), "gauge must paint: {extra}");
+            if !extra.contains("filter") {
+                assert!(bounded_work * 8 < full_work,
+                    "DPR={scale}, {extra}: bounded={bounded_work}, full={full_work}");
+            }
+            for damage in [Rect::new(19.0, 18.0, 2.0, 24.0),
+                Rect::new(20.25, 20.5, 35.0, 8.0)] {
+                let (reference, _) = paint(true, Some(damage));
+                let (bounded, _) = paint(false, Some(damage));
+                let difference = bounded.pixels().iter().zip(reference.pixels()).enumerate()
+                    .find(|(_, (actual, expected))| actual != expected);
+                assert!(difference.is_none(),
+                    "partial damage: DPR={scale}, {extra}, {damage:?}: {difference:?}");
+            }
+        }
+    }
+}
+
 fn transformed_axis_aligned_rect(ts: &Transform, rect: Rect) -> (f32, Rect) {
     let (scale, x, y) = transformed_text_origin(ts, rect.x, rect.y);
     let sx = (ts.sx * ts.sx + ts.ky * ts.ky).sqrt();
@@ -10350,6 +21788,7 @@ fn transformed_axis_aligned_rect(ts: &Transform, rect: Rect) -> (f32, Rect) {
     )
 }
 
+#[cfg(test)]
 fn build_clip_mask(
     rect: &Rect,
     radius: &[f32; 4],
@@ -10373,12 +21812,12 @@ fn build_clip_mask_with_transform(
     ts: Transform,
 ) -> Option<tiny_skia::Mask> {
     let mut mask = tiny_skia::Mask::new(pw, ph)?;
-    let mut paint = Paint::default();
-    paint.set_color_rgba8(255, 255, 255, 255);
+    // Keep curve control points local so large document offsets do not quantize them.
+    let ts = ts.pre_translate(rect.x, rect.y);
     let max_r = radius[0].max(radius[1]).max(radius[2]).max(radius[3]);
     if max_r > 0.5 {
         if let Some(path) =
-            rounded_rect_path_corners_xy(rect.x, rect.y, rect.w, rect.h, *radius, *radius_y)
+            rounded_rect_path_corners_xy(0.0, 0.0, rect.w, rect.h, *radius, *radius_y)
         {
             mask.fill_path(&path, FillRule::Winding, true, ts);
         }
@@ -10386,7 +21825,7 @@ fn build_clip_mask_with_transform(
         // Simple rect clip
         if let Some(path) = {
             let mut pb = PathBuilder::new();
-            if let Some(r) = SkRect::from_xywh(rect.x, rect.y, rect.w, rect.h) {
+            if let Some(r) = SkRect::from_xywh(0.0, 0.0, rect.w, rect.h) {
                 pb.push_rect(r);
             }
             pb.finish()
@@ -10397,6 +21836,7 @@ fn build_clip_mask_with_transform(
     Some(mask)
 }
 
+#[cfg(test)]
 fn build_viewport_clip_mask(clip: Rect, pw: u32, ph: u32, scale: f32) -> Option<tiny_skia::Mask> {
     if clip.w <= 0.0 || clip.h <= 0.0 {
         return None;
@@ -10424,6 +21864,17 @@ fn simple_clip_contains_viewport(
     ph: u32,
     ts: Transform,
 ) -> bool {
+    simple_clip_contains_device_region(rect, radius, radius_y, ts,
+        [0.0, 0.0, pw as f32, ph as f32])
+}
+
+fn simple_clip_contains_device_region(
+    rect: &Rect,
+    radius: &[f32; 4],
+    radius_y: &[f32; 4],
+    ts: Transform,
+    region: [f32; 4],
+) -> bool {
     if radius.iter().any(|r| *r > 0.5) || radius_y.iter().any(|r| *r > 0.5) {
         return false;
     }
@@ -10448,10 +21899,13 @@ fn simple_clip_contains_viewport(
     {
         return false;
     }
-    rect.x * ts.sx + ts.tx <= 0.0
-        && rect.y * ts.sy + ts.ty <= 0.0
-        && rect.right() * ts.sx + ts.tx >= pw as f32
-        && rect.bottom() * ts.sy + ts.ty >= ph as f32
+    let edges = [rect.x * ts.sx + ts.tx, rect.y * ts.sy + ts.ty,
+        rect.right() * ts.sx + ts.tx, rect.bottom() * ts.sy + ts.ty];
+    edges.iter().all(|value| value.is_finite())
+        && edges[0] <= region[0]
+        && edges[1] <= region[1]
+        && edges[2] >= region[2]
+        && edges[3] >= region[3]
 }
 
 #[test]
@@ -10624,6 +22078,50 @@ fn rounded_rect_path_corners(
     )
 }
 
+#[cfg(test)]
+#[test]
+fn rounded_border_side_splits_track_width_ratio_and_meet() {
+    let path = |side, widths| rounded_rect_side_path(side, 0.0, 0.0, 80.0, 40.0,
+        [10.0; 4], [10.0; 4], widths).unwrap();
+    let start = |path: &tiny_skia::Path| match path.segments().next().unwrap() {
+        tiny_skia::PathSegment::MoveTo(point) => point,
+        _ => panic!("side path must start at its corner split"),
+    };
+    let end = |path: &tiny_skia::Path| path.segments().filter_map(|segment| match segment {
+        tiny_skia::PathSegment::CubicTo(_, _, point) => Some(point),
+        _ => None,
+    }).last().unwrap();
+    let mut previous = start(&path(0, [1.0, 1.0, 1.0, 0.0]));
+    assert_eq!(previous, Point::from_xy(0.0, 10.0));
+    for left in [0.5, 1.0, 2.0, 4.0] {
+        let point = start(&path(0, [1.0, 1.0, 1.0, left]));
+        assert!(point.x > previous.x && point.y < previous.y);
+        previous = point;
+    }
+    for side in 0..4 {
+        let widths = [1.0, 2.0, 3.0, 4.0];
+        let a = end(&path(side, widths));
+        let b = start(&path((side + 1) % 4, widths));
+        assert!((a.x - b.x).abs() < 0.00001 && (a.y - b.y).abs() < 0.00001);
+    }
+}
+
+fn split_border_cubic(curve: [Point; 4], t: f32) -> ([Point; 4], [Point; 4]) {
+    let lerp = |a: Point, b: Point| Point::from_xy(a.x + (b.x - a.x) * t, a.y + (b.y - a.y) * t);
+    let a = lerp(curve[0], curve[1]);
+    let b = lerp(curve[1], curve[2]);
+    let c = lerp(curve[2], curve[3]);
+    let d = lerp(a, b);
+    let e = lerp(b, c);
+    let middle = lerp(d, e);
+    ([curve[0], a, d, middle], [middle, e, c, curve[3]])
+}
+
+fn border_cubic_section(curve: [Point; 4], start: f32, end: f32) -> [Point; 4] {
+    let (prefix, _) = split_border_cubic(curve, end);
+    split_border_cubic(prefix, if end > 0.0 { start / end } else { 0.0 }).1
+}
+
 fn rounded_rect_side_path(
     side: usize,
     x: f32,
@@ -10632,99 +22130,102 @@ fn rounded_rect_side_path(
     h: f32,
     radii_x: [f32; 4],
     radii_y: [f32; 4],
+    widths: [f32; 4],
 ) -> Option<tiny_skia::Path> {
     if w <= 0.0 || h <= 0.0 {
         return None;
     }
-    let ([tl_x, tr_x, br_x, bl_x], [tl_y, tr_y, br_y, bl_y]) =
-        reduce_corner_radii_xy(w, h, radii_x, radii_y);
-    const K: f32 = 0.552_284_8;
-    let mut pb = PathBuilder::new();
-    match side {
-        0 => {
-            pb.move_to(x, y + tl_y);
-            if tl_x > 0.0 || tl_y > 0.0 {
-                pb.cubic_to(x, y + tl_y - tl_y * K, x + tl_x - tl_x * K, y, x + tl_x, y);
-            }
-            pb.line_to(x + w - tr_x, y);
-            if tr_x > 0.0 || tr_y > 0.0 {
-                pb.cubic_to(
-                    x + w - tr_x + tr_x * K,
-                    y,
-                    x + w,
-                    y + tr_y - tr_y * K,
-                    x + w,
-                    y + tr_y,
-                );
-            }
-        }
-        1 => {
-            pb.move_to(x + w - tr_x, y);
-            if tr_x > 0.0 || tr_y > 0.0 {
-                pb.cubic_to(
-                    x + w - tr_x + tr_x * K,
-                    y,
-                    x + w,
-                    y + tr_y - tr_y * K,
-                    x + w,
-                    y + tr_y,
-                );
-            }
-            pb.line_to(x + w, y + h - br_y);
-            if br_x > 0.0 || br_y > 0.0 {
-                pb.cubic_to(
-                    x + w,
-                    y + h - br_y + br_y * K,
-                    x + w - br_x + br_x * K,
-                    y + h,
-                    x + w - br_x,
-                    y + h,
-                );
-            }
-        }
-        2 => {
-            pb.move_to(x + w, y + h - br_y);
-            if br_x > 0.0 || br_y > 0.0 {
-                pb.cubic_to(
-                    x + w,
-                    y + h - br_y + br_y * K,
-                    x + w - br_x + br_x * K,
-                    y + h,
-                    x + w - br_x,
-                    y + h,
-                );
-            }
-            pb.line_to(x + bl_x, y + h);
-            if bl_x > 0.0 || bl_y > 0.0 {
-                pb.cubic_to(
-                    x + bl_x - bl_x * K,
-                    y + h,
-                    x,
-                    y + h - bl_y + bl_y * K,
-                    x,
-                    y + h - bl_y,
-                );
-            }
-        }
-        _ => {
-            pb.move_to(x + bl_x, y + h);
-            if bl_x > 0.0 || bl_y > 0.0 {
-                pb.cubic_to(
-                    x + bl_x - bl_x * K,
-                    y + h,
-                    x,
-                    y + h - bl_y + bl_y * K,
-                    x,
-                    y + h - bl_y,
-                );
-            }
-            pb.line_to(x, y + tl_y);
-            if tl_x > 0.0 || tl_y > 0.0 {
-                pb.cubic_to(x, y + tl_y - tl_y * K, x + tl_x - tl_x * K, y, x + tl_x, y);
-            }
+    let (first, last) = rounded_rect_side_curves(side, x, y, w, h, radii_x, radii_y, widths)?;
+    let mut path = PathBuilder::new();
+    path.move_to(first[0].x, first[0].y);
+    path.cubic_to(first[1].x, first[1].y, first[2].x, first[2].y, first[3].x, first[3].y);
+    path.line_to(last[0].x, last[0].y);
+    path.cubic_to(last[1].x, last[1].y, last[2].x, last[2].y, last[3].x, last[3].y);
+    path.finish()
+}
+
+fn border_corner_radii(
+    width: f32,
+    height: f32,
+    radii_x: [f32; 4],
+    radii_y: [f32; 4],
+) -> ([f32; 4], [f32; 4]) {
+    let (radii_x, radii_y) = square_border_corner_radii(radii_x, radii_y);
+    reduce_corner_radii_xy(width, height, radii_x, radii_y)
+}
+
+fn square_border_corner_radii(
+    mut radii_x: [f32; 4],
+    mut radii_y: [f32; 4],
+) -> ([f32; 4], [f32; 4]) {
+    // A zero axis makes the corner square, including when an inner radius
+    // clamps after subtracting the corresponding border thickness.
+    for corner in 0..4 {
+        if radii_x[corner] <= 0.0 || radii_y[corner] <= 0.0 {
+            radii_x[corner] = 0.0;
+            radii_y[corner] = 0.0;
         }
     }
-    pb.finish()
+    (radii_x, radii_y)
+}
+
+fn rounded_rect_side_curves(
+    side: usize,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    radii_x: [f32; 4],
+    radii_y: [f32; 4],
+    widths: [f32; 4],
+) -> Option<([Point; 4], [Point; 4])> {
+    if w < 0.0 || h < 0.0 || side >= 4 {
+        return None;
+    }
+    let ([tl_x, tr_x, br_x, bl_x], [tl_y, tr_y, br_y, bl_y]) =
+        border_corner_radii(w, h, radii_x, radii_y);
+    let corners = border_corner_curves(Rect::new(x, y, w, h),
+        [tl_x, tr_x, br_x, bl_x], [tl_y, tr_y, br_y, bl_y]);
+    Some(border_side_curves(&corners, side, widths))
+}
+
+fn border_corner_curves(
+    rect: Rect,
+    [tl_x, tr_x, br_x, bl_x]: [f32; 4],
+    [tl_y, tr_y, br_y, bl_y]: [f32; 4],
+) -> [[Point; 4]; 4] {
+    let Rect { x, y, w, h } = rect;
+    const K: f32 = 0.552_284_8;
+    let point = Point::from_xy;
+    // Clockwise quarter curves: TL, TR, BR, BL. A side owns the latter
+    // part of its starting corner and the first part of its ending corner.
+    [
+        [point(x, y + tl_y), point(x, y + tl_y * (1.0 - K)),
+         point(x + tl_x * (1.0 - K), y), point(x + tl_x, y)],
+        [point(x + w - tr_x, y), point(x + w - tr_x * (1.0 - K), y),
+         point(x + w, y + tr_y * (1.0 - K)), point(x + w, y + tr_y)],
+        [point(x + w, y + h - br_y), point(x + w, y + h - br_y * (1.0 - K)),
+         point(x + w - br_x * (1.0 - K), y + h), point(x + w - br_x, y + h)],
+        [point(x + bl_x, y + h), point(x + bl_x * (1.0 - K), y + h),
+         point(x, y + h - bl_y * (1.0 - K)), point(x, y + h - bl_y)],
+    ]
+}
+
+fn border_corner_split(corner: usize, widths: [f32; 4]) -> f32 {
+    let before = widths[(corner + 3) % 4].max(0.0);
+    let after = widths[corner].max(0.0);
+    if before + after > 0.0 { before / (before + after) } else { 0.5 }
+}
+
+fn border_side_curves(
+    corners: &[[Point; 4]; 4],
+    side: usize,
+    widths: [f32; 4],
+) -> ([Point; 4], [Point; 4]) {
+    let next = (side + 1) % 4;
+    let first = border_cubic_section(corners[side], border_corner_split(side, widths), 1.0);
+    let last = border_cubic_section(corners[next], 0.0, border_corner_split(next, widths));
+    (first, last)
 }
 
 fn rounded_rect_path_corners_xy(
@@ -10795,6 +22296,92 @@ pub(crate) fn reduce_corner_radii(w: f32, h: f32, radii: [f32; 4]) -> [f32; 4] {
 #[cfg(test)]
 mod control_cursor_tests {
     use super::*;
+
+    #[test]
+    fn shaped_cache_separates_equal_face_count_databases() {
+        let mut first = crate::layout::inline_layout::cache_test_font_system(true);
+        let mut second = crate::layout::inline_layout::cache_test_font_system(false);
+        let mut reference = crate::layout::inline_layout::cache_test_font_system(false);
+        assert_eq!(first.db().len(), second.db().len());
+        let mut typography = wrapped_typography(1000.0, false);
+        typography.font_family = "Rune Cache Fixture".into();
+        let text = "WWii 123";
+        for scale in [1.0, 2.0] {
+            let extent = |fonts: &mut FontSystem| {
+                painted_control_extent(fonts, text, &typography, 30.0, scale)
+            };
+            let expected = extent(&mut reference);
+            let other = extent(&mut first);
+            assert_ne!(other.0, expected.0, "fixtures must have different advances");
+            assert_eq!(extent(&mut second), expected);
+            assert_eq!(extent(&mut first), other);
+        }
+    }
+
+    #[test]
+    fn shaped_paint_cache_separates_equal_face_count_databases() {
+        let mut first = crate::layout::inline_layout::cache_test_font_system(true);
+        let mut second = crate::layout::inline_layout::cache_test_font_system(false);
+        let mut reference = crate::layout::inline_layout::cache_test_font_system(false);
+        assert_eq!(first.db().len(), second.db().len());
+        for scale in [1.0, 2.0] {
+            let paint = |fonts: &mut FontSystem| {
+                let mut target = Pixmap::new(400, 100).unwrap();
+                let mut glyphs = SwashCache::new();
+                draw_text_cmd(
+                    &mut target,
+                    fonts,
+                    &mut glyphs,
+                    scale,
+                    4.0,
+                    4.0,
+                    "WWii 123",
+                    "Rune Cache Fixture",
+                    20.0,
+                    400,
+                    0,
+                    100.0,
+                    30.0,
+                    &Color::rgba(0, 0, 0, 255),
+                    &Default::default(),
+                    0.0,
+                    0.0,
+                    false,
+                    None,
+                );
+                target
+            };
+            let expected = paint(&mut reference);
+            let _ = paint(&mut first);
+            let actual = paint(&mut second);
+            let first_difference = actual
+                .data()
+                .chunks_exact(4)
+                .zip(expected.data().chunks_exact(4))
+                .position(|(pixel, expected)| pixel != expected);
+            assert_eq!(first_difference, None, "first differing pixel at DPR {scale}");
+        }
+    }
+
+    #[test]
+    fn shaped_cache_rechecks_explicit_font_revision() {
+        let mut fonts = crate::layout::inline_layout::cache_test_font_system(false);
+        let mut typography = wrapped_typography(1000.0, false);
+        typography.font_family = "Rune Cache Fixture".into();
+        let text = "WWii 123";
+        let expected = painted_control_extent(&mut fonts, text, &typography, 30.0, 1.0);
+        SHAPED.with(|cache| {
+            for buffer in cache.borrow_mut().1.values_mut() {
+                buffer.set_text(&mut fonts, "", &Attrs::new(), Shaping::Advanced, None);
+                buffer.shape_until_scroll(&mut fonts, false);
+            }
+        });
+        crate::layout::inline_layout::clear_font_family_caches();
+        assert_eq!(
+            painted_control_extent(&mut fonts, text, &typography, 30.0, 1.0),
+            expected,
+        );
+    }
 
     fn wrapped_typography(
         width: f32,
@@ -10879,6 +22466,9 @@ mod control_cursor_tests {
                     None,
                     None,
                     typography.layout,
+                    typography.font_features.as_deref(),
+                    typography.font_synthesis,
+                    None,
                 );
                 SHAPED.with(|cache| {
                     let cache = cache.borrow();
@@ -10949,6 +22539,8 @@ mod control_cursor_tests {
                 0.0,
                 1.0,
                 None,
+                None,
+                FontSynthesis::default(),
             );
             let run = buffer.layout_runs().next().unwrap();
             let physical = run.glyphs[0].physical((0.0, run.line_y), 1.0);
@@ -10978,6 +22570,7 @@ mod control_cursor_tests {
                 "X",
                 0.0,
                 0.0,
+                (0, 0),
                 0.0,
                 0.0,
                 CTextColor::rgb(0, 0, 0),
@@ -11059,6 +22652,11 @@ mod control_cursor_tests {
         std::thread::spawn(|| {
             let mut fonts = FontSystem::new();
             let typography = super::super::display_list::PlaceholderTypography {
+                text_fill_color: None, text_stroke_width: 0.0, text_stroke_color: None,
+                paint_order: Default::default(),
+                glyph_paint: None,
+                font_features: None,
+                font_synthesis: FontSynthesis::default(),
                 opacity: 1.0,
                 font_size: 20.0,
                 font_weight: 400,
@@ -11071,7 +22669,7 @@ mod control_cursor_tests {
                 word_spacing: 0.0,
                 text_transform: crate::types::TextTransform::None,
                 decoration: Default::default(),
-                shadow: None,
+                shadow: std::sync::Arc::from([]),
                 layout: None,
             };
             for scale in [1.0, 2.0] {

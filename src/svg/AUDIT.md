@@ -5,7 +5,67 @@ Reference material: `data/ecma/svgwg/master`, `data/ecma/csswg-drafts`,
 and `data/wpt/svg`. Review normative requirements and real browser paths,
 not merely element recognition or an empty unsupported-feature report.
 
+## Current Coverage Clarification (2026-10-11)
+
+Closed baseline milestones in `documentation/svgplan.md` do not establish
+complete SVG-standard support. Reinspection of the current source confirms:
+
+- `SvgElementKind` and native filter dispatch still lack turbulence and
+  diffuse/specular lighting primitives. Filter color-space selection is absent.
+- Positioned text and text paths still iterate individual Unicode characters;
+  complete shaped-cluster placement is not implemented.
+- Text-path `spacingAndGlyphs` redistributes character origins without scaling
+  their outlines. Recognizing the attribute is not implementing its full effect.
+- Positive finite `pathLength` now calibrates shape dash/offset distances;
+  positive text-path startOffset uses the same distance calibration, while
+  zero/infinite-distance handling and broader path
+  metrics remain incomplete.
+- `foreignObject` renders a separately constructed HTML document into pixels,
+  rather than a fully integrated live HTML subtree with controls and events.
+
+These are implementation gaps, not merely pending test certification. The
+historical verification below remains scoped to the cases it describes.
+WPT stays deferred until the user authorizes that compliance phase.
+
+Positive finite text-path startOffset calibration is now verified with the
+shared stroke-distance resolver and existing measured index length. Checked
+CSS distances reject trailing garbage; percentages retain their whole-path
+basis. Numeric/pixel/live-mutation regressions and paired GUI horizontal
+placement pass. Text raster/baseline and projected geometry differences remain.
+Current gates pass 476 SVG tests (four ignored), 142 render and 196 animation
+tests; library/Demo/browser checks pass. This closes only that calibration gap.
+
 ## Verified In This Pass
+
+- SVG root-font context is explicit for inline browser paint and participates
+  in retained raster keys; standalone images establish their own root and
+  nested viewports preserve it. Geometry, text sizes, stroke distances and
+  text-path offsets reuse typed CSS lengths with separate em/rem contexts.
+  Shared checked parsing accepts math and rejects trailing garbage, and
+  variable-free values borrow their input. All 270 SVG tests pass (two ignores)
+  and retained raster gates pass 12 (one ignored). GUI reference pairs agree
+  internally; a live HTML root-size change updates inline rem geometry without
+  changing standalone images. Metric-based units, full viewport context and
+  CSS/DOM geometry remain open. See svg_length_context.html in Demo.
+
+- Native text font-size percentages/em/math use a frozen inherited-size basis,
+  not viewport height or losing declarations. The common checked CSS parser
+  preserves invalid-value behavior; SVG unitless sizes parse complete numbers.
+  Zero-size ordinary, positioned and path text omit ink without omitting sized
+  descendants. The SVG suite passes 268 tests (two ignores) and retained raster
+  gates pass 11 (one benchmark ignored). Paired GUI reference regions agree
+  internally; zero-size regions agree with Chrome, but nonzero font rasters and
+  projected text geometry still differ. Root-relative units, shaped clusters
+  and full feature/axis support remain open. See svg_font_sizes.html in Demo.
+
+- Shape stroke dash properties now use shared typed CSS distances, variables,
+  presentation inheritance and feature queries. Font-relative components compute
+  before inheritance; percentages retain the normalized viewport basis. Live
+  changes participate in retained-raster invalidation, and streamed CSS applies
+  before document completion. Nine GUI fixture regions match Chrome pixel-for-
+  pixel, with matching dash/offset readbacks. Path-length calibration, text
+  dashes and full list interpolation remain open; this is not full stroke
+  conformance. See `examples/html/svg_stroke_distances.html` and `cssgaps.md`.
 
 - Linebender's Vello sparkline renders green rather than a black rectangle
   in the release browser. CSS mask declarations, inherited gradient variables,
@@ -99,12 +159,12 @@ not merely element recognition or an empty unsupported-feature report.
 | DOM rebuild | Root escaping and live paint-server/variable mutations are covered; broader mutations remain unverified. | Structural mutation, reference replacement and cache invalidation. |
 | Mixed text | Ordered runs now preserve source order and element-only indices through parsing, projection, painting and cache keys. Native public mutation requires metadata maintenance; full whitespace/addressable-character shaping and positioned chunk anchoring remain incomplete. | Existing Unicode/CDATA/order/position/cache regressions pass; expand live structural mutation and shaped-cluster cases. |
 | Geometry | Exponents/absolute lengths are covered; CSS geometry and viewport units still need integration. | CSS and attribute geometry, units, percentage viewport changes and DOM mutation. |
-| Path metrics | Disconnected subpaths, closure and zero-length segments are covered by the shared measured index. Curve flattening remains fixed-resolution. Stroke dashing ignores pathLength calibration; percentage distances need separate treatment. | Adaptive error bounds, pathLength dash/offset parity and public DOM measurement APIs. |
+| Path metrics | Disconnected subpaths, closure and tiny segments share adaptive chord/control-polygon measurement with f64 accumulation and a relative error budget. Positive finite pathLength calibrates shape dash/offset distances without scaling percentage terms. The raster backend has a separate contour measure; zero/infinite calibration is incomplete. | Raster/metric consistency, arc-conversion accuracy, exact endpoint/cusp tangents, zero/extreme pathLength dash/offset parity and public DOM measurement APIs. |
 | Text shaping | Positioned/path text uses individual characters rather than shaped clusters. | Combining marks, ligatures, RTL/contextual scripts and inherited positioning lists. |
-| Inline text presentation attributes | Native font attributes are applied, then overwritten by DOM computed fonts because common presentation hints omit SVG font-size/family/weight/style. The live 26-unit fixture renders at the inherited default. | Shared cascade mapping with specificity-zero ordering, CSS overrides, relative inheritance, recascade and HTML/foreignObject namespace boundaries. |
+| Inline text presentation attributes | Common presentation hints now include SVG font-size/family/weight/style with unitless lengths, author override ordering, relative inheritance and HTML integration boundaries. Streamed style updates and live font mutation are verified; all 24 GUI font readbacks agree with Chrome. Canvas-backed painting still reduces numeric weights to normal/bold; detached foreignObject fonts/backgrounds and full family grammar remain incomplete. | Preserve cascade/streaming regressions; expand numeric raster weights, full font grammar, standalone context and live HTML subtree integration. |
 | Text length | `spacingAndGlyphs` changes spacing rather than glyph geometry. | WPT textLength cases, positioned text and shaped runs. |
-| Text paths | Single closed-path wrapping and open-path omission are covered. Descendant styles, referenced transforms and side=right path reversal remain incomplete. | Nested tspan styles, transformed references, right-side direction and path mutation. |
-| foreignObject | Detached raster HTML loses live DOM/layout interaction and outer CSS. | Cascading, inherited styles, focus, controls, events and DOM mutation. |
+| Text paths | Single closed-path wrapping, open-path omission and positive finite referenced-path startOffset calibration are covered. Checked CSS distance parsing shares stroke calibration and reuses the measured index length. Zero/extreme calibration, descendant styles, referenced transforms and side=right path reversal remain incomplete. | Nested tspan styles, transformed references, right-side direction, zero/extreme distances and path mutation. |
+| foreignObject | Transparent canvas backing and one renderer for parsing/layout/paint now preserve empty pixels and alpha composition, including cached layers. Five paired GUI alpha regions match Chrome exactly; one SVG reference differs by one channel value. Detached raster HTML still loses live DOM/layout interaction, inherited fonts and outer CSS. | Cascading, inherited styles, focus, controls, events, DOM mutation and resource budgets; retain alpha/cache regressions. |
 | Motion animation | Supplemental transforms and unitless/px coordinate endpoint forms are covered. Relative units and broader DOM integration remain. | Percentage/font-relative coordinates, referenced path transforms and live mutation. |
 | Animation composition | Endpoint accumulation and indefinite-repeat counting are covered. Computed underlying values, path morphing and mixed units remain incomplete. | CSS-based underlying values, compatible path commands and unit interpolation. |
 | Animation DOM | SVG-root timeline controls and geometry DOM bindings remain unverified. | Public browser bindings, pause/seek/resume and measurement methods. |

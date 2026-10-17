@@ -23,6 +23,8 @@ use std::time::Instant;
 pub mod audio_output;
 
 pub(crate) use controls::build_media_element;
+pub(crate) use source::{source_container, SourceContainer};
+pub(crate) use source::is_hls_mime as source_hls_mime;
 pub use tracks::TextTrackInfo;
 pub use webmedia::video::{
     AudioSamples, DecodedMedia, MediaDecodeError, MediaDecoder, MediaMetadata, NullMediaDecoder,
@@ -48,6 +50,15 @@ pub struct MediaElementState {
     pub metadata_loaded: bool,
     pub last_tick: Option<Instant>,
     pub pending_video_frames: VecDeque<VideoFrame>,
+    pub(crate) startup_presentation: Option<StartupPresentation>,
+    pub(crate) presentation_background: bool,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct StartupPresentation {
+    pub source: String,
+    pub pending: bool,
+    pub preview: Option<(u64, std::sync::Arc<Vec<u8>>)>,
 }
 
 impl Default for MediaElementState {
@@ -67,6 +78,8 @@ impl Default for MediaElementState {
             metadata_loaded: false,
             last_tick: None,
             pending_video_frames: VecDeque::new(),
+            startup_presentation: None,
+            presentation_background: false,
         }
     }
 }
@@ -288,32 +301,58 @@ impl Document {
         if self.tag_name(id) != Some("video") {
             return false;
         }
+        self.media_apply_metadata(id, metadata)
+    }
+
+    pub fn media_apply_metadata(&mut self, id: u32, metadata: MediaMetadata) -> bool {
+        if !self.is_media_element(id) {
+            return false;
+        }
         let duration = metadata
             .duration
             .filter(|value| value.is_finite() && *value >= 0.0);
-        let dimensions = metadata.display_dimensions();
-        if duration.is_none() && dimensions.is_none() {
+        let dimensions = (self.tag_name(id) == Some("video"))
+            .then(|| metadata.display_dimensions()).flatten();
+        let audio_format = metadata.sample_rate.is_some_and(|rate| rate > 0)
+            && metadata.channels.is_some_and(|channels| channels > 0);
+        if duration.is_none() && dimensions.is_none() && !audio_format {
             return false;
         }
         let mut duration_changed = false;
+        let mut metadata_arrived = false;
         if let Some(state) = self.ensure_media_state(id) {
             if let Some(duration) = duration {
                 duration_changed = state.duration != Some(duration);
                 state.duration = Some(duration);
             }
+            // Actual metadata must survive subsequent getters on paused preload.
+            metadata_arrived = !state.metadata_loaded;
+            state.metadata_loaded = true;
+            state.ready_state = state.ready_state.max(MEDIA_HAVE_METADATA);
+            if matches!(state.network_state, MEDIA_NETWORK_EMPTY | MEDIA_NETWORK_NO_SOURCE) {
+                state.network_state = MEDIA_NETWORK_IDLE;
+            }
         }
+        let mut dimensions_changed = false;
         if let Some((width, height)) = dimensions {
             if let Some(node) = self.find_webcore_mut(id) {
                 if node.image_width != width || node.image_height != height {
                     node.image_width = width;
                     node.image_height = height;
-                    node.layout.intrinsic_dirty = true;
+                    crate::dom::mark_layout_dirty(node);
+                    dimensions_changed = true;
                 }
             }
+        }
+        if dimensions_changed {
+            crate::dom::propagate_dirty_to_root(&mut self.root, id);
         }
         self.sync_media_render_state(id);
         if duration_changed {
             self.fire_media_event(id, "durationchange");
+        }
+        if metadata_arrived {
+            self.fire_media_event(id, "loadedmetadata");
         }
         self.needs_animation_frame = true;
         true
@@ -325,24 +364,32 @@ impl Document {
             || frame.height == 0
             || !frame.timestamp.is_finite()
             || frame.timestamp < 0.0
-            || u64::from(frame.width) * u64::from(frame.height) * 4 != frame.rgba.len() as u64
+            || !crate::gpu::software::rgba_size_matches(frame.rgba.len(), frame.width, frame.height)
         {
             return false;
         }
         let (display_width, display_height) = frame.display_dimensions();
+        let Ok(surface) = frame.surface() else { return false; };
         let Some(node) = self.find_webcore_mut(id) else {
             return false;
         };
         let dimensions_changed =
             node.image_width != display_width || node.image_height != display_height;
-        node.image_data = Some(frame.rgba);
-        node.image_data_width = frame.width;
-        node.image_data_height = frame.height;
+        (node.image_data_width, node.image_data_height) = surface.dimensions();
+        node.image_data = Some(surface.into_pixels());
         node.image_width = display_width;
         node.image_height = display_height;
         node.svg_document = None;
+        let pixels = node.image_data.as_ref().unwrap().clone();
         if dimensions_changed {
-            node.layout.intrinsic_dirty = true;
+            crate::dom::mark_layout_dirty(node);
+            crate::dom::propagate_dirty_to_root(&mut self.root, id);
+        }
+        if let Some(state) = self.media_states.get_mut(&id)
+            && let Some(startup) = state.startup_presentation.as_mut()
+            && startup.pending
+        {
+            startup.preview = Some((state.seek_revision, pixels));
         }
         self.needs_animation_frame = true;
         true
@@ -358,6 +405,9 @@ impl Document {
         let Some(state) = self.ensure_media_state(id) else {
             return false;
         };
+        let gated = state.startup_presentation.as_ref().is_some_and(|startup| startup.pending);
+        let needs_first_frame = needs_first_frame || gated && state.startup_presentation
+            .as_ref().is_some_and(|startup| startup.preview.is_none());
         if state.pending_video_frames.len() + frames.len() > 8 {
             crate::profile::record_video_backpressure(false, frames.len());
             return false;
@@ -371,7 +421,7 @@ impl Document {
                 || frame.height == 0
                 || !frame.timestamp.is_finite()
                 || frame.timestamp < 0.0
-                || u64::from(frame.width) * u64::from(frame.height) * 4 != frame.rgba.len() as u64
+                || !crate::gpu::software::rgba_size_matches(frame.rgba.len(), frame.width, frame.height)
                 || last_timestamp.is_some_and(|last| frame.timestamp < last)
             {
                 return false;
@@ -383,7 +433,9 @@ impl Document {
             state.pending_video_frames.push_back(frame);
         }
         if needs_first_frame && let Some(frame) = first {
-            state.current_time = frame.timestamp;
+            if !gated {
+                state.current_time = frame.timestamp;
+            }
             if !state.paused {
                 state.last_tick = Some(Instant::now());
             }
@@ -467,6 +519,12 @@ impl Document {
             let duration = state.duration.unwrap_or(f32::INFINITY);
             state.current_time = seconds.min(duration);
             state.seek_revision = state.seek_revision.wrapping_add(1);
+            if let Some(startup) = state.startup_presentation.as_mut()
+                && startup.pending
+            {
+                startup.preview = None;
+                state.pending_video_frames.clear();
+            }
             if crate::profile::media_enabled() {
                 eprintln!("media seek node={id} requested={seconds:.3} target={:.3} revision={} paused={}",
                     state.current_time, state.seek_revision, state.paused);
@@ -520,6 +578,19 @@ impl Document {
     }
 
     pub(crate) fn tick_media_with_external_clocks(&mut self, now: Instant, clocks: &[(u32, f32)]) -> (bool, Vec<u32>) {
+        let (running, presented, _, _) = self.tick_media_with_pixels_inner(now, clocks, false);
+        (running, presented)
+    }
+
+    pub(crate) fn tick_media_with_external_clocks_and_pixels(
+        &mut self, now: Instant, clocks: &[(u32, f32)],
+    ) -> (bool, Vec<u32>, Vec<crate::renderer::CommittedPixelUpdate>, bool) {
+        self.tick_media_with_pixels_inner(now, clocks, true)
+    }
+
+    fn tick_media_with_pixels_inner(
+        &mut self, now: Instant, clocks: &[(u32, f32)], capture: bool,
+    ) -> (bool, Vec<u32>, Vec<crate::renderer::CommittedPixelUpdate>, bool) {
         static TRACE_START: std::sync::OnceLock<Option<Instant>> = std::sync::OnceLock::new();
         let trace_start = TRACE_START.get_or_init(|| {
             std::env::var_os("WEBCORE_TRACE_VIDEO_DELIVERY").map(|_| Instant::now())
@@ -537,6 +608,11 @@ impl Document {
                 continue;
             };
             if state.paused || state.ended {
+                continue;
+            }
+            if state.startup_presentation.as_ref().is_some_and(|startup| startup.pending) {
+                state.last_tick = Some(now);
+                any_playing = true;
                 continue;
             }
             let external_time = clocks.iter().find(|(node_id, time)| *node_id == id && time.is_finite())
@@ -600,18 +676,60 @@ impl Document {
         for id in sync_ids {
             self.sync_media_render_state(id);
         }
-        let presented_ids = video_frames.iter().map(|(id, _)| *id).collect();
+        // Preserve the legacy notification contract. The capturing consumer
+        // reports only accepted publications, never merely decoded/queued work.
+        let mut presented_ids = if capture { Vec::new() }
+            else { video_frames.iter().map(|(id, _)| *id).collect() };
+        let mut captured = Vec::new();
+        let mut complete = true;
         for (id, frame) in video_frames {
-            self.media_present_video_frame(id, frame);
+            let inline = capture && self.find_webcore(id)
+                .is_some_and(|node| !node.external_video_overlay);
+            let before = if inline {
+                self.find_webcore(id).filter(|node| !node.attributes.contains_key("controls"))
+                    .and_then(|node| node.image_data.as_ref().map(|old| (
+                        old.clone(), node.style.clone(), node.layout.content_rect,
+                        node.layout.border_rect, node.attributes.clone(),
+                        [node.image_width, node.image_height, node.image_data_width, node.image_data_height],
+                    )))
+            } else { None };
+            let source = before.as_ref().and_then(|_| self.media_current_src(id));
+            if !self.media_present_video_frame(id, frame) { continue; }
+            if capture { presented_ids.push(id); }
+            if !inline { continue; }
+            let Some((old, style, content, border, attrs, sizes)) = before else {
+                complete = false;
+                continue;
+            };
+            let Some(new) = self.find_webcore(id).and_then(|node| node.image_data.clone()) else {
+                complete = false;
+                continue;
+            };
+            captured.push((id, source, style, content, border, attrs, sizes,
+                crate::renderer::CommittedPixelUpdate { old, new, width: sizes[2], height: sizes[3] }));
         }
 
         for (id, event) in events {
             self.fire_media_event(id, event);
         }
+        let mut pixels = Vec::new();
+        // Event handlers can change the source, styles or even replace a frame.
+        // Validate the accepted slot again after events, before publishing proof.
+        for (id, source, style, content, border, attrs, sizes, update) in captured {
+            let valid = self.find_webcore(id).is_some_and(|node|
+                !node.external_video_overlay && !node.attributes.contains_key("controls")
+                    && std::sync::Arc::ptr_eq(&style, &node.style)
+                    && content == node.layout.content_rect && border == node.layout.border_rect
+                    && attrs == node.attributes
+                    && sizes == [node.image_width, node.image_height, node.image_data_width, node.image_data_height]
+                    && node.image_data.as_ref().is_some_and(|new| std::sync::Arc::ptr_eq(new, &update.new)))
+                && source == self.media_current_src(id);
+            if valid { pixels.push(update); } else { complete = false; }
+        }
         if any_playing {
             self.needs_animation_frame = true;
         }
-        (any_playing, presented_ids)
+        (any_playing, presented_ids, pixels, complete)
     }
 
     fn ensure_media_state(&mut self, id: u32) -> Option<&mut MediaElementState> {
@@ -703,5 +821,95 @@ impl Document {
             return None;
         }
         Some(self.get_attribute(id, name).is_some())
+    }
+}
+
+#[cfg(test)]
+mod inline_video_pixel_tests {
+    use super::*;
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    fn pixels(timestamp: f32, color: [u8; 4]) -> VideoFrame {
+        VideoFrame { presentation_size: None, width: 2, height: 2,
+            rgba: Arc::new(color.repeat(4)), timestamp }
+    }
+
+    fn fixture() -> (Document, u32, Instant, Arc<Vec<u8>>) {
+        let mut doc = crate::html::parse_html("<video id=clip src='test:synthetic' preload=none></video>");
+        let id = doc.get_element_by_id("clip").unwrap();
+        let first = pixels(0.0, [200, 30, 60, 255]);
+        let old = first.rgba.clone();
+        assert!(doc.media_present_video_frame(id, first));
+        assert!(doc.media_play(id));
+        let now = Instant::now();
+        doc.media_states.get_mut(&id).unwrap().last_tick = Some(now);
+        (doc, id, now, old)
+    }
+
+    #[test]
+    fn inline_video_pixels_capture_only_accepted_presentations_not_queued_frames() {
+        let (mut doc, id, now, old) = fixture();
+        let next = pixels(1.0, [20, 70, 230, 130]);
+        let new = next.rgba.clone();
+        assert!(doc.media_queue_video_frames(id, vec![next]));
+        assert!(Arc::ptr_eq(doc.find_webcore(id).unwrap().image_data.as_ref().unwrap(), &old));
+        let (running, presented, updates, complete) = doc.tick_media_with_external_clocks_and_pixels(
+            now + Duration::from_millis(10), &[(id, 0.5)]);
+        assert!(running && complete);
+        assert!(presented.is_empty() && updates.is_empty());
+        assert!(Arc::ptr_eq(doc.find_webcore(id).unwrap().image_data.as_ref().unwrap(), &old));
+
+        let (_, presented, updates, complete) = doc.tick_media_with_external_clocks_and_pixels(
+            now + Duration::from_millis(20), &[(id, 1.0)]);
+        assert!(complete);
+        assert_eq!(presented, vec![id]);
+        assert_eq!(updates.len(), 1);
+        assert!(Arc::ptr_eq(&updates[0].old, &old) && Arc::ptr_eq(&updates[0].new, &new));
+        assert_eq!((updates[0].width, updates[0].height), (2, 2));
+
+        let mut rejected = pixels(1.1, [30, 180, 40, 255]);
+        rejected.rgba = Arc::new(vec![0; 3]);
+        doc.media_states.get_mut(&id).unwrap().pending_video_frames.push_back(rejected.clone());
+        let (_, presented, updates, complete) = doc.tick_media_with_external_clocks_and_pixels(
+            now + Duration::from_millis(30), &[(id, 1.1)]);
+        assert!(complete && presented.is_empty() && updates.is_empty());
+        assert!(Arc::ptr_eq(doc.find_webcore(id).unwrap().image_data.as_ref().unwrap(), &new));
+        doc.media_states.get_mut(&id).unwrap().pending_video_frames.push_back(rejected);
+        let (_, legacy_ids) = doc.tick_media_with_external_clocks(
+            now + Duration::from_millis(40), &[(id, 1.1)]);
+        assert_eq!(legacy_ids, vec![id], "legacy notification semantics remain unchanged");
+    }
+
+    #[test]
+    fn inline_video_pixels_first_dimensions_controls_overlay_and_event_changes_fail_closed() {
+        for mode in 0..8 {
+            let (mut doc, id, now, _) = fixture();
+            let mut next = pixels(1.0, [20, 70, 230, 255]);
+            match mode {
+                0 => doc.find_webcore_mut(id).unwrap().image_data = None,
+                1 => { next.width = 3; next.presentation_size = Some((2.0, 2.0)); next.rgba = Arc::new(vec![255; 24]); },
+                2 => next.presentation_size = Some((3.0, 2.0)),
+                3 => { doc.set_attribute(id, "controls", ""); },
+                4 => doc.find_webcore_mut(id).unwrap().external_video_overlay = true,
+                _ => {
+                    doc.add_event_listener(id, "timeupdate", Box::new(move |_, doc| {
+                        match mode {
+                            5 => { doc.set_attribute(id, "src", "test:replacement"); },
+                            6 => { doc.set_attribute(id, "style", "opacity:.5"); },
+                            _ => { assert!(doc.media_present_video_frame(id, pixels(1.0, [30, 180, 40, 255]))); }
+                        }
+                    }), Default::default());
+                }
+            }
+            // Direct insertion models the accepted presentation, not queue's
+            // first-frame preview publication (which intentionally stays cold).
+            doc.media_states.get_mut(&id).unwrap().pending_video_frames.push_back(next);
+            let (_, presented, updates, complete) = doc.tick_media_with_external_clocks_and_pixels(
+                now + Duration::from_millis(10), &[(id, 1.0)]);
+            assert_eq!(presented, vec![id], "accepted frame mode={mode}");
+            assert!(updates.is_empty(), "unproven payload mode={mode}");
+            assert_eq!(complete, mode == 4, "external overlays are outside the inline batch; mode={mode}");
+        }
     }
 }

@@ -5,7 +5,18 @@ use super::*;
 use crate::css::*;
 use crate::dom::*;
 use crate::html::*;
-use std::collections::{HashMap, HashSet};
+
+const DEFAULT_SCROLLBAR_COLORS: u64 = u64::from_be_bytes([128,128,128,160,128,128,128,40]);
+static SCROLLBAR_COLORS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(DEFAULT_SCROLLBAR_COLORS);
+
+pub(crate) fn set_default_scrollbar_colors(thumb: Color, track: Color) {
+    SCROLLBAR_COLORS.store(u64::from_be_bytes([thumb.r,thumb.g,thumb.b,thumb.a,track.r,track.g,track.b,track.a]), std::sync::atomic::Ordering::Relaxed);
+}
+
+pub(crate) fn default_scrollbar_colors() -> (Color, Color) {
+    let [r,g,b,a,tr,tg,tb,ta] = SCROLLBAR_COLORS.load(std::sync::atomic::Ordering::Relaxed).to_be_bytes();
+    (Color::rgba(r,g,b,a), Color::rgba(tr,tg,tb,ta))
+}
 
 // ─── Per-element scrollbar hit-test ──────────────────────────────────────────
 
@@ -68,36 +79,43 @@ mod tests {
 /// Screen-space position of a node's content area: `cx = cr.x - sx`, `cy = cr.y - sy`.
 ///
 /// Recurses depth-first (children first) so the innermost scrollable element wins.
-/// On hit: optionally jump-scrolls to the click position, then writes a
-/// `ScrollbarDrag` with the matching element scrollbar axis into `drag_out`.
+/// On hit: optionally jump-scrolls and returns the drag and its offset change.
+pub(crate) struct ScrollbarHit {
+    pub drag: ScrollbarDrag,
+    pub scrolled: bool,
+}
+
 pub(crate) fn scrollbar_hit_test(
     node: &mut WebCore,
     screen_x: f32,
     screen_y: f32,
     sx: f32,
     sy: f32,
-    _fallback_sbw: f32,
-    drag_out: &mut Option<ScrollbarDrag>,
-) -> bool {
-    if matches!(node.style.display, Display::None) {
-        return false;
+    sticky_offsets: &std::collections::HashMap<u32, (f32, f32)>,
+) -> Option<ScrollbarHit> {
+    if matches!(node.used_display(), Display::None) {
+        return None;
     }
 
+    let offset = sticky_offsets
+        .get(&node.node_id)
+        .copied()
+        .unwrap_or_default();
+    let (sx, sy) = (sx - offset.0, sy - offset.1);
     // Children are rendered with the parent's scroll added.
     let child_sx = sx + node.layout.scroll_left;
     let child_sy = sy + node.layout.scroll_top;
 
     for child in node.children.iter_mut() {
-        if scrollbar_hit_test(
+        if let Some(hit) = scrollbar_hit_test(
             child,
             screen_x,
             screen_y,
             child_sx,
             child_sy,
-            _fallback_sbw,
-            drag_out,
+            sticky_offsets,
         ) {
-            return true;
+            return Some(hit);
         }
     }
 
@@ -106,11 +124,12 @@ pub(crate) fn scrollbar_hit_test(
     let prx = pr.x - sx;
     let pry = pr.y - sy;
 
-    let show_v = node.style.overflow_y == Overflow::Scroll
-        || (node.style.overflow_y == Overflow::Auto && node.layout.scroll_height > cr.h);
+    let overflow = node.used_overflow();
+    let show_v = overflow.1 == Overflow::Scroll
+        || (overflow.1 == Overflow::Auto && node.layout.scroll_height > cr.h);
     let scrollport_w = node.scrollport_content_width();
-    let show_h = node.style.overflow_x == Overflow::Scroll
-        || (node.style.overflow_x == Overflow::Auto && node.layout.scroll_width > scrollport_w);
+    let show_h = overflow.0 == Overflow::Scroll
+        || (overflow.0 == Overflow::Auto && node.layout.scroll_width > scrollport_w);
     let sbw = node.style.scrollbar_width_px();
     if show_v && sbw > 0.0 {
         // Scrollbar is at the right edge of the padding box (matches draw_scrollbars).
@@ -136,6 +155,7 @@ pub(crate) fn scrollbar_hit_test(
                 0.0
             };
             let local_y = screen_y - pry;
+            let before = node.layout.scroll_top;
 
             // Jump-scroll if click is outside the thumb.
             if !(local_y >= thumb_y && local_y < thumb_y + thumb_h) {
@@ -143,14 +163,16 @@ pub(crate) fn scrollbar_hit_test(
                 node.layout.scroll_top = (new_thumb_y * scroll_per_px).clamp(0.0, max_s);
             }
 
-            *drag_out = Some(ScrollbarDrag {
-                kind: ScrollbarDragKind::ElementVertical(node.node_id),
-                start_mouse_x: screen_x,
-                start_mouse_y: screen_y,
-                start_scroll: node.layout.scroll_top,
-                scroll_per_px,
+            return Some(ScrollbarHit {
+                drag: ScrollbarDrag {
+                    kind: ScrollbarDragKind::ElementVertical(node.node_id),
+                    start_mouse_x: screen_x,
+                    start_mouse_y: screen_y,
+                    start_scroll: node.layout.scroll_top,
+                    scroll_per_px,
+                },
+                scrolled: (node.layout.scroll_top - before).abs() > 0.01,
             });
-            return true;
         }
     }
 
@@ -182,22 +204,25 @@ pub(crate) fn scrollbar_hit_test(
                 0.0
             };
             let local_x = screen_x - track_x;
+            let before = node.layout.scroll_left;
 
             if !(local_x >= thumb_x && local_x < thumb_x + thumb_w) {
                 let new_thumb_x = (local_x - thumb_w * 0.5).clamp(0.0, track_w - thumb_w);
                 node.layout.scroll_left = (new_thumb_x * scroll_per_px).clamp(0.0, max_s);
             }
 
-            *drag_out = Some(ScrollbarDrag {
-                kind: ScrollbarDragKind::ElementHorizontal(node.node_id),
-                start_mouse_x: screen_x,
-                start_mouse_y: screen_y,
-                start_scroll: node.layout.scroll_left,
-                scroll_per_px,
+            return Some(ScrollbarHit {
+                drag: ScrollbarDrag {
+                    kind: ScrollbarDragKind::ElementHorizontal(node.node_id),
+                    start_mouse_x: screen_x,
+                    start_mouse_y: screen_y,
+                    start_scroll: node.layout.scroll_left,
+                    scroll_per_px,
+                },
+                scrolled: (node.layout.scroll_left - before).abs() > 0.01,
             });
-            return true;
         }
     }
 
-    false
+    None
 }

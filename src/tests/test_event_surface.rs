@@ -14,6 +14,153 @@ fn doc_with(html: &str) -> crate::Document {
     parse_html(html)
 }
 
+type BoundaryLog = Arc<Mutex<Vec<(String, u32, u32)>>>;
+
+fn boundary_fixture() -> (crate::Document, [u32; 6], BoundaryLog) {
+    let mut doc = doc_with(
+        "<style>body{margin:0}#outer{position:relative;width:320px;height:160px}#left,#right{position:absolute;top:10px;width:140px;height:100px}#left{left:10px}#right{left:170px}button{position:absolute;top:10px;width:40px;height:30px}#a,#c{left:10px}#b{left:70px}</style><div id=outer><div id=left><button id=a>A</button><button id=b>B</button></div><div id=right><button id=c>C</button></div></div>",
+    );
+    let ids =
+        ["outer", "left", "a", "b", "right", "c"].map(|name| doc.get_element_by_id(name).unwrap());
+    let mut engine = crate::layout::LayoutEngine::new();
+    engine.viewport_h = 200.0;
+    engine.layout(&mut doc, 360.0);
+    let log: BoundaryLog = Arc::new(Mutex::new(Vec::new()));
+    for id in ids {
+        for kind in ["mouseenter", "mouseleave", "pointerenter", "pointerleave"] {
+            let log = log.clone();
+            doc.add_event_listener(
+                id,
+                kind,
+                Box::new(move |event, _| {
+                    assert!(!event.bubbles);
+                    assert_eq!(event.target, event.current_target);
+                    log.lock().unwrap().push((
+                        event.event_type.clone(),
+                        event.target,
+                        event.related_target,
+                    ));
+                }),
+                ListenerOptions::default(),
+            );
+        }
+    }
+    (doc, ids, log)
+}
+
+fn boundary_move(doc: &mut crate::Document, id: u32) {
+    let rect = doc.get_node(id).unwrap().layout.border_rect;
+    doc.process_mouse_event(
+        crate::dom::HtmlEventType::MouseMove,
+        (rect.x + rect.w / 2.0, rect.y + rect.h / 2.0),
+        0,
+    );
+    assert_eq!(doc.hovered_box, id);
+}
+
+fn assert_boundary_log(log: &BoundaryLog, leaves: &[u32], enters: &[u32], old: u32, new: u32) {
+    let actual = std::mem::take(&mut *log.lock().unwrap());
+    let mut expected = Vec::new();
+    for &id in leaves {
+        expected.push(("mouseleave".to_string(), id, new));
+        expected.push(("pointerleave".to_string(), id, new));
+    }
+    for &id in enters {
+        expected.push(("mouseenter".to_string(), id, old));
+        expected.push(("pointerenter".to_string(), id, old));
+    }
+    assert_eq!(actual, expected);
+}
+
+#[test]
+fn pointer_boundary_ancestors_exclude_shared_prefix_and_preserve_order() {
+    let (mut doc, [outer, left, a, b, right, c], log) = boundary_fixture();
+    boundary_move(&mut doc, a);
+    assert_boundary_log(&log, &[], &[outer, left, a], 0, a);
+    boundary_move(&mut doc, b);
+    assert_boundary_log(&log, &[a], &[b], a, b);
+    boundary_move(&mut doc, c);
+    assert_boundary_log(&log, &[b, left], &[right, c], b, c);
+    boundary_move(&mut doc, c);
+    assert!(
+        log.lock().unwrap().is_empty(),
+        "unchanged moves must not redispatch boundaries"
+    );
+    doc.leave_pointer();
+    assert_boundary_log(&log, &[c, right, outer], &[], c, 0);
+    assert_eq!(doc.hovered_box, 0);
+    doc.leave_pointer();
+    assert!(log.lock().unwrap().is_empty());
+}
+
+#[test]
+fn pointer_boundary_child_to_ancestor_only_leaves_child() {
+    let (mut doc, [outer, left, a, _, _, _], log) = boundary_fixture();
+    boundary_move(&mut doc, a);
+    assert_boundary_log(&log, &[], &[outer, left, a], 0, a);
+    boundary_move(&mut doc, left);
+    assert_boundary_log(&log, &[a], &[], a, left);
+    boundary_move(&mut doc, a);
+    assert_boundary_log(&log, &[], &[a], left, a);
+}
+
+#[test]
+fn ancestor_boundary_events_use_common_capture_and_keep_old_hover_during_dispatch() {
+    let (mut doc, [outer, left, a, _, _, _], _) = boundary_fixture();
+    let captured = Arc::new(Mutex::new(Vec::new()));
+    for kind in ["mouseenter", "pointerenter", "mouseleave", "pointerleave"] {
+        let captured = captured.clone();
+        doc.add_event_listener(
+            outer,
+            kind,
+            Box::new(move |event, doc| {
+                captured.lock().unwrap().push((
+                    event.event_type.clone(),
+                    event.target,
+                    event.related_target,
+                    doc.hovered_box,
+                ));
+            }),
+            ListenerOptions {
+                capture: true,
+                ..Default::default()
+            },
+        );
+    }
+    boundary_move(&mut doc, a);
+    let mut expected = Vec::new();
+    for id in [outer, left, a] {
+        expected.push(("mouseenter".to_string(), id, 0, 0));
+        expected.push(("pointerenter".to_string(), id, 0, 0));
+    }
+    assert_eq!(*captured.lock().unwrap(), expected);
+    captured.lock().unwrap().clear();
+    doc.leave_pointer();
+    expected.clear();
+    for id in [a, left, outer] {
+        expected.push(("mouseleave".to_string(), id, 0, a));
+        expected.push(("pointerleave".to_string(), id, 0, a));
+    }
+    assert_eq!(*captured.lock().unwrap(), expected);
+}
+
+#[test]
+fn ancestor_leave_keeps_svg_mouse_and_pointer_triggers() {
+    let mut doc = doc_with(
+        r#"<svg id="icon"><rect id="box" width="10" height="10"><animate attributeName="x" values="0;10" begin="mouseleave" dur="2s"/><animate attributeName="y" values="0;10" begin="pointerleave" dur="2s"/></rect></svg>"#,
+    );
+    let id = doc.get_element_by_id("box").unwrap();
+    let svg = doc.get_element_by_id("icon").unwrap();
+    doc.hovered_box = id;
+    assert!(doc.leave_pointer());
+    let controls = &doc.get_node(svg).unwrap().svg_animation_controls;
+    assert_eq!(controls.len(), 2);
+    assert_eq!(controls[0].0, vec![0, 0]);
+    assert_eq!(controls[1].0, vec![0, 1]);
+    doc.leave_pointer();
+    assert_eq!(doc.get_node(svg).unwrap().svg_animation_controls.len(), 2);
+}
+
 // ─── Event handler IDL attributes ───────────────────────────────────────────
 
 #[test]

@@ -388,17 +388,30 @@ impl Document {
         if !url.has_fragment || url.fragment.is_empty() {
             return 0;
         }
-        let fragment = decode_fragment(&url.fragment);
-        if let Some(id) = self.get_element_by_id(&fragment) {
-            return id;
-        }
-        let mut target = 0;
-        crate::Document::walk_all(&self.root, &mut |node| {
-            if target == 0 && node.tag == "a" && node.attributes.get("name") == Some(&fragment) {
-                target = node.node_id;
-            }
-        });
-        target
+        // HTML's indicated-part algorithm tries the literal fragment first.
+        // Each pass prefers IDs over legacy names, even if the anchor is earlier.
+        let elements = self.get_elements_by_tag_name("*");
+        let find = |fragment: &str| {
+            elements
+                .iter()
+                .copied()
+                .find(|&id| self.get_attribute_ns(id, "", "id").as_deref() == Some(fragment))
+                .or_else(|| {
+                    elements.iter().copied().find(|&id| {
+                        // Parsed HTML uses the implicit HTML namespace.
+                        let html_namespace = self
+                            .namespace_uri(id)
+                            .as_deref()
+                            .is_none_or(|ns| ns == crate::dom::HTML_NAMESPACE);
+                        self.local_name(id) == "a"
+                            && html_namespace
+                            && self.get_attribute_ns(id, "", "name").as_deref() == Some(fragment)
+                    })
+                })
+        };
+        find(&url.fragment)
+            .or_else(|| find(&decode_fragment(&url.fragment)))
+            .unwrap_or(0)
     }
 }
 

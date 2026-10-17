@@ -3,9 +3,35 @@
 // Provides BiDi resolution, text measurement, and line-breaking logic.
 // Uses the `unicode-bidi` crate for UAX#9 algorithm.
 
-use crate::layout::inline_layout::{InlineItem, InlineItemKind, measure_text_width};
+use crate::layout::inline_layout::{InlineItem, measure_text_width};
 use crate::types::*;
 use unicode_bidi::{BidiClass, BidiInfo, Level};
+
+#[cfg(test)]
+mod ascii_bidi_work {
+    use std::cell::Cell;
+    thread_local! {
+        pub(super) static BASELINE: Cell<bool> = const { Cell::new(false) };
+        // ASCII checks/input bytes, analyzers/input bytes, skips, normalized allocations/bytes.
+        static WORK: Cell<[usize; 7]> = const { Cell::new([0; 7]) };
+    }
+    pub(super) fn record(index: usize, amount: usize) {
+        WORK.with(|work| { let mut counts = work.get(); counts[index] += amount; work.set(counts); });
+    }
+    pub(super) fn measure<T>(baseline: bool, run: impl FnOnce() -> T) -> (T, [usize; 7]) {
+        struct Restore(bool, [usize; 7]);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                BASELINE.with(|value| value.set(self.0));
+                WORK.with(|value| value.set(self.1));
+            }
+        }
+        let _restore = Restore(BASELINE.with(|value| value.replace(baseline)),
+            WORK.with(|value| value.replace([0; 7])));
+        let result = run();
+        (result, WORK.with(|value| value.get()))
+    }
+}
 
 // ─── BiDi: paragraph direction detection ─────────────────────────────────────
 
@@ -13,6 +39,8 @@ use unicode_bidi::{BidiClass, BidiInfo, Level};
 /// Mirrors LayoutEngine::DetectParagraphDirection in C++.
 pub fn detect_paragraph_direction(text: &str) -> Direction {
     // Use unicode-bidi's auto-detection (scans for first strong char)
+    #[cfg(test)]
+    { ascii_bidi_work::record(2, 1); ascii_bidi_work::record(3, text.len()); }
     let bidi = BidiInfo::new(text, None);
     if let Some(para) = bidi.paragraphs.first() {
         if para.level.is_rtl() {
@@ -112,11 +140,32 @@ pub fn resolve_bidi_line(
         return;
     }
     let line_text_raw = &text[byte_start..byte_end];
+    #[cfg(test)]
+    let baseline = ascii_bidi_work::BASELINE.with(|value| value.get());
+    #[cfg(not(test))]
+    let baseline = false;
+    // ASCII has no R/AL/AN or embedding/isolate controls. With an LTR
+    // (including plaintext's ASCII auto) base, the oracle emits no segments.
+    if !baseline && para_dir == Direction::LTR
+        && !matches!(unicode_bidi, UnicodeBidi::Override | UnicodeBidi::IsolateOverride)
+        && {
+            #[cfg(test)]
+            { ascii_bidi_work::record(0, 1); ascii_bidi_work::record(1, line_text_raw.len()); }
+            line_text_raw.is_ascii()
+        }
+    {
+        #[cfg(test)]
+        ascii_bidi_work::record(4, 1);
+        line.visual_segments.clear();
+        return;
+    }
     // Normalize raw newlines (from HTML source formatting) to spaces so that
     // unicode-bidi doesn't treat them as paragraph separators (bidi type B),
     // which would produce incorrect embedding levels for subsequent RTL characters.
     let line_text_owned: String;
     let line_text: &str = if line_text_raw.contains('\n') || line_text_raw.contains('\r') {
+        #[cfg(test)]
+        { ascii_bidi_work::record(5, 1); ascii_bidi_work::record(6, line_text_raw.len()); }
         line_text_owned = line_text_raw
             .chars()
             .map(|c| if matches!(c, '\n' | '\r') { ' ' } else { c })
@@ -141,6 +190,8 @@ pub fn resolve_bidi_line(
         Direction::LTR => Level::ltr(),
         Direction::RTL => Level::rtl(),
     });
+    #[cfg(test)]
+    { ascii_bidi_work::record(2, 1); ascii_bidi_work::record(3, line_text.len()); }
     let bidi = BidiInfo::new(line_text, para_level);
     if bidi.paragraphs.is_empty() {
         line.visual_segments.clear();
@@ -287,9 +338,9 @@ pub fn is_breakable_after(ch: char) -> bool {
 // ─── Check for <br> at an inline item position ───────────────────────────────
 
 /// Return true if `items[idx]` is a forced line break.
-/// In the Rust system <br> emits `InlineItemKind::Break` directly.
+/// DOM breaks and preserved text newlines both terminate the current line.
 pub fn is_break_item(items: &[InlineItem], idx: usize) -> bool {
-    idx < items.len() && matches!(items[idx].kind, InlineItemKind::Break)
+    idx < items.len() && items[idx].is_forced_break()
 }
 
 // ─── Text measurement ─────────────────────────────────────────────────────────
@@ -478,4 +529,171 @@ pub fn floor_char_boundary(s: &str, mut idx: usize) -> usize {
         idx -= 1;
     }
     idx
+}
+
+#[cfg(test)]
+mod ascii_ltr_bidi_tests {
+    use super::*;
+
+    const MODES: [UnicodeBidi; 6] = [UnicodeBidi::Normal, UnicodeBidi::Embed,
+        UnicodeBidi::Isolate, UnicodeBidi::Plaintext, UnicodeBidi::Override, UnicodeBidi::IsolateOverride];
+
+    fn seed(start: usize, length: usize) -> LayoutLine {
+        LayoutLine { text_start: start, text_length: length, x: 12.0, y: 24.0,
+            width: 90.0, height: 20.0, char_x: vec![-0.0, 3.5, 19.0],
+            char_x_key: 0x12345678, visual_segments: vec![VisualSegment {
+                logical_start: start, length, level: 1, x: 7.0, width: 9.0,
+            }], ..Default::default() }
+    }
+
+    fn parity(text: &str, direction: Direction, mode: UnicodeBidi) {
+        // Non-ASCII material outside the selected range must not prevent an
+        // ASCII line's admission. The seeded old segments must be cleared.
+        let wrapped = format!("\u{e9}{text}\u{e9}");
+        let line = seed(2, text.len());
+        let mut old = line.clone();
+        let mut new = line;
+        let (_, before) = ascii_bidi_work::measure(true,
+            || resolve_bidi_line(&wrapped, &mut old, direction, mode));
+        let (_, after) = ascii_bidi_work::measure(false,
+            || resolve_bidi_line(&wrapped, &mut new, direction, mode));
+        assert_eq!(format!("{new:?}"), format!("{old:?}"),
+            "text={text:?}, direction={direction:?}, mode={mode:?}");
+        assert_eq!(new.char_x.iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
+            vec![(-0.0f32).to_bits(), 3.5f32.to_bits(), 19.0f32.to_bits()]);
+        assert_eq!(new.char_x_key, 0x12345678);
+        let eligible = !text.is_empty() && text.is_ascii() && direction == Direction::LTR
+            && !matches!(mode, UnicodeBidi::Override | UnicodeBidi::IsolateOverride);
+        let checked = !text.is_empty() && direction == Direction::LTR
+            && !matches!(mode, UnicodeBidi::Override | UnicodeBidi::IsolateOverride);
+        assert_eq!(after[0], usize::from(checked));
+        assert_eq!(after[1], if checked { text.len() } else { 0 });
+        assert_eq!(after[4], usize::from(eligible));
+        if eligible {
+            let analyzers = if mode == UnicodeBidi::Plaintext { 2 } else { 1 };
+            assert_eq!((before[2], before[3]), (analyzers, analyzers * text.len()));
+            assert_eq!((after[2], after[3], after[5], after[6]), (0, 0, 0, 0));
+            let normalizes = text.contains('\n') || text.contains('\r');
+            assert_eq!(before[5], usize::from(normalizes));
+            assert_eq!(before[6], if normalizes { text.len() } else { 0 });
+            assert!(new.visual_segments.is_empty());
+        } else {
+            assert_eq!(&after[2..4], &before[2..4], "analyzer fallback must be unchanged");
+            assert_eq!(&after[5..7], &before[5..7], "normalization fallback must be unchanged");
+        }
+    }
+
+    #[test]
+    fn ascii_ltr_bidi_all_ascii_bytes_controls_modes_and_base_directions() {
+        for byte in 0..=127u8 {
+            let single = String::from_utf8(vec![byte]).unwrap();
+            let surrounded = format!("Az9 {single} +12,345.67 $%-/ End");
+            for direction in [Direction::LTR, Direction::RTL] {
+                for mode in MODES {
+                    parity(&single, direction, mode);
+                    parity(&surrounded, direction, mode);
+                }
+            }
+        }
+        let all = String::from_utf8((0..=127u8).collect()).unwrap();
+        for text in ["", all.as_str(), "\0\t\u{b}\u{c}\u{1c}\u{1d}\u{1e}\u{1f}\x7f",
+            "abc\r\ndef\n\r123", "123 +456 $% ,.-_", "()[]{}<> + -"] {
+            for direction in [Direction::LTR, Direction::RTL] {
+                for mode in MODES { parity(text, direction, mode); }
+            }
+        }
+    }
+
+    #[test]
+    fn ascii_ltr_bidi_every_ascii_pair_matches_unicode_bidi_oracle() {
+        for a in 0..=127u8 {
+            for b in 0..=127u8 {
+                let text = String::from_utf8(vec![a, b]).unwrap();
+                parity(&text, Direction::LTR, UnicodeBidi::Normal);
+                parity(&text, Direction::LTR, UnicodeBidi::Plaintext);
+            }
+        }
+    }
+
+    #[test]
+    fn ascii_ltr_bidi_unicode_and_invalid_ranges_keep_existing_fallback() {
+        for text in ["a\u{301}", "a\u{5d0}1", "a\u{627}1", "a\u{202e}123\u{202c}",
+            "a\u{2067}123\u{2069}", "a\u{2068}123\u{2069}", "a\u{200e}b", "\u{a0}"] {
+            for direction in [Direction::LTR, Direction::RTL] {
+                for mode in MODES { parity(text, direction, mode); }
+            }
+        }
+        for (text, start, length) in [("abc", 0, 0), ("abc", 0, 4), ("\u{e9}abc", 1, 1)] {
+            let mut old = seed(start, length);
+            let mut new = old.clone();
+            let (_, before) = ascii_bidi_work::measure(true,
+                || resolve_bidi_line(text, &mut old, Direction::LTR, UnicodeBidi::Normal));
+            let (_, after) = ascii_bidi_work::measure(false,
+                || resolve_bidi_line(text, &mut new, Direction::LTR, UnicodeBidi::Normal));
+            assert_eq!(format!("{old:?}"), format!("{new:?}"));
+            assert_eq!(before, [0; 7]);
+            assert_eq!(after, [0; 7]);
+        }
+    }
+
+    fn assert_tree(a: &WebCore, b: &WebCore) -> usize {
+        assert_eq!((&a.tag, &a.text, a.children.len()), (&b.tag, &b.text, b.children.len()));
+        assert_eq!(a.layout.content_rect, b.layout.content_rect);
+        assert_eq!(a.layout.border_rect, b.layout.border_rect);
+        assert_eq!(a.layout.box_fragments, b.layout.box_fragments);
+        assert_eq!(a.layout.line_cache.len(), b.layout.line_cache.len());
+        let mut carets = 0;
+        for (a, b) in a.layout.line_cache.iter().zip(&b.layout.line_cache) {
+            assert_eq!((a.text_start, a.text_length, a.has_clamped_continuation),
+                (b.text_start, b.text_length, b.has_clamped_continuation));
+            assert_eq!([a.x, a.y, a.width, a.height, a.ascent, a.descent,
+                a.extra_space_per_word, a.text_x_offset].map(f32::to_bits),
+                [b.x, b.y, b.width, b.height, b.ascent, b.descent,
+                b.extra_space_per_word, b.text_x_offset].map(f32::to_bits));
+            assert_eq!(a.char_x.iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
+                b.char_x.iter().map(|x| x.to_bits()).collect::<Vec<_>>());
+            assert_eq!(format!("{:?}", a.visual_segments), format!("{:?}", b.visual_segments));
+            carets += a.char_x.len();
+        }
+        carets + a.children.iter().zip(&b.children).map(|(a, b)| assert_tree(a, b)).sum::<usize>()
+    }
+
+    #[test]
+    fn ascii_ltr_bidi_real_layout_retains_exact_carets_segments_and_pixels() {
+        for scale in [1.0, 2.0] {
+            let mut renderer = crate::Renderer::from_font_system(
+                crate::layout::inline_layout::cache_test_font_system(false));
+            for width in [96.0, 320.0] {
+                for (direction, mode) in [("ltr", "normal"), ("ltr", "plaintext"),
+                    ("rtl", "normal"), ("ltr", "bidi-override"), ("rtl", "bidi-override")] {
+                    let html = format!("<style>body{{margin:0;background:white;color:black;font:16px/20px 'Rune Cache Fixture'}}p{{margin:0;direction:{direction};unicode-bidi:{mode}}}</style><p>Alpha 123 +45,67.8 USD / labels and wrapping words <span>styled text</span> tail.</p>");
+                    let mut run = |baseline| {
+                        let mut doc = crate::parse_html(&html);
+                        doc.device_pixel_ratio = scale;
+                        doc.reevaluate_stylesheet_media(width, 400.0);
+                        let mut engine = crate::layout::LayoutEngine::new();
+                        engine.viewport_h = 400.0;
+                        engine.scale = scale;
+                        engine.font_system = Some(&mut renderer.font_system);
+                        let (_, work) = ascii_bidi_work::measure(baseline, || engine.layout(&mut doc, width));
+                        let mut pixels = tiny_skia::Pixmap::new((width * scale) as u32, (400.0 * scale) as u32).unwrap();
+                        renderer.invalidate_display_list();
+                        renderer.render_in_viewport(&mut doc, &mut pixels, scale, Some((width, 400.0)));
+                        (doc, pixels, work)
+                    };
+                    let (old, old_pixels, before) = run(true);
+                    let (new, new_pixels, after) = run(false);
+                    assert!(assert_tree(&old.root, &new.root) > 20, "real caret payload required");
+                    assert!(old_pixels.pixels().iter().any(|pixel| pixel.red() < 80));
+                    assert_eq!(old_pixels.data(), new_pixels.data());
+                    if direction == "ltr" && matches!(mode, "normal" | "plaintext") {
+                        let per_line = if mode == "plaintext" { 2 } else { 1 };
+                        assert!(after[4] > 0);
+                        assert_eq!(before[2] - after[2], per_line * after[4]);
+                        assert_eq!(before[3] - after[3], per_line * after[1]);
+                    }
+                }
+            }
+        }
+    }
 }

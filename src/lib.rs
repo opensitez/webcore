@@ -17,6 +17,15 @@ static CSS_IMPORT_POOL: std::sync::LazyLock<rayon::ThreadPool> = std::sync::Lazy
         .expect("webcore CSS import pool")
 });
 
+// `rayon::spawn` inherits an I/O caller's pool and can starve these drains.
+static CSS_PARSE_POOL: std::sync::LazyLock<rayon::ThreadPool> = std::sync::LazyLock::new(|| {
+    rayon::ThreadPoolBuilder::new()
+        .num_threads(resource_pool_threads(2, 4))
+        .thread_name(|i| format!("webcore-css-parse-{i}"))
+        .build()
+        .expect("webcore CSS parse pool")
+});
+
 static IMAGE_RESOURCE_POOL: std::sync::LazyLock<rayon::ThreadPool> =
     std::sync::LazyLock::new(|| {
         rayon::ThreadPoolBuilder::new()
@@ -80,8 +89,7 @@ impl ParsedCssCache {
         Some(sheet)
     }
 
-    fn insert(&mut self, key: String, sheet: std::sync::Arc<css::Stylesheet>) {
-        let bytes = stylesheet_cache_bytes(&sheet).saturating_add(key.len());
+    fn insert(&mut self, key: String, sheet: std::sync::Arc<css::Stylesheet>, bytes: usize) {
         if bytes > PARSED_CSS_CACHE_MAX_BYTES {
             return;
         }
@@ -127,6 +135,269 @@ static PARSED_CSS_CACHE: std::sync::LazyLock<std::sync::Mutex<ParsedCssCache>> =
 struct CssParseState {
     result: std::sync::Mutex<Option<std::sync::Arc<css::Stylesheet>>>,
     done: std::sync::Condvar,
+    subscribers: std::sync::Mutex<CssParseSubscribers>,
+    delivery: std::sync::Arc<std::sync::Mutex<CssDeliveryQueue>>,
+}
+
+#[derive(Default)]
+struct CssDeliveryQueue {
+    pending: std::collections::VecDeque<CssDelivery>,
+    running: bool,
+}
+
+struct CssDelivery {
+    sheet: std::sync::Arc<css::Stylesheet>,
+    targets: Vec<(CssParseSubscriber, types::StylesheetUpdateKind)>,
+}
+
+impl CssDelivery {
+    fn can_merge(&self, targets: &[(CssParseSubscriber, types::StylesheetUpdateKind)]) -> bool {
+        self.targets.len() == targets.len() && self.targets.iter().zip(targets).all(|((old, old_kind), (new, new_kind))| {
+            *old_kind == types::StylesheetUpdateKind::Fragment
+                && *new_kind == types::StylesheetUpdateKind::Fragment
+                && old.slot == new.slot && old.url == new.url && old.media == new.media
+                && matches!((&old.sender, &new.sender), (StylesheetSender::Bounded(old), StylesheetSender::Bounded(new))
+                    if std::sync::Arc::ptr_eq(old, new))
+                && match (&old.wake, &new.wake) {
+                    (None, None) => true,
+                    (Some(old), Some(new)) => std::sync::Arc::ptr_eq(old, new),
+                    _ => false,
+                }
+        })
+    }
+
+    fn send(self) {
+        let mut targets = self.targets.into_iter();
+        let mut sheet = Some(self.sheet);
+        while let Some((target, kind)) = targets.next() {
+            let owned = if targets.len() == 0 {
+                std::sync::Arc::try_unwrap(sheet.take().unwrap())
+                    .unwrap_or_else(|shared| (*shared).clone())
+            } else {
+                (**sheet.as_ref().unwrap()).clone()
+            };
+            let mut update = types::PendingStylesheetResult::fragment(
+                target.slot, target.url, owned, target.media,
+            );
+            update.kind = kind;
+            update.prepare_owned_copies();
+            send_stylesheet_update(&target.sender, update, target.wake.as_ref());
+        }
+    }
+}
+
+const MAX_CSS_PARSE_SUBSCRIBERS: usize = 64;
+
+#[derive(Default)]
+struct CssParseSubscribers {
+    entries: Vec<CssParseSubscriber>,
+    emitted: bool,
+}
+
+#[derive(Clone)]
+struct CssParseSubscriber {
+    slot: usize,
+    sender: StylesheetSender,
+    url: String,
+    media: String,
+    late: bool,
+    wake: Option<StylesheetWake>,
+}
+
+pub(crate) type StylesheetWake = std::sync::Arc<dyn Fn() + Send + Sync>;
+
+#[derive(Clone)]
+pub(crate) enum StylesheetSender {
+    Unbounded(std::sync::mpsc::Sender<types::PendingStylesheetResult>),
+    Bounded(std::sync::Arc<std::sync::mpsc::SyncSender<types::PendingStylesheetResult>>),
+    Published(std::sync::Arc<css::publication::StylesheetPublication>),
+}
+
+impl From<std::sync::Arc<css::publication::StylesheetPublication>> for StylesheetSender {
+    fn from(publication: std::sync::Arc<css::publication::StylesheetPublication>) -> Self {
+        Self::Published(publication)
+    }
+}
+
+impl StylesheetSender {
+    fn send(&self, update: types::PendingStylesheetResult) -> Result<(), std::sync::mpsc::SendError<types::PendingStylesheetResult>> {
+        match self {
+            Self::Unbounded(sender) => sender.send(update),
+            Self::Bounded(sender) => sender.send(update),
+            Self::Published(publication) => { publication.publish(update); Ok(()) }
+        }
+    }
+
+    fn complete(&self, slot: usize, url: &str) {
+        if let Self::Published(publication) = self { publication.complete(slot, url); }
+    }
+}
+
+impl From<std::sync::mpsc::Sender<types::PendingStylesheetResult>> for StylesheetSender {
+    fn from(sender: std::sync::mpsc::Sender<types::PendingStylesheetResult>) -> Self {
+        Self::Unbounded(sender)
+    }
+}
+
+impl From<std::sync::Arc<std::sync::mpsc::SyncSender<types::PendingStylesheetResult>>> for StylesheetSender {
+    fn from(sender: std::sync::Arc<std::sync::mpsc::SyncSender<types::PendingStylesheetResult>>) -> Self {
+        Self::Bounded(sender)
+    }
+}
+
+fn send_stylesheet_update(
+    sender: &StylesheetSender,
+    update: types::PendingStylesheetResult,
+    wake: Option<&StylesheetWake>,
+) -> bool {
+    let sent = sender.send(update);
+    if sent.is_ok() {
+        wake_stylesheet_subscriber(wake);
+    }
+    sent.is_ok()
+}
+
+fn wake_stylesheet_subscriber(wake: Option<&StylesheetWake>) {
+    if let Some(wake) = wake {
+        // Host notification must not unwind through owner cleanup or Rayon.
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| wake()));
+    }
+}
+
+impl CssParseState {
+    fn new() -> Self {
+        Self {
+            result: std::sync::Mutex::new(None),
+            done: std::sync::Condvar::new(),
+            subscribers: std::sync::Mutex::new(CssParseSubscribers::default()),
+            delivery: std::sync::Arc::new(std::sync::Mutex::new(CssDeliveryQueue::default())),
+        }
+    }
+
+    fn queue_delivery(
+        &self,
+        sheet: std::sync::Arc<css::Stylesheet>,
+        mut targets: Vec<(CssParseSubscriber, types::StylesheetUpdateKind)>,
+    ) {
+        targets.retain(|(target, kind)| {
+            if matches!(target.sender, StylesheetSender::Published(_)) {
+                let mut update = types::PendingStylesheetResult::fragment(
+                    target.slot, target.url.clone(), (*sheet).clone(), target.media.clone());
+                update.kind = *kind;
+                send_stylesheet_update(&target.sender, update, target.wake.as_ref());
+                false
+            } else { true }
+        });
+        if targets.is_empty() {
+            return;
+        }
+        let mut queue = self.delivery.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(last) = queue.pending.back_mut().filter(|last| last.can_merge(&targets)) {
+            // Merge only unpublished adjacent fragments with identical recipients.
+            // A replacement or subscriber change remains an ordered boundary.
+            std::sync::Arc::make_mut(&mut last.sheet).append_fragment(
+                std::sync::Arc::try_unwrap(sheet).unwrap_or_else(|shared| (*shared).clone()));
+        } else {
+            queue.pending.push_back(CssDelivery { sheet, targets });
+        }
+        if queue.running {
+            return;
+        }
+        queue.running = true;
+        drop(queue);
+        let delivery = self.delivery.clone();
+        // One drain per parse owner keeps fragments and replacements ordered.
+        CSS_PARSE_POOL.spawn(move || loop {
+            let work = {
+                let mut queue = delivery.lock().unwrap_or_else(|e| e.into_inner());
+                match queue.pending.pop_front() {
+                    Some(work) => work,
+                    None => {
+                        queue.running = false;
+                        return;
+                    }
+                }
+            };
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| work.send()));
+        });
+    }
+
+    fn emit_fragment(&self, sheet: &css::Stylesheet) {
+        let targets = {
+            let mut subscribers = self.subscribers.lock().unwrap_or_else(|e| e.into_inner());
+            subscribers.emitted = true;
+            subscribers.entries.iter().filter(|entry| !entry.late)
+                .map(|entry| (entry.clone(), types::StylesheetUpdateKind::Fragment))
+                .collect::<Vec<_>>()
+        };
+        // No coordinator lock is held while cloning sheets or delivering updates.
+        if !targets.is_empty() {
+            self.queue_delivery(std::sync::Arc::new(sheet.clone()), targets);
+        }
+    }
+}
+
+struct CssParseOwner {
+    key: String,
+    state: std::sync::Arc<CssParseState>,
+    completed: bool,
+}
+
+impl CssParseOwner {
+    fn complete(&mut self, mut sheet: std::sync::Arc<css::Stylesheet>, replace: bool) {
+        // Finished streamed sheets no longer need rule-assembly growth capacity.
+        if sheet.rules.capacity() > sheet.rules.len()
+            && let Some(sheet) = std::sync::Arc::get_mut(&mut sheet)
+        {
+            sheet.rules.shrink_to_fit();
+        }
+        let bytes = stylesheet_cache_bytes(&sheet).saturating_add(self.key.len());
+        let mut in_flight = CSS_PARSE_IN_FLIGHT.lock().unwrap_or_else(|e| e.into_inner());
+        let owns_entry = in_flight.get(&self.key)
+            .is_some_and(|owner| std::sync::Arc::ptr_eq(owner, &self.state));
+        if owns_entry && stylesheet_has_content(&sheet) {
+            if let Ok(mut cache) = PARSED_CSS_CACHE.lock() {
+                cache.insert(self.key.clone(), sheet.clone(), bytes);
+            }
+        }
+        *self.state.result.lock().unwrap_or_else(|e| e.into_inner()) = Some(sheet.clone());
+        let (subscribers, emitted) = {
+            let mut guard = self.state.subscribers.lock().unwrap_or_else(|e| e.into_inner());
+            (std::mem::take(&mut guard.entries), guard.emitted)
+        };
+        if owns_entry {
+            in_flight.remove(&self.key);
+        }
+        self.completed = true;
+        drop(in_flight);
+        self.state.done.notify_all();
+        let mut targets = Vec::new();
+        let mut publications = Vec::new();
+        for subscriber in subscribers {
+            if matches!(subscriber.sender, StylesheetSender::Published(_)) {
+                publications.push((subscriber.sender.clone(), subscriber.slot, subscriber.url.clone(), subscriber.wake.clone()));
+            }
+            if subscriber.late || replace {
+                targets.push((subscriber, types::StylesheetUpdateKind::Replace));
+            } else if !emitted {
+                targets.push((subscriber, types::StylesheetUpdateKind::Fragment));
+            }
+        }
+        self.state.queue_delivery(sheet, targets);
+        for (sender, slot, url, wake) in publications {
+            sender.complete(slot, &url);
+            wake_stylesheet_subscriber(wake.as_ref());
+        }
+    }
+}
+
+impl Drop for CssParseOwner {
+    fn drop(&mut self) {
+        if !self.completed {
+            // Wake synchronous followers and replace any partial subscriber output.
+            self.complete(std::sync::Arc::new(css::Stylesheet::default()), true);
+        }
+    }
 }
 
 static CSS_PARSE_IN_FLIGHT: std::sync::LazyLock<
@@ -135,7 +406,10 @@ static CSS_PARSE_IN_FLIGHT: std::sync::LazyLock<
 
 fn stylesheet_cache_bytes(sheet: &css::Stylesheet) -> usize {
     let string_bytes = |s: &String| std::mem::size_of::<String>().saturating_add(s.capacity());
-    let mut bytes = std::mem::size_of::<css::Stylesheet>()
+    let mut bytes = css::grid_parse::prepared_grid_template_heap_bytes(sheet.rules.iter()
+        .flat_map(|rule| rule.compiled_decls.iter().chain(rule.compiled_important.iter()))
+        .map(|(_, value)| value))
+        .saturating_add(std::mem::size_of::<css::Stylesheet>())
         .saturating_add(
             sheet
                 .rules
@@ -224,27 +498,589 @@ fn resource_pool_threads(min: usize, max: usize) -> usize {
         .clamp(min, max)
 }
 
+#[cfg(test)]
+thread_local! {
+    static CSS_RESOURCE_TASKS_ENQUEUED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 pub(crate) fn spawn_css_resource_task(task: impl FnOnce() + Send + 'static) {
+    #[cfg(test)]
+    CSS_RESOURCE_TASKS_ENQUEUED.with(|count| count.set(count.get() + 1));
     CSS_RESOURCE_POOL.spawn(task);
 }
 
 pub(crate) fn spawn_image_resource_task(task: impl FnOnce() + Send + 'static) {
-    IMAGE_RESOURCE_POOL.spawn(task);
+    spawn_image_resource_task_with_priority(ResourceTaskPriority::Visible, task);
+}
+
+pub(crate) fn spawn_image_resource_task_with_priority(
+    priority: ResourceTaskPriority,
+    task: impl FnOnce() + Send + 'static,
+) -> ResourceTaskHandle {
+    IMAGE_RESOURCE_SCHEDULER.enqueue(priority, task)
 }
 
 pub(crate) fn spawn_animation_decode_task(task: impl FnOnce() + Send + 'static) {
     ANIMATION_DECODE_POOL.spawn(task);
 }
 
-pub(crate) fn spawn_font_resource_task(task: impl FnOnce() + Send + 'static) {
-    FONT_RESOURCE_POOL.spawn(task);
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum ResourceTaskPriority {
+    Background,
+    Visible,
+}
+
+pub(crate) type FontResourcePriority = ResourceTaskPriority;
+
+struct QueuedResourceTask {
+    id: u64,
+    priority: ResourceTaskPriority,
+    run: Box<dyn FnOnce() + Send>,
+}
+
+#[derive(Default)]
+struct ResourceTaskQueue {
+    pending: std::collections::VecDeque<QueuedResourceTask>,
+    next_id: u64,
+    active: usize,
+    background_active: usize,
+    visible_streak: usize,
+}
+
+impl ResourceTaskQueue {
+    fn reprioritize(&mut self, updates: &std::collections::HashMap<u64, ResourceTaskPriority>) {
+        for task in &mut self.pending {
+            if let Some(priority) = updates.get(&task.id) {
+                task.priority = *priority;
+            }
+        }
+    }
+
+    fn take_next(&mut self, capacity: usize) -> Option<QueuedResourceTask> {
+        if self.active >= capacity { return None; }
+        let visible = self.pending.iter()
+            .position(|task| task.priority == ResourceTaskPriority::Visible);
+        let background = self.pending.iter()
+            .position(|task| task.priority == ResourceTaskPriority::Background);
+        // Keep one worker free so slow background fetch/decode cannot occupy
+        // every slot before an on-screen resource arrives.
+        // At most `capacity` visible admissions between background opportunities.
+        let index = match visible {
+            Some(_) if self.visible_streak >= capacity
+                && self.background_active < capacity.saturating_sub(1)
+                && background.is_some() => background.unwrap(),
+            Some(index) => index,
+            None if self.background_active < capacity.saturating_sub(1) => 0,
+            None => return None,
+        };
+        let task = self.pending.remove(index)?;
+        self.active += 1;
+        self.background_active += usize::from(task.priority == ResourceTaskPriority::Background);
+        self.visible_streak = if task.priority == ResourceTaskPriority::Visible {
+            self.visible_streak.saturating_add(1).min(capacity)
+        } else { 0 };
+        Some(task)
+    }
+}
+
+struct ResourceTaskScheduler {
+    queue: std::sync::Mutex<ResourceTaskQueue>,
+    capacity: usize,
+    pool: &'static rayon::ThreadPool,
+    panic_reported: std::sync::atomic::AtomicBool,
+}
+
+/// Balance an already-incremented document counter on completion or unwind.
+pub(crate) struct ResourceInFlightGuard(pub(crate) std::sync::Arc<std::sync::atomic::AtomicUsize>);
+
+impl Drop for ResourceInFlightGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+static FONT_RESOURCE_SCHEDULER: std::sync::LazyLock<std::sync::Arc<ResourceTaskScheduler>> =
+    std::sync::LazyLock::new(|| std::sync::Arc::new(ResourceTaskScheduler {
+        queue: std::sync::Mutex::new(ResourceTaskQueue::default()),
+        capacity: resource_pool_threads(2, 4),
+        pool: &FONT_RESOURCE_POOL,
+        panic_reported: std::sync::atomic::AtomicBool::new(false),
+    }));
+
+static IMAGE_RESOURCE_SCHEDULER: std::sync::LazyLock<std::sync::Arc<ResourceTaskScheduler>> =
+    std::sync::LazyLock::new(|| std::sync::Arc::new(ResourceTaskScheduler {
+        queue: std::sync::Mutex::new(ResourceTaskQueue::default()),
+        capacity: resource_pool_threads(4, 8),
+        pool: &IMAGE_RESOURCE_POOL,
+        panic_reported: std::sync::atomic::AtomicBool::new(false),
+    }));
+
+#[derive(Clone)]
+pub(crate) struct ResourceTaskHandle {
+    scheduler: std::sync::Weak<ResourceTaskScheduler>,
+    id: u64,
+}
+
+pub(crate) type FontResourceTaskHandle = ResourceTaskHandle;
+
+impl ResourceTaskHandle {
+    #[cfg(test)]
+    pub(crate) fn queued_priority_for_test(&self) -> Option<ResourceTaskPriority> {
+        let scheduler = self.scheduler.upgrade()?;
+        let queue = scheduler.queue.lock().ok()?;
+        queue.pending.iter().find(|task| task.id == self.id).map(|task| task.priority)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn remove_queued_for_test(&self) {
+        if let Some(scheduler) = self.scheduler.upgrade() {
+            scheduler.queue.lock().unwrap().pending.retain(|task| task.id != self.id);
+        }
+    }
+
+    pub(crate) fn promote(&self) {
+        let Some(scheduler) = self.scheduler.upgrade() else { return; };
+        if let Ok(mut queue) = scheduler.queue.lock() {
+            if let Some(task) = queue.pending.iter_mut().find(|task| task.id == self.id) {
+                task.priority = ResourceTaskPriority::Visible;
+            }
+        }
+        scheduler.dispatch();
+    }
+}
+
+impl ResourceTaskScheduler {
+    fn enqueue(
+        self: &std::sync::Arc<Self>,
+        priority: ResourceTaskPriority,
+        task: impl FnOnce() + Send + 'static,
+    ) -> ResourceTaskHandle {
+        let id = {
+            let mut queue = self.queue.lock().unwrap_or_else(|error| error.into_inner());
+            let id = queue.next_id;
+            queue.next_id = queue.next_id.wrapping_add(1);
+            queue.pending.push_back(QueuedResourceTask { id, priority, run: Box::new(task) });
+            id
+        };
+        self.dispatch();
+        ResourceTaskHandle { scheduler: std::sync::Arc::downgrade(self), id }
+    }
+
+    fn dispatch(self: &std::sync::Arc<Self>) {
+        loop {
+            let task = self.queue.lock().ok()
+                .and_then(|mut queue| queue.take_next(self.capacity));
+            let Some(task) = task else { break; };
+            let scheduler = self.clone();
+            self.pool.spawn(move || {
+                struct Completion {
+                    scheduler: std::sync::Arc<ResourceTaskScheduler>,
+                    background: bool,
+                }
+                impl Drop for Completion {
+                    fn drop(&mut self) {
+                        if let Ok(mut queue) = self.scheduler.queue.lock() {
+                            queue.active -= 1;
+                            queue.background_active -= usize::from(self.background);
+                        }
+                        self.scheduler.dispatch();
+                    }
+                }
+                let _completion = Completion {
+                    scheduler, background: task.priority == ResourceTaskPriority::Background,
+                };
+                if std::panic::catch_unwind(std::panic::AssertUnwindSafe(task.run)).is_err()
+                    && !_completion.scheduler.panic_reported.swap(true, std::sync::atomic::Ordering::Relaxed)
+                {
+                    use std::io::Write;
+                    let _ = writeln!(std::io::stderr().lock(), "webcore: resource worker panic contained");
+                }
+            });
+        }
+    }
+}
+
+pub(crate) fn reprioritize_font_resource_tasks(
+    updates: &[(&FontResourceTaskHandle, FontResourcePriority)],
+) {
+    reprioritize_resource_tasks(updates);
+}
+
+pub(crate) fn queued_resource_tasks(handles: &[&ResourceTaskHandle]) -> Vec<bool> {
+    let Some(scheduler) = handles.first().and_then(|handle| handle.scheduler.upgrade()) else {
+        return vec![false; handles.len()];
+    };
+    let weak = std::sync::Arc::downgrade(&scheduler);
+    let Ok(queue) = scheduler.queue.lock() else { return vec![false; handles.len()]; };
+    let pending: std::collections::HashSet<_> = queue.pending.iter().map(|task| task.id).collect();
+    handles.iter().map(|handle| std::sync::Weak::ptr_eq(&handle.scheduler, &weak)
+        && pending.contains(&handle.id)).collect()
+}
+
+pub(crate) fn reprioritize_resource_tasks(
+    updates: &[(&ResourceTaskHandle, ResourceTaskPriority)],
+) {
+    let Some(scheduler) = updates.first().and_then(|(handle, _)| handle.scheduler.upgrade()) else {
+        return;
+    };
+    let scheduler_weak = std::sync::Arc::downgrade(&scheduler);
+    let priorities = updates.iter().filter(|(handle, _)| {
+        std::sync::Weak::ptr_eq(&handle.scheduler, &scheduler_weak)
+    }).map(|(handle, priority)| (handle.id, *priority)).collect();
+    if let Ok(mut queue) = scheduler.queue.lock() {
+        queue.reprioritize(&priorities);
+    }
+    scheduler.dispatch();
+}
+
+pub(crate) fn spawn_font_resource_task(
+    priority: FontResourcePriority,
+    task: impl FnOnce() + Send + 'static,
+) -> FontResourceTaskHandle {
+    FONT_RESOURCE_SCHEDULER.enqueue(priority, task)
+}
+
+#[cfg(test)]
+pub(crate) fn with_queued_resource_tasks_for_test(
+    priorities: &[ResourceTaskPriority],
+    run: impl FnOnce(Vec<ResourceTaskHandle>),
+) {
+    let scheduler = std::sync::Arc::new(ResourceTaskScheduler {
+        queue: std::sync::Mutex::new(ResourceTaskQueue::default()),
+        capacity: 0, pool: &IMAGE_RESOURCE_POOL,
+        panic_reported: std::sync::atomic::AtomicBool::new(false),
+    });
+    run(priorities.iter().map(|priority| scheduler.enqueue(*priority, || {})).collect());
+}
+
+#[cfg(test)]
+mod font_priority_tests {
+    use super::*;
+
+    #[test]
+    fn resource_queue_background_progress_is_bounded_and_reserves_visible_capacity() {
+        for capacity in [2, 4, 8] {
+            let mut queue = ResourceTaskQueue::default();
+            for id in 0..3 {
+                queue.pending.push_back(QueuedResourceTask {
+                    id, priority: ResourceTaskPriority::Background, run: Box::new(|| {}),
+                });
+            }
+            let mut next_visible = 10;
+            let mut visible_since_background = 0;
+            let mut backgrounds = Vec::new();
+            while backgrounds.len() < 3 {
+                queue.pending.push_back(QueuedResourceTask {
+                    id: next_visible, priority: ResourceTaskPriority::Visible, run: Box::new(|| {}),
+                });
+                next_visible += 1;
+                let task = queue.take_next(capacity).unwrap();
+                assert!(queue.active <= capacity);
+                assert!(queue.background_active < capacity);
+                if task.priority == ResourceTaskPriority::Background {
+                    assert!(visible_since_background <= capacity);
+                    backgrounds.push(task.id);
+                    visible_since_background = 0;
+                    // Even after a fairness admission, the last slot is visible-only.
+                    queue.background_active = capacity - 1;
+                    queue.active = capacity - 1;
+                    assert_eq!(queue.take_next(capacity).unwrap().priority, ResourceTaskPriority::Visible);
+                    queue.active = 0;
+                    queue.background_active = 0;
+                } else {
+                    visible_since_background += 1;
+                    queue.active -= 1;
+                }
+            }
+            assert_eq!(backgrounds, vec![0, 1, 2]);
+        }
+    }
+
+    #[test]
+    fn resource_queue_batch_reprioritization_ignores_started_tasks_and_keeps_fifo() {
+        let mut queue = ResourceTaskQueue::default();
+        for id in 0..5 {
+            queue.pending.push_back(QueuedResourceTask {
+                id, priority: ResourceTaskPriority::Visible, run: Box::new(|| {}),
+            });
+        }
+        assert_eq!(queue.take_next(2).unwrap().id, 0);
+        let updates = (0..5).map(|id| (id, if id == 4 {
+            ResourceTaskPriority::Visible
+        } else { ResourceTaskPriority::Background })).collect();
+        queue.reprioritize(&updates);
+        assert_eq!(queue.active, 1);
+        assert_eq!(queue.background_active, 0, "started visible work is not demoted");
+        assert_eq!(queue.take_next(2).unwrap().id, 4);
+        queue.active = 0;
+        assert_eq!(queue.take_next(2).unwrap().id, 1);
+        queue.active -= 1;
+        queue.background_active -= 1;
+        assert_eq!(queue.take_next(2).unwrap().id, 2);
+    }
+
+    #[test]
+    fn viewport_priority_batch_demotes_old_visible_jobs_before_dispatch() {
+        let mut queue = ResourceTaskQueue::default();
+        for id in 0..11 {
+            queue.pending.push_back(QueuedResourceTask {
+                id,
+                priority: if id < 10 { FontResourcePriority::Visible } else { FontResourcePriority::Background },
+                run: Box::new(|| {}),
+            });
+        }
+        let updates = (0..11).map(|id| (id,
+            if id == 10 { FontResourcePriority::Visible } else { FontResourcePriority::Background },
+        )).collect();
+        queue.reprioritize(&updates);
+        assert_eq!(queue.take_next(2).unwrap().id, 10, "new visible font must not wait behind old viewport jobs");
+        assert_eq!(queue.take_next(2).unwrap().id, 0, "offscreen requests remain available in FIFO order");
+        assert!(queue.take_next(2).is_none());
+    }
+
+    #[test]
+    fn font_queue_is_visible_first_fifo_and_bounded() {
+        let mut queue = ResourceTaskQueue::default();
+        for (id, priority) in [
+            (0, FontResourcePriority::Background),
+            (1, FontResourcePriority::Background),
+            (2, FontResourcePriority::Visible),
+            (3, FontResourcePriority::Visible),
+        ] {
+            queue.pending.push_back(QueuedResourceTask { id, priority, run: Box::new(|| {}) });
+        }
+        assert_eq!(queue.take_next(2).unwrap().id, 2);
+        assert_eq!(queue.take_next(2).unwrap().id, 3);
+        assert!(queue.take_next(2).is_none());
+        queue.active = 0;
+        assert_eq!(queue.take_next(2).unwrap().id, 0);
+        assert!(queue.take_next(2).is_none(), "reserve one visible slot");
+        queue.active -= 1;
+        queue.background_active -= 1;
+        assert_eq!(queue.take_next(2).unwrap().id, 1);
+    }
+
+    #[test]
+    fn visible_font_task_bypasses_ten_background_jobs_and_promotes_queued_work() {
+        visible_task_bypasses_background_jobs(&FONT_RESOURCE_POOL);
+    }
+
+    #[test]
+    fn visible_image_task_bypasses_ten_background_jobs_and_preserves_fifo() {
+        visible_task_bypasses_background_jobs(&IMAGE_RESOURCE_POOL);
+    }
+
+    fn visible_task_bypasses_background_jobs(pool: &'static rayon::ThreadPool) {
+        let scheduler = std::sync::Arc::new(ResourceTaskScheduler {
+            queue: std::sync::Mutex::new(ResourceTaskQueue::default()), capacity: 2,
+            pool,
+            panic_reported: std::sync::atomic::AtomicBool::new(false),
+        });
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let first_tx = started_tx.clone();
+        scheduler.enqueue(FontResourcePriority::Background, move || {
+            first_tx.send(0).unwrap();
+            release_rx.recv_timeout(std::time::Duration::from_secs(10)).unwrap();
+        });
+        assert_eq!(started_rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap(), 0);
+        let mut handles = Vec::new();
+        for id in 1..=10 {
+            let tx = started_tx.clone();
+            handles.push(scheduler.enqueue(FontResourcePriority::Background, move || {
+                tx.send(id).unwrap();
+            }));
+        }
+        let tx = started_tx.clone();
+        scheduler.enqueue(FontResourcePriority::Visible, move || { tx.send(11).unwrap(); });
+        assert_eq!(started_rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap(), 11);
+        handles[5].promote();
+        assert_eq!(started_rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap(), 6);
+        release_tx.send(()).unwrap();
+        for expected in [1, 2, 3, 4, 5, 7, 8, 9, 10] {
+            assert_eq!(started_rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap(), expected);
+        }
+    }
+
+    #[test]
+    fn resource_queue_reserves_one_worker_and_never_exceeds_capacity() {
+        for capacity in [0usize, 2, 4, 8] {
+            let mut queue = ResourceTaskQueue::default();
+            for id in 0..20 {
+                queue.pending.push_back(QueuedResourceTask {
+                    id, priority: ResourceTaskPriority::Background, run: Box::new(|| {}),
+                });
+            }
+            for id in 0..capacity.saturating_sub(1) {
+                assert_eq!(queue.take_next(capacity).unwrap().id, id as u64);
+            }
+            assert!(queue.take_next(capacity).is_none());
+            queue.pending.push_back(QueuedResourceTask {
+                id: 99, priority: ResourceTaskPriority::Visible, run: Box::new(|| {}),
+            });
+            if capacity > 0 {
+                assert_eq!(queue.take_next(capacity).unwrap().id, 99);
+            }
+            assert!(queue.take_next(capacity).is_none());
+            assert_eq!(queue.active, capacity);
+        }
+    }
+
+    #[test]
+    fn resource_scheduler_panic_releases_capacity_and_dispatches_next_task() {
+        static POOL: std::sync::LazyLock<rayon::ThreadPool> = std::sync::LazyLock::new(|| {
+            rayon::ThreadPoolBuilder::new().num_threads(2).build().unwrap()
+        });
+        let scheduler = std::sync::Arc::new(ResourceTaskScheduler {
+            queue: std::sync::Mutex::new(ResourceTaskQueue::default()), capacity: 2, pool: &POOL,
+            panic_reported: std::sync::atomic::AtomicBool::new(false),
+        });
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let in_flight = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(1));
+        let counter = in_flight.clone();
+        scheduler.enqueue(ResourceTaskPriority::Background, move || {
+            let _in_flight = ResourceInFlightGuard(counter);
+            started_tx.send(()).unwrap();
+            release_rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
+            panic!("test worker panic");
+        });
+        started_rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        scheduler.enqueue(ResourceTaskPriority::Background, move || { done_tx.send(()).unwrap(); });
+        release_tx.send(()).unwrap();
+        done_rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
+        assert_eq!(in_flight.load(std::sync::atomic::Ordering::SeqCst), 0);
+        assert!(scheduler.panic_reported.load(std::sync::atomic::Ordering::Relaxed));
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            let queue = scheduler.queue.lock().unwrap();
+            if queue.active == 0 {
+                assert_eq!(queue.background_active, 0);
+                assert!(queue.pending.is_empty());
+                break;
+            }
+            drop(queue);
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::yield_now();
+        }
+    }
 }
 
 pub(crate) fn cached_parsed_stylesheet(cache_key: &str) -> Option<css::Stylesheet> {
+    cached_parsed_stylesheet_shared(cache_key).map(|sheet| (*sheet).clone())
+}
+
+/// A contended cache is a miss on the document/UI path; workers will deliver it.
+pub(crate) fn cached_parsed_stylesheet_shared(
+    cache_key: &str,
+) -> Option<std::sync::Arc<css::Stylesheet>> {
     PARSED_CSS_CACHE
-        .lock()
+        .try_lock()
         .ok()
-        .and_then(|mut cache| cache.get(cache_key).map(|sheet| (*sheet).clone()))
+        .and_then(|mut cache| cache.get(cache_key))
+}
+
+/// Resource freshness owners must invalidate every affected URL/media key
+/// (including sheets importing a changed resource) before scheduling a reload.
+#[allow(dead_code)] // Integration boundary for the resource freshness owner.
+pub(crate) fn invalidate_parsed_stylesheet(cache_key: &str) {
+    // Match worker registration/publication lock order. Detached workers may
+    // finish their current request, but cannot republish an obsolete result.
+    let mut in_flight = CSS_PARSE_IN_FLIGHT
+        .lock()
+        .expect("CSS parse in-flight cache poisoned");
+    in_flight.remove(cache_key);
+    if let Ok(mut cache) = PARSED_CSS_CACHE.lock() {
+        if let Some((_, bytes, _)) = cache.entries.remove(cache_key) {
+            cache.bytes = cache.bytes.saturating_sub(bytes);
+        }
+        cache.compact_order_if_needed();
+    }
+}
+
+pub(crate) fn schedule_inline_stylesheet(
+    slot: usize,
+    source: std::sync::Arc<str>,
+    base_url: String,
+    media: String,
+    sender: impl Into<StylesheetSender>,
+    wake: Option<StylesheetWake>,
+    cache_dir: Option<String>,
+) {
+    let sender = sender.into();
+    CSS_PARSE_POOL.spawn(move || {
+        let parsed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            parsed_inline_stylesheet(&source, &base_url)
+        })).unwrap_or_else(|_| std::sync::Arc::new(css::Stylesheet::default()));
+        let mut update = {
+            let _prepare = profile::span(profile::Phase::CssHandoffPrepare);
+            types::PendingStylesheetResult::replace(slot, String::new(), (*parsed).clone(), media.clone())
+        };
+        update.inline_source = Some((source.clone(), base_url.clone(), parsed.clone()));
+        if sender.send(update).is_err() { return; }
+        if let Some(wake) = &wake { wake(); }
+        let cleaned = css::parser::strip_css_comments(&source);
+        if !complete_css_units(&cleaned).into_iter().any(|unit| css_import_target(unit.trim()).is_some()) {
+            return;
+        }
+        // Downloads must not occupy parsing workers. Imported prefixes are
+        // published ahead of the already available local rules in this slot.
+        spawn_css_resource_task(move || {
+            let loader: StylesheetLoader = std::sync::Arc::new({
+                let cache_dir = cache_dir.clone();
+                move |url| fetch_text_resource(url, cache_dir.as_deref())
+            });
+            let stream: StreamingStylesheetLoader = std::sync::Arc::new(move |url, emit| {
+                fetch_text_resource_streaming(url, cache_dir.as_deref(), emit)
+            });
+            publish_inline_imports(slot, source, base_url, media, parsed,
+                loader, stream, sender, wake);
+        });
+    });
+}
+
+fn publish_inline_imports(
+    slot: usize, source: std::sync::Arc<str>, base_url: String, media: String,
+    local: std::sync::Arc<css::Stylesheet>, loader: StylesheetLoader,
+    stream: StreamingStylesheetLoader,
+    sender: impl Into<StylesheetSender>,
+    wake: Option<StylesheetWake>,
+) {
+    let sender = sender.into();
+    let mut imported = css::Stylesheet::default();
+    let mut worker = ImportWorker::spawn(base_url.clone(),
+        css::MediaConditions::default().with_query(&media), loader.clone(), stream,
+        std::collections::HashSet::from([base_url.clone()]));
+    let cleaned = css::parser::strip_css_comments(&source);
+    for unit in complete_css_units(&cleaned) {
+        if unit.to_ascii_lowercase().starts_with("@charset") { continue; }
+        if css_import_target(unit).is_none() { break; }
+        worker.send(unit.to_string()).expect("inline import prefix remains open");
+    }
+    let failed = worker.finish(&mut |fragment| {
+        let update = {
+            let _prepare = profile::span(profile::Phase::CssHandoffPrepare);
+            imported.append_fragment(fragment);
+            let mut combined = imported.clone();
+            combined.append_fragment((*local).clone());
+            let parsed = std::sync::Arc::new(combined);
+            let mut update = types::PendingStylesheetResult::replace(
+                slot, String::new(), (*parsed).clone(), media.clone());
+            update.inline_source = Some((source.clone(), base_url.clone(), parsed));
+            update
+        };
+        if sender.send(update).is_ok() && let Some(wake) = &wake { wake(); }
+    });
+    if failed {
+        // A failed partial stream must not become the permanent imported sheet.
+        let parsed = std::sync::Arc::new(parse_complete_stylesheet(
+            &source, &base_url, &css::MediaConditions::default().with_query(&media), &loader));
+        let mut update = types::PendingStylesheetResult::replace(
+            slot, String::new(), (*parsed).clone(), media);
+        update.inline_source = Some((source, base_url, parsed));
+        if sender.send(update).is_ok() && let Some(wake) = &wake { wake(); }
+    }
 }
 
 pub(crate) fn parsed_inline_stylesheet(
@@ -253,7 +1089,7 @@ pub(crate) fn parsed_inline_stylesheet(
 ) -> std::sync::Arc<css::Stylesheet> {
     let key = format!("\0inline\0{base_url}\0{css_text}");
     if key.len() <= PARSED_CSS_CACHE_MAX_BYTES / 2 {
-        if let Ok(mut cache) = PARSED_CSS_CACHE.lock() {
+        if let Ok(mut cache) = PARSED_CSS_CACHE.try_lock() {
             if let Some(sheet) = cache.get(&key) {
                 return sheet;
             }
@@ -263,8 +1099,9 @@ pub(crate) fn parsed_inline_stylesheet(
     sheet.parse_and_add_with_base(css_text, base_url);
     let sheet = std::sync::Arc::new(sheet);
     if key.len() <= PARSED_CSS_CACHE_MAX_BYTES / 2 {
-        if let Ok(mut cache) = PARSED_CSS_CACHE.lock() {
-            cache.insert(key, sheet.clone());
+        let bytes = stylesheet_cache_bytes(&sheet).saturating_add(key.len());
+        if let Ok(mut cache) = PARSED_CSS_CACHE.try_lock() {
+            cache.insert(key, sheet.clone(), bytes);
         }
     }
     sheet
@@ -336,6 +1173,7 @@ fn stylesheet_has_content(sheet: &css::Stylesheet) -> bool {
         || !sheet.page_rules.is_empty()
         || !sheet.counter_styles.is_empty()
         || !sheet.layer_order.is_empty()
+        || !sheet.property_registrations.is_empty()
 }
 
 fn record_stylesheet_fragment(
@@ -548,9 +1386,11 @@ fn emit_css_imports(
         if !stack.insert(url.clone()) {
             continue;
         }
-        let mut consume = |text: &str| {
+        let mut import_prefix = true;
+        let mut consume = |batch: CssStreamBatch| {
+            let imports = batch.imports(&mut import_prefix);
             count += emit_css_imports(
-                text,
+                &imports,
                 &url,
                 &effective_media,
                 loader,
@@ -560,33 +1400,31 @@ fn emit_css_imports(
                 stream_failed,
                 emit,
             );
-            count += stream_stylesheet_fragments(text, &url, &effective_media, |mut sheet| {
+            let mut sheet = batch.parse(&url, &effective_media);
+            if stylesheet_has_content(&sheet) {
                 if let Some(layer) = layer.as_deref() {
                     scope_imported_layer(&mut sheet, layer);
                 }
                 emit(sheet);
-            });
+                count += 1;
+            }
         };
         if let Some(streaming_loader) = streaming_loader {
             let mut buffer = CssStreamBuffer::default();
             let mut received = false;
             let result = streaming_loader(&url, &mut |chunk| {
                 received |= !chunk.is_empty();
-                if let Some(complete) = buffer.push(chunk) {
-                    consume(&complete);
-                }
+                consume(buffer.push_batch(chunk, false));
             });
             if received {
-                if !buffer.text.trim().is_empty() {
-                    consume(&buffer.text);
-                }
+                consume(buffer.push_batch("", true));
             } else if let Ok(imported) = loader(&url) {
-                consume(&imported);
+                consume(buffer.push_batch(&imported, true));
             }
             drop(consume);
             *stream_failed |= result.is_err() && received;
         } else if let Ok(imported) = loader(&url) {
-            consume(&imported);
+            consume(CssStreamBuffer::default().push_batch(&imported, true));
         }
         stack.remove(&url);
     }
@@ -733,9 +1571,149 @@ struct CssStreamBuffer {
     input_filter: css::CssInputFilter,
     text: String,
     scanner: css::RuleBoundaryScanner,
+    groups: Vec<css::parser::GroupRule>,
+    context: std::sync::Arc<[css::parser::GroupRule]>,
+    unit_start: usize,
+    opaque_depth: Option<usize>,
+}
+
+#[derive(Default)]
+struct CssStreamBatch {
+    units: Vec<CssStreamUnit>,
+}
+
+#[cfg(test)]
+thread_local! {
+    // Source parses, temporary stylesheet constructions, fragment appends.
+    static CSS_STREAM_BATCH_WORK: std::cell::Cell<[usize; 3]> = const { std::cell::Cell::new([0; 3]) };
+    static CSS_IMPORT_PREFIX_LEGACY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static CSS_IMPORT_PREFIX_RECORDING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    // Classified rules and bytes copied into temporary lowercase strings.
+    static CSS_IMPORT_PREFIX_WORK: std::cell::Cell<[usize; 2]> = const { std::cell::Cell::new([0; 2]) };
+}
+
+#[cfg(test)]
+fn record_css_import_prefix_work(lowercase_bytes: usize) {
+    if !CSS_IMPORT_PREFIX_RECORDING.get() { return; }
+    let mut work = CSS_IMPORT_PREFIX_WORK.get();
+    work[0] += 1;
+    work[1] += lowercase_bytes;
+    CSS_IMPORT_PREFIX_WORK.set(work);
+}
+
+enum CssStreamUnit {
+    Source { text: String, groups: std::sync::Arc<[css::parser::GroupRule]> },
+    Open(std::sync::Arc<[css::parser::GroupRule]>),
+}
+
+impl CssStreamBatch {
+    fn source(&mut self, source: &str, groups: &std::sync::Arc<[css::parser::GroupRule]>) {
+        if source.trim().is_empty() { return; }
+        if let Some(CssStreamUnit::Source { text, groups: previous }) = self.units.last_mut()
+            && std::sync::Arc::ptr_eq(previous, groups)
+        {
+            text.push_str(source);
+        } else {
+            self.units.push(CssStreamUnit::Source { text: source.to_owned(), groups: groups.clone() });
+        }
+    }
+
+    fn imports(&self, prefix: &mut bool) -> String {
+        #[cfg(test)]
+        if CSS_IMPORT_PREFIX_LEGACY.get() { return self.imports_legacy(prefix); }
+        let mut imports = String::new();
+        for unit in &self.units {
+            let CssStreamUnit::Source { text, groups } = unit else {
+                *prefix = false;
+                continue;
+            };
+            if !groups.is_empty() { *prefix = false; }
+            if !*prefix { continue; }
+            let cleaned = css::parser::strip_css_comments(text);
+            for rule in complete_css_units(&cleaned) {
+                #[cfg(test)]
+                record_css_import_prefix_work(0);
+                if rule.get(..8).is_some_and(|head| head.eq_ignore_ascii_case("@charset")) { continue; }
+                if *prefix && css_import_target(rule).is_some() {
+                    imports.push_str(rule);
+                    imports.push('\n');
+                } else {
+                    *prefix = false;
+                    break;
+                }
+            }
+        }
+        imports
+    }
+
+    #[cfg(test)]
+    fn imports_legacy(&self, prefix: &mut bool) -> String {
+        let mut imports = String::new();
+        for unit in &self.units {
+            let CssStreamUnit::Source { text, groups } = unit else {
+                *prefix = false;
+                continue;
+            };
+            if !groups.is_empty() { *prefix = false; }
+            if !*prefix { continue; }
+            let cleaned = css::parser::strip_css_comments(text);
+            for rule in complete_css_units(&cleaned) {
+                record_css_import_prefix_work(rule.len());
+                if rule.to_ascii_lowercase().starts_with("@charset") { continue; }
+                if *prefix && css_import_target(rule).is_some() {
+                    imports.push_str(rule);
+                    imports.push('\n');
+                } else { *prefix = false; }
+            }
+        }
+        imports
+    }
+
+    fn parse(self, url: &str, media: &css::MediaConditions) -> css::Stylesheet {
+        self.parse_sources::<false>(url, media)
+    }
+
+    fn parse_sources<const TEMPORARY_FRAGMENTS: bool>(
+        self, url: &str, media: &css::MediaConditions,
+    ) -> css::Stylesheet {
+        let mut sheet = css::Stylesheet::default();
+        for unit in self.units {
+            match unit {
+                CssStreamUnit::Source { text, groups } => {
+                    #[cfg(test)]
+                    CSS_STREAM_BATCH_WORK.with(|work| {
+                        let mut value = work.get(); value[0] += 1; work.set(value);
+                    });
+                    #[cfg(test)]
+                    if TEMPORARY_FRAGMENTS {
+                        CSS_STREAM_BATCH_WORK.with(|work| {
+                            let mut value = work.get(); value[1] += 1; value[2] += 1; work.set(value);
+                        });
+                        let mut fragment = css::Stylesheet::default();
+                        fragment.parse_and_add_streamed_group(&text, url, media, &groups);
+                        sheet.append_fragment(fragment);
+                        continue;
+                    }
+                    sheet.parse_and_add_streamed_group(&text, url, media, &groups);
+                }
+                CssStreamUnit::Open(groups) => {
+                    if groups.iter().all(css::parser::GroupRule::enabled)
+                        && let Some(css::parser::GroupRule::Layer(name)) = groups.last()
+                    {
+                        let condition = groups.iter().fold(css::MediaConditions::default(), |condition, group| group.media(&condition)).and(media);
+                        if !sheet.layer_order.contains(name) { sheet.layer_order.push(name.clone()); }
+                        sheet.layer_declarations.push((name.clone(), condition));
+                    }
+                }
+            }
+        }
+        sheet
+    }
 }
 
 impl CssStreamBuffer {
+    // Retained only for lexical source-preservation tests; runtime uses typed groups.
+    #[cfg(test)]
     fn push(&mut self, chunk: &str) -> Option<String> {
         self.input_filter.append(chunk, &mut self.text);
         let mut boundary = 0;
@@ -750,6 +1728,68 @@ impl CssStreamBuffer {
         } else {
             Some(complete)
         }
+    }
+
+    fn push_batch(&mut self, chunk: &str, eof: bool) -> CssStreamBatch {
+        use css::RuleBoundaryEvent;
+        self.input_filter.append(chunk, &mut self.text);
+        let mut batch = CssStreamBatch::default();
+        let mut consumed = 0;
+        let text = &self.text;
+        let groups = &mut self.groups;
+        let context = &mut self.context;
+        let start = &mut self.unit_start;
+        let opaque = &mut self.opaque_depth;
+        self.scanner.scan_events(text, eof, |event| {
+            match event {
+                RuleBoundaryEvent::BlockOpen { offset, depth } if opaque.is_none() => {
+                    let parent_layer = groups.iter().fold("", |layer, group| group.layer(layer));
+                    if let Some(group) = css::parser::GroupRule::parse(&text[*start..offset], parent_layer) {
+                        groups.push(group);
+                        *context = groups.clone().into();
+                        batch.units.push(CssStreamUnit::Open(context.clone()));
+                        *start = offset + 1;
+                        consumed = *start;
+                    } else { *opaque = Some(depth); }
+                }
+                RuleBoundaryEvent::BlockClose { end, depth } => {
+                    if *opaque == Some(depth) {
+                        batch.source(&text[*start..end], context);
+                        *opaque = None;
+                        *start = end;
+                        consumed = end;
+                    } else if opaque.is_none() {
+                        batch.source(&text[*start..end - 1], context);
+                        groups.pop();
+                        *context = groups.clone().into();
+                        *start = end;
+                        consumed = end;
+                    }
+                }
+                RuleBoundaryEvent::Statement { end, .. } if opaque.is_none() => {
+                    batch.source(&text[*start..end], context);
+                    *start = end;
+                    consumed = end;
+                }
+                _ => {}
+            }
+        });
+        if eof {
+            batch.source(&self.text[self.unit_start..], &self.context);
+            self.text.clear();
+            self.scanner = css::RuleBoundaryScanner::default();
+            self.groups.clear();
+            self.context = std::sync::Arc::default();
+            self.unit_start = 0;
+            self.opaque_depth = None;
+            return batch;
+        }
+        if consumed > 0 {
+            self.text.drain(..consumed);
+            self.scanner.discard_prefix(consumed);
+            self.unit_start -= consumed;
+        }
+        batch
     }
 }
 
@@ -816,6 +1856,15 @@ pub const USER_AGENT: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) Ap
 
 pub type StylesheetLoader =
     std::sync::Arc<dyn Fn(&str) -> Result<String, String> + Send + Sync + 'static>;
+pub(crate) type ResourceStylesheetScheduler = std::sync::Arc<
+    dyn Fn(
+            String,
+            String,
+            Option<(usize, std::sync::mpsc::Sender<types::PendingStylesheetResult>)>,
+        ) -> StylesheetSchedule
+        + Send
+        + Sync,
+>;
 pub type StreamingStylesheetLoader = std::sync::Arc<
     dyn Fn(&str, &mut dyn FnMut(&str)) -> Result<(), String> + Send + Sync + 'static,
 >;
@@ -859,6 +1908,467 @@ fn parse_complete_stylesheet(
     sheet
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum StylesheetSchedule {
+    Ready,
+    Joined,
+    Queued,
+    Limit,
+    Contended,
+}
+
+fn stylesheet_loader_media(media: &str) -> &str {
+    let trimmed = media.trim_matches([' ', '\t', '\n', '\r', '\u{000c}']);
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("all") { "" } else { media }
+}
+
+pub(crate) fn stylesheet_loader_cache_key(url: &str, media: &str) -> String {
+    format!("{url}\n{}", stylesheet_loader_media(media))
+}
+
+fn stylesheet_loader_identity(key: String, url: &str, media: &str) -> (String, String) {
+    let canonical = stylesheet_loader_media(media);
+    let generated = key.strip_prefix(url).and_then(|suffix| suffix.strip_prefix('\n'))
+        .is_some_and(|suffix| suffix == media || suffix == canonical);
+    if generated {
+        (stylesheet_loader_cache_key(url, media), canonical.to_owned())
+    } else {
+        // Caller-supplied identities are opaque, not URL/media encodings.
+        (key, media.to_owned())
+    }
+}
+
+/// Limit/Contended do not accept the request: retain the original loaders and
+/// sender, passing clones here, then retry/defer explicitly. Never fall back to
+/// a CSS fetch-pool task that waits for an existing owner.
+pub(crate) fn schedule_stylesheet_cached(
+    cache_key: String,
+    css_url: String,
+    media: String,
+    loader: StylesheetLoader,
+    streaming_loader: Option<StreamingStylesheetLoader>,
+    subscriber: Option<(usize, std::sync::mpsc::Sender<types::PendingStylesheetResult>)>,
+) -> StylesheetSchedule {
+    schedule_stylesheet_cached_internal(cache_key, css_url, media, loader, streaming_loader,
+        subscriber.map(|(slot, sender)| (slot, sender.into())), None, None)
+}
+
+/// Opt-in only for the built-in resource loader, never arbitrary custom loaders.
+#[allow(dead_code)] // Retained no-wake integration wrapper.
+pub(crate) fn schedule_stylesheet_cached_with_ready_bytes(
+    cache_key: String,
+    css_url: String,
+    media: String,
+    loader: StylesheetLoader,
+    streaming_loader: Option<StreamingStylesheetLoader>,
+    subscriber: Option<(usize, std::sync::mpsc::Sender<types::PendingStylesheetResult>)>,
+    ready: Option<loading::ReadyCssBytes>,
+) -> StylesheetSchedule {
+    schedule_stylesheet_cached_with_ready_bytes_and_wake(cache_key, css_url, media, loader, streaming_loader,
+        subscriber.map(|(slot, sender)| (slot, sender.into())), ready, None)
+}
+
+pub(crate) fn schedule_stylesheet_cached_with_ready_bytes_and_wake(
+    cache_key: String,
+    css_url: String,
+    media: String,
+    loader: StylesheetLoader,
+    streaming_loader: Option<StreamingStylesheetLoader>,
+    subscriber: Option<(usize, StylesheetSender)>,
+    ready: Option<loading::ReadyCssBytes>,
+    wake: Option<StylesheetWake>,
+) -> StylesheetSchedule {
+    schedule_stylesheet_cached_internal(cache_key, css_url, media, loader, streaming_loader, subscriber, ready, wake)
+}
+
+fn schedule_stylesheet_cached_internal(
+    cache_key: String,
+    css_url: String,
+    media: String,
+    loader: StylesheetLoader,
+    streaming_loader: Option<StreamingStylesheetLoader>,
+    subscriber: Option<(usize, StylesheetSender)>,
+    ready: Option<loading::ReadyCssBytes>,
+    wake: Option<StylesheetWake>,
+) -> StylesheetSchedule {
+    let (cache_key, parse_media) = stylesheet_loader_identity(cache_key, &css_url, &media);
+    let Ok(mut in_flight) = CSS_PARSE_IN_FLIGHT.try_lock() else {
+        return StylesheetSchedule::Contended;
+    };
+    let cached = {
+        let Ok(mut cache) = PARSED_CSS_CACHE.try_lock() else {
+            return StylesheetSchedule::Contended;
+        };
+        cache.get(&cache_key)
+    };
+    if let Some(sheet) = cached {
+        drop(in_flight);
+        if let Some((slot, sender)) = subscriber {
+            // Only the Arc lookup runs on the caller; owned-sheet delivery is CPU work.
+            CSS_PARSE_POOL.spawn(move || {
+                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+                    let mut update = types::PendingStylesheetResult::fragment(
+                        slot, css_url, (*sheet).clone(), media,
+                    );
+                    update.prepare_owned_copies();
+                    let completed_slot = update.slot;
+                    let completed_url = update.url.clone();
+                    let sent = send_stylesheet_update(&sender, update, None);
+                    sender.complete(completed_slot, &completed_url);
+                    if sent { wake_stylesheet_subscriber(wake.as_ref()); }
+                }));
+            });
+            return StylesheetSchedule::Queued;
+        }
+        return StylesheetSchedule::Ready;
+    }
+    if let Some(state) = in_flight.get(&cache_key) {
+        if let Some((slot, sender)) = subscriber {
+            let Ok(mut subscribers) = state.subscribers.try_lock() else {
+                return StylesheetSchedule::Contended;
+            };
+            if subscribers.entries.len() >= MAX_CSS_PARSE_SUBSCRIBERS {
+                return StylesheetSchedule::Limit;
+            }
+            let late = subscribers.emitted;
+            subscribers.entries.push(CssParseSubscriber {
+                slot, sender, url: css_url, media, late, wake,
+            });
+        }
+        return StylesheetSchedule::Joined;
+    }
+    let state = std::sync::Arc::new(CssParseState::new());
+    if let Some((slot, sender)) = subscriber {
+        state.subscribers.lock().expect("new CSS subscriber state poisoned").entries.push(CssParseSubscriber {
+            slot, sender, url: css_url.clone(), media: media.clone(), late: false, wake,
+        });
+    }
+    in_flight.insert(cache_key.clone(), state.clone());
+    drop(in_flight);
+    // Establish unwind cleanup before enqueue, rather than only once it runs.
+    let owner = CssParseOwner { key: cache_key.clone(), state, completed: false };
+    if let Some(ready) = ready {
+        // Ready bytes need CPU time, not a slot behind blocking resource fetches.
+        CSS_PARSE_POOL.spawn(move || {
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+                let Ok(text) = ready.decode() else {
+                    spawn_css_resource_task(move || run_scheduled_stylesheet_owner(owner, css_url, parse_media, loader, streaming_loader));
+                    return;
+                };
+                drop(ready);
+                let text = std::sync::Arc::new(text);
+                let cleaned = css::parser::strip_css_comments(&text);
+                let has_imports = complete_css_units(&cleaned).into_iter().any(|unit| css_import_target(unit).is_some());
+                drop(cleaned);
+                let pinned_loader: StylesheetLoader = {
+                    let root = css_url.clone();
+                    let text = text.clone();
+                    std::sync::Arc::new(move |url| {
+                        if url == root { Ok((*text).clone()) } else { loader(url) }
+                    })
+                };
+                let pinned_stream: StreamingStylesheetLoader = {
+                    let root = css_url.clone();
+                    let pinned_loader_for_stream = pinned_loader.clone();
+                    std::sync::Arc::new(move |url, emit| {
+                        if url == root {
+                            emit(&text);
+                            Ok(())
+                        } else if let Some(stream) = &streaming_loader {
+                            stream(url, emit)
+                        } else {
+                            let text = pinned_loader_for_stream(url)?;
+                            emit(&text);
+                            Ok(())
+                        }
+                    })
+                };
+                if has_imports {
+                    // The unchanged import pipeline can fetch and wait. Transfer
+                    // ownership rather than blocking a shared CPU-pool worker.
+                    spawn_css_resource_task(move || run_scheduled_stylesheet_owner(owner, css_url, parse_media, pinned_loader, Some(pinned_stream)));
+                } else {
+                    // Already on the CPU pool with no fetch/import waits.
+                    load_stylesheet_registered(css_url, parse_media, pinned_loader, Some(pinned_stream), Some(owner), |_| {});
+                }
+            }));
+            if result.is_err() {
+                eprintln!("CSS ready-byte preparation panicked: {cache_key}");
+            }
+        });
+    } else {
+        spawn_css_resource_task(move || run_scheduled_stylesheet_owner(owner, css_url, parse_media, loader, streaming_loader));
+    }
+    StylesheetSchedule::Queued
+}
+
+fn run_scheduled_stylesheet_owner(
+    owner: CssParseOwner,
+    css_url: String,
+    media: String,
+    loader: StylesheetLoader,
+    streaming_loader: Option<StreamingStylesheetLoader>,
+) {
+    let key = owner.key.clone();
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+        let load = AsyncCssLoad::new(owner, css_url.clone(), media, loader.clone(), streaming_loader.clone());
+        let result = if let Some(stream) = streaming_loader {
+            stream(&css_url, &mut |chunk| load.push(chunk))
+        } else {
+            loader(&css_url).map(|text| load.push(&text))
+        };
+        load.end(result);
+    }));
+    if result.is_err() {
+        eprintln!("CSS scheduled loader panicked: {key}");
+    }
+}
+
+const ASYNC_CSS_CHUNK_BYTES: usize = 16 * 1024;
+const ASYNC_CSS_QUEUE_CHUNKS: usize = 16;
+
+struct AsyncCssLoad {
+    queue: std::sync::Mutex<AsyncCssQueue>,
+    space: std::sync::Condvar,
+}
+
+struct AsyncCssQueue {
+    chunks: std::collections::VecDeque<String>,
+    eof: Option<Result<(), String>>,
+    imported: Option<css::Stylesheet>,
+    import_done: Option<bool>,
+    parser: Option<AsyncCssParser>,
+    running: bool,
+    closed: bool,
+}
+
+struct AsyncCssParser {
+    owner: CssParseOwner,
+    url: String,
+    media: css::MediaConditions,
+    loader: StylesheetLoader,
+    stream: Option<StreamingStylesheetLoader>,
+    buffer: CssStreamBuffer,
+    combined: css::Stylesheet,
+    pending_parent: Option<css::Stylesheet>,
+    import_prefix: bool,
+    import_failed: bool,
+    received: bool,
+    retry: bool,
+    replace: bool,
+}
+
+enum AsyncCssEvent {
+    Chunk(String),
+    Imported(css::Stylesheet),
+    ImportDone(bool),
+    Eof(Result<(), String>),
+}
+
+impl AsyncCssLoad {
+    fn new(
+        owner: CssParseOwner, url: String, media: String,
+        loader: StylesheetLoader, stream: Option<StreamingStylesheetLoader>,
+    ) -> std::sync::Arc<Self> {
+        std::sync::Arc::new(Self {
+            queue: std::sync::Mutex::new(AsyncCssQueue {
+                chunks: std::collections::VecDeque::new(), eof: None,
+                imported: None, import_done: None, running: false, closed: false,
+                parser: Some(AsyncCssParser {
+                    owner, url, media: css::MediaConditions::default().with_query(&media),
+                    loader, stream, buffer: CssStreamBuffer::default(),
+                    combined: css::Stylesheet::default(), pending_parent: None,
+                    import_prefix: true, import_failed: false, received: false,
+                    retry: false, replace: false,
+                }),
+            }),
+            space: std::sync::Condvar::new(),
+        })
+    }
+
+    fn push(self: &std::sync::Arc<Self>, mut text: &str) {
+        while !text.is_empty() {
+            let mut end = text.len().min(ASYNC_CSS_CHUNK_BYTES);
+            while !text.is_char_boundary(end) { end -= 1; }
+            let mut queue = self.queue.lock().unwrap_or_else(|e| e.into_inner());
+            while queue.chunks.len() >= ASYNC_CSS_QUEUE_CHUNKS && !queue.closed {
+                // Resource workers only. Imports have their own reserved pool.
+                queue = self.space.wait(queue).unwrap_or_else(|e| e.into_inner());
+            }
+            if queue.closed { return; }
+            queue.chunks.push_back(text[..end].to_string());
+            drop(queue);
+            self.kick();
+            text = &text[end..];
+        }
+    }
+
+    fn end(self: &std::sync::Arc<Self>, result: Result<(), String>) {
+        let mut queue = self.queue.lock().unwrap_or_else(|e| e.into_inner());
+        if queue.closed { return; }
+        queue.eof = Some(result);
+        drop(queue);
+        self.kick();
+    }
+
+    fn import_fragment(self: &std::sync::Arc<Self>, sheet: css::Stylesheet) {
+        let mut queue = self.queue.lock().unwrap_or_else(|e| e.into_inner());
+        while queue.imported.is_some() && !queue.closed {
+            queue = self.space.wait(queue).unwrap_or_else(|e| e.into_inner());
+        }
+        if queue.closed { return; }
+        queue.imported = Some(sheet);
+        drop(queue);
+        self.kick();
+    }
+
+    fn import_finished(self: &std::sync::Arc<Self>, failed: bool) {
+        let mut queue = self.queue.lock().unwrap_or_else(|e| e.into_inner());
+        if queue.closed { return; }
+        queue.import_done = Some(failed);
+        drop(queue);
+        self.kick();
+    }
+
+    fn kick(self: &std::sync::Arc<Self>) {
+        let mut queue = self.queue.lock().unwrap_or_else(|e| e.into_inner());
+        if queue.running || queue.closed { return; }
+        queue.running = true;
+        drop(queue);
+        let load = self.clone();
+        CSS_PARSE_POOL.spawn(move || {
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| load.drain()));
+            if result.is_err() {
+                let mut queue = load.queue.lock().unwrap_or_else(|e| e.into_inner());
+                queue.closed = true;
+                queue.running = false;
+                drop(queue);
+                load.space.notify_all();
+            }
+        });
+    }
+
+    fn drain(self: &std::sync::Arc<Self>) {
+        let mut parser = self.queue.lock().unwrap_or_else(|e| e.into_inner())
+            .parser.take().expect("one asynchronous CSS drain");
+        for _ in 0..ASYNC_CSS_QUEUE_CHUNKS {
+            let event = {
+                let mut queue = self.queue.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(sheet) = queue.imported.take() {
+                    Some(AsyncCssEvent::Imported(sheet))
+                } else if let Some(failed) = queue.import_done.take() {
+                    Some(AsyncCssEvent::ImportDone(failed))
+                } else if parser.pending_parent.is_none() {
+                    queue.chunks.pop_front().map(AsyncCssEvent::Chunk)
+                        .or_else(|| queue.eof.take().map(AsyncCssEvent::Eof))
+                } else { None }
+            };
+            self.space.notify_all();
+            let Some(event) = event else {
+                let mut queue = self.queue.lock().unwrap_or_else(|e| e.into_inner());
+                queue.parser = Some(parser);
+                queue.running = false;
+                // A producer may have enqueued between selection and this lock.
+                let ready = queue.imported.is_some() || queue.import_done.is_some()
+                    || (queue.parser.as_ref().unwrap().pending_parent.is_none()
+                        && (!queue.chunks.is_empty() || queue.eof.is_some()));
+                drop(queue);
+                if ready { self.kick(); }
+                return;
+            };
+            match event {
+                AsyncCssEvent::Chunk(chunk) => {
+                    parser.received |= !chunk.is_empty();
+                    let batch = parser.buffer.push_batch(&chunk, false);
+                    parser.complete(self, batch);
+                }
+                AsyncCssEvent::Imported(sheet) => parser.record(sheet),
+                AsyncCssEvent::ImportDone(failed) => {
+                    parser.import_failed |= failed;
+                    if let Some(parent) = parser.pending_parent.take() { parser.record(parent); }
+                }
+                AsyncCssEvent::Eof(result) => {
+                    let tail = parser.buffer.push_batch("", true);
+                    if !tail.units.is_empty() {
+                        parser.complete(self, tail);
+                        // EOF must remain behind any imports found in the tail.
+                        self.end(result);
+                        continue;
+                    }
+                    if !parser.retry && (result.is_err() || parser.import_failed || !parser.received) {
+                        parser.retry = true;
+                        parser.replace = stylesheet_has_content(&parser.combined);
+                        parser.combined = css::Stylesheet::default();
+                        parser.buffer = CssStreamBuffer::default();
+                        parser.import_prefix = true;
+                        parser.import_failed = false;
+                        parser.received = false;
+                        let load = self.clone();
+                        let loader = parser.loader.clone();
+                        let url = parser.url.clone();
+                        spawn_css_resource_task(move || {
+                            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| loader(&url)));
+                            match result {
+                                Ok(Ok(text)) => { load.push(&text); load.end(Ok(())); }
+                                _ => load.end(Err("CSS complete retry failed".into())),
+                            }
+                        });
+                    } else {
+                        parser.owner.complete(std::sync::Arc::new(parser.combined), parser.replace);
+                        let mut queue = self.queue.lock().unwrap_or_else(|e| e.into_inner());
+                        queue.closed = true;
+                        queue.running = false;
+                        drop(queue);
+                        self.space.notify_all();
+                        return;
+                    }
+                }
+            }
+        }
+        let mut queue = self.queue.lock().unwrap_or_else(|e| e.into_inner());
+        queue.parser = Some(parser);
+        queue.running = false;
+        drop(queue);
+        self.kick();
+    }
+}
+
+impl AsyncCssParser {
+    fn record(&mut self, sheet: css::Stylesheet) {
+        if !self.retry {
+            self.owner.state.emit_fragment(&sheet);
+        }
+        self.combined.append_fragment(sheet);
+    }
+
+    fn complete(&mut self, load: &std::sync::Arc<AsyncCssLoad>, batch: CssStreamBatch) {
+        let imports = batch.imports(&mut self.import_prefix);
+        let sheet = batch.parse(&self.url, &self.media);
+        if imports.is_empty() {
+            if stylesheet_has_content(&sheet) { self.record(sheet); }
+            return;
+        }
+        self.pending_parent = Some(sheet);
+        let load = load.clone();
+        let url = self.url.clone();
+        let media = self.media.clone();
+        let loader = self.loader.clone();
+        let stream = if self.retry { None } else { self.stream.clone() };
+        // This reserved lane cannot be starved by backpressured root downloads.
+        // Nested imports recurse inline; none enqueue behind blocked ancestors.
+        CSS_IMPORT_POOL.spawn(move || {
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let mut failed = false;
+                let mut stack = std::collections::HashSet::from([url.clone()]);
+                emit_css_imports(&imports, &url, &media, &loader, stream.as_ref(),
+                    &mut stack, None, &mut failed, &mut |sheet| load.import_fragment(sheet));
+                failed
+            }));
+            load.import_finished(result.unwrap_or(true));
+        });
+    }
+}
+
 pub(crate) fn load_stylesheet_cached<F>(
     cache_key: String,
     css_url: String,
@@ -866,67 +2376,88 @@ pub(crate) fn load_stylesheet_cached<F>(
     loader: StylesheetLoader,
     streaming_loader: Option<StreamingStylesheetLoader>,
     cache_parsed: bool,
-    mut emit_fragment: F,
+    emit_fragment: F,
 ) -> CachedStylesheetLoad
 where
     F: FnMut(css::Stylesheet),
 {
-    if cache_parsed
-        && let Some(sheet) = PARSED_CSS_CACHE
-            .lock()
-            .ok()
-            .and_then(|mut cache| cache.get(&cache_key))
-    {
-        if stylesheet_has_content(&sheet) {
-            return CachedStylesheetLoad {
-                sheet: (*sheet).clone(),
-                text_len: 0,
-                emitted_fragments: 0,
-                replace_emitted: false,
-            };
-        }
-    }
-
-    let media = css::MediaConditions::default().with_query(&media);
-
+    let (cache_key, media) = stylesheet_loader_identity(cache_key, &css_url, &media);
     let parse_state = if cache_parsed {
-        let existing = CSS_PARSE_IN_FLIGHT
-            .lock()
-            .expect("CSS parse in-flight cache poisoned")
-            .get(&cache_key)
-            .cloned();
-        if let Some(state) = existing {
-            let mut guard = state.result.lock().expect("CSS parse result poisoned");
-            while guard.is_none() {
-                guard = state.done.wait(guard).expect("CSS parse result poisoned");
-            }
-            if let Some(sheet) = guard.as_ref()
-                && stylesheet_has_content(sheet)
-            {
+        loop {
+            // Register ownership and recheck ready results atomically. Only
+            // resource workers wait here; UI callers use the try-lock lookup.
+            let mut in_flight = CSS_PARSE_IN_FLIGHT
+                .lock()
+                .expect("CSS parse in-flight cache poisoned");
+            let cached = PARSED_CSS_CACHE
+                .lock()
+                .ok()
+                .and_then(|mut cache| cache.get(&cache_key));
+            if let Some(sheet) = cached {
+                drop(in_flight);
                 return CachedStylesheetLoad {
-                    sheet: (**sheet).clone(),
+                    sheet: (*sheet).clone(),
                     text_len: 0,
                     emitted_fragments: 0,
                     replace_emitted: false,
                 };
             }
+            let Some(state) = in_flight.get(&cache_key).cloned() else {
+                let state = std::sync::Arc::new(CssParseState::new());
+                in_flight.insert(cache_key.clone(), state.clone());
+                break Some(state);
+            };
+            drop(in_flight);
+            let mut guard = state.result.lock().expect("CSS parse result poisoned");
+            while guard.is_none() {
+                guard = state.done.wait(guard).expect("CSS parse result poisoned");
+            }
+            let sheet = guard.as_ref().cloned().expect("CSS parse result set");
+            drop(guard);
+            if stylesheet_has_content(&sheet) {
+                return CachedStylesheetLoad {
+                    sheet: (*sheet).clone(),
+                    text_len: 0,
+                    emitted_fragments: 0,
+                    replace_emitted: false,
+                };
+            }
+            // Failed/empty loads may retry, but never remove a newer owner.
             if let Ok(mut in_flight) = CSS_PARSE_IN_FLIGHT.lock() {
-                in_flight.remove(&cache_key);
+                if in_flight.get(&cache_key).is_some_and(|owner| std::sync::Arc::ptr_eq(owner, &state)) {
+                    in_flight.remove(&cache_key);
+                }
             }
         }
-        let state = std::sync::Arc::new(CssParseState {
-            result: std::sync::Mutex::new(None),
-            done: std::sync::Condvar::new(),
-        });
-        CSS_PARSE_IN_FLIGHT
-            .lock()
-            .expect("CSS parse in-flight cache poisoned")
-            .insert(cache_key.clone(), state.clone());
-        Some(state)
     } else {
         None
     };
 
+    let owner = parse_state.map(|state| CssParseOwner {
+        key: cache_key.clone(), state, completed: false,
+    });
+    load_stylesheet_registered(css_url, media, loader, streaming_loader, owner, emit_fragment)
+}
+
+fn load_stylesheet_registered<F>(
+    css_url: String,
+    media: String,
+    loader: StylesheetLoader,
+    streaming_loader: Option<StreamingStylesheetLoader>,
+    mut owner: Option<CssParseOwner>,
+    mut emit_fragment: F,
+) -> CachedStylesheetLoad
+where
+    F: FnMut(css::Stylesheet),
+{
+    let media = css::MediaConditions::default().with_query(&media);
+    let state = owner.as_ref().map(|owner| owner.state.clone());
+    let mut emit_fragment = |fragment: css::Stylesheet| {
+        if let Some(state) = &state {
+            state.emit_fragment(&fragment);
+        }
+        emit_fragment(fragment);
+    };
     let mut combined = crate::css::Stylesheet::default();
     let mut text_len = 0usize;
     let mut emitted = 0usize;
@@ -939,14 +2470,11 @@ where
         let mut pending_parent = Vec::new();
         let mut import_prefix = true;
         let import_streaming_loader = streaming_loader.clone();
-        let mut process_complete_css = |complete_css: &str| {
-            let cleaned = css::parser::strip_css_comments(complete_css);
-            for unit in complete_css_units(&cleaned) {
+        let mut process_complete_css = |batch: CssStreamBatch| {
+            let imports = batch.imports(&mut import_prefix);
+            for unit in complete_css_units(&imports) {
                 let unit = unit.trim();
-                if import_prefix && unit.to_ascii_lowercase().starts_with("@charset") {
-                    continue;
-                }
-                if import_prefix && css_import_target(unit).is_some() {
+                if css_import_target(unit).is_some() {
                     if import_worker.is_none() {
                         import_worker = Some(ImportWorker::spawn(
                             css_url.clone(),
@@ -990,15 +2518,12 @@ where
                             );
                         },
                     );
-                } else if !unit.is_empty() {
-                    import_prefix = false;
                 }
             }
             if !import_prefix && let Some(worker) = import_worker.as_mut() {
                 worker.close_units();
             }
-            let mut fragment = css::Stylesheet::default();
-            fragment.parse_and_add_with_base_media_conditions(complete_css, &css_url, &media);
+            let fragment = batch.parse(&css_url, &media);
             if stylesheet_has_content(&fragment) {
                 if import_worker.is_some() {
                     pending_parent.push(fragment);
@@ -1044,14 +2569,9 @@ where
         };
         let streaming_result = streaming_loader(&css_url, &mut |chunk| {
             text_len += chunk.len();
-            if let Some(complete_css) = buffer.push(chunk) {
-                process_complete_css(&complete_css);
-            }
+            process_complete_css(buffer.push_batch(chunk, false));
         });
-        let tail = std::mem::take(&mut buffer.text);
-        if !tail.trim().is_empty() {
-            process_complete_css(&tail);
-        }
+        process_complete_css(buffer.push_batch("", true));
         drop(process_complete_css);
         if let Some(worker) = import_worker.take() {
             import_stream_failed |= worker.finish(&mut |fragment| {
@@ -1120,22 +2640,8 @@ where
         }
     }
 
-    if cache_parsed
-        && stylesheet_has_content(&combined)
-        && let Ok(mut cache) = PARSED_CSS_CACHE.lock()
-    {
-        cache.insert(cache_key.clone(), std::sync::Arc::new(combined.clone()));
-    }
-    if let Some(parse_state) = parse_state {
-        let mut guard = parse_state
-            .result
-            .lock()
-            .expect("CSS parse result poisoned");
-        *guard = Some(std::sync::Arc::new(combined.clone()));
-        parse_state.done.notify_all();
-        if let Ok(mut in_flight) = CSS_PARSE_IN_FLIGHT.lock() {
-            in_flight.remove(&cache_key);
-        }
+    if let Some(owner) = owner.as_mut() {
+        owner.complete(std::sync::Arc::new(combined.clone()), replace_emitted);
     }
 
     CachedStylesheetLoad {
@@ -1148,6 +2654,666 @@ where
 
 #[cfg(test)]
 mod stylesheet_loader_tests {
+struct ImportPrefixScope(bool, bool, [usize; 2]);
+impl ImportPrefixScope {
+    fn enter(legacy: bool) -> Self {
+        Self(CSS_IMPORT_PREFIX_LEGACY.replace(legacy), CSS_IMPORT_PREFIX_RECORDING.replace(true),
+            CSS_IMPORT_PREFIX_WORK.replace([0; 2]))
+    }
+}
+impl Drop for ImportPrefixScope {
+    fn drop(&mut self) {
+        CSS_IMPORT_PREFIX_LEGACY.set(self.0);
+        CSS_IMPORT_PREFIX_RECORDING.set(self.1);
+        CSS_IMPORT_PREFIX_WORK.set(self.2);
+    }
+}
+
+fn prefix_extract(source: &str, initial: bool, legacy: bool) -> (String, bool, [usize; 2]) {
+    let _scope = ImportPrefixScope::enter(legacy);
+    let batch = CssStreamBuffer::default().push_batch(source, true);
+    let mut prefix = initial;
+    let imports = batch.imports(&mut prefix);
+    (imports, prefix, CSS_IMPORT_PREFIX_WORK.get())
+}
+
+#[test]
+fn css_import_prefix_4096_classifications_to_one_and_zero_lowercase_bytes() {
+    let source = (0..4096).map(|index| format!(".r{index}{{color:red}}" )).collect::<String>();
+    let batch = CssStreamBuffer::default().push_batch(&source, true);
+    assert_eq!(batch.units.len(), 1, "same-context rules form one Source unit");
+    let old = prefix_extract(&source, true, true);
+    let actual = prefix_extract(&source, true, false);
+    assert_eq!((&actual.0, actual.1), (&old.0, old.1));
+    assert!(actual.0.is_empty() && !actual.1);
+    assert_eq!(old.2, [4096, source.len()]);
+    assert_eq!(actual.2, [1, 0]);
+    for legacy in [true, false] {
+        let closed = prefix_extract("@import 'must-not-reopen.css';.later{color:blue}", false, legacy);
+        assert!(closed.0.is_empty() && !closed.1);
+        assert_eq!(closed.2, [0, 0], "closed prefix skips classification in future batches");
+    }
+}
+
+#[test]
+fn css_import_prefix_charset_case_utf8_boundaries_and_late_imports_match_oracle() {
+    let valid = "@cHaRsEt \"UTF-8\";@ImPoRt 'first.css';.body{color:red}@import 'late.css';";
+    let actual = prefix_extract(valid, true, false);
+    assert_eq!(actual.0, "@ImPoRt 'first.css';\n");
+    assert!(!actual.1);
+    let fixtures = [valid, "@CHARSET 'UTF-8';@import 'first.css';",
+        "@charseté;@import 'first.css';", "@charseλ;@import 'late.css';",
+        "@charλ;@import 'late.css';", "é{}@import 'late.css';", "λ",
+        "/*é*/@charset/**/'UTF-8';@import/*gap*/ 'first.css';",
+        "@im/**/port 'not-recognized.css';@import 'late.css';",
+        "@\\69mport 'escaped.css';@import 'late.css';",
+        "@import 'a.css' layer(theme) supports(display:grid) screen;.x{color:red}",
+        "@media screen{}@import 'late.css';", "@layer theme{}@import 'late.css';",
+        "@import 'a.css';.x{content:'@import \\\"inside.css\\\";'}@import 'late.css';",
+        "@import 'a.css';.unfinished{content:'", "@charset", "", "/* unfinished"];
+    for source in fixtures {
+        for initial in [false, true] {
+            let actual = prefix_extract(source, initial, false);
+            let old = prefix_extract(source, initial, true);
+            assert_eq!((&actual.0, actual.1), (&old.0, old.1), "source={source:?} initial={initial}");
+            assert_eq!(actual.2[1], 0);
+        }
+    }
+}
+
+fn prefix_split_result(source: &str, split: usize, legacy: bool)
+    -> (Vec<(String, bool)>, css::Stylesheet) {
+    let _scope = ImportPrefixScope::enter(legacy);
+    let mut buffer = CssStreamBuffer::default();
+    let mut sheet = css::Stylesheet::default();
+    let mut prefix = true;
+    let mut events = Vec::new();
+    for (chunk, eof) in [(&source[..split], false), (&source[split..], true)] {
+        let batch = buffer.push_batch(chunk, eof);
+        events.push((batch.imports(&mut prefix), prefix));
+        sheet.append_fragment(batch.parse("https://prefix-splits.test/main.css", &css::MediaConditions::default()));
+    }
+    assert!(buffer.text.is_empty());
+    // A future batch must not revive a prefix closed by a rule or group.
+    let late = buffer.push_batch("@import 'future.css';", true);
+    let closed = !prefix;
+    let next = late.imports(&mut prefix);
+    if closed { assert!(next.is_empty() && !prefix); }
+    events.push((next, prefix));
+    (events, sheet)
+}
+
+#[test]
+fn css_import_prefix_whole_and_every_utf8_split_preserve_normalization_and_future_state() {
+    for source in [
+        "@ChArSeT 'UTF-8';/*λ*/@import 'first.css';@import url(second.css) layer(theme) screen;.ready{color:green}@import 'late.css';",
+        "@charset 'UTF-8';@import 'first.css';@media screen{@layer theme{.ready{content:'é';color:blue}}}@import 'late.css';",
+        "@import 'first.css';.ready{content:'/* not a comment */';color:red}/*tail*/",
+        "@charset\r\n'UTF-8';@import 'first.css';.ready{--x:\0;content:'é'}\u{000c}@import 'late.css';",
+        "@import 'first.css';.ready{color:green}.unfinished{content:'λ",
+    ] {
+        let whole = prefix_split_result(source, source.len(), true);
+        let expected_imports = whole.0[..2].iter().map(|event| event.0.as_str()).collect::<String>();
+        for split in source.char_indices().map(|(offset, _)| offset).chain([source.len()]) {
+            let actual = prefix_split_result(source, split, false);
+            let old = prefix_split_result(source, split, true);
+            assert_eq!(actual.0, old.0, "split={split} source={source:?}");
+            assert_stream_batch_source_parity(&actual.1, &old.1);
+            let imports = actual.0[..2].iter().map(|event| event.0.as_str()).collect::<String>();
+            assert_eq!(imports, expected_imports, "whole/split discovery split={split}");
+            assert_eq!(rule_signature(&actual.1), rule_signature(&whole.1));
+        }
+    }
+}
+
+fn prefix_load_and_cache(legacy: bool, split: bool) -> (css::Stylesheet, Vec<String>, Vec<String>) {
+    let _scope = ImportPrefixScope::enter(legacy);
+    let key = format!("import-prefix-cache-proof-{legacy}-{split}");
+    let root = "https://import-prefix-cache.test/root.css";
+    let fetched = Arc::new(Mutex::new(Vec::new()));
+    let seen = fetched.clone();
+    let stream: StreamingStylesheetLoader = Arc::new(move |url, emit| {
+        seen.lock().unwrap().push(url.to_string());
+        let source = match url {
+            "https://import-prefix-cache.test/root.css" => "@ChArSeT 'UTF-8';/*λ*/@import 'child.css';.parent{color:blue}@import 'late.css';",
+            "https://import-prefix-cache.test/child.css" => "@import 'grand.css';.child{color:green}",
+            "https://import-prefix-cache.test/grand.css" => ".grand{color:red}",
+            _ => return Err(format!("unexpected discovery {url}")),
+        };
+        if split {
+            for (start, ch) in source.char_indices() { emit(&source[start..start + ch.len_utf8()]); }
+        } else { emit(source); }
+        Ok(())
+    });
+    let mut published = Vec::new();
+    let loaded = load_stylesheet_cached(key.clone(), root.into(), String::new(),
+        Arc::new(|url| panic!("unexpected complete retry {url}")), Some(stream), true,
+        |sheet| published.extend(sheet.rules.into_iter().map(|rule| rule.original_selector)));
+    assert!(!loaded.replace_emitted);
+    assert!(loaded.text_len > 0);
+    assert_eq!(published, [".grand", ".child", ".parent"]);
+    let fetched = fetched.lock().unwrap().clone();
+    assert_eq!(fetched, [root, "https://import-prefix-cache.test/child.css", "https://import-prefix-cache.test/grand.css"]);
+    let retained = cached_parsed_stylesheet_shared(&key).unwrap();
+    assert_stream_batch_source_parity(&retained, &loaded.sheet);
+    let cached = load_stylesheet_cached(key.clone(), root.into(), String::new(),
+        Arc::new(|url| panic!("cache hit fetched {url}")), None, true,
+        |_| panic!("cache hit republished parse fragments"));
+    assert_eq!(cached.text_len, 0);
+    assert_eq!(cached.emitted_fragments, 0);
+    assert_stream_batch_source_parity(&cached.sheet, &loaded.sheet);
+    assert!(Arc::ptr_eq(&retained, &cached_parsed_stylesheet_shared(&key).unwrap()));
+
+    // Exercise real cache-hit publication, without a blocking channel consumer.
+    let (sender, _receiver) = std::sync::mpsc::sync_channel(0);
+    let publication = css::publication::StylesheetPublication::new(sender);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        let status = schedule_stylesheet_cached_with_ready_bytes_and_wake(key.clone(), root.into(), String::new(),
+            Arc::new(|url| panic!("publication cache hit fetched {url}")), None,
+            Some((71, publication.clone().into())), None, None);
+        if status != StylesheetSchedule::Contended { assert_eq!(status, StylesheetSchedule::Queued); break; }
+        assert!(std::time::Instant::now() < deadline);
+        std::thread::yield_now();
+    }
+    while !publication.is_complete(71, root) {
+        assert!(std::time::Instant::now() < deadline);
+        std::thread::yield_now();
+    }
+    let updates = publication.take_ready();
+    assert_eq!(updates.len(), 1);
+    assert_eq!(updates[0].slot, 71);
+    assert_eq!(updates[0].url, root);
+    assert!(updates[0].kind == types::StylesheetUpdateKind::Fragment);
+    assert_stream_batch_source_parity(&updates[0].sheet, &loaded.sheet);
+    let (author, slot) = updates[0].prepared.as_ref().unwrap();
+    assert_stream_batch_source_parity(author, &loaded.sheet);
+    assert_stream_batch_source_parity(slot, &loaded.sheet);
+    assert!(!publication.has_ready());
+    (loaded.sheet, fetched, published)
+}
+
+#[test]
+fn css_import_prefix_discovery_order_and_cached_publication_match_legacy() {
+    fn geometry(a: &types::WebCore, b: &types::WebCore) {
+        assert_eq!((&a.tag, &a.text, &a.attributes), (&b.tag, &b.text, &b.attributes));
+        assert_eq!(a.style, b.style);
+        for (a, b) in [(a.layout.content_rect, b.layout.content_rect),
+            (a.layout.padding_rect, b.layout.padding_rect), (a.layout.border_rect, b.layout.border_rect),
+            (a.layout.margin_rect, b.layout.margin_rect)] {
+            assert_eq!([a.x, a.y, a.w, a.h].map(f32::to_bits), [b.x, b.y, b.w, b.h].map(f32::to_bits));
+        }
+        assert_eq!(a.layout.baseline.to_bits(), b.layout.baseline.to_bits());
+        assert_eq!(a.layout.line_cache.len(), b.layout.line_cache.len());
+        for (a, b) in a.layout.line_cache.iter().zip(&b.layout.line_cache) {
+            assert_eq!((a.text_start, a.text_length), (b.text_start, b.text_length));
+            assert_eq!([a.x, a.y, a.width, a.height, a.ascent, a.descent].map(f32::to_bits),
+                [b.x, b.y, b.width, b.height, b.ascent, b.descent].map(f32::to_bits));
+            assert_eq!(a.char_x.iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
+                b.char_x.iter().map(|x| x.to_bits()).collect::<Vec<_>>());
+        }
+        assert_eq!(a.children.len(), b.children.len());
+        for (a, b) in a.children.iter().zip(&b.children) { geometry(a, b); }
+    }
+    let mut whole_signature = None;
+    for split in [false, true] {
+        let (old, old_fetches, old_publications) = prefix_load_and_cache(true, split);
+        let (actual, fetches, publications) = prefix_load_and_cache(false, split);
+        assert_eq!(fetches, old_fetches);
+        assert_eq!(publications, old_publications);
+        assert_stream_batch_source_parity(&actual, &old);
+        let signature = rule_signature(&actual);
+        if let Some(whole) = &whole_signature { assert_eq!(&signature, whole); }
+        else { whole_signature = Some(signature); }
+        for scale in [1.0, 2.0] {
+            for tiled in [false, true] {
+                let mut renderer = Renderer::from_font_system(layout::inline_layout::cache_test_font_system(false));
+                renderer.use_tiles = tiled;
+                let mut render = |sheet: &css::Stylesheet| {
+                    let mut doc = parse_html("<!doctype html><style>html{scrollbar-width:none}body{margin:0;background:white;font:18px/24px 'Rune Cache Fixture'}div{padding:3px}</style><div class='grand child parent'>Imported text λ</div>");
+                    doc.stylesheet.append_fragment(sheet.clone());
+                    doc.device_pixel_ratio = scale;
+                    let mut engine = layout::LayoutEngine::new();
+                    engine.viewport_h = 120.0;
+                    engine.scale = scale;
+                    engine.font_system = Some(&mut renderer.font_system);
+                    engine.layout(&mut doc, 240.0);
+                    drop(engine);
+                    renderer.invalidate_display_list();
+                    let mut pixels = tiny_skia::Pixmap::new((240.0 * scale) as u32, (120.0 * scale) as u32).unwrap();
+                    renderer.render(&mut doc, &mut pixels, scale);
+                    (doc, pixels.data().to_vec())
+                };
+                let expected = render(&old);
+                let rendered = render(&actual);
+                geometry(&rendered.0.root, &expected.0.root);
+                assert!(rendered.1 == expected.1, "DPR={scale} tiled={tiled} split={split} first_diff={:?}",
+                    rendered.1.chunks_exact(4).zip(expected.1.chunks_exact(4)).position(|(a, b)| a != b));
+            }
+        }
+    }
+}
+
+#[test]
+fn css_import_prefix_paused_tail_publishes_and_future_import_stays_ignored() {
+    let loader: StylesheetLoader = Arc::new(|url| panic!("unexpected fetch {url}"));
+    let (load, receiver) = async_css_load_for_test("import-prefix-paused-tail", loader, None);
+    load.push("@ChArSeT 'UTF-8';.ready{color:red}.unfinished{content:'");
+    let ready = receiver.recv_timeout(std::time::Duration::from_secs(10)).unwrap();
+    assert_eq!(ready.sheet.rules[0].original_selector, ".ready");
+    assert!(ready.prepared.is_some());
+    assert!(receiver.try_recv().is_err(), "no EOF or tail bytes have been supplied");
+    load.push("λ';color:blue}@import 'must-not-fetch.css';.later{color:green}");
+    load.end(Ok(()));
+    let updates = receive_css_updates(receiver);
+    let selectors: Vec<_> = updates.iter().flat_map(|update| &update.sheet.rules)
+        .map(|rule| rule.original_selector.as_str()).collect();
+    assert_eq!(selectors, [".unfinished", ".later"]);
+}
+    #[test]
+    fn stylesheet_loader_all_identity_only_normalizes_generated_keys() {
+        let url = "https://all-media-identity.test/style.css";
+        for media in ["", "all", "ALL", " \t\nAlL\r\u{000c}", " \t\r\n\u{000c}"] {
+            assert_eq!(stylesheet_loader_cache_key(url, media), format!("{url}\n"));
+            assert_eq!(stylesheet_loader_identity(format!("{url}\n{media}"), url, media),
+                (format!("{url}\n"), String::new()));
+            assert_eq!(stylesheet_loader_identity("opaque-user-key".into(), url, media),
+                ("opaque-user-key".into(), media.into()));
+        }
+        for media in ["screen", "print", "all and (min-width:900px)", "all, print",
+            "not all", "\u{000b}all", "\u{00a0}all", "/*comment*/all"] {
+            let key = format!("{url}\n{media}");
+            assert_eq!(stylesheet_loader_cache_key(url, media), key);
+            assert_eq!(stylesheet_loader_identity(key.clone(), url, media), (key, media.into()));
+        }
+    }
+
+    #[test]
+    fn stylesheet_loader_all_preload_link_share_one_fetch_and_parse() {
+        use std::sync::atomic::Ordering;
+        let url = "https://all-media-parse-once.test/style.css";
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let loader: StylesheetLoader = {
+            let calls = calls.clone();
+            Arc::new(move |_| {
+                calls.fetch_add(1, Ordering::SeqCst);
+                Ok(".plain { color:red } @media (min-width:300px) { .internal { color:blue } }".into())
+            })
+        };
+        let mut published = 0;
+        let first = load_stylesheet_cached(format!("{url}\n"), url.into(), String::new(),
+            loader.clone(), None, true, |_| published += 1);
+        assert!(first.text_len > 0 && published > 0, "cold route must parse and publish");
+        let key = stylesheet_loader_cache_key(url, "");
+        let retained = cached_parsed_stylesheet_shared(&key).unwrap();
+        for media in ["all", "ALL", " \tAlL\n\r\u{000c}", "\t \r\n"] {
+            let loaded = load_stylesheet_cached(format!("{url}\n{media}"), url.into(), media.into(),
+                loader.clone(), None, true, |_| panic!("equivalent all route parsed/published again"));
+            assert_eq!(loaded.text_len, 0);
+            assert_eq!(loaded.emitted_fragments, 0);
+            assert_eq!(rule_signature(&loaded.sheet), rule_signature(&first.sheet));
+            assert!(Arc::ptr_eq(&retained, &cached_parsed_stylesheet_shared(&key).unwrap()),
+                "same completed parsed owner, not a second compilation");
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        for media in ["print", "screen and (min-width:900px)"] {
+            let loaded = load_stylesheet_cached(stylesheet_loader_cache_key(url, media), url.into(), media.into(),
+                loader.clone(), None, true, |_| {});
+            assert!(loaded.text_len > 0, "genuine predicate must retain separate parsed identity");
+            assert_eq!(loaded.sheet.rules.len(), first.sheet.rules.len(), "false predicates retain rules");
+            assert!(loaded.sheet.rules.iter().all(|rule| !rule.media_condition.matches(500.0, 400.0)));
+            if media.starts_with("screen") {
+                assert!(loaded.sheet.rules.iter().all(|rule| rule.media_condition.matches(1000.0, 400.0)));
+            }
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), 3);
+        let doc = crate::parse_html("<link rel=stylesheet href=style.css media=' AlL '>");
+        assert!(doc.document_stylesheets.iter().any(|sheet| matches!(sheet,
+            crate::types::DocumentStylesheet::Linked { media, .. } if media == " AlL ")),
+            "document-link media is not normalized away");
+    }
+
+    #[test]
+    fn registration_only_stream_fragments_are_published_before_eof() {
+        let loader: StylesheetLoader = Arc::new(|_| panic!("no complete fallback"));
+        let (load, receiver) = async_css_load_for_test("registration-only", loader.clone(), None);
+        let source = "@property --registered {syntax:'<length>';inherits:false;initial-value:13px}";
+        load.push(source);
+        let first = receiver.recv_timeout(std::time::Duration::from_secs(10)).unwrap();
+        assert!(first.sheet.rules.is_empty());
+        assert_eq!(first.sheet.property_registrations.len(), 1);
+        assert_eq!(first.sheet.registered_properties["--registered"].initial_value.as_deref(), Some("13px"));
+        assert!(first.prepared.is_some());
+        load.end(Ok(()));
+        receive_css_updates(receiver);
+
+        let mut published = Vec::new();
+        let stream: StreamingStylesheetLoader = Arc::new(move |_, emit| { emit(source); Ok(()) });
+        let result = load_stylesheet_cached("registration-only-callback".into(),
+            "https://stream.test/registration.css".into(), String::new(), loader,
+            Some(stream), false, |sheet| published.push(sheet));
+        assert_eq!(published.len(), 1);
+        assert_eq!(result.sheet.property_registrations.len(), 1);
+    }
+
+    #[test]
+    fn streamed_disabled_supports_does_not_publish_global_metadata() {
+        let source = "@supports (unknown-property:no) { @font-face{font-family:Absent;src:url(absent.woff2)} @page{margin:99in} @property --absent{syntax:'*';inherits:false;initial-value:red} :root{--absent-root:red} }";
+        let mut expected = css::Stylesheet::default();
+        expected.parse_and_add_with_base(source, "https://stream.test/main.css");
+        assert!(expected.font_faces.is_empty());
+        assert!(expected.page_rules.is_empty());
+        assert!(expected.property_registrations.is_empty());
+        for split in 0..=source.len() {
+            let mut buffer = CssStreamBuffer::default();
+            let mut actual = css::Stylesheet::default();
+            for (chunk, eof) in [(&source[..split], false), (&source[split..], true)] {
+                actual.append_fragment(buffer.push_batch(chunk, eof)
+                    .parse("https://stream.test/main.css", &css::MediaConditions::default()));
+            }
+            assert!(!stylesheet_has_content(&actual), "split={split}");
+        }
+    }
+
+    #[test]
+    fn streamed_scope_and_container_keep_global_registrations() {
+        let source = "@media (min-width:400px){@container missing (width > 99999px){@scope (.missing){@property --global{syntax:'<length>';inherits:false;initial-value:13px}}}}";
+        let mut expected = css::Stylesheet::default();
+        expected.parse_and_add_with_base(source, "https://stream.test/main.css");
+        assert_eq!(expected.property_registrations.len(), 1);
+        for split in 0..=source.len() {
+            let mut buffer = CssStreamBuffer::default();
+            let mut actual = css::Stylesheet::default();
+            for (chunk, eof) in [(&source[..split], false), (&source[split..], true)] {
+                actual.append_fragment(buffer.push_batch(chunk, eof)
+                    .parse("https://stream.test/main.css", &css::MediaConditions::default()));
+            }
+            assert_eq!(actual.property_registrations, expected.property_registrations, "split={split}");
+            actual.set_layer_viewport(300.0, 500.0);
+            assert!(!actual.registered_properties.contains_key("--global"));
+            actual.set_layer_viewport(600.0, 500.0);
+            assert!(actual.registered_properties.contains_key("--global"));
+        }
+    }
+
+    fn rule_signature(sheet: &css::Stylesheet) -> Vec<String> {
+        sheet.rules.iter().map(|rule| format!("{:?}", (
+            &rule.original_selector, &rule.declarations, &rule.important_declarations,
+            &rule.media_condition, &rule.layer, &rule.scopes, &rule.scope_selector,
+            &rule.scope_limit_selector, &rule.container_condition,
+            &rule.nested_container_conditions, &rule.container_name,
+        ))).collect()
+    }
+
+    fn assert_stream_batch_source_parity(actual: &css::Stylesheet, expected: &css::Stylesheet) {
+        assert_eq!(rule_signature(actual), rule_signature(expected));
+        assert_eq!(actual.source_count, expected.source_count);
+        assert_eq!(actual.variables, expected.variables);
+        assert_eq!(actual.layer_order, expected.layer_order);
+        assert_eq!(actual.layer_declarations, expected.layer_declarations);
+        assert_eq!(actual.property_registrations, expected.property_registrations);
+        assert_eq!(actual.registered_properties, expected.registered_properties);
+        assert_eq!(format!("{:?}", actual.font_faces), format!("{:?}", expected.font_faces));
+        assert_eq!(format!("{:?}", actual.page_rules), format!("{:?}", expected.page_rules));
+        assert_eq!(format!("{:?}", actual.counter_styles), format!("{:?}", expected.counter_styles));
+        assert_eq!(format!("{:?}", actual.keyframe_rules), format!("{:?}", expected.keyframe_rules));
+        assert_eq!(actual.keyframes.len(), expected.keyframes.len());
+        for (name, stops) in &actual.keyframes {
+            assert_eq!(format!("{stops:?}"), format!("{:?}", expected.keyframes[name]));
+        }
+    }
+
+    const DIRECT_STREAM_BATCH_SOURCE: &str = "@layer base,theme;:root{--ink:green}@layer base{.item{color:red}}@media (min-width:300px){@layer theme{@scope (.owner){.item{color:var(--ink)}}@property --size{syntax:'<length>';inherits:false;initial-value:13px}@keyframes fade{from{opacity:0}to{opacity:1}}}@supports (display:grid){@container box (width > 10px){.query{width:17px}}}@supports (unknown-property:no){.absent{color:black}}@font-face{font-family:Unused;src:url(file:///nonexistent-direct-stream-font.woff2)}@page{margin:1cm}@counter-style badge{system:cyclic;symbols:'x'} .url-proof{background-image:url(icon.svg)}.item::before{content:'Badge ';color:blue}";
+
+    #[test]
+    fn css_stream_batch_direct_removes_temporary_sheets_and_appends() {
+        let media = css::MediaConditions::default().with_query("(max-width:900px)");
+        let parse = |legacy: bool| {
+            let mut buffer = CssStreamBuffer::default();
+            let batch = buffer.push_batch(DIRECT_STREAM_BATCH_SOURCE, true);
+            CSS_STREAM_BATCH_WORK.with(|work| work.set([0; 3]));
+            let sheet = if legacy {
+                batch.parse_sources::<true>("https://stream.test/css/main.css", &media)
+            } else { batch.parse("https://stream.test/css/main.css", &media) };
+            (sheet, CSS_STREAM_BATCH_WORK.with(|work| work.get()))
+        };
+        let (old, old_work) = parse(true);
+        let (actual, work) = parse(false);
+        assert_stream_batch_source_parity(&actual, &old);
+        assert!(old_work[0] >= 5, "fixture must exercise multiple group contexts");
+        assert_eq!(old_work, [old_work[0]; 3]);
+        assert_eq!(work, [old_work[0], 0, 0]);
+        assert!(actual.rules.iter().any(|rule| rule.declarations.values()
+            .any(|value| value.contains("https://stream.test/css/icon.svg"))));
+    }
+
+    #[test]
+    fn css_stream_batch_direct_matches_legacy_at_every_split_and_paused_prefix() {
+        let url = "https://stream.test/css/main.css";
+        let media = css::MediaConditions::default().with_query("(max-width:900px)");
+        for split in DIRECT_STREAM_BATCH_SOURCE.char_indices().map(|(i, _)| i)
+            .chain([DIRECT_STREAM_BATCH_SOURCE.len()])
+        {
+            let mut actual_buffer = CssStreamBuffer::default();
+            let mut old_buffer = CssStreamBuffer::default();
+            let mut actual = css::Stylesheet::default();
+            let mut old = css::Stylesheet::default();
+            for (chunk, eof) in [(&DIRECT_STREAM_BATCH_SOURCE[..split], false),
+                (&DIRECT_STREAM_BATCH_SOURCE[split..], true)]
+            {
+                actual.append_fragment(actual_buffer.push_batch(chunk, eof).parse(url, &media));
+                old.append_fragment(old_buffer.push_batch(chunk, eof).parse_sources::<true>(url, &media));
+                // Includes the paused first prefix, not only the complete result.
+                assert_stream_batch_source_parity(&actual, &old);
+                assert_eq!(actual_buffer.text, old_buffer.text);
+            }
+            for (width, height, dpr) in [(240.0, 180.0, 1.0), (480.0, 240.0, 2.0)] {
+                actual.set_media_environment(width, height, dpr);
+                old.set_media_environment(width, height, dpr);
+                actual.resolve_variables_for_viewport(width, height);
+                old.resolve_variables_for_viewport(width, height);
+                assert_stream_batch_source_parity(&actual, &old);
+            }
+        }
+    }
+
+    #[test]
+    fn css_stream_batch_direct_preserves_import_prefix_and_unfinished_group_release() {
+        let mut actual_buffer = CssStreamBuffer::default();
+        let mut old_buffer = CssStreamBuffer::default();
+        let mut actual_prefix = true;
+        let mut old_prefix = true;
+        let media = css::MediaConditions::default().with_query("screen");
+        let url = "https://stream.test/css/main.css";
+        let mut actual = css::Stylesheet::default();
+        let mut old = css::Stylesheet::default();
+        for (source, eof) in [
+            ("@charset 'utf-8';@import 'base.css';@media screen{@layer theme{", false),
+            (".ready{color:green}.pending{background:url('", false),
+            ("icon.svg');color:blue}}}", true),
+        ] {
+            let batch = actual_buffer.push_batch(source, eof);
+            let legacy = old_buffer.push_batch(source, eof);
+            assert_eq!(batch.imports(&mut actual_prefix), legacy.imports(&mut old_prefix));
+            assert_eq!(actual_prefix, old_prefix);
+            actual.append_fragment(batch.parse(url, &media));
+            old.append_fragment(legacy.parse_sources::<true>(url, &media));
+            assert_stream_batch_source_parity(&actual, &old);
+            assert_eq!(actual_buffer.text, old_buffer.text);
+            if source.starts_with(".ready") {
+                assert_eq!(actual.rules.len(), 1, "complete rule publishes before group close or EOF");
+                assert_eq!(actual.rules[0].original_selector, ".ready");
+                assert_eq!(actual_buffer.text, ".pending{background:url('");
+            }
+        }
+        assert_eq!(actual.rules.len(), 2);
+        assert!(actual_buffer.text.is_empty());
+    }
+
+    #[test]
+    fn css_stream_batch_direct_matches_legacy_and_whole_geometry_pixels_dpr_1_2() {
+        fn compare(a: &types::WebCore, b: &types::WebCore) {
+            assert_eq!((&a.tag, &a.text, &a.attributes), (&b.tag, &b.text, &b.attributes));
+            assert_eq!(a.style, b.style, "{}", a.tag);
+            assert_eq!(a.layout.content_rect, b.layout.content_rect, "{}", a.tag);
+            assert_eq!(a.layout.border_rect, b.layout.border_rect, "{}", a.tag);
+            assert_eq!(a.layout.baseline, b.layout.baseline, "{}", a.tag);
+            assert_eq!(a.children.len(), b.children.len());
+            for (a, b) in a.children.iter().zip(&b.children) { compare(a, b); }
+        }
+        let source = format!("body{{margin:0;background:white;font:16px/20px 'Rune Cache Fixture'}}.owner{{display:flex;flex-direction:column}}.item{{padding:4px}}{DIRECT_STREAM_BATCH_SOURCE}");
+        let url = "https://stream.test/css/main.css";
+        let media = css::MediaConditions::default();
+        let mut buffer = CssStreamBuffer::default();
+        let actual_sheet = buffer.push_batch(&source, true).parse(url, &media);
+        let mut buffer = CssStreamBuffer::default();
+        let old_sheet = buffer.push_batch(&source, true).parse_sources::<true>(url, &media);
+        let mut whole_sheet = css::Stylesheet::default();
+        whole_sheet.parse_and_add_with_base_media_conditions(&source, url, &media);
+        assert_stream_batch_source_parity(&actual_sheet, &old_sheet);
+        assert_eq!(rule_signature(&actual_sheet), rule_signature(&whole_sheet));
+        for scale in [1.0, 2.0] {
+            for tiled in [false, true] {
+                for width in [240.0, 480.0] {
+                    let mut renderer = Renderer::from_font_system(
+                        layout::inline_layout::cache_test_font_system(false));
+                    renderer.use_tiles = tiled;
+                    let mut render = |sheet: &css::Stylesheet| {
+                        let mut doc = parse_html("<!doctype html><body><main class=owner><p class=item>Ready text</p><a class=item href='/next'>Second line</a><svg width=20 height=20><rect width='10' height='10' fill='red'/></svg></main>");
+                        doc.stylesheet.append_fragment(sheet.clone());
+                        doc.device_pixel_ratio = scale;
+                        let mut engine = layout::LayoutEngine::new();
+                        engine.viewport_h = 180.0;
+                        engine.scale = scale;
+                        engine.font_system = Some(&mut renderer.font_system);
+                        engine.layout(&mut doc, width);
+                        drop(engine);
+                        renderer.invalidate_display_list();
+                        let mut pixels = tiny_skia::Pixmap::new((width * scale) as u32, (180.0 * scale) as u32).unwrap();
+                        renderer.render(&mut doc, &mut pixels, scale);
+                        (doc, pixels.data().to_vec())
+                    };
+                    let actual = render(&actual_sheet);
+                    for sheet in [&old_sheet, &whole_sheet] {
+                        let expected = render(sheet);
+                        compare(&actual.0.root, &expected.0.root);
+                        assert_eq!(actual.1, expected.1, "width={width} DPR={scale} tiled={tiled}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn nested_css_stream_matches_complete_group_context_at_every_split() {
+        let source = r#"@layer base, theme;
+            @media screen and (min-width:400px) {
+                @layer theme {
+                    @supports (display:grid) {
+                        @container outer (width > 200px) {
+                            @scope (.root) to (.limit) {
+                                .early { color:red; background-image:url(icon.svg) }
+                                @container inner (width > 100px) { .inner { color:blue } }
+                            }
+                        }
+                        @keyframes move { from { opacity:0 } to { opacity:1 } }
+                        @counter-style custom { system:cyclic; symbols:'x'; }
+                    }
+                    @supports (unknown-property:no) { .absent { color:black } }
+                }
+            }
+            .last { color:green }"#;
+        let media = css::MediaConditions::default().with_query("(max-width:1600px)");
+        let mut expected = css::Stylesheet::default();
+        expected.parse_and_add_with_base_media_conditions(source, "https://stream.test/style.css", &media);
+        for split in source.char_indices().map(|(i, _)| i).chain([source.len()]) {
+            let mut buffer = CssStreamBuffer::default();
+            let mut actual = css::Stylesheet::default();
+            for (chunk, eof) in [(&source[..split], false), (&source[split..], true)] {
+                actual.append_fragment(buffer.push_batch(chunk, eof).parse("https://stream.test/style.css", &media));
+            }
+            assert!(buffer.text.is_empty());
+            assert_eq!(rule_signature(&actual), rule_signature(&expected), "split {split}");
+            assert_eq!(actual.layer_order, expected.layer_order, "split {split}");
+            assert_eq!(actual.layer_declarations, expected.layer_declarations, "split {split}");
+            assert_eq!(format!("{:?}", actual.counter_styles), format!("{:?}", expected.counter_styles));
+            assert_eq!(format!("{:?}", actual.keyframe_rules), format!("{:?}", expected.keyframe_rules));
+        }
+    }
+
+    #[test]
+    fn nested_css_stream_releases_children_and_retains_only_unfinished_source() {
+        let mut buffer = CssStreamBuffer::default();
+        let mut prefix = true;
+        let opening = buffer.push_batch("@media screen { @layer theme {", false);
+        assert!(opening.imports(&mut prefix).is_empty());
+        assert!(!prefix, "even an empty grouping block ends the leading import prefix");
+        let declared = opening.parse("https://stream.test/main.css", &css::MediaConditions::default());
+        assert_eq!(declared.layer_order, ["theme"]);
+        let source = ".a{content:'}';color:red}.b{color:blue}.unfinished{background:url('";
+        let batch = buffer.push_batch(source, false);
+        assert_eq!(batch.units.len(), 1, "same-context siblings share a single parse batch");
+        let ready = batch.parse("https://stream.test/main.css", &css::MediaConditions::default());
+        assert_eq!(ready.rules.len(), 2);
+        assert!(ready.rules.iter().all(|rule| rule.layer == "theme"));
+        assert_eq!(buffer.text, ".unfinished{background:url('");
+        let tail = buffer.push_batch("icon.svg');color:green", true)
+            .parse("https://stream.test/main.css", &css::MediaConditions::default());
+        assert_eq!(tail.rules.len(), 1, "EOF recovery does not replay already published children");
+        assert_eq!(tail.rules[0].original_selector, ".unfinished");
+        assert_eq!(tail.rules[0].layer, "theme");
+    }
+
+    #[test]
+    fn nested_css_stream_anonymous_layer_identity_survives_chunks() {
+        let mut buffer = CssStreamBuffer::default();
+        let mut combined = css::Stylesheet::default();
+        for source in ["@layer {", ".a{color:red}", ".b{color:blue}", "}"] {
+            combined.append_fragment(buffer.push_batch(source, false)
+                .parse("https://stream.test/main.css", &css::MediaConditions::default()));
+        }
+        assert_eq!(combined.rules.len(), 2);
+        assert_eq!(combined.layer_order.len(), 1);
+        assert_eq!(combined.layer_declarations.len(), 1);
+        assert_eq!(combined.rules[0].layer, combined.layer_order[0]);
+        assert_eq!(combined.rules[1].layer, combined.layer_order[0]);
+    }
+
+    #[test]
+    fn nested_css_stream_single_character_delivery_preserves_opaque_leaf_blocks() {
+        let source = "@media screen{.a{--tokens:{x:y};content:'}';color:red} @keyframes spin{from{opacity:0}to{opacity:1}} .b{color:blue}}";
+        let mut buffer = CssStreamBuffer::default();
+        let mut actual = css::Stylesheet::default();
+        let mut expected = css::Stylesheet::default();
+        expected.parse_and_add_with_base(source, "https://stream.test/main.css");
+        for c in source.chars() {
+            actual.append_fragment(buffer.push_batch(&c.to_string(), false)
+                .parse("https://stream.test/main.css", &css::MediaConditions::default()));
+        }
+        actual.append_fragment(buffer.push_batch("", true)
+            .parse("https://stream.test/main.css", &css::MediaConditions::default()));
+        assert_eq!(rule_signature(&actual), rule_signature(&expected));
+        assert_eq!(format!("{:?}", actual.keyframe_rules), format!("{:?}", expected.keyframe_rules));
+    }
+
+    #[test]
+    fn scheduled_async_css_publishes_nested_children_without_outer_close_or_eof() {
+        let (load, receiver) = async_css_load_for_test("nested-before-close",
+            Arc::new(|_| panic!("no fallback fetch")), None);
+        load.push("@media (min-width:400px) { @supports (display:grid) { .early {color:red} .next {color:blue}");
+        let first = receiver.recv_timeout(std::time::Duration::from_secs(10)).unwrap();
+        assert_eq!(first.sheet.rules.len(), 2);
+        assert_eq!(first.sheet.rules[0].original_selector, ".early");
+        assert!(first.prepared.is_some());
+        assert!(receiver.try_recv().is_err());
+        load.push("} .third {color:green} }");
+        load.end(Ok(()));
+        let second = receiver.recv_timeout(std::time::Duration::from_secs(10)).unwrap();
+        assert_eq!(second.sheet.rules.len(), 1);
+        assert_eq!(second.sheet.rules[0].original_selector, ".third");
+        receive_css_updates(receiver);
+    }
+
     #[test]
     fn streamed_inactive_keyframes_survive_until_their_media_matches() {
         let mut combined = crate::css::Stylesheet::default();
@@ -1164,6 +3330,782 @@ mod stylesheet_loader_tests {
     }
     use super::*;
     use std::sync::{Arc, Mutex};
+
+    fn schedule_css_for_test(
+        key: &str,
+        loader: StylesheetLoader,
+        streaming: Option<StreamingStylesheetLoader>,
+        subscriber: Option<(usize, std::sync::mpsc::Sender<types::PendingStylesheetResult>)>,
+    ) -> StylesheetSchedule {
+        schedule_css_with_wake_for_test(key, loader, streaming, subscriber, None)
+    }
+
+    fn schedule_css_with_wake_for_test(
+        key: &str,
+        loader: StylesheetLoader,
+        streaming: Option<StreamingStylesheetLoader>,
+        subscriber: Option<(usize, std::sync::mpsc::Sender<types::PendingStylesheetResult>)>,
+        wake: Option<StylesheetWake>,
+    ) -> StylesheetSchedule {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            let status = if wake.is_some() {
+                schedule_stylesheet_cached_with_ready_bytes_and_wake(
+                    key.into(), format!("https://subscriber.test/{key}.css"), String::new(),
+                    loader.clone(), streaming.clone(),
+                    subscriber.clone().map(|(slot, sender)| (slot, sender.into())), None, wake.clone(),
+                )
+            } else {
+                schedule_stylesheet_cached(
+                    key.into(), format!("https://subscriber.test/{key}.css"), String::new(),
+                    loader.clone(), streaming.clone(), subscriber.clone(),
+                )
+            };
+            if status != StylesheetSchedule::Contended {
+                return status;
+            }
+            assert!(std::time::Instant::now() < deadline, "CSS coordinator remained contended");
+            std::thread::yield_now();
+        }
+    }
+
+    fn receive_css_updates(
+        receiver: std::sync::mpsc::Receiver<types::PendingStylesheetResult>,
+    ) -> Vec<types::PendingStylesheetResult> {
+        let mut updates = Vec::new();
+        loop {
+            match receiver.recv_timeout(std::time::Duration::from_secs(10)) {
+                Ok(update) => updates.push(update),
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return updates,
+                Err(error) => panic!("CSS subscriber did not complete: {error}"),
+            }
+        }
+    }
+
+    #[test]
+    fn inline_import_updates_preserve_local_rules_and_document_order() {
+        let base = "https://inline-import.test/pages/index.html";
+        let source: Arc<str> = "@import url(../first.css); @import url(../second.css); .local{color:green}".into();
+        let mut doc = parse_html("<!doctype html><body>");
+        doc.base_url = base.into();
+        doc.viewport_w = 800.0;
+        doc.viewport_h = 600.0;
+        doc.reserve_streamed_inline_stylesheet(source.to_string(), String::new());
+        doc.take_inline_stylesheet_requests();
+        let local = parsed_inline_stylesheet(&source, base);
+        let (tx, rx) = std::sync::mpsc::sync_channel(16);
+        let tx = Arc::new(tx);
+        let mut first = types::PendingStylesheetResult::replace(0, String::new(), (*local).clone(), String::new());
+        first.inline_source = Some((source.clone(), base.into(), local.clone()));
+        tx.send(first).unwrap();
+        doc.pending_stylesheets = Some(rx);
+        assert!(doc.poll_pending_stylesheets());
+        assert!(doc.stylesheet.rules.iter().any(|rule| rule.original_selector == ".local"));
+        let stream: StreamingStylesheetLoader = Arc::new(|url, emit| {
+            match url {
+                "https://inline-import.test/first.css" => emit(".first{color:red}"),
+                "https://inline-import.test/second.css" => emit(".second{color:blue}"),
+                _ => panic!("unexpected import URL: {url}"),
+            }
+            Ok(())
+        });
+        publish_inline_imports(0, source, base.into(), String::new(), local,
+            Arc::new(|_| panic!("streaming imports must not need a fallback")), stream,
+            tx.clone(), None);
+        drop(tx);
+        assert!(doc.poll_pending_stylesheets());
+        let selectors: Vec<_> = doc.stylesheet.rules.iter().filter_map(|rule| {
+            matches!(rule.original_selector.as_str(), ".first" | ".second" | ".local")
+                .then_some(rule.original_selector.as_str())
+        }).collect();
+        assert_eq!(selectors, [".first", ".second", ".local"]);
+    }
+
+    #[test]
+    fn inline_import_partial_failure_replaces_incomplete_rules() {
+        let source: Arc<str> = "@import 'framework.css'; .local{color:green}".into();
+        let base = "https://inline-retry.test/index.html";
+        let local = parsed_inline_stylesheet(&source, base);
+        let (sender, receiver) = std::sync::mpsc::sync_channel(16);
+        publish_inline_imports(0, source, base.into(), String::new(), local,
+            Arc::new(|url| {
+                assert_eq!(url, "https://inline-retry.test/framework.css");
+                Ok(".complete{color:blue}".into())
+            }), Arc::new(|_, emit| {
+                emit(".incomplete{color:red}");
+                Err("interrupted stream".into())
+            }), Arc::new(sender), None);
+        let updates: Vec<_> = receiver.into_iter().collect();
+        assert!(updates.len() >= 2);
+        let last = &updates.last().unwrap().sheet;
+        let selectors: Vec<_> = last.rules.iter().map(|rule| rule.original_selector.as_str()).collect();
+        assert_eq!(selectors, [".complete", ".local"]);
+    }
+
+    #[test]
+    fn scheduled_css_joiners_do_not_enqueue_and_late_joiners_receive_full_sheet() {
+        scheduled_css_subscriber_delivery(false, false);
+    }
+
+    #[test]
+    fn prepared_css_delivery_coalesces_ready_fragments_but_not_replacements_or_recipients() {
+        let state = CssParseState::new();
+        // Hold the drain so this test exercises a ready burst deterministically.
+        state.delivery.lock().unwrap().running = true;
+        let (sender, receiver) = std::sync::mpsc::sync_channel(8);
+        let sender = std::sync::Arc::new(sender);
+        let (other, other_receiver) = std::sync::mpsc::sync_channel(8);
+        let other = std::sync::Arc::new(other);
+        let enqueue = |selector: &str, kind, sender: &std::sync::Arc<std::sync::mpsc::SyncSender<types::PendingStylesheetResult>>| {
+            let mut sheet = css::Stylesheet::default();
+            sheet.parse_and_add_author(&format!("{selector} {{ color: red }}"));
+            state.queue_delivery(std::sync::Arc::new(sheet), vec![(CssParseSubscriber {
+                slot: 3, sender: sender.clone().into(), url: "https://handoff.test/burst.css".into(),
+                media: "screen".into(), late: false, wake: None,
+            }, kind)]);
+        };
+        enqueue(".first", types::StylesheetUpdateKind::Fragment, &sender);
+        enqueue(".second", types::StylesheetUpdateKind::Fragment, &sender);
+        enqueue(".replacement", types::StylesheetUpdateKind::Replace, &sender);
+        enqueue(".third", types::StylesheetUpdateKind::Fragment, &sender);
+        enqueue(".other", types::StylesheetUpdateKind::Fragment, &other);
+        let deliveries = std::mem::take(&mut state.delivery.lock().unwrap().pending);
+        assert_eq!(deliveries.len(), 4);
+        for delivery in deliveries { delivery.send(); }
+        let first = receiver.try_recv().unwrap();
+        assert_eq!(first.sheet.rules.iter().map(|rule| rule.original_selector.as_str())
+            .collect::<Vec<_>>(), [".first", ".second"]);
+        assert_eq!(first.prepared.unwrap().0.rules.len(), 2);
+        assert!(receiver.try_recv().unwrap().kind == types::StylesheetUpdateKind::Replace);
+        assert_eq!(receiver.try_recv().unwrap().sheet.rules[0].original_selector, ".third");
+        assert_eq!(other_receiver.try_recv().unwrap().sheet.rules[0].original_selector, ".other");
+        assert!(receiver.try_recv().is_err());
+        assert!(other_receiver.try_recv().is_err());
+    }
+
+    #[test]
+    fn prepared_css_delivery_fifo_keeps_fragments_before_replacement() {
+        let state = CssParseState::new();
+        let (sender, receiver) = std::sync::mpsc::channel();
+        for (selector, kind) in [
+            (".imported", types::StylesheetUpdateKind::Fragment),
+            (".parent", types::StylesheetUpdateKind::Fragment),
+            (".replacement", types::StylesheetUpdateKind::Replace),
+        ] {
+            let mut sheet = css::Stylesheet::default();
+            sheet.parse_and_add_author(&format!("{selector} {{ color: red }}"));
+            state.queue_delivery(std::sync::Arc::new(sheet), vec![(CssParseSubscriber {
+                slot: 3, sender: sender.clone().into(), url: "https://handoff.test/main.css".into(),
+                media: "screen".into(), late: false, wake: None,
+            }, kind)]);
+        }
+        drop(sender);
+        let updates = receive_css_updates(receiver);
+        assert_eq!(updates.len(), 3);
+        for (update, selector) in updates.iter().zip([".imported", ".parent", ".replacement"]) {
+            assert_eq!(update.slot, 3);
+            assert_eq!(update.media, "screen");
+            assert_eq!(update.sheet.rules[0].original_selector, selector);
+            let (author, slot) = update.prepared.as_ref().expect("CPU-prepared copies");
+            assert_eq!(author.rules[0].original_selector, selector);
+            assert_eq!(slot.rules[0].original_selector, selector);
+            assert_eq!(author.source_count, update.sheet.source_count);
+            assert_eq!(slot.source_count, update.sheet.source_count);
+        }
+        assert!(updates[0].kind == types::StylesheetUpdateKind::Fragment);
+        assert!(updates[2].kind == types::StylesheetUpdateKind::Replace);
+    }
+
+    fn async_css_load_for_test(
+        key: &str, loader: StylesheetLoader, stream: Option<StreamingStylesheetLoader>,
+    ) -> (std::sync::Arc<AsyncCssLoad>, std::sync::mpsc::Receiver<types::PendingStylesheetResult>) {
+        let state = std::sync::Arc::new(CssParseState::new());
+        let (sender, receiver) = std::sync::mpsc::channel();
+        state.subscribers.lock().unwrap().entries.push(CssParseSubscriber {
+            slot: 0, sender: sender.into(), url: format!("https://async-css.test/{key}.css"),
+            media: String::new(), late: false, wake: None,
+        });
+        let owner = CssParseOwner { key: key.into(), state, completed: false };
+        (AsyncCssLoad::new(owner, format!("https://async-css.test/{key}.css"),
+            String::new(), loader, stream), receiver)
+    }
+
+    #[test]
+    fn scheduled_async_css_publishes_complete_rules_before_eof() {
+        let loader: StylesheetLoader = Arc::new(|_| panic!("no fallback fetch"));
+        let (load, receiver) = async_css_load_for_test("before-eof", loader, None);
+        load.push(".early { color:red } .unfinished { content:'");
+        let first = receiver.recv_timeout(std::time::Duration::from_secs(10)).unwrap();
+        assert_eq!(first.sheet.rules[0].original_selector, ".early");
+        assert!(first.prepared.is_some());
+        assert!(receiver.try_recv().is_err());
+        load.push("\u{03bb}'; color:blue }");
+        load.end(Ok(()));
+        let second = receiver.recv_timeout(std::time::Duration::from_secs(10)).unwrap();
+        assert_eq!(second.sheet.rules[0].original_selector, ".unfinished");
+        assert!(second.sheet.rules[0].declarations.get("content").unwrap().contains('\u{03bb}'));
+    }
+
+    #[test]
+    fn scheduled_async_import_ready_wakes_without_parent_chunk_or_eof() {
+        let loader: StylesheetLoader = Arc::new(|_| panic!("no fallback fetch"));
+        let stream: StreamingStylesheetLoader = Arc::new(|url, emit| {
+            assert_eq!(url, "https://async-css.test/imported.css");
+            emit(".imported { color:red }");
+            Ok(())
+        });
+        let (load, receiver) = async_css_load_for_test("import-wake", loader, Some(stream));
+        load.push("@import 'imported.css'; .parent { color:blue }");
+        let imported = receiver.recv_timeout(std::time::Duration::from_secs(10)).unwrap();
+        let parent = receiver.recv_timeout(std::time::Duration::from_secs(10)).unwrap();
+        assert_eq!(imported.sheet.rules[0].original_selector, ".imported");
+        assert_eq!(parent.sheet.rules[0].original_selector, ".parent");
+        load.end(Ok(()));
+    }
+
+    #[test]
+    fn scheduled_async_css_chunk_limit_preserves_utf8_and_import_scope() {
+        let loader: StylesheetLoader = Arc::new(|_| panic!("no fallback fetch"));
+        let stream: StreamingStylesheetLoader = Arc::new(|_, emit| {
+            emit(".imported { background-image:url(icon.png) }");
+            Ok(())
+        });
+        let (load, receiver) = async_css_load_for_test("scope", loader, Some(stream));
+        load.push("@import 'assets/imported.css' layer(theme) screen;");
+        let prefix = ".boundary { content:'";
+        let text = format!("{prefix}{}\u{03bb}';color:red}}",
+            "x".repeat(ASYNC_CSS_CHUNK_BYTES - prefix.len() - 1));
+        load.push(&text);
+        load.end(Ok(()));
+        let updates = receive_css_updates(receiver);
+        let rules = updates.iter().flat_map(|update| &update.sheet.rules).collect::<Vec<_>>();
+        assert_eq!(rules.len(), 2);
+        assert_eq!(rules[0].original_selector, ".imported");
+        assert_eq!(rules[0].layer, "theme");
+        assert!(rules[0].declarations.get("background-image").unwrap()
+            .contains("https://async-css.test/assets/icon.png"));
+        assert_eq!(rules[1].original_selector, ".boundary");
+        assert!(rules[1].declarations.get("content").unwrap().contains('\u{03bb}'));
+        assert!(updates.iter().any(|update| update.sheet.layer_order.iter().any(|layer| layer == "theme")));
+    }
+
+    #[test]
+    fn scheduled_async_saturated_roots_and_import_lane_make_nested_progress() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        struct ReleaseOnDrop(Arc<AtomicBool>);
+        impl Drop for ReleaseOnDrop {
+            fn drop(&mut self) { self.0.store(true, Ordering::Release); }
+        }
+        let release = Arc::new(AtomicBool::new(false));
+        let _release_on_failure = ReleaseOnDrop(release.clone());
+        let nested_started = Arc::new(AtomicUsize::new(0));
+        let gate = release.clone();
+        let started = nested_started.clone();
+        let stream: StreamingStylesheetLoader = Arc::new(move |url, emit| {
+            if url.ends_with("imported.css") {
+                emit("@import 'nested.css'; .imported { color:red }");
+            } else if url.ends_with("nested.css") {
+                started.fetch_add(1, Ordering::AcqRel);
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+                while !gate.load(Ordering::Acquire) {
+                    if std::time::Instant::now() > deadline { return Err("nested import gate timed out".into()); }
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                }
+                emit(".nested { color:green }");
+            } else { return Err(format!("unexpected import {url}")); }
+            Ok(())
+        });
+        let roots = CSS_RESOURCE_POOL.current_num_threads();
+        let import_limit = CSS_IMPORT_POOL.current_num_threads();
+        let loader: StylesheetLoader = Arc::new(|_| Err("fallback forbidden".into()));
+        let mut loads = Vec::new();
+        let mut receivers = Vec::new();
+        let (finished_tx, finished_rx) = std::sync::mpsc::channel();
+        for index in 0..roots {
+            let (load, receiver) = async_css_load_for_test(
+                &format!("saturated-{index}/root"), loader.clone(), Some(stream.clone()),
+            );
+            loads.push(load.clone());
+            receivers.push(receiver);
+            let finished = finished_tx.clone();
+            spawn_css_resource_task(move || {
+                load.push("@import 'imported.css'; .parent { color:blue }");
+                let chunk = format!(".later {{ color:black }}{}", " ".repeat(ASYNC_CSS_CHUNK_BYTES - 24));
+                for _ in 0..ASYNC_CSS_QUEUE_CHUNKS + 2 { load.push(&chunk); }
+                load.end(Ok(()));
+                let _ = finished.send(());
+            });
+        }
+        drop(finished_tx);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            let depths = loads.iter().map(|load| load.queue.lock().unwrap().chunks.len()).collect::<Vec<_>>();
+            let started = nested_started.load(Ordering::Acquire);
+            if depths.iter().all(|&depth| depth == ASYNC_CSS_QUEUE_CHUNKS)
+                && started >= roots.min(import_limit) { break; }
+            assert!(std::time::Instant::now() < deadline,
+                "root queues/import lane did not reach saturation: depths={depths:?}, nested_started={started}, roots={roots}, import_limit={import_limit}");
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        assert!(finished_rx.try_recv().is_err(), "root producers must be backpressured");
+        release.store(true, Ordering::Release);
+        for _ in 0..roots {
+            finished_rx.recv_timeout(std::time::Duration::from_secs(10)).expect("root producer must resume");
+        }
+        for receiver in receivers {
+            for expected in [".nested", ".imported", ".parent"] {
+                let update = receiver.recv_timeout(std::time::Duration::from_secs(10)).unwrap();
+                assert_eq!(update.sheet.rules[0].original_selector, expected);
+            }
+        }
+    }
+
+    #[test]
+    fn scheduled_async_css_failed_stream_replaces_partial_delivery() {
+        let loader: StylesheetLoader = Arc::new(|_| Ok(".replacement { color:blue }".into()));
+        let (load, receiver) = async_css_load_for_test("failed", loader, None);
+        load.push(".partial { color:red }");
+        let first = receiver.recv_timeout(std::time::Duration::from_secs(10)).unwrap();
+        assert_eq!(first.sheet.rules[0].original_selector, ".partial");
+        load.end(Err("stream failed".into()));
+        let replaced = receiver.recv_timeout(std::time::Duration::from_secs(10)).unwrap();
+        assert!(replaced.kind == types::StylesheetUpdateKind::Replace);
+        assert_eq!(replaced.sheet.rules.len(), 1);
+        assert_eq!(replaced.sheet.rules[0].original_selector, ".replacement");
+    }
+
+    #[test]
+    fn scheduled_css_subscribers_preserve_failed_stream_replacement() {
+        scheduled_css_subscriber_delivery(true, true);
+    }
+
+    #[test]
+    fn scheduled_css_wakes_ready_early_and_late_subscribers() {
+        scheduled_css_subscriber_delivery(false, true);
+    }
+
+    fn scheduled_css_subscriber_delivery(fail_stream: bool, with_wake: bool) {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let key = if fail_stream { "subscriber-stream-replacement" } else if with_wake { "subscriber-stream-wakes" } else { "subscriber-stream-success" };
+        let owner_wakes = Arc::new(AtomicUsize::new(0));
+        let early_wakes = Arc::new(AtomicUsize::new(0));
+        let late_wakes = Arc::new(AtomicUsize::new(0));
+        let wake_for = |count: &Arc<AtomicUsize>| -> Option<StylesheetWake> {
+            let count = count.clone();
+            with_wake.then(|| Arc::new(move || { count.fetch_add(1, Ordering::SeqCst); }) as StylesheetWake)
+        };
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let (first_tx, first_rx) = std::sync::mpsc::channel();
+        let (finish_tx, finish_rx) = std::sync::mpsc::channel();
+        let first_rx = Mutex::new(first_rx);
+        let finish_rx = Mutex::new(finish_rx);
+        let stream: StreamingStylesheetLoader = Arc::new(move |_, emit| {
+            started_tx.send(()).unwrap();
+            first_rx.lock().unwrap().recv_timeout(std::time::Duration::from_secs(10)).unwrap();
+            emit(".first { color: red }");
+            finish_rx.lock().unwrap().recv_timeout(std::time::Duration::from_secs(10)).unwrap();
+            if fail_stream {
+                Err("test interrupted stream".into())
+            } else {
+                emit(".second { color: blue }");
+                Ok(())
+            }
+        });
+        let loader: StylesheetLoader = Arc::new(move |_| {
+            assert!(fail_stream, "successful stream must not fall back");
+            Ok(".replacement { color: green }".into())
+        });
+        let (owner_tx, owner_rx) = std::sync::mpsc::channel();
+        let (early_tx, early_rx) = std::sync::mpsc::channel();
+        let (late_tx, late_rx) = std::sync::mpsc::channel();
+        let queued = CSS_RESOURCE_TASKS_ENQUEUED.with(|count| count.get());
+        assert_eq!(schedule_css_with_wake_for_test(key, loader.clone(), Some(stream.clone()), Some((3, owner_tx)), wake_for(&owner_wakes)), StylesheetSchedule::Queued);
+        started_rx.recv_timeout(std::time::Duration::from_secs(10)).unwrap();
+        assert_eq!(schedule_css_with_wake_for_test(key, loader.clone(), Some(stream.clone()), Some((7, early_tx)), wake_for(&early_wakes)), StylesheetSchedule::Joined);
+        // Preload joins also retain no extra task or result channel.
+        assert_eq!(schedule_css_for_test(key, loader.clone(), Some(stream.clone()), None), StylesheetSchedule::Joined);
+        first_tx.send(()).unwrap();
+        let first = early_rx.recv_timeout(std::time::Duration::from_secs(10)).unwrap();
+        assert_eq!(first.slot, 7);
+        assert!(matches!(first.kind, types::StylesheetUpdateKind::Fragment));
+        assert_eq!(first.sheet.rules[0].original_selector, ".first");
+        assert!(first.prepared.is_some(), "fragment must be prepared before source completion");
+        assert_eq!(schedule_css_with_wake_for_test(key, loader.clone(), Some(stream), Some((11, late_tx)), wake_for(&late_wakes)), StylesheetSchedule::Joined);
+        assert_eq!(CSS_RESOURCE_TASKS_ENQUEUED.with(|count| count.get()), queued + 1);
+        finish_tx.send(()).unwrap();
+        let owner_updates = receive_css_updates(owner_rx);
+        let early_updates = receive_css_updates(early_rx);
+        let late_updates = receive_css_updates(late_rx);
+        assert_eq!(owner_updates.len(), 2);
+        assert_eq!(early_updates.len(), 1);
+        assert_eq!(late_updates.len(), 1);
+        assert_eq!(late_updates[0].slot, 11);
+        assert!(matches!(late_updates[0].kind, types::StylesheetUpdateKind::Replace));
+        if fail_stream {
+            assert!(matches!(early_updates[0].kind, types::StylesheetUpdateKind::Replace));
+            assert_eq!(late_updates[0].sheet.rules[0].original_selector, ".replacement");
+            assert_eq!(late_updates[0].sheet.rules.len(), 1);
+        } else {
+            assert!(matches!(early_updates[0].kind, types::StylesheetUpdateKind::Fragment));
+            assert_eq!(late_updates[0].sheet.rules.len(), 2);
+            assert_eq!(late_updates[0].sheet.rules[1].original_selector, ".second");
+        }
+        assert!(!CSS_PARSE_IN_FLIGHT.lock().unwrap().contains_key(key));
+        if with_wake {
+            assert_eq!(owner_wakes.load(Ordering::SeqCst), 2);
+            assert_eq!(early_wakes.load(Ordering::SeqCst), 2);
+            assert_eq!(late_wakes.load(Ordering::SeqCst), 1);
+            let ready_wakes = Arc::new(AtomicUsize::new(0));
+            let (sender, receiver) = std::sync::mpsc::channel();
+            assert_eq!(schedule_css_with_wake_for_test(key, loader.clone(), None, Some((20, sender)), wake_for(&ready_wakes)), StylesheetSchedule::Queued);
+            let ready_updates = receive_css_updates(receiver);
+            assert_eq!(ready_updates.len(), 1);
+            assert!(ready_updates[0].prepared.is_some(), "warm cache must prepare owned delivery");
+            assert_eq!(ready_wakes.load(Ordering::SeqCst), 1);
+            let (sender, receiver) = std::sync::mpsc::channel();
+            drop(receiver);
+            assert_eq!(schedule_css_with_wake_for_test(key, loader, None, Some((21, sender)), wake_for(&ready_wakes)), StylesheetSchedule::Queued);
+            assert_eq!(schedule_css_for_test(key, Arc::new(|_| panic!("ready preload fetched")), None, None), StylesheetSchedule::Ready);
+            assert_eq!(ready_wakes.load(Ordering::SeqCst), 1, "disconnected receiver must not wake");
+        }
+    }
+
+    #[test]
+    fn scheduled_css_wake_panic_during_owner_unwind_is_isolated() {
+        let key = "subscriber-wake-during-unwind";
+        let state = Arc::new(CssParseState::new());
+        let (sender, receiver) = std::sync::mpsc::channel();
+        state.subscribers.lock().unwrap().entries.push(CssParseSubscriber {
+            slot: 1, sender: sender.into(), url: "https://wake-unwind.test/root.css".into(), media: String::new(),
+            late: false, wake: Some(Arc::new(|| panic!("test wake callback panic"))),
+        });
+        CSS_PARSE_IN_FLIGHT.lock().unwrap().insert(key.into(), state.clone());
+        let owner = CssParseOwner { key: key.into(), state, completed: false };
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+            let _owner = owner;
+            panic!("test owner unwind");
+        }));
+        assert!(result.is_err());
+        let updates = receive_css_updates(receiver);
+        assert_eq!(updates.len(), 1);
+        assert!(matches!(updates[0].kind, types::StylesheetUpdateKind::Replace));
+        assert!(!CSS_PARSE_IN_FLIGHT.lock().unwrap().contains_key(key));
+    }
+
+    #[test]
+    fn scheduled_css_subscriber_limit_and_contention_do_not_enqueue() {
+        let key = "subscriber-cap-and-contention";
+        let state = Arc::new(CssParseState::new());
+        CSS_PARSE_IN_FLIGHT.lock().unwrap().insert(key.into(), state.clone());
+        let mut owner = CssParseOwner { key: key.into(), state, completed: false };
+        let loader: StylesheetLoader = Arc::new(|_| panic!("joined request fetched"));
+        let queued = CSS_RESOURCE_TASKS_ENQUEUED.with(|count| count.get());
+        let (sender, receiver) = std::sync::mpsc::channel();
+        for slot in 0..MAX_CSS_PARSE_SUBSCRIBERS {
+            assert_eq!(schedule_css_for_test(key, loader.clone(), None, Some((slot, sender.clone()))), StylesheetSchedule::Joined);
+        }
+        assert_eq!(schedule_css_for_test(key, loader.clone(), None, Some((999, sender.clone()))), StylesheetSchedule::Limit);
+        {
+            let _coordinator = CSS_PARSE_IN_FLIGHT.lock().unwrap();
+            assert_eq!(schedule_stylesheet_cached(key.into(), "unused".into(), String::new(), loader, None, Some((999, sender.clone()))), StylesheetSchedule::Contended);
+        }
+        assert_eq!(CSS_RESOURCE_TASKS_ENQUEUED.with(|count| count.get()), queued);
+        owner.complete(Arc::new(css::Stylesheet::default()), false);
+        drop(sender);
+        assert_eq!(receive_css_updates(receiver).len(), MAX_CSS_PARSE_SUBSCRIBERS);
+    }
+
+    #[test]
+    fn scheduled_css_loader_unwind_closes_subscribers_and_removes_owner() {
+        let key = "subscriber-loader-unwind";
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let loader: StylesheetLoader = Arc::new(|_| panic!("test CSS loader unwind"));
+        assert_eq!(schedule_css_for_test(key, loader, None, Some((5, sender))), StylesheetSchedule::Queued);
+        let updates = receive_css_updates(receiver);
+        assert_eq!(updates.len(), 1);
+        assert!(matches!(updates[0].kind, types::StylesheetUpdateKind::Replace));
+        assert!(updates[0].sheet.rules.is_empty());
+        assert!(!CSS_PARSE_IN_FLIGHT.lock().unwrap().contains_key(key));
+    }
+
+    #[test]
+    fn parsed_css_ui_lookup_does_not_wait_for_cache_mutex() {
+        let cache = PARSED_CSS_CACHE.lock().unwrap();
+        assert!(cached_parsed_stylesheet("contended-css-lookup").is_none());
+        assert!(cached_parsed_stylesheet_shared("contended-css-lookup").is_none());
+        drop(cache);
+    }
+
+    fn complete_css_capacity_fixture(sheet: Arc<css::Stylesheet>) -> Arc<css::Stylesheet> {
+        let state = Arc::new(CssParseState::new());
+        // Deliberately unregistered: exercise completion without global cache races.
+        let mut owner = CssParseOwner {
+            key: "owner-rule-capacity-fixture".into(), state: state.clone(), completed: false,
+        };
+        owner.complete(sheet, false);
+        assert!(owner.completed);
+        let result = state.result.lock().unwrap().clone().unwrap();
+        result
+    }
+
+    fn css_capacity_fixture(capacity: usize) -> css::Stylesheet {
+        let mut sheet = css::Stylesheet::default();
+        sheet.parse_and_add_author("@layer first, second; @layer first { .a { color:red } } .b { color:blue !important }");
+        let mut rules = Vec::with_capacity(capacity.max(sheet.rules.len()));
+        rules.append(&mut sheet.rules);
+        sheet.rules = rules;
+        sheet
+    }
+
+    #[test]
+    fn css_owner_completion_compacts_unique_rules_without_changing_contents() {
+        let sheet = Arc::new(css_capacity_fixture(4096));
+        let identity = Arc::as_ptr(&sheet);
+        let before = format!("{sheet:?}");
+        let before_bytes = stylesheet_cache_bytes(&sheet);
+        let before_capacity = sheet.rules.capacity();
+        // Inner allocations must move with the rules, not be cloned or reparsed.
+        let selector_storage: Vec<_> = sheet.rules.iter().map(|rule| rule.original_selector.as_ptr()).collect();
+        let key = "owner-rule-capacity-unique-publication";
+        let state = Arc::new(CssParseState::new());
+        assert!(CSS_PARSE_IN_FLIGHT.lock().unwrap().insert(key.into(), state.clone()).is_none());
+        let mut owner = CssParseOwner { key: key.into(), state: state.clone(), completed: false };
+        owner.complete(sheet, false);
+        let completed = state.result.lock().unwrap().clone().unwrap();
+        {
+            let mut cache = PARSED_CSS_CACHE.lock().unwrap();
+            let (cached, charged, _) = cache.entries.get(key).expect("owner admitted compacted sheet");
+            assert!(Arc::ptr_eq(cached, &completed));
+            assert_eq!(*charged, stylesheet_cache_bytes(&completed) + key.len());
+            let (_, charged, _) = cache.entries.remove(key).unwrap();
+            cache.bytes -= charged;
+        }
+        assert!(!CSS_PARSE_IN_FLIGHT.lock().unwrap().contains_key(key));
+        assert_eq!(Arc::as_ptr(&completed), identity);
+        assert_eq!(format!("{completed:?}"), before);
+        assert!(completed.rules.capacity() < before_capacity);
+        assert_eq!(completed.rules.iter().map(|rule| rule.original_selector.as_ptr()).collect::<Vec<_>>(), selector_storage);
+        assert_eq!(before_bytes - stylesheet_cache_bytes(&completed),
+            (before_capacity - completed.rules.capacity()) * std::mem::size_of::<css::CssRule>());
+    }
+
+    #[test]
+    fn css_owner_completion_preserves_shared_and_weak_rule_storage() {
+        for weak_only in [false, true] {
+            let sheet = Arc::new(css_capacity_fixture(4096));
+            let identity = Arc::as_ptr(&sheet);
+            let rules = sheet.rules.as_ptr();
+            let capacity = sheet.rules.capacity();
+            let bytes = stylesheet_cache_bytes(&sheet);
+            let before = format!("{sheet:?}");
+            let weak = weak_only.then(|| Arc::downgrade(&sheet));
+            let shared = (!weak_only).then(|| sheet.clone());
+            let completed = complete_css_capacity_fixture(sheet);
+            assert_eq!(Arc::as_ptr(&completed), identity);
+            assert_eq!(completed.rules.as_ptr(), rules);
+            assert_eq!(completed.rules.capacity(), capacity);
+            assert_eq!(stylesheet_cache_bytes(&completed), bytes);
+            assert_eq!(format!("{completed:?}"), before);
+            if let Some(weak) = weak { assert!(Arc::ptr_eq(&weak.upgrade().unwrap(), &completed)); }
+            if let Some(shared) = shared { assert!(Arc::ptr_eq(&shared, &completed)); }
+        }
+    }
+
+    #[test]
+    fn css_owner_completion_rule_slack_admission_stays_byte_bounded() {
+        let key = "compacted-rules";
+        let capacity = PARSED_CSS_CACHE_MAX_BYTES / std::mem::size_of::<css::CssRule>() + 1;
+        let sheet = Arc::new(css_capacity_fixture(capacity));
+        let old_bytes = stylesheet_cache_bytes(&sheet) + key.len();
+        assert!(old_bytes > PARSED_CSS_CACHE_MAX_BYTES);
+        let mut cache = ParsedCssCache::new();
+        let filler = Arc::new(css::Stylesheet::default());
+        cache.insert("resident".into(), filler.clone(), 1);
+        // Shared oversized input remains untouched and cannot evict a resident.
+        let shared = complete_css_capacity_fixture(sheet.clone());
+        assert!(Arc::ptr_eq(&shared, &sheet));
+        assert_eq!(stylesheet_cache_bytes(&shared) + key.len(), old_bytes);
+        cache.insert(key.into(), shared.clone(), old_bytes);
+        assert_eq!(cache.bytes, 1);
+        assert!(cache.get(key).is_none());
+        assert!(Arc::ptr_eq(&cache.get("resident").unwrap(), &filler));
+        drop(shared);
+        let compacted = complete_css_capacity_fixture(sheet);
+        let bytes = stylesheet_cache_bytes(&compacted) + key.len();
+        assert!(bytes < PARSED_CSS_CACHE_MAX_BYTES);
+        cache.insert("resident".into(), filler.clone(), PARSED_CSS_CACHE_MAX_BYTES - bytes);
+        cache.insert(key.into(), compacted.clone(), bytes);
+        assert_eq!(cache.bytes, PARSED_CSS_CACHE_MAX_BYTES);
+        assert_eq!(cache.entries.len(), 2);
+        assert!(Arc::ptr_eq(&cache.get(key).unwrap(), &compacted));
+        cache.insert("next".into(), filler, 1);
+        assert!(cache.get("resident").is_none());
+        assert!(Arc::ptr_eq(&cache.get(key).unwrap(), &compacted));
+        assert_eq!(cache.bytes, bytes + 1);
+        assert!(cache.bytes <= PARSED_CSS_CACHE_MAX_BYTES);
+    }
+
+    #[test]
+    fn parsed_inline_css_keys_include_contents_and_base_url() {
+        let text = ":root { --asset: url(icon.png); --tone: red } .x { color: var(--tone) }";
+        let first = parsed_inline_stylesheet(text, "https://inline-cache.test/a/style.css");
+        let changed = parsed_inline_stylesheet(&text.replace("red", "blue"), "https://inline-cache.test/a/style.css");
+        let other_base = parsed_inline_stylesheet(text, "https://inline-cache.test/b/style.css");
+        assert_eq!(first.variables["--tone"], "red");
+        assert_eq!(changed.variables["--tone"], "blue");
+        assert!(first.variables["--asset"].contains("/a/icon.png"));
+        assert!(other_base.variables["--asset"].contains("/b/icon.png"));
+        assert!(!Arc::ptr_eq(&first, &changed));
+        assert!(!Arc::ptr_eq(&first, &other_base));
+    }
+
+    #[test]
+    fn invalidated_in_flight_css_cannot_overwrite_changed_contents() {
+        let key = "invalidated-in-flight-css".to_string();
+        let url = "https://invalidation.test/style.css".to_string();
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let release_rx = Mutex::new(release_rx);
+        let loader: StylesheetLoader = Arc::new(move |_| {
+            started_tx.send(()).unwrap();
+            release_rx.lock().unwrap().recv_timeout(std::time::Duration::from_secs(5)).unwrap();
+            Ok(".old { color: red }".into())
+        });
+        std::thread::scope(|scope| {
+            let old = scope.spawn(|| load_stylesheet_cached(key.clone(), url.clone(), String::new(), loader, None, true, |_| {}));
+            started_rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
+            invalidate_parsed_stylesheet(&key);
+            let changed = load_stylesheet_cached(key.clone(), url.clone(), String::new(), Arc::new(|_| Ok(".new { color: blue }".into())), None, true, |_| {});
+            assert_eq!(changed.sheet.rules[0].original_selector, ".new");
+            release_tx.send(()).unwrap();
+            old.join().unwrap();
+        });
+        let cached = PARSED_CSS_CACHE.lock().unwrap().get(&key).unwrap();
+        assert_eq!(cached.rules[0].original_selector, ".new");
+    }
+
+    #[test]
+    #[ignore = "manual CSS parse/cache timing; run with --ignored --nocapture"]
+    fn benchmark_css_parse_and_same_site_reuse() {
+        let mut text = String::from("@layer base, theme; :root { --tone: red }");
+        for index in 0..2000 {
+            text.push_str(&format!("@layer theme {{ .item-{index}, .item-{index}:hover, .item-{index}::before {{ color: var(--tone); padding: 4px; background-image: url(icon.png) }} }}"));
+        }
+        let base = "https://css-benchmark.test/assets/shared.css";
+        let started = std::time::Instant::now();
+        for _ in 0..5 {
+            let mut sheet = css::Stylesheet::default();
+            sheet.parse_and_add_with_base(std::hint::black_box(&text), base);
+            std::hint::black_box(sheet);
+        }
+        let parse = started.elapsed();
+        let key = "benchmark-css-same-site-reuse".to_string();
+        load_stylesheet_cached(key.clone(), base.into(), String::new(), Arc::new(move |_| Ok(text.clone())), None, true, |_| {});
+        let started = std::time::Instant::now();
+        for _ in 0..1000 {
+            let cached = PARSED_CSS_CACHE.lock().unwrap().get(&key).expect("benchmark sheet cached");
+            std::hint::black_box(cached);
+        }
+        let shared = started.elapsed();
+        let started = std::time::Instant::now();
+        for _ in 0..5 {
+            let loaded = load_stylesheet_cached(key.clone(), base.into(), String::new(), Arc::new(|_| panic!("warm cache fetched again")), None, true, |_| {});
+            std::hint::black_box(loaded.sheet);
+        }
+        eprintln!("CSS benchmark: 5 cold parses={parse:?}; 1000 shared lookups={shared:?}; 5 warm worker loads={:?}", started.elapsed());
+    }
+
+    #[test]
+    #[ignore = "local-file CSS cache admission probe; set WEBCORE_CSS_CACHE_PROBE_PATH; run alone"]
+    fn local_css_cache_admission_size_and_exact_shared_lookup() {
+        let path = std::env::var("WEBCORE_CSS_CACHE_PROBE_PATH").expect("set local CSS path");
+        let url = std::env::var("WEBCORE_CSS_CACHE_PROBE_URL")
+            .unwrap_or_else(|_| "https://local-css-probe.invalid/style.css".into());
+        let media = std::env::var("WEBCORE_CSS_CACHE_PROBE_MEDIA").unwrap_or_default();
+        let source = Arc::new(std::fs::read_to_string(&path).expect("read local UTF-8 CSS"));
+        let source_bytes = source.len();
+        // This is a single local source measurement. Never fetch an import or
+        // let a failed import publish a partial sheet as a successful probe.
+        let clean = css::parser::strip_css_comments(&source);
+        assert!(!complete_css_units(&clean).iter().any(|unit| css_import_target(unit).is_some()),
+            "probe requires an import-free local stylesheet");
+        let key = stylesheet_loader_cache_key(&url, &media);
+        let (identity, parse_media) = stylesheet_loader_identity(key.clone(), &url, &media);
+        assert_eq!(identity, key);
+        assert_eq!(stylesheet_loader_cache_key(&url, ""), stylesheet_loader_cache_key(&url, " AlL "));
+        invalidate_parsed_stylesheet(&key);
+        let before = parsed_css_cache_stats();
+        let state = Arc::new(CssParseState::new());
+        assert!(CSS_PARSE_IN_FLIGHT.lock().unwrap().insert(key.clone(), state.clone()).is_none());
+        let owner = CssParseOwner { key: key.clone(), state: state.clone(), completed: false };
+        let stream_source = source.clone();
+        let stream_url = url.clone();
+        let stream: StreamingStylesheetLoader = Arc::new(move |requested, emit| {
+            assert_eq!(requested, stream_url, "no imports or network allowed");
+            let mut offset = 0;
+            while offset < stream_source.len() {
+                let mut end = (offset + ASYNC_CSS_CHUNK_BYTES).min(stream_source.len());
+                while !stream_source.is_char_boundary(end) { end -= 1; }
+                emit(&stream_source[offset..end]);
+                offset = end;
+            }
+            Ok(())
+        });
+        let forbidden: StylesheetLoader = Arc::new(|requested|
+            panic!("local probe must not fetch or use full-source fallback: {requested}"));
+        let loaded = load_stylesheet_registered(url.clone(), parse_media, forbidden,
+            Some(stream), Some(owner), |_| {});
+        assert_eq!(loaded.text_len, source_bytes);
+        let sheet = state.result.lock().unwrap().clone().expect("canonical owner completed");
+        assert!(stylesheet_has_content(&sheet), "empty source does not exercise cache admission");
+        let sheet_bytes = stylesheet_cache_bytes(&sheet);
+        let charged_bytes = sheet_bytes.saturating_add(key.len());
+        let after = parsed_css_cache_stats();
+        let lookup = cached_parsed_stylesheet_shared(&key);
+        let shared_hit = lookup.as_ref().is_some_and(|cached| Arc::ptr_eq(cached, &sheet));
+        let mut isolated = ParsedCssCache::new();
+        isolated.insert(key.clone(), sheet.clone(), charged_bytes);
+        let isolated_hit = isolated.get(&key).is_some_and(|cached| Arc::ptr_eq(&cached, &sheet));
+        let oversized = charged_bytes > PARSED_CSS_CACHE_MAX_BYTES;
+        assert_eq!(isolated_hit, !oversized);
+        assert_eq!(shared_hit, !oversized, "run this global cache probe alone");
+        let selector_len: usize = sheet.rules.iter().map(|rule| rule.selectors.len()).sum();
+        let selector_capacity: usize = sheet.rules.iter().map(|rule| rule.selectors.capacity()).sum();
+        let compiled_len: usize = sheet.rules.iter().map(|rule|
+            rule.compiled_decls.len() + rule.compiled_important.len()).sum();
+        let compiled_capacity: usize = sheet.rules.iter().map(|rule|
+            rule.compiled_decls.capacity() + rule.compiled_important.capacity()).sum();
+        eprintln!("LOCAL_CSS_CACHE_PROBE {}", serde_json::json!({
+            "path": path, "url": url, "media": media, "key": key,
+            "mode": "registered-stream-16KiB", "source_bytes": source_bytes,
+            "sizeof_css_rule": std::mem::size_of::<css::CssRule>(),
+            "sizeof_css_value": std::mem::size_of::<types::CssValue>(),
+            "sizeof_css_selector": std::mem::size_of::<css::CssSelector>(),
+            "sizeof_compiled_entry": std::mem::size_of::<(css::properties::PropertyId, types::CssValue)>(),
+            "rules_len": sheet.rules.len(), "rules_capacity": sheet.rules.capacity(),
+            "selector_len": selector_len, "selector_capacity": selector_capacity,
+            "compiled_len": compiled_len, "compiled_capacity": compiled_capacity,
+            "font_faces_len": sheet.font_faces.len(), "font_faces_capacity": sheet.font_faces.capacity(),
+            "charged_sheet_bytes": sheet_bytes, "charged_key_bytes": key.len(),
+            "charged_total_bytes": charged_bytes, "cache_limit_bytes": PARSED_CSS_CACHE_MAX_BYTES,
+            "oversized": oversized, "isolated_shared_hit": isolated_hit,
+            "global_exact_shared_hit": shared_hit,
+            "global_before_entries": before.entries, "global_before_bytes": before.bytes,
+            "global_after_entries": after.entries, "global_after_bytes": after.bytes,
+            "stream_fragments": loaded.emitted_fragments
+        }));
+        if shared_hit {
+            let never_fetch: StylesheetLoader = Arc::new(|_| panic!("warm lookup fetched CSS"));
+            let never_stream: StreamingStylesheetLoader = Arc::new(|_, _| panic!("warm lookup streamed CSS"));
+            let warm = load_stylesheet_cached(key.clone(), url, media, never_fetch,
+                Some(never_stream), true, |_| panic!("warm lookup emitted a fragment"));
+            assert_eq!(warm.text_len, 0);
+            assert_eq!(warm.emitted_fragments, 0);
+            assert_eq!(warm.sheet.rules.len(), sheet.rules.len());
+            assert!(Arc::ptr_eq(&cached_parsed_stylesheet_shared(&key).unwrap(), &sheet));
+        }
+        invalidate_parsed_stylesheet(&key);
+    }
 
     #[test]
     fn decoded_image_is_shared_across_page_requests() {
@@ -1274,6 +4216,74 @@ mod stylesheet_loader_tests {
         assert_eq!(second.sheet.rules.len(), 1);
         assert_eq!(second.text_len, 0);
         assert_eq!(second.emitted_fragments, 0);
+    }
+
+    #[test]
+    fn cached_stylesheet_wake_observes_completion_and_ready_payload_together() {
+        use std::sync::atomic::Ordering;
+        let key = "cached-css-completion-before-wake".to_string();
+        let url = "https://cached-css-wake.test/shared.css".to_string();
+        load_stylesheet_cached(key.clone(), url.clone(), String::new(),
+            Arc::new(|_| Ok(".ready{color:red}".into())), None, true, |_| {});
+        let (legacy_sender, _legacy_receiver) = std::sync::mpsc::sync_channel(0);
+        let publication = css::publication::StylesheetPublication::new(legacy_sender);
+        let (observed_sender, observed_receiver) = std::sync::mpsc::channel();
+        let notifications = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let wake: StylesheetWake = {
+            let publication = publication.clone();
+            let url = url.clone();
+            let notifications = notifications.clone();
+            Arc::new(move || {
+                notifications.fetch_add(1, Ordering::SeqCst);
+                let ready = publication.take_ready();
+                let complete = publication.is_complete(37, &url);
+                let rules = ready.iter().flat_map(|update| &update.sheet.rules)
+                    .map(|rule| rule.original_selector.clone()).collect::<Vec<_>>();
+                let _ = observed_sender.send((complete, rules));
+            })
+        };
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            let scheduled = schedule_stylesheet_cached_with_ready_bytes_and_wake(
+                key.clone(), url.clone(), String::new(),
+                Arc::new(|_| panic!("cached stylesheet must not fetch")), None,
+                Some((37, publication.clone().into())), None, Some(wake.clone()));
+            if scheduled != StylesheetSchedule::Contended {
+                assert_eq!(scheduled, StylesheetSchedule::Queued);
+                break;
+            }
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::yield_now();
+        }
+        let (complete, rules) = observed_receiver.recv_timeout(std::time::Duration::from_secs(10)).unwrap();
+        assert!(complete, "the synchronous UI wake must see completion even after draining CSS");
+        assert_eq!(rules, [".ready"]);
+        assert!(publication.is_complete(37, &url));
+        assert!(!publication.has_ready());
+        assert_eq!(notifications.load(Ordering::SeqCst), 1);
+        assert!(observed_receiver.try_recv().is_err());
+    }
+
+    #[test]
+    fn cached_linked_css_bypasses_fetch_queue_on_navigation() {
+        let url = "https://ready-css-navigation.test/shared.css";
+        load_stylesheet_cached(format!("{url}\n"), url.into(), String::new(),
+            Arc::new(|_| Ok(".ready { color: red }".into())), None, true, |_| {});
+        let queued = CSS_RESOURCE_TASKS_ENQUEUED.with(|count| count.get());
+        for page in ["first", "second"] {
+            let mut doc = load_html_reusing_with_resource_loaders_and_wait(
+                "<link rel=stylesheet href=shared.css><div class=ready>Ready</div>",
+                &format!("https://ready-css-navigation.test/{page}"), 400.0, 240.0,
+                types::ComponentRegistry::default(), None,
+                Some(Arc::new(|_| panic!("ready CSS must not fetch"))),
+                Some(Arc::new(|_, _| panic!("ready CSS must not stream"))),
+                None, false, std::time::Duration::ZERO,
+            );
+            doc.poll_pending_stylesheets_budgeted(usize::MAX, std::time::Duration::ZERO);
+            assert!(doc.stylesheet.rules.iter().any(|rule| rule.original_selector == ".ready"));
+            assert_eq!(CSS_RESOURCE_TASKS_ENQUEUED.with(|count| count.get()), queued,
+                "a parsed cache hit must never queue behind downloading sheets");
+        }
     }
 
     #[test]
@@ -2400,6 +5410,7 @@ pub mod dom;
 pub mod embedded_window;
 pub mod fonts;
 pub mod frame;
+pub mod gpu;
 pub mod html;
 pub mod images;
 pub mod layout;
@@ -2616,6 +5627,58 @@ pub(crate) fn load_html_reusing_with_resource_loaders_and_wait_mode(
     use_cached_external_stylesheets: bool,
     css_wait: std::time::Duration,
 ) -> Document {
+    load_html_with_resource_loaders_and_initial_layout(
+        html, base_url, viewport_width, viewport_height, registry, reuse,
+        stylesheet_loader, streaming_stylesheet_loader, image_loader, load_images,
+        load_external_stylesheets, use_cached_external_stylesheets, css_wait, true, None,
+    )
+}
+
+#[cfg(test)]
+pub(crate) fn prepare_html_for_frame(
+    html: &str,
+    base_url: &str,
+    viewport_width: f32,
+    viewport_height: f32,
+    registry: types::ComponentRegistry,
+) -> Document {
+    prepare_html_for_frame_with_resource_scheduler(
+        html, base_url, viewport_width, viewport_height, registry, None,
+    )
+}
+
+pub(crate) fn prepare_html_for_frame_with_resource_scheduler(
+    html: &str,
+    base_url: &str,
+    viewport_width: f32,
+    viewport_height: f32,
+    registry: types::ComponentRegistry,
+    resource_stylesheet_scheduler: Option<ResourceStylesheetScheduler>,
+) -> Document {
+    load_html_with_resource_loaders_and_initial_layout(
+        html, base_url, viewport_width, viewport_height, registry, None,
+        None, None, None, true, true, true, std::time::Duration::ZERO, false,
+        resource_stylesheet_scheduler,
+    )
+}
+
+fn load_html_with_resource_loaders_and_initial_layout(
+    html: &str,
+    base_url: &str,
+    viewport_width: f32,
+    viewport_height: f32,
+    registry: types::ComponentRegistry,
+    reuse: Option<&mut Renderer>,
+    stylesheet_loader: Option<StylesheetLoader>,
+    streaming_stylesheet_loader: Option<StreamingStylesheetLoader>,
+    image_loader: Option<ImageLoader>,
+    load_images: bool,
+    load_external_stylesheets: bool,
+    use_cached_external_stylesheets: bool,
+    css_wait: std::time::Duration,
+    initial_layout: bool,
+    resource_stylesheet_scheduler: Option<ResourceStylesheetScheduler>,
+) -> Document {
     use std::sync::{
         Arc,
         atomic::{AtomicUsize, Ordering},
@@ -2627,14 +5690,17 @@ pub(crate) fn load_html_reusing_with_resource_loaders_and_wait_mode(
     let css_tx2 = css_tx.clone();
     let css_idx = Arc::new(AtomicUsize::new(0));
     let css_idx2 = css_idx.clone();
-    let base_owned = base_url.to_string();
+    let resource_base = std::rc::Rc::new(std::cell::RefCell::new(base_url.to_string()));
+    let base_owned = resource_base.clone();
     let stylesheet_loader = stylesheet_loader.unwrap_or_else(|| Arc::new(|url| fetch_text(url)));
     let streaming_stylesheet_loader = streaming_stylesheet_loader;
+    let use_legacy_cached_external_stylesheets =
+        use_cached_external_stylesheets && resource_stylesheet_scheduler.is_none();
     let mut scheduled_stylesheets = std::collections::HashSet::<String>::new();
 
     let t0 = std::time::Instant::now();
     let mut doc =
-        crate::html::parse_html_with_hooks_defer_cascade(html, base_url, move |tag, attrs| {
+        crate::html::public_api::parse_html_with_resource_hooks_defer_cascade(html, base_url, resource_base, move |tag, attrs| {
             if tag == "link"
                 && attrs
                     .get("rel")
@@ -2644,18 +5710,30 @@ pub(crate) fn load_html_reusing_with_resource_loaders_and_wait_mode(
                 && load_external_stylesheets
             {
                 if let Some(href) = attrs.get("href") {
-                    let abs = resolve_css_url(&base_owned, href);
+                    let abs = resolve_css_url(&base_owned.borrow(), href);
                     let media = attrs.get("media").cloned().unwrap_or_default();
-                    let cache_key = format!("{abs}\n{media}");
+                    let cache_key = stylesheet_loader_cache_key(&abs, &media);
                     if !scheduled_stylesheets.insert(cache_key.clone()) {
                         return;
                     }
-                    eprintln!("  CSS fetch: {abs}");
                     let sender = css_tx2.clone();
                     let idx = css_idx2.fetch_add(1, Ordering::SeqCst);
                     let loader = stylesheet_loader.clone();
                     let streaming_loader = streaming_stylesheet_loader.clone();
-                    let cache_parsed = true;
+                    let scheduled = if let Some(scheduler) = &resource_stylesheet_scheduler {
+                        scheduler(abs.clone(), media.clone(), Some((idx, sender.clone())))
+                    } else {
+                        schedule_stylesheet_cached(
+                            cache_key.clone(), abs.clone(), media.clone(), loader.clone(),
+                            streaming_loader.clone(), Some((idx, sender.clone())),
+                        )
+                    };
+                    if matches!(scheduled, StylesheetSchedule::Ready | StylesheetSchedule::Joined | StylesheetSchedule::Queued) {
+                        return;
+                    }
+                    // Budget/lock pressure keeps required loads independent;
+                    // this fallback must not wait on another owner's result.
+                    let cache_parsed = false;
                     spawn_css_resource_task(move || {
                         let t = std::time::Instant::now();
                         let loaded = load_stylesheet_cached(
@@ -2703,6 +5781,10 @@ pub(crate) fn load_html_reusing_with_resource_loaders_and_wait_mode(
             }
         });
     doc.preserve_stylesheet_document_order = true;
+    if !initial_layout {
+        doc.viewport_w = viewport_width;
+        doc.viewport_h = viewport_height;
+    }
     eprintln!("Parse: {:.0}ms", t0.elapsed().as_millis());
     crate::profile::record(crate::profile::Phase::HtmlParse, t0.elapsed());
     drop(css_tx); // close sender so rx.iter() terminates after all threads finish
@@ -2770,14 +5852,14 @@ pub(crate) fn load_html_reusing_with_resource_loaders_and_wait_mode(
                     .or_insert(sheet);
             }
         }
-        if use_cached_external_stylesheets {
+        if use_legacy_cached_external_stylesheets {
             for (idx, ds) in doc.document_stylesheets.iter().enumerate() {
                 if let crate::types::DocumentStylesheet::Linked { href, media } = ds {
                     let abs = resolve_css_url(base_url, href);
                     if fetched_slots.contains_key(&idx) {
                         continue;
                     }
-                    let cache_key = format!("{abs}\n{media}");
+                    let cache_key = stylesheet_loader_cache_key(&abs, media);
                     if let Some(sheet) = cached_parsed_stylesheet(&cache_key) {
                         fetched_slots.insert(idx, sheet.clone());
                         fetched_map.insert(abs, sheet);
@@ -2789,7 +5871,9 @@ pub(crate) fn load_html_reusing_with_resource_loaders_and_wait_mode(
         for (idx, ds) in doc.document_stylesheets.iter().enumerate() {
             match ds {
                 crate::types::DocumentStylesheet::Inline { css, media } => {
-                    if !crate::css::evaluate_media(media, doc.viewport_w, doc.viewport_h) {
+                    if !crate::css::media_query::evaluate_media_for_device_pixel_ratio(
+                        media, doc.viewport_w, doc.viewport_h, doc.device_pixel_ratio,
+                    ) {
                         continue;
                     }
                     let sheet = parsed_inline_stylesheet(css, &doc.base_url);
@@ -2804,7 +5888,9 @@ pub(crate) fn load_html_reusing_with_resource_loaders_and_wait_mode(
                     );
                 }
                 crate::types::DocumentStylesheet::Linked { href, media } => {
-                    if !crate::css::evaluate_media(media, doc.viewport_w, doc.viewport_h) {
+                    if !crate::css::media_query::evaluate_media_for_device_pixel_ratio(
+                        media, doc.viewport_w, doc.viewport_h, doc.device_pixel_ratio,
+                    ) {
                         continue;
                     }
                     let abs = resolve_css_url(base_url, href);
@@ -2878,20 +5964,22 @@ pub(crate) fn load_html_reusing_with_resource_loaders_and_wait_mode(
     let base = doc.base_url.clone();
     html::resolve_picture_elements(&mut doc.root, &base, viewport_width, viewport_height);
 
-    let t3 = std::time::Instant::now();
-    let mut owned = reuse.is_none().then(Renderer::new);
-    let renderer: &mut Renderer = match reuse {
-        Some(r) => r,
-        None => owned.as_mut().expect("renderer allocated when not reused"),
-    };
-    renderer.component_registry = registry;
-    {
-        let engine = renderer.layout_engine();
-        engine.viewport_w = viewport_width;
-        engine.viewport_h = viewport_height;
-        engine.layout(&mut doc, viewport_width);
+    if initial_layout {
+        let t3 = std::time::Instant::now();
+        let mut owned = reuse.is_none().then(Renderer::new);
+        let renderer: &mut Renderer = match reuse {
+            Some(r) => r,
+            None => owned.as_mut().expect("renderer allocated when not reused"),
+        };
+        renderer.component_registry = registry;
+        {
+            let engine = renderer.layout_engine();
+            engine.viewport_w = viewport_width;
+            engine.viewport_h = viewport_height;
+            engine.layout(&mut doc, viewport_width);
+        }
+        eprintln!("  Layout: {:.0}ms", t3.elapsed().as_millis());
     }
-    eprintln!("  Layout: {:.0}ms", t3.elapsed().as_millis());
 
     if load_images {
         start_async_image_fetches_with_loader(&mut doc, image_loader);
@@ -2930,6 +6018,7 @@ fn start_async_image_fetches_with_loader(
         std::sync::Arc<dyn Fn(&str) -> Option<html::DecodedImage> + Send + Sync + 'static>,
     >,
 ) {
+    types::reconcile_content_images(&mut doc.root, &doc.base_url);
     let mut pending: Vec<(u32, Vec<usize>, types::PendingImageTarget, String)> = Vec::new();
     collect_remote_images(
         &doc.root,
@@ -3017,6 +6106,7 @@ fn start_async_image_fetches_with_loader(
         let counter = in_flight.clone();
         let loader = loader.clone();
         spawn_image_resource_task(move || {
+            let _in_flight = ResourceInFlightGuard(counter);
             let result = cached_decoded_image_result_from_option_loader(&url, loader.as_deref());
             let event = match result {
                 Ok(decoded) => types::PendingImageResult::Loaded {
@@ -3035,13 +6125,13 @@ fn start_async_image_fetches_with_loader(
                 },
             };
             let _ = sender.send(event);
-            counter.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
         });
     }
     doc.pending_images = Some(rx);
 }
 
 fn apply_ready_cached_images(doc: &mut types::Document) {
+    types::reconcile_content_images(&mut doc.root, &doc.base_url);
     let mut pending: Vec<(u32, Vec<usize>, types::PendingImageTarget, String)> = Vec::new();
     collect_remote_images(
         &doc.root,
@@ -3063,6 +6153,22 @@ fn apply_ready_cached_images(doc: &mut types::Document) {
             types::find_node_by_path_mut(&mut doc.root, &path)
         } {
             match target {
+                types::PendingImageTarget::ContentImage => {
+                    if types::content_image_result_is_current(node, &url, &base_url) {
+                        node.content_image.as_mut().unwrap().set_decoded(decoded);
+                    }
+                }
+                types::PendingImageTarget::SvgReference => {
+                    if let Some(image) = node.content_image.as_mut()
+                        && let Some(owner) = image.svg_document.as_mut()
+                    {
+                        std::sync::Arc::make_mut(owner).attach_external_resource(&url, &base_url, decoded.clone());
+                    }
+                    if node.content_image.is_none() && let Some(owner) = node.svg_document.as_mut()
+                    {
+                        owner.attach_external_resource(&url, &base_url, decoded);
+                    }
+                }
                 types::PendingImageTarget::Element | types::PendingImageTarget::ElementFallback => {
                     if matches!(target, types::PendingImageTarget::ElementFallback)
                         && node.image_data.is_some()
@@ -3112,7 +6218,76 @@ fn collect_remote_images(
     path: &mut Vec<usize>,
     pending: &mut Vec<(u32, Vec<usize>, types::PendingImageTarget, String)>,
 ) {
+    let preexisting = pending.len();
+    let mut shadow_seen = false;
+    collect_remote_images_inner(node, base_url, viewport_w, viewport_h, device_pixel_ratio,
+        path, pending, preexisting, &mut shadow_seen);
+}
+
+fn collect_remote_images_inner(
+    node: &types::WebCore,
+    base_url: &str,
+    viewport_w: f32,
+    viewport_h: f32,
+    device_pixel_ratio: f32,
+    path: &mut Vec<usize>,
+    pending: &mut Vec<(u32, Vec<usize>, types::PendingImageTarget, String)>,
+    preexisting: usize,
+    shadow_seen: &mut bool,
+) {
+    // Light-tree paths are unique. Only caller-supplied requests and this
+    // node's requests can collide until a shadow walk reuses a host path.
+    let node_start = pending.len();
+    let prefix_end = if *shadow_seen { node_start } else { preexisting };
+    collect_node_remote_images(node, base_url, viewport_w, viewport_h, device_pixel_ratio,
+        path, pending, prefix_end, node_start);
+    if let Some(shadow) = node.shadow_root.as_ref() {
+        for child in &shadow.children {
+            *shadow_seen = true;
+            collect_remote_images_inner(child, base_url, viewport_w, viewport_h,
+                device_pixel_ratio, path, pending, preexisting, shadow_seen);
+        }
+    }
+    for (i, child) in node.children.iter().enumerate() {
+        path.push(i);
+        collect_remote_images_inner(child, base_url, viewport_w, viewport_h,
+            device_pixel_ratio, path, pending, preexisting, shadow_seen);
+        path.pop();
+    }
+}
+
+// Keep resource-processing temporaries off each recursive traversal frame.
+#[inline(never)]
+fn collect_node_remote_images(
+    node: &types::WebCore,
+    base_url: &str,
+    viewport_w: f32,
+    viewport_h: f32,
+    device_pixel_ratio: f32,
+    path: &mut Vec<usize>,
+    pending: &mut Vec<(u32, Vec<usize>, types::PendingImageTarget, String)>,
+    prefix_end: usize,
+    node_start: usize,
+) {
     let can_paint_resource = node_can_paint_resource(node);
+    if let Some(state) = node.content_image.as_ref() {
+        if can_paint_resource && state.status == types::ContentImageStatus::Pending && !state.source.is_empty() {
+            pending.push((node.node_id, path.clone(), types::PendingImageTarget::ContentImage, state.source.to_string()));
+        }
+        if can_paint_resource && let Some(document) = &state.svg_document {
+            for url in document.pending_external_resources(state.source.as_ref()) {
+                pending.push((node.node_id, path.clone(), types::PendingImageTarget::SvgReference, url));
+            }
+        }
+    }
+    if can_paint_resource
+        && node.content_image.is_none()
+        && let Some(document) = &node.svg_document
+    {
+        for url in document.pending_external_resources(base_url) {
+            pending.push((node.node_id, path.clone(), types::PendingImageTarget::SvgReference, url));
+        }
+    }
     if can_paint_resource
         && (node.is_image_element() || node.tag == "video")
         && node.image_data.is_none()
@@ -3151,7 +6326,9 @@ fn collect_remote_images(
         };
         if let Some(url) = preferred
             && is_async_image_url(&url)
-            && !pending.iter().any(|(_, candidate_path, _, candidate)| {
+            && !pending[..prefix_end].iter().chain(&pending[node_start..]).any(|(_, candidate_path, _, candidate)| {
+                #[cfg(test)]
+                remote_image_walk_tests::record_candidate();
                 candidate_path == path && candidate == &url
             })
         {
@@ -3171,16 +6348,18 @@ fn collect_remote_images(
             .mask_images
             .as_ref()
             .and_then(|images| {
-                images.get_for_source(
+                images.has_for_source(
                     layer_index + 1,
                     node.style.mask_source_key(layer_index + 1)?,
-                )
+                ).then_some(())
             })
             .is_some();
         if loaded && layer.image_set_source.is_none() {
             continue;
         }
         let selected = layer.url_for_dpr(device_pixel_ratio);
+        if layer.image_set_source.is_none()
+            && images::same_document_mask_fragment(&selected, base_url).is_some() { continue; }
         let resolved = html::resolve_url(&selected, base_url);
         if is_async_image_url(&resolved) {
             pending.push((
@@ -3192,7 +6371,7 @@ fn collect_remote_images(
         }
     }
     if can_paint_resource
-        && (node.bg_image_data.is_none() || node.style.rare().background_image_set_source.is_some())
+        && (!node.has_background_image(None) || node.style.rare().background_image_set_source.is_some())
         && !node.style.background_image_url.is_empty()
     {
         let selected = node.style.background_image_url_for_dpr(device_pixel_ratio);
@@ -3217,11 +6396,7 @@ fn collect_remote_images(
         if layer.image_url.is_empty() {
             continue;
         }
-        let loaded = node
-            .additional_bg_images
-            .get(layer_index)
-            .and_then(|image| image.as_ref())
-            .is_some();
+        let loaded = node.has_background_image(Some(layer_index));
         if loaded && layer.image_set_source.is_none() {
             continue;
         }
@@ -3241,7 +6416,7 @@ fn collect_remote_images(
         && (node
             .mask_images
             .as_ref()
-            .and_then(|images| images.get_for_source(0, node.style.mask_source_key(0)?))
+            .and_then(|images| images.has_for_source(0, node.style.mask_source_key(0)?).then_some(()))
             .is_none()
             || node.style.rare().mask_image_set_source.is_some())
         && !node.style.rare().mask_image_url.is_empty()
@@ -3249,7 +6424,8 @@ fn collect_remote_images(
         let selected = node.style.mask_image_url_for_dpr(device_pixel_ratio);
         let resolved = html::resolve_url(&selected, base_url);
         let url = resolved.as_str();
-        if is_async_image_url(url) {
+        if is_async_image_url(url) && (node.style.rare().mask_image_set_source.is_some()
+            || images::same_document_mask_fragment(&selected, base_url).is_none()) {
             pending.push((
                 node.node_id,
                 path.clone(),
@@ -3258,36 +6434,174 @@ fn collect_remote_images(
             ));
         }
     }
-    if let Some(shadow) = node.shadow_root.as_ref() {
-        for child in &shadow.children {
-            collect_remote_images(
-                child,
-                base_url,
-                viewport_w,
-                viewport_h,
-                device_pixel_ratio,
-                path,
-                pending,
-            );
+}
+
+#[cfg(test)]
+mod remote_image_walk_tests {
+    use super::*;
+
+    thread_local! {
+        static CANDIDATES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
+    pub(super) fn record_candidate() {
+        CANDIDATES.with(|count| count.set(count.get() + 1));
+    }
+
+    fn measured<T>(run: impl FnOnce() -> T) -> (T, usize) {
+        struct Restore(usize);
+        impl Drop for Restore {
+            fn drop(&mut self) { CANDIDATES.with(|count| count.set(self.0)); }
+        }
+        let _restore = Restore(CANDIDATES.with(|count| count.replace(0)));
+        let result = run();
+        (result, CANDIDATES.with(std::cell::Cell::get))
+    }
+
+    fn original_walk(node: &types::WebCore, path: &mut Vec<usize>,
+        pending: &mut Vec<(u32, Vec<usize>, types::PendingImageTarget, String)>, dpr: f32,
+    ) {
+        collect_node_remote_images(node, "https://example.test/page.html", 320.0, 240.0,
+            dpr, path, pending, 0, 0);
+        if let Some(shadow) = &node.shadow_root {
+            for child in &shadow.children { original_walk(child, path, pending, dpr); }
+        }
+        for (index, child) in node.children.iter().enumerate() {
+            path.push(index);
+            original_walk(child, path, pending, dpr);
+            path.pop();
         }
     }
-    for (i, child) in node.children.iter().enumerate() {
-        path.push(i);
-        collect_remote_images(
-            child,
-            base_url,
-            viewport_w,
-            viewport_h,
-            device_pixel_ratio,
-            path,
-            pending,
-        );
-        path.pop();
+
+    fn pending_image(id: u32, fallback: &str, preferred: &str) -> types::WebCore {
+        let mut node = types::WebCore::new("img");
+        node.node_id = id;
+        node.attributes.insert("src", fallback);
+        node.resolved_src = format!("https://example.test/{preferred}");
+        node
+    }
+
+    #[test]
+    fn remote_image_unique_paths_avoid_quadratic_duplicate_search() {
+        let mut root = types::WebCore::new("div");
+        // Numeric IDs and URLs may repeat: the request path, not the ID, is
+        // the existing deduplication boundary.
+        root.children = (0..1024).map(|_| pending_image(7, "/fallback.png", "preferred.png")).collect();
+        let mut expected = Vec::new();
+        let (_, old_candidates) = measured(|| original_walk(&root, &mut vec![3], &mut expected, 1.0));
+        let mut actual = Vec::new();
+        let mut path = vec![3];
+        let (_, new_candidates) = measured(|| collect_remote_images(&root,
+            "https://example.test/page.html", 320.0, 240.0, 1.0, &mut path, &mut actual));
+        assert_eq!(actual, expected);
+        assert_eq!(actual.len(), 2048);
+        assert_eq!(path, [3]);
+        assert_eq!(old_candidates, 1024 * 1024);
+        assert_eq!(new_candidates, 1024);
+        for (index, pair) in actual.chunks_exact(2).enumerate() {
+            assert_eq!(pair[0].1, [3, index]);
+            assert_eq!(pair[1].1, [3, index]);
+            assert!(matches!(pair[0].2, types::PendingImageTarget::ElementFallback));
+            assert!(matches!(pair[1].2, types::PendingImageTarget::Element));
+        }
+    }
+
+    #[test]
+    fn remote_image_duplicate_search_preserves_seeded_requests_and_shadow_collisions() {
+        for (shadow, seeded) in [false, true].into_iter()
+            .flat_map(|shadow| [false, true].map(|seeded| (shadow, seeded))) {
+            let mut doc = parse_html("<div id=host></div>");
+            let id = doc.get_element_by_id("host").unwrap();
+            if shadow { doc.attach_shadow(id, types::ShadowMode::Open).unwrap(); }
+            let host = doc.find_webcore_mut(id).unwrap();
+            host.children = vec![pending_image(20, "/fallback.png", "preferred.png"),
+                pending_image(20, "/same.png", "same.png")];
+            if let Some(shadow) = &mut host.shadow_root {
+                let mut branch = types::WebCore::new("div");
+                branch.children.push(pending_image(21, "/shadow.png", "preferred.png"));
+                shadow.children = vec![branch, pending_image(22, "/same.png", "same.png")];
+            }
+            let seed = if seeded { vec![(99, vec![7, 0], types::PendingImageTarget::Background,
+                "https://example.test/preferred.png".to_owned()),
+                (98, vec![7], types::PendingImageTarget::Mask,
+                "https://example.test/same.png".to_owned())] } else { Vec::new() };
+            let mut expected = seed.clone();
+            original_walk(host, &mut vec![7], &mut expected, 2.0);
+            let mut actual = seed.clone();
+            let mut path = vec![7];
+            collect_remote_images(host, "https://example.test/page.html", 320.0, 240.0,
+                2.0, &mut path, &mut actual);
+            assert_eq!(actual, expected, "shadow={shadow}, seeded={seeded}");
+            assert_eq!(&actual[..seed.len()], seed.as_slice());
+            assert_eq!(path, [7]);
+            assert_eq!(actual.iter().filter(|(owner, _, target, _)| *owner == 20
+                && matches!(target, types::PendingImageTarget::Element)).count(),
+                usize::from(!shadow && !seeded),
+                "a shadow descendant can share the later light child's path");
+            if shadow && seeded {
+                assert!(!actual.iter().any(|(owner, _, target, _)| [21, 22].contains(owner)
+                    && matches!(target, types::PendingImageTarget::Element)));
+            }
+        }
+    }
+
+    #[test]
+    fn remote_image_fission_preserves_shadow_light_paths_selection_and_request_order() {
+        for dpr in [1.0, 2.0] {
+            for visible in [true, false] {
+                let mut doc = parse_html("<div id=host></div>");
+                let id = doc.get_element_by_id("host").unwrap();
+                doc.attach_shadow(id, types::ShadowMode::Open).unwrap();
+                let image = |id, source: &str| {
+                    let mut node = types::WebCore::new("img");
+                    node.node_id = id;
+                    node.attributes.insert("src", source);
+                    node.resolved_src = "https://example.test/preferred.png".into();
+                    node
+                };
+                let host = doc.find_webcore_mut(id).unwrap();
+                let style = std::sync::Arc::make_mut(&mut host.style);
+                style.visibility = visible;
+                css::apply_property(style, "background-image", "url('/back.png'),url('/second.png')");
+                css::apply_property(style, "mask-image", "url('/mask.svg'),url('/second-mask.svg')");
+                let mut selected = image(100, "/fallback.png");
+                selected.resolved_src.clear();
+                selected.attributes.insert("srcset", "/small.png 1x,/large.png 2x");
+                host.shadow_root.as_mut().unwrap().children = vec![selected, image(101, "/shadow.png")];
+                host.children = vec![image(102, "/light.png")];
+                let mut path = vec![7, 9];
+                let mut actual = Vec::new();
+                collect_remote_images(host, "https://example.test/page.html", 320.0, 240.0,
+                    dpr, &mut path, &mut actual);
+                assert_eq!(path, [7, 9]);
+                let mut expected = Vec::new();
+                original_walk(host, &mut vec![7, 9], &mut expected, dpr);
+                assert_eq!(actual, expected);
+                let elements: Vec<_> = actual.iter().filter(|(_, _, target, _)| matches!(target,
+                    types::PendingImageTarget::Element | types::PendingImageTarget::ElementFallback))
+                    .map(|(id, path, _, url)| (*id, path.clone(), url.as_str())).collect();
+                assert_eq!(elements, vec![
+                    (100, vec![7, 9], "https://example.test/fallback.png"),
+                    (100, vec![7, 9], if dpr == 1.0 { "https://example.test/small.png" } else { "https://example.test/large.png" }),
+                    (101, vec![7, 9], "https://example.test/shadow.png"),
+                    (101, vec![7, 9], "https://example.test/preferred.png"),
+                    (102, vec![7, 9, 0], "https://example.test/light.png"),
+                    (102, vec![7, 9, 0], "https://example.test/preferred.png"),
+                ]);
+                if visible {
+                    assert!(actual.iter().any(|(_, _, target, _)| matches!(target, types::PendingImageTarget::Mask)));
+                    assert!(actual.iter().any(|(_, _, target, _)| matches!(target, types::PendingImageTarget::BackgroundLayer(_))));
+                } else {
+                    assert!(actual.iter().all(|(owner, _, _, _)| *owner != id),
+                        "hidden owner must not prune independently visible descendants");
+                }
+            }
+        }
     }
 }
 
 fn node_can_paint_resource(node: &types::WebCore) -> bool {
-    if matches!(node.style.display, types::Display::None) || !node.style.visibility {
+    if matches!(node.used_display(), types::Display::None) || !node.style.visibility {
         return false;
     }
     let rect = node.layout.border_rect;
@@ -3299,7 +6613,9 @@ fn node_can_paint_resource(node: &types::WebCore) -> bool {
     if !has_layout || (rect.w > 0.0 && rect.h > 0.0) {
         return true;
     }
-    node.is_image_element() && rect.w > 0.0 && image_source_is_known(node)
+    node.content_image.as_ref().is_some_and(|image|
+        image.status == types::ContentImageStatus::Pending && !image.source.is_empty())
+        || node.is_image_element() && rect.w > 0.0 && image_source_is_known(node)
 }
 
 fn image_source_is_known(node: &types::WebCore) -> bool {

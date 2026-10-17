@@ -205,6 +205,62 @@ fn check_validity_fires_invalid_at_each_failing_control() {
 }
 
 #[test]
+fn interactive_validation_reports_only_uncanceled_failures_once() {
+    use std::sync::{Arc, Mutex};
+    let mut d = parse_html("<form id=f><input id=a required><input id=b type=email required></form>");
+    let a = el(&d, "a");
+    let b = el(&d, "b");
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    for id in [a, b] {
+        let log = seen.clone();
+        d.add_event_listener(id, "invalid", Box::new(move |event, _| {
+            log.lock().unwrap().push(id);
+            if id == a { event.prevent_default(); }
+        }), crate::dom::events::ListenerOptions::capture(false));
+    }
+    assert!(!d.report_validity(el(&d, "f")));
+    assert_eq!(*seen.lock().unwrap(), vec![a, b]);
+    assert_eq!(d.validation_report().unwrap().node_id, b);
+    assert_eq!(d.focused_box, b);
+    assert!(!d.validation_report().unwrap().message.is_empty());
+    d.dismiss_validation_report();
+    seen.lock().unwrap().clear();
+    assert!(!d.check_validity(el(&d, "f")));
+    assert_eq!(*seen.lock().unwrap(), vec![a, b]);
+    assert!(d.validation_report().is_none(), "checkValidity must stay nonvisual");
+    assert!(!d.report_validity(a));
+    assert!(d.validation_report().is_none(), "a canceled invalid event must not show a prompt");
+}
+
+#[test]
+fn interactive_validation_report_tracks_email_checkbox_and_custom_messages() {
+    let mut d = parse_html("<input id=email type=email required><input id=consent type=checkbox required>");
+    let email = el(&d, "email");
+    let consent = el(&d, "consent");
+    assert!(!d.report_validity(email));
+    assert!(d.validation_report().is_some());
+    d.set_value(email, "not-an-email");
+    assert!(d.validation_report_update_pending());
+    assert!(d.validation_report().is_none(), "editing must dismiss the old report");
+    assert!(!d.report_validity(email));
+    assert_eq!(d.validation_report().unwrap().message, d.validation_message(email));
+    d.set_value(email, "reader@example.test");
+    assert!(d.report_validity(email));
+    assert!(d.validation_report().is_none());
+    assert!(!d.report_validity(consent));
+    assert_eq!(d.validation_report().unwrap().node_id, consent);
+    d.set_checked(consent, true);
+    assert!(d.validation_report_update_pending());
+    assert!(d.validation_report().is_none());
+    d.set_custom_validity(email, "Use another address.");
+    assert!(!d.report_validity(email));
+    assert_eq!(d.validation_report().unwrap().message, "Use another address.");
+    d.set_custom_validity(email, "");
+    assert!(d.validation_report_update_pending());
+    assert!(d.validation_report().is_none());
+}
+
+#[test]
 fn form_owner_prefers_the_attribute_over_the_ancestor() {
     let d = parse_html(
         r#"

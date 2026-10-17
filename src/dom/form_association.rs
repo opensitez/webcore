@@ -55,7 +55,7 @@ impl Document {
     /// HTML implicit submission: the first owned submit button, or the form
     /// itself when it has no button and at most one blocking input.
     pub(crate) fn implicit_submission_target(&self, form: u32) -> Option<u32> {
-        let mut default_button = None;
+        let default_button = crate::types::default_submit_button(&self.root, form);
         let mut blocking_fields = 0;
         self.walk_tree(self.root.node_id, &mut |doc, node| {
             let tag = doc.tag_name(node);
@@ -63,14 +63,9 @@ impl Document {
                 return;
             }
             if tag == Some("button") {
-                if default_button.is_none() && doc.button_type(node) == "submit" {
-                    default_button = Some(node);
-                }
+                return;
             } else {
                 match doc.input_type(node).as_str() {
-                    "submit" | "image" if default_button.is_none() => {
-                        default_button = Some(node);
-                    }
                     "text" | "search" | "tel" | "url" | "email" | "password" | "date" | "month"
                     | "week" | "time" | "datetime-local" | "number" => {
                         blocking_fields += 1;
@@ -135,15 +130,8 @@ impl Document {
     /// `input.type` — the reflected keyword, lowercased, defaulting to `text`
     /// for an absent or unrecognised value, exactly as the IDL getter does.
     pub fn input_type(&self, id: u32) -> String {
-        let raw = self
-            .get_attribute(id, "type")
-            .unwrap_or_default()
-            .to_ascii_lowercase();
-        if INPUT_TYPES.contains(&raw.as_str()) {
-            raw
-        } else {
-            "text".to_string()
-        }
+        let raw = self.get_attribute(id, "type").unwrap_or_default();
+        crate::html::forms::normalized_input_type(&raw).to_string()
     }
 
     /// `button.type` / `input.type` for a `<button>`, defaulting to `submit`.
@@ -182,27 +170,3 @@ const LABELABLE: &[&str] = &[
     "button", "input", "meter", "output", "progress", "select", "textarea",
 ];
 
-const INPUT_TYPES: &[&str] = &[
-    "hidden",
-    "text",
-    "search",
-    "tel",
-    "url",
-    "email",
-    "password",
-    "date",
-    "month",
-    "week",
-    "time",
-    "datetime-local",
-    "number",
-    "range",
-    "color",
-    "checkbox",
-    "radio",
-    "file",
-    "submit",
-    "image",
-    "reset",
-    "button",
-];

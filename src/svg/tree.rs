@@ -5,10 +5,247 @@
 
 use super::animation::SvgAnimationElement;
 use std::ops::Range;
+use std::sync::{Arc, atomic::{AtomicU64, Ordering}};
+
+#[derive(Clone)]
+pub(crate) struct SvgImageResource {
+    pub decoded: Arc<crate::html::DecodedImage>,
+    pub revision: u64,
+    pixels: Arc<std::sync::OnceLock<Option<(Arc<Vec<u8>>, u32, u32)>>>,
+}
+
+impl std::fmt::Debug for SvgImageResource {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SvgImageResource").field("revision", &self.revision).finish()
+    }
+}
+
+impl PartialEq for SvgImageResource {
+    fn eq(&self, other: &Self) -> bool { self.revision == other.revision }
+}
+
+impl SvgImageResource {
+    pub(crate) fn cached_pixel_bytes(&self, seen: &mut std::collections::HashSet<usize>) -> usize {
+        if !seen.insert(Arc::as_ptr(&self.pixels) as usize) { return 0; }
+        let mut bytes = std::mem::size_of_val(&*self.pixels);
+        // Accounting must never initialize the lazy decode/raster cache.
+        if let Some(Some((pixels, _, _))) = self.pixels.get()
+            && seen.insert(Arc::as_ptr(pixels) as usize) {
+            bytes = bytes.saturating_add(pixels.len());
+        }
+        bytes
+    }
+
+    fn new(decoded: crate::html::DecodedImage) -> Self {
+        static REVISION: AtomicU64 = AtomicU64::new(1);
+        Self { decoded: Arc::new(decoded), revision: REVISION.fetch_add(1, Ordering::Relaxed), pixels: Default::default() }
+    }
+
+    pub(crate) fn pixels(&self) -> Option<(Arc<Vec<u8>>, u32, u32)> {
+        self.pixels.get_or_init(|| crate::images::decoded_image_pixels_arc(self.decoded.as_ref().clone())).clone()
+    }
+}
+
+#[cfg(test)]
+mod resource_tests {
+    use super::*;
+    use crate::html::DecodedImage;
+
+    #[test]
+    fn svg_mask_retained_memory_accounting_does_not_materialize_pixels() {
+        let document = Arc::new(super::super::parse_svg_document(
+            "<svg width='20' height='10'><rect width='20' height='10'/></svg>").unwrap());
+        let resource = SvgImageResource::new(DecodedImage::SvgDocument(document, 20.0, 10.0));
+        assert!(resource.pixels.get().is_none());
+        let mut seen = std::collections::HashSet::new();
+        assert_eq!(resource.cached_pixel_bytes(&mut seen), std::mem::size_of_val(&*resource.pixels));
+        assert_eq!(resource.cached_pixel_bytes(&mut seen), 0);
+        assert!(resource.pixels.get().is_none());
+    }
+
+    #[test]
+    fn svg_images_publish_shared_pixels_and_reject_stale_urls() {
+        let mut doc = super::super::parse_svg_document("<svg><image href='photo.png'/><filter><feImage href='photo.png'/></filter></svg>").unwrap();
+        let base = "https://example.test/assets/icon.svg";
+        assert_eq!(doc.pending_external_resources(base), ["https://example.test/assets/photo.png"]);
+        let pixels = Arc::new(vec![255, 0, 0, 255]);
+        let decoded = DecodedImage::Raster(pixels.clone(), 1, 1);
+        assert!(!doc.attach_external_resource("https://example.test/old.png", base, decoded.clone()));
+        assert!(doc.attach_external_resource("https://example.test/assets/photo.png", base, decoded));
+        assert!(doc.pending_external_resources(base).is_empty());
+        let DecodedImage::Raster(retained, _, _) = doc.external_images["photo.png"].decoded.as_ref() else { panic!("raster slot"); };
+        assert!(Arc::ptr_eq(&pixels, retained));
+        let old = doc.clone();
+        let revision = old.external_images["photo.png"].revision;
+        assert!(doc.attach_external_resource("https://example.test/assets/photo.png", base,
+            DecodedImage::Raster(Arc::new(vec![0, 0, 255, 255]), 1, 1)));
+        assert_ne!(doc.external_images["photo.png"].revision, revision);
+        assert_eq!(old.external_images["photo.png"].revision, revision);
+    }
+
+    #[test]
+    fn nested_svg_resources_resolve_against_their_own_document() {
+        let mut doc = super::super::parse_svg_document("<svg><use href='icons/child.svg#shape'/></svg>").unwrap();
+        let child = super::super::parse_svg_document("<svg><image id='shape' href='photo.png'/><use href='child.svg#shape'/></svg>").unwrap();
+        let base = "https://example.test/root.svg";
+        let child_url = "https://example.test/icons/child.svg";
+        assert!(doc.attach_external_resource(child_url, base, DecodedImage::SvgDocument(Arc::new(child), 1.0, 1.0)));
+        assert_eq!(doc.pending_external_resources(base), ["https://example.test/icons/photo.png"]);
+        assert!(doc.attach_external_resource("https://example.test/icons/photo.png", base,
+            DecodedImage::Raster(Arc::new(vec![0, 128, 0, 255]), 1, 1)));
+        assert!(doc.pending_external_resources(base).is_empty());
+    }
+
+    #[test]
+    fn svg_image_documents_disable_external_file_references() {
+        let mut doc = super::super::parse_svg_document("<svg><image href='https://example.test/photo.png'/><image href='data:image/png;base64,AA=='/></svg>").unwrap();
+        doc.image_document = true;
+        assert_eq!(doc.pending_external_resources("https://example.test/"), ["data:image/png;base64,AA=="]);
+        assert!(!doc.attach_external_resource("https://example.test/photo.png", "https://example.test/",
+            DecodedImage::Raster(Arc::new(vec![255, 0, 0, 255]), 1, 1)));
+    }
+}
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct SvgDocument {
     pub root: SvgNode,
+    /// Fragment target of this SVG image document, isolated from its embedder.
+    pub(crate) target_id: Option<std::sync::Arc<str>>,
+    /// Decoded external reference documents, shared by every consumer of a sprite.
+    pub external_documents: std::sync::Arc<std::collections::HashMap<String, std::sync::Arc<SvgDocument>>>,
+    pub(crate) external_images: Arc<std::collections::HashMap<String, SvgImageResource>>,
+    pub(crate) resource_base: Option<String>,
+    pub(crate) image_document: bool,
+}
+
+impl SvgDocument {
+    fn external_image_sources(&self) -> Vec<&str> {
+        fn collect<'a>(node: &'a SvgNode, sources: &mut Vec<&'a str>) {
+            if matches!(node.kind, SvgElementKind::Image | SvgElementKind::FeImage)
+                && let Some(href) = node.reference_href()
+                && !href.is_empty() && !href.starts_with('#')
+                && !sources.contains(&href)
+            { sources.push(href); }
+            for child in &node.children { collect(child, sources); }
+        }
+        let mut sources = Vec::new();
+        collect(&self.root, &mut sources);
+        sources
+    }
+
+    pub(crate) fn pending_external_resources(&self, base: &str) -> Vec<String> {
+        fn collect(doc: &SvgDocument, base: &str, ancestors: &mut Vec<String>, pending: &mut Vec<String>) {
+            let base = doc.resource_base.as_deref().unwrap_or(base);
+            if ancestors.iter().any(|ancestor| ancestor == base) { return; }
+            ancestors.push(base.to_owned());
+            for url in doc.pending_external_uses(base).into_iter().chain(
+                doc.external_image_sources().into_iter()
+                    .filter(|source| !doc.external_images.contains_key(*source))
+                    .map(|source| crate::html::resolve_url(source, base))
+            ) {
+                if (!doc.image_document || url.starts_with("data:"))
+                    && !ancestors.contains(&url) && !pending.contains(&url)
+                { pending.push(url); }
+            }
+            for (source, child) in doc.external_documents.iter() {
+                collect(child, &crate::html::resolve_url(source, base), ancestors, pending);
+            }
+            for (source, resource) in doc.external_images.iter() {
+                if let crate::html::DecodedImage::SvgDocument(child, _, _) = resource.decoded.as_ref() {
+                    collect(child, &crate::html::resolve_url(source, base), ancestors, pending);
+                }
+            }
+            ancestors.pop();
+        }
+        let mut pending = Vec::new();
+        collect(self, base, &mut Vec::new(), &mut pending);
+        pending
+    }
+
+    pub(crate) fn attach_external_resource(
+        &mut self, url: &str, base: &str, decoded: crate::html::DecodedImage,
+    ) -> bool {
+        if self.image_document && !url.starts_with("data:") { return false; }
+        let base = self.resource_base.clone().unwrap_or_else(|| base.to_owned());
+        let base = base.as_str();
+        let decoded = crate::images::svg_image_fragment(decoded, url);
+        let mut changed = false;
+        if let crate::html::DecodedImage::SvgDocument(document, _, _) = &decoded {
+            changed = self.attach_external_use(url, base, document.clone());
+        }
+        let sources: Vec<_> = self.external_image_sources().into_iter()
+            .filter(|source| crate::html::resolve_url(source, base) == url)
+            .map(str::to_owned).collect();
+        if !sources.is_empty() {
+            let mut image = decoded.clone();
+            if let crate::html::DecodedImage::SvgDocument(doc, _, _) = &mut image {
+                Arc::make_mut(doc).image_document = true;
+            }
+            let resource = SvgImageResource::new(image);
+            let images = Arc::make_mut(&mut self.external_images);
+            for source in sources { images.insert(source, resource.clone()); }
+            changed = true;
+        }
+        for (source, child) in Arc::make_mut(&mut self.external_documents).iter_mut() {
+            let child_base = crate::html::resolve_url(source, base);
+            if child.pending_external_resources(&child_base).iter().any(|pending| pending == url) {
+                changed |= Arc::make_mut(child).attach_external_resource(url, &child_base, decoded.clone());
+            }
+        }
+        for (source, resource) in Arc::make_mut(&mut self.external_images).iter_mut() {
+            if let crate::html::DecodedImage::SvgDocument(child, _, _) = resource.decoded.as_ref() {
+                let child_base = crate::html::resolve_url(source, base);
+                if child.pending_external_resources(&child_base).iter().any(|pending| pending == url) {
+                    let mut nested = resource.decoded.as_ref().clone();
+                    if let crate::html::DecodedImage::SvgDocument(child, _, _) = &mut nested
+                        && Arc::make_mut(child).attach_external_resource(url, &child_base, decoded.clone())
+                    {
+                        *resource = SvgImageResource::new(nested);
+                        changed = true;
+                    }
+                }
+            }
+        }
+        changed
+    }
+
+    pub(crate) fn external_use_sources(&self) -> Vec<&str> {
+        fn collect<'a>(node: &'a SvgNode, sources: &mut Vec<&'a str>) {
+            if node.kind == SvgElementKind::Use
+                && let Some(href) = node.reference_href()
+                && let Some((source, fragment)) = href.rsplit_once('#')
+                && !source.is_empty() && !fragment.is_empty()
+                && !sources.contains(&source)
+            {
+                sources.push(source);
+            }
+            for child in &node.children { collect(child, sources); }
+        }
+        let mut sources = Vec::new();
+        collect(&self.root, &mut sources);
+        sources
+    }
+
+    pub(crate) fn pending_external_uses(&self, base: &str) -> Vec<String> {
+        let Ok(page) = reqwest::Url::parse(base) else { return Vec::new(); };
+        self.external_use_sources().into_iter()
+            .filter(|source| !self.external_documents.contains_key(*source))
+            .map(|source| crate::html::resolve_url(source, base))
+            .filter(|url| reqwest::Url::parse(url).is_ok_and(|resource| resource.origin() == page.origin()))
+            .collect()
+    }
+
+    pub(crate) fn attach_external_use(
+        &mut self, url: &str, base: &str, document: std::sync::Arc<SvgDocument>,
+    ) -> bool {
+        let sources: Vec<String> = self.external_use_sources().into_iter()
+            .filter(|source| crate::html::resolve_url(source, base) == url)
+            .map(str::to_owned).collect();
+        for source in &sources {
+            std::sync::Arc::make_mut(&mut self.external_documents).insert(source.clone(), document.clone());
+        }
+        !sources.is_empty()
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -219,6 +456,12 @@ impl SvgElementKind {
 }
 
 impl SvgNode {
+    pub(crate) fn reference_href(&self) -> Option<&str> {
+        self.attr("href").or_else(|| self.attr("xlink:href")).or_else(|| {
+            self.attributes.iter().find(|attr| attr.namespace.as_deref() == Some("xlink")
+                && attr.name == "href").map(|attr| attr.value.as_str())
+        })
+    }
     pub fn new(name: &str) -> Self {
         Self {
             kind: SvgElementKind::from_name(name),
@@ -284,6 +527,30 @@ impl SvgNode {
             .iter()
             .find(|attr| attr.namespace.is_none() && attr.name == name)
             .map(|attr| attr.value.as_str())
+    }
+
+    pub(crate) fn at_path_mut(&mut self, path: &[usize]) -> Option<&mut Self> {
+        let mut current = self;
+        for &index in path {
+            current = current.children.get_mut(index)?;
+        }
+        Some(current)
+    }
+
+    pub(crate) fn set_attribute(&mut self, name: &str, value: Option<&str>) {
+        if let Some(attribute) = self.attributes.iter_mut()
+            .find(|attr| attr.namespace.is_none() && attr.name == name)
+        {
+            if let Some(value) = value {
+                if attribute.value != value { attribute.value = value.to_owned(); }
+            } else {
+                self.attributes.retain(|attr| attr.namespace.is_some() || attr.name != name);
+            }
+        } else if let Some(value) = value {
+            self.attributes.push(SvgAttribute {
+                namespace: None, name: name.to_owned(), value: value.to_owned(),
+            });
+        }
     }
 
     pub fn attr_ascii_case_insensitive(&self, name: &str) -> Option<&str> {

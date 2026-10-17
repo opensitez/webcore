@@ -1,6 +1,296 @@
 //! Permanent browser instrumentation and comparison transport.
 use super::*;
 
+pub(super) type QueuedDebugCommand = (Option<std::time::Instant>, String, mpsc::Sender<String>);
+
+fn paint_dump_list<'a>(
+    doc: &Document,
+    renderer: &'a mut Renderer,
+    width: f32,
+    height: f32,
+    retained: bool,
+) -> Option<std::borrow::Cow<'a, crate::renderer::display_list::DisplayList>> {
+    if retained {
+        return renderer.retained_display_list().map(std::borrow::Cow::Borrowed);
+    }
+    Some(std::borrow::Cow::Owned(
+        crate::renderer::display_list_builder::build_display_list_full_with_font_system(
+            &doc.root, width, height, doc.scroll_x, doc.scroll_y,
+            doc.hovered_box, doc.active_box, &doc.visited_urls, &doc.base_url,
+            Some(&mut renderer.font_system as *mut _),
+        ),
+    ))
+}
+
+fn debug_window_resize_request(line: &str, width: f32, height: f32)
+    -> Option<winit::dpi::LogicalSize<f32>>
+{
+    let request: serde_json::Value = serde_json::from_str(line).ok()?;
+    let request = request.as_object()?;
+    let dimension = |name, fallback| match request.get(name) {
+        None => Some(fallback),
+        Some(value) => value.as_f64().map(|value| value as f32),
+    };
+    let width = dimension("width", width)?;
+    let height = dimension("height", height)?;
+    (width.is_finite() && height.is_finite() && width > 0.0 && height > 0.0)
+        .then(|| winit::dpi::LogicalSize::new(width, height))
+}
+
+#[cfg(test)]
+mod window_resize_tests {
+    use super::*;
+
+    #[test]
+    fn debug_resize_preserves_unspecified_axis_and_fractional_logical_size() {
+        for (line, expected) in [
+            (r#"{"width":900}"#, (900.0, 820.5)),
+            (r#"{"height":600}"#, (1280.25, 600.0)),
+            (r#"{"width":900.5,"height":700.25}"#, (900.5, 700.25)),
+        ] {
+            let size = debug_window_resize_request(line, 1280.25, 820.5).unwrap();
+            assert_eq!((size.width, size.height), expected);
+        }
+        for line in [r#"{"width":0}"#, r#"{"height":-1}"#, r#"{"width":1e309}"#,
+            r#"{"width":1e40}"#, r#"{"width":"900"}"#, r#"{"height":null}"#,
+            r#"{"width":true}"#, "{", "[]"] {
+            assert!(debug_window_resize_request(line, 1280.0, 900.0).is_none(), "{line}");
+        }
+    }
+}
+
+fn dbg_compare_hidden_box_reason(display: Display, opacity: f32) -> Option<&'static str> {
+    if display == Display::None {
+        Some("display:none")
+    } else if display != Display::Contents && opacity == 0.0 {
+        Some("opacity:0")
+    } else {
+        None
+    }
+}
+
+#[cfg(test)]
+mod compare_hidden_tests {
+    use super::*;
+
+    #[test]
+    fn compare_snapshot_contents_opacity_does_not_hide_descendants() {
+        assert_eq!(dbg_compare_hidden_box_reason(Display::Contents, 0.0), None);
+        assert_eq!(dbg_compare_hidden_box_reason(Display::Contents, 1.0), None);
+        assert_eq!(dbg_compare_hidden_box_reason(Display::Block, 0.0), Some("opacity:0"));
+        assert_eq!(dbg_compare_hidden_box_reason(Display::Inline, 0.0), Some("opacity:0"));
+        assert_eq!(dbg_compare_hidden_box_reason(Display::None, 0.0), Some("display:none"));
+        assert_eq!(dbg_compare_hidden_box_reason(Display::None, 1.0), Some("display:none"));
+        assert_eq!(dbg_compare_hidden_box_reason(Display::Block, 0.5), None);
+    }
+}
+
+fn dbg_font_face(fonts: &mut cosmic_text::FontSystem, id: fontdb::ID,
+    weight: cosmic_text::Weight, size: f32) -> serde_json::Value {
+    let Some(face) = fonts.db().face(id) else { return serde_json::Value::Null };
+    let source = match &face.source {
+        fontdb::Source::Binary(bytes) => serde_json::json!({"kind":"binary","bytes":bytes.as_ref().as_ref().len()}),
+        fontdb::Source::File(path) => serde_json::json!({"kind":"file","path":path}),
+        fontdb::Source::SharedFile(path, bytes) => serde_json::json!({"kind":"shared-file","path":path,"bytes":bytes.as_ref().as_ref().len()}),
+    };
+    let mut value = serde_json::json!({
+        "id":format!("{id:?}"), "postscript":face.post_script_name,
+        "families":face.families.iter().map(|(name, _)| name).collect::<Vec<_>>(),
+        "source":source, "index":face.index,
+        "weight":face.weight.0, "style":format!("{:?}",face.style),
+        "stretch":format!("{:?}",face.stretch),
+    });
+    if let Some(font) = fonts.get_font(id, weight) {
+        let m = font.metrics();
+        let scale = size / f32::from(m.units_per_em);
+        value["metrics"] = serde_json::json!({
+            "units_per_em":m.units_per_em, "ascent":m.ascent,
+            "descent":m.descent, "leading":m.leading,
+            "scaled_ascent":m.ascent*scale, "scaled_descent":-m.descent*scale,
+            "scaled_leading":m.leading*scale,
+        });
+    }
+    value
+}
+
+const FONT_INFO_MAX_FEATURE_SPANS: usize = 32;
+const FONT_INFO_MAX_FEATURE_TAGS: usize = 32;
+
+fn dbg_font_node(fonts: &mut cosmic_text::FontSystem, node: &crate::WebCore,
+    root_size: f32, shape: bool) -> serde_json::Value {
+    use crate::layout::inline_layout::{resolve_css_family, stretch_from_percent, weight_from_style};
+    let s = &node.style;
+    let size = s.font_size_px(root_size, root_size).max(1.0);
+    let family = resolve_css_family(fonts, &s.font_family);
+    let weight = weight_from_style(s.font_weight, &s.rare().font_variation_settings);
+    let style = match s.font_style {
+        crate::types::FontStyle::Italic => cosmic_text::Style::Italic,
+        crate::types::FontStyle::Oblique => cosmic_text::Style::Oblique,
+        _ => cosmic_text::Style::Normal,
+    };
+    let stretch = stretch_from_percent(s.font_stretch);
+    let id = fonts.db().query(&fontdb::Query {
+        families:&[family.as_family()], weight, style, stretch,
+    });
+    let selected = id.map(|id| dbg_font_face(fonts, id, weight, size));
+    let mut value = serde_json::json!({
+        "node_id":node.node_id, "family":s.font_family, "size":size,
+        "query":{"family":format!("{:?}",family.as_family()),
+            "mapped_family":fonts.db().family_name(&family.as_family()),
+            "weight":weight.0,"style":format!("{style:?}"),"stretch":format!("{stretch:?}")},
+        "selected":selected,
+    });
+    if shape {
+        let text = node.text.as_str();
+        let end = text.char_indices().nth(2048).map_or(text.len(), |(i, _)| i);
+        let text = &text[..end];
+        let mut attrs = cosmic_text::Attrs::new().family(family.as_family())
+            .weight(weight).style(style).stretch(stretch);
+        if let Some(features) = s.shaping_font_features() {
+            attrs = attrs.font_features((*features).clone());
+        }
+        let mut buffer = cosmic_text::Buffer::new(fonts, cosmic_text::Metrics::new(size, size));
+        let spans = crate::layout::inline_layout::css_font_spans(fonts, text, &s.font_family, &attrs);
+        for (_, attrs) in &spans { crate::fonts::prepare_variable_weight(fonts, &attrs.as_attrs()); }
+        buffer.set_rich_text(fonts, spans.iter().map(|(text, attrs)| (*text, attrs.as_attrs())),
+            &attrs, cosmic_text::Shaping::Advanced, None);
+        buffer.shape_until_scroll(fonts, false);
+        let mut face_counts = std::collections::BTreeMap::new();
+        let mut clusters = Vec::new();
+        let mut glyph_count = 0;
+        for run in buffer.layout_runs() {
+            for glyph in run.glyphs {
+                *face_counts.entry((glyph.font_id, glyph.font_weight.0)).or_insert(0usize) += 1;
+                glyph_count += 1;
+                if clusters.len() < 256 {
+                    clusters.push(serde_json::json!({"line":run.line_i,
+                        "start":glyph.start,"end":glyph.end,"face_id":format!("{:?}",glyph.font_id),
+                        "glyph_id":glyph.glyph_id,"advance":glyph.w}));
+                }
+            }
+        }
+        let faces: Vec<_> = face_counts.into_iter().map(|((id, weight), count)| {
+            let mut face = dbg_font_face(fonts, id, cosmic_text::Weight(weight), size);
+            face["glyph_count"] = count.into();
+            face
+        }).collect();
+        let feature_spans: Vec<_> = spans.iter().take(FONT_INFO_MAX_FEATURE_SPANS).map(|(text, attrs)| {
+            let features: Vec<_> = attrs.font_features.features.iter().take(FONT_INFO_MAX_FEATURE_TAGS).map(|feature|
+                serde_json::json!({"tag":String::from_utf8_lossy(feature.tag.as_bytes()),"value":feature.value})).collect();
+            serde_json::json!({"text":text,"features":features,
+                "features_truncated":attrs.font_features.features.len()>FONT_INFO_MAX_FEATURE_TAGS})
+        }).collect();
+        value["shaping"] = serde_json::json!({"text":text,"text_truncated":end<node.text.len(),
+            "glyph_count":glyph_count,"clusters_truncated":glyph_count>clusters.len(),
+            "faces":faces,"clusters":clusters,"feature_spans":feature_spans,
+            "feature_spans_truncated":spans.len()>FONT_INFO_MAX_FEATURE_SPANS});
+    }
+    value
+}
+
+fn dbg_font_info(doc: &Document, fonts: &mut cosmic_text::FontSystem, selector: &str) -> String {
+    if selector.trim().is_empty() {
+        return serde_json::json!({"ok":false,"error":"font-info needs selector"}).to_string();
+    }
+    let nodes = dbg_select_composed_with_pseudo(&doc.root, doc, selector);
+    let count = nodes.len();
+    let generics: Vec<_> = [cosmic_text::Family::Serif, cosmic_text::Family::SansSerif,
+        cosmic_text::Family::Monospace, cosmic_text::Family::Cursive, cosmic_text::Family::Fantasy]
+        .into_iter().map(|family| serde_json::json!({"generic":format!("{family:?}"),
+            "family":fonts.db().family_name(&family)})).collect();
+    let root_size = doc.root.style.font_size_px(16.0,16.0);
+    let elements: Vec<_> = nodes.into_iter().take(32).map(|node| {
+        let mut result = dbg_font_node(fonts, node, root_size, false);
+        let mut text_nodes = Vec::new();
+        dbg_walk_composed(node, &mut |child| {
+            if child.is_text_node() { text_nodes.push(child); }
+        });
+        result["text_nodes_truncated"] = (text_nodes.len()>32).into();
+        result["text_nodes"] = text_nodes.into_iter().take(32)
+            .map(|child| dbg_font_node(fonts, child, root_size, true)).collect();
+        result
+    }).collect();
+    serde_json::json!({"ok":true,"count":count,"elements_truncated":count>32,
+        "generic_map":generics,"elements":elements}).to_string()
+}
+
+#[cfg(test)]
+mod font_info_tests {
+    use super::*;
+
+    #[test]
+    fn font_info_reports_raw_face_metrics_and_bounded_shaping() {
+        let mut fonts = crate::layout::inline_layout::cache_test_font_system(false);
+        let face = fonts.db().faces().next().unwrap();
+        let family = face.families[0].0.clone();
+        let postscript = face.post_script_name.clone();
+        let mut node = crate::WebCore::new("#text");
+        node.text = "a".repeat(2050);
+        let style = std::sync::Arc::make_mut(&mut node.style);
+        style.font_family = family;
+        style.font_size = crate::types::CssLength::Px(16.0);
+        let before = node.style.clone();
+        let count = fonts.db().len();
+        let value = dbg_font_node(&mut fonts, &node, 16.0, true);
+        assert_eq!(value["selected"]["postscript"], postscript);
+        assert!(value["selected"]["metrics"]["units_per_em"].as_u64().unwrap() > 0);
+        assert_eq!(value["selected"]["source"]["kind"], "binary");
+        assert_eq!(value["shaping"]["glyph_count"], 2048);
+        assert_eq!(value["shaping"]["clusters"].as_array().unwrap().len(), 256);
+        assert_eq!(value["shaping"]["text_truncated"], true);
+        assert_eq!(value["shaping"]["clusters_truncated"], true);
+        assert_eq!(value["shaping"]["faces"][0]["postscript"], postscript);
+        assert!(std::sync::Arc::ptr_eq(&before, &node.style));
+        assert_eq!(fonts.db().len(), count);
+        assert!(!debug_result_requests_redraw("font-info", r#"{"ok":true}"#));
+    }
+
+    #[test]
+    fn font_info_shapes_registered_face_defaults_and_reports_applied_tags() {
+        let mut fonts = crate::layout::inline_layout::cache_test_font_system(false);
+        let id = fonts.db().faces().next().unwrap().id;
+        let declaration = crate::css::FontFaceDecl { family:"Rune Cache Fixture".into(),
+            feature_settings:Some("'liga' off, 'kern' off".into()), ..Default::default() };
+        crate::fonts::record_css_face(&mut fonts, id, &declaration);
+        let mut node = crate::WebCore::new("#text");
+        node.text = "office AV".into();
+        std::sync::Arc::make_mut(&mut node.style).font_family = declaration.family;
+        let value = dbg_font_node(&mut fonts, &node, 16.0, true);
+        assert_eq!(value["shaping"]["feature_spans"][0]["features"],
+            serde_json::json!([{"tag":"kern","value":0},{"tag":"liga","value":0}]));
+        assert_eq!(value["shaping"]["glyph_count"], 9);
+        assert_eq!(value["shaping"]["feature_spans_truncated"], false);
+        assert_eq!(value["shaping"]["feature_spans"][0]["features_truncated"], false);
+    }
+
+    #[test]
+    fn font_info_requires_selector_and_reports_empty_matches() {
+        let doc = crate::parse_html("<p>text</p>");
+        let mut fonts = cosmic_text::FontSystem::new_with_locale_and_db("en-US".into(), fontdb::Database::new());
+        let invalid: serde_json::Value = serde_json::from_str(&dbg_font_info(&doc, &mut fonts, "")).unwrap();
+        assert_eq!(invalid["ok"], false);
+        let empty: serde_json::Value = serde_json::from_str(&dbg_font_info(&doc, &mut fonts, ".missing")).unwrap();
+        assert_eq!(empty["count"], 0);
+        assert_eq!(empty["generic_map"].as_array().unwrap().len(), 5);
+    }
+}
+
+fn queued_debug_command(line: String, reply: mpsc::Sender<String>) -> QueuedDebugCommand {
+    (
+        crate::profile::input_timeline_enabled().then(std::time::Instant::now),
+        line,
+        reply,
+    )
+}
+
+pub(super) fn debug_input_source(cmd: &str) -> &'static str {
+    match cmd {
+        "hover" => "synthetic_hover",
+        "scroll" | "scroll-request" => "synthetic_scroll",
+        _ => "debug",
+    }
+}
+
 // ─── Remote debug server ──────────────────────────────────────────────────────
 // All commands mirror debugserver.rs but operate on the active tab's document.
 
@@ -33,18 +323,30 @@ pub(super) fn dbg_select_composed_with_pseudo<'a>(
     doc: &Document,
     sel: &str,
 ) -> Vec<&'a crate::WebCore> {
-    for tag in ["::before", "::after"] {
-        if let Some(base) = sel.trim().strip_suffix(tag) {
-            let base_ids: std::collections::HashSet<u32> =
-                doc.query_selector_all(base.trim()).into_iter().collect();
-            return dbg_composed_nodes_for_ids(root, &base_ids)
-                .into_iter()
-                .filter_map(|p| p.children.iter().find(|c| c.tag == tag))
-                .collect();
+    // Match each list branch independently, then union physical boxes in
+    // composed order. Pseudo boxes and projected copies are not arena identities.
+    let mut selected = std::collections::HashSet::new();
+    for branch in crate::css::parser::split_selectors(sel) {
+        let branch = branch.trim();
+        let pseudo = ["::before", "::after"].into_iter()
+            .find_map(|tag| branch.strip_suffix(tag).map(|base| (base.trim(), tag)));
+        let base = pseudo.map_or(branch, |(base, _)| base);
+        let ids: std::collections::HashSet<u32> = doc.query_selector_all(base).into_iter().collect();
+        for node in dbg_composed_nodes_for_ids(root, &ids) {
+            if let Some((_, tag)) = pseudo {
+                if let Some(child) = node.children.iter().find(|child| child.tag == tag) {
+                    selected.insert(child as *const crate::WebCore);
+                }
+            } else {
+                selected.insert(node as *const crate::WebCore);
+            }
         }
     }
-    let ids: std::collections::HashSet<u32> = doc.query_selector_all(sel).into_iter().collect();
-    dbg_composed_nodes_for_ids(root, &ids)
+    let mut out = Vec::new();
+    dbg_walk_composed(root, &mut |node| {
+        if selected.contains(&(node as *const crate::WebCore)) { out.push(node); }
+    });
+    out
 }
 
 pub(super) fn dbg_get_composed_by_id<'a>(
@@ -76,6 +378,90 @@ pub(super) fn dbg_json_escape(s: &str) -> String {
     }
     out.push('"');
     out
+}
+
+fn dbg_unknown_command_response(cmd: &str) -> String {
+    format!(r#"{{"ok":false,"error":{}}}"#,
+        dbg_json_escape(&format!("unknown command: {cmd}")))
+}
+
+#[cfg(test)]
+mod diagnostic_response_tests {
+    use super::*;
+
+    #[test]
+    fn debug_diagnostic_unknown_command_response_is_valid_json() {
+        for cmd in ["dom", "", "quoted\"command", "back\\slash", "\n\r\t\0\u{001f}", "caf\u{e9}\u{1f600}"] {
+            let response: serde_json::Value = serde_json::from_str(&dbg_unknown_command_response(cmd)).unwrap();
+            assert_eq!(response["ok"], false);
+            assert_eq!(response["error"], format!("unknown command: {cmd}"));
+            assert_eq!(response.as_object().unwrap().len(), 2);
+        }
+        assert_eq!(dbg_json_escape("dom"), "\"dom\"", "the shared serializer still includes JSON quotes");
+    }
+
+    fn selector_fixture() -> Document {
+        let mut doc = crate::parse_html(
+            "<style>#plain::before{display:block;content:'wrong'}#host::before{display:block;content:'before'}#host::after{display:block;content:'after'}</style><div id=plain data-label='a,b'>Plain</div><div id=host>Host</div>",
+        );
+        doc.viewport_w = 320.0;
+        doc.viewport_h = 200.0;
+        doc.update_computed_style(&mut crate::layout::LayoutEngine::new());
+        doc
+    }
+
+    fn box_pointers(nodes: Vec<&crate::WebCore>) -> Vec<*const crate::WebCore> {
+        nodes.into_iter().map(|node| node as *const crate::WebCore).collect()
+    }
+
+    #[test]
+    fn debug_diagnostic_mixed_selector_lists_keep_composed_order_and_dedup() {
+        let doc = selector_fixture();
+        let plain = doc.get_node(doc.get_element_by_id("plain").unwrap()).unwrap();
+        let host = doc.get_node(doc.get_element_by_id("host").unwrap()).unwrap();
+        let before = host.children.iter().find(|child| child.tag == "::before").unwrap();
+        let after = host.children.iter().find(|child| child.tag == "::after").unwrap();
+        let wrong = plain.children.iter().find(|child| child.tag == "::before").unwrap();
+        let expected = vec![plain as *const _, before as *const _, after as *const _];
+        for selector in [
+            "#plain, #host::before, #host::after",
+            "#host::after, #host::before, #plain",
+            "#plain, #host::before, #plain, #host::after, #host::before",
+        ] {
+            let actual = box_pointers(dbg_select_composed_with_pseudo(&doc.root, &doc, selector));
+            assert_eq!(actual, expected, "{selector}");
+            assert!(!actual.contains(&(wrong as *const _)));
+        }
+    }
+
+    #[test]
+    fn debug_diagnostic_selector_lists_preserve_nested_and_quoted_commas() {
+        let doc = selector_fixture();
+        let plain = doc.get_node(doc.get_element_by_id("plain").unwrap()).unwrap();
+        let host = doc.get_node(doc.get_element_by_id("host").unwrap()).unwrap();
+        let before = host.children.iter().find(|child| child.tag == "::before").unwrap();
+        let expected = vec![plain as *const _, before as *const _];
+        for selector in [
+            "[data-label='a,b'], #host::before",
+            "#host::before, :is(#plain, #missing)",
+            ":is(#host, #missing)::before, [data-label=\"a,b\"], #plain",
+        ] {
+            assert_eq!(box_pointers(dbg_select_composed_with_pseudo(&doc.root, &doc, selector)), expected, "{selector}");
+        }
+    }
+
+    #[test]
+    fn debug_diagnostic_ordinary_and_pseudo_only_lists_keep_tree_order() {
+        let doc = selector_fixture();
+        let plain = doc.get_node(doc.get_element_by_id("plain").unwrap()).unwrap();
+        let host = doc.get_node(doc.get_element_by_id("host").unwrap()).unwrap();
+        assert_eq!(box_pointers(dbg_select_composed_with_pseudo(&doc.root, &doc, "#host, #plain, #host")),
+            vec![plain as *const _, host as *const _]);
+        let before = host.children.iter().find(|child| child.tag == "::before").unwrap();
+        let after = host.children.iter().find(|child| child.tag == "::after").unwrap();
+        assert_eq!(box_pointers(dbg_select_composed_with_pseudo(&doc.root, &doc,
+            "#host::after, #host::before, #host::after")), vec![before as *const _, after as *const _]);
+    }
 }
 
 pub(super) fn profile_json(limit: usize) -> String {
@@ -113,11 +499,29 @@ pub(super) fn profile_json(limit: usize) -> String {
             )
         })
         .collect();
+    let timeline: Vec<_> = snapshot
+        .input_timeline
+        .iter()
+        .map(|sample| {
+            serde_json::json!({
+                "sequence": sample.sequence, "at_ms": sample.at_ms,
+                "kind": sample.kind, "source": sample.source,
+                "position": sample.position.map(|(x,y)| [x,y]), "redraw": sample.redraw,
+                "physical_width": sample.physical_size.0, "physical_height": sample.physical_size.1,
+                "dpr": sample.dpr, "queue_ms": sample.queue_ms,
+            })
+        })
+        .collect();
     format!(
-        r#"{{"ok":true,"elapsed_ms":{:.3},"phases":[{}],"resources":[{}]}}"#,
+        r#"{{"ok":true,"elapsed_ms":{:.3},"phases":[{}],"resources":[{}],"group_raster_cache":{},"group_raster_diagnostics":{},"input_timeline_enabled":{},"input_timeline_dropped":{},"input_timeline":{}}}"#,
         snapshot.elapsed.as_secs_f64() * 1000.0,
         phases.join(","),
         resources.join(","),
+        crate::profile::group_raster_cache_enabled(),
+        crate::profile::group_raster_diagnostics_enabled(),
+        crate::profile::input_timeline_enabled(),
+        snapshot.input_timeline_dropped,
+        serde_json::Value::Array(timeline),
     )
 }
 
@@ -151,6 +555,16 @@ fn dbg_key(key: &str) -> Option<(u32, Option<char>)> {
     })
 }
 
+fn dbg_key_events(request: &str) -> Result<&'static [crate::dom::HtmlEventType], &'static str> {
+    use crate::dom::HtmlEventType::{KeyDown, KeyUp};
+    match dbg_json_str(request, "phase").as_deref().unwrap_or("press") {
+        "press" => Ok(&[KeyDown, KeyUp]),
+        "down" => Ok(&[KeyDown]),
+        "up" => Ok(&[KeyUp]),
+        _ => Err("key phase must be press, down or up"),
+    }
+}
+
 fn dbg_send_key(view: &mut crate::BrowserView, request: &str) -> String {
     let Some(key) = dbg_json_str(request, "key") else {
         return r#"{"ok":false,"error":"key needs key name"}"#.into();
@@ -158,15 +572,9 @@ fn dbg_send_key(view: &mut crate::BrowserView, request: &str) -> String {
     let Some((code, ch)) = dbg_key(&key) else {
         return serde_json::json!({"ok":false,"error":format!("unknown key: {key}")}).to_string();
     };
-    let phase = dbg_json_str(request, "phase");
-    let events: &[crate::dom::HtmlEventType] = match phase.as_deref().unwrap_or("press") {
-        "press" => &[
-            crate::dom::HtmlEventType::KeyDown,
-            crate::dom::HtmlEventType::KeyUp,
-        ],
-        "down" => &[crate::dom::HtmlEventType::KeyDown],
-        "up" => &[crate::dom::HtmlEventType::KeyUp],
-        _ => return r#"{"ok":false,"error":"key phase must be press, down or up"}"#.into(),
+    let events = match dbg_key_events(request) {
+        Ok(events) => events,
+        Err(error) => return serde_json::json!({"ok":false,"error":error}).to_string(),
     };
     let mut changed = false;
     for &event in events {
@@ -224,6 +632,235 @@ fn chrome_key_params(request: &str, key_up: bool) -> Result<String, String> {
 #[cfg(test)]
 mod command_field_tests {
     #[test]
+    fn scroll_metrics_command_reads_cssom_without_relayout() {
+        let mut view = crate::BrowserView::new(400.0, 240.0, crate::PageLoadOptions::default());
+        view.attach_document(crate::browser::BrowserDocument::new(crate::parse_html(
+            "<!doctype html><html><head><style>body{margin:0}main{height:900px}</style></head><body><main></main></body></html>",
+        )));
+        let mut pixels = tiny_skia::Pixmap::new(400, 240).unwrap();
+        view.paint_into(&mut pixels, 0, 0, 1.0);
+        let generation = view.document().unwrap().layout_generation;
+        let result: serde_json::Value = serde_json::from_str(&crate::inspection::command(
+            &mut view, r#"{"cmd":"scroll-metrics","selector":"html"}"#,
+        )).unwrap();
+        assert_eq!(result["ok"], true);
+        assert_eq!(result["elements"][0]["clientWidth"], 400.0);
+        assert_eq!(result["elements"][0]["clientHeight"], 240.0);
+        assert_eq!(result["elements"][0]["scrollHeight"], 900.0);
+        assert_eq!(view.document().unwrap().layout_generation, generation);
+        assert!(!super::debug_cmd_requests_redraw("scroll-metrics"));
+    }
+
+    #[test]
+    fn client_rects_command_reports_table_fragments_without_relayout() {
+        let mut view = crate::BrowserView::new(400.0, 240.0, crate::PageLoadOptions::default());
+        view.attach_document(crate::browser::BrowserDocument::new(crate::parse_html(
+            "<style>table{width:100px;border-spacing:0}caption{height:20px;padding:0}\
+             td{height:30px;padding:0}</style><table id=t><caption></caption><tr><td></td></tr></table>",
+        )));
+        let mut pixels = tiny_skia::Pixmap::new(400, 240).unwrap();
+        view.paint_into(&mut pixels, 0, 0, 1.0);
+        let generation = view.document().unwrap().layout_generation;
+        let result: serde_json::Value = serde_json::from_str(&crate::inspection::command(
+            &mut view, r##"{"cmd":"client-rects","selector":"#t"}"##,
+        )).unwrap();
+        assert_eq!(result["ok"], true);
+        assert_eq!(result["count"], 1);
+        assert_eq!(result["elements"][0]["rects"].as_array().unwrap().len(), 2);
+        assert_eq!(result["elements"][0]["rects"][0]["h"], 30.0);
+        assert_eq!(result["elements"][0]["rects"][1]["h"], 20.0);
+        assert_eq!(view.document().unwrap().layout_generation, generation);
+        let missing: serde_json::Value = serde_json::from_str(&crate::inspection::command(
+            &mut view, r#"{"cmd":"client-rects"}"#,
+        )).unwrap();
+        assert_eq!(missing["ok"], false);
+    }
+
+    #[test]
+    fn pointer_phases_select_myanmar_cluster_through_normal_view_input() {
+        let mut view = crate::BrowserView::new(600.0, 160.0, crate::PageLoadOptions::default());
+        view.attach_document(crate::browser::BrowserDocument::new(crate::parse_html(
+            "<style>body{margin:0}#row{font:16px/26px sans-serif}bdi{white-space:nowrap}</style>\
+             <div id=row><bdi dir=rtl>العربية</bdi>&nbsp;<b>·</b> \
+             <bdi dir=ltr><a>Mirandés</a></bdi>&nbsp;<b>·</b> \
+             <bdi dir=ltr><a>မြန်မာဘာသာ</a></bdi>&nbsp;<b>·</b> <bdi dir=rtl>مازِرونی</bdi></div>",
+        )));
+        let mut pixels = tiny_skia::Pixmap::new(600, 160).unwrap();
+        view.paint_into(&mut pixels, 0, 0, 1.0);
+        let (id, start, left, right, y, cached) = {
+            let doc = view.document().unwrap();
+            let id = doc.get_element_by_id("row").unwrap();
+            let node = doc.get_node(id).unwrap();
+            let flat = crate::layout::inline_layout::collect_flat_text(node);
+            let start = flat.find("မြန်မာဘာသာ").unwrap();
+            let line = &node.layout.line_cache[0];
+            (id, start,
+                crate::layout::hit_test::get_caret_x(&flat, &node.layout.inline_runs, line, start),
+                crate::layout::hit_test::get_caret_x(&flat, &node.layout.inline_runs, line, start + "မြ".len()),
+                line.y + line.height / 2.0, line.char_x.clone())
+        };
+        for (phase, x) in [("down", left + 0.01), ("move", right - 0.01), ("up", right - 0.01)] {
+            let result: serde_json::Value = serde_json::from_str(&crate::inspection::command(
+                &mut view, &format!(r#"{{"cmd":"pointer","phase":"{phase}","x":{x},"y":{y}}}"#),
+            )).unwrap();
+            assert_eq!(result["ok"], true, "{result}");
+            if phase != "down" {
+                assert_eq!(result["selection"][0]["text"], "မြ");
+                assert_eq!(result["selection"][0]["node_id"], id);
+                assert_eq!(result["selection"][0]["start"], start);
+                assert_eq!(result["selection"][0]["end"], start + "မြ".len());
+            }
+        }
+        assert!(!view.document().unwrap().editor.mouse_down);
+        assert_eq!(view.document().unwrap().get_node(id).unwrap().layout.line_cache[0].char_x, cached);
+        let invalid: serde_json::Value = serde_json::from_str(&crate::inspection::command(
+            &mut view, r#"{"cmd":"pointer","phase":"bad","x":0,"y":0}"#,
+        )).unwrap();
+        assert_eq!(invalid["ok"], false);
+    }
+
+    #[test]
+    fn scroll_request_uses_options_and_coalesces_notifications() {
+        let doc = crate::parse_html(
+            "<div id=box style='width:100px;height:60px;overflow:auto'><div style='height:300px'></div></div>",
+        );
+        let id = doc.get_element_by_id("box").unwrap();
+        let mut view = crate::BrowserView::new(400.0, 300.0, crate::PageLoadOptions::default());
+        view.attach_document(crate::browser::BrowserDocument::new(doc));
+        for top in [40, 80] {
+            let result: serde_json::Value = serde_json::from_str(&crate::inspection::command(
+                &mut view, &format!(r##"{{"cmd":"scroll-request","selector":"#box","top":{top},"behavior":"instant"}}"##),
+            )).unwrap();
+            assert_eq!(result["ok"], true);
+        }
+        assert_eq!(view.document().unwrap().element_scroll_top(id), 80.0);
+        assert_eq!(view.document().unwrap().pending_scroll_events, vec![id]);
+        let invalid: serde_json::Value = serde_json::from_str(&crate::inspection::command(
+            &mut view,
+            r##"{"cmd":"scroll-request","selector":"#box","top":20,"behavior":"bogus"}"##,
+        ))
+        .unwrap();
+        assert_eq!(invalid["ok"], false);
+        assert_eq!(view.document().unwrap().element_scroll_top(id), 80.0);
+    }
+
+    #[test]
+    fn embedded_css_reads_sampled_properties_in_one_snapshot() {
+        let mut view = crate::BrowserView::new(360.0, 180.0, crate::PageLoadOptions::default());
+        let doc = crate::parse_html("<div id=box style='width:100px;color:red'>sample</div>");
+        view.attach_document(crate::browser::BrowserDocument::new(doc));
+        let request = r##"{"cmd":"css","selector":"#box","props":"display,width,opacity,filter,text-shadow"}"##;
+        crate::inspection::command(&mut view, request);
+        let generation;
+        {
+            let mut doc = view.document_mut().unwrap();
+            let id = doc.get_element_by_id("box").unwrap();
+            generation = doc.layout_generation;
+            doc.get_box_by_id_mut(id)
+                .unwrap()
+                .attributes
+                .insert("class", "quoted\"\\class");
+            doc.animation_overrides.insert(
+                id,
+                vec![
+                    ("opacity".into(), "0.5".into()),
+                    ("filter".into(), "blur(3px)".into()),
+                    ("text-shadow".into(), "2px 0 blue".into()),
+                ],
+            );
+        }
+        let result: serde_json::Value =
+            serde_json::from_str(&crate::inspection::command(&mut view, request)).unwrap();
+        assert_eq!(result["ok"], true);
+        let element = &result["elements"][0];
+        assert_eq!(element["class"], "quoted\"\\class");
+        assert_eq!(element["display"], "block");
+        assert_eq!(element["width"], "100px");
+        assert_eq!(element["opacity"], "0.5");
+        assert_eq!(element["filter"], "blur(3px)");
+        assert_eq!(element["text-shadow"], "rgb(0, 0, 255) 2px 0px 0px");
+        assert_eq!(view.document().unwrap().layout_generation, generation);
+    }
+
+    #[test]
+    fn embedded_query_memo_refreshes_between_commands_without_layout() {
+        let mut view = crate::BrowserView::new(360.0, 180.0, crate::PageLoadOptions::default());
+        view.attach_document(crate::browser::BrowserDocument::new(crate::parse_html(
+            "<input id=search name=old>",
+        )));
+        let request = r#"{"cmd":"inspect","selector":"input[name=q]"}"#;
+        let before: serde_json::Value = serde_json::from_str(
+            &crate::inspection::command(&mut view, request),
+        ).unwrap();
+        assert_eq!(before["count"], 0);
+        let generation;
+        {
+            let mut doc = view.document_mut().unwrap();
+            generation = doc.layout_generation;
+            let id = doc.get_element_by_id("search").unwrap();
+            doc.get_box_by_id_mut(id).unwrap().attributes.insert("name", "q");
+            assert_eq!(doc.layout_generation, generation);
+        }
+        let after: serde_json::Value = serde_json::from_str(
+            &crate::inspection::command(&mut view, request),
+        ).unwrap();
+        assert_eq!(after["count"], 1);
+        assert_eq!(view.document().unwrap().layout_generation, generation);
+
+        view.attach_document(crate::browser::BrowserDocument::new(crate::parse_html(
+            "<input id=search name=other>",
+        )));
+        let replaced: serde_json::Value = serde_json::from_str(
+            &crate::inspection::command(&mut view, request),
+        ).unwrap();
+        assert_eq!(replaced["count"], 0, "matching IDs cannot leak across documents");
+    }
+
+    #[test]
+    fn debug_query_memo_reuses_one_walk_but_refreshes_state_at_command_boundary() {
+        super::reset_debug_query_memo();
+        let mut doc = crate::parse_html("<div id=target class=box>Target</div>");
+        let id = doc.get_element_by_id("target").unwrap();
+        let generation = doc.layout_generation;
+        assert!(!super::dbg_matches_query(&doc, doc.get_node(id).unwrap(), ".box:hover"));
+        doc.hovered_box = id;
+        // Deliberately retain the same command's immutable query snapshot.
+        assert!(!super::dbg_matches_query(&doc, doc.get_node(id).unwrap(), ".box:hover"));
+        super::reset_debug_query_memo();
+        assert!(super::dbg_matches_query(&doc, doc.get_node(id).unwrap(), ".box:hover"));
+        assert_eq!(doc.layout_generation, generation);
+        doc.hovered_box = 0;
+        super::reset_debug_query_memo();
+        assert!(!super::dbg_matches_query(&doc, doc.get_node(id).unwrap(), ".box:hover"));
+    }
+
+    #[test]
+    fn embedded_cancel_input_disarms_held_activation_and_is_idempotent() {
+        let mut doc = crate::parse_html("<input id=check type=checkbox>");
+        let id = doc.get_element_by_id("check").unwrap();
+        doc.focus(id);
+        let mut view = crate::BrowserView::new(360.0, 180.0, crate::PageLoadOptions::default());
+        view.attach_document(crate::browser::BrowserDocument::new(doc));
+        crate::inspection::command(&mut view, r#"{"cmd":"key","key":"Space","phase":"down"}"#);
+        assert_eq!(view.document().unwrap().active_box, id);
+        let result: serde_json::Value = serde_json::from_str(&crate::inspection::command(
+            &mut view,
+            r#"{"cmd":"cancel-input"}"#,
+        ))
+        .unwrap();
+        assert_eq!(result["ok"], true);
+        assert_eq!(result["changed"], true);
+        let repeated: serde_json::Value = serde_json::from_str(&crate::inspection::command(
+            &mut view,
+            r#"{"cmd":"cancel-input"}"#,
+        ))
+        .unwrap();
+        assert_eq!(repeated["changed"], false);
+        crate::inspection::command(&mut view, r#"{"cmd":"key","key":"Space","phase":"up"}"#);
+        assert!(!view.document().unwrap().get_node(id).unwrap().checkedness);
+    }
+
+    #[test]
     fn key_command_supports_press_and_held_key_phases() {
         let mut doc = crate::parse_html("<input id=check type=checkbox>");
         let id = doc.get_element_by_id("check").unwrap();
@@ -253,6 +890,15 @@ mod command_field_tests {
     }
     #[test]
     fn chrome_key_encodes_modifiers_and_releases_without_text() {
+        assert_eq!(
+            super::dbg_key_events(r#"{"phase":"down"}"#).unwrap(),
+            &[crate::dom::HtmlEventType::KeyDown]
+        );
+        assert_eq!(
+            super::dbg_key_events(r#"{"phase":"up"}"#).unwrap(),
+            &[crate::dom::HtmlEventType::KeyUp]
+        );
+        assert!(super::dbg_key_events(r#"{"phase":"invalid"}"#).is_err());
         let request = r#"{"key":"a","ctrl":true,"shift":true,"meta":true}"#;
         let down: serde_json::Value =
             serde_json::from_str(&super::chrome_key_params(request, false).unwrap()).unwrap();
@@ -320,6 +966,98 @@ mod command_field_tests {
             super::dbg_json_str(r#"{"cmd":"type","text":"\u0645\n\t\""}"#, "text").as_deref(),
             Some("م\n\t\"")
         );
+    }
+}
+
+fn dbg_json_nid(json: &str) -> Result<Option<u32>, &'static str> {
+    let value: serde_json::Value = serde_json::from_str(json).map_err(|_| "invalid JSON request")?;
+    let object = value.as_object().ok_or("request must be a JSON object")?;
+    object.get("nid").map(|value| {
+        value.as_u64().and_then(|id| u32::try_from(id).ok())
+            .ok_or("nid must be an unsigned 32-bit integer")
+    }).transpose()
+}
+
+#[cfg(test)]
+mod exact_nid_tests {
+    use super::*;
+
+    #[test]
+    fn debug_exact_nid_helper_preserves_u32_and_rejects_invalid_values() {
+        for id in [0u32, 1, 16_777_217, 4_294_965_916, 4_294_965_917, u32::MAX] {
+            assert_eq!(dbg_json_nid(&format!(r#"{{"nid":{id}}}"#)), Ok(Some(id)));
+        }
+        for request in [
+            r#"{"nid":1.5}"#, r#"{"nid":-1}"#, r#"{"nid":4294967296}"#,
+            r#"{"nid":18446744073709551616}"#, r#"{"nid":"4294965916"}"#,
+            r#"{"nid":"{\"nid\":4294965916}"}"#, r#"{"nid":{"nid":1}}"#,
+            r#"{"nid":null}"#, r#"{"nid":true}"#, r#"{"nid":[]}"#, "{", "[]",
+        ] {
+            assert!(dbg_json_nid(request).is_err(), "request={request}");
+        }
+        assert_eq!(dbg_json_nid(r#"{"cmd":"dom-tree"}"#), Ok(None));
+        assert_eq!(dbg_json_nid(r#"{"nested":{"nid":12},"text":"nid"}"#), Ok(None));
+        assert_eq!(dbg_json_num(r#"{"x":1.25}"#, "x"), Some(1.25), "coordinate parsing unchanged");
+    }
+
+    fn fixture() -> crate::BrowserView {
+        let mut view = crate::BrowserView::new(320.0, 180.0, crate::PageLoadOptions::default());
+        view.attach_document(crate::browser::BrowserDocument::new(crate::parse_html("<div>Root</div>")));
+        {
+            let mut doc = view.document_mut().unwrap();
+            for (id, label) in [(4_294_965_916, "exact-a"), (4_294_965_917, "exact-b"),
+                (4_294_966_016, "rounded-alias")] {
+                let mut pseudo = crate::WebCore::new("::before");
+                pseudo.node_id = id;
+                pseudo.attributes.insert("id", label);
+                pseudo.cascade_dirty = false;
+                pseudo.has_dirty_descendant = false;
+                pseudo.layout.layout_dirty = false;
+                pseudo.layout.intrinsic_dirty = false;
+                doc.root.children.push(pseudo);
+            }
+            doc.rebuild_node_index();
+        }
+        view
+    }
+
+    fn command(view: &mut crate::BrowserView, request: &str) -> serde_json::Value {
+        serde_json::from_str(&dispatch_view_command(view, 320.0, 180.0, request, &None, 0)).unwrap()
+    }
+
+    #[test]
+    fn debug_exact_nid_actual_inspect_and_dom_tree_routes_distinguish_high_adjacent_ids() {
+        let mut view = fixture();
+        for (id, label) in [(4_294_965_916u32, "exact-a"), (4_294_965_917, "exact-b"),
+            (4_294_966_016, "rounded-alias")] {
+            let inspected = command(&mut view, &format!(r#"{{"cmd":"inspect-node","nid":{id}}}"#));
+            assert_eq!(inspected["ok"], true);
+            assert_eq!(inspected["nid"].as_u64(), Some(u64::from(id)));
+            assert_eq!(inspected["id"], label);
+            assert_eq!(inspected["tag"], "::before");
+            let tree = command(&mut view, &format!(r#"{{"cmd":"dom-tree","nid":{id},"depth":0}}"#));
+            assert_eq!(tree["ok"], true);
+            assert_eq!(tree["tree"]["nid"].as_u64(), Some(u64::from(id)));
+            assert_eq!(tree["tree"]["id"], label);
+        }
+    }
+
+    #[test]
+    fn debug_exact_nid_actual_routes_reject_invalid_or_missing_targets_without_root_fallback() {
+        let mut view = fixture();
+        let root_id = view.document().unwrap().root.node_id;
+        let root = command(&mut view, r#"{"cmd":"dom-tree","depth":0}"#);
+        assert_eq!(root["ok"], true);
+        assert_eq!(root["tree"]["nid"].as_u64(), Some(u64::from(root_id)));
+        for cmd in ["inspect-node", "dom-tree"] {
+            for nid in ["1.5", "-1", "4294967296", r#""4294965916""#,
+                r#""{\"nid\":4294965916}""#, r#"{"nid":1}"#, "null", "true", "0", "4294965915"] {
+                let response = command(&mut view, &format!(r#"{{"cmd":"{cmd}","nid":{nid}}}"#));
+                assert_eq!(response["ok"], false, "cmd={cmd} nid={nid} response={response}");
+                assert!(response.get("tree").is_none());
+            }
+        }
+        assert_eq!(command(&mut view, r#"{"cmd":"inspect-node"}"#)["ok"], false);
     }
 }
 
@@ -404,6 +1142,14 @@ fn dbg_control_state(doc: &Document, selector: &str) -> String {
                 "scroll_top": node.layout.scroll_top,
                 "caret_visible": doc.editor.caret_visible,
                 "picker": picker,
+                "select_popup": if doc.open_select == id {
+                    doc.select_popup().map(|popup| serde_json::json!({
+                        "x":popup.rect.x,"y":popup.rect.y,
+                        "width":popup.rect.w,"height":popup.rect.h,
+                        "font_size":popup.font_px,"scroll":popup.scroll,
+                        "max_scroll":popup.max_scroll,"rows":popup.rows.len(),
+                    }))
+                } else { None },
             }))
         })
         .collect();
@@ -416,9 +1162,13 @@ pub(super) fn dbg_query_ids(doc: &Document, query: &str) -> std::collections::Ha
 }
 
 thread_local! {
-    /// Last (selector, matching node ids) — see `dbg_matches_query`.
+    /// Last (selector, matching node ids) within one inspector command.
     static DBG_QUERY_MEMO: std::cell::RefCell<Option<(String, std::collections::HashSet<u32>)>> =
         const { std::cell::RefCell::new(None) };
+}
+
+fn reset_debug_query_memo() {
+    DBG_QUERY_MEMO.with(|memo| *memo.borrow_mut() = None);
 }
 
 /// Does `node` match `query`?
@@ -497,14 +1247,39 @@ pub(super) fn dbg_matches_query(doc: &Document, node: &crate::WebCore, query: &s
             .get("class")
             .map(|s| s.as_str())
             .unwrap_or("");
-        let elem_classes: Vec<&str> = cls.split_whitespace().collect();
         for c in &classes_q {
-            if !elem_classes.contains(c) {
+            if !cls.split_ascii_whitespace().any(|token| token == *c) {
                 return false;
             }
         }
     }
     true
+}
+
+fn dbg_compare_direct_text(doc: &Document, node_id: u32) -> String {
+    use crate::dom::arena::{NodeId, NodeType};
+    let text: String = doc.arena.children(NodeId(node_id))
+        .filter_map(|id| {
+            let node = doc.arena.get(id);
+            (node.node_type == NodeType::Text).then_some(node.text.as_str())
+        })
+        .collect();
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+        .chars().take(160).collect()
+}
+
+#[cfg(test)]
+mod compare_text_tests {
+    #[test]
+    fn snapshot_text_does_not_insert_spaces_at_streamed_text_boundaries() {
+        let mut doc = crate::Document::new();
+        let parent = doc.create_element("span");
+        for chunk in ["  Alassane O", "uattara", "\n  next"] {
+            let text = doc.create_text_node(chunk);
+            doc.append_child(parent, text);
+        }
+        assert_eq!(super::dbg_compare_direct_text(&doc, parent), "Alassane Ouattara next");
+    }
 }
 
 pub(super) fn dbg_collect_text(node: &crate::WebCore, out: &mut String) {
@@ -638,6 +1413,24 @@ pub(super) fn dbg_count_map_json(map: &std::collections::BTreeMap<String, usize>
     format!("{{{}}}", parts.join(","))
 }
 
+fn dbg_client_rects_json(doc: &Document, selector: &str) -> String {
+    let mut elements = Vec::new();
+    Document::walk_all(&doc.root, &mut |node| {
+        if node.node_id != 0 && dbg_matches_query(doc, node, selector) {
+            let rects: Vec<_> = doc.get_client_rects(node.node_id).into_iter()
+                .map(|rect| serde_json::json!({"x":rect.x,"y":rect.y,"w":rect.w,"h":rect.h}))
+                .collect();
+            elements.push(serde_json::json!({
+                "node_id": node.node_id,
+                "tag": node.tag,
+                "id": node.attributes.get("id").map(|id| id.as_str()).unwrap_or(""),
+                "rects": rects,
+            }));
+        }
+    });
+    serde_json::json!({"ok":true,"count":elements.len(),"elements":elements}).to_string()
+}
+
 pub(super) fn dbg_computed_json(node: &crate::WebCore) -> String {
     use std::fmt::Write;
     let s = &node.style;
@@ -743,10 +1536,10 @@ pub(super) fn dbg_computed_json(node: &crate::WebCore) -> String {
     );
     let _ = write!(
         buf,
-        r#","outline":{{"width":{:.1},"style":{},"offset":{:.1},"color":{}}}"#,
-        s.outline_width,
+        r#","outline":{{"width":{},"style":{},"offset":{},"color":{}}}"#,
+        dbg_json_escape(&crate::html::serializer::serialize_length(&s.outline_width)),
         dbg_json_escape(&format!("{:?}", s.outline_style)),
-        s.outline_offset,
+        dbg_json_escape(&crate::html::serializer::serialize_length(&s.outline_offset)),
         dbg_json_escape(&outline_color_hex)
     );
     let _ = write!(
@@ -760,8 +1553,12 @@ pub(super) fn dbg_computed_json(node: &crate::WebCore) -> String {
         r#","flex_grow":{},"flex_shrink":{},"align_items":{},"justify_content":{}"#,
         s.flex_grow,
         s.flex_shrink,
-        dbg_json_escape(&format!("{:?}", s.align_items)),
-        dbg_json_escape(&format!("{:?}", s.justify_content))
+        dbg_json_escape(&format!("{}{:?}",
+            if s.align_safety & crate::css::property_defs::SAFETY_ALIGN_ITEMS != 0 { "safe " } else { "" },
+            s.align_items)),
+        dbg_json_escape(&format!("{}{:?}",
+            if s.align_safety & crate::css::property_defs::SAFETY_JUSTIFY_CONTENT != 0 { "safe " } else { "" },
+            s.justify_content))
     );
     let _ = write!(
         buf,
@@ -820,7 +1617,7 @@ pub(super) fn dbg_computed_json(node: &crate::WebCore) -> String {
 
 pub(super) fn dbg_match_report_json(doc: &Document, node: &crate::WebCore) -> String {
     let hover_chain = crate::css::build_hover_chain(&doc.root, doc.hovered_box);
-    let Some(report) = crate::css::debug_match_report_for_node(
+    let Some(report) = crate::css::debug_match_report_for_node_with_active(
         &doc.root,
         &doc.stylesheet,
         node.node_id,
@@ -831,6 +1628,7 @@ pub(super) fn dbg_match_report_json(doc: &Document, node: &crate::WebCore) -> St
         &hover_chain,
         0,
         &doc.base_url,
+        doc.active_box,
     ) else {
         return format!(
             r#"{{"node_id":{},"ok":false,"error":"node not found"}}"#,
@@ -1063,14 +1861,20 @@ pub(super) fn dbg_element_scroll_offsets(
 impl BrowserApp {
     /// Handle a single remote debug command line against the active tab.
     pub(super) fn handle_debug_command(&mut self, line: &str) -> String {
+        reset_debug_query_memo();
         let line = line.trim();
         if line.is_empty() {
             return String::new();
         }
         let t0 = std::time::Instant::now();
         let cmd = dbg_json_str(line, "cmd").unwrap_or_default();
+        if self.pending_startup.is_some()
+            && !matches!(cmd.as_str(), "profile" | "native-window" | "tabs" | "quit")
+        {
+            return r#"{"ok":false,"error":"browser font setup pending"}"#.into();
+        }
         let result = self.dispatch_debug_cmd(&cmd, line);
-        if debug_cmd_requests_redraw(&cmd) && result.starts_with(r#"{"ok":true"#) {
+        if debug_result_requests_redraw(&cmd, &result) {
             if let Some(w) = &self.window {
                 w.request_redraw();
             }
@@ -1091,24 +1895,65 @@ impl BrowserApp {
             "browser-ui" => {
                 let action = dbg_json_str(line, "action");
                 match dbg_json_str(line, "action").as_deref() {
-                    Some("click") => {
+                    Some("click") | Some("hover") => {
                         let point = if let Some(selector) = dbg_json_str(line, "selector") {
-                            self.chrome_doc.as_ref().and_then(|doc| dom::query_selector(&doc.root, &selector))
+                            self.address_suggestions.as_ref().and_then(|s| s.control_point(&selector))
+                                .or_else(|| self.chrome_menu.as_ref().and_then(|menu| menu.control_point(&selector, self.width, self.chrome_height)))
+                                .or_else(|| self.chrome_doc.as_ref().and_then(|doc| dom::query_selector(&doc.root, &selector))
                                 .map(|node| { let r = node.layout.border_rect; (r.x + r.w / 2.0, r.y + r.h / 2.0) })
+                                )
                         } else { dbg_json_num(line, "x").zip(dbg_json_num(line, "y")) };
                         let Some((x, y)) = point else { return r#"{"ok":false,"error":"missing browser control"}"#.into(); };
-                        let hit = self.chrome_hit(x, y);
-                        self.activate_chrome_hit(hit);
+                        if action.as_deref() == Some("hover") {
+                            self.mouse_pos = (x, y);
+                            if let Some(suggestions) = self.address_suggestions.as_mut().filter(|s| s.contains(x,y)) {
+                                let hit = suggestions.hit(x,y);
+                                suggestions.select(hit);
+                            } else if let Some(menu) = self.chrome_menu.as_mut() {
+                                let hit = menu.hit(x, y, self.width, self.chrome_height);
+                                menu.hover(hit);
+                            } else {
+                                self.chrome_pixmap_dirty |= self.chrome_doc.as_mut()
+                                    .is_some_and(|document| document.process_pointer_motion((x, y)));
+                            }
+                        } else if let Some(index) = self.address_suggestions.as_ref().and_then(|s| s.hit(x,y)) {
+                            let url = self.address_suggestions.as_ref().unwrap().url(index).to_string();
+                            self.address_suggestions = None;
+                            self.navigate(url);
+                        } else if let Some(action) = self.chrome_menu.as_ref().and_then(|menu| menu.hit(x, y, self.width, self.chrome_height)) {
+                            self.activate_menu_action(action);
+                        } else {
+                            let hit = self.chrome_hit(x, y);
+                            if matches!(hit, ChromeHit::UrlBar) {
+                                self.address_pointer_button(true, (x, y));
+                                self.address_pointer_button(false, (x, y));
+                            } else { self.activate_chrome_hit(hit); }
+                        }
+                    }
+                    Some("key") if self.chrome_menu.is_some() => {
+                        match dbg_json_str(line, "key").as_deref() {
+                            Some("ArrowDown") => self.chrome_menu.as_mut().unwrap().move_selection(true),
+                            Some("ArrowUp") => self.chrome_menu.as_mut().unwrap().move_selection(false),
+                            Some("Escape") | Some("Tab") => self.chrome_menu = None,
+                            Some("Enter") | Some(" ") => {
+                                if let Some(action) = self.chrome_menu.as_ref().and_then(chrome::BrowserMenu::selected_action) {
+                                    self.activate_menu_action(action);
+                                }
+                            }
+                            _ => return r#"{"ok":false,"error":"unsupported menu key"}"#.into(),
+                        }
                     }
                     Some("type") if self.url_focused => {
                         for ch in dbg_json_str(line, "text").unwrap_or_default().chars() {
                             self.edit_address(0, Some(ch), false, false, false, false);
                         }
                     }
-                    Some("submit") if self.url_focused => self.navigate(self.url_text.clone()),
+                    Some("submit") if self.url_focused => self.navigate_address(),
                     Some("select-all") if self.url_focused => self.edit_address(65, Some('a'), true, false, false, false),
                     Some("key") if self.url_focused => {
                         let key = dbg_json_str(line, "key").unwrap_or_default();
+                        if key == "Enter" { self.navigate_address(); }
+                        else if !self.address_completion_key(&key) {
                         let ch = key.chars().next().filter(|_| key.chars().count() == 1);
                         let code = match key.as_str() {
                             "Backspace" => 8,
@@ -1124,6 +1969,7 @@ impl BrowserApp {
                             dbg_json_bool(line, "shift").unwrap_or(false),
                             dbg_json_bool(line, "alt").unwrap_or(false),
                             dbg_json_bool(line, "meta").unwrap_or(false));
+                        }
                     }
                     Some(_) => return r#"{"ok":false,"error":"unsupported action or address not focused"}"#.into(),
                     None => {}
@@ -1154,10 +2000,15 @@ impl BrowserApp {
                     .map(|doc| {
                         [
                             "#url-input",
+                            "#address-icon",
                             "#btn-new-tab",
                             "#btn-back",
                             "#btn-fwd",
                             "#btn-reload",
+                            "#ext-btn",
+                            "#window-min",
+                            "#window-max",
+                            "#window-close",
                         ]
                         .iter()
                         .filter_map(|selector| {
@@ -1181,7 +2032,7 @@ impl BrowserApp {
                     .as_ref()
                     .and_then(|doc| doc.query_selector("#url-input").map(|id| doc.value(id)));
                 format!(
-                    r#"{{"ok":true,"active":{},"address":{},"displayed_address":{},"focused":{},"tabs":[{}],"controls":[{}]}}"#,
+                    r#"{{"ok":true,"active":{},"address":{},"displayed_address":{},"focused":{},"tabs":[{}],"controls":[{}],"menu":{},"suggestions":{},"selection":{},"link_destination":{}}}"#,
                     self.active,
                     json_quote(&self.url_text),
                     displayed_address
@@ -1190,7 +2041,14 @@ impl BrowserApp {
                         .unwrap_or_else(|| "null".into()),
                     self.url_focused,
                     tabs,
-                    controls
+                    controls,
+                    self.chrome_menu.as_ref().map(|menu| menu.debug_state(self.width, self.chrome_height))
+                        .unwrap_or(serde_json::Value::Null),
+                    self.address_suggestions.as_ref().map(|s| s.debug_state()).unwrap_or(serde_json::Value::Null),
+                    self.chrome_doc.as_ref().and_then(|doc| { let id=doc.query_selector("#url-input")?;
+                        Some(serde_json::json!({"start":doc.selection_start(id),"end":doc.selection_end(id)}))
+                    }).unwrap_or(serde_json::Value::Null),
+                    self.tabs[self.active].view.hovered_link_url().as_deref().map(json_quote).unwrap_or_else(|| "null".into())
                 )
             }
             "compare-snapshot" => {
@@ -1211,15 +2069,8 @@ impl BrowserApp {
                 let mut id_counts = std::collections::HashMap::new();
                 let mut hidden_nodes = std::collections::HashMap::new();
                 Document::walk_all(&doc.root, &mut |n| {
-                    if n.style.display == Display::None || n.style.opacity == 0.0 {
-                        hidden_nodes.insert(
-                            n.node_id,
-                            if n.style.display == Display::None {
-                                "display:none"
-                            } else {
-                                "opacity:0"
-                            },
-                        );
+                    if let Some(reason) = dbg_compare_hidden_box_reason(n.style.display, n.style.opacity) {
+                        hidden_nodes.insert(n.node_id, reason);
                     }
                     if let Some(id) = n.attributes.get("id").filter(|id| !id.is_empty()) {
                         *id_counts.entry(id.clone()).or_insert(0usize) += 1;
@@ -1280,22 +2131,7 @@ impl BrowserApp {
                     }
                     path.reverse();
                     let s = &node.style;
-                    let text = doc
-                        .arena
-                        .children(NodeId(node.node_id))
-                        .filter_map(|id| {
-                            let n = doc.arena.get(id);
-                            (n.node_type == NodeType::Text).then_some(n.text.as_str())
-                        })
-                        .collect::<Vec<_>>()
-                        .join(" ");
-                    let text = text
-                        .split_whitespace()
-                        .collect::<Vec<_>>()
-                        .join(" ")
-                        .chars()
-                        .take(160)
-                        .collect::<String>();
+                    let text = dbg_compare_direct_text(doc, node.node_id);
                     let attrs = ["href", "src", "alt", "aria-label", "role", "name", "type"]
                         .iter()
                         .filter_map(|key| {
@@ -1305,8 +2141,11 @@ impl BrowserApp {
                         })
                         .collect::<Vec<_>>()
                         .join(",");
-                    elements.push(format!(r#"{{"path":{},"anchor":{},"text":{},"hidden_by":{},"attrs":{{{}}},"computed":{},"colors":{{"color":[{},{},{},{}],"background":[{},{},{},{}]}},"image":{{"src":{},"width":{},"height":{},"decoded":{}}}}}"#,
-                        dbg_json_escape(&path.join(" > ")), dbg_json_escape(&anchor), dbg_json_escape(&text), dbg_json_escape(&hidden_by), attrs, dbg_computed_json(node),
+                    let client_rect = doc
+                        .get_bounding_client_rect(node.node_id)
+                        .map(|rect| [rect.x, rect.y, rect.w, rect.h]);
+                    elements.push(format!(r#"{{"path":{},"anchor":{},"text":{},"hidden_by":{},"attrs":{{{}}},"computed":{},"client_rect":{},"colors":{{"color":[{},{},{},{}],"background":[{},{},{},{}]}},"image":{{"src":{},"width":{},"height":{},"decoded":{}}}}}"#,
+                        dbg_json_escape(&path.join(" > ")), dbg_json_escape(&anchor), dbg_json_escape(&text), dbg_json_escape(&hidden_by), attrs, dbg_computed_json(node), serde_json::to_string(&client_rect).unwrap(),
                         s.color.r,s.color.g,s.color.b,s.color.a,
                         s.background_color.r,s.background_color.g,s.background_color.b,s.background_color.a,
                         dbg_json_escape(&node.resolved_src),node.image_width,node.image_height,
@@ -1353,7 +2192,12 @@ impl BrowserApp {
                 if self.chrome_port == 0 {
                     return r#"{"ok":false,"error":"start GUI with --chrome"}"#.to_string();
                 }
-                for key_up in [false, true] {
+                let events = match dbg_key_events(line) {
+                    Ok(events) => events,
+                    Err(error) => return serde_json::json!({"ok":false,"error":error}).to_string(),
+                };
+                for &event in events {
+                    let key_up = event == crate::dom::HtmlEventType::KeyUp;
                     let params = match chrome_key_params(line, key_up) {
                         Ok(params) => params,
                         Err(error) => {
@@ -1399,19 +2243,15 @@ impl BrowserApp {
                     r#"{"format":"png"}"#,
                 ) {
                     Ok(response) => {
-                        if let Some(data) = dbg_json_str(&response, "data") {
-                            match base64_decode_std(&data).and_then(|bytes| {
-                                std::fs::write(&path, bytes).map_err(|e| e.to_string())
-                            }) {
-                                Ok(()) => {
-                                    format!(r#"{{"ok":true,"path":{}}}"#, dbg_json_escape(&path))
-                                }
-                                Err(error) => {
-                                    format!(r#"{{"ok":false,"error":{}}}"#, dbg_json_escape(&error))
-                                }
+                        match decode_cdp_screenshot(&response).and_then(|bytes| {
+                            std::fs::write(&path, bytes).map_err(|e| e.to_string())
+                        }) {
+                            Ok(()) => {
+                                format!(r#"{{"ok":true,"path":{}}}"#, dbg_json_escape(&path))
                             }
-                        } else {
-                            r#"{"ok":false,"error":"Chrome screenshot missing data"}"#.to_string()
+                            Err(error) => {
+                                format!(r#"{{"ok":false,"error":{}}}"#, dbg_json_escape(&error))
+                            }
                         }
                     }
                     Err(error) => format!(r#"{{"ok":false,"error":{}}}"#, dbg_json_escape(&error)),
@@ -1496,7 +2336,37 @@ impl BrowserApp {
                     r#"{"ok":false,"error":"no forward history"}"#.to_string()
                 }
             }
+            "page_reuse" => {
+                let scale = self.platform.as_ref().map_or(1.0, |platform| platform.scale_factor());
+                let mut report = self.tabs[self.active].view.page_reuse_diagnostic(scale);
+                let destination = self.window.as_ref().map(|window| {
+                    let size = window.inner_size();
+                    let y = ((self.chrome_height * scale) as u32).min(size.height);
+                    let (width, height) = self.tabs[self.active].view.viewport_size();
+                    serde_json::json!({ "dimensions": [size.width, size.height], "origin": [0, y],
+                        "fits": width.is_finite() && height.is_finite() && scale.is_finite()
+                            && width > 0.0 && height > 0.0 && scale > 0.0
+                            && f64::from((width * scale).ceil()) <= f64::from(size.width)
+                            && f64::from(y) + f64::from((height * scale).ceil()) <= f64::from(size.height) })
+                });
+                report["destination"] = serde_json::json!(destination);
+                report.to_string()
+            }
             "profile" => {
+                if let Some(enabled) = dbg_json_bool(line, "group_raster_diagnostics") {
+                    if !crate::profile::set_group_raster_diagnostics(enabled) {
+                        return r#"{"ok":false,"error":"group raster diagnostics require --profile"}"#.into();
+                    }
+                }
+                if let Some(enabled) = dbg_json_bool(line, "group_raster_cache") {
+                    if !crate::profile::is_enabled() {
+                        return r#"{"ok":false,"error":"group raster comparison requires --profile"}"#.into();
+                    }
+                    crate::profile::set_group_raster_cache_enabled(enabled);
+                }
+                if let Some(enabled) = dbg_json_bool(line, "input_timeline") {
+                    crate::profile::set_input_timeline_enabled(enabled);
+                }
                 if dbg_json_bool(line, "reset").unwrap_or(false) {
                     crate::profile::reset();
                 }
@@ -1509,12 +2379,16 @@ impl BrowserApp {
                     .iter()
                     .enumerate()
                     .map(|(i, t)| {
+                        let icon = t.icon(self.tab_icon.as_ref()).map(|icon|
+                            format!(r#"{{"width":{},"height":{}}}"#, icon.width(), icon.height()))
+                            .unwrap_or_else(|| "null".into());
                         format!(
-                            r#"{{"index":{},"active":{},"url":{},"title":{}}}"#,
+                            r#"{{"index":{},"active":{},"url":{},"title":{},"icon":{}}}"#,
                             i,
                             i == self.active,
                             dbg_json_escape(&t.url),
-                            dbg_json_escape(&t.title)
+                            dbg_json_escape(&t.title),
+                            icon
                         )
                     })
                     .collect();
@@ -1532,19 +2406,76 @@ impl BrowserApp {
                     r#"{"ok":false,"error":"switch-tab needs index"}"#.to_string()
                 }
             }
+            "native-window" => {
+                let Some(window) = self.window.as_ref() else {
+                    return r#"{"ok":false,"error":"no native window"}"#.into();
+                };
+                let monitors: Vec<_> = window.available_monitors().collect();
+                if let Some(index) = dbg_json_num(line, "monitor") {
+                    let Some(monitor) = monitors.get(index as usize) else {
+                        return r#"{"ok":false,"error":"invalid monitor"}"#.into();
+                    };
+                    window.set_outer_position(monitor.position());
+                    if dbg_json_bool(line, "fullscreen") == Some(true) {
+                        window.set_fullscreen(Some(winit::window::Fullscreen::Borderless(Some(
+                            monitor.clone(),
+                        ))));
+                    }
+                }
+                if dbg_json_bool(line, "fullscreen") == Some(false) {
+                    window.set_fullscreen(None);
+                }
+                if let (Some(width), Some(height)) =
+                    (dbg_json_num(line, "width"), dbg_json_num(line, "height"))
+                {
+                    if width.is_finite() && height.is_finite() && width > 0.0 && height > 0.0 {
+                        let _ =
+                            window.request_inner_size(winit::dpi::LogicalSize::new(width, height));
+                    }
+                }
+                let size = window.inner_size();
+                serde_json::json!({
+                    "ok": true,
+                    "physical_size": [size.width, size.height],
+                    "scale": window.scale_factor(),
+                    "monitors": monitors.iter().enumerate().map(|(index, monitor)| {
+                        let size = monitor.size();
+                        let position = monitor.position();
+                        serde_json::json!({"index": index, "name": monitor.name(),
+                            "physical_size": [size.width, size.height],
+                            "position": [position.x, position.y], "scale": monitor.scale_factor()})
+                    }).collect::<Vec<_>>()
+                })
+                .to_string()
+            }
             // ── Resize ───────────────────────────────────────────────────────
             "resize" => {
-                if let Some(w) = dbg_json_num(line, "width") {
-                    self.width = w;
-                    self.relayout_active();
+                let Some(size) = debug_window_resize_request(line, self.width, self.height) else {
+                    return r#"{"ok":false,"error":"resize needs positive finite dimensions"}"#.into();
+                };
+                if let Some(window) = &self.window {
+                    // The native resize event commits platform, page and chrome dimensions together.
+                    let _ = window.request_inner_size(size);
+                } else {
+                    self.width = size.width;
+                    self.height = size.height;
+                    self.pending_window_resize = true;
+                    self.commit_window_resize();
                 }
-                format!(
-                    r#"{{"ok":true,"width":{:.0},"height":{:.0}}}"#,
-                    self.width,
-                    self.content_h()
-                )
+                serde_json::json!({"ok":true,"requested_width":size.width,
+                    "requested_height":size.height,"width":self.width,"height":self.content_h()}).to_string()
             }
             // ── Scroll ───────────────────────────────────────────────────────
+            "scroll-request" | "scroll-metrics" | "wheel" | "pointer" => {
+                let (width, height) = (self.page_width(), self.content_h());
+                dispatch_view_input_command(
+                    &mut self.tabs[self.active].view,
+                    cmd,
+                    line,
+                    width,
+                    height,
+                )
+            }
             "scroll" => {
                 if self.tabs[self.active].view.document().is_none() {
                     r#"{"ok":false,"error":"no document"}"#.to_string()
@@ -1659,7 +2590,17 @@ impl BrowserApp {
                     Ok(c) => c,
                     Err(e) => return e,
                 };
+                self.mouse_pos = (x, y + self.chrome_height);
+                let scale = self.platform.as_ref().map_or(1.0, |platform| platform.scale_factor());
+                self.mouse_physical = (self.mouse_pos.0 * scale, self.mouse_pos.1 * scale);
                 let changed = self.tabs[self.active].view.handle_mouse_move(x, y);
+                self.trace_input_timeline(
+                    "synthetic_pointer",
+                    "synthetic_hover",
+                    Some((x, y)),
+                    Some(changed),
+                    None,
+                );
                 format!(r#"{{"ok":true,"changed":{}}}"#, changed)
             }
             // ── Type / Key ───────────────────────────────────────────────────
@@ -1685,6 +2626,11 @@ impl BrowserApp {
                 None => r#"{"ok":false,"error":"type needs text"}"#.to_string(),
             },
             "key" => dbg_send_key(&mut self.tabs[self.active].view, line),
+            "cancel-input" => serde_json::json!({
+                "ok":true,
+                "changed":self.tabs[self.active].view.cancel_input(),
+            })
+            .to_string(),
             // ── Find / Text / Attr / HTML ────────────────────────────────────
             "control-state" => {
                 let selector = dbg_json_str(line, "selector").unwrap_or_default();
@@ -1813,6 +2759,12 @@ impl BrowserApp {
                     r#"{"ok":false,"error":"no document"}"#.to_string()
                 }
             }
+            "client-rects" => match dbg_json_str(line, "selector") {
+                Some(selector) => self.tabs[self.active].view.document().as_deref()
+                    .map(|doc| dbg_client_rects_json(doc, &selector))
+                    .unwrap_or_else(|| r#"{"ok":false,"error":"no document"}"#.into()),
+                None => r#"{"ok":false,"error":"client-rects needs selector"}"#.into(),
+            },
             "computed" => match dbg_json_str(line, "selector") {
                 Some(sel) => {
                     let mut parts = Vec::new();
@@ -1839,9 +2791,13 @@ impl BrowserApp {
                             if dbg_matches_query(doc, node, &sel) {
                                 let lines: Vec<String> = node.layout.line_cache.iter().map(|line| {
                                     format!(
-                                        r#"{{"x":{},"y":{},"w":{},"h":{},"text_start":{},"text_length":{},"text_x_offset":{}}}"#,
+                                        r#"{{"x":{},"y":{},"w":{},"h":{},"text_start":{},"text_length":{},"text_x_offset":{},"char_x":{},"visual":{}}}"#,
                                         line.x, line.y, line.width, line.height,
-                                        line.text_start, line.text_length, line.text_x_offset
+                                        line.text_start, line.text_length, line.text_x_offset,
+                                        serde_json::to_string(&line.char_x).unwrap(),
+                                        serde_json::Value::Array(line.visual_segments.iter().map(|seg| serde_json::json!({
+                                            "s":seg.logical_start,"len":seg.length,"level":seg.level,"x":seg.x,"w":seg.width
+                                        })).collect())
                                     )
                                 }).collect();
                                 parts.push(format!(
@@ -1929,6 +2885,7 @@ impl BrowserApp {
                 }
             }
             "paint-dump" => {
+                let retained = dbg_json_bool(line, "retained").unwrap_or(false);
                 let x = dbg_json_num(line, "x").unwrap_or(0.0);
                 let y = dbg_json_num(line, "y").unwrap_or(0.0);
                 let w = dbg_json_num(line, "w").unwrap_or(self.width);
@@ -1942,19 +2899,9 @@ impl BrowserApp {
                 if let Some((doc, renderer)) =
                     self.tabs[self.active].view.document_and_renderer_mut()
                 {
-                    let font_system = Some(&mut renderer.font_system as *mut _);
-                    let list = build_display_list_full_with_font_system(
-                        &doc.root,
-                        view_w,
-                        view_h,
-                        doc.scroll_x,
-                        doc.scroll_y,
-                        0,
-                        0,
-                        &std::collections::HashSet::new(),
-                        &doc.base_url,
-                        font_system,
-                    );
+                    let Some(list) = paint_dump_list(&doc, renderer, view_w, view_h, retained) else {
+                        return r#"{"ok":false,"error":"no retained display list"}"#.into();
+                    };
                     for cmd in &list.commands {
                         if out.len() >= limit {
                             break;
@@ -2041,6 +2988,7 @@ impl BrowserApp {
                                 decoration,
                                 letter_spacing,
                                 word_spacing,
+                                color,
                                 ..
                             } => {
                                 if *tx <= qx2
@@ -2049,7 +2997,7 @@ impl BrowserApp {
                                     && *ty + *font_size >= y
                                 {
                                     out.push(format!(
-                                        r#"{{"kind":"text","x":{:.1},"y":{:.1},"font":{},"size":{:.1},"weight":{},"letter_spacing":{:.3},"word_spacing":{:.3},"underline":{},"overline":{},"strikethrough":{},"text":{}}}"#,
+                                        r#"{{"kind":"text","x":{:.1},"y":{:.1},"font":{},"size":{:.1},"weight":{},"letter_spacing":{:.3},"word_spacing":{:.3},"underline":{},"overline":{},"strikethrough":{},"color":[{},{},{},{}],"text":{}}}"#,
                                         tx,
                                         ty,
                                         dbg_json_escape(font_family),
@@ -2060,6 +3008,7 @@ impl BrowserApp {
                                         decoration.underline,
                                         decoration.overline,
                                         decoration.strikethrough,
+                                        color.r, color.g, color.b, color.a,
                                         dbg_json_escape(&text.chars().take(120).collect::<String>())
                                     ));
                                 }
@@ -2085,6 +3034,12 @@ impl BrowserApp {
                                         font_size,
                                         dbg_json_escape(&text.chars().take(120).collect::<String>())
                                     ));
+                                }
+                            }
+                            PaintCmd::BorderImage { rect, .. } => {
+                                if rect.x <= qx2 && rect.right() >= x && rect.y <= qy2 && rect.bottom() >= y
+                                    && let Some(json) = paint_dump_border_image_json(cmd) {
+                                    out.push(json);
                                 }
                             }
                             PaintCmd::Image { rect, data } => {
@@ -2230,6 +3185,22 @@ impl BrowserApp {
                                     alpha
                                 ));
                             }
+                            PaintCmd::PushTextStroke { width, color, stroke_first } => {
+                                out.push(format!(r#"{{"kind":"push-text-stroke","width":{},"color":[{},{},{},{}],"stroke_first":{}}}"#,
+                                    width, color.r, color.g, color.b, color.a, stroke_first));
+                            }
+                            PaintCmd::PopTextStroke => {
+                                out.push(r#"{"kind":"pop-text-stroke"}"#.to_string());
+                            }
+                            PaintCmd::PushGlyphPaint { paint } => {
+                                out.push(serde_json::json!({"kind":"push-glyph-paint",
+                                    "fill":paint.fill.map(|c|[c.r,c.g,c.b,c.a]),
+                                    "fill_opacity":paint.fill_opacity,
+                                    "stroke_layers":paint.strokes.as_ref().map(|s|s.len()),
+                                    "stroke_opacity":paint.stroke_opacity,"paint_order":paint.order.to_css(),
+                                    "pending_fill":paint.pending_fill,"pending_stroke":paint.pending_stroke}).to_string());
+                            }
+                            PaintCmd::PopGlyphPaint => { out.push(r#"{"kind":"pop-glyph-paint"}"#.to_string()); }
                             PaintCmd::PopOpacity => {
                                 out.push(r#"{"kind":"pop-opacity"}"#.to_string());
                             }
@@ -2260,11 +3231,7 @@ impl BrowserApp {
                                     && rect.y <= qy2
                                     && rect.bottom() >= y
                                 {
-                                    let (mw, mh) = match data {
-                                        ImageRef::Owned(_, w, h) | ImageRef::Shared(_, w, h) => {
-                                            (*w, *h)
-                                        }
-                                    };
+                                    let (mw, mh) = data.dimensions();
                                     out.push(format!(
                                         r#"{{"kind":"push-mask","x":{:.1},"y":{:.1},"w":{:.1},"h":{:.1},"mask_w":{},"mask_h":{}}}"#,
                                         rect.x, rect.y, rect.w, rect.h, mw, mh
@@ -2293,7 +3260,8 @@ impl BrowserApp {
                     }
                 }
                 format!(
-                    r#"{{"ok":true,"count":{},"commands":[{}]}}"#,
+                    r#"{{"ok":true,"retained":{},"count":{},"commands":[{}]}}"#,
+                    retained,
                     out.len(),
                     out.join(",")
                 )
@@ -2363,12 +3331,11 @@ impl BrowserApp {
                                     .get("class")
                                     .map(|s| s.as_str())
                                     .unwrap_or("");
-                                let classes: Vec<&str> = class_attr.split_whitespace().collect();
                                 let mut candidates = Vec::new();
                                 doc.stylesheet.candidate_rules(
                                     &node.tag,
                                     id,
-                                    &classes,
+                                    class_attr.split_ascii_whitespace(),
                                     &mut candidates,
                                 );
                                 let candidate_selectors = candidates
@@ -2684,13 +3651,15 @@ impl BrowserApp {
                 )
             }
             "resource-states" => {
+                let progress = self.tabs[self.active].view.native_progress_debug_snapshot();
                 let document = self.tabs[self.active].view.document();
                 let Some(doc) = document.as_deref() else {
                     return r#"{"ok":false,"error":"no document"}"#.to_string();
                 };
                 format!(
-                    r#"{{"ok":true,"loading":{},"pending_css":{},"pending_images":{},"images_in_flight":{},"css_rules":{},"linked_stylesheets":{},"loaded_stylesheet_slots":{},"doc_height":{:.0}}}"#,
+                    r#"{{"ok":true,"loading":{},"layout_preparing":{},"pending_css":{},"pending_images":{},"images_in_flight":{},"css_rules":{},"linked_stylesheets":{},"loaded_stylesheet_slots":{},"doc_height":{:.0},"native_progress":{{"candidates":{},"scheduled":{},"samples":{}}}}}"#,
                     self.tabs[self.active].loading,
+                    self.tabs[self.active].view.geometry_preparation_pending(),
                     doc.pending_stylesheets.is_some(),
                     doc.pending_images.is_some(),
                     doc.images_in_flight
@@ -2699,7 +3668,17 @@ impl BrowserApp {
                     doc.linked_stylesheets.len(),
                     doc.loaded_stylesheet_slots.len(),
                     crate::Document::scroll_height(&doc.root),
+                    progress.candidates,
+                    progress.scheduled,
+                    serde_json::json!(progress.samples),
                 )
+            }
+            "font-info" => {
+                let Some((document, renderer)) = self.tabs[self.active].view.document_and_renderer_mut() else {
+                    return r#"{"ok":false,"error":"no document"}"#.into();
+                };
+                dbg_font_info(&document, &mut renderer.font_system,
+                    &dbg_json_str(line, "selector").unwrap_or_default())
             }
             "font-faces" => {
                 let Some((mut document, renderer)) =
@@ -3027,38 +4006,35 @@ impl BrowserApp {
                 )
             }
             "css" => {
-                let document = self.tabs[self.active].view.document();
-                let Some(doc) = document.as_deref() else {
+                let Some((mut doc, renderer)) =
+                    self.tabs[self.active].view.document_and_renderer_mut()
+                else {
                     return r#"{"ok":false,"error":"no document"}"#.to_string();
                 };
+                doc.update_computed_style(renderer.layout_engine());
                 let selector = dbg_json_str(line, "selector").unwrap_or_default();
                 let props_str = dbg_json_str(line, "props").unwrap_or_default();
-                // Ids as well as nodes: the fallback resolver needs `&mut doc`,
-                // so a node borrow cannot be held across it.
-                let nodes = dbg_select_composed_with_pseudo(&doc.root, doc, &selector);
+                let props: Vec<_> = props_str
+                    .split(',')
+                    .map(str::trim)
+                    .filter(|prop| !prop.is_empty())
+                    .collect();
+                let nodes = dbg_select_composed_with_pseudo(&doc.root, &doc, &selector);
                 let mut items: Vec<String> = Vec::new();
-                let mut fallbacks: Vec<(usize, String)> = Vec::new();
-                for (ni, node) in nodes.into_iter().enumerate() {
+                for node in nodes {
+                    let values = doc.computed_style_properties_current(node.node_id, &props);
                     let mut kv: Vec<String> = Vec::new();
-                    kv.push(format!(r#""tag":"{}""#, node.tag));
+                    kv.push(format!(r#""tag":{}"#, dbg_json_escape(&node.tag)));
                     kv.push(format!(
-                        r#""id":"{}""#,
-                        node.attributes.get("id").unwrap_or(&String::new())
+                        r#""id":{}"#,
+                        dbg_json_escape(node.attributes.get("id").map_or("", String::as_str))
                     ));
                     kv.push(format!(
-                        r#""class":"{}""#,
-                        node.attributes.get("class").unwrap_or(&String::new())
+                        r#""class":{}"#,
+                        dbg_json_escape(node.attributes.get("class").map_or("", String::as_str))
                     ));
-                    for prop in props_str.split(',') {
-                        let prop = prop.trim();
-                        if prop.is_empty() {
-                            continue;
-                        }
+                    for (&prop, resolved) in props.iter().zip(values) {
                         let val = match prop {
-                            "display" => format!("{:?}", node.style.display),
-                            "position" => format!("{:?}", node.style.position),
-                            "width" => format!("{:?}", node.style.width),
-                            "height" => format!("{:?}", node.style.height),
                             "content-rect" => {
                                 let r = node.layout.content_rect;
                                 format!("{:.1},{:.1} {:.1}x{:.1}", r.x, r.y, r.w, r.h)
@@ -3080,7 +4056,7 @@ impl BrowserApp {
                             // bytes for it ever arrived — the two halves of a
                             // background image, separately observable.
                             "background-image-url" => node.style.background_image_url.clone(),
-                            "background-loaded" => format!("{}", node.bg_image_data.is_some()),
+                            "background-loaded" => format!("{}", node.has_background_image(None)),
                             "background-px" => {
                                 format!("{}x{}", node.bg_image_width, node.bg_image_height)
                             }
@@ -3108,11 +4084,8 @@ impl BrowserApp {
                                 format!("{}", node.style.rare().specified_svg_paint_props)
                             }
                             "matched-rule-count" => format!("{}", node.matched_rules.len()),
-                            _ => String::new(),
+                            _ => resolved,
                         };
-                        if val.is_empty() {
-                            fallbacks.push((ni, prop.to_string()));
-                        }
                         kv.push(format!(
                             "{}:{}",
                             dbg_json_escape(prop),
@@ -3120,30 +4093,6 @@ impl BrowserApp {
                         ));
                     }
                     items.push(format!("{{{}}}", kv.join(",")));
-                }
-                // Second pass for the properties the fast match did not know.
-                drop(document);
-                if !fallbacks.is_empty() {
-                    if let Some((mut doc, renderer)) =
-                        self.tabs[self.active].view.document_and_renderer_mut()
-                    {
-                        doc.update_computed_style(renderer.layout_engine());
-                        for (ni, prop) in fallbacks {
-                            let Some(nid) = items.get(ni).and_then(|_| {
-                                dbg_select_composed_with_pseudo(&doc.root, &doc, &selector)
-                                    .get(ni)
-                                    .map(|n| n.node_id)
-                            }) else {
-                                continue;
-                            };
-                            let val = doc.computed_style_property_current(nid, &prop);
-                            let empty =
-                                format!("{}:{}", dbg_json_escape(&prop), dbg_json_escape(""));
-                            let filled =
-                                format!("{}:{}", dbg_json_escape(&prop), dbg_json_escape(&val));
-                            items[ni] = items[ni].replace(&empty, &filled);
-                        }
-                    }
                 }
                 format!(
                     r#"{{"ok":true,"count":{},"elements":[{}]}}"#,
@@ -3417,6 +4366,25 @@ impl BrowserApp {
                 let volume = doc.media_volume(id).unwrap_or(1.0);
                 let muted = doc.media_muted(id).unwrap_or(false);
                 let tracks = doc.media_text_tracks(id).unwrap_or_default();
+                let paint_frame = doc.find_webcore(id).map(|node| serde_json::json!({
+                    "hasPixels": node.image_data.is_some(),
+                    "pixelWidth": node.image_data_width,
+                    "pixelHeight": node.image_data_height,
+                    "presentationWidth": node.image_width,
+                    "presentationHeight": node.image_height,
+                    "externalOverlay": node.external_video_overlay,
+                })).unwrap_or(serde_json::Value::Null);
+                let pending_video_frames = doc.media_states.get(&id)
+                    .map_or(0, |state| state.pending_video_frames.len());
+                let startup = doc.media_states.get(&id)
+                    .and_then(|state| state.startup_presentation.as_ref())
+                    .map(|startup| serde_json::json!({
+                        "pending": startup.pending,
+                        "hasPreview": startup.preview.is_some(),
+                        "previewMatchesSelected": startup.preview.as_ref().is_some_and(|(_, preview)|
+                            doc.find_webcore(id).and_then(|node| node.image_data.as_ref())
+                                .is_some_and(|selected| std::sync::Arc::ptr_eq(preview, selected))),
+                    })).unwrap_or(serde_json::Value::Null);
                 let tracks_json = tracks
                     .iter()
                     .map(|track| {
@@ -3436,7 +4404,7 @@ impl BrowserApp {
                     self.tabs[self.active].view.relayout();
                 }
                 format!(
-                    r#"{{"ok":true,"changed":{},"node_id":{},"src":{},"currentTime":{:.3},"duration":{},"readyState":{},"networkState":{},"paused":{},"ended":{},"volume":{:.3},"muted":{},"textTracks":[{}]}}"#,
+                    r#"{{"ok":true,"changed":{},"node_id":{},"src":{},"currentTime":{:.3},"duration":{},"readyState":{},"networkState":{},"paused":{},"ended":{},"volume":{:.3},"muted":{},"textTracks":[{}],"paintFrame":{},"pendingVideoFrames":{},"startupPresentation":{}}}"#,
                     changed,
                     id,
                     dbg_json_escape(&src),
@@ -3448,7 +4416,10 @@ impl BrowserApp {
                     ended,
                     volume,
                     muted,
-                    tracks_json
+                    tracks_json,
+                    paint_frame,
+                    pending_video_frames,
+                    startup
                 )
             }
             // ── HTML output ────────────────────────────────────────────────
@@ -3610,7 +4581,11 @@ impl BrowserApp {
                 let Some(doc) = document.as_deref() else {
                     return r#"{"ok":false,"error":"no document"}"#.to_string();
                 };
-                let nid = dbg_json_num(line, "nid").unwrap_or(0.0) as u32;
+                let nid = match dbg_json_nid(line) {
+                    Ok(Some(nid)) => nid,
+                    Ok(None) => return serde_json::json!({"ok":false,"error":"nid is required"}).to_string(),
+                    Err(error) => return serde_json::json!({"ok":false,"error":error}).to_string(),
+                };
                 if let Some(node) =
                     dbg_get_composed_by_id(&doc.root, nid).or_else(|| doc.get_box_by_id(nid))
                 {
@@ -3681,13 +4656,18 @@ impl BrowserApp {
                     return r#"{"ok":false,"error":"no document"}"#.to_string();
                 };
                 let max_depth = dbg_json_num(line, "depth").unwrap_or(3.0) as usize;
-                let nid = dbg_json_num(line, "nid").map(|n| n as u32);
+                let nid = match dbg_json_nid(line) {
+                    Ok(nid) => nid,
+                    Err(error) => return serde_json::json!({"ok":false,"error":error}).to_string(),
+                };
                 let root_sel = dbg_json_str(line, "selector");
                 // Find root node: by nid, by selector, or document root
                 let root_node = if let Some(id) = nid {
-                    dbg_get_composed_by_id(&doc.root, id)
-                        .or_else(|| doc.get_box_by_id(id))
-                        .unwrap_or(&doc.root)
+                    let Some(node) = dbg_get_composed_by_id(&doc.root, id)
+                        .or_else(|| doc.get_box_by_id(id)) else {
+                        return serde_json::json!({"ok":false,"error":"node not found"}).to_string();
+                    };
+                    node
                 } else if let Some(sel) = root_sel {
                     dbg_select_composed_with_pseudo(&doc.root, &doc, &sel)
                         .into_iter()
@@ -3852,21 +4832,16 @@ impl BrowserApp {
                 };
                 let x = dbg_json_num(line, "x").unwrap_or(0.0) as f32;
                 let y = dbg_json_num(line, "y").unwrap_or(0.0) as f32;
-                if let Some(hit) = crate::layout::hit_test::point_to_hit_scrolled(
-                    &doc.root,
-                    (x + doc.scroll_x, y + doc.scroll_y),
-                    (doc.scroll_x, doc.scroll_y),
-                    0,
-                ) {
-                    if let Some(node) = doc.get_box_by_id(hit.node_id) {
+                if let Some(hit) = doc.pointer_hit((x + doc.scroll_x, y + doc.scroll_y), 0) {
+                    if let Some(node) = doc.get_box_by_id(hit) {
                         let id = node.attributes.get("id").cloned().unwrap_or_default();
                         let cls = node.attributes.get("class").cloned().unwrap_or_default();
                         format!(
                             r#"{{"ok":true,"nid":{},"tag":"{}","id":"{}","class":"{}"}}"#,
-                            hit.node_id, node.tag, id, cls
+                            hit, node.tag, id, cls
                         )
                     } else {
-                        format!(r#"{{"ok":true,"nid":{},"tag":"?"}}"#, hit.node_id)
+                        format!(r#"{{"ok":true,"nid":{},"tag":"?"}}"#, hit)
                     }
                 } else {
                     r#"{"ok":false,"error":"no hit"}"#.to_string()
@@ -3920,10 +4895,7 @@ impl BrowserApp {
                 self.close_requested = true;
                 r#"{"ok":true}"#.into()
             }
-            _ => format!(
-                r#"{{"ok":false,"error":"unknown command: {}"}}"#,
-                dbg_json_escape(cmd)
-            ),
+            _ => dbg_unknown_command_response(cmd),
         }
     }
 }
@@ -3935,7 +4907,10 @@ pub(super) fn debug_cmd_requests_redraw(cmd: &str) -> bool {
             | "switch-tab"
             | "resize"
             | "scroll"
+            | "scroll-request"
+            | "wheel"
             | "click"
+            | "pointer"
             | "hover"
             | "type"
             | "key"
@@ -3947,6 +4922,44 @@ pub(super) fn debug_cmd_requests_redraw(cmd: &str) -> bool {
             | "bench"
             | "bench-progressive"
     )
+}
+
+pub(super) fn debug_result_requests_redraw(cmd: &str, result: &str) -> bool {
+    if !debug_cmd_requests_redraw(cmd) || dbg_json_bool(result, "ok") != Some(true) {
+        return false;
+    }
+    !matches!(cmd, "hover" | "pointer" | "scroll" | "scroll-request")
+        || dbg_json_bool(result, "changed") != Some(false)
+}
+
+#[test]
+fn page_reuse_diagnostic_command_does_not_request_redraw() {
+    assert!(!debug_cmd_requests_redraw("page_reuse"));
+    assert!(!debug_result_requests_redraw("page_reuse", r#"{"ok":true}"#));
+}
+
+#[test]
+fn unchanged_pointer_and_scroll_commands_do_not_force_native_redraw() {
+    for cmd in ["hover", "pointer", "scroll", "scroll-request"] {
+        assert!(!debug_result_requests_redraw(
+            cmd,
+            r#"{"ok":true,"changed":false}"#
+        ));
+        assert!(debug_result_requests_redraw(
+            cmd,
+            r#"{"ok":true,"changed":true}"#
+        ));
+        assert!(!debug_result_requests_redraw(cmd, r#"{"ok":false}"#));
+    }
+    assert!(debug_result_requests_redraw("navigate", r#"{"ok":true}"#));
+    assert!(!debug_result_requests_redraw("profile", r#"{"ok":true}"#));
+}
+
+#[test]
+fn element_scroll_inspection_requests_native_redraw() {
+    assert!(debug_cmd_requests_redraw("scroll-request"));
+    assert!(debug_cmd_requests_redraw("scroll"));
+    assert!(!debug_cmd_requests_redraw("profile"));
 }
 
 /// Owns the listener and its active clients for one browser context.
@@ -4000,7 +5013,7 @@ fn wait_debug_reply(
 
 pub(super) fn browser_debug_spawn_tcp(
     port: u16,
-    cmd_tx: mpsc::Sender<(String, mpsc::Sender<String>)>,
+    cmd_tx: mpsc::Sender<QueuedDebugCommand>,
     proxy: EventLoopProxy<()>,
 ) -> std::io::Result<DebugServer> {
     let listener = TcpListener::bind(("127.0.0.1", port))?;
@@ -4067,7 +5080,7 @@ pub(super) fn browser_debug_spawn_tcp(
                                 let cmd_json =
                                     urldecode(query.strip_prefix("cmd=").unwrap_or("{}"));
                                 let (reply_tx, reply_rx) = mpsc::channel();
-                                let _ = cmd_tx.send((cmd_json, reply_tx));
+                                let _ = cmd_tx.send(queued_debug_command(cmd_json, reply_tx));
                                 let _ = proxy.send_event(());
                                 let resp = wait_debug_reply(
                                     &reply_rx,
@@ -4092,7 +5105,8 @@ pub(super) fn browser_debug_spawn_tcp(
                             let line = first_line;
                             if !line.trim().is_empty() {
                                 let (reply_tx, reply_rx) = mpsc::channel();
-                                let _ = cmd_tx.send((line.trim().to_string(), reply_tx));
+                                let _ = cmd_tx
+                                    .send(queued_debug_command(line.trim().to_string(), reply_tx));
                                 let _ = proxy.send_event(());
                                 if let Some(resp) = wait_debug_reply(
                                     &reply_rx,
@@ -4115,7 +5129,7 @@ pub(super) fn browser_debug_spawn_tcp(
                                     continue;
                                 }
                                 let (reply_tx, reply_rx) = mpsc::channel();
-                                let _ = cmd_tx.send((line, reply_tx));
+                                let _ = cmd_tx.send(queued_debug_command(line, reply_tx));
                                 let _ = proxy.send_event(());
                                 if let Some(resp) = wait_debug_reply(
                                     &reply_rx,
@@ -4235,6 +5249,7 @@ msg=json.dumps({{"id":1,"method":"{method}","params":json.loads(PARAMS)}}).encod
 f=bytearray([0x81]);mk=random.randbytes(4);l=len(msg)
 if l<126: f.append(0x80|l)
 elif l<65536: f.append(0x80|126);f.extend(struct.pack(">H",l))
+else: f.append(0x80|127);f.extend(struct.pack(">Q",l))
 f.extend(mk);f.extend(bytearray(b^mk[i%4] for i,b in enumerate(msg)));s.sendall(bytes(f))
 d=b""
 while len(d)<2: d+=s.recv(4096)
@@ -4257,28 +5272,54 @@ print(d[o:o+pl].decode());s.close()
     }
 }
 
-pub(super) fn base64_decode_std(s: &str) -> Result<Vec<u8>, String> {
-    const T: &[u8; 128] = b"\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\x3e\xff\xff\xff\x3f\x34\x35\x36\x37\x38\x39\x3a\x3b\x3c\x3d\xff\xff\xff\xff\xff\xff\xff\x00\x01\x02\x03\x04\x05\x06\x07\x08\x09\x0a\x0b\x0c\x0d\x0e\x0f\x10\x11\x12\x13\x14\x15\x16\x17\x18\x19\xff\xff\xff\xff\xff\xff\x1a\x1b\x1c\x1d\x1e\x1f\x20\x21\x22\x23\x24\x25\x26\x27\x28\x29\x2a\x2b\x2c\x2d\x2e\x2f\x30\x31\x32\x33\xff\xff\xff\xff\xff";
-    let mut out = Vec::with_capacity(s.len() * 3 / 4);
-    let mut buf = 0u32;
-    let mut bits = 0;
-    for &b in s.as_bytes() {
-        if b == b'=' || b == b'\n' || b == b'\r' || b >= 128 {
-            continue;
-        }
-        let v = T[b as usize];
-        if v == 0xff {
-            continue;
-        }
-        buf = (buf << 6) | v as u32;
-        bits += 6;
-        if bits >= 8 {
-            bits -= 8;
-            out.push((buf >> bits) as u8);
-            buf &= (1 << bits) - 1;
-        }
+fn decode_cdp_screenshot(response: &str) -> Result<Vec<u8>, String> {
+    use base64::Engine as _;
+    let value: serde_json::Value = serde_json::from_str(response).map_err(|e| e.to_string())?;
+    if let Some(error) = value.get("error") {
+        return Err(error
+            .get("message")
+            .and_then(|message| message.as_str())
+            .unwrap_or("Chrome screenshot request failed")
+            .to_owned());
     }
-    Ok(out)
+    let data = value
+        .get("result")
+        .and_then(|result| result.get("data"))
+        .and_then(|data| data.as_str())
+        .ok_or("Chrome screenshot missing data")?;
+    base64::engine::general_purpose::STANDARD
+        .decode(data)
+        .map_err(|e| e.to_string())
+}
+
+#[cfg(test)]
+mod screenshot_response_tests {
+    use super::decode_cdp_screenshot;
+
+    #[test]
+    fn cdp_screenshot_reads_nested_result_and_json_escapes() {
+        assert_eq!(
+            decode_cdp_screenshot(r#"{"id":1,"result":{"data":"YWI\u003d"}}"#).unwrap(),
+            b"ab"
+        );
+    }
+
+    #[test]
+    fn cdp_screenshot_rejects_invalid_data_and_reports_protocol_errors() {
+        for response in [
+            r#"{"id":1,"data":"YWJj"}"#,
+            r#"{"id":1,"result":{"data":"!"}}"#,
+            r#"{"id":1,"result":{}}"#,
+            "not json",
+        ] {
+            assert!(decode_cdp_screenshot(response).is_err());
+        }
+        assert_eq!(
+            decode_cdp_screenshot(r#"{"id":1,"error":{"message":"No screenshot target"}}"#)
+                .unwrap_err(),
+            "No screenshot target"
+        );
+    }
 }
 
 pub(super) fn urldecode(s: &str) -> String {
@@ -4627,7 +5668,7 @@ pub(super) fn run_headless(
     );
     eprintln!("[headless] Debug server on http://127.0.0.1:{}", port);
 
-    // TCP listener — blocks main thread
+    // Socket reads may block; the owning thread must keep progressing resources.
     let listener = match std::net::TcpListener::bind(format!("127.0.0.1:{}", port)) {
         Ok(listener) => listener,
         Err(err) => {
@@ -4635,63 +5676,82 @@ pub(super) fn run_headless(
             return;
         }
     };
-    for stream in listener.incoming() {
-        let Ok(stream) = stream else { continue };
-        let mut reader = std::io::BufReader::new(stream.try_clone().unwrap());
-        let mut writer = stream;
-        let mut first_line = String::new();
-        if reader.read_line(&mut first_line).is_err() {
-            continue;
-        }
+    let (requests, commands) = std::sync::mpsc::sync_channel::<(
+        String,
+        std::sync::mpsc::SyncSender<String>,
+    )>(1);
+    std::thread::spawn(move || {
+        let dispatch = |line: &str| -> String {
+            let (reply, response) = std::sync::mpsc::sync_channel(1);
+            if requests.send((line.to_string(), reply)).is_err() {
+                return r#"{"ok":false,"error":"headless browser closed"}"#.into();
+            }
+            response.recv().unwrap_or_else(|_| {
+                r#"{"ok":false,"error":"headless browser closed"}"#.into()
+            })
+        };
+        for stream in listener.incoming() {
+            let Ok(stream) = stream else { continue };
+            let mut reader = std::io::BufReader::new(stream.try_clone().unwrap());
+            let mut writer = stream;
+            let mut first_line = String::new();
+            if reader.read_line(&mut first_line).is_err() {
+                continue;
+            }
 
-        if first_line.starts_with("GET ") {
-            // HTTP — serve inspector or API
-            loop {
-                let mut h = String::new();
-                if reader.read_line(&mut h).is_err() || h.trim().is_empty() {
-                    break;
+            if first_line.starts_with("GET ") {
+                // HTTP — serve inspector or API
+                loop {
+                    let mut h = String::new();
+                    if reader.read_line(&mut h).is_err() || h.trim().is_empty() {
+                        break;
+                    }
                 }
-            }
-            let path = first_line.split_whitespace().nth(1).unwrap_or("/");
-            let (ct, body) = if path.starts_with("/api") {
-                let query = path.split('?').nth(1).unwrap_or("");
-                let cmd_json = urldecode(query.strip_prefix("cmd=").unwrap_or("{}"));
-                let resp = dispatch_view_command(
-                    &mut view,
-                    width,
-                    height,
-                    &cmd_json,
-                    &cache_dir,
-                    chrome_port,
+                let path = first_line.split_whitespace().nth(1).unwrap_or("/");
+                let (ct, body) = if path.starts_with("/api") {
+                    let query = path.split('?').nth(1).unwrap_or("");
+                    let cmd_json = urldecode(query.strip_prefix("cmd=").unwrap_or("{}"));
+                    let resp = dispatch(&cmd_json);
+                    ("application/json", resp)
+                } else {
+                    ("text/html", INSPECTOR_HTML.to_string())
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: {ct}\r\nContent-Length: {}\r\nAccess-Control-Allow-Origin: *\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
                 );
-                ("application/json", resp)
+                let _ = writer.write_all(resp.as_bytes());
             } else {
-                ("text/html", INSPECTOR_HTML.to_string())
-            };
-            let resp = format!(
-                "HTTP/1.1 200 OK\r\nContent-Type: {ct}\r\nContent-Length: {}\r\nAccess-Control-Allow-Origin: *\r\nConnection: close\r\n\r\n{body}",
-                body.len()
-            );
-            let _ = writer.write_all(resp.as_bytes());
-        } else {
-            // JSON protocol
-            let line = first_line.trim().to_string();
-            if !line.is_empty() {
-                let resp =
-                    dispatch_view_command(&mut view, width, height, &line, &cache_dir, chrome_port);
-                let _ = writeln!(writer, "{}", resp);
-                let _ = writer.flush();
-            }
-            for line in reader.lines() {
-                let Ok(line) = line else { break };
-                if line.trim().is_empty() {
-                    continue;
+                // JSON protocol
+                let line = first_line.trim().to_string();
+                if !line.is_empty() {
+                    let resp = dispatch(&line);
+                    let _ = writeln!(writer, "{}", resp);
+                    let _ = writer.flush();
                 }
-                let resp =
-                    dispatch_view_command(&mut view, width, height, &line, &cache_dir, chrome_port);
-                let _ = writeln!(writer, "{}", resp);
-                let _ = writer.flush();
+                for line in reader.lines() {
+                    let Ok(line) = line else { break };
+                    if line.trim().is_empty() {
+                        continue;
+                    }
+                    let resp = dispatch(&line);
+                    let _ = writeln!(writer, "{}", resp);
+                    let _ = writer.flush();
+                }
             }
+        }
+    });
+    loop {
+        match commands.recv_timeout(crate::scheduling::ANIMATION_FRAME_INTERVAL) {
+            Ok((line, reply)) => {
+                let response =
+                    dispatch_view_command(&mut view, width, height, &line, &cache_dir, chrome_port);
+                let _ = reply.send(response);
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                view.drive_headless_idle();
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
         }
     }
 }
@@ -4715,11 +5775,49 @@ pub(super) fn json_quote(s: &str) -> String {
     out
 }
 
-pub(super) fn paint_dump_image_stats_json(data: &ImageRef) -> String {
-    let (bytes, w, h) = match data {
-        ImageRef::Owned(bytes, w, h) => (bytes.as_slice(), *w, *h),
-        ImageRef::Shared(bytes, w, h) => (bytes.as_slice(), *w, *h),
+#[test]
+fn border_image_paint_dump_serializes_raster_source_geometry() {
+    let cmd = PaintCmd::BorderImage {
+        rect: crate::types::Rect::new(3.0, 4.0, 20.0, 30.0),
+        widths: [2.0; 4], slices: [0.5; 4], repeat_x_mode: 3, repeat_y_mode: 2,
+        fill_center: false, data: ImageRef::Owned(vec![17, 29, 43, 255], 1, 1).into(),
     };
+    let json: serde_json::Value = serde_json::from_str(&paint_dump_border_image_json(&cmd).unwrap()).unwrap();
+    assert_eq!(json["kind"], "border-image");
+    assert_eq!(json["source"]["type"], "raster");
+    assert_eq!(json["source"]["img_w"], 1);
+    assert_eq!(json["source"]["nontransparent"], 1);
+    assert_eq!(json["slices"], serde_json::json!([0.5, 0.5, 0.5, 0.5]));
+    assert_eq!(json["fill_center"], false);
+}
+
+fn paint_dump_border_image_json(cmd: &PaintCmd) -> Option<String> {
+    let PaintCmd::BorderImage { rect, widths, slices, repeat_x_mode, repeat_y_mode, fill_center, data } = cmd else { return None; };
+    let source = match data {
+        crate::renderer::display_list::BorderImageSource::Raster(image) => {
+            let mut stats: serde_json::Value = serde_json::from_str(
+                &format!("{{{}}}", paint_dump_image_stats_json(image))).ok()?;
+            stats["type"] = serde_json::json!("raster");
+            stats
+        }
+        crate::renderer::display_list::BorderImageSource::Gradient(gradient) => {
+            let stops = gradient.stops.iter().map(|(color, position)|
+                serde_json::json!({"rgba":[color.r,color.g,color.b,color.a],"position":position}))
+                .collect::<Vec<_>>();
+            serde_json::json!({"type":"gradient","width":gradient.rect.w,"height":gradient.rect.h,
+                "gradient_type":gradient.gradient_type,"angle":gradient.angle,
+                "direction":format!("{:?}",gradient.direction),
+                "radial_center":[gradient.radial_center_x,gradient.radial_center_y],
+                "radial_radii":[gradient.radial_radius_x,gradient.radial_radius_y],"resolved_stops":stops})
+        }
+    };
+    Some(serde_json::json!({"kind":"border-image","x":rect.x,"y":rect.y,"w":rect.w,"h":rect.h,
+        "widths":widths,"slices":slices,"repeat_x_mode":repeat_x_mode,"repeat_y_mode":repeat_y_mode,
+        "fill_center":fill_center,"source":source}).to_string())
+}
+
+pub(super) fn paint_dump_image_stats_json(data: &ImageRef) -> String {
+    let (bytes, w, h) = data.parts();
     let mut nontransparent = 0usize;
     let mut min_x = w;
     let mut min_y = h;
@@ -4914,13 +6012,13 @@ pub(super) fn image_states_json(doc: &Document, limit: usize) -> String {
             return;
         }
         let has_element_image = node.image_data.is_some();
-        let has_background = node.bg_image_data.is_some();
+        let has_background = node.has_background_image(None);
         let has_mask = node
             .mask_images
             .as_ref()
             .and_then(|images| images.first.as_ref())
             .is_some();
-        let is_image_like = node.is_image_element()
+        let is_image_like = node.has_css_replacement_image() || node.is_image_element()
             || node.tag == "video"
             || has_element_image
             || has_background
@@ -4929,6 +6027,36 @@ pub(super) fn image_states_json(doc: &Document, limit: usize) -> String {
             || !node.style.rare().mask_image_url.is_empty();
         if is_image_like {
             let r = node.layout.border_rect;
+            let native_requests = if node.owns_native_image_request() {
+                serde_json::json!({
+                    "current_src":node.native_image_current_source(),
+                    "complete":node.native_image_complete(),
+                    "current_state":node.native_image_requests.as_ref().map(|requests| requests.current.state.as_str()),
+                    "pending":node.native_image_requests.as_ref().and_then(|requests| requests.pending.as_ref()).map(|pending|
+                        serde_json::json!({"source":pending.metadata.url.as_ref(),
+                            "state":pending.metadata.state.as_str(),"dimensions":pending.dimensions})),
+                }).to_string()
+            } else { "null".to_owned() };
+            let content_image = if node.has_css_replacement_image() {
+                let state = node.current_content_image();
+                let descriptor = crate::types::checked_content_image(node);
+                let source = state.map(|state| state.source.as_ref())
+                    .or_else(|| descriptor.as_ref().and_then(|value| value.image.as_ref())
+                        .map(|image| image.url.as_ref())).unwrap_or("");
+                let status = match state.map(|state| state.status) {
+                    Some(crate::types::ContentImageStatus::Ready) => "ready",
+                    Some(crate::types::ContentImageStatus::Failed) => "failed",
+                    _ => "pending",
+                };
+                let (width, height) = state.map_or((0.0, 0.0), |state| state.natural_dimensions());
+                serde_json::json!({"source":source,"source_resolved":state.is_some(),
+                    "state":status,"natural_size":[width,height],
+                    "has_pixels":state.is_some_and(|state| state.has_pixels()),
+                    "has_svg":state.is_some_and(|state| state.svg_document.is_some()),
+                    "buffer_size":state.map_or([0,0], |state| [state.image_data_width,state.image_data_height]),
+                    "bytes":state.and_then(|state| state.image_data.as_ref()).map_or(0, |data| data.len())
+                }).to_string()
+            } else { "null".to_owned() };
             let src = if !node.resolved_src.is_empty() {
                 node.resolved_src.as_str()
             } else {
@@ -4943,10 +6071,10 @@ pub(super) fn image_states_json(doc: &Document, limit: usize) -> String {
                 concat!(
                     r#"{{"nid":{},"tag":{},"class":{},"src":{},"srcset":{},"#,
                     r#""element_loaded":{},"element_size":[{},{}],"element_bytes":{},"#,
-                    r#""element_fallback":{},"buffer_size":[{},{}],"#,
+                    r#""element_fallback":{},"element_failed":{},"buffer_size":[{},{}],"#,
                     r#""background_url":{},"background_loaded":{},"background_size":[{},{}],"#,
                     r#""mask_url":{},"mask_loaded":{},"mask_size":[{},{}],"#,
-                    r#""rect":[{},{},{},{}]}}"#
+                    r#""content_image":{},"native_requests":{},"rect":[{},{},{},{}]}}"#
                 ),
                 node.node_id,
                 dbg_json_escape(&node.tag),
@@ -4968,6 +6096,7 @@ pub(super) fn image_states_json(doc: &Document, limit: usize) -> String {
                 node.image_height,
                 node.image_data.as_ref().map(|d| d.len()).unwrap_or(0),
                 node.image_is_fallback,
+                node.image_load_failed,
                 node.image_data_width,
                 node.image_data_height,
                 dbg_json_escape(&node.style.background_image_url),
@@ -4984,6 +6113,8 @@ pub(super) fn image_states_json(doc: &Document, limit: usize) -> String {
                     .as_ref()
                     .and_then(|images| images.first.as_ref())
                     .map_or(0, |image| image.height),
+                content_image,
+                native_requests,
                 fmt_px(r.x),
                 fmt_px(r.y),
                 fmt_px(r.w),
@@ -5029,6 +6160,23 @@ pub(super) fn image_states_json(doc: &Document, limit: usize) -> String {
 
 pub(super) fn animations_json(doc: &Document, viewport_h: f32) -> String {
     let mut items = Vec::new();
+    // Include owners not sampled yet without inventing a property value. Use
+    // the same document-space paint bounds as frame damage and render culling.
+    let mut overrides = doc.animation_overrides.clone();
+    for state in &doc.active_animations {
+        overrides.entry(state.element_id).or_default();
+    }
+    let mut paint_bounds = std::collections::HashMap::<u32, Rect>::new();
+    for (id, rect) in crate::renderer::animation_override_rects_for_document(
+        doc, &overrides, doc.viewport_w, viewport_h,
+    ) {
+        paint_bounds.entry(id).and_modify(|bounds| {
+            let x = bounds.x.min(rect.x);
+            let y = bounds.y.min(rect.y);
+            *bounds = Rect::new(x, y, bounds.right().max(rect.right()) - x,
+                bounds.bottom().max(rect.bottom()) - y);
+        }).or_insert(rect);
+    }
     for state in &doc.active_animations {
         let props = doc
             .stylesheet
@@ -5048,7 +6196,7 @@ pub(super) fn animations_json(doc: &Document, viewport_h: f32) -> String {
             .unwrap_or_default();
         let node = doc.get_box_by_id(state.element_id);
         let tag = node.map(|n| n.tag.as_str()).unwrap_or("");
-        let rect = node.map(|n| n.layout.margin_rect).unwrap_or_default();
+        let rect = paint_bounds.get(&state.element_id).copied().unwrap_or_default();
         let current: Vec<String> = doc
             .animation_overrides_for(state.element_id)
             .map(|props| {
@@ -5066,11 +6214,13 @@ pub(super) fn animations_json(doc: &Document, viewport_h: f32) -> String {
                 && n.style.opacity > 0.0
                 && rect.w > 0.0
                 && rect.h > 0.0
+                && rect.x + rect.w >= doc.scroll_x
+                && rect.x <= doc.scroll_x + doc.viewport_w
                 && rect.y + rect.h >= doc.scroll_y
                 && rect.y <= doc.scroll_y + viewport_h
         });
         items.push(format!(
-            r#"{{"nid":{},"tag":{},"name":{},"visible":{},"x":{},"y":{},"w":{},"h":{},"duration_ms":{},"delay_ms":{},"iterations":{},"paused":{},"properties":[{}],"current":{{{}}}}}"#,
+            r#"{{"nid":{},"tag":{},"name":{},"visible":{},"x":{},"y":{},"w":{},"h":{},"duration_ms":{},"delay_ms":{},"iterations":{},"infinite":{},"paused":{},"properties":[{}],"current":{{{}}}}}"#,
             state.element_id,
             dbg_json_escape(tag),
             dbg_json_escape(&state.animation.name),
@@ -5081,7 +6231,8 @@ pub(super) fn animations_json(doc: &Document, viewport_h: f32) -> String {
             fmt_px(rect.h),
             state.animation.duration_ms,
             state.animation.delay_ms,
-            state.animation.iteration_count,
+            serde_json::json!(state.animation.iteration_count),
+            state.animation.iteration_count == f32::INFINITY,
             state.animation.play_state_paused,
             props
                 .iter()
@@ -5097,6 +6248,43 @@ pub(super) fn animations_json(doc: &Document, viewport_h: f32) -> String {
         doc.active_animations.len(),
         items.join(",")
     )
+}
+
+#[cfg(test)]
+mod animation_report_tests {
+    #[test]
+    fn animation_report_fixed_sticky_visibility_uses_painted_document_bounds() {
+        for position in ["fixed", "sticky"] {
+            let html = format!("<!doctype html><style>html,body{{margin:0}}@keyframes spin{{to{{transform:rotate(1turn)}}}}#host{{position:{position};top:8px;width:200px;height:40px}}#arc{{width:16px;height:16px;animation:spin 1s linear infinite}}</style><div style='height:200px'></div><header id=host><div id=arc></div></header><div style='height:900px'></div>");
+            let mut doc = crate::Renderer::new().load_html_vp(&html, 200.0, 120.0);
+            let id = doc.get_element_by_id("arc").unwrap();
+            doc.animation_overrides.insert(id, vec![("transform".into(), "rotate(45deg)".into())]);
+            for scroll in [500.0, 220.0, 500.0] {
+                doc.scroll_y = scroll;
+                let report: serde_json::Value = serde_json::from_str(
+                    &super::animations_json(&doc, 120.0)).unwrap();
+                let item = report["items"].as_array().unwrap().iter()
+                    .find(|item| item["nid"] == id).unwrap();
+                assert_eq!(item["visible"], true, "{position}, scroll={scroll}");
+                assert!(item["y"].as_f64().unwrap() > 100.0);
+            }
+        }
+    }
+
+    #[test]
+    fn animation_report_serializes_infinite_and_fractional_iterations_as_valid_json() {
+        let mut doc = crate::parse_html("<!doctype html><style>@keyframes pulse{to{opacity:.5}}#infinite{animation:pulse 2s infinite}#finite{animation:pulse 2s 2.5}</style><div id=infinite></div><div id=finite></div>");
+        crate::layout::LayoutEngine::new().layout(&mut doc, 240.0);
+        let report: serde_json::Value = serde_json::from_str(&super::animations_json(&doc, 160.0)).unwrap();
+        let items = report["items"].as_array().unwrap();
+        assert_eq!(items.len(), 2);
+        let infinite = items.iter().find(|item| item["nid"] == doc.get_element_by_id("infinite").unwrap()).unwrap();
+        assert!(infinite["iterations"].is_null());
+        assert_eq!(infinite["infinite"], true);
+        let finite = items.iter().find(|item| item["nid"] == doc.get_element_by_id("finite").unwrap()).unwrap();
+        assert_eq!(finite["iterations"], 2.5);
+        assert_eq!(finite["infinite"], false);
+    }
 }
 
 pub(super) fn display_list_stats_json(
@@ -5222,6 +6410,97 @@ pub(super) fn dispatch_view_input_command(
     height: f32,
 ) -> String {
     match cmd {
+        "scroll-metrics" => {
+            let Some(selector) = dbg_json_str(line, "selector") else {
+                return r#"{"ok":false,"error":"scroll-metrics needs selector"}"#.into();
+            };
+            let Some(doc) = view.document() else {
+                return r#"{"ok":false,"error":"no document"}"#.into();
+            };
+            let elements: Vec<_> = dbg_query_ids(&doc, &selector).into_iter().map(|id| serde_json::json!({
+                "node_id": id,
+                "clientWidth": doc.client_width(id), "clientHeight": doc.client_height(id),
+                "scrollWidth": doc.element_scroll_width(id), "scrollHeight": doc.element_scroll_height(id),
+                "scrollLeft": doc.element_scroll_left(id), "scrollTop": doc.element_scroll_top(id),
+            })).collect();
+            serde_json::json!({"ok":true, "count":elements.len(), "elements":elements,
+                "layout_generation":doc.layout_generation, "style_dirty":doc.style_dirty}).to_string()
+        }
+        // Separate phases exercise the same drag/selection path as native input.
+        "pointer" => {
+            let (Some(x), Some(y)) = (dbg_json_num(line, "x"), dbg_json_num(line, "y")) else {
+                return r#"{"ok":false,"error":"pointer needs x,y and phase: down, move or up"}"#.into();
+            };
+            let phase = dbg_json_str(line, "phase").unwrap_or_default();
+            let changed = match phase.as_str() {
+                "move" => view.handle_mouse_move(x, y),
+                "down" | "up" => view.handle_mouse_button_with_modifiers(
+                    if phase == "down" { crate::dom::HtmlEventType::MouseDown } else { crate::dom::HtmlEventType::MouseUp },
+                    x, y, dbg_json_num(line, "button").unwrap_or(0.0) as u8,
+                    dbg_json_bool(line, "ctrl").unwrap_or(false),
+                    dbg_json_bool(line, "shift").unwrap_or(false),
+                    dbg_json_bool(line, "alt").unwrap_or(false),
+                    dbg_json_bool(line, "meta").unwrap_or(false),
+                ),
+                _ => return r#"{"ok":false,"error":"invalid pointer phase"}"#.into(),
+            };
+            let selection = view.document().map(|doc| {
+                doc.editor.selection_segments(&doc.root).into_iter().map(|(id, start, end)| {
+                    let text = doc.get_node(id).map(crate::layout::inline_layout::collect_flat_text).unwrap_or_default();
+                    serde_json::json!({"node_id":id,"start":start,"end":end,"text":text.get(start..end)})
+                }).collect::<Vec<_>>()
+            }).unwrap_or_default();
+            serde_json::json!({"ok":true,"changed":changed,"selection":selection}).to_string()
+        }
+        "wheel" => {
+            if let (Some(x), Some(y)) = (dbg_json_num(line, "x"), dbg_json_num(line, "y")) {
+                view.handle_mouse_move(x as f32, y as f32);
+            }
+            let dx = dbg_json_num(line, "dx").unwrap_or(0.0) as f32;
+            let dy = dbg_json_num(line, "dy").unwrap_or(0.0) as f32;
+            let changed = view.handle_wheel(dx, dy);
+            format!(
+                r#"{{"ok":true,"changed":{},"scroll_y":{}}}"#,
+                changed,
+                view.scroll_y()
+            )
+        }
+        "scroll-request" => {
+            use crate::dom::api::{ScrollBehavior, ScrollToOptions};
+            let behavior = match dbg_json_str(line, "behavior").as_deref().unwrap_or("auto") {
+                "auto" => ScrollBehavior::Auto,
+                "instant" => ScrollBehavior::Instant,
+                "smooth" => ScrollBehavior::Smooth,
+                _ => return r#"{"ok":false,"error":"invalid scroll behavior"}"#.into(),
+            };
+            let options = ScrollToOptions {
+                left: dbg_json_num(line, "left").map(|v| v as f32),
+                top: dbg_json_num(line, "top").map(|v| v as f32),
+                behavior,
+            };
+            let relative = dbg_json_bool(line, "relative").unwrap_or(false);
+            let changed = if let Some(selector) = dbg_json_str(line, "selector") {
+                let id = view
+                    .document()
+                    .and_then(|doc| doc.query_selector(&selector));
+                let Some(id) = id else {
+                    return r#"{"ok":false,"error":"no matching scroll element"}"#.into();
+                };
+                if relative {
+                    view.scroll_element_by_with_options(id, options)
+                } else {
+                    view.scroll_element_to_with_options(id, options)
+                }
+            } else if relative {
+                view.scroll_by_with_options(options)
+            } else {
+                view.scroll_to_with_options(options)
+            };
+            format!(
+                r#"{{"ok":true,"changed":{changed},"scroll_y":{}}}"#,
+                view.scroll_y()
+            )
+        }
         "screenshot" => {
             let path = dbg_json_str(line, "out").unwrap_or_else(|| "snapshot.png".to_string());
             let scale = dbg_json_num(line, "scale")
@@ -5244,13 +6523,21 @@ pub(super) fn dispatch_view_input_command(
             }
         }
         "scroll" => {
+            let changed;
             if let Some(y) = dbg_json_num(line, "y") {
-                view.scroll_to(0.0, y as f32);
+                changed = view.scroll_to(0.0, y as f32);
             } else {
+                let dx = dbg_json_num(line, "dx").unwrap_or(0.0) as f32;
                 let dy = dbg_json_num(line, "dy").unwrap_or(0.0) as f32;
-                view.scroll_by(0.0, dy);
+                changed = view.scroll_by(dx, dy);
             }
-            format!(r#"{{"ok":true,"scroll_y":{:.0}}}"#, view.scroll_y())
+            let x = view.document().map_or(0.0, |doc| doc.scroll_x);
+            format!(
+                r#"{{"ok":true,"changed":{},"scroll_x":{:.0},"scroll_y":{:.0}}}"#,
+                changed,
+                x,
+                view.scroll_y()
+            )
         }
         "click" => {
             let coords = if let Some(sel) = dbg_json_str(line, "selector") {
@@ -5331,6 +6618,7 @@ pub(super) fn dispatch_view_input_command(
             None => r#"{"ok":false,"error":"type needs text"}"#.to_string(),
         },
         "key" => dbg_send_key(view, line),
+        "cancel-input" => serde_json::json!({"ok":true,"changed":view.cancel_input()}).to_string(),
         "inspect-mode" => {
             let on = dbg_json_str(line, "on")
                 .map(|v| !matches!(v.as_str(), "false" | "0"))
@@ -5390,8 +6678,15 @@ pub(super) fn dispatch_view_command(
     chrome_port: u16,
 ) -> String {
     let cmd_start = std::time::Instant::now();
+    view.drive_headless_idle();
+    reset_debug_query_memo();
     let cmd = dbg_json_str(line, "cmd").unwrap_or_default();
     if cmd == "profile" {
+        if let Some(enabled) = dbg_json_bool(line, "group_raster_diagnostics") {
+            if !crate::profile::set_group_raster_diagnostics(enabled) {
+                return r#"{"ok":false,"error":"group raster diagnostics require --profile"}"#.into();
+            }
+        }
         if dbg_json_bool(line, "reset").unwrap_or(false) {
             crate::profile::reset();
         }
@@ -5415,10 +6710,14 @@ pub(super) fn dispatch_view_command(
         cmd.as_str(),
         "screenshot"
             | "scroll"
+            | "scroll-request"
+            | "scroll-metrics"
             | "click"
+            | "pointer"
             | "hover"
             | "type"
             | "key"
+            | "cancel-input"
             | "inspect-mode"
             | "resize"
             | "bench-progressive"
@@ -5514,6 +6813,7 @@ pub(super) fn dispatch_view_command(
         }
         "animations" => animations_json(doc, height),
         "paint-dump" => {
+            let retained = dbg_json_bool(line, "retained").unwrap_or(false);
             let x = dbg_json_num(line, "x").unwrap_or(0.0);
             let y = dbg_json_num(line, "y").unwrap_or(0.0);
             let w = dbg_json_num(line, "w").unwrap_or(width);
@@ -5521,19 +6821,9 @@ pub(super) fn dispatch_view_command(
             let limit = dbg_json_num(line, "limit").unwrap_or(80.0).max(1.0) as usize;
             let qx2 = x + w.max(0.0);
             let qy2 = y + h.max(0.0);
-            let font_system = Some(&mut renderer.font_system as *mut _);
-            let list = build_display_list_full_with_font_system(
-                &doc.root,
-                width,
-                height,
-                doc.scroll_x,
-                doc.scroll_y,
-                0,
-                0,
-                &std::collections::HashSet::new(),
-                &doc.base_url,
-                font_system,
-            );
+            let Some(list) = paint_dump_list(doc, renderer, width, height, retained) else {
+                return r#"{"ok":false,"error":"no retained display list"}"#.into();
+            };
             let mut out = Vec::new();
             for cmd in &list.commands {
                 if out.len() >= limit {
@@ -5621,11 +6911,12 @@ pub(super) fn dispatch_view_command(
                         decoration,
                         letter_spacing,
                         word_spacing,
+                        color,
                         ..
                     } => {
                         if *tx <= qx2 && *tx + 1200.0 >= x && *ty <= qy2 && *ty + *font_size >= y {
                             out.push(format!(
-                                r#"{{"kind":"text","x":{:.1},"y":{:.1},"font":{},"size":{:.1},"weight":{},"letter_spacing":{:.3},"word_spacing":{:.3},"underline":{},"overline":{},"strikethrough":{},"text":{}}}"#,
+                                r#"{{"kind":"text","x":{:.1},"y":{:.1},"font":{},"size":{:.1},"weight":{},"letter_spacing":{:.3},"word_spacing":{:.3},"underline":{},"overline":{},"strikethrough":{},"color":[{},{},{},{}],"text":{}}}"#,
                                 tx,
                                 ty,
                                 dbg_json_escape(font_family),
@@ -5636,6 +6927,7 @@ pub(super) fn dispatch_view_command(
                                 decoration.underline,
                                 decoration.overline,
                                 decoration.strikethrough,
+                                color.r, color.g, color.b, color.a,
                                 dbg_json_escape(&text.chars().take(120).collect::<String>())
                             ));
                         }
@@ -5657,6 +6949,12 @@ pub(super) fn dispatch_view_command(
                                 font_size,
                                 dbg_json_escape(&text.chars().take(120).collect::<String>())
                             ));
+                        }
+                    }
+                    PaintCmd::BorderImage { rect, .. } => {
+                        if rect.x <= qx2 && rect.right() >= x && rect.y <= qy2 && rect.bottom() >= y
+                            && let Some(json) = paint_dump_border_image_json(cmd) {
+                            out.push(json);
                         }
                     }
                     PaintCmd::Image { rect, data } => {
@@ -5787,6 +7085,22 @@ pub(super) fn dispatch_view_command(
                     PaintCmd::PushOpacity { alpha } => {
                         out.push(format!(r#"{{"kind":"push-opacity","alpha":{:.3}}}"#, alpha));
                     }
+                    PaintCmd::PushTextStroke { width, color, stroke_first } => {
+                        out.push(format!(r#"{{"kind":"push-text-stroke","width":{},"color":[{},{},{},{}],"stroke_first":{}}}"#,
+                            width, color.r, color.g, color.b, color.a, stroke_first));
+                    }
+                    PaintCmd::PopTextStroke => {
+                        out.push(r#"{"kind":"pop-text-stroke"}"#.to_string());
+                    }
+                    PaintCmd::PushGlyphPaint { paint } => {
+                        out.push(serde_json::json!({"kind":"push-glyph-paint",
+                            "fill":paint.fill.map(|c|[c.r,c.g,c.b,c.a]),
+                            "fill_opacity":paint.fill_opacity,
+                            "stroke_layers":paint.strokes.as_ref().map(|s|s.len()),
+                            "stroke_opacity":paint.stroke_opacity,"paint_order":paint.order.to_css(),
+                            "pending_fill":paint.pending_fill,"pending_stroke":paint.pending_stroke}).to_string());
+                    }
+                    PaintCmd::PopGlyphPaint => { out.push(r#"{"kind":"pop-glyph-paint"}"#.to_string()); }
                     PaintCmd::PopOpacity => {
                         out.push(r#"{"kind":"pop-opacity"}"#.to_string());
                     }
@@ -5811,9 +7125,7 @@ pub(super) fn dispatch_view_command(
                     PaintCmd::PushMask { rect, data, .. } => {
                         if rect.x <= qx2 && rect.right() >= x && rect.y <= qy2 && rect.bottom() >= y
                         {
-                            let (mw, mh) = match data {
-                                ImageRef::Owned(_, w, h) | ImageRef::Shared(_, w, h) => (*w, *h),
-                            };
+                            let (mw, mh) = data.dimensions();
                             out.push(format!(
                                 r#"{{"kind":"push-mask","x":{:.1},"y":{:.1},"w":{:.1},"h":{:.1},"mask_w":{},"mask_h":{}}}"#,
                                 rect.x, rect.y, rect.w, rect.h, mw, mh
@@ -5832,7 +7144,8 @@ pub(super) fn dispatch_view_command(
                 }
             }
             format!(
-                r#"{{"ok":true,"count":{},"commands":[{}]}}"#,
+                r#"{{"ok":true,"retained":{},"count":{},"commands":[{}]}}"#,
+                retained,
                 out.len(),
                 out.join(",")
             )
@@ -5876,10 +7189,16 @@ pub(super) fn dispatch_view_command(
             format!(r#"{{"ok":true,"tree":{}}}"#, dbg_json_escape(&buf))
         }
         "dom-tree" => {
-            let nid = dbg_json_num(line, "nid").map(|n| n as u32);
+            let nid = match dbg_json_nid(line) {
+                Ok(nid) => nid,
+                Err(error) => return serde_json::json!({"ok":false,"error":error}).to_string(),
+            };
             let depth = dbg_json_num(line, "depth").unwrap_or(3.0) as usize;
             let root_node = if let Some(id) = nid {
-                doc.get_box_by_id(id).unwrap_or(&doc.root)
+                let Some(node) = doc.get_box_by_id(id) else {
+                    return serde_json::json!({"ok":false,"error":"node not found"}).to_string();
+                };
+                node
             } else {
                 &doc.root
             };
@@ -5930,7 +7249,11 @@ pub(super) fn dispatch_view_command(
             format!(r#"{{"ok":true,"tree":{}}}"#, tj(root_node, 0, depth))
         }
         "inspect-node" => {
-            let nid = dbg_json_num(line, "nid").unwrap_or(0.0) as u32;
+            let nid = match dbg_json_nid(line) {
+                Ok(Some(nid)) => nid,
+                Ok(None) => return serde_json::json!({"ok":false,"error":"nid is required"}).to_string(),
+                Err(error) => return serde_json::json!({"ok":false,"error":error}).to_string(),
+            };
             if let Some(n) = doc.get_box_by_id(nid) {
                 let l = &n.layout;
                 format!(
@@ -5983,21 +7306,16 @@ pub(super) fn dispatch_view_command(
             let params = r#"{"format":"png"}"#;
             match cdp_send(chrome_port, "Page.captureScreenshot", params) {
                 Ok(resp) => {
-                    // Extract base64 data from CDP response
-                    if let Some(data_start) = resp.find("\"data\":\"") {
-                        let data = &resp[data_start + 8..];
-                        if let Some(end) = data.find('"') {
-                            let b64 = &data[..end];
-                            let path = dbg_json_str(line, "out")
-                                .unwrap_or_else(|| "chrome_screenshot.png".to_string());
-                            if let Ok(bytes) = base64_decode_std(b64) {
-                                if std::fs::write(&path, &bytes).is_ok() {
-                                    return format!(r#"{{"ok":true,"path":"{}"}}"#, path);
-                                }
-                            }
+                    let path = dbg_json_str(line, "out")
+                        .unwrap_or_else(|| "chrome_screenshot.png".to_string());
+                    match decode_cdp_screenshot(&resp)
+                        .and_then(|bytes| std::fs::write(&path, bytes).map_err(|e| e.to_string()))
+                    {
+                        Ok(()) => format!(r#"{{"ok":true,"path":{}}}"#, dbg_json_escape(&path)),
+                        Err(error) => {
+                            format!(r#"{{"ok":false,"error":{}}}"#, dbg_json_escape(&error))
                         }
                     }
-                    format!(r#"{{"ok":false,"error":"failed to extract screenshot"}}"#)
                 }
                 Err(e) => format!(r#"{{"ok":false,"error":"{}"}}"#, e),
             }
@@ -6414,6 +7732,10 @@ pub(super) fn dispatch_view_command(
         "svg-metrics" => {
             format!(r#"{{"ok":true,"svg":{}}}"#, dbg_svg_metrics_json(&doc.root))
         }
+        "client-rects" => match dbg_json_str(line, "selector") {
+            Some(selector) => dbg_client_rects_json(doc, &selector),
+            None => r#"{"ok":false,"error":"client-rects needs selector"}"#.into(),
+        },
         // ── Computed styles ──────────────────────────────────────────────
         "computed" => {
             let sel = dbg_json_str(line, "selector").unwrap_or_default();
@@ -6523,13 +7845,15 @@ pub(super) fn dispatch_view_command(
             let selector = dbg_json_str(line, "selector").unwrap_or_default();
             let props_str = dbg_json_str(line, "props").unwrap_or_default();
             doc.update_computed_style(renderer.layout_engine());
-            // Ids, so the DOM's own resolver can answer every property rather
-            // than a hardcoded handful. It knows ~47; the old match knew nine
-            // and reported "(unknown)" for the rest, which made the inspector
-            // useless for exactly the questions worth asking.
+            let props: Vec<_> = props_str
+                .split(',')
+                .map(str::trim)
+                .filter(|prop| !prop.is_empty())
+                .collect();
             let ids = crate::dom::query_selector_all_ids(&doc.root, &selector);
             let mut items: Vec<String> = Vec::new();
             for nid in ids {
+                let values = doc.computed_style_properties_current(nid, &props);
                 let (tag, id, cls) = match doc.get_box_by_id(nid) {
                     Some(n) => (
                         n.tag.clone(),
@@ -6539,15 +7863,11 @@ pub(super) fn dispatch_view_command(
                     None => continue,
                 };
                 let mut kv: Vec<String> = vec![
-                    format!(r#""tag":"{}""#, tag),
-                    format!(r#""id":"{}""#, id),
-                    format!(r#""class":"{}""#, dbg_json_escape(&cls)),
+                    format!(r#""tag":{}"#, dbg_json_escape(&tag)),
+                    format!(r#""id":{}"#, dbg_json_escape(&id)),
+                    format!(r#""class":{}"#, dbg_json_escape(&cls)),
                 ];
-                for prop in props_str.split(',') {
-                    let prop = prop.trim();
-                    if prop.is_empty() {
-                        continue;
-                    }
+                for (&prop, resolved) in props.iter().zip(values) {
                     // Geometry the resolver does not carry.
                     let val = match prop {
                         "content-rect" | "padding-rect" | "margin-rect" | "border-rect" => {
@@ -6593,7 +7913,7 @@ pub(super) fn dispatch_view_command(
                             .get_box_by_id(nid)
                             .map(|n| format!("{}", n.matched_rules.len()))
                             .unwrap_or_default(),
-                        _ => doc.computed_style_property_current(nid, prop),
+                        _ => resolved,
                     };
                     kv.push(format!(
                         "{}:{}",

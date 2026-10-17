@@ -20,6 +20,14 @@ pub struct KeyframeStop {
     pub timing_fn: Option<EasingFn>,
 }
 
+/// A canonical linear easing point with its specified-value serialization state.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct LinearEasingPoint {
+    pub input: f32,
+    pub output: f32,
+    pub input_specified: bool,
+}
+
 /// CSS easing function (timing function).
 #[derive(Clone, Debug, PartialEq)]
 pub enum EasingFn {
@@ -33,9 +41,8 @@ pub enum EasingFn {
     StepEnd,
     Steps(u32, StepPosition),
     /// `linear()` — css-easing-2 §2.1. A piecewise-linear curve given as
-    /// (input progress, output progress) control points, already normalised
-    /// and sorted by input.
-    LinearPoints(Vec<(f32, f32)>),
+    /// Control points already normalized by input, preserving omitted positions.
+    LinearPoints(Vec<LinearEasingPoint>),
 }
 
 /// The step position of a `steps()` easing — css-easing-2 §2.3.
@@ -101,6 +108,86 @@ pub struct ParsedAnimation {
     pub composition: AnimationComposition,
 }
 
+impl Default for ParsedAnimation {
+    fn default() -> Self {
+        Self {
+            name: String::new(), duration_ms: 0.0, delay_ms: 0.0,
+            timing_fn: EasingFn::Ease, iteration_count: 1.0,
+            direction: AnimDirection::Normal, fill_mode: FillMode::None,
+            play_state_paused: false, composition: AnimationComposition::Replace,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum AnimationLonghand {
+    Name, Duration, Delay, TimingFunction, IterationCount, Direction,
+    FillMode, PlayState, Composition,
+}
+
+impl AnimationLonghand {
+    const COUNT: usize = Self::Composition as usize + 1;
+    const ALL: [Self; Self::COUNT] = [Self::Name, Self::Duration, Self::Delay,
+        Self::TimingFunction, Self::IterationCount, Self::Direction,
+        Self::FillMode, Self::PlayState, Self::Composition];
+
+    fn copy(self, target: &mut ParsedAnimation, source: &ParsedAnimation) {
+        match self {
+            Self::Name => target.name = source.name.clone(),
+            Self::Duration => target.duration_ms = source.duration_ms,
+            Self::Delay => target.delay_ms = source.delay_ms,
+            Self::TimingFunction => target.timing_fn = source.timing_fn.clone(),
+            Self::IterationCount => target.iteration_count = source.iteration_count,
+            Self::Direction => target.direction = source.direction.clone(),
+            Self::FillMode => target.fill_mode = source.fill_mode.clone(),
+            Self::PlayState => target.play_state_paused = source.play_state_paused,
+            Self::Composition => target.composition = source.composition.clone(),
+        }
+    }
+}
+
+/// Independent computed lists, before repetition/truncation to animation-name.
+#[derive(Clone, Debug, PartialEq)]
+pub struct AnimationLonghands {
+    values: Vec<ParsedAnimation>,
+    lengths: [usize; AnimationLonghand::COUNT],
+}
+
+impl AnimationLonghands {
+    pub(crate) fn from_animations(animations: &[ParsedAnimation]) -> Self {
+        let values = if animations.is_empty() {
+            vec![ParsedAnimation::default()]
+        } else {
+            animations.to_vec()
+        };
+        Self { lengths: [values.len(); AnimationLonghand::COUNT], values }
+    }
+
+    pub(crate) fn values(&self, field: AnimationLonghand) -> &[ParsedAnimation] {
+        &self.values[..self.lengths[field as usize]]
+    }
+
+    pub(crate) fn set(&mut self, field: AnimationLonghand, values: &[ParsedAnimation]) {
+        assert!(!values.is_empty());
+        self.values.resize_with(self.values.len().max(values.len()), ParsedAnimation::default);
+        for (target, source) in self.values.iter_mut().zip(values) {
+            field.copy(target, source);
+        }
+        self.lengths[field as usize] = values.len();
+    }
+
+    pub(crate) fn animations(&self) -> Vec<ParsedAnimation> {
+        use AnimationLonghand::*;
+        (0..self.lengths[Name as usize]).map(|index| {
+            let mut animation = ParsedAnimation::default();
+            for field in AnimationLonghand::ALL {
+                field.copy(&mut animation, &self.values[index % self.lengths[field as usize]]);
+            }
+            animation
+        }).collect()
+    }
+}
+
 /// A fully parsed CSS `transition` shorthand or sub-property group.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ParsedTransition {
@@ -109,6 +196,74 @@ pub struct ParsedTransition {
     pub delay_ms: f32,
     pub timing_fn: EasingFn,
     pub allow_discrete: bool,
+}
+
+impl Default for ParsedTransition {
+    fn default() -> Self {
+        Self { property: "all".into(), duration_ms: 0.0, delay_ms: 0.0,
+            timing_fn: EasingFn::Ease, allow_discrete: false }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum TransitionLonghand {
+    Property, Duration, Delay, TimingFunction, Behavior,
+}
+
+impl TransitionLonghand {
+    const COUNT: usize = Self::Behavior as usize + 1;
+    const ALL: [Self; Self::COUNT] = [Self::Property, Self::Duration,
+        Self::Delay, Self::TimingFunction, Self::Behavior];
+
+    fn copy(self, target: &mut ParsedTransition, source: &ParsedTransition) {
+        match self {
+            Self::Property => target.property = source.property.clone(),
+            Self::Duration => target.duration_ms = source.duration_ms,
+            Self::Delay => target.delay_ms = source.delay_ms,
+            Self::TimingFunction => target.timing_fn = source.timing_fn.clone(),
+            Self::Behavior => target.allow_discrete = source.allow_discrete,
+        }
+    }
+}
+
+/// Computed transition lists, before matching to transition-property for use.
+#[derive(Clone, Debug, PartialEq)]
+pub struct TransitionLonghands {
+    values: Vec<ParsedTransition>,
+    lengths: [usize; TransitionLonghand::COUNT],
+}
+
+impl TransitionLonghands {
+    pub(crate) fn from_transitions(transitions: &[ParsedTransition]) -> Self {
+        let values = if transitions.is_empty() {
+            vec![ParsedTransition::default()]
+        } else { transitions.to_vec() };
+        Self { lengths: [values.len(); TransitionLonghand::COUNT], values }
+    }
+
+    pub(crate) fn values(&self, field: TransitionLonghand) -> &[ParsedTransition] {
+        &self.values[..self.lengths[field as usize]]
+    }
+
+    pub(crate) fn set(&mut self, field: TransitionLonghand, values: &[ParsedTransition]) {
+        assert!(!values.is_empty());
+        self.values.resize_with(self.values.len().max(values.len()), ParsedTransition::default);
+        for (target, source) in self.values.iter_mut().zip(values) {
+            field.copy(target, source);
+        }
+        self.lengths[field as usize] = values.len();
+    }
+
+    pub(crate) fn transitions(&self) -> Vec<ParsedTransition> {
+        if self.values[0].property == "none" { return Vec::new(); }
+        (0..self.lengths[TransitionLonghand::Property as usize]).map(|index| {
+            let mut transition = ParsedTransition::default();
+            for field in TransitionLonghand::ALL {
+                field.copy(&mut transition, &self.values[index % self.lengths[field as usize]]);
+            }
+            transition
+        }).collect()
+    }
 }
 
 /// The phase observed at the previous animation sample.

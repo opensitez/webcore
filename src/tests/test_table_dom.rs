@@ -80,6 +80,13 @@ fn cells_and_their_index_and_spans() {
     assert_eq!(d2.col_span(cell), 1);
     d2.set_attribute(cell, "colspan", "99999");
     assert_eq!(d2.col_span(cell), 1000);
+    let overflowing = "999999999999999999999999999999999999999999999999999999999999";
+    d2.set_attribute(cell, "colspan", overflowing);
+    d2.set_attribute(cell, "rowspan", overflowing);
+    assert_eq!(d2.col_span(cell), 1000);
+    assert_eq!(d2.row_span(cell), 65534);
+    d2.set_attribute(cell, "rowspan", "0");
+    assert_eq!(d2.row_span(cell), 0);
 }
 
 #[test]

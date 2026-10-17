@@ -51,7 +51,9 @@ pub(crate) fn media_control_layout(node: &WebCore) -> Option<MediaControlLayout>
     })
 }
 
-pub(crate) fn build_media_element(node: &WebCore, list: &mut DisplayList, sx: f32, sy: f32) {
+pub(crate) fn build_media_element(node: &WebCore, list: &mut DisplayList, sx: f32, sy: f32,
+    context: crate::types::TransformCtx,
+) {
     let cr = node.layout.content_rect;
     if cr.w <= 0.0 || cr.h <= 0.0 {
         return;
@@ -60,7 +62,7 @@ pub(crate) fn build_media_element(node: &WebCore, list: &mut DisplayList, sx: f3
     let x = cr.x - sx;
     let y = cr.y - sy;
     let rect = Rect::new(x, y, cr.w, cr.h);
-    let font_px = node.style.font_size_px(16.0, 16.0).clamp(10.0, 18.0);
+    let font_px = node.style.font_size_px(context.root_font_px, context.root_font_px).clamp(10.0, 18.0);
     let is_video = node.tag == "video";
     let controls = node.attributes.contains_key("controls");
     let poster = node
@@ -109,6 +111,7 @@ pub(crate) fn build_media_element(node: &WebCore, list: &mut DisplayList, sx: f3
             font_px,
             Color::rgba(220, 226, 235, 220),
             &node.style,
+            context,
         );
     }
 
@@ -141,7 +144,7 @@ pub(crate) fn build_media_element(node: &WebCore, list: &mut DisplayList, sx: f3
     }
 
     if controls {
-        paint_media_controls(node, list, x, y, cr, font_px, is_video);
+        paint_media_controls(node, list, x, y, cr, font_px, is_video, context);
     }
 }
 
@@ -213,6 +216,7 @@ fn paint_media_controls(
     cr: Rect,
     font_px: f32,
     is_video: bool,
+    context: crate::types::TransformCtx,
 ) {
     let Some(control) = media_control_layout(node) else {
         return;
@@ -237,6 +241,7 @@ fn paint_media_controls(
         font_px,
         if is_video { Color::WHITE } else { Color::BLACK },
         &node.style,
+        context,
     );
 
     let timeline_x = control.timeline_x - node.layout.content_rect.x + x;
@@ -270,6 +275,7 @@ fn paint_media_controls(
         font_px.min(13.0),
         if is_video { Color::WHITE } else { Color::BLACK },
         &node.style,
+        context,
     );
     if let Some(mute) = control.mute_rect {
         let mx = mute.x - node.layout.content_rect.x + x;
@@ -363,22 +369,28 @@ fn emit_media_text(
     font_px: f32,
     color: Color,
     base: &ComputedStyle,
+    context: crate::types::TransformCtx,
 ) {
     if text.is_empty() || font_px <= 0.0 {
         return;
     }
     let fp = font_px.max(1.0);
-    let letter_sp = base.letter_spacing.resolve(fp, 0.0, 16.0);
-    let word_sp = base.word_spacing.resolve(fp, 0.0, 16.0);
-    let deco_t = base.text_decoration_thickness.resolve(fp, 0.0, 16.0);
-    let underline_offset = base.text_underline_offset.resolve(fp, 0.0, 16.0);
+    let letter_sp = base.letter_spacing.resolve_vp(fp, 0.0, context.root_font_px, context.viewport_w, context.viewport_h);
+    let word_sp = base.word_spacing.resolve_vp(fp, 0.0, context.root_font_px, context.viewport_w, context.viewport_h);
+    let deco_t = base.text_decoration_thickness.resolve_vp(fp, 0.0, context.root_font_px, context.viewport_w, context.viewport_h);
+    let underline_offset = TextDecoration::resolve_underline_offset(
+        &base.text_underline_offset, fp, context,
+    );
     list.push(PaintCmd::Text {
+        selection: None,
         x,
         y,
         text: text.to_string(),
         font_family: base.font_family.clone(),
+        font_synthesis: base.font_synthesis(),
+        font_features: base.shaping_font_features(),
         font_size: fp,
-        font_weight: base.font_weight.value(),
+        font_weight: base.used_font_weight().value(),
         font_style: match base.font_style {
             FontStyle::Italic => 1,
             FontStyle::Oblique => 2,
@@ -388,6 +400,7 @@ fn emit_media_text(
         line_height: fp * 1.2,
         color,
         decoration: TextDecoration {
+            thickness_source: TextDecoration::thickness_source(base),
             underline: base.text_decoration.underline,
             overline: base.text_decoration.overline,
             strikethrough: base.text_decoration.strikethrough,

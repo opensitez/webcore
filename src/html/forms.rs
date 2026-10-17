@@ -11,6 +11,29 @@
 
 use crate::types::WebCore;
 
+pub(crate) fn normalized_input_type(raw: &str) -> &'static str {
+    if raw.is_empty() { return "text"; }
+    const TYPES: &[&str] = &["hidden", "text", "search", "tel", "url", "email", "password",
+        "date", "month", "week", "time", "datetime-local", "number", "range", "color",
+        "checkbox", "radio", "file", "submit", "image", "reset", "button"];
+    TYPES.iter().copied().find(|name| raw.eq_ignore_ascii_case(name)).unwrap_or("text")
+}
+
+pub(crate) fn input_readonly_applies(raw: &str) -> bool {
+    matches!(normalized_input_type(raw), "text" | "search" | "tel" | "url" | "email" |
+        "password" | "date" | "month" | "week" | "time" | "datetime-local" | "number")
+}
+
+/// Missing and invalid enumerated values inherit the ancestor's editing state.
+pub(crate) fn content_editable_override(attrs: &crate::dom::attrs::AttrMap) -> Option<bool> {
+    attrs.get("contenteditable").and_then(|value| {
+        if value.is_empty() || value.eq_ignore_ascii_case("true") || value.eq_ignore_ascii_case("plaintext-only") {
+            Some(true)
+        } else if value.eq_ignore_ascii_case("false") { Some(false) }
+        else { None }
+    })
+}
+
 // ── §2.3.4 Numbers ──────────────────────────────────────────────────────────
 
 /// The **rules for parsing integers** (HTML §2.3.4.1).
@@ -46,6 +69,26 @@ pub fn parse_non_negative_integer(input: &str) -> Option<u32> {
         Some(v) if v >= 0 => u32::try_from(v).ok(),
         _ => None,
     }
+}
+
+/// Parse an HTML non-negative integer whose consumer clamps to a known bound.
+pub(crate) fn parse_bounded_non_negative_integer(input: &str, maximum: u32) -> Option<u32> {
+    let input = input.trim_start_matches(|c: char| c.is_ascii_whitespace());
+    let (negative, digits) = match input.as_bytes().first() {
+        Some(b'-') => (true, &input.as_bytes()[1..]),
+        Some(b'+') => (false, &input.as_bytes()[1..]),
+        _ => (false, input.as_bytes()),
+    };
+    let mut value = 0u32;
+    let mut count = 0;
+    let mut nonzero = false;
+    for &digit in digits.iter().take_while(|digit| digit.is_ascii_digit()) {
+        let digit = u32::from(digit - b'0');
+        nonzero |= digit != 0;
+        value = value.saturating_mul(10).saturating_add(digit).min(maximum);
+        count += 1;
+    }
+    (count > 0 && !(negative && nonzero)).then_some(value)
 }
 
 /// HTML textarea character dimensions, not CSS presentational hints.
@@ -342,10 +385,21 @@ pub fn is_list_box(select: &WebCore) -> bool {
 /// still found; it stops at a nested `<optgroup>`, whose contents the spec
 /// excludes.
 pub fn list_of_options(select: &WebCore) -> Vec<&WebCore> {
+    #[cfg(test)]
+    select_option_iteration_tests::record(0, 1);
     fn walk<'a>(node: &'a WebCore, in_optgroup: bool, out: &mut Vec<&'a WebCore>) {
         for child in &node.children {
             match child.tag.as_str() {
-                "option" => out.push(child),
+                "option" => {
+                    #[cfg(test)]
+                    let capacity = out.capacity();
+                    out.push(child);
+                    #[cfg(test)]
+                    {
+                        select_option_iteration_tests::record(1, usize::from(out.capacity() != capacity));
+                        select_option_iteration_tests::record(2, 1);
+                    }
+                }
                 // Boundaries: reached, but not descended into.
                 "select" | "hr" | "datalist" => {}
                 "optgroup" => {
@@ -373,7 +427,11 @@ pub fn for_each_option(select: &WebCore, f: &mut dyn FnMut(&WebCore, bool)) {
     ) {
         for child in &node.children {
             match child.tag.as_str() {
-                "option" => f(child, group_disabled),
+                "option" => {
+                    #[cfg(test)]
+                    select_option_iteration_tests::record(2, 1);
+                    f(child, group_disabled);
+                }
                 "select" | "hr" | "datalist" => {}
                 "optgroup" => {
                     if !in_optgroup {
@@ -649,6 +707,11 @@ pub fn option_label(option: &WebCore) -> String {
     }
     let mut out = String::new();
     text(option, &mut out);
+    #[cfg(test)]
+    {
+        return select_option_iteration_tests::old_collapse(&out);
+    }
+    #[cfg(not(test))]
     out.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
@@ -946,7 +1009,14 @@ pub fn seed_input_value(input: &mut WebCore) {
 }
 
 pub(crate) fn sanitize_input_value(input: &WebCore, raw: &str) -> Option<String> {
-    let input_type = input.attributes.get("type").map_or("text", String::as_str);
+    if input.tag != "input" {
+        return None;
+    }
+    let input_type = normalized_input_type(input.attributes.get("type").map_or("text", String::as_str));
+    if matches!(input_type, "text" | "search" | "tel" | "password") {
+        return raw.contains(['\r', '\n']).then(||
+            raw.chars().filter(|character| !matches!(character, '\r' | '\n')).collect());
+    }
     if input_type.eq_ignore_ascii_case("range") {
         Some(best_representation(sanitize_range_value(input, raw)))
     } else {
@@ -954,6 +1024,147 @@ pub(crate) fn sanitize_input_value(input: &WebCore, raw: &str) -> Option<String>
             .into_iter()
             .find(|kind| input_type.eq_ignore_ascii_case(kind))?;
         super::temporal::sanitize(kind, raw)
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod select_option_iteration_tests {
+    use super::*;
+    use std::cell::Cell;
+
+    // List calls, actual option-vector capacity growths, yielded options,
+    // actual unchanged-formatter fragment-vector capacity growths, split fragments.
+    thread_local! {
+        static WORK: Cell<[usize; 5]> = const { Cell::new([0; 5]) };
+        static LEGACY: Cell<bool> = const { Cell::new(false) };
+        static COUNTING: Cell<bool> = const { Cell::new(true) };
+    }
+    pub(crate) fn record(index: usize, amount: usize) {
+        if !COUNTING.with(Cell::get) { return; }
+        WORK.with(|work| { let mut counts = work.get(); counts[index] += amount; work.set(counts); });
+    }
+    pub(crate) fn legacy_enabled() -> bool { LEGACY.with(Cell::get) }
+    pub(crate) fn without_counting<R>(run: impl FnOnce() -> R) -> R {
+        struct Restore(bool);
+        impl Drop for Restore { fn drop(&mut self) { COUNTING.with(|flag| flag.set(self.0)); } }
+        let _restore = Restore(COUNTING.with(|flag| flag.replace(false)));
+        run()
+    }
+    pub(crate) fn with_legacy<R>(legacy: bool, run: impl FnOnce() -> R) -> (R, [usize; 5]) {
+        struct Restore(bool, [usize; 5]);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                LEGACY.with(|flag| flag.set(self.0));
+                WORK.with(|work| work.set(self.1));
+            }
+        }
+        let _restore = Restore(LEGACY.with(|flag| flag.replace(legacy)), WORK.with(|work| work.replace([0; 5])));
+        let result = run();
+        (result, WORK.with(Cell::get))
+    }
+    pub(crate) fn old_collapse(text: &str) -> String {
+        if !COUNTING.with(Cell::get) {
+            return text.split_whitespace().collect::<Vec<_>>().join(" ");
+        }
+        let mut words = Vec::new();
+        for word in text.split_whitespace() {
+            let capacity = words.capacity();
+            words.push(word);
+            record(3, usize::from(words.capacity() != capacity));
+            record(4, 1);
+        }
+        words.join(" ")
+    }
+    fn old_label(option: &WebCore) -> String {
+        if let Some(label) = option.attributes.get("label") {
+            if !label.is_empty() { return label.clone(); }
+        }
+        fn text(node: &WebCore, out: &mut String) {
+            if node.tag == "#text" { out.push_str(&node.text); }
+            for child in &node.children { text(child, out); }
+        }
+        let mut out = String::new();
+        text(option, &mut out);
+        out.split_whitespace().collect::<Vec<_>>().join(" ")
+    }
+    #[test]
+    fn select_option_iteration_label_preserves_old_formatter_and_capacity() {
+        let corpus = ["", " \t\r\n", "one", "  one\t two\nthree ",
+            "\u{a0}one\u{2003}two\u{2028}three\u{3000}", "a\u{200b}b", "\u{754c} \u{e9}"];
+        for text in corpus {
+            for label in [None, Some(""), Some("  explicit\t label  ")] {
+                let mut option = WebCore::new("option");
+                if let Some(label) = label { option.attributes.insert("label", label); }
+                let mut first = WebCore::new("#text");
+                first.text = text.into();
+                let mut nested = WebCore::new("span");
+                let mut last = WebCore::new("#text");
+                last.text = "\n nested\t tail ".into();
+                nested.children.push(last);
+                option.children.extend([first, nested]);
+                let expected = old_label(&option);
+                let (actual, work) = with_legacy(false, || option_label(&option));
+                let (legacy, old_work) = with_legacy(true, || option_label(&option));
+                assert_eq!(actual, expected, "text={text:?} label={label:?}");
+                assert_eq!(legacy, expected);
+                assert_eq!(actual.capacity(), expected.capacity());
+                assert_eq!(work[3], old_work[3]);
+                assert_eq!(work[4], old_work[4]);
+                if label.is_none_or(str::is_empty) { assert!(old_work[3] > 0); }
+            }
+        }
+    }
+    #[test]
+    fn select_option_iteration_huge_whitespace_retains_only_normalized_capacity() {
+        let padding = "\u{2003} \t\n".repeat(128 * 1024);
+        for middle in ["", "x", "x y", "\u{754c}"] {
+            let mut option = WebCore::new("option");
+            let mut text = WebCore::new("#text");
+            text.text = format!("{padding}{middle}{padding}");
+            option.children.push(text);
+            let expected = old_label(&option);
+            let (actual, work) = with_legacy(false, || option_label(&option));
+            assert_eq!(actual, expected);
+            assert_eq!(actual.capacity(), expected.capacity(), "middle={middle:?}");
+            if middle.is_empty() {
+                assert_eq!(actual.capacity(), 0);
+                assert_eq!(work[3], 0); assert_eq!(work[4], 0);
+            } else {
+                assert!(work[3] > 0, "unchanged formatter still allocates its fragment vector");
+                assert!(actual.capacity() <= 3, "tiny normalized result must not retain source-sized capacity");
+            }
+        }
+    }
+    #[test]
+    fn select_option_iteration_canonical_walk_preserves_boundaries_and_states() {
+        fn node(tag: &str, id: u32, children: Vec<WebCore>) -> WebCore {
+            let mut node = WebCore::new(tag); node.node_id = id; node.children = children; node
+        }
+        let mut group = node("optgroup", 10, vec![
+            node("option", 2, vec![]),
+            node("span", 11, vec![node("option", 3, vec![])]),
+            node("optgroup", 12, vec![node("option", 99, vec![])]),
+        ]);
+        group.attributes.insert("disabled", "");
+        group.children[0].attributes.insert("hidden", "");
+        let select = node("select", 1, vec![group,
+            node("div", 20, vec![node("option", 4, vec![])]),
+            node("select", 21, vec![node("option", 98, vec![])]),
+            node("datalist", 22, vec![node("option", 97, vec![])]),
+            node("hr", 23, vec![node("option", 96, vec![])]),
+        ]);
+        let (old, old_work) = with_legacy(true, || list_of_options(&select).into_iter().map(|o| o.node_id).collect::<Vec<_>>());
+        let (new, work) = with_legacy(false, || {
+            let mut found = Vec::new();
+            for_each_option(&select, &mut |option, disabled| found.push((option.node_id, disabled)));
+            found
+        });
+        assert_eq!(old, vec![2, 3, 4]);
+        assert_eq!(new, vec![(2, true), (3, true), (4, false)]);
+        assert_eq!(new.iter().map(|item| item.0).collect::<Vec<_>>(), old);
+        assert_eq!(work[0], 0); assert_eq!(work[1], 0);
+        assert_eq!(old_work[0], 1); assert!(old_work[1] > 0);
+        assert_eq!(work[2], old_work[2]);
     }
 }
 
@@ -967,6 +1178,16 @@ mod tests {
             n.attributes.insert((*k), (*v));
         }
         n
+    }
+
+    #[test]
+    fn text_sanitization_preserves_unicode_and_does_not_strip_textarea_lines() {
+        for input_type in ["", "TEXT", "search", "tel", "password", "unknown"] {
+            let input = el("input", &[("type", input_type)]);
+            assert_eq!(sanitize_input_value(&input, "界\r\nvalue\n"), Some("界value".into()));
+            assert_eq!(sanitize_input_value(&input, "unchanged"), None);
+        }
+        assert_eq!(sanitize_input_value(&el("textarea", &[]), "first\nsecond"), None);
     }
 
     #[test]
@@ -1134,6 +1355,17 @@ mod tests {
         assert!(!is_valid_floating_point("+50"));
         assert!(!is_valid_floating_point("1e"));
         assert!(!is_valid_floating_point("Infinity"));
+    }
+
+    #[test]
+    fn bounded_non_negative_integers_keep_html_syntax_without_overflow() {
+        for (input, expected) in [(" +2 columns", Some(2)), ("-0", Some(0)),
+            ("-2", None), ("+", None), ("", None), ("words", None),
+            ("999999999999999999999999999999999999999999999999999999999999", Some(1000))] {
+            assert_eq!(parse_bounded_non_negative_integer(input, 1000), expected, "{input}");
+        }
+        assert_eq!(parse_bounded_non_negative_integer("1", 0), Some(0));
+        assert_eq!(parse_bounded_non_negative_integer("-1", 0), None);
     }
 
     #[test]

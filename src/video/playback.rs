@@ -10,6 +10,12 @@ const POLL: Duration = Duration::from_millis(5);
 const AUDIO_LEAD: f32 = 0.08;
 const VIDEO_LEAD: f32 = 0.5;
 
+fn video_frame_needs_pacing(control: &Control, first: bool, timestamp: f32) -> bool {
+    // The first eligible picture must be preparable before a host can release startup.
+    !first && (control.paused() || !control.video_visible()
+        || timestamp > control.time() + VIDEO_LEAD)
+}
+
 #[cfg(test)]
 #[path = "../../tests/media_audio/playback_verification.rs"]
 mod verification_tests;
@@ -27,9 +33,16 @@ pub(crate) struct Control {
     completed: AtomicU64,
     audio_clock: AtomicU64,
     audio_disabled: AtomicBool,
+    video_visible: AtomicBool,
 }
 
 impl Control {
+    pub(crate) fn set_video_visible(&self, visible: bool) {
+        self.video_visible.store(visible, Ordering::Release);
+    }
+    pub(crate) fn video_visible(&self) -> bool {
+        self.video_visible.load(Ordering::Acquire)
+    }
     pub(crate) fn cancelled(&self) -> bool { self.cancelled.load(Ordering::Acquire) }
     pub(crate) fn generation(&self) -> u64 { self.generation.load(Ordering::Acquire) }
     pub(crate) fn time(&self) -> f32 {
@@ -124,6 +137,14 @@ pub(crate) struct PcmSender {
 }
 
 impl Playback {
+    /// Hold the transport, not DOM play intent. Paused workers can prepare one preview.
+    pub(crate) fn update_with_presentation_gate(&mut self, time: f32, paused: bool,
+        muted: bool, volume: f32, looping: bool, rate: f32, seek_revision: u64,
+        awaiting_presentation: bool) -> bool
+    {
+        self.update(time, paused || awaiting_presentation, muted, volume, looping, rate, seek_revision)
+    }
+
     pub(crate) fn new(time: f32) -> (Self, PcmSender) {
         let control = Arc::new(Control {
             cancelled: AtomicBool::new(false), paused: AtomicBool::new(true),
@@ -133,6 +154,7 @@ impl Playback {
             completed: AtomicU64::new(0),
             audio_clock: AtomicU64::new(u64::from(f32::NAN.to_bits())),
             audio_disabled: AtomicBool::new(false),
+            video_visible: AtomicBool::new(true),
         });
         let (tx, rx) = mpsc::sync_channel(8);
         let worker = control.clone();
@@ -202,9 +224,24 @@ pub(crate) enum VideoUpdate {
 #[path = "playback_parallel.rs"]
 mod parallel;
 
+#[path = "playback_audio.rs"]
+mod audio;
+
 #[path = "playback_mp4.rs"]
 mod mp4;
 
+#[path = "hls_source.rs"]
+mod hls_source;
+#[path = "playback_hls.rs"]
+mod hls;
+
+pub(crate) fn decode_hls(control: Arc<Control>, pcm: PcmSender, url: &str,
+    emit: impl FnMut(VideoUpdate, &AtomicBool) -> bool + Send)
+{
+    hls::decode_hls(control, pcm, url, emit);
+}
+
+#[cfg(test)]
 pub(crate) fn decode_mp4(
     control: Arc<Control>, pcm: PcmSender,
     open: impl FnMut() -> Option<Box<dyn std::io::Read + Send>>,
@@ -213,12 +250,27 @@ pub(crate) fn decode_mp4(
     mp4::decode_mp4(control, pcm, open, emit);
 }
 
+pub(crate) fn decode_mp4_url(
+    control: Arc<Control>, pcm: PcmSender, url: &str,
+    emit: impl FnMut(VideoUpdate, &AtomicBool) -> bool + Send,
+) {
+    mp4::decode_mp4_url(control, pcm, url, emit);
+}
+
 pub(crate) fn decode_webm(
     control: Arc<Control>, pcm: PcmSender,
     open: impl FnMut() -> Option<Box<dyn std::io::Read + Send>>,
     emit: impl FnMut(VideoUpdate, &AtomicBool) -> bool + Send,
 ) {
     parallel::decode_webm(control, pcm, open, emit);
+}
+
+pub(crate) fn decode_wav(
+    control: Arc<Control>, pcm: PcmSender,
+    open: impl FnMut() -> Option<Box<dyn std::io::Read + Send>>,
+    emit: impl FnMut(VideoUpdate, &AtomicBool) -> bool + Send,
+) {
+    audio::decode_audio_stream(control, pcm, open, webmedia::audio::wav::WavStream::new, emit);
 }
 
 trait Output {
@@ -542,6 +594,7 @@ mod tests {
             completed: AtomicU64::new(0),
             audio_clock: AtomicU64::new(u64::from(f32::NAN.to_bits())),
             audio_disabled: AtomicBool::new(false),
+            video_visible: AtomicBool::new(true),
         })
     }
 
@@ -835,6 +888,74 @@ mod tests {
         assert_eq!(state.lock().unwrap().volumes.last(), Some(&0.25));
         drop(tx);
         worker.join().unwrap().unwrap();
+    }
+
+    #[test]
+    fn presentation_gate_holds_delayed_clock_and_pcm_until_release() {
+        let mut control = control();
+        let initial = Arc::get_mut(&mut control).unwrap();
+        initial.origin = Instant::now() - Duration::from_secs(5);
+        initial.paused.store(true, Ordering::Release);
+        initial.rate.store(1.0f32.to_bits(), Ordering::Release);
+        let mut playback = Playback { control: control.clone(), last_seek_revision: 0, last_rate: 1.0 };
+        playback.update_with_presentation_gate(0.0, false, true, 1.0, false, 1.0, 0, true);
+        let (tx, rx) = mpsc::sync_channel(8);
+        let state = Arc::new(Mutex::new(State::default()));
+        let result = state.clone();
+        let worker_control = control.clone();
+        let worker = std::thread::spawn(move || run_output(worker_control, rx, |_, _| Ok(Fake(result.clone()))));
+        tx.send(packet(0, 0.0, 0.5)).unwrap();
+        until(|| state.lock().unwrap().pauses.last() == Some(&true));
+        std::thread::sleep(Duration::from_millis(30));
+        assert_eq!(control.time(), 0.0);
+        assert_eq!(control.completed.load(Ordering::Acquire), 0);
+        assert!(state.lock().unwrap().pcm.is_empty());
+        assert!(!playback.update_with_presentation_gate(0.0, false, true, 1.0, false, 1.0, 0, false));
+        until(|| state.lock().unwrap().pcm.len() == 480);
+        assert_eq!(state.lock().unwrap().volumes.last(), Some(&0.0));
+        drop(tx);
+        worker.join().unwrap().unwrap();
+        assert!(control.time() < 0.1, "startup delay must not enter the media timeline");
+    }
+
+    #[test]
+    fn presentation_gate_preserves_seek_rate_and_pause_intent() {
+        let control = control();
+        let mut playback = Playback { control: control.clone(), last_seek_revision: 0, last_rate: 1.0 };
+        playback.update_with_presentation_gate(0.0, false, false, 1.0, false, 1.0, 0, true);
+        control.publish_audio_time(0, 4.0);
+        assert!(playback.update_with_presentation_gate(6.0, false, false, 1.0, false, 2.0, 1, true));
+        assert_eq!(control.time(), 6.0);
+        assert!(control.audio_time().is_none());
+        assert_eq!(f32::from_bits(control.rate.load(Ordering::Acquire)), 2.0);
+        playback.update_with_presentation_gate(6.0, true, false, 1.0, false, 2.0, 1, false);
+        assert!(control.paused());
+        assert_eq!(control.time(), 6.0);
+        playback.update_with_presentation_gate(6.0, false, false, 1.0, false, 2.0, 1, false);
+        assert!(!control.paused());
+        assert_eq!(control.generation(), 1, "gate release is not a seek");
+        assert!(control.time() >= 6.0 && control.time() < 6.5);
+    }
+
+    #[test]
+    fn first_video_preview_admission_ignores_pause_and_nonzero_pts() {
+        let control = control();
+        control.paused.store(true, Ordering::Release);
+        assert!(!video_frame_needs_pacing(&control, true, 9.0));
+        assert!(video_frame_needs_pacing(&control, false, 0.0));
+        assert!(video_frame_needs_pacing(&control, false, 9.0));
+        control.paused.store(false, Ordering::Release);
+        control.publish_audio_time(0, 6.0);
+        assert!(!video_frame_needs_pacing(&control, true, 67.0));
+        assert!(video_frame_needs_pacing(&control, false, 67.0));
+        assert!(!video_frame_needs_pacing(&control, false, 6.25));
+        control.video_visible.store(false, Ordering::Release);
+        assert!(!video_frame_needs_pacing(&control, true, 67.0), "hidden media still prepares a preview");
+        assert!(video_frame_needs_pacing(&control, false, 6.25));
+        assert!(!control.paused(), "visibility must not pause the media clock or audio");
+        assert_eq!(control.audio_time(), Some(6.0));
+        control.video_visible.store(true, Ordering::Release);
+        assert!(!video_frame_needs_pacing(&control, false, 6.25));
     }
 
     #[test]

@@ -14,8 +14,18 @@
 
 use crate::types::{Color, GradientDirection, Rect, TextTransform, TextUnderlinePosition};
 
+#[cfg(test)]
+#[path = "../tests/test_font_synthesis_transport.rs"]
+mod font_synthesis_transport_tests;
+
+#[cfg(test)]
+#[path = "../tests/test_control_text_paint_transport.rs"]
+mod control_text_paint_transport_tests;
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct PlaceholderTypography {
+    pub font_synthesis: webcanvas::fonts::FontSynthesis,
+    pub font_features: Option<std::sync::Arc<cosmic_text::FontFeatures>>,
     pub opacity: f32,
     pub font_size: f32,
     pub font_weight: u16,
@@ -27,8 +37,14 @@ pub struct PlaceholderTypography {
     pub letter_spacing: f32,
     pub word_spacing: f32,
     pub text_transform: TextTransform,
+    /// Paint-only overrides; absent colors use the control/pseudo currentColor.
+    pub text_fill_color: Option<Color>,
+    pub text_stroke_width: f32,
+    pub text_stroke_color: Option<Color>,
+    pub paint_order: crate::types::PaintOrder,
+    pub glyph_paint: Option<std::sync::Arc<GlyphPaint>>,
     pub decoration: TextDecoration,
-    pub shadow: Option<crate::types::TextShadow>,
+    pub shadow: std::sync::Arc<[crate::types::TextShadow]>,
     pub layout: Option<ControlTextLayout>,
 }
 
@@ -47,16 +63,31 @@ pub struct ControlTextSelection {
     pub foreground: Color,
 }
 
+#[derive(Clone, Debug, PartialEq)]
+pub struct NormalTextSelection {
+    /// Selection areas in the text command's untransformed document coordinates.
+    pub rects: std::sync::Arc<[Rect]>,
+    pub background: Color,
+    pub foreground: Color,
+}
+
 impl PlaceholderTypography {
     pub(crate) fn used_line_height(
         &self,
         fonts: &mut cosmic_text::FontSystem,
         minimum_normal: bool,
     ) -> f32 {
-        let normal = crate::layout::inline_layout::font_metrics(
+        let normal = crate::layout::inline_layout::font_metrics_for_attrs(
             Some(fonts),
             &self.font_family,
             self.font_size,
+            cosmic_text::Weight(self.font_weight),
+            match self.font_style {
+                1 => cosmic_text::Style::Italic,
+                2 => cosmic_text::Style::Oblique,
+                _ => cosmic_text::Style::Normal,
+            },
+            crate::layout::inline_layout::stretch_from_percent(self.font_stretch),
         )
         .2;
         if self.normal_line_height {
@@ -70,17 +101,86 @@ impl PlaceholderTypography {
 }
 
 #[derive(Clone, Debug, PartialEq)]
+pub struct GradientPaint {
+    pub rect: Rect,
+    pub gradient_type: u8,
+    pub angle: f32,
+    pub direction: GradientDirection,
+    pub radial_center_x: f32,
+    pub radial_center_y: f32,
+    pub radial_radius_x: f32,
+    pub radial_radius_y: f32,
+    pub stops: Vec<(Color, f32)>,
+}
+
+/// Immutable used glyph paint. Channel ownership is independent of whether
+/// that channel currently contributes visible pixels.
+#[derive(Clone, Debug, PartialEq)]
+pub struct GlyphPaint {
+    pub fill: Option<Color>,
+    pub fill_opacity: f32,
+    pub strokes: Option<std::sync::Arc<[GlyphStroke]>>,
+    pub stroke_opacity: f32,
+    pub order: crate::types::PaintOrder,
+    pub pending_fill: bool,
+    pub pending_stroke: bool,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct GlyphStroke {
+    pub geometry: std::sync::Arc<tiny_skia::Stroke>,
+    pub dash: Option<std::sync::Arc<GlyphDash>>,
+    pub color: Color,
+}
+
+/// Prepared once in CSS coordinates and shared by every stroke layer.
+#[derive(Debug, PartialEq)]
+pub struct GlyphDash {
+    pub(super) pattern: tiny_skia::StrokeDash,
+    interval_bytes: usize,
+}
+
+impl GlyphDash {
+    pub fn new(intervals: Vec<f32>, offset: f32) -> Option<Self> {
+        let interval_bytes = intervals.capacity().saturating_mul(std::mem::size_of::<f32>());
+        Some(Self { pattern: tiny_skia::StrokeDash::new(intervals, offset)?, interval_bytes })
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum BorderImageSource {
+    Raster(ImageRef),
+    Gradient(std::sync::Arc<GradientPaint>),
+}
+
+impl From<ImageRef> for BorderImageSource {
+    fn from(image: ImageRef) -> Self {
+        Self::Raster(image)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
 pub struct MaskPaintLayer {
     pub rect: Rect,
     pub no_clip: bool,
     pub origin: Rect,
     pub tile: Rect,
     pub data: Option<ImageRef>,
+    pub gradient: Option<std::sync::Arc<GradientPaint>>,
     pub luminance: bool,
     pub repeat_x_mode: u8,
     pub repeat_y_mode: u8,
     /// Operator applied to this layer over the composite of layers below it.
     pub composite: u8,
+}
+
+/// Coordinate space for background image sampling, independent of clipping.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub enum BackgroundPaintSpace {
+    #[default]
+    Scroll,
+    Viewport,
+    Local { node_id: u32, scroll_x: f32, scroll_y: f32 },
 }
 
 /// A single paint command in the display list.
@@ -94,6 +194,15 @@ pub enum PaintCmd {
         radius_y: [f32; 4],
     },
 
+    /// A local background color whose painting area moves with its scroll owner.
+    BackgroundColor {
+        rect: Rect,
+        color: Color,
+        radius: [f32; 4],
+        radius_y: [f32; 4],
+        space: BackgroundPaintSpace,
+    },
+
     /// Draw a border on a rectangle.
     Border {
         rect: Rect,
@@ -105,7 +214,7 @@ pub enum PaintCmd {
         opacity: f32,
     },
 
-    /// Draw a decoded CSS border-image source clipped to the border ring.
+    /// Draw a CSS image source through its nine border-image regions.
     BorderImage {
         rect: Rect,
         widths: [f32; 4],
@@ -113,11 +222,14 @@ pub enum PaintCmd {
         repeat_x_mode: u8, // 0=stretch, 1=repeat, 2=space, 3=round
         repeat_y_mode: u8, // 0=stretch, 1=repeat, 2=space, 3=round
         fill_center: bool,
-        data: ImageRef,
+        data: BorderImageSource,
     },
 
     /// Draw a text run at a position.
     Text {
+        font_synthesis: webcanvas::fonts::FontSynthesis,
+        font_features: Option<std::sync::Arc<cosmic_text::FontFeatures>>,
+        selection: Option<NormalTextSelection>,
         x: f32,
         y: f32,
         text: String,
@@ -136,7 +248,10 @@ pub enum PaintCmd {
 
     /// A CSS gradient painted through descendant text glyphs.
     PushTextGradient {
+        space: BackgroundPaintSpace,
         rect: Rect,
+        /// Physical owner coverage, independent of image attachment/position.
+        clip: Rect,
         background_color: Color,
         gradient_type: u8,
         angle: f32,
@@ -148,6 +263,12 @@ pub enum PaintCmd {
         stops: Vec<(Color, f32)>,
     },
     PopTextGradient,
+
+    /// Glyph outline paint, scoped independently from decoration and fill.
+    PushTextStroke { width: f32, color: Color, stroke_first: bool },
+    PopTextStroke,
+    PushGlyphPaint { paint: std::sync::Arc<GlyphPaint> },
+    PopGlyphPaint,
 
     /// Draw an image (RGBA data) at a position.
     Image {
@@ -259,9 +380,11 @@ pub enum PaintCmd {
 
     /// Draw a linear or radial gradient.
     Gradient {
-        /// The background POSITIONING area — `background-origin`, initially the
-        /// padding box. The gradient's geometry is derived from this rect.
+        space: BackgroundPaintSpace,
+        /// One positioned gradient image tile, after background-size/position.
         rect: Rect,
+        /// Background positioning area used for space/round tile distribution.
+        container: Rect,
         /// The background PAINTING area — `background-clip`, initially the
         /// border box. Only the part of the gradient inside this rect is drawn,
         /// which is a different box from `rect` whenever the two properties
@@ -285,7 +408,8 @@ pub enum PaintCmd {
         blend_mode: u8,
     },
 
-    /// Draw an outline (CSS outline property).
+    /// Draw an outline within its outer ink bounds; offset is already
+    /// included in rect/radii and retained for diagnostics.
     Outline {
         rect: Rect,
         width: f32,
@@ -301,6 +425,7 @@ pub enum PaintCmd {
         rect: Rect,
         color: Color,
         mode: u8, // 1=both, 2=horizontal, 3=vertical
+        from_left: bool,
     },
 
     /// Draw a horizontal line (for <hr>).
@@ -312,6 +437,8 @@ pub enum PaintCmd {
 
     /// List marker: 0=disc, 1=circle, 2=square, 3=text, 4=image URL in `text`.
     ListMarker {
+        font_synthesis: webcanvas::fonts::FontSynthesis,
+        font_features: Option<std::sync::Arc<cosmic_text::FontFeatures>>,
         marker_type: u8,
         text_align: crate::types::TextAlign,
         x: f32,
@@ -329,6 +456,8 @@ pub enum PaintCmd {
 
     /// Form element placeholder — the replay function handles rendering.
     FormElement {
+        progress_animation: Option<crate::types::native_progress::ProgressAnimationSample>,
+        font_synthesis: webcanvas::fonts::FontSynthesis,
         tag: String,
         input_type: String,
         rect: Rect,
@@ -339,22 +468,27 @@ pub enum PaintCmd {
         font_family: String,
         color: Color,
         text_indent: f32,
+        accent_color: Option<Color>,
         text_align: crate::types::TextAlign,
         direction: crate::types::Direction,
         placeholder_color: Color,
         value_typography: Option<Box<PlaceholderTypography>>,
         placeholder_typography: Option<PlaceholderTypography>,
+        file_button_typography: Option<Box<PlaceholderTypography>>,
         file_button_color: Color,
         file_button_background: Color,
         file_button_font_size: f32,
         file_button_font_weight: u16,
         file_button_font_family: String,
+        file_button_font_features: Option<std::sync::Arc<cosmic_text::FontFeatures>>,
+        file_button_font_synthesis: webcanvas::fonts::FontSynthesis,
         checked: bool,
         value: String,
         placeholder: String,
         input_cursor: usize,
         text_selection: Option<ControlTextSelection>,
         appearance_none: bool,
+        slider_orientation: crate::types::SliderOrientation,
         /// The control's writing mode is VERTICAL (`vertical-rl`/`vertical-lr`).
         ///
         /// A form control is laid out along its INLINE axis, and a vertical
@@ -385,6 +519,8 @@ pub enum PaintCmd {
 
     /// Draw a text shadow (separate from main text for layering).
     TextShadow {
+        font_synthesis: webcanvas::fonts::FontSynthesis,
+        font_features: Option<std::sync::Arc<cosmic_text::FontFeatures>>,
         x: f32,
         y: f32,
         text: String,
@@ -403,6 +539,7 @@ pub enum PaintCmd {
 
     /// Background image with positioning/sizing metadata.
     BackgroundImage {
+        space: BackgroundPaintSpace,
         /// The background POSITIONING area — `background-origin`, initially the
         /// padding box. The builder has already resolved `pos_x`/`pos_y` and
         /// `draw_w`/`draw_h` against it, so the painter reads it only for
@@ -440,6 +577,14 @@ pub enum PaintCmd {
 }
 
 /// Text decoration info for a text run.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum DecorationThicknessSource {
+    #[default]
+    Length,
+    FirstAvailableFont,
+    OwnerFont,
+}
+
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct TextDecoration {
     pub underline: bool,
@@ -448,9 +593,28 @@ pub struct TextDecoration {
     pub color: Color,
     pub style: u8, // 0=solid, 1=double, 2=dotted, 3=dashed, 4=wavy
     pub thickness: f32,
-    pub underline_offset: f32,
+    /// The numeric width is the auto fallback until the selected face is available.
+    pub thickness_source: DecorationThicknessSource,
+    /// None is the UA's automatic offset; explicit zero and negative lengths are retained.
+    pub underline_offset: Option<f32>,
     pub underline_position: TextUnderlinePosition,
     pub skip_ink: bool,
+}
+
+impl TextDecoration {
+    pub(crate) fn thickness_source(style: &crate::types::ComputedStyle) -> DecorationThicknessSource {
+        if !style.rare().text_decoration_from_font { DecorationThicknessSource::Length }
+        else if style.text_decoration_thickness.is_auto() { DecorationThicknessSource::FirstAvailableFont }
+        else { DecorationThicknessSource::OwnerFont }
+    }
+    pub(crate) fn resolve_underline_offset(
+        value: &crate::types::CssLength,
+        font_px: f32,
+        context: crate::types::TransformCtx,
+    ) -> Option<f32> {
+        (!value.is_auto()).then(|| value.resolve_vp(font_px, font_px, context.root_font_px,
+            context.viewport_w, context.viewport_h))
+    }
 }
 
 /// Reference to image data — avoids cloning large pixel buffers.
@@ -460,6 +624,55 @@ pub enum ImageRef {
     Owned(Vec<u8>, u32, u32), // (rgba_data, width, height)
     /// Shared reference via Arc (for large images).
     Shared(std::sync::Arc<Vec<u8>>, u32, u32),
+    /// Sampling policy is retained with the payload across tiles and paint fragments.
+    Sampling { image: Box<ImageRef>, rendering: crate::types::ImageRendering },
+}
+
+impl ImageRef {
+    pub fn parts(&self) -> (&[u8], u32, u32) {
+        match self {
+            Self::Owned(bytes, width, height) => (bytes, *width, *height),
+            Self::Shared(bytes, width, height) => (bytes, *width, *height),
+            Self::Sampling { image, .. } => image.parts(),
+        }
+    }
+
+    pub fn dimensions(&self) -> (u32, u32) {
+        let (_, width, height) = self.parts();
+        (width, height)
+    }
+
+    pub(crate) fn shared_parts(&self) -> Option<(&std::sync::Arc<Vec<u8>>, u32, u32)> {
+        match self {
+            Self::Shared(bytes, width, height) => Some((bytes, *width, *height)),
+            Self::Owned(..) => None,
+            Self::Sampling { image, .. } => image.shared_parts(),
+        }
+    }
+
+    pub(crate) fn shared_parts_mut(&mut self) -> Option<(&mut std::sync::Arc<Vec<u8>>, &mut u32, &mut u32)> {
+        match self {
+            Self::Shared(bytes, width, height) => Some((bytes, width, height)),
+            Self::Owned(..) => None,
+            Self::Sampling { image, .. } => image.shared_parts_mut(),
+        }
+    }
+
+    pub fn rendering(&self) -> crate::types::ImageRendering {
+        match self {
+            Self::Sampling { rendering, .. } => *rendering,
+            _ => crate::types::ImageRendering::Auto,
+        }
+    }
+
+    pub fn with_rendering(self, rendering: crate::types::ImageRendering) -> Self {
+        let image = match self {
+            Self::Sampling { image, .. } => *image,
+            image => image,
+        };
+        if rendering == crate::types::ImageRendering::Auto { image }
+        else { Self::Sampling { image: Box::new(image), rendering } }
+    }
 }
 
 /// A display list — ordered sequence of paint commands.
@@ -530,7 +743,7 @@ impl DisplayList {
                 PaintCmd::BeginStackingContext { node_id, .. } => {
                     stacking_ids.push(*node_id);
                 }
-                PaintCmd::FillRect { rect, .. } => {
+                PaintCmd::FillRect { rect, .. } | PaintCmd::BackgroundColor { rect, .. } => {
                     if rect.contains(x, y) {
                         // Return the most recent stacking context node_id
                         if let Some(&id) = stacking_ids.last() {
@@ -558,6 +771,19 @@ pub struct DisplayListMemoryEstimate {
 }
 
 impl DisplayListMemoryEstimate {
+    pub(super) fn for_commands(commands: &[PaintCmd]) -> Self {
+        let mut estimate = Self {
+            commands: commands.len(),
+            inline_command_bytes: commands.len().saturating_mul(std::mem::size_of::<PaintCmd>()),
+            ..Default::default()
+        };
+        let mut seen = std::collections::HashSet::new();
+        for command in commands {
+            estimate.add_command(command, &mut seen);
+        }
+        estimate
+    }
+
     pub fn total_bytes(self) -> usize {
         self.inline_command_bytes.saturating_add(self.heap_bytes)
     }
@@ -568,6 +794,7 @@ impl DisplayListMemoryEstimate {
         seen_shared_images: &mut std::collections::HashSet<usize>,
     ) {
         match cmd {
+            PaintCmd::PushGlyphPaint { paint } => self.add_glyph_paint(paint, seen_shared_images),
             PaintCmd::Text {
                 text, font_family, ..
             }
@@ -578,13 +805,36 @@ impl DisplayListMemoryEstimate {
                 self.add_string(font_family);
             }
             PaintCmd::Image { data, .. }
-            | PaintCmd::BorderImage { data, .. }
             | PaintCmd::PushMask { data, .. }
             | PaintCmd::BackgroundImage { data, .. } => self.add_image(data, seen_shared_images),
+            PaintCmd::BorderImage { data, .. } => match data {
+                BorderImageSource::Raster(image) => self.add_image(image, seen_shared_images),
+                BorderImageSource::Gradient(gradient) => {
+                    self.heap_bytes = self.heap_bytes.saturating_add(std::mem::size_of::<GradientPaint>());
+                    self.add_vec_bytes(gradient.stops.capacity()
+                        .saturating_mul(std::mem::size_of::<(Color, f32)>()));
+                }
+            },
             PaintCmd::PushMaskGroup { layers } => {
+                self.add_vec_bytes(
+                    layers
+                        .capacity()
+                        .saturating_mul(std::mem::size_of::<MaskPaintLayer>()),
+                );
                 for layer in layers {
                     if let Some(data) = &layer.data {
                         self.add_image(data, seen_shared_images);
+                    }
+                    if let Some(gradient) = &layer.gradient {
+                        self.heap_bytes = self
+                            .heap_bytes
+                            .saturating_add(std::mem::size_of::<GradientPaint>());
+                        self.add_vec_bytes(
+                            gradient
+                                .stops
+                                .capacity()
+                                .saturating_mul(std::mem::size_of::<(Color, f32)>()),
+                        );
                     }
                 }
             }
@@ -636,6 +886,7 @@ impl DisplayListMemoryEstimate {
                 font_family,
                 value_typography,
                 placeholder_typography,
+                file_button_typography,
                 file_button_font_family,
                 value,
                 placeholder,
@@ -651,9 +902,17 @@ impl DisplayListMemoryEstimate {
                         .heap_bytes
                         .saturating_add(std::mem::size_of::<PlaceholderTypography>());
                     self.add_string(&typography.font_family);
+                    if let Some(paint) = &typography.glyph_paint { self.add_glyph_paint(paint, seen_shared_images); }
                 }
                 if let Some(typography) = placeholder_typography {
                     self.add_string(&typography.font_family);
+                    if let Some(paint) = &typography.glyph_paint { self.add_glyph_paint(paint, seen_shared_images); }
+                }
+                if let Some(typography) = file_button_typography {
+                    self.heap_bytes = self.heap_bytes
+                        .saturating_add(std::mem::size_of::<PlaceholderTypography>());
+                    self.add_string(&typography.font_family);
+                    if let Some(paint) = &typography.glyph_paint { self.add_glyph_paint(paint, seen_shared_images); }
                 }
                 self.add_string(file_button_font_family);
                 self.add_string(value);
@@ -695,12 +954,38 @@ impl DisplayListMemoryEstimate {
         self.heap_bytes = self.heap_bytes.saturating_add(bytes);
     }
 
+    fn add_glyph_paint(&mut self, paint: &std::sync::Arc<GlyphPaint>,
+        seen: &mut std::collections::HashSet<usize>) {
+        if !seen.insert(std::sync::Arc::as_ptr(paint) as usize) { return; }
+        self.heap_bytes = self.heap_bytes.saturating_add(std::mem::size_of::<GlyphPaint>());
+        if let Some(layers) = &paint.strokes {
+            if !seen.insert(layers.as_ptr() as usize) { return; }
+            self.add_vec_bytes(std::mem::size_of_val(layers.as_ref()));
+            for layer in layers.iter() {
+                if seen.insert(std::sync::Arc::as_ptr(&layer.geometry) as usize) {
+                    self.heap_bytes = self.heap_bytes.saturating_add(std::mem::size_of::<tiny_skia::Stroke>());
+                }
+                if let Some(dash) = &layer.dash {
+                    if seen.insert(std::sync::Arc::as_ptr(dash) as usize) {
+                        self.add_vec_bytes(std::mem::size_of::<GlyphDash>()
+                            .saturating_add(dash.interval_bytes));
+                    }
+                }
+            }
+        }
+    }
+
     fn add_image(
         &mut self,
         image: &ImageRef,
         seen_shared_images: &mut std::collections::HashSet<usize>,
     ) {
         let bytes = match image {
+            ImageRef::Sampling { image, .. } => {
+                self.add_vec_bytes(std::mem::size_of::<ImageRef>());
+                self.add_image(image, seen_shared_images);
+                return;
+            }
             ImageRef::Owned(data, _, _) => data.capacity(),
             ImageRef::Shared(data, _, _) => {
                 let ptr = std::sync::Arc::as_ptr(data) as usize;

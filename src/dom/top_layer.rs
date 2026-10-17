@@ -5,6 +5,16 @@
 
 use crate::types::Document;
 
+#[cfg(test)]
+thread_local! {
+    static POINTER_HIT_SAMPLES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(crate) fn pointer_hit_samples() -> usize {
+    POINTER_HIT_SAMPLES.with(std::cell::Cell::get)
+}
+
 // ─── The top layer, and the popover API (HTML §6.12, CSS Position §6) ───────
 //
 // One ordered list on the document plus a mirror field on each node, written
@@ -23,10 +33,21 @@ use crate::types::Document;
 // popover opening (measured — `:popover-open` stays false afterwards).
 
 impl Document {
+    #[cfg(test)]
     pub(crate) fn pointer_root(
         &self,
         point: (f32, f32),
         button: u8,
+    ) -> Option<&crate::types::WebCore> {
+        let context = crate::layout::hit_test::HitTestContext::for_document(self);
+        self.pointer_root_with_context(point, button, &context)
+    }
+
+    fn pointer_root_with_context(
+        &self,
+        point: (f32, f32),
+        button: u8,
+        context: &crate::layout::hit_test::HitTestContext,
     ) -> Option<&crate::types::WebCore> {
         let scroll = (self.scroll_x, self.scroll_y);
         for id in self.top_layer.iter().rev() {
@@ -34,8 +55,14 @@ impl Document {
                 continue;
             };
             if !self.is_inert(*id)
-                && crate::layout::hit_test::point_to_hit_scrolled(node, point, scroll, button)
-                    .is_some()
+                && crate::layout::hit_test::point_to_hit_scrolled_with_context(
+                    node,
+                    point,
+                    scroll,
+                    button,
+                    Some(context),
+                )
+                .is_some()
             {
                 return Some(node);
             }
@@ -47,24 +74,32 @@ impl Document {
         &self,
         point: (f32, f32),
         button: u8,
-    ) -> Option<crate::layout::hit_test::HitResult> {
-        let hit = crate::layout::hit_test::point_to_hit_scrolled(
-            self.pointer_root(point, button)?,
-            point,
-            (self.scroll_x, self.scroll_y),
-            button,
-        )?;
-        (!self.is_inert(hit.node_id)).then_some(hit)
+    ) -> Option<u32> {
+        #[cfg(test)]
+        POINTER_HIT_SAMPLES.with(|count| count.set(count.get() + 1));
+        let _profile = crate::profile::span(crate::profile::Phase::InputHitTest);
+        let context = {
+            let _profile = crate::profile::span(crate::profile::Phase::InputHitContext);
+            crate::layout::hit_test::HitTestContext::for_document(self)
+        };
+        let target = {
+            let _profile = crate::profile::span(crate::profile::Phase::InputHitTraversal);
+            crate::layout::hit_test::pointer_target_scrolled_with_context(
+                self.pointer_root_with_context(point, button, &context)?,
+                point,
+                (self.scroll_x, self.scroll_y),
+                button,
+                Some(&context),
+            )?
+        };
+        let _profile = crate::profile::span(crate::profile::Phase::InputInertFilter);
+        (!self.is_inert(target)).then_some(target)
     }
 
+    #[cfg(test)]
     pub(crate) fn pointer_link(&self, point: (f32, f32), button: u8) -> Option<String> {
-        self.pointer_hit(point, button)?;
-        crate::layout::hit_test::hit_test_link_scrolled(
-            self.pointer_root(point, button)?,
-            point,
-            (self.scroll_x, self.scroll_y),
-            button,
-        )
+        let target = self.pointer_hit(point, button)?;
+        crate::layout::hit_test::link_for_pointer_target(&self.root, target)
     }
 
     /// Put `id` into the top layer, or move it to the top if already there.

@@ -5,6 +5,11 @@
 use super::*;
 use crate::css::*;
 use crate::types::*;
+use crate::images::supports_image_mime_type as supported_image_type;
+
+#[cfg(test)]
+#[path = "post_process_change_tests.rs"]
+mod post_process_change_tests;
 
 pub(crate) fn collapse_whitespace(s: &str) -> String {
     // Collapse any run of ASCII whitespace (including newlines) to a single space.
@@ -39,27 +44,21 @@ pub(crate) fn parse_srcset_url_for(
     viewport_h: f32,
     device_pixel_ratio: f32,
 ) -> Option<String> {
-    let candidates = parse_srcset_candidates(srcset);
+    let mut candidates = parse_srcset_candidates(srcset);
     if candidates.is_empty() {
         return None;
     }
 
     let dpr = device_pixel_ratio.max(0.01);
     if candidates.iter().any(|c| c.width.is_some()) {
-        let source_size = parse_sizes_width(sizes, viewport_w, viewport_h);
-        let target = source_size * dpr;
-        return candidates
-            .iter()
-            .filter_map(|c| c.width.map(|w| (c, w)))
-            .filter(|(_, w)| *w >= target)
-            .min_by(|(_, a), (_, b)| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal))
-            .or_else(|| {
-                candidates
-                    .iter()
-                    .filter_map(|c| c.width.map(|w| (c, w)))
-                    .max_by(|(_, a), (_, b)| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal))
-            })
-            .map(|(c, _)| c.url.clone());
+        let source_size = parse_sizes_width(sizes, viewport_w, viewport_h, device_pixel_ratio);
+        // Normalize each width descriptor independently. Descriptorless
+        // candidates retain their 1x density, even alongside width candidates.
+        for candidate in &mut candidates {
+            if let Some(width) = candidate.width {
+                candidate.density = Some(width / source_size);
+            }
+        }
     }
 
     candidates
@@ -77,6 +76,29 @@ pub(crate) fn parse_srcset_url_for(
             }
         })
         .map(|c| c.url.clone())
+}
+
+pub(crate) fn responsive_image_preload_source(
+    attrs: &crate::dom::attrs::AttrMap,
+    base_url: &str,
+    viewport_w: f32,
+    viewport_h: f32,
+    device_pixel_ratio: f32,
+) -> Option<String> {
+    if !attrs.get("rel").is_some_and(|rel| rel.split_ascii_whitespace()
+        .any(|part| part.eq_ignore_ascii_case("preload")))
+        || !attrs.get("as").is_some_and(|kind| kind.eq_ignore_ascii_case("image"))
+        || attrs.get("media").is_some_and(|media|
+            !crate::css::evaluate_media_for_device_pixel_ratio(media, viewport_w, viewport_h, device_pixel_ratio))
+        || attrs.get("type").is_some_and(|kind| !kind.is_empty() && !supported_image_type(kind))
+    {
+        return None;
+    }
+    let srcset = attrs.get("imagesrcset")?;
+    let source = parse_srcset_url_for(srcset, attrs.get("imagesizes").map(String::as_str),
+        viewport_w, viewport_h, device_pixel_ratio)
+        .or_else(|| attrs.get("href").cloned())?;
+    Some(resolve_url(&source, base_url))
 }
 
 const IMAGE_FALLBACK_SOURCE_ATTRS: &[&str] = &[
@@ -136,11 +158,11 @@ struct SrcsetCandidate {
 fn parse_srcset_candidates(srcset: &str) -> Vec<SrcsetCandidate> {
     let mut candidates = Vec::new();
     for entry in split_srcset_entries(srcset) {
-        let entry = entry.trim();
+        let entry = entry.trim_matches(srcset_whitespace);
         if entry.is_empty() {
             continue;
         }
-        let mut parts = entry.split_whitespace();
+        let mut parts = entry.split(srcset_whitespace).filter(|part| !part.is_empty());
         let url = match parts.next() {
             Some(u) if !u.is_empty() => u,
             _ => continue,
@@ -192,25 +214,47 @@ fn parse_srcset_candidates(srcset: &str) -> Vec<SrcsetCandidate> {
 
 fn split_srcset_entries(input: &str) -> Vec<&str> {
     let mut out = Vec::new();
-    let mut start = 0usize;
-    let mut current_is_data = input.trim_start().starts_with("data:");
-    for (idx, ch) in input.char_indices() {
-        if ch != ',' {
+    let bytes = input.as_bytes();
+    let mut position = 0;
+    while position < bytes.len() {
+        while position < bytes.len()
+            && (bytes[position] == b',' || srcset_whitespace(bytes[position] as char)) {
+            position += 1;
+        }
+        let start = position;
+        // HTML collects the entire non-whitespace URL first. Commas inside
+        // crop queries and data URLs are not candidate separators.
+        while position < bytes.len() && !srcset_whitespace(bytes[position] as char) {
+            position += 1;
+        }
+        if start == position { break; }
+        if bytes[position - 1] == b',' {
+            let mut end = position;
+            while end > start && bytes[end - 1] == b',' { end -= 1; }
+            out.push(&input[start..end]);
             continue;
         }
-        let after = input[idx + ch.len_utf8()..].chars().next();
-        if current_is_data && !after.is_none_or(|c| c.is_ascii_whitespace()) {
-            continue;
+        let mut in_parens = false;
+        while position < bytes.len() {
+            match bytes[position] {
+                b'(' if !in_parens => in_parens = true,
+                b')' if in_parens => in_parens = false,
+                b',' if !in_parens => break,
+                _ => {},
+            }
+            position += 1;
         }
-        out.push(&input[start..idx]);
-        start = idx + ch.len_utf8();
-        current_is_data = input[start..].trim_start().starts_with("data:");
+        out.push(&input[start..position]);
+        if position < bytes.len() { position += 1; }
     }
-    out.push(&input[start..]);
     out
 }
 
-fn parse_sizes_width(sizes: Option<&str>, viewport_w: f32, viewport_h: f32) -> f32 {
+fn srcset_whitespace(character: char) -> bool {
+    matches!(character, '\t' | '\n' | '\x0c' | '\r' | ' ')
+}
+
+fn parse_sizes_width(sizes: Option<&str>, viewport_w: f32, viewport_h: f32, device_pixel_ratio: f32) -> f32 {
     let viewport_w = viewport_w.max(1.0);
     let viewport_h = viewport_h.max(1.0);
     let Some(sizes) = sizes else {
@@ -222,7 +266,7 @@ fn parse_sizes_width(sizes: Option<&str>, viewport_w: f32, viewport_h: f32) -> f
             continue;
         }
         let (condition, length) = split_size_condition(item);
-        if !condition.is_empty() && !crate::css::evaluate_media(condition, viewport_w, viewport_h) {
+        if !condition.is_empty() && !crate::css::evaluate_media_for_device_pixel_ratio(condition, viewport_w, viewport_h, device_pixel_ratio) {
             continue;
         }
         if let Some(length) = crate::css::value_parse::parse_length_checked(length) {
@@ -270,15 +314,6 @@ fn split_comma_list(input: &str) -> Vec<&str> {
 }
 
 /// Resolve the best `<source>` for a `<picture>` element and set it on the child `<img>`.
-pub(crate) fn resolve_picture_source(
-    picture: &mut WebCore,
-    base_url: &str,
-    vw: f32,
-    vh: f32,
-) -> bool {
-    resolve_picture_source_for_device_pixel_ratio(picture, base_url, vw, vh, 1.0)
-}
-
 pub(crate) fn resolve_picture_source_for_device_pixel_ratio(
     picture: &mut WebCore,
     base_url: &str,
@@ -286,18 +321,23 @@ pub(crate) fn resolve_picture_source_for_device_pixel_ratio(
     vh: f32,
     device_pixel_ratio: f32,
 ) -> bool {
+    select_picture_source(picture, base_url, vw, vh, device_pixel_ratio).0
+}
+
+fn select_picture_source(
+    picture: &mut WebCore, base_url: &str, vw: f32, vh: f32, device_pixel_ratio: f32,
+) -> (bool, Option<u32>) {
     // Find the first matching <source>. In a <picture> context only `srcset`
     // participates in image candidate selection; `source[src]` is for media
     // elements and must not replace the fallback <img>.
     let mut best_url: Option<String> = None;
-    let mut best_width: Option<u32> = None;
-    let mut best_height: Option<u32> = None;
+    let mut dimensions = None;
     for child in &picture.children {
         if child.tag != "source" {
             continue;
         }
         if let Some(typ) = child.attributes.get("type") {
-            let typ = typ.split(';').next().unwrap_or("").trim();
+            let typ = typ.trim();
             if !typ.is_empty() && !supported_image_type(typ) {
                 continue;
             }
@@ -305,7 +345,7 @@ pub(crate) fn resolve_picture_source_for_device_pixel_ratio(
         // Check media query if present
         if let Some(media) = child.attributes.get("media") {
             if vw > 0.0 || vh > 0.0 {
-                if !crate::css::evaluate_media(media, vw, vh) {
+                if !crate::css::evaluate_media_for_device_pixel_ratio(media, vw, vh, device_pixel_ratio) {
                     continue;
                 }
             } else {
@@ -330,14 +370,13 @@ pub(crate) fn resolve_picture_source_for_device_pixel_ratio(
                 });
             if let Some(url) = parse_srcset_url_for(srcset, sizes, vw, vh, device_pixel_ratio) {
                 best_url = Some(url);
-                best_width = child
-                    .attributes
-                    .get("width")
-                    .and_then(|value| parse_nonzero_dimension(value));
-                best_height = child
-                    .attributes
-                    .get("height")
-                    .and_then(|value| parse_nonzero_dimension(value));
+                if child.attributes.contains_key("width") || child.attributes.contains_key("height") {
+                    let dimension = |name| child.attributes.get(name)
+                        .and_then(|value| parse_html_dimension(value)).map(HtmlDimension::css_length);
+                    dimensions = Some(ImageDimensionHints {
+                        width: dimension("width"), height: dimension("height"),
+                    });
+                }
                 break; // First matching source wins
             }
         }
@@ -352,48 +391,12 @@ pub(crate) fn resolve_picture_source_for_device_pixel_ratio(
                 // `img.src` still reads back what the markup said, and the
                 // chosen candidate is what `currentSrc` reports. Overwriting
                 // the attribute made `<picture>` mutate the document.
-                apply_resolved_image_source(child, &url, base_url, best_width.zip(best_height));
-                // `<source width height>` are intrinsic dimension hints for the
-                // selected image candidate. They are not CSS width/height and
-                // must not override responsive rules such as `img{width:100%;
-                // height:auto}`.
-                return true;
+                let changed = apply_resolved_image_source(child, &url, base_url, dimensions);
+                return (true, changed.then_some(child.node_id));
             }
         }
     }
-    false
-}
-
-fn supported_image_type(typ: &str) -> bool {
-    matches!(
-        typ.to_ascii_lowercase().as_str(),
-        "image/png"
-            | "image/jpeg"
-            | "image/jpg"
-            | "image/gif"
-            | "image/webp"
-            | "image/bmp"
-            | "image/svg+xml"
-    )
-}
-
-fn parse_nonzero_dimension(value: &str) -> Option<u32> {
-    let value = value.trim();
-    if value.is_empty() {
-        return None;
-    }
-    let mut end = 0usize;
-    for (idx, ch) in value.char_indices() {
-        if ch.is_ascii_digit() {
-            end = idx + ch.len_utf8();
-        } else {
-            break;
-        }
-    }
-    if end == 0 {
-        return None;
-    }
-    value[..end].parse::<u32>().ok().filter(|v| *v > 0)
+    (false, None)
 }
 
 /// Post-pass: re-resolve `<picture>` elements with real viewport dimensions.
@@ -408,46 +411,81 @@ pub fn resolve_picture_elements_for_device_pixel_ratio(
     vh: f32,
     device_pixel_ratio: f32,
 ) {
+    let _ = reselect_image_sources_for_device_pixel_ratio(node, base_url, vw, vh, device_pixel_ratio);
+}
+
+pub(crate) fn css_content_image_source(node: &WebCore) -> Option<std::sync::Arc<str>> {
+    let value = crate::types::checked_content_image(node)?;
+    let image = value.image.as_ref()?;
+    Some(image.url.clone())
+}
+
+/// Return changed identities so the frame can rearm previously requested sources.
+pub(crate) fn reselect_image_sources_for_device_pixel_ratio(
+    node: &mut WebCore,
+    base_url: &str,
+    vw: f32,
+    vh: f32,
+    device_pixel_ratio: f32,
+) -> Vec<u32> {
+    fn walk(node: &mut WebCore, base_url: &str, vw: f32, vh: f32,
+        device_pixel_ratio: f32, changed: &mut Vec<u32>) {
     if node.tag == "picture" {
-        let source_matched = resolve_picture_source_for_device_pixel_ratio(
+        let (source_matched, changed_image) = select_picture_source(
             node,
             base_url,
             vw,
             vh,
             device_pixel_ratio,
         );
+        if let Some(id) = changed_image { changed.push(id); }
         for child in &mut node.children {
-            if child.tag != "img" || !source_matched {
-                resolve_picture_elements_for_device_pixel_ratio(
-                    child,
-                    base_url,
-                    vw,
-                    vh,
-                    device_pixel_ratio,
-                );
+            if child.tag == "img" && source_matched {
+                continue;
+            } else {
+                walk(child, base_url, vw, vh, device_pixel_ratio, changed);
             }
+        }
+        if node.children.iter().any(|child| child.layout.layout_dirty || child.has_dirty_layout_descendant) {
+            node.has_dirty_layout_descendant = true;
+        }
+        if node.children.iter().any(|child| child.cascade_dirty || child.has_dirty_descendant) {
+            node.has_dirty_descendant = true;
         }
         return;
     } else if node.tag == "img" {
-        resolve_img_source_for_device_pixel_ratio(node, base_url, vw, vh, device_pixel_ratio);
+        if resolve_img_source_for_device_pixel_ratio(node, base_url, vw, vh, device_pixel_ratio) {
+            changed.push(node.node_id);
+        }
     } else if node.is_image_element() {
         if let Some(src) = node.attributes.get("src").cloned() {
             apply_resolved_image_source(node, &src, base_url, None);
         }
     }
     for child in &mut node.children {
-        resolve_picture_elements_for_device_pixel_ratio(
-            child,
-            base_url,
-            vw,
-            vh,
-            device_pixel_ratio,
-        );
+        walk(child, base_url, vw, vh, device_pixel_ratio, changed);
+        if child.layout.layout_dirty || child.has_dirty_layout_descendant {
+            node.has_dirty_layout_descendant = true;
+        }
+        if child.cascade_dirty || child.has_dirty_descendant {
+            node.has_dirty_descendant = true;
+        }
     }
-}
-
-pub(crate) fn resolve_img_source(node: &mut WebCore, base_url: &str, vw: f32, vh: f32) {
-    resolve_img_source_for_device_pixel_ratio(node, base_url, vw, vh, 1.0);
+    if let Some(shadow) = node.shadow_root.as_mut() {
+        for child in &mut shadow.children {
+            walk(child, base_url, vw, vh, device_pixel_ratio, changed);
+            if child.layout.layout_dirty || child.has_dirty_layout_descendant {
+                node.has_dirty_layout_descendant = true;
+            }
+            if child.cascade_dirty || child.has_dirty_descendant {
+                node.has_dirty_descendant = true;
+            }
+        }
+    }
+    }
+    let mut changed = Vec::new();
+    walk(node, base_url, vw, vh, device_pixel_ratio, &mut changed);
+    changed
 }
 
 pub(crate) fn resolve_img_source_for_device_pixel_ratio(
@@ -456,81 +494,115 @@ pub(crate) fn resolve_img_source_for_device_pixel_ratio(
     vw: f32,
     vh: f32,
     device_pixel_ratio: f32,
-) {
+) -> bool {
     if node.tag == "input" && node.is_image_element() {
         if let Some(src) = node.attributes.get("src").cloned() {
-            apply_resolved_image_source(node, &src, base_url, None);
+            return apply_resolved_image_source(node, &src, base_url, None);
         }
-        return;
+        return false;
     }
     if let Some(srcset) = image_srcset_source(node) {
         let sizes = node.attributes.get("sizes").map(|s| s.as_str());
         if let Some(best) = parse_srcset_url_for(srcset, sizes, vw, vh, device_pixel_ratio) {
-            apply_resolved_image_source(node, &best, base_url, None);
-            return;
+            return apply_resolved_image_source(node, &best, base_url, None);
         }
     }
     if let Some(src) = image_fallback_source(node) {
         let src = src.to_string();
-        apply_resolved_image_source(node, &src, base_url, None);
+        return apply_resolved_image_source(node, &src, base_url, None);
+    } else if node.tag == "img" && !node.resolved_src.is_empty() {
+        return apply_resolved_image_source(node, "", base_url, None);
     }
+    false
 }
 
 fn apply_resolved_image_source(
     node: &mut WebCore,
     raw_url: &str,
     base_url: &str,
-    intrinsic_hint: Option<(u32, u32)>,
-) {
-    let resolved = resolve_url(raw_url, base_url);
-    let changed = node.resolved_src != resolved;
-    node.resolved_src = resolved.clone();
-
-    if let Some((w, h)) = intrinsic_hint {
-        node.image_width = w;
-        node.image_height = h;
-        node.selected_source_width = Some(w);
-        node.selected_source_height = Some(h);
+    dimensions: Option<ImageDimensionHints>,
+) -> bool {
+    let mut preserve_current = false;
+    let changed = if raw_url == node.resolved_src {
+        false
     } else {
-        node.selected_source_width = None;
-        node.selected_source_height = None;
+        let resolved = if raw_url.is_empty() { String::new() } else { resolve_url(raw_url, base_url) };
+        let changed = node.resolved_src != resolved;
+        if changed {
+            preserve_current = node.begin_native_image_request(&resolved);
+            node.resolved_src = resolved;
+        }
+        changed
+    };
+
+    let dimensions_changed = node.selected_source_dimensions.as_deref() != dimensions.as_ref();
+    if dimensions_changed {
+        node.selected_source_dimensions = dimensions.map(std::sync::Arc::new);
+        node.cascade_dirty = true;
+        node.layout.layout_dirty = true;
+        node.layout.intrinsic_dirty = true;
+        node.layout.paint_dirty = true;
     }
 
     if changed {
-        node.image_is_fallback = false;
-        node.image_data = None;
-        node.svg_document = None;
-        node.svg_viewbox_w = 0.0;
-        node.svg_viewbox_h = 0.0;
-        node.image_data_width = 0;
-        node.image_data_height = 0;
-        node.animated_image = None;
-        node.animated_image_frame = 0;
-        if intrinsic_hint.is_none() {
-            node.image_width = 0;
-            node.image_height = 0;
+        node.image_load_failed = false;
+        node.layout.layout_dirty = true;
+        node.layout.intrinsic_dirty = true;
+        node.layout.paint_dirty = true;
+        if !preserve_current {
+            node.image_is_fallback = false;
+            node.clear_native_image_payload();
         }
     }
+    changed
 }
 
 pub(crate) fn number_lists(node: &mut WebCore) {
+    number_lists_with_changes(node);
+}
+
+pub(crate) fn number_lists_with_changes(node: &mut WebCore) -> bool {
+    let mut changed = false;
     if node.tag == "ol" {
         let mut idx = 1i32;
         for child in &mut node.children {
             if child.tag == "li" {
-                std::sync::Arc::make_mut(&mut child.style).list_index = idx;
+                if child.style.list_index != idx {
+                    std::sync::Arc::make_mut(&mut child.style).list_index = idx;
+                    changed = true;
+                }
                 idx += 1;
             }
         }
     }
     for child in &mut node.children {
-        number_lists(child);
+        changed |= number_lists_with_changes(child);
     }
+    changed
+}
+
+/// Finalize the same light-tree nodes as the streaming EOF pass, reporting
+/// real changes without clearing dirtiness established by earlier mutations.
+pub(crate) fn finalize_streamed_tree(node: &mut WebCore, base_url: &str) -> bool {
+    fn post_process(node: &mut WebCore, base_url: &str) -> bool {
+        let mut changed = false;
+        for child in &mut node.children {
+            changed |= post_process(child, base_url);
+        }
+        changed | crate::html::parser::HtmlParser::post_process_node_with_changes(node, base_url)
+    }
+    let changed = post_process(node, base_url);
+    changed | number_lists_with_changes(node)
 }
 
 impl crate::html::parser::HtmlParser {
     /// Post-processing applied to a node after its children have been parsed.
     pub(crate) fn post_process_node(node: &mut WebCore, base_url: &str) {
+        Self::post_process_node_with_changes(node, base_url);
+    }
+
+    pub(crate) fn post_process_node_with_changes(node: &mut WebCore, base_url: &str) -> bool {
+        let mut changed = false;
         // Declarative Shadow DOM: <template shadowrootmode="open|closed">
         // Convert the template's children into a shadow root on the parent.
         let has_shadow_template = node
@@ -538,6 +610,7 @@ impl crate::html::parser::HtmlParser {
             .iter()
             .any(|c| c.tag == "template" && c.attributes.contains_key("shadowrootmode"));
         if has_shadow_template {
+            changed = true;
             let mut shadow_children = Vec::new();
             let mut shadow_stylesheets = Vec::new();
             let mut shadow_mode = crate::types::ShadowMode::Open;
@@ -631,8 +704,9 @@ impl crate::html::parser::HtmlParser {
         // so it doesn't break table row structure.
         if matches!(node.tag.as_str(), "table" | "thead" | "tbody" | "tfoot") {
             for child in &mut node.children {
-                if child.tag == "form" {
+                if child.tag == "form" && child.style.display != Display::Contents {
                     std::sync::Arc::make_mut(&mut child.style).display = Display::Contents;
+                    changed = true;
                 }
             }
         }
@@ -640,6 +714,10 @@ impl crate::html::parser::HtmlParser {
         // The selected option's text is shown inline; others are display:none.
         // When the dropdown opens, all options are rendered as a popup.
         if node.tag == "select" {
+            let mut previous = Vec::new();
+            crate::html::forms::for_each_option_mut(node, &mut |option, _| {
+                previous.push((option.selectedness, option.dirty_selectedness));
+            });
             // `<option selected>` in the markup seeds SELECTEDNESS, exactly as
             // `<input checked>` seeds checkedness, and the attribute stays put
             // as the default a form reset restores to.
@@ -656,23 +734,33 @@ impl crate::html::parser::HtmlParser {
                 option.dirty_selectedness = false;
             });
             crate::html::forms::run_selectedness_setting_algorithm(node);
+            let mut index = 0;
+            crate::html::forms::for_each_option_mut(node, &mut |option, _| {
+                changed |= previous[index] != (option.selectedness, option.dirty_selectedness);
+                index += 1;
+            });
 
             // The options are hidden either way: a drop-down shows one label,
             // and a list box's rows are painted by the control itself rather
             // than laid out as boxes.
-            fn hide_options(node: &mut WebCore) {
+            fn hide_options(node: &mut WebCore) -> bool {
+                let mut changed = false;
                 for child in &mut node.children {
                     if matches!(child.tag.as_str(), "option" | "optgroup") {
-                        apply_property(
-                            std::sync::Arc::make_mut(&mut child.style),
-                            "display",
-                            "none",
-                        );
-                        hide_options(child);
+                        if child.style.display != Display::None {
+                            apply_property(
+                                std::sync::Arc::make_mut(&mut child.style),
+                                "display",
+                                "none",
+                            );
+                            changed = true;
+                        }
+                        changed |= hide_options(child);
                     }
                 }
+                changed
             }
-            hide_options(node);
+            changed |= hide_options(node);
 
             // ⛔ NO display text node. A drop-down's label is not a child of
             // the select — the author never wrote it, and inventing one put a
@@ -685,11 +773,14 @@ impl crate::html::parser::HtmlParser {
             // is also the only reading that tracks a selection the user has
             // changed since parse.
             // Set overflow hidden so options don't leak
-            apply_property(
-                std::sync::Arc::make_mut(&mut node.style),
-                "overflow",
-                "hidden",
-            );
+            if node.style.overflow_x != Overflow::Hidden || node.style.overflow_y != Overflow::Hidden {
+                apply_property(
+                    std::sync::Arc::make_mut(&mut node.style),
+                    "overflow",
+                    "hidden",
+                );
+                changed = true;
+            }
         }
         // <input>: seed the control's state from its content attributes.
         if node.tag == "input" {
@@ -698,14 +789,18 @@ impl crate::html::parser::HtmlParser {
             // `defaultChecked` attribute this used to invent was never a
             // content attribute — `defaultChecked` is the IDL name for the
             // `checked` attribute, which is right here.
-            if node.attributes.contains_key("checked") {
+            if node.attributes.contains_key("checked") && !node.checkedness {
                 node.checkedness = true;
+                changed = true;
             }
             // "Invoke the value sanitization algorithm, if one is defined for
             // the type attribute's state." For a range that is what turns a
             // step-mismatched or out-of-bounds `value` into the number the
             // control actually holds, before anything paints or reads it.
+            let previous_value = node.value_state.clone();
+            let previous_dirty = node.dirty_value;
             crate::html::forms::seed_input_value(node);
+            changed |= previous_value != node.value_state || previous_dirty != node.dirty_value;
             let input_type = node
                 .attributes
                 .get("type")
@@ -722,23 +817,32 @@ impl crate::html::parser::HtmlParser {
                                 "reset" => "Reset".to_string(),
                                 _ => String::new(),
                             });
-                    if !label.is_empty() {
+                    if !label.is_empty() && !(node.children.len() == 1
+                        && node.children[0].tag == "#text" && node.children[0].text == label
+                        && node.children[0].attributes.is_empty() && node.children[0].children.is_empty()
+                        && node.children[0].shadow_root.is_none())
+                    {
                         node.children.clear();
                         let mut text_node = WebCore::new("#text");
                         text_node.text = label;
                         node.children.push(text_node);
+                        changed = true;
                     }
                 }
                 "image" => {
                     // Image input: treat src like <img src>
                     if let Some(src) = node.attributes.get("src").cloned() {
                         let resolved = resolve_url(&src, base_url);
-                        node.resolved_src = resolved;
+                        if node.resolved_src != resolved {
+                            node.resolved_src = resolved;
+                            changed = true;
+                        }
                     }
                 }
                 _ => {}
             }
         }
+        changed
     }
 }
 

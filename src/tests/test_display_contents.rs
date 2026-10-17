@@ -9,6 +9,28 @@ use crate::css::apply_property;
 /// display:contents children.
 use crate::types::*;
 
+#[test]
+fn generated_box_child_query_crosses_only_transparent_visible_wrappers() {
+    let doc = parse_and_layout(r#"<style>.transparent{display:contents}.percent{height:50%}</style><div id=host><div class=transparent><div id=leaf class=percent></div></div><div id=hidden style="display:none"><div id=excluded class=percent></div></div><div id=real><div id=nested class=percent></div></div><div class="transparent percent"></div><div id=after></div></div>"#, 500.0);
+    let query = |id| crate::dom::query_selector(&doc.root, id).unwrap();
+    let mut visited = Vec::new();
+    assert!(!crate::layout::any_generated_box_child(query("#host"), &mut |child| {
+        if let Some(id) = child.attributes.get("id") { visited.push(id.clone()); }
+        false
+    }));
+    assert_eq!(visited, ["leaf", "real", "after"]);
+    let mut percentage = |child: &WebCore| child.style.height.has_percentage();
+    assert!(crate::layout::any_generated_box_child(query("#host"), &mut percentage));
+    assert!(crate::layout::any_generated_box_child(query("#real"), &mut percentage));
+    assert!(!crate::layout::any_generated_box_child(query(".transparent.percent"), &mut percentage));
+    let mut hidden_calls = 0;
+    assert!(!crate::layout::any_generated_box_child(query("#hidden"), &mut |_| {
+        hidden_calls += 1;
+        true
+    }));
+    assert_eq!(hidden_calls, 0);
+}
+
 // ─── display:contents in block layout ────────────────────────────────────────
 
 #[test]

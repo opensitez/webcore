@@ -4,7 +4,7 @@ use crate::types::{ComputedStyle, Display, Document, Overflow, Position, WebCore
 
 fn is_scroll_container(node: &WebCore) -> bool {
     matches!(
-        node.style.overflow_y,
+        node.used_overflow().1,
         Overflow::Auto | Overflow::Scroll | Overflow::Hidden
     )
 }
@@ -47,7 +47,7 @@ struct Candidate<'a> {
 impl Candidate<'_> {
     fn is_viable(self, exclude_position: bool, ignore_geometry: bool) -> bool {
         let node = self.node;
-        if node.style.display == Display::None
+        if node.used_display() == Display::None
             || node.style.overflow_anchor == "none"
             || (exclude_position
                 && matches!(
@@ -62,7 +62,7 @@ impl Candidate<'_> {
         if ignore_geometry {
             return true;
         }
-        if node.style.display == Display::Contents {
+        if node.used_display() == Display::Contents {
             return true;
         }
         let rect = node.layout.border_rect;
@@ -248,7 +248,7 @@ impl ViewportAnchor {
             if !candidate.is_viable(include_root || index != 0, index == 0 && !include_root) {
                 continue;
             }
-            let contents = node.style.display == Display::Contents;
+            let contents = node.used_display() == Display::Contents;
             if !contents
                 && candidate.is_fully_visible()
                 && (include_root || index != 0)
@@ -312,7 +312,7 @@ impl ViewportAnchor {
         let next = (doc.scroll_y + delta).clamp(0.0, max_scroll);
         if (next - doc.scroll_y).abs() >= 0.01 {
             doc.scroll_y = next;
-            doc.fire_window_event("scroll");
+            doc.queue_scroll_event(0);
         }
     }
 
@@ -325,7 +325,7 @@ impl ViewportAnchor {
             } else {
                 return false;
             };
-            if current.style.display == Display::None
+            if current.used_display() == Display::None
                 || current.style.overflow_anchor == "none"
                 || anchoring_suppressed_by_style(old_style, &current.style)
             {
@@ -387,7 +387,7 @@ impl ElementAnchors {
             let mut parent_font_px = ComputedStyle::INITIAL_FONT_SIZE_PX;
             let mut hidden = false;
             for step in path {
-                if node.style.display == Display::None {
+                if node.used_display() == Display::None {
                     hidden = true;
                     break;
                 }
@@ -398,7 +398,7 @@ impl ElementAnchors {
                 };
                 node = child;
             }
-            if hidden || node.node_id != id || node.style.display == Display::None {
+            if hidden || node.node_id != id || node.used_display() == Display::None {
                 continue;
             }
             let font_px = node.style.font_size_px(parent_font_px, root_font_px);
@@ -497,8 +497,7 @@ impl ElementAnchors {
             };
             if (next - scroller.layout.scroll_top).abs() >= 0.01 {
                 scroller.layout.scroll_top = next;
-                let mut event = crate::dom::events::DomEvent::new("scroll", entry.scroller_id);
-                doc.dispatch_dom_event(&mut event);
+                doc.queue_scroll_event(entry.scroller_id);
             }
         }
     }

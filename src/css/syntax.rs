@@ -101,6 +101,17 @@ fn name_start(byte: u8) -> bool {
 fn name_char(byte: u8) -> bool {
     name_start(byte) || byte.is_ascii_digit() || byte == b'-'
 }
+
+/// CSS Syntax ident code points in decoded scalar text, not raw escape syntax.
+pub(super) fn ident_code_point(ch: char) -> bool {
+    ch.is_ascii_alphanumeric() || matches!(ch, '_' | '-')
+        || matches!(ch as u32,
+            0x00B7 | 0x00C0..=0x00D6 | 0x00D8..=0x00F6 | 0x00F8..=0x037D
+            | 0x037F..=0x1FFF | 0x200C..=0x200D | 0x203F..=0x2040
+            | 0x2070..=0x218F | 0x2C00..=0x2FEF | 0x3001..=0xD7FF
+            | 0xF900..=0xFDCF | 0xFDF0..=0xFFFD | 0x10000..=0x10FFFF)
+}
+
 fn escape(bytes: &[u8], at: usize) -> bool {
     bytes.get(at) == Some(&b'\\')
         && bytes
@@ -233,6 +244,13 @@ enum BoundaryEscape {
     Hex(u8),
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RuleBoundaryEvent {
+    BlockOpen { offset: usize, depth: usize },
+    BlockClose { end: usize, depth: usize },
+    Statement { end: usize, depth: usize },
+}
+
 /// Incremental component-token boundaries over an append-only source buffer.
 /// Opaque tokens retain their cursor rather than rescanning earlier chunks.
 #[derive(Default)]
@@ -258,6 +276,21 @@ impl RuleBoundaryScanner {
     }
 
     pub(crate) fn scan(&mut self, source: &str, eof: bool, mut emit: impl FnMut(usize)) {
+        self.scan_events(source, eof, |event| match event {
+            RuleBoundaryEvent::BlockClose { end, depth: 0 }
+            | RuleBoundaryEvent::Statement { end, depth: 0 } => emit(end),
+            _ => {}
+        });
+    }
+
+    /// Byte offsets in the current buffer; depth counts enclosing curly blocks.
+    /// Other component blocks and opaque tokens never expose boundary events.
+    pub(crate) fn scan_events(
+        &mut self,
+        source: &str,
+        eof: bool,
+        mut emit: impl FnMut(RuleBoundaryEvent),
+    ) {
         let bytes = source.as_bytes();
         let mut i = self.offset;
         while i < bytes.len() {
@@ -474,16 +507,23 @@ impl RuleBoundaryScanner {
                         match b {
                             b'(' => self.blocks.push(b')'),
                             b'[' => self.blocks.push(b']'),
-                            b'{' => self.blocks.push(b'}'),
+                            b'{' => {
+                                if self.blocks.iter().all(|block| *block == b'}') {
+                                    emit(RuleBoundaryEvent::BlockOpen { offset: i, depth: self.blocks.len() });
+                                }
+                                self.blocks.push(b'}');
+                            }
                             b')' | b']' | b'}' => {
                                 if self.blocks.last() == Some(&b) {
                                     self.blocks.pop();
                                 }
-                                if b == b'}' && self.blocks.is_empty() {
-                                    emit(i + 1);
+                                if b == b'}' && self.blocks.iter().all(|block| *block == b'}') {
+                                    emit(RuleBoundaryEvent::BlockClose { end: i + 1, depth: self.blocks.len() });
                                 }
                             }
-                            b';' if self.blocks.is_empty() => emit(i + 1),
+                            b';' if self.blocks.iter().all(|block| *block == b'}') => {
+                                emit(RuleBoundaryEvent::Statement { end: i + 1, depth: self.blocks.len() });
+                            }
                             _ => {}
                         }
                         i += 1;
@@ -530,6 +570,88 @@ pub(super) fn name_token(source: &str) -> Option<(std::borrow::Cow<'_, str>, usi
         token.text
     };
     Some((decode_name(name)?, token.text.len(), function))
+}
+
+/// CSSOM identifier serialization, preserving decoded names as one token.
+pub(crate) fn serialize_identifier(identifier: &str) -> String {
+    let mut output = String::new();
+    write_identifier(&mut output, identifier);
+    output
+}
+
+pub(super) fn write_identifier(output: &mut String, identifier: &str) {
+    use std::fmt::Write;
+    let first = identifier.chars().next();
+    for (index, c) in identifier.chars().enumerate() {
+        if c == '\0' {
+            output.push('\u{fffd}');
+        } else if c.is_ascii_control()
+            || (c.is_ascii_digit() && (index == 0 || (index == 1 && first == Some('-'))))
+        {
+            write!(output, "\\{:x} ", c as u32).unwrap();
+        } else if c == '-' && identifier.len() == 1 {
+            output.push_str("\\-");
+        } else if !c.is_ascii() || c.is_ascii_alphanumeric() || matches!(c, '-' | '_') {
+            output.push(c);
+        } else {
+            output.push('\\');
+            output.push(c);
+        }
+    }
+}
+
+/// One identifier value, allowing trivia but never joining adjacent tokens.
+pub(crate) fn keyword_token(source: &str) -> Option<std::borrow::Cow<'_, str>> {
+    let (leading, _) = trivia_prefix(source);
+    let source = &source[leading..];
+    let (name, consumed, function) = name_token(source)?;
+    if function { return None; }
+    let (trailing, _) = trivia_prefix(&source[consumed..]);
+    (!function && consumed + trailing == source.len()).then_some(name)
+}
+
+pub(super) fn contains_identifier(source: &str, names: &[&str]) -> bool {
+    Tokens::new(source).any(|token| token.kind == Kind::Ident
+        && decode_name(token.text).is_some_and(|name| names.iter().any(|expected| name.eq_ignore_ascii_case(expected))))
+}
+
+pub(crate) fn keyword_eq(value: &str, expected: &str) -> bool {
+    value.eq_ignore_ascii_case(expected)
+        || keyword_token(value).is_some_and(|name| name.eq_ignore_ascii_case(expected))
+}
+
+pub(super) fn string_token(source: &str) -> Option<(std::borrow::Cow<'_, str>, usize)> {
+    if !matches!(source.as_bytes().first(), Some(b'\'' | b'"')) { return None; }
+    let (kind, end, closed) = Tokens::new(source).string(0);
+    if kind != Kind::String {
+        return None;
+    }
+    // String tokens terminate at EOF too. An escaped final quote is content,
+    // not a closing delimiter; the tokenizer reports this without allocation.
+    let text = &source[1..end - usize::from(closed)];
+    let value = if text.contains('\\') {
+        std::borrow::Cow::Owned(super::apply::unescape_css_string(text))
+    } else {
+        std::borrow::Cow::Borrowed(text)
+    };
+    Some((value, end))
+}
+
+#[cfg(test)]
+#[test]
+fn string_tokens_distinguish_eof_recovery_from_bad_newlines() {
+    for (source, expected) in [
+        ("\"", ""), ("\"abc", "abc"), ("\"abc\\", "abc"),
+        ("\"abc\\\"", "abc\""), ("\"\\61 bc", "abc"),
+        ("\"a\\\nb", "ab"), ("\"closed\" tail", "closed"),
+    ] {
+        let (value, end) = string_token(source).unwrap();
+        assert_eq!(value, expected, "{source:?}");
+        assert_eq!(&source[..end], if source.ends_with(" tail") { "\"closed\"" } else { source });
+    }
+    for source in ["\"a\nb\"", "\"a\rb\"", "\"a\x0cb\"", "not-a-string"] {
+        assert!(string_token(source).is_none(), "{source:?}");
+    }
 }
 
 pub(super) fn at_keyword(source: &str) -> Option<(std::borrow::Cow<'_, str>, usize)> {
@@ -621,6 +743,25 @@ pub(super) fn find_url_token(source: &str) -> Option<(usize, usize)> {
     })
 }
 
+pub(super) fn find_image_reference(source: &str) -> Option<(usize, usize, bool)> {
+    Tokens::new(source).find_map(|token| {
+        if token.kind == Kind::Url {
+            return Some((token.start, token.start + token.text.len(), false));
+        }
+        if token.kind != Kind::Function {
+            return None;
+        }
+        let name = decode_name(&token.text[..token.text.len() - 1])?;
+        let image_set = name.eq_ignore_ascii_case("image-set")
+            || name.eq_ignore_ascii_case("-webkit-image-set");
+        (image_set || name.eq_ignore_ascii_case("url")).then_some((
+            token.start,
+            token.start + token.text.len(),
+            image_set,
+        ))
+    })
+}
+
 /// Find a complete top-level function without inspecting opaque URLs/strings
 /// or confusing nested component blocks with the surrounding value.
 pub(super) fn find_top_level_function(
@@ -656,6 +797,86 @@ pub(super) fn find_top_level_function(
 }
 
 /// Read one complete numeric token, keeping ordinary unit names borrowed.
+/// CSS Syntax's An+B production, preserving integer flags and token boundaries.
+pub(super) fn an_plus_b(source: &str) -> Option<(i64, i64)> {
+    let mut tokens = Tokens::new(source)
+        .filter(|token| !matches!(token.kind, Kind::Whitespace | Kind::Comment));
+    let mut first = tokens.next()?;
+    let mut plus = false;
+    if first.kind == Kind::Delim(b'+') {
+        let end = first.start + first.text.len();
+        first = tokens.next()?;
+        if first.start != end || first.kind != Kind::Ident {
+            return None;
+        }
+        plus = true;
+    }
+    if first.kind == Kind::Number {
+        let b = first.text.parse::<i64>().ok()?;
+        return tokens.next().is_none().then_some((0, b));
+    }
+    let (a, unit, negative_ident) = match first.kind {
+        Kind::Dimension => {
+            let end = consume_number(first.text.as_bytes(), 0);
+            (
+                first.text[..end].parse::<i64>().ok()?,
+                decode_name(&first.text[end..])?,
+                false,
+            )
+        }
+        Kind::Ident => {
+            let name = decode_name(first.text)?;
+            if !plus && (name.eq_ignore_ascii_case("odd") || name.eq_ignore_ascii_case("even")) {
+                let b = i64::from(name.eq_ignore_ascii_case("odd"));
+                return tokens.next().is_none().then_some((2, b));
+            }
+            if name.starts_with('-') {
+                if plus {
+                    return None;
+                }
+                (-1, name, true)
+            } else {
+                (1, name, false)
+            }
+        }
+        _ => return None,
+    };
+    let unit = if negative_ident { &unit[1..] } else { &unit };
+    let tail = unit.strip_prefix('n').or_else(|| unit.strip_prefix('N'))?;
+    if let Some(digits) = tail.strip_prefix('-').filter(|digits| !digits.is_empty()) {
+        if !digits.bytes().all(|b| b.is_ascii_digit()) || tokens.next().is_some() {
+            return None;
+        }
+        return Some((a, digits.parse::<i64>().ok()?.checked_neg()?));
+    }
+    let pending_minus = tail == "-";
+    if !pending_minus && !tail.is_empty() {
+        return None;
+    }
+    let Some(next) = tokens.next() else {
+        return (!pending_minus).then_some((a, 0));
+    };
+    let signless = |token: Token<'_>| {
+        (token.kind == Kind::Number && token.text.bytes().all(|b| b.is_ascii_digit()))
+            .then(|| token.text.parse::<i64>().ok())?
+    };
+    let b = if pending_minus {
+        signless(next)?.checked_neg()?
+    } else if matches!(next.kind, Kind::Delim(b'+') | Kind::Delim(b'-')) {
+        let value = signless(tokens.next()?)?;
+        if next.kind == Kind::Delim(b'-') {
+            value.checked_neg()?
+        } else {
+            value
+        }
+    } else if next.kind == Kind::Number && next.text.starts_with(['+', '-']) {
+        next.text.parse::<i64>().ok()?
+    } else {
+        return None;
+    };
+    tokens.next().is_none().then_some((a, b))
+}
+
 pub(super) fn number_and_unit(source: &str) -> Option<(f32, std::borrow::Cow<'_, str>)> {
     let (number, unit, end) = numeric_token(source)?;
     (end == source.len()).then_some((number, unit))
@@ -685,19 +906,69 @@ pub(super) fn numeric_token(source: &str) -> Option<(f32, std::borrow::Cow<'_, s
     Some((number, decoded, token_end))
 }
 
+pub(crate) struct NumericComponent<'a> {
+    pub range: std::ops::Range<usize>,
+    pub value: f32,
+    pub unit: std::borrow::Cow<'a, str>,
+}
+
+/// Numeric values in function arguments, excluding names, strings and URLs.
+pub(crate) fn numeric_components(source: &str) -> Vec<NumericComponent<'_>> {
+    Tokens::new(source)
+        .filter(|token| {
+            matches!(
+                token.kind,
+                Kind::Number | Kind::Percentage | Kind::Dimension
+            )
+        })
+        .filter_map(|token| {
+            let (value, unit, end) = numeric_token(token.text)?;
+            Some(NumericComponent {
+                range: token.start..token.start + end,
+                value,
+                unit,
+            })
+        })
+        .collect()
+}
+
+/// Rewrite dimension units without changing numeric spelling or token contents
+/// inside strings/URLs. Unchanged output is borrowed; ordinary unescaped
+/// dimensions require no allocation.
+pub(super) fn rewrite_dimension_units<'a>(source: &'a str,
+    mut replacement: impl FnMut(&str) -> Option<&'static str>,
+) -> std::borrow::Cow<'a, str> {
+    let mut out: Option<String> = None;
+    let mut copied = 0;
+    for token in Tokens::new(source) {
+        if token.kind != Kind::Dimension { continue; }
+        let Some((_, unit, _)) = numeric_token(token.text) else { continue; };
+        let Some(unit) = replacement(&unit) else { continue; };
+        let out = out.get_or_insert_with(|| String::with_capacity(source.len()));
+        out.push_str(&source[copied..token.start]);
+        out.push_str(&token.text[..consume_number(token.text.as_bytes(), 0)]);
+        out.push_str(unit);
+        copied = token.start + token.text.len();
+    }
+    if let Some(mut out) = out {
+        out.push_str(&source[copied..]);
+        std::borrow::Cow::Owned(out)
+    } else { std::borrow::Cow::Borrowed(source) }
+}
+
 impl<'a> Tokens<'a> {
     fn new(source: &'a str) -> Self {
         Self { source, offset: 0 }
     }
 
-    fn string(&self, start: usize) -> (Kind, usize) {
+    fn string(&self, start: usize) -> (Kind, usize, bool) {
         let bytes = self.source.as_bytes();
         let quote = bytes[start];
         let mut end = start + 1;
         while let Some(&byte) = bytes.get(end) {
             match byte {
-                b if b == quote => return (Kind::String, end + 1),
-                b'\n' | b'\r' | 0x0c => return (Kind::BadString, end),
+                b if b == quote => return (Kind::String, end + 1, true),
+                b'\n' | b'\r' | 0x0c => return (Kind::BadString, end, false),
                 b'\\' if escape(bytes, end) => end = consume_escape(self.source, end),
                 b'\\' => {
                     end += 1;
@@ -713,7 +984,7 @@ impl<'a> Tokens<'a> {
                 _ => end += 1,
             }
         }
-        (Kind::String, end)
+        (Kind::String, end, false)
     }
 
     fn url(&self, mut end: usize) -> (Kind, usize, usize) {
@@ -772,7 +1043,8 @@ impl<'a> Iterator for Tokens<'a> {
             }
             (Kind::Whitespace, end)
         } else if matches!(byte, b'"' | b'\'') {
-            self.string(start)
+            let (kind, end, _) = self.string(start);
+            (kind, end)
         } else if self.source[start..].starts_with("<!--") {
             (Kind::Cdo, start + 4)
         } else if self.source[start..].starts_with("-->") {
@@ -848,6 +1120,8 @@ fn separator_required(left: Kind, right: Kind) -> bool {
         Kind::Delim(b'@') => name || right == Kind::Delim(b'-'),
         Kind::Delim(b'.' | b'+') => numeric,
         Kind::Delim(b'/') => right == Kind::Delim(b'*'),
+        Kind::Delim(b'~' | b'^' | b'$' | b'*') => right == Kind::Delim(b'='),
+        Kind::Delim(b'|') => matches!(right, Kind::Delim(b'=' | b'|')),
         _ => false,
     }
 }
@@ -922,6 +1196,51 @@ fn top_level_punctuation(source: &str) -> impl Iterator<Item = (usize, u8)> + '_
     })
 }
 
+/// Split selector lists at comma tokens, not escaped names or string contents.
+pub(super) fn selector_list(source: &str) -> Vec<&str> {
+    let mut parts = Vec::new();
+    let mut blocks = Vec::new();
+    let mut start = 0;
+    for token in Tokens::new(source) {
+        match token.kind {
+            Kind::Function | Kind::Open(b'(') => blocks.push(b')'),
+            Kind::Open(b'[') => blocks.push(b']'),
+            Kind::Open(b'{') => blocks.push(b'}'),
+            Kind::Close(byte) if blocks.last() == Some(&byte) => { blocks.pop(); }
+            Kind::Delim(b',') if blocks.is_empty() => {
+                parts.push(&source[start..token.start]);
+                start = token.start + token.text.len();
+            }
+            _ => {}
+        }
+    }
+    parts.push(&source[start..]);
+    parts
+}
+
+/// Visit decoded identifiers outside balanced component blocks.
+pub(super) fn visit_top_level_idents(
+    source: &str,
+    mut visit: impl FnMut(usize, usize, &str),
+) -> Option<()> {
+    let mut blocks = Vec::new();
+    for token in Tokens::new(source) {
+        match token.kind {
+            Kind::Ident if blocks.is_empty() => {
+                let name = decode_name(token.text)?;
+                visit(token.start, token.start + token.text.len(), &name);
+            }
+            Kind::Function | Kind::Open(b'(') => blocks.push(b')'),
+            Kind::Open(b'[') => blocks.push(b']'),
+            Kind::Open(b'{') => blocks.push(b'}'),
+            Kind::Close(byte) if blocks.pop() != Some(byte) => return None,
+            Kind::BadString | Kind::BadUrl => return None,
+            _ => {}
+        }
+    }
+    blocks.is_empty().then_some(())
+}
+
 /// Validate the declaration-value token grammar and locate its optional priority.
 /// Open blocks and strings are closed implicitly at EOF by CSS tokenization.
 pub(super) fn declaration_priority(source: &str) -> Option<Option<usize>> {
@@ -979,6 +1298,35 @@ pub(super) fn normalize_comments(source: &str) -> String {
 
 /// Component values separated by actual whitespace or a top-level comment.
 /// Strings and balanced functions/blocks remain intact, borrowing their source.
+/// Lexical components, including adjacent functions and identifiers.
+pub(crate) fn split_component_tokens(source: &str) -> Vec<&str> {
+    let mut values = Vec::new();
+    let mut blocks = Vec::new();
+    let mut start = None;
+    for token in Tokens::new(source) {
+        if blocks.is_empty() && matches!(token.kind, Kind::Whitespace | Kind::Comment) {
+            continue;
+        }
+        start.get_or_insert(token.start);
+        match token.kind {
+            Kind::Function | Kind::Open(b'(') => blocks.push(b')'),
+            Kind::Open(b'[') => blocks.push(b']'),
+            Kind::Open(b'{') => blocks.push(b'}'),
+            Kind::Close(byte) if blocks.last() == Some(&byte) => {
+                blocks.pop();
+            }
+            _ => {}
+        }
+        if blocks.is_empty() {
+            values.push(&source[start.take().unwrap()..token.start + token.text.len()]);
+        }
+    }
+    if let Some(start) = start {
+        values.push(&source[start..]);
+    }
+    values
+}
+
 pub(super) fn split_component_values(source: &str) -> Vec<&str> {
     let mut values = Vec::new();
     let mut blocks = Vec::new();
@@ -1010,6 +1358,30 @@ pub(super) fn split_component_values(source: &str) -> Vec<&str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn serialized_identifiers_round_trip_as_one_decoded_token() {
+        for name in ["Alpha", "1Name", "-2Name", "-", "--name", "A B", "A,B",
+            "A(B)", "A\\B", "A\nB", "A\u{7f}B", "\u{3bb}", "\u{1f600}"] {
+            let serialized = serialize_identifier(name);
+            let decoded = keyword_token(&serialized).expect("serialization must stay one identifier");
+            assert_eq!(decoded, name, "{serialized}");
+        }
+        assert_eq!(serialize_identifier("A\0B"), "A\u{fffd}B");
+    }
+
+    #[test]
+    fn component_tokens_preserve_functions_without_requiring_whitespace() {
+        for source in ["url(icon.svg)no-repeat center center", "url(\"icon.svg\")no-repeat center center"] {
+            let values = split_component_tokens(source);
+            assert_eq!(values.len(), 4);
+            assert_eq!(&values[1..], &["no-repeat", "center", "center"]);
+            assert!(url_body(values[0]).is_some());
+        }
+        assert_eq!(split_component_tokens("calc(1px + 2px)auto"), vec!["calc(1px + 2px)", "auto"]);
+        assert_eq!(split_component_tokens("1px2px"), vec!["1px2px"]);
+        assert_eq!(split_component_tokens("url(\"x)y.svg\")/* split */no-repeat"), vec!["url(\"x)y.svg\")", "no-repeat"]);
+    }
 
     #[test]
     fn streamed_rule_boundaries_match_component_tokens_at_every_split() {
@@ -1091,6 +1463,115 @@ mod tests {
                 assert_eq!(scanner.offset, source.len(), "prefix={prefix:?}");
             }
         }
+    }
+
+    #[test]
+    fn streamed_rule_events_report_nested_groups_and_declaration_blocks() {
+        use RuleBoundaryEvent::*;
+        let source = "@media x{.a{color:red;}@layer y{.b{--x:{a;b};}}}";
+        let boundaries: Vec<_> = source.char_indices()
+            .filter(|(_, ch)| matches!(ch, '{' | '}' | ';'))
+            .map(|(offset, _)| offset).collect();
+        let expected = vec![
+            BlockOpen { offset: boundaries[0], depth: 0 },
+            BlockOpen { offset: boundaries[1], depth: 1 },
+            Statement { end: boundaries[2] + 1, depth: 2 },
+            BlockClose { end: boundaries[3] + 1, depth: 1 },
+            BlockOpen { offset: boundaries[4], depth: 1 },
+            BlockOpen { offset: boundaries[5], depth: 2 },
+            BlockOpen { offset: boundaries[6], depth: 3 },
+            Statement { end: boundaries[7] + 1, depth: 4 },
+            BlockClose { end: boundaries[8] + 1, depth: 3 },
+            Statement { end: boundaries[9] + 1, depth: 3 },
+            BlockClose { end: boundaries[10] + 1, depth: 2 },
+            BlockClose { end: boundaries[11] + 1, depth: 1 },
+            BlockClose { end: boundaries[12] + 1, depth: 0 },
+        ];
+        assert_rule_events_at_every_delivery(source, &expected);
+    }
+
+    fn assert_rule_events_at_every_delivery(source: &str, expected: &[RuleBoundaryEvent]) {
+        for split in source.char_indices().map(|(offset, _)| offset).chain([source.len()]) {
+            let mut scanner = RuleBoundaryScanner::default();
+            let mut actual = Vec::new();
+            scanner.scan_events(&source[..split], false, |event| actual.push(event));
+            scanner.scan_events(source, true, |event| actual.push(event));
+            scanner.scan_events(source, true, |_| panic!("duplicate event after EOF"));
+            assert_eq!(actual, expected, "split={split}, source={source:?}");
+            assert_eq!(scanner.offset, source.len());
+        }
+        let mut scanner = RuleBoundaryScanner::default();
+        let mut actual = Vec::new();
+        for end in source.char_indices().map(|(offset, ch)| offset + ch.len_utf8()) {
+            scanner.scan_events(&source[..end], false, |event| actual.push(event));
+        }
+        scanner.scan_events(source, true, |event| actual.push(event));
+        assert_eq!(actual, expected, "character delivery, source={source:?}");
+    }
+
+    #[test]
+    fn streamed_rule_events_keep_comments_strings_urls_and_component_blocks_opaque() {
+        use RuleBoundaryEvent::*;
+        for opaque in [
+            "/* {;} */red", "'a{;}b'", "\"a\\\"{;}b\"", "'a\\61\r\n{;}b'",
+            "url(a{;}b)", "URL( \n 'a{;}b')", r"u\72l(a\){;}b)",
+            r#"url(bad"{;}tail)"#, "url(a/*{;}*/b)",
+            "fn([{a;b}])", "[a};{b}]", "(a{b;c})",
+            r"\{escaped\;name\}", "'unterminated {;}", "/* unterminated {;}",
+            "url(unterminated{;}", "fn(unterminated{;}", "[unterminated;a};{b]",
+        ] {
+            let source = format!("@media x{{.é{{--x:{opaque};}}}}");
+            let mut expected = vec![
+                BlockOpen { offset: source.find('{').unwrap(), depth: 0 },
+                BlockOpen { offset: source.find("{--x").unwrap(), depth: 1 },
+            ];
+            if !opaque.contains("unterminated") {
+                expected.extend([
+                    Statement { end: source.len() - 2, depth: 2 },
+                    BlockClose { end: source.len() - 1, depth: 1 },
+                    BlockClose { end: source.len(), depth: 0 },
+                ]);
+            }
+            assert_rule_events_at_every_delivery(&source, &expected);
+        }
+    }
+
+    #[test]
+    fn streamed_rule_events_preserve_unmatched_close_and_legacy_boundaries() {
+        use RuleBoundaryEvent::*;
+        let source = "};{a;(b;{c;});[d;{e;}];f;} }";
+        let expected = vec![
+            BlockClose { end: 1, depth: 0 }, Statement { end: 2, depth: 0 },
+            BlockOpen { offset: 2, depth: 0 }, Statement { end: 5, depth: 1 },
+            Statement { end: 14, depth: 1 }, Statement { end: 23, depth: 1 },
+            Statement { end: 25, depth: 1 }, BlockClose { end: 26, depth: 0 },
+            BlockClose { end: 28, depth: 0 },
+        ];
+        assert_rule_events_at_every_delivery(source, &expected);
+        let mut scanner = RuleBoundaryScanner::default();
+        let mut ends = Vec::new();
+        scanner.scan(source, true, |end| ends.push(end));
+        assert_eq!(ends, vec![1, 2, 26, 28]);
+    }
+
+    #[test]
+    fn streamed_rule_events_rebase_cursor_and_pending_name_inside_a_group() {
+        use RuleBoundaryEvent::*;
+        let prefix = "@media x{";
+        let mut scanner = RuleBoundaryScanner::default();
+        let mut events = Vec::new();
+        scanner.scan_events(&format!("{prefix}u"), false, |event| events.push(event));
+        assert_eq!(events, vec![BlockOpen { offset: 8, depth: 0 }]);
+        scanner.discard_prefix(prefix.len());
+        assert_eq!(scanner.offset, 1);
+        events.clear();
+        scanner.scan_events("url(a{;}b);.a{color:red;}}", true, |event| events.push(event));
+        assert_eq!(events, vec![
+            Statement { end: 11, depth: 1 }, BlockOpen { offset: 13, depth: 1 },
+            Statement { end: 24, depth: 2 }, BlockClose { end: 25, depth: 1 },
+            BlockClose { end: 26, depth: 0 },
+        ]);
+        assert!(scanner.is_top_level());
     }
 
     #[test]

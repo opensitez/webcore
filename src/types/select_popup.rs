@@ -24,7 +24,13 @@ pub(crate) struct SelectPopup<'a> {
 }
 
 impl<'a> SelectPopup<'a> {
-    pub fn new(node: &'a WebCore, root_font: f32, viewport: Rect, scroll: f32) -> Self {
+    fn new(
+        node: &'a WebCore,
+        root_font: f32,
+        viewport: Rect,
+        scroll: f32,
+        anchor: Rect,
+    ) -> Self {
         let font_px = node
             .style
             .font_size_px(ComputedStyle::INITIAL_FONT_SIZE_PX, root_font);
@@ -75,7 +81,6 @@ impl<'a> SelectPopup<'a> {
         }
         walk(node, false, false, font_px, &mut index, &mut top, &mut rows);
         let content_height = top + SELECT_POPUP_PADDING * 2.0;
-        let anchor = node.layout.border_rect;
         let below = (viewport.bottom() - anchor.bottom()).max(0.0);
         let above = (anchor.y - viewport.y).max(0.0);
         let open_above = content_height > below && above > below;
@@ -153,8 +158,7 @@ impl Document {
         if (next - old).abs() > f32::EPSILON {
             self.get_box_by_id_mut(select_id).unwrap().layout.scroll_top = next;
             self.note_scroll_action(select_id);
-            let mut event = crate::dom::events::DomEvent::new("scroll", select_id);
-            self.dispatch_dom_event(&mut event);
+            self.queue_scroll_event(select_id);
         }
     }
 
@@ -202,11 +206,22 @@ impl Document {
         } else {
             f32::INFINITY
         };
+        // Popup paint and input use document coordinates; client geometry already
+        // includes ancestor transforms, sticky positioning and overflow scrolling.
+        let client = self.get_bounding_client_rect(self.open_select)?;
+        if client.w <= 0.0 || client.h <= 0.0 {
+            return None;
+        }
+        let anchor = Rect::new(
+            client.x + self.scroll_x,
+            client.y + self.scroll_y,
+            client.w,
+            client.h,
+        );
         Some(SelectPopup::new(
-            node,
-            self.root_font_px(),
+            node, self.root_font_px(),
             Rect::new(self.scroll_x, self.scroll_y, width, height),
-            self.dropdown_scroll,
+            self.dropdown_scroll, anchor,
         ))
     }
 

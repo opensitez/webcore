@@ -298,14 +298,7 @@ mod tests {
             crate::renderer::display_list_builder::build_display_list(&doc.root, 800.0, 600.0);
         let painted = list.commands.iter().any(|cmd| match cmd {
             crate::renderer::display_list::PaintCmd::Image { data, .. } => {
-                let (bytes, w, h) = match data {
-                    crate::renderer::display_list::ImageRef::Owned(d, w, h) => {
-                        (d.as_slice(), *w, *h)
-                    }
-                    crate::renderer::display_list::ImageRef::Shared(d, w, h) => {
-                        (d.as_slice(), *w, *h)
-                    }
-                };
+                let (bytes, w, h) = data.parts();
                 (w, h) == (40, 20) && bytes[..4] == [255, 0, 0, 255]
             }
             _ => false,
@@ -341,14 +334,7 @@ mod tests {
             crate::renderer::display_list_builder::build_display_list(&doc.root, 800.0, 600.0);
         let painted = list.commands.iter().any(|cmd| match cmd {
             crate::renderer::display_list::PaintCmd::Image { rect, data } => {
-                let (bytes, w, h) = match data {
-                    crate::renderer::display_list::ImageRef::Owned(d, w, h) => {
-                        (d.as_slice(), *w, *h)
-                    }
-                    crate::renderer::display_list::ImageRef::Shared(d, w, h) => {
-                        (d.as_slice(), *w, *h)
-                    }
-                };
+                let (bytes, w, h) = data.parts();
                 rect.w > 0.0 && rect.h > 0.0 && (w, h) == (40, 20) && bytes[..4] == [255, 0, 0, 255]
             }
             _ => false,

@@ -112,6 +112,7 @@ impl Document {
         let native = self
             .get_node(target)
             .is_some_and(crate::types::is_text_input);
+        let previous_value = native.then(|| self.value(target));
         let changed = if native {
             self.find_webcore_mut(target)
                 .is_some_and(|node| crate::types::replace_form_input_selection(node, text))
@@ -132,6 +133,13 @@ impl Document {
         };
         if !changed {
             return false;
+        }
+        if previous_value.is_none_or(|value| value != self.value(target)) {
+            if native {
+                self.mark_font_usage_changed_for_node(target);
+            } else {
+                self.mark_font_usage_changed();
+            }
         }
         self.editor.caret_visible = true;
         self.editor.last_blink = std::time::Instant::now();
@@ -276,6 +284,7 @@ mod tests {
             );
         }
         assert!(doc.paste_text("é界"));
+        assert_eq!(doc.font_usage_generation, 1);
         assert_eq!(doc.value(id), "aé界c");
         assert_eq!(doc.selection_start(id), Some(3));
         assert_eq!(doc.selection_end(id), Some(3));
@@ -288,6 +297,18 @@ mod tests {
             ]
         );
         assert_eq!(doc.get_attribute(id, "value").as_deref(), Some("a😀bc"));
+    }
+
+    #[test]
+    fn clipboard_same_value_selection_does_not_change_font_demand() {
+        let (mut doc, id) = input("<input id=t value=abc>");
+        doc.select(id);
+        let generation = doc.font_usage_generation;
+        assert!(doc.paste_text("abc"));
+        assert_eq!(doc.font_usage_generation, generation);
+        doc.select(id);
+        assert!(doc.paste_text("界"));
+        assert_eq!(doc.font_usage_generation, generation + 1);
     }
 
     #[test]

@@ -12,6 +12,86 @@ static EMPTY_CUSTOM_PROPS: std::sync::LazyLock<std::sync::Arc<HashMap<String, St
 
 // ─── New CSS types ────────────────────────────────────────────────────────────
 
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum CssQuotes {
+    #[default]
+    Auto,
+    None,
+    MatchParent,
+    Pairs(std::sync::Arc<[String]>),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CssContentImage {
+    pub url: std::sync::Arc<str>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CssContentValue {
+    pub source: std::sync::Arc<str>,
+    pub image: Option<CssContentImage>,
+}
+
+// Preserve the footprint of the previous optional owned-pair representation.
+const _: () = assert!(std::mem::size_of::<CssQuotes>()
+    <= std::mem::size_of::<Option<Vec<String>>>());
+
+impl CssQuotes {
+    pub(crate) fn is_auto(&self) -> bool { matches!(self, Self::Auto) }
+
+    pub(crate) fn pairs(&self) -> Option<&[String]> {
+        match self {
+            Self::Auto | Self::MatchParent => None,
+            Self::None => Some(&[]),
+            Self::Pairs(pairs) => Some(pairs),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum SliderOrientation {
+    #[default]
+    Auto,
+    LeftToRight,
+    RightToLeft,
+    TopToBottom,
+    BottomToTop,
+}
+
+impl SliderOrientation {
+    pub fn parse(value: &str) -> Option<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "auto" => Some(Self::Auto),
+            "left-to-right" => Some(Self::LeftToRight),
+            "right-to-left" => Some(Self::RightToLeft),
+            "top-to-bottom" => Some(Self::TopToBottom),
+            "bottom-to-top" => Some(Self::BottomToTop),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::LeftToRight => "left-to-right",
+            Self::RightToLeft => "right-to-left",
+            Self::TopToBottom => "top-to-bottom",
+            Self::BottomToTop => "bottom-to-top",
+        }
+    }
+
+    /// Returns (vertical, reversed), shared by native paint and pointer input.
+    pub fn axes(self, vertical_writing: bool, direction: Direction) -> (bool, bool) {
+        match self {
+            Self::Auto => (vertical_writing, direction == Direction::RTL),
+            Self::LeftToRight => (false, false),
+            Self::RightToLeft => (false, true),
+            Self::TopToBottom => (true, false),
+            Self::BottomToTop => (true, true),
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum UserSelect {
     Auto,
@@ -36,6 +116,16 @@ pub enum Resize {
     Inline,
 }
 impl Resize {
+    pub(crate) fn grip_rect(self, rect: Rect, direction: Direction) -> Rect {
+        let size = CSS_RESIZE_GRIP_PX.min(rect.w).min(rect.h).max(0.0);
+        let x = if direction == Direction::RTL {
+            rect.x
+        } else {
+            rect.x + rect.w - size
+        };
+        Rect::new(x, rect.y + rect.h - size, size, size)
+    }
+
     pub fn axes(self, writing_mode: WritingMode) -> (bool, bool) {
         let vertical_writing = writing_mode != WritingMode::HorizontalTB;
         match self {
@@ -292,6 +382,38 @@ pub enum BreakValue {
     Left,
     Right,
     Column,
+    Page,
+    All,
+    Recto,
+    Verso,
+    AvoidPage,
+    AvoidColumn,
+    Region,
+    AvoidRegion,
+}
+impl BreakValue {
+    pub(crate) fn forces_column(self) -> bool {
+        matches!(self, Self::Column | Self::Always | Self::All)
+    }
+
+    pub(crate) fn as_css_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto", Self::Always => "always", Self::Avoid => "avoid",
+            Self::Left => "left", Self::Right => "right", Self::Column => "column",
+            Self::Page => "page", Self::All => "all", Self::Recto => "recto",
+            Self::Verso => "verso", Self::AvoidPage => "avoid-page",
+            Self::AvoidColumn => "avoid-column", Self::Region => "region",
+            Self::AvoidRegion => "avoid-region",
+        }
+    }
+
+    pub(crate) fn as_legacy_css_str(self) -> &'static str {
+        match self {
+            Self::Page => "always",
+            Self::Auto | Self::Avoid | Self::Left | Self::Right => self.as_css_str(),
+            _ => "",
+        }
+    }
 }
 impl Default for BreakValue {
     fn default() -> Self {
@@ -303,6 +425,25 @@ impl Default for BreakValue {
 pub enum BreakInside {
     Auto,
     Avoid,
+    AvoidPage,
+    AvoidColumn,
+    AvoidRegion,
+}
+impl BreakInside {
+    pub(crate) fn avoids_column(self) -> bool {
+        matches!(self, Self::Avoid | Self::AvoidColumn)
+    }
+
+    pub(crate) fn as_css_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto", Self::Avoid => "avoid", Self::AvoidPage => "avoid-page",
+            Self::AvoidColumn => "avoid-column", Self::AvoidRegion => "avoid-region",
+        }
+    }
+
+    pub(crate) fn as_legacy_css_str(self) -> &'static str {
+        match self { Self::Auto | Self::Avoid => self.as_css_str(), _ => "" }
+    }
 }
 impl Default for BreakInside {
     fn default() -> Self {
@@ -340,10 +481,26 @@ impl Default for TextOrientation {
 pub enum CaptionSide {
     Top,
     Bottom,
+    Left,
+    Right,
     BlockStart,
     BlockEnd,
     InlineStart,
     InlineEnd,
+}
+impl CaptionSide {
+    pub(crate) fn as_css_str(self) -> &'static str {
+        match self {
+            Self::Top => "top",
+            Self::Bottom => "bottom",
+            Self::Left => "left",
+            Self::Right => "right",
+            Self::BlockStart => "block-start",
+            Self::BlockEnd => "block-end",
+            Self::InlineStart => "inline-start",
+            Self::InlineEnd => "inline-end",
+        }
+    }
 }
 impl Default for CaptionSide {
     fn default() -> Self {
@@ -716,26 +873,29 @@ fn adjusted_shape_box_radius(radius: f32, outset: f32, coverage: f32) -> f32 {
 pub(crate) fn reduce_shape_box_radii(
     width: f32,
     height: f32,
-    mut rx: [f32; 4],
-    mut ry: [f32; 4],
+    rx: [f32; 4],
+    ry: [f32; 4],
 ) -> ([f32; 4], [f32; 4]) {
-    if width <= 0.0 || height <= 0.0 {
+    if !width.is_finite() || !height.is_finite() || width <= 0.0 || height <= 0.0 {
         return ([0.0; 4], [0.0; 4]);
     }
-    let mut scale = 1.0_f32;
+    // CSS math can resolve an infinite radius to f32::MAX. Summing adjacent
+    // radii in f32 would overflow and collapse the common scale to zero.
+    let rx = rx.map(|radius| f64::from(radius.max(0.0).min(f32::MAX)));
+    let ry = ry.map(|radius| f64::from(radius.max(0.0).min(f32::MAX)));
+    let mut scale = 1.0_f64;
     for (sum, side) in [
-        (rx[0] + rx[1], width),
-        (rx[3] + rx[2], width),
-        (ry[0] + ry[3], height),
-        (ry[1] + ry[2], height),
+        (rx[0] + rx[1], f64::from(width)),
+        (rx[3] + rx[2], f64::from(width)),
+        (ry[0] + ry[3], f64::from(height)),
+        (ry[1] + ry[2], f64::from(height)),
     ] {
         if sum > side {
             scale = scale.min(side / sum);
         }
     }
-    rx = rx.map(|radius| radius.max(0.0) * scale);
-    ry = ry.map(|radius| radius.max(0.0) * scale);
-    (rx, ry)
+    (rx.map(|radius| (radius * scale) as f32),
+        ry.map(|radius| (radius * scale) as f32))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Default)]
@@ -751,20 +911,39 @@ pub enum ClipPathKind {
 }
 
 impl ComputedStyle {
+    pub(crate) fn has_containment(&self) -> bool {
+        self.contain_layout || self.contain_paint || self.contain_size
+            || self.contain_inline_size || self.contain_style
+    }
+
+    pub(crate) fn has_resize_grip(&self) -> bool {
+        self.resize != Resize::None
+            && [self.overflow_x, self.overflow_y]
+                .into_iter()
+                .any(|overflow| {
+                    matches!(overflow, Overflow::Auto | Overflow::Scroll | Overflow::Hidden)
+                })
+    }
+
     pub const INITIAL_FONT_SIZE_PX: f32 = 16.0;
+    pub const INITIAL_BORDER_WIDTH_PX: f32 = 3.0;
     pub const INITIAL_FONT_STRETCH_PERCENT: f32 = 100.0;
+    pub const INITIAL_OVERFLOW_CLIP_MARGIN: &'static str = "0px";
 }
 
 impl Default for ComputedStyle {
     fn default() -> Self {
         Self {
             rare: None,
+            local_inherited_properties: 0,
             display: Display::Inline,
+            normal_flow_display: None,
             position: Position::Static,
             float: Float::None,
             clear: Clear::None,
             z_index: 0,
             z_index_is_auto: true,
+            is_flex_or_grid_item: false,
             overflow_x: Overflow::Visible,
             overflow_y: Overflow::Visible,
 
@@ -798,10 +977,10 @@ impl Default for ComputedStyle {
             //
             // It matters for `border-style: solid` with no width given, and
             // for anything that resets a width to its initial value.
-            border_top_width: CssLength::Px(3.0),
-            border_right_width: CssLength::Px(3.0),
-            border_bottom_width: CssLength::Px(3.0),
-            border_left_width: CssLength::Px(3.0),
+            border_top_width: CssLength::Px(Self::INITIAL_BORDER_WIDTH_PX),
+            border_right_width: CssLength::Px(Self::INITIAL_BORDER_WIDTH_PX),
+            border_bottom_width: CssLength::Px(Self::INITIAL_BORDER_WIDTH_PX),
+            border_left_width: CssLength::Px(Self::INITIAL_BORDER_WIDTH_PX),
 
             border_top_style: BorderStyle::None,
             border_right_style: BorderStyle::None,
@@ -859,7 +1038,8 @@ impl Default for ComputedStyle {
             flex_basis: CssLength::Auto,
             order: 0,
             gap: CssLength::Zero,
-            row_gap: CssLength::Zero,
+            // `normal` uses the parent gutter in a row subgrid, zero elsewhere.
+            row_gap: CssLength::Auto,
             // ⛔ `normal`, not zero. `column-gap`'s initial value is `normal`,
             // which in a MULTI-COLUMN container computes to 1em
             // (css-multicol-1 §4.2); in flex and grid it resolves to 0, which
@@ -908,19 +1088,20 @@ impl Default for ComputedStyle {
             background_position_y: CssLength::Zero,
             background_repeat: BackgroundRepeat::Repeat,
 
-            outline_width: 0.0,
+            outline_width: crate::css::apply::initial_border_width(),
             outline_style: BorderStyle::None,
             outline_color: Color::BLACK,
-            outline_offset: 0.0,
+            outline_offset: CssLength::Zero,
 
             text_overflow: TextOverflow::Clip,
-            text_shadow: None,
+            text_shadow: empty_text_shadows(),
             small_caps: false,
             font_variant_alternates: String::from("normal"),
             font_variant_caps: String::from("normal"),
             font_variant_east_asian: String::from("normal"),
             font_variant_emoji: String::from("normal"),
             font_variant_ligatures: String::from("normal"),
+            font_kerning: webcanvas::canvas::FontKerning::Auto,
             font_variant_numeric: String::from("normal"),
             font_variant_position: String::from("normal"),
 
@@ -1003,6 +1184,7 @@ impl Default for ComputedStyle {
             object_position_y: CssLength::Percent(50.0),
 
             aspect_ratio: None,
+            aspect_ratio_auto: false,
 
             text_decoration_color: None,
             text_decoration_style: TextDecorationStyle::Solid,
@@ -1015,7 +1197,7 @@ impl Default for ComputedStyle {
             text_wrap: String::from("wrap"),
             background_blend_mode: String::from("normal"),
             overflow_anchor: String::from("auto"),
-            overflow_clip_margin: String::from("0px"),
+            overflow_clip_margin: String::from(Self::INITIAL_OVERFLOW_CLIP_MARGIN),
             anchor_name: String::from("none"),
             position_anchor: String::from("auto"),
             view_transition_name: String::from("none"),
@@ -1024,7 +1206,7 @@ impl Default for ComputedStyle {
             offset_path: String::from("none"),
             scrollbar_width: String::from("auto"),
             scrollbar_gutter: String::from("auto"),
-            appearance: String::from("auto"),
+            appearance: String::from("none"),
             field_sizing: String::from("fixed"),
             interpolate_size: String::from("numeric-only"),
             margin_trim: String::from("none"),
@@ -1047,10 +1229,10 @@ impl Default for ComputedStyle {
 
             will_change_transform: false,
 
-            scroll_padding_top: CssLength::Zero,
-            scroll_padding_right: CssLength::Zero,
-            scroll_padding_bottom: CssLength::Zero,
-            scroll_padding_left: CssLength::Zero,
+            scroll_padding_top: CssLength::Auto,
+            scroll_padding_right: CssLength::Auto,
+            scroll_padding_bottom: CssLength::Auto,
+            scroll_padding_left: CssLength::Auto,
             scroll_margin_top: CssLength::Zero,
             scroll_margin_right: CssLength::Zero,
             scroll_margin_bottom: CssLength::Zero,
@@ -1084,7 +1266,6 @@ impl Default for ComputedStyle {
             transform_box: String::from("border-box"),
             transform_style_3d: String::from("flat"),
             perspective: String::from("none"),
-            perspective_origin: String::from("50% 50%"),
             backface_visibility: String::from("visible"),
             css_filter: CssFilters::default(),
 
@@ -1103,7 +1284,7 @@ impl Default for ComputedStyle {
 
             font_stretch: Self::INITIAL_FONT_STRETCH_PERCENT,
             font_synthesis_weight: true,
-            font_synthesis_style: true,
+            font_synthesis_style: webcanvas::fonts::FontSynthesisStyle::Auto,
             font_synthesis_small_caps: true,
             font_synthesis_position: true,
 
@@ -1118,9 +1299,13 @@ impl ComputedStyle {
     /// Inherit inheritable properties from a parent style.
     /// Copy inherited properties from parent using the property table.
     pub fn inherit_from(&mut self, parent: &ComputedStyle) {
+        self.local_inherited_properties = 0;
         for &id in crate::css::property_defs::INHERITED_IDS {
             let def = crate::css::property_defs::get(id);
             (def.copy)(self, parent);
+        }
+        if self.rare().compiled_variant_features.is_some() || parent.rare().compiled_variant_features.is_some() {
+            self.rare_mut().compiled_variant_features = parent.rare().compiled_variant_features.clone();
         }
     }
 
@@ -1180,6 +1365,6 @@ impl ComputedStyle {
         // Pass parent_px as both the em base and the percentage base.
         self.font_size
             .resolve(parent_px, parent_px, root_px)
-            .max(1.0)
+            .max(0.0)
     }
 }

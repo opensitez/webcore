@@ -28,129 +28,251 @@ pub(crate) fn parse_stylesheet_with_counter_styles_cleaned(
         "",
         &mut counter_styles,
         &mut Vec::new(),
+        &mut Vec::new(),
     );
     (rules, counter_styles)
 }
 
-pub(crate) fn parse_stylesheet_definitions_cleaned(
+pub(crate) fn parse_stylesheet_definitions_in_context_cleaned(
     css: &str,
+    groups: &[GroupRule],
 ) -> (
     Option<Vec<CssRule>>,
     Vec<CounterStyleRule>,
     Vec<super::keyframes::KeyframeRule>,
+    Vec<super::PropertyRegistration>,
 ) {
     let mut counters = Vec::new();
     let mut keyframes = Vec::new();
-    let rules = parse_stylesheet_inner(
+    let mut registrations = Vec::new();
+    if groups.iter().any(|group| !group.enabled()) {
+        return (Some(Vec::new()), counters, keyframes, registrations);
+    }
+    let media = groups.iter().fold(MediaConditions::default(), |media, group| group.media(&media));
+    let layer = groups.iter().fold("", |layer, group| group.layer(layer));
+    let mut rules = parse_stylesheet_inner(
         css,
-        &MediaConditions::default(),
-        "",
+        &media,
+        layer,
         &mut counters,
         &mut keyframes,
+        &mut registrations,
     );
-    (rules, counters, keyframes)
+    if let Some(rules) = &mut rules {
+        for group in groups.iter().rev() { group.apply_rules(rules); }
+    }
+    (rules, counters, keyframes, registrations)
 }
 
+#[cfg(test)]
 pub(crate) fn extract_page_rules_cleaned(css: &str) -> Vec<PageRule> {
     let mut rules = Vec::new();
-    let mut s = css;
-
-    while let Some(at) = s.to_ascii_lowercase().find("@page") {
-        s = &s[at + "@page".len()..];
-        let Some(brace) = s.find('{') else {
-            break;
-        };
-        let selector = s[..brace].trim().to_string();
-        let (block, after) = consume_block(&s[brace..]);
-        let (declarations, important_declarations, margin_rules) = parse_page_block(block);
-        if !declarations.is_empty()
-            || !important_declarations.is_empty()
-            || !margin_rules.is_empty()
-        {
-            rules.push(PageRule {
-                selector,
-                declarations,
-                important_declarations,
-                margin_rules,
-            });
-        }
-        s = after;
+    for rule in global_rule_blocks(css) {
+        append_global_page_rule(&rule, &mut rules);
     }
-
     rules
 }
 
-fn parse_page_block(block: &str) -> (Declarations, Declarations, Vec<PageMarginRule>) {
-    let mut declarations_css = String::new();
-    let mut margin_rules = Vec::new();
-    let bytes = block.as_bytes();
-    let mut quote: Option<u8> = None;
-    let mut depth = 0usize;
-    let mut i = 0usize;
-    let mut last = 0usize;
-
-    while i < bytes.len() {
-        match quote {
-            Some(q) => {
-                if bytes[i] == b'\\' {
-                    i += 2;
-                    continue;
-                }
-                if bytes[i] == q {
-                    quote = None;
-                }
-                i += 1;
-                continue;
-            }
-            None => match bytes[i] {
-                b'\\' => {
-                    i += 2;
-                    continue;
-                }
-                b'"' | b'\'' => quote = Some(bytes[i]),
-                b'(' | b'[' => depth += 1,
-                b')' | b']' => depth = depth.saturating_sub(1),
-                b'@' if depth == 0 => {
-                    declarations_css.push_str(&block[last..i]);
-                    let name_start = i + 1;
-                    let mut name_end = name_start;
-                    while name_end < bytes.len()
-                        && (bytes[name_end].is_ascii_alphanumeric() || bytes[name_end] == b'-')
-                    {
-                        name_end += 1;
-                    }
-                    let name = &block[name_start..name_end];
-                    let mut brace = name_end;
-                    while brace < bytes.len() && bytes[brace].is_ascii_whitespace() {
-                        brace += 1;
-                    }
-                    if brace < bytes.len() && bytes[brace] == b'{' {
-                        let nested = &block[brace..];
-                        let (nested_block, after) = consume_block(nested);
-                        if is_page_margin_at_rule(name) {
-                            let (declarations, important_declarations) =
-                                parse_declarations_important(nested_block);
-                            margin_rules.push(PageMarginRule {
-                                name: name.to_ascii_lowercase(),
-                                declarations,
-                                important_declarations,
-                            });
-                        }
-                        i = block.len() - after.len();
-                        last = i;
-                        continue;
-                    } else if let Some(semi_rel) = block[i..].find(';') {
-                        i += semi_rel + 1;
-                        last = i;
-                        continue;
-                    }
-                }
-                _ => {}
-            },
-        }
-        i += 1;
+fn append_global_page_rule(rule: &RuleBlock<'_>, rules: &mut Vec<PageRule>) {
+    if !rule.name.as_ref().is_some_and(|name| name.eq_ignore_ascii_case("page")) { return; }
+    let (declarations, important_declarations, margin_rules) = parse_page_block(rule.body);
+    if !declarations.is_empty() || !important_declarations.is_empty() || !margin_rules.is_empty() {
+        rules.push(PageRule {
+            selector: rule.prelude.to_owned(), declarations, important_declarations, margin_rules,
+        });
     }
-    declarations_css.push_str(&block[last..]);
+}
+
+pub(crate) fn extract_font_and_page_rules_cleaned(
+    css: &str, faces: &mut Vec<FontFaceDecl>, pages: &mut Vec<PageRule>,
+) {
+    #[cfg(test)]
+    if GLOBAL_DEFINITIONS_LEGACY.with(|flag| flag.get()) {
+        super::animation::extract_font_faces_cleaned(css, faces);
+        pages.extend(extract_page_rules_cleaned(css));
+        return;
+    }
+    for rule in global_rule_blocks(css) {
+        super::animation::append_global_font_face(&rule, faces);
+        append_global_page_rule(&rule, pages);
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    static GLOBAL_DEFINITIONS_LEGACY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    // Global walks and yielded definition/style blocks.
+    static GLOBAL_DEFINITIONS_WORK: std::cell::Cell<[usize; 2]> = const { std::cell::Cell::new([0; 2]) };
+}
+
+#[cfg(test)]
+mod global_definitions_fused_tests {
+    use super::*;
+
+    fn run<T>(legacy: bool, action: impl FnOnce() -> T) -> (T, [usize; 2]) {
+        struct Restore(bool, [usize; 2]);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                GLOBAL_DEFINITIONS_LEGACY.with(|flag| flag.set(self.0));
+                GLOBAL_DEFINITIONS_WORK.with(|work| work.set(self.1));
+            }
+        }
+        let _restore = Restore(GLOBAL_DEFINITIONS_LEGACY.with(|flag| flag.replace(legacy)),
+            GLOBAL_DEFINITIONS_WORK.with(|work| work.replace([0; 2])));
+        let result = action();
+        (result, GLOBAL_DEFINITIONS_WORK.with(|work| work.get()))
+    }
+
+    const SOURCE: &str = r#"@FONT-FACE{font-family:First;src:url(file:///nonexistent-first.woff2);font-weight:400}
+        @page :first{size:A4;margin:1cm;@top-left{content:'Page';color:red!important}}
+        @media (min-width:300px){@layer theme{@scope (.owner){@container missing (width > 9999px){
+            @font-face{font-family:Second;src:url(file:///nonexistent-second.woff2)}@page :left{margin:2cm}
+        }}}}
+        @supports (unknown-property:no){@font-face{font-family:Absent;src:url(absent.woff2)}@page{margin:99cm}}
+        @f\6f nt-face{font-family:Third;src:url(file:///nonexistent-third.woff2)}@p\61 ge :right{margin:3cm}
+        @font-face invalid{font-family:Invalid;src:url(invalid.woff2)}@font-face{}@page{}
+        .item{color:green;padding:4px}.item::before{content:'Badge ';color:blue}"#;
+
+    fn definitions(source: &str, legacy: bool) -> ((Vec<FontFaceDecl>, Vec<PageRule>), [usize; 2]) {
+        run(legacy, || {
+            let mut faces = Vec::new();
+            let mut pages = Vec::new();
+            extract_font_and_page_rules_cleaned(source, &mut faces, &mut pages);
+            (faces, pages)
+        })
+    }
+
+    #[test]
+    fn global_definitions_fused_halves_walks_with_exact_qualifiers_and_order() {
+        let mut source = String::from(SOURCE);
+        for index in 0..512 { source.push_str(&format!(".item-{index}{{color:red;width:17px}}")); }
+        let (expected, old_work) = definitions(&source, true);
+        let (actual, work) = definitions(&source, false);
+        assert_eq!(actual, expected);
+        assert_eq!(old_work[0], 2);
+        assert_eq!(work[0], 1);
+        assert_eq!(old_work[1], work[1] * 2);
+        assert!(work[1] > 512);
+        assert_eq!(actual.0.iter().map(|face| face.family.as_str()).collect::<Vec<_>>(),
+            ["First", "Second", "Third"]);
+        assert_eq!(actual.1.iter().map(|page| page.selector.as_str()).collect::<Vec<_>>(),
+            [":first", ":left", ":right"]);
+        assert_eq!(actual.1[0].margin_rules.len(), 1);
+    }
+
+    #[test]
+    fn global_definitions_fused_malformed_unicode_and_opaque_blocks_match_two_walks() {
+        for source in [
+            "", ".item{content:'@font-face{} @page{}'}",
+            "@supports(display:grid){@font-face{font-family:Unicode;src:url('caf\u{e9}.woff2')}@page{margin:1cm}}",
+            "@media screen{@layer{@page :first{@bottom-right{content:'x;y'}}}}",
+            "@font-face bad{font-family:Invalid;src:url(x)}@page{}",
+            "@font-face{font-family:Broken;src:url('unterminated",
+            "@page{margin:1cm;@top-left{content:'unterminated",
+            "@supports(unknown-property:no){@page{margin:9cm}@font-face{src:url(x)}}",
+            "@container unknown(width>1px){@scope (.missing){@page{margin:1cm}}}",
+        ] {
+            assert_eq!(definitions(source, false).0, definitions(source, true).0, "{source:?}");
+        }
+    }
+
+    fn signature(sheet: &Stylesheet) -> Vec<String> {
+        sheet.rules.iter().map(|rule| format!("{:?}", (
+            &rule.selectors, &rule.declarations, &rule.important_declarations,
+            rule.specificity, &rule.media_condition, &rule.layer, &rule.scopes,
+            &rule.container_condition, &rule.nested_container_conditions, &rule.pseudo_element,
+        ))).collect()
+    }
+
+    fn sheet(legacy: bool, split: Option<usize>) -> Stylesheet {
+        run(legacy, || {
+            let mut result = Stylesheet::default();
+            if let Some(split) = split {
+                let mut buffer = crate::CssStreamBuffer::default();
+                for (text, eof) in [(&SOURCE[..split], false), (&SOURCE[split..], true)] {
+                    result.append_fragment(buffer.push_batch(text, eof).parse(
+                        "https://stream.test/main.css", &MediaConditions::default()));
+                }
+            } else { result.parse_and_add_with_base(SOURCE, "https://stream.test/main.css"); }
+            result
+        }).0
+    }
+
+    #[test]
+    fn global_definitions_fused_streamed_metadata_matches_two_walks_every_split() {
+        let whole = sheet(true, None);
+        for split in SOURCE.char_indices().map(|(i, _)| i).chain([SOURCE.len()]) {
+            let actual = sheet(false, Some(split));
+            let expected = sheet(true, Some(split));
+            assert_eq!(actual.font_faces, expected.font_faces, "split={split}");
+            assert_eq!(actual.page_rules, expected.page_rules, "split={split}");
+            assert_eq!(actual.font_faces, whole.font_faces, "split={split}");
+            assert_eq!(actual.page_rules, whole.page_rules, "split={split}");
+            assert_eq!(signature(&actual), signature(&expected), "split={split}");
+            assert_eq!(actual.variables, expected.variables);
+            assert_eq!(actual.layer_declarations, expected.layer_declarations);
+            assert_eq!(actual.source_count, expected.source_count);
+        }
+    }
+
+    #[test]
+    fn global_definitions_fused_styles_geometry_pixels_match_two_walks_dpr_1_2() {
+        fn compare(a: &WebCore, b: &WebCore) {
+            assert_eq!((&a.tag, &a.text), (&b.tag, &b.text));
+            assert_eq!(a.style, b.style, "{}", a.tag);
+            assert_eq!(a.layout.content_rect, b.layout.content_rect, "{}", a.tag);
+            assert_eq!(a.layout.border_rect, b.layout.border_rect, "{}", a.tag);
+            assert_eq!(a.layout.baseline, b.layout.baseline, "{}", a.tag);
+            assert_eq!(a.children.len(), b.children.len());
+            for (a, b) in a.children.iter().zip(&b.children) { compare(a, b); }
+        }
+        for scale in [1.0, 2.0] {
+            for tiled in [false, true] {
+                for width in [240.0, 420.0] {
+                    let mut renderer = crate::Renderer::from_font_system(
+                        crate::layout::inline_layout::cache_test_font_system(false));
+                    renderer.use_tiles = tiled;
+                    let mut paint = |legacy, split| run(legacy, || {
+                        let mut doc = crate::html::parse_html_with_hooks_defer_cascade(
+                            "<!doctype html><style>body{margin:0;background:white;font:16px/20px 'Rune Cache Fixture'}</style><body><main class=owner><p class=item>Ready text</p><a class=item href='/next'>Next</a></main>",
+                            "about:fused-definitions", |_, _| {});
+                        doc.stylesheet.append_fragment(sheet(legacy, split));
+                        doc.device_pixel_ratio = scale;
+                        let mut engine = crate::layout::LayoutEngine::new();
+                        engine.viewport_h = 180.0;
+                        engine.scale = scale;
+                        engine.font_system = Some(&mut renderer.font_system);
+                        engine.layout(&mut doc, width);
+                        drop(engine);
+                        renderer.invalidate_display_list();
+                        let mut pixels = tiny_skia::Pixmap::new((width * scale) as u32, (180.0 * scale) as u32).unwrap();
+                        renderer.render(&mut doc, &mut pixels, scale);
+                        (doc, pixels.data().to_vec())
+                    }).0;
+                    let expected = paint(true, None);
+                    for split in [None, Some(1), Some(SOURCE.len() / 2), Some(SOURCE.len())] {
+                        let actual = paint(false, split);
+                        compare(&actual.0.root, &expected.0.root);
+                        assert_eq!(actual.1, expected.1, "width={width} DPR={scale} tiled={tiled} split={split:?}");
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn parse_page_block(block: &str) -> (Declarations, Declarations, Vec<PageMarginRule>) {
+    let (declarations_css, nested) = split_nested_style_rules(block);
+    let mut margin_rules = Vec::new();
+    for (header, body) in nested {
+        let Some((name, end)) = super::syntax::at_keyword(header) else { continue; };
+        if header[end..].trim().is_empty() && is_page_margin_at_rule(&name) {
+            let (declarations, important_declarations) = parse_declarations_important(body);
+            margin_rules.push(PageMarginRule {
+                name: name.to_ascii_lowercase(), declarations, important_declarations,
+            });
+        }
+    }
 
     let (declarations, important_declarations) = parse_declarations_important(&declarations_css);
     (declarations, important_declarations, margin_rules)
@@ -195,8 +317,8 @@ fn parse_and_eval_supports_condition(cond: &str) -> Option<bool> {
         return None;
     }
 
-    if starts_with_keyword_ci(cond, "not") {
-        let rest = cond[3..].trim_start();
+    if let Some(end) = keyword_token_end(cond, "not") {
+        let rest = cond[end..].trim_start();
         // Mixing 'not' with top-level 'and' or 'or' without parens is invalid syntax
         if matches!(
             scan_supports_operators_outside_parens(rest),
@@ -244,7 +366,7 @@ fn parse_and_eval_supports_in_parens(s: &str) -> Option<bool> {
         }
 
         // Check if inner is a nested condition
-        if starts_with_keyword_ci(inner, "not")
+        if keyword_token_end(inner, "not").is_some()
             || matches!(
                 scan_supports_operators_outside_parens(inner),
                 Ok(SupportsLogicalOp::And(_)) | Ok(SupportsLogicalOp::Or(_))
@@ -256,7 +378,7 @@ fn parse_and_eval_supports_in_parens(s: &str) -> Option<bool> {
 
         // Check for function token inside parens, e.g. (selector(p))
         if let Some((ident, args)) = parse_functional_token(inner) {
-            return Some(eval_functional_token(ident, args));
+            return Some(eval_functional_token(&ident, args));
         }
 
         // Check for declaration inside parens: (prop: value)
@@ -275,7 +397,7 @@ fn parse_and_eval_supports_in_parens(s: &str) -> Option<bool> {
 
     // Top-level functional token, e.g. selector(...), font-format(...), font-tech(...)
     if let Some((ident, args)) = parse_functional_token(s) {
-        return Some(eval_functional_token(ident, args));
+        return Some(eval_functional_token(&ident, args));
     }
 
     // Neither enclosed in parens nor a valid functional token -> syntax error
@@ -294,14 +416,25 @@ fn eval_functional_token(ident: &str, args: &str) -> bool {
             if selectors.len() != 1 {
                 return false;
             }
+            if !parse_selector_for_support(selector).valid {
+                return false;
+            }
             let (base, pseudo, _, _) = strip_pseudo_element(selectors[0].trim());
             pseudo != PseudoElement::Ignored && parse_selector_for_support(&base).valid
         }
-        "font-format" => {
-            let format = unquote_css_string(args.trim());
-            supports_font_format(format.trim())
-        }
-        "font-tech" => supports_font_tech(args.trim()),
+        "font-format" => feature_keyword(args).is_some_and(|format| {
+            matches!(format.to_ascii_lowercase().as_str(),
+                "collection" | "embedded-opentype" | "opentype" | "svg"
+                    | "truetype" | "woff" | "woff2")
+                && super::font_face::supports_font_format(&format)
+        }),
+        "font-tech" => feature_keyword(args).is_some_and(|tech| {
+            matches!(tech.to_ascii_lowercase().as_str(),
+                "features-opentype" | "features-aat" | "features-graphite"
+                    | "color-colrv0" | "color-colrv1" | "color-svg" | "color-sbix"
+                    | "color-cbdt" | "variations" | "palettes" | "incremental")
+                && super::font_face::supports_font_tech(&tech)
+        }),
         _ => false, // <general-enclosed> unknown function: valid syntax, returns false
     }
 }
@@ -324,83 +457,28 @@ fn strip_important_flag(val: &str) -> Option<(&str, bool)> {
 }
 
 fn scan_supports_operators_outside_parens(s: &str) -> Result<SupportsLogicalOp<'_>, ()> {
-    let bytes = s.as_bytes();
-    let mut depth = 0usize;
-    let mut quote: Option<u8> = None;
-    let mut i = 0;
-
     let mut has_and = false;
     let mut has_or = false;
-    let mut op_indices: Vec<(usize, usize)> = Vec::new();
-
-    while i < bytes.len() {
-        if bytes[i] == b'\\' {
-            i += 2;
-            continue;
+    let mut parts = Vec::new();
+    let mut prev_end = 0;
+    super::syntax::visit_top_level_idents(s, |start, end, name| {
+        let and = name.eq_ignore_ascii_case("and");
+        let or = name.eq_ignore_ascii_case("or");
+        if and || or {
+            has_and |= and;
+            has_or |= or;
+            parts.push(&s[prev_end..start]);
+            prev_end = end;
         }
-        match quote {
-            Some(q) => {
-                if bytes[i] == q {
-                    quote = None;
-                }
-            }
-            None => match bytes[i] {
-                b'"' | b'\'' => quote = Some(bytes[i]),
-                b'(' | b'[' | b'{' => depth += 1,
-                b')' | b']' | b'}' => depth = depth.saturating_sub(1),
-                _ if depth == 0 => {
-                    if starts_with_ci(&bytes[i..], b"and") {
-                        let prev_ok =
-                            i == 0 || bytes[i - 1].is_ascii_whitespace() || bytes[i - 1] == b')';
-                        let next_pos = i + 3;
-                        let next_ok = next_pos == bytes.len()
-                            || bytes[next_pos].is_ascii_whitespace()
-                            || bytes[next_pos] == b'(';
-                        if prev_ok && next_ok {
-                            has_and = true;
-                            op_indices.push((i, next_pos));
-                            i = next_pos;
-                            continue;
-                        }
-                    }
-                    if starts_with_ci(&bytes[i..], b"or") {
-                        let prev_ok =
-                            i == 0 || bytes[i - 1].is_ascii_whitespace() || bytes[i - 1] == b')';
-                        let next_pos = i + 2;
-                        let next_ok = next_pos == bytes.len()
-                            || bytes[next_pos].is_ascii_whitespace()
-                            || bytes[next_pos] == b'(';
-                        if prev_ok && next_ok {
-                            has_or = true;
-                            op_indices.push((i, next_pos));
-                            i = next_pos;
-                            continue;
-                        }
-                    }
-                }
-                _ => {}
-            },
-        }
-        i += 1;
-    }
-
-    if depth != 0 || quote.is_some() {
-        return Err(());
-    }
+    })
+    .ok_or(())?;
 
     if has_and && has_or {
         return Err(());
     }
 
-    if op_indices.is_empty() {
+    if parts.is_empty() {
         return Ok(SupportsLogicalOp::None);
-    }
-
-    let mut parts = Vec::new();
-    let mut prev_end = 0;
-    for (start, end) in op_indices {
-        parts.push(&s[prev_end..start]);
-        prev_end = end;
     }
     parts.push(&s[prev_end..]);
 
@@ -411,45 +489,17 @@ fn scan_supports_operators_outside_parens(s: &str) -> Result<SupportsLogicalOp<'
     }
 }
 
-fn parse_functional_token(s: &str) -> Option<(&str, &str)> {
+fn parse_functional_token(s: &str) -> Option<(std::borrow::Cow<'_, str>, &str)> {
     let s = s.trim();
-    if !s.ends_with(')') {
+    let (ident, body_start, function) = super::syntax::name_token(s)?;
+    if !function {
         return None;
     }
-    let open = s.find('(')?;
-    let ident = s[..open].trim();
-    if ident.is_empty() || !is_valid_css_identifier(ident) {
+    let (body, end) = super::syntax::function_body(s, body_start)?;
+    if end != s.len() {
         return None;
     }
-    if !outer_parens_enclose(&s[open..]) {
-        return None;
-    }
-    Some((ident, &s[open + 1..s.len() - 1]))
-}
-
-fn is_valid_css_identifier(ident: &str) -> bool {
-    let bytes = ident.as_bytes();
-    if bytes.is_empty() {
-        return false;
-    }
-    let mut i = 0;
-    if bytes[0] == b'-' {
-        if bytes.len() == 1 {
-            return false;
-        }
-        i = 1;
-    }
-    if !bytes[i].is_ascii_alphabetic() && bytes[i] != b'_' {
-        return false;
-    }
-    i += 1;
-    while i < bytes.len() {
-        if !bytes[i].is_ascii_alphanumeric() && bytes[i] != b'-' && bytes[i] != b'_' {
-            return false;
-        }
-        i += 1;
-    }
-    true
+    Some((ident, body))
 }
 
 fn outer_parens_enclose(s: &str) -> bool {
@@ -488,7 +538,22 @@ fn outer_parens_enclose(s: &str) -> bool {
     depth == 0 && quote.is_none()
 }
 
-fn supports_declaration_matches(prop: &str, value: &str) -> bool {
+pub(crate) fn supports_declaration_matches(prop: &str, value: &str) -> bool {
+    let id = crate::css::properties::resolve(prop);
+    if super::fill_stroke::is_property(id) {
+        // Storing a value is not evidence of paint support.
+        if super::rule::css_wide_keyword(value).is_some() {
+            return matches!(id, super::properties::PropertyId::Fill | super::properties::PropertyId::Stroke
+                | super::properties::PropertyId::StrokeWidth | super::properties::PropertyId::StrokeDasharray
+                | super::properties::PropertyId::StrokeDashoffset);
+        }
+        return super::fill_stroke::legacy_value_valid(id, value);
+    }
+    declaration_is_valid(prop, value)
+}
+
+/// Storage validation is independent of whether paint support is advertised.
+pub(crate) fn declaration_is_valid(prop: &str, value: &str) -> bool {
     if value.is_empty() {
         return false;
     }
@@ -502,109 +567,141 @@ fn supports_declaration_matches(prop: &str, value: &str) -> bool {
     }
 
     let value = value.trim();
-    if ["inherit", "initial", "unset", "revert", "revert-layer"]
-        .iter()
-        .any(|keyword| value.eq_ignore_ascii_case(keyword))
-    {
+    if super::rule::css_wide_keyword(value).is_some() {
         return true;
     }
-    if contains_valid_var_function(value) {
-        return true;
+    match contains_valid_var_function(value) {
+        Ok(true) => return true,
+        Err(()) => return false,
+        Ok(false) => {}
     }
 
     if matches!(id, crate::css::properties::PropertyId::Content) {
         return supports_content_value(value);
     }
 
-    super::supports::declaration_value(id, value)
+    super::supports::declaration_grammar(id, value)
 }
 
-fn contains_valid_var_function(value: &str) -> bool {
-    let mut rest = value;
-    while let Some((_, body_start, end)) = super::apply::find_var_function(rest) {
-        let args = &rest[body_start..end - 1];
-        let name = super::apply::split_top_level_comma(args).map_or(args, |(name, _)| name);
-        if super::apply::variable_name(name).is_some() {
-            return true;
+fn contains_valid_var_function(value: &str) -> Result<bool, ()> {
+    if super::syntax::find_function(value, "var").is_none() { return Ok(false); }
+    let value = if let Some(priority) = super::syntax::declaration_priority(value).ok_or(())? {
+        if !super::syntax::keyword_eq(&value[priority + 1..], "important") { return Err(()); }
+        value[..priority].trim()
+    } else { value };
+    let mut pending = vec![(value, true)];
+    let mut found = false;
+    while let Some((source, declaration_value)) = pending.pop() {
+        // Enclosing declaration validation already checks nested lexical errors.
+        // Ordinary block/function bodies allow punctuation forbidden at declaration level.
+        if declaration_value && super::syntax::declaration_priority(source) != Some(None) {
+            return Err(());
         }
-        rest = &rest[end..];
+        for component in super::syntax::split_component_tokens(source) {
+            if let Some((name, body_start, true)) = super::syntax::name_token(component) {
+                // CSS Syntax closes otherwise valid component blocks at EOF.
+                let body = super::syntax::function_body(component, body_start)
+                    .map_or(&component[body_start..], |(body, _)| body);
+                if name.eq_ignore_ascii_case("var") {
+                    let (name, fallback) = super::apply::split_top_level_comma(body)
+                        .map_or((body, None), |(name, fallback)| (name, Some(fallback)));
+                    if super::apply::variable_name(name).is_none() { return Err(()); }
+                    found = true;
+                    if let Some(fallback) = fallback { pending.push((fallback, true)); }
+                } else {
+                    pending.push((body, false));
+                }
+            } else if matches!(component.as_bytes().first(), Some(b'(' | b'[' | b'{')) {
+                let closed = super::syntax::visit_top_level_idents(component, |_, _, _| {}).is_some();
+                let end = component.len() - usize::from(closed);
+                pending.push((&component[1..end], false));
+            }
+        }
     }
-    false
+    Ok(found)
 }
 
-fn supports_font_format(format: &str) -> bool {
-    super::font_face::supports_font_format(format)
-}
+#[cfg(test)]
+#[path = "../tests/test_supports_var_grammar.rs"]
+mod supports_var_grammar_tests;
 
-fn supports_font_tech(tech: &str) -> bool {
-    super::font_face::supports_font_tech(tech)
-}
-
-fn unquote_css_string(value: &str) -> &str {
-    let bytes = value.as_bytes();
-    if bytes.len() >= 2
-        && ((bytes[0] == b'"' && bytes[bytes.len() - 1] == b'"')
-            || (bytes[0] == b'\'' && bytes[bytes.len() - 1] == b'\''))
-    {
-        &value[1..value.len() - 1]
-    } else {
-        value
-    }
+fn feature_keyword(value: &str) -> Option<std::borrow::Cow<'_, str>> {
+    let value = value.trim();
+    let (name, end, function) = super::syntax::name_token(value)?;
+    (!function && end == value.len()).then_some(name)
 }
 
 fn supports_content_value(value: &str) -> bool {
-    let value = value.trim();
-    if value.is_empty() {
-        return false;
-    }
-    let lower = value.to_ascii_lowercase();
-    if matches!(
-        lower.as_str(),
-        "normal" | "none" | "open-quote" | "close-quote" | "no-open-quote" | "no-close-quote"
-    ) {
-        return true;
-    }
-
-    starts_with_quoted_string(value)
-        || lower.starts_with("url(")
-        || lower.starts_with("attr(")
-        || lower.starts_with("counter(")
-        || lower.starts_with("counters(")
+    super::content_value_for_source(value).is_some()
 }
 
-fn starts_with_quoted_string(value: &str) -> bool {
-    let bytes = value.as_bytes();
-    let Some(&quote @ (b'"' | b'\'')) = bytes.first() else {
-        return false;
-    };
-    let mut i = 1usize;
-    while i < bytes.len() {
-        if bytes[i] == b'\\' {
-            i += 2;
-            continue;
+fn keyword_token_end(s: &str, keyword: &str) -> Option<usize> {
+    let (name, end, function) = super::syntax::name_token(s)?;
+    (!function && name.eq_ignore_ascii_case(keyword)).then_some(end)
+}
+
+#[derive(Clone, Debug)]
+pub(crate) enum GroupRule {
+    Media(String),
+    Supports(bool),
+    Container { condition: String, name: String },
+    Scope(crate::css::rule::ScopeFrame),
+    Layer(String),
+}
+
+impl GroupRule {
+    pub(crate) fn parse(header: &str, parent_layer: &str) -> Option<Self> {
+        let cleaned = strip_css_comments(header);
+        let header = cleaned.trim();
+        let (name, end) = super::syntax::at_keyword(header)?;
+        let argument = header[end..].trim();
+        if name.eq_ignore_ascii_case("media") {
+            Some(Self::Media(argument.to_owned()))
+        } else if name.eq_ignore_ascii_case("supports") {
+            Some(Self::Supports(supports_condition_matches(argument)))
+        } else if name.eq_ignore_ascii_case("container") {
+            let first = crate::css::value_parse::split_top_level_commas(argument)
+                .into_iter().next().unwrap_or(argument);
+            let (name, _) = crate::css::container::parse_container_branch_header(first);
+            Some(Self::Container { condition: argument.to_owned(), name: name.to_owned() })
+        } else if name.eq_ignore_ascii_case("scope") {
+            let (root, limit) = extract_scope_selectors(argument);
+            Some(Self::Scope(crate::css::rule::ScopeFrame { root, limit }))
+        } else if name.eq_ignore_ascii_case("layer") {
+            Some(Self::Layer(if argument.is_empty() { next_anonymous_layer_name() }
+                else { qualify_layer_name(parent_layer, argument) }))
+        } else { None }
+    }
+
+    pub(crate) fn media(&self, parent: &MediaConditions) -> MediaConditions {
+        if let Self::Media(condition) = self { parent.with_query(condition) }
+        else { parent.clone() }
+    }
+
+    pub(crate) fn layer<'a>(&'a self, parent: &'a str) -> &'a str {
+        if let Self::Layer(name) = self { name } else { parent }
+    }
+
+    pub(crate) fn enabled(&self) -> bool { !matches!(self, Self::Supports(false)) }
+
+    pub(crate) fn apply_rules(&self, rules: &mut [CssRule]) {
+        for rule in rules {
+            match self {
+                Self::Container { condition, name } => {
+                    let inner = std::mem::replace(&mut rule.container_condition, condition.clone());
+                    if !inner.is_empty() { rule.nested_container_conditions.insert(0, inner); }
+                    rule.container_name = name.clone();
+                }
+                Self::Scope(frame) => {
+                    rule.scopes.insert(0, frame.clone());
+                    if rule.scope_selector.is_none() { rule.scope_selector = frame.root.clone(); }
+                    if rule.scope_limit_selector.is_none() { rule.scope_limit_selector = frame.limit.clone(); }
+                }
+                Self::Layer(name) if rule.layer.is_empty() => rule.layer = name.clone(),
+                _ => {}
+            }
         }
-        if bytes[i] == quote {
-            return true;
-        }
-        i += 1;
     }
-    false
-}
-
-fn starts_with_ci(haystack: &[u8], needle: &[u8]) -> bool {
-    haystack.len() >= needle.len() && haystack[..needle.len()].eq_ignore_ascii_case(needle)
-}
-
-fn starts_with_keyword_ci(s: &str, keyword: &str) -> bool {
-    let Some(prefix) = s.get(..keyword.len()) else {
-        return false;
-    };
-    let Some(rest) = s.get(keyword.len()..) else {
-        return false;
-    };
-    !rest.is_empty()
-        && prefix.eq_ignore_ascii_case(keyword)
-        && rest.starts_with(char::is_whitespace)
 }
 
 fn parse_stylesheet_inner(
@@ -613,6 +710,7 @@ fn parse_stylesheet_inner(
     parent_layer: &str,
     counter_styles: &mut Vec<CounterStyleRule>,
     keyframes: &mut Vec<super::keyframes::KeyframeRule>,
+    registrations: &mut Vec<super::PropertyRegistration>,
 ) -> Option<Vec<CssRule>> {
     let mut rules = Vec::new();
     let mut s = css.trim();
@@ -647,115 +745,23 @@ fn parse_stylesheet_inner(
             let rest_from_brace = &s[brace..];
             let (inner_block, after_block) = consume_block(rest_from_brace);
 
-            if at_name.eq_ignore_ascii_case("media") {
-                // Extract condition: everything after "@media"
-                let condition = at_header[name_end..].trim();
-                let media_cond = parent_media.with_query(condition);
-                // Recursively parse inner block
-                if let Some(inner_rules) = parse_stylesheet_inner(
-                    inner_block,
-                    &media_cond,
-                    parent_layer,
-                    counter_styles,
-                    keyframes,
+            let group = GroupRule::parse(at_header, parent_layer);
+            if let Some(group) = group {
+                if group.enabled() {
+                    let media = group.media(parent_media);
+                    let layer = group.layer(parent_layer);
+                    if let GroupRule::Layer(name) = &group { declare_layer(name, parent_media); }
+                    if let Some(mut inner_rules) = parse_stylesheet_inner(inner_block, &media, layer,
+                        counter_styles, keyframes, registrations) {
+                        group.apply_rules(&mut inner_rules);
+                        rules.extend(inner_rules);
+                    }
+                }
+            } else if at_name.eq_ignore_ascii_case("property") {
+                if let Some(registration) = super::registered_properties::parse_universal_registration(
+                    at_header[name_end..].trim(), inner_block, parent_media,
                 ) {
-                    for r in inner_rules {
-                        rules.push(r);
-                    }
-                }
-            } else if at_name.eq_ignore_ascii_case("container") {
-                // Each comma-separated alternative may name a different
-                // container, so preserve the complete header for evaluation.
-                let header = at_header[name_end..].trim();
-                let first = crate::css::value_parse::split_top_level_commas(header)
-                    .into_iter()
-                    .next()
-                    .unwrap_or(header);
-                let (cname, _) = crate::css::container::parse_container_branch_header(first);
-                if let Some(mut inner_rules) = parse_stylesheet_inner(
-                    inner_block,
-                    parent_media,
-                    parent_layer,
-                    counter_styles,
-                    keyframes,
-                ) {
-                    for r in &mut inner_rules {
-                        let inner =
-                            std::mem::replace(&mut r.container_condition, header.to_string());
-                        if !inner.is_empty() {
-                            r.nested_container_conditions.insert(0, inner);
-                        }
-                        r.container_name = cname.to_string();
-                    }
-                    for r in inner_rules {
-                        rules.push(r);
-                    }
-                }
-            } else if at_name.eq_ignore_ascii_case("supports") {
-                let condition = at_header[name_end..].trim();
-                if supports_condition_matches(condition) {
-                    if let Some(inner_rules) = parse_stylesheet_inner(
-                        inner_block,
-                        parent_media,
-                        parent_layer,
-                        counter_styles,
-                        keyframes,
-                    ) {
-                        for r in inner_rules {
-                            rules.push(r);
-                        }
-                    }
-                }
-            } else if at_name.eq_ignore_ascii_case("scope") {
-                if let Some(inner_rules) = parse_stylesheet_inner(
-                    inner_block,
-                    parent_media,
-                    parent_layer,
-                    counter_styles,
-                    keyframes,
-                ) {
-                    let (scope_selector, scope_limit_selector) =
-                        extract_scope_selectors(&at_header[name_end..]);
-                    let frame = crate::css::rule::ScopeFrame {
-                        root: scope_selector.clone(),
-                        limit: scope_limit_selector.clone(),
-                    };
-                    for mut r in inner_rules {
-                        r.scopes.insert(0, frame.clone());
-                        if r.scope_selector.is_none() {
-                            r.scope_selector = scope_selector.clone();
-                        }
-                        if r.scope_limit_selector.is_none() {
-                            r.scope_limit_selector = scope_limit_selector.clone();
-                        }
-                        rules.push(r);
-                    }
-                }
-            } else if at_name.eq_ignore_ascii_case("layer") {
-                // `@layer name { … }` — every rule inside belongs to that layer.
-                // Naming a layer here also declares its order, if a preceding
-                // `@layer a, b;` statement did not already.
-                let mut name = at_header[name_end..].trim().to_string();
-                if name.is_empty() {
-                    name = next_anonymous_layer_name();
-                } else {
-                    name = qualify_layer_name(parent_layer, &name);
-                }
-                declare_layer(&name, parent_media);
-                if let Some(inner_rules) = parse_stylesheet_inner(
-                    inner_block,
-                    parent_media,
-                    &name,
-                    counter_styles,
-                    keyframes,
-                ) {
-                    for mut r in inner_rules {
-                        // An inner `@layer` wins — it is the more specific one.
-                        if r.layer.is_empty() {
-                            r.layer = name.clone();
-                        }
-                        rules.push(r);
-                    }
+                    registrations.push(registration);
                 }
             } else if at_name.eq_ignore_ascii_case("keyframes")
                 || at_name.eq_ignore_ascii_case("-webkit-keyframes")
@@ -778,14 +784,17 @@ fn parse_stylesheet_inner(
                 if !name.is_empty()
                     && (!declarations.is_empty() || !important_declarations.is_empty())
                 {
-                    counter_styles.push(CounterStyleRule {
+                    let mut rule = CounterStyleRule {
                         name: name.to_string(),
                         declarations,
                         important_declarations,
                         media_condition: parent_media.clone(),
                         layer: parent_layer.to_string(),
                         author_origin: false,
-                    });
+                        ..CounterStyleRule::default()
+                    };
+                    compile_counter_style_descriptors(&mut rule);
+                    counter_styles.push(rule);
                 }
             }
             // else: @keyframes, @font-face, etc. — skip the block
@@ -813,42 +822,45 @@ fn parse_stylesheet_inner(
         // whole list before a single rule is built, because the loop below
         // emits one `CssRule` per comma-separated selector and would otherwise
         // keep the good half.
-        let list_is_valid = split_selectors(selector_text).iter().all(|sel_str| {
+        let mut selectors = Vec::new();
+        let mut list_is_valid = true;
+        for sel_str in split_selectors(selector_text) {
             let sel_str = sel_str.trim();
             if sel_str.is_empty() {
-                return true;
+                continue;
             }
-            let (sel_for_match, _, _, _) = strip_pseudo_element(sel_str);
-            parse_selector(&sel_for_match).valid
-        });
+            let (sel_for_match, pseudo_elem, is_slotted, slotted_slot_selector) =
+                strip_pseudo_element(sel_str);
+            let original = parse_selector(sel_str);
+            if !original.valid {
+                list_is_valid = false;
+                break;
+            }
+            let slotted_specificity = is_slotted.then(|| original.specificity());
+            let sel = if sel_for_match == sel_str { original } else { parse_selector(&sel_for_match) };
+            if !sel.valid {
+                list_is_valid = false;
+                break;
+            }
+            let specificity = slotted_specificity.unwrap_or_else(|| sel.specificity());
+            selectors.push((sel_str, sel, pseudo_elem, is_slotted, slotted_slot_selector, specificity));
+        }
         if !list_is_valid {
             continue;
         }
 
         if !declarations.is_empty() || !important_declarations.is_empty() {
-            // Split comma-separated selectors (respecting parentheses)
-            for sel_str in split_selectors(selector_text) {
-                let sel_str = sel_str.trim();
-                if sel_str.is_empty() {
-                    continue;
-                }
-
+            for (sel_str, sel, pseudo_elem, is_slotted, slotted_slot_selector, sp) in selectors {
                 let original_selector = sel_str.to_string();
-
-                // Detect ::before / ::after pseudo-elements, strip from selector for matching
-                let (sel_for_match, pseudo_elem, is_slotted, slotted_slot_selector) =
-                    strip_pseudo_element(sel_str);
-
-                let sel = parse_selector(&sel_for_match);
-                let sp = sel.specificity();
 
                 let is_hover = sel.has_hover;
 
                 let mut rule = CssRule::default();
                 rule.selectors = vec![sel];
+                const SCROLLBAR_SUFFIX: &str = "::-webkit-scrollbar";
                 if sel_str
-                    .to_ascii_lowercase()
-                    .ends_with("::-webkit-scrollbar")
+                    .get(sel_str.len().saturating_sub(SCROLLBAR_SUFFIX.len())..)
+                    .is_some_and(|suffix| suffix.eq_ignore_ascii_case(SCROLLBAR_SUFFIX))
                 {
                     if declarations.get("display").map(String::as_str) == Some("none") {
                         rule.declarations
@@ -892,6 +904,7 @@ fn parse_stylesheet_inner(
                 parent_layer,
                 &mut Vec::new(),
                 &mut Vec::new(),
+                &mut Vec::new(),
             ) {
                 rules.extend(inner_rules);
             }
@@ -901,19 +914,22 @@ fn parse_stylesheet_inner(
     Some(rules)
 }
 
-fn split_nested_style_rules(block: &str) -> (String, Vec<(String, String)>) {
-    let mut declarations = String::new();
+fn split_nested_style_rules(block: &str) -> (std::borrow::Cow<'_, str>, Vec<(&str, &str)>) {
+    let mut declarations: Option<String> = None;
     let mut nested = Vec::new();
     let mut cursor = 0usize;
     while let Some(relative_brace) = find_next_top_level_open_brace(&block[cursor..]) {
         let brace = cursor + relative_brace;
         let before = &block[cursor..brace];
-        let last = split_declarations(before).last().copied().unwrap_or(before);
-        let selector_start = brace - last.len();
+        let selector_start = cursor
+            + super::syntax::top_level_delimiters(before, b';')
+                .last()
+                .map_or(0, |end| end + 1);
 
         let selector = block[selector_start..brace].trim();
         let (nested_block, after) = consume_block(&block[brace..]);
         let after_idx = block.len() - after.len();
+        let declarations = declarations.get_or_insert_with(String::new);
         if declaration_parts(selector).is_some_and(|(name, _)| name.starts_with("--")) {
             declarations.push_str(&block[cursor..after_idx]);
             cursor = after_idx;
@@ -921,11 +937,17 @@ fn split_nested_style_rules(block: &str) -> (String, Vec<(String, String)>) {
         }
         declarations.push_str(&block[cursor..selector_start]);
         if !selector.is_empty() {
-            nested.push((selector.to_string(), nested_block.to_string()));
+            nested.push((selector, nested_block));
         }
         cursor = after_idx;
     }
-    declarations.push_str(&block[cursor..]);
+    let declarations = match declarations {
+        Some(mut declarations) => {
+            declarations.push_str(&block[cursor..]);
+            std::borrow::Cow::Owned(declarations)
+        }
+        None => std::borrow::Cow::Borrowed(block),
+    };
     (declarations, nested)
 }
 
@@ -959,6 +981,212 @@ pub(crate) fn strip_css_comments(css: &str) -> String {
     super::syntax::normalize_comments(css)
 }
 
+#[cfg(test)]
+mod counter_style_metadata_tests {
+    use super::*;
+
+    #[test]
+    fn counter_style_symbol_metadata_validates_full_tokens_and_shares_decoded_storage() {
+        let (_, rules) = parse_stylesheet_with_counter_styles_cleaned(r#"
+            @counter-style badge {
+                system:numeric; symbols:A "B"; symbols:"x" "y" 12;
+                negative:open close; negative:"<" ">" "!";
+                pad:"0" calc(1 + 2); pad:4 "x" "y";
+                prefix:"["; prefix:inherit; suffix:close; suffix:12;
+            }
+            @counter-style additive { system:additive; additive-symbols:5 V, I 1, 0 ""; additive-symbols:1 X, 2 Y }
+        "#);
+        let rule = &rules[0];
+        let symbols = rule.symbols.as_ref().unwrap();
+        assert_eq!(symbols.iter().map(|symbol| symbol.as_text().unwrap()).collect::<Vec<_>>(), ["A", "B"]);
+        let negative = rule.negative.as_ref().unwrap();
+        assert_eq!(negative.before.as_text(), Some("open"));
+        assert_eq!(negative.after.as_text(), Some("close"));
+        let pad = rule.pad.as_ref().unwrap();
+        assert_eq!(pad.width, 3);
+        assert_eq!(pad.symbol.as_text(), Some("0"));
+        assert_eq!(rule.prefix.as_ref().and_then(|symbol| symbol.as_text()), Some("["));
+        assert_eq!(rule.suffix.as_ref().and_then(|symbol| symbol.as_text()), Some("close"));
+        let clone = rule.clone();
+        assert!(std::sync::Arc::ptr_eq(symbols, clone.symbols.as_ref().unwrap()));
+        assert!(std::sync::Arc::ptr_eq(&negative.before, &clone.negative.as_ref().unwrap().before));
+        assert!(std::sync::Arc::ptr_eq(&negative.after, &clone.negative.as_ref().unwrap().after));
+        assert!(std::sync::Arc::ptr_eq(&pad.symbol, &clone.pad.as_ref().unwrap().symbol));
+        assert!(std::sync::Arc::ptr_eq(rule.prefix.as_ref().unwrap(), clone.prefix.as_ref().unwrap()));
+        assert!(std::sync::Arc::ptr_eq(rule.suffix.as_ref().unwrap(), clone.suffix.as_ref().unwrap()));
+        let additive = rules[1].additive_symbols.as_ref().unwrap();
+        assert_eq!(additive.iter().map(|(weight, symbol)| (*weight, symbol.as_text().unwrap())).collect::<Vec<_>>(),
+            [(5, "V"), (1, "I"), (0, "")]);
+        assert!(std::sync::Arc::ptr_eq(additive, rules[1].clone().additive_symbols.as_ref().unwrap()));
+    }
+
+    #[test]
+    fn counter_style_symbol_metadata_keeps_empty_values_distinct_from_missing() {
+        let (_, rules) = parse_stylesheet_with_counter_styles_cleaned(r#"
+            @counter-style empty { system:extends base; prefix:""; suffix:""; negative:"" ""; pad:0 "" }
+            @counter-style missing { system:extends base; prefix:initial; suffix:12; negative:12; pad:-1 "x" }
+            @counter-style escaped { system:cyclic; symbols:\41  \42 ; prefix:"\5b "; suffix:"\5d " }
+            @counter-style math-zero { system:extends base; pad:calc(-1) X }
+        "#);
+        assert_eq!(rules[0].prefix.as_ref().and_then(|symbol| symbol.as_text()), Some(""));
+        assert_eq!(rules[0].suffix.as_ref().and_then(|symbol| symbol.as_text()), Some(""));
+        assert_eq!(rules[0].negative.as_ref().unwrap().before.as_text(), Some(""));
+        assert_eq!(rules[0].negative.as_ref().unwrap().after.as_text(), Some(""));
+        assert_eq!(rules[0].pad.as_ref().unwrap().width, 0);
+        assert_eq!(rules[0].pad.as_ref().unwrap().symbol.as_text(), Some(""));
+        assert!(rules[1].prefix.is_none() && rules[1].suffix.is_none()
+            && rules[1].negative.is_none() && rules[1].pad.is_none());
+        assert_eq!(rules[2].symbols.as_ref().unwrap().iter().map(|symbol| symbol.as_text().unwrap()).collect::<Vec<_>>(), ["A", "B"]);
+        assert_eq!(rules[2].prefix.as_ref().and_then(|symbol| symbol.as_text()), Some("["));
+        assert_eq!(rules[2].suffix.as_ref().and_then(|symbol| symbol.as_text()), Some("]"));
+        assert_eq!(rules[3].pad.as_ref().unwrap().width, 0);
+        assert_eq!(rules[3].pad.as_ref().unwrap().symbol.as_text(), Some("X"));
+        assert_eq!(parse_counter_style_symbol(" /* leading */ \"X\" /* trailing */ ").as_ref().and_then(|symbol| symbol.as_text()), Some("X"));
+        assert!(parse_counter_style_symbol("\"X\" /* trailing */ \"Y\"").is_none());
+    }
+
+    #[test]
+    fn counter_style_ranges_compile_last_valid_descriptor_in_source_order() {
+        let (_, rules) = parse_stylesheet_with_counter_styles_cleaned(r#"
+            @counter-style retained { system:cyclic; symbols:"A"; range:1 2; range:4 5; range:3 1 }
+            @counter-style own-auto { system:extends retained; range:1 2; range:auto; range:3 1 }
+            @counter-style missing { system:extends retained; range:3 1 }
+            @counter-style inherited { system:extends retained }
+            @counter-style important { system:extends retained; range:4 5; range:auto !important }
+        "#);
+        assert_eq!(rules.len(), 5);
+        let Some(CounterStyleRange::Bounds(bounds)) = &rules[0].range else {
+            panic!("last valid range should be compiled");
+        };
+        assert_eq!(&**bounds, &[(4, 5)]);
+        assert_eq!(rules[1].range, Some(CounterStyleRange::Auto));
+        assert_eq!(rules[2].range, None);
+        assert_eq!(rules[3].range, None);
+        assert_eq!(rules[4].range, rules[0].range);
+        let cloned = rules[0].clone();
+        let Some(CounterStyleRange::Bounds(cloned_bounds)) = &cloned.range else {
+            panic!("cloned metadata should retain bounds");
+        };
+        assert!(std::sync::Arc::ptr_eq(bounds, cloned_bounds));
+    }
+}
+
+#[cfg(test)]
+mod parse_reuse_tests {
+    use super::*;
+
+    #[test]
+    fn flat_declaration_blocks_borrow_raw_source() {
+        for block in [
+            "",
+            "color:red; font:20px/30px sans-serif",
+            r#"content:"Unicode \00e9 {;} /*literal*/";--label:'café';background:url("data:image/svg+xml,{x}")"#,
+            r"--escaped: \{; color:blue;",
+            "/* {ignored} */ color:red;",
+            r#"content:"unterminated { ;"#,
+        ] {
+            let (declarations, nested) = split_nested_style_rules(block);
+            assert!(matches!(declarations, std::borrow::Cow::Borrowed(_)), "{block:?}");
+            assert_eq!(declarations.as_ref(), block);
+            assert!(nested.is_empty(), "{block:?}");
+        }
+    }
+
+    #[test]
+    fn borrowed_nested_rules_preserve_custom_blocks_at_rules_and_recovery() {
+        let block = r#"color:red;--payload:{label:"café;{}"}; & .child {content:"raw;{}"} @media (min-width:1px) {&:hover {color:blue}} opacity:1;"#;
+        let (declarations, nested) = split_nested_style_rules(block);
+        assert_eq!(declarations.as_ref(), r#"color:red;--payload:{label:"café;{}"}; opacity:1;"#);
+        assert_eq!(nested, vec![
+            ("& .child", r#"content:"raw;{}""#),
+            ("@media (min-width:1px)", "&:hover {color:blue}"),
+        ]);
+        for (selector, body) in &nested {
+            let source = block.as_ptr() as usize..block.as_ptr() as usize + block.len();
+            assert!(source.contains(&(selector.as_ptr() as usize)));
+            assert!(source.contains(&(body.as_ptr() as usize)));
+        }
+        let (declarations, nested) = split_nested_style_rules("color:red;& .tail {color:blue");
+        assert_eq!(declarations.as_ref(), "color:red;");
+        assert_eq!(nested, vec![("& .tail", "color:blue")]);
+    }
+
+    #[test]
+    fn allocation_free_scrollbar_suffix_preserves_ascii_case_and_unicode() {
+        let rules = parse_stylesheet(
+            ".café::-WEBKIT-scrollbar{display:none!important}\
+             .café{content:'/*literal*/ {;}';color:red}\
+             .bad:unknown-pseudo{color:blue}\
+             @media (min-width:1px){.tail{color:green}}"
+        ).unwrap();
+        assert_eq!(rules.len(), 3);
+        assert_eq!(rules[0].original_selector, ".café::-WEBKIT-scrollbar");
+        assert_eq!(rules[0].important_declarations.get("scrollbar-width").map(String::as_str), Some("none"));
+        assert_eq!(rules[1].declarations.get("content").map(String::as_str), Some("'/*literal*/ {;}'"));
+        assert_eq!(rules[2].original_selector, ".tail");
+    }
+
+    #[test]
+    #[ignore = "manual CSS parser timing; optionally set WEBCORE_CSS_PARSE_FIXTURE to extracted Gmail CSS"]
+    fn benchmark_gmail_sized_css_parser() {
+        let css = match std::env::var("WEBCORE_CSS_PARSE_FIXTURE") {
+            Ok(path) => std::fs::read_to_string(path).expect("read UTF-8 CSS fixture"),
+            Err(std::env::VarError::NotPresent) => {
+                let mut css = String::with_capacity(8 * 1024 * 1024);
+                for index in 0..35_000 {
+                    use std::fmt::Write;
+                    writeln!(css,
+                        ".gmail-{index}[data-state=\"active\"]:hover{{color:var(--mail-foreground,#202124);\
+                         padding:4px 8px;display:flex;font:14px/20px sans-serif;\
+                         content:\"café {{;}} /*literal*/\";background:url(\"data:image/svg+xml,{{icon}}\");}}"
+                    ).unwrap();
+                }
+                css
+            }
+            Err(error) => panic!("CSS fixture environment: {error}"),
+        };
+        let started = std::time::Instant::now();
+        let mut count = 0;
+        for _ in 0..10 {
+            let rules = parse_stylesheet(std::hint::black_box(&css)).unwrap();
+            count = rules.len();
+            assert!(count > 0, "fixture must contain style rules");
+            std::hint::black_box(rules);
+        }
+        eprintln!("CSS bytes={}, rules={}, ten parses={:?}", css.len(), count, started.elapsed());
+    }
+
+    #[test]
+    fn parsed_selector_list_preserves_pseudo_elements_and_source_order() {
+        let mut sheet = Stylesheet::default();
+        sheet.parse_and_add("@layer first, second; @layer second { :root { --tone: red } .x, .x:hover, .x::before { color: var(--tone) } } .last { color: blue }");
+        assert_eq!(sheet.layer_order, vec!["first", "second"]);
+        assert_eq!(sheet.variables["--tone"], "red");
+        let selectors: Vec<_> = sheet.rules.iter().map(|rule| rule.original_selector.as_str()).collect();
+        assert_eq!(selectors, vec![":root", ".x", ".x:hover", ".x::before", ".last"]);
+        assert!(sheet.rules[2].is_hover);
+        assert_eq!(sheet.rules[3].pseudo_element, PseudoElement::Before);
+        assert_eq!(sheet.rules[3].layer, "second");
+        assert!(sheet.rules[4].layer.is_empty());
+    }
+
+    #[test]
+    fn invalid_selector_rejects_whole_list_after_valid_selector() {
+        let rules = parse_stylesheet(".good, .bad:unknown-pseudo { color: red } .last { color: blue }").unwrap();
+        assert_eq!(rules.len(), 1);
+        assert_eq!(rules[0].original_selector, ".last");
+    }
+
+    #[test]
+    fn structural_page_walk_preserves_mixed_case_and_utf8_offsets() {
+        let rules = extract_page_rules_cleaned(".x { content: '\u{20ac}' } @PaGe :first { margin: 1px } @PAGE :left { size: A4 }");
+        assert_eq!(rules.len(), 2);
+        assert_eq!(rules[0].selector, ":first");
+        assert_eq!(rules[0].declarations.get("margin").map(String::as_str), Some("1px"));
+        assert_eq!(rules[1].selector, ":left");
+    }
+}
+
 /// Case-insensitive substring search without allocating a lowercased copy.
 pub fn find_case_insensitive(haystack: &str, needle: &str) -> Option<usize> {
     let needle_bytes = needle.as_bytes();
@@ -970,7 +1198,37 @@ pub fn find_case_insensitive(haystack: &str, needle: &str) -> Option<usize> {
     if hbytes.len() < nlen {
         return None;
     }
-    'outer: for i in 0..=(hbytes.len() - nlen) {
+    let mut start = 0;
+    if needle_bytes[0].is_ascii_punctuation() {
+        let last_start = hbytes.len() - nlen;
+        let mut previous = 0;
+        let mut dense_candidates = 0;
+        let mut dense_start = None;
+        for (i, _) in haystack.match_indices(char::from(needle_bytes[0])) {
+            if i > last_start {
+                break;
+            }
+            // Dense punctuation favors the byte loop over repeated candidate searches.
+            dense_candidates = if i - previous < 8 {
+                dense_candidates + 1
+            } else {
+                0
+            };
+            previous = i;
+            if dense_candidates == 4 {
+                dense_start = Some(i);
+                break;
+            }
+            if hbytes[i..i + nlen].eq_ignore_ascii_case(needle_bytes) {
+                return Some(i);
+            }
+        }
+        match dense_start {
+            Some(i) => start = i,
+            None => return None,
+        }
+    }
+    'outer: for i in start..=(hbytes.len() - nlen) {
         for j in 0..nlen {
             if hbytes[i + j].to_ascii_lowercase() != needle_bytes[j].to_ascii_lowercase() {
                 continue 'outer;
@@ -979,6 +1237,93 @@ pub fn find_case_insensitive(haystack: &str, needle: &str) -> Option<usize> {
         return Some(i);
     }
     None
+}
+
+#[cfg(test)]
+mod case_insensitive_search_tests {
+    use super::find_case_insensitive;
+
+    fn naive(haystack: &str, needle: &str) -> Option<usize> {
+        let needle = needle.as_bytes();
+        if needle.is_empty() {
+            return Some(0);
+        }
+        haystack
+            .as_bytes()
+            .windows(needle.len())
+            .position(|window| {
+                window
+                    .iter()
+                    .zip(needle)
+                    .all(|(a, b)| a.to_ascii_lowercase() == b.to_ascii_lowercase())
+            })
+    }
+
+    #[test]
+    fn candidate_search_matches_naive_byte_windows() {
+        let atoms = ["a", "A", "<", "/", "\u{130}", "\u{20ac}"];
+        let needles = [
+            "",
+            "a",
+            "A",
+            "<a",
+            "/A",
+            "</script>",
+            "\u{130}",
+            "\u{20ac}",
+            "<\u{130}",
+            "<\u{20ac}",
+            "0a",
+            "\n",
+            "\0",
+        ];
+        for length in 0..=4 {
+            for mut code in 0..atoms.len().pow(length) {
+                let mut haystack = String::new();
+                for _ in 0..length {
+                    haystack.push_str(atoms[code % atoms.len()]);
+                    code /= atoms.len();
+                }
+                for needle in needles {
+                    assert_eq!(
+                        find_case_insensitive(&haystack, needle),
+                        naive(&haystack, needle),
+                        "{haystack:?} / {needle:?}"
+                    );
+                }
+            }
+        }
+        for byte in 0u8..=127 {
+            if !byte.is_ascii_punctuation() {
+                continue;
+            }
+            let needle = format!("{}Ab\u{130}", char::from(byte));
+            let haystack = format!(
+                "\u{20ac}\u{130}{}wrong{}",
+                char::from(byte),
+                needle.to_ascii_uppercase()
+            );
+            assert_eq!(
+                find_case_insensitive(&haystack, &needle),
+                naive(&haystack, &needle)
+            );
+        }
+    }
+
+    #[test]
+    fn dense_candidate_fallback_preserves_first_match_and_offsets() {
+        for prefix in ["", "\u{130}\u{20ac}", "long candidate-free prefix"] {
+            for unit in ["<", "<x", "<abcdef", "<abcdefghijklmno"] {
+                let haystack = format!("{prefix}{}\u{130}</ScRiPt></script>", unit.repeat(100));
+                assert_eq!(
+                    find_case_insensitive(&haystack, "</script>"),
+                    naive(&haystack, "</script>")
+                );
+                assert_eq!(find_case_insensitive(&haystack, "</style>"), None);
+                assert_eq!(find_case_insensitive(&haystack, "<"), naive(&haystack, "<"));
+            }
+        }
+    }
 }
 
 /// Detect and strip pseudo-elements from a selector string.
@@ -1011,37 +1356,37 @@ fn simple_pseudo_element(source: &str) -> Option<(usize, PseudoElement)> {
     None
 }
 
+fn part_arguments_valid(source: &str) -> bool {
+    let names = super::syntax::split_component_tokens(source);
+    !names.is_empty() && names.iter().all(|name| super::syntax::keyword_token(name).is_some())
+}
+
 fn strip_pseudo_element(sel: &str) -> (String, PseudoElement, bool, Option<CssSelector>) {
-    // :: double-colon pseudo-elements
-    if let Some(pos) = find_unescaped(sel, "::") {
-        let pe_str = sel[pos + 2..].to_ascii_lowercase();
-        let (kw_len, pe) = if let Some(simple) = simple_pseudo_element(&pe_str) {
-            simple
-        } else if pe_str == "-webkit-scrollbar" {
-            let clean = sel[..pos].trim();
-            return (
-                if clean.is_empty() { "*" } else { clean }.to_string(),
-                PseudoElement::None,
-                false,
-                None,
-            );
-        } else if let Some(len) = pseudo_function_len(&pe_str, "part") {
-            (len, PseudoElement::Ignored)
-        } else if let Some(len) = pseudo_function_len(&pe_str, "slotted") {
-            let original = &sel[pos + 2..pos + 2 + len];
-            let inner = original
-                .strip_prefix("slotted(")
-                .or_else(|| original.strip_prefix("SLOTTED("))
-                .or_else(|| original.get(8..))
-                .unwrap_or("")
-                .strip_suffix(')')
-                .unwrap_or("")
-                .trim();
-            let clean = if inner.is_empty() {
-                "*".to_string()
-            } else {
-                inner.to_string()
+    // Only top-level colon tokens can introduce a rule's pseudo-element.
+    // Attribute strings and nested functional lists are opaque here.
+    for pos in super::syntax::top_level_delimiters(sel, b':') {
+        let double = sel[pos..].starts_with("::");
+        let start = pos + if double { 2 } else { 1 };
+        let Some((name, consumed, function)) = super::syntax::name_token(&sel[start..]) else {
+            continue;
+        };
+        let name = name.to_ascii_lowercase();
+        if !double && !matches!(name.as_str(), "before" | "after" | "first-line" | "first-letter") {
+            continue;
+        }
+        if function {
+            let Some((inner, end)) = super::syntax::function_body(&sel[start..], consumed) else {
+                return (String::new(), PseudoElement::Ignored, false, None);
             };
+            if name == "part" && part_arguments_valid(inner) {
+                let clean = format!("{}{}", &sel[..pos], &sel[start + end..]);
+                let clean = if clean.trim().is_empty() { "*".into() } else { clean };
+                return (clean, PseudoElement::Ignored, false, None);
+            }
+            if name != "slotted" {
+                return (String::new(), PseudoElement::Ignored, false, None);
+            }
+            let clean = format!("{}{}", inner.trim(), &sel[start + end..]);
             let prefix = sel[..pos].trim();
             let slot_selector = if prefix.is_empty() {
                 None
@@ -1050,11 +1395,15 @@ fn strip_pseudo_element(sel: &str) -> (String, PseudoElement, bool, Option<CssSe
                 if parsed.valid { Some(parsed) } else { None }
             };
             return (clean, PseudoElement::None, true, slot_selector);
+        }
+        let pe = if let Some((_, pe)) = simple_pseudo_element(&name) {
+            pe
+        } else if name == "-webkit-scrollbar" {
+            PseudoElement::None
         } else {
-            // Unknown vendor or other pseudo-element — ignore rule entirely
             return (String::new(), PseudoElement::Ignored, false, None);
         };
-        let clean = format!("{}{}", &sel[..pos], &sel[pos + 2 + kw_len..])
+        let clean = format!("{}{}", &sel[..pos], &sel[start + consumed..])
             .trim()
             .to_string();
         let clean = if clean.is_empty() {
@@ -1064,52 +1413,7 @@ fn strip_pseudo_element(sel: &str) -> (String, PseudoElement, bool, Option<CssSe
         };
         return (clean, pe, false, None);
     }
-    // CSS2 single-colon :before / :after (not preceded by another colon)
-    let sel_lower = sel.to_ascii_lowercase();
-    for (kw, pe) in &[
-        (":before", PseudoElement::Before),
-        (":after", PseudoElement::After),
-    ] {
-        if let Some(pos) = find_unescaped(&sel_lower, kw) {
-            if pos > 0 && sel.as_bytes()[pos - 1] == b':' {
-                continue;
-            }
-            let clean = format!("{}{}", &sel[..pos], &sel[pos + kw.len()..])
-                .trim()
-                .to_string();
-            let clean = if clean.is_empty() {
-                "*".to_string()
-            } else {
-                clean
-            };
-            return (clean, pe.clone(), false, None);
-        }
-    }
     (sel.to_string(), PseudoElement::None, false, None)
-}
-
-fn find_unescaped(haystack: &str, needle: &str) -> Option<usize> {
-    let bytes = haystack.as_bytes();
-    let needle = needle.as_bytes();
-    if needle.is_empty() {
-        return Some(0);
-    }
-
-    let mut i = 0usize;
-    while i + needle.len() <= bytes.len() {
-        if bytes[i] == b'\\' {
-            i += 1;
-            if i < bytes.len() {
-                i += 1;
-            }
-            continue;
-        }
-        if &bytes[i..i + needle.len()] == needle {
-            return Some(i);
-        }
-        i += 1;
-    }
-    None
 }
 
 pub(crate) fn consume_block(s: &str) -> (&str, &str) {
@@ -1164,6 +1468,10 @@ pub(crate) fn rule_blocks(mut source: &str) -> impl Iterator<Item = RuleBlock<'_
 /// Walk global definitions in supported grouping rules without copying bodies
 /// or recursively entering ordinary style rules and opaque token contents.
 pub(crate) fn global_rule_blocks(css: &str) -> impl Iterator<Item = RuleBlock<'_>> {
+    #[cfg(test)]
+    GLOBAL_DEFINITIONS_WORK.with(|work| {
+        let mut value = work.get(); value[0] += 1; work.set(value);
+    });
     let mut stack = vec![rule_blocks(css)];
     std::iter::from_fn(move || {
         loop {
@@ -1187,6 +1495,10 @@ pub(crate) fn global_rule_blocks(css: &str) -> impl Iterator<Item = RuleBlock<'_
                     continue;
                 }
             }
+            #[cfg(test)]
+            GLOBAL_DEFINITIONS_WORK.with(|work| {
+                let mut value = work.get(); value[1] += 1; work.set(value);
+            });
             return Some(rule);
         }
     })
@@ -1265,6 +1577,26 @@ fn matching_paren(s: &str, open: usize) -> Option<usize> {
 /// on every `;` truncated `--sep: ";"` to a stray quote and cut
 /// `url(http://x/img;v=2.png)` in half.
 pub(crate) fn split_declarations(block: &str) -> Vec<&str> {
+    let plain = !block.bytes().any(|byte| !byte.is_ascii()
+        || matches!(byte, b'\\' | b'\'' | b'"' | b'/' | b'(' | b')'
+            | b'[' | b']' | b'{' | b'}' | b'\r' | 0x0c | 0));
+    #[cfg(test)]
+    let plain = plain && !PLAIN_DECLARATION_SPLIT_DISABLED.with(|disabled| disabled.get());
+    if plain {
+        #[cfg(test)]
+        PLAIN_DECLARATION_SPLIT_WORK.with(|work| {
+            let mut value = work.get(); value[0] += 1; work.set(value);
+        });
+        return block.split(';').collect();
+    }
+    split_declarations_canonical(block)
+}
+
+fn split_declarations_canonical(block: &str) -> Vec<&str> {
+    #[cfg(test)]
+    PLAIN_DECLARATION_SPLIT_WORK.with(|work| {
+        let mut value = work.get(); value[1] += 1; value[2] += block.len(); work.set(value);
+    });
     let mut out = Vec::new();
     let mut start = 0;
     for end in super::syntax::top_level_delimiters(block, b';') {
@@ -1273,6 +1605,162 @@ pub(crate) fn split_declarations(block: &str) -> Vec<&str> {
     }
     out.push(&block[start..]);
     out
+}
+
+#[cfg(test)]
+mod plain_declaration_split_tests {
+    use super::*;
+
+    fn run<T>(disabled: bool, work: impl FnOnce() -> T) -> (T, [usize; 3]) {
+        struct Restore(bool, [usize; 3]);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                PLAIN_DECLARATION_SPLIT_DISABLED.with(|flag| flag.set(self.0));
+                PLAIN_DECLARATION_SPLIT_WORK.with(|work| work.set(self.1));
+            }
+        }
+        let _restore = Restore(
+            PLAIN_DECLARATION_SPLIT_DISABLED.with(|flag| flag.replace(disabled)),
+            PLAIN_DECLARATION_SPLIT_WORK.with(|work| work.replace([0; 3])));
+        let result = work();
+        (result, PLAIN_DECLARATION_SPLIT_WORK.with(|work| work.get()))
+    }
+
+    #[test]
+    fn plain_declaration_split_removes_tokenizer_passes_and_preserves_order() {
+        let block = "COLOR:red;color:blue!important;--Case: 17px;--Case: 19px!important;padding-top:4px;opacity:.5;color:invalid;width:40%;border-top-width:2px;";
+        let parse = || (0..1024).map(|_| parse_declarations_important(block)).collect::<Vec<_>>();
+        let (expected, old_work) = run(true, parse);
+        let (actual, work) = run(false, parse);
+        assert_eq!(actual, expected);
+        assert_eq!(old_work, [0, 1024, block.len() * 1024]);
+        assert_eq!(work, [1024, 0, 0]);
+        assert_eq!(actual[0].0.iter().map(|(name, _)| name.as_str()).collect::<Vec<_>>(),
+            ["color", "--Case", "padding-top", "opacity", "color", "width", "border-top-width"]);
+        let source = block.as_ptr() as usize..=block.as_ptr() as usize + block.len();
+        for part in split_declarations(block) {
+            assert!(source.contains(&(part.as_ptr() as usize)), "split must borrow original source");
+        }
+    }
+
+    #[test]
+    fn plain_declaration_split_complex_and_malformed_sources_keep_canonical_fallback() {
+        for source in [
+            "--label:caf\u{e9};color:red", "--\u{05d0}:value;color:blue",
+            "c\\6flor:red;--escaped:a\\;b", "color:red/*;*/;width:1px",
+            "content:'a;b';color:red", "content:\"unterminated;\ncolor:red",
+            "background:url(data:image/png;a);color:red", "width:calc(1px + 2%);color:red",
+            "--payload:{x:y;a:b};color:red", "--tokens:[a;b];color:red",
+            "--bad:(a;b;color:red", "color:red);width:1px", "color:red};width:1px",
+            "--slash:a/b;color:red", "color:red;\r\nwidth:1px", "color:red;\x0cwidth:1px",
+            "color:red;\0width:1px", "--newline:a\\\n;color:blue",
+        ] {
+            let (actual, work) = run(false, || split_declarations(source));
+            let (expected, _) = run(true, || split_declarations(source));
+            assert_eq!(actual, expected, "{source:?}");
+            assert_eq!(work, [0, 1, source.len()], "{source:?}");
+            assert_eq!(run(false, || parse_declarations_important(source)).0,
+                run(true, || parse_declarations_important(source)).0, "{source:?}");
+            assert_eq!(run(false, || parse_declarations(source)).0,
+                run(true, || parse_declarations(source)).0, "{source:?}");
+        }
+        for source in ["", ";", "color:red;;", "broken;COLOR:blue!important;", "--x:;color:red"] {
+            assert_eq!(run(false, || parse_declarations_important(source)).0,
+                run(true, || parse_declarations_important(source)).0);
+            assert_eq!(run(false, || split_declarations(source)).0,
+                run(true, || split_declarations(source)).0);
+        }
+    }
+
+    const SOURCE: &str = "@layer base,theme;body{margin:0;background:white;font:16px/20px 'Rune Cache Fixture'}@layer base{.item{color:red;padding:3px;--ink:blue}}@media (min-width:300px){@layer theme{.item{color:var(--ink);border-top:2px solid green}}}.item::before{content:'Badge; ';color:blue}.item{width:70%;min-height:20px;color:purple!important;color:invalid}";
+
+    fn sheet(disabled: bool, split: Option<usize>) -> Stylesheet {
+        run(disabled, || {
+            let mut sheet = Stylesheet::default();
+            if let Some(split) = split {
+                let mut buffer = crate::CssStreamBuffer::default();
+                for (text, eof) in [(&SOURCE[..split], false), (&SOURCE[split..], true)] {
+                    sheet.append_fragment(buffer.push_batch(text, eof)
+                        .parse("about:plain-declarations", &MediaConditions::default()));
+                }
+            } else { sheet.parse_and_add_author(SOURCE); }
+            sheet
+        }).0
+    }
+
+    fn signature(sheet: &Stylesheet) -> Vec<String> {
+        sheet.rules.iter().map(|rule| format!("{:?}", (
+            &rule.selectors, &rule.declarations, &rule.important_declarations,
+            rule.specificity, &rule.media_condition, &rule.layer, &rule.pseudo_element,
+        ))).collect()
+    }
+
+    #[test]
+    fn plain_declaration_split_streamed_and_whole_rule_sources_match_every_split() {
+        let whole = sheet(true, None);
+        assert_eq!(signature(&sheet(false, None)), signature(&whole));
+        for split in 0..=SOURCE.len() {
+            let actual = sheet(false, Some(split));
+            let expected = sheet(true, Some(split));
+            assert_eq!(signature(&actual), signature(&expected), "split={split}");
+            assert_eq!(signature(&actual), signature(&whole), "split={split}");
+            assert_eq!(actual.layer_declarations, expected.layer_declarations);
+            assert_eq!(actual.layer_order, expected.layer_order);
+            assert_eq!(actual.source_count, expected.source_count);
+        }
+    }
+
+    #[test]
+    fn plain_declaration_split_styles_geometry_pixels_match_canonical_dpr_1_2() {
+        fn compare(a: &WebCore, b: &WebCore) {
+            assert_eq!((&a.tag, &a.text), (&b.tag, &b.text));
+            assert_eq!(a.style, b.style, "{}", a.tag);
+            assert_eq!(a.layout.content_rect, b.layout.content_rect, "{}", a.tag);
+            assert_eq!(a.layout.border_rect, b.layout.border_rect, "{}", a.tag);
+            assert_eq!(a.layout.baseline, b.layout.baseline, "{}", a.tag);
+            assert_eq!(a.children.len(), b.children.len());
+            for (a, b) in a.children.iter().zip(&b.children) { compare(a, b); }
+        }
+        for scale in [1.0, 2.0] {
+            for tiled in [false, true] {
+                for width in [240.0, 420.0] {
+                    let mut renderer = crate::Renderer::from_font_system(
+                        crate::layout::inline_layout::cache_test_font_system(false));
+                    renderer.use_tiles = tiled;
+                    let mut paint = |disabled, split| run(disabled, || {
+                        let mut doc = crate::html::parse_html_with_hooks_defer_cascade(
+                            "<!doctype html><body><main><p class=item>Ready text</p><a class=item href='/next'>Next</a><svg width=20 height=20><rect width='12' height='12' fill='red'/></svg></main>",
+                            "about:plain-declarations", |_, _| {});
+                        doc.stylesheet.append_fragment(sheet(disabled, split));
+                        doc.device_pixel_ratio = scale;
+                        let mut engine = crate::layout::LayoutEngine::new();
+                        engine.viewport_h = 180.0;
+                        engine.scale = scale;
+                        engine.font_system = Some(&mut renderer.font_system);
+                        engine.layout(&mut doc, width);
+                        drop(engine);
+                        renderer.invalidate_display_list();
+                        let mut pixels = tiny_skia::Pixmap::new((width * scale) as u32, (180.0 * scale) as u32).unwrap();
+                        renderer.render(&mut doc, &mut pixels, scale);
+                        (doc, pixels.data().to_vec())
+                    }).0;
+                    let expected = paint(true, None);
+                    for split in [None, Some(1), Some(SOURCE.len() / 2), Some(SOURCE.len())] {
+                        let actual = paint(false, split);
+                        compare(&actual.0.root, &expected.0.root);
+                        assert_eq!(actual.1, expected.1, "width={width} DPR={scale} tiled={tiled} split={split:?}");
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    static PLAIN_DECLARATION_SPLIT_DISABLED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    // Plain splits, canonical tokenizer passes, source bytes sent to that tokenizer.
+    static PLAIN_DECLARATION_SPLIT_WORK: std::cell::Cell<[usize; 3]> = const { std::cell::Cell::new([0; 3]) };
 }
 
 fn declaration_parts(declaration: &str) -> Option<(String, &str)> {
@@ -1355,39 +1843,152 @@ pub fn parse_declarations_important(block: &str) -> (Declarations, Declarations)
     (normal, important)
 }
 
-fn pseudo_function_len(value: &str, name: &str) -> Option<usize> {
-    let prefix = format!("{name}(");
-    if !value.starts_with(&prefix) {
-        return None;
-    }
-    let mut depth = 0usize;
-    for (idx, ch) in value.char_indices() {
-        match ch {
-            '(' => depth += 1,
-            ')' => {
-                depth = depth.saturating_sub(1);
-                if depth == 0 {
-                    return Some(idx + ch.len_utf8());
-                }
+fn compile_counter_style_descriptors(rule: &mut CounterStyleRule) {
+    for (name, value) in &rule.declarations {
+        match name.as_str() {
+            "range" => {
+                if let Some(range) = parse_counter_style_range(value) { rule.range = Some(range); }
+            }
+            "symbols" => {
+                if let Some(symbols) = parse_counter_style_symbols(value) { rule.symbols = Some(symbols); }
+            }
+            "additive-symbols" => {
+                if let Some(symbols) = parse_counter_style_additive_symbols(value) { rule.additive_symbols = Some(symbols); }
+            }
+            "negative" => {
+                if let Some(negative) = parse_counter_style_negative(value) { rule.negative = Some(negative); }
+            }
+            "pad" => {
+                if let Some((width, symbol)) = parse_counter_style_weighted_symbol(value)
+                    && let Ok(width) = usize::try_from(width)
+                { rule.pad = Some(CounterStylePad { width, symbol }); }
+            }
+            "prefix" => {
+                if let Some(symbol) = parse_counter_style_symbol(value) { rule.prefix = Some(symbol); }
+            }
+            "suffix" => {
+                if let Some(symbol) = parse_counter_style_symbol(value) { rule.suffix = Some(symbol); }
             }
             _ => {}
         }
     }
-    None
+}
+
+pub(super) fn parse_counter_style_symbol(value: &str) -> Option<std::sync::Arc<CounterSymbol>> {
+    let (leading, _) = super::syntax::trivia_prefix(value);
+    let value = &value[leading..];
+    if let Some((url, end)) = super::apply::parse_url_function(value)
+        && end + super::syntax::trivia_prefix(&value[end..]).0 == value.len()
+    {
+        return Some(std::sync::Arc::new(CounterSymbol::Image(std::sync::Arc::from(url))));
+    }
+    if let Some((text, end)) = super::syntax::string_token(value)
+        && end + super::syntax::trivia_prefix(&value[end..]).0 == value.len()
+    {
+        return Some(std::sync::Arc::new(CounterSymbol::text(text)));
+    }
+    let text = super::syntax::keyword_token(value)?;
+    if ["initial", "inherit", "unset", "revert", "revert-layer", "default"]
+        .iter().any(|keyword| text.eq_ignore_ascii_case(keyword))
+    {
+        return None;
+    }
+    Some(std::sync::Arc::new(CounterSymbol::text(text)))
+}
+
+fn parse_counter_style_symbols(value: &str) -> Option<std::sync::Arc<[std::sync::Arc<CounterSymbol>]>> {
+    let parts = super::syntax::split_component_tokens(value);
+    if parts.is_empty() { return None; }
+    let symbols: Option<Vec<_>> = parts.into_iter().map(parse_counter_style_symbol).collect();
+    Some(symbols?.into())
+}
+
+fn parse_counter_style_negative(value: &str) -> Option<CounterStyleNegative> {
+    let parts = super::syntax::split_component_tokens(value);
+    let (before, after) = match parts.as_slice() {
+        [before] => (parse_counter_style_symbol(before)?, std::sync::Arc::new(CounterSymbol::text(""))),
+        [before, after] => (parse_counter_style_symbol(before)?, parse_counter_style_symbol(after)?),
+        _ => return None,
+    };
+    Some(CounterStyleNegative { before, after })
+}
+
+fn parse_counter_style_weighted_symbol(value: &str) -> Option<(i64, std::sync::Arc<CounterSymbol>)> {
+    let parts = super::syntax::split_component_tokens(value);
+    let [first, second] = parts.as_slice() else { return None };
+    let (weight, symbol, integer) = if let Some(weight) = counter_style_integer(first) {
+        (weight, parse_counter_style_symbol(second)?, first)
+    } else {
+        (counter_style_integer(second)?, parse_counter_style_symbol(first)?, second)
+    };
+    (weight >= 0 || super::calc::is_math_function(integer)).then_some((weight.max(0), symbol))
+}
+
+fn parse_counter_style_additive_symbols(value: &str) -> Option<std::sync::Arc<[(i64, std::sync::Arc<CounterSymbol>)]>> {
+    let mut symbols = Vec::new();
+    let mut start = 0;
+    let mut previous = None;
+    for end in super::syntax::top_level_delimiters(value, b',').into_iter()
+        .chain(std::iter::once(value.len()))
+    {
+        let (weight, symbol) = parse_counter_style_weighted_symbol(&value[start..end])?;
+        if previous.is_some_and(|previous| weight >= previous) { return None; }
+        previous = Some(weight);
+        symbols.push((weight, symbol));
+        start = end + 1;
+    }
+    Some(symbols.into())
+}
+
+fn parse_counter_style_range(value: &str) -> Option<CounterStyleRange> {
+    if super::syntax::keyword_token(value).is_some_and(|name| name.eq_ignore_ascii_case("auto")) {
+        return Some(CounterStyleRange::Auto);
+    }
+    let mut bounds = Vec::new();
+    let mut start = 0;
+    for end in super::syntax::top_level_delimiters(value, b',').into_iter()
+        .chain(std::iter::once(value.len()))
+    {
+        let parts = super::syntax::split_component_tokens(&value[start..end]);
+        let [lower, upper] = parts.as_slice() else { return None };
+        let lower = counter_range_bound(lower, true)?;
+        let upper = counter_range_bound(upper, false)?;
+        if lower > upper {
+            return None;
+        }
+        bounds.push((lower, upper));
+        start = end + 1;
+    }
+    Some(CounterStyleRange::Bounds(bounds.into()))
+}
+
+fn counter_range_bound(value: &str, lower: bool) -> Option<i32> {
+    if super::syntax::keyword_token(value).is_some_and(|name| name.eq_ignore_ascii_case("infinite")) {
+        return Some(if lower { i32::MIN } else { i32::MAX });
+    }
+    Some(counter_style_integer(value)?.clamp(i32::MIN as i64, i32::MAX as i64) as i32)
+}
+
+fn counter_style_integer(value: &str) -> Option<i64> {
+    if let Ok(integer) = value.parse::<i64>() { return Some(integer); }
+    if let Some(integer) = super::calc::parse_css_integer(value) { return Some(i64::from(integer)); }
+    let digits = value.strip_prefix('+').or_else(|| value.strip_prefix('-')).unwrap_or(value);
+    (!digits.is_empty() && digits.bytes().all(|byte| byte.is_ascii_digit()))
+        .then_some(if value.starts_with('-') { i64::MIN } else { i64::MAX })
 }
 
 /// Parse a single CSS selector string into a CssSelector.
 pub fn parse_selector(s: &str) -> CssSelector {
-    parse_selector_impl(s, false)
+    parse_selector_impl(s, false, false, false)
 }
 
-fn parse_selector_for_support(s: &str) -> CssSelector {
-    parse_selector_impl(s, true)
+pub(super) fn parse_selector_for_support(s: &str) -> CssSelector {
+    parse_selector_impl(s, true, false, false)
 }
 
-fn parse_selector_impl(s: &str, strict_support: bool) -> CssSelector {
+fn parse_selector_impl(s: &str, strict_support: bool, inside_has: bool, relative: bool) -> CssSelector {
     let normalized = super::syntax::normalize_input(s);
-    let s = normalized.as_ref();
+    let s = normalized.trim();
     let mut parts = Vec::new();
     // Selectors §3.1 — an unrecognised simple selector makes the whole complex
     // selector invalid. Recorded rather than acted on here: whether that kills
@@ -1409,49 +2010,41 @@ fn parse_selector_impl(s: &str, strict_support: bool) -> CssSelector {
             }
             ' ' | '\t' | '\n' => {
                 // Consume all leading whitespace
-                while matches!(chars.peek(), Some(' ') | Some('\t') | Some('\n')) {
-                    chars.next();
-                }
+                skip_selector_trivia(&mut chars);
                 // Determine combinator based on the next non-whitespace character
                 let next_non_ws = chars.peek().copied();
                 match next_non_ws {
                     Some('>') => {
                         chars.next();
                         // Skip any whitespace after the '>'
-                        while matches!(chars.peek(), Some(' ') | Some('\t') | Some('\n')) {
-                            chars.next();
-                        }
+                        skip_selector_trivia(&mut chars);
                         parts.push(SelectorPart::Combinator(Combinator::Child));
                     }
                     Some('+') => {
                         chars.next();
-                        while matches!(chars.peek(), Some(' ') | Some('\t') | Some('\n')) {
-                            chars.next();
-                        }
+                        skip_selector_trivia(&mut chars);
                         parts.push(SelectorPart::Combinator(Combinator::AdjacentSibling));
                     }
                     Some('~') => {
                         chars.next();
-                        while matches!(chars.peek(), Some(' ') | Some('\t') | Some('\n')) {
-                            chars.next();
-                        }
+                        skip_selector_trivia(&mut chars);
                         parts.push(SelectorPart::Combinator(Combinator::GeneralSibling));
                     }
                     Some('|') => {
                         chars.next();
                         if chars.peek() == Some(&'|') {
                             chars.next();
-                            while matches!(chars.peek(), Some(' ') | Some('\t') | Some('\n')) {
-                                chars.next();
-                            }
+                            skip_selector_trivia(&mut chars);
                             parts.push(SelectorPart::Combinator(Combinator::Column));
+                            valid &= !strict_support; // Recognized, but no column-association matcher.
                         } else {
                             valid = false;
                         }
                     }
-                    _ => {
+                    Some(_) if !parts.is_empty() => {
                         parts.push(SelectorPart::Combinator(Combinator::Descendant));
                     }
+                    _ => {}
                 }
             }
             // ⛔ Skip the whitespace AFTER the combinator. Without this the
@@ -1468,19 +2061,16 @@ fn parse_selector_impl(s: &str, strict_support: bool) -> CssSelector {
                     _ => Combinator::GeneralSibling,
                 };
                 chars.next();
-                while matches!(chars.peek(), Some(' ') | Some('\t') | Some('\n')) {
-                    chars.next();
-                }
+                skip_selector_trivia(&mut chars);
                 parts.push(SelectorPart::Combinator(c));
             }
             '|' => {
                 chars.next();
                 if chars.peek() == Some(&'|') {
                     chars.next();
-                    while matches!(chars.peek(), Some(' ') | Some('\t') | Some('\n')) {
-                        chars.next();
-                    }
+                    skip_selector_trivia(&mut chars);
                     parts.push(SelectorPart::Combinator(Combinator::Column));
+                    valid &= !strict_support;
                 } else {
                     valid = false;
                 }
@@ -1503,14 +2093,22 @@ fn parse_selector_impl(s: &str, strict_support: bool) -> CssSelector {
                 if is_elem {
                     chars.next();
                 }
+                // No current pseudo-element is allowed in :has() arguments.
+                valid &= !(inside_has && is_elem);
                 valid &= starts_css_ident(&chars);
-                let name = read_ident(&mut chars);
+                let mut name = read_ident(&mut chars).to_ascii_lowercase();
+                if !is_elem && name == "-webkit-any-link" && chars.peek() != Some(&'(') {
+                    name = "any-link".into();
+                }
                 // consume optional (...)
                 if chars.peek() == Some(&'(') {
                     // Collect balanced args (respecting nested parens)
                     chars.next(); // consume '('
-                    let args = read_balanced_parens(&mut chars);
-                    if is_elem && name != "slotted" {
+                    let args = read_balanced_parens(&mut chars).unwrap_or_else(|| {
+                        valid = false;
+                        String::new()
+                    });
+                    if is_elem && !matches!(name.as_str(), "slotted" | "part") {
                         valid = false;
                     }
                     if !is_elem {
@@ -1526,9 +2124,9 @@ fn parse_selector_impl(s: &str, strict_support: bool) -> CssSelector {
                                 // as something far weaker than written.
                                 let selectors: Vec<CssSelector> = split_selectors(&args)
                                     .into_iter()
-                                    .map(|s| parse_selector_impl(s.trim(), strict_support))
+                                    .map(|s| parse_real_selector(s, strict_support, inside_has))
                                     .collect();
-                                if selectors.iter().any(|s| !s.valid) {
+                                if selectors.is_empty() || selectors.iter().any(|s| !s.valid) {
                                     valid = false;
                                 }
                                 if selectors.len() == 1 {
@@ -1536,10 +2134,11 @@ fn parse_selector_impl(s: &str, strict_support: bool) -> CssSelector {
                                         selectors.into_iter().next().unwrap(),
                                     )));
                                 } else {
-                                    // :not(.a,.b) ≡ :not(.a):not(.b)
-                                    for sel in selectors {
-                                        parts.push(SelectorPart::Not(Box::new(sel)));
-                                    }
+                                    // Negate the union while retaining the maximum
+                                    // branch specificity, not the sum of branches.
+                                    parts.push(SelectorPart::Not(Box::new(CssSelector::new(
+                                        vec![SelectorPart::Is(selectors)],
+                                    ))));
                                 }
                             }
                             // `:is()` and `:where()` take a FORGIVING list
@@ -1551,11 +2150,10 @@ fn parse_selector_impl(s: &str, strict_support: bool) -> CssSelector {
                             "is" => {
                                 let selectors: Vec<CssSelector> = split_selectors(&args)
                                     .into_iter()
-                                    .map(|s| parse_selector_impl(s.trim(), strict_support))
+                                    .map(|s| parse_real_selector(s, strict_support, inside_has))
                                     .filter(|s| s.valid || strict_support)
                                     .collect();
-                                if selectors.is_empty()
-                                    || (strict_support && selectors.iter().any(|s| !s.valid))
+                                if strict_support && (selectors.is_empty() || selectors.iter().any(|s| !s.valid))
                                 {
                                     valid = false;
                                 }
@@ -1564,17 +2162,17 @@ fn parse_selector_impl(s: &str, strict_support: bool) -> CssSelector {
                             "where" => {
                                 let selectors: Vec<CssSelector> = split_selectors(&args)
                                     .into_iter()
-                                    .map(|s| parse_selector_impl(s.trim(), strict_support))
+                                    .map(|s| parse_real_selector(s, strict_support, inside_has))
                                     .filter(|s| s.valid || strict_support)
                                     .collect();
-                                if selectors.is_empty()
-                                    || (strict_support && selectors.iter().any(|s| !s.valid))
+                                if strict_support && (selectors.is_empty() || selectors.iter().any(|s| !s.valid))
                                 {
                                     valid = false;
                                 }
                                 parts.push(SelectorPart::Where(selectors));
                             }
                             "has" => {
+                                valid &= !inside_has;
                                 // ⛔ A LIST, split on top-level commas.
                                 // `:has(h1, h2)` is "has an h1 OR an h2"; parsing
                                 // the argument as one selector turned the comma
@@ -1582,32 +2180,104 @@ fn parse_selector_impl(s: &str, strict_support: bool) -> CssSelector {
                                 // "has an h1 that contains an h2".
                                 let selectors: Vec<CssSelector> = split_selectors(&args)
                                     .into_iter()
-                                    .map(|s| parse_selector_impl(s.trim(), strict_support))
+                                    .map(|s| parse_selector_impl(s, strict_support, true, true))
                                     .collect();
                                 if selectors.is_empty() || selectors.iter().any(|s| !s.valid) {
                                     valid = false;
                                 }
                                 parts.push(SelectorPart::Has(selectors));
                             }
+                            "nth-child" | "nth-last-child" | "nth-of-type" | "nth-last-of-type"
+                                if super::matching::split_nth_of(&args).is_none() =>
+                            {
+                                if let Some((a, b)) = super::syntax::an_plus_b(&args) {
+                                    parts.push(SelectorPart::Nth {
+                                        a,
+                                        b,
+                                        from_end: name.starts_with("nth-last-"),
+                                        of_type: name.ends_with("of-type"),
+                                    });
+                                } else {
+                                    valid = false;
+                                }
+                            }
+                            "nth-child" | "nth-last-child" => {
+                                if let Some((formula, filter)) = super::matching::split_nth_of(&args) {
+                                    let selectors: Vec<_> = split_selectors(filter).into_iter()
+                                        .map(|source| parse_real_selector(source, strict_support, inside_has)).collect();
+                                    valid &= !selectors.is_empty() && selectors.iter().all(|selector|
+                                        selector.valid && !selector.parts.iter().any(|part|
+                                            matches!(part, SelectorPart::PseudoElement(_))));
+                                    if let Some((a, b)) = super::syntax::an_plus_b(formula) {
+                                        parts.push(SelectorPart::NthFiltered {
+                                            a, b,
+                                            from_end: name == "nth-last-child",
+                                            selectors,
+                                        });
+                                    } else {
+                                        valid = false;
+                                    }
+                                } else {
+                                    valid = false;
+                                }
+                            }
                             _ => {
-                                if !is_known_pseudo_class(&name) {
+                                let mut args = args;
+                                if matches!(name.as_str(), "host" | "host-context") {
+                                    let selectors: Vec<_> = split_selectors(&args).into_iter()
+                                        .map(|source| parse_real_selector(source, strict_support, inside_has))
+                                        .collect();
+                                    valid &= selectors.len() == 1 && selectors.iter().all(|selector|
+                                        selector.valid && !selector.parts.iter().any(|part|
+                                            matches!(part, SelectorPart::Combinator(_))));
+                                    // These arguments are reparsed by the matcher; retain the
+                                    // forgiving-list pruning performed in the enclosing context.
+                                    args = selectors.iter().map(crate::html::serializer::serialize_selector)
+                                        .collect::<Vec<_>>().join(", ");
+                                } else if name == "dir" {
+                                    if let Some(direction) = super::syntax::keyword_token(&args) {
+                                        args = direction.into_owned();
+                                        // Other identifiers are valid, with defined never-match
+                                        // behavior, rather than an unimplemented selector feature.
+                                    } else {
+                                        valid = false;
+                                    }
+                                }
+                                if !matches!(name.as_str(), "lang" | "dir" | "host" | "host-context")
+                                    || (name == "lang" && !super::language::valid_arguments(&args))
+                                    || (matches!(name.as_str(), "nth-child" | "nth-last-child" | "nth-of-type" | "nth-last-of-type")
+                                        && !super::matching::nth_arguments_valid(&name, &args, strict_support))
+                                {
                                     valid = false;
                                 }
                                 let full_name = format!("{}({})", name, args);
                                 parts.push(SelectorPart::PseudoClass(full_name));
                             }
                         }
+                    } else if name == "part" {
+                        valid &= !strict_support && part_arguments_valid(&args);
+                        parts.push(SelectorPart::PseudoElement(format!("part({args})")));
                     } else {
+                        let argument = parse_real_selector(&args, strict_support, inside_has);
+                        valid &= name == "slotted" && argument.valid
+                            && !argument.parts.iter().any(|part| matches!(part, SelectorPart::Combinator(_)))
+                            && split_selectors(&args).len() == 1;
                         let full_name = format!("{}({})", name, args);
                         parts.push(SelectorPart::PseudoElement(full_name));
                     }
-                } else if is_elem {
+                } else if is_elem || matches!(name.as_str(), "before" | "after" | "first-line" | "first-letter") {
+                    valid &= !inside_has;
                     if simple_pseudo_element(&name).is_none() && name != "-webkit-scrollbar" {
                         valid = false;
                     }
                     parts.push(SelectorPart::PseudoElement(name));
                 } else {
-                    if !is_known_pseudo_class(&name) {
+                    if !is_known_pseudo_class(&name)
+                        || matches!(name.as_str(), "lang" | "dir" | "not" | "is" | "where" | "has"
+                            | "host-context" | "state" | "slotted" | "nth-child" | "nth-last-child"
+                            | "nth-of-type" | "nth-last-of-type" | "nth-col" | "nth-last-col")
+                        || (strict_support && !super::selector::pseudo_class_has_matching_support(&name))
+                    {
                         valid = false;
                     }
                     parts.push(SelectorPart::PseudoClass(name));
@@ -1619,7 +2289,7 @@ fn parse_selector_impl(s: &str, strict_support: bool) -> CssSelector {
                 let mut quote = None;
                 let mut escaped = false;
                 let mut closed = false;
-                for c in chars.by_ref() {
+                while let Some(c) = chars.next() {
                     if escaped {
                         escaped = false;
                     } else if c == '\\' {
@@ -1627,7 +2297,19 @@ fn parse_selector_impl(s: &str, strict_support: bool) -> CssSelector {
                     } else if Some(c) == quote {
                         quote = None;
                     } else if quote.is_none() {
-                        if c == '\'' || c == '"' {
+                        if c == '/' && chars.peek() == Some(&'*') {
+                            attr_str.push_str("/*");
+                            chars.next();
+                            while let Some(comment) = chars.next() {
+                                attr_str.push(comment);
+                                if comment == '*' && chars.peek() == Some(&'/') {
+                                    attr_str.push('/');
+                                    chars.next();
+                                    break;
+                                }
+                            }
+                            continue;
+                        } else if c == '\'' || c == '"' {
                             quote = Some(c);
                         } else if c == ']' {
                             closed = true;
@@ -1639,19 +2321,31 @@ fn parse_selector_impl(s: &str, strict_support: bool) -> CssSelector {
                 if !closed || quote.is_some() {
                     valid = false;
                 }
-                let (name, op, value, case_sensitive) = parse_attr_selector(&attr_str);
-                parts.push(SelectorPart::Attribute {
-                    name,
-                    op,
-                    value,
-                    case_sensitive,
-                });
+                if let Some((name, op, value, case_sensitive)) = parse_attr_selector(&attr_str) {
+                    parts.push(SelectorPart::Attribute { name, op, value, case_sensitive });
+                } else {
+                    valid = false;
+                }
             }
             '*' => {
                 chars.next();
                 valid &=
                     parts.is_empty() || matches!(parts.last(), Some(SelectorPart::Combinator(_)));
-                parts.push(SelectorPart::Universal);
+                // Any-namespace type selectors have exactly the existing tag
+                // matcher's semantics. Other namespace constraints do not.
+                if chars.peek() == Some(&'|') && chars.clone().nth(1) != Some('|') {
+                    chars.next();
+                    if chars.peek() == Some(&'*') {
+                        chars.next();
+                        parts.push(SelectorPart::Universal);
+                    } else {
+                        valid &= starts_css_ident(&chars);
+                        let tag = read_ident(&mut chars);
+                        parts.push(SelectorPart::Tag(tag.to_ascii_lowercase()));
+                    }
+                } else {
+                    parts.push(SelectorPart::Universal);
+                }
             }
             _ => {
                 valid &= starts_css_ident(&chars);
@@ -1667,10 +2361,44 @@ fn parse_selector_impl(s: &str, strict_support: bool) -> CssSelector {
         }
     }
 
+    valid &= !parts.is_empty()
+        && (relative || !matches!(parts.first(), Some(SelectorPart::Combinator(_))))
+        && !matches!(parts.last(), Some(SelectorPart::Combinator(_)))
+        && !parts.windows(2).any(|pair| pair.iter().all(|part| matches!(part, SelectorPart::Combinator(_))));
+    if let Some(index) = parts.iter().position(|part| matches!(part, SelectorPart::PseudoElement(_))) {
+        // The current pseudo rule representation cannot match descendants or
+        // additional compound selectors following a pseudo-element.
+        valid &= parts[index + 1..].iter().all(|part| matches!(part, SelectorPart::PseudoClass(_)));
+    }
     CssSelector::new_checked(parts, valid)
 }
 
-fn starts_css_ident(chars: &std::iter::Peekable<std::str::Chars>) -> bool {
+fn parse_real_selector(s: &str, strict_support: bool, inside_has: bool) -> CssSelector {
+    let mut selector = parse_selector_impl(s, strict_support, inside_has, false);
+    selector.valid &= !selector.parts.iter().any(|part| matches!(part, SelectorPart::PseudoElement(_)));
+    selector
+}
+
+fn skip_selector_trivia(chars: &mut std::iter::Peekable<std::str::Chars>) {
+    loop {
+        while chars.peek().is_some_and(|ch| ch.is_ascii_whitespace()) {
+            chars.next();
+        }
+        if chars.peek() != Some(&'/') || chars.clone().nth(1) != Some('*') {
+            break;
+        }
+        chars.next();
+        chars.next();
+        while let Some(ch) = chars.next() {
+            if ch == '*' && chars.peek() == Some(&'/') {
+                chars.next();
+                break;
+            }
+        }
+    }
+}
+
+pub(super) fn starts_css_ident(chars: &std::iter::Peekable<std::str::Chars>) -> bool {
     let mut chars = chars.clone();
     let name_start = |c: char| c.is_ascii_alphabetic() || c == '_' || !c.is_ascii();
     let valid_escape = |c: Option<char>| c.is_some_and(|c| !matches!(c, '\n' | '\r' | '\x0c'));
@@ -1686,7 +2414,7 @@ fn starts_css_ident(chars: &std::iter::Peekable<std::str::Chars>) -> bool {
     }
 }
 
-fn read_ident(chars: &mut std::iter::Peekable<std::str::Chars>) -> String {
+pub(super) fn read_ident(chars: &mut std::iter::Peekable<std::str::Chars>) -> String {
     let mut s = String::new();
     while let Some(&c) = chars.peek() {
         if c == '\\' {
@@ -1743,35 +2471,45 @@ pub(crate) fn read_css_ident_escape(
 
 /// Split a selector list at commas, respecting parentheses nesting.
 /// e.g. "body:not(.a,.b) .c, div" → ["body:not(.a,.b) .c", " div"]
-fn split_selectors(s: &str) -> Vec<&str> {
-    let mut parts = Vec::new();
-    let mut depth = 0usize;
-    let mut start = 0;
-    for (i, c) in s.char_indices() {
-        match c {
-            '(' | '[' => depth += 1,
-            ')' | ']' => {
-                if depth > 0 {
-                    depth -= 1;
-                }
-            }
-            ',' if depth == 0 => {
-                parts.push(&s[start..i]);
-                start = i + 1;
-            }
-            _ => {}
-        }
-    }
-    parts.push(&s[start..]);
-    parts
+pub(crate) fn split_selectors(s: &str) -> Vec<&str> {
+    super::syntax::selector_list(s)
 }
 
 /// Consume characters until the matching `)` for an already-consumed `(`.
 /// Handles nested parens. Returns the content (without the outer parens).
-fn read_balanced_parens(chars: &mut std::iter::Peekable<std::str::Chars>) -> String {
+fn read_balanced_parens(chars: &mut std::iter::Peekable<std::str::Chars>) -> Option<String> {
     let mut s = String::new();
     let mut depth = 1usize;
-    for c in chars.by_ref() {
+    let mut quote = None;
+    while let Some(c) = chars.next() {
+        if c == '\\' {
+            s.push(c);
+            s.push(chars.next()?);
+            continue;
+        }
+        if Some(c) == quote {
+            quote = None;
+        } else if quote.is_none() {
+            if c == '\'' || c == '"' {
+                quote = Some(c);
+            } else if c == '/' && chars.peek() == Some(&'*') {
+                s.push_str("/*");
+                chars.next();
+                loop {
+                    let c = chars.next()?;
+                    s.push(c);
+                    if c == '*' && chars.peek() == Some(&'/') {
+                        s.push(chars.next()?);
+                        break;
+                    }
+                }
+                continue;
+            }
+        }
+        if quote.is_some() || c == '\'' || c == '"' {
+            s.push(c);
+            continue;
+        }
         match c {
             '(' => {
                 depth += 1;
@@ -1780,7 +2518,7 @@ fn read_balanced_parens(chars: &mut std::iter::Peekable<std::str::Chars>) -> Str
             ')' => {
                 depth -= 1;
                 if depth == 0 {
-                    break;
+                    return Some(s);
                 }
                 s.push(c);
             }
@@ -1789,82 +2527,54 @@ fn read_balanced_parens(chars: &mut std::iter::Peekable<std::str::Chars>) -> Str
             }
         }
     }
-    s
+    None
 }
 
-fn parse_attr_selector(s: &str) -> (String, AttrOp, String, Option<bool>) {
-    let (name_and_value, op): (&str, AttrOp) = if let Some(p) = s.find("~=") {
-        (&s[p..], AttrOp::Includes)
-    } else if let Some(p) = s.find("|=") {
-        (&s[p..], AttrOp::DashMatch)
-    } else if let Some(p) = s.find("^=") {
-        (&s[p..], AttrOp::StartsWith)
-    } else if let Some(p) = s.find("$=") {
-        (&s[p..], AttrOp::EndsWith)
-    } else if let Some(p) = s.find("*=") {
-        (&s[p..], AttrOp::Contains)
-    } else if let Some(p) = s.find('=') {
-        (&s[p..], AttrOp::Eq)
-    } else {
-        // `[name]` — no value, so no flag either.
-        return (s.trim().to_string(), AttrOp::Exists, String::new(), None);
+fn parse_attr_selector(source: &str) -> Option<(String, AttrOp, String, Option<bool>)> {
+    let skip_trivia = |s: &str| super::syntax::trivia_prefix(s).0;
+    let source = &source[skip_trivia(source)..];
+    // Unqualified attribute names already mean no namespace (Selectors 4
+    // section 6.3.3); the explicit empty prefix is the same operation.
+    let source = source.strip_prefix('|').unwrap_or(source);
+    let (name, end, function) = super::syntax::name_token(source)?;
+    if function { return None; }
+    let mut rest = &source[end..];
+    rest = &rest[skip_trivia(rest)..];
+    if rest.is_empty() {
+        return Some((name.into_owned(), AttrOp::Exists, String::new(), None));
+    }
+    let op = match rest.as_bytes().first()? {
+        b'=' => AttrOp::Eq,
+        b'~' => AttrOp::Includes,
+        b'|' => AttrOp::DashMatch,
+        b'^' => AttrOp::StartsWith,
+        b'$' => AttrOp::EndsWith,
+        b'*' => AttrOp::Contains,
+        _ => return None,
     };
-    let op_len = if matches!(op, AttrOp::Eq) { 1 } else { 2 };
-    let name = s[..s.len() - name_and_value.len()].trim().to_string();
-    let (value, case_sensitive) = split_attr_flag(&name_and_value[op_len..]);
-    (name, op, value, case_sensitive)
-}
-
-/// Peel Selectors §6.3's trailing case-sensitivity flag off an attribute
-/// selector's value.
-///
-/// The flag is a bare `i` or `s` after the value, so it is only a flag when it
-/// stands alone: `[type=hidden i]` carries one and `[class~=hi]` does not, and
-/// `[title="i"]` does not either — a quoted value ends at its closing quote and
-/// anything after it is the flag, which is why the quoted case is checked
-/// first rather than trimmed away up front.
-fn split_attr_flag(raw: &str) -> (String, Option<bool>) {
-    let raw = raw.trim();
-    let flag_of = |c: char| match c {
-        'i' | 'I' => Some(Some(false)),
-        's' | 'S' => Some(Some(true)),
-        _ => None,
-    };
-    // Quoted value: the flag is whatever follows the closing quote.
-    if let Some(quote) = raw.chars().next().filter(|c| *c == '"' || *c == '\'') {
-        if let Some(end) = raw[1..].find(quote).map(|i| i + 1) {
-            let value = raw[1..end].to_string();
-            let rest = raw[end + 1..].trim();
-            let flag = if rest.chars().count() == 1 {
-                flag_of(rest.chars().next().unwrap()).unwrap_or(None)
-            } else {
-                None
-            };
-            return (value, flag);
-        }
+    if !matches!(op, AttrOp::Eq) {
+        rest = &rest[1..];
     }
-    // Unquoted value: a flag has to be separated from it by whitespace,
-    // otherwise `[lang=fi]` would read its own `i` as the flag.
-    if let Some((head, tail)) = raw.rsplit_once(char::is_whitespace) {
-        let tail = tail.trim();
-        if tail.chars().count() == 1 {
-            if let Some(flag) = flag_of(tail.chars().next().unwrap()) {
-                return (strip_quotes(head.trim()), flag);
-            }
-        }
-    }
-    (strip_quotes(raw), None)
-}
-
-fn strip_quotes(s: &str) -> String {
-    let s = s.trim();
-    if s.len() >= 2
-        && ((s.starts_with('"') && s.ends_with('"')) || (s.starts_with('\'') && s.ends_with('\'')))
-    {
-        s[1..s.len() - 1].to_string()
+    rest = rest.strip_prefix('=')?;
+    rest = &rest[skip_trivia(rest)..];
+    let (value, end) = if matches!(rest.as_bytes().first(), Some(b'\'' | b'"')) {
+        super::syntax::string_token(rest)?
     } else {
-        s.to_string()
-    }
+        let (value, end, function) = super::syntax::name_token(rest)?;
+        if function { return None; }
+        (value, end)
+    };
+    rest = &rest[end..];
+    rest = &rest[skip_trivia(rest)..];
+    let case_sensitive = if rest.is_empty() {
+        None
+    } else {
+        let flag = super::syntax::keyword_token(rest)?;
+        if flag.eq_ignore_ascii_case("i") { Some(false) }
+        else if flag.eq_ignore_ascii_case("s") { Some(true) }
+        else { return None; }
+    };
+    Some((name.into_owned(), op, value.into_owned(), case_sensitive))
 }
 
 thread_local! {
@@ -1917,4 +2627,363 @@ pub fn declared_layers() -> Vec<String> {
 
 pub(crate) fn declared_layer_events() -> Vec<(String, MediaConditions)> {
     LAYER_DECLARATIONS.with(|l| l.borrow().clone())
+}
+
+#[cfg(test)]
+mod conditional_selector_follow_up_tests {
+    use super::*;
+
+    #[test]
+    fn conditional_selector_follow_up_namespace_subset() {
+        for source in ["*|p", "*|*", "*|p[|data-kind='yes' i]", ":is(*|p, [|title])"] {
+            assert!(parse_selector(source).valid, "{source}");
+            assert!(supports_condition_matches(&format!("selector({source})")), "{source}");
+        }
+        for source in ["svg|rect", "|p", "|*", "[svg|href]", "[*|href]", "*|", "*| p", "[| title]"] {
+            assert!(!parse_selector(source).valid, "{source}");
+            assert!(!supports_condition_matches(&format!("selector({source})")), "{source}");
+        }
+        let rules = parse_stylesheet("@namespace s url(http://www.w3.org/2000/svg); @supports selector(s|rect) { .bad { color:red } } @supports selector(*|p) { .good { color:green } }").unwrap();
+        assert_eq!(rules.len(), 1);
+        assert_eq!(rules[0].original_selector, ".good");
+    }
+
+    #[test]
+    fn conditional_selector_follow_up_namespace_token_boundaries() {
+        for source in [
+            "* /**/|p", "*| /**/p", "[| /**/title]", "[* /**/|title]",
+            "*|p|q", "*|.probe", "*|#probe", "[|*]", "[|title|other]",
+            r"\2a|p", r"[\2a|title]",
+        ] {
+            assert!(!parse_selector(source).valid, "{source}");
+            assert!(!supports_condition_matches(&format!("selector({source})")), "{source}");
+        }
+        for source in [
+            "*/**/|/**/p", "*/**/|/**/", "[|/**/title]",
+            r"*|\70 ", r"[|\74 itle]", r"[\7c title]", r"[|\7c title]",
+        ] {
+            // A missing local name is still invalid after comments are removed.
+            let expected = source != "*/**/|/**/";
+            assert_eq!(parse_selector(source).valid, expected, "{source}");
+            assert_eq!(supports_condition_matches(&format!("selector({source})")), expected, "{source}");
+        }
+    }
+
+    #[test]
+    fn conditional_selector_follow_up_namespace_forgiving_lists() {
+        for unsupported in ["s|p", "|p", "[*|title]", "[s|title]"] {
+            let source = format!(":is(.probe, {unsupported})");
+            let selector = parse_selector(&source);
+            assert!(selector.valid, "{source}");
+            assert!(matches!(selector.parts.as_slice(), [SelectorPart::Is(branches)] if branches.len() == 1));
+            assert!(!supports_condition_matches(&format!("selector({source})")), "{source}");
+            for function in ["not", "has"] {
+                let source = format!(":{function}(.probe, {unsupported})");
+                assert!(!parse_selector(&source).valid, "{source}");
+                assert!(!supports_condition_matches(&format!("selector({source})")), "{source}");
+            }
+            assert!(parse_stylesheet(&format!(".probe, {unsupported} {{ color:red }}")).unwrap().is_empty());
+        }
+    }
+
+    #[test]
+    fn conditional_selector_follow_up_namespace_tokens_control_cascade() {
+        let mut frame = crate::frame::EngineFrame::new(crate::parse_html(r#"<style>
+            .probe { color:red; background-color:white; }
+            @supports selector(*/**/|/**/p[|/**/\74 itle]) {
+                */**/|/**/p[|/**/\74 itle] { color:green; }
+            }
+            @supports selector(*| p) { .probe { color:blue; } }
+            @supports selector([*|title]) { .probe { color:blue; } }
+            .probe:is(.probe, s|p) { background-color:yellow; }
+            @supports selector(:is(.probe,s|p)) { .probe { color:blue; } }
+            </style><p id=probe class=probe title=ok>Probe</p>"#), 400.0, 300.0);
+        frame.update_frame();
+        let id = frame.doc.get_element_by_id("probe").unwrap();
+        let node = frame.doc.find_webcore(id).unwrap();
+        assert_eq!(node.style.color, Color::rgb(0, 128, 0));
+        assert_eq!(node.style.background_color, Color::rgb(255, 255, 0));
+        assert_eq!(frame.doc.query_selector_all(r"*/**/|/**/p[|/**/\74 itle]"), vec![id]);
+    }
+
+    #[test]
+    fn recognized_inert_selectors_preserve_rules_without_claiming_support() {
+        for source in ["col || td", "col||td", "x-card::part(button)", "::part(button label)"] {
+            assert!(parse_selector(source).valid, "{source}");
+            assert!(!supports_condition_matches(&format!("selector({source})")), "{source}");
+            let rules = parse_stylesheet(&format!(".plain, {source} {{ color: red }}")).unwrap();
+            assert_eq!(rules.len(), 2, "recognized syntax must not invalidate the selector list: {source}");
+            if source.contains("::part") {
+                assert_eq!(rules[1].pseudo_element, PseudoElement::Ignored);
+            } else {
+                assert!(rules[1].selectors[0].parts.iter().any(|part|
+                    matches!(part, SelectorPart::Combinator(Combinator::Column))));
+            }
+        }
+        for source in ["x-card::part()", "x-card::part(button,label)", "x-card::part(.button)", "x-card::part('button')"] {
+            assert!(!parse_selector(source).valid, "{source}");
+            assert!(parse_stylesheet(&format!(".plain, {source} {{ color: red }}")).unwrap().is_empty());
+        }
+        let mut sheet = Stylesheet::default();
+        sheet.parse_and_add_author("x-card::part(button){color:red}col || td{color:red}");
+        sheet.rebuild_index();
+        let mut root = WebCore::new("x-card");
+        root.children.push(WebCore::new("td"));
+        apply_cascade(&mut root, &sheet, None, 16.0);
+        assert_ne!(root.style.color, Color::rgb(255, 0, 0));
+        assert_ne!(root.children[0].style.color, Color::rgb(255, 0, 0));
+    }
+
+    #[test]
+    fn legacy_before_attribute_rules_parse_and_materialize_in_full_cascade() {
+        for colons in [":", "::"] {
+            for filler in [0, 1100] {
+                let mut sheet = Stylesheet::default();
+                for index in 0..filler {
+                    sheet.parse_and_add_author(&format!(".unused-{index}{{color:red}}"));
+                }
+                sheet.parse_and_add_author(&format!(r#"
+                    [class^="glyph-"]{colons}before, [class*=" glyph-"]{colons}before {{
+                        font-family: glyphs; display:inline-block; width:1em;
+                    }}
+                    .glyph-test{colons}before {{content:"\e87a"}}
+                "#));
+                assert_eq!(sheet.rules.len(), filler + 3);
+                sheet.rebuild_index();
+                let content = sheet.rules[filler + 2].declarations.get("content")
+                    .expect("generated content declaration retained");
+                assert!(super::super::apply::content_value_is_valid(content),
+                    "generated content must pass validation: {content:?}");
+                let mut root = WebCore::new("span");
+                root.node_id = 1;
+                let mut icon = WebCore::new("i");
+                icon.node_id = 2;
+                icon.attributes.insert("class", "glyph-test");
+                for rule in &sheet.rules[filler..] {
+                    assert_eq!(rule.pseudo_element, PseudoElement::Before);
+                    assert!(!rule.selectors[0].parts.iter().any(|part|
+                        matches!(part, SelectorPart::PseudoElement(_))));
+                }
+                assert!(sheet.rules[filler].selectors[0].matches_box(&icon));
+                root.children.push(icon);
+                apply_cascade(&mut root, &sheet, None, 16.0);
+                let icon = &root.children[0];
+                let before = icon.style.before_style.as_ref().expect("matched pseudo style");
+                assert_eq!(before.display, Display::InlineBlock, "{colons} filler={filler}");
+                assert_eq!(before.font_family, "glyphs");
+                let generated = icon.children.iter().find(|child| child.tag == "::before")
+                    .expect("atomic inline pseudo must materialize");
+                assert_eq!(generated.text, "\u{e87a}");
+                assert_eq!(generated.style.width, CssLength::Em(1.0));
+            }
+        }
+    }
+
+    #[test]
+    fn conditional_selector_follow_up_function_arguments() {
+        for source in [
+            r#":is([title=")"], [title="("])"#,
+            r#":not([title="a\")b"])"#,
+            r#":lang("en-*")"#,
+            r":DIR(\72 tl)",
+            ":dir(/* ) */rtl)",
+            ":host(:is(.a, .b))", ":host-context(.a)", "slot::slotted(:is(.a,.b))",
+            "p:has(> *|span)", "p:has(+ .a)", "p:has(~ .a)",
+            "p:nth-child(2n + 1 of *|p, [|title])", "p:before", "p::before:hover",
+            r#"p:is([title="::before"], .a)"#, r#"slot::slotted([title=")"] )"#,
+            r"p::\62 efore", "p:first-line",
+            " /* lead */ p /**/ > /**/ span /**/ ",
+        ] {
+            assert!(parse_selector(source).valid, "{source}");
+            assert!(supports_condition_matches(&format!("selector({source})")), "{source}");
+        }
+        for source in [
+            ":hover(foo)", ":checked()", ":dir()", ":dir(ltr rtl)", ":dir('rtl')",
+            ":state(active)", ":nth-col(2n)", ":current(.a)", ":local-link(0)",
+            ":host(.a,.b)", ":host(.a > .b)", ":host-context()", ":host-context(.a,.b)",
+            "slot::slotted(.a > .b)", "slot::slotted(.a,.b)", "slot::slotted(::before)",
+            ":is", ":where", ":not", ":has", ":dir", ":host-context",
+            ":not()", ":not(::before)", ":has(:before)", ":is(.a", ":lang('en)",
+            "> p", "p >", "p > + span", ":not(> p)", ":nth-child(2 of > p)",
+            "p::before > span", "p::before.extra",
+        ] {
+            assert!(!parse_selector(source).valid, "{source}");
+            assert!(!supports_condition_matches(&format!("selector({source})")), "{source}");
+        }
+        // Syntax recognition is retained for valid but unimplemented features.
+        assert!(supports_condition_matches("selector(:defined)"));
+        for source in [":heading", ":-vendor-probe"] {
+            assert!(parse_selector(source).valid, "{source}");
+            assert!(!supports_condition_matches(&format!("selector({source})")), "{source}");
+        }
+    }
+
+    #[test]
+    fn conditional_selector_follow_up_forgiving_vs_strict() {
+        for branch in ["svg|rect", "[*|href]", ":hover(foo)", ":state(active)", "::before", "> p"] {
+            for function in ["is", "where"] {
+                let source = format!(":{function}(.good, {branch})");
+                let selector = parse_selector(&source);
+                assert!(selector.valid, "{source}");
+                let list = match &selector.parts[0] {
+                    SelectorPart::Is(list) | SelectorPart::Where(list) => list,
+                    _ => panic!("expected forgiving list"),
+                };
+                assert_eq!(list.len(), 1, "{source}");
+                assert!(!supports_condition_matches(&format!("selector({source})")), "{source}");
+                assert!(!parse_selector(&format!(":not(.good, {branch})")).valid);
+            }
+        }
+        assert!(parse_selector(":is(::before)").valid);
+        assert!(!supports_condition_matches("selector(:is(::before))"));
+        assert!(!supports_condition_matches("selector(:host(:is(.good, :unknown)))"));
+        assert!(!supports_condition_matches("selector(slot::slotted(:is(.good, :unknown)))"));
+    }
+
+    #[test]
+    fn conditional_selector_follow_up_cascade() {
+        let mut frame = crate::frame::EngineFrame::new(crate::parse_html(r#"<style>
+            .sample { color: red; background-color: white; }
+            @supports selector(*|p[|title]) {
+                *|p[|title]:DIR(\72 tl):is([title=")"], [title="("]) { color: green; }
+            }
+            .sample:where(.sample, :hover(foo)) { background-color: yellow; }
+            @supports selector(:where(.sample, :hover(foo))) { .sample { color: blue; } }
+            @supports selector(col || td) { .sample { color: blue; } }
+            @namespace s url(http://www.w3.org/2000/svg);
+            @supports selector(s|p) { .sample { color: blue; } }
+            .sample:not(.missing,#missing) { border-top-color: green; }
+            #sample.sample { border-top-color: red; }
+            </style><p id=sample class=sample title=")" dir=rtl>Sample</p>"#), 400.0, 300.0);
+        frame.update_frame();
+        let id = frame.doc.get_element_by_id("sample").unwrap();
+        let node = frame.doc.find_webcore(id).unwrap();
+        assert_eq!(node.style.color, Color::rgb(0, 128, 0));
+        assert_eq!(node.style.background_color, Color::rgb(255, 255, 0));
+        assert_eq!(node.style.border_top_color, Color::rgb(255, 0, 0));
+        assert_eq!(frame.doc.query_selector_all(r#"*|p[|title]:dir(\72 tl):is([title=")"] )"#), vec![id]);
+    }
+
+    #[test]
+    fn conditional_selector_follow_up_unknown_direction_is_valid_and_never_matches() {
+        for source in [":dir(sideways)", r":DIR(\73 ideways)", ":dir(/* unknown */future)"] {
+            let selector = parse_selector(source);
+            assert!(selector.valid, "{source}");
+            assert!(supports_condition_matches(&format!("selector({source})")), "{source}");
+            for direction in ["ltr", "rtl", "auto"] {
+                let mut node = WebCore::new("p");
+                node.attributes.insert("dir", direction);
+                assert!(!selector.matches_box(&node), "{source} must never match {direction}");
+            }
+        }
+        for source in [":is(.probe,:dir(sideways))", ":where(:dir(sideways))", ":not(:dir(sideways))"] {
+            assert!(supports_condition_matches(&format!("selector({source})")), "{source}");
+        }
+    }
+
+    #[test]
+    fn conditional_selector_follow_up_unknown_direction_query_controls_cascade() {
+        let mut frame = crate::frame::EngineFrame::new(crate::parse_html(r#"<style>
+            .probe { color: red; }
+            @supports selector(:dir(sideways)) { .probe { color: green; } }
+            .probe:dir(sideways) { color: blue; }
+            @supports selector(:state(active)) { .probe { color: blue; } }
+            </style><p id=probe class=probe dir=rtl>Probe</p>"#), 400.0, 300.0);
+        frame.update_frame();
+        let id = frame.doc.get_element_by_id("probe").unwrap();
+        assert_eq!(frame.doc.find_webcore(id).unwrap().style.color, Color::rgb(0, 128, 0));
+        assert!(frame.doc.query_selector_all(":dir(sideways)").is_empty());
+        assert_eq!(frame.doc.query_selector_all(".probe:not(:dir(sideways))"), vec![id]);
+    }
+
+    #[test]
+    fn conditional_selector_follow_up_host_argument_specificity_controls_cascade() {
+        let mut sheet = Stylesheet::default();
+        sheet.parse_and_add_author(r#"
+            :host-context(#host) { background-color: green; }
+            :host(.active) { color: green; background-color: red; }
+            :host { color: red; }
+        "#);
+        let mut host = WebCore::new("x-panel");
+        host.attributes.insert("id", "host");
+        host.attributes.insert("class", "active");
+        super::super::ua_sheet::apply_host_rules(&mut host, &sheet, &HashMap::new(), &[]);
+        assert_eq!(host.style.color, Color::rgb(0, 128, 0));
+        assert_eq!(host.style.background_color, Color::rgb(0, 128, 0));
+    }
+
+    #[test]
+    fn conditional_selector_follow_up_slotted_origin_specificity_controls_cascade() {
+        let mut sheet = Stylesheet::default();
+        sheet.parse_and_add_author(r#"
+            #primary::slotted(.active) { color: green; }
+            ::slotted(#assigned) { color: red; }
+        "#);
+        assert_eq!(sheet.rules[0].specificity, AUTHOR_ORIGIN_BOOST + 111);
+        assert_eq!(sheet.rules[1].specificity, AUTHOR_ORIGIN_BOOST + 101);
+        sheet.rebuild_index();
+        let mut slot = WebCore::new("slot");
+        slot.attributes.insert("id", "primary");
+        let mut assigned = WebCore::new("span");
+        assigned.attributes.insert("id", "assigned");
+        assigned.attributes.insert("class", "active");
+        assigned.data.insert(crate::types::PROJECTED_SLOT_MARKER.into(), "1".into());
+        super::super::cascade::apply_slotted_rules_to_projected(&mut assigned, Some(&slot),
+            &sheet, None, 400.0, 300.0, &mut Vec::new());
+        assert_eq!(assigned.style.color, Color::rgb(0, 128, 0));
+    }
+
+    #[test]
+    fn conditional_selector_follow_up_escaped_type_branch_controls_cascade() {
+        let mut frame = crate::frame::EngineFrame::new(crate::parse_html(r#"<style>
+            @supports selector(:is(\2a, *)) { :is(\2a, *)#probe { color: green; } }
+            #probe { color: red; }
+            </style><p id=probe>Probe</p>"#), 400.0, 300.0);
+        frame.update_frame();
+        let id = frame.doc.get_element_by_id("probe").unwrap();
+        assert_eq!(frame.doc.find_webcore(id).unwrap().style.color, Color::rgb(0, 128, 0));
+    }
+
+    #[test]
+    fn webkit_any_link_alias_compiles_to_canonical_parts_in_nested_selectors() {
+        for source in [":-webkit-any-link", ":-WEBKIT-ANY-LINK", r":-webkit-any-\6c ink",
+            ":not(:-webkit-any-link)", ":is(:-webkit-any-link,:visited,:hover,:active)",
+            ":where(:-webkit-any-link)", "main:has(>a:-webkit-any-link)",
+            "a:nth-child(2 of :-webkit-any-link)"] {
+            let canonical_source = source.replace("-WEBKIT-ANY-LINK", "any-link")
+                .replace(r"-webkit-any-\6c ink", "any-link").replace("-webkit-any-link", "any-link");
+            let alias = parse_selector(source);
+            let canonical = parse_selector(&canonical_source);
+            assert!(alias.valid && canonical.valid, "{source}");
+            assert_eq!(alias.parts, canonical.parts, "{source}");
+            assert_eq!(alias.base_parts, canonical.base_parts, "{source}");
+            assert_eq!(alias.specificity(), canonical.specificity(), "{source}");
+            assert!(parse_selector_for_support(source).valid, "{source}");
+        }
+        assert!(!parse_selector("::-webkit-any-link").valid);
+        assert!(!parse_selector(":-webkit-any-link(a)").valid);
+    }
+
+    #[test]
+    fn webkit_any_link_alias_matches_links_negation_and_nonlinks() {
+        for (tag, href, link) in [("a", Some("/next"), true), ("a", Some(""), true),
+            ("area", Some("#fragment"), true), ("a", None, false),
+            ("area", None, false), ("span", Some("/next"), false), ("span", None, false)] {
+            let mut node = WebCore::new(tag);
+            node.node_id = 1;
+            if let Some(href) = href { node.attributes.insert("href", href); }
+            for (source, expected) in [(":-webkit-any-link", link),
+                (":not(:-webkit-any-link)", !link),
+                (":is(:-webkit-any-link,:visited,:hover,:active)", link),
+                (":not(:is(:-webkit-any-link,:visited,:hover,:active))", !link)] {
+                let selector = parse_selector(source);
+                assert!(selector.valid);
+                assert_eq!(selector.matches_box(&node), expected, "tag={tag} href={href:?} selector={source}");
+            }
+        }
+        let mut sheet = Stylesheet::default();
+        sheet.parse_and_add_author("a:-webkit-any-link{color:red}a:hover::-webkit-scrollbar-thumb{color:blue}a::-webkit-scrollbar-track:hover{color:blue}a:-webkit-any-link,a:hover::-webkit-scrollbar-thumb{color:purple}");
+        assert_eq!(sheet.rules.len(), 1, "invalid scrollbar selectors still discard their entire rule lists");
+        assert_eq!(sheet.rules[0].selectors[0].parts, parse_selector("a:any-link").parts);
+    }
 }

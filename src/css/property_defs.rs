@@ -10,6 +10,8 @@
 
 use super::properties::PropertyId;
 use crate::types::ComputedStyle;
+use std::sync::Arc;
+use webcanvas::fonts::FontSynthesisStyle;
 
 /// Function that applies a CSS value string to a ComputedStyle field.
 pub type ApplyFn = fn(style: &mut ComputedStyle, value: &str);
@@ -34,16 +36,14 @@ fn apply_noop(_: &mut ComputedStyle, _: &str) {}
 fn copy_noop(_: &mut ComputedStyle, _: &ComputedStyle) {}
 
 fn apply_content(s: &mut ComputedStyle, v: &str) {
-    let v = v.trim();
-    if v.eq_ignore_ascii_case("normal") || v.eq_ignore_ascii_case("none") {
-        s.rare_mut().content.clear();
-    } else {
-        s.rare_mut().content = v.to_string();
-    }
+    let Some(value) = super::content_value_for_source(v) else { return; };
+    s.rare_mut().content = value.source.to_string();
+    s.rare_mut().content_value = Some(value);
 }
 
 fn copy_content(d: &mut ComputedStyle, s: &ComputedStyle) {
     d.rare_mut().content = s.rare().content.clone();
+    d.rare_mut().content_value = s.rare().content_value.clone();
 }
 
 // ── Unknown default ─────────────────────────────────────────────────────────
@@ -63,8 +63,26 @@ static UNKNOWN_DEF: PropertyDef = PropertyDef {
 /// Returns a static reference — zero allocation, zero-cost lookup.
 /// The compiler optimizes the match to a jump table.
 pub fn get(id: PropertyId) -> &'static PropertyDef {
+    if let Some(def) = super::fill_stroke::property_def(id) { return def; }
     use PropertyId::*;
     match id {
+        PaintOrder => &PropertyDef {
+            id: PaintOrder, name: "paint-order", inherited: true,
+            apply: super::paint_order::apply, copy: super::paint_order::copy, longhands: &[],
+        },
+        All => {
+            static LONGHANDS: std::sync::LazyLock<Vec<PropertyId>> = std::sync::LazyLock::new(|| {
+                super::properties::PROPERTY_IDS.iter().copied().filter(|id| {
+                    !matches!(id, PropertyId::All | PropertyId::Unknown | PropertyId::Direction | PropertyId::UnicodeBidi)
+                        && get(*id).longhands.is_empty()
+                }).collect()
+            });
+            static DEF: std::sync::LazyLock<PropertyDef> = std::sync::LazyLock::new(|| PropertyDef {
+                id: PropertyId::All, name: "all", inherited: false,
+                apply: apply_noop, copy: copy_noop, longhands: LONGHANDS.as_slice(),
+            });
+            &DEF
+        }
         // ── Sizing ──
         Width => &PropertyDef {
             id: Width,
@@ -240,6 +258,46 @@ pub fn get(id: PropertyId) -> &'static PropertyDef {
             copy: copy_svg_stroke_width,
             longhands: &[],
         },
+        StrokeDasharray => &PropertyDef {
+            id: StrokeDasharray,
+            name: "stroke-dasharray",
+            inherited: true,
+            apply: apply_svg_dasharray,
+            copy: copy_svg_dasharray,
+            longhands: &[],
+        },
+        StrokeDashoffset => &PropertyDef {
+            id: StrokeDashoffset,
+            name: "stroke-dashoffset",
+            inherited: true,
+            apply: apply_svg_dashoffset,
+            copy: copy_svg_dashoffset,
+            longhands: &[],
+        },
+        FloodColor => &PropertyDef {
+            id: FloodColor,
+            name: "flood-color",
+            inherited: false,
+            apply: apply_flood_color,
+            copy: copy_flood_color,
+            longhands: &[],
+        },
+        FloodOpacity => &PropertyDef {
+            id: FloodOpacity,
+            name: "flood-opacity",
+            inherited: false,
+            apply: apply_flood_opacity,
+            copy: copy_flood_opacity,
+            longhands: &[],
+        },
+        ColorInterpolationFilters => &PropertyDef {
+            id: ColorInterpolationFilters,
+            name: "color-interpolation-filters",
+            inherited: true,
+            apply: apply_filter_color_interpolation,
+            copy: copy_filter_color_interpolation,
+            longhands: &[],
+        },
         Opacity => &PropertyDef {
             id: Opacity,
             name: "opacity",
@@ -288,7 +346,12 @@ pub fn get(id: PropertyId) -> &'static PropertyDef {
             inherited: true,
             apply: apply_font,
             copy: copy_noop,
-            longhands: &[FontFamily, FontSize, FontWeight, FontStyle, LineHeight],
+            longhands: &[
+                FontFamily, FontSize, FontWeight, FontStyle, FontStretch, LineHeight,
+                FontVariantAlternates, FontVariantCaps, FontVariantEastAsian,
+                FontVariantEmoji, FontVariantLigatures, FontVariantNumeric,
+                FontVariantPosition, FontFeatureSettings, FontVariationSettings, FontKerning,
+            ],
         },
         FontVariationSettings => &PropertyDef {
             id: FontVariationSettings,
@@ -360,6 +423,14 @@ pub fn get(id: PropertyId) -> &'static PropertyDef {
             inherited: true,
             apply: apply_font_variant_ligatures,
             copy: copy_font_variant_ligatures,
+            longhands: &[],
+        },
+        FontKerning => &PropertyDef {
+            id: FontKerning,
+            name: "font-kerning",
+            inherited: true,
+            apply: apply_font_kerning,
+            copy: copy_font_kerning,
             longhands: &[],
         },
         FontVariantNumeric => &PropertyDef {
@@ -447,6 +518,14 @@ pub fn get(id: PropertyId) -> &'static PropertyDef {
             inherited: true,
             apply: apply_text_align,
             copy: copy_text_align,
+            longhands: &[],
+        },
+        TextAlignLast => &PropertyDef {
+            id: TextAlignLast,
+            name: "text-align-last",
+            inherited: true,
+            apply: apply_text_align_last,
+            copy: copy_text_align_last,
             longhands: &[],
         },
         TextTransform => &PropertyDef {
@@ -1010,7 +1089,7 @@ pub fn get(id: PropertyId) -> &'static PropertyDef {
             inherited: false,
             apply: apply_text_decoration,
             copy: copy_text_decoration,
-            longhands: &[TextDecorationLine, TextDecorationStyle, TextDecorationColor],
+            longhands: &[TextDecorationLine, TextDecorationStyle, TextDecorationColor, TextDecorationThickness],
         },
         TextDecorationLine => &PropertyDef {
             id: TextDecorationLine,
@@ -1074,6 +1153,38 @@ pub fn get(id: PropertyId) -> &'static PropertyDef {
             inherited: true,
             apply: apply_text_emphasis_color,
             copy: copy_text_emphasis_color,
+            longhands: &[],
+        },
+        WebkitTextStroke => &PropertyDef {
+            id: WebkitTextStroke,
+            name: "-webkit-text-stroke",
+            inherited: true,
+            apply: super::text_stroke::apply_stroke,
+            copy: copy_noop,
+            longhands: &[WebkitTextStrokeWidth, WebkitTextStrokeColor],
+        },
+        WebkitTextStrokeWidth => &PropertyDef {
+            id: WebkitTextStrokeWidth,
+            name: "-webkit-text-stroke-width",
+            inherited: true,
+            apply: super::text_stroke::apply_width,
+            copy: super::text_stroke::copy_width,
+            longhands: &[],
+        },
+        WebkitTextStrokeColor => &PropertyDef {
+            id: WebkitTextStrokeColor,
+            name: "-webkit-text-stroke-color",
+            inherited: true,
+            apply: super::text_stroke::apply_stroke_color,
+            copy: super::text_stroke::copy_stroke_color,
+            longhands: &[],
+        },
+        WebkitTextFillColor => &PropertyDef {
+            id: WebkitTextFillColor,
+            name: "-webkit-text-fill-color",
+            inherited: true,
+            apply: super::text_stroke::apply_fill_color,
+            copy: super::text_stroke::copy_fill_color,
             longhands: &[],
         },
         TextEmphasisPosition => &PropertyDef {
@@ -1436,6 +1547,15 @@ pub fn get(id: PropertyId) -> &'static PropertyDef {
             copy: copy_noop,
             longhands: &[GridTemplateRows, GridTemplateColumns, GridTemplateAreas],
         },
+        Grid => &PropertyDef {
+            id: Grid,
+            name: "grid",
+            inherited: false,
+            apply: apply_grid,
+            copy: copy_noop,
+            longhands: &[GridTemplateRows, GridTemplateColumns, GridTemplateAreas,
+                GridAutoRows, GridAutoColumns, GridAutoFlow],
+        },
 
         // ── Background ──
         Background => &PropertyDef {
@@ -1477,7 +1597,7 @@ pub fn get(id: PropertyId) -> &'static PropertyDef {
             inherited: false,
             apply: apply_background_position,
             copy: copy_background_position,
-            longhands: &[],
+            longhands: &[BackgroundPositionX, BackgroundPositionY],
         },
         BackgroundPositionX => &PropertyDef {
             id: BackgroundPositionX,
@@ -1814,7 +1934,7 @@ pub fn get(id: PropertyId) -> &'static PropertyDef {
             name: "transition-property",
             inherited: false,
             apply: apply_transition_property,
-            copy: copy_transition,
+            copy: copy_transition_property,
             longhands: &[],
         },
         TransitionDuration => &PropertyDef {
@@ -1822,7 +1942,7 @@ pub fn get(id: PropertyId) -> &'static PropertyDef {
             name: "transition-duration",
             inherited: false,
             apply: apply_transition_duration,
-            copy: copy_transition,
+            copy: copy_transition_duration,
             longhands: &[],
         },
         TransitionTimingFunction => &PropertyDef {
@@ -1830,7 +1950,7 @@ pub fn get(id: PropertyId) -> &'static PropertyDef {
             name: "transition-timing-function",
             inherited: false,
             apply: apply_transition_timing_function,
-            copy: copy_transition,
+            copy: copy_transition_timing_function,
             longhands: &[],
         },
         TransitionDelay => &PropertyDef {
@@ -1838,7 +1958,7 @@ pub fn get(id: PropertyId) -> &'static PropertyDef {
             name: "transition-delay",
             inherited: false,
             apply: apply_transition_delay,
-            copy: copy_transition,
+            copy: copy_transition_delay,
             longhands: &[],
         },
         TransitionBehavior => &PropertyDef {
@@ -1846,7 +1966,7 @@ pub fn get(id: PropertyId) -> &'static PropertyDef {
             name: "transition-behavior",
             inherited: false,
             apply: apply_transition_behavior,
-            copy: copy_transition,
+            copy: copy_transition_behavior,
             longhands: &[],
         },
         Animation => &PropertyDef {
@@ -1862,7 +1982,7 @@ pub fn get(id: PropertyId) -> &'static PropertyDef {
             name: "animation-name",
             inherited: false,
             apply: apply_animation_name,
-            copy: copy_animation,
+            copy: copy_animation_name,
             longhands: &[],
         },
         AnimationDuration => &PropertyDef {
@@ -1870,7 +1990,7 @@ pub fn get(id: PropertyId) -> &'static PropertyDef {
             name: "animation-duration",
             inherited: false,
             apply: apply_animation_duration,
-            copy: copy_animation,
+            copy: copy_animation_duration,
             longhands: &[],
         },
         AnimationTimingFunction => &PropertyDef {
@@ -1878,7 +1998,7 @@ pub fn get(id: PropertyId) -> &'static PropertyDef {
             name: "animation-timing-function",
             inherited: false,
             apply: apply_animation_timing_function,
-            copy: copy_animation,
+            copy: copy_animation_timing_function,
             longhands: &[],
         },
         AnimationDelay => &PropertyDef {
@@ -1886,7 +2006,7 @@ pub fn get(id: PropertyId) -> &'static PropertyDef {
             name: "animation-delay",
             inherited: false,
             apply: apply_animation_delay,
-            copy: copy_animation,
+            copy: copy_animation_delay,
             longhands: &[],
         },
         AnimationIterationCount => &PropertyDef {
@@ -1894,7 +2014,7 @@ pub fn get(id: PropertyId) -> &'static PropertyDef {
             name: "animation-iteration-count",
             inherited: false,
             apply: apply_animation_iteration_count,
-            copy: copy_animation,
+            copy: copy_animation_iteration_count,
             longhands: &[],
         },
         AnimationDirection => &PropertyDef {
@@ -1902,7 +2022,7 @@ pub fn get(id: PropertyId) -> &'static PropertyDef {
             name: "animation-direction",
             inherited: false,
             apply: apply_animation_direction,
-            copy: copy_animation,
+            copy: copy_animation_direction,
             longhands: &[],
         },
         AnimationFillMode => &PropertyDef {
@@ -1910,7 +2030,7 @@ pub fn get(id: PropertyId) -> &'static PropertyDef {
             name: "animation-fill-mode",
             inherited: false,
             apply: apply_animation_fill_mode,
-            copy: copy_animation,
+            copy: copy_animation_fill_mode,
             longhands: &[],
         },
         AnimationPlayState => &PropertyDef {
@@ -1918,7 +2038,7 @@ pub fn get(id: PropertyId) -> &'static PropertyDef {
             name: "animation-play-state",
             inherited: false,
             apply: apply_animation_play_state,
-            copy: copy_animation,
+            copy: copy_animation_play_state,
             longhands: &[],
         },
         AnimationComposition => &PropertyDef {
@@ -1926,7 +2046,7 @@ pub fn get(id: PropertyId) -> &'static PropertyDef {
             name: "animation-composition",
             inherited: false,
             apply: apply_animation_composition,
-            copy: copy_animation,
+            copy: copy_animation_composition,
             longhands: &[],
         },
         AnimationTimeline => &PropertyDef {
@@ -2195,25 +2315,25 @@ pub fn get(id: PropertyId) -> &'static PropertyDef {
             id: PageBreakBefore,
             name: "page-break-before",
             inherited: false,
-            apply: apply_break_before,
+            apply: apply_page_break_before,
             copy: copy_break_before,
-            longhands: &[],
+            longhands: &[BreakBefore],
         },
         PageBreakAfter => &PropertyDef {
             id: PageBreakAfter,
             name: "page-break-after",
             inherited: false,
-            apply: apply_break_after,
+            apply: apply_page_break_after,
             copy: copy_break_after,
-            longhands: &[],
+            longhands: &[BreakAfter],
         },
         PageBreakInside => &PropertyDef {
             id: PageBreakInside,
             name: "page-break-inside",
             inherited: false,
-            apply: apply_break_inside,
+            apply: apply_page_break_inside,
             copy: copy_break_inside,
-            longhands: &[],
+            longhands: &[BreakInside],
         },
 
         // ── Multi-column ──
@@ -2420,7 +2540,39 @@ pub fn get(id: PropertyId) -> &'static PropertyDef {
             name: "contain-intrinsic-size",
             inherited: false,
             apply: apply_contain_intrinsic_size,
-            copy: copy_contain_intrinsic_size,
+            copy: copy_noop,
+            longhands: &[ContainIntrinsicWidth, ContainIntrinsicHeight],
+        },
+        ContainIntrinsicWidth => &PropertyDef {
+            id: ContainIntrinsicWidth,
+            name: "contain-intrinsic-width",
+            inherited: false,
+            apply: apply_contain_intrinsic_width,
+            copy: copy_contain_intrinsic_width,
+            longhands: &[],
+        },
+        ContainIntrinsicHeight => &PropertyDef {
+            id: ContainIntrinsicHeight,
+            name: "contain-intrinsic-height",
+            inherited: false,
+            apply: apply_contain_intrinsic_height,
+            copy: copy_contain_intrinsic_height,
+            longhands: &[],
+        },
+        ContainIntrinsicInlineSize => &PropertyDef {
+            id: ContainIntrinsicInlineSize,
+            name: "contain-intrinsic-inline-size",
+            inherited: false,
+            apply: apply_contain_intrinsic_inline_size,
+            copy: copy_contain_intrinsic_inline_size,
+            longhands: &[],
+        },
+        ContainIntrinsicBlockSize => &PropertyDef {
+            id: ContainIntrinsicBlockSize,
+            name: "contain-intrinsic-block-size",
+            inherited: false,
+            apply: apply_contain_intrinsic_block_size,
+            copy: copy_contain_intrinsic_block_size,
             longhands: &[],
         },
 
@@ -2531,6 +2683,102 @@ pub fn get(id: PropertyId) -> &'static PropertyDef {
             copy: copy_scroll_margin_left,
             longhands: &[],
         },
+        ScrollPaddingBlock => &PropertyDef {
+            id: ScrollPaddingBlock,
+            name: "scroll-padding-block",
+            inherited: false,
+            apply: apply_scroll_padding_block,
+            copy: copy_noop,
+            longhands: &[ScrollPaddingBlockStart, ScrollPaddingBlockEnd],
+        },
+        ScrollPaddingBlockStart => &PropertyDef {
+            id: ScrollPaddingBlockStart,
+            name: "scroll-padding-block-start",
+            inherited: false,
+            apply: apply_scroll_padding_block_start,
+            copy: copy_noop,
+            longhands: &[],
+        },
+        ScrollPaddingBlockEnd => &PropertyDef {
+            id: ScrollPaddingBlockEnd,
+            name: "scroll-padding-block-end",
+            inherited: false,
+            apply: apply_scroll_padding_block_end,
+            copy: copy_noop,
+            longhands: &[],
+        },
+        ScrollPaddingInline => &PropertyDef {
+            id: ScrollPaddingInline,
+            name: "scroll-padding-inline",
+            inherited: false,
+            apply: apply_scroll_padding_inline,
+            copy: copy_noop,
+            longhands: &[ScrollPaddingInlineStart, ScrollPaddingInlineEnd],
+        },
+        ScrollPaddingInlineStart => &PropertyDef {
+            id: ScrollPaddingInlineStart,
+            name: "scroll-padding-inline-start",
+            inherited: false,
+            apply: apply_scroll_padding_inline_start,
+            copy: copy_noop,
+            longhands: &[],
+        },
+        ScrollPaddingInlineEnd => &PropertyDef {
+            id: ScrollPaddingInlineEnd,
+            name: "scroll-padding-inline-end",
+            inherited: false,
+            apply: apply_scroll_padding_inline_end,
+            copy: copy_noop,
+            longhands: &[],
+        },
+        ScrollMarginBlock => &PropertyDef {
+            id: ScrollMarginBlock,
+            name: "scroll-margin-block",
+            inherited: false,
+            apply: apply_scroll_margin_block,
+            copy: copy_noop,
+            longhands: &[ScrollMarginBlockStart, ScrollMarginBlockEnd],
+        },
+        ScrollMarginBlockStart => &PropertyDef {
+            id: ScrollMarginBlockStart,
+            name: "scroll-margin-block-start",
+            inherited: false,
+            apply: apply_scroll_margin_block_start,
+            copy: copy_noop,
+            longhands: &[],
+        },
+        ScrollMarginBlockEnd => &PropertyDef {
+            id: ScrollMarginBlockEnd,
+            name: "scroll-margin-block-end",
+            inherited: false,
+            apply: apply_scroll_margin_block_end,
+            copy: copy_noop,
+            longhands: &[],
+        },
+        ScrollMarginInline => &PropertyDef {
+            id: ScrollMarginInline,
+            name: "scroll-margin-inline",
+            inherited: false,
+            apply: apply_scroll_margin_inline,
+            copy: copy_noop,
+            longhands: &[ScrollMarginInlineStart, ScrollMarginInlineEnd],
+        },
+        ScrollMarginInlineStart => &PropertyDef {
+            id: ScrollMarginInlineStart,
+            name: "scroll-margin-inline-start",
+            inherited: false,
+            apply: apply_scroll_margin_inline_start,
+            copy: copy_noop,
+            longhands: &[],
+        },
+        ScrollMarginInlineEnd => &PropertyDef {
+            id: ScrollMarginInlineEnd,
+            name: "scroll-margin-inline-end",
+            inherited: false,
+            apply: apply_scroll_margin_inline_end,
+            copy: copy_noop,
+            longhands: &[],
+        },
         ScrollSnapStop => &PropertyDef {
             id: ScrollSnapStop,
             name: "scroll-snap-stop",
@@ -2636,6 +2884,54 @@ pub fn get(id: PropertyId) -> &'static PropertyDef {
             apply: apply_padding_inline_end,
             copy: copy_padding_right,
             longhands: &[],
+        },
+        BorderBlockWidth => &PropertyDef {
+            id: BorderBlockWidth,
+            name: "border-block-width",
+            inherited: false,
+            apply: apply_border_block_width,
+            copy: copy_noop,
+            longhands: &[BorderBlockStartWidth, BorderBlockEndWidth],
+        },
+        BorderInlineWidth => &PropertyDef {
+            id: BorderInlineWidth,
+            name: "border-inline-width",
+            inherited: false,
+            apply: apply_border_inline_width,
+            copy: copy_noop,
+            longhands: &[BorderInlineStartWidth, BorderInlineEndWidth],
+        },
+        BorderBlockStyle => &PropertyDef {
+            id: BorderBlockStyle,
+            name: "border-block-style",
+            inherited: false,
+            apply: apply_border_block_style,
+            copy: copy_noop,
+            longhands: &[BorderBlockStartStyle, BorderBlockEndStyle],
+        },
+        BorderInlineStyle => &PropertyDef {
+            id: BorderInlineStyle,
+            name: "border-inline-style",
+            inherited: false,
+            apply: apply_border_inline_style,
+            copy: copy_noop,
+            longhands: &[BorderInlineStartStyle, BorderInlineEndStyle],
+        },
+        BorderBlockColor => &PropertyDef {
+            id: BorderBlockColor,
+            name: "border-block-color",
+            inherited: false,
+            apply: apply_border_block_color,
+            copy: copy_noop,
+            longhands: &[BorderBlockStartColor, BorderBlockEndColor],
+        },
+        BorderInlineColor => &PropertyDef {
+            id: BorderInlineColor,
+            name: "border-inline-color",
+            inherited: false,
+            apply: apply_border_inline_color,
+            copy: copy_noop,
+            longhands: &[BorderInlineStartColor, BorderInlineEndColor],
         },
         BorderBlock => &PropertyDef {
             id: BorderBlock,
@@ -2903,6 +3199,14 @@ pub fn get(id: PropertyId) -> &'static PropertyDef {
             copy: copy_appearance,
             longhands: &[],
         },
+        SliderOrientation => &PropertyDef {
+            id: SliderOrientation,
+            name: "slider-orientation",
+            inherited: false,
+            apply: apply_slider_orientation,
+            copy: copy_slider_orientation,
+            longhands: &[],
+        },
         FieldSizing => &PropertyDef {
             id: FieldSizing,
             name: "field-sizing",
@@ -2940,7 +3244,24 @@ pub fn get(id: PropertyId) -> &'static PropertyDef {
             name: "accent-color",
             inherited: true,
             apply: apply_accent_color,
-            copy: copy_noop,
+            copy: copy_accent_color,
+            longhands: &[],
+        },
+
+        MaskType => &PropertyDef {
+            id: MaskType,
+            name: "mask-type",
+            inherited: false,
+            apply: apply_mask_type,
+            copy: copy_mask_type,
+            longhands: &[],
+        },
+        BoxDecorationBreak => &PropertyDef {
+            id: BoxDecorationBreak,
+            name: "box-decoration-break",
+            inherited: false,
+            apply: apply_box_decoration_break,
+            copy: copy_box_decoration_break,
             longhands: &[],
         },
 
@@ -2949,8 +3270,8 @@ pub fn get(id: PropertyId) -> &'static PropertyDef {
             id: ImageRendering,
             name: "image-rendering",
             inherited: true,
-            apply: apply_noop,
-            copy: copy_noop,
+            apply: apply_image_rendering,
+            copy: copy_image_rendering,
             longhands: &[],
         },
         ImageOrientation => &PropertyDef {
@@ -3075,6 +3396,7 @@ pub const INHERITED_IDS: &[PropertyId] = &[
     PropertyId::FontStyle,
     PropertyId::LineHeight,
     PropertyId::TextAlign,
+    PropertyId::TextAlignLast,
     PropertyId::TextTransform,
     PropertyId::TextIndent,
     PropertyId::LetterSpacing,
@@ -3100,6 +3422,7 @@ pub const INHERITED_IDS: &[PropertyId] = &[
     PropertyId::Widows,
     PropertyId::PointerEvents,
     PropertyId::CaretColor,
+    PropertyId::AccentColor,
     PropertyId::Quotes,
     PropertyId::TextShadow,
     PropertyId::FontVariationSettings,
@@ -3110,6 +3433,7 @@ pub const INHERITED_IDS: &[PropertyId] = &[
     PropertyId::FontVariantEastAsian,
     PropertyId::FontVariantEmoji,
     PropertyId::FontVariantLigatures,
+    PropertyId::FontKerning,
     PropertyId::FontVariantNumeric,
     PropertyId::FontVariantPosition,
     PropertyId::FontStretch,
@@ -3123,11 +3447,59 @@ pub const INHERITED_IDS: &[PropertyId] = &[
     PropertyId::TextEmphasisStyle,
     PropertyId::TextEmphasisColor,
     PropertyId::TextEmphasisPosition,
+    PropertyId::WebkitTextStrokeWidth,
+    PropertyId::WebkitTextStrokeColor,
+    PropertyId::WebkitTextFillColor,
     PropertyId::TextWrap,
     PropertyId::InterpolateSize,
     PropertyId::ColorScheme,
     PropertyId::ForcedColorAdjust,
+    PropertyId::ImageRendering,
+    PropertyId::StrokeDasharray,
+    PropertyId::StrokeDashoffset,
+    PropertyId::ListStyleImage,
+    PropertyId::ColorInterpolationFilters,
+    PropertyId::FillColor,
+    PropertyId::FillImage,
+    PropertyId::FillPosition,
+    PropertyId::FillSize,
+    PropertyId::FillRepeat,
+    PropertyId::FillOpacity,
+    PropertyId::FillRule,
+    PropertyId::FillBreak,
+    PropertyId::StrokeColor,
+    PropertyId::StrokeImage,
+    PropertyId::StrokePosition,
+    PropertyId::StrokeSize,
+    PropertyId::StrokeRepeat,
+    PropertyId::StrokeOpacity,
+    PropertyId::StrokeAlign,
+    PropertyId::StrokeLinecap,
+    PropertyId::StrokeLinejoin,
+    PropertyId::StrokeMiterlimit,
+    PropertyId::StrokeBreak,
+    PropertyId::StrokeDashCorner,
+    PropertyId::StrokeDashJustify,
+    PropertyId::PaintOrder,
 ];
+
+pub(crate) fn inherited_property_mask(id: PropertyId) -> u128 {
+    const COUNT: usize = PropertyId::Unknown as usize + 1;
+    static MASKS: std::sync::LazyLock<[u128; COUNT]> = std::sync::LazyLock::new(|| {
+        assert!(INHERITED_IDS.len() <= u128::BITS as usize);
+        let mut masks = [0; COUNT];
+        for (index, &id) in INHERITED_IDS.iter().enumerate() {
+            masks[id as usize] = 1u128 << index;
+        }
+        masks
+    });
+    get(id)
+        .longhands
+        .iter()
+        .fold(MASKS[id as usize], |bits, &longhand| {
+            bits | inherited_property_mask(longhand)
+        })
+}
 
 // ═══════════════════════════════════════════════════════════════════════════════
 // Apply functions — one per property, extracted from the giant match.
@@ -3166,36 +3538,32 @@ fn apply_comma_keyword_list(field: &mut String, v: &str, allowed: &[&str]) {
 // back to `auto` — an invalid declaration leaves the cascade's winner in place
 // (css-syntax-3 §9).
 fn apply_width(s: &mut ComputedStyle, v: &str) {
-    if let Some(l) = parse_length_checked(v) {
+    if let Some(l) = super::value_parse::parse_sizing_length(PropertyId::Width, v) {
         s.width = l;
     }
 }
 fn apply_height(s: &mut ComputedStyle, v: &str) {
-    if let Some(l) = parse_length_checked(v) {
+    if let Some(l) = super::value_parse::parse_sizing_length(PropertyId::Height, v) {
         s.height = l;
     }
 }
 fn apply_min_width(s: &mut ComputedStyle, v: &str) {
-    if let Some(l) = parse_length_checked(v) {
+    if let Some(l) = super::value_parse::parse_sizing_length(PropertyId::MinWidth, v) {
         s.min_width = l;
     }
 }
 fn apply_min_height(s: &mut ComputedStyle, v: &str) {
-    if let Some(l) = parse_length_checked(v) {
+    if let Some(l) = super::value_parse::parse_sizing_length(PropertyId::MinHeight, v) {
         s.min_height = l;
     }
 }
 fn apply_max_width(s: &mut ComputedStyle, v: &str) {
-    if v.trim() == "none" {
-        s.max_width = CssLength::None;
-    } else if let Some(l) = parse_length_checked(v) {
+    if let Some(l) = super::value_parse::parse_sizing_length(PropertyId::MaxWidth, v) {
         s.max_width = l;
     }
 }
 fn apply_max_height(s: &mut ComputedStyle, v: &str) {
-    if v.trim() == "none" {
-        s.max_height = CssLength::None;
-    } else if let Some(l) = parse_length_checked(v) {
+    if let Some(l) = super::value_parse::parse_sizing_length(PropertyId::MaxHeight, v) {
         s.max_height = l;
     }
 }
@@ -3309,7 +3677,7 @@ fn apply_background_color(s: &mut ComputedStyle, v: &str) {
         s.background_color = c;
     }
 }
-fn apply_svg_fill(s: &mut ComputedStyle, v: &str) {
+pub(super) fn apply_svg_fill(s: &mut ComputedStyle, v: &str) {
     let value = v.trim();
     if value.starts_with("url(") {
         s.rare_mut().svg_fill_paint = Some(value.to_string());
@@ -3323,7 +3691,7 @@ fn apply_svg_fill(s: &mut ComputedStyle, v: &str) {
         s.svg_fill = Some(c);
     }
 }
-fn apply_svg_stroke(s: &mut ComputedStyle, v: &str) {
+pub(super) fn apply_svg_stroke(s: &mut ComputedStyle, v: &str) {
     let value = v.trim();
     if value.starts_with("url(") {
         s.rare_mut().svg_stroke_paint = Some(value.to_string());
@@ -3338,32 +3706,51 @@ fn apply_svg_stroke(s: &mut ComputedStyle, v: &str) {
     }
 }
 fn apply_opacity(s: &mut ComputedStyle, v: &str) {
-    // css-color-4 §14: an `<alpha-value>` is a `<number>` OR a `<percentage>`
-    // — the two are equivalent, `50%` is `0.5` — and either may arrive inside
-    // a `calc()`. A bare `parse::<f32>()` rejects both of the latter forms and
-    // would silently leave the element fully opaque.
-    let v = v.trim();
-    let op = if let Some(p) = v.strip_suffix('%') {
-        p.trim().parse::<f32>().ok().map(|n| n / 100.0)
-    } else if let Ok(n) = v.parse::<f32>() {
-        Some(n)
-    } else {
-        super::calc::parse_math_alpha(v)
-    };
-    if let Some(op) = op {
-        s.opacity = op.clamp(0.0, 1.0);
+    if let Some(value) = super::calc::parse_opacity_value(v) {
+        super::apply::apply_css_value(s, PropertyId::Opacity, &value);
     }
 }
 
-fn apply_svg_stroke_width(s: &mut ComputedStyle, v: &str) {
+fn apply_flood_color(s: &mut ComputedStyle, v: &str) {
+    if let Some(color) = parse_color(v) { s.rare_mut().svg_flood_color = color; }
+}
+fn apply_filter_color_interpolation(s: &mut ComputedStyle, v: &str) {
+    if let Some(value) = crate::types::SvgFilterColorInterpolation::parse(v)
+        && s.rare().svg_filter_color_interpolation != value {
+        s.rare_mut().svg_filter_color_interpolation = value;
+    }
+}
+fn copy_filter_color_interpolation(d: &mut ComputedStyle, s: &ComputedStyle) {
+    let value = s.rare().svg_filter_color_interpolation;
+    if d.rare().svg_filter_color_interpolation != value {
+        d.rare_mut().svg_filter_color_interpolation = value;
+    }
+}
+fn copy_flood_color(d: &mut ComputedStyle, s: &ComputedStyle) {
+    let rare = d.rare_mut();
+    rare.svg_flood_color = s.rare().svg_flood_color;
+    rare.specified_svg_paint_props |= crate::types::SPECIFIED_SVG_FLOOD_COLOR;
+}
+fn apply_flood_opacity(s: &mut ComputedStyle, v: &str) {
+    if let Some(alpha) = super::calc::parse_alpha_value(v) { s.rare_mut().svg_flood_opacity = alpha; }
+}
+fn copy_flood_opacity(d: &mut ComputedStyle, s: &ComputedStyle) {
+    let rare = d.rare_mut();
+    rare.svg_flood_opacity = s.rare().svg_flood_opacity;
+    rare.specified_svg_paint_props |= crate::types::SPECIFIED_SVG_FLOOD_OPACITY;
+}
+
+pub(super) fn apply_svg_stroke_width(s: &mut ComputedStyle, v: &str) {
     if let Some(length) = parse_length_checked(v) {
         let valid = match &length {
             CssLength::Px(n)
             | CssLength::Em(n)
             | CssLength::Rem(n)
+            | CssLength::FontRelative(n, _)
             | CssLength::Percent(n)
             | CssLength::Vw(n)
             | CssLength::Vh(n)
+            | CssLength::LogicalViewport(n, _)
             | CssLength::Vmin(n)
             | CssLength::Vmax(n)
             | CssLength::Cqw(n)
@@ -3386,8 +3773,36 @@ fn apply_svg_stroke_width(s: &mut ComputedStyle, v: &str) {
     }
 }
 
-fn copy_svg_stroke_width(d: &mut ComputedStyle, s: &ComputedStyle) {
-    d.rare_mut().svg_stroke_width = s.rare().svg_stroke_width.clone();
+pub(crate) fn set_svg_dasharray(style: &mut ComputedStyle, values: Arc<[CssLength]>) {
+    style.rare_mut().svg_stroke_dasharray = (!values.is_empty()).then_some(values);
+}
+
+pub(super) fn apply_svg_dasharray(s: &mut ComputedStyle, v: &str) {
+    if let Some(values) = super::svg_stroke::parse_dasharray(v) { set_svg_dasharray(s, values); }
+}
+
+pub(super) fn copy_svg_dasharray(d: &mut ComputedStyle, s: &ComputedStyle) {
+    if d.rare().svg_stroke_dasharray.is_some() || s.rare().svg_stroke_dasharray.is_some() {
+        d.rare_mut().svg_stroke_dasharray = s.rare().svg_stroke_dasharray.clone();
+    }
+}
+
+pub(super) fn apply_svg_dashoffset(s: &mut ComputedStyle, v: &str) {
+    if let Some(value) = super::svg_stroke::parse_distance(v, false) {
+        s.rare_mut().svg_stroke_dashoffset = Some(value);
+    }
+}
+
+pub(super) fn copy_svg_dashoffset(d: &mut ComputedStyle, s: &ComputedStyle) {
+    if d.rare().svg_stroke_dashoffset.is_some() || s.rare().svg_stroke_dashoffset.is_some() {
+        d.rare_mut().svg_stroke_dashoffset = s.rare().svg_stroke_dashoffset.clone();
+    }
+}
+
+pub(super) fn copy_svg_stroke_width(d: &mut ComputedStyle, s: &ComputedStyle) {
+    if d.rare().svg_stroke_width.is_some() || s.rare().svg_stroke_width.is_some() {
+        d.rare_mut().svg_stroke_width = s.rare().svg_stroke_width.clone();
+    }
 }
 
 fn copy_color(d: &mut ComputedStyle, s: &ComputedStyle) {
@@ -3396,13 +3811,13 @@ fn copy_color(d: &mut ComputedStyle, s: &ComputedStyle) {
 fn copy_background_color(d: &mut ComputedStyle, s: &ComputedStyle) {
     d.background_color = s.background_color;
 }
-fn copy_svg_fill(d: &mut ComputedStyle, s: &ComputedStyle) {
+pub(super) fn copy_svg_fill(d: &mut ComputedStyle, s: &ComputedStyle) {
     d.svg_fill = s.svg_fill;
     if d.rare().svg_fill_paint != s.rare().svg_fill_paint {
         d.rare_mut().svg_fill_paint = s.rare().svg_fill_paint.clone();
     }
 }
-fn copy_svg_stroke(d: &mut ComputedStyle, s: &ComputedStyle) {
+pub(super) fn copy_svg_stroke(d: &mut ComputedStyle, s: &ComputedStyle) {
     d.svg_stroke = s.svg_stroke;
     if d.rare().svg_stroke_paint != s.rare().svg_stroke_paint {
         d.rare_mut().svg_stroke_paint = s.rare().svg_stroke_paint.clone();
@@ -3410,6 +3825,9 @@ fn copy_svg_stroke(d: &mut ComputedStyle, s: &ComputedStyle) {
 }
 fn copy_opacity(d: &mut ComputedStyle, s: &ComputedStyle) {
     d.opacity = s.opacity;
+    if d.rare().calculated_opacity.is_some() || s.rare().calculated_opacity.is_some() {
+        d.rare_mut().calculated_opacity = s.rare().calculated_opacity.clone();
+    }
 }
 
 // ── Font ────────────────────────────────────────────────────────────────────
@@ -3420,34 +3838,21 @@ fn apply_font_size(s: &mut ComputedStyle, v: &str) {
     }
 }
 fn apply_font_family(s: &mut ComputedStyle, v: &str) {
-    s.font_family = super::split_font_families(v).join(", ");
+    if let Some(families) = super::font::normalize_font_families(v) {
+        s.font_family = families;
+    }
 }
 fn apply_font_weight(s: &mut ComputedStyle, v: &str) {
     let lower = super::font::font_keyword(v).unwrap_or_default();
     s.font_weight = match lower.as_str() {
         "normal" => FontWeight::Normal,
         "bold" => FontWeight::Bold,
-        "bolder" => relative_bolder(s.relative_font_weight_base.unwrap_or(s.font_weight)),
-        "lighter" => relative_lighter(s.relative_font_weight_base.unwrap_or(s.font_weight)),
+        "bolder" => super::font::relative_bolder(s.relative_font_weight_base.unwrap_or(s.font_weight)),
+        "lighter" => super::font::relative_lighter(s.relative_font_weight_base.unwrap_or(s.font_weight)),
         _ => super::font::parse_absolute_font_weight(v).unwrap_or(s.font_weight),
     };
 }
 
-fn relative_bolder(base: FontWeight) -> FontWeight {
-    match base.value() {
-        0..=349 => FontWeight::Value(400),
-        350..=549 => FontWeight::Value(700),
-        _ => FontWeight::Value(900),
-    }
-}
-
-fn relative_lighter(base: FontWeight) -> FontWeight {
-    match base.value() {
-        0..=549 => FontWeight::Value(100),
-        550..=749 => FontWeight::Value(400),
-        _ => FontWeight::Value(700),
-    }
-}
 fn apply_font_style(s: &mut ComputedStyle, v: &str) {
     let Some(value) = super::font_face::normalize_font_style(v, false) else {
         return;
@@ -3466,44 +3871,86 @@ fn apply_font_variation_settings(s: &mut ComputedStyle, v: &str) {
     let Some(settings) = super::font::parse_variation_settings_checked(v) else {
         return;
     };
-    for (tag, val) in &settings {
-        if tag == "wght" {
-            s.font_weight = FontWeight::Value(*val as u16);
-        }
+    let settings = super::font::computed_font_settings(settings);
+    if s.rare().font_variation_settings != settings {
+        s.rare_mut().font_variation_settings = settings;
     }
-    s.rare_mut().font_variation_settings = settings;
 }
 fn apply_font_feature_settings(s: &mut ComputedStyle, v: &str) {
     let Some(settings) = super::font::parse_feature_settings_checked(v) else {
         return;
     };
-    for (tag, val) in &settings {
-        if tag == "smcp" {
-            s.small_caps = *val != 0;
+    let settings = super::font::computed_font_settings(settings);
+    if s.rare().font_feature_settings != settings {
+        let rare = s.rare_mut();
+        rare.font_feature_settings = settings;
+        rare.compiled_font_feature_settings = None;
+        let features = s.explicit_font_features();
+        if features.is_some() {
+            s.rare_mut().compiled_font_feature_settings = features;
         }
     }
-    s.rare_mut().font_feature_settings = settings;
+}
+
+#[cfg(test)]
+mod compiled_font_feature_tests {
+    use super::*;
+    use std::sync::Arc;
+
+    #[test]
+    fn feature_metadata_is_shared_and_replaced_only_when_settings_change() {
+        let mut style = ComputedStyle::default();
+        assert!(style.shaping_font_features().is_none());
+        apply_font_feature_settings(&mut style, "\"liga\" off, \"kern\" on, \"liga\" on");
+        assert_eq!(style.rare().font_feature_settings, vec![("kern".into(), 1), ("liga".into(), 1)]);
+        let first = style.shaping_font_features().unwrap();
+        apply_font_feature_settings(&mut style, "\"kern\" 1, \"liga\" 1");
+        assert!(Arc::ptr_eq(&first, &style.shaping_font_features().unwrap()));
+        apply_font_feature_settings(&mut style, "\"invalid\" on");
+        assert!(Arc::ptr_eq(&first, &style.shaping_font_features().unwrap()));
+        let mut child = ComputedStyle::default();
+        copy_font_feature_settings(&mut child, &style);
+        assert!(Arc::ptr_eq(&first, &child.shaping_font_features().unwrap()));
+        apply_font_feature_settings(&mut child, "normal");
+        assert!(child.shaping_font_features().is_none());
+        assert!(child.rare().compiled_font_feature_settings.is_none());
+        assert!(Arc::ptr_eq(&first, &style.shaping_font_features().unwrap()));
+    }
+
+    #[test]
+    fn direct_style_changes_cannot_reuse_stale_feature_metadata() {
+        let mut style = ComputedStyle::default();
+        apply_font_feature_settings(&mut style, "\"liga\" on");
+        let first = style.shaping_font_features().unwrap();
+        style.rare_mut().font_feature_settings[0].1 = 0;
+        let changed = style.shaping_font_features().unwrap();
+        assert!(!Arc::ptr_eq(&first, &changed));
+        assert_eq!(changed.features[0].value, 0);
+        apply_font(&mut style, "20px serif");
+        assert!(style.shaping_font_features().is_none());
+        assert!(style.rare().compiled_font_feature_settings.is_none());
+    }
 }
 fn apply_font_variant(s: &mut ComputedStyle, v: &str) {
-    s.small_caps = v
-        .split_whitespace()
-        .any(|tok| tok == "small-caps" || tok == "all-small-caps");
-    s.font_variant_caps = if s.small_caps {
-        String::from("small-caps")
-    } else {
-        String::from("normal")
-    };
+    let Some(parsed) = super::font::parse_font_variant_shorthand(v) else { return; };
+    s.small_caps = matches!(parsed.caps.as_str(), "small-caps" | "all-small-caps");
+    s.font_variant_ligatures = parsed.ligatures;
+    s.font_variant_caps = parsed.caps;
+    s.font_variant_alternates = parsed.alternates;
+    s.font_variant_numeric = parsed.numeric;
+    s.font_variant_east_asian = parsed.east_asian;
+    s.font_variant_position = parsed.position;
+    s.font_variant_emoji = parsed.emoji;
 }
 fn apply_font_variant_caps(s: &mut ComputedStyle, v: &str) {
-    let value = normalize_font_variant_longhand(v);
-    s.small_caps = matches!(
-        v.split_whitespace().next(),
-        Some("small-caps" | "all-small-caps")
-    );
+    let Some(value) = super::font::parse_font_variant_keyword(v, PropertyId::FontVariantCaps) else { return; };
+    s.small_caps = matches!(value.as_str(), "small-caps" | "all-small-caps");
     s.font_variant_caps = value;
 }
 fn apply_font_variant_alternates(s: &mut ComputedStyle, v: &str) {
-    s.font_variant_alternates = normalize_font_variant_longhand(v);
+    if let Some(value) = super::font::parse_font_variant_alternates(v) {
+        s.font_variant_alternates = value;
+    }
 }
 fn apply_font_variant_east_asian(s: &mut ComputedStyle, v: &str) {
     if let Some(value) = super::font::parse_font_variant_groups(v, PropertyId::FontVariantEastAsian)
@@ -3512,7 +3959,9 @@ fn apply_font_variant_east_asian(s: &mut ComputedStyle, v: &str) {
     }
 }
 fn apply_font_variant_emoji(s: &mut ComputedStyle, v: &str) {
-    s.font_variant_emoji = normalize_font_variant_longhand(v);
+    if let Some(value) = super::font::parse_font_variant_keyword(v, PropertyId::FontVariantEmoji) {
+        s.font_variant_emoji = value;
+    }
 }
 fn apply_font_variant_ligatures(s: &mut ComputedStyle, v: &str) {
     if let Some(value) = super::font::parse_font_variant_groups(v, PropertyId::FontVariantLigatures)
@@ -3520,20 +3969,29 @@ fn apply_font_variant_ligatures(s: &mut ComputedStyle, v: &str) {
         s.font_variant_ligatures = value;
     }
 }
+
+pub(super) fn parse_font_kerning(v: &str) -> Option<webcanvas::canvas::FontKerning> {
+    let keyword = super::syntax::keyword_token(v)?;
+    webcanvas::canvas::FontKerning::parse(&keyword.to_ascii_lowercase())
+}
+
+fn apply_font_kerning(s: &mut ComputedStyle, v: &str) {
+    if let Some(value) = parse_font_kerning(v) {
+        s.font_kerning = value;
+    }
+}
+
+fn copy_font_kerning(d: &mut ComputedStyle, s: &ComputedStyle) {
+    d.font_kerning = s.font_kerning;
+}
 fn apply_font_variant_numeric(s: &mut ComputedStyle, v: &str) {
     if let Some(value) = super::font::parse_font_variant_groups(v, PropertyId::FontVariantNumeric) {
         s.font_variant_numeric = value;
     }
 }
 fn apply_font_variant_position(s: &mut ComputedStyle, v: &str) {
-    s.font_variant_position = normalize_font_variant_longhand(v);
-}
-fn normalize_font_variant_longhand(v: &str) -> String {
-    let value = v.split_whitespace().collect::<Vec<_>>().join(" ");
-    if value.is_empty() {
-        String::from("normal")
-    } else {
-        value
+    if let Some(value) = super::font::parse_font_variant_keyword(v, PropertyId::FontVariantPosition) {
+        s.font_variant_position = value;
     }
 }
 fn apply_font_stretch(s: &mut ComputedStyle, v: &str) {
@@ -3545,14 +4003,14 @@ fn apply_font_synthesis(s: &mut ComputedStyle, v: &str) {
     let value = v.trim();
     if value == "none" {
         s.font_synthesis_weight = false;
-        s.font_synthesis_style = false;
+        s.font_synthesis_style = FontSynthesisStyle::None;
         s.font_synthesis_small_caps = false;
         s.font_synthesis_position = false;
         return;
     }
     if value == "auto" {
         s.font_synthesis_weight = true;
-        s.font_synthesis_style = true;
+        s.font_synthesis_style = FontSynthesisStyle::Auto;
         s.font_synthesis_small_caps = true;
         s.font_synthesis_position = true;
         return;
@@ -3586,7 +4044,7 @@ fn apply_font_synthesis(s: &mut ComputedStyle, v: &str) {
     }
     if seen {
         s.font_synthesis_weight = weight;
-        s.font_synthesis_style = style;
+        s.font_synthesis_style = if style { FontSynthesisStyle::Auto } else { FontSynthesisStyle::None };
         s.font_synthesis_small_caps = small_caps;
         s.font_synthesis_position = position;
     }
@@ -3597,9 +4055,13 @@ fn apply_font_synthesis_weight(s: &mut ComputedStyle, v: &str) {
     }
 }
 fn apply_font_synthesis_style(s: &mut ComputedStyle, v: &str) {
-    if let Some(enabled) = parse_font_synthesis_longhand(v) {
-        s.font_synthesis_style = enabled;
-    }
+    let Some(keyword) = super::syntax::keyword_token(v) else { return; };
+    s.font_synthesis_style = match keyword.to_ascii_lowercase().as_str() {
+        "auto" => FontSynthesisStyle::Auto,
+        "none" => FontSynthesisStyle::None,
+        "oblique-only" => FontSynthesisStyle::ObliqueOnly,
+        _ => return,
+    };
 }
 fn apply_font_synthesis_small_caps(s: &mut ComputedStyle, v: &str) {
     if let Some(enabled) = parse_font_synthesis_longhand(v) {
@@ -3619,14 +4081,16 @@ fn parse_font_synthesis_longhand(v: &str) -> Option<bool> {
     }
 }
 fn apply_line_height(s: &mut ComputedStyle, v: &str) {
-    s.line_height = super::parse_line_height(v);
+    if let Some(height) = super::value_parse::parse_line_height_checked(v) {
+        s.line_height = height;
+    }
 }
 
 fn copy_font_size(d: &mut ComputedStyle, s: &ComputedStyle) {
     d.font_size = s.font_size.clone();
 }
 fn copy_font_family(d: &mut ComputedStyle, s: &ComputedStyle) {
-    d.font_family = s.font_family.clone();
+    d.font_family.clone_from(&s.font_family);
 }
 fn copy_font_weight(d: &mut ComputedStyle, s: &ComputedStyle) {
     d.font_weight = s.font_weight;
@@ -3638,37 +4102,41 @@ fn copy_line_height(d: &mut ComputedStyle, s: &ComputedStyle) {
     d.line_height = s.line_height.clone();
 }
 fn copy_font_variation_settings(d: &mut ComputedStyle, s: &ComputedStyle) {
-    d.rare_mut().font_variation_settings = s.rare().font_variation_settings.clone();
+    if !d.rare().font_variation_settings.is_empty() || !s.rare().font_variation_settings.is_empty() {
+        d.rare_mut().font_variation_settings = s.rare().font_variation_settings.clone();
+    }
 }
 fn copy_font_feature_settings(d: &mut ComputedStyle, s: &ComputedStyle) {
-    d.rare_mut().font_feature_settings = s.rare().font_feature_settings.clone();
-    d.small_caps = s.small_caps;
+    if !d.rare().font_feature_settings.is_empty() || !s.rare().font_feature_settings.is_empty() {
+        d.rare_mut().font_feature_settings = s.rare().font_feature_settings.clone();
+        d.rare_mut().compiled_font_feature_settings = s.rare().compiled_font_feature_settings.clone();
+    }
 }
 fn copy_font_variant(d: &mut ComputedStyle, s: &ComputedStyle) {
     d.small_caps = s.small_caps;
-    d.font_variant_caps = s.font_variant_caps.clone();
+    d.font_variant_caps.clone_from(&s.font_variant_caps);
 }
 fn copy_font_variant_caps(d: &mut ComputedStyle, s: &ComputedStyle) {
     d.small_caps = s.small_caps;
-    d.font_variant_caps = s.font_variant_caps.clone();
+    d.font_variant_caps.clone_from(&s.font_variant_caps);
 }
 fn copy_font_variant_alternates(d: &mut ComputedStyle, s: &ComputedStyle) {
-    d.font_variant_alternates = s.font_variant_alternates.clone();
+    d.font_variant_alternates.clone_from(&s.font_variant_alternates);
 }
 fn copy_font_variant_east_asian(d: &mut ComputedStyle, s: &ComputedStyle) {
-    d.font_variant_east_asian = s.font_variant_east_asian.clone();
+    d.font_variant_east_asian.clone_from(&s.font_variant_east_asian);
 }
 fn copy_font_variant_emoji(d: &mut ComputedStyle, s: &ComputedStyle) {
-    d.font_variant_emoji = s.font_variant_emoji.clone();
+    d.font_variant_emoji.clone_from(&s.font_variant_emoji);
 }
 fn copy_font_variant_ligatures(d: &mut ComputedStyle, s: &ComputedStyle) {
-    d.font_variant_ligatures = s.font_variant_ligatures.clone();
+    d.font_variant_ligatures.clone_from(&s.font_variant_ligatures);
 }
 fn copy_font_variant_numeric(d: &mut ComputedStyle, s: &ComputedStyle) {
-    d.font_variant_numeric = s.font_variant_numeric.clone();
+    d.font_variant_numeric.clone_from(&s.font_variant_numeric);
 }
 fn copy_font_variant_position(d: &mut ComputedStyle, s: &ComputedStyle) {
-    d.font_variant_position = s.font_variant_position.clone();
+    d.font_variant_position.clone_from(&s.font_variant_position);
 }
 fn copy_font_stretch(d: &mut ComputedStyle, s: &ComputedStyle) {
     d.font_stretch = s.font_stretch;
@@ -3697,6 +4165,26 @@ fn apply_text_align(s: &mut ComputedStyle, v: &str) {
         "start" => TextAlign::Start,
         _ => TextAlign::Left,
     };
+}
+fn apply_text_align_last(s: &mut ComputedStyle, v: &str) {
+    let align = match v.to_ascii_lowercase().as_str() {
+        "auto" => None,
+        "left" => Some(TextAlign::Left),
+        "right" => Some(TextAlign::Right),
+        "center" => Some(TextAlign::Center),
+        "justify" => Some(TextAlign::Justify),
+        "start" => Some(TextAlign::Start),
+        "end" => Some(TextAlign::End),
+        _ => return,
+    };
+    if s.rare().text_align_last != align {
+        s.rare_mut().text_align_last = align;
+    }
+}
+fn copy_text_align_last(d: &mut ComputedStyle, s: &ComputedStyle) {
+    if d.rare().text_align_last != s.rare().text_align_last {
+        d.rare_mut().text_align_last = s.rare().text_align_last;
+    }
 }
 fn apply_text_transform(s: &mut ComputedStyle, v: &str) {
     s.text_transform = match v {
@@ -3802,6 +4290,7 @@ fn copy_cursor(d: &mut ComputedStyle, s: &ComputedStyle) {
 // ── Display & Layout ────────────────────────────────────────────────────────
 
 fn apply_display(s: &mut ComputedStyle, v: &str) {
+    s.normal_flow_display = None;
     s.display = match v {
         "none" => Display::None,
         "block" => Display::Block,
@@ -3842,11 +4331,10 @@ fn apply_position(s: &mut ComputedStyle, v: &str) {
 }
 fn apply_z_index(s: &mut ComputedStyle, v: &str) {
     if v.eq_ignore_ascii_case("auto") {
-        s.z_index = 0;
+        super::apply::apply_integer_value(s, PropertyId::ZIndex, 0);
         s.z_index_is_auto = true;
-    } else if let Some(n) = super::calc::parse_css_integer(v) {
-        s.z_index = n;
-        s.z_index_is_auto = false;
+    } else if let Some(value) = super::calc::parse_integer_value(v) {
+        super::apply::apply_css_value(s, PropertyId::ZIndex, &value);
     }
 }
 fn apply_float(s: &mut ComputedStyle, v: &str) {
@@ -3897,6 +4385,7 @@ fn apply_overflow(s: &mut ComputedStyle, v: &str) {
 
 fn copy_display(d: &mut ComputedStyle, s: &ComputedStyle) {
     d.display = s.display;
+    d.normal_flow_display = None;
 }
 fn copy_position(d: &mut ComputedStyle, s: &ComputedStyle) {
     d.position = s.position;
@@ -3904,6 +4393,9 @@ fn copy_position(d: &mut ComputedStyle, s: &ComputedStyle) {
 fn copy_z_index(d: &mut ComputedStyle, s: &ComputedStyle) {
     d.z_index = s.z_index;
     d.z_index_is_auto = s.z_index_is_auto;
+    if d.rare().calculated_z_index.is_some() || s.rare().calculated_z_index.is_some() {
+        d.rare_mut().calculated_z_index = s.rare().calculated_z_index.clone();
+    }
 }
 fn copy_float(d: &mut ComputedStyle, s: &ComputedStyle) {
     d.float = s.float;
@@ -3991,7 +4483,7 @@ fn apply_border_width(s: &mut ComputedStyle, v: &str) {
     );
 }
 fn apply_border_style_sh(s: &mut ComputedStyle, v: &str) {
-    let parts: Vec<&str> = v.split_whitespace().collect();
+    let parts = super::syntax::split_component_tokens(v);
     match parts.len() {
         1 => {
             let bs = super::parse_border_style(parts[0]);
@@ -4025,9 +4517,7 @@ fn apply_border_style_sh(s: &mut ComputedStyle, v: &str) {
     }
 }
 fn apply_border_color_sh(s: &mut ComputedStyle, v: &str) {
-    // Split by whitespace, but be careful with color functions like rgb(...)
-    // Use the same comma/space-aware splitting as other shorthands
-    let parts: Vec<&str> = super::split_shorthand_values(v);
+    let parts = super::syntax::split_component_tokens(v);
     match parts.len() {
         1 => {
             let bc = parse_color(parts[0]).unwrap_or(Color::BLACK);
@@ -4300,54 +4790,85 @@ fn parse_radius_pair(input: &str) -> (CssLength, CssLength) {
 
 // ── Border image ────────────────────────────────────────────────────────────
 
-fn is_border_image_repeat_keyword(v: &str) -> bool {
-    matches!(
-        v.to_ascii_lowercase().as_str(),
-        "stretch" | "repeat" | "round" | "space"
-    )
+fn border_image_keyword(v: &str) -> Option<&'static str> {
+    let name = super::syntax::keyword_token(v)?;
+    ["fill", "auto", "stretch", "repeat", "round", "space"].into_iter()
+        .find(|keyword| name.eq_ignore_ascii_case(keyword))
 }
 
-fn is_border_image_source_token(v: &str) -> bool {
-    let value = v.trim().to_ascii_lowercase();
-    value == "none"
-        || value.ends_with(')')
-            && [
-                "url(",
-                "image-set(",
-                "-webkit-image-set(",
-                "linear-gradient(",
-                "radial-gradient(",
-                "conic-gradient(",
-                "repeating-linear-gradient(",
-                "repeating-radial-gradient(",
-                "repeating-conic-gradient(",
-                "-webkit-linear-gradient(",
-                "-webkit-radial-gradient(",
-            ]
-            .iter()
-            .any(|prefix| value.starts_with(prefix))
+pub(crate) fn is_border_image_repeat_keyword(v: &str) -> bool {
+    matches!(border_image_keyword(v), Some("stretch" | "repeat" | "round" | "space"))
+}
+
+fn canonical_border_image_tokens(tokens: &[&str]) -> String {
+    let mut value = String::with_capacity(
+        tokens.iter().map(|token| token.len()).sum::<usize>() + tokens.len().saturating_sub(1));
+    for token in tokens {
+        if !value.is_empty() { value.push(' '); }
+        value.push_str(border_image_keyword(token).unwrap_or(token));
+    }
+    value
+}
+
+pub(crate) fn is_border_image_source_token(v: &str) -> bool {
+    parse_background_image_layer(v).is_some()
 }
 
 fn apply_border_image_source(s: &mut ComputedStyle, v: &str) {
     let value = v.trim();
-    if is_border_image_source_token(value) {
-        s.border_image_source = value.to_string();
+    let Some(parsed) = parse_background_image_layer(value) else { return; };
+    let source = if matches!(parsed, ParsedBackgroundImage::None) { "none" } else { value };
+    let gradient = match parsed {
+        ParsedBackgroundImage::Gradient(style) => Some(std::sync::Arc::new(
+            crate::types::GradientImage {
+                source: value.to_string(),
+                image: background_layer_from_style(&style),
+            })),
+        _ => None,
+    };
+    if gradient.is_some() || s.rare().border_image_gradient.is_some() {
+        s.rare_mut().border_image_gradient = gradient;
     }
+    s.border_image_source = source.to_string();
+}
+
+pub(crate) fn border_image_gradient(s: &ComputedStyle)
+    -> Option<std::borrow::Cow<'_, crate::types::GradientImage>>
+{
+    if let Some(gradient) = s.rare().border_image_gradient.as_deref()
+        .filter(|gradient| gradient.source == s.border_image_source)
+    {
+        return Some(std::borrow::Cow::Borrowed(gradient));
+    }
+    // Public style fields can be assigned directly by embedders.
+    let ParsedBackgroundImage::Gradient(style) =
+        parse_background_image_layer(&s.border_image_source)? else { return None; };
+    Some(std::borrow::Cow::Owned(crate::types::GradientImage {
+        source: s.border_image_source.clone(),
+        image: background_layer_from_style(&style),
+    }))
 }
 
 fn apply_border_image_slice(s: &mut ComputedStyle, v: &str) {
     let value = v.trim();
     let tokens = split_top_level_whitespace(value);
+    if valid_border_image_slice_tokens(&tokens) {
+        s.border_image_slice = canonical_border_image_tokens(&tokens);
+    }
+}
+
+pub(crate) fn valid_border_image_slice_declaration(value: &str) -> bool {
+    valid_border_image_slice_tokens(&split_top_level_whitespace(value))
+}
+
+fn valid_border_image_slice_tokens(tokens: &[&str]) -> bool {
     let numbers = tokens
         .iter()
-        .filter(|token| !token.eq_ignore_ascii_case("fill"));
+        .filter(|token| border_image_keyword(token) != Some("fill"));
     let number_count = numbers.clone().count();
-    if (1..=4).contains(&number_count)
+    (1..=4).contains(&number_count)
         && tokens.len() - number_count <= 1
         && numbers.clone().all(|token| valid_border_image_slice(token))
-    {
-        s.border_image_slice = value.to_string();
-    }
 }
 
 fn apply_border_image_width(s: &mut ComputedStyle, v: &str) {
@@ -4355,7 +4876,7 @@ fn apply_border_image_width(s: &mut ComputedStyle, v: &str) {
     let tokens = split_top_level_whitespace(value);
     if (1..=4).contains(&tokens.len()) && tokens.iter().all(|token| valid_border_image_width(token))
     {
-        s.border_image_width = value.to_string();
+        s.border_image_width = canonical_border_image_tokens(&tokens);
     }
 }
 
@@ -4376,13 +4897,21 @@ fn apply_border_image_repeat(s: &mut ComputedStyle, v: &str) {
             .iter()
             .all(|token| is_border_image_repeat_keyword(token))
     {
-        s.border_image_repeat = tokens.join(" ").to_ascii_lowercase();
+        s.border_image_repeat = canonical_border_image_tokens(&tokens);
     }
 }
 
-fn apply_border_image(s: &mut ComputedStyle, v: &str) {
+pub(crate) struct BorderImageComponents<'a> {
+    source: &'a str,
+    slices: Vec<&'a str>,
+    widths: Vec<&'a str>,
+    outsets: Vec<&'a str>,
+    repeats: Vec<&'a str>,
+}
+
+pub(crate) fn parse_border_image(v: &str) -> Option<BorderImageComponents<'_>> {
     if v.trim().is_empty() {
-        return;
+        return None;
     }
     let first_slash = find_top_level_char(v, '/');
     let before_slash = first_slash.map_or(v, |index| &v[..index]).trim();
@@ -4395,7 +4924,7 @@ fn apply_border_image(s: &mut ComputedStyle, v: &str) {
     if before_slash.is_empty()
         || outset.is_some_and(|part| part.is_empty() || find_top_level_char(part, '/').is_some())
     {
-        return;
+        return None;
     }
     let mut source = None;
     let mut slice_tokens = Vec::new();
@@ -4403,7 +4932,7 @@ fn apply_border_image(s: &mut ComputedStyle, v: &str) {
     for token in split_top_level_whitespace(before_slash) {
         if is_border_image_source_token(token) {
             if source.replace(token).is_some() {
-                return;
+                return None;
             }
         } else if is_border_image_repeat_keyword(token) {
             repeat_tokens.push(token);
@@ -4433,7 +4962,7 @@ fn apply_border_image(s: &mut ComputedStyle, v: &str) {
     }
     let slice_values = slice_tokens
         .iter()
-        .filter(|token| !token.eq_ignore_ascii_case("fill"));
+        .filter(|token| border_image_keyword(token) != Some("fill"));
     let slice_count = slice_values.clone().count();
     let fill_count = slice_tokens.len() - slice_count;
     if fill_count > 1
@@ -4455,40 +4984,37 @@ fn apply_border_image(s: &mut ComputedStyle, v: &str) {
         || repeat_tokens.len() > 2
         || (source.is_none() && slice_tokens.is_empty() && repeat_tokens.is_empty())
     {
-        return;
+        return None;
     }
-    s.border_image_source = source.unwrap_or("none").to_string();
-    s.border_image_slice = if slice_tokens.is_empty() {
-        "100%".to_string()
-    } else {
-        slice_tokens.join(" ")
-    };
-    s.border_image_width = if width_tokens.is_empty() {
-        "1".to_string()
-    } else {
-        width_tokens.join(" ")
-    };
-    s.border_image_outset = if outset_tokens.is_empty() {
-        "0".to_string()
-    } else {
-        outset_tokens.join(" ")
-    };
-    s.border_image_repeat = if repeat_tokens.is_empty() {
-        "stretch".to_string()
-    } else {
-        repeat_tokens.join(" ").to_ascii_lowercase()
-    };
+    Some(BorderImageComponents {
+        source: source.unwrap_or("none"), slices: slice_tokens,
+        widths: width_tokens, outsets: outset_tokens, repeats: repeat_tokens,
+    })
 }
 
-fn valid_border_image_number(token: &str, allow_percent: bool) -> bool {
-    let value = if allow_percent {
-        token.strip_suffix('%').unwrap_or(token)
+fn apply_border_image(s: &mut ComputedStyle, v: &str) {
+    let Some(parsed) = parse_border_image(v) else { return; };
+    apply_border_image_source(s, parsed.source);
+    s.border_image_slice = if parsed.slices.is_empty() {
+        "100%".to_string()
     } else {
-        token
+        canonical_border_image_tokens(&parsed.slices)
     };
-    value
-        .parse::<f32>()
-        .is_ok_and(|number| number.is_finite() && number >= 0.0)
+    s.border_image_width = if parsed.widths.is_empty() {
+        "1".to_string()
+    } else {
+        canonical_border_image_tokens(&parsed.widths)
+    };
+    s.border_image_outset = if parsed.outsets.is_empty() {
+        "0".to_string()
+    } else {
+        parsed.outsets.join(" ")
+    };
+    s.border_image_repeat = if parsed.repeats.is_empty() {
+        "stretch".to_string()
+    } else {
+        canonical_border_image_tokens(&parsed.repeats)
+    };
 }
 
 fn valid_border_image_slice(token: &str) -> bool {
@@ -4514,37 +5040,66 @@ pub(crate) fn parse_border_image_slice_value(token: &str) -> Option<BorderImageS
         BorderImageSliceValue::Percent(percent.parse().ok()?)
     } else if let Ok(number) = token.parse() {
         BorderImageSliceValue::Number(number)
-    } else if let Some(number) = crate::css::calc::parse_calc_number(token) {
-        BorderImageSliceValue::Number(number)
     } else {
-        BorderImageSliceValue::Percent(crate::css::calc::parse_math_percentage(token)?)
+        let (number, percentage) = crate::css::calc::parse_math_number_or_percentage(token)?;
+        if percentage { BorderImageSliceValue::Percent(number) }
+        else { BorderImageSliceValue::Number(number) }
     };
     let magnitude = match value {
         BorderImageSliceValue::Number(number) | BorderImageSliceValue::Percent(number) => number,
     };
-    (magnitude.is_finite() && magnitude >= 0.0).then_some(value)
-}
-
-fn valid_border_image_width(token: &str) -> bool {
-    token.eq_ignore_ascii_case("auto")
-        || valid_border_image_number(token, true)
-        || valid_border_image_length(token, true)
-}
-
-fn valid_border_image_outset(token: &str) -> bool {
-    valid_border_image_number(token, false) || valid_border_image_length(token, false)
-}
-
-fn valid_border_image_length(token: &str, allow_percent: bool) -> bool {
-    if token.ends_with('%') || token.parse::<f32>().is_ok() {
-        return false;
+    if !magnitude.is_finite() || (magnitude < 0.0 && !crate::css::calc::is_math_function(token)) {
+        return None;
     }
-    parse_length_checked(token).is_some_and(|length| match length {
+    Some(match value {
+        BorderImageSliceValue::Number(_) => BorderImageSliceValue::Number(magnitude.max(0.0)),
+        BorderImageSliceValue::Percent(_) => BorderImageSliceValue::Percent(magnitude.max(0.0)),
+    })
+}
+
+pub(crate) fn valid_border_image_width(token: &str) -> bool {
+    parse_border_image_side_value(token, true).is_some()
+}
+
+pub(crate) fn valid_border_image_outset(token: &str) -> bool {
+    parse_border_image_side_value(token, false).is_some()
+}
+
+pub(crate) enum BorderImageSideValue {
+    Number(f32),
+    Length(CssLength),
+    Auto,
+}
+
+pub(crate) fn parse_border_image_side_value(token: &str, width: bool) -> Option<BorderImageSideValue> {
+    if border_image_keyword(token) == Some("auto") {
+        return width.then_some(BorderImageSideValue::Auto);
+    }
+    if let Some(value) = parse_border_image_slice_value(token) {
+        return match value {
+            BorderImageSliceValue::Number(value) => Some(BorderImageSideValue::Number(value)),
+            BorderImageSliceValue::Percent(value) if width =>
+                Some(BorderImageSideValue::Length(CssLength::Percent(value))),
+            _ => None,
+        };
+    }
+    parse_border_image_length(token, width).map(BorderImageSideValue::Length)
+}
+
+fn parse_border_image_length(token: &str, allow_percent: bool) -> Option<CssLength> {
+    if token.ends_with('%') || token.parse::<f32>().is_ok() {
+        return None;
+    }
+    let length = parse_length_checked(token)?;
+    if !allow_percent && length.has_percentage() { return None; }
+    let valid = match &length {
         CssLength::Px(value)
         | CssLength::Em(value)
         | CssLength::Rem(value)
+        | CssLength::FontRelative(value, _)
         | CssLength::Vw(value)
         | CssLength::Vh(value)
+        | CssLength::LogicalViewport(value, _)
         | CssLength::Vmin(value)
         | CssLength::Vmax(value)
         | CssLength::Cqw(value)
@@ -4552,8 +5107,9 @@ fn valid_border_image_length(token: &str, allow_percent: bool) -> bool {
         | CssLength::Cqi(value)
         | CssLength::Cqb(value)
         | CssLength::Cqmin(value)
-        | CssLength::Cqmax(value) => value.is_finite() && value >= 0.0,
-        CssLength::Percent(value) => allow_percent && value.is_finite() && value >= 0.0,
+        | CssLength::Cqmax(value) => value.is_finite()
+            && (*value >= 0.0 || crate::css::calc::is_math_function(token)),
+        CssLength::Percent(value) => allow_percent && value.is_finite() && *value >= 0.0,
         CssLength::Calc(_)
         | CssLength::CalcExpr(_)
         | CssLength::Min(_)
@@ -4561,11 +5117,15 @@ fn valid_border_image_length(token: &str, allow_percent: bool) -> bool {
         | CssLength::Clamp(_)
         | CssLength::Zero => true,
         _ => false,
-    })
+    };
+    valid.then_some(length)
 }
 
 fn copy_border_image_source(d: &mut ComputedStyle, s: &ComputedStyle) {
     d.border_image_source = s.border_image_source.clone();
+    if s.rare().border_image_gradient.is_some() || d.rare().border_image_gradient.is_some() {
+        d.rare_mut().border_image_gradient = s.rare().border_image_gradient.clone();
+    }
 }
 fn copy_border_image_slice(d: &mut ComputedStyle, s: &ComputedStyle) {
     d.border_image_slice = s.border_image_slice.clone();
@@ -4586,24 +5146,17 @@ fn apply_border_collapse(s: &mut ComputedStyle, v: &str) {
     s.border_collapse = v == "collapse";
 }
 fn apply_border_spacing(s: &mut ComputedStyle, v: &str) {
-    let parts = split_top_level_whitespace(v);
-    s.border_spacing_h = parse_length(parts.first().copied().unwrap_or("0"));
-    s.border_spacing_v = parse_length(
-        parts
-            .get(1)
-            .copied()
-            .unwrap_or(parts.first().copied().unwrap_or("0")),
-    );
+    if let Some(pair) = super::value_parse::parse_border_spacing(v) {
+        set_border_spacing(s, pair);
+    }
+}
+pub(crate) fn set_border_spacing(s: &mut ComputedStyle, [horizontal, vertical]: [CssLength; 2]) {
+    super::table_spacing::set(s, [horizontal, vertical]);
 }
 fn apply_caption_side(s: &mut ComputedStyle, v: &str) {
-    s.caption_side = match v {
-        "bottom" => CaptionSide::Bottom,
-        "block-start" => CaptionSide::BlockStart,
-        "block-end" => CaptionSide::BlockEnd,
-        "inline-start" => CaptionSide::InlineStart,
-        "inline-end" => CaptionSide::InlineEnd,
-        _ => CaptionSide::Top,
-    };
+    if let Some(side) = super::value_parse::parse_caption_side_checked(v) {
+        s.caption_side = side;
+    }
 }
 fn apply_empty_cells(s: &mut ComputedStyle, v: &str) {
     s.empty_cells_hide = v == "hide";
@@ -4616,8 +5169,7 @@ fn copy_border_collapse(d: &mut ComputedStyle, s: &ComputedStyle) {
     d.border_collapse = s.border_collapse;
 }
 fn copy_border_spacing(d: &mut ComputedStyle, s: &ComputedStyle) {
-    d.border_spacing_h = s.border_spacing_h.clone();
-    d.border_spacing_v = s.border_spacing_v.clone();
+    super::table_spacing::copy(d, s);
 }
 fn copy_caption_side(d: &mut ComputedStyle, s: &ComputedStyle) {
     d.caption_side = s.caption_side;
@@ -4632,18 +5184,9 @@ fn copy_table_layout(d: &mut ComputedStyle, s: &ComputedStyle) {
 // ── Vertical align ──────────────────────────────────────────────────────────
 
 fn apply_vertical_align(s: &mut ComputedStyle, v: &str) {
-    s.vertical_align = match v {
-        "top" => VerticalAlign::Top,
-        "middle" => VerticalAlign::Middle,
-        "bottom" => VerticalAlign::Bottom,
-        "text-top" => VerticalAlign::TextTop,
-        "text-bottom" => VerticalAlign::TextBottom,
-        "sub" => VerticalAlign::Sub,
-        "super" => VerticalAlign::Super,
-        _ => parse_length_checked(v)
-            .map(VerticalAlign::Length)
-            .unwrap_or(VerticalAlign::Baseline),
-    };
+    if let Some(value) = super::value_parse::parse_vertical_align_checked(v) {
+        s.vertical_align = value;
+    }
 }
 fn copy_vertical_align(d: &mut ComputedStyle, s: &ComputedStyle) {
     d.vertical_align = s.vertical_align.clone();
@@ -4652,46 +5195,32 @@ fn copy_vertical_align(d: &mut ComputedStyle, s: &ComputedStyle) {
 // ── Text decoration ─────────────────────────────────────────────────────────
 
 fn apply_text_decoration(s: &mut ComputedStyle, v: &str) {
-    s.text_decoration.underline = v.contains("underline");
-    s.text_decoration.overline = v.contains("overline");
-    s.text_decoration.strikethrough = v.contains("line-through");
-    s.text_decoration_style = if v.contains("double") {
-        TextDecorationStyle::Double
-    } else if v.contains("dotted") {
-        TextDecorationStyle::Dotted
-    } else if v.contains("dashed") {
-        TextDecorationStyle::Dashed
-    } else if v.contains("wavy") {
-        TextDecorationStyle::Wavy
-    } else {
-        TextDecorationStyle::Solid
-    };
-    for token in v.split_whitespace() {
-        if let Some(c) = parse_color(token) {
-            s.text_decoration_color = Some(c);
-            break;
-        }
+    if let Some(parsed) = super::value_parse::parse_text_decoration(v) {
+        apply_prepared_text_decoration(s, &parsed);
     }
 }
+pub(crate) fn apply_prepared_text_decoration(s: &mut ComputedStyle, parsed: &super::value_parse::PreparedTextDecoration) {
+    s.text_decoration = parsed.line;
+    s.text_decoration_style = parsed.style;
+    s.text_decoration_color = parsed.color;
+    super::value_parse::set_decoration_thickness(s, parsed.thickness.clone(), parsed.from_font);
+    super::apply::note_current_color(s, PropertyId::TextDecorationColor,
+        if parsed.color.is_none() { "currentcolor" } else { "" });
+}
 fn apply_text_decoration_line(s: &mut ComputedStyle, v: &str) {
-    s.text_decoration.underline = v.contains("underline");
-    s.text_decoration.overline = v.contains("overline");
-    s.text_decoration.strikethrough = v.contains("line-through");
+    if let Some(line) = super::value_parse::parse_decoration_line(v) { s.text_decoration = line; }
 }
 fn apply_text_decoration_color(s: &mut ComputedStyle, v: &str) {
-    s.text_decoration_color = parse_color(v);
+    if super::syntax::keyword_eq(v, "currentcolor") { s.text_decoration_color = None; }
+    else if let Some(color) = parse_color(v) { s.text_decoration_color = Some(color); }
 }
 fn apply_text_decoration_style_fn(s: &mut ComputedStyle, v: &str) {
-    s.text_decoration_style = match v {
-        "double" => TextDecorationStyle::Double,
-        "dotted" => TextDecorationStyle::Dotted,
-        "dashed" => TextDecorationStyle::Dashed,
-        "wavy" => TextDecorationStyle::Wavy,
-        _ => TextDecorationStyle::Solid,
-    };
+    if let Some(style) = super::value_parse::parse_decoration_style(v) { s.text_decoration_style = style; }
 }
 fn apply_text_decoration_thickness(s: &mut ComputedStyle, v: &str) {
-    s.text_decoration_thickness = parse_length(v);
+    if let Some(thickness) = super::value_parse::parse_decoration_thickness(v) {
+        super::value_parse::set_decoration_thickness(s, thickness, super::syntax::keyword_eq(v, "from-font"));
+    }
 }
 fn apply_text_decoration_skip_ink(s: &mut ComputedStyle, v: &str) {
     apply_keyword_list(&mut s.text_decoration_skip_ink, v, &["auto", "none", "all"]);
@@ -4700,6 +5229,11 @@ fn copy_text_decoration(d: &mut ComputedStyle, s: &ComputedStyle) {
     d.text_decoration = s.text_decoration;
     d.text_decoration_color = s.text_decoration_color;
     d.text_decoration_style = s.text_decoration_style;
+    super::value_parse::set_decoration_thickness(d, s.text_decoration_thickness.clone(), s.rare().text_decoration_from_font);
+    super::apply::note_current_color(d, PropertyId::TextDecorationColor, "");
+    if d.rare().text_decoration_current_color != s.rare().text_decoration_current_color {
+        d.rare_mut().text_decoration_current_color = s.rare().text_decoration_current_color;
+    }
 }
 fn apply_text_emphasis(s: &mut ComputedStyle, v: &str) {
     s.text_emphasis_style = String::from("none");
@@ -4757,20 +5291,53 @@ fn apply_text_emphasis_position(s: &mut ComputedStyle, v: &str) {
     );
 }
 fn apply_text_underline_offset(s: &mut ComputedStyle, v: &str) {
-    s.text_underline_offset = parse_length(v);
+    if let Some(value) = super::value_parse::parse_box_length(
+        v, super::value_parse::BoxLengthGrammar::Offset,
+    ) {
+        s.text_underline_offset = value;
+    }
 }
 fn apply_text_underline_position(s: &mut ComputedStyle, v: &str) {
-    s.text_underline_position = if v.split_whitespace().any(|tok| tok == "under") {
-        TextUnderlinePosition::Under
-    } else if v.split_whitespace().any(|tok| tok == "left") {
-        TextUnderlinePosition::Left
-    } else if v.split_whitespace().any(|tok| tok == "right") {
-        TextUnderlinePosition::Right
-    } else if v.split_whitespace().any(|tok| tok == "from-font") {
-        TextUnderlinePosition::FromFont
-    } else {
-        TextUnderlinePosition::Auto
-    };
+    if let Some(position) = parse_text_underline_position(v) {
+        s.text_underline_position = position;
+    }
+}
+
+pub(super) fn parse_text_underline_position(value: &str) -> Option<TextUnderlinePosition> {
+    use TextUnderlinePosition::*;
+    let tokens = super::syntax::split_component_tokens(value);
+    if tokens.is_empty() || tokens.len() > 2 {
+        return None;
+    }
+    let mut baseline = None;
+    let mut side = None;
+    for token in &tokens {
+        let keyword = super::syntax::keyword_token(token)?;
+        if keyword.eq_ignore_ascii_case("auto") {
+            return (tokens.len() == 1).then_some(Auto);
+        }
+        if keyword.eq_ignore_ascii_case("under") || keyword.eq_ignore_ascii_case("from-font") {
+            let value = if keyword.eq_ignore_ascii_case("under") { Under } else { FromFont };
+            if baseline.replace(value).is_some() {
+                return None;
+            }
+        } else if keyword.eq_ignore_ascii_case("left") || keyword.eq_ignore_ascii_case("right") {
+            let value = if keyword.eq_ignore_ascii_case("left") { Left } else { Right };
+            if side.replace(value).is_some() {
+                return None;
+            }
+        } else {
+            return None;
+        }
+    }
+    match (baseline, side) {
+        (Some(Under), Some(Left)) => Some(UnderLeft),
+        (Some(Under), Some(Right)) => Some(UnderRight),
+        (Some(FromFont), Some(Left)) => Some(FromFontLeft),
+        (Some(FromFont), Some(Right)) => Some(FromFontRight),
+        (Some(value), None) | (None, Some(value)) => Some(value),
+        _ => None,
+    }
 }
 fn apply_text_overflow(s: &mut ComputedStyle, v: &str) {
     fn marker(source: &str) -> Option<(TextOverflow, &str)> {
@@ -4821,17 +5388,7 @@ fn apply_text_wrap(s: &mut ComputedStyle, v: &str) {
     }
 }
 fn apply_text_shadow(s: &mut ComputedStyle, v: &str) {
-    if v == "none" {
-        s.text_shadow = None;
-    } else {
-        let ts = super::parse_shadow_value(v);
-        s.text_shadow = Some(TextShadow {
-            offset_x: ts.0,
-            offset_y: ts.1,
-            blur: ts.2,
-            color: ts.3,
-        });
-    }
+    super::shadow::apply_text_shadows(s, v);
 }
 
 fn copy_text_decoration_line(d: &mut ComputedStyle, s: &ComputedStyle) {
@@ -4839,39 +5396,49 @@ fn copy_text_decoration_line(d: &mut ComputedStyle, s: &ComputedStyle) {
 }
 fn copy_text_decoration_color(d: &mut ComputedStyle, s: &ComputedStyle) {
     d.text_decoration_color = s.text_decoration_color;
+    super::apply::note_current_color(d, PropertyId::TextDecorationColor, "");
+    if d.rare().text_decoration_current_color != s.rare().text_decoration_current_color {
+        d.rare_mut().text_decoration_current_color = s.rare().text_decoration_current_color;
+    }
 }
 fn copy_text_decoration_style(d: &mut ComputedStyle, s: &ComputedStyle) {
     d.text_decoration_style = s.text_decoration_style;
 }
 fn copy_text_decoration_thickness(d: &mut ComputedStyle, s: &ComputedStyle) {
-    d.text_decoration_thickness = s.text_decoration_thickness.clone();
+    super::value_parse::set_decoration_thickness(d, s.text_decoration_thickness.clone(), s.rare().text_decoration_from_font);
 }
 fn copy_text_decoration_skip_ink(d: &mut ComputedStyle, s: &ComputedStyle) {
-    d.text_decoration_skip_ink = s.text_decoration_skip_ink.clone();
+    d.text_decoration_skip_ink.clone_from(&s.text_decoration_skip_ink);
 }
 fn copy_text_emphasis_style(d: &mut ComputedStyle, s: &ComputedStyle) {
-    d.text_emphasis_style = s.text_emphasis_style.clone();
+    d.text_emphasis_style.clone_from(&s.text_emphasis_style);
 }
 fn copy_text_emphasis_color(d: &mut ComputedStyle, s: &ComputedStyle) {
     d.text_emphasis_color = s.text_emphasis_color;
 }
 fn copy_text_emphasis_position(d: &mut ComputedStyle, s: &ComputedStyle) {
-    d.text_emphasis_position = s.text_emphasis_position.clone();
+    d.text_emphasis_position.clone_from(&s.text_emphasis_position);
 }
 fn copy_text_underline_offset(d: &mut ComputedStyle, s: &ComputedStyle) {
     d.text_underline_offset = s.text_underline_offset.clone();
+}
+pub(crate) fn finalize_underline_offset(s: &mut ComputedStyle, resolve: &impl Fn(&CssLength) -> f32) {
+    super::calc::compute_length_percentage_live_viewport(&mut s.text_underline_offset, resolve);
 }
 fn copy_text_underline_position(d: &mut ComputedStyle, s: &ComputedStyle) {
     d.text_underline_position = s.text_underline_position;
 }
 fn copy_text_wrap(d: &mut ComputedStyle, s: &ComputedStyle) {
-    d.text_wrap = s.text_wrap.clone();
+    d.text_wrap.clone_from(&s.text_wrap);
 }
 fn copy_text_overflow(d: &mut ComputedStyle, s: &ComputedStyle) {
     d.text_overflow = s.text_overflow.clone();
 }
 fn copy_text_shadow(d: &mut ComputedStyle, s: &ComputedStyle) {
     d.text_shadow = s.text_shadow.clone();
+    if d.rare.is_some() || s.rare().text_shadow_values.is_some() {
+        d.rare_mut().text_shadow_values = s.rare().text_shadow_values.clone();
+    }
 }
 
 // ── Word / overflow-wrap ────────────────────────────────────────────────────
@@ -4902,12 +5469,21 @@ fn copy_overflow_wrap(d: &mut ComputedStyle, s: &ComputedStyle) {
 // ── List style ──────────────────────────────────────────────────────────────
 
 fn apply_list_style_type(s: &mut ComputedStyle, v: &str) {
+    let Some(value) = super::value_parse::parse_list_style_type(v) else { return; };
+    let super::value_parse::ParsedListStyleType::Identifier(value) = value else {
+        if let super::value_parse::ParsedListStyleType::String(text) = value {
+            s.list_style_type = ListStyleType::String;
+            s.custom_list_style_type = text;
+        }
+        return;
+    };
+    let keyword = value.to_ascii_lowercase();
     s.custom_list_style_type.clear();
-    if let Some((name, _)) = crate::css::predefined_numeric_counter(v) {
+    if let Some((name, _)) = crate::css::predefined_numeric_counter(&keyword) {
         s.list_style_type = ListStyleType::Numeric(name);
         return;
     }
-    s.list_style_type = match v {
+    s.list_style_type = match keyword.as_str() {
         "none" => ListStyleType::None,
         "disc" => ListStyleType::Disc,
         "circle" => ListStyleType::Circle,
@@ -4934,68 +5510,26 @@ fn apply_list_style_type(s: &mut ComputedStyle, v: &str) {
         "disclosure-open" => ListStyleType::DisclosureOpen,
         "disclosure-closed" => ListStyleType::DisclosureClosed,
         _ => {
-            if is_custom_ident(v) {
-                s.custom_list_style_type = v.to_string();
-                ListStyleType::None
-            } else {
-                ListStyleType::None
-            }
+            s.custom_list_style_type = value.into_owned();
+            ListStyleType::None
         }
     };
 }
 fn apply_list_style_position(s: &mut ComputedStyle, v: &str) {
-    s.list_style_position = if v == "inside" {
-        ListStylePosition::Inside
-    } else {
-        ListStylePosition::Outside
-    };
+    if let Some(value) = super::value_parse::parse_list_style_position(v) {
+        s.list_style_position = value;
+    }
 }
 fn apply_list_style_image(s: &mut ComputedStyle, v: &str) {
-    if v == "none" {
-        s.list_style_image = String::new();
-    } else if let Some(url) = super::extract_url(v) {
-        s.list_style_image = url;
+    if let Some(value) = super::value_parse::parse_list_style_image(v) {
+        s.list_style_image = value;
     }
 }
 fn apply_list_style(s: &mut ComputedStyle, v: &str) {
-    s.custom_list_style_type.clear();
-    s.list_style_type = ListStyleType::Disc;
-    s.list_style_position = ListStylePosition::Outside;
-    s.list_style_image.clear();
-    if let Some(url) = super::extract_url(v) {
-        s.list_style_image = url;
-    }
-    let v_no_url = if let Some(start) = v.find("url(") {
-        let mut depth = 0;
-        let mut end = v.len();
-        for (i, ch) in v[start..].char_indices() {
-            match ch {
-                '(' => depth += 1,
-                ')' => {
-                    depth -= 1;
-                    if depth == 0 {
-                        end = start + i + 1;
-                        break;
-                    }
-                }
-                _ => {}
-            }
-        }
-        format!("{} {}", &v[..start], &v[end..])
-    } else {
-        v.to_string()
-    };
-    for token in v_no_url.split_whitespace() {
-        match token {
-            "inside" | "outside" => apply_list_style_position(s, token),
-            "none" => {
-                s.list_style_type = ListStyleType::None;
-                s.custom_list_style_type.clear();
-                s.list_style_image.clear();
-            }
-            other => apply_list_style_type(s, other),
-        }
-    }
+    let Some((marker, position, image)) = super::value_parse::parse_list_style(v) else { return; };
+    apply_list_style_type(s, &marker);
+    s.list_style_position = position;
+    s.list_style_image = image;
 }
 
 fn copy_list_style_type(d: &mut ComputedStyle, s: &ComputedStyle) {
@@ -5037,133 +5571,30 @@ fn apply_flex_shrink(s: &mut ComputedStyle, v: &str) {
     }
 }
 fn apply_flex_basis(s: &mut ComputedStyle, v: &str) {
-    // `content` is legal on `flex-basis` alone (Flexbox §7.2.3), so it is read
-    // here rather than in the shared length parser.
-    s.flex_basis = if v.trim().eq_ignore_ascii_case("content") {
-        CssLength::Content
-    } else {
-        parse_length(v)
-    };
+    if let Some(basis) = super::value_parse::parse_flex_basis(v) {
+        s.flex_basis = basis;
+    }
 }
 fn apply_order(s: &mut ComputedStyle, v: &str) {
-    if let Some(value) = super::calc::parse_css_integer(v) {
-        s.order = value;
+    if let Some(value) = super::calc::parse_integer_value(v) {
+        super::apply::apply_css_value(s, PropertyId::Order, &value);
     }
 }
 
 fn apply_flex(s: &mut ComputedStyle, v: &str) {
-    // Flexbox §7: the components may appear in any order — two numbers give
-    // grow then shrink, and anything else is the basis. Reading the basis only
-    // out of the THIRD slot dropped it from every two-value form, so
-    // `flex: 1 30%` silently kept whatever basis the element already had.
-    if v.trim().eq_ignore_ascii_case("none") {
-        s.flex_grow = 0.0;
-        s.flex_shrink = 0.0;
-        s.flex_basis = CssLength::Auto;
-        return;
-    }
-    let mut grow: Option<f32> = None;
-    let mut shrink: Option<f32> = None;
-    let mut basis: Option<CssLength> = None;
-    for tok in super::split_css_shorthand_values(v) {
-        let t = tok.as_str();
-        if let Some(n) = super::calc::parse_nonnegative_number(t) {
-            // A bare number is a flex factor — unless both are already taken,
-            // in which case it is the basis (`flex: 1 1 0`).
-            if grow.is_none() {
-                grow = Some(n);
-            } else if shrink.is_none() {
-                shrink = Some(n);
-            } else if basis.is_none() && n == 0.0 {
-                basis = Some(CssLength::Zero);
-            } else {
-                return;
-            }
-            continue;
-        }
-        if super::calc::parse_css_number(t).is_some() {
-            return;
-        }
-        if basis.is_none() {
-            basis = Some(if t.eq_ignore_ascii_case("content") {
-                CssLength::Content
-            } else {
-                let Some(length) = super::parse_length_checked(t) else {
-                    return;
-                };
-                length
-            });
-        } else {
-            return;
-        }
-    }
-    // Omitted components take the shorthand's own defaults, which are not the
-    // properties' initial values: an absent basis is 0, not `auto`.
-    s.flex_grow = grow.unwrap_or(1.0);
-    s.flex_shrink = shrink.unwrap_or(1.0);
-    s.flex_basis = basis.unwrap_or(CssLength::Zero);
+    let Some((grow, shrink, basis)) = super::value_parse::parse_flex(v) else { return; };
+    s.flex_grow = grow;
+    s.flex_shrink = shrink;
+    s.flex_basis = basis;
 }
 fn apply_flex_flow(s: &mut ComputedStyle, v: &str) {
-    for tok in v.split_whitespace() {
-        match tok {
-            "row" => {
-                s.flex_direction = FlexDirection::Row;
-            }
-            "row-reverse" => {
-                s.flex_direction = FlexDirection::RowReverse;
-            }
-            "column" => {
-                s.flex_direction = FlexDirection::Column;
-            }
-            "column-reverse" => {
-                s.flex_direction = FlexDirection::ColumnReverse;
-            }
-            "nowrap" => {
-                s.flex_wrap = FlexWrap::Nowrap;
-            }
-            "wrap" => {
-                s.flex_wrap = FlexWrap::Wrap;
-            }
-            "wrap-reverse" => {
-                s.flex_wrap = FlexWrap::WrapReverse;
-            }
-            _ => {}
-        }
-    }
+    let Some((direction, wrap)) = super::value_parse::parse_flex_flow(v) else { return; };
+    s.flex_direction = direction;
+    s.flex_wrap = wrap;
 }
-/// Split an alignment value into its `<overflow-position>` and the position
-/// keyword, per the Box Alignment grammar. `first baseline` and `last baseline`
-/// collapse to the baseline keywords the callers below understand.
-///
-/// The parsers used to match the whole declaration as one string, so every
-/// two-word form in the grammar — `safe center`, `unsafe flex-end`,
-/// `first baseline`, `last baseline` — missed and silently took the property's
-/// initial value instead.
-fn split_alignment(v: &str) -> (&str, bool) {
-    let v = v.trim();
-    let mut safe = false;
-    let mut rest = v;
-    if let Some(r) = v.strip_prefix("safe ") {
-        safe = true;
-        rest = r.trim();
-    } else if let Some(r) = v.strip_prefix("unsafe ") {
-        safe = false;
-        rest = r.trim();
-    }
-    let rest = match rest {
-        "first baseline" => "baseline",
-        "last baseline" => "last-baseline",
-        other => other,
-    };
-    (rest, safe)
-}
-
-/// Set or clear one of the `align_safety` bits.
-fn set_safety(s: &mut ComputedStyle, bit: u8, safe: bool) {
-    if safe {
-        s.align_safety |= bit;
-    } else {
-        s.align_safety &= !bit;
+fn apply_box_alignment(s: &mut ComputedStyle, id: PropertyId, v: &str) {
+    if let Some(parsed) = super::box_alignment::parse(id, v) {
+        super::box_alignment::apply(s, parsed);
     }
 }
 
@@ -5171,84 +5602,26 @@ pub const SAFETY_JUSTIFY_CONTENT: u8 = 1;
 pub const SAFETY_ALIGN_CONTENT: u8 = 2;
 pub const SAFETY_ALIGN_ITEMS: u8 = 4;
 pub const SAFETY_ALIGN_SELF: u8 = 8;
+pub const SAFETY_JUSTIFY_ITEMS: u8 = 16;
+pub const SAFETY_JUSTIFY_SELF: u8 = 32;
 
 fn apply_justify_content(s: &mut ComputedStyle, v: &str) {
-    let (v, safe) = split_alignment(v);
-    set_safety(s, SAFETY_JUSTIFY_CONTENT, safe);
-    s.justify_content = match v {
-        "normal" => JustifyContent::Normal,
-        "flex-start" | "start" | "self-start" => JustifyContent::FlexStart,
-        "flex-end" | "end" | "self-end" => JustifyContent::FlexEnd,
-        "center" => JustifyContent::Center,
-        "space-between" => JustifyContent::SpaceBetween,
-        "space-around" => JustifyContent::SpaceAround,
-        "space-evenly" => JustifyContent::SpaceEvenly,
-        // Physical, and so immune to `row-reverse`.
-        "left" => JustifyContent::Left,
-        "right" => JustifyContent::Right,
-        _ => JustifyContent::Normal,
-    };
+    apply_box_alignment(s, PropertyId::JustifyContent, v);
 }
 fn apply_align_items(s: &mut ComputedStyle, v: &str) {
-    let (v, safe) = split_alignment(v);
-    set_safety(s, SAFETY_ALIGN_ITEMS, safe);
-    s.align_items = match v {
-        "flex-start" | "start" | "self-start" => AlignItems::FlexStart,
-        "flex-end" | "end" | "self-end" => AlignItems::FlexEnd,
-        "center" => AlignItems::Center,
-        "baseline" => AlignItems::Baseline,
-        "last-baseline" => AlignItems::LastBaseline,
-        _ => AlignItems::Stretch,
-    };
+    apply_box_alignment(s, PropertyId::AlignItems, v);
 }
 fn apply_align_self(s: &mut ComputedStyle, v: &str) {
-    let (v, safe) = split_alignment(v);
-    set_safety(s, SAFETY_ALIGN_SELF, safe);
-    s.align_self = match v {
-        "flex-start" | "start" | "self-start" => AlignSelf::FlexStart,
-        "flex-end" | "end" | "self-end" => AlignSelf::FlexEnd,
-        "center" => AlignSelf::Center,
-        "baseline" => AlignSelf::Baseline,
-        "last-baseline" => AlignSelf::LastBaseline,
-        "stretch" => AlignSelf::Stretch,
-        _ => AlignSelf::Auto,
-    };
+    apply_box_alignment(s, PropertyId::AlignSelf, v);
 }
 fn apply_align_content(s: &mut ComputedStyle, v: &str) {
-    let (v, safe) = split_alignment(v);
-    set_safety(s, SAFETY_ALIGN_CONTENT, safe);
-    s.align_content = match v {
-        "flex-start" | "start" | "baseline" | "last-baseline" => AlignContent::FlexStart,
-        "flex-end" | "end" => AlignContent::FlexEnd,
-        "center" => AlignContent::Center,
-        "space-between" => AlignContent::SpaceBetween,
-        "space-around" => AlignContent::SpaceAround,
-        "space-evenly" => AlignContent::SpaceEvenly,
-        _ => AlignContent::Stretch,
-    };
+    apply_box_alignment(s, PropertyId::AlignContent, v);
 }
 fn apply_justify_items(s: &mut ComputedStyle, v: &str) {
-    let (v, _) = split_alignment(v);
-    s.justify_items = match v {
-        "flex-start" | "start" | "self-start" | "left" => AlignItems::FlexStart,
-        "flex-end" | "end" | "self-end" | "right" => AlignItems::FlexEnd,
-        "center" => AlignItems::Center,
-        "baseline" => AlignItems::Baseline,
-        "last-baseline" => AlignItems::LastBaseline,
-        _ => AlignItems::Stretch,
-    };
+    apply_box_alignment(s, PropertyId::JustifyItems, v);
 }
 fn apply_justify_self(s: &mut ComputedStyle, v: &str) {
-    let (v, _) = split_alignment(v);
-    s.justify_self = match v {
-        "flex-start" | "start" | "self-start" | "left" => AlignSelf::FlexStart,
-        "flex-end" | "end" | "self-end" | "right" => AlignSelf::FlexEnd,
-        "center" => AlignSelf::Center,
-        "baseline" => AlignSelf::Baseline,
-        "last-baseline" => AlignSelf::LastBaseline,
-        "stretch" => AlignSelf::Stretch,
-        _ => AlignSelf::Auto,
-    };
+    apply_box_alignment(s, PropertyId::JustifySelf, v);
 }
 fn apply_gap(s: &mut ComputedStyle, v: &str) {
     // `gap: <row> <column>` — the one-value form applies to both. Parsing the
@@ -5288,24 +5661,33 @@ fn copy_flex_basis(d: &mut ComputedStyle, s: &ComputedStyle) {
 }
 fn copy_order(d: &mut ComputedStyle, s: &ComputedStyle) {
     d.order = s.order;
+    if d.rare().calculated_order.is_some() || s.rare().calculated_order.is_some() {
+        d.rare_mut().calculated_order = s.rare().calculated_order.clone();
+    }
 }
 fn copy_justify_content(d: &mut ComputedStyle, s: &ComputedStyle) {
     d.justify_content = s.justify_content;
+    super::box_alignment::copy_metadata(d, s, super::box_alignment::AlignmentProperty::JustifyContent);
 }
 fn copy_align_items(d: &mut ComputedStyle, s: &ComputedStyle) {
     d.align_items = s.align_items;
+    super::box_alignment::copy_metadata(d, s, super::box_alignment::AlignmentProperty::AlignItems);
 }
 fn copy_align_self(d: &mut ComputedStyle, s: &ComputedStyle) {
     d.align_self = s.align_self;
+    super::box_alignment::copy_metadata(d, s, super::box_alignment::AlignmentProperty::AlignSelf);
 }
 fn copy_align_content(d: &mut ComputedStyle, s: &ComputedStyle) {
     d.align_content = s.align_content;
+    super::box_alignment::copy_metadata(d, s, super::box_alignment::AlignmentProperty::AlignContent);
 }
 fn copy_justify_items(d: &mut ComputedStyle, s: &ComputedStyle) {
     d.justify_items = s.justify_items;
+    super::box_alignment::copy_metadata(d, s, super::box_alignment::AlignmentProperty::JustifyItems);
 }
 fn copy_justify_self(d: &mut ComputedStyle, s: &ComputedStyle) {
     d.justify_self = s.justify_self;
+    super::box_alignment::copy_metadata(d, s, super::box_alignment::AlignmentProperty::JustifySelf);
 }
 fn copy_row_gap(d: &mut ComputedStyle, s: &ComputedStyle) {
     d.row_gap = s.row_gap.clone();
@@ -5318,12 +5700,13 @@ fn copy_column_gap(d: &mut ComputedStyle, s: &ComputedStyle) {
 // ── Grid ────────────────────────────────────────────────────────────────────
 
 fn apply_grid_template_columns(s: &mut ComputedStyle, v: &str) {
-    let mut names = std::collections::HashMap::new();
-    let mut auto_repeat = Vec::new();
-    let mut auto_fit = false;
-    let tracks = super::parse_track_list_with_names(v, &mut auto_repeat, &mut names, &mut auto_fit);
-    s.rare_mut().auto_repeat_columns = auto_repeat;
-    s.rare_mut().auto_fit_columns = auto_fit;
+    let Some(parsed) = super::grid_parse::parse_track_list_checked(v) else { return; };
+    apply_grid_template_columns_parsed(s, parsed);
+}
+fn apply_grid_template_columns_parsed(s: &mut ComputedStyle, parsed: super::grid_parse::ParsedTrackList) {
+    let tracks = parsed.tracks;
+    s.rare_mut().auto_repeat_columns = parsed.auto_repeat;
+    s.rare_mut().auto_fit_columns = parsed.auto_fit;
     if tracks.first().map(|t| t.is_subgrid()).unwrap_or(false) {
         s.subgrid_columns = true;
         s.rare_mut().grid_template_columns = Vec::new();
@@ -5331,13 +5714,14 @@ fn apply_grid_template_columns(s: &mut ComputedStyle, v: &str) {
         s.subgrid_columns = false;
         s.rare_mut().grid_template_columns = tracks;
     }
-    s.grid_col_line_names = names;
+    s.grid_col_line_names = parsed.line_names;
 }
 fn apply_grid_template_rows(s: &mut ComputedStyle, v: &str) {
-    let mut dummy = Vec::new();
-    let mut names = std::collections::HashMap::new();
-    let mut auto_fit = false;
-    let tracks = super::parse_track_list_with_names(v, &mut dummy, &mut names, &mut auto_fit);
+    let Some(parsed) = super::grid_parse::parse_track_list_checked(v) else { return; };
+    apply_grid_template_rows_parsed(s, parsed);
+}
+fn apply_grid_template_rows_parsed(s: &mut ComputedStyle, parsed: super::grid_parse::ParsedTrackList) {
+    let tracks = parsed.tracks;
     if tracks.first().map(|t| t.is_subgrid()).unwrap_or(false) {
         s.subgrid_rows = true;
         s.rare_mut().grid_template_rows = Vec::new();
@@ -5345,24 +5729,57 @@ fn apply_grid_template_rows(s: &mut ComputedStyle, v: &str) {
         s.subgrid_rows = false;
         s.rare_mut().grid_template_rows = tracks;
     }
-    s.grid_row_line_names = names;
+    s.grid_row_line_names = parsed.line_names;
 }
 fn apply_grid_template_areas(s: &mut ComputedStyle, v: &str) {
-    s.rare_mut().grid_template_areas = super::parse_grid_template_areas(v);
+    let Some(areas) = super::grid_parse::parse_grid_template_areas_checked(v) else { return; };
+    s.rare_mut().grid_template_areas = areas;
 }
 fn apply_grid_auto_columns(s: &mut ComputedStyle, v: &str) {
-    s.grid_auto_columns = super::parse_single_track(v);
+    let Some(tracks) = super::syntax::split_component_tokens(v).into_iter()
+        .map(super::grid_parse::parse_single_track_checked).collect::<Option<Vec<_>>>()
+        else { return; };
+    let mut tracks = tracks.into_iter();
+    let Some(first) = tracks.next() else { return; };
+    s.grid_auto_columns = first;
+    if tracks.len() > 0 || !s.rare().grid_auto_columns_tail.is_empty() {
+        s.rare_mut().grid_auto_columns_tail = tracks.collect();
+    }
 }
 fn apply_grid_auto_rows(s: &mut ComputedStyle, v: &str) {
-    s.grid_auto_rows = super::parse_single_track(v);
+    let Some(tracks) = super::syntax::split_component_tokens(v).into_iter()
+        .map(super::grid_parse::parse_single_track_checked).collect::<Option<Vec<_>>>()
+        else { return; };
+    let mut tracks = tracks.into_iter();
+    let Some(first) = tracks.next() else { return; };
+    s.grid_auto_rows = first;
+    if tracks.len() > 0 || !s.rare().grid_auto_rows_tail.is_empty() {
+        s.rare_mut().grid_auto_rows_tail = tracks.collect();
+    }
 }
 fn apply_grid_auto_flow(s: &mut ComputedStyle, v: &str) {
-    s.grid_auto_flow = match v {
-        "column" => GridAutoFlow::Column,
-        "row dense" => GridAutoFlow::RowDense,
-        "column dense" => GridAutoFlow::ColumnDense,
-        _ => GridAutoFlow::Row,
-    };
+    if let Some(flow) = parse_grid_auto_flow(v) {
+        s.grid_auto_flow = flow;
+    }
+}
+pub(super) fn parse_grid_auto_flow(v: &str) -> Option<GridAutoFlow> {
+    let mut axis = None;
+    let mut dense = false;
+    for token in split_top_level_whitespace(v) {
+        match token.to_ascii_lowercase().as_str() {
+            "row" if axis.is_none() => axis = Some(false),
+            "column" if axis.is_none() => axis = Some(true),
+            "dense" if !dense => dense = true,
+            _ => return None,
+        }
+    }
+    if axis.is_none() && !dense { return None; }
+    Some(match (axis.unwrap_or(false), dense) {
+        (false, false) => GridAutoFlow::Row,
+        (true, false) => GridAutoFlow::Column,
+        (false, true) => GridAutoFlow::RowDense,
+        (true, true) => GridAutoFlow::ColumnDense,
+    })
 }
 fn apply_grid_column(s: &mut ComputedStyle, v: &str) {
     if let Some(slash) = v.find('/') {
@@ -5457,16 +5874,41 @@ fn apply_grid_area(s: &mut ComputedStyle, v: &str) {
     s.grid_column_end_name = ce_name;
 }
 fn apply_grid_template(s: &mut ComputedStyle, v: &str) {
-    if v == "none" {
-        s.rare_mut().grid_template_rows.clear();
-        s.rare_mut().grid_template_columns.clear();
-        s.subgrid_columns = false;
-        s.subgrid_rows = false;
-    } else if let Some(slash) = v.find('/') {
-        let rows_part = v[..slash].trim();
-        let cols_part = v[slash + 1..].trim();
-        apply_grid_template_rows(s, rows_part);
-        apply_grid_template_columns(s, cols_part);
+    let Some(parsed) = super::grid_parse::parse_grid_template_checked(v) else { return; };
+    apply_grid_template_parsed(s, parsed);
+}
+
+fn apply_grid_template_parsed(s: &mut ComputedStyle, parsed: super::grid_parse::ParsedGridTemplate) {
+    apply_grid_template_rows_parsed(s, parsed.rows);
+    apply_grid_template_columns_parsed(s, parsed.columns);
+    s.rare_mut().grid_template_areas = parsed.areas;
+}
+
+fn apply_grid(s: &mut ComputedStyle, value: &str) {
+    let Some(parsed) = super::grid_parse::parse_grid_checked(value) else { return; };
+    apply_grid_parsed(s, parsed);
+}
+
+fn apply_grid_parsed(s: &mut ComputedStyle, parsed: super::grid_parse::ParsedGrid) {
+    apply_grid_template_parsed(s, parsed.template);
+    let mut rows = parsed.auto_rows.into_iter();
+    s.grid_auto_rows = rows.next().unwrap_or_else(GridTrackSize::auto);
+    let mut columns = parsed.auto_columns.into_iter();
+    s.grid_auto_columns = columns.next().unwrap_or_else(GridTrackSize::auto);
+    s.grid_auto_flow = parsed.flow;
+    let rare = s.rare_mut();
+    rare.grid_auto_rows_tail = rows.collect();
+    rare.grid_auto_columns_tail = columns.collect();
+}
+
+pub(crate) fn apply_prepared_grid_template(s: &mut ComputedStyle,
+    prepared: &super::grid_parse::PreparedGridTemplate) {
+    use super::grid_parse::PreparedGridTemplateValue;
+    match &prepared.value {
+        PreparedGridTemplateValue::Invalid => {}
+        PreparedGridTemplateValue::Areas(areas) => s.rare_mut().grid_template_areas = areas.clone(),
+        PreparedGridTemplateValue::Template(template) => apply_grid_template_parsed(s, template.clone()),
+        PreparedGridTemplateValue::Grid(grid) => apply_grid_parsed(s, grid.clone()),
     }
 }
 
@@ -5487,9 +5929,15 @@ fn copy_grid_template_areas(d: &mut ComputedStyle, s: &ComputedStyle) {
 }
 fn copy_grid_auto_columns(d: &mut ComputedStyle, s: &ComputedStyle) {
     d.grid_auto_columns = s.grid_auto_columns.clone();
+    if !s.rare().grid_auto_columns_tail.is_empty() || !d.rare().grid_auto_columns_tail.is_empty() {
+        d.rare_mut().grid_auto_columns_tail = s.rare().grid_auto_columns_tail.clone();
+    }
 }
 fn copy_grid_auto_rows(d: &mut ComputedStyle, s: &ComputedStyle) {
     d.grid_auto_rows = s.grid_auto_rows.clone();
+    if !s.rare().grid_auto_rows_tail.is_empty() || !d.rare().grid_auto_rows_tail.is_empty() {
+        d.rare_mut().grid_auto_rows_tail = s.rare().grid_auto_rows_tail.clone();
+    }
 }
 fn copy_grid_auto_flow(d: &mut ComputedStyle, s: &ComputedStyle) {
     d.grid_auto_flow = s.grid_auto_flow;
@@ -5523,19 +5971,10 @@ const BG_ATTACHMENT: usize = 6;
 const BG_BLEND: usize = 7;
 
 fn apply_background(s: &mut ComputedStyle, v: &str) {
+    #[cfg(test)]
+    super::value_parse::solid_background_probe::record_raw_background();
     let layers = crate::css::value_parse::split_top_level_commas(v);
-    if layers
-        .iter()
-        .enumerate()
-        .any(|(index, layer)| !valid_background_layer(layer, index + 1 == layers.len()))
-    {
-        return;
-    }
-    if layers
-        .iter()
-        .filter_map(|layer| remove_top_level_function(layer, "image-set("))
-        .any(|(image_set, _)| extract_image_set_url(&image_set).is_none())
-    {
+    if !valid_background_layers(&layers) {
         return;
     }
     if layers.len() > 1 {
@@ -5562,12 +6001,32 @@ fn apply_background(s: &mut ComputedStyle, v: &str) {
             }
             s.rare_mut().background_list_lengths[..BG_BLEND]
                 .fill(all_image_layers.len().min(u16::MAX as usize) as u16);
+            s.rare_mut().background_image_count = all_image_layers.len();
         }
         s.background_color = final_color;
         return;
     }
 
     apply_background_single_layer(s, v);
+}
+
+pub(crate) fn valid_background_declaration(value: &str) -> bool {
+    let layers = crate::css::value_parse::split_top_level_commas(value);
+    valid_background_layers(&layers) && layers.iter().all(|layer|
+        super::syntax::split_component_tokens(layer).into_iter().all(|token| {
+            let image = super::syntax::url_body(token).is_some()
+                || super::syntax::name_token(token).is_some_and(|(name, _, function)|
+                    function && (super::apply::gradient_function_name(&name)
+                        || image_set_function_name(&name)));
+            !image || background_image_is_valid(token)
+        }))
+}
+
+fn valid_background_layers(layers: &[&str]) -> bool {
+    layers.iter().enumerate().all(|(index, layer)|
+        valid_background_layer(layer, index + 1 == layers.len()))
+        && layers.iter().filter_map(|layer| remove_top_level_function(layer, "image-set("))
+            .all(|(image_set, _)| extract_image_set_url(&image_set).is_some())
 }
 
 fn valid_background_layer(layer: &str, final_layer: bool) -> bool {
@@ -5600,11 +6059,11 @@ fn valid_background_layer(layer: &str, final_layer: bool) -> bool {
     }
 
     for (after_slash, tokens) in [
-        (false, split_top_level_whitespace(before_size)),
+        (false, super::syntax::split_component_tokens(before_size)),
         (
             true,
             after_size
-                .map(split_top_level_whitespace)
+                .map(super::syntax::split_component_tokens)
                 .unwrap_or_default()
                 .into_iter()
                 .skip(size_token_count)
@@ -5612,7 +6071,8 @@ fn valid_background_layer(layer: &str, final_layer: bool) -> bool {
         ),
     ] {
         for token in tokens {
-            let lower = token.to_ascii_lowercase();
+            let keyword = super::syntax::keyword_token(token);
+            let lower = keyword.as_deref().unwrap_or(token).to_ascii_lowercase();
             if lower == "none"
                 || super::syntax::url_body(token).is_some()
                 || super::syntax::name_token(token).is_some_and(|(name, _, function)| {
@@ -5661,6 +6121,11 @@ fn valid_background_layer(layer: &str, final_layer: bool) -> bool {
         && (slash.is_none() || !position.is_empty())
 }
 
+pub(super) fn apply_solid_background_color(s: &mut ComputedStyle, color: Color) {
+    reset_background_fields(s);
+    s.background_color = color;
+}
+
 fn reset_background_fields(s: &mut ComputedStyle) {
     s.background_color = Color::TRANSPARENT;
     reset_background_image_fields(s);
@@ -5678,6 +6143,7 @@ fn reset_background_fields(s: &mut ComputedStyle) {
 }
 
 fn reset_background_image_fields(s: &mut ComputedStyle) {
+    s.rare_mut().background_image_count = 1;
     s.background_image_url.clear();
     s.rare_mut().background_image_set_source = None;
     s.gradient_type = GradientType::None;
@@ -5690,6 +6156,7 @@ fn reset_background_image_fields(s: &mut ComputedStyle) {
     s.gradient_radial_position_x = CssLength::Percent(50.0);
     s.gradient_radial_position_y = CssLength::Percent(50.0);
     s.rare_mut().gradient_stops.clear();
+    s.rare_mut().gradient_interpolation = None;
     for layer in &mut s.rare_mut().additional_background_layers {
         reset_background_layer_image(layer);
     }
@@ -5708,9 +6175,10 @@ fn reset_background_layer_image(layer: &mut BackgroundLayer) {
     layer.gradient_radial_position_x = CssLength::Percent(50.0);
     layer.gradient_radial_position_y = CssLength::Percent(50.0);
     layer.gradient_stops.clear();
+    layer.gradient_interpolation = None;
 }
 
-fn background_layer_from_style(style: &ComputedStyle) -> BackgroundLayer {
+pub(crate) fn background_layer_from_style(style: &ComputedStyle) -> BackgroundLayer {
     BackgroundLayer {
         image_url: style.background_image_url.clone(),
         image_set_source: style.rare().background_image_set_source.clone(),
@@ -5724,6 +6192,7 @@ fn background_layer_from_style(style: &ComputedStyle) -> BackgroundLayer {
         gradient_radial_position_x: style.gradient_radial_position_x.clone(),
         gradient_radial_position_y: style.gradient_radial_position_y.clone(),
         gradient_stops: style.rare().gradient_stops.clone(),
+        gradient_interpolation: style.rare().gradient_interpolation,
         position_x: style.background_position_x.clone(),
         position_y: style.background_position_y.clone(),
         size: style.background_size,
@@ -5792,6 +6261,7 @@ fn copy_background_image_to_layer(dst: &mut BackgroundLayer, src: &ComputedStyle
     dst.gradient_radial_position_x = src.gradient_radial_position_x.clone();
     dst.gradient_radial_position_y = src.gradient_radial_position_y.clone();
     dst.gradient_stops = src.rare().gradient_stops.clone();
+    dst.gradient_interpolation = src.rare().gradient_interpolation;
 }
 
 fn copy_background_layer_image(dst: &mut BackgroundLayer, src: &BackgroundLayer) {
@@ -5807,6 +6277,7 @@ fn copy_background_layer_image(dst: &mut BackgroundLayer, src: &BackgroundLayer)
     dst.gradient_radial_position_x = src.gradient_radial_position_x.clone();
     dst.gradient_radial_position_y = src.gradient_radial_position_y.clone();
     dst.gradient_stops = src.gradient_stops.clone();
+    dst.gradient_interpolation = src.gradient_interpolation;
 }
 
 fn copy_background_layer_fields(dst: &mut ComputedStyle, src: &ComputedStyle) {
@@ -5823,6 +6294,7 @@ fn copy_background_layer_fields(dst: &mut ComputedStyle, src: &ComputedStyle) {
 }
 
 fn copy_background_image_fields(dst: &mut ComputedStyle, src: &ComputedStyle) {
+    dst.rare_mut().background_image_count = src.rare().background_image_count;
     dst.background_image_url = src.background_image_url.clone();
     dst.rare_mut().background_image_set_source = src.rare().background_image_set_source.clone();
     dst.gradient_type = src.gradient_type;
@@ -5835,30 +6307,11 @@ fn copy_background_image_fields(dst: &mut ComputedStyle, src: &ComputedStyle) {
     dst.gradient_radial_position_x = src.gradient_radial_position_x.clone();
     dst.gradient_radial_position_y = src.gradient_radial_position_y.clone();
     dst.rare_mut().gradient_stops = src.rare().gradient_stops.clone();
+    dst.rare_mut().gradient_interpolation = src.rare().gradient_interpolation;
 }
 
 fn background_layer_color(layer: &str) -> Option<Color> {
-    let without_url = if let Some(start) = layer.find("url(") {
-        let mut depth = 0;
-        let mut end = layer.len();
-        for (i, ch) in layer[start..].char_indices() {
-            if ch == '(' {
-                depth += 1;
-            }
-            if ch == ')' {
-                depth -= 1;
-                if depth == 0 {
-                    end = start + i + 1;
-                    break;
-                }
-            }
-        }
-        format!("{} {}", &layer[..start], &layer[end..])
-    } else {
-        layer.to_string()
-    };
-
-    split_top_level_whitespace(&without_url)
+    super::syntax::split_component_tokens(layer)
         .into_iter()
         .filter_map(parse_color)
         .next()
@@ -5932,7 +6385,8 @@ fn apply_background_single_layer(s: &mut ComputedStyle, v: &str) {
     let mut repeat_tokens: Vec<&str> = Vec::new();
     let mut misc_tokens: Vec<&str> = Vec::new();
     for token in split_top_level_whitespace(pos_part) {
-        let token_lower = token.to_ascii_lowercase();
+        let keyword = super::syntax::keyword_token(token);
+        let token_lower = keyword.as_deref().unwrap_or(token).to_ascii_lowercase();
         match token_lower.as_str() {
             "none" => {
                 s.background_image_url.clear();
@@ -6004,7 +6458,8 @@ fn background_size_tokens(value: &str) -> Vec<&str> {
 fn apply_background_misc_tokens(s: &mut ComputedStyle, tokens: &[&str]) {
     let mut boxes = Vec::new();
     for token in tokens {
-        match token.to_ascii_lowercase().as_str() {
+        let Some(keyword) = super::syntax::keyword_token(token) else { continue; };
+        match keyword.to_ascii_lowercase().as_str() {
             "scroll" | "fixed" | "local" => apply_background_attachment(s, token),
             "border-box" | "padding-box" | "content-box" | "text" => boxes.push(*token),
             _ => {}
@@ -6030,6 +6485,7 @@ fn apply_background_image(s: &mut ComputedStyle, v: &str) {
     };
     reset_background_image_fields(s);
     first.apply_to_style(s);
+    s.rare_mut().background_image_count = parsed.len();
     if parsed.len() > 1 {
         ensure_background_layer_count(s, parsed.len());
         for (dst, src) in s
@@ -6078,7 +6534,7 @@ impl ParsedBackgroundImage {
 }
 
 fn parse_background_image_layer(v: &str) -> Option<ParsedBackgroundImage> {
-    if v.trim().eq_ignore_ascii_case("none") {
+    if super::syntax::keyword_token(v).is_some_and(|name| name.eq_ignore_ascii_case("none")) {
         return Some(ParsedBackgroundImage::None);
     }
     if is_image_set_function(v) {
@@ -6119,9 +6575,17 @@ pub(super) fn background_image_is_valid(value: &str) -> bool {
 }
 
 #[derive(Clone)]
-struct ImageSetCandidate {
-    url: String,
-    resolution: f32,
+pub(crate) struct ImageSetCandidate {
+    pub(crate) url: String,
+    pub(crate) resolution: f32,
+    pub(crate) mime_type: Option<String>,
+    supported_type: bool,
+}
+
+impl ImageSetCandidate {
+    fn is_usable(&self) -> bool {
+        self.supported_type && self.resolution > 0.0
+    }
 }
 
 fn extract_image_set_url(v: &str) -> Option<String> {
@@ -6142,17 +6606,19 @@ pub(crate) fn extract_image_set_url_for_device_pixel_ratio(
     device_pixel_ratio: f32,
 ) -> Option<String> {
     let candidates = parse_image_set_candidates(v)?;
-    if candidates.is_empty() {
+    if !candidates.iter().any(ImageSetCandidate::is_usable) {
         return Some(String::new());
     }
     let device_pixel_ratio = device_pixel_ratio.max(0.01);
     candidates
         .iter()
+        .filter(|candidate| candidate.is_usable())
         .filter(|candidate| candidate.resolution >= device_pixel_ratio)
         .min_by(|a, b| a.resolution.total_cmp(&b.resolution))
         .or_else(|| {
             candidates
                 .iter()
+                .filter(|candidate| candidate.is_usable())
                 // min_by keeps the first equal candidate; CSS Images removes
                 // later options with the same resolution before selection.
                 .min_by(|a, b| b.resolution.total_cmp(&a.resolution))
@@ -6167,11 +6633,12 @@ pub(crate) fn image_set_resolution_for_url(
 ) -> Option<f32> {
     parse_image_set_candidates(source)?
         .into_iter()
+        .filter(ImageSetCandidate::is_usable)
         .find(|candidate| crate::html::resolve_url(&candidate.url, base_url) == resolved_url)
         .map(|candidate| candidate.resolution)
 }
 
-fn parse_image_set_candidates(v: &str) -> Option<Vec<ImageSetCandidate>> {
+pub(crate) fn parse_image_set_candidates(v: &str) -> Option<Vec<ImageSetCandidate>> {
     let value = v.trim();
     let (name, body_start, function) = super::syntax::name_token(value)?;
     if !function || !image_set_function_name(&name) {
@@ -6184,15 +6651,13 @@ fn parse_image_set_candidates(v: &str) -> Option<Vec<ImageSetCandidate>> {
 
     let mut candidates = Vec::new();
     for candidate in super::split_top_level_commas(inner) {
-        if let Some(parsed) = parse_image_set_candidate(candidate.trim()).ok()? {
-            candidates.push(parsed);
-        }
+        candidates.push(parse_image_set_candidate(candidate.trim()).ok()?);
     }
 
     Some(candidates)
 }
 
-fn parse_image_set_candidate(candidate: &str) -> Result<Option<ImageSetCandidate>, ()> {
+fn parse_image_set_candidate(candidate: &str) -> Result<ImageSetCandidate, ()> {
     let candidate = &candidate[super::syntax::trivia_prefix(candidate).0..];
     let (url, descriptors) = if candidate.starts_with(['\'', '"']) {
         super::apply::consume_css_string(candidate).ok_or(())?
@@ -6201,35 +6666,39 @@ fn parse_image_set_candidate(candidate: &str) -> Result<Option<ImageSetCandidate
         (url, &candidate[consumed..])
     };
     let mut resolution = None;
-    let mut mime_type_seen = false;
+    let mut mime_type = None;
     let mut supported_type = true;
     for descriptor in split_top_level_whitespace(descriptors) {
         if super::syntax::name_token(descriptor)
             .is_some_and(|(name, _, function)| function && name.eq_ignore_ascii_case("type"))
         {
-            if mime_type_seen {
+            if mime_type.is_some() {
                 return Err(());
             }
-            mime_type_seen = true;
-            supported_type = image_set_candidate_type_is_supported(descriptor).ok_or(())?;
+            let (mime, supported) = parse_image_set_candidate_type(descriptor).ok_or(())?;
+            mime_type = Some(mime);
+            supported_type = supported;
         } else if resolution.is_none() {
             resolution = Some(parse_image_set_resolution_descriptor(descriptor).ok_or(())?);
         } else {
             return Err(());
         }
     }
-    if !supported_type {
-        return Ok(None);
-    }
     let resolution = resolution.unwrap_or(1.0);
-    Ok(Some(ImageSetCandidate { url, resolution }))
+    Ok(ImageSetCandidate {
+        url,
+        resolution,
+        mime_type,
+        supported_type,
+    })
 }
 
 fn parse_image_set_resolution_descriptor(token: &str) -> Option<f32> {
     let token = token.trim();
     if super::calc::is_math_function(token) {
         return super::calc::parse_math_resolution_dppx(token)
-            .filter(|value| value.is_finite() && *value > 0.0);
+            .filter(|value| value.is_finite())
+            .map(|value| value.max(0.0));
     }
     const CSS_DOTS_PER_INCH: f32 = 96.0;
     const CENTIMETERS_PER_INCH: f32 = 2.54;
@@ -6243,10 +6712,10 @@ fn parse_image_set_resolution_descriptor(token: &str) -> Option<f32> {
     } else {
         return None;
     };
-    (value.is_finite() && value > 0.0).then_some(value)
+    (value.is_finite() && value >= 0.0).then_some(value.max(0.0))
 }
 
-fn image_set_candidate_type_is_supported(descriptor: &str) -> Option<bool> {
+fn parse_image_set_candidate_type(descriptor: &str) -> Option<(String, bool)> {
     let (name, body_start, function) = super::syntax::name_token(descriptor)?;
     if !function || !name.eq_ignore_ascii_case("type") {
         return None;
@@ -6262,22 +6731,8 @@ fn image_set_candidate_type_is_supported(descriptor: &str) -> Option<bool> {
     if super::syntax::trivia_prefix(rest).0 != rest.len() {
         return None;
     }
-    let mime = mime
-        .split(';')
-        .next()
-        .unwrap_or("")
-        .trim()
-        .to_ascii_lowercase();
-    Some(matches!(
-        mime.as_str(),
-        "image/png"
-            | "image/jpeg"
-            | "image/jpg"
-            | "image/gif"
-            | "image/webp"
-            | "image/bmp"
-            | "image/svg+xml"
-    ))
+    let supported = crate::images::supports_image_mime_type(&mime);
+    Some((mime, supported))
 }
 pub(crate) fn parse_background_size_layer(
     v: &str,
@@ -6291,9 +6746,11 @@ pub(crate) fn parse_background_size_layer(
             CssLength::Px(n)
             | CssLength::Em(n)
             | CssLength::Rem(n)
+            | CssLength::FontRelative(n, _)
             | CssLength::Percent(n)
             | CssLength::Vw(n)
             | CssLength::Vh(n)
+            | CssLength::LogicalViewport(n, _)
             | CssLength::Vmin(n)
             | CssLength::Vmax(n)
             | CssLength::Cqw(n)
@@ -6393,27 +6850,45 @@ fn edge_offset_position(edge: &str, offset: Option<CssLength>) -> CssLength {
 }
 
 fn background_position_length(token: &str) -> Option<CssLength> {
-    parse_length_checked(token)
-        .filter(|length| !matches!(length, CssLength::Auto | CssLength::None))
+    super::value_parse::parse_box_length(token, super::value_parse::BoxLengthGrammar::Offset)
+        .filter(|length| !matches!(length, CssLength::Auto))
+}
+
+fn position_keyword(token: &str) -> Option<&'static str> {
+    let name = super::syntax::keyword_token(token)?;
+    ["left", "right", "top", "bottom", "center"]
+        .into_iter()
+        .find(|keyword| name.eq_ignore_ascii_case(keyword))
 }
 
 pub(crate) fn parse_background_position_pair(v: &str) -> Option<(CssLength, CssLength)> {
     let parts = split_top_level_whitespace(v);
+    parse_position_pair_tokens(&parts)
+}
+
+pub(crate) fn parse_object_position_pair(v: &str) -> Option<(CssLength, CssLength)> {
+    let parts = split_top_level_whitespace(v);
+    if !matches!(parts.len(), 1 | 2 | 4) {
+        return None;
+    }
+    parse_position_pair_tokens(&parts)
+}
+
+pub(crate) fn parse_position_pair_tokens(parts: &[&str]) -> Option<(CssLength, CssLength)> {
     let center = || CssLength::Percent(50.0);
-    match parts.as_slice() {
+    match parts {
         [] => return None,
         [one] => {
-            let lower = one.to_ascii_lowercase();
-            return match lower.as_str() {
-                "left" | "right" => Some((edge_offset_position(&lower, None), center())),
-                "top" | "bottom" => Some((center(), edge_offset_position(&lower, None))),
-                "center" => Some((center(), center())),
+            return match position_keyword(one) {
+                Some(edge @ ("left" | "right")) => Some((edge_offset_position(edge, None), center())),
+                Some(edge @ ("top" | "bottom")) => Some((center(), edge_offset_position(edge, None))),
+                Some("center") => Some((center(), center())),
                 _ => Some((background_position_length(one)?, center())),
             };
         }
         [first, second] => {
-            let first = first.to_ascii_lowercase();
-            let second = second.to_ascii_lowercase();
+            let first = position_keyword(first).unwrap_or(first);
+            let second = position_keyword(second).unwrap_or(second);
             let x_keyword = |token: &str| matches!(token, "left" | "right" | "center");
             let y_keyword = |token: &str| matches!(token, "top" | "bottom" | "center");
             if x_keyword(&first) && y_keyword(&second) {
@@ -6454,8 +6929,8 @@ pub(crate) fn parse_background_position_pair(v: &str) -> Option<(CssLength, CssL
     let mut centers = 0usize;
     let mut index = 0usize;
     while index < parts.len() {
-        let edge = parts[index].to_ascii_lowercase();
-        match edge.as_str() {
+        let edge = position_keyword(parts[index])?;
+        match edge {
             "left" | "right" | "top" | "bottom" => {
                 let offset = parts
                     .get(index + 1)
@@ -6464,7 +6939,7 @@ pub(crate) fn parse_background_position_pair(v: &str) -> Option<(CssLength, CssL
                     index += 1;
                 }
                 let value = edge_offset_position(&edge, offset);
-                if matches!(edge.as_str(), "left" | "right") {
+                if matches!(edge, "left" | "right") {
                     if x.replace(value).is_some() {
                         return None;
                     }
@@ -6521,16 +6996,16 @@ fn apply_background_position(s: &mut ComputedStyle, v: &str) {
         layer.position_y = y.clone();
     }
 }
-fn parse_background_position_axis(value: &str, horizontal: bool) -> Option<CssLength> {
+pub(crate) fn parse_background_position_axis(value: &str, horizontal: bool) -> Option<CssLength> {
     let parts = split_top_level_whitespace(value);
     match parts.as_slice() {
-        [single] if single.eq_ignore_ascii_case("center") => Some(CssLength::Percent(50.0)),
+        [single] if position_keyword(single) == Some("center") => Some(CssLength::Percent(50.0)),
         [single] if matches_axis_edge(single, horizontal) => {
-            Some(edge_offset_position(single, None))
+            Some(edge_offset_position(position_keyword(single)?, None))
         }
         [single] => background_position_length(single),
         [edge, offset] if matches_axis_edge(edge, horizontal) => Some(edge_offset_position(
-            edge,
+            position_keyword(edge)?,
             Some(background_position_length(offset)?),
         )),
         _ => None,
@@ -6539,9 +7014,9 @@ fn parse_background_position_axis(value: &str, horizontal: bool) -> Option<CssLe
 
 fn matches_axis_edge(value: &str, horizontal: bool) -> bool {
     if horizontal {
-        value.eq_ignore_ascii_case("left") || value.eq_ignore_ascii_case("right")
+        matches!(position_keyword(value), Some("left" | "right"))
     } else {
-        value.eq_ignore_ascii_case("top") || value.eq_ignore_ascii_case("bottom")
+        matches!(position_keyword(value), Some("top" | "bottom"))
     }
 }
 
@@ -6610,36 +7085,43 @@ fn parse_background_layer_values<T>(v: &str, parse: impl Fn(&str) -> Option<T>) 
 }
 
 fn is_background_repeat_token(token: &str) -> bool {
-    matches!(
-        token.to_ascii_lowercase().as_str(),
-        "repeat" | "space" | "round" | "no-repeat" | "repeat-x" | "repeat-y"
-    )
+    let Some(keyword) = super::syntax::keyword_token(token) else { return false; };
+    ["repeat", "space", "round", "no-repeat", "repeat-x", "repeat-y"]
+        .iter().any(|expected| keyword.eq_ignore_ascii_case(expected))
 }
 
-fn background_repeat_axis(token: &str) -> Option<BackgroundRepeatAxis> {
-    match token.to_ascii_lowercase().as_str() {
-        "repeat" => Some(BackgroundRepeatAxis::Repeat),
-        "space" => Some(BackgroundRepeatAxis::Space),
-        "round" => Some(BackgroundRepeatAxis::Round),
-        "no-repeat" => Some(BackgroundRepeatAxis::NoRepeat),
+fn background_repeat_axis(keyword: &str) -> Option<BackgroundRepeatAxis> {
+    match keyword {
+        value if value.eq_ignore_ascii_case("repeat") => Some(BackgroundRepeatAxis::Repeat),
+        value if value.eq_ignore_ascii_case("space") => Some(BackgroundRepeatAxis::Space),
+        value if value.eq_ignore_ascii_case("round") => Some(BackgroundRepeatAxis::Round),
+        value if value.eq_ignore_ascii_case("no-repeat") => Some(BackgroundRepeatAxis::NoRepeat),
         _ => None,
     }
 }
 
 pub(crate) fn parse_background_repeat_value(value: &str) -> Option<BackgroundRepeat> {
-    let normalized = value.to_ascii_lowercase();
-    let tokens: Vec<&str> = normalized.split_whitespace().collect();
+    let tokens = super::syntax::split_component_values(value);
     match tokens.as_slice() {
-        ["repeat-x"] => Some(BackgroundRepeat::RepeatX),
-        ["repeat-y"] => Some(BackgroundRepeat::RepeatY),
-        ["repeat"] => Some(BackgroundRepeat::Repeat),
-        ["no-repeat"] => Some(BackgroundRepeat::NoRepeat),
-        ["space"] => Some(BackgroundRepeat::Space),
-        ["round"] => Some(BackgroundRepeat::Round),
-        [x, y] => Some(BackgroundRepeat::TwoValue(
-            background_repeat_axis(x)?,
-            background_repeat_axis(y)?,
-        )),
+        [token] => {
+            let keyword = super::syntax::keyword_token(token)?;
+            if keyword.eq_ignore_ascii_case("repeat-x") { return Some(BackgroundRepeat::RepeatX); }
+            if keyword.eq_ignore_ascii_case("repeat-y") { return Some(BackgroundRepeat::RepeatY); }
+            Some(match background_repeat_axis(&keyword)? {
+                BackgroundRepeatAxis::Repeat => BackgroundRepeat::Repeat,
+                BackgroundRepeatAxis::NoRepeat => BackgroundRepeat::NoRepeat,
+                BackgroundRepeatAxis::Space => BackgroundRepeat::Space,
+                BackgroundRepeatAxis::Round => BackgroundRepeat::Round,
+            })
+        }
+        [x, y] => {
+            let x = super::syntax::keyword_token(x)?;
+            let y = super::syntax::keyword_token(y)?;
+            Some(BackgroundRepeat::TwoValue(
+                background_repeat_axis(&x)?,
+                background_repeat_axis(&y)?,
+            ))
+        }
         _ => None,
     }
 }
@@ -6655,30 +7137,27 @@ fn apply_background_repeat_tokens(s: &mut ComputedStyle, tokens: &[&str]) {
         layer.repeat = repeat;
     }
 }
-fn parse_background_clip_value(v: &str) -> Option<BackgroundClip> {
-    match v.to_ascii_lowercase().as_str() {
-        "border-box" => Some(BackgroundClip::BorderBox),
-        "padding-box" => Some(BackgroundClip::PaddingBox),
-        "content-box" => Some(BackgroundClip::ContentBox),
-        "text" => Some(BackgroundClip::Text),
+pub(crate) fn parse_background_clip_value(v: &str) -> Option<BackgroundClip> {
+    let keyword = super::syntax::keyword_token(v)?;
+    match keyword.as_ref() {
+        value if value.eq_ignore_ascii_case("border-box") => Some(BackgroundClip::BorderBox),
+        value if value.eq_ignore_ascii_case("padding-box") => Some(BackgroundClip::PaddingBox),
+        value if value.eq_ignore_ascii_case("content-box") => Some(BackgroundClip::ContentBox),
+        value if value.eq_ignore_ascii_case("text") => Some(BackgroundClip::Text),
         _ => None,
     }
 }
 
-fn parse_background_origin_value(v: &str) -> Option<BackgroundClip> {
-    match v.to_ascii_lowercase().as_str() {
-        "border-box" => Some(BackgroundClip::BorderBox),
-        "content-box" => Some(BackgroundClip::ContentBox),
-        "padding-box" => Some(BackgroundClip::PaddingBox),
-        _ => None,
-    }
+pub(crate) fn parse_background_origin_value(v: &str) -> Option<BackgroundClip> {
+    parse_background_clip_value(v).filter(|value| *value != BackgroundClip::Text)
 }
 
-fn parse_background_attachment_value(v: &str) -> Option<BackgroundAttachment> {
-    match v.to_ascii_lowercase().as_str() {
-        "fixed" => Some(BackgroundAttachment::Fixed),
-        "local" => Some(BackgroundAttachment::Local),
-        "scroll" => Some(BackgroundAttachment::Scroll),
+pub(crate) fn parse_background_attachment_value(v: &str) -> Option<BackgroundAttachment> {
+    let keyword = super::syntax::keyword_token(v)?;
+    match keyword.as_ref() {
+        value if value.eq_ignore_ascii_case("fixed") => Some(BackgroundAttachment::Fixed),
+        value if value.eq_ignore_ascii_case("local") => Some(BackgroundAttachment::Local),
+        value if value.eq_ignore_ascii_case("scroll") => Some(BackgroundAttachment::Scroll),
         _ => None,
     }
 }
@@ -6928,36 +7407,61 @@ fn copy_background_blend_mode(d: &mut ComputedStyle, s: &ComputedStyle) {
     }
 }
 
+struct MaskShorthandLayer {
+    image: crate::types::MaskImageSource,
+    mode: String,
+    repeat: String,
+    position: String,
+    size: String,
+    origin: String,
+    clip: String,
+    composite: String,
+}
+
+pub(super) fn mask_shorthand_is_valid(value: &str) -> bool {
+    let layers = crate::css::value_parse::split_top_level_commas(value);
+    !layers.is_empty()
+        && layers
+            .into_iter()
+            .all(|layer| parse_mask_shorthand_layer(layer).is_some())
+}
+
+pub(super) fn mask_image_is_valid(value: &str) -> bool {
+    let layers = crate::css::value_parse::split_top_level_commas(value);
+    !layers.is_empty()
+        && layers
+            .into_iter()
+            .all(|layer| parse_mask_image_source(layer).is_some())
+}
+
 fn apply_mask(s: &mut ComputedStyle, v: &str) {
-    let layers = crate::css::value_parse::split_top_level_commas(v);
-    if layers.is_empty() {
+    let Some(mut parsed) = crate::css::value_parse::split_top_level_commas(v)
+        .into_iter()
+        .map(parse_mask_shorthand_layer)
+        .collect::<Option<Vec<_>>>()
+    else {
+        return;
+    };
+    if parsed.is_empty() {
         return;
     }
-    if layers.len() == 1 {
-        apply_mask_single(s, layers[0]);
+    if parsed.len() == 1 {
+        let layer = parsed.pop().unwrap();
+        let rare = s.rare_mut();
+        rare.mask_image_url = layer.image.url;
+        rare.mask_image_set_source = layer.image.image_set_source;
+        rare.mask_gradient = layer.image.gradient;
+        rare.additional_mask_images.clear();
+        rare.mask_mode = layer.mode;
+        rare.mask_repeat = layer.repeat;
+        rare.mask_position = layer.position;
+        rare.mask_size = layer.size;
+        rare.mask_origin = layer.origin;
+        rare.mask_clip = layer.clip;
+        rare.mask_composite = layer.composite;
         return;
     }
-    let mut parsed = Vec::with_capacity(layers.len());
-    for layer in layers {
-        let mut style = ComputedStyle::default();
-        if !apply_mask_single(&mut style, layer) {
-            return;
-        }
-        parsed.push(style.rare().clone());
-    }
-    apply_mask_initials(s);
-    let rare = s.rare_mut();
-    rare.mask_image_url = parsed[0].mask_image_url.clone();
-    rare.mask_image_set_source = parsed[0].mask_image_set_source.clone();
-    rare.additional_mask_images = parsed
-        .iter()
-        .skip(1)
-        .map(|layer| crate::types::MaskImageSource {
-            url: layer.mask_image_url.clone(),
-            image_set_source: layer.mask_image_set_source.clone(),
-        })
-        .collect();
-    let layer_list = |value: fn(&crate::types::RareStyle) -> &str, initial: &str| {
+    let layer_list = |value: fn(&MaskShorthandLayer) -> &str, initial: &str| {
         parsed
             .iter()
             .map(|layer| {
@@ -6967,34 +7471,41 @@ fn apply_mask(s: &mut ComputedStyle, v: &str) {
             .collect::<Vec<_>>()
             .join(", ")
     };
-    rare.mask_mode = layer_list(|layer| &layer.mask_mode, "match-source");
-    rare.mask_repeat = layer_list(|layer| &layer.mask_repeat, "repeat");
-    rare.mask_position = layer_list(|layer| &layer.mask_position, "0% 0%");
-    rare.mask_size = layer_list(|layer| &layer.mask_size, "auto");
-    rare.mask_origin = layer_list(|layer| &layer.mask_origin, "border-box");
-    rare.mask_clip = layer_list(|layer| &layer.mask_clip, "border-box");
-    rare.mask_composite = layer_list(|layer| &layer.mask_composite, "add");
+    let rare = s.rare_mut();
+    rare.mask_mode = layer_list(|layer| &layer.mode, "match-source");
+    rare.mask_repeat = layer_list(|layer| &layer.repeat, "repeat");
+    rare.mask_position = layer_list(|layer| &layer.position, "0% 0%");
+    rare.mask_size = layer_list(|layer| &layer.size, "auto");
+    rare.mask_origin = layer_list(|layer| &layer.origin, "border-box");
+    rare.mask_clip = layer_list(|layer| &layer.clip, "border-box");
+    rare.mask_composite = layer_list(|layer| &layer.composite, "add");
+    let mut layers = parsed.into_iter().map(|layer| layer.image);
+    let first = layers.next().unwrap();
+    rare.mask_image_url = first.url;
+    rare.mask_image_set_source = first.image_set_source;
+    rare.mask_gradient = first.gradient;
+    rare.additional_mask_images = layers.collect();
 }
 
-fn apply_mask_single(s: &mut ComputedStyle, v: &str) -> bool {
+fn parse_mask_shorthand_layer(v: &str) -> Option<MaskShorthandLayer> {
     let layer = v.trim();
     if layer.is_empty() {
-        return false;
+        return None;
     }
     let slash = find_top_level_char(layer, '/');
     let (before, after) = slash
         .map(|index| (&layer[..index], &layer[index + 1..]))
         .unwrap_or((layer, ""));
     if find_top_level_char(after, '/').is_some() {
-        return false;
+        return None;
     }
-    let mut before_tokens = split_top_level_whitespace(before);
-    let mut after_tokens = split_top_level_whitespace(after);
+    let mut before_tokens = super::syntax::split_component_tokens(before);
+    let mut after_tokens = super::syntax::split_component_tokens(after);
     let before_len = before_tokens.len();
     let size = if slash.is_some() {
         let width = after_tokens.first().copied().unwrap_or("");
         if width.is_empty() {
-            return false;
+            return None;
         }
         let pair = after_tokens
             .get(1)
@@ -7008,7 +7519,7 @@ fn apply_mask_single(s: &mut ComputedStyle, v: &str) -> bool {
         } else if parse_background_size_layer(width).is_some() {
             (width.to_string(), 1)
         } else {
-            return false;
+            return None;
         };
         after_tokens.drain(..consumed);
         Some(size)
@@ -7027,29 +7538,26 @@ fn apply_mask_single(s: &mut ComputedStyle, v: &str) -> bool {
         .chain(after_tokens.drain(..))
         .enumerate()
     {
-        let lower = token.to_ascii_lowercase();
+        let keyword = super::syntax::keyword_token(token);
+        let lower = keyword.as_deref().unwrap_or(token).to_ascii_lowercase();
         let is_image = lower == "none"
             || super::syntax::url_body(token).is_some()
-            || is_image_set_function(token);
+            || is_image_set_function(token)
+            || super::syntax::name_token(token).is_some_and(|(name, _, function)| {
+                function && super::apply::gradient_function_name(&name)
+            });
         if is_image {
-            if image.is_some()
-                || (lower != "none"
-                    && if is_image_set_function(token) {
-                        extract_image_set_url(token).is_none()
-                    } else {
-                        parse_mask_url(token).is_none()
-                    })
-            {
-                return false;
+            if image.is_some() {
+                return None;
             }
-            image = Some(token.to_string());
+            image = Some(parse_mask_image_source(token)?);
         } else if matches!(lower.as_str(), "alpha" | "luminance" | "match-source") {
             if mode.replace(lower).is_some() {
-                return false;
+                return None;
             }
         } else if matches!(lower.as_str(), "add" | "subtract" | "intersect" | "exclude") {
             if composite.replace(lower).is_some() {
-                return false;
+                return None;
             }
         } else if matches!(
             lower.as_str(),
@@ -7063,7 +7571,7 @@ fn apply_mask_single(s: &mut ComputedStyle, v: &str) -> bool {
         ) {
             boxes.push(lower);
             if boxes.len() > 2 {
-                return false;
+                return None;
             }
         } else if matches!(
             lower.as_str(),
@@ -7071,18 +7579,18 @@ fn apply_mask_single(s: &mut ComputedStyle, v: &str) -> bool {
         ) {
             repeat.push(lower);
             if repeat.len() > 2 {
-                return false;
+                return None;
             }
         } else {
             if slash.is_some() && index >= before_len {
-                return false;
+                return None;
             }
             if position_closed {
-                return false;
+                return None;
             }
             position.push(token);
             if position.len() > 4 {
-                return false;
+                return None;
             }
             continue;
         }
@@ -7095,9 +7603,9 @@ fn apply_mask_single(s: &mut ComputedStyle, v: &str) -> bool {
     if (!position.is_empty() && parse_background_position_pair(&position).is_none())
         || (!repeat.is_empty() && parse_background_repeat_value(&repeat).is_none())
         || (slash.is_some() && position.is_empty())
-        || (boxes.len() == 2 && boxes[1] == boxes[0])
+        || (boxes.len() == 2 && boxes[0] == "no-clip" && boxes[1] == "no-clip")
     {
-        return false;
+        return None;
     }
     let (origin, clip) = match boxes.as_slice() {
         [] => ("", ""),
@@ -7106,77 +7614,65 @@ fn apply_mask_single(s: &mut ComputedStyle, v: &str) -> bool {
         [first, second] if first == "no-clip" => (second.as_str(), "no-clip"),
         [first, second] if second == "no-clip" => (first.as_str(), "no-clip"),
         [origin, clip] => (origin.as_str(), clip.as_str()),
-        _ => return false,
+        _ => return None,
     };
-    apply_mask_initials(s);
-    if let Some(image) = image {
-        apply_mask_image(s, &image);
-    }
-    let rare = s.rare_mut();
-    rare.mask_mode = mode.unwrap_or_default();
-    rare.mask_repeat = repeat;
-    rare.mask_position = position;
-    rare.mask_size = size.unwrap_or_default();
-    rare.mask_origin = origin.to_string();
-    rare.mask_clip = clip.to_string();
-    rare.mask_composite = composite.unwrap_or_default();
-    true
-}
-
-fn apply_mask_initials(s: &mut ComputedStyle) {
-    let rare = s.rare_mut();
-    rare.mask_image_url.clear();
-    rare.mask_image_set_source = None;
-    rare.additional_mask_images.clear();
-    rare.mask_mode.clear();
-    rare.mask_repeat.clear();
-    rare.mask_position.clear();
-    rare.mask_size.clear();
-    rare.mask_clip.clear();
-    rare.mask_origin.clear();
-    rare.mask_composite.clear();
+    Some(MaskShorthandLayer {
+        image: image.unwrap_or_default(),
+        mode: mode.unwrap_or_default(),
+        repeat,
+        position,
+        size: size.unwrap_or_default(),
+        origin: origin.to_string(),
+        clip: clip.to_string(),
+        composite: composite.unwrap_or_default(),
+    })
 }
 
 fn apply_mask_image(s: &mut ComputedStyle, v: &str) {
     let Some(layers) = crate::css::value_parse::split_top_level_commas(v)
         .into_iter()
-        .map(|layer| {
-            let layer = layer.trim();
-            if layer.eq_ignore_ascii_case("none") {
-                Some(crate::types::MaskImageSource::default())
-            } else if is_image_set_function(layer) {
-                Some(crate::types::MaskImageSource {
-                    url: extract_image_set_url(layer)?,
-                    image_set_source: Some(layer.to_string()),
-                })
-            } else {
-                Some(crate::types::MaskImageSource {
-                    url: parse_mask_url(layer)?,
-                    image_set_source: None,
-                })
-            }
-        })
+        .map(parse_mask_image_source)
         .collect::<Option<Vec<_>>>()
     else {
         return;
     };
-    let Some(first) = layers.first() else {
+    let mut layers = layers.into_iter();
+    let Some(first) = layers.next() else {
         return;
     };
     let rare = s.rare_mut();
-    rare.mask_image_url = first.url.clone();
-    rare.mask_image_set_source = first.image_set_source.clone();
-    rare.additional_mask_images = layers.into_iter().skip(1).collect();
+    rare.mask_image_url = first.url;
+    rare.mask_image_set_source = first.image_set_source;
+    rare.mask_gradient = first.gradient;
+    rare.additional_mask_images = layers.collect();
 }
 
-fn parse_mask_url(value: &str) -> Option<String> {
+fn parse_mask_image_source(value: &str) -> Option<crate::types::MaskImageSource> {
     let value = value.trim();
-    let (url, consumed) = super::apply::parse_url_function(value)?;
-    (consumed == value.len()).then_some(url)
+    Some(match parse_background_image_layer(value)? {
+        ParsedBackgroundImage::None => crate::types::MaskImageSource::default(),
+        ParsedBackgroundImage::Url(url) => crate::types::MaskImageSource {
+            url,
+            ..Default::default()
+        },
+        ParsedBackgroundImage::ImageSet { url, source } => crate::types::MaskImageSource {
+            url,
+            image_set_source: Some(source),
+            gradient: None,
+        },
+        ParsedBackgroundImage::Gradient(style) => crate::types::MaskImageSource {
+            gradient: Some(std::sync::Arc::new(crate::types::GradientImage {
+                source: value.to_string(),
+                image: background_layer_from_style(&style),
+            })),
+            ..Default::default()
+        },
+    })
 }
 fn copy_mask_image(d: &mut ComputedStyle, s: &ComputedStyle) {
     d.rare_mut().mask_image_url = s.rare().mask_image_url.clone();
     d.rare_mut().mask_image_set_source = s.rare().mask_image_set_source.clone();
+    d.rare_mut().mask_gradient = s.rare().mask_gradient.clone();
     d.rare_mut().additional_mask_images = s.rare().additional_mask_images.clone();
 }
 fn apply_mask_mode(s: &mut ComputedStyle, v: &str) {
@@ -7277,49 +7773,21 @@ fn copy_mask_composite(d: &mut ComputedStyle, s: &ComputedStyle) {
 // ── Outline ─────────────────────────────────────────────────────────────────
 
 fn apply_outline(s: &mut ComputedStyle, v: &str) {
-    if v == "none" {
-        s.outline_style = BorderStyle::None;
-        s.outline_width = 0.0;
-    } else {
-        for tok in super::split_shorthand_values(v) {
-            match tok {
-                "solid" => {
-                    s.outline_style = BorderStyle::Solid;
-                }
-                "dashed" => {
-                    s.outline_style = BorderStyle::Dashed;
-                }
-                "dotted" => {
-                    s.outline_style = BorderStyle::Dotted;
-                }
-                "double" => {
-                    s.outline_style = BorderStyle::Double;
-                }
-                "inset" => {
-                    s.outline_style = BorderStyle::Inset;
-                }
-                "outset" => {
-                    s.outline_style = BorderStyle::Outset;
-                }
-                "groove" => {
-                    s.outline_style = BorderStyle::Groove;
-                }
-                "ridge" => {
-                    s.outline_style = BorderStyle::Ridge;
-                }
-                "none" => {
-                    s.outline_style = BorderStyle::None;
-                }
-                _ => {
-                    if let CssLength::Px(w) = parse_length(tok) {
-                        s.outline_width = w;
-                    } else if let Some(c) = parse_color(tok) {
-                        s.outline_color = c;
-                    }
-                }
-            }
-        }
+    if let Some(components) = super::value_parse::parse_outline_components(v) {
+        apply_outline_components(s, components);
     }
+}
+pub(super) fn apply_outline_components(s: &mut ComputedStyle, components: (CssLength, BorderStyle, Option<Color>)) {
+    let (width, style, color) = components;
+    let bit = crate::types::CURRENT_COLOR_OUTLINE;
+    if color.is_none() {
+        s.rare_mut().current_color_props |= bit;
+    } else if s.rare().current_color_props & bit != 0 {
+        s.rare_mut().current_color_props &= !bit;
+    }
+    s.outline_width = width;
+    s.outline_style = style;
+    s.outline_color = color.unwrap_or(s.color);
 }
 fn apply_outline_style(s: &mut ComputedStyle, v: &str) {
     s.outline_style = super::parse_border_style(v);
@@ -7330,12 +7798,12 @@ fn apply_outline_color(s: &mut ComputedStyle, v: &str) {
     }
 }
 fn apply_outline_width(s: &mut ComputedStyle, v: &str) {
-    if let CssLength::Px(w) = parse_length(v) {
+    if let Some(w) = super::value_parse::parse_border_width(v) {
         s.outline_width = w;
     }
 }
 fn apply_outline_offset(s: &mut ComputedStyle, v: &str) {
-    if let CssLength::Px(w) = parse_length(v) {
+    if let Some(w) = super::value_parse::parse_outline_offset(v) {
         s.outline_offset = w;
     }
 }
@@ -7347,50 +7815,24 @@ fn copy_outline_color(d: &mut ComputedStyle, s: &ComputedStyle) {
     d.outline_color = s.outline_color;
 }
 fn copy_outline_width(d: &mut ComputedStyle, s: &ComputedStyle) {
-    d.outline_width = s.outline_width;
+    d.outline_width = s.outline_width.clone();
 }
 fn copy_outline_offset(d: &mut ComputedStyle, s: &ComputedStyle) {
-    d.outline_offset = s.outline_offset;
+    d.outline_offset = s.outline_offset.clone();
 }
 
 // ── Box shadow ──────────────────────────────────────────────────────────────
 
 fn apply_box_shadow(s: &mut ComputedStyle, v: &str) {
-    if v == "none" {
-        s.box_shadow.clear();
-    } else {
-        s.box_shadow = super::split_top_level_commas(v)
-            .into_iter()
-            .filter_map(|layer| {
-                let layer = layer.trim();
-                if layer.is_empty() || layer.eq_ignore_ascii_case("none") {
-                    return None;
-                }
-                let (ox, oy, blur, color) = super::parse_shadow_value(layer);
-                let toks = split_top_level_whitespace(layer);
-                let nums: Vec<f32> = toks
-                    .iter()
-                    .filter_map(|t| {
-                        super::parse_length_checked(t)
-                            .map(|len| len.resolve_vp(16.0, 0.0, 16.0, 0.0, 0.0))
-                    })
-                    .collect();
-                let spread = nums.get(3).copied().unwrap_or(0.0);
-                let inset = toks.iter().any(|t| t.eq_ignore_ascii_case("inset"));
-                Some(BoxShadow {
-                    offset_x: ox,
-                    offset_y: oy,
-                    blur,
-                    spread,
-                    color,
-                    inset,
-                })
-            })
-            .collect();
-    }
+    super::shadow::apply_box_shadows(s, v);
 }
 fn copy_box_shadow(d: &mut ComputedStyle, s: &ComputedStyle) {
     d.box_shadow = s.box_shadow.clone();
+    // Finalized parent styles have no pending values; rollback of an unfinished
+    // cascade retains its parsed values until this element's finalization.
+    if d.rare.is_some() || s.rare().box_shadow_values.is_some() {
+        d.rare_mut().box_shadow_values = s.rare().box_shadow_values.clone();
+    }
 }
 
 // ── Pointer events ──────────────────────────────────────────────────────────
@@ -7454,10 +7896,10 @@ fn apply_object_fit(s: &mut ComputedStyle, v: &str) {
     };
 }
 fn apply_object_position(s: &mut ComputedStyle, v: &str) {
-    let parts = split_top_level_whitespace(v);
-    let (x, y) = parse_object_position_tokens(&parts);
-    s.object_position_x = x;
-    s.object_position_y = y;
+    if let Some((x, y)) = parse_object_position_pair(v) {
+        s.object_position_x = x;
+        s.object_position_y = y;
+    }
 }
 
 fn parse_object_position_tokens(parts: &[&str]) -> (CssLength, CssLength) {
@@ -7558,51 +8000,63 @@ fn edge_position_component(parts: &[&str], horizontal: bool) -> Option<(CssLengt
     };
     Some((value, if offset.is_some() { 2 } else { 1 }))
 }
-fn apply_aspect_ratio(s: &mut ComputedStyle, v: &str) {
-    // css-sizing-4 §4: the grammar is `auto || <ratio>`, so the `auto` keyword
-    // may sit BESIDE a ratio — `aspect-ratio: auto 16/9` — where it means
-    // "prefer a replaced element's own intrinsic ratio, and use this one
-    // otherwise". Matching the whole value against `"auto"` left `"auto 16"`
-    // to be read as a number, which failed and fell back to 1: 1/9, not 16/9.
-    let mut tokens = split_top_level_whitespace(v);
+pub(crate) fn parse_aspect_ratio(v: &str) -> Option<(bool, Option<(f32, f32)>)> {
+    let mut tokens = super::syntax::split_component_tokens(v);
     if tokens.is_empty() {
-        return;
+        return None;
     }
     let has_auto = if tokens
         .first()
-        .is_some_and(|t| t.eq_ignore_ascii_case("auto"))
+        .is_some_and(|t| super::syntax::keyword_eq(t, "auto"))
     {
         tokens.remove(0);
         true
     } else if tokens
         .last()
-        .is_some_and(|t| t.eq_ignore_ascii_case("auto"))
+        .is_some_and(|t| super::syntax::keyword_eq(t, "auto"))
     {
         tokens.pop();
         true
     } else {
         false
     };
-    let rest = tokens.join(" ");
-    let rest = rest.trim();
-    if rest.is_empty() {
-        if has_auto {
-            s.aspect_ratio = None;
-        }
-        return;
+    if tokens.is_empty() {
+        return has_auto.then_some((true, None));
     }
-    let (numerator, denominator) = match find_top_level_char(rest, '/') {
-        Some(slash) => (&rest[..slash], &rest[slash + 1..]),
-        None => (rest, "1"),
+    let number = |value: &str| {
+        if super::calc::is_math_function(value) {
+            return super::parse_nonnegative_number(value);
+        }
+        let (number, unit, end) = super::syntax::numeric_token(value)?;
+        (unit.is_empty() && end == value.len() && number.is_finite() && number >= 0.0)
+            .then_some(number)
     };
-    let Some(w) = super::parse_nonnegative_number(numerator) else {
-        return;
+    let pair = match tokens.as_slice() {
+        [numerator] => (number(numerator)?, 1.0),
+        [numerator, "/", denominator] => (number(numerator)?, number(denominator)?),
+        _ => return None,
     };
-    let Some(h) = super::parse_nonnegative_number(denominator) else {
-        return;
-    };
+    Some((has_auto, Some(pair)))
+}
+
+fn apply_aspect_ratio(s: &mut ComputedStyle, v: &str) {
+    let Some((has_auto, components)) = parse_aspect_ratio(v) else { return; };
+    set_aspect_ratio(s, has_auto, components);
+}
+
+pub(crate) fn set_aspect_ratio(
+    s: &mut ComputedStyle,
+    has_auto: bool,
+    components: Option<(f32, f32)>,
+) {
     // A zero component is a valid but degenerate ratio, with auto sizing.
-    s.aspect_ratio = (w > 0.0 && h > 0.0).then_some(w / h);
+    s.aspect_ratio = components.and_then(|(w, h)| (w > 0.0 && h > 0.0).then_some(w / h));
+    s.aspect_ratio_auto = has_auto;
+    if let Some(components) = components {
+        s.rare_mut().aspect_ratio_components = Some(components);
+    } else if let Some(rare) = s.rare.as_mut() {
+        rare.aspect_ratio_components = None;
+    }
 }
 
 fn copy_object_fit(d: &mut ComputedStyle, s: &ComputedStyle) {
@@ -7614,6 +8068,12 @@ fn copy_object_position(d: &mut ComputedStyle, s: &ComputedStyle) {
 }
 fn copy_aspect_ratio(d: &mut ComputedStyle, s: &ComputedStyle) {
     d.aspect_ratio = s.aspect_ratio;
+    d.aspect_ratio_auto = s.aspect_ratio_auto;
+    if let Some(components) = s.rare().aspect_ratio_components {
+        d.rare_mut().aspect_ratio_components = Some(components);
+    } else if let Some(rare) = d.rare.as_mut() {
+        rare.aspect_ratio_components = None;
+    }
 }
 
 // ── Transform / filter ──────────────────────────────────────────────────────
@@ -7657,7 +8117,9 @@ fn apply_transform_box(s: &mut ComputedStyle, v: &str) {
     );
 }
 fn apply_transform_origin(s: &mut ComputedStyle, v: &str) {
-    s.rare_mut().transform_origin = Some(super::parse_transform_origin(v));
+    if let Some(origin) = super::transform_parse::parse_transform_origin_checked(v) {
+        s.rare_mut().transform_origin = Some(std::sync::Arc::new(origin));
+    }
 }
 fn apply_transform_style_3d(s: &mut ComputedStyle, v: &str) {
     apply_keyword_list(&mut s.transform_style_3d, v, &["flat", "preserve-3d"]);
@@ -7668,19 +8130,10 @@ fn apply_perspective(s: &mut ComputedStyle, v: &str) {
         s.perspective = value.to_string();
     }
 }
-fn is_perspective_origin_component(v: &str) -> bool {
-    matches!(v, "left" | "center" | "right" | "top" | "bottom") || parse_length_checked(v).is_some()
-}
 fn apply_perspective_origin(s: &mut ComputedStyle, v: &str) {
     let value = v.trim();
-    let parts: Vec<&str> = value.split_whitespace().collect();
-    if !parts.is_empty()
-        && parts.len() <= 2
-        && parts
-            .iter()
-            .all(|part| is_perspective_origin_component(part))
-    {
-        s.perspective_origin = value.to_string();
+    if let Some((x, y)) = parse_object_position_pair(value) {
+        s.rare_mut().perspective_origin = Some(std::sync::Arc::new([x, y]));
     }
 }
 fn apply_backface_visibility(s: &mut ComputedStyle, v: &str) {
@@ -7726,7 +8179,7 @@ fn copy_perspective(d: &mut ComputedStyle, s: &ComputedStyle) {
     d.perspective = s.perspective.clone();
 }
 fn copy_perspective_origin(d: &mut ComputedStyle, s: &ComputedStyle) {
-    d.perspective_origin = s.perspective_origin.clone();
+    d.rare_mut().perspective_origin = s.rare().perspective_origin.clone();
 }
 fn copy_backface_visibility(d: &mut ComputedStyle, s: &ComputedStyle) {
     d.backface_visibility = s.backface_visibility.clone();
@@ -7742,28 +8195,20 @@ fn copy_backdrop_filter(d: &mut ComputedStyle, s: &ComputedStyle) {
 // ── Transition / animation ──────────────────────────────────────────────────
 
 fn apply_transition(s: &mut ComputedStyle, v: &str) {
-    s.rare_mut().transitions = super::parse_transition_shorthand(v);
-}
-fn ensure_transition(s: &mut ComputedStyle) {
-    if s.rare().transitions.is_empty() {
-        s.rare_mut().transitions.push(ParsedTransition {
-            property: "all".to_string(),
-            duration_ms: 0.0,
-            delay_ms: 0.0,
-            timing_fn: EasingFn::Ease,
-            allow_discrete: false,
-        });
-    }
+    let Some(transitions) = super::animation::parse_transition_checked(v) else { return; };
+    let longhands = TransitionLonghands::from_transitions(&transitions);
+    let rare = s.rare_mut();
+    rare.transitions = longhands.transitions();
+    rare.transition_longhands = Some(Box::new(longhands));
 }
 
-fn default_transition() -> ParsedTransition {
-    ParsedTransition {
-        property: "all".to_string(),
-        duration_ms: 0.0,
-        delay_ms: 0.0,
-        timing_fn: EasingFn::Ease,
-        allow_discrete: false,
-    }
+fn set_transition_longhand(s: &mut ComputedStyle, field: TransitionLonghand, values: &[ParsedTransition]) {
+    let rare = s.rare_mut();
+    let longhands = rare.transition_longhands.get_or_insert_with(|| {
+        Box::new(TransitionLonghands::from_transitions(&rare.transitions))
+    });
+    longhands.set(field, values);
+    rare.transitions = longhands.transitions();
 }
 
 fn transition_list_values(v: &str) -> Vec<&str> {
@@ -7774,116 +8219,94 @@ fn transition_list_values(v: &str) -> Vec<&str> {
         .collect()
 }
 
-fn resize_transitions(s: &mut ComputedStyle, len: usize) {
-    let len = len.max(1);
-    let transitions = &mut s.rare_mut().transitions;
-    if transitions.is_empty() {
-        transitions.push(default_transition());
-    }
-    while transitions.len() < len {
-        let next = transitions
-            .last()
-            .cloned()
-            .unwrap_or_else(default_transition);
-        transitions.push(next);
-    }
-    transitions.truncate(len);
+macro_rules! transition_longhand {
+    ($apply:ident, $copy:ident, $field:ident, $member:ident, $parse:expr) => {
+        fn $apply(s: &mut ComputedStyle, v: &str) {
+            let values = transition_list_values(v);
+            if values.is_empty() { return; }
+            let values = values.into_iter().map(|value| ParsedTransition {
+                $member: ($parse)(value), ..Default::default()
+            }).collect::<Vec<_>>();
+            set_transition_longhand(s, TransitionLonghand::$field, &values);
+        }
+        fn $copy(d: &mut ComputedStyle, s: &ComputedStyle) {
+            copy_transition_longhand(d, s, TransitionLonghand::$field);
+        }
+    };
 }
-
 fn apply_transition_property(s: &mut ComputedStyle, v: &str) {
-    let values = transition_list_values(v);
-    if values
-        .iter()
-        .any(|value| value.eq_ignore_ascii_case("none"))
-    {
-        s.rare_mut().transitions.clear();
-        return;
-    }
-    resize_transitions(s, values.len());
-    for (idx, tr) in s.rare_mut().transitions.iter_mut().enumerate() {
-        tr.property = values.get(idx).copied().unwrap_or("all").to_string();
-    }
+    let Some(properties) = super::animation::parse_transition_property_list(v) else { return; };
+    let values = properties.into_iter().map(|property| ParsedTransition {
+        property, ..Default::default()
+    }).collect::<Vec<_>>();
+    set_transition_longhand(s, TransitionLonghand::Property, &values);
 }
-fn apply_transition_duration(s: &mut ComputedStyle, v: &str) {
-    let values = transition_list_values(v);
-    if values.is_empty() {
-        ensure_transition(s);
-        return;
-    }
-    resize_transitions(s, s.rare().transitions.len().max(values.len()));
-    for (idx, tr) in s.rare_mut().transitions.iter_mut().enumerate() {
-        let value = values[idx % values.len()];
-        tr.duration_ms = super::parse_time_ms(value).unwrap_or(0.0);
-    }
+fn copy_transition_property(d: &mut ComputedStyle, s: &ComputedStyle) {
+    copy_transition_longhand(d, s, TransitionLonghand::Property);
 }
-fn apply_transition_timing_function(s: &mut ComputedStyle, v: &str) {
-    let values = transition_list_values(v);
-    if values.is_empty() {
-        ensure_transition(s);
-        return;
-    }
-    resize_transitions(s, s.rare().transitions.len().max(values.len()));
-    for (idx, tr) in s.rare_mut().transitions.iter_mut().enumerate() {
-        tr.timing_fn = super::parse_easing(values[idx % values.len()]);
-    }
+macro_rules! time_longhand {
+    ($apply:ident, $copy:ident, $parsed:ident, $set:ident, $copy_values:ident, $field:path, $member:ident, $nonnegative:expr) => {
+        fn $apply(s: &mut ComputedStyle, v: &str) {
+            let Some(times) = super::animation::parse_time_list(v, $nonnegative) else { return; };
+            let values = times.into_iter().map(|time| $parsed {
+                $member: time, ..Default::default()
+            }).collect::<Vec<_>>();
+            $set(s, $field, &values);
+        }
+        fn $copy(d: &mut ComputedStyle, s: &ComputedStyle) {
+            $copy_values(d, s, $field);
+        }
+    };
 }
-fn apply_transition_delay(s: &mut ComputedStyle, v: &str) {
-    let values = transition_list_values(v);
-    if values.is_empty() {
-        ensure_transition(s);
-        return;
-    }
-    resize_transitions(s, s.rare().transitions.len().max(values.len()));
-    for (idx, tr) in s.rare_mut().transitions.iter_mut().enumerate() {
-        tr.delay_ms = super::parse_time_ms(values[idx % values.len()]).unwrap_or(0.0);
-    }
+time_longhand!(apply_transition_duration, copy_transition_duration, ParsedTransition,
+    set_transition_longhand, copy_transition_longhand, TransitionLonghand::Duration, duration_ms, true);
+time_longhand!(apply_transition_delay, copy_transition_delay, ParsedTransition,
+    set_transition_longhand, copy_transition_longhand, TransitionLonghand::Delay, delay_ms, false);
+macro_rules! easing_longhand {
+    ($apply:ident, $copy:ident, $parsed:ident, $set:ident, $copy_values:ident, $field:path) => {
+        fn $apply(s: &mut ComputedStyle, v: &str) {
+            let Some(easings) = super::animation::parse_easing_list(v) else { return; };
+            let values = easings.into_iter().map(|timing_fn| $parsed {
+                timing_fn, ..Default::default()
+            }).collect::<Vec<_>>();
+            $set(s, $field, &values);
+        }
+        fn $copy(d: &mut ComputedStyle, s: &ComputedStyle) {
+            $copy_values(d, s, $field);
+        }
+    };
 }
-fn apply_transition_behavior(s: &mut ComputedStyle, v: &str) {
-    let values = transition_list_values(v);
-    if values.is_empty() {
-        ensure_transition(s);
-        return;
-    }
-    resize_transitions(s, s.rare().transitions.len().max(values.len()));
-    for (idx, tr) in s.rare_mut().transitions.iter_mut().enumerate() {
-        tr.allow_discrete = values[idx % values.len()] == "allow-discrete";
-    }
+easing_longhand!(apply_transition_timing_function, copy_transition_timing_function, ParsedTransition,
+    set_transition_longhand, copy_transition_longhand, TransitionLonghand::TimingFunction);
+transition_longhand!(apply_transition_behavior, copy_transition_behavior, Behavior, allow_discrete,
+    |value: &str| value == "allow-discrete");
+
+fn copy_transition_longhand(d: &mut ComputedStyle, s: &ComputedStyle, field: TransitionLonghand) {
+    let fallback;
+    let longhands = if let Some(longhands) = &s.rare().transition_longhands {
+        longhands
+    } else {
+        fallback = TransitionLonghands::from_transitions(&s.rare().transitions);
+        &fallback
+    };
+    set_transition_longhand(d, field, longhands.values(field));
 }
 
 fn apply_animation(s: &mut ComputedStyle, v: &str) {
-    s.rare_mut().animations = super::parse_animation_shorthand(v);
+    let Some(animations) = super::animation::parse_animation_checked(v) else { return; };
+    let mut longhands = AnimationLonghands::from_animations(&animations);
+    longhands.set(AnimationLonghand::Composition, &[ParsedAnimation::default()]);
+    let rare = s.rare_mut();
+    rare.animations = animations;
+    rare.animation_longhands = Some(Box::new(longhands));
 }
-fn ensure_animation(s: &mut ComputedStyle) {
-    if s.rare().animations.is_empty() {
-        s.rare_mut().animations.push(default_animation());
-    }
-}
-
-fn default_animation() -> ParsedAnimation {
-    ParsedAnimation {
-        name: String::new(),
-        duration_ms: 0.0,
-        delay_ms: 0.0,
-        timing_fn: EasingFn::Ease,
-        iteration_count: 1.0,
-        direction: AnimDirection::Normal,
-        fill_mode: FillMode::None,
-        play_state_paused: false,
-        composition: AnimationComposition::Replace,
-    }
-}
-
-fn resize_animations(s: &mut ComputedStyle, len: usize) {
-    let len = len.max(1);
-    let animations = &mut s.rare_mut().animations;
-    if animations.is_empty() {
-        animations.push(default_animation());
-    }
-    while animations.len() < len {
-        let next = animations.last().cloned().unwrap_or_else(default_animation);
-        animations.push(next);
-    }
-    animations.truncate(len);
+fn set_animation_longhand(s: &mut ComputedStyle, field: AnimationLonghand, values: &[ParsedAnimation]) {
+    let rare = s.rare_mut();
+    let longhands = rare.animation_longhands.get_or_insert_with(|| {
+        Box::new(AnimationLonghands::from_animations(&rare.animations))
+    });
+    longhands.set(field, values);
+    rare.animations = longhands.animations();
 }
 
 fn parse_animation_iteration_count(value: &str) -> f32 {
@@ -7935,113 +8358,150 @@ fn apply_animation_name(s: &mut ComputedStyle, v: &str) {
     else {
         return;
     };
-    resize_animations(s, values.len());
-    for (idx, anim) in s.rare_mut().animations.iter_mut().enumerate() {
-        anim.name = names.get(idx).cloned().unwrap_or_default();
-    }
+    if names.is_empty() { return; }
+    let values = names.into_iter().map(|name| ParsedAnimation { name, ..Default::default() }).collect::<Vec<_>>();
+    set_animation_longhand(s, AnimationLonghand::Name, &values);
 }
-fn apply_animation_duration(s: &mut ComputedStyle, v: &str) {
-    let values = transition_list_values(v);
-    if values.is_empty() {
-        ensure_animation(s);
-        return;
-    }
-    resize_animations(s, s.rare().animations.len().max(values.len()));
-    for (idx, anim) in s.rare_mut().animations.iter_mut().enumerate() {
-        anim.duration_ms = super::parse_time_ms(values[idx % values.len()]).unwrap_or(0.0);
-    }
+
+macro_rules! animation_longhand {
+    ($apply:ident, $copy:ident, $field:ident, $member:ident, $parse:expr) => {
+        fn $apply(s: &mut ComputedStyle, v: &str) {
+            let values = transition_list_values(v);
+            if values.is_empty() { return; }
+            let values = values.into_iter().map(|value| ParsedAnimation {
+                $member: ($parse)(value), ..Default::default()
+            }).collect::<Vec<_>>();
+            set_animation_longhand(s, AnimationLonghand::$field, &values);
+        }
+        fn $copy(d: &mut ComputedStyle, s: &ComputedStyle) {
+            copy_animation_longhand(d, s, AnimationLonghand::$field);
+        }
+    };
 }
-fn apply_animation_timing_function(s: &mut ComputedStyle, v: &str) {
-    let values = transition_list_values(v);
-    if values.is_empty() {
-        ensure_animation(s);
-        return;
-    }
-    resize_animations(s, s.rare().animations.len().max(values.len()));
-    for (idx, anim) in s.rare_mut().animations.iter_mut().enumerate() {
-        anim.timing_fn = super::parse_easing(values[idx % values.len()]);
-    }
+time_longhand!(apply_animation_duration, copy_animation_duration, ParsedAnimation,
+    set_animation_longhand, copy_animation_longhand, AnimationLonghand::Duration, duration_ms, true);
+time_longhand!(apply_animation_delay, copy_animation_delay, ParsedAnimation,
+    set_animation_longhand, copy_animation_longhand, AnimationLonghand::Delay, delay_ms, false);
+easing_longhand!(apply_animation_timing_function, copy_animation_timing_function, ParsedAnimation,
+    set_animation_longhand, copy_animation_longhand, AnimationLonghand::TimingFunction);
+animation_longhand!(apply_animation_iteration_count, copy_animation_iteration_count, IterationCount, iteration_count, parse_animation_iteration_count);
+animation_longhand!(apply_animation_direction, copy_animation_direction, Direction, direction, parse_animation_direction);
+animation_longhand!(apply_animation_fill_mode, copy_animation_fill_mode, FillMode, fill_mode, parse_animation_fill_mode);
+animation_longhand!(apply_animation_play_state, copy_animation_play_state, PlayState, play_state_paused,
+    |value: &str| value == "paused");
+animation_longhand!(apply_animation_composition, copy_animation_composition, Composition, composition, parse_animation_composition);
+
+fn copy_animation_name(d: &mut ComputedStyle, s: &ComputedStyle) {
+    copy_animation_longhand(d, s, AnimationLonghand::Name);
 }
-fn apply_animation_delay(s: &mut ComputedStyle, v: &str) {
-    let values = transition_list_values(v);
-    if values.is_empty() {
-        ensure_animation(s);
-        return;
-    }
-    resize_animations(s, s.rare().animations.len().max(values.len()));
-    for (idx, anim) in s.rare_mut().animations.iter_mut().enumerate() {
-        anim.delay_ms = super::parse_time_ms(values[idx % values.len()]).unwrap_or(0.0);
-    }
-}
-fn apply_animation_iteration_count(s: &mut ComputedStyle, v: &str) {
-    let values = transition_list_values(v);
-    if values.is_empty() {
-        ensure_animation(s);
-        return;
-    }
-    resize_animations(s, s.rare().animations.len().max(values.len()));
-    for (idx, anim) in s.rare_mut().animations.iter_mut().enumerate() {
-        anim.iteration_count = parse_animation_iteration_count(values[idx % values.len()]);
-    }
-}
-fn apply_animation_direction(s: &mut ComputedStyle, v: &str) {
-    let values = transition_list_values(v);
-    if values.is_empty() {
-        ensure_animation(s);
-        return;
-    }
-    resize_animations(s, s.rare().animations.len().max(values.len()));
-    for (idx, anim) in s.rare_mut().animations.iter_mut().enumerate() {
-        anim.direction = parse_animation_direction(values[idx % values.len()]);
-    }
-}
-fn apply_animation_fill_mode(s: &mut ComputedStyle, v: &str) {
-    let values = transition_list_values(v);
-    if values.is_empty() {
-        ensure_animation(s);
-        return;
-    }
-    resize_animations(s, s.rare().animations.len().max(values.len()));
-    for (idx, anim) in s.rare_mut().animations.iter_mut().enumerate() {
-        anim.fill_mode = parse_animation_fill_mode(values[idx % values.len()]);
-    }
-}
-fn apply_animation_play_state(s: &mut ComputedStyle, v: &str) {
-    let values = transition_list_values(v);
-    if values.is_empty() {
-        ensure_animation(s);
-        return;
-    }
-    resize_animations(s, s.rare().animations.len().max(values.len()));
-    for (idx, anim) in s.rare_mut().animations.iter_mut().enumerate() {
-        anim.play_state_paused = values[idx % values.len()] == "paused";
-    }
-}
-fn apply_animation_composition(s: &mut ComputedStyle, v: &str) {
-    let values = transition_list_values(v);
-    if values.is_empty() {
-        ensure_animation(s);
-        return;
-    }
-    resize_animations(s, s.rare().animations.len().max(values.len()));
-    for (idx, anim) in s.rare_mut().animations.iter_mut().enumerate() {
-        anim.composition = parse_animation_composition(values[idx % values.len()]);
-    }
+
+fn copy_animation_longhand(d: &mut ComputedStyle, s: &ComputedStyle, field: AnimationLonghand) {
+    let fallback;
+    let longhands = if let Some(longhands) = &s.rare().animation_longhands {
+        longhands
+    } else {
+        fallback = AnimationLonghands::from_animations(&s.rare().animations);
+        &fallback
+    };
+    set_animation_longhand(d, field, longhands.values(field));
 }
 fn apply_will_change(s: &mut ComputedStyle, v: &str) {
+    let mut filter_containing_block = false;
+    let Some((transform, stacking)) = for_each_will_change_name(v, |name| {
+        filter_containing_block |= name.eq_ignore_ascii_case("filter")
+            || name.eq_ignore_ascii_case("backdrop-filter");
+    }) else {
+        return;
+    };
     s.will_change = v.to_string();
-    s.will_change_transform = v.contains("transform");
+    s.will_change_transform = transform;
+    if stacking || s.rare().will_change_stacking {
+        s.rare_mut().will_change_stacking = stacking;
+    }
+    if filter_containing_block || s.rare().will_change_filter_containing_block {
+        s.rare_mut().will_change_filter_containing_block = filter_containing_block;
+    }
+}
+
+pub(super) fn parse_will_change_hints(value: &str) -> Option<(bool, bool)> {
+    for_each_will_change_name(value, |_| {})
+}
+
+pub(crate) fn for_each_will_change_name(
+    value: &str,
+    mut visit: impl FnMut(&str),
+) -> Option<(bool, bool)> {
+    let normalized = super::syntax::normalize_input(value);
+    let mut source = normalized.trim();
+    if source.eq_ignore_ascii_case("auto") {
+        visit("auto");
+        return Some((false, false));
+    }
+    let mut transform = false;
+    let mut stacking = false;
+    let mut first = true;
+    loop {
+        let (name, consumed, function) = super::syntax::name_token(source)?;
+        if first
+            && !function
+            && name.eq_ignore_ascii_case("auto")
+            && source[consumed..].trim().is_empty()
+        {
+            visit("auto");
+            return Some((false, false));
+        }
+        if function
+            || [
+                "auto",
+                "none",
+                "all",
+                "will-change",
+                "initial",
+                "inherit",
+                "unset",
+                "revert",
+                "revert-layer",
+                "default",
+            ]
+            .iter()
+            .any(|keyword| name.eq_ignore_ascii_case(keyword))
+        {
+            return None;
+        }
+        transform |= ["transform", "translate", "rotate", "scale"]
+            .iter()
+            .any(|property| name.eq_ignore_ascii_case(property));
+        stacking |= ["opacity", "isolation", "mix-blend-mode", "z-index", "clip-path",
+            "filter", "backdrop-filter"]
+            .iter()
+            .any(|property| name.eq_ignore_ascii_case(property));
+        visit(&name);
+        source = source[consumed..].trim_start();
+        if source.is_empty() {
+            return Some((transform, stacking));
+        }
+        source = source.strip_prefix(',')?.trim_start();
+        first = false;
+    }
 }
 
 fn copy_transition(d: &mut ComputedStyle, s: &ComputedStyle) {
     d.rare_mut().transitions = s.rare().transitions.clone();
+    d.rare_mut().transition_longhands = s.rare().transition_longhands.clone();
 }
 fn copy_animation(d: &mut ComputedStyle, s: &ComputedStyle) {
     d.rare_mut().animations = s.rare().animations.clone();
+    d.rare_mut().animation_longhands = s.rare().animation_longhands.clone();
 }
 fn copy_will_change(d: &mut ComputedStyle, s: &ComputedStyle) {
     d.will_change = s.will_change.clone();
     d.will_change_transform = s.will_change_transform;
+    if s.rare().will_change_stacking || d.rare().will_change_stacking {
+        d.rare_mut().will_change_stacking = s.rare().will_change_stacking;
+    }
+    if s.rare().will_change_filter_containing_block || d.rare().will_change_filter_containing_block {
+        d.rare_mut().will_change_filter_containing_block = s.rare().will_change_filter_containing_block;
+    }
 }
 
 // ── Unicode-bidi & writing ──────────────────────────────────────────────────
@@ -8097,7 +8557,7 @@ fn copy_text_orientation(d: &mut ComputedStyle, s: &ComputedStyle) {
     d.text_orientation = s.text_orientation;
 }
 fn copy_text_combine_upright(d: &mut ComputedStyle, s: &ComputedStyle) {
-    d.text_combine_upright = s.text_combine_upright.clone();
+    d.text_combine_upright.clone_from(&s.text_combine_upright);
 }
 
 // ── Hyphens / tab-size / text extras ────────────────────────────────────────
@@ -8170,14 +8630,16 @@ fn apply_scrollbar_color(s: &mut ComputedStyle, v: &str) {
     }
 }
 fn apply_scrollbar_width(s: &mut ComputedStyle, v: &str) {
-    apply_keyword_list(&mut s.scrollbar_width, v, &["auto", "thin", "none"]);
+    if let Some(value) = super::value_parse::parse_scrollbar_width(v) {
+        s.scrollbar_width.clear();
+        s.scrollbar_width.push_str(value);
+    }
 }
 fn apply_scrollbar_gutter(s: &mut ComputedStyle, v: &str) {
-    apply_keyword_list(
-        &mut s.scrollbar_gutter,
-        v,
-        &["auto", "stable", "both-edges"],
-    );
+    if let Some(value) = super::value_parse::parse_scrollbar_gutter(v) {
+        s.scrollbar_gutter.clear();
+        s.scrollbar_gutter.push_str(value);
+    }
 }
 fn apply_caret_color(s: &mut ComputedStyle, v: &str) {
     s.caret_color = if v == "auto" { None } else { parse_color(v) };
@@ -8200,30 +8662,88 @@ fn copy_caret_color(d: &mut ComputedStyle, s: &ComputedStyle) {
 // ── Quotes ──────────────────────────────────────────────────────────────────
 
 fn apply_quotes(s: &mut ComputedStyle, v: &str) {
-    let mut rest = v.trim();
-    if rest.eq_ignore_ascii_case("auto") {
-        s.rare_mut().quotes = None;
-        return;
-    }
-    if rest.eq_ignore_ascii_case("none") {
-        s.rare_mut().quotes = Some(Vec::new());
-        return;
-    }
-    let mut pairs = Vec::new();
-    while !rest.is_empty() {
-        let Some((text, tail)) = super::apply::consume_css_string(rest) else {
-            return;
-        };
-        pairs.push(text);
-        rest = tail.trim_start();
-    }
-    if !pairs.is_empty() && pairs.len() % 2 == 0 {
-        s.rare_mut().quotes = Some(pairs);
-    }
+    let Some(value) = super::value_parse::parse_quotes(v) else { return; };
+    s.rare_mut().quotes = value;
 }
 
 fn copy_quotes(d: &mut ComputedStyle, s: &ComputedStyle) {
-    d.rare_mut().quotes = s.rare().quotes.clone();
+    if !d.rare().quotes.is_auto() || !s.rare().quotes.is_auto() {
+        d.rare_mut().quotes = s.rare().quotes.clone();
+    }
+}
+
+#[cfg(test)]
+mod cold_inheritance_tests {
+    use super::*;
+    use crate::types::{CssLength, RareStyle};
+
+    #[test]
+    fn default_inheritance_keeps_rare_storage_unallocated() {
+        let parent = ComputedStyle::default();
+        let mut allocations = 0;
+        for _ in 0..5111 {
+            let mut child = ComputedStyle::default();
+            child.inherit_from(&parent);
+            allocations += usize::from(child.rare.is_some());
+            assert_eq!(child.rare(), parent.rare());
+        }
+        assert_eq!(allocations, 0, "previous unconditional callbacks allocated once per child");
+        // An unrelated authored rare property on the parent does not inherit.
+        let mut parent = parent;
+        parent.rare_mut().content = "not inherited".into();
+        let mut child = ComputedStyle::default();
+        child.inherit_from(&parent);
+        assert!(child.rare.is_none());
+    }
+
+    #[test]
+    fn authored_rare_values_copy_and_default_parent_clears_stale_values() {
+        let mut parent = ComputedStyle::default();
+        parent.rare_mut().svg_stroke_width = Some(CssLength::Px(3.0));
+        parent.rare_mut().font_variation_settings = vec![("wght".into(), 600.0)];
+        parent.rare_mut().font_feature_settings = vec![("liga".into(), 0)];
+        parent.rare_mut().quotes = CssQuotes::Pairs(vec!["open".into(), "close".into()].into());
+        parent.small_caps = true;
+        let mut child = ComputedStyle::default();
+        child.inherit_from(&parent);
+        assert_eq!(child.rare(), parent.rare());
+        if let (CssQuotes::Pairs(source), CssQuotes::Pairs(inherited)) =
+            (&parent.rare().quotes, &child.rare().quotes)
+        {
+            assert!(std::sync::Arc::ptr_eq(source, inherited),
+                "inherited quote strings share immutable storage");
+        } else {
+            panic!("explicit quote pairs must retain their typed identity");
+        }
+        assert!(child.small_caps);
+        child.rare_mut().content = "retained non-inherited field".into();
+        child.inherit_from(&ComputedStyle::default());
+        assert_eq!(child.rare().svg_stroke_width, None);
+        assert!(child.rare().font_variation_settings.is_empty());
+        assert!(child.rare().font_feature_settings.is_empty());
+        assert_eq!(child.rare().quotes, CssQuotes::Auto);
+        assert!(!child.small_caps);
+        assert_eq!(child.rare().content, "retained non-inherited field");
+    }
+
+    #[test]
+    fn copy_callbacks_preserve_explicit_empty_quotes_and_existing_storage() {
+        let mut source = ComputedStyle::default();
+        source.rare_mut().quotes = CssQuotes::None;
+        let mut child = ComputedStyle::default();
+        copy_quotes(&mut child, &source);
+        assert_eq!(child.rare().quotes, CssQuotes::None, "quotes:none is not quotes:auto");
+        for &id in &[PropertyId::StrokeWidth, PropertyId::FontVariationSettings,
+            PropertyId::FontFeatureSettings, PropertyId::Quotes]
+        {
+            let mut dst = ComputedStyle::default();
+            dst.rare = Some(Box::new(RareStyle::default()));
+            let storage = dst.rare.as_deref().unwrap() as *const RareStyle;
+            (get(id).copy)(&mut dst, &ComputedStyle::default());
+            assert_eq!(dst.rare.as_deref().unwrap() as *const RareStyle, storage);
+            assert_eq!(dst.rare(), &RareStyle::default());
+        }
+    }
 }
 
 // ── Container queries ───────────────────────────────────────────────────────
@@ -8529,7 +9049,9 @@ fn parse_clip_nonnegative_length(value: &str) -> Option<CssLength> {
     let length = parse_clip_path_length(value)?;
     let negative = matches!(&length,
         CssLength::Px(v) | CssLength::Em(v) | CssLength::Rem(v) | CssLength::Percent(v)
+        | CssLength::FontRelative(v, _)
         | CssLength::Vw(v) | CssLength::Vh(v) | CssLength::Vmin(v) | CssLength::Vmax(v)
+        | CssLength::LogicalViewport(v, _)
         | CssLength::Cqw(v) | CssLength::Cqh(v) | CssLength::Cqi(v) | CssLength::Cqb(v)
         | CssLength::Cqmin(v) | CssLength::Cqmax(v) if *v < 0.0);
     (!negative).then_some(length)
@@ -8826,40 +9348,26 @@ fn copy_shape_margin(d: &mut ComputedStyle, s: &ComputedStyle) {
 // ── Break / page-break ──────────────────────────────────────────────────────
 
 fn apply_break_before(s: &mut ComputedStyle, v: &str) {
-    s.break_before = match v {
-        "always" | "page" => BreakValue::Always,
-        "column" => BreakValue::Column,
-        "avoid" => BreakValue::Avoid,
-        "left" => BreakValue::Left,
-        "right" => BreakValue::Right,
-        _ => BreakValue::Auto,
-    };
+    if let Some(value) = super::value_parse::parse_break_before_after(v, false) { s.break_before = value; }
 }
 fn apply_break_after(s: &mut ComputedStyle, v: &str) {
-    s.break_after = match v {
-        "always" | "page" => BreakValue::Always,
-        "column" => BreakValue::Column,
-        "avoid" => BreakValue::Avoid,
-        "left" => BreakValue::Left,
-        "right" => BreakValue::Right,
-        _ => BreakValue::Auto,
-    };
+    if let Some(value) = super::value_parse::parse_break_before_after(v, false) { s.break_after = value; }
 }
 fn apply_break_inside(s: &mut ComputedStyle, v: &str) {
-    s.break_inside = if v == "avoid" {
-        BreakInside::Avoid
-    } else {
-        BreakInside::Auto
-    };
+    if let Some(value) = super::value_parse::parse_break_inside(v, false) { s.break_inside = value; }
+}
+fn apply_page_break_before(s: &mut ComputedStyle, v: &str) {
+    if let Some(value) = super::value_parse::parse_break_before_after(v, true) { s.break_before = value; }
+}
+fn apply_page_break_after(s: &mut ComputedStyle, v: &str) {
+    if let Some(value) = super::value_parse::parse_break_before_after(v, true) { s.break_after = value; }
+}
+fn apply_page_break_inside(s: &mut ComputedStyle, v: &str) {
+    if let Some(value) = super::value_parse::parse_break_inside(v, true) { s.break_inside = value; }
 }
 fn apply_line_clamp(s: &mut ComputedStyle, v: &str) {
-    let value = v.trim();
-    if value == "none" {
-        s.line_clamp = None;
-    } else if let Ok(lines) = value.parse::<u32>() {
-        if lines > 0 {
-            s.line_clamp = Some(lines);
-        }
+    if let Some(lines) = super::value_parse::parse_line_clamp(v) {
+        s.line_clamp = lines;
     }
 }
 
@@ -8879,42 +9387,19 @@ fn copy_line_clamp(d: &mut ComputedStyle, s: &ComputedStyle) {
 // ── Multi-column ────────────────────────────────────────────────────────────
 
 fn apply_column_count(s: &mut ComputedStyle, v: &str) {
-    if v.eq_ignore_ascii_case("auto") {
-        s.column_count = None;
-    } else if let Some(n) = super::calc::parse_positive_integer(v) {
-        s.column_count = Some(n);
+    if let Some(count) = super::value_parse::parse_column_count(v) {
+        s.column_count = count;
     }
 }
 fn apply_column_width(s: &mut ComputedStyle, v: &str) {
-    s.column_width = parse_length(v);
+    if let Some(width) = super::value_parse::parse_column_width(v) {
+        s.column_width = width;
+    }
 }
 fn apply_columns(s: &mut ComputedStyle, v: &str) {
-    let tokens = super::split_css_shorthand_values(v);
-    if tokens.is_empty() || tokens.len() > 2 {
-        return;
-    }
-    let mut count = None;
-    let mut width = None;
-    for tok in tokens {
-        if tok.eq_ignore_ascii_case("auto") {
-            continue;
-        }
-        if let Some(n) = super::calc::parse_positive_integer(&tok) {
-            if count.replace(n).is_some() {
-                return;
-            }
-        } else if let Some(length) = parse_length_checked(&tok) {
-            if tok.parse::<f32>().is_ok_and(|number| number != 0.0)
-                || width.replace(length).is_some()
-            {
-                return;
-            }
-        } else {
-            return;
-        }
-    }
+    let Some((count, width)) = super::value_parse::parse_columns(v) else { return; };
     s.column_count = count;
-    s.column_width = width.unwrap_or(CssLength::Auto);
+    s.column_width = width;
 }
 fn apply_column_rule(s: &mut ComputedStyle, v: &str) {
     super::apply_border_side_shorthand(
@@ -9121,6 +9606,20 @@ fn apply_offset_path(s: &mut ComputedStyle, v: &str) {
 fn apply_field_sizing(s: &mut ComputedStyle, v: &str) {
     apply_keyword_list(&mut s.field_sizing, v, &["fixed", "content"]);
 }
+fn apply_slider_orientation(s: &mut ComputedStyle, v: &str) {
+    if let Some(value) = crate::types::SliderOrientation::parse(v)
+        && s.rare().slider_orientation != value
+    {
+        s.rare_mut().slider_orientation = value;
+    }
+}
+
+fn copy_slider_orientation(d: &mut ComputedStyle, s: &ComputedStyle) {
+    if d.rare().slider_orientation != s.rare().slider_orientation {
+        d.rare_mut().slider_orientation = s.rare().slider_orientation;
+    }
+}
+
 fn apply_appearance(s: &mut ComputedStyle, v: &str) {
     apply_keyword_list(
         &mut s.appearance,
@@ -9163,7 +9662,7 @@ fn copy_mix_blend_mode(d: &mut ComputedStyle, s: &ComputedStyle) {
     d.mix_blend_mode = s.mix_blend_mode;
 }
 fn copy_interpolate_size(d: &mut ComputedStyle, s: &ComputedStyle) {
-    d.interpolate_size = s.interpolate_size.clone();
+    d.interpolate_size.clone_from(&s.interpolate_size);
 }
 fn copy_margin_trim(d: &mut ComputedStyle, s: &ComputedStyle) {
     d.margin_trim = s.margin_trim.clone();
@@ -9193,7 +9692,7 @@ fn copy_appearance(d: &mut ComputedStyle, s: &ComputedStyle) {
     d.appearance = s.appearance.clone();
 }
 fn copy_forced_color_adjust(d: &mut ComputedStyle, s: &ComputedStyle) {
-    d.forced_color_adjust = s.forced_color_adjust.clone();
+    d.forced_color_adjust.clone_from(&s.forced_color_adjust);
 }
 
 fn apply_color_scheme(s: &mut ComputedStyle, v: &str) {
@@ -9211,7 +9710,7 @@ fn apply_color_scheme(s: &mut ComputedStyle, v: &str) {
 }
 
 fn copy_color_scheme(d: &mut ComputedStyle, s: &ComputedStyle) {
-    d.color_scheme = s.color_scheme.clone();
+    d.color_scheme.clone_from(&s.color_scheme);
 }
 
 fn apply_forced_color_adjust(s: &mut ComputedStyle, v: &str) {
@@ -9294,67 +9793,122 @@ fn copy_content_visibility(d: &mut ComputedStyle, s: &ComputedStyle) {
 }
 
 fn apply_contain_intrinsic_size(s: &mut ComputedStyle, v: &str) {
-    let parts = split_top_level_whitespace(v);
-    let mut axes = Vec::with_capacity(2);
-    let mut index = 0;
-    while index < parts.len() && axes.len() < 2 {
-        let auto = parts[index] == "auto";
-        if auto {
-            index += 1;
-        }
-        let Some(token) = parts.get(index) else {
-            return;
-        };
-        let length = if *token == "none" {
-            CssLength::None
-        } else {
-            let Some(length) = parse_length_checked(token) else {
-                return;
+    let _ = apply_contain_intrinsic_declaration(s, PropertyId::ContainIntrinsicSize, v);
+}
+
+pub(crate) fn apply_contain_intrinsic_declaration(
+    s: &mut ComputedStyle,
+    id: PropertyId,
+    v: &str,
+) -> Option<bool> {
+    let axis = match id {
+        PropertyId::ContainIntrinsicWidth => LogicalSizeAxis::Width,
+        PropertyId::ContainIntrinsicHeight => LogicalSizeAxis::Height,
+        PropertyId::ContainIntrinsicInlineSize => LogicalSizeAxis::Inline,
+        PropertyId::ContainIntrinsicBlockSize => LogicalSizeAxis::Block,
+        PropertyId::ContainIntrinsicSize => {
+            let Some([(width, width_auto), (height, height_auto)]) =
+                super::value_parse::parse_contain_intrinsic_size(v)
+            else {
+                return Some(false);
             };
-            if length.is_auto()
-                || length.is_none()
-                || length.has_percentage()
-                || matches!(length, CssLength::Px(n) if n < 0.0)
-            {
-                return;
-            }
-            length
-        };
-        axes.push((length, auto));
-        index += 1;
-    }
-    if axes.is_empty() || index != parts.len() {
-        return;
-    }
-    let (width, width_auto) = axes[0].clone();
-    let (height, height_auto) = axes.get(1).cloned().unwrap_or_else(|| axes[0].clone());
-    s.contain_intrinsic_width = width;
-    s.contain_intrinsic_height = height;
-    if width_auto
-        || height_auto
-        || s.rare().contain_intrinsic_width_auto
-        || s.rare().contain_intrinsic_height_auto
-    {
-        let rare = s.rare_mut();
-        rare.contain_intrinsic_width_auto = width_auto;
-        rare.contain_intrinsic_height_auto = height_auto;
+            set_contain_intrinsic_axis(s, LogicalSizeAxis::Width, width, width_auto);
+            set_contain_intrinsic_axis(s, LogicalSizeAxis::Height, height, height_auto);
+            return Some(true);
+        }
+        _ => return None,
+    };
+    Some(apply_contain_intrinsic_axis(s, v, axis))
+}
+
+pub(crate) fn contain_intrinsic_axis(
+    s: &ComputedStyle,
+    axis: LogicalSizeAxis,
+) -> (&CssLength, bool) {
+    if axis.is_width(s.writing_mode) {
+        (
+            &s.contain_intrinsic_width,
+            s.rare().contain_intrinsic_width_auto,
+        )
+    } else {
+        (
+            &s.contain_intrinsic_height,
+            s.rare().contain_intrinsic_height_auto,
+        )
     }
 }
 
-fn copy_contain_intrinsic_size(d: &mut ComputedStyle, s: &ComputedStyle) {
-    d.contain_intrinsic_width = s.contain_intrinsic_width.clone();
-    d.contain_intrinsic_height = s.contain_intrinsic_height.clone();
-    let width_auto = s.rare().contain_intrinsic_width_auto;
-    let height_auto = s.rare().contain_intrinsic_height_auto;
-    if width_auto
-        || height_auto
-        || d.rare().contain_intrinsic_width_auto
-        || d.rare().contain_intrinsic_height_auto
-    {
-        let rare = d.rare_mut();
-        rare.contain_intrinsic_width_auto = width_auto;
-        rare.contain_intrinsic_height_auto = height_auto;
+pub(crate) fn set_contain_intrinsic_axis(
+    s: &mut ComputedStyle,
+    axis: LogicalSizeAxis,
+    length: CssLength,
+    auto: bool,
+) {
+    if axis.is_width(s.writing_mode) {
+        s.contain_intrinsic_width = length;
+        if s.rare().contain_intrinsic_width_auto != auto {
+            s.rare_mut().contain_intrinsic_width_auto = auto;
+        }
+    } else {
+        s.contain_intrinsic_height = length;
+        if s.rare().contain_intrinsic_height_auto != auto {
+            s.rare_mut().contain_intrinsic_height_auto = auto;
+        }
     }
+}
+
+fn apply_contain_intrinsic_axis(s: &mut ComputedStyle, value: &str, axis: LogicalSizeAxis) -> bool {
+    let Some((length, auto)) = super::value_parse::parse_contain_intrinsic_axis(value) else {
+        return false;
+    };
+    if matches!(axis, LogicalSizeAxis::Inline | LogicalSizeAxis::Block) {
+        s.rare_mut()
+            .logical_declarations
+            .push(LogicalDeclaration::ContainIntrinsicSize(axis, length, auto));
+    } else {
+        set_contain_intrinsic_axis(s, axis, length, auto);
+    }
+    true
+}
+
+fn copy_contain_intrinsic_axis(d: &mut ComputedStyle, s: &ComputedStyle, axis: LogicalSizeAxis) {
+    let (length, auto) = contain_intrinsic_axis(s, axis);
+    if matches!(axis, LogicalSizeAxis::Inline | LogicalSizeAxis::Block) {
+        d.rare_mut()
+            .logical_declarations
+            .push(LogicalDeclaration::ContainIntrinsicSize(
+                axis,
+                length.clone(),
+                auto,
+            ));
+    } else {
+        set_contain_intrinsic_axis(d, axis, length.clone(), auto);
+    }
+}
+
+fn apply_contain_intrinsic_width(s: &mut ComputedStyle, v: &str) {
+    apply_contain_intrinsic_axis(s, v, LogicalSizeAxis::Width);
+}
+fn apply_contain_intrinsic_height(s: &mut ComputedStyle, v: &str) {
+    apply_contain_intrinsic_axis(s, v, LogicalSizeAxis::Height);
+}
+fn apply_contain_intrinsic_inline_size(s: &mut ComputedStyle, v: &str) {
+    apply_contain_intrinsic_axis(s, v, LogicalSizeAxis::Inline);
+}
+fn apply_contain_intrinsic_block_size(s: &mut ComputedStyle, v: &str) {
+    apply_contain_intrinsic_axis(s, v, LogicalSizeAxis::Block);
+}
+fn copy_contain_intrinsic_width(d: &mut ComputedStyle, s: &ComputedStyle) {
+    copy_contain_intrinsic_axis(d, s, LogicalSizeAxis::Width);
+}
+fn copy_contain_intrinsic_height(d: &mut ComputedStyle, s: &ComputedStyle) {
+    copy_contain_intrinsic_axis(d, s, LogicalSizeAxis::Height);
+}
+fn copy_contain_intrinsic_inline_size(d: &mut ComputedStyle, s: &ComputedStyle) {
+    copy_contain_intrinsic_axis(d, s, LogicalSizeAxis::Inline);
+}
+fn copy_contain_intrinsic_block_size(d: &mut ComputedStyle, s: &ComputedStyle) {
+    copy_contain_intrinsic_axis(d, s, LogicalSizeAxis::Block);
 }
 
 // ── Scroll snap ─────────────────────────────────────────────────────────────
@@ -9403,48 +9957,42 @@ fn apply_scroll_snap_stop(s: &mut ComputedStyle, v: &str) {
     apply_keyword_list(&mut s.scroll_snap_stop, v, &["normal", "always"]);
 }
 fn apply_scroll_padding(s: &mut ComputedStyle, v: &str) {
-    super::apply_shorthand_4(
-        v,
-        &mut s.scroll_padding_top,
-        &mut s.scroll_padding_right,
-        &mut s.scroll_padding_bottom,
-        &mut s.scroll_padding_left,
-        parse_length,
-    );
+    let Some([top, right, bottom, left]) = super::scroll_spacing::shorthand(v, true) else { return; };
+    s.scroll_padding_top = top;
+    s.scroll_padding_right = right;
+    s.scroll_padding_bottom = bottom;
+    s.scroll_padding_left = left;
 }
 fn apply_scroll_padding_top(s: &mut ComputedStyle, v: &str) {
-    s.scroll_padding_top = parse_length(v);
+    if let Some(value) = super::scroll_spacing::padding(v) { s.scroll_padding_top = value; }
 }
 fn apply_scroll_padding_right(s: &mut ComputedStyle, v: &str) {
-    s.scroll_padding_right = parse_length(v);
+    if let Some(value) = super::scroll_spacing::padding(v) { s.scroll_padding_right = value; }
 }
 fn apply_scroll_padding_bottom(s: &mut ComputedStyle, v: &str) {
-    s.scroll_padding_bottom = parse_length(v);
+    if let Some(value) = super::scroll_spacing::padding(v) { s.scroll_padding_bottom = value; }
 }
 fn apply_scroll_padding_left(s: &mut ComputedStyle, v: &str) {
-    s.scroll_padding_left = parse_length(v);
+    if let Some(value) = super::scroll_spacing::padding(v) { s.scroll_padding_left = value; }
 }
 fn apply_scroll_margin(s: &mut ComputedStyle, v: &str) {
-    super::apply_shorthand_4(
-        v,
-        &mut s.scroll_margin_top,
-        &mut s.scroll_margin_right,
-        &mut s.scroll_margin_bottom,
-        &mut s.scroll_margin_left,
-        parse_length,
-    );
+    let Some([top, right, bottom, left]) = super::scroll_spacing::shorthand(v, false) else { return; };
+    s.scroll_margin_top = top;
+    s.scroll_margin_right = right;
+    s.scroll_margin_bottom = bottom;
+    s.scroll_margin_left = left;
 }
 fn apply_scroll_margin_top(s: &mut ComputedStyle, v: &str) {
-    s.scroll_margin_top = parse_length(v);
+    if let Some(value) = super::scroll_spacing::margin(v) { s.scroll_margin_top = value; }
 }
 fn apply_scroll_margin_right(s: &mut ComputedStyle, v: &str) {
-    s.scroll_margin_right = parse_length(v);
+    if let Some(value) = super::scroll_spacing::margin(v) { s.scroll_margin_right = value; }
 }
 fn apply_scroll_margin_bottom(s: &mut ComputedStyle, v: &str) {
-    s.scroll_margin_bottom = parse_length(v);
+    if let Some(value) = super::scroll_spacing::margin(v) { s.scroll_margin_bottom = value; }
 }
 fn apply_scroll_margin_left(s: &mut ComputedStyle, v: &str) {
-    s.scroll_margin_left = parse_length(v);
+    if let Some(value) = super::scroll_spacing::margin(v) { s.scroll_margin_left = value; }
 }
 
 fn copy_scroll_snap_type(d: &mut ComputedStyle, s: &ComputedStyle) {
@@ -9492,8 +10040,59 @@ fn copy_scroll_margin_left(d: &mut ComputedStyle, s: &ComputedStyle) {
 // `inset-inline-start` answered differently depending on whether `direction`
 // was declared above or below it. `finalize_logical` replays these in order,
 // once, with the final values.
+fn apply_scroll_padding_block_start(s: &mut ComputedStyle, v: &str) {
+    super::scroll_spacing::note(s, LogicalSlot::ScrollPaddingBlockStart, v, true);
+}
+fn apply_scroll_padding_block_end(s: &mut ComputedStyle, v: &str) {
+    super::scroll_spacing::note(s, LogicalSlot::ScrollPaddingBlockEnd, v, true);
+}
+fn apply_scroll_padding_block(s: &mut ComputedStyle, v: &str) {
+    super::scroll_spacing::note_pair(s, LogicalSlot::ScrollPaddingBlockStart,
+        LogicalSlot::ScrollPaddingBlockEnd, v, true);
+}
+fn apply_scroll_padding_inline_start(s: &mut ComputedStyle, v: &str) {
+    super::scroll_spacing::note(s, LogicalSlot::ScrollPaddingInlineStart, v, true);
+}
+fn apply_scroll_padding_inline_end(s: &mut ComputedStyle, v: &str) {
+    super::scroll_spacing::note(s, LogicalSlot::ScrollPaddingInlineEnd, v, true);
+}
+fn apply_scroll_padding_inline(s: &mut ComputedStyle, v: &str) {
+    super::scroll_spacing::note_pair(s, LogicalSlot::ScrollPaddingInlineStart,
+        LogicalSlot::ScrollPaddingInlineEnd, v, true);
+}
+fn apply_scroll_margin_block_start(s: &mut ComputedStyle, v: &str) {
+    super::scroll_spacing::note(s, LogicalSlot::ScrollMarginBlockStart, v, false);
+}
+fn apply_scroll_margin_block_end(s: &mut ComputedStyle, v: &str) {
+    super::scroll_spacing::note(s, LogicalSlot::ScrollMarginBlockEnd, v, false);
+}
+fn apply_scroll_margin_block(s: &mut ComputedStyle, v: &str) {
+    super::scroll_spacing::note_pair(s, LogicalSlot::ScrollMarginBlockStart,
+        LogicalSlot::ScrollMarginBlockEnd, v, false);
+}
+fn apply_scroll_margin_inline_start(s: &mut ComputedStyle, v: &str) {
+    super::scroll_spacing::note(s, LogicalSlot::ScrollMarginInlineStart, v, false);
+}
+fn apply_scroll_margin_inline_end(s: &mut ComputedStyle, v: &str) {
+    super::scroll_spacing::note(s, LogicalSlot::ScrollMarginInlineEnd, v, false);
+}
+fn apply_scroll_margin_inline(s: &mut ComputedStyle, v: &str) {
+    super::scroll_spacing::note_pair(s, LogicalSlot::ScrollMarginInlineStart,
+        LogicalSlot::ScrollMarginInlineEnd, v, false);
+}
+
 fn note_logical(s: &mut ComputedStyle, slot: LogicalSlot, v: &str) {
-    let l = parse_length(v);
+    let sizing = match slot {
+        LogicalSlot::InlineSize => Some(PropertyId::InlineSize),
+        LogicalSlot::BlockSize => Some(PropertyId::BlockSize),
+        LogicalSlot::MinInlineSize => Some(PropertyId::MinInlineSize),
+        LogicalSlot::MinBlockSize => Some(PropertyId::MinBlockSize),
+        LogicalSlot::MaxInlineSize => Some(PropertyId::MaxInlineSize),
+        LogicalSlot::MaxBlockSize => Some(PropertyId::MaxBlockSize),
+        _ => None,
+    };
+    let Some(l) = sizing.map_or_else(|| Some(parse_length(v)),
+        |id| super::value_parse::parse_sizing_length(id, v)) else { return; };
     s.rare_mut()
         .logical_declarations
         .push(LogicalDeclaration::Length(slot, l));
@@ -9598,7 +10197,7 @@ fn note_logical_border_style(s: &mut ComputedStyle, slot: LogicalBorderSlot, v: 
 }
 
 fn note_logical_border_color(s: &mut ComputedStyle, slot: LogicalBorderSlot, v: &str) {
-    if v.eq_ignore_ascii_case("currentcolor") {
+    if super::syntax::keyword_eq(v, "currentcolor") {
         note_logical_border(s, slot, None, None, None, true);
     } else if let Some(color) = parse_color(v) {
         note_logical_border(s, slot, None, None, Some(color), false);
@@ -9610,9 +10209,9 @@ fn note_logical_border_shorthand(s: &mut ComputedStyle, slot: LogicalBorderSlot,
     let mut style = BorderStyle::None;
     let mut color = Color::BLACK;
     super::apply_border_side_shorthand(v, &mut width, &mut style, &mut color);
-    let current_color = !split_top_level_whitespace(v)
+    let current_color = !super::syntax::split_component_tokens(v)
         .iter()
-        .any(|token| !token.eq_ignore_ascii_case("currentcolor") && parse_color(token).is_some());
+        .any(|token| !super::syntax::keyword_eq(token, "currentcolor") && parse_color(token).is_some());
     note_logical_border(
         s,
         slot,
@@ -9621,6 +10220,39 @@ fn note_logical_border_shorthand(s: &mut ComputedStyle, slot: LogicalBorderSlot,
         Some(color),
         current_color,
     );
+}
+
+fn apply_logical_border_pair(s: &mut ComputedStyle, v: &str, id: PropertyId) {
+    if super::value_parse::border_declaration_valid(id, v) != Some(true) {
+        return;
+    }
+    let parts = super::syntax::split_component_tokens(v);
+    let longhands = get(id).longhands;
+    super::apply::apply_property_by_id_str(s, longhands[0], parts[0]);
+    super::apply::apply_property_by_id_str(
+        s,
+        longhands[1],
+        parts.get(1).copied().unwrap_or(parts[0]),
+    );
+}
+
+fn apply_border_block_width(s: &mut ComputedStyle, v: &str) {
+    apply_logical_border_pair(s, v, PropertyId::BorderBlockWidth);
+}
+fn apply_border_inline_width(s: &mut ComputedStyle, v: &str) {
+    apply_logical_border_pair(s, v, PropertyId::BorderInlineWidth);
+}
+fn apply_border_block_style(s: &mut ComputedStyle, v: &str) {
+    apply_logical_border_pair(s, v, PropertyId::BorderBlockStyle);
+}
+fn apply_border_inline_style(s: &mut ComputedStyle, v: &str) {
+    apply_logical_border_pair(s, v, PropertyId::BorderInlineStyle);
+}
+fn apply_border_block_color(s: &mut ComputedStyle, v: &str) {
+    apply_logical_border_pair(s, v, PropertyId::BorderBlockColor);
+}
+fn apply_border_inline_color(s: &mut ComputedStyle, v: &str) {
+    apply_logical_border_pair(s, v, PropertyId::BorderInlineColor);
 }
 
 fn apply_border_inline_start(s: &mut ComputedStyle, v: &str) {
@@ -9740,27 +10372,80 @@ fn apply_inset_inline(s: &mut ComputedStyle, v: &str) {
 // ── Place shorthands ────────────────────────────────────────────────────────
 
 fn apply_place_self(s: &mut ComputedStyle, v: &str) {
-    let parts: Vec<&str> = v.splitn(2, ' ').collect();
-    apply_align_self(s, parts.first().copied().unwrap_or(v));
-    apply_justify_self(s, parts.get(1).copied().unwrap_or(v));
+    apply_box_alignment(s, PropertyId::PlaceSelf, v);
 }
 fn apply_place_items(s: &mut ComputedStyle, v: &str) {
-    let parts: Vec<&str> = v.splitn(2, ' ').collect();
-    apply_align_items(s, parts.first().copied().unwrap_or(v));
-    apply_justify_items(s, parts.get(1).copied().unwrap_or(v));
+    apply_box_alignment(s, PropertyId::PlaceItems, v);
 }
 fn apply_place_content(s: &mut ComputedStyle, v: &str) {
-    let parts: Vec<&str> = v.splitn(2, ' ').collect();
-    apply_align_content(s, parts.first().copied().unwrap_or(v));
-    apply_justify_content(s, parts.get(1).copied().unwrap_or(v));
+    apply_box_alignment(s, PropertyId::PlaceContent, v);
 }
 
 // ── Accent color ────────────────────────────────────────────────────────────
 
-fn apply_accent_color(_s: &mut ComputedStyle, _v: &str) {
-    // ⛔ DOES NOTHING, deliberately. `accent-color` tints a control's own
-    // accent — a checkbox tick, a radio dot, a range thumb — and there is no
-    // field for it yet. Assigning it into `background_color` painted a solid
-    // block over the control and fought a real `background-color` in the same
-    // rule, which is worse than not supporting the property at all.
+fn apply_mask_type(s: &mut ComputedStyle, v: &str) {
+    if let Some(value) = crate::types::SvgMaskType::parse(v)
+        && s.rare().svg_mask_type != value {
+        s.rare_mut().svg_mask_type = value;
+    }
+}
+
+fn copy_mask_type(d: &mut ComputedStyle, s: &ComputedStyle) {
+    if d.rare().svg_mask_type != s.rare().svg_mask_type {
+        d.rare_mut().svg_mask_type = s.rare().svg_mask_type;
+    }
+}
+
+fn apply_box_decoration_break(s: &mut ComputedStyle, v: &str) {
+    if let Some(value) = crate::types::BoxDecorationBreak::parse(v)
+        && s.rare().box_decoration_break != value
+    {
+        s.rare_mut().box_decoration_break = value;
+    }
+}
+
+fn copy_box_decoration_break(d: &mut ComputedStyle, s: &ComputedStyle) {
+    if d.rare().box_decoration_break != s.rare().box_decoration_break {
+        d.rare_mut().box_decoration_break = s.rare().box_decoration_break;
+    }
+}
+
+fn apply_image_rendering(s: &mut ComputedStyle, v: &str) {
+    if let Some(mode) = crate::types::ImageRendering::parse(v)
+        && s.rare().image_rendering != mode
+    { s.rare_mut().image_rendering = mode; }
+}
+
+fn copy_image_rendering(d: &mut ComputedStyle, s: &ComputedStyle) {
+    if d.rare().image_rendering != s.rare().image_rendering {
+        d.rare_mut().image_rendering = s.rare().image_rendering;
+    }
+}
+
+fn apply_accent_color(s: &mut ComputedStyle, v: &str) {
+    let current = super::syntax::keyword_eq(v, "currentcolor");
+    let color = if v.eq_ignore_ascii_case("auto") {
+        None
+    } else if current {
+        Some(Color::BLACK)
+    } else if let Some(color) = parse_color(v) {
+        Some(color)
+    } else {
+        return;
+    };
+    if s.rare().accent_color != color || s.rare().accent_current_color != current {
+        let rare = s.rare_mut();
+        rare.accent_color = color;
+        rare.accent_current_color = current;
+    }
+}
+
+fn copy_accent_color(d: &mut ComputedStyle, s: &ComputedStyle) {
+    if d.rare().accent_color != s.rare().accent_color
+        || d.rare().accent_current_color != s.rare().accent_current_color
+    {
+        let rare = d.rare_mut();
+        rare.accent_color = s.rare().accent_color;
+        rare.accent_current_color = s.rare().accent_current_color;
+    }
 }

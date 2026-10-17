@@ -36,6 +36,10 @@ pub struct CustomElementRegistry {
 }
 
 impl CustomElementRegistry {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.definitions.is_empty()
+    }
+
     pub fn get(&self, name: &str) -> Option<Arc<dyn CustomElement>> {
         self.definitions.get(name).cloned()
     }
@@ -74,11 +78,8 @@ pub enum CustomElementError {
     AlreadyDefined,
 }
 
-fn valid_custom_element_name(name: &str) -> bool {
-    let Some((prefix, suffix)) = name.split_once('-') else {
-        return false;
-    };
-    if prefix.is_empty() || suffix.is_empty() || name.starts_with("xml") {
+pub(crate) fn valid_custom_element_name(name: &str) -> bool {
+    if !name.starts_with(|c: char| c.is_ascii_lowercase()) || !name.contains('-') {
         return false;
     }
     if matches!(
@@ -94,5 +95,9 @@ fn valid_custom_element_name(name: &str) -> bool {
     ) {
         return false;
     }
-    name.bytes().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'-' || c == b'_')
+    name.chars().all(|c| matches!(c, '-' | '.' | '_' | '0'..='9' | 'a'..='z')
+        || matches!(c as u32, 0xB7 | 0xC0..=0xD6 | 0xD8..=0xF6 | 0xF8..=0x37D
+            | 0x37F..=0x1FFF | 0x200C..=0x200D | 0x203F..=0x2040 | 0x2070..=0x218F
+            | 0x2C00..=0x2FEF | 0x3001..=0xD7FF | 0xF900..=0xFDCF
+            | 0xFDF0..=0xFFFD | 0x10000..=0xEFFFF))
 }

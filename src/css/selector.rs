@@ -8,13 +8,27 @@ use std::collections::{HashMap, HashSet};
 
 // ─── CSS Rule & Selector ─────────────────────────────────────────────────────
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Hash)]
 pub enum SelectorPart {
     Tag(String),
     Id(String),
     Class(String),
     Universal,
     PseudoClass(String),
+    /// Parsed An+B, evaluated without tokenizing during selector matching.
+    Nth {
+        a: i64,
+        b: i64,
+        from_end: bool,
+        of_type: bool,
+    },
+    /// Filtered child positions retain the compiled selector list.
+    NthFiltered {
+        a: i64,
+        b: i64,
+        from_end: bool,
+        selectors: Vec<CssSelector>,
+    },
     PseudoElement(String),
     /// `[name]`, `[name=value]`, and the rest, with Selectors §6.3's optional
     /// case-sensitivity flag.
@@ -43,7 +57,7 @@ pub enum SelectorPart {
     Has(Vec<CssSelector>),
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Hash)]
 pub enum AttrOp {
     Exists,
     Eq,
@@ -108,7 +122,83 @@ pub fn is_known_pseudo_class(name: &str) -> bool {
     )
 }
 
-#[derive(Clone, Debug, PartialEq)]
+/// Recognition alone is not sufficient for a truthful selector() query.
+/// Keep recognized-but-inert selectors valid in ordinary unforgiving lists.
+pub(super) fn pseudo_class_has_matching_support(name: &str) -> bool {
+    is_known_pseudo_class(name) && !name.starts_with('-') && !matches!(name,
+        "matches" | "any" | "current" | "past" | "future" | "heading"
+        | "fullscreen" | "picture-in-picture"
+        | "buffering" | "stalled" | "volume-locked")
+}
+
+#[cfg(test)]
+mod conditional_selector_follow_up_tests {
+    use super::*;
+
+    #[test]
+    fn conditional_selector_follow_up_namespace_matching_and_specificity() {
+        let doc = crate::parse_html("<p id=sample class=sample title=ok>Text</p>");
+        let id = doc.get_element_by_id("sample").unwrap();
+        let node = doc.find_webcore(id).unwrap();
+        for source in ["*|p", "*|*[|title]", "*|p[|title=ok]"] {
+            let selector = super::super::parser::parse_selector(source);
+            assert!(selector.valid, "{source}");
+            assert!(selector.matches_box(node), "{source}");
+        }
+        for (source, specificity) in [
+            ("*|p", 1), ("*|*", 0), ("[|title]", 10),
+            (".sample:not(.missing,#missing)", 110),
+            (".sample:not(:where(#missing),.missing)", 20),
+            (":where(*|p,#missing)", 0),
+        ] {
+            let selector = super::super::parser::parse_selector(source);
+            assert!(selector.valid, "{source}");
+            assert_eq!(selector.specificity(), specificity, "{source}");
+        }
+    }
+
+    #[test]
+    fn conditional_selector_follow_up_shadow_function_specificity() {
+        for (source, specificity) in [
+            (":host", 10), (":host(.active)", 20), (":host(#host)", 110),
+            (":host(:where(#host))", 10), (":host-context(:is(.active,#host))", 110),
+            ("slot::slotted(.active)", 12), ("#primary::slotted(.active)", 111),
+            ("::slotted(:where(#assigned))", 1), ("::slotted(:is(.active,#assigned))", 101),
+        ] {
+            let selector = super::super::parser::parse_selector(source);
+            assert!(selector.valid, "{source}");
+            assert_eq!(selector.specificity(), specificity, "{source}");
+        }
+    }
+
+    #[test]
+    fn conditional_selector_follow_up_escaped_type_is_not_universal() {
+        let node = WebCore::new("p");
+        let literal = super::super::parser::parse_selector(r"\2a");
+        assert_eq!(literal.parts.as_slice(), &[SelectorPart::Tag("*".into())]);
+        assert!(literal.valid);
+        assert!(!literal.matches_box(&node));
+        let universal = super::super::parser::parse_selector("*");
+        assert_eq!(universal.parts.as_slice(), &[SelectorPart::Universal]);
+        assert!(universal.matches_box(&node));
+        for (source, specificity) in [
+            (r"\2a", 1), (r"*|\2a", 1), (r":is(\2a, *)", 1),
+            (r":not(\2a)", 1), (r":has(\2a)", 1),
+            (r":where(\2a, *)", 0), (r":is(:where(\2a), *)", 0), ("*", 0),
+        ] {
+            let selector = super::super::parser::parse_selector(source);
+            assert!(selector.valid, "{source}");
+            assert_eq!(selector.specificity(), specificity, "{source}");
+            assert!(super::super::parser::supports_condition_matches(
+                &format!("selector({source})")), "{source}");
+        }
+        assert!(super::super::parser::parse_selector(r":is(\2a, *)").matches_box(&node));
+        assert!(super::super::parser::parse_selector(r":not(\2a)").matches_box(&node));
+        assert!(!super::super::parser::parse_selector(":not(*)").matches_box(&node));
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Hash)]
 pub enum Combinator {
     Descendant,
     Child,
@@ -117,16 +207,91 @@ pub enum Combinator {
     Column,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+/// Copy-on-write selector storage. Clones share the vector until a mutable
+/// vector operation detaches it; equality and hashing compare ordered contents.
+///
+/// `CssSelector::new` still accepts a `Vec`. For direct field assignment or
+/// struct literals, convert a vector with `.into()`; use `.to_vec()` when an
+/// owned vector is required. Reads, indexing and mutations use the Vec API.
+#[derive(Clone, Debug, Hash)]
+pub struct SelectorParts(std::sync::Arc<Vec<SelectorPart>>);
+
+#[cfg(test)]
+thread_local! {
+    static SELECTOR_PARTS_EQUALITY_FALLBACKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+impl PartialEq for SelectorParts {
+    fn eq(&self, other: &Self) -> bool {
+        if std::sync::Arc::ptr_eq(&self.0, &other.0) {
+            return true;
+        }
+        #[cfg(test)]
+        SELECTOR_PARTS_EQUALITY_FALLBACKS.with(|count| count.set(count.get() + 1));
+        self.0.as_ref() == other.0.as_ref()
+    }
+}
+
+impl Default for SelectorParts {
+    fn default() -> Self {
+        static EMPTY: std::sync::LazyLock<std::sync::Arc<Vec<SelectorPart>>> =
+            std::sync::LazyLock::new(|| std::sync::Arc::new(Vec::new()));
+        Self(std::sync::Arc::clone(&EMPTY))
+    }
+}
+
+impl From<Vec<SelectorPart>> for SelectorParts {
+    fn from(parts: Vec<SelectorPart>) -> Self {
+        if parts.is_empty() && parts.capacity() == 0 {
+            return Self::default();
+        }
+        Self(std::sync::Arc::new(parts))
+    }
+}
+
+impl std::ops::Deref for SelectorParts {
+    type Target = Vec<SelectorPart>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl std::ops::DerefMut for SelectorParts {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        std::sync::Arc::make_mut(&mut self.0)
+    }
+}
+
+impl<'a> IntoIterator for &'a SelectorParts {
+    type Item = &'a SelectorPart;
+    type IntoIter = std::slice::Iter<'a, SelectorPart>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.iter()
+    }
+}
+
+impl<'a> IntoIterator for &'a mut SelectorParts {
+    type Item = &'a mut SelectorPart;
+    type IntoIter = std::slice::IterMut<'a, SelectorPart>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.iter_mut()
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Hash)]
 pub struct CssSelector {
-    pub parts: Vec<SelectorPart>,
+    pub parts: SelectorParts,
+    pub(crate) required_ancestors: super::matching::AncestorBloom,
     /// Pre-computed state pseudo-class flags (set during parse, avoids per-match scan).
     pub has_hover: bool,
     pub has_negated_hover: bool,
     pub has_active: bool,
     pub has_visited: bool,
     /// Parts with :hover/:active/:visited stripped. Cached to avoid per-match allocation.
-    pub base_parts: Vec<SelectorPart>,
+    pub base_parts: SelectorParts,
     /// True when selector is a single simple selector (`.class`, `tag`, `#id`) with
     /// no combinators. The candidate_rules index already matched it → skip full matching.
     pub is_simple: bool,
@@ -141,10 +306,11 @@ pub struct CssSelector {
 impl CssSelector {
     /// Create a selector with pre-computed state pseudo-class flags.
     pub fn new(parts: Vec<SelectorPart>) -> Self {
-        let has_hover = selector_parts_have_state(&parts, "hover");
+        let required_ancestors = super::matching::AncestorBloom::required_ancestor_keys(&parts);
+        let has_hover = selector_parts_have_state_impl(&parts, "hover", false);
         let has_negated_hover = parts.iter().any(selector_part_has_negated_hover);
-        let has_active = selector_parts_have_state(&parts, "active");
-        let has_visited = selector_parts_have_state(&parts, "visited");
+        let has_active = selector_parts_have_state_impl(&parts, "active", false);
+        let has_visited = selector_parts_have_state_impl(&parts, "visited", false);
         let base_parts = if has_hover || has_active || has_visited {
             strip_state_pseudos_from_parts(&parts)
         } else {
@@ -157,6 +323,8 @@ impl CssSelector {
                     p,
                     SelectorPart::Combinator(_)
                         | SelectorPart::PseudoClass(_)
+                        | SelectorPart::Nth { .. }
+                        | SelectorPart::NthFiltered { .. }
                         | SelectorPart::PseudoElement(_)
                         | SelectorPart::Attribute { .. }
                 )
@@ -165,12 +333,13 @@ impl CssSelector {
             && !has_active
             && !has_visited;
         Self {
-            parts,
+            parts: parts.into(),
+            required_ancestors,
             has_hover,
             has_negated_hover,
             has_active,
             has_visited,
-            base_parts,
+            base_parts: base_parts.into(),
             is_simple,
             valid: true,
         }
@@ -190,11 +359,50 @@ impl CssSelector {
         for part in &self.parts {
             match part {
                 SelectorPart::Id(_) => ids += 1,
-                SelectorPart::Class(_)
-                | SelectorPart::PseudoClass(_)
-                | SelectorPart::Attribute { .. } => classes += 1,
-                SelectorPart::Tag(t) if t != "*" => elements += 1,
-                SelectorPart::PseudoElement(_) => elements += 1,
+                SelectorPart::Class(_) | SelectorPart::Attribute { .. }
+                    | SelectorPart::Nth { .. } => classes += 1,
+                SelectorPart::PseudoClass(name) => {
+                    classes += 1;
+                    let filter = name.strip_prefix("nth-child(")
+                        .or_else(|| name.strip_prefix("nth-last-child("))
+                        .and_then(|body| body.strip_suffix(')'))
+                        .and_then(super::matching::split_nth_of);
+                    let argument = name.strip_prefix("host(")
+                        .or_else(|| name.strip_prefix("host-context("))
+                        .and_then(|body| body.strip_suffix(')'))
+                        .or_else(|| filter.map(|(_, selectors)| selectors));
+                    if let Some(selectors) = argument {
+                        let s = super::parser::split_selectors(selectors).iter()
+                            .map(|source| super::parser::parse_selector(source))
+                            .filter(|selector| selector.valid)
+                            .map(|selector| selector.specificity())
+                            .max().unwrap_or(0);
+                        ids += s / 100;
+                        classes += (s % 100) / 10;
+                        elements += s % 10;
+                    }
+                }
+                SelectorPart::NthFiltered { selectors, .. } => {
+                    let specificity = selectors.iter().map(CssSelector::specificity).max().unwrap_or(0);
+                    ids += specificity / 100;
+                    classes += 1 + (specificity % 100) / 10;
+                    elements += specificity % 10;
+                }
+                SelectorPart::Tag(_) => elements += 1,
+                SelectorPart::PseudoElement(name) => {
+                    elements += 1;
+                    if let Some(argument) = name.strip_prefix("slotted(")
+                        .and_then(|body| body.strip_suffix(')'))
+                    {
+                        let selector = super::parser::parse_selector(argument);
+                        if selector.valid {
+                            let s = selector.specificity();
+                            ids += s / 100;
+                            classes += (s % 100) / 10;
+                            elements += s % 10;
+                        }
+                    }
+                }
                 // :not() contributes the inner selector's specificity
                 SelectorPart::Not(inner) => {
                     let s = inner.specificity();
@@ -238,11 +446,14 @@ impl CssSelector {
             ancestor_nodes: &[],
             hover_chain: &empty_hover,
             focus_within_chain: &empty_focus,
+            active_chain: &empty_focus,
             element_id: b.node_id,
             scope_root_id: 0,
+            anonymous_scope_anchor: None,
             target_id: 0,
             document_url: "",
             prev_siblings: &[],
+            siblings: &[],
             next_siblings: &[],
             next_sibling_nodes: &[],
         };
@@ -268,11 +479,14 @@ impl CssSelector {
             ancestor_nodes: &[],
             hover_chain: &empty_hover,
             focus_within_chain: &empty_focus,
+            active_chain: &empty_focus,
             element_id: b.node_id,
             scope_root_id: 0,
+            anonymous_scope_anchor: None,
             target_id: 0,
             document_url: "",
             prev_siblings: &[],
+            siblings: &[],
             next_siblings: &[],
             next_sibling_nodes: &[],
         };
@@ -307,34 +521,52 @@ impl CssSelector {
         )
     }
 
-    /// Internal: match using raw tag/attrs (used from :not/:is/:where to avoid re-borrowing WebCore).
-    pub(crate) fn matches_with_ancestors_ctx_raw(
-        &self,
-        tag: &str,
-        attrs: &crate::dom::attrs::AttrMap,
-        child_index: usize,
-        sibling_count: usize,
-        ancestors: &[AncestorInfo],
-        ctx: &MatchContext<'_>,
-    ) -> bool {
-        matches_selector_with_ancestors(
-            &self.parts,
-            tag,
-            attrs,
-            child_index,
-            sibling_count,
-            ancestors,
-            ctx,
-        )
-    }
 }
 
 pub(crate) fn selector_has_state(sel: &CssSelector, state: &str) -> bool {
     selector_parts_have_state(&sel.parts, state)
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum NativeSelectorState {
+    Value,
+    Focus,
+    Checked,
+    Active,
+}
+
+impl NativeSelectorState {
+    pub(crate) const ALL: [Self; 4] = [Self::Value, Self::Focus, Self::Checked, Self::Active];
+
+    pub(crate) fn index(self) -> usize {
+        match self { Self::Value => 0, Self::Focus => 1, Self::Checked => 2, Self::Active => 3 }
+    }
+
+    pub(crate) fn affects(self, selector: &CssSelector) -> bool {
+        const VALUE: &[&str] = &["placeholder-shown", "blank", "valid", "invalid",
+            "in-range", "out-of-range", "user-valid", "user-invalid"];
+        match self {
+            Self::Value => VALUE.iter().any(|state| selector_has_state(selector, state)),
+            Self::Focus => ["focus", "focus-visible", "focus-within"].iter()
+                .any(|state| selector_has_state(selector, state)),
+            Self::Checked => ["checked", "indeterminate", "default"].iter()
+                .chain(VALUE.iter()).any(|state| selector_has_state(selector, state)),
+            Self::Active => selector_has_state(selector, "active"),
+        }
+    }
+
+    pub(crate) fn affects_rule(self, rule: &CssRule) -> bool {
+        rule.selectors.iter().any(|selector| self.affects(selector))
+            || rule.scope_selector.iter().chain(rule.scope_limit_selector.iter())
+                .any(|selector| self.affects(selector))
+            || rule.scopes.iter().any(|scope| scope.root.iter().chain(scope.limit.iter())
+                .any(|selector| self.affects(selector)))
+    }
+}
+
 fn selector_part_has_negated_hover(part: &SelectorPart) -> bool {
     match part {
+        SelectorPart::NthFiltered { selectors, .. } => selectors.iter().any(|selector| selector.has_negated_hover),
         SelectorPart::Not(inner) => inner.has_hover,
         SelectorPart::Is(list) | SelectorPart::Where(list) | SelectorPart::Has(list) => {
             list.iter().any(|selector| selector.has_negated_hover)
@@ -344,17 +576,63 @@ fn selector_part_has_negated_hover(part: &SelectorPart) -> bool {
 }
 
 pub(crate) fn selector_parts_have_state(parts: &[SelectorPart], state: &str) -> bool {
-    parts.iter().any(|p| selector_part_has_state(p, state))
+    selector_parts_have_state_impl(parts, state, true)
 }
 
 pub(crate) fn selector_part_has_state(part: &SelectorPart, state: &str) -> bool {
+    selector_part_has_state_impl(part, state, true)
+}
+
+fn selector_parts_have_state_impl(parts: &[SelectorPart], state: &str, functional: bool) -> bool {
+    parts.iter().any(|part| selector_part_has_state_impl(part, state, functional))
+}
+
+fn selector_part_has_state_impl(part: &SelectorPart, state: &str, functional: bool) -> bool {
     match part {
-        SelectorPart::PseudoClass(name) => name == state,
-        SelectorPart::Not(inner) => selector_has_state(inner, state),
+        SelectorPart::NthFiltered { selectors, .. } => selectors.iter().any(|selector|
+            selector_parts_have_state_impl(&selector.parts, state, functional)),
+        SelectorPart::PseudoClass(name) => {
+            if name == state { return true; }
+            // Parsing an `of S` argument constructs selector metadata too.
+            // Keep construction non-reentrant and preserve existing cached
+            // hover/active/visited flags; dependency analysis handles `S`.
+            if !functional { return false; }
+            let inner = name.strip_prefix("nth-child(")
+                .or_else(|| name.strip_prefix("nth-last-child("))
+                .and_then(|inner| inner.strip_suffix(')'));
+            inner.and_then(super::matching::split_nth_of).is_some_and(|(_, selectors)| {
+                super::parser::split_selectors(&selectors).iter().any(|source| {
+                    let selector = super::parser::parse_selector(source);
+                    !selector.valid || selector_parts_have_state_impl(&selector.parts, state, functional)
+                })
+            })
+        }
+        SelectorPart::Not(inner) => selector_parts_have_state_impl(&inner.parts, state, functional),
         SelectorPart::Is(list) | SelectorPart::Where(list) | SelectorPart::Has(list) => {
-            list.iter().any(|sel| selector_has_state(sel, state))
+            list.iter().any(|sel| selector_parts_have_state_impl(&sel.parts, state, functional))
         }
         _ => false,
+    }
+}
+
+#[test]
+fn functional_nth_state_dependencies_use_shared_selector_parser() {
+    for (source, state) in [
+        ("input:nth-child(2 of :valid)", "valid"),
+        ("label:nth-last-child(1 of :is(.ordinary,:focus-within))", "focus-within"),
+        (".host:has(:not(:nth-child(2 of :where(:checked,:invalid))))", "checked"),
+        (".host:where(:nth-last-child(2 of :not(:blank)))", "blank"),
+        (".host:nth-child(2 of .ordinary,:focus)", "focus"),
+    ] {
+        let selector = super::parser::parse_selector(source);
+        assert!(selector.valid, "fixture must parse: {source}");
+        assert!(selector_has_state(&selector, state), "must retain nested dependency: {source} :{state}");
+    }
+    for source in ["input:nth-child(2)", "label:nth-last-child(1 of .ordinary)"] {
+        let selector = super::parser::parse_selector(source);
+        for state in ["checked", "focus", "valid", "hover"] {
+            assert!(!selector_has_state(&selector, state), "unrelated positional selectors have no state dependency");
+        }
     }
 }
 
@@ -367,6 +645,8 @@ pub(crate) fn strip_state_pseudos_from_parts(parts: &[SelectorPart]) -> Vec<Sele
 
 fn strip_state_pseudos_from_part(part: &SelectorPart) -> Option<SelectorPart> {
     match part {
+        SelectorPart::NthFiltered { selectors, .. } if selectors.iter().any(|selector|
+            ["hover", "active", "visited"].iter().any(|state| selector_has_state(selector, state))) => None,
         SelectorPart::PseudoClass(name)
             if matches!(name.as_str(), "hover" | "active" | "visited") =>
         {
@@ -416,5 +696,181 @@ fn strip_state_pseudos_from_selector_list(list: &[CssSelector]) -> Option<Vec<Cs
         None
     } else {
         Some(stripped)
+    }
+}
+
+#[cfg(test)]
+mod selector_storage_tests {
+    use super::*;
+    use std::hash::{Hash, Hasher};
+    use std::sync::Arc;
+
+    fn hash(value: &impl Hash) -> u64 {
+        let mut state = std::collections::hash_map::DefaultHasher::new();
+        value.hash(&mut state);
+        state.finish()
+    }
+
+    #[test]
+    fn selector_clones_share_parts_and_base_parts() {
+        let selector = super::super::parser::parse_selector("article:hover > .item:active");
+        let cloned = selector.clone();
+        assert!(!selector.base_parts.is_empty());
+        assert!(Arc::ptr_eq(&selector.parts.0, &cloned.parts.0));
+        assert!(Arc::ptr_eq(&selector.base_parts.0, &cloned.base_parts.0));
+        assert_eq!(selector, cloned);
+        assert_eq!(hash(&selector), hash(&cloned));
+        assert_eq!(hash(&selector.parts), hash(&selector.parts.to_vec()));
+        assert_eq!(selector.parts.iter().collect::<Vec<_>>(),
+            (&cloned.parts).into_iter().collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn selector_parts_identity_equality_skips_contents_but_distinct_storage_compares() {
+        let selector = super::super::parser::parse_selector("article:is(.card, :not(.muted:hover)) > .item:active");
+        assert!(selector.valid);
+        let cloned = selector.clone();
+        SELECTOR_PARTS_EQUALITY_FALLBACKS.with(|count| count.set(0));
+        for _ in 0..1024 {
+            assert_eq!(selector, cloned);
+        }
+        assert_eq!(SELECTOR_PARTS_EQUALITY_FALLBACKS.with(|count| count.get()), 0);
+
+        let distinct = SelectorParts::from(selector.parts.to_vec());
+        assert!(!Arc::ptr_eq(&selector.parts.0, &distinct.0));
+        assert_eq!(selector.parts, distinct);
+        assert_eq!(SELECTOR_PARTS_EQUALITY_FALLBACKS.with(|count| count.get()), 1);
+        assert_eq!(hash(&selector.parts), hash(&distinct));
+
+        let reparsed = super::super::parser::parse_selector("article:is(.card, :not(.muted:hover)) > .item:active");
+        SELECTOR_PARTS_EQUALITY_FALLBACKS.with(|count| count.set(0));
+        assert_eq!(selector, reparsed);
+        assert!(SELECTOR_PARTS_EQUALITY_FALLBACKS.with(|count| count.get()) > 1,
+            "independently allocated nested selectors must compare contents");
+        assert_eq!(hash(&selector), hash(&reparsed));
+    }
+
+    #[test]
+    fn selector_parts_identity_equality_observes_same_count_cow_edits_and_order() {
+        let original = SelectorParts::from(vec![
+            SelectorPart::Tag("article".into()), SelectorPart::Class("item".into()),
+        ]);
+        let mut changed = original.clone();
+        changed[1] = SelectorPart::Class("other".into());
+        assert_eq!(original.len(), changed.len());
+        assert!(!Arc::ptr_eq(&original.0, &changed.0));
+        assert_ne!(original, changed);
+        assert_eq!(original[1], SelectorPart::Class("item".into()));
+        changed[1] = SelectorPart::Class("item".into());
+        assert_eq!(original, changed, "equal content remains equal after detachment");
+        changed.swap(0, 1);
+        assert_eq!(original.len(), changed.len());
+        assert_ne!(original, changed, "ordered contents remain authoritative");
+    }
+
+    #[test]
+    fn selector_parts_identity_equality_preserves_other_selector_fields() {
+        let original = super::super::parser::parse_selector("article.required-one:hover > .item:active");
+        assert_ne!(original.required_ancestors, super::super::matching::AncestorBloom::new());
+        let edits: [fn(&mut CssSelector); 6] = [
+            |selector| selector.has_hover = !selector.has_hover,
+            |selector| selector.has_negated_hover = !selector.has_negated_hover,
+            |selector| selector.has_active = !selector.has_active,
+            |selector| selector.has_visited = !selector.has_visited,
+            |selector| selector.is_simple = !selector.is_simple,
+            |selector| selector.valid = !selector.valid,
+        ];
+        for edit in edits {
+            let mut changed = original.clone();
+            edit(&mut changed);
+            assert!(Arc::ptr_eq(&original.parts.0, &changed.parts.0));
+            assert_ne!(original, changed);
+        }
+        let mut changed = original.clone();
+        changed.base_parts[0] = SelectorPart::Universal;
+        assert!(Arc::ptr_eq(&original.parts.0, &changed.parts.0));
+        assert_ne!(original, changed);
+        let mut changed = original.clone();
+        changed.required_ancestors = super::super::parser::parse_selector("section.required-two > .item").required_ancestors;
+        assert_ne!(changed.required_ancestors, super::super::matching::AncestorBloom::new());
+        assert_ne!(original.required_ancestors, changed.required_ancestors);
+        assert!(Arc::ptr_eq(&original.parts.0, &changed.parts.0));
+        assert_ne!(original, changed);
+    }
+
+    #[test]
+    fn vector_mutations_detach_only_the_mutated_storage() {
+        let selector = CssSelector::new(vec![
+            SelectorPart::Tag("article".into()),
+            SelectorPart::PseudoClass("hover".into()),
+        ]);
+        let mut cloned = selector.clone();
+        cloned.parts.push(SelectorPart::Class("item".into()));
+        assert!(!Arc::ptr_eq(&selector.parts.0, &cloned.parts.0));
+        assert!(Arc::ptr_eq(&selector.base_parts.0, &cloned.base_parts.0));
+        cloned.parts[0] = SelectorPart::Tag("section".into());
+        cloned.parts.retain(|part| !matches!(part, SelectorPart::PseudoClass(_)));
+        assert_eq!(cloned.parts.as_slice(), &[
+            SelectorPart::Tag("section".into()), SelectorPart::Class("item".into()),
+        ]);
+        for part in &mut cloned.base_parts {
+            *part = SelectorPart::Universal;
+        }
+        assert!(!Arc::ptr_eq(&selector.base_parts.0, &cloned.base_parts.0));
+        assert_eq!(selector.parts.as_slice(), &[
+            SelectorPart::Tag("article".into()), SelectorPart::PseudoClass("hover".into()),
+        ]);
+        assert_eq!(selector.base_parts.as_slice(), &[SelectorPart::Tag("article".into())]);
+        assert_ne!(selector, cloned);
+        let empty = SelectorParts::default();
+        let mut changed_empty = SelectorParts::from(Vec::new());
+        assert!(Arc::ptr_eq(&empty.0, &changed_empty.0));
+        changed_empty.push(SelectorPart::Universal);
+        assert!(empty.is_empty());
+        assert!(!Arc::ptr_eq(&empty.0, &changed_empty.0));
+    }
+
+    #[test]
+    fn nested_selector_mutation_isolated_after_outer_detachment() {
+        let selector = CssSelector::new(vec![SelectorPart::Is(vec![
+            CssSelector::new(vec![SelectorPart::Class("item".into())]),
+        ])]);
+        let mut cloned = selector.clone();
+        let SelectorPart::Is(original) = &selector.parts[0] else { panic!("expected is"); };
+        let SelectorPart::Is(changed) = &mut cloned.parts[0] else { panic!("expected is"); };
+        assert!(Arc::ptr_eq(&original[0].parts.0, &changed[0].parts.0));
+        changed[0].parts[0] = SelectorPart::Class("changed".into());
+        assert!(!Arc::ptr_eq(&original[0].parts.0, &changed[0].parts.0));
+        assert_eq!(original[0].parts.as_slice(), &[SelectorPart::Class("item".into())]);
+        assert_eq!(changed[0].parts.as_slice(), &[SelectorPart::Class("changed".into())]);
+        assert_ne!(selector.parts, cloned.parts);
+        assert_ne!(selector, cloned);
+    }
+
+    #[test]
+    fn nested_state_parts_preserve_flags_stripping_specificity_and_matching() {
+        let node = WebCore::new("article");
+        for source in [
+            "article:not(.muted:hover)",
+            "article:is(.card:active, article)",
+            "article:where(.badge:visited, article)",
+            "article:has(> .child:hover)",
+            "article:nth-child(2n of .row:active)",
+            "article:is(:not(.muted:hover), .card:visited):active",
+        ] {
+            let selector = super::super::parser::parse_selector(source);
+            let cloned = selector.clone();
+            let rebuilt = CssSelector::new_checked(selector.parts.to_vec(), selector.valid);
+            assert!(selector.has_hover || selector.has_active || selector.has_visited, "{source}");
+            assert!(Arc::ptr_eq(&selector.parts.0, &cloned.parts.0), "{source}");
+            assert!(Arc::ptr_eq(&selector.base_parts.0, &cloned.base_parts.0), "{source}");
+            assert_eq!(selector, rebuilt, "{source}");
+            assert_eq!(hash(&selector), hash(&rebuilt), "{source}");
+            assert_eq!(selector.specificity(), cloned.specificity(), "{source}");
+            assert_eq!(selector.base_parts.as_slice(),
+                strip_state_pseudos_from_parts(&selector.parts).as_slice(), "{source}");
+            assert_eq!(selector.matches_box(&node), cloned.matches_box(&node), "{source}");
+            assert_eq!(selector.matches_box(&node), rebuilt.matches_box(&node), "{source}");
+        }
     }
 }

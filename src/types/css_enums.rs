@@ -100,6 +100,80 @@ impl Default for Direction {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum BoxDecorationBreak {
+    #[default]
+    Slice,
+    Clone,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum SvgMaskType {
+    #[default]
+    Luminance,
+    Alpha,
+}
+
+impl SvgMaskType {
+    pub fn parse(value: &str) -> Option<Self> {
+        [Self::Luminance, Self::Alpha].into_iter()
+            .find(|mode| crate::css::syntax::keyword_eq(value, mode.as_css_str()))
+    }
+
+    pub const fn as_css_str(self) -> &'static str {
+        match self { Self::Luminance => "luminance", Self::Alpha => "alpha" }
+    }
+}
+
+impl BoxDecorationBreak {
+    pub fn parse(value: &str) -> Option<Self> {
+        [Self::Slice, Self::Clone].into_iter()
+            .find(|mode| crate::css::syntax::keyword_eq(value, mode.as_css_str()))
+    }
+
+    pub const fn as_css_str(self) -> &'static str {
+        match self {
+            Self::Slice => "slice",
+            Self::Clone => "clone",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ImageRendering {
+    #[default]
+    Auto,
+    Smooth,
+    HighQuality,
+    CrispEdges,
+    Pixelated,
+    WebkitOptimizeContrast,
+    OptimizeSpeed,
+    OptimizeQuality,
+}
+
+impl ImageRendering {
+    pub fn parse(value: &str) -> Option<Self> {
+        [Self::Auto, Self::Smooth, Self::HighQuality, Self::CrispEdges,
+            Self::Pixelated, Self::WebkitOptimizeContrast, Self::OptimizeSpeed,
+            Self::OptimizeQuality].into_iter()
+            .find(|mode| crate::css::syntax::keyword_eq(value, mode.as_css_str()))
+    }
+
+    pub const fn as_css_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Smooth => "smooth",
+            Self::HighQuality => "high-quality",
+            Self::CrispEdges => "crisp-edges",
+            Self::Pixelated => "pixelated",
+            Self::WebkitOptimizeContrast => "-webkit-optimize-contrast",
+            Self::OptimizeSpeed => "optimizeSpeed",
+            Self::OptimizeQuality => "optimizeQuality",
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum BorderStyle {
     None,
@@ -127,6 +201,11 @@ pub enum Overflow {
     Clip,
     Scroll,
     Auto,
+}
+impl Overflow {
+    pub(crate) fn allows_programmatic_scroll(self) -> bool {
+        matches!(self, Self::Hidden | Self::Scroll | Self::Auto)
+    }
 }
 
 impl Default for Overflow {
@@ -208,6 +287,11 @@ impl Default for FontWeight {
 }
 
 impl FontWeight {
+    pub(crate) fn with_weight_axis(self, settings: &[(String, f32)]) -> Self {
+        settings.iter().rev().find(|(tag, _)| tag == "wght")
+            .map_or(self, |(_, value)| Self::Value(*value as u16))
+    }
+
     pub fn value(&self) -> u16 {
         match self {
             FontWeight::Normal => 400,
@@ -286,6 +370,10 @@ pub enum TextUnderlinePosition {
     Under,
     Left,
     Right,
+    FromFontLeft,
+    FromFontRight,
+    UnderLeft,
+    UnderRight,
 }
 
 impl Default for TextUnderlinePosition {
@@ -302,6 +390,8 @@ impl Default for TextTransform {
 
 #[derive(Clone, Copy, Debug, PartialEq, Default)]
 pub struct TextDecoration {
+    /// Retained for computed serialization; UAs need not animate blinking.
+    pub blink: bool,
     pub underline: bool,
     pub overline: bool,
     pub strikethrough: bool,
@@ -310,6 +400,7 @@ pub struct TextDecoration {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum ListStyleType {
     None,
+    String,
     Disc,
     Circle,
     Square,
@@ -335,6 +426,40 @@ pub enum ListStyleType {
     CjkDecimal,
     DisclosureOpen,
     DisclosureClosed,
+}
+
+impl ListStyleType {
+    pub(crate) fn css_keyword(self) -> Option<&'static str> {
+        Some(match self {
+            Self::String => return None,
+            Self::None => "none",
+            Self::Disc => "disc",
+            Self::Circle => "circle",
+            Self::Square => "square",
+            Self::Decimal => "decimal",
+            Self::DecimalLeadingZero => "decimal-leading-zero",
+            Self::Numeric(name) => name,
+            Self::LowerAlpha => "lower-alpha",
+            Self::UpperAlpha => "upper-alpha",
+            Self::LowerLatin => "lower-latin",
+            Self::UpperLatin => "upper-latin",
+            Self::LowerRoman => "lower-roman",
+            Self::UpperRoman => "upper-roman",
+            Self::LowerGreek => "lower-greek",
+            Self::Armenian => "armenian",
+            Self::UpperArmenian => "upper-armenian",
+            Self::LowerArmenian => "lower-armenian",
+            Self::Georgian => "georgian",
+            Self::Hebrew => "hebrew",
+            Self::Hiragana => "hiragana",
+            Self::Katakana => "katakana",
+            Self::HiraganaIroha => "hiragana-iroha",
+            Self::KatakanaIroha => "katakana-iroha",
+            Self::CjkDecimal => "cjk-decimal",
+            Self::DisclosureOpen => "disclosure-open",
+            Self::DisclosureClosed => "disclosure-closed",
+        })
+    }
 }
 
 impl Default for ListStyleType {

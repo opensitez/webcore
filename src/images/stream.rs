@@ -7,6 +7,35 @@ use std::sync::{Arc, Mutex};
 const PNG_MAGIC: &[u8; 8] = b"\x89PNG\r\n\x1a\n";
 const MAX_PREVIEW_PIXELS: u64 = 8 * 1024 * 1024;
 
+// Constructed only for opt-in HTTP profiling. Record underlying reads rather
+// than decode/callback elapsed time; the latter can include queue backpressure.
+struct NetworkBodyReader<R, F: FnMut(usize, std::time::Duration)> {
+    inner: R,
+    bytes: usize,
+    elapsed: std::time::Duration,
+    record: F,
+}
+
+impl<R, F: FnMut(usize, std::time::Duration)> NetworkBodyReader<R, F> {
+    fn new(inner: R, record: F) -> Self {
+        Self { inner, bytes: 0, elapsed: std::time::Duration::ZERO, record }
+    }
+}
+
+impl<R: Read, F: FnMut(usize, std::time::Duration)> Read for NetworkBodyReader<R, F> {
+    fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
+        let started = std::time::Instant::now();
+        let result = self.inner.read(out);
+        self.elapsed += started.elapsed();
+        if let Ok(bytes) = result.as_ref() { self.bytes = self.bytes.saturating_add(*bytes); }
+        result
+    }
+}
+
+impl<R, F: FnMut(usize, std::time::Duration)> Drop for NetworkBodyReader<R, F> {
+    fn drop(&mut self) { (self.record)(self.bytes, self.elapsed); }
+}
+
 struct CaptureState<R> {
     source: R,
     bytes: Vec<u8>,
@@ -480,16 +509,35 @@ fn decode_reader_with_previews_and_bytes<R: Read>(
         bytes: prefix.to_vec(),
         position: 0,
     })));
+    if &prefix[4..8] == b"ftyp" {
+        let image = webmedia::bitmap::avif::decode_stream(capture.clone(), &mut on_dimensions)
+            .map_err(|error| error.to_string())?;
+        let surface = image.into_surface().map_err(|error| error.to_string())?;
+        let (width, height) = surface.dimensions();
+        let decoded = DecodedImage::Raster(surface.into_pixels(), width, height);
+        on_preview(decoded.clone());
+        let mut state = capture.0.lock().unwrap();
+        let CaptureState { source, bytes, .. } = &mut *state;
+        source.read_to_end(bytes).map_err(|error| error.to_string())?;
+        return Ok((decoded, std::mem::take(bytes)));
+    }
     if prefix.starts_with(&[0xff, 0x0a]) || prefix.starts_with(b"\0\0\0\x0cJXL ") {
         let image = webmedia::bitmap::jpeg_xl::decode_stream(
             capture.clone(),
             &mut on_dimensions,
-            |image| on_preview(DecodedImage::Raster(Arc::new(image.rgba), image.width, image.height)),
+            |image| {
+                if let Ok(surface) = image.into_surface() {
+                    let (width, height) = surface.dimensions();
+                    on_preview(DecodedImage::Raster(surface.into_pixels(), width, height));
+                }
+            },
         )?;
+        let surface = image.into_surface().map_err(|error| error.to_string())?;
+        let (width, height) = surface.dimensions();
         let mut state = capture.0.lock().unwrap();
         let CaptureState { source, bytes, .. } = &mut *state;
         source.read_to_end(bytes).map_err(|error| error.to_string())?;
-        return Ok((DecodedImage::Raster(Arc::new(image.rgba), image.width, image.height), std::mem::take(bytes)));
+        return Ok((DecodedImage::Raster(surface.into_pixels(), width, height), std::mem::take(bytes)));
     }
     if &prefix == PNG_MAGIC {
         if let Ok(Some(decoded)) =
@@ -562,9 +610,21 @@ fn decode_reader_with_previews_and_bytes<R: Read>(
         }
         preview
     } else {
-        decode_image_bytes_ex(&state.bytes).ok_or_else(|| "unsupported image bytes".to_string())?
+        super::decode_image_bytes_result(&state.bytes)?
     };
     Ok((decoded, std::mem::take(&mut state.bytes)))
+}
+
+pub(crate) fn decode_cached_with_dimensions(
+    bytes: Arc<Vec<u8>>,
+    mut on_dimensions: impl FnMut(u32, u32),
+) -> Result<DecodedImage, String> {
+    // Publish geometry before allocating or decoding pixels, including on a
+    // warm byte cache. Keep the shared bytes rather than recapturing the stream.
+    if let Ok((width, height)) = webmedia::bitmap::dimensions(bytes.as_slice()) {
+        on_dimensions(width, height);
+    }
+    super::decode_image_bytes_arc_result(bytes)
 }
 
 pub(crate) fn fetch_decode_with_previews_cached(
@@ -576,10 +636,12 @@ pub(crate) fn fetch_decode_with_previews_cached(
     if let Some(cache_dir) = cache_dir
         && let Some(bytes) = crate::loading::cached_bytes_if_present(url, cache_dir)
     {
-        return super::decode_image_bytes_arc(bytes)
-            .ok_or_else(|| format!("unsupported cached image bytes from {url}"));
+        return decode_cached_with_dimensions(bytes, on_dimensions)
+            .map_err(|error| format!("cached image decode failed for {url}: {error}"));
     }
+    let profile_epoch = crate::profile::is_enabled().then(crate::profile::epoch);
     let fetch = |client: &reqwest::blocking::Client| {
+        let started = profile_epoch.map(|_| std::time::Instant::now());
         let response = client
             .get(url)
             .header(
@@ -589,8 +651,13 @@ pub(crate) fn fetch_decode_with_previews_cached(
             .header("Sec-Fetch-Dest", "image")
             .header("Sec-Fetch-Mode", "no-cors")
             .header("Sec-Fetch-Site", "cross-site")
-            .send()
-            .map_err(|error| (error.to_string(), true))?;
+            .send();
+        if let (Some(epoch), Some(started)) = (profile_epoch, started) {
+            let elapsed = started.elapsed();
+            crate::profile::record_for(epoch, crate::profile::Phase::ImageFetch, elapsed);
+            crate::profile::record_resource_for(epoch, "image", url, "network-headers", 0, elapsed);
+        }
+        let response = response.map_err(|error| (error.to_string(), true))?;
         if !response.status().is_success() {
             return Err((format!("HTTP {}", response.status()), false));
         }
@@ -602,8 +669,15 @@ pub(crate) fn fetch_decode_with_previews_cached(
         Err(error) => Err(error),
     }
     .map_err(|(error, _)| error)?;
-    let (decoded, bytes) =
-        decode_reader_with_previews_and_bytes(response, on_dimensions, on_preview)?;
+    let (decoded, bytes) = if let Some(epoch) = profile_epoch {
+        let response = NetworkBodyReader::new(response, |bytes, elapsed| {
+            crate::profile::record_for(epoch, crate::profile::Phase::ImageFetch, elapsed);
+            crate::profile::record_resource_for(epoch, "image", url, "network-body", bytes, elapsed);
+        });
+        decode_reader_with_previews_and_bytes(response, on_dimensions, on_preview)?
+    } else {
+        decode_reader_with_previews_and_bytes(response, on_dimensions, on_preview)?
+    };
     if let Some(cache_dir) = cache_dir {
         crate::loading::cache_fetched_bytes(url, cache_dir, bytes);
     }
@@ -614,6 +688,169 @@ pub(crate) fn fetch_decode_with_previews_cached(
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[test]
+    #[ignore = "global profiler assertions: run network_body_reader_drop_keeps_origin_epoch alone with --ignored --test-threads=1"]
+    fn network_body_reader_drop_keeps_origin_epoch() {
+        use crate::profile::{self, Phase};
+        profile::enable();
+        let epoch = profile::epoch();
+        let sink = move |bytes, elapsed| {
+            profile::record_for(epoch, Phase::ImageFetch, elapsed);
+            profile::record_resource_for(epoch, "image", "memory:old-body", "network-body", bytes, elapsed);
+        };
+        let mut old = NetworkBodyReader::new(b"old".as_slice(), sink);
+        let mut out = [0; 3];
+        old.read_exact(&mut out).unwrap();
+        assert_eq!(&out, b"old");
+        profile::reset();
+        assert_ne!(profile::epoch(), epoch);
+        drop(old);
+        let snapshot = profile::snapshot();
+        assert_eq!(snapshot.timings[Phase::ImageFetch as usize].count, 0);
+        assert!(snapshot.resources.is_empty(), "old body must not leak across reset");
+
+        let epoch = profile::epoch();
+        let sink = move |bytes, elapsed| {
+            profile::record_for(epoch, Phase::ImageFetch, elapsed);
+            profile::record_resource_for(epoch, "image", "memory:new-body", "network-body", bytes, elapsed);
+        };
+        let mut current = NetworkBodyReader::new(b"new".as_slice(), sink);
+        current.read_exact(&mut out).unwrap();
+        assert_eq!(profile::snapshot().timings[Phase::ImageFetch as usize].count, 0,
+            "body reads must not record per read");
+        drop(current);
+        let snapshot = profile::snapshot();
+        assert_eq!(snapshot.timings[Phase::ImageFetch as usize].count, 1);
+        assert_eq!(snapshot.resources.len(), 1);
+        let resource = &snapshot.resources[0];
+        assert_eq!((resource.kind, resource.source, resource.bytes), ("image", "network-body", 3));
+        assert_eq!(resource.url, "memory:new-body");
+    }
+
+    #[test]
+    fn network_body_reader_short_reads_flush_exact_bytes_once_on_drop() {
+        use std::cell::Cell;
+        struct Short<'a> { input: &'a [u8], calls: &'a Cell<usize> }
+        impl Read for Short<'_> {
+            fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
+                self.calls.set(self.calls.get() + 1);
+                let count = self.input.len().min(out.len()).min(2);
+                out[..count].copy_from_slice(&self.input[..count]);
+                self.input = &self.input[count..];
+                Ok(count)
+            }
+        }
+        let calls = Cell::new(0);
+        let records = Cell::new(0);
+        let recorded_bytes = Cell::new(0);
+        {
+            let mut reader = NetworkBodyReader::new(Short { input: b"abcde", calls: &calls }, |bytes, _| {
+                records.set(records.get() + 1); recorded_bytes.set(bytes);
+            });
+            let mut out = [0; 8];
+            for expected in [b"ab".as_slice(), b"cd".as_slice(), b"e".as_slice(), b"".as_slice()] {
+                let count = reader.read(&mut out).unwrap();
+                assert_eq!(&out[..count], expected);
+            }
+            assert_eq!(reader.read(&mut []).unwrap(), 0);
+            assert_eq!(calls.get(), 5, "one underlying call per read, including empty buffers");
+            assert_eq!(records.get(), 0, "no per-read flush");
+        }
+        assert_eq!(records.get(), 1);
+        assert_eq!(recorded_bytes.get(), 5);
+    }
+
+    #[test]
+    fn network_body_reader_preserves_error_and_partial_byte_accounting() {
+        use std::cell::Cell;
+        struct FailsAfterPrefix(bool);
+        impl Read for FailsAfterPrefix {
+            fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
+                if !self.0 && !out.is_empty() { self.0 = true; out[0] = 17; return Ok(1); }
+                Err(std::io::Error::new(std::io::ErrorKind::ConnectionReset, "test reset"))
+            }
+        }
+        let records = Cell::new(0);
+        let bytes = Cell::new(0);
+        {
+            let mut reader = NetworkBodyReader::new(FailsAfterPrefix(false), |count, _| {
+                records.set(records.get() + 1); bytes.set(count);
+            });
+            let mut out = [0; 8];
+            assert_eq!(reader.read(&mut out).unwrap(), 1);
+            assert_eq!(out[0], 17);
+            let error = reader.read(&mut out).unwrap_err();
+            assert_eq!(error.kind(), std::io::ErrorKind::ConnectionReset);
+            assert_eq!(error.to_string(), "test reset");
+            assert_eq!(records.get(), 0);
+        }
+        assert_eq!(records.get(), 1);
+        assert_eq!(bytes.get(), 1, "failed reads must not add bytes");
+    }
+
+    #[test]
+    fn network_body_reader_stream_decode_and_previews_match_original() {
+        use std::cell::{Cell, RefCell};
+        fn raster(decoded: DecodedImage) -> (Vec<u8>, u32, u32) {
+            let DecodedImage::Raster(data, width, height) = decoded else { panic!("expected raster") };
+            (data.as_ref().clone(), width, height)
+        }
+        let bytes = super::super::image_data_url_bytes(
+            "data:image/gif;base64,R0lGODlhAQABAHAAACH5BAEAAAAALAAAAAABAAEAAAICRAEAOw==").unwrap();
+        let old_events = RefCell::new(Vec::new());
+        let old = decode_reader_with_previews_and_bytes(bytes.as_slice(),
+            |w, h| old_events.borrow_mut().push((0, w, h, vec![])),
+            |image| { let (pixels, w, h) = raster(image); old_events.borrow_mut().push((1, w, h, pixels)); }
+        ).unwrap();
+        let records = Cell::new(0);
+        let recorded_bytes = Cell::new(0);
+        let new_events = RefCell::new(Vec::new());
+        let reader = NetworkBodyReader::new(bytes.as_slice(), |count, _| {
+            records.set(records.get() + 1); recorded_bytes.set(count);
+        });
+        let new = decode_reader_with_previews_and_bytes(reader,
+            |w, h| new_events.borrow_mut().push((0, w, h, vec![])),
+            |image| { let (pixels, w, h) = raster(image); new_events.borrow_mut().push((1, w, h, pixels)); }
+        ).unwrap();
+        assert_eq!(new_events.into_inner(), old_events.into_inner());
+        assert_eq!(raster(new.0), raster(old.0));
+        assert_eq!(new.1, old.1);
+        assert_eq!(records.get(), 1);
+        assert_eq!(recorded_bytes.get(), bytes.len(), "captured-byte replay must not recount network bytes");
+
+        let malformed = b"not an image";
+        let old_error = decode_reader_with_previews_and_bytes(malformed.as_slice(), |_, _| {}, |_| {})
+            .err().unwrap();
+        let records = Cell::new(0);
+        let reader = NetworkBodyReader::new(malformed.as_slice(), |_, _| records.set(records.get() + 1));
+        let new_error = decode_reader_with_previews_and_bytes(reader, |_, _| {}, |_| {}).err().unwrap();
+        assert_eq!(new_error, old_error);
+        assert_eq!(records.get(), 1, "decode errors still flush body reads");
+    }
+
+    #[test]
+    fn cached_raster_reports_header_dimensions_before_pixel_decode() {
+        let mut bytes = Vec::new();
+        {
+            let mut encoder = png::Encoder::new(&mut bytes, 3, 2);
+            encoder.set_color(png::ColorType::Rgba);
+            encoder.set_depth(png::BitDepth::Eight);
+            let mut writer = encoder.write_header().unwrap();
+            writer.write_image_data(&[255; 24]).unwrap();
+        }
+        let bytes = Arc::new(bytes);
+        let mut dimensions = None;
+        let decoded = decode_cached_with_dimensions(bytes.clone(), |width, height| {
+            dimensions = Some((width, height));
+            assert_eq!(Arc::strong_count(&bytes), 2, "header inspection must not copy cached bytes");
+        }).unwrap();
+        assert_eq!(dimensions, Some((3, 2)));
+        let DecodedImage::Raster(_, width, height) = decoded else {
+            panic!("expected cached raster");
+        };
+        assert_eq!((width, height), (3, 2));
+    }
 
     #[test]
     fn palette_free_gif_stream_publishes_transparent_preview_and_final() {
@@ -681,6 +918,70 @@ mod tests {
         let regular = webmedia::bitmap::decode_raster(&bytes).unwrap();
         assert_eq!(dimensions, Some((width, height)));
         assert_eq!(pixels.as_slice(), regular.rgba);
+        assert_eq!(captured, bytes);
+    }
+
+    #[test]
+    fn avif_three_channel_auxiliary_alpha_decodes_and_preserves_cache_bytes() {
+        let bytes = include_bytes!("fixtures/avif-three-channel-alpha.avif").to_vec();
+        let direct = webmedia::bitmap::decode_raster(&bytes).unwrap();
+        assert_eq!((direct.width, direct.height), (198, 64));
+        assert!(direct.rgba.chunks_exact(4).any(|p| p[3] == 0));
+        assert!(direct.rgba.chunks_exact(4).any(|p| p[3] == 255));
+        assert!(direct.rgba.chunks_exact(4).any(|p| p[3] > 0 && p[3] < 255));
+        assert!(direct.rgba.chunks_exact(4).all(|p| p[..3].iter().all(|&v| v <= p[3])));
+        let consumed = Arc::new(AtomicUsize::new(0));
+        let reader = ChunkedReader { bytes: bytes.clone(), position: 0, consumed };
+        let mut dimensions = None;
+        let (decoded, captured) = decode_reader_with_previews_and_bytes(
+            reader,
+            |width, height| dimensions = Some((width, height)),
+            |_| {},
+        ).unwrap();
+        let DecodedImage::Raster(pixels, width, height) = decoded else { panic!("expected raster"); };
+        assert_eq!(dimensions, Some((198, 64)));
+        assert_eq!((width, height), (198, 64));
+        assert_eq!(pixels.as_slice(), direct.rgba);
+        assert_eq!(captured, bytes);
+    }
+
+    #[test]
+    fn avif_three_channel_alpha_still_rejects_mismatched_dimensions() {
+        let mut bytes = include_bytes!("fixtures/avif-three-channel-alpha.avif").to_vec();
+        let alpha_ispe = bytes.windows(4).enumerate()
+            .filter(|(_, kind)| *kind == b"ispe")
+            .nth(1).unwrap().0;
+        bytes[alpha_ispe + 8..alpha_ispe + 12].copy_from_slice(&197u32.to_be_bytes());
+        assert!(webmedia::bitmap::avif::decode(&bytes).is_err());
+    }
+
+    #[test]
+    fn avif_pixels_publish_before_trailing_metadata_and_preserve_cache_bytes() {
+        let mut bytes = include_bytes!("../../../webmedia/tests/fixtures/avif-stream-red.avif").to_vec();
+        bytes.extend_from_slice(&4096u32.to_be_bytes());
+        bytes.extend_from_slice(b"free");
+        bytes.resize(bytes.len() + 4088, 0);
+        let consumed = Arc::new(AtomicUsize::new(0));
+        let reader = ChunkedReader { bytes: bytes.clone(), position: 0, consumed: consumed.clone() };
+        let mut dimensions = None;
+        let mut previews = 0;
+        let (decoded, captured) = decode_reader_with_previews_and_bytes(
+            reader,
+            |width, height| {
+                assert!(consumed.load(Ordering::SeqCst) < bytes.len());
+                dimensions = Some((width, height));
+            },
+            |preview| {
+                assert!(consumed.load(Ordering::SeqCst) < bytes.len());
+                assert!(matches!(preview, DecodedImage::Raster(_, 64, 64)));
+                previews += 1;
+            },
+        ).unwrap();
+        let DecodedImage::Raster(pixels, width, height) = decoded else { panic!("expected raster"); };
+        assert_eq!(dimensions, Some((64, 64)));
+        assert_eq!((width, height), (64, 64));
+        assert_eq!(previews, 1);
+        assert_eq!(pixels.as_slice(), webmedia::bitmap::decode_raster(&bytes).unwrap().rgba);
         assert_eq!(captured, bytes);
     }
 

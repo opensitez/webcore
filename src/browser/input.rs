@@ -7,6 +7,34 @@ use crate::ui_events::{self, UiEvent};
 
 pub(super) const WHEEL_LINE_SCROLL_PIXELS: f32 = 40.0;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum DownloadShortcut {
+    SaveAs,
+    Manager,
+}
+
+pub(super) fn download_shortcut(
+    key: &winit::keyboard::Key,
+    modifiers: ModifiersState,
+) -> Option<DownloadShortcut> {
+    if !(modifiers.control_key() || modifiers.super_key())
+        || modifiers.alt_key()
+        || modifiers.shift_key()
+    {
+        return None;
+    }
+    let winit::keyboard::Key::Character(key) = key else {
+        return None;
+    };
+    if key.eq_ignore_ascii_case("s") {
+        Some(DownloadShortcut::SaveAs)
+    } else if key.eq_ignore_ascii_case("j") {
+        Some(DownloadShortcut::Manager)
+    } else {
+        None
+    }
+}
+
 pub(super) fn publish(
     event: &WindowEvent,
     position: (f32, f32),
@@ -54,19 +82,37 @@ pub(super) fn publish(
             };
         }
         WindowEvent::KeyboardInput { event, .. } => {
-            let (key, code, key_code) = crate::embedded_window::key_fields(&event.logical_key);
-            input.kind = if event.state == ElementState::Pressed {
-                "keydown"
-            } else {
-                "keyup"
-            }
-            .into();
-            input.key = key;
-            input.code = code;
-            input.key_code = key_code;
-            input.repeat = event.repeat;
+            input = crate::embedded_window::native_keyboard_input(event, modifiers);
         }
         _ => return,
     }
     ui_events::push(input);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn download_shortcuts_require_an_unmodified_command_chord() {
+        let s = winit::keyboard::Key::Character("S".into());
+        assert_eq!(
+            download_shortcut(&s, ModifiersState::CONTROL),
+            Some(DownloadShortcut::SaveAs)
+        );
+        assert_eq!(
+            download_shortcut(&s, ModifiersState::SUPER),
+            Some(DownloadShortcut::SaveAs)
+        );
+        assert_eq!(download_shortcut(&s, ModifiersState::empty()), None);
+        assert_eq!(
+            download_shortcut(&s, ModifiersState::CONTROL | ModifiersState::SHIFT),
+            None
+        );
+        let j = winit::keyboard::Key::Character("j".into());
+        assert_eq!(
+            download_shortcut(&j, ModifiersState::SUPER),
+            Some(DownloadShortcut::Manager)
+        );
+    }
 }

@@ -59,6 +59,7 @@ pub(crate) fn parse_html_children(
             }) => {
                 parser.pos += 1;
                 match tag.as_str() {
+                    "html" => { parser.merge_document_attributes("html", &attrs); }
                     "head" => {
                         if !parser.head_closed {
                             if !self_closing {
@@ -71,7 +72,7 @@ pub(crate) fn parse_html_children(
                     }
                     "body" => {
                         parser.head_closed = true;
-                        body_box.attributes = attrs;
+                        parser.merge_document_attributes("body", &attrs);
                         apply_property(
                             std::sync::Arc::make_mut(&mut body_box.style),
                             "display",

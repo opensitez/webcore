@@ -15,6 +15,195 @@ const BASE: &str = "http://base.example.org/dir/page.html?bq#bh";
 fn base() -> Url {
     parse(BASE, None).expect("the base parses")
 }
+
+#[test]
+fn anchor_fragment_raw_match_precedes_decoded_match() {
+    for (html, fragment, expected) in [
+        (
+            "<p id='a b' data-key=decoded></p><p id='a%20b' data-key=raw></p>",
+            "a%20b",
+            "raw",
+        ),
+        (
+            "<p id='a b' data-key=decoded></p><a name='a%20b' data-key=raw></a>",
+            "a%20b",
+            "raw",
+        ),
+        (
+            "<a name='a%20b' data-key=name></a><p id='a%20b' data-key=id></p>",
+            "a%20b",
+            "id",
+        ),
+        (
+            "<a name='a b' data-key=name></a><p id='a b' data-key=id></p>",
+            "a%20b",
+            "id",
+        ),
+        ("<a name='a b' data-key=name></a>", "a%20b", "name"),
+        ("<p id='a+b' data-key=plus></p>", "a+b", "plus"),
+        ("<p id='%zz' data-key=literal></p>", "%zz", "literal"),
+        (
+            "<p id='&#xfffd;' data-key=replacement></p>",
+            "%FF",
+            "replacement",
+        ),
+        ("<p id='&#xfeff;x' data-key=bom></p>", "%EF%BB%BFx", "bom"),
+    ] {
+        let doc = parse_html_with_base(html, &format!("https://example.test/#{fragment}"));
+        let target = doc.fragment_target_id();
+        assert_ne!(target, 0, "{fragment}: {html}");
+        assert_eq!(
+            doc.get_attribute(target, "data-key").as_deref(),
+            Some(expected),
+            "{fragment}: {html}"
+        );
+    }
+}
+
+#[test]
+fn anchor_fragment_duplicates_follow_current_tree_order() {
+    for attribute in ["id", "name"] {
+        let mut doc = parse_html_with_base(
+            &format!(
+                "<a {attribute}=dup data-key=first></a><a {attribute}=dup data-key=second></a>"
+            ),
+            "https://example.test/#dup",
+        );
+        let anchors = doc.get_elements_by_tag_name("a");
+        assert_eq!(doc.fragment_target_id(), anchors[0]);
+        let parent = doc.parent_node(anchors[0]);
+        doc.append_child(parent, anchors[0]);
+        assert_eq!(doc.fragment_target_id(), anchors[1]);
+        doc.remove_child(anchors[1]);
+        assert_eq!(doc.fragment_target_id(), anchors[0]);
+    }
+}
+
+#[test]
+fn anchor_fragment_excludes_shadow_and_detached_anchors() {
+    for attribute in ["id", "name"] {
+        let mut doc = parse_html_with_base(
+            &format!(
+                "<div id=host><template shadowrootmode=open><a {attribute}=target></a></template></div><a {attribute}=target data-key=light></a>"
+            ),
+            "https://example.test/#target",
+        );
+        let target = doc.fragment_target_id();
+        assert_eq!(
+            doc.get_attribute(target, "data-key").as_deref(),
+            Some("light")
+        );
+        doc.remove_child(target);
+        assert_eq!(doc.fragment_target_id(), 0);
+    }
+}
+
+#[test]
+fn anchor_fragment_hidden_matches_and_top_precedence() {
+    let doc = parse_html_with_base(
+        "<div hidden><a name=target></a></div>",
+        "https://example.test/#target",
+    );
+    assert_ne!(
+        doc.fragment_target_id(),
+        0,
+        "hidden elements remain in the document tree"
+    );
+    for fragment in ["", "missing", "ToP", "%74op"] {
+        let doc = parse_html_with_base("<p></p>", &format!("https://example.test/#{fragment}"));
+        assert_eq!(doc.fragment_target_id(), 0);
+    }
+    let doc = parse_html_with_base("<a name=top></a>", "https://example.test/#%74op");
+    assert_ne!(
+        doc.fragment_target_id(),
+        0,
+        "an element match precedes the special top value"
+    );
+}
+
+#[test]
+fn anchor_fragment_legacy_name_requires_html_anchor_type() {
+    let mut doc = parse_html_with_base("<main></main>", "https://example.test/#target");
+    let parent = doc.get_elements_by_tag_name("main")[0];
+    for (namespace, name) in [
+        ("http://www.w3.org/2000/svg", "a"),
+        ("urn:example", "a"),
+        (crate::dom::HTML_NAMESPACE, "A"),
+        (crate::dom::HTML_NAMESPACE, "area"),
+    ] {
+        let element = doc.create_element_ns(namespace, name);
+        doc.set_attribute(element, "name", "target");
+        doc.append_child(parent, element);
+        assert_eq!(doc.fragment_target_id(), 0, "{namespace}: {name}");
+    }
+    let anchor = doc.create_element_ns(crate::dom::HTML_NAMESPACE, "html:a");
+    doc.set_attribute(anchor, "name", "target");
+    doc.append_child(parent, anchor);
+    assert_eq!(doc.fragment_target_id(), anchor);
+
+    // Foreign elements can still be indicated by their ID, ahead of names.
+    let foreign = doc.get_elements_by_tag_name("a")[0];
+    doc.set_attribute(foreign, "id", "target");
+    assert_eq!(doc.fragment_target_id(), foreign);
+}
+
+#[test]
+fn anchor_fragment_matches_are_case_sensitive_and_decode_only_once() {
+    for (fragment, expected) in [
+        ("Target", "upper"),
+        ("target", "lower"),
+        ("TARGET", ""),
+        ("%2520", "encoded"),
+        ("%20", "encoded"),
+        ("%2", "truncated"),
+        ("%E2%82%AC", "unicode"),
+    ] {
+        let doc = parse_html_with_base(
+            "<a name=Target data-key=upper></a><a name=target data-key=lower></a>\
+             <p id='%20' data-key=encoded></p><p id=' ' data-key=space></p>\
+             <p id='%2' data-key=truncated></p><p id='&#x20ac;' data-key=unicode></p>",
+            &format!("https://example.test/#{fragment}"),
+        );
+        assert_eq!(
+            doc.get_attribute(doc.fragment_target_id(), "data-key")
+                .unwrap_or_default(),
+            expected,
+            "{fragment}"
+        );
+    }
+    // The decoded space is considered only when the literal "%20" is absent.
+    let doc = parse_html_with_base("<p id=' ' data-key=space></p>", "https://example.test/#%20");
+    assert_eq!(
+        doc.get_attribute(doc.fragment_target_id(), "data-key")
+            .as_deref(),
+        Some("space")
+    );
+}
+
+#[test]
+fn anchor_fragment_id_and_name_attributes_must_have_no_namespace() {
+    for attribute in ["id", "name"] {
+        let mut doc = parse_html_with_base("<main></main>", "https://example.test/#target");
+        let parent = doc.get_elements_by_tag_name("main")[0];
+        let foreign_attribute = doc.create_element("a");
+        doc.set_attribute_ns(foreign_attribute, "urn:example", attribute, "target");
+        doc.append_child(parent, foreign_attribute);
+        assert_eq!(
+            doc.fragment_target_id(),
+            0,
+            "namespaced {attribute} must not match"
+        );
+
+        let plain_attribute = doc.create_element("a");
+        doc.set_attribute(plain_attribute, attribute, "target");
+        doc.append_child(parent, plain_attribute);
+        assert_eq!(
+            doc.fragment_target_id(),
+            plain_attribute,
+            "later unnamespaced {attribute} must match"
+        );
+    }
+}
 fn u(input: &str) -> Url {
     parse(input, Some(&base())).expect("parses")
 }

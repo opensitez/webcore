@@ -1,5 +1,428 @@
 // Pixel-level render tests for blend modes, gradients, and layout.
 #[test]
+fn all_unset_overlay_does_not_cover_decoded_video_pixels() {
+    for scale in [1.0, 2.0] {
+        let mut renderer = Renderer::new();
+        let mut doc = renderer.load_html_vp(r#"<style>
+            body{margin:0}button{all:unset;cursor:pointer}
+            #host{position:relative;width:100px;height:60px}
+            video{position:absolute;inset:0;width:100%;height:100%;z-index:2}
+            button{position:absolute;inset:0;z-index:99}
+            </style><div id=host><button aria-label=Play></button><video id=movie></video></div>"#,
+            140.0,100.0);
+        let id = doc.get_element_by_id("movie").unwrap();
+        let video = doc.find_webcore_mut(id).unwrap();
+        video.image_data = Some(std::sync::Arc::new(vec![0,128,64,255].repeat(4)));
+        video.image_width = 2;
+        video.image_height = 2;
+        video.image_data_width = 2;
+        video.image_data_height = 2;
+        video.media_paused = false;
+        let mut pixels = Pixmap::new((140.0*scale) as u32,(100.0*scale) as u32).unwrap();
+        renderer.render(&mut doc, &mut pixels, scale);
+        assert_eq!(pixel(&pixels,(50.0*scale) as u32,(30.0*scale) as u32), (0,128,64,255));
+    }
+}
+
+#[test]
+fn captioned_table_decorations_use_grid_boxes_not_the_wrapper() {
+    use crate::renderer::display_list::PaintCmd;
+    use crate::renderer::display_list_builder::build_display_list_full;
+    for side in ["top", "bottom"] {
+        for collapse in ["separate", "collapse"] {
+            let html = format!(r#"<style>
+                body{{margin:0;background:white}}
+                table{{width:100px;border-spacing:0;border:4px solid black;padding:3px;
+                    border-collapse:{collapse};background:rgb(0,96,128);border-radius:10%}}
+                caption{{caption-side:{side};height:20px;margin:6px 0 10px;background:yellow}}
+                td{{height:40px;padding:0}}
+                </style><table id=t><caption>Caption</caption><tr><td>Grid</td></tr></table>"#);
+            let mut renderer = Renderer::new();
+            let mut doc = renderer.load_html_vp(&html, 220.0, 180.0);
+            let mut pixels = Pixmap::new(220, 180).unwrap();
+            renderer.render(&mut doc, &mut pixels, 1.0);
+            let table = crate::dom::query_selector(&doc.root, "#t").unwrap();
+            let grid = table.layout.box_fragments[0];
+            assert_eq!(grid.w, 100.0, "resolved border-box width: {side}/{collapse}");
+            let wrapper = table.layout.border_rect;
+            assert_ne!(grid, wrapper);
+            let list = build_display_list_full(&doc.root, 220.0, 180.0, 0.0, 0.0,
+                0, 0, &std::collections::HashSet::new(), "");
+            let backgrounds: Vec<_> = list.commands.iter().filter_map(|cmd| match cmd {
+                PaintCmd::FillRect {rect, color, ..} if color.r == 0 && color.g == 96 && color.b == 128 => Some(*rect),
+                _ => None,
+            }).collect();
+            assert_eq!(backgrounds, [grid], "{side}/{collapse}");
+            if collapse == "separate" {
+                assert!(list.commands.iter().any(|cmd| matches!(cmd,
+                    PaintCmd::Border {rect, radii, radii_y, ..} if *rect == grid
+                        && (radii[0] - grid.w * 0.1).abs() < 0.01
+                        && (radii_y[0] - grid.h * 0.1).abs() < 0.01)));
+            }
+            let x = (grid.x + grid.w / 2.0) as u32;
+            let caption = crate::dom::query_selector(&doc.root, "caption").unwrap();
+            let margin_y = if side == "top" {
+                (caption.layout.border_rect.bottom() + grid.y) / 2.0
+            } else {
+                (grid.bottom() + caption.layout.border_rect.y) / 2.0
+            };
+            assert_eq!(pixel(&pixels, x, margin_y as u32), (255,255,255,255));
+            renderer.render(&mut doc, &mut pixels, 1.0);
+            assert_eq!(crate::dom::query_selector(&doc.root, "#t").unwrap().layout.border_rect, wrapper);
+        }
+    }
+}
+
+#[test]
+fn captioned_table_background_origins_and_shadows_share_grid_geometry() {
+    use crate::renderer::display_list::PaintCmd;
+    use crate::renderer::display_list_builder::build_display_list_full;
+    let mut renderer = Renderer::new();
+    let doc = renderer.load_html_vp(r#"<style>body{margin:0}
+        table{width:100px;border:4px solid black;padding:3px;border-spacing:0;
+            background:linear-gradient(red,blue);background-origin:content-box;background-clip:padding-box;
+            box-shadow:2px 3px 1px green,inset 1px 1px 1px red}
+        caption{height:20px;margin-bottom:10px}td{height:40px;padding:0}</style>
+        <table id=t><caption>Caption</caption><tr><td>Grid</td></tr></table>"#, 220.0, 180.0);
+    let table = crate::dom::query_selector(&doc.root, "#t").unwrap();
+    let (content, padding, border) = table.layout.principal_box_rects(table.used_display());
+    assert_eq!(border, table.layout.box_fragments[0]);
+    assert_eq!(padding.y, border.y + 4.0);
+    assert_eq!(content.y, padding.y + 3.0);
+    let list = build_display_list_full(&doc.root, 220.0, 180.0, 0.0, 0.0,
+        0, 0, &std::collections::HashSet::new(), "");
+    assert!(list.commands.iter().any(|cmd| matches!(cmd, PaintCmd::Gradient {rect, ..} if *rect == content)));
+    assert!(list.commands.iter().any(|cmd| matches!(cmd, PaintCmd::BoxShadow {rect, inset:false, ..} if *rect == border)));
+    assert!(list.commands.iter().any(|cmd| matches!(cmd, PaintCmd::BoxShadow {rect, inset:true, ..} if *rect == padding)));
+}
+
+#[test]
+fn mixed_direction_styled_separators_keep_their_paint_advance() {
+    use crate::renderer::display_list_builder::build_display_list_full_with_font_system;
+    use crate::renderer::display_list::PaintCmd;
+    let mut renderer = Renderer::new();
+    let mut doc = renderer.load_html_vp(
+        "<style>body{margin:0;font:16px Arial}p{margin:0}</style><p><b>English</b>&nbsp;<b>·</b> <a>Ænglisc</a>&nbsp;<b>·</b> <bdi dir=rtl>العربية</bdi></p>",
+        700.0, 100.0,
+    );
+    let mut pixels = Pixmap::new(700, 100).unwrap();
+    renderer.render(&mut doc, &mut pixels, 1.0);
+    let list = build_display_list_full_with_font_system(
+        &doc.root, 700.0, 100.0, 0.0, 0.0, 0, 0,
+        &std::collections::HashSet::new(), "", Some(&mut renderer.font_system),
+    );
+    let english = list.commands.iter().find_map(|cmd| match cmd {
+        PaintCmd::Text { text, x, font_size, font_weight, font_style, font_family, .. } if text == "English" => {
+            Some((*x, *font_size, *font_weight, *font_style, font_family.clone()))
+        }
+        _ => None,
+    }).unwrap();
+    let dot = list.commands.iter().find_map(|cmd| match cmd {
+        PaintCmd::Text { text, x, .. } if text == "·" => Some(*x),
+        _ => None,
+    }).unwrap();
+    let next_link = list.commands.iter().find_map(|cmd| match cmd {
+        PaintCmd::Text { text, x, .. } if text == "Ænglisc" => Some(*x),
+        _ => None,
+    }).unwrap();
+    let width = crate::layout::inline_layout::measure_text_width_weighted(
+        "English", english.1, Some(&mut renderer.font_system),
+        crate::types::FontWeight::Value(english.2 as u16),
+        crate::types::FontStyle::Normal, 1.0, &english.4, 100.0,
+    );
+    assert!(dot - english.0 - width > 2.0, "NBSP before styled separator disappeared: {dot} - {} - {width}", english.0);
+    assert!(next_link - dot > 7.0, "space after styled separator disappeared: {next_link} - {dot}");
+}
+
+#[test]
+fn negative_outline_offsets_keep_each_axis_renderable() {
+    use crate::types::CssLength;
+    let mut style = crate::types::ComputedStyle::default();
+    style.outline_width = CssLength::Px(6.0);
+    style.outline_offset = CssLength::Px(-30.0);
+    let border = crate::types::Rect::new(40.0, 40.0, 80.0, 40.0);
+    let initial = crate::types::ComputedStyle::INITIAL_FONT_SIZE_PX;
+    let context = crate::types::TransformCtx { font_px: initial, root_font_px: initial, viewport_w: 400.0, viewport_h: 300.0 };
+    assert_eq!(style.outline_geometry(border, context).rect, crate::types::Rect::new(64.0, 54.0, 32.0, 12.0));
+    style.outline_offset = CssLength::Px(-100.0);
+    assert_eq!(style.outline_geometry(border, context).rect, crate::types::Rect::new(74.0, 54.0, 12.0, 12.0));
+}
+
+#[test]
+fn outline_geometry_resolves_viewport_lengths_once_in_paint_context() {
+    let mut style = crate::types::ComputedStyle::default();
+    crate::css::apply_property(&mut style, "outline", "calc(1vw + 1px) solid red");
+    crate::css::apply_property(&mut style, "outline-offset", "1vh");
+    let initial = crate::types::ComputedStyle::INITIAL_FONT_SIZE_PX;
+    let border = crate::types::Rect::new(40.0,40.0,80.0,40.0);
+    let outline = style.outline_geometry(border, crate::types::TransformCtx {
+        font_px: initial, root_font_px: initial, viewport_w: 400.0, viewport_h: 300.0,
+    });
+    assert_eq!(outline.width, 5.0);
+    assert_eq!(outline.offset, 3.0);
+    assert_eq!(outline.rect, crate::types::Rect::new(32.0,32.0,96.0,56.0));
+}
+
+#[test]
+fn rounded_outline_relief_styles_keep_their_light_and_dark_bands() {
+    for style in ["groove", "ridge", "inset", "outset"] {
+        let mut renderer = Renderer::new();
+        let mut doc = renderer.load_html_vp(&format!("<style>body{{margin:0;background:white}}div{{position:absolute;left:40px;top:40px;width:80px;height:40px;border-radius:12px;outline:6px {style} rgb(180,100,50);outline-offset:4px}}</style><div></div>"), 160.0, 120.0);
+        let mut pixels = Pixmap::new(160, 120).unwrap();
+        renderer.render(&mut doc, &mut pixels, 1.0);
+        let outer_top = pixels.pixel(80, 31).unwrap().red();
+        let inner_top = pixels.pixel(80, 34).unwrap().red();
+        let bottom = pixels.pixel(80, 88).unwrap().red();
+        match style {
+            "groove" => assert!(outer_top < inner_top),
+            "ridge" => assert!(outer_top > inner_top),
+            "inset" => {
+                assert!(outer_top < bottom);
+                assert!(pixels.pixel(115, 35).unwrap().red() < pixels.pixel(125, 45).unwrap().red());
+            }
+            "outset" => {
+                assert!(outer_top > bottom);
+                assert!(pixels.pixel(115, 35).unwrap().red() > pixels.pixel(125, 45).unwrap().red());
+            }
+            _ => unreachable!(),
+        }
+    }
+}
+
+#[test]
+fn outline_patterns_stay_inside_outer_bounds_at_each_dpr() {
+    for scale in [1.0, 2.0] {
+        for style in ["solid", "dashed", "dotted", "double"] {
+            let mut renderer = Renderer::new();
+            let mut doc = renderer.load_html_vp(&format!("<style>body{{margin:0;background:white}}div{{position:absolute;left:40px;top:40px;width:80px;height:40px;border-radius:0;outline:6px {style} red;outline-offset:4px}}</style><div></div>"), 160.0, 120.0);
+            let mut pixels = Pixmap::new((160.0 * scale) as u32, (120.0 * scale) as u32).unwrap();
+            renderer.render(&mut doc, &mut pixels, scale);
+            let red = |x: f32, y: f32| {
+                let pixel = pixels.pixel(((x + 0.5) * scale) as u32, ((y + 0.5) * scale) as u32).unwrap();
+                pixel.red() > 200 && pixel.green() < 50 && pixel.blue() < 50
+            };
+            assert!(!red(80.0, 29.0), "{style} outline escapes its outer edge at {scale}x");
+            assert!(!red(80.0, 37.0), "{style} outline fills its offset gap at {scale}x");
+            match style {
+                "solid" => {
+                    assert!((48..112).all(|x| red(x as f32, 33.0)));
+                    assert!(red(31.0, 31.0), "zero border radius must retain square outline corners");
+                }
+                "dashed" | "dotted" => {
+                    let ink = (48..112).filter(|&x| red(x as f32, 33.0)).count();
+                    assert!(ink > 0 && ink < 64, "{style} must contain ink and gaps, ink={ink} DPR={scale}");
+                }
+                "double" => {
+                    assert!(red(80.0, 30.0) && red(80.0, 35.0));
+                    assert!(!red(80.0, 32.0), "double outline must leave its middle stripe empty");
+                }
+                _ => unreachable!(),
+            }
+        }
+    }
+}
+
+#[test]
+fn text_beside_top_aligned_atomic_boxes_keeps_its_own_line_height() {
+    for display in ["inline-block", "inline-flex", "inline-grid"] {
+        for scale in [1.0, 2.0] {
+            let mut renderer = Renderer::new();
+            let mut render = |inner: &str| {
+                let mut doc = renderer.load_html_vp(&format!("<style>body{{margin:0;background:white;font:16px Arial}}.row{{line-height:20px}}.box{{display:{display};vertical-align:top;width:40px;height:80px;background:blue}}</style><div class=row>{inner}</div>"), 200.0, 100.0);
+                let mut pixels =
+                    Pixmap::new((200.0 * scale) as u32, (100.0 * scale) as u32).unwrap();
+                renderer.render(&mut doc, &mut pixels, scale);
+                pixels
+            };
+            let normal = render("text");
+            let tall = render("text <span class=box></span>");
+            assert!(
+                (0..(20.0 * scale) as u32).any(|y| (0..(20.0 * scale) as u32).any(|x| {
+                    let pixel = normal.pixel(x, y).unwrap();
+                    pixel.red() < 128
+                        && pixel.green() < 128
+                        && pixel.blue() < 128
+                        && pixel.alpha() > 0
+                })),
+                "control must actually paint text: {display}/{scale}"
+            );
+            for y in 0..(20.0 * scale) as u32 {
+                for x in 0..(20.0 * scale) as u32 {
+                    assert_eq!(
+                        normal.pixel(x, y),
+                        tall.pixel(x, y),
+                        "{display}/{scale} at {x},{y}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn accent_color_reaches_native_control_pixels_and_respects_appearance_none() {
+    for markup in [
+        r#"<input type="checkbox" checked>"#,
+        r#"<input type="radio" checked>"#,
+        r#"<input type="range" value="50">"#,
+        r#"<progress value=".5" max="1"></progress>"#,
+    ] {
+        for scale in [1.0, 2.0] {
+            for none in [false, true] {
+                let mut renderer = Renderer::new();
+                let appearance = if none { "appearance:none;" } else { "" };
+                let mut doc = renderer.load_html_vp(&format!("<style>body{{margin:0;background:white}}input,progress{{position:absolute;left:10px;top:10px;width:80px;height:30px;border:0;padding:0;accent-color:red;{appearance}}}</style>{markup}"), 110.0, 60.0);
+                let mut pixels =
+                    Pixmap::new((110.0 * scale) as u32, (60.0 * scale) as u32).unwrap();
+                renderer.render(&mut doc, &mut pixels, scale);
+                let red = pixels
+                    .pixels()
+                    .iter()
+                    .filter(|p| p.red() > 200 && p.green() < 30 && p.blue() < 30)
+                    .count();
+                assert_eq!(
+                    red > 10,
+                    !none,
+                    "{markup} appearance:none={none} {scale}x red pixels={red}"
+                );
+            }
+        }
+    }
+    assert_eq!(
+        crate::widgets::accent_contrast(crate::types::Color::BLACK),
+        (255, 255, 255, 255)
+    );
+    assert_eq!(
+        crate::widgets::accent_contrast(crate::types::Color::WHITE),
+        (0, 0, 0, 255)
+    );
+}
+
+#[test]
+fn generated_gradient_masks_share_alpha_luminance_and_repeating_paint() {
+    let red = (255, 0, 0, 255);
+    let white = (255, 255, 255, 255);
+    for (image, mode, points) in [
+        (
+            "linear-gradient(to right, transparent 50%, black 50%)",
+            "alpha",
+            vec![(20, 30, white), (80, 30, red)],
+        ),
+        (
+            "linear-gradient(to right, black 50%, white 50%)",
+            "luminance",
+            vec![(20, 30, white), (80, 30, red)],
+        ),
+        (
+            "linear-gradient(black, white)",
+            "alpha",
+            vec![(20, 30, red), (80, 30, red)],
+        ),
+        (
+            "repeating-linear-gradient(to right, black 0px, black 10px, transparent 10px, transparent 20px)",
+            "alpha",
+            vec![(5, 30, red), (15, 30, white), (25, 30, red)],
+        ),
+        (
+            "radial-gradient(circle at center, black 20px, transparent 20px)",
+            "alpha",
+            vec![(50, 30, red), (5, 5, white)],
+        ),
+        (
+            "linear-gradient(black, black), linear-gradient(black, black)",
+            "alpha",
+            vec![(20, 30, red)],
+        ),
+    ] {
+        for scale in [1.0, 2.0] {
+            let mut renderer = Renderer::new();
+            let mut doc = renderer.load_html_vp(&format!("<style>body{{margin:0;background:white}}#target{{width:100px;height:60px;background:red;mask-image:{image};mask-mode:{mode}}}</style><div id=target></div>"), 120.0, 80.0);
+            let mut pixels = Pixmap::new((120.0 * scale) as u32, (80.0 * scale) as u32).unwrap();
+            renderer.render(&mut doc, &mut pixels, scale);
+            for &(x, y, expected) in &points {
+                assert_eq!(
+                    pixel(
+                        &pixels,
+                        (x as f32 * scale) as u32,
+                        (y as f32 * scale) as u32
+                    ),
+                    expected,
+                    "{image}, {mode} at {scale}x ({x},{y})"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn gradient_mask_current_color_remains_live_and_none_clears_it() {
+    let mut renderer = Renderer::new();
+    let mut doc = renderer.load_html_vp("<style>body{margin:0;background:white}#target{width:100px;height:60px;background:red;color:white;mask-image:linear-gradient(currentColor, currentColor);mask-mode:luminance}</style><div id=target></div>", 120.0, 80.0);
+    let id = doc.get_element_by_id("target").unwrap();
+    let mut pixels = Pixmap::new(120, 80).unwrap();
+    renderer.render(&mut doc, &mut pixels, 1.0);
+    assert_eq!(pixel(&pixels, 20, 30), (255, 0, 0, 255));
+    doc.set_style_property(id, "color", "black");
+    renderer.invalidate_display_list();
+    renderer.layout_engine().layout(&mut doc, 120.0);
+    renderer.render(&mut doc, &mut pixels, 1.0);
+    assert_eq!(pixel(&pixels, 20, 30), (255, 255, 255, 255));
+    doc.set_style_property(id, "mask-image", "none");
+    renderer.invalidate_display_list();
+    renderer.layout_engine().layout(&mut doc, 120.0);
+    renderer.render(&mut doc, &mut pixels, 1.0);
+    assert_eq!(pixel(&pixels, 20, 30), (255, 0, 0, 255));
+    assert!(
+        doc.get_node(id)
+            .unwrap()
+            .style
+            .rare()
+            .mask_gradient
+            .is_none()
+    );
+}
+
+#[test]
+fn image_set_zero_resolution_does_not_paint_retained_background_pixels() {
+    for scale in [1.0, 2.0] {
+        let mut renderer = Renderer::new();
+        let mut doc = renderer.load_html_vp("<style>body{margin:0;background:white}#target{width:80px;height:40px;background-image:url(previous.png);background-image:image-set(url(zero.png) 0x)}</style><div id=target></div>", 100.0, 60.0);
+        let node = crate::dom::query_selector_mut(&mut doc.root, "#target").unwrap();
+        node.bg_image_data = Some(std::sync::Arc::new(vec![255, 0, 0, 255]));
+        node.bg_image_width = 1;
+        node.bg_image_height = 1;
+        let mut pixels = Pixmap::new((100.0 * scale) as u32, (60.0 * scale) as u32).unwrap();
+        renderer.render(&mut doc, &mut pixels, scale);
+        assert_eq!(
+            pixel(&pixels, (20.0 * scale) as u32, (20.0 * scale) as u32),
+            (255, 255, 255, 255)
+        );
+    }
+}
+
+#[test]
+fn image_set_invalid_mask_is_transparent_rather_than_no_mask() {
+    for source in [
+        "image-set(url(zero.png) 0x)",
+        "image-set(url(negative.png) calc(-1dppx))",
+        "image-set(url(unsupported.png) type('application/unknown'))",
+        "none, image-set(url(zero.png) 0x)",
+    ] {
+        for scale in [1.0, 2.0] {
+            let mut renderer = Renderer::new();
+            let mut doc = renderer.load_html_vp(&format!("<style>body{{margin:0;background:white}}#target{{width:80px;height:40px;background:red;mask-image:{source}}}#child{{width:40px;height:40px;background:blue}}</style><div id=target><div id=child></div></div>"), 100.0, 60.0);
+            let mut pixels = Pixmap::new((100.0 * scale) as u32, (60.0 * scale) as u32).unwrap();
+            renderer.render(&mut doc, &mut pixels, scale);
+            assert_eq!(
+                pixel(&pixels, (20.0 * scale) as u32, (20.0 * scale) as u32),
+                (255, 255, 255, 255),
+                "{source} at {scale}x"
+            );
+        }
+    }
+}
+
+#[test]
 fn native_control_scrollbars_paint_only_when_content_overflows() {
     for scale in [1.0, 2.0] {
         for overflow in ["auto", "hidden"] {
@@ -115,8 +538,8 @@ fn progress_native_fill_obeys_rtl_clipping_and_appearance() {
                 (left, right)
             };
             assert!(
-                filled.2 > filled.0 + 100,
-                "native fraction starts at the directional edge"
+                u16::from(filled.2) > u16::from(filled.0) + 100,
+                "native fraction starts at the directional edge: {filled:?}"
             );
             assert!(
                 empty.0 > 200 && empty.1 > 200,
@@ -391,6 +814,155 @@ fn control_text_indent_is_in_css_pixels_at_device_scale() {
 }
 
 #[test]
+fn gradient_hints_reach_linear_radial_and_repeating_pixels() {
+    for scale in [1.0, 2.0] {
+        let mut renderer = Renderer::new();
+        let mut doc = renderer.load_html_vp(
+            "<style>body{margin:0;background:white}div{width:100px;height:20px}\
+             #linear{background:linear-gradient(to right,red,20%,blue)}\
+             #radial{height:100px;background:radial-gradient(circle 50px at center,red,20%,blue)}\
+             #repeat{background:repeating-linear-gradient(to right,red 0px,4px,blue 20px)}</style>\
+             <div id=linear></div><div id=radial></div><div id=repeat></div>",
+            200.0,
+            200.0,
+        );
+        let mut pixels = Pixmap::new((200.0 * scale) as u32, (200.0 * scale) as u32).unwrap();
+        renderer.render(&mut doc, &mut pixels, scale);
+        for (id, x, y) in [
+            ("linear", 20.0, 10.0),
+            ("radial", 60.0, 70.0),
+            ("repeat", 4.0, 130.0),
+        ] {
+            let px = (x * scale) as u32;
+            let py = (y * scale) as u32;
+            let cx = (px as f32 + 0.5) / scale;
+            let cy = (py as f32 + 0.5) / scale;
+            let position = match id {
+                "linear" => cx / 100.0,
+                "radial" => ((cx - 50.0).powi(2) + (cy - 70.0).powi(2)).sqrt() / 50.0,
+                _ => cx / 20.0,
+            };
+            let weight = position.powf(0.5_f32.ln() / 0.2_f32.ln());
+            let (r, g, b, _) = pixel(&pixels, px, py);
+            assert!(
+                (b as f32 - weight * 255.0).abs() <= 3.0,
+                "{id}, scale={scale}: blue={b}"
+            );
+            assert!(
+                (r as f32 - (1.0 - weight) * 255.0).abs() <= 3.0,
+                "{id}, scale={scale}: red={r}"
+            );
+            assert_eq!(g, 0);
+        }
+    }
+}
+
+#[test]
+fn single_stop_gradients_paint_solid_color_for_all_gradient_kinds() {
+    for scale in [1.0, 2.0] {
+        let mut renderer = Renderer::new();
+        for source in [
+            "linear-gradient(rgba(128,0,255,0.5) 37%)",
+            "radial-gradient(rgba(128,0,255,0.5) 200%)",
+            "conic-gradient(rgba(128,0,255,0.5) -90deg)",
+            "repeating-linear-gradient(rgba(128,0,255,0.5) 12px)",
+            "repeating-radial-gradient(rgba(128,0,255,0.5) 12px)",
+            "repeating-conic-gradient(rgba(128,0,255,0.5) 270deg)",
+        ] {
+            let html = format!("<style>body{{margin:0;background:white}}div{{width:24px;height:24px;background-image:{source}}}</style><div></div>");
+            let mut doc = renderer.load_html_vp(&html, 32.0, 32.0);
+            let mut pixmap = Pixmap::new((32.0 * scale) as u32, (32.0 * scale) as u32).unwrap();
+            renderer.render(&mut doc, &mut pixmap, scale);
+            for (x, y) in [(2, 2), (12, 12), (22, 22)] {
+                let color = pixmap.pixel((x as f32 * scale) as u32, (y as f32 * scale) as u32).unwrap();
+                assert!((i16::from(color.red()) - 191).abs() <= 1, "{source}, scale={scale}");
+                assert!((i16::from(color.green()) - 127).abs() <= 1, "{source}, scale={scale}");
+                assert_eq!((color.blue(), color.alpha()), (255, 255), "{source}, scale={scale}");
+            }
+        }
+    }
+}
+
+#[test]
+fn partial_alpha_background_gradients_use_premultiplied_interpolation() {
+    for scale in [1.0, 2.0] {
+        let mut renderer = Renderer::new();
+        let mut doc = renderer.load_html_vp(
+            "<style>body{margin:0;background:white}div{width:100px;height:20px}\
+             #linear{background:linear-gradient(to right,rgba(255,0,0,.25),rgba(0,0,255,.75))}\
+             #radial{height:100px;background:radial-gradient(circle 50px at center,rgba(255,0,0,.25),rgba(0,0,255,.75))}\
+             #repeat{background:repeating-linear-gradient(to right,rgba(255,0,0,.25),rgba(0,0,255,.75) 20px)}</style>\
+             <div id=linear></div><div id=radial></div><div id=repeat></div>", 200.0, 200.0);
+        let mut pixels = Pixmap::new((200.0 * scale) as u32, (200.0 * scale) as u32).unwrap();
+        renderer.render(&mut doc, &mut pixels, scale);
+        for (id, x, y) in [
+            ("linear", 50.0, 10.0),
+            ("radial", 75.0, 70.0),
+            ("repeat", 10.0, 130.0),
+        ] {
+            let px = (x * scale) as u32;
+            let py = (y * scale) as u32;
+            let cx = (px as f32 + 0.5) / scale;
+            let cy = (py as f32 + 0.5) / scale;
+            let t = match id {
+                "linear" => cx / 100.0,
+                "radial" => ((cx - 50.0).powi(2) + (cy - 70.0).powi(2)).sqrt() / 50.0,
+                _ => cx / 20.0,
+            };
+            let alpha = 64.0 * (1.0 - t) + 191.0 * t;
+            let white = 255.0 - alpha;
+            let expected = [64.0 * (1.0 - t) + white, white, 191.0 * t + white];
+            let (r, g, b, _) = pixel(&pixels, px, py);
+            for (actual, expected) in [r, g, b].into_iter().zip(expected) {
+                assert!(
+                    (actual as f32 - expected).abs() <= 3.0,
+                    "{id}, scale={scale}: actual={actual}, expected={expected}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn single_line_control_text_survives_padding_larger_than_content_height() {
+    for placeholder in [false, true] {
+        for scale in [1.0, 2.0] {
+            let mut renderer = Renderer::new();
+            let attr = if placeholder {
+                "placeholder='Search'"
+            } else {
+                "value='Search'"
+            };
+            let mut doc = renderer.load_html_vp(&format!(
+                "<style>body{{margin:0;background:white}}input{{display:block;box-sizing:border-box;\
+                 width:180px;height:34px;padding:12px;border:0;background:white;color:red;\
+                 font:14px/24.5px sans-serif}}input::placeholder{{color:red;opacity:1}}</style>\
+                 <input {attr}>"), 240.0, 100.0);
+            let mut pixels = Pixmap::new((240.0 * scale) as u32, (100.0 * scale) as u32).unwrap();
+            renderer.render(&mut doc, &mut pixels, scale);
+            let ink_rows: Vec<_> = (0..pixels.height())
+                .filter(|&y| {
+                    (0..pixels.width()).any(|x| {
+                        let (r, g, b, _) = pixel(&pixels, x, y);
+                        r > 150 && g < 100 && b < 100
+                    })
+                })
+                .collect();
+            let first = *ink_rows.first().expect("input text must be visible") as f32 / scale;
+            let last = *ink_rows.last().unwrap() as f32 / scale;
+            assert!(
+                last - first >= 8.0,
+                "text was vertically clipped: {first}..{last}"
+            );
+            assert!(
+                (10.0..24.0).contains(&((first + last) / 2.0)),
+                "text must remain centered: placeholder={placeholder}, scale={scale}, {first}..{last}"
+            );
+        }
+    }
+}
+
+#[test]
 fn select_popup_paints_live_hover_and_inherited_text_color_at_device_scale() {
     for scale in [1.0, 2.0] {
         let mut renderer = Renderer::new();
@@ -479,6 +1051,25 @@ fn retained_animated_gradient_respects_rounded_overflow_during_damage_replay() {
 }
 
 #[test]
+fn individual_transform_samples_reach_cold_and_retained_paint() {
+    let mut renderer = Renderer::new();
+    let mut doc = renderer.load_html_vp(
+        "<style>body{margin:0;background:white}.box{position:absolute;width:40px;height:20px;background:green;transform-origin:0 0;will-change:transform;animation-duration:1s;animation-delay:-.5s;animation-play-state:paused}@keyframes move{from,to{translate:40px 0}}@keyframes grow{from,to{scale:1.5}}@keyframes turn{from,to{rotate:90deg}}#move{left:20px;top:20px;animation-name:move}#grow{left:20px;top:80px;animation-name:grow}#turn{left:80px;top:140px;animation-name:turn}</style><div id=move class=box></div><div id=grow class=box></div><div id=turn class=box></div>",
+        200.0, 200.0,
+    );
+    let mut pixels = tiny_skia::Pixmap::new(200, 200).unwrap();
+    for _ in 0..2 {
+        renderer.render(&mut doc, &mut pixels, 1.0);
+        for (x, y) in [(80, 30), (70, 100), (70, 170)] {
+            assert_eq!(pixel(&pixels, x, y), (0, 128, 0, 255), "{x},{y}");
+        }
+        for (x, y) in [(30, 30), (90, 170)] {
+            assert_eq!(pixel(&pixels, x, y), (255, 255, 255, 255), "{x},{y}");
+        }
+    }
+}
+
+#[test]
 fn stacked_animation_samples_reach_retained_transform_and_opacity_paint() {
     let mut renderer = Renderer::new();
     let mut doc = renderer.load_html_vp(
@@ -532,7 +1123,7 @@ fn inline_link_becoming_flex_item_discards_old_border_fragments() {
     renderer.layout_engine().layout(&mut doc, 500.0);
     renderer.render(&mut doc, &mut pixels, 1.0);
     let button = crate::dom::query_selector(&doc.root, "#button").unwrap();
-    assert!(button.layout.inline_client_rects.is_empty());
+    assert!(button.layout.box_fragments.is_empty());
     let expected = button.layout.border_rect;
     let list = build_display_list_full(
         &doc.root,
@@ -940,6 +1531,46 @@ fn pixel(pm: &Pixmap, x: u32, y: u32) -> (u8, u8, u8, u8) {
 }
 
 #[test]
+fn explicit_gradient_interpolation_reaches_raster_pixels() {
+    use crate::types::{Color, ComputedStyle};
+    for name in ["srgb", "srgb-linear", "xyz", "xyz-d50", "xyz-d65", "display-p3", "display-p3-linear", "a98-rgb", "prophoto-rgb", "rec2020", "lab", "oklab", "hsl longer hue", "hwb", "lch increasing hue", "oklch decreasing hue"] {
+        let mut style = ComputedStyle::default();
+        crate::css::apply_property(&mut style,"background-image", &format!("linear-gradient(in {name},red,blue)"));
+        let method = style.rare().gradient_interpolation.unwrap();
+        let prepared = method.prepare(Color::rgb(255,0,0), Color::rgb(0,0,255));
+        let pm = render_html(&format!("<style>html,body{{margin:0}}div{{width:160px;height:100px;
+            background-image:linear-gradient(to right in {name},red,blue)}}</style><div></div>"),160,100);
+        for x in [20,40,80,120,140] {
+            let expected = prepared.sample((x as f64+0.5)/160.0,1.0);
+            let actual = pixel(&pm,x,50);
+            for (a,b) in [actual.0,actual.1,actual.2,actual.3].into_iter().zip([expected.r,expected.g,expected.b,expected.a]) {
+                assert!(a.abs_diff(b) <= 3, "{name} x={x}: {actual:?} != {expected:?}");
+            }
+        }
+    }
+}
+
+#[test]
+fn single_stop_gradients_do_not_invent_a_longer_hue_segment() {
+    for kind in ["linear", "radial", "conic", "repeating-linear", "repeating-radial", "repeating-conic"] {
+        for stop in ["red", "red 20%"] {
+            let image = format!("{kind}-gradient(in hsl longer hue,{stop})");
+            let pm = render_html(&format!("<style>html,body{{margin:0}}div{{width:160px;height:100px;background-image:{image}}}</style><div></div>"),160,100);
+            for (x,y) in [(4,4),(40,25),(80,50),(140,80)] {
+                assert_eq!(pixel(&pm,x,y),(255,0,0,255),"{image} at ({x},{y})");
+            }
+        }
+    }
+    let pm = render_html("<style>html,body{margin:0}div{width:160px;height:100px;background-image:linear-gradient(to right in hsl longer hue,red 0% 100%)}</style><div></div>",160,100);
+    for (x,expected) in [(40,(123,255,0,255)),(80,(0,250,255,255)),(120,(132,0,255,255))] {
+        let actual = pixel(&pm,x,50);
+        for (a,b) in [actual.0,actual.1,actual.2,actual.3].into_iter().zip([expected.0,expected.1,expected.2,expected.3]) {
+            assert!(a.abs_diff(b) <= 3,"two-position stop at {x}: {actual:?}");
+        }
+    }
+}
+
+#[test]
 fn radial_ellipse_pixels_follow_both_authored_radii_at_device_scale() {
     for (rx, ry) in [(40.0_f32, 10.0_f32), (10.0, 40.0)] {
         for scale in [1.0_f32, 2.0] {
@@ -1038,13 +1669,17 @@ fn gradient_pixels_preserve_stops_outside_the_nominal_line() {
             (123, 0, 132),
         ),
     ] {
-        let pixmap = render_html(
+        let mut renderer = Renderer::new();
+        let mut doc = renderer.load_html_vp(
             &format!(
                 "<style>html,body{{margin:0;background:white}}div{{width:120px;height:100px;background:{image}}}</style><div></div>"
             ),
-            120,
-            100,
+            120.0,
+            100.0,
         );
+        assert_eq!(doc.cached_scroll_height(), 100.0);
+        let mut pixmap = Pixmap::new(120, 100).unwrap();
+        renderer.render(&mut doc, &mut pixmap, 1.0);
         let (red, green, blue, alpha) = pixel(&pixmap, x, y);
         assert!(
             red.abs_diff(expected.0) <= 4
@@ -1125,7 +1760,9 @@ fn repeating_gradient_unrenderable_periods_use_premultiplied_average() {
         ),
     ] {
         let mut renderer = Renderer::new();
-        let mut doc = renderer.load_html(&format!("<style>html,body{{margin:0;background:white}}div{{width:100px;height:61px;background:{image}}}</style><div></div>"), 100.0);
+        let mut doc = renderer.load_html_vp(&format!("<style>html,body{{margin:0;background:white}}div{{width:100px;height:61px;background:{image}}}</style><div></div>"), 100.0, 61.0);
+        assert_eq!(doc.cached_scroll_height(), 61.0,
+            "gradient samples require matching layout and paint viewports");
         let mut pixmap = Pixmap::new(100, 61).unwrap();
         renderer.render(&mut doc, &mut pixmap, 1.0);
         for (x, y) in [(1, 1), (50, 30), (99, 60)] {
@@ -1135,7 +1772,7 @@ fn repeating_gradient_unrenderable_periods_use_premultiplied_average() {
                     && g.abs_diff(expected.1) <= 2
                     && b.abs_diff(expected.2) <= 2
                     && a == 255,
-                "{image}: {r},{g},{b},{a}"
+                "{image} at ({x},{y}): {r},{g},{b},{a}"
             );
         }
     }
@@ -1192,10 +1829,11 @@ fn radial_gradient_preserves_positive_subpixel_radii() {
     ] {
         for scale in [1.0_f32, 2.0, 4.0] {
             let mut renderer = Renderer::new();
-            let mut doc = renderer.load_html(
+            let mut doc = renderer.load_html_vp(
                 &format!("<style>html,body{{margin:0}}div{{width:10px;height:10px;background:radial-gradient({descriptor} at .25px .75px,red,blue 400%)}}</style><div></div>"),
-                10.0,
+                10.0, 10.0,
             );
+            assert_eq!(doc.cached_scroll_height(), 10.0);
             let mut pixmap = Pixmap::new((10.0 * scale) as u32, (10.0 * scale) as u32).unwrap();
             renderer.render(&mut doc, &mut pixmap, scale);
             for (x, y) in [(0, 0), (1, 1), (0, 2)] {
@@ -1222,14 +1860,15 @@ fn radial_gradient_outside_center_paints_closest_corner_ellipse() {
     for (cx, sample_x) in [(-20.0_f32, 0_u32), (140.0, 119)] {
         for scale in [1.0_f32, 2.0] {
             let mut renderer = Renderer::new();
-            let mut doc = renderer.load_html(
+            let mut doc = renderer.load_html_vp(
                 &format!(
                     "<style>html,body{{margin:0}}div{{width:120px;height:100px;\
                      background:radial-gradient(ellipse closest-corner at {cx}px 50px,red,blue)}}\
                      </style><div></div>"
                 ),
-                120.0,
+                120.0, 100.0,
             );
+            assert_eq!(doc.cached_scroll_height(), 100.0);
             let mut pixmap = Pixmap::new((120.0 * scale) as u32, (100.0 * scale) as u32).unwrap();
             renderer.render(&mut doc, &mut pixmap, scale);
             let x = (sample_x as f32 * scale) as u32;
@@ -1245,6 +1884,49 @@ fn radial_gradient_outside_center_paints_closest_corner_ellipse() {
                     && alpha == 255,
                 "center={cx} scale={scale}: rgba=({red},{green},{blue},{alpha}), expected fraction={position}"
             );
+        }
+    }
+}
+
+#[test]
+fn gradient_reference_samples_distinguish_scrollbar_track_from_interpolation() {
+    for overflow in [false, true] {
+        let mut renderer = Renderer::new();
+        let height = if overflow { 700 } else { 10 };
+        let mut doc = renderer.load_html_vp(&format!(
+            "<style>html,body{{margin:0}}body{{height:{height}px;background:blue}}</style>"),
+            10.0, 10.0);
+        assert_eq!(doc.cached_scroll_height(), height as f32);
+        let mut pixels = Pixmap::new(10, 10).unwrap();
+        renderer.render(&mut doc, &mut pixels, 1.0);
+        let expected = if overflow { (20, 20, 235, 255) } else { (0, 0, 255, 255) };
+        assert_eq!(pixel(&pixels, 0, 0), expected,
+            "solid blue, no gradient: overflow={overflow}");
+    }
+}
+
+#[test]
+fn captured_fixed_children_scroll_with_their_painted_and_hit_containing_block() {
+    for capture in ["filter:blur(0)", "backdrop-filter:blur(0)",
+        "will-change:filter", "will-change:backdrop-filter",
+        "transform:translate(0)", "contain:paint"] {
+        for scale in [1.0, 2.0] {
+            let mut renderer = Renderer::new();
+            let mut doc = renderer.load_html_vp(&format!("<!doctype html><style>body{{margin:0}}#host{{margin:60px 0 0 40px;width:80px;height:80px;{capture}}}#child{{position:fixed;left:10px;top:10px;width:20px;height:20px;background:#00ff00}}#viewport{{position:fixed;left:160px;top:0;width:10px;height:10px;background:blue}}</style><div id=host><div id=child></div></div><div id=viewport></div><div style='height:600px'></div>"), 200.0, 200.0);
+            let child = doc.get_element_by_id("child").unwrap();
+            let rect = doc.get_node(child).unwrap().layout.border_rect;
+            assert!(doc.get_node(child).unwrap().layout.fixed_captured, "{capture}");
+            let mut pixels = Pixmap::new((200.0 * scale) as u32, (200.0 * scale) as u32).unwrap();
+            renderer.render(&mut doc, &mut pixels, scale);
+            doc.scroll_y = 20.0;
+            renderer.render(&mut doc, &mut pixels, scale);
+            let x = rect.x + 5.0;
+            let y = rect.y - 20.0 + 5.0;
+            assert_eq!(pixel(&pixels, (x * scale) as u32, (y * scale) as u32),
+                (0, 255, 0, 255), "{capture}/{scale}");
+            assert_eq!(pixel(&pixels, (165.0 * scale) as u32, (5.0 * scale) as u32),
+                (0, 0, 255, 255), "viewport control {capture}/{scale}");
+            assert_eq!(doc.element_from_point(x, y), Some(child), "hit {capture}/{scale}");
         }
     }
 }
@@ -1696,6 +2378,115 @@ fn text_shadow_blur_softens_outside_the_glyphs() {
         found_soft_shadow,
         "blurred text-shadow should paint soft pixels outside the glyph origin"
     );
+}
+
+#[test]
+fn normal_selection_preserves_mixed_script_glyph_pixels_and_cache() {
+    for scale in [1.0, 2.0] {
+        let mut renderer = Renderer::new();
+        renderer.set_scale(scale);
+        let mut doc = renderer.load_html(
+            "<style>body{margin:0;background:white}\
+             #text{font:20px/30px sans-serif;color:rgb(51,102,204)}\
+             #text a{color:inherit}\
+             #text::selection{background:transparent;color:rgb(51,102,204)}</style>\
+             <p id=text><b>English</b> · <bdi>العربية</bdi> · \
+             <a href=my>မြန်မာဘာသာ</a> · <i>français</i></p>",
+            700.0,
+        );
+        let id = doc.get_element_by_id("text").unwrap();
+        let flat = crate::layout::inline_layout::collect_flat_text(doc.get_node(id).unwrap());
+        let start = flat.find("မြန်မာဘာသာ").unwrap();
+        let link = doc.get_node(doc.query_selector("#text a").unwrap()).unwrap();
+        assert_eq!(link.style.color,
+            doc.get_node(id).unwrap().style.selection_style.as_ref().unwrap().color,
+            "the unchanged-foreground comparison requires matching used colors");
+        doc.editor.caret_visible = false;
+        let mut before = Pixmap::new((700.0 * scale) as u32, (100.0 * scale) as u32).unwrap();
+        renderer.render(&mut doc, &mut before, scale);
+        let font_signature = webcanvas::fonts::font_resource_signature(&renderer.font_system);
+        let layout_generation = doc.layout_generation;
+        let geometry = |doc: &crate::Document| {
+            doc.get_node(id).unwrap().layout.line_cache.iter().map(|line| (
+                line.text_start, line.text_length, line.x, line.y, line.width, line.height,
+                line.char_x_key, line.char_x.clone(),
+            )).collect::<Vec<_>>()
+        };
+        let original_geometry = geometry(&doc);
+        doc.editor.set_caret_from_hit(id, start, false);
+        doc.editor.set_caret_from_hit(id, start + "မြ".len(), true);
+        doc.editor.caret_visible = false;
+        let mut selected = before.clone();
+        for _ in 0..2 {
+            renderer.render(&mut doc, &mut selected, scale);
+            assert!(font_signature == webcanvas::fonts::font_resource_signature(&renderer.font_system),
+                "selection comparison requires the same font resources");
+            assert_eq!(doc.layout_generation, layout_generation);
+            assert_eq!(geometry(&doc), original_geometry);
+            let first_difference = before.pixels().iter().zip(selected.pixels()).enumerate()
+                .find(|(_, (a, b))| a != b)
+                .map(|(index, (a, b))| (index as u32 % before.width(), index as u32 / before.width(), a, b));
+            assert!(before.data() == selected.data(),
+                "selecting an unchanged foreground must not reshape, shift or double-blend glyphs at scale={scale}: first={first_difference:?}");
+        }
+        doc.editor.sel_start = doc.editor.sel_end;
+        renderer.render(&mut doc, &mut selected, scale);
+        assert!(font_signature == webcanvas::fonts::font_resource_signature(&renderer.font_system));
+        assert_eq!(doc.layout_generation, layout_generation);
+        assert_eq!(geometry(&doc), original_geometry);
+        assert!(before.data() == selected.data(), "clearing selection must restore the original pixels at scale={scale}");
+    }
+}
+
+#[test]
+fn normal_selection_recolors_original_glyph_coverage_once() {
+    for scale in [1.0, 2.0] {
+        let mut renderer = Renderer::new();
+        renderer.set_scale(scale);
+        let mut doc = renderer.load_html(
+            "<style>body{margin:0;background:white}#text{font:20px/30px sans-serif;color:black}\
+             #text a{color:inherit;text-decoration:none}\
+             #text::selection{background:transparent;color:red}</style>\
+             <p id=text><b>English</b> · <bdi>العربية</bdi> · <a href=my>မြန်မာဘာသာ</a> · <i>français</i></p>",
+            700.0,
+        );
+        let id = doc.get_element_by_id("text").unwrap();
+        let node = doc.get_node(id).unwrap();
+        let flat = crate::layout::inline_layout::collect_flat_text(node);
+        let start = flat.find("မြန်မာဘာသာ").unwrap();
+        let end = start + "မြ".len();
+        let line = &node.layout.line_cache[0];
+        let left = (crate::layout::hit_test::get_caret_x(&flat, &node.layout.inline_runs, line, start)
+            + line.text_x_offset) * scale;
+        let right = (crate::layout::hit_test::get_caret_x(&flat, &node.layout.inline_runs, line, end)
+            + line.text_x_offset) * scale;
+        let top = line.y * scale;
+        let bottom = (line.y + line.height) * scale;
+        doc.editor.caret_visible = false;
+        let mut before = Pixmap::new((700.0 * scale) as u32, (100.0 * scale) as u32).unwrap();
+        renderer.render(&mut doc, &mut before, scale);
+        doc.editor.set_caret_from_hit(id, start, false);
+        doc.editor.set_caret_from_hit(id, end, true);
+        doc.editor.caret_visible = false;
+        let mut selected = before.clone();
+        let mut recolored = 0;
+        for _ in 0..2 {
+            renderer.render(&mut doc, &mut selected, scale);
+            for (index, (original, painted)) in before.pixels().iter().zip(selected.pixels()).enumerate() {
+                let x = (index as u32 % before.width()) as f32 + 0.5;
+                let y = (index as u32 / before.width()) as f32 + 0.5;
+                if x >= left && x < right && y >= top && y < bottom {
+                    assert_eq!((painted.red(), painted.green(), painted.blue(), painted.alpha()),
+                        (255, original.green(), original.blue(), original.alpha()),
+                        "recolor must retain the original coverage at ({x},{y}) scale={scale}");
+                    recolored += usize::from(original != painted);
+                } else {
+                    assert_eq!(original, painted, "selection must not alter neighboring glyphs at scale={scale}");
+                }
+            }
+        }
+        assert!(recolored > 0);
+    }
 }
 
 #[test]
@@ -2438,6 +3229,34 @@ fn background_blend_isolation_includes_images_but_not_borders_or_descendants() {
 }
 
 #[test]
+fn text_underline_offset_zero_negative_and_percentage_paint_at_each_dpr() {
+    let first_red_row = |offset: &str, position: &str, scale: f32| {
+        let mut renderer = Renderer::new();
+        let mut doc = renderer.load_html_vp(&format!(r#"
+            <style>body{{margin:0;background:white}}p{{margin:0;font-size:40px;line-height:60px;
+            color:black;text-decoration:underline red solid 2px;text-decoration-skip-ink:none;
+            text-underline-position:{position};text-underline-offset:{offset}}}</style><p>offset</p>
+        "#), 200.0, 100.0);
+        let mut pixels = Pixmap::new((200.0 * scale) as u32, (100.0 * scale) as u32).unwrap();
+        renderer.render(&mut doc, &mut pixels, scale);
+        (0..pixels.height()).find(|&y| (0..pixels.width()).any(|x| {
+            let (r, g, b, a) = pixel(&pixels, x, y);
+            r > 200 && g < 80 && b < 80 && a > 200
+        })).expect("underline pixels") as f32
+    };
+    for scale in [1.0, 2.0] {
+        let baseline = first_red_row("0", "auto", scale);
+        assert!((first_red_row("-4px", "auto", scale) - baseline + 4.0 * scale).abs() <= 1.0);
+        assert!((first_red_row("20%", "auto", scale) - baseline - 8.0 * scale).abs() <= 1.0);
+        assert!(first_red_row("auto", "auto", scale) > baseline);
+        // A font-defined zero position must not gain the UA automatic offset.
+        assert_eq!(first_red_row("auto", "from-font", scale), first_red_row("0", "from-font", scale));
+        assert!((first_red_row("4px", "from-font", scale)
+            - first_red_row("0", "from-font", scale) - 4.0 * scale).abs() <= 1.0);
+    }
+}
+
+#[test]
 fn text_decoration_skip_ink_auto_leaves_descender_gap() {
     let auto_pm = render_html(
         r#"
@@ -2644,6 +3463,70 @@ fn layout_sticky_inside_scrollable_div() {
         "sticky-hdr height should be 30, got {}",
         hdr.layout.border_rect.h
     );
+}
+
+#[test]
+fn contained_sticky_sidebar_paints_when_other_positioned_boxes_are_deferred() {
+    use crate::renderer::display_list::PaintCmd;
+    use crate::renderer::display_list_builder::build_display_list_full_with_font_system;
+
+    for containment in ["paint", "layout", "strict"] {
+        for scale in [1.0, 2.0] {
+            let mut renderer = Renderer::new();
+            let html = format!("<style>body{{margin:0;background:white}}#column{{contain:{containment};width:180px;height:900px;padding-top:60px}}#sidebar{{position:sticky;top:10px;height:100px;overflow:auto;background:lime}}p{{margin:0;height:40px}}#other{{position:relative;z-index:1}}</style><div id=column><nav id=sidebar><p>Contents</p><p>Description</p><p>Configuration</p><p>Amenities</p></nav></div><div id=other>Other</div>");
+            let mut doc = renderer.load_html_vp(&html, 300.0, 240.0);
+            let sidebar = doc.get_element_by_id("sidebar").unwrap();
+            assert_eq!(doc.computed_style_property(sidebar, "position"), "sticky");
+            let mut pixels = Pixmap::new((300.0 * scale) as u32, (240.0 * scale) as u32).unwrap();
+            for scroll in [0.0, 200.0, 0.0] {
+                doc.scroll_y = scroll;
+                renderer.render(&mut doc, &mut pixels, scale);
+                let list = build_display_list_full_with_font_system(
+                    &doc.root, 300.0, 240.0, 0.0, scroll, 0, 0,
+                    &std::collections::HashSet::new(), "", Some(&mut renderer.font_system),
+                );
+                for label in ["Contents", "Description"] {
+                    assert!(list.commands.iter().any(|cmd| matches!(cmd,
+                        PaintCmd::Text { text, .. } if text == label)),
+                        "{containment}, scale={scale}, scroll={scroll}: missing {label}");
+                }
+                let y = if scroll == 0.0 { 65.0 } else { 15.0 };
+                let color = pixels.pixel((150.0 * scale) as u32, (y * scale) as u32).unwrap();
+                assert_eq!((color.red(), color.green(), color.blue()), (0, 255, 0),
+                    "{containment}, scale={scale}, scroll={scroll}: sidebar not painted");
+            }
+        }
+    }
+}
+
+#[test]
+fn transformed_sticky_boxes_paint_around_their_stuck_origin() {
+    for scale in [1.0, 2.0] {
+        let mut renderer = Renderer::new();
+        let mut doc = renderer.load_html_vp("<style>body{margin:0;background:white}#wrapper{height:400px}#sticky{position:sticky;top:10px;width:80px;height:30px;transform:rotate(180deg);background:blue}#child{height:20px;background:lime}</style><div id=wrapper><div style='height:100px'></div><div id=sticky><div id=child></div></div></div><div style='height:500px'></div>", 200.0, 100.0);
+        let mut pixels = Pixmap::new((200.0 * scale) as u32, (100.0 * scale) as u32).unwrap();
+        renderer.render(&mut doc, &mut pixels, scale);
+        let generation = doc.layout_generation;
+        for scroll in [150.0, 200.0, 150.0] {
+            doc.scroll_y = scroll;
+            renderer.render(&mut doc, &mut pixels, scale);
+            for (y, expected) in [
+                (15.0, (0, 0, 255)),
+                (25.0, (0, 255, 0)),
+                (45.0, (255, 255, 255)),
+            ] {
+                let color = pixels
+                    .pixel((40.0 * scale) as u32, (y * scale) as u32)
+                    .unwrap();
+                assert_eq!(
+                    (color.red(), color.green(), color.blue()),
+                    expected,
+                    "scale={scale}, scroll={scroll}, y={y}"
+                );
+            }
+            assert_eq!(doc.layout_generation, generation);
+        }
+    }
 }
 
 #[test]
@@ -4614,6 +5497,28 @@ fn punctuation_after_italic_inline_does_not_get_word_gap() {
 }
 
 #[test]
+fn separator_after_leading_atomic_inline_keeps_its_paint_advance() {
+    use crate::renderer::display_list::PaintCmd;
+    use crate::renderer::display_list_builder::build_display_list_full_with_font_system;
+
+    let mut renderer = Renderer::new();
+    let doc = renderer.load_html("<style>body{margin:0}p{margin:0;font:40px/50px sans-serif}span{display:inline-block;width:100px;height:50px}</style><p id=line><span></span> rest</p>", 400.0);
+    let node = crate::dom::query_selector(&doc.root, "#line").unwrap();
+    let line = &node.layout.line_cache[0];
+    let expected = line.x + line.text_x_offset + line.char_x[1];
+    assert!(expected > 100.0);
+    let list = build_display_list_full_with_font_system(
+        &doc.root, 400.0, 100.0, 0.0, 0.0, 0, 0,
+        &std::collections::HashSet::new(), "", Some(&mut renderer.font_system),
+    );
+    let actual = list.commands.iter().find_map(|command| match command {
+        PaintCmd::Text { x, text, .. } if text == "rest" => Some(*x),
+        _ => None,
+    }).unwrap();
+    assert!((actual - expected).abs() < 0.01, "{actual} != {expected}");
+}
+
+#[test]
 fn newline_after_inline_link_collapses_to_visible_space() {
     use crate::renderer::display_list::PaintCmd;
     use crate::renderer::display_list_builder::build_display_list_full_with_font_system;
@@ -4757,15 +5662,34 @@ fn the_two_font_resolvers_agree_on_generic_families() {
         "fantasy",
         "system-ui, sans-serif",
         "-apple-system, sans-serif",
+        r"s\65 rif, sans-serif",
+        "SeRiF, sans-serif",
     ] {
-        let painted = crate::layout::inline_layout::css_family_to_cosmic(stack);
         let resolved = crate::layout::inline_layout::resolve_css_family(fs, stack);
         let measured = resolved.as_family();
-        assert!(
-            same(&painted, &measured),
-            "{stack:?}: painting picks {painted:?}, measuring picks {measured:?}"
-        );
+        crate::layout::inline_layout::with_first_css_family(stack, |painted| {
+            assert!(same(&painted, &measured),
+                "{stack:?}: painting picks {painted:?}, measuring picks {measured:?}");
+        });
     }
+}
+
+#[test]
+fn paint_family_classification_uses_decoded_css_tokens() {
+    use cosmic_text::Family;
+    for (raw, expected) in [
+        (r#""A\2c B", serif"#, "A,B"),
+        (r"A\,B, serif", "A,B"),
+        (r#"/* leading */ "serif", sans-serif"#, "serif"),
+        (r#""A\"B", serif"#, "A\"B"),
+    ] {
+        crate::layout::inline_layout::with_first_css_family(raw, |family| {
+            assert_eq!(family, Family::Name(expected), "{raw}");
+        });
+    }
+    crate::layout::inline_layout::with_first_css_family(r"/* leading */ S\65 RIF", |family| {
+        assert_eq!(family, Family::Serif);
+    });
 }
 
 #[test]

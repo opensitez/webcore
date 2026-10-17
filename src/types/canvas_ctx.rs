@@ -292,7 +292,7 @@ impl WebCore {
             && self
                 .attributes
                 .get("type")
-                .map(|t| t.trim().eq_ignore_ascii_case("image"))
+                .map(|t| crate::html::forms::normalized_input_type(t) == "image")
                 .unwrap_or(false)
     }
 
@@ -307,6 +307,7 @@ impl WebCore {
         Self {
             tag,
             node_id: NEXT_ID.fetch_add(1, Ordering::Relaxed),
+            custom_element_upgraded: false,
             style: std::sync::Arc::new(style),
             attributes: crate::dom::attrs::AttrMap::new(),
             text: String::new(),
@@ -317,14 +318,18 @@ impl WebCore {
             component_height: 0.0,
 
             resolved_src: String::new(),
+            native_image_requests: None,
+            content_image: None,
             image_data: None,
+            image_load_failed: false,
+            counter_symbol_image: false,
+            generated_content_image: false,
             image_is_fallback: false,
             image_data_width: 0,
             image_data_height: 0,
             image_width: 0,
             image_height: 0,
-            selected_source_width: None,
-            selected_source_height: None,
+            selected_source_dimensions: None,
             animated_image: None,
             animated_image_frame: 0,
             animated_image_last_tick: None,
@@ -343,6 +348,7 @@ impl WebCore {
             bg_image_ratio_only: false,
             bg_image_resolution: 1.0,
             additional_bg_images: Vec::new(),
+            svg_background_sources: Vec::new(),
 
             svg_document: None,
             svg_tree_path: None,
@@ -536,6 +542,50 @@ impl WebCore {
         } else {
             &self.children
         }
+    }
+
+    /// Box participation after native disclosure visibility, preserving the
+    /// authored/computed display value for selectors and CSSOM.
+    pub(crate) fn used_display(&self) -> Display {
+        if self.layout.disclosure_content_skipped {
+            Display::None
+        } else if self.has_css_replacement_image() {
+            match self.style.display {
+                Display::Contents => Display::None,
+                Display::TableRow | Display::TableCell | Display::TableHeaderCell
+                    | Display::TableRowGroup | Display::TableHeaderGroup | Display::TableFooterGroup
+                    | Display::TableColumn | Display::TableColumnGroup => Display::Inline,
+                display => display,
+            }
+        } else {
+            self.style.display
+        }
+    }
+
+    pub(crate) fn prepare_disclosure_content(&mut self, skipped: bool) -> bool {
+        let mut changed = self.layout.disclosure_content_skipped != skipped;
+        self.layout.disclosure_content_skipped = skipped;
+        if changed && skipped {
+            crate::layout::clear_layout_box(self);
+        }
+        let closed = self.tag == "details" && !self.attributes.contains_key("open");
+        let mut found_summary = false;
+        for child in &mut self.children {
+            let first_summary = self.tag == "details" && !found_summary && child.tag == "summary";
+            found_summary |= first_summary;
+            changed |= child.prepare_disclosure_content(skipped || (closed && !first_summary));
+        }
+        if let Some(shadow) = self.shadow_root.as_mut() {
+            for child in &mut shadow.children {
+                changed |= child.prepare_disclosure_content(skipped);
+            }
+        }
+        if changed {
+            self.layout.layout_dirty = true;
+            self.layout.intrinsic_dirty = true;
+            self.layout.paint_dirty = true;
+        }
+        changed
     }
 
     /// Mutable version of `effective_children`.

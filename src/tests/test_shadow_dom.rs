@@ -489,6 +489,37 @@ fn slotted_selector_styles_projected_light_dom() {
 }
 
 #[test]
+fn slotted_rules_do_not_style_ordinary_document_svg_or_shift_column_navigation() {
+    for filler_count in [0, 300] {
+        let filler = (0..filler_count)
+            .map(|i| format!(".unused-{i} {{ color:blue }}"))
+            .collect::<String>();
+        let source = format!(r#"<style>{filler}
+            body {{margin:0}}
+            #rail {{position:fixed;left:0;top:0;bottom:0;width:92px;padding:20px 0;display:flex;flex-direction:column;align-items:flex-start}}
+            #nav {{width:92px;height:300px}}
+            #bottom {{height:40px;width:92px;margin-top:auto}}
+            :is(.swiper-button-prev,.swiper-button-next) ::slotted(svg) {{width:100%;height:100%;color:red}}
+            </style><div id="rail"><svg id="logo" width="92" height="96" viewBox="0 0 92 96"></svg>
+            <nav id="nav">Navigation</nav><div id="bottom">All links</div></div>"#);
+        let mut doc = parse_html(&source);
+        let mut engine = LayoutEngine::new();
+        engine.viewport_h = 820.0;
+        let logo = doc.get_element_by_id("logo").unwrap();
+        let nav = doc.get_element_by_id("nav").unwrap();
+        let bottom = doc.get_element_by_id("bottom").unwrap();
+        for width in [1280.0, 900.0, 1280.0] {
+            engine.layout(&mut doc, width);
+            let svg = doc.get_node(logo).unwrap();
+            assert_eq!(svg.style.height, CssLength::Px(96.0));
+            assert_eq!(svg.layout.border_rect.h, 96.0);
+            assert_eq!(doc.get_node(nav).unwrap().layout.border_rect.y, 116.0);
+            assert_eq!(doc.get_node(bottom).unwrap().layout.border_rect.y, 760.0);
+        }
+    }
+}
+
+#[test]
 fn slotted_media_rules_use_layout_viewport_and_update_after_resize() {
     let html = r#"
         <div id="host">
@@ -508,13 +539,29 @@ fn slotted_media_rules_use_layout_viewport_and_update_after_resize() {
     "#;
     let mut doc = layout_html(html, 400.0);
     let panel = find_composed_by_id(&doc.root, "panel").unwrap();
-    assert_eq!(panel.style.color, Color { r: 7, g: 8, b: 9, a: 255 });
+    assert_eq!(
+        panel.style.color,
+        Color {
+            r: 7,
+            g: 8,
+            b: 9,
+            a: 255
+        }
+    );
 
     let mut eng = LayoutEngine::new();
     eng.viewport_h = 900.0;
     eng.layout(&mut doc, 800.0);
     let panel = find_composed_by_id(&doc.root, "panel").unwrap();
-    assert_eq!(panel.style.color, Color { r: 11, g: 12, b: 13, a: 255 });
+    assert_eq!(
+        panel.style.color,
+        Color {
+            r: 11,
+            g: 12,
+            b: 13,
+            a: 255
+        }
+    );
 }
 
 #[test]
@@ -544,7 +591,15 @@ fn host_projected_media_rules_use_layout_viewport() {
     eng.layout(&mut doc, 800.0);
     let panel = find_composed_by_id(&doc.root, "panel").unwrap();
     assert_ne!(panel.style.display, Display::None);
-    assert_eq!(panel.style.color, Color { r: 11, g: 12, b: 13, a: 255 });
+    assert_eq!(
+        panel.style.color,
+        Color {
+            r: 11,
+            g: 12,
+            b: 13,
+            a: 255
+        }
+    );
 }
 
 #[test]
@@ -564,6 +619,7 @@ fn host_context_slot_rules_style_projected_light_dom() {
             type_child_index: 0,
             type_sibling_count: 1,
             node_id: 77,
+            siblings: Default::default(),
             prev_siblings: Vec::new().into(),
         };
         let empty = HashSet::new();
@@ -576,11 +632,14 @@ fn host_context_slot_rules_style_projected_light_dom() {
             ancestor_nodes: &[],
             hover_chain: &empty,
             focus_within_chain: &empty,
+            active_chain: &empty,
             element_id: node.node_id,
             scope_root_id: 0,
+            anonymous_scope_anchor: None,
             target_id: 0,
             document_url: "",
             prev_siblings: &[],
+            siblings: &[],
             next_siblings: &[],
             next_sibling_nodes: &[],
         };
@@ -792,6 +851,7 @@ fn host_not_selector_matches_shadow_slot_descendant() {
             type_child_index: 0,
             type_sibling_count: 1,
             node_id: 1,
+            siblings: Default::default(),
             prev_siblings: Vec::new().into(),
         },
         AncestorInfo {
@@ -803,6 +863,7 @@ fn host_not_selector_matches_shadow_slot_descendant() {
             type_child_index: 0,
             type_sibling_count: 1,
             node_id: host.node_id,
+            siblings: Default::default(),
             prev_siblings: Vec::new().into(),
         },
     ];
@@ -816,11 +877,14 @@ fn host_not_selector_matches_shadow_slot_descendant() {
         ancestor_nodes: &[],
         hover_chain: &empty,
         focus_within_chain: &empty,
+        active_chain: &empty,
         element_id: slot.node_id,
         scope_root_id: 0,
+        anonymous_scope_anchor: None,
         target_id: 0,
         document_url: "",
         prev_siblings: &[],
+        siblings: &[],
         next_siblings: &[],
         next_sibling_nodes: &[],
     };
@@ -886,6 +950,49 @@ fn attach_shadow_programmatic() {
         sr.children.iter().any(|c| c.tag == "p"),
         "shadow tree should have <p>"
     );
+}
+
+#[test]
+fn mutable_document_walk_preserves_shadow_before_light_preorder() {
+    let mut doc = layout_html(
+        r#"<div id="host"><template shadowrootmode="open"><section id="shadow"><span id="nested"></span></section></template><p id="light"></p></div>"#,
+        400.0,
+    );
+    let mut expected = Vec::new();
+    Document::walk_all(&doc.root, &mut |node| {
+        expected.push(node.attributes.get("id").cloned().unwrap_or_default());
+    });
+    let mut visited = Vec::new();
+    Document::walk_all_mut(&mut doc.root, &mut |node| {
+        visited.push(node.attributes.get("id").cloned().unwrap_or_default());
+        node.attributes.insert("data-visited", "yes");
+    });
+    assert_eq!(visited, expected);
+    let named: Vec<_> = visited.iter().filter(|id| !id.is_empty()).map(String::as_str).collect();
+    assert_eq!(named, ["host", "shadow", "nested", "light"]);
+    Document::walk_all(&doc.root, &mut |node| {
+        assert_eq!(node.attributes.get("data-visited").map(String::as_str), Some("yes"));
+    });
+}
+
+#[test]
+fn shadow_stylesheet_refresh_walks_deep_light_dom_without_recursive_frames() {
+    let depth = 1000;
+    let mut html = "<div>".repeat(depth);
+    html.push_str("<template shadowrootmode=open><style>p{color:red}</style><p>shadow</p></template>");
+    html.push_str(&"</div>".repeat(depth));
+    let mut doc = parse_html(&html);
+    doc.refresh_shadow_linked_stylesheets();
+    let mut shadow_roots = 0;
+    Document::walk_all_mut(&mut doc.root, &mut |node| {
+        if let Some(shadow) = node.shadow_root.as_ref() {
+            shadow_roots += 1;
+            assert!(shadow.stylesheet.rules.iter().any(|rule| {
+                rule.declarations.get("color").map(String::as_str) == Some("red")
+            }));
+        }
+    });
+    assert_eq!(shadow_roots, 1);
 }
 
 // ── The path a real page takes ──────────────────────────────────────────────

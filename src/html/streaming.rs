@@ -36,26 +36,36 @@ pub enum DomMutation {
     SetDocumentMode {
         doctype: Option<crate::html::doctype::Doctype>,
     },
+    /// The first HTML base href changed the document's resource base.
+    SetBaseUrl { url: String },
     /// Attributes from the document element when an incoming `<html>` tag is
     /// adopted into the existing root.
     SetRootAttributes { attributes: AttrMap },
+    /// A later body token adds missing attributes to the existing body.
+    MergeBodyAttributes { attributes: AttrMap },
     /// A new element was parsed and should be inserted.
     InsertElement {
         parent_path: Vec<usize>,
         path: Vec<usize>,
         tag: String,
         attributes: AttrMap,
+        /// Its CSS is installed by AddStylesheet, not DOM dynamic discovery.
+        parser_owned_stylesheet: bool,
     },
     /// Text content was parsed.
     AppendText {
         parent_path: Vec<usize>,
         text: String,
     },
+    /// Continue the current text node without consuming another child index.
+    AppendTextContinuation { parent_path: Vec<usize>, text: String },
+    AppendComment { parent_path: Vec<usize>, text: String },
     /// A stylesheet was encountered (inline <style> or <link>).
     AddStylesheet {
         css: String,
         url: String,
         media: String,
+        owner_path: Option<Vec<usize>>,
     },
     /// A linked stylesheet, including its media condition.
     StylesheetHint { url: String, media: String },
@@ -84,14 +94,18 @@ struct OpenElement {
     path: Vec<usize>,
     child_count: usize,
     in_svg: bool,
+    last_child_is_text: bool,
 }
 
 pub struct StreamingParser {
     mode_determined: bool,
     /// Accumulated buffer of unparsed HTML (incomplete tags carry over).
     buffer: String,
+    /// Reuse delimiter state when an attribute-bearing tag spans chunks.
+    token_scan: crate::html::tokenizer::TokenScan,
     /// Base URL for resolving relative links.
     pub(crate) base_url: String,
+    base_href_seen: bool,
     /// Current element stack (for tracking insertion point).
     stack: Vec<OpenElement>,
     /// Number of root-level nodes emitted so far.
@@ -99,6 +113,8 @@ pub struct StreamingParser {
     /// Whether body insertion has started, explicitly or by the implied-body
     /// rule for content after the head.
     body_started: bool,
+    root_attributes: AttrMap,
+    body_attributes: AttrMap,
     /// Whether we've seen </head> (render-blocking CSS should be loaded by then).
     pub(crate) head_closed: bool,
     /// Render-blocking resources that must load before first paint.
@@ -122,8 +138,11 @@ pub struct StreamingParser {
     /// stylesheet. Keep its emitted node path so the raw CSS can be attached to
     /// the template fragment for declarative shadow DOM finalization.
     style_node_path: Option<Vec<usize>>,
+    style_document_node: bool,
     /// Whether we're inside a <script> raw-text element.
     in_script: bool,
+    in_noframes: bool,
+    noframes_buffer: String,
 }
 
 impl StreamingParser {
@@ -132,10 +151,14 @@ impl StreamingParser {
         Self {
             mode_determined: false,
             buffer: String::new(),
+            token_scan: crate::html::tokenizer::TokenScan::default(),
             base_url: base_url.to_string(),
+            base_href_seen: false,
             stack: Vec::new(),
             root_child_count: 0,
             body_started: false,
+            root_attributes: AttrMap::new(),
+            body_attributes: AttrMap::new(),
             head_closed: false,
             render_blocking: Vec::new(),
             loaded_resources: Vec::new(),
@@ -147,7 +170,10 @@ impl StreamingParser {
             style_buffer: String::new(),
             style_media: String::new(),
             style_node_path: None,
+            style_document_node: false,
             in_script: false,
+            in_noframes: false,
+            noframes_buffer: String::new(),
         }
     }
 
@@ -189,6 +215,7 @@ impl StreamingParser {
             path: body_path.clone(),
             tag: "body".to_string(),
             attributes: AttrMap::new(),
+            parser_owned_stylesheet: false,
         });
         self.bump_child_count();
         self.stack.push(OpenElement {
@@ -196,9 +223,84 @@ impl StreamingParser {
             path: body_path,
             child_count: 0,
             in_svg: false,
+            last_child_is_text: false,
         });
         self.body_started = true;
         self.head_closed = true;
+    }
+
+    fn prepare_head_token(&mut self, token: &mut super::tokenizer::Token,
+        mutations: &mut Vec<DomMutation>) -> bool
+    {
+        use super::head::{HeadAction, HeadMode, head_action, html_space_prefix};
+        use super::tokenizer::Token;
+        if !self.head_closed && self.in_document_or_html()
+            && matches!(token, Token::OpenTag { tag, .. } if tag == "noscript")
+        {
+            let parent_path = self.current_parent_path();
+            let mut path = parent_path.clone(); path.push(self.next_child_index());
+            mutations.push(DomMutation::InsertElement { parent_path, path: path.clone(),
+                tag: "head".into(), attributes: AttrMap::new(), parser_owned_stylesheet: false });
+            self.bump_child_count();
+            self.stack.push(OpenElement { tag: "head".into(), path, child_count: 0, in_svg: false,
+                last_child_is_text: false });
+        }
+        loop {
+            let mode = match self.stack.last().map(|open| open.tag.as_str()) {
+                Some("head") => HeadMode::Head,
+                Some("noscript") if self.stack.iter().rev().nth(1).is_some_and(|open| open.tag == "head")
+                    => HeadMode::Noscript,
+                _ => return true,
+            };
+            if let Token::Text(text) = token {
+                let prefix = html_space_prefix(text);
+                if prefix > 0 {
+                    self.emit_text_mutation(mutations, text[..prefix].to_owned());
+                    text.drain(..prefix);
+                    if text.is_empty() { return false; }
+                }
+            }
+            match head_action(mode, token) {
+                HeadAction::Process => return true,
+                HeadAction::Ignore => return false,
+                action => {
+                    if matches!(action, HeadAction::LeaveNoscript | HeadAction::LeaveHead) {
+                        super::head::reprocess_head_br(token);
+                    }
+                    self.stack.pop();
+                    mutations.push(DomMutation::CloseElement);
+                    if matches!(action, HeadAction::EndHead | HeadAction::LeaveHead) {
+                        self.head_closed = true;
+                    }
+                    if matches!(action, HeadAction::EndHead | HeadAction::EndNoscript) { return false; }
+                }
+            }
+        }
+    }
+
+    fn emit_text_mutation(&mut self, mutations: &mut Vec<DomMutation>, text: String) {
+        if text.is_empty() { return; }
+        let parent_path = self.current_parent_path();
+        if self.stack.last().is_some_and(|open| open.last_child_is_text) {
+            mutations.push(DomMutation::AppendTextContinuation { parent_path, text });
+        } else {
+            mutations.push(DomMutation::AppendText { parent_path, text });
+            self.bump_child_count();
+            if let Some(open) = self.stack.last_mut() { open.last_child_is_text = true; }
+        }
+    }
+
+    fn publish_style(&mut self, mutations: &mut Vec<DomMutation>) {
+        let css = std::mem::take(&mut self.style_buffer);
+        let node = self.style_node_path.take();
+        if let Some(parent_path) = node.as_ref() {
+            mutations.push(DomMutation::AppendText { parent_path: parent_path.clone(), text: css.clone() });
+        }
+        if node.is_none() || self.style_document_node {
+            mutations.push(DomMutation::AddStylesheet { css, url: String::new(),
+                media: std::mem::take(&mut self.style_media), owner_path: node });
+        }
+        self.style_document_node = false;
     }
 
     /// Feed a chunk of HTML bytes. Returns DOM mutations to apply.
@@ -214,52 +316,56 @@ impl StreamingParser {
         self.process_buffer()
     }
 
+    pub(crate) fn feed_owned(&mut self, chunk: String) -> Vec<DomMutation> {
+        if self.buffer.is_empty() {
+            self.buffer = chunk;
+        } else {
+            self.buffer.push_str(&chunk);
+        }
+        self.process_buffer()
+    }
+
     /// Signal that all data has been received. Returns final mutations.
     pub fn finish(&mut self) -> Vec<DomMutation> {
         self.finished = true;
-        // Process any remaining buffer content
         let mut mutations = self.process_buffer();
-        // Flush any remaining text in buffer as text content
-        if !self.buffer.is_empty() {
-            let text = std::mem::take(&mut self.buffer);
-            if self.in_script {
-                self.in_script = false;
-            } else if self.in_style {
-                if !text.trim().is_empty() {
-                    self.style_buffer.push_str(&text);
-                    let css = std::mem::take(&mut self.style_buffer);
-                    if let Some(parent_path) = self.style_node_path.take() {
-                        mutations.push(DomMutation::AppendText {
-                            parent_path,
-                            text: css,
-                        });
-                    } else {
-                        mutations.push(DomMutation::AddStylesheet {
-                            css,
-                            url: String::new(),
-                            media: std::mem::take(&mut self.style_media),
-                        });
-                    }
-                }
-                self.in_style = false;
-                if self
-                    .stack
-                    .last()
-                    .is_some_and(|open| open.tag.eq_ignore_ascii_case("style"))
-                {
-                    self.stack.pop();
-                    mutations.push(DomMutation::CloseElement);
-                }
-            } else if self.in_title {
-                self.title.push_str(&crate::html::decode_entities(&text));
-                mutations.push(DomMutation::TitleChanged {
-                    title: self.title.clone(),
-                });
-                self.in_title = false;
-            } else {
-                self.push_text_mutation(&mut mutations, crate::html::decode_entities(&text));
-            }
+        let text = std::mem::take(&mut self.buffer);
+        if self.in_script {
+            self.in_script = false;
+        } else if self.in_noframes {
+            self.noframes_buffer.push_str(&text);
+            mutations.push(DomMutation::AppendText { parent_path: self.current_parent_path(),
+                text: std::mem::take(&mut self.noframes_buffer) });
+            self.in_noframes = false;
+        } else if self.in_style {
+            self.style_buffer.push_str(&text);
+            self.publish_style(&mut mutations);
+            self.in_style = false;
+        } else if self.in_title {
+            self.title.push_str(&crate::html::decode_entities(&text));
+        } else if !text.is_empty() {
+            let mut token = super::tokenizer::Token::Text(crate::html::decode_entities(&text));
+            if self.prepare_head_token(&mut token, &mut mutations)
+                && let super::tokenizer::Token::Text(text) = token
+            { self.push_text_mutation(&mut mutations, text); }
         }
+        if self.in_title {
+            mutations.push(DomMutation::TitleChanged {
+                title: self.title.clone(),
+            });
+            self.in_title = false;
+        }
+        if self.stack.last().is_some_and(|open| matches!(open.tag.as_str(), "script" | "style" | "noframes")) {
+            self.stack.pop();
+            mutations.push(DomMutation::CloseElement);
+        }
+        while self.stack.last().is_some_and(|open| open.tag == "head"
+            || open.tag == "noscript" && self.stack.iter().rev().nth(1).is_some_and(|parent| parent.tag == "head"))
+        {
+            if self.stack.pop().unwrap().tag == "head" { self.head_closed = true; }
+            mutations.push(DomMutation::CloseElement);
+        }
+        if self.head_closed && !self.body_started { self.ensure_body_open(&mut mutations); }
         mutations
     }
 
@@ -293,34 +399,20 @@ impl StreamingParser {
     /// Process the buffer — extract complete tags and text nodes.
     fn process_buffer(&mut self) -> Vec<DomMutation> {
         let mut mutations = Vec::new();
+        // Walk one owned chunk; compact the unconsumed suffix only once per feed.
+        let mut buffer = std::mem::take(&mut self.buffer);
+        let mut buf = buffer.as_str();
 
         loop {
-            let buf = if self.in_style || self.in_script || self.in_title {
-                self.buffer.clone()
-            } else {
-                self.buffer.clone()
-            };
             if buf.is_empty() {
                 break;
             }
 
             if self.in_style {
                 // Accumulate content until </style>
-                if let Some(end) = buf.to_lowercase().find("</style>") {
+                if let Some(end) = crate::css::find_case_insensitive(buf, "</style>") {
                     self.style_buffer.push_str(&buf[..end]);
-                    let css = std::mem::take(&mut self.style_buffer);
-                    if let Some(parent_path) = self.style_node_path.take() {
-                        mutations.push(DomMutation::AppendText {
-                            parent_path,
-                            text: css,
-                        });
-                    } else {
-                        mutations.push(DomMutation::AddStylesheet {
-                            css,
-                            url: String::new(),
-                            media: std::mem::take(&mut self.style_media),
-                        });
-                    }
+                    self.publish_style(&mut mutations);
                     self.in_style = false;
                     if self
                         .stack
@@ -330,60 +422,82 @@ impl StreamingParser {
                         self.stack.pop();
                         mutations.push(DomMutation::CloseElement);
                     }
-                    self.buffer = buf[end + 8..].to_string();
+                    buf = &buf[end + 8..];
                     continue;
                 } else {
                     // Need more data
-                    let (ready, pending) = split_raw_text_pending_close(&buf, "</style>");
+                    let (ready, pending) = split_raw_text_pending_close(buf, "</style>");
                     self.style_buffer.push_str(ready);
-                    self.buffer = pending.to_string();
+                    buf = pending;
                     break;
                 }
             }
 
-            if self.in_script {
-                if let Some(end) = buf.to_lowercase().find("</script>") {
+            if self.in_script || self.in_noframes {
+                let (tag, close) = if self.in_script { ("script", "</script>") }
+                    else { ("noframes", "</noframes>") };
+                if let Some(end) = crate::css::find_case_insensitive(buf, close) {
+                    if self.in_noframes {
+                        self.noframes_buffer.push_str(&buf[..end]);
+                        mutations.push(DomMutation::AppendText { parent_path: self.current_parent_path(),
+                            text: std::mem::take(&mut self.noframes_buffer) });
+                    }
                     self.in_script = false;
+                    self.in_noframes = false;
                     if self
                         .stack
                         .last()
-                        .is_some_and(|open| open.tag.eq_ignore_ascii_case("script"))
+                        .is_some_and(|open| open.tag == tag)
                     {
                         self.stack.pop();
                     }
                     mutations.push(DomMutation::CloseElement);
-                    self.buffer = buf[end + 9..].to_string();
+                    buf = &buf[end + close.len()..];
                     continue;
                 } else {
-                    let (_, pending) = split_raw_text_pending_close(&buf, "</script>");
-                    self.buffer = pending.to_string();
+                    let (ready, pending) = split_raw_text_pending_close(buf, close);
+                    if self.in_noframes { self.noframes_buffer.push_str(ready); }
+                    buf = pending;
                     break;
                 }
             }
 
             if self.in_title {
-                if let Some(end) = buf.to_lowercase().find("</title>") {
+                if let Some(end) = crate::css::find_case_insensitive(buf, "</title>") {
                     self.title
                         .push_str(&crate::html::decode_entities(&buf[..end]));
                     mutations.push(DomMutation::TitleChanged {
                         title: self.title.clone(),
                     });
                     self.in_title = false;
-                    self.buffer = buf[end + 8..].to_string();
+                    buf = &buf[end + 8..];
                     continue;
                 } else {
-                    let (ready, pending) = split_raw_text_pending_close(&buf, "</title>");
-                    self.title.push_str(&crate::html::decode_entities(ready));
-                    self.buffer = pending.to_string();
+                    let (ready, pending) = split_raw_text_pending_close(buf, "</title>");
+                    let ready_len = if !self.finished && pending.is_empty() {
+                        split_text_pending_reference(ready).0.len()
+                    } else {
+                        ready.len()
+                    };
+                    self.title.push_str(&crate::html::decode_entities(&buf[..ready_len]));
+                    buf = &buf[ready_len..];
                     break;
                 }
             }
 
-            let Some(complete) = crate::html::tokenizer::next_complete_token(&buf) else {
-                self.buffer = buf;
+            let token_input = if !self.finished && !buf.starts_with('<') && !buf.contains('<') {
+                let (ready, _) = split_text_pending_reference(buf);
+                if ready.is_empty() { break; }
+                ready
+            } else {
+                buf
+            };
+            let Some(complete) =
+                crate::html::tokenizer::next_complete_token_with_scan(token_input, &mut self.token_scan)
+            else {
                 break;
             };
-            self.buffer = buf[complete.end..].to_string();
+            buf = &buf[complete.end..];
             let self_closing_syntax = complete.self_closing_syntax;
             if !self.mode_determined {
                 let doctype = match &complete.token {
@@ -403,12 +517,19 @@ impl StreamingParser {
                     self.mode_determined = true;
                 }
             }
-            match complete.token {
+            let mut token = complete.token;
+            if !self.prepare_head_token(&mut token, &mut mutations) { continue; }
+            match token {
                 crate::html::tokenizer::Token::Text(text) => {
                     self.push_text_mutation(&mut mutations, text);
                 }
-                crate::html::tokenizer::Token::Comment(_)
-                | crate::html::tokenizer::Token::Doctype(_) => {}
+                crate::html::tokenizer::Token::Comment(text) => {
+                    if !self.in_document_or_html() {
+                        mutations.push(DomMutation::AppendComment { parent_path: self.current_parent_path(), text });
+                        self.bump_child_count();
+                    }
+                }
+                crate::html::tokenizer::Token::Doctype(_) => {}
                 crate::html::tokenizer::Token::CloseTag { tag } => {
                     if tag == "head" {
                         self.head_closed = true;
@@ -426,21 +547,22 @@ impl StreamingParser {
                     self_closing,
                 } => {
                     let in_svg = tag == "svg" || self.in_svg_foreign_content();
+                    // The HTML image alias does not apply to SVG foreign content.
+                    let tag = if !in_svg && tag == "image" { "img".to_owned() } else { tag };
                     // HTML foreign-content insertion acknowledges the slash only in SVG.
                     let self_closing = if in_svg {
                         self_closing_syntax
                     } else {
-                        self_closing
+                        self_closing || super::tokenizer::is_void_element(&tag)
                     };
-                    self.discover_resources(&tag, &attrs, &mut mutations);
-
                     if tag == "style" && !self_closing {
                         self.style_media = attrs.get("media").cloned().unwrap_or_default();
                         if self
                             .stack
                             .last()
-                            .is_some_and(|open| open.tag.eq_ignore_ascii_case("template"))
+                            .is_some_and(|open| matches!(open.tag.as_str(), "template" | "noscript"))
                         {
+                            self.style_document_node = self.stack.last().is_some_and(|open| open.tag == "noscript");
                             let parent_path = self.current_parent_path();
                             let child_index = self.next_child_index();
                             let mut element_path = parent_path.clone();
@@ -450,6 +572,7 @@ impl StreamingParser {
                                 path: element_path.clone(),
                                 tag: tag.clone(),
                                 attributes: attrs,
+                                parser_owned_stylesheet: self.style_document_node,
                             });
                             self.bump_child_count();
                             self.stack.push(OpenElement {
@@ -457,6 +580,7 @@ impl StreamingParser {
                                 path: element_path.clone(),
                                 child_count: 0,
                                 in_svg,
+                                last_child_is_text: false,
                             });
                             self.style_node_path = Some(element_path);
                             self.in_style = true;
@@ -473,22 +597,46 @@ impl StreamingParser {
                         continue;
                     }
 
-                    if tag.eq_ignore_ascii_case("html") && self.stack.is_empty() {
-                        if !attrs.is_empty() {
-                            mutations.push(DomMutation::SetRootAttributes { attributes: attrs });
+                    if tag == "html" {
+                        let mut missing = AttrMap::new();
+                        for (name, value) in &attrs {
+                            if !self.root_attributes.contains_key(name) {
+                                self.root_attributes.insert(name.clone(), value.clone());
+                                missing.insert(name.clone(), value.clone());
+                            }
                         }
-                        if !self_closing {
+                        if !missing.is_empty() {
+                            mutations.push(DomMutation::SetRootAttributes { attributes: missing });
+                        }
+                        if self.stack.is_empty() && !self_closing {
                             self.stack.push(OpenElement {
                                 tag,
                                 path: Vec::new(),
                                 child_count: self.root_child_count,
                                 in_svg: false,
+                                last_child_is_text: false,
                             });
                         }
                         continue;
                     }
 
+                    self.discover_resources(&tag, &attrs, &mut mutations);
+
                     if tag.eq_ignore_ascii_case("body") {
+                        if self.body_started {
+                            let mut missing = AttrMap::new();
+                            for (name, value) in &attrs {
+                                if !self.body_attributes.contains_key(name) {
+                                    self.body_attributes.insert(name.clone(), value.clone());
+                                    missing.insert(name.clone(), value.clone());
+                                }
+                            }
+                            if !missing.is_empty() {
+                                mutations.push(DomMutation::MergeBodyAttributes { attributes: missing });
+                            }
+                            continue;
+                        }
+                        self.body_attributes = attrs.clone();
                         self.body_started = true;
                         self.head_closed = true;
                     } else if self.in_document_or_html()
@@ -508,6 +656,10 @@ impl StreamingParser {
                         mutations.push(DomMutation::CloseElement);
                     }
 
+                    if !in_svg {
+                        self.prepare_table_insertion(&tag, &mut mutations);
+                    }
+
                     let parent_path = self.current_parent_path();
                     let child_index = self.next_child_index();
                     let mut element_path = parent_path.clone();
@@ -517,6 +669,7 @@ impl StreamingParser {
                         path: element_path.clone(),
                         tag: tag.clone(),
                         attributes: attrs,
+                        parser_owned_stylesheet: false,
                     });
                     self.bump_child_count();
 
@@ -527,15 +680,22 @@ impl StreamingParser {
                             path: element_path,
                             child_count: 0,
                             in_svg,
+                            last_child_is_text: false,
                         });
                         if tag == "script" {
                             self.in_script = true;
+                        } else if tag == "noframes" {
+                            self.in_noframes = true;
+                            self.noframes_buffer.clear();
                         }
                     }
                 }
             }
         }
 
+        let consumed = buffer.len() - buf.len();
+        buffer.drain(..consumed);
+        self.buffer = buffer;
         mutations
     }
 
@@ -543,6 +703,47 @@ impl StreamingParser {
         self.stack.last().is_some_and(|open| {
             open.in_svg && !matches!(open.tag.as_str(), "foreignobject" | "desc" | "title")
         })
+    }
+
+    fn prepare_table_insertion(&mut self, incoming: &str, mutations: &mut Vec<DomMutation>) {
+        if !matches!(incoming, "tr" | "td" | "th" | "thead" | "tbody" | "tfoot" | "caption" | "colgroup" | "col") {
+            return;
+        }
+        let Some(table) = self.html_table_context() else { return; };
+        let close_from = match incoming {
+            "td" | "th" => self.stack[table + 1..].iter()
+                .position(|open| matches!(open.tag.as_str(), "td" | "th"))
+                .map(|index| table + 1 + index),
+            "tr" => self.stack[table + 1..].iter()
+                .position(|open| matches!(open.tag.as_str(), "tr" | "caption" | "colgroup"))
+                .map(|index| table + 1 + index),
+            "col" if self.stack.last().is_some_and(|open| open.tag == "colgroup") => None,
+            _ => Some(table + 1),
+        };
+        if let Some(index) = close_from {
+            while self.stack.len() > index {
+                self.stack.pop();
+                mutations.push(DomMutation::CloseElement);
+            }
+        }
+        while let Some(parent) = self.stack.last()
+            .and_then(|open| super::table_normalize::implied_table_parent(&open.tag, incoming))
+        {
+            let parent_path = self.current_parent_path();
+            let mut path = parent_path.clone();
+            path.push(self.next_child_index());
+            mutations.push(DomMutation::InsertElement {
+                parent_path,
+                path: path.clone(),
+                tag: parent.into(),
+                attributes: AttrMap::new(),
+                parser_owned_stylesheet: false,
+            });
+            self.bump_child_count();
+            self.stack.push(OpenElement {
+                tag: parent.into(), path, child_count: 0, in_svg: false, last_child_is_text: false,
+            });
+        }
     }
 
     fn push_text_mutation(&mut self, mutations: &mut Vec<DomMutation>, text: String) {
@@ -558,11 +759,7 @@ impl StreamingParser {
             self.ensure_body_open(mutations);
         }
 
-        mutations.push(DomMutation::AppendText {
-            parent_path: self.current_parent_path(),
-            text,
-        });
-        self.bump_child_count();
+        self.emit_text_mutation(mutations, text);
     }
 
     fn is_structural_whitespace_context(&self) -> bool {
@@ -576,15 +773,25 @@ impl StreamingParser {
     }
 
     fn close_matching_element(&mut self, tag: &str) -> bool {
-        let Some(pos) = self
-            .stack
-            .iter()
+        let first = if !self.in_svg_foreign_content()
+            && matches!(tag, "table" | "thead" | "tbody" | "tfoot" | "tr" | "td" | "th" | "caption" | "colgroup")
+        {
+            let Some(table) = self.html_table_context() else { return false; };
+            table + usize::from(tag != "table")
+        } else { 0 };
+        let Some(pos) = self.stack[first..].iter()
             .rposition(|open| open.tag.eq_ignore_ascii_case(tag))
-        else {
+            .map(|index| first + index) else {
             return false;
         };
         self.stack.truncate(pos);
         true
+    }
+
+    fn html_table_context(&self) -> Option<usize> {
+        let table = self.stack.iter().rposition(|open| open.tag == "table" && !open.in_svg)?;
+        (!self.stack[table + 1..].iter().any(|open| open.in_svg || open.tag == "template"))
+            .then_some(table)
     }
 
     fn current_parent_path(&self) -> Vec<usize> {
@@ -604,6 +811,7 @@ impl StreamingParser {
     fn bump_child_count(&mut self) {
         if let Some(open) = self.stack.last_mut() {
             open.child_count += 1;
+            open.last_child_is_text = false;
         } else {
             self.root_child_count += 1;
         }
@@ -612,6 +820,14 @@ impl StreamingParser {
     /// Discover resources in a tag for preloading.
     fn discover_resources(&mut self, tag: &str, attrs: &AttrMap, mutations: &mut Vec<DomMutation>) {
         match tag {
+            "base" if !self.base_href_seen
+                && !self.stack.iter().any(|open| open.in_svg || open.tag == "template") => {
+                if let Some(href) = attrs.get("href") {
+                    self.base_href_seen = true;
+                    self.base_url = crate::html::head::resolve_document_base(href, &self.base_url);
+                    mutations.push(DomMutation::SetBaseUrl { url: self.base_url.clone() });
+                }
+            }
             "link" => {
                 let rel = attrs
                     .get("rel")
@@ -651,19 +867,16 @@ impl StreamingParser {
                             _ => None,
                         };
                         if let Some(kind) = kind {
+                            if matches!(kind, ResourceKind::Image)
+                                && attrs.contains_key("imagesrcset")
+                            {
+                                // The frame resolves this preload against its
+                                // viewport as soon as the link is inserted.
+                                return;
+                            }
                             let url = crate::html::resolve_url(href, &self.base_url);
                             self.discovered_resources.push((kind.clone(), url.clone()));
                             mutations.push(DomMutation::ResourceHint { kind, url });
-                        }
-                    }
-                    if let Some(imagesrcset) = attrs.get("imagesrcset") {
-                        for url in preload_srcset_urls(imagesrcset, &self.base_url) {
-                            self.discovered_resources
-                                .push((ResourceKind::Image, url.clone()));
-                            mutations.push(DomMutation::ResourceHint {
-                                kind: ResourceKind::Image,
-                                url,
-                            });
                         }
                     }
                 } else if rel
@@ -692,6 +905,15 @@ impl StreamingParser {
                 }
             }
             "img" => {
+                // Responsive selection needs the frame's viewport/DPR and the
+                // picture's ordered sources. The streamed insertion schedules
+                // that selected source; speculating every alternative wastes
+                // network and decoder capacity before visible images can load.
+                if crate::html::image_srcset_source_attrs(attrs).is_some()
+                    || self.stack.iter().any(|element| element.tag == "picture")
+                {
+                    return;
+                }
                 if let Some(src) = crate::html::image_fallback_source_attrs(attrs) {
                     let url = crate::html::resolve_url(src, &self.base_url);
                     self.discovered_resources
@@ -700,44 +922,6 @@ impl StreamingParser {
                         kind: ResourceKind::Image,
                         url,
                     });
-                }
-                if let Some(srcset) = crate::html::image_srcset_source_attrs(attrs) {
-                    for url in preload_srcset_urls(srcset, &self.base_url) {
-                        self.discovered_resources
-                            .push((ResourceKind::Image, url.clone()));
-                        mutations.push(DomMutation::ResourceHint {
-                            kind: ResourceKind::Image,
-                            url,
-                        });
-                    }
-                }
-            }
-            "source" => {
-                let source_type = attrs
-                    .get("type")
-                    .map(|s| s.to_ascii_lowercase())
-                    .unwrap_or_default();
-                let likely_image = source_type.is_empty() || source_type.starts_with("image/");
-                if likely_image {
-                    if let Some(srcset) = crate::html::image_srcset_source_attrs(attrs) {
-                        for url in preload_srcset_urls(srcset, &self.base_url) {
-                            self.discovered_resources
-                                .push((ResourceKind::Image, url.clone()));
-                            mutations.push(DomMutation::ResourceHint {
-                                kind: ResourceKind::Image,
-                                url,
-                            });
-                        }
-                    }
-                    if let Some(src) = crate::html::image_fallback_source_attrs(attrs) {
-                        let url = crate::html::resolve_url(src, &self.base_url);
-                        self.discovered_resources
-                            .push((ResourceKind::Image, url.clone()));
-                        mutations.push(DomMutation::ResourceHint {
-                            kind: ResourceKind::Image,
-                            url,
-                        });
-                    }
                 }
             }
             "script" => {
@@ -770,6 +954,8 @@ fn is_html_void_element(tag: &str) -> bool {
             | "br"
             | "col"
             | "embed"
+            // HTML "in frameset": insert a frame, then immediately pop it.
+            | "frame"
             | "hr"
             | "img"
             | "input"
@@ -782,51 +968,36 @@ fn is_html_void_element(tag: &str) -> bool {
     )
 }
 
-fn preload_srcset_urls(srcset: &str, base_url: &str) -> Vec<String> {
-    let mut urls = Vec::new();
-    let mut current = String::new();
-    let mut in_parens = 0usize;
-    for ch in srcset.chars() {
-        match ch {
-            '(' => {
-                in_parens += 1;
-                current.push(ch);
-            }
-            ')' => {
-                in_parens = in_parens.saturating_sub(1);
-                current.push(ch);
-            }
-            ',' if in_parens == 0 => {
-                push_srcset_preload_url(&current, base_url, &mut urls);
-                current.clear();
-            }
-            _ => current.push(ch),
+fn split_text_pending_reference(text: &str) -> (&str, &str) {
+    let Some(start) = text.rfind('&') else { return (text, ""); };
+    let suffix = &text[start + 1..];
+    let pending = if let Some(number) = suffix.strip_prefix('#') {
+        if let Some(hex) = number.strip_prefix('x').or_else(|| number.strip_prefix('X')) {
+            hex.bytes().all(|byte| byte.is_ascii_hexdigit())
+        } else {
+            number.bytes().all(|byte| byte.is_ascii_digit())
         }
-    }
-    push_srcset_preload_url(&current, base_url, &mut urls);
-    urls
+    } else {
+        suffix.len() < crate::html::entities::MAX_NAME_LEN
+            && suffix.bytes().all(|byte| byte.is_ascii_alphanumeric())
+    };
+    if pending { text.split_at(start) } else { (text, "") }
 }
 
-fn push_srcset_preload_url(entry: &str, base_url: &str, urls: &mut Vec<String>) {
-    let Some(raw_url) = entry.split_whitespace().next() else {
-        return;
-    };
-    if raw_url.is_empty() {
-        return;
-    }
-    let url = crate::html::resolve_url(raw_url, base_url);
-    if !urls.iter().any(|seen| seen == &url) {
-        urls.push(url);
-    }
+#[cfg(test)]
+thread_local! {
+    static RAW_TEXT_CLOSE_CANDIDATES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 fn split_raw_text_pending_close<'a>(text: &'a str, close: &str) -> (&'a str, &'a str) {
     let mut keep_start = text.len();
-    for (start, _) in text.char_indices() {
+    let mut tail_start = text.len().saturating_sub(close.len().saturating_sub(1));
+    while !text.is_char_boundary(tail_start) { tail_start += 1; }
+    for (offset, _) in text[tail_start..].char_indices() {
+        #[cfg(test)]
+        RAW_TEXT_CLOSE_CANDIDATES.with(|count| count.set(count.get() + 1));
+        let start = tail_start + offset;
         let suffix = &text[start..];
-        if suffix.len() >= close.len() {
-            continue;
-        }
         if ascii_prefix_eq_ignore_case(close, suffix) {
             keep_start = start;
             break;
@@ -844,7 +1015,490 @@ fn ascii_prefix_eq_ignore_case(whole: &str, prefix: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
+    fn owned_chunk_mutations(mutations: Vec<super::DomMutation>) -> Vec<String> {
+        mutations.into_iter().map(|mutation| match mutation {
+            super::DomMutation::InsertElement { parent_path, path, tag, attributes, parser_owned_stylesheet } => {
+                let mut attributes: Vec<_> = attributes.into_iter().collect();
+                attributes.sort_by(|a, b| a.0.cmp(&b.0));
+                format!("insert:{parent_path:?}:{path:?}:{tag}:{attributes:?}:{parser_owned_stylesheet}")
+            }
+            super::DomMutation::SetRootAttributes { attributes } => {
+                let mut attributes: Vec<_> = attributes.into_iter().collect();
+                attributes.sort_by(|a, b| a.0.cmp(&b.0));
+                format!("root:{attributes:?}")
+            }
+            other => format!("{other:?}"),
+        }).collect()
+    }
+
+    #[test]
+    fn streaming_owned_chunks_match_borrowed_at_every_unicode_boundary() {
+        let source = concat!(
+            "<!doctype html><html lang=en><head><title>\u{20ac}&amp;\u{6f22}</title>",
+            "<style>p{content:'\u{20ac}&amp;'}/*</wrong>*/</style>",
+            "<script>const x='<p>&amp;\u{1f642}';</script></head>",
+            "<body><!--\u{6f22}--><p title='a>b'>&amp;&#x1f642; &unfinished",
+            "</p><textarea>\u{20ac}&lt;\u{6f22}</textarea><img src='hero.png'></body></html>"
+        );
+        let compare = |chunks: Vec<&str>| {
+            let mut borrowed = super::StreamingParser::new("https://example.test/");
+            let mut owned = super::StreamingParser::new("https://example.test/");
+            for chunk in chunks {
+                assert_eq!(owned_chunk_mutations(owned.feed_owned(chunk.to_string())),
+                    owned_chunk_mutations(borrowed.feed_str(chunk)), "chunk={chunk:?}");
+                assert_eq!(owned.buffer, borrowed.buffer);
+            }
+            assert_eq!(owned_chunk_mutations(owned.finish()), owned_chunk_mutations(borrowed.finish()));
+            assert_eq!(format!("{:?}", owned.take_resource_hints()),
+                format!("{:?}", borrowed.take_resource_hints()));
+            assert_eq!(owned.buffer, borrowed.buffer);
+        };
+        for split in (0..=source.len()).filter(|&at| source.is_char_boundary(at)) {
+            compare(vec![&source[..split], &source[split..]]);
+        }
+        let boundaries: Vec<_> = source.char_indices().map(|(at, _)| at)
+            .chain(std::iter::once(source.len())).collect();
+        compare(boundaries.windows(2).map(|pair| &source[pair[0]..pair[1]]).collect());
+    }
+
+    #[test]
+    fn streaming_owned_chunks_adopt_empty_buffer_and_append_partial_tokens() {
+        let mut parser = super::StreamingParser::new("");
+        parser.buffer = String::with_capacity(128);
+        let mut chunk = String::with_capacity(512);
+        chunk.push_str("<p>\u{20ac}&amp;</p><img title='");
+        let allocation = chunk.as_ptr();
+        let capacity = chunk.capacity();
+        parser.feed_owned(chunk);
+        assert_eq!(parser.buffer.as_ptr(), allocation);
+        assert_eq!(parser.buffer.capacity(), capacity);
+        assert_eq!(parser.buffer, "<img title='");
+        parser.feed_owned("\u{6f22}'>".into());
+        assert_eq!(parser.buffer.as_ptr(), allocation,
+            "pending tokens append into the retained allocation");
+        assert!(parser.buffer.is_empty());
+        let mut next = String::with_capacity(256);
+        next.push_str("<script>\u{1f642}</scr");
+        let next_allocation = next.as_ptr();
+        parser.feed_owned(next);
+        assert_eq!(parser.buffer.as_ptr(), next_allocation);
+        assert_eq!(parser.buffer, "</scr");
+        parser.feed_owned("ipt>".into());
+        assert!(parser.buffer.is_empty());
+        assert!(parser.finish().is_empty());
+    }
+
+    #[test]
+    fn raw_text_close_suffix_matches_full_scan_at_unicode_boundaries() {
+        fn reference<'a>(text: &'a str, close: &str) -> (&'a str, &'a str) {
+            let start = text.char_indices().find_map(|(start, _)| {
+                let suffix = &text[start..];
+                (suffix.len() < close.len() && super::ascii_prefix_eq_ignore_case(close, suffix))
+                    .then_some(start)
+            }).unwrap_or(text.len());
+            text.split_at(start)
+        }
+        for close in ["</script>", "</style>", "</title>", ""] {
+            for prefix in ["", "plain text", "é漢🙂", "</wrong>", "<<<<"] {
+                let text = format!("{prefix}{}", close.to_ascii_uppercase());
+                for end in (0..=text.len()).filter(|end| text.is_char_boundary(*end)) {
+                    assert_eq!(super::split_raw_text_pending_close(&text[..end], close),
+                        reference(&text[..end], close), "{close:?} at {end}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn raw_text_close_suffix_work_is_bounded_by_delimiter_not_chunk_size() {
+        let text = format!("{}é漢🙂</ScR", "x".repeat(1024 * 1024));
+        super::RAW_TEXT_CLOSE_CANDIDATES.with(|count| count.set(0));
+        let (ready, pending) = super::split_raw_text_pending_close(&text, "</script>");
+        assert_eq!(pending, "</ScR");
+        assert_eq!(ready.len() + pending.len(), text.len());
+        let candidates = super::RAW_TEXT_CLOSE_CANDIDATES.with(std::cell::Cell::get);
+        assert!(candidates <= "</script>".len() - 1, "visited {candidates} suffixes");
+    }
+
+    #[test]
+    fn streamed_table_containers_publish_and_retain_ids_before_eof() {
+        let mut frame = crate::frame::EngineFrame::empty(640.0, 480.0);
+        frame.start_streaming("https://example.test/");
+        frame.feed_html_chunk(br#"<style>table{border-spacing:0}#t>tbody>tr>td{padding:5px}</style><table id=t><tr><td id=a>A</td></tr>"#);
+        frame.update_frame();
+        let body = frame.doc.query_selector("#t > tbody").unwrap();
+        let a = frame.doc.get_element_by_id("a").unwrap();
+        assert_eq!(frame.doc.query_selector("#t > tbody > tr > td"), Some(a));
+        assert_eq!(frame.doc.computed_style_property_current(a, "padding-top"), "5px");
+        frame.feed_html_chunk(br#"<tr><td id=b>B</td></tr>"#);
+        frame.update_frame();
+        assert_eq!(frame.doc.query_selector("#t > tbody"), Some(body));
+        assert_eq!(frame.doc.get_element_by_id("a"), Some(a));
+        assert_eq!(frame.doc.query_selector_all("#t > tbody").len(), 1);
+        assert_eq!(frame.doc.query_selector_all("#t > tbody > tr").len(), 2);
+        frame.feed_html_chunk(br#"</table><table id=other><td id=c>C"#);
+        frame.update_frame();
+        assert_eq!(frame.doc.query_selector("#other > tbody > tr > td"), frame.doc.get_element_by_id("c"));
+    }
+
+    #[test]
+    fn streamed_table_containers_handle_omitted_closes_and_group_boundaries() {
+        let mut frame = crate::frame::EngineFrame::empty(640.0, 480.0);
+        frame.start_streaming("https://example.test/");
+        frame.feed_html_chunk(br#"<table id=t><thead><tr><th id=a>A<tbody><td id=b><b>B<tr><td id=c>C<tfoot><td id=d>D</table>"#);
+        frame.update_frame();
+        for (selector, id) in [
+            ("#t > thead > tr > th", "a"),
+            ("#t > tbody > tr:first-child > td", "b"),
+            ("#t > tbody > tr:nth-child(2) > td", "c"),
+            ("#t > tfoot > tr > td", "d"),
+        ] {
+            assert_eq!(frame.doc.query_selector(selector), frame.doc.get_element_by_id(id), "{selector}");
+        }
+        assert_eq!(frame.doc.query_selector_all("#t > tbody").len(), 1);
+    }
+
+    #[test]
+    fn streamed_table_containers_group_columns_without_crossing_nested_tables() {
+        let mut frame = crate::frame::EngineFrame::empty(640.0, 480.0);
+        frame.start_streaming("https://example.test/");
+        frame.feed_html_chunk(br#"<table id=outer><col id=one>"#);
+        frame.update_frame();
+        let group = frame.doc.query_selector("#outer > colgroup").unwrap();
+        frame.feed_html_chunk(br#"<col id=two><tr><td id=cell><table id=inner><tr><td id=nested>N</td></tr></table></td></tr></table>"#);
+        frame.update_frame();
+        assert_eq!(frame.doc.query_selector("#outer > colgroup"), Some(group));
+        assert_eq!(frame.doc.query_selector_all("#outer > colgroup > col").len(), 2);
+        assert_eq!(frame.doc.query_selector("#outer > tbody > tr > td > #inner"), frame.doc.get_element_by_id("inner"));
+        assert_eq!(frame.doc.query_selector("#inner > tbody > tr > td"), frame.doc.get_element_by_id("nested"));
+        assert_eq!(frame.doc.query_selector_all("#outer > tbody").len(), 1);
+    }
+
+    #[test]
+    fn streamed_table_containers_ignore_end_tags_outside_inner_table_scope() {
+        let mut frame = crate::frame::EngineFrame::empty(640.0, 480.0);
+        frame.start_streaming("https://example.test/");
+        frame.feed_html_chunk(br#"<table id=outer><thead><tr><td><table id=inner></thead><tr><td id=nested>N</td></tr></table></td></tr></thead><tbody><tr><td id=after>A</td></tr></tbody></table>"#);
+        frame.update_frame();
+        assert_eq!(frame.doc.query_selector("#outer > thead > tr > td > #inner > tbody > tr > td"), frame.doc.get_element_by_id("nested"));
+        assert_eq!(frame.doc.query_selector("#outer > tbody > tr > td"), frame.doc.get_element_by_id("after"));
+    }
+
+    #[test]
+    fn document_base_changes_resource_discovery_at_every_chunk_boundary() {
+        use super::{DomMutation, StreamingParser};
+        let source = "<head><link rel=stylesheet href=before.css><base target=_blank><base href=/><base href=https://ignored.test/><link rel=stylesheet href=after.css></head>";
+        for split in 0..=source.len() {
+            let mut parser = StreamingParser::new("https://example.test/ar/details/page");
+            let mut events = parser.feed_str(&source[..split]);
+            events.extend(parser.feed_str(&source[split..]));
+            events.extend(parser.finish());
+            let urls: Vec<_> = events.iter().filter_map(|event| match event {
+                DomMutation::StylesheetHint { url, .. } => Some(url.as_str()),
+                _ => None,
+            }).collect();
+            assert_eq!(urls, ["https://example.test/ar/details/before.css", "https://example.test/after.css"], "split {split}");
+            assert_eq!(events.iter().filter(|event| matches!(event, DomMutation::SetBaseUrl { .. })).count(), 1);
+            assert_eq!(parser.base_url, "https://example.test/");
+        }
+    }
+
+    #[test]
+    fn document_base_ignores_inert_content_and_rejects_forbidden_schemes() {
+        use super::{DomMutation, StreamingParser};
+        for prefix in ["<template><base href=https://ignored.test/></template>",
+            "<svg><base href=https://ignored.test/></svg>"] {
+            let mut parser = StreamingParser::new("https://example.test/nested/page");
+            let events = parser.feed_str(&format!("{prefix}<base href=/assets/><link rel=stylesheet href=site.css>"));
+            assert!(events.iter().any(|event| matches!(event, DomMutation::StylesheetHint { url, .. } if url == "https://example.test/assets/site.css")));
+        }
+        for href in ["javascript:alert(1)", "data:text/html,blocked", "http://[invalid"] {
+            let mut parser = StreamingParser::new("https://example.test/nested/page");
+            parser.feed_str(&format!("<base href='{href}'><base href='/ignored/'>"));
+            assert_eq!(parser.base_url, "https://example.test/nested/page");
+        }
+    }
+
+    #[test]
+    fn document_base_reaches_buffered_and_streamed_documents_without_changing_location() {
+        let url = "https://example.test/ar/details/page";
+        let source = "<head><base href=/assets/><base href=/ignored/></head><body><a id=next href=next.html>Next</a>";
+        let doc = crate::parse_html_with_base(source, url);
+        assert_eq!(doc.base_url, "https://example.test/assets/");
+        assert_eq!(doc.navigation_url.as_deref(), Some(url));
+        let mut frame = crate::frame::EngineFrame::empty(640.0, 480.0);
+        frame.start_streaming(url);
+        frame.feed_html_chunk(source.as_bytes());
+        assert_eq!(frame.doc.base_url, doc.base_url);
+        assert_eq!(frame.doc.navigation_url.as_deref(), Some(url));
+        assert!(frame.doc.get_element_by_id("next").is_some());
+    }
+
+    #[test]
+    fn document_base_resource_hook_observes_only_accepted_base() {
+        let url = "https://example.test/nested/page";
+        let base = std::rc::Rc::new(std::cell::RefCell::new(url.to_string()));
+        let observed = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let hook_base = base.clone();
+        let hook_observed = observed.clone();
+        let doc = crate::html::public_api::parse_html_with_resource_hooks_defer_cascade(
+            "<head><template><base href='/ignored/'></template><base href='/assets/'><base href='/later/'></head><body><img src='image.png'>",
+            url, base, move |tag, _| {
+                if tag == "img" { hook_observed.borrow_mut().push(hook_base.borrow().clone()); }
+            },
+        );
+        assert_eq!(doc.base_url, "https://example.test/assets/");
+        assert_eq!(&*observed.borrow(), &["https://example.test/assets/"]);
+    }
+
+    #[test]
+    fn streaming_character_references_preserve_every_split_and_eof() {
+        let text = "caf\u{e9} &amp; \u{20ac} &notin; &notit; &#169; &#x1F600; &#128 &#x80 &#00000000000000000000065; &unknown; &amp";
+        let expected = crate::html::decode_entities(text);
+        assert!(expected.starts_with("caf\u{e9} & \u{20ac}"));
+        for tag in ["p", "title"] {
+            for close in [false, true] {
+                let html = format!("<{tag}>{text}{}", if close { format!("</{tag}>") } else { String::new() });
+                for split in html.char_indices().map(|(index, _)| index).chain(std::iter::once(html.len())) {
+                    let mut parser = super::StreamingParser::new("about:entities");
+                    let mut mutations = parser.feed_str(&html[..split]);
+                    mutations.extend(parser.feed_str(&html[split..]));
+                    mutations.extend(parser.finish());
+                    let actual = if tag == "title" {
+                        mutations.iter().filter_map(|mutation| match mutation {
+                            super::DomMutation::TitleChanged { title } => Some(title.clone()), _ => None,
+                        }).last().unwrap()
+                    } else {
+                        mutations.iter().filter_map(|mutation| match mutation {
+                            super::DomMutation::AppendText { text, .. }
+                                | super::DomMutation::AppendTextContinuation { text, .. } => Some(text.as_str()), _ => None,
+                        }).collect::<String>()
+                    };
+                    assert_eq!(actual, expected, "{tag}, close={close}, split={split}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn streaming_character_references_do_not_delay_ready_text_or_decode_raw_css() {
+        let mut parser = super::StreamingParser::new("about:entities");
+        let early = parser.feed_str("<p>Ready &am");
+        assert!(early.iter().any(|mutation| matches!(mutation, super::DomMutation::AppendText { text, .. } if text == "Ready ")));
+        assert_eq!(parser.buffer, "&am");
+        let later = parser.feed_str("p; now</p><style>p{content:'&am");
+        assert!(later.iter().any(|mutation| matches!(mutation, super::DomMutation::AppendTextContinuation { text, .. } if text == "& now")));
+        let css = parser.feed_str("p;'}</style>");
+        assert!(css.iter().any(|mutation| matches!(mutation, super::DomMutation::AddStylesheet { css, .. } if css == "p{content:'&amp;'}")));
+        assert!(parser.buffer.is_empty());
+    }
+
     use super::*;
+
+    #[test]
+    fn streaming_resumed_attribute_keeps_early_content_and_later_raw_text() {
+        let mut parser = StreamingParser::new("https://example.test/");
+        let early =
+            parser.feed_str("<html><head></head><body><p id=first>Ready</p><div data-payload='");
+        assert!(early.iter().any(|mutation| matches!(
+            mutation, DomMutation::AppendText { text, .. } if text == "Ready"
+        )));
+        assert!(parser.can_paint());
+        let payload = "inbox>\u{130}\0/ &amp; quoted";
+        for ch in payload.chars() {
+            let mut encoded = [0; 4];
+            let pending = parser.feed_str(ch.encode_utf8(&mut encoded));
+            assert!(pending.is_empty());
+        }
+        let late = parser.feed_str(
+            "' DATA-payload=ignored id=late><style>p{color:red}</StYlE><script>fake='<img src=bad>'</ScRiPt><img src='real.png'></div></body></html>",
+        );
+        assert!(late.iter().any(|mutation| matches!(
+            mutation, DomMutation::InsertElement { tag, attributes, .. }
+                if tag == "div"
+                    && attributes.get("id").is_some_and(|value| value == "late")
+                    && attributes.get("data-payload").is_some_and(|value| value == "inbox>\u{130}\0/ & quoted")
+        )));
+        assert!(late.iter().any(|mutation| matches!(
+            mutation, DomMutation::AddStylesheet { css, .. } if css == "p{color:red}"
+        )));
+        let images: Vec<_> = late
+            .iter()
+            .filter_map(|mutation| match mutation {
+                DomMutation::ResourceHint {
+                    kind: ResourceKind::Image,
+                    url,
+                } => Some(url.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(images, ["https://example.test/real.png"]);
+        assert!(parser.buffer.is_empty());
+        assert!(parser.finish().is_empty());
+    }
+
+    #[test]
+    fn streaming_raw_text_ascii_closes_preserve_unicode_byte_offsets_across_chunks() {
+        for (tag, close, content) in [
+            (
+                "script",
+                "ScRiPt",
+                "const s='\u{130}\u{130}\u{130}'; const fake=\"<img src='fake.png'>\";",
+            ),
+            (
+                "style",
+                "StYlE",
+                "/*\u{130}\u{130}\u{130}<img src='fake.png'>*/body{color:red}",
+            ),
+            ("title", "TiTlE", "\u{130}\u{130}\u{130} Inbox"),
+        ] {
+            let html = format!(
+                "<html><head><{tag}>{content}</{close}><link rel='stylesheet' href='critical.css'></head><body><div id='useful'>Ready</div><img src='hero.png'></body></html>"
+            );
+            for split in (0..=html.len()).filter(|&split| html.is_char_boundary(split)) {
+                let mut parser = StreamingParser::new("https://example.test/");
+                let mut mutations = parser.feed_str(&html[..split]);
+                mutations.extend(parser.feed_str(&html[split..]));
+                mutations.extend(parser.finish());
+                assert!(
+                    mutations.iter().any(|mutation| matches!(
+                        mutation,
+                        DomMutation::InsertElement { tag, attributes, .. }
+                            if tag == "div" && attributes.get("id").is_some_and(|id| id == "useful")
+                    )),
+                    "{tag} split {split}: following body element lost"
+                );
+                let hints: Vec<_> = mutations
+                    .iter()
+                    .filter_map(|mutation| match mutation {
+                        DomMutation::StylesheetHint { url, .. }
+                        | DomMutation::ResourceHint { url, .. } => Some(url.as_str()),
+                        _ => None,
+                    })
+                    .collect();
+                assert_eq!(
+                    hints,
+                    [
+                        "https://example.test/critical.css",
+                        "https://example.test/hero.png"
+                    ],
+                    "{tag} split {split}: raw-text boundary changed resource discovery"
+                );
+                if tag == "style" {
+                    let css: Vec<_> = mutations
+                        .iter()
+                        .filter_map(|mutation| match mutation {
+                            DomMutation::AddStylesheet { css, .. } => Some(css.as_str()),
+                            _ => None,
+                        })
+                        .collect();
+                    assert_eq!(css, [content], "style split {split}: CSS payload changed");
+                }
+                if tag == "title" {
+                    assert_eq!(
+                        parser.title(),
+                        content,
+                        "title split {split}: title changed"
+                    );
+                    assert!(mutations.iter().any(|mutation| matches!(
+                        mutation,
+                        DomMutation::TitleChanged { title } if title == content
+                    )));
+                }
+                assert!(parser.buffer.is_empty(), "{tag} split {split}");
+                assert!(!parser.in_script && !parser.in_style && !parser.in_title);
+            }
+        }
+    }
+
+    #[test]
+    fn streaming_dense_chunk_reuses_buffer_and_preserves_pending_tag() {
+        let html = format!(
+            "<html><head><link rel='stylesheet' href='critical.css'></head><body>{}<img src='",
+            "<div>Inbox ready</div>".repeat(4096)
+        );
+        let mut parser = StreamingParser::new("https://example.test/");
+        parser.buffer = String::with_capacity(html.len() + 64);
+        let allocation = parser.buffer.as_ptr();
+        let capacity = parser.buffer.capacity();
+        let first = parser.feed_str(&html);
+        assert_eq!(parser.buffer.as_ptr(), allocation);
+        assert_eq!(parser.buffer.capacity(), capacity);
+        assert_eq!(parser.buffer, "<img src='");
+        assert_eq!(
+            first
+                .iter()
+                .filter(|mutation| matches!(
+                    mutation,
+                    DomMutation::InsertElement { tag, .. } if tag == "div"
+                ))
+                .count(),
+            4096
+        );
+        assert_eq!(
+            first
+                .iter()
+                .filter(|mutation| matches!(
+                    mutation,
+                    DomMutation::AppendText { text, .. } if text == "Inbox ready"
+                ))
+                .count(),
+            4096
+        );
+        assert!(first.iter().any(|mutation| matches!(
+            mutation,
+            DomMutation::StylesheetHint { url, .. }
+                if url == "https://example.test/critical.css"
+        )));
+        let second = parser.feed_str("hero.png'></body></html>");
+        assert!(second.iter().any(|mutation| matches!(
+            mutation,
+            DomMutation::ResourceHint { kind: ResourceKind::Image, url }
+                if url == "https://example.test/hero.png"
+        )));
+        assert!(parser.buffer.is_empty());
+        assert_eq!(parser.buffer.as_ptr(), allocation);
+        assert_eq!(parser.buffer.capacity(), capacity);
+        assert!(parser.finish().is_empty());
+    }
+
+    #[test]
+    fn streaming_buffer_cursor_preserves_raw_text_and_resources_at_chunk_boundaries() {
+        fn relevant(mutations: Vec<DomMutation>) -> Vec<String> {
+            mutations
+                .into_iter()
+                .filter_map(|mutation| match mutation {
+                    DomMutation::AddStylesheet { .. }
+                    | DomMutation::TitleChanged { .. }
+                    | DomMutation::StylesheetHint { .. }
+                    | DomMutation::ResourceHint { .. } => Some(format!("{mutation:?}")),
+                    _ => None,
+                })
+                .collect()
+        }
+
+        let html = concat!(
+            "<html><head><title>Inbox \u{20ac}</title>",
+            "<style>body{color:red}/*\u{20ac}*/</style>",
+            "<script>const fake=\"<img src='fake.png'>\";</script>",
+            "<link rel='stylesheet' href='critical.css'></head>",
+            "<body><!-- <img src='comment.png'> -->",
+            "<img src='hero.png' title='a>b'></body></html>"
+        );
+        let mut whole = StreamingParser::new("https://example.test/");
+        let mut mutations = whole.feed_str(html);
+        mutations.extend(whole.finish());
+        let expected = relevant(mutations);
+        assert_eq!(expected.len(), 4);
+        for split in (0..=html.len()).filter(|&split| html.is_char_boundary(split)) {
+            let mut parser = StreamingParser::new("https://example.test/");
+            let mut mutations = parser.feed_str(&html[..split]);
+            mutations.extend(parser.feed_str(&html[split..]));
+            mutations.extend(parser.finish());
+            assert_eq!(relevant(mutations), expected, "split {split}");
+            assert!(parser.buffer.is_empty());
+        }
+    }
 
     #[test]
     fn streaming_implicitly_closes_list_items_across_chunks() {
@@ -972,6 +1626,28 @@ mod tests {
     }
 
     #[test]
+    fn streaming_svg_image_keeps_foreign_name_but_html_alias_is_void() {
+        let html = "<image id='html' src='a.png'><span id='after'>A</span><svg><image id='svg' href='b.png'/><rect id='next'/></svg>";
+        for split in 0..=html.len() {
+            let mut parser = StreamingParser::new("https://example.test/");
+            let mut mutations = parser.feed_str(&html[..split]);
+            mutations.extend(parser.feed_str(&html[split..]));
+            mutations.extend(parser.finish());
+            let tag = |id: &str| mutations.iter().find_map(|mutation| match mutation {
+                DomMutation::InsertElement { tag, attributes, .. }
+                    if attributes.get("id").is_some_and(|value| value == id) => Some(tag.as_str()),
+                _ => None,
+            }).unwrap();
+            assert_eq!(tag("html"), "img");
+            assert_eq!(tag("svg"), "image");
+            let elements = self_closing_element_paths(&mutations);
+            let parent = |id: &str| &elements.iter().find(|element| element.0 == id).unwrap().1;
+            assert_eq!(parent("html"), parent("after"), "HTML img must not contain its next sibling");
+            assert_eq!(parent("svg"), parent("next"));
+        }
+    }
+
+    #[test]
     fn streaming_svg_integration_points_keep_html_slashes_ignored_and_allow_nested_svg() {
         for integration in ["foreignObject", "desc", "title"] {
             let html = format!(
@@ -1084,7 +1760,7 @@ mod tests {
         let text: String = mutations
             .iter()
             .filter_map(|m| match m {
-                DomMutation::AppendText { text, .. } => Some(text.as_str()),
+                DomMutation::AppendText { text, .. } | DomMutation::AppendTextContinuation { text, .. } => Some(text.as_str()),
                 _ => None,
             })
             .collect();
@@ -1100,7 +1776,7 @@ mod tests {
         let text: String = mutations
             .iter()
             .filter_map(|m| match m {
-                DomMutation::AppendText { text, .. } => Some(text.as_str()),
+                DomMutation::AppendText { text, .. } | DomMutation::AppendTextContinuation { text, .. } => Some(text.as_str()),
                 _ => None,
             })
             .collect();
@@ -1117,7 +1793,7 @@ mod tests {
             .iter()
             .chain(second.iter())
             .filter_map(|m| match m {
-                DomMutation::AppendText { text, .. } => Some(text.as_str()),
+                DomMutation::AppendText { text, .. } | DomMutation::AppendTextContinuation { text, .. } => Some(text.as_str()),
                 _ => None,
             })
             .collect();
@@ -1144,7 +1820,7 @@ mod tests {
         let text: String = second
             .iter()
             .filter_map(|m| match m {
-                DomMutation::AppendText { text, .. } => Some(text.as_str()),
+                DomMutation::AppendText { text, .. } | DomMutation::AppendTextContinuation { text, .. } => Some(text.as_str()),
                 _ => None,
             })
             .collect();
@@ -1231,56 +1907,39 @@ mod tests {
     }
 
     #[test]
-    fn streaming_discovers_lazy_image_attributes() {
+    fn streaming_defers_responsive_image_selection_to_the_frame() {
         let mut parser = StreamingParser::new("https://example.com/news/");
         let mutations =
             parser.feed_str(r#"<img loading="lazy" data-src="post.webp" data-srcset="tiny.webp 320w, hero.webp 900w">"#);
 
-        assert!(mutations.iter().any(|m| {
-            matches!(
-                m,
-                DomMutation::ResourceHint {
-                    kind: ResourceKind::Image,
-                    url
-                } if url == "https://example.com/news/post.webp"
-            )
-        }));
-        assert!(mutations.iter().any(|m| {
-            matches!(
-                m,
-                DomMutation::ResourceHint {
-                    kind: ResourceKind::Image,
-                    url
-                } if url == "https://example.com/news/hero.webp"
-            )
-        }));
+        assert!(!mutations.iter().any(|mutation| matches!(mutation,
+            DomMutation::ResourceHint { kind: ResourceKind::Image, .. }
+        )));
+        assert!(mutations.iter().any(|mutation| matches!(mutation,
+            DomMutation::InsertElement { tag, attributes, .. }
+                if tag == "img" && attributes.contains_key("data-srcset")
+        )));
+        let plain = parser.feed_str(r#"<img data-src="plain.webp">"#);
+        assert!(plain.iter().any(|mutation| matches!(mutation,
+            DomMutation::ResourceHint { kind: ResourceKind::Image, url }
+                if url == "https://example.com/news/plain.webp"
+        )));
     }
 
     #[test]
-    fn streaming_discovers_lazy_picture_source_candidates() {
+    fn streaming_does_not_speculate_unselected_picture_sources() {
         let mut parser = StreamingParser::new("https://example.com/news/");
         let mutations = parser.feed_str(
             r#"<picture><source type="image/webp" data-srcset="small.webp 320w, large.webp 900w"><img data-src="fallback.jpg"></picture>"#,
         );
 
-        assert!(mutations.iter().any(|m| {
-            matches!(
-                m,
-                DomMutation::ResourceHint {
-                    kind: ResourceKind::Image,
-                    url
-                } if url == "https://example.com/news/large.webp"
-            )
-        }));
-        assert!(mutations.iter().any(|m| {
-            matches!(
-                m,
-                DomMutation::ResourceHint {
-                    kind: ResourceKind::Image,
-                    url
-                } if url == "https://example.com/news/fallback.jpg"
-            )
-        }));
+        assert!(!mutations.iter().any(|mutation| matches!(mutation,
+            DomMutation::ResourceHint { kind: ResourceKind::Image, .. }
+        )));
+        assert!(mutations.iter().any(|mutation| matches!(mutation,
+            DomMutation::InsertElement { tag, attributes, .. }
+                if tag == "source" && attributes.contains_key("data-srcset")
+        )));
     }
 
     #[test]
@@ -1303,6 +1962,32 @@ mod tests {
                 |m| matches!(m, DomMutation::AddStylesheet { css, .. } if css.contains("red"))
             )
         );
+    }
+
+    #[test]
+    fn frame_void_streaming_preserves_siblings_across_chunk_boundaries() {
+        let markup = "<frameset id=root><frame id=a><frameset id=nested><frame id=b><frame id=c></frameset><frame id=d></frameset>";
+        for split in 0..=markup.len() {
+            let mut parser = StreamingParser::new("");
+            let mut mutations = parser.feed_str(&markup[..split]);
+            mutations.extend(parser.feed_str(&markup[split..]));
+            mutations.extend(parser.finish());
+            let elements: Vec<_> = mutations.iter().filter_map(|mutation| {
+                let DomMutation::InsertElement { tag, path, parent_path, attributes, .. } = mutation else { return None; };
+                matches!(tag.as_str(), "frame" | "frameset")
+                    .then(|| (attributes.get("id").unwrap().as_str(), path, parent_path))
+            }).collect();
+            assert_eq!(elements.iter().map(|(id, _, _)| *id).collect::<Vec<_>>(),
+                ["root", "a", "nested", "b", "c", "d"], "split {split}");
+            for child in [1, 2, 5] {
+                assert_eq!(elements[child].2, elements[0].1, "split {split}");
+            }
+            for child in [3, 4] {
+                assert_eq!(elements[child].2, elements[2].1, "split {split}");
+            }
+            assert_ne!(elements[1].1, elements[2].1);
+            assert_ne!(elements[3].1, elements[4].1);
+        }
     }
 
     #[test]

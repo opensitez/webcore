@@ -2,6 +2,179 @@
 
 use crate::dom::arena::NodeId;
 use crate::html::parse_html;
+use crate::types::{CssLength, Rect};
+
+#[test]
+fn anchor_fragment_scroll_nested_start_alignment_and_viewport() {
+    let mut renderer = crate::Renderer::new();
+    let mut doc = renderer.load_html_vp(
+        "<style>html{scroll-padding-top:20px}body{margin:0}</style>\
+         <div style='height:300px'></div>\
+         <div id=outer style='height:100px;width:200px;overflow:auto;scroll-padding-top:7px'>\
+           <div style='height:180px'></div>\
+           <div id=inner style='height:80px;width:150px;overflow:auto;scroll-padding-top:10px'>\
+             <div style='height:160px'></div>\
+             <div id=target style='height:20px;scroll-margin-top:12px'></div>\
+             <div style='height:200px'></div>\
+           </div><div style='height:200px'></div>\
+         </div><div style='height:500px'></div>",
+        800.0,
+        200.0,
+    );
+    let outer = doc.get_element_by_id("outer").unwrap();
+    let inner = doc.get_element_by_id("inner").unwrap();
+    let target = doc.get_element_by_id("target").unwrap();
+    let target_y = doc.get_bounding_client_rect(target).unwrap().y;
+    let inner_y = doc.get_bounding_client_rect(inner).unwrap().y;
+    let outer_y = doc.get_bounding_client_rect(outer).unwrap().y;
+    doc.element_scroll_to(inner, 0.0, 50.0);
+    doc.element_scroll_to(outer, 0.0, 30.0);
+    doc.scroll_into_view(target);
+    let expected_inner = target_y - inner_y - 12.0 - 10.0;
+    let expected_outer = target_y - expected_inner - outer_y - 12.0 - 7.0;
+    assert!((doc.element_scroll_top(inner) - expected_inner).abs() < 0.5);
+    assert!((doc.element_scroll_top(outer) - expected_outer).abs() < 0.5);
+    assert!(
+        (doc.scroll_y - (target_y - expected_inner - expected_outer - 12.0 - 20.0)).abs() < 0.5
+    );
+    let offsets = (
+        doc.element_scroll_top(inner),
+        doc.element_scroll_top(outer),
+        doc.scroll_y,
+    );
+    doc.scroll_into_view(target);
+    assert_eq!(
+        (
+            doc.element_scroll_top(inner),
+            doc.element_scroll_top(outer),
+            doc.scroll_y
+        ),
+        offsets
+    );
+}
+
+#[test]
+fn anchor_fragment_scroll_start_uses_margin_padding_and_clamps() {
+    let mut renderer = crate::Renderer::new();
+    let mut doc = renderer.load_html_vp(
+        "<style>body{margin:0}</style>\
+         <div id=scroller style='width:120px;height:80px;overflow:hidden;scroll-padding-top:10px;scroll-padding-bottom:15px'>\
+           <div style='height:140px'></div>\
+           <div id=target style='height:20px;scroll-margin-top:12px;scroll-margin-bottom:18px'></div>\
+           <div style='height:100px'></div>\
+         </div><div id=end style='height:20px'></div>",
+        800.0, 200.0,
+    );
+    let scroller = doc.get_element_by_id("scroller").unwrap();
+    let target = doc.get_element_by_id("target").unwrap();
+    doc.scroll_into_view(target);
+    assert!((doc.element_scroll_top(scroller) - 118.0).abs() < 0.5);
+    assert_eq!(doc.scroll_y, 0.0, "viewport content fits and must clamp");
+    doc.element_scroll_to(scroller, 0.0, 160.0);
+    doc.scroll_into_view(target);
+    assert!((doc.element_scroll_top(scroller) - 118.0).abs() < 0.5);
+    doc.scroll_into_view(doc.get_element_by_id("end").unwrap());
+    assert_eq!(doc.scroll_y, 0.0);
+}
+
+#[test]
+fn anchor_fragment_scroll_inline_nearest_oversized_and_margin_padding() {
+    let mut renderer = crate::Renderer::new();
+    for (width, initial, expected) in [
+        (20.0, 0.0, 83.0),
+        (20.0, 160.0, 128.0),
+        (200.0, 0.0, 128.0),
+        (200.0, 200.0, 200.0),
+    ] {
+        let mut doc = renderer.load_html_vp(
+            &format!("<style>body{{margin:0}}</style>\
+             <div id=scroller style='width:120px;height:80px;overflow:auto;scroll-padding-left:10px;scroll-padding-right:15px'>\
+               <div style='width:600px;height:60px'>\
+                 <div id=target style='margin-left:150px;width:{width}px;height:20px;scroll-margin-left:12px;scroll-margin-right:18px'></div>\
+               </div></div>"),
+            800.0, 200.0,
+        );
+        let scroller = doc.get_element_by_id("scroller").unwrap();
+        doc.element_scroll_to(scroller, initial, 0.0);
+        doc.scroll_into_view(doc.get_element_by_id("target").unwrap());
+        assert!(
+            (doc.element_scroll_left(scroller) - expected).abs() < 0.5,
+            "width={width}, initial={initial}, actual={}",
+            doc.element_scroll_left(scroller)
+        );
+    }
+}
+
+#[test]
+fn anchor_fragment_scroll_hidden_and_detached_are_noops() {
+    let mut renderer = crate::Renderer::new();
+    let mut doc = renderer.load_html_vp(
+        "<style>body{margin:0}</style><div style='height:400px'></div>\
+         <div style='display:none'><div id=hidden style='height:20px'></div></div>\
+         <div id=contents style='display:contents'><div style='height:20px'></div></div>\
+         <div style='content-visibility:hidden'><div id=skipped style='height:20px'></div></div>\
+         <div id=detached style='height:20px'></div><div style='height:400px'></div>",
+        800.0,
+        200.0,
+    );
+    doc.viewport_scroll_to(0.0, 100.0, 800.0, 200.0);
+    let detached = doc.get_element_by_id("detached").unwrap();
+    doc.remove_child(detached);
+    for target in [
+        doc.get_element_by_id("hidden").unwrap(),
+        doc.get_element_by_id("contents").unwrap(),
+        doc.get_element_by_id("skipped").unwrap(),
+        detached,
+        0,
+    ] {
+        doc.scroll_into_view(target);
+        assert_eq!(doc.scroll_y, 100.0);
+    }
+}
+
+#[test]
+fn anchor_fragment_scroll_smooth_uses_inner_final_position() {
+    let mut renderer = crate::Renderer::new();
+    let mut doc = renderer.load_html_vp(
+        "<style>html{scroll-padding-top:20px;scroll-behavior:smooth}body{margin:0}</style>\
+         <div style='height:300px'></div>\
+         <div id=scroller style='width:120px;height:80px;overflow:auto;scroll-padding-top:10px;scroll-behavior:smooth'>\
+           <div style='height:160px'></div>\
+           <div id=target style='height:20px;scroll-margin-top:12px'></div>\
+           <div style='height:200px'></div>\
+         </div><div style='height:500px'></div>",
+        800.0, 200.0,
+    );
+    let scroller = doc.get_element_by_id("scroller").unwrap();
+    doc.scroll_into_view(doc.get_element_by_id("target").unwrap());
+    assert_eq!(doc.element_scroll_top(scroller), 0.0);
+    assert_eq!(doc.scroll_y, 0.0);
+    doc.tick_smooth_scrolls(std::time::Instant::now() + std::time::Duration::from_secs(1));
+    assert!((doc.element_scroll_top(scroller) - 138.0).abs() < 0.5);
+    assert!((doc.scroll_y - 290.0).abs() < 0.5);
+}
+
+#[test]
+fn anchor_fragment_scroll_aligned_target_cancels_pending_smooth_scroll() {
+    let mut renderer = crate::Renderer::new();
+    let mut doc = renderer.load_html_vp(
+        "<style>html{scroll-behavior:smooth}body{margin:0}</style>\
+         <div id=scroller style='width:120px;height:80px;overflow:auto;scroll-behavior:smooth'>\
+           <div id=target style='height:20px'></div><div style='height:400px'></div>\
+         </div><div style='height:400px'></div>",
+        800.0,
+        200.0,
+    );
+    let scroller = doc.get_element_by_id("scroller").unwrap();
+    doc.element_scroll_to(scroller, 0.0, 200.0);
+    doc.viewport_scroll_to(0.0, 200.0, 800.0, 200.0);
+    assert_eq!(doc.smooth_scrolls.len(), 2);
+    doc.scroll_into_view(doc.get_element_by_id("target").unwrap());
+    assert!(doc.smooth_scrolls.is_empty());
+    doc.tick_smooth_scrolls(std::time::Instant::now() + std::time::Duration::from_secs(1));
+    assert_eq!(doc.element_scroll_top(scroller), 0.0);
+    assert_eq!(doc.scroll_y, 0.0);
+}
 
 // ── Query ──────────────────────────────────────────────────────────────────
 
@@ -11,6 +184,27 @@ fn get_element_by_id_finds_element() {
     let inner = doc.get_element_by_id("inner");
     assert!(inner.is_some());
     assert_eq!(doc.tag_name(inner.unwrap()), Some("span"));
+}
+
+#[test]
+fn responsive_preload_selects_one_candidate_with_sizes_media_and_dpr() {
+    let mut attrs = crate::dom::attrs::AttrMap::default();
+    for (name, value) in [
+        ("rel", "preload"), ("as", "image"), ("href", "fallback.webp"),
+        ("imagesrcset", "small.webp 320w, medium.webp 640w, large.webp 1280w"),
+        ("imagesizes", "50vw"), ("media", "(min-width: 600px)"),
+    ] {
+        attrs.insert(name, value);
+    }
+    let select = |attrs: &crate::dom::attrs::AttrMap, width, dpr|
+        crate::html::responsive_image_preload_source(attrs, "https://example.test/news/", width, 800.0, dpr);
+    assert_eq!(select(&attrs, 1200.0, 1.0).as_deref(), Some("https://example.test/news/medium.webp"));
+    assert_eq!(select(&attrs, 1200.0, 2.0).as_deref(), Some("https://example.test/news/large.webp"));
+    assert_eq!(select(&attrs, 400.0, 1.0), None);
+    attrs.insert("imagesrcset", "invalid.webp 0w");
+    assert_eq!(select(&attrs, 1200.0, 1.0).as_deref(), Some("https://example.test/news/fallback.webp"));
+    attrs.insert("type", "image/unsupported");
+    assert_eq!(select(&attrs, 1200.0, 1.0), None);
 }
 
 #[test]
@@ -91,6 +285,24 @@ fn srcset_keeps_data_url_commas_inside_the_candidate_url() {
 }
 
 #[test]
+fn srcset_keeps_crop_query_commas_and_recovers_at_descriptor_boundaries() {
+    let crop = "https://img.example.test/photo.jpg?precrop=483,483,x121,y0&width=375";
+    assert_eq!(crate::html::parse_srcset_url_for(
+        &format!("{crop} 375w, large.jpg 750w"), Some("375px"), 1200.0, 800.0, 1.0
+    ).as_deref(), Some(crop));
+    assert_eq!(crate::html::parse_srcset_url_for(
+        "bad.jpg invalid(1,2), good.jpg 1x", None, 1200.0, 800.0, 1.0
+    ).as_deref(), Some("good.jpg"));
+    for source in [" , , first.jpg,, second.jpg 2x", "first.jpg, second.jpg 2x"] {
+        assert_eq!(crate::html::parse_srcset_url_for(source, None, 1200.0, 800.0, 1.0)
+            .as_deref(), Some("first.jpg"));
+    }
+    assert_eq!(crate::html::parse_srcset_url_for(
+        "one,two.jpg 1x, high.jpg 2x", None, 1200.0, 800.0, 1.0
+    ).as_deref(), Some("one,two.jpg"));
+}
+
+#[test]
 fn img_srcset_current_source_is_resolved_with_viewport_without_mutating_src() {
     let mut renderer = crate::Renderer::new();
     let doc = renderer.load_html_with_base(
@@ -145,7 +357,8 @@ fn img_lazy_data_src_is_normalized_as_fallback_source() {
     let img = doc.get_element_by_id("post").unwrap();
     let img = doc.find_webcore(img).unwrap();
     assert_eq!(img.resolved_src, "https://example.test/news/post.webp");
-    assert_eq!((img.image_width, img.image_height), (320, 180));
+    assert_eq!(img.layout.content_rect.w, 320.0);
+    assert_eq!(img.layout.content_rect.h, 180.0);
 }
 
 #[test]
@@ -153,7 +366,7 @@ fn picture_accepts_webp_source_and_skips_unsupported_image_types() {
     let mut renderer = crate::Renderer::new();
     let doc = renderer.load_html_with_base(
         r#"<picture>
-             <source type="image/avif" srcset="hero.avif">
+             <source type="image/unsupported" srcset="unsupported.bin">
              <source type="image/webp" srcset="hero-small.webp 320w, hero-large.webp 900w" sizes="700px">
              <img id="hero" src="fallback.jpg">
            </picture>"#,
@@ -169,11 +382,45 @@ fn picture_accepts_webp_source_and_skips_unsupported_image_types() {
 }
 
 #[test]
+fn picture_supported_raster_types_agree_with_responsive_preload() {
+    for mime in ["image/avif", "IMAGE/AVIF; codecs=av01", "image/jxl", "image/apng",
+        "image/x-icon", "image/vnd.microsoft.icon", "image/svg+xml"] {
+        let doc = parse_html(&format!(r#"<picture><source type='{mime}' srcset='chosen.bin'>
+            <img id=image src='missing.jpg'></picture>"#));
+        let image = doc.find_webcore(doc.get_element_by_id("image").unwrap()).unwrap();
+        assert!(image.resolved_src.ends_with("chosen.bin"), "{mime}: {}", image.resolved_src);
+        let mut attrs = crate::dom::attrs::AttrMap::default();
+        for (key, value) in [("rel", "preload"), ("as", "image"), ("type", mime),
+            ("imagesrcset", "chosen.bin")] { attrs.insert(key, value); }
+        assert_eq!(crate::html::responsive_image_preload_source(&attrs,
+            "https://example.test/", 800.0, 600.0, 1.0).as_deref(),
+            Some("https://example.test/chosen.bin"), "{mime}");
+        let css = format!("image-set(url(chosen.bin) type('{mime}') 1x, url(fallback.png) 2x)");
+        assert_eq!(crate::css::property_defs::extract_image_set_url_for_device_pixel_ratio(&css, 1.0)
+            .as_deref(), Some("chosen.bin"), "{mime}");
+    }
+}
+
+#[test]
+fn picture_embedded_avif_is_selected_without_requesting_missing_jpeg() {
+    use base64::Engine;
+    let bytes = include_bytes!("../images/fixtures/avif-three-channel-alpha.avif");
+    let source = format!("data:image/avif;base64,{}", base64::engine::general_purpose::STANDARD.encode(bytes));
+    let doc = parse_html(&format!(r#"<picture><source type='image/avif' srcset='{source} 1x'>
+        <img id=image src='missing.jpg' width=100 height=100></picture>"#));
+    let image = doc.find_webcore(doc.get_element_by_id("image").unwrap()).unwrap();
+    assert_eq!(image.resolved_src, source);
+    let decoded = crate::images::image_data_url_bytes(&image.resolved_src).unwrap();
+    let raster = crate::images::decode_image_bytes_result(&decoded).unwrap();
+    assert!(matches!(raster, crate::images::DecodedImage::Raster(_, width, height) if width > 0 && height > 0));
+}
+
+#[test]
 fn picture_uses_fallback_img_srcset_when_no_source_matches() {
     let mut renderer = crate::Renderer::new();
     let doc = renderer.load_html_with_base(
         r#"<picture>
-             <source type="image/avif" srcset="hero.avif">
+             <source type="image/unsupported" srcset="unsupported.bin">
              <img id="hero" src="fallback.jpg"
                   srcset="small.webp 320w, medium.webp 640w, large.webp 1280w"
                   sizes="50vw">
@@ -229,7 +476,60 @@ fn picture_ignores_source_src_without_srcset() {
 }
 
 #[test]
-fn picture_source_dimensions_are_intrinsic_not_css() {
+fn srcset_normalizes_widths_without_dropping_descriptorless_candidates() {
+    for (srcset, sizes, dpr, expected) in [
+        ("small.jpg 380w, large.jpg", "auto", 1.0, "large.jpg"),
+        ("large.jpg, small.jpg 380w", "auto", 1.0, "large.jpg"),
+        ("normal.jpg, large.jpg 1600w", "800px", 2.0, "large.jpg"),
+        ("small.jpg 400w, retina.jpg 2x", "800px", 1.0, "retina.jpg"),
+    ] {
+        assert_eq!(crate::html::parse_srcset_url_for(srcset, Some(sizes), 1280.0, 820.0, dpr).as_deref(), Some(expected));
+    }
+}
+
+#[test]
+fn picture_dimension_source_supports_partial_invalid_and_percentage_hints() {
+    for (attrs, width, height, ratio) in [
+        ("width='84.5tail' height='29.5'", CssLength::Px(84.5), CssLength::Px(29.5), Some(84.5 / 29.5)),
+        ("width='50%'", CssLength::Percent(50.0), CssLength::Auto, None),
+        ("height='40'", CssLength::Auto, CssLength::Px(40.0), None),
+        ("width='invalid'", CssLength::Auto, CssLength::Auto, None),
+        ("width='0' height='40'", CssLength::Px(0.0), CssLength::Px(40.0), None),
+        ("", CssLength::Px(25.0), CssLength::Px(25.0), Some(1.0)),
+    ] {
+        let doc = parse_html(&format!("<picture><source srcset='same.png' {attrs}><img id=target src='same.png' width=25 height=25></picture>"));
+        let node = doc.find_webcore(doc.get_element_by_id("target").unwrap()).unwrap();
+        assert_eq!(node.style.width, width, "{attrs}");
+        assert_eq!(node.style.height, height, "{attrs}");
+        assert_eq!(node.style.aspect_ratio, ratio, "{attrs}");
+        assert_eq!((node.image_width, node.image_height), (0, 0));
+        assert_eq!(doc.get_attribute(node.node_id, "width").as_deref(), Some("25"));
+    }
+}
+
+#[test]
+fn picture_same_url_dimension_change_preserves_decoded_image_and_invalidates_style() {
+    let mut doc = parse_html("<picture id=picture><source media='(min-width:500px)' srcset='same.png' width=240 height=120><source srcset='same.png' width=60 height=90><img id=target src='same.png'></picture>");
+    let id = doc.get_element_by_id("target").unwrap();
+    let pixels = std::sync::Arc::new(vec![255; 4]);
+    let node = doc.find_webcore_mut(id).unwrap();
+    node.image_data = Some(pixels.clone());
+    node.image_width = 1;
+    node.image_height = 1;
+    crate::css::clear_cascade_dirty(&mut doc.root);
+    let changed = crate::html::reselect_image_sources_for_device_pixel_ratio(
+        &mut doc.root, "", 400.0, 300.0, 1.0);
+    assert!(changed.is_empty(), "the URL is unchanged; do not restart decoding");
+    assert!(doc.root.has_dirty_descendant);
+    let node = doc.find_webcore(id).unwrap();
+    assert!(node.cascade_dirty);
+    assert!(std::sync::Arc::ptr_eq(node.image_data.as_ref().unwrap(), &pixels));
+    assert_eq!((node.image_width, node.image_height), (1, 1));
+    assert_eq!(node.selected_source_dimensions.as_ref().unwrap().width, Some(CssLength::Px(60.0)));
+}
+
+#[test]
+fn picture_source_dimensions_are_css_hints_not_natural_metadata() {
     let mut renderer = crate::Renderer::new();
     let doc = renderer.load_html_with_base(
         r#"<picture>
@@ -243,7 +543,10 @@ fn picture_source_dimensions_are_intrinsic_not_css() {
     let img = doc.get_element_by_id("hero").unwrap();
     let node = doc.find_webcore(img).unwrap();
     assert_eq!(node.resolved_src, "https://example.test/hero.webp");
-    assert_eq!((node.image_width, node.image_height), (640, 360));
+    assert_eq!((node.image_width, node.image_height), (0, 0));
+    assert_eq!(node.style.width, crate::types::CssLength::Percent(100.0));
+    assert_eq!(node.style.height, crate::types::CssLength::Auto);
+    assert_eq!(node.style.aspect_ratio, Some(640.0 / 360.0));
     assert_eq!(
         doc.get_attribute(img, "style").as_deref(),
         Some("width:100%;height:auto")
@@ -286,7 +589,7 @@ fn query_selector_by_id() {
 }
 
 #[test]
-fn get_client_rects_returns_one_rect_per_owned_line_fragment() {
+fn get_client_rects_reports_a_wrapped_blocks_border_box_not_its_text_lines() {
     let mut renderer = crate::Renderer::new();
     let doc = renderer.load_html(
         "<style>body{margin:0} #p{width:45px;font-size:16px;font-family:sans-serif}</style>\
@@ -296,14 +599,406 @@ fn get_client_rects_returns_one_rect_per_owned_line_fragment() {
     let p = doc.get_element_by_id("p").expect("p");
     let rects = doc.get_client_rects(p);
 
-    assert!(
-        rects.len() >= 2,
-        "wrapped paragraph should expose one client rect per line, got {rects:?}"
+    assert!(doc.get_node(p).unwrap().layout.line_cache.len() >= 2);
+    assert_eq!(rects, vec![doc.get_node(p).unwrap().layout.border_rect]);
+}
+
+#[test]
+fn table_client_rects_exclude_the_wrapper_and_caption_margins() {
+    let mut renderer = crate::Renderer::new();
+    let doc = renderer.load_html("<style>body{margin:0}table{width:100px;border-spacing:0}\
+        caption{height:20px;margin:8px 0 12px;padding:0}td{height:30px;padding:0}\
+        </style><table id=t><caption id=c></caption><tr><td></td></tr></table>", 800.0);
+    let table = doc.get_element_by_id("t").unwrap();
+    let caption = doc.get_element_by_id("c").unwrap();
+    let rects = doc.get_client_rects(table);
+    assert_eq!(rects, [Rect::new(0.0, 40.0, 100.0, 30.0), Rect::new(0.0, 8.0, 100.0, 20.0)]);
+    assert_eq!(doc.get_client_rects(caption), [rects[1]]);
+    assert_eq!(doc.get_bounding_client_rect(table), Some(Rect::new(0.0, 8.0, 100.0, 62.0)));
+    assert_eq!(doc.get_node(table).unwrap().layout.border_rect, Rect::new(0.0, 0.0, 100.0, 70.0));
+}
+
+#[test]
+fn table_client_rects_keep_zero_area_grid_and_multiple_caption_boxes() {
+    let mut renderer = crate::Renderer::new();
+    for with_cells in [false, true] {
+        let row = if with_cells { "<div class=row><div class=cell></div></div>" } else { "" };
+        let doc = renderer.load_html(&format!("<style>body{{margin:0}}#t{{display:table;border-spacing:0}}\
+            .cap{{display:table-caption;width:100px;height:20px}}.bottom{{caption-side:bottom}}\
+            .row{{display:table-row}}.cell{{display:table-cell;width:100px;height:30px;padding:0}}\
+            </style><div id=t><div id=b class='cap bottom'></div><div id=a class=cap></div>{row}</div>"), 800.0);
+        let table = doc.get_element_by_id("t").unwrap();
+        let a = doc.get_element_by_id("a").unwrap();
+        let b = doc.get_element_by_id("b").unwrap();
+        let rects = doc.get_client_rects(table);
+        assert_eq!(rects.len(), 3);
+        assert_eq!(rects[0], Rect::new(0.0, 20.0, 100.0, if with_cells {30.0} else {0.0}));
+        assert_eq!(rects[1], doc.get_bounding_client_rect(b).unwrap());
+        assert_eq!(rects[2], doc.get_bounding_client_rect(a).unwrap());
+        assert_eq!(doc.get_bounding_client_rect(table).unwrap().h, if with_cells {70.0} else {40.0});
+    }
+}
+
+#[test]
+fn table_client_rects_follow_transforms_scrolling_and_display_changes() {
+    let mut renderer = crate::Renderer::new();
+    let mut doc = renderer.load_html("<style>body{margin:0}#host{transform:translate(10px,7px);\
+        width:200px;height:50px;overflow:auto}table{width:100px;border-spacing:0}\
+        caption{height:20px;padding:0}td{height:30px;padding:0}</style>\
+        <div id=host><table id=t><caption id=c></caption><tr><td></td></tr></table>\
+        <div style='height:200px'></div></div>", 800.0);
+    let table = doc.get_element_by_id("t").unwrap();
+    let host = doc.get_element_by_id("host").unwrap();
+    let before = doc.get_client_rects(table);
+    assert_eq!(before, [Rect::new(10.0, 27.0, 100.0, 30.0), Rect::new(10.0, 7.0, 100.0, 20.0)]);
+    doc.get_box_by_id_mut(host).unwrap().layout.scroll_top = 12.0;
+    doc.scroll_y = 5.0;
+    let after = doc.get_client_rects(table);
+    for (before, after) in before.iter().zip(&after) {
+        assert_eq!(after.x, before.x);
+        assert_eq!(after.y, before.y - 17.0);
+        assert_eq!((after.w, after.h), (before.w, before.h));
+    }
+    doc.set_attribute(table, "style", "display:block");
+    crate::layout::LayoutEngine::new().layout(&mut doc, 800.0);
+    assert!(doc.get_node(table).unwrap().layout.box_fragments.is_empty());
+    assert_eq!(doc.get_client_rects(table).len(), 1);
+}
+
+#[test]
+fn client_rects_expand_inline_fragment_borders_at_their_physical_edges() {
+    let mut renderer = crate::Renderer::new();
+    for (direction, expected) in [
+        (
+            "ltr",
+            vec![
+                Rect::new(5.0, 16.0, 35.0, 20.0),
+                Rect::new(0.0, 36.0, 32.0, 20.0),
+            ],
+        ),
+        (
+            "rtl",
+            vec![
+                Rect::new(10.0, 16.0, 37.0, 20.0),
+                Rect::new(-5.0, 36.0, 30.0, 20.0),
+            ],
+        ),
+    ] {
+        let mut doc = renderer.load_html(&format!("<style>body{{margin:0}}#inline{{direction:{direction};padding:1px 4px 3px 2px;border:3px solid black}}</style><span id=inline>text</span>"), 800.0);
+        let id = doc.get_element_by_id("inline").unwrap();
+        doc.get_box_by_id_mut(id)
+            .unwrap()
+            .layout
+            .box_fragments = vec![
+            Rect::new(10.0, 20.0, 30.0, 10.0),
+            Rect::new(0.0, 40.0, 25.0, 10.0),
+        ];
+        assert_eq!(doc.get_client_rects(id), expected, "{direction}");
+    }
+}
+
+#[test]
+fn client_rects_of_detached_elements_are_empty() {
+    let mut doc = parse_html("<div id=existing>text</div>");
+    let id = doc.create_element("div");
+    assert_eq!(doc.get_bounding_client_rect(id), Some(Rect::default()));
+    assert!(doc.get_client_rects(id).is_empty());
+    assert_eq!(doc.get_bounding_client_rect(u32::MAX - 10), None);
+}
+
+#[test]
+fn client_rects_follow_sampled_transform_components() {
+    for (base, property, value, expected) in [
+        ("", "transform", "translateX(60px)", Rect::new(80.0, 40.0, 80.0, 60.0)),
+        ("", "translate", "60px 0", Rect::new(80.0, 40.0, 80.0, 60.0)),
+        ("", "scale", "2", Rect::new(20.0, 40.0, 160.0, 120.0)),
+        ("", "rotate", "90deg", Rect::new(-40.0, 40.0, 60.0, 80.0)),
+        ("transform:scale(2)", "transform", "none", Rect::new(20.0, 40.0, 80.0, 60.0)),
+    ] {
+        let mut renderer = crate::Renderer::new();
+        let mut doc = renderer.load_html(&format!("<style>body{{margin:0}}#box{{position:absolute;left:20px;top:40px;width:80px;height:60px;transform-origin:0 0;{base}}}</style><div id=box></div>"), 400.0);
+        let id = doc.get_element_by_id("box").unwrap();
+        doc.animation_overrides.insert(id, vec![(property.to_string(), value.to_string())]);
+        let actual = doc.get_bounding_client_rect(id).unwrap();
+        for (a, b) in [(actual.x, expected.x), (actual.y, expected.y), (actual.w, expected.w), (actual.h, expected.h)] {
+            assert!((a - b).abs() < 0.01, "{property}:{value}: {actual:?} != {expected:?}");
+        }
+    }
+}
+
+#[test]
+fn sampled_transform_reference_box_agrees_for_input_and_cssom() {
+    let mut renderer = crate::Renderer::new();
+    let mut doc = renderer.load_html("<style>body{margin:0}#box{position:absolute;left:20px;top:40px;width:80px;height:60px;padding:10px;border:1px solid;transform-box:content-box}</style><div id=box></div>", 400.0);
+    let id = doc.get_element_by_id("box").unwrap();
+    doc.animation_overrides.insert(id, vec![("transform".into(), "translateX(100%)".into())]);
+    let matrix = crate::renderer::animation_transform_matrices(&doc.root, &doc.animation_overrides, 400.0, 300.0)[&id];
+    assert_eq!(matrix[4], 80.0);
+    assert_eq!(doc.get_bounding_client_rect(id).unwrap().x, 100.0);
+}
+
+#[test]
+fn client_rects_ignore_non_replaced_inline_transforms() {
+    let mut renderer = crate::Renderer::new();
+    let doc = renderer.load_html("<style>body{margin:0}#plain,#transformed{font:16px Arial}#transformed{transform:translateX(100px)}#atomic{display:inline-block;width:40px;height:30px;translate:100px 0}</style><div><span id=plain>text</span></div><div><span id=transformed>text</span></div><div><span id=atomic></span></div>", 800.0);
+    let plain = doc.get_element_by_id("plain").unwrap();
+    let transformed = doc.get_element_by_id("transformed").unwrap();
+    let atomic = doc.get_element_by_id("atomic").unwrap();
+    assert_eq!(
+        doc.get_bounding_client_rect(plain).unwrap().x,
+        doc.get_bounding_client_rect(transformed).unwrap().x
     );
-    assert!(
-        rects.iter().all(|r| r.w > 0.0 && r.h > 0.0),
-        "client rect fragments should be non-empty: {rects:?}"
+    assert_eq!(doc.get_bounding_client_rect(atomic).unwrap().x, 100.0);
+}
+
+#[test]
+fn client_rects_ignore_boxless_ancestor_transforms() {
+    let mut renderer = crate::Renderer::new();
+    let mut doc = renderer.load_html("<style>body{margin:0}#contents{display:contents;translate:300px 200px}#visible{width:30px;height:40px}#fixed{position:fixed;left:3px;top:7px;width:10px;height:10px}</style><div id=contents><div id=visible></div><div id=fixed></div></div>", 800.0);
+    let visible = doc.get_element_by_id("visible").unwrap();
+    let fixed = doc.get_element_by_id("fixed").unwrap();
+    assert_eq!(
+        doc.get_bounding_client_rect(visible),
+        Some(Rect::new(0.0, 0.0, 30.0, 40.0))
     );
+    doc.scroll_y = 100.0;
+    assert_eq!(
+        doc.get_bounding_client_rect(fixed),
+        Some(Rect::new(3.0, 7.0, 10.0, 10.0))
+    );
+}
+
+#[test]
+fn client_rects_exclude_suppressed_boxes_but_not_zero_area_boxes() {
+    let mut renderer = crate::Renderer::new();
+    let doc = renderer.load_html("<style>body{margin:0}#hidden{display:none;translate:40px 50px}#contents{display:contents}#zero{width:0;height:20px}</style><div id=hidden><div id=child>hidden</div></div><div id=contents><div id=visible style='width:30px;height:40px'></div></div><div id=zero></div>", 800.0);
+    for name in ["hidden", "child", "contents"] {
+        let id = doc.get_element_by_id(name).unwrap();
+        assert!(doc.get_client_rects(id).is_empty(), "{name}");
+        assert_eq!(
+            doc.get_bounding_client_rect(id),
+            Some(Rect::default()),
+            "{name}"
+        );
+    }
+    let visible = doc.get_element_by_id("visible").unwrap();
+    assert_eq!(doc.get_client_rects(visible).len(), 1);
+    let zero = doc.get_element_by_id("zero").unwrap();
+    assert_eq!(
+        doc.get_client_rects(zero),
+        vec![Rect::new(0.0, 40.0, 0.0, 20.0)]
+    );
+    assert_eq!(
+        doc.get_bounding_client_rect(zero),
+        Some(Rect::new(0.0, 40.0, 0.0, 20.0))
+    );
+}
+
+#[test]
+fn bounding_client_rect_unions_inline_fragments_and_preserves_empty_fragments() {
+    let mut renderer = crate::Renderer::new();
+    let mut doc = renderer.load_html(
+        "<style>body{margin:0}</style><span id=inline>text</span>",
+        800.0,
+    );
+    let id = doc.get_element_by_id("inline").unwrap();
+    let fragments = vec![
+        Rect::new(2.0, 3.0, 0.0, 8.0),
+        Rect::new(10.0, 20.0, 30.0, 10.0),
+        Rect::new(4.0, 40.0, 50.0, 15.0),
+    ];
+    doc.get_box_by_id_mut(id)
+        .unwrap()
+        .layout
+        .box_fragments = fragments.clone();
+    assert_eq!(doc.get_client_rects(id), fragments);
+    assert_eq!(
+        doc.get_bounding_client_rect(id),
+        Some(Rect::new(4.0, 20.0, 50.0, 35.0))
+    );
+    let empty = vec![
+        Rect::new(7.0, 9.0, 0.0, 12.0),
+        Rect::new(20.0, 30.0, 10.0, 0.0),
+    ];
+    doc.get_box_by_id_mut(id)
+        .unwrap()
+        .layout
+        .box_fragments = empty.clone();
+    assert_eq!(doc.get_client_rects(id), empty);
+    assert_eq!(doc.get_bounding_client_rect(id), Some(empty[0]));
+}
+
+#[test]
+fn client_rects_follow_sticky_boxes_and_their_descendants_without_relayout() {
+    let mut renderer = crate::Renderer::new();
+    let mut doc = renderer.load_html_vp("<style>body{margin:0}#wrapper{height:400px}#sticky{position:sticky;top:10px;height:30px}#child{height:20px;width:80px}#fixed{position:fixed;top:7px;left:3px;width:10px;height:10px}</style><div id=wrapper><div style='height:100px'></div><div id=sticky><div id=child></div><div id=fixed></div></div></div><div style='height:500px'></div>", 800.0, 300.0);
+    let sticky = doc.get_element_by_id("sticky").unwrap();
+    let child = doc.get_element_by_id("child").unwrap();
+    let fixed = doc.get_element_by_id("fixed").unwrap();
+    let generation = doc.layout_generation;
+    let offset = doc.offset_top(child);
+    for (scroll, expected_y) in [(0.0, 100.0), (150.0, 10.0), (390.0, -20.0)] {
+        doc.scroll_y = scroll;
+        assert_eq!(doc.get_bounding_client_rect(sticky).unwrap().y, expected_y);
+        assert_eq!(doc.get_bounding_client_rect(child).unwrap().y, expected_y);
+        assert_eq!(doc.get_client_rects(child)[0].y, expected_y);
+        assert_eq!(doc.get_bounding_client_rect(fixed).unwrap().y, 7.0);
+        assert_eq!(doc.offset_top(child), offset);
+        assert_eq!(doc.layout_generation, generation);
+    }
+}
+
+#[test]
+fn client_rects_apply_sticky_shift_after_the_elements_own_rotation() {
+    let mut renderer = crate::Renderer::new();
+    let mut doc = renderer.load_html_vp("<style>body{margin:0}#wrapper{height:400px}#sticky{position:sticky;top:10px;height:30px;width:80px;transform:rotate(180deg)}#child{height:20px;width:80px}</style><div id=wrapper><div style='height:100px'></div><div id=sticky><div id=child></div></div></div><div style='height:500px'></div>", 800.0, 300.0);
+    let sticky = doc.get_element_by_id("sticky").unwrap();
+    let child = doc.get_element_by_id("child").unwrap();
+    doc.scroll_y = 150.0;
+    for (id, expected) in [(sticky, 10.0), (child, 20.0)] {
+        let rect = doc.get_bounding_client_rect(id).unwrap();
+        assert!((rect.y - expected).abs() < 0.01, "{rect:?}");
+        assert!((rect.x).abs() < 0.01, "{rect:?}");
+        assert!((rect.w - 80.0).abs() < 0.01, "{rect:?}");
+    }
+}
+
+#[test]
+fn client_rects_combine_nested_sticky_scroll_and_descendant_transforms() {
+    let mut renderer = crate::Renderer::new();
+    let mut doc = renderer.load_html_vp("<style>body{margin:0}#port{height:100px;width:200px;overflow:auto;border:2px solid black}#sticky{position:sticky;top:8px;height:30px}#child{height:20px;width:80px;translate:3px 4px}</style><div style='height:50px'></div><div id=port><div style='height:100px'></div><div id=sticky><div id=child></div></div><div style='height:300px'></div></div><div style='height:500px'></div>", 800.0, 300.0);
+    let port = doc.get_element_by_id("port").unwrap();
+    let sticky = doc.get_element_by_id("sticky").unwrap();
+    let child = doc.get_element_by_id("child").unwrap();
+    doc.get_box_by_id_mut(port).unwrap().layout.scroll_top = 120.0;
+    doc.scroll_y = 15.0;
+    assert_eq!(doc.get_bounding_client_rect(sticky).unwrap().y, 45.0);
+    assert_eq!(
+        doc.get_bounding_client_rect(child),
+        Some(Rect::new(5.0, 49.0, 80.0, 20.0))
+    );
+}
+
+#[test]
+fn client_rects_include_nested_scroll_and_ancestor_individual_transforms() {
+    let mut renderer = crate::Renderer::new();
+    let mut doc = renderer.load_html("<style>body{margin:0}#port{height:100px;width:200px;overflow:auto;translate:10px 20px}#target{height:40px;width:80px;translate:0 30px}</style><div id=port><div style='height:100px'></div><div id=target></div><div style='height:200px'></div></div>", 800.0);
+    let port = doc.get_element_by_id("port").unwrap();
+    let target = doc.get_element_by_id("target").unwrap();
+    let offset = doc.offset_top(target);
+    doc.get_box_by_id_mut(port).unwrap().layout.scroll_top = 60.0;
+    doc.scroll_y = 25.0;
+    let rect = doc.get_bounding_client_rect(target).unwrap();
+    assert_eq!(rect, Rect::new(10.0, 65.0, 80.0, 40.0));
+    assert_eq!(doc.get_client_rects(target), vec![rect]);
+    assert_eq!(doc.offset_top(target), offset);
+    let port_rect = doc.get_bounding_client_rect(port).unwrap();
+    assert_eq!(port_rect.y, -5.0, "own scroll must not move the scrollport");
+}
+
+#[test]
+fn client_rects_compose_rotations_before_bounding_and_keep_fixed_boxes_stationary() {
+    let mut renderer = crate::Renderer::new();
+    let mut doc = renderer.load_html("<style>body{margin:0}#parent{width:80px;height:40px;transform:rotate(45deg)}#target{width:80px;height:40px;transform:rotate(-45deg)}#fixed{position:fixed;left:15px;top:20px;width:30px;height:40px}</style><div id=parent><div id=target></div></div><div style='position:absolute;top:100px;left:50px'><div id=fixed></div></div>", 800.0);
+    let target = doc.get_element_by_id("target").unwrap();
+    let rect = doc.get_bounding_client_rect(target).unwrap();
+    for (actual, expected) in [(rect.x, 0.0), (rect.y, 0.0), (rect.w, 80.0), (rect.h, 40.0)] {
+        assert!((actual - expected).abs() < 0.01, "{rect:?}");
+    }
+    let fixed = doc.get_element_by_id("fixed").unwrap();
+    let before = doc.get_bounding_client_rect(fixed).unwrap();
+    doc.scroll_y = 120.0;
+    assert_eq!(doc.get_bounding_client_rect(fixed), Some(before));
+}
+
+#[test]
+fn individual_transforms_capture_fixed_client_rects_and_resolve_root_units() {
+    let mut renderer = crate::Renderer::new();
+    let mut doc = renderer.load_html("<style>html{font-size:20px}body{margin:0}#port{height:100px;width:200px;overflow:auto;translate:10px 1rem}#target{position:fixed;left:5px;top:30px;width:10px;height:10px}</style><div id=port><div id=target></div><div style='height:300px'></div></div>", 800.0);
+    let port = doc.get_element_by_id("port").unwrap();
+    let target = doc.get_element_by_id("target").unwrap();
+    doc.get_box_by_id_mut(port).unwrap().layout.scroll_top = 10.0;
+    doc.scroll_y = 25.0;
+    assert_eq!(
+        doc.get_bounding_client_rect(target),
+        Some(Rect::new(15.0, 15.0, 10.0, 10.0))
+    );
+}
+
+#[test]
+fn client_rect_percentage_transforms_use_the_paint_reference_box() {
+    let mut renderer = crate::Renderer::new();
+    for (reference, shift) in [
+        ("content-box", 100.0),
+        ("fill-box", 100.0),
+        ("border-box", 130.0),
+        ("stroke-box", 130.0),
+        ("view-box", 130.0),
+    ] {
+        let doc = renderer.load_html(&format!("<style>body{{margin:0}}#target{{width:100px;height:30px;padding:10px;border:5px solid black;transform-box:{reference};translate:100% 0}}</style><div id=target></div>"), 800.0);
+        let id = doc.get_element_by_id("target").unwrap();
+        let rect = doc.get_bounding_client_rect(id).unwrap();
+        assert_eq!(rect, Rect::new(shift, 0.0, 130.0, 60.0), "{reference}");
+    }
+}
+
+#[test]
+fn dom_line_break_exposes_a_zero_width_fragment_at_the_line_end() {
+    for direction in ["ltr", "rtl"] {
+        let mut renderer = crate::Renderer::new();
+        let doc = renderer.load_html(&format!("<style>body{{margin:0}}#pane{{width:240px;font-size:16px;line-height:24px;direction:{direction}}}</style><div id=pane><span id=before>first</span><br id=break><span id=after>second</span></div>"), 800.0);
+        let pane = doc.get_element_by_id("pane").unwrap();
+        let br = doc.get_element_by_id("break").unwrap();
+        let before = doc.get_element_by_id("before").unwrap();
+        let lines = &doc.get_node(pane).unwrap().layout.line_cache;
+        assert_eq!(lines.len(), 2);
+        let rects = doc.get_client_rects(br);
+        assert_eq!(rects.len(), 1, "{direction}: {rects:?}");
+        assert_eq!(rects[0].w, 0.0);
+        assert!(rects[0].h > 0.0);
+        let expected_x = if direction == "rtl" { lines[0].x } else { lines[0].x + lines[0].width };
+        assert!((rects[0].x - expected_x).abs() < 0.01, "{direction}: {rects:?}, {lines:?}");
+        let before_rect = doc.get_client_rects(before)[0];
+        assert_eq!(rects[0].y, before_rect.y);
+        assert_eq!(rects[0].h, before_rect.h);
+    }
+}
+
+#[test]
+fn dom_break_owner_typography_updates_in_a_streamed_paragraph() {
+    let mut frame = crate::EngineFrame::empty(320.0, 160.0);
+    frame.start_streaming("https://example.test/");
+    frame.feed_html_chunk(br#"<style>body{margin:0}#pane{width:240px;font-size:16px;line-height:24px}</style><body><div id=pane><span id=owner>first<br id=break>second</span></div>"#);
+    frame.update_frame();
+    let pane = frame.doc.get_element_by_id("pane").unwrap();
+    let br = frame.doc.get_element_by_id("break").unwrap();
+    let initial = frame.doc.get_client_rects(br)[0];
+    frame.feed_html_chunk(br#"<style>#break{font-size:32px;line-height:40px;position:relative;left:20px;padding:10px;border:2px solid red}</style>"#);
+    frame.update_frame();
+    assert_eq!(frame.doc.get_client_rects(br)[0], initial);
+    assert_eq!(frame.doc.get_node(pane).unwrap().layout.line_cache[0].height, 24.0);
+    frame.feed_html_chunk(br#"<style>#owner{font-size:32px;line-height:40px}</style>"#);
+    frame.update_frame();
+    let updated = frame.doc.get_client_rects(br)[0];
+    assert_eq!(frame.doc.get_element_by_id("break"), Some(br));
+    assert!(updated.h > initial.h, "{initial:?} -> {updated:?}");
+    let lines = &frame.doc.get_node(pane).unwrap().layout.line_cache;
+    assert!(lines[0].height >= 40.0, "{lines:?}");
+    assert!(lines[1].y >= lines[0].y + 40.0, "{lines:?}");
+    assert_eq!(updated.w, 0.0);
+}
+
+#[test]
+fn consecutive_dom_break_fragments_follow_lines_and_relative_ancestors() {
+    let mut renderer = crate::Renderer::new();
+    let doc = renderer.load_html("<style>body{margin:0}#pane{width:240px;font-size:16px;line-height:24px}#owner{position:relative;left:7px;top:3px}</style><div id=pane><span id=owner><br id=first><br id=second></span>end</div>", 800.0);
+    let first = doc.get_element_by_id("first").unwrap();
+    let second = doc.get_element_by_id("second").unwrap();
+    let a = doc.get_client_rects(first)[0];
+    let b = doc.get_client_rects(second)[0];
+    assert_eq!((a.x, b.x), (7.0, 7.0));
+    assert!((b.y - a.y - 24.0).abs() < 0.01, "{a:?}, {b:?}");
+    assert!(a.h > 0.0 && b.h > 0.0);
 }
 
 #[test]
@@ -609,6 +1304,23 @@ fn class_list_add_and_contains() {
 }
 
 #[test]
+fn class_token_boundaries_agree_with_dom_queries_and_token_list() {
+    let mut doc = crate::parse_html("<div id=joined class='alpha&#160;beta'></div><div id=separate class='alpha beta'></div>");
+    let joined = doc.get_element_by_id("joined").unwrap();
+    let separate = doc.get_element_by_id("separate").unwrap();
+    assert_eq!(doc.get_elements_by_class_name("alpha beta"), vec![separate]);
+    assert_eq!(doc.get_elements_by_class_name("alpha\u{a0}beta"), vec![joined]);
+    assert!(!doc.class_list_contains(joined, "alpha"));
+    assert!(doc.class_list_contains(joined, "alpha\u{a0}beta"));
+    assert!(doc.class_list(joined).contains("alpha\u{a0}beta"));
+    doc.class_list_add(joined, "alpha");
+    assert_eq!(doc.class_list(joined).length(), 2);
+    doc.class_list_remove(joined, "alpha");
+    assert_eq!(doc.get_attribute(joined, "class").as_deref(), Some("alpha\u{a0}beta"));
+    assert_eq!(doc.query_selector_all(".alpha\\a0 beta"), vec![joined]);
+}
+
+#[test]
 fn class_list_remove() {
     let mut doc = parse_html(r#"<div class="a b c"></div>"#);
     let div = doc.query_selector("div").unwrap();
@@ -748,6 +1460,90 @@ fn set_style_property_serializes_trailing_semicolons() {
         doc.get_attribute(div, "style").as_deref(),
         Some("color: red; font-size: 16px;")
     );
+}
+
+#[test]
+fn break_alias_cssom_shares_values_priority_and_removal() {
+    for (legacy, modern, value, expected) in [
+        ("page-break-before", "break-before", "always", "page"),
+        ("page-break-after", "break-after", "left", "left"),
+        ("page-break-inside", "break-inside", "avoid", "avoid"),
+    ] {
+        let mut doc = parse_html("<div id=target></div>");
+        let target = doc.get_element_by_id("target").unwrap();
+        doc.set_style_property(target, legacy, &format!("{value} !important"));
+        assert_eq!(doc.get_style_property(target, modern).as_deref(), Some(expected));
+        assert_eq!(doc.get_style_property(target, legacy).as_deref(), Some(value));
+        assert_eq!(doc.get_style_property_priority(target, legacy).as_deref(), Some("important"));
+        assert_eq!(doc.style_property_len(target), 1);
+        assert_eq!(doc.style_property_item(target, 0).as_deref(), Some(modern));
+        doc.set_style_property(target, modern, "auto");
+        assert_eq!(doc.get_style_property(target, legacy).as_deref(), Some("auto"));
+        assert_eq!(doc.get_style_property_priority(target, legacy).as_deref(), Some(""));
+        assert_eq!(doc.remove_style_property(target, legacy).as_deref(), Some("auto"));
+        assert_eq!(doc.get_style_property(target, modern), None);
+        doc.set_style_property(target, legacy, value);
+        assert_eq!(doc.remove_style_property(target, modern).as_deref(), Some(expected));
+        doc.set_style_property(target, legacy, value);
+        assert_eq!(doc.remove_style_property(target, legacy).as_deref(), Some(value));
+        doc.set_style_property(target, legacy, value);
+        doc.set_style_property(target, legacy, "");
+        assert_eq!(doc.style_property_len(target), 0);
+    }
+}
+
+#[test]
+fn break_alias_cssom_parses_authored_order_and_rejects_invalid_writes() {
+    let mut doc = parse_html("<div id=t style='color:red;page-break-before:always!important;break-before:column;page-break-before:unknown'></div>");
+    let target = doc.get_element_by_id("t").unwrap();
+    assert_eq!(doc.get_style_property(target, "break-before").as_deref(), Some("page"));
+    assert_eq!(doc.style_property_len(target), 2);
+    doc.set_style_property(target, "page-break-before", "column");
+    doc.set_style_property(target, "break-before", "unknown");
+    assert_eq!(doc.get_style_property(target, "break-before").as_deref(), Some("page"));
+    doc.set_style_property(target, "break-before", "column");
+    assert_eq!(doc.get_style_property(target, "page-break-before").as_deref(), Some(""));
+    assert_eq!(doc.get_style_property(target, "color").as_deref(), Some("red"));
+    doc.set_style_property(target, "page-break-before", r"/*a*/a\6c ways/*b*/");
+    assert_eq!(doc.get_style_property(target, "break-before").as_deref(), Some("page"));
+    doc.set_style_property(target, "page-break-before", "inherit");
+    assert_eq!(doc.get_style_property(target, "break-before").as_deref(), Some("inherit"));
+    assert_eq!(doc.get_style_property(target, "page-break-before").as_deref(), Some("inherit"));
+}
+
+#[test]
+fn break_alias_cssom_preserves_source_order_across_all_resets() {
+    for source in [
+        "page-break-before:always;all:initial;break-before:column",
+        "page-break-before:always;all:initial",
+    ] {
+        let mut doc = parse_html(&format!("<div id=t style='{source}'></div>"));
+        let target = doc.get_element_by_id("t").unwrap();
+        if source.ends_with("column") {
+            doc.set_style_property(target, "color", "red");
+        } else {
+            doc.set_style_property(target, "break-before", "column");
+        }
+        crate::layout::LayoutEngine::new().layout(&mut doc, 800.0);
+        assert_eq!(doc.computed_style_property_current(target, "break-before"), "column");
+    }
+}
+
+#[test]
+fn break_alias_cssom_retains_pending_legacy_substitution() {
+    let mut doc = parse_html("<div id=t style='--value:always'></div>");
+    let target = doc.get_element_by_id("t").unwrap();
+    doc.set_style_property(target, "page-break-before", "var(--value) !important");
+    assert_eq!(doc.get_style_property(target, "page-break-before").as_deref(), Some("var(--value)"));
+    assert_eq!(doc.get_style_property(target, "break-before").as_deref(), Some(""));
+    assert_eq!(doc.style_property_item(target, 1).as_deref(), Some("break-before"));
+    crate::layout::LayoutEngine::new().layout(&mut doc, 800.0);
+    assert_eq!(doc.computed_style_property_current(target, "break-before"), "page");
+    doc.set_style_property(target, "color", "red");
+    crate::layout::LayoutEngine::new().layout(&mut doc, 800.0);
+    assert_eq!(doc.computed_style_property_current(target, "break-before"), "page");
+    assert_eq!(doc.remove_style_property(target, "break-before").as_deref(), Some(""));
+    assert_eq!(doc.get_style_property(target, "page-break-before"), None);
 }
 
 #[test]
@@ -976,6 +1772,24 @@ fn set_style_property_expands_box_and_pair_shorthands() {
 }
 
 #[test]
+fn set_style_property_font_uses_checked_tokens_and_preserves_relative_values() {
+    let mut doc = parse_html("<div id=parent style='font-weight:100'><p id=child style='font:italic 20px/2 serif'></p></div>");
+    let id = doc.get_element_by_id("child").unwrap();
+    let before = doc.get_attribute(id, "style");
+    for invalid in ["italic italic 16px serif", "16px/invalid serif", "16px serif,"] {
+        doc.set_style_property(id, "font", invalid);
+        assert_eq!(doc.get_attribute(id, "style"), before, "{invalid}");
+    }
+    doc.set_style_property(id, "font", r#"bolder calc(12px + 8px)/calc(1 + .5) "serif", monospace"#);
+    assert_eq!(doc.get_style_property(id, "font-weight").as_deref(), Some("bolder"));
+    assert_eq!(doc.get_style_property(id, "line-height").as_deref(), Some("1.5"));
+    assert_eq!(doc.get_style_property(id, "font-family").as_deref(), Some(r#""serif", monospace"#));
+    assert_eq!(doc.computed_style_property(id, "font-weight"), "400");
+    doc.set_style_property(id, "font", "20px/1.5em serif");
+    assert_eq!(doc.get_style_property(id, "line-height").as_deref(), Some("1.5em"));
+}
+
+#[test]
 fn set_style_property_expands_font_shorthand() {
     let mut doc = parse_html("<div style='font-variant-numeric: tabular-nums;'></div>");
     let div = doc.query_selector("div").unwrap();
@@ -1147,7 +1961,11 @@ fn set_style_property_expands_mask_shorthand() {
 fn set_style_property_keeps_all_mask_shorthand_layers() {
     let mut doc = parse_html("<div></div>");
     let div = doc.query_selector("div").unwrap();
-    doc.set_style_property(div, "mask", "url(first.svg) no-repeat, none, url(last.svg) center");
+    doc.set_style_property(
+        div,
+        "mask",
+        "url(first.svg) no-repeat, none, url(last.svg) center",
+    );
     assert_eq!(
         doc.get_style_property(div, "mask-image"),
         Some("url(\"first.svg\"), none, url(\"last.svg\")".to_string()),
@@ -1239,6 +2057,43 @@ fn set_style_property_expands_list_style_shorthand() {
 }
 
 #[test]
+fn border_image_math_cssom_computes_types_and_retains_authored_values() {
+    let mut doc = parse_html("<div id=box style='font-size:16px'></div>");
+    let element = doc.get_element_by_id("box").unwrap();
+    for (property, authored, computed) in [
+        ("border-image-slice", "calc(2 + 1) fill", "3 fill"),
+        ("border-image-slice", "calc(2 - 5)", "0"),
+        ("border-image-slice", "calc(10% - 20%)", "0%"),
+        ("border-image-width", "calc(2 + 1)", "3"),
+        ("border-image-width", "calc(10px + 2px)", "12px"),
+        ("border-image-width", "min(1em, 20px)", "16px"),
+        ("border-image-width", "calc(5% + 5%)", "10%"),
+        ("border-image-outset", "calc(3 - 1)", "2"),
+        ("border-image-outset", "calc(10px - 20px)", "0px"),
+        ("border-image-width", "2px 2px 2px 2px", "2px"),
+    ] {
+        doc.set_style_property(element, property, authored);
+        assert_eq!(doc.get_style_property(element, property).as_deref(), Some(authored));
+        assert_eq!(doc.computed_style_property(element, property), computed, "{property}: {authored}");
+    }
+}
+
+#[test]
+fn literal_list_style_strings_round_trip_through_inline_and_computed_cssom() {
+    let mut doc = parse_html("<ul><li id=item>Text</li></ul>");
+    let li = doc.get_element_by_id("item").unwrap();
+    doc.set_style_property(li, "list-style", r#"inside "A\22 " none"#);
+    assert_eq!(doc.get_style_property(li, "list-style-type"), Some(r#""A\"""#.to_string()));
+    assert_eq!(doc.computed_style_property(li, "list-style-type"), r#""A\"""#);
+    doc.set_style_property(li, "list-style", r#""none" outside"#);
+    assert_eq!(doc.get_style_property(li, "list-style-type"), Some(r#""none""#.to_string()));
+    assert_eq!(doc.computed_style_property(li, "list-style-type"), r#""none""#);
+    doc.set_style_property(li, "list-style", r#""" inside"#);
+    assert_eq!(doc.get_style_property(li, "list-style-type"), Some(r#""""#.to_string()));
+    assert_eq!(doc.computed_style_property(li, "list-style-type"), r#""""#);
+}
+
+#[test]
 fn set_style_property_expands_transition_shorthand() {
     let mut doc =
         parse_html("<div style='transition-duration: 4s; transition-property: width;'></div>");
@@ -1279,7 +2134,7 @@ fn set_style_property_expands_transition_shorthand() {
     doc.set_style_property(div, "transition", "none");
     assert_eq!(
         doc.get_style_property(div, "transition-property"),
-        Some("all".to_string())
+        Some("none".to_string())
     );
     assert_eq!(
         doc.get_style_property(div, "transition-duration"),
@@ -1295,7 +2150,7 @@ fn set_style_property_expands_animation_shorthand() {
     doc.set_style_property(
         div,
         "animation",
-        "fade 200ms ease-in 50ms infinite alternate both paused add, slide 1s step-end 2 reverse forwards running accumulate !important",
+        "fade 200ms ease-in 50ms infinite alternate both paused, slide 1s step-end 2 reverse forwards running !important",
     );
 
     assert_eq!(doc.get_style_property(div, "animation"), None);
@@ -1333,7 +2188,7 @@ fn set_style_property_expands_animation_shorthand() {
     );
     assert_eq!(
         doc.get_style_property(div, "animation-composition"),
-        Some("add, accumulate".to_string())
+        Some("replace".to_string())
     );
     assert_eq!(
         doc.get_style_property_priority(div, "animation-name"),
@@ -3498,6 +4353,8 @@ fn async_animated_image_install_marks_intrinsic_layout_dirty() {
     let decoded = crate::html::decode_image_bytes_ex(&tiny_animated_gif()).unwrap();
     let mut doc = crate::types::Document::new();
     doc.root.children.push(crate::types::WebCore::new("img"));
+    doc.root.children[0].attributes.insert("src", "memory:animated-gif");
+    doc.root.children[0].resolved_src = "memory:animated-gif".into();
     doc.root.layout.layout_dirty = false;
     doc.root.layout.intrinsic_dirty = false;
     doc.root.has_dirty_layout_descendant = false;
@@ -3531,10 +4388,146 @@ fn async_animated_image_install_marks_intrinsic_layout_dirty() {
 }
 
 #[test]
+fn svg_image_resource_arrival_repaints_owner_without_changing_layout() {
+    use crate::types::{PendingImageResult, PendingImageTarget, Rect, WebCore};
+    let mut doc = crate::types::Document::new();
+    doc.base_url = "https://example.test/index.html".into();
+    let mut svg = WebCore::new("svg");
+    svg.svg_document = Some(crate::svg::parse_svg_document("<svg><image href='photo.png'/></svg>").unwrap());
+    svg.layout.border_rect = Rect::new(10.0, 20.0, 100.0, 80.0);
+    svg.layout.layout_dirty = false;
+    svg.layout.intrinsic_dirty = false;
+    doc.root.children.push(svg);
+    let (tx, rx) = std::sync::mpsc::channel();
+    tx.send(PendingImageResult::Loaded {
+        node_id: 0, path: vec![0], target: PendingImageTarget::SvgReference,
+        url: "https://example.test/photo.png".into(),
+        decoded: crate::html::DecodedImage::Raster(std::sync::Arc::new(vec![255, 0, 0, 255]), 1, 1),
+    }).unwrap();
+    doc.pending_images = Some(rx);
+    let poll = doc.poll_pending_images_detailed();
+    assert!(poll.loaded_any);
+    assert!(!poll.needs_relayout);
+    assert_eq!(poll.paint_rects, [Rect::new(10.0, 20.0, 100.0, 80.0)]);
+    assert!(!doc.root.children[0].layout.layout_dirty);
+    assert!(doc.root.children[0].svg_document.as_ref().unwrap().pending_external_resources(&doc.base_url).is_empty());
+}
+
+#[test]
+fn terminal_empty_alt_images_use_zero_natural_size_without_collapsing_css_boxes() {
+    for (doctype, expected_auto_height) in [("<!doctype html>", 0.0),
+        ("", crate::images::BROKEN_IMAGE_ICON_SIZE)] {
+        let mut doc = parse_html(&format!("{doctype}<img id=auto alt='' style='width:96px'>
+            <img id=fixed alt='' style='width:60px;height:40px'>
+            <img id=zero alt=''>
+            <img id=pending alt='' style='width:96px'>
+            <img id=missing style='width:96px'>"));
+        for name in ["auto", "fixed", "zero", "missing"] {
+            let id = doc.get_element_by_id(name).unwrap();
+            doc.find_webcore_mut(id).unwrap().image_load_failed = true;
+        }
+        crate::layout::LayoutEngine::new().layout(&mut doc, 400.0);
+        let node = |name| doc.find_webcore(doc.get_element_by_id(name).unwrap()).unwrap();
+        assert_eq!((node("auto").layout.content_rect.w, node("auto").layout.content_rect.h),
+            (96.0, expected_auto_height), "{doctype}");
+        assert_eq!((node("fixed").layout.content_rect.w, node("fixed").layout.content_rect.h), (60.0, 40.0));
+        assert_eq!((node("zero").layout.content_rect.w, node("zero").layout.content_rect.h), (0.0, 0.0));
+        assert_eq!(node("missing").layout.content_rect.h, crate::images::BROKEN_IMAGE_ICON_SIZE);
+        assert!(!node("pending").terminal_empty_image());
+        assert_eq!((node("auto").image_width, node("auto").image_height), (0, 0));
+    }
+}
+
+#[test]
+fn async_empty_alt_failure_relayouts_metadata_then_recovers_on_decode() {
+    let mut doc = parse_html("<!doctype html><img id=photo alt='' src='https://example.test/current.png' style='width:96px'>");
+    let id = doc.get_element_by_id("photo").unwrap();
+    let node = doc.find_webcore_mut(id).unwrap();
+    node.image_width = 20;
+    node.image_height = 10;
+    let mut engine = crate::layout::LayoutEngine::new();
+    engine.layout(&mut doc, 400.0);
+    assert_eq!(doc.find_webcore(id).unwrap().layout.content_rect.h, 48.0);
+    let (tx, rx) = std::sync::mpsc::channel();
+    doc.pending_images = Some(rx);
+    doc.images_in_flight.store(1, std::sync::atomic::Ordering::SeqCst);
+    tx.send(crate::types::PendingImageResult::Failed {
+        node_id: id, path: vec![], target: crate::types::PendingImageTarget::Element,
+        url: "https://example.test/current.png".into(), error: "terminal failure".into(),
+    }).unwrap();
+    let failed = doc.poll_pending_images_detailed();
+    assert!(failed.needs_relayout);
+    engine.layout(&mut doc, 400.0);
+    assert_eq!(doc.find_webcore(id).unwrap().layout.content_rect.h, 0.0);
+    tx.send(crate::types::PendingImageResult::Loaded {
+        node_id: id, path: vec![], target: crate::types::PendingImageTarget::Element,
+        url: "https://example.test/current.png".into(),
+        decoded: crate::html::decode_image_bytes_ex(&tiny_animated_gif()).unwrap(),
+    }).unwrap();
+    let repaired = doc.poll_pending_images_detailed();
+    assert!(repaired.needs_relayout);
+    engine.layout(&mut doc, 400.0);
+    let node = doc.find_webcore(id).unwrap();
+    assert!(!node.image_load_failed);
+    assert!(node.layout.content_rect.h > 0.0);
+}
+
+#[test]
+fn failed_image_fallback_has_no_invented_ratio_or_natural_dimensions() {
+    let mut doc = parse_html("<img id=wide style='width:96px'><img id=tall style='height:80px'>");
+    for name in ["wide", "tall"] {
+        let id = doc.get_element_by_id(name).unwrap();
+        doc.find_webcore_mut(id).unwrap().image_load_failed = true;
+    }
+    crate::layout::LayoutEngine::new().layout(&mut doc, 400.0);
+    let wide = doc.find_webcore(doc.get_element_by_id("wide").unwrap()).unwrap();
+    let tall = doc.find_webcore(doc.get_element_by_id("tall").unwrap()).unwrap();
+    assert_eq!((wide.layout.content_rect.w, wide.layout.content_rect.h), (96.0, crate::images::BROKEN_IMAGE_ICON_SIZE));
+    assert_eq!((tall.layout.content_rect.w, tall.layout.content_rect.h), (crate::images::BROKEN_IMAGE_ICON_SIZE, 80.0));
+    assert_eq!((wide.image_width, wide.image_height), (0, 0));
+}
+
+#[test]
+fn failed_image_request_repaints_only_after_terminal_current_failure() {
+    let mut doc = parse_html("<img id=photo src='https://example.test/current.png' width=80 height=40>");
+    let id = doc.get_element_by_id("photo").unwrap();
+    let rect = crate::types::Rect::new(20.0, 30.0, 80.0, 40.0);
+    doc.find_webcore_mut(id).unwrap().layout.border_rect = rect;
+    let (tx, rx) = std::sync::mpsc::channel();
+    doc.pending_images = Some(rx);
+    doc.images_in_flight.store(1, std::sync::atomic::Ordering::SeqCst);
+    assert!(!doc.find_webcore(id).unwrap().image_load_failed);
+    assert!(!doc.poll_pending_images_detailed().loaded_any);
+    let fail = |url: &str, target| crate::types::PendingImageResult::Failed {
+        node_id: id, path: vec![], target, url: url.into(), error: "terminal failure".into(),
+    };
+    tx.send(fail("https://example.test/old.png", crate::types::PendingImageTarget::Element)).unwrap();
+    assert!(!doc.poll_pending_images_detailed().loaded_any);
+    assert!(!doc.find_webcore(id).unwrap().image_load_failed);
+    tx.send(fail("https://example.test/old.png", crate::types::PendingImageTarget::ElementFallback)).unwrap();
+    assert!(!doc.poll_pending_images_detailed().loaded_any);
+    tx.send(fail("https://example.test/current.png", crate::types::PendingImageTarget::Element)).unwrap();
+    let failed = doc.poll_pending_images_detailed();
+    assert!(failed.loaded_any);
+    assert!(doc.find_webcore(id).unwrap().image_load_failed);
+    assert!(!failed.needs_relayout, "known image dimensions need paint damage only");
+    assert!(failed.paint_rects.contains(&rect));
+    tx.send(crate::types::PendingImageResult::Loaded {
+        node_id: id, path: vec![], target: crate::types::PendingImageTarget::Element,
+        url: "https://example.test/current.png".into(),
+        decoded: crate::html::decode_image_bytes_ex(&tiny_animated_gif()).unwrap(),
+    }).unwrap();
+    assert!(doc.poll_pending_images_detailed().loaded_any);
+    assert!(!doc.find_webcore(id).unwrap().image_load_failed);
+}
+
+#[test]
 fn async_image_success_clears_stale_errors_for_same_target() {
     let decoded = crate::html::decode_image_bytes_ex(&tiny_animated_gif()).unwrap();
     let mut doc = crate::types::Document::new();
     doc.root.children.push(crate::types::WebCore::new("img"));
+    doc.root.children[0].attributes.insert("src", "data:image/gif;base64,ok");
+    doc.root.children[0].resolved_src = "data:image/gif;base64,ok".into();
     doc.image_load_errors.push((
         vec![0],
         crate::types::PendingImageTarget::ElementFallback,
@@ -3568,8 +4561,44 @@ fn async_image_success_clears_stale_errors_for_same_target() {
 }
 
 #[test]
+fn async_image_completion_without_matching_source_is_rejected() {
+    use crate::types::{PendingImageResult, PendingImageTarget, WebCore};
+
+    for target in [PendingImageTarget::Element, PendingImageTarget::ElementFallback] {
+        for source in [None, Some("memory:current")] {
+            let mut doc = crate::types::Document::new();
+            let mut image = WebCore::new("img");
+            if let Some(source) = source {
+                image.attributes.insert("src", source);
+                image.resolved_src = source.into();
+            }
+            doc.root.children.push(image);
+            doc.image_load_errors.push((vec![0], target, "memory:unknown".into(), "existing error".into()));
+            let (tx, rx) = std::sync::mpsc::channel();
+            tx.send(PendingImageResult::Loaded {
+                node_id: 0,
+                path: vec![0],
+                target,
+                url: "memory:unknown".into(),
+                decoded: crate::html::decode_image_bytes_ex(&tiny_animated_gif()).unwrap(),
+            }).unwrap();
+            doc.pending_images = Some(rx);
+            assert!(!doc.poll_pending_images(), "target={target:?}, source={source:?}");
+            let image = &doc.root.children[0];
+            assert!(image.image_data.is_none());
+            assert!(image.animated_image.is_none());
+            assert_eq!((image.image_width, image.image_height), (0, 0));
+            assert_eq!(doc.image_load_errors.len(), 1, "rejected completion must not clear errors");
+            assert_eq!(doc.image_load_errors[0].2, "memory:unknown");
+        }
+    }
+}
+
+#[test]
 fn stale_mask_image_set_response_does_not_replace_new_source() {
-    let mut doc = parse_html(r#"<div id="masked" style="mask-image:image-set(url(https://example.test/old.png) 1x, url(https://example.test/old2.png) 2x)"></div>"#);
+    let mut doc = parse_html(
+        r#"<div id="masked" style="mask-image:image-set(url(https://example.test/old.png) 1x, url(https://example.test/old2.png) 2x)"></div>"#,
+    );
     let id = doc.get_element_by_id("masked").unwrap();
     let node = doc.find_webcore_mut(id).unwrap();
     crate::css::apply_property(
@@ -3586,7 +4615,8 @@ fn stale_mask_image_set_response_does_not_replace_new_source() {
         target: crate::types::PendingImageTarget::Mask,
         url: "https://example.test/old.png".to_string(),
         decoded: decoded.clone(),
-    }).unwrap();
+    })
+    .unwrap();
     doc.pending_images = Some(rx);
     doc.poll_pending_images();
     assert!(doc.find_webcore(id).unwrap().mask_images.is_none());
@@ -3598,8 +4628,17 @@ fn stale_mask_image_set_response_does_not_replace_new_source() {
         target: crate::types::PendingImageTarget::Mask,
         url: "https://example.test/new.png".to_string(),
         decoded,
-    }).unwrap();
+    })
+    .unwrap();
     doc.pending_images = Some(rx);
     doc.poll_pending_images();
-    assert!(doc.find_webcore(id).unwrap().mask_images.as_ref().unwrap().first.is_some());
+    assert!(
+        doc.find_webcore(id)
+            .unwrap()
+            .mask_images
+            .as_ref()
+            .unwrap()
+            .first
+            .is_some()
+    );
 }

@@ -6,6 +6,54 @@ use crate::types::*;
 use rayon::prelude::*;
 use std::collections::{HashMap, HashSet};
 
+/// Copy-on-write storage for canonical preparation, not computed node values.
+#[derive(Clone, Debug)]
+pub struct SharedCssPreparation<T>(std::sync::Arc<T>);
+
+impl<T: Default> Default for SharedCssPreparation<T> {
+    fn default() -> Self { Self(std::sync::Arc::new(T::default())) }
+}
+impl<T> std::ops::Deref for SharedCssPreparation<T> {
+    type Target = T;
+    fn deref(&self) -> &T { &self.0 }
+}
+impl<T: Clone> std::ops::DerefMut for SharedCssPreparation<T> {
+    fn deref_mut(&mut self) -> &mut T { std::sync::Arc::make_mut(&mut self.0) }
+}
+impl<T> From<T> for SharedCssPreparation<T> {
+    fn from(value: T) -> Self { Self(std::sync::Arc::new(value)) }
+}
+impl<T> FromIterator<T> for SharedCssPreparation<Vec<T>> {
+    fn from_iter<I: IntoIterator<Item = T>>(iter: I) -> Self {
+        iter.into_iter().collect::<Vec<_>>().into()
+    }
+}
+impl<'a, T> IntoIterator for &'a SharedCssPreparation<T>
+where &'a T: IntoIterator {
+    type Item = <&'a T as IntoIterator>::Item;
+    type IntoIter = <&'a T as IntoIterator>::IntoIter;
+    fn into_iter(self) -> Self::IntoIter { (&**self).into_iter() }
+}
+impl<T: PartialEq> PartialEq for SharedCssPreparation<T> {
+    fn eq(&self, other: &Self) -> bool { **self == **other }
+}
+impl<T> SharedCssPreparation<T> {
+    pub(crate) fn shares_preparation(&self, other: &Self) -> bool {
+        std::sync::Arc::ptr_eq(&self.0, &other.0)
+    }
+    pub(crate) fn preparation_identity(&self) -> std::sync::Weak<T> {
+        std::sync::Arc::downgrade(&self.0)
+    }
+    pub(crate) fn has_preparation_identity(&self, identity: &std::sync::Weak<T>) -> bool {
+        std::sync::Weak::ptr_eq(identity, &std::sync::Arc::downgrade(&self.0))
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(crate) static DECLARATION_COMPILATIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 // ─── CSS Rule ────────────────────────────────────────────────────────────────
 
 #[derive(Clone, Debug, PartialEq)]
@@ -72,9 +120,59 @@ pub fn is_author_origin(specificity: u32) -> bool {
 /// the same property and appends, because a replaced property takes the
 /// LATER position: in `border-top: dashed; border: 5px; border-top: none` the
 /// winning `border-top` is the one after the shorthand.
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default)]
 pub struct Declarations {
-    entries: Vec<(String, String)>,
+    entries: Option<std::sync::Arc<Vec<(String, String)>>>,
+}
+
+impl PartialEq for Declarations {
+    fn eq(&self, other: &Self) -> bool {
+        match (&self.entries, &other.entries) {
+            (None, None) => true,
+            (Some(left), Some(right)) => std::sync::Arc::ptr_eq(left, right) || left == right,
+            _ => false,
+        }
+    }
+}
+
+#[cfg(test)]
+mod declaration_identity_tests {
+    use super::*;
+
+    #[test]
+    fn declaration_identity_equality_preserves_cow_and_source_order() {
+        let mut original = Declarations::new();
+        original.append_source("border".into(), "5px solid".into());
+        original.append_source("border-top".into(), "none".into());
+        let mut changed = original.clone();
+        assert!(std::sync::Arc::ptr_eq(original.entries.as_ref().unwrap(), changed.entries.as_ref().unwrap()));
+        assert_eq!(original, changed);
+        changed.insert("border-top".into(), "dashed".into());
+        assert_ne!(original, changed);
+        assert_eq!(original.get("border-top").unwrap(), "none");
+        changed.insert("border-top".into(), "none".into());
+        assert!(!std::sync::Arc::ptr_eq(original.entries.as_ref().unwrap(), changed.entries.as_ref().unwrap()));
+        assert_eq!(original, changed);
+        changed.entries_mut().swap(0, 1);
+        assert_ne!(original, changed);
+    }
+
+    #[test]
+    fn declaration_identity_equality_keeps_empty_storage_and_fallback_distinct() {
+        let empty = Declarations::new();
+        let mut allocated = Declarations::new();
+        allocated.entries_mut();
+        assert_ne!(empty, allocated);
+        let mut first = Declarations::new();
+        first.append_source("color".into(), "red".into());
+        first.append_source("color".into(), "invalid(".into());
+        let mut second = Declarations::new();
+        second.append_source("color".into(), "red".into());
+        second.append_source("color".into(), "invalid(".into());
+        assert_eq!(first, second);
+        second.entries_mut().remove(0);
+        assert_ne!(first, second);
+    }
 }
 
 impl Declarations {
@@ -82,20 +180,30 @@ impl Declarations {
         Self::default()
     }
 
+    fn entries(&self) -> &[(String, String)] {
+        self.entries.as_deref().map_or(&[], Vec::as_slice)
+    }
+
+    fn entries_mut(&mut self) -> &mut Vec<(String, String)> {
+        std::sync::Arc::make_mut(self.entries.get_or_insert_with(||
+            std::sync::Arc::new(Vec::new())))
+    }
+
     /// Set `prop`, moving it to the end of the block.
     pub fn insert(&mut self, prop: String, value: String) {
-        self.entries.retain(|(k, _)| k != &prop);
-        self.entries.push((prop, value));
+        let entries = self.entries_mut();
+        entries.retain(|(k, _)| k != &prop);
+        entries.push((prop, value));
     }
 
     /// Source parsing retains fallback declarations until property validation
     /// during application. A malformed later value must not erase its fallback.
     pub(crate) fn append_source(&mut self, prop: String, value: String) {
-        self.entries.push((prop, value));
+        self.entries_mut().push((prop, value));
     }
 
     pub fn get(&self, prop: &str) -> Option<&String> {
-        self.entries
+        self.entries()
             .iter()
             .rev()
             .find(|(k, _)| k == prop)
@@ -103,23 +211,32 @@ impl Declarations {
     }
 
     pub fn contains_key(&self, prop: &str) -> bool {
-        self.entries.iter().any(|(k, _)| k == prop)
+        self.entries().iter().any(|(k, _)| k == prop)
     }
 
     pub fn iter(&self) -> std::slice::Iter<'_, (String, String)> {
-        self.entries.iter()
+        self.entries().iter()
     }
     pub fn keys(&self) -> impl Iterator<Item = &String> {
-        self.entries.iter().map(|(k, _)| k)
+        self.entries().iter().map(|(k, _)| k)
     }
     pub fn values(&self) -> impl Iterator<Item = &String> {
-        self.entries.iter().map(|(_, v)| v)
+        self.entries().iter().map(|(_, v)| v)
     }
     pub fn len(&self) -> usize {
-        self.entries.len()
+        self.entries().len()
     }
     pub fn is_empty(&self) -> bool {
-        self.entries.is_empty()
+        self.entries().is_empty()
+    }
+
+    /// Retained COW storage is an exact ordered-source identity, not a hash.
+    pub(crate) fn shares_source(&self, other: &Self) -> bool {
+        match (&self.entries, &other.entries) {
+            (None, None) => true,
+            (Some(a), Some(b)) => std::sync::Arc::ptr_eq(a, b),
+            _ => false,
+        }
     }
 }
 
@@ -127,7 +244,7 @@ impl<'a> IntoIterator for &'a Declarations {
     type Item = &'a (String, String);
     type IntoIter = std::slice::Iter<'a, (String, String)>;
     fn into_iter(self) -> Self::IntoIter {
-        self.entries.iter()
+        self.entries().iter()
     }
 }
 
@@ -138,6 +255,44 @@ impl FromIterator<(String, String)> for Declarations {
             d.insert(k, v);
         }
         d
+    }
+}
+
+#[cfg(test)]
+mod declaration_storage_tests {
+    use super::*;
+
+    #[test]
+    fn declaration_clones_share_storage_and_isolate_ordered_mutations() {
+        let mut original = Declarations::new();
+        original.append_source("color".into(), "red".into());
+        original.append_source("color".into(), "invalid-color".into());
+        original.append_source("padding".into(), "2px".into());
+        let mut cloned = original.clone();
+        assert!(std::sync::Arc::ptr_eq(original.entries.as_ref().unwrap(), cloned.entries.as_ref().unwrap()));
+        cloned.insert("color".into(), "blue".into());
+        assert_eq!(cloned.iter().map(|(key, value)| (key.as_str(), value.as_str())).collect::<Vec<_>>(),
+            [("padding", "2px"), ("color", "blue")]);
+        assert_eq!(original.iter().map(|(key, value)| (key.as_str(), value.as_str())).collect::<Vec<_>>(),
+            [("color", "red"), ("color", "invalid-color"), ("padding", "2px")]);
+        assert!(!std::sync::Arc::ptr_eq(original.entries.as_ref().unwrap(), cloned.entries.as_ref().unwrap()));
+        let mut fallback = original.clone();
+        fallback.append_source("color".into(), "green".into());
+        assert_eq!(fallback.len(), 4);
+        assert_eq!(fallback.get("color").map(String::as_str), Some("green"));
+        assert_eq!(original.get("color").map(String::as_str), Some("invalid-color"));
+    }
+
+    #[test]
+    fn empty_declaration_clones_do_not_allocate_storage() {
+        let empty = Declarations::new();
+        for _ in 0..100 {
+            let clone = empty.clone();
+            assert!(clone.entries.is_none());
+            assert!(clone.is_empty());
+            assert_eq!(clone.iter().count(), 0);
+            assert_eq!(clone, empty);
+        }
     }
 }
 
@@ -161,9 +316,93 @@ pub struct CounterStyleRule {
     pub name: String,
     pub declarations: Declarations,
     pub important_declarations: Declarations,
+    /// Catalogue-only algorithm; author rules retain their parsed CSS system.
+    pub predefined_algorithm: Option<PredefinedCounterAlgorithm>,
+    /// Validated descriptor; missing ranges inherit, while explicit auto does not.
+    pub range: Option<CounterStyleRange>,
+    pub symbols: Option<std::sync::Arc<[std::sync::Arc<CounterSymbol>]>>,
+    pub additive_symbols: Option<std::sync::Arc<[(i64, std::sync::Arc<CounterSymbol>)]>>,
+    pub negative: Option<CounterStyleNegative>,
+    pub pad: Option<CounterStylePad>,
+    pub prefix: Option<std::sync::Arc<CounterSymbol>>,
+    pub suffix: Option<std::sync::Arc<CounterSymbol>>,
     pub media_condition: MediaConditions,
     pub layer: String,
     pub author_origin: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PredefinedCounterAlgorithm {
+    ChineseInformal,
+    ChineseFormal,
+    EthiopicNumeric,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum CounterStyleRange {
+    Auto,
+    Bounds(std::sync::Arc<[(i32, i32)]>),
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct CounterStyleNegative {
+    pub before: std::sync::Arc<CounterSymbol>,
+    pub after: std::sync::Arc<CounterSymbol>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct CounterStylePad {
+    pub width: usize,
+    pub symbol: std::sync::Arc<CounterSymbol>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum CounterSymbol {
+    Text(std::sync::Arc<str>),
+    Image(std::sync::Arc<str>),
+}
+
+impl CounterSymbol {
+    pub(crate) fn text(value: impl AsRef<str>) -> Self {
+        Self::Text(std::sync::Arc::from(value.as_ref()))
+    }
+
+    pub(crate) fn as_text(&self) -> Option<&str> {
+        match self { Self::Text(text) => Some(text), Self::Image(_) => None }
+    }
+
+    pub(crate) fn serialize(&self) -> String {
+        let (value, image) = match self {
+            Self::Text(text) => (text.as_ref(), false),
+            Self::Image(url) => (url.as_ref(), true),
+        };
+        let quoted = format!("\"{}\"", crate::dom::computed_style::serialize_css_string(value));
+        if image { format!("url({quoted})") } else { quoted }
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) struct CounterRepresentation(pub Vec<CounterSymbol>);
+
+impl CounterRepresentation {
+    pub(crate) fn text(value: impl AsRef<str>) -> Self {
+        Self(vec![CounterSymbol::text(value)])
+    }
+
+    pub(crate) fn text_content(&self) -> String {
+        self.0.iter().filter_map(CounterSymbol::as_text).collect()
+    }
+
+    pub(crate) fn has_images(&self) -> bool {
+        self.0.iter().any(|part| matches!(part, CounterSymbol::Image(_)))
+    }
+
+    pub(crate) fn content_parts(&self) -> Vec<crate::types::GeneratedContentPart> {
+        self.0.iter().map(|part| match part {
+            CounterSymbol::Text(text) => crate::types::GeneratedContentPart::Text(text.to_string()),
+            CounterSymbol::Image(url) => crate::types::GeneratedContentPart::CounterImage(url.to_string()),
+        }).collect()
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -180,9 +419,9 @@ pub struct CssRule {
     /// Pre-resolved declarations: (PropertyId, value_string).
     /// Populated during `compile_declarations()`. Used by the cascade for
     /// fast enum dispatch instead of string matching.
-    pub compiled_decls: Vec<(properties::PropertyId, crate::types::CssValue)>,
+    pub compiled_decls: SharedCssPreparation<Vec<(properties::PropertyId, crate::types::CssValue)>>,
     /// Pre-resolved important declarations.
-    pub compiled_important: Vec<(properties::PropertyId, crate::types::CssValue)>,
+    pub compiled_important: SharedCssPreparation<Vec<(properties::PropertyId, crate::types::CssValue)>>,
     pub specificity: u32, // max of all selectors
     /// The `@layer` this rule was declared in — empty when unlayered.
     ///
@@ -234,8 +473,8 @@ impl Default for CssRule {
             selectors: Vec::new(),
             declarations: Declarations::new(),
             important_declarations: Declarations::new(),
-            compiled_decls: Vec::new(),
-            compiled_important: Vec::new(),
+            compiled_decls: Default::default(),
+            compiled_important: Default::default(),
             specificity: 0,
             media_condition: super::media_query::MediaConditions::default(),
             container_condition: String::new(),
@@ -258,11 +497,13 @@ impl Default for CssRule {
 
 impl CssRule {
     /// Pre-compile declarations from HashMap<String,String> into Vec<(PropertyId, CssValue)>.
-    /// Called during rebuild_index(). Values are wrapped as CssValue::Raw for now;
-    /// Pre-compile declarations into typed CssValue where possible.
+    /// Called during rebuild_index(); values stay raw only when typed parsing
+    /// needs element context or shorthand expansion.
     /// Lengths, colors, and numbers are parsed once here instead of on every cascade.
     pub fn compile_declarations(&mut self) {
-        self.compiled_decls.clear();
+        #[cfg(test)]
+        DECLARATION_COMPILATIONS.with(|count| count.set(count.get() + 1));
+        self.compiled_decls = Default::default();
         for (prop, val) in &self.declarations {
             let id = properties::resolve(prop);
             if id == properties::PropertyId::Unknown {
@@ -270,7 +511,7 @@ impl CssRule {
             }
             self.compiled_decls.push((id, pre_parse_value(id, val)));
         }
-        self.compiled_important.clear();
+        self.compiled_important = Default::default();
         for (prop, val) in &self.important_declarations {
             let id = properties::resolve(prop);
             if id == properties::PropertyId::Unknown {
@@ -299,19 +540,76 @@ impl CssRule {
     }
 }
 
+/// Recognize one CSS-wide identifier without rewriting declaration source.
+pub(crate) fn css_wide_keyword(value: &str) -> Option<&'static str> {
+    let value = value.trim();
+    if value.len() < 5 || !matches!(value.as_bytes().first(),
+        Some(b'i' | b'I' | b'u' | b'U' | b'r' | b'R' | b'\\' | b'/')) {
+        return None;
+    }
+    let name = super::syntax::keyword_token(value)?;
+    ["inherit", "initial", "unset", "revert", "revert-layer"].into_iter()
+        .find(|keyword| name.eq_ignore_ascii_case(keyword))
+}
+
 /// Try to pre-parse a CSS value into a typed CssValue at stylesheet compilation time.
 /// Falls back to CssValue::Raw for values that can't be pre-parsed (var(), complex shorthands, etc.)
 pub(crate) fn pre_parse_value(id: properties::PropertyId, val: &str) -> crate::types::CssValue {
     use crate::types::CssValue;
     use properties::PropertyId::*;
-    let v = val.trim();
+    let v = css_wide_keyword(val).unwrap_or_else(|| val.trim());
 
     // These functions depend on custom properties or the element's used color
     // scheme, neither of which is known while compiling the stylesheet.
-    if super::apply::value_needs_substitution(v) {
+    if super::apply::value_needs_substitution(v)
+        || super::value_parse::color_value_needs_context(id, v)
+    {
         return CssValue::Raw(val.to_string());
     }
 
+    if super::fill_stroke::is_property(id) && css_wide_keyword(v).is_none() {
+        return super::fill_stroke::prepare(id, v).map(CssValue::PreparedPaint)
+            .unwrap_or_else(|| CssValue::Raw(val.to_string()));
+    }
+    if super::box_alignment::is_property(id) && css_wide_keyword(v).is_none() {
+        return super::box_alignment::parse(id, v).map(CssValue::BoxAlignment)
+            .unwrap_or_else(|| CssValue::Raw(val.to_string()));
+    }
+    if id == TextDecoration && css_wide_keyword(v).is_none() {
+        return super::value_parse::parse_text_decoration(v)
+            .map(|value| CssValue::TextDecoration(std::sync::Arc::new(value)))
+            .unwrap_or_else(|| CssValue::Raw(val.to_owned()));
+    }
+    if id == TextDecorationLine && css_wide_keyword(v).is_none() {
+        return super::value_parse::parse_decoration_line(v).map(CssValue::TextDecorationLine)
+            .unwrap_or_else(|| CssValue::Raw(val.to_owned()));
+    }
+    if id == TextDecorationStyle && css_wide_keyword(v).is_none() {
+        return super::value_parse::parse_decoration_style(v).map(CssValue::TextDecorationStyle)
+            .unwrap_or_else(|| CssValue::Raw(val.to_owned()));
+    }
+    if id == TextDecorationThickness && css_wide_keyword(v).is_none() {
+        if super::syntax::keyword_eq(v, "from-font") { return CssValue::TextDecorationThicknessFromFont; }
+        return super::value_parse::parse_decoration_thickness(v).map(CssValue::Length)
+            .unwrap_or_else(|| CssValue::Raw(val.to_owned()));
+    }
+    if matches!(id, Grid | GridTemplate | GridTemplateAreas) && css_wide_keyword(v).is_none() {
+        return CssValue::PreparedGridTemplate(super::grid_parse::prepare_grid_template(id, v));
+    }
+    if id == Background {
+        #[cfg(not(test))]
+        let prepare = true;
+        #[cfg(test)]
+        let prepare = !super::value_parse::solid_background_probe::typed_disabled();
+        if prepare {
+            let tokens = super::syntax::split_component_tokens(v);
+            if let [token] = tokens.as_slice() {
+                if let Some(color) = try_parse_color(token) {
+                    return CssValue::Color(color);
+                }
+            }
+        }
+    }
     // Skip shorthand properties — they need string-based expansion into longhands
     if !property_defs::get(id).longhands.is_empty() {
         return CssValue::Raw(val.to_string());
@@ -335,9 +633,81 @@ pub(crate) fn pre_parse_value(id: properties::PropertyId, val: &str) -> crate::t
         return CssValue::RevertLayer;
     }
 
-    if super::value_parse::border_width_limit(id).is_some() {
+    if id == FontSize {
+        #[cfg(test)]
+        if super::value_parse::font_size_probe::typed_disabled() {
+            return CssValue::Raw(val.to_string());
+        }
+        return super::value_parse::parse_font_size_checked(v)
+            .map(CssValue::Length)
+            .unwrap_or_else(|| CssValue::Raw(val.to_string()));
+    }
+
+    if super::fill_stroke::is_property(id) { return CssValue::Raw(val.to_string()); }
+    if id == PaintOrder {
+        return super::paint_order::parse(v).map(CssValue::PaintOrder)
+            .unwrap_or_else(|| CssValue::Raw(val.to_string()));
+    }
+    if id == Content {
+        return super::content_value_for_source(v).map(CssValue::Content)
+            .unwrap_or_else(|| CssValue::Raw(val.to_string()));
+    }
+    if id == TransformOrigin {
+        return super::transform_parse::parse_transform_origin_checked(v)
+            .map(|origin| CssValue::TransformOrigin(std::sync::Arc::new(origin)))
+            .unwrap_or_else(|| CssValue::Raw(val.to_string()));
+    }
+    if id == BorderSpacing {
+        return super::value_parse::parse_border_spacing(v)
+            .map(|pair| CssValue::LengthPair(std::sync::Arc::new(pair)))
+            .unwrap_or_else(|| CssValue::Raw(val.to_string()));
+    }
+    if matches!(id, PerspectiveOrigin | ObjectPosition) {
+        return super::property_defs::parse_object_position_pair(v)
+            .map(|(x, y)| CssValue::LengthPair(std::sync::Arc::new([x, y])))
+            .unwrap_or_else(|| CssValue::Raw(val.to_string()));
+    }
+    if super::value_parse::border_width_limit(id).is_some() || id == OutlineWidth {
         return super::value_parse::parse_border_width(v)
             .map(CssValue::Length)
+            .unwrap_or_else(|| CssValue::Raw(val.to_string()));
+    }
+    if id == OutlineOffset {
+        return super::value_parse::parse_outline_offset(v)
+            .map(CssValue::Length)
+            .unwrap_or_else(|| CssValue::Raw(val.to_string()));
+    }
+    if id == StrokeDasharray {
+        return super::svg_stroke::parse_dasharray(v)
+            .map(CssValue::LengthList).unwrap_or_else(|| CssValue::Raw(val.to_string()));
+    }
+    if id == StrokeDashoffset {
+        return super::svg_stroke::parse_distance(v, false)
+            .map(CssValue::Length).unwrap_or_else(|| CssValue::Raw(val.to_string()));
+    }
+    if id == TextUnderlineOffset {
+        return super::value_parse::parse_box_length(v, super::value_parse::BoxLengthGrammar::Offset)
+            .map(CssValue::Length)
+            .unwrap_or_else(|| CssValue::Raw(val.to_string()));
+    }
+    if id == FlexBasis {
+        return super::value_parse::parse_flex_basis(v)
+            .map(CssValue::Length)
+            .unwrap_or_else(|| CssValue::Raw(val.to_string()));
+    }
+    if super::value_parse::is_sizing_property(id) {
+        return super::value_parse::parse_sizing_length(id, v)
+            .map(CssValue::Length)
+            .unwrap_or_else(|| CssValue::Raw(val.to_string()));
+    }
+    if id == BoxShadow {
+        return super::shadow::parse_box_shadows(v)
+            .map(|values| CssValue::Shadows(values.into()))
+            .unwrap_or_else(|| CssValue::Raw(val.to_string()));
+    }
+    if id == TextShadow {
+        return super::shadow::parse_text_shadows(v)
+            .map(|values| CssValue::Shadows(values.into()))
             .unwrap_or_else(|| CssValue::Raw(val.to_string()));
     }
     if super::value_parse::is_radius_property(id) {
@@ -380,7 +750,6 @@ pub(crate) fn pre_parse_value(id: properties::PropertyId, val: &str) -> crate::t
         | Right
         | Bottom
         | Left
-        | FlexBasis
         | LetterSpacing
         | WordSpacing
         | TextIndent
@@ -388,7 +757,6 @@ pub(crate) fn pre_parse_value(id: properties::PropertyId, val: &str) -> crate::t
         | RowGap
         | ColumnGap
         | TextDecorationThickness
-        | TextUnderlineOffset
         | InlineSize
         | BlockSize
         | BorderTopLeftRadius
@@ -410,20 +778,16 @@ pub(crate) fn pre_parse_value(id: properties::PropertyId, val: &str) -> crate::t
         // 1.375 PIXELS — and only on this path, which left the two value paths
         // disagreeing about the same declaration.
         LineHeight => {
-            if v == "normal"
-                || v.parse::<f32>().is_ok()
-                || super::calc::parse_calc_number(v).is_some()
-            {
-                return CssValue::Length(super::parse_line_height(v));
-            }
-            if let Some(l) = try_parse_length(v) {
+            if let Some(l) = super::value_parse::parse_line_height_checked(v) {
                 return CssValue::Length(l);
             }
         }
 
         // ── Color properties ──
         Color | BackgroundColor | BorderTopColor | BorderRightColor | BorderBottomColor
-        | BorderLeftColor | OutlineColor | CaretColor | Fill | Stroke => {
+        | BorderLeftColor | OutlineColor | CaretColor | Fill | Stroke | FloodColor
+        | BorderBlockStartColor | BorderBlockEndColor | BorderInlineStartColor
+        | BorderInlineEndColor | TextDecorationColor | ColumnRuleColor | AccentColor => {
             if let Some(c) = try_parse_color(v) {
                 return CssValue::Color(c);
             }
@@ -431,9 +795,12 @@ pub(crate) fn pre_parse_value(id: properties::PropertyId, val: &str) -> crate::t
 
         // ── Number properties ──
         Opacity => {
-            if let Ok(n) = v.parse::<f32>() {
-                return CssValue::Number(n.clamp(0.0, 1.0));
+            if let Some(value) = super::calc::parse_opacity_value(v) {
+                return value;
             }
+        }
+        FloodOpacity => {
+            if let Some(n) = super::calc::parse_alpha_value(v) { return CssValue::Number(n); }
         }
         FlexGrow | FlexShrink => {
             if let Some(n) = super::calc::parse_nonnegative_number(v) {
@@ -448,8 +815,8 @@ pub(crate) fn pre_parse_value(id: properties::PropertyId, val: &str) -> crate::t
 
         // ── Integer properties ──
         ZIndex | Order => {
-            if let Some(n) = super::calc::parse_css_integer(v) {
-                return CssValue::Integer(n);
+            if let Some(value) = super::calc::parse_integer_value(v) {
+                return value;
             }
         }
 
@@ -562,8 +929,13 @@ pub(crate) fn pre_parse_value(id: properties::PropertyId, val: &str) -> crate::t
             }
         }
         VerticalAlign => {
-            if let Some(va) = parse_vertical_align_keyword(v) {
+            if let Some(va) = super::value_parse::parse_vertical_align_checked(v) {
                 return CssValue::VerticalAlign(va);
+            }
+        }
+        CaptionSide => {
+            if let Some(side) = value_parse::parse_caption_side_checked(v) {
+                return CssValue::CaptionSide(side);
             }
         }
         WordBreak => match v {
@@ -728,102 +1100,29 @@ fn parse_justify_content_keyword(v: &str) -> Option<crate::types::JustifyContent
 
 fn parse_border_style_value(v: &str) -> Option<crate::types::BorderStyleValue> {
     use crate::types::BorderStyleValue as BSV;
-    Some(match v {
-        "none" => BSV::None,
-        "hidden" => BSV::Hidden,
-        "solid" => BSV::Solid,
-        "dashed" => BSV::Dashed,
-        "dotted" => BSV::Dotted,
-        "double" => BSV::Double,
-        "groove" => BSV::Groove,
-        "ridge" => BSV::Ridge,
-        "inset" => BSV::Inset,
-        "outset" => BSV::Outset,
-        _ => return Option::None,
-    })
-}
-
-fn parse_vertical_align_keyword(v: &str) -> Option<crate::types::VerticalAlign> {
-    use crate::types::VerticalAlign::*;
-    Some(match v {
-        "baseline" => Baseline,
-        "top" => Top,
-        "middle" => Middle,
-        "bottom" => Bottom,
-        "text-top" => TextTop,
-        "text-bottom" => TextBottom,
-        "sub" => Sub,
-        "super" => Super,
-        _ => return Option::None,
+    Some(match super::value_parse::try_parse_border_style(v)? {
+        BorderStyle::None => BSV::None,
+        BorderStyle::Hidden => BSV::Hidden,
+        BorderStyle::Solid => BSV::Solid,
+        BorderStyle::Dashed => BSV::Dashed,
+        BorderStyle::Dotted => BSV::Dotted,
+        BorderStyle::Double => BSV::Double,
+        BorderStyle::Groove => BSV::Groove,
+        BorderStyle::Ridge => BSV::Ridge,
+        BorderStyle::Inset => BSV::Inset,
+        BorderStyle::Outset => BSV::Outset,
     })
 }
 
 /// Try to parse a CSS length value. Returns None for values that aren't pure lengths.
 fn try_parse_length(v: &str) -> Option<crate::types::CssLength> {
-    let v = v.trim();
-    if v == "auto" {
-        return Some(crate::types::CssLength::Auto);
-    }
-    if v == "none" {
+    if v.trim() == "none" {
         return Some(crate::types::CssLength::None);
     }
-    if v == "0" {
-        return Some(crate::types::CssLength::Zero);
-    }
-    if v == "0px" {
-        return Some(crate::types::CssLength::Px(0.0));
-    }
-    // Use the existing parse_length which handles px, em, rem, %, vw, vh, calc, min, max, clamp
-    let l = parse_length(v);
-    // parse_length returns Auto for unrecognized values — only accept if it parsed to something specific
-    match l {
-        crate::types::CssLength::Auto => {
-            // Only return Auto if the input was actually "auto"
-            if v == "auto" { Some(l) } else { None }
-        }
-        _ => Some(l),
-    }
+    super::value_parse::parse_length_checked(v)
 }
 
 /// Try to parse a CSS color value. Returns None for values that aren't colors.
 fn try_parse_color(v: &str) -> Option<crate::types::Color> {
-    let v = v.trim();
-    if v == "transparent" {
-        return Some(crate::types::Color::TRANSPARENT);
-    }
-    if v == "currentcolor" || v == "currentColor" {
-        return None;
-    } // needs cascade context
-    let c = match parse_color(v) {
-        Some(c) => c,
-        None => return None,
-    };
-    // parse_color succeeded — accept for hex, rgb, hsl
-    if v.starts_with('#') || v.starts_with("rgb") || v.starts_with("hsl") {
-        return Some(c);
-    }
-    // Named colors
-    if v == "black" {
-        return Some(c);
-    }
-    if c != crate::types::Color::BLACK {
-        return Some(c);
-    }
-    // Could also be a valid named color that happens to be black — check common names
-    let lower = v.to_ascii_lowercase();
-    match lower.as_str() {
-        "white" | "red" | "green" | "blue" | "yellow" | "cyan" | "magenta" | "gray" | "grey"
-        | "orange" | "purple" | "pink" | "brown" | "navy" | "teal" | "olive" | "lime" | "aqua"
-        | "fuchsia" | "silver" | "maroon" | "darkred" | "darkgreen" | "darkblue" | "lightgray"
-        | "lightgrey" | "whitesmoke" | "gainsboro" | "ghostwhite" | "aliceblue" | "indianred"
-        | "lightcoral" | "salmon" | "darksalmon" | "lightsalmon" | "crimson" | "firebrick"
-        | "tomato" | "coral" | "orangered" | "gold" | "khaki" | "darkkhaki" | "plum" | "violet"
-        | "orchid" | "thistle" | "lavender" | "steelblue" | "royalblue" | "cornflowerblue"
-        | "midnightblue" | "slateblue" | "darkslateblue" | "mediumslateblue" | "darkgray"
-        | "darkgrey" | "dimgray" | "dimgrey" | "lightslategray" | "slategray" | "slategrey" => {
-            return Some(c);
-        }
-        _ => {}
-    }
-    None
+    parse_color(v)
 }

@@ -51,15 +51,6 @@ pub(super) fn find_node_mut(node: &mut WebCore, id: u32) -> Option<&mut WebCore>
         .find_map(|child| find_node_mut(child, id))
 }
 
-pub(super) fn collect_videos<'a>(node: &'a WebCore, videos: &mut Vec<&'a WebCore>) {
-    if node.tag == "video" {
-        videos.push(node);
-    }
-    for child in &node.children {
-        collect_videos(child, videos);
-    }
-}
-
 pub(super) fn single_video(node: &WebCore) -> Option<&WebCore> {
     fn visit<'a>(node: &'a WebCore, found: &mut Option<&'a WebCore>) -> bool {
         if node.tag == "video" {
@@ -100,35 +91,26 @@ pub(super) fn composited_video_candidate(
         return None;
     }
     let pixels = video.image_data.as_ref()?;
-    if video.image_data_width == 0
-        || video.image_data_height == 0
-        || u64::from(video.image_data_width) * u64::from(video.image_data_height) * 4 != pixels.len() as u64
-    {
-        return None;
-    }
+    let surface = crate::gpu::RgbaSurface::new(pixels.clone(), video.image_data_width, video.image_data_height)
+        .ok()?.with_presentation_size(Some((video.image_width, video.image_height)));
+    let mut frame = surface.layer_frame([rect.x, rect.y + chrome_height, rect.w, rect.h]);
+    frame.cover = video.style.object_fit == ObjectFit::Cover;
+    frame.corner_radius = 4.0;
     Some((
         video.node_id,
-        VideoLayerFrame {
-            rgba: pixels.clone(),
-            source_width: video.image_data_width,
-            source_height: video.image_data_height,
-            presentation_size: Some((video.image_width, video.image_height)),
-            x: rect.x,
-            y: rect.y + chrome_height,
-            width: rect.w,
-            height: rect.h,
-            cover: video.style.object_fit == ObjectFit::Cover,
-            corner_radius: 4.0,
-            tint: None,
-            foreground: None,
-        },
+        frame,
     ))
 }
 
 #[cfg(test)]
 mod video_discovery_tests {
-    use super::{Arc, CssLength, Document, ObjectFit, Rect, WebCore, collect_videos,
+    use super::{Arc, CssLength, Document, ObjectFit, Rect, WebCore,
         composited_video_candidate, single_video};
+
+    fn collect_videos<'a>(node: &'a WebCore, videos: &mut Vec<&'a WebCore>) {
+        if node.tag == "video" { videos.push(node); }
+        for child in &node.children { collect_videos(child, videos); }
+    }
 
     #[test]
     fn actual_document_candidate_updates_after_video_insert_remove_and_controls() {
@@ -248,7 +230,7 @@ pub(super) fn build_native_video_composition(
     scale: f32,
     chrome_height: f32,
 ) -> Option<NativeVideoComposition> {
-    let (mut doc, renderer) = view.document_and_renderer_current_mut()?;
+    let (mut doc, renderer) = view.document_and_renderer_current_trusted_mut()?;
     let pixels = find_node(&doc.root, video_id)?.image_data.clone()?;
     let was_external = find_node(&doc.root, video_id)?.external_video_overlay;
     if was_external {
@@ -271,7 +253,8 @@ pub(super) fn build_native_video_composition(
         find_node_mut(&mut doc.root, video_id)?.external_video_overlay = true;
     }
     let video_index = list.commands.iter().position(|command| {
-        matches!(command, PaintCmd::Image { data: ImageRef::Shared(data, ..), .. } if Arc::ptr_eq(data, &pixels))
+        matches!(command, PaintCmd::Image { data, .. } if data.shared_parts()
+            .is_some_and(|(data, _, _)| Arc::ptr_eq(data, &pixels)))
     })?;
     let mut clips = Vec::new();
     for command in &list.commands[..video_index] {

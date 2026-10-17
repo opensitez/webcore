@@ -7,6 +7,14 @@
 //! keep ONE path to each item rather than scattering module paths
 //! through the crate.
 
+mod registered_properties;
+#[cfg(test)]
+mod border_spacing_tests;
+#[cfg(test)]
+mod caption_side_tests;
+pub(crate) mod publication;
+pub use registered_properties::PropertyRegistration;
+
 // ─── Container Query Evaluation ──────────────────────────────────────────────
 
 /// Evaluate a `@container` condition string against known container dimensions.
@@ -47,6 +55,21 @@ pub(crate) fn evaluate_container_with_viewport(
     viewport_width: f32,
     viewport_height: f32,
 ) -> bool {
+    evaluate_container_with_context(
+        condition, w, h, container_type, style, viewport_width, viewport_height, None,
+    )
+}
+
+pub(crate) fn evaluate_container_with_context(
+    condition: &str,
+    w: f32,
+    h: f32,
+    container_type: crate::types::ContainerType,
+    style: Option<&crate::types::ComputedStyle>,
+    viewport_width: f32,
+    viewport_height: f32,
+    root_font_px: Option<f32>,
+) -> bool {
     let cond = condition.trim();
     if cond.is_empty() {
         return true;
@@ -65,7 +88,7 @@ pub(crate) fn evaluate_container_with_viewport(
                     }
                 }
                 b',' if depth == 0 => {
-                    return evaluate_container_with_viewport(
+                    return evaluate_container_with_context(
                         &cond[..i],
                         w,
                         h,
@@ -73,7 +96,8 @@ pub(crate) fn evaluate_container_with_viewport(
                         style,
                         viewport_width,
                         viewport_height,
-                    ) || evaluate_container_with_viewport(
+                        root_font_px,
+                    ) || evaluate_container_with_context(
                         &cond[i + 1..],
                         w,
                         h,
@@ -81,6 +105,7 @@ pub(crate) fn evaluate_container_with_viewport(
                         style,
                         viewport_width,
                         viewport_height,
+                        root_font_px,
                     );
                 }
                 _ => {}
@@ -89,7 +114,7 @@ pub(crate) fn evaluate_container_with_viewport(
     }
 
     if let Some(rest) = cond.strip_prefix("not ") {
-        return !evaluate_container_with_viewport(
+        return !evaluate_container_with_context(
             rest.trim(),
             w,
             h,
@@ -97,10 +122,11 @@ pub(crate) fn evaluate_container_with_viewport(
             style,
             viewport_width,
             viewport_height,
+            root_font_px,
         );
     }
     if let Some((start, end)) = find_keyword_outside_parens(cond, "and") {
-        return evaluate_container_with_viewport(
+        return evaluate_container_with_context(
             &cond[..start],
             w,
             h,
@@ -108,7 +134,8 @@ pub(crate) fn evaluate_container_with_viewport(
             style,
             viewport_width,
             viewport_height,
-        ) && evaluate_container_with_viewport(
+            root_font_px,
+        ) && evaluate_container_with_context(
             &cond[end..],
             w,
             h,
@@ -116,10 +143,11 @@ pub(crate) fn evaluate_container_with_viewport(
             style,
             viewport_width,
             viewport_height,
+            root_font_px,
         );
     }
     if let Some((start, end)) = find_keyword_outside_parens(cond, "or") {
-        return evaluate_container_with_viewport(
+        return evaluate_container_with_context(
             &cond[..start],
             w,
             h,
@@ -127,7 +155,8 @@ pub(crate) fn evaluate_container_with_viewport(
             style,
             viewport_width,
             viewport_height,
-        ) || evaluate_container_with_viewport(
+            root_font_px,
+        ) || evaluate_container_with_context(
             &cond[end..],
             w,
             h,
@@ -135,6 +164,7 @@ pub(crate) fn evaluate_container_with_viewport(
             style,
             viewport_width,
             viewport_height,
+            root_font_px,
         );
     }
 
@@ -144,13 +174,28 @@ pub(crate) fn evaluate_container_with_viewport(
     } else {
         cond
     };
-    let lower = inner.to_ascii_lowercase();
+    let lower = crate::css::media_query::normalize_feature_colon(inner);
     let lower = lower.trim();
 
     crate::css::media_query::set_media_viewport(viewport_width, viewport_height);
 
     if lower.starts_with("style(") {
-        return style.is_some_and(|s| container_style_query_matches(inner.trim(), s));
+        return style.is_some_and(|s| {
+            let context = root_font_px.and_then(|root_font_px| {
+                // Cascade stores the computed font size as pixels. Do not invent
+                // a parent-font basis for an unresolved standalone style.
+                let crate::types::CssLength::Px(font_px) = s.font_size else {
+                    return None;
+                };
+                Some(StyleRangeContext {
+                    font_px,
+                    root_font_px,
+                    viewport_width,
+                    viewport_height,
+                })
+            });
+            container_style_query_matches(inner.trim(), s, context)
+        });
     }
 
     // Legacy min-/max- syntax
@@ -344,7 +389,11 @@ fn parse_container_query_px(value: &str) -> Option<f32> {
     if value.parse::<f32>().is_ok_and(|number| number != 0.0) {
         return None;
     }
-    let length = crate::css::parse_length_checked(value)?;
+    let length = if calc::is_math_function(value) {
+        calc::parse_math_length_without_percentage(value)?
+    } else {
+        crate::css::parse_length_checked(value)?
+    };
     match length {
         CssLength::Auto
         | CssLength::None
@@ -391,15 +440,35 @@ fn parse_container_ratio_comparison(ratio: f32, comparison: &str) -> bool {
     false
 }
 
-fn container_style_query_matches(query: &str, style: &crate::types::ComputedStyle) -> bool {
+#[derive(Clone, Copy)]
+struct StyleRangeContext {
+    font_px: f32,
+    root_font_px: f32,
+    viewport_width: f32,
+    viewport_height: f32,
+}
+
+pub(crate) fn length_needs_container_context(length: &crate::types::CssLength) -> bool {
+    container::length_has_container_units(length)
+}
+
+fn container_style_query_matches(
+    query: &str,
+    style: &crate::types::ComputedStyle,
+    context: Option<StyleRangeContext>,
+) -> bool {
     if !query.to_ascii_lowercase().starts_with("style(") || !query.ends_with(')') {
         return false;
     }
     let body = query["style(".len()..query.len() - 1].trim();
-    evaluate_style_query(body, style)
+    evaluate_style_query(body, style, context)
 }
 
-fn evaluate_style_query(query: &str, style: &crate::types::ComputedStyle) -> bool {
+fn evaluate_style_query(
+    query: &str,
+    style: &crate::types::ComputedStyle,
+    context: Option<StyleRangeContext>,
+) -> bool {
     let query = query.trim();
     if query.is_empty() {
         return false;
@@ -409,7 +478,7 @@ fn evaluate_style_query(query: &str, style: &crate::types::ComputedStyle) -> boo
         .get(..4)
         .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"not "))
     {
-        return !evaluate_style_query(&query[4..], style);
+        return !evaluate_style_query(&query[4..], style, context);
     }
     for (keyword, all) in [("and", true), ("or", false)] {
         if let Some((start, end)) = find_keyword_outside_parens(query, keyword) {
@@ -417,9 +486,11 @@ fn evaluate_style_query(query: &str, style: &crate::types::ComputedStyle) -> boo
             let right = query[end..].trim();
             if left.starts_with('(') && right.starts_with('(') {
                 return if all {
-                    evaluate_style_query(left, style) && evaluate_style_query(right, style)
+                    evaluate_style_query(left, style, context)
+                        && evaluate_style_query(right, style, context)
                 } else {
-                    evaluate_style_query(left, style) || evaluate_style_query(right, style)
+                    evaluate_style_query(left, style, context)
+                        || evaluate_style_query(right, style, context)
                 };
             }
         }
@@ -435,14 +506,18 @@ fn evaluate_style_query(query: &str, style: &crate::types::ComputedStyle) -> boo
             depth > 0 || index == query.len() - 1
         });
         if wraps_all && depth == 0 {
-            return evaluate_style_query(&query[1..query.len() - 1], style);
+            return evaluate_style_query(&query[1..query.len() - 1], style, context);
         }
     }
-    evaluate_style_feature(query, style)
+    evaluate_style_feature(query, style, context)
 }
 
-fn evaluate_style_feature(body: &str, style: &crate::types::ComputedStyle) -> bool {
-    if let Some(matches) = evaluate_style_range(body, style) {
+fn evaluate_style_feature(
+    body: &str,
+    style: &crate::types::ComputedStyle,
+    context: Option<StyleRangeContext>,
+) -> bool {
+    if let Some(matches) = evaluate_style_range(body, style, context) {
         return matches;
     }
     let Some((property, value)) = body.split_once(':') else {
@@ -457,6 +532,9 @@ fn evaluate_style_feature(body: &str, style: &crate::types::ComputedStyle) -> bo
             .custom_props
             .get(property)
             .is_some_and(|actual| actual.trim() == value);
+    }
+    if let Some(context) = context {
+        return computed_style_declaration_matches(property, value, style, context);
     }
     match property.to_ascii_lowercase().as_str() {
         "color" => crate::css::parse_color(value).is_some_and(|c| c == style.color),
@@ -478,6 +556,107 @@ fn evaluate_style_feature(body: &str, style: &crate::types::ComputedStyle) -> bo
         }
         _ => false,
     }
+}
+
+fn computed_style_declaration_matches(
+    property: &str,
+    value: &str,
+    style: &crate::types::ComputedStyle,
+    context: StyleRangeContext,
+) -> bool {
+    use crate::dom::computed_style::{ComputedPropertyContext, computed_property_value};
+    use properties::PropertyId;
+    let Some(property) = syntax::keyword_token(property) else { return false; };
+    let id = properties::resolve(&property.to_ascii_lowercase());
+    // These shared shorthand validators do not yet reject conflicting
+    // components. Font additionally has incomplete reset metadata.
+    if matches!(id, PropertyId::Unknown | PropertyId::Font
+        | PropertyId::PlaceItems | PropertyId::PlaceSelf | PropertyId::PlaceContent
+        | PropertyId::TextEmphasis | PropertyId::AlignItems | PropertyId::AlignSelf
+        | PropertyId::AlignContent | PropertyId::JustifyItems | PropertyId::JustifySelf
+        | PropertyId::JustifyContent)
+    {
+        return false;
+    }
+    let value = apply::resolve_var_references_for_color_scheme(value, &style.custom_props, &style.color_scheme);
+    let value = value.trim();
+    if id == PropertyId::FontSize && syntax::keyword_token(value)
+        .is_some_and(|keyword| keyword.eq_ignore_ascii_case("larger") || keyword.eq_ignore_ascii_case("smaller"))
+    {
+        return false;
+    }
+    // Fractional weights are valid CSS, but ComputedStyle stores u16 and loses
+    // their precision. Do not falsely equate them with the rounded weight.
+    if id == PropertyId::FontWeight && calc::parse_css_number(value).is_some_and(|number| number.fract() != 0.0) {
+        return false;
+    }
+    if syntax::find_image_reference(value).is_some() || !style_length_units_supported(value) {
+        // URL-bearing declarations need the query stylesheet's base URL.
+        return false;
+    }
+    match rule::css_wide_keyword(value) {
+        Some("inherit" | "revert" | "revert-layer") => return false,
+        Some("unset") if properties::is_inherited(id) => return false,
+        Some("initial" | "unset") => {},
+        _ if !supports::declaration_value(id, value) => return false,
+        _ => {},
+    }
+    let computed_context = ComputedPropertyContext {
+        font_px: context.font_px,
+        root_font_px: context.root_font_px,
+        viewport_w: context.viewport_width,
+        viewport_h: context.viewport_height,
+        base_url: None,
+    };
+    fn longhands_match(
+        id: PropertyId,
+        actual: &crate::types::ComputedStyle,
+        wanted: &crate::types::ComputedStyle,
+        context: ComputedPropertyContext<'_>,
+    ) -> bool {
+        let longhands = property_defs::get(id).longhands;
+        if longhands.is_empty() {
+            let name = property_defs::get(id).name;
+            let Some(actual) = computed_property_value(actual, name, context) else {
+                return false;
+            };
+            computed_property_value(wanted, name, context)
+                .is_some_and(|wanted| actual == wanted)
+        } else {
+            longhands.iter().all(|&longhand| longhands_match(longhand, actual, wanted, context))
+        }
+    }
+    let mut wanted = style.clone();
+    if !property_defs::get(id).longhands.is_empty() {
+        apply::reset_to_initial(&mut wanted, id);
+    }
+    // Reuse the typed declaration path, including its existing length/math caches.
+    let mut parsed = pre_parse_value(id, value);
+    if let crate::types::CssValue::Length(length) = &mut parsed
+        && matches!(length, crate::types::CssLength::Px(_) | crate::types::CssLength::Em(_)
+            | crate::types::CssLength::Rem(_) | crate::types::CssLength::Vw(_)
+            | crate::types::CssLength::Vh(_) | crate::types::CssLength::Vmin(_)
+            | crate::types::CssLength::Vmax(_) | crate::types::CssLength::Calc(_)
+            | crate::types::CssLength::CalcExpr(_) | crate::types::CssLength::Min(_)
+            | crate::types::CssLength::Max(_) | crate::types::CssLength::Clamp(_)
+            | crate::types::CssLength::Zero)
+        && !length.has_percentage()
+    {
+        let px = length.resolve_vp(context.font_px, 0.0, context.root_font_px,
+            context.viewport_width, context.viewport_height);
+        if !px.is_finite() { return false; }
+        *length = crate::types::CssLength::Px(px);
+    }
+    apply_css_value(&mut wanted, id, &parsed);
+    finalize_current_color(&mut wanted);
+    finalize_logical(&mut wanted);
+    finalize_overflow_axes(&mut wanted);
+    let resolve_length = |length: &crate::types::CssLength| length.resolve_vp(
+        context.font_px, 0.0, context.root_font_px, context.viewport_width, context.viewport_height);
+    apply::finalize_filter_values(&mut wanted, &resolve_length);
+    shadow::finalize_box_shadows(&mut wanted, &resolve_length);
+    shadow::finalize_text_shadows(&mut wanted, &resolve_length);
+    longhands_match(id, style, &wanted, computed_context)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -566,7 +745,11 @@ fn split_range_comparisons(body: &str) -> Option<RangeComparisons<'_>> {
     Some(range)
 }
 
-fn evaluate_style_range(body: &str, style: &crate::types::ComputedStyle) -> Option<bool> {
+fn evaluate_style_range(
+    body: &str,
+    style: &crate::types::ComputedStyle,
+    context: Option<StyleRangeContext>,
+) -> Option<bool> {
     let range = split_range_comparisons(body)?;
     if !range.valid {
         return Some(false);
@@ -584,7 +767,7 @@ fn evaluate_style_range(body: &str, style: &crate::types::ComputedStyle) -> Opti
     }
     let mut values = [None; 3];
     for (index, operand) in operands.iter().enumerate() {
-        values[index] = parse_style_range_value(operand, style);
+        values[index] = parse_style_range_value(operand, style, context);
         if values[index].is_none() {
             return Some(false);
         }
@@ -597,6 +780,7 @@ fn evaluate_style_range(body: &str, style: &crate::types::ComputedStyle) -> Opti
 fn parse_style_range_value(
     raw: &str,
     style: &crate::types::ComputedStyle,
+    context: Option<StyleRangeContext>,
 ) -> Option<StyleRangeValue> {
     let raw = raw.trim();
     let resolved = if raw.starts_with("--") && !raw.contains([' ', '(', ')', ':']) {
@@ -613,7 +797,7 @@ fn parse_style_range_value(
                 StyleRangeKind::Percentage,
                 calc::parse_math_percentage(&value),
             ),
-            (StyleRangeKind::Length, calc::parse_math_length_px(&value)),
+            (StyleRangeKind::Length, parse_style_range_length(&value, context)),
             (StyleRangeKind::Angle, calc::parse_math_angle_deg(&value)),
             (StyleRangeKind::Time, calc::parse_math_time_ms(&value)),
             (
@@ -661,13 +845,7 @@ fn parse_style_range_value(
                 kind,
                 value: number * factor,
             }
-        } else if ["px", "cm", "mm", "q", "in", "pt", "pc"]
-            .iter()
-            .any(|unit| value.ends_with(unit))
-        {
-            let crate::types::CssLength::Px(px) = crate::css::parse_length_checked(&value)? else {
-                return None;
-            };
+        } else if let Some(px) = parse_style_range_length(&value, context) {
             StyleRangeValue {
                 kind: StyleRangeKind::Length,
                 value: px,
@@ -677,6 +855,52 @@ fn parse_style_range_value(
         }
     };
     typed.value.is_finite().then_some(typed)
+}
+
+fn parse_style_range_length(value: &str, context: Option<StyleRangeContext>) -> Option<f32> {
+    let Some(context) = context else {
+        return if calc::is_math_function(value) {
+            calc::parse_math_length_px(value)
+        } else {
+            let crate::types::CssLength::Px(px) = crate::css::parse_length_checked(value)? else {
+                return None;
+            };
+            Some(px)
+        };
+    };
+    if !calc::is_math_function(value) {
+        let (_, _, end) = syntax::numeric_token(value)?;
+        if end != value.len() {
+            return None;
+        }
+    }
+    // The shared parser lowers metric units to font-size approximations and
+    // logical viewport units to physical axes. Neither is enough context here.
+    if !style_length_units_supported(value) {
+        return None;
+    }
+    let length = calc::parse_math_length_without_percentage(value)?;
+    // A style range must stay a length, not a length-percentage. Query units
+    // also need ancestor axis selection, which this context does not provide.
+    if container::length_has_container_units(&length) {
+        return None;
+    }
+    Some(length.resolve_vp(
+        context.font_px,
+        0.0,
+        context.root_font_px,
+        context.viewport_width,
+        context.viewport_height,
+    ))
+}
+
+fn style_length_units_supported(value: &str) -> bool {
+    !syntax::numeric_components(value).iter().any(|token| {
+        matches!(token.unit.to_ascii_lowercase().as_str(),
+            "ex" | "ch" | "ic" | "cap" | "rex" | "rch" | "ric" | "rcap"
+            | "lh" | "rlh" | "vi" | "vb" | "svi" | "svb" | "lvi" | "lvb" | "dvi" | "dvb"
+            | "cqw" | "cqh" | "cqi" | "cqb" | "cqmin" | "cqmax")
+    })
 }
 
 fn compare_style_range_values(
@@ -705,31 +929,49 @@ fn compare_style_range_values(
 }
 
 pub mod animation;
+pub(crate) mod box_alignment;
 pub mod apply;
 pub mod calc;
 pub mod cascade;
 pub mod cascade_incremental;
 pub mod cascade_parallel;
+pub(crate) mod cascade_preparation;
 pub mod color_spaces;
+pub mod color_interpolation;
 pub mod container;
 pub mod font;
 pub mod font_face;
+mod gradient_hints;
+pub(crate) mod svg_stroke;
+pub(crate) mod fill_stroke;
+pub(crate) mod table_spacing;
+pub(crate) mod html_text_paint;
+pub(crate) mod paint_order;
+pub use fill_stroke::PreparedPaint;
+pub(crate) mod text_stroke;
 pub mod grid_parse;
 pub mod inherit;
 pub mod keyframes;
+mod language;
 pub mod matching;
 pub mod media_query;
 mod overflow_clip;
 pub mod parser;
 pub mod properties;
 pub mod property_defs;
+mod quote_locale;
+mod content_value;
+pub(crate) use content_value::{content_image_value_for_style, content_value_for_source};
 pub mod rule;
 pub mod selector;
+pub(crate) mod shadow;
+pub use shadow::ShadowValue;
 pub(crate) mod shape;
 pub mod stylesheet;
 mod supports;
-mod syntax;
-pub(crate) use syntax::{CssInputFilter, RuleBoundaryScanner};
+pub(crate) mod scroll_spacing;
+pub(crate) mod syntax;
+pub(crate) use syntax::{CssInputFilter, RuleBoundaryEvent, RuleBoundaryScanner, numeric_components};
 pub mod transform_parse;
 pub mod ua_sheet;
 pub mod value_parse;
@@ -756,3 +998,211 @@ pub use stylesheet::*;
 pub use transform_parse::*;
 pub use ua_sheet::*;
 pub use value_parse::*;
+
+#[cfg(test)]
+mod computed_container_style_tests {
+    use super::*;
+    use crate::types::*;
+
+    fn matches(style: &ComputedStyle, condition: &str) -> bool {
+        evaluate_container_with_context(condition, 100.0, 80.0, ContainerType::Normal,
+            Some(style), 800.0, 400.0, Some(20.0))
+    }
+
+    #[test]
+    fn container_columns_checked_grammar_validates_component_types() {
+        use properties::PropertyId;
+        for value in ["auto", r"a\75 to", "2", "calc(2.5)", "calc(-2)"] {
+            assert!(supports::declaration_value(PropertyId::ColumnCount, value), "count {value}");
+        }
+        for value in ["0", "-1", "2.5", "2px", "none", "auto auto"] {
+            assert!(!supports::declaration_value(PropertyId::ColumnCount, value), "count {value}");
+        }
+        for value in ["auto", r"a\75 to", "0", "2rem", "calc(-1px)", "min(2em, 30px)"] {
+            assert!(supports::declaration_value(PropertyId::ColumnWidth, value), "width {value}");
+        }
+        for value in ["-1px", "2", "10%", "calc(0% + 1px)", "min(10%, 1px)",
+            "min-content", "fit-content(20px)", "none"] {
+            assert!(!supports::declaration_value(PropertyId::ColumnWidth, value), "width {value}");
+        }
+        for value in ["auto", "auto auto", "2", "0", "2em 3", "3 2em", "auto 2em",
+            "2 auto", "calc(2.5) min(2em, 40px)", r"a\75 to 2em"] {
+            assert!(supports::declaration_value(PropertyId::Columns, value), "columns {value}");
+        }
+        for value in ["2 3", "20px 30px", "2em 3 4", "-1px", "10%", "calc(1px + 0%)", "banana"] {
+            assert!(!supports::declaration_value(PropertyId::Columns, value), "columns {value}");
+        }
+    }
+
+    #[test]
+    fn container_columns_application_checks_before_mutation_and_resets_omissions() {
+        let mut style = ComputedStyle::default();
+        apply_property(&mut style, "columns", "40px 3");
+        for (property, value) in [
+            ("columns", "20px 30px"), ("columns", "2 3"), ("columns", "-1px"),
+            ("columns", "calc(1px + 0%)"), ("column-width", "-1px"),
+            ("column-width", "10%"), ("column-width", "none"),
+            ("column-count", "0"), ("column-count", "2.5"),
+        ] {
+            apply_property(&mut style, property, value);
+            assert_eq!(style.column_count, Some(3), "{property}: {value}");
+            assert_eq!(style.column_width, CssLength::Px(40.0), "{property}: {value}");
+        }
+        apply_property(&mut style, "columns", "2");
+        assert_eq!(style.column_count, Some(2));
+        assert_eq!(style.column_width, CssLength::Auto);
+        apply_property(&mut style, "columns", "2rem");
+        assert_eq!(style.column_count, None);
+        assert_eq!(style.column_width, CssLength::Rem(2.0));
+        apply_property(&mut style, "columns", "auto auto");
+        assert_eq!(style.column_count, None);
+        assert_eq!(style.column_width, CssLength::Auto);
+        apply_property(&mut style, "columns", "0");
+        assert_eq!(style.column_count, None);
+        assert_eq!(style.column_width, CssLength::Zero);
+        apply_property(&mut style, "columns", "calc(-3)");
+        assert_eq!(style.column_count, Some(1));
+        assert_eq!(style.column_width, CssLength::Auto);
+    }
+
+    #[test]
+    fn container_columns_computed_comparison_applies_through_cascade_and_cssom() {
+        let doc = crate::tests::harness::parse_and_layout(r#"<!doctype html><style>
+            html { font-size: 20px; }
+            .panel { font-size: 24px; columns: 40px 3; width: 180px; }
+            .panel { column-width: 10% !important; }
+            .other { columns: 41px 3; }
+            #zero { columns: calc(-1em) calc(-2); }
+            .target { color: red; }
+            @container style((columns: calc(2.5) 2rem) and (column-width: 5vw)) {
+                .target { color: green; }
+            }
+            @container style(columns: 0px 1) { #zero-target { color: green; } }
+            @container style(columns: 2) { .target { color: blue; } }
+            @container style(columns: 20px 20px) { .target { color: blue; } }
+            @container style(column-width: -1px) { .target { color: blue; } }
+            </style><div id=panel class=panel><div id=target class=target>x</div></div>
+            <div class="panel other"><div id=other class=target>x</div></div>
+            <div id=zero><div id=zero-target class=target>x</div></div>"#, 800.0);
+        for (id, expected) in [("#target", Color::rgb(0, 128, 0)),
+            ("#other", Color::rgb(255, 0, 0)), ("#zero-target", Color::rgb(0, 128, 0))] {
+            assert_eq!(crate::dom::query_selector(&doc.root, id).unwrap().style.color, expected, "{id}");
+        }
+        let panel = doc.get_element_by_id("panel").unwrap();
+        assert_eq!(doc.computed_style_property_current(panel, "column-width"), "40px");
+        assert_eq!(doc.computed_style_property_current(panel, "column-count"), "3");
+        let zero = doc.get_element_by_id("zero").unwrap();
+        assert_eq!(doc.computed_style_property_current(zero, "column-width"), "0px");
+        let mut style = ComputedStyle::default();
+        style.font_size = CssLength::Px(24.0);
+        assert!(matches(&style, "style(columns: initial)"));
+        assert!(matches(&style, "style(columns: auto auto)"));
+        apply_property(&mut style, "columns", "2rem calc(2.5)");
+        assert!(matches(&style, "style(columns: 3 40px)"));
+        assert!(!matches(&style, "style(columns: 3)"));
+        assert!(!matches(&style, "style(columns: 40px)"));
+    }
+
+    #[test]
+    fn container_style_shorthands_compare_each_computed_longhand() {
+        let mut style = ComputedStyle::default();
+        style.font_size = CssLength::Px(24.0);
+        for (property, value) in [
+            ("color", "red"), ("background-color", "blue"),
+            ("margin", "24px 40px"), ("padding", "10% 2px 3px 4px"),
+            ("border", "2px solid red"), ("border-radius", "12px 24px / 4px 8px"),
+            ("gap", "24px 40px"), ("flex", "1 2 40px"),
+            ("flex-flow", "column wrap"), ("overflow", "hidden visible"),
+            ("place-items", "center start"), ("columns", "20px 2"),
+            ("inset", "1px 2px 3px 4px"), ("list-style", "square inside none"),
+            ("font-weight", "bold"),
+        ] {
+            apply_property(&mut style, property, value);
+        }
+        finalize_current_color(&mut style);
+        finalize_logical(&mut style);
+        finalize_overflow_axes(&mut style);
+        for condition in [
+            "style(margin: 1em 2rem)", "style(padding: 10% 2px 3px 4px)",
+            "style(border: calc(1px + 1px) solid currentColor)",
+            "style(border-radius: .5em 1em / 4px 8px)",
+            "style(gap: 1em 2rem)", "style(flex-basis: 2rem)",
+            "style(overflow: hidden auto)", "style(overflow: hidden visible)",
+            "style(inset: 1px 2px 3px 4px)", "style(font-size: 1em)",
+            "style(font-weight: 700)", "style(color: rgb(255, 0, 0))",
+            "style(not (margin: 24px))",
+            "style((margin: 1em 2rem) and (border-color: red))",
+        ] {
+            assert!(matches(&style, condition), "{condition}");
+        }
+        for condition in [
+            "style(margin: 24px)", "style(padding: 0)",
+            "style(border: solid red)", "style(border: 2px dashed red)",
+            "style(flex-flow: column)", "style(place-items: center)",
+            "style(margin: 1px 2px 3px 4px 5px)", "style(margin: -1%)",
+            "style(padding: -1px)", "style(overflow: hidden banana)",
+            "style(margin: revert)", "style(margin: revert-layer)",
+            "style(unknown-property: red)", "style(font: 24px serif)",
+            "style(flex-flow: column column)", "style(columns: 20px 20px)",
+            "style(list-style: inside outside)", "style(place-items: center center center)",
+            "style(line-height: 1.5)", "style(min-width: 0px)",
+            "style(font-size: 100%)", "style(font-size: larger)",
+            "style(font-weight: 700.5)", "style(flex-grow: 1.0000005)",
+        ] {
+            assert!(!matches(&style, condition), "{condition}");
+        }
+        apply_property(&mut style, "margin", "initial");
+        assert!(matches(&style, "style(margin: initial)"));
+        assert!(matches(&style, "style(margin: unset)"));
+        // The border shorthand also resets all border-image longhands.
+        apply_property(&mut style, "border-image-source", "url(image.png)");
+        assert!(!matches(&style, "style(border: 2px solid red)"));
+    }
+
+    #[test]
+    fn container_style_shorthand_comparison_applies_through_document_cascade() {
+        let doc = crate::tests::harness::parse_and_layout(r#"<!doctype html>
+            <style>
+                html { font-size: 20px; }
+                .outer { font-size: 24px; width: 100px; color: blue;
+                    margin: 24px 40px; padding: 10%; border: 2px solid blue;
+                    --spacing: 1em 2rem; }
+                .other { margin-bottom: 25px; }
+                .target { font-size: 7px; color: red; background: red; }
+                @container style((margin: var(--spacing)) and (padding: 10%)) {
+                    .target { color: green; }
+                }
+                @container style(border: 2px solid currentColor) {
+                    .target { background: green; }
+                }
+                @container style(padding: 0px) { .target { color: blue; } }
+            </style>
+            <div class=outer><div id=target class=target>x</div></div>
+            <div class="outer other"><div id=other class=target>x</div></div>"#, 800.0);
+        let target = crate::dom::query_selector(&doc.root, "#target").unwrap();
+        let other = crate::dom::query_selector(&doc.root, "#other").unwrap();
+        assert_eq!(target.style.color, Color::rgb(0, 128, 0));
+        assert_eq!(target.style.background_color, Color::rgb(0, 128, 0));
+        assert_eq!(other.style.color, Color::rgb(255, 0, 0));
+        assert_eq!(other.style.background_color, Color::rgb(0, 128, 0));
+    }
+
+    #[test]
+    fn container_size_thresholds_reject_mixed_percent_math() {
+        for condition in [
+            "(min-width: calc(1px + 50%))", "(width > calc(1px + 50%))",
+            "(calc(1px + 50%) < width)", "(0px < width < calc(1000px + 50%))",
+            "(width > calc(0% + 1px))", "(width > min(1px, 10%))",
+        ] {
+            assert!(!evaluate_container(condition, 100.0, 80.0), "{condition}");
+        }
+        assert!(evaluate_container("(width > calc(1px + 50px))", 100.0, 80.0));
+        let doc = crate::tests::harness::parse_and_layout(r#"<!doctype html><style>
+            #panel { container-type: inline-size; width: 100px; }
+            #target { color: red; }
+            @container (width > calc(1px + 50%)) { #target { color: green; } }
+            </style><div id=panel><div id=target>x</div></div>"#, 800.0);
+        assert_eq!(crate::dom::query_selector(&doc.root, "#target").unwrap().style.color,
+            Color::rgb(255, 0, 0));
+    }
+}

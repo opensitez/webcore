@@ -7,6 +7,118 @@ use crate::types::*;
 
 // ─── Apply presentational attributes ───────────────────────────────────────
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum HtmlDimension {
+    Length(f32),
+    Percentage(f32),
+}
+
+impl HtmlDimension {
+    pub(crate) fn css_length(self) -> CssLength {
+        match self {
+            Self::Length(value) => CssLength::Px(value),
+            Self::Percentage(value) => CssLength::Percent(value),
+        }
+    }
+}
+
+/// HTML's dimension-value algorithm differs from CSS numbers: digit prefix,
+/// optional fraction, then an immediately adjacent percent sign.
+pub(crate) fn parse_html_dimension(value: &str) -> Option<HtmlDimension> {
+    let bytes = value.as_bytes();
+    let mut index = 0;
+    while bytes.get(index).is_some_and(|byte| matches!(byte, b' ' | b'\t' | b'\n' | b'\r' | 12)) {
+        index += 1;
+    }
+    if !bytes.get(index).is_some_and(u8::is_ascii_digit) {
+        return None;
+    }
+    let mut number = 0.0f64;
+    while let Some(byte) = bytes.get(index).filter(|byte| byte.is_ascii_digit()) {
+        number = number * 10.0 + (byte - b'0') as f64;
+        index += 1;
+    }
+    if bytes.get(index) == Some(&b'.') {
+        index += 1;
+        let mut divisor = 10.0f64;
+        while let Some(byte) = bytes.get(index).filter(|byte| byte.is_ascii_digit()) {
+            number += (byte - b'0') as f64 / divisor;
+            divisor *= 10.0;
+            index += 1;
+        }
+    }
+    let number = number.min(f32::MAX as f64) as f32;
+    Some(if bytes.get(index) == Some(&b'%') {
+        HtmlDimension::Percentage(number)
+    } else {
+        HtmlDimension::Length(number)
+    })
+}
+
+pub(crate) fn uses_replaced_dimension_hints(node: &WebCore) -> bool {
+    matches!(node.tag.as_str(), "img" | "video" | "embed" | "iframe" | "object")
+        || node.tag == "input" && node.attributes.get("type")
+            .is_some_and(|kind| kind.eq_ignore_ascii_case("image"))
+}
+
+#[derive(Default)]
+struct ReplacedDimensionHints {
+    width: Option<CssLength>,
+    height: Option<CssLength>,
+    ratio: Option<(f32, f32)>,
+}
+
+impl ReplacedDimensionHints {
+    fn apply(self, style: &mut ComputedStyle) {
+        if let Some(width) = self.width { style.width = width; }
+        if let Some(height) = self.height { style.height = height; }
+        if let Some(ratio) = self.ratio {
+            crate::css::property_defs::set_aspect_ratio(style, true, Some(ratio));
+        }
+    }
+}
+
+fn replaced_dimension_hints(node: &WebCore) -> ReplacedDimensionHints {
+    if node.tag == "canvas" {
+        if let Some((width, height)) = node.attributes.get("width")
+            .and_then(|value| crate::html::forms::parse_non_negative_integer(value))
+            .zip(node.attributes.get("height")
+                .and_then(|value| crate::html::forms::parse_non_negative_integer(value)))
+        {
+            return ReplacedDimensionHints { ratio: Some((width as f32, height as f32)), ..Default::default() };
+        }
+        return ReplacedDimensionHints::default();
+    }
+    if !uses_replaced_dimension_hints(node) {
+        return ReplacedDimensionHints::default();
+    }
+    let (width, height) = if node.tag == "img" && let Some(source) = &node.selected_source_dimensions {
+        (source.width.clone(), source.height.clone())
+    } else {
+        let dimension = |name| node.attributes.get(name)
+            .and_then(|value| parse_html_dimension(value)).map(HtmlDimension::css_length);
+        (dimension("width"), dimension("height"))
+    };
+    let mut hints = ReplacedDimensionHints { width, height, ratio: None };
+    if (matches!(node.tag.as_str(), "img" | "video") || node.tag == "input")
+        && let (Some(CssLength::Px(width)), Some(CssLength::Px(height))) = (&hints.width, &hints.height)
+    {
+        hints.ratio = Some((*width, *height));
+    }
+    hints
+}
+
+pub(crate) fn apply_replaced_dimension_hints(style: &mut ComputedStyle, node: &WebCore) {
+    replaced_dimension_hints(node).apply(style);
+}
+
+pub(crate) fn apply_replaced_dimension_attributes(node: &mut WebCore) {
+    let hints = replaced_dimension_hints(node);
+    if hints.width.is_some() || hints.height.is_some() || hints.ratio.is_some() {
+        hints.apply(std::sync::Arc::make_mut(&mut node.style));
+    }
+}
+
 pub(crate) fn supports_dimension_presentational_hint(tag: &str, attr: &str) -> bool {
     let tag = tag.to_ascii_lowercase();
     let attr = attr.to_ascii_lowercase();
@@ -17,7 +129,6 @@ pub(crate) fn supports_dimension_presentational_hint(tag: &str, attr: &str) -> b
                 | "embed"
                 | "iframe"
                 | "img"
-                | "input"
                 | "object"
                 | "svg"
                 | "table"
@@ -33,7 +144,6 @@ pub(crate) fn supports_dimension_presentational_hint(tag: &str, attr: &str) -> b
                 | "embed"
                 | "iframe"
                 | "img"
-                | "input"
                 | "object"
                 | "svg"
                 | "table"
@@ -46,9 +156,37 @@ pub(crate) fn supports_dimension_presentational_hint(tag: &str, attr: &str) -> b
     }
 }
 
+pub(crate) fn presentational_align_property(node: &WebCore, value: &str) -> Option<(&'static str, &'static str)> {
+    let value = value.trim().to_ascii_lowercase();
+    if node.tag == "input" && !node.attributes.get("type").is_some_and(|kind| kind.eq_ignore_ascii_case("image")) {
+        return None;
+    }
+    if matches!(node.tag.as_str(), "img" | "input" | "embed" | "object" | "iframe") {
+        return match value.as_str() {
+            "left" => Some(("float", "left")),
+            "right" => Some(("float", "right")),
+            "top" => Some(("vertical-align", "top")),
+            "middle" | "center" => Some(("vertical-align", "middle")),
+            "bottom" => Some(("vertical-align", "bottom")),
+            "baseline" => Some(("vertical-align", "baseline")),
+            "texttop" => Some(("vertical-align", "text-top")),
+            "absmiddle" | "abscenter" => Some(("vertical-align", "middle")),
+            _ => None,
+        };
+    }
+    match value.as_str() {
+        "left" => Some(("text-align", "left")),
+        "right" => Some(("text-align", "right")),
+        "center" => Some(("text-align", "center")),
+        "justify" => Some(("text-align", "justify")),
+        _ => None,
+    }
+}
+
 pub(crate) fn apply_presentational_attrs(node: &mut WebCore) {
     let attrs = node.attributes.clone();
     let tag = node.tag.clone();
+    apply_replaced_dimension_attributes(node);
 
     // Translate body `text` attribute to `color` attribute so the cascade picks it up
     if tag == "body" {
@@ -71,29 +209,11 @@ pub(crate) fn apply_presentational_attrs(node: &mut WebCore) {
     ordered_attrs.sort_by(|a, b| a.0.cmp(b.0));
     for (attr, val) in ordered_attrs {
         match attr.as_str() {
-            "align" => match val.as_str() {
-                "center" => apply_property(
-                    std::sync::Arc::make_mut(&mut node.style),
-                    "text-align",
-                    "center",
-                ),
-                "right" => apply_property(
-                    std::sync::Arc::make_mut(&mut node.style),
-                    "text-align",
-                    "right",
-                ),
-                "left" => apply_property(
-                    std::sync::Arc::make_mut(&mut node.style),
-                    "text-align",
-                    "left",
-                ),
-                "justify" => apply_property(
-                    std::sync::Arc::make_mut(&mut node.style),
-                    "text-align",
-                    "justify",
-                ),
-                _ => {}
-            },
+            "align" => {
+                if let Some((property, value)) = presentational_align_property(node, val) {
+                    apply_property(std::sync::Arc::make_mut(&mut node.style), property, value);
+                }
+            }
             "valign" => match val.as_str() {
                 "top" => apply_property(
                     std::sync::Arc::make_mut(&mut node.style),
@@ -125,7 +245,7 @@ pub(crate) fn apply_presentational_attrs(node: &mut WebCore) {
             "text" if tag == "body" => {
                 // handled above by translating to `color` attribute
             }
-            "width" if supports_dimension_presentational_hint(&tag, "width") => {
+            "width" if supports_dimension_presentational_hint(&tag, "width") && !uses_replaced_dimension_hints(node) => {
                 let clean = val.trim().trim_end_matches(';').trim();
                 if clean.ends_with('%') {
                     apply_property(std::sync::Arc::make_mut(&mut node.style), "width", clean);
@@ -140,7 +260,7 @@ pub(crate) fn apply_presentational_attrs(node: &mut WebCore) {
                     }
                 }
             }
-            "height" if supports_dimension_presentational_hint(&tag, "height") => {
+            "height" if supports_dimension_presentational_hint(&tag, "height") && !uses_replaced_dimension_hints(node) => {
                 let clean = val.trim().trim_end_matches(';').trim();
                 if clean.ends_with('%') {
                     apply_property(std::sync::Arc::make_mut(&mut node.style), "height", clean);

@@ -29,6 +29,10 @@ pub mod temporal;
 pub mod tokenizer;
 pub mod validity;
 
+#[cfg(test)]
+#[path = "../tests/test_head_noscript.rs"]
+mod head_noscript_tests;
+
 pub use arena_wiring::*;
 pub use charset::*;
 pub use default_display::*;

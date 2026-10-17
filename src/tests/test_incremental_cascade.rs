@@ -8,6 +8,96 @@ use crate::html::parse_html;
 use std::collections::HashSet;
 
 #[test]
+fn svg_color_hint_resolves_variables_before_author_rules() {
+    let mut renderer = crate::Renderer::new();
+    let mut doc = renderer.load_html("<style>body{--ink:255,255,255;color:#111}svg{fill:currentColor}#override{color:blue}</style><svg id=hint color='rgb(var(--ink, 17,17,17))'><path d='M0 0H24V24H0Z'/></svg><svg id=fallback color='rgb(var(--missing, 255,0,0))'></svg><svg id=override color='rgb(var(--ink))'></svg>", 400.0);
+    for (id, expected) in [("hint", crate::Color::WHITE), ("fallback", crate::Color::rgb(255,0,0)), ("override", crate::Color::rgb(0,0,255))] {
+        let node = doc.get_node(doc.get_element_by_id(id).unwrap()).unwrap();
+        assert_eq!(node.style.color, expected, "{id}");
+        assert_eq!(node.style.svg_fill, Some(expected), "{id}");
+    }
+    let body = doc.get_elements_by_tag_name("body")[0];
+    doc.set_attribute(body, "style", "--ink:0,128,0");
+    renderer.layout_engine().layout(&mut doc, 400.0);
+    let hint = doc.get_node(doc.get_element_by_id("hint").unwrap()).unwrap();
+    assert_eq!(hint.style.color, crate::Color::rgb(0,128,0));
+    assert_eq!(hint.style.svg_fill, Some(crate::Color::rgb(0,128,0)));
+}
+
+#[test]
+fn svg_variable_color_hint_paints_contrasting_arrow() {
+    let mut renderer = crate::Renderer::new();
+    let mut doc = renderer.load_html_vp("<style>body{margin:0;--ink:255,255,255;color:#111;background:#111}svg{display:block;fill:currentColor}</style><svg width=24 height=24 color='rgb(var(--ink,17,17,17))' viewBox='0 0 24 24'><path d='M4 11H16L11 6L12.4 4.6L20 12L12.4 19.4L11 18L16 13H4Z'/></svg>", 24.0, 24.0);
+    let mut pixels = tiny_skia::Pixmap::new(24, 24).unwrap();
+    renderer.render(&mut doc, &mut pixels, 1.0);
+    let center = pixels.pixel(10, 12).unwrap();
+    assert_eq!((center.red(), center.green(), center.blue(), center.alpha()), (255, 255, 255, 255));
+    let corner = pixels.pixel(0, 0).unwrap();
+    assert_eq!((corner.red(), corner.green(), corner.blue()), (17, 17, 17));
+}
+
+#[test]
+fn shared_leaf_alignment_safety_change_invalidates_both_siblings() {
+    let mut doc = parse_html("<style>#box{position:relative;display:flex;width:120px;height:80px}.child{position:absolute;width:160px;height:100px;align-self:center}</style><div id=box><div class=child></div><div class=child></div></div>");
+    let mut engine = crate::layout::LayoutEngine::new();
+    engine.layout(&mut doc, 400.0);
+    let parent_id = doc.get_element_by_id("box").unwrap();
+    {
+        let parent = doc.get_box_by_id_mut(parent_id).unwrap();
+        for child in &mut parent.children {
+            child.layout.layout_dirty = false;
+            child.layout.intrinsic_dirty = false;
+        }
+    }
+    // Keep this sheet context-free so the serial leaf-sharing path is exercised.
+    let mut sheet = crate::css::Stylesheet::default();
+    for rule in crate::css::parse_stylesheet("div{display:block}#box{position:relative;display:flex;width:120px;height:80px}.child{position:absolute;width:160px;height:100px;align-self:safe center}").unwrap() {
+        sheet.add_rule(rule);
+    }
+    sheet.rebuild_index();
+    let empty = HashSet::new();
+    apply_cascade_vp_hover(&mut doc.root, &sheet, None, 16.0, 400.0, 600.0, 0, false, &empty);
+    let parent = doc.get_node(parent_id).unwrap();
+    assert!(std::sync::Arc::ptr_eq(&parent.children[0].style, &parent.children[1].style), "exercise shared leaf style reuse");
+    for child in &parent.children {
+        assert!(child.layout.layout_dirty, "a safety-only shared style update changes geometry");
+    }
+    engine.layout(&mut doc, 400.0);
+    let parent = doc.get_node(parent_id).unwrap();
+    for child in &parent.children {
+        assert_eq!(child.layout.border_rect.y, parent.layout.content_rect.y);
+    }
+}
+
+#[test]
+fn hover_alignment_safety_change_invalidates_geometry_and_restores_it() {
+    for position in ["", "position:absolute;"] {
+        let mut doc = parse_html(&format!("<style>#box{{position:relative;display:flex;align-items:center;width:120px;height:80px}}#box:hover{{align-items:safe center}}#child{{{position}width:20px;height:100px;flex:none}}</style><div id=box><div id=child></div></div>"));
+        let mut engine = crate::layout::LayoutEngine::new();
+        engine.layout(&mut doc, 400.0);
+        engine.layout(&mut doc, 400.0);
+        clear_cascade_dirty(&mut doc.root);
+        let empty = HashSet::new();
+        let target = doc.get_element_by_id("box").unwrap();
+        let hovered = build_hover_chain(&doc.root, target);
+        let mut previous = empty.clone();
+        // Parent overflow safety affects flex items, not abspos static positioning.
+        let safe_y = if position.is_empty() { 0.0 } else { -10.0 };
+        for (next, expected) in [(&hovered, safe_y), (&empty, -10.0), (&hovered, safe_y)] {
+            mark_hover_dirty(&mut doc.root, &doc.stylesheet, &previous, next, false, &empty);
+            apply_cascade_incremental(&mut doc.root, &doc.stylesheet, None, 16.0, 400.0, 600.0, 0, false, next);
+            assert!(by_id(&doc.root, "box").unwrap().layout.layout_dirty, "safety changes geometry: {position}");
+            engine.layout(&mut doc, 400.0);
+            let parent = by_id(&doc.root, "box").unwrap().layout.content_rect;
+            let child = by_id(&doc.root, "child").unwrap().layout.border_rect;
+            assert_eq!(child.y - parent.y, expected, "{position}");
+            clear_cascade_dirty(&mut doc.root);
+            previous = next.clone();
+        }
+    }
+}
+
+#[test]
 fn hover_late_mixed_sibling_keeps_nth_of_type_position() {
     let mut html = String::from(
         "<html><head><style>span:nth-of-type(151):hover { color: red; }</style></head><body><div>",

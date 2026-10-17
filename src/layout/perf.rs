@@ -85,8 +85,79 @@ impl PerfCounters {
 // Thread-local perf tracking state. A `//` comment, not `///`: a doc comment
 // on a macro invocation is silently dropped, which is what the warning says.
 thread_local! {
+    static PERF_ENABLED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static PERF: RefCell<PerfState> = RefCell::new(PerfState::default());
     static HOT_NODES: RefCell<HashMap<(&'static str, u32), HotNode>> = RefCell::new(HashMap::new());
+    static SELF_SPANS: RefCell<SelfSpanStack> = RefCell::new(SelfSpanStack::default());
+    static SELF_HOT_NODES: RefCell<HashMap<(u64, &'static str, u32), HotNode>> = RefCell::new(HashMap::new());
+}
+
+const MAX_SELF_SPANS: usize = 2048;
+static LAYOUT_SELF_ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+
+fn layout_self_enabled() -> bool {
+    *LAYOUT_SELF_ENABLED.get_or_init(|| std::env::var_os("WEBCORE_PROFILE_LAYOUT_SELF")
+        .as_deref() == Some(std::ffi::OsStr::new("1")))
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct SelfSpanToken { epoch: u64, id: u64 }
+
+struct SelfSpanFrame {
+    token: SelfSpanToken,
+    children: Duration,
+    valid: bool,
+}
+
+#[derive(Default)]
+struct SelfSpanStack {
+    frames: Vec<SelfSpanFrame>,
+    next_id: u64,
+}
+
+impl SelfSpanStack {
+    fn enter(&mut self, epoch: u64) -> Option<SelfSpanToken> {
+        if self.frames.last().is_some_and(|frame| frame.token.epoch != epoch) {
+            self.frames.clear();
+        }
+        if self.frames.len() >= MAX_SELF_SPANS {
+            for frame in &mut self.frames { frame.valid = false; }
+            return None;
+        }
+        let Some(id) = self.next_id.checked_add(1) else {
+            self.frames.clear();
+            return None;
+        };
+        self.next_id = id;
+        let token = SelfSpanToken { epoch, id };
+        self.frames.push(SelfSpanFrame { token, children: Duration::ZERO, valid: true });
+        Some(token)
+    }
+
+    fn finish(&mut self, token: SelfSpanToken, elapsed: Duration) -> Option<Duration> {
+        let last = self.frames.last()?;
+        // A retired old-epoch guard must not damage a new request's stack.
+        if last.token.epoch != token.epoch { return None; }
+        if last.token != token {
+            self.frames.clear();
+            return None;
+        }
+        let frame = self.frames.pop()?;
+        let exclusive = frame.valid.then(|| elapsed.checked_sub(frame.children)).flatten();
+        if frame.valid && exclusive.is_none() {
+            for frame in &mut self.frames { frame.valid = false; }
+        }
+        if let Some(parent) = self.frames.last_mut() {
+            parent.children = parent.children.saturating_add(elapsed);
+        }
+        exclusive
+    }
+}
+
+fn start_self_span_with(enabled: bool, epoch: impl FnOnce() -> u64,
+    enter: impl FnOnce(u64) -> Option<SelfSpanToken>) -> Option<SelfSpanToken> {
+    if !enabled { return None; }
+    enter(epoch())
 }
 
 struct HotNode {
@@ -95,18 +166,39 @@ struct HotNode {
     max: Duration,
 }
 
+impl HotNode {
+    fn add(&mut self, elapsed: Duration) {
+        self.calls += 1;
+        self.total += elapsed;
+        self.max = self.max.max(elapsed);
+    }
+}
+
+fn ranked_self_nodes(nodes: HashMap<(u64, &'static str, u32), HotNode>, epoch: u64)
+    -> Vec<((u64, &'static str, u32), HotNode)> {
+    let mut entries: Vec<_> = nodes.into_iter()
+        .filter(|((source_epoch, _, _), _)| *source_epoch == epoch).collect();
+    entries.sort_unstable_by_key(|(_, node)| std::cmp::Reverse(node.total));
+    entries.truncate(20);
+    entries
+}
+
 pub struct LayoutNodeSpan {
     kind: &'static str,
     node_id: u32,
     started: Option<Instant>,
+    self_token: Option<SelfSpanToken>,
 }
 
 pub fn node_span(kind: &'static str, node_id: u32) -> LayoutNodeSpan {
     let started = crate::profile::is_enabled().then(Instant::now);
+    let self_token = start_self_span_with(started.is_some() && layout_self_enabled(),
+        crate::profile::epoch, |epoch| SELF_SPANS.with(|stack| stack.borrow_mut().enter(epoch)));
     LayoutNodeSpan {
         kind,
         node_id,
         started,
+        self_token,
     }
 }
 
@@ -123,10 +215,17 @@ impl Drop for LayoutNodeSpan {
                     total: Duration::ZERO,
                     max: Duration::ZERO,
                 });
-            entry.calls += 1;
-            entry.total += elapsed;
-            entry.max = entry.max.max(elapsed);
+            entry.add(elapsed);
         });
+        if let Some(token) = self.self_token
+            && let Some(exclusive) = SELF_SPANS.with(|stack| stack.borrow_mut().finish(token, elapsed))
+        {
+            SELF_HOT_NODES.with(|nodes| {
+                nodes.borrow_mut().entry((token.epoch, self.kind, self.node_id))
+                    .or_insert_with(|| HotNode { calls: 0, total: Duration::ZERO, max: Duration::ZERO })
+                    .add(exclusive);
+            });
+        }
     }
 }
 
@@ -149,33 +248,52 @@ pub fn flush_hot_nodes() {
             crate::profile::record_resource_for(epoch, kind, &label, "inclusive", 0, node.total);
         }
     });
+    if layout_self_enabled() {
+        SELF_HOT_NODES.with(|nodes| {
+            let entries = ranked_self_nodes(std::mem::take(&mut *nodes.borrow_mut()), epoch);
+            for ((source_epoch, kind, id), node) in entries {
+                let label = format!("node:{id} calls:{} max:{:.1}ms", node.calls, node.max.as_secs_f64() * 1000.0);
+                crate::profile::record_resource_for(source_epoch, kind, &label, "self", 0, node.total);
+            }
+        });
+    }
 }
 
 #[derive(Default)]
 struct PerfState {
-    enabled: bool,
     counters: PerfCounters,
     phase_start: Option<Instant>,
 }
 
 /// Enable performance tracking for the current thread.
 pub fn enable() {
-    PERF.with(|p| p.borrow_mut().enabled = true);
+    PERF_ENABLED.with(|enabled| enabled.set(true));
 }
 
 /// Disable performance tracking.
 pub fn disable() {
-    PERF.with(|p| p.borrow_mut().enabled = false);
+    PERF_ENABLED.with(|enabled| enabled.set(false));
+    PERF.with(|p| {
+        let mut state = p.borrow_mut();
+        state.phase_start = None;
+    });
 }
 
 /// Is tracking enabled?
 pub fn is_enabled() -> bool {
-    PERF.with(|p| p.borrow().enabled)
+    PERF_ENABLED.with(std::cell::Cell::get)
 }
 
 /// Reset counters for a new frame.
 pub fn reset() {
-    HOT_NODES.with(|nodes| nodes.borrow_mut().clear());
+    if crate::profile::is_enabled() {
+        HOT_NODES.with(|nodes| nodes.borrow_mut().clear());
+        if layout_self_enabled() {
+            SELF_HOT_NODES.with(|nodes| nodes.borrow_mut().clear());
+            SELF_SPANS.with(|stack| stack.borrow_mut().frames.clear());
+        }
+    }
+    if !is_enabled() { return; }
     PERF.with(|p| {
         let mut s = p.borrow_mut();
         s.counters = PerfCounters::default();
@@ -189,16 +307,16 @@ pub fn counters() -> PerfCounters {
 
 /// Start timing a phase.
 pub fn start_phase() {
+    if !is_enabled() { return; }
     PERF.with(|p| {
         let mut s = p.borrow_mut();
-        if s.enabled {
-            s.phase_start = Some(Instant::now());
-        }
+        s.phase_start = Some(Instant::now());
     });
 }
 
 /// End timing and add to cascade_ms.
 pub fn end_cascade() {
+    if !is_enabled() { return; }
     PERF.with(|p| {
         let mut s = p.borrow_mut();
         if let Some(start) = s.phase_start.take() {
@@ -209,6 +327,7 @@ pub fn end_cascade() {
 
 /// End timing and add to layout_ms.
 pub fn end_layout() {
+    if !is_enabled() { return; }
     PERF.with(|p| {
         let mut s = p.borrow_mut();
         if let Some(start) = s.phase_start.take() {
@@ -219,6 +338,7 @@ pub fn end_layout() {
 
 /// End timing and add to display_list_ms.
 pub fn end_display_list() {
+    if !is_enabled() { return; }
     PERF.with(|p| {
         let mut s = p.borrow_mut();
         if let Some(start) = s.phase_start.take() {
@@ -229,6 +349,7 @@ pub fn end_display_list() {
 
 /// End timing and add to paint_ms.
 pub fn end_paint() {
+    if !is_enabled() { return; }
     PERF.with(|p| {
         let mut s = p.borrow_mut();
         if let Some(start) = s.phase_start.take() {
@@ -239,39 +360,35 @@ pub fn end_paint() {
 
 /// Record a layout_box call.
 pub fn record_layout_call() {
+    if !is_enabled() { return; }
     PERF.with(|p| {
         let mut s = p.borrow_mut();
-        if s.enabled {
-            s.counters.layout_calls += 1;
-        }
+        s.counters.layout_calls += 1;
     });
 }
 
 /// Record a layout_box skip (cache hit).
 pub fn record_layout_skip() {
+    if !is_enabled() { return; }
     PERF.with(|p| {
         let mut s = p.borrow_mut();
-        if s.enabled {
-            s.counters.layout_skipped += 1;
-        }
+        s.counters.layout_skipped += 1;
     });
 }
 
 /// Record a text measurement.
 pub fn record_text_measure(cache_hit: bool) {
+    if !is_enabled() { return; }
     PERF.with(|p| {
         let mut s = p.borrow_mut();
-        if s.enabled {
-            s.counters.text_measure_calls += 1;
-            if cache_hit {
-                s.counters.text_cache_hits += 1;
-            }
-        }
+        s.counters.text_measure_calls += 1;
+        if cache_hit { s.counters.text_cache_hits += 1; }
     });
 }
 
 /// Set node/rule counts.
 pub fn set_counts(nodes: u32, rules: u32) {
+    if !is_enabled() { return; }
     PERF.with(|p| {
         let mut s = p.borrow_mut();
         s.counters.node_count = nodes;
@@ -281,10 +398,178 @@ pub fn set_counts(nodes: u32, rules: u32) {
 
 /// Record max depth.
 pub fn record_depth(depth: u32) {
+    if !is_enabled() { return; }
     PERF.with(|p| {
         let mut s = p.borrow_mut();
         if depth > s.counters.max_depth {
             s.counters.max_depth = depth;
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn milliseconds(value: u64) -> Duration { Duration::from_millis(value) }
+
+    #[test]
+    fn layout_self_probe_nested_siblings_subtract_immediate_children_once() {
+        let mut stack = SelfSpanStack::default();
+        let root = stack.enter(7).unwrap();
+        let first = stack.enter(7).unwrap();
+        let grandchild = stack.enter(7).unwrap();
+        assert_eq!(stack.finish(grandchild, milliseconds(10)), Some(milliseconds(10)));
+        assert_eq!(stack.finish(first, milliseconds(70)), Some(milliseconds(60)));
+        let sibling = stack.enter(7).unwrap();
+        assert_eq!(stack.finish(sibling, milliseconds(20)), Some(milliseconds(20)));
+        assert_eq!(stack.finish(root, milliseconds(100)), Some(milliseconds(10)));
+        assert!(stack.frames.is_empty());
+    }
+
+    #[test]
+    fn layout_self_probe_same_owner_kind_and_repeated_totals_max() {
+        let mut stack = SelfSpanStack::default();
+        let mut nodes = HashMap::new();
+        for (outer_ms, inner_ms) in [(100, 70), (50, 40)] {
+            let outer = stack.enter(7).unwrap();
+            let inner = stack.enter(7).unwrap();
+            for (token, elapsed, kind) in [(inner, inner_ms, "intrinsic"), (outer, outer_ms, "layout-box")] {
+                let exclusive = stack.finish(token, milliseconds(elapsed)).unwrap();
+                nodes.entry((7, kind, 42)).or_insert_with(|| HotNode {
+                    calls: 0, total: Duration::ZERO, max: Duration::ZERO,
+                }).add(exclusive);
+            }
+        }
+        let intrinsic = &nodes[&(7, "intrinsic", 42)];
+        assert_eq!((intrinsic.calls, intrinsic.total, intrinsic.max), (2, milliseconds(110), milliseconds(70)));
+        let outer = &nodes[&(7, "layout-box", 42)];
+        assert_eq!((outer.calls, outer.total, outer.max), (2, milliseconds(40), milliseconds(30)));
+        // Identical owner/kind nested spans are still separate stack frames.
+        let outer = stack.enter(7).unwrap();
+        let inner = stack.enter(7).unwrap();
+        assert_eq!(stack.finish(inner, milliseconds(20)), Some(milliseconds(20)));
+        assert_eq!(stack.finish(outer, milliseconds(30)), Some(milliseconds(10)));
+    }
+
+    #[test]
+    fn layout_self_probe_epoch_and_reset_discard_stale_self() {
+        let mut stack = SelfSpanStack::default();
+        let old = stack.enter(7).unwrap();
+        let current = stack.enter(8).unwrap();
+        assert_eq!(stack.finish(old, milliseconds(100)), None);
+        assert_eq!(stack.finish(current, milliseconds(10)), Some(milliseconds(10)));
+        let old = stack.enter(8).unwrap();
+        stack.frames.clear();
+        assert_eq!(stack.finish(old, milliseconds(10)), None);
+        let mut nodes = HashMap::new();
+        nodes.insert((7, "intrinsic", 1), HotNode { calls: 1, total: milliseconds(100), max: milliseconds(100) });
+        nodes.insert((8, "intrinsic", 2), HotNode { calls: 1, total: milliseconds(3), max: milliseconds(3) });
+        let ranked = ranked_self_nodes(nodes, 8);
+        assert_eq!(ranked.len(), 1);
+        assert_eq!(ranked[0].0, (8, "intrinsic", 2));
+    }
+
+    #[test]
+    fn layout_self_probe_invalid_non_lifo_overflow_and_negative_cost_discard() {
+        let mut stack = SelfSpanStack::default();
+        let root = stack.enter(7).unwrap();
+        let child = stack.enter(7).unwrap();
+        assert_eq!(stack.finish(root, milliseconds(100)), None);
+        assert_eq!(stack.finish(child, milliseconds(20)), None);
+        let mut tokens = Vec::new();
+        for _ in 0..MAX_SELF_SPANS { tokens.push(stack.enter(7).unwrap()); }
+        assert!(stack.enter(7).is_none());
+        assert_eq!(stack.frames.len(), MAX_SELF_SPANS);
+        for token in tokens.into_iter().rev() { assert_eq!(stack.finish(token, milliseconds(1)), None); }
+        let root = stack.enter(7).unwrap();
+        let child = stack.enter(7).unwrap();
+        assert_eq!(stack.finish(child, milliseconds(20)), Some(milliseconds(20)));
+        assert_eq!(stack.finish(root, milliseconds(10)), None);
+        assert!(stack.frames.is_empty());
+    }
+
+    #[test]
+    fn layout_self_probe_disabled_skips_epoch_stack_and_storage() {
+        let mut stack = SelfSpanStack::default();
+        let accesses = std::cell::Cell::new(0);
+        assert!(start_self_span_with(false, || {
+            accesses.set(accesses.get() + 1);
+            panic!("disabled probe must not read an epoch or clock")
+        }, |epoch| {
+            accesses.set(accesses.get() + 1);
+            stack.enter(epoch)
+        }).is_none());
+        assert_eq!(accesses.get(), 0);
+        assert_eq!(stack.frames.capacity(), 0);
+        assert_eq!(stack.next_id, 0);
+    }
+
+    #[test]
+    fn layout_self_probe_six_wrappers_reveal_leaf_in_bounded_self_ranking() {
+        let mut stack = SelfSpanStack::default();
+        let mut wrappers = Vec::new();
+        let mut inclusive = HashMap::new();
+        let mut exclusive = HashMap::new();
+        for node in 1..=6 {
+            for kind in ["layout-box", "layout-flex", "flex-item-final", "flex-cold-reject"] {
+                wrappers.push((stack.enter(7).unwrap(), kind, node));
+            }
+        }
+        let leaf = stack.enter(7).unwrap();
+        let leaf_time = milliseconds(400);
+        assert_eq!(stack.finish(leaf, leaf_time), Some(leaf_time));
+        inclusive.insert(("intrinsic", 99), leaf_time);
+        exclusive.insert((7, "intrinsic", 99), HotNode { calls: 1, total: leaf_time, max: leaf_time });
+        for (index, (token, kind, node)) in wrappers.into_iter().rev().enumerate() {
+            let elapsed = milliseconds(401 + index as u64);
+            let own = stack.finish(token, elapsed).unwrap();
+            assert_eq!(own, milliseconds(1));
+            inclusive.insert((kind, node), elapsed);
+            exclusive.insert((7, kind, node), HotNode { calls: 1, total: own, max: own });
+        }
+        let mut inclusive: Vec<_> = inclusive.into_iter().collect();
+        inclusive.sort_unstable_by_key(|(_, elapsed)| std::cmp::Reverse(*elapsed));
+        assert!(!inclusive.iter().take(20).any(|(key, _)| *key == ("intrinsic", 99)));
+        let ranked = ranked_self_nodes(exclusive, 7);
+        assert_eq!(ranked.len(), 20);
+        assert_eq!(ranked[0].0, (7, "intrinsic", 99));
+        assert_eq!(ranked[0].1.total, leaf_time);
+    }
+
+    #[test]
+    fn disabled_layout_diagnostics_do_not_touch_counter_storage() {
+        disable();
+        // Holding the storage borrow proves every disabled call returns before
+        // touching it, not merely before updating a counter.
+        PERF.with(|storage| {
+            let _held = storage.borrow_mut();
+            start_phase();
+            end_cascade();
+            end_layout();
+            end_display_list();
+            end_paint();
+            record_layout_call();
+            record_layout_skip();
+            record_text_measure(true);
+            set_counts(10, 20);
+            record_depth(30);
+        });
+        enable();
+        reset();
+        record_layout_call();
+        record_layout_skip();
+        record_text_measure(true);
+        set_counts(10, 20);
+        record_depth(30);
+        let result = counters();
+        assert_eq!(result.layout_calls, 1);
+        assert_eq!(result.layout_skipped, 1);
+        assert_eq!(result.text_cache_hits, 1);
+        assert_eq!((result.node_count, result.rule_count, result.max_depth), (10, 20, 30));
+        start_phase();
+        disable();
+        end_layout();
+        assert_eq!(counters().layout_ms, 0.0);
+    }
 }

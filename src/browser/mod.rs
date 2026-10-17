@@ -6,8 +6,14 @@
 mod app;
 mod document;
 mod input;
+mod icons;
+mod newdownloads;
+mod history;
+mod address_suggestions;
+mod link_preview;
 
 pub use document::{BrowserDocument, DocumentRead, DocumentWrite};
+pub use icons::{BrowserIcon, PageIconLoader};
 
 use crate::PageLoadOptions;
 use std::sync::mpsc;
@@ -29,9 +35,15 @@ pub(super) enum BrowserCommand {
     Back,
     Forward,
     Reload,
+    Download(String, Option<String>),
+    SaveAs,
+    Downloads,
     NewTab,
+    NewWindow,
     ActivateTab(usize),
     CloseTab(usize),
+    WindowIcon(Option<BrowserIcon>),
+    TabIcon(usize, Option<BrowserIcon>),
     Inspector(bool),
     Debug(String, mpsc::Sender<String>),
     Close,
@@ -62,14 +74,36 @@ impl BrowserHandle {
     pub fn reload(&self) -> bool {
         self.send(BrowserCommand::Reload)
     }
+    /// Save a resource using the native file picker, without navigating.
+    pub fn download(&self, url: impl Into<String>, suggested_name: Option<String>) -> bool {
+        self.send(BrowserCommand::Download(url.into(), suggested_name))
+    }
+    pub fn save_as(&self) -> bool {
+        self.send(BrowserCommand::SaveAs)
+    }
+    pub fn show_downloads(&self) -> bool {
+        self.send(BrowserCommand::Downloads)
+    }
     pub fn new_tab(&self) -> bool {
         self.send(BrowserCommand::NewTab)
+    }
+    /// Open an independent native window in the existing browser event loop.
+    pub fn new_window(&self) -> bool {
+        self.send(BrowserCommand::NewWindow)
     }
     pub fn activate_tab(&self, index: usize) -> bool {
         self.send(BrowserCommand::ActivateTab(index))
     }
     pub fn close_tab(&self, index: usize) -> bool {
         self.send(BrowserCommand::CloseTab(index))
+    }
+    /// Override the native window icon. None restores the active page icon.
+    pub fn set_window_icon(&self, icon: Option<BrowserIcon>) -> bool {
+        self.send(BrowserCommand::WindowIcon(icon))
+    }
+    /// Override a tab's icon. None restores page discovery and the host fallback.
+    pub fn set_tab_icon(&self, index: usize, icon: Option<BrowserIcon>) -> bool {
+        self.send(BrowserCommand::TabIcon(index, icon))
     }
     pub fn show_inspector(&self, visible: bool) -> bool {
         self.send(BrowserCommand::Inspector(visible))
@@ -144,24 +178,33 @@ impl BrowserUrlOverrides {
 #[derive(Clone, Debug)]
 pub struct BrowserOptions {
     pub title: String,
+    /// Host window icon, independent of the page. Platform window-manager support varies.
+    pub window_icon: Option<BrowserIcon>,
+    /// Fallback for tabs that have no page icon or explicit tab override.
+    pub tab_icon: Option<BrowserIcon>,
     pub width: f32,
     pub height: f32,
     pub chrome: BrowserChrome,
     pub url_overrides: BrowserUrlOverrides,
     pub loading: PageLoadOptions,
     pub debug: BrowserDebugOptions,
+    /// Visited-history storage for native address completion. None is session-only.
+    pub history_path: Option<std::path::PathBuf>,
 }
 
 impl Default for BrowserOptions {
     fn default() -> Self {
         Self {
             title: "Webcore".into(),
+            window_icon: None,
+            tab_icon: None,
             width: 1280.0,
             height: 900.0,
             chrome: BrowserChrome::default(),
             url_overrides: BrowserUrlOverrides::default(),
             loading: PageLoadOptions::default(),
             debug: BrowserDebugOptions::default(),
+            history_path: history::default_path(),
         }
     }
 }
@@ -200,6 +243,12 @@ impl Browser {
 
     pub fn show_inspector(&mut self, visible: bool) {
         self.runtime.show_inspector(visible);
+    }
+    pub fn set_window_icon(&mut self, icon: Option<BrowserIcon>) {
+        self.runtime.set_window_icon(icon);
+    }
+    pub fn set_tab_icon(&mut self, index: usize, icon: Option<BrowserIcon>) -> bool {
+        self.runtime.handle().set_tab_icon(index, icon)
     }
 
     /// Own the window, input, browser UI, and page scheduling until it closes.

@@ -4,6 +4,120 @@ use crate::css::{AncestorInfo, AttrOp, Combinator, SelectorPart, parse_selector}
 use crate::types::*;
 
 #[test]
+fn filtered_nth_keeps_live_siblings_through_anonymous_layout_wrappers() {
+    for (content, selector) in [
+        ("<span id=first></span><div>Block</div><span id=last></span>",
+            "#last:nth-child(2 of :empty)"),
+        ("<span id=first><b></b></span><div>Block</div><span id=last><b></b></span>",
+            "#last:nth-child(2 of :has(> b))"),
+        ("<span id=first></span><div>Block</div><span id=last></span>",
+            "#first:nth-last-child(2 of :empty)"),
+        ("<span></span><span></span><div id=block>Block</div><span></span><span></span>",
+            "#block:nth-last-child(3 of span:nth-last-of-type(-n+2), div)"),
+    ] {
+        let html = format!("<!doctype html><section>{content}</section>");
+        let unlaid = crate::parse_html(&html);
+        assert_eq!(unlaid.query_selector_all(selector).len(), 1, "before: {selector}");
+        let mut renderer = crate::Renderer::new();
+        let mut doc = renderer.load_html(&html, 500.0);
+        for pass in 0..2 {
+            if pass != 0 {
+                doc.root.layout.layout_dirty = true;
+                renderer.layout_engine().layout(&mut doc, 500.0);
+            }
+            assert_eq!(doc.query_selector_all(selector).len(), 1, "after {pass}: {selector}");
+        }
+    }
+}
+
+#[test]
+fn has_grammar_rejects_nested_relations_through_nonforgiving_wrappers() {
+    for source in [
+        "#anchor:has(+ .next:has(b))", ".a:has(.b:has(.c))",
+        ".a:has(:not(:has(b)))", ".a:has(:nth-child(1 of :has(b)))",
+        r".a:has(:h\61 s(b))", ".a:has(.ok, .b:has(b))",
+        ".a:has(::before)", ".a:has(:not(::after))",
+        ".a:has(:host(:has(b)))", ".a:has(:host-context(:has(b)))",
+    ] {
+        assert!(!parse_selector(source).valid, "{source}");
+    }
+    for source in [".a:has(b):has(i)", ".a:not(:has(b))", ".a:is(:has(b),.ok)"] {
+        assert!(parse_selector(source).valid, "{source}");
+    }
+}
+
+#[test]
+fn nested_has_is_discarded_by_forgiving_lists_in_its_parse_context() {
+    let doc = crate::parse_html("<div id=anchor><div class=ok><b></b></div></div>");
+    for function in ["is", "where"] {
+        let empty = format!("#anchor:has(:{function}(:has(b)))");
+        assert!(parse_selector(&empty).valid, "{empty}");
+        assert!(doc.query_selector_all(&empty).is_empty(), "{empty}");
+        let mixed = format!("#anchor:has(:{function}(:has(b),.ok))");
+        assert!(parse_selector(&mixed).valid, "{mixed}");
+        assert_eq!(doc.query_selector_all(&mixed), vec![doc.get_element_by_id("anchor").unwrap()]);
+    }
+    assert!(doc.query_selector_all("#anchor:has([data-value=':has(b)'])").is_empty());
+    assert!(parse_selector("#anchor:has([data-value=':has(b)'])").valid);
+    for function in ["host", "host-context"] {
+        let parsed = parse_selector(&format!(".a:has(:{function}(:is(:has(b),.ok)))"));
+        assert!(parsed.valid);
+        assert_eq!(crate::html::serializer::serialize_selector(&parsed),
+            format!(".a:has(:{function}(:is(.ok)))"));
+    }
+}
+
+#[test]
+fn has_context_is_shared_by_rule_lists_and_selector_support_queries() {
+    let doc = crate::tests::harness::parse_and_layout(
+        "<style>#anchor{width:10px}#anchor,#anchor:has(+ .next:has(b)){width:20px}@supports selector(#anchor:has(+ .next:has(b))){#anchor{width:30px}}@supports selector(#anchor:has(:is(.ok,:has(b)))){#anchor{width:40px}}</style><div id=anchor><i class=ok></i></div><div class=next><b></b></div>",
+        400.0,
+    );
+    assert_eq!(crate::dom::query_selector(&doc.root,"#anchor").unwrap().layout.content_rect.w,10.0);
+}
+
+#[test]
+fn default_selector_follows_form_owner_and_tree_order() {
+    let doc = crate::parse_html(r#"
+        <button id=external form=first disabled>External first</button>
+        <form id=first><button id=later>Later</button><input type=submit id=last></form>
+        <form id=second><button type=button id=ordinary>Not submit</button>
+          <input type=IMAGE id=image><button id=after>Later</button></form>
+        <button id=unowned>No form</button>
+        <form id=third><button id=detached form=missing>No owner</button>
+          <button type=unknown id=invalidtype>Submit default</button></form>
+        <input type=text checked id=notcheck>
+        <input type=checkbox checked id=check><input type=radio checked id=radio>
+        <select><option selected id=option>Selected</option><option>Other</option></select>
+    "#);
+    let expected = ["external", "image", "invalidtype", "check", "radio", "option"]
+        .map(|id| doc.get_element_by_id(id).unwrap());
+    assert_eq!(doc.query_selector_all(":default"), expected);
+    assert_eq!(doc.implicit_submission_target(doc.get_element_by_id("first").unwrap()), None);
+    assert_eq!(doc.implicit_submission_target(doc.get_element_by_id("second").unwrap()),
+        doc.get_element_by_id("image"));
+    assert!(doc.query_selector_all("#later:default,#last:default,#ordinary:default,#unowned:default,#detached:default,#notcheck:default").is_empty());
+}
+
+#[test]
+fn default_selector_recascades_after_form_association_changes() {
+    let doc = crate::parse_html(r#"<style>:default { color:red }</style>
+        <button id=external form=first>External</button>
+        <form id=first><button id=inner>Inner</button></form>"#);
+    let mut frame = crate::frame::EngineFrame::new(doc, 500.0, 400.0);
+    frame.update_frame();
+    let external = frame.doc.get_element_by_id("external").unwrap();
+    let inner = frame.doc.get_element_by_id("inner").unwrap();
+    assert_eq!(frame.doc.find_webcore(external).unwrap().style.color, Color::rgb(255,0,0));
+    frame.doc.set_attribute(external, "form", "missing");
+    frame.update_frame();
+    let doc = &frame.doc;
+    assert_eq!(doc.query_selector_all("button:default"), vec![inner]);
+    assert_eq!(doc.find_webcore(inner).unwrap().style.color, Color::rgb(255,0,0));
+    assert_ne!(doc.find_webcore(external).unwrap().style.color, Color::rgb(255,0,0));
+}
+
+#[test]
 fn descendant_of_adjacent_sibling_keeps_ancestors_sibling_context() {
     let doc = crate::html::parse_html(
         r#"<style>
@@ -46,6 +160,22 @@ fn selectors_id_match() {
     b.attributes.insert("id", "main");
     assert!(parse_selector("#main").matches_box(&b));
     assert!(!parse_selector("#other").matches_box(&b));
+}
+
+#[test]
+fn selectors_class_tokens_use_only_html_ascii_whitespace() {
+    let mut node = WebCore::new("div");
+    for separator in [' ', '\t', '\n', '\r', '\x0c'] {
+        node.attributes.insert("class", format!("alpha{separator}beta"));
+        assert!(parse_selector(".alpha.beta").matches_box(&node));
+    }
+    for separator in ['\u{a0}', '\u{2003}', '\u{202f}', '\x0b'] {
+        node.attributes.insert("class", format!("alpha{separator}beta"));
+        assert!(!parse_selector(".alpha").matches_box(&node), "{separator:?}");
+        assert!(!parse_selector(".beta").matches_box(&node), "{separator:?}");
+        let selector = format!(".alpha\\{:x} beta", u32::from(separator));
+        assert!(parse_selector(&selector).matches_box(&node), "{selector}");
+    }
 }
 
 #[test]
@@ -124,6 +254,76 @@ fn selectors_attr_prefix() {
 }
 
 #[test]
+fn selectors_attribute_tokens_preserve_quoted_operators_and_escapes() {
+    let mut node = WebCore::new("div");
+    for (selector, name, value) in [
+        (r#"[data-label="a~=b"]"#, "data-label", "a~=b"),
+        (r#"[data-label="a|=b^=c$=d*=e"]"#, "data-label", "a|=b^=c$=d*=e"),
+        (r#"[data-label="say\"hi"]"#, "data-label", "say\"hi"),
+        (r#"[data-\6c abel=\66 oo]"#, "data-label", "foo"),
+        (r#"[data-label="a\5d b"]"#, "data-label", "a]b"),
+        (r#"[data-label="FOO"\69]"#, "data-label", "foo"),
+        (r#"[data-label=foo/**/i]"#, "data-label", "FOO"),
+        (r#"[data-label/* ] ' */~=foo]"#, "data-label", "foo bar"),
+    ] {
+        node.attributes.insert(name, value);
+        let parsed = parse_selector(selector);
+        assert!(parsed.valid, "{selector}");
+        assert!(parsed.matches_box(&node), "{selector}");
+        assert!(crate::css::parser::supports_condition_matches(
+            &format!("selector({selector})")), "{selector}");
+    }
+}
+
+#[test]
+fn selectors_attribute_grammar_rejects_invalid_values_and_modifiers() {
+    for selector in ["[]", "[=foo]", "[x=]", "[x=123]", "[x=foo bar]",
+        "[x='foo' bogus]", "[x='foo' i s]", "[x='foo' ii]", "[x~ =foo]",
+        "[x=foo()]", "[x='foo' extra=value]", "[x i]", "[x='foo\nbar']",
+        "[x~/**/=foo]", "[x^/**/=foo]", "[x$/**/=foo]", "[x*/**/=foo]",
+        "[x|/**/=foo]"] {
+        assert!(!parse_selector(selector).valid, "{selector}");
+        assert!(!crate::css::parser::supports_condition_matches(
+            &format!("selector({selector})")), "{selector}");
+    }
+}
+
+#[test]
+fn selectors_attribute_matching_uses_ascii_tokens_and_nonempty_substrings() {
+    let mut node = WebCore::new("div");
+    node.attributes.insert("data-label", "ÉFOO-bar baz\u{a0}qux");
+    for selector in [r#"[data-label^="éfoo" i]"#, r#"[data-label$=""]"#,
+        r#"[data-label^=""]"#, r#"[data-label*=""]"#, r#"[data-label~=""]"#,
+        r#"[data-label~=baz]"#, r#"[data-label~=qux]"#] {
+        assert!(!parse_selector(selector).matches_box(&node), "{selector}");
+    }
+    for selector in [r#"[data-label^="Éfoo" i]"#, r#"[data-label*="FOO-BAR" i]"#,
+        r#"[data-label$="QUX" i]"#, r#"[data-label~="Éfoo-BAR" i]"#,
+        r#"[data-label~="baz\a0 qux"]"#] {
+        assert!(parse_selector(selector).matches_box(&node), "{selector}");
+    }
+    node.attributes.insert("lang", "EN-us");
+    assert!(parse_selector("[lang|=en i]").matches_box(&node));
+    assert!(!parse_selector("[lang|=en s]").matches_box(&node));
+    node.attributes.insert("data-label", "");
+    assert!(parse_selector(r#"[data-label=""]"#).matches_box(&node));
+}
+
+#[test]
+fn selectors_attribute_rules_apply_to_streamed_html_before_completion() {
+    let mut frame = crate::frame::EngineFrame::empty(400.0, 300.0);
+    frame.start_streaming("https://example.test/");
+    frame.feed_html_chunk(br#"<style>[data-label="a~=b"]{color:green}
+        [data-label="a~=b" bogus]{color:red}</style><p id=sample data-label="a~=b">First"#);
+    frame.update_frame();
+    let id = frame.doc.get_element_by_id("sample").unwrap();
+    assert_eq!(frame.doc.get_box_by_id(id).unwrap().style.color, Color::rgb(0, 128, 0));
+    frame.feed_html_chunk(b" chunk</p>");
+    frame.update_frame();
+    assert_eq!(frame.doc.get_box_by_id(id).unwrap().style.color, Color::rgb(0, 128, 0));
+}
+
+#[test]
 fn selectors_attr_suffix() {
     let sel = parse_selector("[src$=\".png\"]");
     assert!(sel.parts.iter().any(|p| matches!(
@@ -190,7 +390,7 @@ fn selectors_nth_child_parsing() {
     assert!(
         sel.parts
             .iter()
-            .any(|p| matches!(p, SelectorPart::PseudoClass(n) if n.starts_with("nth-child")))
+            .any(|p| matches!(p, SelectorPart::Nth { a: 2, b: 1, from_end: false, of_type: false }))
     );
 }
 
@@ -349,6 +549,7 @@ fn ancestor_snapshots_share_immutable_attributes_and_siblings() {
     let attributes = crate::dom::attrs::AttrMap::from([("class".into(), "parent".into())]);
     let ancestor = crate::css::AncestorInfo {
         attributes: std::sync::Arc::new(attributes),
+        siblings: Default::default(),
         prev_siblings: std::sync::Arc::new(vec![crate::css::SiblingInfo::default()]),
         ..Default::default()
     };
@@ -736,9 +937,9 @@ fn selector_matching_never_reads_layout() {
 #[test]
 fn empty_forgiving_selector_lists_do_not_match_every_element() {
     assert!(!crate::css::parse_selector("").valid);
-    assert!(!crate::css::parse_selector(":is()").valid);
-    assert!(!crate::css::parse_selector(":where( , )").valid);
-    assert!(!crate::css::parse_selector(":is(:unknown)").valid);
+    assert!(crate::css::parse_selector(":is()").valid);
+    assert!(crate::css::parse_selector(":where( , )").valid);
+    assert!(crate::css::parse_selector(":is(:unknown)").valid);
     assert!(crate::css::parse_selector(":is(body, :unknown)").valid);
 
     let mut doc = crate::html::parse_html(
@@ -856,6 +1057,122 @@ fn lang_matches_the_inherited_language() {
         (1, 2, 3),
         "an element outside the lang subtree must not match"
     );
+}
+
+#[test]
+fn language_ranges_work_in_cascade_queries_and_feature_checks() {
+    let mut doc = crate::tests::harness::parse_and_layout(
+        r#"<style>
+        p:lang(fr, "de-*-DE") { color:rgb(1,2,3); }
+        p:lang("*-Latn") { background-color:rgb(4,5,6); }
+        p:lang("") { color:rgb(7,8,9); }
+        p:lang(de, *) { color:red; }
+        </style><div lang=de-Latn-DE><p id=good>good</p><div lang=""><p id=empty>empty</p></div></div>
+        <p id=private lang=de-x-DE>private</p><p id=und lang=und>und</p>"#,
+        400.0,
+    );
+    let good = doc.get_element_by_id("good").unwrap();
+    let empty = doc.get_element_by_id("empty").unwrap();
+    assert_eq!(
+        doc.get_node(good).unwrap().style.color,
+        crate::Color::rgb(1, 2, 3)
+    );
+    assert_eq!(
+        doc.get_node(good).unwrap().style.background_color,
+        crate::Color::rgb(4, 5, 6)
+    );
+    assert_eq!(
+        doc.get_node(empty).unwrap().style.color,
+        crate::Color::rgb(7, 8, 9)
+    );
+    for (selector, matches) in [
+        (r#"#good:lang(fr, "de-*-DE")"#, true),
+        (r#"#good:lang(\*-Latn)"#, true),
+        (r#"#private:lang("de-*-DE")"#, false),
+        (r#"#empty:lang("*")"#, false),
+        (r#"#empty:lang("")"#, true),
+        (r#"#und:lang("*")"#, true),
+    ] {
+        assert_eq!(
+            doc.query_selector(selector).is_some(),
+            matches,
+            "{selector}"
+        );
+    }
+    for selector in [
+        ":lang",
+        ":lang()",
+        ":lang(en,)",
+        ":lang(en fr)",
+        ":lang(*)",
+        ":lang(en,*)",
+    ] {
+        assert!(!crate::css::parse_selector(selector).valid, "{selector}");
+        assert!(
+            !crate::css::supports_condition_matches(&format!("selector({selector})")),
+            "{selector}"
+        );
+    }
+    for selector in [
+        ":lang(fr,en)",
+        r#":lang("*-Latn")"#,
+        r#":lang(\*-Latn)"#,
+        r#":lang("")"#,
+    ] {
+        assert!(crate::css::parse_selector(selector).valid, "{selector}");
+        assert!(
+            crate::css::supports_condition_matches(&format!("selector({selector})")),
+            "{selector}"
+        );
+    }
+    let scope = doc.get_node(good).unwrap().node_id;
+    doc.set_attribute(scope, "lang", "fr");
+    assert!(doc.query_selector("#good:lang(fr)").is_some());
+    assert!(doc.query_selector(r#"#good:lang("*-Latn")"#).is_none());
+}
+
+#[test]
+fn language_ranges_follow_parallel_and_incremental_cascade() {
+    for extra_rules in [0, 1001] {
+        let mut root = crate::WebCore::new("main");
+        root.node_id = 1;
+        root.attributes.insert("lang", "de-Latn-DE");
+        for id in [2, 3] {
+            let mut child = crate::WebCore::new("p");
+            child.node_id = id;
+            if id == 3 {
+                child.attributes.insert("lang", "");
+            }
+            root.children.push(child);
+        }
+        let mut sheet = crate::css::Stylesheet::default();
+        sheet.parse_and_add(
+            r#"p:lang("de-*-DE"){color:red}p:lang(fr){color:green}p:lang(""){color:blue}"#,
+        );
+        for i in 0..extra_rules {
+            sheet.parse_and_add(&format!(".unused{i}{{color:black}}"));
+        }
+        sheet.rebuild_index();
+        crate::css::apply_cascade(&mut root, &sheet, None, 16.0);
+        assert_eq!(root.children[0].style.color, crate::Color::rgb(255, 0, 0));
+        assert_eq!(root.children[1].style.color, crate::Color::rgb(0, 0, 255));
+        crate::css::clear_cascade_dirty(&mut root);
+        root.attributes.insert("lang", "fr");
+        root.cascade_dirty = true;
+        crate::css::apply_cascade_incremental(
+            &mut root,
+            &sheet,
+            None,
+            16.0,
+            800.0,
+            600.0,
+            0,
+            false,
+            &std::collections::HashSet::new(),
+        );
+        assert_eq!(root.children[0].style.color, crate::Color::rgb(0, 128, 0));
+        assert_eq!(root.children[1].style.color, crate::Color::rgb(0, 0, 255));
+    }
 }
 
 /// `:dir(rtl)` matches on the element's directionality.

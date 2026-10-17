@@ -15,6 +15,43 @@ pub struct CssFilters {
 }
 
 impl CssFilters {
+    pub(crate) fn can_interpolate(&self, other: &Self) -> bool {
+        self.ops
+            .iter()
+            .zip(&other.ops)
+            .all(|(from, to)| std::mem::discriminant(from) == std::mem::discriminant(to))
+    }
+
+    pub(crate) fn interpolate(&self, other: &Self, progress: f32) -> Option<Self> {
+        if !self.can_interpolate(other) {
+            return None;
+        }
+        let count = self.ops.len().max(other.ops.len());
+        let mut ops = Vec::with_capacity(count);
+        for index in 0..count {
+            let from = self.ops.get(index);
+            let to = other.ops.get(index);
+            let from_identity;
+            let to_identity;
+            let from = match from {
+                Some(op) => op,
+                None => {
+                    from_identity = to?.interpolation_identity();
+                    &from_identity
+                }
+            };
+            let to = match to {
+                Some(op) => op,
+                None => {
+                    to_identity = from.interpolation_identity();
+                    &to_identity
+                }
+            };
+            ops.push(from.interpolate(to, progress)?);
+        }
+        Some(Self { ops })
+    }
+
     /// Resolved filter lengths serialize in pixels, so explicit inheritance
     /// cannot reinterpret the parent's relative units in the child's context.
     pub(crate) fn to_css(&self) -> String {
@@ -75,4 +112,64 @@ pub enum FilterOp {
         blur: f32,
         color: Color,
     },
+}
+
+impl FilterOp {
+    /// Filter Effects 1: interpolation identities differ from omitted arguments.
+    fn interpolation_identity(&self) -> Self {
+        match self {
+            Self::Blur(_) => Self::Blur(0.0),
+            Self::Brightness(_) => Self::Brightness(1.0),
+            Self::Contrast(_) => Self::Contrast(1.0),
+            Self::Grayscale(_) => Self::Grayscale(0.0),
+            Self::HueRotate(_) => Self::HueRotate(0.0),
+            Self::Invert(_) => Self::Invert(0.0),
+            Self::Opacity(_) => Self::Opacity(1.0),
+            Self::Saturate(_) => Self::Saturate(1.0),
+            Self::Sepia(_) => Self::Sepia(0.0),
+            Self::DropShadow { .. } => Self::DropShadow {
+                dx: 0.0,
+                dy: 0.0,
+                blur: 0.0,
+                color: Color::TRANSPARENT,
+            },
+        }
+    }
+
+    fn interpolate(&self, other: &Self, progress: f32) -> Option<Self> {
+        let mix = |from: f32, to: f32| from + (to - from) * progress;
+        Some(match (self, other) {
+            (Self::Blur(a), Self::Blur(b)) => Self::Blur(mix(*a, *b).max(0.0)),
+            (Self::Brightness(a), Self::Brightness(b)) => Self::Brightness(mix(*a, *b).max(0.0)),
+            (Self::Contrast(a), Self::Contrast(b)) => Self::Contrast(mix(*a, *b).max(0.0)),
+            (Self::Grayscale(a), Self::Grayscale(b)) => {
+                Self::Grayscale(mix(*a, *b).clamp(0.0, 1.0))
+            }
+            (Self::HueRotate(a), Self::HueRotate(b)) => Self::HueRotate(mix(*a, *b)),
+            (Self::Invert(a), Self::Invert(b)) => Self::Invert(mix(*a, *b).clamp(0.0, 1.0)),
+            (Self::Opacity(a), Self::Opacity(b)) => Self::Opacity(mix(*a, *b).clamp(0.0, 1.0)),
+            (Self::Saturate(a), Self::Saturate(b)) => Self::Saturate(mix(*a, *b).max(0.0)),
+            (Self::Sepia(a), Self::Sepia(b)) => Self::Sepia(mix(*a, *b).clamp(0.0, 1.0)),
+            (
+                Self::DropShadow {
+                    dx: ax,
+                    dy: ay,
+                    blur: ab,
+                    color: ac,
+                },
+                Self::DropShadow {
+                    dx: bx,
+                    dy: by,
+                    blur: bb,
+                    color: bc,
+                },
+            ) => Self::DropShadow {
+                dx: mix(*ax, *bx),
+                dy: mix(*ay, *by),
+                blur: mix(*ab, *bb).max(0.0),
+                color: crate::types::animation_helpers::interpolate_srgb_color(*ac, *bc, progress),
+            },
+            _ => return None,
+        })
+    }
 }

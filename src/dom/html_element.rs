@@ -3,6 +3,11 @@
 
 use crate::types::Document;
 
+#[cfg(test)]
+thread_local! {
+    static INERT_DOCUMENT_LOOKUPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 // ─── HTMLElement: inert and the reflected content attributes ────────────────
 //
 // Five attributes, four different default rules — which is why there is no
@@ -53,11 +58,16 @@ impl Document {
             return true;
         }
         let mut cur = id;
-        while cur != 0 {
+        // The document event target has no element attributes or modal boundary.
+        while cur != 0 && !crate::dom::events::is_document_target(cur) {
             if self.has_attribute(cur, "inert") {
                 return true;
             }
             // A modal escapes ancestor inertness, but not its own inert attribute.
+            #[cfg(test)]
+            if crate::dom::events::is_document_target(cur) {
+                INERT_DOCUMENT_LOOKUPS.with(|count| count.set(count.get() + 1));
+            }
             if self.find_webcore(cur).is_some_and(|node| {
                 node.top_layer_kind == Some(crate::types::TopLayerKind::ModalDialog)
             }) {
@@ -187,5 +197,73 @@ impl Document {
     /// Chrome build does not expose the property at all.
     pub fn access_key_label(&self, _id: u32) -> String {
         String::new()
+    }
+}
+
+#[cfg(test)]
+mod inert_document_boundary_tests {
+    use super::*;
+
+    fn old_walk(doc: &Document, id: u32) -> (bool, usize) {
+        if doc.active_modal_dialog().is_some_and(|modal| !doc.is_descendant_of(id, modal)) {
+            return (true, 0);
+        }
+        let mut cur = id;
+        let mut document_lookups = 0;
+        while cur != 0 {
+            if doc.has_attribute(cur, "inert") { return (true, document_lookups); }
+            document_lookups += usize::from(crate::dom::events::is_document_target(cur));
+            if doc.find_webcore(cur).is_some_and(|node|
+                node.top_layer_kind == Some(crate::types::TopLayerKind::ModalDialog)) {
+                break;
+            }
+            let parent = doc.parent_node(cur);
+            if parent == cur { break; }
+            cur = parent;
+        }
+        (false, document_lookups)
+    }
+
+    #[test]
+    fn inert_document_boundary_skips_the_non_element_render_lookup() {
+        let mut doc = crate::parse_html(&format!("<main>{}<button id=target>Target</button></main>",
+            "<section>Other</section>".repeat(256)));
+        doc.node_index.clear();
+        let id = doc.get_element_by_id("target").unwrap();
+        assert_eq!(old_walk(&doc, id), (false, 1));
+        INERT_DOCUMENT_LOOKUPS.with(|count| count.set(0));
+        assert!(!doc.is_inert(id));
+        assert_eq!(INERT_DOCUMENT_LOOKUPS.with(std::cell::Cell::get), 0);
+        assert!(!doc.is_inert(crate::dom::events::DOCUMENT_TARGET));
+    }
+
+    #[test]
+    fn inert_document_boundary_preserves_modal_detached_shadow_and_ancestor_results() {
+        let mut doc = crate::parse_html("<main inert id=ancestor><button id=blocked></button><dialog id=modal><button id=inside></button><dialog id=nested><button id=deep></button></dialog></dialog></main><button id=free></button><div id=host></div>");
+        let modal = doc.get_element_by_id("modal").unwrap();
+        let nested = doc.get_element_by_id("nested").unwrap();
+        let host = doc.get_element_by_id("host").unwrap();
+        doc.attach_shadow(host, crate::types::ShadowMode::Open).unwrap();
+        assert!(doc.set_shadow_inner_html(host, "<div inert><button id=shadow></button><slot></slot></div>"));
+        let shadow = doc.shadow_query_selector(host, "#shadow").unwrap();
+        let detached = doc.create_element("div");
+        doc.set_inert(detached, true);
+        let mut ids = vec![0, crate::dom::events::DOCUMENT_TARGET, u32::MAX - 10, detached, shadow];
+        Document::walk_all(&doc.root, &mut |node| ids.push(node.node_id));
+        for phase in 0..7 {
+            match phase {
+                1 => doc.find_webcore_mut(modal).unwrap().top_layer_kind =
+                    Some(crate::types::TopLayerKind::ModalDialog),
+                2 => doc.show_dialog(modal, true),
+                3 => doc.show_dialog(nested, true),
+                4 => doc.set_inert(nested, true),
+                5 => { doc.close_dialog(nested); doc.close_dialog(modal); }
+                6 => doc.set_inert(host, true),
+                _ => {}
+            }
+            for &id in &ids {
+                assert_eq!(doc.is_inert(id), old_walk(&doc, id).0, "phase={phase} id={id}");
+            }
+        }
     }
 }

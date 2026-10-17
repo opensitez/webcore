@@ -1,8 +1,287 @@
 #[cfg(test)]
 mod tests {
-    use crate::layout::LayoutEngine;
     use crate::layout::hit_test::hit_test_box_at;
+    use crate::layout::LayoutEngine;
     use crate::tests::harness::parse_and_layout;
+
+    #[test]
+    fn overflow_clip_shares_float_context_and_allows_child_margin_collapse() {
+        for overflow in ["visible", "clip", "hidden"] {
+            let doc = parse_and_layout(&format!(
+                "<style>body{{margin:0}}#outer{{display:flow-root}}#inner{{overflow:{overflow}}}#float{{float:left;width:30px;height:60px}}</style><div id=outer><div id=inner><div id=float></div></div></div>"
+            ), 400.0);
+            let inner = crate::tests::test_grid::find_by_id(&doc.root, "inner").unwrap();
+            let outer = crate::tests::test_grid::find_by_id(&doc.root, "outer").unwrap();
+            assert_eq!(inner.layout.content_rect.h, if overflow == "hidden" { 60.0 } else { 0.0 }, "{overflow}");
+            assert_eq!(outer.layout.content_rect.h, 60.0, "{overflow}: outer flow-root contains its float");
+            let doc = parse_and_layout(&format!(
+                "<style>body{{margin:0}}#outer{{display:flow-root}}#inner{{overflow:{overflow}}}#child{{height:20px;margin-top:30px}}</style><div id=outer><div id=inner><div id=child></div></div></div>"
+            ), 400.0);
+            let inner = crate::tests::test_grid::find_by_id(&doc.root, "inner").unwrap();
+            let child = crate::tests::test_grid::find_by_id(&doc.root, "child").unwrap();
+            assert_eq!(inner.layout.content_rect.h, if overflow == "hidden" { 50.0 } else { 20.0 }, "{overflow}");
+            assert_eq!(child.layout.border_rect.y, 30.0, "{overflow}: child margin must not be counted twice");
+        }
+    }
+
+    #[test]
+    fn float_nonwrapping_lines_overflow_beside_prefix_instead_of_clearing() {
+        use crate::types::{CssLength, Float, WhiteSpace};
+        let long = "longword".repeat(20);
+        for whitespace in ["normal", "nowrap", "pre"] {
+            for text in [&long[..], "alphabet betaword", "alphabet beta"] {
+                for side in ["left", "right"] {
+                    let html = format!(
+                        "<style>body{{margin:0}}#row{{width:100px;overflow:hidden;white-space:{whitespace};font:10px/20px monospace;text-overflow:ellipsis}}#prefix{{float:{side};width:70px;height:20px}}</style><div id=row><span id=prefix></span><span id=text>{text}</span></div>"
+                    );
+                    let mut doc = parse_and_layout(&html, 400.0);
+                    for pass in 0..3 {
+                        let row = crate::tests::test_grid::find_by_id(&doc.root, "row").unwrap();
+                        let prefix =
+                            crate::tests::test_grid::find_by_id(&doc.root, "prefix").unwrap();
+                        assert_eq!(
+                            prefix.style.float,
+                            if side == "left" {
+                                Float::Left
+                            } else {
+                                Float::Right
+                            }
+                        );
+                        let line = row.layout.line_cache.first().unwrap();
+                        if whitespace == "normal" {
+                            assert!(
+                                line.y >= prefix.layout.margin_rect.bottom(),
+                                "normal text must retain float fitting: {side}/{text}/pass={pass}"
+                            );
+                        } else {
+                            assert_eq!(row.layout.line_cache.len(), 1);
+                            assert_eq!(
+                                line.y, prefix.layout.margin_rect.y,
+                                "{whitespace}/{side}/{text}/pass={pass}"
+                            );
+                            assert_eq!(
+                                line.x,
+                                row.layout.content_rect.x + if side == "left" { 70.0 } else { 0.0 }
+                            );
+                            assert_eq!(row.layout.content_rect.h, 20.0);
+                            assert!(
+                                line.width
+                                    > row.layout.content_rect.w - prefix.layout.margin_rect.w
+                            );
+                            assert_eq!(row.style.line_height, CssLength::Px(20.0));
+                            assert!(matches!(
+                                row.style.white_space,
+                                WhiteSpace::Nowrap | WhiteSpace::Pre
+                            ));
+                        }
+                        let list = crate::renderer::display_list_builder::build_display_list(
+                            &doc.root, 400.0, 200.0,
+                        );
+                        if whitespace != "normal" && text == long {
+                            assert!(
+                                list.commands.iter().any(|cmd| matches!(cmd,
+                                crate::renderer::display_list::PaintCmd::Text {text, ..}
+                                    if text.contains('…'))),
+                                "ellipsis must survive {whitespace}/{side}"
+                            );
+                        }
+                        LayoutEngine::new().layout(&mut doc, 400.0);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn float_atomic_inline_fitting_depends_on_line_whitespace_not_child_whitespace() {
+        for whitespace in ["normal", "nowrap", "pre"] {
+            for child_whitespace in ["normal", "nowrap"] {
+                for side in ["left", "right"] {
+                    let html = format!(
+                        "<style>body{{margin:0}}#row{{width:100px;overflow:hidden;white-space:{whitespace};font:10px/20px monospace}}#prefix{{float:{side};width:70px;height:20px}}#atomic{{display:inline-block;width:80px;height:20px;vertical-align:top;white-space:{child_whitespace}}}</style><div id=row><span id=prefix></span><span id=atomic></span></div>"
+                    );
+                    let doc = parse_and_layout(&html, 400.0);
+                    let row = crate::tests::test_grid::find_by_id(&doc.root, "row").unwrap();
+                    let prefix = crate::tests::test_grid::find_by_id(&doc.root, "prefix").unwrap();
+                    let atomic = crate::tests::test_grid::find_by_id(&doc.root, "atomic").unwrap();
+                    if whitespace == "normal" {
+                        assert!(
+                            atomic.layout.border_rect.y >= prefix.layout.margin_rect.bottom(),
+                            "{whitespace}/{child_whitespace}/{side}: {:?}",
+                            atomic.layout.border_rect
+                        );
+                    } else {
+                        assert_eq!(
+                            atomic.layout.border_rect.y, prefix.layout.margin_rect.y,
+                            "{whitespace}/{child_whitespace}/{side}"
+                        );
+                        assert_eq!(
+                            atomic.layout.border_rect.x,
+                            if side == "left" {
+                                prefix.layout.margin_rect.right()
+                            } else {
+                                row.layout.content_rect.x
+                            }
+                        );
+                        assert_eq!(row.layout.content_rect.h, 20.0);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn float_nonwrapping_lines_inherited_nowrap_keeps_gmail_sized_prefix_on_first_line() {
+        let long = "longword".repeat(30);
+        let html = format!(
+            "<style>body{{margin:0}}#outer{{white-space:nowrap;font:10px/20px monospace}}#row{{width:100px;overflow:hidden;text-overflow:ellipsis}}#prefix{{float:left;width:6px;height:20px}}</style><div id=outer><div id=row><span id=prefix></span><span><span id=text>{long}</span></span></div></div>"
+        );
+        let mut doc = parse_and_layout(&html, 400.0);
+        for pass in 0..3 {
+            let row = crate::tests::test_grid::find_by_id(&doc.root, "row").unwrap();
+            let text = crate::tests::test_grid::find_by_id(&doc.root, "text").unwrap();
+            assert_eq!(row.style.white_space, crate::types::WhiteSpace::Nowrap);
+            assert_eq!(text.style.white_space, crate::types::WhiteSpace::Nowrap);
+            assert_eq!(row.layout.line_cache.len(), 1, "pass={pass}");
+            let line = &row.layout.line_cache[0];
+            assert_eq!(line.y, row.layout.content_rect.y, "pass={pass}");
+            assert_eq!(line.x, row.layout.content_rect.x + 6.0);
+            assert!(line.width > row.layout.content_rect.w);
+            assert_eq!(row.layout.content_rect.h, 20.0, "pass={pass}");
+            LayoutEngine::new().layout(&mut doc, 400.0);
+        }
+    }
+
+    #[test]
+    fn float_nonwrapping_lines_pre_preserves_newlines_without_clearing_in_ltr_and_rtl() {
+        // CSS Text 3: pre forbids soft wrapping, but retains forced line breaks.
+        let long = "longword".repeat(20);
+        for direction in ["ltr", "rtl"] {
+            for side in ["left", "right"] {
+                let html = format!(
+                    "<style>body{{margin:0}}#row{{width:100px;overflow:hidden;white-space:pre;direction:{direction};font:10px/20px monospace}}#prefix{{float:{side};width:70px;height:40px}}</style><div id=row><span id=prefix></span><span>{long}\n{long}\n{long}</span></div>"
+                );
+                let mut doc = parse_and_layout(&html, 400.0);
+                for pass in 0..3 {
+                    let row = crate::tests::test_grid::find_by_id(&doc.root, "row").unwrap();
+                    let prefix = crate::tests::test_grid::find_by_id(&doc.root, "prefix").unwrap();
+                    assert_eq!(
+                        row.layout.line_cache.len(),
+                        3,
+                        "{direction}/{side}/pass={pass}"
+                    );
+                    for (index, line) in row.layout.line_cache.iter().enumerate() {
+                        assert_eq!(
+                            line.y,
+                            prefix.layout.margin_rect.y + index as f32 * 20.0,
+                            "{direction}/{side}/line={index}/pass={pass}"
+                        );
+                        assert!(line.width > row.layout.content_rect.w);
+                        if direction == "ltr" {
+                            assert_eq!(
+                                line.x,
+                                row.layout.content_rect.x
+                                    + if side == "left" && index < 2 {
+                                        70.0
+                                    } else {
+                                        0.0
+                                    }
+                            );
+                        }
+                    }
+                    assert_eq!(row.layout.content_rect.h, 60.0);
+                    LayoutEngine::new().layout(&mut doc, 400.0);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn float_nonwrapping_lines_normal_wraps_fitting_words_beside_float() {
+        for side in ["left", "right"] {
+            let doc = parse_and_layout(
+                &format!(
+                    "<style>body{{margin:0}}#row{{width:100px;overflow:hidden;white-space:normal;font:10px/20px monospace}}#prefix{{float:{side};width:70px;height:40px}}</style><div id=row><span id=prefix></span><span>a a a a a a a a a a a a a a a a a a a a</span></div>"
+                ),
+                400.0,
+            );
+            let row = crate::tests::test_grid::find_by_id(&doc.root, "row").unwrap();
+            let prefix = crate::tests::test_grid::find_by_id(&doc.root, "prefix").unwrap();
+            assert!(row.layout.line_cache.len() > 2);
+            assert_eq!(row.layout.line_cache[0].y, prefix.layout.margin_rect.y);
+            for line in &row.layout.line_cache {
+                if line.y < prefix.layout.margin_rect.bottom() {
+                    assert!(line.width <= 30.0, "{side}: {:?}", line.width);
+                    assert_eq!(
+                        line.x,
+                        row.layout.content_rect.x + if side == "left" { 70.0 } else { 0.0 }
+                    );
+                }
+            }
+            assert!(row.layout.line_cache.last().unwrap().y >= prefix.layout.margin_rect.bottom());
+        }
+    }
+
+    #[test]
+    fn later_floats_align_with_the_final_line_edges_and_logical_indent() {
+        for direction in ["ltr", "rtl"] {
+            for side in ["left", "right"] {
+                for alignment in ["start", "end", "center"] {
+                    for indent in [0.0, 20.0] {
+                        for whitespace in ["normal", "nowrap", "pre"] {
+                            for leading in [false, true] {
+                                let label = "<span id=label></span>";
+                                let float = "<span id=float></span>";
+                                let inner = if leading {
+                                    format!("{float}{label}")
+                                } else {
+                                    format!("{label}{float}")
+                                };
+                                let html = format!("<style>body{{margin:0}}#row{{width:300px;direction:{direction};text-align:{alignment};text-indent:{indent}px;white-space:{whitespace}}}#label{{display:inline-block;width:50px;height:20px}}#float{{float:{side};width:100px;height:40px}}</style><div id=row>{inner}</div>");
+                                let mut doc = parse_and_layout(&html, 800.0);
+                                let mut left = if side == "left" { 100.0 } else { 0.0 };
+                                let mut right = if side == "right" { 200.0 } else { 300.0 };
+                                if direction == "rtl" {
+                                    right -= indent;
+                                } else {
+                                    left += indent;
+                                }
+                                let expected = match alignment {
+                                    "center" => left + (right - left - 50.0) / 2.0,
+                                    "start" if direction == "rtl" => right - 50.0,
+                                    "end" if direction == "ltr" => right - 50.0,
+                                    _ => left,
+                                };
+                                for pass in 0..3 {
+                                    let label =
+                                        crate::tests::test_grid::find_by_id(&doc.root, "label")
+                                            .unwrap();
+                                    assert!((label.layout.border_rect.x - expected).abs() < 0.1,
+                                        "{direction}/{side}/{alignment}/{indent}/{whitespace}/leading={leading}/pass={pass}: {:?}, expected {expected}", label.layout.border_rect);
+                                    LayoutEngine::new().layout(&mut doc, 800.0);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_later_float_leaves_space_for_content_already_on_the_line() {
+        let doc = parse_and_layout(
+            "<style>body{margin:0}#row{width:300px}span{display:inline-block;height:20px}#first{width:40px}#float{float:right;width:100px;height:60px}.tail{width:100px}</style><div id=row><span id=first></span><span id=float></span><span id=second class=tail></span><span id=third class=tail></span></div>",
+            800.0,
+        );
+        let first = crate::tests::test_grid::find_by_id(&doc.root, "first").unwrap();
+        let second = crate::tests::test_grid::find_by_id(&doc.root, "second").unwrap();
+        let third = crate::tests::test_grid::find_by_id(&doc.root, "third").unwrap();
+        assert_eq!(first.layout.border_rect.y, second.layout.border_rect.y);
+        assert!(third.layout.border_rect.y > second.layout.border_rect.y);
+        assert!(second.layout.border_rect.right() <= 200.0);
+        assert!(third.layout.border_rect.right() <= 200.0);
+    }
 
     #[test]
     fn leading_float_negative_margin_does_not_reserve_its_border_width() {

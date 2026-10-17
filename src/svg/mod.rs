@@ -5,6 +5,7 @@
 
 pub mod animation;
 pub(crate) mod condition;
+mod filter_color;
 pub mod geometry;
 mod morphology;
 pub mod paint;
@@ -24,8 +25,7 @@ pub use geometry::{
     PreserveAspectRatio, SvgLength, SvgViewBox, has_ratio_only, has_ratio_only_from_markup,
     intrinsic_size_from_markup,
 };
-pub(crate) use paint::document_svg_ids;
-pub(crate) use paint::rasterize_svg_document_to_rgba_with_dom;
+pub(crate) use paint::rasterize_svg_document_to_rgba_with_fonts;
 pub use paint::{
     rasterize_svg_document_intrinsic, rasterize_svg_document_to_rgba, rasterize_svg_intrinsic,
     rasterize_svg_to_rgba,

@@ -2,13 +2,62 @@
 
 use super::harness::*;
 use crate::css::{
-    Stylesheet, extract_keyframes, parse_animation_shorthand, parse_easing,
+    Stylesheet, apply_property, extract_keyframes, parse_animation_shorthand, parse_easing,
     parse_transition_shorthand,
 };
 use crate::html::parse_html;
 use crate::layout::LayoutEngine;
 use crate::types::*;
 use std::time::{Duration, Instant};
+
+#[test]
+fn font_weight_transition_snapshot_uses_computed_weight_not_axis_override() {
+    let mut style = ComputedStyle::default();
+    apply_property(&mut style, "font-weight", "bold");
+    apply_property(&mut style, "font-variation-settings", "'wght' 450");
+    let values = extract_animation_style_for(&style, |property| property == "font-weight");
+    assert_eq!(values.get("font-weight").map(String::as_str), Some("700"));
+    assert_eq!(values.len(), 1);
+}
+
+#[test]
+fn font_weight_interpolation_normalizes_absolute_keywords_and_clamps_easing() {
+    for (from, to, progress, expected) in [
+        ("normal", "bold", 0.5, "550"),
+        ("100", "900", 0.25, "300"),
+        ("calc(200 + 200)", "bold", 0.5, "550"),
+        ("1", "1000", -1.0, "1"),
+        ("1", "1000", 2.0, "1000"),
+    ] {
+        assert_eq!(interpolate_property_value("font-weight", from, to, progress), expected);
+    }
+}
+
+#[test]
+fn font_weight_transition_samples_and_reverses_through_shared_runtime() {
+    let mut doc = parse_html(r#"<style>
+        #weight{font-weight:400;transition:font-weight 1s linear}
+        </style><p id=weight>Weight</p>"#);
+    let id = doc.get_element_by_id("weight").unwrap();
+    let mut engine = LayoutEngine::new();
+    engine.layout(&mut doc, 400.0);
+    let start = Instant::now();
+    doc.sync_transitions(start);
+    apply_property(std::sync::Arc::make_mut(&mut doc.get_box_by_id_mut(id).unwrap().style), "font-weight", "700");
+    doc.sync_transitions(start);
+    let forward = &doc.transition_states[&id][0];
+    assert_eq!(forward.property, "font-weight");
+    assert_eq!((&*forward.from_value, &*forward.to_value), ("400", "700"));
+    let midpoint = start + Duration::from_millis(500);
+    doc.tick_animations(midpoint);
+    assert_eq!(doc.animation_overrides[&id][0], ("font-weight".to_string(), "550".to_string()));
+    apply_property(std::sync::Arc::make_mut(&mut doc.get_box_by_id_mut(id).unwrap().style), "font-weight", "400");
+    doc.sync_transitions(midpoint);
+    let reverse = &doc.transition_states[&id][0];
+    assert_eq!((&*reverse.from_value, &*reverse.to_value), ("550", "400"));
+    doc.tick_animations(midpoint + Duration::from_millis(250));
+    assert_eq!(doc.animation_overrides[&id][0], ("font-weight".to_string(), "475".to_string()));
+}
 
 fn selected_keyframe_transform(sheet: &Stylesheet, name: &str) -> Option<String> {
     sheet
@@ -19,6 +68,69 @@ fn selected_keyframe_transform(sheet: &Stylesheet, name: &str) -> Option<String>
         .iter()
         .find(|(property, _)| property == "transform")
         .map(|(_, value)| value.clone())
+}
+
+#[test]
+fn origin_animation_synthesizes_contextual_underlying_endpoint() {
+    let mut doc = parse_html(r#"<!doctype html><style>
+        #box { width:200px; height:80px; font-size:40px;
+            transform-origin:calc(50% + 1em) center;
+            animation:origin 1s linear both; }
+        @keyframes origin { to { transform-origin:right top 1em } }
+    </style><div id=box></div>"#);
+    let id = doc.get_element_by_id("box").unwrap();
+    LayoutEngine::new().layout(&mut doc, 800.0);
+    let start = doc.active_animations[0].start_time;
+    doc.tick_animations(start + Duration::from_millis(500));
+    let value = doc.animation_overrides[&id].iter()
+        .find(|(prop, _)| prop == "transform-origin").unwrap();
+    assert_eq!(value.1, "170px 20px 20px");
+}
+
+#[test]
+fn origin_transition_captures_before_and_after_font_metrics() {
+    let mut doc = parse_html(r#"<!doctype html><div id=box style="width:200px;height:80px;font-size:40px;transform-origin:1em center;transition:transform-origin 1s linear"></div>"#);
+    let id = doc.get_element_by_id("box").unwrap();
+    LayoutEngine::new().layout(&mut doc, 800.0);
+    let start = Instant::now();
+    doc.sync_transitions(start);
+    {
+        let style = std::sync::Arc::make_mut(&mut doc.get_box_by_id_mut(id).unwrap().style);
+        apply_property(style, "font-size", "20px");
+        apply_property(style, "transform-origin", "right top 2em");
+    }
+    doc.sync_transitions(start);
+    doc.tick_animations(start + Duration::from_millis(500));
+    let value = doc.animation_overrides[&id].iter()
+        .find(|(prop, _)| prop == "transform-origin").unwrap();
+    assert_eq!(value.1, "120px 20px 20px");
+}
+
+#[test]
+fn origin_paused_samples_use_final_inline_reference_boxes() {
+    let mut doc = parse_html(r#"<!doctype html><style>
+        .sample { display:inline-block; width:320px; }
+        .space { width:300px; height:180px; border:3px solid; }
+        .space img { display:block; width:180px; height:100px; font-size:40px;
+            transform-origin:calc(50% + 1em) center;
+            animation:origin 1s linear -0.5s both paused; }
+        #perspective { perspective-origin:left top;
+            animation:perspective 1s linear -0.5s both paused; }
+        @keyframes origin { to { transform-origin:right top 1em; } }
+        @keyframes perspective { to { perspective-origin:right 10px bottom 20px; } }
+    </style><div class=sample><div class=space><img id=origin></div></div>
+    <div class=sample><div class=space id=perspective></div></div>"#);
+    LayoutEngine::new().layout(&mut doc, 1280.0);
+    for (id, prop, expected) in [
+        ("origin", "transform-origin", "155px 25px 20px"),
+        ("perspective", "perspective-origin", "148px 83px"),
+    ] {
+        let id = doc.get_element_by_id(id).unwrap();
+        let value = doc.animation_overrides[&id].iter().find(|(name, _)| name == prop).unwrap();
+        assert_eq!(value.1, expected);
+    }
+    assert!(!doc.needs_animation_frame, "paused effects must not keep requesting frames");
+    assert!(!doc.has_dirty_layout(), "paint-only reference updates must not relayout");
 }
 
 #[test]
@@ -291,10 +403,11 @@ fn parse_animation_iteration_count_number() {
 
 #[test]
 fn animation_composition_is_parsed_and_stored() {
-    let anims = parse_animation_shorthand("fade 1s linear add");
+    let anims = parse_animation_shorthand("add 1s linear");
     assert_eq!(anims.len(), 1);
-    assert_eq!(anims[0].name, "fade");
-    assert_eq!(anims[0].composition, AnimationComposition::Add);
+    assert_eq!(anims[0].name, "add");
+    assert_eq!(anims[0].composition, AnimationComposition::Replace);
+    assert!(parse_animation_shorthand("fade 1s linear add").is_empty());
 
     let mut s = ComputedStyle::default();
     crate::css::apply_property(&mut s, "animation-composition", "accumulate");
@@ -756,6 +869,574 @@ fn interpolate_value_midpoint_numeric() {
 }
 
 #[test]
+fn filter_interpolation_uses_function_specific_identities_and_padding() {
+    use crate::types::FilterOp;
+    for property in ["filter", "backdrop-filter"] {
+        let value = interpolate_property_value(
+            property,
+            "none",
+            "brightness(3) contrast(3) saturate(3) opacity(0) grayscale() invert() sepia() blur(10px) hue-rotate(1turn)",
+            0.5,
+        );
+        assert_eq!(
+            crate::css::parse_css_filter(&value).ops,
+            vec![
+                FilterOp::Brightness(2.0),
+                FilterOp::Contrast(2.0),
+                FilterOp::Saturate(2.0),
+                FilterOp::Opacity(0.5),
+                FilterOp::Grayscale(0.5),
+                FilterOp::Invert(0.5),
+                FilterOp::Sepia(0.5),
+                FilterOp::Blur(5.0),
+                FilterOp::HueRotate(180.0),
+            ]
+        );
+        let value =
+            interpolate_property_value(property, "blur(10px)", "blur(20px) brightness(3)", 0.5);
+        assert_eq!(
+            crate::css::parse_css_filter(&value).ops,
+            vec![FilterOp::Blur(15.0), FilterOp::Brightness(2.0)]
+        );
+        assert_eq!(
+            interpolate_property_value(property, "none", "none", 0.5),
+            "none"
+        );
+    }
+}
+
+#[test]
+fn filter_interpolation_snaps_whole_incompatible_list() {
+    for (from, to) in [
+        ("blur(10px)", "brightness(2)"),
+        ("blur(10px) contrast(1)", "blur(20px) brightness(2)"),
+        ("url(#filter)", "blur(10px)"),
+    ] {
+        assert_eq!(interpolate_property_value("filter", from, to, 0.49), from);
+        assert_eq!(interpolate_property_value("filter", from, to, 0.5), to);
+    }
+}
+
+#[test]
+fn mismatched_filter_transition_requires_discrete_opt_in() {
+    for behavior in ["normal", "allow-discrete"] {
+        let mut doc = parse_html(&format!(
+            r#"<style>
+            #box {{ filter: blur(10px); transition: filter 1s linear {behavior}; }}
+            #box:hover {{ filter: brightness(2); }}
+        </style><div id="box">filter</div>"#
+        ));
+        let mut engine = LayoutEngine::new();
+        engine.layout(&mut doc, 800.0);
+        let id = doc.get_element_by_id("box").unwrap();
+        doc.hovered_box = id;
+        doc.hover_changed = true;
+        engine.layout(&mut doc, 800.0);
+        let states = doc.transition_states.get(&id);
+        let state =
+            states.and_then(|states| states.iter().find(|state| state.property == "filter"));
+        assert_eq!(state.is_some(), behavior == "allow-discrete");
+        if let Some(state) = state {
+            let start = state.start_time;
+            doc.tick_animations(start + Duration::from_millis(400));
+            assert_eq!(
+                doc.animation_overrides[&id]
+                    .iter()
+                    .find(|(name, _)| name == "filter")
+                    .unwrap()
+                    .1,
+                "blur(10px)"
+            );
+            doc.tick_animations(start + Duration::from_millis(600));
+            assert_eq!(
+                doc.animation_overrides[&id]
+                    .iter()
+                    .find(|(name, _)| name == "filter")
+                    .unwrap()
+                    .1,
+                "brightness(2)"
+            );
+        }
+    }
+}
+
+#[test]
+fn filter_drop_shadow_interpolation_uses_transparent_premultiplied_identity() {
+    let value = interpolate_property_value("filter", "none", "drop-shadow(red 10px 20px 4px)", 0.5);
+    let ops = crate::css::parse_css_filter(&value).ops;
+    assert_eq!(
+        ops,
+        vec![crate::types::FilterOp::DropShadow {
+            dx: 5.0,
+            dy: 10.0,
+            blur: 2.0,
+            color: Color::rgba(255, 0, 0, 128),
+        }]
+    );
+    let value = interpolate_property_value("filter", "brightness(50%)", "brightness(2)", 0.5);
+    assert_eq!(
+        crate::css::parse_css_filter(&value).ops,
+        vec![crate::types::FilterOp::Brightness(1.25)]
+    );
+}
+
+#[test]
+fn shadow_interpolation_pads_lists_and_preserves_premultiplied_color() {
+    for property in ["box-shadow", "text-shadow"] {
+        let value =
+            interpolate_property_value(property, "none", "10px 20px 4px red, 8px 6px blue", 0.5);
+        let mut style = crate::types::ComputedStyle::default();
+        apply_property(&mut style, property, &value);
+        if property == "box-shadow" {
+            assert_eq!(style.box_shadow.len(), 2);
+            assert_eq!(style.box_shadow[0].offset_x, 5.0);
+            assert_eq!(style.box_shadow[0].offset_y, 10.0);
+            assert_eq!(style.box_shadow[0].blur, 2.0);
+            assert_eq!(style.box_shadow[0].color, Color::rgba(255, 0, 0, 128));
+            assert_eq!(style.box_shadow[1].color, Color::rgba(0, 0, 255, 128));
+        } else {
+            assert_eq!(style.text_shadow.len(), 2);
+            assert_eq!(style.text_shadow[0].offset_x, 5.0);
+            assert_eq!(style.text_shadow[0].color, Color::rgba(255, 0, 0, 128));
+        }
+    }
+    let value =
+        interpolate_property_value("box-shadow", "none", "inset 10px 20px 4px 6px red", 0.5);
+    let mut style = crate::types::ComputedStyle::default();
+    apply_property(&mut style, "box-shadow", &value);
+    assert!(style.box_shadow[0].inset);
+    assert_eq!(style.box_shadow[0].spread, 3.0);
+    let from = "1px 2px red, inset 3px 4px blue";
+    let to = "5px 6px green, 7px 8px blue";
+    assert_eq!(
+        interpolate_property_value("box-shadow", from, to, 0.49),
+        from
+    );
+    assert_eq!(interpolate_property_value("box-shadow", from, to, 0.5), to);
+}
+
+#[test]
+fn inset_shadow_mismatch_transition_requires_discrete_opt_in() {
+    for behavior in ["normal", "allow-discrete"] {
+        let mut doc = parse_html(&format!(
+            "<style>#box{{box-shadow:1px 2px red;transition:box-shadow 1s linear {behavior}}}#box:hover{{box-shadow:inset 3px 4px blue}}</style><div id='box'>shadow</div>"
+        ));
+        let mut engine = LayoutEngine::new();
+        engine.layout(&mut doc, 800.0);
+        let id = doc.get_element_by_id("box").unwrap();
+        doc.hovered_box = id;
+        doc.hover_changed = true;
+        engine.layout(&mut doc, 800.0);
+        let transition = doc
+            .transition_states
+            .get(&id)
+            .and_then(|states| states.iter().find(|state| state.property == "box-shadow"));
+        assert_eq!(transition.is_some(), behavior == "allow-discrete");
+        if let Some(state) = transition {
+            let start = state.start_time;
+            for (millis, inset) in [(400, false), (600, true)] {
+                doc.tick_animations(start + Duration::from_millis(millis));
+                let value = &doc.animation_overrides[&id]
+                    .iter()
+                    .find(|(name, _)| name == "box-shadow")
+                    .unwrap()
+                    .1;
+                let mut style = crate::types::ComputedStyle::default();
+                apply_property(&mut style, "box-shadow", value);
+                assert_eq!(style.box_shadow[0].inset, inset);
+            }
+        }
+    }
+}
+
+#[test]
+fn inherited_animation_samples_stop_at_winning_local_declarations() {
+    let mut doc = parse_html(
+        r#"<style>
+        @layer base, later;
+        #parent { color:red; text-shadow:none }
+        #same { color:red; text-shadow:none }
+        #inherit { color:green; color:inherit; text-shadow:inherit }
+        #unset { color:green; color:unset; text-shadow:unset }
+        #initial { text-shadow:initial }
+        @layer base { #rollback { color:red; text-shadow:none } }
+        @layer later { #rollback { color:blue; color:revert-layer; text-shadow:revert-layer } }
+        #invalid { color:not-a-color; text-shadow:bad-shadow }
+        </style><div id=parent>
+        <span id=plain>plain <em id=deep>deep</em></span>
+        <span id=same>same</span><span id=inherit>inherit</span>
+        <span id=unset>unset</span><span id=initial>initial</span>
+        <span id=rollback>rollback</span><span id=invalid>invalid</span>
+        <span id=child-animation>child <em id=child-deep>deep</em></span>
+        </div>"#,
+    );
+    LayoutEngine::new().layout(&mut doc, 800.0);
+    let parent = doc.get_element_by_id("parent").unwrap();
+    let child = doc.get_element_by_id("child-animation").unwrap();
+    let names = [
+        "parent",
+        "plain",
+        "deep",
+        "same",
+        "inherit",
+        "unset",
+        "initial",
+        "rollback",
+        "invalid",
+        "child-animation",
+        "child-deep",
+    ];
+    let originals: Vec<_> = names
+        .iter()
+        .map(|name| {
+            let id = doc.get_element_by_id(name).unwrap();
+            (id, doc.get_node(id).unwrap().style.clone())
+        })
+        .collect();
+    let generation = doc.layout_generation;
+    let overrides = std::collections::HashMap::from([
+        (
+            parent,
+            vec![
+                ("color".into(), "blue".into()),
+                ("text-shadow".into(), "2px 0 blue".into()),
+            ],
+        ),
+        (child, vec![("color".into(), "green".into())]),
+    ]);
+    doc.animation_overrides = overrides.clone();
+    for name in ["plain", "deep", "inherit", "unset", "invalid"] {
+        let id = doc.get_element_by_id(name).unwrap();
+        assert_eq!(
+            doc.computed_style_property_current(id, "color"),
+            "rgb(0, 0, 255)",
+            "{name}"
+        );
+    }
+    for name in ["same", "rollback"] {
+        let id = doc.get_element_by_id(name).unwrap();
+        assert_eq!(
+            doc.computed_style_property_current(id, "color"),
+            "rgb(255, 0, 0)",
+            "{name}"
+        );
+    }
+    let child_deep = doc.get_element_by_id("child-deep").unwrap();
+    assert_eq!(
+        doc.computed_style_property_current(child_deep, "color"),
+        "rgb(0, 128, 0)"
+    );
+    let restore = crate::css::apply_animation_overrides_scoped(&mut doc.root, &overrides);
+    for name in ["plain", "deep", "inherit", "unset", "invalid"] {
+        let id = doc.get_element_by_id(name).unwrap();
+        let style = &doc.get_node(id).unwrap().style;
+        assert_eq!(style.color, Color::rgba(0, 0, 255, 255), "{name}");
+        assert_eq!(style.text_shadow.len(), 1, "{name}");
+    }
+    for name in ["same", "rollback"] {
+        let id = doc.get_element_by_id(name).unwrap();
+        let style = &doc.get_node(id).unwrap().style;
+        assert_eq!(style.color, Color::rgba(255, 0, 0, 255), "{name}");
+        assert!(style.text_shadow.is_empty(), "{name}");
+    }
+    assert!(
+        doc.get_node(doc.get_element_by_id("initial").unwrap())
+            .unwrap()
+            .style
+            .text_shadow
+            .is_empty()
+    );
+    for name in ["child-animation", "child-deep"] {
+        assert_eq!(
+            doc.get_node(doc.get_element_by_id(name).unwrap())
+                .unwrap()
+                .style
+                .color,
+            Color::rgba(0, 128, 0, 255)
+        );
+    }
+    assert_eq!(doc.layout_generation, generation);
+    crate::css::restore_animation_overrides(&mut doc.root, restore);
+    for (id, original) in originals {
+        assert!(std::sync::Arc::ptr_eq(
+            &original,
+            &doc.get_node(id).unwrap().style
+        ));
+    }
+    let old_parent = doc.get_node(parent).unwrap().style.clone();
+    let mut new_parent = (*old_parent).clone();
+    apply_property(&mut new_parent, "color", "blue");
+    crate::css::sync_inherited_descendants_after_parent_style_swap(
+        &mut doc.get_box_by_id_mut(parent).unwrap().children,
+        &old_parent,
+        &new_parent,
+    );
+    let same = doc.get_element_by_id("same").unwrap();
+    let plain = doc.get_element_by_id("plain").unwrap();
+    assert_eq!(
+        doc.get_node(same).unwrap().style.color,
+        Color::rgba(255, 0, 0, 255)
+    );
+    assert_eq!(
+        doc.get_node(plain).unwrap().style.color,
+        Color::rgba(0, 0, 255, 255)
+    );
+    assert_eq!(
+        doc.get_node(plain)
+            .unwrap()
+            .style
+            .local_inherited_properties
+            & crate::css::property_defs::inherited_property_mask(
+                crate::css::properties::PropertyId::Color
+            ),
+        0
+    );
+}
+
+#[test]
+fn computed_style_reads_published_animation_samples_without_mutating_base_style() {
+    let mut doc = parse_html(
+        "<style>#box{font-size:20px;color:red;opacity:1;position:relative}</style><div id='box'>sample</div>",
+    );
+    LayoutEngine::new().layout(&mut doc, 800.0);
+    let id = doc.get_element_by_id("box").unwrap();
+    let original = doc.get_node(id).unwrap().style.clone();
+    let generation = doc.layout_generation;
+    let properties = [
+        "opacity",
+        "color",
+        "font-size",
+        "text-shadow",
+        "box-shadow",
+        "top",
+        "inset",
+        "filter",
+        "transform",
+        "backdrop-filter",
+    ];
+    let baseline = doc.computed_style_properties_current(id, &properties);
+    doc.animation_overrides.insert(
+        id,
+        vec![
+            ("opacity".into(), "0.25".into()),
+            ("color".into(), "blue".into()),
+            ("font-size".into(), "30px".into()),
+            ("text-shadow".into(), "1em 0 currentColor".into()),
+            ("box-shadow".into(), "0 1em currentColor".into()),
+            ("top".into(), "5px".into()),
+            ("filter".into(), "blur(1em)".into()),
+            ("transform".into(), "translateX(1em)".into()),
+            ("backdrop-filter".into(), "blur(2em)".into()),
+        ],
+    );
+    let sampled = doc.computed_style_properties_current(id, &properties);
+    assert_eq!(sampled[0], "0.25");
+    assert_eq!(sampled[2], "30px");
+    assert!(sampled[3].contains("30px"), "{}", sampled[3]);
+    assert!(sampled[4].contains("30px"), "{}", sampled[4]);
+    assert_eq!(sampled[5], "5px");
+    assert_eq!(sampled[6], "5px 0px -5px");
+    assert_eq!(sampled[7], "blur(30px)");
+    assert_eq!(sampled[8], "matrix(1, 0, 0, 1, 30, 0)");
+    assert_eq!(sampled[9], "blur(60px)");
+    assert_eq!(baseline[7], "none");
+    assert_eq!(baseline[9], "none");
+    let mut expected = ComputedStyle::default();
+    apply_property(&mut expected, "text-shadow", &sampled[3]);
+    assert_eq!(expected.text_shadow[0].color, Color::rgba(0, 0, 255, 255));
+    for (property, value) in properties.iter().zip(&sampled) {
+        assert_eq!(doc.computed_style_property_current(id, property), *value);
+    }
+    assert!(std::sync::Arc::ptr_eq(
+        &original,
+        &doc.get_node(id).unwrap().style
+    ));
+    assert_eq!(original.opacity, 1.0);
+    assert_eq!(doc.layout_generation, generation);
+    doc.animation_overrides.remove(&id);
+    assert_eq!(
+        doc.computed_style_properties_current(id, &properties),
+        baseline
+    );
+    assert_eq!(
+        doc.computed_style_properties_current(u32::MAX, &properties),
+        vec![String::new(); properties.len()]
+    );
+}
+
+#[test]
+fn computed_style_reads_real_shadow_animation_midpoints() {
+    let mut doc = parse_html(
+        "<style>@keyframes sample{from{opacity:0;box-shadow:none;text-shadow:none}to{opacity:1;box-shadow:20px 0 red;text-shadow:4px 0 blue}}#box{animation:sample 1s linear}</style><div id='box'>sample</div>",
+    );
+    LayoutEngine::new().layout(&mut doc, 800.0);
+    let id = doc.get_element_by_id("box").unwrap();
+    let start = doc.active_animations[0].start_time;
+    doc.tick_animations(start + Duration::from_millis(500));
+    let generation = doc.layout_generation;
+    let sampled =
+        doc.computed_style_properties_current(id, &["opacity", "box-shadow", "text-shadow"]);
+    assert_eq!(sampled[0], "0.5");
+    let mut style = ComputedStyle::default();
+    apply_property(&mut style, "box-shadow", &sampled[1]);
+    apply_property(&mut style, "text-shadow", &sampled[2]);
+    assert_eq!(style.box_shadow[0].offset_x, 10.0);
+    assert_eq!(style.box_shadow[0].color, Color::rgba(255, 0, 0, 128));
+    assert_eq!(style.text_shadow[0].offset_x, 2.0);
+    assert_eq!(style.text_shadow[0].color, Color::rgba(0, 0, 255, 128));
+    assert_eq!(doc.layout_generation, generation);
+    assert_eq!(doc.get_computed_style(id).unwrap().opacity, 1.0);
+    assert!(doc.get_computed_style(id).unwrap().text_shadow.is_empty());
+}
+
+#[test]
+fn accent_animation_frames_keep_layout_generation_and_sample_continuously() {
+    let mut frame = crate::frame::EngineFrame::new(
+        parse_html(
+            r#"<style>
+        @keyframes tint {from{accent-color:red}to{accent-color:blue}}
+        #target{animation:tint 10s linear infinite}
+        </style><input id=target type=checkbox checked>"#,
+        ),
+        200.0,
+        100.0,
+    );
+    frame.update_frame();
+    let id = frame.doc.get_element_by_id("target").unwrap();
+    let generation = frame.doc.layout_generation;
+    let original = frame.doc.get_node(id).unwrap().style.clone();
+    let mut previous = String::new();
+    for elapsed in [1, 2, 3] {
+        frame.doc.active_animations[0].start_time =
+            std::time::Instant::now() - Duration::from_secs(elapsed);
+        let update = frame.update_frame_detailed();
+        assert!(
+            update.paint_only_display_list_rebuild,
+            "elapsed={elapsed}, update={update:?}, running={}, overrides={:?}",
+            frame.doc.needs_animation_frame, frame.doc.animation_overrides
+        );
+        assert!(!update.rebuild_display_list);
+        assert_eq!(frame.doc.layout_generation, generation);
+        let sampled = frame
+            .doc
+            .computed_style_property_current(id, "accent-color");
+        assert_ne!(sampled, previous);
+        previous = sampled;
+        assert!(std::sync::Arc::ptr_eq(
+            &original,
+            &frame.doc.get_node(id).unwrap().style
+        ));
+    }
+}
+
+#[test]
+fn radius_animation_frames_repaint_without_reflow() {
+    let mut frame = crate::frame::EngineFrame::new(
+        parse_html(r#"<style>
+            @keyframes rounding {from{border-radius:0px}to{border-radius:50px}}
+            #target{width:100px;height:100px;background:red;animation:rounding 10s linear infinite}
+            </style><div id=target></div>"#),
+        200.0,
+        200.0,
+    );
+    frame.update_frame();
+    let id = frame.doc.get_element_by_id("target").unwrap();
+    let generation = frame.doc.layout_generation;
+    let rect = frame.doc.get_node(id).unwrap().layout.border_rect;
+    let mut previous = String::new();
+    for elapsed in [1, 2, 3] {
+        frame.doc.active_animations[0].start_time = Instant::now() - Duration::from_secs(elapsed);
+        let update = frame.update_frame_detailed();
+        assert!(update.paint_only_display_list_rebuild, "{update:?}");
+        assert!(!update.rebuild_display_list, "{update:?}");
+        assert_eq!(frame.doc.layout_generation, generation);
+        assert_eq!(frame.doc.get_node(id).unwrap().layout.border_rect, rect);
+        let sampled = frame.doc.computed_style_property_current(id, "border-top-left-radius");
+        assert_ne!(sampled, previous);
+        previous = sampled;
+    }
+}
+
+#[test]
+fn accent_keyframes_resolve_variables_and_current_color_before_interpolation() {
+    let mut doc = parse_html(
+        r#"<style>
+        @keyframes tint {from{accent-color:currentColor}to{accent-color:var(--end)}}
+        #target{color:red;--end:blue;animation:tint 10s linear infinite}
+        </style><input id=target type=checkbox checked>"#,
+    );
+    LayoutEngine::new().layout(&mut doc, 200.0);
+    let id = doc.get_element_by_id("target").unwrap();
+    let start = doc.active_animations[0].start_time;
+    doc.tick_animations(start + Duration::from_secs(5));
+    let sampled = doc.computed_style_property_current(id, "accent-color");
+    assert_eq!(
+        crate::css::parse_color(&sampled),
+        Some(Color::rgb(128, 0, 128))
+    );
+    assert_eq!(doc.get_computed_style(id).unwrap().rare().accent_color, None);
+}
+
+#[test]
+fn shadow_keyframes_resolve_relative_lengths_and_current_color() {
+    let mut doc = parse_html(
+        "<style>@keyframes shadows{from{box-shadow:none;text-shadow:none}to{box-shadow:1em 2rem 1vw currentColor;text-shadow:1em 0 currentColor}}#box{font-size:30px;color:red;animation:shadows 1s linear}</style><div id='box'>shadow</div>",
+    );
+    LayoutEngine::new().layout(&mut doc, 800.0);
+    let start = doc.active_animations[0].start_time;
+    doc.tick_animations(start + Duration::from_millis(500));
+    let mut style = crate::types::ComputedStyle::default();
+    for (property, value) in doc
+        .animation_overrides
+        .values()
+        .flat_map(|props| props.iter())
+    {
+        apply_property(&mut style, property, value);
+    }
+    assert_eq!(style.box_shadow[0].offset_x, 15.0);
+    assert_eq!(style.box_shadow[0].offset_y, 16.0);
+    assert_eq!(style.box_shadow[0].blur, 4.0);
+    assert_eq!(style.box_shadow[0].color, Color::rgba(255, 0, 0, 128));
+    assert_eq!(style.text_shadow[0].offset_x, 15.0);
+    assert_eq!(style.text_shadow[0].color, Color::rgba(255, 0, 0, 128));
+}
+
+#[test]
+fn interpolate_numeric_uses_css_exponents_and_function_tokens() {
+    for (from, to, expected) in [
+        ("1e2px", "3e1px", "65px"),
+        (
+            "translateX(-2.5e1px)",
+            "translateX(5e0px)",
+            "translateX(-10px)",
+        ),
+        ("scale3d(1e-1,2,3)", "scale3d(1e1,4,5)", "scale3d(5.05,3,4)"),
+        ("none", "translateX(1e2px)", "translateX(50px)"),
+        (r"1e2p\78", "30px", "65px"),
+        ("rotate(0DEG)", "rotate(1TURN)", "rotate(180deg)"),
+    ] {
+        assert_eq!(interpolate_value(from, to, 0.5), expected, "{from} -> {to}");
+    }
+}
+
+#[test]
+fn numeric_components_keep_names_strings_urls_and_comments_opaque() {
+    let source =
+        r#"scale3d(1e-1,2,3) image1 url(image42.svg) url("image7.svg") "8px" /* 9px */ 10p\78"#;
+    let components = crate::css::numeric_components(source);
+    assert_eq!(components.len(), 4);
+    assert_eq!(
+        components
+            .iter()
+            .map(|component| component.value)
+            .collect::<Vec<_>>(),
+        vec![0.1, 2.0, 3.0, 10.0]
+    );
+    assert_eq!(components[3].unit, "px");
+    assert_eq!(&source[components[3].range.clone()], r"10p\78");
+}
+
+#[test]
 fn interpolate_value_at_zero() {
     let result = interpolate_value("0px", "100px", 0.0);
     assert!(result.contains('0'), "expected 0px, got '{}'", result);
@@ -823,6 +1504,8 @@ fn mixed_unit_translation_interpolation_preserves_reference_context() {
         ("10px", "50%", 30.0, 400.0, 105.0),
         ("1in", "48px", 30.0, 200.0, 72.0),
         ("-1em", "20px", 30.0, 200.0, -5.0),
+        ("1e2%", "2e1px", 30.0, 200.0, 110.0),
+        ("1e2%", "2e1px", 30.0, 400.0, 210.0),
     ] {
         let value = interpolate_value(
             &format!("translateX({from})"),
@@ -1156,6 +1839,140 @@ fn animation_longhands_match_comma_lists_by_index() {
 }
 
 #[test]
+fn transition_longhand_lists_survive_property_resize_and_none() {
+    let mut style = ComputedStyle::default();
+    apply_property(&mut style, "transition-duration", "1s, 2s");
+    apply_property(&mut style, "transition-timing-function", "ease-out, linear, ease-in");
+    apply_property(&mut style, "transition-property", "opacity");
+    assert_eq!(style.rare().transitions.len(), 1);
+    apply_property(&mut style, "transition-property", "opacity, width, color");
+    assert_eq!(style.rare().transitions.iter().map(|t| t.duration_ms).collect::<Vec<_>>(), vec![1000.0, 2000.0, 1000.0]);
+    assert_eq!(style.rare().transitions[2].timing_fn, EasingFn::EaseIn);
+    apply_property(&mut style, "transition-delay", "initial");
+    assert_eq!(style.rare().transitions[1].property, "width");
+    assert_eq!(style.rare().transitions[1].duration_ms, 2000.0);
+    apply_property(&mut style, "transition-property", "none");
+    assert!(style.rare().transitions.is_empty());
+    apply_property(&mut style, "transition-delay", "100ms");
+    assert!(style.rare().transitions.is_empty());
+    apply_property(&mut style, "transition-property", "opacity, width, color");
+    assert_eq!(style.rare().transitions[2].duration_ms, 1000.0);
+    assert_eq!(style.rare().transitions[2].timing_fn, EasingFn::EaseIn);
+    assert_eq!(style.rare().transitions[2].delay_ms, 100.0);
+    apply_property(&mut style, "transition-duration", "unset");
+    assert!(style.rare().transitions.iter().all(|t| t.duration_ms == 0.0));
+    assert_eq!(style.rare().transitions[2].property, "color");
+}
+
+#[test]
+fn transition_longhands_keep_computed_lists_and_inherit_only_one_field() {
+    let mut doc = parse_and_layout(r#"
+        <style>#parent { transition:color 2s 50ms linear allow-discrete }
+        #child { transition:opacity 1s ease-out; transition-duration:inherit }
+        #lists { --duration:2000; transition-property:opacity;
+            transition-duration:calc(var(--duration) * 1ms),1s;
+            transition-timing-function:ease-out,linear,ease-in }
+        #none { transition:none; transition-duration:1s,2s }
+        #none-times { transition:none 2s 50ms linear }
+        </style><div id=parent><div id=child></div></div>
+        <div id=lists></div><div id=none></div><div id=none-times></div>"#, 800.0);
+    let child = doc.get_node(doc.get_element_by_id("child").unwrap()).unwrap();
+    let transition = &child.style.rare().transitions[0];
+    assert_eq!(transition.property, "opacity");
+    assert_eq!(transition.duration_ms, 2000.0);
+    assert_eq!(transition.delay_ms, 0.0);
+    assert_eq!(transition.timing_fn, EasingFn::EaseOut);
+    assert!(!transition.allow_discrete);
+    let list_id = doc.get_element_by_id("lists").unwrap();
+    assert_eq!(doc.computed_style_property(list_id, "transition-duration"), "2s, 1s");
+    assert_eq!(doc.computed_style_property(list_id, "transition-timing-function"), "ease-out, linear, ease-in");
+    assert_eq!(doc.get_node(list_id).unwrap().style.rare().transitions.len(), 1);
+    assert_eq!(doc.get_node(list_id).unwrap().style.rare().transitions[0].property, "opacity");
+    let none_id = doc.get_element_by_id("none").unwrap();
+    assert_eq!(doc.computed_style_property(none_id, "transition-property"), "none");
+    assert_eq!(doc.computed_style_property(none_id, "transition-duration"), "1s, 2s");
+    assert!(doc.get_node(none_id).unwrap().style.rare().transitions.is_empty());
+    let none_times = doc.get_element_by_id("none-times").unwrap();
+    assert_eq!(doc.computed_style_property(none_times, "transition-property"), "none");
+    assert_eq!(doc.computed_style_property(none_times, "transition-duration"), "2s");
+    assert_eq!(doc.computed_style_property(none_times, "transition-delay"), "50ms");
+    assert_eq!(doc.computed_style_property(none_times, "transition-timing-function"), "linear");
+    doc.set_style_property(none_times, "transition", "none 2s 50ms linear");
+    doc.set_style_property(none_times, "transition-delay", "100ms");
+    LayoutEngine::new().layout(&mut doc, 800.0);
+    assert_eq!(doc.computed_style_property(none_times, "transition-property"), "none");
+    assert_eq!(doc.computed_style_property(none_times, "transition-duration"), "2s");
+    assert_eq!(doc.computed_style_property(none_times, "transition-delay"), "100ms");
+    assert!(doc.get_node(none_times).unwrap().style.rare().transitions.is_empty());
+}
+
+#[test]
+fn animation_longhand_lists_survive_name_resize_and_independent_resets() {
+    let mut style = ComputedStyle::default();
+    apply_property(&mut style, "animation-duration", "1s, 2s");
+    apply_property(&mut style, "animation-timing-function", "ease-out, linear, ease-in");
+    apply_property(&mut style, "animation-name", "first");
+    assert_eq!(style.rare().animations.len(), 1);
+    apply_property(&mut style, "animation-name", "first, second, third");
+    assert_eq!(style.rare().animations.iter().map(|a| a.duration_ms).collect::<Vec<_>>(), vec![1000.0, 2000.0, 1000.0]);
+    assert_eq!(style.rare().animations[2].timing_fn, EasingFn::EaseIn);
+    apply_property(&mut style, "animation-delay", "initial");
+    assert_eq!(style.rare().animations[0].name, "first");
+    assert_eq!(style.rare().animations[1].duration_ms, 2000.0);
+    apply_property(&mut style, "animation-duration", "unset");
+    assert!(style.rare().animations.iter().all(|a| a.duration_ms == 0.0));
+    assert_eq!(style.rare().animations[2].name, "third");
+    assert_eq!(style.rare().animations[2].timing_fn, EasingFn::EaseIn);
+}
+
+#[test]
+fn variable_animation_times_preserve_name_and_runtime_registration() {
+    let doc = parse_and_layout(r#"
+        <style>@keyframes shimmer { from { opacity:0 } to { opacity:1 } }
+        .loader { --duration:3000; --delay:750; --easing:cubic-bezier(.4,0,.2,1);
+          animation-name:shimmer; animation-duration:calc(var(--duration) * 1ms);
+          animation-delay:calc(var(--delay) * 1ms);
+          animation-timing-function:var(--easing),linear;
+          animation-fill-mode:forwards; animation-iteration-count:infinite }
+        </style><div class=loader id=loader></div>"#, 800.0);
+    let node = crate::dom::query_selector(&doc.root, "#loader").unwrap();
+    assert_eq!(node.style.rare().animations.len(), 1);
+    let animation = &node.style.rare().animations[0];
+    assert_eq!(animation.name, "shimmer");
+    assert!((animation.duration_ms - 3000.0).abs() < 0.001);
+    assert!((animation.delay_ms - 750.0).abs() < 0.001);
+    assert!(animation.iteration_count.is_infinite());
+    assert_eq!(animation.fill_mode, FillMode::Forwards);
+    assert_eq!(animation.timing_fn, EasingFn::CubicBezier(0.4, 0.0, 0.2, 1.0));
+}
+
+#[test]
+fn animation_longhands_keep_computed_lists_and_inherit_only_one_field() {
+    let mut doc = parse_and_layout(r#"
+        <style>#parent { animation:fade 2s 50ms linear }
+        #child { animation:spin 1s ease-out; animation-duration:inherit }
+        #lists { animation-duration:1s,2s; animation-name:first;
+            animation-timing-function:ease-out,linear,ease-in }
+        </style><div id=parent><div id=child></div></div><div id=lists></div>"#, 800.0);
+    let child_id = doc.get_element_by_id("child").unwrap();
+    let child = doc.get_node(child_id).unwrap();
+    assert_eq!(child.style.rare().animations[0].name, "spin");
+    assert_eq!(child.style.rare().animations[0].duration_ms, 2000.0);
+    assert_eq!(child.style.rare().animations[0].delay_ms, 0.0);
+    assert_eq!(child.style.rare().animations[0].timing_fn, EasingFn::EaseOut);
+    let list_id = doc.get_element_by_id("lists").unwrap();
+    assert_eq!(doc.computed_style_property(list_id, "animation-duration"), "1s, 2s");
+    assert_eq!(doc.computed_style_property(list_id, "animation-timing-function"), "ease-out, linear, ease-in");
+    assert_eq!(doc.get_node(list_id).unwrap().style.rare().animations.len(), 1);
+    doc.set_style_property(list_id, "animation-name", "first, second, third");
+    LayoutEngine::new().layout(&mut doc, 800.0);
+    let animations = &doc.get_node(list_id).unwrap().style.rare().animations;
+    assert_eq!(animations.len(), 3);
+    assert_eq!(animations[2].duration_ms, 1000.0);
+    assert_eq!(animations[2].timing_fn, EasingFn::EaseIn);
+}
+
+#[test]
 fn transform_interpolation_synthesizes_multi_function_identity() {
     let value = crate::types::animation_helpers::interpolate_value(
         "none",
@@ -1167,6 +1984,202 @@ fn transform_interpolation_synthesizes_multi_function_identity() {
     let value =
         crate::types::animation_helpers::interpolate_value("none", "scale(1.5) rotate(45deg)", 0.0);
     assert_eq!(value, "scale(1) rotate(0deg)");
+}
+
+fn sampled_transform_matrix(from: &str, to: &str, t: f32, width: f32, height: f32) -> [f32; 6] {
+    use crate::types::animation_helpers::{
+        TransformSampleContext, interpolate_property_value_with_context,
+    };
+    let context = TransformSampleContext {
+        current_color: None,
+        reference_w: width,
+        reference_h: height,
+        viewport_axes: ViewportAxes::Horizontal,
+        lengths: TransformCtx {
+            font_px: 20.0,
+            root_font_px: 16.0,
+            viewport_w: 1000.0,
+            viewport_h: 600.0,
+        },
+    };
+    let value = interpolate_property_value_with_context("transform", from, to, t, &context);
+    let mut style = ComputedStyle::default();
+    style.css_transform = crate::css::parse_css_transform_checked(&value).expect(&value);
+    crate::renderer::display_list_builder::compute_transform_matrix_raw(
+        &style,
+        width,
+        height,
+        &context.lengths,
+    )
+}
+
+#[test]
+fn transform_list_interpolation_pads_identity_and_matches_primitives() {
+    for (from, to, x, y) in [
+        ("none", "translate(0px, -1rem) rotate(3deg)", 0.0, -8.0),
+        (
+            "translateX(130px)",
+            "translate(0px, -1rem) rotate(3deg)",
+            65.0,
+            -8.0,
+        ),
+        (
+            "translate(0px, -1rem) rotate(3deg)",
+            "translateX(130px)",
+            65.0,
+            -8.0,
+        ),
+    ] {
+        let m = sampled_transform_matrix(from, to, 0.5, 200.0, 80.0);
+        let angle = 1.5f32.to_radians();
+        for (actual, expected) in
+            m.into_iter()
+                .zip([angle.cos(), angle.sin(), -angle.sin(), angle.cos(), x, y])
+        {
+            assert!((actual - expected).abs() < 0.0002, "{from} -> {to}: {m:?}");
+        }
+    }
+}
+
+#[test]
+fn transform_list_interpolation_has_no_midpoint_step() {
+    let from = "translateX(130px)";
+    let to = "translate(0px, -1rem) rotate(3deg)";
+    let before = sampled_transform_matrix(from, to, 0.499, 200.0, 80.0);
+    let after = sampled_transform_matrix(from, to, 0.501, 200.0, 80.0);
+    assert!((before[4] - after[4]).abs() < 0.3, "{before:?} / {after:?}");
+    assert!(
+        (before[5] - after[5]).abs() < 0.04,
+        "{before:?} / {after:?}"
+    );
+    assert!((before[1] - after[1]).abs() < 0.001);
+    let forward = sampled_transform_matrix(from, to, 0.25, 200.0, 80.0);
+    let reverse = sampled_transform_matrix(to, from, 0.75, 200.0, 80.0);
+    for (a, b) in forward.into_iter().zip(reverse) {
+        assert!((a - b).abs() < 0.0002);
+    }
+}
+
+#[test]
+fn transform_list_matching_lengths_keep_reference_context() {
+    for width in [200.0, 400.0] {
+        let m = sampled_transform_matrix(
+            "translateX(calc(50% + 1em))",
+            "translate(2rem, 50%) rotate(10deg)",
+            0.5,
+            width,
+            80.0,
+        );
+        assert!((m[4] - (width * 0.25 + 26.0)).abs() < 0.001, "{m:?}");
+        assert!((m[5] - 20.0).abs() < 0.001, "{m:?}");
+    }
+}
+
+#[test]
+fn transform_list_unmatched_suffix_uses_decomposition_not_coefficient_lerp() {
+    let from = "translateX(20%) rotate(0deg)";
+    let to = "translate(40%, 0px) scale(2) rotate(90deg)";
+    for width in [200.0, 400.0] {
+        let m = sampled_transform_matrix(from, to, 0.5, width, 80.0);
+        let diagonal = 1.5 * 45f32.to_radians().cos();
+        for (actual, expected) in
+            m.into_iter()
+                .zip([diagonal, diagonal, -diagonal, diagonal, width * 0.3, 0.0])
+        {
+            assert!((actual - expected).abs() < 0.0003, "{m:?}");
+        }
+        let reverse = sampled_transform_matrix(to, from, 0.5, width, 80.0);
+        for (a, b) in m.into_iter().zip(reverse) {
+            assert!((a - b).abs() < 0.0003);
+        }
+    }
+}
+
+#[test]
+fn transform_list_matrix_suffix_resolves_layout_relative_lengths() {
+    for width in [200.0, 400.0] {
+        let m = sampled_transform_matrix(
+            "rotate(0deg) translateX(50%)",
+            "translateY(1em)",
+            0.5,
+            width,
+            80.0,
+        );
+        assert!((m[4] - width * 0.25).abs() < 0.001, "{m:?}");
+        assert!((m[5] - 10.0).abs() < 0.001, "{m:?}");
+    }
+}
+
+#[test]
+fn transform_list_invalid_missing_arguments_are_safe() {
+    for invalid in [
+        "translate()",
+        "translateX()",
+        "translate(,)",
+        "translate(1px,)",
+        "scale()",
+        "scale(,)",
+        "scale(1, 2, 3)",
+        "rotate()",
+        "skew()",
+        "matrix()",
+        "matrix(1,0,0,1,0)",
+        "translate(garbage)",
+        "translate(1px",
+        "rotate(NaNdeg)",
+    ] {
+        assert!(
+            crate::css::parse_css_transform_checked(invalid).is_none(),
+            "{invalid}"
+        );
+        for (from, to) in [(invalid, "none"), ("none", invalid)] {
+            assert_eq!(
+                interpolate_property_value("transform", from, to, 0.25),
+                from
+            );
+            assert_eq!(interpolate_property_value("transform", from, to, 0.75), to);
+        }
+    }
+}
+
+#[test]
+fn transform_list_unsupported_3d_and_perspective_are_discrete() {
+    for unsupported in [
+        "perspective(500px)",
+        "translate3d(10px, 20px, 30px)",
+        "scale3d(1, 2, 3)",
+        "rotateX(45deg)",
+        "rotateY(20deg)",
+        "translateZ(20px)",
+        "scaleZ(2)",
+        "matrix3d(1,0,0,0,0,1,0,0,0,0,1,0,10,20,30,1)",
+    ] {
+        for (from, to) in [(unsupported, "none"), ("none", unsupported)] {
+            assert_eq!(
+                interpolate_property_value("transform", from, to, 0.25),
+                from
+            );
+            assert_eq!(interpolate_property_value("transform", from, to, 0.75), to);
+        }
+    }
+}
+
+#[test]
+fn transform_list_singular_matrix_fallback_is_safe() {
+    for singular in ["matrix(0,0,0,1,0,0)", "scale(0) rotate(30deg)"] {
+        let to = "translateX(20px)";
+        assert_eq!(
+            interpolate_property_value("transform", singular, to, 0.25),
+            singular
+        );
+        assert_eq!(
+            interpolate_property_value("transform", singular, to, 0.75),
+            to
+        );
+    }
+    // A directly matched scale may legitimately cross zero without decomposition.
+    let m = sampled_transform_matrix("scale(0)", "scale(2)", 0.5, 200.0, 80.0);
+    assert_eq!(m, [1.0, 0.0, 0.0, 1.0, 0.0, 0.0]);
 }
 
 #[test]
@@ -1200,7 +2213,7 @@ fn transitionable_style_includes_common_length_and_side_color_properties() {
     crate::css::apply_property(&mut s, "column-rule-style", "double");
     crate::css::apply_property(&mut s, "column-rule-color", "navy");
 
-    let values = extract_transitionable_style(&s);
+    let values = extract_transitionable_style_for(&s, |_| true);
     assert_eq!(values.get("width").map(String::as_str), Some("10px"));
     assert_eq!(values.get("left").map(String::as_str), Some("25%"));
     assert_eq!(values.get("gap").map(String::as_str), Some("2em"));
@@ -1975,7 +2988,7 @@ fn keyframe_easing_merges_duplicate_offsets_and_ignores_invalid_descriptors() {
         "steps(1,jump-none)",
         "steps(2,other)",
         "cubic-bezier(2,0,1,1)",
-        "linear(0)",
+        "linear()",
     ] {
         let frames = extract_keyframes(&format!(
             "@keyframes probe{{0%{{opacity:0;animation-timing-function:step-start}}0%{{left:0px;animation-timing-function:{invalid}}}100%{{opacity:1}}}}"
@@ -2018,6 +3031,40 @@ fn one_sided_to_keyframe_starts_from_underlying_style() {
 }
 
 #[test]
+fn filter_keyframes_resolve_relative_lengths_and_current_color_before_sampling() {
+    let mut doc = parse_html(
+        r#"<style>
+        @keyframes filters { from { filter: none; } to {
+            filter: blur(1em) drop-shadow(currentColor 1em 2em 0);
+        } }
+        #box { font-size: 30px; color: red; animation: filters 1s linear; }
+    </style><div id="box">filter</div>"#,
+    );
+    LayoutEngine::new().layout(&mut doc, 800.0);
+    let start = doc.active_animations[0].start_time;
+    doc.tick_animations(start + Duration::from_millis(500));
+    let value = doc
+        .animation_overrides
+        .values()
+        .flat_map(|props| props.iter())
+        .find(|(name, _)| name == "filter")
+        .map(|(_, value)| value)
+        .unwrap();
+    assert_eq!(
+        crate::css::parse_css_filter(value).ops,
+        vec![
+            FilterOp::Blur(15.0),
+            FilterOp::DropShadow {
+                dx: 15.0,
+                dy: 30.0,
+                blur: 0.0,
+                color: Color::rgba(255, 0, 0, 128)
+            },
+        ]
+    );
+}
+
+#[test]
 fn animation_composition_add_composes_opacity_with_underlying_style() {
     let html = r#"<html><head><style>
         @keyframes alpha-effect {
@@ -2048,6 +3095,32 @@ fn animation_composition_add_composes_opacity_with_underlying_style() {
         (opacity - 0.45).abs() < 0.05,
         "additive opacity composition should add sampled .2 effect to .25 base, got {opacity}"
     );
+}
+
+#[test]
+fn one_sided_keyword_keyframes_synthesize_computed_endpoints() {
+    for (property, from, to) in [
+        ("text-align", "left", "right"),
+        ("border-top-style", "solid", "dashed"),
+        ("object-fit", "contain", "cover"),
+    ] {
+        let mut doc = parse_html(&format!(
+            "<style>@keyframes keyword {{to {{{property}:{to}}}}}
+            #box {{{property}:{from};animation:keyword 1s linear}}</style><div id=box>Text</div>"
+        ));
+        LayoutEngine::new().layout(&mut doc, 800.0);
+        let id = doc.get_element_by_id("box").unwrap();
+        let start = doc.active_animations[0].start_time;
+        for (millis, expected) in [(499, from), (500, to)] {
+            doc.tick_animations(start + Duration::from_millis(millis));
+            let value = &doc.animation_overrides[&id]
+                .iter()
+                .find(|(name, _)| name == property)
+                .unwrap()
+                .1;
+            assert_eq!(value, expected, "{property} at {millis}ms");
+        }
+    }
 }
 
 #[test]
@@ -2134,12 +3207,12 @@ fn svg_fill_keyframes_synthesize_underlying_style() {
         .animation_overrides
         .values()
         .flat_map(|props| props.iter())
-        .find(|(prop, _)| prop == "fill")
+        .find(|(prop, _)| prop == "fill-color")
         .map(|(_, value)| value.as_str())
-        .expect("SVG fill animation should produce an override");
+        .expect("SVG fill animation should produce a typed color override");
 
     assert!(
-        fill.starts_with("rgba(128,0,128"),
+        crate::css::parse_color(fill) == Some(Color::rgb(128, 0, 128)),
         "fill should interpolate from underlying red to keyframe blue, got {fill}"
     );
 }
@@ -2498,6 +3571,143 @@ fn tick_animations_backwards_fill_during_delay() {
         has_opacity,
         "backwards fill should apply 'from' keyframe during delay"
     );
+}
+
+#[test]
+fn discontinuous_easing_uses_before_flag_only_at_its_specified_boundaries() {
+    use crate::types::animation_helpers::apply_easing_with_before;
+    let at = |source: &str, progress, before| apply_easing_with_before(&parse_easing(source), progress, before);
+    for (source, before, after) in [
+        ("steps(2, jump-start)", 0.5, 1.0),
+        ("steps(2, jump-end)", 0.0, 0.5),
+        ("steps(2, jump-none)", 0.0, 1.0),
+        ("steps(2, jump-both)", 1.0 / 3.0, 2.0 / 3.0),
+    ] {
+        assert!((at(source, 0.5, true) - before).abs() < 0.0001, "{source}");
+        assert!((at(source, 0.5, false) - after).abs() < 0.0001, "{source}");
+        assert_eq!(at(source, 0.51, true), at(source, 0.51, false));
+    }
+    assert_eq!(at("step-start", 0.0, true), 0.0);
+    assert_eq!(at("step-start", 0.0, false), 1.0);
+    let linear = "linear(.2 0%, .8 0%, .4 50%, .9 50%, 1 100%)";
+    assert_eq!(at(linear, 0.0, true), 0.2);
+    assert_eq!(at(linear, 0.0, false), 0.8);
+    assert_eq!(at(linear, 0.5, true), 0.9);
+    assert_eq!(at(linear, 0.5, false), 0.9);
+}
+
+#[test]
+fn cubic_easing_extrapolates_using_normative_endpoint_tangents() {
+    for (source, input, expected) in [
+        ("cubic-bezier(.5,1,.5,0)", -0.25, -0.5),
+        ("cubic-bezier(.5,1,.5,0)", 1.25, 1.5),
+        ("cubic-bezier(0,.9,.5,.25)", -0.2, -0.1),
+        ("cubic-bezier(.5,.25,1,.9)", 1.2, 1.3),
+        ("cubic-bezier(0,.9,0,-.9)", -0.2, 0.0),
+        ("cubic-bezier(1,.1,1,.2)", 1.2, 1.0),
+    ] {
+        assert!((apply_easing(&parse_easing(source), input) - expected).abs() < 0.00001, "{source} at {input}");
+    }
+}
+
+#[test]
+fn cubic_easing_flat_tangents_retain_precise_monotonic_progress() {
+    let curve = parse_easing("cubic-bezier(0,.333333333333,0,.666666666667)");
+    for input in [1e-9_f32, 1e-6, 0.001, 0.125, 0.5, 0.999999] {
+        assert!((apply_easing(&curve, input) - input.cbrt()).abs() < 0.000001, "input={input}");
+    }
+    let coordinate = |a: f64, b: f64, u: f64| {
+        3.0 * (1.0 - u).powi(2) * u * a + 3.0 * (1.0 - u) * u.powi(2) * b + u.powi(3)
+    };
+    for x1 in [0.0, 0.2, 0.5, 1.0] {
+        for x2 in [0.0, 0.3, 0.75, 1.0] {
+            let curve = EasingFn::CubicBezier(x1, -0.5, x2, 1.5);
+            for input in [1e-9_f32, 1e-6, 0.01, 0.2, 0.5, 0.9, 0.999999] {
+                let (mut low, mut high) = (0.0, 1.0);
+                for _ in 0..64 {
+                    let middle = (low + high) * 0.5;
+                    let x = coordinate(f64::from(x1), f64::from(x2), middle);
+                    if x == f64::from(input) {
+                        low = middle;
+                        high = middle;
+                        break;
+                    }
+                    if x < f64::from(input) {
+                        low = middle;
+                    } else { high = middle; }
+                }
+                let expected = coordinate(-0.5, 1.5, (low + high) * 0.5) as f32;
+                assert!((apply_easing(&curve, input) - expected).abs() < 0.000001,
+                    "x1={x1}, x2={x2}, input={input}");
+            }
+        }
+    }
+}
+
+#[test]
+fn animation_active_progress_does_not_snap_near_start_or_iteration_boundaries() {
+    for direction in ["normal", "reverse", "alternate", "alternate-reverse"] {
+        let mut doc = doc_with_animation(&format!("animation:fade 1s linear 2 {direction} both;"));
+        let id = doc.active_animations[0].element_id;
+        let start = doc.active_animations[0].start_time;
+        for nanos in [1_000_u64, 1_000_000_000, 1_000_001_000, 2_000_000_000] {
+            doc.tick_animations(start + Duration::from_nanos(nanos));
+            let actual = doc.animation_overrides[&id].iter()
+                .find(|(property, _)| property == "opacity").unwrap().1.parse::<f32>().unwrap();
+            let (iteration, fraction) = if nanos == 2_000_000_000 { (1, 1.0) }
+                else { ((nanos / 1_000_000_000) as u32, (nanos % 1_000_000_000) as f32 / 1_000_000_000.0) };
+            let reverse = match direction {
+                "reverse" => true,
+                "alternate" => iteration % 2 == 1,
+                "alternate-reverse" => iteration % 2 == 0,
+                _ => false,
+            };
+            let expected = if reverse { 1.0 - fraction } else { fraction };
+            assert!((actual - expected).abs() < 0.0001, "{direction} at {nanos}ns: {actual} vs {expected}");
+        }
+    }
+}
+
+#[test]
+fn animation_fill_separates_delay_endpoints_from_keyframe_easing() {
+    let opacity = |doc: &Document, id| doc.animation_overrides[&id].iter()
+        .find(|(property, _)| property == "opacity").unwrap().1.parse::<f32>().unwrap();
+    let mut delayed = doc_with_animation("animation: fade 1s step-start 1s both;");
+    let id = delayed.active_animations[0].element_id;
+    let start = delayed.active_animations[0].start_time;
+    delayed.tick_animations(start + Duration::from_millis(500));
+    assert_eq!(opacity(&delayed, id), 0.0);
+    delayed.tick_animations(start + Duration::from_millis(1000));
+    assert_eq!(opacity(&delayed, id), 1.0);
+
+    for direction in ["reverse", "alternate-reverse"] {
+        let mut doc = doc_with_animation(&format!("animation: fade 1s step-start {direction} both;"));
+        let id = doc.active_animations[0].element_id;
+        let start = doc.active_animations[0].start_time;
+        doc.tick_animations(start + Duration::from_millis(999));
+        assert_eq!(opacity(&doc, id), 1.0);
+        doc.tick_animations(start + Duration::from_millis(1001));
+        assert_eq!(opacity(&doc, id), 1.0);
+    }
+    let mut fractional = doc_with_animation("animation: fade 1s steps(2, end) .5 reverse forwards;");
+    let id = fractional.active_animations[0].element_id;
+    let start = fractional.active_animations[0].start_time;
+    fractional.tick_animations(start + Duration::from_millis(501));
+    assert_eq!(opacity(&fractional, id), 0.5);
+
+    let mut delayed_linear = doc_with_animation("animation: fade 1s linear(.2 0%, .8 0%, 1 100%) 1s both;");
+    let id = delayed_linear.active_animations[0].element_id;
+    let start = delayed_linear.active_animations[0].start_time;
+    delayed_linear.tick_animations(start + Duration::from_millis(500));
+    assert_eq!(opacity(&delayed_linear, id), 0.0);
+    delayed_linear.tick_animations(start + Duration::from_millis(1000));
+    assert_eq!(opacity(&delayed_linear, id), 0.8);
+
+    let mut terminal = doc_with_animation("animation: fade 1s linear(.2, .6) forwards;");
+    let id = terminal.active_animations[0].element_id;
+    let start = terminal.active_animations[0].start_time;
+    terminal.tick_animations(start + Duration::from_millis(1001));
+    assert_eq!(opacity(&terminal, id), 0.6);
 }
 
 #[test]
@@ -3044,6 +4254,89 @@ fn delayed_transition_jump_past_end_still_dispatches_start_before_end() {
 }
 
 #[test]
+fn sync_transitions_collected_context_preserves_transform_reversal_lengths() {
+    use crate::types::animation_helpers::{
+        TransformSampleContext, interpolate_property_value_with_context,
+    };
+    let mut doc = parse_html("<div style='font-size:99px'><div id='box'></div></div>");
+    let id = doc.get_element_by_id("box").unwrap();
+    doc.viewport_w = 1000.0;
+    doc.viewport_h = 600.0;
+    apply_property(std::sync::Arc::make_mut(&mut doc.root.style), "font-size", "20px");
+    let node = doc.get_box_by_id_mut(id).unwrap();
+    node.layout.border_rect.w = 240.0;
+    node.layout.border_rect.h = 80.0;
+    let style = std::sync::Arc::make_mut(&mut node.style);
+    apply_property(style, "font-size", "30px");
+    apply_property(style, "transform", "translate(1em, 2rem)");
+    apply_property(style, "transition", "transform 1s linear");
+    let start = Instant::now();
+    doc.sync_transitions(start);
+    apply_property(std::sync::Arc::make_mut(&mut doc.get_box_by_id_mut(id).unwrap().style),
+        "transform", "translate(50%, 10vh)");
+    doc.sync_transitions(start);
+    let old = doc.transition_states[&id][0].clone();
+    assert_eq!(old.property, "transform");
+
+    // Resize and update the target between animation ticks. Context must use
+    // current geometry/root font, not a cached context or the parent's font.
+    apply_property(std::sync::Arc::make_mut(&mut doc.root.style), "font-size", "24px");
+    let node = doc.get_box_by_id_mut(id).unwrap();
+    node.layout.border_rect.w = 320.0;
+    node.layout.border_rect.h = 100.0;
+    apply_property(std::sync::Arc::make_mut(&mut node.style), "transform", "translate(1em, 2rem)");
+    let context = TransformSampleContext {
+        current_color: Some(node.style.color),
+        reference_w: 320.0, reference_h: 100.0,
+        viewport_axes: ViewportAxes::Horizontal,
+        lengths: TransformCtx { font_px: 30.0, root_font_px: 24.0,
+            viewport_w: 1000.0, viewport_h: 600.0 },
+    };
+    let expected = interpolate_property_value_with_context(
+        "transform", &old.from_value, &old.to_value, 0.6, &context);
+    let events = record_css_events(&mut doc, id, &["transitioncancel", "transitionrun", "transitionstart"]);
+    doc.sync_transitions(start + Duration::from_millis(600));
+    let reversed = &doc.transition_states[&id][0];
+    assert_eq!(reversed.from_value, expected);
+    assert_eq!(reversed.to_value, old.from_value);
+    assert!((reversed.duration_ms - 600.0).abs() < 0.1);
+    assert_eq!(events.lock().unwrap().iter().map(|e| e.0.as_str()).collect::<Vec<_>>(),
+        ["transitioncancel", "transitionrun", "transitionstart"]);
+}
+
+#[test]
+fn sync_transitions_unchanged_siblings_keep_snapshots_and_running_states() {
+    let mut html = String::new();
+    for index in 0..128 {
+        html.push_str(&format!("<div id='box{index}' style='opacity:0;transition:opacity 1s linear'></div>"));
+    }
+    let mut doc = parse_html(&html);
+    let ids: Vec<_> = (0..128).map(|i| doc.get_element_by_id(&format!("box{i}")).unwrap()).collect();
+    let start = Instant::now();
+    doc.sync_transitions(start);
+    for id in &ids {
+        doc.prev_styles.get_mut(id).unwrap().insert("sentinel".into(), "kept".into());
+    }
+    let id = ids[127];
+    let untouched = doc.transition_style_refs[&ids[0]].clone();
+    std::sync::Arc::make_mut(&mut doc.get_box_by_id_mut(id).unwrap().style).opacity = 1.0;
+    doc.sync_transitions(start + Duration::from_millis(10));
+    assert_eq!(doc.transition_states.len(), 1);
+    let running_start = doc.transition_states[&id][0].start_time;
+    for other in &ids[..127] {
+        assert_eq!(doc.prev_styles[other]["sentinel"], "kept");
+    }
+    assert!(std::sync::Arc::ptr_eq(&untouched, &doc.transition_style_refs[&ids[0]]));
+    doc.sync_transitions(start + Duration::from_millis(20));
+    assert_eq!(doc.transition_states[&id][0].start_time, running_start);
+    std::sync::Arc::make_mut(&mut doc.get_box_by_id_mut(id).unwrap().style).rare_mut().transitions.clear();
+    let events = record_css_events(&mut doc, id, &["transitioncancel"]);
+    doc.sync_transitions(start + Duration::from_millis(30));
+    assert!(doc.transition_states.is_empty());
+    assert_eq!(events.lock().unwrap().len(), 1);
+}
+
+#[test]
 fn unchanged_transition_style_skips_extraction_but_mutation_and_removal_update_state() {
     let mut doc = parse_html("<div id='box'></div>");
     let id = doc.get_element_by_id("box").unwrap();
@@ -3544,6 +4837,369 @@ fn allow_discrete_pointer_events_transition_flips_at_halfway() {
         .and_then(|props| props.iter().find(|(k, _)| k == "pointer-events"))
         .map(|(_, v)| v.as_str());
     assert_eq!(after_half, Some("none"));
+}
+
+#[test]
+fn discrete_keyword_transitions_use_computed_values_and_require_opt_in() {
+    let cases = [
+        ("border-top-style", "solid", "dashed"),
+        ("border-right-style", "solid", "double"),
+        ("border-bottom-style", "solid", "dotted"),
+        ("border-left-style", "solid", "none"),
+        ("overflow-x", "hidden", "scroll"),
+        ("overflow-y", "hidden", "auto"),
+        ("text-align", "left", "right"),
+        ("text-transform", "none", "uppercase"),
+        ("white-space", "normal", "pre"),
+        ("hyphens", "manual", "none"),
+        ("flex-direction", "row", "column"),
+        ("object-fit", "contain", "cover"),
+    ];
+    for (property, from, to) in cases {
+        for behavior in ["normal", "allow-discrete"] {
+            let mut doc = parse_html(&format!(
+                "<div id=box style='{property}:{from};transition:{property} 1s linear {behavior}'></div>"
+            ));
+            let id = doc.get_element_by_id("box").unwrap();
+            LayoutEngine::new().layout(&mut doc, 800.0);
+            assert_eq!(
+                doc.computed_style_property_current(id, property),
+                from,
+                "{property}"
+            );
+            let start = Instant::now();
+            doc.sync_transitions(start);
+            let style = std::sync::Arc::make_mut(&mut doc.get_box_by_id_mut(id).unwrap().style);
+            crate::css::apply_property(style, property, to);
+            doc.sync_transitions(start);
+            assert_eq!(
+                doc.computed_style_property_current(id, property),
+                to,
+                "{property}"
+            );
+            if behavior == "normal" {
+                assert!(
+                    !doc.transition_states
+                        .get(&id)
+                        .is_some_and(|states| !states.is_empty()),
+                    "normal must not transition {property}"
+                );
+                continue;
+            }
+            let states = doc.transition_states.get(&id).expect(property);
+            assert_eq!(states.len(), 1, "{property}");
+            assert_eq!(states[0].from_value, from, "{property}");
+            assert_eq!(states[0].to_value, to, "{property}");
+            for (millis, expected) in [(499, from), (500, to), (750, to)] {
+                doc.tick_animations(start + Duration::from_millis(millis));
+                let sampled = &doc.animation_overrides[&id];
+                assert_eq!(
+                    sampled.iter().find(|(name, _)| name == property).unwrap().1,
+                    expected,
+                    "{property} at {millis}ms"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn discrete_all_transitions_keep_unchanged_style_snapshots() {
+    let mut doc = parse_html(
+        "<div id=box style='text-align:left;object-fit:contain;transition:all 1s linear allow-discrete'></div>",
+    );
+    let id = doc.get_element_by_id("box").unwrap();
+    LayoutEngine::new().layout(&mut doc, 800.0);
+    let start = Instant::now();
+    doc.sync_transitions(start);
+    let style = std::sync::Arc::make_mut(&mut doc.get_box_by_id_mut(id).unwrap().style);
+    crate::css::apply_property(style, "text-align", "right");
+    crate::css::apply_property(style, "object-fit", "cover");
+    doc.sync_transitions(start);
+    assert_eq!(doc.transition_states[&id].len(), 2);
+    let storage = doc.prev_styles[&id].get("text-align").unwrap().as_ptr();
+    for frame in 1..=10 {
+        doc.sync_transitions(start + Duration::from_millis(frame * 16));
+        assert_eq!(
+            doc.prev_styles[&id].get("text-align").unwrap().as_ptr(),
+            storage,
+            "unchanged style must not rebuild its serialized snapshot"
+        );
+        assert_eq!(doc.transition_states[&id].len(), 2);
+    }
+}
+
+#[test]
+fn discrete_transition_snapshots_only_serialize_requested_extra_keywords() {
+    let mut doc = parse_html("<div id=box style='transition:text-align 1s allow-discrete'></div>");
+    let id = doc.get_element_by_id("box").unwrap();
+    LayoutEngine::new().layout(&mut doc, 800.0);
+    doc.sync_transitions(Instant::now());
+    for &property in crate::dom::computed_style::DISCRETE_STYLE_PROPERTIES {
+        assert_eq!(
+            doc.prev_styles[&id].contains_key(property),
+            property == "text-align",
+            "unrequested keyword {property} should not allocate a serialized snapshot"
+        );
+    }
+}
+
+#[test]
+fn newly_selected_discrete_transition_uses_before_change_style() {
+    let mut doc =
+        parse_html("<div id=box style='text-align:left;transition:opacity 1s linear'></div>");
+    let id = doc.get_element_by_id("box").unwrap();
+    LayoutEngine::new().layout(&mut doc, 800.0);
+    let start = Instant::now();
+    doc.sync_transitions(start);
+    assert!(!doc.prev_styles[&id].contains_key("text-align"));
+    let style = std::sync::Arc::make_mut(&mut doc.get_box_by_id_mut(id).unwrap().style);
+    crate::css::apply_property(style, "text-align", "right");
+    crate::css::apply_property(style, "transition", "text-align 1s linear allow-discrete");
+    doc.sync_transitions(start);
+    let transition = &doc.transition_states[&id][0];
+    assert_eq!(transition.property, "text-align");
+    assert_eq!(transition.from_value, "left");
+    assert_eq!(transition.to_value, "right");
+}
+
+#[test]
+fn transition_shorthands_expand_once_and_last_matching_definition_wins() {
+    for (declaration, left_ms, other_ms) in [
+        ("margin 2s linear, margin-left 1s linear", 1000.0, 2000.0),
+        ("margin-left 1s linear, margin 2s linear", 2000.0, 2000.0),
+        (
+            "all 3s linear, margin 2s linear, margin-left 1s linear",
+            1000.0,
+            2000.0,
+        ),
+        ("margin 2s linear, all 3s linear", 3000.0, 3000.0),
+        ("margin 2s linear, margin-left 0s linear", 0.0, 2000.0),
+    ] {
+        let mut doc = parse_html(&format!(
+            "<div id=box style='margin:0;transition:{declaration}'></div>"
+        ));
+        let id = doc.get_element_by_id("box").unwrap();
+        LayoutEngine::new().layout(&mut doc, 800.0);
+        let start = Instant::now();
+        doc.sync_transitions(start);
+        let events = record_css_events(&mut doc, id, &["transitionrun"]);
+        let style = std::sync::Arc::make_mut(&mut doc.get_box_by_id_mut(id).unwrap().style);
+        crate::css::apply_property(style, "margin", "10px 20px 30px 40px");
+        doc.sync_transitions(start);
+        let states = &doc.transition_states[&id];
+        assert_eq!(
+            states.len(),
+            if left_ms == 0.0 { 3 } else { 4 },
+            "{declaration}"
+        );
+        for (property, target) in [
+            ("margin-top", "10px"),
+            ("margin-right", "20px"),
+            ("margin-bottom", "30px"),
+            ("margin-left", "40px"),
+        ] {
+            let state = states.iter().find(|state| state.property == property);
+            if property == "margin-left" && left_ms == 0.0 {
+                assert!(state.is_none());
+                continue;
+            }
+            let state = state.unwrap();
+            assert_eq!(state.to_value, target);
+            assert_eq!(
+                state.duration_ms,
+                if property == "margin-left" {
+                    left_ms
+                } else {
+                    other_ms
+                },
+                "{declaration}: {property}"
+            );
+        }
+        let events = events.lock().unwrap();
+        assert_eq!(events.len(), states.len());
+        assert!(
+            events
+                .iter()
+                .all(|(_, _, property, _)| property.starts_with("margin-"))
+        );
+    }
+}
+
+#[test]
+fn shorthand_transition_keeps_running_longhands_and_cancels_only_removed_ones() {
+    let mut doc = parse_html("<div id=box style='margin:0;transition:margin 2s linear'></div>");
+    let id = doc.get_element_by_id("box").unwrap();
+    LayoutEngine::new().layout(&mut doc, 800.0);
+    let start = Instant::now();
+    doc.sync_transitions(start);
+    let style = std::sync::Arc::make_mut(&mut doc.get_box_by_id_mut(id).unwrap().style);
+    crate::css::apply_property(style, "margin", "10px");
+    doc.sync_transitions(start);
+    doc.sync_transitions(start + Duration::from_millis(10));
+    assert_eq!(doc.transition_states[&id].len(), 4);
+    let events = record_css_events(&mut doc, id, &["transitioncancel"]);
+    let style = std::sync::Arc::make_mut(&mut doc.get_box_by_id_mut(id).unwrap().style);
+    crate::css::apply_property(style, "transition", "margin-left 2s linear");
+    doc.sync_transitions(start + Duration::from_millis(20));
+    assert_eq!(doc.transition_states[&id].len(), 1);
+    assert_eq!(doc.transition_states[&id][0].property, "margin-left");
+    assert_eq!(events.lock().unwrap().len(), 3);
+}
+
+#[test]
+fn shorthand_discrete_transition_obeys_later_longhand_behavior() {
+    let mut doc = parse_html(
+        "<div id=box style='border-style:solid;transition:border-style 2s linear allow-discrete, border-top-style 1s linear normal'></div>",
+    );
+    let id = doc.get_element_by_id("box").unwrap();
+    LayoutEngine::new().layout(&mut doc, 800.0);
+    let start = Instant::now();
+    doc.sync_transitions(start);
+    let style = std::sync::Arc::make_mut(&mut doc.get_box_by_id_mut(id).unwrap().style);
+    crate::css::apply_property(style, "border-style", "dashed");
+    doc.sync_transitions(start);
+    let states = &doc.transition_states[&id];
+    assert_eq!(states.len(), 3);
+    assert!(
+        states
+            .iter()
+            .all(|state| state.property != "border-top-style")
+    );
+    assert!(
+        states
+            .iter()
+            .all(|state| state.duration_ms == 2000.0 && state.allow_discrete)
+    );
+}
+
+#[test]
+fn shorthand_transition_uses_distinct_longhand_values_not_aggregate_shortcuts() {
+    for (property, from, to, expected) in [
+        ("gap", "0px", "10px 20px", vec!["row-gap", "column-gap"]),
+        (
+            "padding",
+            "0px",
+            "10px 20px",
+            vec![
+                "padding-top",
+                "padding-right",
+                "padding-bottom",
+                "padding-left",
+            ],
+        ),
+        (
+            "border-radius",
+            "0px",
+            "10px 20px",
+            vec![
+                "border-top-left-radius",
+                "border-top-right-radius",
+                "border-bottom-left-radius",
+                "border-bottom-right-radius",
+            ],
+        ),
+        (
+            "background-position",
+            "0px 0px",
+            "10px 20px",
+            vec!["background-position-x", "background-position-y"],
+        ),
+        (
+            "overflow",
+            "hidden",
+            "scroll",
+            vec!["overflow-x", "overflow-y"],
+        ),
+    ] {
+        let mut doc = parse_html(&format!(
+            "<div id=box style='{property}:{from};transition:{property} 2s linear allow-discrete'></div>"
+        ));
+        let id = doc.get_element_by_id("box").unwrap();
+        LayoutEngine::new().layout(&mut doc, 800.0);
+        let start = Instant::now();
+        doc.sync_transitions(start);
+        let style = std::sync::Arc::make_mut(&mut doc.get_box_by_id_mut(id).unwrap().style);
+        crate::css::apply_property(style, property, to);
+        doc.sync_transitions(start);
+        let states = &doc.transition_states[&id];
+        assert_eq!(states.len(), expected.len(), "{property}");
+        assert!(
+            expected
+                .iter()
+                .all(|name| states.iter().any(|state| state.property == *name)),
+            "{property}: {states:?}"
+        );
+        assert!(states.iter().all(|state| state.property != property));
+    }
+}
+
+#[test]
+fn border_color_transition_preserves_each_sides_starting_color() {
+    let mut doc = parse_html(
+        "<div id=box style='border-color:#ff0000 #008000 #0000ff #000000;transition:border-color 2s linear'></div>",
+    );
+    let id = doc.get_element_by_id("box").unwrap();
+    LayoutEngine::new().layout(&mut doc, 800.0);
+    let start = Instant::now();
+    doc.sync_transitions(start);
+    let names = [
+        "border-top-color",
+        "border-right-color",
+        "border-bottom-color",
+        "border-left-color",
+    ];
+    let before: Vec<_> = names
+        .iter()
+        .map(|name| doc.prev_styles[&id][*name].clone())
+        .collect();
+    let style = std::sync::Arc::make_mut(&mut doc.get_box_by_id_mut(id).unwrap().style);
+    crate::css::apply_property(style, "border-color", "#800080");
+    doc.sync_transitions(start);
+    let states = &doc.transition_states[&id];
+    assert_eq!(states.len(), 4);
+    for (name, from) in names.iter().zip(&before) {
+        assert_eq!(
+            &states
+                .iter()
+                .find(|state| state.property == *name)
+                .unwrap()
+                .from_value,
+            from
+        );
+    }
+    doc.tick_animations(start + Duration::from_millis(1000));
+    let sampled: std::collections::HashSet<_> = doc.animation_overrides[&id]
+        .iter()
+        .map(|(_, value)| value)
+        .collect();
+    assert_eq!(
+        sampled.len(),
+        4,
+        "each side must interpolate from its own color"
+    );
+}
+
+#[test]
+fn changed_normal_discrete_target_cancels_previous_opt_in_transition() {
+    let mut doc = parse_html(
+        "<div id=box style='text-align:left;transition:text-align 2s linear allow-discrete'></div>",
+    );
+    let id = doc.get_element_by_id("box").unwrap();
+    LayoutEngine::new().layout(&mut doc, 800.0);
+    let start = Instant::now();
+    doc.sync_transitions(start);
+    let style = std::sync::Arc::make_mut(&mut doc.get_box_by_id_mut(id).unwrap().style);
+    crate::css::apply_property(style, "text-align", "right");
+    doc.sync_transitions(start);
+    assert_eq!(doc.transition_states[&id].len(), 1);
+    let events = record_css_events(&mut doc, id, &["transitioncancel"]);
+    let style = std::sync::Arc::make_mut(&mut doc.get_box_by_id_mut(id).unwrap().style);
+    crate::css::apply_property(style, "text-align", "center");
+    crate::css::apply_property(style, "transition-behavior", "normal");
+    doc.sync_transitions(start + Duration::from_millis(500));
+    assert!(doc.transition_states.is_empty());
+    assert_eq!(events.lock().unwrap().len(), 1);
 }
 
 #[test]

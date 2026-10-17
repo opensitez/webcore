@@ -88,14 +88,14 @@ fn test_text_shadow_inherited_by_text_node() {
     let doc = parse_and_layout(html, 800.0);
 
     let p = find_box(&doc.root, &|b| b.tag == "p").expect("p not found");
-    assert!(p.style.text_shadow.is_some(), "p should have text_shadow");
+    assert!(!p.style.text_shadow.is_empty(), "p should have text_shadow");
 
     // The #text child must inherit it
     let text_node = find_box(&doc.root, &|b| b.tag == "#text").expect("#text not found");
     let ts = text_node
         .style
         .text_shadow
-        .as_ref()
+        .first()
         .expect("#text must inherit text_shadow from parent");
     assert!((ts.offset_x - 2.0).abs() < 0.01, "offset_x should be 2");
     assert!((ts.offset_y - 2.0).abs() < 0.01, "offset_y should be 2");
@@ -121,7 +121,7 @@ fn test_text_shadow_not_inherited_across_block_boundary() {
         let mut v = Vec::new();
         let mut collect = |b: &WebCore| {
             if b.tag == "p" {
-                v.push(b.style.text_shadow.is_some());
+                v.push(!b.style.text_shadow.is_empty());
             }
         };
         walk_boxes(&doc.root, &mut collect);

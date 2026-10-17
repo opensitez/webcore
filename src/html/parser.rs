@@ -5,7 +5,43 @@ use super::*;
 use crate::css::*;
 use crate::types::*;
 
+#[cfg(test)]
+thread_local! {
+    static BYPASS_TREE_INLINE_CACHE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Full-tree assembly adds author origin later and leaves URLs unresolved.
+/// Cache raw source so warm parses skip both normalization and CSS parsing.
+fn parsed_tree_inline_stylesheet(css: &str) -> std::sync::Arc<Stylesheet> {
+    let parse = || {
+        let mut sheet = Stylesheet::default();
+        sheet.parse_and_add(&normalize_css_text(css));
+        std::sync::Arc::new(sheet)
+    };
+    let key = format!("\0html-tree-inline-v1\0{css}");
+    let cacheable = key.len() <= crate::PARSED_CSS_CACHE_MAX_BYTES / 2;
+    if cacheable {
+        if let Some(sheet) = crate::cached_parsed_stylesheet_shared(&key) {
+            return sheet;
+        }
+    }
+    let sheet = parse();
+    if cacheable {
+        let bytes = crate::stylesheet_cache_bytes(&sheet).saturating_add(key.len());
+        if let Ok(mut cache) = crate::PARSED_CSS_CACHE.try_lock() {
+            cache.insert(key, sheet.clone(), bytes);
+        }
+    }
+    sheet
+}
+
 // ─── Parser ─────────────────────────────────────────────────────────────────
+
+#[derive(Default)]
+pub(crate) struct DocumentAttributes {
+    pub(crate) html: crate::dom::attrs::AttrMap,
+    pub(crate) body: crate::dom::attrs::AttrMap,
+}
 
 pub(crate) struct HtmlParser {
     pub(crate) tokens: Vec<Token>,
@@ -13,6 +49,8 @@ pub(crate) struct HtmlParser {
     pub(crate) stylesheet: Stylesheet,
     pub(crate) title: String,
     pub(crate) base_url: String,
+    pub(crate) base_href_seen: bool,
+    pub(crate) base_url_observer: Option<std::rc::Rc<std::cell::RefCell<String>>>,
     pub(crate) linked_stylesheets: Vec<(String, String)>, // (href, media)
     pub(crate) document_stylesheets: Vec<DocumentStylesheet>,
     pub(crate) meta_color_scheme: Option<String>,
@@ -29,6 +67,8 @@ pub(crate) struct HtmlParser {
     /// the user as fallback), `<script>` is discarded.
     pub(crate) on_script:
         Option<Box<dyn FnMut(&str, &crate::dom::attrs::AttrMap, &str) -> bool + 'static>>,
+    pub(crate) legacy_raw_noscript: bool,
+    pub(crate) document_attributes: Option<DocumentAttributes>,
     /// Whether the head has been closed — the one bit of HTML §13.2.6's
     /// insertion-mode state this parser needs.
     ///
@@ -130,6 +170,16 @@ fn svg_dom_tag_name(node: &crate::svg::SvgNode) -> String {
 }
 
 impl HtmlParser {
+    pub(crate) fn add_inline_stylesheet(&mut self, css: &str) {
+        #[cfg(test)]
+        if BYPASS_TREE_INLINE_CACHE.with(|bypass| bypass.get()) {
+            self.stylesheet.parse_and_add(&normalize_css_text(css));
+            return;
+        }
+        self.stylesheet
+            .append_fragment((*parsed_tree_inline_stylesheet(css)).clone());
+    }
+
     pub(crate) fn new(tokens: Vec<Token>) -> Self {
         Self {
             tokens,
@@ -137,6 +187,8 @@ impl HtmlParser {
             stylesheet: Stylesheet::default(),
             title: String::new(),
             base_url: String::new(),
+            base_href_seen: false,
+            base_url_observer: None,
             linked_stylesheets: Vec::new(),
             document_stylesheets: Vec::new(),
             meta_color_scheme: None,
@@ -144,6 +196,8 @@ impl HtmlParser {
             arena: crate::dom::arena::DomArena::new(),
             on_open_tag: None,
             on_script: None,
+            legacy_raw_noscript: false,
+            document_attributes: None,
             head_closed: false,
             head_children: Vec::new(),
             pending_format: Vec::new(),
@@ -151,8 +205,19 @@ impl HtmlParser {
         }
     }
 
+    pub(crate) fn merge_document_attributes(&mut self, tag: &str, attrs: &crate::dom::attrs::AttrMap) -> bool {
+        let Some(document) = self.document_attributes.as_mut() else { return false; };
+        let target = match tag { "html" => &mut document.html, "body" => &mut document.body, _ => return false };
+        for (name, value) in attrs {
+            if !target.contains_key(name) { target.insert(name.clone(), value.clone()); }
+        }
+        true
+    }
+
     fn parse_noscript_children(&mut self, content: &str, ol_counter: &mut i32) -> Vec<WebCore> {
-        let outer_tokens = std::mem::replace(&mut self.tokens, tokenize(content));
+        let policy = if self.legacy_raw_noscript { NoscriptTokenization::LegacyRawCallback }
+            else { NoscriptTokenization::Markup };
+        let outer_tokens = std::mem::replace(&mut self.tokens, tokenize_with_noscript_policy(content, policy));
         let outer_pos = std::mem::replace(&mut self.pos, 0);
         let outer_format = std::mem::take(&mut self.pending_format);
         let mut children = Vec::new();
@@ -345,9 +410,15 @@ impl HtmlParser {
 
         // Bottom frame collects the top-level children that will be returned.
         let mut stack: Vec<Frame> = Vec::new();
+        let mut root = WebCore::new("__root__");
+        // A late body token merges into the implicit body. Preserve content
+        // already reprocessed out of head; fragment parsing keeps its contract.
+        if parent_tag == "body" && self.document_attributes.is_some() {
+            root.children = std::mem::take(children);
+        }
         stack.push(Frame {
             parent_tag: parent_tag.to_string(),
-            node: WebCore::new("__root__"), // temporary container, no arena node needed
+            node: root, // temporary container, no arena node needed
             ol_counter: *ol_counter,
         });
 
@@ -551,10 +622,12 @@ impl HtmlParser {
                     }
                     self.pos += 1;
 
+                    if self.merge_document_attributes(&tag, &attrs) { continue; }
+
                     // Script/noscript: give the host first chance to handle it.
                     // If the host doesn't handle it: noscript content is shown
                     // as fallback HTML, script is discarded.
-                    if matches!(tag.as_str(), "script" | "noscript") {
+                    if tag == "script" || tag == "noscript" && self.legacy_raw_noscript {
                         let content = if !self_closing {
                             self.collect_raw_text_until(&tag)
                         } else {
@@ -715,7 +788,7 @@ impl HtmlParser {
                             .unwrap_or(parent_tag);
                         if cur_parent != "template" {
                             if crate::css::evaluate_media(&media, 0.0, 0.0) {
-                                self.stylesheet.parse_and_add(&normalize_css_text(&css));
+                                self.add_inline_stylesheet(&css);
                             }
                             self.document_stylesheets.push(DocumentStylesheet::Inline {
                                 css: css.clone().into(),
@@ -723,6 +796,7 @@ impl HtmlParser {
                             });
                         }
                         let mut style_node = self.new_box("style");
+                        style_node.attributes = attrs;
                         style_node.text = css.clone();
                         let mut text = self.new_box("#text");
                         text.text = css;
@@ -921,8 +995,10 @@ impl HtmlParser {
         // arm, so this is the one place that has to say it.
         self.head_closed = true;
 
+        if self.merge_document_attributes(&tag, &attrs) { return; }
+
         // Script/noscript: give host first chance, else show noscript as HTML.
-        if matches!(tag.as_str(), "script" | "noscript") {
+        if tag == "script" || tag == "noscript" && self.legacy_raw_noscript {
             let content = if !self_closing {
                 self.collect_raw_text_until(&tag)
             } else {
@@ -994,7 +1070,7 @@ impl HtmlParser {
             let css = self.collect_raw_text_until("style");
             let media = attrs.get("media").cloned().unwrap_or_default();
             if crate::css::evaluate_media(&media, 0.0, 0.0) {
-                self.stylesheet.parse_and_add(&normalize_css_text(&css));
+                self.add_inline_stylesheet(&css);
             }
             self.document_stylesheets.push(DocumentStylesheet::Inline {
                 css: css.clone().into(),
@@ -1003,6 +1079,7 @@ impl HtmlParser {
             // The element stays in the tree — see the sibling arm in
             // `parse_children_into`.
             let mut style_node = self.new_box("style");
+            style_node.attributes = attrs;
             style_node.text = css.clone();
             let mut text = self.new_box("#text");
             text.text = css;
@@ -1066,6 +1143,7 @@ impl HtmlParser {
             return;
         }
 
+        self.fire_hook(&tag, &attrs);
         let mut node = self.new_box(&tag);
         node.attributes = attrs;
         apply_property(
@@ -1078,22 +1156,6 @@ impl HtmlParser {
         if node.is_image_element() {
             if let Some(src) = crate::html::image_fallback_source(&node).map(str::to_string) {
                 node.resolved_src = resolve_url(&src, &self.base_url);
-            }
-            if let Some(w) = node
-                .attributes
-                .get("width")
-                .and_then(|s| s.parse::<u32>().ok())
-                .filter(|w| *w > 0)
-            {
-                node.image_width = w;
-            }
-            if let Some(h) = node
-                .attributes
-                .get("height")
-                .and_then(|s| s.parse::<u32>().ok())
-                .filter(|h| *h > 0)
-            {
-                node.image_height = h;
             }
         }
         if tag == "video" {
@@ -1201,6 +1263,193 @@ impl HtmlParser {
                     self.pos += 1;
                 }
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod inline_cache_tests {
+    use super::*;
+
+    fn without_cache<T>(f: impl FnOnce() -> T) -> T {
+        struct Restore(bool);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                BYPASS_TREE_INLINE_CACHE.with(|bypass| bypass.set(self.0));
+            }
+        }
+        let _restore = Restore(BYPASS_TREE_INLINE_CACHE.with(|bypass| bypass.replace(true)));
+        f()
+    }
+
+    fn assert_sheet_parity(actual: &Stylesheet, expected: &Stylesheet) {
+        assert_eq!(
+            format!("{:?}", actual.rules),
+            format!("{:?}", expected.rules)
+        );
+        assert_eq!(actual.variables, expected.variables);
+        assert_eq!(actual.font_faces, expected.font_faces);
+        assert_eq!(actual.page_rules, expected.page_rules);
+        assert_eq!(actual.counter_styles, expected.counter_styles);
+        assert_eq!(actual.layer_order, expected.layer_order);
+        assert_eq!(actual.layer_declarations, expected.layer_declarations);
+        assert_eq!(actual.source_count, expected.source_count);
+        assert_eq!(
+            format!("{:?}", actual.keyframe_rules),
+            format!("{:?}", expected.keyframe_rules)
+        );
+        assert_eq!(actual.keyframes.len(), expected.keyframes.len());
+        for (name, stops) in &expected.keyframes {
+            assert_eq!(
+                format!("{:?}", actual.keyframes.get(name).unwrap()),
+                format!("{stops:?}")
+            );
+        }
+    }
+
+    #[test]
+    fn inline_tree_cache_matches_legacy_metadata_origin_urls_and_order() {
+        let sources = [
+            "@layer base, theme; :root { --ink: red; } @layer base { .inbox { font-size: 18pt; color: var(--ink); background: url('../mail.png'); } } @font-face { font-family: Mail; src: url('mail.woff2'); } @page { margin: 12pt; } @counter-style mail { system: cyclic; symbols: 'x'; } @keyframes pulse { from { opacity: 0; } to { opacity: 1; } }",
+            "@layer theme { .inbox { color: blue !important; } } :root { --ink: green; } @media (min-width: 700px) { @layer wide; @keyframes pulse { from { opacity: .5; } to { opacity: 1; } } }",
+            "/* source-only sheets still count */",
+            "@layer base { .inbox { color: black; } }",
+        ];
+        let mut legacy = Stylesheet::default();
+        let mut cached = HtmlParser::new(Vec::new());
+        cached.base_url = "https://different-base.test/mail/".into();
+        for css in sources {
+            legacy.parse_and_add(&normalize_css_text(css));
+            cached.add_inline_stylesheet(css);
+            assert_sheet_parity(&cached.stylesheet, &legacy);
+        }
+        for width in [400.0, 1000.0, 400.0] {
+            legacy.resolve_variables_for_viewport(width, 800.0);
+            cached
+                .stylesheet
+                .resolve_variables_for_viewport(width, 800.0);
+            assert_sheet_parity(&cached.stylesheet, &legacy);
+        }
+        let pristine = parsed_tree_inline_stylesheet(sources[0]);
+        assert!(
+            pristine
+                .rules
+                .iter()
+                .all(|rule| rule.specificity < AUTHOR_ORIGIN_BOOST)
+        );
+        assert!(pristine.font_faces[0].src.contains("mail.woff2"));
+        assert!(!pristine.font_faces[0].src.contains("different-base"));
+        assert!(!pristine.counter_styles[0].author_origin);
+        assert!(!pristine.keyframe_rules[0].author_origin);
+        let mut modified = (*pristine).clone();
+        modified.variables.insert("--ink".into(), "changed".into());
+        modified.rules.clear();
+        let fresh = parsed_tree_inline_stylesheet(sources[0]);
+        assert_eq!(
+            fresh.variables.get("--ink").map(String::as_str),
+            Some("red")
+        );
+        assert!(!fresh.rules.is_empty());
+        let changed = parsed_tree_inline_stylesheet(&sources[0].replace("red", "purple"));
+        assert_eq!(
+            changed.variables.get("--ink").map(String::as_str),
+            Some("purple")
+        );
+    }
+
+    fn shadow_sheets(node: &WebCore, out: &mut Vec<Stylesheet>) {
+        if let Some(shadow) = &node.shadow_root {
+            out.push(shadow.stylesheet.clone());
+            for child in &shadow.children {
+                shadow_sheets(child, out);
+            }
+        }
+        for child in &node.children {
+            shadow_sheets(child, out);
+        }
+    }
+
+    #[test]
+    fn inline_tree_cache_full_document_matches_uncached_and_keeps_shadow_independent() {
+        let html = "<!doctype html><html><head><style>@layer first, last; :root { --ink: red; } p { font-size: 18pt; background: url('../mail.png'); }</style><style media=print>p { color: magenta; }</style></head><body><style>@layer last { p { color: var(--ink); } }</style><div><style>:root { --ink: green; } p { color: blue !important; }</style></div><template><style>.unattached { color: orange; }</style></template><section><template shadowrootmode=open><style>p { font-size: 18pt; color: purple; }</style><p>Shadow</p></template></section><p>Inbox</p></body></html>";
+        let parse = || {
+            crate::html::parse_html_with_hooks_defer_cascade(
+                html,
+                "https://example.test/mail/",
+                |_, _| {},
+            )
+        };
+        let legacy = without_cache(parse);
+        for _ in 0..2 {
+            let cached = parse();
+            assert_sheet_parity(&cached.stylesheet, &legacy.stylesheet);
+            assert_eq!(
+                crate::html::serialize_html(&cached),
+                crate::html::serialize_html(&legacy)
+            );
+            assert_eq!(
+                format!("{:?}", cached.document_stylesheets),
+                format!("{:?}", legacy.document_stylesheets)
+            );
+            let mut expected_shadow = Vec::new();
+            let mut actual_shadow = Vec::new();
+            shadow_sheets(&legacy.root, &mut expected_shadow);
+            shadow_sheets(&cached.root, &mut actual_shadow);
+            assert_eq!(actual_shadow.len(), 1);
+            assert_eq!(actual_shadow.len(), expected_shadow.len());
+            assert_sheet_parity(&actual_shadow[0], &expected_shadow[0]);
+            assert!(
+                !cached
+                    .stylesheet
+                    .rules
+                    .iter()
+                    .any(|rule| rule.original_selector.contains("unattached"))
+            );
+        }
+    }
+
+    #[test]
+    #[ignore = "local full-tree benchmark; set WEBCORE_HTML_BENCH_FIXTURE"]
+    fn benchmark_local_gmail_full_tree_inline_cache() {
+        use std::hint::black_box;
+        use std::time::Instant;
+
+        let path = std::env::var_os("WEBCORE_HTML_BENCH_FIXTURE")
+            .expect("set WEBCORE_HTML_BENCH_FIXTURE to the existing local Gmail HTML page");
+        let bytes = std::fs::read(path).expect("read local Gmail fixture");
+        let html = String::from_utf8_lossy(&bytes);
+        let parse =
+            || crate::html::parse_html_with_hooks_defer_cascade(black_box(&html), "", |_, _| {});
+        let expected = without_cache(parse);
+        let started = Instant::now();
+        let first = parse();
+        let first_elapsed = started.elapsed();
+        assert_sheet_parity(&first.stylesheet, &expected.stylesheet);
+        assert_eq!(
+            first.document_stylesheets.len(),
+            expected.document_stylesheets.len()
+        );
+        drop(first);
+        drop(expected);
+        eprintln!(
+            "full tree first cached parse: {} bytes, {:?}",
+            bytes.len(),
+            first_elapsed
+        );
+        for cached in [false, true, false, true] {
+            let started = Instant::now();
+            for _ in 0..5 {
+                let doc = if cached {
+                    parse()
+                } else {
+                    without_cache(parse)
+                };
+                black_box(doc);
+            }
+            eprintln!(
+                "full tree: inline cache {cached}, 5 parses, {:?} (includes inline CSS; cascade deferred)",
+                started.elapsed()
+            );
         }
     }
 }

@@ -37,6 +37,8 @@ pub struct ResizeDrag {
     pub axes: (bool, bool),
     pub start_mouse: (f32, f32),
     pub start_size: (f32, f32),
+    pub from_left: bool,
+    pub pointer_to_local: tiny_skia::Transform,
 }
 
 /// Which scrollbar is being dragged.

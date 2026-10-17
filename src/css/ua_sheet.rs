@@ -12,16 +12,19 @@ use std::sync::LazyLock;
 static PARSED_UA: LazyLock<Stylesheet> = LazyLock::new(|| {
     let mut sheet = Stylesheet::default();
     sheet.parse_and_add(UA_CSS);
+    sheet.rebuild_index();
     sheet
 });
 
 static PARSED_QUIRKS_UA: LazyLock<Stylesheet> = LazyLock::new(|| {
     let mut sheet = PARSED_UA.clone();
     sheet.parse_and_add("input:not([type=image i]), textarea { box-sizing: border-box; }");
+    sheet.rebuild_index();
     sheet
 });
 
 pub(crate) fn initialize_ua_stylesheet() {
+    super::cascade::predefined_counter_styles();
     LazyLock::force(&PARSED_UA);
     LazyLock::force(&PARSED_QUIRKS_UA);
 }
@@ -45,6 +48,10 @@ pub(crate) fn ua_rule_count(mode: crate::html::doctype::QuirksMode) -> usize {
 }
 
 #[cfg(test)]
+#[path = "../tests/test_ua_inline_replaced.rs"]
+mod inline_replaced_tests;
+
+#[cfg(test)]
 mod tests {
     #[test]
     fn ua_sheet_template_is_reused_without_sharing_document_mutations() {
@@ -54,13 +61,33 @@ mod tests {
         let second = super::ua_stylesheet();
         assert_eq!(second.rules.len(), original_rules);
     }
+
+    #[test]
+    fn ua_templates_publish_ready_indexes_and_compiled_declarations() {
+        for mode in [crate::html::doctype::QuirksMode::NoQuirks,
+            crate::html::doctype::QuirksMode::Quirks]
+        {
+            let mut sheet = super::ua_stylesheet_for_mode(mode);
+            let mut before = Vec::new();
+            sheet.candidate_rules("input", None, std::iter::empty::<&str>(), &mut before);
+            assert!(!before.is_empty());
+            assert!(sheet.rules.iter().any(|rule| !rule.compiled_decls.is_empty()));
+            sheet.rebuild_index();
+            let mut after = Vec::new();
+            sheet.candidate_rules("input", None, std::iter::empty::<&str>(), &mut after);
+            assert_eq!(before, after);
+            sheet.parse_and_add("#author { color: red }");
+            sheet.rebuild_index();
+            sheet.candidate_rules("input", Some("author"), std::iter::empty::<&str>(), &mut after);
+            assert!(after.contains(&(sheet.rules.len() - 1)));
+        }
+    }
 }
 
 const UA_CSS: &str = r##"
 /* HTML §15.3.1 — hidden elements. */
 head, link, meta, script, style, title { display: none; }
 area, base, basefont, datalist, noembed, noframes, param, rp, source, track, template { display: none; }
-picture { display: contents; }
 /* `<slot>` is a projection point, not a box: its assigned nodes lay out as if
    they were children of the slot's parent. Without this it defaulted to
    `inline` and wrapped every projected block in an inline box. */
@@ -74,6 +101,8 @@ embed[hidden] { display: inline; height: 0; width: 0; }
 html { display: block; }
 body { display: block; margin: 8px; }
 input::selection, textarea::selection { background-color: Highlight; color: HighlightText; text-shadow: none; }
+/* Placeholder appearance is UA-defined; author declarations still cascade normally. */
+input::placeholder, textarea::placeholder { color: GrayText; }
 article, aside, nav, section { display: block; }
 h1 { display: block; font-size: 2em; font-weight: bold; margin-top: 0.67em; margin-bottom: 0.67em; break-after: avoid; break-inside: avoid; }
 article h1, aside h1, nav h1, section h1 { font-size: 1.5em; margin-top: 0.83em; margin-bottom: 0.83em; }
@@ -93,14 +122,9 @@ center { display: block; text-align: center; }
 figure { display: block; margin-top: 1em; margin-bottom: 1em; margin-left: 40px; margin-right: 40px; }
 figcaption { display: block; }
 details { display: block; }
-summary { display: list-item; list-style-type: disclosure-closed; }
-details[open] > summary { list-style-type: disclosure-open; }
-/* A closed `<details>` shows only its summary (HTML §4.11.1). Keep that in the
-   UA sheet so the rule participates in normal cascade/runtime restyle. Phrased
-   as "hide when closed" rather than "show when open" on purpose: a revealed
-   child keeps its own `display`, and a rule that forced `block` would turn a
-   revealed `<span>` into one. */
-details:not([open]) > *:not(summary) { display: none; }
+summary { display: block; }
+details > summary:first-of-type { display: list-item; list-style-type: disclosure-closed; }
+details[open] > summary:first-of-type { list-style-type: disclosure-open; }
 /* HTML §15.3.3 — `<dialog>`.
    A dialog is a block that is HIDDEN until it is open, and it is the UA sheet
    that says so. `show()`/`close()` used to write `display` as an INLINE style
@@ -152,6 +176,12 @@ dir  { list-style-type: disc; padding-inline-start: 40px; }
 dd, dt { display: block; }
 dd { margin-inline-start: 40px; }
 li { display: list-item; }
+::marker {
+    unicode-bidi: isolate;
+    font-variant-numeric: tabular-nums;
+    white-space: pre;
+    text-transform: none;
+}
 ol { list-style-type: decimal; }
 ul { list-style-type: disc; }
 ul ul, ul ol, ul menu, ol ul, ol ol, ol menu, menu ul, menu ol, menu menu,
@@ -166,7 +196,7 @@ big  { font-size: 1.17em; }
 sub  { vertical-align: sub; font-size: 0.83em; line-height: normal; }
 sup  { vertical-align: super; font-size: 0.83em; line-height: normal; }
 mark { background-color: yellow; color: black; }
-a { color: #0000ee; text-decoration: underline; cursor: pointer; }
+a:any-link { color: #0000ee; text-decoration: underline; cursor: pointer; }
 :visited { color: #551a8b; }
 u, ins { text-decoration: underline; }
 s, strike, del { text-decoration: line-through; }
@@ -176,9 +206,13 @@ q::after  { content: close-quote; }
 nobr { white-space: nowrap; }
 wbr  { display: inline; }
 br { display: inline; }
-img, svg { display: inline-block; break-inside: avoid; }
+img, svg { display: inline; break-inside: avoid; }
+svg:not(:root) { overflow: hidden; }
 canvas, video, audio { display: inline-block; }
+audio:not([controls]) { display: none; }
+img, video, canvas { overflow: clip; overflow-clip-margin: content-box; }
 iframe { display: inline-block; border: 2px inset; }
+frameset, frame { display: block; }
 output { display: inline; }
 table { display: table; border-collapse: separate; border-spacing: 2px; box-sizing: border-box; }
 caption { display: table-caption; text-align: center; }
@@ -206,19 +240,22 @@ thead, tbody, tfoot, tr { vertical-align: middle; }
    these exist because `!important` on the table `display` values in some
    sheets does not lose to it. Kept explicit so the intent survives. */
 tbody[hidden], thead[hidden], tfoot[hidden], tr[hidden], col[hidden], colgroup[hidden] { display: none; }
+input, select, textarea, button { font-weight: initial; appearance: auto; }
+input, select, textarea { text-align: initial; }
+button, input[type=submit i], input[type=button i], input[type=reset i] { text-align: center; }
 button, input[type=submit], input[type=button], input[type=reset] {
-  display: inline-flex; align-items: center; justify-content: center;
   vertical-align: baseline;
-  padding: 1px 6px; cursor: default; background-color: #e8e8e8; border: 1px solid #767676;
+  padding: 1px 6px; cursor: default; background-color: ButtonFace; color: ButtonText; border: 1px solid ButtonBorder;
   border-radius: 3px; box-sizing: border-box;
 }
-button { white-space: normal; align-content: center; }
+button { display: inline-block; white-space: normal; align-content: center; }
+input[type=submit], input[type=button], input[type=reset] { display: inline-flex; align-items: center; justify-content: center; }
 input[type=submit], input[type=button], input[type=reset] { white-space: nowrap; }
 button:hover, input[type=submit]:hover, input[type=button]:hover, input[type=reset]:hover {
-  background-color: #e0e0e0; border-color: #666;
+  background-color: color-mix(in srgb, ButtonFace 96%, ButtonText); border-color: ButtonBorder;
 }
 button:active:not(:disabled), input[type=submit]:active:not(:disabled), input[type=button]:active:not(:disabled), input[type=reset]:active:not(:disabled) {
-  background-color: #d0d0d0; border-color: #555; border-style: inset;
+  background-color: color-mix(in srgb, ButtonFace 90%, ButtonText); border-color: ButtonBorder; border-style: inset;
 }
 input:focus, select:focus, textarea:focus {
   border-color: #4285f4;
@@ -233,15 +270,15 @@ input[type=hidden i] { display: none !important; }
    and `height` on the element still win, as they do on an `<img>`. */
 input[type=image] { display: inline-block; width: auto; height: auto; border: none; padding: 0; background-color: transparent; }
 input[type=radio], input[type=checkbox] { display: inline-block; width: 16px; height: 16px; min-height: 0; vertical-align: middle; margin: 0 6px 0 2px; border: none; padding: 0; background: transparent; flex-shrink: 0; }
-label { display: inline-block; }
-input { display: inline-block; padding: 0 6px; border: 1px solid #ababab; border-radius: 3px; vertical-align: middle; background-color: #ffffff; color: #000000; }
+label { display: inline; }
+input { display: inline-block; padding: 0 6px; border: 1px solid #ababab; border-radius: 3px; vertical-align: middle; background-color: Field; color: FieldText; }
 input[type=radio i], input[type=checkbox i], input[type=reset i], input[type=button i], input[type=submit i], input[type=color i], input[type=search i] { box-sizing: border-box; }
 /* Button inputs get their label normalized into an internal text node, so auto
    height can follow the line-height + padding just like `<button>`. Do not pin
    height here: author styles such as Bootstrap's `.btn` must be able to size
    the control from their own line-height and padding. */
-input[type=submit], input[type=button], input[type=reset] { width: auto; border: 1px solid #767676; padding: 3px 8px; background-color: #e8e8e8; }
-select { display: inline-block; overflow: auto; padding: 0 6px; border: 1px solid #ababab; border-radius: 3px; box-sizing: border-box; vertical-align: middle; background-color: #ffffff; color: #000000; }
+input[type=submit], input[type=button], input[type=reset] { width: auto; border: 1px solid ButtonBorder; padding: 3px 8px; background-color: ButtonFace; color: ButtonText; }
+select { display: inline-block; overflow: auto; padding: 0 6px; border: 1px solid #ababab; border-radius: 3px; box-sizing: border-box; vertical-align: middle; background-color: Field; color: FieldText; }
 /* Closed selects keep automatic dimensions: layout measures their option
    labels and lets flex/grid stretch the block axis. Multi-row list boxes
    receive their row-dependent height from the size/multiple hint. */
@@ -254,8 +291,8 @@ input[type=file] { width: 240px; height: 1.6em; border: none; padding: 0; }
 input[type=date], input[type=time], input[type=datetime-local], input[type=month], input[type=week] {
   width: 160px; height: 1.4em; padding: 1px 2px; border: 1px solid #767676; box-sizing: border-box;
 }
-progress { display: inline-block; width: 160px; height: 16px; vertical-align: middle; }
-meter { display: inline-block; width: 80px; height: 16px; vertical-align: middle; }
+progress { appearance: auto; display: inline-block; inline-size: 10em; block-size: 1em; vertical-align: -0.2em; }
+meter { appearance: auto; display: inline-block; inline-size: 5em; block-size: 1em; vertical-align: -0.2em; }
 output { display: inline; }
 fieldset { display: block; margin-left: 2px; margin-right: 2px; padding-top: 0.35em; padding-bottom: 0.625em; padding-left: 0.75em; padding-right: 0.75em; border: 2px groove #ccc; }
 legend { padding-left: 2px; padding-right: 2px; }
@@ -391,11 +428,14 @@ fn matches_bare(
         ancestor_nodes: &[],
         hover_chain: &empty,
         focus_within_chain: &empty,
+        active_chain: &empty,
         element_id: node.map(|n| n.node_id).unwrap_or(0),
         scope_root_id: 0,
+        anonymous_scope_anchor: None,
         target_id: 0,
         document_url: "",
         prev_siblings: &[],
+        siblings: &[],
         next_siblings: &[],
         next_sibling_nodes: &[],
     };

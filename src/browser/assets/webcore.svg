@@ -1,0 +1,18 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="36" height="36" viewBox="0 0 48 48" aria-hidden="true">
+  <defs>
+    <radialGradient id="sphere" cx=".32" cy=".25" r=".8"><stop offset="0" stop-color="#65caff"/><stop offset=".4" stop-color="#187cc8"/><stop offset="1" stop-color="#063069"/></radialGradient>
+    <linearGradient id="ribbon" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#ffffff"/><stop offset=".45" stop-color="#fff8e8"/><stop offset="1" stop-color="#ffd478"/></linearGradient>
+    <linearGradient id="rim" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#b7eaff"/><stop offset="1" stop-color="#316dba"/></linearGradient>
+    <radialGradient id="shine" cx=".25" cy=".12" r=".8"><stop offset="0" stop-color="#ffffff" stop-opacity=".7"/><stop offset="1" stop-color="#ffffff" stop-opacity="0"/></radialGradient>
+  </defs>
+  <circle cx="24" cy="24" r="21" fill="url(#sphere)" stroke="url(#rim)" stroke-width="1.2"/>
+  <ellipse cx="24" cy="24" rx="11" ry="20" fill="none" stroke="#a1d6ff" stroke-width=".7" opacity=".24"/>
+  <path d="M5 18Q24 9 43 18M4 27Q24 36 44 27M24 4V44" fill="none" stroke="#b1deff" stroke-width=".7" opacity=".22"/>
+  <path d="M10 16H15L19 29L23 18H27L31 29L35 16H39L33 35H28L25 25L21 35H16Z" fill="#896127" transform="translate(0 1.8)"/>
+  <path d="M10 16H15L19 29L23 18H27L31 29L35 16H39L33 35H28L25 25L21 35H16Z" fill="url(#ribbon)"/>
+  <path d="M15 16L19 29L17 35L11 16Z" fill="#d9b873" opacity=".35"/>
+  <path d="M23 18H27L31 29L29 35L24 21Z" fill="#ffffff" opacity=".4"/>
+  <path d="M16 17L19 25M25 19L31 30" fill="none" stroke="#ffffff" stroke-width=".9" opacity=".75"/>
+  <circle class="globe-glint" cx="24" cy="24" r="20" fill="url(#shine)" opacity=".18"/>
+  <path d="M9 12A19 19 0 0 1 29 5" fill="none" stroke="#e3f5ff" stroke-width="1" opacity=".7"><!--motion--></path>
+</svg>

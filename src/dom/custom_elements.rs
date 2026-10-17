@@ -24,6 +24,9 @@ impl Document {
 
     /// Upgrade one element, including its existing observed attributes.
     pub fn upgrade_custom_element(&mut self, id: u32) {
+        if self.custom_elements.is_empty() {
+            return;
+        }
         let Some(name) = self.tag_name(id).map(str::to_owned) else {
             return;
         };
@@ -34,6 +37,10 @@ impl Document {
             return;
         }
         definition.construct(self, id);
+        if let Some(node) = self.find_webcore_mut(id) {
+            node.custom_element_upgraded = true;
+        }
+        self.style_dirty = true;
         for &attribute in definition.observed_attributes() {
             if let Some(value) = self.get_attribute(id, attribute) {
                 definition.attribute_changed_callback(self, id, attribute, None, Some(&value));
@@ -52,6 +59,9 @@ impl Document {
     }
 
     pub(crate) fn custom_subtree_ids(&self, root: u32) -> Vec<u32> {
+        if self.custom_elements.is_empty() {
+            return Vec::new();
+        }
         let mut result = vec![root];
         let mut cursor = 0;
         while cursor < result.len() {
@@ -118,6 +128,61 @@ mod tests {
     use std::sync::{Arc, Mutex};
 
     use super::*;
+
+    #[test]
+    fn defined_selector_builtin_visibility_and_custom_upgrade() {
+        struct Definition;
+        impl CustomElement for Definition {
+            fn construct(&self, doc: &mut Document, id: u32) {
+                assert!(!doc.query_selector_all("x-gauge:defined").contains(&id));
+            }
+            fn connected_callback(&self, doc: &mut Document, id: u32) {
+                assert!(doc.query_selector_all("x-gauge:defined").contains(&id));
+            }
+        }
+        let mut doc = crate::load_html("<style>\
+            :not(:defined):not([data-no-fouce]){animation:2s step-end hideBriefly}\
+            @keyframes hideBriefly{from{opacity:0}to{opacity:0}}\
+            x-gauge:defined{color:red}\
+            </style><body><div id=ordinary>visible</div><x-gauge id=custom>custom</x-gauge>\
+            <not-known id=unknown></not-known><font-face id=reserved></font-face></body>", 320.0);
+        let ordinary = doc.get_element_by_id("ordinary").unwrap();
+        let custom = doc.get_element_by_id("custom").unwrap();
+        let reserved = doc.get_element_by_id("reserved").unwrap();
+        assert!(doc.query_selector_all(":defined").contains(&ordinary));
+        assert!(doc.query_selector_all(":defined").contains(&reserved));
+        assert!(!doc.query_selector_all(":defined").contains(&custom));
+        assert!(doc.find_webcore(ordinary).unwrap().style.rare().animations.is_empty());
+        assert!(!doc.find_webcore(custom).unwrap().style.rare().animations.is_empty());
+        doc.style_dirty = false;
+        doc.define_custom_element("x-gauge", Definition).unwrap();
+        assert!(doc.style_dirty);
+        assert!(doc.query_selector_all(":defined").contains(&custom));
+        assert!(doc.query_selector_all(":not(:defined)").contains(&doc.get_element_by_id("unknown").unwrap()));
+        let sheet = doc.stylesheet.clone();
+        crate::css::apply_cascade_vp(&mut doc.root, &sheet, None, 16.0, 320.0, 160.0, 0, false);
+        assert!(doc.find_webcore(custom).unwrap().style.rare().animations.is_empty());
+        assert_eq!(doc.find_webcore(custom).unwrap().style.color, crate::types::Color::rgb(255, 0, 0));
+        assert!(!doc.find_webcore(ordinary).unwrap().attributes.contains_key("custom_element_upgraded"));
+    }
+
+    #[test]
+    fn empty_registry_skips_subtree_work_without_losing_late_upgrades() {
+        let mut document = crate::load_html(
+            "<body><div id=host><x-meter></x-meter><span>ordinary</span></div></body>", 800.0);
+        let host = document.get_element_by_id("host").unwrap();
+        let skipped = document.custom_subtree_ids(host);
+        assert!(skipped.is_empty());
+        assert_eq!(skipped.capacity(), 0);
+        let events = Arc::new(Mutex::new(Vec::new()));
+        document.define_custom_element("x-meter", Recorder(events.clone())).unwrap();
+        assert_eq!(*events.lock().unwrap(), ["construct", "connected"]);
+        assert!(!document.custom_subtree_ids(host).is_empty());
+        document.remove_child(host);
+        let body = document.query_selector("body").unwrap();
+        document.append_child(body, host);
+        assert_eq!(*events.lock().unwrap(), ["construct", "connected", "disconnected", "connected"]);
+    }
 
     struct Recorder(Arc<Mutex<Vec<String>>>);
 

@@ -5,6 +5,140 @@ use crate::dom::events::{DomEvent, EventPhase};
 use crate::html::parse_html;
 use std::sync::{Arc, Mutex};
 
+#[test]
+fn pointer_motion_shares_target_and_orders_compatibility_events() {
+    let mut doc = parse_html("<style>body{margin:0}#host{width:200px;height:100px}#leaf{display:block;width:100px;height:50px}</style><div id=host><span id=leaf>Move</span></div>");
+    crate::layout::LayoutEngine::new().layout(&mut doc, 400.0);
+    let host = doc.get_element_by_id("host").unwrap();
+    let leaf = doc.get_element_by_id("leaf").unwrap();
+    let log = Arc::new(Mutex::new(Vec::new()));
+    for kind in ["pointerover", "mouseover", "pointermove", "mousemove"] {
+        let log = log.clone();
+        doc.add_event_listener(host, kind, Box::new(move |event, _| {
+            log.lock().unwrap().push((kind, event.target));
+        }), crate::dom::events::ListenerOptions::capture(false));
+    }
+    doc.process_pointer_motion((20.0, 20.0));
+    assert_eq!(*log.lock().unwrap(), [
+        ("pointerover", leaf), ("mouseover", leaf), ("pointermove", leaf), ("mousemove", leaf),
+    ]);
+    log.lock().unwrap().clear();
+    doc.process_pointer_motion((25.0, 20.0));
+    assert_eq!(*log.lock().unwrap(), [("pointermove", leaf), ("mousemove", leaf)]);
+}
+
+#[test]
+fn pointer_motion_sample_preserves_listener_removal_and_event_coordinates() {
+    let mut doc = parse_html("<style>body{margin:0}#host{width:200px;height:100px}#leaf{display:block;width:100px;height:50px}</style><div id=host><span id=leaf>Remove</span></div>");
+    crate::layout::LayoutEngine::new().layout(&mut doc, 400.0);
+    let host = doc.get_element_by_id("host").unwrap();
+    let leaf = doc.get_element_by_id("leaf").unwrap();
+    doc.scroll_y = 10.0;
+    let hit = doc.pointer_hit((20.0, 20.0), 0).unwrap();
+    assert_eq!(hit, leaf);
+    doc.add_event_listener(leaf, "pointermove", Box::new(move |_, doc| {
+        doc.remove_child(leaf);
+    }), crate::dom::events::ListenerOptions::default());
+    let log = Arc::new(Mutex::new(Vec::new()));
+    let captured = log.clone();
+    doc.add_event_listener(host, "mousemove", Box::new(move |event, _| {
+        captured.lock().unwrap().push((event.target, event.client_x, event.client_y));
+    }), crate::dom::events::ListenerOptions::default());
+    let before = crate::dom::top_layer::pointer_hit_samples();
+    doc.process_pointer_motion_with_hit((20.0, 20.0), Some(hit));
+    assert_eq!(crate::dom::top_layer::pointer_hit_samples(), before);
+    assert!(!doc.is_connected(leaf));
+    assert_eq!(*log.lock().unwrap(), [(host, 20.0, 10.0)]);
+}
+
+#[test]
+fn pointer_motion_compatibility_target_survives_listener_removal() {
+    let mut doc = parse_html("<style>body{margin:0}#host{width:200px;height:100px}#leaf{display:block;width:100px;height:50px}</style><div id=host><span id=leaf>Remove</span></div>");
+    crate::layout::LayoutEngine::new().layout(&mut doc, 400.0);
+    let host = doc.get_element_by_id("host").unwrap();
+    let leaf = doc.get_element_by_id("leaf").unwrap();
+    doc.add_event_listener(leaf, "pointermove", Box::new(move |_, doc| {
+        doc.remove_child(leaf);
+    }), crate::dom::events::ListenerOptions::capture(false));
+    let log = Arc::new(Mutex::new(Vec::new()));
+    let captured = log.clone();
+    doc.add_event_listener(host, "mousemove", Box::new(move |event, _| {
+        captured.lock().unwrap().push(event.target);
+    }), crate::dom::events::ListenerOptions::capture(false));
+    doc.process_pointer_motion((20.0, 20.0));
+    assert!(!doc.is_connected(leaf));
+    assert_eq!(*log.lock().unwrap(), [host]);
+}
+
+#[test]
+fn positioned_and_floating_links_hit_the_leaf_and_bubble_once_after_scroll() {
+    for (name, container_style, target_style, sibling, expected_origin) in [
+        ("document absolute", "width:60px;height:20px",
+         "position:absolute;left:250px;top:100px;width:80px;height:40px", "", (250.0, 100.0)),
+        ("relative containing block", "position:relative;left:40px;top:30px;width:60px;height:20px",
+         "position:absolute;left:80px;top:20px;width:80px;height:40px", "", (120.0, 50.0)),
+        ("float", "height:100px", "float:left;width:80px;height:40px",
+         "<div style='width:400px;height:100px;background:blue'></div>", (0.0, 0.0)),
+    ] {
+        let mut doc = parse_html(&format!(
+            "<style>body{{margin:0}}#host{{width:400px;height:250px}}#container{{{container_style}}}#target{{display:block;{target_style}}}#leaf{{display:block;width:50px;height:30px}}</style><div id=host><div id=container><a id=target href='/next'><span id=leaf>Hit</span></a>{sibling}</div></div><div style='height:1000px'></div>"
+        ));
+        crate::layout::LayoutEngine::new().layout(&mut doc, 600.0);
+        let ids = ["host", "container", "target", "leaf"].map(|id| doc.get_element_by_id(id).unwrap());
+        let leaf = ids[3];
+        let rect = doc.get_node(leaf).unwrap().layout.border_rect;
+        assert!((rect.x - expected_origin.0).abs() < 0.5
+            && (rect.y - expected_origin.1).abs() < 0.5, "{name}: {rect:?}");
+        let point = (rect.x + 10.0, rect.y + 20.0);
+        let log = Arc::new(Mutex::new(Vec::new()));
+        for id in ids {
+            for capture in [true, false] {
+                let log = log.clone();
+                doc.add_event_listener(id, "click", Box::new(move |event, _| {
+                    log.lock().unwrap().push((event.target, event.current_target, capture));
+                }), crate::dom::events::ListenerOptions::capture(capture));
+            }
+        }
+        for scroll in [0.0, 15.0, 0.0] {
+            doc.scroll_y = scroll;
+            assert_eq!(doc.pointer_hit(point, 0), Some(leaf), "{name}/{scroll}");
+            assert_eq!(doc.element_from_point(point.0, point.1 - scroll), Some(leaf), "{name}/{scroll}");
+            assert_eq!(doc.pointer_link(point, 0).as_deref(), Some("/next"), "{name}/{scroll}");
+            doc.process_mouse_event(crate::dom::HtmlEventType::MouseMove, point, 0);
+            assert_eq!(doc.hovered_box, leaf, "{name}/{scroll}");
+            log.lock().unwrap().clear();
+            for kind in [crate::dom::HtmlEventType::MouseDown, crate::dom::HtmlEventType::MouseUp] {
+                doc.process_mouse_event(kind, point, 0);
+            }
+            let expected: Vec<_> = ids.iter().map(|id| (leaf, *id, true))
+                .chain(ids.iter().rev().map(|id| (leaf, *id, false))).collect();
+            assert_eq!(*log.lock().unwrap(), expected, "{name}/{scroll}");
+        }
+    }
+}
+
+#[test]
+fn pointer_click_on_anonymous_inline_text_targets_leaf_and_bubbles_once() {
+    let mut doc = parse_html("<div id=host>Prefix <span id=outer>Before <span id=inner>Click here</span></span><div>Block sibling</div></div>");
+    crate::layout::LayoutEngine::new().layout(&mut doc, 400.0);
+    let host = doc.get_element_by_id("host").unwrap();
+    let outer = doc.get_element_by_id("outer").unwrap();
+    let inner = doc.get_element_by_id("inner").unwrap();
+    let log = Arc::new(Mutex::new(Vec::new()));
+    for current in [inner, outer, host] {
+        let log = log.clone();
+        doc.add_event_listener(current, "click", Box::new(move |event, _| {
+            log.lock().unwrap().push((event.target, event.current_target));
+        }), crate::dom::events::ListenerOptions::capture(false));
+    }
+    let rect = doc.get_node(inner).unwrap().layout.border_rect;
+    let point = (rect.x + rect.w / 2.0, rect.y + rect.h / 2.0);
+    for kind in [crate::dom::HtmlEventType::MouseDown, crate::dom::HtmlEventType::MouseUp] {
+        doc.process_mouse_event(kind, point, 0);
+    }
+    assert_eq!(*log.lock().unwrap(), [(inner, inner), (inner, outer), (inner, host)]);
+}
+
 fn setup() -> (crate::types::Document, u32, u32, u32) {
     // <div id="outer"><p id="middle"><span id="inner">text</span></p></div>
     let doc =
@@ -310,4 +444,23 @@ fn frame_on_off_integration() {
     let mut event2 = DomEvent::new("click", btn);
     frame.dispatch_event(&mut event2);
     assert!(!*clicked.lock().unwrap(), "should not fire after off()");
+}
+#[test]
+fn transparent_checkbox_overlay_accepts_pointer_activation() {
+    let mut doc = crate::parse_html("<style>body{margin:0}#host{position:relative;width:40px;height:40px}#toggle{position:absolute;inset:0;width:100%;height:100%;margin:0;opacity:0;z-index:1}#panel{display:none}#toggle:checked~#panel{display:block}</style><div id=host><input id=toggle type=checkbox><label for=toggle>Menu</label><div id=panel>Contents</div></div>");
+    let mut engine = crate::layout::LayoutEngine::new();
+    engine.layout(&mut doc, 400.0);
+    let toggle = doc.get_element_by_id("toggle").unwrap();
+    let panel = doc.get_element_by_id("panel").unwrap();
+    assert_eq!(doc.pointer_hit((20.0, 20.0), 0), Some(toggle));
+    for expected in [true, false] {
+        doc.process_mouse_event(crate::dom::HtmlEventType::MouseDown, (20.0, 20.0), 0);
+        doc.process_mouse_event(crate::dom::HtmlEventType::MouseUp, (20.0, 20.0), 0);
+        engine.layout(&mut doc, 400.0);
+        assert_eq!(doc.get_node(toggle).unwrap().checkedness, expected);
+        assert_eq!(doc.get_node(panel).unwrap().style.display == crate::types::Display::Block, expected);
+    }
+    doc.set_attribute(toggle, "style", "pointer-events:none");
+    engine.layout(&mut doc, 400.0);
+    assert_ne!(doc.pointer_hit((20.0, 20.0), 0), Some(toggle));
 }

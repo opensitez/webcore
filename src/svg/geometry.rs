@@ -9,6 +9,7 @@ pub enum SvgLength {
     Percent(f32),
     Em(f32),
     Rem(f32),
+    FontRelative(f32, crate::types::FontRelativeUnit),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -75,6 +76,20 @@ pub fn intrinsic_size(doc: &SvgDocument) -> Option<(f32, f32)> {
     }
 }
 
+/// An image's concrete object size in CSS pixels, independent of raster DPR.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct SvgImageViewport {
+    pub width: f32,
+    pub height: f32,
+}
+
+impl SvgImageViewport {
+    pub fn new(width: f32, height: f32) -> Option<Self> {
+        (width.is_finite() && height.is_finite() && width > 0.0 && height > 0.0)
+            .then_some(Self { width, height })
+    }
+}
+
 /// Returns true if the SVG has a viewBox (an intrinsic aspect ratio) but no explicit
 /// width and height attributes.
 pub fn has_ratio_only(doc: &SvgDocument) -> bool {
@@ -121,6 +136,8 @@ pub fn parse_svg_length(input: &str) -> Option<SvgLength> {
         CssLength::Percent(value) if value.is_finite() => Some(SvgLength::Percent(value)),
         CssLength::Em(value) if value.is_finite() => Some(SvgLength::Em(value)),
         CssLength::Rem(value) if value.is_finite() => Some(SvgLength::Rem(value)),
+        CssLength::FontRelative(value, unit) if value.is_finite() =>
+            Some(SvgLength::FontRelative(value, unit)),
         _ => None,
     }
 }
@@ -191,19 +208,35 @@ mod tests {
     #[test]
     fn lengths_reuse_css_scientific_notation_and_absolute_units() {
         assert_eq!(parse_svg_length("1e2"), Some(SvgLength::Number(100.0)));
-        for token in ["1in", "2.54cm", "25.4mm", "101.6Q", "72pt", "6pc", "9.6e1PX"] {
-            let SvgLength::Px(value) = parse_svg_length(token).unwrap() else { panic!("{token}") };
+        for token in [
+            "1in", "2.54cm", "25.4mm", "101.6Q", "72pt", "6pc", "9.6e1PX",
+        ] {
+            let SvgLength::Px(value) = parse_svg_length(token).unwrap() else {
+                panic!("{token}")
+            };
             assert!((value - 96.0).abs() < 0.0001, "{token}: {value}");
-            assert!((super::super::source::parse_svg_length_px(token).unwrap() - 96.0).abs() < 0.0001);
+            assert!(
+                (super::super::source::parse_svg_length_px(token).unwrap() - 96.0).abs() < 0.0001
+            );
         }
         assert_eq!(parse_svg_length("1e1%"), Some(SvgLength::Percent(10.0)));
         assert_eq!(parse_svg_length("1e-1em"), Some(SvgLength::Em(0.1)));
+        for unit in [crate::types::FontRelativeUnit::Ch, crate::types::FontRelativeUnit::Ex,
+            crate::types::FontRelativeUnit::Cap, crate::types::FontRelativeUnit::Ic,
+            crate::types::FontRelativeUnit::Rch, crate::types::FontRelativeUnit::Rex,
+            crate::types::FontRelativeUnit::Rcap, crate::types::FontRelativeUnit::Ric] {
+            assert_eq!(parse_svg_length(&format!("2{}", unit.as_css_str())),
+                Some(SvgLength::FontRelative(2.0, unit)));
+        }
         for token in ["NaN", "inf", "1e99", "1e99px", "1garbage", "1e+px"] {
             assert_eq!(parse_svg_length(token), None, "{token}");
         }
         assert_eq!(super::super::source::parse_svg_length_px("100%"), None);
         assert_eq!(super::super::source::parse_svg_length_px("2em"), None);
-        assert_eq!(intrinsic_size_from_markup("<svg width='1in' height='1e1px'/>") , (96.0, 10.0));
+        assert_eq!(
+            intrinsic_size_from_markup("<svg width='1in' height='1e1px'/>"),
+            (96.0, 10.0)
+        );
     }
 
     #[test]

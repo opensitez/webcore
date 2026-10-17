@@ -7,6 +7,15 @@ use crate::types::*;
 
 // ─── Table structure (HTML §13.2.6.4.9 "in table") ─────────────────────────
 
+pub(super) fn implied_table_parent(parent: &str, incoming: &str) -> Option<&'static str> {
+    match (parent, incoming) {
+        ("table", "tr" | "td" | "th") => Some("tbody"),
+        ("thead" | "tbody" | "tfoot", "td" | "th") => Some("tr"),
+        ("table", "col") => Some("colgroup"),
+        _ => None,
+    }
+}
+
 /// May this node sit directly inside a `<table>`?
 ///
 /// The spec's "in table" insertion mode handles exactly these; anything else is
@@ -244,12 +253,15 @@ pub(crate) fn normalize_tables(node: &mut WebCore) {
     for child in &mut node.children {
         normalize_tables(child);
     }
+    normalize_child_tables(node);
+}
+
+// Node-moving temporaries must not occupy every recursive traversal frame.
+#[inline(never)]
+fn normalize_child_tables(node: &mut WebCore) {
     if !node.children.iter().any(|c| c.tag == "table") {
         return;
     }
-    // In place, by index: a `WebCore` is ~4KB and this recurses once per level,
-    // so moving nodes through locals put kilobytes on the stack per element and
-    // a deep page overflowed before it finished parsing.
     let mut i = 0;
     while i < node.children.len() {
         if node.children[i].tag != "table" {
@@ -273,5 +285,30 @@ pub(crate) fn normalize_tables(node: &mut WebCore) {
         let moved = fostered.len();
         node.children.splice(i..i, fostered);
         i += moved + 1;
+    }
+}
+
+#[cfg(test)]
+mod stack_frame_tests {
+    use super::*;
+
+    #[test]
+    fn table_normalization_keeps_node_moves_out_of_deep_traversal_frames() {
+        let depth = 1000;
+        let mut root = WebCore::new("span");
+        root.text = "retained".into();
+        for _ in 0..depth {
+            let mut parent = WebCore::new("div");
+            parent.children.push(root);
+            root = parent;
+        }
+        normalize_tables(&mut root);
+        let mut node = &root;
+        for _ in 0..depth {
+            assert_eq!(node.tag, "div");
+            assert_eq!(node.children.len(), 1);
+            node = &node.children[0];
+        }
+        assert_eq!(node.text, "retained");
     }
 }

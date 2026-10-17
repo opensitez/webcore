@@ -18,6 +18,31 @@ pub fn parse(html: &str) -> Document {
     parse_html(html)
 }
 
+/// Complete asynchronous fixture fonts and commit one font-only geometry update.
+pub fn finish_pending_document_fonts(
+    renderer: &mut crate::Renderer,
+    doc: &mut Document,
+    viewport_width: f32,
+) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    let engine = renderer.layout_engine();
+    let mut changed = false;
+    while engine.has_pending_fonts() {
+        changed |= engine.poll_pending_fonts_budgeted(32, std::time::Duration::ZERO);
+        assert!(
+            std::time::Instant::now() < deadline,
+            "fixture font preparation did not finish"
+        );
+        if engine.has_pending_fonts() {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+    }
+    if changed {
+        crate::frame::mark_font_layout_dirty(&mut doc.root);
+        engine.layout_no_cascade(doc, viewport_width);
+    }
+}
+
 /// Walk every box depth-first, calling visitor on each.
 pub fn walk_boxes<F: FnMut(&WebCore)>(root: &WebCore, visitor: &mut F) {
     visitor(root);

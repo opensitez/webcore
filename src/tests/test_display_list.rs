@@ -1,6 +1,624 @@
 //! Tests for the display list builder and replay.
 
+#[test]
+fn decoration_percentage_thickness_uses_font_size_in_text_and_controls() {
+    for (source, expected) in [("10%", 2.0), ("calc(10% + 1px)", 3.0), ("2px", 2.0)] {
+        let (_, list) = build(&format!("<!doctype html><style>body{{margin:0}}\
+            p,input,textarea{{font:20px/30px sans-serif;text-decoration:underline;\
+            text-decoration-thickness:{source}}}</style><p>Ordinary</p>\
+            <input value=Value placeholder=Hint><textarea>Area</textarea>"));
+        let mut text_seen = false;
+        let mut controls_seen = 0;
+        for command in &list.commands {
+            match command {
+                PaintCmd::Text { text, decoration, .. } if text == "Ordinary" => {
+                    assert!((decoration.thickness - expected).abs() < 0.001, "text: {source}");
+                    text_seen = true;
+                }
+                PaintCmd::FormElement { value_typography: Some(value), .. } => {
+                    assert!((value.decoration.thickness - expected).abs() < 0.001, "control: {source}");
+                    controls_seen += 1;
+                }
+                _ => {}
+            }
+        }
+        assert!(text_seen, "must exercise ordinary inline text");
+        assert_eq!(controls_seen, 2, "must exercise input and textarea");
+    }
+}
+
+#[test]
+fn decoration_percentage_thickness_tracks_used_font_size_after_mutation() {
+    let doc = parse_html("<!doctype html><style>body{margin:0}#target{font:20px/30px sans-serif;\
+        text-decoration:underline;text-decoration-thickness:10%}</style><p id=target>Ordinary</p>");
+    let mut frame = EngineFrame::new(doc, 800.0, 200.0);
+    frame.update_frame();
+    let id = frame.doc.get_element_by_id("target").unwrap();
+    for (font, expected) in [(20.0, 2.0), (40.0, 4.0), (20.0, 2.0)] {
+        frame.doc.set_style_property(id, "font-size", &format!("{font}px"));
+        frame.update_frame();
+        let list = build_display_list(&frame.doc.root, 800.0, 200.0);
+        let thickness = list.commands.iter().find_map(|command| match command {
+            PaintCmd::Text { text, decoration, .. } if text == "Ordinary" => Some(decoration.thickness),
+            _ => None,
+        }).expect("painted ordinary text");
+        assert!((thickness - expected).abs() < 0.001, "font size {font}");
+    }
+}
+
+#[test]
+fn line_float_backgrounds_precede_wrapped_text_without_duplicate_paint() {
+    for wrapper in ["", "display:contents"] {
+        let (_, list) = build(&format!(r#"<!doctype html><style>
+            body{{margin:0;font:16px/24px monospace}}
+            #row{{width:300px;display:flow-root;position:relative}}
+            #float{{float:left;width:120px;height:120px;background:#e0eff5;
+                shape-outside:inset(0 100px 0 0);shape-margin:80px}}
+            #badge{{position:absolute;left:0;top:0;width:4px;height:4px;background:red}}
+            </style><div id=row><span style='{wrapper}'><span id=float><b id=badge></b></span></span>
+            <span>Inline float text wraps through its background</span></div>"#));
+        let backgrounds: Vec<_> = list.commands.iter().enumerate().filter_map(|(index, cmd)| {
+            match cmd {
+                PaintCmd::FillRect { color, .. } if *color == Color::rgb(224,239,245) => Some(index),
+                _ => None,
+            }
+        }).collect();
+        let text = list.commands.iter().position(|cmd| matches!(cmd,
+            PaintCmd::Text { text, .. } if text.starts_with("Inline"))).expect("wrapped text");
+        assert_eq!(backgrounds.len(), 1, "float painted twice: {wrapper}");
+        assert!(backgrounds[0] < text, "float background covered text: {wrapper}");
+        let badges: Vec<_> = list.commands.iter().enumerate().filter_map(|(index, cmd)| {
+            match cmd {
+                PaintCmd::FillRect { color, .. } if *color == Color::rgb(255,0,0) => Some(index),
+                _ => None,
+            }
+        }).collect();
+        assert_eq!(badges.len(), 1, "positioned child painted twice: {wrapper}");
+        assert!(badges[0] > text, "positioned child lost its deferred phase: {wrapper}");
+    }
+}
+
+#[test]
+fn float_property_does_not_reorder_flex_or_grid_items() {
+    for display in ["flex", "grid"] {
+        let (_, list) = build(&format!(r#"<!doctype html><style>
+            body{{margin:0;font:16px/24px monospace}}
+            #row{{display:{display};grid-template-columns:100px 100px}}
+            #item{{float:left;width:100px;height:24px;background:#e0eff5}}
+            </style><div id=row>first<span id=item></span></div>"#));
+        let text = list.commands.iter().position(|cmd| matches!(cmd,
+            PaintCmd::Text { text, .. } if text == "first")).expect("anonymous item text");
+        let background = list.commands.iter().position(|cmd| matches!(cmd,
+            PaintCmd::FillRect { color, .. } if *color == Color::rgb(224,239,245)))
+            .expect("second item background");
+        assert!(text < background, "float affected {display} item paint order");
+    }
+}
+
+#[test]
+fn ua_placeholder_color_survives_partial_styling_and_author_rollback() {
+    for (scheme, expected) in [("light", Color::rgb(128,128,128)),
+                              ("dark", Color::rgb(160,160,160))] {
+        let (_, list) = build(&format!(r#"<!doctype html><style>
+            :root{{color-scheme:{scheme}}}
+            input,textarea{{color:blue}}
+            #font::placeholder{{font-size:22px}}
+            #author::placeholder{{color:red}}
+            #inherit::placeholder{{color:inherit}}
+            #rollback::placeholder{{color:red;color:revert}}
+            #important::placeholder{{color:green;color:revert!important}}
+            #variable::placeholder{{color:var(--absent,revert)}}
+            </style><input placeholder='plain'>
+            <input id=font placeholder='font'>
+            <input id=author placeholder='author'>
+            <input id=inherit placeholder='inherit'>
+            <input id=rollback placeholder='rollback'>
+            <input id=important placeholder='important'>
+            <input id=variable placeholder='variable'>
+            <textarea placeholder='area'></textarea>"#));
+        let colors: Vec<_> = list.commands.iter().filter_map(|command| {
+            let PaintCmd::FormElement { placeholder, placeholder_color,
+                placeholder_typography, color, .. } = command else { return None; };
+            assert_eq!(*color, Color::rgb(0,0,255), "placeholder must not recolor values");
+            let typography = placeholder_typography.as_ref().expect("UA pseudo must cascade");
+            assert_eq!(typography.opacity, 1.0);
+            Some((placeholder.as_str(), *placeholder_color))
+        }).collect();
+        assert_eq!(colors, vec![("plain",expected), ("font",expected),
+            ("author",Color::rgb(255,0,0)), ("inherit",Color::rgb(0,0,255)),
+            ("rollback",expected), ("important",expected), ("variable",expected),
+            ("area",expected)]);
+    }
+}
+
+#[test]
+fn control_font_relative_typography_matches_layout_and_placeholder_contexts() {
+    use crate::renderer::display_list_builder::{build_form_element, native_control_typography};
+    use crate::layout::inline_layout::font_relative_ratios;
+    let mut renderer = Renderer::new();
+    let doc = renderer.load_html_vp(r#"<!doctype html><style>
+        html{font:20px monospace}
+        input{font:30px serif;letter-spacing:.5ch;word-spacing:1ex;
+            line-height:3cap;text-underline-offset:.25rch;text-decoration-thickness:.1cap}
+        input::placeholder{font-size:22px;letter-spacing:1ch;word-spacing:.5rch}
+        </style><input id=field placeholder='a b' value='c d'>"#, 600.0, 200.0);
+    let node = doc.get_node(doc.query_selector("#field").unwrap()).unwrap();
+    let root = font_relative_ratios(&mut renderer.font_system, &doc.root.style);
+    let face = font_relative_ratios(&mut renderer.font_system, &node.style);
+    let placeholder_style = node.style.placeholder_style.as_ref().unwrap();
+    let placeholder_face = font_relative_ratios(&mut renderer.font_system, placeholder_style);
+    let close = |a: f32, b: f32| assert!((a-b).abs()<0.001, "{a} != {b}");
+    let mut list = DisplayList::new();
+    build_form_element(node, &mut list, 0.0, 0.0, doc.root_font_px(),
+        Some(&mut renderer.font_system), &doc.root.style);
+    let PaintCmd::FormElement { value_typography: Some(value),
+        placeholder_typography: Some(placeholder), .. } = &list.commands[0] else {
+        panic!("missing control typography");
+    };
+    close(value.letter_spacing, face.ch.unwrap()*15.0);
+    close(value.word_spacing, face.ex.unwrap()*30.0);
+    close(value.line_height, face.cap.unwrap()*90.0);
+    close(value.decoration.thickness, face.cap.unwrap()*3.0);
+    close(value.decoration.underline_offset.unwrap(), root.ch.unwrap()*5.0);
+    close(placeholder.letter_spacing, placeholder_face.ch.unwrap()*22.0);
+    close(placeholder.word_spacing, root.ch.unwrap()*10.0);
+    let metrics = renderer.layout_engine().control_font_metrics(&node.style);
+    let caret = native_control_typography(node, &node.style, doc.root_font_px(),
+        doc.root_font_px(), node.layout.content_rect.w, &metrics);
+    close(caret.letter_spacing, value.letter_spacing);
+    close(caret.word_spacing, value.word_spacing);
+    close(caret.line_height, value.line_height);
+}
+
+#[test]
+fn control_context_lengths_share_viewport_container_and_caret_bases() {
+    use crate::renderer::display_list_builder::{build_form_element, native_control_typography,
+        native_control_text_indent};
+    let mut renderer = Renderer::new();
+    let mut doc = renderer.load_html_vp(r#"<!doctype html><style>
+        html{font:20px monospace}#container{container-type:size;width:400px;height:200px}
+        input{font:20px monospace;width:200px;letter-spacing:calc(1vw + 1cqi);
+            word-spacing:calc(1vh + 1cqb);line-height:calc(20px + 1vmin + 1cqmax);
+            text-indent:calc(1vw + 1cqi + 5%);text-decoration-thickness:calc(1px + .1cqi);
+            text-underline-offset:calc(1px + .1vh)}
+        input::placeholder{letter-spacing:calc(1cqw + 1vmax)}
+        </style><div id=container><input id=field placeholder='a b' value='c d'></div>"#, 1000.0, 600.0);
+    let id = doc.query_selector("#field").unwrap();
+    for (viewport, container_width) in [([1000.0, 600.0], 400.0), ([800.0, 400.0], 400.0)] {
+        doc.viewport_h = viewport[1];
+        let engine = renderer.layout_engine();
+        engine.viewport_h = viewport[1];
+        engine.layout(&mut doc, viewport[0]);
+        let node = doc.get_node(id).unwrap();
+        let context = node.layout.control_length_context.as_ref().unwrap();
+        assert_eq!(context.viewport, viewport);
+        assert_eq!(context.query.inline, Some(container_width));
+        assert_eq!(context.query.block, Some(200.0));
+        let mut list = DisplayList::new();
+        build_form_element(node, &mut list, 0.0, 0.0, doc.root_font_px(),
+            Some(&mut renderer.font_system), &doc.root.style);
+        let PaintCmd::FormElement { value_typography: Some(value),
+            placeholder_typography: Some(placeholder), text_indent, .. } = &list.commands[0]
+        else { panic!("missing control typography"); };
+        let close = |a: f32, b: f32| assert!((a-b).abs()<0.001, "{a} != {b}");
+        close(value.letter_spacing, (viewport[0] + container_width) / 100.0);
+        close(value.word_spacing, (viewport[1] + 200.0) / 100.0);
+        close(value.line_height, 20.0 + viewport[0].min(viewport[1])/100.0 + container_width/100.0);
+        close(placeholder.letter_spacing, (container_width + viewport[0].max(viewport[1]))/100.0);
+        close(value.decoration.thickness, 1.0 + container_width/1000.0);
+        close(value.decoration.underline_offset.unwrap(), 1.0 + viewport[1]/1000.0);
+        let metrics = renderer.layout_engine().control_font_metrics(&node.style);
+        let caret = native_control_typography(node, &node.style, doc.root_font_px(),
+            doc.root_font_px(), node.layout.content_rect.w, &metrics);
+        close(caret.letter_spacing, value.letter_spacing);
+        close(caret.line_height, value.line_height);
+        close(*text_indent, native_control_text_indent(node, caret.font_size, doc.root_font_px(),
+            node.layout.content_rect.w, &metrics));
+    }
+}
+
+#[test]
+fn control_context_nested_axes_and_vertical_viewport_fallback() {
+    use crate::renderer::display_list_builder::native_control_typography;
+    let mut renderer = Renderer::new();
+    let mut doc = renderer.load_html_vp(r#"<!doctype html><style>
+        html{font:20px monospace}#outer{container-type:size;width:500px;height:300px}
+        #inner{container-type:inline-size;width:250px;height:80px}
+        #nested{width:100px;letter-spacing:calc(1cqw + 1cqh + 1cqi + 1cqb);word-spacing:calc(1cqmin + 1cqmax)}
+        #fallback{writing-mode:vertical-rl;letter-spacing:1cqi;word-spacing:1cqb}
+        </style><div id=outer><div id=inner><input id=nested value=abc></div></div>
+        <textarea id=fallback>abc</textarea><input id=ordinary value=abc>"#, 800.0, 400.0);
+    let nested = doc.query_selector("#nested").unwrap();
+    let fallback = doc.query_selector("#fallback").unwrap();
+    let ordinary = doc.query_selector("#ordinary").unwrap();
+    let saved = doc.get_node(nested).unwrap().layout.control_length_context.as_deref().unwrap() as *const _ as usize;
+    for _ in 0..2 {
+        let node = doc.get_node(nested).unwrap();
+        let typography = native_control_typography(node, &node.style, doc.root_font_px(),
+            doc.root_font_px(), node.layout.content_rect.w, &Default::default());
+        assert!((typography.letter_spacing - 11.0).abs() < 0.001);
+        assert!((typography.word_spacing - 5.5).abs() < 0.001);
+        assert_eq!(node.layout.control_length_context.as_deref().unwrap() as *const _ as usize, saved);
+        let node = doc.get_node(fallback).unwrap();
+        let typography = native_control_typography(node, &node.style, doc.root_font_px(),
+            doc.root_font_px(), node.layout.content_rect.w, &Default::default());
+        assert!((typography.letter_spacing - 4.0).abs() < 0.001);
+        assert!((typography.word_spacing - 8.0).abs() < 0.001);
+        assert!(doc.get_node(ordinary).unwrap().layout.control_length_context.is_none());
+        renderer.layout_engine().layout(&mut doc, 800.0);
+    }
+}
+
+#[test]
+fn viewport_underline_offset_repaints_ordinary_and_media_text_without_recascade() {
+    let mut renderer = Renderer::new();
+    let mut doc = renderer.load_html_vp(r#"<!doctype html><style>
+        html{font:20px monospace}p,audio{font-size:20px;text-decoration:underline;
+            text-underline-offset:calc(1em + 1vh)}span{font-size:40px}
+        audio{width:400px;height:60px}
+        </style><p>ordinary <span>inherited</span></p><audio controls></audio>"#, 800.0, 600.0);
+    for (height, expected) in [(600.0, 26.0), (400.0, 24.0)] {
+        doc.viewport_h = height;
+        let engine = renderer.layout_engine();
+        engine.viewport_h = height;
+        engine.layout_no_cascade(&mut doc, 800.0);
+        let list = build_display_list(&doc.root, 800.0, height);
+        let mut ordinary = 0;
+        let mut media = 0;
+        for command in &list.commands {
+            if let PaintCmd::Text { text, decoration, .. } = command {
+                if text.contains("ordinary") || text.contains("inherited") {
+                    assert_eq!(decoration.underline_offset, Some(expected), "{text}");
+                    ordinary += 1;
+                } else if text == "Play" || text.contains("0:00") {
+                    assert_eq!(decoration.underline_offset, Some(expected), "{text}");
+                    media += 1;
+                }
+            }
+        }
+        assert_eq!(ordinary, 2);
+        assert!(media >= 1);
+    }
+}
+
+#[test]
+fn variation_weight_paints_text_shadow_and_controls_without_changing_logical_weight() {
+    let mut renderer = crate::Renderer::new();
+    let doc = renderer.load_html_vp(r#"<style>body{margin:0}p,input,textarea{font-weight:300;font-variation-settings:'wght' 650}</style><p style='text-shadow:1px 1px red'>Variation text</p><input value='Input'><textarea>Textarea</textarea>"#, 400.0, 200.0);
+    let list = build_display_list(&doc.root, 400.0, 200.0);
+    let mut text = false;
+    let mut shadow = false;
+    let mut controls = 0;
+    for command in &list.commands {
+        match command {
+            PaintCmd::Text { text: value, font_weight, .. } if value.contains("Variation") => {
+                assert_eq!(*font_weight, 650); text = true;
+            }
+            PaintCmd::TextShadow { text: value, font_weight, .. } if value.contains("Variation") => {
+                assert_eq!(*font_weight, 650); shadow = true;
+            }
+            PaintCmd::FormElement { tag, font_weight, value_typography, .. }
+                if tag == "input" || tag == "textarea" => {
+                assert_eq!(*font_weight, 650);
+                assert_eq!(value_typography.as_ref().unwrap().font_weight, 650);
+                controls += 1;
+            }
+            _ => {}
+        }
+    }
+    assert!(text && shadow);
+    assert_eq!(controls, 2);
+    let paragraph = doc.query_selector("p").unwrap();
+    assert_eq!(doc.get_node(paragraph).unwrap().style.font_weight.value(), 300);
+}
+
+#[test]
+fn canvas_background_propagates_body_layers_without_painting_them_twice() {
+    let mut renderer = Renderer::new();
+    let doc = renderer.load_html_vp("<!doctype html><html><head><style>html{height:80px}body{margin:0;height:40px;background:linear-gradient(red,blue) no-repeat 0 0 / 100% 80px, green}</style></head><body></body></html>", 240.0, 300.0);
+    let list = build_display_list(&doc.root, 240.0, 300.0);
+    let gradients: Vec<_> = list.commands.iter().filter_map(|cmd| {
+        if let PaintCmd::Gradient { rect, clip, .. } = cmd { Some((*rect, *clip)) } else { None }
+    }).collect();
+    assert_eq!(gradients.len(), 1);
+    assert_eq!(gradients[0].0.h, 80.0);
+    assert_eq!(gradients[0].1.h, 300.0);
+    assert!(list.commands.iter().any(|cmd| matches!(cmd,
+        PaintCmd::FillRect { rect, color, .. } if rect.h == 300.0 && color.g == 128 && color.r == 0)));
+}
+
+#[test]
+fn canvas_background_translucency_composites_once_over_the_surface() {
+    for owner in ["html", "body"] {
+        let mut renderer = Renderer::new();
+        let mut doc = renderer.load_html_vp(&format!("<!doctype html><html><head><style>body{{margin:0}}{owner}{{background:rgba(255,0,0,.5)}}</style></head><body></body></html>"), 240.0, 300.0);
+        let mut pixels = tiny_skia::Pixmap::new(240, 300).unwrap();
+        renderer.render(&mut doc, &mut pixels, 1.0);
+        let pixel = pixels.pixel(200, 200).unwrap();
+        assert_eq!(pixel.alpha(), 255, "{owner}: {pixel:?}");
+        assert_eq!(pixel.red(), 255, "{owner}: {pixel:?}");
+        assert!((126..=129).contains(&pixel.green()), "{owner}: {pixel:?}");
+        assert_eq!(pixel.green(), pixel.blue());
+        renderer.set_canvas_background(tiny_skia::Color::TRANSPARENT);
+        renderer.render(&mut doc, &mut pixels, 1.0);
+        let pixel = pixels.pixel(200, 200).unwrap();
+        assert!((127..=128).contains(&pixel.alpha()), "{owner}: {pixel:?}");
+        assert_eq!(pixel.red(), pixel.alpha());
+        assert_eq!((pixel.green(), pixel.blue()), (0, 0));
+    }
+}
+
+#[test]
+fn canvas_background_streams_before_eof_and_reuses_unchanged_paint() {
+    let mut frame = crate::frame::EngineFrame::empty(240.0, 300.0);
+    frame.start_streaming("https://canvas.test/");
+    frame.feed_html_chunk(br#"<!doctype html><style>html{height:80px}body{margin:0;height:40px;background:linear-gradient(red,blue) no-repeat 0 0 / 240px 80px,green}</style><body>"#);
+    frame.update_frame();
+    let mut renderer = Renderer::new();
+    let mut pixels = tiny_skia::Pixmap::new(240, 300).unwrap();
+    renderer.render(&mut frame.doc, &mut pixels, 1.0);
+    let first = pixels.pixel(200, 200).unwrap();
+    assert_eq!((first.red(), first.green(), first.blue(), first.alpha()), (0,128,0,255));
+    let cached = renderer.display_list_cache_state().unwrap();
+    let generation = frame.doc.layout_generation;
+    for _ in 0..3 {
+        renderer.render(&mut frame.doc, &mut pixels, 1.0);
+        assert_eq!(renderer.display_list_cache_state().unwrap(), cached);
+        assert_eq!(frame.doc.layout_generation, generation);
+    }
+    frame.feed_html_chunk(b"<style>body{background-color:blue}</style>");
+    frame.update_frame();
+    renderer.render(&mut frame.doc, &mut pixels, 1.0);
+    let updated = pixels.pixel(200, 200).unwrap();
+    assert_eq!((updated.red(),updated.green(),updated.blue(),updated.alpha()), (0,0,255,255));
+}
+
+#[test]
+fn canvas_background_does_not_leak_hidden_or_nonpropagated_body_color() {
+    for css in [
+        "html{display:none;background:red}",
+        "body{display:none;background:red}",
+        "html{background:linear-gradient(transparent,transparent)}body{height:40px;background:red}",
+        "html{background:none,linear-gradient(transparent,transparent)}body{height:40px;background:red}",
+    ] {
+        let mut renderer = Renderer::new();
+        let mut doc = renderer.load_html_vp(&format!("<!doctype html><html><head><style>body{{margin:0}}{css}</style></head><body></body></html>"), 240.0, 300.0);
+        let mut pixels = tiny_skia::Pixmap::new(240, 300).unwrap();
+        renderer.render(&mut doc, &mut pixels, 1.0);
+        assert_eq!(pixels.pixel(200, 200).unwrap(), tiny_skia::PremultipliedColorU8::from_rgba(255,255,255,255).unwrap(), "{css}");
+    }
+}
+
+#[test]
+fn canvas_background_borrows_body_bitmap_and_resolves_source_font_units() {
+    let mut renderer = Renderer::new();
+    let mut doc = renderer.load_html_vp("<!doctype html><html><head><style>html{height:80px}body{margin:0;height:40px;font-size:24px;background:url(tile.png) no-repeat 0 0 / 2em 2em}</style></head><body></body></html>", 240.0, 300.0);
+    let body = doc.body().unwrap();
+    let pixels = std::sync::Arc::new(vec![255; 4]);
+    let node = doc.get_box_by_id_mut(body).unwrap();
+    node.bg_image_data = Some(pixels.clone());
+    node.bg_image_width = 1;
+    node.bg_image_height = 1;
+    let list = build_display_list(&doc.root, 240.0, 300.0);
+    let images: Vec<_> = list.commands.iter().filter_map(|cmd| {
+        if let PaintCmd::BackgroundImage { data, draw_w, draw_h, clip, .. } = cmd {
+            Some((data, *draw_w, *draw_h, *clip))
+        } else { None }
+    }).collect();
+    assert_eq!(images.len(), 1);
+    assert!(matches!(images[0].0, crate::renderer::display_list::ImageRef::Shared(data, ..)
+        if std::sync::Arc::ptr_eq(data, &pixels)));
+    assert_eq!((images[0].1, images[0].2), (48.0, 48.0));
+    assert_eq!(images[0].3.h, 300.0);
+}
+
+#[test]
+fn canvas_background_containment_keeps_body_paint_local() {
+    for owner in ["html", "body"] {
+        for containment in ["size", "inline-size", "layout", "paint", "style", "content", "strict"] {
+            let mut renderer = Renderer::new();
+            let doc = renderer.load_html_vp(&format!("<!doctype html><html><head><style>body{{margin:0;height:40px;background:red}}{owner}{{contain:{containment}}}</style></head><body></body></html>"),240.0,300.0);
+            let list = build_display_list(&doc.root,240.0,300.0);
+            let red: Vec<_> = list.commands.iter().filter_map(|cmd| match cmd {
+                PaintCmd::FillRect { rect,color,.. } if *color == Color::rgb(255,0,0) => Some(*rect),
+                _ => None,
+            }).collect();
+            assert_eq!(red.len(),1,"{owner}: {containment}");
+            assert_eq!(red[0].h,40.0,"{owner}: {containment}");
+        }
+    }
+}
+
+#[test]
+fn canvas_background_transformed_root_keeps_canvas_coverage_and_local_borders() {
+    for scale in [1.0, 2.0] {
+        let mut renderer = Renderer::new();
+        let mut doc = renderer.load_html_vp("<!doctype html><html><head><style>html{width:100px;height:80px;transform:translate(40px,30px);background:red;opacity:.5;border:4px solid black}body{margin:0}</style></head><body></body></html>", 240.0, 300.0);
+        assert_eq!(doc.root.layout.content_rect.h, 80.0);
+        assert_eq!(doc.root.layout.border_rect.h, 88.0);
+        let mut pixels = tiny_skia::Pixmap::new((240.0 * scale) as u32, (300.0 * scale) as u32).unwrap();
+        renderer.render(&mut doc, &mut pixels, scale);
+        for (x,y) in [(5.0,5.0), (220.0,280.0)] {
+            let pixel = pixels.pixel((x * scale) as u32, (y * scale) as u32).unwrap();
+            assert_eq!(pixel.red(),255,"{scale}: {pixel:?}");
+            assert!((126..=129).contains(&pixel.green()), "{scale}: {pixel:?}");
+            assert_eq!(pixel.alpha(),255);
+        }
+    }
+}
+
+#[test]
+fn canvas_background_extends_paint_but_keeps_its_root_positioning_box() {
+    let mut renderer = Renderer::new();
+    let doc = renderer.load_html_vp("<!doctype html><html><head><style>html{height:80px;background:linear-gradient(red,blue);border:4px solid black;border-radius:20px;background-clip:content-box}body{margin:0}</style></head><body></body></html>", 240.0, 300.0);
+    assert_eq!(doc.root.layout.content_rect.h, 80.0);
+    assert_eq!(doc.root.layout.border_rect.h, 88.0);
+    let list = build_display_list(&doc.root, 240.0, 300.0);
+    let (rect, clip, radii) = list.commands.iter().find_map(|cmd| {
+        if let PaintCmd::Gradient { rect, clip, radii, .. } = cmd { Some((*rect, *clip, *radii)) } else { None }
+    }).unwrap();
+    assert_eq!(rect.h, 80.0);
+    assert_eq!(clip, crate::types::Rect::new(0.0, 0.0, 240.0, 300.0));
+    assert_eq!(radii, [0.0; 4]);
+    assert!(list.commands.iter().any(|cmd| matches!(cmd,
+        PaintCmd::Border { rect, .. } if rect.h == 88.0)));
+}
+
+#[test]
+fn transform_origin_resolves_viewport_units_in_the_shared_matrix() {
+    let mut style = crate::types::ComputedStyle::default();
+    crate::css::apply_property(&mut style, "transform", "scale(2)");
+    crate::css::apply_property(&mut style, "transform-origin", "10vw 10vh");
+    let matrix = crate::renderer::display_list_builder::compute_transform_matrix(
+        &style, &crate::types::Rect::new(0.0, 0.0, 40.0, 40.0),
+        &crate::types::TransformCtx { font_px:16.0, root_font_px:16.0, viewport_w:500.0, viewport_h:300.0 },
+    );
+    assert_eq!(matrix, [2.0, 0.0, 0.0, 2.0, -50.0, -30.0]);
+}
+
+#[test]
+fn retained_display_list_rebuilds_when_logical_viewport_changes() {
+    let mut renderer = Renderer::new();
+    let mut doc = renderer.load_html_vp("<style>body{margin:0;background:white}#box{position:relative;left:1010px;transform:translateX(-100vw);width:40px;height:40px;background:red}</style><div id=box></div>", 1000.0, 100.0);
+    let generation = doc.layout_generation;
+    for (viewport, sample_x) in [(600.0, 415), (1000.0, 15), (600.0, 415)] {
+        let mut pixels = tiny_skia::Pixmap::new(1000, 100).unwrap();
+        renderer.render_in_viewport(&mut doc, &mut pixels, 1.0, Some((viewport, 100.0)));
+        let pixel = pixels.pixel(sample_x, 15).unwrap();
+        assert!(pixel.red() > 200 && pixel.green() < 40, "viewport {viewport}: {pixel:?}");
+        assert_eq!(doc.layout_generation, generation, "paint viewport must not force DOM layout");
+    }
+}
+
+#[test]
+fn offscreen_border_boxes_retain_visible_clipped_content_and_effects() {
+    for (style, child, sample) in [
+        ("position:relative;left:110px;overflow:clip;overflow-clip-margin:70px", "<div style='position:relative;left:-60px;width:40px;height:40px;background:red'></div>", (55, 15)),
+        ("position:relative;left:110px;overflow:clip;overflow-clip-margin:calc(100vw + 30px)", "<div style='position:relative;left:-100px;width:40px;height:40px;background:red'></div>", (15, 15)),
+        ("position:relative;top:140px;overflow-x:clip;overflow-y:visible", "<div style='position:relative;top:-100px;width:40px;height:40px;background:red'></div>", (15, 45)),
+        ("position:relative;left:110px;overflow:hidden;box-shadow:-100px 0 red", "", (15, 15)),
+        ("position:relative;left:110px;overflow:hidden;transform:translateX(-100px);background:red", "", (15, 15)),
+        ("position:relative;left:110px;overflow:hidden;outline:15px solid red", "", (97, 15)),
+        ("position:relative;left:1100px;overflow:hidden;box-shadow:-1090px 0 red", "", (15, 15)),
+        ("position:relative;left:1100px;overflow:hidden;transform:translateX(-1090px);background:red", "", (15, 15)),
+    ] {
+        let mut renderer = Renderer::new();
+        let mut doc = renderer.load_html_vp(&format!(
+            "<style>body{{margin:0}}#box{{width:40px;height:40px;{style}}}</style><div id=box>{child}</div>"
+        ), 100.0, 100.0);
+        for scale in [1.0, 2.0] {
+            let mut pixmap = tiny_skia::Pixmap::new((100.0 * scale) as u32, (100.0 * scale) as u32).unwrap();
+            renderer.render(&mut doc, &mut pixmap, scale);
+            let x = (sample.0 as f32 * scale) as usize;
+            let y = (sample.1 as f32 * scale) as usize;
+            let offset = (y * pixmap.width() as usize + x) * 4;
+            assert!(pixmap.data()[offset] > 200 && pixmap.data()[offset + 1] < 40,
+                "visible output was culled for {style} at DPR {scale}: {:?}", &pixmap.data()[offset..offset + 4]);
+        }
+    }
+}
+
+#[test]
+fn collapsed_relative_borders_paint_only_the_winning_segments() {
+    let (frame, list) = build("<style>html{font-size:20px}table{border-collapse:collapse;border:.5rem solid red}td{font-size:30px;border:.4em solid blue}</style><table id=table><tr><td>Cell wins</td></tr></table>");
+    let table = frame.doc.get_node(frame.doc.get_element_by_id("table").unwrap()).unwrap();
+    assert_eq!(table.style.border_top_style, crate::types::BorderStyle::Solid);
+    let borders: Vec<_> = list.commands.iter().filter_map(|command| {
+        if let PaintCmd::Border { widths, colors, .. } = command {
+            Some((widths, colors))
+        } else { None }
+    }).collect();
+    assert_eq!(borders.len(), 4);
+    for (widths, colors) in borders {
+        assert_eq!(widths.iter().sum::<f32>(), 12.0);
+        assert!(colors.iter().filter(|color| color.a != 0).all(|color| *color == Color::rgb(0,0,255)));
+    }
+    let (_, empty) = build("<style>table{border-collapse:collapse;border:8px solid red}</style><table></table>");
+    assert!(empty.commands.iter().any(|command| matches!(command,
+        PaintCmd::Border { widths, colors, .. }
+        if *widths == [8.0; 4] && *colors == [Color::rgb(255,0,0); 4])));
+}
+
+#[test]
+fn inline_link_gradients_paint_before_text_once() {
+    let (frame, list) = build(r#"<style>body{margin:0;font:16px/24px sans-serif}
+        a{padding:2px 8px;background:linear-gradient(red,blue);color:black}
+        .faded{opacity:.9}</style><div><a>Submit</a> <a class=faded>Meta</a>
+        <span><a>Tag</a></span></div>"#);
+    let gradients: Vec<_> = list.commands.iter().enumerate().filter_map(|(index, command)| {
+        matches!(command, PaintCmd::Gradient { .. }).then_some(index)
+    }).collect();
+    assert_eq!(gradients.len(), 3);
+    let mut opacity = Vec::new();
+    let mut scopes = Vec::new();
+    for (index, command) in list.commands.iter().enumerate() {
+        match command {
+            PaintCmd::PushOpacity { alpha } => opacity.push((index, *alpha)),
+            PaintCmd::PopOpacity => { opacity.pop().expect("balanced opacity scope"); }
+            _ => {}
+        }
+        scopes.push(opacity.clone());
+    }
+    assert!(opacity.is_empty());
+    // CSS2 Appendix E orders each owner's background before its text; CSS
+    // Color 4 keeps the faded owner's background and text in one atomic group.
+    for (label, selector, faded) in [("Submit", "a", false), ("Meta", ".faded", true), ("Tag", "span a", false)] {
+        let owner = frame.doc.get_node(frame.doc.query_selector(selector).unwrap()).unwrap();
+        let background: Vec<_> = gradients.iter().copied().filter(|&index| matches!(
+            &list.commands[index], PaintCmd::Gradient { container, .. } if *container == owner.layout.padding_rect
+        )).collect();
+        assert_eq!(background.len(), 1, "exactly one gradient for {label}");
+        let text: Vec<_> = list.commands.iter().enumerate().filter_map(|(index, command)| {
+            matches!(command, PaintCmd::Text { text, .. } if text == label).then_some(index)
+        }).collect();
+        assert_eq!(text.len(), 1, "exactly one retained text source for {label}");
+        assert!(background[0] < text[0], "{label} gradient must precede its own text");
+        assert_eq!(scopes[background[0]], scopes[text[0]], "{label} background and text must share opacity scope");
+        if faded {
+            assert_eq!(scopes[text[0]].len(), 1, "Meta must have one atomic opacity group");
+            assert!((scopes[text[0]][0].1 - 0.9).abs() < 0.000001);
+        } else {
+            assert!(scopes[text[0]].is_empty(), "{label} must not leak into Meta's opacity group");
+        }
+    }
+}
+
 use crate::Renderer;
+
+#[test]
+fn preserved_tab_text_paint_uses_layout_stops_without_shaper_tabs() {
+    let mut renderer = Renderer::new();
+    let doc = renderer.load_html("<style>body{margin:0}div{font:16px/24px monospace;white-space:pre;tab-size:40px}</style><div>A&#9;B&#9;C</div>", 800.0);
+    let list = build_display_list_full_with_font_system(&doc.root, 800.0, 600.0,
+        0.0, 0.0, 0, 0, &std::collections::HashSet::new(), "",
+        Some(&mut renderer.font_system as *mut _));
+    let mut positions = Vec::new();
+    for command in &list.commands {
+        if let PaintCmd::Text { text, x, .. } = command {
+            assert!(!text.contains('\t'));
+            positions.push((text.as_str(), *x));
+        }
+    }
+    assert_eq!(positions.len(), 3);
+    for (actual, expected) in positions.iter().zip([("A", 0.0), ("B", 40.0), ("C", 80.0)]) {
+        assert_eq!(actual.0, expected.0);
+        assert!((actual.1 - expected.1).abs() < 0.1, "{positions:?}");
+    }
+}
+
+#[test]
+fn pre_wrap_tab_continuation_paints_at_line_start() {
+    let mut renderer = Renderer::new();
+    let doc = renderer.load_html("<style>body{margin:0}div{font:16px/24px monospace;white-space:pre-wrap;tab-size:40px;width:60px}</style><div>A&#9;BB&#9;C</div>", 800.0);
+    let list = build_display_list_full_with_font_system(&doc.root, 800.0, 600.0,
+        0.0, 0.0, 0, 0, &std::collections::HashSet::new(), "",
+        Some(&mut renderer.font_system as *mut _));
+    let x = list.commands.iter().find_map(|command| match command {
+        PaintCmd::Text { text, x, .. } if text == "C" => Some(*x),
+        _ => None,
+    }).expect("continuation glyph must be painted");
+    assert!(x.abs() < 0.1, "continuation starts at {x}");
+}
 use crate::frame::EngineFrame;
 use crate::html::{parse_html, parse_html_with_base};
 use crate::renderer::display_list::{DisplayList, ImageRef, PaintCmd, PlaceholderTypography};
@@ -19,6 +637,154 @@ fn build(html: &str) -> (EngineFrame, DisplayList) {
     f.update_frame();
     let list = build_display_list(&f.doc.root, 800.0, 600.0);
     (f, list)
+}
+
+#[test]
+fn preserved_depth_gradient_paints_before_button_label_once() {
+    for transform in ["translateZ(-1px)", "translate3d(0,0,-1px)"] {
+        let (_, list) = build(&format!(
+            "<style>body{{margin:0}}button{{position:relative;display:inline-flex;width:180px;height:40px;color:white;background:transparent;transform-style:preserve-3d}}button::before{{content:'';position:absolute;inset:0;background:linear-gradient(red,blue);transform:{transform}}}</style><button>Create account</button>"
+        ));
+        let gradients: Vec<_> = list.commands.iter().enumerate().filter_map(|(i, cmd)| {
+            matches!(cmd, PaintCmd::Gradient { .. }).then_some(i)
+        }).collect();
+        let label = list.commands.iter().position(|cmd| matches!(cmd,
+            PaintCmd::Text { text, .. } if text.contains("Create account"))).unwrap();
+        assert_eq!(gradients.len(), 1, "{transform}");
+        assert!(gradients[0] < label, "negative depth must not cover the label: {transform}");
+    }
+}
+
+#[test]
+fn preserved_depth_planes_respect_parent_background_and_flattening() {
+    for (style, behind) in [("transform-style:preserve-3d", true),
+        ("transform-style:flat", false),
+        ("transform-style:preserve-3d;opacity:.5", false),
+        ("transform-style:preserve-3d;overflow:hidden", false)] {
+        let (_, list) = build(&format!(
+            "<style>body{{margin:0}}#plane{{position:relative;width:40px;height:40px;background:lime;{style}}}#back{{position:absolute;inset:0;background:red;transform:translateZ(-1px)}}</style><div id=plane><div id=back></div></div>"
+        ));
+        let red: Vec<_> = list.commands.iter().enumerate().filter_map(|(i, cmd)| match cmd {
+            PaintCmd::FillRect { color, .. } if *color == Color::rgb(255, 0, 0) => Some(i), _ => None,
+        }).collect();
+        let green = list.commands.iter().position(|cmd| matches!(cmd,
+            PaintCmd::FillRect { color, .. } if *color == Color::rgb(0, 255, 0))).unwrap();
+        assert_eq!(red.len(), 1, "{style}");
+        assert_eq!(red[0] < green, behind, "{style}");
+        if !style.contains("opacity") {
+            for scale in [1.0, 2.0] {
+                let mut image = tiny_skia::Pixmap::new((40.0 * scale) as u32, (40.0 * scale) as u32).unwrap();
+                replay(&list, &mut image, scale);
+                let pixel = image.pixel((20.0 * scale) as u32, (20.0 * scale) as u32).unwrap();
+                assert_eq!((pixel.red(), pixel.green(), pixel.blue()),
+                    if behind { (0, 255, 0) } else { (255, 0, 0) }, "{style} DPR={scale}");
+            }
+        }
+    }
+}
+
+#[test]
+fn cta_text_and_underline_background_keep_their_used_styles() {
+    let (_, list) = build(
+        "<style>body{margin:0;color:#17201c}.hero{color:white}.hero a{display:inline-flex;color:inherit;padding:16px 24px;border:1px solid white}.links a{display:inline;color:#17201c;background:linear-gradient(#17201c,#17201c),linear-gradient(transparent,transparent);background-size:100% 1px,auto;background-position:0 100%,100%;background-repeat:no-repeat,no-repeat}</style><div class=hero><a>Request a demo</a></div><div class=links><a>Prove event ROI</a></div>",
+    );
+    let color = list.commands.iter().find_map(|cmd| match cmd {
+        PaintCmd::Text { text, color, .. } if text == "Request a demo" => Some(*color),
+        _ => None,
+    }).expect("CTA text");
+    assert_eq!(color, Color::rgb(255, 255, 255));
+    assert!(list.commands.iter().any(|cmd| matches!(cmd,
+        PaintCmd::Gradient { rect, stops, .. }
+        if rect.h == 1.0 && stops.iter().any(|(color, _)| color.a > 0)
+    )));
+}
+
+#[test]
+fn tall_atomic_line_paints_text_with_the_runs_used_line_height() {
+    for (alignment, offset) in [("top", 0.0), ("bottom", 60.0)] {
+        let (frame, list) = build(&format!(
+            "<style>body{{margin:0;font:16px Arial;line-height:20px}}.box{{display:inline-block;vertical-align:{alignment};width:40px;height:80px}}</style><div id=line>text <span class=box></span></div>"
+        ));
+        let node = crate::dom::query_selector(&frame.doc.root, "#line").unwrap();
+        assert_eq!(node.layout.line_cache[0].height, 80.0);
+        let (y, height) = list
+            .commands
+            .iter()
+            .find_map(|command| match command {
+                PaintCmd::Text {
+                    text,
+                    y,
+                    line_height,
+                    ..
+                } if text.trim() == "text" => Some((*y, *line_height)),
+                _ => None,
+            })
+            .expect("visible text command");
+        assert_eq!(height, 20.0);
+        assert_eq!(y, node.layout.content_rect.y + offset, "{alignment}");
+    }
+}
+
+#[test]
+fn legacy_clip_rect_bounds_self_and_deferred_children() {
+    for (clip, visible) in [
+        ("rect(0,0,0,0)", false),
+        ("rect(10px,30px,30px,10px)", true),
+    ] {
+        let (_, list) = build(&format!(
+            "<body style='margin:0;background:white'><div style='position:absolute;left:40px;top:40px;width:60px;height:60px;background:red;clip:{clip}'><div style='position:relative;z-index:2;width:60px;height:60px;background:blue'></div></div></body>"
+        ));
+        for scale in [1.0, 2.0] {
+            let mut pixels =
+                tiny_skia::Pixmap::new((160.0 * scale) as u32, (160.0 * scale) as u32).unwrap();
+            pixels.fill(tiny_skia::Color::WHITE);
+            replay(&list, &mut pixels, scale);
+            let inside = pixels
+                .pixel((60.0 * scale) as u32, (60.0 * scale) as u32)
+                .unwrap();
+            assert_eq!(inside.blue(), 255);
+            assert_eq!(
+                inside.red(),
+                if visible { 0 } else { 255 },
+                "clip={clip}, scale={scale}"
+            );
+            assert_eq!(
+                pixels
+                    .pixel((45.0 * scale) as u32, (45.0 * scale) as u32)
+                    .unwrap()
+                    .red(),
+                255,
+                "deferred content escaped clip={clip}, scale={scale}"
+            );
+        }
+    }
+}
+
+#[test]
+fn legacy_clip_auto_uses_border_box_and_ignores_non_absolute_boxes() {
+    for position in ["absolute", "relative"] {
+        let clip = if position == "absolute" {
+            "rect(auto,auto,auto,auto)"
+        } else {
+            "rect(0,0,0,0)"
+        };
+        let (_, list) = build(&format!(
+            "<body style='margin:0;background:white'><div style='position:{position};left:40px;top:40px;width:20px;height:20px;padding:5px;border:5px solid red;background:red;clip:{clip}'></div></body>"
+        ));
+        let mut pixels = tiny_skia::Pixmap::new(160, 160).unwrap();
+        pixels.fill(tiny_skia::Color::WHITE);
+        replay(&list, &mut pixels, 1.0);
+        assert_eq!(
+            pixels.pixel(42, 42).unwrap().green(),
+            0,
+            "position={position}"
+        );
+        assert_eq!(
+            pixels.pixel(75, 75).unwrap().green(),
+            0,
+            "position={position}"
+        );
+    }
 }
 
 #[test]
@@ -480,6 +1246,80 @@ fn rtl_list_bullets_paint_on_inline_start_side() {
 }
 
 #[test]
+fn zero_font_list_markers_do_not_paint_but_marker_font_override_does() {
+    for kind in ["disc", "circle", "square", "decimal", "'label'"] {
+        for marker_font in ["", "li::marker{font-size:16px}"] {
+            let (_, list) = build(&format!(
+                "<style>ul{{font-size:0}}li{{float:left;padding:15px;list-style:{kind}}}{marker_font}article{{font:16px/24px Arial}}</style><ul><li><article>Visible card text</article></li></ul>"
+            ));
+            let painted = list.commands.iter().any(|cmd| matches!(cmd, PaintCmd::ListMarker { .. }));
+            assert_eq!(painted, !marker_font.is_empty(), "{kind} {marker_font}");
+        }
+    }
+}
+
+#[test]
+fn outside_markers_anchor_to_border_not_padded_or_indented_content() {
+    for direction in ["ltr", "rtl"] {
+        for kind in ["disc", "decimal", "'label'"] {
+            let (frame, list) = build(&format!(
+                "<style>body{{margin:80px}}ul{{margin:0;padding:0}}li{{direction:{direction};width:200px;padding:20px;border:4px solid blue;text-indent:30px;list-style:{kind} outside;font:16px/26px Arial}}</style><ul><li id=item>Item text</li></ul>"
+            ));
+            let item = crate::dom::query_selector(&frame.doc.root, "#item").unwrap();
+            let x = list.commands.iter().find_map(|cmd| match cmd {
+                PaintCmd::ListMarker { x, .. } => Some(*x),
+                _ => None,
+            }).expect("outside marker");
+            assert!(if direction == "rtl" {
+                x >= item.layout.border_rect.right()
+            } else {
+                x <= item.layout.border_rect.x
+            }, "{direction} {kind}: marker {x} is inside {:?}", item.layout.border_rect);
+        }
+    }
+}
+
+#[test]
+fn outside_image_markers_survive_final_positioned_ancestor_layout() {
+    let image = "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='16' height='16'%3E%3Ccircle cx='8' cy='8' r='7' fill='red'/%3E%3C/svg%3E";
+    for direction in ["ltr", "rtl"] {
+        for wrapper in ["a", "div"] {
+            let mut renderer = crate::Renderer::new();
+            let mut doc = renderer.load_html(&format!(
+                "<style>body{{margin:0;font:17px/24px Arial}}#host{{position:relative;width:80%;padding:20px}}ul{{margin:0;padding:0;direction:{direction};list-style:none;float:left;width:80%}}li{{margin-inline-start:60px;margin-bottom:15px;list-style-image:url(\"{image}\")}}</style><div id=host><ul><{wrapper}><li id=first>First marker item wraps through several words</li><li id=second>Second item</li></{wrapper}></ul></div>"
+            ), 800.0);
+            for width in [800.0, 400.0, 900.0] {
+                let engine = renderer.layout_engine();
+                engine.viewport_h = 600.0;
+                engine.layout(&mut doc, width);
+                for id in ["first", "second"] {
+                    let item = crate::dom::query_selector(&doc.root, &format!("#{id}")).unwrap();
+                    let marker = item.children.iter().find(|child| child.tag == "::marker")
+                        .expect("generated image marker");
+                    assert!(marker.layout.margin_rect.w > 0.0);
+                    let border = item.layout.border_rect;
+                    assert!(if direction == "rtl" {
+                        marker.layout.margin_rect.x >= border.right() - 0.01
+                    } else {
+                        marker.layout.margin_rect.right() <= border.x + 0.01
+                    }, "{wrapper}/{direction}/{width}: marker {:?} overlaps {:?}",
+                        marker.layout.margin_rect, border);
+                    assert!(marker.layout.border_rect.y >= item.layout.line_cache[0].y - 0.01);
+                    let image = marker.children.iter().find(|child| child.tag == "img").unwrap();
+                    if image.image_data.is_some() || image.svg_document.is_some() {
+                        assert!(if direction == "rtl" {
+                            image.layout.border_rect.x >= border.right() - 0.01
+                        } else {
+                            image.layout.border_rect.right() <= border.x + 0.01
+                        });
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn outside_text_markers_do_not_overlap_list_content_in_either_direction() {
     for direction in ["ltr", "rtl"] {
         for custom in ["", "li::marker{content:'LONG ';color:red}"] {
@@ -520,8 +1360,8 @@ fn list_image_markers_follow_direction_and_position() {
         for inside in [false, true] {
             let direction = if rtl { "rtl" } else { "ltr" };
             let position = if inside { "inside" } else { "outside" };
-            let list = list_marker_with_example_base(&format!(
-                "<style>*{{margin:0;padding:0}}body{{margin:100px}}li{{width:200px;direction:{direction};list-style-position:{position};list-style-image:url(silicon.png)}}</style><ul><li>item</li></ul>"
+            let (frame, list) = list_marker_frame_with_example_base(&format!(
+                "<style>*{{margin:0;padding:0}}body{{margin:100px}}li{{width:200px;direction:{direction};list-style-position:{position};list-style-image:url(silicon.png)}}</style><ul><li id=item>item</li></ul>"
             ));
             let (x, width) = list
                 .commands
@@ -533,19 +1373,26 @@ fn list_image_markers_follow_direction_and_position() {
                         image: Some(image),
                         ..
                     } => {
-                        let width = match image {
-                            ImageRef::Owned(_, w, _) | ImageRef::Shared(_, w, _) => *w as f32,
-                        };
+                        let width = image.dimensions().0 as f32;
                         Some((*x, width))
                     }
+                    PaintCmd::Image { rect, .. } => Some((rect.x, rect.w)),
                     _ => None,
                 })
                 .expect("decoded marker");
-            let expected = if rtl {
-                300.0 - if inside { width } else { 0.0 }
+            let item = frame.doc.find_webcore(frame.doc.get_element_by_id("item").unwrap()).unwrap();
+            let marker = &item.children[0];
+            let image = &marker.children[0];
+            assert_eq!(image.attributes.get("src"), Some(&item.style.list_style_image));
+            assert_eq!(image.resolved_src, format!("{}/examples/silicon.png", env!("CARGO_MANIFEST_DIR")));
+            assert!((width - image.layout.border_rect.w).abs() < 0.1);
+            let expected = image.layout.border_rect.x;
+            if !inside {
+                let anchor = if rtl { marker.layout.margin_rect.x } else { marker.layout.margin_rect.right() };
+                assert!((anchor - if rtl { 300.0 } else { 100.0 }).abs() < 0.1);
             } else {
-                100.0 - if inside { 0.0 } else { width }
-            };
+                assert!((x - if rtl { 300.0 - width } else { 100.0 }).abs() < 0.1);
+            }
             assert!(
                 (x - expected).abs() < 0.1,
                 "{direction} {position}: {x} != {expected}"
@@ -569,10 +1416,10 @@ fn closed_disclosure_marker_points_toward_inline_end() {
 #[test]
 fn predefined_numeric_list_markers_paint_local_digits() {
     for (style, marker) in [
-        ("arabic-indic", "١٢."),
-        ("persian", "۱۲."),
+        ("arabic-indic", "١٢. "),
+        ("persian", "۱۲. "),
         ("cjk-decimal", "一二、"),
-        ("lower-armenian", "ժբ."),
+        ("lower-armenian", "ժբ. "),
     ] {
         let (_, list) = build(&format!(
             "<ol style='list-style-type:{style}' start='12'><li>Item</li></ol>"
@@ -583,6 +1430,25 @@ fn predefined_numeric_list_markers_paint_local_digits() {
             )),
             "{style} should paint {marker}"
         );
+    }
+}
+
+#[test]
+fn retained_inside_markers_are_not_painted_again_as_children() {
+    for (css, expected) in [
+        ("@counter-style badge {system:cyclic;symbols:R;prefix:'[';suffix:'] '} li {list-style-type:badge}", &["[R] "][..]),
+        ("li {list-style-type:upper-roman} li::marker {content:'! '}", &["! "][..]),
+        ("li {list-style-type:hebrew}", &["\u{5d8}\u{5d5}", ". "][..]),
+    ] {
+        let (_, list) = build(&format!("<style>li {{list-style-position:inside}} {css}</style><ol start=15><li>Entry</li></ol>"));
+        let text: Vec<_> = list.commands.iter().filter_map(|command| match command {
+            PaintCmd::Text {text, ..} | PaintCmd::ListMarker {text, ..} => Some(text.as_str()),
+            _ => None,
+        }).collect();
+        for expected in expected {
+            assert_eq!(text.iter().filter(|part| *part == expected).count(), 1,
+                "{css}: expected {expected:?} once in {text:?}");
+        }
     }
 }
 
@@ -2098,7 +2964,7 @@ fn data_svg_background_decodes_before_first_paint() {
     })
     .expect("icon");
     assert!(
-        icon.bg_image_data.is_some(),
+        icon.has_background_image(None),
         "data: SVG CSS backgrounds should decode synchronously for first paint"
     );
 
@@ -2210,6 +3076,34 @@ fn background_position_keyword_offsets_resolve_from_far_edge() {
         (y - 44.0).abs() < 0.1,
         "bottom 6px should paint at y=44, got {y}"
     );
+}
+
+#[test]
+fn background_image_math_uses_viewport_for_primary_and_additional_layers() {
+    let doc = parse_html(r#"<style>body{margin:0}</style>
+        <div id="viewport-background" style="width:400px;height:200px;
+        background-image:url(first.png),url(second.png);
+        background-size:20vw 10vh,10vw 5vh;
+        background-position:calc(10vw + 8px) 5vh,right -200vw top;
+        background-repeat:no-repeat"></div>"#);
+    let mut frame = EngineFrame::new(doc, 800.0, 600.0);
+    frame.update_frame();
+    let id = frame.doc.get_element_by_id("viewport-background").unwrap();
+    let node = frame.doc.get_box_by_id_mut(id).unwrap();
+    node.bg_image_data = Some(std::sync::Arc::new(vec![255; 4]));
+    node.bg_image_width = 1;
+    node.bg_image_height = 1;
+    node.additional_bg_images = vec![Some(crate::types::DecodedBackgroundImage {
+        data: std::sync::Arc::new(vec![255; 4]), width: 1, height: 1,
+        ratio_only: false, resolution: 1.0,
+    })];
+    let list = build_display_list(&frame.doc.root, 800.0, 600.0);
+    let rectangles: Vec<_> = list.commands.iter().filter_map(|cmd| match cmd {
+        PaintCmd::BackgroundImage { pos_x, pos_y, draw_w, draw_h, .. } =>
+            Some((*pos_x, *pos_y, *draw_w, *draw_h)),
+        _ => None,
+    }).collect();
+    assert_eq!(rectangles, vec![(1920.0, 0.0, 80.0, 30.0), (88.0, 30.0, 160.0, 60.0)]);
 }
 
 #[test]
@@ -2381,6 +3275,29 @@ fn explicit_zero_z_index_creates_stacking_context() {
         has_ctx,
         "explicit z-index:0 should create a stacking context"
     );
+}
+
+#[test]
+fn static_flex_and_grid_items_stack_above_absolute_siblings() {
+    for display in ["grid", "flex"] {
+        for z in [0, 2] {
+            let (_, list) = build(&format!(
+                r#"<style>body {{ margin:0 }}
+                main {{ display:{display}; position:relative; width:100px; height:100px }}
+                #cover {{ position:absolute; inset:0; background:blue }}
+                #front {{ z-index:{z}; width:100px; height:100px; background:red }}
+                </style><main><div id="cover"></div><div id="front"></div></main>"#
+            ));
+            let colors: Vec<_> = list.commands.iter().filter_map(|cmd| match cmd {
+                PaintCmd::FillRect { color, .. } if color.a > 0 => Some((color.r, color.g, color.b)),
+                _ => None,
+            }).collect();
+            assert_eq!(colors.last(), Some(&(255, 0, 0)), "{display}, z-index:{z}");
+            assert!(list.commands.iter().any(|cmd|
+                matches!(cmd, PaintCmd::BeginStackingContext { z_index, .. } if *z_index == z)
+            ));
+        }
+    }
 }
 
 #[test]
@@ -3115,6 +4032,72 @@ fn css_path_clip_uses_reference_box_origin_and_clips_positioned_descendants() {
 }
 
 #[test]
+fn containment_stacking_context_keeps_high_z_child_below_following_context() {
+    for containment in ["contain:layout", "contain:paint", "content-visibility:auto"] {
+        let (frame, list) = build(&format!(
+            "<style>body{{margin:0}}#box{{{containment};width:50px;height:50px}}#child{{position:absolute;inset:0;background:red;z-index:999}}#next{{position:relative;z-index:1;margin-top:-50px;width:50px;height:50px;background:blue}}</style><div id=box><div id=child></div></div><div id=next></div>"
+        ));
+        let mut pixels = tiny_skia::Pixmap::new(80, 80).unwrap();
+        replay(&list, &mut pixels, 1.0);
+        let pixel = pixels.pixel(10, 10).unwrap();
+        assert_eq!((pixel.red(), pixel.blue()), (0, 255), "{containment}");
+        assert_eq!(
+            frame.doc.element_from_point(10.0, 10.0),
+            frame.doc.get_element_by_id("next"),
+            "{containment}"
+        );
+    }
+}
+
+#[test]
+fn ignored_inline_paint_containment_neither_captures_nor_clips_absolute_child() {
+    let (frame, list) = build(
+        "<style>body{margin:0}#box{contain:paint}#child{position:absolute;left:60px;top:0;width:20px;height:20px;background:red}</style><span id=box>Inline<div id=child></div></span>",
+    );
+    let mut pixels = tiny_skia::Pixmap::new(100, 40).unwrap();
+    replay(&list, &mut pixels, 1.0);
+    let pixel = pixels.pixel(65, 5).unwrap();
+    assert_eq!((pixel.red(), pixel.green(), pixel.alpha()), (255, 0, 255));
+    assert_eq!(
+        frame.doc.element_from_point(65.0, 5.0),
+        frame.doc.get_element_by_id("child")
+    );
+}
+
+#[test]
+fn used_paint_containment_clips_paint_and_hits_at_the_same_expanded_edge() {
+    for containment in ["contain:paint", "content-visibility:auto"] {
+        for position in ["relative", "absolute", "fixed"] {
+            let (frame, list) = build(&format!(
+                "<style>body{{margin:0}}#box{{{containment};margin:20px;width:20px;height:20px;overflow-clip-margin:5px}}#child{{position:{position};top:0;left:0;width:60px;height:20px;background:red}}</style><div id=box><div id=child></div></div>"
+            ));
+            let child = frame.doc.get_element_by_id("child").unwrap();
+            for scale in [1.0, 2.0] {
+                let mut pixels =
+                    tiny_skia::Pixmap::new((100.0 * scale) as u32, (100.0 * scale) as u32).unwrap();
+                replay(&list, &mut pixels, scale);
+                for (x, visible) in [(30, true), (43, true), (48, false)] {
+                    assert_eq!(
+                        pixels
+                            .pixel((x as f32 * scale) as u32, (30.0 * scale) as u32)
+                            .unwrap()
+                            .alpha()
+                            > 200,
+                        visible,
+                        "{containment}/{position}/{scale} paint at {x}"
+                    );
+                    assert_eq!(
+                        frame.doc.element_from_point(x as f32, 30.0) == Some(child),
+                        visible,
+                        "{containment}/{position} hit at {x}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn contain_paint_emits_a_descendant_clip() {
     let (_, list) = build(
         r#"<style>body{margin:0}</style>
@@ -3341,10 +4324,59 @@ fn modal_dialog_backdrop_paints_viewport_fill() {
 }
 
 #[test]
+fn will_change_stacking_hints_isolate_paint_and_hit_order_without_effect_layers() {
+    for hint in [
+        "opacity",
+        "isolation",
+        "mix-blend-mode",
+        "z-index",
+        "clip-path",
+        r"\63 lip-path",
+        "scroll-position, opacity",
+        r"\6f pacity",
+        "opacity/**/, contents",
+    ] {
+        let (frame, list) = build(&format!(
+            "<style>body{{margin:0}}#box{{will-change:{hint};width:50px;height:50px}}#child{{position:absolute;left:0;top:0;width:50px;height:50px;background:red;z-index:999}}#next{{position:relative;z-index:1;margin-top:-50px;width:50px;height:50px;background:blue}}</style><div id=box><div id=child></div></div><div id=next></div>"
+        ));
+        for scale in [1.0, 2.0] {
+            let mut pixels =
+                tiny_skia::Pixmap::new((80.0 * scale) as u32, (80.0 * scale) as u32).unwrap();
+            replay(&list, &mut pixels, scale);
+            let pixel = pixels
+                .pixel((10.0 * scale) as u32, (10.0 * scale) as u32)
+                .unwrap();
+            assert_eq!((pixel.red(), pixel.blue()), (0, 255), "{hint}, DPR={scale}");
+        }
+        assert_eq!(
+            frame.doc.element_from_point(10.0, 10.0),
+            frame.doc.get_element_by_id("next"),
+            "{hint}"
+        );
+        let node = crate::dom::query_selector(&frame.doc.root, "#box").unwrap();
+        assert!(
+            !crate::layout::establishes_fixed_positioned_containing_block(node),
+            "{hint} must not capture fixed descendants"
+        );
+        assert!(
+            !list.commands.iter().any(|command| matches!(
+                command,
+                PaintCmd::PushOpacity { .. }
+                    | PaintCmd::PushBlendMode { .. }
+                    | PaintCmd::PushTransform { .. }
+            )),
+            "hint alone must not apply an effect"
+        );
+    }
+}
+
+#[test]
 fn filter_will_change_isolation_and_blend_create_stacking_contexts() {
     for style in [
         "filter: blur(0px)",
         "will-change: transform",
+        "will-change: filter",
+        "will-change: backdrop-filter",
         "isolation: isolate",
         "mix-blend-mode: multiply",
     ] {
@@ -3356,6 +4388,109 @@ fn filter_will_change_isolation_and_blend_create_stacking_contexts() {
             .iter()
             .any(|cmd| matches!(cmd, PaintCmd::BeginStackingContext { .. }));
         assert!(has_ctx, "{style} should create a stacking context");
+    }
+}
+
+#[test]
+fn hit_testing_uses_the_painted_transform_reference_box() {
+    for reference in [
+        "content-box",
+        "fill-box",
+        "border-box",
+        "stroke-box",
+        "view-box",
+    ] {
+        let (frame, _) = build(&format!(
+            "<body style='margin:0'><div id=target style='width:100px;height:40px;padding:10px;border:5px solid black;transform-box:{reference};transform:translateX(100%)'></div></body>"
+        ));
+        let node = crate::dom::query_selector(&frame.doc.root, "#target").unwrap();
+        let reference_rect = crate::types::transform_reference_rect(node);
+        let point = (
+            node.layout.border_rect.x + 20.0,
+            node.layout.border_rect.y + 20.0,
+        );
+        let local = crate::layout::hit_test::to_local(node, (point.0 + reference_rect.w, point.1));
+        assert_eq!(local, point, "{reference}");
+    }
+}
+
+#[test]
+fn transforms_only_emit_slots_for_transformable_boxes() {
+    for (tag, display, expected) in [
+        ("span", "inline", false),
+        ("span", "inline-block", true),
+        ("div", "block", true),
+        ("img", "inline", true),
+        ("div", "contents", false),
+        ("div", "table-column", false),
+        ("div", "table-column-group", false),
+    ] {
+        let (frame, list) = build(&format!(
+            "<style>#target{{display:{display};width:40px;height:30px;transform:translateX(100px);will-change:transform}}</style><{tag} id=target>text</{tag}>"
+        ));
+        let node = crate::dom::query_selector(&frame.doc.root, "#target").unwrap();
+        assert!(
+            node.style.has_transform(),
+            "computed declaration must survive"
+        );
+        assert_eq!(node.transform_applies(), expected, "{tag}/{display}");
+        assert_eq!(
+            list.commands.iter().chain(&list.fixed_commands).any(|command| {
+                matches!(command, PaintCmd::PushTransform { node_id, .. } if *node_id == node.node_id)
+            }),
+            expected,
+            "{tag}/{display}"
+        );
+        assert_eq!(
+            crate::layout::establishes_fixed_positioned_containing_block(node),
+            expected
+        );
+        let overrides = std::collections::HashMap::from([(
+            node.node_id,
+            vec![("transform".to_owned(), "translateX(200px)".to_owned())],
+        )]);
+        let matrices = crate::renderer::animation_transform_matrices(
+            &frame.doc.root,
+            &overrides,
+            800.0,
+            600.0,
+        );
+        assert_eq!(
+            matrices.contains_key(&node.node_id),
+            expected,
+            "animated {tag}/{display}"
+        );
+        if !expected {
+            assert_eq!(
+                crate::layout::hit_test::to_local(node, (10.0, 15.0)),
+                (10.0, 15.0)
+            );
+        }
+    }
+}
+
+#[test]
+fn will_change_transform_hints_match_whole_property_names() {
+    for (hint, expected) in [
+        ("transform-origin", false),
+        ("text-transform", false),
+        ("scroll-position, contents", false),
+        ("transform", true),
+        ("opacity, translate", true),
+        ("rotate", true),
+        ("scale", true),
+    ] {
+        let (frame, list) = build(&format!(
+            "<div id=target style='will-change:{hint};width:40px;height:30px'></div>"
+        ));
+        let node = crate::dom::query_selector(&frame.doc.root, "#target").unwrap();
+        assert_eq!(node.style.will_change_transform, expected, "{hint}");
+        assert_eq!(
+            crate::layout::establishes_fixed_positioned_containing_block(node),
+            expected,
+            "{hint}"
+        );
+        assert_eq!(list.commands.iter().any(|command| matches!(command, PaintCmd::PushTransform { node_id, .. } if *node_id == node.node_id)), expected, "{hint}");
     }
 }
 
@@ -3640,7 +4775,137 @@ fn animated_inherited_text_color_repaints_from_scoped_override() {
     );
 }
 
+#[test]
+fn direct_flex_text_runs_keep_their_live_source_for_paint_updates() {
+    let mut frame = EngineFrame::new(
+        parse_html("<div id=link style='display:flex;color:black'>Connexion</div>"),
+        400.0, 200.0,
+    );
+    frame.update_frame();
+    let id = frame.doc.get_element_by_id("link").unwrap();
+    let mut overrides = std::collections::HashMap::new();
+    overrides.insert(id, vec![("color".to_string(), "white".to_string())]);
+    let restore = crate::css::apply_animation_overrides_scoped(&mut frame.doc.root, &overrides);
+    let list = build_display_list_full(
+        &frame.doc.root, 400.0, 200.0, 0.0, 0.0, 0, 0,
+        &std::collections::HashSet::new(), "",
+    );
+    let color = list.commands.iter().find_map(|cmd| match cmd {
+        PaintCmd::Text { text, color, .. } if text == "Connexion" => Some(*color),
+        _ => None,
+    });
+    crate::css::restore_animation_overrides(&mut frame.doc.root, restore);
+    assert_eq!(color, Some(Color::rgb(255, 255, 255)));
+}
+
 // ── Scrolling ───────────────────────────────────────────────────────────────
+
+#[test]
+fn animated_accents_resolve_current_color_and_restore_canonical_styles() {
+    let mut frame = EngineFrame::new(
+        parse_html(
+            r#"<style>
+        #parent {accent-color:red;color:blue}
+        #local {accent-color:purple} #symbolic {color:green}
+        </style><div id=parent><input id=plain type=checkbox checked>
+        <input id=local type=radio checked><input id=symbolic type=checkbox checked></div>"#,
+        ),
+        300.0,
+        100.0,
+    );
+    frame.update_frame();
+    let parent = frame.doc.get_element_by_id("parent").unwrap();
+    let names = ["parent", "plain", "local", "symbolic"];
+    let originals = names.map(|name| {
+        let id = frame.doc.get_element_by_id(name).unwrap();
+        (id, frame.doc.get_node(id).unwrap().style.clone())
+    });
+    let generation = frame.doc.layout_generation;
+    for (value, plain, symbolic) in [
+        ("blue", Color::rgb(0, 0, 255), Color::rgb(0, 0, 255)),
+        ("currentColor", Color::BLACK, Color::rgb(0, 128, 0)),
+    ] {
+        let overrides = std::collections::HashMap::from([(
+            parent,
+            vec![("accent-color".into(), value.into())],
+        )]);
+        let restore = crate::css::apply_animation_overrides_scoped(&mut frame.doc.root, &overrides);
+        let list = build_display_list_full(
+            &frame.doc.root,
+            300.0,
+            100.0,
+            0.0,
+            0.0,
+            0,
+            0,
+            &std::collections::HashSet::new(),
+            "",
+        );
+        for (name, expected) in [
+            ("plain", plain),
+            ("local", Color::rgb(128, 0, 128)),
+            ("symbolic", symbolic),
+        ] {
+            let id = frame.doc.get_element_by_id(name).unwrap();
+            let accent = list.commands.iter().find_map(|command| match command {
+                PaintCmd::FormElement {
+                    node_id,
+                    accent_color,
+                    ..
+                } if *node_id == id => *accent_color,
+                _ => None,
+            });
+            assert_eq!(accent, Some(expected), "{value} {name}");
+        }
+        crate::css::restore_animation_overrides(&mut frame.doc.root, restore);
+        assert_eq!(frame.doc.layout_generation, generation);
+        for (id, original) in &originals {
+            assert!(std::sync::Arc::ptr_eq(
+                original,
+                &frame.doc.get_node(*id).unwrap().style
+            ));
+        }
+    }
+}
+
+#[test]
+fn inherited_accent_damage_reaches_overflowing_controls_but_stops_at_local_winners() {
+    let mut frame = EngineFrame::new(
+        parse_html(
+            r#"<style>
+        #parent{position:relative;width:10px;height:10px;accent-color:red}
+        input{position:absolute;left:120px;top:30px;width:20px;height:20px}
+        #local{accent-color:purple;left:160px}
+        </style><div id=parent><input id=plain type=checkbox checked>
+        <input id=local type=checkbox checked></div>"#,
+        ),
+        300.0,
+        100.0,
+    );
+    frame.update_frame();
+    let parent = frame.doc.get_element_by_id("parent").unwrap();
+    let plain = frame.doc.get_element_by_id("plain").unwrap();
+    let local = frame.doc.get_element_by_id("local").unwrap();
+    let overrides =
+        std::collections::HashMap::from([(parent, vec![("accent-color".into(), "blue".into())])]);
+    let damage = crate::renderer::animation_override_rects_with_ids(
+        &frame.doc.root,
+        &overrides,
+        300.0,
+        100.0,
+    );
+    assert!(damage.iter().any(|(id, rect)| *id == parent
+        && *rect == frame.doc.get_node(plain).unwrap().layout.border_rect));
+    assert!(
+        !damage
+            .iter()
+            .any(|(_, rect)| *rect == frame.doc.get_node(local).unwrap().layout.border_rect)
+    );
+    assert!(damage.iter().all(|(id, _)| overrides.contains_key(id)));
+    assert!(
+        !crate::types::animation_runtime::animation_properties_affect_layout(&overrides[&parent])
+    );
+}
 
 /// ⛔ The display list is SCROLL-INDEPENDENT — the scroll is applied at replay.
 ///
@@ -3711,7 +4976,7 @@ fn the_display_list_is_scroll_independent() {
 #[test]
 fn replay_scrolls_background_image_clips_with_the_image() {
     let mut list = DisplayList::new();
-    list.push(PaintCmd::BackgroundImage {
+    list.push(PaintCmd::BackgroundImage { space: crate::renderer::display_list::BackgroundPaintSpace::Scroll,
         container: Rect::new(10.0, 100.0, 20.0, 20.0),
         clip: Rect::new(10.0, 100.0, 20.0, 20.0),
         data: ImageRef::Owned(vec![255, 0, 0, 255], 1, 1),
@@ -3759,7 +5024,7 @@ fn replay_scrolls_background_image_clips_with_the_image() {
 #[test]
 fn opaque_one_pixel_repeated_background_respects_scroll_and_clip() {
     let mut list = DisplayList::new();
-    list.push(PaintCmd::BackgroundImage {
+    list.push(PaintCmd::BackgroundImage { space: crate::renderer::display_list::BackgroundPaintSpace::Scroll,
         container: Rect::new(10.0, 100.0, 20.0, 20.0),
         clip: Rect::new(10.0, 100.0, 20.0, 20.0),
         data: ImageRef::Owned(vec![255, 0, 0, 255], 1, 1),
@@ -3800,7 +5065,7 @@ fn replay_transforms_background_image_clip_with_the_image() {
         node_id: 9,
         transform: [1.0, 0.0, 0.0, 1.0, 0.0, -9.0],
     });
-    list.push(PaintCmd::BackgroundImage {
+    list.push(PaintCmd::BackgroundImage { space: crate::renderer::display_list::BackgroundPaintSpace::Scroll,
         container: Rect::new(20.0, 20.0, 18.0, 18.0),
         clip: Rect::new(20.0, 20.0, 18.0, 18.0),
         data: ImageRef::Owned(vec![255, 0, 0, 255], 1, 1),
@@ -3895,6 +5160,8 @@ fn replay_can_apply_transform_animation_without_rebuilding_display_list() {
 fn replay_scrolls_form_element_content() {
     let mut list = DisplayList::new();
     list.push(PaintCmd::FormElement {
+        progress_animation: None,
+        font_synthesis: Default::default(),
         tag: "input".to_string(),
         input_type: "checkbox".to_string(),
         rect: Rect::new(10.0, 100.0, 20.0, 20.0),
@@ -3904,23 +5171,28 @@ fn replay_scrolls_form_element_content() {
         font_weight: 400,
         font_family: "Arial".to_string(),
         color: Color::BLACK,
+        accent_color: None,
         text_indent: 0.0,
         text_align: crate::types::TextAlign::Start,
         direction: crate::types::Direction::LTR,
         placeholder_color: Color::rgba(0, 0, 0, 128),
         placeholder_typography: None,
         value_typography: None,
+        file_button_typography: None,
         file_button_color: Color::BLACK,
         file_button_background: Color::TRANSPARENT,
         file_button_font_size: 16.0,
         file_button_font_weight: 400,
         file_button_font_family: "Arial".to_string(),
+        file_button_font_synthesis: Default::default(),
+        file_button_font_features: None,
         checked: true,
         value: String::new(),
         placeholder: String::new(),
         input_cursor: 0,
         text_selection: None,
         appearance_none: false,
+        slider_orientation: crate::types::SliderOrientation::Auto,
         vertical: false,
         options: Vec::new(),
         selected: -1,
@@ -3987,7 +5259,7 @@ fn live_control_value_retains_computed_typography_without_mutating_value() {
     );
     assert!(!typography.normal_line_height);
     assert!(typography.decoration.underline);
-    assert!(typography.shadow.is_some());
+    assert!(!typography.shadow.is_empty());
     assert_eq!(typography.text_transform, TextTransform::Uppercase);
     for scale in [1.0, 2.0] {
         let paint = |command: PaintCmd| {
@@ -4036,9 +5308,16 @@ fn placeholder_typography_changes_placeholder_paint_but_not_input_value() {
             layout: None,
             opacity: 1.0,
             font_size: 28.0,
+            text_fill_color: None,
+            text_stroke_width: 0.0,
+            text_stroke_color: None,
+            paint_order: Default::default(),
+            glyph_paint: None,
             font_weight: 700,
             font_style: 1,
             font_family: "serif".to_string(),
+            font_synthesis: Default::default(),
+            font_features: None,
             font_stretch: 100.0,
             normal_line_height: false,
             line_height: 34.0,
@@ -4046,7 +5325,7 @@ fn placeholder_typography_changes_placeholder_paint_but_not_input_value() {
             word_spacing: 0.0,
             text_transform: TextTransform::None,
             decoration: Default::default(),
-            shadow: None,
+            shadow: std::sync::Arc::from([]),
         });
     }
     let paint = |command: PaintCmd| {
@@ -4231,10 +5510,10 @@ fn placeholder_blurred_shadow_paints_without_shadowing_input_value() {
         assert!(
             typography
                 .shadow
-                .as_ref()
+                .first()
                 .is_some_and(|shadow| shadow.blur > 0.0)
         );
-        typography.shadow = None;
+        typography.shadow = std::sync::Arc::from([]);
     } else {
         panic!("placeholder pseudo style must reach the form paint command");
     }
@@ -4263,6 +5542,8 @@ fn placeholder_blurred_shadow_paints_without_shadowing_input_value() {
 fn replay_scrolls_text_shadow_with_text() {
     let mut list = DisplayList::new();
     list.push(PaintCmd::TextShadow {
+        font_synthesis: Default::default(),
+        font_features: None,
         x: 10.0,
         y: 100.0,
         text: "Welcome".to_string(),
@@ -4301,6 +5582,103 @@ fn replay_scrolls_text_shadow_with_text() {
     assert_eq!(
         fixed_band, 0,
         "text shadow must not remain at the unscrolled document position"
+    );
+}
+
+#[test]
+fn text_shadow_layers_paint_back_to_front_before_text_and_reach_controls() {
+    let (_, list) = build(
+        "<style>p{font:24px sans-serif;text-shadow:1px 2px red,3px 4px blue}</style><p>Layer</p>",
+    );
+    let shadows: Vec<_> = list
+        .commands
+        .iter()
+        .filter_map(|cmd| {
+            if let PaintCmd::TextShadow { color, .. } = cmd {
+                Some(*color)
+            } else {
+                None
+            }
+        })
+        .collect();
+    assert_eq!(shadows, vec![Color::rgb(0, 0, 255), Color::rgb(255, 0, 0)]);
+    let first_text = list
+        .commands
+        .iter()
+        .position(|cmd| matches!(cmd, PaintCmd::Text { .. }))
+        .unwrap();
+    let last_shadow = list
+        .commands
+        .iter()
+        .rposition(|cmd| matches!(cmd, PaintCmd::TextShadow { .. }))
+        .unwrap();
+    assert!(last_shadow < first_text);
+    let (_, list) = build(
+        "<style>input::placeholder{font-size:20px;text-shadow:1px 2px red,3px 4px blue}</style><input placeholder='Layers'>",
+    );
+    let typography = list
+        .commands
+        .iter()
+        .find_map(|cmd| {
+            if let PaintCmd::FormElement {
+                placeholder_typography,
+                ..
+            } = cmd
+            {
+                placeholder_typography.as_ref()
+            } else {
+                None
+            }
+        })
+        .unwrap();
+    assert_eq!(typography.shadow.len(), 2);
+    assert_eq!(typography.shadow[0].color, Color::rgb(255, 0, 0));
+    assert_eq!(typography.shadow[1].color, Color::rgb(0, 0, 255));
+}
+
+#[test]
+fn animated_text_shadows_use_live_style_without_relayout_or_stale_runs() {
+    let (mut frame, _) = build(
+        "<style>#text{font:24px sans-serif}</style><p id='text'>Shadow <span>nested</span></p>",
+    );
+    let id = frame.doc.get_element_by_id("text").unwrap();
+    let generation = frame.doc.layout_generation;
+    let mut samples = std::collections::HashMap::new();
+    samples.insert(
+        id,
+        vec![("text-shadow".to_owned(), "2px 2px blue".to_owned())],
+    );
+    let restore = crate::css::apply_animation_overrides_scoped(&mut frame.doc.root, &samples);
+    let list = build_display_list(&frame.doc.root, 800.0, 600.0);
+    let shadows: Vec<_> = list
+        .commands
+        .iter()
+        .filter_map(|cmd| {
+            if let PaintCmd::TextShadow { text, color, .. } = cmd {
+                Some((text.as_str(), *color))
+            } else {
+                None
+            }
+        })
+        .collect();
+    assert!(
+        shadows
+            .iter()
+            .any(|(text, color)| text.contains("Shadow") && *color == Color::rgb(0, 0, 255))
+    );
+    assert!(
+        shadows
+            .iter()
+            .any(|(text, color)| text.contains("nested") && *color == Color::rgb(0, 0, 255))
+    );
+    assert_eq!(frame.doc.layout_generation, generation);
+    crate::css::restore_animation_overrides(&mut frame.doc.root, restore);
+    let list = build_display_list(&frame.doc.root, 800.0, 600.0);
+    assert!(
+        !list
+            .commands
+            .iter()
+            .any(|cmd| matches!(cmd, PaintCmd::TextShadow { .. }))
     );
 }
 
@@ -4344,6 +5722,26 @@ fn sticky_right_bottom_insets_clamp_to_viewport_edges() {
         "bottom:10 should keep the box above the viewport bottom when scrolled, got {}",
         red.y
     );
+}
+
+#[test]
+fn viewport_overflow_keeps_sticky_paint_and_hit_geometry_on_the_viewport() {
+    for owner in ["html", "body"] {
+        for z in ["auto", "10"] {
+            let mut renderer = Renderer::new();
+            let mut doc = renderer.load_html_vp(&format!("<!doctype html><style>body{{margin:0}}{owner}{{overflow:auto}}#sticky{{position:sticky;top:20px;z-index:{z};width:80px;height:40px;background:red}}#spacer{{height:1200px}}</style><body><div id=sticky></div><div id=spacer></div>"),240.0,300.0);
+            let list = build_display_list_full(&doc.root,240.0,300.0,0.0,100.0,0,0,&std::collections::HashSet::new(),"");
+            let painted = list.commands.iter().find_map(|cmd| match cmd {
+                PaintCmd::FillRect { rect,color,.. } if *color == Color::rgb(255,0,0) => Some(*rect),
+                _ => None,
+            }).expect("sticky background");
+            assert_eq!(painted.y,120.0,"{owner}, z-index:{z}");
+            doc.scroll_y = 100.0;
+            let id = doc.get_element_by_id("sticky").unwrap();
+            assert_eq!(doc.get_bounding_client_rect(id).unwrap().y,20.0,"{owner}, z-index:{z}");
+            assert_eq!(doc.element_from_point(10.0,30.0),Some(id),"{owner}, z-index:{z}");
+        }
+    }
 }
 
 #[test]
@@ -4597,6 +5995,61 @@ fn deferred_sticky_uses_its_parent_containing_block() {
         (painted_y - expected_y).abs() < 0.1,
         "painted at {painted_y}, laid out at {expected_y}"
     );
+}
+
+#[test]
+fn sticky_scrollable_sidebar_clip_follows_painted_position() {
+    let doc = parse_html(
+        r#"<style>
+            body { margin: 0; }
+            #wrapper { height: 2000px; padding-top: 100px; contain: paint; }
+            #sidebar { position: sticky; top: 24px; width: 180px;
+                       height: 200px; overflow: hidden auto; }
+            #contents { height: 600px; background: red; }
+        </style>
+        <div id="wrapper"><div id="sidebar"><div id="contents"></div></div></div>"#,
+    );
+    let mut frame = EngineFrame::new(doc, 800.0, 600.0);
+    frame.update_frame();
+    let sidebar = frame.doc.get_element_by_id("sidebar").unwrap();
+    for scroll in [0.0, 300.0, 600.0, 0.0] {
+        for inner_scroll in [0.0, 150.0] {
+            frame
+                .doc
+                .get_box_by_id_mut(sidebar)
+                .unwrap()
+                .layout
+                .scroll_top = inner_scroll;
+            let list = build_display_list_full(
+                &frame.doc.root,
+                800.0,
+                600.0,
+                0.0,
+                scroll,
+                0,
+                0,
+                &std::collections::HashSet::new(),
+                "",
+            );
+            let clip = list
+                .commands
+                .iter()
+                .find_map(|cmd| match cmd {
+                    PaintCmd::PushClip { rect, .. }
+                        if (rect.w - 180.0).abs() < 0.1 && (rect.h - 200.0).abs() < 0.1 =>
+                    {
+                        Some(*rect)
+                    }
+                    _ => None,
+                })
+                .expect("sidebar overflow clip");
+            let expected = 100.0_f32.max(scroll + 24.0);
+            assert!(
+                (clip.y - expected).abs() < 0.1,
+                "scroll={scroll}, inner={inner_scroll}: clip={clip:?}, expected y={expected}"
+            );
+        }
+    }
 }
 
 // ── Pseudo-elements ─────────────────────────────────────────────────────────
@@ -5709,6 +7162,21 @@ fn image_rect(list: &DisplayList) -> Option<crate::types::Rect> {
 }
 
 #[test]
+fn replaced_media_scroll_overflow_does_not_paint_element_scrollbars() {
+    let list = build_with_image(
+        "<style>body{margin:0}img{display:block;width:40px;height:30px;overflow:scroll;scrollbar-color:rgb(233,18,100) rgb(13,47,181)}</style><img src=x>",
+        2, 2,
+    );
+    for command in &list.commands {
+        if let PaintCmd::FillRect { color, .. } = command {
+            assert_ne!(*color, Color::rgb(233, 18, 100), "replaced content painted a scroll thumb");
+            assert_ne!(*color, Color::rgb(13, 47, 181), "replaced content painted a scroll track");
+        }
+    }
+    assert!(list.commands.iter().any(|command| matches!(command, PaintCmd::Image { .. })));
+}
+
+#[test]
 fn replaced_image_border_radius_clips_painted_bitmap() {
     let list = build_with_image(
         "<style>*{margin:0;padding:0} img{display:block;width:40px;height:40px;border-radius:20px}</style><img src=x>",
@@ -5949,6 +7417,32 @@ fn radial_gradient_geometry(list: &DisplayList) -> Option<(f32, f32, f32, f32)> 
     })
 }
 
+#[test]
+fn radial_gradient_geometry_resolves_viewport_units_for_all_sources() {
+    let gradient = "radial-gradient(ellipse 10vw 5vh at calc(5vw + 10px) 10vh, red, blue)";
+    for declaration in [
+        format!("background-image:{gradient}"),
+        format!("background-image:linear-gradient(white,white),{gradient}"),
+        format!("mask-image:{gradient};background:red"),
+        format!("border:10px solid transparent;border-image-source:{gradient};border-image-slice:10 fill"),
+    ] {
+        let (_, list) = build(&format!("<style>body{{margin:0}}div{{width:200px;height:120px;{declaration}}}</style><div></div>"));
+        let geometry = list.commands.iter().find_map(|command| match command {
+            PaintCmd::Gradient { gradient_type: 2, radial_center_x, radial_center_y,
+                radial_radius_x, radial_radius_y, .. } =>
+                Some((*radial_center_x, *radial_center_y, *radial_radius_x, *radial_radius_y)),
+            PaintCmd::PushMaskGroup { layers } => layers.iter().find_map(|layer|
+                layer.gradient.as_ref().map(|gradient| (gradient.radial_center_x,
+                    gradient.radial_center_y, gradient.radial_radius_x, gradient.radial_radius_y))),
+            PaintCmd::BorderImage { data: crate::renderer::display_list::BorderImageSource::Gradient(gradient), .. } =>
+                Some((gradient.radial_center_x, gradient.radial_center_y,
+                    gradient.radial_radius_x, gradient.radial_radius_y)),
+            _ => None,
+        }).expect("radial paint source");
+        assert_eq!(geometry, (50.0, 60.0, 80.0, 30.0), "{declaration}");
+    }
+}
+
 fn gradient_paints(list: &DisplayList) -> Vec<(Rect, Rect, u8, u8)> {
     list.commands
         .iter()
@@ -6038,6 +7532,46 @@ fn additional_background_layers_use_their_own_origin_clip_and_blend() {
             && (second_clip.h - 50.0).abs() < 0.01,
         "second layer clip should be the content box, got {second_clip:?}"
     );
+}
+
+#[test]
+fn gradient_background_math_uses_viewport_for_all_layers() {
+    let (_, list) = build(r#"<style>body{margin:0}</style>
+        <div style="width:400px;height:200px;
+        background-image:linear-gradient(red,blue),linear-gradient(green,white);
+        background-size:20vw 10vh,10vw 5vh;
+        background-position:calc(10vw + 8px) 5vh,right -200vw top;
+        background-repeat:no-repeat"></div>"#);
+    let rects: Vec<_> = gradient_paints(&list).into_iter().map(|p| p.0).collect();
+    assert_eq!(rects, vec![Rect::new(1920.0, 0.0, 80.0, 30.0),
+                          Rect::new(88.0, 30.0, 160.0, 60.0)]);
+}
+
+#[test]
+fn mask_image_math_uses_viewport_for_bitmap_and_gradient_tiles() {
+    for source in ["linear-gradient(white,white)", "url(mask.png)"] {
+        let doc = parse_html_with_base(&format!(r#"<style>body{{margin:0}}</style>
+            <div id="masked" style="width:400px;height:200px;background:red;
+            mask-image:{source};mask-size:20vw 10vh;
+            mask-position:calc(10vw + 8px) 5vh;mask-repeat:no-repeat"></div>"#),
+            "https://example.test/page");
+        let mut frame = EngineFrame::new(doc, 800.0, 600.0);
+        frame.update_frame();
+        if source.starts_with("url") {
+            let node = crate::dom::query_selector_mut(&mut frame.doc.root, "#masked").unwrap();
+            assert!(crate::images::set_decoded_mask_image_for_url_on_node(
+                node, crate::images::DecodedImage::Raster(std::sync::Arc::new(vec![255; 4]), 1, 1),
+                "https://example.test/mask.png", "https://example.test/page",
+            ));
+        }
+        let list = build_display_list(&frame.doc.root, 800.0, 600.0);
+        let tile = list.commands.iter().find_map(|cmd| match cmd {
+            PaintCmd::PushMask { tile, .. } => Some(*tile),
+            PaintCmd::PushMaskGroup { layers } => layers.first().map(|layer| layer.tile),
+            _ => None,
+        }).expect("mask tile");
+        assert_eq!(tile, Rect::new(88.0, 30.0, 160.0, 60.0), "{source}");
+    }
 }
 
 #[test]
@@ -6751,7 +8285,7 @@ fn a_gradient_repeats_under_a_transparent_border() {
 #[test]
 fn background_repeat_space_distributes_tiles_with_gaps() {
     let mut list = DisplayList::new();
-    list.push(PaintCmd::BackgroundImage {
+    list.push(PaintCmd::BackgroundImage { space: crate::renderer::display_list::BackgroundPaintSpace::Scroll,
         container: Rect::new(0.0, 0.0, 25.0, 10.0),
         clip: Rect::new(0.0, 0.0, 25.0, 10.0),
         data: ImageRef::Owned(vec![255, 0, 0, 255], 1, 1),
@@ -6793,7 +8327,7 @@ fn background_image_blend_mode_multiplies_with_existing_backdrop() {
         radius: [0.0; 4],
         radius_y: [0.0; 4],
     });
-    list.push(PaintCmd::BackgroundImage {
+    list.push(PaintCmd::BackgroundImage { space: crate::renderer::display_list::BackgroundPaintSpace::Scroll,
         container: Rect::new(0.0, 0.0, 10.0, 10.0),
         clip: Rect::new(0.0, 0.0, 10.0, 10.0),
         data: ImageRef::Owned(vec![0, 0, 255, 255], 1, 1),
@@ -6880,6 +8414,8 @@ fn background_blend_isolation_waits_for_paintable_layers() {
 fn appearance_none_checkbox_does_not_paint_native_chrome() {
     let mut list = DisplayList::new();
     list.push(PaintCmd::FormElement {
+        progress_animation: None,
+        font_synthesis: Default::default(),
         tag: "input".to_string(),
         input_type: "checkbox".to_string(),
         rect: Rect::new(0.0, 0.0, 20.0, 20.0),
@@ -6889,23 +8425,28 @@ fn appearance_none_checkbox_does_not_paint_native_chrome() {
         font_weight: 400,
         font_family: "Arial".to_string(),
         color: Color::BLACK,
+        accent_color: None,
         text_indent: 0.0,
         text_align: crate::types::TextAlign::Start,
         direction: crate::types::Direction::LTR,
         placeholder_color: Color::rgba(0, 0, 0, 128),
         placeholder_typography: None,
         value_typography: None,
+        file_button_typography: None,
         file_button_color: Color::BLACK,
         file_button_background: Color::TRANSPARENT,
         file_button_font_size: 16.0,
         file_button_font_weight: 400,
         file_button_font_family: "Arial".to_string(),
+        file_button_font_synthesis: Default::default(),
+        file_button_font_features: None,
         checked: true,
         value: String::new(),
         placeholder: String::new(),
         input_cursor: 0,
         text_selection: None,
         appearance_none: true,
+        slider_orientation: crate::types::SliderOrientation::Auto,
         vertical: false,
         options: Vec::new(),
         selected: -1,
@@ -6925,6 +8466,8 @@ fn appearance_none_checkbox_does_not_paint_native_chrome() {
 fn form_labels_respect_text_indent_and_control_clipping() {
     let mut list = DisplayList::new();
     list.push(PaintCmd::FormElement {
+        progress_animation: None,
+        font_synthesis: Default::default(),
         tag: "input".to_string(),
         input_type: "submit".to_string(),
         rect: Rect::new(10.0, 10.0, 45.0, 30.0),
@@ -6935,22 +8478,27 @@ fn form_labels_respect_text_indent_and_control_clipping() {
         font_family: "Arial".to_string(),
         color: Color::BLACK,
         text_indent: -1000.0,
+        accent_color: None,
         text_align: crate::types::TextAlign::Start,
         direction: crate::types::Direction::LTR,
         placeholder_color: Color::BLACK,
         placeholder_typography: None,
         value_typography: None,
+        file_button_typography: None,
         file_button_color: Color::BLACK,
         file_button_background: Color::TRANSPARENT,
         file_button_font_size: 14.0,
         file_button_font_weight: 400,
         file_button_font_family: "Arial".to_string(),
+        file_button_font_synthesis: Default::default(),
+        file_button_font_features: None,
         checked: false,
         value: "Go".to_string(),
         placeholder: String::new(),
         input_cursor: 0,
         text_selection: None,
         appearance_none: true,
+        slider_orientation: crate::types::SliderOrientation::Auto,
         vertical: false,
         options: Vec::new(),
         selected: -1,
@@ -7077,7 +8625,7 @@ fn overflow_clip_margin_paint_uses_selected_visual_box() {
         ("border-box -5px", "border"),
     ] {
         let (frame, list) = build(&format!(
-            "<style>html,body{{margin:0}}</style><div id=clip style='width:100px;height:100px;padding:10px;border:10px solid black;overflow:clip;overflow-clip-margin:{value}'></div>"
+            "<style>html,body{{margin:0}}</style><div id=clip style='width:100px;height:100px;padding:10px;border:10px solid black;overflow:clip;overflow-clip-margin:{value}'><div id=child style='position:relative;left:-40px;top:-40px;width:200px;height:200px;background:blue'></div></div>"
         ));
         let node = crate::dom::query_selector(&frame.doc.root, "#clip").unwrap();
         let base = match expected {
@@ -7094,6 +8642,11 @@ fn overflow_clip_margin_paint_uses_selected_visual_box() {
                 _ => None,
             })
             .expect("overflow clip");
+        let child = crate::dom::query_selector(&frame.doc.root, "#child").unwrap();
+        let painted = child.layout.border_rect;
+        assert!(painted.x < clip.x && painted.y < clip.y
+            && painted.right() > clip.right() && painted.bottom() > clip.bottom(),
+            "{value}: descendant paint must require clipping at every edge");
         assert_eq!(
             clip,
             Rect::new(
@@ -7108,14 +8661,73 @@ fn overflow_clip_margin_paint_uses_selected_visual_box() {
 }
 
 #[test]
+fn scroll_container_clip_margin_matches_paint_and_hit_edges() {
+    for overflow in ["hidden", "auto", "scroll"] {
+        for (margin, edge) in [
+            ("content-box", 20.0),
+            ("content-box 5px", 15.0),
+            ("padding-box -5px", 15.0),
+            ("padding-box 5px", 10.0),
+            ("border-box -50px", 10.0),
+        ] {
+            let (frame, list) = build(&format!(
+                "<style>html,body{{margin:0}}</style><div id=clip style='width:100px;height:100px;padding:10px;border:10px solid transparent;overflow:{overflow};overflow-clip-margin:{margin}'><div id=child style='position:relative;left:-30px;top:-30px;width:150px;height:150px;background:blue'></div></div>"
+            ));
+            let child = crate::dom::query_selector(&frame.doc.root, "#child").unwrap();
+            let clip = list
+                .commands
+                .iter()
+                .find_map(|cmd| match cmd {
+                    PaintCmd::PushClip { rect, .. } => Some(*rect),
+                    _ => None,
+                })
+                .unwrap();
+            assert_eq!(clip.x, edge, "{overflow}/{margin}");
+            assert_eq!(clip.y, edge, "{overflow}/{margin}");
+            for scale in [1.0, 2.0] {
+                let mut pixels =
+                    tiny_skia::Pixmap::new((160.0 * scale) as u32, (160.0 * scale) as u32).unwrap();
+                replay(&list, &mut pixels, scale);
+                assert_eq!(
+                    pixels
+                        .pixel(((edge - 1.0) * scale) as u32, (50.0 * scale) as u32)
+                        .unwrap()
+                        .alpha(),
+                    0,
+                    "{overflow}/{margin}/{scale}"
+                );
+                assert!(
+                    pixels
+                        .pixel(((edge + 1.0) * scale) as u32, (50.0 * scale) as u32)
+                        .unwrap()
+                        .alpha()
+                        > 0,
+                    "{overflow}/{margin}/{scale}"
+                );
+            }
+            assert_eq!(
+                crate::layout::hit_test::hit_test_box_at(&frame.doc.root, (edge + 1.0, 50.0), 0),
+                child.node_id,
+                "{overflow}/{margin}"
+            );
+            assert_ne!(
+                crate::layout::hit_test::hit_test_box_at(&frame.doc.root, (edge - 1.0, 50.0), 0),
+                child.node_id,
+                "{overflow}/{margin}"
+            );
+        }
+    }
+}
+
+#[test]
 fn overflow_clip_margin_adjusts_rounded_clip_radii() {
     for (value, expected_radius) in [
         ("border-box 5px", 25.0),
         ("padding-box 5px", 15.0),
         ("content-box 5px", 5.0),
     ] {
-        let (_, list) = build(&format!(
-            "<style>html,body{{margin:0}}</style><div style='width:100px;height:100px;padding:10px;border:10px solid black;border-radius:20px;overflow:clip;overflow-clip-margin:{value}'></div>"
+        let (frame, list) = build(&format!(
+            "<style>html,body{{margin:0}}</style><div style='width:100px;height:100px;padding:10px;border:10px solid black;border-radius:20px;overflow:clip;overflow-clip-margin:{value}'><div id=child style='position:relative;left:-40px;top:-40px;width:200px;height:200px;background:blue'></div></div>"
         ));
         let (rx, ry) = list
             .commands
@@ -7127,6 +8739,15 @@ fn overflow_clip_margin_adjusts_rounded_clip_radii() {
                 _ => None,
             })
             .expect("rounded overflow clip");
+        let child = crate::dom::query_selector(&frame.doc.root, "#child").unwrap();
+        let clip = list.commands.iter().find_map(|cmd| match cmd {
+            PaintCmd::PushClip { rect, .. } => Some(*rect),
+            _ => None,
+        }).unwrap();
+        let painted = child.layout.border_rect;
+        assert!(painted.x < clip.x && painted.y < clip.y
+            && painted.right() > clip.right() && painted.bottom() > clip.bottom(),
+            "{value}: descendant paint must reach every rounded corner");
         assert_eq!(rx, [expected_radius; 4], "{value}");
         assert_eq!(ry, [expected_radius; 4], "{value}");
     }
@@ -7738,6 +9359,78 @@ fn scrolled_two_value_text_overflow_marks_both_physical_edges() {
 }
 
 #[test]
+fn scrolled_text_overflow_hides_complete_clusters_across_styled_runs() {
+    let mut fonts = cosmic_text::FontSystem::new();
+    for (source, units, expected) in [
+        ("abcde\u{301}fghijklmnop", 4.5, "e\u{301}"),
+        ("<span>abcde</span><b style='font-weight:400;color:red'>fghijklmnop</b>", 6.5, "efg"),
+    ] {
+        let mut frame = EngineFrame::new(parse_html(&format!("<style>*{{margin:0;padding:0}}#box{{width:100px;font:20px monospace;white-space:nowrap;overflow:auto;text-overflow:'<' '>'}}</style><div id=box>{source}</div>")), 800.0, 300.0);
+        frame.engine.font_system = Some(&mut fonts as *mut _);
+        frame.update_frame();
+        let id = frame.doc.get_element_by_id("box").unwrap();
+        let advance = frame.doc.find_webcore(id).unwrap().layout.line_cache[0].char_x[1];
+        frame.doc.set_style_property(id, "width", &format!("{}px", advance * units));
+        frame.update_frame();
+        frame.doc.element_scroll_to(id, advance * 2.25, 0.0);
+        let list = build_display_list(&frame.doc.root, 800.0, 300.0);
+        let texts: Vec<_> = list.commands.iter().filter_map(|cmd| match cmd {
+            PaintCmd::Text { text, x, .. } if text != "<" && text != ">" => Some((text.as_str(), *x)),
+            _ => None,
+        }).collect();
+        assert_eq!(texts.iter().map(|(text, _)| *text).collect::<String>(), expected, "{source}: {texts:?}");
+        assert!((texts[0].1 - advance * 1.75).abs() < 0.1, "{texts:?}");
+        assert!(list.commands.iter().any(|cmd| matches!(cmd, PaintCmd::Text { text, .. } if text == "<")));
+        assert!(list.commands.iter().any(|cmd| matches!(cmd, PaintCmd::Text { text, .. } if text == ">")));
+    }
+}
+
+#[test]
+fn streamed_text_overflow_reuses_retained_clusters_before_eof() {
+    let mut fonts = cosmic_text::FontSystem::new();
+    let mut frame = EngineFrame::empty(800.0, 300.0);
+    frame.engine.font_system = Some(&mut fonts as *mut _);
+    frame.start_streaming("https://example.test/");
+    frame.feed_html_chunk(br#"<style>*{margin:0;padding:0}#box{width:100px;font:20px monospace;white-space:nowrap;overflow:auto;text-overflow:'<' '>'}</style><div id=box><span>abcde</span><b style='font-weight:400;color:red'>fghijklmnop</b></div>"#);
+    frame.update_frame();
+    let id = frame.doc.get_element_by_id("box").unwrap();
+    let advance = frame.doc.find_webcore(id).unwrap().layout.line_cache[0].char_x[1];
+    for (units, expected) in [(6.5, "efg"), (4.5, "e")] {
+        frame.feed_html_chunk(format!("<style>#box{{width:{}px}}</style>", advance * units).as_bytes());
+        frame.update_frame();
+        frame.doc.element_scroll_to(id, advance * 2.25, 0.0);
+        let list = build_display_list(&frame.doc.root, 800.0, 300.0);
+        let text = list.commands.iter().filter_map(|cmd| match cmd {
+            PaintCmd::Text { text, .. } if text != "<" && text != ">" => Some(text.as_str()),
+            _ => None,
+        }).collect::<String>();
+        assert_eq!(text, expected);
+        assert_eq!(frame.doc.get_element_by_id("box"), Some(id));
+    }
+    frame.feed_html_chunk(b"<style>#box{width:400px}</style>");
+    frame.update_frame();
+    let list = build_display_list(&frame.doc.root, 800.0, 300.0);
+    assert!(!list.commands.iter().any(|cmd| matches!(cmd, PaintCmd::Text { text, .. } if text == "<" || text == ">")));
+    assert_eq!(frame.doc.element_scroll_left(id), 0.0);
+}
+
+#[test]
+fn fixed_text_overflow_clips_the_first_character_instead_of_hiding_it() {
+    let mut fonts = cosmic_text::FontSystem::new();
+    let mut frame = EngineFrame::new(parse_html("<style>*{margin:0;padding:0}#box{width:100px;font:20px monospace;white-space:nowrap;overflow:hidden;text-overflow:clip '>'}</style><div id=box>abcdefgh</div>"), 800.0, 300.0);
+    frame.engine.font_system = Some(&mut fonts as *mut _);
+    frame.update_frame();
+    let id = frame.doc.get_element_by_id("box").unwrap();
+    let advance = frame.doc.find_webcore(id).unwrap().layout.line_cache[0].char_x[1];
+    frame.doc.set_style_property(id, "width", &format!("{}px", advance * 1.5));
+    frame.update_frame();
+    let list = build_display_list(&frame.doc.root, 800.0, 300.0);
+    assert!(list.commands.iter().any(|cmd| matches!(cmd, PaintCmd::Text { text, .. } if text == "a")));
+    assert!(list.commands.iter().any(|cmd| matches!(cmd, PaintCmd::PushClip { rect, .. }
+        if rect.w > 0.0 && rect.w < advance)));
+}
+
+#[test]
 fn left_text_overflow_marker_reserves_its_letter_spacing() {
     fn clipped_text_start(spacing: u32) -> f32 {
         let mut frame = EngineFrame::new(
@@ -7886,6 +9579,40 @@ fn collapsed_table_borders_resolve_per_spanning_edge_segment() {
         !has_green_segment,
         "weaker green border must lose only its own segment, not overwrite the whole spanning edge"
     );
+}
+
+#[test]
+fn collapsed_track_borders_paint_after_cell_backgrounds() {
+    let (_, list) = build(r#"<style>table {border-collapse:collapse}
+        tr {border-bottom:6px solid red} td {width:40px;height:30px;background:yellow;padding:0}
+        </style><table><tr><td>x</td><td>y</td></tr></table>"#);
+    let last_background = list.commands.iter().rposition(|command| matches!(command,
+        PaintCmd::FillRect { color, .. } if *color == Color::rgb(255,255,0))).unwrap();
+    let borders: Vec<_> = list.commands.iter().enumerate().filter_map(|(index, command)| {
+        matches!(command, PaintCmd::Border { widths, colors, .. }
+            if widths.iter().any(|width| *width > 0.0) && colors.contains(&Color::rgb(255,0,0)))
+            .then_some(index)
+    }).collect();
+    assert_eq!(borders.len(), 2);
+    assert!(borders.iter().all(|index| *index > last_background));
+}
+
+#[test]
+fn collapsed_border_paint_uses_owning_table_not_cell_inheritance() {
+    let (_, list) = build(r#"<style>table {border-collapse:collapse}
+        tr {border-bottom:6px solid red}
+        td {width:40px;height:30px;padding:0;border-bottom:2px solid blue;border-collapse:separate}
+        div {border:1px solid blue}</style>
+        <table><tr><td><div>x</div></td><td>y</td></tr></table>"#);
+    let blue: Vec<_> = list.commands.iter().filter_map(|command| match command {
+        PaintCmd::Border { widths, colors, .. } if colors.contains(&Color::rgb(0,0,255)) => Some(widths),
+        _ => None,
+    }).collect();
+    assert_eq!(blue.len(), 1, "Only the descendant div has an ordinary blue border");
+    assert_eq!(*blue[0], [1.0; 4]);
+    let red = list.commands.iter().filter(|command| matches!(command,
+        PaintCmd::Border { colors, .. } if colors.contains(&Color::rgb(255,0,0)))).count();
+    assert_eq!(red, 2);
 }
 
 #[test]
@@ -8185,7 +9912,7 @@ fn custom_counter_style_negative_sign_and_auto_ranges_follow_the_system() {
         })
         .map(|node| node.style.marker_content.clone())
     };
-    assert_eq!(marker("numeric").as_deref(), Some("(0010) "));
+    assert_eq!(marker("numeric").as_deref(), Some("(10) "));
     assert_eq!(marker("alpha").as_deref(), Some("-2 "));
     assert_eq!(marker("cyclic").as_deref(), Some("B "));
     assert_eq!(marker("huge").as_deref(), Some("1000000000 "));
@@ -8311,9 +10038,19 @@ fn transform_parser_maps_representable_3d_functions_to_2d_matrix() {
     );
     assert_eq!(
         style.css_transform.ops.len(),
-        3,
+        4,
         "representable 3D transform functions should survive parsing"
     );
+    assert!(matches!(style.css_transform.ops[1],
+        crate::types::TransformOp::TranslateZ(crate::types::CssLength::Px(30.0))));
+    let projected = crate::renderer::display_list_builder::compute_transform_matrix_raw(
+        &style, 100.0, 100.0, &crate::types::TransformCtx {
+            font_px: 16.0, root_font_px: 16.0, viewport_w: 800.0, viewport_h: 600.0,
+        },
+    );
+    for (actual, expected) in projected.into_iter().zip([0.0, 2.0, -3.0, 0.0, 10.0, 20.0]) {
+        assert!((actual - expected).abs() < 0.001, "unchanged affine projection: {projected:?}");
+    }
 
     let mut style = crate::types::ComputedStyle::default();
     crate::css::apply_property(
@@ -8370,47 +10107,53 @@ fn individual_transform_properties_compose_before_transform() {
 }
 
 #[test]
-fn list_style_image_emits_image_marker_command() {
-    let list = list_marker_with_example_base(
+fn list_style_image_emits_retained_image_command() {
+    let (frame, list) = list_marker_frame_with_example_base(
         r#"<ul><li style="list-style-image:url(silicon.png); width:100px">item</li></ul>"#,
     );
-    let marker = list.commands.iter().find_map(|cmd| match cmd {
-        PaintCmd::ListMarker {
-            marker_type, text, ..
-        } if *marker_type == 4 => Some(text.as_str()),
-        _ => None,
-    });
-    assert_eq!(
-        marker,
-        Some("silicon.png"),
-        "list-style-image should survive marker generation as an image marker"
-    );
+    let item = crate::dom::query_selector(&frame.doc.root, "li").unwrap();
+    assert_eq!(item.children[0].tag, "::marker");
+    let image = &item.children[0].children[0];
+    assert_eq!(image.attributes.get("src"), Some(&item.style.list_style_image));
+    assert_eq!(image.resolved_src, format!("{}/examples/silicon.png", env!("CARGO_MANIFEST_DIR")));
+    assert!(first_image_data(&list).is_some(), "retained image must paint decoded pixels");
+    assert!(!list.commands.iter().any(|cmd| matches!(cmd, PaintCmd::ListMarker { .. })));
 }
 
 #[test]
-fn list_style_shorthand_url_emits_image_marker_command() {
+fn list_style_shorthand_url_emits_retained_image_command() {
     let list = list_marker_with_example_base(
         r#"<ul><li style="list-style:url(silicon.png); width:100px">item</li></ul>"#,
     );
     assert!(
-        list.commands.iter().any(|cmd| matches!(
-            cmd,
-            PaintCmd::ListMarker {
-                marker_type: 4,
-                text,
-                ..
-            } if text == "silicon.png"
-        )),
+        first_image_data(&list).is_some(),
         "list-style shorthand URL should feed list-style-image"
     );
 }
 
 fn list_marker_with_example_base(html: &str) -> DisplayList {
-    let base = format!("{}/examples/", env!("CARGO_MANIFEST_DIR"));
+    list_marker_frame_with_example_base(html).1
+}
+
+fn list_marker_frame_with_example_base(html: &str) -> (EngineFrame, DisplayList) {
+    let base = format!("file://{}/examples/", env!("CARGO_MANIFEST_DIR"));
     let doc = parse_html_with_base(html, &base);
     let mut frame = EngineFrame::new(doc, 800.0, 600.0);
     frame.update_frame();
-    build_display_list_full(
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    fn pending_marker(node: &crate::types::WebCore) -> bool {
+        (node.counter_symbol_image && !node.image_load_failed
+            && node.image_data.is_none() && node.svg_document.is_none())
+            || node.children.iter().any(pending_marker)
+    }
+    while pending_marker(&frame.doc.root) || frame.doc.has_dirty_layout() {
+        assert!(std::time::Instant::now() < deadline, "marker decode did not complete");
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        frame.update_frame();
+    }
+    frame.update_frame();
+    assert!(frame.doc.image_load_errors.is_empty(), "marker resource errors: {:?}", frame.doc.image_load_errors);
+    let list = build_display_list_full(
         &frame.doc.root,
         800.0,
         600.0,
@@ -8420,53 +10163,46 @@ fn list_marker_with_example_base(html: &str) -> DisplayList {
         0,
         &std::collections::HashSet::new(),
         &base,
-    )
+    );
+    (frame, list)
 }
 
 #[test]
 fn missing_list_style_image_uses_list_style_type_fallback() {
-    let (_, list) = build(
-        r#"<ul><li style="list-style-image:url(missing-marker.png);list-style-type:square">item</li></ul>"#,
-    );
+    let doc = crate::parse_html(r#"<ul><li id=item style="list-style-image:url('data:image/png;base64,invalid');list-style-type:square">item</li></ul>"#);
+    let mut frame = EngineFrame::new(doc, 800.0, 600.0);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        frame.update_frame();
+        let item = frame.doc.find_webcore(frame.doc.get_element_by_id("item").unwrap()).unwrap();
+        if item.children[0].children[0].image_load_failed && !frame.doc.has_dirty_layout() { break; }
+        assert!(std::time::Instant::now() < deadline, "failed marker must reach terminal fallback");
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+    let list = build_display_list(&frame.doc.root, 800.0, 600.0);
     assert!(
         list.commands
             .iter()
-            .any(|cmd| matches!(cmd, PaintCmd::ListMarker { marker_type: 2, .. }))
+            .any(|cmd| matches!(cmd, PaintCmd::Text { text, .. } if text.starts_with('\u{25aa}')))
     );
     assert!(
         !list
             .commands
             .iter()
-            .any(|cmd| matches!(cmd, PaintCmd::ListMarker { marker_type: 4, .. }))
+            .any(|cmd| matches!(cmd, PaintCmd::Image { .. } | PaintCmd::ListMarker { .. }))
     );
 }
 
 #[test]
 fn list_style_image_marker_decodes_and_paints_resolved_image() {
-    let base = format!("{}/examples/", env!("CARGO_MANIFEST_DIR"));
-    let doc = parse_html_with_base(
+    let list = list_marker_with_example_base(
         r#"<style>*{margin:0;padding:0} li{list-style-position:inside;list-style-image:url(silicon.png);font-size:16px;line-height:20px}</style><ul><li>item</li></ul>"#,
-        &base,
-    );
-    let mut frame = EngineFrame::new(doc, 80.0, 40.0);
-    frame.update_frame();
-    let list = build_display_list_full(
-        &frame.doc.root,
-        80.0,
-        40.0,
-        0.0,
-        0.0,
-        0,
-        0,
-        &std::collections::HashSet::new(),
-        &base,
     );
     assert!(
         list.commands.iter().any(|cmd| matches!(
             cmd,
-            PaintCmd::ListMarker {
-                marker_type: 4,
-                image: Some(ImageRef::Owned(_, _, _) | ImageRef::Shared(_, _, _)),
+            PaintCmd::Image {
+                data: ImageRef::Owned(_, _, _) | ImageRef::Shared(_, _, _),
                 ..
             }
         )),
@@ -8483,6 +10219,8 @@ fn list_style_image_marker_decodes_and_paints_resolved_image() {
             color: Color::rgba(0, 0, 0, 255),
             text: String::new(),
             image: Some(ImageRef::Owned(vec![255, 0, 0, 255], 1, 1)),
+            font_synthesis: Default::default(),
+            font_features: None,
             font_family: String::new(),
             font_size: 16.0,
             font_weight: 400,
@@ -8513,6 +10251,8 @@ fn list_style_image_marker_preserves_intrinsic_aspect_ratio() {
             color: Color::rgba(0, 0, 0, 255),
             text: String::new(),
             image: Some(ImageRef::Owned(vec![255, 0, 0, 255].repeat(8 * 4), 8, 4)),
+            font_synthesis: Default::default(),
+            font_features: None,
             font_family: String::new(),
             font_size: 16.0,
             font_weight: 400,
@@ -8545,6 +10285,8 @@ fn circle_list_marker_paints_a_hollow_circle() {
             color: Color::rgba(0, 0, 0, 255),
             text: String::new(),
             image: None,
+            font_synthesis: Default::default(),
+            font_features: None,
             font_family: String::new(),
             font_size: 16.0,
             font_weight: 400,
@@ -8687,9 +10429,93 @@ fn mask_layer_luminance_multiplies_color_by_alpha() {
     let mut pixmap = tiny_skia::Pixmap::new(30, 10).unwrap();
     replay(&list, &mut pixmap, 1.0);
     let alpha_at = |x: usize| pixmap.data()[(5 * 30 + x) * 4 + 3];
-    assert_eq!(alpha_at(5), 0);
-    assert!((alpha_at(15) as i32 - 128).abs() <= 1);
-    assert!((alpha_at(25) as i32 - 128).abs() <= 1);
+    assert_eq!((pixmap.width(), pixmap.height()), (30, 10));
+    // Independently interpolate the three premultiplied gray texels at
+    // destination pixel centers. The single source row clamps vertically.
+    let gray = [0.0_f64, 128.0, 128.0];
+    for y in 0..10 {
+        for x in 0..30 {
+            let source = (x as f64 + 0.5) * 3.0 / 30.0 - 0.5;
+            let left = source.floor();
+            let fraction = source - left;
+            let a = gray[left.clamp(0.0, 2.0) as usize];
+            let b = gray[(left + 1.0).clamp(0.0, 2.0) as usize];
+            let expected = (a * (1.0 - fraction) + b * fraction).round() as u8;
+            assert_eq!(
+                pixmap.data()[(y * 30 + x) * 4 + 3], expected,
+                "luminance at destination pixel ({x}, {y})"
+            );
+        }
+    }
+    assert_eq!(alpha_at(4), 0);
+    assert_eq!(alpha_at(5), 6);
+    assert_eq!(alpha_at(15), 128);
+    assert_eq!(alpha_at(25), 128);
+}
+
+#[test]
+fn css_svg_mask_reference_same_document_modes_ignore_image_geometry() {
+    for preferred in ["alpha", "luminance"] {
+        for mode in ["match-source", "alpha", "luminance"] {
+            let (_, list) = build(&format!(r##"<style>body{{margin:0}}
+                #target{{width:20px;height:10px;background:red;mask-image:url(#m);
+                mask-mode:{mode};mask-size:1px 1px;mask-position:999px 999px;
+                mask-repeat:no-repeat;mask-origin:content-box;mask-clip:content-box}}
+                </style><svg width="0" height="0" style="position:absolute"><defs>
+                <mask id="m" mask-type="{preferred}" maskContentUnits="objectBoundingBox">
+                <rect width="1" height="1" fill="black"/></mask></defs></svg>
+                <div id="target"></div>"##));
+            assert!(list.commands.iter().any(|cmd| matches!(cmd, PaintCmd::PushMask { .. })));
+            let mut pixels = tiny_skia::Pixmap::new(24, 14).unwrap();
+            replay(&list, &mut pixels, 1.0);
+            let expected = if mode == "alpha" || (mode == "match-source" && preferred == "alpha") { 255 } else { 0 };
+            assert_eq!(pixels.pixel(5, 5).unwrap().alpha(), expected, "{preferred}/{mode}");
+        }
+    }
+}
+
+#[test]
+fn css_svg_mask_reference_invalid_and_source_changes_remain_masked() {
+    let (mut frame, initial) = build(r##"<style>body{margin:0}#target{width:20px;height:10px;
+        background:red;mask-image:url(#missing)}</style><svg width="0" height="0"
+        style="position:absolute"><defs><mask id="m" mask-type="alpha"
+        maskContentUnits="objectBoundingBox"><rect width="1" height="1" fill="black"/>
+        </mask><rect id="wrong" width="1" height="1"/></defs></svg><div id="target"></div>"##);
+    let mut pixels = tiny_skia::Pixmap::new(24, 14).unwrap();
+    replay(&initial, &mut pixels, 1.0);
+    assert_eq!(pixels.pixel(5, 5).unwrap().alpha(), 0);
+    let target = frame.doc.get_element_by_id("target").unwrap();
+    assert_eq!(frame.doc.element_from_point(5.0, 5.0), Some(target),
+        "masking must not change hit testing");
+    for (source, expected) in [("url(#wrong)", 0), ("url(#m)", 255), ("url(#missing)", 0)] {
+        frame.doc.set_style_property(target, "mask-image", source);
+        frame.update_frame();
+        let list = build_display_list(&frame.doc.root, 800.0, 600.0);
+        pixels.fill(tiny_skia::Color::TRANSPARENT);
+        replay(&list, &mut pixels, 1.0);
+        assert_eq!(pixels.pixel(5, 5).unwrap().alpha(), expected, "{source}");
+    }
+}
+
+#[test]
+fn css_svg_mask_reference_external_fragment_retains_native_source() {
+    let (mut frame, _) = build(r#"<style>body{margin:0}#target{width:20px;height:10px;
+        background:red;mask-image:url(memory:mask.svg#m)}</style><div id=target></div>"#);
+    let target = frame.doc.get_element_by_id("target").unwrap();
+    let source = std::sync::Arc::new(crate::svg::parse_svg_document(r#"<svg><defs>
+        <mask id="m" mask-type="alpha" maskContentUnits="objectBoundingBox">
+        <rect width=".5" height="1" fill="black"/></mask></defs></svg>"#).unwrap());
+    let node = frame.doc.find_webcore_mut(target).unwrap();
+    assert!(crate::html::set_decoded_mask_image_for_url_on_node(node,
+        crate::html::DecodedImage::SvgDocument(source.clone(), 0.0, 0.0), "memory:mask.svg#m", ""));
+    let retained = node.mask_images.as_ref().unwrap().svg_for_source(0,
+        node.style.mask_source_key(0).unwrap()).unwrap();
+    assert!(std::sync::Arc::ptr_eq(&source, &retained.document));
+    let list = build_display_list(&frame.doc.root, 800.0, 600.0);
+    let mut pixels = tiny_skia::Pixmap::new(24, 14).unwrap();
+    replay(&list, &mut pixels, 1.0);
+    assert_eq!(pixels.pixel(5, 5).unwrap().alpha(), 255);
+    assert_eq!(pixels.pixel(15, 5).unwrap().alpha(), 0);
 }
 
 #[test]
@@ -9107,6 +10933,7 @@ fn mask_composite_uses_front_layer_operator() {
         origin: Rect::new(0.0, 0.0, 1.0, 1.0),
         tile: Rect::new(0.0, 0.0, 1.0, 1.0),
         data: Some(rgba(alpha)),
+        gradient: None,
         luminance: false,
         repeat_x_mode: 0,
         repeat_y_mode: 0,
@@ -9139,6 +10966,22 @@ fn mask_composite_uses_front_layer_operator() {
 }
 
 #[test]
+fn double_position_solid_gradient_masks_leave_only_the_border_ring() {
+    let (_, list) = build(r#"<style>body { margin:0 }
+      div { width:40px; height:20px; padding:3px; background:red;
+        mask:linear-gradient(white 0 0) content-box,linear-gradient(white 0 0);
+        mask-composite:exclude; }
+      </style><div></div>"#);
+    assert!(list.commands.iter().any(|cmd|
+        matches!(cmd, PaintCmd::PushMaskGroup { layers } if layers.len() == 2)
+    ));
+    let mut pixmap = tiny_skia::Pixmap::new(60, 40).unwrap();
+    replay(&list, &mut pixmap, 1.0);
+    assert!(pixmap.pixel(1, 1).unwrap().alpha() > 200);
+    assert_eq!(pixmap.pixel(10, 10).unwrap().alpha(), 0);
+}
+
+#[test]
 fn border_image_paints_only_the_border_ring() {
     let list = DisplayList {
         commands: vec![PaintCmd::BorderImage {
@@ -9148,7 +10991,7 @@ fn border_image_paints_only_the_border_ring() {
             repeat_x_mode: 0,
             repeat_y_mode: 0,
             fill_center: false,
-            data: ImageRef::Owned([0, 220, 0, 255].repeat(9), 3, 3),
+            data: ImageRef::Owned([0, 220, 0, 255].repeat(9), 3, 3).into(),
         }],
         has_scroll_dependent_sticky: false,
         fixed_commands: Vec::new(),
@@ -9181,7 +11024,7 @@ fn border_image_repeat_tiles_edge_segments() {
             repeat_x_mode: 1,
             repeat_y_mode: 0,
             fill_center: false,
-            data: ImageRef::Owned(data, 5, 3),
+            data: ImageRef::Owned(data, 5, 3).into(),
         }],
         has_scroll_dependent_sticky: false,
         fixed_commands: Vec::new(),
@@ -9216,7 +11059,7 @@ fn border_image_fill_center_repeats_on_both_axes() {
             repeat_x_mode: 1,
             repeat_y_mode: 1,
             fill_center: true,
-            data: ImageRef::Owned(data, 4, 4),
+            data: ImageRef::Owned(data, 4, 4).into(),
         }],
         has_scroll_dependent_sticky: false,
         fixed_commands: Vec::new(),
@@ -9248,7 +11091,7 @@ fn border_image_tiles_visible_region_behind_translation() {
                 repeat_x_mode: 1,
                 repeat_y_mode: 1,
                 fill_center: true,
-                data: ImageRef::Owned([255, 0, 0, 255].repeat(9), 3, 3),
+                data: ImageRef::Owned([255, 0, 0, 255].repeat(9), 3, 3).into(),
             },
             PaintCmd::PopTransform,
         ],
@@ -9286,6 +11129,72 @@ fn border_image_repeat_modes_reach_display_list() {
         .expect("expected border-image display command");
 
     assert_eq!(border_image, (3, 2));
+}
+
+#[test]
+fn gradient_border_image_uses_nine_slices_and_keeps_the_center_empty() {
+    let (_frame, list) = build_full(
+        r#"<body style="margin:0"><div style="width:80px;height:40px;
+        border:10px solid transparent;border-image:linear-gradient(to right,red,blue) 10">
+        </div></body>"#,
+    );
+    assert!(list.commands.iter().any(|cmd| matches!(cmd, PaintCmd::BorderImage { .. })));
+    let mut pixmap = tiny_skia::Pixmap::new(100, 60).unwrap();
+    replay(&list, &mut pixmap, 1.0);
+    let left = pixmap.pixel(5, 5).unwrap();
+    let right = pixmap.pixel(95, 5).unwrap();
+    assert!(left.red() > left.blue(), "left corner must retain red");
+    assert!(right.blue() > right.red(), "right corner must retain blue");
+    assert_eq!(pixmap.pixel(50, 30).unwrap().alpha(), 0);
+}
+
+#[test]
+fn gradient_border_image_auto_uses_border_width_without_natural_dimensions() {
+    let (_frame, list) = build_full(
+        r#"<body style="margin:0"><div style="width:80px;height:40px;color:purple;
+        border:2px solid transparent;
+        border-image:linear-gradient(currentColor,gold) 10 / auto"></div></body>"#,
+    );
+    let (widths, stops) = list.commands.iter().find_map(|cmd| match cmd {
+        PaintCmd::BorderImage { widths, data: crate::renderer::display_list::BorderImageSource::Gradient(g), .. }
+            => Some((*widths, g.stops.clone())),
+        _ => None,
+    }).expect("gradient must retain its image descriptor");
+    assert_eq!(widths, [2.0; 4]);
+    assert_eq!(stops[0].0, Color::rgb(128, 0, 128));
+}
+
+#[test]
+fn streamed_gradient_border_image_reuses_paint_until_the_source_changes() {
+    let mut frame = crate::frame::EngineFrame::empty(160.0, 100.0);
+    frame.start_streaming("https://border-image.test/");
+    frame.feed_html_chunk(br#"<style>body{margin:0}#box{width:40px;height:20px;
+        border:4px solid transparent;border-image:linear-gradient(to right,red,blue) 4}
+        #spacer{height:400px}</style><div id=box></div><div id=spacer></div>"#);
+    frame.update_frame();
+    let mut renderer = crate::Renderer::new();
+    let mut pixmap = tiny_skia::Pixmap::new(160, 100).unwrap();
+    renderer.render(&mut frame.doc, &mut pixmap, 1.0);
+    let left = pixmap.pixel(2, 2).unwrap();
+    assert!(left.red() > left.blue(), "source must paint before HTML completion");
+    let cached = renderer.display_list_cache_state().unwrap();
+    renderer.render(&mut frame.doc, &mut pixmap, 1.0);
+    assert_eq!(renderer.display_list_cache_state().unwrap(), cached);
+    frame.doc.scroll_y = 10.0;
+    renderer.render(&mut frame.doc, &mut pixmap, 1.0);
+    assert_eq!(renderer.display_list_cache_state().unwrap(), cached,
+        "scroll must reuse the recorded gradient source");
+    frame.feed_html_chunk(br#"<style>#box{border-image-source:linear-gradient(to left,red,blue)}</style>"#);
+    frame.update_frame();
+    frame.doc.scroll_y = 0.0;
+    renderer.render(&mut frame.doc, &mut pixmap, 1.0);
+    let left = pixmap.pixel(2, 2).unwrap();
+    assert!(left.blue() > left.red(), "later streamed CSS must replace the retained source");
+    frame.feed_html_chunk(br#"<style>#box{border-image-source:linear-gradient();border-image-source:url('a'),url('b')}</style>"#);
+    frame.update_frame();
+    renderer.render(&mut frame.doc, &mut pixmap, 1.0);
+    let left = pixmap.pixel(2, 2).unwrap();
+    assert!(left.blue() > left.red(), "invalid streamed sources must preserve the previous valid source");
 }
 
 #[test]
@@ -9337,6 +11246,25 @@ fn border_image_width_and_outset_reach_display_list_geometry() {
 }
 
 #[test]
+fn border_image_typed_math_reaches_image_area_geometry() {
+    let (_, list) = build_full(r#"<body style="margin:0">
+        <div style="width:40px;height:20px;font-size:16px;border:2px solid transparent;
+          border-image-source:url('data:image/svg+xml,%3Csvg%20width=%223%22%20height=%223%22%20xmlns=%22http://www.w3.org/2000/svg%22%3E%3Crect%20width=%223%22%20height=%223%22%20fill=%22red%22/%3E%3C/svg%3E');
+          border-image-slice:calc(2 - 1);
+          border-image-width:calc(1 + 1) calc(5% + 5%) calc(1em / 2) auto;
+          border-image-outset:calc(1 + 1)"></div></body>"#);
+    let (rect, widths, slices) = list.commands.iter().find_map(|command| match command {
+        PaintCmd::BorderImage { rect, widths, slices, .. } => Some((*rect, *widths, *slices)),
+        _ => None,
+    }).expect("typed border-image declaration must emit image paint");
+    assert_eq!(rect, Rect::new(-4.0, -4.0, 52.0, 32.0));
+    for (actual, expected) in widths.into_iter().zip([4.0, 5.2, 8.0, 1.0]) {
+        assert!((actual - expected).abs() < 0.001, "{widths:?}");
+    }
+    assert_eq!(slices, [1.0; 4]);
+}
+
+#[test]
 fn border_image_auto_width_uses_corresponding_natural_slice() {
     let (_frame, list) = build_full(
         r#"<body style="margin:0">
@@ -9372,16 +11300,14 @@ fn gradient_border_image_does_not_fall_back_to_black_box_border() {
            </body>"#,
     );
 
-    assert!(
-        list.commands.iter().any(|cmd| {
-            matches!(
-                cmd,
-                PaintCmd::FillRect { rect, color, .. }
-                    if rect.h == 2.0 && color.r == 237 && color.g == 237 && color.b == 240
-            )
-        }),
-        "gradient border-image should paint separator strips"
-    );
+    assert!(list.commands.iter().any(|cmd| matches!(cmd, PaintCmd::BorderImage { .. })),
+        "gradient separator must retain the sliced image source");
+    let mut pixmap = tiny_skia::Pixmap::new(110, 40).unwrap();
+    replay(&list, &mut pixmap, 1.0);
+    let center = pixmap.pixel(55, 1).unwrap();
+    assert_eq!((center.red(), center.green(), center.blue(), center.alpha()), (237, 237, 240, 255));
+    assert_eq!(pixmap.pixel(5, 1).unwrap().alpha(), 0,
+        "authored transparent ends must not become flat gray strips");
     assert!(
         !list.commands.iter().any(|cmd| {
             matches!(
@@ -9914,7 +11840,8 @@ fn pending_css_mask_does_not_paint_unmasked_background() {
 fn resize_overflow_box_emits_resize_grip() {
     let (_, list) = build(
         r#"<div id="a" style="width:80px;height:60px;overflow:auto;resize:both"></div>
-           <div id="b" style="width:80px;height:60px;overflow:visible;resize:both"></div>"#,
+           <div id="b" style="width:80px;height:60px;overflow:visible;resize:both"></div>
+           <div id="c" style="width:80px;height:60px;overflow:clip;resize:both"></div>"#,
     );
 
     let grips = list
@@ -9926,6 +11853,19 @@ fn resize_overflow_box_emits_resize_grip() {
         grips, 1,
         "only a resizable non-visible-overflow box should emit a resize affordance"
     );
+}
+
+#[test]
+fn resize_grip_paint_bounds_match_directional_hit_region() {
+    for direction in ["ltr", "rtl"] {
+        let (_, list) = build(&format!("<div style='position:absolute;left:50px;top:30px;width:80px;height:60px;direction:{direction};overflow:hidden;resize:both'></div>"));
+        let (rect, from_left) = list.commands.iter().find_map(|cmd| match cmd {
+            PaintCmd::ResizeGrip { rect, from_left, .. } => Some((*rect, *from_left)),
+            _ => None,
+        }).unwrap();
+        assert_eq!(from_left, direction == "rtl");
+        assert_eq!(rect, crate::types::Rect::new(if from_left { 50.0 } else { 118.0 }, 78.0, 12.0, 12.0));
+    }
 }
 
 /// Build a `ComputedStyle` from declarations and ask for the matrix the

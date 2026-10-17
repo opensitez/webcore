@@ -7,6 +7,1166 @@ use crate::layout::LayoutEngine;
 use crate::types::*;
 
 #[test]
+fn overfull_atomic_inline_start_aligns_in_both_directions() {
+    for direction in ["ltr", "rtl"] {
+        for align in ["start", "end", "left", "right", "center", "justify"] {
+            for kind in ["img", "span"] {
+                let html = format!(
+                    "<style>body{{margin:100px}}#line{{width:200px;direction:{direction};text-align:{align}}}\
+                     #atomic{{display:inline-block;width:250px;height:30px}}</style>\
+                     <div id=line><{kind} id=atomic></{kind}></div>"
+                );
+                let mut doc = parse_html(&html);
+                let mut engine = LayoutEngine::new();
+                for viewport in [800.0, 600.0, 800.0] {
+                    engine.layout(&mut doc, viewport);
+                    let line = doc.get_node(doc.get_element_by_id("line").unwrap()).unwrap().layout.content_rect;
+                    let atomic = doc.get_node(doc.get_element_by_id("atomic").unwrap()).unwrap().layout.border_rect;
+                    let expected = if direction == "rtl" { line.right() - atomic.w } else { line.x };
+                    assert!((atomic.x - expected).abs() < 0.1,
+                        "{direction} {align} {kind}: {atomic:?}, line={line:?}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn flex_cross_alignment_uses_min_max_clamped_auto_height() {
+    for (sizing, child_height, expected_y, expected_h) in [
+        ("box-sizing:border-box;padding:30px 0;max-height:80px", 40.0, 20.0, 80.0),
+        ("box-sizing:content-box;padding:30px 0;max-height:80px", 110.0, 15.0, 140.0),
+        ("box-sizing:border-box;padding:10px 0;min-height:70px", 10.0, 30.0, 70.0),
+    ] {
+        let doc = parse_and_layout(&format!("<style>body{{margin:0}}#flex{{display:flex;align-items:center;width:400px;{sizing}}}#child{{width:50px;height:{child_height}px}}</style><div id=flex><div id=child></div></div>"), 800.0);
+        let flex = crate::dom::query_selector(&doc.root, "#flex").unwrap().layout.border_rect;
+        let child = crate::dom::query_selector(&doc.root, "#child").unwrap().layout.border_rect;
+        assert!((flex.h - expected_h).abs() < 0.1, "{sizing}: {flex:?}");
+        assert!((child.y - expected_y).abs() < 0.1, "{sizing}: {child:?}");
+    }
+}
+
+#[test]
+fn negative_horizontal_float_margins_preserve_outer_edge_placement() {
+    for preceding_inline in ["", "<a>Current Status</a>"] {
+        for (side, margin, expected_x) in [
+            ("right", "margin-right:-500px", 780.0),
+            ("left", "margin-left:-500px", -500.0),
+        ] {
+            let doc = parse_and_layout(&format!("<style>body{{margin:0}}#wrap{{width:400px}}#float{{float:{side};width:120px;height:24px;{margin}}}#after{{height:30px}}</style><div id=wrap>{preceding_inline}<span id=float>Powered by</span><div id=after>Next block</div></div>"), 800.0);
+            let float = doc.get_node(doc.get_element_by_id("float").unwrap()).unwrap();
+            assert!((float.layout.border_rect.x - expected_x).abs() < 0.1,
+                "{side}, inline={preceding_inline:?}: {:?}", float.layout.border_rect);
+        }
+    }
+}
+
+#[test]
+fn negative_vertical_float_margins_do_not_narrow_following_bfc() {
+    for inline_context in [false, true] {
+        let preceding_inline = if inline_context { "<span>Info</span>" } else { "" };
+        let doc = parse_and_layout(&format!("<style>body{{margin:0}}#wrap{{width:400px}}#float{{float:right;width:120px;height:24px;margin-top:-44px;margin-bottom:12px}}#box{{overflow:hidden;height:80px}}</style><div id=wrap><h3 style='margin:0;height:44px'>Heading</h3>{preceding_inline}<span id=float>Uptime</span><div id=box>Rows</div></div>"), 800.0);
+        let box_node = doc.get_node(doc.get_element_by_id("box").unwrap()).unwrap();
+        assert!((box_node.layout.border_rect.w - 400.0).abs() < 0.1,
+            "inline context={inline_context}: {:?}", box_node.layout.border_rect);
+    }
+}
+
+#[test]
+fn mixed_block_rows_keep_trailing_floats_on_the_preceding_inline_line() {
+    let html = "<style>body{margin:0}#row{width:400px;height:24px;overflow:hidden;font:16px/24px sans-serif}#name{display:inline-block}#status{float:right;width:110px;height:24px}#row::after{content:'';display:block}#row > #status{color:green}</style><div id=row><span id=name>Operations</span><button style='display:inline-flex;width:18px;height:18px;padding:0'>?</button><span id=status>Operational</span></div>";
+    let mut doc = parse_html(html);
+    let mut engine = LayoutEngine::new();
+    for width in [800.0, 650.0, 800.0] {
+        engine.layout(&mut doc, width);
+        let row = doc.get_node(doc.get_element_by_id("row").unwrap()).unwrap().layout.content_rect;
+        let status = doc.get_node(doc.get_element_by_id("status").unwrap()).unwrap();
+        assert!((status.layout.border_rect.y - row.y).abs() < 0.1,
+            "float moved below the line: {:?}, row={row:?}", status.layout.border_rect);
+        assert!((status.layout.border_rect.x + status.layout.border_rect.w - row.x - row.w).abs() < 0.1);
+        assert_eq!(status.style.color, Color::rgb(0, 128, 0), "source DOM child selector must survive fragment grouping");
+    }
+}
+
+#[test]
+fn replaced_ratio_layout_preserves_fractional_css_pixels() {
+    for (sizing, width, height) in [
+        ("width:160px;height:auto", 160.0, 160.0 * 160.0 / 240.0),
+        ("width:auto;height:101.3px", 101.3 * 240.0 / 160.0, 101.3),
+        ("width:auto;height:auto;max-width:155.5px", 155.5, 155.5 * 160.0 / 240.0),
+        ("width:auto;height:auto;max-height:101.3px", 101.3 * 240.0 / 160.0, 101.3),
+    ] {
+        let doc = parse_and_layout(&format!("<style>body{{margin:0}}img{{display:block;{sizing}}}</style><img id=image width=240 height=160>"), 800.0);
+        let image = doc.get_node(doc.get_element_by_id("image").unwrap()).unwrap();
+        let rect = image.layout.content_rect;
+        assert!((rect.w - width).abs() < 0.002 && (rect.h - height).abs() < 0.002,
+            "{sizing}: {:?}, expected {width}x{height}", rect);
+        let engine = LayoutEngine::new();
+        let font = ComputedStyle::INITIAL_FONT_SIZE_PX;
+        assert!((engine.max_content_width(image, font, font) - width).abs() < 0.002,
+            "intrinsic {sizing}");
+    }
+}
+
+#[test]
+fn relative_offsets_resolve_viewport_math_in_each_formatting_context() {
+    for display in ["block", "flex", "grid"] {
+        for width in [500.0, 1000.0] {
+            let mut renderer = crate::Renderer::new();
+            let doc = renderer.load_html_vp(&format!("<style>body{{margin:0}}#host{{display:{display}}}#box{{position:relative;left:calc(100vw + 10px);top:calc(10vh + 2px);width:40px;height:40px}}</style><div id=host><div id=box></div></div>"), width, 400.0);
+            let node = doc.get_node(doc.get_element_by_id("box").unwrap()).unwrap();
+            assert_eq!(node.layout.border_rect.x, width + 10.0, "{display}");
+            assert_eq!(node.layout.border_rect.y, 42.0, "{display}");
+        }
+    }
+    for markup in [
+        "<div><span id=box style='display:inline-block'></span></div>",
+        "<table><tr><td id=box></td></tr></table>",
+        "<table><tr id=box><td></td></tr></table>",
+    ] {
+        let mut renderer = crate::Renderer::new();
+        let doc = renderer.load_html_vp(&format!("<style>body{{margin:0}}table{{border-spacing:0}}td{{padding:0}}#box{{position:relative;left:calc(100vw + 10px);top:calc(10vh + 2px);width:40px;height:40px}}</style>{markup}"), 500.0, 400.0);
+        let node = doc.get_node(doc.get_element_by_id("box").unwrap()).unwrap();
+        assert_eq!(node.layout.border_rect.x, 510.0, "{markup}");
+        assert_eq!(node.layout.border_rect.y, 42.0, "{markup}");
+    }
+}
+
+#[test]
+fn trailing_empty_inline_wrappers_preserve_collapsed_sibling_margins() {
+    for contents in ["", "<span><span> </span></span>"] {
+        let doc = parse_and_layout(&format!("<style>body{{margin:0}}#host::before{{content:'';display:block;height:1px;margin-bottom:6px}}#host{{margin-bottom:16px}}#after{{height:10px}}</style><div id=host><div>{contents}</div></div><div id=after></div>"), 500.0);
+        let host = doc.get_node(doc.get_element_by_id("host").unwrap()).unwrap();
+        let after = doc.get_node(doc.get_element_by_id("after").unwrap()).unwrap();
+        assert_eq!(host.layout.border_rect.h, 1.0, "{contents}: {:?}", host.layout.border_rect);
+        assert_eq!(after.layout.border_rect.y, 17.0, "{contents}: {:?}", after.layout.border_rect);
+    }
+}
+
+#[test]
+fn empty_siblings_keep_margin_groups_until_a_flow_boundary() {
+    for contents in ["", "<span><span> </span></span>"] {
+        for (style, expected_height) in [
+            ("", 1.0),
+            ("display:flow-root", 7.0),
+            ("padding-bottom:2px", 9.0),
+            ("border-bottom:2px solid", 9.0),
+        ] {
+            let doc = parse_and_layout(&format!("<style>body{{margin:0}}#rule{{height:1px;margin-bottom:6px}}#empty{{{style}}}</style><div id=host><div id=rule></div><div id=empty>{contents}</div></div><div id=after style='height:10px;margin-top:8px'></div>"), 500.0);
+            let host = doc.get_node(doc.get_element_by_id("host").unwrap()).unwrap();
+            let after = doc.get_node(doc.get_element_by_id("after").unwrap()).unwrap();
+            assert_eq!(host.layout.border_rect.h, expected_height, "{style}: {contents}");
+            assert_eq!(after.layout.border_rect.y, expected_height + 8.0, "{style}: {contents}");
+        }
+    }
+}
+
+#[test]
+fn flow_root_phantom_inlines_preserve_real_content_and_caret_lines() {
+    for contents in [
+        "<span>word</span>",
+        "<span style='white-space:pre'> </span>",
+        "<span><br></span>",
+        "<span style='padding-left:5px'></span>",
+        "<span style='display:inline-block;width:10px;height:0'></span>",
+        "<input value=text>",
+        "<textarea></textarea>",
+        "<div contenteditable=true></div>",
+    ] {
+        for prefix in ["", "<div style='height:1px'></div>"] {
+            let doc = parse_and_layout(&format!("<style>body{{margin:0;font:16px/20px Arial}}#host{{display:flow-root}}</style><div id=host>{prefix}{contents}</div>"), 500.0);
+            let host = doc.get_node(doc.get_element_by_id("host").unwrap()).unwrap();
+            assert!(host.layout.border_rect.h > if prefix.is_empty() { 0.0 } else { 1.0 }, "{prefix}{contents}");
+        }
+    }
+}
+
+#[test]
+fn empty_inline_decoration_updates_between_phantom_and_real_lines() {
+    for prefix in ["", "<div style='height:1px'></div>"] {
+        let mut renderer = crate::Renderer::new();
+        let mut doc = renderer.load_html(&format!("<style>body{{margin:0;font:16px/20px Arial}}#host{{display:flow-root}}</style><div id=host>{prefix}<span id=empty></span></div>"), 500.0);
+        let empty = doc.get_element_by_id("empty").unwrap();
+        let base = if prefix.is_empty() { 0.0 } else { 1.0 };
+        for (style, expected) in [("padding-left:5px", base + 20.0), ("padding-left:0", base)] {
+            doc.set_attribute(empty, "style", style);
+            renderer.layout_engine().layout(&mut doc, 500.0);
+            let host = doc.get_node(doc.get_element_by_id("host").unwrap()).unwrap();
+            assert_eq!(host.layout.border_rect.h, expected, "{prefix}, {style}");
+            let span = doc.get_node(empty).unwrap();
+            if expected == base {
+                assert_eq!(span.layout.border_rect.w, 0.0, "stale decoration: {prefix}");
+                assert!(span.layout.box_fragments.is_empty(), "stale fragments: {prefix}");
+            }
+        }
+    }
+}
+
+#[test]
+fn zero_height_atomic_inlines_do_not_invent_font_sized_boxes() {
+    for display in ["inline-block", "inline-flex", "inline-grid"] {
+        for font_size in [16, 48] {
+            let doc = parse_and_layout(&format!("<style>body{{margin:0;font:16px/20px Arial}}#box{{display:{display};width:10px;height:0;font-size:{font_size}px}}</style><div id=host><span id=box></span></div>"), 500.0);
+            let host = doc.get_node(doc.get_element_by_id("host").unwrap()).unwrap();
+            let atomic = doc.get_node(doc.get_element_by_id("box").unwrap()).unwrap();
+            assert_eq!(atomic.layout.border_rect.h, 0.0);
+            assert_eq!(host.layout.border_rect.h, 20.0, "{display}, {font_size}px");
+            assert!((atomic.layout.margin_rect.bottom() - host.layout.baseline).abs() < 0.01,
+                "empty baseline must be the margin-box bottom: {display}, {font_size}px");
+        }
+    }
+}
+
+#[test]
+fn atomic_inline_advances_preserve_signed_horizontal_margins() {
+    for display in ["inline-block", "inline-flex", "inline-grid"] {
+        for (width, left, right) in [(40, -5, -7), (40, -30, -30), (0, -10, 0), (0, 5, 7)] {
+            for direction in ["ltr", "rtl"] {
+                for reversed in [false, true] {
+                    let contents = if reversed { "<span id=next></span><span id=first></span>" } else { "<span id=first></span><span id=next></span>" };
+                    let doc = parse_and_layout(&format!("<style>body{{margin:0;font:16px/20px Arial}}#host{{width:200px;direction:{direction}}}#first{{display:{display};width:{width}px;height:10px;margin-left:{left}px;margin-right:{right}px}}#next{{display:inline-block;width:10px;height:10px}}</style><div id=host>{contents}</div>"), 500.0);
+                    let first = doc.get_node(doc.get_element_by_id("first").unwrap()).unwrap();
+                    let next = doc.get_node(doc.get_element_by_id("next").unwrap()).unwrap();
+                    let (first_x, next_x) = if direction == "ltr" {
+                        (left + if reversed { 10 } else { 0 }, if reversed { 0 } else { width + left + right })
+                    } else {
+                        (200 - width - right - if reversed { 10 } else { 0 }, if reversed { 190 } else { 190 - width - left - right })
+                    };
+                    assert_eq!(first.layout.border_rect.x, first_x as f32, "{display}, {direction}, reverse={reversed}");
+                    assert_eq!(next.layout.border_rect.x, next_x as f32,
+                        "{display}, {direction}, reverse={reversed}, width={width}, margins={left}/{right}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn signed_atomic_advances_keep_neighboring_link_geometry_hittable() {
+    for direction in ["ltr", "rtl"] {
+        for before in [false, true] {
+            let contents = if before { "<a id=link href='#target'>X</a><span id=box></span>" } else { "<span id=box></span><a id=link href='#target'>X</a>" };
+            let doc = parse_and_layout(&format!("<style>body{{margin:0;font:16px/20px Arial}}#host{{width:200px;direction:{direction}}}#box{{display:inline-block;width:40px;height:10px;margin:0 -30px}}</style><div id=host>{contents}</div>"), 500.0);
+            let link = doc.get_node(doc.get_element_by_id("link").unwrap()).unwrap();
+            let rect = link.layout.border_rect;
+            let expected_x = if direction == "ltr" {
+                if before { 0.0 } else { -20.0 }
+            } else if before { 200.0 - rect.w } else { 220.0 - rect.w };
+            assert!((rect.x - expected_x).abs() < 0.1,
+                "{direction}, before={before}: {rect:?}, expected x={expected_x}");
+            // Probe only visible points; the LTR trailing link is outside the viewport.
+            if rect.x >= 0.0 {
+                // The later negative-margin box can cover the lower glyph
+                // area; probe above its ten-pixel baseline-aligned border.
+                assert_eq!(doc.element_from_point(rect.x + rect.w / 2.0, rect.y + 0.5), Some(link.node_id),
+                    "{direction}, before={before}");
+            }
+        }
+    }
+}
+
+#[test]
+fn collapsed_borders_resolve_relative_units_without_mutating_computed_style() {
+    let mut renderer = crate::Renderer::new();
+    let mut doc = renderer.load_html("<style>html{font-size:20px}body{margin:0}table{border-collapse:collapse;border:.5rem solid red}td{font-size:30px;border:.2em solid blue;padding:0}</style><table id=table><tr><td id=cell>Border</td></tr></table><div id=after>After</div>", 500.0);
+    for _ in 0..2 {
+        let table = doc.get_node(doc.get_element_by_id("table").unwrap()).unwrap();
+        assert_eq!(table.style.border_top_style, BorderStyle::Solid);
+        assert_eq!(table.style.border_top_width, CssLength::Rem(0.5));
+        let segments: Vec<_> = table.layout.collapsed_border_segments.iter()
+            .chain(doc.get_node(doc.get_element_by_id("cell").unwrap()).unwrap().layout.collapsed_border_segments.iter())
+            .collect();
+        assert_eq!(segments.len(), 4);
+        assert!(segments.iter().all(|segment| segment.width == 10.0 && segment.color == Color::rgb(255,0,0)));
+        doc.set_attribute(doc.get_element_by_id("after").unwrap(), "style", "color:blue");
+        renderer.layout_engine().layout(&mut doc, 500.0);
+    }
+    doc.set_attribute(doc.get_element_by_id("cell").unwrap(), "style", "border-width:.4em");
+    renderer.layout_engine().layout(&mut doc, 500.0);
+    let table = doc.get_node(doc.get_element_by_id("table").unwrap()).unwrap();
+    let cell = doc.get_node(doc.get_element_by_id("cell").unwrap()).unwrap();
+    let segments: Vec<_> = table.layout.collapsed_border_segments.iter()
+        .chain(cell.layout.collapsed_border_segments.iter()).collect();
+    assert_eq!(segments.len(), 4);
+    assert!(segments.iter().all(|segment| segment.width == 12.0 && segment.color == Color::rgb(0,0,255)));
+}
+
+#[test]
+fn footer_inline_block_child_wrapper_does_not_drift_on_resize() {
+    let mut renderer = crate::Renderer::new();
+    let mut doc = renderer.load_html_vp("<style>body{margin:0}#above{height:1000px}footer{display:flex;flex-direction:column}.outer{display:flex;justify-content:center}.wrapper{display:flex;width:100%;box-sizing:border-box;justify-content:space-between;padding:28px 14px}.text{height:240px;flex:1}.logo{align-self:center;text-align:right}img{display:inline-block;width:216px;height:34px;margin-right:7px}@media(max-width:1023px){.wrapper{flex-direction:column}}</style><div id=above></div><footer><div class=outer><div class=wrapper><section class=text></section><section class=text></section><section class=text></section><section class=logo><a id=logo> \n <img id=image width=216 height=34> \n </a></section></div></div></footer>", 1280.0, 820.0);
+    doc.set_attribute(doc.get_element_by_id("image").unwrap(), "style", "display:block;float:right");
+    for width in [1280.0, 700.0, 1280.0, 700.0, 1280.0] {
+        renderer.layout_engine().layout(&mut doc, width);
+        let logo = doc.get_node(doc.get_element_by_id("logo").unwrap()).unwrap();
+        let image = doc.get_node(doc.get_element_by_id("image").unwrap()).unwrap();
+        assert_eq!(logo.layout.border_rect.w, 0.0,
+            "width {width}: wrapper {:?}, image {:?}", logo.layout.border_rect, image.layout.border_rect);
+        assert_eq!(logo.layout.border_rect.h, 0.0,
+            "width {width}: wrapper {:?}, image {:?}", logo.layout.border_rect, image.layout.border_rect);
+        let footer = doc.get_node(doc.get_elements_by_tag_name("footer")[0]).unwrap();
+        assert!((doc.cached_scroll_height() - footer.layout.border_rect.bottom()).abs() < 0.1,
+            "width {width}: document {}, footer {:?}", doc.cached_scroll_height(), footer.layout.border_rect);
+    }
+}
+
+#[test]
+fn zero_height_inline_wrappers_preserve_visible_float_scroll_extents() {
+    for overflow in ["visible", "hidden", "clip"] {
+        let doc = parse_and_layout(&format!("<!doctype html><style>body{{margin:0}}#host{{height:0;overflow:{overflow}}}img{{float:right;width:30px;height:150px}}footer{{height:20px}}</style><div id=host><a id=logo><img width=30 height=150></a></div><footer></footer>"), 500.0);
+        let logo = doc.get_node(doc.get_element_by_id("logo").unwrap()).unwrap();
+        assert_eq!(logo.layout.border_rect.h, 0.0);
+        let expected = if overflow == "visible" { 150.0 } else { 20.0 };
+        assert_eq!(doc.cached_scroll_height(), expected, "{overflow}");
+    }
+}
+
+#[test]
+fn adjacent_padded_inline_links_have_nonoverlapping_border_boxes() {
+    let doc = parse_and_layout("<style>body{margin:0}nav{padding:20px;font:16px/24px sans-serif}a{padding:2px 12px}</style><nav><a id=first>About</a> <a id=second>Links</a></nav>", 480.0);
+    let first = doc.get_node(doc.get_element_by_id("first").unwrap()).unwrap();
+    let second = doc.get_node(doc.get_element_by_id("second").unwrap()).unwrap();
+    assert!(first.layout.border_rect.right() <= second.layout.border_rect.x,
+        "{:?} overlaps {:?}", first.layout.border_rect, second.layout.border_rect);
+}
+
+#[test]
+fn percentage_table_cells_preserve_definite_minimum_widths() {
+    for sizing in ["content-box", "border-box"] {
+        let doc = parse_and_layout(&format!("<style>body{{margin:0}}table{{width:600px;border-spacing:0}}td{{padding:5px;box-sizing:{sizing}}}#side{{width:15%;min-width:200px}}</style><table><tr><td>Primary content</td><td id=side>Sidebar</td></tr></table>"), 800.0);
+        let side = doc.get_node(doc.get_element_by_id("side").unwrap()).unwrap();
+        let expected = if sizing == "border-box" { 200.0 } else { 210.0 };
+        assert!((side.layout.border_rect.w - expected).abs() < 0.1,
+            "{sizing}: {:?}", side.layout.border_rect);
+    }
+}
+
+#[test]
+fn auto_width_inline_bfc_fits_beside_a_preceding_float() {
+    for side in ["left", "right"] {
+        let doc = parse_and_layout(&format!("<style>body{{margin:0}}#host{{width:400px}}img{{float:{side}}}p{{overflow:hidden;margin:0;font:16px/20px sans-serif}}</style><div id=host><a><img width=120 height=90></a><p id=text>A paragraph in its own formatting context must remain next to the image rather than drop below it.</p></div>"), 600.0);
+        let text = doc.get_node(doc.get_element_by_id("text").unwrap()).unwrap();
+        assert!(text.layout.border_rect.y < 30.0, "{side}: {:?}", text.layout.border_rect);
+        assert!((text.layout.content_rect.w - 280.0).abs() < 0.1, "{side}: {:?}", text.layout.content_rect);
+        assert!((text.layout.content_rect.x - if side == "left" { 120.0 } else { 0.0 }).abs() < 0.1);
+    }
+}
+
+#[test]
+fn table_used_width_retains_min_max_constraints_and_intrinsic_floor() {
+    for (sizing, content, expected) in [
+        ("max-width:80px", "alpha beta gamma delta epsilon zeta eta theta iota kappa", 80.0),
+        ("width:40px;min-width:120px", "x", 120.0),
+        ("width:200px;min-width:120px;max-width:80px", "x", 120.0),
+        ("width:200px;max-width:0", "", 0.0),
+        ("max-width:80px", "<div style='width:140px;height:10px'></div>", 140.0),
+        ("width:40px;min-width:120px;box-sizing:border-box;padding:10px;border:5px solid", "x", 120.0),
+    ] {
+        let doc = parse_and_layout(&format!("<!doctype html><style>body{{margin:0}}table{{border-spacing:0;font:10px monospace;{sizing}}}td{{padding:0}}</style><table id=t><tr><td>{content}</td></tr></table>"), 800.0);
+        let rect = find_by_id(&doc.root, "t").unwrap().layout.border_rect;
+        assert!((rect.w - expected).abs() < 0.1, "{sizing}: {rect:?}");
+    }
+    let doc = parse_and_layout("<!doctype html><style>body{margin:0}table{max-width:80px;border-spacing:0}caption{min-width:120px}td{padding:0}</style><table id=t><caption>caption</caption><tr><td>x</td></tr></table>", 800.0);
+    assert_eq!(find_by_id(&doc.root, "t").unwrap().layout.border_rect.w, 120.0);
+}
+
+#[test]
+fn table_wrapper_margins_are_visible_to_parent_flow_and_geometry_cache() {
+    let mut renderer = crate::Renderer::new();
+    let mut doc = renderer.load_html("<style>body{margin:0}#before{height:20px}table{width:300px;margin:30px 0 15px;border-spacing:0}td{height:40px;padding:0}#after{height:10px}</style><div id=before></div><table id=table><tr><td>Row</td></tr></table><div id=after></div>", 500.0);
+    for _ in 0..2 {
+        let table = doc.get_node(doc.get_element_by_id("table").unwrap()).unwrap();
+        assert_eq!(table.layout.resolved_margin_top, 30.0);
+        assert!((table.layout.border_rect.y - 50.0).abs() < 0.1, "{:?}", table.layout.border_rect);
+        let after = doc.get_node(doc.get_element_by_id("after").unwrap()).unwrap();
+        assert!((after.layout.border_rect.y - table.layout.border_rect.bottom() - 15.0).abs() < 0.1);
+        doc.set_attribute(doc.get_element_by_id("before").unwrap(), "style", "color:blue");
+        renderer.layout_engine().layout(&mut doc, 500.0);
+    }
+}
+
+#[test]
+fn inline_shrink_to_fit_keeps_percentage_limits_on_the_containing_block() {
+    let mut renderer = crate::Renderer::new();
+    let mut doc = renderer.load_html(r#"<style>body{margin:0}#host{width:400px;font:16px/24px monospace}
+        a{display:inline-block;max-width:70%;white-space:nowrap;overflow:hidden}
+        </style><div id=host><a id=title>Release 1.2.3</a><span><a id=icon><img width=20 height=20></a></span></div>"#, 600.0);
+    for _ in 0..2 {
+        let title = doc.get_node(doc.get_element_by_id("title").unwrap()).unwrap();
+        let intrinsic = renderer.layout_engine().max_content_width(title, 16.0, 16.0);
+        assert!((title.layout.content_rect.w - intrinsic).abs() < 1.0, "{:?}, {intrinsic}", title.layout.content_rect);
+        let icon = doc.get_node(doc.get_element_by_id("icon").unwrap()).unwrap();
+        assert!((icon.layout.content_rect.w - 20.0).abs() < 0.1, "{:?}", icon.layout.content_rect);
+        doc.set_attribute(doc.get_element_by_id("host").unwrap(), "style", "color:blue");
+        renderer.layout_engine().layout(&mut doc, 600.0);
+    }
+}
+
+#[test]
+fn legacy_image_alignment_is_a_float_hint_below_author_css() {
+    let doc = parse_and_layout(r#"<style>body{margin:0}#host{width:400px}#override{float:none}</style>
+        <div id=host><a><img id=photo align=RIGHT width=120 height=90></a>
+        <p>Text next to a right-aligned preview.</p></div><img id=override align=right width=20 height=20>"#, 600.0);
+    let image = doc.get_node(doc.get_element_by_id("photo").unwrap()).unwrap();
+    let host = doc.get_node(doc.get_element_by_id("host").unwrap()).unwrap();
+    assert_eq!(image.style.float, Float::Right);
+    assert!((image.layout.border_rect.right() - host.layout.content_rect.right()).abs() < 0.1);
+    assert_eq!(doc.get_node(doc.get_element_by_id("override").unwrap()).unwrap().style.float, Float::None);
+}
+
+#[test]
+fn nested_inline_wrappers_reserve_their_block_content_height() {
+    let mut renderer = crate::Renderer::new();
+    let mut doc = renderer.load_html("<style>body{margin:0;font:14px/20px sans-serif}ul{margin:0;padding:0;width:320px;list-style:none}.row{display:flex;height:64px;box-sizing:border-box;padding:14px 16px}.title{display:block}</style><ul><li id=first><call-item><thread-item><div id=content class=row><div><span class=title>First caller</span><span>September 30</span></div></div></thread-item></call-item></li><li id=second><call-item><thread-item><div class=row>Second caller</div></thread-item></call-item></li></ul>", 800.0);
+    for _ in 0..2 {
+        let first = doc.get_node(doc.get_element_by_id("first").unwrap()).unwrap();
+        let second = doc.get_node(doc.get_element_by_id("second").unwrap()).unwrap();
+        let content = doc.get_node(doc.get_element_by_id("content").unwrap()).unwrap();
+        assert!((first.layout.border_rect.h - content.layout.border_rect.h).abs() < 0.1,
+            "row {:?}, content {:?}", first.layout.border_rect, content.layout.border_rect);
+        assert!(second.layout.border_rect.y >= content.layout.border_rect.y + content.layout.border_rect.h);
+        doc.set_attribute(doc.get_element_by_id("first").unwrap(), "style", "color:blue");
+        renderer.layout_engine().layout(&mut doc, 800.0);
+    }
+}
+
+#[test]
+fn anonymous_table_cells_reserve_their_combined_flex_width() {
+    let mut renderer = crate::Renderer::new();
+    let mut doc = renderer.load_html("<style>body{margin:0}header{display:flex;width:600px}.search{flex:1}.controls{flex:none}.cell{display:table-cell;overflow:hidden}.icons{display:flex}.icon{width:48px;height:48px;flex:none}.account{width:80px;flex:none}</style><header><div id=search class=search></div><div id=controls class=controls><div class=cell><div style='width:200px;height:48px'></div></div><div class=cell><div class=icons><div class=icon></div><div class=icon></div><div class=icon></div></div></div></div><div id=account class=account></div></header>", 800.0);
+    for _ in 0..2 {
+        let controls = doc.get_node(doc.get_element_by_id("controls").unwrap()).unwrap();
+        let account = doc.get_node(doc.get_element_by_id("account").unwrap()).unwrap();
+        assert!((renderer.layout_engine().max_content_width(controls, 16.0, 16.0) - 344.0).abs() < 0.1,
+            "intrinsics {:?}, children {:?}", renderer.layout_engine().intrinsic_sizes(controls, 16.0, 16.0),
+            controls.children.iter().map(|child| (&child.tag, child.style.display)).collect::<Vec<_>>());
+        assert!((controls.layout.border_rect.w - 344.0).abs() < 0.1, "{:?}", controls.layout.border_rect);
+        assert!(controls.layout.border_rect.x + controls.layout.border_rect.w <= account.layout.border_rect.x + 0.1);
+        doc.set_attribute(doc.get_element_by_id("search").unwrap(), "style", "color:red");
+        renderer.layout_engine().layout(&mut doc, 800.0);
+    }
+}
+
+#[test]
+fn inline_block_child_wrapper_uses_exported_text_baseline() {
+    let doc = parse_and_layout(
+        "<style>body{margin:0;font:14px/20px sans-serif}.row{width:200px}.box{display:flex;flex-direction:column;box-sizing:border-box;height:36px;padding-top:8px}.wrapper{color:inherit;text-decoration:none}#reference{display:inline-block}</style><div id=actual-row class=row><a id=actual class=wrapper><div class=box><span id=actual-text>Label</span></div></a></div><div id=reference-row class=row><span id=reference class=wrapper><div class=box><span id=reference-text>Label</span></div></span></div>",
+        800.0,
+    );
+    let rect = |id| crate::dom::query_selector(&doc.root, id).unwrap().layout.border_rect;
+    let actual = rect("#actual-row");
+    let reference = rect("#reference-row");
+    assert!((actual.h - reference.h).abs() < 0.1,
+        "inline wrapper {actual:?}, inline-block reference {reference:?}");
+    assert!((rect("#actual-text").y - actual.y - rect("#reference-text").y + reference.y).abs() < 0.1);
+    assert!((actual.h - 36.0).abs() < 0.1, "extra bottom-edge strut descent: {actual:?}");
+}
+
+#[test]
+fn inline_flex_exports_centered_replaced_item_baseline() {
+    let doc = parse_and_layout(
+        "<style>body{margin:0;font:16px/24px sans-serif}button{display:block;padding:0;border:0}.inner{display:inline-flex;align-items:center;justify-content:center;box-sizing:border-box;height:40px;width:40px;font:12px/15px sans-serif}.icon{width:24px;height:24px}</style><button id=button><span class=inner><svg id=icon class=icon viewBox='0 0 24 24'><path d='M4 4L20 12L4 20Z'/></svg></span></button>",
+        800.0,
+    );
+    let button = crate::dom::query_selector(&doc.root, "#button").unwrap();
+    let icon = crate::dom::query_selector(&doc.root, "#icon").unwrap();
+    assert!((button.layout.border_rect.h - 40.0).abs() < 0.1, "{:?}", button.layout.border_rect);
+    assert!((icon.layout.border_rect.y - button.layout.border_rect.y - 8.0).abs() < 0.1);
+}
+
+#[test]
+fn inline_block_child_wrapper_preserves_bottom_edge_baseline_guards() {
+    for (guard, text) in [("overflow:hidden", "Label"), ("contain:layout", "Label"), ("", "")] {
+        let doc = parse_and_layout(&format!(
+            "<style>body{{margin:0;font:14px/20px sans-serif}}.row{{width:200px}}.box{{display:flex;height:36px}}.wrapper{{{guard}}}#reference{{display:inline-block}}</style><div id=actual-row class=row><a class=wrapper><div class=box>{text}</div></a></div><div id=reference-row class=row><span id=reference class=wrapper><div class=box>{text}</div></span></div>"
+        ), 800.0);
+        let row = crate::dom::query_selector(&doc.root, "#actual-row").unwrap();
+        let reference_row = crate::dom::query_selector(&doc.root, "#reference-row").unwrap();
+        let actual = row.layout.border_rect;
+        let reference = reference_row.layout.border_rect;
+        if guard.is_empty() && text.is_empty() {
+            // CSS 2 section 9.2.1.1 (Overview.bs:6186): block-in-inline splitting
+            // leaves empty inline edges with zero line height, not a strut.
+            let wrapper = crate::dom::query_selector(row, ".wrapper").unwrap();
+            assert_eq!(wrapper.used_display(), Display::Inline);
+            assert!(row.layout.line_cache.is_empty() && wrapper.layout.line_cache.is_empty());
+            assert!(row.effective_children().iter().all(|child| child.tag != "anonymous-block"));
+            let block = wrapper.effective_children().iter()
+                .find(|child| child.used_display() == Display::Flex).unwrap();
+            assert!((actual.y - block.layout.border_rect.y).abs() < 0.1);
+            assert!((actual.bottom() - block.layout.border_rect.bottom()).abs() < 0.1);
+            assert!((actual.h - 36.0).abs() < 0.1, "pure block flow: {actual:?}");
+            assert!(!reference_row.layout.line_cache.is_empty());
+            assert!((reference.h - 42.0).abs() < 0.1, "inline-block line: {reference:?}");
+            continue;
+        }
+        assert!((actual.h - reference.h).abs() < 0.1,
+            "{guard}/{text}: wrapper {actual:?}, reference {reference:?}");
+        assert!((actual.h - 42.0).abs() < 0.1, "bottom-edge baseline must retain strut descent: {actual:?}");
+    }
+}
+
+#[test]
+fn tight_line_height_cannot_shrink_an_atomic_margin_box() {
+    let mut renderer = crate::Renderer::new();
+    for line_height in [0, 6, 24, 40] {
+        let mut doc = renderer.load_html(&format!(
+            "<style>body{{margin:0;font:16px/{line_height}px serif}}\
+            img,.box{{width:250px;height:147px;margin:3px;border:1px solid}}\
+            .box{{display:inline-block}}</style>\
+            <div id=image><img width=250 height=147></div><div id=block><span class=box></span></div>"), 752.0);
+        for pass in 0..2 {
+            if pass != 0 {
+                doc.root.layout.layout_dirty = true;
+                renderer.layout_engine().layout(&mut doc, 752.0);
+            }
+            for (parent, child) in [("#image", "img"), ("#block", ".box")] {
+                let parent = crate::dom::query_selector(&doc.root, parent).unwrap();
+                let child = crate::dom::query_selector(&doc.root, child).unwrap();
+                assert!(parent.layout.content_rect.h >= child.layout.margin_rect.h,
+                    "line-height:{line_height} pass:{pass}: line {:?}, atomic {:?}",
+                    parent.layout.content_rect, child.layout.margin_rect);
+                if line_height == 0 {
+                    assert_eq!(parent.layout.content_rect.h, 155.0);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn fractional_line_height_keeps_successive_baselines_exactly_apart() {
+    let mut renderer = crate::Renderer::new();
+    let mut doc = renderer.load_html(
+        "<style>body{margin:0}#text{font:14px/1.4 serif}</style><div id=text>A<br>B<br>C<br>D</div>", 400.0);
+    for pass in 0..2 {
+        if pass != 0 {
+            doc.root.layout.layout_dirty = true;
+            renderer.layout_engine().layout(&mut doc, 400.0);
+        }
+        let text = crate::dom::query_selector(&doc.root, "#text").unwrap();
+        assert_eq!(text.layout.line_cache.len(), 4);
+        assert!((text.layout.content_rect.h - 78.4).abs() < 0.001);
+        for pair in text.layout.line_cache.windows(2) {
+            assert!((pair[1].y - pair[0].y - 19.6).abs() < 0.001);
+        }
+    }
+}
+
+#[test]
+fn empty_float_ratio_spacer_does_not_displace_its_image() {
+    fn spacer(node: &WebCore) -> Option<&WebCore> {
+        if node.tag == "::before" {
+            Some(node)
+        } else {
+            node.children.iter().find_map(spacer)
+        }
+    }
+    let mut renderer = crate::Renderer::new();
+    let mut doc = renderer.load_html(
+        "<style>body{margin:0}#host{display:flow-root;width:468px;position:relative}\
+         #host:before{content:'';float:left;padding-bottom:75%}\
+         img{width:100%;height:auto}</style><div id=host><img width=536 height=402></div>",
+        1000.0,
+    );
+    for _ in 0..2 {
+        let host = crate::dom::query_selector(&doc.root, "#host").unwrap();
+        let spacer = spacer(host).unwrap();
+        let image = crate::dom::query_selector(host, "img").unwrap();
+        assert_eq!(spacer.layout.border_rect.w, 0.0);
+        assert!((spacer.layout.border_rect.h - 351.0).abs() < 0.01);
+        assert!((image.layout.border_rect.y - host.layout.content_rect.y).abs() < 0.01);
+        assert!(host.layout.content_rect.h < 360.0);
+        doc.root.layout.layout_dirty = true;
+        renderer.layout_engine().layout(&mut doc, 1000.0);
+    }
+}
+
+#[test]
+fn restyled_inline_text_releases_its_standalone_paragraph_cache() {
+    let mut renderer = crate::Renderer::new();
+    let mut doc = renderer.load_html(
+        "<style>body{margin:0}#label{display:block}</style><nav id=nav><span id=label>Discover</span></nav>",
+        400.0,
+    );
+    let label = doc.get_element_by_id("label").unwrap();
+    assert!(!doc.get_node(label).unwrap().layout.line_cache.is_empty());
+    doc.set_attribute(label, "style", "display:inline");
+    renderer.layout_engine().layout(&mut doc, 400.0);
+    let label = doc.get_node(label).unwrap();
+    assert!(!label.layout.box_fragments.is_empty());
+    assert!(label.layout.line_cache.is_empty(), "ancestor owns the inline paragraph");
+    assert!(label.layout.inline_runs.is_empty());
+    let nav = doc.get_node(doc.get_element_by_id("nav").unwrap()).unwrap();
+    assert!(!nav.layout.line_cache.is_empty());
+}
+
+#[test]
+fn empty_inline_owners_contribute_leading_without_creating_phantom_lines() {
+    let mut renderer = crate::Renderer::new();
+    let mut doc = renderer.load_html(
+        "<style>body{margin:0;font:16px/20px serif}div{width:240px}\
+        .large{font:32px/48px serif}.small{font:16px/20px serif}\
+        .padded{padding:4px 10px;border:1px solid}#wrapped{width:80px}</style>\
+        <div id=empty>A<span class=large></span>B</div>\
+        <div id=padded>A<span class='large padded'></span>B</div>\
+        <div id=nested>A<span class=large><span class=small>B</span></span>C</div>\
+        <div id=wrapped><span class=large><span class=small>AA BB CC DD EE FF</span></span></div>\
+        <div id=alone><span class=large></span></div>\
+        <div id=alone-padded><span class='large padded'></span></div>\
+        <div id=contents>A<span class=large style='display:contents'><span class=small>B</span></span>C</div>\
+        <div id=hidden>A<span class=large style='display:none'></span>B</div>", 400.0);
+    for pass in 0..2 {
+        if pass != 0 {
+            doc.root.layout.layout_dirty = true;
+            renderer.layout_engine().layout(&mut doc, 400.0);
+        }
+        for id in ["empty", "padded", "nested", "alone-padded"] {
+            let node = crate::dom::query_selector(&doc.root, &format!("#{id}")).unwrap();
+            assert!((node.layout.content_rect.h - 48.0).abs() < 0.01,
+                "{id}, pass {pass}: {:?}", node.layout.content_rect);
+        }
+        for id in ["contents", "hidden"] {
+            let node = crate::dom::query_selector(&doc.root, &format!("#{id}")).unwrap();
+            assert!((node.layout.content_rect.h - 20.0).abs() < 0.01);
+        }
+        let alone = crate::dom::query_selector(&doc.root, "#alone").unwrap();
+        assert_eq!(alone.layout.content_rect.h, 0.0);
+        let padded = crate::dom::query_selector(&doc.root, "#padded span").unwrap();
+        assert!((padded.layout.border_rect.w - 22.0).abs() < 0.01);
+        assert!(padded.layout.border_rect.h > 32.0);
+        let wrapped = crate::dom::query_selector(&doc.root, "#wrapped").unwrap();
+        assert!(wrapped.layout.line_cache.len() > 1);
+        for line in &wrapped.layout.line_cache {
+            assert!((line.height - 48.0).abs() < 0.01, "{line:?}");
+        }
+    }
+}
+
+#[test]
+fn out_of_flow_marker_does_not_expand_a_zero_height_text_line() {
+    let mut renderer = crate::Renderer::new();
+    let doc = renderer.load_html(
+        "<style>body{margin:0;font:16px/0 serif}.absolute{position:absolute;width:10px;height:10px}</style>\
+        <div id=plain>A</div><div id=positioned>A<span class=absolute></span></div>", 400.0);
+    let plain = crate::dom::query_selector(&doc.root, "#plain").unwrap();
+    let positioned = crate::dom::query_selector(&doc.root, "#positioned").unwrap();
+    assert!(plain.layout.content_rect.h.abs() < 0.001);
+    assert!((positioned.layout.content_rect.h - plain.layout.content_rect.h).abs() < 0.001);
+}
+
+#[test]
+fn anonymous_inline_flow_preserves_percentage_height_containing_block() {
+    let mut renderer = crate::Renderer::new();
+    let mut doc = renderer.load_html(
+        "<style>body{margin:0}#host{position:relative;width:320px;height:320px}\
+        #ratio{position:absolute;top:0;left:0;width:100%;aspect-ratio:1}\
+        #wrapper,#grid,#overlay,picture,img{height:100%;width:100%}\
+        #wrapper{position:relative}#grid{display:grid;position:relative;overflow:hidden}\
+        #overlay{position:absolute;top:0;left:0}picture{display:block}</style>\
+        <div id=host><div id=ratio><a href='#'><div id=wrapper><div id=grid>\
+        <div id=overlay><picture><img width=640 height=480></picture></div>\
+        </div></div></a></div></div>", 800.0);
+    for pass in 0..2 {
+        if pass != 0 {
+            doc.root.layout.layout_dirty = true;
+            renderer.layout_engine().layout(&mut doc, 800.0);
+        }
+        for selector in ["#ratio", "#wrapper", "#grid", "#overlay", "picture", "img"] {
+            let node = crate::dom::query_selector(&doc.root, selector).unwrap();
+            assert!((node.layout.content_rect.h - 320.0).abs() < 0.01,
+                "{selector}, pass {pass}: {:?}", node.layout.content_rect);
+        }
+    }
+}
+
+#[test]
+fn cyclic_percentage_text_controls_do_not_force_intrinsic_width() {
+    let engine = LayoutEngine::new();
+    for markup in ["<input type=search>", "<textarea></textarea>",
+        "<select><option>Long selected label</option></select>"] {
+        for sizing in ["width:100%", "max-width:100%", "width:calc(100% + 12px)"] {
+            let doc = parse_html(&format!(
+                "<style>input,textarea,select{{{sizing};padding:0;border:0}}</style><div id=host>{markup}</div>"));
+            let host = crate::dom::query_selector(&doc.root, "#host").unwrap();
+            let width = engine.min_content_width_of_content(host, 16.0, 16.0);
+            let expected = if sizing.contains("12px") { 12.0 } else { 0.0 };
+            assert!((width - expected).abs() < 0.01, "{markup}, {sizing}: {width}");
+        }
+    }
+    let button = parse_html("<input type=submit value='Button label' style='width:100%;padding:0;border:0'>");
+    let node = crate::dom::query_selector(&button.root, "input").unwrap();
+    assert!(engine.min_content_width_of_content(node, 16.0, 16.0) > 0.0);
+}
+
+#[test]
+fn table_percentage_columns_interpolate_without_background_overflow() {
+    for direction in ["ltr", "rtl"] {
+        for extra in ["", "<td>Automatic column</td>"] {
+            let span = if extra.is_empty() { 2 } else { 3 };
+            let doc = parse_and_layout(&format!(
+                "<style>body{{margin:0}}#host{{width:500px}}table{{width:100%;border-spacing:0;direction:{direction}}}th,td{{padding:4px}}th{{white-space:nowrap;background:#ddf}}td{{background:#eef}}</style><div id=host><table id=table><tr><th colspan={span}>Authority control databases</th></tr><tr><th id=group style='width:1%'>International</th><td id=values style='width:100%'>ISNI VIAF GND FAST WorldCat</td>{extra}</tr></table></div>"
+            ), 800.0);
+            let table = crate::dom::query_selector(&doc.root, "#table").unwrap();
+            assert!((table.layout.border_rect.w - 500.0).abs() < 0.1, "{direction}: {:?}", table.layout.border_rect);
+            for id in ["group", "values"] {
+                let cell = crate::dom::query_selector(&doc.root, &format!("#{id}")).unwrap();
+                let rect = cell.layout.border_rect;
+                assert!(rect.x >= table.layout.border_rect.x - 0.1);
+                assert!(rect.x + rect.w <= table.layout.border_rect.x + table.layout.border_rect.w + 0.1);
+            }
+        }
+    }
+}
+
+#[test]
+fn block_ratio_height_is_available_to_percentage_children() {
+    for (sizing, expected_outer, expected_child) in [
+        ("border-box", 600.0, 520.0),
+        ("content-box", 680.0, 600.0),
+    ] {
+        let doc = parse_and_layout(
+            &format!("<style>body{{margin:0}}#parent{{width:900px;aspect-ratio:1.5;padding:40px;box-sizing:{sizing}}}#child{{display:flex;flex-direction:column;height:100%;background:black}}#bar{{height:25px;flex-shrink:0}}#rest{{flex:1}}</style><div id=parent><div id=child><div id=bar></div><div id=rest></div></div></div>"),
+            1280.0,
+        );
+        let parent = crate::dom::query_selector(&doc.root, "#parent").unwrap();
+        let child = crate::dom::query_selector(&doc.root, "#child").unwrap();
+        let rest = crate::dom::query_selector(&doc.root, "#rest").unwrap();
+        assert_eq!(parent.layout.border_rect.h, expected_outer, "{sizing}");
+        assert_eq!(child.layout.border_rect.h, expected_child, "{sizing}");
+        assert_eq!(rest.layout.border_rect.h, expected_child - 25.0, "{sizing}");
+    }
+}
+
+#[test]
+fn edge_aligned_atomic_boxes_do_not_reserve_baseline_descent() {
+    for display in ["inline-block", "inline-flex", "inline-grid"] {
+        for align in ["top", "bottom"] {
+            for nested in [false, true] {
+                for text in ["", "text "] {
+                    let child = "<span id=atomic class=atomic></span>";
+                    let inner = if nested {
+                        format!("<span>{child}</span>")
+                    } else {
+                        child.to_owned()
+                    };
+                    let doc = parse_and_layout(
+                        &format!(
+                            "<style>body{{margin:0;font:16px Arial;line-height:20px}}.atomic{{display:{display};vertical-align:{align};width:50px;height:80px;padding:10px;border:3px solid;margin:12px}}#following{{height:10px}}</style><div id=line>{text}{inner}</div><div id=following></div>"
+                        ),
+                        800.0,
+                    );
+                    let line = crate::dom::query_selector(&doc.root, "#line").unwrap();
+                    let atomic = crate::dom::query_selector(&doc.root, "#atomic").unwrap();
+                    let following = crate::dom::query_selector(&doc.root, "#following").unwrap();
+                    assert_eq!(
+                        line.layout.content_rect.h, atomic.layout.margin_rect.h,
+                        "{display}/{align}/{nested}/{text}"
+                    );
+                    assert_eq!(
+                        following.layout.border_rect.y,
+                        line.layout.content_rect.bottom(),
+                        "{display}/{align}/{nested}/{text}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn top_and_bottom_atomic_alignment_use_the_same_minimum_line_box() {
+    let doc = parse_and_layout(
+        "<style>body{margin:0;font:16px Arial;line-height:20px}span{display:inline-block;width:40px}#top{vertical-align:top;height:60px;margin:10px}#bottom{vertical-align:bottom;height:20px;margin:5px}#short{vertical-align:bottom;height:4px}</style><div id=line><span id=top></span><span id=bottom></span></div><div id=short-line><span id=short></span></div>",
+        800.0,
+    );
+    let node = |selector| crate::dom::query_selector(&doc.root, selector).unwrap();
+    let line = node("#line").layout.content_rect;
+    assert_eq!(line.h, 80.0);
+    assert_eq!(node("#top").layout.border_rect.y, line.y + 10.0);
+    assert_eq!(
+        node("#bottom").layout.border_rect.bottom(),
+        line.bottom() - 5.0
+    );
+    let short_line = node("#short-line").layout.content_rect;
+    assert_eq!(short_line.h, 20.0);
+    assert_eq!(
+        node("#short").layout.border_rect.bottom(),
+        short_line.bottom()
+    );
+}
+
+#[test]
+fn vertical_block_inline_start_uses_direction_and_used_height() {
+    for mode in ["vertical-rl", "vertical-lr", "sideways-rl", "sideways-lr"] {
+        for direction in ["ltr", "rtl"] {
+            let doc = parse_and_layout(
+                &format!(
+                    r#"<style>
+                body{{margin:0}}#parent{{writing-mode:{mode};direction:{direction};
+                    width:120px;height:180px;min-height:200px;padding:10px;border:3px solid}}
+                .child{{width:30px;height:60px;margin:0}}
+                #relative{{position:relative;left:3px;top:7px}}
+                #absolute{{position:absolute;top:0;left:0;width:5px;height:5px}}
+                </style><div id=parent><div class=child id=plain></div>
+                <div class=child id=relative></div><div id=absolute></div></div>"#
+                ),
+                800.0,
+            );
+            let node = |id| crate::dom::query_selector(&doc.root, id).unwrap();
+            let parent = node("#parent").layout.content_rect;
+            assert_eq!(parent.h, 200.0);
+            let starts_at_bottom = (direction == "rtl") != (mode == "sideways-lr");
+            let target_y = if starts_at_bottom {
+                parent.bottom() - 60.0
+            } else {
+                parent.y
+            };
+            assert_eq!(
+                node("#plain").layout.border_rect.y,
+                target_y,
+                "{mode} {direction}"
+            );
+            assert_eq!(
+                node("#relative").layout.border_rect.y,
+                target_y + 7.0,
+                "{mode} {direction}"
+            );
+            let target_x = if matches!(mode, "vertical-rl" | "sideways-rl") {
+                parent.right() - 60.0
+            } else {
+                parent.x + 30.0
+            };
+            assert_eq!(
+                node("#relative").layout.border_rect.x,
+                target_x + 3.0,
+                "{mode} {direction}"
+            );
+            assert_eq!(node("#absolute").layout.border_rect.y, 0.0);
+        }
+    }
+}
+
+#[test]
+fn browsing_surface_iframe_defaults_attributes_and_css_box_model() {
+    let doc = parse_and_layout(
+        r#"<style>iframe{vertical-align:top}</style>
+        <iframe id=default></iframe>
+        <iframe id=width width=80></iframe><iframe id=height height=70></iframe>
+        <iframe id=zero width=0 height=0></iframe>
+        <iframe id=css width=500 height=400 style="width:120px;height:90px;padding:5px;border:3px solid;box-sizing:border-box"></iframe>
+        <iframe id=content style="width:120px;height:90px;padding:5px;border:3px solid;margin:7px"></iframe>
+        <iframe id=limits style="max-width:100px;max-height:50px"></iframe>"#,
+        800.0,
+    );
+    for (id, w, h) in [
+        ("default", 300.0, 150.0),
+        ("width", 80.0, 150.0),
+        ("height", 300.0, 70.0),
+        ("zero", 0.0, 0.0),
+        ("css", 104.0, 74.0),
+        ("content", 120.0, 90.0),
+        ("limits", 100.0, 50.0),
+    ] {
+        let node = find_by_id(&doc.root, id).unwrap();
+        assert!(
+            (node.layout.content_rect.w - w).abs() < 0.01,
+            "{id}: {:?}",
+            node.layout.content_rect
+        );
+        assert!(
+            (node.layout.content_rect.h - h).abs() < 0.01,
+            "{id}: {:?}",
+            node.layout.content_rect
+        );
+    }
+    assert_eq!(
+        find_by_id(&doc.root, "default")
+            .unwrap()
+            .layout
+            .border_rect
+            .w,
+        304.0
+    );
+    assert_eq!(
+        find_by_id(&doc.root, "css").unwrap().layout.border_rect.w,
+        120.0
+    );
+    assert_eq!(
+        find_by_id(&doc.root, "content")
+            .unwrap()
+            .layout
+            .margin_rect
+            .w,
+        150.0
+    );
+}
+
+#[test]
+fn browsing_surface_iframe_hidden_and_flex_intrinsics() {
+    let doc = parse_and_layout(
+        r#"<iframe id=hidden hidden></iframe>
+        <iframe id=none style="display:none;width:500px"></iframe>
+        <div style="display:flex"><iframe id=flex style="height:40px"></iframe></div>"#,
+        800.0,
+    );
+    for id in ["hidden", "none"] {
+        assert_eq!(
+            find_by_id(&doc.root, id).unwrap().layout.border_rect,
+            Rect::default()
+        );
+    }
+    let node = find_by_id(&doc.root, "flex").unwrap();
+    assert_eq!(node.layout.content_rect.w, 300.0);
+    assert_eq!(node.layout.content_rect.h, 40.0);
+    assert_eq!(
+        LayoutEngine::new().max_content_width(node, 16.0, 16.0),
+        300.0
+    );
+}
+
+#[test]
+fn browsing_surface_frameset_nested_row_major_geometry() {
+    let mut doc = parse_html(
+        r#"<!doctype html><html><head></head>
+        <frameset id=root rows="100,*" cols="25%,*">
+          <frame id=a><frameset id=nested cols="*,2*"><frame id=b><frame id=c></frameset>
+          <frame id=d><frame id=e><frame id=extra><noframes>fallback</noframes>
+        </frameset></html>"#,
+    );
+    let mut engine = LayoutEngine::new();
+    engine.viewport_h = 400.0;
+    engine.layout(&mut doc, 600.0);
+    for (id, rect) in [
+        ("root", Rect::new(0.0, 0.0, 600.0, 400.0)),
+        ("a", Rect::new(0.0, 0.0, 150.0, 100.0)),
+        ("nested", Rect::new(150.0, 0.0, 450.0, 100.0)),
+        ("b", Rect::new(150.0, 0.0, 150.0, 100.0)),
+        ("c", Rect::new(300.0, 0.0, 300.0, 100.0)),
+        ("d", Rect::new(0.0, 100.0, 150.0, 300.0)),
+        ("e", Rect::new(150.0, 100.0, 450.0, 300.0)),
+        ("extra", Rect::default()),
+    ] {
+        assert_eq!(
+            find_by_id(&doc.root, id).unwrap().layout.content_rect,
+            rect,
+            "{id}"
+        );
+    }
+    engine.viewport_h = 500.0;
+    engine.layout(&mut doc, 800.0);
+    assert_eq!(
+        find_by_id(&doc.root, "e").unwrap().layout.content_rect,
+        Rect::new(200.0, 100.0, 600.0, 400.0)
+    );
+}
+
+#[test]
+fn browsing_surface_frameset_partition_priority_and_empty_defaults() {
+    for (cols, expected) in [
+        ("100,25%,*,2*", vec![100.0, 150.0, 350.0 / 3.0, 700.0 / 3.0]),
+        ("400,400,*", vec![300.0, 300.0, 0.0]),
+        ("100,80%,80%,*", vec![100.0, 250.0, 250.0, 0.0]),
+        ("0*,*,", vec![300.0, 300.0]),
+        ("", vec![600.0]),
+        ("100,100", vec![100.0, 100.0]),
+        ("12.5%,*", vec![75.0, 525.0]),
+        ("-10,junk,*,*", vec![0.0, 0.0, 300.0, 300.0]),
+    ] {
+        let mut doc = parse_html(&format!(
+            "<frameset cols='{cols}'><frame id=a><frame id=b><frame id=c><frame id=d></frameset>"
+        ));
+        let mut engine = LayoutEngine::new();
+        engine.viewport_h = 200.0;
+        engine.layout(&mut doc, 600.0);
+        let mut x = 0.0;
+        for (i, w) in expected.into_iter().enumerate() {
+            let node = find_by_id(&doc.root, ["a", "b", "c", "d"][i]).unwrap();
+            assert!(
+                (node.layout.content_rect.w - w).abs() < 0.01,
+                "{cols}: {:?}",
+                node.layout.content_rect
+            );
+            assert!((node.layout.content_rect.x - x).abs() < 0.01);
+            assert_eq!(node.layout.content_rect.h, 200.0);
+            x += w;
+        }
+    }
+}
+
+#[test]
+fn browsing_surface_frameset_hidden_children_keep_slots() {
+    let doc = parse_and_layout(
+        "<frameset cols='*,*'><frame id=a hidden><frameset id=b hidden><frame id=c></frameset><frame id=extra></frameset>",
+        600.0,
+    );
+    for id in ["a", "b", "c", "extra"] {
+        assert_eq!(
+            find_by_id(&doc.root, id).unwrap().layout.content_rect,
+            Rect::default(),
+            "{id}"
+        );
+    }
+}
+
+#[test]
+fn browsing_surface_frameset_border_inheritance_and_overrides() {
+    let mut doc = parse_html(
+        "<frameset id=root frameborder=0 bordercolor=red cols='*,*'>\
+           <frame id=off>\
+           <frameset id=nested frameborder=Yes bordercolor='#123456' cols='*,*,*,*'>\
+             <frame id=inherited><frame id=empty frameborder=''>\
+             <frame id=space frameborder=' 1'><frame id=color bordercolor=blue>\
+           </frameset>\
+         </frameset>",
+    );
+    let mut engine = LayoutEngine::new();
+    engine.viewport_h = 200.0;
+    engine.layout(&mut doc, 800.0);
+    for id in ["root", "off", "empty", "space"] {
+        assert!(
+            find_by_id(&doc.root, id)
+                .unwrap()
+                .layout
+                .collapsed_border_segments
+                .is_empty(),
+            "{id}"
+        );
+    }
+    for (id, color, count) in [
+        ("nested", Color::rgb(18, 52, 86), 20),
+        ("inherited", Color::rgb(18, 52, 86), 4),
+        ("color", Color::rgb(0, 0, 255), 4),
+    ] {
+        let node = find_by_id(&doc.root, id).unwrap();
+        assert_eq!(node.layout.collapsed_border_segments.len(), count, "{id}");
+        assert!(
+            node.layout
+                .collapsed_border_segments
+                .iter()
+                .all(|segment| segment.color == color)
+        );
+    }
+    assert_eq!(
+        find_by_id(&doc.root, "inherited")
+            .unwrap()
+            .layout
+            .content_rect,
+        Rect::new(400.0, 0.0, 100.0, 200.0)
+    );
+    assert_eq!(
+        find_by_id(&doc.root, "inherited")
+            .unwrap()
+            .layout
+            .collapsed_border_segments[0]
+            .rect,
+        Rect::new(401.0, 1.0, 98.0, 1.0)
+    );
+}
+
+#[test]
+fn browsing_surface_frameset_outer_borders_include_empty_cells() {
+    let doc = parse_and_layout(
+        "<frameset id=root cols='*,*' rows='*,*'><frame id=inner frameborder=0></frameset>",
+        200.0,
+    );
+    let root = find_by_id(&doc.root, "root").unwrap();
+    assert_eq!(root.layout.collapsed_border_segments.len(), 16);
+    assert!(
+        root.layout
+            .collapsed_border_segments
+            .iter()
+            .all(|segment| segment.color == Color::rgb(128, 128, 128))
+    );
+    assert!(
+        find_by_id(&doc.root, "inner")
+            .unwrap()
+            .layout
+            .collapsed_border_segments
+            .is_empty()
+    );
+    assert_eq!(root.layout.content_rect.w, 200.0);
+}
+
+#[test]
+fn browsing_surface_frameset_border_relayout_clears_stale_segments() {
+    let mut doc = parse_html(
+        "<frameset id=root cols='*,*' bordercolor=red><frameset id=nested><frame id=inner></frameset><frame id=sibling></frameset>",
+    );
+    let mut engine = LayoutEngine::new();
+    engine.viewport_h = 200.0;
+    engine.layout(&mut doc, 400.0);
+    let root = doc.get_element_by_id("root").unwrap();
+    let nested = doc.get_element_by_id("nested").unwrap();
+    assert_eq!(
+        find_by_id(&doc.root, "inner")
+            .unwrap()
+            .layout
+            .collapsed_border_segments
+            .len(),
+        4
+    );
+    doc.set_attribute(root, "frameborder", "0");
+    doc.set_attribute(nested, "bordercolor", "blue");
+    engine.layout(&mut doc, 400.0);
+    for id in ["root", "nested", "inner", "sibling"] {
+        assert!(
+            find_by_id(&doc.root, id)
+                .unwrap()
+                .layout
+                .collapsed_border_segments
+                .is_empty(),
+            "{id}"
+        );
+    }
+    doc.set_attribute(nested, "frameborder", "1");
+    engine.layout(&mut doc, 400.0);
+    assert!(
+        find_by_id(&doc.root, "inner")
+            .unwrap()
+            .layout
+            .collapsed_border_segments
+            .iter()
+            .all(|segment| segment.color == Color::rgb(0, 0, 255))
+    );
+    doc.set_attribute(nested, "hidden", "");
+    engine.layout(&mut doc, 400.0);
+    for id in ["nested", "inner"] {
+        let node = find_by_id(&doc.root, id).unwrap();
+        assert!(node.layout.collapsed_border_segments.is_empty());
+        assert_eq!(node.layout.content_rect, Rect::default());
+    }
+}
+
+#[test]
+fn browsing_surface_frameset_nested_fractional_and_zero_surfaces() {
+    let mut doc = parse_html(
+        "<frameset cols='100,*'><frame><frameset id=nested rows='25%,*' cols='*,2*'><frame id=a><frame id=b><frame id=c><frame id=d></frameset></frameset>",
+    );
+    let mut engine = LayoutEngine::new();
+    engine.viewport_h = 103.0;
+    engine.layout(&mut doc, 401.0);
+    let a = find_by_id(&doc.root, "a").unwrap().layout.content_rect;
+    let b = find_by_id(&doc.root, "b").unwrap().layout.content_rect;
+    let d = find_by_id(&doc.root, "d").unwrap().layout.content_rect;
+    assert!((a.w - 301.0 / 3.0).abs() < 0.001);
+    assert!((b.x - a.right()).abs() < 0.001);
+    assert!((d.right() - 401.0).abs() < 0.001);
+    assert_eq!(a.h, 25.75);
+    assert_eq!(d.bottom(), 103.0);
+    engine.viewport_h = 0.0;
+    // A zero engine height otherwise falls back to the document viewport.
+    doc.viewport_h = 0.0;
+    engine.layout(&mut doc, 100.0);
+    for id in ["nested", "a", "b", "c", "d"] {
+        let node = find_by_id(&doc.root, id).unwrap();
+        assert_eq!(node.layout.content_rect.w, 0.0);
+        assert_eq!(node.layout.content_rect.h, 0.0);
+        assert!(node.layout.collapsed_border_segments.is_empty());
+    }
+}
+
+#[test]
 fn long_inline_text_snapshot_keeps_offsets_and_updates_after_edits() {
     let mut renderer = crate::Renderer::new();
     let text = "alpha beta gamma delta ".repeat(100);
@@ -389,18 +1549,30 @@ fn block_inside_inline_link_wraps_beside_sibling_float() {
         n.attributes.get("id").is_some_and(|s| s == "title")
     })
     .unwrap();
+    // CSS 2 floats shorten line boxes, not the ordinary paragraph border box.
     assert!(
-        title.layout.border_rect.x >= cover.layout.margin_rect.right() - 0.5,
+        (title.layout.border_rect.x - cover.layout.margin_rect.x).abs() < 0.5,
         "cover={:?}, title={:?}",
         cover.layout.margin_rect,
         title.layout.border_rect
     );
     assert!(
-        (title.layout.border_rect.w - 200.0).abs() < 0.5,
+        (title.layout.border_rect.w - 300.0).abs() < 0.5,
         "cover={:?}, title={:?}",
         cover.layout.margin_rect,
         title.layout.border_rect
     );
+    assert!(title.layout.line_cache.len() > 1, "text must wrap beside the float");
+    for line in &title.layout.line_cache {
+        if line.y < cover.layout.margin_rect.bottom()
+            && line.y + line.height > cover.layout.margin_rect.y
+        {
+            assert!(line.x >= cover.layout.margin_rect.right() - 0.5,
+                "line={line:?}, float={:?}", cover.layout.margin_rect);
+            assert!(line.x + line.width <= title.layout.content_rect.right() + 0.5,
+                "line={line:?}, paragraph={:?}", title.layout.content_rect);
+        }
+    }
     assert!(
         title.layout.border_rect.h > 20.0,
         "title={:?}",
@@ -424,14 +1596,48 @@ fn floats_from_short_rows_constrain_following_rows() {
     };
     let (cover1, title1, cover2, title2) =
         (get("cover1"), get("title1"), get("cover2"), get("title2"));
-    assert!((title1.w - 200.0).abs() < 0.5, "title1={title1:?}");
+    // Ordinary block border boxes fill the containing block; floats narrow
+    // their line bands, not the paragraph boxes (confirmed with exact HTML).
+    assert!((title1.w - 300.0).abs() < 0.5, "title1={title1:?}");
+    assert!(cover1.x.abs() < 0.5, "cover1={cover1:?}");
     assert!(
         (cover2.x - cover1.x - 100.0).abs() < 0.5,
         "cover1={cover1:?}, cover2={cover2:?}"
     );
-    assert!((title2.w - 100.0).abs() < 0.5, "title2={title2:?}");
+    assert!((title2.w - 300.0).abs() < 0.5, "title2={title2:?}");
     let title3 = get("title3");
-    assert!((title3.w - 100.0).abs() < 0.5, "title3={title3:?}");
+    let cover3 = get("cover3");
+    assert!((title3.w - 300.0).abs() < 0.5, "title3={title3:?}");
+    assert!((cover3.x - cover2.x - 100.0).abs() < 0.5,
+        "cover2={cover2:?}, cover3={cover3:?}");
+    let floats: Vec<_> = ["cover1", "cover2", "cover3"].into_iter().map(|id| {
+        find_box(&doc.root, &|n| n.attributes.get("id").is_some_and(|s| s == id))
+            .unwrap().layout.margin_rect
+    }).collect();
+    for (index, id) in ["title1", "title2", "title3"].into_iter().enumerate() {
+        let title = find_box(&doc.root, &|n| n.attributes.get("id").is_some_and(|s| s == id)).unwrap();
+        let lines: Vec<_> = title.layout.line_cache.iter().filter(|line| line.width > 0.0).collect();
+        assert!(!lines.is_empty(), "{id} must paint nonempty lines");
+        assert!(title.layout.border_rect.h >= 20.0, "{id}: {:?}", title.layout.border_rect);
+        if index < 2 {
+            assert!((lines[0].x - (index + 1) as f32 * 100.0).abs() < 0.5,
+                "first band {id}: {:?}", lines[0]);
+        }
+        if index > 0 {
+            assert!(lines.len() > 1 && title.layout.border_rect.h > 20.0,
+                "{id} must wrap: {:?}", title.layout.border_rect);
+        }
+        for line in lines {
+            assert!(line.x + line.width <= title.layout.content_rect.right() + 0.5,
+                "{id}: line={line:?}, paragraph={:?}", title.layout.content_rect);
+            for float in &floats {
+                if line.y < float.bottom() && line.y + line.height > float.y {
+                    assert!(line.x >= float.right() - 0.5,
+                        "{id}: line={line:?}, float={float:?}");
+                }
+            }
+        }
+    }
 }
 
 #[test]
@@ -507,6 +1713,165 @@ fn flex_resolves_percentage_height_against_definite_container_only() {
             "{:?}",
             image.layout
         );
+    }
+}
+
+#[test]
+fn positioned_shrink_to_fit_subtracts_insets_and_percentage_edges_once() {
+    for (inset, content_width, x) in [
+        ("left:80px", 260.0, 88.0),
+        ("right:20%", 260.0, 8.0),
+        ("left:-40px", 380.0, -32.0),
+    ] {
+        for display in ["block", "flex", "grid"] {
+            let doc = parse_and_layout(&format!("<style>body{{margin:0}}\
+                #cb{{position:relative;width:400px}}\
+                #popup{{position:absolute;top:0;{inset};display:{display};flex-wrap:wrap;\
+                padding:0 5%;border:2px solid;margin:0 2%}}\
+                span{{display:inline-block;width:200px;height:20px}}</style>\
+                <div id=cb><div id=popup><div><span></span> <span></span></div></div></div>"), 600.0);
+            let popup = crate::dom::query_selector(&doc.root, "#popup").unwrap();
+            // A grid's automatic track can overflow the narrower content box.
+            assert!((popup.layout.content_rect.w - content_width).abs() < 0.1,
+                "{display}/{inset}: {:?}", popup.layout.content_rect);
+            assert!((popup.layout.border_rect.x - x).abs() < 0.1,
+                "{display}/{inset}: {:?}", popup.layout.border_rect);
+            assert_eq!(popup.layout.resolved_pad_left, 20.0);
+            assert_eq!(popup.layout.resolved_pad_right, 20.0);
+        }
+    }
+}
+
+#[test]
+fn positioned_insets_use_the_owners_real_font_metrics() {
+    for display in ["block", "flex", "grid"] {
+        let mut renderer = crate::Renderer::from_font_system(
+            crate::layout::inline_layout::cache_test_font_system(false));
+        let doc = renderer.load_html_vp(&format!("<!doctype html><style>body{{margin:0}}\
+            #cb{{position:relative;width:400px;height:150px}}\
+            #popup{{position:absolute;display:{display};font:20px/24px 'Rune Cache Fixture';\
+            left:10ch;right:2ch;top:2ex;height:20px;padding-inline:5%}}\
+            </style><div id=cb><div id=popup></div></div>"), 600.0, 200.0);
+        let popup = crate::dom::query_selector(&doc.root, "#popup").unwrap();
+        let style = &popup.style;
+        let engine = renderer.layout_engine();
+        let left = engine.res_len_for_style(style, &style.left, 20.0, 400.0, doc.root_font_px());
+        let right = engine.res_len_for_style(style, &style.right, 20.0, 400.0, doc.root_font_px());
+        let top = engine.res_len_for_style(style, &style.top, 20.0, 150.0, doc.root_font_px());
+        // The fixture's zero advance differs from the generic .5em fallback.
+        assert!((left - 100.0).abs() > 1.0);
+        assert!((popup.layout.border_rect.x - left).abs() < 0.01, "{display}");
+        assert!((popup.layout.border_rect.y - top).abs() < 0.01, "{display}");
+        assert!((popup.layout.border_rect.w - (400.0 - left - right)).abs() < 0.01,
+            "{display}: {:?}", popup.layout.border_rect);
+    }
+}
+
+#[test]
+fn positioned_stretch_preserves_containing_basis_and_width_limits() {
+    for display in ["block", "flex", "grid"] {
+        let doc = parse_and_layout(&format!("<style>body{{margin:0}}\
+            #cb{{position:relative;width:400px;height:200px}}\
+            #popup{{position:absolute;left:20px;right:20px;display:{display};\
+            padding:5%;max-width:50%;box-sizing:border-box}}\
+            </style><div id=cb><div id=popup></div></div>"), 600.0);
+        let popup = crate::dom::query_selector(&doc.root, "#popup").unwrap();
+        assert!((popup.layout.border_rect.w - 200.0).abs() < 0.1,
+            "{display}: {:?}", popup.layout.border_rect);
+        assert_eq!(popup.layout.content_rect.w, 160.0);
+        assert_eq!(popup.layout.resolved_pad_left, 20.0);
+        assert_eq!(popup.layout.resolved_pad_top, 20.0);
+    }
+}
+
+#[test]
+fn positioned_shrink_to_fit_keeps_percentage_limits_on_original_containing_block() {
+    for display in ["block", "flex", "grid"] {
+        for position in ["absolute", "fixed"] {
+            let doc = parse_and_layout(&format!("<style>body{{margin:0}}\
+                #cb{{position:relative;width:600px}}\
+                #popup{{position:{position};right:0;top:0;display:{display};\
+                flex-direction:column;max-width:50%}}#child{{width:240px;height:20px}}\
+                </style><div id=cb><div id=popup><div id=child></div></div></div>"), 600.0);
+            let popup = crate::dom::query_selector(&doc.root, "#popup").unwrap();
+            assert!((popup.layout.content_rect.w - 240.0).abs() < 0.1,
+                "{display}/{position}: {:?}", popup.layout.content_rect);
+            assert!((popup.layout.content_rect.x - 360.0).abs() < 0.1,
+                "{display}/{position}: {:?}", popup.layout.content_rect);
+        }
+    }
+}
+
+#[test]
+fn positioned_shrink_to_fit_can_exceed_containing_width_at_min_content() {
+    for direction in ["ltr", "rtl"] {
+        let doc = parse_and_layout(&format!("<style>#nav{{display:flex;position:relative;width:45px;height:24px;direction:{direction}}}#popup{{position:absolute;top:100%;padding-top:10px}}#menu{{box-sizing:border-box;min-width:200px;padding:10px 20px;border:1px solid}}</style><div id=nav><div id=popup><div id=menu>Menu</div></div></div>"), 400.0);
+        let parent = crate::dom::query_selector(&doc.root, "#nav").unwrap();
+        let popup = crate::dom::query_selector(&doc.root, "#popup").unwrap();
+        let menu = crate::dom::query_selector(&doc.root, "#menu").unwrap();
+        assert_eq!(popup.layout.content_rect.w, 200.0, "{direction}");
+        assert_eq!(menu.layout.border_rect.w, 200.0, "{direction}");
+        let expected = if direction == "rtl" { parent.layout.content_rect.x + 45.0 - 200.0 } else { parent.layout.content_rect.x };
+        assert_eq!(popup.layout.border_rect.x, expected, "{direction}");
+    }
+}
+
+#[test]
+fn column_flex_preserves_replaced_cross_size_from_definite_percentage_height() {
+    for alignment in ["flex-start", "center", "flex-end"] {
+        for direction in ["ltr", "rtl"] {
+            for markup in [
+                "<svg id=child viewBox='0 0 120 60'><rect width=120 height=60 /></svg>",
+                "<img id=child width=120 height=60>",
+            ] {
+                let mut doc = parse_html(&format!("<style>#box{{display:flex;flex-direction:column;align-items:{alignment};direction:{direction};width:60px;height:60px}}#child{{height:100%;width:auto}}</style><div id=box>{markup}</div>"));
+                let mut engine = LayoutEngine::new();
+                for _ in 0..3 {
+                    engine.layout(&mut doc, 400.0);
+                    let child = crate::dom::query_selector(&doc.root, "#child").unwrap();
+                    assert_eq!(child.layout.content_rect.w, 120.0, "{alignment} {direction} {markup}");
+                    assert_eq!(child.layout.content_rect.h, 60.0, "{alignment} {direction} {markup}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn positioned_auto_margins_match_insets_and_final_margin_box() {
+    for writing_mode in ["horizontal-tb", "vertical-rl", "vertical-lr"] {
+        for direction in ["ltr", "rtl"] {
+            for (width, height, margins, expected) in [
+                (20, 20, "margin:auto", [24.0, 37.0, 24.0, 37.0]),
+                (20, 20, "margin: auto auto 6px 5px", [42.0, 69.0, 6.0, 5.0]),
+                (160, 100, "margin:auto", if direction == "rtl" {
+                    [-16.0, 0.0, -16.0, -66.0]
+                } else {
+                    [-16.0, -66.0, -16.0, 0.0]
+                }),
+            ] {
+                let mut doc = crate::html::parse_html(&format!(
+                    "<style>#outer{{position:relative;width:120px;height:80px;padding:7px;writing-mode:{writing_mode};direction:{direction}}}#box{{position:absolute;left:22px;right:18px;top:12px;bottom:14px;width:{width}px;height:{height}px;{margins}}}</style><div id=outer><div id=box></div></div>"
+                ));
+                let mut engine = crate::layout::LayoutEngine::new();
+                for _ in 0..3 {
+                    engine.layout(&mut doc, 400.0);
+                    let outer = find_box(&doc.root, &|n| n.attributes.get("id").is_some_and(|s| s == "outer")).unwrap();
+                    let node = find_box(&doc.root, &|n| n.attributes.get("id").is_some_and(|s| s == "box")).unwrap();
+                    let layout = &node.layout;
+                    assert_eq!([
+                        layout.resolved_margin_top, layout.resolved_margin_right,
+                        layout.resolved_margin_bottom, layout.resolved_margin_left,
+                    ], expected, "{writing_mode} {direction} {margins} {width}x{height}");
+                    assert_eq!(layout.border_rect.x, outer.layout.padding_rect.x + 22.0 + expected[3]);
+                    assert_eq!(layout.border_rect.y, outer.layout.padding_rect.y + 12.0 + expected[0]);
+                    assert_eq!(layout.margin_rect.x, layout.border_rect.x - expected[3]);
+                    assert_eq!(layout.margin_rect.y, layout.border_rect.y - expected[0]);
+                    assert_eq!(layout.margin_rect.w, layout.border_rect.w + expected[1] + expected[3]);
+                    assert_eq!(layout.margin_rect.h, layout.border_rect.h + expected[0] + expected[2]);
+                }
+            }
+        }
     }
 }
 
@@ -678,6 +2043,267 @@ fn inline_size_containment_preserves_auto_block_size() {
 }
 
 #[test]
+fn vertical_contained_flex_uses_its_final_height_and_block_start() {
+    for writing in ["vertical-rl", "vertical-lr"] {
+        let doc = parse_and_layout(&format!("<div id=box style='display:flex;writing-mode:{writing};contain:inline-size;contain-intrinsic-height:23px;width:120px'><div id=child style='width:80px;height:60px'></div></div>"), 400.0);
+        let container = crate::dom::query_selector(&doc.root, "#box").unwrap();
+        let child = crate::dom::query_selector(&doc.root, "#child").unwrap();
+        assert_eq!(child.layout.content_rect.h, 23.0, "{writing}");
+        let offset = if writing == "vertical-rl" { 40.0 } else { 0.0 };
+        assert_eq!(child.layout.margin_rect.x, container.layout.content_rect.x + offset, "{writing}");
+    }
+}
+
+#[test]
+fn flex_axes_follow_writing_mode_direction_and_reverse() {
+    for (writing, direction, flex, x, y) in [
+        ("vertical-rl", "ltr", "row", 100.0, 0.0),
+        ("vertical-rl", "rtl", "row", 100.0, 60.0),
+        ("vertical-rl", "ltr", "row-reverse", 100.0, 60.0),
+        ("vertical-rl", "ltr", "column", 100.0, 0.0),
+        ("vertical-rl", "ltr", "column-reverse", 0.0, 0.0),
+        ("vertical-lr", "ltr", "row", 0.0, 0.0),
+        ("vertical-lr", "rtl", "column", 0.0, 60.0),
+        ("horizontal-tb", "rtl", "column", 100.0, 0.0),
+    ] {
+        let mut doc = parse_html(&format!("<div id=box style='display:flex;writing-mode:{writing};direction:{direction};flex-direction:{flex};width:120px;height:80px'><div id=child style='width:20px;height:20px;flex:none'></div></div>"));
+        let mut engine = LayoutEngine::new();
+        for _ in 0..2 {
+            engine.layout(&mut doc, 400.0);
+            let container = crate::dom::query_selector(&doc.root, "#box").unwrap();
+            let child = crate::dom::query_selector(&doc.root, "#child").unwrap();
+            assert_eq!(child.layout.margin_rect.x - container.layout.content_rect.x, x, "{writing}/{direction}/{flex}");
+            assert_eq!(child.layout.margin_rect.y - container.layout.content_rect.y, y, "{writing}/{direction}/{flex}");
+        }
+    }
+}
+
+#[test]
+fn absolute_flex_static_position_follows_logical_axes_and_content_edges() {
+    for (writing, direction, flex, x, y) in [
+        ("vertical-rl", "ltr", "row", 100.0, 0.0),
+        ("vertical-rl", "rtl", "row", 100.0, 60.0),
+        ("vertical-rl", "ltr", "row-reverse", 100.0, 60.0),
+        ("vertical-rl", "ltr", "column", 100.0, 0.0),
+        ("vertical-rl", "ltr", "column-reverse", 0.0, 0.0),
+        ("vertical-lr", "ltr", "row", 0.0, 0.0),
+        ("vertical-lr", "rtl", "column", 0.0, 60.0),
+        ("horizontal-tb", "rtl", "column", 100.0, 0.0),
+    ] {
+        for positioned in ["", "position:relative;"] {
+            for (alignment, expected_x, expected_y) in [
+                ("", x, y),
+                ("justify-content:center;align-items:center", 50.0, 30.0),
+                ("justify-content:space-around;align-items:center", 50.0, 30.0),
+                ("justify-content:space-evenly;align-items:center", 50.0, 30.0),
+                ("justify-content:space-between", x, y),
+                ("justify-content:flex-end;align-items:flex-end", 100.0 - x, 60.0 - y),
+            ] {
+                let mut doc = parse_html(&format!("<div id=box style='{positioned}display:flex;writing-mode:{writing};direction:{direction};flex-direction:{flex};width:120px;height:80px;padding:7px;border:3px solid;{alignment}'><div id=child style='position:absolute;width:20px;height:20px'></div></div>"));
+                let mut engine = LayoutEngine::new();
+                for _ in 0..2 {
+                    engine.layout(&mut doc, 400.0);
+                    let container = crate::dom::query_selector(&doc.root, "#box").unwrap();
+                    let child = crate::dom::query_selector(&doc.root, "#child").unwrap();
+                    assert_eq!(child.layout.border_rect.x - container.layout.content_rect.x, expected_x, "{writing}/{direction}/{flex}/{positioned}/{alignment}");
+                    assert_eq!(child.layout.border_rect.y - container.layout.content_rect.y, expected_y, "{writing}/{direction}/{flex}/{positioned}/{alignment}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn absolute_flex_static_alignment_preserves_margins_and_explicit_insets() {
+    for (writing, direction, flex, x, y) in [
+        ("vertical-rl", "ltr", "row", 96.0, 3.0),
+        ("vertical-rl", "rtl", "row", 96.0, 55.0),
+        ("vertical-rl", "ltr", "column-reverse", 6.0, 3.0),
+        ("vertical-lr", "ltr", "row", 6.0, 3.0),
+        ("horizontal-tb", "ltr", "row", 6.0, 3.0),
+        ("horizontal-tb", "rtl", "column", 96.0, 3.0),
+    ] {
+        for (style, expected_x, expected_y) in [
+            ("margin:3px 4px 5px 6px", x, y),
+            ("margin:auto", if x == 96.0 { 100.0 } else { 0.0 }, if y == 55.0 { 60.0 } else { 0.0 }),
+        ] {
+            let mut doc = parse_html(&format!("<div id=box style='position:relative;display:flex;writing-mode:{writing};direction:{direction};flex-direction:{flex};width:120px;height:80px;padding:7px;border:3px solid'><div id=child style='position:absolute;width:20px;height:20px;{style}'></div></div>"));
+            let mut engine = LayoutEngine::new();
+            for _ in 0..2 {
+                engine.layout(&mut doc, 400.0);
+                let container = crate::dom::query_selector(&doc.root, "#box").unwrap();
+                let child = crate::dom::query_selector(&doc.root, "#child").unwrap();
+                assert_eq!(child.layout.border_rect.x - container.layout.content_rect.x, expected_x, "{writing}/{direction}/{flex}/{style}");
+                assert_eq!(child.layout.border_rect.y - container.layout.content_rect.y, expected_y, "{writing}/{direction}/{flex}/{style}");
+            }
+        }
+        let doc = parse_and_layout(&format!("<div id=box style='position:relative;display:flex;writing-mode:{writing};direction:{direction};flex-direction:{flex};justify-content:center;align-items:center;width:120px;height:80px;padding:7px;border:3px solid'><div id=child style='position:absolute;left:22px;top:12px;width:20px;height:20px'></div></div>"), 400.0);
+        let container = crate::dom::query_selector(&doc.root, "#box").unwrap();
+        let child = crate::dom::query_selector(&doc.root, "#child").unwrap();
+        assert_eq!(child.layout.border_rect.x - container.layout.padding_rect.x, 22.0, "explicit left: {writing}/{direction}/{flex}");
+        assert_eq!(child.layout.border_rect.y - container.layout.padding_rect.y, 12.0, "explicit top: {writing}/{direction}/{flex}");
+    }
+}
+
+#[test]
+fn flex_gaps_follow_logical_axes_in_vertical_writing() {
+    for (writing, flex, pixels, percent) in [
+        ("horizontal-tb", "row", 11.0, 12.0),
+        ("horizontal-tb", "row-reverse", 11.0, 12.0),
+        ("horizontal-tb", "column", 7.0, 16.0),
+        ("horizontal-tb", "column-reverse", 7.0, 16.0),
+        ("vertical-rl", "row", 11.0, 8.0),
+        ("vertical-rl", "row-reverse", 11.0, 8.0),
+        ("vertical-rl", "column", 7.0, 24.0),
+        ("vertical-rl", "column-reverse", 7.0, 24.0),
+        ("vertical-lr", "row", 11.0, 8.0),
+        ("vertical-lr", "row-reverse", 11.0, 8.0),
+        ("vertical-lr", "column", 7.0, 24.0),
+        ("vertical-lr", "column-reverse", 7.0, 24.0),
+    ] {
+        for direction in ["ltr", "rtl"] {
+            for (gaps, expected) in [
+                ("column-gap:11px;row-gap:7px", pixels),
+                ("column-gap:10%;row-gap:20%", percent),
+            ] {
+                let mut doc = parse_html(&format!("<div style='display:flex;writing-mode:{writing};direction:{direction};flex-direction:{flex};width:120px;height:80px;{gaps}'><div id=first style='width:20px;height:20px;flex:none'></div><div id=second style='width:20px;height:20px;flex:none'></div></div>"));
+                let mut engine = LayoutEngine::new();
+                for _ in 0..2 {
+                    engine.layout(&mut doc, 400.0);
+                    let a = crate::dom::query_selector(&doc.root, "#first").unwrap().layout.border_rect;
+                    let b = crate::dom::query_selector(&doc.root, "#second").unwrap().layout.border_rect;
+                    let distance = (a.x - b.x).abs() + (a.y - b.y).abs();
+                    assert_eq!(distance, 20.0 + expected, "{writing}/{direction}/{flex}/{gaps}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn wrapped_flex_line_gaps_follow_logical_cross_axes() {
+    for (writing, flex, width, height, pixels, percent) in [
+        ("horizontal-tb", "row", 35, 120, 7.0, 24.0),
+        ("horizontal-tb", "column", 120, 35, 11.0, 12.0),
+        ("vertical-rl", "row", 120, 35, 7.0, 24.0),
+        ("vertical-rl", "column", 35, 120, 11.0, 12.0),
+        ("vertical-lr", "row", 120, 35, 7.0, 24.0),
+        ("vertical-lr", "column", 35, 120, 11.0, 12.0),
+    ] {
+        for (gaps, expected) in [
+            ("column-gap:11px;row-gap:7px", pixels),
+            ("column-gap:10%;row-gap:20%", percent),
+        ] {
+            let doc = parse_and_layout(&format!("<div style='display:flex;flex-wrap:wrap;align-content:flex-start;writing-mode:{writing};flex-direction:{flex};width:{width}px;height:{height}px;{gaps}'><div id=first style='width:20px;height:20px;flex:none'></div><div id=second style='width:20px;height:20px;flex:none'></div></div>"), 400.0);
+            let a = crate::dom::query_selector(&doc.root, "#first").unwrap().layout.border_rect;
+            let b = crate::dom::query_selector(&doc.root, "#second").unwrap().layout.border_rect;
+            let distance = (a.x - b.x).abs() + (a.y - b.y).abs();
+            assert_eq!(distance, 20.0 + expected, "{writing}/{flex}/{gaps}");
+        }
+    }
+}
+
+#[test]
+fn positioned_flex_static_axes_preserve_explicit_insets_and_axis_margins() {
+    for writing in ["horizontal-tb", "vertical-rl", "vertical-lr"] {
+        for direction in ["ltr", "rtl"] {
+            for flex in ["row", "row-reverse", "column", "column-reverse"] {
+                for (insets, x, y) in [
+                    ("left:22px", 15.0, 30.0),
+                    ("right:18px", 89.0, 30.0),
+                    ("top:12px", 50.0, 5.0),
+                    ("bottom:14px", 50.0, 53.0),
+                    ("left:22px;right:18px;margin:auto", 52.0, 30.0),
+                    ("top:12px;bottom:14px;margin:auto", 50.0, 29.0),
+                ] {
+                    let mut doc = parse_html(&format!("<div id=box style='position:relative;display:flex;writing-mode:{writing};direction:{direction};flex-direction:{flex};justify-content:center;align-items:center;width:120px;height:80px;padding:7px;border:3px solid'><div id=child style='position:absolute;width:20px;height:20px;{insets}'></div></div>"));
+                    let mut engine = LayoutEngine::new();
+                    for _ in 0..2 {
+                        engine.layout(&mut doc, 400.0);
+                        let container = crate::dom::query_selector(&doc.root, "#box").unwrap();
+                        let child = crate::dom::query_selector(&doc.root, "#child").unwrap();
+                        assert_eq!(child.layout.border_rect.x - container.layout.content_rect.x, x, "{writing}/{direction}/{flex}/{insets}");
+                        assert_eq!(child.layout.border_rect.y - container.layout.content_rect.y, y, "{writing}/{direction}/{flex}/{insets}");
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn positioned_flex_safe_cross_alignment_follows_logical_start_and_self_override() {
+    for (writing, direction, flex, x, y, safe_x, safe_y) in [
+        ("horizontal-tb", "ltr", "row", 0.0, -10.0, 0.0, 0.0),
+        ("horizontal-tb", "rtl", "column", -20.0, 0.0, -40.0, 0.0),
+        ("vertical-rl", "ltr", "row", -20.0, 0.0, -40.0, 0.0),
+        ("vertical-lr", "ltr", "row", -20.0, 0.0, 0.0, 0.0),
+        ("vertical-rl", "ltr", "column", -40.0, -10.0, -40.0, 0.0),
+        ("vertical-rl", "rtl", "column", -40.0, -10.0, -40.0, -20.0),
+    ] {
+        for (parent, own, expected_x, expected_y) in [
+            ("center", "auto", x, y),
+            ("safe center", "auto", x, y),
+            ("center", "safe center", safe_x, safe_y),
+            ("safe center", "unsafe center", x, y),
+        ] {
+            let doc = parse_and_layout(&format!("<div id=box style='position:relative;display:flex;writing-mode:{writing};direction:{direction};flex-direction:{flex};justify-content:flex-start;align-items:{parent};width:120px;height:80px'><div id=child style='position:absolute;width:160px;height:100px;align-self:{own}'></div></div>"), 400.0);
+            let container = crate::dom::query_selector(&doc.root, "#box").unwrap();
+            let child = crate::dom::query_selector(&doc.root, "#child").unwrap();
+            assert_eq!(child.layout.border_rect.x - container.layout.content_rect.x, expected_x, "{writing}/{direction}/{flex}/{parent}/{own}");
+            assert_eq!(child.layout.border_rect.y - container.layout.content_rect.y, expected_y, "{writing}/{direction}/{flex}/{parent}/{own}");
+        }
+    }
+    for (writing, expected_x, expected_y) in [
+        ("horizontal-tb", 0.0, -7.0),
+        ("vertical-rl", -33.0, 0.0),
+        ("vertical-lr", -7.0, 0.0),
+    ] {
+        let doc = parse_and_layout(&format!("<div id=box style='position:relative;display:flex;writing-mode:{writing};justify-content:flex-start;width:120px;height:80px;padding:7px'><div id=child style='position:absolute;width:160px;height:100px;align-self:safe center'></div></div>"), 400.0);
+        let container = crate::dom::query_selector(&doc.root, "#box").unwrap();
+        let child = crate::dom::query_selector(&doc.root, "#child").unwrap();
+        assert_eq!(child.layout.border_rect.x - container.layout.content_rect.x, expected_x, "{writing}");
+        assert_eq!(child.layout.border_rect.y - container.layout.content_rect.y, expected_y, "{writing}");
+    }
+}
+
+#[test]
+fn size_containment_auto_height_follows_the_physical_inline_axis() {
+    for display in ["block", "flow-root", "inline-block", "flex", "inline-flex", "grid", "inline-grid"] {
+        for writing in ["horizontal-tb", "vertical-rl", "vertical-lr"] {
+            for containment in ["contain:inline-size", "container-type:inline-size", "contain:size"] {
+                for contents in ["<div style='height:60px;width:80px'></div>", "text"] {
+                    let html = format!("<style>body{{margin:0}}#box{{display:{display};writing-mode:{writing};{containment};width:120px;contain-intrinsic-height:23px;font:10px Arial;line-height:20px}}</style><div id=box>{contents}</div>");
+                    let mut doc = parse_html(&html);
+                    let mut engine = LayoutEngine::new();
+                    for _ in 0..2 {
+                        engine.layout(&mut doc, 400.0);
+                        let node = crate::dom::query_selector(&doc.root, "#box").unwrap();
+                        assert_eq!(node.layout.content_rect.w, 120.0, "definite width: {display}/{writing}/{containment}");
+                        if writing != "horizontal-tb" || containment == "contain:size" {
+                            assert_eq!(node.layout.content_rect.h, 23.0, "{display}/{writing}/{containment}/{contents}");
+                        } else if contents != "text" {
+                            assert_eq!(node.layout.content_rect.h, 60.0, "{display}/{writing}/{containment}");
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn contained_height_keeps_definite_sizes_and_min_max_constraints() {
+    for display in ["block", "inline-block", "flex", "grid"] {
+        for (size, expected) in [("height:45px", 45.0), ("min-height:35px", 35.0), ("max-height:15px", 15.0)] {
+            let doc = parse_and_layout(&format!("<div id=box style='display:{display};contain:size;contain-intrinsic-height:23px;width:120px;{size}'>text</div>"), 400.0);
+            let node = crate::dom::query_selector(&doc.root, "#box").unwrap();
+            assert_eq!(node.layout.content_rect.h, expected, "{display}/{size}");
+        }
+    }
+}
+
+#[test]
 fn anonymous_blocks_only_inherit_inherited_properties() {
     let mut parent = WebCore::new("section");
     let style = std::sync::Arc::make_mut(&mut parent.style);
@@ -760,6 +2386,49 @@ fn rtl_table_columns_and_spanning_cells_follow_direction() {
                 "{collapse} {id}: {left:?} -> {right:?}"
             );
         }
+    }
+}
+
+#[test]
+fn block_height_limits_respect_box_sizing_including_columns() {
+    for columns in ["", "columns:2"] {
+        for (sizing, expected_min, expected_max) in [
+            ("border-box", 58.0, 60.0), ("content-box", 92.0, 94.0),
+        ] {
+            let html = format!("<style>body{{margin:0}}section{{width:200px;box-sizing:{sizing};padding:19px 0 15px;{columns}}}\
+                #minimum{{height:50px;min-height:58px}}#maximum{{height:100px;max-height:60px}}\
+                #conflict{{height:100px;min-height:58px;max-height:40px}}</style>\
+                <section id=minimum><div>x</div></section><section id=maximum><div>x</div></section>\
+                <section id=conflict><div>x</div></section>");
+            let doc = parse_and_layout(&html, 800.0);
+            for (id, expected) in [("minimum", expected_min), ("maximum", expected_max), ("conflict", expected_min)] {
+                let rect = crate::dom::query_selector(&doc.root, &format!("#{id}"))
+                    .unwrap().layout.border_rect;
+                assert!((rect.h - expected).abs() < 0.1, "{columns} {sizing} {id}: {rect:?}");
+            }
+        }
+    }
+}
+
+#[test]
+fn floated_toolbar_keeps_nested_float_and_atomic_items_on_one_line() {
+    let mut renderer = crate::Renderer::new();
+    let html = "<style>body{margin:0}#outer{float:right}#label{display:inline-block;width:70px;height:20px}\
+        #bar{float:right}#bar span{display:inline-block;height:20px}\
+        #a{width:50px}#b{width:230px}#c{width:50px}</style>\
+        <div id=outer><span id=label>Label</span><div id=bar><span id=a>A</span><span id=b>B</span><span id=c>C</span></div></div>";
+    let mut doc = renderer.load_html_vp(html, 800.0, 400.0);
+    for _ in 0..3 {
+        renderer.layout_engine().layout(&mut doc, 800.0);
+        let get = |id: &str| crate::dom::query_selector(&doc.root, &format!("#{id}"))
+            .unwrap().layout.border_rect;
+        let bar = get("bar");
+        let outer = get("outer");
+        assert!((bar.w - 330.0).abs() < 0.1, "bar: {bar:?}");
+        assert!((outer.w - 400.0).abs() < 0.1, "outer: {outer:?}");
+        assert!((get("a").y - get("b").y).abs() < 0.1);
+        assert!((get("b").y - get("c").y).abs() < 0.1);
+        assert!((get("label").y - bar.y).abs() < 0.1);
     }
 }
 
@@ -1156,6 +2825,28 @@ fn absolute_auto_width_shrinks_to_explicit_child_width() {
 }
 
 #[test]
+fn whitespace_only_inline_list_drops_measurement_extent_but_preserves_preformatted_text() {
+    let mut doc = parse_html(r#"<!doctype html><style>body{margin:0} #empty{display:inline;margin-bottom:16px;padding-left:32px}</style>
+        <footer><a>Careers</a><ul id=empty>\n  </ul></footer>"#);
+    let id = doc.get_element_by_id("empty").unwrap();
+    // Simulate intrinsic measurement coordinates, which must not become page overflow.
+    let node = doc.find_webcore_mut(id).unwrap();
+    node.children[0].text = "\n  ".into();
+    node.layout.content_rect = Rect::new(1600.0, 19000.0, 600.0, 0.0);
+    node.layout.margin_rect = Rect::new(1600.0, 19000.0, 600.0, 16.0);
+    LayoutEngine::new().layout(&mut doc, 800.0);
+    assert!(crate::types::Document::scroll_height(&doc.root) < 100.0);
+    assert!(doc.find_webcore(id).unwrap().layout.margin_rect.y < 100.0);
+    for (mode, text) in [("pre", "  "), ("pre-wrap", "\n"), ("break-spaces", "  "), ("pre-line", "\n"), ("normal", "\u{a0}")] {
+        let mut preserved = parse_html(&format!("<div><span id=kept style='white-space:{mode}'>{text}</span></div>"));
+        LayoutEngine::new().layout(&mut preserved, 800.0);
+        let kept = preserved.find_webcore(preserved.get_element_by_id("kept").unwrap()).unwrap();
+        assert!(kept.layout.content_rect.w > 0.0 || kept.layout.content_rect.h > 0.0,
+            "{mode} must keep meaningful whitespace: {:?}", kept.layout.content_rect);
+    }
+}
+
+#[test]
 fn empty_inline_custom_element_drops_stale_geometry_when_parent_has_no_items() {
     fn find_mut<'a>(node: &'a mut WebCore, tag: &str) -> Option<&'a mut WebCore> {
         if node.tag == tag {
@@ -1311,7 +3002,7 @@ fn inline_replaced_image_uses_percent_width_and_css_aspect_ratio() {
 fn inline_replaced_control_keeps_explicit_size_inside_label() {
     let mut renderer = crate::Renderer::new();
     let doc = renderer.load_html(
-        r#"<style>input { display:inline; width:80px; height:24px }</style>
+        r#"<style>input { display:inline; box-sizing:border-box; width:80px; height:24px }</style>
            <label><input id="field" type="text"></label>"#,
         400.0,
     );
@@ -1321,6 +3012,21 @@ fn inline_replaced_control_keeps_explicit_size_inside_label() {
     .unwrap();
     assert!((input.layout.border_rect.w - 80.0).abs() < 0.5);
     assert!((input.layout.border_rect.h - 24.0).abs() < 0.5);
+}
+
+#[test]
+fn inline_replaced_control_content_size_excludes_border_and_padding() {
+    let doc = parse_and_layout(
+        r#"<style>input { display:inline; box-sizing:content-box; width:80px;
+            height:24px; border:2px solid; padding:3px 4px }</style>
+            <label><input id=field type=text></label>"#,
+        400.0,
+    );
+    let input = crate::dom::query_selector(&doc.root, "#field").unwrap();
+    assert_eq!(input.layout.content_rect.w, 80.0);
+    assert_eq!(input.layout.content_rect.h, 24.0);
+    assert_eq!(input.layout.border_rect.w, 92.0);
+    assert_eq!(input.layout.border_rect.h, 34.0);
 }
 
 #[test]
@@ -2190,6 +3896,31 @@ fn layoutadv_replaced_intrinsic_width_defaults_to_natural() {
 }
 
 #[test]
+fn preferred_image_width_contribution_obeys_definite_limits() {
+    for (sizing, minimum, expected) in [
+        ("content-box", "0", 800.0),
+        ("border-box", "0", 776.0),
+        ("border-box", "900px", 876.0),
+    ] {
+        let mut doc = parse(&format!(
+            "<style>body{{margin:0}}#header{{display:flex;justify-content:center;width:1280px}}#brand{{display:flex}}img{{display:block;height:auto;max-width:800px;min-width:{minimum};box-sizing:{sizing};padding:10px;border:2px solid}}</style><div id=header><div id=brand><img id=logo width=3334 height=625></div></div>"
+        ));
+        let mut engine = LayoutEngine::new();
+        let logo = crate::dom::query_selector(&doc.root, "#logo").unwrap();
+        assert_eq!(engine.min_content_width(logo, 16.0, 16.0), expected);
+        assert_eq!(engine.max_content_width(logo, 16.0, 16.0), expected);
+        for _ in 0..2 {
+            engine.layout(&mut doc, 1280.0);
+            let brand = crate::dom::query_selector(&doc.root, "#brand").unwrap();
+            let logo = crate::dom::query_selector(&doc.root, "#logo").unwrap();
+            assert!((brand.layout.border_rect.w - logo.layout.border_rect.w).abs() < 0.1,
+                "{sizing}/{minimum}: brand {:?}, logo {:?}", brand.layout.border_rect, logo.layout.border_rect);
+            assert!((logo.layout.border_rect.x - (1280.0 - logo.layout.border_rect.w) / 2.0).abs() < 0.1);
+        }
+    }
+}
+
+#[test]
 fn inline_block_image_wrapper_obeys_max_width_percent() {
     let mut doc = parse(
         "<style>
@@ -2870,6 +4601,73 @@ fn column_fill_auto_overflows_a_full_column() {
 /// Confirmed against the engine (clean worktree, HEAD 98c918e): item `b`
 /// currently lands at the same x as `a` (x=8), stacked directly below it.
 #[test]
+fn multicol_formatting_context_avoids_external_floats() {
+    let doc = parse_and_layout(r#"<!doctype html><style>body{margin:0}#host{width:400px}
+        #float{float:left;width:80px;height:200px}#columns{columns:2;column-gap:0}
+        #columns>div{height:30px}</style><div id=host><div id=float></div>
+        <div id=columns><div>a</div><div>b</div></div></div>"#, 500.0);
+    let columns = find_by_id(&doc.root, "columns").unwrap();
+    assert_eq!(columns.layout.border_rect.x, 80.0);
+    assert_eq!(columns.layout.border_rect.w, 320.0);
+    assert_eq!(columns.layout.escaping_float_count, 0);
+}
+
+#[test]
+fn multicol_finalization_preserves_outer_margins_and_inner_scroll_extents() {
+    for (bottom, next_top, gap) in [(24, 16, 24), (-10, 16, 6), (-10, -4, -10)] {
+        let doc = parse_and_layout(&format!("<!doctype html><style>body{{margin:0}}
+            #columns{{columns:2;column-gap:0;width:200px;margin-bottom:{bottom}px}}
+            #group{{break-inside:avoid-column}}#group>div{{height:30px}}
+            #after{{height:10px;margin-top:{next_top}px}}</style>
+            <div id=columns><div id=group><div>a</div><div>b</div><div>c</div></div></div><div id=after></div>"), 500.0);
+        let columns = find_by_id(&doc.root, "columns").unwrap();
+        let after = find_by_id(&doc.root, "after").unwrap();
+        assert_eq!(columns.layout.collapsed_margin_bottom, bottom as f32);
+        assert_eq!(after.layout.border_rect.y - columns.layout.border_rect.bottom(), gap as f32);
+    }
+    let doc = parse_and_layout(r#"<!doctype html><style>body{margin:0}#host{height:200px}
+        #columns{columns:2;column-fill:auto;column-gap:0;width:200px;height:30px;
+            overflow:auto;scrollbar-width:thin;scrollbar-gutter:stable both-edges}
+        #columns>div{width:160px;height:60px}#b{break-before:column}</style>
+        <div id=host><div id=columns><div id=a>a</div><div id=b>b</div></div></div>"#, 500.0);
+    let columns = find_by_id(&doc.root, "columns").unwrap();
+    let a = find_by_id(&doc.root, "a").unwrap();
+    let b = find_by_id(&doc.root, "b").unwrap();
+    assert_eq!(columns.layout.content_rect.w, 200.0);
+    assert_eq!(a.layout.border_rect.x - columns.layout.content_rect.x, 6.0);
+    assert_eq!(b.layout.border_rect.x - a.layout.border_rect.x, 94.0);
+    assert_eq!(columns.layout.scroll_width, 254.0);
+    assert_eq!(columns.layout.scroll_height, 60.0);
+    assert_eq!(columns.layout.last_containing_height, Some(200.0));
+}
+
+#[test]
+fn multicol_distinguishes_page_and_column_break_contexts() {
+    for (property, value, forced) in [("break-before", "column", true),
+        ("break-before", "always", true), ("break-before", "all", true),
+        ("break-before", "page", false), ("break-before", "recto", false),
+        ("page-break-before", "always", false), ("break-after", "column", true),
+        ("page-break-after", "always", false)] {
+        let target = if property.ends_with("after") { "a" } else { "b" };
+        let doc = parse_and_layout(&format!("<style>#host{{column-fill:auto;column-count:3;width:300px;column-gap:0}}
+            #host>div{{height:10px}}#{target}{{{property}:{value}}}</style>
+            <div id=host><div id=a>a</div><div id=b>b</div><div id=c>c</div></div>"), 900.0);
+        let a = find_by_id(&doc.root, "a").unwrap().layout.border_rect;
+        let b = find_by_id(&doc.root, "b").unwrap().layout.border_rect;
+        assert_eq!((b.x - a.x).abs() > 1.0, forced, "{property}:{value}");
+    }
+    for (value, grouped) in [("avoid", true), ("avoid-column", true),
+        ("avoid-page", false), ("avoid-region", false)] {
+        let doc = parse_and_layout(&format!("<style>#host{{columns:2;column-gap:0;width:200px}}
+            #group{{break-inside:{value}}}#group>div{{height:30px}}</style>
+            <div id=host><div id=group><div id=a>a</div><div id=b>b</div><div id=c>c</div></div></div>"), 900.0);
+        let a = find_by_id(&doc.root, "a").unwrap().layout.border_rect;
+        let c = find_by_id(&doc.root, "c").unwrap().layout.border_rect;
+        assert_eq!((c.x - a.x).abs() < 1.0, grouped, "break-inside:{value}");
+    }
+}
+
+#[test]
 fn break_before_column_forces_a_new_column() {
     let html = r#"
         <div style="column-fill:auto; column-count:3; width:300px; column-gap:0;">
@@ -2934,6 +4732,45 @@ fn break_inside_avoid_keeps_plain_wrapper_in_one_column() {
 ///
 /// Confirmed against the engine (clean worktree, HEAD 98c918e): all five
 /// items currently land at the same x (column 2); column 1 gets nothing.
+#[test]
+fn multicol_height_constraints_apply_before_distribution() {
+    for (sizing, step, container_height) in [
+        ("max-height:30px", 1, 30.0),
+        ("height:100px;max-height:30px", 1, 30.0),
+        ("height:30px;min-height:50px", 2, 50.0),
+        ("max-height:50px;box-sizing:border-box;padding:10px 0", 1, 50.0),
+        ("max-height:30px;min-height:50px", 2, 50.0),
+    ] {
+        let doc = parse_and_layout(&format!("<!doctype html><style>body{{margin:0}}#cols{{columns:2;column-fill:auto;column-gap:0;width:200px;{sizing}}}#cols>div{{height:20px;break-inside:avoid}}</style><div id=cols><div id=a></div><div id=b></div><div id=c></div><div id=d></div></div>"), 800.0);
+        for (index, id) in ["a", "b", "c", "d"].into_iter().enumerate() {
+            let rect = find_by_id(&doc.root, id).unwrap().layout.border_rect;
+            assert_eq!(rect.x, (index / step) as f32 * 100.0, "{sizing}: {id}");
+        }
+        assert_eq!(find_by_id(&doc.root, "cols").unwrap().layout.border_rect.h, container_height, "{sizing}");
+    }
+}
+
+#[test]
+fn multicol_creates_overflow_columns_in_inline_direction() {
+    for direction in ["ltr", "rtl"] {
+        for forced in [false, true] {
+            let breaks = if forced { "#cols>div+div{break-before:column}" } else { "" };
+            let doc = parse_and_layout(&format!(
+                "<!doctype html><style>body{{margin:0}}#cols{{direction:{direction};columns:2;column-fill:auto;column-gap:10px;width:210px;height:30px}}#cols>div{{height:20px;break-inside:avoid}}{breaks}</style><div id=cols><div id=a></div><div id=b></div><div id=c></div><div id=d></div></div>"
+            ), 800.0);
+            let origin = if direction == "rtl" { 110.0 } else { 0.0 };
+            let step = if direction == "rtl" { -110.0 } else { 110.0 };
+            for (index, id) in ["a", "b", "c", "d"].into_iter().enumerate() {
+                let rect = find_by_id(&doc.root, id).unwrap().layout.border_rect;
+                assert_eq!(rect.x, origin + index as f32 * step, "{direction} forced={forced} {id}");
+                assert_eq!(rect.y, 0.0, "{direction} forced={forced} {id}");
+                assert_eq!(rect.h, 20.0);
+            }
+            assert_eq!(find_by_id(&doc.root, "cols").unwrap().layout.border_rect.h, 30.0);
+        }
+    }
+}
+
 #[test]
 fn multicol_adjacent_forced_breaks_share_one_boundary() {
     let doc = parse_and_layout(
@@ -3316,3 +5153,463 @@ fn a_tall_block_does_not_exceed_the_column_height_budget() {
         tall.layout.border_rect.h
     );
 }
+#[test]
+fn preserved_tab_stops_control_line_width_caret_and_wrapping() {
+    let mut renderer = crate::Renderer::new();
+    let doc = renderer.load_html(r#"<style>
+        body {margin:0} .probe {font:16px monospace;white-space:pre;tab-size:40px}
+        #wrap {white-space:pre-wrap;width:60px}
+        #zero {tab-size:0}
+        #indent {text-indent:20px}
+        </style><div id=stops class=probe>A&#9;B&#9;C</div>
+        <div id=zero class=probe>A&#9;B</div>
+        <div id=wrap class=probe>A&#9;BB&#9;C</div>
+        <div id=indent class=probe>A&#9;B</div>"#, 400.0);
+    let line = |id: &str| {
+        let id = doc.get_element_by_id(id).unwrap();
+        &doc.get_box_by_id(id).unwrap().layout.line_cache[0]
+    };
+    let stops = line("stops");
+    assert!((stops.char_x[2] - 40.0).abs() < 0.1, "{:?}", stops.char_x);
+    assert!((stops.char_x[4] - 80.0).abs() < 0.1, "{:?}", stops.char_x);
+    let zero = line("zero");
+    assert!((zero.char_x[2] - zero.char_x[1]).abs() < 0.1);
+    let indent = line("indent");
+    assert!((indent.char_x[2] - 20.0).abs() < 0.1, "{:?}", indent.char_x);
+    let wrap = doc.get_box_by_id(doc.get_element_by_id("wrap").unwrap()).unwrap();
+    assert_eq!(wrap.layout.line_cache.len(), 2);
+    assert_eq!(wrap.layout.line_cache[1].text_start, 5);
+    assert_eq!(wrap.layout.line_cache[1].text_length, 1);
+    assert!(wrap.layout.line_cache[1].char_x[0].abs() < 0.1);
+}
+
+fn assert_split_inline_text_indent_first_formatted_line(indent: f32) {
+    use crate::layout::inline_layout::{cache_test_font_system, collect_flat_text};
+
+    for direction in ["ltr", "rtl"] {
+        let html = format!(r#"<style>
+            body {{ margin:40px; font:16px/20px 'Rune Cache Fixture'; }}
+            .flow {{ direction:{direction}; text-align:start; text-indent:{indent}px;
+                padding:4px 12px; border:2px solid black; }}
+            .middle {{ height:32px; text-indent:0; }}
+            .segment {{ margin:0; }}
+            #reference-after {{ text-indent:0; }}
+            </style><div id=actual class=flow><span id=owner>BeforeA<div id=actual-middle class=middle>BlockB</div>AfterC</span></div>
+            <div id=reference class=flow><div id=reference-before class=segment>BeforeA</div><div id=reference-middle class=middle>BlockB</div><div id=reference-after class=segment>AfterC</div></div>"#);
+        let mut renderer = crate::Renderer::from_font_system(cache_test_font_system(false));
+        let mut doc = parse_html(&html);
+        for viewport in [360.0, 240.0, 360.0] {
+            let engine = renderer.layout_engine();
+            engine.viewport_h = 400.0;
+            engine.layout(&mut doc, viewport);
+            let actual = find_by_id(&doc.root, "actual").unwrap();
+            let reference = find_by_id(&doc.root, "reference").unwrap();
+            let context = format!("indent={indent}, direction={direction}, viewport={viewport}");
+            let flat = collect_flat_text(actual);
+            assert_eq!(flat, "BeforeAAfterC", "{context}");
+            assert_eq!(actual.layout.line_cache.len(), 2, "two anonymous text paragraphs: {context}");
+            let relative_line = |id: &str| {
+                let paragraph = find_by_id(&doc.root, id).unwrap();
+                let line = &paragraph.layout.line_cache[0];
+                (line.x - reference.layout.content_rect.x,
+                    line.y - reference.layout.content_rect.y, line.width, line.height)
+            };
+            for (index, (text, reference_id, expected_indent)) in [
+                ("BeforeA", "reference-before", indent),
+                ("AfterC", "reference-after", 0.0),
+            ].into_iter().enumerate() {
+                let line = &actual.layout.line_cache[index];
+                assert_eq!(&flat[line.text_start..line.text_start + line.text_length], text, "{context}");
+                let start_gap = if direction == "rtl" {
+                    actual.layout.content_rect.right() - (line.x + line.width)
+                } else { line.x - actual.layout.content_rect.x };
+                // Local CSS2 Overview.bs:13194: a later anonymous paragraph
+                // is not the element's first formatted line. Its inherited
+                // text-indent must not be reapplied after the split block.
+                assert!((start_gap - expected_indent).abs() < 0.01,
+                    "{text}: start gap {start_gap} != {expected_indent}; {context}; {line:?}");
+                let expected = relative_line(reference_id);
+                let actual_line = (line.x - actual.layout.content_rect.x,
+                    line.y - actual.layout.content_rect.y, line.width, line.height);
+                for (value, expected) in [actual_line.0, actual_line.1, actual_line.2, actual_line.3]
+                    .into_iter().zip([expected.0, expected.1, expected.2, expected.3])
+                {
+                    assert!((value - expected).abs() < 0.01, "anonymous paragraph reference: {text}; {context}");
+                }
+            }
+            let middle = find_by_id(&doc.root, "actual-middle").unwrap().layout.border_rect;
+            let expected_middle = find_by_id(&doc.root, "reference-middle").unwrap().layout.border_rect;
+            assert!((middle.x - actual.layout.content_rect.x
+                - (expected_middle.x - reference.layout.content_rect.x)).abs() < 0.01, "block x: {context}");
+            assert!((middle.y - actual.layout.content_rect.y
+                - (expected_middle.y - reference.layout.content_rect.y)).abs() < 0.01, "block y: {context}");
+            assert_eq!((middle.w, middle.h), (expected_middle.w, expected_middle.h), "block size: {context}");
+            assert!((actual.layout.content_rect.h - reference.layout.content_rect.h).abs() < 0.01,
+                "total flow height: {context}");
+        }
+    }
+}
+
+#[test]
+fn split_inline_text_indent_positive_only_first_formatted_line_ltr_rtl() {
+    assert_split_inline_text_indent_first_formatted_line(24.0);
+}
+
+#[test]
+fn split_inline_text_indent_negative_only_first_formatted_line_ltr_rtl() {
+    assert_split_inline_text_indent_first_formatted_line(-24.0);
+}
+
+#[test]
+fn split_inline_text_indent_after_leading_block_is_zero_ltr_rtl() {
+    use crate::layout::inline_layout::{cache_test_font_system, collect_flat_text};
+
+    for direction in ["ltr", "rtl"] {
+        for indent in [-24, 24] {
+            let html = format!(r#"<style>
+                body {{ margin:40px; font:16px/20px 'Rune Cache Fixture'; }}
+                .flow {{ direction:{direction}; text-align:start; text-indent:{indent}px;
+                    padding:4px 12px; border:2px solid black; }}
+                .leading {{ height:32px; text-indent:0; }}
+                #reference-after {{ text-indent:0; }}
+                </style><div id=actual class=flow><span><div id=actual-leading class=leading>BlockB</div>AfterC</span></div>
+                <div id=reference class=flow><div id=reference-leading class=leading>BlockB</div><div id=reference-after>AfterC</div></div>"#);
+            let mut renderer = crate::Renderer::from_font_system(cache_test_font_system(false));
+            let mut doc = parse_html(&html);
+            for viewport in [360.0, 240.0, 360.0] {
+                let engine = renderer.layout_engine();
+                engine.viewport_h = 400.0;
+                engine.layout(&mut doc, viewport);
+                let actual = find_by_id(&doc.root, "actual").unwrap();
+                let reference = find_by_id(&doc.root, "reference").unwrap();
+                let after = find_by_id(&doc.root, "reference-after").unwrap();
+                let context = format!("leading block: indent={indent}, direction={direction}, viewport={viewport}");
+                assert_eq!(collect_flat_text(actual), "AfterC", "{context}");
+                // The only cached parent line follows a real block; an empty
+                // preceding line cache does not make it the first formatted line.
+                assert_eq!(actual.layout.line_cache.len(), 1, "{context}");
+                let line = &actual.layout.line_cache[0];
+                let expected = &after.layout.line_cache[0];
+                let start_gap = if direction == "rtl" {
+                    actual.layout.content_rect.right() - (line.x + line.width)
+                } else { line.x - actual.layout.content_rect.x };
+                assert!(start_gap.abs() < 0.01, "following anonymous line must not indent: {context}; {line:?}");
+                assert!((line.x - actual.layout.content_rect.x
+                    - (expected.x - reference.layout.content_rect.x)).abs() < 0.01, "line x: {context}");
+                assert!((line.y - actual.layout.content_rect.y
+                    - (expected.y - reference.layout.content_rect.y)).abs() < 0.01, "line y: {context}");
+                assert!((line.width - expected.width).abs() < 0.01, "line width: {context}");
+                assert!((actual.layout.content_rect.h - reference.layout.content_rect.h).abs() < 0.01,
+                    "flow height: {context}");
+                for id in ["actual-leading", "reference-leading"] {
+                    let leading = find_by_id(&doc.root, id).unwrap();
+                    assert_eq!(collect_flat_text(leading), "BlockB", "{context}");
+                    assert!(!leading.layout.line_cache.is_empty(), "leading block owns its text: {context}");
+                    let block_line = &leading.layout.line_cache[0];
+                    let block_gap = if direction == "rtl" {
+                        leading.layout.content_rect.right() - (block_line.x + block_line.width)
+                    } else { block_line.x - leading.layout.content_rect.x };
+                    assert!(block_gap.abs() < 0.01, "explicit zero indent inside block: {context}");
+                }
+            }
+        }
+    }
+}
+
+fn assert_split_inline_item_independent_context(contains_float: bool) {
+    use crate::layout::inline_layout::{cache_test_font_system, collect_flat_text};
+
+    // Grid/Flexbox require an independent context for item contents even when
+    // the item itself has ordinary display:block and visible overflow.
+    for kind in ["grid", "flex", "block"] {
+        for side in ["left", "right"] {
+            let host_style = match kind {
+                "grid" => "display:grid;grid-template-columns:minmax(0,1fr);align-items:start",
+                "flex" => "display:flex;flex-direction:column;align-items:stretch",
+                _ => "display:flow-root",
+            };
+            let contents = if contains_float {
+                format!("<div id=lead style='height:10px'></div><div id=floating style='float:{side};width:40px;height:80px'></div>Tail")
+            } else {
+                "<div id=lead style='margin-top:20px;height:30px'></div>Tail".into()
+            };
+            let html = format!(r#"<style>
+                body {{ margin:0; font:16px/20px 'Rune Cache Fixture'; }}
+                #host {{ {host_style}; }}
+                #item {{ display:block; min-width:0; }}
+                #next {{ height:5px; }}
+                </style><div id=host><div id=item><span>{contents}</span></div><div id=next></div></div>"#);
+            let mut renderer = crate::Renderer::from_font_system(cache_test_font_system(false));
+            let mut warm = parse_html(&html);
+            for viewport in [360.0, 240.0, 360.0] {
+                renderer.layout_engine().layout(&mut warm, viewport);
+                let mut cold_renderer = crate::Renderer::from_font_system(cache_test_font_system(false));
+                let mut cold = parse_html(&html);
+                cold_renderer.layout_engine().layout(&mut cold, viewport);
+                let mut snapshots = Vec::new();
+                for (phase, doc) in [("warm", &warm), ("cold", &cold)] {
+                    let context = format!("{kind}, float={contains_float}, {side}, width={viewport}, {phase}");
+                    let item = find_by_id(&doc.root, "item").unwrap();
+                    let lead = find_by_id(&doc.root, "lead").unwrap();
+                    let next = find_by_id(&doc.root, "next").unwrap();
+                    assert_eq!(collect_flat_text(item), "Tail", "{context}");
+                    assert_eq!(item.layout.line_cache.len(), 1, "split anonymous paragraph: {context}");
+                    let line = &item.layout.line_cache[0];
+                    let independent = kind != "block";
+                    let expected_height = if contains_float {
+                        if independent { 90.0 } else { 30.0 }
+                    } else if independent { 70.0 } else { 50.0 };
+                    assert!((item.layout.content_rect.h - expected_height).abs() < 0.01,
+                        "item height must reflect its formatting context: {context}; {:?}", item.layout.content_rect);
+                    let expected_lead_offset = if !contains_float && independent { 20.0 } else { 0.0 };
+                    assert!((lead.layout.border_rect.y - item.layout.content_rect.y - expected_lead_offset).abs() < 0.01,
+                        "leading margin stays inside items, but collapses through the ordinary block: {context}");
+                    assert!((line.y - lead.layout.border_rect.bottom()).abs() < 0.01,
+                        "following anonymous line directly follows the block: {context}");
+                    assert!((line.height - 20.0).abs() < 0.01, "{context}");
+                    assert!((next.layout.border_rect.y - item.layout.border_rect.bottom()).abs() < 0.01,
+                        "following item/block starts at the previous item's used bottom: {context}");
+                    let mut snapshot = Vec::new();
+                    for rect in [item.layout.border_rect, lead.layout.border_rect, next.layout.border_rect] {
+                        snapshot.extend([rect.x, rect.y, rect.w, rect.h]);
+                    }
+                    snapshot.extend([line.x, line.y, line.width, line.height]);
+                    if contains_float {
+                        let floating = find_by_id(&doc.root, "floating").unwrap().layout.border_rect;
+                        assert!((floating.y - lead.layout.border_rect.bottom()).abs() < 0.01, "{context}");
+                        if independent {
+                            assert!((floating.bottom() - item.layout.content_rect.bottom()).abs() < 0.01,
+                                "item encloses its float: {context}");
+                        } else {
+                            assert!((floating.bottom() - item.layout.content_rect.bottom() - 60.0).abs() < 0.01,
+                                "ordinary non-IFC block must still let its float escape: {context}");
+                        }
+                        if side == "left" {
+                            assert!(line.x >= floating.right() - 0.01, "line avoids left float: {context}");
+                        } else {
+                            assert!(line.x + line.width <= floating.x + 0.01, "line avoids right float: {context}");
+                        }
+                        snapshot.extend([floating.x, floating.y, floating.w, floating.h]);
+                    }
+                    snapshots.push(snapshot);
+                }
+                for (warm_value, cold_value) in snapshots[0].iter().zip(&snapshots[1]) {
+                    assert!((warm_value - cold_value).abs() < 0.01,
+                        "cold/warm geometry: {kind}, float={contains_float}, {side}, width={viewport}: {snapshots:?}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn split_inline_grid_flex_item_leading_margin_is_independent_cold_warm() {
+    assert_split_inline_item_independent_context(false);
+}
+
+#[test]
+fn split_inline_grid_flex_item_contains_floats_cold_warm() {
+    assert_split_inline_item_independent_context(true);
+}
+
+fn assert_long_inline_source_progress(split: bool, line_height: f32, clamp: bool) {
+    use crate::layout::inline_layout::{cache_test_font_system, collect_flat_text};
+
+    const LINES: usize = 10_017;
+    let first_count = if split { LINES / 2 } else { LINES };
+    let paragraph = |count: usize| "x\n".repeat(count - 1) + "x";
+    let first = paragraph(first_count);
+    let second = if split { paragraph(LINES - first_count) } else { String::new() };
+    let contents = if split {
+        format!("<span>{first}<div id=middle style='height:7px'></div>{second}</span>")
+    } else { first.clone() };
+    let clamp_style = if clamp { "line-clamp:3" } else { "" };
+    let html = format!("<style>body{{margin:0}}#flow{{font:16px/{line_height}px 'Rune Cache Fixture';white-space:pre;{clamp_style}}}</style><div id=flow>{contents}</div><div id=after style='height:1px'></div>");
+    let mut renderer = crate::Renderer::from_font_system(cache_test_font_system(false));
+    let mut doc = parse_html(&html);
+    let widths: &[f32] = if !split && line_height > 0.0 && !clamp { &[320.0, 240.0, 320.0] } else { &[320.0] };
+    for &width in widths {
+        renderer.layout_engine().layout(&mut doc, width);
+        let flow = find_by_id(&doc.root, "flow").unwrap();
+        let flat = collect_flat_text(flow);
+        assert_eq!(flat, first.clone() + &second);
+        let expected_count = if clamp { 3 } else { LINES };
+        assert_eq!(flow.layout.line_cache.len(), expected_count,
+            "all source lines, not a fixed iteration budget: split={split}, line-height={line_height}, width={width}");
+        for (index, line) in flow.layout.line_cache.iter().enumerate() {
+            let second_paragraph = split && index >= first_count;
+            let paragraph_index = if second_paragraph { index - first_count } else { index };
+            let paragraph_count = if second_paragraph { LINES - first_count } else { first_count };
+            let start = if second_paragraph { first.len() } else { 0 } + 2 * paragraph_index;
+            let length = if paragraph_index + 1 == paragraph_count { 1 } else { 2 };
+            assert_eq!((line.text_start, line.text_length), (start, length),
+                "source coverage at line {index}, split={split}, width={width}");
+            assert_eq!(&flat[start..start + length], if length == 1 { "x" } else { "x\n" });
+            let expected_y = flow.layout.content_rect.y + index as f32 * line_height
+                + if second_paragraph { 7.0 } else { 0.0 };
+            assert!((line.y - expected_y).abs() < 0.01, "line {index}: {line:?}");
+            assert!((line.height - line_height).abs() < 0.01, "line {index}: {line:?}");
+        }
+        let last = flow.layout.line_cache.last().unwrap();
+        if !clamp {
+            assert_eq!(last.text_start + last.text_length, flat.len(), "final source must be laid out");
+        } else {
+            assert!(last.has_clamped_continuation, "authored line-clamp still marks omitted continuation");
+        }
+        let expected_height = expected_count as f32 * line_height + if split { 7.0 } else { 0.0 };
+        assert!((last.y + last.height - flow.layout.content_rect.y - expected_height).abs() < 0.01);
+        assert!((flow.layout.content_rect.h - expected_height).abs() < 0.01);
+        let after = find_by_id(&doc.root, "after").unwrap();
+        assert!((after.layout.border_rect.y - flow.layout.border_rect.bottom()).abs() < 0.01,
+            "following content must start after the full retained flow");
+    }
+}
+
+#[test]
+fn inline_source_progress_beyond_ten_thousand_lines_and_warm_resize() {
+    assert_long_inline_source_progress(false, 20.0, false);
+}
+
+#[test]
+fn split_inline_source_progress_beyond_ten_thousand_total_lines() {
+    assert_long_inline_source_progress(true, 20.0, false);
+}
+
+#[test]
+fn zero_height_inline_lines_progress_through_all_source() {
+    assert_long_inline_source_progress(false, 0.0, false);
+}
+
+#[test]
+fn long_inline_source_progress_preserves_explicit_line_clamp() {
+    assert_long_inline_source_progress(false, 20.0, true);
+}
+
+#[test]
+fn pre_wrap_hangs_preserved_whitespace_without_changing_other_modes() {
+    let mut renderer = crate::Renderer::new();
+    let doc = renderer.load_html(r#"<style>
+        body{margin:0}div{font:16px/24px monospace;white-space:pre-wrap;tab-size:40px}
+        #soft{width:30px} #right,#forced{width:80px;text-align:right}
+        #overflow{width:20px;text-align:right}
+        #minimum{width:min-content}
+        #pre{white-space:pre;width:60px} #break{white-space:break-spaces;width:60px}
+        </style><div id=soft>A  BC</div><div id=right>A  </div>
+        <div id=forced>A  &#10;B</div><div id=pre>A&#9;BB&#9;C</div>
+        <div id=break>A&#9;BB&#9;C</div><div id=overflow>A  </div>
+        <div id=minimum>A&#9;BB&#9;C</div>"#, 400.0);
+    let node = |id: &str| doc.get_box_by_id(doc.get_element_by_id(id).unwrap()).unwrap();
+    let soft = node("soft");
+    assert_eq!(soft.layout.line_cache.len(), 2);
+    assert_eq!(soft.layout.line_cache[1].text_start, 3);
+    let right = &node("right").layout.line_cache[0];
+    let forced = &node("forced").layout.line_cache[0];
+    let overflow = &node("overflow").layout.line_cache[0];
+    assert!((overflow.width - 20.0).abs() < 0.1, "{:?}", overflow);
+    assert!((overflow.x - node("overflow").layout.content_rect.x).abs() < 0.1);
+    assert!((forced.width - right.width).abs() < 0.1, "block ends are forced breaks too");
+    assert!(right.width > overflow.width + 5.0, "forced breaks conditionally hang only overflow");
+    assert_eq!(node("pre").layout.line_cache.len(), 1);
+    assert_eq!(node("break").layout.line_cache[1].text_start, 2);
+    let minimum = node("minimum");
+    assert!((minimum.layout.content_rect.w - minimum.layout.line_cache[1].width).abs() < 0.1);
+    assert_eq!(minimum.layout.line_cache.len(), 3);
+    assert!(minimum.layout.content_rect.w < 30.0, "a hanging tab cannot impose its 40px interval on min-content");
+}
+
+#[test]
+fn pre_wrap_closing_inline_edges_stay_with_preserved_content() {
+    let mut renderer = crate::Renderer::new();
+    let doc = renderer.load_html(r#"<style>
+        body{margin:0}.probe{font:16px/24px monospace;white-space:pre-wrap;width:20px}
+        .padding{padding-right:10px}.border{border-right:10px solid green}
+        .margin{margin-right:10px}.minimum{width:min-content}
+        </style><div id=plain class=probe>A  </div>
+        <div id=padding class=probe><span class=padding>A  </span></div>
+        <div id=border class=probe><span class=border>A  </span></div>
+        <div id=margin class=probe><span class=margin>A  </span></div>
+        <div id=nested class=probe><span id=outer class=padding><span id=inner class=border>A  </span></span></div>
+        <div id=minimum class="probe minimum"><span class=padding>A  </span></div>
+        <div id=following class=probe><span class=padding>A  </span>B</div>
+        <div id=minimum-split class="probe minimum"><span>A  </span><span>BB</span></div>
+        <div id=minimum-next class="probe minimum">A  <span class=padding>BB  </span></div>"#, 400.0);
+    let node = |id: &str| doc.get_box_by_id(doc.get_element_by_id(id).unwrap()).unwrap();
+    for id in ["plain", "padding", "border", "margin", "nested", "minimum"] {
+        let probe = node(id);
+        assert_eq!(probe.layout.line_cache.len(), 1, "closing edge detached in {id}");
+        assert_eq!(probe.layout.line_cache[0].text_length, 3);
+    }
+    let word_width = node("plain").layout.line_cache[0].char_x[1];
+    assert!((node("minimum").layout.content_rect.w - word_width - 10.0).abs() < 0.1);
+    assert!((node("outer").layout.content_rect.w - node("inner").layout.border_rect.w).abs() < 0.1);
+    assert!((node("outer").layout.border_rect.w - node("inner").layout.border_rect.w - 10.0).abs() < 0.1);
+    assert!((node("minimum-split").layout.content_rect.w - word_width * 2.0).abs() < 0.1);
+    assert!((node("minimum-next").layout.content_rect.w - word_width * 2.0 - 10.0).abs() < 0.1);
+    let following = node("following");
+    assert_eq!(following.layout.line_cache.len(), 2);
+    assert_eq!(following.layout.line_cache[1].text_start, 3);
+    assert_eq!(following.layout.line_cache[1].text_length, 1);
+}
+#[test]
+fn quirks_body_fill_uses_parent_content_size_without_changing_authored_height() {
+    for (doctype, css, expected) in [
+        ("", "body{margin:0}",300.0),
+        ("", "body{margin:12px;padding:10px;border:4px solid}",276.0),
+        ("", "html{margin:5px;padding:10px;border:2px solid}body{margin:12px;padding:10px;border:4px solid}",242.0),
+        ("", "body{margin:0;display:flex}",300.0),
+        ("", "body{margin:0;display:grid}",300.0),
+        ("", "body{margin:0;display:table}",300.0),
+        ("", "body{margin:0;display:flow-root}",300.0),
+        ("", "html{height:80px}body{margin:0}",80.0),
+        ("", "html{min-height:600px}body{margin:0}",600.0),
+        ("", "body{margin:0;max-height:10px}",300.0),
+        ("", "body{margin:0;height:20px}",20.0),
+        ("<!doctype html>", "body{margin:0}",0.0),
+        ("<!doctype html>", "html{height:80px}body{margin:0}",0.0),
+        ("", "body{margin:0;position:absolute}",0.0),
+        ("", "body{margin:0;float:left}",0.0),
+        ("", "body{margin:0;display:inline-block}",0.0),
+        ("", "body{margin:0;column-span:all}",300.0),
+    ] {
+        let mut renderer = crate::Renderer::new();
+        let doc = renderer.load_html_vp(&format!("{doctype}<html><head><style>{css}</style></head><body></body></html>"),400.0,300.0);
+        let body = doc.get_node(doc.body().unwrap()).unwrap();
+        assert_eq!(body.layout.border_rect.h,expected,"{doctype} {css}");
+        assert_eq!(body.style.height, if css.contains("height:20px") {
+            crate::types::CssLength::Px(20.0)
+        } else { crate::types::CssLength::Auto },"used floor must not become an authored height");
+    }
+}
+
+#[test]
+fn quirks_body_fill_recomputes_for_changed_root_floor_and_viewport() {
+    let mut renderer = crate::Renderer::new();
+    let mut doc = renderer.load_html_vp("<style>body{margin:0}</style><body></body>",400.0,300.0);
+    let root = doc.root.node_id;
+    let body = doc.body().unwrap();
+    for (minimum, viewport, expected) in [(600.0,300.0,600.0),(200.0,300.0,300.0),(0.0,450.0,450.0),(0.0,200.0,200.0)] {
+        doc.set_style_property(root,"min-height",&format!("{minimum}px"));
+        let engine = renderer.layout_engine();
+        engine.viewport_h = viewport;
+        engine.layout(&mut doc,400.0);
+        assert_eq!(doc.get_node(body).unwrap().layout.border_rect.h,expected);
+        engine.layout(&mut doc,400.0);
+        assert_eq!(doc.get_node(body).unwrap().layout.border_rect.h,expected);
+    }
+}
+
+#[test]
+fn quirks_body_fill_tracks_actual_column_spanner_context() {
+    let mut renderer = crate::Renderer::new();
+    let mut doc = renderer.load_html_vp("<style>body{margin:0;column-span:all}main{height:20px}</style><body><main></main></body>",400.0,300.0);
+    let root = doc.root.node_id;
+    let body = doc.body().unwrap();
+    for (columns, expected) in [("auto",300.0),("2",20.0),("auto",300.0)] {
+        doc.set_style_property(root,"column-count",columns);
+        let engine = renderer.layout_engine();
+        engine.viewport_h = 300.0;
+        engine.layout(&mut doc,400.0);
+        assert_eq!(doc.get_node(body).unwrap().layout.border_rect.h,expected,"{columns}");
+    }
+}
+

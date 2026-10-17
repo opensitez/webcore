@@ -26,6 +26,15 @@ impl Checkbox {
 
     /// Paint the checkbox at (x, y) into the pixmap.
     pub fn paint(&self, pixmap: &mut Pixmap, x: f32, y: f32, scale: f32) {
+        self.paint_with_mask(pixmap, x, y, scale, None);
+    }
+
+    pub(crate) fn paint_with_mask(&self, pixmap: &mut Pixmap, x: f32, y: f32, scale: f32, mask: Option<&Mask>) {
+        if let Some(mask) = mask
+            && super::paint_binary_widget_mask(pixmap, x, y, self.size, scale, mask,
+                |pixels| self.paint(pixels, x, y, scale)) {
+            return;
+        }
         let ts = Transform::from_scale(scale, scale);
         let sz = self.size;
         let mut paint = Paint::default();
@@ -35,7 +44,7 @@ impl Checkbox {
         let (r, g, b, a) = self.colors.background;
         paint.set_color_rgba8(r, g, b, a);
         if let Some(path) = rounded_rect_path(x, y, sz, sz, 2.0) {
-            pixmap.fill_path(&path, &paint, FillRule::Winding, ts, None);
+            pixmap.fill_path(&path, &paint, FillRule::Winding, ts, mask);
         }
 
         // Border
@@ -48,7 +57,7 @@ impl Checkbox {
         let mut stroke = Stroke::default();
         stroke.width = if self.focused { 2.0 } else { 1.0 };
         if let Some(path) = rounded_rect_path(x, y, sz, sz, 2.0) {
-            pixmap.stroke_path(&path, &paint, &stroke, ts, None);
+            pixmap.stroke_path(&path, &paint, &stroke, ts, mask);
         }
 
         // Check mark
@@ -64,7 +73,7 @@ impl Checkbox {
             pb.line_to(cx - s * 0.3, cy + s * 0.7);
             pb.line_to(cx + s, cy - s * 0.6);
             if let Some(path) = pb.finish() {
-                pixmap.stroke_path(&path, &paint, &stroke, ts, None);
+                pixmap.stroke_path(&path, &paint, &stroke, ts, mask);
             }
         }
     }

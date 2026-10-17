@@ -1,7 +1,7 @@
 //! Shared MP4 reader, independent AAC/video workers, common device clock.
 
 use super::parallel::{Reservation, active, disable_audio, pad_audio, send, send_pcm};
-use super::{AUDIO_LEAD, Control, POLL, PcmSender, PendingAudioClock, VIDEO_LEAD, VideoUpdate};
+use super::{AUDIO_LEAD, Control, POLL, PcmSender, PendingAudioClock, VideoUpdate, video_frame_needs_pacing};
 use std::collections::VecDeque;
 use std::io::Read;
 use std::sync::{
@@ -18,10 +18,17 @@ use webmedia::video::{
     mp4_video::Mp4VideoPackets,
 };
 
+#[path = "mp4_source.rs"]
+mod source;
+
 struct EncodedVideo {
     packet: Packet,
     epoch: u64,
     _reservation: Reservation,
+}
+
+fn initial_packet_needs_pacing(preview_prepared: bool, timestamp: f32, clock: f32) -> bool {
+    preview_prepared && timestamp > clock + 1.0
 }
 
 fn audio_worker(
@@ -106,10 +113,12 @@ fn video_worker(
     stop: &AtomicBool,
     rx: mpsc::Receiver<EncodedVideo>,
     index: &Mp4VideoIndex,
+    preview_prepared: &AtomicBool,
     emit: &mut (impl FnMut(VideoUpdate, &AtomicBool) -> bool + Send),
 ) {
     let mut decoder = None;
     let mut epoch = None;
+    let mut fragmented = false;
     let mut pending = VecDeque::new();
     let mut finished = false;
     let mut first = true;
@@ -148,37 +157,63 @@ fn video_worker(
                 epoch = None;
             }
         }
-        let Some(encoded) = pending.pop_front() else {
-            if finished {
+        let start = Instant::now();
+        let result = if let Some(encoded) = pending.pop_front() {
+            while control.paused() && !first && active(control, generation, stop) {
+                std::thread::sleep(POLL);
+            }
+            if !active(control, generation, stop) {
                 return;
             }
+            if epoch != Some(encoded.epoch) {
+                if !encoded.packet.keyframe {
+                    continue;
+                }
+                let setup = if encoded.packet.fragmented {
+                    let mut metadata = index.clone();
+                    metadata.samples.clear();
+                    Mp4VideoPackets::new_fragmented(metadata, encoded.packet.sample_number)
+                } else {
+                    Mp4VideoPackets::new(index.clone(), encoded.packet.sample_number)
+                };
+                decoder = match setup {
+                    Ok(decoder) => Some(decoder),
+                    Err(error) => {
+                        eprintln!("MP4 video setup failed: {error:?}");
+                        return;
+                    }
+                };
+                epoch = Some(encoded.epoch);
+                fragmented = encoded.packet.fragmented;
+            }
+            if encoded.packet.fragmented {
+                decoder.as_mut().unwrap().push_sample(
+                    encoded.packet.sample_number,
+                    encoded.packet.sample,
+                    &encoded.packet.data,
+                )
+            } else {
+                decoder
+                    .as_mut()
+                    .unwrap()
+                    .push(encoded.packet.sample_number, &encoded.packet.data)
+            }
+        } else if finished {
+            if !fragmented {
+                return;
+            }
+            let Some(decoder) = decoder.as_mut() else {
+                return;
+            };
+            let frames = decoder.finish_input();
+            if frames.as_ref().is_ok_and(|frames| frames.is_empty()) {
+                return;
+            }
+            frames
+        } else {
             continue;
         };
-        while control.paused() && !first && active(control, generation, stop) {
-            std::thread::sleep(POLL);
-        }
-        if !active(control, generation, stop) {
-            return;
-        }
-        if epoch != Some(encoded.epoch) {
-            if !encoded.packet.keyframe {
-                continue;
-            }
-            decoder = match Mp4VideoPackets::new(index.clone(), encoded.packet.sample_number) {
-                Ok(decoder) => Some(decoder),
-                Err(error) => {
-                    eprintln!("MP4 video setup failed: {error:?}");
-                    return;
-                }
-            };
-            epoch = Some(encoded.epoch);
-        }
-        let start = Instant::now();
-        let decoded = match decoder
-            .as_mut()
-            .unwrap()
-            .push(encoded.packet.sample_number, &encoded.packet.data)
-        {
+        let decoded = match result {
             Ok(frames) => frames,
             Err(error) => {
                 eprintln!("MP4 video decode failed: {error:?}");
@@ -191,7 +226,7 @@ fn video_worker(
             if frame.timestamp < seek_time {
                 continue;
             }
-            while ((!first && control.paused()) || frame.timestamp > control.time() + VIDEO_LEAD)
+            while video_frame_needs_pacing(control, first, frame.timestamp)
                 && active(control, generation, stop)
             {
                 std::thread::sleep(POLL);
@@ -204,6 +239,7 @@ fn video_worker(
                 return;
             }
             first = false;
+            preview_prepared.store(true, Ordering::Release);
             frames += 1;
         }
         if trace && interval.elapsed().as_secs_f64() >= 1.0 {
@@ -220,10 +256,33 @@ fn video_worker(
     }
 }
 
+#[cfg(test)]
 pub(super) fn decode_mp4(
     control: Arc<Control>,
     pcm: PcmSender,
     mut open: impl FnMut() -> Option<Box<dyn Read + Send>>,
+    emit: impl FnMut(VideoUpdate, &AtomicBool) -> bool + Send,
+) {
+    decode_source(control, pcm, |_, seconds| {
+        Ok(source::Source {
+            reader: open().ok_or_else(|| "MP4 media download failed".to_string())?,
+            demux: Mp4Demux::with_start_time(seconds).map_err(|error| format!("{error:?}"))?,
+        })
+    }, emit);
+}
+
+pub(super) fn decode_mp4_url(
+    control: Arc<Control>, pcm: PcmSender, url: &str,
+    emit: impl FnMut(VideoUpdate, &AtomicBool) -> bool + Send,
+) {
+    let source_control = control.clone();
+    decode_source(control, pcm, |generation, seconds|
+        source::open(url, &source_control, generation, seconds), emit);
+}
+
+fn decode_source(
+    control: Arc<Control>, pcm: PcmSender,
+    mut open: impl FnMut(u64, f64) -> Result<source::Source, String>,
     mut emit: impl FnMut(VideoUpdate, &AtomicBool) -> bool + Send,
 ) {
     let mut duration: Option<f32> = None;
@@ -247,18 +306,24 @@ pub(super) fn decode_mp4(
         last_generation = generation;
         let stop = AtomicBool::new(false);
         let pending_clock = PendingAudioClock::new(&control, generation);
-        let Some(mut reader) = open() else {
-            eprintln!("MP4 media download failed");
-            return;
-        };
         let seek_time = (f32::from_bits(control.time.load(Ordering::Acquire)) - offset).max(0.0);
-        let mut demux = Mp4Demux::with_start_time(f64::from(seek_time)).unwrap();
+        let source::Source { mut reader, mut demux } = match open(generation, f64::from(seek_time)) {
+            Ok(source) => source,
+            Err(error) => {
+                if control.generation() != generation { continue 'restart; }
+                if !control.cancelled() { eprintln!("MP4 media startup failed: {error}"); }
+                return;
+            }
+        };
         let initial = loop {
             if control.cancelled() {
                 return;
             }
             if control.generation() != generation {
                 continue 'restart;
+            }
+            if demux.audio_index().is_some() || demux.video_index().is_some() {
+                break Vec::new();
             }
             let count = match reader.read(&mut bytes) {
                 Ok(count) => count,
@@ -283,15 +348,20 @@ pub(super) fn decode_mp4(
             }
         };
         let video_index = demux.video_index().cloned();
-        let audio_decoder = demux
-            .audio_index()
-            .and_then(|index| match Mp4AacDecoder::new(index) {
+        let audio_decoder = demux.audio_index().and_then(|index| {
+            let mut metadata = index.clone();
+            if demux.is_fragmented() {
+                // Fragment clocks describe the downloaded prefix, not EOF.
+                metadata.duration_ticks = 0;
+            }
+            match Mp4AacDecoder::new(&metadata) {
                 Ok(decoder) => Some(decoder),
                 Err(error) => {
                     eprintln!("MP4 AAC setup failed: {error:?}");
                     None
                 }
-            });
+            }
+        });
         if audio_decoder.is_some() {
             pending_clock.pin();
         } else if demux.audio_index().is_some() {
@@ -299,14 +369,19 @@ pub(super) fn decode_mp4(
         }
         let video_duration = video_index
             .as_ref()
+            .filter(|index| index.duration_ticks != 0)
             .map(|index| index.duration_ticks as f32 / index.timescale as f32);
         let audio_duration = demux
             .audio_index()
+            .filter(|index| index.duration_ticks != 0)
             .map(|index| index.duration_ticks as f32 / index.timescale as f32);
         duration = video_duration
             .into_iter()
             .chain(audio_duration)
             .reduce(f32::max);
+        if demux.is_fragmented() {
+            duration = None;
+        }
         if !metadata_sent {
             let config = demux
                 .audio_index()
@@ -327,6 +402,7 @@ pub(super) fn decode_mp4(
         let total = Arc::new(AtomicUsize::new(0));
         let (audio_tx, audio_rx) = mpsc::sync_channel(128);
         let (video_tx, video_rx) = mpsc::sync_channel(256);
+        let preview_prepared = AtomicBool::new(video_index.is_none());
         std::thread::scope(|scope| {
             let audio = scope.spawn(|| {
                 if let Some(decoder) = audio_decoder {
@@ -348,7 +424,7 @@ pub(super) fn decode_mp4(
             let video = scope.spawn(|| {
                 if let Some(index) = &video_index {
                     video_worker(
-                        &control, generation, offset, &stop, video_rx, index, &mut emit,
+                        &control, generation, offset, &stop, video_rx, index, &preview_prepared, &mut emit,
                     );
                 }
             });
@@ -372,9 +448,9 @@ pub(super) fn decode_mp4(
                                 continue;
                             }
                             if control.audio_disabled.load(Ordering::Acquire) {
-                                while packet.presentation_time as f32 / packet.timescale as f32
-                                    + offset
-                                    > control.time() + 1.0
+                                while initial_packet_needs_pacing(preview_prepared.load(Ordering::Acquire),
+                                    packet.presentation_time as f32 / packet.timescale as f32 + offset,
+                                    control.time())
                                     && active(&control, generation, &stop)
                                 {
                                     std::thread::sleep(POLL);
@@ -383,7 +459,22 @@ pub(super) fn decode_mp4(
                             if !active(&control, generation, &stop) {
                                 break 'demux;
                             }
-                            let Some(reservation) = Reservation::acquire(&total, packet.data.len())
+                            let mut reservation = Reservation::acquire(&total, packet.data.len());
+                            // Initial decode/reordering keeps its keyframe prefix within the same byte budget.
+                            while reservation.is_none() && !preview_prepared.load(Ordering::Acquire)
+                                && active(&control, generation, &stop)
+                            {
+                                if total.load(Ordering::Acquire) == 0 {
+                                    reservation = Reservation::acquire(&total, packet.data.len());
+                                    if reservation.is_some() { break; }
+                                    eprintln!("MP4 startup video packet exceeds queue byte budget");
+                                    stop.store(true, Ordering::Release);
+                                    break 'demux;
+                                }
+                                std::thread::sleep(POLL);
+                                reservation = Reservation::acquire(&total, packet.data.len());
+                            }
+                            let Some(reservation) = reservation
                             else {
                                 epoch = epoch.wrapping_add(1);
                                 need_key = true;
@@ -394,6 +485,15 @@ pub(super) fn decode_mp4(
                                 epoch,
                                 _reservation: reservation,
                             };
+                            if !preview_prepared.load(Ordering::Acquire) {
+                                if send(&video_tx, encoded, &control, generation, &stop) {
+                                    need_key = false;
+                                } else {
+                                    stop.store(true, Ordering::Release);
+                                    break 'demux;
+                                }
+                                continue;
+                            }
                             match video_tx.try_send(encoded) {
                                 Ok(()) => need_key = false,
                                 Err(_) => {
@@ -444,10 +544,41 @@ pub(super) fn decode_mp4(
             }
             drop(audio_tx);
             drop(video_tx);
-            if stop.load(Ordering::Acquire) { pending_clock.release(); }
+            if stop.load(Ordering::Acquire) {
+                pending_clock.release();
+            }
             audio.join().expect("MP4 audio worker panicked");
             video.join().expect("MP4 video worker panicked");
         });
+        if demux.is_fragmented() && !stop.load(Ordering::Acquire) {
+            duration = demux
+                .video_index()
+                .map(|index| index.duration_ticks as f32 / index.timescale as f32)
+                .into_iter()
+                .chain(
+                    demux
+                        .audio_index()
+                        .map(|index| index.duration_ticks as f32 / index.timescale as f32),
+                )
+                .filter(|duration| *duration > 0.0)
+                .reduce(f32::max);
+            let config = demux
+                .audio_index()
+                .and_then(|index| AacConfig::parse(&index.audio_specific_config).ok());
+            if !emit(
+                VideoUpdate::Metadata(MediaMetadata {
+                    presentation_size: None,
+                    duration,
+                    width: video_index.as_ref().map(|index| index.width),
+                    height: video_index.as_ref().map(|index| index.height),
+                    sample_rate: config.as_ref().map(|config| config.sample_rate),
+                    channels: config.as_ref().map(|config| config.channels),
+                }),
+                &stop,
+            ) {
+                return;
+            }
+        }
         if control.cancelled() || stop.load(Ordering::Acquire) {
             return;
         }
@@ -473,5 +604,19 @@ pub(super) fn decode_mp4(
             }
             std::thread::sleep(POLL);
         }
+    }
+}
+
+#[cfg(test)]
+mod startup_packet_tests {
+    use super::*;
+
+    #[test]
+    fn initial_video_packet_preparation_ignores_frozen_clock_until_preview() {
+        assert!(!initial_packet_needs_pacing(false, 9.0, 0.0));
+        assert!(!initial_packet_needs_pacing(false, 67.0, 60.0));
+        assert!(initial_packet_needs_pacing(true, 9.0, 0.0));
+        assert!(!initial_packet_needs_pacing(true, 1.0, 0.0));
+        assert!(!initial_packet_needs_pacing(true, 60.5, 60.0));
     }
 }

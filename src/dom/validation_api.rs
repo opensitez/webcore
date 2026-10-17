@@ -3,6 +3,15 @@
 use crate::html::validity::ValidityState;
 use crate::types::Document;
 
+#[derive(Clone, Debug)]
+pub(crate) struct ValidationReport {
+    pub node_id: u32,
+    pub message: String,
+    value: String,
+    checked: bool,
+    value_dirty: bool,
+}
+
 // ─── Constraint validation — HTML §4.10.19 ──────────────────────────────────
 impl Document {
     /// `element.willValidate` — whether the element is a candidate for
@@ -260,52 +269,84 @@ impl Document {
     /// messages, so a `checkValidity` that only returned a bool would be
     /// answering the question and skipping the mechanism.
     pub fn check_validity(&mut self, id: u32) -> bool {
-        if self.tag_name(id) == Some("form") {
-            let mut all_valid = true;
-            for control in self.form_elements(id) {
-                if !self.check_validity(control) {
-                    all_valid = false;
-                }
-            }
-            return all_valid;
+        self.validate_controls(id, false).0
+    }
+
+    fn validate_controls(&mut self, id: u32, interactive: bool) -> (bool, Option<u32>) {
+        let controls = if self.tag_name(id) == Some("form") { self.form_elements(id) } else { vec![id] };
+        let mut valid = true;
+        let mut first = None;
+        for control in controls {
+            if !self.will_validate(control) || self.validity(control).valid() { continue; }
+            valid = false;
+            let unhandled = self.fire_invalid_event(control);
+            // Handlers may remove, disable or repair a failing control. Reporting
+            // must use the post-event state without dispatching invalid twice.
+            if interactive && unhandled && first.is_none()
+                && self.will_validate(control) && !self.validity(control).valid()
+            { first = Some(control); }
         }
-        if !self.will_validate(id) {
-            return true;
-        }
-        if self.validity(id).valid() {
-            return true;
-        }
-        self.fire_invalid_event(id);
-        false
+        (valid, first)
     }
 
     /// `element.reportValidity()`.
     ///
-    /// Same answer as `checkValidity`, plus "report the problems to the user".
-    /// Reporting is the host's job — there is no built-in bubble here — so the
-    /// element is focused, which is the part of the spec's reporting steps a
-    /// layout engine owns.
+    /// Same answer as `checkValidity`, plus engine-owned focus and a transient
+    /// validation overlay for the first uncanceled failing control.
     pub fn report_validity(&mut self, id: u32) -> bool {
-        let valid = self.check_validity(id);
-        if !valid {
-            let target = if self.tag_name(id) == Some("form") {
-                self.form_elements(id)
-                    .into_iter()
-                    .find(|c| self.will_validate(*c) && !self.validity(*c).valid())
-            } else {
-                Some(id)
-            };
-            if let Some(t) = target {
-                self.focus(t);
+        self.dismiss_validation_report();
+        let (valid, target) = self.validate_controls(id, true);
+        if let Some(target) = target {
+            self.focus(target);
+            let message = self.validation_message(target);
+            if self.focused_box == target && !message.is_empty() {
+                self.validation_report = Some(ValidationReport {
+                    node_id: target, message, value: self.value(target),
+                    checked: self.checked(target), value_dirty: self.value_is_dirty(target),
+                });
+                self.validation_report_changed();
             }
         }
         valid
     }
 
-    fn fire_invalid_event(&mut self, id: u32) {
+    fn fire_invalid_event(&mut self, id: u32) -> bool {
         // `invalid` does not bubble and IS cancelable (HTML §4.10.19.3).
         let mut event = crate::dom::events::DomEvent::new("invalid", id);
         self.dispatch_event(&mut event);
+        !event.default_prevented()
+    }
+
+    fn validation_report_changed(&mut self) {
+        self.validation_report_dirty = true;
+        if let Some(wake) = &self.validation_report_wake { wake(); }
+    }
+
+    pub fn dismiss_validation_report(&mut self) -> bool {
+        if self.validation_report.take().is_none() { return false; }
+        self.validation_report_changed();
+        true
+    }
+
+    pub(crate) fn validation_report(&self) -> Option<&ValidationReport> {
+        let report = self.validation_report.as_ref()?;
+        (self.focused_box == report.node_id && self.will_validate(report.node_id)
+            && self.value(report.node_id) == report.value && self.checked(report.node_id) == report.checked
+            && self.value_is_dirty(report.node_id) == report.value_dirty
+            && self.validation_message(report.node_id) == report.message)
+            .then_some(report)
+    }
+
+    pub(crate) fn take_validation_report_update(&mut self) -> bool {
+        self.validation_report_update_pending();
+        std::mem::take(&mut self.validation_report_dirty)
+    }
+
+    pub(crate) fn validation_report_update_pending(&mut self) -> bool {
+        if self.validation_report.is_some() && self.validation_report().is_none() {
+            self.dismiss_validation_report();
+        }
+        self.validation_report_dirty
     }
 
     /// Disabled, or inside a disabled `<fieldset>` that is not shielding it
@@ -341,21 +382,7 @@ impl Document {
 
     /// Whether `readonly` has any effect on this input's type.
     fn readonly_applies(&self, id: u32) -> bool {
-        matches!(
-            self.input_type(id).as_str(),
-            "text"
-                | "search"
-                | "url"
-                | "tel"
-                | "email"
-                | "password"
-                | "date"
-                | "month"
-                | "week"
-                | "time"
-                | "datetime-local"
-                | "number"
-        )
+        crate::html::forms::input_readonly_applies(&self.input_type(id))
     }
 
     /// A `<select required>` is missing a value when its selected option is

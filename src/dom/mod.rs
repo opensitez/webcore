@@ -762,6 +762,7 @@ pub struct TextRange {
 
 /// Toggle `font-weight: bold` on the inline runs that overlap `range`.
 pub fn toggle_bold(b: &mut WebCore, range: &TextRange) {
+    let mut changed = false;
     let was_bold = b
         .layout
         .inline_runs
@@ -776,12 +777,18 @@ pub fn toggle_bold(b: &mut WebCore, range: &TextRange) {
             } else {
                 FontWeight::Bold
             };
+            run.metrics = None;
+            changed = true;
         }
+    }
+    if changed {
+        mark_layout_dirty(b);
     }
 }
 
 /// Toggle `font-style: italic` on the inline runs that overlap `range`.
 pub fn toggle_italic(b: &mut WebCore, range: &TextRange) {
+    let mut changed = false;
     let was_italic = b
         .layout
         .inline_runs
@@ -796,7 +803,12 @@ pub fn toggle_italic(b: &mut WebCore, range: &TextRange) {
             } else {
                 FontStyle::Italic
             };
+            run.metrics = None;
+            changed = true;
         }
+    }
+    if changed {
+        mark_layout_dirty(b);
     }
 }
 
@@ -834,19 +846,31 @@ pub fn toggle_strikethrough(b: &mut WebCore, range: &TextRange) {
 
 /// Set font size (in px) on overlapping runs.
 pub fn set_font_size(b: &mut WebCore, range: &TextRange, size_px: f32) {
+    let mut changed = false;
     for run in &mut b.layout.inline_runs {
         if run.text_offset < range.end && run.text_offset + run.length > range.start {
             run.style.font_size = CssLength::Px(size_px);
+            run.metrics = None;
+            changed = true;
         }
+    }
+    if changed {
+        mark_layout_dirty(b);
     }
 }
 
 /// Set font family on overlapping runs.
 pub fn set_font_family(b: &mut WebCore, range: &TextRange, family: &str) {
+    let mut changed = false;
     for run in &mut b.layout.inline_runs {
         if run.text_offset < range.end && run.text_offset + run.length > range.start {
             run.style.font_family = family.to_string();
+            run.metrics = None;
+            changed = true;
         }
+    }
+    if changed {
+        mark_layout_dirty(b);
     }
 }
 
@@ -2004,17 +2028,7 @@ fn find_node_offset_mut(
 /// elements when the document-level editor is otherwise read-only.
 pub fn is_in_contenteditable_by_id(node: &WebCore, target_id: u32) -> bool {
     fn walk(node: &WebCore, target: u32, inherited: bool) -> Option<bool> {
-        let editable = match node.attributes.get("contenteditable").map(String::as_str) {
-            Some(value)
-                if value.is_empty()
-                    || value.eq_ignore_ascii_case("true")
-                    || value.eq_ignore_ascii_case("plaintext-only") =>
-            {
-                true
-            }
-            Some(value) if value.eq_ignore_ascii_case("false") => false,
-            _ => inherited,
-        };
+        let editable = crate::html::forms::content_editable_override(&node.attributes).unwrap_or(inherited);
         if node.node_id == target {
             return Some(editable);
         }

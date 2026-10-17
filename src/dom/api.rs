@@ -16,9 +16,207 @@
 use crate::css::apply_property;
 use crate::dom::arena::NodeId;
 use crate::types::{
-    Document, Overflow, Rect, ScrollSnapContext, WebCore, snapped_scroll_x, snapped_scroll_y,
-    snapped_viewport_scroll_x, snapped_viewport_scroll_y,
+    Document, Overflow, Position, Rect, ScrollSnapContext, TransformCtx, WebCore, snapped_scroll_x,
+    snapped_scroll_y, snapped_viewport_scroll_x, snapped_viewport_scroll_y,
 };
+
+#[cfg(test)]
+mod split_client_rect_source_tests {
+    use super::*;
+    use crate::types::{ClientRectSource, Display};
+
+    fn fixture(body: &str, extra: &str) -> Document {
+        let mut renderer = crate::Renderer::from_font_system(
+            crate::layout::inline_layout::cache_test_font_system(false));
+        let mut doc = crate::parse_html(&format!("<style>body{{margin:0;font:16px/20px 'Rune Cache Fixture'}}#host{{width:300px}}#block{{height:30px}}{extra}</style><div id=host><span id=owner>Before{body}After</span></div>"));
+        let engine = renderer.layout_engine();
+        engine.viewport_h = 600.0;
+        engine.layout(&mut doc, 640.0);
+        doc.rebuild_node_index();
+        doc
+    }
+
+    #[test]
+    fn split_client_rect_source_child_transform_and_relative_position_apply_once() {
+        let doc = fixture("<div id=block></div>",
+            "#host{transform:translate(11px,13px)}#block{position:relative;left:7px;top:5px;transform:translate(17px,19px)}");
+        let owner = doc.get_element_by_id("owner").unwrap();
+        let block = doc.get_element_by_id("block").unwrap();
+        let raw = doc.get_node(block).unwrap().layout.border_rect;
+        let expected = Rect::new(raw.x + 28.0, raw.y + 32.0, raw.w, raw.h);
+        assert_eq!(doc.get_client_rects(block), vec![expected]);
+        let rects = doc.get_client_rects(owner);
+        assert!(rects.contains(&expected), "child and ancestor translations: {rects:?}");
+        assert!(!rects.contains(&Rect::new(raw.x + 11.0, raw.y + 13.0, raw.w, raw.h)));
+        assert!(!rects.contains(&Rect::new(expected.x + 7.0, expected.y + 5.0, raw.w, raw.h)),
+            "relative offsets are already resolved into the raw rectangle");
+    }
+
+    #[test]
+    fn split_client_rect_source_multiple_fragments_transform_before_union() {
+        let mut doc = fixture("<div id=block></div>",
+            "#host{transform:translate(11px,13px)}#block{transform:rotate(30deg);transform-origin:0 0}");
+        let owner = doc.get_element_by_id("owner").unwrap();
+        let block = doc.get_element_by_id("block").unwrap();
+        let raw = doc.get_node(block).unwrap().layout.border_rect;
+        let fragments = vec![Rect::new(raw.x, raw.y, 30.0, 10.0),
+            Rect::new(raw.x + 80.0, raw.y + 40.0, 20.0, 15.0)];
+        doc.find_webcore_mut(block).unwrap().layout.box_fragments = fragments.clone();
+        let transform = doc.client_rect_transform(block).unwrap();
+        let expected: Vec<_> = fragments.into_iter().map(|rect|
+            crate::types::transformed_rect(rect, transform)).collect();
+        let actual = doc.get_client_rects(owner);
+        assert!(actual.windows(expected.len()).any(|window| window == expected.as_slice()),
+            "every full-box fragment must retain its own transformed bounds: {actual:?}");
+    }
+
+    #[test]
+    fn split_client_rect_source_table_grid_and_caption_have_independent_transforms() {
+        let doc = fixture("<table id=table><caption id=caption>Caption</caption><tr><td>Cell</td></tr></table>",
+            "#host{transform:translate(11px,13px)}table{transform:translate(17px,19px)}caption{transform:translate(5px,7px)}");
+        let owner = doc.get_element_by_id("owner").unwrap();
+        let table = doc.get_element_by_id("table").unwrap();
+        let caption = doc.get_element_by_id("caption").unwrap();
+        let expected = doc.get_client_rects(table);
+        assert!(expected.len() >= 2, "grid and caption are separate boxes");
+        assert!(expected.contains(&doc.get_client_rects(caption)[0]));
+        let actual = doc.get_client_rects(owner);
+        assert!(actual.windows(expected.len()).any(|window| window == expected.as_slice()),
+            "table wrapper must not replace its grid/caption boxes: {actual:?}");
+    }
+
+    #[test]
+    fn split_client_rect_source_anonymous_inline_expansion_preserves_border_edges() {
+        let mut doc = fixture("<div id=block></div>", "#host{transform:translate(11px,13px)}");
+        let owner = doc.get_element_by_id("owner").unwrap();
+        let mut inline = WebCore::new("span");
+        inline.node_id = u32::MAX;
+        std::sync::Arc::make_mut(&mut inline.style).display = Display::Inline;
+        inline.layout.box_fragments = vec![Rect::new(20.0, 30.0, 40.0, 10.0),
+            Rect::new(20.0, 50.0, 30.0, 10.0)];
+        inline.layout.resolved_pad_left = 3.0;
+        inline.layout.resolved_pad_right = 5.0;
+        inline.layout.resolved_border_top = 2.0;
+        let expected = vec![Rect::new(28.0, 41.0, 43.0, 12.0),
+            Rect::new(31.0, 61.0, 35.0, 12.0)];
+        let mut anonymous = WebCore::new("anonymous-block");
+        anonymous.node_id = 0;
+        anonymous.children.push(inline);
+        let node = doc.find_webcore_mut(owner).unwrap();
+        node.children = vec![anonymous];
+        node.layout.client_rect_publication = Some(Box::new(crate::types::InlineClientRectPublication { sources: Some(vec![ClientRectSource::DescendantBox {
+            path: vec![0].into_boxed_slice(), expected_node_id: 0,
+        }].into_boxed_slice()), ..Default::default() }));
+        doc.rebuild_node_index();
+        assert_eq!(doc.get_client_rects(owner), expected);
+    }
+
+    #[test]
+    fn split_client_rect_source_transform_uses_physical_path_for_duplicate_ids() {
+        let mut doc = fixture("<div id=block></div>", "#host{transform:translate(11px,13px)}");
+        let owner = doc.get_element_by_id("owner").unwrap();
+        let block = doc.get_element_by_id("block").unwrap();
+        let mut first = doc.get_node(block).unwrap().clone();
+        let mut second = first.clone();
+        first.layout.border_rect = Rect::new(20.0, 30.0, 40.0, 10.0);
+        second.layout.border_rect = Rect::new(80.0, 90.0, 50.0, 15.0);
+        crate::css::apply_property(std::sync::Arc::make_mut(&mut first.style), "transform", "translate(3px,5px)");
+        crate::css::apply_property(std::sync::Arc::make_mut(&mut second.style), "transform", "translate(7px,9px)");
+        let node = doc.find_webcore_mut(owner).unwrap();
+        node.children = vec![first, second];
+        node.layout.client_rect_publication = Some(Box::new(crate::types::InlineClientRectPublication { sources: Some((0..2).map(|index| ClientRectSource::DescendantBox {
+            path: vec![index].into_boxed_slice(), expected_node_id: block,
+        }).collect::<Vec<_>>().into_boxed_slice()), ..Default::default() }));
+        doc.rebuild_node_index();
+        assert_eq!(doc.get_client_rects(owner), vec![Rect::new(34.0, 48.0, 40.0, 10.0),
+            Rect::new(98.0, 112.0, 50.0, 15.0)]);
+    }
+
+    #[test]
+    fn split_client_rect_source_anonymous_expansion_uses_nested_split_provenance() {
+        let mut doc = fixture("<div id=block></div>", "#host{transform:translate(11px,13px)}");
+        let owner = doc.get_element_by_id("owner").unwrap();
+        let expected = doc.get_client_rects(owner);
+        assert!(expected.len() >= 3);
+        let mut nested = doc.get_node(owner).unwrap().clone();
+        nested.node_id = u32::MAX;
+        let mut anonymous = WebCore::new("anonymous-block");
+        anonymous.node_id = 0;
+        anonymous.children.push(nested);
+        let node = doc.find_webcore_mut(owner).unwrap();
+        node.children = vec![anonymous];
+        node.layout.client_rect_publication = Some(Box::new(crate::types::InlineClientRectPublication { sources: Some(vec![ClientRectSource::DescendantBox {
+            path: vec![0].into_boxed_slice(), expected_node_id: 0,
+        }].into_boxed_slice()), ..Default::default() }));
+        doc.rebuild_node_index();
+        assert_eq!(doc.get_client_rects(owner), expected);
+    }
+
+    #[test]
+    fn split_client_rect_source_scroll_offsets_are_not_applied_twice() {
+        let mut doc = fixture("<div id=block></div>",
+            "#host{height:40px;overflow:auto;transform:translate(11px,13px)}#block{transform:translate(17px,19px)}");
+        let owner = doc.get_element_by_id("owner").unwrap();
+        let host = doc.get_element_by_id("host").unwrap();
+        let block = doc.get_element_by_id("block").unwrap();
+        doc.find_webcore_mut(host).unwrap().layout.scroll_top = 9.0;
+        doc.scroll_y = 7.0;
+        let raw = doc.get_node(block).unwrap().layout.border_rect;
+        let expected = Rect::new(raw.x + 28.0, raw.y + 16.0, raw.w, raw.h);
+        assert_eq!(doc.get_client_rects(block), vec![expected]);
+        assert!(doc.get_client_rects(owner).contains(&expected));
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    static INSERTION_RANGE_SIBLING_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+mod insertion_range_work_tests {
+    use super::*;
+
+    #[test]
+    fn streamed_insertions_skip_unused_range_sibling_work() {
+        let mut doc = crate::parse_html("<div id=host></div>");
+        let host = doc.get_element_by_id("host").unwrap();
+        INSERTION_RANGE_SIBLING_VISITS.with(|visits| visits.set(0));
+        for _ in 0..64 {
+            let child = doc.create_element("span");
+            doc.append_child(host, child);
+        }
+        let first = doc.first_child(host).unwrap();
+        for _ in 0..16 {
+            let child = doc.create_element("b");
+            doc.insert_before(host, child, first);
+        }
+        assert_eq!(doc.child_nodes(host).len(), 80);
+        INSERTION_RANGE_SIBLING_VISITS.with(|visits| assert_eq!(visits.get(), 0));
+    }
+
+    #[test]
+    fn range_offsets_still_update_and_suppression_skips_sibling_work() {
+        let mut doc = crate::parse_html("<div id=host><i></i><b></b><span></span></div>");
+        let host = doc.get_element_by_id("host").unwrap();
+        let first = doc.first_child(host).unwrap();
+        let range = doc.create_range();
+        assert!(doc.range_set_start(range, host, 1));
+        assert!(doc.range_set_end(range, host, 2));
+        INSERTION_RANGE_SIBLING_VISITS.with(|visits| visits.set(0));
+        let child = doc.create_element("em");
+        doc.insert_before(host, child, first);
+        assert_eq!(doc.range_start_offset(range), Some(2));
+        assert_eq!(doc.range_end_offset(range), Some(3));
+        INSERTION_RANGE_SIBLING_VISITS.with(|visits| assert_eq!(visits.get(), 3));
+        doc.suppress_range_updates = true;
+        let child = doc.create_element("strong");
+        doc.insert_before(host, child, first);
+        assert_eq!(doc.range_start_offset(range), Some(2));
+        assert_eq!(doc.range_end_offset(range), Some(3));
+        INSERTION_RANGE_SIBLING_VISITS.with(|visits| assert_eq!(visits.get(), 3));
+    }
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MediaQueryList {
@@ -26,8 +224,90 @@ pub struct MediaQueryList {
     pub matches: bool,
 }
 
+/// CSSOM View request behavior; `instant` is not a CSS property value.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ScrollBehavior {
+    #[default]
+    Auto,
+    Instant,
+    Smooth,
+}
+
+impl ScrollBehavior {
+    fn is_smooth(self, computed: crate::types::ScrollBehavior) -> bool {
+        self == Self::Smooth
+            || (self == Self::Auto && computed == crate::types::ScrollBehavior::Smooth)
+    }
+}
+
+/// CSSOM View `ScrollToOptions`, shared by scrollTo and scrollBy.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct ScrollToOptions {
+    pub left: Option<f32>,
+    pub top: Option<f32>,
+    pub behavior: ScrollBehavior,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SmoothScrollUpdate {
+    pub viewport_changed: bool,
+    pub element_changed: bool,
+}
+
 #[cfg(test)]
 mod indexed_mutation_tests {
+    #[test]
+    fn details_open_attribute_incremental_matches_full_cascade() {
+        let html = "<style>section:has(details[open]){color:red}details:open + aside{background:blue}details:closed > summary{color:green}details::before{content:attr(open)}aside:nth-child(2 of :is(details[open],aside)){padding-left:9px}</style><section id=ancestor><details id=d><summary id=s>Title</summary><p id=body>Body</p></details><aside id=sibling>Sibling</aside></section><div id=unrelated><p>Untouched</p></div>";
+        let mut doc = crate::parse_html(html);
+        let mut oracle = crate::parse_html(html);
+        let mut engine = crate::layout::LayoutEngine::new();
+        let mut full = crate::layout::LayoutEngine::new();
+        engine.layout(&mut doc, 400.0);
+        full.layout(&mut oracle, 400.0);
+        let d = doc.get_element_by_id("d").unwrap();
+        let od = oracle.get_element_by_id("d").unwrap();
+        let unrelated = doc.get_element_by_id("unrelated").unwrap();
+        let unchanged = doc.get_node(unrelated).unwrap().style.clone();
+        for open in [true, false, true] {
+            if open {
+                doc.set_attribute(d, "open", "expanded");
+                oracle.set_attribute(od, "open", "expanded");
+            } else {
+                doc.remove_attribute(d, "open");
+                oracle.remove_attribute(od, "open");
+            }
+            assert!(!doc.style_dirty, "open={open}: attribute mutation must stay incremental");
+            assert!(doc.native_state_dirty);
+            assert!(!doc.get_node(unrelated).unwrap().cascade_dirty);
+            oracle.style_dirty = true;
+            engine.layout(&mut doc, 400.0);
+            full.layout(&mut oracle, 400.0);
+            for name in ["ancestor", "d", "s", "body", "sibling", "unrelated"] {
+                let actual = doc.get_node(doc.get_element_by_id(name).unwrap()).unwrap();
+                let expected = oracle.get_node(oracle.get_element_by_id(name).unwrap()).unwrap();
+                assert_eq!(actual.style.as_ref(), expected.style.as_ref(), "{name} open={open}");
+                assert_eq!(actual.layout.border_rect, expected.layout.border_rect, "{name} open={open}");
+            }
+            assert!(std::sync::Arc::ptr_eq(&unchanged, &doc.get_node(unrelated).unwrap().style));
+        }
+    }
+
+    #[test]
+    fn details_open_attribute_preserves_pending_global_and_scoped_work() {
+        for css in ["", "@scope (section){details[open]{color:red}}",
+            "@container (width > 1px){details[open]{color:red}}"] {
+            let mut doc = crate::parse_html(&format!("<style>{css}</style><section><details id=d><summary>Title</summary></details></section>"));
+            crate::layout::LayoutEngine::new().layout(&mut doc, 400.0);
+            let d = doc.get_element_by_id("d").unwrap();
+            if css.is_empty() { doc.style_dirty = true; }
+            doc.set_attribute(d, "open", "");
+            assert!(doc.style_dirty, "{css}: preserve full invalidation");
+            doc.remove_attribute(d, "open");
+            assert!(doc.style_dirty);
+        }
+    }
+
     #[test]
     fn appended_node_index_falls_back_after_sibling_insert() {
         let mut doc = crate::html::parse_html(
@@ -475,12 +755,17 @@ impl Document {
         if id == 0 || !self.arena.is_alive(NodeId(id)) {
             return;
         }
+        if self.arena.get(NodeId(id)).text == data {
+            return;
+        }
         self.arena.get_mut(NodeId(id)).text = data.to_string();
         if let Some(node) = self.find_webcore_mut(id) {
             node.text = data.to_string();
             node.layout.layout_dirty = true;
             node.layout.intrinsic_dirty = true;
         }
+        self.style_dirty = true;
+        self.sync_dynamic_style_sheets();
     }
 
     /// `CharacterData.length` — in UTF-16 code units, which is what every
@@ -750,6 +1035,13 @@ impl Document {
     /// `focused_box` to decide which control receives typing, so setting it IS
     /// focusing.
     pub fn focus(&mut self, id: u32) {
+        let mut ancestor = self.scroll_into_view_parent(id);
+        while ancestor != 0 && !crate::dom::events::is_document_target(ancestor) {
+            if self.find_webcore(ancestor).is_some_and(WebCore::has_css_replacement_image) {
+                return;
+            }
+            ancestor = self.scroll_into_view_parent(ancestor);
+        }
         // ⛔ The first refusal in this crate. An inert subtree cannot take
         // focus, and Chrome's answer when it refuses is that `activeElement`
         // stays exactly where it was — focus does NOT fall back to the nearest
@@ -1406,7 +1698,7 @@ impl Document {
     /// classes, in tree order. Space-separated, and an empty list matches
     /// nothing.
     pub fn get_elements_by_class_name(&self, names: &str) -> Vec<u32> {
-        let wanted: Vec<&str> = names.split_whitespace().collect();
+        let wanted: Vec<&str> = names.split_ascii_whitespace().collect();
         if wanted.is_empty() {
             return Vec::new();
         }
@@ -1840,12 +2132,12 @@ impl Document {
         }
 
         let custom_nodes = self.custom_subtree_ids(child_id);
-        if self.is_connected(child_id) {
+        if !custom_nodes.is_empty() && self.is_connected(child_id) {
             self.custom_disconnected(&custom_nodes);
         }
 
         // Where the node is about to land, for the live-range hook below.
-        let insert_index = self.child_nodes(parent_id).len();
+        let insert_index = self.insertion_range_index(parent_id, None);
 
         // Update arena
         let arena_parent = self
@@ -1891,9 +2183,14 @@ impl Document {
             path.push(index as u32);
             self.node_index.insert(child_id, path);
         }
-        self.ranges_after_insert(parent_id, insert_index);
+        if appended_index.is_some() {
+            self.style_dirty = true;
+        }
+        if let Some(index) = insert_index {
+            self.ranges_after_insert(parent_id, index);
+        }
         self.sync_dynamic_style_sheets();
-        if self.is_connected(child_id) {
+        if !custom_nodes.is_empty() && self.is_connected(child_id) {
             self.custom_connected(&custom_nodes);
         }
     }
@@ -1914,15 +2211,11 @@ impl Document {
         }
 
         let custom_nodes = self.custom_subtree_ids(child_id);
-        if self.is_connected(child_id) {
+        if !custom_nodes.is_empty() && self.is_connected(child_id) {
             self.custom_disconnected(&custom_nodes);
         }
 
-        let insert_index = self
-            .child_nodes(parent_id)
-            .iter()
-            .position(|c| *c == reference_id)
-            .unwrap_or(0);
+        let insert_index = self.insertion_range_index(parent_id, Some(reference_id));
 
         // Update arena
         let arena_parent = self
@@ -1953,12 +2246,26 @@ impl Document {
             parent.layout.layout_dirty = true;
             parent.layout.intrinsic_dirty = true;
             parent.has_dirty_layout_descendant = true;
+            self.style_dirty = true;
         }
-        self.ranges_after_insert(parent_id, insert_index);
+        if let Some(index) = insert_index {
+            self.ranges_after_insert(parent_id, index);
+        }
         self.sync_dynamic_style_sheets();
-        if self.is_connected(child_id) {
+        if !custom_nodes.is_empty() && self.is_connected(child_id) {
             self.custom_connected(&custom_nodes);
         }
+    }
+
+    fn insertion_range_index(&self, parent: u32, before: Option<u32>) -> Option<usize> {
+        if self.ranges.is_empty() || self.suppress_range_updates {
+            return None;
+        }
+        let children = self.child_nodes(parent);
+        #[cfg(test)]
+        INSERTION_RANGE_SIBLING_VISITS.with(|visits| visits.set(visits.get() + children.len()));
+        Some(before.map_or(children.len(), |id|
+            children.iter().position(|child| *child == id).unwrap_or(0)))
     }
 
     /// Remove a child from its parent. The node is dropped from the WebCore tree
@@ -1967,8 +2274,8 @@ impl Document {
         if child_id == 0 {
             return;
         }
-        let was_connected = self.is_connected(child_id);
         let custom_nodes = self.custom_subtree_ids(child_id);
+        let was_connected = !custom_nodes.is_empty() && self.is_connected(child_id);
         // Get parent before removing
         let parent_id = self
             .arena
@@ -2003,6 +2310,7 @@ impl Document {
         // the map `append_child` and `insert_before` already look in.
         if let Some(detached) = self.detach_webcore(child_id) {
             self.pending_nodes.insert(child_id, detached);
+            self.style_dirty = true;
         }
         // Mark parent dirty for layout
         if parent_id != 0 {
@@ -2025,6 +2333,8 @@ impl Document {
         }
         let key = &self.fold_name(key);
         let old_value = self.get_attribute(id, key);
+        let details_change = (key == "open" && self.tag_name(id) == Some("details"))
+            .then(|| crate::css::capture_details_open_change(self));
         self.arena.set_attribute(NodeId(id), key, value);
         let mut canvas_resized = None;
         if let Some(node) = self.find_webcore_mut(id) {
@@ -2074,6 +2384,7 @@ impl Document {
         if let Some((w, h)) = canvas_resized {
             self.set_canvas_size(id, w, h);
         }
+        self.sync_svg_attribute(id, key, Some(value));
         // "If an option element in the list of options asks for a reset, then
         // run that select element's selectedness setting algorithm" — the
         // second half of the `selected` rule above, which only the PARENT can
@@ -2084,7 +2395,11 @@ impl Document {
                 self.notify_select_changed(select);
             }
         }
-        self.style_dirty = true;
+        if let Some(change) = details_change {
+            crate::css::finish_details_open_change(self, id, change);
+        } else {
+            self.style_dirty = true;
+        }
         if key == "media" && self.dynamic_style_slots.contains_key(&id) {
             self.sync_dynamic_style_sheets();
         }
@@ -2124,6 +2439,8 @@ impl Document {
         }
         let key = &self.fold_name(key);
         let old_value = self.get_attribute(id, key);
+        let details_change = (key == "open" && self.tag_name(id) == Some("details"))
+            .then(|| crate::css::capture_details_open_change(self));
         self.arena.remove_attribute(NodeId(id), key);
         if let Some(node) = self.find_webcore_mut(id) {
             node.attributes.remove(key);
@@ -2143,12 +2460,27 @@ impl Document {
                 }
             }
         }
-        self.style_dirty = true;
+        self.sync_svg_attribute(id, key, None);
+        if let Some(change) = details_change {
+            crate::css::finish_details_open_change(self, id, change);
+        } else {
+            self.style_dirty = true;
+        }
         if key == "media" && self.dynamic_style_slots.contains_key(&id) {
             self.sync_dynamic_style_sheets();
         }
         if old_value.is_some() {
             self.custom_attribute_changed(id, key, old_value.as_deref(), None);
+        }
+    }
+
+    /// Keep scalar attributes in the native SVG tree aligned with its DOM projection.
+    fn sync_svg_attribute(&mut self, id: u32, key: &str, value: Option<&str>) {
+        let Some(path) = self.find_webcore(id).and_then(|node| node.svg_tree_path.clone()) else { return; };
+        let Some(owner) = find_svg_owner_for_node_mut(&mut self.root, id) else { return; };
+        let Some(document) = owner.svg_document.as_mut() else { return; };
+        if let Some(node) = document.root.at_path_mut(&path) {
+            node.set_attribute(crate::svg::source::html_svg_attribute_name(key), value);
         }
     }
 
@@ -2259,7 +2591,7 @@ impl Document {
             return;
         }
         let current = self.get_attribute(id, "class").unwrap_or_default();
-        if current.split_whitespace().any(|c| c == class) {
+        if current.split_ascii_whitespace().any(|c| c == class) {
             return;
         }
         let new_val = if current.is_empty() {
@@ -2276,7 +2608,7 @@ impl Document {
             return;
         }
         let current = self.get_attribute(id, "class").unwrap_or_default();
-        let new_val: Vec<&str> = current.split_whitespace().filter(|&c| c != class).collect();
+        let new_val: Vec<&str> = current.split_ascii_whitespace().filter(|&c| c != class).collect();
         let joined = new_val.join(" ");
         if joined.is_empty() {
             self.remove_attribute(id, "class");
@@ -2303,7 +2635,7 @@ impl Document {
         }
         self.get_attribute(id, "class")
             .as_deref()
-            .map(|c| c.split_whitespace().any(|cl| cl == class))
+            .map(|c| c.split_ascii_whitespace().any(|cl| cl == class))
             .unwrap_or(false)
     }
 
@@ -2321,10 +2653,44 @@ impl Document {
         {
             return;
         }
+        // Check the declaration before replacing its previous inline value.
+        // Empty assignments remove it; custom properties retain arbitrary tokens.
+        if !prop_lower.starts_with("--") && !value.trim().is_empty() {
+            let (value, _) = split_important_suffix(value);
+            if !crate::css::parser::declaration_is_valid(&prop_lower, &value) {
+                return;
+            }
+        }
         let changes_background = matches!(prop_lower.as_str(), "background" | "background-image");
         let previous_background_image =
             changes_background.then(|| self.get_style_property(id, "background-image"));
         let current = self.get_attribute(id, "style").unwrap_or_default();
+        if let Some(longhand) = crate::css::break_property_longhand(&prop_lower) {
+            let (value, important) = split_important_suffix(value);
+            let mut props = parse_inline_style(&current);
+            let existing = props.iter().position(|decl|
+                crate::css::break_property_longhand(&decl.name) == Some(longhand));
+            if value.is_empty() {
+                props.retain(|decl| crate::css::break_property_longhand(&decl.name) != Some(longhand));
+            } else {
+                let normalized = crate::css::break_cssom_value(&prop_lower, &value, false);
+                let decl = InlineStyleDecl {
+                    name: if normalized.is_some() { longhand.into() } else { prop_lower },
+                    value: normalized.unwrap_or(value),
+                    important,
+                };
+                if let Some(index) = existing {
+                    if props[index + 1..].iter().any(|decl| decl.name == "all") {
+                        props.remove(index);
+                        props.push(decl);
+                    } else {
+                        props[index] = decl;
+                    }
+                } else { props.push(decl); }
+            }
+            self.set_attribute(id, "style", &serialize_inline_style(&props));
+            return;
+        }
         let mut props = parse_inline_style(&current);
         // CSSOM §6.7.2: `setProperty(prop, "")` REMOVES the declaration. It
         // used to store the empty string, which serialized as a malformed
@@ -2336,6 +2702,12 @@ impl Document {
             if let Some(longhands) = inline_shorthand_longhands(&prop_lower) {
                 props.retain(|decl| !longhands.contains(&decl.name.as_str()));
             }
+        } else if let Some(names) = definition_shorthand_longhands(&prop_lower)
+            && crate::css::apply::value_needs_substitution(value)
+        {
+            props.retain(|decl| decl.name != prop_lower && !names.contains(&decl.name.as_str()));
+            let (value, important) = split_important_suffix(value);
+            props.push(InlineStyleDecl { name: prop_lower, value, important });
         } else if let Some(expanded) = expand_inline_shorthand(&prop_lower, value) {
             props.retain(|decl| {
                 decl.name != prop_lower
@@ -2361,8 +2733,12 @@ impl Document {
         if previous_background_image
             .is_some_and(|before| before != self.get_style_property(id, "background-image"))
         {
+            let background = self.get_style_property(id, "background-image").unwrap_or_else(|| "none".into());
             if let Some(node) = self.find_webcore_mut(id) {
                 node.bg_image_data = None;
+                let mut next = (*node.style).clone();
+                crate::css::apply_property(&mut next, "background-image", &background);
+                node.svg_background_sources.retain(|source| source.matches_source(&next));
             }
         }
     }
@@ -2371,6 +2747,16 @@ impl Document {
     pub fn get_style_property(&self, id: u32, prop: &str) -> Option<String> {
         let style_attr = self.get_attribute(id, "style")?;
         let prop_lower = prop.to_ascii_lowercase();
+        if is_definition_property(&prop_lower) {
+            return definition_inline_value(&parse_inline_style(&style_attr), &prop_lower).map(|(value, _)| value);
+        }
+        if let Some(longhand) = crate::css::break_property_longhand(&prop_lower) {
+            let decl = parse_inline_style(&style_attr).into_iter().find(|decl|
+                crate::css::break_property_longhand(&decl.name) == Some(longhand))?;
+            if decl.name == prop_lower { return Some(decl.value); }
+            return Some(crate::css::break_cssom_value(&decl.name, &decl.value,
+                prop_lower.starts_with("page-break-")).unwrap_or_default());
+        }
         parse_inline_style(&style_attr)
             .into_iter()
             .find(|decl| decl.name == prop_lower)
@@ -2381,9 +2767,15 @@ impl Document {
     pub fn get_style_property_priority(&self, id: u32, prop: &str) -> Option<String> {
         let style_attr = self.get_attribute(id, "style")?;
         let prop_lower = prop.to_ascii_lowercase();
+        if is_definition_property(&prop_lower) {
+            return definition_inline_value(&parse_inline_style(&style_attr), &prop_lower)
+                .map(|(_, important)| if important { "important".into() } else { String::new() });
+        }
         parse_inline_style(&style_attr)
             .into_iter()
-            .find(|decl| decl.name == prop_lower)
+            .find(|decl| decl.name == prop_lower
+                || crate::css::break_property_longhand(&prop_lower).is_some_and(|longhand|
+                    crate::css::break_property_longhand(&decl.name) == Some(longhand)))
             .map(|decl| {
                 if decl.important {
                     "important".to_string()
@@ -2404,7 +2796,8 @@ impl Document {
     pub fn style_property_item(&self, id: u32, index: usize) -> Option<String> {
         self.get_attribute(id, "style")
             .and_then(|style| parse_inline_style(&style).into_iter().nth(index))
-            .map(|decl| decl.name)
+            .map(|decl| crate::css::break_property_longhand(&decl.name)
+                .map(str::to_owned).unwrap_or(decl.name))
     }
 
     /// Remove a CSS property from the element's inline style.
@@ -2414,13 +2807,24 @@ impl Document {
         }
         let current = self.get_attribute(id, "style").unwrap_or_default();
         let prop_lower = prop.to_ascii_lowercase();
-        let mut removed = None;
+        let break_longhand = crate::css::break_property_longhand(&prop_lower);
+        let grid_longhands = definition_shorthand_longhands(&prop_lower);
+        let mut removed = is_definition_property(&prop_lower)
+            .then(|| self.get_style_property(id, &prop_lower)).flatten();
         let props: Vec<InlineStyleDecl> = parse_inline_style(&current)
             .into_iter()
             .filter(|decl| {
-                if decl.name == prop_lower {
+                if decl.name == prop_lower || grid_longhands.is_some_and(|names| names.contains(&decl.name.as_str()))
+                    || break_longhand.is_some_and(|longhand|
+                    crate::css::break_property_longhand(&decl.name) == Some(longhand)) {
                     if removed.is_none() {
-                        removed = Some(decl.value.clone());
+                        removed = Some(if break_longhand.is_some() {
+                            if decl.name == prop_lower { decl.value.clone() }
+                            else {
+                                crate::css::break_cssom_value(&decl.name, &decl.value,
+                                    prop_lower.starts_with("page-break-")).unwrap_or_default()
+                            }
+                        } else { decl.value.clone() });
                     }
                     false
                 } else {
@@ -2509,7 +2913,10 @@ impl Document {
         // Costs nothing on the overwhelmingly common path: no transform, no
         // work. Only the element's OWN transform is composed — an ancestor's
         // is not, which is a further step.
-        if node.style.transform.is_empty() || node.style.transform == "none" {
+        if !node.transform_applies()
+            || node.style.transform.is_empty()
+            || node.style.transform == "none"
+        {
             return Some(rect);
         }
         let m = crate::renderer::display_list_builder::compute_transform_matrix(
@@ -2542,11 +2949,161 @@ impl Document {
 
     /// Get the bounding rect of a node (border box in viewport coordinates).
     pub fn get_bounding_client_rect(&self, id: u32) -> Option<Rect> {
-        self.bounding_border_rect_document(id).map(|mut rect| {
-            rect.x -= self.scroll_x;
-            rect.y -= self.scroll_y;
-            rect
-        })
+        let mut first = None;
+        let mut bounds: Option<Rect> = None;
+        let valid = self.for_each_client_rect(id, |rect| {
+            first.get_or_insert(rect);
+            if rect.w > 0.0 && rect.h > 0.0 {
+                bounds = Some(match bounds {
+                    None => rect,
+                    Some(previous) => {
+                        let x = previous.x.min(rect.x);
+                        let y = previous.y.min(rect.y);
+                        Rect::new(
+                            x,
+                            y,
+                            previous.right().max(rect.right()) - x,
+                            previous.bottom().max(rect.bottom()) - y,
+                        )
+                    }
+                });
+            }
+        });
+        valid.then(|| bounds.or(first).unwrap_or_default())
+    }
+
+    pub(crate) fn client_rect_transform(&self, id: u32) -> Option<tiny_skia::Transform> {
+        let (transform, has_sticky) = self.client_rect_transform_pass(id, &[]);
+        if !has_sticky {
+            return transform;
+        }
+        self.client_rect_transform_pass(id, &self.client_rect_sticky_offsets(id))
+            .0
+    }
+
+    fn client_rect_transform_pass(
+        &self,
+        id: u32,
+        sticky_offsets: &[(u32, (f32, f32))],
+    ) -> (Option<tiny_skia::Transform>, bool) {
+        let mut sticky_offsets = sticky_offsets.iter().rev().peekable();
+        let mut current = id;
+        let nodes = std::iter::from_fn(|| {
+            if current == 0 || crate::dom::events::is_document_target(current) { return None; }
+            let node = self.get_node(current).or_else(|| self.find_webcore(current))?;
+            current = self.scroll_into_view_parent(current);
+            Some(node)
+        });
+        let result = self.client_rect_transform_nodes(nodes, |node| {
+            if sticky_offsets.peek().is_some_and(|(id, _)| *id == node.node_id) {
+                sticky_offsets.next().map(|(_, offset)| *offset)
+            } else { None }
+        });
+        if !crate::dom::events::is_document_target(current) { return (None, false); }
+        result
+    }
+
+    fn client_rect_transform_nodes<'a>(
+        &self, nodes: impl Iterator<Item = &'a WebCore>,
+        mut sticky_offset: impl FnMut(&WebCore) -> Option<(f32, f32)>,
+    ) -> (Option<tiny_skia::Transform>, bool) {
+        let mut has_sticky = false;
+        let mut transform = tiny_skia::Transform::identity();
+        let mut first = true;
+        let mut out_of_flow = None;
+        let root_font_px = self.root_font_px();
+        for node in nodes {
+            if node.used_display() == crate::types::Display::None
+                || (first && node.used_display() == crate::types::Display::Contents)
+                || (!first && node.has_css_replacement_image())
+            {
+                return (None, false);
+            }
+            if node.used_display() == crate::types::Display::Contents {
+                first = false;
+                continue;
+            }
+            has_sticky |= node.style.position == Position::Sticky;
+            let captured = match out_of_flow {
+                Some(Position::Fixed) => {
+                    crate::layout::establishes_fixed_positioned_containing_block(node)
+                }
+                Some(Position::Absolute) => {
+                    crate::layout::establishes_positioned_containing_block(node)
+                }
+                _ => false,
+            };
+            if captured {
+                out_of_flow = None;
+            }
+            // Scroll offsets affect descendants, not the scrolling box itself.
+            // Out-of-flow descendants skip intervening non-containing scrollers.
+            if !first && out_of_flow.is_none() {
+                transform = tiny_skia::Transform::from_translate(
+                    -node.layout.scroll_left,
+                    -node.layout.scroll_top,
+                )
+                .pre_concat(transform);
+            }
+            let transform_context = TransformCtx {
+                font_px: node.style.font_size_px(root_font_px, root_font_px),
+                root_font_px,
+                viewport_w: self.viewport_w,
+                viewport_h: self.viewport_h,
+            };
+            let sampled_matrix = self.animation_overrides.get(&node.node_id)
+                .and_then(|samples| crate::renderer::animation_transform_matrix(node, samples, &transform_context));
+            if let Some([a, b, c, d, e, f]) = sampled_matrix.or_else(|| {
+                (node.transform_applies() && node.style.has_transform()).then(||
+                    crate::renderer::display_list_builder::compute_transform_matrix(
+                        &node.style,
+                        &crate::types::transform_reference_rect(node),
+                        &transform_context,
+                    ))
+            }) {
+                transform = tiny_skia::Transform::from_row(a, b, c, d, e, f).pre_concat(transform);
+            }
+            if let Some((x, y)) = sticky_offset(node) {
+                if out_of_flow.is_none() {
+                    transform = tiny_skia::Transform::from_translate(x, y).pre_concat(transform);
+                }
+            }
+            if out_of_flow.is_none()
+                && matches!(node.style.position, Position::Fixed | Position::Absolute)
+            {
+                out_of_flow = Some(node.style.position);
+            }
+            first = false;
+        }
+        if out_of_flow != Some(Position::Fixed) {
+            transform = tiny_skia::Transform::from_translate(-self.scroll_x, -self.scroll_y)
+                .pre_concat(transform);
+        }
+        (Some(transform), has_sticky)
+    }
+
+    pub(crate) fn client_rect_sticky_offsets(&self, id: u32) -> Vec<(u32, (f32, f32))> {
+        let mut current = id;
+        let mut ancestors = Vec::new();
+        while current != 0 && !crate::dom::events::is_document_target(current) {
+            let Some(node) = self
+                .get_node(current)
+                .or_else(|| self.find_webcore(current))
+            else {
+                break;
+            };
+            ancestors.push(node);
+            current = self.scroll_into_view_parent(current);
+        }
+        let mut context = crate::renderer::display_list_builder::StickyGeometryContext::new(self);
+        let mut offsets = Vec::new();
+        for node in ancestors.into_iter().rev() {
+            let offset = context.enter(node);
+            if node.style.position == Position::Sticky {
+                offsets.push((node.node_id, offset));
+            }
+        }
+        offsets
     }
 
     /// Get the offset width (border box width).
@@ -2579,6 +3136,9 @@ impl Document {
 
     /// `element.clientWidth` — padding box width, excluding borders.
     pub fn client_width(&self, id: u32) -> f32 {
+        if self.cssom_viewport_client_owner(id) {
+            return self.viewport_w;
+        }
         self.find_webcore(id)
             .map(|node| {
                 let (left, right) = node.scrollbar_gutter_widths();
@@ -2589,6 +3149,9 @@ impl Document {
 
     /// `element.clientHeight` — padding box height, excluding borders.
     pub fn client_height(&self, id: u32) -> f32 {
+        if self.cssom_viewport_client_owner(id) {
+            return self.viewport_h;
+        }
         self.raw_padding_rect_document(id)
             .map(|r| r.h)
             .unwrap_or(0.0)
@@ -2596,6 +3159,12 @@ impl Document {
 
     /// `element.scrollTop`.
     pub fn element_scroll_top(&self, id: u32) -> f32 {
+        if id == self.root.node_id && self.cssom_quirks_mode() {
+            return 0.0;
+        }
+        if self.cssom_viewport_scroll_owner(id) {
+            return self.scroll_y;
+        }
         self.find_webcore(id)
             .map(|node| node.layout.scroll_top)
             .unwrap_or(0.0)
@@ -2603,6 +3172,12 @@ impl Document {
 
     /// `element.scrollLeft`.
     pub fn element_scroll_left(&self, id: u32) -> f32 {
+        if id == self.root.node_id && self.cssom_quirks_mode() {
+            return 0.0;
+        }
+        if self.cssom_viewport_scroll_owner(id) {
+            return self.scroll_x;
+        }
         self.find_webcore(id)
             .map(|node| node.layout.scroll_left)
             .unwrap_or(0.0)
@@ -2610,6 +3185,11 @@ impl Document {
 
     /// `element.scrollWidth`.
     pub fn element_scroll_width(&self, id: u32) -> f32 {
+        if (id == self.root.node_id && !self.cssom_quirks_mode())
+            || self.cssom_quirks_body_axes(id).is_some_and(|axes| !axes.0)
+        {
+            return self.cached_scroll_width().max(self.viewport_w);
+        }
         self.find_webcore(id)
             .map(|node| node.layout.scroll_width)
             .unwrap_or(0.0)
@@ -2617,21 +3197,112 @@ impl Document {
 
     /// `element.scrollHeight`.
     pub fn element_scroll_height(&self, id: u32) -> f32 {
+        if (id == self.root.node_id && !self.cssom_quirks_mode())
+            || self.cssom_quirks_body_axes(id).is_some_and(|axes| !axes.1)
+        {
+            return self.cached_scroll_height().max(self.viewport_h);
+        }
         self.find_webcore(id)
             .map(|node| node.layout.scroll_height)
             .unwrap_or(0.0)
     }
 
-    /// `element.scrollTo(x, y)`.
-    pub fn element_scroll_to(&mut self, id: u32, x: f32, y: f32) {
-        self.element_scroll_to_impl(id, x, y, false);
+    fn cssom_quirks_mode(&self) -> bool {
+        self.quirks == crate::html::doctype::QuirksMode::Quirks
     }
 
-    fn element_scroll_to_impl(&mut self, id: u32, x: f32, y: f32, relative: bool) {
-        let max_x = (self.element_scroll_width(id) - self.client_width(id)).max(0.0);
-        let max_y = (self.element_scroll_height(id) - self.client_height(id)).max(0.0);
-        let old_x = self.element_scroll_left(id);
-        let old_y = self.element_scroll_top(id);
+    /// Potentially scrollable body axes, as defined by CSSOM View section 2.
+    fn cssom_quirks_body_axes(&self, id: u32) -> Option<(bool, bool)> {
+        if !self.cssom_quirks_mode() {
+            return None;
+        }
+        let body = self.root.effective_children().iter().find(|node| node.tag == "body")?;
+        if body.node_id != id {
+            return None;
+        }
+        let has_box = !matches!(body.used_display(), crate::types::Display::None | crate::types::Display::Contents)
+            && self.root.used_display() != crate::types::Display::None;
+        let scrollable = |value| !matches!(value, Overflow::Visible | Overflow::Clip);
+        Some((
+            has_box && scrollable(self.root.style.overflow_x) && scrollable(body.style.overflow_x),
+            has_box && scrollable(self.root.style.overflow_y) && scrollable(body.style.overflow_y),
+        ))
+    }
+
+    pub(crate) fn cssom_viewport_scroll_owner(&self, id: u32) -> bool {
+        (id == self.root.node_id && !self.cssom_quirks_mode())
+            || self.cssom_quirks_body_axes(id).is_some_and(|axes| !axes.0 || !axes.1)
+    }
+
+    fn cssom_viewport_client_owner(&self, id: u32) -> bool {
+        if !((id == self.root.node_id && !self.cssom_quirks_mode())
+            || self.cssom_quirks_body_axes(id).is_some())
+        {
+            return false;
+        }
+        self.find_webcore(id).is_some_and(|node| {
+            !matches!(node.used_display(), crate::types::Display::None | crate::types::Display::Contents)
+                && self.root.used_display() != crate::types::Display::None
+        })
+    }
+
+    /// `element.scrollTo(x, y)`.
+    pub fn element_scroll_to(&mut self, id: u32, x: f32, y: f32) {
+        self.element_scroll_to_impl(id, x, y, false, ScrollBehavior::Auto);
+    }
+
+    /// `element.scrollTo(options)`; omitted axes retain their current offsets.
+    pub fn element_scroll_to_with_options(&mut self, id: u32, options: ScrollToOptions) {
+        self.element_scroll_to_impl(
+            id,
+            options.left.unwrap_or_else(|| self.element_scroll_left(id)),
+            options.top.unwrap_or_else(|| self.element_scroll_top(id)),
+            false,
+            options.behavior,
+        );
+    }
+
+    fn element_scroll_to_impl(
+        &mut self,
+        id: u32,
+        x: f32,
+        y: f32,
+        relative: bool,
+        behavior: ScrollBehavior,
+    ) {
+        if id == self.root.node_id && self.cssom_quirks_mode() {
+            return;
+        }
+        if self.cssom_viewport_scroll_owner(id) {
+            self.viewport_scroll_to_impl(ScrollToOptions {
+                left: Some(x), top: Some(y), behavior,
+            }, self.viewport_w, self.viewport_h, relative);
+            return;
+        }
+        if Self::viewport_overflow_body(&self.root) == Some(id) {
+            return;
+        }
+        self.scroll_box_to_impl(id, x, y, relative, behavior);
+    }
+
+    fn scroll_box_to_impl(&mut self, id: u32, x: f32, y: f32, relative: bool, behavior: ScrollBehavior) {
+        let Some(node) = self.find_webcore(id) else { return; };
+        if matches!(node.used_display(), crate::types::Display::None | crate::types::Display::Contents) {
+            return;
+        }
+        let overflow = node.used_overflow();
+        let scrollable = Overflow::allows_programmatic_scroll;
+        if !scrollable(overflow.0) && !scrollable(overflow.1) {
+            return;
+        }
+        let max_x = if scrollable(overflow.0) {
+            (node.layout.scroll_width - node.scrollport_content_width()).max(0.0)
+        } else { 0.0 };
+        let max_y = if scrollable(overflow.1) {
+            (node.layout.scroll_height - node.layout.content_rect.h).max(0.0)
+        } else { 0.0 };
+        let old_x = node.layout.scroll_left;
+        let old_y = node.layout.scroll_top;
         let target_x = if x.is_finite() {
             x.clamp(0.0, max_x)
         } else {
@@ -2651,18 +3322,20 @@ impl Document {
             let before_x = if relative { old_x } else { target_x };
             let before_y = if relative { old_y } else { target_y };
             (
-                snapped_scroll_x(node, before_x, target_x, context),
-                snapped_scroll_y(node, before_y, target_y, context),
+                snapped_scroll_x(node, before_x, target_x, context).clamp(0.0, max_x),
+                snapped_scroll_y(node, before_y, target_y, context).clamp(0.0, max_y),
             )
         });
+        // CSSOM View aborts the previous scroll before testing the new target.
+        // Otherwise an instant or same-position request can later jump back.
+        crate::types::abort_smooth_scroll_for(&mut self.smooth_scrolls, id);
         let smooth = self
             .find_webcore(id)
-            .is_some_and(|node| node.style.scroll_behavior == crate::types::ScrollBehavior::Smooth);
+            .is_some_and(|node| behavior.is_smooth(node.style.scroll_behavior));
         if smooth {
-            if (target_x - old_x).abs() <= 0.01 && (target_y - old_y).abs() <= 0.01 {
+            if target_x == old_x && target_y == old_y {
                 return;
             }
-            self.smooth_scrolls.retain(|s| s.element_id != id);
             self.smooth_scrolls.push(crate::types::SmoothScrollState {
                 element_id: id,
                 start_x: old_x,
@@ -2671,6 +3344,7 @@ impl Document {
                 target_y,
                 start_time: std::time::Instant::now(),
                 duration: std::time::Duration::from_millis(250),
+                phase: crate::types::ScrollMotionPhase::Animation,
             });
             self.note_scroll_action(id);
             self.needs_animation_frame = true;
@@ -2680,51 +3354,91 @@ impl Document {
             node.layout.scroll_left = target_x;
             node.layout.scroll_top = target_y;
         }
-        if (self.element_scroll_left(id) - old_x).abs() > 0.01
-            || (self.element_scroll_top(id) - old_y).abs() > 0.01
+        if self.find_webcore(id).is_some_and(|node|
+            node.layout.scroll_left != old_x || node.layout.scroll_top != old_y)
         {
             self.note_scroll_action(id);
-            let mut event = crate::dom::events::DomEvent::new("scroll", id);
-            self.dispatch_dom_event(&mut event);
+            self.queue_scroll_event(id);
         }
     }
 
     /// `element.scrollBy(dx, dy)`.
     pub fn element_scroll_by(&mut self, id: u32, dx: f32, dy: f32) {
-        let x = self.element_scroll_left(id) + dx;
-        let y = self.element_scroll_top(id) + dy;
-        self.element_scroll_to_impl(id, x, y, true);
+        self.element_scroll_by_with_options(
+            id,
+            ScrollToOptions {
+                left: Some(dx),
+                top: Some(dy),
+                behavior: ScrollBehavior::Auto,
+            },
+        );
+    }
+
+    /// `element.scrollBy(options)`; omitted axes contribute zero displacement.
+    pub fn element_scroll_by_with_options(&mut self, id: u32, options: ScrollToOptions) {
+        let x =
+            self.element_scroll_left(id) + options.left.filter(|v| v.is_finite()).unwrap_or(0.0);
+        let y = self.element_scroll_top(id) + options.top.filter(|v| v.is_finite()).unwrap_or(0.0);
+        self.element_scroll_to_impl(id, x, y, true, options.behavior);
     }
 
     /// Programmatic viewport scroll. Honors root `scroll-behavior:smooth`.
     pub fn viewport_scroll_to(&mut self, x: f32, y: f32, viewport_w: f32, viewport_h: f32) -> bool {
+        self.viewport_scroll_to_with_options(
+            ScrollToOptions {
+                left: Some(x),
+                top: Some(y),
+                behavior: ScrollBehavior::Auto,
+            },
+            viewport_w,
+            viewport_h,
+        )
+    }
+
+    /// `window.scrollTo(options)`, using the same frame-ticked scroll scheduler.
+    pub fn viewport_scroll_to_with_options(
+        &mut self,
+        options: ScrollToOptions,
+        viewport_w: f32,
+        viewport_h: f32,
+    ) -> bool {
+        self.viewport_scroll_to_impl(options, viewport_w, viewport_h, false)
+    }
+
+    fn viewport_scroll_to_impl(
+        &mut self,
+        options: ScrollToOptions,
+        viewport_w: f32,
+        viewport_h: f32,
+        relative: bool,
+    ) -> bool {
         let doc_h = self.cached_scroll_height();
         let doc_w = self.cached_scroll_width();
         let old_x = self.scroll_x;
         let old_y = self.scroll_y;
+        let x = options.left.unwrap_or(old_x);
+        let y = options.top.unwrap_or(old_y);
+        let x = if x.is_finite() { x } else { 0.0 };
+        let y = if y.is_finite() { y } else { 0.0 };
         let target_x = x.max(0.0).min((doc_w - viewport_w).max(0.0));
-        let target_y = if self.viewport_y_scroll_locked() {
-            self.scroll_y
-        } else {
-            y.max(0.0).min((doc_h - viewport_h).max(0.0))
-        };
+        // Hidden viewport overflow suppresses user scrolling, not CSSOM scrolling.
+        // Viewport-propagated clip is interpreted as hidden (Overflow 3 section 3.3).
+        let target_y = y.max(0.0).min((doc_h - viewport_h).max(0.0));
         let context = ScrollSnapContext {
             viewport_w,
             viewport_h,
             root_font_px: self.root_font_px(),
         };
+        let before_x = if relative { old_x } else { target_x };
+        let before_y = if relative { old_y } else { target_y };
         let target_x =
-            snapped_viewport_scroll_x(&self.root, target_x, target_x, doc_w, target_y, context);
-        let target_y = if self.viewport_y_scroll_locked() {
-            target_y
-        } else {
-            snapped_viewport_scroll_y(&self.root, target_y, target_y, doc_h, target_x, context)
-        };
-        if (target_x - old_x).abs() <= 0.01 && (target_y - old_y).abs() <= 0.01 {
+            snapped_viewport_scroll_x(&self.root, before_x, target_x, doc_w, target_y, context);
+        let target_y = snapped_viewport_scroll_y(&self.root, before_y, target_y, doc_h, target_x, context);
+        crate::types::abort_smooth_scroll_for(&mut self.smooth_scrolls, 0);
+        if target_x == old_x && target_y == old_y {
             return false;
         }
-        if self.root.style.scroll_behavior == crate::types::ScrollBehavior::Smooth {
-            self.smooth_scrolls.retain(|s| s.element_id != 0);
+        if options.behavior.is_smooth(self.root.style.scroll_behavior) {
             self.smooth_scrolls.push(crate::types::SmoothScrollState {
                 element_id: 0,
                 start_x: old_x,
@@ -2733,6 +3447,7 @@ impl Document {
                 target_y,
                 start_time: std::time::Instant::now(),
                 duration: std::time::Duration::from_millis(250),
+                phase: crate::types::ScrollMotionPhase::Animation,
             });
             self.note_scroll_action(0);
             self.needs_animation_frame = true;
@@ -2741,58 +3456,113 @@ impl Document {
         self.scroll_x = target_x;
         self.scroll_y = target_y;
         self.note_scroll_action(0);
-        self.fire_window_event("scroll");
+        self.queue_scroll_event(0);
         true
     }
 
-    pub fn tick_smooth_scrolls(&mut self, now: std::time::Instant) {
+    /// `window.scrollBy(options)`; nonfinite displacements normalize to zero.
+    pub fn viewport_scroll_by_with_options(
+        &mut self,
+        options: ScrollToOptions,
+        viewport_w: f32,
+        viewport_h: f32,
+    ) -> bool {
+        self.viewport_scroll_to_impl(
+            ScrollToOptions {
+                left: Some(self.scroll_x + options.left.filter(|v| v.is_finite()).unwrap_or(0.0)),
+                top: Some(self.scroll_y + options.top.filter(|v| v.is_finite()).unwrap_or(0.0)),
+                behavior: options.behavior,
+            },
+            viewport_w,
+            viewport_h,
+            true,
+        )
+    }
+
+    pub fn tick_smooth_scrolls(&mut self, now: std::time::Instant) -> SmoothScrollUpdate {
         if self.smooth_scrolls.is_empty() {
-            return;
+            return SmoothScrollUpdate::default();
         }
-        let mut remaining = Vec::with_capacity(self.smooth_scrolls.len());
-        let mut scrolled = Vec::new();
-        for state in std::mem::take(&mut self.smooth_scrolls) {
+        let mut states = std::mem::take(&mut self.smooth_scrolls);
+        let mut update = SmoothScrollUpdate::default();
+        states.retain_mut(|state| {
+            if let crate::types::ScrollMotionPhase::WheelGesture { origin_x, origin_y } = state.phase {
+                if now < state.start_time { return true; }
+                let context = ScrollSnapContext { viewport_w: self.viewport_w,
+                    viewport_h: self.viewport_h, root_font_px: self.root_font_px() };
+                let before = (origin_x, origin_y);
+                let current = (state.start_x, state.start_y);
+                let target = if state.element_id == 0 {
+                    crate::types::user_scroll_snap_position(&self.root, before, current,
+                        Rect::new(0.0, 0.0, self.viewport_w, self.viewport_h),
+                        (self.cached_scroll_width() - self.viewport_w).max(0.0),
+                        (self.cached_scroll_height() - self.viewport_h).max(0.0), context, true)
+                } else if let Some(node) = self.find_webcore(state.element_id) {
+                    crate::types::user_scroll_snap_position(node, before, current, node.layout.padding_rect,
+                        (node.layout.scroll_width - node.scrollport_content_width()).max(0.0),
+                        (node.layout.scroll_height - node.layout.content_rect.h).max(0.0), context, true)
+                } else { return false; };
+                if target == current { return false; }
+                const SNAP_SETTLE_DURATION: std::time::Duration = std::time::Duration::from_millis(180);
+                state.target_x = target.0;
+                state.target_y = target.1;
+                state.start_time = now;
+                state.duration = SNAP_SETTLE_DURATION;
+                state.phase = crate::types::ScrollMotionPhase::Animation;
+            }
             let denom = state.duration.as_secs_f32().max(0.001);
-            let t = (now.duration_since(state.start_time).as_secs_f32() / denom).clamp(0.0, 1.0);
+            let t = (now
+                .saturating_duration_since(state.start_time)
+                .as_secs_f32()
+                / denom)
+                .clamp(0.0, 1.0);
             let eased = t * t * (3.0 - 2.0 * t);
-            let x = state.start_x + (state.target_x - state.start_x) * eased;
-            let y = state.start_y + (state.target_y - state.start_y) * eased;
+            // Avoid cancellation rounding at completion: CSSOM requires the
+            // completed position to be the requested target, not its estimate.
+            let (x, y) = if t == 1.0 {
+                (state.target_x, state.target_y)
+            } else {
+                (
+                    state.start_x + (state.target_x - state.start_x) * eased,
+                    state.start_y + (state.target_y - state.start_y) * eased,
+                )
+            };
             if state.element_id == 0 {
                 let old_x = self.scroll_x;
                 let old_y = self.scroll_y;
                 self.scroll_x = x;
                 self.scroll_y = y;
-                if (self.scroll_x - old_x).abs() > 0.01 || (self.scroll_y - old_y).abs() > 0.01 {
-                    scrolled.push(0);
+                if self.scroll_x != old_x || self.scroll_y != old_y {
+                    update.viewport_changed = true;
+                    self.note_scroll_action(0);
+                    self.queue_scroll_event(0);
                 }
             } else if let Some(node) = self.find_webcore_mut(state.element_id) {
+                let overflow = node.used_overflow();
+                let x = if overflow.0 == Overflow::Clip { 0.0 } else { x };
+                let y = if overflow.1 == Overflow::Clip { 0.0 } else { y };
                 let old_x = node.layout.scroll_left;
                 let old_y = node.layout.scroll_top;
                 node.layout.scroll_left = x;
                 node.layout.scroll_top = y;
-                if (node.layout.scroll_left - old_x).abs() > 0.01
-                    || (node.layout.scroll_top - old_y).abs() > 0.01
-                {
-                    scrolled.push(state.element_id);
+                if node.layout.scroll_left != old_x || node.layout.scroll_top != old_y {
+                    update.element_changed = true;
+                    self.note_scroll_action(state.element_id);
+                    self.queue_scroll_event(state.element_id);
                 }
-            }
-            if t < 1.0 {
-                remaining.push(state);
-            }
-        }
-        self.smooth_scrolls = remaining;
-        for id in scrolled {
-            self.note_scroll_action(id);
-            if id == 0 {
-                self.fire_window_event("scroll");
+                if overflow == (Overflow::Clip, Overflow::Clip) {
+                    return false;
+                }
             } else {
-                let mut event = crate::dom::events::DomEvent::new("scroll", id);
-                self.dispatch_dom_event(&mut event);
+                return false;
             }
-        }
+            t < 1.0
+        });
+        self.smooth_scrolls = states;
         if !self.smooth_scrolls.is_empty() {
             self.needs_animation_frame = true;
         }
+        update
     }
 
     /// `document.elementFromPoint(x, y)` — viewport coordinates to topmost element.
@@ -2800,23 +3570,18 @@ impl Document {
         if !x.is_finite() || !y.is_finite() || x < 0.0 || y < 0.0 {
             return None;
         }
-        crate::layout::hit_test::point_to_hit_scrolled(
-            &self.root,
-            (x + self.scroll_x, y + self.scroll_y),
-            (self.scroll_x, self.scroll_y),
-            0,
-        )
-        .map(|hit| hit.node_id)
+        self.pointer_hit((x + self.scroll_x, y + self.scroll_y), 0)
     }
 
     /// `window.matchMedia(query)`/`MediaQueryList.matches`.
     pub fn match_media(&self, query: &str) -> MediaQueryList {
         MediaQueryList {
             media: query.to_string(),
-            matches: crate::css::media_query::evaluate_media(
+            matches: crate::css::media_query::evaluate_media_for_device_pixel_ratio(
                 query,
                 self.viewport_w,
                 self.viewport_h,
+                self.device_pixel_ratio,
             ),
         }
     }
@@ -3302,13 +4067,349 @@ fn parse_inline_style(style: &str) -> Vec<InlineStyleDecl> {
             let colon = decl.find(':')?;
             let name = decl[..colon].trim().to_ascii_lowercase();
             let (value, important) = split_important_suffix(decl[colon + 1..].trim());
-            Some(InlineStyleDecl {
+            let mut declaration = InlineStyleDecl {
                 name,
                 value,
                 important,
-            })
+            };
+            if let Some(longhand) = crate::css::break_property_longhand(&declaration.name) {
+                if let Some(value) = crate::css::break_cssom_value(&declaration.name, &declaration.value, false) {
+                    declaration.name = longhand.into();
+                    declaration.value = value;
+                } else if !crate::css::parser::declaration_is_valid(&declaration.name, &declaration.value) {
+                    return None;
+                }
+            }
+            Some(declaration)
         })
-        .collect()
+        .flat_map(|declaration| {
+            if declaration.name == "text-decoration" {
+                if let Some(expanded) = crate::css::value_parse::decoration_inline_expansion(&declaration.value) {
+                    return expanded.into_iter().map(|(name, value)| InlineStyleDecl {
+                        name: name.into(), value, important: declaration.important,
+                    }).collect::<Vec<_>>();
+                }
+                return if crate::css::parser::declaration_is_valid(&declaration.name, &declaration.value) {
+                    vec![declaration]
+                } else { Vec::new() };
+            }
+            if is_scroll_spacing_pair_property(&declaration.name) {
+                if let Some(expanded) = expand_scroll_spacing_pair(&declaration.name, &declaration.value) {
+                    return expanded.into_iter().map(|(name, value)| InlineStyleDecl {
+                        name: name.into(), value, important: declaration.important,
+                    }).collect::<Vec<_>>();
+                }
+                return if crate::css::parser::declaration_is_valid(&declaration.name, &declaration.value) {
+                    vec![declaration]
+                } else { Vec::new() };
+            }
+            if let Some(expanded) = crate::dom::computed_style::expand_grid_shorthand(
+                &declaration.name, &declaration.value)
+            {
+                expanded.into_iter().map(|(name, value)| InlineStyleDecl {
+                    name: name.into(), value, important: declaration.important,
+                }).collect::<Vec<_>>()
+            } else {
+                let id = crate::css::properties::resolve(&declaration.name);
+                if let Some(expanded) = crate::css::box_alignment::inline_expansion(id, &declaration.value) {
+                    expanded.into_iter().map(|(name, value)| InlineStyleDecl {
+                        name: name.into(), value, important: declaration.important,
+                    }).collect()
+                } else if crate::css::box_alignment::is_property(id) {
+                    if let Some(parsed) = crate::css::box_alignment::parse(id, &declaration.value) {
+                        vec![InlineStyleDecl { value: parsed.value.serialize(), ..declaration }]
+                    } else if crate::css::parser::declaration_is_valid(&declaration.name, &declaration.value) {
+                        vec![declaration]
+                    } else { Vec::new() }
+                } else { vec![declaration] }
+            }
+        })
+        .fold(Vec::<InlineStyleDecl>::new(), |mut declarations, declaration| {
+            if is_definition_property(&declaration.name)
+                && definition_shorthand_longhands(&declaration.name).is_none() {
+                if let Some(index) = declarations.iter().position(|existing| existing.name == declaration.name) {
+                    if declaration.important || !declarations[index].important {
+                        declarations.remove(index);
+                        declarations.push(declaration);
+                    }
+                } else { declarations.push(declaration); }
+            } else if let Some(longhand) = crate::css::break_property_longhand(&declaration.name)
+                && let Some(index) = declarations.iter().position(|existing|
+                    crate::css::break_property_longhand(&existing.name) == Some(longhand))
+            {
+                if declaration.important || !declarations[index].important {
+                    // `all` is retained as a shorthand in the authored source;
+                    // a later winning longhand must stay after that reset.
+                    if declarations[index + 1..].iter().any(|decl| decl.name == "all") {
+                        declarations.remove(index);
+                        declarations.push(declaration);
+                    } else {
+                        declarations[index] = declaration;
+                    }
+                }
+            } else {
+                declarations.push(declaration);
+            }
+            declarations
+        })
+}
+
+#[cfg(test)]
+mod grid_cssom_integration_tests {
+    #[test]
+    fn grid_cssom_six_longhands_priority_removal_and_atomic_invalid_set() {
+        let mut doc = crate::parse_html("<div id=g style='gap:9px'></div>");
+        let id = doc.get_element_by_id("g").unwrap();
+        doc.set_style_property(id, "grid", "auto-flow dense 12px 24px / 80px 1fr !important");
+        for (name, value) in [("grid-template-rows", "none"), ("grid-template-columns", "80px 1fr"),
+            ("grid-template-areas", "none"), ("grid-auto-rows", "12px 24px"),
+            ("grid-auto-columns", "auto"), ("grid-auto-flow", "dense")]
+        {
+            assert_eq!(doc.get_style_property(id, name).as_deref(), Some(value), "{name}");
+            assert_eq!(doc.get_style_property_priority(id, name).as_deref(), Some("important"));
+        }
+        assert_eq!(doc.get_style_property_priority(id, "grid").as_deref(), Some("important"));
+        assert_eq!(doc.get_style_property(id, "grid").as_deref(), Some("auto-flow dense 12px 24px / 80px 1fr"));
+        let before = doc.get_attribute(id, "style");
+        doc.set_style_property(id, "grid", "auto-flow auto-flow / 30px");
+        assert_eq!(doc.get_attribute(id, "style"), before);
+        doc.set_style_property(id, "grid-template", "20px / 40px");
+        assert_eq!(doc.get_style_property(id, "grid-auto-rows").as_deref(), Some("12px 24px"));
+        assert_eq!(doc.get_style_property(id, "grid").as_deref(), Some(""));
+        assert_eq!(doc.remove_style_property(id, "grid-template").as_deref(), Some("20px / 40px"));
+        assert!(doc.get_style_property(id, "grid-template-rows").is_none());
+        doc.remove_style_property(id, "grid");
+        assert!(doc.get_style_property(id, "grid-auto-rows").is_none());
+        assert_eq!(doc.get_style_property(id, "gap").as_deref(), Some("9px"));
+    }
+
+    #[test]
+    fn grid_cssom_authored_order_wide_keywords_and_pending_shorthand() {
+        let mut doc = crate::parse_html("<div id=g style='grid-auto-rows:99px;grid:20px / 40px;grid-auto-rows:7px'></div>");
+        let id = doc.get_element_by_id("g").unwrap();
+        assert_eq!(doc.get_style_property(id, "grid-auto-rows").as_deref(), Some("7px"));
+        doc.set_style_property(id, "grid", "inherit");
+        for name in crate::dom::computed_style::GRID_LONGHANDS {
+            assert_eq!(doc.get_style_property(id, name).as_deref(), Some("inherit"));
+        }
+        assert_eq!(doc.get_style_property(id, "grid").as_deref(), Some("inherit"));
+        doc.set_style_property(id, "grid", "var(--tracks) !important");
+        assert_eq!(doc.get_style_property(id, "grid").as_deref(), Some("var(--tracks)"));
+        assert_eq!(doc.get_style_property(id, "grid-auto-rows").as_deref(), Some(""));
+        assert_eq!(doc.get_style_property_priority(id, "grid-auto-rows").as_deref(), Some("important"));
+    }
+}
+
+#[cfg(test)]
+mod scroll_spacing_cssom_tests {
+    use crate::types::{ComputedStyle, CssLength};
+
+    #[test]
+    fn scroll_spacing_cssom_pairs_expand_reconstruct_remove_and_reject_atomically() {
+        for property in ["scroll-padding-block", "scroll-padding-inline", "scroll-margin-block", "scroll-margin-inline"] {
+            let mut doc = crate::parse_html("<div id=s></div>");
+            let id = doc.get_element_by_id("s").unwrap();
+            let names = super::scroll_spacing_pair_longhands(property).unwrap();
+            doc.set_style_property(id, property, "1px 2px");
+            assert_eq!(doc.get_style_property(id, names[0]).as_deref(), Some("1px"));
+            assert_eq!(doc.get_style_property(id, names[1]).as_deref(), Some("2px"));
+            doc.set_style_property(id, names[0], "3px");
+            assert_eq!(doc.get_style_property(id, property).as_deref(), Some("3px 2px"));
+            let before = doc.get_attribute(id, "style").unwrap().to_owned();
+            doc.set_style_property(id, property, "4px invalid");
+            assert_eq!(doc.get_attribute(id, "style").unwrap(), before);
+            assert_eq!(doc.remove_style_property(id, property).as_deref(), Some("3px 2px"));
+            assert!(doc.get_style_property(id, names[0]).is_none());
+            assert!(doc.get_style_property(id, names[1]).is_none());
+            doc.set_style_property(id, property, "5px");
+            assert_eq!(doc.get_style_property(id, property).as_deref(), Some("5px"));
+            doc.set_style_property(id, property, "");
+            assert!(doc.get_style_property(id, names[0]).is_none());
+            assert!(doc.get_style_property(id, names[1]).is_none());
+        }
+    }
+
+    #[test]
+    fn scroll_spacing_cssom_authored_pairs_priority_and_wide_keywords() {
+        let mut doc = crate::parse_html("<div id=s style='scroll-margin-inline:1px 2px!important;scroll-margin-inline-start:9px'></div>");
+        let id = doc.get_element_by_id("s").unwrap();
+        assert_eq!(doc.get_style_property(id, "scroll-margin-inline").as_deref(), Some("1px 2px"));
+        assert_eq!(doc.get_style_property_priority(id, "scroll-margin-inline").as_deref(), Some("important"));
+        doc.set_style_property(id, "scroll-margin-inline-start", "3px");
+        assert_eq!(doc.get_style_property(id, "scroll-margin-inline").as_deref(), Some(""));
+        assert_eq!(doc.get_style_property_priority(id, "scroll-margin-inline").as_deref(), Some(""));
+        doc.set_style_property(id, "scroll-margin-inline", "inherit !important");
+        assert_eq!(doc.get_style_property(id, "scroll-margin-inline").as_deref(), Some("inherit"));
+        assert_eq!(doc.get_style_property(id, "scroll-margin-inline-end").as_deref(), Some("inherit"));
+        doc.set_style_property(id, "scroll-margin-inline-start", "initial !important");
+        assert_eq!(doc.get_style_property(id, "scroll-margin-inline").as_deref(), Some(""));
+        doc.set_style_property(id, "scroll-margin-inline", "unset");
+        assert_eq!(doc.get_style_property(id, "scroll-margin-inline").as_deref(), Some("unset"));
+    }
+
+    #[test]
+    fn scroll_spacing_cssom_pending_pairs_comments_and_longhand_override() {
+        let mut doc = crate::parse_html("<div id=s style='scroll-padding-block:var(--spacing)!important'></div>");
+        let id = doc.get_element_by_id("s").unwrap();
+        assert_eq!(doc.get_style_property(id, "scroll-padding-block").as_deref(), Some("var(--spacing)"));
+        assert_eq!(doc.get_style_property(id, "scroll-padding-block-start").as_deref(), Some(""));
+        assert_eq!(doc.get_style_property_priority(id, "scroll-padding-block-start").as_deref(), Some("important"));
+        doc.set_style_property(id, "scroll-padding-block-end", "3px !important");
+        assert_eq!(doc.get_style_property(id, "scroll-padding-block").as_deref(), Some(""));
+        assert_eq!(doc.get_style_property(id, "scroll-padding-block-end").as_deref(), Some("3px"));
+        doc.set_style_property(id, "scroll-padding-block", r"/*leading*/\61 uto/**/calc(2em + 10%)");
+        assert_eq!(doc.get_style_property(id, "scroll-padding-block-start").as_deref(), Some(r"\61 uto"));
+        assert_eq!(doc.get_style_property(id, "scroll-padding-block-end").as_deref(), Some("calc(2em + 10%)"));
+        doc.set_style_property(id, "scroll-padding-block", "var(--other)");
+        assert_eq!(doc.get_style_property(id, "scroll-padding-block").as_deref(), Some("var(--other)"));
+        assert_eq!(doc.remove_style_property(id, "scroll-padding-block").as_deref(), Some("var(--other)"));
+        assert!(doc.get_style_property(id, "scroll-padding-block-start").is_none());
+    }
+
+    #[test]
+    fn scroll_spacing_initial_auto_computed_reset_and_anchor_matches_zero() {
+        let defaults = ComputedStyle::default();
+        for value in [&defaults.scroll_padding_top, &defaults.scroll_padding_right,
+            &defaults.scroll_padding_bottom, &defaults.scroll_padding_left] {
+            assert_eq!(value, &CssLength::Auto);
+            assert_eq!(value.resolve_vp(16.0, 200.0, 16.0, 800.0, 200.0), 0.0);
+        }
+        let mut offsets = Vec::new();
+        for rule in ["", "scroll-padding:0", "scroll-padding:17px;scroll-padding:initial",
+            "scroll-padding-block:17px;scroll-padding-block:unset"] {
+            let html = format!("<style>html{{{rule}}}body{{margin:0}}#scroller{{height:80px;width:150px;overflow:auto;{rule}}}</style>\
+                <div style='height:300px'></div><div id=scroller><div style='height:160px'></div>\
+                <div id=target style='height:20px'></div><div style='height:200px'></div></div>\
+                <div style='height:500px'></div>");
+            let mut renderer = crate::Renderer::new();
+            let mut doc = renderer.load_html_vp(&html, 800.0, 200.0);
+            let target = doc.get_element_by_id("target").unwrap();
+            let scroller = doc.get_element_by_id("scroller").unwrap();
+            let expected = if rule == "scroll-padding:0" { "0px" } else { "auto" };
+            assert_eq!(doc.computed_style_property_current(scroller, "scroll-padding-top"), expected);
+            assert_eq!(doc.computed_style_property_current(scroller, "scroll-padding-block-start"), expected);
+            doc.scroll_into_view(target);
+            let actual = (doc.element_scroll_top(scroller), doc.scroll_y);
+            assert!((actual.0 - 160.0).abs() < 0.5, "{rule}: {actual:?}");
+            assert!((actual.1 - 300.0).abs() < 0.5, "{rule}: {actual:?}");
+            offsets.push(actual);
+        }
+        assert!(offsets.windows(2).all(|pair| pair[0] == pair[1]));
+    }
+
+    #[test]
+    fn scroll_spacing_cssom_adjacent_math_and_comments_keep_component_boundaries() {
+        for property in ["scroll-padding-block", "scroll-padding-inline", "scroll-margin-block", "scroll-margin-inline"] {
+            let mut doc = crate::parse_html("<div id=s></div>");
+            let id = doc.get_element_by_id("s").unwrap();
+            let names = super::scroll_spacing_pair_longhands(property).unwrap();
+            for value in ["calc(1px)calc(2px)", "calc(1px)/**/calc(2px)",
+                "/*leading*/calc(1px) /*between*/ calc(2px)/*trailing*/"] {
+                doc.set_style_property(id, property, value);
+                assert_eq!(doc.get_style_property(id, names[0]).as_deref(), Some("calc(1px)"), "{property}: {value}");
+                assert_eq!(doc.get_style_property(id, names[1]).as_deref(), Some("calc(2px)"), "{property}: {value}");
+                assert_eq!(doc.get_style_property(id, property).as_deref(), Some("calc(1px) calc(2px)"));
+            }
+            for value in ["calc(1px)calc(2px)calc(3px)", "calc(1px)/**/garbage",
+                "calc(1px)/**/calc(2)"] {
+                let before = doc.get_attribute(id, "style").unwrap().to_owned();
+                doc.set_style_property(id, property, value);
+                assert_eq!(doc.get_attribute(id, "style").unwrap(), before, "{property}: {value}");
+            }
+        }
+    }
+}
+
+fn scroll_spacing_pair_longhands(property: &str) -> Option<&'static [&'static str]> {
+    Some(match property {
+        "scroll-padding-block" => &["scroll-padding-block-start", "scroll-padding-block-end"],
+        "scroll-padding-inline" => &["scroll-padding-inline-start", "scroll-padding-inline-end"],
+        "scroll-margin-block" => &["scroll-margin-block-start", "scroll-margin-block-end"],
+        "scroll-margin-inline" => &["scroll-margin-inline-start", "scroll-margin-inline-end"],
+        _ => return None,
+    })
+}
+
+fn is_scroll_spacing_pair_property(property: &str) -> bool {
+    use crate::css::properties::PropertyId::*;
+    matches!(crate::css::properties::resolve(property),
+        ScrollPaddingBlock | ScrollPaddingInline | ScrollMarginBlock | ScrollMarginInline
+        | ScrollPaddingBlockStart | ScrollPaddingBlockEnd | ScrollPaddingInlineStart | ScrollPaddingInlineEnd
+        | ScrollMarginBlockStart | ScrollMarginBlockEnd | ScrollMarginInlineStart | ScrollMarginInlineEnd)
+}
+
+fn expand_scroll_spacing_pair(property: &str, value: &str) -> Option<Vec<(&'static str, String)>> {
+    let names = scroll_spacing_pair_longhands(property)?;
+    if crate::css::apply::value_needs_substitution(value)
+        || !crate::css::parser::declaration_is_valid(property, value) { return None; }
+    if let Some(keyword) = crate::css::css_wide_keyword(value) {
+        return Some(names.iter().map(|name| (*name, keyword.to_owned())).collect());
+    }
+    let tokens = crate::css::syntax::split_component_tokens(value);
+    if !(1..=2).contains(&tokens.len()) { return None; }
+    Some(vec![(names[0], tokens[0].to_owned()),
+        (names[1], tokens.get(1).copied().unwrap_or(tokens[0]).to_owned())])
+}
+
+fn scroll_spacing_pair_css(values: &[String]) -> String {
+    let [start, end] = values else { return String::new(); };
+    if start.is_empty() || end.is_empty() { return String::new(); }
+    if start == end { return start.clone(); }
+    if values.iter().any(|value| crate::css::css_wide_keyword(value).is_some()) { return String::new(); }
+    format!("{start} {end}")
+}
+
+fn definition_shorthand_longhands(property: &str) -> Option<&'static [&'static str]> {
+    if property == "text-decoration" { return Some(crate::css::value_parse::TEXT_DECORATION_LONGHANDS); }
+    crate::dom::computed_style::grid_shorthand_longhands(property)
+        .or_else(|| scroll_spacing_pair_longhands(property))
+        .or_else(|| crate::css::box_alignment::shorthand_longhands(crate::css::properties::resolve(property)))
+}
+
+fn is_definition_property(property: &str) -> bool {
+    property == "text-decoration"
+        || crate::css::value_parse::TEXT_DECORATION_LONGHANDS.contains(&property)
+        || is_scroll_spacing_pair_property(property)
+        || crate::dom::computed_style::GRID_LONGHANDS.contains(&property)
+        || crate::dom::computed_style::grid_shorthand_longhands(property).is_some()
+        || crate::css::box_alignment::is_property(crate::css::properties::resolve(property))
+}
+
+fn definition_inline_value(declarations: &[InlineStyleDecl], property: &str) -> Option<(String, bool)> {
+    let component = |name: &str| {
+        let mut winning: Option<(usize, String, bool)> = None;
+        for (index, declaration) in declarations.iter().enumerate() {
+            let direct = declaration.name == name;
+            let pending = definition_shorthand_longhands(&declaration.name)
+                .is_some_and(|names| names.contains(&name));
+            if (direct || pending) && winning.as_ref().is_none_or(|(_, _, important)|
+                declaration.important || !*important)
+            {
+                winning = Some((index, if direct { declaration.value.clone() } else { String::new() },
+                    declaration.important));
+            }
+        }
+        winning
+    };
+    if let Some(names) = definition_shorthand_longhands(property) {
+        let components = names.iter().map(|name| component(name)).collect::<Option<Vec<_>>>()?;
+        let (index, _, important) = &components[0];
+        let declaration = &declarations[*index];
+        if declaration.name == property && components.iter().all(|(owner, _, _)| owner == index) {
+            return Some((declaration.value.clone(), *important));
+        }
+        if components.iter().any(|(_, _, priority)| priority != important) { return Some((String::new(), false)); }
+        let values = components.into_iter().map(|(_, value, _)| value).collect::<Vec<_>>();
+        let value = if crate::dom::computed_style::grid_shorthand_longhands(property).is_some() {
+            crate::dom::computed_style::grid_shorthand_css(property, &values)
+        } else if scroll_spacing_pair_longhands(property).is_some() {
+            scroll_spacing_pair_css(&values)
+        } else if property == "text-decoration" {
+            crate::css::value_parse::decoration_shorthand_css(&values)
+        } else { crate::css::box_alignment::shorthand_css(crate::css::properties::resolve(property), &values) };
+        let priority = !value.is_empty() && declaration.important;
+        Some((value, priority))
+    } else { component(property).map(|(_, value, important)| (value, important)) }
 }
 
 fn split_important_suffix(value: &str) -> (String, bool) {
@@ -3341,6 +4442,8 @@ fn serialize_inline_style(props: &[InlineStyleDecl]) -> String {
 }
 
 fn inline_shorthand_longhands(prop: &str) -> Option<&'static [&'static str]> {
+    if prop == "text-decoration" { return Some(crate::css::value_parse::TEXT_DECORATION_LONGHANDS); }
+    if let Some(names) = scroll_spacing_pair_longhands(prop) { return Some(names); }
     const BORDER_LONGHANDS: &[&str] = &[
         "border-top-width",
         "border-right-width",
@@ -3368,6 +4471,7 @@ fn inline_shorthand_longhands(prop: &str) -> Option<&'static [&'static str]> {
         "font-variant-east-asian",
         "font-variant-emoji",
         "font-variant-ligatures",
+        "font-kerning",
         "font-variant-numeric",
         "font-variant-position",
         "font-feature-settings",
@@ -3429,6 +4533,12 @@ fn inline_shorthand_longhands(prop: &str) -> Option<&'static [&'static str]> {
         "column-rule-color",
     ];
     Some(match prop {
+        "text-decoration" => crate::css::value_parse::TEXT_DECORATION_LONGHANDS,
+        "place-content" => &["align-content", "justify-content"],
+        "place-items" => &["align-items", "justify-items"],
+        "place-self" => &["align-self", "justify-self"],
+        "grid" => crate::dom::computed_style::GRID_LONGHANDS,
+        "grid-template" => &crate::dom::computed_style::GRID_LONGHANDS[..3],
         "margin" => &["margin-top", "margin-right", "margin-bottom", "margin-left"],
         "padding" => &[
             "padding-top",
@@ -3438,8 +4548,14 @@ fn inline_shorthand_longhands(prop: &str) -> Option<&'static [&'static str]> {
         ],
         "inset" => &["top", "right", "bottom", "left"],
         "gap" => &["row-gap", "column-gap"],
+        "-webkit-text-stroke" => &["-webkit-text-stroke-width", "-webkit-text-stroke-color"],
+        "fill" => &["fill-color", "fill-image", "fill-origin", "fill-position", "fill-size", "fill-repeat"],
+        "stroke" => &["stroke-color", "stroke-image", "stroke-origin", "stroke-position", "stroke-size", "stroke-repeat"],
         "border" => BORDER_LONGHANDS,
         "font" => FONT_LONGHANDS,
+        "font-variant" => &["font-variant-ligatures", "font-variant-caps",
+            "font-variant-alternates", "font-variant-numeric", "font-variant-east-asian",
+            "font-variant-position", "font-variant-emoji"],
         "background" => BACKGROUND_LONGHANDS,
         "list-style" => LIST_STYLE_LONGHANDS,
         "transition" => TRANSITION_LONGHANDS,
@@ -3481,6 +4597,15 @@ fn expand_inline_shorthand(prop: &str, value: &str) -> Option<Vec<InlineStyleDec
         important,
     };
     Some(match prop {
+        "text-decoration" => crate::css::value_parse::decoration_inline_expansion(&value)?
+            .into_iter().map(|(name, value)| make(name, &value)).collect(),
+        "scroll-padding-block" | "scroll-padding-inline" | "scroll-margin-block" | "scroll-margin-inline" =>
+            expand_scroll_spacing_pair(prop, &value)?.into_iter().map(|(name, value)| make(name, &value)).collect(),
+        "place-content" | "place-items" | "place-self" => crate::css::box_alignment::inline_expansion(
+            crate::css::properties::resolve(prop), &value)?
+            .into_iter().map(|(name, value)| make(name, &value)).collect(),
+        "grid" | "grid-template" => crate::dom::computed_style::expand_grid_shorthand(prop, &value)?
+            .into_iter().map(|(name, value)| make(name, &value)).collect(),
         "margin" | "padding" | "inset" => {
             if toks.len() > 4 {
                 return None;
@@ -3506,17 +4631,47 @@ fn expand_inline_shorthand(prop: &str, value: &str) -> Option<Vec<InlineStyleDec
                 make("column-gap", toks.get(1).copied().unwrap_or(toks[0])),
             ]
         }
+        "-webkit-text-stroke" => {
+            let names = inline_shorthand_longhands(prop)?;
+            if let Some(keyword) = crate::css::css_wide_keyword(&value) {
+                names.iter().map(|name| make(name, keyword)).collect()
+            } else {
+                let (width, color) = crate::css::text_stroke::stroke_components(&value)?;
+                vec![make(names[0], width.unwrap_or("0px")),
+                    make(names[1], color.unwrap_or("currentcolor"))]
+            }
+        }
         "font" => expand_inline_font_shorthand(&value, important)?,
+        "fill" | "stroke" => {
+            let id = crate::css::properties::resolve(prop);
+            let expanded = crate::css::fill_stroke::inline_expansion(id, &value)?;
+            // Preserve the legacy SVG declaration while its native paint bridge
+            // still consumes that payload, independently of typed text paint.
+            let mut result = vec![make(prop, &value)];
+            result.extend(expanded.iter().map(|(name, value)| make(name, value)));
+            result
+        }
+        "font-variant" => {
+            let parsed = crate::css::font::parse_font_variant_shorthand(&value)?;
+            vec![make("font-variant-ligatures", &parsed.ligatures),
+                make("font-variant-caps", &parsed.caps),
+                make("font-variant-alternates", &parsed.alternates),
+                make("font-variant-numeric", &parsed.numeric),
+                make("font-variant-east-asian", &parsed.east_asian),
+                make("font-variant-position", &parsed.position),
+                make("font-variant-emoji", &parsed.emoji)]
+        },
         "background" => expand_inline_background_shorthand(&value, important)?,
         "list-style" => expand_inline_list_style_shorthand(&value, important),
         "transition" => expand_inline_transition_shorthand(&value, important),
-        "animation" => expand_inline_animation_shorthand(&value, important),
+        "animation" => expand_inline_animation_shorthand(&value, important)?,
         "mask" => expand_inline_mask_shorthand(&value, important),
         "border-image" => expand_inline_border_image_shorthand(&value, important),
         "outline" => expand_inline_outline_shorthand(&value, important),
         "columns" => expand_inline_columns_shorthand(&value, important),
         "column-rule" => expand_inline_column_rule_shorthand(&value, important),
         "border" => {
+            let toks = crate::css::syntax::split_component_tokens(&value);
             let (width, style, color) = parse_inline_border_components(&toks);
             let sides = ["top", "right", "bottom", "left"];
             let mut decls = Vec::with_capacity(12);
@@ -3533,6 +4688,7 @@ fn expand_inline_shorthand(prop: &str, value: &str) -> Option<Vec<InlineStyleDec
             decls
         }
         "border-top" | "border-right" | "border-bottom" | "border-left" => {
+            let toks = crate::css::syntax::split_component_tokens(&value);
             let (width, style, color) = parse_inline_border_components(&toks);
             let side = prop.trim_start_matches("border-");
             vec![
@@ -3549,55 +4705,87 @@ fn expand_inline_background_shorthand(
     value: &str,
     important: bool,
 ) -> Option<Vec<InlineStyleDecl>> {
-    use crate::types::{ComputedStyle, GradientType};
-
-    let mut style = ComputedStyle::default();
-    crate::css::apply_property(&mut style, "background", value);
-    if style.gradient_type != GradientType::None {
+    use crate::types::ComputedStyle;
+    if let Some(keyword) = ["inherit", "initial", "unset", "revert", "revert-layer"]
+        .into_iter()
+        .find(|keyword| value.trim().eq_ignore_ascii_case(keyword))
+    {
+        return Some(
+            inline_shorthand_longhands("background")?
+                .iter()
+                .map(|name| InlineStyleDecl {
+                    name: (*name).to_owned(),
+                    value: keyword.to_owned(),
+                    important,
+                })
+                .collect(),
+        );
+    }
+    if !crate::css::supports_condition_matches(&format!("(background: {value})")) {
         return None;
     }
-
-    let make = |name: &str, value: String| InlineStyleDecl {
-        name: name.to_string(),
-        value,
-        important,
-    };
-    Some(vec![
-        make(
-            "background-color",
-            serialize_inline_color(style.background_color),
-        ),
-        make(
-            "background-image",
-            serialize_inline_background_image(&style.background_image_url),
-        ),
-        make(
-            "background-position",
-            format!(
-                "{} {}",
-                crate::html::serializer::serialize_length(&style.background_position_x),
-                crate::html::serializer::serialize_length(&style.background_position_y)
+    let mut result: Vec<InlineStyleDecl> = Vec::new();
+    for layer in crate::css::value_parse::split_top_level_commas(value) {
+        let mut style = ComputedStyle::default();
+        crate::css::apply_property(&mut style, "background", layer.trim());
+        let make = |name: &str, value: String| InlineStyleDecl {
+            name: name.to_string(),
+            value,
+            important,
+        };
+        let declarations = vec![
+            make(
+                "background-color",
+                serialize_inline_color(style.background_color),
             ),
-        ),
-        make("background-size", serialize_inline_background_size(&style)),
-        make(
-            "background-repeat",
-            serialize_inline_background_repeat(style.background_repeat),
-        ),
-        make(
-            "background-attachment",
-            serialize_inline_background_attachment(style.background_attachment),
-        ),
-        make(
-            "background-origin",
-            serialize_inline_background_clip(style.background_origin),
-        ),
-        make(
-            "background-clip",
-            serialize_inline_background_clip(style.background_clip),
-        ),
-        make("background-blend-mode", style.background_blend_mode.clone()),
-    ])
+            make(
+                "background-image",
+                super::computed_style::serialize_specified_background_image(&style),
+            ),
+            make(
+                "background-position",
+                format!(
+                    "{} {}",
+                    crate::html::serializer::serialize_length(&style.background_position_x),
+                    crate::html::serializer::serialize_length(&style.background_position_y)
+                ),
+            ),
+            make("background-size", serialize_inline_background_size(&style)),
+            make(
+                "background-repeat",
+                serialize_inline_background_repeat(style.background_repeat),
+            ),
+            make(
+                "background-attachment",
+                serialize_inline_background_attachment(style.background_attachment),
+            ),
+            make(
+                "background-origin",
+                serialize_inline_background_clip(style.background_origin),
+            ),
+            make(
+                "background-clip",
+                serialize_inline_background_clip(style.background_clip),
+            ),
+            make("background-blend-mode", "normal".to_owned()),
+        ];
+        if result.is_empty() {
+            result = declarations;
+        } else {
+            for (previous, next) in result.iter_mut().zip(declarations) {
+                if matches!(
+                    previous.name.as_str(),
+                    "background-color" | "background-blend-mode"
+                ) {
+                    previous.value = next.value;
+                } else {
+                    previous.value.push_str(", ");
+                    previous.value.push_str(&next.value);
+                }
+            }
+        }
+    }
+    Some(result)
 }
 
 fn expand_inline_list_style_shorthand(value: &str, important: bool) -> Vec<InlineStyleDecl> {
@@ -3612,11 +4800,7 @@ fn expand_inline_list_style_shorthand(value: &str, important: bool) -> Vec<Inlin
     vec![
         make(
             "list-style-type",
-            if style.custom_list_style_type.is_empty() {
-                serialize_inline_list_style_type(style.list_style_type)
-            } else {
-                style.custom_list_style_type.clone()
-            },
+            super::computed_style::serialize_list_style_type(&style),
         ),
         make(
             "list-style-position",
@@ -3630,7 +4814,7 @@ fn expand_inline_list_style_shorthand(value: &str, important: bool) -> Vec<Inlin
 }
 
 fn expand_inline_transition_shorthand(value: &str, important: bool) -> Vec<InlineStyleDecl> {
-    let transitions = crate::css::parse_transition_shorthand(value);
+    let transitions = crate::css::animation::parse_transition_computed_lists(value);
     let make = |name: &str, value: String| InlineStyleDecl {
         name: name.to_string(),
         value,
@@ -3696,15 +4880,15 @@ fn expand_inline_transition_shorthand(value: &str, important: bool) -> Vec<Inlin
     ]
 }
 
-fn expand_inline_animation_shorthand(value: &str, important: bool) -> Vec<InlineStyleDecl> {
-    let animations = crate::css::parse_animation_shorthand(value);
+fn expand_inline_animation_shorthand(value: &str, important: bool) -> Option<Vec<InlineStyleDecl>> {
+    let animations = crate::css::animation::parse_animation_checked(value)?;
     let make = |name: &str, value: String| InlineStyleDecl {
         name: name.to_string(),
         value,
         important,
     };
     if animations.is_empty() {
-        return vec![
+        return Some(vec![
             make("animation-name", "none".to_string()),
             make("animation-duration", "0s".to_string()),
             make("animation-timing-function", "ease".to_string()),
@@ -3714,11 +4898,11 @@ fn expand_inline_animation_shorthand(value: &str, important: bool) -> Vec<Inline
             make("animation-fill-mode", "none".to_string()),
             make("animation-play-state", "running".to_string()),
             make("animation-composition", "replace".to_string()),
-        ];
+        ]);
     }
 
     let join = |values: Vec<String>| values.join(", ");
-    vec![
+    Some(vec![
         make(
             "animation-name",
             join(
@@ -3799,16 +4983,9 @@ fn expand_inline_animation_shorthand(value: &str, important: bool) -> Vec<Inline
         ),
         make(
             "animation-composition",
-            join(
-                animations
-                    .iter()
-                    .map(|anim| {
-                        serialize_inline_animation_composition(&anim.composition).to_string()
-                    })
-                    .collect(),
-            ),
+            "replace".to_string(),
         ),
-    ]
+    ])
 }
 
 fn expand_inline_mask_shorthand(value: &str, important: bool) -> Vec<InlineStyleDecl> {
@@ -3875,7 +5052,7 @@ fn expand_inline_outline_shorthand(value: &str, important: bool) -> Vec<InlineSt
     vec![
         InlineStyleDecl {
             name: "outline-width".to_string(),
-            value: format!("{}px", trim_inline_float(style.outline_width)),
+            value: crate::html::serializer::serialize_length(&style.outline_width),
             important,
         },
         InlineStyleDecl {
@@ -3885,7 +5062,9 @@ fn expand_inline_outline_shorthand(value: &str, important: bool) -> Vec<InlineSt
         },
         InlineStyleDecl {
             name: "outline-color".to_string(),
-            value: serialize_inline_color(style.outline_color),
+            value: if style.rare().current_color_props & crate::types::CURRENT_COLOR_OUTLINE != 0 {
+                "currentcolor".into()
+            } else { serialize_inline_color(style.outline_color) },
             important,
         },
     ]
@@ -3935,23 +5114,28 @@ fn expand_inline_column_rule_shorthand(value: &str, important: bool) -> Vec<Inli
 
 fn expand_inline_font_shorthand(value: &str, important: bool) -> Option<Vec<InlineStyleDecl>> {
     use crate::types::{ComputedStyle, FontStyle};
-
-    if value.split_whitespace().count() == 1 {
-        let lower = value.trim().to_ascii_lowercase();
-        if matches!(
-            lower.as_str(),
-            "caption" | "icon" | "menu" | "message-box" | "small-caption" | "status-bar"
-        ) {
-            return None;
-        }
+    if let Some(keyword) = crate::css::font::font_keyword(value).filter(|keyword|
+        matches!(keyword.as_str(), "inherit" | "initial" | "unset" | "revert" | "revert-layer"))
+    {
+        return Some(inline_shorthand_longhands("font")?.iter().map(|name| InlineStyleDecl {
+            name: (*name).to_owned(), value: keyword.clone(), important,
+        }).collect());
     }
-
-    if !inline_font_shorthand_has_size(value) {
-        return None;
-    }
+    let crate::css::font::ParsedFontShorthand::Explicit(parsed) =
+        crate::css::font::parse_font_shorthand(value)? else { return None; };
+    // Relative weights are authored values; computing them against a temporary
+    // default style would lose the eventual parent's weight.
+    let weight = match &parsed.weight {
+        crate::css::font::ShorthandWeight::Absolute(weight) => weight.value().to_string(),
+        crate::css::font::ShorthandWeight::Bolder => String::from("bolder"),
+        crate::css::font::ShorthandWeight::Lighter => String::from("lighter"),
+    };
+    let line_height = parsed.line_height_number.map(|number|
+        crate::css::calc::serialize_math_literal(number, ""))
+        .unwrap_or_else(|| crate::html::serializer::serialize_length(&parsed.line_height));
 
     let mut style = ComputedStyle::default();
-    crate::css::apply_property(&mut style, "font", value);
+    crate::css::apply_parsed_font_shorthand(&mut style, parsed);
 
     let make = |name: &str, value: String| InlineStyleDecl {
         name: name.to_string(),
@@ -3961,13 +5145,13 @@ fn expand_inline_font_shorthand(value: &str, important: bool) -> Option<Vec<Inli
     Some(vec![
         make(
             "font-family",
-            serialize_inline_font_family_list(&style.font_family),
+            super::computed_style::serialize_font_family_list(&style.font_family),
         ),
         make(
             "font-size",
             crate::html::serializer::serialize_length(&style.font_size),
         ),
-        make("font-weight", style.font_weight.value().to_string()),
+        make("font-weight", weight),
         make(
             "font-style",
             match style.font_style {
@@ -3981,17 +5165,10 @@ fn expand_inline_font_shorthand(value: &str, important: bool) -> Option<Vec<Inli
             "font-stretch",
             serialize_inline_font_stretch(style.font_stretch),
         ),
-        make(
-            "line-height",
-            crate::html::serializer::serialize_length(&style.line_height),
-        ),
+        make("line-height", line_height),
         make(
             "font-variant",
-            if style.small_caps {
-                "small-caps".to_string()
-            } else {
-                "normal".to_string()
-            },
+            super::computed_style::serialize_font_variant(&style),
         ),
         make(
             "font-variant-alternates",
@@ -4008,59 +5185,17 @@ fn expand_inline_font_shorthand(value: &str, important: bool) -> Option<Vec<Inli
             style.font_variant_ligatures.clone(),
         ),
         make("font-variant-numeric", style.font_variant_numeric.clone()),
+        make("font-kerning", style.font_kerning.as_str().to_owned()),
         make("font-variant-position", style.font_variant_position.clone()),
         make(
             "font-feature-settings",
-            serialize_inline_font_feature_settings(&style.rare().font_feature_settings),
+            super::computed_style::serialize_font_feature_settings(&style.rare().font_feature_settings),
         ),
         make(
             "font-variation-settings",
-            serialize_inline_font_variation_settings(&style.rare().font_variation_settings),
+            super::computed_style::serialize_font_variation_settings(&style.rare().font_variation_settings),
         ),
     ])
-}
-
-fn inline_font_shorthand_has_size(value: &str) -> bool {
-    value.split_whitespace().any(|tok| {
-        let size = tok.split_once('/').map(|(size, _)| size).unwrap_or(tok);
-        let lower = size.to_ascii_lowercase();
-        matches!(
-            lower.as_str(),
-            "xx-small"
-                | "x-small"
-                | "small"
-                | "medium"
-                | "large"
-                | "x-large"
-                | "xx-large"
-                | "xxx-large"
-                | "smaller"
-                | "larger"
-        ) || crate::css::parse_length_checked(size).is_some()
-    })
-}
-
-fn serialize_inline_font_family_list(value: &str) -> String {
-    crate::css::split_font_families(value)
-        .into_iter()
-        .map(|family| {
-            if is_inline_css_identifier(&family) {
-                family
-            } else {
-                format!("\"{}\"", family.replace('\\', "\\\\").replace('"', "\\\""))
-            }
-        })
-        .collect::<Vec<_>>()
-        .join(", ")
-}
-
-fn is_inline_css_identifier(value: &str) -> bool {
-    let mut chars = value.chars();
-    let Some(first) = chars.next() else {
-        return false;
-    };
-    (first.is_ascii_alphabetic() || first == '_' || first == '-')
-        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
 }
 
 fn serialize_inline_font_stretch(stretch: f32) -> String {
@@ -4076,44 +5211,6 @@ fn serialize_inline_font_stretch(stretch: f32) -> String {
         n if (n - 200.0).abs() < f32::EPSILON => "ultra-expanded".to_string(),
         n => format!("{n}%"),
     }
-}
-
-fn serialize_inline_font_feature_settings(settings: &[(String, u32)]) -> String {
-    if settings.is_empty() {
-        return "normal".to_string();
-    }
-    settings
-        .iter()
-        .map(|(tag, value)| {
-            if *value == 1 {
-                format!("\"{}\"", tag.replace('\\', "\\\\").replace('"', "\\\""))
-            } else {
-                format!(
-                    "\"{}\" {}",
-                    tag.replace('\\', "\\\\").replace('"', "\\\""),
-                    value
-                )
-            }
-        })
-        .collect::<Vec<_>>()
-        .join(", ")
-}
-
-fn serialize_inline_font_variation_settings(settings: &[(String, f32)]) -> String {
-    if settings.is_empty() {
-        return "normal".to_string();
-    }
-    settings
-        .iter()
-        .map(|(tag, value)| {
-            format!(
-                "\"{}\" {}",
-                tag.replace('\\', "\\\\").replace('"', "\\\""),
-                trim_inline_float(*value)
-            )
-        })
-        .collect::<Vec<_>>()
-        .join(", ")
 }
 
 fn trim_inline_float(value: f32) -> String {
@@ -4150,17 +5247,6 @@ fn serialize_inline_border_style(style: crate::types::BorderStyle) -> &'static s
         crate::types::BorderStyle::Outset => "outset",
         crate::types::BorderStyle::Groove => "groove",
         crate::types::BorderStyle::Ridge => "ridge",
-    }
-}
-
-fn serialize_inline_background_image(url: &str) -> String {
-    if url.is_empty() {
-        "none".to_string()
-    } else {
-        format!(
-            "url(\"{}\")",
-            url.replace('\\', "\\\\").replace('"', "\\\"")
-        )
     }
 }
 
@@ -4231,40 +5317,6 @@ fn serialize_inline_background_attachment(
     .to_string()
 }
 
-fn serialize_inline_list_style_type(value: crate::types::ListStyleType) -> String {
-    use crate::types::ListStyleType as L;
-
-    match value {
-        L::None => "none",
-        L::Disc => "disc",
-        L::Circle => "circle",
-        L::Square => "square",
-        L::Decimal => "decimal",
-        L::DecimalLeadingZero => "decimal-leading-zero",
-        L::Numeric(name) => name,
-        L::LowerAlpha => "lower-alpha",
-        L::UpperAlpha => "upper-alpha",
-        L::LowerLatin => "lower-latin",
-        L::UpperLatin => "upper-latin",
-        L::LowerRoman => "lower-roman",
-        L::UpperRoman => "upper-roman",
-        L::LowerGreek => "lower-greek",
-        L::Armenian => "armenian",
-        L::UpperArmenian => "upper-armenian",
-        L::LowerArmenian => "lower-armenian",
-        L::Georgian => "georgian",
-        L::Hebrew => "hebrew",
-        L::Hiragana => "hiragana",
-        L::Katakana => "katakana",
-        L::HiraganaIroha => "hiragana-iroha",
-        L::KatakanaIroha => "katakana-iroha",
-        L::CjkDecimal => "cjk-decimal",
-        L::DisclosureOpen => "disclosure-open",
-        L::DisclosureClosed => "disclosure-closed",
-    }
-    .to_string()
-}
-
 fn serialize_inline_list_style_position(value: crate::types::ListStylePosition) -> String {
     match value {
         crate::types::ListStylePosition::Outside => "outside",
@@ -4318,63 +5370,8 @@ fn serialize_inline_animation_fill_mode(fill_mode: &crate::types::FillMode) -> &
     }
 }
 
-fn serialize_inline_animation_composition(
-    composition: &crate::types::AnimationComposition,
-) -> &'static str {
-    match composition {
-        crate::types::AnimationComposition::Replace => "replace",
-        crate::types::AnimationComposition::Add => "add",
-        crate::types::AnimationComposition::Accumulate => "accumulate",
-    }
-}
-
 fn serialize_inline_easing(easing: &crate::types::EasingFn) -> String {
-    match easing {
-        crate::types::EasingFn::Linear => "linear".to_string(),
-        crate::types::EasingFn::Ease => "ease".to_string(),
-        crate::types::EasingFn::EaseIn => "ease-in".to_string(),
-        crate::types::EasingFn::EaseOut => "ease-out".to_string(),
-        crate::types::EasingFn::EaseInOut => "ease-in-out".to_string(),
-        crate::types::EasingFn::CubicBezier(a, b, c, d) => format!(
-            "cubic-bezier({}, {}, {}, {})",
-            trim_inline_float(*a),
-            trim_inline_float(*b),
-            trim_inline_float(*c),
-            trim_inline_float(*d)
-        ),
-        crate::types::EasingFn::StepStart => "step-start".to_string(),
-        crate::types::EasingFn::StepEnd => "step-end".to_string(),
-        crate::types::EasingFn::Steps(count, position) => {
-            format!(
-                "steps({}, {})",
-                count,
-                serialize_inline_step_position(*position)
-            )
-        }
-        crate::types::EasingFn::LinearPoints(points) => {
-            let points = points
-                .iter()
-                .map(|(input, output)| {
-                    format!(
-                        "{} {}",
-                        trim_inline_float(*output),
-                        trim_inline_float(*input)
-                    )
-                })
-                .collect::<Vec<_>>()
-                .join(", ");
-            format!("linear({points})")
-        }
-    }
-}
-
-fn serialize_inline_step_position(position: crate::types::StepPosition) -> &'static str {
-    match position {
-        crate::types::StepPosition::JumpStart => "jump-start",
-        crate::types::StepPosition::JumpEnd => "jump-end",
-        crate::types::StepPosition::JumpNone => "jump-none",
-        crate::types::StepPosition::JumpBoth => "jump-both",
-    }
+    super::computed_style::serialize_easing(easing)
 }
 
 fn parse_inline_border_components<'a>(tokens: &[&'a str]) -> (&'a str, &'a str, &'a str) {
@@ -4472,6 +5469,9 @@ fn dataset_key(attribute: &str) -> Option<String> {
 /// Walk a rendered subtree, gathering what a reader would actually see.
 fn inner_text_into(node: &WebCore, out: &mut String) {
     use crate::types::Display;
+    if node.used_display() == Display::None {
+        return;
+    }
     if node.tag == "#text" {
         out.push_str(&node.text);
         return;
@@ -4481,10 +5481,7 @@ fn inner_text_into(node: &WebCore, out: &mut String) {
     }
     // The whole difference from `textContent`: what the cascade hid is not
     // text the user can read, so it contributes nothing.
-    if node.style.display == Display::None {
-        return;
-    }
-    let block = node.style.display != Display::Inline;
+    let block = node.used_display() != Display::Inline;
     if block && !out.is_empty() && !out.ends_with('\n') {
         out.push('\n');
     }
@@ -4910,52 +5907,194 @@ impl Document {
 
     /// `element.getClientRects()`.
     ///
-    /// One rect per box the element generates. A wrapped inline should report
-    /// one per line fragment; block containers with owned text lines return
-    /// those line fragments, and ordinary one-box elements fall back to their
-    /// bounding border box.
+    /// One border rect per generated box fragment, including zero-area boxes.
     pub fn get_client_rects(&self, id: u32) -> Vec<Rect> {
-        if let Some(node) = self.get_node(id) {
-            if !node.layout.inline_client_rects.is_empty() {
-                return node
-                    .layout
-                    .inline_client_rects
-                    .iter()
-                    .filter(|rect| rect.w > 0.0 && rect.h > 0.0)
-                    .map(|rect| {
-                        Rect::new(
-                            rect.x - self.scroll_x,
-                            rect.y - self.scroll_y,
-                            rect.w,
-                            rect.h,
-                        )
-                    })
-                    .collect();
-            }
-            if !node.layout.line_cache.is_empty() {
-                return node
-                    .layout
-                    .line_cache
-                    .iter()
-                    .filter(|line| line.width > 0.0 && line.height > 0.0)
-                    .map(|line| {
-                        Rect::new(
-                            line.x - self.scroll_x,
-                            line.y - self.scroll_y,
-                            line.width,
-                            line.height,
-                        )
-                    })
-                    .collect();
-            }
-        }
-        self.get_bounding_client_rect(id).into_iter().collect()
+        let mut rects = Vec::new();
+        self.for_each_client_rect(id, |rect| rects.push(rect));
+        rects
     }
 
-    /// `element.scrollIntoView()` — bring the element into the nearest
-    /// scrollable ancestor, falling back to the viewport.
+    fn client_rect_source_transform(&self, ancestors: &[&WebCore]) -> Option<tiny_skia::Transform> {
+        if !ancestors.iter().any(|node| node.style.position == Position::Sticky) {
+            return self.client_rect_transform_nodes(ancestors.iter().rev().copied(), |_| None).0;
+        }
+        let mut context = crate::renderer::display_list_builder::StickyGeometryContext::new(self);
+        let offsets: Vec<_> = ancestors.iter().filter_map(|&node| {
+            let offset = context.enter(node);
+            (node.style.position == Position::Sticky).then_some((node, offset))
+        }).collect();
+        let mut offsets = offsets.iter().rev().peekable();
+        self.client_rect_transform_nodes(ancestors.iter().rev().copied(), |node| {
+            if offsets.peek().is_some_and(|(source, _)| std::ptr::eq(*source, node)) {
+                offsets.next().map(|(_, offset)| *offset)
+            } else { None }
+        }).0
+    }
+
+    fn inline_client_fragment_border_rect(node: &WebCore, fragment: Rect, index: usize,
+        published_edges: Option<(bool, bool)>) -> Rect {
+        let (left, right) = if node.style.rare().box_decoration_break == crate::types::BoxDecorationBreak::Clone {
+            (true, true)
+        } else {
+            published_edges.unwrap_or_else(|| node.layout.inline_fragment_edges(index,
+                node.style.direction == crate::types::Direction::RTL))
+        };
+        node.layout.inline_fragment_border_rect_with_edges(fragment, left, right)
+    }
+
+    fn visit_client_rect_source_boxes<'a>(
+        &'a self, node: &'a WebCore, ancestors: &mut Vec<&'a WebCore>, visit: &mut dyn FnMut(Rect),
+    ) {
+        use crate::types::{ClientRectSource, Display};
+        if node.tag == "anonymous-block" || node.used_display() == Display::Contents {
+            for child in node.effective_children() {
+                if child.used_display() == Display::None || child.style.float != crate::types::Float::None
+                    || matches!(child.style.position, Position::Absolute | Position::Fixed) { continue; }
+                ancestors.push(child);
+                self.visit_client_rect_source_boxes(child, ancestors, visit);
+                ancestors.pop();
+            }
+            return;
+        }
+        let Some(transform) = self.client_rect_source_transform(ancestors) else { return; };
+        if node.used_display() == Display::Inline
+            && let Some(publication) = node.layout.client_rect_publication.as_deref()
+            && let Some(sources) = publication.sources.as_deref()
+        {
+            let descendant = |path: &[usize], expected: u32| {
+                let mut child = node;
+                for &step in path { child = child.effective_children().get(step)?; }
+                (child.node_id == expected).then_some(child)
+            };
+            let current = sources.iter().all(|source| match source {
+                ClientRectSource::InlineFragment { index, .. } => node.layout.box_fragments.get(*index).is_some(),
+                ClientRectSource::DescendantBox { path, expected_node_id } =>
+                    !path.is_empty() && descendant(path, *expected_node_id).is_some(),
+            });
+            if current {
+                for source in sources {
+                    match source {
+                        ClientRectSource::InlineFragment { index, left_edge, right_edge } => {
+                            let fragment = node.layout.box_fragments[*index];
+                            let rect = Self::inline_client_fragment_border_rect(node, fragment, *index,
+                                Some((*left_edge, *right_edge)));
+                            visit(crate::types::transformed_rect(rect, transform));
+                        }
+                        ClientRectSource::DescendantBox { path, expected_node_id: _ } => {
+                            let length = ancestors.len();
+                            let mut child = node;
+                            for &step in path {
+                                child = &child.effective_children()[step];
+                                ancestors.push(child);
+                            }
+                            // Recompute from this physical source through its
+                            // ancestors. Never compose the owner's matrix twice.
+                            self.visit_client_rect_source_boxes(child, ancestors, visit);
+                            ancestors.truncate(length);
+                        }
+                    }
+                }
+                return;
+            }
+        }
+        if node.used_display() == Display::Table {
+            if node.layout.box_fragments.is_empty() {
+                visit(crate::types::transformed_rect(node.layout.border_rect, transform));
+            } else {
+                for &fragment in &node.layout.box_fragments {
+                    visit(crate::types::transformed_rect(fragment, transform));
+                }
+            }
+            for caption in node.effective_children().iter().filter(|child| child.used_display() == Display::TableCaption) {
+                ancestors.push(caption);
+                self.visit_client_rect_source_boxes(caption, ancestors, visit);
+                ancestors.pop();
+            }
+        } else if !node.layout.box_fragments.is_empty() {
+            let inline = matches!(node.used_display(), Display::Inline | Display::Ruby | Display::RubyText);
+            for (index, &fragment) in node.layout.box_fragments.iter().enumerate() {
+                let rect = if inline {
+                    Self::inline_client_fragment_border_rect(node, fragment, index, None)
+                } else { fragment };
+                visit(crate::types::transformed_rect(rect, transform));
+            }
+        } else {
+            visit(crate::types::transformed_rect(node.layout.border_rect, transform));
+        }
+    }
+
+    fn for_each_client_rect(&self, id: u32, mut visit: impl FnMut(Rect)) -> bool {
+        let Some(node) = self.get_node(id).or_else(|| self.find_webcore(id)) else {
+            return self.node_type(id) == 1;
+        };
+        let Some(transform) = self.client_rect_transform(id) else {
+            return true;
+        };
+        if node.used_display() == crate::types::Display::Inline
+            && node.layout.client_rect_publication.as_deref().is_some_and(|publication| publication.sources.is_some())
+        {
+            let mut ancestors = vec![node];
+            let mut parent = self.scroll_into_view_parent(id);
+            while parent != 0 && !crate::dom::events::is_document_target(parent) {
+                let Some(ancestor) = self.get_node(parent).or_else(|| self.find_webcore(parent)) else { break; };
+                ancestors.push(ancestor);
+                parent = self.scroll_into_view_parent(parent);
+            }
+            ancestors.reverse();
+            self.visit_client_rect_source_boxes(node, &mut ancestors, &mut visit);
+            return true;
+        }
+        if node.used_display() == crate::types::Display::Table
+            && !node.layout.box_fragments.is_empty()
+        {
+            for fragment in &node.layout.box_fragments {
+                visit(crate::types::transformed_rect(*fragment, transform));
+            }
+            for caption in node.effective_children() {
+                if caption.used_display() == crate::types::Display::TableCaption
+                    && let Some(caption_transform) = self.client_rect_transform(caption.node_id)
+                {
+                    visit(crate::types::transformed_rect(caption.layout.border_rect, caption_transform));
+                }
+            }
+        } else if matches!(
+            node.used_display(),
+            crate::types::Display::Inline
+                | crate::types::Display::Ruby
+                | crate::types::Display::RubyText
+        ) && !node.layout.box_fragments.is_empty()
+        {
+            for (index, fragment) in node.layout.box_fragments.iter().enumerate() {
+                let rect = Self::inline_client_fragment_border_rect(node, *fragment, index, None);
+                visit(crate::types::transformed_rect(rect, transform));
+            }
+        } else {
+            visit(crate::types::transformed_rect(
+                node.layout.border_rect,
+                transform,
+            ));
+        }
+        true
+    }
+
+    /// `element.scrollIntoView()` with block:start and inline:nearest,
+    /// from the innermost scrolling box through the viewport.
     pub fn scroll_into_view(&mut self, id: u32) {
-        let Some(target) = self.raw_border_rect_document(id) else {
+        if self.node_type(id) != 1 || !self.is_connected(id) {
+            return;
+        }
+        let mut current = id;
+        while current != 0 {
+            if self.find_webcore(current).is_some_and(|node| {
+                node.used_display() == crate::types::Display::None
+                    || (current == id && node.used_display() == crate::types::Display::Contents)
+                    || (current != id && (node.skips_contents() || node.has_css_replacement_image()))
+            }) {
+                return;
+            }
+            current = self.scroll_into_view_parent(current);
+        }
+        let Some(mut target) = self.bounding_border_rect_document(id) else {
             return;
         };
         let target_style = self.get_computed_style(id).cloned();
@@ -4963,12 +6102,6 @@ impl Document {
             .as_ref()
             .map(|style| {
                 self.resolve_scroll_length(&style.scroll_margin_top, style, self.viewport_h)
-            })
-            .unwrap_or(0.0);
-        let margin_bottom = target_style
-            .as_ref()
-            .map(|style| {
-                self.resolve_scroll_length(&style.scroll_margin_bottom, style, self.viewport_h)
             })
             .unwrap_or(0.0);
         let margin_left = target_style
@@ -4983,25 +6116,54 @@ impl Document {
                 self.resolve_scroll_length(&style.scroll_margin_right, style, self.viewport_w)
             })
             .unwrap_or(0.0);
-        let mut handled_by_ancestor = false;
-        let mut current = self.parent_node(id);
+        let viewport_body = Self::viewport_overflow_body(&self.root);
+        let mut current = self.scroll_into_view_parent(id);
         while current != 0 {
             let current_style = self.get_computed_style(current).cloned();
             let scrollable_y = current_style
                 .as_ref()
-                .map(|style| matches!(style.overflow_y, Overflow::Scroll | Overflow::Auto))
+                .map(|style| {
+                    matches!(
+                        style.overflow_y,
+                        Overflow::Scroll | Overflow::Auto | Overflow::Hidden
+                    )
+                })
                 .unwrap_or(false)
-                && self.element_scroll_height(current) > self.client_height(current);
+                && self.find_webcore(current).is_some_and(|node|
+                    !matches!(node.used_display(), crate::types::Display::None | crate::types::Display::Contents)
+                        && node.layout.scroll_height > node.layout.padding_rect.h);
             let scrollable_x = current_style
                 .as_ref()
-                .map(|style| matches!(style.overflow_x, Overflow::Scroll | Overflow::Auto))
+                .map(|style| {
+                    matches!(
+                        style.overflow_x,
+                        Overflow::Scroll | Overflow::Auto | Overflow::Hidden
+                    )
+                })
                 .unwrap_or(false)
-                && self.element_scroll_width(current) > self.client_width(current);
-            if scrollable_x || scrollable_y {
-                if let Some(view) = self.raw_padding_rect_document(current) {
-                    let current_scroll_x = self.element_scroll_left(current);
-                    let current_scroll_y = self.element_scroll_top(current);
-                    let (padding_top, padding_right, padding_bottom, padding_left) = current_style
+                && self.find_webcore(current).is_some_and(|node| {
+                    let (left, right) = node.scrollbar_gutter_widths();
+                    !matches!(node.used_display(), crate::types::Display::None | crate::types::Display::Contents)
+                        && node.layout.scroll_width > node.layout.padding_rect.w - left - right
+                });
+            if current != self.root.node_id
+                && Some(current) != viewport_body
+                && (scrollable_x || scrollable_y)
+            {
+                if let Some(mut view) = self.raw_padding_rect_document(current) {
+                    // Scrollbars consume the scrollport, not its padding-box layout.
+                    if let Some(node) = self.find_webcore(current) {
+                        let (left, right) = node.scrollbar_gutter_widths();
+                        view.x += left;
+                        view.w = (view.w - left - right).max(0.0);
+                    }
+                    let (current_scroll_x, current_scroll_y) = self.find_webcore(current)
+                        .map_or((0.0, 0.0), |node| (node.layout.scroll_left, node.layout.scroll_top));
+                    // A new alignment supersedes an ongoing smooth scroll,
+                    // even when the requested position is the current one.
+                    self.smooth_scrolls
+                        .retain(|scroll| scroll.element_id != current);
+                    let (padding_top, padding_right, padding_left) = current_style
                         .as_ref()
                         .map(|style| {
                             (
@@ -5011,35 +6173,22 @@ impl Document {
                                     view.h,
                                 ),
                                 self.resolve_scroll_length(
-                                    &style.scroll_padding_bottom,
+                                    &style.scroll_padding_right,
                                     style,
-                                    view.h,
+                                    view.w,
                                 ),
                                 self.resolve_scroll_length(
                                     &style.scroll_padding_left,
                                     style,
                                     view.w,
                                 ),
-                                self.resolve_scroll_length(
-                                    &style.scroll_padding_right,
-                                    style,
-                                    view.w,
-                                ),
                             )
                         })
-                        .map(|(top, bottom, left, right)| (top, right, bottom, left))
-                        .unwrap_or((0.0, 0.0, 0.0, 0.0));
-                    let visible_top = view.y + current_scroll_y + padding_top;
-                    let visible_bottom = view.y + current_scroll_y + view.h - padding_bottom;
+                        .unwrap_or((0.0, 0.0, 0.0));
                     let target_top = target.y - margin_top;
-                    let target_bottom = target.y + target.h + margin_bottom;
                     let mut next_scroll_y = current_scroll_y;
                     if scrollable_y {
-                        if target_top < visible_top {
-                            next_scroll_y = target_top - view.y - padding_top;
-                        } else if target_bottom > visible_bottom {
-                            next_scroll_y = target_bottom - view.y - view.h + padding_bottom;
-                        }
+                        next_scroll_y = target_top - view.y - padding_top;
                     }
 
                     let visible_left = view.x + current_scroll_x + padding_left;
@@ -5048,26 +6197,94 @@ impl Document {
                     let target_right = target.x + target.w + margin_right;
                     let mut next_scroll_x = current_scroll_x;
                     if scrollable_x {
-                        if target_left < visible_left {
-                            next_scroll_x = target_left - view.x - padding_left;
-                        } else if target_right > visible_right {
-                            next_scroll_x = target_right - view.x - view.w + padding_right;
-                        }
+                        next_scroll_x += Self::scroll_into_view_nearest_delta(
+                            target_left,
+                            target_right,
+                            visible_left,
+                            visible_right,
+                        );
                     }
 
                     if (next_scroll_x - current_scroll_x).abs() > f32::EPSILON
                         || (next_scroll_y - current_scroll_y).abs() > f32::EPSILON
                     {
-                        self.element_scroll_to(current, next_scroll_x, next_scroll_y);
+                        self.scroll_box_to_impl(current, next_scroll_x, next_scroll_y, false, ScrollBehavior::Auto);
                     }
-                    handled_by_ancestor = true;
                 }
             }
-            current = self.parent_node(current);
+            // Layout coordinates are unscrolled. Outer boxes must see where
+            // the inner scrolling box actually places the target.
+            target.x -= self.scroll_into_view_offset(current, true);
+            target.y -= self.scroll_into_view_offset(current, false);
+            current = self.scroll_into_view_parent(current);
         }
-        if !handled_by_ancestor {
-            self.scroll_x = (target.x - margin_left).max(0.0);
-            self.scroll_y = (target.y - margin_top).max(0.0);
+        let style = self.root.style.clone();
+        let padding_top =
+            self.resolve_scroll_length(&style.scroll_padding_top, &style, self.viewport_h);
+        let padding_left =
+            self.resolve_scroll_length(&style.scroll_padding_left, &style, self.viewport_w);
+        let padding_right =
+            self.resolve_scroll_length(&style.scroll_padding_right, &style, self.viewport_w);
+        let left = target.x - margin_left;
+        let right = target.x + target.w + margin_right;
+        let visible_left = self.scroll_x + padding_left;
+        let visible_right = self.scroll_x + self.viewport_w - padding_right;
+        let x = self.scroll_x
+            + Self::scroll_into_view_nearest_delta(left, right, visible_left, visible_right);
+        self.smooth_scrolls.retain(|scroll| scroll.element_id != 0);
+        self.viewport_scroll_to(
+            x,
+            target.y - margin_top - padding_top,
+            self.viewport_w,
+            self.viewport_h,
+        );
+    }
+
+    fn scroll_into_view_parent(&self, id: u32) -> u32 {
+        let parent = self.parent_node(id);
+        if parent == 0 {
+            self.shadow_root_host(id).unwrap_or(0)
+        } else {
+            // A ShadowRoot has no CSS box. Composed geometry continues at
+            // its host, while the DOM parent remains the fragment itself.
+            if crate::dom::arena::is_shadow_node_id(parent) {
+                self.shadow_root_host(parent).unwrap_or(parent)
+            } else {
+                parent
+            }
+        }
+    }
+
+    fn scroll_into_view_nearest_delta(start: f32, end: f32, view_start: f32, view_end: f32) -> f32 {
+        let smaller = end - start <= view_end - view_start;
+        if start < view_start && end > view_end {
+            0.0
+        } else if (start < view_start && smaller) || (end > view_end && !smaller) {
+            start - view_start
+        } else if end > view_end || start < view_start {
+            end - view_end
+        } else {
+            0.0
+        }
+    }
+
+    fn scroll_into_view_offset(&self, id: u32, horizontal: bool) -> f32 {
+        // Smooth scrolling has not updated layout yet; align outer boxes to
+        // the scheduled final position, including clamping and scroll snapping.
+        if let Some(scroll) = self
+            .smooth_scrolls
+            .iter()
+            .find(|scroll| scroll.element_id == id)
+        {
+            if horizontal {
+                scroll.target_x
+            } else {
+                scroll.target_y
+            }
+        } else {
+            self.find_webcore(id).map_or(0.0, |node| {
+                if horizontal { node.layout.scroll_left } else { node.layout.scroll_top }
+            })
         }
     }
 

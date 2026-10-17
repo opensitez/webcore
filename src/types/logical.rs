@@ -9,6 +9,16 @@ pub enum LogicalSlot {
     MarginPhysical(PhysicalSide),
     PaddingPhysical(PhysicalSide),
     InsetPhysical(PhysicalSide),
+    ScrollPaddingPhysical(PhysicalSide),
+    ScrollMarginPhysical(PhysicalSide),
+    ScrollPaddingBlockStart,
+    ScrollPaddingBlockEnd,
+    ScrollPaddingInlineStart,
+    ScrollPaddingInlineEnd,
+    ScrollMarginBlockStart,
+    ScrollMarginBlockEnd,
+    ScrollMarginInlineStart,
+    ScrollMarginInlineEnd,
     WidthPhysical,
     HeightPhysical,
     MinWidthPhysical,
@@ -77,11 +87,31 @@ pub(crate) enum BorderAspect {
 }
 
 /// Deferred writes retain their shared cascade order across value families.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LogicalSizeAxis {
+    Width,
+    Height,
+    Inline,
+    Block,
+}
+
+impl LogicalSizeAxis {
+    pub fn is_width(self, writing_mode: WritingMode) -> bool {
+        match self {
+            Self::Width => true,
+            Self::Height => false,
+            Self::Inline => inline_axis_is_horizontal(writing_mode),
+            Self::Block => !inline_axis_is_horizontal(writing_mode),
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum LogicalDeclaration {
     Length(LogicalSlot, CssLength),
     Border(LogicalBorderValue),
     Corner(LogicalCornerSlot, CssLength, CssLength),
+    ContainIntrinsicSize(LogicalSizeAxis, CssLength, bool),
 }
 
 /// A physical side of the box.
@@ -108,14 +138,18 @@ pub fn inline_start_side(wm: WritingMode, dir: Direction) -> PhysicalSide {
                 PhysicalSide::Left
             }
         }
-        WritingMode::VerticalRL
-        | WritingMode::VerticalLR
-        | WritingMode::SidewaysRL
-        | WritingMode::SidewaysLR => {
+        WritingMode::VerticalRL | WritingMode::VerticalLR | WritingMode::SidewaysRL => {
             if rtl {
                 PhysicalSide::Bottom
             } else {
                 PhysicalSide::Top
+            }
+        }
+        WritingMode::SidewaysLR => {
+            if rtl {
+                PhysicalSide::Top
+            } else {
+                PhysicalSide::Bottom
             }
         }
     }
@@ -142,4 +176,29 @@ pub fn opposite(side: PhysicalSide) -> PhysicalSide {
 /// True when the inline axis runs horizontally, i.e. `inline-size` is `width`.
 pub fn inline_axis_is_horizontal(wm: WritingMode) -> bool {
     matches!(wm, WritingMode::HorizontalTB)
+}
+
+pub(crate) fn physical_corner(
+    slot: LogicalCornerSlot,
+    wm: WritingMode,
+    dir: Direction,
+) -> LogicalCornerSlot {
+    use LogicalCornerSlot::*;
+    use PhysicalSide::*;
+    let block = block_start_side(wm);
+    let inline = inline_start_side(wm, dir);
+    let (block, inline) = match slot {
+        StartStart => (block, inline),
+        StartEnd => (block, opposite(inline)),
+        EndStart => (opposite(block), inline),
+        EndEnd => (opposite(block), opposite(inline)),
+        _ => return slot,
+    };
+    match (block, inline) {
+        (Top, Left) | (Left, Top) => TopLeft,
+        (Top, Right) | (Right, Top) => TopRight,
+        (Bottom, Left) | (Left, Bottom) => BottomLeft,
+        (Bottom, Right) | (Right, Bottom) => BottomRight,
+        _ => unreachable!("logical axes must be perpendicular"),
+    }
 }

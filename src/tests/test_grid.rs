@@ -2,6 +2,1228 @@ use crate::layout::LayoutEngine;
 use crate::tests::harness::{find_box, parse, parse_and_layout};
 use crate::types::*;
 
+fn subgrid_stretch_fixture(parent: &str, subgrid: &str, children: &str) -> String {
+    format!("<!doctype html><style>body{{margin:0}}\
+        #grid{{display:grid;width:400px;max-width:100%;grid-template-columns:120px 1fr;\
+        grid-template-rows:30px;column-gap:8px;{parent}}}\
+        #sub{{display:grid;grid-column:1/-1;grid-template-columns:subgrid;min-width:0;{subgrid}}}\
+        #sub>div{{{children}}}</style><div id=grid><div id=sub><div id=a></div><div id=b></div></div></div>")
+}
+
+#[test]
+fn subgrid_item_stretch_allocates_independent_auto_and_flexible_rows() {
+    for rows in ["", "grid-template-rows:minmax(0,1fr)"] {
+        let document = parse_and_layout(&subgrid_stretch_fixture("", rows, ""), 800.0);
+        for selector in ["#sub", "#a", "#b"] {
+            let node = crate::dom::query_selector(&document.root, selector).unwrap();
+            assert_eq!(node.layout.border_rect.h, 30.0, "{rows}: {selector}");
+        }
+        assert_eq!(crate::dom::query_selector(&document.root, "#a").unwrap().layout.border_rect.w, 120.0);
+        assert_eq!(crate::dom::query_selector(&document.root, "#b").unwrap().layout.border_rect.w, 272.0);
+    }
+}
+
+#[test]
+fn subgrid_item_stretch_respects_self_items_explicit_height_and_auto_margins() {
+    for (parent, subgrid, height, y) in [
+        ("align-items:start", "", 10.0, 0.0),
+        ("align-items:center", "", 10.0, 10.0),
+        ("align-items:start", "align-self:stretch", 30.0, 0.0),
+        ("", "align-self:end", 10.0, 20.0),
+        ("", "height:12px", 12.0, 0.0),
+        ("", "margin-top:auto", 10.0, 20.0),
+        ("", "margin-top:auto;margin-bottom:auto", 10.0, 10.0),
+        ("", "min-height:40px", 40.0, 0.0),
+        ("", "max-height:20px", 20.0, 0.0),
+    ] {
+        let document = parse_and_layout(&subgrid_stretch_fixture(parent, subgrid, "height:10px"), 800.0);
+        let node = crate::dom::query_selector(&document.root, "#sub").unwrap();
+        assert_eq!((node.layout.border_rect.h, node.layout.border_rect.y), (height, y),
+            "{parent}; {subgrid}: {:?}", node.layout);
+        let child = crate::dom::query_selector(&document.root, "#a").unwrap();
+        assert_eq!((child.layout.border_rect.h, child.layout.border_rect.y), (10.0, y));
+    }
+}
+
+#[test]
+fn subgrid_item_stretch_accounts_for_box_sizing_and_independent_content_alignment() {
+    for (style, outer, inner) in [
+        ("box-sizing:content-box;padding-block:3px;border-block:2px solid", 30.0, 20.0),
+        ("box-sizing:border-box;padding-block:3px;border-block:2px solid", 30.0, 20.0),
+        ("box-sizing:content-box;padding-block:3px;border-block:2px solid;max-height:20px", 30.0, 20.0),
+        ("box-sizing:border-box;padding-block:3px;border-block:2px solid;max-height:20px", 20.0, 10.0),
+    ] {
+        let document = parse_and_layout(&subgrid_stretch_fixture("", style, ""), 800.0);
+        let node = crate::dom::query_selector(&document.root, "#sub").unwrap();
+        assert_eq!((node.layout.border_rect.h, node.layout.content_rect.h), (outer, inner), "{style}");
+        assert_eq!(crate::dom::query_selector(&document.root, "#a").unwrap().layout.border_rect.h, inner, "{style}");
+    }
+    for (align, y) in [("start", 0.0), ("center", 10.0), ("end", 20.0)] {
+        let document = parse_and_layout(&subgrid_stretch_fixture("",
+            &format!("grid-template-rows:10px;align-content:{align}"), ""), 800.0);
+        assert_eq!(crate::dom::query_selector(&document.root, "#sub").unwrap().layout.border_rect.h, 30.0);
+        let child = crate::dom::query_selector(&document.root, "#a").unwrap();
+        assert_eq!((child.layout.border_rect.h, child.layout.border_rect.y), (10.0, y), "{align}");
+    }
+}
+
+#[test]
+fn subgrid_item_stretch_row_subgrid_honors_independent_inline_allocation() {
+    for (style, width, x) in [
+        ("width:60px;justify-self:center", 60.0, 120.0),
+        ("width:60px;margin-left:auto", 60.0, 240.0),
+        ("width:60px;margin-inline:auto", 60.0, 120.0),
+        ("max-width:100px", 100.0, 0.0),
+        ("min-width:350px", 350.0, 0.0),
+    ] {
+        let document = parse_and_layout(&format!("<style>body{{margin:0}}\
+            #grid{{display:grid;grid-template-columns:300px;grid-template-rows:30px}}\
+            #sub{{display:grid;grid-template-rows:subgrid;height:3px;min-height:90px;\
+            align-self:start;{style}}}</style><div id=grid><div id=sub><div id=a></div></div></div>"), 800.0);
+        let node = crate::dom::query_selector(&document.root, "#sub").unwrap();
+        assert_eq!((node.layout.border_rect.w, node.layout.border_rect.x), (width, x), "{style}");
+        assert_eq!(node.layout.border_rect.h, 30.0, "subgridded-axis size/alignment constraints are ignored");
+        let child = crate::dom::query_selector(&document.root, "#a").unwrap();
+        assert_eq!((child.layout.border_rect.w, child.layout.border_rect.h), (width, 30.0), "{style}");
+    }
+}
+
+#[test]
+fn subgrid_item_stretch_warm_resize_matches_cold_and_preserves_owner_style_identity() {
+    for style in ["", "max-height:20px", "align-self:center", "margin-block:auto"] {
+        let html = subgrid_stretch_fixture("", style, "");
+        let mut warm = parse_and_layout(&html, 800.0);
+        let owner = crate::dom::query_selector(&warm.root, "#sub").unwrap().style.clone();
+        let canonical = owner.as_ref().clone();
+        let child_styles = ["#a", "#b"].map(|selector|
+            crate::dom::query_selector(&warm.root, selector).unwrap().style.as_ref().clone());
+        let mut engine = LayoutEngine::new();
+        for viewport in [800.0, 260.0, 260.0, 800.0] {
+            crate::dom::mark_layout_dirty(&mut warm.root);
+            engine.layout_no_cascade(&mut warm, viewport);
+            let cold = parse_and_layout(&html, viewport);
+            for selector in ["#grid", "#sub", "#a", "#b"] {
+                let actual = crate::dom::query_selector(&warm.root, selector).unwrap();
+                let expected = crate::dom::query_selector(&cold.root, selector).unwrap();
+                assert_eq!(actual.layout.border_rect, expected.layout.border_rect, "{style}, {viewport}: {selector}");
+                assert_eq!(actual.layout.content_rect, expected.layout.content_rect, "{style}, {viewport}: {selector}");
+            }
+            let current = crate::dom::query_selector(&warm.root, "#sub").unwrap();
+            assert_eq!(current.style.as_ref(), &canonical);
+            assert!(std::sync::Arc::ptr_eq(&owner, &current.style), "allocation must not rewrite the owner's canonical style");
+            for (selector, expected) in ["#a", "#b"].into_iter().zip(&child_styles) {
+                assert_eq!(crate::dom::query_selector(&warm.root, selector).unwrap().style.as_ref(), expected);
+            }
+        }
+    }
+}
+
+fn grid_cyclic_maximum_fixture(tracks: &str, item: &str) -> String {
+    format!("<!doctype html><style>body{{margin:24px}}\
+        #stage{{position:relative;width:600px;max-width:100%;height:90px}}\
+        #grid{{position:absolute;top:0;right:0;display:grid;max-width:50%;{tracks}}}\
+        #item{{width:240px;max-width:100%;height:40px;{item}}}\
+        </style><div id=stage><div id=grid><div id=item></div></div></div>")
+}
+
+#[test]
+fn grid_cyclic_maximum_contribution_preserves_auto_track_floor() {
+    for item in ["", "max-width:calc(100% + 0px)", "min-width:10px",
+        "min-width:10px;max-width:calc(100% + 0px)"] {
+        for (viewport, grid_width) in [(500.0, 226.0), (800.0, 240.0)] {
+            let document = parse_and_layout(&grid_cyclic_maximum_fixture("", item), viewport);
+            let grid = crate::dom::query_selector(&document.root, "#grid").unwrap();
+            let child = crate::dom::query_selector(&document.root, "#item").unwrap();
+            assert!((grid.layout.content_rect.w - grid_width).abs() < 0.01,
+                "viewport {viewport}, {item}: {:?}", grid.layout.content_rect);
+            assert!((child.layout.border_rect.w - 240.0).abs() < 0.01,
+                "cyclic maximum must not shrink the auto track: viewport {viewport}, {item}: {:?}",
+                child.layout.border_rect);
+        }
+    }
+}
+
+#[test]
+fn grid_cyclic_maximum_contribution_uses_auto_area_not_definite_container() {
+    for (maximum, expected) in [("100%", 240.0), ("50%", 120.0), ("0%", 0.0)] {
+        let html = format!("<style>body{{margin:0}}#grid{{display:grid;width:226px}}\
+            #item{{width:240px;max-width:{maximum};height:40px}}#probe{{height:1px}}\
+            </style><div id=grid><div id=item></div><div id=probe></div></div>");
+        let document = parse_and_layout(&html, 500.0);
+        let item = crate::dom::query_selector(&document.root, "#item").unwrap();
+        let probe = crate::dom::query_selector(&document.root, "#probe").unwrap();
+        assert!((probe.layout.border_rect.w - 240.0).abs() < 0.01,
+            "auto area must retain the unbounded intrinsic contribution: {maximum}: {:?}", probe.layout.border_rect);
+        assert!((item.layout.border_rect.w - expected).abs() < 0.01,
+            "final maximum must resolve against the 240px area: {maximum}: {:?}", item.layout.border_rect);
+    }
+}
+
+#[test]
+fn grid_cyclic_maximum_contribution_keeps_definite_maxima_and_final_clamps() {
+    for (tracks, item, grid_width, child_width) in [
+        ("", "max-width:200px", 200.0, 200.0),
+        ("", "min-width:10px;max-width:200px", 200.0, 200.0),
+        ("grid-template-columns:minmax(0,1fr)", "", 226.0, 226.0),
+        ("grid-template-columns:180px", "", 180.0, 180.0),
+    ] {
+        let document = parse_and_layout(&grid_cyclic_maximum_fixture(tracks, item), 500.0);
+        let grid = crate::dom::query_selector(&document.root, "#grid").unwrap();
+        let child = crate::dom::query_selector(&document.root, "#item").unwrap();
+        assert!((grid.layout.content_rect.w - grid_width).abs() < 0.01,
+            "{tracks}, {item}: {:?}", grid.layout.content_rect);
+        assert!((child.layout.border_rect.w - child_width).abs() < 0.01,
+            "final percentage must use the resolved area: {tracks}, {item}: {:?}", child.layout.border_rect);
+    }
+}
+
+#[test]
+fn grid_cyclic_maximum_contribution_resize_matches_cold_without_style_mutation() {
+    for item in ["", "min-width:10px;max-width:calc(100% + 0px)"] {
+        let html = grid_cyclic_maximum_fixture("", item);
+        let mut document = parse_and_layout(&html, 800.0);
+        let owners = ["#stage", "#grid", "#item"].map(|selector| {
+            let style = crate::dom::query_selector(&document.root, selector).unwrap().style.clone();
+            let value = style.as_ref().clone();
+            (style, value)
+        });
+        let mut engine = LayoutEngine::new();
+        for viewport in [800.0, 500.0, 500.0, 800.0] {
+            crate::dom::mark_layout_dirty(&mut document.root);
+            engine.layout_no_cascade(&mut document, viewport);
+            let cold = parse_and_layout(&html, viewport);
+            for (selector, (owner, value)) in ["#stage", "#grid", "#item"].into_iter().zip(&owners) {
+                let warm = crate::dom::query_selector(&document.root, selector).unwrap();
+                let fresh = crate::dom::query_selector(&cold.root, selector).unwrap();
+                assert_eq!(warm.layout.border_rect, fresh.layout.border_rect, "{selector}, {viewport}, {item}");
+                assert_eq!(warm.layout.content_rect, fresh.layout.content_rect, "{selector}, {viewport}, {item}");
+                assert_eq!(warm.style.as_ref(), value, "canonical style changed: {selector}");
+                assert!(std::sync::Arc::ptr_eq(&warm.style, owner), "style owner replaced: {selector}");
+            }
+        }
+    }
+}
+
+#[test]
+fn grid_auto_track_lists_repeat_on_both_axes() {
+    for (axis, template, flow, auto, expected) in [
+        ("columns", "grid-template-rows:20px", "column", "40px 80px", [40.0, 80.0, 40.0, 80.0]),
+        ("rows", "grid-template-columns:20px", "row", "30px 50px", [30.0, 50.0, 30.0, 50.0]),
+    ] {
+        let doc = parse_and_layout(&format!("<style>body{{margin:0}}#grid{{display:grid;width:400px;{template};grid-auto-flow:{flow};grid-auto-{axis}:{auto};align-content:start;justify-content:start}}</style><div id=grid><div id=a></div><div id=b></div><div id=c></div><div id=d></div></div>"), 800.0);
+        for (id, expected) in ["a", "b", "c", "d"].into_iter().zip(expected) {
+            let rect = crate::dom::query_selector(&doc.root, &format!("#{id}")).unwrap().layout.border_rect;
+            let size = if axis == "columns" { rect.w } else { rect.h };
+            assert!((size - expected).abs() < 0.1, "{axis}: {id}: {rect:?}");
+        }
+    }
+}
+
+#[test]
+fn grid_auto_track_lists_cycle_backwards_before_explicit_grid() {
+    let doc = parse_and_layout("<style>body{margin:0}#grid{display:grid;width:500px;grid-template-columns:100px;grid-auto-columns:40px 80px;grid-template-rows:20px;justify-content:start}#a{grid-column:-4}#b{grid-column:-3}#c{grid-column:1}#d{grid-column:2}#e{grid-column:3}#grid>div{grid-row:1}</style><div id=grid><div id=a></div><div id=b></div><div id=c></div><div id=d></div><div id=e></div></div>", 800.0);
+    for (id, expected) in [("a", 40.0), ("b", 80.0), ("c", 100.0), ("d", 40.0), ("e", 80.0)] {
+        let rect = crate::dom::query_selector(&doc.root, &format!("#{id}")).unwrap().layout.border_rect;
+        assert!((rect.w - expected).abs() < 0.1, "{id}: {rect:?}");
+    }
+}
+
+#[test]
+fn grid_auto_track_list_combines_flexible_and_math_sizes() {
+    let doc = parse_and_layout("<style>body{margin:0}#grid{display:grid;width:804px;grid-auto-flow:column;grid-auto-columns:1fr max(119px,33.33% - 16px);grid-template-rows:120px}</style><div id=grid><div id=a></div><div id=b></div></div>", 1000.0);
+    let a = crate::dom::query_selector(&doc.root, "#a").unwrap().layout.border_rect;
+    let b = crate::dom::query_selector(&doc.root, "#b").unwrap().layout.border_rect;
+    let second = 804.0 * 0.3333 - 16.0;
+    assert!((b.w - second).abs() < 0.1, "{b:?}");
+    assert!((a.w - (804.0 - second)).abs() < 0.1, "{a:?}");
+}
+
+#[test]
+fn grid_auto_items_do_not_resolve_nested_percentages_against_all_columns() {
+    let doc = parse_and_layout(
+        "<style>body{margin:0}#grid{display:grid;width:1248px;grid-template-columns:repeat(4,1fr);gap:32px}.card img{display:block;width:100%;height:100%}</style><div id=grid><div id=first class=card><figure style='margin:0'><img width=288 height=192></figure></div><div id=second>short</div><div>short</div><div>short</div></div>",
+        1280.0,
+    );
+    let first = crate::dom::query_selector(&doc.root, "#first").unwrap().layout.border_rect;
+    let second = crate::dom::query_selector(&doc.root, "#second").unwrap().layout.border_rect;
+    assert!((first.w - 288.0).abs() < 0.1, "{first:?}");
+    assert!((second.x - 320.0).abs() < 0.1, "{second:?}");
+}
+
+#[test]
+fn grid_minmax_keeps_nested_math_arguments() {
+    for (minimum, maximum, expected_min, expected_max) in [
+        ("max(200px,275px)", "1fr", 275.0, 0.0),
+        ("clamp(100px,50%,300px)", "min(400px,500px)", 300.0, 400.0),
+    ] {
+        let track = crate::css::parse_single_track(&format!("minmax({minimum},{maximum})"));
+        assert_eq!(track.kind, GridTrackKind::MinMax);
+        assert_eq!(track.min_kind, GridTrackKind::Calc);
+        assert!((track.min_calc_length.unwrap().resolve(16.0, 690.0, 16.0) - expected_min).abs() < 0.01);
+        if expected_max > 0.0 {
+            assert_eq!(track.max_kind, GridTrackKind::Calc);
+            assert!((track.max_calc_length.unwrap().resolve(16.0, 690.0, 16.0) - expected_max).abs() < 0.01);
+        } else {
+            assert_eq!(track.max_kind, GridTrackKind::Fractional);
+        }
+    }
+}
+
+#[test]
+fn grid_auto_fit_nested_math_minimum_wraps_list_items() {
+    let doc = parse_and_layout(
+        "<style>body{margin:0}ul{display:grid;width:690px;padding:0;margin:0;gap:12.8px;--minimum:200px;--preferred:275px;grid-template-columns:repeat(auto-fit,minmax(max(var(--minimum),var(--preferred)),1fr))}li{min-width:200px;height:28px;list-style:none}</style><ul><li id=a></li><li id=b></li><li id=c></li><li></li><li></li><li></li><li></li><li></li><li></li><li></li><li></li></ul>",
+        1280.0,
+    );
+    let a = crate::dom::query_selector(&doc.root, "#a").unwrap().layout.border_rect;
+    let b = crate::dom::query_selector(&doc.root, "#b").unwrap().layout.border_rect;
+    let c = crate::dom::query_selector(&doc.root, "#c").unwrap().layout.border_rect;
+    assert!((a.w - 338.6).abs() < 0.1, "{a:?}");
+    assert!((b.x - 351.4).abs() < 0.1, "{b:?}");
+    assert!((c.x - a.x).abs() < 0.1);
+    assert!((c.y - a.y - 40.8).abs() < 0.1, "{c:?}");
+}
+
+#[test]
+fn spanning_rows_respect_single_item_intrinsic_growth_limits() {
+    let doc = parse_and_layout(
+        "<style>body{margin:0}#grid{display:grid;width:300px;grid-template-columns:100px 200px;grid-template-rows:max-content;gap:32px 0;align-items:start}\
+         .left{grid-column:1;height:100%}#first>div{height:235px}#second>div{height:66px}\
+         #image{grid-column:2;grid-row:1/span 3;height:442px}</style>\
+         <div id=grid><div id=first class=left><div></div></div><div id=second class=left><div></div></div><div id=image></div></div>",
+        600.0,
+    );
+    let first = crate::dom::query_selector(&doc.root, "#first").unwrap().layout.border_rect;
+    let second = crate::dom::query_selector(&doc.root, "#second").unwrap().layout.border_rect;
+    let grid = crate::dom::query_selector(&doc.root, "#grid").unwrap().layout.border_rect;
+    assert_eq!(first.h, 235.0);
+    assert_eq!(second.h, 66.0);
+    assert_eq!(second.y, 267.0);
+    assert_eq!(grid.h, 442.0);
+}
+
+#[test]
+fn dense_keyword_backfills_a_late_spanning_sidebar() {
+    for flow in ["dense", "row dense", "dense row"] {
+        let doc = parse_and_layout(&format!(
+            "<style>body{{margin:0}}#grid{{display:grid;width:300px;grid-template-columns:repeat(3,100px);grid-template-rows:repeat(3,40px);grid-auto-flow:{flow}}}\
+             .story{{grid-column:1/span 2;height:40px}}#sidebar{{grid-column:3;grid-row:span 3;height:120px}}</style>\
+             <div id=grid><div class=story></div><div class=story></div><div class=story></div><div id=sidebar></div></div>"
+        ), 600.0);
+        let sidebar = crate::dom::query_selector(&doc.root, "#sidebar").unwrap();
+        assert_eq!(sidebar.layout.border_rect.x, 200.0, "{flow}");
+        assert_eq!(sidebar.layout.border_rect.y, 0.0, "{flow}");
+    }
+}
+
+#[test]
+fn grid_repeat_count_uses_dimensionless_integer_math() {
+    for (expression, expected) in [("calc(5 - 1)", 4), ("calc(2.5)", 3), ("min(4, 6)", 4)] {
+        let tracks = crate::css::parse_track_list(
+            &format!("repeat({expression}, 100px) 1fr"), &mut Vec::new());
+        assert_eq!(tracks.len(), expected + 1, "{expression}");
+    }
+    let doc = parse_and_layout(
+        "<style>body{margin:0}#grid{display:grid;width:500px;--count:5;grid-template-columns:repeat(calc(var(--count) - 1),100px) 1fr}#grid>div{height:20px}</style><div id=grid><div id=a></div><div id=b></div><div id=c></div><div id=d></div><div id=e></div></div>",
+        800.0,
+    );
+    for (i, id) in ["a", "b", "c", "d", "e"].iter().enumerate() {
+        let rect = crate::dom::query_selector(&doc.root, &format!("#{id}")).unwrap().layout.border_rect;
+        assert_eq!(rect.y, 0.0);
+        assert_eq!(rect.x, i as f32 * 100.0);
+        assert_eq!(rect.w, 100.0);
+    }
+}
+
+#[test]
+fn grid_inline_alignment_preserves_signed_end_and_center_overflow() {
+    for (alignment, expected) in [
+        ("end", -60.0),
+        ("center", -30.0),
+        ("unsafe end", -60.0),
+        ("unsafe center", -30.0),
+        ("start", 0.0),
+    ] {
+        let doc = parse_and_layout(&format!(
+            "<style>body{{margin:0}}#grid{{display:grid;width:40px;grid-template-columns:40px}}#item{{width:100px;min-width:0;height:10px;justify-self:{alignment}}}</style><div id=grid><div id=item></div></div>"
+        ), 800.0);
+        let grid = crate::dom::query_selector(&doc.root, "#grid").unwrap().layout.border_rect;
+        let item = crate::dom::query_selector(&doc.root, "#item").unwrap().layout.border_rect;
+        assert!((item.w - 100.0).abs() < 0.1, "{alignment}: {item:?}");
+        assert!((item.x - grid.x - expected).abs() < 0.1,
+            "{alignment}: grid {grid:?}, item {item:?}");
+    }
+}
+
+#[test]
+fn grid_inline_safe_alignment_falls_back_only_for_overflow() {
+    for (parent, child, width, expected) in [
+        ("start", "safe end", 100.0, 0.0),
+        ("start", "safe center", 100.0, 0.0),
+        ("safe end", "auto", 100.0, 0.0),
+        ("safe center", "auto", 100.0, 0.0),
+        ("safe end", "unsafe end", 100.0, -60.0),
+        ("safe center", "center", 100.0, -30.0),
+        ("end", "safe center", 100.0, 0.0),
+        ("start", "safe end", 20.0, 20.0),
+        ("start", "safe center", 20.0, 10.0),
+        ("safe end", "auto", 20.0, 20.0),
+        ("safe center", "auto", 20.0, 10.0),
+        ("start", "safe end;justify-self:end", 100.0, -60.0),
+    ] {
+        let doc = parse_and_layout(&format!(
+            "<style>body{{margin:0}}#grid{{display:grid;width:40px;grid-template-columns:40px;justify-items:{parent}}}#item{{width:{width}px;min-width:0;height:10px;justify-self:{child}}}</style><div id=grid><div id=item></div></div>"
+        ), 800.0);
+        let grid = crate::dom::query_selector(&doc.root, "#grid").unwrap().layout.border_rect;
+        let item = crate::dom::query_selector(&doc.root, "#item").unwrap().layout.border_rect;
+        assert!((item.x - grid.x - expected).abs() < 0.1,
+            "{parent}/{child}/{width}: grid {grid:?}, item {item:?}");
+    }
+}
+
+#[test]
+fn grid_block_safe_alignment_honors_overflow_overrides_and_margins() {
+    for direction in ["ltr", "rtl"] {
+        for (parent, child, height, margins, expected) in [
+            ("start", "safe center", 100, "", 0.0),
+            ("safe end", "auto", 100, "", 0.0),
+            ("safe center", "auto", 100, "", 0.0),
+            ("safe center", "unsafe center", 100, "", -30.0),
+            ("safe end", "end", 100, "", -60.0),
+            ("start", "safe end", 20, "", 20.0),
+            ("safe center", "auto", 20, "", 10.0),
+            ("start", "safe center", 100, "margin-top:2px;margin-bottom:4px", 2.0),
+            ("start", "unsafe center", 100, "margin-top:2px;margin-bottom:4px", -31.0),
+            ("center", "auto", 20, "margin-top:auto", 20.0),
+            ("end", "auto", 20, "margin-bottom:auto", 0.0),
+            ("end", "auto", 20, "margin-top:auto;margin-bottom:auto", 10.0),
+            ("center", "auto", 100, "margin-top:auto;margin-bottom:auto", 0.0),
+            ("start", "safe center;align-self:center", 100, "", -30.0),
+        ] {
+            let doc = parse_and_layout(&format!(r#"<!doctype html><style>
+                body{{margin:0}}#grid{{display:grid;width:80px;height:40px;
+                grid-template-columns:80px;grid-template-rows:40px;direction:{direction};align-items:{parent}}}
+                #item{{height:{height}px;min-height:0;align-self:{child};{margins}}}
+                </style><div id=grid><div id=item></div></div>"#), 400.0);
+            let grid = crate::dom::query_selector(&doc.root, "#grid").unwrap().layout.content_rect;
+            let item = crate::dom::query_selector(&doc.root, "#item").unwrap().layout.border_rect;
+            assert!((item.y - grid.y - expected).abs() < 0.1,
+                "{direction} {parent}/{child}/{height}/{margins}: {grid:?}, {item:?}");
+        }
+    }
+}
+
+#[test]
+fn grid_block_safe_alignment_mutations_match_fresh_layout() {
+    let html = |alignment: &str| format!(r#"<!doctype html><style>
+        body{{margin:0}}#grid{{display:grid;width:80px;height:40px;
+        grid-template-columns:80px;grid-template-rows:40px;align-items:safe center}}
+        #item{{height:100px;min-height:0;align-self:{alignment}}}
+        </style><div id=grid><div id=item></div></div>"#);
+    let mut warm = parse_and_layout(&html("safe center"), 400.0);
+    let item = warm.get_element_by_id("item").unwrap();
+    let mut engine = crate::layout::LayoutEngine::new();
+    for alignment in ["unsafe center", "safe center", "unsafe end", "safe end", "auto"] {
+        warm.set_style_property(item, "align-self", alignment);
+        for width in [400.0, 240.0, 400.0] {
+            engine.layout(&mut warm, width);
+            let fresh = parse_and_layout(&html(alignment), width);
+            for selector in ["#grid", "#item"] {
+                let actual = crate::dom::query_selector(&warm.root, selector).unwrap().layout.border_rect;
+                let expected = crate::dom::query_selector(&fresh.root, selector).unwrap().layout.border_rect;
+                assert_eq!(actual, expected, "{alignment}/{width}/{selector}");
+            }
+        }
+    }
+}
+
+#[test]
+fn grid_block_safe_alignment_applies_to_subgrid_and_subgrid_descendants() {
+    for inherited_rows in [false, true] {
+        for (alignment, expected) in [("safe center", 0.0), ("safe end", 0.0),
+            ("unsafe center", -30.0), ("unsafe end", -60.0)] {
+            let (rows, item_style, child_style, subject) = if inherited_rows {
+                ("subgrid", format!("align-items:{alignment}"), "height:100px", "#child")
+            } else {
+                ("auto", format!("height:100px;align-self:{alignment}"), "height:10px", "#sub")
+            };
+            let doc = parse_and_layout(&format!(r#"<!doctype html><style>
+                body{{margin:0}}#grid{{display:grid;width:80px;height:40px;
+                grid-template-columns:80px;grid-template-rows:40px}}
+                #sub{{display:grid;grid-template-columns:subgrid;grid-template-rows:{rows};{item_style}}}
+                #child{{{child_style}}}</style>
+                <div id=grid><div id=sub><div id=child></div></div></div>"#), 400.0);
+            let grid = crate::dom::query_selector(&doc.root, "#grid").unwrap().layout.content_rect;
+            let item = crate::dom::query_selector(&doc.root, subject).unwrap().layout.border_rect;
+            assert!((item.y - grid.y - expected).abs() < 0.1,
+                "rows={rows}, {alignment}: {grid:?}, {item:?}");
+        }
+    }
+}
+
+#[test]
+fn grid_block_safe_alignment_applies_to_positioned_static_rectangles() {
+    for (parent, own, x, y) in [
+        ("safe center", "auto", 0.0, 0.0),
+        ("center", "safe center", 0.0, 0.0),
+        ("safe center", "unsafe center", -20.0, -30.0),
+    ] {
+        let doc = parse_and_layout(&format!(r#"<!doctype html><style>
+            body{{margin:0}}#grid{{position:relative;display:grid;width:80px;height:40px;
+            grid-template-columns:80px;grid-template-rows:40px;place-items:{parent}}}
+            #item{{position:absolute;width:120px;height:100px;place-self:{own}}}
+            </style><div id=grid><div id=item></div></div>"#), 400.0);
+        let grid = crate::dom::query_selector(&doc.root, "#grid").unwrap().layout.content_rect;
+        let item = crate::dom::query_selector(&doc.root, "#item").unwrap().layout.border_rect;
+        assert!((item.x - grid.x - x).abs() < 0.1 && (item.y - grid.y - y).abs() < 0.1,
+            "{parent}/{own}: {grid:?}, {item:?}");
+    }
+}
+
+#[test]
+fn grid_inline_alignment_safety_inherit_and_initial_preserve_other_flags() {
+    use crate::css::property_defs::{
+        SAFETY_ALIGN_ITEMS, SAFETY_JUSTIFY_ITEMS, SAFETY_JUSTIFY_SELF,
+    };
+    let doc = parse(
+        "<style>#parent{justify-items:safe center;justify-self:safe end}#inherited{justify-items:inherit;justify-self:inherit;align-items:safe center}#reset{justify-items:safe end;justify-self:safe end;justify-items:initial;justify-self:initial;align-items:safe center}</style><div id=parent><div id=inherited></div><div id=reset></div></div>"
+    );
+    let inherited = crate::dom::query_selector(&doc.root, "#inherited").unwrap();
+    assert_eq!(inherited.style.justify_items, AlignItems::Center);
+    assert_eq!(inherited.style.justify_self, AlignSelf::FlexEnd);
+    let horizontal = SAFETY_JUSTIFY_ITEMS | SAFETY_JUSTIFY_SELF;
+    assert_eq!(inherited.style.align_safety & horizontal, horizontal);
+    assert_ne!(inherited.style.align_safety & SAFETY_ALIGN_ITEMS, 0);
+    let reset = crate::dom::query_selector(&doc.root, "#reset").unwrap();
+    assert_eq!(reset.style.align_safety & horizontal, 0);
+    assert_ne!(reset.style.align_safety & SAFETY_ALIGN_ITEMS, 0);
+}
+
+#[test]
+fn grid_inline_auto_margins_distribute_only_positive_free_space() {
+    for (left, right, width, expected) in [
+        ("auto", "auto", 100.0, 0.0),
+        ("auto", "0", 100.0, 0.0),
+        ("0", "auto", 100.0, 0.0),
+        ("auto", "auto", 20.0, 10.0),
+        ("auto", "0", 20.0, 20.0),
+        ("0", "auto", 20.0, 0.0),
+    ] {
+        for alignment in ["end", "center", "safe end"] {
+            let doc = parse_and_layout(&format!(
+                "<style>body{{margin:0}}#grid{{display:grid;width:40px;grid-template-columns:40px}}#item{{width:{width}px;min-width:0;height:10px;margin-left:{left};margin-right:{right};justify-self:{alignment}}}</style><div id=grid><div id=item></div></div>"
+            ), 800.0);
+            let grid = crate::dom::query_selector(&doc.root, "#grid").unwrap().layout.border_rect;
+            let item = crate::dom::query_selector(&doc.root, "#item").unwrap().layout.border_rect;
+            assert!((item.x - grid.x - expected).abs() < 0.1,
+                "{left}/{right}/{width}/{alignment}: grid {grid:?}, item {item:?}");
+        }
+    }
+}
+
+#[test]
+fn grid_zero_fraction_inline_layout_clips_resting_label_and_reveals_full_track() {
+    for (tracks, expected_width, icon_offset) in [
+        ("0fr auto", 16.0, 0.0),
+        ("1fr auto", 116.0, 100.0),
+    ] {
+        let doc = parse_and_layout(&format!(
+            "<style>body{{margin:0}}#host{{width:300px}}#grid{{display:inline-grid;grid-template-columns:{tracks};overflow:hidden;column-gap:0;align-items:center}}#label{{display:flex;min-width:0;white-space:nowrap;justify-self:end}}#content{{display:block;width:100px;height:16px;background:red}}#icon{{display:inline-flex;width:16px;height:16px;background:blue}}#after{{display:inline-block;width:12px;height:16px}}</style><div id=host><span id=grid><span id=label><span id=content></span></span><span id=icon></span></span><span id=after></span></div>"
+        ), 800.0);
+        let node = |id| crate::dom::query_selector(&doc.root, id).unwrap();
+        let grid = node("#grid");
+        let grid_rect = grid.layout.border_rect;
+        let label = node("#label").layout.border_rect;
+        let content = node("#content").layout.border_rect;
+        let icon = node("#icon").layout.border_rect;
+        let after = node("#after").layout.border_rect;
+        assert_eq!(grid.style.display, Display::InlineGrid);
+        assert_eq!(grid.style.overflow_x, Overflow::Hidden);
+        assert!((grid_rect.w - expected_width).abs() < 0.1,
+            "{tracks}: inline-grid used size {grid_rect:?}");
+        assert!((icon.x - grid_rect.x - icon_offset).abs() < 0.1,
+            "{tracks}: icon {icon:?}, grid {grid_rect:?}");
+        assert!((icon.w - 16.0).abs() < 0.1);
+        assert!((after.x - grid_rect.right()).abs() < 0.1,
+            "{tracks}: following inline {after:?} must use the actual grid width");
+        assert!((content.w - 100.0).abs() < 0.1,
+            "{tracks}: label content must not be shrunk into the icon");
+        if tracks == "0fr auto" {
+            assert!(label.right() <= grid_rect.x + 0.1,
+                "resting label must lie outside the grid's overflow clip: {label:?}");
+            assert!(content.right() <= grid_rect.x + 0.1,
+                "resting content must not overlap the visible icon: {content:?} {icon:?}");
+        } else {
+            assert!((label.x - grid_rect.x).abs() < 0.1);
+            assert!((content.x - grid_rect.x).abs() < 0.1);
+            assert!(content.right() <= icon.x + 0.1,
+                "revealed label must precede rather than overlap the icon: {content:?} {icon:?}");
+        }
+    }
+}
+
+#[test]
+fn grid_zero_fraction_intrinsics_use_track_base_not_overflowing_label() {
+    for (tracks, label_minimum, minimum, maximum) in [
+        ("0fr auto", "0", 16.0, 16.0),
+        ("0fr auto", "auto", 116.0, 116.0),
+        ("minmax(24px,0fr) auto", "0", 40.0, 40.0),
+        ("1fr auto", "0", 16.0, 116.0),
+        ("0fr 16px", "0", 16.0, 16.0),
+    ] {
+        let doc = parse(&format!(
+            "<style>#grid{{display:inline-grid;grid-template-columns:{tracks};overflow:hidden}}#label{{display:flex;min-width:{label_minimum};white-space:nowrap;justify-self:end}}#content{{width:100px;height:16px}}#icon{{width:16px;height:16px}}</style><div id=grid><span id=label><span id=content></span></span><span id=icon></span></div>"
+        ));
+        let grid = crate::dom::query_selector(&doc.root, "#grid").unwrap();
+        let engine = LayoutEngine::new();
+        let sizes = crate::layout::grid::intrinsic_column_sizes(&engine, grid, 16.0, 16.0).unwrap();
+        assert!((sizes.min_content - minimum).abs() < 0.1,
+            "{tracks}/{label_minimum}: {sizes:?}");
+        assert!((sizes.max_content - maximum).abs() < 0.1,
+            "{tracks}/{label_minimum}: {sizes:?}");
+    }
+}
+
+#[test]
+fn grid_zero_fraction_intrinsics_preserve_gaps_edges_and_complex_fallback() {
+    let doc = parse(
+        "<style>#grid{display:inline-grid;grid-template-columns:0fr auto;column-gap:7px}#label{display:flex;min-width:0;padding:3px;border:1px solid;white-space:nowrap}#content{width:100px;height:16px}#icon{width:16px;height:16px}</style><div id=grid><span id=label><span id=content></span></span><span id=icon></span></div>"
+    );
+    let grid = crate::dom::query_selector(&doc.root, "#grid").unwrap();
+    let engine = LayoutEngine::new();
+    let sizes = crate::layout::grid::intrinsic_column_sizes(&engine, grid, 16.0, 16.0).unwrap();
+    assert!((sizes.min_content - 31.0).abs() < 0.1, "{sizes:?}");
+    assert!((sizes.max_content - 31.0).abs() < 0.1, "{sizes:?}");
+    for extra in ["grid-column:span 2", "grid-column:2", "grid-row:2"] {
+        let doc = parse(&format!(
+            "<style>#grid{{display:inline-grid;grid-template-columns:0fr auto}}#item{{{extra}}}</style><div id=grid><span id=item>Label</span><span>Icon</span></div>"
+        ));
+        let grid = crate::dom::query_selector(&doc.root, "#grid").unwrap();
+        assert!(crate::layout::grid::intrinsic_column_sizes(&engine, grid, 16.0, 16.0).is_none());
+    }
+}
+
+#[test]
+fn grid_cyclic_percent_width_zero_minimum_keeps_spanning_controls_in_container() {
+    for width in ["100%", "calc(100% - 0px)"] {
+        let doc = parse_and_layout(&format!(
+            "<style>body{{margin:0}}#grid{{display:grid;width:240px;grid-template-columns:repeat(12,1fr)}}#item{{grid-column:span 12;width:{width};min-width:0}}#strip{{white-space:nowrap}}#strip>span{{display:inline-block;width:180px;height:20px}}#controls{{width:60px;height:20px;margin-inline:auto}}</style><div id=grid><div id=item><div id=strip><span></span><span></span><span></span><span></span><span></span></div><div id=controls>1 / 5</div></div></div>"
+        ), 800.0);
+        let rect = |id| crate::dom::query_selector(&doc.root, id).unwrap().layout.border_rect;
+        let grid = rect("#grid");
+        let item = rect("#item");
+        let controls = rect("#controls");
+        assert!((item.w - 240.0).abs() < 0.1, "{width}: {item:?}");
+        assert!((controls.x + controls.w / 2.0 - grid.x - grid.w / 2.0).abs() < 0.1,
+            "{width}: controls {controls:?}, grid {grid:?}");
+        assert!(controls.x >= grid.x && controls.right() <= grid.right());
+    }
+}
+
+#[test]
+fn grid_cyclic_percent_zero_minimum_does_not_erase_definite_or_auto_minimums() {
+    for (width, minimum, expected_first, expected_second) in [
+        ("100%", "0", 120.0, 120.0),
+        ("100%", "auto", 600.0, 0.0),
+        ("300px", "0", 300.0, 0.0),
+    ] {
+        let doc = parse_and_layout(&format!(
+            "<style>body{{margin:0}}#grid{{display:grid;width:240px;grid-template-columns:1fr 1fr}}#item{{width:{width};min-width:{minimum}}}#wide{{width:600px;height:20px}}</style><div id=grid><div id=item><div id=wide></div></div><div id=second></div></div>"
+        ), 800.0);
+        let item = crate::dom::query_selector(&doc.root, "#item").unwrap().layout.border_rect;
+        let second = crate::dom::query_selector(&doc.root, "#second").unwrap().layout.border_rect;
+        assert!((item.w - expected_first).abs() < 0.1, "{width}/{minimum}: {item:?}");
+        assert!((second.w - expected_second).abs() < 0.1, "{width}/{minimum}: {second:?}");
+    }
+}
+
+#[test]
+fn grid_spanning_flexible_auto_minimum_keeps_nowrap_strip_controls_centered() {
+    for width in ["auto", "100%", "calc(100% - 0px)"] {
+        let doc = parse_and_layout(&format!(
+            "<style>body{{margin:0}}#grid{{display:grid;width:1280px;grid-template-columns:repeat(12,1fr);gap:32px}}#item{{grid-column:span 12;width:{width};min-width:auto}}#stack{{display:flex;flex-direction:column-reverse}}#strip{{white-space:nowrap}}#strip>span{{display:inline-block;width:86vw;height:40px;vertical-align:top}}#controls{{width:168px;height:44px;margin:16px auto 0}}</style><div id=grid><div id=item><div id=stack><div id=controls>1 / 5</div><div id=strip><span id=tile></span><span></span><span></span><span></span><span></span></div></div></div></div>"
+        ), 1280.0);
+        let rect = |id| crate::dom::query_selector(&doc.root, id).unwrap().layout.border_rect;
+        let grid = rect("#grid");
+        let item = rect("#item");
+        let stack = rect("#stack");
+        let controls = rect("#controls");
+        assert!((item.w - 1280.0).abs() < 0.1, "{width}: item {item:?}");
+        assert!((stack.w - 1280.0).abs() < 0.1, "{width}: stack {stack:?}");
+        assert!((controls.x - grid.x - 556.0).abs() < 0.1,
+            "{width}: controls {controls:?}, grid {grid:?}");
+        assert!((rect("#tile").w - 1100.8).abs() < 0.1,
+            "nowrap content must still overflow rather than shrink");
+    }
+}
+
+#[test]
+fn picture_grid_item_keeps_its_named_area_and_image_constraints() {
+    let doc = parse_and_layout(r"<style>
+        #figure{display:grid;width:280px;grid-template-areas:'image'}
+        #figure>*{grid-area:image}
+        #image{display:block;width:auto;height:auto;max-width:100%;aspect-ratio:2/1;object-fit:cover}
+        #overlay{width:40px;height:40px;align-self:end;justify-self:start}
+        </style><div id=figure><picture id=picture><source srcset=''><img id=image width=1000 height=563></picture><a id=overlay></a></div>", 800.0);
+    let rect = |selector| crate::dom::query_selector(&doc.root, selector).unwrap().layout.border_rect;
+    let figure = rect("#figure");
+    let picture = rect("#picture");
+    let image = rect("#image");
+    let overlay = rect("#overlay");
+    assert!((image.w - 280.0).abs() < 0.1, "image: {image:?}");
+    assert!((image.h - 140.0).abs() < 0.1, "image: {image:?}");
+    assert!((picture.h - 140.0).abs() < 0.1, "picture: {picture:?}");
+    assert!((figure.h - 140.0).abs() < 0.1, "figure: {figure:?}");
+    assert!((overlay.y + overlay.h - image.y - image.h).abs() < 0.1,
+        "overlay: {overlay:?}, image: {image:?}");
+}
+
+#[test]
+fn image_auto_ratio_keeps_natural_dimensions_after_max_width() {
+    let doc = parse_and_layout(r"<style>
+        #parent{width:280px}img{display:block;width:auto;height:auto;max-width:100%;aspect-ratio:auto 2/1}
+        </style><div id=parent><img id=image width=1000 height=400></div>", 800.0);
+    let image = crate::dom::query_selector(&doc.root, "#image").unwrap();
+    assert!(image.style.aspect_ratio_auto);
+    assert!((image.layout.content_rect.w - 280.0).abs() < 0.1);
+    assert!((image.layout.content_rect.h - 112.0).abs() < 0.1);
+}
+
+#[test]
+fn image_specified_ratio_transfers_definite_height_using_sizing_box() {
+    for sizing in ["content-box", "border-box"] {
+        let doc = parse_and_layout(&format!(r"<style>
+            img{{display:block;width:auto;height:40px;padding:10px;aspect-ratio:2/1;box-sizing:{sizing}}}
+            </style><img id=image width=1000 height=400>"), 800.0);
+        let image = crate::dom::query_selector(&doc.root, "#image").unwrap();
+        let rect = if sizing == "border-box" {image.layout.border_rect} else {image.layout.content_rect};
+        assert!((rect.w - 80.0).abs() < 0.1 && (rect.h - 40.0).abs() < 0.1,
+            "{sizing}: {rect:?}");
+    }
+}
+
+#[test]
+fn inline_variable_repeat_grid_keeps_nested_flex_cards_equal() {
+    let doc = parse_and_layout(r"<style>
+        .container{width:590px;container:card-content/inline-size}
+        #grid{display:grid;width:590px;grid-auto-flow:column;grid-template-columns:1fr;gap:10px 20px;justify-content:space-between}
+        @container card-content (width > 313px){#grid{grid-template-columns:repeat(var(--count),1fr)}}
+        .card{display:flex;flex-direction:column;flex-grow:1;gap:8px;min-width:auto}
+        .column{display:flex;flex-direction:column;gap:8px}
+        h2{font:22px/22px sans-serif;margin:0}p{font:12px/16px sans-serif;margin:0}
+        </style><div class=container><div id=grid style='--count:2'><div class=card id=first><div class=column><h2>Several words form the first headline about today's news</h2><p>Opinion | Author</p></div></div><div class=card id=second><div class=column><h2>Another headline about public calls for reimbursement</h2><p>News | Author</p></div></div></div></div>", 800.0);
+    for id in ["#first", "#second"] {
+        let rect = crate::dom::query_selector(&doc.root, id).unwrap().layout.border_rect;
+        assert!((rect.w - 285.0).abs() < 0.1, "{id}: {rect:?}");
+        assert!(rect.h < 150.0, "{id}: {rect:?}");
+    }
+}
+
+#[test]
+fn row_subgrid_normal_and_zero_gaps_remain_distinct() {
+    for (gap, offset) in [("", 120.0), ("row-gap:normal", 120.0), ("row-gap:0", 110.0)] {
+        let doc = parse_and_layout(&format!(r"<style>
+            #grid{{display:grid;width:300px;grid-template-rows:100px 100px;row-gap:20px}}
+            #card{{display:grid;grid-row:1/3;grid-template-rows:subgrid;{gap}}}
+            #card>div{{height:20px;align-self:start}}
+            </style><div id=grid><div id=card><div id=first></div><div id=second></div></div></div>"), 500.0);
+        let first = crate::dom::query_selector(&doc.root, "#first").unwrap().layout.border_rect;
+        let second = crate::dom::query_selector(&doc.root, "#second").unwrap().layout.border_rect;
+        assert!((second.y - first.y - offset).abs() < 0.01, "{gap}: {first:?} {second:?}");
+    }
+}
+
+#[test]
+fn row_subgrid_cards_keep_box_edges_and_descendant_row_contributions() {
+    let doc = parse_and_layout(r"<style>
+        #grid{display:grid;width:600px;grid-template-columns:1fr 1fr;grid-template-rows:auto 1fr;gap:24px}
+        .card{box-sizing:border-box;display:grid;grid-template-rows:subgrid;grid-row:span 2;gap:8px;padding:40px;border-top:6px solid;border-right:6px solid}
+        .number{height:66px}.description{height:27px}
+        </style><div id=grid><div id=a class=card><div id=number class=number></div><div id=description class=description></div></div>
+        <div id=b class=card><div class=number></div><div class=description></div></div></div>", 800.0);
+    let rect = |id: &str| crate::dom::query_selector(&doc.root, &format!("#{id}")).unwrap().layout.border_rect;
+    let a = rect("a");
+    let b = rect("b");
+    assert!((a.w - 288.0).abs() < 0.01, "card width: {a:?}");
+    assert!((a.h - 187.0).abs() < 0.01, "card height: {a:?}");
+    assert!((b.x - a.x - a.w - 24.0).abs() < 0.01, "column gap: {a:?} {b:?}");
+    let number = rect("number");
+    let description = rect("description");
+    assert!((number.w - 202.0).abs() < 0.01, "number width: {number:?}");
+    assert!((number.y - a.y - 46.0).abs() < 0.01, "top inset: {number:?}");
+    assert!((description.y - number.y - number.h - 8.0).abs() < 0.01,
+        "subgrid row gap: {number:?} {description:?}");
+    assert!((a.y + a.h - description.y - description.h - 40.0).abs() < 0.01,
+        "bottom inset: {a:?} {description:?}");
+}
+
+#[test]
+fn spanning_base_growth_uses_nonaffected_track_capacity_before_exceeding_limits() {
+    for axis in ["columns", "rows"] {
+        for (tracks, expected) in [
+            ("minmax(auto,50px) minmax(0,auto)", [50.0, 150.0]),
+            ("minmax(0,auto) minmax(auto,50px)", [150.0, 50.0]),
+            ("minmax(auto,50px) minmax(20px,50px)", [150.0, 50.0]),
+        ] {
+            let placement = if axis == "columns" { "column" } else { "row" };
+            let minimum = if axis == "columns" { "width" } else { "height" };
+            let doc = parse_and_layout(&format!(
+                "<style>#grid{{display:grid;width:200px;grid-template-{axis}:{tracks};justify-content:start;align-content:start}}#span{{grid-{placement}:1/3;min-{minimum}:200px}}#first{{grid-{placement}:1}}#second{{grid-{placement}:2}}</style><div id=grid><div id=span></div><div id=first></div><div id=second></div></div>"
+            ), 800.0);
+            for (id, expected) in ["first", "second"].into_iter().zip(expected) {
+                let rect = crate::dom::query_selector(&doc.root, &format!("#{id}")).unwrap().layout.border_rect;
+                let actual = if axis == "columns" { rect.w } else { rect.h };
+                assert!((actual - expected).abs() < 0.01, "{axis}/{tracks}/{id}: {actual} != {expected}");
+            }
+        }
+    }
+}
+
+#[test]
+fn finite_grid_maxima_freeze_then_accommodate_required_spanning_minimums() {
+    for axis in ["columns", "rows"] {
+        for (tracks, gap, expected) in [
+            ("minmax(auto,50px) auto", 0, [50.0, 150.0]),
+            ("auto minmax(auto,50px)", 0, [150.0, 50.0]),
+            ("minmax(auto,50px) minmax(auto,50px)", 0, [100.0, 100.0]),
+            ("minmax(auto,50px) auto", 20, [50.0, 130.0]),
+        ] {
+            let placement = if axis == "columns" { "column" } else { "row" };
+            let minimum = if axis == "columns" { "width" } else { "height" };
+            let doc = parse_and_layout(&format!(
+                "<style>#grid{{display:grid;width:200px;grid-template-{axis}:{tracks};gap:{gap}px;justify-content:start;align-content:start}}#span{{grid-{placement}:1/3;min-{minimum}:200px}}#first{{grid-{placement}:1}}#second{{grid-{placement}:2}}</style><div id=grid><div id=span></div><div id=first></div><div id=second></div></div>"
+            ), 800.0);
+            for (id, expected) in ["first", "second"].into_iter().zip(expected) {
+                let rect = crate::dom::query_selector(&doc.root, &format!("#{id}")).unwrap().layout.border_rect;
+                let actual = if axis == "columns" { rect.w } else { rect.h };
+                assert!((actual - expected).abs() < 0.01, "{axis}/{tracks}/{gap}/{id}: {actual} != {expected}");
+            }
+        }
+    }
+}
+
+#[test]
+fn unequal_flexible_spans_commit_together_on_both_axes() {
+    for axis in ["columns", "rows"] {
+        for reversed in [false, true] {
+            let placement = if axis == "columns" { "column" } else { "row" };
+            let minimum = if axis == "columns" { "width" } else { "height" };
+            let short = format!("<div style='grid-{placement}:1/3;min-{minimum}:100px'></div>");
+            let long = format!("<div style='grid-{placement}:1/4;min-{minimum}:200px'></div>");
+            let items = if reversed { format!("{long}{short}") } else { format!("{short}{long}") };
+            let doc = parse_and_layout(&format!(
+                "<style>#grid{{display:grid;width:100px;height:100px;grid-template-{axis}:20px 1fr 3fr;justify-content:start;align-content:start}}#first{{grid-{placement}:2}}#second{{grid-{placement}:3}}</style><div id=grid>{items}<div id=first></div><div id=second></div></div>"
+            ), 800.0);
+            for (id, expected) in [("first", 80.0), ("second", 135.0)] {
+                let rect = crate::dom::query_selector(&doc.root, &format!("#{id}")).unwrap().layout.border_rect;
+                let actual = if axis == "columns" { rect.w } else { rect.h };
+                assert!((actual - expected).abs() < 0.01, "{axis}/{reversed}/{id}: {actual} != {expected}");
+            }
+        }
+    }
+}
+
+#[test]
+fn single_flexible_track_initializes_automatic_minimum_before_spanning_growth() {
+    for (minimum, expected) in [("auto", [400.0, 352.0]), ("0", [376.0, 376.0])] {
+        let doc = parse_and_layout(&format!(
+            "<style>#grid{{display:grid;width:768px;grid-template-columns:1fr 1fr;gap:16px}}#first{{min-width:{minimum}}}</style><div id=grid><div id=first><div style='width:400px'></div></div><div id=second></div></div>"
+        ), 900.0);
+        for (id, width) in ["first", "second"].into_iter().zip(expected) {
+            let actual = crate::dom::query_selector(&doc.root, &format!("#{id}")).unwrap().layout.border_rect.w;
+            assert!((actual - width).abs() < 0.01, "{minimum}/{id}: {actual} != {width}");
+        }
+    }
+}
+
+#[test]
+fn flexible_spanning_minimums_use_factors_on_both_axes() {
+    for axis in ["columns", "rows"] {
+        for (tracks, expected) in [
+            ("20px 1fr 3fr", [45.0, 135.0]),
+            ("20px .1fr .3fr", [72.0, 108.0]),
+            ("20px 0fr 0fr", [90.0, 90.0]),
+            ("20px 3fr 1fr", [135.0, 45.0]),
+        ] {
+            let placement = if axis == "columns" { "column" } else { "row" };
+            let minimum = if axis == "columns" { "width" } else { "height" };
+            let doc = parse_and_layout(&format!(
+                "<style>#grid{{display:grid;width:100px;height:100px;grid-template-{axis}:{tracks};justify-content:start;align-content:start}}#span{{grid-{placement}:1/4;min-{minimum}:200px}}#first{{grid-{placement}:2}}#second{{grid-{placement}:3}}</style><div id=grid><div id=span></div><div id=first></div><div id=second></div></div>"
+            ), 800.0);
+            for (id, expected) in ["first", "second"].into_iter().zip(expected) {
+                let rect = crate::dom::query_selector(&doc.root, &format!("#{id}")).unwrap().layout.border_rect;
+                let actual = if axis == "columns" { rect.w } else { rect.h };
+                assert!((actual - expected).abs() < 0.01, "{axis}/{tracks}/{id}: {actual} != {expected}");
+            }
+        }
+    }
+}
+
+#[test]
+fn flexible_spanning_explicit_minimum_includes_its_outer_box() {
+    for (item_style, expected) in [
+        ("min-width:200px;padding:0 10px;box-sizing:border-box", [45.0, 135.0]),
+        ("min-width:200px;padding:0 10px;box-sizing:content-box", [50.0, 150.0]),
+        ("min-width:200px;max-width:50px", [45.0, 135.0]),
+    ] {
+        let doc = parse_and_layout(&format!(
+            "<style>#grid{{display:grid;width:100px;grid-template-columns:20px 1fr 3fr}}#span{{grid-column:1/4;{item_style}}}#first{{grid-column:2}}#second{{grid-column:3}}</style><div id=grid><div id=span></div><div id=first></div><div id=second></div></div>"
+        ), 800.0);
+        for (id, expected) in ["first", "second"].into_iter().zip(expected) {
+            let width = crate::dom::query_selector(&doc.root, &format!("#{id}")).unwrap().layout.border_rect.w;
+            assert!((width - expected).abs() < 0.01, "{item_style}/{id}: {width} != {expected}");
+        }
+    }
+}
+
+#[test]
+fn intrinsic_grid_functions_keep_content_contributions_separate_from_auto_minimums() {
+    for (columns, expected) in [
+        ("min-content auto", [200.0, 0.0]),
+        ("max-content auto", [200.0, 0.0]),
+        ("auto max-content", [0.0, 200.0]),
+        ("minmax(min-content,max-content) auto", [200.0, 0.0]),
+        ("minmax(0,min-content) auto", [100.0, 100.0]),
+        ("min-content max-content", [100.0, 100.0]),
+    ] {
+        let doc = parse_and_layout(&format!(
+            "<style>body{{margin:0}}#grid{{display:grid;width:300px;grid-template-columns:{columns};justify-content:start}}#span{{grid-column:1/3;grid-row:1;min-width:0}}#first{{grid-column:1;grid-row:1}}#second{{grid-column:2;grid-row:1}}</style><div id=grid><div id=span><div style='width:200px;height:20px'></div></div><div id=first></div><div id=second></div></div>"
+        ), 800.0);
+        for (id, width) in ["first", "second"].into_iter().zip(expected) {
+            assert_eq!(crate::dom::query_selector(&doc.root, &format!("#{id}")).unwrap().layout.border_rect.w,
+                width, "{columns}/{id}");
+        }
+    }
+}
+
+#[test]
+fn nonspanning_intrinsic_tracks_preserve_min_content_even_with_zero_item_minimum() {
+    for columns in ["min-content", "max-content", "minmax(0,min-content)", "minmax(min-content,max-content)"] {
+        let doc = parse_and_layout(&format!(
+            "<style>#grid{{display:grid;width:300px;grid-template-columns:{columns};justify-content:start}}#item{{min-width:0}}</style><div id=grid><div id=item><div style='width:200px;height:20px'></div></div></div>"
+        ), 800.0);
+        assert_eq!(crate::dom::query_selector(&doc.root, "#item").unwrap().layout.border_rect.w, 200.0, "{columns}");
+    }
+}
+
+#[test]
+fn fit_content_row_growth_respects_caps_without_clamping_automatic_minimums() {
+    for (height, rows, item_style, expected) in [
+        ("auto", "fit-content(50px)", "min-height:0", 50.0),
+        ("auto", "fit-content(50px)", "overflow:hidden", 50.0),
+        ("auto", "fit-content(50px)", "min-height:80px", 80.0),
+        ("auto", "fit-content(50px)", "", 200.0),
+        ("100px", "fit-content(50px)", "min-height:0", 50.0),
+        ("60px", "fit-content(50px)", "min-height:0", 40.0),
+        ("auto", "fit-content(50px)", "min-height:80px;padding:10px 0;box-sizing:border-box", 80.0),
+        ("auto", "fit-content(50px)", "min-height:80px;padding:10px 0;box-sizing:content-box", 100.0),
+        ("200px", "fit-content(25%)", "min-height:0", 50.0),
+        ("200px", "fit-content(calc(20px + 15%))", "min-height:0", 50.0),
+    ] {
+        let doc = parse_and_layout(&format!(
+            "<style>body{{margin:0}}#grid{{display:grid;width:200px;height:{height};grid-template-rows:{rows} 20px;align-content:start}}#item{{{item_style}}}</style><div id=grid><div id=item><div style='height:200px'></div></div><div id=next></div></div>"
+        ), 800.0);
+        let grid = crate::dom::query_selector(&doc.root, "#grid").unwrap();
+        let item = crate::dom::query_selector(&doc.root, "#item").unwrap();
+        let next = crate::dom::query_selector(&doc.root, "#next").unwrap();
+        assert_eq!(item.layout.border_rect.h, expected, "{height}/{rows}/{item_style}");
+        assert_eq!(next.layout.border_rect.y - grid.layout.content_rect.y, expected);
+    }
+}
+
+#[test]
+fn fit_content_spanning_contributions_count_gutters_once_in_both_axes() {
+    for axis in ["rows", "columns"] {
+        let doc = parse_and_layout(&format!(
+            "<style>body{{margin:0}}#grid{{display:grid;width:300px;grid-template-{axis}:fit-content(50px) auto;gap:20px;align-content:start;justify-content:start}}#span{{grid-{placement}:1/3;min-width:0;min-height:0}}#first{{grid-{placement}:1}}#second{{grid-{placement}:2}}</style><div id=grid><div id=span><div style='width:{width}px;height:{height}px'></div></div><div id=first></div><div id=second></div></div>",
+            placement = if axis == "rows" { "row" } else { "column" },
+            width = if axis == "rows" { 20 } else { 200 },
+            height = if axis == "rows" { 200 } else { 20 },
+        ), 800.0);
+        for (id, size) in [("first", 50.0), ("second", 130.0)] {
+            let item = crate::dom::query_selector(&doc.root, &format!("#{id}")).unwrap();
+            let actual = if axis == "rows" { item.layout.border_rect.h } else { item.layout.border_rect.w };
+            assert_eq!(actual, size, "{axis}/{id}");
+        }
+    }
+}
+
+#[test]
+fn fit_content_spanning_growth_freezes_capped_rows_and_redistributes_space() {
+    for (rows, minimum, expected) in [
+        ("fit-content(50px) auto", "0", [50.0, 150.0]),
+        ("auto fit-content(50px)", "0", [150.0, 50.0]),
+        ("fit-content(50px) fit-content(50px)", "0", [50.0, 50.0]),
+        ("fit-content(50px) auto", "200px", [100.0, 100.0]),
+    ] {
+        let doc = parse_and_layout(&format!(
+            "<style>body{{margin:0}}#grid{{display:grid;width:200px;grid-template-rows:{rows};align-content:start}}#span{{grid-row:1/3;grid-column:1;min-height:{minimum}}}#first{{grid-row:1;grid-column:1}}#second{{grid-row:2;grid-column:1}}</style><div id=grid><div id=span><div style='height:200px'></div></div><div id=first></div><div id=second></div></div>"
+        ), 800.0);
+        for (id, height) in ["first", "second"].into_iter().zip(expected) {
+            assert_eq!(crate::dom::query_selector(&doc.root, &format!("#{id}")).unwrap().layout.border_rect.h,
+                height, "{rows}/{minimum}/{id}");
+        }
+    }
+}
+
+#[test]
+fn implicit_fit_content_rows_apply_the_same_growth_limits() {
+    let doc = parse_and_layout(
+        "<style>body{margin:0}#grid{display:grid;width:200px;grid-auto-rows:fit-content(50px)}.item{min-height:0}</style><div id=grid><div id=first class=item><div style='height:200px'></div></div><div id=second class=item><div style='height:30px'></div></div></div>",
+        800.0,
+    );
+    for (id, height) in [("first", 50.0), ("second", 30.0)] {
+        assert_eq!(crate::dom::query_selector(&doc.root, &format!("#{id}")).unwrap().layout.border_rect.h, height);
+    }
+}
+
+#[test]
+fn nested_grid_none_template_keeps_implicit_fit_content_tracks() {
+    let doc = parse_and_layout(
+        "<style>body{margin:0}.outer{display:grid;grid-template-columns:200px;align-items:start}.grid{display:grid;width:200px;grid-template-rows:fit-content(50px) 20px}#implicit{grid-template-rows:none;grid-auto-rows:fit-content(50px)}.item{min-height:0}</style><div class=outer><div id=implicit class=grid><div id=first class=item><div style='height:200px'></div></div><div id=second style='min-height:20px'></div></div></div>",
+        800.0,
+    );
+    let grid = crate::dom::query_selector(&doc.root, "#implicit").unwrap();
+    assert_eq!(grid.style.grid_auto_rows.kind, GridTrackKind::FitContent);
+    assert!(grid.style.rare().grid_template_rows.is_empty(), "none must remove explicit tracks");
+    assert_eq!(grid.layout.border_rect.h, 70.0);
+    assert_eq!(crate::dom::query_selector(&doc.root, "#first").unwrap().layout.border_rect.h, 50.0);
+}
+
+#[test]
+fn none_grid_templates_remove_explicit_tracks_in_both_axes() {
+    for keyword in ["none", "NONE", "  NoNe  "] {
+        let doc = parse_and_layout(&format!(
+            "<style>#grid{{display:grid;width:200px;grid-template-rows:100px 100px;grid-template-columns:[old] 100px 100px}}#grid{{grid-template-rows:{keyword};grid-template-columns:{keyword};grid-auto-rows:fit-content(50px);grid-auto-columns:40px}}#item{{min-height:0}}</style><div id=grid><div id=item><div style='height:200px'></div></div></div>"
+        ), 800.0);
+        let grid = crate::dom::query_selector(&doc.root, "#grid").unwrap();
+        assert!(grid.style.rare().grid_template_rows.is_empty());
+        assert!(grid.style.rare().grid_template_columns.is_empty());
+        assert!(grid.style.grid_col_line_names.is_empty());
+        let item = crate::dom::query_selector(&doc.root, "#item").unwrap();
+        assert_eq!(item.layout.border_rect.w, 40.0);
+        assert_eq!(item.layout.border_rect.h, 50.0);
+    }
+}
+
+#[test]
+fn fit_content_column_spans_redistribute_capped_growth() {
+    for (columns, minimum, expected) in [
+        ("fit-content(50px) auto", "0", [50.0, 150.0]),
+        ("auto fit-content(50px)", "0", [150.0, 50.0]),
+        ("fit-content(50px) fit-content(50px)", "0", [50.0, 50.0]),
+        ("fit-content(50px) auto", "200px", [100.0, 100.0]),
+    ] {
+        let doc = parse_and_layout(&format!(
+            "<style>body{{margin:0}}#grid{{display:grid;width:300px;grid-template-columns:{columns};justify-content:start}}#span{{grid-column:1/3;grid-row:1;min-width:{minimum}}}#first{{grid-column:1;grid-row:1}}#second{{grid-column:2;grid-row:1}}</style><div id=grid><div id=span><div style='width:200px;height:20px'></div></div><div id=first></div><div id=second></div></div>"
+        ), 800.0);
+        for (id, width) in ["first", "second"].into_iter().zip(expected) {
+            assert_eq!(crate::dom::query_selector(&doc.root, &format!("#{id}")).unwrap().layout.border_rect.w,
+                width, "{columns}/{minimum}/{id}");
+        }
+    }
+}
+
+#[test]
+fn negative_lines_create_preceding_implicit_tracks_without_losing_span() {
+    for (columns, placement) in [("none", "2 / -2"), ("100px", "1 / -3"), ("none", "-2 / 2")] {
+        let doc = parse_and_layout(
+            &format!("<style>body{{margin:0}}#grid{{display:grid;width:200px;column-gap:20px;grid-template-columns:{columns}}}#item{{grid-column:{placement};height:20px}}</style><div id=grid><div id=item></div></div>"),
+            800.0,
+        );
+        let grid = crate::dom::query_selector(&doc.root, "#grid").unwrap();
+        let item = crate::dom::query_selector(&doc.root, "#item").unwrap();
+        assert_eq!(item.layout.border_rect.x, grid.layout.content_rect.x, "{columns}/{placement}");
+        let expected = if columns == "none" { 200.0 } else { 80.0 };
+        assert!((item.layout.border_rect.w - expected).abs() < 0.01, "{columns}/{placement}: {}", item.layout.border_rect.w);
+    }
+}
+
+#[test]
+fn preceding_implicit_tracks_preserve_positive_and_absolute_grid_lines() {
+    let doc = parse_and_layout(
+        "<style>body{margin:0}#grid{display:grid;position:relative;width:200px;column-gap:20px;grid-template-rows:30px}#full{grid-column:2/-2;grid-row:1/2}#positive{grid-column:1/2;grid-row:1/2}#absolute{position:absolute;grid-column:1/2;grid-row:1/2;width:10px;height:10px}</style><div id=grid><div id=full></div><div id=positive></div><div id=absolute></div></div>",
+        800.0,
+    );
+    let full = crate::dom::query_selector(&doc.root, "#full").unwrap();
+    let positive = crate::dom::query_selector(&doc.root, "#positive").unwrap();
+    let absolute = crate::dom::query_selector(&doc.root, "#absolute").unwrap();
+    assert_eq!(full.layout.border_rect.w, 200.0);
+    assert_eq!(positive.layout.border_rect.x, 110.0);
+    assert_eq!(positive.layout.border_rect.w, 90.0);
+    assert_eq!(absolute.layout.border_rect.x, positive.layout.border_rect.x);
+}
+
+#[test]
+fn definite_auto_rows_grow_from_item_minimums_not_max_content() {
+    for (minimum, overflow, expected) in [
+        ("0", "visible", 100.0),
+        ("30px", "visible", 100.0),
+        ("auto", "hidden", 100.0),
+        ("auto", "visible", 300.0),
+    ] {
+        let doc = parse_and_layout(
+            &format!("<style>body{{margin:0}}#grid{{display:grid;width:200px;height:100px;grid-template-columns:1fr}}#item{{min-height:{minimum};overflow:{overflow}}}#content{{height:300px}}</style><div id=grid><div id=item><div id=content></div></div></div>"),
+            800.0,
+        );
+        let item = crate::dom::query_selector(&doc.root, "#item").unwrap();
+        assert_eq!(item.layout.border_rect.h, expected, "min={minimum}, overflow={overflow}");
+    }
+}
+
+#[test]
+fn auto_row_growth_limits_freeze_short_rows_and_share_remaining_space() {
+    for (tracks, first_height, expected) in [
+        ("auto auto", 20, [20.0, 80.0]),
+        ("auto auto", 300, [50.0, 50.0]),
+        ("25px auto", 300, [25.0, 75.0]),
+        ("max-content auto", 20, [20.0, 80.0]),
+        ("minmax(0px, auto) auto", 300, [50.0, 50.0]),
+        ("minmax(0px, max-content) auto", 300, [50.0, 50.0]),
+        ("minmax(0px, min-content) auto", 300, [50.0, 50.0]),
+    ] {
+        let doc = parse_and_layout(
+            &format!("<style>body{{margin:0}}#grid{{display:grid;width:200px;height:100px;grid-template-rows:{tracks}}}.item{{min-height:0}}</style><div id=grid><div id=first class=item><div style='height:{first_height}px'></div></div><div id=second class=item><div style='height:300px'></div></div></div>"),
+            800.0,
+        );
+        for (id, height) in ["first", "second"].into_iter().zip(expected) {
+            let item = crate::dom::query_selector(&doc.root, &format!("#{id}")).unwrap();
+            assert_eq!(item.layout.border_rect.h, height, "{tracks}/{first_height}/{id}");
+        }
+    }
+}
+
+#[test]
+fn grid_and_subgrid_items_keep_descendant_margins_inside() {
+    for layout in [
+        "display:grid",
+        "display:inline-grid",
+        "display:grid;grid-template-columns:subgrid",
+    ] {
+        let doc = parse_and_layout(
+            &format!(
+                "<style>body{{margin:0}}.outer{{display:grid;grid-template-columns:100px;justify-items:start}}.grid{{{layout};width:100px;align-items:start;justify-items:start}}p{{margin:16px 0;height:20px}}</style><div class=outer><div class=grid><div id=item><p id=first>first</p><p id=last>last</p></div></div></div>"
+            ),
+            800.0,
+        );
+        let item = crate::dom::query_selector(&doc.root, "#item").unwrap();
+        let first = crate::dom::query_selector(&doc.root, "#first").unwrap();
+        let last = crate::dom::query_selector(&doc.root, "#last").unwrap();
+        assert_eq!(
+            first.layout.border_rect.y - item.layout.content_rect.y,
+            16.0,
+            "{layout}"
+        );
+        assert_eq!(
+            item.layout.content_rect.bottom() - last.layout.border_rect.bottom(),
+            16.0,
+            "{layout}"
+        );
+        assert_eq!(item.layout.content_rect.h, 88.0, "{layout}");
+        assert_eq!(item.layout.collapsed_margin_top, 0.0, "{layout}");
+        assert_eq!(item.layout.collapsed_margin_bottom, 0.0, "{layout}");
+    }
+}
+
+#[test]
+fn grid_item_contains_its_own_floats() {
+    for layout in [
+        "display:grid",
+        "display:inline-grid",
+        "display:grid;grid-template-columns:subgrid",
+    ] {
+        let doc = parse_and_layout(
+            &format!(
+                "<style>body{{margin:0}}.outer{{display:grid;grid-template-columns:100px}}.grid{{{layout};width:100px}}.float{{float:left;width:60px;height:40px}}</style><div class=outer><div class=grid><div id=item><div class=float></div></div></div></div>"
+            ),
+            800.0,
+        );
+        let item = crate::dom::query_selector(&doc.root, "#item").unwrap();
+        assert_eq!(item.layout.content_rect.h, 40.0, "{layout}");
+    }
+}
+
+#[test]
+fn independent_layout_cache_reuses_only_matching_context_and_forced_sizes() {
+    use crate::layout::Constraints;
+    struct RestorePerf(bool);
+    impl Drop for RestorePerf {
+        fn drop(&mut self) {
+            if !self.0 {
+                crate::layout::perf::disable();
+            }
+        }
+    }
+    let _restore_perf = RestorePerf(crate::layout::perf::is_enabled());
+    crate::layout::perf::enable();
+    let mut doc = parse("<div id=item><p style='margin:16px 0;height:20px'>text</p></div>");
+    let mut engine = LayoutEngine::new();
+    engine.layout(&mut doc, 800.0);
+    let id = doc.get_element_by_id("item").unwrap();
+    let node = doc.get_box_by_id_mut(id).unwrap();
+    let mut constraints = Constraints::new(100.0, 0.0, 0.0, 16.0, 16.0);
+    constraints.force_independent_formatting_context = true;
+    constraints.forced_width = Some(100.0);
+    constraints.forced_height = Some(80.0);
+    node.layout.layout_dirty = true;
+    engine.layout_box(node, &constraints);
+    engine.reset_layout_call_count();
+    crate::layout::perf::reset();
+    engine.layout_box(node, &constraints);
+    assert_eq!(
+        engine.layout_call_count(),
+        1,
+        "unchanged independent subtree should reuse geometry"
+    );
+    assert_eq!(crate::layout::perf::counters().layout_skipped, 1);
+    constraints.forced_height = Some(120.0);
+    engine.layout_box(node, &constraints);
+    assert_eq!(node.layout.content_rect.h, 120.0);
+    constraints.forced_height = None;
+    engine.layout_box(node, &constraints);
+    assert_eq!(node.layout.content_rect.h, 52.0);
+    constraints.forced_width = Some(150.0);
+    engine.layout_box(node, &constraints);
+    assert_eq!(node.layout.content_rect.w, 150.0);
+    constraints.forced_width = None;
+    engine.layout_box(node, &constraints);
+    assert_eq!(node.layout.content_rect.w, 100.0);
+    constraints.force_independent_formatting_context = false;
+    engine.layout_box(node, &constraints);
+    assert_eq!(node.layout.collapsed_margin_top, 16.0);
+    std::sync::Arc::make_mut(&mut node.style).width = CssLength::Px(50.0);
+    node.layout.layout_dirty = true;
+    engine.layout_box(node, &constraints);
+    std::sync::Arc::make_mut(&mut node.style).width = CssLength::Auto;
+    engine.layout_box(node, &constraints);
+    assert_eq!(
+        node.layout.content_rect.w, 100.0,
+        "restored auto width must not reuse a temporary pixel width"
+    );
+    std::sync::Arc::make_mut(&mut node.style).height = CssLength::Px(70.0);
+    node.layout.layout_dirty = true;
+    engine.layout_box(node, &constraints);
+    std::sync::Arc::make_mut(&mut node.style).height = CssLength::Auto;
+    engine.layout_box(node, &constraints);
+    assert_eq!(
+        node.layout.content_rect.h, 20.0,
+        "restored auto height must not reuse a temporary pixel height"
+    );
+    let child = node
+        .children
+        .iter_mut()
+        .find(|child| child.tag == "p")
+        .unwrap();
+    std::sync::Arc::make_mut(&mut child.style).height = CssLength::Px(40.0);
+    child.layout.layout_dirty = true;
+    node.has_dirty_layout_descendant = true;
+    engine.layout_box(node, &constraints);
+    assert_eq!(
+        node.layout.content_rect.h, 40.0,
+        "a clean parent must not prune over dirty descendant geometry"
+    );
+}
+
 #[test]
 fn grid_bare_named_rows_preserve_hero_spacer_tracks() {
     let doc = parse_and_layout(
@@ -207,6 +1429,82 @@ fn grid_percentage_height_descendant_relayouts_with_final_cell_height() {
     );
     let leaf = find_by_id(&doc.root, "leaf").unwrap();
     assert!((leaf.layout.border_rect.h - 40.0).abs() < 0.1, "{leaf:?}");
+}
+
+#[test]
+fn nested_relative_grids_reuse_measurements_below_fixed_percentage_boxes() {
+    let mut html = String::from(
+        "<style>*{margin:0;padding:0}.nest{position:relative;left:2px;top:3px;display:grid;grid-template-columns:1fr;grid-template-rows:1fr;width:400px}#icon{height:24px}#leaf{height:100%}</style>",
+    );
+    for _ in 0..8 {
+        html.push_str("<div class=nest>");
+    }
+    html.push_str("<div id=icon><div id=leaf></div></div>");
+    for _ in 0..8 {
+        html.push_str("</div>");
+    }
+    let mut doc = parse(&html);
+    let mut engine = LayoutEngine::new();
+    for _ in 0..3 {
+        crate::dom::mark_layout_dirty(&mut doc.root);
+        crate::layout::perf::enable();
+        engine.layout(&mut doc, 500.0);
+        let calls = crate::layout::perf::counters().layout_calls;
+        crate::layout::perf::disable();
+        let leaf = find_by_id(&doc.root, "leaf").unwrap().layout.border_rect;
+        assert!(
+            (leaf.x - 16.0).abs() < 0.1 && (leaf.y - 24.0).abs() < 0.1,
+            "offsets accumulated: {leaf:?}"
+        );
+        assert!(
+            (leaf.h - 24.0).abs() < 0.1,
+            "fixed percentage basis changed: {leaf:?}"
+        );
+        assert!(
+            calls < 180,
+            "nested relative grid layout calls grew to {calls}"
+        );
+    }
+}
+
+#[test]
+fn relative_grid_percentage_item_still_uses_final_stretched_height() {
+    let doc = parse_and_layout(
+        "<style>*{margin:0;padding:0}#grid{display:grid;width:100px;grid-template-columns:1fr;grid-template-rows:40px}#item{position:relative;left:3px;top:5px;display:grid}#leaf{height:100%}</style><div id=grid><div id=item><div id=leaf></div></div></div>",
+        200.0,
+    );
+    let leaf = find_by_id(&doc.root, "leaf").unwrap().layout.border_rect;
+    assert!(
+        (leaf.h - 40.0).abs() < 0.1 && (leaf.x - 3.0).abs() < 0.1 && (leaf.y - 5.0).abs() < 0.1,
+        "{leaf:?}"
+    );
+}
+
+#[test]
+fn nested_auto_grids_do_not_remeasure_percentages_in_auto_block_descendants() {
+    let mut html = String::from(
+        "<style>*{margin:0;padding:0}.nest{display:grid;grid-template-columns:1fr;grid-template-rows:1fr;width:400px}#leaf{height:50%}</style>",
+    );
+    for _ in 0..8 {
+        html.push_str("<div class=nest>");
+    }
+    html.push_str("<div><div id=leaf><div style='height:24px'></div></div></div>");
+    for _ in 0..8 {
+        html.push_str("</div>");
+    }
+    crate::layout::perf::enable();
+    let doc = parse_and_layout(&html, 500.0);
+    let calls = crate::layout::perf::counters().layout_calls;
+    crate::layout::perf::disable();
+    let leaf = find_by_id(&doc.root, "leaf").unwrap().layout.border_rect;
+    assert!(
+        (leaf.h - 24.0).abs() < 0.1,
+        "auto containing block percentage changed: {leaf:?}"
+    );
+    assert!(
+        calls < 180,
+        "irrelevant percentage descendant caused {calls} layouts"
+    );
 }
 
 #[test]
@@ -441,7 +1739,7 @@ fn grid_display_contents_flex_items_stretch_to_track_width() {
         <style>
           .grid { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; width: 768px; }
           .wrap { display: contents; }
-          h3 { display: flex; margin: 0; font: 16px/24px sans-serif; }
+          h3 { display: flex; min-width: 0; margin: 0; font: 16px/24px sans-serif; }
         </style>
         <div class="grid">
           <div class="wrap">
@@ -2521,6 +3819,33 @@ fn grid_a_spanning_item_covers_the_distributed_gap() {
 /// share a baseline: each is pushed down by the group's largest ascent minus
 /// its own. Chrome on this fixture: the un-padded item sits 20px lower, exactly
 /// the padding that lifted its neighbour's text.
+#[test]
+fn grid_baseline_auto_margins_override_alignment_without_shifting_peers() {
+    for subgrid in [false, true] {
+        for (margins, y) in [("margin-top:auto", 80.0), ("margin-bottom:auto", 0.0),
+            ("margin-block:auto", 40.0)] {
+            let extra = if subgrid { "display:grid;grid-template-columns:subgrid" } else { "" };
+            let doc = parse_and_layout(&format!(r#"<style>
+                body{{margin:0}}#grid{{display:grid;width:200px;grid-template-columns:100px 100px;
+                grid-template-rows:100px;align-items:baseline;font:16px/20px monospace}}
+                #peer{{padding-top:20px}}#subject{{height:20px;{margins};{extra}}}
+                </style><div id=grid><div id=peer>x</div><div id=subject><span>x</span></div></div>"#), 500.0);
+            let subject = find_by_id(&doc.root, "subject").unwrap().layout.border_rect;
+            let peer = find_by_id(&doc.root, "peer").unwrap().layout.border_rect;
+            assert!((subject.y - y).abs() < 0.1, "subgrid={subgrid}/{margins}: {subject:?}");
+            assert_eq!(peer.y, 0.0, "auto-margin item must not shift its baseline peer");
+        }
+    }
+    let doc = parse_and_layout(r#"<style>
+        body{margin:0}#grid{display:grid;width:200px;grid-template-columns:100px 100px;
+            align-items:baseline;font:16px/20px monospace}
+        #subject{padding-top:20px;margin-bottom:auto}#peer{padding-bottom:20px}
+        </style><div id=grid><div id=subject>x</div><div id=peer>x</div></div>"#, 500.0);
+    assert_eq!(find_by_id(&doc.root, "grid").unwrap().layout.content_rect.h, 40.0);
+    assert_eq!(find_by_id(&doc.root, "peer").unwrap().layout.border_rect.y, 0.0,
+        "an auto-margin item must not inflate its neighbour's baseline group");
+}
+
 #[test]
 fn grid_align_items_baseline_aligns_the_baselines() {
     let doc = parse_and_layout(

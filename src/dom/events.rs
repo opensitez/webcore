@@ -139,22 +139,22 @@ pub fn event_defaults(event_type: &str) -> (bool, bool, bool) {
         // Mouse and pointer — bubble, cancelable, composed.
         "click" | "auxclick" | "dblclick" | "mousedown" | "mouseup" | "mousemove" | "mouseover"
         | "mouseout" | "contextmenu" | "wheel" | "pointerdown" | "pointerup" | "pointermove"
-        | "pointerover" | "pointerout" | "pointercancel" | "keydown" | "keyup" | "keypress"
-        | "beforeinput" | "compositionstart" | "compositionupdate" | "compositionend" | "cut"
-        | "copy" | "paste" | "dragstart" | "drag" | "dragenter" | "dragover" | "dragleave"
-        | "drop" | "submit" | "reset" | "beforetoggle" => (true, true, true),
+        | "pointerover" | "pointerout" | "keydown" | "keyup" | "keypress" | "beforeinput"
+        | "compositionstart" | "compositionupdate" | "compositionend" | "cut" | "copy"
+        | "paste" | "dragstart" | "drag" | "dragenter" | "dragover" | "dragleave" | "drop"
+        | "submit" | "reset" | "beforetoggle" => (true, true, true),
         // Bubble, not cancelable.
         "input" | "change" | "select" | "focusin" | "focusout" | "dragend" | "scrollend"
-        | "formdata" | "slotchange" => (true, false, true),
+        | "pointercancel" | "formdata" | "slotchange" => (true, false, true),
         // Fire on the target only, not cancelable.
         "load" | "unload" | "error" | "abort" | "focus" | "blur" | "mouseenter" | "mouseleave"
-        | "pointerenter" | "pointerleave" | "scroll" | "resize" | "toggle" | "invalid"
+        | "pointerenter" | "pointerleave" | "scroll" | "resize" | "toggle"
         | "cancel" | "close" | "canplay" | "canplaythrough" | "durationchange" | "emptied"
         | "ended" | "loadeddata" | "loadedmetadata" | "loadstart" | "pause" | "play"
         | "playing" | "progress" | "ratechange" | "seeked" | "seeking" | "stalled" | "suspend"
         | "timeupdate" | "volumechange" | "waiting" => (false, false, false),
-        // `beforeunload` is the odd one: does not bubble, IS cancelable.
-        "beforeunload" => (false, true, false),
+        // These do not bubble, but their default behavior can be canceled.
+        "beforeunload" | "invalid" => (false, true, false),
         // Window/document lifecycle — bubble, not cancelable.
         "hashchange" | "popstate" | "pagehide" | "pageshow" | "offline" | "online"
         | "languagechange" | "storage" | "message" | "messageerror" | "afterprint"

@@ -140,7 +140,7 @@ impl Document {
     fn span_attribute(&self, cell: u32, name: &str, default: u32, max: u32) -> u32 {
         match self
             .get_attribute(cell, name)
-            .and_then(|v| crate::html::forms::parse_non_negative_integer(&v))
+            .and_then(|v| crate::html::forms::parse_bounded_non_negative_integer(&v, max))
         {
             Some(n) if name == "rowspan" => n.min(max),
             Some(n) => n.clamp(1, max),

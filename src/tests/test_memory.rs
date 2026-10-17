@@ -6,6 +6,31 @@
 
 use crate::types::{ComputedStyle, LayoutBox, WebCore};
 
+#[test]
+fn inline_client_rect_metadata_is_one_optional_pointer_on_ordinary_nodes() {
+    use crate::types::InlineClientRectPublication;
+    assert_eq!(std::mem::size_of::<Option<Box<InlineClientRectPublication>>>(),
+        std::mem::size_of::<usize>());
+    assert!(LayoutBox::default().client_rect_publication.is_none());
+}
+
+#[test]
+fn quotes_pairs_share_payload_across_rare_style_cow() {
+    use crate::types::CssQuotes;
+    let mut style = ComputedStyle::default();
+    crate::css::apply_property(&mut style, "quotes", r#""[" "]" "{" "}""#);
+    let mut child = style.clone();
+    let _ = child.rare_mut();
+    let (CssQuotes::Pairs(parent), CssQuotes::Pairs(inherited)) =
+        (&style.rare().quotes, &child.rare().quotes) else { panic!("explicit pair payload"); };
+    assert!(std::sync::Arc::ptr_eq(parent, inherited));
+    assert_eq!(style.rare().quotes.pairs().unwrap().len(), 4);
+    crate::css::apply_property(&mut child, "quotes", "match-parent");
+    assert_eq!(child.rare().quotes, CssQuotes::MatchParent);
+    assert_eq!(style.rare().quotes.pairs().unwrap().len(), 4);
+    assert!(ComputedStyle::default().rare().quotes.is_auto());
+}
+
 fn tree_bytes(root: &WebCore) -> (usize, usize, usize, usize) {
     use std::collections::HashSet;
     fn walk(n: &WebCore, count: &mut usize, styles: &mut HashSet<usize>) {
@@ -41,7 +66,11 @@ fn the_data_model_sizes_are_what_the_plan_says() {
     // feature that intentionally moves the data model.
     // Current inline measurements; deferred logical declarations live in the
     // boxed RareStyle and are tested separately below.
-    assert_eq!(sizes, (1496, 3592, 296), "sizes moved");
+    // Includes the retained constraint fields and the used clip-margin cache.
+    // 2026-10-15 consolidated measurement: includes native resource state,
+    // split-inline CSSOM provenance and table measurement constraint identity.
+    // Sources and physical edges share one optional publication pointer.
+    assert_eq!(sizes, (1680, 3616, 368), "sizes moved");
 }
 
 #[test]
@@ -53,7 +82,7 @@ fn a_real_page_costs_what_the_plan_says() {
     // sizes above, so widening WebCore or ComputedStyle changes this record.
     assert_eq!(
         (nodes, node_bytes, distinct_styles, total),
-        (160, 239_360, 160, 814_080),
+        (160, 268_800, 160, 847_360),
         "demo.html: nodes, node bytes, DISTINCT styles, total"
     );
 }
@@ -185,11 +214,18 @@ fn a_sheet_with_no_sibling_sensitive_rule_still_shares() {
         "<style>i { color: rgb(0,0,255) }</style><span><i></i><i></i></span>",
         900.0,
     );
-    assert!(
-        !d.stylesheet.has_sibling_sensitive_rules,
-        "nothing here can tell siblings apart"
-    );
+    let mut candidates = Vec::new();
+    d.stylesheet.candidate_rules("i", None, std::iter::empty::<&str>(), &mut candidates);
+    assert!(!d.stylesheet.candidate_rules_are_sibling_sensitive(&candidates));
+    assert!(!d.stylesheet.candidate_rules_need_selector_context(&candidates),
+        "contextual candidates: {:?}", candidates.iter()
+            .filter(|&&index| d.stylesheet.candidate_rules_need_selector_context(&[index]))
+            .map(|&index| &d.stylesheet.rules[index].original_selector).collect::<Vec<_>>());
     let ids = d.get_elements_by_tag_name("i");
+    assert!(std::sync::Arc::ptr_eq(
+        &d.find_webcore(ids[0]).unwrap().style,
+        &d.find_webcore(ids[1]).unwrap().style,
+    ), "unrelated UA summary selectors must not prevent plain leaf sharing");
     let blue = crate::types::Color {
         r: 0,
         g: 0,
@@ -198,6 +234,28 @@ fn a_sheet_with_no_sibling_sensitive_rule_still_shares() {
     };
     for id in ids {
         assert_eq!(d.get_computed_style(id).map(|s| s.color), Some(blue));
+    }
+}
+
+#[test]
+fn shared_leaf_focus_state_moves_without_reusing_the_wrong_style() {
+    let mut doc = crate::parse_html(
+        "<style>i{color:blue}i:focus-visible{color:red}</style><span><i tabindex=0></i><i tabindex=0></i></span>");
+    doc.stylesheet.rebuild_index();
+    let ids = doc.get_elements_by_tag_name("i");
+    let empty = std::collections::HashSet::new();
+    for focused in [0, ids[0], ids[1], 0] {
+        crate::css::apply_cascade_vp_hover(&mut doc.root, &doc.stylesheet, None,
+            crate::ComputedStyle::INITIAL_FONT_SIZE_PX, 900.0, 600.0,
+            focused, true, &empty);
+        for &id in &ids {
+            assert_eq!(doc.get_computed_style(id).unwrap().color,
+                if id == focused { crate::Color::rgb(255, 0, 0) }
+                else { crate::Color::rgb(0, 0, 255) });
+        }
+        assert_eq!(std::sync::Arc::ptr_eq(
+            &doc.find_webcore(ids[0]).unwrap().style,
+            &doc.find_webcore(ids[1]).unwrap().style), focused == 0);
     }
 }
 
@@ -333,7 +391,7 @@ fn the_rare_property_ceiling_is_worth_measuring_before_building() {
             || !s.rare().transitions.is_empty()
             || !s.rare().font_variation_settings.is_empty()
             || !s.rare().font_feature_settings.is_empty()
-            || s.rare().quotes.is_some()
+            || !s.rare().quotes.is_auto()
             || !s.rare().filter.is_empty()
             || !s.rare().backdrop_filter.is_empty()
             || !s.rare().mask_image_url.is_empty();
@@ -1091,18 +1149,23 @@ fn style_sharing_must_not_ignore_box_state() {
 /// process on Wikipedia's front page, reuse is ~2.2x faster end to end.
 #[test]
 fn loading_a_page_does_not_build_a_second_renderer() {
+    const LOADS: usize = 5;
     let tiny = "<html><head></head><body><p>x</p></body></html>";
     let mut r = crate::Renderer::new();
     let _ = r.load_html(tiny, 1280.0); // warm the process-wide font caches
 
+    let before_reuse = crate::renderer::renderer_construction_count();
     let t = std::time::Instant::now();
-    for _ in 0..5 {
+    for _ in 0..LOADS {
         let _ = r.load_html(tiny, 1280.0);
     }
     let reuse_ms = t.elapsed().as_millis();
+    assert_eq!(crate::renderer::renderer_construction_count(), before_reuse,
+        "loading through an existing renderer must not construct another renderer");
 
+    let before_fresh = crate::renderer::renderer_construction_count();
     let t = std::time::Instant::now();
-    for _ in 0..5 {
+    for _ in 0..LOADS {
         let _ = crate::load_html_with_registry(
             tiny,
             "",
@@ -1113,12 +1176,9 @@ fn loading_a_page_does_not_build_a_second_renderer() {
     }
     let fresh_ms = t.elapsed().as_millis();
 
-    assert!(
-        reuse_ms * 3 < fresh_ms.max(1),
-        "reusing the caller's renderer must be far cheaper than building one \
-         per load — got reuse {reuse_ms} ms vs fresh {fresh_ms} ms for 5 loads \
-         of a one-element page"
-    );
+    assert_eq!(crate::renderer::renderer_construction_count() - before_fresh, LOADS,
+        "the fresh-renderer control must exercise the constructor counter");
+    eprintln!("{LOADS} loads: reused renderer {reuse_ms} ms, fresh renderer {fresh_ms} ms");
 }
 
 /// ⛔ A frame in which NOTHING changed must be nearly free, and a scroll must
@@ -1312,10 +1372,14 @@ fn fractional_repaint_damage_does_not_leave_clear_color_seams() {
 #[test]
 fn translated_animation_damage_covers_the_entire_moving_box() {
     let mut renderer = crate::Renderer::new();
-    let mut doc = renderer.load_html(
+    let mut doc = renderer.load_html_vp(
         "<style>body{margin:0;background:white}#box{width:100px;height:100px;background:red;transform:translateX(0px)}</style><div id='box'></div>",
         640.0,
+        240.0,
     );
+    assert_eq!((doc.viewport_w, doc.viewport_h), (640.0, 240.0));
+    assert!(doc.cached_scroll_height() <= doc.viewport_h,
+        "the damage oracle must not include a viewport scrollbar track");
     let id = doc.query_selector("#box").unwrap();
     let mut pixels = tiny_skia::Pixmap::new(640, 240).unwrap();
     doc.animation_overrides

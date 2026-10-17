@@ -118,6 +118,18 @@ impl Document {
         self.collect_elements(|d, id| d.tag_name(id) == Some("img"))
     }
 
+    /// HTMLImageElement.currentSrc: the current request, not a pending replacement.
+    pub fn image_current_src(&self, id: u32) -> Option<String> {
+        let node = self.get_box_by_id(id)?;
+        (node.tag == "img").then(|| node.native_image_current_source().to_owned())
+    }
+
+    /// HTMLImageElement.complete, including pending replacement requests.
+    pub fn image_complete(&self, id: u32) -> Option<bool> {
+        let node = self.get_box_by_id(id)?;
+        (node.tag == "img").then(|| node.native_image_complete())
+    }
+
     /// `document.forms`.
     pub fn forms(&self) -> Vec<u32> {
         self.collect_elements(|d, id| d.tag_name(id) == Some("form"))

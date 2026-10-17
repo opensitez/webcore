@@ -290,14 +290,22 @@ pub(crate) struct UnicodeTextCoverage {
 
 impl UnicodeTextCoverage {
     pub(crate) fn new(text: &str) -> Self {
-        let mut words = vec![0; 0x110000 / 64];
+        let mut coverage = Self { words: Vec::new(), empty: true };
+        coverage.extend(text);
+        coverage
+    }
+
+    pub(crate) fn extend(&mut self, text: &str) {
+        if text.is_empty() {
+            return;
+        }
+        self.empty = false;
         for ch in text.chars() {
             let cp = ch as usize;
-            words[cp / 64] |= 1 << (cp % 64);
-        }
-        Self {
-            words,
-            empty: text.is_empty(),
+            if self.words.len() <= cp / 64 {
+                self.words.resize(cp / 64 + 1, 0);
+            }
+            self.words[cp / 64] |= 1 << (cp % 64);
         }
     }
 
@@ -309,24 +317,31 @@ impl UnicodeTextCoverage {
             return true;
         }
         let ranges = parse_unicode_ranges(range);
-        if ranges.is_empty() {
+        self.intersects_ranges(&ranges)
+    }
+
+    pub(crate) fn intersects_ranges(&self, ranges: &[(u32, u32)]) -> bool {
+        if self.empty || ranges.is_empty() {
             return true;
         }
-        ranges.into_iter().any(|(start, end)| {
+        ranges.iter().any(|&(start, end)| {
             let start = start.min(0x10ffff) as usize;
             let end = end.min(0x10ffff) as usize;
             if start > end {
                 return false;
             }
             let first = start / 64;
-            let last = end / 64;
+            let last = (end / 64).min(self.words.len().saturating_sub(1));
+            if first > last || first >= self.words.len() {
+                return false;
+            }
             (first..=last).any(|word| {
                 let low = if word == first {
                     u64::MAX << (start % 64)
                 } else {
                     u64::MAX
                 };
-                let high = if word == last {
+                let high = if word == end / 64 {
                     u64::MAX >> (63 - end % 64)
                 } else {
                     u64::MAX
@@ -593,6 +608,42 @@ mod tests {
         assert_eq!(clamped.weight.as_deref(), Some("1 1000"));
         assert_eq!(clamped.stretch.as_deref(), Some("0%"));
         assert_eq!(clamped.style.as_deref(), Some("oblique 90deg"));
+    }
+
+    #[test]
+    fn unicode_coverage_compact_storage_preserves_range_boundaries() {
+        let ascii = UnicodeTextCoverage::new("rune");
+        assert_eq!(ascii.words.len(), 2);
+        assert!(ascii.intersects_ranges(&[(0, 0x10ffff)]));
+        assert!(ascii.intersects_ranges(&[(0, 128)]));
+        assert!(!ascii.intersects_ranges(&[(128, 0x10ffff)]));
+        for text in ["", "abc", "\u{3b1}", "a\u{1f600}", "\u{10ffff}"] {
+            let coverage = UnicodeTextCoverage::new(text);
+            for range in [None, Some(""), Some("invalid"), Some("U+0-80"),
+                Some("U+3??"), Some("U+1F600"), Some("U+10FFFF"),
+                Some("U+40-7F, U+1F600-1F64F")] {
+                assert_eq!(coverage.intersects(range), unicode_range_intersects_text(range, text),
+                    "{text:?}, {range:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn unicode_coverage_extend_matches_concatenation_including_empty_chunks() {
+        let mut coverage = UnicodeTextCoverage::new("");
+        let mut text = String::new();
+        for chunk in ["", "a", "\u{3f}\u{40}", "", "\u{df}\u{e9}",
+            "SS\u{c9}", "\u{1f600}", "\u{10ffff}", "a", ""] {
+            coverage.extend(chunk);
+            text.push_str(chunk);
+            let reference = UnicodeTextCoverage::new(&text);
+            assert_eq!(coverage.words, reference.words);
+            assert_eq!(coverage.empty, reference.empty);
+            for range in [None, Some(""), Some("invalid"), Some("U+0-80"),
+                Some("U+3F-40"), Some("U+E9"), Some("U+1F600"), Some("U+10FFFF")] {
+                assert_eq!(coverage.intersects(range), unicode_range_intersects_text(range, &text));
+            }
+        }
     }
 
     #[test]

@@ -9,6 +9,12 @@ use std::collections::{HashMap, HashSet};
 
 // ─── HTML Box (DOM node) ─────────────────────────────────────────────────────
 
+#[derive(Clone, Debug, PartialEq)]
+pub struct ImageDimensionHints {
+    pub width: Option<CssLength>,
+    pub height: Option<CssLength>,
+}
+
 #[derive(Clone, Debug)]
 pub struct DecodedBackgroundImage {
     pub data: std::sync::Arc<Vec<u8>>,
@@ -16,6 +22,52 @@ pub struct DecodedBackgroundImage {
     pub height: u32,
     pub ratio_only: bool,
     pub resolution: f32,
+}
+
+#[derive(Clone, Debug)]
+pub struct SvgBackgroundSource {
+    pub layer_index: Option<usize>,
+    pub document: std::sync::Arc<crate::svg::SvgDocument>,
+    pub source_key: String,
+    pub resolution: f32,
+    pub animation_eligible: bool,
+    pub start_time: Option<std::time::Instant>,
+    pub overrides: Vec<(Vec<usize>, String, String)>,
+}
+
+impl SvgBackgroundSource {
+    pub fn style_source_key(style: &ComputedStyle, layer_index: Option<usize>) -> &str {
+        match layer_index {
+            None => style.rare().background_image_set_source.as_deref()
+                .unwrap_or(&style.background_image_url),
+            Some(index) => style.rare().additional_background_layers.get(index)
+                .map(|layer| layer.image_set_source.as_deref().unwrap_or(&layer.image_url))
+                .unwrap_or(""),
+        }
+    }
+
+    pub fn matches_source(&self, style: &ComputedStyle) -> bool {
+        self.source_key == Self::style_source_key(style, self.layer_index)
+    }
+}
+
+impl WebCore {
+    pub fn svg_background_source(&self, layer_index: Option<usize>, style: &ComputedStyle) -> Option<&SvgBackgroundSource> {
+        self.svg_background_sources.iter().find(|source|
+            source.layer_index == layer_index && source.matches_source(style))
+    }
+
+    pub fn has_svg_background_animations(&self) -> bool {
+        self.svg_background_sources.iter().any(|source|
+            source.animation_eligible && source.matches_source(&self.style))
+    }
+
+    pub fn has_background_image(&self, layer_index: Option<usize>) -> bool {
+        self.svg_background_source(layer_index, &self.style).is_some() || match layer_index {
+            None => self.bg_image_data.is_some(),
+            Some(index) => self.additional_bg_images.get(index).is_some_and(Option::is_some),
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -31,9 +83,46 @@ pub struct DecodedMaskImages {
     pub first: Option<DecodedMaskImage>,
     pub additional: Vec<Option<DecodedMaskImage>>,
     source_keys: Vec<Option<String>>,
+    svg_sources: Vec<Option<RetainedSvgMaskSource>>,
+}
+
+#[derive(Clone, Debug)]
+pub struct RetainedSvgMaskSource {
+    pub document: std::sync::Arc<crate::svg::SvgDocument>,
+    pub fragment: String,
 }
 
 impl DecodedMaskImages {
+    pub(crate) fn svg_sources(&self) -> impl Iterator<Item = &RetainedSvgMaskSource> {
+        self.svg_sources.iter().flatten()
+    }
+
+    pub(crate) fn heap_storage_bytes(&self) -> usize {
+        self.additional.capacity().saturating_mul(std::mem::size_of::<Option<DecodedMaskImage>>())
+            .saturating_add(self.source_keys.capacity().saturating_mul(std::mem::size_of::<Option<String>>()))
+            .saturating_add(self.svg_sources.capacity().saturating_mul(std::mem::size_of::<Option<RetainedSvgMaskSource>>()))
+            .saturating_add(self.source_keys.iter().flatten().map(String::capacity).sum::<usize>())
+            .saturating_add(self.svg_sources().map(|source| source.fragment.capacity()).sum::<usize>())
+    }
+
+    pub fn svg_for_source(&self, index: usize, source: &str) -> Option<&RetainedSvgMaskSource> {
+        (self.source_keys.get(index).and_then(Option::as_deref) == Some(source))
+            .then(|| self.svg_sources.get(index).and_then(Option::as_ref)).flatten()
+    }
+
+    pub fn has_for_source(&self, index: usize, source: &str) -> bool {
+        self.get_for_source(index, source).is_some() || self.svg_for_source(index, source).is_some()
+    }
+
+    pub fn set_svg_with_source(&mut self, index: usize, image: RetainedSvgMaskSource, source: String) {
+        if self.source_keys.len() <= index { self.source_keys.resize_with(index + 1, || None); }
+        if self.svg_sources.len() <= index { self.svg_sources.resize_with(index + 1, || None); }
+        self.source_keys[index] = Some(source);
+        self.svg_sources[index] = Some(image);
+        if index == 0 { self.first = None; }
+        else if let Some(slot) = self.additional.get_mut(index - 1) { *slot = None; }
+    }
+
     pub fn get(&self, index: usize) -> Option<&DecodedMaskImage> {
         if index == 0 {
             self.first.as_ref()
@@ -58,6 +147,7 @@ impl DecodedMaskImages {
     }
 
     fn store(&mut self, index: usize, image: DecodedMaskImage, source: Option<String>) {
+        if let Some(slot) = self.svg_sources.get_mut(index) { *slot = None; }
         if self.source_keys.len() <= index {
             self.source_keys.resize_with(index + 1, || None);
         }
@@ -73,11 +163,37 @@ impl DecodedMaskImages {
     }
 }
 
+#[cfg(test)]
+mod mask_resource_memory_tests {
+    use super::*;
+
+    #[test]
+    fn svg_mask_retained_memory_replacement_releases_old_document() {
+        let document = std::sync::Arc::new(crate::svg::parse_svg_document("<svg><mask id='m'/></svg>").unwrap());
+        let old = std::sync::Arc::downgrade(&document);
+        let mut slots = DecodedMaskImages::default();
+        slots.set_svg_with_source(0, RetainedSvgMaskSource { document, fragment: "m".into() }, "old.svg#m".into());
+        assert!(old.upgrade().is_some());
+        slots.set_with_source(0, DecodedMaskImage { data: std::sync::Arc::new(vec![255; 4]),
+            width: 1, height: 1, resolution: 1.0 }, "new.png".into());
+        assert!(old.upgrade().is_none());
+        assert_eq!(slots.svg_sources().count(), 0);
+        assert!(!slots.has_for_source(0, "old.svg#m"));
+        assert!(slots.has_for_source(0, "new.png"));
+        let document = std::sync::Arc::new(crate::svg::parse_svg_document("<svg><mask id='n'/></svg>").unwrap());
+        slots.set_svg_with_source(0, RetainedSvgMaskSource { document, fragment: "n".into() }, "new.svg#n".into());
+        assert!(slots.first.is_none());
+        assert_eq!(slots.svg_sources().count(), 1);
+        assert!(!slots.has_for_source(0, "new.png"));
+    }
+}
+
 /// A box/node in the box tree.  Mirrors the C++ `Box` struct.
 #[derive(Clone, Debug)]
 pub struct WebCore {
     pub tag: String,
     pub node_id: u32, // Stable identity — this node's `DomArena` id
+    pub(crate) custom_element_upgraded: bool,
     /// The cascaded style, SHARED — `arenaplan.md` item 1.
     ///
     /// Elements do not need their own style, they need *a* style: real pages
@@ -117,17 +233,25 @@ pub struct WebCore {
     /// was serialized into the markup. Internal state may look however it
     /// likes, but not by pretending to be a content attribute.
     pub resolved_src: String,
+    pub(crate) native_image_requests: Option<Box<NativeImageRequests>>,
+    pub(crate) content_image: Option<Box<ContentImageState>>,
     pub image_data: Option<std::sync::Arc<Vec<u8>>>,
     /// Provenance of the currently painted image, including partial previews.
     pub(crate) image_is_fallback: bool,
+    /// The current element image request ended in failure, not pending work.
+    pub(crate) image_load_failed: bool,
+    /// CSS counter symbols use a 1em default object size and transparent failure.
+    pub(crate) counter_symbol_image: bool,
+    /// Anonymous image box produced by CSS generated content, not HTML markup.
+    pub(crate) generated_content_image: bool,
     pub image_data_width: u32,
     pub image_data_height: u32,
     pub image_width: u32,
     pub image_height: u32,
-    /// Intrinsic dimensions supplied by the selected `<picture><source>`.
-    /// These are internal current-source state, not DOM attributes.
-    pub selected_source_width: Option<u32>,
-    pub selected_source_height: Option<u32>,
+    /// Parsed dimensions from a selected `<picture><source>` with at least one
+    /// dimension attribute. Present even when both attributes fail to parse.
+    /// These CSS hints are independent of the decoded image's natural size.
+    pub selected_source_dimensions: Option<std::sync::Arc<ImageDimensionHints>>,
     pub animated_image: Option<crate::html::AnimatedImage>,
     pub animated_image_frame: usize,
     pub animated_image_last_tick: Option<std::time::Instant>,
@@ -149,6 +273,7 @@ pub struct WebCore {
     pub bg_image_ratio_only: bool,
     pub bg_image_resolution: f32,
     pub additional_bg_images: Vec<Option<DecodedBackgroundImage>>,
+    pub svg_background_sources: Vec<SvgBackgroundSource>,
 
     pub mask_images: Option<std::sync::Arc<DecodedMaskImages>>,
 
@@ -329,9 +454,225 @@ pub enum ShadowMode {
 }
 
 impl WebCore {
+    pub(crate) fn has_css_replacement_image(&self) -> bool {
+        crate::types::checked_content_image(self).is_some()
+    }
+
+    pub(crate) fn current_content_image(&self) -> Option<&ContentImageState> {
+        let state = self.content_image.as_deref()?;
+        (state.descriptor.source.as_ref() == self.style.rare().content.trim()
+            && self.has_css_replacement_image()).then_some(state)
+    }
+
+    /// Rendering excludes replaced contents; DOM/style traversal still uses
+    /// effective_children so authored and shadow descendants remain intact.
+    pub(crate) fn rendered_children(&self) -> &[WebCore] {
+        if self.suppresses_rendered_children() { &[] } else { self.effective_children() }
+    }
+
+    /// Replaced images have no generated child boxes. Keep computed pseudo
+    /// styles intact: a terminal HTML alternative can subsequently use them.
+    pub(crate) fn suppresses_rendered_children(&self) -> bool {
+        self.has_css_replacement_image()
+            || (self.is_image_element() && !self.uses_html_image_alt_flow())
+    }
+
+    pub(crate) fn uses_html_image_alt_flow(&self) -> bool {
+        self.layout.html_image_alt_flow && self.html_image_alternative_text().is_some()
+    }
+
+    /// Alternative text is rendering input, never an authored DOM text child.
+    pub(crate) fn inline_text_source(&self) -> &str {
+        if self.uses_html_image_alt_flow() {
+            self.html_image_alternative_text().unwrap_or(&self.text)
+        } else { &self.text }
+    }
+
+    pub(crate) fn html_image_alternative_text(&self) -> Option<&str> {
+        if self.tag != "img" || !self.image_load_failed || self.generated_content_image
+            || self.counter_symbol_image || self.image_data.is_some() || self.svg_document.is_some()
+            || self.has_css_replacement_image()
+        {
+            return None;
+        }
+        self.attributes.get("alt").map(String::as_str).filter(|text| !text.is_empty())
+    }
+
+    /// CSS replacement failures are transparent, not HTML broken-image content.
+    pub(crate) fn terminal_invalid_content_image(&self) -> bool {
+        if self.has_css_replacement_image() {
+            return crate::types::checked_content_image(self).is_some_and(|value|
+                value.image.as_ref().is_some_and(|image| image.url.is_empty()))
+                || self.current_content_image().is_some_and(|image|
+                    image.status == ContentImageStatus::Failed);
+        }
+        if self.tag != "img" || self.counter_symbol_image
+            || self.image_data.is_some() || self.svg_document.is_some() {
+            return false;
+        }
+        if self.generated_content_image {
+            return self.image_load_failed
+                || self.attributes.get("src").is_some_and(|source| source.trim().is_empty());
+        }
+        crate::html::css_content_image_source(self)
+            .is_some_and(|source| source.trim().is_empty() || self.image_load_failed)
+    }
+
+    /// HTML image rendering: a terminal empty alternative represents nothing.
+    /// Pending requests and usable preview pixels still represent image content.
+    pub(crate) fn terminal_empty_image(&self) -> bool {
+        self.tag == "img" && !self.has_css_replacement_image()
+            && !self.counter_symbol_image && self.image_load_failed
+            && self.image_data.is_none() && self.svg_document.is_none()
+            && self.attributes.get("alt").is_some_and(|alt| alt.is_empty())
+    }
+
+    /// CSS Overflow 4: replaced media clips non-visible overflow without
+    /// changing the author's computed value or becoming a scroll container.
+    pub(crate) fn used_overflow_for_style(&self, style: &ComputedStyle) -> (Overflow, Overflow) {
+        let replaced = self.has_css_replacement_image()
+            || (self.is_image_element() && !self.uses_html_image_alt_flow())
+            || matches!(self.tag.as_str(), "canvas" | "video" | "audio" | "iframe");
+        let used = |value| {
+            if replaced && value != Overflow::Visible { Overflow::Clip } else { value }
+        };
+        (used(style.overflow_x), used(style.overflow_y))
+    }
+
+    pub(crate) fn used_overflow(&self) -> (Overflow, Overflow) {
+        self.used_overflow_for_style(&self.style)
+    }
+
+    pub(crate) fn is_viewport_fixed(&self) -> bool {
+        self.style.position == Position::Fixed && !self.layout.fixed_captured
+    }
+
+    pub(crate) fn will_change_creates_stacking_context(&self, style: &ComputedStyle) -> bool {
+        !matches!(style.display, Display::None | Display::Contents)
+            && (style.rare().will_change_stacking
+                || (self.transform_applies() && style.will_change_transform))
+    }
+
+    /// CSS Transforms applies to generated boxes, excluding non-replaced
+    /// inlines and table columns. Floats and out-of-flow inlines blockify.
+    pub(crate) fn transform_applies(&self) -> bool {
+        match self.style.display {
+            Display::None
+            | Display::Contents
+            | Display::TableColumn
+            | Display::TableColumnGroup => false,
+            Display::Inline => {
+                self.is_atomic_inline_replaced()
+                    || self.style.float != Float::None
+                    || matches!(self.style.position, Position::Absolute | Position::Fixed)
+            }
+            _ => true,
+        }
+    }
+
+    pub(crate) fn is_atomic_inline_replaced(&self) -> bool {
+        self.has_css_replacement_image() || (self.is_image_element() && !self.uses_html_image_alt_flow())
+            || matches!(
+                self.tag.as_str(),
+                "svg"
+                    | "canvas"
+                    | "video"
+                    | "audio"
+                    | "iframe"
+                    | "input"
+                    | "select"
+                    | "textarea"
+                    | "button"
+                    | "progress"
+                    | "meter"
+            )
+    }
+
+    pub(crate) fn size_containment_applies(&self) -> bool {
+        match self.style.display {
+            Display::None
+            | Display::Contents
+            | Display::Table
+            | Display::TableRow
+            | Display::TableCell
+            | Display::TableHeaderCell
+            | Display::TableRowGroup
+            | Display::TableHeaderGroup
+            | Display::TableFooterGroup
+            | Display::TableColumn
+            | Display::TableColumnGroup
+            | Display::Ruby
+            | Display::RubyText => false,
+            Display::Inline => {
+                self.is_atomic_inline_replaced()
+                    || self.style.float != Float::None
+                    || matches!(self.style.position, Position::Absolute | Position::Fixed)
+            }
+            _ => true,
+        }
+    }
+
+    pub(crate) fn content_visibility_applies(&self) -> bool {
+        self.size_containment_applies()
+    }
+
+    pub(crate) fn layout_containment_applies(&self) -> bool {
+        matches!(
+            self.style.display,
+            Display::Table | Display::TableCell | Display::TableHeaderCell
+        ) || self.size_containment_applies()
+    }
+
+    fn content_visibility_implies_containment(&self) -> bool {
+        self.style.content_visibility != ContentVisibility::Visible
+            && self.content_visibility_applies()
+    }
+
+    pub(crate) fn has_layout_containment(&self) -> bool {
+        (self.style.contain_layout && self.layout_containment_applies())
+            || self.content_visibility_implies_containment()
+    }
+
+    pub(crate) fn has_paint_containment(&self) -> bool {
+        (self.style.contain_paint && self.layout_containment_applies())
+            || self.content_visibility_implies_containment()
+    }
+
+    pub(crate) fn has_size_containment(&self) -> bool {
+        self.size_containment_applies()
+            && (self.style.contain_size || self.style.container_type == ContainerType::Size)
+    }
+
+    pub(crate) fn has_width_containment(&self) -> bool {
+        self.skips_contents()
+            || self.has_size_containment()
+            || (self.has_inline_axis_containment()
+                && self.style.writing_mode == WritingMode::HorizontalTB)
+    }
+
+    pub(crate) fn has_height_containment(&self) -> bool {
+        self.skips_contents()
+            || self.has_size_containment()
+            || (self.has_inline_axis_containment()
+                && self.style.writing_mode != WritingMode::HorizontalTB)
+    }
+
+    fn has_inline_axis_containment(&self) -> bool {
+        self.size_containment_applies()
+            && (self.style.contain_inline_size
+                || self.style.container_type == ContainerType::InlineSize)
+    }
+
+    pub(crate) fn skips_contents(&self) -> bool {
+        self.style.content_visibility == ContentVisibility::Hidden
+            && self.content_visibility_applies()
+    }
+
     pub(crate) fn scrollbar_gutter_widths(&self) -> (f32, f32) {
-        let show_vertical = self.style.overflow_y == Overflow::Scroll
-            || (self.style.overflow_y == Overflow::Auto
+        let (_, overflow_y) = self.used_overflow();
+        if overflow_y == Overflow::Clip { return (0.0, 0.0); }
+        let show_vertical = overflow_y == Overflow::Scroll
+            || (overflow_y == Overflow::Auto
                 && self.layout.scroll_height > self.layout.content_rect.h);
         let (left, right) = self.style.scrollbar_gutter_edges(show_vertical);
         let width = self.style.scrollbar_width_px();

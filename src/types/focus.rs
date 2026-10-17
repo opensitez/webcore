@@ -56,21 +56,29 @@ impl Document {
 
     /// Focus state/events are immediate; style work is coalesced by the owner.
     pub(crate) fn set_focus_target(&mut self, new_focus: u32, keyboard: bool) -> bool {
+        if self.focused_box == new_focus && self.keyboard_focus == keyboard { return false; }
+        let targets = [self.focused_box, new_focus];
+        let change = crate::css::capture_native_state_change_with_targets(
+            self, crate::css::NativeSelectorState::Focus, &targets);
+        let changed = self.set_focus_target_inner(new_focus, keyboard);
+        if changed { crate::css::finish_native_state_change(self, change); }
+        changed
+    }
+
+    fn set_focus_target_inner(&mut self, new_focus: u32, keyboard: bool) -> bool {
         let old_focus = self.focused_box;
         let modality_changed = self.keyboard_focus != keyboard;
         self.keyboard_focus = keyboard;
         if old_focus == new_focus {
-            self.style_dirty |= modality_changed;
             return modality_changed;
         }
         self.focused_box = 0;
         if self.keyboard_space_target != 0 {
             if self.active_box == self.keyboard_space_target {
-                self.active_box = 0;
+                self.set_active_target(0);
             }
             self.keyboard_space_target = 0;
         }
-        self.style_dirty = true;
         if old_focus != 0 {
             self.svg_trigger_event(old_focus, "blur");
             let mut e = HtmlEvent::new(HtmlEventType::Blur);

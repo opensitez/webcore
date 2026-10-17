@@ -79,12 +79,8 @@ pub fn selection_api_applies(node: &WebCore) -> bool {
     match node.tag.as_str() {
         "textarea" => true,
         "input" => {
-            let t = node
-                .attributes
-                .get("type")
-                .map(|s| s.trim().to_ascii_lowercase())
-                .unwrap_or_else(|| "text".into());
-            match t.as_str() {
+            let t = crate::html::forms::normalized_input_type(node.attributes.get("type").map(String::as_str).unwrap_or(""));
+            match t {
                 "text" | "search" | "url" | "tel" | "password" => true,
                 // Every OTHER named state is unsupported; anything the parser
                 // does not recognise falls back to Text, which is.
@@ -102,13 +98,9 @@ pub fn is_text_input(node: &WebCore) -> bool {
     match node.tag.as_str() {
         "textarea" => true,
         "input" => {
-            let t = node
-                .attributes
-                .get("type")
-                .map(|s| s.trim().to_ascii_lowercase())
-                .unwrap_or_else(|| "text".to_string());
+            let t = crate::html::forms::normalized_input_type(node.attributes.get("type").map(String::as_str).unwrap_or(""));
             matches!(
-                t.as_str(),
+                t,
                 "text"
                     | "password"
                     | "email"
@@ -217,7 +209,8 @@ pub(crate) fn replace_form_input_selection(node: &mut WebCore, replacement: &str
     node.input_sel_direction = SelectionDirection::None;
     node.value_state = Some(value);
     node.dirty_value = true;
-    if node.tag == "textarea" || node.style.field_sizing.eq_ignore_ascii_case("content") {
+    if (node.tag == "textarea" && node.style.writing_mode != WritingMode::HorizontalTB)
+        || node.style.field_sizing.eq_ignore_ascii_case("content") {
         node.layout.layout_dirty = true;
     }
     true
@@ -457,7 +450,8 @@ pub fn process_form_input_key(
         // what a form reset restores and what the serializer round-trips.
         node.value_state = Some(value);
         node.dirty_value = true;
-        if is_textarea || node.style.field_sizing.eq_ignore_ascii_case("content") {
+        if (is_textarea && node.style.writing_mode != WritingMode::HorizontalTB)
+            || node.style.field_sizing.eq_ignore_ascii_case("content") {
             node.layout.layout_dirty = true;
         }
     }

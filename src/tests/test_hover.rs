@@ -3,6 +3,297 @@ use crate::layout::hit_test::hit_test_box_at;
 use crate::types::*;
 use crate::{Document, parse_html};
 
+#[test]
+fn text_align_last_inherits_and_controls_short_and_forced_lines() {
+    for direction in ["rtl", "ltr"] {
+        for alignment in ["auto", "start", "end", "left", "right", "center", "justify"] {
+            assert!(crate::css::supports_condition_matches(&format!("(text-align-last:{alignment})")));
+            let mut renderer = crate::Renderer::new();
+            let doc = renderer.load_html(&format!(
+                "<style>body{{margin:0}}#host{{direction:{direction};text-align:justify;text-align-last:{alignment}}}#line{{width:240px;font:20px/30px sans-serif}}</style><div id=host><div id=line>مرحبا بالعالم<br>نهاية قصيرة</div></div>"
+            ), 600.0);
+            let node = doc.get_node(doc.get_element_by_id("line").unwrap()).unwrap();
+            assert_eq!(doc.computed_style_property_current(node.node_id, "text-align-last"), alignment);
+            assert_eq!(node.layout.line_cache.len(), 2);
+            for line in &node.layout.line_cache {
+                if alignment == "justify" {
+                    assert!(line.extra_space_per_word > 0.0);
+                    assert!((line.width - 240.0).abs() < 0.5);
+                } else {
+                    assert_eq!(line.extra_space_per_word, 0.0);
+                    let right = match alignment {
+                        "auto" | "start" => direction == "rtl",
+                        "end" => direction == "ltr",
+                        "right" => true,
+                        _ => false,
+                    };
+                    let offset = if alignment == "center" { (240.0 - line.width) / 2.0 }
+                        else if right { 240.0 - line.width } else { 0.0 };
+                    assert!((line.x - node.layout.content_rect.x - offset).abs() < 0.5,
+                        "{direction}/{alignment}: {:?}", line);
+                }
+            }
+        }
+    }
+    assert!(!crate::css::supports_condition_matches("(text-align-last:garbage)"));
+    let mut renderer = crate::Renderer::new();
+    let mut doc = renderer.load_html("<style>#host{direction:rtl;text-align-last:start}#child{direction:ltr;text-align-last:match-parent}</style><div id=host><div id=child>ABC</div></div>", 600.0);
+    let child = doc.get_element_by_id("child").unwrap();
+    assert_eq!(doc.computed_style_property_current(child, "text-align-last"), "right");
+    let host = doc.get_element_by_id("host").unwrap();
+    doc.set_attribute(host, "style", "direction:ltr");
+    renderer.layout_engine().layout(&mut doc, 600.0);
+    assert_eq!(doc.computed_style_property_current(child, "text-align-last"), "left");
+    doc.set_attribute(child, "style", "--alignment:CENTER;text-align-last:var(--alignment)");
+    renderer.layout_engine().layout(&mut doc, 600.0);
+    assert_eq!(doc.computed_style_property_current(child, "text-align-last"), "center");
+}
+
+#[test]
+fn justified_bidi_text_paints_expanded_gaps_and_aligns_the_final_line() {
+    use crate::renderer::display_list::PaintCmd;
+    use crate::renderer::display_list_builder::build_display_list_full_with_font_system;
+    for direction in ["rtl", "ltr"] {
+        let mut renderer = crate::Renderer::new();
+        let doc = renderer.load_html(&format!(
+            "<style>body{{margin:0}}#line{{direction:{direction};text-align:justify;width:220px;font:20px/30px sans-serif;word-spacing:3px}}</style><p id=line>مرحبا بالعالم <a>روسيا الموحدة</a> يحصد أغلب المقاعد ABC 2026 نهاية قصيرة</p>"
+        ), 600.0);
+        let node = doc.get_node(doc.get_element_by_id("line").unwrap()).unwrap();
+        let lines = &node.layout.line_cache;
+        assert!(lines.len() > 1);
+        let first = &lines[0];
+        assert!(first.extra_space_per_word > 0.0);
+        let width: f32 = first.visual_segments.iter().map(|segment| segment.width).sum();
+        assert!((width - 220.0).abs() < 1.0, "{direction}: {width}");
+        let last = lines.last().unwrap();
+        assert_eq!(last.extra_space_per_word, 0.0);
+        let expected_x = node.layout.content_rect.x + if direction == "rtl" { 220.0 - last.width } else { 0.0 };
+        assert!((last.x - expected_x).abs() < 0.5, "{direction}: final-line start");
+        let list = build_display_list_full_with_font_system(&doc.root, 600.0, 400.0,
+            0.0, 0.0, 0, 0, &Default::default(), "", Some(&mut renderer.font_system as *mut _));
+        assert!(list.commands.iter().any(|command| matches!(command,
+            PaintCmd::Text { y, word_spacing, .. } if (*y - first.y).abs() < 1.0
+                && (*word_spacing - (3.0 + first.extra_space_per_word)).abs() < 0.01)));
+    }
+}
+
+#[test]
+fn bidi_styled_run_spacing_matches_the_line_advance() {
+    for direction in ["rtl", "ltr"] {
+        for content in [
+            "<a>روسيا الموحدة</a> يحصد أغلب المقاعد",
+            "مرحبا <a>العالم </a><b> الآن</b>",
+            "<a>مرحبا</a><span> </span><b>العالم</b>",
+            "<a>مرحبا</a> ABC 2026 <b>العالم</b> 12.5% نهاية",
+            "<a>روسيا الموحدة</a>&nbsp;يحصد أغلب المقاعد",
+            "<a>مرحبا</a>&#x2003;<b>العالم</b>",
+            "<a>مرحبا</a> (ABC 2026) <b>العالم</b>، 12.5% نهاية!",
+        ] {
+            let mut renderer = crate::Renderer::new();
+            let doc = renderer.load_html(&format!(
+                "<style>body{{margin:0}}#line{{direction:{direction};width:800px;font:20px/30px sans-serif}}</style><p id=line>{content}</p>"
+            ), 900.0);
+            let node = doc.get_node(doc.get_element_by_id("line").unwrap()).unwrap();
+            let line = &node.layout.line_cache[0];
+            assert!(!line.visual_segments.is_empty());
+            let visual_width: f32 = line.visual_segments.iter().map(|segment| segment.width).sum();
+            assert!((visual_width - line.width).abs() < 1.0,
+                "{direction}/{content}: shaped {visual_width}, layout {}, segments {:?}", line.width, line.visual_segments);
+        }
+    }
+}
+
+#[test]
+fn unlinked_line_space_does_not_snap_to_the_nearest_anchor() {
+    for direction in ["ltr", "rtl"] {
+        let mut renderer = crate::Renderer::new();
+        let doc = renderer.load_html(&format!(
+            "<style>body{{margin:0}}p{{width:400px;direction:{direction};font:20px/30px sans-serif;margin:0}}</style><p id=line><a id=link href='/next'>Link</a></p>"
+        ), 600.0);
+        let anchor = doc.get_node(doc.get_element_by_id("link").unwrap()).unwrap();
+        let point = (if direction == "ltr" { 300.0 } else { 100.0 }, anchor.layout.border_rect.y + anchor.layout.border_rect.h / 2.0);
+        assert_eq!(doc.pointer_hit(point, 0), doc.get_element_by_id("line"));
+        assert_eq!(doc.pointer_link(point, 0), None, "{direction}: blank line space");
+    }
+}
+
+#[test]
+fn bidi_link_hover_and_activation_follow_painted_runs() {
+    use crate::renderer::display_list::PaintCmd;
+    use crate::renderer::display_list_builder::build_display_list_full_with_font_system;
+    for direction in ["rtl", "ltr"] {
+        let mut renderer = crate::Renderer::new();
+        let mut doc = renderer.load_html(&format!(r"<style>
+            body{{margin:0}}#line{{width:300px;direction:{direction};font:20px/30px sans-serif;margin:80px 0 0}}
+            a{{text-decoration:none}}a:hover{{text-decoration:underline}}
+            </style><p id=line><a id=first href='/first'>مرحبا</a> وسط <a id=second href='/second'>العالم</a></p><div style='height:1000px'></div>"), 600.0);
+        let list = build_display_list_full_with_font_system(&doc.root, 600.0, 400.0,
+            0.0, 0.0, 0, 0, &Default::default(), "", Some(&mut renderer.font_system as *mut _));
+        for (text, id, other, href) in [("مرحبا", "first", "second", "/first"), ("العالم", "second", "first", "/second")] {
+            let point = list.commands.iter().find_map(|command| match command {
+                PaintCmd::Text {text: painted, x, y, line_height, ..} if painted.trim() == text => Some((*x + 5.0, *y + *line_height * 0.5)),
+                _ => None,
+            }).expect("painted link text");
+            let target = doc.get_element_by_id(id).unwrap();
+            assert_eq!(doc.pointer_hit(point, 0), Some(target), "{direction}/{id}: {point:?}");
+            assert_eq!(doc.pointer_link(point, 0).as_deref(), Some(href));
+            doc.process_mouse_event(crate::dom::HtmlEventType::MouseMove, point, 0);
+            renderer.layout_engine().layout(&mut doc, 600.0);
+            assert!(doc.get_node(target).unwrap().style.text_decoration.underline);
+            assert!(!doc.get_node(doc.get_element_by_id(other).unwrap()).unwrap().style.text_decoration.underline);
+            doc.scroll_y = 40.0;
+            assert_eq!(doc.element_from_point(point.0, point.1 - 40.0), Some(target));
+            doc.scroll_y = 0.0;
+        }
+    }
+}
+
+#[test]
+fn wrapped_mixed_direction_links_keep_only_the_painted_link_hovered() {
+    use crate::renderer::display_list::PaintCmd;
+    use crate::renderer::display_list_builder::build_display_list_full_with_font_system;
+    for direction in ["rtl", "ltr"] {
+        for width in [140, 320] {
+            let mut renderer = crate::Renderer::new();
+            let mut doc = renderer.load_html(&format!(r"<style>
+                body{{margin:0}}#line{{width:{width}px;direction:{direction};font:20px/30px sans-serif;margin-top:80px}}
+                a{{text-decoration:none}}a:hover{{text-decoration:underline}}#first{{color:red}}#second{{color:green}}
+                </style><p id=line><a id=first href='/first'>مرحبا <b>ABC 2026</b> هنا</a> middle وسط <a id=second href='/second'>العالم <span>XYZ 12</span> الآن</a></p><div style='height:1000px'></div>"), 600.0);
+            let list = build_display_list_full_with_font_system(&doc.root, 600.0, 400.0,
+                0.0, 0.0, 0, 0, &Default::default(), "", Some(&mut renderer.font_system as *mut _));
+            let mut checked = 0;
+            for command in &list.commands {
+                let PaintCmd::Text {text, x, y, line_height, color, ..} = command else {continue};
+                if text.trim().is_empty() {continue;}
+                let (id, other, href) = if *color == Color::rgb(255, 0, 0) {
+                    ("first", "second", "/first")
+                } else if *color == Color::rgb(0, 128, 0) {
+                    ("second", "first", "/second")
+                } else {
+                    let point = (*x + 5.0, *y + *line_height * 0.5);
+                    assert_eq!(doc.pointer_link(point, 0), None,
+                        "unlinked {direction}/{width}: {text:?} at {point:?}");
+                    doc.process_mouse_event(crate::dom::HtmlEventType::MouseMove, point, 0);
+                    renderer.layout_engine().layout(&mut doc, 600.0);
+                    for id in ["first", "second"] {
+                        assert!(!doc.get_node(doc.get_element_by_id(id).unwrap()).unwrap().style.text_decoration.underline);
+                    }
+                    continue;
+                };
+                let point = (*x + 5.0, *y + *line_height * 0.5);
+                let anchor = doc.get_element_by_id(id).unwrap();
+                let target = doc.pointer_hit(point, 0).expect("painted text hit");
+                assert!(crate::css::build_hover_chain(&doc.root, target).contains(&anchor),
+                    "{direction}/{width}/{id}: {text:?} at {point:?}, target {target}");
+                assert_eq!(doc.pointer_link(point, 0).as_deref(), Some(href));
+                doc.process_mouse_event(crate::dom::HtmlEventType::MouseMove, point, 0);
+                renderer.layout_engine().layout(&mut doc, 600.0);
+                assert!(doc.get_node(anchor).unwrap().style.text_decoration.underline);
+                assert!(!doc.get_node(doc.get_element_by_id(other).unwrap()).unwrap().style.text_decoration.underline);
+                doc.scroll_y = 40.0;
+                assert_eq!(doc.element_from_point(point.0, point.1 - 40.0), Some(target));
+                doc.scroll_y = 0.0;
+                checked += 1;
+            }
+            assert!(checked >= 4, "expected separate painted linked runs");
+            doc.process_mouse_event(crate::dom::HtmlEventType::MouseMove, (0.0, 0.0), 0);
+            renderer.layout_engine().layout(&mut doc, 600.0);
+            for id in ["first", "second"] {
+                assert!(!doc.get_node(doc.get_element_by_id(id).unwrap()).unwrap().style.text_decoration.underline);
+            }
+        }
+    }
+}
+
+#[test]
+fn legacy_clip_bounds_pointer_text_and_link_hits_including_deferred_children() {
+    for position in ["absolute", "fixed"] {
+        for (clip, inside_overlay) in [("rect(1px,1px,1px,1px)", false), ("rect(20px,80px,80px,20px)", true), ("auto", true)] {
+            let mut doc = parse_html(&format!("<style>body{{margin:0}}#under{{display:block;width:150px;height:150px}}#overlay{{position:{position};left:10px;top:10px;width:100px;height:100px;z-index:20;clip:{clip}}}#over{{position:relative;z-index:99;display:block;width:100px;height:100px}}</style><a id=under href='/under'>Under</a><div id=overlay><a id=over href='/over'>Over</a></div>"));
+            LayoutEngine::new().layout(&mut doc, 400.0);
+            for (point, over) in [((15.0,15.0), clip == "auto"), ((45.0,45.0), inside_overlay)] {
+                let expected = doc.get_element_by_id(if over { "over" } else { "under" }).unwrap();
+                assert_eq!(doc.element_from_point(point.0, point.1), Some(expected), "{position} {clip} {point:?}");
+                assert_eq!(hit_test_box_at(&doc.root, point, 0), expected, "box hit {position} {clip}");
+                assert_eq!(crate::layout::hit_test::point_to_hit(&doc.root, point, 0).unwrap().node_id, expected, "text hit {position} {clip}");
+                assert_eq!(crate::layout::hit_test::hit_test_link(&doc.root, point, 0).as_deref(), Some(if over { "/over" } else { "/under" }), "link hit {position} {clip}");
+            }
+        }
+    }
+}
+
+#[test]
+fn anonymous_inline_pointer_target_respects_pointer_events_and_inert() {
+    for (attributes, inner_style, expected_id) in [
+        ("", "", "inner"),
+        ("", "pointer-events:none", "outer"),
+        ("inert", "", "host"),
+    ] {
+        let html = format!("<div id=host>Prefix <span id=outer {attributes}>Before <span id=inner style='{inner_style}'>Target</span></span><div>Block</div></div>");
+        let mut doc = parse_html(&html);
+        LayoutEngine::new().layout(&mut doc, 400.0);
+        let inner = doc.get_element_by_id("inner").unwrap();
+        let rect = doc.get_node(inner).unwrap().layout.border_rect;
+        let point = (rect.x + rect.w / 2.0, rect.y + rect.h / 2.0);
+        assert_eq!(doc.element_from_point(point.0, point.1), doc.get_element_by_id(expected_id));
+    }
+}
+
+#[test]
+fn wrapped_inline_pointer_hits_use_each_fragment_not_the_union_box() {
+    for direction in ["ltr", "rtl"] {
+        let html = format!("<style>body{{margin:0}}#host{{width:120px;font:16px Arial;direction:{direction}}}</style><div id=host><span id=inline>One two three four five six seven eight</span></div>");
+        let mut doc = parse_html(&html);
+        LayoutEngine::new().layout(&mut doc, 400.0);
+        let id = doc.get_element_by_id("inline").unwrap();
+        let inline = doc.get_node(id).unwrap();
+        assert!(inline.layout.box_fragments.len() > 1);
+        for rect in &inline.layout.box_fragments {
+            assert_eq!(doc.element_from_point(rect.x + rect.w / 2.0, rect.y + rect.h / 2.0), Some(id), "{direction} fragment={rect:?}");
+        }
+        let last = inline.layout.box_fragments.last().unwrap();
+        let host = doc.get_node(doc.get_element_by_id("host").unwrap()).unwrap();
+        let blank_x = if direction == "rtl" {
+            (host.layout.content_rect.x + last.x) / 2.0
+        } else {
+            (last.x + last.w + host.layout.content_rect.x + host.layout.content_rect.w) / 2.0
+        };
+        assert_ne!(doc.element_from_point(blank_x, last.y + last.h / 2.0), Some(id), "unpainted last-line gap must not hit the inline union");
+    }
+}
+
+#[test]
+fn anonymous_inline_pointer_targets_survive_geometry_changes_without_changing_text_hits() {
+    let mut doc = parse_html(include_str!("../../examples/html/hover_fragment_cache.html"));
+    let mut engine = LayoutEngine::new();
+    engine.viewport_h = 420.0;
+    engine.layout(&mut doc, 600.0);
+    let inline = doc.get_element_by_id("inline").unwrap();
+    let sibling = doc.get_element_by_id("sibling").unwrap();
+    let size = doc.get_element_by_id("size").unwrap();
+    for _ in 0..3 {
+        let rect = doc.get_node(inline).unwrap().layout.border_rect;
+        let point = (rect.x + rect.w / 2.0, rect.y + rect.h / 2.0);
+        let text_hit = crate::layout::hit_test::point_to_hit(&doc.root, point, 0).unwrap();
+        assert_ne!(text_hit.node_id, inline, "selection retains its anonymous text owner");
+        for fraction in [0.01, 0.5, 0.99] {
+            assert_eq!(doc.element_from_point(rect.x + rect.w * fraction, point.1), Some(inline), "inline hit fraction={fraction}");
+        }
+        doc.process_mouse_event(crate::dom::HtmlEventType::MouseMove, point, 0);
+        engine.layout(&mut doc, 600.0);
+        assert_eq!(doc.hovered_box, inline);
+        assert_eq!(doc.get_node(inline).unwrap().style.background_color, Color::rgb(255, 238, 136));
+        assert_eq!(doc.get_node(sibling).unwrap().style.background_color, Color::rgb(170, 204, 255));
+        let rect = doc.get_node(size).unwrap().layout.border_rect;
+        doc.process_mouse_event(crate::dom::HtmlEventType::MouseMove, (rect.x + 5.0, rect.y + 5.0), 0);
+        engine.layout(&mut doc, 600.0);
+        assert_eq!(doc.get_node(size).unwrap().layout.border_rect.w, 320.0);
+        doc.process_mouse_event(crate::dom::HtmlEventType::MouseMove, (550.0, 350.0), 0);
+        engine.layout(&mut doc, 600.0);
+        assert_eq!(doc.get_node(size).unwrap().layout.border_rect.w, 240.0);
+    }
+}
+
 fn layout_html(html: &str, width: f32) -> Document {
     let mut doc = parse_html(html);
     let mut eng = LayoutEngine::new();
@@ -74,6 +365,32 @@ fn recascade_with_hover(doc: &mut Document, hovered_id: &str) {
     eng.viewport_h = 900.0;
     // Force cascade by setting last_cascade_vw to NaN (new engine)
     eng.layout(doc, 800.0);
+}
+
+#[test]
+fn unrelated_hover_rules_do_not_invalidate_pointer_targets() {
+    let doc = layout_html(
+        "<style>.menu:hover .panel { display:block }.button:is(:hover, :focus) { color:red }</style><div id='plain'>Plain</div><div class='menu' id='menu'><div class='panel'>Panel</div></div><button class='button' id='button'>Button</button>",
+        800.0,
+    );
+    let plain = doc.get_element_by_id("plain").unwrap();
+    let menu = doc.get_element_by_id("menu").unwrap();
+    let button = doc.get_element_by_id("button").unwrap();
+    // Test the selector fallback, not the cached sensitivity hint.
+    let empty = Default::default();
+    assert!(!crate::css::hover_change_requires_style(&doc.root, &doc.stylesheet, 0, plain, &empty));
+    assert!(crate::css::hover_change_requires_style(&doc.root, &doc.stylesheet, plain, menu, &empty));
+    assert!(crate::css::hover_change_requires_style(&doc.root, &doc.stylesheet, plain, button, &empty));
+    assert!(crate::css::hover_change_requires_style(&doc.root, &doc.stylesheet, button, plain, &empty));
+}
+
+#[test]
+fn relational_hover_rules_keep_conservative_invalidation() {
+    for selector in [".menu:has(:hover)", ".menu:hover + .panel", ".menu:not(:hover) ~ .panel", ":is(.menu:hover .panel)"] {
+        let doc = layout_html(&format!("<style>{selector} {{ color:red }}</style><div id='plain'>Plain</div>"), 800.0);
+        assert!(crate::css::hover_change_requires_style(&doc.root, &doc.stylesheet, 0,
+            doc.get_element_by_id("plain").unwrap(), &Default::default()));
+    }
 }
 
 #[test]

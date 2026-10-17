@@ -1,6 +1,144 @@
 use super::{MediaMetadata, StreamingVideoDecoder, y4m::Y4mStream};
 
 #[test]
+fn paused_preload_metadata_duration_survives_getters_play_and_pause() {
+    let mut doc = crate::html::parse_html(
+        "<video id=movie src=clip.m3u8 preload=none controls></video>",
+    );
+    let id = doc.get_element_by_id("movie").unwrap();
+    assert_eq!(doc.media_ready_state(id), Some(super::MEDIA_HAVE_NOTHING));
+    assert!(doc.media_apply_video_metadata(id, MediaMetadata {
+        presentation_size: None, duration: Some(12.04), width: Some(64), height: Some(36),
+        sample_rate: None, channels: None,
+    }));
+    for _ in 0..3 {
+        assert_eq!(doc.media_duration(id), Some(12.04));
+        assert_eq!(doc.media_paused(id), Some(true));
+        assert_eq!(doc.media_ready_state(id), Some(super::MEDIA_HAVE_METADATA));
+        assert_eq!(doc.media_current_time(id), Some(0.0));
+    }
+    assert!(doc.media_states[&id].metadata_loaded);
+    assert!(doc.media_states[&id].pending_video_frames.is_empty());
+    assert!(doc.find_webcore(id).unwrap().image_data.is_none());
+    assert!(doc.media_play(id));
+    assert_eq!(doc.media_duration(id), Some(12.04));
+    assert_eq!(doc.media_ready_state(id), Some(super::MEDIA_HAVE_METADATA));
+    assert!(doc.media_pause(id));
+    assert_eq!(doc.media_duration(id), Some(12.04));
+    assert_eq!(doc.media_paused(id), Some(true));
+}
+
+#[test]
+fn shared_audio_metadata_preserves_duration_without_video_dimensions() {
+    let mut doc = crate::html::parse_html("<audio id=sound src=clip.mp4 preload=none controls></audio>");
+    let id = doc.get_element_by_id("sound").unwrap();
+    let original = doc.find_webcore(id).map(|node| (node.image_width, node.image_height)).unwrap();
+    let metadata = |duration| MediaMetadata {
+        presentation_size: Some((640.0, 360.0)), duration, width: Some(640), height: Some(360),
+        sample_rate: Some(48_000), channels: Some(2),
+    };
+    assert!(doc.media_apply_metadata(id, metadata(Some(12.04))));
+    assert_eq!(doc.media_duration(id), Some(12.04));
+    assert_eq!(doc.media_ready_state(id), Some(super::MEDIA_HAVE_METADATA));
+    assert_eq!(doc.media_paused(id), Some(true));
+    assert_eq!(doc.find_webcore(id).map(|node| (node.image_width, node.image_height)), Some(original));
+    assert!(doc.media_apply_metadata(id, metadata(None)));
+    assert_eq!(doc.media_duration(id), Some(12.04));
+    assert!(doc.media_play(id));
+    assert_eq!(doc.media_duration(id), Some(12.04));
+    assert!(!doc.media_apply_video_metadata(id, metadata(Some(99.0))));
+    assert_eq!(doc.media_duration(id), Some(12.04));
+}
+
+#[test]
+fn live_audio_format_metadata_does_not_claim_future_or_enough_data() {
+    let mut doc = crate::html::parse_html("<audio id=sound src=live.m3u8 preload=none></audio>");
+    let id = doc.get_element_by_id("sound").unwrap();
+    let metadata = MediaMetadata {
+        presentation_size: None, duration: None, width: None, height: None,
+        sample_rate: Some(48_000), channels: Some(2),
+    };
+    assert!(doc.media_apply_metadata(id, metadata.clone()));
+    assert_eq!(doc.media_duration(id), None);
+    assert_eq!(doc.media_ready_state(id), Some(super::MEDIA_HAVE_METADATA));
+    assert!(doc.media_states[&id].metadata_loaded);
+    doc.media_states.get_mut(&id).unwrap().ready_state = super::MEDIA_HAVE_CURRENT_DATA;
+    assert!(doc.media_apply_metadata(id, metadata));
+    assert_eq!(doc.media_ready_state(id), Some(super::MEDIA_HAVE_CURRENT_DATA));
+}
+
+#[test]
+fn invalid_metadata_does_not_mark_a_paused_element_loaded() {
+    let mut doc = crate::html::parse_html("<video id=movie src=clip.m3u8 preload=none></video><p id=text></p>");
+    let id = doc.get_element_by_id("movie").unwrap();
+    let text = doc.get_element_by_id("text").unwrap();
+    let metadata = MediaMetadata {
+        presentation_size: None, duration: Some(f32::NAN), width: None, height: None,
+        sample_rate: Some(0), channels: Some(0),
+    };
+    assert!(!doc.media_apply_metadata(id, metadata.clone()));
+    assert_eq!(doc.media_duration(id), None);
+    assert!(!doc.media_states[&id].metadata_loaded);
+    assert_eq!(doc.media_ready_state(id), Some(super::MEDIA_HAVE_NOTHING));
+    assert!(!doc.media_apply_metadata(text, metadata));
+}
+
+#[test]
+#[ignore = "set WEBCORE_HLS_FIXTURE to a muxed H.264/AAC .m3u8 URL; muted public EngineFrame pipeline"]
+fn public_hls_pipeline_paints_multiple_frames_and_navigation_drop_do_not_join_workers() {
+    use std::{sync::Arc, time::{Duration, Instant}};
+
+    let url = std::env::var("WEBCORE_HLS_FIXTURE").expect("WEBCORE_HLS_FIXTURE playlist URL");
+    let escaped = url.replace('&', "&amp;").replace('\'', "&#39;")
+        .replace('<', "&lt;").replace('>', "&gt;");
+    let html = format!(
+        "<video id=movie width=320 height=180 autoplay muted><source src='{escaped}' type='application/vnd.apple.mpegurl'></video>"
+    );
+    for navigate in [true, false] {
+        let mut frame = crate::frame::EngineFrame::empty(400.0, 240.0);
+        frame.load_html(&html);
+        let id = frame.doc.get_element_by_id("movie").unwrap();
+        let deadline = Instant::now() + Duration::from_secs(20);
+        let mut previous = None;
+        let mut pictures = 0;
+        while Instant::now() < deadline && pictures < 2 {
+            frame.update_frame();
+            if let Some(pixels) = frame.doc.find_webcore(id).unwrap().image_data.clone() {
+                if previous.as_ref().is_none_or(|old| !Arc::ptr_eq(old, &pixels)) {
+                    let list = crate::renderer::display_list_builder::build_display_list(
+                        &frame.doc.root, 400.0, 240.0,
+                    );
+                    assert!(list.commands.iter().any(|command| matches!(command,
+                        crate::renderer::display_list::PaintCmd::Image {
+                            data: crate::renderer::display_list::ImageRef::Shared(data, width, height), ..
+                        } if *width > 0 && *height > 0 && Arc::ptr_eq(data, &pixels)
+                    )), "HLS picture did not reach software paint data");
+                    previous = Some(pixels);
+                    pictures += 1;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let duration = frame.doc.media_duration(id);
+        // Leave bounded presentation queues unconsumed before navigation/drop.
+        std::thread::sleep(Duration::from_millis(150));
+        let start = Instant::now();
+        if navigate {
+            frame.load_html("<p id=destination>Destination</p>");
+            assert!(frame.doc.get_element_by_id("movie").is_none());
+            assert!(frame.doc.get_element_by_id("destination").is_some());
+        } else {
+            drop(frame);
+        }
+        let elapsed = start.elapsed();
+        assert!(pictures > 1, "public HLS playback presented only {pictures} pictures");
+        assert!(duration.is_some_and(|value| value > 0.0), "HLS VOD duration missing");
+        assert!(elapsed < Duration::from_millis(500),
+            "UI navigation/drop waited for media workers: {elapsed:?}");
+    }
+}
+
+#[test]
 fn presentation_dimensions_preserve_coded_buffers_and_intrinsic_layout() {
     use std::sync::Arc;
     let mut doc = crate::html::parse_html("<video id=movie style='width:100px;height:100px;object-fit:contain'></video>");

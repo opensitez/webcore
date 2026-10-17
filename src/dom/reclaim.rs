@@ -62,6 +62,7 @@ impl crate::types::Document {
             self.active_box,
             self.focused_box,
             self.mousedown_target,
+            self.pointer_snapshot.map_or(0, |snapshot| snapshot.target),
             self.pointer_activation_target.unwrap_or(0),
             self.keyboard_activation_target.unwrap_or(0),
             self.keyboard_space_target,
@@ -78,6 +79,8 @@ impl crate::types::Document {
         out.extend(self.top_layer.iter().copied());
         out.extend(self.custom_validity.keys().copied());
         out.extend(self.event_targets.node_ids());
+        out.extend(self.pending_scroll_events.iter().copied());
+        out.extend(self.active_scroll_events.iter().copied());
         out.extend(self.traversals.node_ids());
         out.extend(self.ranges.node_ids());
         out.extend(self.active_animations.iter().map(|a| a.element_id));

@@ -901,11 +901,18 @@ fn html_script_content_suppressed() {
 }
 
 #[test]
-fn html_noscript_content_suppressed() {
+fn head_noscript_nonwhitespace_is_reprocessed_into_the_body() {
     let doc = parse(
         r#"<html><head><noscript>Enable JS</noscript></head><body><p>Text</p></body></html>"#,
     );
-    assert!(!doc_text(&doc).contains("Enable JS"));
+    assert!(doc_text(&doc).contains("Enable JS"));
+    assert!(doc_text(&doc).contains("Text"));
+    let body = doc.root.children.iter().find(|node| node.tag == "body").unwrap();
+    assert_eq!(body.children[0].tag, "#text");
+    assert_eq!(body.children[0].text, "Enable JS");
+    let head = doc.root.children.iter().find(|node| node.tag == "head").unwrap();
+    let noscript = head.children.iter().find(|node| node.tag == "noscript").unwrap();
+    assert!(noscript.children.is_empty());
 }
 
 #[test]
@@ -1153,7 +1160,7 @@ fn html_title_not_in_text() {
 
 #[test]
 fn html_details_closed_hides_content() {
-    let doc = parse(r#"<details><summary>Click me</summary><p>Hidden content</p></details>"#);
+    let doc = parse_and_layout(r#"<details><summary>Click me</summary><p>Hidden content</p></details>"#, 400.0);
     let details = find_box(&doc.root, &|b: &WebCore| b.tag == "details");
     assert!(details.is_some());
     let details = details.unwrap();
@@ -1164,7 +1171,10 @@ fn html_details_closed_hides_content() {
     // The <p> should be hidden
     let p = find_box(details, &|b: &WebCore| b.tag == "p");
     assert!(p.is_some());
-    assert_eq!(p.unwrap().style.display, Display::None);
+    let p = p.unwrap();
+    assert_eq!(p.style.display, Display::Block, "native visibility must not replace computed display");
+    assert_eq!(p.used_display(), Display::None);
+    assert_eq!(p.layout.border_rect.h, 0.0);
 }
 
 #[test]
@@ -1216,8 +1226,9 @@ fn html_details_summary_text_rendered() {
 
 #[test]
 fn html_details_multiple_children() {
-    let doc = parse(
+    let doc = parse_and_layout(
         r#"<details><summary>More info</summary><p>Para 1</p><p>Para 2</p><div>Div content</div></details>"#,
+        400.0,
     );
     let details = find_box(&doc.root, &|b: &WebCore| b.tag == "details");
     assert!(details.is_some());
@@ -1225,7 +1236,7 @@ fn html_details_multiple_children() {
     let hidden_count = details
         .children
         .iter()
-        .filter(|ch| ch.tag != "summary" && ch.style.display == Display::None)
+        .filter(|ch| ch.tag != "summary" && ch.used_display() == Display::None)
         .count();
     assert_eq!(hidden_count, 3);
 }
@@ -1596,7 +1607,8 @@ fn clicking_a_summary_toggles_its_details() {
         r#"<details id="d"><summary id="s">Title</summary><p id="body">Body</p></details>"#,
         400.0,
     );
-    crate::layout::LayoutEngine::new().layout(&mut doc, 400.0);
+    let mut engine = crate::layout::LayoutEngine::new();
+    engine.layout(&mut doc, 400.0);
     let d = doc.get_element_by_id("d").unwrap();
     let s = doc.get_element_by_id("s").unwrap();
     assert!(!doc.has_attribute(d, "open"), "starts closed");
@@ -1609,6 +1621,10 @@ fn clicking_a_summary_toggles_its_details() {
     doc.process_mouse_event(crate::dom::HtmlEventType::MouseDown, point, 0);
     doc.process_mouse_event(crate::dom::HtmlEventType::MouseUp, point, 0);
     assert!(doc.has_attribute(d, "open"), "the click opened it");
+    assert!(!doc.style_dirty, "summary activation must preserve incremental invalidation");
+    engine.layout(&mut doc, 400.0);
+    let body = doc.get_element_by_id("body").unwrap();
+    assert_ne!(doc.get_node(body).unwrap().style.display, crate::types::Display::None);
 
     doc.process_mouse_event(crate::dom::HtmlEventType::MouseDown, point, 0);
     doc.process_mouse_event(crate::dom::HtmlEventType::MouseUp, point, 0);
@@ -1616,4 +1632,76 @@ fn clicking_a_summary_toggles_its_details() {
         !doc.has_attribute(d, "open"),
         "and the next click closed it again"
     );
+    assert!(!doc.style_dirty);
+    engine.layout(&mut doc, 400.0);
+    assert_eq!(doc.get_node(body).unwrap().style.display, crate::types::Display::Block);
+    assert_eq!(doc.get_node(body).unwrap().used_display(), crate::types::Display::None);
+}
+
+#[test]
+fn details_native_visibility_preserves_author_display_and_dom_order() {
+    for display in ["block", "flex", "grid", "contents"] {
+        let source = format!(r#"<style>body {{margin:0}} details {{display:{display}}}
+            #menu {{display:flex;position:absolute;top:40px;width:150px;height:60px}}
+            summary {{height:20px}}</style>
+            <details id="d">before<summary id="first">Open</summary>
+                <div id="menu"><a id="link" href="/">Hidden</a></div>
+                <summary id="second">Not a toggle</summary>after</details>"#);
+        let mut doc = parse_and_layout(&source, 400.0);
+        let d = doc.get_element_by_id("d").unwrap();
+        let first = doc.get_element_by_id("first").unwrap();
+        let second = doc.get_element_by_id("second").unwrap();
+        let menu = doc.get_element_by_id("menu").unwrap();
+        let original_children = doc.child_nodes(d);
+        assert_eq!(doc.summary_details(first), Some(d));
+        assert_eq!(doc.summary_details(second), None);
+        assert_eq!(doc.get_node(menu).unwrap().style.display, Display::Flex);
+        assert_eq!(doc.get_node(menu).unwrap().used_display(), Display::None);
+        assert_eq!(doc.get_node(menu).unwrap().layout.border_rect.h, 0.0);
+        assert_eq!(doc.get_node(second).unwrap().used_display(), Display::None);
+        assert!(!doc.inner_text(d).contains("Hidden"));
+        let mut engine = crate::layout::LayoutEngine::new();
+        for _ in 0..2 {
+            doc.set_attribute(d, "open", "");
+            engine.layout(&mut doc, 400.0);
+            assert_eq!(doc.get_node(menu).unwrap().used_display(), Display::Flex);
+            assert_eq!(doc.get_node(menu).unwrap().layout.border_rect.h, 60.0);
+            assert_eq!(doc.get_node(second).unwrap().used_display(), Display::Block);
+            assert!(doc.inner_text(d).contains("Hidden"));
+            doc.remove_attribute(d, "open");
+            engine.layout(&mut doc, 400.0);
+            assert_eq!(doc.get_node(menu).unwrap().used_display(), Display::None);
+            assert_eq!(doc.get_node(menu).unwrap().layout.border_rect.h, 0.0);
+            assert_eq!(doc.get_node(menu).unwrap().style.display, Display::Flex);
+            assert_eq!(doc.child_nodes(d), original_children);
+        }
+    }
+}
+
+#[test]
+fn details_closed_content_cannot_paint_or_intercept_hits() {
+    let mut renderer = crate::Renderer::new();
+    let mut doc = renderer.load_html_vp(r#"<style>
+        body {margin:0} details {display:flex;position:relative;width:100px}
+        summary {height:20px;width:100px;background:blue}
+        #menu {display:flex;position:absolute;left:0;top:20px;width:100px;height:60px;background:red}
+        </style><details id="d"><summary>Open</summary><div id="menu"><a id="link" href="/">Hidden</a></div></details>"#,
+        150.0, 100.0);
+    let d = doc.get_element_by_id("d").unwrap();
+    let menu = doc.get_element_by_id("menu").unwrap();
+    let link = doc.get_element_by_id("link").unwrap();
+    let mut pixels = tiny_skia::Pixmap::new(150, 100).unwrap();
+    for open in [false, true, false, true, false] {
+        if open { doc.set_attribute(d, "open", ""); }
+        else { doc.remove_attribute(d, "open"); }
+        renderer.layout_engine().layout(&mut doc, 150.0);
+        renderer.render(&mut doc, &mut pixels, 1.0);
+        let color = pixels.pixel(50, 50).unwrap();
+        assert_eq!((color.red(), color.green(), color.blue()),
+            if open { (255, 0, 0) } else { (255, 255, 255) });
+        if !open {
+            let hit = crate::hit_test_box_at(&doc.root, (50.0, 50.0), 0);
+            assert!(hit != menu && hit != link);
+        }
+    }
 }

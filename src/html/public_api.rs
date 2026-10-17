@@ -40,7 +40,7 @@ pub fn parse_html_with_hooks<F>(html: &str, base_url: &str, hook: F) -> Document
 where
     F: FnMut(&str, &crate::dom::attrs::AttrMap) + 'static,
 {
-    parse_html_full(html, base_url, Some(Box::new(hook)), None, true)
+    parse_html_full(html, base_url, Some(Box::new(hook)), None, true, None)
 }
 
 pub(crate) fn parse_html_with_hooks_defer_cascade<F>(
@@ -51,7 +51,19 @@ pub(crate) fn parse_html_with_hooks_defer_cascade<F>(
 where
     F: FnMut(&str, &crate::dom::attrs::AttrMap) + 'static,
 {
-    parse_html_full(html, base_url, Some(Box::new(hook)), None, false)
+    parse_html_full(html, base_url, Some(Box::new(hook)), None, false, None)
+}
+
+pub(crate) fn parse_html_with_resource_hooks_defer_cascade<F>(
+    html: &str,
+    base_url: &str,
+    resource_base: std::rc::Rc<std::cell::RefCell<String>>,
+    hook: F,
+) -> Document
+where
+    F: FnMut(&str, &crate::dom::attrs::AttrMap) + 'static,
+{
+    parse_html_full(html, base_url, Some(Box::new(hook)), None, false, Some(resource_base))
 }
 
 /// Parse HTML with both a tag hook and a script/noscript callback.
@@ -82,6 +94,7 @@ where
         Some(Box::new(hook)),
         Some(Box::new(on_script)),
         true,
+        None,
     )
 }
 
@@ -91,11 +104,20 @@ fn parse_html_full(
     on_open_tag: Option<Box<dyn FnMut(&str, &crate::dom::attrs::AttrMap) + 'static>>,
     on_script: Option<Box<dyn FnMut(&str, &crate::dom::attrs::AttrMap, &str) -> bool + 'static>>,
     initial_cascade: bool,
+    base_url_observer: Option<std::rc::Rc<std::cell::RefCell<String>>>,
 ) -> Document {
     // SVG blocks are now handled inline by the tokenizer/parser — no pre-pass needed.
-    let tokens = tokenize(html);
+    // This opt-in policy preserves the legacy raw callback contract. It does
+    // not enable scripting: a declined noscript still follows disabled rules.
+    let legacy_raw_noscript = on_script.is_some();
+    let tokens = tokenize_with_noscript_policy(html, if legacy_raw_noscript {
+        NoscriptTokenization::LegacyRawCallback
+    } else { NoscriptTokenization::Markup });
     let mut parser = HtmlParser::new(tokens);
+    parser.document_attributes = Some(DocumentAttributes::default());
+    parser.legacy_raw_noscript = legacy_raw_noscript;
     parser.base_url = base_url.to_string();
+    parser.base_url_observer = base_url_observer;
     parser.on_open_tag = on_open_tag;
     parser.on_script = on_script;
 
@@ -189,7 +211,7 @@ fn parse_html_full(
                 match tag.as_str() {
                     "html" => {
                         // Apply attrs to html box
-                        html_box.attributes = attrs;
+                        parser.merge_document_attributes("html", &attrs);
                         apply_property(
                             std::sync::Arc::make_mut(&mut html_box.style),
                             "display",
@@ -221,7 +243,7 @@ fn parse_html_full(
                     "body" => {
                         parser.head_closed = true;
                         // Apply attrs to body box
-                        body_box.attributes = attrs;
+                        parser.merge_document_attributes("body", &attrs);
                         apply_property(
                             std::sync::Arc::make_mut(&mut body_box.style),
                             "display",
@@ -262,6 +284,12 @@ fn parse_html_full(
     }
 
     body_box.children = body_children;
+    if let Some(attributes) = parser.document_attributes.take() {
+        html_box.attributes = attributes.html;
+        body_box.attributes = attributes.body;
+        apply_presentational_attrs(&mut html_box);
+        apply_presentational_attrs(&mut body_box);
+    }
 
     // `<head>` is optional in the MARKUP and mandatory in the TREE. HTML
     // §13.2.6's "before head" insertion mode inserts one whether or not the
@@ -344,6 +372,7 @@ fn parse_html_full(
     stylesheet
         .counter_styles
         .extend(parser.stylesheet.counter_styles);
+    stylesheet.property_registrations.extend(parser.stylesheet.property_registrations);
     stylesheet
         .layer_declarations
         .extend(parser.stylesheet.layer_declarations);
@@ -374,8 +403,8 @@ fn parse_html_full(
         root: html_box,
         stylesheet,
         title,
-        base_url: base_url.to_string(),
-        navigation_url: None,
+        base_url: parser.base_url.clone(),
+        navigation_url: parser.base_href_seen.then(|| base_url.to_string()),
         arena: parser.arena,
         doctype: doctype_id,
         quirks,
@@ -397,6 +426,8 @@ fn parse_html_full(
         linked_stylesheets,
         document_stylesheets: parser.document_stylesheets,
         inline_stylesheet_cache: std::collections::HashMap::new(),
+        async_inline_stylesheet_slots: std::collections::HashSet::new(),
+        async_inline_stylesheet_requests: std::collections::HashMap::new(),
         dynamic_style_slots: std::collections::HashMap::new(),
         loaded_linked_stylesheets: std::collections::HashMap::new(),
         loaded_stylesheet_slots: std::collections::HashMap::new(),
@@ -417,6 +448,8 @@ fn parse_html_full(
         focused_box: 0,
         mousedown_target: 0,
         pointer_activation_target: None,
+        pointer_snapshot: None,
+        pointer_buttons: 0,
         keyboard_activation_target: None,
         keyboard_space_target: 0,
         last_click_target: 0,
@@ -426,6 +459,9 @@ fn parse_html_full(
         drag_active: false,
         visited_urls: std::collections::HashSet::new(),
         custom_validity: std::collections::HashMap::new(),
+        validation_report: None,
+        validation_report_dirty: false,
+        validation_report_wake: None,
         viewport_w: 0.0,
         viewport_h: 0.0,
         device_pixel_ratio: 1.0,
@@ -442,27 +478,39 @@ fn parse_html_full(
         dragging_range: 0,
         range_drag_origin: String::new(),
         active_animations: Vec::new(),
+        animation_sample_time: None,
         finished_animations: Vec::new(),
         transition_states: std::collections::HashMap::new(),
         prev_styles: std::collections::HashMap::new(),
         transition_style_refs: std::collections::HashMap::new(),
         animation_overrides: std::collections::HashMap::new(),
+        animation_geometry_cache: Default::default(),
+        animation_underlying_cache: Default::default(),
         needs_animation_frame: false,
         smooth_scrolls: Vec::new(),
+        pending_scroll_events: Vec::new(),
+        active_scroll_events: Vec::new(),
+        running_scroll_steps: false,
         hover_changed: false,
         hover_sensitive_nodes: std::collections::HashSet::new(),
         style_dirty: !initial_cascade,
+        native_state_dirty: false,
+        native_state_geometry_reusable: false,
         prev_hovered_box: 0,
         pending_announcements: Vec::new(),
         live_region_snapshots: std::collections::HashMap::new(),
         live_regions_initialized: false,
         layout_generation: 0,
+        font_usage_generation: 0,
+        font_usage_wide_generation: 0,
+        font_usage_changed_nodes: std::collections::HashMap::new(),
         scroll_height_cache: std::cell::Cell::new(None),
         scroll_width_cache: std::cell::Cell::new(None),
         pending_images: None,
         image_load_errors: Vec::new(),
         images_in_flight: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
         pending_stylesheets: None,
+        stylesheet_publication: None,
         pending_stylesheet_base: None,
         on_form_event: None,
         on_navigate: None,
@@ -479,10 +527,12 @@ fn parse_html_full(
     // Fetch local-only linked stylesheets (file:// paths).
     // Remote stylesheets are handled by lib.rs in parallel.
     for (href, media) in &doc.linked_stylesheets.clone() {
-        if !crate::css::evaluate_media(media, doc.viewport_w, doc.viewport_h) {
+        if !crate::css::media_query::evaluate_media_for_device_pixel_ratio(
+            media, doc.viewport_w, doc.viewport_h, doc.device_pixel_ratio,
+        ) {
             continue;
         }
-        let url = resolve_url(href, base_url);
+        let url = resolve_url(href, &doc.base_url);
         if !url.starts_with("http://") && !url.starts_with("https://") && !url.is_empty() {
             if let Ok(css_text) = std::fs::read_to_string(&url) {
                 // A local `<link>` is still an AUTHOR sheet.
@@ -491,9 +541,12 @@ fn parse_html_full(
         }
     }
 
+    // Dimension-source hints participate in the first cascade, not a later
+    // natural-size overwrite. Browser loading reselects for its actual viewport.
+    resolve_picture_elements(&mut doc.root, &doc.base_url, 800.0, 600.0);
     if initial_cascade {
         // Apply cascade (basic pass — lib.rs re-runs with viewport dimensions)
-        let root_font_px = 16.0;
+        let root_font_px = ComputedStyle::INITIAL_FONT_SIZE_PX;
         doc.stylesheet.rebuild_index();
         let target_id = doc.fragment_target_id();
         apply_cascade_vp_hover_target_url(
@@ -512,10 +565,6 @@ fn parse_html_full(
     }
 
     number_lists(&mut doc.root);
-    // Standalone parse_html has no layout viewport. Use the same deterministic
-    // default viewport the old parser path used for DOM current-source state;
-    // browser loading re-resolves with the real viewport before fetching.
-    resolve_picture_elements(&mut doc.root, &doc.base_url, 800.0, 600.0);
     doc.initialize_media_elements();
 
     doc

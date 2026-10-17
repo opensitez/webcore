@@ -23,9 +23,68 @@ pub struct Slider {
     /// laid out along its inline axis; a vertical writing mode turns that axis.
     ///
     /// The value increases DOWNWARD, following that inline axis — the same
-    /// direction the text would run — so the minimum is at the top. `direction`
-    /// would flip it, which is not modelled here.
+    /// direction the text would run — so the minimum is at the top.
     pub vertical: bool,
+    /// The minimum is at the inline-axis end (`direction: rtl`).
+    pub reversed: bool,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn slider_direction_keeps_pointer_and_paint_coordinates_inverse() {
+        for vertical in [false, true] {
+            for reversed in [false, true] {
+                let mut slider = Slider::new(-20.0, 80.0, 30.0);
+                slider.vertical = vertical;
+                slider.reversed = reversed;
+                slider.width = if vertical { 24.0 } else { 160.0 };
+                slider.height = if vertical { 160.0 } else { 24.0 };
+                let extent = if vertical { slider.height } else { slider.width };
+                for fraction in [0.0, 0.25, 0.5, 0.75, 1.0] {
+                    let visual = if reversed { 1.0 - fraction } else { fraction };
+                    let along = slider.thumb_radius + visual * (extent - 2.0 * slider.thumb_radius);
+                    let point = if vertical { (12.0, along) } else { (along, 12.0) };
+                    slider.mouse_down(point.0, point.1);
+                    assert!((slider.value - fraction).abs() < f32::EPSILON,
+                        "vertical={vertical} reversed={reversed} fraction={fraction}");
+                    assert!((slider.actual_value() - (-20.0 + fraction * 100.0)).abs() < 0.001);
+                    slider.mouse_up();
+                }
+                slider.disabled = true;
+                let before = slider.value;
+                assert!(!slider.mouse_down(0.0, 0.0));
+                assert_eq!(slider.value, before);
+            }
+        }
+    }
+
+    #[test]
+    fn reversed_slider_paints_thumb_and_filled_track_from_the_same_end() {
+        for vertical in [false, true] {
+            for scale in [1.0, 2.0] {
+                let mut slider = Slider::new(0.0, 100.0, 25.0);
+                slider.vertical = vertical;
+                slider.reversed = true;
+                slider.width = if vertical { 24.0 } else { 160.0 };
+                slider.height = if vertical { 160.0 } else { 24.0 };
+                slider.colors.accent = (200, 0, 0, 255);
+                slider.colors.background = (0, 0, 200, 255);
+                let mut pixels = Pixmap::new(400, 400).unwrap();
+                slider.paint(&mut pixels, 16.0, 16.0, scale);
+                let sample = |along: f32| {
+                    let (x, y) = if vertical { (28.0, 16.0 + along) } else { (16.0 + along, 28.0) };
+                    pixels.pixel((x * scale) as u32, (y * scale) as u32).unwrap()
+                };
+                assert_eq!(sample(116.0).blue(), 200, "thumb, vertical={vertical} scale={scale}");
+                assert_eq!(sample(144.0).red(), 200, "fill, vertical={vertical} scale={scale}");
+                assert_eq!(sample(40.0).red(), 200);
+                assert_eq!(sample(40.0).green(), 200, "unfilled, vertical={vertical} scale={scale}");
+            }
+        }
+    }
 }
 
 impl Slider {
@@ -48,6 +107,7 @@ impl Slider {
             track_height: 4.0,
             thumb_radius: 8.0,
             vertical: false,
+            reversed: false,
         }
     }
 
@@ -85,7 +145,8 @@ impl Slider {
         } else {
             self.width
         } - self.thumb_radius * 2.0;
-        let along = self.thumb_radius + self.value * travel.max(0.0);
+        let visual_value = if self.reversed { 1.0 - self.value } else { self.value };
+        let along = self.thumb_radius + visual_value * travel.max(0.0);
         let (thumb_x, thumb_y) = if self.vertical {
             (x + self.width / 2.0, y + along)
         } else {
@@ -101,18 +162,22 @@ impl Slider {
         // Filled portion — from the track's start up to the thumb.
         let (r, g, b, a) = self.colors.accent;
         paint.set_color_rgba8(r, g, b, a);
-        let filled = if self.vertical {
+        let position = if self.vertical {
             thumb_y - y
         } else {
             thumb_x - x
         };
+        let extent = if self.vertical { self.height } else { self.width };
+        let filled = if self.reversed { extent - position } else { position };
         if filled > 0.0 {
             let (fw, fh) = if self.vertical {
                 (track_w, filled)
             } else {
                 (filled, track_h)
             };
-            if let Some(path) = rounded_rect_path(track_x, track_y, fw, fh, 2.0) {
+            let fill_x = if self.reversed && !self.vertical { thumb_x } else { track_x };
+            let fill_y = if self.reversed && self.vertical { thumb_y } else { track_y };
+            if let Some(path) = rounded_rect_path(fill_x, fill_y, fw, fh, 2.0) {
                 pixmap.fill_path(&path, &paint, FillRule::Winding, ts, None);
             }
         }
@@ -175,6 +240,7 @@ impl Slider {
         if usable <= 0.0 {
             return;
         }
-        self.value = ((along - self.thumb_radius) / usable).clamp(0.0, 1.0);
+        let visual_value = ((along - self.thumb_radius) / usable).clamp(0.0, 1.0);
+        self.value = if self.reversed { 1.0 - visual_value } else { visual_value };
     }
 }

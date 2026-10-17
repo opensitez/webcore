@@ -448,6 +448,29 @@ fn shadow_content_lays_out_and_its_box_is_reachable() {
 /// It walks `effective_children_mut()` now, the same accessor layout uses to
 /// find them in the first place.
 #[test]
+fn shadow_client_geometry_composes_host_transforms_without_changing_dom_parents() {
+    let mut doc = crate::html::parse_html(
+        "<style>body{margin:0}</style><div id=host style='margin-left:40px;transform:translateX(30px)'></div>",
+    );
+    let host = doc.get_element_by_id("host").unwrap();
+    doc.attach_shadow(host, crate::types::ShadowMode::Open);
+    doc.set_shadow_inner_html(host, "<div><span id=leaf style='display:inline-block;width:10px;height:10px;translate:5px 0'></span></div>");
+    let mut frame = crate::frame::EngineFrame::new(doc, 800.0, 600.0);
+    frame.update_frame();
+    let leaf = frame.doc.shadow_query_selector(host, "#leaf").unwrap();
+    let top = frame.doc.shadow_children(host)[0];
+    assert_eq!(frame.doc.node_type(frame.doc.parent_node(top)), 11);
+    assert_eq!(frame.doc.parent_element(top), None);
+    let before = frame.doc.get_bounding_client_rect(leaf).unwrap();
+    assert_eq!(before.x, 75.0);
+    assert_eq!(frame.doc.get_client_rects(leaf), vec![before]);
+    frame.doc.scroll_y = 17.0;
+    let after = frame.doc.get_bounding_client_rect(leaf).unwrap();
+    assert_eq!(after.x, before.x);
+    assert_eq!(after.y, before.y - 17.0);
+}
+
+#[test]
 fn a_shadow_childs_margin_collapses_the_way_a_light_childs_does() {
     let mut d =
         crate::html::parse_html(r#"<div style="height:100px">spacer</div><div id="host"></div>"#);

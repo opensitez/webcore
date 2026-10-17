@@ -51,6 +51,8 @@ pub fn serialize_length(len: &CssLength) -> String {
         CssLength::Px(v) => crate::css::serialize_math_literal(*v, "px"),
         CssLength::Em(v) => format!("{}em", v),
         CssLength::Rem(v) => format!("{}rem", v),
+        CssLength::FontRelative(v, unit) => format!("{v}{}", unit.as_css_str()),
+        CssLength::LogicalViewport(v, unit) => format!("{v}{}", unit.as_css_str()),
         CssLength::Percent(v) => format!("{}%", v),
         CssLength::Vw(v) => format!("{}vw", v),
         CssLength::Vmin(v) => format!("{}vmin", v),
@@ -505,6 +507,27 @@ pub fn serialize_selector(sel: &CssSelector) -> String {
             SelectorPart::PseudoClass(pc) => {
                 out.push(':');
                 out.push_str(pc);
+            }
+            SelectorPart::Nth { a, b, from_end, of_type } => {
+                out.push_str(if *from_end { ":nth-last-" } else { ":nth-" });
+                out.push_str(if *of_type { "of-type(" } else { "child(" });
+                if *a == 0 {
+                    out.push_str(&b.to_string());
+                } else {
+                    out.push_str(&format!("{a}n{b:+}"));
+                }
+                out.push(')');
+            }
+            SelectorPart::NthFiltered { a, b, from_end, selectors } => {
+                out.push_str(if *from_end { ":nth-last-child(" } else { ":nth-child(" });
+                if *a == 0 { out.push_str(&b.to_string()); }
+                else { out.push_str(&format!("{a}n{b:+}")); }
+                out.push_str(" of ");
+                for (index, selector) in selectors.iter().enumerate() {
+                    if index != 0 { out.push_str(", "); }
+                    out.push_str(&serialize_selector(selector));
+                }
+                out.push(')');
             }
             SelectorPart::PseudoElement(pe) => {
                 out.push_str("::");

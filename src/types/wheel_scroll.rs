@@ -9,10 +9,10 @@ use std::collections::{HashMap, HashSet};
 
 // ─── Wheel-event scroll dispatch ──────────────────────────────────────────────
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) enum WheelScrollResult {
     None,
-    Scrolled(u32),
+    Scrolled(u32, (f32, f32)),
     Blocked,
 }
 
@@ -23,6 +23,13 @@ pub(crate) struct ScrollSnapContext {
     pub root_font_px: f32,
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum SnapIntent {
+    Absolute,
+    WheelActive,
+    WheelEnd,
+}
+
 #[derive(Clone, Copy)]
 struct SnapPoint {
     position: f32,
@@ -30,116 +37,125 @@ struct SnapPoint {
     stop_always: bool,
 }
 
-/// Search a subtree for absolute/fixed descendants that contain `pt` and can
-/// be scrolled. Used when an in-flow ancestor fails the hit test but its
-/// absolute children may still be under the cursor.
-fn scroll_abs_in(
-    node: &mut WebCore,
-    pt: (f32, f32),
-    delta_x: f32,
-    delta_y: f32,
-    context: ScrollSnapContext,
-) -> WheelScrollResult {
-    for child in &mut node.children {
-        if matches!(child.style.display, Display::None) {
-            continue;
-        }
-        if matches!(child.style.position, Position::Absolute | Position::Fixed) {
-            let mr = child.layout.margin_rect;
-            if pt.0 >= mr.x && pt.0 < mr.x + mr.w && pt.1 >= mr.y && pt.1 < mr.y + mr.h {
-                let result = scroll_box_at(child, pt, delta_x, delta_y, context);
-                if result != WheelScrollResult::None {
-                    return result;
-                }
-            }
-        } else {
-            let result = scroll_abs_in(child, pt, delta_x, delta_y, context);
-            if result != WheelScrollResult::None {
-                return result;
-            }
-        }
-    }
-    WheelScrollResult::None
+pub(crate) fn abort_smooth_scroll_for(
+    scrolls: &mut Vec<SmoothScrollState>,
+    element_id: u32,
+) -> bool {
+    let before = scrolls.len();
+    scrolls.retain(|scroll| scroll.element_id != element_id);
+    before != scrolls.len()
 }
 
-/// Walk the box tree and scroll the *innermost* scrollable box that contains
-/// `pt` (in accumulated-scroll document coordinates).  Returns `true` if a box
-/// was scrolled.
-///
-/// `pt` on entry is already adjusted for all ancestor scroll offsets so that it
-/// can be compared directly against children's `margin_rect` (layout-space) positions.
+pub(crate) fn interrupt_scroll_animation_for(scrolls: &mut Vec<SmoothScrollState>, element_id: u32) {
+    scrolls.retain(|state| state.element_id != element_id
+        || matches!(state.phase, ScrollMotionPhase::WheelGesture { .. }));
+}
+
+pub(crate) fn wheel_target_path(
+    root: &WebCore,
+    target: u32,
+    indexed_path: Option<&[u32]>,
+    path: &mut Vec<usize>,
+) -> bool {
+    if let Some(indexed_path) = indexed_path {
+        let mut node = Some(root);
+        for &index in indexed_path {
+            node = node.and_then(|node| node.effective_children().get(index as usize));
+        }
+        if node.is_some_and(|node| node.node_id == target) {
+            path.extend(indexed_path.iter().map(|&index| index as usize));
+            return true;
+        }
+    }
+    // An unindexed shadow subtree or a changed tree still uses the current
+    // effective box tree. Never trust a stale cached path without its ID check.
+    fn find(node: &WebCore, target: u32, path: &mut Vec<usize>) -> bool {
+        if node.node_id == target {
+            return true;
+        }
+        for (index, child) in node.effective_children().iter().enumerate() {
+            path.push(index);
+            if find(child, target, path) {
+                return true;
+            }
+            path.pop();
+        }
+        false
+    }
+    find(root, target, path)
+}
+
+/// Scroll the hit-tested box's innermost scrollable ancestor. Hit testing owns
+/// transforms, clipping, stacking and top-layer eligibility; wheel routing must
+/// not independently search untransformed layout rectangles.
 pub(crate) fn scroll_box_at(
     node: &mut WebCore,
-    pt: (f32, f32),
+    target_path: &[usize],
     delta_x: f32,
     delta_y: f32,
     context: ScrollSnapContext,
+    viewport_root: u32,
+    viewport_overflow_body: Option<u32>,
+    on_scroll_intent: &mut impl FnMut(u32),
 ) -> WheelScrollResult {
-    if matches!(node.style.display, Display::None) {
+    if matches!(node.used_display(), Display::None) {
         return WheelScrollResult::None;
     }
 
-    // Adjust pt for this node's own scroll so we can test its children,
-    // whose margin_rect positions are in layout space (scroll = 0 reference).
-    let local_pt = (
-        pt.0 + node.layout.scroll_left,
-        pt.1 + node.layout.scroll_top,
-    );
-
-    // Recurse depth-first; innermost hit wins.
-    for child in &mut node.children {
-        if matches!(child.style.display, Display::None) {
-            continue;
-        }
-        if matches!(child.style.position, Position::Absolute | Position::Fixed) {
-            // Out-of-flow boxes use the viewport coordinate rather than parent scroll.
-            let mr = child.layout.margin_rect;
-            if pt.0 >= mr.x && pt.0 < mr.x + mr.w && pt.1 >= mr.y && pt.1 < mr.y + mr.h {
-                let result = scroll_box_at(child, pt, delta_x, delta_y, context);
-                if result != WheelScrollResult::None {
-                    return result;
-                }
-            }
-            continue;
-        }
-        let mr = child.layout.margin_rect;
-        if local_pt.0 >= mr.x
-            && local_pt.0 < mr.x + mr.w
-            && local_pt.1 >= mr.y
-            && local_pt.1 < mr.y + mr.h
-        {
-            let result = scroll_box_at(child, local_pt, delta_x, delta_y, context);
-            if result != WheelScrollResult::None {
-                return result;
-            }
-        } else {
-            // Even though cursor is outside this in-flow child's bounds, its
-            // absolute/fixed descendants may be positioned at the cursor location.
-            let result = scroll_abs_in(child, pt, delta_x, delta_y, context);
-            if result != WheelScrollResult::None {
-                return result;
-            }
+    if let Some((&index, rest)) = target_path.split_first()
+        && let Some(child) = node.effective_children_mut().get_mut(index)
+    {
+        let result = scroll_box_at(
+            child,
+            rest,
+            delta_x,
+            delta_y,
+            context,
+            viewport_root,
+            viewport_overflow_body,
+            on_scroll_intent,
+        );
+        if result != WheelScrollResult::None {
+            return result;
         }
     }
 
+    // The document root and propagated body overflow belong to the viewport,
+    // whose offsets and events are owned by Document rather than LayoutBox.
+    if node.node_id == viewport_root || viewport_overflow_body == Some(node.node_id) {
+        return WheelScrollResult::None;
+    }
+
     // Check whether *this* node is scrollable.
+    let overflow = node.used_overflow();
     let can_v = node.style.visibility
         && delta_y.abs() > 0.1
-        && matches!(node.style.overflow_y, Overflow::Scroll | Overflow::Auto)
+        && matches!(overflow.1, Overflow::Scroll | Overflow::Auto)
         && node.layout.scroll_height > node.layout.content_rect.h;
     let can_h = node.style.visibility
         && delta_x.abs() > 0.1
-        && matches!(node.style.overflow_x, Overflow::Scroll | Overflow::Auto)
+        && matches!(overflow.0, Overflow::Scroll | Overflow::Auto)
         && node.layout.scroll_width > node.scrollport_content_width();
 
+    if node.style.visibility
+        && ((delta_y.abs() > 0.1
+            && matches!(overflow.1, Overflow::Scroll | Overflow::Auto))
+            || (delta_x.abs() > 0.1
+                && matches!(overflow.0, Overflow::Scroll | Overflow::Auto)))
+    {
+        // A gesture at a boundary can chain outward while still interrupting
+        // this box's old smooth motion. Report before dispatching scroll events.
+        on_scroll_intent(node.node_id);
+    }
+
     let mut scrolled = false;
+    let before = (node.layout.scroll_left, node.layout.scroll_top);
 
     if can_v {
         let max_scroll = (node.layout.scroll_height - node.layout.content_rect.h).max(0.0);
         let before = node.layout.scroll_top;
         node.layout.scroll_top = (node.layout.scroll_top - delta_y).clamp(0.0, max_scroll);
         if (node.layout.scroll_top - before).abs() > 1e-3 {
-            apply_scroll_snap_y(node, before, context);
             scrolled |= (node.layout.scroll_top - before).abs() > 1e-3;
         }
     }
@@ -148,19 +164,24 @@ pub(crate) fn scroll_box_at(
         let before = node.layout.scroll_left;
         node.layout.scroll_left = (node.layout.scroll_left - delta_x).clamp(0.0, max_scroll);
         if (node.layout.scroll_left - before).abs() > 1e-3 {
-            apply_scroll_snap_x(node, before, context);
             scrolled |= (node.layout.scroll_left - before).abs() > 1e-3;
         }
     }
 
     if scrolled {
-        return WheelScrollResult::Scrolled(node.node_id);
+        let current = (node.layout.scroll_left, node.layout.scroll_top);
+        let snapped = user_scroll_snap_position(node, before, current, node.layout.padding_rect,
+            (node.layout.scroll_width - node.scrollport_content_width()).max(0.0),
+            (node.layout.scroll_height - node.layout.content_rect.h).max(0.0), context, false);
+        node.layout.scroll_left = snapped.0;
+        node.layout.scroll_top = snapped.1;
+        return WheelScrollResult::Scrolled(node.node_id, before);
     }
 
     // overscroll-behavior: if this element is a scroll container but couldn't
     // scroll (already at boundary), check whether it should swallow the event anyway.
-    let is_v_container = matches!(node.style.overflow_y, Overflow::Scroll | Overflow::Auto);
-    let is_h_container = matches!(node.style.overflow_x, Overflow::Scroll | Overflow::Auto);
+    let is_v_container = matches!(overflow.1, Overflow::Scroll | Overflow::Auto);
+    let is_h_container = matches!(overflow.0, Overflow::Scroll | Overflow::Auto);
     if node.style.visibility
         && delta_y.abs() > 0.1
         && is_v_container
@@ -200,6 +221,7 @@ pub(crate) fn snapped_scroll_y(
         max_scroll,
         node.layout.scroll_left,
         context,
+        SnapIntent::Absolute,
     )
 }
 
@@ -221,6 +243,7 @@ pub(crate) fn snapped_viewport_scroll_y(
         max_scroll,
         cross_offset,
         context,
+        SnapIntent::Absolute,
     )
 }
 
@@ -232,15 +255,16 @@ fn snapped_scroll_y_in_port(
     max_scroll: f32,
     cross_offset: f32,
     context: ScrollSnapContext,
+    intent: SnapIntent,
 ) -> f32 {
     if !node.style.scroll_snap_type.snaps_y(node.style.writing_mode) {
         return current;
     }
     let snapport = snapport_rect(node, scrollport, context);
-    let mut snap_points = collect_snap_points_y(node, scrollport, snapport, context);
-    snap_points.retain(|point| {
+    let mut selection = SnapSelection::new(before, current);
+    for_each_snap_point(node, scrollport, snapport, context, false, |point| {
         let target = point.position.clamp(0.0, max_scroll);
-        overlaps(
+        let visible = overlaps(
             point.area.x - cross_offset,
             point.area.right() - cross_offset,
             snapport.x,
@@ -250,18 +274,16 @@ fn snapped_scroll_y_in_port(
             point.area.bottom() - target,
             snapport.y,
             snapport.bottom(),
-        )
+        );
+        if visible {
+            selection.covers_snapport |= point.area.h > snapport.h
+                && point.area.y - current <= snapport.y
+                && point.area.bottom() - current >= snapport.bottom();
+            selection.consider_for_intent(point, intent);
+        }
     });
-    if snap_points.is_empty() {
-        return current;
-    }
-    nearest_snap(
-        before,
-        current,
-        &snap_points,
-        snapport.h,
-        node.style.scroll_snap_type.mandatory,
-    )
+    if selection.nearest.is_none() { return current; }
+    selection.finish_for_intent(snapport.h, node.style.scroll_snap_type.mandatory, intent)
     .clamp(0.0, max_scroll)
 }
 
@@ -285,6 +307,7 @@ pub(crate) fn snapped_scroll_x(
         max_scroll,
         node.layout.scroll_top,
         context,
+        SnapIntent::Absolute,
     )
 }
 
@@ -306,6 +329,7 @@ pub(crate) fn snapped_viewport_scroll_x(
         max_scroll,
         cross_offset,
         context,
+        SnapIntent::Absolute,
     )
 }
 
@@ -317,15 +341,16 @@ fn snapped_scroll_x_in_port(
     max_scroll: f32,
     cross_offset: f32,
     context: ScrollSnapContext,
+    intent: SnapIntent,
 ) -> f32 {
     if !node.style.scroll_snap_type.snaps_x(node.style.writing_mode) {
         return current;
     }
     let snapport = snapport_rect(node, scrollport, context);
-    let mut snap_points = collect_snap_points_x(node, scrollport, snapport, context);
-    snap_points.retain(|point| {
+    let mut selection = SnapSelection::new(before, current);
+    for_each_snap_point(node, scrollport, snapport, context, true, |point| {
         let target = point.position.clamp(0.0, max_scroll);
-        overlaps(
+        let visible = overlaps(
             point.area.x - target,
             point.area.right() - target,
             snapport.x,
@@ -335,19 +360,37 @@ fn snapped_scroll_x_in_port(
             point.area.bottom() - cross_offset,
             snapport.y,
             snapport.bottom(),
-        )
+        );
+        if visible {
+            selection.covers_snapport |= point.area.w > snapport.w
+                && point.area.x - current <= snapport.x
+                && point.area.right() - current >= snapport.right();
+            selection.consider_for_intent(point, intent);
+        }
     });
-    if snap_points.is_empty() {
-        return current;
-    }
-    nearest_snap(
-        before,
-        current,
-        &snap_points,
-        snapport.w,
-        node.style.scroll_snap_type.mandatory,
-    )
+    if selection.nearest.is_none() { return current; }
+    selection.finish_for_intent(snapport.w, node.style.scroll_snap_type.mandatory, intent)
     .clamp(0.0, max_scroll)
+}
+
+pub(crate) fn user_scroll_snap_position(
+    node: &WebCore,
+    before: (f32, f32),
+    current: (f32, f32),
+    port: Rect,
+    max_x: f32,
+    max_y: f32,
+    context: ScrollSnapContext,
+    settled: bool,
+) -> (f32, f32) {
+    let intent = if settled { SnapIntent::WheelEnd } else { SnapIntent::WheelActive };
+    let x = if before.0 == current.0 { current.0 } else {
+        snapped_scroll_x_in_port(node, before.0, current.0, port, max_x, current.1, context, intent)
+    };
+    let y = if before.1 == current.1 { current.1 } else {
+        snapped_scroll_y_in_port(node, before.1, current.1, port, max_y, x, context, intent)
+    };
+    (x, y)
 }
 
 fn resolve_snap_length(
@@ -366,21 +409,45 @@ fn resolve_snap_length(
     )
 }
 
-fn for_each_snap_area(node: &WebCore, mut visit: impl FnMut(&WebCore)) {
-    let mut pending: Vec<&WebCore> = node.children.iter().collect();
-    while let Some(child) = pending.pop() {
-        if matches!(child.style.display, Display::None) {
+fn for_each_snap_area(
+    node: &WebCore,
+    context: ScrollSnapContext,
+    mut visit: impl FnMut(&WebCore, Option<tiny_skia::Transform>),
+) {
+    let mut pending: Vec<_> = node.children.iter().map(|child| (child, None)).collect();
+    while let Some((child, inherited)) = pending.pop() {
+        if matches!(child.used_display(), Display::None) {
             continue;
         }
-        visit(child);
+        let transform = if child.transform_applies() && child.style.has_transform() {
+            let [a, b, c, d, e, f] =
+                crate::renderer::display_list_builder::compute_transform_matrix(
+                    &child.style,
+                    &transform_reference_rect(child),
+                    &TransformCtx {
+                        font_px: child
+                            .style
+                            .font_size_px(context.root_font_px, context.root_font_px),
+                        root_font_px: context.root_font_px,
+                        viewport_w: context.viewport_w,
+                        viewport_h: context.viewport_h,
+                    },
+                );
+            let own = tiny_skia::Transform::from_row(a, b, c, d, e, f);
+            Some(inherited.map_or(own, |parent: tiny_skia::Transform| parent.pre_concat(own)))
+        } else {
+            inherited
+        };
+        visit(child, transform);
         let scrolls_x = child.layout.scroll_width > child.scrollport_content_width();
         let scrolls_y = child.layout.scroll_height > child.layout.content_rect.h;
-        let owns_scrollport = matches!(child.style.overflow_x, Overflow::Scroll | Overflow::Hidden)
-            || matches!(child.style.overflow_y, Overflow::Scroll | Overflow::Hidden)
-            || child.style.overflow_x == Overflow::Auto && scrolls_x
-            || child.style.overflow_y == Overflow::Auto && scrolls_y;
+        let overflow = child.used_overflow();
+        let owns_scrollport = matches!(overflow.0, Overflow::Scroll | Overflow::Hidden)
+            || matches!(overflow.1, Overflow::Scroll | Overflow::Hidden)
+            || overflow.0 == Overflow::Auto && scrolls_x
+            || overflow.1 == Overflow::Auto && scrolls_y;
         if !owns_scrollport {
-            pending.extend(child.children.iter());
+            pending.extend(child.children.iter().map(|child| (child, transform)));
         }
     }
 }
@@ -439,9 +506,18 @@ fn snapport_rect(node: &WebCore, scrollport: Rect, context: ScrollSnapContext) -
     Rect::new(left, top, right - left, bottom - top)
 }
 
-fn snap_area_rect(child: &WebCore, scrollport: Rect, context: ScrollSnapContext) -> Rect {
+fn snap_area_rect(
+    child: &WebCore,
+    scrollport: Rect,
+    context: ScrollSnapContext,
+    transform: Option<tiny_skia::Transform>,
+) -> Rect {
     let style = &child.style;
-    let border = child.layout.border_rect;
+    let mut border = child.layout.border_rect;
+    if let Some(transform) = transform {
+        // Bound the composed transform once, then apply untransformed outsets.
+        border = transformed_rect(border, transform);
+    }
     let left =
         border.x - resolve_snap_length(&style.scroll_margin_left, style, scrollport.w, context);
     let top =
@@ -453,108 +529,228 @@ fn snap_area_rect(child: &WebCore, scrollport: Rect, context: ScrollSnapContext)
     Rect::new(left, top, right - left, bottom - top)
 }
 
+fn for_each_snap_point(
+    node: &WebCore,
+    scrollport: Rect,
+    snapport: Rect,
+    context: ScrollSnapContext,
+    horizontal: bool,
+    mut visit: impl FnMut(SnapPoint),
+) {
+    for_each_snap_area(node, context, |child, transform| {
+        if child.style.scroll_snap_align == ScrollSnapAlign::None { return; }
+        let area = snap_area_rect(child, scrollport, context, transform);
+        let (start, end, port_start, port_end, size, port_size) = if horizontal {
+            (area.x, area.right(), snapport.x, snapport.right(), area.w, snapport.w)
+        } else {
+            (area.y, area.bottom(), snapport.y, snapport.bottom(), area.h, snapport.h)
+        };
+        let align = snap_align_for_axis(&node.style, &child.style, horizontal, size, port_size);
+        let position = match align {
+            ScrollSnapAlignValue::Start => start - port_start,
+            ScrollSnapAlignValue::End => end - port_end,
+            ScrollSnapAlignValue::Center => (start + end - port_start - port_end) * 0.5,
+            ScrollSnapAlignValue::None => return,
+        };
+        visit(SnapPoint {
+            position,
+            area,
+            stop_always: child.style.scroll_snap_stop.eq_ignore_ascii_case("always"),
+        });
+    });
+}
+
+#[cfg(test)]
 fn collect_snap_points_y(
     node: &WebCore,
     scrollport: Rect,
     snapport: Rect,
     context: ScrollSnapContext,
 ) -> Vec<SnapPoint> {
-    let mut pts = Vec::new();
-    for_each_snap_area(node, |child| {
-        let area = snap_area_rect(child, scrollport, context);
-        let align = snap_align_for_axis(&node.style, &child.style, false, area.h, snapport.h);
-        let position = match align {
-            ScrollSnapAlignValue::Start => area.y - snapport.y,
-            ScrollSnapAlignValue::End => area.bottom() - snapport.bottom(),
-            ScrollSnapAlignValue::Center => {
-                (area.y + area.bottom() - snapport.y - snapport.bottom()) * 0.5
-            }
-            ScrollSnapAlignValue::None => return,
-        };
-        pts.push(SnapPoint {
-            position,
-            area,
-            stop_always: child.style.scroll_snap_stop.eq_ignore_ascii_case("always"),
-        });
-    });
-    pts
-}
-
-fn collect_snap_points_x(
-    node: &WebCore,
-    scrollport: Rect,
-    snapport: Rect,
-    context: ScrollSnapContext,
-) -> Vec<SnapPoint> {
-    let mut pts = Vec::new();
-    for_each_snap_area(node, |child| {
-        let area = snap_area_rect(child, scrollport, context);
-        let align = snap_align_for_axis(&node.style, &child.style, true, area.w, snapport.w);
-        let position = match align {
-            ScrollSnapAlignValue::Start => area.x - snapport.x,
-            ScrollSnapAlignValue::End => area.right() - snapport.right(),
-            ScrollSnapAlignValue::Center => {
-                (area.x + area.right() - snapport.x - snapport.right()) * 0.5
-            }
-            ScrollSnapAlignValue::None => return,
-        };
-        pts.push(SnapPoint {
-            position,
-            area,
-            stop_always: child.style.scroll_snap_stop.eq_ignore_ascii_case("always"),
-        });
-    });
-    pts
+    let mut points = Vec::new();
+    for_each_snap_point(node, scrollport, snapport, context, false, |point| points.push(point));
+    points
 }
 
 fn overlaps(start: f32, end: f32, port_start: f32, port_end: f32) -> bool {
     start < port_end && end > port_start
 }
 
-/// Return the snap target closest to `current`.
-/// For proximity snapping, only snap if within half the viewport size.
-fn nearest_snap(
+/// Select during traversal instead of allocating and filtering a candidate list.
+struct SnapSelection {
     before: f32,
     current: f32,
-    pts: &[SnapPoint],
-    viewport_size: f32,
-    mandatory: bool,
-) -> f32 {
-    let first_trap = if current > before {
-        pts.iter()
-            .filter(|pt| pt.stop_always && pt.position > before && pt.position <= current)
-            .map(|pt| pt.position)
-            .min_by(f32::total_cmp)
-    } else {
-        pts.iter()
-            .filter(|pt| pt.stop_always && pt.position < before && pt.position >= current)
-            .map(|pt| pt.position)
-            .max_by(f32::total_cmp)
-    };
-    if let Some(position) = first_trap {
-        return position;
+    nearest: Option<f32>,
+    first_trap: Option<f32>,
+    previous: Option<f32>,
+    subsequent: Option<f32>,
+    covers_snapport: bool,
+}
+
+impl SnapSelection {
+    fn new(before: f32, current: f32) -> Self {
+        Self { before, current, nearest: None, first_trap: None,
+            previous: None, subsequent: None, covers_snapport: false }
     }
-    pts.iter()
-        .map(|pt| pt.position)
-        .min_by(|a, b| {
-            (a - current)
-                .abs()
-                .partial_cmp(&(b - current).abs())
-                .unwrap()
-        })
-        .map(|nearest| {
-            if mandatory || (nearest - current).abs() <= viewport_size * 0.5 {
-                nearest
-            } else {
-                current
+
+    fn consider(&mut self, point: SnapPoint) {
+        let position = point.position;
+        if !position.is_finite() { return; }
+        self.record_neighbor(position);
+        if self.nearest.is_none_or(|nearest| (position - self.current).abs() < (nearest - self.current).abs()) {
+            self.nearest = Some(position);
+        }
+        if point.stop_always {
+            if self.current > self.before && position > self.before && position <= self.current {
+                self.first_trap = Some(self.first_trap.map_or(position, |previous| previous.min(position)));
+            } else if self.current <= self.before && position < self.before && position >= self.current {
+                self.first_trap = Some(self.first_trap.map_or(position, |previous| previous.max(position)));
             }
-        })
-        .unwrap_or(current)
+        }
+    }
+
+    fn consider_for_intent(&mut self, point: SnapPoint, intent: SnapIntent) {
+        if intent == SnapIntent::WheelEnd
+            && ((self.current > self.before && point.position <= self.before)
+                || (self.current < self.before && point.position >= self.before))
+        {
+            if point.position.is_finite() { self.record_neighbor(point.position); }
+            return;
+        }
+        self.consider(point);
+    }
+
+    fn record_neighbor(&mut self, position: f32) {
+        if position <= self.current {
+            self.previous = Some(self.previous.map_or(position, |p| p.max(position)));
+        }
+        if position >= self.current {
+            self.subsequent = Some(self.subsequent.map_or(position, |p| p.min(position)));
+        }
+    }
+
+    fn finish_for_intent(self, viewport_size: f32, mandatory: bool, intent: SnapIntent) -> f32 {
+        if intent == SnapIntent::WheelActive {
+            return self.first_trap.unwrap_or(self.current);
+        }
+        self.finish(viewport_size, mandatory)
+    }
+
+    fn finish(self, viewport_size: f32, mandatory: bool) -> f32 {
+        if let Some(trap) = self.first_trap { return trap; }
+        if self.covers_snapport
+            && self.subsequent.unwrap_or(f32::INFINITY)
+                - self.previous.unwrap_or(f32::NEG_INFINITY) > viewport_size
+        { return self.current; }
+        self.nearest.filter(|nearest| mandatory || (*nearest - self.current).abs() <= viewport_size * 0.5)
+            .unwrap_or(self.current)
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn streamed_snap_selection_preserves_direction_stops_ties_and_proximity() {
+        for (before, current, candidates, mandatory, expected) in [
+            (0.0, 150.0, vec![(100.0, false), (200.0, false)], true, 100.0),
+            (0.0, 300.0, vec![(240.0, true), (100.0, true), (300.0, false)], true, 100.0),
+            (300.0, 0.0, vec![(100.0, true), (240.0, true), (0.0, false)], true, 240.0),
+            (100.0, 100.0, vec![(100.0, true), (200.0, true)], true, 100.0),
+            (0.0, 160.0, vec![(100.0, false)], false, 160.0),
+            (0.0, 150.0, vec![(100.0, false)], false, 100.0),
+            (0.0, 20.0, vec![], true, 20.0),
+            (0.0, 20.0, vec![(f32::NAN, true), (f32::INFINITY, true)], true, 20.0),
+        ] {
+            let mut selection = SnapSelection::new(before, current);
+            for (position, stop_always) in candidates {
+                selection.consider(SnapPoint { position, stop_always, area: Rect::default() });
+            }
+            assert_eq!(selection.finish(100.0, mandatory), expected);
+        }
+    }
+
+    #[test]
+    fn transformed_snap_bounds_compose_before_bounding_and_apply_outsets_last() {
+        let context = ScrollSnapContext {
+            viewport_w: 800.0,
+            viewport_h: 600.0,
+            root_font_px: 16.0,
+        };
+        let port = Rect::new(0.0, 0.0, 200.0, 100.0);
+        let mut container = WebCore::new("div");
+        std::sync::Arc::make_mut(&mut container.style).display = Display::Block;
+        crate::css::apply_property(
+            std::sync::Arc::make_mut(&mut container.style),
+            "transform",
+            "translateY(500px)",
+        );
+        let mut wrapper = WebCore::new("div");
+        std::sync::Arc::make_mut(&mut wrapper.style).display = Display::Block;
+        wrapper.layout.border_rect = Rect::new(20.0, 30.0, 80.0, 40.0);
+        crate::css::apply_property(
+            std::sync::Arc::make_mut(&mut wrapper.style),
+            "transform",
+            "rotate(45deg)",
+        );
+        let mut target = WebCore::new("div");
+        std::sync::Arc::make_mut(&mut target.style).display = Display::Block;
+        target.layout.border_rect = wrapper.layout.border_rect;
+        for (property, value) in [
+            ("transform", "rotate(-45deg)"),
+            ("scroll-snap-align", "start"),
+            ("scroll-margin", "3px 5px 7px 11px"),
+        ] {
+            crate::css::apply_property(
+                std::sync::Arc::make_mut(&mut target.style),
+                property,
+                value,
+            );
+        }
+        wrapper.children.push(target);
+        container.children.push(wrapper);
+        let points = collect_snap_points_y(&container, port, port, context);
+        assert_eq!(points.len(), 1);
+        let area = points[0].area;
+        for (actual, expected) in [
+            (area.x, 9.0),
+            (area.y, 27.0),
+            (area.w, 96.0),
+            (area.h, 50.0),
+        ] {
+            assert!((actual - expected).abs() < 0.01, "{area:?}");
+        }
+
+        let wrapper = &mut container.children[0];
+        for (property, value) in [("transform", "scale(2)"), ("transform-origin", "0 0")] {
+            crate::css::apply_property(
+                std::sync::Arc::make_mut(&mut wrapper.style),
+                property,
+                value,
+            );
+        }
+        wrapper.layout.border_rect = port;
+        let target = &mut wrapper.children[0];
+        crate::css::apply_property(
+            std::sync::Arc::make_mut(&mut target.style),
+            "transform",
+            "translateY(30px)",
+        );
+        target.layout.border_rect = Rect::new(0.0, 100.0, 80.0, 40.0);
+        let points = collect_snap_points_y(&container, port, port, context);
+        assert!((points[0].area.y - 257.0).abs() < 0.01);
+        assert!((points[0].area.h - 90.0).abs() < 0.01);
+
+        // Non-replaced inlines do not establish transform boxes, even when a
+        // transform is declared. Direct nodes have no UA stylesheet applied.
+        let wrapper = &mut container.children[0];
+        std::sync::Arc::make_mut(&mut wrapper.style).display = Display::Inline;
+        std::sync::Arc::make_mut(&mut wrapper.children[0].style).display = Display::Inline;
+        let points = collect_snap_points_y(&container, port, port, context);
+        assert!((points[0].area.y - 97.0).abs() < 0.01);
+        assert!((points[0].area.h - 50.0).abs() < 0.01);
+    }
 
     #[test]
     fn logical_snap_axes_follow_container_writing_mode() {

@@ -20,30 +20,54 @@
 
 /// An ordered attribute list, with the `HashMap` surface the crate already
 /// uses so existing call sites read unchanged.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Default)]
 pub struct AttrMap {
-    entries: Vec<(String, String)>,
+    entries: Option<std::sync::Arc<Vec<(String, String)>>>,
+}
+
+impl PartialEq for AttrMap {
+    fn eq(&self, other: &Self) -> bool {
+        match (&self.entries, &other.entries) {
+            (Some(left), Some(right)) if std::sync::Arc::ptr_eq(left, right) => true,
+            _ => self.entries() == other.entries(),
+        }
+    }
+}
+
+impl Eq for AttrMap {}
+
+impl std::fmt::Debug for AttrMap {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.debug_struct("AttrMap").field("entries", &self.entries()).finish()
+    }
 }
 
 impl AttrMap {
     pub fn new() -> Self {
-        AttrMap {
-            entries: Vec::new(),
-        }
+        Self::default()
+    }
+
+    fn entries(&self) -> &[(String, String)] {
+        self.entries.as_deref().map_or(&[], Vec::as_slice)
+    }
+
+    fn entries_mut(&mut self) -> &mut Vec<(String, String)> {
+        std::sync::Arc::make_mut(self.entries.get_or_insert_with(||
+            std::sync::Arc::new(Vec::new())))
     }
 
     #[inline]
     fn position(&self, key: &str) -> Option<usize> {
-        self.entries.iter().position(|(k, _)| k == key)
+        self.entries().iter().position(|(k, _)| k == key)
     }
 
     pub fn get(&self, key: impl AsRef<str>) -> Option<&String> {
-        self.position(key.as_ref()).map(|i| &self.entries[i].1)
+        self.position(key.as_ref()).map(|i| &self.entries()[i].1)
     }
 
     pub fn get_mut(&mut self, key: impl AsRef<str>) -> Option<&mut String> {
         match self.position(key.as_ref()) {
-            Some(i) => Some(&mut self.entries[i].1),
+            Some(i) => Some(&mut self.entries_mut()[i].1),
             None => None,
         }
     }
@@ -58,9 +82,9 @@ impl AttrMap {
         let key = key.into();
         let value = value.into();
         match self.position(&key) {
-            Some(i) => Some(std::mem::replace(&mut self.entries[i].1, value)),
+            Some(i) => Some(std::mem::replace(&mut self.entries_mut()[i].1, value)),
             None => {
-                self.entries.push((key, value));
+                self.entries_mut().push((key, value));
                 None
             }
         }
@@ -68,7 +92,7 @@ impl AttrMap {
 
     pub fn remove(&mut self, key: impl AsRef<str>) -> Option<String> {
         self.position(key.as_ref())
-            .map(|i| self.entries.remove(i).1)
+            .map(|i| self.entries_mut().remove(i).1)
     }
 
     /// The `entry(k).or_default()` shape, which several call sites use to
@@ -78,11 +102,11 @@ impl AttrMap {
         let i = match self.position(&key) {
             Some(i) => i,
             None => {
-                self.entries.push((key, String::new()));
-                self.entries.len() - 1
+                self.entries_mut().push((key, String::new()));
+                self.len() - 1
             }
         };
-        &mut self.entries[i].1
+        &mut self.entries_mut()[i].1
     }
 
     /// The tokenizer's duplicate-attribute rule: FIRST occurrence wins, so a
@@ -92,42 +116,42 @@ impl AttrMap {
         let i = match self.position(&key) {
             Some(i) => i,
             None => {
-                self.entries.push((key, value.into()));
-                self.entries.len() - 1
+                self.entries_mut().push((key, value.into()));
+                self.len() - 1
             }
         };
-        &mut self.entries[i].1
+        &mut self.entries_mut()[i].1
     }
 
     pub fn keys(&self) -> impl Iterator<Item = &String> {
-        self.entries.iter().map(|(k, _)| k)
+        self.entries().iter().map(|(k, _)| k)
     }
 
     pub fn values(&self) -> impl Iterator<Item = &String> {
-        self.entries.iter().map(|(_, v)| v)
+        self.entries().iter().map(|(_, v)| v)
     }
 
     pub fn iter(&self) -> impl Iterator<Item = (&String, &String)> {
-        self.entries.iter().map(|(k, v)| (k, v))
+        self.entries().iter().map(|(k, v)| (k, v))
     }
 
     /// Positional access — what `NamedNodeMap.item(index)` is defined on.
     pub fn nth(&self, index: usize) -> Option<(&String, &String)> {
-        self.entries.get(index).map(|(k, v)| (k, v))
+        self.entries().get(index).map(|(k, v)| (k, v))
     }
 
     pub fn len(&self) -> usize {
-        self.entries.len()
+        self.entries().len()
     }
     pub fn is_empty(&self) -> bool {
-        self.entries.is_empty()
+        self.entries().is_empty()
     }
     pub fn clear(&mut self) {
-        self.entries.clear()
+        self.entries = None;
     }
 
     pub fn retain(&mut self, mut f: impl FnMut(&str, &str) -> bool) {
-        self.entries.retain(|(k, v)| f(k, v));
+        if !self.is_empty() { self.entries_mut().retain(|(k, v)| f(k, v)); }
     }
 }
 
@@ -141,7 +165,7 @@ impl<'a> IntoIterator for &'a AttrMap {
         fn split<'b>(p: &'b (String, String)) -> (&'b String, &'b String) {
             (&p.0, &p.1)
         }
-        self.entries
+        self.entries()
             .iter()
             .map(split as fn(&'a (String, String)) -> (&'a String, &'a String))
     }
@@ -168,7 +192,67 @@ impl From<std::collections::HashMap<String, String>> for AttrMap {
         // Only reachable from callers that never had an order to lose.
         let mut v: Vec<(String, String)> = m.into_iter().collect();
         v.sort_by(|a, b| a.0.cmp(&b.0));
-        AttrMap { entries: v }
+        AttrMap { entries: (!v.is_empty()).then(|| std::sync::Arc::new(v)) }
+    }
+}
+
+#[cfg(test)]
+mod storage_tests {
+    use super::*;
+
+    #[test]
+    fn attribute_snapshots_share_storage_and_mutations_detach() {
+        let original: AttrMap = [("id".into(), "box".into()),
+            ("class".into(), "old".into()), ("title".into(), "Label".into())].into();
+        let mut copy = original.clone();
+        assert!(std::sync::Arc::ptr_eq(original.entries.as_ref().unwrap(), copy.entries.as_ref().unwrap()));
+        assert_eq!(copy.insert("class", "new"), Some("old".into()));
+        assert!(!std::sync::Arc::ptr_eq(original.entries.as_ref().unwrap(), copy.entries.as_ref().unwrap()));
+        copy.get_mut("title").unwrap().push('!');
+        copy.entry_or_default("role").push_str("button");
+        copy.or_insert("id", "ignored").push_str("-copy");
+        assert_eq!(original.get("class").unwrap(), "old");
+        assert_eq!(original.get("title").unwrap(), "Label");
+        assert_eq!(original.get("id").unwrap(), "box");
+        assert_eq!(copy.keys().map(String::as_str).collect::<Vec<_>>(), ["id", "class", "title", "role"]);
+        assert_eq!(copy.get("id").unwrap(), "box-copy");
+        let retained = copy.clone();
+        copy.retain(|key, _| key != "title");
+        assert!(retained.contains_key("title"));
+        assert_eq!(copy.remove("class"), Some("new".into()));
+        assert_eq!(retained.get("class").unwrap(), "new");
+        copy.clear();
+        assert!(copy.is_empty());
+        assert_eq!(retained.len(), 4);
+    }
+
+    #[test]
+    fn empty_attribute_storage_needs_no_allocation_and_keeps_value_equality() {
+        let empty = AttrMap::new();
+        assert!(empty.entries.is_none());
+        assert!(empty.clone().entries.is_none());
+        let mut allocated = AttrMap::new();
+        allocated.insert("id", "box");
+        allocated.remove("id");
+        assert_eq!(empty, allocated);
+        assert_eq!(format!("{empty:?}"), "AttrMap { entries: [] }");
+        let mut shared = allocated.clone();
+        shared.retain(|_, _| false);
+        assert_eq!(empty, shared);
+    }
+
+    #[test]
+    fn copy_on_write_attributes_preserve_first_position_and_tokenizer_first_value() {
+        let mut attrs = AttrMap::new();
+        attrs.or_insert("first", "one");
+        attrs.or_insert("second", "two");
+        let snapshot = attrs.clone();
+        attrs.or_insert("first", "ignored");
+        attrs.insert("first", "updated");
+        attrs.insert("third", "three");
+        assert_eq!(attrs.nth(0).map(|(key, value)| (key.as_str(), value.as_str())), Some(("first", "updated")));
+        assert_eq!(snapshot.get("first").unwrap(), "one");
+        assert_eq!((&attrs).into_iter().map(|(key, _)| key.as_str()).collect::<Vec<_>>(), ["first", "second", "third"]);
     }
 }
 

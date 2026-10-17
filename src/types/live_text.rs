@@ -39,7 +39,7 @@ fn collect_live_text_inner(node: &WebCore, buf: &mut String) {
         buf.push_str(node.text.trim());
     }
     for child in &node.children {
-        if !matches!(child.style.display, Display::None) && child.style.visibility {
+        if !matches!(child.used_display(), Display::None) && child.style.visibility {
             collect_live_text_inner(child, buf);
         }
     }

@@ -49,12 +49,16 @@ impl Document {
                 .filter(|candidate| *candidate != root && self.contains(root, *candidate))
                 .collect();
         }
-        matching_ids_from_with_state(
+        matching_ids_from_with_interaction(
             node,
             selector,
             false,
             self.fragment_target_id(),
             &self.base_url,
+            self.focused_box,
+            self.keyboard_focus,
+            self.hovered_box,
+            self.active_box,
         )
         .into_iter()
         .filter(|candidate| *candidate != root)
@@ -74,12 +78,16 @@ impl Document {
     /// empty ancestor chain, so `querySelector("html")` found nothing and
     /// `querySelector("html body")` had no `html` to match against.
     fn run_query(&self, selector: &str, first_only: bool) -> Vec<u32> {
-        matching_ids_from_with_state(
+        matching_ids_from_with_interaction(
             &self.root,
             selector,
             first_only,
             self.fragment_target_id(),
             &self.base_url,
+            self.focused_box,
+            self.keyboard_focus,
+            self.hovered_box,
+            self.active_box,
         )
     }
 }
@@ -123,29 +131,81 @@ pub fn matching_ids_from_with_state(
     target_id: u32,
     document_url: &str,
 ) -> Vec<u32> {
+    matching_ids_from_with_interaction(
+        root,
+        selector,
+        first_only,
+        target_id,
+        document_url,
+        0,
+        false,
+        0,
+        0,
+    )
+}
+
+fn matching_ids_from_with_interaction(
+    root: &WebCore,
+    selector: &str,
+    first_only: bool,
+    target_id: u32,
+    document_url: &str,
+    focused_box: u32,
+    keyboard_focus: bool,
+    hovered_box: u32,
+    active_box: u32,
+) -> Vec<u32> {
     {
         let selectors = parse_comma_selectors(selector);
-        let empty_hover = std::collections::HashSet::new();
-        let empty_focus = std::collections::HashSet::new();
+        let hover_chain = crate::css::build_hover_chain(
+            root,
+            if selectors.iter().any(|selector| selector.has_hover) {
+                hovered_box
+            } else {
+                0
+            },
+        );
+        let focus_chain = crate::css::build_hover_chain(
+            root,
+            if selectors
+                .iter()
+                .any(|selector| crate::css::selector_has_state(selector, "focus-within"))
+            {
+                focused_box
+            } else {
+                0
+            },
+        );
+        let active_chain = crate::css::build_hover_chain(
+            root,
+            if selectors.iter().any(|selector| selector.has_active) {
+                active_box
+            } else {
+                0
+            },
+        );
         let mut results = Vec::new();
+        let ctx = crate::css::MatchContext {
+            focused_box,
+            keyboard_focus,
+            type_child_index: 0,
+            type_sibling_count: 1,
+            html_box: Some(root),
+            ancestor_nodes: &[],
+            hover_chain: &hover_chain,
+            focus_within_chain: &focus_chain,
+            active_chain: &active_chain,
+            element_id: root.node_id,
+            scope_root_id: root.node_id,
+            anonymous_scope_anchor: None,
+            target_id,
+            document_url,
+            prev_siblings: &[],
+            siblings: &[],
+            next_siblings: &[],
+            next_sibling_nodes: &[],
+        };
         if root.is_element() && root.node_id != 0 {
-            let ctx = crate::css::MatchContext {
-                focused_box: 0,
-                keyboard_focus: false,
-                type_child_index: 0,
-                type_sibling_count: 1,
-                html_box: Some(root),
-                ancestor_nodes: &[],
-                hover_chain: &empty_hover,
-                focus_within_chain: &empty_focus,
-                element_id: root.node_id,
-                scope_root_id: root.node_id,
-                target_id,
-                document_url,
-                prev_siblings: &[],
-                next_siblings: &[],
-                next_sibling_nodes: &[],
-            };
             for sel in &selectors {
                 if crate::css::matches_selector_with_ancestors(
                     &sel.parts,
@@ -170,7 +230,7 @@ pub fn matching_ids_from_with_state(
             &root_chain,
             &[root],
             &selectors,
-            &empty_hover,
+            &ctx,
             root.node_id,
             target_id,
             document_url,
@@ -183,8 +243,8 @@ pub fn matching_ids_from_with_state(
 
 /// Split comma-separated selectors and parse each one.
 fn parse_comma_selectors(selector: &str) -> Vec<crate::css::CssSelector> {
-    selector
-        .split(',')
+    crate::css::value_parse::split_top_level_commas(selector)
+        .into_iter()
         .map(|s| crate::css::parse_selector(s.trim()))
         .collect()
 }
@@ -204,16 +264,16 @@ struct ChildPositions {
     type_count: Vec<usize>,
 }
 
-fn child_positions(children: &[WebCore]) -> ChildPositions {
-    let mut running: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
-    let tags: Vec<String> = children
+fn child_positions(children: &[&WebCore]) -> ChildPositions {
+    let mut running: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
+    let tags: Vec<&str> = children
         .iter()
-        .map(|c| c.tag.to_ascii_lowercase())
+        .map(|c| c.tag.as_str())
         .collect();
     let type_index: Vec<usize> = tags
         .iter()
         .map(|t| {
-            let slot = running.entry(t.clone()).or_insert(0);
+            let slot = running.entry(*t).or_insert(0);
             let i = *slot;
             *slot += 1;
             i
@@ -241,6 +301,29 @@ fn child_positions(children: &[WebCore]) -> ChildPositions {
     }
 }
 
+pub(crate) fn logical_element_children<'a>(node: &'a WebCore, children: &mut Vec<&'a WebCore>) {
+    let _ = visit_logical_element_children(node, &mut |child| {
+        children.push(child);
+        std::ops::ControlFlow::<()>::Continue(())
+    });
+}
+
+/// Visit DOM children through anonymous formatting boxes without building a row.
+pub(crate) fn visit_logical_element_children<'a, B>(
+    node: &'a WebCore,
+    visitor: &mut impl FnMut(&'a WebCore) -> std::ops::ControlFlow<B>,
+) -> std::ops::ControlFlow<B> {
+    for child in &node.children {
+        if child.is_element() && child.node_id != 0 {
+            visitor(child)?;
+        } else if child.node_id == 0 {
+            // Anonymous formatting boxes preserve their DOM parent's children.
+            visit_logical_element_children(child, visitor)?;
+        }
+    }
+    std::ops::ControlFlow::Continue(())
+}
+
 /// Build ancestor info for the current node.
 fn build_ancestor_entry(
     node: &WebCore,
@@ -258,6 +341,7 @@ fn build_ancestor_entry(
         type_child_index,
         type_sibling_count,
         node_id: node.node_id,
+        siblings: Default::default(),
         prev_siblings: Vec::new().into(),
     }
 }
@@ -274,61 +358,40 @@ fn query_walk(
     parent_ancestors: &[crate::css::AncestorInfo],
     parent_nodes: &[&WebCore],
     selectors: &[crate::css::CssSelector],
-    hover_chain: &std::collections::HashSet<u32>,
+    interaction: &crate::css::MatchContext<'_>,
     scope_root_id: u32,
     target_id: u32,
     document_url: &str,
     first_only: bool,
     results: &mut Vec<u32>,
 ) -> bool {
-    let pos = child_positions(&node.children);
-    let empty_focus = std::collections::HashSet::new();
-    // `+` and `~` look BACKWARDS, so this accumulates as the walk moves right.
-    let mut prev_siblings: Vec<crate::css::SiblingInfo> = Vec::new();
-    let sibling_records: Vec<crate::css::SiblingInfo> = node
-        .children
-        .iter()
-        .filter(|c| c.is_element())
+    let mut child_refs = Vec::new();
+    logical_element_children(node, &mut child_refs);
+    let pos = child_positions(&child_refs);
+    let sibling_records = std::sync::Arc::new(child_refs
+        .iter().copied()
         .map(crate::css::SiblingInfo::from_node)
-        .collect();
+        .collect::<Vec<crate::css::SiblingInfo>>());
 
-    let child_refs: Vec<&WebCore> = node.children.iter().collect();
-
-    for (i, child) in node.children.iter().enumerate() {
-        if !child.is_element() || child.node_id == 0 {
-            // Anonymous layout boxes are not DOM nodes, but their descendants
-            // can be. They must not hide those descendants from selectors.
-            if query_walk(
-                child,
-                parent_ancestors,
-                parent_nodes,
-                selectors,
-                hover_chain,
-                scope_root_id,
-                target_id,
-                document_url,
-                first_only,
-                results,
-            ) {
-                return true;
-            }
-            continue;
-        }
+    for (i, child) in child_refs.iter().copied().enumerate() {
 
         let ctx = crate::css::MatchContext {
-            focused_box: 0,
-            keyboard_focus: false,
+            focused_box: interaction.focused_box,
+            keyboard_focus: interaction.keyboard_focus,
             type_child_index: pos.type_index[i],
             type_sibling_count: pos.type_count[i],
             html_box: Some(child),
             ancestor_nodes: parent_nodes,
-            hover_chain,
-            focus_within_chain: &empty_focus,
+            hover_chain: interaction.hover_chain,
+            focus_within_chain: interaction.focus_within_chain,
+            active_chain: interaction.active_chain,
             element_id: child.node_id,
             scope_root_id,
+            anonymous_scope_anchor: interaction.anonymous_scope_anchor,
             target_id,
             document_url,
-            prev_siblings: &prev_siblings,
+            prev_siblings: &sibling_records[..pos.elem_index[i]],
+            siblings: &sibling_records,
             next_siblings: &sibling_records[pos.elem_index[i].saturating_add(1)..],
             next_sibling_nodes: &child_refs[i + 1..],
         };
@@ -361,12 +424,13 @@ fn query_walk(
             pos.type_index[i],
             pos.type_count[i],
         ));
+        child_ancestors.last_mut().unwrap().siblings = sibling_records.clone();
         if query_walk(
             child,
             &child_ancestors,
             &child_nodes,
             selectors,
-            hover_chain,
+            interaction,
             scope_root_id,
             target_id,
             document_url,
@@ -376,7 +440,6 @@ fn query_walk(
             return true;
         }
 
-        prev_siblings.push(crate::css::SiblingInfo::from_node(child));
     }
     false
 }

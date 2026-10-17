@@ -155,6 +155,7 @@ fn append_run(block: &mut WebCore, text: &str, style: ComputedStyle) {
         length: text.len(),
         style,
         path: Vec::new(),
+        metrics: None,
     });
 }
 

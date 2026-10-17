@@ -7,6 +7,9 @@ use super::animation::parse_animation_element;
 use super::tree::{SvgAttribute, SvgDocument, SvgNode};
 
 const MAX_ELEMENT_DEPTH: usize = 256;
+const MAX_ENTITY_DEPTH: usize = 32;
+const MAX_ENTITY_DECLARATIONS: usize = 1024;
+const MAX_ENTITY_EXPANSION_BYTES: usize = 8 * 1024 * 1024;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SvgParseError {
@@ -15,16 +18,19 @@ pub struct SvgParseError {
 }
 
 pub fn parse_svg_document(input: &str) -> Result<SvgDocument, SvgParseError> {
-    let mut parser = Parser { input, pos: 0 };
+    let mut parser = Parser { input, pos: 0, entities: Default::default(),
+        entity_budget: MAX_ENTITY_EXPANSION_BYTES };
     parser.skip_misc()?;
     let root = parser.parse_element()?;
     parser.skip_misc()?;
-    Ok(SvgDocument { root })
+    Ok(SvgDocument { root, target_id: None, external_documents: Default::default(), external_images: Default::default(), resource_base: None, image_document: false })
 }
 
 struct Parser<'a> {
     input: &'a str,
     pos: usize,
+    entities: std::collections::HashMap<&'a str, &'a str>,
+    entity_budget: usize,
 }
 
 impl<'a> Parser<'a> {
@@ -52,7 +58,9 @@ impl<'a> Parser<'a> {
 
     fn parse_element(&mut self) -> Result<SvgNode, SvgParseError> {
         let (root, closed, name) = self.parse_open_element()?;
-        if closed { return Ok(root); }
+        if closed {
+            return Ok(root);
+        }
         let mut stack = vec![(root, name)];
         loop {
             if self.pos >= self.input.len() {
@@ -112,7 +120,12 @@ impl<'a> Parser<'a> {
             let text = self.parse_text();
             if !text.is_empty() {
                 if text.contains('&') {
-                    stack.last_mut().unwrap().0.append_text(&decode_xml_entities(text));
+                    let decoded = self.decode_entities(text)?;
+                    stack
+                        .last_mut()
+                        .unwrap()
+                        .0
+                        .append_text(&decoded);
                 } else {
                     stack.last_mut().unwrap().0.append_text(text);
                 }
@@ -136,7 +149,7 @@ impl<'a> Parser<'a> {
         Ok(SvgAttribute {
             namespace,
             name,
-            value: decode_xml_entities(value),
+            value: self.decode_entities(value)?,
         })
     }
 
@@ -241,10 +254,21 @@ impl<'a> Parser<'a> {
     }
 
     fn skip_declaration(&mut self) -> Result<(), SvgParseError> {
+        let doctype = self.starts_with("<!DOCTYPE");
         self.expect("<!")?;
         let mut quote: Option<char> = None;
         let mut bracket_depth = 0usize;
         while let Some(ch) = self.peek_char() {
+            if quote.is_none() && doctype && bracket_depth > 0 {
+                if self.starts_with("<!--") {
+                    self.skip_comment()?;
+                    continue;
+                }
+                if self.starts_with("<!ENTITY") {
+                    self.parse_entity_declaration()?;
+                    continue;
+                }
+            }
             self.pos += ch.len_utf8();
             if let Some(q) = quote {
                 if ch == q {
@@ -261,6 +285,45 @@ impl<'a> Parser<'a> {
             }
         }
         Err(self.error("unterminated declaration"))
+    }
+
+    fn parse_entity_declaration(&mut self) -> Result<(), SvgParseError> {
+        let start = self.pos;
+        self.expect("<!ENTITY")?;
+        if !self.peek_char().is_some_and(char::is_whitespace) {
+            return Err(self.error("expected whitespace after ENTITY"));
+        }
+        self.skip_ws();
+        // External and parameter entities never initiate resource requests.
+        if self.starts_with("%") {
+            self.pos = start;
+            return self.skip_declaration();
+        }
+        let name = self.parse_name()?;
+        self.skip_ws();
+        if !matches!(self.peek_char(), Some('\'' | '"')) {
+            self.pos = start;
+            return self.skip_declaration();
+        }
+        let value = self.parse_quoted_or_unquoted_value()?;
+        self.skip_ws();
+        self.expect(">")?;
+        if self.entities.len() >= MAX_ENTITY_DECLARATIONS && !self.entities.contains_key(name) {
+            return Err(self.error("SVG entity declaration limit exceeded"));
+        }
+        // XML uses the first declaration of a general entity.
+        self.entities.entry(name).or_insert(value);
+        Ok(())
+    }
+
+    fn decode_entities(&mut self, value: &str) -> Result<String, SvgParseError> {
+        if self.entities.is_empty() {
+            return Ok(decode_xml_entities(value));
+        }
+        let mut output = String::with_capacity(value.len());
+        expand_internal_entities(value, &self.entities, &mut output, &mut self.entity_budget, 0)
+            .map_err(|message| self.error(message))?;
+        Ok(output)
     }
 
     fn skip_ws(&mut self) {
@@ -303,6 +366,42 @@ impl<'a> Parser<'a> {
             offset: self.pos,
         }
     }
+}
+
+fn expand_internal_entities(
+    value: &str,
+    entities: &std::collections::HashMap<&str, &str>,
+    output: &mut String,
+    budget: &mut usize,
+    depth: usize,
+) -> Result<(), &'static str> {
+    if depth > MAX_ENTITY_DEPTH {
+        return Err("SVG entity recursion limit exceeded");
+    }
+    let append = |output: &mut String, budget: &mut usize, text: &str| {
+        if depth > 0 {
+            *budget = budget.checked_sub(text.len()).ok_or("SVG entity expansion limit exceeded")?;
+        }
+        output.push_str(text);
+        Ok(())
+    };
+    let mut rest = value;
+    while let Some(amp) = rest.find('&') {
+        append(output, budget, &rest[..amp])?;
+        rest = &rest[amp..];
+        let Some(semi) = rest.find(';') else { break; };
+        let name = &rest[1..semi];
+        // Predefined and numeric references are handled by the same XML decoder
+        // as ordinary attributes; only declared general references recurse.
+        if !matches!(name, "lt" | "gt" | "quot" | "apos" | "amp")
+            && !name.starts_with('#') && let Some(replacement) = entities.get(name) {
+            expand_internal_entities(replacement, entities, output, budget, depth + 1)?;
+        } else {
+            append(output, budget, &decode_xml_entities(&rest[..=semi]))?;
+        }
+        rest = &rest[semi + 1..];
+    }
+    append(output, budget, rest)
 }
 
 fn decode_xml_entities(s: &str) -> String {
@@ -348,33 +447,95 @@ fn decode_xml_entities(s: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
     use super::super::tree::{SvgContent, SvgTextRun};
+    use super::*;
     use crate::svg::{
         SvgAdditiveMode, SvgAnimateTransformType, SvgAnimationFillMode, SvgAnimationKind,
         SvgAnimationTime, SvgCalcMode, SvgElementKind, SvgRepeatCount,
     };
 
     #[test]
+    fn internal_entities_supply_svg_styles_and_nested_text() {
+        let doc = parse_svg_document(r##"<!DOCTYPE svg PUBLIC "unused" "https://invalid.example/svg.dtd" [
+            <!ENTITY shade "fill:url(#paint);">
+            <!ENTITY style "&shade;opacity:.5;">
+            <!ENTITY caption "A &amp; B &#x00e9;">
+            <!ENTITY style "fill:red;">
+            <!-- <!ENTITY ignored "not a declaration"> -->
+        ]><svg><path style="&style;"/><text>&caption;</text></svg>"##).unwrap();
+        assert_eq!(doc.root.children[0].attributes[0].value, "fill:url(#paint);opacity:.5;");
+        assert_eq!(doc.root.children[1].text, "A & B é");
+    }
+
+    #[test]
+    fn internal_entity_expansion_is_bounded_and_external_entities_are_not_loaded() {
+        assert!(parse_svg_document(r#"<!DOCTYPE svg [<!ENTITY a "&b;"><!ENTITY b "&a;">]><svg fill="&a;"/>"#).is_err());
+        let doc = parse_svg_document(r#"<!DOCTYPE svg [<!ENTITY external SYSTEM "file:///private/secret"><!ENTITY % p SYSTEM "https://invalid.example/">]><svg fill="&external;"/>"#).unwrap();
+        assert_eq!(doc.root.attributes[0].value, "&external;");
+        let mut entities = std::collections::HashMap::new();
+        entities.insert("a", "123456");
+        let mut budget = 5;
+        assert!(expand_internal_entities("&a;", &entities, &mut String::new(), &mut budget, 0).is_err());
+    }
+
+    #[test]
+    fn entity_backed_gradient_style_paints_like_explicit_svg_style() {
+        let document = r##"<!DOCTYPE svg [<!ENTITY paint "fill:url(#gradient);opacity:.5;">]>
+            <svg viewBox="0 0 20 20"><defs><linearGradient id="gradient">
+            <stop stop-color="red"/><stop offset="1" stop-color="blue"/>
+            </linearGradient></defs><path style="&paint;" d="M0 0H20V20H0Z"/></svg>"##;
+        let explicit = document.replace("style=\"&paint;\"", "style=\"fill:url(#gradient);opacity:.5;\"");
+        for size in [20, 40] {
+            let actual = crate::svg::rasterize_svg_to_rgba(document, size, size).unwrap();
+            let expected = crate::svg::rasterize_svg_to_rgba(&explicit, size, size).unwrap();
+            assert_eq!(actual, expected);
+            assert!(actual.chunks_exact(4).any(|pixel| pixel[0] != pixel[2] && pixel[3] > 0));
+        }
+    }
+
+    #[test]
     fn direct_text_stays_ordered_between_multiple_element_children() {
-        let doc = parse_svg_document(
-            "<svg><text>A<tspan>B</tspan>C<textPath>D</textPath>E</text></svg>",
-        ).unwrap();
+        let doc =
+            parse_svg_document("<svg><text>A<tspan>B</tspan>C<textPath>D</textPath>E</text></svg>")
+                .unwrap();
         let node = &doc.root.children[0];
         assert_eq!(node.text, "ACE");
         assert_eq!(node.children.len(), 2);
-        assert_eq!(node.text_runs, vec![
-            SvgTextRun { range: 0..1, before_child: 0 },
-            SvgTextRun { range: 1..2, before_child: 1 },
-            SvgTextRun { range: 2..3, before_child: 2 },
-        ]);
-        assert_eq!(node.content().collect::<Vec<_>>(), vec![
-            SvgContent::Text("A"), SvgContent::Element(0, &node.children[0]),
-            SvgContent::Text("C"), SvgContent::Element(1, &node.children[1]),
-            SvgContent::Text("E"),
-        ]);
-        assert_eq!(node.children[0].content().collect::<Vec<_>>(), vec![SvgContent::Text("B")]);
-        assert_eq!(node.children[1].content().collect::<Vec<_>>(), vec![SvgContent::Text("D")]);
+        assert_eq!(
+            node.text_runs,
+            vec![
+                SvgTextRun {
+                    range: 0..1,
+                    before_child: 0
+                },
+                SvgTextRun {
+                    range: 1..2,
+                    before_child: 1
+                },
+                SvgTextRun {
+                    range: 2..3,
+                    before_child: 2
+                },
+            ]
+        );
+        assert_eq!(
+            node.content().collect::<Vec<_>>(),
+            vec![
+                SvgContent::Text("A"),
+                SvgContent::Element(0, &node.children[0]),
+                SvgContent::Text("C"),
+                SvgContent::Element(1, &node.children[1]),
+                SvgContent::Text("E"),
+            ]
+        );
+        assert_eq!(
+            node.children[0].content().collect::<Vec<_>>(),
+            vec![SvgContent::Text("B")]
+        );
+        assert_eq!(
+            node.children[1].content().collect::<Vec<_>>(),
+            vec![SvgContent::Text("D")]
+        );
     }
 
     #[test]
@@ -386,14 +547,27 @@ mod tests {
         let leading = "\u{e9}\u{1f642}&\u{3bb}";
         let trailing = "&\u{7d42}<";
         assert_eq!(node.text, format!("{leading}{trailing}"));
-        assert_eq!(node.text_runs, vec![
-            SvgTextRun { range: 0..leading.len(), before_child: 0 },
-            SvgTextRun { range: leading.len()..node.text.len(), before_child: 1 },
-        ]);
-        assert_eq!(node.content().collect::<Vec<_>>(), vec![
-            SvgContent::Text(leading), SvgContent::Element(0, &node.children[0]),
-            SvgContent::Text(trailing),
-        ]);
+        assert_eq!(
+            node.text_runs,
+            vec![
+                SvgTextRun {
+                    range: 0..leading.len(),
+                    before_child: 0
+                },
+                SvgTextRun {
+                    range: leading.len()..node.text.len(),
+                    before_child: 1
+                },
+            ]
+        );
+        assert_eq!(
+            node.content().collect::<Vec<_>>(),
+            vec![
+                SvgContent::Text(leading),
+                SvgContent::Element(0, &node.children[0]),
+                SvgContent::Text(trailing),
+            ]
+        );
         assert_eq!(node.children[0].text, "\u{65e5}");
         for run in &node.text_runs {
             assert!(node.text.is_char_boundary(run.range.start));
@@ -409,29 +583,48 @@ mod tests {
         let node = &doc.root.children[0];
         assert_eq!(node.text, "abcdef");
         assert_eq!(node.children.len(), 1);
-        assert_eq!(node.text_runs, vec![
-            SvgTextRun { range: 0..3, before_child: 0 },
-            SvgTextRun { range: 3..6, before_child: 1 },
-        ]);
-        assert_eq!(node.content().collect::<Vec<_>>(), vec![
-            SvgContent::Text("abc"), SvgContent::Element(0, &node.children[0]),
-            SvgContent::Text("def"),
-        ]);
+        assert_eq!(
+            node.text_runs,
+            vec![
+                SvgTextRun {
+                    range: 0..3,
+                    before_child: 0
+                },
+                SvgTextRun {
+                    range: 3..6,
+                    before_child: 1
+                },
+            ]
+        );
+        assert_eq!(
+            node.content().collect::<Vec<_>>(),
+            vec![
+                SvgContent::Text("abc"),
+                SvgContent::Element(0, &node.children[0]),
+                SvgContent::Text("def"),
+            ]
+        );
     }
 
     #[test]
     fn self_closing_children_keep_element_only_indices_without_leading_text() {
-        let doc = parse_svg_document(
-            "<svg><text><tspan/>first<tspan/>second<tspan/>third</text></svg>",
-        ).unwrap();
+        let doc =
+            parse_svg_document("<svg><text><tspan/>first<tspan/>second<tspan/>third</text></svg>")
+                .unwrap();
         let node = &doc.root.children[0];
         assert_eq!(node.text, "firstsecondthird");
         assert_eq!(node.children.len(), 3);
-        assert_eq!(node.content().collect::<Vec<_>>(), vec![
-            SvgContent::Element(0, &node.children[0]), SvgContent::Text("first"),
-            SvgContent::Element(1, &node.children[1]), SvgContent::Text("second"),
-            SvgContent::Element(2, &node.children[2]), SvgContent::Text("third"),
-        ]);
+        assert_eq!(
+            node.content().collect::<Vec<_>>(),
+            vec![
+                SvgContent::Element(0, &node.children[0]),
+                SvgContent::Text("first"),
+                SvgContent::Element(1, &node.children[1]),
+                SvgContent::Text("second"),
+                SvgContent::Element(2, &node.children[2]),
+                SvgContent::Text("third"),
+            ]
+        );
     }
 
     #[test]
@@ -439,10 +632,14 @@ mod tests {
         let doc = parse_svg_document("<svg><text>a<tspan>b</tspan>c").unwrap();
         let node = &doc.root.children[0];
         assert_eq!(node.text, "ac");
-        assert_eq!(node.content().collect::<Vec<_>>(), vec![
-            SvgContent::Text("a"), SvgContent::Element(0, &node.children[0]),
-            SvgContent::Text("c"),
-        ]);
+        assert_eq!(
+            node.content().collect::<Vec<_>>(),
+            vec![
+                SvgContent::Text("a"),
+                SvgContent::Element(0, &node.children[0]),
+                SvgContent::Text("c"),
+            ]
+        );
     }
 
     #[test]
@@ -625,11 +822,17 @@ mod tests {
 
     #[test]
     fn bounds_nested_elements_before_recursive_stack_exhaustion() {
-        let at_limit = format!("{}{}", "<g>".repeat(MAX_ELEMENT_DEPTH), "</g>".repeat(MAX_ELEMENT_DEPTH));
+        let at_limit = format!(
+            "{}{}",
+            "<g>".repeat(MAX_ELEMENT_DEPTH),
+            "</g>".repeat(MAX_ELEMENT_DEPTH)
+        );
         assert!(parse_svg_document(&at_limit).is_ok());
         for closed in [false, true] {
             let mut excessive = "<g>".repeat(20_000);
-            if closed { excessive.push_str(&"</g>".repeat(20_000)); }
+            if closed {
+                excessive.push_str(&"</g>".repeat(20_000));
+            }
             let err = parse_svg_document(&excessive).unwrap_err();
             assert_eq!(err.message, "SVG element nesting limit exceeded");
             assert_eq!(err.offset, MAX_ELEMENT_DEPTH * 3);

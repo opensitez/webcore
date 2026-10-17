@@ -12,49 +12,30 @@ impl Document {
     /// Re-apply the CSS cascade to the entire document tree.
     /// Call this after mutating class attributes (e.g. toggling dark mode) so
     /// that `ComputedStyle` on every box is updated before the next layout pass.
-    /// Resets hover/active pointers since box addresses may change after re-layout.
     pub fn recascade(&mut self) {
-        // Invalidate hover/active pointers — raw pointers may alias differently
-        // after WebCore trees are rebuilt or re-allocated during parsing.
-        self.hovered_box = 0;
-        self.active_box = 0;
         self.stylesheet.rebuild_index();
         let target_id = self.fragment_target_id();
-        crate::css::apply_cascade_vp_hover_target_url(
+        let hover_chain = crate::css::build_hover_chain(&self.root, self.hovered_box);
+        crate::css::apply_cascade_vp_hover_target_url_with_active(
             &mut self.root,
             &self.stylesheet,
             None,
-            16.0,
+            ComputedStyle::INITIAL_FONT_SIZE_PX,
             self.viewport_w,
             self.viewport_h,
             self.focused_box,
             self.keyboard_focus,
-            &std::collections::HashSet::new(),
+            &hover_chain,
             target_id,
             &self.base_url,
+            self.active_box,
         );
     }
 
     /// Re-apply cascade with an explicit focused element node_id.
     pub fn recascade_with_focus(&mut self, focused: u32) {
         self.focused_box = focused;
-        self.hovered_box = 0;
-        self.active_box = 0;
-        self.stylesheet.rebuild_index();
-        let target_id = self.fragment_target_id();
-        crate::css::apply_cascade_vp_hover_target_url(
-            &mut self.root,
-            &self.stylesheet,
-            None,
-            16.0,
-            self.viewport_w,
-            self.viewport_h,
-            self.focused_box,
-            self.keyboard_focus,
-            &std::collections::HashSet::new(),
-            target_id,
-            &self.base_url,
-        );
+        self.recascade();
     }
 
     /// **Flush pending style and layout**, so a geometry question is answered

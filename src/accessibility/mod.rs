@@ -173,7 +173,7 @@ fn collect_label_text(node: &WebCore) -> String {
         ) {
             continue; // skip embedded controls
         }
-        if !matches!(child.style.display, Display::None) && child.style.visibility {
+        if !matches!(child.used_display(), Display::None) && child.style.visibility {
             let ct = collect_label_text(child);
             if !ct.is_empty() {
                 if !s.is_empty() {
@@ -645,7 +645,7 @@ fn walk(
         .children
         .iter()
         .filter(|c| {
-            !matches!(c.style.display, Display::None)
+            !matches!(c.used_display(), Display::None)
                 && c.style.visibility
                 && !c
                     .attributes
@@ -964,7 +964,7 @@ fn compute_name(
 fn collect_text(node: &WebCore) -> String {
     let mut s = node.text.trim().to_string();
     for child in &node.children {
-        if !matches!(child.style.display, Display::None) && child.style.visibility {
+        if !matches!(child.used_display(), Display::None) && child.style.visibility {
             let ct = collect_text(child);
             if !ct.is_empty() {
                 if !s.is_empty() {

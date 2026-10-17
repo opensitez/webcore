@@ -1,5 +1,11 @@
 # Font fixtures
 
+`VeraMono.ttf` is the unmodified Bitstream Vera Sans Mono regular font already
+used by webcanvas's embedded bootstrap. Its redistribution notice is retained
+in `LICENSE-Vera.txt`. The font-weight audit uses this single real outline face
+in both GUI engines to distinguish requested weights, descriptor ranges and
+synthetic bold/italic from fallback or actual bold-face selection.
+
 `bootstrap-icons-1.11.3.woff2` is the unmodified Bootstrap Icons 1.11.3 font:
 https://cdn.jsdelivr.net/npm/bootstrap-icons@1.11.3/font/fonts/bootstrap-icons.woff2
 

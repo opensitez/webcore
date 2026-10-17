@@ -13,6 +13,30 @@
 use crate::types::Document;
 
 #[test]
+fn decoration_longhands_serialize_computed_values_without_inheritance() {
+    let mut renderer = crate::Renderer::from_font_system(
+        crate::layout::inline_layout::cache_test_font_system(false));
+    let mut doc = renderer.load_html(r#"<style>
+        #parent{color:rgb(11,57,162);text-decoration:underline overline line-through wavy}
+        #hidden{display:none;color:rgb(3,4,5);text-decoration:underline dotted red}
+        </style><div id=parent>Text <span id=child>Child</span></div><span id=hidden>Hidden</span>"#, 400.0);
+    for (name, line, color, style) in [
+        ("parent", "underline overline line-through", "rgb(11, 57, 162)", "wavy"),
+        ("child", "none", "rgb(11, 57, 162)", "solid"),
+        ("hidden", "underline", "rgb(255, 0, 0)", "dotted"),
+    ] {
+        let id = doc.get_element_by_id(name).unwrap();
+        for (property, expected) in [
+            ("text-decoration-line", line), ("text-decoration-color", color),
+            ("text-decoration-style", style),
+        ] {
+            assert_eq!(doc.computed_style_property(id, property), expected, "{name}: {property}");
+            assert_eq!(doc.computed_style_property_current(id, property), expected, "current {name}: {property}");
+        }
+    }
+}
+
+#[test]
 fn break_spaces_is_inherited_and_serialized_by_cssom() {
     let mut renderer = crate::Renderer::new();
     let mut document = renderer.load_html(

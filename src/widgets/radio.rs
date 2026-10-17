@@ -25,6 +25,15 @@ impl Radio {
     }
 
     pub fn paint(&self, pixmap: &mut Pixmap, x: f32, y: f32, scale: f32) {
+        self.paint_with_mask(pixmap, x, y, scale, None);
+    }
+
+    pub(crate) fn paint_with_mask(&self, pixmap: &mut Pixmap, x: f32, y: f32, scale: f32, mask: Option<&Mask>) {
+        if let Some(mask) = mask
+            && super::paint_binary_widget_mask(pixmap, x, y, self.size, scale, mask,
+                |pixels| self.paint(pixels, x, y, scale)) {
+            return;
+        }
         let ts = Transform::from_scale(scale, scale);
         let sz = self.size;
         let cx = x + sz / 2.0;
@@ -37,7 +46,7 @@ impl Radio {
         if let Some(path) = circle_path(cx, cy, r) {
             let (cr, cg, cb, ca) = self.colors.background;
             paint.set_color_rgba8(cr, cg, cb, ca);
-            pixmap.fill_path(&path, &paint, FillRule::Winding, ts, None);
+            pixmap.fill_path(&path, &paint, FillRule::Winding, ts, mask);
 
             let (cr, cg, cb, ca) = if self.focused {
                 self.colors.focus_ring
@@ -47,7 +56,7 @@ impl Radio {
             paint.set_color_rgba8(cr, cg, cb, ca);
             let mut stroke = Stroke::default();
             stroke.width = if self.focused { 2.0 } else { 1.0 };
-            pixmap.stroke_path(&path, &paint, &stroke, ts, None);
+            pixmap.stroke_path(&path, &paint, &stroke, ts, mask);
         }
 
         // Inner dot
@@ -56,7 +65,7 @@ impl Radio {
             if let Some(path) = circle_path(cx, cy, ir) {
                 let (cr, cg, cb, ca) = self.colors.foreground;
                 paint.set_color_rgba8(cr, cg, cb, ca);
-                pixmap.fill_path(&path, &paint, FillRule::Winding, ts, None);
+                pixmap.fill_path(&path, &paint, FillRule::Winding, ts, mask);
             }
         }
     }

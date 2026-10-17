@@ -109,6 +109,11 @@ pub(crate) fn is_projected_slot_subtree(node: &WebCore) -> bool {
 fn mark_projected_slot_subtree(node: &mut WebCore) {
     node.data
         .insert(PROJECTED_SLOT_MARKER.to_string(), "1".to_string());
+    // These are replacement render nodes, not the laid-out projected copies.
+    // Their light-tree source can be clean while its geometry was never used.
+    node.layout.layout_dirty = true;
+    node.layout.intrinsic_dirty = true;
+    node.layout.cached_intrinsic_w.set(f32::NAN);
     for child in &mut node.children {
         mark_projected_slot_subtree(child);
     }

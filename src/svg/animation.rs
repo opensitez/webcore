@@ -604,6 +604,25 @@ pub(crate) fn tick_svg_animations_in_band(
     (still_running, visible_running, damage)
 }
 
+#[cfg(test)]
+thread_local! {
+    // Visits, visibility entries, used-display calls, band intersection checks.
+    static SVG_VISIBILITY_WORK: std::cell::Cell<[usize; 4]> = const { std::cell::Cell::new([0; 4]) };
+}
+
+#[cfg(test)]
+fn record_svg_visibility_work(index: usize) {
+    SVG_VISIBILITY_WORK.with(|work| {
+        let mut counts = work.get();
+        counts[index] += 1;
+        work.set(counts);
+    });
+}
+
+#[cfg(test)]
+#[path = "animation_visibility_tests.rs"]
+mod payload_visibility_tests;
+
 fn tick_svg_animations_in_node(
     node: &mut WebCore,
     now: std::time::Instant,
@@ -612,16 +631,46 @@ fn tick_svg_animations_in_node(
     visible_running: &mut bool,
     damage: &mut Vec<crate::types::Rect>,
 ) {
-    let visible = paint_band.is_none_or(|band| {
-        let rect = node.layout.border_rect;
-        rect.w > 0.0
-            && rect.h > 0.0
-            && rect.x < band.x + band.w
-            && rect.x + rect.w > band.x
-            && rect.y < band.y + band.h
-            && rect.y + rect.h > band.y
-    });
-    if let Some(doc) = node.svg_document.as_ref() {
+    #[cfg(test)]
+    record_svg_visibility_work(0);
+    let css_replaced = node.has_css_replacement_image();
+    // Visibility affects payload sampling and cleanup, never traversal or time.
+    let has_svg_payload = !node.svg_background_sources.is_empty()
+        || if css_replaced {
+            node.content_image.as_ref().is_some_and(|image| image.svg_document.is_some())
+        } else {
+            node.svg_document.is_some()
+        };
+    let visible = has_svg_payload && {
+        #[cfg(test)]
+        record_svg_visibility_work(1);
+        node.style.visibility
+            && {
+                #[cfg(test)]
+                record_svg_visibility_work(2);
+                node.used_display() != crate::types::Display::None
+            }
+            && paint_band.is_none_or(|band| {
+                #[cfg(test)]
+                record_svg_visibility_work(3);
+                let rect = node.layout.border_rect;
+                rect.w > 0.0
+                    && rect.h > 0.0
+                    && rect.x < band.x + band.w
+                    && rect.x + rect.w > band.x
+                    && rect.y < band.y + band.h
+                    && rect.y + rect.h > band.y
+            })
+    };
+    if css_replaced {
+        if node.current_content_image().is_some() {
+            let image = node.content_image.as_mut().unwrap();
+            let (running, changed) = image.sample_svg_animation(now);
+            *still_running |= running;
+            *visible_running |= visible && running;
+            if visible && changed { damage.push(node.layout.border_rect); }
+        }
+    } else if let Some(doc) = node.svg_document.as_ref() {
         if document_has_svg_animations(&doc) {
             let start = *node.svg_animation_start_time.get_or_insert(now);
             let elapsed = now.duration_since(start).as_secs_f32();
@@ -648,6 +697,29 @@ fn tick_svg_animations_in_node(
             node.svg_animation_start_time = None;
         }
     }
+    let mut background_changed = false;
+    for animation in &mut node.svg_background_sources {
+        if !animation.animation_eligible || !animation.matches_source(&node.style) { continue; }
+        let start = *animation.start_time.get_or_insert(now);
+        let mut running = false;
+        let sampled = sample_svg_animation_overrides(
+            &animation.document,
+            now.saturating_duration_since(start).as_secs_f32(),
+            &mut running,
+        );
+        *still_running |= running;
+        *visible_running |= visible && running;
+        // Keep the timeline offscreen, but don't rasterize invisible backgrounds.
+        // Retain the last painted sample so scrolling back also paints the final state.
+        if visible && animation.overrides != sampled {
+            animation.overrides = sampled;
+            background_changed = true;
+        }
+    }
+    if background_changed {
+        damage.push(node.layout.border_rect);
+    }
+    if css_replaced { return; }
     for child in &mut node.children {
         tick_svg_animations_in_node(
             child,
@@ -657,6 +729,11 @@ fn tick_svg_animations_in_node(
             visible_running,
             damage,
         );
+    }
+    if let Some(shadow) = node.shadow_root.as_mut() {
+        for child in &mut shadow.children {
+            tick_svg_animations_in_node(child, now, paint_band, still_running, visible_running, damage);
+        }
     }
 }
 
@@ -682,10 +759,8 @@ pub(crate) fn sample_svg_animation_overrides_with_controls(
     controls: &[SvgAnimationControl],
     still_running: &mut bool,
 ) -> Vec<SvgAnimationOverride> {
-    let mut id_paths = Vec::new();
-    collect_id_refs(&doc.root, &mut Vec::new(), &mut id_paths);
-    let animation_defs = collect_animation_defs(&doc.root);
-    let animation_paths = collect_animation_def_paths(&doc.root);
+    let SvgAnimationMetadata { id_paths, animation_defs, animation_paths, has_motion } =
+        collect_animation_metadata::<true>(&doc.root);
 
     let mut out = Vec::new();
     let mut ordinary_values = HashMap::new();
@@ -693,7 +768,6 @@ pub(crate) fn sample_svg_animation_overrides_with_controls(
         &doc.root,
         &doc.root,
         &mut Vec::new(),
-        None,
         elapsed_s,
         &id_paths,
         &animation_defs,
@@ -704,15 +778,30 @@ pub(crate) fn sample_svg_animation_overrides_with_controls(
         &mut ordinary_values,
         false,
     );
+    #[cfg(test)]
+    let has_motion = has_motion || fused_metadata_tests::reference_enabled();
+    if !has_motion {
+        return out;
+    }
     // Motion is supplemental even when its own animation stack uses replace.
     let mut motion = Vec::new();
     collect_animation_samples(
-        &doc.root, &doc.root, &mut Vec::new(), None, elapsed_s,
-        &id_paths, &animation_defs, &animation_paths, controls, still_running,
-        &mut motion, &mut HashMap::new(), true,
+        &doc.root,
+        &doc.root,
+        &mut Vec::new(),
+        elapsed_s,
+        &id_paths,
+        &animation_defs,
+        &animation_paths,
+        controls,
+        still_running,
+        &mut motion,
+        &mut HashMap::new(),
+        true,
     );
     for (path, attr, value) in motion {
-        let base = ordinary_values.get(&(path.clone(), attr.clone()))
+        let base = ordinary_values
+            .get(&(path.clone(), attr.clone()))
             .map(String::as_str)
             .or_else(|| node_at_path_ref(&doc.root, &path).and_then(|node| node.attr(&attr)));
         let value = match base.filter(|base| !base.trim().is_empty()) {
@@ -782,8 +871,8 @@ pub(crate) fn animation_start_seconds_for_path(
 ) -> Option<f32> {
     let node = node_at_path_ref(&doc.root, animation_path)?;
     let anim = node.animation.as_ref()?;
-    let animation_defs = collect_animation_defs(&doc.root);
-    let animation_paths = collect_animation_def_paths(&doc.root);
+    let SvgAnimationMetadata { animation_defs, animation_paths, .. } =
+        collect_animation_metadata::<false>(&doc.root);
     begin_seconds_for_path(
         anim,
         animation_path,
@@ -853,47 +942,62 @@ fn collect_id_refs(
     }
 }
 
-fn collect_animation_defs(root: &SvgNode) -> HashMap<String, SvgAnimationElement> {
-    let mut out = HashMap::new();
-    collect_animation_defs_in_node(root, &mut out);
+#[derive(Default)]
+struct SvgAnimationMetadata {
+    id_paths: Vec<(String, Vec<usize>, Option<String>)>,
+    animation_defs: HashMap<String, SvgAnimationElement>,
+    animation_paths: HashMap<String, Vec<usize>>,
+    has_motion: bool,
+}
+
+#[cfg(test)]
+#[path = "../tests/test_svg_animation_metadata.rs"]
+mod fused_metadata_tests;
+
+fn collect_animation_metadata<const ID_REFS: bool>(root: &SvgNode) -> SvgAnimationMetadata {
+    #[cfg(test)]
+    if fused_metadata_tests::reference_enabled() {
+        return fused_metadata_tests::legacy_metadata::<ID_REFS>(root);
+    }
+    fn collect<const ID_REFS: bool>(node: &SvgNode, path: &mut Vec<usize>, out: &mut SvgAnimationMetadata) {
+        #[cfg(test)]
+        fused_metadata_tests::record(0);
+        if node.animation.as_ref().is_some_and(|animation| animation.kind == SvgAnimationKind::AnimateMotion) {
+            out.has_motion = true;
+        }
+        if let Some(id) = node.attr("id") {
+            if ID_REFS {
+                #[cfg(test)]
+                fused_metadata_tests::record(1);
+                out.id_paths.push((id.to_string(), path.clone(), node.attr("d").map(str::to_string)));
+            }
+            if let Some(animation) = &node.animation {
+                #[cfg(test)]
+                { fused_metadata_tests::record(2); fused_metadata_tests::record(3); }
+                // References retain preorder duplicates; definitions and paths retain the last ID.
+                out.animation_defs.insert(id.to_string(), animation.clone());
+                out.animation_paths.insert(id.to_string(), path.clone());
+            }
+        }
+        for (index, child) in node.children.iter().enumerate() {
+            path.push(index);
+            collect::<ID_REFS>(child, path, out);
+            path.pop();
+        }
+    }
+    let mut out = SvgAnimationMetadata::default();
+    collect::<ID_REFS>(root, &mut Vec::new(), &mut out);
     out
 }
 
-fn collect_animation_defs_in_node(node: &SvgNode, out: &mut HashMap<String, SvgAnimationElement>) {
-    if let (Some(id), Some(anim)) = (node.attr("id"), &node.animation) {
-        out.insert(id.to_string(), anim.clone());
-    }
-    for child in &node.children {
-        collect_animation_defs_in_node(child, out);
-    }
-}
-
-fn collect_animation_def_paths(root: &SvgNode) -> HashMap<String, Vec<usize>> {
-    let mut out = HashMap::new();
-    collect_animation_def_paths_in_node(root, &mut Vec::new(), &mut out);
-    out
-}
-
-fn collect_animation_def_paths_in_node(
-    node: &SvgNode,
-    path: &mut Vec<usize>,
-    out: &mut HashMap<String, Vec<usize>>,
-) {
-    if let (Some(id), Some(_)) = (node.attr("id"), &node.animation) {
-        out.insert(id.to_string(), path.clone());
-    }
-    for (idx, child) in node.children.iter().enumerate() {
-        path.push(idx);
-        collect_animation_def_paths_in_node(child, path, out);
-        path.pop();
-    }
-}
+#[cfg(test)]
+#[path = "../tests/test_svg_animation_parent_paths.rs"]
+mod parent_path_tests;
 
 fn collect_animation_samples(
     root: &SvgNode,
     node: &SvgNode,
     path: &mut Vec<usize>,
-    parent_path: Option<Vec<usize>>,
     elapsed_s: f32,
     id_paths: &[(String, Vec<usize>, Option<String>)],
     animation_defs: &HashMap<String, SvgAnimationElement>,
@@ -904,6 +1008,10 @@ fn collect_animation_samples(
     active_values: &mut HashMap<(Vec<usize>, String), String>,
     motion_only: bool,
 ) {
+    #[cfg(test)]
+    parent_path_tests::record(0, 1);
+    #[cfg(test)]
+    fused_metadata_tests::record_sample_visit(motion_only);
     if let Some(anim) = &node.animation
         && (anim.kind == SvgAnimationKind::AnimateMotion) == motion_only
     {
@@ -913,7 +1021,14 @@ fn collect_animation_samples(
             .and_then(|href| href.strip_prefix('#'))
             .and_then(|id| id_paths.iter().find(|(found, _, _)| found == id))
             .map(|(_, path, _)| path.clone())
-            .or_else(|| parent_path.clone());
+            .or_else(|| path.split_last().map(|(_, parent)| {
+                #[cfg(test)]
+                {
+                    parent_path_tests::record(2, 1);
+                    parent_path_tests::record(3, parent.len());
+                }
+                parent.to_vec()
+            }));
         let motion_path = resolve_animation_motion_path(anim, node, id_paths);
         let base_value = target_path.as_ref().and_then(|path| {
             let attr = animation_target_attr_name(anim)?;
@@ -921,7 +1036,8 @@ fn collect_animation_samples(
                 .get(&(path.clone(), attr.clone()))
                 .cloned()
                 .or_else(|| {
-                    (!motion_only).then(|| node_at_path_ref(root, path))
+                    (!motion_only)
+                        .then(|| node_at_path_ref(root, path))
                         .flatten()
                         .and_then(|target| animation_base_attr(target, anim))
                 })
@@ -955,13 +1071,11 @@ fn collect_animation_samples(
     }
 
     for (idx, child) in node.children.iter().enumerate() {
-        let parent_for_child = path.clone();
         path.push(idx);
         collect_animation_samples(
             root,
             child,
             path,
-            Some(parent_for_child),
             elapsed_s,
             id_paths,
             animation_defs,
@@ -2161,9 +2275,13 @@ fn resolve_animation_motion_path(
                 .or_else(|| attr_ns(child, "xlink", "href"))
                 .and_then(|href| href.strip_prefix('#'))
         });
-    href.and_then(|href| id_paths.iter().find(|(id, _, _)| id == href)
-        .and_then(|(_, _, d)| d.clone()))
-        .or_else(|| anim.path.clone())
+    href.and_then(|href| {
+        id_paths
+            .iter()
+            .find(|(id, _, _)| id == href)
+            .and_then(|(_, _, d)| d.clone())
+    })
+    .or_else(|| anim.path.clone())
 }
 
 fn sample_motion_transform(
@@ -2264,8 +2382,12 @@ fn motion_transform_at_progress(
         transform.push_str(&format!(" rotate({})", format_number(degrees)));
     }
     let mut composition = anim.clone();
-    if motion_path.is_none() && anim.path.is_none() && anim.values.values.is_empty()
-        && anim.values.from.is_none() && anim.values.to.is_none() && anim.values.by.is_some()
+    if motion_path.is_none()
+        && anim.path.is_none()
+        && anim.values.values.is_empty()
+        && anim.values.from.is_none()
+        && anim.values.to.is_none()
+        && anim.values.by.is_some()
     {
         composition.additive = SvgAdditiveMode::Sum;
     }
@@ -2279,9 +2401,13 @@ fn motion_transform_at_progress(
 
 fn motion_coordinate_pair(raw: &str) -> Option<[f32; 2]> {
     let components = parse_numeric_components(raw)?;
-    if components.len() != 2 || components.iter().any(|(value, unit)| {
-        !value.is_finite() || (!unit.is_empty() && unit != "px")
-    }) { return None; }
+    if components.len() != 2
+        || components
+            .iter()
+            .any(|(value, unit)| !value.is_finite() || (!unit.is_empty() && unit != "px"))
+    {
+        return None;
+    }
     Some([components[0].0, components[1].0])
 }
 
@@ -2309,11 +2435,7 @@ fn sample_motion_path(path: &str, progress: f32) -> Option<(f32, f32, f32)> {
 }
 
 fn node_at_path_mut<'a>(node: &'a mut SvgNode, path: &[usize]) -> Option<&'a mut SvgNode> {
-    let mut current = node;
-    for idx in path {
-        current = current.children.get_mut(*idx)?;
-    }
-    Some(current)
+    node.at_path_mut(path)
 }
 
 fn node_at_path_ref<'a>(node: &'a SvgNode, path: &[usize]) -> Option<&'a SvgNode> {
@@ -2339,19 +2461,7 @@ fn animation_target_attr_name(anim: &SvgAnimationElement) -> Option<String> {
 }
 
 fn set_attr(node: &mut SvgNode, name: &str, value: &str) {
-    if let Some(attr) = node
-        .attributes
-        .iter_mut()
-        .find(|attr| attr.namespace.is_none() && attr.name == name)
-    {
-        attr.value = value.to_string();
-    } else {
-        node.attributes.push(SvgAttribute {
-            namespace: None,
-            name: name.to_string(),
-            value: value.to_string(),
-        });
-    }
+    node.set_attribute(name, Some(value));
 }
 
 fn mark_animated_attr(node: &mut SvgNode, name: &str) {
@@ -2654,16 +2764,25 @@ mod tests {
             r#"<animateMotion path="M0 0L20 0" dur="2s"/><animateTransform attributeName="transform" type="scale" from="1" to="3" dur="2s"/>"#,
             r#"<animateTransform attributeName="transform" type="scale" from="1" to="3" dur="2s"/><animateMotion path="M0 0L20 0" dur="2s"/>"#,
         ] {
-            let doc = parse_svg_document(&format!(r#"<svg><rect transform="rotate(30)">{animations}</rect></svg>"#)).unwrap();
+            let doc = parse_svg_document(&format!(
+                r#"<svg><rect transform="rotate(30)">{animations}</rect></svg>"#
+            ))
+            .unwrap();
             let mut running = false;
             let overrides = sample_svg_animation_overrides(&doc, 1.0, &mut running);
             let sampled = svg_document_with_animation_overrides(&doc, &overrides);
-            assert_eq!(sampled.root.children[0].attr("transform"), Some("scale(2) translate(10 0)"));
+            assert_eq!(
+                sampled.root.children[0].attr("transform"),
+                Some("scale(2) translate(10 0)")
+            );
         }
         let doc = parse_svg_document(r#"<svg><rect transform="rotate(30)"><animateMotion path="M0 0L20 0" dur="2s"/></rect></svg>"#).unwrap();
         let overrides = sample_svg_animation_overrides(&doc, 1.0, &mut false);
         let sampled = svg_document_with_animation_overrides(&doc, &overrides);
-        assert_eq!(sampled.root.children[0].attr("transform"), Some("rotate(30) translate(10 0)"));
+        assert_eq!(
+            sampled.root.children[0].attr("transform"),
+            Some("rotate(30) translate(10 0)")
+        );
     }
 
     #[test]
@@ -2674,10 +2793,17 @@ mod tests {
             (r#"by="20 20""#, "translate(10 10) rotate(45)"),
             (r#"from="10 20" to="10 20""#, "translate(10 20) rotate(0)"),
         ] {
-            let doc = parse_svg_document(&format!(r#"<svg><rect><animateMotion {attributes} dur="2s" rotate="auto"/></rect></svg>"#)).unwrap();
+            let doc = parse_svg_document(&format!(
+                r#"<svg><rect><animateMotion {attributes} dur="2s" rotate="auto"/></rect></svg>"#
+            ))
+            .unwrap();
             let overrides = sample_svg_animation_overrides(&doc, 1.0, &mut false);
             let sampled = svg_document_with_animation_overrides(&doc, &overrides);
-            assert_eq!(sampled.root.children[0].attr("transform"), Some(expected), "{attributes}");
+            assert_eq!(
+                sampled.root.children[0].attr("transform"),
+                Some(expected),
+                "{attributes}"
+            );
         }
     }
 
@@ -3184,18 +3310,30 @@ mod tests {
 
     #[test]
     fn accumulate_nonzero_start_uses_endpoint_at_repeat_and_freeze_boundaries() {
-        for endpoints in [r#"values="10;15""#, r#"from="10" to="15""#, r#"from="10" by="5""#] {
+        for endpoints in [
+            r#"values="10;15""#,
+            r#"from="10" to="15""#,
+            r#"from="10" by="5""#,
+        ] {
             let doc = parse_svg_document(&format!(
                 r#"<svg><rect><animate attributeName="x" {endpoints} dur="1s" repeatCount="3" accumulate="sum" fill="freeze"/></rect></svg>"#,
             )).unwrap();
             for (time, expected) in [
-                (0.0, "10"), (1.0, "25"), (1.5, "27.5"),
-                (2.0, "40"), (2.5, "42.5"), (3.0, "45"), (4.0, "45"),
+                (0.0, "10"),
+                (1.0, "25"),
+                (1.5, "27.5"),
+                (2.0, "40"),
+                (2.5, "42.5"),
+                (3.0, "45"),
+                (4.0, "45"),
             ] {
                 let mut running = false;
                 let values = sample_svg_animation_overrides(&doc, time, &mut running);
-                assert_eq!(values, vec![(vec![0], "x".to_string(), expected.to_string())],
-                    "{endpoints} at {time}");
+                assert_eq!(
+                    values,
+                    vec![(vec![0], "x".to_string(), expected.to_string())],
+                    "{endpoints} at {time}"
+                );
                 assert_eq!(running, time <= 3.0);
             }
         }
@@ -3220,8 +3358,12 @@ mod tests {
             r#"<svg><rect><animateTransform attributeName="transform" type="scale" from="2" to="3" dur="4s" repeatCount="3" accumulate="sum" fill="freeze"/></rect></svg>"#,
         ).unwrap();
         for (time, expected) in [
-            (0.0, "scale(2)"), (4.0, "scale(5)"), (6.0, "scale(5.5)"),
-            (8.0, "scale(8)"), (12.0, "scale(9)"), (13.0, "scale(9)"),
+            (0.0, "scale(2)"),
+            (4.0, "scale(5)"),
+            (6.0, "scale(5.5)"),
+            (8.0, "scale(8)"),
+            (12.0, "scale(9)"),
+            (13.0, "scale(9)"),
         ] {
             let mut running = false;
             let values = sample_svg_animation_overrides(&doc, time, &mut running);
@@ -3231,10 +3373,9 @@ mod tests {
 
     #[test]
     fn accumulate_to_only_is_ignored_and_by_only_keeps_underlying_once() {
-        for (endpoints, expected, frozen) in [
-            (r#"to="15""#, "10", "15"),
-            (r#"by="5""#, "12.5", "15"),
-        ] {
+        for (endpoints, expected, frozen) in
+            [(r#"to="15""#, "10", "15"), (r#"by="5""#, "12.5", "15")]
+        {
             let doc = parse_svg_document(&format!(
                 r#"<svg><rect x="5"><animate attributeName="x" {endpoints} dur="1s" repeatCount="2" accumulate="sum" fill="freeze"/></rect></svg>"#,
             )).unwrap();
@@ -3256,7 +3397,8 @@ mod tests {
             (vec![0, 0], "begin".to_string(), 2.0),
         ];
         let mut running = false;
-        let values = sample_svg_animation_overrides_with_controls(&doc, 2.5, &controls, &mut running);
+        let values =
+            sample_svg_animation_overrides_with_controls(&doc, 2.5, &controls, &mut running);
         assert!(running);
         assert_eq!(values[0].2, "12.5");
     }

@@ -4,9 +4,310 @@ use crate::css::apply_cascade_vp;
 use crate::html::parse_html;
 use crate::layout::LayoutEngine;
 use crate::types::{BorderStyle, Display};
-use crate::types::{Color, Document};
+use crate::types::{Color, Document, ComputedStyle};
 
 // ── helpers ───────────────────────────────────────────────────────────────────
+
+#[test]
+fn active_cascade_controls_geometry_inheritance_and_release() {
+    let mut doc = parse_and_layout(
+        "<style>body{margin:0}button{display:block;width:100px;color:black}\
+         button:not(:active){background:blue}\
+         button:active{width:180px;color:red;background:green;--pressed:purple}\
+         section:active .result{color:var(--pressed,orange)}\
+         button:active + .result{background:red}\
+         button:active::before{content:'pressed'}</style>\
+         <section id=owner><button id=go><span id=label>Go</span></button>\
+         <span id=result class=result>Result</span></section>",
+    );
+    let go = doc.get_element_by_id("go").unwrap();
+    let label = doc.get_element_by_id("label").unwrap();
+    let owner = doc.get_element_by_id("owner").unwrap();
+    let result = doc.get_element_by_id("result").unwrap();
+    let generation = doc.layout_generation;
+    let rect = doc.get_node(label).unwrap().layout.border_rect;
+    let point = (rect.x + rect.w / 2.0, rect.y + rect.h / 2.0);
+    doc.process_mouse_event(crate::dom::HtmlEventType::MouseDown, point, 0);
+    assert_eq!(doc.active_box, go);
+    assert_eq!(doc.query_selector_all("button:active"), vec![go]);
+    assert_eq!(
+        doc.query_selector_all("button:is(:active,:hover)"),
+        vec![go]
+    );
+    assert_eq!(
+        doc.query_selector_all_within(owner, ":scope > button:active"),
+        vec![go]
+    );
+    assert_eq!(doc.query_selector_all("section:active"), vec![owner]);
+    doc.recascade();
+    assert_eq!(doc.active_box, go);
+    assert_eq!(doc.layout_generation, generation);
+    assert_eq!(doc.computed_style_property(go, "width"), "180px");
+    assert_eq!(doc.get_node(go).unwrap().layout.border_rect.w, 180.0);
+    assert_eq!(
+        doc.computed_style_property(label, "color"),
+        "rgb(255, 0, 0)"
+    );
+    assert_eq!(
+        doc.computed_style_property(result, "background-color"),
+        "rgb(255, 0, 0)"
+    );
+    assert!(doc.get_node(go).unwrap().style.active_style.is_none());
+    assert_eq!(
+        doc.computed_style_pseudo_property(go, "::before", "content"),
+        "\"pressed\""
+    );
+    let report = crate::css::debug_match_report_for_node_with_active(
+        &doc.root,
+        &doc.stylesheet,
+        owner,
+        800.0,
+        600.0,
+        doc.focused_box,
+        doc.keyboard_focus,
+        &std::collections::HashSet::new(),
+        0,
+        "",
+        doc.active_box,
+    )
+    .unwrap();
+    assert_eq!(report.node_id, owner);
+    doc.process_mouse_event(crate::dom::HtmlEventType::MouseUp, point, 0);
+    assert_eq!(doc.active_box, 0);
+    assert!(doc.query_selector_all(":active").is_empty());
+    assert_eq!(doc.computed_style_property(go, "width"), "100px");
+    assert_eq!(
+        doc.computed_style_property(go, "background-color"),
+        "rgb(0, 0, 255)"
+    );
+    assert_eq!(doc.computed_style_property(label, "color"), "rgb(0, 0, 0)");
+}
+
+#[test]
+fn active_cascade_does_not_share_pressed_style_between_identical_buttons() {
+    for parallel in [false, true] {
+        let mut css = String::from(
+            "button{color:black}button:active{color:red}.owner:active{background:blue}",
+        );
+        if parallel {
+            css.push_str(".owner:has(button:active){background:blue}");
+            for i in 0..1001 {
+                css.push_str(&format!(".unused{i}{{color:green}}"));
+            }
+        }
+        let mut doc = parse_and_layout(&format!(
+            "<style>{css}</style><section class=owner><button>First</button><button>Second</button><button>Third</button></section>"
+        ));
+        let buttons = doc.get_elements_by_tag_name("button");
+        let mut engine = LayoutEngine::new();
+        for pressed in [buttons[0], buttons[1], 0] {
+            doc.active_box = pressed;
+            doc.style_dirty = true;
+            engine.layout(&mut doc, 800.0);
+            for id in &buttons {
+                assert_eq!(
+                    doc.get_node(*id).unwrap().style.color,
+                    if *id == pressed {
+                        Color::rgb(255, 0, 0)
+                    } else {
+                        Color::rgb(0, 0, 0)
+                    }
+                );
+            }
+            let owner = doc.query_selector(".owner").unwrap();
+            assert_eq!(
+                doc.get_node(owner).unwrap().style.background_color,
+                if pressed != 0 {
+                    Color::rgb(0, 0, 255)
+                } else {
+                    Color::TRANSPARENT
+                }
+            );
+        }
+    }
+}
+
+#[test]
+fn active_container_rules_follow_press_and_release() {
+    let mut doc = parse_and_layout(
+        "<style>.container{container-type:inline-size;width:300px}\
+         button{width:80px}\
+         @container (min-width:200px){button:active{width:140px;color:red}}</style>\
+         <div class=container><button id=go>Go</button></div>",
+    );
+    let go = doc.get_element_by_id("go").unwrap();
+    let mut engine = LayoutEngine::new();
+    for (pressed, width) in [(go, 140.0), (0, 80.0)] {
+        doc.active_box = pressed;
+        doc.style_dirty = true;
+        engine.layout(&mut doc, 800.0);
+        assert_eq!(doc.get_node(go).unwrap().layout.border_rect.w, width);
+    }
+}
+
+#[test]
+fn active_grouped_selector_keeps_other_matching_states() {
+    let mut doc = parse_and_layout(
+        "<style>button{color:black}button:active,button:hover{color:red}</style><button id=go>Go</button>",
+    );
+    let go = doc.get_element_by_id("go").unwrap();
+    let mut engine = LayoutEngine::new();
+    for (hovered, pressed) in [(go, 0), (0, go), (0, 0)] {
+        doc.hovered_box = hovered;
+        doc.active_box = pressed;
+        doc.style_dirty = true;
+        engine.layout(&mut doc, 800.0);
+        assert_eq!(
+            doc.get_node(go).unwrap().style.color,
+            if hovered != 0 || pressed != 0 {
+                Color::rgb(255, 0, 0)
+            } else {
+                Color::rgb(0, 0, 0)
+            }
+        );
+    }
+}
+
+#[test]
+fn active_pointer_state_uses_only_the_primary_button() {
+    let mut doc = parse_and_layout("<button id=go>Go</button>");
+    let go = doc.get_element_by_id("go").unwrap();
+    let rect = doc.get_node(go).unwrap().layout.border_rect;
+    let point = (rect.x + 3.0, rect.y + 3.0);
+    doc.process_mouse_event(crate::dom::HtmlEventType::MouseDown, point, 2);
+    assert_eq!(doc.active_box, 0);
+    doc.process_mouse_event(crate::dom::HtmlEventType::MouseDown, point, 0);
+    assert_eq!(doc.active_box, go);
+    doc.process_mouse_event(crate::dom::HtmlEventType::MouseUp, point, 2);
+    assert_eq!(doc.active_box, go);
+    doc.process_mouse_event(crate::dom::HtmlEventType::MouseUp, point, 0);
+    assert_eq!(doc.active_box, 0);
+}
+
+#[test]
+fn pointer_cancellation_clears_active_without_a_release_click() {
+    use std::sync::{Arc, Mutex};
+    let mut doc = parse_and_layout("<input id=go type=checkbox>");
+    let go = doc.get_element_by_id("go").unwrap();
+    let rect = doc.get_node(go).unwrap().layout.border_rect;
+    let point = (rect.x + 2.0, rect.y + 2.0);
+    let canceled = Arc::new(Mutex::new(0));
+    let observed = canceled.clone();
+    doc.add_event_listener(
+        go,
+        "pointercancel",
+        Box::new(move |event, doc| {
+            assert_eq!(event.target, go);
+            assert_eq!((event.client_x, event.client_y), point);
+            assert!(event.bubbles);
+            assert!(!event.cancelable);
+            assert!(event.composed);
+            event.prevent_default();
+            assert!(!event.default_prevented());
+            assert_eq!(doc.active_box, 0);
+            *observed.lock().unwrap() += 1;
+        }),
+        crate::dom::events::ListenerOptions::default(),
+    );
+    doc.process_mouse_event(crate::dom::HtmlEventType::MouseDown, point, 0);
+    assert_eq!(doc.active_box, go);
+    doc.process_mouse_event(crate::dom::HtmlEventType::PointerCancel, (-50.0, -50.0), 0);
+    assert_eq!(*canceled.lock().unwrap(), 1);
+    assert_eq!(doc.active_box, 0);
+    assert_eq!(doc.mousedown_target, 0);
+    doc.process_mouse_event(crate::dom::HtmlEventType::PointerCancel, (-50.0, -50.0), 0);
+    assert_eq!(*canceled.lock().unwrap(), 1);
+    doc.process_mouse_event(crate::dom::HtmlEventType::MouseUp, point, 0);
+    assert!(!doc.get_node(go).unwrap().checkedness);
+    assert!(doc.pointer_activation_target.is_none());
+}
+
+#[test]
+fn pointer_cancel_does_not_disarm_an_independent_keyboard_press() {
+    let mut doc = parse_and_layout("<input id=go type=checkbox>");
+    let go = doc.get_element_by_id("go").unwrap();
+    doc.focus(go);
+    doc.process_key_event(
+        crate::dom::HtmlEventType::KeyDown,
+        32,
+        Some(' '),
+        false,
+        false,
+        false,
+        false,
+    );
+    doc.process_mouse_event(crate::dom::HtmlEventType::PointerCancel, (-50.0, -50.0), 0);
+    assert_eq!(doc.active_box, go);
+    doc.process_key_event(
+        crate::dom::HtmlEventType::KeyUp,
+        32,
+        Some(' '),
+        false,
+        false,
+        false,
+        false,
+    );
+    assert!(doc.get_node(go).unwrap().checkedness);
+    assert_eq!(doc.active_box, 0);
+}
+
+#[test]
+fn pointer_cancel_reuses_the_last_dispatched_pointer_target_and_coordinates() {
+    use std::sync::{Arc, Mutex};
+    let mut doc = parse_and_layout("<button id=start>Start</button><button id=last>Last</button>");
+    let start = doc.get_element_by_id("start").unwrap();
+    let last = doc.get_element_by_id("last").unwrap();
+    let rect = doc.get_node(start).unwrap().layout.border_rect;
+    let first_point = (rect.x + 3.0, rect.y + 3.0);
+    let rect = doc.get_node(last).unwrap().layout.border_rect;
+    let last_point = (rect.x + 3.0, rect.y + 3.0);
+    let received = Arc::new(Mutex::new(None));
+    let observed = received.clone();
+    doc.add_event_listener(
+        last,
+        "pointercancel",
+        Box::new(move |event, _| {
+            *observed.lock().unwrap() = Some((event.target, (event.client_x, event.client_y)));
+        }),
+        crate::dom::events::ListenerOptions::default(),
+    );
+    doc.process_mouse_event(crate::dom::HtmlEventType::PointerDown, first_point, 0);
+    doc.process_mouse_event(crate::dom::HtmlEventType::PointerMove, last_point, 0);
+    doc.process_mouse_event(crate::dom::HtmlEventType::PointerCancel, (-50.0, -50.0), 0);
+    assert_eq!(*received.lock().unwrap(), Some((last, last_point)));
+    assert_eq!(doc.active_box, 0);
+}
+
+#[test]
+fn canceled_range_drag_commits_once_and_does_not_follow_later_motion() {
+    use std::sync::{Arc, Mutex};
+    let mut doc = parse_and_layout("<input id=go type=range min=0 max=100 value=50>");
+    let go = doc.get_element_by_id("go").unwrap();
+    let rect = doc.get_node(go).unwrap().layout.border_rect;
+    let point = (rect.x + rect.w - 2.0, rect.y + rect.h / 2.0);
+    let changes = Arc::new(Mutex::new(0));
+    let observed = changes.clone();
+    doc.on_form_event = Some(Box::new(move |event| {
+        if matches!(event.kind, crate::types::FormEventKind::Change(_)) {
+            *observed.lock().unwrap() += 1;
+        }
+    }));
+    doc.process_mouse_event(crate::dom::HtmlEventType::MouseDown, point, 0);
+    let committed = crate::types::input_value(doc.get_node(go).unwrap());
+    assert_ne!(committed, "50");
+    assert_eq!(doc.dragging_range, go);
+    doc.process_mouse_event(crate::dom::HtmlEventType::PointerCancel, point, 0);
+    assert_eq!(doc.dragging_range, 0);
+    assert_eq!(*changes.lock().unwrap(), 1);
+    let other_point = (rect.x + 2.0, rect.y + rect.h / 2.0);
+    doc.process_mouse_event(crate::dom::HtmlEventType::MouseMove, other_point, 0);
+    doc.process_mouse_event(crate::dom::HtmlEventType::MouseUp, other_point, 0);
+    assert_eq!(
+        crate::types::input_value(doc.get_node(go).unwrap()),
+        committed
+    );
+    assert_eq!(*changes.lock().unwrap(), 1);
+}
 
 fn parse_and_layout(html: &str) -> Document {
     let mut doc = parse_html(html);
@@ -34,7 +335,7 @@ fn focus_changes_preserve_hover_and_defer_styles_until_cssom_read() {
     assert_eq!(doc.hovered_box, a);
     assert_eq!(doc.layout_generation, generation);
     assert_eq!(doc.get_node(a).unwrap().style.color, before);
-    assert!(doc.style_dirty);
+    assert!(!doc.style_dirty && doc.native_state_dirty);
     assert_eq!(doc.computed_style_property(b, "color"), "rgb(255, 0, 0)");
     assert_eq!(
         doc.computed_style_property(f, "background-color"),
@@ -346,7 +647,7 @@ fn keyboard_focused_element_has_ua_outline() {
 
     let btn = crate::dom::query_selector(&doc.root, "#btn").unwrap();
     assert!(
-        btn.style.outline_width > 0.0,
+        btn.style.outline_width.resolve(ComputedStyle::INITIAL_FONT_SIZE_PX, 0.0, ComputedStyle::INITIAL_FONT_SIZE_PX) > 0.0,
         "keyboard-focused element must have UA outline"
     );
     assert_ne!(
@@ -410,7 +711,7 @@ fn mouse_focus_styles_apply_on_next_layout() {
         .border_rect;
     let center = (rect.x + rect.w / 2.0, rect.y + rect.h / 2.0);
     doc.process_mouse_event(crate::dom::HtmlEventType::MouseDown, center, 0);
-    assert!(doc.style_dirty);
+    assert!(!doc.style_dirty && doc.native_state_dirty);
 
     let mut engine = LayoutEngine::new();
     engine.viewport_h = 600.0;
@@ -764,7 +1065,7 @@ fn mouse_focused_text_input_shows_outline() {
 
     let inp = crate::dom::query_selector(&doc.root, "#inp").unwrap();
     assert!(
-        inp.style.outline_width > 0.0,
+        inp.style.outline_width.resolve(ComputedStyle::INITIAL_FONT_SIZE_PX, 0.0, ComputedStyle::INITIAL_FONT_SIZE_PX) > 0.0,
         "mouse-focused text input must still get :focus-visible outline"
     );
 }

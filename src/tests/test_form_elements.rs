@@ -6,6 +6,124 @@ use crate::types::*;
 use crate::{Document, Renderer, parse_html};
 
 #[test]
+fn intrinsic_control_width_is_clamped_before_block_auto_margins() {
+    for control in [
+        "<input id=control size=60>",
+        "<textarea id=control cols=60></textarea>",
+        "<select id=control><option>A very long selected label that exceeds the containing box</option></select>",
+        "<progress id=control></progress>",
+        "<meter id=control></meter>",
+    ] {
+        for sizing in ["border-box", "content-box"] {
+            let mut doc = parse_html(&format!(
+                "<style>body{{margin:0}}#host{{width:280px}}#control{{display:block;width:auto;max-width:120px;box-sizing:{sizing};padding:12px 16px;border:2px solid;margin:0 auto}}</style><div id=host>{control}</div>"
+            ));
+            let mut engine = LayoutEngine::new();
+            for viewport in [500.0, 400.0, 500.0] {
+                engine.layout(&mut doc, viewport);
+                let host = doc.get_node(doc.get_element_by_id("host").unwrap()).unwrap().layout.content_rect;
+                let actual = doc.get_node(doc.get_element_by_id("control").unwrap()).unwrap().layout.border_rect;
+                let expected_width = if sizing == "border-box" { 120.0 } else { 156.0 };
+                assert!((actual.w - expected_width).abs() < 0.1,
+                    "{control} {sizing}: {actual:?}");
+                assert!((actual.x - host.x - (host.w - actual.w) / 2.0).abs() < 0.1,
+                    "auto margins must use constrained width: {control} {sizing} {actual:?} host={host:?}");
+            }
+        }
+    }
+}
+
+#[test]
+fn intrinsic_control_width_percentage_maximum_in_expanded_details_resizes() {
+    let mut doc = parse_html(
+        "<style>body{margin:0}form{width:50%}input{display:block;box-sizing:border-box;max-width:100%;padding:12px 16px;border:1px solid}</style><details id=filter><summary>Filter by</summary><form><input id=keyword size=60></form></details>"
+    );
+    let mut engine = LayoutEngine::new();
+    engine.layout(&mut doc, 560.0);
+    let details = doc.get_element_by_id("filter").unwrap();
+    doc.set_attribute(details, "open", "");
+    for viewport in [560.0, 360.0, 560.0] {
+        engine.layout(&mut doc, viewport);
+        let actual = doc.get_node(doc.get_element_by_id("keyword").unwrap()).unwrap().layout.border_rect;
+        assert!((actual.w - viewport / 2.0).abs() < 0.1, "viewport={viewport}: {actual:?}");
+    }
+}
+
+#[test]
+fn range_keyboard_uses_orientation_bounds_and_shared_step_sanitization() {
+    for (style, key, expected) in [
+        ("", 39, "26"), ("direction:rtl", 39, "24"),
+        ("direction:rtl", 38, "26"),
+        ("writing-mode:vertical-lr", 40, "26"),
+        ("writing-mode:vertical-lr;direction:rtl", 40, "24"),
+        ("writing-mode:vertical-lr;direction:rtl", 39, "26"),
+        ("slider-orientation:bottom-to-top", 40, "24"),
+        ("direction:rtl;slider-orientation:left-to-right", 39, "26"),
+    ] {
+        let mut doc = layout_html(&format!("<input id=r type=range value=25 style='{style}'>"), 400.0);
+        let id = doc.get_element_by_id("r").unwrap();
+        doc.focused_box = id;
+        assert!(doc.process_key_event(crate::dom::HtmlEventType::KeyDown,
+            key, None, false, false, false, false));
+        assert_eq!(input_value(doc.get_node(id).unwrap()), expected, "{style} key={key}");
+    }
+    let mut doc = layout_html("<input id=r type=range min=3 max=22 step=4 value=11 readonly>", 400.0);
+    let id = doc.get_element_by_id("r").unwrap();
+    doc.focused_box = id;
+    for (key, expected) in [(39, "15"), (35, "19"), (39, "19"), (36, "3"), (37, "3")] {
+        doc.process_key_event(crate::dom::HtmlEventType::KeyDown, key, None, false, false, false, false);
+        assert_eq!(input_value(doc.get_node(id).unwrap()), expected);
+    }
+    let mut doc = layout_html("<input id=r type=range min=0 max=1 step=any value=0.5>", 400.0);
+    let id = doc.get_element_by_id("r").unwrap();
+    doc.focused_box = id;
+    doc.process_key_event(crate::dom::HtmlEventType::KeyDown, 39, None, false, false, false, false);
+    assert_eq!(input_value(doc.get_node(id).unwrap()), "0.51");
+}
+
+#[test]
+fn range_keyboard_defaults_commit_events_but_respect_cancellation_and_disabledness() {
+    let mut doc = layout_html("<input id=r type=range min=0 max=100 value=25>", 400.0);
+    let id = doc.get_element_by_id("r").unwrap();
+    doc.focused_box = id;
+    let events = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    for name in ["input", "change"] {
+        let events = events.clone();
+        doc.add_event_listener(id, name, Box::new(move |event, _| {
+            events.lock().unwrap().push(event.event_type.clone());
+        }), Default::default());
+    }
+    doc.process_key_event(crate::dom::HtmlEventType::KeyDown, 39, None, false, false, false, false);
+    assert_eq!(*events.lock().unwrap(), ["input", "change"]);
+    let listener = doc.add_event_listener(id, "keydown", Box::new(|event, _| event.prevent_default()), Default::default());
+    doc.process_key_event(crate::dom::HtmlEventType::KeyDown, 39, None, false, false, false, false);
+    assert_eq!(input_value(doc.get_node(id).unwrap()), "26");
+    doc.remove_event_listener(listener);
+    doc.set_attribute(id, "disabled", "");
+    doc.process_key_event(crate::dom::HtmlEventType::KeyDown, 39, None, false, false, false, false);
+    assert_eq!(input_value(doc.get_node(id).unwrap()), "26");
+    assert_eq!(*events.lock().unwrap(), ["input", "change"]);
+}
+
+#[test]
+fn ua_buttons_use_flow_layout_without_forcing_author_buttons_to_flex() {
+    let doc = layout_html(
+        "<div style='display:flex'><button id=plain>1X</button><button id=flex style='display:flex;align-items:center;justify-content:center'>Play</button></div><button id=inline>Plain</button>",
+        600.0,
+    );
+    let plain = doc.find_webcore(doc.get_element_by_id("plain").unwrap()).unwrap();
+    let flex = doc.find_webcore(doc.get_element_by_id("flex").unwrap()).unwrap();
+    let inline = doc.find_webcore(doc.get_element_by_id("inline").unwrap()).unwrap();
+    assert_eq!(plain.style.display, Display::Block);
+    assert_eq!(inline.style.display, Display::InlineBlock);
+    assert_eq!(plain.style.align_items, ComputedStyle::default().align_items);
+    assert_eq!(plain.style.justify_content, ComputedStyle::default().justify_content);
+    assert_eq!(flex.style.display, Display::Flex);
+    assert_eq!(flex.style.align_items, AlignItems::Center);
+    assert_eq!(flex.style.justify_content, JustifyContent::Center);
+}
+
+#[test]
 fn modal_dialog_confines_focus_and_restores_opener_without_inert_attribute_mutation() {
     let mut doc = parse_html(
         "<button id=opener>Open</button><div inert id=ancestor><dialog id=modal><input id=disabled disabled autofocus><input id=first><button id=last>Last</button></dialog></div><input id=outside>",
@@ -50,7 +168,7 @@ fn modal_dialog_pointer_targets_top_layer_not_covered_background_link() {
     let rect = doc.find_webcore(inside).unwrap().layout.border_rect;
     let point = (rect.x + rect.w / 2.0, rect.y + rect.h / 2.0);
     let hit = doc.pointer_hit(point, 0).unwrap();
-    assert!(doc.is_descendant_of(hit.node_id, dialog));
+    assert!(doc.is_descendant_of(hit, dialog));
     assert!(doc.pointer_link(point, 0).is_none());
     assert!(doc.pointer_hit((1.0, 1.0), 0).is_none());
 }
@@ -2878,8 +2996,8 @@ fn checked_class_sibling_selector_tracks_live_checkbox_state() {
 }
 
 #[test]
-fn checkbox_type_matching_is_ascii_case_insensitive_and_trimmed() {
-    let mut doc = layout_html(r#"<input type=" CheCkBoX " id="c">"#, 400.0);
+fn checkbox_type_matching_is_ascii_case_insensitive() {
+    let mut doc = layout_html(r#"<input type="CheCkBoX" id="c">"#, 400.0);
     let cb = find_by_id(&doc.root, "c").unwrap();
     let center = (
         cb.layout.border_rect.x + cb.layout.border_rect.w / 2.0,
@@ -2891,6 +3009,19 @@ fn checkbox_type_matching_is_ascii_case_insensitive_and_trimmed() {
         find_by_id(&doc.root, "c").unwrap().checkedness,
         "input type tokens are ASCII case-insensitive in HTML"
     );
+}
+
+#[test]
+fn spaced_input_type_defaults_to_text_without_checkbox_activation() {
+    let mut doc = layout_html(r#"<input type=" CheCkBoX " id="c">"#, 400.0);
+    let id = doc.get_element_by_id("c").unwrap();
+    assert_eq!(doc.input_type(id), "text");
+    let input = find_by_id(&doc.root, "c").unwrap();
+    let center = (input.layout.border_rect.x + input.layout.border_rect.w / 2.0,
+        input.layout.border_rect.y + input.layout.border_rect.h / 2.0);
+    doc.process_mouse_event(crate::dom::HtmlEventType::MouseDown, center, 0);
+    doc.process_mouse_event(crate::dom::HtmlEventType::MouseUp, center, 0);
+    assert!(!find_by_id(&doc.root, "c").unwrap().checkedness);
 }
 
 #[test]
@@ -3083,6 +3214,117 @@ fn disabled_controls_reject_pointer_programmatic_and_tab_focus() {
         doc.focus(id);
         assert_eq!(doc.focused_box, 0, "disabled programmatic focus: {markup}");
         assert!(!doc.focus_next(), "disabled tab focus: {markup}");
+    }
+}
+
+#[test]
+fn range_pointer_values_follow_computed_direction_and_writing_mode() {
+    for mode in ["horizontal-tb", "vertical-lr", "vertical-rl", "sideways-lr", "sideways-rl"] {
+        for direction in ["ltr", "rtl"] {
+            let vertical = mode != "horizontal-tb";
+            let html = format!("<input id=range type=range min=0 max=100 step=1 value=50 style='writing-mode:{mode};direction:{direction};width:160px;height:160px'>");
+            let mut doc = layout_html(&html, 400.0);
+            let id = doc.get_element_by_id("range").unwrap();
+            let rect = doc.get_node(id).unwrap().layout.content_rect;
+            let start = if vertical { (rect.x + rect.w / 2.0, rect.y) } else { (rect.x, rect.y + rect.h / 2.0) };
+            let end = if vertical { (start.0, rect.bottom()) } else { (rect.right(), start.1) };
+            for (point, expected) in [(start, if direction == "rtl" { "100" } else { "0" }),
+                (end, if direction == "rtl" { "0" } else { "100" })] {
+                assert!(doc.drag_range_to(id, point), "{mode} {direction}");
+                assert_eq!(crate::types::input_value(doc.get_node(id).unwrap()), expected, "{mode} {direction}");
+            }
+        }
+    }
+}
+
+#[test]
+fn slider_orientation_cascades_serializes_and_rejects_invalid_values() {
+    use crate::types::SliderOrientation;
+    let mut doc = layout_html(r#"<style>
+        .parent { slider-orientation:bottom-to-top }
+        #inherit { slider-orientation:inherit }
+        #unset { slider-orientation:unset }
+        #variable { --axis:RIGHT-TO-LEFT; slider-orientation:var(--axis) }
+        #invalid { slider-orientation:top-to-bottom; slider-orientation:diagonal }
+        @supports (slider-orientation:left-to-right) {
+            #supported { slider-orientation:left-to-right }
+        }
+        </style><div class=parent><input id=default type=range>
+        <input id=inherit type=range><input id=unset type=range>
+        <input id=variable type=range><input id=invalid type=range>
+        <input id=supported type=range></div>"#, 600.0);
+    for (id, expected) in [("default", "auto"), ("inherit", "bottom-to-top"),
+        ("unset", "auto"), ("variable", "right-to-left"), ("invalid", "top-to-bottom"),
+        ("supported", "left-to-right")] {
+        let node = doc.get_element_by_id(id).unwrap();
+        assert_eq!(doc.computed_style_property(node, "slider-orientation"), expected, "{id}");
+    }
+    for value in ["auto", "left-to-right", "right-to-left", "top-to-bottom", "bottom-to-top"] {
+        assert!(crate::css::supports_declaration_matches("slider-orientation", value));
+        assert_eq!(SliderOrientation::parse(value).unwrap().as_str(), value);
+    }
+    for value in ["", "diagonal", "left-to-right right-to-left", "1", "inherit auto"] {
+        assert!(!crate::css::supports_declaration_matches("slider-orientation", value), "{value}");
+    }
+    let mut style = crate::types::ComputedStyle::default();
+    crate::css::apply_property(&mut style, "slider-orientation", "auto");
+    assert!(style.rare.is_none(), "initial orientation must not allocate rare style storage");
+}
+
+#[test]
+fn slider_orientation_overrides_writing_mode_and_direction_for_pointer_values() {
+    use crate::types::{Direction, SliderOrientation};
+    for orientation in ["left-to-right", "right-to-left", "top-to-bottom", "bottom-to-top"] {
+        for mode in ["horizontal-tb", "vertical-rl"] {
+            for direction in ["ltr", "rtl"] {
+                let html = format!("<input id=range type=range value=50 style='width:160px;height:160px;writing-mode:{mode};direction:{direction};slider-orientation:{orientation}'>");
+                let mut doc = layout_html(&html, 400.0);
+                let id = doc.get_element_by_id("range").unwrap();
+                let rect = doc.get_node(id).unwrap().layout.content_rect;
+                let (vertical, reversed) = SliderOrientation::parse(orientation).unwrap().axes(
+                    mode != "horizontal-tb", if direction == "rtl" { Direction::RTL } else { Direction::LTR });
+                let start = if vertical { (rect.x + rect.w / 2.0, rect.y) } else { (rect.x, rect.y + rect.h / 2.0) };
+                let end = if vertical { (start.0, rect.bottom()) } else { (rect.right(), start.1) };
+                for (point, expected) in [(start, if reversed { "100" } else { "0" }),
+                    (end, if reversed { "0" } else { "100" })] {
+                    assert!(doc.drag_range_to(id, point));
+                    assert_eq!(crate::types::input_value(doc.get_node(id).unwrap()), expected,
+                        "{orientation} {mode} {direction}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn streamed_slider_orientation_refreshes_retained_commands_before_html_eof() {
+    use crate::types::SliderOrientation;
+    let mut frame = crate::frame::EngineFrame::empty(400.0, 300.0);
+    frame.start_streaming("https://example.test/");
+    frame.feed_html_chunk(b"<style>input,progress,meter{width:120px;height:120px}</style><input id=range type=range value=25><progress id=progress value=25 max=100></progress><meter id=meter value=25 max=100></meter>");
+    frame.update_frame();
+    let ids: Vec<_> = ["range", "progress", "meter"].iter()
+        .map(|id| frame.doc.get_element_by_id(id).unwrap()).collect();
+    for orientation in ["bottom-to-top", "left-to-right", "auto"] {
+        frame.feed_html_chunk(format!("<style>input,progress,meter{{slider-orientation:{orientation}}}</style>").as_bytes());
+        frame.update_frame();
+        let expected = SliderOrientation::parse(orientation).unwrap();
+        for (index, id) in ["range", "progress", "meter"].iter().enumerate() {
+            assert_eq!(frame.doc.get_element_by_id(id), Some(ids[index]));
+            assert_eq!(frame.doc.get_node(ids[index]).unwrap().style.rare().slider_orientation, expected);
+        }
+        let list = build_display_list(&frame.doc.root, 400.0, 300.0);
+        let controls: Vec<_> = list.commands.iter().filter_map(|command| {
+            if let PaintCmd::FormElement { node_id, slider_orientation, .. } = command {
+                ids.contains(node_id).then_some(*slider_orientation)
+            } else { None }
+        }).collect();
+        assert_eq!(controls, vec![expected; 3]);
+    }
+    for (t, expected) in [(0.0, "left-to-right"), (0.49, "left-to-right"),
+        (0.5, "bottom-to-top"), (1.0, "bottom-to-top")] {
+        assert_eq!(crate::types::animation_helpers::interpolate_property_value(
+            "slider-orientation", "left-to-right", "bottom-to-top", t), expected);
     }
 }
 
@@ -4408,6 +4650,27 @@ fn select_popup_fits_viewport_scrolls_and_blocks_covered_page() {
 }
 
 #[test]
+fn select_popup_anchors_to_transformed_client_geometry_after_scroll() {
+    let mut doc = layout_html(
+        "<style>body{margin:0;height:1500px}div{position:absolute;left:30px;top:200px;transform:translate(40px,-90px)}select{width:180px;height:30px}</style>\
+         <div><select id=s><option>A</option><option>B</option></select></div>",
+        500.0,
+    );
+    doc.viewport_w = 500.0;
+    doc.viewport_h = 400.0;
+    doc.scroll_y = 50.0;
+    let id = doc.get_element_by_id("s").unwrap();
+    doc.open_select = id;
+    let client = doc.get_bounding_client_rect(id).unwrap();
+    let raw = doc.get_node(id).unwrap().layout.border_rect;
+    assert!((client.y + doc.scroll_y - raw.y).abs() > 1.0);
+    let popup = doc.select_popup().unwrap();
+    assert!((popup.rect.x - doc.scroll_x - client.x).abs() < 0.01);
+    assert!((popup.rect.y - doc.scroll_y - client.bottom()).abs() < 0.01);
+    assert!(popup.option_at((popup.rect.x + 8.0, popup.rect.y + 8.0)).is_some());
+}
+
+#[test]
 fn select_popup_disabled_rows_do_not_hover_or_change_selection() {
     let mut doc = layout_html(
         "<select id='s'><option>A</option><option disabled>B</option></select>",
@@ -4468,8 +4731,8 @@ fn input_cursor_navigation_does_not_emit_input_or_dirty_style() {
     );
     assert_eq!(count.load(Ordering::Relaxed), 1);
     assert!(
-        doc.style_dirty,
-        "a value edit can change validity selectors"
+        !doc.style_dirty,
+        "a value edit without state-dependent rules needs paint, not cascade"
     );
 }
 
@@ -4615,13 +4878,18 @@ fn native_value_edits_preserve_all_controls_default_attributes() {
 
 #[test]
 fn native_text_value_geometry_invalidation_respects_field_sizing() {
-    for (tag, sizing, needs_layout) in [
-        ("input", "fixed", false),
-        ("input", "content", true),
-        ("textarea", "fixed", true),
+    for (tag, sizing, writing_mode, needs_layout) in [
+        ("input", "fixed", WritingMode::HorizontalTB, false),
+        ("input", "content", WritingMode::HorizontalTB, true),
+        ("textarea", "fixed", WritingMode::HorizontalTB, false),
+        ("textarea", "content", WritingMode::HorizontalTB, true),
+        ("textarea", "fixed", WritingMode::VerticalRL, true),
+        ("textarea", "fixed", WritingMode::VerticalLR, true),
     ] {
         let mut control = WebCore::new(tag);
-        std::sync::Arc::make_mut(&mut control.style).field_sizing = sizing.into();
+        let style = std::sync::Arc::make_mut(&mut control.style);
+        style.field_sizing = sizing.into();
+        style.writing_mode = writing_mode;
         control.layout.layout_dirty = false;
         assert!(process_form_input_key(
             &mut control,
@@ -4631,9 +4899,10 @@ fn native_text_value_geometry_invalidation_respects_field_sizing() {
             false
         ));
         assert_eq!(input_value(&control), "a");
+        assert!(control.dirty_value);
         assert_eq!(
             control.layout.layout_dirty, needs_layout,
-            "{tag} field-sizing:{sizing}"
+            "{tag} field-sizing:{sizing} writing-mode:{writing_mode:?}"
         );
     }
 }

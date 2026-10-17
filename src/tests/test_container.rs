@@ -1,6 +1,1295 @@
 use crate::tests::harness::{find_box, parse_and_layout};
 use crate::types::*;
 
+mod container_paint_convergence {
+    use super::*;
+    use crate::css::container::{AppliedContainerStyle, PreparedContainerCascade};
+    use std::collections::{HashMap, HashSet};
+
+    fn node_mut<'a>(node: &'a mut WebCore, id: &str) -> &'a mut WebCore {
+        fn visit<'a>(node: &'a mut WebCore, id: &str) -> Option<&'a mut WebCore> {
+            if node.attributes.get("id").is_some_and(|value| value == id) {
+                return Some(node);
+            }
+            node.children.iter_mut().find_map(|child| visit(child, id))
+        }
+        visit(node, id).unwrap()
+    }
+
+    fn cascade(html: &str) -> Document {
+        let mut doc = crate::html::parse_html(html);
+        crate::css::apply_cascade_vp(
+            &mut doc.root,
+            &doc.stylesheet,
+            None,
+            16.0,
+            320.0,
+            200.0,
+            0,
+            false,
+        );
+        doc
+    }
+
+    fn apply(
+        doc: &mut Document,
+        prepared: &mut PreparedContainerCascade,
+        applied: &mut HashMap<u32, AppliedContainerStyle>,
+    ) -> (bool, bool) {
+        let empty = HashSet::new();
+        let style = prepared.apply_with_interaction(
+            &mut doc.root,
+            &doc.stylesheet,
+            &[],
+            &[],
+            0,
+            1,
+            0,
+            1,
+            16.0,
+            320.0,
+            200.0,
+            0,
+            false,
+            applied,
+            &empty,
+            &empty,
+        );
+        (style, prepared.geometry_changed())
+    }
+
+    #[test]
+    fn paint_queries_add_no_geometry_and_match_authored_pixels() {
+        let html = |rule: &str| {
+            format!(
+            "<style>body{{margin:0}}#panel{{width:200px;height:100px;container-type:inline-size;container-name:panel}}#target{{width:40px;height:20px;color:blue;border:2px solid red;background:transparent}}{rule}</style><div id=panel><div id=target></div></div>"
+        )
+        };
+        let mut actual = crate::html::parse_html(&html(
+            "@container panel (min-width:150px){#target{background-color:green;border-color:currentColor}}"));
+        let mut expected = crate::html::parse_html(&html(
+            "#target{background-color:green;border-color:currentColor}",
+        ));
+        let mut actual_engine = crate::layout::LayoutEngine::new();
+        let mut expected_engine = crate::layout::LayoutEngine::new();
+        actual_engine.viewport_h = 200.0;
+        expected_engine.viewport_h = 200.0;
+        actual_engine.layout(&mut actual, 320.0);
+        expected_engine.layout(&mut expected, 320.0);
+        assert_eq!(
+            actual_engine.layout_call_count(),
+            expected_engine.layout_call_count(),
+            "paint-only queries must not add a geometry pass"
+        );
+        assert_eq!(
+            actual.layout_generation, expected.layout_generation,
+            "paint-only queries must not run an additional geometry generation"
+        );
+        assert!(!actual.has_dirty_layout());
+        let a = find_by_id(&actual.root, "target").unwrap();
+        let e = find_by_id(&expected.root, "target").unwrap();
+        assert_eq!(a.layout.border_rect, e.layout.border_rect);
+        assert_eq!(a.tag, "div");
+        assert_eq!(e.tag, "div");
+        assert!(a.style.href.is_empty() && e.style.href.is_empty());
+        // UA visited previews retain the pre-query cascade, unlike an authored
+        // normal rule. They cannot be selected without a href; compare every
+        // resolved base-style field while retaining the pixel oracle below.
+        let mut actual_resolved = (*a.style).clone();
+        let mut expected_resolved = (*e.style).clone();
+        actual_resolved.visited_style = None;
+        expected_resolved.visited_style = None;
+        assert_eq!(actual_resolved, expected_resolved);
+        let actual_list =
+            crate::renderer::display_list_builder::build_display_list(&actual.root, 320.0, 200.0);
+        let expected_list =
+            crate::renderer::display_list_builder::build_display_list(&expected.root, 320.0, 200.0);
+        for scale in [1.0, 2.0] {
+            let mut a =
+                tiny_skia::Pixmap::new((320.0 * scale) as u32, (200.0 * scale) as u32).unwrap();
+            let mut e = tiny_skia::Pixmap::new(a.width(), a.height()).unwrap();
+            crate::renderer::display_list_replay::replay(&actual_list, &mut a, scale);
+            crate::renderer::display_list_replay::replay(&expected_list, &mut e, scale);
+            if let Some(index) = a.data().iter().zip(e.data()).position(|(a, e)| a != e) {
+                let pixel = index / 4;
+                panic!(
+                    "scale={scale} first pixel ({},{}) channel={} actual={} expected={}",
+                    pixel % a.width() as usize,
+                    pixel / a.width() as usize,
+                    index % 4,
+                    a.data()[index],
+                    e.data()[index]
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn style_query_paint_chains_settle_and_remove_without_geometry() {
+        let mut doc = cascade(
+            "<style>#outer{container-type:inline-size;container-name:outer}#a,#b{background:transparent}@container outer (min-width:150px){#a{background-color:blue}}@container style(background-color:blue){#b{background-color:red}}</style><div id=outer><div id=a><div id=b></div></div></div>"
+        );
+        let mut prepared = PreparedContainerCascade::new(&doc.stylesheet);
+        let mut applied = HashMap::new();
+        for (width, a_color, b_color) in [
+            (200.0, Color::rgb(0, 0, 255), Color::rgb(255, 0, 0)),
+            (100.0, Color::TRANSPARENT, Color::TRANSPARENT),
+            (200.0, Color::rgb(0, 0, 255), Color::rgb(255, 0, 0)),
+        ] {
+            node_mut(&mut doc.root, "outer").layout.content_rect.w = width;
+            node_mut(&mut doc.root, "b").layout.paint_dirty = false;
+            assert_eq!(apply(&mut doc, &mut prepared, &mut applied), (true, false));
+            assert!(
+                find_by_id(&doc.root, "b").unwrap().layout.paint_dirty,
+                "leaf query paint must invalidate its paint cache at width={width}"
+            );
+            assert_eq!(
+                find_by_id(&doc.root, "a").unwrap().style.background_color,
+                a_color
+            );
+            assert_eq!(
+                find_by_id(&doc.root, "b").unwrap().style.background_color,
+                b_color
+            );
+            assert_eq!(apply(&mut doc, &mut prepared, &mut applied), (false, false));
+        }
+    }
+
+    #[test]
+    fn query_size_font_and_color_changes_remain_geometry_conservative() {
+        for declaration in ["width:80px", "font-size:30px", "color:blue"] {
+            let mut doc = cascade(&format!(
+                "<style>#outer{{container-type:inline-size;container-name:outer}}#target{{width:20px;font-size:16px;color:red}}@container outer (min-width:150px){{#target{{{declaration}}}}}</style><div id=outer><div id=target>Text</div></div>"
+            ));
+            let mut prepared = PreparedContainerCascade::new(&doc.stylesheet);
+            let mut applied = HashMap::new();
+            for width in [200.0, 100.0, 200.0] {
+                node_mut(&mut doc.root, "outer").layout.content_rect.w = width;
+                assert_eq!(
+                    apply(&mut doc, &mut prepared, &mut applied),
+                    (true, true),
+                    "{declaration} width={width}"
+                );
+                assert_eq!(apply(&mut doc, &mut prepared, &mut applied), (false, false));
+            }
+        }
+        let mut doc = cascade(
+            "<style>#outer{container-type:inline-size}#target{font-size:10cqi}#target::before{content:'Badge';display:block;font-size:5cqi}</style><div id=outer><div id=target>Text</div></div>"
+        );
+        node_mut(&mut doc.root, "outer").layout.content_rect.w = 200.0;
+        let mut prepared = PreparedContainerCascade::new(&doc.stylesheet);
+        assert_eq!(
+            apply(&mut doc, &mut prepared, &mut HashMap::new()),
+            (true, true)
+        );
+        let target = find_by_id(&doc.root, "target").unwrap();
+        assert_eq!(target.style.font_size, CssLength::Px(20.0));
+        assert_eq!(
+            target.style.before_style.as_ref().unwrap().font_size,
+            CssLength::Px(10.0)
+        );
+    }
+}
+
+mod paint_color_geometry_reuse {
+    use super::*;
+
+    #[test]
+    fn color_comparison_is_opt_in_and_preserves_geometry_boundaries() {
+        let mut old = ComputedStyle::default();
+        old.color = Color::rgb(12, 34, 56);
+        old.svg_fill = Some(old.color);
+        old.svg_stroke = Some(old.color);
+        old.text_decoration_color = Some(old.color);
+        old.rare_mut().current_color_props =
+            CURRENT_COLOR_SVG_FILL | CURRENT_COLOR_SVG_STROKE | CURRENT_COLOR_TEXT_DECOR;
+        old.rare_mut().accent_current_color = true;
+        old.rare_mut().accent_color = Some(old.color);
+        let mut pseudo = ComputedStyle::default();
+        pseudo.color = old.color;
+        old.before_style = Some(Box::new(pseudo));
+        let mut new = old.clone();
+        new.color = Color::rgb(80, 100, 120);
+        new.svg_fill = Some(new.color);
+        new.svg_stroke = Some(new.color);
+        new.text_decoration_color = Some(new.color);
+        new.rare_mut().accent_color = Some(new.color);
+        new.before_style.as_mut().unwrap().color = new.color;
+        assert!(!new.reuses_geometry_from(&old));
+        assert!(new.reuses_geometry_from_with_paint_color(&old));
+        for change in 0..4 {
+            let mut changed = new.clone();
+            match change {
+                0 => changed.font_size = CssLength::Px(30.0),
+                1 => changed.width = CssLength::Px(60.0),
+                2 => changed.rare_mut().svg_stroke_width = Some(CssLength::Px(4.0)),
+                _ => changed.before_style.as_mut().unwrap().font_size = CssLength::Px(30.0),
+            }
+            assert!(
+                !changed.reuses_geometry_from_with_paint_color(&old),
+                "change {change}"
+            );
+        }
+    }
+
+    #[test]
+    fn plain_color_hover_reuses_geometry_and_invalidates_paint() {
+        let mut doc = crate::html::parse_html(
+            r#"<style>
+            body{margin:0}#row{width:120px;height:40px;color:#123456}
+            #row:hover{color:#b02040}
+            </style><div id=row>Message</div><div id=following>Following</div>"#,
+        );
+        let mut engine = crate::layout::LayoutEngine::new();
+        engine.viewport_h = 300.0;
+        engine.layout(&mut doc, 400.0);
+        let row = find_by_id(&doc.root, "row").unwrap();
+        let rect = row.layout.border_rect;
+        let line_count = row.layout.line_cache.len();
+        let following = find_by_id(&doc.root, "following")
+            .unwrap()
+            .layout
+            .border_rect;
+        for (point, expected) in [
+            ((10.0, 10.0), Color::rgb(176, 32, 64)),
+            ((390.0, 290.0), Color::rgb(18, 52, 86)),
+        ] {
+            engine.reset_layout_call_count();
+            doc.process_mouse_event(crate::dom::HtmlEventType::MouseMove, point, 0);
+            engine.layout(&mut doc, 400.0);
+            assert_eq!(engine.layout_call_count(), 0, "{point:?}");
+            let row = find_by_id(&doc.root, "row").unwrap();
+            assert_eq!(row.layout.border_rect, rect);
+            assert_eq!(row.layout.line_cache.len(), line_count);
+            assert_eq!(row.style.color, expected);
+            assert_eq!(
+                find_by_id(&doc.root, "following")
+                    .unwrap()
+                    .layout
+                    .border_rect,
+                following
+            );
+            assert!(!doc.has_dirty_layout());
+            let list =
+                crate::renderer::display_list_builder::build_display_list(&doc.root, 400.0, 300.0);
+            assert!(list.commands.iter().any(|cmd| matches!(cmd,
+                crate::renderer::display_list::PaintCmd::Text {text, color, ..}
+                    if text.contains("Message") && *color == expected)));
+        }
+    }
+
+    #[test]
+    fn rounded_hover_reuses_geometry_and_restores_query_authored_corners() {
+        for queried_radius in [false, true] {
+            let query = if queried_radius {
+                "@container (min-width:100px){#row{border-radius:12px}}"
+            } else {
+                "@container (min-width:100px){#carousel{--size:20px}}"
+            };
+            let mut doc = crate::html::parse_html(&format!(r#"<style>
+                body{{margin:0}}#panel{{container-type:inline-size;width:200px}}
+                #row{{width:120px;height:40px;overflow:hidden;background:red}}
+                #row:hover{{border-radius:20px 10px / 15px 5px}}
+                #carousel{{--size:10px}}
+                {query}
+                </style><div id=panel><div id=row>Message</div>
+                <div id=carousel>Carousel</div></div>"#));
+            let mut engine = crate::layout::LayoutEngine::new();
+            engine.viewport_h = 300.0;
+            engine.layout(&mut doc, 400.0);
+            let rect = find_by_id(&doc.root, "row").unwrap().layout.border_rect;
+            for hovered in [true, false, true] {
+                engine.reset_layout_call_count();
+                let point = if hovered { (30.0, 20.0) } else { (390.0, 290.0) };
+                doc.process_mouse_event(crate::dom::HtmlEventType::MouseMove, point, 0);
+                engine.layout(&mut doc, 400.0);
+                assert_eq!(engine.layout_call_count(), 0, "hover={hovered} query={queried_radius}");
+                let row = find_by_id(&doc.root, "row").unwrap();
+                assert_eq!(row.layout.border_rect, rect);
+                assert_eq!(row.style.border_radius, if hovered { CssLength::Px(20.0) }
+                    else if queried_radius { CssLength::Px(12.0) } else { CssLength::Zero });
+                assert!(!doc.has_dirty_layout());
+                let list = crate::renderer::display_list_builder::build_display_list(
+                    &doc.root, 400.0, 300.0);
+                assert!(list.commands.iter().any(|cmd| matches!(cmd,
+                    crate::renderer::display_list::PaintCmd::FillRect {radius, ..}
+                    if radius[0] == if hovered { 20.0 } else if queried_radius { 12.0 } else { 0.0 })));
+            }
+        }
+    }
+
+    #[test]
+    fn mixed_inline_hover_retains_fragments_and_refreshes_live_text_paint() {
+        let html = r#"<style>body{margin:0}#row{width:250px;color:black}
+            #row:hover{color:red;background:yellow}#local{color:blue}
+            </style><div id=row><span id=title>Inherited headline</span>
+            <span id=local>Local color</span><div id=footer>Block footer</div></div>"#;
+        let mut doc = crate::parse_html(html);
+        let mut reference = crate::parse_html(html);
+        let mut engine = crate::layout::LayoutEngine::new();
+        let mut full = crate::layout::LayoutEngine::new();
+        engine.viewport_h = 300.0;
+        full.viewport_h = 300.0;
+        engine.layout(&mut doc, 400.0);
+        full.layout(&mut reference, 400.0);
+        let fragment = find_by_id(&doc.root, "row").unwrap().children.iter()
+            .find(|node| node.tag == "anonymous-block").unwrap();
+        let lines = fragment.layout.line_cache.as_ptr();
+        let runs = fragment.layout.inline_runs.as_ptr();
+        assert!(!fragment.layout.inline_runs.is_empty());
+        for hovered in [true, false, true] {
+            let point = if hovered { (10.0, 10.0) } else { (390.0, 290.0) };
+            doc.process_mouse_event(crate::dom::HtmlEventType::MouseMove, point, 0);
+            reference.process_mouse_event(crate::dom::HtmlEventType::MouseMove, point, 0);
+            engine.reset_layout_call_count();
+            engine.layout(&mut doc, 400.0);
+            full.invalidate_cascade();
+            full.layout(&mut reference, 400.0);
+            assert_eq!(engine.layout_call_count(), 0, "hover={hovered}");
+            let fragment = find_by_id(&doc.root, "row").unwrap().children.iter()
+                .find(|node| node.tag == "anonymous-block").unwrap();
+            assert_eq!(fragment.layout.line_cache.as_ptr(), lines);
+            assert_eq!(fragment.layout.inline_runs.as_ptr(), runs);
+            for name in ["row", "title", "local", "footer"] {
+                let actual = find_by_id(&doc.root, name).unwrap();
+                let expected = find_by_id(&reference.root, name).unwrap();
+                assert_eq!(actual.style.as_ref(), expected.style.as_ref(), "{name}");
+                assert_eq!(actual.layout.border_rect, expected.layout.border_rect, "{name}");
+            }
+            let list = crate::renderer::display_list_builder::build_display_list(&doc.root, 400.0, 300.0);
+            assert!(list.commands.iter().any(|cmd| matches!(cmd,
+                crate::renderer::display_list::PaintCmd::Text {text, color, ..}
+                    if text.contains("Inherited headline") && *color == if hovered {
+                        Color::rgb(255, 0, 0)
+                    } else { Color::rgb(0, 0, 0) })));
+            assert!(list.commands.iter().any(|cmd| matches!(cmd,
+                crate::renderer::display_list::PaintCmd::Text {text, color, ..}
+                    if text.contains("Local color") && *color == Color::rgb(0, 0, 255))));
+        }
+    }
+
+    #[test]
+    fn mixed_inline_hover_custom_heading_retains_measured_fragments() {
+        let html = r#"<style>body{margin:0}#row{width:250px;color:black}
+            h3:hover{color:red}h3{margin:0}</style><div id=row>
+            <bsp-headline><h3 id=title><a style='color:inherit;text-decoration:none'>Inherited headline</a></h3></bsp-headline>
+            <div id=footer>Block footer</div><span id=tail>Untouched tail</span></div>"#;
+        let mut doc = crate::parse_html(html);
+        let mut reference = crate::parse_html(html);
+        let mut engine = crate::layout::LayoutEngine::new();
+        let mut full = crate::layout::LayoutEngine::new();
+        engine.viewport_h = 300.0;
+        full.viewport_h = 300.0;
+        engine.layout(&mut doc, 400.0);
+        full.layout(&mut reference, 400.0);
+        let fragment = find_by_id(&doc.root, "row").unwrap().children.iter()
+            .find(|node| node.tag == "anonymous-block").unwrap();
+        let lines = fragment.layout.line_cache.as_ptr();
+        let runs = fragment.layout.inline_runs.as_ptr();
+        let clean = find_by_id(&doc.root, "row").unwrap().children.iter()
+            .filter(|node| node.tag == "anonymous-block").last().unwrap();
+        let clean_style = clean.style.clone();
+        let clean_runs = clean.layout.inline_runs.as_ptr();
+        for hovered in [true, false, true] {
+            let point = if hovered { (10.0, 10.0) } else { (390.0, 290.0) };
+            doc.process_mouse_event(crate::dom::HtmlEventType::MouseMove, point, 0);
+            reference.process_mouse_event(crate::dom::HtmlEventType::MouseMove, point, 0);
+            engine.reset_layout_call_count();
+            engine.layout(&mut doc, 400.0);
+            full.invalidate_cascade();
+            full.layout(&mut reference, 400.0);
+            assert_eq!(engine.layout_call_count(), 0, "hover={hovered}");
+            let fragment = find_by_id(&doc.root, "row").unwrap().children.iter()
+                .find(|node| node.tag == "anonymous-block").unwrap();
+            assert_eq!(fragment.layout.line_cache.as_ptr(), lines);
+            assert_eq!(fragment.layout.inline_runs.as_ptr(), runs);
+            let clean = find_by_id(&doc.root, "row").unwrap().children.iter()
+                .filter(|node| node.tag == "anonymous-block").last().unwrap();
+            assert!(std::sync::Arc::ptr_eq(&clean.style, &clean_style));
+            assert_eq!(clean.layout.inline_runs.as_ptr(), clean_runs);
+            for name in ["row", "title", "footer", "tail"] {
+                let actual = find_by_id(&doc.root, name).unwrap();
+                let expected = find_by_id(&reference.root, name).unwrap();
+                assert_eq!(actual.layout.border_rect, expected.layout.border_rect, "{name}");
+                assert_eq!(actual.style.as_ref(), expected.style.as_ref(), "{name}");
+            }
+            let list = crate::renderer::display_list_builder::build_display_list(&doc.root, 400.0, 300.0);
+            assert!(list.commands.iter().any(|cmd| matches!(cmd,
+                crate::renderer::display_list::PaintCmd::Text {text, color, ..}
+                    if text.contains("Inherited headline") && *color == if hovered {
+                        Color::rgb(255, 0, 0)
+                    } else { Color::rgb(0, 0, 0) })));
+        }
+    }
+
+    #[test]
+    fn mixed_inline_hover_decorated_runs_keep_current_underline_color() {
+        for footer in ["", "<div>Block footer</div>"] {
+            for fixed_color in [false, true] {
+                let decoration_color = if fixed_color { "text-decoration-color:blue" } else { "" };
+                let html = format!(r#"<style>body{{margin:0}}#row{{width:250px;color:black}}
+                    #row:hover{{color:red}}a{{color:inherit;text-decoration:underline;{decoration_color}}}
+                    </style><div id=row><a><span>Decorated headline</span></a>{footer}</div>"#);
+                let mut doc = crate::parse_html(&html);
+                let mut reference = crate::parse_html(&html);
+                let mut engine = crate::layout::LayoutEngine::new();
+                let mut full = crate::layout::LayoutEngine::new();
+                engine.viewport_h = 300.0;
+                full.viewport_h = 300.0;
+                engine.layout(&mut doc, 400.0);
+                full.layout(&mut reference, 400.0);
+                for hovered in [true, false] {
+                    let point = if hovered { (10.0, 10.0) } else { (390.0, 290.0) };
+                    doc.process_mouse_event(crate::dom::HtmlEventType::MouseMove, point, 0);
+                    reference.process_mouse_event(crate::dom::HtmlEventType::MouseMove, point, 0);
+                    engine.reset_layout_call_count();
+                    engine.layout(&mut doc, 400.0);
+                    full.invalidate_cascade();
+                    full.layout(&mut reference, 400.0);
+                    let paint = |root: &WebCore| {
+                        crate::renderer::display_list_builder::build_display_list(root, 400.0, 300.0)
+                            .commands.into_iter().filter_map(|cmd| match cmd {
+                                crate::renderer::display_list::PaintCmd::Text {text, color, decoration, ..}
+                                    if text.contains("Decorated headline") => Some((color, decoration.color)),
+                                _ => None,
+                            }).collect::<Vec<_>>()
+                    };
+                    let actual = paint(&doc.root);
+                    assert!(!actual.is_empty());
+                    assert_eq!(actual, paint(&reference.root), "hover={hovered}");
+                    if footer.is_empty() && fixed_color {
+                        assert_eq!(engine.layout_call_count(), 0, "unchanged underline color is paint-only");
+                    }
+                    if !fixed_color {
+                        assert!(engine.layout_call_count() > 0, "cached underline color must refresh");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn mixed_inline_hover_layout_changes_keep_full_geometry_fallback() {
+        for rule in ["font-size:24px", "width:100px", "display:flex", "line-height:2"] {
+            let html = format!(r#"<style>body{{margin:0}}#row{{width:250px}}
+                #row:hover{{{rule}}}</style><div id=row><span id=title>A wrapping headline with several words</span>
+                <div id=footer>Block footer</div></div>"#);
+            let mut doc = crate::parse_html(&html);
+            let mut reference = crate::parse_html(&html);
+            let mut engine = crate::layout::LayoutEngine::new();
+            let mut full = crate::layout::LayoutEngine::new();
+            engine.viewport_h = 300.0;
+            full.viewport_h = 300.0;
+            engine.layout(&mut doc, 400.0);
+            full.layout(&mut reference, 400.0);
+            for hovered in [true, false] {
+                let point = if hovered { (10.0, 10.0) } else { (390.0, 290.0) };
+                doc.process_mouse_event(crate::dom::HtmlEventType::MouseMove, point, 0);
+                reference.process_mouse_event(crate::dom::HtmlEventType::MouseMove, point, 0);
+                engine.reset_layout_call_count();
+                engine.layout(&mut doc, 400.0);
+                full.invalidate_cascade();
+                full.layout(&mut reference, 400.0);
+                assert!(engine.layout_call_count() > 0, "{rule}, hover={hovered}");
+                for name in ["row", "title", "footer"] {
+                    let actual = find_by_id(&doc.root, name).unwrap();
+                    let expected = find_by_id(&reference.root, name).unwrap();
+                    assert_eq!(actual.layout.border_rect, expected.layout.border_rect, "{rule}: {name}");
+                    assert_eq!(actual.style.as_ref(), expected.style.as_ref(), "{rule}: {name}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn rounded_shape_float_hover_still_reflows_adjacent_text() {
+        let html = r#"<style>body{margin:0;width:200px}
+            #shape{float:left;width:100px;height:100px;shape-outside:border-box}
+            #shape:hover{border-radius:50px}#text{font:14px monospace;line-height:20px}
+            </style><div id=shape></div><div id=text>One two three four five six seven
+            eight nine ten eleven twelve thirteen fourteen fifteen sixteen.</div>"#;
+        let mut doc = crate::parse_html(html);
+        let mut engine = crate::layout::LayoutEngine::new();
+        engine.viewport_h = 300.0;
+        engine.layout(&mut doc, 400.0);
+        engine.reset_layout_call_count();
+        doc.process_mouse_event(crate::dom::HtmlEventType::MouseMove, (50.0, 50.0), 0);
+        engine.layout(&mut doc, 400.0);
+        assert!(engine.layout_call_count() > 0);
+        let mut reference = crate::parse_html(html);
+        let mut full = crate::layout::LayoutEngine::new();
+        full.viewport_h = 300.0;
+        full.layout(&mut reference, 400.0);
+        reference.process_mouse_event(crate::dom::HtmlEventType::MouseMove, (50.0, 50.0), 0);
+        full.invalidate_cascade();
+        full.layout(&mut reference, 400.0);
+        let actual = find_by_id(&doc.root, "text").unwrap();
+        let expected = find_by_id(&reference.root, "text").unwrap();
+        assert_eq!(actual.layout.border_rect, expected.layout.border_rect);
+        assert_eq!(format!("{:?}", actual.layout.line_cache),
+            format!("{:?}", expected.layout.line_cache));
+    }
+
+    #[test]
+    fn inherited_current_color_hover_updates_background_border_and_pseudo_text() {
+        let mut doc = crate::html::parse_html(
+            r#"<style>
+            body{margin:0}#row{width:120px;height:80px;color:#123456}
+            #row:hover{color:#b02040}#row::before{content:"Generated";display:block}
+            #row::after{content:"Trailing";display:block}
+            #swatch{width:20px;height:20px;background:currentColor;border:2px solid currentColor}
+            </style><div id=row><div id=swatch></div></div>"#,
+        );
+        let mut engine = crate::layout::LayoutEngine::new();
+        engine.viewport_h = 300.0;
+        engine.layout(&mut doc, 400.0);
+        let rect = find_by_id(&doc.root, "swatch").unwrap().layout.border_rect;
+        for (point, expected) in [
+            ((10.0, 10.0), Color::rgb(176, 32, 64)),
+            ((390.0, 290.0), Color::rgb(18, 52, 86)),
+        ] {
+            engine.reset_layout_call_count();
+            doc.process_mouse_event(crate::dom::HtmlEventType::MouseMove, point, 0);
+            engine.layout(&mut doc, 400.0);
+            assert_eq!(engine.layout_call_count(), 0, "{point:?}");
+            let swatch = find_by_id(&doc.root, "swatch").unwrap();
+            assert_eq!(swatch.layout.border_rect, rect);
+            assert_eq!(swatch.style.background_color, expected);
+            assert_eq!(swatch.style.border_top_color, expected);
+            let list =
+                crate::renderer::display_list_builder::build_display_list(&doc.root, 400.0, 300.0);
+            assert!(list.commands.iter().any(|cmd| matches!(cmd,
+                crate::renderer::display_list::PaintCmd::FillRect {color, ..} if *color == expected)));
+            assert!(list.commands.iter().any(|cmd| matches!(cmd,
+                crate::renderer::display_list::PaintCmd::Border {colors, ..}
+                    if colors.iter().all(|color| *color == expected))));
+            assert!(list.commands.iter().any(|cmd| matches!(cmd,
+                crate::renderer::display_list::PaintCmd::Text {text, color, ..}
+                    if text.contains("Generated") && *color == expected)));
+            assert!(list.commands.iter().any(|cmd| matches!(cmd,
+                crate::renderer::display_list::PaintCmd::Text {text, color, ..}
+                    if text.contains("Trailing") && *color == expected)));
+        }
+    }
+
+    #[test]
+    fn source_owned_generated_runs_refresh_paint_without_losing_metrics() {
+        for pseudo in ["before", "after"] {
+            let mut root = WebCore::new("div");
+            let mut source = ComputedStyle::default();
+            source.display = Display::Block;
+            source.color = Color::rgb(255, 0, 0);
+            let root_style = std::sync::Arc::make_mut(&mut root.style);
+            if pseudo == "before" {
+                root_style.before_content = "Badge".into();
+                root_style.before_style = Some(Box::new(source.clone()));
+            } else {
+                root_style.after_content = "Badge".into();
+                root_style.after_style = Some(Box::new(source.clone()));
+            }
+            crate::css::cascade::build_pseudo_element_boxes(&mut root);
+            for (offset, length, style) in [(0, 2, source.clone()), (2, 3, source.clone())] {
+                root.children[0].layout.inline_runs.push(InlineRun {
+                    text_offset: offset,
+                    length,
+                    style,
+                    path: vec![0],
+                    metrics: Some(InlineRunMetrics {
+                        font_size: 16.0,
+                        ascent: 12.0,
+                        line_height: 20.0,
+                        letter_spacing: 0.0, word_spacing: 0.0,
+                    }),
+                });
+            }
+            for color in [Color::rgb(0, 0, 255), Color::rgb(255, 0, 0)] {
+                let root_style = std::sync::Arc::make_mut(&mut root.style);
+                if pseudo == "before" {
+                    root_style.before_content = "Badge".into();
+                    root_style.before_style.as_mut().unwrap().color = color;
+                } else {
+                    root_style.after_content = "Badge".into();
+                    root_style.after_style.as_mut().unwrap().color = color;
+                }
+                crate::css::cascade::build_pseudo_element_boxes(&mut root);
+                let runs = &root.children[0].layout.inline_runs;
+                assert_eq!(runs.len(), 2);
+                assert_eq!(runs[0].style.color, color);
+                assert_eq!(runs[1].style.color, color);
+                for (index, run) in runs.iter().enumerate() {
+                    assert_eq!(run.text_offset, if index == 0 { 0 } else { 2 });
+                    assert_eq!(run.length, if index == 0 { 2 } else { 3 });
+                    assert_eq!(run.path, vec![0]);
+                    let metrics = run.metrics.unwrap();
+                    assert_eq!(
+                        (metrics.font_size, metrics.ascent, metrics.line_height),
+                        (16.0, 12.0, 20.0)
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn same_valued_local_generated_run_overrides_require_fresh_layout() {
+        for pseudo in ["before", "after"] {
+            for local_kind in 0..4 {
+                let mut root = WebCore::new("div");
+                let mut source = ComputedStyle::default();
+                source.display = Display::Block;
+                source.color = Color::rgb(255, 0, 0);
+                let mut local = ComputedStyle::default();
+                crate::css::apply_property(&mut local, "color", "red");
+                match local_kind {
+                    1 => source.first_line_style = Some(Box::new(local.clone())),
+                    2 => source.first_letter_style = Some(Box::new(local.clone())),
+                    3 => crate::css::apply_property(&mut source, "color", "red"),
+                    _ => {}
+                }
+                let root_style = std::sync::Arc::make_mut(&mut root.style);
+                if pseudo == "before" {
+                    root_style.before_content = "Badge".into();
+                    root_style.before_style = Some(Box::new(source.clone()));
+                } else {
+                    root_style.after_content = "Badge".into();
+                    root_style.after_style = Some(Box::new(source.clone()));
+                }
+                crate::css::cascade::build_pseudo_element_boxes(&mut root);
+                let mut run_style = source.clone();
+                if local_kind == 0 {
+                    crate::css::apply_property(&mut run_style, "color", "red");
+                }
+                assert_eq!(run_style.color, source.color);
+                root.children[0].layout.inline_runs.push(InlineRun {
+                    text_offset: 0,
+                    length: 5,
+                    style: run_style,
+                    path: vec![0],
+                    metrics: Some(InlineRunMetrics {
+                        font_size: 16.0,
+                        ascent: 12.0,
+                        line_height: 20.0,
+                        letter_spacing: 0.0, word_spacing: 0.0,
+                    }),
+                });
+                let root_style = std::sync::Arc::make_mut(&mut root.style);
+                let source = if pseudo == "before" {
+                    root_style.before_content = "Badge".into();
+                    root_style.before_style.as_mut().unwrap()
+                } else {
+                    root_style.after_content = "Badge".into();
+                    root_style.after_style.as_mut().unwrap()
+                };
+                source.color = Color::rgb(0, 0, 255);
+                crate::css::cascade::build_pseudo_element_boxes(&mut root);
+                let generated = &root.children[0];
+                assert!(
+                    generated.layout.inline_runs.is_empty(),
+                    "::{pseudo} local_kind={local_kind} must rebuild ambiguous run styles"
+                );
+                assert!(generated.layout.layout_dirty);
+                if local_kind == 1 {
+                    assert_eq!(generated.style.first_line_style.as_deref(), Some(&local));
+                } else if local_kind == 2 {
+                    assert_eq!(generated.style.first_letter_style.as_deref(), Some(&local));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn generated_pseudo_content_and_font_hover_still_reflow() {
+        for pseudo in ["before", "after"] {
+            for change in ["content:\"Longer badge\"", "font-size:30px"] {
+                let mut doc = crate::html::parse_html(&format!(
+                    "<style>body{{margin:0}}#row{{width:200px;height:100px;color:red}}#row:hover{{color:blue}}#row::{pseudo}{{content:\"Badge\";display:block;font-size:16px}}#row:hover::{pseudo}{{{change}}}</style><div id=row></div>"
+                ));
+                let mut engine = crate::layout::LayoutEngine::new();
+                engine.viewport_h = 300.0;
+                engine.layout(&mut doc, 400.0);
+                for (point, hovered) in [((10.0, 60.0), true), ((390.0, 290.0), false)] {
+                    engine.reset_layout_call_count();
+                    doc.process_mouse_event(crate::dom::HtmlEventType::MouseMove, point, 0);
+                    engine.layout(&mut doc, 400.0);
+                    assert!(
+                        engine.layout_call_count() > 0,
+                        "::{pseudo} {change} {point:?}"
+                    );
+                    let tag = format!("::{pseudo}");
+                    let generated = find_box(&doc.root, &|node| node.tag == tag).unwrap();
+                    let expected_text = if hovered && change.starts_with("content") {
+                        "Longer badge"
+                    } else {
+                        "Badge"
+                    };
+                    assert_eq!(generated.text, expected_text);
+                    let expected_font = if hovered && change.starts_with("font-size") {
+                        30.0
+                    } else {
+                        16.0
+                    };
+                    assert_eq!(generated.style.font_size, CssLength::Px(expected_font));
+                    assert!(!generated.layout.line_cache.is_empty());
+                    let list = crate::renderer::display_list_builder::build_display_list(
+                        &doc.root, 400.0, 300.0,
+                    );
+                    assert!(
+                        list.commands.iter().any(|cmd| matches!(cmd,
+                        crate::renderer::display_list::PaintCmd::Text {text, ..}
+                            if text.contains(expected_text))),
+                        "::{pseudo} {change}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn container_style_query_classification_uses_function_tokens() {
+        for (condition, expected) in [
+            ("panel (min-width:150px)", false),
+            ("style(color:blue)", true),
+            ("panel (width > 150px) and STYLE(color:blue)", true),
+            (r"not (st\79 le(color:blue))", true),
+            (r"panel (width > 150px) or (\73 tyle(color:blue))", true),
+            (r#"(unknown: "style(color:blue)")"#, false),
+            ("(min-width:150px) /* style(color:blue) */", false),
+        ] {
+            for nested in [false, true] {
+                let mut sheet = crate::css::Stylesheet::default();
+                let mut rule = crate::css::CssRule::default();
+                if nested {
+                    rule.container_condition = "panel (min-width:150px)".into();
+                    rule.nested_container_conditions.push(condition.into());
+                } else {
+                    rule.container_condition = condition.into();
+                }
+                sheet.rules.push(rule);
+                assert_eq!(
+                    crate::css::has_container_style_queries(&sheet),
+                    expected,
+                    "condition={condition:?} nested={nested}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn size_only_container_queries_allow_color_hover_geometry_reuse() {
+        let mut doc = crate::html::parse_html(
+            r#"<style>
+            body{margin:0}#row{width:120px;height:40px;color:red}#row:hover{color:blue}
+            #outer{width:200px;height:100px;container-type:inline-size;container-name:panel}
+            #target{width:20px;height:10px}
+            @container panel (min-width:150px){#target{width:80px}}
+            </style><div id=row>Message</div><div id=outer><div id=target></div></div>"#,
+        );
+        assert!(!crate::css::has_container_style_queries(&doc.stylesheet));
+        let mut engine = crate::layout::LayoutEngine::new();
+        engine.viewport_h = 300.0;
+        engine.layout(&mut doc, 400.0);
+        let rect = find_by_id(&doc.root, "target").unwrap().layout.border_rect;
+        assert_eq!(
+            find_by_id(&doc.root, "target")
+                .unwrap()
+                .layout
+                .content_rect
+                .w,
+            80.0
+        );
+        for (point, expected) in [
+            ((10.0, 30.0), Color::rgb(0, 0, 255)),
+            ((390.0, 290.0), Color::rgb(255, 0, 0)),
+        ] {
+            engine.reset_layout_call_count();
+            doc.process_mouse_event(crate::dom::HtmlEventType::MouseMove, point, 0);
+            engine.layout(&mut doc, 400.0);
+            assert_eq!(engine.layout_call_count(), 0, "{point:?}");
+            let target = find_by_id(&doc.root, "target").unwrap();
+            assert_eq!(target.layout.border_rect, rect);
+            assert_eq!(find_by_id(&doc.root, "row").unwrap().style.color, expected);
+            let list =
+                crate::renderer::display_list_builder::build_display_list(&doc.root, 400.0, 300.0);
+            assert!(list.commands.iter().any(|cmd| matches!(cmd,
+                crate::renderer::display_list::PaintCmd::Text {text, color, ..}
+                    if text.contains("Message") && *color == expected)));
+        }
+    }
+
+    #[test]
+    fn unrelated_container_paint_rules_do_not_veto_color_hover_reuse() {
+        for rule in [
+            "@container panel (min-width:150px){#target{background-color:green}}",
+            "@container style(color:red){#unused{background-color:green}}",
+        ] {
+            let mut doc = crate::html::parse_html(&format!(
+                "<style>body{{margin:0}}#row{{width:120px;height:40px;color:red}}#row:hover{{color:blue}}#outer{{width:200px;height:100px;container-type:inline-size;container-name:panel}}#target{{width:40px;height:20px}}{rule}</style><div id=row>Message</div><div id=outer><div id=target></div></div>"
+            ));
+            let mut engine = crate::layout::LayoutEngine::new();
+            engine.viewport_h = 300.0;
+            engine.layout(&mut doc, 400.0);
+            let rect = find_by_id(&doc.root, "target").unwrap().layout.border_rect;
+            let paint = find_by_id(&doc.root, "target")
+                .unwrap()
+                .style
+                .background_color;
+            for (point, expected) in [
+                ((10.0, 30.0), Color::rgb(0, 0, 255)),
+                ((390.0, 290.0), Color::rgb(255, 0, 0)),
+            ] {
+                engine.reset_layout_call_count();
+                doc.process_mouse_event(crate::dom::HtmlEventType::MouseMove, point, 0);
+                engine.layout(&mut doc, 400.0);
+                assert_eq!(engine.layout_call_count(), 0, "{rule} {point:?}");
+                assert!(!doc.has_dirty_layout());
+                let target = find_by_id(&doc.root, "target").unwrap();
+                assert_eq!(target.layout.border_rect, rect);
+                assert_eq!(target.style.background_color, paint);
+                let list = crate::renderer::display_list_builder::build_display_list(
+                    &doc.root, 400.0, 300.0,
+                );
+                assert!(list.commands.iter().any(|cmd| matches!(cmd,
+                    crate::renderer::display_list::PaintCmd::Text {text, color, ..}
+                        if text.contains("Message") && *color == expected)));
+            }
+        }
+    }
+
+    #[test]
+    fn retained_style_query_paint_chain_replays_on_hover_and_leave() {
+        let mut doc = crate::html::parse_html(
+            r#"<style>body{margin:0}
+            #outer{width:200px;height:100px;color:red}#outer:hover{color:blue}
+            #a,#b{width:40px;height:20px;background:transparent}
+            @container style(color:blue){#a{background-color:blue}}
+            @container style(background-color:blue){#b{background-color:red}}
+            </style><div id=outer><div id=a><div id=b></div></div></div>"#,
+        );
+        let mut engine = crate::layout::LayoutEngine::new();
+        engine.viewport_h = 300.0;
+        engine.layout(&mut doc, 400.0);
+        for (point, a_color, b_color) in [
+            ((10.0, 60.0), Color::rgb(0, 0, 255), Color::rgb(255, 0, 0)),
+            ((390.0, 290.0), Color::TRANSPARENT, Color::TRANSPARENT),
+            ((10.0, 60.0), Color::rgb(0, 0, 255), Color::rgb(255, 0, 0)),
+        ] {
+            engine.reset_layout_call_count();
+            doc.process_mouse_event(crate::dom::HtmlEventType::MouseMove, point, 0);
+            engine.layout(&mut doc, 400.0);
+            assert_eq!(engine.layout_call_count(), 0, "{point:?}");
+            assert_eq!(
+                find_by_id(&doc.root, "a").unwrap().style.background_color,
+                a_color
+            );
+            assert_eq!(
+                find_by_id(&doc.root, "b").unwrap().style.background_color,
+                b_color
+            );
+            assert!(!doc.has_dirty_layout());
+        }
+    }
+
+    #[test]
+    fn retained_query_replay_restores_base_styles_before_geometry_fallback() {
+        let mut doc = crate::html::parse_html(
+            r#"<style>body{margin:0}
+            #outer{width:200px;height:100px;color:red}#outer:hover{color:blue}
+            #target{width:20px;height:30px;container-type:inline-size;container-name:inner}
+            #leaf{width:40px;height:10px}
+            @container style(color:blue){#target{width:80px}}
+            @container inner (max-width:50px){#leaf{width:10px}}
+            </style><div id=outer><div id=target><div id=leaf></div></div></div>"#,
+        );
+        let mut engine = crate::layout::LayoutEngine::new();
+        engine.viewport_h = 300.0;
+        engine.layout(&mut doc, 400.0);
+        for (point, target_width, leaf_width) in [
+            ((10.0, 60.0), 80.0, 40.0),
+            ((390.0, 290.0), 20.0, 10.0),
+            ((10.0, 60.0), 80.0, 40.0),
+        ] {
+            engine.reset_layout_call_count();
+            doc.process_mouse_event(crate::dom::HtmlEventType::MouseMove, point, 0);
+            engine.layout(&mut doc, 400.0);
+            assert!(engine.layout_call_count() > 0, "{point:?}");
+            assert_eq!(
+                find_by_id(&doc.root, "target")
+                    .unwrap()
+                    .layout
+                    .content_rect
+                    .w,
+                target_width
+            );
+            assert_eq!(
+                find_by_id(&doc.root, "leaf").unwrap().layout.content_rect.w,
+                leaf_width
+            );
+        }
+    }
+
+    #[test]
+    fn size_only_query_hover_selectors_still_change_geometry() {
+        let mut doc = crate::html::parse_html(
+            r#"<style>body{margin:0}
+            #outer{width:200px;height:100px;container-type:inline-size;color:red}
+            #outer:hover{color:blue}#target{width:20px;height:10px}
+            @container (min-width:150px){#outer:hover #target{width:80px}}
+            </style><div id=outer><div id=target></div></div>"#,
+        );
+        assert!(!crate::css::has_container_style_queries(&doc.stylesheet));
+        assert!(crate::css::container_rules_require_color_replay(
+            &doc.stylesheet
+        ));
+        let mut engine = crate::layout::LayoutEngine::new();
+        engine.viewport_h = 300.0;
+        engine.layout(&mut doc, 400.0);
+        for (point, expected) in [((10.0, 30.0), 80.0), ((390.0, 290.0), 20.0)] {
+            engine.reset_layout_call_count();
+            doc.process_mouse_event(crate::dom::HtmlEventType::MouseMove, point, 0);
+            engine.layout(&mut doc, 400.0);
+            assert!(engine.layout_call_count() > 0, "{point:?}");
+            assert_eq!(
+                find_by_id(&doc.root, "target")
+                    .unwrap()
+                    .layout
+                    .content_rect
+                    .w,
+                expected,
+                "{point:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn size_only_query_color_survives_inherited_hover_recascade() {
+        for declaration in ["color:green", "color:green!important"] {
+            let mut doc = crate::html::parse_html(&format!(
+                "<style>body{{margin:0}}#outer{{width:200px;height:100px;container-type:inline-size;color:red}}#outer:hover{{color:blue}}@container (min-width:150px){{#target{{{declaration}}}}}</style><div id=outer><div id=target>Message</div></div>"
+            ));
+            assert!(crate::css::container_rules_require_color_replay(
+                &doc.stylesheet
+            ));
+            let mut engine = crate::layout::LayoutEngine::new();
+            engine.viewport_h = 300.0;
+            engine.layout(&mut doc, 400.0);
+            for point in [(10.0, 30.0), (390.0, 290.0)] {
+                engine.reset_layout_call_count();
+                doc.process_mouse_event(crate::dom::HtmlEventType::MouseMove, point, 0);
+                engine.layout(&mut doc, 400.0);
+                assert!(engine.layout_call_count() > 0, "{declaration} {point:?}");
+                assert_eq!(
+                    find_by_id(&doc.root, "target").unwrap().style.color,
+                    Color::rgb(0, 128, 0),
+                    "{declaration} {point:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn container_paint_replay_guard_covers_shorthands_and_both_tiers() {
+        for property in [
+            "all",
+            "color",
+            "background",
+            "background-color",
+            "background-image",
+            "background-size",
+            "background-repeat",
+            "background-position",
+            "background-position-x",
+            "background-position-y",
+            "background-attachment",
+            "background-origin",
+            "background-clip",
+            "background-blend-mode",
+            "box-shadow",
+            "z-index",
+            "opacity",
+            "cursor",
+            "border",
+            "border-color",
+            "border-top",
+            "border-right-color",
+            "border-bottom-color",
+            "border-left-color",
+            "border-block",
+            "border-inline",
+            "border-block-color",
+            "border-inline-color",
+            "border-block-start-color",
+            "border-inline-end-color",
+            "outline",
+            "outline-width",
+            "outline-style",
+            "outline-color",
+            "outline-offset",
+            "fill",
+            "stroke",
+            "text-decoration",
+            "text-decoration-color",
+            "accent-color",
+        ] {
+            for important in [false, true] {
+                let mut sheet = crate::css::Stylesheet::default();
+                let mut rule = crate::css::CssRule::default();
+                rule.container_condition = "(min-width:150px)".into();
+                let tier = if important {
+                    &mut rule.important_declarations
+                } else {
+                    &mut rule.declarations
+                };
+                tier.insert(property.into(), "initial".into());
+                sheet.rules.push(rule);
+                assert!(
+                    crate::css::container_rules_require_color_replay(&sheet),
+                    "{property} important={important}"
+                );
+            }
+        }
+        for property in [
+            "width",
+            "height",
+            "min-width",
+            "max-height",
+            "padding",
+            "margin",
+        ] {
+            let mut sheet = crate::css::Stylesheet::default();
+            let mut rule = crate::css::CssRule::default();
+            rule.container_condition = "(min-width:150px)".into();
+            rule.declarations.insert(property.into(), "20px".into());
+            sheet.rules.push(rule);
+            assert!(
+                !crate::css::container_rules_require_color_replay(&sheet),
+                "{property}"
+            );
+        }
+    }
+
+    #[test]
+    fn inherited_color_hover_restores_container_background_and_border_paint() {
+        for declaration in [
+            "background-color:green",
+            "background:green!important",
+            "border-color:currentColor",
+            "border:2px solid currentColor!important",
+        ] {
+            let border = declaration.starts_with("border");
+            let mut doc = crate::html::parse_html(&format!(
+                "<style>body{{margin:0}}#outer{{width:200px;height:100px;container-type:inline-size;color:red}}#outer:hover{{color:blue}}#target{{width:40px;height:20px;background:transparent;border:2px solid red}}@container (min-width:150px){{#target{{{declaration}}}}}</style><div id=outer><div id=target>Message</div></div>"
+            ));
+            assert!(crate::css::container_rules_require_color_replay(
+                &doc.stylesheet
+            ));
+            let mut engine = crate::layout::LayoutEngine::new();
+            engine.viewport_h = 300.0;
+            engine.layout(&mut doc, 400.0);
+            let rect = find_by_id(&doc.root, "target").unwrap().layout.border_rect;
+            if border {
+                let style = &find_by_id(&doc.root, "target").unwrap().style;
+                assert_eq!(
+                    style.border_top_color,
+                    Color::rgb(255, 0, 0),
+                    "initial {declaration}"
+                );
+                assert_eq!(
+                    style.border_right_color,
+                    Color::rgb(255, 0, 0),
+                    "initial {declaration}"
+                );
+                assert_eq!(
+                    style.border_bottom_color,
+                    Color::rgb(255, 0, 0),
+                    "initial {declaration}"
+                );
+                assert_eq!(
+                    style.border_left_color,
+                    Color::rgb(255, 0, 0),
+                    "initial {declaration}"
+                );
+            } else {
+                assert_eq!(
+                    find_by_id(&doc.root, "target")
+                        .unwrap()
+                        .style
+                        .background_color,
+                    Color::rgb(0, 128, 0),
+                    "initial {declaration}"
+                );
+            }
+            for (point, expected_color) in [
+                ((10.0, 40.0), Color::rgb(0, 0, 255)),
+                ((390.0, 290.0), Color::rgb(255, 0, 0)),
+            ] {
+                engine.reset_layout_call_count();
+                doc.process_mouse_event(crate::dom::HtmlEventType::MouseMove, point, 0);
+                engine.layout(&mut doc, 400.0);
+                if declaration == "background-color:green" {
+                    assert_eq!(engine.layout_call_count(), 0, "{declaration} {point:?}");
+                }
+                let target = find_by_id(&doc.root, "target").unwrap();
+                assert_eq!(target.layout.border_rect, rect, "{declaration}");
+                assert_eq!(target.style.color, expected_color, "{declaration}");
+                let list = crate::renderer::display_list_builder::build_display_list(
+                    &doc.root, 400.0, 300.0,
+                );
+                if border {
+                    assert_eq!(
+                        target.style.border_top_color, expected_color,
+                        "{declaration}"
+                    );
+                    assert_eq!(
+                        target.style.border_right_color, expected_color,
+                        "{declaration}"
+                    );
+                    assert_eq!(
+                        target.style.border_bottom_color, expected_color,
+                        "{declaration}"
+                    );
+                    assert_eq!(
+                        target.style.border_left_color, expected_color,
+                        "{declaration}"
+                    );
+                    assert!(
+                        list.commands.iter().any(|cmd| matches!(cmd,
+                        crate::renderer::display_list::PaintCmd::Border {colors, ..}
+                            if colors.iter().all(|color| *color == expected_color))),
+                        "{declaration}"
+                    );
+                } else {
+                    assert_eq!(
+                        target.style.background_color,
+                        Color::rgb(0, 128, 0),
+                        "{declaration}"
+                    );
+                    assert!(
+                        list.commands.iter().any(|cmd| matches!(cmd,
+                        crate::renderer::display_list::PaintCmd::FillRect {color, ..}
+                            if *color == Color::rgb(0, 128, 0))),
+                        "{declaration}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn container_pseudo_paint_rules_keep_hover_replay_conservative() {
+        let mut doc = crate::html::parse_html(
+            r#"<style>body{margin:0}
+            #outer{width:200px;height:100px;container-type:inline-size;color:red}
+            #outer:hover{color:blue}#target{width:80px}
+            #target::before{content:"Badge";display:block;width:40px;height:20px;background:green}
+            @container (min-width:150px){#target::before{background-color:green}}
+            </style><div id=outer><div id=target></div></div>"#,
+        );
+        assert!(crate::css::container_rules_require_color_replay(
+            &doc.stylesheet
+        ));
+        // Query pseudo paint application is not implemented by the postpass;
+        // this regression checks the conservative gate and authored paint.
+        let mut engine = crate::layout::LayoutEngine::new();
+        engine.viewport_h = 300.0;
+        engine.layout(&mut doc, 400.0);
+        let rect = find_by_id(&doc.root, "target").unwrap().layout.border_rect;
+        for (point, expected_color) in [
+            ((10.0, 40.0), Color::rgb(0, 0, 255)),
+            ((390.0, 290.0), Color::rgb(255, 0, 0)),
+        ] {
+            engine.reset_layout_call_count();
+            doc.process_mouse_event(crate::dom::HtmlEventType::MouseMove, point, 0);
+            engine.layout(&mut doc, 400.0);
+            assert!(engine.layout_call_count() > 0, "{point:?}");
+            let target = find_by_id(&doc.root, "target").unwrap();
+            assert_eq!(target.layout.border_rect, rect);
+            let before = target.style.before_style.as_ref().unwrap();
+            assert_eq!(before.background_color, Color::rgb(0, 128, 0));
+            assert_eq!(before.color, expected_color);
+            let pseudo = find_box(&doc.root, &|node| node.tag == "::before").unwrap();
+            assert_eq!(pseudo.style.background_color, Color::rgb(0, 128, 0));
+            let list =
+                crate::renderer::display_list_builder::build_display_list(&doc.root, 400.0, 300.0);
+            assert!(list.commands.iter().any(|cmd| matches!(cmd,
+                crate::renderer::display_list::PaintCmd::FillRect {color, ..}
+                    if *color == Color::rgb(0, 128, 0))));
+        }
+    }
+
+    #[test]
+    fn shadow_container_style_query_keeps_color_hover_conservative() {
+        let mut doc = crate::html::parse_html(
+            "<style>body{margin:0}#row{width:120px;height:40px;color:red}#row:hover{color:blue}</style><div id=row>Message</div><div id=host></div>",
+        );
+        let host = doc.get_element_by_id("host").unwrap();
+        doc.attach_shadow(host, ShadowMode::Open);
+        doc.set_shadow_inner_html(host,
+            "<style>@container panel (min-width:1px){@container style(color:blue){.unused{width:80px}}}</style><span>Shadow</span>");
+        let shadow = find_by_id(&doc.root, "host")
+            .unwrap()
+            .shadow_root
+            .as_ref()
+            .unwrap();
+        assert!(crate::css::has_container_style_queries(&shadow.stylesheet));
+        assert!(!crate::css::has_container_style_queries(&doc.stylesheet));
+        let mut engine = crate::layout::LayoutEngine::new();
+        engine.viewport_h = 300.0;
+        engine.layout(&mut doc, 400.0);
+        for (point, expected) in [
+            ((10.0, 10.0), Color::rgb(0, 0, 255)),
+            ((390.0, 290.0), Color::rgb(255, 0, 0)),
+        ] {
+            engine.reset_layout_call_count();
+            doc.process_mouse_event(crate::dom::HtmlEventType::MouseMove, point, 0);
+            engine.layout(&mut doc, 400.0);
+            assert!(engine.layout_call_count() > 0, "{point:?}");
+            assert_eq!(find_by_id(&doc.root, "row").unwrap().style.color, expected);
+        }
+    }
+
+    #[test]
+    fn color_dependent_container_style_queries_still_reflow() {
+        for query in [
+            "@container style(color:blue){#target{width:80px}}",
+            "@container panel (min-width:150px) and style(color:blue){#target{width:80px}}",
+            "@container panel (min-width:150px){@container style(color:blue){#target{width:80px}}}",
+        ] {
+            let mut doc = crate::html::parse_html(&format!(
+                r#"<style>
+                body{{margin:0}}#outer{{width:200px;height:100px;container-type:inline-size;container-name:panel;color:red}}
+                #outer:hover{{color:blue}}#target{{width:20px;height:10px}}{query}
+                </style><div id=outer><div id=target></div></div>"#
+            ));
+            let mut engine = crate::layout::LayoutEngine::new();
+            engine.viewport_h = 300.0;
+            engine.layout(&mut doc, 400.0);
+            assert_eq!(
+                find_by_id(&doc.root, "target")
+                    .unwrap()
+                    .layout
+                    .content_rect
+                    .w,
+                20.0
+            );
+            for (point, expected) in [((10.0, 30.0), 80.0), ((390.0, 290.0), 20.0)] {
+                engine.reset_layout_call_count();
+                doc.process_mouse_event(crate::dom::HtmlEventType::MouseMove, point, 0);
+                engine.layout(&mut doc, 400.0);
+                assert!(engine.layout_call_count() > 0, "{query} at {point:?}");
+                assert_eq!(
+                    find_by_id(&doc.root, "target")
+                        .unwrap()
+                        .layout
+                        .content_rect
+                        .w,
+                    expected,
+                    "{query} at {point:?}"
+                );
+            }
+        }
+    }
+}
+
 fn find_by_id<'a>(node: &'a WebCore, id: &str) -> Option<&'a WebCore> {
     find_box(node, &|b| {
         b.attributes.get("id").map(|s| s == id).unwrap_or(false)
@@ -8,6 +1297,483 @@ fn find_by_id<'a>(node: &'a WebCore, id: &str) -> Option<&'a WebCore> {
 }
 
 // ── container-type / container-name parsing ───────────────────────────────────
+
+#[test]
+fn containment_formatting_context_keeps_descendant_margins_inside() {
+    for containment in [
+        "contain:layout",
+        "contain:paint",
+        "contain:content",
+        "content-visibility:auto",
+        "container-type:inline-size",
+        "container-type:size",
+    ] {
+        let doc = parse_and_layout(
+            &format!(
+                "<style>body{{margin:0;padding:1px}}#box{{{containment};margin:10px 0}}#child{{height:20px;margin:40px 0 30px}}</style><div id=box><div id=child></div></div>"
+            ),
+            800.0,
+        );
+        let node = find_by_id(&doc.root, "box").unwrap();
+        let child = find_by_id(&doc.root, "child").unwrap();
+        assert_eq!(node.layout.collapsed_margin_top, 10.0, "{containment}");
+        assert_eq!(node.layout.collapsed_margin_bottom, 10.0, "{containment}");
+        assert!(
+            (child.layout.border_rect.y - node.layout.content_rect.y - 40.0).abs() < 0.1,
+            "{containment}"
+        );
+    }
+}
+
+#[test]
+fn containment_formatting_context_encloses_floats_without_forcing_size_containment() {
+    for containment in [
+        "contain:layout",
+        "contain:paint",
+        "content-visibility:auto",
+        "container-type:inline-size",
+    ] {
+        let doc = parse_and_layout(
+            &format!(
+                "<style>body{{margin:0}}#box{{{containment}}}#child{{float:left;width:50px;height:100px}}</style><div id=box><div id=child></div></div>"
+            ),
+            800.0,
+        );
+        let node = find_by_id(&doc.root, "box").unwrap();
+        assert_eq!(node.layout.content_rect.h, 100.0, "{containment}");
+        assert!(
+            !node.style.contain_size,
+            "{containment} must not imply full size containment"
+        );
+    }
+}
+
+#[test]
+fn containment_formatting_context_respects_box_eligibility() {
+    for display in [
+        Display::Inline,
+        Display::RubyText,
+        Display::TableRow,
+        Display::TableRowGroup,
+        Display::Contents,
+        Display::None,
+    ] {
+        let mut style = ComputedStyle::default();
+        style.display = display;
+        style.contain_layout = true;
+        assert!(
+            !crate::layout::block::establishes_bfc(&style),
+            "{display:?}"
+        );
+    }
+    let mut style = ComputedStyle::default();
+    style.display = Display::TableCell;
+    style.contain_paint = true;
+    assert!(crate::layout::block::establishes_bfc(&style));
+}
+
+#[test]
+fn hiding_an_inline_box_does_not_split_its_anonymous_line() {
+    let mut doc = crate::html::parse_html(
+        "<style>body{margin:0;font:16px Arial}.box{display:inline-block;content-visibility:hidden;contain-intrinsic-size:80px 60px}#following{height:20px}</style><div id=first class=box></div><div id=middle class=box></div><div id=last class=box></div><div id=following></div>",
+    );
+    let mut engine = crate::layout::LayoutEngine::new();
+    engine.layout(&mut doc, 800.0);
+    let middle = doc.get_element_by_id("middle").unwrap();
+    let expected_y = find_by_id(&doc.root, "following")
+        .unwrap()
+        .layout
+        .border_rect
+        .y;
+    for _ in 0..3 {
+        for display in ["none", "inline-block"] {
+            doc.set_style_property(middle, "display", display);
+            engine.layout(&mut doc, 800.0);
+            let first = find_by_id(&doc.root, "first").unwrap();
+            let last = find_by_id(&doc.root, "last").unwrap();
+            assert_eq!(
+                first.layout.border_rect.y, last.layout.border_rect.y,
+                "{display}"
+            );
+            assert_eq!(
+                find_by_id(&doc.root, "following")
+                    .unwrap()
+                    .layout
+                    .border_rect
+                    .y,
+                expected_y,
+                "{display}"
+            );
+            assert!(
+                find_by_id(&doc.root, "middle").is_some(),
+                "hidden DOM element must survive normalization"
+            );
+        }
+    }
+}
+
+#[test]
+fn contained_fixed_children_follow_atomic_inline_placement() {
+    for containment in [
+        "contain:layout",
+        "contain:paint",
+        "content-visibility:auto",
+        "transform:translateX(0)",
+    ] {
+        let doc = parse_and_layout(
+            &format!(
+                "<style>body{{margin:24px}}.box{{display:inline-block;width:120px;height:80px;margin:10px;vertical-align:top;{containment}}}.wrapper{{position:relative}}.captured{{position:fixed;right:10px;bottom:15px;width:20px;height:20px}}#viewport{{position:fixed;left:5px;top:5px;width:10px;height:10px}}</style><div id=first class=box><div class=wrapper><div id=first-child class=captured></div></div></div><div id=second class=box><div class=wrapper><div id=second-child class=captured></div></div></div><div id=viewport></div>"
+            ),
+            800.0,
+        );
+        for (parent, child) in [("first", "first-child"), ("second", "second-child")] {
+            let parent = find_by_id(&doc.root, parent).unwrap().layout.padding_rect;
+            let child = find_by_id(&doc.root, child).unwrap().layout.border_rect;
+            assert_eq!(child.x, parent.right() - 30.0, "{containment}");
+            assert_eq!(child.y, parent.bottom() - 35.0, "{containment}");
+        }
+        let viewport = find_by_id(&doc.root, "viewport")
+            .unwrap()
+            .layout
+            .border_rect;
+        assert_eq!(
+            (viewport.x, viewport.y),
+            (5.0, 5.0),
+            "viewport-fixed must not move"
+        );
+    }
+}
+
+#[test]
+fn locally_contained_fixed_bottom_uses_final_padding_box() {
+    for containment in ["contain:layout", "contain:paint", "content-visibility:auto"] {
+        for wrapper in ["static", "relative"] {
+            for height in ["height:80px", "height:auto"] {
+                let doc = parse_and_layout(
+                    &format!(
+                        "<style>body{{margin:0}}#box{{{containment};margin:40px;width:120px;{height}}}#wrapper{{position:{wrapper}}}#child{{position:fixed;right:10px;bottom:15px;width:20px;height:20px}}</style><div id=box><div style='height:80px'></div><div id=wrapper><div id=child></div></div></div>"
+                    ),
+                    800.0,
+                );
+                let box_rect = find_by_id(&doc.root, "box").unwrap().layout.padding_rect;
+                let child_rect = find_by_id(&doc.root, "child").unwrap().layout.border_rect;
+                assert_eq!(
+                    child_rect.x,
+                    box_rect.right() - 30.0,
+                    "{containment}/{wrapper}"
+                );
+                assert_eq!(
+                    child_rect.y,
+                    box_rect.bottom() - 35.0,
+                    "{containment}/{wrapper}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn content_visibility_auto_establishes_absolute_and_fixed_containing_blocks() {
+    for position in ["absolute", "fixed"] {
+        let doc = parse_and_layout(
+            &format!(
+                "<style>body{{margin:0}}#box{{content-visibility:auto;margin:40px;width:120px;height:80px}}#child{{position:{position};left:10px;top:15px;width:20px;height:20px}}</style><div id=box><div id=child></div></div>"
+            ),
+            800.0,
+        );
+        let box_rect = find_by_id(&doc.root, "box").unwrap().layout.padding_rect;
+        let child_rect = find_by_id(&doc.root, "child").unwrap().layout.border_rect;
+        assert_eq!(child_rect.x, box_rect.x + 10.0, "{position}");
+        assert_eq!(child_rect.y, box_rect.y + 15.0, "{position}");
+    }
+}
+
+#[test]
+fn size_containment_ignored_boxes_keep_intrinsic_widths() {
+    let engine = crate::layout::LayoutEngine::new();
+    for tag in ["span", "table", "td"] {
+        for containment in ["size", "inline-size"] {
+            let markup = match tag {
+                "span" => "<span id=box>UnbrokenContent</span>",
+                "table" => "<table id=box><tr><td>UnbrokenContent</td></tr></table>",
+                _ => "<table><tr><td id=box>UnbrokenContent</td></tr></table>",
+            };
+            let normal = parse_and_layout(markup, 800.0);
+            let contained = parse_and_layout(
+                &format!(
+                    "<style>#box{{contain:{containment};contain-intrinsic-size:5px}}</style>{markup}"
+                ),
+                800.0,
+            );
+            let normal = find_by_id(&normal.root, "box").unwrap();
+            let contained = find_by_id(&contained.root, "box").unwrap();
+            assert_eq!(
+                engine.min_content_width(contained, 16.0, 16.0),
+                engine.min_content_width(normal, 16.0, 16.0),
+                "{tag}/{containment} min-content"
+            );
+            assert_eq!(
+                engine.max_content_width(contained, 16.0, 16.0),
+                engine.max_content_width(normal, 16.0, 16.0),
+                "{tag}/{containment} max-content"
+            );
+        }
+    }
+}
+
+#[test]
+fn content_visibility_ignored_boxes_keep_descendant_layout_and_paint() {
+    for html in [
+        "<span id=outer style='content-visibility:hidden'><a id=inner>Visible</a></span>",
+        "<table id=outer style='content-visibility:hidden'><tr><td><a id=inner>Visible</a></td></tr></table>",
+        "<table><tr id=outer style='content-visibility:hidden'><td><a id=inner>Visible</a></td></tr></table>",
+        "<table><tr><td id=outer style='content-visibility:hidden'><a id=inner>Visible</a></td></tr></table>",
+        "<div id=outer style='display:contents;content-visibility:hidden'><a id=inner>Visible</a></div>",
+    ] {
+        let doc = parse_and_layout(&format!("<style>body{{margin:0}}</style>{html}"), 800.0);
+        let outer = find_by_id(&doc.root, "outer").unwrap();
+        let inner = find_by_id(&doc.root, "inner").unwrap();
+        assert!(!outer.skips_contents(), "{html}");
+        assert_eq!(
+            outer.style.content_visibility,
+            ContentVisibility::Hidden,
+            "specified value stays intact"
+        );
+        assert!(
+            inner.layout.border_rect.w > 0.0 && inner.layout.border_rect.h > 0.0,
+            "{html}"
+        );
+        let pt = (
+            inner.layout.border_rect.x + 1.0,
+            inner.layout.border_rect.y + 1.0,
+        );
+        assert_eq!(
+            crate::hit_test_box_at(&doc.root, pt, 0),
+            inner.node_id,
+            "{html}"
+        );
+        let list = crate::renderer::display_list_builder::build_display_list_full(
+            &doc.root,
+            800.0,
+            600.0,
+            0.0,
+            0.0,
+            0,
+            0,
+            &std::collections::HashSet::new(),
+            "",
+        );
+        assert!(list.commands.iter().any(|cmd| matches!(cmd,
+            crate::renderer::display_list::PaintCmd::Text { text, .. } if text.contains("Visible"))), "{html}");
+    }
+}
+
+#[test]
+fn ignored_content_visibility_does_not_block_scroll_into_view() {
+    let doc = crate::html::parse_html(
+        "<style>body{margin:0}</style><div style='height:500px'></div><span style='content-visibility:hidden'><a id=target>Visible target</a></span><div style='height:500px'></div>",
+    );
+    let mut frame = crate::frame::EngineFrame::new(doc, 800.0, 300.0);
+    frame.update_frame();
+    let target = frame.doc.get_element_by_id("target").unwrap();
+    frame.doc.scroll_into_view(target);
+    assert!(frame.doc.scroll_y > 0.0);
+}
+
+#[test]
+fn content_visibility_applicability_distinguishes_atomic_and_blockified_inlines() {
+    let mut node = WebCore::new("span");
+    std::sync::Arc::make_mut(&mut node.style).content_visibility = ContentVisibility::Hidden;
+    assert!(!node.skips_contents());
+    for tag in [
+        "img", "input", "select", "textarea", "button", "progress", "meter", "svg", "video",
+        "audio", "canvas", "iframe",
+    ] {
+        node.tag = tag.into();
+        assert!(node.skips_contents(), "{tag}");
+    }
+    node.tag = "span".into();
+    std::sync::Arc::make_mut(&mut node.style).float = Float::Left;
+    assert!(node.skips_contents());
+    std::sync::Arc::make_mut(&mut node.style).float = Float::None;
+    std::sync::Arc::make_mut(&mut node.style).position = Position::Absolute;
+    assert!(node.skips_contents());
+}
+
+#[test]
+fn layout_contained_inline_blocks_do_not_export_descendant_baselines() {
+    for containment in [
+        "contain:layout",
+        "contain:content",
+        "content-visibility:auto",
+    ] {
+        let doc = parse_and_layout(
+            &format!(
+                "<style>body{{margin:0;font:16px Arial}}.box{{display:inline-block;width:100px;height:80px;margin-bottom:7px}}#contained{{{containment}}}</style><div id=contained class=box><span>text</span></div><div id=empty class=box></div>"
+            ),
+            800.0,
+        );
+        let contained = find_by_id(&doc.root, "contained").unwrap();
+        let empty = find_by_id(&doc.root, "empty").unwrap();
+        assert_eq!(
+            contained.layout.border_rect.y, empty.layout.border_rect.y,
+            "{containment}"
+        );
+    }
+}
+
+#[test]
+fn paint_and_size_containment_keep_inline_block_text_baselines() {
+    for containment in ["paint", "size", "inline-size", "style"] {
+        let doc = parse_and_layout(
+            &format!(
+                "<style>body{{margin:0;font:16px Arial}}.box{{display:inline-block;width:100px;height:80px;margin-bottom:7px}}#contained{{contain:{containment}}}</style><div id=contained class=box>text</div><div id=control class=box>text</div>"
+            ),
+            800.0,
+        );
+        assert_eq!(
+            find_by_id(&doc.root, "contained")
+                .unwrap()
+                .layout
+                .border_rect
+                .y,
+            find_by_id(&doc.root, "control")
+                .unwrap()
+                .layout
+                .border_rect
+                .y,
+            "{containment}"
+        );
+    }
+}
+
+#[test]
+fn skipped_inline_blocks_synthesize_baseline_at_bottom_margin_edge() {
+    let doc = parse_and_layout(
+        "<style>body{margin:0;font:16px Arial}.box{display:inline-block;content-visibility:hidden;margin:10px}#first{contain-intrinsic-size:100px 80px}#second{box-sizing:border-box;padding:10px;border:5px solid;contain-intrinsic-size:70px 50px}#following{height:20px}</style><div id=first class=box></div><div id=second class=box></div><div id=following></div>",
+        800.0,
+    );
+    let first = find_by_id(&doc.root, "first").unwrap();
+    let second = find_by_id(&doc.root, "second").unwrap();
+    assert_eq!(first.layout.border_rect.h, second.layout.border_rect.h);
+    assert_eq!(first.layout.border_rect.y, second.layout.border_rect.y);
+    for node in [first, second] {
+        assert_eq!(
+            node.layout.baseline,
+            node.layout.border_rect.bottom() + node.layout.resolved_margin_bottom
+        );
+    }
+}
+
+#[test]
+fn hidden_content_sizes_honor_shared_min_max_constraints() {
+    for (display, sizing, expected_w, expected_h) in [
+        ("inline-block", "min-width:min-content", 80.0, 60.0),
+        ("inline-block", "min-width:max-content", 80.0, 60.0),
+        (
+            "inline-block",
+            "min-width:100px;min-height:80px",
+            100.0,
+            80.0,
+        ),
+        ("inline-block", "max-width:50px;max-height:40px", 50.0, 40.0),
+        ("block", "max-width:50px;max-height:40px", 50.0, 40.0),
+        (
+            "inline-block",
+            "min-width:100px;max-width:50px;min-height:80px;max-height:40px",
+            100.0,
+            80.0,
+        ),
+        (
+            "inline-block",
+            "box-sizing:border-box;padding:10px;border:5px solid;min-width:100px;max-width:50px;min-height:80px;max-height:40px",
+            70.0,
+            50.0,
+        ),
+        (
+            "inline-block",
+            "min-width:calc(50px + 60px);min-height:5em",
+            110.0,
+            80.0,
+        ),
+    ] {
+        let doc = parse_and_layout(
+            &format!(
+                "<style>body{{margin:0;font-size:16px}}#box{{display:{display};content-visibility:hidden;contain-intrinsic-size:80px 60px;{sizing}}}</style><div id=box><div style='width:500px;height:500px'></div></div>"
+            ),
+            800.0,
+        );
+        let node = find_by_id(&doc.root, "box").unwrap();
+        assert_eq!(
+            node.layout.content_rect.w, expected_w,
+            "{display}: {sizing}"
+        );
+        assert_eq!(
+            node.layout.content_rect.h, expected_h,
+            "{display}: {sizing}"
+        );
+    }
+}
+
+#[test]
+fn hidden_content_percentage_limits_use_definite_containing_height() {
+    for placement in [
+        "display:inline-block",
+        "display:inline-block;float:left",
+        "display:block;float:right",
+    ] {
+        let doc = parse_and_layout(
+            &format!(
+                "<style>body{{margin:0}}#parent{{width:400px;height:200px}}#box{{{placement};content-visibility:hidden;contain-intrinsic-size:80px 60px;min-width:50%;min-height:50%}}</style><div id=parent><div id=box></div></div>"
+            ),
+            800.0,
+        );
+        let node = find_by_id(&doc.root, "box").unwrap();
+        assert_eq!(node.layout.content_rect.w, 200.0, "{placement}");
+        assert_eq!(node.layout.content_rect.h, 100.0, "{placement}");
+    }
+}
+
+#[test]
+fn width_minimum_wins_over_smaller_maximum_across_formatting_contexts() {
+    for display in [
+        "block",
+        "inline-block",
+        "flex",
+        "inline-flex",
+        "grid",
+        "inline-grid",
+    ] {
+        let doc = parse_and_layout(
+            &format!(
+                "<style>body{{margin:0}}#box{{display:{display};width:200px;min-width:100px;max-width:50px}}</style><div id=box>Text</div>"
+            ),
+            800.0,
+        );
+        assert_eq!(
+            find_by_id(&doc.root, "box").unwrap().layout.content_rect.w,
+            100.0,
+            "{display}"
+        );
+    }
+}
+
+#[test]
+fn boxless_dom_children_preserve_a_single_text_row() {
+    let doc = parse_and_layout(
+        "<style>body{margin:0;font:16px Arial}#hidden{display:none}#following{height:20px}</style><span id=first>First</span><div id=hidden>Hidden block</div><span id=last>Last</span><div id=following>Next block</div>",
+        800.0,
+    );
+    let first = find_by_id(&doc.root, "first").unwrap();
+    let last = find_by_id(&doc.root, "last").unwrap();
+    let following = find_by_id(&doc.root, "following").unwrap();
+    assert!((first.layout.border_rect.y - last.layout.border_rect.y).abs() < 0.1);
+    assert!(following.layout.border_rect.y < first.layout.border_rect.y + 30.0);
+    assert_eq!(
+        find_by_id(&doc.root, "hidden").unwrap().style.display,
+        Display::None
+    );
+}
 
 #[test]
 fn container_type_inline_size_parsed() {
@@ -1418,8 +3184,8 @@ fn inline_size_containment_ignores_child_intrinsic_width() {
         width("size-query")
     );
     assert!(
-        (width("table") - 70.0).abs() < 0.01,
-        "table: {}",
+        (width("table") - 200.0).abs() < 0.01,
+        "size containment must not suppress table content: {}",
         width("table")
     );
     assert!(
@@ -1463,6 +3229,305 @@ fn hidden_content_visibility_skips_descendant_layout_but_keeps_own_size() {
             .h,
         0.0
     );
+}
+
+#[test]
+fn hidden_content_publishes_own_margins_for_sibling_collapse() {
+    for (top, bottom, expected_gap) in [(12, 18, 18.0), (-8, 18, 10.0), (12, -5, 7.0)] {
+        let doc = parse_and_layout(
+            &format!(
+                r#"<style>
+        body {{margin:0;padding:1px}}
+        .box {{content-visibility:hidden;contain-intrinsic-size:80px 60px;margin-top:{top}px;margin-bottom:{bottom}px}}
+        </style><div id=first class=box><div style="margin:100px;height:500px"></div></div>
+        <div id=second class=box></div>"#
+            ),
+            800.0,
+        );
+        let first = find_by_id(&doc.root, "first").unwrap();
+        let second = find_by_id(&doc.root, "second").unwrap();
+        assert_eq!(first.layout.collapsed_margin_top, top as f32);
+        assert_eq!(first.layout.collapsed_margin_bottom, bottom as f32);
+        assert_eq!(first.layout.border_rect.y, 1.0 + top as f32);
+        assert_eq!(
+            second.layout.border_rect.y - first.layout.border_rect.bottom(),
+            expected_gap
+        );
+        assert_eq!(first.layout.content_rect.h, 60.0);
+    }
+}
+
+#[test]
+fn hiding_contents_replaces_old_descendant_margin_state() {
+    let mut doc = crate::parse_html(
+        r#"<style>
+    body {margin:0;padding:1px}
+    #box {margin:12px 0 18px;contain-intrinsic-size:80px 60px}
+    #child {margin:100px 0 120px;height:40px}
+    </style><div id=box><div id=child></div></div><div id=after style="height:10px"></div>"#,
+    );
+    let mut engine = crate::layout::LayoutEngine::new();
+    engine.layout(&mut doc, 800.0);
+    let id = doc.get_element_by_id("box").unwrap();
+    assert_eq!(doc.get_node(id).unwrap().layout.collapsed_margin_top, 100.0);
+    for _ in 0..2 {
+        doc.set_style_property(id, "content-visibility", "hidden");
+        engine.layout(&mut doc, 800.0);
+        let node = doc.get_node(id).unwrap();
+        assert_eq!(node.layout.collapsed_margin_top, 12.0);
+        assert_eq!(node.layout.collapsed_margin_bottom, 18.0);
+        assert_eq!(node.layout.content_rect.h, 60.0);
+        doc.set_style_property(id, "content-visibility", "visible");
+        engine.layout(&mut doc, 800.0);
+        assert_eq!(doc.get_node(id).unwrap().layout.collapsed_margin_top, 100.0);
+    }
+}
+
+#[test]
+fn hidden_vertical_blocks_use_contained_block_width_without_overriding_explicit_sizes() {
+    for mode in ["vertical-rl", "vertical-lr", "sideways-rl", "sideways-lr"] {
+        let doc = parse_and_layout(
+            &format!(
+                r#"<style>
+        .box {{display:block;content-visibility:hidden;writing-mode:{mode};contain-intrinsic-block-size:80px;contain-intrinsic-inline-size:auto 60px}}
+        #explicit {{width:120px}}
+        #border {{box-sizing:border-box;width:150px;padding:10px;border:5px solid}}
+        </style><div id=automatic class=box><div style="width:1000px;height:1000px"></div></div>
+        <div id=explicit class=box></div><div id=border class=box></div>"#
+            ),
+            800.0,
+        );
+        for (id, width) in [("automatic", 80.0), ("explicit", 120.0), ("border", 120.0)] {
+            let node = find_by_id(&doc.root, id).unwrap();
+            assert_eq!(node.layout.content_rect.w, width, "{mode}/{id}");
+            assert_eq!(node.layout.content_rect.h, 60.0, "{mode}/{id}");
+        }
+    }
+}
+
+#[test]
+fn contain_intrinsic_longhands_follow_final_axes_and_cascade_order() {
+    for mode in [
+        "horizontal-tb",
+        "vertical-rl",
+        "vertical-lr",
+        "sideways-rl",
+        "sideways-lr",
+    ] {
+        for direction in ["ltr", "rtl"] {
+            let mut doc = parse_and_layout(
+                &format!(
+                    r#"<style>
+            .box {{content-visibility:hidden;contain-intrinsic-size:10px 15px}}
+            #physical-last {{contain-intrinsic-inline-size:auto 30px;contain-intrinsic-width:50px}}
+            #logical-last {{contain-intrinsic-width:50px;contain-intrinsic-inline-size:auto 30px}}
+            #invalid {{contain-intrinsic-inline-size:auto 30px;contain-intrinsic-width:-2em}}
+            #shorthand-last {{contain-intrinsic-inline-size:auto 30px;contain-intrinsic-size:70px 90px}}
+            #reset {{contain-intrinsic-inline-size:auto 30px;contain-intrinsic-inline-size:initial}}
+            #physical-last,#logical-last,#invalid,#shorthand-last,#reset {{writing-mode:{mode};direction:{direction}}}
+            </style><div id=physical-last class=box></div><div id=logical-last class=box></div>
+            <div id=invalid class=box></div><div id=shorthand-last class=box></div><div id=reset class=box></div>"#
+                ),
+                800.0,
+            );
+            let horizontal = mode == "horizontal-tb";
+            for (id, width, height) in [
+                (
+                    "physical-last",
+                    "50px",
+                    if horizontal { "15px" } else { "auto 30px" },
+                ),
+                (
+                    "logical-last",
+                    if horizontal { "auto 30px" } else { "50px" },
+                    if horizontal { "15px" } else { "auto 30px" },
+                ),
+                (
+                    "invalid",
+                    if horizontal { "auto 30px" } else { "10px" },
+                    if horizontal { "15px" } else { "auto 30px" },
+                ),
+                ("shorthand-last", "70px", "90px"),
+                (
+                    "reset",
+                    if horizontal { "none" } else { "10px" },
+                    if horizontal { "15px" } else { "none" },
+                ),
+            ] {
+                let node = doc.get_element_by_id(id).unwrap();
+                assert_eq!(
+                    doc.computed_style_property(node, "contain-intrinsic-width"),
+                    width,
+                    "{mode}/{direction}/{id}"
+                );
+                assert_eq!(
+                    doc.computed_style_property(node, "contain-intrinsic-height"),
+                    height,
+                    "{mode}/{direction}/{id}"
+                );
+                assert_eq!(
+                    doc.computed_style_property(node, "contain-intrinsic-inline-size"),
+                    if horizontal { width } else { height }
+                );
+                assert_eq!(
+                    doc.computed_style_property(node, "contain-intrinsic-block-size"),
+                    if horizontal { height } else { width }
+                );
+                assert!(doc
+                    .get_node(node)
+                    .unwrap()
+                    .style
+                    .rare()
+                    .logical_declarations
+                    .is_empty());
+            }
+        }
+    }
+}
+
+#[test]
+fn contain_intrinsic_longhands_share_grammar_resets_and_rollback() {
+    use crate::css::supports_condition_matches;
+    for prop in [
+        "contain-intrinsic-width",
+        "contain-intrinsic-height",
+        "contain-intrinsic-inline-size",
+        "contain-intrinsic-block-size",
+    ] {
+        for valid in [
+            "none",
+            "auto none",
+            "auto 30px",
+            "calc(20px + 10px)",
+            r"\61 uto 30\70 x",
+        ] {
+            assert!(
+                supports_condition_matches(&format!("({prop}:{valid})")),
+                "{prop}:{valid}"
+            );
+        }
+        for invalid in [
+            "auto",
+            "30px auto",
+            "30px 30px",
+            "auto 30px 40px",
+            "-1em",
+            "10",
+            "10%",
+        ] {
+            assert!(
+                !supports_condition_matches(&format!("({prop}:{invalid})")),
+                "{prop}:{invalid}"
+            );
+        }
+    }
+    let mut doc = parse_and_layout(
+        r#"<style>
+    @layer base,override;
+    @layer base {#rollback {contain-intrinsic-inline-size:auto 30px;contain-intrinsic-height:45px}}
+    @layer override {#rollback {contain-intrinsic-width:100px;contain-intrinsic-inline-size:revert-layer}}
+    #parent {contain-intrinsic-size:auto 23px auto 31px;writing-mode:vertical-rl}
+    #child {writing-mode:horizontal-tb;contain-intrinsic-inline-size:inherit;contain-intrinsic-height:inherit}
+    #unset {contain-intrinsic-size:auto 20px;contain-intrinsic-width:unset}
+    #initial {contain-intrinsic-inline-size:auto 20px;contain-intrinsic-size:initial}
+    #variable {--size:auto 33px;contain-intrinsic-width:var(--size);contain-intrinsic-height:22px}
+    #important {contain-intrinsic-width:23px !important;contain-intrinsic-inline-size:44px}
+    </style><div id=parent><div id=child></div></div><div id=rollback></div><div id=unset></div>
+    <div id=initial></div><div id=variable></div><div id=important></div>"#,
+        800.0,
+    );
+    for (id, expected) in [
+        ("child", "auto 31px"),
+        ("rollback", "auto 30px 45px"),
+        ("unset", "none auto 20px"),
+        ("initial", "none"),
+        ("variable", "auto 33px 22px"),
+        ("important", "23px none"),
+    ] {
+        let node = doc.get_element_by_id(id).unwrap();
+        assert_eq!(
+            doc.computed_style_property(node, "contain-intrinsic-size"),
+            expected,
+            "{id}"
+        );
+    }
+}
+
+#[test]
+fn contain_intrinsic_size_grammar_is_atomic_and_shared_with_supports() {
+    use crate::css::{apply_property, supports_condition_matches};
+    for valid in [
+        "none",
+        "auto none",
+        "30px",
+        "auto 30px auto 45px",
+        "NONE AUTO 2em",
+        "calc(20px + 10px) 45px",
+        "auto min(20px, 30px)",
+        r"\61 uto 30\70 x \61 uto 45px",
+        r"\6e one",
+    ] {
+        assert!(
+            supports_condition_matches(&format!("(contain-intrinsic-size:{valid})")),
+            "{valid}"
+        );
+        let mut style = ComputedStyle::default();
+        apply_property(&mut style, "contain-intrinsic-size", valid);
+        assert_ne!(style.contain_intrinsic_width, CssLength::Auto, "{valid}");
+    }
+    for invalid in [
+        "auto",
+        "auto auto",
+        "30px auto",
+        "30px auto auto",
+        "30px 40px 50px",
+        "-2em",
+        "-1rem",
+        "-3vw",
+        "-5px",
+        "10",
+        "10%",
+        "calc(10% + 1px)",
+        "thin",
+        "min-content",
+        "none bogus",
+        "none none auto",
+        "auto none auto",
+    ] {
+        assert!(
+            !supports_condition_matches(&format!("(contain-intrinsic-size:{invalid})")),
+            "{invalid}"
+        );
+        let mut style = ComputedStyle::default();
+        apply_property(&mut style, "contain-intrinsic-size", "auto 30px auto 45px");
+        apply_property(&mut style, "contain-intrinsic-size", invalid);
+        assert_eq!(
+            style.contain_intrinsic_width,
+            CssLength::Px(30.0),
+            "{invalid}"
+        );
+        assert_eq!(
+            style.contain_intrinsic_height,
+            CssLength::Px(45.0),
+            "{invalid}"
+        );
+        assert!(style.rare().contain_intrinsic_width_auto, "{invalid}");
+        assert!(style.rare().contain_intrinsic_height_auto, "{invalid}");
+    }
+    let doc = parse_and_layout(
+        r#"<style>
+        .box {display:inline-block;content-visibility:hidden;contain-intrinsic-size:30px 45px}
+        #compiled {contain-intrinsic-size:-2em}
+        #variable {--size: auto calc(20px + 10px) auto 45px;contain-intrinsic-size:var(--size)}
+        @supports(contain-intrinsic-size:auto auto) {.box {contain-intrinsic-size:100px}}
+        </style><div id=compiled class=box></div><div id=inline class=box style="contain-intrinsic-size:10"></div><div id=variable class=box></div>"#,
+        800.0,
+    );
+    for id in ["compiled", "inline", "variable"] {
+        let node = find_by_id(&doc.root, id).unwrap();
+        assert_eq!(node.layout.content_rect.w, 30.0, "{id}");
+        assert_eq!(node.layout.content_rect.h, 45.0, "{id}");
+    }
 }
 
 #[test]
@@ -1552,7 +3617,14 @@ fn remembered_contained_height_drives_container_query_units() {
     engine.viewport_h = 600.0;
     engine.layout_no_cascade(&mut doc, 800.0);
     assert_eq!(doc.find_webcore(id).unwrap().layout.content_rect.h, 80.0);
-    assert_eq!(find_by_id(&doc.root, "query").unwrap().layout.content_rect.h, 8.0);
+    assert_eq!(
+        find_by_id(&doc.root, "query")
+            .unwrap()
+            .layout
+            .content_rect
+            .h,
+        8.0
+    );
 }
 
 #[test]
@@ -1601,4 +3673,568 @@ fn flex_and_grid_size_containment_ignore_child_height() {
     assert!((height("flex") - 0.0).abs() < 0.01);
     assert!((height("grid") - 0.0).abs() < 0.01);
     assert!((height("intrinsic-grid") - 25.0).abs() < 0.01);
+}
+
+mod container_font_units {
+    use super::*;
+    use crate::css::container::{
+        apply_container_cascade_tree_with_state, has_container_font_units, AppliedContainerStyle,
+    };
+    use std::collections::HashMap;
+
+    fn find_mut<'a>(node: &'a mut WebCore, id: &str) -> &'a mut WebCore {
+        fn visit<'a>(node: &'a mut WebCore, id: &str) -> Option<&'a mut WebCore> {
+            if node.attributes.get("id").is_some_and(|value| value == id) {
+                return Some(node);
+            }
+            node.children.iter_mut().find_map(|child| visit(child, id))
+        }
+        visit(node, id).unwrap()
+    }
+
+    fn cascade(html: &str) -> crate::types::Document {
+        let mut doc = crate::html::parse_html(html);
+        crate::css::apply_cascade_vp(
+            &mut doc.root,
+            &doc.stylesheet,
+            None,
+            16.0,
+            1600.0,
+            900.0,
+            0,
+            false,
+        );
+        doc
+    }
+
+    fn postpass(
+        doc: &mut crate::types::Document,
+        applied: &mut HashMap<u32, AppliedContainerStyle>,
+    ) -> bool {
+        apply_container_cascade_tree_with_state(
+            &mut doc.root,
+            &doc.stylesheet,
+            &[],
+            &[],
+            0,
+            1,
+            0,
+            1,
+            16.0,
+            1600.0,
+            900.0,
+            0,
+            false,
+            applied,
+        )
+    }
+
+    fn font(doc: &crate::types::Document, id: &str) -> f32 {
+        let value = &find_by_id(&doc.root, id).unwrap().style.font_size;
+        let CssLength::Px(value) = value else {
+            panic!("{id}: expected computed pixels, got {value:?}")
+        };
+        *value
+    }
+
+    #[test]
+    fn relative_line_height_uses_corrected_font_without_rewriting_length() {
+        let mut doc = cascade(
+            r#"<style>
+            #card{container-type:inline-size}.line{font-size:10cqi}
+            #em{line-height:1.25em}#percent{line-height:125%}#number{line-height:1.25}
+            </style><div id=card><span class=line id=em>Em</span>
+            <span class=line id=percent>Percent</span><span class=line id=number>Number</span></div>"#,
+        );
+        let lengths: Vec<_> = ["em", "percent", "number"]
+            .iter()
+            .map(|id| {
+                (
+                    *id,
+                    find_by_id(&doc.root, id).unwrap().style.line_height.clone(),
+                )
+            })
+            .collect();
+        find_mut(&mut doc.root, "card").layout.content_rect.w = 200.0;
+        assert!(postpass(&mut doc, &mut HashMap::new()));
+        for (id, length) in lengths {
+            let style = &find_by_id(&doc.root, id).unwrap().style;
+            assert_eq!(font(&doc, id), 20.0);
+            assert_eq!(style.line_height, length, "{id}");
+            assert_eq!(style.line_height.resolve(20.0, 20.0, 16.0), 25.0, "{id}");
+        }
+    }
+
+    #[test]
+    fn nearest_eligible_ancestor_per_axis() {
+        let mut doc = cascade(
+            r#"<style>
+            #outer{container-type:size}#inner{container-type:inline-size}
+            #inline{font-size:10cqi}#height{font-size:10cqh}
+            </style><div id=outer><div id=inner>
+            <span id=inline>Inline</span><span id=height>Height</span></div></div>"#,
+        );
+        find_mut(&mut doc.root, "outer").layout.content_rect.w = 500.0;
+        find_mut(&mut doc.root, "outer").layout.content_rect.h = 400.0;
+        find_mut(&mut doc.root, "inner").layout.content_rect.w = 200.0;
+        find_mut(&mut doc.root, "inner").layout.content_rect.h = 150.0;
+        assert!(postpass(&mut doc, &mut HashMap::new()));
+        assert_eq!(font(&doc, "inline"), 20.0);
+        assert_eq!(font(&doc, "height"), 40.0);
+    }
+
+    #[test]
+    fn authored_variables_inline_important_and_fractional_font() {
+        let mut doc = cascade(
+            r#"<style>
+            #card{container-type:inline-size;--heading:11.8cqi;--base:5cqi;--computed:calc(var(--base) + 2px)}
+            #variable{font-size:var(--heading)}#important{font-size:90px}
+            #nested{font-size:var(--missing,var(--computed))}
+            #fractional{font-size:0.01cqi}#calc{font-size:calc(10cqi + 2px)}
+            </style><div id=card><span id=variable>Variable</span>
+            <span id=important style="font-size:5cqi !important">Important</span>
+            <span id=fractional>Fractional</span><span id=calc>Calc</span><span id=nested>Nested</span></div>"#,
+        );
+        assert!(has_container_font_units(&doc.root, &doc.stylesheet));
+        find_mut(&mut doc.root, "card").layout.content_rect.w = 200.0;
+        assert!(postpass(&mut doc, &mut HashMap::new()));
+        assert_eq!(font(&doc, "variable"), 11.8_f32 / 100.0 * 200.0);
+        assert_eq!(font(&doc, "important"), 10.0);
+        assert_eq!(font(&doc, "fractional"), 0.01_f32 / 100.0 * 200.0);
+        assert_eq!(font(&doc, "calc"), 22.0);
+        assert_eq!(font(&doc, "nested"), 12.0);
+    }
+
+    #[test]
+    fn no_font_units_do_not_reapply_normal_font_cascade() {
+        let mut doc = cascade(
+            r#"<style>
+            #card{container-type:inline-size;--font:18px}#heading{font-size:var(--font)}
+            @container(min-width:100px){#heading{color:red}}
+            </style><div id=card><span id=heading style="font-weight:700">Heading</span></div>"#,
+        );
+        assert!(!has_container_font_units(&doc.root, &doc.stylesheet));
+        find_mut(&mut doc.root, "card").layout.content_rect.w = 200.0;
+        let expected = find_by_id(&doc.root, "heading")
+            .unwrap()
+            .style
+            .font_size
+            .clone();
+        let mut applied = HashMap::new();
+        assert!(postpass(&mut doc, &mut applied));
+        assert_eq!(
+            find_by_id(&doc.root, "heading").unwrap().style.font_size,
+            expected
+        );
+        assert!(!postpass(&mut doc, &mut applied));
+    }
+
+    #[test]
+    fn vertical_query_axis_and_missing_axis_viewport_fallback() {
+        let mut doc = cascade(
+            r#"<style>
+            #card{container-type:inline-size;writing-mode:vertical-rl}
+            #inline{font-size:10cqi}#block{font-size:10cqb}#width{font-size:10cqw}
+            #fallback{writing-mode:vertical-rl;font-size:10cqi}
+            </style><div id=card><span id=inline>Inline</span><span id=block>Block</span>
+            <span id=width>Width</span></div><span id=fallback>Fallback</span>"#,
+        );
+        find_mut(&mut doc.root, "card").layout.content_rect.w = 50.0;
+        find_mut(&mut doc.root, "card").layout.content_rect.h = 120.0;
+        assert!(postpass(&mut doc, &mut HashMap::new()));
+        assert_eq!(font(&doc, "inline"), 12.0);
+        assert_eq!(font(&doc, "block"), 160.0);
+        assert_eq!(font(&doc, "width"), 160.0);
+        assert_eq!(font(&doc, "fallback"), 90.0);
+    }
+
+    #[test]
+    fn generated_pseudo_font_changes_preserve_content() {
+        let mut doc = cascade(
+            r#"<style>
+            #card{container-type:inline-size}#heading{font-size:10cqi}
+            #heading::before{content:"Before";display:block;font-size:1.5em}
+            #heading::after{content:"After";display:block;font-size:inherit}
+            </style><div id=card><div id=heading>Heading</div></div>"#,
+        );
+        let heading = find_by_id(&doc.root, "heading").unwrap();
+        let before_content = heading
+            .style
+            .before_style
+            .as_ref()
+            .unwrap()
+            .rare()
+            .content
+            .clone();
+        let after_content = heading
+            .style
+            .after_style
+            .as_ref()
+            .unwrap()
+            .rare()
+            .content
+            .clone();
+        find_mut(&mut doc.root, "card").layout.content_rect.w = 200.0;
+        assert!(postpass(&mut doc, &mut HashMap::new()));
+        let heading = find_by_id(&doc.root, "heading").unwrap();
+        for (tag, pseudo, expected, content) in [
+            (
+                "::before",
+                heading.style.before_style.as_ref().unwrap(),
+                30.0,
+                before_content,
+            ),
+            (
+                "::after",
+                heading.style.after_style.as_ref().unwrap(),
+                20.0,
+                after_content,
+            ),
+        ] {
+            assert_eq!(pseudo.font_size, CssLength::Px(expected), "{tag}");
+            assert_eq!(pseudo.rare().content, content, "{tag}");
+            let generated = heading
+                .children
+                .iter()
+                .find(|child| child.tag == tag)
+                .unwrap_or_else(|| panic!("missing generated {tag}"));
+            assert_eq!(generated.style.font_size, CssLength::Px(expected), "{tag}");
+        }
+    }
+
+    #[test]
+    fn pseudo_origin_container_resize_invalidates_fonts_without_changing_element_font() {
+        let mut doc = cascade(
+            r#"<style>
+            #outer{container-type:inline-size}#widget{container-type:inline-size;font-size:2cqi;--label:10cqi}
+            #widget::before{content:"Label";display:block;font-size:var(--label)}
+            #widget::after{content:"Footer";display:block;font-size:5cqi}
+            #child{font-size:10cqi}
+            </style><div id=outer><div id=widget><div id=child>Child</div></div></div>"#,
+        );
+        find_mut(&mut doc.root, "outer").layout.content_rect.w = 800.0;
+        let mut applied = HashMap::new();
+        for width in [200.0, 320.0, 200.0] {
+            let widget = find_mut(&mut doc.root, "widget");
+            widget.layout.content_rect.w = width;
+            for child in &mut widget.children {
+                if matches!(child.tag.as_str(), "::before" | "::after") {
+                    child.layout.layout_dirty = false;
+                }
+            }
+            assert!(postpass(&mut doc, &mut applied), "widget width {width}");
+            assert_eq!(
+                font(&doc, "widget"),
+                16.0,
+                "element excludes its own container"
+            );
+            assert_eq!(font(&doc, "child"), width * 0.1);
+            let widget = find_by_id(&doc.root, "widget").unwrap();
+            for (tag, pseudo, expected) in [
+                (
+                    "::before",
+                    widget.style.before_style.as_ref().unwrap(),
+                    width * 0.1,
+                ),
+                (
+                    "::after",
+                    widget.style.after_style.as_ref().unwrap(),
+                    width * 0.05,
+                ),
+            ] {
+                assert_eq!(
+                    pseudo.font_size,
+                    CssLength::Px(expected),
+                    "{tag} at {width}"
+                );
+                let generated = widget
+                    .children
+                    .iter()
+                    .find(|child| child.tag == tag)
+                    .unwrap();
+                assert_eq!(
+                    generated.style.font_size,
+                    CssLength::Px(expected),
+                    "generated {tag}"
+                );
+                assert!(
+                    generated.layout.layout_dirty,
+                    "generated font must invalidate layout"
+                );
+            }
+            assert!(!postpass(&mut doc, &mut applied), "warm pass at {width}");
+        }
+    }
+
+    #[test]
+    fn pseudo_origin_uses_vertical_inline_axis_and_outer_block_axis() {
+        let mut doc = cascade(
+            r#"<style>
+            #outer{container-type:size}#widget{container-type:inline-size;writing-mode:vertical-rl;font-size:2cqi}
+            #widget::before{content:"Inline";display:block;font-size:10cqi}
+            #widget::after{content:"Block";display:block;font-size:10cqb}
+            </style><div id=outer><div id=widget>Widget</div></div>"#,
+        );
+        find_mut(&mut doc.root, "outer").layout.content_rect.w = 800.0;
+        find_mut(&mut doc.root, "outer").layout.content_rect.h = 600.0;
+        find_mut(&mut doc.root, "widget").layout.content_rect.w = 200.0;
+        find_mut(&mut doc.root, "widget").layout.content_rect.h = 120.0;
+        assert!(postpass(&mut doc, &mut HashMap::new()));
+        let widget = find_by_id(&doc.root, "widget").unwrap();
+        assert_eq!(font(&doc, "widget"), 16.0);
+        assert_eq!(
+            widget.style.before_style.as_ref().unwrap().font_size,
+            CssLength::Px(12.0)
+        );
+        assert_eq!(
+            widget.style.after_style.as_ref().unwrap().font_size,
+            CssLength::Px(60.0)
+        );
+    }
+
+    #[test]
+    fn pseudo_viewport_fallback_uses_pseudo_writing_mode() {
+        let mut doc = cascade(
+            r#"<style>
+            #widget{font-size:10cqi;writing-mode:horizontal-tb}
+            #widget::before{content:"Vertical";display:block;writing-mode:vertical-rl;font-size:10cqi}
+            </style><div id=widget>Widget</div>"#,
+        );
+        assert!(postpass(&mut doc, &mut HashMap::new()));
+        assert_eq!(font(&doc, "widget"), 160.0);
+        assert_eq!(
+            find_by_id(&doc.root, "widget")
+                .unwrap()
+                .style
+                .before_style
+                .as_ref()
+                .unwrap()
+                .font_size,
+            CssLength::Px(90.0)
+        );
+    }
+
+    fn compare_prepared_pass(
+        prepared: &mut crate::css::container::PreparedContainerCascade,
+        stylesheet: &crate::css::Stylesheet,
+        reused: &mut WebCore,
+        fresh: &mut WebCore,
+        reused_applied: &mut HashMap<u32, AppliedContainerStyle>,
+        fresh_applied: &mut HashMap<u32, AppliedContainerStyle>,
+        focus: u32,
+        hover: &std::collections::HashSet<u32>,
+    ) -> bool {
+        let active = std::collections::HashSet::new();
+        let reused_changed = prepared.apply_with_interaction(
+            reused,
+            stylesheet,
+            &[],
+            &[],
+            0,
+            1,
+            0,
+            1,
+            16.0,
+            1600.0,
+            900.0,
+            focus,
+            true,
+            reused_applied,
+            hover,
+            &active,
+        );
+        let fresh_changed = crate::css::container::apply_container_cascade_tree_with_interaction(
+            fresh,
+            stylesheet,
+            &[],
+            &[],
+            0,
+            1,
+            0,
+            1,
+            16.0,
+            1600.0,
+            900.0,
+            focus,
+            true,
+            fresh_applied,
+            hover,
+            &active,
+        );
+        assert_eq!(reused_changed, fresh_changed);
+        fn compare(a: &WebCore, b: &WebCore) {
+            assert_eq!(a.node_id, b.node_id);
+            assert!(
+                a.style == b.style,
+                "style differs on {} node {}",
+                a.tag,
+                a.node_id
+            );
+            assert_eq!(
+                a.layout.layout_dirty, b.layout.layout_dirty,
+                "node {}",
+                a.node_id
+            );
+            assert_eq!(a.children.len(), b.children.len());
+            for (a, b) in a.children.iter().zip(&b.children) {
+                compare(a, b);
+            }
+        }
+        compare(reused, fresh);
+        reused_changed
+    }
+
+    #[test]
+    fn prepared_container_passes_match_fresh_dimensions_and_pseudo_origin() {
+        let doc = cascade(
+            r#"<style>
+            #outer{container-type:inline-size;container-name:outer}
+            #widget{container-type:inline-size;font-size:2cqi}
+            #widget::before{content:"Label";display:block;font-size:10cqi}
+            @container outer (min-width:400px){#widget{color:red}}
+            </style><div id=outer><div id=widget>Widget</div></div>"#,
+        );
+        let mut reused = doc.root.clone();
+        let mut fresh = doc.root;
+        let mut prepared = crate::css::container::PreparedContainerCascade::new(&doc.stylesheet);
+        let (mut reused_applied, mut fresh_applied) = (HashMap::new(), HashMap::new());
+        let hover = std::collections::HashSet::new();
+        for (outer, widget) in [
+            (800.0, 200.0),
+            (800.0, 320.0),
+            (300.0, 320.0),
+            (800.0, 200.0),
+        ] {
+            for root in [&mut reused, &mut fresh] {
+                find_mut(root, "outer").layout.content_rect.w = outer;
+                find_mut(root, "widget").layout.content_rect.w = widget;
+            }
+            compare_prepared_pass(
+                &mut prepared,
+                &doc.stylesheet,
+                &mut reused,
+                &mut fresh,
+                &mut reused_applied,
+                &mut fresh_applied,
+                0,
+                &hover,
+            );
+            let node = find_by_id(&reused, "widget").unwrap();
+            assert_eq!(node.style.font_size, CssLength::Px(2.0_f32 / 100.0 * outer));
+            assert_eq!(
+                node.style.before_style.as_ref().unwrap().font_size,
+                CssLength::Px(10.0_f32 / 100.0 * widget)
+            );
+            assert!(!compare_prepared_pass(
+                &mut prepared,
+                &doc.stylesheet,
+                &mut reused,
+                &mut fresh,
+                &mut reused_applied,
+                &mut fresh_applied,
+                0,
+                &hover
+            ));
+        }
+    }
+
+    #[test]
+    fn prepared_container_passes_match_fresh_changed_variable_scopes() {
+        let doc = cascade(
+            r#"<style>
+            #outer{container-type:inline-size}#label{font-size:var(--size)}
+            #label::before{content:"Label";display:block;font-size:var(--size)}
+            </style><div id=outer style="--size:20px"><div id=label>Label</div></div>"#,
+        );
+        let mut reused = doc.root.clone();
+        let mut fresh = doc.root;
+        let mut prepared = crate::css::container::PreparedContainerCascade::new(&doc.stylesheet);
+        let (mut reused_applied, mut fresh_applied) = (HashMap::new(), HashMap::new());
+        let hover = std::collections::HashSet::new();
+        for (value, expected) in [
+            ("20px", 20.0),
+            ("10cqi", 50.0),
+            ("30px", 30.0),
+            ("5cqi", 25.0),
+        ] {
+            for root in [&mut reused, &mut fresh] {
+                find_mut(root, "outer")
+                    .attributes
+                    .insert("style", format!("--size:{value}"));
+                crate::css::apply_cascade_vp(
+                    root,
+                    &doc.stylesheet,
+                    None,
+                    16.0,
+                    1600.0,
+                    900.0,
+                    0,
+                    false,
+                );
+                find_mut(root, "outer").layout.content_rect.w = 500.0;
+            }
+            compare_prepared_pass(
+                &mut prepared,
+                &doc.stylesheet,
+                &mut reused,
+                &mut fresh,
+                &mut reused_applied,
+                &mut fresh_applied,
+                0,
+                &hover,
+            );
+            assert_eq!(
+                find_by_id(&reused, "label").unwrap().style.font_size,
+                CssLength::Px(expected)
+            );
+        }
+    }
+
+    #[test]
+    fn prepared_container_passes_match_fresh_focus_and_hover_changes() {
+        let doc = cascade(
+            r#"<style>
+            #outer{container-type:inline-size}#control{font-size:16px}
+            @container (min-width:300px){
+              #control:hover{font-size:10cqi;color:red}
+              #control:focus{font-size:5cqi;background:blue}
+            }
+            </style><div id=outer><button id=control>Control</button></div>"#,
+        );
+        let mut reused = doc.root.clone();
+        let mut fresh = doc.root;
+        let id = find_by_id(&reused, "control").unwrap().node_id;
+        for root in [&mut reused, &mut fresh] {
+            find_mut(root, "outer").layout.content_rect.w = 500.0;
+        }
+        let mut prepared = crate::css::container::PreparedContainerCascade::new(&doc.stylesheet);
+        let (mut reused_applied, mut fresh_applied) = (HashMap::new(), HashMap::new());
+        for (hovered, focused, expected) in [
+            (false, false, 16.0),
+            (true, false, 50.0),
+            (true, true, 25.0),
+            (false, true, 25.0),
+            (false, false, 16.0),
+        ] {
+            let hover = if hovered {
+                std::collections::HashSet::from([id])
+            } else {
+                std::collections::HashSet::new()
+            };
+            compare_prepared_pass(
+                &mut prepared,
+                &doc.stylesheet,
+                &mut reused,
+                &mut fresh,
+                &mut reused_applied,
+                &mut fresh_applied,
+                if focused { id } else { 0 },
+                &hover,
+            );
+            assert_eq!(
+                find_by_id(&reused, "control").unwrap().style.font_size,
+                CssLength::Px(expected)
+            );
+        }
+    }
 }

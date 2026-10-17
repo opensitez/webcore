@@ -9,9 +9,9 @@ use std::sync::{Mutex, OnceLock};
 use tiny_skia::Pixmap;
 use winit::application::ApplicationHandler;
 use winit::dpi::{LogicalSize, PhysicalPosition};
-use winit::event::{ElementState, MouseButton, MouseScrollDelta, WindowEvent};
+use winit::event::{ElementState, KeyEvent, MouseButton, MouseScrollDelta, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
-use winit::keyboard::{Key, ModifiersState, NamedKey};
+use winit::keyboard::{Key, KeyCode, ModifiersState, NamedKey, PhysicalKey};
 use winit::window::{Window, WindowId};
 
 use crate::platform::Platform;
@@ -35,6 +35,7 @@ struct Shell<P> {
     pointer: PhysicalPosition<f64>,
     buttons: i32,
     modifiers: ModifiersState,
+    pressed_modifiers: u8,
 }
 
 fn active_slot() -> &'static Mutex<Option<Arc<Window>>> {
@@ -216,24 +217,13 @@ impl<P: EmbeddedPage> ApplicationHandler for Shell<P> {
                 self.modifiers = modifiers.state();
             }
             WindowEvent::KeyboardInput { event, .. } => {
-                let (key, code, key_code) = key_fields(&event.logical_key);
-                self.dispatch(UiEvent {
-                    kind: if event.state == ElementState::Pressed {
-                        "keydown"
-                    } else {
-                        "keyup"
-                    }
-                    .into(),
-                    key,
-                    code,
-                    key_code,
-                    repeat: event.repeat,
-                    ctrl_key: self.modifiers.control_key(),
-                    shift_key: self.modifiers.shift_key(),
-                    alt_key: self.modifiers.alt_key(),
-                    meta_key: self.modifiers.super_key(),
-                    ..UiEvent::default()
-                });
+                self.modifiers = update_native_modifiers(event.physical_key, event.state,
+                    self.modifiers, &mut self.pressed_modifiers);
+                self.dispatch(native_keyboard_input(&event, self.modifiers));
+            }
+            WindowEvent::Focused(false) => {
+                self.modifiers = ModifiersState::empty();
+                self.pressed_modifiers = 0;
             }
             _ => {}
         }
@@ -277,6 +267,7 @@ pub fn run<P: EmbeddedPage>(width: u32, height: u32, page: P) {
         pointer: PhysicalPosition::new(0.0, 0.0),
         buttons: 0,
         modifiers: ModifiersState::empty(),
+        pressed_modifiers: 0,
     };
     event_loop
         .run_app(&mut shell)
@@ -309,6 +300,11 @@ pub(crate) fn key_fields(key: &Key) -> (String, String, i32) {
                 NamedKey::Escape => ("Escape", 27),
                 NamedKey::Backspace => ("Backspace", 8),
                 NamedKey::Tab => ("Tab", 9),
+                NamedKey::Control => ("Control", 17),
+                NamedKey::Shift => ("Shift", 16),
+                NamedKey::Alt => ("Alt", 18),
+                NamedKey::Super | NamedKey::Meta => ("Meta", 91),
+                NamedKey::CapsLock => ("CapsLock", 20),
                 NamedKey::Space => (" ", 32),
                 NamedKey::ArrowLeft => ("ArrowLeft", 37),
                 NamedKey::ArrowUp => ("ArrowUp", 38),
@@ -317,10 +313,153 @@ pub(crate) fn key_fields(key: &Key) -> (String, String, i32) {
                 NamedKey::Delete => ("Delete", 46),
                 NamedKey::Home => ("Home", 36),
                 NamedKey::End => ("End", 35),
+                NamedKey::PageUp => ("PageUp", 33),
+                NamedKey::PageDown => ("PageDown", 34),
+                NamedKey::Insert => ("Insert", 45),
                 _ => ("", 0),
             };
             (name.into(), name.into(), code)
         }
         _ => Default::default(),
     }
+}
+
+pub(crate) fn physical_key_fields(key: &Key, physical: PhysicalKey) -> (String, String, i32) {
+    let (key, _, mut key_code) = key_fields(key);
+    let code = match physical {
+        PhysicalKey::Code(KeyCode::SuperLeft) => "MetaLeft".into(),
+        PhysicalKey::Code(KeyCode::SuperRight) => "MetaRight".into(),
+        PhysicalKey::Code(code) => format!("{code:?}"),
+        PhysicalKey::Unidentified(_) => String::new(),
+    };
+    // Legacy keyCode follows the physical letter even for control characters
+    // or a non-US logical layout; KeyboardEvent.key retains the logical value.
+    if let Some(letter) = code.strip_prefix("Key").filter(|s| s.len() == 1) {
+        key_code = i32::from(letter.as_bytes()[0]);
+    } else if let Some(digit) = code.strip_prefix("Digit").filter(|s| s.len() == 1) {
+        key_code = i32::from(digit.as_bytes()[0]);
+    }
+    (key, code, key_code)
+}
+
+pub(crate) fn native_keyboard_input(event: &KeyEvent, modifiers: ModifiersState) -> UiEvent {
+    native_keyboard_input_fields(&event.logical_key, event.physical_key, event.state, event.repeat, modifiers)
+}
+
+fn native_keyboard_input_fields(logical: &Key, physical: PhysicalKey, state: ElementState,
+    repeat: bool, modifiers: ModifiersState) -> UiEvent {
+    let (key, code, key_code) = physical_key_fields(logical, physical);
+    UiEvent {
+        kind: if state == ElementState::Pressed { "keydown" } else { "keyup" }.into(),
+        key, code, key_code,
+        repeat,
+        ctrl_key: modifiers.control_key(),
+        shift_key: modifiers.shift_key(),
+        alt_key: modifiers.alt_key(),
+        meta_key: modifiers.super_key(),
+        ..UiEvent::default()
+    }
+}
+
+pub(crate) fn update_native_modifiers(physical: PhysicalKey, state: ElementState,
+    mut modifiers: ModifiersState, pressed: &mut u8) -> ModifiersState {
+    let (bit, mask, modifier) = match physical {
+        PhysicalKey::Code(KeyCode::ControlLeft) => (1, 3, ModifiersState::CONTROL),
+        PhysicalKey::Code(KeyCode::ControlRight) => (2, 3, ModifiersState::CONTROL),
+        PhysicalKey::Code(KeyCode::ShiftLeft) => (4, 12, ModifiersState::SHIFT),
+        PhysicalKey::Code(KeyCode::ShiftRight) => (8, 12, ModifiersState::SHIFT),
+        PhysicalKey::Code(KeyCode::AltLeft) => (16, 48, ModifiersState::ALT),
+        PhysicalKey::Code(KeyCode::AltRight) => (32, 48, ModifiersState::ALT),
+        PhysicalKey::Code(KeyCode::SuperLeft) => (64, 192, ModifiersState::SUPER),
+        PhysicalKey::Code(KeyCode::SuperRight) => (128, 192, ModifiersState::SUPER),
+        _ => return modifiers,
+    };
+    if state == ElementState::Pressed { *pressed |= bit; } else { *pressed &= !bit; }
+    modifiers.set(modifier, *pressed & mask != 0);
+    modifiers
+}
+
+#[cfg(test)]
+mod keyboard_tests {
+    use super::*;
+
+    #[test]
+    fn native_key_event_payload_keeps_control_sides_repeat_and_modifiers() {
+        for (physical, location, code) in [
+            (KeyCode::ControlLeft, winit::keyboard::KeyLocation::Left, "ControlLeft"),
+            (KeyCode::ControlRight, winit::keyboard::KeyLocation::Right, "ControlRight"),
+        ] {
+            for (state, repeat, ctrl) in [(ElementState::Pressed, true, true),
+                (ElementState::Released, false, false)] {
+                let mut modifiers = ModifiersState::SHIFT | ModifiersState::ALT | ModifiersState::SUPER;
+                modifiers.set(ModifiersState::CONTROL, ctrl);
+                let input = native_keyboard_input_fields(&Key::Named(NamedKey::Control),
+                    physical.into(), state, repeat, modifiers);
+                assert_eq!(input.key_code, 17);
+                assert_eq!(input.code, code);
+                let dom = keyboard_dom_event(input, location);
+                assert_eq!(dom.event_type, if state == ElementState::Pressed { "keydown" } else { "keyup" });
+                assert_eq!(dom.key(), "Control");
+                assert_eq!(dom.code(), code);
+                assert_eq!(dom.location(), if location == winit::keyboard::KeyLocation::Left { 1 } else { 2 });
+                assert_eq!(dom.repeat(), repeat);
+                assert_eq!(dom.char_code, None);
+                assert_eq!(dom.ctrl_key, ctrl);
+                assert!(dom.shift_key && dom.alt_key && dom.meta_key);
+            }
+        }
+    }
+
+    #[test]
+    fn native_control_keeps_physical_side_and_legacy_code() {
+        for (physical, code) in [(KeyCode::ControlLeft, "ControlLeft"),
+            (KeyCode::ControlRight, "ControlRight")] {
+            assert_eq!(physical_key_fields(&Key::Named(NamedKey::Control), physical.into()),
+                ("Control".into(), code.into(), 17));
+        }
+        assert_eq!(physical_key_fields(&Key::Character("q".into()), KeyCode::KeyA.into()),
+            ("q".into(), "KeyA".into(), 65));
+    }
+
+    #[test]
+    fn modifier_events_precede_flags_and_keep_other_side_pressed() {
+        let mut pressed = 0;
+        let mut flags = ModifiersState::empty();
+        for (key, state, expected) in [
+            (KeyCode::ControlLeft, ElementState::Pressed, true),
+            (KeyCode::ControlRight, ElementState::Pressed, true),
+            (KeyCode::ControlLeft, ElementState::Released, true),
+            (KeyCode::ControlRight, ElementState::Released, false),
+        ] {
+            flags = update_native_modifiers(key.into(), state, flags, &mut pressed);
+            assert_eq!(flags.control_key(), expected);
+        }
+    }
+}
+
+pub(crate) fn native_keyboard_dom_event(event: &KeyEvent, modifiers: ModifiersState) -> crate::dom::events::DomEvent {
+    let input = native_keyboard_input(event, modifiers);
+    keyboard_dom_event(input, event.location)
+}
+
+fn keyboard_dom_event(input: UiEvent, location: winit::keyboard::KeyLocation) -> crate::dom::events::DomEvent {
+    let mut dom = crate::dom::events::DomEvent::new(input.kind, 0);
+    dom.key_code = input.key_code as u32;
+    let mut characters = input.key.chars();
+    let first = characters.next();
+    dom.char_code = if characters.next().is_none() { first } else { None };
+    dom.key = input.key;
+    dom.set_code(input.code);
+    dom.set_repeat(input.repeat);
+    dom.set_location(match location {
+        winit::keyboard::KeyLocation::Standard => 0,
+        winit::keyboard::KeyLocation::Left => 1,
+        winit::keyboard::KeyLocation::Right => 2,
+        winit::keyboard::KeyLocation::Numpad => 3,
+    });
+    dom.ctrl_key = input.ctrl_key;
+    dom.shift_key = input.shift_key;
+    dom.alt_key = input.alt_key;
+    dom.meta_key = input.meta_key;
+    dom
 }

@@ -36,9 +36,17 @@ pub struct Constraints {
     /// context. Flex items do this, which means their internal floats contribute
     /// to the item's auto cross-size instead of escaping and collapsing it.
     pub force_independent_formatting_context: bool,
+    /// First table row-sizing pass: measure this cell's natural content height.
+    /// This applies only to this invocation, not to its descendants.
+    pub table_cell_measurement: bool,
 }
 
 impl Constraints {
+    pub(crate) fn with_independent_formatting_context(mut self) -> Self {
+        self.force_independent_formatting_context = true;
+        self
+    }
+
     #[inline]
     pub fn new(
         available_width: f32,
@@ -57,6 +65,7 @@ impl Constraints {
             forced_width: None,
             forced_height: None,
             force_independent_formatting_context: false,
+            table_cell_measurement: false,
         }
     }
 
@@ -80,6 +89,7 @@ impl Constraints {
             forced_width: None,
             forced_height: None,
             force_independent_formatting_context: false,
+            table_cell_measurement: false,
         }
     }
 
@@ -104,6 +114,7 @@ impl Constraints {
             forced_width,
             forced_height,
             force_independent_formatting_context: false,
+            table_cell_measurement: false,
         }
     }
 }

@@ -1,6 +1,1260 @@
 // Ported from tests/test_css.cpp
 
 #[test]
+fn control_text_alignment_uses_ua_defaults_and_author_cascade() {
+    let doc = parse_and_layout(r#"<!doctype html><style>
+        #host { text-align:right; direction:rtl }
+        .inherit { text-align:inherit }
+        .override { text-align:left }
+        </style><div id=host><button id=button>Play</button>
+        <input id=submit type=SUBMIT value=Play><input id=reset type=RESET value=Reset>
+        <input id=action type=BUTTON value=Action><input id=text value=Text>
+        <select id=select><option>Option</option></select><textarea id=area>Text</textarea>
+        <button id=inherited class=inherit>Inherited</button>
+        <button id=overridden class=override>Override</button>
+        <input id=explicit class=override value=Text></div>"#, 600.0);
+    let alignment = |id| doc.get_node(doc.get_element_by_id(id).unwrap()).unwrap().style.text_align;
+    for id in ["button", "submit", "reset", "action"] {
+        assert_eq!(alignment(id), TextAlign::Center, "{id}");
+    }
+    for id in ["text", "select", "area"] {
+        assert_eq!(alignment(id), TextAlign::Start, "{id}");
+    }
+    assert_eq!(alignment("inherited"), TextAlign::Right);
+    assert_eq!(alignment("overridden"), TextAlign::Left);
+    assert_eq!(alignment("explicit"), TextAlign::Left);
+}
+
+#[test]
+fn control_font_weight_uses_ua_initial_and_author_cascade() {
+    for (tag, attributes, content) in [
+        ("input", "value=Text", ""),
+        ("input", "type=submit value=Submit", ""),
+        ("input", "type=button value=Action", ""),
+        ("input", "type=reset value=Reset", ""),
+        ("select", "", "<option>Option</option>"),
+        ("textarea", "", "Text"),
+        ("button", "", "Action"),
+    ] {
+        let mut html = String::from(r#"<!doctype html><style>
+            article { font-weight:700 }
+            .explicit { font-weight:700 }
+            .inherited { font-weight:inherit }
+            .important { font-weight:600 !important }
+            </style><article id=host><span id=ordinary>Text</span>"#);
+        for (id, class, inline) in [
+            ("default", "", ""),
+            ("explicit", "explicit", ""),
+            ("inherited", "inherited", ""),
+            ("important", "important", "font-weight:900"),
+        ] {
+            html.push_str(&format!(
+                "<{tag} id={id} class='{class}' style='{inline}' {attributes}>{content}",
+            ));
+            if tag != "input" { html.push_str(&format!("</{tag}>")); }
+        }
+        html.push_str("</article>");
+        let doc = parse_and_layout(&html, 600.0);
+        for (id, expected) in [("host", 700), ("ordinary", 700), ("default", 400),
+            ("explicit", 700), ("inherited", 700), ("important", 600)] {
+            let node = doc.get_node(doc.get_element_by_id(id).unwrap()).unwrap();
+            assert_eq!(node.style.font_weight.value(), expected, "{tag} {attributes}: {id}");
+        }
+    }
+}
+
+#[test]
+fn streamed_control_font_weight_preserves_ua_reset_and_author_overrides() {
+    for tag in ["input", "select", "textarea", "button"] {
+        let mut frame = EngineFrame::empty(600.0, 300.0);
+        frame.start_streaming("https://control-weight.test/");
+        let mut html = String::from(r#"<!doctype html><style>
+            article { font-weight:700 }
+            .explicit { font-weight:700 }
+            .inherited { font-weight:inherit }
+            .important { font-weight:600 !important }
+            </style><article id=host>"#);
+        for id in ["default", "explicit", "inherited", "important"] {
+            html.push_str(&format!("<{tag} id={id} class={id} style='{}'>",
+                if id == "important" { "font-weight:900" } else { "" }));
+            if tag == "select" { html.push_str("<option>Option</option>"); }
+            if tag != "input" { html.push_str(&format!("</{tag}>")); }
+        }
+        html.push_str("</article>");
+        frame.feed_html_chunk(html.as_bytes());
+        frame.update_frame();
+        let ids = ["default", "explicit", "inherited", "important"];
+        let node_ids = ids.map(|id| frame.doc.get_element_by_id(id).unwrap());
+        for (css, expected) in [
+            ("", [400, 700, 700, 600]),
+            ("article{font-weight:500}", [400, 700, 500, 600]),
+            (".explicit{font-weight:inherit}.inherited{font-weight:initial}.important{font-weight:300}",
+                [400, 500, 400, 600]),
+            (".important{font-weight:800 !important}", [400, 500, 400, 800]),
+        ] {
+            if !css.is_empty() {
+                frame.feed_html_chunk(format!("<style>{css}</style>").as_bytes());
+                frame.update_frame();
+            }
+            for ((id, node_id), weight) in ids.into_iter().zip(node_ids).zip(expected) {
+                assert_eq!(frame.doc.get_element_by_id(id), Some(node_id));
+                assert_eq!(frame.doc.get_node(node_id).unwrap().style.font_weight.value(), weight,
+                    "{tag} {id} after {css}");
+            }
+        }
+    }
+}
+
+#[test]
+fn audio_without_controls_does_not_consume_a_grid_slot() {
+    let doc = parse_and_layout(r#"<style>
+        #host { display:grid; grid-template-columns:100px 100px; gap:10px }
+        #host > div { height:20px }
+        #override { display:block; width:40px; height:20px }
+        </style><div id=host><div id=first></div><audio id=silent></audio>
+        <div id=second></div></div><audio id=player controls></audio>
+        <audio id=override></audio>"#, 400.0);
+    let node = |id| doc.get_node(doc.get_element_by_id(id).unwrap()).unwrap();
+    assert_eq!(node("silent").style.display, Display::None);
+    assert_ne!(node("player").style.display, Display::None);
+    assert_eq!(node("override").style.display, Display::Block);
+    assert_eq!(node("first").layout.border_rect.y, node("second").layout.border_rect.y);
+    assert_eq!(node("second").layout.border_rect.x - node("first").layout.border_rect.x, 110.0);
+}
+
+#[test]
+fn changing_audio_controls_reflows_grid_without_replacing_nodes() {
+    let mut frame = EngineFrame::empty(400.0, 300.0);
+    frame.start_streaming("https://audio-layout.test/");
+    frame.feed_html_chunk(br#"<style>#host{display:grid;grid-template-columns:100px 100px;gap:10px}
+        #host>*{height:20px}</style><div id=host><div id=first></div>
+        <audio id=player></audio><div id=last></div></div>"#);
+    frame.update_frame();
+    let first = frame.doc.get_element_by_id("first").unwrap();
+    let last = frame.doc.get_element_by_id("last").unwrap();
+    let player = frame.doc.get_element_by_id("player").unwrap();
+    let y = |frame: &EngineFrame, id| frame.doc.get_node(id).unwrap().layout.border_rect.y;
+    assert_eq!(y(&frame, first), y(&frame, last));
+    frame.set_attribute(player, "controls", "");
+    frame.update_frame();
+    assert_ne!(frame.doc.get_node(player).unwrap().style.display, Display::None);
+    assert!(y(&frame, last) > y(&frame, first));
+    frame.doc.remove_attribute(player, "controls");
+    frame.mark_style_dirty();
+    frame.update_frame();
+    assert_eq!(frame.doc.get_element_by_id("player"), Some(player));
+    assert_eq!(frame.doc.get_node(player).unwrap().style.display, Display::None);
+    assert_eq!(y(&frame, first), y(&frame, last));
+}
+
+#[test]
+fn fragmentation_keyword_grammars_preserve_values_and_match_supports() {
+    for property in ["break-before", "break-after", "page-break-before", "page-break-after"] {
+        let legacy = property.starts_with("page-");
+        let values: &[&str] = if legacy { &["auto", "avoid", "always", "left", "right"] }
+            else { &["auto", "avoid", "always", "all", "page", "left", "right", "recto", "verso",
+                "avoid-page", "avoid-column", "column", "avoid-region", "region"] };
+        let mut style = crate::ComputedStyle::default();
+        for value in values.iter().copied().chain(["/*a*/LEFT/*b*/", r"a\76 oid"]) {
+            assert!(crate::css::supports_condition_matches(&format!("({property}:{value})")));
+            crate::css::apply_property(&mut style, property, value);
+            let actual = if property.ends_with("before") { style.break_before } else { style.break_after };
+            let expected = match value { "/*a*/LEFT/*b*/" => "left", r"a\76 oid" => "avoid",
+                "always" if legacy => "page", value => value };
+            assert_eq!(actual.as_css_str(), expected, "{property}:{value}");
+        }
+        let before = (style.break_before, style.break_after);
+        for value in ["unknown", "avoid column", "page junk", "", "left,right"] {
+            assert!(!crate::css::supports_condition_matches(&format!("({property}:{value})")));
+            crate::css::apply_property(&mut style, property, value);
+            assert_eq!((style.break_before, style.break_after), before);
+        }
+        if legacy {
+            for value in ["page", "column", "avoid-page", "all"] {
+                assert!(!crate::css::supports_condition_matches(&format!("({property}:{value})")));
+                crate::css::apply_property(&mut style, property, value);
+                assert_eq!((style.break_before, style.break_after), before);
+            }
+        }
+    }
+    for property in ["break-inside", "page-break-inside"] {
+        let mut style = crate::ComputedStyle::default();
+        for value in ["auto", "avoid", "avoid-page", "avoid-column", "avoid-region"] {
+            let valid = property == "break-inside" || matches!(value, "auto" | "avoid");
+            let previous = style.break_inside;
+            assert_eq!(crate::css::supports_condition_matches(&format!("({property}:{value})")), valid);
+            crate::css::apply_property(&mut style, property, value);
+            if valid { assert_eq!(style.break_inside.as_css_str(), value); }
+            else { assert_eq!(style.break_inside, previous); }
+        }
+    }
+}
+
+#[test]
+fn streamed_table_width_constraints_update_retained_geometry() {
+    let mut frame = EngineFrame::empty(800.0, 300.0);
+    frame.start_streaming("https://example.test/");
+    frame.feed_html_chunk(br#"<style>body{margin:0}table{border-spacing:0;font:10px monospace}td{padding:0}</style><table id=t><tr><td>alpha beta gamma delta epsilon zeta eta theta iota kappa</td></tr></table>"#);
+    frame.update_frame();
+    let table = frame.doc.get_element_by_id("t").unwrap();
+    assert!(frame.doc.get_bounding_client_rect(table).unwrap().w > 80.0);
+    frame.feed_html_chunk(br#"<style>#t{max-width:80px}</style>"#);
+    frame.update_frame();
+    assert_eq!(frame.doc.get_bounding_client_rect(table).unwrap().w, 80.0);
+    frame.feed_html_chunk(br#"<style>#t{min-width:120px}</style>"#);
+    frame.update_frame();
+    assert_eq!(frame.doc.get_bounding_client_rect(table).unwrap().w, 120.0);
+    assert_eq!(frame.doc.get_element_by_id("t"), Some(table));
+}
+
+#[test]
+fn streamed_break_alias_cssom_updates_retained_column_flow() {
+    let mut frame = EngineFrame::empty(800.0, 300.0);
+    frame.start_streaming("https://example.test/");
+    frame.feed_html_chunk(br#"<style>body{margin:0}#cols{columns:2;column-fill:auto;column-gap:0;width:200px}#cols>div{height:20px}</style><div id=cols><div id=a></div><div id=b style='break-before:column'></div></div>"#);
+    frame.update_frame();
+    let b = frame.doc.get_element_by_id("b").unwrap();
+    assert_eq!(frame.doc.get_bounding_client_rect(b).unwrap().x, 100.0);
+    frame.doc.set_style_property(b, "page-break-before", "always");
+    frame.update_frame();
+    assert_eq!(frame.doc.get_style_property(b, "break-before").as_deref(), Some("page"));
+    assert_eq!(frame.doc.get_bounding_client_rect(b).unwrap().x, 0.0);
+    frame.doc.remove_style_property(b, "page-break-before");
+    frame.update_frame();
+    assert_eq!(frame.doc.computed_style_property_current(b, "break-before"), "auto");
+    assert_eq!(frame.doc.get_element_by_id("b"), Some(b));
+}
+
+#[test]
+fn streamed_multicol_max_height_changes_distribution_before_eof() {
+    let mut frame = EngineFrame::empty(800.0, 300.0);
+    frame.start_streaming("https://example.test/");
+    frame.feed_html_chunk(br#"<style>body{margin:0}#cols{columns:2;column-fill:auto;column-gap:0;width:200px}#cols>div{height:20px;break-inside:avoid}</style><div id=cols><div id=a></div><div id=b></div><div id=c></div></div>"#);
+    frame.update_frame();
+    let c = frame.doc.get_element_by_id("c").unwrap();
+    assert_eq!(frame.doc.get_bounding_client_rect(c).unwrap().x, 0.0);
+    frame.feed_html_chunk(br#"<style>#cols{max-height:30px}</style>"#);
+    frame.update_frame();
+    assert_eq!(frame.doc.get_bounding_client_rect(c).unwrap().x, 200.0);
+    frame.feed_html_chunk(br#"<style>#cols{max-height:none}</style>"#);
+    frame.update_frame();
+    assert_eq!(frame.doc.get_bounding_client_rect(c).unwrap().x, 0.0);
+    assert_eq!(frame.doc.get_element_by_id("c"), Some(c));
+}
+
+#[test]
+fn streamed_multicol_overflow_columns_publish_before_eof() {
+    let mut frame = EngineFrame::empty(800.0, 300.0);
+    frame.start_streaming("https://example.test/");
+    frame.feed_html_chunk(br#"<style>body{margin:0}#cols{columns:2;column-fill:auto;column-gap:0;width:200px;height:30px}#cols>div{height:20px;break-inside:avoid}</style><div id=cols><div id=a></div><div id=b></div><div id=c></div></div>"#);
+    frame.update_frame();
+    let cols = frame.doc.get_element_by_id("cols").unwrap();
+    let c = frame.doc.get_element_by_id("c").unwrap();
+    assert_eq!(frame.doc.get_bounding_client_rect(c).unwrap().x, 200.0);
+    frame.feed_html_chunk(br#"<style>#cols{direction:rtl}</style>"#);
+    frame.update_frame();
+    assert_eq!(frame.doc.get_bounding_client_rect(c).unwrap().x, -100.0);
+    frame.feed_html_chunk(br#"<style>#cols{height:100px}</style>"#);
+    frame.update_frame();
+    let rect = frame.doc.get_bounding_client_rect(c).unwrap();
+    assert_eq!((rect.x, rect.y), (100.0, 40.0));
+    assert_eq!(frame.doc.get_element_by_id("cols"), Some(cols));
+}
+
+#[test]
+fn streamed_hidden_scroll_offsets_survive_rules_and_clamp_on_growth() {
+    let mut frame = EngineFrame::empty(800.0, 400.0);
+    frame.start_streaming("https://example.test/");
+    frame.feed_html_chunk(br#"<style>body{margin:0}#pane{width:100px;height:40px;overflow:hidden;white-space:pre}</style>
+        <div id=pane>one two three four five six seven eight nine ten
+one two three
+one two three
+one two three
+one two three
+one two three</div>"#);
+    frame.update_frame();
+    let pane = frame.doc.get_element_by_id("pane").unwrap();
+    frame.doc.element_scroll_to(pane, 20.0, 15.0);
+    frame.feed_html_chunk(br#"<style>#pane{margin-left:12px}</style>"#);
+    frame.update_frame();
+    assert_eq!((frame.doc.element_scroll_left(pane), frame.doc.element_scroll_top(pane)), (20.0, 15.0));
+    frame.feed_html_chunk(br#"<style>#pane{width:800px;height:400px}</style>"#);
+    frame.update_frame();
+    assert_eq!((frame.doc.element_scroll_left(pane), frame.doc.element_scroll_top(pane)), (0.0, 0.0));
+    assert_eq!(frame.doc.get_element_by_id("pane"), Some(pane));
+}
+
+#[test]
+fn streamed_multicol_finalization_updates_margins_and_clamps_removed_overflow() {
+    let mut frame = EngineFrame::empty(500.0, 300.0);
+    frame.start_streaming("https://example.test/");
+    frame.feed_html_chunk(br#"<style>body{margin:0}#columns{columns:2;column-fill:auto;
+        column-gap:0;width:200px;height:30px;overflow:auto;scrollbar-width:none}
+        #columns>div{width:160px;height:60px}#b{break-before:column}#after{height:10px}</style>
+        <div id=columns><div id=a>a</div><div id=b>b</div></div><div id=after></div>"#);
+    frame.update_frame();
+    let columns = frame.doc.get_element_by_id("columns").unwrap();
+    let after = frame.doc.get_element_by_id("after").unwrap();
+    frame.doc.element_scroll_to(columns, 500.0, 500.0);
+    assert!(frame.doc.element_scroll_left(columns) > 0.0);
+    assert!(frame.doc.element_scroll_top(columns) > 0.0);
+    frame.feed_html_chunk(br#"<style>#columns{margin-bottom:24px}#columns>div{display:none}</style>"#);
+    frame.update_frame();
+    let node = frame.doc.find_webcore(columns).unwrap();
+    assert_eq!((node.layout.scroll_width, node.layout.scroll_height), (200.0, 30.0));
+    assert_eq!((frame.doc.element_scroll_left(columns), frame.doc.element_scroll_top(columns)), (0.0, 0.0));
+    assert_eq!(frame.doc.get_bounding_client_rect(after).unwrap().y
+        - frame.doc.get_bounding_client_rect(columns).unwrap().bottom(), 24.0);
+    assert_eq!(frame.doc.get_element_by_id("columns"), Some(columns));
+}
+
+#[test]
+fn streamed_fragmentation_alias_updates_geometry_before_document_completion() {
+    let mut frame = EngineFrame::empty(400.0, 200.0);
+    frame.start_streaming("https://example.test/");
+    frame.feed_html_chunk(br#"<style>#host{columns:3;column-fill:auto;width:300px;column-gap:0}
+        #host>div{height:10px}</style><div id=host><div id=a>a</div><div id=b>b</div></div>"#);
+    frame.update_frame();
+    let a = frame.doc.get_element_by_id("a").unwrap();
+    let b = frame.doc.get_element_by_id("b").unwrap();
+    let same_column = |frame: &EngineFrame|
+        (frame.doc.get_bounding_client_rect(a).unwrap().x
+            - frame.doc.get_bounding_client_rect(b).unwrap().x).abs() < 1.0;
+    assert!(same_column(&frame));
+    frame.feed_html_chunk(br#"<style>#b{--break:column;break-before:var(--break)}</style>"#);
+    frame.update_frame();
+    assert!(!same_column(&frame));
+    frame.feed_html_chunk(br#"<style>#b{page-break-before:always}</style>"#);
+    frame.update_frame();
+    assert!(same_column(&frame));
+    assert_eq!(frame.doc.computed_style_property_current(b, "break-before"), "page");
+    frame.feed_html_chunk(br#"<style>#b{page-break-before:column!important}</style>"#);
+    frame.update_frame();
+    assert!(same_column(&frame));
+    assert_eq!(frame.doc.get_element_by_id("b"), Some(b));
+}
+
+#[test]
+fn fragmentation_legacy_aliases_share_cascade_precedence_and_cssom_values() {
+    let doc = parse_and_layout(r#"<style>
+        #legacy { page-break-before:always!important; break-before:column }
+        #modern { break-before:column!important; page-break-before:always }
+        #inside { page-break-inside:avoid!important; break-inside:avoid-page }
+        #invalid { break-before:recto; break-before:unknown }
+        </style><div id=legacy></div><div id=modern></div><div id=inside></div>
+        <div id=invalid></div>"#, 400.0);
+    for (name, property, expected) in [("legacy", "break-before", "page"),
+        ("legacy", "page-break-before", "always"), ("modern", "break-before", "column"),
+        ("modern", "page-break-before", ""), ("inside", "break-inside", "avoid"),
+        ("invalid", "break-before", "recto")] {
+        let id = doc.get_element_by_id(name).unwrap();
+        assert_eq!(doc.computed_style_property_current(id, property), expected, "{name}/{property}");
+    }
+}
+
+#[test]
+fn inline_negative_horizontal_margins_preserve_outer_and_painted_extents() {
+    for text in ["", "text"] {
+        let doc = parse_and_layout(&format!(r#"<style>
+            body {{ margin:0 }}
+            #host {{ width:100px; overflow:auto }}
+            #box {{ display:inline-block; width:120px; height:20px;
+                margin-left:-10px; margin-right:-10px }}
+            </style><div id=host><span id=box>{text}</span></div>"#), 300.0);
+        let host = doc.get_node(doc.get_element_by_id("host").unwrap()).unwrap();
+        let node = doc.get_node(doc.get_element_by_id("box").unwrap()).unwrap();
+        assert_eq!(node.layout.border_rect.w, 120.0);
+        assert_eq!(node.layout.margin_rect.w, 100.0);
+        assert_eq!(node.layout.margin_rect.x, host.layout.content_rect.x);
+        // The painted right edge extends by 10px, not the invented 20px
+        // produced by retaining the border width at the margin-box origin.
+        assert!((host.layout.scroll_width - 110.0).abs() < 0.01,
+            "{text:?}: {}", host.layout.scroll_width);
+    }
+}
+
+#[test]
+fn streamed_inline_negative_margins_update_retained_scroll_extents() {
+    let mut frame = EngineFrame::empty(300.0, 160.0);
+    frame.start_streaming("https://example.test/");
+    frame.feed_html_chunk(br#"<style>body{margin:0}#host{width:100px;overflow:auto}
+        #box{display:inline-block;width:120px;height:20px}</style>
+        <div id=host><span id=box>text</span></div>"#);
+    frame.update_frame();
+    let host = frame.doc.get_element_by_id("host").unwrap();
+    let box_id = frame.doc.get_element_by_id("box").unwrap();
+    for (margins, outer, scroll) in [("-10px", 100.0, 110.0),
+        ("0px", 120.0, 120.0), ("-60px", 0.0, 100.0)] {
+        frame.feed_html_chunk(format!("<style>#box{{margin-inline:{margins}}}</style>").as_bytes());
+        frame.update_frame();
+        assert_eq!(frame.doc.get_element_by_id("box"), Some(box_id));
+        assert_eq!(frame.doc.get_node(box_id).unwrap().layout.margin_rect.w, outer);
+        assert_eq!(frame.doc.get_node(box_id).unwrap().layout.border_rect.w, 120.0);
+        assert_eq!(frame.doc.get_node(host).unwrap().layout.scroll_width, scroll);
+        frame.update_frame();
+        assert_eq!(frame.doc.get_node(host).unwrap().layout.scroll_width, scroll);
+    }
+}
+
+#[test]
+fn image_rendering_inherits_and_css_wide_values_reset_through_cascade() {
+    let doc = parse_and_layout(r#"<style>
+        #parent { image-rendering: crisp-edges }
+        #initial { image-rendering: initial }
+        #unset { image-rendering: unset }
+        #invalid { image-rendering: smooth extra }
+        </style><div id=parent><img id=inherited><img id=initial>
+        <img id=unset><img id=invalid></div>"#, 300.0);
+    for (id,expected) in [("parent","crisp-edges"),("inherited","crisp-edges"),
+        ("initial","auto"),("unset","crisp-edges"),("invalid","crisp-edges")] {
+        let node = doc.get_node(doc.get_element_by_id(id).unwrap()).unwrap();
+        assert_eq!(node.style.rare().image_rendering.as_css_str(),expected,"{id}");
+    }
+}
+
+#[test]
+fn replaced_media_author_overflow_keeps_computed_values_but_does_not_scroll() {
+    for tag in ["img", "canvas", "video", "audio", "iframe"] {
+        for value in ["hidden", "auto", "scroll"] {
+            let mut doc = parse_and_layout(&format!(
+                "<style>#media{{width:40px;height:30px;padding:7px;border:3px solid black;overflow:{value};overflow-clip-margin:content-box 15px;scrollbar-gutter:stable both-edges}}</style><{tag} id=media></{tag}>"
+            ), 400.0);
+            let id = doc.get_element_by_id("media").unwrap();
+            let node = doc.get_node(id).unwrap();
+            let computed = match value {
+                "hidden" => Overflow::Hidden,
+                "auto" => Overflow::Auto,
+                _ => Overflow::Scroll,
+            };
+            assert_eq!(node.style.overflow_x, computed, "{tag}/{value}");
+            assert_eq!(node.style.overflow_y, computed, "{tag}/{value}");
+            assert_eq!(node.used_overflow(), (Overflow::Clip, Overflow::Clip));
+            assert_eq!(node.scrollbar_gutter_widths(), (0.0, 0.0));
+            let clip = crate::css::overflow_clip_rect_for_node(node, 0.0, 0.0, 16.0, 16.0);
+            let content = node.layout.content_rect;
+            assert_eq!(clip, Rect::new(content.x - 15.0, content.y - 15.0,
+                content.w + 30.0, content.h + 30.0), "{tag}/{value}: used clip must allow the authored outset");
+            let node = doc.get_box_by_id_mut(id).unwrap();
+            node.layout.scroll_width = 500.0;
+            node.layout.scroll_height = 500.0;
+            doc.element_scroll_to(id, 50.0, 50.0);
+            assert_eq!(doc.element_scroll_left(id), 0.0);
+            assert_eq!(doc.element_scroll_top(id), 0.0);
+        }
+    }
+    for (kind, expected) in [("IMAGE", Overflow::Clip), (" image ", Overflow::Scroll),
+        ("text", Overflow::Scroll)] {
+        let doc = parse_and_layout(&format!(
+            "<input id=control type='{kind}' style='overflow:scroll'>"
+        ), 400.0);
+        let node = doc.get_node(doc.get_element_by_id("control").unwrap()).unwrap();
+        assert_eq!(node.used_overflow(), (expected, expected), "{kind}");
+    }
+}
+
+#[test]
+fn replaced_media_ua_clip_defaults_preserve_author_overrides() {
+    let doc = parse_and_layout(r#"<style>
+        img, video, canvas { width:40px; height:30px; padding:7px; border:3px solid black }
+        #visible { overflow:visible; overflow-clip-margin:border-box 5px }
+        </style><img id=image><video id=video></video><canvas id=canvas></canvas>
+        <img id=visible>"#, 400.0);
+    for id in ["image", "video", "canvas"] {
+        let node = doc.get_node(doc.get_element_by_id(id).unwrap()).unwrap();
+        assert_eq!(node.style.overflow_x, Overflow::Clip, "{id}");
+        assert_eq!(node.style.overflow_y, Overflow::Clip, "{id}");
+        assert_eq!(node.style.overflow_clip_margin, "content-box");
+        let clip = crate::css::overflow_clip_rect_for_node(node, 0.0, 0.0, 16.0, 16.0);
+        assert_eq!(clip, node.layout.content_rect, "{id}: clipping includes padding");
+    }
+    let node = doc.get_node(doc.get_element_by_id("visible").unwrap()).unwrap();
+    assert_eq!(node.style.overflow_x, Overflow::Visible);
+    assert_eq!(node.style.overflow_y, Overflow::Visible);
+    assert_eq!(node.style.overflow_clip_margin, "border-box 5px");
+}
+
+#[test]
+fn typed_registration_state_uses_parent_defaults_and_local_dependency_scope() {
+    let doc = parse_and_layout(r#"<style>
+        @property --size { syntax: "<length>"; inherits: false; initial-value: 7px; }
+        @property --tall { syntax: "<length>"; inherits: true; initial-value: 9px; }
+        @property --gap { syntax: "<length>"; inherits: false; initial-value: 3px; }
+        @property --ink { syntax: "<color>"; inherits: false; initial-value: black; }
+        #parent { font-size: 10px; --tall: 24px; }
+        #target { font-size: 20px; --size: 50px; --tall: 60px; --local: 2em; }
+        #target:hover { font-size: 30px; color: blue; --size: red; --tall: red;
+            --gap: var(--local); --ink: currentcolor;
+            width: var(--size); height: var(--tall); padding-left: var(--gap); background-color: var(--ink); }
+        </style><div id=parent><div id=target>x</div></div>"#, 400.0);
+    let node = doc.get_node(doc.get_element_by_id("target").unwrap()).unwrap();
+    let hover = node.style.hover_style.as_ref().unwrap();
+    assert_eq!(hover.width, CssLength::Px(7.0));
+    assert_eq!(hover.height, CssLength::Px(24.0));
+    assert_eq!(hover.padding_left, CssLength::Px(60.0));
+    assert_eq!(hover.background_color, Color::rgb(0, 0, 255));
+    assert_eq!(node.style.custom_props.get("--size").map(String::as_str), Some("50px"));
+}
+
+#[test]
+fn typed_registration_pseudo_resets_noninheritance_and_computes_own_context() {
+    let doc = parse_and_layout(r#"<style>
+        @property --size { syntax: "<length>"; inherits: false; initial-value: 7px; }
+        @property --tall { syntax: "<length>"; inherits: true; initial-value: 9px; }
+        @property --gap { syntax: "<length>"; inherits: false; initial-value: 3px; }
+        @property --ink { syntax: "<color>"; inherits: false; initial-value: black; }
+        html { font-size: 10px; }
+        #target { font-size: 20px; --size: 50px; --tall: 60px; }
+        #target::before { content: "before"; font-size: 30px; color: blue;
+            --size: red; --tall: red; --gap: calc(2em + 1rem); --ink: currentcolor;
+            width: var(--size); height: var(--tall); padding-left: var(--gap); background-color: var(--ink); }
+        #target::after { content: "after"; width: var(--size); height: var(--tall); }
+        </style><div id=target>x</div>"#, 400.0);
+    let node = doc.get_node(doc.get_element_by_id("target").unwrap()).unwrap();
+    let before = node.style.before_style.as_ref().unwrap();
+    assert_eq!(before.width, CssLength::Px(7.0));
+    assert_eq!(before.height, CssLength::Px(60.0));
+    assert_eq!(before.padding_left, CssLength::Px(70.0));
+    assert_eq!(before.background_color, Color::rgb(0, 0, 255));
+    let after = node.style.after_style.as_ref().unwrap();
+    assert_eq!(after.width, CssLength::Px(7.0));
+    assert_eq!(after.height, CssLength::Px(60.0));
+    assert_eq!(after.custom_props.get("--size").map(String::as_str), Some("7px"));
+}
+
+#[test]
+fn typed_registration_state_and_pseudo_cycles_and_explicit_inherit_use_correct_scope() {
+    let doc = parse_and_layout(r#"<style>
+        @property --size { syntax: "<length>"; inherits: false; initial-value: 7px; }
+        #parent { --size: 24px; }
+        #target { --size: 50px; }
+        #target:hover { --size: inherit; width: var(--size); }
+        #target::before { content: "x"; --size: inherit; width: var(--size); }
+        #target::after { content: "x"; --size: var(--loop); --loop: var(--size); width: var(--size); }
+        #cycle { --size: 50px; }
+        #cycle:hover { --size: var(--loop); --loop: var(--size); width: var(--size); }
+        </style><div id=parent><div id=target>x</div><div id=cycle>x</div></div>"#, 400.0);
+    let node = doc.get_node(doc.get_element_by_id("target").unwrap()).unwrap();
+    assert_eq!(node.style.hover_style.as_ref().unwrap().width, CssLength::Px(24.0));
+    assert_eq!(node.style.before_style.as_ref().unwrap().width, CssLength::Px(50.0));
+    assert_eq!(node.style.after_style.as_ref().unwrap().width, CssLength::Px(7.0));
+    let node = doc.get_node(doc.get_element_by_id("cycle").unwrap()).unwrap();
+    assert_eq!(node.style.hover_style.as_ref().unwrap().width, CssLength::Px(7.0));
+}
+
+#[test]
+fn typed_registration_scope_cache_respects_local_font_and_color() {
+    let doc = parse_and_layout(r#"<style>
+        @property --gap { syntax: "<length>"; inherits: false; initial-value: 0px; }
+        @property --ink { syntax: "<color>"; inherits: false; initial-value: black; }
+        .target { --gap: 1em; --ink: currentColor; width:var(--gap); background:var(--ink); }
+        #small { font-size:20px; color:red; }
+        #large { font-size:40px; color:blue; }
+        </style><div><div id=small class=target>x</div><div id=large class=target>x</div></div>"#, 500.0);
+    let small = doc.get_node(doc.get_element_by_id("small").unwrap()).unwrap();
+    let large = doc.get_node(doc.get_element_by_id("large").unwrap()).unwrap();
+    assert_eq!(small.style.width, CssLength::Px(20.0));
+    assert_eq!(large.style.width, CssLength::Px(40.0));
+    assert_eq!(small.style.background_color, Color::rgb(255, 0, 0));
+    assert_eq!(large.style.background_color, Color::rgb(0, 0, 255));
+}
+
+#[test]
+fn typed_registration_scope_cache_reuses_equivalent_contexts() {
+    let doc = parse_and_layout(r#"<style>
+        @property --gap { syntax: "<length>"; inherits: true; initial-value: 0px; }
+        .target { font-size: 20px; --gap: 1em; width: var(--gap); }
+        </style><div><div id=first class=target>x</div><div id=second class=target>x</div></div>"#, 500.0);
+    let first = doc.get_node(doc.get_element_by_id("first").unwrap()).unwrap();
+    let second = doc.get_node(doc.get_element_by_id("second").unwrap()).unwrap();
+    assert_eq!(first.style.width, CssLength::Px(20.0));
+    assert_eq!(second.style.width, CssLength::Px(20.0));
+    assert!(std::sync::Arc::ptr_eq(&first.style.custom_props, &second.style.custom_props));
+}
+
+#[test]
+fn typed_registration_invalid_winning_values_use_inherited_or_initial_defaults() {
+    let doc = parse_and_layout(r#"<style>
+        @property --size { syntax: "<length>"; inherits: false; initial-value: 7px; }
+        @property --inherited { syntax: "<length>"; inherits: true; initial-value: 9px; }
+        #parent { --inherited: 24px; }
+        .target { width: var(--size); height: var(--inherited); }
+        #literal { --size: 20px; --inherited: 13px; }
+        #literal { --size: red; --inherited: red; }
+        #substituted { --size: 20px; --inherited: 13px; }
+        #substituted { --bad: red; --size: var(--bad); --inherited: var(--missing); }
+        #cyclic { --size: var(--loop); --loop: var(--size); }
+        </style><div id=parent><div id=literal class=target>x</div>
+        <div id=substituted class=target>x</div><div id=cyclic class=target>x</div></div>"#, 400.0);
+    for id in ["literal", "substituted", "cyclic"] {
+        let node = doc.get_node(doc.get_element_by_id(id).unwrap()).unwrap();
+        assert_eq!(node.style.width, CssLength::Px(7.0), "{id}: invalid winner must not recover 20px");
+        assert_eq!(node.style.height, CssLength::Px(24.0), "{id}: invalid inherited value uses parent");
+        assert_eq!(node.style.custom_props.get("--size").map(String::as_str), Some("7px"), "{id}");
+    }
+}
+
+#[test]
+fn typed_registration_relative_lengths_compute_before_inheritance() {
+    let doc = parse_and_layout(r#"<style>
+        @property --gap { syntax: "<length>"; inherits: true; initial-value: 3px; }
+        @property --mix { syntax: "<length-percentage>"; inherits: true; initial-value: 0px; }
+        @property --fraction { syntax: "<percentage>"; inherits: true; initial-value: 0%; }
+        #parent { font-size: 20px; --gap: 2em; --mix: calc(25% + 2em); --fraction: calc(10% + 15%); }
+        #child { font-size: 8px; width: var(--gap); margin-left: var(--mix); padding-left: var(--fraction); }
+        </style><div id=parent><div id=child>x</div></div>"#, 400.0);
+    for id in ["parent", "child"] {
+        let node = doc.get_node(doc.get_element_by_id(id).unwrap()).unwrap();
+        assert_eq!(node.style.custom_props.get("--gap").map(String::as_str), Some("40px"), "{id}");
+        assert_eq!(node.style.custom_props.get("--mix").map(String::as_str), Some("calc(25% + 40px)"), "{id}");
+        assert_eq!(node.style.custom_props.get("--fraction").map(String::as_str), Some("25%"), "{id}");
+    }
+    let child = doc.get_node(doc.get_element_by_id("child").unwrap()).unwrap();
+    assert_eq!(child.style.width, CssLength::Px(40.0));
+    assert_eq!(child.style.padding_left, CssLength::Percent(25.0));
+    assert!(child.style.margin_left.has_percentage());
+}
+
+#[test]
+fn typed_registration_lists_and_alternatives_reach_variable_consumers() {
+    let doc = parse_and_layout(r#"<style>
+        @property --edges { syntax: "<length>+"; inherits: true; initial-value: 1px 2px; }
+        @property --choice { syntax: "<length> | auto"; inherits: false; initial-value: 9px; }
+        @property --numbers { syntax: "<number>#"; inherits: true; initial-value: 1, 2; }
+        #parent { font-size: 10px; --edges: 1em 2em; --numbers: calc(1 + 2), 4; }
+        #valid { padding: var(--edges); --choice: auto; width: var(--choice); }
+        #invalid { --edges: red; --choice: 25%; padding: var(--edges); width: var(--choice); }
+        </style><div id=parent><div id=valid>x</div><div id=invalid>x</div></div>"#, 400.0);
+    for id in ["valid", "invalid"] {
+        let node = doc.get_node(doc.get_element_by_id(id).unwrap()).unwrap();
+        assert_eq!(node.style.padding_top, CssLength::Px(10.0), "{id}");
+        assert_eq!(node.style.padding_left, CssLength::Px(20.0), "{id}");
+        assert_eq!(node.style.custom_props.get("--numbers").map(String::as_str), Some("3, 4"), "{id}");
+    }
+    let valid = doc.get_node(doc.get_element_by_id("valid").unwrap()).unwrap();
+    assert!(valid.style.width.is_auto());
+    let invalid = doc.get_node(doc.get_element_by_id("invalid").unwrap()).unwrap();
+    assert_eq!(invalid.style.width, CssLength::Px(9.0));
+}
+
+#[test]
+fn registered_universal_properties_supply_initial_and_inheritance_scopes() {
+    let doc = parse_and_layout(r#"<style>
+        @property --edge { syntax: "*"; inherits: false; initial-value: solid; }
+        @property --tone { syntax: "*"; inherits: true; initial-value: red; }
+        #parent { --edge: dashed; --tone: blue; }
+        .child { border: 1px var(--edge) black; color: var(--tone); }
+        #explicit { --edge: inherit; }
+        #reset { --tone: initial; }
+        </style><div id=parent><div id=child class=child>x</div>
+        <div id=explicit class=child>x</div><div id=reset class=child>x</div></div>"#, 400.0);
+    for (id, edge, color) in [("child", "solid", Color::rgb(0,0,255)),
+        ("explicit", "dashed", Color::rgb(0,0,255)), ("reset", "solid", Color::rgb(255,0,0))] {
+        let node = doc.get_node(doc.get_element_by_id(id).unwrap()).unwrap();
+        assert_eq!(node.style.custom_props.get("--edge").map(String::as_str), Some(edge), "{id}");
+        assert_eq!(node.style.color, color, "{id}");
+        assert_eq!(node.style.border_top_width, CssLength::Px(1.0), "{id}");
+    }
+}
+
+#[test]
+fn escaped_registration_descriptors_reach_the_shared_cascade() {
+    let doc = parse_and_layout(r#"<style>
+        @property --edge { syntax: '\2a '; inherits: f\61lse; initial-value: solid; }
+        @property --tone { syntax: "\*"; inherits: tr\75 e; initial-value: red; }
+        #parent { --edge: dashed; --tone: blue; }
+        #child { border: 2px var(--edge) black; color: var(--tone); }
+        </style><div id=parent><div id=child>Registered value</div></div>"#, 400.0);
+    let child = doc.get_node(doc.get_element_by_id("child").unwrap()).unwrap();
+    assert_eq!(child.style.custom_props.get("--edge").map(String::as_str), Some("solid"));
+    assert_eq!(child.style.color, Color::rgb(0, 0, 255));
+    assert_eq!(child.style.border_top_width, CssLength::Px(2.0));
+}
+
+#[test]
+fn rgb_functions_validate_tokens_components_and_separator_grammar() {
+    for (value, expected) in [
+        (r"r\67 b(10 20 30 / 50%)", Color::rgba(10,20,30,128)),
+        ("RGBA(10,20,30,0.5)", Color::rgba(10,20,30,128)),
+        ("rgb(100% 0 0 / none)", Color::rgba(255,0,0,0)),
+        ("rgb(none 20 30)", Color::rgb(0,20,30)),
+        ("rgb(calc(5 + 5) min(20,30) 30 / calc(25% * 2))", Color::rgba(10,20,30,128)),
+        ("rgb(200%, -20%, 50%)", Color::rgb(255,0,128)),
+    ] {
+        assert_eq!(crate::css::parse_color(value), Some(expected), "{value}");
+        assert!(crate::css::supports_condition_matches(&format!("(color:{value})")), "{value}");
+        let doc = parse_and_layout(&format!("<style>#target{{color:{value}}}</style><div id=target>Color</div>"), 400.0);
+        assert_eq!(doc.get_node(doc.get_element_by_id("target").unwrap()).unwrap().style.color, expected, "{value}");
+    }
+    for value in ["rgbfoo(1,2,3)", "rgb(1,2,3,4,5)", "rgb(1 2 3 0.5)",
+        "rgb(1,2%,3)", "rgb(none,2,3)", "rgb(1,2,3 / .5)", "rgb(1 2 3 /)",
+        "rgb(1 2 3 / .5 / .2)", "rgb(bad 2 3)", "rgb(1px 2 3)",
+        "rgb(1. 2 3)", "rgb(1 2 3)junk", "rgb(1 2 3", "rgb(1 2 3 / bad)"] {
+        assert_eq!(crate::css::parse_color(value), None, "{value}");
+        assert!(!crate::css::supports_condition_matches(&format!("(color:{value})")), "{value}");
+        let doc = parse_and_layout(&format!("<style>#target{{color:purple;color:{value}}}</style><div id=target>Color</div>"), 400.0);
+        assert_eq!(doc.get_node(doc.get_element_by_id("target").unwrap()).unwrap().style.color, Color::rgb(128,0,128), "{value}");
+    }
+}
+
+#[test]
+fn currentcolor_on_color_inherits_at_its_cascade_position() {
+    for keyword in ["currentColor", r"curr\65 ntColor"] {
+        let doc = parse_and_layout(&format!(r"<style>
+            #parent{{color:purple;--tone:{keyword}}}
+            #sheet{{color:red;color:{keyword};background-color:currentColor}}
+            #variable{{color:red;color:var(--tone)}}
+            #important{{color:red!important;color:{keyword}!important}}
+            </style><div id=parent><span id=sheet>Sheet</span>
+            <span id=variable>Variable</span><span id=important>Important</span>
+            <span id=inline style='color:red;color:{keyword}'>Inline</span></div>"), 400.0);
+        for id in ["sheet", "variable", "important", "inline"] {
+            let node = doc.get_node(doc.get_element_by_id(id).unwrap()).unwrap();
+            assert_eq!(node.style.color, Color::rgb(128,0,128), "{keyword}: {id}");
+            if id == "sheet" {
+                assert_eq!(node.style.background_color, node.style.color);
+            }
+        }
+    }
+}
+
+#[test]
+fn static_color_longhands_compile_once_and_match_string_application() {
+    use crate::css::{apply_css_value, apply_property_by_id_str, properties::PropertyId, rule::pre_parse_value};
+    use crate::types::{ComputedStyle, CssValue};
+    for id in [PropertyId::TextDecorationColor, PropertyId::ColumnRuleColor,
+        PropertyId::AccentColor, PropertyId::BorderBlockStartColor,
+        PropertyId::BorderBlockEndColor, PropertyId::BorderInlineStartColor,
+        PropertyId::BorderInlineEndColor] {
+        let source = "rgba(12,34,56,0.25)";
+        let compiled = pre_parse_value(id, source);
+        assert!(matches!(compiled, CssValue::Color(_)), "{id:?}");
+        let mut typed = ComputedStyle::default();
+        let mut raw = typed.clone();
+        apply_css_value(&mut typed, id, &compiled);
+        apply_property_by_id_str(&mut raw, id, source);
+        assert_eq!(typed, raw, "{id:?}");
+        for dependent in ["var(--tone)", "currentColor", "light-dark(red,blue)"] {
+            assert!(matches!(pre_parse_value(id, dependent), CssValue::Raw(_)), "{id:?}: {dependent}");
+        }
+    }
+}
+
+#[test]
+fn escaped_color_identifiers_reach_compiled_and_deferred_paint() {
+    for (source, expected) in [(r"r\65 d", Color::rgb(255,0,0)), (r"bl\61 ck", Color::BLACK),
+        (r"rebeccap\75 rple", Color::rgb(102,51,153)), (r"tr\61 nsparent", Color::TRANSPARENT)] {
+        assert_eq!(crate::css::parse_color(source), Some(expected), "{source}");
+        let doc = parse_and_layout(&format!("<style>#target{{color:{source};background-color:{source}}}</style><div id=target>Target</div>"), 400.0);
+        let node = doc.get_node(doc.get_element_by_id("target").unwrap()).unwrap();
+        assert_eq!(node.style.color, expected, "{source}");
+        assert_eq!(node.style.background_color, expected, "{source}");
+        assert!(crate::css::supports_condition_matches(&format!("(color:{source})")));
+    }
+    let doc = parse_and_layout(r"<style>#target{border:3px solid curr\65 ntColor;background-color:curr\65 ntColor;color:green}</style><div id=target>Target</div>", 400.0);
+    let node = doc.get_node(doc.get_element_by_id("target").unwrap()).unwrap();
+    assert_eq!(node.style.border_top_color, Color::rgb(0,128,0));
+    assert_eq!(node.style.background_color, Color::rgb(0,128,0));
+    assert!(crate::css::supports_condition_matches(r"(border:3px solid curr\65 ntColor)"));
+    assert!(crate::css::supports_condition_matches(r"(color:curr\65 ntColor)"));
+    assert_eq!(crate::css::parse_color("re/**/d"), None);
+}
+
+#[test]
+fn escaped_css_wide_keywords_match_literal_cascade_and_custom_values() {
+    for (literal, escaped) in [("inherit", r"\69 nherit"), ("initial", r"\69 nitial"),
+        ("unset", r"\75 nset"), ("revert", r"re\76 ert"), ("revert-layer", r"re\76 ert-layer")] {
+        let render = |keyword: &str| crate::tests::harness::parse_and_layout(&format!(r"
+            <style>@layer base, theme;
+            #parent {{ color:purple; margin-left:11px; border:5px dotted blue; --tone:green }}
+            @layer base {{ #target {{ color:green; margin-left:19px; border:3px solid blue }} }}
+            @layer theme {{ #target {{ color:red; color:{keyword}; margin-left:27px; margin-left:{keyword};
+                border:7px dashed red; border:{keyword}; --tone:{keyword}; background:var(--tone,pink) }} }}
+            #variable {{ color:red; color:var(--absent,{keyword}); margin-left:27px; margin-left:var(--absent,{keyword}) }}
+            @supports (border:{keyword}) {{ #gate {{ width:71px }} }}
+            </style><div id=parent><div id=target>Target</div><div id=variable>Variable</div>
+            <div id=inline style='color:red;color:{keyword};margin-left:27px;margin-left:{keyword}'>Inline</div>
+            <div id=gate>Gate</div></div>"), 400.0);
+        let reference = render(literal);
+        let actual = render(escaped);
+        if matches!(literal, "inherit" | "unset") {
+            let node = actual.get_node(actual.get_element_by_id("target").unwrap()).unwrap();
+            assert_eq!(node.style.color, crate::types::Color::rgb(128,0,128), "{literal}");
+        }
+        for id in ["target", "variable", "inline", "gate"] {
+            let style = |doc: &crate::types::Document| doc.get_node(doc.get_element_by_id(id).unwrap()).unwrap().style.clone();
+            let a = style(&actual);
+            let b = style(&reference);
+            assert_eq!((a.color, a.background_color, &a.margin_left, &a.border_top_width, a.border_top_style, &a.width),
+                (b.color, b.background_color, &b.margin_left, &b.border_top_width, b.border_top_style, &b.width), "{literal}: {id}");
+        }
+        assert!(crate::css::supports_condition_matches(&format!("(border:{escaped})")));
+    }
+    let doc = crate::tests::harness::parse_and_layout(r"<style>#parent{--tone:green}#child{--tone:\69 nitial;color:var(--tone,red)}</style><div id=parent><span id=child>Child</span></div>", 400.0);
+    assert_eq!(doc.get_node(doc.get_element_by_id("child").unwrap()).unwrap().style.color, crate::types::Color::rgb(255,0,0));
+}
+
+#[test]
+fn escaped_border_keywords_share_validation_and_application() {
+    use crate::css::apply_property;
+    use crate::types::{BorderStyle, ComputedStyle, CssLength};
+    for property in ["border", "border-right"] {
+        let mut style = ComputedStyle::default();
+        apply_property(&mut style, property, r"th\69 n s\6f lid red");
+        assert_eq!(style.border_right_style, BorderStyle::Solid, "{property}");
+        assert_eq!(style.border_right_width, CssLength::Px(1.0), "{property}");
+        assert!(crate::css::supports_condition_matches(&format!("({property}: th\\69 n s\\6f lid red)")));
+    }
+    let mut style = ComputedStyle::default();
+    apply_property(&mut style, "border-style", r"s\6f lid d\61 shed");
+    assert_eq!(style.border_top_style, BorderStyle::Solid);
+    assert_eq!(style.border_right_style, BorderStyle::Dashed);
+    apply_property(&mut style, "border-top-style", r"D\4f UBLE");
+    assert_eq!(style.border_top_style, BorderStyle::Double);
+    let saved = style.clone();
+    apply_property(&mut style, "border-style", r"so/**/lid");
+    assert_eq!(style, saved);
+    let doc = crate::tests::harness::parse_and_layout(r"<style>
+        #compiled { border: th\69 n s\6f lid red }
+        #longhand { border-top-width: th\69 ck; border-top-style: D\4f UBLE }
+        #variable { --edge: th\69 n s\6f lid red; border: var(--edge) }
+        #logical { direction:rtl; border-inline-start: th\69 n s\6f lid red }
+        @supports (border: th\69 n s\6f lid red) { #query { border: th\69 n s\6f lid red } }
+        </style><div id=compiled></div><div id=longhand></div><div id=variable></div>
+        <div id=logical></div><div id=query></div><div id=inline style='border:th\69 n s\6f lid red'></div>", 400.0);
+    for id in ["compiled", "variable", "logical", "query", "inline"] {
+        let node = doc.get_node(doc.get_element_by_id(id).unwrap()).unwrap();
+        assert_eq!(node.style.border_right_style, BorderStyle::Solid, "{id}");
+        assert_eq!(node.style.border_right_width, CssLength::Px(1.0), "{id}");
+    }
+    let node = doc.get_node(doc.get_element_by_id("longhand").unwrap()).unwrap();
+    assert_eq!(node.style.border_top_style, BorderStyle::Double);
+    assert_eq!(node.style.border_top_width, CssLength::Px(5.0));
+}
+
+#[test]
+fn ua_link_styles_require_a_hyperlink() {
+    let doc = crate::tests::harness::parse_and_layout(
+        "<style>body{color:rgb(12,34,56)}</style><a id=plain>plain</a><a id=link href='/'>link</a><a id=empty href=''>empty href</a>",
+        800.0,
+    );
+    let plain = crate::dom::query_selector(&doc.root, "#plain").unwrap();
+    assert_eq!(plain.style.color, crate::types::Color::rgb(12, 34, 56));
+    assert!(!plain.style.text_decoration.underline);
+    for id in ["link", "empty"] {
+        let node = crate::dom::query_selector(&doc.root, &format!("#{id}")).unwrap();
+        assert_eq!(node.style.color, crate::types::Color::rgb(0, 0, 238));
+        assert!(node.style.text_decoration.underline);
+    }
+}
+
+#[test]
+fn flex_item_keeps_descendant_margins_inside_its_formatting_context() {
+    let mut renderer = crate::Renderer::new();
+    let doc = renderer.load_html("<style>body{margin:0}.flex{display:flex}.item{width:100px}p{margin:16px 0;height:20px}</style><div class=flex><div class=item id=item><p id=first></p><p id=last></p></div></div>", 800.0);
+    let item = crate::dom::query_selector(&doc.root, "#item").unwrap();
+    let first = crate::dom::query_selector(&doc.root, "#first").unwrap();
+    let last = crate::dom::query_selector(&doc.root, "#last").unwrap();
+    assert_eq!(
+        first.layout.border_rect.y - item.layout.content_rect.y,
+        16.0
+    );
+    assert_eq!(
+        item.layout.content_rect.bottom() - last.layout.border_rect.bottom(),
+        16.0
+    );
+    assert_eq!(item.layout.collapsed_margin_top, 0.0);
+    assert_eq!(item.layout.collapsed_margin_bottom, 0.0);
+}
+
+#[test]
+fn will_change_validation_matches_supports_and_preserves_prior_value() {
+    use crate::css::{apply_property, parser::supports_condition_matches};
+    use crate::types::ComputedStyle;
+    for valid in [
+        "auto",
+        r"\61 uto",
+        "opacity",
+        r"\6f pacity",
+        "contents, scroll-position",
+        "--custom, unknown",
+        "opacity/**/, transform",
+    ] {
+        assert!(
+            supports_condition_matches(&format!("(will-change: {valid})")),
+            "{valid}"
+        );
+    }
+    for invalid in [
+        "",
+        "none",
+        "all",
+        "will-change",
+        "opacity,",
+        ",opacity",
+        "auto, opacity",
+        "opacity, auto",
+        "contents, auto",
+        "opacity transform",
+        "'opacity'",
+        "opacity()",
+        "100",
+        "opacity, inherit",
+    ] {
+        let mut style = ComputedStyle::default();
+        apply_property(&mut style, "will-change", "opacity, transform");
+        apply_property(&mut style, "will-change", invalid);
+        assert_eq!(style.will_change, "opacity, transform", "{invalid}");
+        assert!(style.will_change_transform && style.rare().will_change_stacking);
+        assert!(
+            !supports_condition_matches(&format!("(will-change: {invalid})")),
+            "{invalid}"
+        );
+    }
+    let mut style = ComputedStyle::default();
+    apply_property(&mut style, "will-change", "auto");
+    assert!(
+        style.rare.is_none(),
+        "default hints must not allocate rare style"
+    );
+    apply_property(&mut style, "will-change", "opacity");
+    apply_property(&mut style, "will-change", r"\61 uto");
+    assert!(!style.rare().will_change_stacking && !style.will_change_transform);
+}
+
+#[test]
+fn will_change_computed_readback_serializes_decoded_identifiers() {
+    let mut renderer = crate::Renderer::new();
+    let doc = renderer.load_html(r"<div id=escaped style='will-change:\6f pacity, --custom'></div><div id=default></div><div id=auto style='will-change:\61 uto'></div>", 800.0);
+    for (id, expected) in [
+        ("escaped", "opacity, --custom"),
+        ("default", "auto"),
+        ("auto", "auto"),
+    ] {
+        let node = doc.get_element_by_id(id).unwrap();
+        assert_eq!(
+            doc.computed_style_property_current(node, "will-change"),
+            expected
+        );
+    }
+}
+
+#[test]
+fn will_change_stacking_hint_follows_explicit_inherit_and_initial() {
+    let mut renderer = crate::Renderer::new();
+    for hint in ["opacity", "z-index", "clip-path", "filter", "backdrop-filter"] {
+        let doc = renderer.load_html(&format!("<div style='will-change:{hint}'><div id=inherit style='will-change:inherit'></div><div id=initial style='will-change:{hint};will-change:initial'></div><div id=ordinary></div></div>"), 800.0);
+        for (id, expected) in [("inherit", true), ("initial", false), ("ordinary", false)] {
+            let node = crate::dom::query_selector(&doc.root, &format!("#{id}")).unwrap();
+            assert_eq!(node.style.rare().will_change_stacking, expected, "{hint}, {id}");
+            assert_eq!(node.style.rare().will_change_filter_containing_block,
+                expected && matches!(hint, "filter" | "backdrop-filter"), "{hint}, {id}");
+        }
+    }
+}
+
+#[test]
+fn overflow_axes_compute_after_cascade_and_preserve_single_axis_clip() {
+    let modes = [
+        ("visible", Overflow::Visible),
+        ("clip", Overflow::Clip),
+        ("hidden", Overflow::Hidden),
+        ("auto", Overflow::Auto),
+        ("scroll", Overflow::Scroll),
+    ];
+    let mut html = String::new();
+    for (x, _) in &modes {
+        for (y, _) in &modes {
+            html.push_str(&format!(
+                "<div id='{x}-{y}' style='overflow-x:{x};overflow-y:{y}'></div>"
+            ));
+        }
+    }
+    html.push_str("<style>#pseudo::before{content:'x';display:block;overflow-x:visible;overflow-y:hidden}</style><div id=pseudo></div><div id=parent style='overflow-y:hidden'><div id=child style='overflow-x:inherit'></div></div>");
+    let mut renderer = crate::Renderer::new();
+    let doc = renderer.load_html(&html, 800.0);
+    let scrollable = |value| matches!(value, Overflow::Hidden | Overflow::Auto | Overflow::Scroll);
+    for (x, original_x) in &modes {
+        for (y, original_y) in &modes {
+            let node = crate::dom::query_selector(&doc.root, &format!("#{x}-{y}")).unwrap();
+            let expected_x = if *original_x == Overflow::Visible && scrollable(*original_y) {
+                Overflow::Auto
+            } else {
+                *original_x
+            };
+            let expected_y = if *original_y == Overflow::Visible && scrollable(*original_x) {
+                Overflow::Auto
+            } else {
+                *original_y
+            };
+            assert_eq!(
+                (node.style.overflow_x, node.style.overflow_y),
+                (expected_x, expected_y),
+                "{x}/{y}"
+            );
+        }
+    }
+    let child = crate::dom::query_selector(&doc.root, "#child").unwrap();
+    assert_eq!(
+        (child.style.overflow_x, child.style.overflow_y),
+        (Overflow::Auto, Overflow::Auto)
+    );
+    let pseudo = crate::dom::query_selector(&doc.root, "#pseudo").unwrap();
+    let before = pseudo
+        .children
+        .iter()
+        .find(|child| child.tag == "::before")
+        .unwrap();
+    assert_eq!(
+        (before.style.overflow_x, before.style.overflow_y),
+        (Overflow::Auto, Overflow::Hidden)
+    );
+}
+
+#[test]
+fn gradient_hints_preserve_grammar_and_resolve_used_length_context() {
+    let context = TransformCtx {
+        font_px: 20.0,
+        root_font_px: 10.0,
+        viewport_w: 800.0,
+        viewport_h: 600.0,
+    };
+    for (source, midpoint) in [
+        ("linear-gradient(to right,red,20%,blue)", 0.2),
+        ("radial-gradient(circle,red,calc(1em + 1rem),blue)", 0.3),
+        (
+            "repeating-linear-gradient(to right,red 10px,20px,blue 50px)",
+            0.2,
+        ),
+        ("linear-gradient(to right,red 0% 10%,20%,blue)", 0.2),
+    ] {
+        let mut style = ComputedStyle::default();
+        apply_property(&mut style, "background-image", source);
+        assert_eq!(
+            style
+                .rare()
+                .gradient_stops
+                .iter()
+                .filter(|stop| stop.interpolation_hint)
+                .count(),
+            1,
+            "{source}"
+        );
+        assert!(
+            crate::css::supports_condition_matches(&format!("(background-image:{source})")),
+            "{source}"
+        );
+        let stops =
+            crate::css::resolve_gradient_color_stops(&style.rare().gradient_stops, 100.0, context);
+        assert!(
+            stops.windows(2).all(|pair| pair[0].1 <= pair[1].1),
+            "{source}"
+        );
+        let pair = stops
+            .windows(2)
+            .find(|pair| pair[0].1 <= midpoint && pair[1].1 >= midpoint)
+            .unwrap();
+        let color = crate::types::interpolate_srgb_color(
+            pair[0].0,
+            pair[1].0,
+            (midpoint - pair[0].1) / (pair[1].1 - pair[0].1),
+        );
+        assert!((color.r as i32 - 128).abs() <= 2, "{source}: {color:?}");
+        assert!((color.b as i32 - 128).abs() <= 2, "{source}: {color:?}");
+        let previous = style.rare().gradient_stops.clone();
+        for invalid in [
+            "linear-gradient(20%,red,blue)",
+            "linear-gradient(red,blue,20%)",
+            "linear-gradient(red,20%,30%,blue)",
+        ] {
+            apply_property(&mut style, "background-image", invalid);
+            assert_eq!(style.rare().gradient_stops, previous, "{invalid}");
+            assert!(
+                !crate::css::supports_condition_matches(&format!("(background-image:{invalid})")),
+                "{invalid}"
+            );
+        }
+    }
+}
+
+#[test]
+fn gradient_hint_fixup_tracks_used_size_without_mutating_authored_stops() {
+    let context = TransformCtx {
+        font_px: 16.0,
+        root_font_px: 16.0,
+        viewport_w: 800.0,
+        viewport_h: 600.0,
+    };
+    let mut style = ComputedStyle::default();
+    apply_property(
+        &mut style,
+        "background-image",
+        "linear-gradient(to right, red, 80px, blue)",
+    );
+    let authored = style.rare().gradient_stops.clone();
+    for width in [100.0, 200.0] {
+        let stops = crate::css::resolve_gradient_color_stops(&authored, width, context);
+        let midpoint = 80.0 / width;
+        let pair = stops
+            .windows(2)
+            .find(|pair| pair[0].1 <= midpoint && midpoint <= pair[1].1)
+            .unwrap();
+        let color = crate::types::interpolate_srgb_color(
+            pair[0].0,
+            pair[1].0,
+            (midpoint - pair[0].1) / (pair[1].1 - pair[0].1),
+        );
+        assert!((color.r as i32 - 128).abs() <= 2);
+        assert!((color.b as i32 - 128).abs() <= 2);
+    }
+    assert_eq!(style.rare().gradient_stops, authored);
+    let red = Color::rgba(255, 0, 0, 255);
+    let blue = Color::rgba(0, 0, 255, 255);
+    for (source, expected) in [
+        (
+            "linear-gradient(red 60%,20%,blue)",
+            vec![(red, 0.6), (blue, 0.6), (blue, 1.0)],
+        ),
+        (
+            "linear-gradient(red,120%,blue)",
+            vec![(red, 0.0), (red, 1.2), (blue, 1.2)],
+        ),
+    ] {
+        apply_property(&mut style, "background-image", source);
+        let stops =
+            crate::css::resolve_gradient_color_stops(&style.rare().gradient_stops, 100.0, context);
+        assert_eq!(stops, expected, "{source}");
+    }
+}
+
+#[test]
+fn computed_background_images_preserve_gradient_values_and_image_list_length() {
+    let red = "rgb(255, 0, 0)";
+    let blue = "rgb(0, 0, 255)";
+    for (source, expected) in [
+        (
+            "linear-gradient(to bottom, red 0%, blue 100%)".to_owned(),
+            format!("linear-gradient({red}, {blue})"),
+        ),
+        (
+            "linear-gradient(to right, red, calc(1em + 1rem), blue)".to_owned(),
+            format!("linear-gradient(90deg, {red}, 30px, {blue})"),
+        ),
+        (
+            "radial-gradient(circle 2em at 25% 3rem, red, blue)".to_owned(),
+            format!("radial-gradient(40px at 25% 30px, {red}, {blue})"),
+        ),
+        (
+            "repeating-radial-gradient(closest-side, red 10%, 20%, blue 40%)".to_owned(),
+            format!("repeating-radial-gradient(closest-side, {red} 10%, 20%, {blue} 40%)"),
+        ),
+        (
+            "none, linear-gradient(red, blue), none".to_owned(),
+            format!("none, linear-gradient({red}, {blue}), none"),
+        ),
+    ] {
+        let mut renderer = crate::Renderer::new();
+        let mut doc = renderer.load_html_vp(&format!(
+            "<style>html{{font-size:10px}}#target{{font-size:20px;background-image:{source};background-position:0 0,10px 10px,20px 20px,30px 30px}}</style><div id=target></div>"
+        ), 800.0, 600.0);
+        let id = doc.get_element_by_id("target").unwrap();
+        let generation = doc.layout_generation;
+        let canonical = doc.get_node(id).unwrap().style.clone();
+        assert_eq!(
+            doc.computed_style_property(id, "background-image"),
+            expected,
+            "{source}"
+        );
+        assert_eq!(doc.layout_generation, generation);
+        assert!(std::sync::Arc::ptr_eq(
+            &canonical,
+            &doc.get_node(id).unwrap().style
+        ));
+        let mut readback = ComputedStyle::default();
+        apply_property(&mut readback, "background-image", &expected);
+        assert_eq!(
+            readback.rare().background_image_count,
+            canonical.rare().background_image_count
+        );
+        doc.set_style_property(id, "background-image", "inherit");
+        assert_eq!(doc.computed_style_property(id, "background-image"), "none");
+    }
+}
+
+#[test]
+fn computed_background_image_list_survives_inherit_shorthand_and_invalid_updates() {
+    let mut renderer = crate::Renderer::new();
+    let mut doc = renderer.load_html_vp(
+        "<style>#parent{background:none,linear-gradient(red,blue),none}#child{background-image:inherit;background-size:10px,20px,30px,40px}</style><div id=parent><div id=child></div></div>",
+        800.0, 600.0,
+    );
+    let child = doc.get_element_by_id("child").unwrap();
+    let expected = "none, linear-gradient(rgb(255, 0, 0), rgb(0, 0, 255)), none";
+    assert_eq!(
+        doc.computed_style_property(child, "background-image"),
+        expected
+    );
+    doc.set_style_property(child, "background-image", "red");
+    assert_eq!(
+        doc.computed_style_property(child, "background-image"),
+        expected
+    );
+    doc.set_style_property(child, "background", "linear-gradient(blue,red),none");
+    assert_eq!(
+        doc.computed_style_property(child, "background-image"),
+        "linear-gradient(rgb(0, 0, 255), rgb(255, 0, 0)), none"
+    );
+    doc.set_style_property(child, "background-image", "none");
+    assert_eq!(
+        doc.computed_style_property(child, "background-image"),
+        "none"
+    );
+    doc.set_style_property(child, "background", "inherit");
+    assert_eq!(
+        doc.computed_style_property(child, "background-image"),
+        expected
+    );
+    doc.set_style_property(child, "background", "initial");
+    assert_eq!(
+        doc.computed_style_property(child, "background-image"),
+        "none"
+    );
+}
+
+#[test]
+fn gradient_background_shorthand_keeps_relative_values_and_current_color() {
+    let mut renderer = crate::Renderer::new();
+    let mut doc = renderer.load_html_vp(
+        "<div id=target style='font-size:20px;color:rgb(12,34,56);background-blend-mode:multiply,screen'></div>",
+        800.0, 600.0,
+    );
+    let id = doc.get_element_by_id("target").unwrap();
+    doc.set_style_property(id, "background", "linear-gradient(currentColor 1em,blue) left top / 20px 30px no-repeat,radial-gradient(red,blue) right bottom / 40px 50px repeat");
+    let specified = doc.get_style_property(id, "background-image").unwrap();
+    assert!(specified.contains("currentColor 1em"), "{specified}");
+    assert_eq!(
+        doc.computed_style_property(id, "background-blend-mode"),
+        "normal"
+    );
+    assert!(
+        doc.computed_style_property(id, "background-image")
+            .contains("rgb(12, 34, 56) 20px")
+    );
+    let style = doc.get_node(id).unwrap().style.clone();
+    let second = &style.rare().additional_background_layers[0];
+    assert_eq!(second.position_x, CssLength::Percent(100.0));
+    assert_eq!(second.position_y, CssLength::Percent(100.0));
+    assert_eq!(second.size_w, CssLength::Px(40.0));
+    assert_eq!(second.size_h, CssLength::Px(50.0));
+    assert_eq!(second.repeat, BackgroundRepeat::Repeat);
+    doc.set_style_property(id, "color", "rgb(9,8,7)");
+    doc.set_style_property(id, "font-size", "30px");
+    assert!(
+        doc.computed_style_property(id, "background-image")
+            .contains("rgb(9, 8, 7) 30px")
+    );
+}
+
+#[test]
 fn tab_size_uses_checked_number_or_length_grammar() {
     for valid in [
         "0",
@@ -78,11 +1332,11 @@ fn font_variant_groups_reject_conflicts_and_share_supports_grammar() {
         ),
         (
             "font-variant-east-asian",
-            "ruby full-width jis2004",
-            "jis2004 full-width ruby",
+            "ruby full-width jis04",
+            "jis04 full-width ruby",
             vec![
-                "jis04",
-                "jis78 jis2004",
+                "jis2004",
+                "jis78 jis04",
                 "full-width proportional-width",
                 "ruby ruby",
                 "normal ruby",
@@ -458,7 +1712,8 @@ fn border_image_reset_participates_in_compiled_inline_variable_and_inherit_casca
 use super::harness::*;
 use crate::css::{
     PseudoElement, Stylesheet, apply_property, parse_declarations, parse_length_checked,
-    parse_selector, parse_stylesheet, resolve_content_value, resolve_counters_in_content,
+    parse_selector, parse_stylesheet, resolve_content_value, resolve_counters_in_content_with,
+    format_counter_value,
 };
 use crate::frame::EngineFrame;
 use crate::html::parse_html;
@@ -1337,7 +2592,7 @@ fn shared_parent_styles_do_not_skip_descendant_cascade() {
                 child.node_id
             );
             assert_eq!(child.style.color, parent.style.color);
-            assert_eq!(child.style.rare().quotes, Some(Vec::new()));
+            assert_eq!(child.style.rare().quotes, crate::types::CssQuotes::None);
             assert_eq!(
                 child.style.background_color,
                 Color {
@@ -1382,18 +2637,24 @@ fn negative_margin_can_reduce_atomic_inline_advance_to_zero() {
         </style><div class="nav"><header class="links" id="links"></header><button class="menu" id="menu"></button></div>"#,
         1200.0,
     );
-    let links = crate::tests::test_grid::find_by_id(&doc.root, "links")
-        .unwrap()
-        .layout
-        .border_rect;
-    let menu = crate::tests::test_grid::find_by_id(&doc.root, "menu")
-        .unwrap()
-        .layout
-        .border_rect;
+    let nav = find_box(&doc.root, &|node| node.attributes.get("class")
+        .is_some_and(|class| class == "nav")).unwrap();
+    let links_box = crate::tests::test_grid::find_by_id(&doc.root, "links").unwrap();
+    let menu_box = crate::tests::test_grid::find_by_id(&doc.root, "menu").unwrap();
+    let links = links_box.layout.border_rect;
+    let menu = menu_box.layout.border_rect;
+    assert_eq!(nav.layout.line_cache.len(), 1,
+        "the zero-advance button must remain on the header's line");
+    assert!((nav.layout.line_cache[0].width - 1000.0).abs() < 0.01,
+        "negative margin must cancel the button's entire advance");
+    // Generic empty flex containers synthesize at the bottom margin edge,
+    // while the HTML button's empty-control baseline uses its content edge.
     assert!(
-        (menu.y - links.y).abs() < 1.0,
-        "button wrapped below the header: {menu:?} {links:?}"
+        (menu_box.layout.content_rect.bottom() - links_box.layout.margin_rect.bottom()).abs() < 0.01,
+        "the button content edge must share the header baseline: {menu:?} {links:?}"
     );
+    let button_baseline_in_border_box = menu_box.layout.content_rect.bottom() - menu.y;
+    assert!((menu.y - (links_box.layout.margin_rect.bottom() - button_baseline_in_border_box)).abs() < 0.01);
     assert!((menu.x - (links.x + links.w - menu.w)).abs() < 1.0);
 }
 
@@ -1469,6 +2730,25 @@ fn build_display_markers(html: &str) -> Vec<String> {
             _ => None,
         })
         .collect()
+}
+
+fn generated_text_in_document_order(html: &str) -> String {
+    fn append(node: &WebCore, text: &mut String, inside_pseudo: bool) {
+        let inside_pseudo = inside_pseudo || node.is_pseudo_element();
+        if inside_pseudo { text.push_str(&node.text); }
+        if !inside_pseudo && !node.children.iter().any(|child| child.tag == "::before") {
+            text.push_str(&node.style.before_content);
+        }
+        for child in &node.children { append(child, text, inside_pseudo); }
+        if !inside_pseudo && !node.children.iter().any(|child| child.tag == "::after") {
+            text.push_str(&node.style.after_content);
+        }
+    }
+    let mut frame = EngineFrame::new(parse_html(html), 800.0, 600.0);
+    frame.update_frame();
+    let mut text = String::new();
+    append(&frame.doc.root, &mut text, false);
+    text
 }
 
 #[test]
@@ -2842,6 +4122,58 @@ fn supports_nested_condition_parens_and_case_insensitive_selector_function() {
 }
 
 #[test]
+fn checked_attribute_selectors_share_cascade_and_supports_grammar() {
+    let doc = parse(r#"<style>
+        .sample { color: red; background: white; }
+        [data-label="a~=b"] { color: green; }
+        [data-label='a~=b' bogus], .sample { color: blue; }
+        @supports selector([data-label="a~=b"]) {
+            .sample { background: yellow; }
+        }
+        @supports selector([data-label='a~=b' extra]) {
+            .sample { background: black; }
+        }
+        [data-label~/**/="a~=b"], .sample { color: blue; }
+        @supports selector([data-label~/**/="a~=b"]) {
+            .sample { background: black; }
+        }
+        :is([data-label='a~=b' extra], .sample) { border-top: 3px solid green; }
+        </style><p class=sample data-label="a~=b">Sample</p>"#);
+    let node = find_box(&doc.root, &|node| node.tag == "p").unwrap();
+    assert_eq!(node.style.color, Color::rgb(0, 128, 0));
+    assert_eq!(node.style.background_color, Color::rgb(255, 255, 0));
+    assert_eq!(node.style.border_top_color, Color::rgb(0, 128, 0));
+}
+
+#[test]
+fn class_token_boundaries_match_indexed_cascade_and_live_updates() {
+    let mut frame = crate::frame::EngineFrame::empty(400.0, 300.0);
+    frame.start_streaming("https://example.test/");
+    frame.feed_html_chunk(br#"<style>
+        .alpha, .beta { color:red; }
+        .alpha\a0 beta { color:green; }
+        .alpha\a0 beta:hover { background:yellow; }
+        .alpha\a0 beta > span { color:blue; }
+        span:nth-child(1 of .alpha\a0 beta) { color:green; }
+        </style><section id=owner class="alpha&#160;beta"><span id=child>Child</span></section>
+        <div><span id=filtered class="alpha&#160;beta">Filtered</span></div>"#);
+    frame.update_frame();
+    for (id, color) in [("owner", Color::rgb(0, 128, 0)),
+        ("child", Color::rgb(0, 0, 255)), ("filtered", Color::rgb(0, 128, 0))] {
+        let id = frame.doc.get_element_by_id(id).unwrap();
+        assert_eq!(frame.doc.get_box_by_id(id).unwrap().style.color, color);
+    }
+    let owner = frame.doc.get_element_by_id("owner").unwrap();
+    let rect = frame.doc.get_box_by_id(owner).unwrap().layout.border_rect;
+    frame.mouse_move(rect.x + 1.0, rect.y + 1.0);
+    frame.update_frame();
+    assert_eq!(frame.doc.get_box_by_id(owner).unwrap().style.background_color, Color::rgb(255, 255, 0));
+    frame.set_attribute(owner, "class", "alpha beta");
+    frame.update_frame();
+    assert_eq!(frame.doc.get_box_by_id(owner).unwrap().style.color, Color::rgb(255, 0, 0));
+}
+
+#[test]
 fn has_child_chain_is_anchored_and_searches_descendants() {
     let doc = parse(
         r#"<style>
@@ -3063,15 +4395,15 @@ fn supports_clip_path_matches_applied_forms() {
 #[test]
 fn supports_font_format_and_font_tech_conditions() {
     assert!(crate::css::parser::supports_condition_matches(
-        "font-format(\"woff2\")"
+        "font-format(woff2)"
     ));
     assert!(crate::css::parser::supports_condition_matches(
-        "font-format(\"embedded-opentype\")"
+        "font-format(embedded-opentype)"
     ));
     let doc = parse(
         r#"<html><head><style>
               p { color: rgb(1, 2, 3); background-color: rgb(9, 9, 9); border-top-color: rgb(2, 2, 2); }
-              @supports font-format("woff2") { p { color: rgb(4, 5, 6); } }
+              @supports font-format(woff2) { p { color: rgb(4, 5, 6); } }
               @supports font-tech(variations) { p { background-color: rgb(7, 8, 9); } }
               @supports font-tech(color-COLRv1) { p { border-top-color: rgb(10, 11, 12); } }
            </style></head><body><p>Text</p></body></html>"#,
@@ -3629,6 +4961,21 @@ fn mask_image_layer_list_preserves_none_and_rejects_invalid_tail() {
 }
 
 #[test]
+fn mask_shorthand_accepts_adjacent_image_and_repeat_tokens() {
+    for image in ["url(dark-light.svg)", "url(\"text-scale.svg\")", "linear-gradient(black,transparent)"] {
+        let mut adjacent = ComputedStyle::default();
+        let mut spaced = ComputedStyle::default();
+        apply_property(&mut adjacent, "mask", &format!("{image}no-repeat center center"));
+        apply_property(&mut spaced, "mask", &format!("{image} no-repeat center center"));
+        assert_eq!(adjacent.rare().mask_image_url, spaced.rare().mask_image_url);
+        assert_eq!(adjacent.rare().mask_gradient, spaced.rare().mask_gradient);
+        assert_eq!(adjacent.rare().mask_repeat, "no-repeat");
+        assert_eq!(adjacent.rare().mask_position, "center center");
+        assert_eq!(adjacent.rare().mask_size, spaced.rare().mask_size);
+    }
+}
+
+#[test]
 fn mask_shorthand_parses_geometry_and_rejects_invalid_values_atomically() {
     let mut style = ComputedStyle::default();
     apply_property(
@@ -3710,9 +5057,197 @@ fn mask_shorthand_parses_multiple_layers_with_independent_defaults() {
     );
     let id = doc.get_element_by_id("masked").unwrap();
     let serialized = doc.computed_style_property(id, "mask");
-    assert!(serialized.contains("url(\"top.svg\") center / 10px 20px no-repeat"));
+    assert!(serialized.contains("url(\"top.svg\") 50% 50% / 10px 20px no-repeat"));
     assert!(serialized.contains(", none 0% 0% / auto repeat"));
     assert!(serialized.contains(", url(\"bottom.svg\") 0% 0% / auto repeat padding-box"));
+}
+
+#[test]
+fn mask_shorthand_accepts_equal_geometry_boxes_and_keeps_other_styles() {
+    let mut style = ComputedStyle::default();
+    apply_property(&mut style, "filter", "blur(3px)");
+    apply_property(&mut style, "box-shadow", "2px 3px 4px red");
+    apply_property(&mut style, "background-image", "linear-gradient(red, blue)");
+    let shadow = style.box_shadow.clone();
+    let gradient = style.rare().gradient_stops.clone();
+    for geometry in [
+        "border-box",
+        "padding-box",
+        "content-box",
+        "fill-box",
+        "stroke-box",
+        "view-box",
+    ] {
+        for value in [
+            format!("url(mask.svg) {geometry} {geometry}"),
+            format!("url(mask.svg) {geometry} {geometry}, none"),
+        ] {
+            assert!(
+                crate::css::supports_condition_matches(&format!("(mask:{value})")),
+                "{value}"
+            );
+            apply_property(&mut style, "mask", &value);
+            assert_eq!(
+                style.rare().mask_origin.split(',').next().unwrap(),
+                geometry
+            );
+            assert_eq!(style.rare().mask_clip.split(',').next().unwrap(), geometry);
+            assert_eq!(style.rare().filter, "blur(3px)");
+            assert_eq!(style.box_shadow, shadow);
+            assert_eq!(style.rare().gradient_stops, gradient);
+        }
+    }
+    let previous = style.rare().clone();
+    for value in [
+        "url(other.svg) no-clip no-clip",
+        "url(valid.svg), url(other.svg) no-clip no-clip",
+    ] {
+        assert!(!crate::css::supports_condition_matches(&format!(
+            "(mask:{value})"
+        )));
+        apply_property(&mut style, "mask", value);
+        assert_eq!(style.rare().mask_image_url, previous.mask_image_url);
+        assert_eq!(
+            style.rare().additional_mask_images,
+            previous.additional_mask_images
+        );
+        assert_eq!(style.rare().mask_origin, previous.mask_origin);
+        assert_eq!(style.rare().mask_clip, previous.mask_clip);
+    }
+}
+
+#[test]
+fn gradient_mask_shorthand_preserves_parsed_source_and_rejects_invalid_lists() {
+    let mut style = ComputedStyle::default();
+    let source = "linear-gradient(to right, currentColor, transparent)";
+    apply_property(
+        &mut style,
+        "mask",
+        &format!("{source} center / 2em 100% no-repeat luminance"),
+    );
+    let gradient = style.rare().mask_gradient.clone().unwrap();
+    assert_eq!(gradient.source, source);
+    assert_eq!(style.rare().mask_size, "2em 100%");
+    assert_eq!(style.rare().mask_mode, "luminance");
+    assert!(crate::css::supports_condition_matches(&format!(
+        "(mask-image:{source})"
+    )));
+    apply_property(
+        &mut style,
+        "mask-image",
+        "linear-gradient(red, blue), linear-gradient(bogus)",
+    );
+    assert!(std::sync::Arc::ptr_eq(
+        &gradient,
+        style.rare().mask_gradient.as_ref().unwrap()
+    ));
+    apply_property(&mut style, "mask-image", "none");
+    assert!(style.rare().mask_gradient.is_none());
+}
+
+#[test]
+fn gradient_mask_readback_resolves_live_color_and_relative_lengths() {
+    let mut doc = parse_html("<div id=masked></div>");
+    let id = doc.get_element_by_id("masked").unwrap();
+    let source = "linear-gradient(currentColor 1em, transparent 2em)";
+    doc.set_style_property(id, "font-size", "20px");
+    doc.set_style_property(id, "color", "red");
+    doc.set_style_property(id, "mask-image", source);
+    let value = doc.computed_style_property(id, "mask-image");
+    assert!(value.contains("rgb(255, 0, 0) 20px"), "{value}");
+    assert!(value.contains("40px"), "{value}");
+    assert_eq!(
+        doc.get_style_property(id, "mask-image").as_deref(),
+        Some(source)
+    );
+    doc.set_style_property(id, "font-size", "10px");
+    doc.set_style_property(id, "color", "blue");
+    let value = doc.computed_style_property(id, "mask-image");
+    assert!(value.contains("rgb(0, 0, 255) 10px"), "{value}");
+    assert!(value.contains("20px"), "{value}");
+    let style = doc.get_node(id).unwrap().style.clone();
+    let generation = doc.layout_generation;
+    assert_eq!(doc.computed_style_property_current(id, "mask-image"), value);
+    assert!(std::sync::Arc::ptr_eq(
+        &style,
+        &doc.get_node(id).unwrap().style
+    ));
+    assert_eq!(doc.layout_generation, generation);
+}
+
+#[test]
+fn mask_feature_queries_share_image_geometry_and_list_grammar() {
+    for (property, value, valid) in [
+        ("mask", "url(icon.svg) padding-box padding-box", true),
+        (
+            "mask",
+            "url(icon.svg) left / contain no-repeat no-clip",
+            true,
+        ),
+        ("mask", "url(icon.svg) no-clip no-clip", false),
+        ("mask", "url(icon.svg) alpha luminance", false),
+        ("mask", "url(icon.svg) red", false),
+        ("mask", "url(icon.svg), none,", false),
+        ("mask-image", "none, url(icon.svg)", true),
+        ("mask-image", "url(icon.svg) trailing", false),
+        ("mask-image", "linear-gradient(red, blue)", true),
+        ("mask-position", "right 3px bottom 5px, center", true),
+        ("mask-position", "right left", false),
+        ("mask-size", "contain, auto 25%", true),
+        ("mask-size", "10px contain", false),
+        ("mask-size", "-1px", false),
+        ("mask-repeat", "repeat-x, round space", true),
+        ("mask-repeat", "repeat-x repeat-y", false),
+        ("mask-clip", "no-clip, padding-box", true),
+        ("mask-clip", "text", false),
+    ] {
+        assert_eq!(
+            crate::css::supports_condition_matches(&format!("({property}:{value})")),
+            valid,
+            "{property}: {value}"
+        );
+    }
+}
+
+#[test]
+fn mask_geometry_readback_computes_units_without_mutating_declared_values() {
+    let mut doc = parse_html("<div id=masked></div>");
+    let id = doc.get_element_by_id("masked").unwrap();
+    doc.set_style_property(id, "font-size", "20px");
+    doc.set_style_property(id, "mask-position", "2em center, 0 0");
+    doc.set_style_property(id, "mask-size", "2em auto, calc(1em + 4px) 25%");
+    assert_eq!(
+        doc.computed_style_property(id, "mask-position"),
+        "40px 50%, 0px 0px"
+    );
+    assert_eq!(
+        doc.computed_style_property(id, "mask-size"),
+        "40px, 24px 25%"
+    );
+    let generation = doc.layout_generation;
+    let style = doc.get_node(id).unwrap().style.clone();
+    assert_eq!(
+        doc.computed_style_property_current(id, "mask-size"),
+        "40px, 24px 25%"
+    );
+    assert_eq!(doc.layout_generation, generation);
+    assert!(std::sync::Arc::ptr_eq(
+        &style,
+        &doc.get_node(id).unwrap().style
+    ));
+    assert_eq!(
+        doc.get_style_property(id, "mask-size").as_deref(),
+        Some("2em auto, calc(1em + 4px) 25%")
+    );
+    doc.set_style_property(id, "font-size", "10px");
+    assert_eq!(
+        doc.computed_style_property(id, "mask-position"),
+        "20px 50%, 0px 0px"
+    );
+    assert_eq!(
+        doc.computed_style_property(id, "mask-size"),
+        "20px, 14px 25%"
+    );
 }
 
 #[test]
@@ -3945,6 +5480,285 @@ fn env_fallback_tokens_survive_shadow_and_border_image_shorthands() {
 }
 
 #[test]
+fn box_shadow_checks_entire_layer_list_before_mutation() {
+    let mut style = ComputedStyle::default();
+    apply_property(
+        &mut style,
+        "box-shadow",
+        "1px 2px 3px red, inset 4px 5px 6px -2px blue",
+    );
+    let original = style.box_shadow.clone();
+    for invalid in [
+        "1px",
+        "1px 2px bogus",
+        "1px 2px -3px",
+        "1px 2px 3px 4px 5px",
+        "1px red 2px",
+        "1px inset 2px",
+        "red blue 1px 2px",
+        "inset inset 1px 2px",
+        "1px 2px,",
+        ",1px 2px",
+        "1px 2px, none",
+        "1px 2px, 3px 4px bogus",
+        "1% 2px",
+        "1 2px",
+        "auto 2px",
+        "1px 2px calc(10%)",
+        "1px 2px calc(1px + 10%)",
+    ] {
+        assert!(
+            !crate::css::supports_condition_matches(&format!("(box-shadow:{invalid})")),
+            "{invalid}"
+        );
+        apply_property(&mut style, "box-shadow", invalid);
+        assert_eq!(style.box_shadow, original, "{invalid}");
+    }
+    for valid in [
+        "1px 2px",
+        "red 1px 2px inset",
+        "INSET 1px 2px BLUE",
+        "0 0 calc(-3px) -2px",
+        r"1p\78  2px 3px currentColor",
+        "1px 2px /* color */ red",
+    ] {
+        assert!(
+            crate::css::supports_condition_matches(&format!("(box-shadow:{valid})")),
+            "{valid}"
+        );
+        assert!(
+            crate::css::shadow::parse_box_shadows(valid).is_some(),
+            "{valid}"
+        );
+    }
+}
+
+#[test]
+fn box_shadow_uses_final_color_font_and_viewport_context() {
+    let mut doc = parse_html(
+        r#"<style>
+        #box { box-shadow: 1em 2rem 1vw -1em, inset 0 0 calc(-2px) currentColor;
+               color: red; font-size: 30px; }
+        #box::before { content: 'shadow'; box-shadow: 1em 0; font-size: 10px; color: blue; }
+    </style><div id='box'>box</div>"#,
+    );
+    crate::layout::LayoutEngine::new().layout(&mut doc, 800.0);
+    let node = doc.get_node(doc.get_element_by_id("box").unwrap()).unwrap();
+    let shadow = &node.style.box_shadow[0];
+    assert_eq!(shadow.offset_x, 30.0);
+    assert_eq!(shadow.offset_y, 32.0);
+    assert_eq!(shadow.blur, 8.0);
+    assert_eq!(shadow.spread, -30.0);
+    assert_eq!(shadow.color, Color::rgb(255, 0, 0));
+    assert_eq!(node.style.box_shadow[1].blur, 0.0);
+    assert!(node.style.rare().box_shadow_values.is_none());
+    let before = node.style.before_style.as_ref().unwrap();
+    assert_eq!(before.box_shadow[0].offset_x, 10.0);
+    assert_eq!(before.box_shadow[0].color, Color::rgb(0, 0, 255));
+}
+
+#[test]
+fn text_shadow_lists_validate_atomically_and_resolve_final_context() {
+    let mut style = ComputedStyle::default();
+    apply_property(&mut style, "text-shadow", "1px 2px red, 3px 4px blue");
+    let original = style.text_shadow.clone();
+    for invalid in [
+        "1px 2px inset",
+        "1px 2px 3px 4px",
+        "1px 2px -1px",
+        "1px red 2px",
+        "1px 2px, none",
+        "1px 2px,",
+        "1% 2px",
+        "1px 2px, 3px 4px bogus",
+    ] {
+        assert!(
+            !crate::css::supports_condition_matches(&format!("(text-shadow:{invalid})")),
+            "{invalid}"
+        );
+        apply_property(&mut style, "text-shadow", invalid);
+        assert_eq!(style.text_shadow, original, "{invalid}");
+    }
+    assert!(crate::css::supports_condition_matches(
+        "(text-shadow:1em 2rem, 0 0 calc(-2px) blue)"
+    ));
+    let mut doc = parse_html(
+        r#"<style>
+       #parent { text-shadow:1em 2rem 1vw, 0 0 calc(-2px) blue; font-size:30px; color:red; }
+       #child { font-size:10px; color:green; text-shadow:2em 0 blue; text-shadow:inherit; }
+       #parent::before { content:'shadow'; text-shadow:1em 0; font-size:12px; color:blue; }
+       </style><div id='parent'><span id='child'>text</span></div>"#,
+    );
+    crate::layout::LayoutEngine::new().layout(&mut doc, 800.0);
+    let parent = doc
+        .get_node(doc.get_element_by_id("parent").unwrap())
+        .unwrap();
+    assert_eq!(parent.style.text_shadow.len(), 2);
+    assert_eq!(parent.style.text_shadow[0].offset_x, 30.0);
+    assert_eq!(parent.style.text_shadow[0].offset_y, 32.0);
+    assert_eq!(parent.style.text_shadow[0].blur, 8.0);
+    assert_eq!(parent.style.text_shadow[0].color, Color::rgb(255, 0, 0));
+    assert_eq!(parent.style.text_shadow[1].blur, 0.0);
+    assert!(parent.style.rare().text_shadow_values.is_none());
+    let before = parent.style.before_style.as_ref().unwrap();
+    assert_eq!(before.text_shadow[0].offset_x, 12.0);
+    assert_eq!(before.text_shadow[0].color, Color::rgb(0, 0, 255));
+    let child = doc
+        .get_node(doc.get_element_by_id("child").unwrap())
+        .unwrap();
+    assert!(std::sync::Arc::ptr_eq(
+        &parent.style.text_shadow,
+        &child.style.text_shadow
+    ));
+}
+
+#[test]
+fn inherited_box_shadow_keeps_parent_computed_lengths_and_color() {
+    let mut doc = parse_html(
+        r#"<style>
+        #parent { font-size: 30px; color: red; box-shadow: 1em 0; }
+        #child { font-size: 10px; color: blue; box-shadow: inherit; }
+    </style><div id='parent'><div id='child'>child</div></div>"#,
+    );
+    crate::layout::LayoutEngine::new().layout(&mut doc, 800.0);
+    let child = doc
+        .get_node(doc.get_element_by_id("child").unwrap())
+        .unwrap();
+    assert_eq!(child.style.box_shadow[0].offset_x, 30.0);
+    assert_eq!(child.style.box_shadow[0].color, Color::rgb(255, 0, 0));
+}
+
+#[test]
+fn computed_box_shadow_serializes_every_resolved_layer() {
+    let mut doc = parse_and_layout(
+        r#"<style>
+        #box { box-shadow: 1em 0 0, inset 0 0 0 4px blue; font-size: 24px; color: purple; }
+    </style><div id='box'>shadow</div><div id='empty'>none</div>"#,
+        800.0,
+    );
+    let id = doc.get_element_by_id("box").unwrap();
+    assert_eq!(
+        doc.computed_style_property(id, "box-shadow"),
+        "rgb(128, 0, 128) 24px 0px 0px 0px, rgb(0, 0, 255) 0px 0px 0px 4px inset"
+    );
+    assert_eq!(
+        doc.computed_style_property(doc.get_element_by_id("empty").unwrap(), "box-shadow"),
+        "none"
+    );
+}
+
+#[test]
+fn computed_text_shadow_serializes_all_layers_and_none() {
+    let mut doc = parse_html(
+        "<style>#text{text-shadow:1em 0 red,0 2px 3px blue;font-size:20px}</style><p id='text'>shadow</p><p id='plain'>plain</p>",
+    );
+    crate::layout::LayoutEngine::new().layout(&mut doc, 800.0);
+    let text = doc.get_element_by_id("text").unwrap();
+    let plain = doc.get_element_by_id("plain").unwrap();
+    assert_eq!(
+        doc.computed_style_property_current(text, "text-shadow"),
+        "rgb(255, 0, 0) 20px 0px 0px, rgb(0, 0, 255) 0px 2px 3px"
+    );
+    assert_eq!(
+        doc.computed_style_property_current(plain, "text-shadow"),
+        "none"
+    );
+}
+
+#[test]
+fn compiled_box_shadows_share_parsed_values_without_sharing_element_context() {
+    let id = crate::css::properties::PropertyId::BoxShadow;
+    let compiled =
+        crate::css::rule::pre_parse_value(id, "1em 0 currentColor, inset 0 0 0 2px blue");
+    let CssValue::Shadows(values) = &compiled else {
+        panic!("shadow must compile to shared typed values")
+    };
+    let mut first = ComputedStyle::default();
+    first.color = Color::rgb(255, 0, 0);
+    first.font_size = CssLength::Px(30.0);
+    let mut second = ComputedStyle::default();
+    second.color = Color::rgb(0, 128, 0);
+    second.font_size = CssLength::Px(10.0);
+    crate::css::apply_css_value(&mut first, id, &compiled);
+    crate::css::apply_css_value(&mut second, id, &compiled);
+    assert!(std::sync::Arc::ptr_eq(
+        values,
+        first.rare().box_shadow_values.as_ref().unwrap()
+    ));
+    assert!(std::sync::Arc::ptr_eq(
+        values,
+        second.rare().box_shadow_values.as_ref().unwrap()
+    ));
+    let buffer = first.box_shadow.as_ptr();
+    crate::css::apply_css_value(&mut first, id, &compiled);
+    assert_eq!(
+        first.box_shadow.as_ptr(),
+        buffer,
+        "reapplication reuses the computed output vector"
+    );
+    crate::css::shadow::finalize_box_shadows(&mut first, &|length| {
+        length.resolve_vp(30.0, 0.0, 16.0, 800.0, 600.0)
+    });
+    crate::css::shadow::finalize_box_shadows(&mut second, &|length| {
+        length.resolve_vp(10.0, 0.0, 16.0, 800.0, 600.0)
+    });
+    assert_eq!(first.box_shadow[0].offset_x, 30.0);
+    assert_eq!(second.box_shadow[0].offset_x, 10.0);
+    assert_eq!(first.box_shadow[0].color, Color::rgb(255, 0, 0));
+    assert_eq!(second.box_shadow[0].color, Color::rgb(0, 128, 0));
+    assert!(first.rare().box_shadow_values.is_none());
+    assert!(second.rare().box_shadow_values.is_none());
+    assert_eq!(std::sync::Arc::strong_count(values), 1);
+    assert!(
+        matches!(crate::css::rule::pre_parse_value(id, "none"), CssValue::Shadows(values) if values.is_empty())
+    );
+    assert!(matches!(
+        crate::css::rule::pre_parse_value(id, "var(--shadow)"),
+        CssValue::Raw(_)
+    ));
+    assert!(matches!(
+        crate::css::rule::pre_parse_value(id, "1px 2px bogus"),
+        CssValue::Raw(_)
+    ));
+}
+
+#[test]
+fn box_shadow_grammar_is_shared_by_inline_variable_and_layer_rollback() {
+    let doc = parse_and_layout(
+        r#"<style>
+        @layer base, later;
+        @layer base { .case { box-shadow: 1em 0; } }
+        @layer later { #rollback { box-shadow: 0 0 blue; box-shadow: revert-layer; } }
+        .case { font-size: 30px; color: red; }
+        #sheet { box-shadow: 1px 2px, invalid; }
+        #variable { --shadow: 1px 2px, invalid; box-shadow: var(--shadow); }
+    </style>
+    <div class='case' id='sheet'>sheet</div>
+    <div class='case' id='inline' style='box-shadow: 1px red 2px'>inline</div>
+    <div class='case' id='variable'>variable</div>
+    <div class='case' id='rollback'>rollback</div>"#,
+        800.0,
+    );
+    for id in ["sheet", "inline", "rollback"] {
+        let node = doc.get_node(doc.get_element_by_id(id).unwrap()).unwrap();
+        assert_eq!(node.style.box_shadow.len(), 1, "{id}");
+        assert_eq!(node.style.box_shadow[0].offset_x, 30.0, "{id}");
+        assert_eq!(
+            node.style.box_shadow[0].color,
+            Color::rgb(255, 0, 0),
+            "{id}"
+        );
+    }
+    let variable = doc
+        .get_node(doc.get_element_by_id("variable").unwrap())
+        .unwrap();
+    assert!(
+        variable.style.box_shadow.is_empty(),
+        "invalid substituted value uses unset"
+    );
+}
+
+#[test]
 fn border_image_shorthand_rejects_invalid_values_without_resetting_longhands() {
     let mut style = ComputedStyle::default();
     apply_property(
@@ -3987,10 +5801,156 @@ fn border_image_shorthand_rejects_invalid_values_without_resetting_longhands() {
 }
 
 #[test]
+fn border_image_typed_math_validation_matches_supports() {
+    for (property, value) in [
+        ("border-image-slice", "calc(2 + 1) fill"),
+        ("border-image-slice", "calc(2 - 5)"),
+        ("border-image-slice", "calc(10% - 20%)"),
+        ("border-image-width", "calc(2 + 1) auto"),
+        ("border-image-width", "calc(10px + 5%)"),
+        ("border-image-width", "min(1em, 20px)"),
+        ("border-image-outset", "calc(2 + 1)"),
+        ("border-image-outset", "calc(10px - 20px)"),
+        ("border-image", "url(border.png) calc(2 + 1) / calc(3 - 1) / min(2, 3)"),
+    ] {
+        assert!(crate::css::supports_condition_matches(&format!("({property}:{value})")),
+            "{property}: {value}");
+        let mut style = ComputedStyle::default();
+        apply_property(&mut style, property, value);
+        assert_ne!(style, ComputedStyle::default(), "{property}: {value}");
+    }
+    let mut style = ComputedStyle::default();
+    apply_property(&mut style, "border-image", "url(border.png) 3 / 4px / 2px");
+    let previous = style.clone();
+    for (property, value) in [
+        ("border-image-slice", "-1"),
+        ("border-image-slice", "calc(2px)"),
+        ("border-image-slice", "fill fill 2"),
+        ("border-image-width", "calc(2deg)"),
+        ("border-image-outset", "calc(10px + 5%)"),
+        ("border-image-outset", "min(10%, 20px)"),
+        ("border-image-outset", "env(--outset, calc(10px + 5%))"),
+        ("border-image", "url(a.png) url(b.png) 3"),
+        ("border-image", "3 / 2 / calc(10px + 5%)"),
+    ] {
+        assert!(!crate::css::supports_condition_matches(&format!("({property}:{value})")),
+            "{property}: {value}");
+        apply_property(&mut style, property, value);
+        assert_eq!(style, previous, "{property}: {value}");
+    }
+}
+
+#[test]
+fn border_image_escaped_keywords_are_canonical_in_longhand_and_shorthand() {
+    use crate::css::{apply_property, supports_condition_matches};
+    let mut style = ComputedStyle::default();
+    for (property, value, expected) in [
+        ("border-image-slice", r"10 f\69 ll", "10 fill"),
+        ("border-image-slice", r"\46 ILL 10 20", "fill 10 20"),
+        ("border-image-width", r"a\75 to 2", "auto 2"),
+        ("border-image-repeat", r"r\65 peat \72 ound", "repeat round"),
+        ("border-image-repeat", r"\53 PACE stretch", "space stretch"),
+    ] {
+        assert!(supports_condition_matches(&format!("({property}:{value})")), "{property}: {value}");
+        apply_property(&mut style, property, value);
+        let actual = match property {
+            "border-image-slice" => &style.border_image_slice,
+            "border-image-width" => &style.border_image_width,
+            _ => &style.border_image_repeat,
+        };
+        assert_eq!(actual, expected);
+    }
+    let shorthand = r"linear-gradient(red,blue) 20 f\69 ll / a\75 to / 2 r\65 peat \72 ound";
+    assert!(supports_condition_matches(&format!("(border-image:{shorthand})")));
+    apply_property(&mut style, "border-image", shorthand);
+    assert_eq!(style.border_image_slice, "20 fill");
+    assert_eq!(style.border_image_width, "auto");
+    assert_eq!(style.border_image_repeat, "repeat round");
+    assert!(style.rare().border_image_gradient.is_some());
+    for (property, value) in [
+        ("border-image-slice", r"10 fill f\69 ll"),
+        ("border-image-width", "auto()"),
+        ("border-image-outset", r"a\75 to"),
+        ("border-image-repeat", "re/**/peat"),
+        ("border-image-repeat", r"r\65 peat round space"),
+    ] {
+        assert!(!supports_condition_matches(&format!("({property}:{value})")), "{property}: {value}");
+        let prior = style.clone();
+        apply_property(&mut style, property, value);
+        assert_eq!(style, prior, "{property}: {value}");
+    }
+}
+
+#[test]
+fn escaped_none_image_keyword_uses_shared_tokens_and_clears_retained_source() {
+    use crate::css::{apply_property, supports_condition_matches};
+    for value in [r"n\6f ne", r"\6e one", r"\4e ONE", "n\\6f\r\nne"] {
+        let mut style = ComputedStyle::default();
+        apply_property(&mut style, "border-image-source", "linear-gradient(red,blue)");
+        assert!(style.rare().border_image_gradient.is_some());
+        apply_property(&mut style, "border-image-source", value);
+        assert_eq!(style.border_image_source, "none", "{value:?}");
+        assert!(style.rare().border_image_gradient.is_none());
+        assert!(supports_condition_matches(&format!("(border-image-source:{value})")));
+        apply_property(&mut style, "background-image", "linear-gradient(red,blue)");
+        apply_property(&mut style, "background-image", value);
+        assert_eq!(style.gradient_type, GradientType::None, "{value:?}");
+        assert!(supports_condition_matches(&format!("(background-image:{value})")));
+        apply_property(&mut style, "mask-image", "linear-gradient(red,blue)");
+        apply_property(&mut style, "mask-image", value);
+        assert!(style.rare().mask_gradient.is_none());
+        assert!(style.rare().mask_image_url.is_empty());
+        assert!(supports_condition_matches(&format!("(mask-image:{value})")));
+        apply_property(&mut style, "border-image", &format!("{value} 20 / 2"));
+        assert_eq!(style.border_image_source, "none");
+        assert_eq!(style.border_image_width, "2");
+    }
+    for value in [r"n\6f ne extra", "no/**/ne", "none()", "none none"] {
+        assert!(!supports_condition_matches(&format!("(border-image-source:{value})")), "{value}");
+        let mut style = ComputedStyle::default();
+        apply_property(&mut style, "border-image-source", "linear-gradient(red,blue)");
+        let prior = style.clone();
+        apply_property(&mut style, "border-image-source", value);
+        assert_eq!(style, prior, "{value}");
+    }
+}
+
+#[test]
+fn border_image_source_uses_single_checked_image_grammar() {
+    use crate::css::{apply_property, parser::supports_condition_matches};
+    let mut style = ComputedStyle::default();
+    for value in ["none", "URL('a b.png')", r"u\72l('a.png')",
+        "linear-gradient(red,blue)", "radial-gradient(circle,red,blue)",
+        "conic-gradient(red,blue)", "linear-gradient(red)",
+        "image-set(url('a.png') 1x,url('b.png') 2x)",
+        "image-set(url('a.png') 0x)"] {
+        apply_property(&mut style, "border-image-source", value);
+        assert_eq!(style.border_image_source, value, "valid source: {value}");
+        assert!(supports_condition_matches(&format!("(border-image-source:{value})")));
+    }
+    let prior = style.border_image_source.clone();
+    for value in ["url('a.png'),url('b.png')", "linear-gradient(red,blue),none",
+        "url('a.png') url('b.png')", "linear-gradient()",
+        "linear-gradient(red,blue) url('b.png')", "image-set(url('a.png') -1x)"] {
+        apply_property(&mut style, "border-image-source", value);
+        assert_eq!(style.border_image_source, prior, "invalid source: {value}");
+        assert!(!supports_condition_matches(&format!("(border-image-source:{value})")));
+        let old = style.clone();
+        apply_property(&mut style, "border-image", &format!("{value} 10 / 2 / 0 stretch"));
+        assert_eq!(style, old, "invalid shorthand must be atomic: {value}");
+    }
+    assert!(supports_condition_matches("(background-image:url('a.png'),url('b.png'))"),
+        "layered backgrounds must remain supported");
+    apply_property(&mut style, "border-image-source", "url(border.png");
+    assert_eq!(style.border_image_source, "url(border.png",
+        "CSS Syntax returns an unquoted URL token at EOF despite the recoverable parse error");
+}
+
+#[test]
 fn border_image_longhands_reject_invalid_values_without_resetting() {
     let mut style = ComputedStyle::default();
     for (property, valid, invalid) in [
-        ("border-image-source", "url(border.png)", "url(border.png"),
+        ("border-image-source", "url(border.png)", "url(border.png bad)"),
         ("border-image-slice", "30 fill", "30 fill fill"),
         ("border-image-width", "2px auto", "2px -1px"),
         ("border-image-outset", "2px 1", "2px 10%"),
@@ -4022,6 +5982,24 @@ fn border_image_longhands_reject_invalid_values_without_resetting() {
 }
 
 #[test]
+fn border_image_source_checked_grammar_reaches_rule_inline_and_variable_cascade() {
+    let doc = parse_and_layout(r#"<style>
+        .valid { border-image-source:linear-gradient(red,blue); }
+        .invalid { border-image-source:url(a),url(b); }
+        #variable { --bad:url(a),url(b); border-image-source:var(--bad); }
+        </style><div id=rule class="valid invalid"></div>
+        <div id=inline class=valid style="border-image-source:linear-gradient()"></div>
+        <div id=variable class=valid></div>"#, 400.0);
+    for id in ["rule", "inline"] {
+        let node = doc.get_node(doc.get_element_by_id(id).unwrap()).unwrap();
+        assert_eq!(node.style.border_image_source, "linear-gradient(red,blue)", "{id}");
+    }
+    let node = doc.get_node(doc.get_element_by_id("variable").unwrap()).unwrap();
+    assert_eq!(node.style.border_image_source, "none",
+        "invalid variable substitution must use the initial non-inherited image source");
+}
+
+#[test]
 fn background_size_longhand_uses_shared_size_parser() {
     let mut style = ComputedStyle::default();
 
@@ -4039,6 +6017,65 @@ fn background_size_longhand_uses_shared_size_parser() {
     assert_eq!(style.background_size, BackgroundSize::Explicit);
     assert_eq!(style.background_size_w, CssLength::Cqw(10.0));
     assert_eq!(style.background_size_h, CssLength::Rem(2.0));
+}
+
+#[test]
+fn background_keyword_tokens_preserve_escapes_comments_and_atomic_lists() {
+    let mut style = ComputedStyle::default();
+    for source in [r"sp\61 ce/**/no-repeat", "SPACE/* separator */NO-REPEAT"] {
+        apply_property(&mut style, "background-repeat", source);
+        assert_eq!(style.background_repeat,
+            BackgroundRepeat::TwoValue(BackgroundRepeatAxis::Space, BackgroundRepeatAxis::NoRepeat));
+        assert!(crate::css::supports_condition_matches(&format!("(background-repeat:{source})")));
+    }
+    apply_property(&mut style, "background-origin", r"/* lead */c\6f ntent-box/* tail */");
+    assert_eq!(style.background_origin, BackgroundClip::ContentBox);
+    apply_property(&mut style, "background-clip", r"p\61 dding-box");
+    assert_eq!(style.background_clip, BackgroundClip::PaddingBox);
+    apply_property(&mut style, "background-attachment", r"f\69 xed");
+    assert_eq!(style.background_attachment, BackgroundAttachment::Fixed);
+    for (property, source) in [
+        ("background-repeat", "repeat-x repeat-y"),
+        ("background-repeat", "repeat, nonsense"),
+        ("background-repeat", "re/**/peat"),
+        ("background-origin", "content-box, fill-box"),
+        ("background-clip", "padding-box, no-clip"),
+        ("background-attachment", "fixed, local junk"),
+    ] {
+        let before = style.clone();
+        apply_property(&mut style, property, source);
+        assert_eq!(style, before, "{property}:{source}");
+        assert!(!crate::css::supports_condition_matches(&format!("({property}:{source})")));
+    }
+    apply_property(&mut style, "background", r"none r\65 peat-x f\69 xed c\6f ntent-box p\61 dding-box red");
+    assert_eq!(style.background_repeat, BackgroundRepeat::RepeatX);
+    assert_eq!(style.background_attachment, BackgroundAttachment::Fixed);
+    assert_eq!(style.background_origin, BackgroundClip::ContentBox);
+    assert_eq!(style.background_clip, BackgroundClip::PaddingBox);
+    assert_eq!(style.background_color, Color::rgb(255, 0, 0));
+    apply_property(&mut style, "mask-repeat", r"r\65 peat-x, sp\61 ce/**/round");
+    assert_eq!(style.rare().mask_repeat, r"r\65 peat-x, sp\61 ce/**/round");
+    assert!(crate::css::supports_condition_matches(r"(mask-repeat:r\65 peat-x, sp\61 ce/**/round)"));
+}
+
+#[test]
+fn background_keyword_tokens_apply_before_stream_eof_and_after_inline_update() {
+    let mut frame = crate::frame::EngineFrame::empty(400.0, 200.0);
+    frame.start_streaming("https://example.test/");
+    frame.feed_html_chunk(br#"<style>#probe{background:none r\65 "#);
+    frame.feed_html_chunk(br#"peat-x f\69 xed c\6f ntent-box p\61 dding-box red}@supports(background-repeat:sp\61 ce/**/round){#probe{background-repeat:sp\61 ce/**/round}}</style><div id=probe>Probe</div>"#);
+    frame.update_frame();
+    let id = frame.doc.get_element_by_id("probe").unwrap();
+    let style = &frame.doc.get_node(id).unwrap().style;
+    assert_eq!(style.background_repeat,
+        BackgroundRepeat::TwoValue(BackgroundRepeatAxis::Space, BackgroundRepeatAxis::Round));
+    assert_eq!(style.background_attachment, BackgroundAttachment::Fixed);
+    assert_eq!(style.background_origin, BackgroundClip::ContentBox);
+    assert_eq!(style.background_clip, BackgroundClip::PaddingBox);
+    frame.doc.set_style_property(id, "background-repeat", r"no-repeat/**/r\6f und");
+    frame.update_frame();
+    assert_eq!(frame.doc.get_node(id).unwrap().style.background_repeat,
+        BackgroundRepeat::TwoValue(BackgroundRepeatAxis::NoRepeat, BackgroundRepeatAxis::Round));
 }
 
 #[test]
@@ -4217,6 +6254,163 @@ fn border_side_shorthand_resets_omitted_longhands() {
 }
 
 #[test]
+fn font_variation_weight_keeps_computed_property_independent_and_last_tag_wins() {
+    let mut style = ComputedStyle::default();
+    apply_property(&mut style, "font-weight", "300");
+    apply_property(&mut style, "font-variation-settings", "'wght' 800, 'wdth' 90, 'wght' 650");
+    assert_eq!(style.font_weight, FontWeight::Value(300));
+    assert_eq!(style.used_font_weight(), FontWeight::Value(650));
+    assert_eq!(style.rare().font_variation_settings, [(String::from("wdth"), 90.0), (String::from("wght"), 650.0)]);
+    apply_property(&mut style, "font-weight", "900");
+    assert_eq!(style.font_weight, FontWeight::Value(900));
+    assert_eq!(style.used_font_weight(), FontWeight::Value(650));
+    apply_property(&mut style, "font-variation-settings", "normal");
+    assert_eq!(style.used_font_weight(), FontWeight::Value(900));
+    apply_property(&mut style, "font-feature-settings", "'liga' 0, 'kern' 0, 'liga' 1");
+    assert_eq!(style.rare().font_feature_settings, [(String::from("kern"), 0), (String::from("liga"), 1)]);
+}
+
+#[test]
+fn font_variation_inheritance_does_not_change_relative_weight_base() {
+    let doc = parse_and_layout(r#"<div style="font-weight:300;font-variation-settings:'wght' 750"><p id='child' style='font-weight:bolder'>Text</p></div>"#, 400.0);
+    let child = doc.get_node(doc.get_element_by_id("child").unwrap()).unwrap();
+    assert_eq!(child.style.font_weight, FontWeight::Value(400));
+    assert_eq!(child.style.used_font_weight(), FontWeight::Value(750));
+    assert_eq!(doc.computed_style_property_current(child.node_id, "font-weight"), "400");
+}
+
+#[test]
+fn relative_font_weight_preserves_extremes_in_longhand_and_shorthand() {
+    for (base, bolder, lighter) in [
+        (1, 400, 1), (99, 400, 99), (100, 400, 100),
+        (349, 400, 100), (350, 700, 100), (549, 700, 100),
+        (550, 900, 400), (749, 900, 400), (750, 900, 700),
+        (899, 900, 700), (900, 900, 700), (950, 950, 700),
+        (1000, 1000, 700),
+    ] {
+        for (relative, expected) in [("bolder", bolder), ("lighter", lighter)] {
+            for property in ["font-weight", "font"] {
+                let mut style = ComputedStyle::default();
+                apply_property(&mut style, "font-weight", &base.to_string());
+                let value = if property == "font" {
+                    format!("{relative} 24px serif")
+                } else { relative.to_string() };
+                apply_property(&mut style, property, &value);
+                assert_eq!(style.font_weight.value(), expected,
+                    "{property}: {value}, inherited {base}");
+            }
+        }
+    }
+}
+
+#[test]
+fn font_shorthand_initial_resets_supported_subproperties_but_not_synthesis() {
+    let mut style = ComputedStyle::default();
+    for (name, value) in [
+        ("font", "italic small-caps bold condensed 22px/2 serif"),
+        ("font-variant-alternates", "historical-forms"),
+        ("font-variant-east-asian", "jis04"), ("font-variant-emoji", "text"),
+        ("font-variant-ligatures", "no-common-ligatures"),
+        ("font-variant-numeric", "tabular-nums"), ("font-variant-position", "sub"),
+        ("font-feature-settings", "'kern' off"),
+        ("font-variation-settings", "'wght' 650"), ("font-synthesis", "none"),
+    ] { apply_property(&mut style, name, value); }
+    apply_property(&mut style, "font", "initial");
+    let defaults = ComputedStyle::default();
+    assert_eq!(style.font_stretch, defaults.font_stretch);
+    assert_eq!(style.font_size, defaults.font_size);
+    assert_eq!(style.font_family, defaults.font_family);
+    assert_eq!(style.font_weight, defaults.font_weight);
+    assert_eq!(style.font_style, defaults.font_style);
+    assert_eq!(style.line_height, defaults.line_height);
+    assert!(!style.small_caps);
+    for value in [&style.font_variant_alternates, &style.font_variant_caps,
+        &style.font_variant_east_asian, &style.font_variant_emoji,
+        &style.font_variant_ligatures, &style.font_variant_numeric,
+        &style.font_variant_position] { assert_eq!(value, "normal"); }
+    assert!(style.rare().font_feature_settings.is_empty());
+    assert!(style.rare().font_variation_settings.is_empty());
+    assert!(!style.font_synthesis_weight
+        && style.font_synthesis_style == webcanvas::fonts::FontSynthesisStyle::None
+        && !style.font_synthesis_small_caps && !style.font_synthesis_position);
+}
+
+#[test]
+fn ordinary_font_resets_reuse_storage_without_materializing_rare_defaults() {
+    let mut style = ComputedStyle::default();
+    let numeric_storage = style.font_variant_numeric.as_ptr();
+    for declaration in ["16px serif", "italic small-caps 700 20px/2 sans-serif", "18px monospace"] {
+        apply_property(&mut style, "font", declaration);
+        assert!(style.rare.is_none(), "{declaration} allocated rare defaults");
+        assert_eq!(style.font_variant_numeric.as_ptr(), numeric_storage);
+    }
+    for property in ["font-feature-settings", "font-variation-settings"] {
+        for value in ["normal", "initial", "unset"] {
+            apply_property(&mut style, property, value);
+            assert!(style.rare.is_none(), "{property}:{value} allocated rare defaults");
+        }
+    }
+    apply_property(&mut style, "font-feature-settings", "'kern' off");
+    apply_property(&mut style, "font-variation-settings", "'wght' 650");
+    apply_property(&mut style, "tab-size", "4");
+    let rare_storage = style.rare.as_deref().unwrap() as *const _;
+    let mut retained = style.clone();
+    apply_property(&mut style, "font", "small-caps 22px serif");
+    assert_eq!(style.rare.as_deref().unwrap() as *const _, rare_storage);
+    assert!(style.rare().font_feature_settings.is_empty());
+    assert!(style.rare().font_variation_settings.is_empty());
+    assert_eq!(style.rare().tab_size, TabSize::Number(4.0));
+    assert_eq!(style.font_variant_caps, "small-caps");
+    assert_eq!(retained.rare().font_feature_settings, [(String::from("kern"), 0)]);
+    assert_eq!(retained.used_font_weight(), FontWeight::Value(650));
+    apply_property(&mut retained, "font-feature-settings", "normal");
+    apply_property(&mut retained, "font-variation-settings", "normal");
+    assert!(retained.rare().font_feature_settings.is_empty());
+    assert!(retained.rare().font_variation_settings.is_empty());
+    assert_eq!(retained.rare().tab_size, TabSize::Number(4.0));
+}
+
+#[test]
+fn font_shorthand_inherit_and_unset_copy_supported_reset_only_subproperties() {
+    let doc = parse_and_layout(r#"<style>
+      #parent { font:italic small-caps 700 condensed 22px/2 serif;
+        font-variant-numeric:tabular-nums; font-variant-ligatures:no-common-ligatures;
+        font-variant-east-asian:jis04; font-variant-alternates:historical-forms;
+        font-variant-emoji:text; font-variant-position:sub;
+        font-feature-settings:'kern' off; font-variation-settings:'wght' 650; }
+      #inherit,#unset { font-stretch:expanded; font-variant-caps:normal;
+        font-variant-numeric:oldstyle-nums; font-feature-settings:'kern' on; }
+      #inherit { font:inherit } #unset { font:unset }
+      </style><div id='parent'><p id='inherit'>Inherited</p><p id='unset'>Unset</p></div>"#, 600.0);
+    let parent = doc.get_element_by_id("parent").unwrap();
+    assert_eq!(doc.computed_style_property_current(parent, "font-feature-settings"), r#""kern" 0"#);
+    assert_eq!(doc.computed_style_property_current(parent, "font-variation-settings"), r#""wght" 650"#);
+    for child in ["inherit", "unset"] {
+        let id = doc.get_element_by_id(child).unwrap();
+        for property in ["font-family", "font-size", "font-weight", "font-style", "font-stretch",
+            "line-height", "font-variant-caps", "font-variant-alternates", "font-variant-east-asian",
+            "font-variant-emoji", "font-variant-ligatures", "font-variant-numeric",
+            "font-variant-position", "font-feature-settings", "font-variation-settings"] {
+            assert_eq!(doc.computed_style_property_current(id, property),
+                doc.computed_style_property_current(parent, property), "{child}: {property}");
+        }
+    }
+}
+
+#[test]
+fn font_feature_settings_do_not_overwrite_font_variant_caps_state() {
+    let mut style = ComputedStyle::default();
+    apply_property(&mut style, "font-variant-caps", "small-caps");
+    apply_property(&mut style, "font-feature-settings", "'smcp' off");
+    assert!(style.small_caps);
+    apply_property(&mut style, "font-feature-settings", "initial");
+    assert!(style.small_caps);
+    apply_property(&mut style, "font-variant-caps", "normal");
+    apply_property(&mut style, "font-feature-settings", "'smcp' on");
+    assert!(!style.small_caps);
+}
+
+#[test]
 fn font_shorthand_resets_omitted_longhands() {
     let mut style = ComputedStyle::default();
     apply_property(&mut style, "font-style", "italic");
@@ -4371,9 +6565,11 @@ fn font_shorthand_resolves_nested_custom_property_token() {
         false,
         &std::collections::HashSet::new(),
         &std::collections::HashSet::new(),
+        &std::collections::HashSet::new(),
         0,
         "",
         &[],
+        &std::sync::Arc::new(Vec::new()),
         &[],
         &[],
         &mut candidates,
@@ -4630,7 +6826,7 @@ fn font_shorthand_uses_the_shared_font_size_parser() {
     apply_property(&mut style, "font", r#"700 2cap system-ui"#);
 
     assert_eq!(style.font_weight, FontWeight::Value(700));
-    assert_eq!(style.font_size, CssLength::Em(2.0));
+    assert_eq!(style.font_size, CssLength::FontRelative(2.0, crate::types::FontRelativeUnit::Cap));
 }
 
 #[test]
@@ -4677,7 +6873,7 @@ fn inline_svg_width_height_attributes_override_viewbox_intrinsic_size() {
 }
 
 #[test]
-fn viewbox_only_inline_svg_uses_default_object_size() {
+fn viewbox_only_inline_svg_uses_available_width_and_intrinsic_ratio() {
     let doc = parse_and_layout(
         r#"<svg id="yt" viewBox="0 260 1792 1260"><path d="M0 0h1v1z"/></svg>"#,
         800.0,
@@ -4687,8 +6883,13 @@ fn viewbox_only_inline_svg_uses_default_object_size() {
     })
     .unwrap();
 
-    assert_eq!(svg.layout.content_rect.w.round(), 300.0);
-    assert_eq!(svg.layout.content_rect.h.round(), 150.0);
+    let available_width = find_box(&doc.root, &|node| node.tag == "body")
+        .unwrap()
+        .layout
+        .content_rect
+        .w;
+    assert_eq!(svg.layout.content_rect.w, available_width);
+    assert!((svg.layout.content_rect.h - available_width * 1260.0 / 1792.0).abs() < 0.02);
 }
 
 #[test]
@@ -4739,6 +6940,11 @@ fn image_dimension_attributes_accept_browser_compatible_leading_integer() {
 #[test]
 fn one_value_background_size_preserves_intrinsic_ratio() {
     let mut node = WebCore::new("div");
+    apply_property(
+        std::sync::Arc::make_mut(&mut node.style),
+        "background-image",
+        "url(intrinsic-ratio.png)",
+    );
     node.bg_image_data = Some(std::sync::Arc::new(vec![0u8; 200 * 100 * 4]));
     node.bg_image_width = 200;
     node.bg_image_height = 100;
@@ -4931,7 +7137,7 @@ fn nested_shrink_wrap_preserves_fractional_intrinsic_widths() {
 }
 
 #[test]
-fn atomic_inline_blocks_do_not_add_extra_strut_descent_to_fixed_nav_rows() {
+fn nested_atomic_inline_nav_preserves_its_inner_strut_without_double_counting() {
     let doc = parse_and_layout(
         r#"<style>
              body { margin: 0; font: 14px/40px Arial; }
@@ -4977,9 +7183,10 @@ fn atomic_inline_blocks_do_not_add_extra_strut_descent_to_fixed_nav_rows() {
     .unwrap();
 
     assert!(
-        nav.layout.border_rect.h <= 41.0,
-        "atomic inline-only nav row should stay near 40px, got {:?}",
-        nav.layout.border_rect
+        (nav.layout.border_rect.h - nested.layout.border_rect.h).abs() < 0.1
+            && nested.layout.border_rect.h > 40.0,
+        "nested line's strut descent must be preserved, not doubled: nav={:?}, nested={:?}",
+        nav.layout.border_rect, nested.layout.border_rect
     );
     assert!(
         (first.layout.border_rect.y - nested.layout.border_rect.y).abs() < 0.5
@@ -5195,9 +7402,10 @@ fn floated_auto_width_inline_rows_shrink_to_measured_line_width() {
         nav.layout.border_rect
     );
     assert!(
-        logo.layout.border_rect.y + logo.layout.border_rect.h <= 41.0
-            && site.layout.border_rect.y + site.layout.border_rect.h <= 41.0
-            && button.layout.border_rect.y + button.layout.border_rect.h <= 41.0,
+        nav.layout.line_cache.len() == 1
+            && (nav.layout.border_rect.h - site.layout.border_rect.h).abs() < 0.1
+            && logo.layout.border_rect.y + logo.layout.border_rect.h <= nav.layout.border_rect.h
+            && button.layout.border_rect.y + button.layout.border_rect.h <= nav.layout.border_rect.h,
         "float shrink relayout should keep nav children within one row: logo={:?} site={:?} button={:?}",
         logo.layout.border_rect,
         site.layout.border_rect,
@@ -5689,6 +7897,166 @@ fn font_variant_shorthand_keeps_small_caps_in_keyword_lists() {
 }
 
 #[test]
+fn font_variant_shorthand_assigns_all_groups_and_rejects_conflicts_atomically() {
+    let mut style = ComputedStyle::default();
+    apply_property(&mut style, "font-feature-settings", "'kern' off");
+    apply_property(&mut style, "font-variation-settings", "'wght' 650");
+    let source = r"NO-COMMON-LIGATURES all-small-caps oldstyle-nums tabular-nums jis04 ruby super emoji historical-forms styleset(Alpha, \42 eta)";
+    apply_property(&mut style, "font-variant", source);
+    assert!(crate::css::supports_condition_matches(&format!("(font-variant:{source})")));
+    assert_eq!(style.font_variant_ligatures, "no-common-ligatures");
+    assert_eq!(style.font_variant_caps, "all-small-caps");
+    assert!(style.small_caps);
+    assert_eq!(style.font_variant_numeric, "oldstyle-nums tabular-nums");
+    assert_eq!(style.font_variant_east_asian, "jis04 ruby");
+    assert_eq!(style.font_variant_position, "super");
+    assert_eq!(style.font_variant_emoji, "emoji");
+    assert_eq!(style.font_variant_alternates, "historical-forms styleset(Alpha, Beta)");
+    for invalid in ["small-caps normal", "none tabular-nums", "sub super", "text emoji",
+        "small-caps all-small-caps", "lining-nums oldstyle-nums", "ruby ruby",
+        "common-ligatures no-common-ligatures", "jis2004", "swash(Alpha, Beta)", "styleset()",
+        "styleset(Alpha,)", "styleset(Alpha) styleset(Beta)", "unknown", "small-caps()"] {
+        let before = style.clone();
+        apply_property(&mut style, "font-variant", invalid);
+        assert_eq!(style, before, "{invalid} partially reset the style");
+        assert!(!crate::css::supports_condition_matches(&format!("(font-variant:{invalid})")), "{invalid}");
+    }
+    apply_property(&mut style, "font-variant", r"small\2d caps");
+    assert!(style.small_caps);
+    assert_eq!(style.font_variant_numeric, "normal");
+    assert_eq!(style.font_variant_alternates, "normal");
+    apply_property(&mut style, "font-variant", "NONE");
+    assert!(!style.small_caps);
+    assert_eq!(style.font_variant_caps, "normal");
+    assert_eq!(style.font_variant_ligatures, "none");
+    assert_eq!(style.rare().font_feature_settings, [(String::from("kern"), 0)]);
+    assert_eq!(style.used_font_weight(), FontWeight::Value(650));
+    apply_property(&mut style, "font-variant", "normal");
+    assert_eq!(style.font_variant_ligatures, "normal");
+}
+
+#[test]
+fn font_variant_longhand_tokens_validate_escapes_functions_and_complete_values() {
+    let mut style = ComputedStyle::default();
+    for (property, value, expected) in [
+        ("font-variant-caps", r"ALL\2d SMALL-CAPS", "all-small-caps"),
+        ("font-variant-emoji", r"\65 MOJI", "emoji"),
+        ("font-variant-position", "SUPER/**/", "super"),
+        ("font-variant-alternates", r"STYLESET(Alpha, \42 eta) historical-forms", "historical-forms styleset(Alpha, Beta)"),
+    ] {
+        apply_property(&mut style, property, value);
+        assert!(crate::css::supports_condition_matches(&format!("({property}:{value})")));
+        let actual = match property {
+            "font-variant-caps" => &style.font_variant_caps,
+            "font-variant-emoji" => &style.font_variant_emoji,
+            "font-variant-position" => &style.font_variant_position,
+            _ => &style.font_variant_alternates,
+        };
+        assert_eq!(actual, expected);
+        let before = style.clone();
+        apply_property(&mut style, property, "invalid normal");
+        assert_eq!(style, before);
+    }
+    assert!(style.small_caps);
+    for invalid in ["normal historical-forms", "historical-forms historical-forms",
+        "stylistic(A, B)", "styleset(A B)", "styleset('A')", "styleset(A), swash(B)"] {
+        let before = style.clone();
+        apply_property(&mut style, "font-variant-alternates", invalid);
+        assert_eq!(style, before, "{invalid}");
+        assert!(!crate::css::supports_condition_matches(&format!("(font-variant-alternates:{invalid})")));
+    }
+}
+
+#[test]
+fn font_variant_streamed_rules_reset_inherit_and_cssom_without_waiting_for_eof() {
+    let mut frame = crate::frame::EngineFrame::empty(600.0, 400.0);
+    frame.start_streaming("https://example.test/");
+    frame.feed_html_chunk(br#"<style>#parent{font-variant:all-small-caps tabular-nums emoji}</style><div id=parent><p id=target>123</p></div>"#);
+    frame.update_frame();
+    let id = frame.doc.get_element_by_id("target").unwrap();
+    assert_eq!(frame.doc.computed_style_property(id, "font-variant"), "all-small-caps tabular-nums emoji");
+    frame.feed_html_chunk(br#"<style>#target{font-variant:lining-nums; font-variant:sub super}</style>"#);
+    frame.update_frame();
+    assert_eq!(frame.doc.get_element_by_id("target"), Some(id));
+    assert_eq!(frame.doc.computed_style_property(id, "font-variant"), "lining-nums");
+    frame.doc.set_style_property(id, "--variant", "small-caps ordinal unicode");
+    frame.doc.set_style_property(id, "font-variant", "var(--variant)");
+    frame.mark_style_dirty();
+    frame.update_frame();
+    assert_eq!(frame.doc.computed_style_property(id, "font-variant"), "small-caps ordinal unicode");
+    frame.doc.set_style_property(id, "font-variant", "none");
+    frame.mark_style_dirty();
+    frame.update_frame();
+    assert_eq!(frame.doc.computed_style_property(id, "font-variant"), "none");
+    let before = frame.doc.get_attribute(id, "style");
+    frame.doc.set_style_property(id, "font-variant", "none small-caps");
+    assert_eq!(frame.doc.get_attribute(id, "style"), before);
+    frame.doc.set_style_property(id, "font-variant-caps", "small-caps");
+    frame.mark_style_dirty();
+    frame.update_frame();
+    assert_eq!(frame.doc.computed_style_property(id, "font-variant"), "");
+    frame.doc.set_style_property(id, "font-variant", "inherit");
+    frame.mark_style_dirty();
+    frame.update_frame();
+    assert_eq!(frame.doc.computed_style_property(id, "font-variant"), "all-small-caps tabular-nums emoji");
+}
+
+#[test]
+fn script_generic_streaming_preserves_inheritance_variables_and_invalid_rule_fallback() {
+    let mut frame = crate::frame::EngineFrame::empty(600.0, 200.0);
+    frame.start_streaming("https://example.test/");
+    frame.feed_html_chunk(br#"<style>#parent{font-family:generic(kai),monospace}</style><div id=parent><p id=target>office AV</p></div>"#);
+    frame.update_frame();
+    let id = frame.doc.get_element_by_id("target").unwrap();
+    assert_eq!(frame.doc.computed_style_property(id, "font-family"), "generic(kai), monospace");
+    frame.feed_html_chunk(br#"<style>#target{font-family:generic('kai'),serif}</style>"#);
+    frame.update_frame();
+    assert_eq!(frame.doc.computed_style_property(id, "font-family"), "generic(kai), monospace");
+    frame.feed_html_chunk(br#"<style>#target{--family:generic(nastaliq),monospace;font:24px/32px var(--family)}</style>"#);
+    frame.update_frame();
+    assert_eq!(frame.doc.get_element_by_id("target"), Some(id));
+    assert_eq!(frame.doc.computed_style_property(id, "font-family"), "generic(nastaliq), monospace");
+    assert_eq!(frame.doc.computed_style_property(id, "font-size"), "24px");
+    frame.doc.set_style_property(id, "font-family", "\"generic(kai)\", serif");
+    frame.mark_style_dirty();
+    frame.update_frame();
+    assert_eq!(frame.doc.computed_style_property(id, "font-family"), "\"generic(kai)\", serif");
+}
+
+#[test]
+fn font_variant_alternate_names_serialize_decoded_identifiers_without_changing_tokens() {
+    for (source, expected) in [
+        (r"STYLESET(\41 lpha, \42 eta)", "styleset(Alpha, Beta)"),
+        (r"styleset(/* leading */ \41 lpha /**/, Beta)", "styleset(Alpha, Beta)"),
+        (r"swash(A\ B)", r"swash(A\ B)"),
+        (r"annotation(\31 Name)", r"annotation(\31 Name)"),
+        (r"styleset(A\,B, \2d )", r"styleset(A\,B, \-)"),
+        (r"character-variant(\3bb )", "character-variant(\u{3bb})"),
+        ("swash(A) styleset(B) historical-forms stylistic(C)", "stylistic(C) historical-forms styleset(B) swash(A)"),
+    ] {
+        let mut style = ComputedStyle::default();
+        apply_property(&mut style, "font-variant-alternates", source);
+        assert_eq!(style.font_variant_alternates, expected, "{source}");
+        let normalized = style.clone();
+        apply_property(&mut style, "font-variant-alternates", expected);
+        assert_eq!(style, normalized, "serialization changed the parsed name");
+        apply_property(&mut style, "font-variant", source);
+        assert_eq!(style.font_variant_alternates, expected);
+        assert!(crate::css::supports_condition_matches(&format!("(font-variant:{source})")));
+    }
+    let mut frame = crate::frame::EngineFrame::empty(500.0, 300.0);
+    frame.start_streaming("https://example.test/");
+    frame.feed_html_chunk(br#"<style>#target{font-variant:styleset(\41 lpha, \42 eta)}</style><p id=target>Names</p>"#);
+    frame.update_frame();
+    let id = frame.doc.get_element_by_id("target").unwrap();
+    assert_eq!(frame.doc.computed_style_property(id, "font-variant-alternates"), "styleset(Alpha, Beta)");
+    frame.doc.set_style_property(id, "font-variant", r"annotation(\31 Name)");
+    frame.mark_style_dirty();
+    frame.update_frame();
+    assert_eq!(frame.doc.computed_style_property(id, "font-variant"), r"annotation(\31 Name)");
+}
+
+#[test]
 fn font_variant_caps_longhand_sets_small_caps() {
     let mut style = ComputedStyle::default();
 
@@ -5755,6 +8123,64 @@ fn text_underline_position_is_parsed_and_inherited() {
 }
 
 #[test]
+fn text_underline_position_validates_keyword_groups() {
+    let cases = [
+        ("auto", TextUnderlinePosition::Auto),
+        ("from-font", TextUnderlinePosition::FromFont),
+        ("under", TextUnderlinePosition::Under),
+        ("left", TextUnderlinePosition::Left),
+        ("right", TextUnderlinePosition::Right),
+        ("under left", TextUnderlinePosition::UnderLeft),
+        ("right under", TextUnderlinePosition::UnderRight),
+        ("left from-font", TextUnderlinePosition::FromFontLeft),
+        ("FROM-FONT RIGHT", TextUnderlinePosition::FromFontRight),
+        (r"\75 nder/**/left", TextUnderlinePosition::UnderLeft),
+    ];
+    for (value, expected) in cases {
+        let mut style = ComputedStyle::default();
+        apply_property(&mut style, "text-underline-position", value);
+        assert_eq!(style.text_underline_position, expected, "{value}");
+        assert!(crate::css::supports_condition_matches(&format!(
+            "(text-underline-position: {value})"
+        )), "{value}");
+    }
+    for value in ["", "auto left", "under from-font", "left right", "under under",
+        "right right", "under left right", "under unknown", "\"under\""] {
+        let mut style = ComputedStyle::default();
+        style.text_underline_position = TextUnderlinePosition::FromFontLeft;
+        apply_property(&mut style, "text-underline-position", value);
+        assert_eq!(style.text_underline_position, TextUnderlinePosition::FromFontLeft, "{value}");
+        assert!(!crate::css::supports_condition_matches(&format!(
+            "(text-underline-position: {value})"
+        )), "{value}");
+    }
+}
+
+#[test]
+fn text_underline_position_pairs_survive_cascade_and_cssom() {
+    let doc = parse_and_layout(r#"
+        <style>
+        #parent { --position: right under; text-underline-position: var(--position); }
+        #font { text-underline-position: left from-font; }
+        </style>
+        <div id="parent"><span id="inherited">inherited</span>
+        <span id="unset" style="text-underline-position: unset">unset</span>
+        <span id="initial" style="text-underline-position: initial">initial</span>
+        <span id="inline" style="text-underline-position: left under">inline</span></div>
+        <span id="font">font</span>
+    "#, 800.0);
+    for (id, expected) in [
+        ("parent", "under right"), ("inherited", "under right"),
+        ("unset", "under right"), ("initial", "auto"),
+        ("inline", "under left"), ("font", "from-font left"),
+    ] {
+        let node = find_box(&doc.root, &|node| node.attributes.get("id").is_some_and(|v| v == id))
+            .expect(id);
+        assert_eq!(doc.computed_style_property_current(node.node_id, "text-underline-position"), expected, "{id}");
+    }
+}
+
+#[test]
 fn writing_mode_sideways_keywords_are_preserved() {
     let mut style = ComputedStyle::default();
 
@@ -5790,6 +8216,86 @@ fn cursor_parses_common_css_ui_keywords() {
 }
 
 #[test]
+fn text_underline_offset_inheritance_restores_after_hover_and_mutation() {
+    let mut frame = EngineFrame::new(parse_html(r#"<style>
+        body { margin:0; }
+        #owner { width:200px; height:60px; font-size:20px; text-underline-offset:.2em; }
+        #owner:hover { text-underline-offset:.3em; }
+        #child { font-size:40px; text-decoration:underline; }
+        </style><div id="owner"><span id="child">offset</span></div>"#), 800.0, 600.0);
+    frame.update_frame();
+    let child = frame.doc.get_element_by_id("child").unwrap();
+    for (point, expected) in [((790.0, 590.0), "4px"), ((20.0, 20.0), "6px"),
+        ((790.0, 590.0), "4px"), ((20.0, 20.0), "6px"), ((790.0, 590.0), "4px")] {
+        frame.mouse_move(point.0, point.1);
+        frame.update_frame();
+        assert_eq!(frame.doc.computed_style_property_current(child, "text-underline-offset"), expected);
+    }
+    let owner = frame.doc.get_element_by_id("owner").unwrap();
+    frame.doc.set_attribute(owner, "style", "font-size:30px");
+    frame.update_frame();
+    assert_eq!(frame.doc.computed_style_property_current(child, "text-underline-offset"), "6px");
+}
+
+#[test]
+fn text_underline_offset_computes_lengths_before_inheritance() {
+    let doc = parse_and_layout(r#"<style>
+        html { font-size: 20px; }
+        .parent { font-size: 20px; }
+        .child { font-size: 40px; text-decoration: underline; }
+        #length { text-underline-offset: .2em; }
+        #percentage { text-underline-offset: 20%; }
+        #mixed { text-underline-offset: calc(10% + .2em); }
+        #minimum { text-underline-offset: min(20%, 1em); }
+        </style>
+        <div id="length" class="parent"><span id="length-child" class="child">length</span></div>
+        <div id="percentage" class="parent"><span id="percentage-child" class="child">percentage</span></div>
+        <div id="mixed" class="parent"><span id="mixed-child" class="child">mixed</span></div>
+        <div id="minimum" class="parent"><span id="minimum-child" class="child">minimum</span></div>"#, 800.0);
+    for (id, expected) in [
+        ("length", "4px"), ("length-child", "4px"),
+        ("percentage", "20%"), ("percentage-child", "20%"),
+        ("mixed", "calc(10% + 4px)"), ("mixed-child", "calc(10% + 4px)"),
+        ("minimum", "min(20%, 20px)"), ("minimum-child", "min(20%, 20px)"),
+    ] {
+        let node = find_box(&doc.root, &|node| node.attributes.get("id").is_some_and(|v| v == id)).unwrap();
+        assert_eq!(doc.computed_style_property_current(node.node_id, "text-underline-offset"), expected, "{id}");
+    }
+    for (id, expected) in [("length-child", 4.0), ("percentage-child", 8.0),
+        ("mixed-child", 8.0), ("minimum-child", 8.0)] {
+        let node = find_box(&doc.root, &|node| node.attributes.get("id").is_some_and(|v| v == id)).unwrap();
+        assert_eq!(node.style.text_underline_offset.resolve(40.0, 40.0, 20.0), expected, "{id}");
+    }
+}
+
+#[test]
+fn text_underline_offsets_preserve_auto_signed_and_relative_values() {
+    for (value, expected) in [
+        ("auto", None), ("0", Some(0.0)), ("-4px", Some(-4.0)),
+        ("20%", Some(8.0)), ("calc(20% - 2px)", Some(6.0)),
+    ] {
+        let mut frame = EngineFrame::new(parse_html(&format!(r#"
+            <style>p {{ font-size:40px; text-decoration:underline; text-underline-offset:{value} }}</style>
+            <p>offset</p>"#)), 800.0, 600.0);
+        frame.update_frame();
+        let list = build_display_list(&frame.doc.root, 800.0, 600.0);
+        let actual = list.commands.iter().find_map(|cmd| match cmd {
+            PaintCmd::Text { decoration, .. } if decoration.underline => Some(decoration.underline_offset),
+            _ => None,
+        });
+        assert_eq!(actual, Some(expected), "{value}");
+        assert!(crate::css::supports_condition_matches(&format!("(text-underline-offset:{value})")));
+    }
+    for value in ["garbage", "min-content", "3", "auto 2px", "none"] {
+        let mut style = ComputedStyle::default();
+        style.text_underline_offset = CssLength::Px(4.0);
+        apply_property(&mut style, "text-underline-offset", value);
+        assert_eq!(style.text_underline_offset, CssLength::Px(4.0), "{value}");
+        assert!(!crate::css::supports_condition_matches(&format!("(text-underline-offset:{value})")));
+    }
+}
+
+#[test]
 fn text_underline_offset_reaches_text_decoration_commands() {
     let mut frame = EngineFrame::new(
         parse_html(r#"<p style="text-decoration: underline; text-underline-offset: 7px">x</p>"#),
@@ -5806,29 +8312,35 @@ fn text_underline_offset_reaches_text_decoration_commands() {
         _ => None,
     });
 
-    assert_eq!(offset, Some(7.0));
+    assert_eq!(offset, Some(Some(7.0)));
 }
 
 #[test]
 fn text_underline_position_reaches_text_decoration_commands() {
-    let mut frame = EngineFrame::new(
-        parse_html(
-            r#"<p style="text-decoration: underline; text-underline-position: under">x</p>"#,
-        ),
-        800.0,
-        600.0,
-    );
-    frame.update_frame();
-    let list = build_display_list(&frame.doc.root, 800.0, 600.0);
+    for (value, expected) in [
+        ("under", TextUnderlinePosition::Under),
+        ("right under", TextUnderlinePosition::UnderRight),
+        ("from-font left", TextUnderlinePosition::FromFontLeft),
+    ] {
+        let mut frame = EngineFrame::new(
+            parse_html(&format!(
+                r#"<p style="text-decoration: underline; text-underline-position: {value}">x</p>"#,
+            )),
+            800.0,
+            600.0,
+        );
+        frame.update_frame();
+        let list = build_display_list(&frame.doc.root, 800.0, 600.0);
 
-    let position = list.commands.iter().find_map(|cmd| match cmd {
-        PaintCmd::Text { decoration, .. } if decoration.underline => {
-            Some(decoration.underline_position)
-        }
-        _ => None,
-    });
+        let position = list.commands.iter().find_map(|cmd| match cmd {
+            PaintCmd::Text { decoration, .. } if decoration.underline => {
+                Some(decoration.underline_position)
+            }
+            _ => None,
+        });
 
-    assert_eq!(position, Some(TextUnderlinePosition::Under));
+        assert_eq!(position, Some(expected), "{value}");
+    }
 }
 
 #[test]
@@ -6444,9 +8956,9 @@ fn counter_style_argument_formats_generated_content() {
     let mut counters = std::collections::HashMap::new();
     counters.insert("chapter".to_string(), vec![4]);
     let content = resolve_content_value("counter(chapter, upper-roman)");
-    assert_eq!(resolve_counters_in_content(&content, &counters), "IV");
+    assert_eq!(resolve_counters_in_content_with(&content, &counters, format_counter_value), "IV");
     let content = resolve_content_value("counter(chapter, arabic-indic)");
-    assert_eq!(resolve_counters_in_content(&content, &counters), "٤");
+    assert_eq!(resolve_counters_in_content_with(&content, &counters, format_counter_value), "٤");
 }
 
 #[test]
@@ -6454,7 +8966,34 @@ fn counters_function_joins_nested_counter_scopes() {
     let mut counters = std::collections::HashMap::new();
     counters.insert("section".to_string(), vec![2, 5, 8]);
     let content = resolve_content_value(r#"counters(section, ". ") "#);
-    assert_eq!(resolve_counters_in_content(&content, &counters), "2. 5. 8");
+    assert_eq!(resolve_counters_in_content_with(&content, &counters, format_counter_value), "2. 5. 8");
+}
+
+#[test]
+fn aspect_ratio_grammar_is_shared_by_declarations_and_supports() {
+    let supports = |value: &str| crate::css::supports_condition_matches(&format!("(aspect-ratio:{value})"));
+    for (source, expected, auto) in [
+        ("16 / 9 auto", Some(16.0 / 9.0), true),
+        (r"\61 uto/**/16/9", Some(16.0 / 9.0), true),
+        (r"16/9/**/\61 uto", Some(16.0 / 9.0), true),
+        ("auto/**/calc(8 / 2)/sqrt(4)", Some(2.0), true),
+        ("2", Some(2.0), false),
+        ("0 / 2", None, false),
+    ] {
+        assert!(supports(source), "supports {source}");
+        let mut style = ComputedStyle::default();
+        apply_property(&mut style, "aspect-ratio", source);
+        assert_eq!(style.aspect_ratio, expected, "ratio {source}");
+        assert_eq!(style.aspect_ratio_auto, auto, "auto {source}");
+    }
+    for source in ["auto auto", "2 auto / 1", "2/**/.3", "0.", "1. / 2", "calc(2)calc(3)", "-1 / 2"] {
+        assert!(!supports(source), "invalid supports {source}");
+        let mut style = ComputedStyle::default();
+        apply_property(&mut style, "aspect-ratio", "3 / 2");
+        apply_property(&mut style, "aspect-ratio", source);
+        assert_eq!(style.aspect_ratio, Some(1.5), "invalid declaration {source}");
+        assert_eq!(style.rare().aspect_ratio_components, Some((3.0, 2.0)));
+    }
 }
 
 #[test]
@@ -6993,7 +9532,7 @@ fn content_on_normal_element_does_not_replace_rendered_inline_text() {
         node.children.iter().find_map(|child| find(child, tag))
     }
     let p = find(&frame.doc.root, "p").expect("p element exists");
-    assert_eq!(p.style.rare().content, "Generated label");
+    assert_eq!(p.style.rare().content, r#""Generated " attr(data-label)"#);
     let list = build_display_list(&frame.doc.root, 800.0, 600.0);
     let texts: Vec<String> = list
         .commands
@@ -7010,7 +9549,7 @@ fn content_on_normal_element_does_not_replace_rendered_inline_text() {
     );
     assert!(
         texts.iter().any(|text| text.contains("Original"))
-            || texts.iter().any(|text| text.contains("child")),
+            && texts.iter().any(|text| text.contains("child")),
         "normal element descendants should still paint; painted texts were {texts:?}"
     );
 }
@@ -7027,7 +9566,12 @@ fn style_containment_scopes_quote_depth_without_resetting_it() {
             .scope::before {{content:open-quote;}}
             </style><span class=open></span><div class=scope><span class=open></span></div><span class=close></span>"#
         );
-        assert_eq!(build_display_texts(&html).concat(), "[{{]", "{contain}");
+        // Layout containment creates a stacking context, so paint order is
+        // not the document order in which quotation depth must be resolved.
+        assert_eq!(generated_text_in_document_order(&html), "[{{]", "{contain}");
+        assert_eq!(build_display_texts(&html).concat(),
+            if contain == "style" { "[{{]" } else { "[]{{" },
+            "{contain}: normal-flow text paints before level-zero stacking contexts");
     }
     assert_eq!(build_display_texts(r#"<style>
         body {quotes:"[" "]" "{" "}";}
@@ -7159,10 +9703,14 @@ fn style_containment_counters_read_outer_values_but_write_nested_instances() {
             </style><div class=item></div><div class="item scope"><div class=item></div><div class=item></div></div><div class=item></div>"#
         );
         assert_eq!(
-            build_display_texts(&html).concat(),
+            generated_text_in_document_order(&html),
             "1|2|2.1|2.2|2.2|3|",
             "{containment}"
         );
+        assert_eq!(build_display_texts(&html).concat(),
+            if containment == "style" { "1|2|2.1|2.2|2.2|3|" }
+            else { "1|3|2|2.1|2.2|2.2|" },
+            "{containment}: generated values survive stacking-context paint order");
     }
     assert_eq!(
         build_display_texts(
@@ -7283,6 +9831,278 @@ fn contain_computed_values_preserve_keywords_and_cascade() {
 }
 
 #[test]
+fn automatic_quotes_follow_content_language_and_document_depth() {
+    let css = "<style>q::before{content:open-quote}q::after{content:close-quote}</style>";
+    for (body, expected) in [
+        (
+            "<div lang=en><q>A<q>B<q>C</q></q></q></div>",
+            "\u{201c}A\u{2018}B\u{2018}C\u{2019}\u{2019}\u{201d}",
+        ),
+        (
+            "<div lang=de><q>A<q>B</q></q></div>",
+            "\u{201e}A\u{201a}B\u{2018}\u{201c}",
+        ),
+        (
+            "<div lang=ja><q>A<q>B</q></q></div>",
+            "\u{300c}A\u{300e}B\u{300f}\u{300d}",
+        ),
+        ("<div lang=de><q lang=ja>A</q></div>", "\u{300c}A\u{300d}"),
+        (
+            "<q lang=ja style='display:flex'>A<q>B</q></q>",
+            "\u{300c}A\u{300e}B\u{300f}\u{300d}",
+        ),
+        (
+            "<div lang=de><template shadowrootmode=open><style>q::before{content:open-quote}q::after{content:close-quote}</style><q>A<q lang=ja>B</q></q></template></div>",
+            "\u{201e}A\u{300e}B\u{300f}\u{201c}",
+        ),
+        ("<div lang=de><q lang=''>A</q></div>", "\u{201c}A\u{201d}"),
+        (
+            "<div lang=de><q lang=unknown>A</q></div>",
+            "\u{201c}A\u{201d}",
+        ),
+        (
+            "<div lang=JA-jp-x-private><q>A</q></div>",
+            "\u{300c}A\u{300d}",
+        ),
+        (
+            "<div lang=de style='display:contents'><q>A</q></div>",
+            "\u{201e}A\u{201c}",
+        ),
+        (
+            "<div lang=de style='quotes:\"[\" \"]\"'><q lang=ja>A</q></div>",
+            "[A]",
+        ),
+        ("<div lang=de><q style='quotes:none'>A</q></div>", "A"),
+        (
+            "<div lang=de><q>A<q lang=ja>B</q></q></div>",
+            "\u{201e}A\u{300e}B\u{300f}\u{201c}",
+        ),
+        (
+            "<div lang=ja><q>A<span style='contain:style'><q>B</q></span><q>C</q></q></div>",
+            "\u{300c}A\u{300e}B\u{300f}\u{300e}C\u{300f}\u{300d}",
+        ),
+    ] {
+        assert_eq!(
+            build_display_texts(&format!("{css}{body}")).concat(),
+            expected,
+            "{body}"
+        );
+    }
+}
+
+#[test]
+fn quotes_match_parent_checked_grammar_cssom_and_resets() {
+    use crate::types::CssQuotes;
+    for source in ["match-parent", "MATCH-PARENT", r"match-\70 arent", "/*lead*/match-parent/*tail*/"] {
+        assert!(crate::css::supports_condition_matches(&format!("(quotes:{source})")), "{source}");
+        let mut style = ComputedStyle::default();
+        crate::css::apply_property(&mut style, "quotes", source);
+        assert_eq!(style.rare().quotes, CssQuotes::MatchParent);
+        let mut doc = parse_html(&format!("<style>#host{{quotes:{source}}}#inherit{{quotes:inherit}}#unset{{quotes:unset}}#initial{{quotes:initial}}#auto{{quotes:auto}}#none{{quotes:none}}#font{{font:16px serif}}#hidden{{display:none}}</style><div id=host><span id=child></span><span id=inherit></span><span id=unset></span><span id=initial></span><span id=auto></span><span id=none></span><span id=font></span><span id=hidden></span></div>"));
+        doc.set_viewport(320.0, 200.0);
+        for (name, expected) in [("host", "match-parent"), ("child", "match-parent"),
+            ("inherit", "match-parent"), ("unset", "match-parent"), ("font", "match-parent"),
+            ("hidden", "match-parent"), ("initial", "auto"), ("auto", "auto"), ("none", "none")] {
+            let id = doc.get_element_by_id(name).unwrap();
+            assert_eq!(doc.computed_style_property(id, "quotes"), expected, "{source}/{name}");
+            assert_eq!(doc.computed_style_property_current(id, "quotes"), expected, "current {source}/{name}");
+        }
+        for invalid in ["normal", "match-/**/parent", "match-parent auto", "match-parent,none", "match-parent()", "'match-parent'"] {
+            assert!(!crate::css::supports_condition_matches(&format!("(quotes:{invalid})")), "{invalid}");
+            crate::css::apply_property(&mut style, "quotes", invalid);
+            assert_eq!(style.rare().quotes, CssQuotes::MatchParent, "invalid {invalid}");
+        }
+        crate::css::apply_property(&mut style, "quotes", "initial");
+        assert!(style.rare().quotes.is_auto());
+    }
+}
+
+#[test]
+fn ordinary_content_lists_preserve_source_without_replacing_dom_or_quotes() {
+    for source in [
+        r#""Not the DOM text""#,
+        r#"open-quote "Not the DOM text" close-quote"#,
+        r#"counter(n) attr(data-label)"#,
+        r#"url("ordinary-replacement.svg")"#,
+    ] {
+        let html = format!(r#"<style>
+            body{{counter-reset:n 7;quotes:"[" "]" "{{" "}}"}}
+            #ordinary{{content:{source}}}
+            </style><div id=ordinary data-label=Fake><span id=child>Real</span></div><q>Quote</q>"#);
+        let mut frame = EngineFrame::new(parse_html(&html), 400.0, 240.0);
+        frame.update_frame();
+        let ordinary = frame.doc.get_element_by_id("ordinary").unwrap();
+        let child = frame.doc.get_element_by_id("child").unwrap();
+        assert_eq!(frame.doc.get_node(ordinary).unwrap().style.rare().content, source,
+            "ordinary cascade must not replace the value with generated text");
+        assert_eq!(frame.doc.text_content(child), "Real");
+        if !source.starts_with("url(") {
+            let texts: String = build_display_list(&frame.doc.root, 400.0, 240.0)
+                .commands.iter().filter_map(|command| match command {
+                    PaintCmd::Text { text, .. } => Some(text.as_str()),
+                    _ => None,
+                }).collect();
+            assert_eq!(texts, "Real[Quote]", "{source}");
+        }
+        frame.doc.set_style_property(ordinary, "color", "red");
+        frame.update_frame();
+        assert_eq!(frame.doc.get_node(ordinary).unwrap().style.rare().content, source);
+        assert_eq!(frame.doc.get_element_by_id("child"), Some(child));
+    }
+}
+
+#[test]
+fn quotes_match_parent_preserves_bound_language_pairs_and_root_fallback() {
+    for (body, expected) in [
+        ("<main lang=de><div lang=ja><q lang=en style='quotes:match-parent'>A</q></div></main>", "\u{201e}A\u{201c}"),
+        ("<main lang=de><div lang=ja><section lang=en style='quotes:match-parent'><q lang=ja>A<q lang=en>B</q></q></section></div></main>", "\u{201e}A\u{201a}B\u{2018}\u{201c}"),
+        (r#"<main lang=de style='quotes:"[" "]" "{" "}"'><div lang=ja style='quotes:match-parent'><q lang=en style='quotes:match-parent'>A<q>B</q></q></div></main>"#, "[A{B}]"),
+        ("<main style='quotes:none'><div style='quotes:match-parent'><q style='quotes:match-parent'>A</q></div></main>", "A"),
+        ("<html lang=ja style='quotes:match-parent'><body lang=de><q lang=en>A<q lang=de>B</q></q></body></html>", "\u{300c}A\u{300e}B\u{300f}\u{300d}"),
+    ] {
+        assert_eq!(build_display_texts(body).concat(), expected, "{body}");
+    }
+}
+
+#[test]
+fn quotes_match_parent_materialized_pseudos_shadow_and_containment() {
+    for display in ["inline", "block", "inline-block", "flex"] {
+        let html = format!("<style>#parent::before{{content:open-quote;quotes:match-parent;display:{display}}}#parent::after{{content:close-quote;quotes:match-parent;display:{display}}}</style><main lang=de><div id=parent lang=ja>A</div></main>");
+        let mut frame = EngineFrame::new(parse_html(&html), 800.0, 600.0);
+        frame.update_frame();
+        let parent = frame.doc.get_node(frame.doc.get_element_by_id("parent").unwrap()).unwrap();
+        if display == "inline" {
+            assert_eq!(parent.style.before_content, "\u{201e}", "{display} before");
+            assert_eq!(parent.style.after_content, "\u{201c}", "{display} after");
+        } else {
+            let pseudo_text = |pseudo: &WebCore| {
+                let mut text = String::new();
+                let mut pending = vec![pseudo];
+                while let Some(node) = pending.pop() {
+                    text.push_str(&node.text);
+                    pending.extend(node.children.iter().rev());
+                }
+                text
+            };
+            let before = parent.children.iter().position(|child| child.tag == "::before")
+                .expect("materialized before pseudo");
+            let after = parent.children.iter().position(|child| child.tag == "::after")
+                .expect("materialized after pseudo");
+            assert!(before < after, "{display}: pseudo source order");
+            assert_eq!(pseudo_text(&parent.children[before]), "\u{201e}");
+            assert_eq!(pseudo_text(&parent.children[after]), "\u{201c}");
+        }
+        let list = build_display_list(&frame.doc.root, 800.0, 600.0);
+        let painted: Vec<_> = list.commands.iter().filter_map(|command| match command {
+            PaintCmd::Text { text, x, y, .. } => Some((text.as_str(), *x, *y)),
+            _ => None,
+        }).collect();
+        let position = |text| {
+            let matches: Vec<_> = painted.iter().filter(|paint| paint.0 == text).collect();
+            assert_eq!(matches.len(), 1, "{display}: each source paints once: {painted:?}");
+            (matches[0].1, matches[0].2)
+        };
+        let open = position("\u{201e}");
+        let text = position("A");
+        let close = position("\u{201c}");
+        assert!(painted.iter().all(|paint| paint.1.is_finite() && paint.2.is_finite()));
+        if matches!(display, "inline" | "inline-block") {
+            assert!(open.0 < text.0 && text.0 < close.0,
+                "{display}: visual x order must be opening/text/closing: {painted:?}");
+        } else {
+            assert!(open.1 < text.1 && text.1 < close.1,
+                "{display}: visual y order must be opening/text/closing: {painted:?}");
+        }
+    }
+    for containment in ["style", "content", "strict"] {
+        let html = format!("<main lang=de><div lang=ja><section lang=en style='quotes:match-parent;contain:{containment}'><q lang=ja>A<q>B</q></q></section></div></main>");
+        assert_eq!(build_display_texts(&html).concat(), "\u{201e}A\u{201a}B\u{2018}\u{201c}", "{containment}");
+    }
+    assert_eq!(build_display_texts("<main lang=de><div lang=ja><template shadowrootmode=open><style>q{quotes:match-parent}q::before{content:open-quote}q::after{content:close-quote}</style><q lang=en>A<q lang=ja>B</q></q></template></div></main>").concat(),
+        "\u{201e}A\u{201a}B\u{2018}\u{201c}");
+}
+
+#[test]
+fn quotes_match_parent_streamed_and_live_parent_changes_match_cold() {
+    let markup = "<main id=grand lang=en><div id=parent lang=ja><q id=quote lang=de>A</q></div></main>";
+    let initial = "#quote{quotes:match-parent}";
+    let mut frame = crate::frame::EngineFrame::empty(400.0, 180.0);
+    frame.start_streaming("https://quotes.test/");
+    frame.feed_html_chunk(format!("<style>{initial}</style>{markup}").as_bytes());
+    frame.update_frame();
+    let grand = frame.doc.get_element_by_id("grand").unwrap();
+    let quote = frame.doc.get_element_by_id("quote").unwrap();
+    for (language, open, close) in [("en", "\u{201c}", "\u{201d}"),
+        ("de", "\u{201e}", "\u{201c}"), ("ja", "\u{300c}", "\u{300d}")] {
+        frame.doc.set_attribute(grand, "lang", language);
+        frame.update_frame();
+        assert_eq!(frame.doc.get_element_by_id("quote"), Some(quote));
+        assert_eq!(frame.doc.computed_style_property(quote, "quotes"), "match-parent");
+        let node = frame.doc.get_node(quote).unwrap();
+        assert_eq!(node.style.before_content, open);
+        assert_eq!(node.style.after_content, close);
+    }
+    let mut rules = initial.to_owned();
+    for (rule, expected) in [(r#"#parent{quotes:"[" "]"}"#, "[A]"),
+        ("#parent{quotes:none}", "A"), ("#parent{quotes:auto}", "\u{300c}A\u{300d}")] {
+        rules.push_str(rule);
+        frame.feed_html_chunk(format!("<style>{rule}</style>").as_bytes());
+        frame.update_frame();
+        assert_eq!(frame.doc.get_element_by_id("quote"), Some(quote));
+        let node = frame.doc.get_node(quote).unwrap();
+        assert_eq!(format!("{}A{}", node.style.before_content, node.style.after_content), expected);
+        let cold = format!("<style>{rules}</style>{}", markup.replace("lang=en", "lang=ja"));
+        assert_eq!(build_display_texts(&cold).concat(), expected, "streamed {rule}");
+        assert_eq!(frame.doc.computed_style_property_current(quote, "quotes"), "match-parent");
+    }
+}
+
+#[test]
+fn automatic_quotes_refresh_language_without_changing_computed_auto() {
+    let mut doc = crate::parse_html("<div id=scope lang=en><q id=quote>A</q></div>");
+    let scope = doc.get_element_by_id("scope").unwrap();
+    let quote = doc.get_element_by_id("quote").unwrap();
+    for (language, open, close) in [
+        ("en", "\u{201c}", "\u{201d}"),
+        ("de", "\u{201e}", "\u{201c}"),
+        ("ja", "\u{300c}", "\u{300d}"),
+    ] {
+        doc.set_attribute(scope, "lang", language);
+        assert_eq!(doc.computed_style_property(quote, "quotes"), "auto");
+        let node = doc.get_node(quote).unwrap();
+        assert_eq!(node.style.before_content, open);
+        assert_eq!(node.style.after_content, close);
+        assert!(node.style.rare().quotes.is_auto());
+    }
+}
+
+#[test]
+fn automatic_quotes_registry_aliases_reach_streamed_and_live_language_scopes() {
+    for (alias, preferred) in [("iw", "he"), ("mo-MD", "ro-MD"), ("ji", "yi"), ("in-ID", "id-ID")] {
+        let reference = build_display_texts(&format!("<div lang='{preferred}'><q>A<q>B</q></q></div>")).concat();
+        let actual = build_display_texts(&format!("<div lang='{alias}'><q>A<q>B</q></q></div>")).concat();
+        assert_eq!(actual, reference, "{alias}");
+        let mut frame = crate::frame::EngineFrame::empty(400.0, 160.0);
+        frame.start_streaming("https://example.test/");
+        frame.feed_html_chunk(format!("<div id=scope lang='{alias}'><q id=quote>A</q></div>").as_bytes());
+        frame.update_frame();
+        let scope = frame.doc.get_element_by_id("scope").unwrap();
+        let quote = frame.doc.get_element_by_id("quote").unwrap();
+        let before = frame.doc.get_node(quote).unwrap().style.before_content.clone();
+        let after = frame.doc.get_node(quote).unwrap().style.after_content.clone();
+        assert!(!before.is_empty());
+        frame.doc.set_attribute(scope, "lang", preferred);
+        frame.update_frame();
+        assert_eq!(frame.doc.get_element_by_id("quote"), Some(quote));
+        assert_eq!(frame.doc.computed_style_property(quote, "quotes"), "auto");
+        let node = frame.doc.get_node(quote).unwrap();
+        assert_eq!(node.style.before_content, before);
+        assert_eq!(node.style.after_content, after);
+        assert!(node.style.rare().quotes.is_auto());
+    }
+}
+
+#[test]
 fn generated_quotes_follow_document_depth() {
     let css = r#"<style>body { quotes: "[" "]" "{" "}"; }
         q::before { content:open-quote; } q::after { content:close-quote; }
@@ -7327,6 +10147,7 @@ fn quote_depth_survives_incremental_and_parallel_cascade() {
             r#"main { quotes:"[" "]" "{" "}"; }
             i::before { content:no-open-quote; }
             i:hover::before { content:none; }
+            q { quotes:match-parent; }
             q::before { content:open-quote; } q::after { content:close-quote; }"#,
         );
         for i in 0..extra_rules {
@@ -7682,6 +10503,41 @@ fn quotes_none_auto_and_escaped_pairs_remain_distinct() {
 }
 
 #[test]
+fn quotes_checked_tokens_share_supports_application_and_cascade() {
+    use crate::css::supports_condition_matches;
+    use crate::types::CssQuotes;
+    for (source, expected) in [
+        (r"/*lead*/\61 uto/*tail*/", CssQuotes::Auto),
+        (r"\6e one", CssQuotes::None),
+        (r#""["/**/"]" "<"/*between*/">""#, CssQuotes::Pairs(vec!["[".into(), "]".into(), "<".into(), ">".into()].into())),
+        (r#""\22"/*between*/"\5c""#, CssQuotes::Pairs(vec!["\"".into(), "\\".into()].into())),
+        ("\"a\0b\" \"c\"", CssQuotes::Pairs(vec!["a\u{fffd}b".into(), "c".into()].into())),
+    ] {
+        assert!(supports_condition_matches(&format!("(quotes:{source})")), "{source}");
+        let mut style = ComputedStyle::default();
+        crate::css::apply_property(&mut style, "quotes", r#""old" "old""#);
+        crate::css::apply_property(&mut style, "quotes", source);
+        assert_eq!(style.rare().quotes, expected, "raw {source}");
+        let mut doc = parse_html(&format!("<style>#x{{quotes:{source}}}</style><div id=x></div>"));
+        doc.set_viewport(320.0, 200.0);
+        let id = doc.get_element_by_id("x").unwrap();
+        assert_eq!(doc.get_node(id).unwrap().style.rare().quotes, expected, "cascade {source}");
+    }
+    for source in [r"au/**/to", "auto none", "\"odd\"", "\"a\" \"b\" garbage", "\"a\n\" \"b\""] {
+        assert!(!supports_condition_matches(&format!("(quotes:{source})")), "{source}");
+        let mut style = ComputedStyle::default();
+        crate::css::apply_property(&mut style, "quotes", r#""old" "old""#);
+        let previous = style.rare().quotes.clone();
+        crate::css::apply_property(&mut style, "quotes", source);
+        assert_eq!(style.rare().quotes, previous, "invalid {source}");
+    }
+    let mut style = ComputedStyle::default();
+    crate::css::apply_property(&mut style, "quotes", "\"a\" \"unterminated");
+    assert_eq!(style.rare().quotes, CssQuotes::Pairs(vec!["a".into(), "unterminated".into()].into()),
+        "EOF closes a string token; embedding it in a rule would change where EOF occurs");
+}
+
+#[test]
 fn table_row_height_sets_minimum_row_size() {
     let doc = parse_html(
         "<style>body{margin:0}td{padding:0;border:0}tr{height:50px}</style>\
@@ -7810,10 +10666,18 @@ fn html_list_numbering_hints_share_css_counters() {
         let html = format!(
             "<ol dir={direction} start=' +4 items'><li>four</li><li value='123 items'>explicit</li><li>next</li><li value='-2'>negative</li><li value=invalid>next negative</li></ol>"
         );
+        let expected = if direction == "ltr" {
+            vec!["4.", "123.", "124.", "-2.", "-1."]
+        } else {
+            vec![".", "4", ".", "123", ".", "124", ".", "2", "-", ".", "1", "-"]
+        };
         assert_eq!(
             build_display_markers(&html),
-            ["4.", "123.", "124.", "-2.", "-1."]
+            expected
         );
+        let doc = parse_and_layout(&html, 800.0);
+        assert_eq!(crate::dom::query_selector_all(&doc.root, "li").iter()
+            .map(|item| item.style.list_index).collect::<Vec<_>>(), [4, 123, 124, -2, -1]);
     }
     assert_eq!(
         build_display_markers(
@@ -7850,12 +10714,21 @@ fn html_list_numbering_hints_share_css_counters() {
 #[test]
 fn html_reversed_lists_with_start_use_shared_counter_direction() {
     for direction in ["ltr", "rtl"] {
-        assert_eq!(
-            build_display_markers(&format!(
-                "<ol reversed start=' +4 items' dir={direction}><li>four</li><li value=9>nine</li><li>eight</li><li value=-2>negative</li><li>next</li></ol>"
-            )),
-            ["4.", "9.", "8.", "-2.", "-3."]
+        let html = format!(
+            "<ol reversed start=' +4 items' dir={direction}><li>four</li><li value=9>nine</li><li>eight</li><li value=-2>negative</li><li>next</li></ol>"
         );
+        let expected = if direction == "ltr" {
+            vec!["4.", "9.", "8.", "-2.", "-3."]
+        } else {
+            vec![".", "4", ".", "9", ".", "8", ".", "2", "-", ".", "3", "-"]
+        };
+        assert_eq!(
+            build_display_markers(&html),
+            expected
+        );
+        let doc = parse_and_layout(&html, 800.0);
+        assert_eq!(crate::dom::query_selector_all(&doc.root, "li").iter()
+            .map(|item| item.style.list_index).collect::<Vec<_>>(), [4, 9, 8, -2, -3]);
     }
     assert_eq!(
         build_display_markers(
@@ -8051,6 +10924,643 @@ fn logical_box_inheritance_uses_parent_axes_then_child_axes() {
     assert_eq!(horizontal.padding_right, CssLength::Px(23.0));
     assert_eq!(horizontal.left, CssLength::Px(31.0));
     assert_eq!(horizontal.right, CssLength::Px(33.0));
+}
+
+#[test]
+fn logical_longhand_readback_uses_final_axes_without_mutating_style() {
+    for (mode, direction, start, end, block_start, block_end, corner) in [
+        (
+            "horizontal-tb",
+            "ltr",
+            "left",
+            "right",
+            "top",
+            "bottom",
+            "top-left",
+        ),
+        (
+            "horizontal-tb",
+            "rtl",
+            "right",
+            "left",
+            "top",
+            "bottom",
+            "top-right",
+        ),
+        (
+            "vertical-rl",
+            "ltr",
+            "top",
+            "bottom",
+            "right",
+            "left",
+            "top-right",
+        ),
+        (
+            "vertical-rl",
+            "rtl",
+            "bottom",
+            "top",
+            "right",
+            "left",
+            "bottom-right",
+        ),
+        (
+            "vertical-lr",
+            "ltr",
+            "top",
+            "bottom",
+            "left",
+            "right",
+            "top-left",
+        ),
+        (
+            "vertical-lr",
+            "rtl",
+            "bottom",
+            "top",
+            "left",
+            "right",
+            "bottom-left",
+        ),
+        (
+            "sideways-rl",
+            "ltr",
+            "top",
+            "bottom",
+            "right",
+            "left",
+            "top-right",
+        ),
+        (
+            "sideways-rl",
+            "rtl",
+            "bottom",
+            "top",
+            "right",
+            "left",
+            "bottom-right",
+        ),
+        (
+            "sideways-lr",
+            "ltr",
+            "bottom",
+            "top",
+            "left",
+            "right",
+            "bottom-left",
+        ),
+        (
+            "sideways-lr",
+            "rtl",
+            "top",
+            "bottom",
+            "left",
+            "right",
+            "top-left",
+        ),
+    ] {
+        let doc = parse_and_layout(
+            &format!(
+                r#"<div id=case style="writing-mode:{mode};direction:{direction};
+            position:relative; width:120px;height:180px;min-width:40px;min-height:60px;
+            max-width:240px;max-height:300px; margin:1px 2px 3px 4px;
+            padding:5px 6px 7px 8px; inset:11px 12px 13px 14px;
+            border:2px solid blue;border-radius:3px 5px 7px 9px / 11px 13px 15px 17px;
+            padding-inline-start:19px;border-inline-start:6px dashed red"></div>"#
+            ),
+            800.0,
+        );
+        let id = doc.get_element_by_id("case").unwrap();
+        assert_eq!(
+            doc.computed_style_property_current(id, "writing-mode"),
+            mode
+        );
+        let style = doc.get_node(id).unwrap().style.clone();
+        let generation = doc.layout_generation;
+        for (logical, physical) in [
+            ("inline-start", start),
+            ("inline-end", end),
+            ("block-start", block_start),
+            ("block-end", block_end),
+        ] {
+            for family in ["margin", "padding"] {
+                let logical = format!("{family}-{logical}");
+                let physical = format!("{family}-{physical}");
+                assert_eq!(
+                    doc.computed_style_property_current(id, &logical),
+                    doc.computed_style_property_current(id, &physical),
+                    "{mode} {direction} {logical}"
+                );
+                assert!(!doc.computed_style_property_current(id, &logical).is_empty());
+            }
+            for aspect in ["width", "style", "color"] {
+                let logical = format!("border-{logical}-{aspect}");
+                let physical = format!("border-{physical}-{aspect}");
+                assert_eq!(
+                    doc.computed_style_property_current(id, &logical),
+                    doc.computed_style_property_current(id, &physical),
+                    "{mode} {direction} {logical}"
+                );
+                assert!(!doc.computed_style_property_current(id, &logical).is_empty());
+            }
+            assert_eq!(
+                doc.computed_style_property_current(id, &format!("inset-{logical}")),
+                doc.computed_style_property_current(id, physical)
+            );
+        }
+        let (inline, block) = if mode == "horizontal-tb" {
+            ("width", "height")
+        } else {
+            ("height", "width")
+        };
+        for prefix in ["", "min-", "max-"] {
+            for (logical, physical) in [("inline-size", inline), ("block-size", block)] {
+                assert_eq!(
+                    doc.computed_style_property_current(id, &format!("{prefix}{logical}")),
+                    doc.computed_style_property_current(id, &format!("{prefix}{physical}"))
+                );
+            }
+        }
+        assert_eq!(
+            doc.computed_style_property_current(id, "padding-inline-start"),
+            "19px"
+        );
+        for axis in ["inline", "block"] {
+            for family in ["margin", "padding", "inset"] {
+                let first =
+                    doc.computed_style_property_current(id, &format!("{family}-{axis}-start"));
+                let second =
+                    doc.computed_style_property_current(id, &format!("{family}-{axis}-end"));
+                let expected = if first == second {
+                    first
+                } else {
+                    format!("{first} {second}")
+                };
+                assert_eq!(
+                    doc.computed_style_property_current(id, &format!("{family}-{axis}")),
+                    expected,
+                    "{mode} {direction} {family}-{axis}"
+                );
+            }
+            for side in ["start", "end"] {
+                let property = format!("border-{axis}-{side}");
+                let expected = format!(
+                    "{} {} {}",
+                    doc.computed_style_property_current(id, &format!("{property}-width")),
+                    doc.computed_style_property_current(id, &format!("{property}-style")),
+                    doc.computed_style_property_current(id, &format!("{property}-color"))
+                );
+                assert_eq!(doc.computed_style_property_current(id, &property), expected);
+            }
+        }
+        assert_eq!(
+            doc.computed_style_property_current(id, "border-inline-start-color"),
+            "rgb(255, 0, 0)"
+        );
+        assert_eq!(
+            doc.computed_style_property_current(id, "border-start-start-radius"),
+            doc.computed_style_property_current(id, &format!("border-{corner}-radius"))
+        );
+        assert_eq!(doc.layout_generation, generation);
+        assert!(std::sync::Arc::ptr_eq(
+            &style,
+            &doc.get_node(id).unwrap().style
+        ));
+        assert_eq!(
+            doc.get_style_property(id, "padding-inline-start")
+                .as_deref(),
+            Some("19px")
+        );
+    }
+}
+
+#[test]
+fn logical_border_axis_readback_requires_matching_sides() {
+    let doc = parse_and_layout(
+        r#"<div id="equal" style="border-inline:4px solid red;
+        border-block:3px dotted blue;padding-inline:7px; margin-block:2px"></div>
+        <div id="mixed" style="border-inline:4px solid red;
+        border-inline-end-color:blue;border-block:3px dotted blue;
+        border-block-end-width:5px"></div>"#,
+        800.0,
+    );
+    let equal = doc.get_element_by_id("equal").unwrap();
+    let mixed = doc.get_element_by_id("mixed").unwrap();
+    assert_eq!(
+        doc.computed_style_property_current(equal, "border-inline"),
+        "4px solid rgb(255, 0, 0)"
+    );
+    assert_eq!(
+        doc.computed_style_property_current(equal, "border-block"),
+        "3px dotted rgb(0, 0, 255)"
+    );
+    assert_eq!(
+        doc.computed_style_property_current(equal, "padding-inline"),
+        "7px"
+    );
+    assert_eq!(
+        doc.computed_style_property_current(equal, "margin-block"),
+        "2px"
+    );
+    assert_eq!(
+        doc.computed_style_property_current(mixed, "border-inline"),
+        ""
+    );
+    assert_eq!(
+        doc.computed_style_property_current(mixed, "border-block"),
+        ""
+    );
+}
+
+#[test]
+fn accent_color_cascades_inherits_and_keeps_background_independent() {
+    let mut doc = parse_and_layout(
+        r#"<style>
+        #parent {accent-color:currentColor;color:red;background:white}
+        #child {color:blue} #local {accent-color:currentColor;color:green}
+        #auto {accent-color:auto} #initial {accent-color:initial}
+        #unset {accent-color:unset} #invalid {accent-color:purple;accent-color:bogus}
+        </style><div id=parent><input id=child type=checkbox checked>
+        <input id=local type=radio checked><input id=auto><input id=initial>
+        <input id=unset><input id=invalid></div>"#,
+        800.0,
+    );
+    for (name, expected) in [
+        ("parent", "rgb(255, 0, 0)"),
+        ("child", "rgb(0, 0, 255)"),
+        ("local", "rgb(0, 128, 0)"),
+        ("auto", "auto"),
+        ("initial", "auto"),
+        ("unset", "rgb(0, 0, 0)"),
+        ("invalid", "rgb(128, 0, 128)"),
+    ] {
+        let id = doc.get_element_by_id(name).unwrap();
+        assert_eq!(
+            doc.computed_style_property_current(id, "accent-color"),
+            expected,
+            "{name}"
+        );
+    }
+    let parent = doc.get_element_by_id("parent").unwrap();
+    assert_eq!(
+        doc.computed_style_property_current(parent, "background-color"),
+        "rgb(255, 255, 255)"
+    );
+    doc.set_style_property(parent, "color", "purple");
+    let child = doc.get_element_by_id("child").unwrap();
+    assert_eq!(
+        doc.computed_style_property(child, "accent-color"),
+        "rgb(0, 0, 255)"
+    );
+    doc.set_style_property(child, "color", "orange");
+    assert_eq!(
+        doc.computed_style_property(child, "accent-color"),
+        "rgb(255, 165, 0)"
+    );
+    for value in [
+        "auto",
+        "red",
+        "currentColor",
+        "rgba(0, 20, 30, .5)",
+        "transparent",
+    ] {
+        assert!(
+            crate::css::supports_condition_matches(&format!("(accent-color:{value})")),
+            "{value}"
+        );
+    }
+    for value in ["red blue", "bogus", "20px"] {
+        assert!(!crate::css::supports_condition_matches(&format!(
+            "(accent-color:{value})"
+        )));
+    }
+}
+
+#[test]
+fn accent_auto_does_not_allocate_rare_storage_or_corrupt_current_color() {
+    let mut style = ComputedStyle::default();
+    crate::css::apply_property(&mut style, "accent-color", "auto");
+    assert!(style.rare.is_none());
+    let parent = ComputedStyle::default();
+    (crate::css::property_defs::get(crate::css::properties::PropertyId::AccentColor).copy)(
+        &mut style, &parent,
+    );
+    assert!(style.rare.is_none());
+    crate::css::apply_property(&mut style, "accent-color", "currentColor");
+    crate::css::apply_property(&mut style, "accent-color", "bogus");
+    crate::css::apply_property(&mut style, "color", "red");
+    crate::css::finalize_current_color(&mut style);
+    assert_eq!(
+        style.rare().accent_color,
+        Some(crate::types::Color::rgba(255, 0, 0, 255))
+    );
+}
+
+#[test]
+fn logical_border_pair_shorthands_apply_and_serialize_in_all_axes() {
+    for mode in [
+        "horizontal-tb",
+        "vertical-rl",
+        "vertical-lr",
+        "sideways-rl",
+        "sideways-lr",
+    ] {
+        for direction in ["ltr", "rtl"] {
+            let doc = parse_and_layout(
+                &format!(
+                    r#"<style>
+                #case {{writing-mode:{mode};direction:{direction};color:purple;
+                    border-inline-width:thin calc(2px + 3px);
+                    border-inline-style:solid dashed;
+                    border-inline-color:currentColor rgb(10, 20, 30);
+                    border-block-width:2px 7px;
+                    border-block-style:dotted double;
+                    border-block-color:red blue}}
+                </style><div id=case></div>"#
+                ),
+                800.0,
+            );
+            let id = doc.get_element_by_id("case").unwrap();
+            for (property, expected) in [
+                ("border-inline-width", "1px 5px"),
+                ("border-inline-style", "solid dashed"),
+                ("border-inline-color", "rgb(128, 0, 128) rgb(10, 20, 30)"),
+                ("border-block-width", "2px 7px"),
+                ("border-block-style", "dotted double"),
+                ("border-block-color", "rgb(255, 0, 0) rgb(0, 0, 255)"),
+            ] {
+                assert_eq!(
+                    doc.computed_style_property_current(id, property),
+                    expected,
+                    "{mode} {direction} {property}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn logical_border_pair_validation_preserves_previous_declarations() {
+    use crate::css::{apply_property, supports_condition_matches};
+    for (property, valid, invalid) in [
+        (
+            "border-inline-width",
+            "2px 6px",
+            vec!["2px 3px 4px", "2px -1px", "2px 10%", "2px bogus"],
+        ),
+        (
+            "border-block-width",
+            "thin thick",
+            vec!["thin 3px 4px", "1px / 2px"],
+        ),
+        (
+            "border-inline-style",
+            "solid dashed",
+            vec!["solid bogus", "solid dashed dotted"],
+        ),
+        (
+            "border-block-style",
+            "double",
+            vec!["double 1px", "solid,dotted"],
+        ),
+        (
+            "border-inline-color",
+            "red rgb(1, 2, 3)",
+            vec!["red bogus", "red blue green"],
+        ),
+        (
+            "border-block-color",
+            "currentColor blue",
+            vec!["red / blue", "red,blue"],
+        ),
+    ] {
+        assert!(
+            supports_condition_matches(&format!("({property}:{valid})")),
+            "{property}"
+        );
+        let mut style = ComputedStyle::default();
+        apply_property(&mut style, property, valid);
+        let declarations = style.rare().logical_declarations.clone();
+        for bad in invalid {
+            assert!(
+                !supports_condition_matches(&format!("({property}:{bad})")),
+                "{property}:{bad}"
+            );
+            apply_property(&mut style, property, bad);
+            assert_eq!(
+                style.rare().logical_declarations,
+                declarations,
+                "{property}:{bad}"
+            );
+        }
+    }
+}
+
+#[test]
+fn logical_border_pairs_keep_inheritance_initial_and_physical_order() {
+    let doc = parse_and_layout(
+        r#"<style>
+        @layer base, later;
+        @layer base { #rollback {border-inline-width:2px 6px;border-inline-style:solid dashed;border-inline-color:red blue} }
+        @layer later { #rollback {border-inline-width:9px;border-inline-style:double;border-inline-color:green;
+            border-inline-width:revert-layer;border-inline-style:revert-layer;border-inline-color:revert-layer} }
+        #parent {writing-mode:vertical-rl;direction:rtl;border-inline-width:2px 6px;
+            border-inline-style:solid dashed;border-inline-color:red blue}
+        #inherit {writing-mode:horizontal-tb;direction:ltr;border-inline-width:inherit;
+            border-inline-style:inherit;border-inline-color:inherit}
+        #physical-last {border-inline-width:2px 6px;border-inline-style:solid dashed;
+            border-left-width:8px;border-left-style:double}
+        #logical-last {border-left-width:8px;border-left-style:double;
+            border-inline-width:2px 6px;border-inline-style:solid dashed}
+        #reset {border-inline-width:8px;border-inline-style:solid;border-inline-color:red;
+            border-inline-width:initial;border-inline-style:unset;border-inline-color:initial;color:blue}
+        </style><div id=parent><div id=inherit></div></div>
+        <div id=rollback></div><div id=physical-last></div><div id=logical-last></div><div id=reset></div>"#,
+        800.0,
+    );
+    for name in ["inherit", "rollback", "logical-last"] {
+        let id = doc.get_element_by_id(name).unwrap();
+        assert_eq!(
+            doc.computed_style_property_current(id, "border-inline-width"),
+            "2px 6px",
+            "{name}"
+        );
+        assert_eq!(
+            doc.computed_style_property_current(id, "border-inline-style"),
+            "solid dashed",
+            "{name}"
+        );
+    }
+    for name in ["inherit", "rollback"] {
+        let id = doc.get_element_by_id(name).unwrap();
+        assert_eq!(
+            doc.computed_style_property_current(id, "border-inline-color"),
+            "rgb(255, 0, 0) rgb(0, 0, 255)"
+        );
+    }
+    let id = doc.get_element_by_id("physical-last").unwrap();
+    assert_eq!(
+        doc.computed_style_property_current(id, "border-inline-width"),
+        "8px 6px"
+    );
+    assert_eq!(
+        doc.computed_style_property_current(id, "border-inline-style"),
+        "double dashed"
+    );
+    let id = doc.get_element_by_id("reset").unwrap();
+    assert_eq!(
+        doc.computed_style_property_current(id, "border-inline-width"),
+        "0px"
+    );
+    assert_eq!(
+        doc.computed_style_property_current(id, "border-inline-style"),
+        "none"
+    );
+    assert_eq!(
+        doc.computed_style_property_current(id, "border-inline-color"),
+        "rgb(0, 0, 255)"
+    );
+}
+
+#[test]
+fn logical_readback_tracks_axis_mutations_and_pseudo_styles() {
+    let mut doc = parse_and_layout(
+        r#"<style>#case { writing-mode:sideways-lr;direction:ltr;width:120px;height:180px;
+            padding:1px 2px 3px 4px;padding-inline-start:19px }
+            #case::before {content:"";display:block;inline-size:30px;block-size:20px;
+                padding-inline-start:5px;border-inline-start:7px solid red}
+            </style><div id=case></div>"#,
+        800.0,
+    );
+    let id = doc.get_element_by_id("case").unwrap();
+    assert_eq!(
+        doc.computed_style_property(id, "padding-inline-start"),
+        "19px"
+    );
+    assert_eq!(doc.computed_style_property(id, "padding-bottom"), "19px");
+    assert_eq!(
+        doc.computed_style_pseudo_property(id, "::before", "padding-inline-start"),
+        "5px"
+    );
+    assert_eq!(
+        doc.computed_style_pseudo_property(id, "::before", "border-inline-start-width"),
+        "7px"
+    );
+    doc.set_style_property(id, "direction", "rtl");
+    assert_eq!(doc.computed_style_property(id, "padding-top"), "19px");
+    assert_eq!(doc.computed_style_property(id, "padding-bottom"), "3px");
+    assert_eq!(
+        doc.computed_style_property(id, "padding-inline-start"),
+        "19px"
+    );
+    assert_eq!(
+        doc.computed_style_pseudo_property(id, "::before", "padding-top"),
+        "5px"
+    );
+}
+
+#[test]
+fn logical_sizes_and_corners_inherit_parent_axes_and_preserve_order() {
+    let doc = parse_and_layout(
+        r#"<style>
+        .parent { writing-mode:vertical-rl; direction:rtl;
+            width:120px; height:180px; min-width:40px; min-height:60px;
+            max-width:240px; max-height:300px;
+            border-radius:3px 5px 7px 9px / 11px 13px 15px 17px }
+        .child { inline-size:inherit; block-size:inherit;
+            min-inline-size:inherit; min-block-size:inherit;
+            max-inline-size:inherit; max-block-size:inherit;
+            border-start-start-radius:inherit; border-start-end-radius:inherit;
+            border-end-start-radius:inherit; border-end-end-radius:inherit }
+        #horizontal { writing-mode:horizontal-tb; direction:ltr }
+        #physical-last { inline-size:inherit; height:77px;
+            border-start-start-radius:inherit; border-bottom-right-radius:21px 23px }
+        #logical-last { height:77px; inline-size:inherit;
+            border-bottom-right-radius:21px 23px; border-start-start-radius:inherit }
+        </style><div class=parent><div class=child id=same></div>
+        <div class=child id=horizontal></div><div id=physical-last></div>
+        <div id=logical-last></div></div>"#,
+        800.0,
+    );
+    let style = |id| &crate::dom::query_selector(&doc.root, id).unwrap().style;
+    let same = style("#same");
+    assert_eq!(same.width, CssLength::Px(120.0));
+    assert_eq!(same.height, CssLength::Px(180.0));
+    assert_eq!(same.min_width, CssLength::Px(40.0));
+    assert_eq!(same.min_height, CssLength::Px(60.0));
+    assert_eq!(same.max_width, CssLength::Px(240.0));
+    assert_eq!(same.max_height, CssLength::Px(300.0));
+    assert_eq!(same.border_bottom_right_radius, CssLength::Px(7.0));
+    assert_eq!(same.border_bottom_right_radius_y, CssLength::Px(15.0));
+    let horizontal = style("#horizontal");
+    assert_eq!(horizontal.width, CssLength::Px(180.0));
+    assert_eq!(horizontal.height, CssLength::Px(120.0));
+    assert_eq!(horizontal.min_width, CssLength::Px(60.0));
+    assert_eq!(horizontal.min_height, CssLength::Px(40.0));
+    assert_eq!(horizontal.max_width, CssLength::Px(300.0));
+    assert_eq!(horizontal.max_height, CssLength::Px(240.0));
+    assert_eq!(horizontal.border_top_left_radius, CssLength::Px(7.0));
+    assert_eq!(horizontal.border_top_left_radius_y, CssLength::Px(15.0));
+    assert_eq!(style("#physical-last").height, CssLength::Px(77.0));
+    assert_eq!(
+        style("#physical-last").border_bottom_right_radius,
+        CssLength::Px(21.0)
+    );
+    assert_eq!(style("#logical-last").height, CssLength::Px(180.0));
+    assert_eq!(
+        style("#logical-last").border_bottom_right_radius,
+        CssLength::Px(7.0)
+    );
+}
+
+#[test]
+fn inherit_is_applied_before_later_inline_and_important_winners() {
+    let doc = parse_and_layout(
+        r#"<style>
+        .parent { width:210px; color:red; border-radius:12px }
+        .child { width:inherit; color:inherit; border-start-start-radius:inherit }
+        #important { width:80px!important; color:blue!important;
+            border-top-left-radius:4px!important }
+        #variable { --choice:inherit; width:var(--choice); width:90px }
+        </style><div class=parent>
+        <div class=child id=important></div>
+        <div class=child id=inline style="width:70px;color:green;border-top-left-radius:6px"></div>
+        <div id=variable></div></div>"#,
+        800.0,
+    );
+    let style = |id| &crate::dom::query_selector(&doc.root, id).unwrap().style;
+    assert_eq!(style("#important").width, CssLength::Px(80.0));
+    assert_eq!(style("#important").color, Color::rgb(0, 0, 255));
+    assert_eq!(
+        style("#important").border_top_left_radius,
+        CssLength::Px(4.0)
+    );
+    assert_eq!(style("#inline").width, CssLength::Px(70.0));
+    assert_eq!(style("#inline").color, Color::rgb(0, 128, 0));
+    assert_eq!(style("#inline").border_top_left_radius, CssLength::Px(6.0));
+    assert_eq!(style("#variable").width, CssLength::Px(90.0));
+}
+
+#[test]
+fn logical_size_and_corner_rollback_reads_resolved_snapshot() {
+    let doc = parse_and_layout(
+        r#"<style>
+        @layer base, override;
+        @layer base { .case { writing-mode:vertical-rl; direction:rtl;
+            inline-size:140px; height:81px;
+            border-start-start-radius:11px 13px; border-bottom-right-radius:17px 19px } }
+        @layer override { .case { inline-size:220px; inline-size:revert-layer;
+            border-start-start-radius:27px; border-start-start-radius:revert-layer } }
+        </style><div class=case id=rollback></div>"#,
+        800.0,
+    );
+    let style = &crate::dom::query_selector(&doc.root, "#rollback")
+        .unwrap()
+        .style;
+    assert_eq!(style.height, CssLength::Px(81.0));
+    assert_eq!(style.border_bottom_right_radius, CssLength::Px(17.0));
+    assert_eq!(style.border_bottom_right_radius_y, CssLength::Px(19.0));
 }
 
 #[test]
@@ -8292,11 +11802,11 @@ fn extended_list_style_type_keywords_paint_markers() {
     let markers = build_display_markers(html);
 
     assert!(
-        markers.iter().any(|text| text == "09."),
+        markers.iter().any(|text| text == "09. "),
         "decimal-leading-zero marker should paint instead of disappearing; markers were {markers:?}"
     );
     assert!(
-        markers.iter().any(|text| text == "10."),
+        markers.iter().any(|text| text == "10. "),
         "decimal-leading-zero marker should preserve two digit values; markers were {markers:?}"
     );
 
@@ -8304,7 +11814,7 @@ fn extended_list_style_type_keywords_paint_markers() {
             <ol><li>alpha</li></ol>"#;
     let greek_markers = build_display_markers(greek_html);
     assert!(
-        greek_markers.iter().any(|text| text == "α."),
+        greek_markers.iter().any(|text| text == "α. "),
         "lower-greek marker should paint instead of disappearing; markers were {greek_markers:?}"
     );
 
@@ -8312,7 +11822,7 @@ fn extended_list_style_type_keywords_paint_markers() {
             <ol><li>one</li></ol>"#;
     let armenian_markers = build_display_markers(armenian_html);
     assert!(
-        armenian_markers.iter().any(|text| text == "Ա."),
+        armenian_markers.iter().any(|text| text == "Ա. "),
         "armenian marker should use the algorithmic counter style; markers were {armenian_markers:?}"
     );
 
@@ -8320,23 +11830,21 @@ fn extended_list_style_type_keywords_paint_markers() {
             <ol><li>one</li></ol>"#;
     let georgian_markers = build_display_markers(georgian_html);
     assert!(
-        georgian_markers.iter().any(|text| text == "ა."),
+        georgian_markers.iter().any(|text| text == "ა. "),
         "georgian marker should use the algorithmic counter style; markers were {georgian_markers:?}"
     );
 
     let hebrew_html = r#"<style>ol { counter-reset: list-item 14; } li { list-style-type: hebrew; }</style>
             <ol><li>fifteen</li></ol>"#;
     let hebrew_markers = build_display_markers(hebrew_html);
-    assert!(
-        hebrew_markers.iter().any(|text| text == "ט״ו."),
-        "hebrew marker should use the special 15 form; markers were {hebrew_markers:?}"
-    );
+    assert_eq!(hebrew_markers, ["טו", ". "],
+        "the special Hebrew 15 form and punctuation must remain separate bidi runs");
 
     let kana_html = r#"<style>li { list-style-type: hiragana-iroha; }</style>
             <ol><li>one</li></ol>"#;
     let kana_markers = build_display_markers(kana_html);
     assert!(
-        kana_markers.iter().any(|text| text == "い."),
+        kana_markers.iter().any(|text| text == "い、"),
         "kana marker should use the requested sequence; markers were {kana_markers:?}"
     );
 }
@@ -9742,6 +13250,48 @@ fn text_overflow_preserves_both_edges_strings_and_invalid_declarations() {
 }
 
 #[test]
+fn line_clamp_checked_integer_grammar_matches_supports_and_application() {
+    for property in ["line-clamp", "-webkit-line-clamp"] {
+        for (value, expected) in [
+            ("3", Some(3)),
+            ("+2", Some(2)),
+            ("calc(1 + 2)", Some(3)),
+            ("calc(2.5)", Some(3)),
+            ("max(2, 4)", Some(4)),
+            ("calc(-3)", Some(1)),
+            ("/* count */ 2 /* end */", Some(2)),
+            ("NONE", None),
+            (r"n\6f ne", None),
+        ] {
+            assert!(crate::css::supports_condition_matches(&format!("({property}:{value})")), "{property}: {value}");
+            let mut style = crate::ComputedStyle::default();
+            style.line_clamp = Some(7);
+            crate::css::apply_property(&mut style, property, value);
+            assert_eq!(style.line_clamp, expected, "{property}: {value}");
+        }
+        for invalid in ["0", "-1", "2.5", "2px", "calc(2px)", "2 3", "none 2", "2junk"] {
+            assert!(!crate::css::supports_condition_matches(&format!("({property}:{invalid})")), "{property}: {invalid}");
+            let mut style = crate::ComputedStyle::default();
+            style.line_clamp = Some(7);
+            crate::css::apply_property(&mut style, property, invalid);
+            assert_eq!(style.line_clamp, Some(7), "{property}: {invalid}");
+        }
+    }
+}
+
+#[test]
+fn line_clamp_math_survives_stylesheet_compilation_and_variable_substitution() {
+    let mut frame = EngineFrame::new(parse_html(
+        "<style>div { width:40px; --count:calc(1 + 1); line-clamp:var(--count) } #legacy { -webkit-line-clamp:max(1, 2) }</style><div id=standard>aa aa aa aa aa aa</div><div id=legacy>aa aa aa aa aa aa</div>"
+    ), 800.0, 600.0);
+    frame.update_frame();
+    for selector in ["#standard", "#legacy"] {
+        let id = frame.doc.query_selector(selector).unwrap();
+        assert_eq!(frame.doc.computed_style_property(id, "line-clamp"), "2");
+    }
+}
+
+#[test]
 fn line_clamp_limits_inline_lines_used_for_layout_and_paint() {
     let html = r#"
         <div style="width: 40px; line-clamp: 2">
@@ -9981,6 +13531,125 @@ fn scrollbar_width_controls_scrollbar_space_reservation() {
 }
 
 #[test]
+fn scrollbar_keyword_grammars_preserve_valid_state_and_agree_with_supports() {
+    for (property, valid, invalid) in [
+        ("scrollbar-width", vec![("AUTO", "auto"), (r"th\69 n", "thin"), ("/*start*/none/*end*/", "none")],
+            vec!["auto thin", "thin thin", "none auto", "1px", ""]),
+        ("scrollbar-gutter", vec![("AUTO", "auto"), ("STABLE", "stable"), ("both-edges stable", "stable both-edges"),
+            (r"st\61 ble/**/both-edges", "stable both-edges")],
+            vec!["both-edges", "stable stable", "auto stable", "stable auto", "stable both-edges both-edges", ""]),
+    ] {
+        let mut style = crate::ComputedStyle::default();
+        for (value, expected) in valid {
+            assert!(crate::css::supports_condition_matches(&format!("({property}:{value})")), "{property}:{value}");
+            crate::css::apply_property(&mut style, property, value);
+            let actual = if property == "scrollbar-width" { &style.scrollbar_width } else { &style.scrollbar_gutter };
+            assert_eq!(actual, expected, "{property}:{value}");
+        }
+        let expected = if property == "scrollbar-width" { style.scrollbar_width.clone() } else { style.scrollbar_gutter.clone() };
+        for value in invalid {
+            assert!(!crate::css::supports_condition_matches(&format!("({property}:{value})")), "{property}:{value}");
+            crate::css::apply_property(&mut style, property, value);
+            let actual = if property == "scrollbar-width" { &style.scrollbar_width } else { &style.scrollbar_gutter };
+            assert_eq!(actual, &expected, "{property}:{value}");
+        }
+    }
+}
+
+#[test]
+fn scrollbar_keyword_grammar_reaches_compiled_inline_and_variable_geometry() {
+    let doc = parse_and_layout(r#"
+        <style>
+            .pane { width:100px; height:20px; overflow:hidden; scrollbar-width:thin;
+                scrollbar-gutter:both-edges stable; scrollbar-gutter:both-edges; scrollbar-width:auto thin }
+            #variable { --gutter:both-edges stable; scrollbar-gutter:var(--gutter) }
+        </style>
+        <div class=pane id=compiled><div id=compiled-child>x</div></div>
+        <div class=pane id=inline style="scrollbar-gutter:stable/**/both-edges;scrollbar-width:THIN"><div id=inline-child>x</div></div>
+        <div class=pane id=variable><div id=variable-child>x</div></div>
+    "#, 800.0);
+    for id in ["compiled", "inline", "variable"] {
+        let pane = find_box(&doc.root, &|node| node.attributes.get("id").is_some_and(|value| value == id)).unwrap();
+        assert_eq!(pane.style.scrollbar_width, "thin", "{id}");
+        assert_eq!(pane.style.scrollbar_gutter, "stable both-edges", "{id}");
+        let child_id = format!("{id}-child");
+        let child = find_box(&doc.root, &|node| node.attributes.get("id").is_some_and(|value| value == &child_id)).unwrap();
+        assert_eq!(child.layout.content_rect.w, 88.0, "{id}");
+    }
+}
+
+#[test]
+fn streamed_scrollbar_keywords_update_geometry_before_document_completion() {
+    let mut frame = EngineFrame::empty(320.0, 160.0);
+    frame.start_streaming("https://example.test/");
+    frame.feed_html_chunk(br#"<body><div id=pane style='width:100px;height:20px;overflow:hidden'><div id=child>x</div></div>"#);
+    frame.update_frame();
+    let pane = frame.doc.get_element_by_id("pane").unwrap();
+    let child = frame.doc.get_element_by_id("child").unwrap();
+    let child_width = |frame: &EngineFrame| frame.doc.get_bounding_client_rect(child).unwrap().w;
+    assert_eq!(child_width(&frame), 100.0);
+    frame.feed_html_chunk(br#"<style>#pane{scrollbar-width:thin;scrollbar-gutter:both-edges stable}</style>"#);
+    frame.update_frame();
+    assert_eq!(frame.doc.get_element_by_id("pane"), Some(pane));
+    assert_eq!(child_width(&frame), 88.0);
+    frame.feed_html_chunk(br#"<style>#pane{scrollbar-width:auto thin!important;scrollbar-gutter:both-edges!important}</style>"#);
+    frame.update_frame();
+    assert_eq!(child_width(&frame), 88.0);
+    frame.feed_html_chunk(br#"<style>#pane{scrollbar-gutter:AUTO!important}</style>"#);
+    frame.update_frame();
+    assert_eq!(child_width(&frame), 100.0);
+    assert_eq!(frame.doc.get_element_by_id("child"), Some(child));
+}
+
+#[test]
+fn inline_scrollbars_reserve_line_width_without_changing_box_width() {
+    for (overflow, gutter, width, expected_line_width, offset) in [
+        ("scroll", "auto", "auto", 90.0, 0.0),
+        ("auto", "stable both-edges", "thin", 88.0, 6.0),
+        ("hidden", "stable both-edges", "thin", 88.0, 6.0),
+        ("clip", "stable both-edges", "thin", 100.0, 0.0),
+        ("scroll", "stable both-edges", "none", 100.0, 0.0),
+    ] {
+        let html = format!("<style>body{{margin:0}}#pane{{width:100px;height:20px;overflow-y:{overflow};scrollbar-gutter:{gutter};scrollbar-width:{width};font-size:10px;line-height:10px}}</style><div id=pane>aa aa aa aa aa aa aa aa aa aa aa aa aa aa</div>");
+        let doc = parse_and_layout(&html, 800.0);
+        let pane = find_box(&doc.root, &|node| node.attributes.get("id").is_some_and(|id| id == "pane")).unwrap();
+        assert_eq!(pane.layout.content_rect.w, 100.0, "{overflow}/{gutter}/{width}");
+        assert_eq!(pane.layout.content_rect.x, 0.0);
+        assert!(!pane.layout.line_cache.is_empty());
+        assert_eq!(pane.layout.line_cache[0].x, offset, "{overflow}/{gutter}/{width}");
+        assert_eq!(pane.layout.scroll_width, expected_line_width, "{overflow}/{gutter}/{width}");
+    }
+}
+
+#[test]
+fn auto_inline_scrollbar_retry_does_not_reuse_wider_cached_tail_lines() {
+    let text = "a<br>aa aa aa aa aa aa aa aa aa aa aa aa aa aa aa aa aa aa";
+    let mut line_shapes = Vec::new();
+    for overflow in ["scroll", "auto"] {
+        let doc = parse_and_layout(&format!("<style>body{{margin:0}}#pane{{width:100px;height:20px;overflow-y:{overflow};font-size:10px;line-height:10px}}</style><div id=pane>{text}</div>"), 800.0);
+        let pane = find_box(&doc.root, &|node| node.attributes.get("id").is_some_and(|id| id == "pane")).unwrap();
+        line_shapes.push(pane.layout.line_cache.iter().map(|line| (line.text_start, line.text_length, line.width)).collect::<Vec<_>>());
+        assert_eq!(pane.layout.scroll_width, 90.0);
+    }
+    assert_eq!(line_shapes[0], line_shapes[1]);
+}
+
+#[test]
+fn auto_inline_scrollbar_responds_to_measured_overflow_and_content_removal() {
+    let mut frame = EngineFrame::new(parse_html("<style>body{margin:0}#pane{width:100px;height:20px;overflow-y:auto;font-size:10px;line-height:10px}</style><div id=pane>short</div>"), 320.0, 160.0);
+    frame.update_frame();
+    let id = frame.doc.get_element_by_id("pane").unwrap();
+    let pane = |frame: &EngineFrame| find_box(&frame.doc.root, &|node| node.attributes.get("id").is_some_and(|id| id == "pane")).unwrap().layout.scroll_width;
+    assert_eq!(pane(&frame), 100.0);
+    frame.doc.set_text_content(id, "aa aa aa aa aa aa aa aa aa aa aa aa aa aa aa aa aa aa aa aa aa aa aa aa aa aa");
+    frame.update_frame();
+    assert_eq!(pane(&frame), 90.0);
+    frame.doc.set_text_content(id, "short");
+    frame.update_frame();
+    assert_eq!(pane(&frame), 100.0);
+}
+
+#[test]
 fn scrollbar_gutter_stable_both_edges_reserves_layout_space() {
     let doc = parse_and_layout(
         r#"
@@ -10001,6 +13670,25 @@ fn scrollbar_gutter_stable_both_edges_reserves_layout_space() {
 
     assert_eq!(scroller.layout.content_rect.w, 100.0);
     assert_eq!(child.layout.content_rect.w, 80.0);
+    assert_eq!(child.layout.border_rect.x - scroller.layout.content_rect.x, 10.0);
+}
+
+#[test]
+fn two_sided_gutters_offset_children_without_moving_the_container_box() {
+    for display in ["block", "flex"] {
+        let doc = parse_and_layout(&format!(r#"
+            <style>body{{margin:0}} .host{{display:{display}}}
+            #pane{{width:100px;height:20px;overflow:hidden;border:1px solid;scrollbar-width:thin;scrollbar-gutter:stable both-edges}}</style>
+            <div class=host><div><div id=pane><div id=child>content</div></div></div></div>
+        "#), 800.0);
+        let pane = find_box(&doc.root, &|node| node.attributes.get("id").is_some_and(|id| id == "pane")).unwrap();
+        let child = find_box(&doc.root, &|node| node.attributes.get("id").is_some_and(|id| id == "child")).unwrap();
+        assert_eq!(pane.layout.border_rect.x, 0.0, "{display}");
+        assert_eq!(pane.layout.content_rect.x, 1.0, "{display}");
+        assert_eq!(child.layout.border_rect.x, 7.0, "{display}");
+        assert_eq!(child.layout.content_rect.w, 88.0, "{display}");
+        assert_eq!(pane.layout.scroll_width, 88.0, "{display}");
+    }
 }
 
 #[test]
@@ -10164,13 +13852,69 @@ fn ancestor_scrollers_include_visible_nested_vertical_overflow() {
 fn css_outline_properties() {
     let mut style = ComputedStyle::default();
     apply_property(&mut style, "outline-width", "2px");
-    assert_eq!(style.outline_width, 2.0);
+    assert_eq!(style.outline_width, CssLength::Px(2.0));
     apply_property(&mut style, "outline-style", "solid");
     assert_eq!(style.outline_style, BorderStyle::Solid);
     apply_property(&mut style, "outline-style", "dashed");
     assert_eq!(style.outline_style, BorderStyle::Dashed);
     apply_property(&mut style, "outline-offset", "3px");
-    assert_eq!(style.outline_offset, 3.0);
+    assert_eq!(style.outline_offset, CssLength::Px(3.0));
+}
+
+#[test]
+fn outline_shorthand_resets_components_and_rejects_duplicates_atomically() {
+    let mut style = ComputedStyle::default();
+    apply_property(&mut style, "outline", "7px dashed red");
+    apply_property(&mut style, "outline-offset", "-2px");
+    apply_property(&mut style, "outline", "0");
+    assert_eq!(style.outline_width, CssLength::Zero);
+    assert_eq!(style.outline_style, BorderStyle::None);
+    assert_eq!(style.outline_offset, CssLength::Px(-2.0));
+    apply_property(&mut style, "outline", "solid");
+    assert_eq!(style.outline_width, crate::css::apply::initial_border_width());
+    assert_eq!(style.outline_style, BorderStyle::Solid);
+    apply_property(&mut style, "color", "blue");
+    crate::css::apply::finalize_current_color(&mut style);
+    assert_eq!(style.outline_color, Color::rgb(0,0,255));
+    for invalid in ["", "solid dashed", "red blue", "1px 2px", "solid nonsense", "-1px solid", "10% solid", "hidden solid"] {
+        let before = style.clone();
+        apply_property(&mut style, "outline", invalid);
+        assert_eq!(style, before, "{invalid}");
+        assert!(!crate::css::parser::supports_declaration_matches("outline", invalid), "{invalid}");
+    }
+    for valid in ["0", "solid", "thick dotted currentColor", "rgba(0,0,255,.25) .25em solid", r"s\6flid m\65 dium red", "calc(1em + 2px) solid"] {
+        assert!(crate::css::parser::supports_declaration_matches("outline", valid), "{valid}");
+    }
+    for (property, value) in [("outline-width","-1px"),("outline-width","10%"),
+        ("outline-offset","auto"),("outline-offset","10%"),("outline-style","invalid"),
+        ("outline-color","not-a-color")] {
+        let before = style.clone();
+        apply_property(&mut style, property, value);
+        assert_eq!(style, before, "{property}: {value}");
+        assert!(!crate::css::parser::supports_declaration_matches(property, value));
+    }
+}
+
+#[test]
+fn outline_context_lengths_reach_cascade_cssom_and_inline_sources() {
+    let mut doc = parse_and_layout(r#"<!doctype html><style>
+        html{font-size:20px}body{margin:0}
+        #target{font-size:40px;color:green;--ink:currentColor;
+            outline:calc(.1em + 1px) solid var(--ink);outline-offset:calc(.25rem - 2px)}
+        #reset{outline:8px dashed red;outline:0}
+        #keyword{outline:thick solid}
+        </style><div id=target>Contextual</div><div id=reset>Reset</div><div id=keyword>Keyword</div>"#, 600.0);
+    let id = doc.get_element_by_id("target").unwrap();
+    assert_eq!(doc.computed_style_property_current(id,"outline-width"), "5px");
+    assert_eq!(doc.computed_style_property_current(id,"outline-offset"), "3px");
+    assert_eq!(doc.computed_style_property_current(id,"outline-color"), "rgb(0, 128, 0)");
+    let reset = doc.get_element_by_id("reset").unwrap();
+    assert_eq!(doc.computed_style_property_current(reset,"outline-style"), "none");
+    assert_eq!(doc.computed_style_property_current(reset,"outline-width"), "0px");
+    assert_eq!(doc.computed_style_property_current(doc.get_element_by_id("keyword").unwrap(),"outline-width"), "5px");
+    doc.set_style_property(id, "outline", ".25em solid");
+    assert_eq!(doc.get_style_property(id, "outline-width").as_deref(), Some("0.25em"));
+    assert_eq!(doc.get_style_property(id, "outline-color").as_deref(), Some("currentcolor"));
 }
 
 #[test]
@@ -10330,7 +14074,6 @@ fn gradient_invalid_components_preserve_the_previous_image() {
         "linear-gradient(red, nonsense, blue)",
         "linear-gradient(red auto, blue)",
         "linear-gradient(red 0% 20% 40%, blue)",
-        "linear-gradient(red 0% 100%)",
         "linear-gradient(to top top, red, blue)",
         "linear-gradient(NaNdeg, red, blue)",
         "linear-gradient(red NaN%, blue)",
@@ -10351,6 +14094,18 @@ fn gradient_invalid_components_preserve_the_previous_image() {
             )),
             "feature query: {value}"
         );
+    }
+}
+
+#[test]
+fn double_position_color_stop_alone_forms_a_valid_solid_gradient() {
+    for source in ["linear-gradient(red 0% 100%)", "linear-gradient(white 0 0)"] {
+        let mut style = ComputedStyle::default();
+        apply_property(&mut style, "background-image", source);
+        assert_eq!(style.gradient_type, GradientType::Linear, "{source}");
+        assert_eq!(style.rare().gradient_stops.len(), 2, "{source}");
+        assert_eq!(style.rare().gradient_stops[0].color, style.rare().gradient_stops[1].color);
+        assert!(crate::css::supports_condition_matches(&format!("(background-image:{source})")));
     }
 }
 
@@ -10767,7 +14522,8 @@ fn custom_property_color_mix_chain_resolves_before_border_shorthand() {
     assert_eq!(button.style.border_top_width, CssLength::Px(1.0));
     assert_eq!(
         button.style.border_top_color,
-        Color::rgba(47, 55, 145, 179),
+        // Premultiplied alpha must not darken the visible primary color.
+        Color::rgba(67, 79, 207, 179),
         "nested custom-property fallback and color-mix should resolve before border parses"
     );
 }
@@ -11271,6 +15027,56 @@ fn pseudo_revert_layer_uses_pseudo_layer_context() {
 }
 
 #[test]
+fn pseudo_author_revert_preserves_ua_selection_origin_in_both_priority_passes() {
+    let mut frame = crate::frame::EngineFrame::new(crate::parse_html(r#"<!doctype html>
+        <style>input,textarea{color:blue}
+        #normal::selection{color:red;color:revert}
+        #important::selection{color:green;color:revert!important}
+        #variable::selection{color:var(--absent,revert)}
+        </style><input id=normal><textarea id=important></textarea><input id=variable>"#),
+        600.0, 200.0);
+    frame.update_frame();
+    for id in ["normal", "important", "variable"] {
+        let node = frame.doc.get_node(frame.doc.get_element_by_id(id).unwrap()).unwrap();
+        assert_eq!(node.style.color, crate::types::Color::rgb(0,0,255));
+        assert_eq!(node.style.selection_style.as_ref().unwrap().color,
+            crate::types::Color::rgb(255,255,255), "{id}: must restore UA HighlightText");
+    }
+}
+
+#[test]
+fn ua_field_colors_follow_color_scheme_without_overriding_author_colors() {
+    use crate::types::Color;
+    for (scheme, background, foreground) in [
+        ("light", Color::rgb(255,255,255), Color::rgb(0,0,0)),
+        ("dark", Color::rgb(59,59,59), Color::rgb(255,255,255)),
+    ] {
+        let mut frame = crate::frame::EngineFrame::new(crate::parse_html(&format!(r#"
+            <!doctype html><style>:root{{color-scheme:{scheme}}}
+            #author{{color:red;background:yellow}}</style>
+            <input id=input><select id=select><option>Choice</option></select>
+            <textarea id=textarea></textarea><input id=author>
+            <button id=button>Button</button><input id=submit type=submit value=Submit>"#)), 600.0, 200.0);
+        frame.update_frame();
+        for id in ["input", "select", "textarea"] {
+            let node = frame.doc.get_node(frame.doc.get_element_by_id(id).unwrap()).unwrap();
+            assert_eq!(node.style.color, foreground, "{scheme} {id}");
+            assert_eq!(node.style.background_color, background, "{scheme} {id}");
+        }
+        let authored = frame.doc.get_node(frame.doc.get_element_by_id("author").unwrap()).unwrap();
+        assert_eq!(authored.style.color, Color::rgb(255,0,0));
+        assert_eq!(authored.style.background_color, Color::rgb(255,255,0));
+        let button_background = if scheme == "dark" { Color::rgb(107,107,107) }
+            else { Color::rgb(240,240,240) };
+        for id in ["button", "submit"] {
+            let node = frame.doc.get_node(frame.doc.get_element_by_id(id).unwrap()).unwrap();
+            assert_eq!(node.style.color, foreground, "{scheme} {id}");
+            assert_eq!(node.style.background_color, button_background, "{scheme} {id}");
+        }
+    }
+}
+
+#[test]
 fn state_revert_layer_uses_state_layer_context() {
     let doc = parse_and_layout(
         "<style>@layer base, theme;\
@@ -11745,6 +15551,54 @@ fn filter_math_and_nested_colors_reach_filter_operations() {
 }
 
 #[test]
+fn filter_numeric_tokens_and_function_boundaries_are_checked_atomically() {
+    use crate::types::FilterOp;
+    let mut style = ComputedStyle::default();
+    for bad in [
+        "brightness(1.)", "opacity(10.%)", "contrast(10 %)",
+        "hue-rotate(1.deg)", "hue-rotate(1degdeg)", "hue-rotate(0.)",
+        "blur(0.)", "blur(1)", "blur(min-content)", "blur(fit-content(1px))",
+        "blur(calc(1px + 0%))", "brightness (1)", "brightness/**/(1)",
+        "drop-shadow(0. 2px)", "drop-shadow(1px 2px 3.px)",
+        "brightness(2) opacity(1.)", "/**/",
+    ] {
+        apply_property(&mut style, "filter", "contrast(2)");
+        apply_property(&mut style, "filter", bad);
+        assert!(matches!(style.css_filter.ops.as_slice(), [FilterOp::Contrast(v)] if *v == 2.0), "{bad}: {:?}", style.css_filter);
+        assert!(!crate::css::supports_condition_matches(&format!("(filter:{bad})")), "{bad}");
+    }
+    let filters = crate::css::parse_css_filter(
+        r"/**/bri\67 htness(/**/1e0/**/)/**/opacity(+5e1%)hue-rotate(.5t\75 rn) blur(-0e0) drop-shadow(1px/**/2px currentcolor)/**/",
+    );
+    assert_eq!(filters.ops.len(), 5, "{filters:?}");
+    assert!(matches!(filters.ops[0], FilterOp::Brightness(v) if v == 1.0));
+    assert!(matches!(filters.ops[1], FilterOp::Opacity(v) if v == 0.5));
+    assert!(matches!(filters.ops[2], FilterOp::HueRotate(v) if v == 180.0));
+    assert!(matches!(filters.ops[3], FilterOp::Blur(v) if v == 0.0));
+}
+
+#[test]
+fn grid_track_grammar_shorthand_commits_both_axes_atomically() {
+    let mut style = ComputedStyle::default();
+    apply_property(&mut style, "grid-template-rows", "[top] 30px [bottom]");
+    apply_property(&mut style, "grid-template-columns", "[left] 120px [right] 1fr");
+    let initial = style.clone();
+    for bad in ["60px / 1.px 1fr", "1.fr / 60px", "60px / 100px / 1fr"] {
+        apply_property(&mut style, "grid-template", bad);
+        assert_eq!(style, initial, "{bad}");
+    }
+    let valid = "calc(60px / 2) / calc(240px / 2) 1fr";
+    assert!(crate::css::supports_condition_matches(&format!("(grid-template:{valid})")));
+    apply_property(&mut style, "grid-template", valid);
+    assert_eq!(style.rare().grid_template_rows.len(), 1);
+    assert_eq!(style.rare().grid_template_columns.len(), 2);
+    apply_property(&mut style, "grid-template", "none");
+    assert!(style.rare().grid_template_rows.is_empty());
+    assert!(style.rare().grid_template_columns.is_empty());
+    assert!(style.grid_col_line_names.is_empty() && style.grid_row_line_names.is_empty());
+}
+
+#[test]
 fn filter_parser_uses_function_defaults_units_and_clamps() {
     use crate::types::FilterOp;
 
@@ -11894,7 +15748,8 @@ fn computed_style_exposes_stored_longhands() {
                 background-clip: padding-box;
                 background-blend-mode: multiply, screen;
                 transition: opacity 200ms ease-in 50ms, display 1s step-end allow-discrete;
-                animation: fade 200ms ease-in 50ms infinite alternate both paused add, slide 1s step-end 2 reverse forwards running accumulate;
+                animation: fade 200ms ease-in 50ms infinite alternate both paused, slide 1s step-end 2 reverse forwards running;
+                animation-composition: add, accumulate;
                 overflow-anchor: none;
                 overflow-clip-margin: content-box 12px;
                 anchor-name: --card;
@@ -11971,7 +15826,7 @@ fn computed_style_exposes_stored_longhands() {
     assert_eq!(d.computed_style_property(box_id, "perspective"), "400px");
     assert_eq!(
         d.computed_style_property(box_id, "perspective-origin"),
-        "left top"
+        "0px 0px"
     );
     assert_eq!(
         d.computed_style_property(box_id, "backface-visibility"),
@@ -11983,7 +15838,7 @@ fn computed_style_exposes_stored_longhands() {
     );
     assert_eq!(
         d.computed_style_property(box_id, "border-image-source"),
-        "url(border.png)"
+        "url(\"border.png\")"
     );
     assert_eq!(
         d.computed_style_property(box_id, "border-image-slice"),
@@ -12301,7 +16156,10 @@ fn computed_style_exposes_stored_longhands() {
         d.computed_style_property(box_id, "mask-repeat"),
         "no-repeat"
     );
-    assert_eq!(d.computed_style_property(box_id, "mask-position"), "center");
+    assert_eq!(
+        d.computed_style_property(box_id, "mask-position"),
+        "50% 50%"
+    );
     assert_eq!(d.computed_style_property(box_id, "mask-size"), "contain");
     assert_eq!(
         d.computed_style_property(box_id, "mask-origin"),
@@ -12404,6 +16262,72 @@ fn shape_outside_circle_narrows_float_exclusion_per_line() {
         text_x > 50.0 && text_x < 100.0,
         "circle shape-outside should exclude less than the float rectangle on the first line, got x={text_x}"
     );
+}
+
+#[test]
+fn shape_margin_math_uses_viewport_and_containing_block_in_all_float_paths() {
+    for viewport in [400.0, 600.0] {
+        let expected_margin = viewport * 0.05 + 30.0;
+        for (tag, prefix, suffix) in [
+            ("div", "", "<p>"),
+            ("span", "", "<span>"),
+            ("span", "<span>lead</span>", "<span>"),
+        ] {
+            let close = if suffix == "<p>" { "</p>" } else { "</span>" };
+            let html = format!(r#"<!doctype html><style>
+                body {{ margin:0; font:16px/20px monospace }}
+                .row {{ display:flow-root; width:300px; height:120px }}
+                p {{ margin:0 }}
+                .float {{ float:left; width:120px; height:100px;
+                    shape-outside:inset(0 100px 0 0) }}
+                #math {{ shape-margin:calc(5vw + 10%) }}
+                #reference {{ shape-margin:{expected_margin}px }}
+                </style><div class=row>{prefix}<{tag} class=float id=math></{tag}>
+                {suffix}math{close}</div>
+                <div class=row>{prefix}<{tag} class=float id=reference></{tag}>
+                {suffix}reference{close}</div>"#);
+            let mut renderer = crate::Renderer::new();
+            let doc = renderer.load_html_vp(&html, viewport, 400.0);
+            let list = build_display_list(&doc.root, viewport, 400.0);
+            let x = |label| list.commands.iter().find_map(|cmd| match cmd {
+                PaintCmd::Text { text, x, .. } if text == label => Some(*x),
+                _ => None,
+            }).expect("laid-out label");
+            assert!((x("math") - x("reference")).abs() < 0.01,
+                "viewport={viewport}, tag={tag}, prefix={prefix}: {} != {}",
+                x("math"), x("reference"));
+            assert!(x("math") >= 20.0 + expected_margin - 0.01,
+                "shape margin did not reach the line: {}", x("math"));
+        }
+    }
+}
+
+#[test]
+fn shape_margin_streamed_math_and_resize_refresh_float_exclusion() {
+    let mut frame = EngineFrame::empty(400.0, 300.0);
+    frame.start_streaming("https://shape-margin.test/");
+    frame.feed_html_chunk(br#"<!doctype html><style>
+        body{margin:0;font:16px/20px monospace}
+        #row{width:300px;display:flow-root}
+        #float{float:left;width:120px;height:100px;shape-outside:inset(0 100px 0 0)}
+        </style><div id=row><span id=float></span><span>stream</span></div>"#);
+    frame.update_frame();
+    let float = frame.doc.get_element_by_id("float").unwrap();
+    let text_x = |frame: &EngineFrame, width| {
+        let list = build_display_list(&frame.doc.root, width, 300.0);
+        list.commands.iter().find_map(|cmd| match cmd {
+            PaintCmd::Text { text, x, .. } if text == "stream" => Some(*x),
+            _ => None,
+        }).expect("streamed text")
+    };
+    assert!((text_x(&frame, 400.0) - 20.0).abs() < 0.01);
+    frame.feed_html_chunk(br#"<style>#float{shape-margin:calc(5vw + 10%)}</style>"#);
+    frame.update_frame();
+    assert!((text_x(&frame, 400.0) - 70.0).abs() < 0.01);
+    frame.set_viewport(600.0, 300.0);
+    frame.update_frame();
+    assert!((text_x(&frame, 600.0) - 80.0).abs() < 0.01);
+    assert_eq!(frame.doc.get_element_by_id("float"), Some(float));
 }
 
 #[test]
@@ -13001,7 +16925,7 @@ fn computed_style_serializes_common_shorthands() {
                 columns: 120px 3;
                 column-rule: 4px dotted rgb(4, 5, 6);
                 transition: opacity 200ms ease-in 50ms allow-discrete;
-                animation: fade 1s ease-out 100ms infinite alternate both paused add;
+                animation: fade 1s ease-out 100ms infinite alternate both paused;
             }
         </style>
         <div id=box></div><div id=bare></div>",
@@ -13040,7 +16964,7 @@ fn computed_style_serializes_common_shorthands() {
     );
     assert_eq!(
         d.computed_style_property(box_id, "animation"),
-        "fade 1s ease-out 100ms infinite alternate both paused add"
+        "fade 1s ease-out 100ms infinite alternate both paused"
     );
     assert_eq!(d.computed_style_property(bare, "inset"), "auto");
     assert_eq!(
@@ -13049,7 +16973,7 @@ fn computed_style_serializes_common_shorthands() {
     );
     assert_eq!(
         d.computed_style_property(bare, "animation"),
-        "none 0s ease 0s 1 normal none running replace"
+        "none 0s ease 0s 1 normal none running"
     );
 }
 
@@ -13272,25 +17196,16 @@ fn the_modern_viewport_units_resolve_to_their_axis() {
     }
 }
 
-/// The font-relative units, at the fallbacks the spec itself mandates.
-///
-/// ⛔ These are the spec's own "must be assumed" values for when the real font
-/// metric is impractical to obtain (CSS Values 4 §6.1.1) — `ex` 0.5em, `ch`
-/// 0.5em, `ic` 1em. They are conforming, but they are FALLBACKS, not
-/// measurements: Chrome, which reads the font, answers 7.17px for `1ex` at a
-/// 16px font where this answers 8px. `ch` happens to agree exactly (8px).
-///
-/// Closing that gap means giving the length resolver access to font metrics,
-/// which it does not currently have.
+/// Fontless callers use CSS Values fallback metrics, not host-font assumptions.
 #[test]
 fn the_font_relative_units_use_the_spec_mandated_fallbacks() {
-    let mut r = crate::Renderer::new();
-    let mut d = r.load_html(
+    let mut frame = EngineFrame::new(crate::parse_html(
         "<style>body{font-size:16px}#ex{width:1ex}#ch{width:1ch}#ic{width:1ic}\
          #em{width:1em}</style>\
          <div id=ex></div><div id=ch></div><div id=ic></div><div id=em></div>",
-        900.0,
-    );
+    ), 900.0, 300.0);
+    frame.update_frame();
+    let d = &mut frame.doc;
     let w = |d: &mut crate::types::Document, id: &str| {
         let e = d.get_element_by_id(id).unwrap();
         d.computed_style_property(e, "width")
@@ -13298,20 +17213,87 @@ fn the_font_relative_units_use_the_spec_mandated_fallbacks() {
             .parse::<f32>()
             .unwrap()
     };
-    let em = w(&mut d, "em");
+    let em = w(d, "em");
     assert!((em - 16.0).abs() < 0.01, "1em is the element's font size");
     assert!(
-        (w(&mut d, "ex") - em * 0.5).abs() < 0.01,
+        (w(d, "ex") - em * 0.5).abs() < 0.01,
         "`ex` falls back to 0.5em"
     );
     assert!(
-        (w(&mut d, "ch") - em * 0.5).abs() < 0.01,
+        (w(d, "ch") - em * 0.5).abs() < 0.01,
         "`ch` falls back to 0.5em"
     );
     assert!(
-        (w(&mut d, "ic") - em).abs() < 0.01,
+        (w(d, "ic") - em).abs() < 0.01,
         "`ic` falls back to 1em"
     );
+}
+
+#[test]
+fn font_relative_units_preserve_identity_in_math_and_serialization() {
+    use crate::types::{FontRelativeMetrics, FontRelativeRatios, FontRelativeUnit, QueryContainerSizes};
+    let fonts = FontRelativeMetrics {
+        current: FontRelativeRatios { ex: Some(0.4), ch: Some(0.6), ic: Some(1.1), cap: Some(0.7) },
+        root: FontRelativeRatios { ex: Some(0.45), ch: Some(0.65), ic: Some(1.0), cap: Some(0.75) },
+    };
+    for (unit, expected) in [
+        (FontRelativeUnit::Ex, 8.0), (FontRelativeUnit::Ch, 12.0),
+        (FontRelativeUnit::Ic, 22.0), (FontRelativeUnit::Cap, 14.0),
+        (FontRelativeUnit::Rex, 13.5), (FontRelativeUnit::Rch, 19.5),
+        (FontRelativeUnit::Ric, 30.0), (FontRelativeUnit::Rcap, 22.5),
+    ] {
+        let source = format!("1{}", unit.as_css_str());
+        let parsed = parse_length_checked(&source).unwrap();
+        assert_eq!(parsed, CssLength::FontRelative(1.0, unit));
+        assert_eq!(crate::html::serializer::serialize_length(&parsed), source);
+        for (expression, expected) in [
+            (source.clone(), expected),
+            (format!("calc({source} + 2px)"), expected + 2.0),
+            (format!("min(100px, calc(2 * {source}))"), expected * 2.0),
+            (format!("clamp(1px, calc({source} + 1%), 100px)"), expected + 4.0),
+        ] {
+            let value = parse_length_checked(&expression).unwrap();
+            let serialized = crate::html::serializer::serialize_length(&value);
+            assert!(serialized.contains(unit.as_css_str()), "{expression}: {serialized}");
+            let actual = value.resolve_font_query_vp(20.0, 400.0, 30.0, 800.0, 300.0,
+                QueryContainerSizes::default(), &fonts);
+            assert!((actual - expected).abs() < 0.001, "{expression}: {actual} != {expected}");
+            assert!(crate::css::supports_condition_matches(&format!("(width:{expression})")));
+        }
+    }
+    assert_eq!(std::mem::size_of::<CssLength>(), 16);
+}
+
+#[test]
+fn streamed_font_relative_box_lengths_use_current_and_root_metrics() {
+    let mut fonts = cosmic_text::FontSystem::new();
+    let mut frame = EngineFrame::empty(800.0, 300.0);
+    frame.engine.font_system = Some(&mut fonts as *mut _);
+    frame.start_streaming("https://example.test/");
+    frame.feed_html_chunk(br#"<style>html{font:20px monospace}body{margin:0}#box{font-size:30px;width:calc(4ch + 2rch);padding:1ch;border:1px solid black}</style><div id=box>0</div>"#);
+    frame.update_frame();
+    let id = frame.doc.get_element_by_id("box").unwrap();
+    let check = |frame: &EngineFrame, root_px: f32, current_px: f32| {
+        let zero = |size| frame.engine.measure_text_cached_with_stretch("0", size,
+            FontWeight::Normal, FontStyle::Normal, "monospace", 100.0);
+        let node = frame.doc.find_webcore(id).unwrap();
+        let width = zero(current_px) * 4.0 + zero(root_px) * 2.0;
+        assert!((node.layout.content_rect.w - width).abs() < 0.1,
+            "actual {} expected {width}", node.layout.content_rect.w);
+        assert!((node.layout.padding_rect.w - width - zero(current_px) * 2.0).abs() < 0.1);
+    };
+    check(&frame, 20.0, 30.0);
+    frame.feed_html_chunk(b"<style>html{font-size:40px}</style>");
+    frame.update_frame();
+    check(&frame, 40.0, 30.0);
+    let html = frame.doc.document_element().unwrap();
+    frame.doc.set_style_property(html, "font-size", "50px");
+    frame.update_frame();
+    check(&frame, 50.0, 30.0);
+    frame.feed_html_chunk(b"<style>#box{font-size:25px}</style>");
+    frame.update_frame();
+    check(&frame, 50.0, 25.0);
+    assert_eq!(frame.doc.get_element_by_id("box"), Some(id));
 }
 
 /// ⛔ `calc()` had its OWN unit table, and its catch-all was `unknown => px`.
@@ -13821,11 +17803,14 @@ fn ancestor_has_matches_sibling_subtree_in_parallel_selector_context() {
         ancestor_nodes: &ancestor_nodes,
         hover_chain: &empty,
         focus_within_chain: &empty,
+        active_chain: &empty,
         element_id: secondary.node_id,
         scope_root_id: 0,
+        anonymous_scope_anchor: None,
         target_id: 0,
         document_url: "",
         prev_siblings: &[],
+        siblings: &[],
         next_siblings: &[],
         next_sibling_nodes: &[],
     };
@@ -15623,7 +19608,7 @@ fn column_flex_auto_min_height_counts_block_followed_by_flex_child() {
 ///
 /// There was no strut, so a line holding only an atomic inline had no room
 /// below the baseline at all: a 20px image or inline-block gave a 20px line
-/// where a browser gives 25.
+/// where a browser reserves additional, possibly fractional descent.
 #[test]
 fn a_line_box_reserves_room_below_the_baseline_for_its_strut() {
     let height = |inner: &str| {
@@ -15635,27 +19620,40 @@ fn a_line_box_reserves_room_below_the_baseline_for_its_strut() {
             ),
             900.0,
         );
+        let node = crate::dom::query_selector(&d.root, "#a").unwrap();
+        let engine = r.layout_engine();
+        let fonts = unsafe { engine.font_system.map(|fonts| &mut *fonts) };
+        let (ascent, descent, _) = crate::layout::inline_layout::font_metrics_for_style(
+            fonts, &node.style, 16.0,
+        );
+        let strut_descent = descent + (20.0 - ascent - descent) / 2.0;
         let e = d.get_element_by_id("a").unwrap();
-        d.get_bounding_client_rect(e).unwrap().h
+        (d.get_bounding_client_rect(e).unwrap().h, strut_descent)
     };
     // 16px Menlo is 15 up and 4 down; a 20px line-height adds half a pixel of
     // leading each side. An atomic inline sits ON the baseline, so the line is
-    // the box plus the strut's 4.5px descent, snapped to a whole pixel.
-    let h = height("<span style='display:inline-block;width:50px;height:20px'></span>");
+    // the box plus the strut's descent. CSS layout retains fractional pixels;
+    // actual descent depends on the platform's selected font.
+    let (h, descent) = height("<span style='display:inline-block;width:50px;height:20px'></span>");
     assert!(
-        (h - 25.0).abs() < 0.1,
+        (h - (20.0 + descent)).abs() < 0.1,
         "an inline-block leaves room below: {h}"
     );
-    let h = height("<span style='display:inline-flex;width:50px;height:20px'></span>");
+    let (h, descent) = height("<span style='display:inline-flex;width:50px;height:20px'></span>");
     assert!(
-        (h - 20.0).abs() < 0.1,
-        "an inline-flex uses its synthesized flex baseline: {h}"
+        (h - (20.0 + descent)).abs() < 0.1,
+        "an empty inline-flex synthesizes its baseline at the bottom margin edge: {h}"
+    );
+    let (h, _) = height("<span style='display:inline-flex;width:50px;height:20px'>text</span>");
+    assert!(
+        (h - 20.0).abs() < 0.5,
+        "a populated inline-flex exports its text baseline: {h}"
     );
     // A taller box moves the line with it, keeping the same descent.
-    let h = height("<span style='display:inline-block;width:50px;height:60px'></span>");
-    assert!((h - 65.0).abs() < 0.1, "…at any height: {h}");
+    let (h, descent) = height("<span style='display:inline-block;width:50px;height:60px'></span>");
+    assert!((h - (60.0 + descent)).abs() < 0.1, "…at any height: {h}");
     // Text alone is exactly its line-height — the strut never inflates that.
-    let h = height("text");
+    let (h, _) = height("text");
     assert!(
         (h - 20.0).abs() < 0.5,
         "a text line is its line-height: {h}"
@@ -16718,10 +20716,10 @@ fn scroll_into_view_honors_scroll_margin_and_padding() {
     let target = d.get_element_by_id("target").unwrap();
 
     d.scroll_into_view(target);
-    let bottom_scroll = d.element_scroll_top(scroller);
+    let initial_scroll = d.element_scroll_top(scroller);
     assert!(
-        (bottom_scroll - 113.0).abs() < 0.5,
-        "bottom alignment should include scroll-margin-bottom and scroll-padding-bottom, got {bottom_scroll}"
+        (initial_scroll - 118.0).abs() < 0.5,
+        "block-start alignment should include scroll-margin-top and scroll-padding-top, got {initial_scroll}"
     );
 
     d.element_scroll_to(scroller, 0.0, 160.0);
@@ -16750,8 +20748,11 @@ fn scroll_into_view_honors_horizontal_scroll_margin_and_padding() {
 
     d.scroll_into_view(target);
     let right_scroll = d.element_scroll_left(scroller);
+    // Inline-end alignment uses the scrollport, not the declared width.
+    // Overlay scrollbars (Chrome on macOS) leave 120px; a reserved gutter does not.
+    let expected_right = 150.0 + 20.0 + 18.0 + 15.0 - d.client_width(scroller);
     assert!(
-        (right_scroll - 83.0).abs() < 0.5,
+        (right_scroll - expected_right).abs() < 0.5,
         "right alignment should include scroll-margin-right and scroll-padding-right, got {right_scroll}"
     );
 
@@ -16775,6 +20776,19 @@ fn match_media_exposes_query_and_matches_viewport() {
     assert_eq!(narrow.media, "(max-width: 700px)");
     assert!(narrow.matches);
     assert!(!tall.matches);
+}
+
+#[test]
+fn match_media_uses_document_density_without_changing_other_documents() {
+    let mut high = crate::parse_html("<div></div>");
+    let low = crate::parse_html("<div></div>");
+    high.device_pixel_ratio = 2.0;
+    assert!(high.match_media("(resolution: 192dpi)").matches);
+    assert!(high.match_media("(1dppx < resolution <= 2dppx)").matches);
+    assert!(!low.match_media("(min-resolution: 2dppx)").matches);
+    high.device_pixel_ratio = 1.0;
+    assert!(!high.match_media("(resolution: 192dpi)").matches);
+    assert!(high.match_media("(resolution: 1dppx)").matches);
 }
 
 /// CSS Sizing §5: the intrinsic keywords size a BOX from its own content, not
@@ -17747,6 +21761,52 @@ fn stylesheet_preserves_page_rules() {
 }
 
 #[test]
+fn page_rules_use_structural_boundaries_and_conditional_groups() {
+    let mut sheet = Stylesheet::default();
+    sheet.parse_and_add(r#"
+        .ordinary { content:'@page fake { margin:99in }'; --tokens:{@page fake {size:A3}} }
+        @unknown { @page hidden { margin:98in } }
+        @supports (unknown-property:no) { @page disabled { margin:97in } }
+        @supports (display:block) {
+            @p\61ge :first {
+                margin:1in; background:url(data:image/svg+xml;utf8,@top-left{x});
+                @t\6fp-left { content:'x; } @bottom-center {'; color:red !important }
+                @bottom-center { content:counter(page) }
+                @top-right invalid { content:'ignored' }
+            }
+        }
+    "#);
+    assert_eq!(sheet.page_rules.len(), 1);
+    let page = &sheet.page_rules[0];
+    assert_eq!(page.selector, ":first");
+    assert_eq!(page.declarations.get("margin").map(String::as_str), Some("1in"));
+    assert_eq!(page.declarations.get("background").map(String::as_str),
+        Some("url(data:image/svg+xml;utf8,@top-left{x})"));
+    assert_eq!(page.margin_rules.len(), 2);
+    assert_eq!(page.margin_rules[0].name, "top-left");
+    assert_eq!(page.margin_rules[0].declarations.get("content").map(String::as_str),
+        Some("'x; } @bottom-center {'"));
+    assert_eq!(page.margin_rules[0].important_declarations.get("color").map(String::as_str), Some("red"));
+    assert_eq!(page.margin_rules[1].name, "bottom-center");
+}
+
+#[test]
+fn global_registration_in_scope_and_container_applies_outside_their_subjects() {
+    let mut doc = crate::parse_html(r#"<style>
+        @container absent (width > 99999px) {
+            @scope (.absent) {
+                @property --global-size {syntax:'<length>';inherits:false;initial-value:13px}
+            }
+        }
+        #parent {--global-size:99px}
+        #child {width:var(--global-size, 199px);height:20px}
+        </style><div id="parent"><div id="child"></div></div>"#);
+    let child = doc.get_element_by_id("child").unwrap();
+    crate::layout::LayoutEngine::new().layout(&mut doc, 800.0);
+    assert_eq!(doc.get_node(child).unwrap().layout.border_rect.w, 13.0);
+}
+
+#[test]
 fn stylesheet_preserves_page_margin_rules() {
     let mut sheet = Stylesheet::default();
     sheet.parse_and_add(
@@ -18122,7 +22182,8 @@ fn font_face_descriptors_register_css_family_weight_and_style() {
     );
 
     let mut r = crate::Renderer::new();
-    let _ = r.load_html(&html, 400.0);
+    let mut doc = r.load_html(&html, 400.0);
+    crate::tests::harness::finish_pending_document_fonts(&mut r, &mut doc, 400.0);
     let id = r.font_system.db().query(&fontdb::Query {
         families: &[fontdb::Family::Name("Css Alias Face")],
         weight: fontdb::Weight::BOLD,
@@ -18168,14 +22229,16 @@ fn font_face_unicode_range_filters_font_loading_until_text_intersects() {
     };
 
     let mut latin = crate::Renderer::new();
-    let _ = latin.load_html(&html("Latin only"), 400.0);
+    let mut latin_doc = latin.load_html(&html("Latin only"), 400.0);
+    crate::tests::harness::finish_pending_document_fonts(&mut latin, &mut latin_doc, 400.0);
     assert!(
         latin.font_system.db().query(&query).is_none(),
         "a Greek-only @font-face should not load for Latin-only document text"
     );
 
     let mut greek = crate::Renderer::new();
-    let _ = greek.load_html(&html("Ω"), 400.0);
+    let mut greek_doc = greek.load_html(&html("Ω"), 400.0);
+    crate::tests::harness::finish_pending_document_fonts(&mut greek, &mut greek_doc, 400.0);
     assert!(
         greek.font_system.db().query(&query).is_some(),
         "a Greek-only @font-face should load once document text intersects its unicode-range"
@@ -18226,7 +22289,7 @@ fn initial_normal_line_height_uses_font_face_metric_overrides() {
     use base64::Engine;
     let encoded = base64::engine::general_purpose::STANDARD.encode(font);
     let mut renderer = crate::Renderer::new();
-    let doc = renderer.load_html(
+    let mut doc = renderer.load_html(
         &format!(
             r#"<style>
         @font-face {{ font-family: InitialMetrics; src: url(data:font/woff2;base64,{encoded});
@@ -18236,6 +22299,7 @@ fn initial_normal_line_height_uses_font_face_metric_overrides() {
         ),
         400.0,
     );
+    crate::tests::harness::finish_pending_document_fonts(&mut renderer, &mut doc, 400.0);
     let metrics = crate::tests::test_grid::find_by_id(&doc.root, "metrics").unwrap();
     assert!(metrics.style.line_height.is_auto());
     assert!(
@@ -18342,7 +22406,7 @@ fn a_float_only_container_does_not_shift_its_parent() {
         let mut r = crate::Renderer::new();
         let d = r.load_html(
             &format!(
-                "<style>body{{margin:0}}\
+                "<!doctype html><style>body{{margin:0}}\
              .w{{width:400px;overflow:hidden;margin-bottom:8px}}</style>\
              <div class=w id=w>{inner}</div>"
             ),
@@ -19447,3 +23511,254 @@ fn individual_transforms_accept_typed_math_and_mixed_units() {
     }
     assert!(parse_individual_scale("none").unwrap().ops.is_empty());
 }
+
+#[test]
+fn individual_transforms_keep_substituted_token_boundaries() {
+    use crate::css::transform_parse::{parse_individual_scale, parse_individual_translate};
+    use crate::types::TransformOp;
+    let translation = parse_individual_translate("0/**/-200%").unwrap();
+    assert!(matches!(translation.ops.as_slice(),
+        [TransformOp::Translate(CssLength::Zero, CssLength::Percent(y))] if *y == -200.0));
+    let scale = parse_individual_scale("1/**/2").unwrap();
+    assert!(matches!(scale.ops.as_slice(), [TransformOp::Scale(x, y)] if *x == 1.0 && *y == 2.0));
+    assert!(parse_individual_translate(r"\6e one").unwrap().ops.is_empty());
+    assert!(parse_individual_translate("0/**/2/**/3/**/4").is_none());
+
+    let mut frame = crate::frame::EngineFrame::empty(700.0, 500.0);
+    frame.start_streaming("https://example.test/");
+    frame.feed_html_chunk(br#"<style>* {--x:0;--y:0} #target {--y:-200%;translate:var(--x)var(--y)}</style>
+        <a id=target href=#main>Skip content</a><main id=main>Content</main>"#);
+    frame.update_frame();
+    let id = frame.doc.get_element_by_id("target").unwrap();
+    assert!(matches!(frame.doc.get_box_by_id(id).unwrap().style.css_translate.ops.as_slice(),
+        [TransformOp::Translate(CssLength::Zero, CssLength::Percent(y))] if *y == -200.0));
+    frame.feed_html_chunk(br#"<style>#target {--y:-100%}</style>"#);
+    frame.update_frame();
+    assert!(matches!(frame.doc.get_box_by_id(id).unwrap().style.css_translate.ops.as_slice(),
+        [TransformOp::Translate(CssLength::Zero, CssLength::Percent(y))] if *y == -100.0));
+}
+
+#[test]
+fn clipped_replaced_flex_items_keep_content_based_auto_minimum() {
+    for (overflow, minimum, ratio, expected) in [
+        ("clip", "auto", "auto", 3400.0 / 774.0 * 440.0),
+        ("hidden", "auto", "auto", 1430.0),
+        ("clip", "0", "auto", 1430.0),
+        ("clip", "auto", "2", 880.0),
+    ] {
+        let html = format!(r#"<style>
+            #wrap {{display:flex;width:1430px;height:440px;justify-content:center;overflow:hidden}}
+            img {{width:auto;height:100%;max-width:none;overflow:{overflow};min-width:{minimum};aspect-ratio:{ratio}}}
+            </style><div id=wrap><img id=image width=3400 height=774></div>"#);
+        let mut frame = crate::frame::EngineFrame::new(crate::parse_html(&html), 1600.0, 600.0);
+        frame.update_frame();
+        let id = frame.doc.get_element_by_id("image").unwrap();
+        let image = frame.doc.get_box_by_id(id).unwrap();
+        assert!((image.layout.content_rect.w - expected).abs() < 0.1,
+            "overflow:{overflow};min-width:{minimum}: {} vs {expected}", image.layout.content_rect.w);
+        assert!((image.layout.content_rect.h - 440.0).abs() < 0.1);
+    }
+    for (overflow, minimum, expected) in [("clip", "auto", 200.0),
+        ("hidden", "auto", 40.0), ("clip", "0", 40.0)] {
+        let html = format!(r#"<style>
+            #wrap {{display:flex;flex-direction:column;width:100px;height:40px;overflow:hidden}}
+            img {{width:100px;height:auto;max-height:none;overflow:{overflow};min-height:{minimum}}}
+            </style><div id=wrap><img id=image width=400 height=800></div>"#);
+        let mut frame = crate::frame::EngineFrame::new(crate::parse_html(&html), 300.0, 300.0);
+        frame.update_frame();
+        let id = frame.doc.get_element_by_id("image").unwrap();
+        let image = frame.doc.get_box_by_id(id).unwrap();
+        assert!((image.layout.content_rect.h - expected).abs() < 0.1,
+            "column overflow:{overflow};min-height:{minimum}: {} vs {expected}", image.layout.content_rect.h);
+    }
+}
+#[test]
+fn media_and_container_features_allow_whitespace_before_colon() {
+    for feature in ["min-width :992px", "min-width\t:\t992px", "MIN-WIDTH  : 992px"] {
+        let query = format!("only screen and ({feature})");
+        assert!(crate::css::evaluate_media(&query, 1280.0, 820.0), "{query}");
+        assert!(!crate::css::evaluate_media(&query, 800.0, 820.0), "{query}");
+        assert!(crate::css::evaluate_container(&format!("({feature})"), 1280.0, 820.0));
+        assert!(!crate::css::evaluate_container(&format!("({feature})"), 800.0, 820.0));
+    }
+    assert!(crate::css::evaluate_media("(orientation : landscape)", 1280.0, 820.0));
+    assert!(!crate::css::evaluate_media("(orientation : landscape)", 800.0, 820.0));
+}
+#[test]
+fn clip_margin_used_lengths_follow_viewport_font_and_style_updates() {
+    let mut renderer = crate::Renderer::new();
+    let mut doc = renderer.load_html_vp("<style>html{font-size:20px}body{margin:0}#host{width:300px}#box{overflow:clip;width:40px;height:40px;font-size:30px;overflow-clip-margin:calc(10vw + 1em + 1rem)}</style><div id=host><div id=box></div></div>", 500.0, 400.0);
+    let id = doc.get_element_by_id("box").unwrap();
+    for (width, expected) in [(500.0, 100.0), (1000.0, 150.0)] {
+        renderer.layout_engine().layout(&mut doc, width);
+        let node = doc.get_node(id).unwrap();
+        let clip = crate::css::overflow_clip_rect_for_node(node, 0.0, 0.0, 16.0, 16.0);
+        assert_eq!(clip.x, -expected);
+        assert_eq!(clip.w, 40.0 + 2.0 * expected);
+    }
+    doc.set_attribute(id, "style", "overflow-clip-margin:calc(5vw + 2px)");
+    renderer.layout_engine().layout(&mut doc, 1000.0);
+    let node = doc.get_node(id).unwrap();
+    let clip = crate::css::overflow_clip_rect_for_node(node, 0.0, 0.0, 16.0, 16.0);
+    assert_eq!(clip.x, -52.0);
+    assert_eq!(clip.w, 144.0);
+}
+
+#[test]
+fn clip_margin_viewport_math_keeps_visible_links_hittable() {
+    let mut renderer = crate::Renderer::new();
+    let doc = renderer.load_html_vp("<style>body{margin:0}#box{position:relative;left:110px;width:40px;height:40px;overflow:clip;overflow-clip-margin:calc(100vw + 30px)}#link{display:block;position:relative;left:-100px;width:40px;height:40px}</style><div id=box><a id=link href='#target'></a></div>", 100.0, 100.0);
+    assert_eq!(doc.element_from_point(15.0, 15.0), doc.get_element_by_id("link"));
+}
+
+#[test]
+fn background_adjacent_functions_apply_to_streamed_pseudo_elements() {
+    use crate::types::{BackgroundRepeat, BackgroundSize, CssLength};
+    for invalid in ["linear-gradient(nonsense)", "red blue", "red,blue", "repeat-x repeat-y", "none add"] {
+        assert!(!crate::css::supports_condition_matches(&format!("(background:{invalid})")), "{invalid}");
+    }
+    let image = "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='40' height='30'%3E%3Cpath fill='%23ccc' d='M0 0H40V30H0Z'/%3E%3C/svg%3E";
+    for value in [
+        format!("rgb(242 242 242)url(\"{image}\") center/35% no-repeat"),
+        format!("url(\"{image}\")rgb(242 242 242) center/35% no-repeat"),
+    ] {
+        let mut style = ComputedStyle::default();
+        apply_property(&mut style, "background", &value);
+        assert_eq!(style.background_image_url, image);
+        assert_eq!(style.background_color, Color::rgb(242, 242, 242));
+        assert_eq!(style.background_repeat, BackgroundRepeat::NoRepeat);
+        assert_eq!(style.background_size, BackgroundSize::Explicit);
+        assert_eq!(style.background_size_w, CssLength::Percent(35.0));
+        assert!(crate::css::supports_condition_matches(&format!("(background:{value})")));
+    }
+    let mut frame = crate::frame::EngineFrame::empty(400.0, 300.0);
+    frame.start_streaming("https://example.test/");
+    frame.feed_html_chunk(format!("<style>:root{{--shade:242 242 242}}#poster{{width:300px;height:200px}}#poster::before{{content:'';display:block;width:100%;height:100%;background:rgb(var(--shade))url(\"{image}\") center/35% no-repeat}}</style><div id=poster></div>").as_bytes());
+    frame.update_frame();
+    let poster = crate::dom::query_selector(&frame.doc.root, "#poster").unwrap();
+    let pseudo = poster.children.iter().find(|child| child.tag == "::before").unwrap();
+    assert_eq!(pseudo.style.background_image_url, image);
+    assert_eq!(pseudo.style.background_color, Color::rgb(242, 242, 242));
+    assert!(pseudo.layout.content_rect.h > 0.0);
+}
+
+#[test]
+fn all_reset_preserves_inheritance_exclusions_order_and_rollback() {
+    for value in ["initial", "inherit", "unset", "revert", "revert-layer", "u\\6eset"] {
+        assert!(crate::css::supports_condition_matches(&format!("(all:{value})")), "{value}");
+    }
+    assert!(!crate::css::supports_condition_matches("(all:red)"));
+    let mut renderer = crate::Renderer::new();
+    let doc = renderer.load_html_vp(r#"<style>
+        main{color:#123456;font-size:22px;direction:rtl;--sentinel:retained}
+        button{background:red;padding:8px;color:blue}
+        #reset{direction:ltr;unicode-bidi:isolate;--local:kept;all:unset;position:absolute;inset:0;z-index:99}
+        #initial{all:initial}
+        #inherit{all:inherit}
+        #invalid{all:red}
+        #before{background:red;all:unset}
+        #after{all:unset;background:red}
+        #important{all:unset!important;background:red}
+        @layer base,theme;
+        @layer base{#rollback{background:lime;padding:7px}}
+        @layer theme{#rollback{all:revert-layer}}
+        #revert{all:revert}
+        #variable{all:var(--reset,unset)}
+        #missing{all:var(--missing)}
+    </style><main>
+        <button id=reset></button><button id=initial></button><button id=inherit></button><button id=invalid></button>
+        <button id=before></button><button id=after></button><button id=important></button>
+        <div id=rollback></div><button id=revert></button><button id=variable></button><button id=missing></button>
+    </main>"#, 400.0, 300.0);
+    let style = |id| &doc.get_node(doc.get_element_by_id(id).unwrap()).unwrap().style;
+    for id in ["reset", "before", "important", "variable", "missing"] {
+        assert_eq!(style(id).background_color.a, 0, "{id}");
+        assert_eq!(style(id).color, Color::rgb(18,52,86), "{id}");
+        assert_eq!(style(id).font_size, CssLength::Px(22.0), "{id}");
+        assert_eq!(style(id).padding_top, CssLength::Zero, "{id}");
+        assert_eq!(style(id).appearance, "none", "{id}");
+    }
+    assert_eq!(style("reset").direction, crate::types::Direction::LTR);
+    assert_eq!(style("reset").unicode_bidi, crate::types::UnicodeBidi::Isolate);
+    assert_eq!(style("reset").custom_props.get("--local").unwrap(), "kept");
+    assert_eq!(style("reset").custom_props.get("--sentinel").unwrap(), "retained");
+    assert_eq!(style("after").background_color, Color::rgb(255,0,0));
+    assert_eq!(style("invalid").background_color, Color::rgb(255,0,0));
+    assert_eq!(style("initial").background_color.a, 0);
+    assert_eq!(style("inherit").background_color.a, 0);
+    assert_eq!(style("inherit").color, style("reset").color);
+    assert_eq!(style("inherit").display, crate::types::Display::Block);
+    assert_ne!(style("initial").color, style("reset").color);
+    assert_eq!(style("rollback").background_color, Color::rgb(0,255,0));
+    assert_eq!(style("rollback").padding_top, CssLength::Px(7.0));
+    assert_ne!(style("revert").background_color.a, 0, "revert restores the UA button");
+}
+
+#[test]
+fn all_reset_applies_before_stream_eof_and_to_inline_and_pseudo_styles() {
+    let mut frame = crate::frame::EngineFrame::empty(400.0,300.0);
+    frame.start_streaming("https://example.test/");
+    frame.feed_html_chunk(br#"<style>
+        main{color:#123456}button{all:unset}
+        #pseudo::before{all:unset;content:'prefix';display:block;width:30px;height:20px}
+        </style><main><button id=stream></button>
+        <button id=inline style='color:red;all:unset;padding:3px'></button>
+        <div id=pseudo></div>"#);
+    frame.update_frame();
+    for selector in ["#stream", "#inline"] {
+        let node = crate::dom::query_selector(&frame.doc.root, selector).unwrap();
+        assert_eq!(node.style.background_color.a, 0);
+        assert_eq!(node.style.color, Color::rgb(18,52,86));
+    }
+    let pseudo = crate::dom::query_selector(&frame.doc.root, "#pseudo").unwrap();
+    let before = pseudo.children.iter().find(|node| node.tag == "::before").unwrap();
+    assert_eq!(before.style.color, Color::rgb(18,52,86));
+    assert_eq!(before.layout.content_rect.w, 30.0);
+}
+
+#[test]
+fn all_reset_stages_color_scheme_before_contextual_colors() {
+    let mut renderer = crate::Renderer::new();
+    let doc = renderer.load_html_vp(r#"<style>
+        main{color-scheme:light;--reset:unset;--invalid:dark}
+        #sheet{color-scheme:dark;all:unset;background:light-dark(red,blue)}
+        #variable{color-scheme:dark;all:var(--reset);background:light-dark(red,blue)}
+        #invalid{color-scheme:dark;all:var(--invalid);background:light-dark(red,blue)}
+        #static{color-scheme:dark;all:red;background:light-dark(red,blue)}
+    </style><main><div id=sheet></div><div id=variable></div><div id=invalid></div><div id=static></div>
+    <div id=inline style='color-scheme:dark;all:unset;background:light-dark(red,blue)'></div>
+    </main>"#,400.0,300.0);
+    for id in ["sheet","variable","invalid","inline"] {
+        let node = doc.get_node(doc.get_element_by_id(id).unwrap()).unwrap();
+        assert_eq!(node.style.color_scheme,"light", "{id}");
+        assert_eq!(node.style.background_color,Color::rgb(255,0,0), "{id}");
+    }
+    let node = doc.get_node(doc.get_element_by_id("static").unwrap()).unwrap();
+    assert_eq!(node.style.color_scheme,"dark");
+    assert_eq!(node.style.background_color,Color::rgb(0,0,255));
+}
+
+#[test]
+fn all_reset_removes_generated_content_and_layer_rollback_restores_it() {
+    let mut renderer = crate::Renderer::new();
+    let doc = renderer.load_html_vp(r#"<style>
+        #reset::before{content:'removed';all:unset}
+        #after::before{all:unset;content:'kept'}
+        #important::before{content:'removed';all:unset!important}
+        @layer base,theme;
+        @layer base{#rollback::before{content:'restored'}}
+        @layer theme{#rollback::before{all:revert-layer}}
+        </style><div id=reset></div><div id=after></div><div id=important></div><div id=rollback></div>"#,
+        400.0,300.0);
+    for id in ["reset","important"] {
+        let node = doc.get_node(doc.get_element_by_id(id).unwrap()).unwrap();
+        assert!(!node.children.iter().any(|child| child.tag=="::before"), "{id}");
+        assert!(node.style.before_style.is_none(), "{id}");
+    }
+    for (id, text) in [("after","kept"),("rollback","restored")] {
+        let node = doc.get_node(doc.get_element_by_id(id).unwrap()).unwrap();
+        assert!(node.style.before_style.is_some(), "{id}");
+        assert_eq!(node.style.before_content,text,"{id}");
+    }
+}
+

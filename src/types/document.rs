@@ -23,6 +23,12 @@ impl PickerKind {
     pub(crate) const FRAME_INSET_PX: f32 = 4.0;
 }
 
+#[derive(Clone, Copy, Debug)]
+pub enum ScrollMotionPhase {
+    Animation,
+    WheelGesture { origin_x: f32, origin_y: f32 },
+}
+
 #[derive(Clone, Debug)]
 pub struct SmoothScrollState {
     pub element_id: u32,
@@ -32,12 +38,15 @@ pub struct SmoothScrollState {
     pub target_y: f32,
     pub start_time: std::time::Instant,
     pub duration: std::time::Duration,
+    pub phase: ScrollMotionPhase,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PendingImageTarget {
+    ContentImage,
     Element,
     ElementFallback,
+    SvgReference,
     Background,
     BackgroundLayer(usize),
     Mask,
@@ -55,6 +64,13 @@ pub enum PendingImageResult {
         height: u32,
     },
     Loaded {
+        node_id: u32,
+        path: Vec<usize>,
+        target: PendingImageTarget,
+        url: String,
+        decoded: crate::html::DecodedImage,
+    },
+    Preview {
         node_id: u32,
         path: Vec<usize>,
         target: PendingImageTarget,
@@ -81,6 +97,12 @@ pub struct PendingStylesheetResult {
     pub sheet: crate::css::Stylesheet,
     pub media: String,
     pub kind: StylesheetUpdateKind,
+    /// Worker-prepared author and slot copies; `sheet` remains the URL copy.
+    #[doc(hidden)]
+    pub prepared: Option<(crate::css::Stylesheet, crate::css::Stylesheet)>,
+    /// Parsed inline source and its captured base; `sheet` is the owned author copy.
+    #[doc(hidden)]
+    pub inline_source: Option<(Arc<str>, String, Arc<crate::css::Stylesheet>)>,
 }
 
 impl PendingStylesheetResult {
@@ -96,6 +118,8 @@ impl PendingStylesheetResult {
             sheet,
             media,
             kind: StylesheetUpdateKind::Fragment,
+            prepared: None,
+            inline_source: None,
         }
     }
 
@@ -106,6 +130,15 @@ impl PendingStylesheetResult {
             sheet,
             media,
             kind: StylesheetUpdateKind::Replace,
+            prepared: None,
+            inline_source: None,
+        }
+    }
+
+    pub(crate) fn prepare_owned_copies(&mut self) {
+        if self.prepared.is_none() {
+            let _profile_prepare = crate::profile::span(crate::profile::Phase::CssHandoffPrepare);
+            self.prepared = Some((self.sheet.clone(), self.sheet.clone()));
         }
     }
 }
@@ -199,6 +232,8 @@ pub struct Document {
     /// All author stylesheets in document order (both `<link>` and `<style>`).
     pub document_stylesheets: Vec<DocumentStylesheet>,
     pub(crate) inline_stylesheet_cache: HashMap<usize, CachedInlineStylesheet>,
+    pub(crate) async_inline_stylesheet_slots: HashSet<usize>,
+    pub(crate) async_inline_stylesheet_requests: HashMap<usize, (Arc<str>, String)>,
     /// Styles created through DOM APIs, mapped to their author-sheet slots.
     pub(crate) dynamic_style_slots: HashMap<u32, Option<usize>>,
     /// Linked author stylesheet fragments that have arrived from background
@@ -245,6 +280,8 @@ pub struct Document {
     pub mousedown_target: u32,
     /// Accepted primary click awaiting the browser's navigation/submission default action.
     pub(crate) pointer_activation_target: Option<u32>,
+    pub(crate) pointer_snapshot: Option<crate::types::input_mouse::PointerSnapshot>,
+    pub(crate) pointer_buttons: u8,
     pub(crate) keyboard_activation_target: Option<u32>,
     pub(crate) keyboard_space_target: u32,
     /// Last click target + time for DblClick detection.
@@ -263,6 +300,9 @@ pub struct Document {
     /// document rather than on the element is also what lets a control that
     /// was never touched cost nothing.
     pub custom_validity: HashMap<u32, String>,
+    pub(crate) validation_report: Option<crate::dom::validation_api::ValidationReport>,
+    pub(crate) validation_report_dirty: bool,
+    pub(crate) validation_report_wake: Option<std::sync::Arc<dyn Fn() + Send + Sync>>,
     /// The `DocumentType` node's id, or 0 when the document had no doctype.
     pub doctype: u32,
     /// The rendering mode the doctype selected (HTML §13.2.6.4.1).
@@ -359,6 +399,9 @@ pub struct Document {
     // ── CSS animation / transition runtime ────────────────────────────────────
     /// All currently running CSS animations (one entry per animation per element).
     pub active_animations: Vec<AnimState>,
+    pub(crate) animation_underlying_cache: super::animation_runtime::AnimationUnderlyingCache,
+    /// Timeline instant reused when finalized geometry changes an effect's reference box.
+    pub(crate) animation_sample_time: Option<std::time::Instant>,
     /// Finished CSS animations retain identity and fill effects, but do not request frames.
     pub(crate) finished_animations: Vec<AnimState>,
     /// Per-element active transitions, keyed by WebCore pointer (as usize).
@@ -370,10 +413,15 @@ pub struct Document {
     /// Interpolated CSS property overrides produced by `tick_animations`.
     /// Applied on top of the cascade result before geometry runs.
     pub(crate) animation_overrides: HashMap<u32, Vec<(String, String)>>,
+    /// Shared owner paths only; each geometry query reads current paint coordinates.
+    pub(crate) animation_geometry_cache: std::cell::RefCell<crate::renderer::AnimationGeometryCache>,
     /// Set by `tick_animations`; tells the host to request another render frame.
     pub needs_animation_frame: bool,
     /// Active `scroll-behavior:smooth` element scrolls.
     pub(crate) smooth_scrolls: Vec<SmoothScrollState>,
+    pub(crate) pending_scroll_events: Vec<u32>,
+    pub(crate) active_scroll_events: Vec<u32>,
+    pub(crate) running_scroll_steps: bool,
     /// Set when `hovered_box` changes; cleared by `layout()` after running `sync_transitions`.
     pub hover_changed: bool,
     /// Node IDs of elements that have hover-dependent CSS rules.
@@ -381,6 +429,8 @@ pub struct Document {
     pub hover_sensitive_nodes: HashSet<u32>,
     /// Set by DOM API mutations to force a full cascade on next layout.
     pub style_dirty: bool,
+    pub(crate) native_state_dirty: bool,
+    pub(crate) native_state_geometry_reusable: bool,
     /// Previous hover target — used to compute the diff for incremental cascade.
     pub prev_hovered_box: u32,
 
@@ -398,6 +448,10 @@ pub struct Document {
     /// Monotonically increasing counter bumped after every layout pass.
     /// Used by the Renderer to detect when the display list cache is stale.
     pub layout_generation: u64,
+    /// Rendered text/value demand changes that do not necessarily need layout.
+    pub(crate) font_usage_generation: u64,
+    pub(crate) font_usage_wide_generation: u64,
+    pub(crate) font_usage_changed_nodes: HashMap<u32, u64>,
     /// Scroll extent is stable between layout generations; scroll input must not
     /// walk the full DOM just to clamp a viewport offset.
     pub(crate) scroll_height_cache: std::cell::Cell<Option<(u64, f32)>>,
@@ -412,6 +466,7 @@ pub struct Document {
     pub images_in_flight: std::sync::Arc<std::sync::atomic::AtomicUsize>,
     /// Receiver for linked stylesheets arriving from background fetch threads.
     pub pending_stylesheets: Option<std::sync::mpsc::Receiver<PendingStylesheetResult>>,
+    pub(crate) stylesheet_publication: Option<std::sync::Weak<crate::css::publication::StylesheetPublication>>,
     /// Author styles present before pending fragments in documents without sheet slots.
     pub(crate) pending_stylesheet_base: Option<crate::css::Stylesheet>,
 }
@@ -458,10 +513,15 @@ impl Document {
         // on whatever the author put there, rather than on the summary itself.
         for i in (0..chain.len()).rev() {
             if chain[i].tag == "summary" {
-                return chain
+                let details = chain
                     .get(i.checked_sub(1)?)
-                    .filter(|p| p.tag == "details")
-                    .map(|p| p.node_id);
+                    .filter(|p| p.tag == "details")?;
+                let mut children = Vec::new();
+                crate::dom::query::logical_element_children(details, &mut children);
+                return children.into_iter()
+                    .find(|child| child.tag == "summary")
+                    .filter(|summary| summary.node_id == chain[i].node_id)
+                    .map(|_| details.node_id);
             }
         }
         None
@@ -686,6 +746,8 @@ impl Document {
             return false;
         }
 
+        let state_change = crate::css::capture_native_state_change(self,
+            crate::css::NativeSelectorState::Checked);
         let Some(select_mut) = self.find_webcore_mut(select_id) else {
             return false;
         };
@@ -724,8 +786,9 @@ impl Document {
             self.listbox_anchors.insert(select_id, option_id);
         }
         if changed {
-            self.style_dirty = true;
             self.send_select_update_notifications(select_id);
+            crate::css::finish_native_state_change(self, state_change);
+            self.mark_font_usage_changed_for_node(select_id);
         }
         changed
     }
@@ -771,7 +834,8 @@ impl Document {
         let mut slider = crate::widgets::Slider::new(min as f32, max as f32, current_num as f32);
         slider.width = rect.w;
         slider.height = rect.h;
-        slider.vertical = !matches!(input.style.writing_mode, WritingMode::HorizontalTB);
+        (slider.vertical, slider.reversed) = input.style.rare().slider_orientation.axes(
+            input.style.writing_mode != WritingMode::HorizontalTB, input.style.direction);
         slider.mouse_down(doc_pt.0 - rect.x, doc_pt.1 - rect.y);
         let picked = slider.actual_value() as f64;
 
@@ -876,16 +940,20 @@ impl Document {
         let value = crate::html::forms::select_value(select);
         let id = select.attributes.get("id").cloned().unwrap_or_default();
         let name = select.attributes.get("name").cloned().unwrap_or_default();
-        if let Some(ref mut cb) = self.on_form_event {
-            for kind in [
-                FormEventKind::Input(value.clone()),
-                FormEventKind::Change(value),
-            ] {
+        for event_type in ["input", "change"] {
+            let mut event = crate::dom::events::DomEvent::new(event_type, select_id);
+            event.composed = event_type == "input";
+            self.dispatch_dom_event(&mut event);
+            if let Some(ref mut cb) = self.on_form_event {
                 cb(&FormEvent {
                     tag: "select".into(),
                     id: id.clone(),
                     name: name.clone(),
-                    kind,
+                    kind: if event_type == "input" {
+                        FormEventKind::Input(value.clone())
+                    } else {
+                        FormEventKind::Change(value.clone())
+                    },
                     element: select_id,
                 });
             }
@@ -1013,7 +1081,7 @@ impl Document {
         day: u32,
     ) -> Option<String> {
         let node = self.find_webcore(id)?;
-        let kind = node.attributes.get("type")?.trim().to_ascii_lowercase();
+        let kind = crate::html::forms::normalized_input_type(node.attributes.get("type")?);
         if kind == "week" {
             return crate::html::temporal::week_from_date(year, month, day);
         }
@@ -1048,11 +1116,8 @@ impl Document {
         if value.is_empty() {
             return true;
         }
-        let kind = node
-            .attributes
-            .get("type")
-            .map(|kind| kind.trim().to_ascii_lowercase())
-            .unwrap_or_default();
+        let kind = crate::html::forms::normalized_input_type(
+            node.attributes.get("type").map(String::as_str).unwrap_or(""));
         if crate::html::temporal::sanitize(&kind, value).is_some_and(|valid| valid.is_empty()) {
             return false;
         }
@@ -1152,10 +1217,33 @@ impl Document {
 
 impl Clone for Document {
     fn clone(&self) -> Self {
+        self.clone_with_style_sources(true)
+    }
+}
+
+impl Document {
+    /// A worker input without style sources or transition history; never
+    /// substitute it for a live document or sample its runtime.
+    pub(crate) fn clone_for_geometry(&self) -> Self {
+        self.clone_with_style_sources(false)
+    }
+
+    fn clone_with_style_sources(&self, include_style_sources: bool) -> Self {
+        if !include_style_sources && crate::profile::is_enabled()
+            && std::env::var_os("WEBCORE_TRACE_SNAPSHOTS").is_some_and(|value| value == "1")
+        {
+            let properties: usize = self.prev_styles.values().map(|values| values.len()).sum();
+            let bytes: usize = self.prev_styles.values().flat_map(|values| values.iter())
+                .map(|(key, value)| key.len() + value.len()).sum();
+            eprintln!("WEBCORE_SNAPSHOT_HISTORY generation={} H={} P={} B={} R={} history_capacity={} refs_capacity={}",
+                self.layout_generation, self.prev_styles.len(), properties, bytes,
+                self.transition_style_refs.len(), self.prev_styles.capacity(),
+                self.transition_style_refs.capacity());
+        }
         Self {
             root: self.root.clone(),
             custom_elements: self.custom_elements.clone(),
-            stylesheet: self.stylesheet.clone(),
+            stylesheet: if include_style_sources { self.stylesheet.clone() } else { Stylesheet::default() },
             title: self.title.clone(),
             base_url: self.base_url.clone(),
             navigation_url: self.navigation_url.clone(),
@@ -1168,12 +1256,14 @@ impl Clone for Document {
             kind: self.kind,
             layout_store: crate::layout::layout_box::LayoutStore::new(),
             pending_nodes: HashMap::new(),
-            linked_stylesheets: self.linked_stylesheets.clone(),
-            document_stylesheets: self.document_stylesheets.clone(),
-            inline_stylesheet_cache: self.inline_stylesheet_cache.clone(),
-            dynamic_style_slots: self.dynamic_style_slots.clone(),
-            loaded_linked_stylesheets: self.loaded_linked_stylesheets.clone(),
-            loaded_stylesheet_slots: self.loaded_stylesheet_slots.clone(),
+            linked_stylesheets: if include_style_sources { self.linked_stylesheets.clone() } else { Default::default() },
+            document_stylesheets: if include_style_sources { self.document_stylesheets.clone() } else { Default::default() },
+            inline_stylesheet_cache: if include_style_sources { self.inline_stylesheet_cache.clone() } else { Default::default() },
+            async_inline_stylesheet_slots: if include_style_sources { self.async_inline_stylesheet_slots.clone() } else { Default::default() },
+            async_inline_stylesheet_requests: HashMap::new(),
+            dynamic_style_slots: if include_style_sources { self.dynamic_style_slots.clone() } else { Default::default() },
+            loaded_linked_stylesheets: if include_style_sources { self.loaded_linked_stylesheets.clone() } else { Default::default() },
+            loaded_stylesheet_slots: if include_style_sources { self.loaded_stylesheet_slots.clone() } else { Default::default() },
             preserve_stylesheet_document_order: self.preserve_stylesheet_document_order,
             editor: self.editor.clone(),
             // The canvas BITMAPS come along inside `root.clone()`, because
@@ -1194,6 +1284,8 @@ impl Clone for Document {
             focused_box: self.focused_box,
             mousedown_target: self.mousedown_target,
             pointer_activation_target: None,
+            pointer_snapshot: self.pointer_snapshot,
+            pointer_buttons: self.pointer_buttons,
             keyboard_activation_target: None,
             keyboard_space_target: 0,
             last_click_target: self.last_click_target,
@@ -1203,6 +1295,9 @@ impl Clone for Document {
             drag_active: self.drag_active,
             visited_urls: self.visited_urls.clone(),
             custom_validity: self.custom_validity.clone(),
+            validation_report: None,
+            validation_report_dirty: false,
+            validation_report_wake: None,
             doctype: self.doctype,
             quirks: self.quirks,
             character_set: self.character_set.clone(),
@@ -1231,21 +1326,32 @@ impl Clone for Document {
             dragging_range: 0,
             range_drag_origin: String::new(),
             active_animations: self.active_animations.clone(),
+            animation_underlying_cache: Default::default(),
+            animation_sample_time: self.animation_sample_time,
             finished_animations: self.finished_animations.clone(),
             transition_states: self.transition_states.clone(),
-            prev_styles: self.prev_styles.clone(),
-            transition_style_refs: self.transition_style_refs.clone(),
+            prev_styles: if include_style_sources { self.prev_styles.clone() } else { HashMap::new() },
+            transition_style_refs: if include_style_sources { self.transition_style_refs.clone() } else { HashMap::new() },
             animation_overrides: self.animation_overrides.clone(),
+            animation_geometry_cache: Default::default(),
             needs_animation_frame: self.needs_animation_frame,
             smooth_scrolls: self.smooth_scrolls.clone(),
+            pending_scroll_events: self.pending_scroll_events.clone(),
+            active_scroll_events: Vec::new(),
+            running_scroll_steps: false,
             hover_changed: self.hover_changed,
             hover_sensitive_nodes: self.hover_sensitive_nodes.clone(),
             style_dirty: self.style_dirty,
+            native_state_dirty: self.native_state_dirty,
+            native_state_geometry_reusable: self.native_state_geometry_reusable,
             prev_hovered_box: self.prev_hovered_box,
             pending_announcements: self.pending_announcements.clone(),
             live_region_snapshots: self.live_region_snapshots.clone(),
             live_regions_initialized: self.live_regions_initialized,
             layout_generation: self.layout_generation,
+            font_usage_generation: self.font_usage_generation,
+            font_usage_wide_generation: self.font_usage_wide_generation,
+            font_usage_changed_nodes: self.font_usage_changed_nodes.clone(),
             scroll_height_cache: std::cell::Cell::new(self.scroll_height_cache.get()),
             scroll_width_cache: std::cell::Cell::new(self.scroll_width_cache.get()),
             // Async image state is not cloned — cloned docs start with no pending fetches.
@@ -1253,7 +1359,8 @@ impl Clone for Document {
             image_load_errors: self.image_load_errors.clone(),
             images_in_flight: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             pending_stylesheets: None,
-            pending_stylesheet_base: self.pending_stylesheet_base.clone(),
+            stylesheet_publication: None,
+            pending_stylesheet_base: if include_style_sources { self.pending_stylesheet_base.clone() } else { None },
             on_form_event: None,
             on_navigate: None,
             on_title_change: None,

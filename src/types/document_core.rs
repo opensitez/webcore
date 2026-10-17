@@ -9,17 +9,625 @@ use crate::html::*;
 use crate::layout::LayoutEngine;
 use std::collections::{HashMap, HashSet};
 
+#[cfg(test)]
+thread_local! {
+    static RESIZE_AUTHOR_AGGREGATE_WORK: std::cell::Cell<[usize; 2]> = const {
+        std::cell::Cell::new([0; 2])
+    };
+}
+
+fn track_added_rule_range(range: &mut Option<std::ops::Range<usize>>, at: usize, count: usize) {
+    if count == 0 { return; }
+    if let Some(previous) = range {
+        if at <= previous.start {
+            previous.start += count;
+            previous.end += count;
+        } else if at < previous.end {
+            previous.end += count;
+        }
+        // A conservative cover may include unchanged rules between insertions.
+        previous.start = previous.start.min(at);
+        previous.end = previous.end.max(at + count);
+    } else {
+        *range = Some(at..at + count);
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ImagePollStop {
+    NoReceiver,
+    ZeroLimit,
+    CountLimit,
+    TimeLimit,
+    EmptyWaiting,
+    EmptyComplete,
+    Disconnected,
+}
+
+impl ImagePollStop {
+    fn phase(self, admission: bool) -> crate::profile::Phase {
+        use crate::profile::Phase::*;
+        match (self, admission) {
+            (Self::NoReceiver, false) => ImagePollStopNoReceiver,
+            (Self::ZeroLimit, false) => ImagePollStopZeroLimit,
+            (Self::CountLimit, false) => ImagePollStopCountLimit,
+            (Self::TimeLimit, false) => ImagePollStopTimeLimit,
+            (Self::EmptyWaiting, false) => ImagePollStopEmptyWaiting,
+            (Self::EmptyComplete, false) => ImagePollStopEmptyComplete,
+            (Self::Disconnected, false) => ImagePollStopDisconnected,
+            (Self::NoReceiver, true) => GeometryAdmissionImageStopNoReceiver,
+            (Self::ZeroLimit, true) => GeometryAdmissionImageStopZeroLimit,
+            (Self::CountLimit, true) => GeometryAdmissionImageStopCountLimit,
+            (Self::TimeLimit, true) => GeometryAdmissionImageStopTimeLimit,
+            (Self::EmptyWaiting, true) => GeometryAdmissionImageStopEmptyWaiting,
+            (Self::EmptyComplete, true) => GeometryAdmissionImageStopEmptyComplete,
+            (Self::Disconnected, true) => GeometryAdmissionImageStopDisconnected,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ImagePollEvidence {
+    pub(crate) stop: ImagePollStop,
+    pub(crate) polls: usize,
+    pub(crate) processed: usize,
+    pub(crate) dimension_messages: usize,
+    // Target branches that do not consume participation. These are messages,
+    // not avoided walks: a later message in the same poll can need the map.
+    pub(crate) participation_free_dimension_messages: usize,
+    pub(crate) participation_free_failure_messages: usize,
+    // Nonempty polls that actually finish without preparing participation.
+    pub(crate) participation_avoided_polls: usize,
+    // Physical copies actually changed, not distinct DOM IDs. Projected copies
+    // and pending_nodes may share IDs; do not silently call this an image count.
+    pub(crate) natural_changed_copies: usize,
+    pub(crate) relayout_polls: usize,
+}
+
+impl Default for ImagePollEvidence {
+    fn default() -> Self {
+        Self { stop: ImagePollStop::NoReceiver, polls: 1, processed: 0,
+            dimension_messages: 0, participation_free_dimension_messages: 0,
+            participation_free_failure_messages: 0, participation_avoided_polls: 0,
+            natural_changed_copies: 0, relayout_polls: 0 }
+    }
+}
+
+impl ImagePollEvidence {
+    pub(crate) fn merge(&mut self, next: Self) {
+        self.stop = next.stop;
+        self.polls += next.polls;
+        self.processed += next.processed;
+        self.dimension_messages += next.dimension_messages;
+        self.participation_free_dimension_messages += next.participation_free_dimension_messages;
+        self.participation_free_failure_messages += next.participation_free_failure_messages;
+        self.participation_avoided_polls += next.participation_avoided_polls;
+        self.natural_changed_copies += next.natural_changed_copies;
+        self.relayout_polls += next.relayout_polls;
+    }
+
+    pub(crate) fn record(&self, admission: bool) {
+        use crate::profile::Phase::*;
+        // Caller has already checked is_enabled. This guard also makes direct
+        // internal use safe without adding any allocations/timestamps.
+        if !crate::profile::is_enabled() { return; }
+        crate::profile::record_count(self.stop.phase(admission), 1);
+        let values = if admission {
+            [(GeometryAdmissionImagePolls, self.polls),
+             (GeometryAdmissionImageProcessed, self.processed),
+             (GeometryAdmissionImageDimensionMessages, self.dimension_messages),
+             (GeometryAdmissionImageParticipationFreeDimensionMessages, self.participation_free_dimension_messages),
+             (GeometryAdmissionImageParticipationFreeFailureMessages, self.participation_free_failure_messages),
+             (GeometryAdmissionImageParticipationAvoidedPolls, self.participation_avoided_polls),
+             (GeometryAdmissionImageNaturalChangedCopies, self.natural_changed_copies),
+             (GeometryAdmissionImageRelayoutPolls, self.relayout_polls)]
+        } else {
+            [(ImagePollEvidencePolls, self.polls),
+             (ImagePollEvidenceProcessed, self.processed),
+             (ImagePollEvidenceDimensionMessages, self.dimension_messages),
+             (ImagePollEvidenceParticipationFreeDimensionMessages, self.participation_free_dimension_messages),
+             (ImagePollEvidenceParticipationFreeFailureMessages, self.participation_free_failure_messages),
+             (ImagePollEvidenceParticipationAvoidedPolls, self.participation_avoided_polls),
+             (ImagePollEvidenceNaturalChangedCopies, self.natural_changed_copies),
+             (ImagePollEvidenceRelayoutPolls, self.relayout_polls)]
+        };
+        for (phase, value) in values {
+            if value != 0 { crate::profile::record_count(phase, value as u64); }
+        }
+    }
+}
+
+#[inline]
+fn image_poll_budget_stop(processed: usize, limit: usize, time_limited: bool,
+    expired: impl FnOnce() -> bool) -> Option<ImagePollStop> {
+    if processed >= limit { Some(ImagePollStop::CountLimit) }
+    else if time_limited && expired() { Some(ImagePollStop::TimeLimit) }
+    else { None }
+}
+
+#[cfg(test)]
+thread_local! {
+    static IMAGE_POLL_EXPIRY_TEST: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    static IMAGE_POLL_EXPIRY_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static IMAGE_POLL_FIRST_EMPTY_TEST: std::cell::RefCell<Option<Box<dyn FnOnce()>>>
+        = const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) struct ImagePollExpiryTestScope(Option<bool>);
+#[cfg(test)]
+impl ImagePollExpiryTestScope {
+    pub(crate) fn new(expired: bool) -> Self {
+        Self(IMAGE_POLL_EXPIRY_TEST.with(|value| value.replace(Some(expired))))
+    }
+}
+#[cfg(test)]
+impl Drop for ImagePollExpiryTestScope {
+    fn drop(&mut self) { IMAGE_POLL_EXPIRY_TEST.with(|value| value.set(self.0)); }
+}
+
+#[inline]
+fn image_poll_expired(start: std::time::Instant, limit: std::time::Duration) -> bool {
+    #[cfg(test)]
+    {
+        IMAGE_POLL_EXPIRY_READS.with(|reads| reads.set(reads.get() + 1));
+        if let Some(expired) = IMAGE_POLL_EXPIRY_TEST.with(|value| value.get()) { return expired; }
+    }
+    start.elapsed() >= limit
+}
+
+
+#[cfg(test)]
+mod image_completion_preparation_tests {
+    use super::*;
+    use std::cell::Cell;
+    use std::sync::Arc;
+    use std::time::Duration;
+    thread_local! {
+        static EAGER: Cell<bool> = const { Cell::new(false) };
+        static WORK: Cell<[usize; 3]> = const { Cell::new([0; 3]) };
+    }
+    pub(super) fn eager() -> bool { EAGER.with(Cell::get) }
+    pub(super) fn record(counts: [usize; 3]) {
+        WORK.with(|work| {
+            let mut total = work.get();
+            for index in 0..3 { total[index] += counts[index]; }
+            work.set(total);
+        });
+    }
+    struct Probe(bool, [usize; 3], Option<bool>);
+    impl Probe {
+        fn enter(eager: bool, expired: Option<bool>) -> Self {
+            Self(EAGER.with(|value| value.replace(eager)),
+                WORK.with(|value| value.replace([0; 3])),
+                IMAGE_POLL_EXPIRY_TEST.with(|value| value.replace(expired)))
+        }
+    }
+    impl Drop for Probe {
+        fn drop(&mut self) {
+            EAGER.with(|value| value.set(self.0));
+            WORK.with(|value| value.set(self.1));
+            IMAGE_POLL_EXPIRY_TEST.with(|value| value.set(self.2));
+        }
+    }
+    pub(super) fn measure_work<R>(run: impl FnOnce() -> R) -> (R, [usize; 3]) {
+        let _probe = Probe::enter(false, Some(false));
+        let result = run();
+        (result, WORK.with(Cell::get))
+    }
+    fn fixture() -> Document {
+        let mut doc = Document::new();
+        doc.root.node_id = 1;
+        doc.root.children = (0..1023).map(|index| {
+            let mut node = WebCore::new("span");
+            node.node_id = index + 2;
+            node.layout.border_rect = Rect::new(0.0, 10000.0 + index as f32, 20.0, 10.0);
+            node
+        }).collect();
+        let mut hero = WebCore::new("img");
+        hero.node_id = 1025;
+        hero.resolved_src = "memory:hero".into();
+        hero.attributes.insert("src", "memory:hero");
+        Arc::make_mut(&mut hero.style).width = CssLength::Px(20.0);
+        Arc::make_mut(&mut hero.style).height = CssLength::Px(10.0);
+        hero.image_width = 20;
+        hero.image_height = 10;
+        hero.layout.border_rect = Rect::new(0.0, 0.0, 20.0, 10.0);
+        doc.root.children.push(hero);
+        doc.rebuild_node_index();
+        doc
+    }
+    fn image(preview: bool, url: &str, value: u8) -> PendingImageResult {
+        let decoded = crate::html::DecodedImage::Raster(Arc::new(vec![value; 800]), 20, 10);
+        if preview { PendingImageResult::Preview {
+            node_id: 1025, path: vec![1023], target: PendingImageTarget::Element,
+            url: url.into(), decoded,
+        }} else { PendingImageResult::Loaded {
+            node_id: 1025, path: vec![1023], target: PendingImageTarget::Element,
+            url: url.into(), decoded,
+        }}
+    }
+
+    #[test]
+    fn ignored_dimension_fifo_backlog_preserves_visible_delivery_and_removes_exact_tree_work() {
+        let run = |eager| {
+            let _probe = Probe::enter(eager, Some(true));
+            let mut doc = fixture();
+            let (tx, rx) = std::sync::mpsc::sync_channel(128);
+            for index in 0..128 {
+                tx.try_send(PendingImageResult::Dimensions {
+                    node_id: index + 2, path: vec![index as usize],
+                    target: PendingImageTarget::Background, url: format!("memory:bg-{index}"),
+                    width: 20, height: 10,
+                }).unwrap();
+            }
+            // Direct ready delivery really is full, independent of request-task
+            // priority. Retain its exact payload as a worker would eventually send.
+            let mut ready = match tx.try_send(image(false, "memory:hero", 255)) {
+                Err(std::sync::mpsc::TrySendError::Full(event)) => Some(event),
+                _ => panic!("bounded completion channel must be full"),
+            };
+            doc.pending_images = Some(rx);
+            doc.images_in_flight.store(1, std::sync::atomic::Ordering::SeqCst);
+            let mut polls = Vec::new();
+            let mut evidence = Vec::new();
+            for turn in 0..129 {
+                let mut sample = Some(ImagePollEvidence::default());
+                let poll = doc.poll_pending_images_budgeted_inner(64, Duration::from_millis(2), &mut sample);
+                let sample = sample.unwrap();
+                assert_eq!(sample.processed, 1, "expiry boundary must remain unchanged");
+                assert_eq!(sample.stop, ImagePollStop::TimeLimit);
+                assert_eq!(doc.root.children[1023].image_data.is_some(), turn == 128);
+                if turn == 0 { tx.try_send(ready.take().unwrap()).unwrap(); }
+                polls.push(poll);
+                evidence.push(sample);
+            }
+            assert!(polls.last().unwrap().loaded_any);
+            let payload = doc.root.children[1023].image_data.as_ref().unwrap();
+            assert_eq!(payload.as_slice(), &[255; 800]);
+            (polls, evidence, WORK.with(Cell::get))
+        };
+        let old = run(true);
+        let new = run(false);
+        assert_eq!(old.0, new.0);
+        for (index, (old_sample, new_sample)) in old.1.iter().zip(&new.1).enumerate() {
+            assert_eq!(old_sample.participation_avoided_polls, 0);
+            assert_eq!(new_sample.participation_avoided_polls, usize::from(index < 128));
+            assert_eq!(new_sample.participation_free_dimension_messages, usize::from(index < 128));
+            assert_eq!(new_sample.participation_free_failure_messages, 0);
+            let mut normalized = *new_sample;
+            normalized.participation_avoided_polls = 0;
+            assert_eq!(*old_sample, normalized);
+        }
+        assert_eq!(old.2[0], 129 * 1025);
+        assert_eq!(new.2[0], 1025);
+        // This is NOT a visible-first priority fix: delivery remains FIFO at
+        // poll 129 under the identical deterministic time-expiry oracle.
+    }
+
+    #[test]
+    fn completion_preparation_keeps_dimensions_preview_terminal_and_stale_source_order() {
+        let run = |eager| {
+            let _probe = Probe::enter(eager, None);
+            let mut doc = fixture();
+            let (tx, rx) = std::sync::mpsc::sync_channel(128);
+            tx.send(PendingImageResult::Dimensions {
+                node_id: 1025, path: vec![1023], target: PendingImageTarget::Element,
+                url: "memory:hero".into(), width: 20, height: 10,
+            }).unwrap();
+            tx.send(image(true, "memory:hero", 1)).unwrap();
+            tx.send(image(false, "memory:hero", 2)).unwrap();
+            tx.send(image(false, "memory:stale", 3)).unwrap();
+            drop(tx);
+            doc.pending_images = Some(rx);
+            let mut results = Vec::new();
+            for expected in [None, Some(1), Some(2), Some(2)] {
+                results.push(doc.poll_pending_images_budgeted(1, Duration::ZERO));
+                assert_eq!(doc.root.children[1023].image_data.as_ref().map(|data| data[0]), expected);
+            }
+            (results, WORK.with(Cell::get))
+        };
+        let old = run(true);
+        let new = run(false);
+        assert_eq!(old, new, "genuine resource messages retain all existing preparation/order");
+    }
+
+    #[test]
+    fn mixed_batch_defers_once_and_ignored_failures_preserve_errors() {
+        let run = |eager| {
+            let _probe = Probe::enter(eager, None);
+            let mut doc = fixture();
+            let (tx, rx) = std::sync::mpsc::sync_channel(128);
+            tx.send(PendingImageResult::Dimensions { node_id: 2, path: vec![0],
+                target: PendingImageTarget::Mask, url: "memory:mask".into(), width: 20, height: 10 }).unwrap();
+            tx.send(PendingImageResult::Failed { node_id: 2, path: vec![0],
+                target: PendingImageTarget::Background, url: "memory:bg".into(), error: "decode failed".into() }).unwrap();
+            tx.send(image(false, "memory:hero", 9)).unwrap();
+            drop(tx);
+            doc.pending_images = Some(rx);
+            let mut evidence = Some(ImagePollEvidence::default());
+            let poll = doc.poll_pending_images_budgeted_inner(64, Duration::ZERO, &mut evidence);
+            let evidence = evidence.unwrap();
+            assert_eq!(evidence.participation_free_dimension_messages, 1);
+            assert_eq!(evidence.participation_free_failure_messages, 1);
+            assert_eq!(evidence.participation_avoided_polls, 0);
+            assert!(poll.loaded_any);
+            assert_eq!(doc.image_load_errors.len(), 1);
+            assert_eq!(doc.root.children[1023].image_data.as_ref().unwrap()[0], 9);
+            assert_eq!(WORK.with(Cell::get)[0], 1025, "one shared map for the batch");
+            (poll, doc.image_load_errors)
+        };
+        assert_eq!(run(true), run(false));
+    }
+
+    #[test]
+    fn participation_mix_evidence_counts_failure_only_and_merges_without_empty_poll_credit() {
+        let _probe = Probe::enter(false, None);
+        let mut doc = fixture();
+        let (tx, rx) = std::sync::mpsc::sync_channel(128);
+        tx.send(PendingImageResult::Failed { node_id: 2, path: vec![0],
+            target: PendingImageTarget::Background, url: "memory:bg".into(),
+            error: "decode failed".into() }).unwrap();
+        drop(tx);
+        doc.pending_images = Some(rx);
+        let mut evidence = Some(ImagePollEvidence::default());
+        doc.poll_pending_images_budgeted_inner(64, Duration::ZERO, &mut evidence);
+        let mut merged = evidence.unwrap();
+        assert_eq!(merged.processed, 1);
+        assert_eq!(merged.participation_free_dimension_messages, 0);
+        assert_eq!(merged.participation_free_failure_messages, 1);
+        assert_eq!(merged.participation_avoided_polls, 1);
+        assert_eq!(WORK.with(Cell::get), [0; 3]);
+        assert_eq!(doc.image_load_errors.len(), 1);
+
+        let mut empty = Some(ImagePollEvidence::default());
+        doc.poll_pending_images_budgeted_inner(64, Duration::ZERO, &mut empty);
+        assert_eq!(empty.unwrap().participation_avoided_polls, 0);
+        merged.merge(empty.unwrap());
+        merged.merge(evidence.unwrap());
+        assert_eq!(merged.participation_free_failure_messages, 2);
+        assert_eq!(merged.participation_avoided_polls, 2);
+        assert_eq!(merged.polls, 3);
+    }
+}
+
+#[cfg(test)]
+mod image_poll_evidence_tests {
+    use super::*;
+
+    struct Expiry(Option<bool>);
+    impl Expiry {
+        fn new(expired: bool) -> Self {
+            Self(IMAGE_POLL_EXPIRY_TEST.with(|value| value.replace(Some(expired))))
+        }
+    }
+    impl Drop for Expiry {
+        fn drop(&mut self) { IMAGE_POLL_EXPIRY_TEST.with(|value| value.set(self.0)); }
+    }
+
+    fn fixture(count: usize, in_flight: usize, connected: bool)
+        -> (Document, Option<std::sync::mpsc::Sender<PendingImageResult>>) {
+        let mut doc = Document::new();
+        let (tx, rx) = std::sync::mpsc::channel();
+        for i in 0..count {
+            let mut node = WebCore::new("img");
+            node.resolved_src = "memory:image".into();
+            node.attributes.insert("src", "memory:image");
+            doc.root.children.push(node);
+            tx.send(PendingImageResult::Dimensions { node_id: 0, path: vec![i],
+                target: PendingImageTarget::Element, url: "memory:image".into(),
+                width: 20 + i as u32, height: 10 }).unwrap();
+        }
+        doc.pending_images = Some(rx);
+        doc.images_in_flight.store(in_flight, std::sync::atomic::Ordering::Release);
+        let sender = connected.then_some(tx);
+        (doc, sender)
+    }
+
+    fn remaining(doc: &Document) -> Vec<u32> {
+        let Some(rx) = &doc.pending_images else { return Vec::new(); };
+        rx.try_iter().map(|result| match result {
+            PendingImageResult::Dimensions { width, .. } => width,
+            _ => panic!("unexpected fixture result"),
+        }).collect()
+    }
+
+    fn geometry(doc: &Document) -> Vec<(u32, u32, bool, bool, bool)> {
+        doc.root.children.iter().map(|node| (node.image_width, node.image_height,
+            node.layout.layout_dirty, node.layout.intrinsic_dirty,
+            node.has_dirty_layout_descendant)).collect()
+    }
+
+    #[test]
+    fn image_poll_evidence_all_seven_exits_preserve_results_queue_and_clock_calls() {
+        // stop, messages, max_items, in_flight, connected, expired, has_receiver
+        for (stop, messages, limit, in_flight, connected, expired, receiver) in [
+            (ImagePollStop::NoReceiver, 0, 64, 0, true, false, false),
+            (ImagePollStop::ZeroLimit, 3, 0, 1, true, false, true),
+            (ImagePollStop::CountLimit, 3, 1, 1, true, false, true),
+            (ImagePollStop::TimeLimit, 3, 64, 1, true, true, true),
+            (ImagePollStop::EmptyWaiting, 3, 64, 1, true, false, true),
+            (ImagePollStop::EmptyComplete, 3, 64, 0, true, false, true),
+            (ImagePollStop::Disconnected, 3, 64, 0, false, false, true),
+        ] {
+            let _expiry = Expiry::new(expired);
+            let (mut actual, _sender) = fixture(messages, in_flight, connected);
+            let (mut reference, _reference_sender) = fixture(messages, in_flight, connected);
+            if !receiver { actual.pending_images = None; reference.pending_images = None; }
+            let mut evidence = Some(ImagePollEvidence::default());
+            IMAGE_POLL_EXPIRY_READS.with(|reads| reads.set(0));
+            let a = actual.poll_pending_images_budgeted_inner(limit,
+                std::time::Duration::from_secs(1), &mut evidence);
+            let a_reads = IMAGE_POLL_EXPIRY_READS.with(|reads| reads.replace(0));
+            let b = reference.poll_pending_images_budgeted_inner(limit,
+                std::time::Duration::from_secs(1), &mut None);
+            let b_reads = IMAGE_POLL_EXPIRY_READS.with(|reads| reads.replace(0));
+            assert_eq!(a, b, "stop={stop:?}");
+            assert_eq!(geometry(&actual), geometry(&reference), "stop={stop:?}");
+            assert_eq!(actual.pending_images.is_some(), reference.pending_images.is_some());
+            assert_eq!(remaining(&actual), remaining(&reference), "stop={stop:?}");
+            assert_eq!(a_reads, b_reads, "diagnostics must add no clock evaluations");
+            let evidence = evidence.unwrap();
+            assert_eq!(evidence.stop, stop);
+            let processed = match stop {
+                ImagePollStop::NoReceiver | ImagePollStop::ZeroLimit => 0,
+                ImagePollStop::CountLimit | ImagePollStop::TimeLimit => 1,
+                _ => messages,
+            };
+            assert_eq!(evidence.processed, processed);
+            assert_eq!(evidence.dimension_messages, processed);
+            assert_eq!(evidence.natural_changed_copies, processed);
+            assert_eq!(evidence.relayout_polls, usize::from(a.needs_relayout));
+        }
+    }
+
+    #[test]
+    fn image_poll_evidence_final_send_between_empty_and_zero_recheck_is_not_lost() {
+        use std::sync::{Arc, atomic::{AtomicUsize, Ordering}};
+        fn run(measure: bool) -> (PendingImagePoll, Vec<(u32, u32, bool, bool, bool)>,
+            bool, Option<ImagePollEvidence>, usize) {
+            let _expiry = Expiry::new(false);
+            let (mut doc, sender) = fixture(0, 1, true);
+            let mut node = WebCore::new("img");
+            node.resolved_src = "memory:image".into();
+            node.attributes.insert("src", "memory:image");
+            doc.root.children.push(node);
+            let tx = sender.as_ref().unwrap().clone();
+            let in_flight = doc.images_in_flight.clone();
+            let calls = Arc::new(AtomicUsize::new(0));
+            let observed = calls.clone();
+            struct ClearHook;
+            impl Drop for ClearHook {
+                fn drop(&mut self) {
+                    IMAGE_POLL_FIRST_EMPTY_TEST.with(|hook| hook.borrow_mut().take());
+                }
+            }
+            let _clear = ClearHook;
+            IMAGE_POLL_FIRST_EMPTY_TEST.with(|hook| *hook.borrow_mut() = Some(Box::new(move || {
+                observed.fetch_add(1, Ordering::Relaxed);
+                // Match production ordering: send BEFORE decrementing in-flight.
+                tx.send(PendingImageResult::Dimensions { node_id: 0, path: vec![0],
+                    target: PendingImageTarget::Element, url: "memory:image".into(),
+                    width: 31, height: 17 }).unwrap();
+                in_flight.store(0, Ordering::Release);
+            })));
+            let mut evidence = measure.then(ImagePollEvidence::default);
+            let poll = doc.poll_pending_images_budgeted_inner(64,
+                std::time::Duration::from_secs(1), &mut evidence);
+            assert_eq!(doc.root.children[0].image_width, 31);
+            assert_eq!(doc.root.children[0].image_height, 17);
+            assert!(IMAGE_POLL_FIRST_EMPTY_TEST.with(|hook| hook.borrow().is_none()));
+            (poll, geometry(&doc), doc.pending_images.is_some(), evidence, calls.load(Ordering::Relaxed))
+        }
+        let (a, ga, rx_a, evidence, calls_a) = run(true);
+        let (b, gb, rx_b, none, calls_b) = run(false);
+        assert_eq!(a, b);
+        assert_eq!(ga, gb);
+        assert!(!rx_a && !rx_b);
+        assert_eq!((calls_a, calls_b), (1, 1));
+        assert!(none.is_none());
+        let evidence = evidence.unwrap();
+        assert_eq!(evidence.stop, ImagePollStop::EmptyComplete);
+        assert_eq!(evidence.processed, 1);
+        assert_eq!(evidence.dimension_messages, 1);
+        assert_eq!(evidence.natural_changed_copies, 1);
+    }
+
+    #[test]
+    fn image_poll_evidence_count_budget_short_circuits_original_clock_site() {
+        let _expiry = Expiry::new(true);
+        let (mut doc, _sender) = fixture(3, 1, true);
+        IMAGE_POLL_EXPIRY_READS.with(|reads| reads.set(0));
+        let mut evidence = Some(ImagePollEvidence::default());
+        doc.poll_pending_images_budgeted_inner(1, std::time::Duration::from_secs(1), &mut evidence);
+        assert_eq!(evidence.unwrap().stop, ImagePollStop::CountLimit);
+        assert_eq!(IMAGE_POLL_EXPIRY_READS.with(|reads| reads.get()), 0);
+        assert_eq!(remaining(&doc), vec![21, 22]);
+
+        let (mut doc, _sender) = fixture(3, 1, true);
+        let mut evidence = Some(ImagePollEvidence::default());
+        doc.poll_pending_images_budgeted_inner(64, std::time::Duration::ZERO, &mut evidence);
+        assert_eq!(evidence.unwrap().stop, ImagePollStop::EmptyWaiting);
+        assert_eq!(IMAGE_POLL_EXPIRY_READS.with(|reads| reads.get()), 0,
+            "zero duration must retain the canonical unlimited-time meaning");
+    }
+
+    #[test]
+    fn image_poll_evidence_ready_65_results_stop_at_64_without_drain_probe() {
+        let _expiry = Expiry::new(false);
+        let (mut doc, _sender) = fixture(65, 0, true);
+        let mut first = Some(ImagePollEvidence::default());
+        doc.poll_pending_images_budgeted_inner(64, std::time::Duration::from_secs(1), &mut first);
+        let first = first.unwrap();
+        assert_eq!(first.stop, ImagePollStop::CountLimit);
+        assert_eq!(first.processed, 64);
+        assert_eq!(first.natural_changed_copies, 64);
+        assert_eq!(doc.root.children[64].image_width, 0);
+        let mut second = Some(ImagePollEvidence::default());
+        doc.poll_pending_images_budgeted_inner(64, std::time::Duration::from_secs(1), &mut second);
+        let second = second.unwrap();
+        assert_eq!(second.processed, 1);
+        assert_eq!(second.stop, ImagePollStop::EmptyComplete);
+        assert_eq!(doc.root.children[64].image_width, 84);
+        let mut merged = first;
+        merged.merge(second);
+        assert_eq!(merged.processed, 65);
+        assert_eq!(merged.dimension_messages, 65);
+        assert_eq!(merged.natural_changed_copies, 65);
+        assert_eq!(merged.polls, 2);
+        assert_eq!(merged.stop, ImagePollStop::EmptyComplete);
+    }
+
+    #[test]
+    fn image_poll_evidence_equal_and_stale_dimensions_do_not_claim_changes() {
+        let _expiry = Expiry::new(false);
+        let (mut doc, _sender) = fixture(0, 1, true);
+        let mut node = WebCore::new("img");
+        node.resolved_src = "memory:image".into();
+        node.image_width = 20; node.image_height = 10;
+        doc.root.children.push(node);
+        let (tx, rx) = std::sync::mpsc::channel();
+        for (url, width) in [("memory:image", 20), ("memory:obsolete", 999)] {
+            tx.send(PendingImageResult::Dimensions { node_id: 0, path: vec![0],
+                target: PendingImageTarget::Element, url: url.into(), width, height: 10 }).unwrap();
+        }
+        doc.pending_images = Some(rx);
+        let mut evidence = Some(ImagePollEvidence::default());
+        let poll = doc.poll_pending_images_budgeted_inner(64,
+            std::time::Duration::ZERO, &mut evidence);
+        let evidence = evidence.unwrap();
+        assert_eq!(evidence.dimension_messages, 2);
+        assert_eq!(evidence.natural_changed_copies, 0);
+        assert!(!poll.needs_relayout);
+        assert_eq!(doc.root.children[0].image_width, 20);
+    }
+}
+
 fn element_image_result_is_current(
     node: &WebCore,
     url: &str,
     base_url: &str,
     fallback: bool,
 ) -> bool {
+    if node.generated_content_image {
+        return !fallback && node.attributes.get("src").is_some_and(|source|
+            !source.is_empty()
+                && (source == url || crate::html::resolve_url(source, base_url) == url));
+    }
     if !fallback && !node.resolved_src.is_empty() {
         return node.resolved_src == url;
     }
     crate::html::image_fallback_source(node)
-        .is_none_or(|source| crate::html::resolve_url(source, base_url) == url)
+        .is_some_and(|source| crate::html::resolve_url(source, base_url) == url)
+}
+
+fn element_image_intrinsic_size_controls_layout(node: &WebCore) -> bool {
+    node.style.width.is_auto()
+        || node.style.height.is_auto()
+        // Percentages can have a definite final layout basis while ancestor
+        // intrinsic measurement still depends on this image's natural size.
+        || node.style.width.has_percentage()
+        || node.style.height.has_percentage()
 }
 
 fn union_rect(a: Rect, b: Rect) -> Rect {
@@ -41,6 +649,8 @@ fn for_each_webcore_mut_by_id(
     id: u32,
     f: &mut impl FnMut(&mut WebCore),
 ) -> bool {
+    #[cfg(test)]
+    image_indexed_target_tests::record_fallback_visit();
     let mut found = false;
     if node.node_id == id {
         f(node);
@@ -59,8 +669,10 @@ fn for_each_webcore_mut_by_id(
 
 fn update_image_target_in_root(
     root: &mut WebCore,
+    node_index: &HashMap<u32, Vec<u32>>,
     node_id: u32,
     path: &[usize],
+    participation: &RenderedResourceParticipation,
     update: &mut impl FnMut(&mut WebCore),
 ) -> bool {
     if node_id == 0 {
@@ -70,17 +682,245 @@ fn update_image_target_in_root(
         } else {
             false
         }
-    } else if let Some(node) = find_node_by_path_mut(root, path)
-        && node.node_id == node_id
-    {
-        update(node);
-        true
     } else {
+        if !participation.has_multiple_copies(node_id) {
+            if let Some(node) = find_node_by_path_mut(root, path)
+                && node.node_id == node_id
+            {
+                update(node);
+                return true;
+            }
+            let use_index = true;
+            #[cfg(test)]
+            let use_index = use_index && !image_indexed_target_tests::reference_enabled();
+            if use_index && Document::indexed_box_by_id(root, node_index, node_id).is_some() {
+                // The existing validator authenticates every step and the ID.
+                // No mutation/callback occurs before following that same path.
+                let mut node = &mut *root;
+                for &step in &node_index[&node_id] {
+                    node = &mut node.children[step as usize];
+                }
+                #[cfg(test)]
+                image_indexed_target_tests::record_indexed_hit();
+                update(node);
+                return true;
+            }
+        }
+        // A verified path alone is not proof of uniqueness: projected shadow
+        // copies retain the same identity and must all receive the result.
         for_each_webcore_mut_by_id(root, node_id, update)
     }
 }
 
+#[cfg(test)]
+mod image_indexed_target_tests {
+    use super::*;
+    thread_local! {
+        static REFERENCE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+        static ACTIVE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+        // Actual all-copies recursive visits, authenticated indexed updates.
+        static WORK: std::cell::Cell<[usize; 2]> = const { std::cell::Cell::new([0; 2]) };
+    }
+    pub(super) fn reference_enabled() -> bool { REFERENCE.with(|flag| flag.get()) }
+    fn record(index: usize) {
+        if ACTIVE.with(|flag| flag.get()) {
+            WORK.with(|work| { let mut counts = work.get(); counts[index] += 1; work.set(counts); });
+        }
+    }
+    pub(super) fn record_fallback_visit() { record(0); }
+    pub(super) fn record_indexed_hit() { record(1); }
+    fn reference<R>(old: bool, run: impl FnOnce() -> R) -> (R, [usize; 2]) {
+        struct Restore(bool, bool, [usize; 2]);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                REFERENCE.with(|flag| flag.set(self.0));
+                ACTIVE.with(|flag| flag.set(self.1));
+                WORK.with(|work| work.set(self.2));
+            }
+        }
+        let _restore = Restore(REFERENCE.with(|flag| flag.replace(old)),
+            ACTIVE.with(|flag| flag.replace(true)), WORK.with(|work| work.replace([0; 2])));
+        let result = run();
+        (result, WORK.with(|work| work.get()))
+    }
+    fn image(id: u32) -> WebCore {
+        let mut node = WebCore::new("img"); node.node_id = id;
+        node.resolved_src = "memory:current".into();
+        node.attributes.insert("src", "memory:current");
+        node
+    }
+    fn snapshot(node: &WebCore, out: &mut Vec<String>) {
+        let mut layout = node.layout.clone(); layout.inline_input_key = 0;
+        out.push(format!("{}:{}:{:?}:{:?}:{:?}:{layout:?}", node.node_id, node.tag,
+            (node.image_width, node.image_height, node.image_data_width, node.image_data_height),
+            node.image_data, node.style));
+        if let Some(shadow) = &node.shadow_root {
+            for child in &shadow.children { snapshot(child, out); }
+        }
+        for child in &node.children { snapshot(child, out); }
+    }
+    fn parity(a: &[String], b: &[String], label: &str) {
+        assert_eq!(a.len(), b.len());
+        for (index, (a, b)) in a.iter().zip(b).enumerate() {
+            if a != b {
+                let at = a.chars().zip(b.chars()).take_while(|(a, b)| a == b).count();
+                let a: String = a.chars().skip(at.saturating_sub(80)).take(240).collect();
+                let b: String = b.chars().skip(at.saturating_sub(80)).take(240).collect();
+                panic!("{label}: first node={index}, character={at}, actual={a:?}, old={b:?}");
+            }
+        }
+    }
+    fn routed(mut doc: Document, id: u32, path: &[usize], old: bool)
+        -> ((bool, Vec<String>, Vec<String>), [usize; 2])
+    {
+        let participation = RenderedResourceParticipation::collect(&doc.root);
+        reference(old, || {
+            let mut calls = Vec::new();
+            let found = update_image_target_in_root(&mut doc.root, &doc.node_index,
+                id, path, &participation, &mut |node| {
+                    calls.push(format!("{}:{}", node.node_id, node.attributes.get("data-copy").map(String::as_str).unwrap_or("single")));
+                    node.image_width = 23; node.image_height = 17;
+                });
+            let mut state = Vec::new(); snapshot(&doc.root, &mut state);
+            (found, calls, state)
+        })
+    }
+    #[test]
+    fn image_indexed_target_unique_stale_request_removes_whole_tree_fallback() {
+        let fixture = || {
+            let mut doc = Document::new(); doc.root.node_id = 1;
+            for i in 0..1024 {
+                let mut child = WebCore::new("div"); child.node_id = 100 + i;
+                doc.root.children.push(child);
+            }
+            let mut wrapper = WebCore::new("div"); wrapper.node_id = 0;
+            wrapper.children.push(image(9000));
+            doc.root.children.push(wrapper);
+            doc.rebuild_node_index(); doc
+        };
+        // The old request points at the now-inserted anonymous wrapper.
+        let (actual, work) = routed(fixture(), 9000, &[1024], false);
+        let (expected, old_work) = routed(fixture(), 9000, &[1024], true);
+        assert_eq!(actual, expected);
+        assert_eq!(work, [0, 1]);
+        assert_eq!(old_work, [1027, 0]);
+        assert_eq!(actual.1.len(), 1);
+    }
+    #[test]
+    fn image_indexed_target_root_path_shadow_duplicates_and_stale_index_match_old() {
+        for case in 0..9 {
+            let fixture = || {
+                let mut doc = Document::new(); doc.root.node_id = 1;
+                let mut target = image(42);
+                if case == 0 { doc.root = target; }
+                else if case == 3 || case == 4 {
+                    let mut host = WebCore::new("div"); host.node_id = 2;
+                    host.attach_shadow(ShadowMode::Open, "");
+                    target.attributes.insert("data-copy", "shadow");
+                    host.shadow_root.as_mut().unwrap().children.push(target);
+                    if case == 4 {
+                        let mut source = image(42); source.attributes.insert("data-copy", "light");
+                        host.children.push(source);
+                    }
+                    doc.root.children.push(host);
+                } else {
+                    if case == 6 { target.node_id = 0; }
+                    if case == 8 { target.node_id = 44; }
+                    doc.root.children.push(target);
+                    let mut wrong = WebCore::new("div"); wrong.node_id = 43;
+                    doc.root.children.push(wrong);
+                }
+                doc.rebuild_node_index();
+                if case == 2 { doc.node_index.insert(42, vec![1]); }
+                if case == 5 { doc.node_index.clear(); }
+                if case == 7 { doc.node_index.insert(42, vec![u32::MAX]); }
+                doc
+            };
+            let id = if case == 6 { 0 } else { 42 };
+            let path: &[usize] = if case == 1 || case == 6 { &[0] } else { &[9, 9] };
+            let (actual, work) = routed(fixture(), id, path, false);
+            let (expected, old_work) = routed(fixture(), id, path, true);
+            assert_eq!(actual, expected, "routing case={case}");
+            assert_eq!(actual.0, case != 8);
+            if case == 0 { assert_eq!(work, [0, 1]); assert_eq!(old_work, [1, 0]); }
+            else { assert_eq!(work, old_work, "case={case} must retain original path/fallback"); }
+            if case == 4 {
+                assert_eq!(actual.1, vec!["42:shadow", "42:light"], "all copies and order preserved even with a valid light index");
+            }
+        }
+    }
+    #[test]
+    fn image_indexed_target_late_sizes_pixels_and_stale_sources_match_reference() {
+        const URL: &str = "memory:current";
+        for scale in [1.0, 2.0] {
+            let run = |old| {
+                let mut renderer = crate::Renderer::from_font_system(
+                    crate::layout::inline_layout::cache_test_font_system(false));
+                let mut doc = crate::parse_html("<!doctype html><style>body{margin:0}#host{display:block}img{display:block}#after{height:8px;background:#246}</style><div id=host><img id=image src='memory:current'></div><div id=after></div>");
+                {
+                    let engine = renderer.layout_engine(); engine.viewport_h = 160.0; engine.scale = scale;
+                    engine.layout(&mut doc, 400.0);
+                }
+                let id = doc.get_element_by_id("image").unwrap();
+                let mut request_path = Vec::new();
+                assert!(find_child_path_by_id(&doc.root, id, &mut request_path));
+                let host = doc.get_element_by_id("host").unwrap();
+                let host = doc.get_box_by_id_mut(host).unwrap();
+                let mut wrapper = WebCore::new("div"); wrapper.node_id = 0;
+                wrapper.style = host.style.clone();
+                wrapper.children = std::mem::take(&mut host.children);
+                host.children.push(wrapper);
+                doc.rebuild_node_index();
+                crate::css::cascade::mark_layout_subtree_dirty(&mut doc.root);
+                renderer.layout_engine().layout_no_cascade(&mut doc, 400.0);
+                assert_ne!(find_node_by_path_mut(&mut doc.root, &request_path).unwrap().node_id, id);
+                doc.get_box_by_id_mut(id).unwrap().resolved_src = URL.into();
+                let (tx, rx) = std::sync::mpsc::channel(); doc.pending_images = Some(rx);
+                doc.images_in_flight.store(1, std::sync::atomic::Ordering::Release);
+                let (results, work) = reference(old, || {
+                    let mut results = Vec::new();
+                    for stage in 0..4 {
+                        let viewport = if stage == 0 { 400.0 } else { 240.0 };
+                        let url = if stage < 2 { URL } else { "memory:obsolete" };
+                        let result = if stage % 2 == 0 {
+                            PendingImageResult::Dimensions { node_id: id, path: request_path.clone(),
+                                target: PendingImageTarget::Element, url: url.into(), width: 20, height: 10 }
+                        } else {
+                            PendingImageResult::Loaded { node_id: id, path: request_path.clone(),
+                                target: PendingImageTarget::Element, url: url.into(),
+                                decoded: crate::html::DecodedImage::Raster(
+                                    std::sync::Arc::new(vec![127; 24 * 14 * 4]), 24, 14) }
+                        };
+                        tx.send(result).unwrap();
+                        let poll = doc.poll_pending_images_budgeted(1, std::time::Duration::ZERO);
+                        assert_eq!(poll.needs_relayout, stage < 2, "stage={stage}");
+                        if poll.needs_relayout { renderer.layout_engine().layout_no_cascade(&mut doc, viewport); }
+                        let mut pixels = tiny_skia::Pixmap::new((viewport * scale) as u32, (160.0 * scale) as u32).unwrap();
+                        renderer.invalidate_display_list(); renderer.render(&mut doc, &mut pixels, scale);
+                        let mut state = Vec::new(); snapshot(&doc.root, &mut state);
+                        results.push((poll, state, pixels.data().to_vec()));
+                    }
+                    results
+                });
+                (results, work)
+            };
+            let (actual, work) = run(false); let (expected, old_work) = run(true);
+            assert_eq!(work, [0, 4]); assert!(old_work[0] > 0); assert_eq!(old_work[1], 0);
+            for (stage, (a, b)) in actual.iter().zip(&expected).enumerate() {
+                assert_eq!(a.0, b.0, "poll stage={stage}");
+                parity(&a.1, &b.1, &format!("DPR={scale}/stage={stage}"));
+                assert!(a.2 == b.2, "DPR={scale}/stage={stage}: first pixel {:?}",
+                    a.2.chunks_exact(4).zip(b.2.chunks_exact(4)).enumerate().find(|(_, (a, b))| a != b));
+            }
+            parity(&actual[1].1, &actual[2].1, "stale dimensions preserve committed state");
+            parity(&actual[1].1, &actual[3].1, "stale loaded payload preserves committed state");
+        }
+    }
+}
+
 fn find_child_path_by_id(node: &WebCore, id: u32, path: &mut Vec<usize>) -> bool {
+    #[cfg(test)]
+    image_dirty_path_tests::record_visit(0);
     if node.node_id == id {
         return true;
     }
@@ -94,21 +934,353 @@ fn find_child_path_by_id(node: &WebCore, id: u32, path: &mut Vec<usize>) -> bool
     false
 }
 
-fn mark_image_layout_path_dirty(root: &mut WebCore, node_id: u32, path: &[usize]) {
+fn mark_image_layout_path_dirty(
+    root: &mut WebCore,
+    node_index: &HashMap<u32, Vec<u32>>,
+    participation: &RenderedResourceParticipation,
+    node_id: u32,
+    path: &[usize],
+) -> bool {
+    fn refresh_marker_path(node: &mut WebCore, path: &[usize]) -> bool {
+        let mut changed = false;
+        if let Some((&index, rest)) = path.split_first()
+            && let Some(child) = node.children.get_mut(index)
+        {
+            changed |= refresh_marker_path(child, rest);
+        }
+        if node.style.display == Display::ListItem
+            && !node.style.list_style_image.is_empty()
+        {
+            changed |= crate::css::cascade::sync_inside_text_marker(node);
+        }
+        changed
+    }
+
+    fn mark_and_refresh_marker(root: &mut WebCore, path: &[usize]) -> bool {
+        mark_layout_path_dirty(root, path);
+        // Image completion changes marker contents without requiring a cascade.
+        // Walk the known path once, refreshing ancestors bottom-up so marker
+        // child replacement cannot invalidate an outstanding descendant path.
+        refresh_marker_path(root, path)
+    }
     if node_id == 0 || find_node_by_path_mut(root, path).is_some_and(|node| node.node_id == node_id)
     {
-        mark_layout_path_dirty(root, path);
+        mark_and_refresh_marker(root, path)
     } else {
+        let use_index = true;
+        #[cfg(test)]
+        let use_index = use_index && !image_dirty_path_tests::reference_enabled()
+            && !image_indexed_target_tests::reference_enabled();
+        if use_index && !participation.has_multiple_copies(node_id)
+            && Document::indexed_box_by_id(root, node_index, node_id).is_some()
+        {
+            let current_path: Vec<usize> = node_index[&node_id].iter().map(|&step| step as usize).collect();
+            return mark_and_refresh_marker(root, &current_path);
+        }
         let mut current_path = Vec::new();
         if find_child_path_by_id(root, node_id, &mut current_path) {
-            mark_layout_path_dirty(root, &current_path);
+            mark_and_refresh_marker(root, &current_path)
         } else {
             mark_layout_node_dirty(root);
+            false
         }
     }
 }
 
+#[cfg(test)]
+mod image_dirty_path_tests {
+    use super::*;
+    thread_local! {
+        static REFERENCE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+        static ACTIVE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+        static WORK: std::cell::Cell<[usize; 2]> = const { std::cell::Cell::new([0; 2]) };
+    }
+    pub(super) fn reference_enabled() -> bool { REFERENCE.with(|flag| flag.get()) }
+    pub(super) fn record_visit(index: usize) {
+        if ACTIVE.with(|flag| flag.get()) {
+            WORK.with(|work| { let mut counts = work.get(); counts[index] += 1; work.set(counts); });
+        }
+    }
+    fn measured<R>(old: bool, run: impl FnOnce() -> R) -> (R, [usize; 2]) {
+        struct Restore(bool, bool, [usize; 2]);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                REFERENCE.with(|flag| flag.set(self.0));
+                ACTIVE.with(|flag| flag.set(self.1));
+                WORK.with(|work| work.set(self.2));
+            }
+        }
+        let _restore = Restore(REFERENCE.with(|flag| flag.replace(old)),
+            ACTIVE.with(|flag| flag.replace(true)), WORK.with(|work| work.replace([0; 2])));
+        let result = run();
+        (result, WORK.with(|work| work.get()))
+    }
+    fn node(tag: &str, id: u32) -> WebCore {
+        let mut node = WebCore::new(tag); node.node_id = id; node
+    }
+    fn clean(node: &mut WebCore) {
+        node.layout.layout_dirty = false;
+        node.layout.intrinsic_dirty = false;
+        node.layout.paint_dirty = false;
+        node.layout.cached_intrinsic_w.set(17.0);
+        node.has_dirty_layout_descendant = false;
+        if let Some(shadow) = node.shadow_root.as_mut() {
+            for child in &mut shadow.children { clean(child); }
+        }
+        for child in &mut node.children { clean(child); }
+    }
+    fn snapshot(node: &WebCore, out: &mut Vec<String>) {
+        out.push(format!("{}:{}:{:?}:{:?}:{:?}:{:?}:{:?}", node.node_id, node.tag,
+            node.text, node.style, node.layout, node.has_dirty_layout_descendant,
+            node.children.iter().map(|child| child.node_id).collect::<Vec<_>>()));
+        if let Some(shadow) = &node.shadow_root {
+            out.push("shadow".into());
+            for child in &shadow.children { snapshot(child, out); }
+        }
+        for child in &node.children { snapshot(child, out); }
+    }
+    fn clone_with_index(doc: &Document) -> Document {
+        let mut cloned = doc.clone();
+        cloned.node_index = doc.node_index.clone();
+        cloned
+    }
+    fn run(mut doc: Document, id: u32, path: &[usize], old: bool)
+        -> (Vec<String>, [usize; 2])
+    {
+        let participation = RenderedResourceParticipation::collect(&doc.root);
+        let (_, work) = measured(old, || mark_image_layout_path_dirty(
+            &mut doc.root, &doc.node_index, &participation, id, path));
+        let mut state = Vec::new(); snapshot(&doc.root, &mut state);
+        (state, work)
+    }
+
+    #[test]
+    fn image_dirty_path_verified_index_skips_large_prefix_and_preserves_marker_refresh() {
+        let mut doc = Document::new(); doc.root.node_id = 1;
+        for id in 100..1124 { doc.root.children.push(node("div", id)); }
+        let mut item = node("li", 2);
+        let style = std::sync::Arc::make_mut(&mut item.style);
+        style.display = Display::ListItem;
+        style.list_style_position = ListStylePosition::Inside;
+        style.list_style_image = "memory:marker".into();
+        style.marker_content = "fresh".into();
+        let mut marker_style = ComputedStyle::default();
+        marker_style.rare_mut().content = "'fresh'".into();
+        style.marker_style = Some(Box::new(marker_style));
+        let mut wrapper = node("div", 0); wrapper.children.push(node("img", 42));
+        let mut marker = node("::marker", 3); marker.text = "old".into();
+        item.children = vec![wrapper, marker];
+        doc.root.children.push(item); doc.rebuild_node_index(); clean(&mut doc.root);
+        let mut actual = clone_with_index(&doc); let mut expected = doc;
+        let participation = RenderedResourceParticipation::collect(&actual.root);
+        let reference_participation = RenderedResourceParticipation::collect(&expected.root);
+        let (_, new_work) = measured(false, || mark_image_layout_path_dirty(
+            &mut actual.root, &actual.node_index, &participation, 42, &[1024]));
+        let (_, old_work) = measured(true, || mark_image_layout_path_dirty(
+            &mut expected.root, &expected.node_index, &reference_participation, 42, &[1024]));
+        let mut a = Vec::new(); let mut b = Vec::new();
+        snapshot(&actual.root, &mut a); snapshot(&expected.root, &mut b);
+        assert_eq!(a, b);
+        assert_eq!(old_work, [1028, 0]);
+        assert_eq!(new_work, [0, 4]); // root, list item, anonymous wrapper, img
+        let item = &actual.root.children[1024];
+        assert_eq!(item.children[0].tag, "::marker");
+        assert_eq!(item.children[0].node_id, 3);
+        assert_eq!(item.children[0].text, "fresh");
+        assert!(item.children[1].children[0].layout.layout_dirty);
+        assert!(actual.root.has_dirty_layout_descendant);
+        assert!(!actual.root.children[0].layout.intrinsic_dirty);
+        // Marker reordering invalidates the old index. Revalidate and fall back
+        // rather than trusting the previous message's authenticated path.
+        assert!(Document::indexed_box_by_id(&actual.root, &actual.node_index, 42).is_none());
+        let (a, work) = run(actual, 42, &[1024], false);
+        let (b, old_work) = run(expected, 42, &[1024], true);
+        assert_eq!(a, b);
+        assert_eq!(work, [1029, 3]);
+        assert_eq!(old_work, [1029, 0]);
+    }
+
+    #[test]
+    fn image_dirty_path_duplicate_shadow_raw_index_zero_and_root_match_legacy() {
+        for case in 0..13 {
+            let mut doc = Document::new(); doc.root.node_id = 1;
+            doc.root.children = vec![node("img", 42), node("div", 43)];
+            if case == 0 { doc.root = node("img", 42); }
+            if case == 2 || case == 3 {
+                doc.root.children.push(node("img", 42));
+            }
+            if case == 4 || case == 5 {
+                let mut host = node("div", 44); host.attach_shadow(ShadowMode::Open, "");
+                host.shadow_root.as_mut().unwrap().children.push(node("img", 42));
+                doc.root.children = vec![host];
+                if case == 5 { doc.root.children.push(node("img", 42)); }
+            }
+            if case == 9 { doc.root.children[0].node_id = 0; }
+            if case == 10 { doc.root.children[0].node_id = 99; }
+            if case == 12 { doc.root.node_id = 42; }
+            doc.rebuild_node_index();
+            if case == 2 || case == 3 { doc.node_index.insert(42, vec![2]); }
+            if case == 6 { doc.node_index.insert(42, vec![1]); }
+            if case == 7 { doc.node_index.insert(42, vec![u32::MAX]); }
+            if case == 8 { doc.node_index.clear(); }
+            if case == 11 { doc.root.children.reverse(); } // raw no-generation mutation
+            clean(&mut doc.root);
+            let id = if case == 9 { 0 } else { 42 };
+            let path: &[usize] = match case { 1 => &[0], 3 => &[2], _ => &[9, 9] };
+            let (actual, work) = run(clone_with_index(&doc), id, path, false);
+            let (expected, old_work) = run(doc, id, path, true);
+            assert_eq!(actual, expected, "case={case}");
+            if case == 0 { assert_eq!(work, [0, 1]); assert_eq!(old_work, [1, 0]); }
+            else { assert_eq!(work[0], old_work[0], "case={case} retains DFS behavior"); }
+            if case == 2 || case == 3 || case == 5 || case == 9 || case == 12 {
+                assert_eq!(work[1], 0, "duplicate/zero/valid-path gates precede index");
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod participation_marker_lifetime_tests {
+    use super::*;
+
+    fn clean(node: &mut WebCore) {
+        node.layout.layout_dirty = false; node.layout.intrinsic_dirty = false;
+        node.has_dirty_layout_descendant = false;
+        node.layout.cached_intrinsic_w.set(17.0);
+        for child in &mut node.children { clean(child); }
+    }
+    fn fixture(settled_marker: bool) -> Document {
+        let mut doc = Document::new(); doc.root.node_id = 1;
+        let style = std::sync::Arc::make_mut(&mut doc.root.style);
+        style.display = Display::ListItem;
+        style.list_style_position = ListStylePosition::Inside;
+        style.list_style_image = "memory:list-marker".into();
+        style.marker_content = "fresh".into();
+        let mut marker_style = ComputedStyle::default(); marker_style.visibility = false;
+        marker_style.rare_mut().content = "'fresh'".into();
+        style.marker_style = Some(Box::new(marker_style));
+        let image = |id, source: &str| {
+            let mut node = WebCore::new("img"); node.node_id = id;
+            node.resolved_src = source.into(); node.attributes.insert("src", source); node
+        };
+        let mut marker = WebCore::new("::marker"); marker.node_id = 3; marker.text = "old".into();
+        std::sync::Arc::make_mut(&mut marker.style).visibility = false;
+        doc.root.children = vec![image(42, "memory:first"), image(43, "memory:second"), marker];
+        if settled_marker { assert!(crate::css::cascade::sync_inside_text_marker(&mut doc.root)); }
+        doc.rebuild_node_index(); clean(&mut doc.root); doc
+    }
+    fn loaded(node_id: u32, path: Vec<usize>, url: &str, pixels: &std::sync::Arc<Vec<u8>>) -> PendingImageResult {
+        PendingImageResult::Loaded { node_id, path, target: PendingImageTarget::Element,
+            url: url.into(), decoded: DecodedImage::Raster(pixels.clone(), 20, 10) }
+    }
+
+    #[test]
+    fn participation_marker_receipt_invalidates_and_recollects_fresh_membership() {
+        let mut doc = fixture(false);
+        let mut sample = Some(RenderedResourceParticipation::collect(&doc.root));
+        let storage = doc.root.children.as_ptr();
+        assert!(sample.as_ref().unwrap().contains(&doc.root.children[1], true));
+        assert!(!sample.as_ref().unwrap().contains(&doc.root.children[2], true));
+        let changed = mark_image_layout_path_dirty(&mut doc.root, &doc.node_index,
+            sample.as_ref().unwrap(), 42, &[0]);
+        assert!(changed);
+        if changed { sample = None; }
+        assert!(sample.is_none());
+        assert_eq!(doc.root.children.as_ptr(), storage);
+        assert_eq!(doc.root.children.iter().map(|node| node.node_id).collect::<Vec<_>>(), [3, 42, 43]);
+        let fresh = sample.get_or_insert_with(|| RenderedResourceParticipation::collect(&doc.root));
+        assert!(fresh.contains(&doc.root.children[2], true));
+        assert!(!fresh.contains(&doc.root.children[0], true));
+        assert!(!mark_image_layout_path_dirty(&mut doc.root, &doc.node_index, fresh, 42, &[1]),
+            "unchanged marker must return no invalidation receipt");
+    }
+
+    #[test]
+    fn participation_two_message_marker_reorder_matches_split_poll_all_dirty_callers() {
+        for kind in 0..3 {
+            let run = |split| {
+                let mut doc = fixture(false);
+                let pixels = std::sync::Arc::new(vec![127; 20 * 10 * 4]);
+                let (tx, rx) = std::sync::mpsc::channel(); doc.pending_images = Some(rx);
+                let first = match kind {
+                    0 => PendingImageResult::Dimensions { node_id: 42, path: vec![0],
+                        target: PendingImageTarget::Element, url: "memory:first".into(), width: 20, height: 10 },
+                    1 => PendingImageResult::Failed { node_id: 42, path: vec![0],
+                        target: PendingImageTarget::Element, url: "memory:first".into(), error: "test failure".into() },
+                    _ => loaded(42, vec![0], "memory:first", &pixels),
+                };
+                tx.send(first).unwrap(); tx.send(loaded(43, vec![1], "memory:second", &pixels)).unwrap();
+                let (_, work) = image_completion_preparation_tests::measure_work(|| {
+                    if split {
+                        assert!(doc.poll_pending_images_budgeted(1, std::time::Duration::ZERO).needs_relayout);
+                    }
+                    assert!(doc.poll_pending_images_budgeted(if split { 1 } else { 2 }, std::time::Duration::ZERO).loaded_any);
+                });
+                let second = &doc.root.children[2]; assert_eq!(second.node_id, 43);
+                assert_eq!((second.image_width, second.image_height), (20, 10));
+                assert!(std::sync::Arc::ptr_eq(second.image_data.as_ref().unwrap(), &pixels));
+                ((second.layout.layout_dirty, second.layout.intrinsic_dirty, second.has_dirty_layout_descendant), work)
+            };
+            let expected = run(true); let actual = run(false);
+            assert_eq!(expected, ((true, true, true), [8, 6, 8]));
+            assert_eq!(actual, expected, "first-message kind={kind}");
+        }
+    }
+
+    #[test]
+    fn participation_unchanged_marker_reuses_one_sample_for_two_messages() {
+        let mut doc = fixture(true);
+        let pixels = std::sync::Arc::new(vec![127; 20 * 10 * 4]);
+        let (tx, rx) = std::sync::mpsc::channel(); doc.pending_images = Some(rx);
+        tx.send(loaded(42, vec![1], "memory:first", &pixels)).unwrap();
+        tx.send(loaded(43, vec![2], "memory:second", &pixels)).unwrap();
+        let (_, work) = image_completion_preparation_tests::measure_work(|| {
+            let mut evidence = Some(ImagePollEvidence::default());
+            let poll = doc.poll_pending_images_budgeted_inner(2, std::time::Duration::ZERO, &mut evidence);
+            assert!(poll.needs_relayout && poll.loaded_any);
+            assert_eq!(evidence.unwrap().participation_avoided_polls, 0);
+        });
+        assert_eq!(work, [4, 3, 4], "one four-node collection, not one collection per message");
+        assert!(doc.root.children[2].layout.layout_dirty);
+    }
+
+    #[test]
+    fn participation_invalidated_last_sample_is_not_reported_avoided() {
+        let mut doc = fixture(false);
+        let pixels = std::sync::Arc::new(vec![127; 20 * 10 * 4]);
+        let (tx, rx) = std::sync::mpsc::channel(); doc.pending_images = Some(rx);
+        tx.send(loaded(42, vec![0], "memory:first", &pixels)).unwrap();
+        let (_, work) = image_completion_preparation_tests::measure_work(|| {
+            let mut evidence = Some(ImagePollEvidence::default());
+            assert!(doc.poll_pending_images_budgeted_inner(1, std::time::Duration::ZERO, &mut evidence).needs_relayout);
+            assert_eq!(evidence.unwrap().participation_avoided_polls, 0);
+        });
+        assert_eq!(work, [4, 3, 4], "retired sample's actual work remains counted");
+    }
+}
+
 impl Document {
+    pub(crate) fn mark_font_usage_changed(&mut self) {
+        self.font_usage_generation = self.font_usage_generation.wrapping_add(1);
+        self.font_usage_wide_generation = self.font_usage_generation;
+        self.font_usage_changed_nodes.clear();
+    }
+
+    /// Paint-only text/value edits can update font demand without walking the DOM.
+    pub(crate) fn mark_font_usage_changed_for_node(&mut self, id: u32) {
+        if id == 0
+            || (self.font_usage_changed_nodes.len() >= 64
+                && !self.font_usage_changed_nodes.contains_key(&id))
+            || self.font_usage_generation == u64::MAX
+        {
+            self.mark_font_usage_changed();
+            return;
+        }
+        self.font_usage_generation += 1;
+        self.font_usage_changed_nodes
+            .insert(id, self.font_usage_generation);
+    }
+
     pub(crate) fn note_scroll_action(&mut self, id: u32) {
         let serial = self.scroll_action_serial.entry(id).or_default();
         *serial = serial.wrapping_add(1);
@@ -131,6 +1303,8 @@ impl Document {
             linked_stylesheets: Vec::new(),
             document_stylesheets: Vec::new(),
             inline_stylesheet_cache: HashMap::new(),
+            async_inline_stylesheet_slots: HashSet::new(),
+            async_inline_stylesheet_requests: HashMap::new(),
             dynamic_style_slots: HashMap::new(),
             loaded_linked_stylesheets: HashMap::new(),
             loaded_stylesheet_slots: HashMap::new(),
@@ -150,6 +1324,8 @@ impl Document {
             focused_box: 0,
             mousedown_target: 0,
             pointer_activation_target: None,
+            pointer_snapshot: None,
+            pointer_buttons: 0,
             keyboard_activation_target: None,
             keyboard_space_target: 0,
             last_click_target: 0,
@@ -159,6 +1335,9 @@ impl Document {
             drag_active: false,
             visited_urls: std::collections::HashSet::new(),
             custom_validity: HashMap::new(),
+            validation_report: None,
+            validation_report_dirty: false,
+            validation_report_wake: None,
             doctype: 0,
             quirks: crate::html::doctype::QuirksMode::Quirks,
             character_set: "UTF-8".to_string(),
@@ -190,13 +1369,19 @@ impl Document {
             on_dom_mutation: None,
             on_visibility_change: None,
             active_animations: Vec::new(),
+            animation_underlying_cache: Default::default(),
+            animation_sample_time: None,
             finished_animations: Vec::new(),
             transition_states: HashMap::new(),
             prev_styles: HashMap::new(),
             transition_style_refs: HashMap::new(),
             animation_overrides: HashMap::new(),
+            animation_geometry_cache: Default::default(),
             needs_animation_frame: false,
             smooth_scrolls: Vec::new(),
+            pending_scroll_events: Vec::new(),
+            active_scroll_events: Vec::new(),
+            running_scroll_steps: false,
             hover_changed: false,
             hover_sensitive_nodes: HashSet::new(),
             // A new document has never had the author/UA cascade applied.
@@ -204,17 +1389,23 @@ impl Document {
             // the document itself must force its first cascade even when the
             // viewport is unchanged and no media query boundary moved.
             style_dirty: true,
+            native_state_dirty: false,
+            native_state_geometry_reusable: false,
             prev_hovered_box: 0,
             pending_announcements: Vec::new(),
             live_region_snapshots: HashMap::new(),
             live_regions_initialized: false,
             layout_generation: 0,
+            font_usage_generation: 0,
+            font_usage_wide_generation: 0,
+            font_usage_changed_nodes: HashMap::new(),
             scroll_height_cache: std::cell::Cell::new(None),
             scroll_width_cache: std::cell::Cell::new(None),
             pending_images: None,
             image_load_errors: Vec::new(),
             images_in_flight: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             pending_stylesheets: None,
+            stylesheet_publication: None,
             pending_stylesheet_base: None,
         }
     }
@@ -243,10 +1434,19 @@ impl Document {
         self.poll_pending_stylesheets_budgeted(usize::MAX, std::time::Duration::from_secs(60))
     }
 
+    fn stylesheet_media_matches(&self, media: &str) -> bool {
+        crate::css::evaluate_media_for_device_pixel_ratio(
+            media, self.viewport_w, self.viewport_h, self.device_pixel_ratio,
+        )
+    }
+
     pub(crate) fn add_streamed_inline_stylesheet(&mut self, css: String, media: String) -> bool {
+        if self.stylesheet.device_pixel_ratio() != self.device_pixel_ratio {
+            self.reevaluate_stylesheet_media(self.viewport_w, self.viewport_h);
+        }
         let source: std::sync::Arc<str> = css.into();
         let slot = self.document_stylesheets.len();
-        let active = crate::css::evaluate_media(&media, self.viewport_w, self.viewport_h);
+        let active = self.stylesheet_media_matches(&media);
         self.document_stylesheets.push(DocumentStylesheet::Inline {
             css: source.clone(),
             media,
@@ -264,6 +1464,53 @@ impl Document {
             );
         }
         active
+    }
+
+    pub(crate) fn reserve_streamed_inline_stylesheet(&mut self, css: String, media: String) {
+        self.preserve_stylesheet_document_order = true;
+        let slot = self.document_stylesheets.len();
+        self.document_stylesheets.push(DocumentStylesheet::Inline { css: css.into(), media });
+        self.async_inline_stylesheet_slots.insert(slot);
+    }
+
+    pub(crate) fn has_pending_async_inline_stylesheets(&self) -> bool {
+        self.async_inline_stylesheet_slots.iter().any(|slot| {
+            let Some(DocumentStylesheet::Inline { css, media }) = self.document_stylesheets.get(*slot) else {
+                return false;
+            };
+            self.stylesheet_media_matches(media)
+                && !self.inline_stylesheet_cache.get(slot).is_some_and(|cached| {
+                    cached.base_url == self.base_url
+                        && (std::sync::Arc::ptr_eq(&cached.source, css) || cached.source.as_ref() == css.as_ref())
+                })
+        })
+    }
+
+    pub(crate) fn take_inline_stylesheet_requests(&mut self) -> Vec<(usize, std::sync::Arc<str>, String, String)> {
+        let mut slots: Vec<_> = self.async_inline_stylesheet_slots.iter().copied().collect();
+        slots.sort_unstable();
+        let mut requests = Vec::new();
+        for slot in slots {
+            let Some(DocumentStylesheet::Inline { css, media }) = self.document_stylesheets.get(slot) else {
+                self.async_inline_stylesheet_requests.remove(&slot);
+                continue;
+            };
+            if !self.stylesheet_media_matches(media) {
+                continue;
+            }
+            let matches = |source: &std::sync::Arc<str>, base: &str| {
+                base == self.base_url
+                    && (std::sync::Arc::ptr_eq(source, css) || source.as_ref() == css.as_ref())
+            };
+            if self.inline_stylesheet_cache.get(&slot).is_some_and(|cached| matches(&cached.source, &cached.base_url))
+                || self.async_inline_stylesheet_requests.get(&slot).is_some_and(|(source, base)| matches(source, base))
+            {
+                continue;
+            }
+            self.async_inline_stylesheet_requests.insert(slot, (css.clone(), self.base_url.clone()));
+            requests.push((slot, css.clone(), self.base_url.clone(), media.clone()));
+        }
+        requests
     }
 
     /// Bring DOM-created `<style>` elements into the author cascade after a
@@ -317,101 +1564,303 @@ impl Document {
         }
     }
 
-    /// Poll pending stylesheet work. A zero `max_time` means "drain everything
-    /// already queued without waiting", which is the browser-frame path: worker
-    /// threads parse/fetch independently, and the UI coalesces all currently
-    /// available changes into a single cascade/layout pass.
+    /// Poll already queued stylesheet work without waiting for workers.
+    /// A zero `max_time` disables the time limit; `max_sheets` is still honored.
+    /// Frame callers use bounded polls and coalesce visual work separately.
     pub fn poll_pending_stylesheets_budgeted(
         &mut self,
         max_sheets: usize,
         max_time: std::time::Duration,
     ) -> bool {
+        let mut appended = None;
+        self.poll_pending_stylesheets_with_appended_rules(max_sheets, max_time, &mut appended)
+    }
+
+    /// Reports only a plain, ordered suffix of newly installed author rules.
+    /// This does not suppress the existing style invalidation or resolve whether
+    /// those rules match the live DOM; callers must handle that independently.
+    pub(crate) fn poll_pending_stylesheets_with_appended_rules(
+        &mut self,
+        max_sheets: usize,
+        max_time: std::time::Duration,
+        appended: &mut Option<std::ops::Range<usize>>,
+    ) -> bool {
+        self.poll_pending_stylesheets_with_status(max_sheets, max_time, appended, &mut None, &mut false)
+    }
+
+    pub(crate) fn poll_pending_stylesheets_with_status(
+        &mut self,
+        max_sheets: usize,
+        max_time: std::time::Duration,
+        appended: &mut Option<std::ops::Range<usize>>,
+        added: &mut Option<std::ops::Range<usize>>,
+        queue_drained: &mut bool,
+    ) -> bool {
+        *queue_drained = false;
+        *appended = None;
+        *added = None;
+        let media_changed = self.stylesheet.device_pixel_ratio() != self.device_pixel_ratio;
+        if media_changed {
+            self.reevaluate_stylesheet_media(self.viewport_w, self.viewport_h);
+        }
         let Some(rx) = self.pending_stylesheets.take() else {
+            *queue_drained = true;
             return false;
         };
         if max_sheets == 0 {
             self.pending_stylesheets = Some(rx);
             return false;
         }
+        let mut published = self.stylesheet_publication.as_ref()
+            .and_then(std::sync::Weak::upgrade)
+            .map(|publication| publication.take_ready()).unwrap_or_default().into_iter();
+        let published_count = published.len();
+        let batch_limit = max_sheets.saturating_add(published_count);
         let rebuild_from_document_order =
             self.preserve_stylesheet_document_order && !self.document_stylesheets.is_empty();
+        let initial_rules = self.stylesheet.rules.len();
+        let mut append_only = rebuild_from_document_order && !media_changed;
+        let mut additions_only = !media_changed;
+        let mut added_range = None;
         let start = std::time::Instant::now();
         let time_limited = !max_time.is_zero();
         let mut disconnected = false;
         let mut changed = false;
         let mut rebuild_needed = false;
         let mut variables_changed = false;
+        let mut inline_changed = false;
         let mut changed_urls = HashSet::new();
+        let mut author_copies = HashMap::new();
+        let mut active_linked_urls = None;
         if rebuild_from_document_order {
             let mut results = Vec::new();
             loop {
-                match rx.try_recv() {
+                match published.next().map(Ok).unwrap_or_else(|| rx.try_recv()) {
                     Ok(item) => results.push(item),
-                    Err(std::sync::mpsc::TryRecvError::Empty) => break,
+                    Err(std::sync::mpsc::TryRecvError::Empty) => {
+                        *queue_drained = true;
+                        break;
+                    }
                     Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                        *queue_drained = true;
                         disconnected = true;
                         break;
                     }
                 }
-                if results.len() >= max_sheets || (time_limited && start.elapsed() >= max_time) {
+                if results.len() >= batch_limit || (published.len() == 0 && time_limited && start.elapsed() >= max_time) {
                     break;
                 }
             }
             results.sort_by_key(|update| update.slot);
+            // Inline import publications are complete snapshots of one source.
+            // Only its latest valid snapshot can affect this frame; fragments
+            // and obsolete source/base results still take their normal paths.
+            let mut latest_inline = HashMap::new();
+            for (position, update) in results.iter().enumerate() {
+                if update.kind != crate::types::StylesheetUpdateKind::Replace {
+                    continue;
+                }
+                let Some((source, base_url, _)) = &update.inline_source else { continue; };
+                if base_url != &self.base_url { continue; }
+                if let Some(DocumentStylesheet::Inline { css, .. }) = self.document_stylesheets.get(update.slot)
+                    && (std::sync::Arc::ptr_eq(source, css) || source.as_ref() == css.as_ref())
+                {
+                    latest_inline.insert(update.slot, position);
+                }
+            }
+            let mut position = 0;
+            results.retain(|update| {
+                let keep = update.inline_source.is_none()
+                    || update.kind != crate::types::StylesheetUpdateKind::Replace
+                    || latest_inline.get(&update.slot).is_none_or(|last| *last == position);
+                position += 1;
+                keep
+            });
             for update in results {
+                let _profile_merge = crate::profile::span(crate::profile::Phase::CssHandoffMerge);
                 let crate::types::PendingStylesheetResult {
                     slot: idx,
                     url: css_url,
                     sheet,
                     kind,
+                    prepared,
+                    inline_source,
+                    media,
                     ..
                 } = update;
-                let replace = kind == crate::types::StylesheetUpdateKind::Replace;
-                changed_urls.insert(css_url.clone());
-                variables_changed |= sheet.may_change_root_variables();
-                if replace {
-                    variables_changed |= self
-                        .loaded_stylesheet_slots
-                        .get(&idx)
-                        .is_some_and(crate::css::Stylesheet::may_change_root_variables);
+                if let Some((source, base_url, parsed)) = inline_source {
+                    let Some(DocumentStylesheet::Inline { css, media }) = self.document_stylesheets.get(idx) else {
+                        continue;
+                    };
+                    if !self.async_inline_stylesheet_slots.contains(&idx)
+                        || base_url != self.base_url
+                        || !(std::sync::Arc::ptr_eq(&source, css) || source.as_ref() == css.as_ref())
+                    {
+                        continue;
+                    }
+                    let active = self.stylesheet_media_matches(media);
+                    let previous = self.inline_stylesheet_cache.get(&idx);
+                    let already_installed = previous.is_some_and(|cached| {
+                        cached.base_url == base_url
+                            && (std::sync::Arc::ptr_eq(&cached.source, &source) || cached.source.as_ref() == source.as_ref())
+                            && std::sync::Arc::ptr_eq(&cached.sheet, &parsed)
+                    });
+                    let old_variables = previous.is_some_and(|cached| cached.sheet.may_change_root_variables());
+                    let append_in_order = active && !rebuild_needed && previous.is_none()
+                        && self.can_append_inline_stylesheet_slot(idx);
+                    self.async_inline_stylesheet_requests.remove(&idx);
+                    if already_installed {
+                        continue;
+                    }
+                    self.inline_stylesheet_cache.insert(idx, CachedInlineStylesheet { source, base_url, sheet: parsed });
+                    if active {
+                        inline_changed = true;
+                        variables_changed |= old_variables || sheet.may_change_root_variables();
+                        if append_in_order {
+                            let plain = sheet.is_plain_rules_fragment()
+                                && !sheet.may_change_root_variables();
+                            append_only &= plain;
+                            additions_only &= plain;
+                            track_added_rule_range(&mut added_range, self.stylesheet.rules.len(), sheet.rules.len());
+                            self.stylesheet.append_fragment(sheet);
+                        } else {
+                            append_only = false;
+                            author_copies.insert(idx, sheet);
+                            rebuild_needed = true;
+                        }
+                        changed = true;
+                    }
+                    continue;
                 }
-                let append_in_order = !replace
-                    && !rebuild_needed
-                    && self.can_append_linked_stylesheet_fragment(idx, &css_url);
-                if append_in_order {
-                    self.stylesheet.append_fragment(sheet.clone());
-                } else if !replace
-                    && !rebuild_needed
-                    && let Some(at) = self.plain_fragment_insert_index(idx, &css_url, &sheet)
+                if kind == crate::types::StylesheetUpdateKind::Replace
+                    && self.identical_linked_replacement(idx, &css_url, &media, &sheet)
+                    && prepared.as_ref().is_none_or(|(author, slot)| {
+                        crate::css::cascade_preparation::same_sheet_source(author, &sheet)
+                            && crate::css::cascade_preparation::same_sheet_source(slot, &sheet)
+                            && author.source_count == sheet.source_count
+                            && slot.source_count == sheet.source_count
+                    })
                 {
-                    self.stylesheet
-                        .insert_plain_rules_fragment(at, sheet.clone());
-                } else {
-                    rebuild_needed = true;
+                    // Both installed stores already contain this terminal source.
+                    // Keep their identities and the clean aggregate unchanged.
+                    continue;
                 }
-                if replace {
-                    self.loaded_stylesheet_slots.insert(idx, sheet.clone());
-                    self.loaded_linked_stylesheets.insert(css_url, sheet);
-                } else {
+                let (mut author_copy, mut slot_copy) = prepared
+                    .map_or((None, None), |(author, slot)| (Some(author), Some(slot)));
+                let replace = kind == crate::types::StylesheetUpdateKind::Replace;
+                // A source-less empty fragment only records completion. Source
+                // counts feed shadow-sheet signatures; replacements can remove rules.
+                if !replace
+                    && sheet.source_count == 0
+                    && sheet.rules.is_empty()
+                    && sheet.is_plain_rules_fragment()
+                {
                     self.loaded_stylesheet_slots
                         .entry(idx)
-                        .and_modify(|existing| existing.append_fragment(sheet.clone()))
-                        .or_insert_with(|| sheet.clone());
-                    self.loaded_linked_stylesheets
-                        .entry(css_url)
-                        .and_modify(|existing| existing.append_fragment(sheet.clone()))
-                        .or_insert(sheet);
+                        .or_insert_with(|| slot_copy.take().unwrap_or_else(|| sheet.clone()));
+                    self.loaded_linked_stylesheets.entry(css_url).or_insert(sheet);
+                    continue;
                 }
-                changed = true;
+                let affects_active_styles = media_changed
+                    || !self.linked_publication_has_only_inactive_consumers(
+                        idx, &css_url, &mut active_linked_urls);
+                if affects_active_styles {
+                    changed_urls.insert(css_url.clone());
+                    variables_changed |= sheet.may_change_root_variables();
+                    if replace {
+                        variables_changed |= self
+                            .loaded_stylesheet_slots
+                            .get(&idx)
+                            .is_some_and(crate::css::Stylesheet::may_change_root_variables);
+                    }
+                    let append_in_order = !replace
+                        && !rebuild_needed
+                        && self.can_append_linked_stylesheet_fragment(idx, &css_url);
+                    if append_in_order {
+                        let plain = sheet.is_plain_rules_fragment()
+                            && !sheet.may_change_root_variables();
+                        append_only &= plain;
+                        additions_only &= plain;
+                        track_added_rule_range(&mut added_range, self.stylesheet.rules.len(), sheet.rules.len());
+                        self.stylesheet.append_fragment(
+                            author_copy.take().unwrap_or_else(|| sheet.clone()),
+                        );
+                    } else if !replace
+                        && !rebuild_needed
+                        && let Some(at) = self.plain_fragment_insert_index(idx, &css_url, &sheet)
+                    {
+                        append_only = false;
+                        track_added_rule_range(&mut added_range, at, sheet.rules.len());
+                        self.stylesheet
+                            .insert_plain_rules_fragment(
+                                at, author_copy.take().unwrap_or_else(|| sheet.clone()),
+                            );
+                    } else {
+                        append_only = false;
+                        rebuild_needed = true;
+                    }
+                    if rebuild_needed && self.document_stylesheets.get(idx).is_some_and(|entry| {
+                        matches!(entry, DocumentStylesheet::Linked { media, .. }
+                            if self.stylesheet_media_matches(media))
+                    }) {
+                        let author = author_copy.take().unwrap_or_else(|| sheet.clone());
+                        if replace {
+                            author_copies.insert(idx, author);
+                        } else {
+                            // A fragment is not a complete slot snapshot: retain its
+                            // installed prefix once, then move subsequent fragments.
+                            author_copies.entry(idx).or_insert_with(|| {
+                                self.loaded_stylesheet_slots.get(&idx).cloned().unwrap_or_default()
+                            }).append_fragment(author);
+                        }
+                    }
+                }
+                if replace {
+                    self.loaded_stylesheet_slots.insert(
+                        idx, slot_copy.take().unwrap_or_else(|| sheet.clone()),
+                    );
+                    self.loaded_linked_stylesheets.insert(css_url, sheet);
+                } else {
+                    let slot_sheet = slot_copy.take().unwrap_or_else(|| sheet.clone());
+                    match self.loaded_stylesheet_slots.entry(idx) {
+                        std::collections::hash_map::Entry::Occupied(mut entry) => {
+                            entry.get_mut().append_fragment(slot_sheet);
+                        }
+                        std::collections::hash_map::Entry::Vacant(entry) => {
+                            entry.insert(slot_sheet);
+                        }
+                    }
+                    match self.loaded_linked_stylesheets.entry(css_url) {
+                        std::collections::hash_map::Entry::Occupied(mut entry) => {
+                            entry.get_mut().append_fragment(sheet);
+                        }
+                        std::collections::hash_map::Entry::Vacant(entry) => {
+                            entry.insert(sheet);
+                        }
+                    }
+                }
+                changed |= affects_active_styles;
             }
         } else {
             let mut processed = 0usize;
             let mut last_slot = self.loaded_stylesheet_slots.keys().copied().max();
             loop {
-                match rx.try_recv() {
+                match published.next().map(Ok).unwrap_or_else(|| rx.try_recv()) {
+                    Ok(update)
+                        if update.kind == crate::types::StylesheetUpdateKind::Fragment
+                            && update.sheet.source_count == 0
+                            && update.sheet.rules.is_empty()
+                            && update.sheet.is_plain_rules_fragment() =>
+                    {
+                        self.loaded_stylesheet_slots
+                            .entry(update.slot)
+                            .or_insert(update.sheet);
+                        processed += 1;
+                    }
                     Ok(update) => {
+                        let _profile_merge = crate::profile::span(crate::profile::Phase::CssHandoffMerge);
                         let crate::types::PendingStylesheetResult {
-                            slot, sheet, kind, ..
+                            slot, sheet, kind, prepared, ..
                         } = update;
                         if self.pending_stylesheet_base.is_none() {
                             self.pending_stylesheet_base = Some(self.stylesheet.clone());
@@ -426,27 +1875,40 @@ impl Document {
                         rebuild_needed |= replace || last_slot.is_some_and(|last| slot < last);
                         last_slot = Some(last_slot.map_or(slot, |last| last.max(slot)));
                         variables_changed |= sheet.may_change_root_variables();
+                        additions_only &= sheet.is_plain_rules_fragment()
+                            && !sheet.may_change_root_variables();
                         if !rebuild_needed {
-                            self.stylesheet.append_fragment(sheet.clone());
+                            track_added_rule_range(&mut added_range, self.stylesheet.rules.len(), sheet.rules.len());
+                            self.stylesheet.append_fragment(
+                                prepared.map_or_else(|| sheet.clone(), |(author, _)| author),
+                            );
                         }
                         if replace {
                             self.loaded_stylesheet_slots.insert(slot, sheet);
                         } else {
-                            self.loaded_stylesheet_slots
-                                .entry(slot)
-                                .and_modify(|existing| existing.append_fragment(sheet.clone()))
-                                .or_insert(sheet);
+                            match self.loaded_stylesheet_slots.entry(slot) {
+                                std::collections::hash_map::Entry::Occupied(mut entry) => {
+                                    entry.get_mut().append_fragment(sheet);
+                                }
+                                std::collections::hash_map::Entry::Vacant(entry) => {
+                                    entry.insert(sheet);
+                                }
+                            }
                         }
                         processed += 1;
                         changed = true;
                     }
-                    Err(std::sync::mpsc::TryRecvError::Empty) => break,
+                    Err(std::sync::mpsc::TryRecvError::Empty) => {
+                        *queue_drained = true;
+                        break;
+                    }
                     Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                        *queue_drained = true;
                         disconnected = true;
                         break;
                     }
                 }
-                if processed >= max_sheets || (time_limited && start.elapsed() >= max_time) {
+                if processed >= batch_limit || (published.len() == 0 && time_limited && start.elapsed() >= max_time) {
                     break;
                 }
             }
@@ -457,8 +1919,9 @@ impl Document {
         if !changed {
             return false;
         }
+        let _profile_merge = crate::profile::span(crate::profile::Phase::CssHandoffMerge);
         if rebuild_from_document_order && rebuild_needed {
-            self.rebuild_author_stylesheet_from_document_order();
+            self.rebuild_author_stylesheet_with_copies(author_copies);
         } else if rebuild_needed {
             if let Some(base) = &self.pending_stylesheet_base {
                 self.stylesheet = base.clone();
@@ -469,16 +1932,138 @@ impl Document {
                 }
             }
         }
-        if rebuild_needed || variables_changed {
+        self.stylesheet.set_media_environment(self.viewport_w, self.viewport_h, self.device_pixel_ratio);
+        if rebuild_needed || variables_changed || inline_changed {
             self.stylesheet
                 .resolve_variables_for_viewport(self.viewport_w, self.viewport_h);
+        } else {
+            let _profile_index = crate::profile::span(crate::profile::Phase::CssHandoffIndex);
+            self.stylesheet.rebuild_index();
         }
-        self.stylesheet.rebuild_index();
         if !changed_urls.is_empty() {
             self.refresh_shadow_linked_stylesheets_for(&changed_urls);
         }
+        if append_only && !rebuild_needed && !variables_changed
+            && self.stylesheet.rules.len() > initial_rules
+        {
+            *appended = Some(initial_rules..self.stylesheet.rules.len());
+        }
+        if additions_only && !rebuild_needed && !variables_changed {
+            *added = added_range;
+        }
         self.style_dirty = true;
         true
+    }
+
+    fn identical_linked_replacement(&self, idx: usize, url: &str, media: &str,
+        sheet: &crate::css::Stylesheet,
+    ) -> bool {
+        // Reuse the ordered aggregate's existing clean-source contract. A dirty
+        // document, changed environment or incomplete aggregate takes the old path.
+        if !self.resize_preserves_author_aggregate(self.viewport_w, self.viewport_h,
+            crate::css::color_scheme_preference())
+        { return false; }
+        let Some(DocumentStylesheet::Linked { href, media: installed_media }) =
+            self.document_stylesheets.get(idx)
+        else { return false; };
+        if installed_media != media || !self.stylesheet_media_matches(installed_media)
+            || crate::html::resolve_url(href, &self.base_url) != url
+        { return false; }
+        // Shared URL stores can serve other slots and shadow roots. Keep their
+        // canonical refresh semantics until each consumer is authenticated.
+        if self.document_stylesheets.iter().enumerate().any(|(slot, entry)| {
+            slot != idx && matches!(entry, DocumentStylesheet::Linked { href, .. }
+                if crate::html::resolve_url(href, &self.base_url) == url)
+        }) { return false; }
+        let Some(slot) = self.loaded_stylesheet_slots.get(&idx) else { return false; };
+        let Some(shared) = self.loaded_linked_stylesheets.get(url) else { return false; };
+        let same = |installed: &crate::css::Stylesheet| {
+            installed.source_count == sheet.source_count
+                && crate::css::cascade_preparation::same_sheet_source(installed, sheet)
+        };
+        if !same(slot) || !same(shared) { return false; }
+        let mut shadow_or_projection = false;
+        Self::walk_all(&self.root, &mut |node| {
+            shadow_or_projection |= node.shadow_root.is_some()
+                || crate::types::is_projected_slot_subtree(node);
+        });
+        !shadow_or_projection
+    }
+
+    fn linked_publication_has_only_inactive_consumers(
+        &self, idx: usize, url: &str, active_urls: &mut Option<HashSet<String>>,
+    ) -> bool {
+        let Some(DocumentStylesheet::Linked { href, media }) = self.document_stylesheets.get(idx)
+        else { return false; };
+        if self.stylesheet_media_matches(media)
+            || crate::html::resolve_url(href, &self.base_url) != url
+        { return false; }
+        // URL storage is shared with shadow sheets. Capture active consumers
+        // lazily once per batch, not once per inactive source or fragment.
+        let active_urls = active_urls.get_or_insert_with(|| {
+            let mut urls = HashSet::new();
+            for entry in &self.document_stylesheets {
+                if let DocumentStylesheet::Linked { href, media } = entry
+                    && self.stylesheet_media_matches(media)
+                {
+                    urls.insert(crate::html::resolve_url(href, &self.base_url));
+                }
+            }
+            Self::walk_all(&self.root, &mut |node| {
+                if let Some(shadow) = &node.shadow_root {
+                    for entry in &shadow.document_stylesheets {
+                        if let DocumentStylesheet::Linked { href, media } = entry
+                            && self.stylesheet_media_matches(media)
+                        {
+                            urls.insert(href.clone());
+                            urls.insert(crate::html::resolve_url(href, &self.base_url));
+                        }
+                    }
+                }
+            });
+            urls
+        });
+        !active_urls.contains(url)
+    }
+
+    fn can_append_inline_stylesheet_slot(&self, idx: usize) -> bool {
+        let mut active_rules = crate::css::ua_sheet::ua_rule_count(self.quirks);
+        for (slot, entry) in self.document_stylesheets.iter().enumerate() {
+            let sheet = match entry {
+                DocumentStylesheet::Inline { css, media }
+                    if self.stylesheet_media_matches(media) =>
+                {
+                    let Some(cached) = self.inline_stylesheet_cache.get(&slot) else {
+                        if self.async_inline_stylesheet_slots.contains(&slot) {
+                            continue;
+                        }
+                        return false;
+                    };
+                    if cached.base_url != self.base_url
+                        || !(std::sync::Arc::ptr_eq(&cached.source, css)
+                            || cached.source.as_ref() == css.as_ref())
+                    {
+                        return false;
+                    }
+                    Some(cached.sheet.as_ref())
+                }
+                DocumentStylesheet::Linked { href, media }
+                    if self.stylesheet_media_matches(media) =>
+                {
+                    let url = crate::html::resolve_url(href, &self.base_url);
+                    self.loaded_stylesheet_slots.get(&slot)
+                        .or_else(|| self.loaded_linked_stylesheets.get(&url))
+                }
+                _ => None,
+            };
+            if let Some(sheet) = sheet {
+                if slot > idx {
+                    return false;
+                }
+                active_rules += sheet.rules.len();
+            }
+        }
+        active_rules == self.stylesheet.rules.len()
     }
 
     fn can_append_linked_stylesheet_fragment(&self, idx: usize, css_url: &str) -> bool {
@@ -486,7 +2071,7 @@ impl Document {
         else {
             return false;
         };
-        if !crate::css::evaluate_media(media, self.viewport_w, self.viewport_h)
+        if !self.stylesheet_media_matches(media)
             || crate::html::resolve_url(href, &self.base_url) != css_url
         {
             return false;
@@ -502,12 +2087,14 @@ impl Document {
             }
             match later {
                 DocumentStylesheet::Inline { media, .. }
-                    if crate::css::evaluate_media(media, self.viewport_w, self.viewport_h) =>
+                    if self.stylesheet_media_matches(media)
+                        && (!self.async_inline_stylesheet_slots.contains(&later_idx)
+                            || self.inline_stylesheet_cache.contains_key(&later_idx)) =>
                 {
                     return false;
                 }
                 DocumentStylesheet::Linked { href, media }
-                    if crate::css::evaluate_media(media, self.viewport_w, self.viewport_h)
+                    if self.stylesheet_media_matches(media)
                         && (self.loaded_stylesheet_slots.contains_key(&later_idx)
                             || self
                                 .loaded_linked_stylesheets
@@ -534,7 +2121,7 @@ impl Document {
         else {
             return None;
         };
-        if !crate::css::evaluate_media(media, self.viewport_w, self.viewport_h)
+        if !self.stylesheet_media_matches(media)
             || crate::html::resolve_url(href, &self.base_url) != css_url
         {
             return None;
@@ -545,9 +2132,14 @@ impl Document {
         for (slot, entry) in self.document_stylesheets.iter().enumerate() {
             let sheet = match entry {
                 DocumentStylesheet::Inline { css, media }
-                    if crate::css::evaluate_media(media, self.viewport_w, self.viewport_h) =>
+                    if self.stylesheet_media_matches(media) =>
                 {
-                    let cached = self.inline_stylesheet_cache.get(&slot)?;
+                    let Some(cached) = self.inline_stylesheet_cache.get(&slot) else {
+                        if self.async_inline_stylesheet_slots.contains(&slot) {
+                            continue;
+                        }
+                        return None;
+                    };
                     if cached.base_url != self.base_url
                         || !(std::sync::Arc::ptr_eq(&cached.source, css)
                             || cached.source.as_ref() == css.as_ref())
@@ -557,7 +2149,7 @@ impl Document {
                     Some(cached.sheet.as_ref())
                 }
                 DocumentStylesheet::Linked { href, media }
-                    if crate::css::evaluate_media(media, self.viewport_w, self.viewport_h) =>
+                    if self.stylesheet_media_matches(media) =>
                 {
                     let url = crate::html::resolve_url(href, &self.base_url);
                     if slot != idx && url == css_url {
@@ -599,11 +2191,20 @@ impl Document {
     }
 
     fn rebuild_author_stylesheet_from_document_order(&mut self) {
+        self.rebuild_author_stylesheet_with_copies(HashMap::new());
+    }
+
+    fn rebuild_author_stylesheet_with_copies(&mut self, mut copies: HashMap<usize, crate::css::Stylesheet>) {
+        #[cfg(test)]
+        RESIZE_AUTHOR_AGGREGATE_WORK.with(|work| {
+            let mut counts = work.get(); counts[0] += 1; work.set(counts);
+        });
         self.stylesheet = crate::css::ua_sheet::ua_stylesheet_for_mode(self.quirks);
+        self.stylesheet.set_media_environment(self.viewport_w, self.viewport_h, self.device_pixel_ratio);
         for (idx, ds) in self.document_stylesheets.iter().enumerate() {
             match ds {
                 DocumentStylesheet::Inline { css, media } => {
-                    if !crate::css::evaluate_media(media, self.viewport_w, self.viewport_h) {
+                    if !self.stylesheet_media_matches(media) {
                         continue;
                     }
                     let cached = self
@@ -615,6 +2216,10 @@ impl Document {
                                     || cached.source.as_ref() == css.as_ref())
                         });
                     if !cached {
+                        // These slots belong to worker parsing, even during resize/doctype rebuilds.
+                        if self.async_inline_stylesheet_slots.contains(&idx) {
+                            continue;
+                        }
                         let sheet = crate::parsed_inline_stylesheet(css, &self.base_url);
                         self.inline_stylesheet_cache.insert(
                             idx,
@@ -625,11 +2230,17 @@ impl Document {
                             },
                         );
                     }
-                    self.stylesheet
-                        .append_fragment((*self.inline_stylesheet_cache[&idx].sheet).clone());
+                    self.stylesheet.append_fragment(copies.remove(&idx)
+                        .unwrap_or_else(|| {
+                            #[cfg(test)]
+                            RESIZE_AUTHOR_AGGREGATE_WORK.with(|work| {
+                                let mut counts = work.get(); counts[1] += 1; work.set(counts);
+                            });
+                            (*self.inline_stylesheet_cache[&idx].sheet).clone()
+                        }));
                 }
                 DocumentStylesheet::Linked { href, media } => {
-                    if !crate::css::evaluate_media(media, self.viewport_w, self.viewport_h) {
+                    if !self.stylesheet_media_matches(media) {
                         continue;
                     }
                     let abs = crate::html::resolve_url(href, &self.base_url);
@@ -638,7 +2249,13 @@ impl Document {
                         .get(&idx)
                         .or_else(|| self.loaded_linked_stylesheets.get(&abs))
                     {
-                        self.stylesheet.append_fragment(sheet.clone());
+                        self.stylesheet.append_fragment(copies.remove(&idx).unwrap_or_else(|| {
+                            #[cfg(test)]
+                            RESIZE_AUTHOR_AGGREGATE_WORK.with(|work| {
+                                let mut counts = work.get(); counts[1] += 1; work.set(counts);
+                            });
+                            sheet.clone()
+                        }));
                     }
                 }
             }
@@ -646,9 +2263,86 @@ impl Document {
     }
 
     pub(crate) fn reevaluate_stylesheet_media(&mut self, viewport_w: f32, viewport_h: f32) {
+        self.reevaluate_stylesheet_media_with_rebuild(viewport_w, viewport_h, true);
+    }
+
+    /// Only the viewport owner may use this path; source mutations retain the
+    /// ordinary style-dirty contract and the unconditional reevaluation API.
+    pub(crate) fn reevaluate_stylesheet_media_on_resize(&mut self, viewport_w: f32, viewport_h: f32,
+        previous_color_scheme: crate::css::ColorSchemePreference) {
+        self.reevaluate_stylesheet_media_on_resize_with_provenance(
+            viewport_w, viewport_h, previous_color_scheme, false);
+    }
+
+    /// A settled viewport owner may preserve clean base styles; Engine.layout
+    /// still decides media/full versus viewport-dependent incremental work.
+    pub(crate) fn reevaluate_stylesheet_media_on_resize_with_provenance(&mut self,
+        viewport_w: f32, viewport_h: f32,
+        previous_color_scheme: crate::css::ColorSchemePreference, settled_clean_owner: bool,
+    ) {
+        let reuse = self.resize_preserves_author_aggregate(viewport_w, viewport_h, previous_color_scheme);
+        fn has_shadow(node: &WebCore) -> bool {
+            node.shadow_root.is_some() || node.children.iter().any(has_shadow)
+        }
+        // Root-sheet membership does not authenticate shadow media/source state.
+        // A post-refresh count signature is not an exact shadow-source proof.
+        let preserve_clean_style = settled_clean_owner && reuse
+            && self.stylesheet.cascade_preparation_is_current()
+            && !has_shadow(&self.root);
+        self.reevaluate_stylesheet_media_with_rebuild(viewport_w, viewport_h, !reuse);
+        if preserve_clean_style { self.style_dirty = false; }
+    }
+
+    fn resize_preserves_author_aggregate(&self, viewport_w: f32, viewport_h: f32,
+        previous_color_scheme: crate::css::ColorSchemePreference) -> bool {
+        if previous_color_scheme != crate::css::color_scheme_preference()
+            || self.style_dirty || !self.preserve_stylesheet_document_order
+            || ![self.viewport_w, self.viewport_h, viewport_w, viewport_h,
+                self.device_pixel_ratio].into_iter().all(|value| value.is_finite() && value > 0.0)
+            || self.stylesheet.device_pixel_ratio() != self.device_pixel_ratio
+            || self.stylesheet.counter_style_viewport != (self.viewport_w, self.viewport_h)
+        {
+            return false;
+        }
+        let mut rules = crate::css::ua_sheet::ua_rule_count(self.quirks);
+        for (slot, entry) in self.document_stylesheets.iter().enumerate() {
+            let media = match entry {
+                DocumentStylesheet::Inline { media, .. }
+                | DocumentStylesheet::Linked { media, .. } => media,
+            };
+            let was_active = self.stylesheet_media_matches(media);
+            let active = crate::css::evaluate_media_for_device_pixel_ratio(
+                media, viewport_w, viewport_h, self.device_pixel_ratio);
+            if active != was_active { return false; }
+            if !active { continue; }
+            match entry {
+                DocumentStylesheet::Inline { css, .. } => {
+                    let Some(cached) = self.inline_stylesheet_cache.get(&slot) else { return false; };
+                    if cached.base_url != self.base_url
+                        || !(std::sync::Arc::ptr_eq(&cached.source, css)
+                            || cached.source.as_ref() == css.as_ref())
+                    { return false; }
+                    rules += cached.sheet.rules.len();
+                }
+                DocumentStylesheet::Linked { href, .. } => {
+                    let url = crate::html::resolve_url(href, &self.base_url);
+                    if let Some(sheet) = self.loaded_stylesheet_slots.get(&slot)
+                        .or_else(|| self.loaded_linked_stylesheets.get(&url))
+                    { rules += sheet.rules.len(); }
+                }
+            }
+        }
+        // Catch missing/new source slots without comparing or copying every rule.
+        // Same-sized linked replacements still require normal source dirtiness.
+        rules == self.stylesheet.rules.len()
+    }
+
+    fn reevaluate_stylesheet_media_with_rebuild(&mut self, viewport_w: f32, viewport_h: f32,
+        rebuild_author: bool) {
         self.viewport_w = viewport_w;
         self.viewport_h = viewport_h;
-        if self.preserve_stylesheet_document_order {
+        self.stylesheet.set_media_environment(viewport_w, viewport_h, self.device_pixel_ratio);
+        if self.preserve_stylesheet_document_order && rebuild_author {
             self.rebuild_author_stylesheet_from_document_order();
             self.stylesheet.rebuild_index();
         }
@@ -686,6 +2380,7 @@ impl Document {
             loaded_linked: &HashMap<String, crate::css::Stylesheet>,
             viewport_w: f32,
             viewport_h: f32,
+            device_pixel_ratio: f32,
             changed_urls: Option<&HashSet<String>>,
         ) -> bool {
             let mut changed = false;
@@ -701,16 +2396,17 @@ impl Document {
                 if needs_rebuild {
                     let before = signature(&sr.stylesheet);
                     let mut stylesheet = crate::css::ua_stylesheet();
+                    stylesheet.set_media_environment(viewport_w, viewport_h, device_pixel_ratio);
                     for ds in &sr.document_stylesheets {
                         match ds {
                             DocumentStylesheet::Inline { css, media } => {
-                                if !crate::css::evaluate_media(media, viewport_w, viewport_h) {
+                                if !crate::css::evaluate_media_for_device_pixel_ratio(media, viewport_w, viewport_h, device_pixel_ratio) {
                                     continue;
                                 }
                                 stylesheet.parse_and_add_author(css);
                             }
                             DocumentStylesheet::Linked { href, media } => {
-                                if !crate::css::evaluate_media(media, viewport_w, viewport_h) {
+                                if !crate::css::evaluate_media_for_device_pixel_ratio(media, viewport_w, viewport_h, device_pixel_ratio) {
                                     continue;
                                 }
                                 let abs = crate::html::resolve_url(href, base_url);
@@ -734,40 +2430,25 @@ impl Document {
                     }
                     sr.stylesheet = stylesheet;
                 }
-                for child in &mut sr.children {
-                    changed |= refresh_node(
-                        child,
-                        base_url,
-                        loaded_linked,
-                        viewport_w,
-                        viewport_h,
-                        changed_urls,
-                    );
-                }
-            }
-            for child in &mut node.children {
-                changed |= refresh_node(
-                    child,
-                    base_url,
-                    loaded_linked,
-                    viewport_w,
-                    viewport_h,
-                    changed_urls,
-                );
             }
             changed
         }
 
         let base_url = self.base_url.clone();
         let loaded_linked = &self.loaded_linked_stylesheets;
-        refresh_node(
-            &mut self.root,
-            &base_url,
-            loaded_linked,
-            self.viewport_w,
-            self.viewport_h,
-            changed_urls,
-        )
+        let mut changed = false;
+        Self::walk_all_mut(&mut self.root, &mut |node| {
+            changed |= refresh_node(
+                node,
+                &base_url,
+                loaded_linked,
+                self.viewport_w,
+                self.viewport_h,
+                self.device_pixel_ratio,
+                changed_urls,
+            );
+        });
+        changed
     }
 
     /// Poll for images that arrived from background fetch threads.
@@ -784,15 +2465,32 @@ impl Document {
     /// queued results without blocking; resource workers keep decoding in the
     /// background and the next frame picks up whatever arrived meanwhile.
     pub fn poll_pending_images_budgeted(
+        &mut self, max_images: usize, max_time: std::time::Duration,
+    ) -> PendingImagePoll {
+        self.poll_pending_images_budgeted_with_evidence(max_images, max_time).0
+    }
+
+    pub(crate) fn poll_pending_images_budgeted_with_evidence(
+        &mut self, max_images: usize, max_time: std::time::Duration,
+    ) -> (PendingImagePoll, Option<ImagePollEvidence>) {
+        let mut evidence = crate::profile::is_enabled().then(ImagePollEvidence::default);
+        let poll = self.poll_pending_images_budgeted_inner(max_images, max_time, &mut evidence);
+        if let Some(e) = &evidence { e.record(false); }
+        (poll, evidence)
+    }
+
+    fn poll_pending_images_budgeted_inner(
         &mut self,
         max_images: usize,
         max_time: std::time::Duration,
+        evidence: &mut Option<ImagePollEvidence>,
     ) -> PendingImagePoll {
         let rx = match self.pending_images.take() {
             Some(rx) => rx,
             None => return PendingImagePoll::default(),
         };
         if max_images == 0 {
+            if let Some(e) = evidence.as_mut() { e.stop = ImagePollStop::ZeroLimit; }
             self.pending_images = Some(rx);
             return PendingImagePoll::default();
         }
@@ -801,32 +2499,53 @@ impl Document {
         let time_limited = !max_time.is_zero();
         let mut processed = 0usize;
         let mut finished = false;
+        let mut participation = None;
+        let mut participation_invalidated = false;
         loop {
             let result = match rx.try_recv() {
                 Ok(result) => result,
                 Err(std::sync::mpsc::TryRecvError::Empty) => {
+                    #[cfg(test)]
+                    {
+                        let hook = IMAGE_POLL_FIRST_EMPTY_TEST.with(|hook| hook.borrow_mut().take());
+                        if let Some(hook) = hook { hook(); }
+                    }
                     if self
                         .images_in_flight
                         .load(std::sync::atomic::Ordering::SeqCst)
                         != 0
                     {
+                        if let Some(e) = evidence.as_mut() { e.stop = ImagePollStop::EmptyWaiting; }
                         break;
                     }
                     // Workers send before decrementing the count. Recheck after
                     // observing zero so a final send racing the first poll is drained.
                     match rx.try_recv() {
                         Ok(result) => result,
-                        Err(_) => {
+                        Err(error) => {
+                            if let Some(e) = evidence.as_mut() {
+                                e.stop = match error {
+                                    std::sync::mpsc::TryRecvError::Empty => ImagePollStop::EmptyComplete,
+                                    std::sync::mpsc::TryRecvError::Disconnected => ImagePollStop::Disconnected,
+                                };
+                            }
                             finished = true;
                             break;
                         }
                     }
                 }
                 Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    if let Some(e) = evidence.as_mut() { e.stop = ImagePollStop::Disconnected; }
                     finished = true;
                     break;
                 }
             };
+            #[cfg(test)]
+            if image_completion_preparation_tests::eager() {
+                participation.get_or_insert_with(|| RenderedResourceParticipation::collect(&self.root));
+            }
+            let mut marker_changed = false;
+            let is_preview = matches!(&result, PendingImageResult::Preview { .. });
             let (node_id, path, target, url, decoded) = match result {
                 PendingImageResult::Dimensions {
                     node_id,
@@ -836,24 +2555,47 @@ impl Document {
                     width,
                     height,
                 } => {
-                    if target == PendingImageTarget::Element {
+                    if let Some(e) = evidence.as_mut() { e.dimension_messages += 1; }
+                    if matches!(target, PendingImageTarget::Element | PendingImageTarget::ContentImage) {
+                        let sample = participation.get_or_insert_with(|| RenderedResourceParticipation::collect(&self.root));
                         let mut needs_relayout = false;
                         let base_url = &self.base_url;
                         let mut update = |node: &mut WebCore| {
+                            let can_paint = sample.contains(node, target == PendingImageTarget::Element);
+                            if target == PendingImageTarget::ContentImage {
+                                if !content_image_result_is_current(node, &url, base_url) { return; }
+                                let controls_layout = can_paint && element_image_intrinsic_size_controls_layout(node);
+                                let state = node.content_image.as_mut().unwrap();
+                                if state.status == ContentImageStatus::Pending && !state.has_pixels()
+                                    && (state.image_width, state.image_height) != (width, height)
+                                {
+                                    if let Some(e) = evidence.as_mut() { e.natural_changed_copies += 1; }
+                                    state.image_width = width; state.image_height = height;
+                                    needs_relayout |= controls_layout;
+                                    if controls_layout { crate::css::cascade::mark_layout_subtree_dirty(node); }
+                                }
+                                return;
+                            }
                             if !element_image_result_is_current(node, &url, base_url, false) {
                                 return;
                             }
+                            if node.stage_native_image_dimensions(&url, width, height) { return; }
                             if node.image_width != width || node.image_height != height {
+                                if let Some(e) = evidence.as_mut() { e.natural_changed_copies += 1; }
                                 node.image_width = width;
                                 node.image_height = height;
-                                needs_relayout |=
-                                    node.style.width.is_auto() || node.style.height.is_auto();
+                                needs_relayout |= can_paint && element_image_intrinsic_size_controls_layout(node);
+                                if can_paint && element_image_intrinsic_size_controls_layout(node) {
+                                    crate::css::cascade::mark_layout_subtree_dirty(node);
+                                }
                             }
                         };
                         let root_updated = update_image_target_in_root(
                             &mut self.root,
+                            &self.node_index,
                             node_id,
                             &path,
+                            sample,
                             &mut update,
                         );
                         if node_id != 0 {
@@ -863,14 +2605,26 @@ impl Document {
                         }
                         if needs_relayout {
                             if root_updated {
-                                mark_image_layout_path_dirty(&mut self.root, node_id, &path);
+                                marker_changed = mark_image_layout_path_dirty(&mut self.root, &self.node_index, sample, node_id, &path);
                             }
                             poll.needs_relayout = true;
                             poll.loaded_any = true;
                         }
+                    } else if let Some(e) = evidence.as_mut() {
+                        e.participation_free_dimension_messages += 1;
+                    }
+                    if marker_changed {
+                        #[cfg(test)]
+                        if let Some(sample) = participation.as_ref() {
+                            image_completion_preparation_tests::record(sample.test_work_counts());
+                        }
+                        participation = None;
+                        participation_invalidated = true;
                     }
                     processed += 1;
-                    if processed >= max_images || (time_limited && start.elapsed() >= max_time) {
+                    if let Some(stop) = image_poll_budget_stop(processed, max_images, time_limited,
+                        || image_poll_expired(start, max_time)) {
+                        if let Some(e) = evidence.as_mut() { e.stop = stop; }
                         break;
                     }
                     continue;
@@ -881,6 +2635,8 @@ impl Document {
                     target,
                     url,
                     decoded,
+                } | PendingImageResult::Preview {
+                    node_id, path, target, url, decoded,
                 } => (node_id, path, target, url, decoded),
                 PendingImageResult::Failed {
                     node_id,
@@ -889,16 +2645,95 @@ impl Document {
                     url,
                     error,
                 } => {
-                    self.image_load_errors.push((path, target, url, error));
-                    let _ = node_id;
+                    let mut record_error = target != PendingImageTarget::ContentImage;
+                    if matches!(target, PendingImageTarget::Element | PendingImageTarget::ElementFallback | PendingImageTarget::ContentImage) {
+                        let sample = participation.get_or_insert_with(|| RenderedResourceParticipation::collect(&self.root));
+                        let mut changed = false;
+                        let mut visible_changed = false;
+                        let mut needs_relayout = false;
+                        let mut rect = None;
+                        let base_url = &self.base_url;
+                        let mut fail = |node: &mut WebCore| {
+                            let can_paint = sample.contains(node, target != PendingImageTarget::ContentImage);
+                            if target == PendingImageTarget::ContentImage {
+                                if !content_image_result_is_current(node, &url, base_url) { return; }
+                                let controls_layout = can_paint && element_image_intrinsic_size_controls_layout(node);
+                                let state = node.content_image.as_mut().unwrap();
+                                if state.status == ContentImageStatus::Failed { return; }
+                                state.fail();
+                                node.layout.paint_dirty |= can_paint;
+                                needs_relayout |= controls_layout;
+                                if controls_layout { crate::css::cascade::mark_layout_subtree_dirty(node); }
+                                if can_paint { rect = Some(match rect {
+                                    Some(existing) => union_rect(existing, node.layout.border_rect),
+                                    None => node.layout.border_rect,
+                                }); }
+                                visible_changed |= can_paint;
+                                changed = true;
+                                return;
+                            }
+                            if !node.is_image_element() || node.image_load_failed
+                                || (matches!(target, PendingImageTarget::ElementFallback)
+                                    && !node.resolved_src.is_empty() && node.resolved_src != url)
+                                || !element_image_result_is_current(node, &url, base_url,
+                                    matches!(target, PendingImageTarget::ElementFallback))
+                            {
+                                return;
+                            }
+                            node.fail_native_image_request(&url);
+                            if node.image_data.is_some() || node.svg_document.is_some() { return; }
+                            node.image_load_failed = true;
+                            node.layout.paint_dirty |= can_paint;
+                            needs_relayout |= can_paint && (node.terminal_empty_image() || node.terminal_invalid_content_image() || node.counter_symbol_image
+                                || node.image_width == 0 || node.image_height == 0)
+                                && (node.style.width.is_auto() || node.style.height.is_auto());
+                            if can_paint && needs_relayout { crate::css::cascade::mark_layout_subtree_dirty(node); }
+                            if can_paint { rect = Some(match rect {
+                                Some(existing) => union_rect(existing, node.layout.border_rect),
+                                None => node.layout.border_rect,
+                            }); }
+                            visible_changed |= can_paint;
+                            changed = true;
+                        };
+                        let root_updated = update_image_target_in_root(&mut self.root, &self.node_index, node_id, &path, sample, &mut fail);
+                        if node_id != 0 {
+                            for pending in self.pending_nodes.values_mut() {
+                                for_each_webcore_mut_by_id(pending, node_id, &mut fail);
+                            }
+                        }
+                        if changed {
+                            record_error = true;
+                            poll.loaded_any |= visible_changed;
+                            if needs_relayout {
+                                if root_updated { marker_changed = mark_image_layout_path_dirty(&mut self.root, &self.node_index, sample, node_id, &path); }
+                                poll.needs_relayout = true;
+                            } else if let Some(rect) = rect { poll.paint_rects.push(rect); }
+                        }
+                    } else if let Some(e) = evidence.as_mut() {
+                        e.participation_free_failure_messages += 1;
+                    }
+                    if marker_changed {
+                        #[cfg(test)]
+                        if let Some(sample) = participation.as_ref() {
+                            image_completion_preparation_tests::record(sample.test_work_counts());
+                        }
+                        participation = None;
+                        participation_invalidated = true;
+                    }
+                    if record_error { self.image_load_errors.push((path, target, url, error)); }
                     processed += 1;
-                    if processed >= max_images || (time_limited && start.elapsed() >= max_time) {
+                    if let Some(stop) = image_poll_budget_stop(processed, max_images, time_limited,
+                        || image_poll_expired(start, max_time)) {
+                        if let Some(e) = evidence.as_mut() { e.stop = stop; }
                         break;
                     }
                     continue;
                 }
             };
+            let sample = participation.get_or_insert_with(|| RenderedResourceParticipation::collect(&self.root));
             let mut loaded_target = false;
+            let mut visible_loaded = false;
+            let mut loaded_svg_animation = false;
             let mut target_needs_relayout = false;
             let mut paint_rect = None;
             let loaded_path = path.clone();
@@ -906,11 +2741,54 @@ impl Document {
             let base_url = self.base_url.clone();
             let device_pixel_ratio = self.device_pixel_ratio;
             let mut apply_to_node = |node: &mut WebCore| {
-                paint_rect = Some(match paint_rect {
+                let native = matches!(target, PendingImageTarget::Element | PendingImageTarget::ElementFallback)
+                    || (target == PendingImageTarget::SvgReference && node.current_content_image().is_none());
+                let can_paint = sample.contains(node, native);
+                let previous_paint_rect = paint_rect;
+                if can_paint { paint_rect = Some(match paint_rect {
                     Some(existing) => union_rect(existing, node.layout.border_rect),
                     None => node.layout.border_rect,
-                });
+                }); }
                 match target {
+                    PendingImageTarget::ContentImage => {
+                        if !content_image_result_is_current(node, &url, &base_url) {
+                            paint_rect = previous_paint_rect;
+                            return;
+                        }
+                        let controls_layout = can_paint && element_image_intrinsic_size_controls_layout(node);
+                        let state = node.content_image.as_mut().unwrap();
+                        let old_size = state.natural_dimensions();
+                        let identical = match &decoded {
+                            DecodedImage::Raster(data, w, h) => state.status == ContentImageStatus::Ready
+                                && state.image_data.as_ref().is_some_and(|old| std::sync::Arc::ptr_eq(old, data))
+                                && (state.image_data_width, state.image_data_height) == (*w, *h)
+                                && state.animated_image.is_none() && state.svg_document.is_none(),
+                            _ => false,
+                        };
+                        state.set_decoded(decoded.clone());
+                        if let Some(e) = evidence.as_mut() {
+                            e.natural_changed_copies += usize::from(old_size != state.natural_dimensions());
+                        }
+                        target_needs_relayout |= controls_layout && old_size != state.natural_dimensions();
+                        let dirty_geometry = controls_layout && old_size != state.natural_dimensions();
+                        loaded_target = true;
+                        if identical { paint_rect = previous_paint_rect; }
+                        loaded_svg_animation |= can_paint && state.svg_document.as_deref()
+                            .is_some_and(crate::svg::animation::document_has_svg_animations);
+                        if dirty_geometry { crate::css::cascade::mark_layout_subtree_dirty(node); }
+                    }
+                    PendingImageTarget::SvgReference => {
+                        if let Some(state) = node.content_image.as_mut()
+                            && let Some(owner) = state.svg_document.as_mut()
+                        {
+                            loaded_target |= std::sync::Arc::make_mut(owner)
+                                .attach_external_resource(&url, &base_url, decoded.clone());
+                        }
+                        if node.content_image.is_none() && let Some(owner) = node.svg_document.as_mut()
+                        {
+                            loaded_target = owner.attach_external_resource(&url, &base_url, decoded.clone());
+                        }
+                    }
                     PendingImageTarget::Element | PendingImageTarget::ElementFallback => {
                         if !element_image_result_is_current(
                             node,
@@ -926,22 +2804,51 @@ impl Document {
                         {
                             return;
                         }
+                        if is_preview && node.stage_native_image_preview(&url, &decoded) { return; }
                         let old_size = (node.image_width, node.image_height);
                         let intrinsic_size_controls_layout =
-                            node.style.width.is_auto() || node.style.height.is_auto();
-                        crate::html::set_decoded_image_on_node(node, decoded.clone());
+                            can_paint && element_image_intrinsic_size_controls_layout(node);
+                        let identical_raster = match &decoded {
+                            DecodedImage::Raster(data, width, height) => {
+                                *width > 0 && *height > 0
+                                    && old_size == (*width, *height)
+                                    && (node.image_data_width, node.image_data_height) == (*width, *height)
+                                    && node.image_data.as_ref().is_some_and(|old| std::sync::Arc::ptr_eq(old, data))
+                                    && !node.image_load_failed
+                                    && node.image_is_fallback == matches!(target, PendingImageTarget::ElementFallback)
+                                    && node.svg_document.is_none()
+                                    && node.animated_image.is_none()
+                                    && node.animated_image_frame == 0
+                                    && node.animated_image_last_tick.is_none()
+                            }
+                            _ => false,
+                        };
+                        crate::images::set_decoded_image_payload_on_node(node, decoded.clone());
+                        if let Some(e) = evidence.as_mut() {
+                            e.natural_changed_copies += usize::from(old_size != (node.image_width, node.image_height));
+                        }
+                        node.publish_native_image_request(&url, is_preview,
+                            matches!(target, PendingImageTarget::ElementFallback));
                         node.image_is_fallback =
                             matches!(target, PendingImageTarget::ElementFallback);
                         target_needs_relayout |= intrinsic_size_controls_layout
                             && old_size != (node.image_width, node.image_height);
+                        if intrinsic_size_controls_layout && old_size != (node.image_width, node.image_height) {
+                            crate::css::cascade::mark_layout_subtree_dirty(node);
+                        }
                         loaded_target = true;
+                        // A terminal result may repeat the preview's exact Arc.
+                        // Still install and finish bookkeeping, but add no damage.
+                        if identical_raster {
+                            paint_rect = previous_paint_rect;
+                        }
                     }
                     PendingImageTarget::Background => {
                         let selected = node.style.background_image_url_for_dpr(device_pixel_ratio);
                         let expected = crate::html::resolve_url(&selected, &base_url);
                         if selected.is_empty()
                             || (url != expected
-                                && (node.bg_image_data.is_some()
+                                && (node.has_background_image(None)
                                     || node.style.rare().background_image_set_source.is_none()))
                         {
                             return;
@@ -966,11 +2873,7 @@ impl Document {
                         };
                         let selected = layer.image_url_for_dpr(device_pixel_ratio);
                         let expected = crate::html::resolve_url(&selected, &base_url);
-                        let loaded = node
-                            .additional_bg_images
-                            .get(layer_index)
-                            .and_then(|image| image.as_ref())
-                            .is_some();
+                        let loaded = node.has_background_image(Some(layer_index));
                         if selected.is_empty()
                             || (url != expected && (loaded || layer.image_set_source.is_none()))
                         {
@@ -1007,7 +2910,7 @@ impl Document {
                                         .mask_images
                                         .as_ref()
                                         .and_then(|images| {
-                                            images.get_for_source(0, node.style.mask_source_key(0)?)
+                                            images.has_for_source(0, node.style.mask_source_key(0)?).then_some(())
                                         })
                                         .is_some()))
                         {
@@ -1045,10 +2948,10 @@ impl Document {
                                         .mask_images
                                         .as_ref()
                                         .and_then(|images| {
-                                            images.get_for_source(
+                                            images.has_for_source(
                                                 layer_index + 1,
                                                 node.style.mask_source_key(layer_index + 1)?,
-                                            )
+                                            ).then_some(())
                                         })
                                         .is_some()))
                         {
@@ -1065,22 +2968,29 @@ impl Document {
                         }
                     }
                 }
+                visible_loaded |= loaded_target && can_paint;
+                if loaded_target && can_paint && (node.has_svg_background_animations()
+                    || (!node.has_css_replacement_image() && node.svg_document.as_ref().is_some_and(crate::svg::animation::document_has_svg_animations)))
+                {
+                    loaded_svg_animation = true;
+                }
             };
             let root_updated =
-                update_image_target_in_root(&mut self.root, node_id, &path, &mut apply_to_node);
+                update_image_target_in_root(&mut self.root, &self.node_index, node_id, &path, sample, &mut apply_to_node);
             if node_id != 0 {
                 for pending in self.pending_nodes.values_mut() {
                     for_each_webcore_mut_by_id(pending, node_id, &mut apply_to_node);
                 }
             }
             if loaded_target {
+                self.needs_animation_frame |= visible_loaded && loaded_svg_animation;
                 self.image_load_errors
                     .retain(|(err_path, err_target, _, _)| {
                         err_path != &loaded_path || *err_target != loaded_target_kind
                     });
                 if target_needs_relayout {
                     if root_updated {
-                        mark_image_layout_path_dirty(&mut self.root, node_id, &path);
+                        marker_changed = mark_image_layout_path_dirty(&mut self.root, &self.node_index, sample, node_id, &path);
                     }
                     poll.needs_relayout = true;
                 } else if let Some(rect) = paint_rect
@@ -1089,15 +2999,34 @@ impl Document {
                 {
                     poll.paint_rects.push(rect);
                 }
-                poll.loaded_any = true;
+                poll.loaded_any |= visible_loaded;
+            }
+            if marker_changed {
+                #[cfg(test)]
+                if let Some(sample) = participation.as_ref() {
+                    image_completion_preparation_tests::record(sample.test_work_counts());
+                }
+                participation = None;
+                participation_invalidated = true;
             }
             processed += 1;
-            if processed >= max_images || (time_limited && start.elapsed() >= max_time) {
+            if let Some(stop) = image_poll_budget_stop(processed, max_images, time_limited,
+                || image_poll_expired(start, max_time)) {
+                if let Some(e) = evidence.as_mut() { e.stop = stop; }
                 break;
             }
         }
+        #[cfg(test)]
+        image_completion_preparation_tests::record(participation.as_ref()
+            .map(RenderedResourceParticipation::test_work_counts).unwrap_or([0; 3]));
         if !finished {
             self.pending_images = Some(rx);
+        }
+        if let Some(e) = evidence.as_mut() {
+            e.processed = processed;
+            e.relayout_polls = usize::from(poll.needs_relayout);
+            e.participation_avoided_polls = usize::from(processed != 0 && participation.is_none()
+                && !participation_invalidated);
         }
         poll
     }
@@ -1136,6 +3065,12 @@ impl Document {
         scroll_y: f32,
         viewport_h: f32,
     ) -> AnimatedImageTick {
+        self.tick_animated_images_with_pixels(now, scroll_y, viewport_h, false).0
+    }
+
+    pub(crate) fn tick_animated_images_with_pixels(
+        &mut self, now: std::time::Instant, scroll_y: f32, viewport_h: f32, capture: bool,
+    ) -> (AnimatedImageTick, Vec<crate::renderer::CommittedPixelUpdate>, bool) {
         fn tick_node(
             node: &mut WebCore,
             now: std::time::Instant,
@@ -1145,6 +3080,9 @@ impl Document {
             clip_top: f32,
             clip_bottom: f32,
             tick: &mut AnimatedImageTick,
+            capture: bool,
+            updates: &mut Vec<crate::renderer::CommittedPixelUpdate>,
+            complete: &mut bool,
         ) {
             let visible = inherited_visible && !animated_image_hidden_by_style(node);
             if !visible {
@@ -1153,6 +3091,28 @@ impl Document {
             }
             let intersects =
                 animated_image_intersects_clip(node, scroll_y, viewport_h, clip_top, clip_bottom);
+            if let Some(image) = node.content_image.as_mut() {
+                let old = capture.then(|| image.image_data.clone()).flatten();
+                let old_size = (image.image_data_width, image.image_data_height);
+                let changed = tick_content_image(image, now, intersects,
+                    node.layout.border_rect.w.ceil().max(1.0) as u32,
+                    node.layout.border_rect.h.ceil().max(1.0) as u32);
+                if changed {
+                    tick.changed_any = true;
+                    if capture {
+                        if old_size == (image.image_data_width, image.image_data_height)
+                            && let (Some(old), Some(new)) = (old, image.image_data.as_ref())
+                        {
+                            updates.push(crate::renderer::CommittedPixelUpdate {
+                                old, new: new.clone(), width: old_size.0, height: old_size.1,
+                            });
+                        } else { *complete = false; }
+                    }
+                    let rect = node.layout.border_rect;
+                    if rect.w > 0.0 && rect.h > 0.0 { tick.paint_rects.push(rect); }
+                }
+                return;
+            }
             if intersects {
                 if let Some(animated) = node.animated_image.as_mut() {
                     if animated.source_bytes.is_some() && !animated.fully_decoded {
@@ -1163,12 +3123,21 @@ impl Document {
                             target_width,
                             target_height,
                         ) {
+                            let old = capture.then(|| node.image_data.clone()).flatten();
+                            let old_size = (node.image_data_width, node.image_data_height);
                             node.animated_image_frame = 0;
                             node.animated_image_last_tick = Some(now);
                             node.image_data =
                                 animated.frames.first().map(|frame| frame.pixels.clone());
                             node.image_data_width = animated.width;
                             node.image_data_height = animated.height;
+                            if capture && old_size == (animated.width, animated.height) {
+                                if let (Some(old), Some(new)) = (old, node.image_data.as_ref()) {
+                                    updates.push(crate::renderer::CommittedPixelUpdate {
+                                        old, new: new.clone(), width: old_size.0, height: old_size.1,
+                                    });
+                                } else { *complete = false; }
+                            } else if capture { *complete = false; }
                             tick.changed_any = true;
                             let rect = node.layout.border_rect;
                             if rect.w > 0.0 && rect.h > 0.0 {
@@ -1187,9 +3156,18 @@ impl Document {
                             node.animated_image_frame = next;
                             node.animated_image_last_tick = Some(frame_start);
                             if next != current {
+                                let old = capture.then(|| node.image_data.clone()).flatten();
+                                let old_size = (node.image_data_width, node.image_data_height);
                                 node.image_data = Some(animated.frames[next].pixels.clone());
                                 node.image_data_width = animated.width;
                                 node.image_data_height = animated.height;
+                                if capture && old_size == (animated.width, animated.height) {
+                                    if let (Some(old), Some(new)) = (old, node.image_data.as_ref()) {
+                                        updates.push(crate::renderer::CommittedPixelUpdate {
+                                            old, new: new.clone(), width: old_size.0, height: old_size.1,
+                                        });
+                                    } else { *complete = false; }
+                                } else if capture { *complete = false; }
                                 tick.changed_any = true;
                                 let rect = node.layout.border_rect;
                                 if rect.w > 0.0 && rect.h > 0.0 {
@@ -1201,8 +3179,26 @@ impl Document {
                         }
                     }
                 }
-            } else if collapse_node_animation(node) {
-                tick.changed_any = true;
+            } else {
+                let may_collapse = node.animated_image.as_ref().is_some_and(|animated|
+                    animated.fully_decoded && animated.source_bytes.is_some() && animated.frames.len() > 1);
+                let old = (capture && may_collapse).then(|| node.image_data.clone()).flatten();
+                let old_size = (node.image_data_width, node.image_data_height);
+                if collapse_node_animation(node) {
+                    let unchanged = old.as_ref().zip(node.image_data.as_ref()).is_some_and(|(a, b)|
+                        std::sync::Arc::ptr_eq(a, b))
+                        && old_size == (node.image_data_width, node.image_data_height);
+                    if !capture || !unchanged {
+                        tick.changed_any = true;
+                        if capture && old_size == (node.image_data_width, node.image_data_height) {
+                            if let (Some(old), Some(new)) = (old, node.image_data.as_ref()) {
+                                updates.push(crate::renderer::CommittedPixelUpdate {
+                                    old, new: new.clone(), width: old_size.0, height: old_size.1,
+                                });
+                            } else { *complete = false; }
+                        } else if capture { *complete = false; }
+                    }
+                }
             }
             let (child_clip_top, child_clip_bottom) =
                 animated_child_clip(node, scroll_y, viewport_h, clip_top, clip_bottom);
@@ -1219,6 +3215,9 @@ impl Document {
                     child_clip_top,
                     child_clip_bottom,
                     tick,
+                    capture,
+                    updates,
+                    complete,
                 );
             }
         }
@@ -1226,6 +3225,8 @@ impl Document {
         let clip_top = scroll_y;
         let clip_bottom = scroll_y + viewport_h;
         let mut tick = AnimatedImageTick::default();
+        let mut updates = Vec::new();
+        let mut complete = true;
         tick_node(
             &mut self.root,
             now,
@@ -1235,8 +3236,11 @@ impl Document {
             clip_top,
             clip_bottom,
             &mut tick,
+            capture,
+            &mut updates,
+            &mut complete,
         );
-        tick
+        (tick, updates, complete)
     }
 
     pub fn has_animated_images(&self) -> bool {
@@ -1256,13 +3260,21 @@ impl Document {
         next_visible_animated_image_deadline(&self.root, now, scroll_y, viewport_h)
     }
 
-    /// Rebuild the O(1) node index by walking the tree and storing pointers.
+    /// Rebuild cached light-tree node paths for validated O(depth) lookup.
     /// Called after layout (tree structure is stable until next mutation).
     pub fn rebuild_node_index(&mut self) {
         self.node_index.clear();
         fn collect(node: &WebCore, path: &mut Vec<u32>, map: &mut HashMap<u32, Vec<u32>>) {
             if node.node_id != 0 {
-                map.insert(node.node_id, path.clone());
+                match map.entry(node.node_id) {
+                    std::collections::hash_map::Entry::Vacant(entry) => {
+                        entry.insert(path.clone());
+                    }
+                    std::collections::hash_map::Entry::Occupied(mut entry) => {
+                        // Ambiguous identities cannot authenticate an indexed path.
+                        *entry.get_mut() = vec![u32::MAX];
+                    }
+                }
             }
             for (i, child) in node.children.iter().enumerate() {
                 path.push(i as u32);
@@ -1279,31 +3291,14 @@ impl Document {
         self.rebuild_node_index();
     }
 
-    /// O(1) node lookup by node_id. Uses the cached pointer index.
-    /// Falls back to tree walk if index is empty (not yet built).
+    /// Follow a validated cached node path in O(depth), falling back to a tree walk.
     #[inline]
     pub fn get_box_by_id(&self, node_id: u32) -> Option<&WebCore> {
         if node_id == 0 {
             return None;
         }
-        // Follow the cached path. O(depth) rather than O(1), and no `unsafe`:
-        // a stale path leads somewhere wrong, which the id check below
-        // rejects, where a stale POINTER was undefined behaviour.
-        if let Some(path) = self.node_index.get(&node_id) {
-            let mut cur = &self.root;
-            let mut ok = true;
-            for step in path {
-                match cur.children.get(*step as usize) {
-                    Some(next) => cur = next,
-                    None => {
-                        ok = false;
-                        break;
-                    }
-                }
-            }
-            if ok && cur.node_id == node_id {
-                return Some(cur);
-            }
+        if let Some(node) = Self::indexed_box_by_id(&self.root, &self.node_index, node_id) {
+            return Some(node);
         }
         // Fallback: tree walk (index not built yet)
         fn walk(node: &WebCore, id: u32) -> Option<&WebCore> {
@@ -1327,10 +3322,69 @@ impl Document {
         walk(&self.root, node_id)
     }
 
-    /// Same as get_box_by_id — O(1) when index is built.
+    pub(crate) fn indexed_box_by_id<'a>(
+        root: &'a WebCore,
+        index: &HashMap<u32, Vec<u32>>,
+        node_id: u32,
+    ) -> Option<&'a WebCore> {
+        if node_id == 0 { return None; }
+        // Follow the cached path. O(depth) rather than O(1), and no `unsafe`:
+        // a stale path leads somewhere wrong, which the id check below
+        // rejects, where a stale POINTER was undefined behaviour.
+        if let Some(path) = index.get(&node_id) {
+            let mut cur = root;
+            #[cfg(test)]
+            image_dirty_path_tests::record_visit(1);
+            let mut ok = true;
+            for step in path {
+                match cur.children.get(*step as usize) {
+                    Some(next) => {
+                        cur = next;
+                        #[cfg(test)]
+                        image_dirty_path_tests::record_visit(1);
+                    }
+                    None => {
+                        ok = false;
+                        break;
+                    }
+                }
+            }
+            if ok && cur.node_id == node_id {
+                return Some(cur);
+            }
+        }
+        None
+    }
+
+    /// Same validated path lookup as get_box_by_id.
     #[inline]
     pub fn get_node(&self, node_id: u32) -> Option<&WebCore> {
         self.get_box_by_id(node_id)
+    }
+
+    pub(crate) fn input_propagation_path(&self, target: u32) -> Vec<(u32, u32)> {
+        if target != 0 && let Some(steps) = self.node_index.get(&target) {
+            let mut node = &self.root;
+            let mut path = vec![
+                (crate::dom::events::WINDOW_TARGET, 0),
+                (crate::dom::events::DOCUMENT_TARGET, 0),
+                (node.node_id, 0),
+            ];
+            let mut valid = true;
+            for step in steps {
+                let Some(child) = node.children.get(*step as usize) else {
+                    valid = false;
+                    break;
+                };
+                node = child;
+                path.push((node.node_id, 0));
+            }
+            if valid && node.node_id == target {
+                return path;
+            }
+        }
+        // Shadow children are not indexed; mutations can also stale a path.
+        crate::dom::events::EventTargetMap::propagation_path(&self.root, target)
     }
 
     /// O(1) mutable node lookup via tree walk (arena stores clones, not references).
@@ -1381,14 +3435,14 @@ impl Document {
     }
 
     pub fn walk_all_mut<F: FnMut(&mut WebCore)>(root: &mut WebCore, f: &mut F) {
-        f(root);
-        if let Some(shadow) = root.shadow_root.as_mut() {
-            for child in &mut shadow.children {
-                Self::walk_all_mut(child, f);
+        let mut pending = vec![root];
+        while let Some(node) = pending.pop() {
+            f(node);
+            // Reverse insertion preserves shadow-before-light depth-first order.
+            pending.extend(node.children.iter_mut().rev());
+            if let Some(shadow) = node.shadow_root.as_mut() {
+                pending.extend(shadow.children.iter_mut().rev());
             }
-        }
-        for child in &mut root.children {
-            Self::walk_all_mut(child, f);
         }
     }
 
@@ -1401,114 +3455,24 @@ impl Document {
                 .find(|child| child.tag == "html")?
         };
         if html.style.overflow_x != Overflow::Visible || html.style.overflow_y != Overflow::Visible
+            || html.used_display() == Display::None
         {
             return None;
         }
+        if html.style.has_containment() { return None; }
         html.effective_children()
             .iter()
-            .find(|child| child.tag == "body")
+            .find(|child| child.tag == "body" && child.used_display() != Display::None)
+            .filter(|body| !body.style.has_containment())
             .map(|body| body.node_id)
     }
 
-    /// Compute the full scrollable extent of the document.
-    /// Walks all elements and returns the maximum bottom/right edge,
-    /// ignoring containers with `height: 100vh` or similar constraints.
+    /// Read the natural scrollable extent retained by layout.
     pub fn scroll_height(root: &WebCore) -> f32 {
-        fn walk_scroll(
-            node: &WebCore,
-            max_bottom: &mut f32,
-            is_root: bool,
-            inside_svg_foreign_content: bool,
-            viewport_overflow_body: Option<u32>,
-        ) {
-            if inside_svg_foreign_content {
-                return;
-            }
-            if matches!(node.style.display, Display::None) {
-                return;
-            }
-            if crate::layout::is_layout_inert_svg_node(node) {
-                return;
-            }
-            // Fixed elements don't contribute to scroll height
-            if matches!(node.style.position, Position::Fixed) {
-                return;
-            }
-            let viewport_overflow = viewport_overflow_body == Some(node.node_id);
-            // Absolute elements contribute only if they're within the document flow area
-            // (some abs elements are positioned far off-screen as accessibility hacks)
-            let contributes_own_scroll_extent = !matches!(node.style.display, Display::Contents)
-                && !(node.is_text_node() && node.text.trim().is_empty());
-
-            if matches!(node.style.position, Position::Absolute) {
-                if !contributes_own_scroll_extent {
-                    for child in &node.children {
-                        walk_scroll(
-                            child,
-                            max_bottom,
-                            false,
-                            node.tag == "svg"
-                                && crate::layout::is_svg_foreign_content_tag(&child.tag),
-                            viewport_overflow_body,
-                        );
-                    }
-                    return;
-                }
-                // A tall positioned page starting near the origin contributes its full height.
-                // The top-edge limit only excludes far-offscreen accessibility content.
-                let bottom = node.layout.margin_rect.y + node.layout.margin_rect.h;
-                if node.layout.margin_rect.h > 0.0
-                    && bottom > 0.0
-                    && node.layout.margin_rect.y < *max_bottom * 3.0 + 2000.0
-                {
-                    if bottom > *max_bottom {
-                        *max_bottom = bottom;
-                    }
-                } else {
-                    return;
-                }
-            } else
-            // The root box height is overwritten with the previous scroll
-            // extent after layout, so counting it here creates a ratchet:
-            // pages can grow but never shrink when display/content collapses.
-            // Use descendants to compute the natural document extent instead.
-            if !is_root && contributes_own_scroll_extent {
-                if node.layout.margin_rect.h <= 0.0 && !viewport_overflow {
-                    return;
-                }
-                let bottom = node.layout.margin_rect.y + node.layout.margin_rect.h;
-                if bottom > *max_bottom {
-                    *max_bottom = bottom;
-                }
-            }
-            if !is_root
-                && !viewport_overflow
-                && matches!(
-                    node.style.overflow_y,
-                    Overflow::Hidden | Overflow::Clip | Overflow::Scroll | Overflow::Auto
-                )
-            {
-                return;
-            }
-            for child in &node.children {
-                walk_scroll(
-                    child,
-                    max_bottom,
-                    false,
-                    node.tag == "svg" && crate::layout::is_svg_foreign_content_tag(&child.tag),
-                    viewport_overflow_body,
-                );
-            }
-        }
-        let mut max_bottom = 0.0;
-        walk_scroll(
-            root,
-            &mut max_bottom,
-            true,
-            false,
-            Self::viewport_overflow_body(root),
-        );
-        max_bottom
+        // Use layout's retained overflow, not a viewport floor or canvas height.
+        // A short CSS root can have distant positioned descendants, and a
+        // formerly tall page must shrink when those descendants disappear.
+        (root.layout.content_rect.y + root.layout.scroll_height).max(0.0)
     }
 
     pub fn cached_scroll_height(&self) -> f32 {
@@ -1532,48 +3496,9 @@ impl Document {
     }
 
     pub fn scroll_width(root: &WebCore) -> f32 {
-        let mut right = root.layout.margin_rect.w;
-        let mut pending = vec![(root, true, false)];
-        while let Some((node, is_root, inside_svg_foreign_content)) = pending.pop() {
-            if inside_svg_foreign_content
-                || matches!(node.style.display, Display::None)
-                || crate::layout::is_layout_inert_svg_node(node)
-                || matches!(node.style.position, Position::Fixed)
-            {
-                continue;
-            }
-            let contributes = !matches!(node.style.display, Display::Contents)
-                && !(node.is_text_node() && node.text.trim().is_empty());
-            if contributes && !is_root {
-                let rect = node.layout.margin_rect;
-                let edge = rect.x + rect.w;
-                if matches!(node.style.position, Position::Absolute) {
-                    if rect.w > 0.0 && edge > 0.0 && edge < right * 3.0 + 2000.0 {
-                        right = right.max(edge);
-                    } else {
-                        continue;
-                    }
-                } else if rect.w > 0.0 {
-                    right = right.max(edge);
-                }
-            }
-            if !is_root
-                && matches!(
-                    node.style.overflow_x,
-                    Overflow::Hidden | Overflow::Clip | Overflow::Scroll | Overflow::Auto
-                )
-            {
-                continue;
-            }
-            pending.extend(node.children.iter().map(|child| {
-                (
-                    child,
-                    false,
-                    node.tag == "svg" && crate::layout::is_svg_foreign_content_tag(&child.tag),
-                )
-            }));
-        }
-        right
+        // Layout has already projected transforms and clipped nested overflow.
+        // A second raw descendant walk would count unpainted pre-transform boxes.
+        root.layout.margin_rect.w.max(root.layout.content_rect.x + root.layout.scroll_width)
     }
 
     pub fn cached_scroll_width(&self) -> f32 {
@@ -1603,12 +3528,9 @@ impl Document {
         if locks(&self.root.style) {
             return true;
         }
-        self.root
-            .children
-            .iter()
-            .find(|child| child.tag == "body")
-            .map(|body| locks(&body.style))
-            .unwrap_or(false)
+        Self::viewport_overflow_body(&self.root)
+            .and_then(|id| self.find_webcore(id))
+            .is_some_and(|body| locks(&body.style))
     }
 }
 
@@ -1649,6 +3571,40 @@ fn advance_animated_image_frame(
     })
 }
 
+fn tick_content_image(image: &mut ContentImageState, now: std::time::Instant,
+    visible: bool, target_width: u32, target_height: u32,
+) -> bool {
+    let Some(animated) = image.animated_image.as_mut() else { return false; };
+    let mut changed = false;
+    if !visible {
+        if animated.fully_decoded && animated.source_bytes.is_some() && animated.frames.len() > 1
+            && crate::html::collapse_animated_image(std::sync::Arc::make_mut(animated), image.animated_image_frame)
+        {
+            image.animated_image_frame = 0; image.animated_image_last_tick = None;
+            changed = true;
+        }
+    } else {
+        if animated.source_bytes.is_some() && !animated.fully_decoded
+            && crate::html::poll_animated_image_expansion(std::sync::Arc::make_mut(animated), target_width, target_height)
+        {
+            image.animated_image_frame = 0; image.animated_image_last_tick = Some(now);
+            changed = true;
+        }
+        let current = image.animated_image_frame.min(animated.frames.len().saturating_sub(1));
+        if let Some((next, start)) = advance_animated_image_frame(animated, current,
+            image.animated_image_last_tick.unwrap_or(now), now)
+        {
+            image.animated_image_frame = next; image.animated_image_last_tick = Some(start);
+            changed |= next != current;
+        } else if image.animated_image_last_tick.is_none() { image.animated_image_last_tick = Some(now); }
+    }
+    if changed {
+        image.image_data = animated.frames.get(image.animated_image_frame).map(|frame| frame.pixels.clone());
+        image.image_data_width = animated.width; image.image_data_height = animated.height;
+    }
+    changed
+}
+
 fn collapse_node_animation(node: &mut WebCore) -> bool {
     let Some(animated) = node.animated_image.as_mut() else {
         return false;
@@ -1665,6 +3621,10 @@ fn collapse_node_animation(node: &mut WebCore) -> bool {
 }
 
 fn collapse_animated_subtree(node: &mut WebCore) {
+    if let Some(image) = node.content_image.as_mut() {
+        tick_content_image(image, std::time::Instant::now(), false, 1, 1);
+        return;
+    }
     collapse_node_animation(node);
     for child in &mut node.children {
         collapse_animated_subtree(child);
@@ -1672,10 +3632,25 @@ fn collapse_animated_subtree(node: &mut WebCore) {
 }
 
 fn has_animated_images(node: &WebCore) -> bool {
+    if let Some(image) = &node.content_image {
+        return image.animated_image.as_ref().is_some_and(|animated| animated.can_animate());
+    }
     node.animated_image
         .as_ref()
         .is_some_and(|animated| animated.can_animate())
         || node.children.iter().any(has_animated_images)
+}
+
+#[cfg(test)]
+thread_local! {
+    static ANIMATED_PRESENCE_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+impl Document {
+    #[cfg(test)]
+    pub(crate) fn take_animated_presence_visits_for_test() -> usize {
+        ANIMATED_PRESENCE_VISITS.with(|visits| visits.replace(0))
+    }
 }
 
 fn has_visible_animated_images(node: &WebCore, scroll_y: f32, viewport_h: f32) -> bool {
@@ -1687,9 +3662,15 @@ fn has_visible_animated_images(node: &WebCore, scroll_y: f32, viewport_h: f32) -
         clip_top: f32,
         clip_bottom: f32,
     ) -> bool {
+        #[cfg(test)]
+        ANIMATED_PRESENCE_VISITS.with(|visits| visits.set(visits.get() + 1));
         let visible = inherited_visible && !animated_image_hidden_by_style(node);
         if !visible {
             return false;
+        }
+        if let Some(image) = &node.content_image {
+            return animated_image_intersects_clip(node, scroll_y, viewport_h, clip_top, clip_bottom)
+                && image.animated_image.as_ref().is_some_and(|animated| animated.can_animate());
         }
         if animated_image_intersects_clip(node, scroll_y, viewport_h, clip_top, clip_bottom)
             && node
@@ -1746,6 +3727,17 @@ fn next_visible_animated_image_deadline(
         if !visible {
             return;
         }
+        if let Some(image) = &node.content_image {
+            if animated_image_intersects_clip(node, scroll_y, viewport_h, clip_top, clip_bottom)
+                && let Some(animated) = image.animated_image.as_ref().filter(|animated| animated.can_animate())
+                && let Some(frame) = animated.frames.get(image.animated_image_frame)
+            {
+                let delay = std::time::Duration::from_millis(frame.duration_ms.max(10) as u64);
+                let due = image.animated_image_last_tick.map(|last| last + delay).unwrap_or(now);
+                if best.is_none_or(|existing| due < existing) { *best = Some(due); }
+            }
+            return;
+        }
         if animated_image_intersects_clip(node, scroll_y, viewport_h, clip_top, clip_bottom)
             && let Some(animated) = node.animated_image.as_ref()
             && animated.can_animate()
@@ -1798,7 +3790,7 @@ fn next_visible_animated_image_deadline(
 }
 
 fn animated_image_hidden_by_style(node: &WebCore) -> bool {
-    matches!(node.style.display, Display::None)
+    matches!(node.used_display(), Display::None)
         || !node.style.visibility
         || node.style.opacity <= 0.0
 }
@@ -1835,7 +3827,7 @@ fn animated_child_clip(
         if content.h <= 0.0 {
             return (1.0, 0.0);
         }
-        let (top, bottom) = if matches!(node.style.position, Position::Fixed) {
+        let (top, bottom) = if node.is_viewport_fixed() {
             (scroll_y + content.y, scroll_y + content.y + content.h)
         } else {
             (content.y, content.y + content.h)
@@ -1848,7 +3840,7 @@ fn animated_child_clip(
 
 fn animated_vertical_interval(node: &WebCore, scroll_y: f32) -> (f32, f32) {
     let rect = node.layout.margin_rect;
-    if matches!(node.style.position, Position::Fixed) {
+    if node.is_viewport_fixed() {
         (scroll_y + rect.y, scroll_y + rect.y + rect.h)
     } else {
         (rect.y, rect.y + rect.h)
@@ -1881,6 +3873,452 @@ fn mark_layout_node_dirty(node: &mut WebCore) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn generated_content_image_results_reject_empty_and_stale_sources() {
+        let base = "https://example.test/";
+        let mut node = super::WebCore::new("img");
+        node.generated_content_image = true;
+        node.attributes.insert("src", "generated.svg");
+        let expected = "https://example.test/generated.svg";
+        assert!(super::element_image_result_is_current(&node, expected, base, false));
+        assert!(!super::element_image_result_is_current(&node, expected, base, true));
+        assert!(!super::element_image_result_is_current(&node, "https://example.test/old.svg", base, false));
+        node.attributes.insert("src", "");
+        assert!(!super::element_image_result_is_current(&node, expected, base, false));
+    }
+
+    #[test]
+    fn css_content_image_results_reject_empty_and_superseded_sources() {
+        let mut node = super::WebCore::new("img");
+        let base = "https://example.test/";
+        let author = "https://example.test/author.svg";
+        node.attributes.insert("src", "author.svg");
+        node.resolved_src = author.into();
+        crate::css::apply_property(std::sync::Arc::make_mut(&mut node.style), "content", "url('')");
+        super::reconcile_content_image(&mut node, base);
+        assert!(!super::content_image_result_is_current(&node, author, base));
+        assert!(super::element_image_result_is_current(&node, author, base, false));
+        crate::css::apply_property(std::sync::Arc::make_mut(&mut node.style), "content", "url(replacement.svg)");
+        let replacement = "https://example.test/replacement.svg";
+        super::reconcile_content_image(&mut node, base);
+        assert!(super::content_image_result_is_current(&node, replacement, base));
+        assert!(super::element_image_result_is_current(&node, author, base, false));
+        crate::css::apply_property(std::sync::Arc::make_mut(&mut node.style), "content", "url(next.svg)");
+        assert!(!super::content_image_result_is_current(&node, replacement, base));
+        crate::css::apply_property(std::sync::Arc::make_mut(&mut node.style), "content", "none");
+        super::reconcile_content_image(&mut node, base);
+        assert!(node.content_image.is_none());
+        assert_eq!(node.resolved_src, author);
+        assert!(super::element_image_result_is_current(&node, author, base, false));
+        node.attributes.remove("src");
+        node.resolved_src.clear();
+        assert!(!super::element_image_result_is_current(&node, replacement, base, false));
+        assert!(!super::element_image_result_is_current(&node, replacement, base, true));
+    }
+
+    fn resize_author_aggregate_fixture() -> Document {
+        let mut doc = crate::parse_html("<!doctype html><body><div class=probe></div>");
+        doc.base_url = "https://resize-aggregate.test/page".into();
+        doc.preserve_stylesheet_document_order = true;
+        doc.document_stylesheets = vec![
+            DocumentStylesheet::Inline {
+                css: ":root{--size:17px}body{margin:0}.probe{width:var(--size);height:11px;color:red;background:currentColor}@media(min-width:600px){:root{--size:23px}}@media(min-height:300px){@keyframes pulse{to{opacity:.4}}}".into(),
+                media: String::new(),
+            },
+            DocumentStylesheet::Linked { href: "middle.css".into(), media: "(min-width:500px)".into() },
+            DocumentStylesheet::Inline {
+                css: ".probe{color:green;padding-left:3px}".into(),
+                media: "(min-height:300px)".into(),
+            },
+        ];
+        let mut middle = crate::css::Stylesheet::default();
+        middle.parse_and_add_author(".probe{color:blue;margin-left:7px}");
+        doc.loaded_stylesheet_slots.insert(1, middle);
+        doc.reevaluate_stylesheet_media(640.0, 400.0);
+        doc.style_dirty = false;
+        doc
+    }
+
+    fn assert_resize_author_aggregate_parity(actual: &Document, expected: &Document) {
+        assert!(crate::css::cascade_preparation::same_sheet_source(
+            &actual.stylesheet, &expected.stylesheet));
+        assert_eq!(actual.stylesheet.variables, expected.stylesheet.variables);
+        assert_eq!(actual.stylesheet.counter_style_viewport, expected.stylesheet.counter_style_viewport);
+        assert_eq!(actual.style_dirty, expected.style_dirty);
+        assert_author_matches_uncopied_rebuild(actual);
+        let snapshot = |doc: &Document| {
+            let mut doc = doc.clone();
+            let mut engine = crate::layout::LayoutEngine::new();
+            engine.viewport_h = doc.viewport_h;
+            let width = doc.viewport_w;
+            engine.layout(&mut doc, width);
+            let mut nodes = Vec::new();
+            Document::walk_all(&doc.root, &mut |node| {
+                nodes.push((node.node_id, node.style.clone(), node.layout.margin_rect,
+                    node.layout.border_rect, node.layout.padding_rect, node.layout.content_rect,
+                    node.layout.baseline, node.layout.scroll_width, node.layout.scroll_height));
+            });
+            nodes
+        };
+        assert_eq!(snapshot(actual), snapshot(expected));
+        for scale in [1.0, 2.0] {
+            let render = |source: &Document| {
+                let mut doc = source.clone();
+                let mut fonts = crate::layout::inline_layout::cache_test_font_system(false);
+                fonts.db_mut().set_serif_family("Rune Cache Fixture");
+                fonts.db_mut().set_sans_serif_family("Rune Cache Fixture");
+                let mut renderer = crate::Renderer::from_font_system(fonts);
+                let mut engine = crate::layout::LayoutEngine::new();
+                engine.font_system = Some(&mut renderer.font_system);
+                engine.viewport_h = doc.viewport_h;
+                engine.scale = scale;
+                let width = doc.viewport_w;
+                engine.layout(&mut doc, width);
+                let mut pixels = tiny_skia::Pixmap::new(
+                    (doc.viewport_w * scale).ceil() as u32,
+                    (doc.viewport_h * scale).ceil() as u32,
+                ).unwrap();
+                renderer.render(&mut doc, &mut pixels, scale);
+                pixels
+            };
+            let actual_pixels = render(actual);
+            let expected_pixels = render(expected);
+            assert_eq!((actual_pixels.width(), actual_pixels.height()),
+                (expected_pixels.width(), expected_pixels.height()));
+            if let Some(byte) = actual_pixels.data().iter().zip(expected_pixels.data())
+                .position(|(actual, expected)| actual != expected)
+            {
+                let pixel = byte / 4;
+                let start = pixel * 4;
+                panic!("resize aggregate pixel mismatch DPR={scale} x={} y={} actual={:?} expected={:?}",
+                    pixel % actual_pixels.width() as usize, pixel / actual_pixels.width() as usize,
+                    &actual_pixels.data()[start..start + 4],
+                    &expected_pixels.data()[start..start + 4]);
+            }
+        }
+    }
+
+    #[test]
+    fn resize_author_aggregate_same_membership_reuses_fragments_and_resolves_variables() {
+        let mut actual = resize_author_aggregate_fixture();
+        let mut expected = actual.clone();
+        // The second resize crosses an INTERNAL rule threshold, not a slot
+        // membership threshold. It must still resolve variables canonically.
+        for (width, height, size) in [(650.0, 410.0, "23px"), (550.0, 320.0, "17px"), (560.0, 330.0, "17px")] {
+            actual.style_dirty = false;
+            expected.style_dirty = false;
+            let rules = actual.stylesheet.rules.as_ptr();
+            RESIZE_AUTHOR_AGGREGATE_WORK.with(|work| work.set([0; 2]));
+            actual.reevaluate_stylesheet_media_on_resize(width, height, crate::css::color_scheme_preference());
+            assert_eq!(RESIZE_AUTHOR_AGGREGATE_WORK.with(std::cell::Cell::get), [0, 0]);
+            assert_eq!(actual.stylesheet.rules.as_ptr(), rules);
+            expected.reevaluate_stylesheet_media(width, height);
+            assert_eq!(RESIZE_AUTHOR_AGGREGATE_WORK.with(std::cell::Cell::get), [1, 3]);
+            assert_eq!(actual.stylesheet.variables.get("--size").map(String::as_str), Some(size));
+            assert_resize_author_aggregate_parity(&actual, &expected);
+        }
+    }
+
+    #[test]
+    fn resize_provenance_preexisting_dirty_cannot_be_cleared_by_trusted_owner() {
+        let mut actual = resize_author_aggregate_fixture();
+        actual.style_dirty = true;
+        let mut expected = actual.clone();
+        RESIZE_AUTHOR_AGGREGATE_WORK.with(|work| work.set([0; 2]));
+        actual.reevaluate_stylesheet_media_on_resize_with_provenance(
+            650.0, 410.0, crate::css::color_scheme_preference(), true);
+        assert!(actual.style_dirty, "owner eligibility cannot erase preexisting dirtiness");
+        assert_eq!(RESIZE_AUTHOR_AGGREGATE_WORK.with(std::cell::Cell::get)[0], 1);
+        expected.reevaluate_stylesheet_media(650.0, 410.0);
+        assert_resize_author_aggregate_parity(&actual, &expected);
+    }
+
+    #[test]
+    fn resize_provenance_stale_color_preference_retains_full_style_dirty() {
+        let current = crate::css::color_scheme_preference();
+        let previous = match current {
+            crate::css::ColorSchemePreference::Light => crate::css::ColorSchemePreference::Dark,
+            crate::css::ColorSchemePreference::Dark => crate::css::ColorSchemePreference::Light,
+        };
+        let mut actual = resize_author_aggregate_fixture();
+        actual.style_dirty = false;
+        let mut expected = actual.clone();
+        actual.reevaluate_stylesheet_media_on_resize_with_provenance(650.0, 410.0, previous, true);
+        expected.reevaluate_stylesheet_media(650.0, 410.0);
+        assert!(actual.style_dirty);
+        assert_resize_author_aggregate_parity(&actual, &expected);
+    }
+
+    #[test]
+    fn resize_author_aggregate_slot_thresholds_restore_exact_inline_linked_order() {
+        let mut actual = resize_author_aggregate_fixture();
+        let mut expected = actual.clone();
+        for (width, height, clones) in [(499.0, 400.0, 2), (501.0, 400.0, 3),
+            (501.0, 299.0, 2), (501.0, 301.0, 3)] {
+            actual.style_dirty = false;
+            expected.style_dirty = false;
+            RESIZE_AUTHOR_AGGREGATE_WORK.with(|work| work.set([0; 2]));
+            actual.reevaluate_stylesheet_media_on_resize(width, height, crate::css::color_scheme_preference());
+            assert_eq!(RESIZE_AUTHOR_AGGREGATE_WORK.with(std::cell::Cell::get), [1, clones]);
+            expected.reevaluate_stylesheet_media(width, height);
+            assert_resize_author_aggregate_parity(&actual, &expected);
+        }
+    }
+
+    #[test]
+    fn resize_author_aggregate_preference_change_with_equal_slot_counts_rebuilds() {
+        let current = crate::css::color_scheme_preference();
+        let previous = match current {
+            crate::css::ColorSchemePreference::Light => crate::css::ColorSchemePreference::Dark,
+            crate::css::ColorSchemePreference::Dark => crate::css::ColorSchemePreference::Light,
+        };
+        let mut actual = crate::parse_html("<!doctype html><body><div class=probe></div>");
+        actual.base_url = "https://resize-preference.test/page".into();
+        actual.preserve_stylesheet_document_order = true;
+        for (slot, (media, css)) in [
+            ("(prefers-color-scheme:light)", "body{margin:0}.probe{width:23px;height:11px;background:green}"),
+            ("(prefers-color-scheme:dark)", "body{margin:0}.probe{width:23px;height:11px;background:blue}"),
+        ].into_iter().enumerate() {
+            let source: std::sync::Arc<str> = css.into();
+            let sheet = crate::parsed_inline_stylesheet(&source, &actual.base_url);
+            actual.document_stylesheets.push(DocumentStylesheet::Inline {
+                css: source.clone(), media: media.into(),
+            });
+            actual.inline_stylesheet_cache.insert(slot, CachedInlineStylesheet {
+                source, base_url: actual.base_url.clone(), sheet,
+            });
+        }
+        actual.reevaluate_stylesheet_media(640.0, 400.0);
+        // Construct the previously published aggregate instead of changing the
+        // process-global preference and racing unrelated parallel tests.
+        let previous_slot = usize::from(previous == crate::css::ColorSchemePreference::Dark);
+        let previous_sheet = actual.inline_stylesheet_cache[&previous_slot].sheet.clone();
+        actual.stylesheet = crate::css::ua_sheet::ua_stylesheet_for_mode(actual.quirks);
+        actual.stylesheet.append_fragment((*previous_sheet).clone());
+        actual.stylesheet.set_media_environment(640.0, 400.0, actual.device_pixel_ratio);
+        actual.stylesheet.resolve_variables_for_viewport(640.0, 400.0);
+        actual.style_dirty = false;
+        assert!(actual.resize_preserves_author_aggregate(650.0, 410.0, current),
+            "equal slot counts alone cannot distinguish the previous aggregate");
+        let mut expected = actual.clone();
+        expected.reevaluate_stylesheet_media(650.0, 410.0);
+        assert!(!crate::css::cascade_preparation::same_sheet_source(
+            &actual.stylesheet, &expected.stylesheet));
+        RESIZE_AUTHOR_AGGREGATE_WORK.with(|work| work.set([0; 2]));
+        actual.reevaluate_stylesheet_media_on_resize(650.0, 410.0, previous);
+        assert_eq!(RESIZE_AUTHOR_AGGREGATE_WORK.with(std::cell::Cell::get), [1, 1]);
+        assert_resize_author_aggregate_parity(&actual, &expected);
+    }
+
+    #[test]
+    fn resize_author_aggregate_dirty_source_and_environment_changes_rebuild() {
+        for mutation in 0..7 {
+            let mut actual = resize_author_aggregate_fixture();
+            match mutation {
+                0 => actual.style_dirty = true,
+                1 => {
+                    // Even a raw inline replacement with forgotten dirtiness
+                    // is rejected by the existing cached source identity.
+                    if let DocumentStylesheet::Inline { css, .. } = &mut actual.document_stylesheets[0] {
+                        *css = ".probe{width:31px;color:black}".into();
+                    }
+                }
+                2 => {
+                    actual.loaded_stylesheet_slots.get_mut(&1).unwrap()
+                        .parse_and_add_author(".probe{height:29px}");
+                    actual.style_dirty = true;
+                }
+                3 => actual.base_url = "https://resize-aggregate.test/replaced/page".into(),
+                4 => actual.device_pixel_ratio = 2.0,
+                5 => actual.stylesheet.counter_style_viewport = (123.0, 456.0),
+                _ => {
+                    actual.document_stylesheets.swap(0, 2);
+                    actual.style_dirty = true;
+                }
+            }
+            let mut expected = actual.clone();
+            RESIZE_AUTHOR_AGGREGATE_WORK.with(|work| work.set([0; 2]));
+            actual.reevaluate_stylesheet_media_on_resize(650.0, 410.0, crate::css::color_scheme_preference());
+            assert_eq!(RESIZE_AUTHOR_AGGREGATE_WORK.with(std::cell::Cell::get), [1, 3], "mutation {mutation}");
+            expected.reevaluate_stylesheet_media(650.0, 410.0);
+            assert_resize_author_aggregate_parity(&actual, &expected);
+        }
+    }
+
+    #[test]
+    fn media_resolution_async_inline_work_uses_current_dpr_without_mutating_cache() {
+        let mut doc = crate::parse_html("<!doctype html><body>");
+        doc.viewport_w = 320.0;
+        doc.viewport_h = 240.0;
+        doc.device_pixel_ratio = 2.0;
+        doc.reserve_streamed_inline_stylesheet(".density{color:green}".into(),
+            "(min-resolution:2dppx)".into());
+        let request = doc.take_inline_stylesheet_requests().pop().unwrap();
+        let slot = request.0;
+        let result = inline_worker_result(request);
+        doc.device_pixel_ratio = 1.0;
+        doc.reevaluate_stylesheet_media(320.0, 240.0);
+        let (tx, rx) = std::sync::mpsc::channel();
+        doc.pending_stylesheets = Some(rx);
+        tx.send(result).unwrap();
+        doc.poll_pending_stylesheets_budgeted(1, std::time::Duration::ZERO);
+        let cached = doc.inline_stylesheet_cache[&slot].sheet.clone();
+        assert!(!doc.stylesheet.rules.iter().any(|rule| rule.original_selector == ".density"));
+        doc.device_pixel_ratio = 2.0;
+        doc.reevaluate_stylesheet_media(320.0, 240.0);
+        assert!(doc.stylesheet.rules.iter().any(|rule| rule.original_selector == ".density"));
+        assert!(std::sync::Arc::ptr_eq(&cached, &doc.inline_stylesheet_cache[&slot].sheet));
+        assert_eq!(cached.device_pixel_ratio(), 1.0);
+        assert!(doc.take_inline_stylesheet_requests().is_empty());
+    }
+
+    fn inline_worker_result(request: (usize, std::sync::Arc<str>, String, String)) -> crate::types::PendingStylesheetResult {
+        let (slot, source, base, media) = request;
+        let parsed = crate::parsed_inline_stylesheet(&source, &base);
+        let mut update = crate::types::PendingStylesheetResult::replace(slot, String::new(), (*parsed).clone(), media);
+        update.inline_source = Some((source, base, parsed));
+        update
+    }
+
+    #[test]
+    fn async_inline_reservation_rebuilds_never_parse_pending_sources() {
+        let mut doc = crate::parse_html("<!doctype html><body>");
+        doc.base_url = "https://pending-inline.test/old/page".into();
+        doc.viewport_w = 320.0;
+        doc.viewport_h = 200.0;
+        doc.reserve_streamed_inline_stylesheet(".deferred{color:red}".into(), String::new());
+        assert!(doc.has_pending_async_inline_stylesheets());
+        assert_eq!(doc.take_inline_stylesheet_requests().len(), 1);
+        assert!(doc.take_inline_stylesheet_requests().is_empty());
+        doc.reevaluate_stylesheet_media(640.0, 200.0);
+        doc.apply_streamed_doctype(None);
+        assert!(doc.inline_stylesheet_cache.is_empty());
+        assert!(!doc.stylesheet.rules.iter().any(|rule| rule.original_selector == ".deferred"));
+        doc.base_url = "https://pending-inline.test/new/page".into();
+        doc.rebuild_author_stylesheet_from_document_order();
+        let requests = doc.take_inline_stylesheet_requests();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].2, doc.base_url);
+        assert!(doc.inline_stylesheet_cache.is_empty());
+    }
+
+    #[test]
+    fn async_inline_cumulative_snapshots_coalesce_without_losing_linked_fragments() {
+        let mut doc = crate::parse_html("<!doctype html><body>");
+        doc.base_url = "https://inline-batch.test/index.html".into();
+        doc.reserve_streamed_inline_stylesheet(".local{color:green}".into(), String::new());
+        let request = doc.take_inline_stylesheet_requests().remove(0);
+        let first = inline_worker_result(request.clone());
+        let (slot, source, base, media) = request;
+        let mut complete = stylesheet_with_rule(".imported");
+        complete.append_fragment((*crate::parsed_inline_stylesheet(&source, &base)).clone());
+        let complete = std::sync::Arc::new(complete);
+        let mut last = crate::types::PendingStylesheetResult::replace(
+            slot, String::new(), (*complete).clone(), media);
+        last.inline_source = Some((source, base, complete.clone()));
+        let url = "https://inline-batch.test/linked.css";
+        doc.document_stylesheets.push(DocumentStylesheet::Linked { href: url.into(), media: String::new() });
+        let (tx, rx) = std::sync::mpsc::channel();
+        tx.send(first).unwrap();
+        tx.send(crate::types::PendingStylesheetResult::fragment(1, url.into(), stylesheet_with_rule(".linked"), String::new())).unwrap();
+        tx.send(last).unwrap();
+        drop(tx);
+        doc.pending_stylesheets = Some(rx);
+        assert!(doc.poll_pending_stylesheets_budgeted(usize::MAX, std::time::Duration::ZERO));
+        assert!(std::sync::Arc::ptr_eq(&doc.inline_stylesheet_cache[&0].sheet, &complete));
+        let selectors: Vec<_> = doc.stylesheet.rules.iter().filter_map(|rule| {
+            matches!(rule.original_selector.as_str(), ".imported" | ".local" | ".linked")
+                .then_some(rule.original_selector.as_str())
+        }).collect();
+        assert_eq!(selectors, [".imported", ".local", ".linked"]);
+    }
+
+    #[test]
+    fn async_inline_reverse_delivery_preserves_mixed_source_order_and_metadata() {
+        let mut doc = crate::parse_html("<!doctype html><body><p id=probe>Ready</p>");
+        doc.base_url = "https://ordered-inline.test/page".into();
+        doc.viewport_w = 320.0;
+        doc.viewport_h = 200.0;
+        doc.reserve_streamed_inline_stylesheet(":root{--ink:red}@layer base{#probe{padding-left:1px}}@keyframes pulse{from{opacity:0}to{opacity:1}}@font-face{font-family:Unused;src:url(data:font/ttf;base64,AA==)}".into(), String::new());
+        let linked_url = "https://ordered-inline.test/middle.css";
+        doc.document_stylesheets.push(super::DocumentStylesheet::Linked { href: linked_url.into(), media: String::new() });
+        doc.reserve_streamed_inline_stylesheet(":root{--ink:green}#probe{color:var(--ink)}".into(), String::new());
+        let mut requests = doc.take_inline_stylesheet_requests();
+        let first = inline_worker_result(requests.remove(0));
+        let last = inline_worker_result(requests.remove(0));
+        let mut middle = crate::css::Stylesheet::default();
+        middle.parse_and_add_author(":root{--ink:blue}");
+        let (tx, rx) = std::sync::mpsc::channel();
+        doc.pending_stylesheets = Some(rx);
+        tx.send(last).unwrap();
+        assert!(doc.poll_pending_stylesheets_budgeted(usize::MAX, std::time::Duration::ZERO));
+        assert_eq!(doc.stylesheet.variables.get("--ink").map(String::as_str), Some("green"));
+        assert!(doc.has_pending_async_inline_stylesheets());
+        tx.send(crate::types::PendingStylesheetResult::fragment(1, linked_url.into(), middle, String::new())).unwrap();
+        assert!(doc.poll_pending_stylesheets_budgeted(usize::MAX, std::time::Duration::ZERO));
+        assert_eq!(doc.stylesheet.variables.get("--ink").map(String::as_str), Some("green"));
+        tx.send(first).unwrap();
+        drop(tx);
+        assert!(doc.poll_pending_stylesheets_budgeted(usize::MAX, std::time::Duration::ZERO));
+        assert_eq!(doc.stylesheet.variables.get("--ink").map(String::as_str), Some("green"));
+        assert_eq!(doc.stylesheet.font_faces.len(), 1);
+        assert!(doc.stylesheet.keyframes.contains_key("pulse"));
+        assert_eq!(doc.loaded_linked_stylesheets.len(), 1);
+        assert_eq!(doc.loaded_stylesheet_slots.len(), 1);
+        assert!(doc.loaded_stylesheet_slots.contains_key(&1));
+        assert!(!doc.has_pending_async_inline_stylesheets());
+        assert!(doc.async_inline_stylesheet_requests.is_empty());
+    }
+
+    #[test]
+    fn async_inline_discards_stale_source_and_base_without_replacing_ready_styles() {
+        let mut doc = crate::parse_html("<!doctype html><body>");
+        doc.base_url = "https://stale-inline.test/old/page".into();
+        doc.reserve_streamed_inline_stylesheet(":root{--ink:red}".into(), String::new());
+        let old_source = inline_worker_result(doc.take_inline_stylesheet_requests().remove(0));
+        let new_source: std::sync::Arc<str> = ":root{--ink:green}".into();
+        doc.document_stylesheets[0] = super::DocumentStylesheet::Inline { css: new_source, media: String::new() };
+        let old_base = inline_worker_result(doc.take_inline_stylesheet_requests().remove(0));
+        doc.base_url = "https://stale-inline.test/new/page".into();
+        let ready = inline_worker_result(doc.take_inline_stylesheet_requests().remove(0));
+        let (tx, rx) = std::sync::mpsc::channel();
+        tx.send(ready).unwrap();
+        tx.send(old_source).unwrap();
+        tx.send(old_base).unwrap();
+        drop(tx);
+        doc.pending_stylesheets = Some(rx);
+        assert!(doc.poll_pending_stylesheets_budgeted(usize::MAX, std::time::Duration::ZERO));
+        assert_eq!(doc.stylesheet.variables.get("--ink").map(String::as_str), Some("green"));
+        assert_eq!(doc.inline_stylesheet_cache[&0].base_url, doc.base_url);
+        assert!(doc.async_inline_stylesheet_requests.is_empty());
+        let mut restored = doc.clone();
+        assert!(restored.take_inline_stylesheet_requests().is_empty());
+    }
+
+    #[test]
+    fn async_inline_inactive_media_defers_work_until_needed() {
+        let mut doc = crate::parse_html("<!doctype html><body>");
+        doc.base_url = "https://media-inline.test/page".into();
+        doc.viewport_w = 320.0;
+        doc.viewport_h = 200.0;
+        doc.reserve_streamed_inline_stylesheet(".wide{color:red}".into(), "(min-width:500px)".into());
+        assert!(!doc.has_pending_async_inline_stylesheets());
+        assert!(doc.take_inline_stylesheet_requests().is_empty());
+        doc.reevaluate_stylesheet_media(640.0, 200.0);
+        assert!(doc.has_pending_async_inline_stylesheets());
+        let ready = inline_worker_result(doc.take_inline_stylesheet_requests().remove(0));
+        doc.reevaluate_stylesheet_media(320.0, 200.0);
+        let (tx, rx) = std::sync::mpsc::channel();
+        tx.send(ready).unwrap();
+        drop(tx);
+        doc.pending_stylesheets = Some(rx);
+        assert!(!doc.poll_pending_stylesheets_budgeted(usize::MAX, std::time::Duration::ZERO));
+        assert!(!doc.stylesheet.rules.iter().any(|rule| rule.original_selector == ".wide"));
+        doc.reevaluate_stylesheet_media(640.0, 200.0);
+        assert!(doc.take_inline_stylesheet_requests().is_empty());
+        assert!(doc.stylesheet.rules.iter().any(|rule| rule.original_selector == ".wide"));
+    }
+
     use super::*;
 
     #[test]
@@ -1935,6 +4373,398 @@ mod tests {
         let mut sheet = crate::css::Stylesheet::default();
         sheet.parse_and_add_author(&format!("{selector} {{ color: {color} }}"));
         sheet
+    }
+
+    #[test]
+    fn appended_rules_metadata_ordered_linked_append_insert_and_replace() {
+        let mut doc = Document::new();
+        doc.stylesheet = crate::css::ua_stylesheet();
+        doc.base_url = "https://append-metadata.test/".into();
+        doc.preserve_stylesheet_document_order = true;
+        for href in ["first.css", "last.css"] {
+            doc.document_stylesheets.push(DocumentStylesheet::Linked {
+                href: href.into(), media: String::new(),
+            });
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        doc.pending_stylesheets = Some(rx);
+        let initial = doc.stylesheet.rules.len();
+        let mut appended = Some(0..0);
+        tx.send(crate::types::PendingStylesheetResult::fragment(1,
+            "https://append-metadata.test/last.css".into(), stylesheet_with_rule(".last"), String::new())).unwrap();
+        assert!(doc.poll_pending_stylesheets_with_appended_rules(1, std::time::Duration::ZERO, &mut appended));
+        assert_eq!(appended, Some(initial..initial + 1));
+        assert!(doc.style_dirty, "metadata must not suppress existing invalidation");
+
+        tx.send(crate::types::PendingStylesheetResult::fragment(0,
+            "https://append-metadata.test/first.css".into(), stylesheet_with_rule(".first"), String::new())).unwrap();
+        assert!(doc.poll_pending_stylesheets_with_appended_rules(1, std::time::Duration::ZERO, &mut appended));
+        assert_eq!(appended, None, "earlier insertion is not a suffix");
+        let authored: Vec<_> = doc.stylesheet.rules.iter()
+            .filter(|rule| matches!(rule.original_selector.as_str(), ".first" | ".last"))
+            .map(|rule| rule.original_selector.as_str()).collect();
+        assert_eq!(authored, [".first", ".last"]);
+
+        tx.send(crate::types::PendingStylesheetResult::replace(1,
+            "https://append-metadata.test/last.css".into(), stylesheet_with_rule(".replacement"), String::new())).unwrap();
+        appended = Some(0..0);
+        assert!(doc.poll_pending_stylesheets_with_appended_rules(1, std::time::Duration::ZERO, &mut appended));
+        assert_eq!(appended, None, "replacement requires the full path");
+        appended = Some(0..0);
+        assert!(!doc.poll_pending_stylesheets_with_appended_rules(1, std::time::Duration::ZERO, &mut appended));
+        assert_eq!(appended, None, "an empty poll clears stale output");
+    }
+
+    #[test]
+    fn appended_rules_metadata_inline_append_and_replacement() {
+        let mut doc = crate::parse_html("<!doctype html><body>");
+        doc.base_url = "https://append-inline-metadata.test/".into();
+        doc.reserve_streamed_inline_stylesheet(".first{color:red}".into(), String::new());
+        doc.reserve_streamed_inline_stylesheet(".last{color:blue}".into(), String::new());
+        let requests = doc.take_inline_stylesheet_requests();
+        let (tx, rx) = std::sync::mpsc::channel();
+        doc.pending_stylesheets = Some(rx);
+        let initial = doc.stylesheet.rules.len();
+        for (offset, request) in requests.into_iter().enumerate() {
+            tx.send(inline_worker_result(request)).unwrap();
+            let mut appended = None;
+            assert!(doc.poll_pending_stylesheets_with_appended_rules(1, std::time::Duration::ZERO, &mut appended));
+            assert_eq!(appended, Some(initial + offset..initial + offset + 1));
+            assert!(doc.style_dirty);
+        }
+        doc.document_stylesheets[1] = DocumentStylesheet::Inline {
+            css: ".replacement{color:green}".into(), media: String::new(),
+        };
+        tx.send(inline_worker_result(doc.take_inline_stylesheet_requests().remove(0))).unwrap();
+        let mut appended = Some(0..0);
+        assert!(doc.poll_pending_stylesheets_with_appended_rules(1, std::time::Duration::ZERO, &mut appended));
+        assert_eq!(appended, None);
+    }
+
+    #[test]
+    fn added_rules_metadata_tracks_ordered_insertions_without_changing_suffix_contract() {
+        let mut doc = Document::new();
+        doc.stylesheet = crate::css::ua_sheet::ua_stylesheet_for_mode(doc.quirks);
+        doc.base_url = "https://added-rules.test/".into();
+        doc.preserve_stylesheet_document_order = true;
+        for href in ["first.css", "last.css"] {
+            doc.document_stylesheets.push(DocumentStylesheet::Linked {
+                href: href.into(), media: String::new(),
+            });
+        }
+        let first_author = doc.stylesheet.rules.len();
+        let (tx, rx) = std::sync::mpsc::channel();
+        doc.pending_stylesheets = Some(rx);
+        let mut appended = None;
+        let mut added = None;
+        let mut drained = false;
+        tx.send(crate::types::PendingStylesheetResult::fragment(1,
+            "https://added-rules.test/last.css".into(), stylesheet_with_rule(".last"), String::new())).unwrap();
+        assert!(doc.poll_pending_stylesheets_with_status(8, std::time::Duration::ZERO,
+            &mut appended, &mut added, &mut drained));
+        assert_eq!(added, Some(first_author..first_author + 1));
+        tx.send(crate::types::PendingStylesheetResult::fragment(0,
+            "https://added-rules.test/first.css".into(), stylesheet_with_rule(".first"), String::new())).unwrap();
+        assert!(doc.poll_pending_stylesheets_with_status(8, std::time::Duration::ZERO,
+            &mut appended, &mut added, &mut drained));
+        assert_eq!(appended, None);
+        assert_eq!(added, Some(first_author..first_author + 1));
+        assert_eq!(doc.stylesheet.rules[added.clone().unwrap()].iter()
+            .map(|rule| rule.original_selector.as_str()).collect::<Vec<_>>(), [".first"]);
+        tx.send(crate::types::PendingStylesheetResult::replace(0,
+            "https://added-rules.test/first.css".into(), stylesheet_with_rule(".replacement"), String::new())).unwrap();
+        assert!(doc.poll_pending_stylesheets_with_status(8, std::time::Duration::ZERO,
+            &mut appended, &mut added, &mut drained));
+        assert_eq!(added, None, "replacement can remove old matches and must use the full path");
+    }
+
+    #[test]
+    fn added_rule_cover_follows_offsets_across_multiple_insertions() {
+        let mut cover = None;
+        track_added_rule_range(&mut cover, 10, 2);
+        assert_eq!(cover, Some(10..12));
+        track_added_rule_range(&mut cover, 5, 3);
+        assert_eq!(cover, Some(5..15));
+        track_added_rule_range(&mut cover, 8, 2);
+        assert_eq!(cover, Some(5..17));
+        track_added_rule_range(&mut cover, 20, 1);
+        assert_eq!(cover, Some(5..21));
+        track_added_rule_range(&mut cover, 5, 1);
+        assert_eq!(cover, Some(5..22));
+        track_added_rule_range(&mut cover, 0, 0);
+        assert_eq!(cover, Some(5..22));
+    }
+
+    #[test]
+    fn appended_rules_metadata_rejects_variables_and_global_metadata_batches() {
+        for css in [
+            ":root{--tone:red}.target{color:var(--tone)}",
+            "@layer theme{.target{color:red}}",
+            "@font-face{font-family:probe;src:url(probe.woff2)}.target{color:red}",
+            "@property --tone{syntax:'<color>';inherits:false;initial-value:red}.target{color:red}",
+            "@counter-style probe{system:cyclic;symbols:'X'}.target{color:red}",
+            "@keyframes probe{to{opacity:.5}}.target{color:red}",
+        ] {
+            let mut doc = Document::new();
+            doc.stylesheet = crate::css::ua_stylesheet();
+            doc.base_url = "https://append-metadata.test/".into();
+            doc.preserve_stylesheet_document_order = true;
+            doc.document_stylesheets.push(DocumentStylesheet::Linked {
+                href: "main.css".into(), media: String::new(),
+            });
+            let mut sheet = crate::css::Stylesheet::default();
+            sheet.parse_and_add_author(css);
+            assert!(!sheet.is_plain_rules_fragment() || sheet.may_change_root_variables(), "{css}");
+            let (tx, rx) = std::sync::mpsc::channel();
+            doc.pending_stylesheets = Some(rx);
+            tx.send(crate::types::PendingStylesheetResult::fragment(0,
+                "https://append-metadata.test/main.css".into(), sheet, String::new())).unwrap();
+            tx.send(crate::types::PendingStylesheetResult::fragment(0,
+                "https://append-metadata.test/main.css".into(), stylesheet_with_rule(".plain"), String::new())).unwrap();
+            let mut appended = Some(0..0);
+            assert!(doc.poll_pending_stylesheets_with_appended_rules(2, std::time::Duration::ZERO, &mut appended));
+            assert_eq!(appended, None, "one unsafe update disqualifies the entire batch: {css}");
+            assert!(doc.style_dirty);
+        }
+    }
+
+    #[test]
+    fn appended_rules_metadata_rejects_unordered_path_and_clears_zero_budget() {
+        let mut doc = Document::new();
+        doc.stylesheet = crate::css::ua_stylesheet();
+        let (tx, rx) = std::sync::mpsc::channel();
+        doc.pending_stylesheets = Some(rx);
+        tx.send(crate::types::PendingStylesheetResult::fragment(0,
+            "https://append-metadata.test/main.css".into(), stylesheet_with_rule(".plain"), String::new())).unwrap();
+        let mut appended = Some(0..0);
+        assert!(!doc.poll_pending_stylesheets_with_appended_rules(0, std::time::Duration::ZERO, &mut appended));
+        assert_eq!(appended, None);
+        assert!(doc.poll_pending_stylesheets_with_appended_rules(1, std::time::Duration::ZERO, &mut appended));
+        assert_eq!(appended, None);
+    }
+
+    #[test]
+    fn async_inline_ordered_append_reuses_existing_author_storage() {
+        let mut doc = crate::parse_html("<!doctype html><body>");
+        doc.base_url = "https://append-inline.test/".into();
+        doc.reserve_streamed_inline_stylesheet(".prefix{color:red}:root{--tone:red}".into(), String::new());
+        doc.reserve_streamed_inline_stylesheet("@layer last{.tail{color:green}}:root{--tone:green}".into(), String::new());
+        let mut requests = doc.take_inline_stylesheet_requests();
+        let first = inline_worker_result(requests.remove(0));
+        let last = inline_worker_result(requests.remove(0));
+        let (tx, rx) = std::sync::mpsc::channel();
+        doc.pending_stylesheets = Some(rx);
+        tx.send(first).unwrap();
+        assert!(doc.poll_pending_stylesheets_budgeted(1, std::time::Duration::ZERO));
+        let prefix = doc.stylesheet.rules.iter_mut().find(|rule| rule.original_selector == ".prefix").unwrap();
+        prefix.original_selector.reserve(4096);
+        let capacity = prefix.original_selector.capacity();
+        assert!(doc.can_append_inline_stylesheet_slot(1));
+        tx.send(last).unwrap();
+        assert!(doc.poll_pending_stylesheets_budgeted(1, std::time::Duration::ZERO));
+        assert_eq!(doc.stylesheet.rules.iter().find(|rule| rule.original_selector == ".prefix").unwrap()
+            .original_selector.capacity(), capacity, "ordered append must retain the existing rule storage");
+        assert_eq!(doc.stylesheet.variables.get("--tone").map(String::as_str), Some("green"));
+        assert_author_matches_uncopied_rebuild(&doc);
+    }
+
+    fn assert_author_matches_uncopied_rebuild(doc: &Document) {
+        let mut oracle = doc.clone();
+        oracle.rebuild_author_stylesheet_from_document_order();
+        oracle.stylesheet.resolve_variables_for_viewport(doc.viewport_w, doc.viewport_h);
+        oracle.stylesheet.rebuild_index();
+        let actual = &doc.stylesheet;
+        let expected = &oracle.stylesheet;
+        assert_eq!(actual.rules.len(), expected.rules.len());
+        for (actual, expected) in actual.rules.iter().zip(&expected.rules) {
+            assert_eq!(actual.original_selector, expected.original_selector);
+            assert_eq!(actual.declarations, expected.declarations);
+            assert_eq!(actual.important_declarations, expected.important_declarations);
+            assert_eq!(actual.layer, expected.layer);
+        }
+        assert_eq!(actual.source_count, expected.source_count);
+        assert_eq!(actual.variables, expected.variables);
+        assert_eq!(actual.layer_order, expected.layer_order);
+        assert_eq!(actual.font_faces, expected.font_faces);
+        assert_eq!(actual.counter_style_viewport, expected.counter_style_viewport);
+        assert_eq!(actual.keyframes.len(), expected.keyframes.len());
+        for (name, stops) in &actual.keyframes {
+            let expected = &expected.keyframes[name];
+            assert_eq!(stops.len(), expected.len());
+            for (actual, expected) in stops.iter().zip(expected.iter()) {
+                assert_eq!(actual.offset, expected.offset);
+                assert_eq!(actual.properties, expected.properties);
+                assert_eq!(actual.timing_fn, expected.timing_fn);
+            }
+        }
+    }
+
+    #[test]
+    fn async_inline_metadata_append_uses_current_viewport() {
+        let mut doc = crate::parse_html("<!doctype html><body><ol><li id=probe>Item</li></ol>");
+        doc.base_url = "https://metadata-append.test/".into();
+        doc.viewport_w = 400.0;
+        doc.viewport_h = 200.0;
+        doc.reserve_streamed_inline_stylesheet(
+            "@media(min-width:300px){@counter-style ticks{system:cyclic;symbols:\"X\";suffix:\" \"}@keyframes pulse{to{opacity:.5}}}@layer markers{li{list-style-type:ticks}}".into(),
+            String::new(),
+        );
+        assert!(doc.can_append_inline_stylesheet_slot(0));
+        let ready = inline_worker_result(doc.take_inline_stylesheet_requests().remove(0));
+        let (tx, rx) = std::sync::mpsc::channel();
+        doc.pending_stylesheets = Some(rx);
+        tx.send(ready).unwrap();
+        assert!(doc.poll_pending_stylesheets_budgeted(1, std::time::Duration::ZERO));
+        assert_eq!(doc.stylesheet.counter_style_viewport, (400.0, 200.0));
+        assert!(doc.stylesheet.keyframes.contains_key("pulse"));
+        assert_author_matches_uncopied_rebuild(&doc);
+        let mut frame = crate::frame::EngineFrame::new(doc, 400.0, 200.0);
+        frame.update_frame();
+        let probe = frame.doc.get_element_by_id("probe").unwrap();
+        assert_eq!(frame.doc.get_node(probe).unwrap().style.marker_content, "X ");
+    }
+
+    #[test]
+    fn prepared_linked_rebuild_reuses_full_slot_snapshots_and_metadata() {
+        let mut doc = crate::parse_html("<!doctype html><body>");
+        doc.base_url = "https://copy-rebuild.test/".into();
+        doc.document_stylesheets = vec![
+            DocumentStylesheet::Linked { href: "first.css".into(), media: String::new() },
+            DocumentStylesheet::Inline { css: ":root{--tone:green}@layer tail{.tail{color:green}}".into(), media: String::new() },
+            DocumentStylesheet::Linked { href: "first.css".into(), media: "(min-width:500px)".into() },
+        ];
+        doc.preserve_stylesheet_document_order = true;
+        doc.viewport_w = 800.0;
+        doc.rebuild_author_stylesheet_from_document_order();
+        let (tx, rx) = std::sync::mpsc::channel();
+        doc.pending_stylesheets = Some(rx);
+        let send = |css: &str, replace: bool| {
+            let mut sheet = crate::css::Stylesheet::default();
+            sheet.parse_and_add_author(css);
+            let mut update = if replace {
+                crate::types::PendingStylesheetResult::replace(0, "https://copy-rebuild.test/first.css".into(), sheet, String::new())
+            } else {
+                crate::types::PendingStylesheetResult::fragment(0, "https://copy-rebuild.test/first.css".into(), sheet, String::new())
+            };
+            update.prepare_owned_copies();
+            for rule in &mut update.prepared.as_mut().unwrap().0.rules {
+                rule.original_selector.reserve(4096);
+            }
+            tx.send(update).unwrap();
+        };
+        send("@layer prefix{.prefix{color:red}}@font-face{font-family:Prefix;src:local(Prefix)}@keyframes pulse{to{opacity:1}}", false);
+        assert!(doc.poll_pending_stylesheets_budgeted(1, std::time::Duration::ZERO));
+        assert_author_matches_uncopied_rebuild(&doc);
+        send("@layer middle{.middle{color:blue}}:root{--tone:blue}", false);
+        send("@layer next{.next{color:black}}", false);
+        assert!(doc.poll_pending_stylesheets_budgeted(2, std::time::Duration::ZERO));
+        assert_author_matches_uncopied_rebuild(&doc);
+        assert!(doc.stylesheet.rules.iter().filter(|rule| rule.original_selector == ".next")
+            .any(|rule| rule.original_selector.capacity() >= 4096));
+        send("@layer discard{.discard{color:red}}", false);
+        send("@layer replacement{.replacement{color:blue}}@font-face{font-family:Replacement;src:local(Replacement)}@keyframes pulse{to{opacity:.5}}", true);
+        send("@layer post{.post{color:black}}", false);
+        assert!(doc.poll_pending_stylesheets_budgeted(3, std::time::Duration::ZERO));
+        assert_author_matches_uncopied_rebuild(&doc);
+        assert!(!doc.stylesheet.rules.iter().any(|rule| rule.original_selector == ".discard" || rule.original_selector == ".prefix"));
+        assert!(doc.stylesheet.rules.iter().filter(|rule| rule.original_selector == ".replacement")
+            .any(|rule| rule.original_selector.capacity() >= 4096));
+        doc.reevaluate_stylesheet_media(320.0, 200.0);
+        assert_author_matches_uncopied_rebuild(&doc);
+        doc.reevaluate_stylesheet_media(800.0, 200.0);
+        assert_author_matches_uncopied_rebuild(&doc);
+    }
+
+    #[test]
+    fn prepared_stylesheet_delivery_matches_legacy_order_and_replacement() {
+        fn run(prepared: bool) -> Document {
+            let mut doc = Document::new();
+            doc.base_url = "https://handoff.test/".into();
+            doc.viewport_w = 800.0;
+            doc.viewport_h = 600.0;
+            doc.preserve_stylesheet_document_order = true;
+            doc.document_stylesheets = vec![
+                DocumentStylesheet::Linked { href: "first.css".into(), media: "".into() },
+                DocumentStylesheet::Inline { css: ".inline { color: green }".into(), media: "".into() },
+                DocumentStylesheet::Linked { href: "last.css".into(), media: "".into() },
+            ];
+            doc.rebuild_author_stylesheet_from_document_order();
+            let (sender, receiver) = std::sync::mpsc::channel();
+            doc.pending_stylesheets = Some(receiver);
+            for (slot, selector, replace) in [
+                (2, ".last", false),
+                (0, ".imported", false),
+                (0, ".parent", false),
+                (0, ".replacement", true),
+            ] {
+                let url = format!("https://handoff.test/{}.css", if slot == 0 { "first" } else { "last" });
+                let sheet = stylesheet_with_rule(selector);
+                let mut update = if replace {
+                    crate::types::PendingStylesheetResult::replace(slot, url, sheet, "".into())
+                } else {
+                    crate::types::PendingStylesheetResult::fragment(slot, url, sheet, "".into())
+                };
+                if prepared { update.prepare_owned_copies(); }
+                sender.send(update).unwrap();
+                assert!(doc.poll_pending_stylesheets_budgeted(1, std::time::Duration::ZERO));
+            }
+            doc
+        }
+        let legacy = run(false);
+        let prepared = run(true);
+        let selectors = |sheet: &crate::css::Stylesheet| sheet.rules.iter()
+            .map(|rule| rule.original_selector.clone()).collect::<Vec<_>>();
+        assert_eq!(selectors(&legacy.stylesheet), selectors(&prepared.stylesheet));
+        assert_eq!(legacy.stylesheet.source_count, prepared.stylesheet.source_count);
+        for slot in [0, 2] {
+            assert_eq!(selectors(&legacy.loaded_stylesheet_slots[&slot]),
+                selectors(&prepared.loaded_stylesheet_slots[&slot]));
+            assert_eq!(legacy.loaded_stylesheet_slots[&slot].source_count,
+                prepared.loaded_stylesheet_slots[&slot].source_count);
+        }
+        for (url, sheet) in &legacy.loaded_linked_stylesheets {
+            assert_eq!(selectors(sheet), selectors(&prepared.loaded_linked_stylesheets[url]));
+        }
+        let rules = selectors(&prepared.stylesheet);
+        let position = |selector| rules.iter().position(|rule| rule == selector).unwrap();
+        assert!(position(".replacement") < position(".inline"));
+        assert!(position(".inline") < position(".last"));
+        assert!(!rules.iter().any(|rule| rule == ".imported" || rule == ".parent"));
+    }
+
+    #[test]
+    #[ignore = "manual local HTML CSS handoff timing; set WEBCORE_CSS_HANDOFF_FIXTURE"]
+    fn benchmark_prepared_css_gui_handoff() {
+        let path = std::env::var("WEBCORE_CSS_HANDOFF_FIXTURE").expect("local HTML fixture path");
+        let html = std::fs::read_to_string(path).unwrap();
+        let sheet = crate::parse_html(&html).stylesheet;
+        assert!(!sheet.rules.is_empty());
+        for prepared in [false, true] {
+            let mut preparation = std::time::Duration::ZERO;
+            let mut merge = std::time::Duration::ZERO;
+            for _ in 0..10 {
+                let mut doc = Document::new();
+                doc.base_url = "https://handoff.test/".into();
+                doc.preserve_stylesheet_document_order = true;
+                doc.document_stylesheets.push(DocumentStylesheet::Linked {
+                    href: "fixture.css".into(), media: "".into(),
+                });
+                let (sender, receiver) = std::sync::mpsc::channel();
+                doc.pending_stylesheets = Some(receiver);
+                let mut update = crate::types::PendingStylesheetResult::fragment(
+                    0, "https://handoff.test/fixture.css".into(), sheet.clone(), "".into(),
+                );
+                let started = std::time::Instant::now();
+                if prepared { update.prepare_owned_copies(); }
+                preparation += started.elapsed();
+                sender.send(update).unwrap();
+                let started = std::time::Instant::now();
+                assert!(doc.poll_pending_stylesheets_budgeted(1, std::time::Duration::ZERO));
+                merge += started.elapsed();
+                std::hint::black_box(doc);
+            }
+            eprintln!("prepared={prepared}, rules={}, ten preparations={preparation:?}, ten GUI merges/indexes={merge:?}", sheet.rules.len());
+        }
     }
 
     #[test]
@@ -2413,6 +5243,360 @@ mod tests {
     }
 
     #[test]
+    fn linked_replace_identical_source_preserves_pending_frame_epoch_and_completion() {
+        let mut renderer = crate::Renderer::from_font_system(
+            crate::layout::inline_layout::cache_test_font_system(false));
+        let mut frame = crate::EngineFrame::new(linked_replace_fixture(), 640.0, 240.0);
+        frame.engine.font_system = Some(&mut renderer.font_system);
+        frame.set_initial_cascade_preparation_enabled(true);
+        // The aggregate is canonical and clean; the frame still owes its
+        // initial body cascade/geometry and therefore starts a private job.
+        frame.doc.style_dirty = false;
+        let launch_before = std::time::Instant::now();
+        frame.update_frame_detailed();
+        let launch_after = std::time::Instant::now();
+        assert!(frame.initial_cascade_preparation_pending());
+        assert!(frame.initial_cascade_snapshot_started().is_none(),
+            "valid pending work must not expose a replacement batching timestamp");
+        let rules = frame.doc.stylesheet.rules.as_ptr();
+        let sheet = frame.doc.loaded_stylesheet_slots[&0].clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        frame.doc.pending_stylesheets = Some(rx);
+        let mut update = PendingStylesheetResult::replace(0,
+            "https://identical-replace.test/first.css".into(), sheet, String::new());
+        update.prepare_owned_copies();
+        tx.send(update).unwrap();
+        drop(tx);
+        RESIZE_AUTHOR_AGGREGATE_WORK.with(|work| work.set([0; 2]));
+        assert!(!frame.poll_streamed_stylesheets());
+        assert_eq!(RESIZE_AUTHOR_AGGREGATE_WORK.with(|work| work.get()), [0; 2]);
+        assert_eq!(frame.doc.stylesheet.rules.as_ptr(), rules);
+        assert!(frame.doc.pending_stylesheets.is_none(), "terminal disconnection still drains");
+        assert!(frame.initial_cascade_preparation_pending());
+        assert!(frame.initial_cascade_snapshot_started().is_none(),
+            "equal replacement must leave the original job valid, not retired");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while frame.initial_cascade_preparation_pending() || frame.geometry_preparation_pending() {
+            assert!(std::time::Instant::now() < deadline, "original worker must commit");
+            frame.update_frame_detailed();
+            std::thread::yield_now();
+        }
+        let committed_snapshot_started = frame.initial_cascade_snapshot_started().unwrap();
+        assert!(committed_snapshot_started >= launch_before
+            && committed_snapshot_started <= launch_after,
+            "committed snapshot must be the original launch, not an epoch restart");
+        assert!(frame.doc.layout_generation > 0);
+    }
+
+    fn linked_replace_fixture() -> Document {
+        let mut doc = crate::parse_html("<!doctype html><html><body><div class=probe>Neutral text</div><div class=tail>Tail</div></body></html>");
+        doc.base_url = "https://identical-replace.test/".into();
+        doc.viewport_w = 640.0;
+        doc.viewport_h = 240.0;
+        doc.preserve_stylesheet_document_order = true;
+        doc.document_stylesheets = vec![
+            DocumentStylesheet::Linked { href: "first.css".into(), media: String::new() },
+            DocumentStylesheet::Linked { href: "last.css".into(), media: String::new() },
+        ];
+        for (slot, href, css) in [
+            (0, "first.css", "body{margin:0;background:white;font:16px/20px 'Rune Cache Fixture'}.probe{width:120px;height:30px;color:blue;background:#def}.tail{width:60px;height:20px;background:#abc}"),
+            (1, "last.css", ".probe{padding-left:3px}.tail{color:green}"),
+        ] {
+            let mut sheet = crate::css::Stylesheet::default();
+            sheet.parse_and_add_author(css);
+            doc.loaded_stylesheet_slots.insert(slot, sheet.clone());
+            doc.loaded_linked_stylesheets.insert(format!("{}{}", doc.base_url, href), sheet);
+        }
+        doc.rebuild_author_stylesheet_from_document_order();
+        doc.stylesheet.set_media_environment(640.0, 240.0, doc.device_pixel_ratio);
+        doc.stylesheet.resolve_variables_for_viewport(640.0, 240.0);
+        doc.style_dirty = false;
+        doc
+    }
+
+    fn assert_linked_replace_pixels(actual: &Document, expected: &Document, scale: f32) {
+        let render = |source: &Document| {
+            let mut doc = source.clone();
+            let mut renderer = crate::Renderer::from_font_system(
+                crate::layout::inline_layout::cache_test_font_system(false));
+            let mut engine = crate::layout::LayoutEngine::new();
+            engine.viewport_h = 240.0;
+            engine.scale = scale;
+            engine.font_system = Some(&mut renderer.font_system);
+            engine.layout(&mut doc, 640.0);
+            let mut records = Vec::new();
+            Document::walk_all(&doc.root, &mut |node| records.push((node.node_id,
+                node.tag.clone(), node.style.clone(), node.children.len(),
+                node.layout.content_rect, node.layout.padding_rect, node.layout.border_rect,
+                node.layout.margin_rect, node.layout.baseline)));
+            let mut pixels = tiny_skia::Pixmap::new((640.0 * scale) as u32, (240.0 * scale) as u32).unwrap();
+            renderer.render(&mut doc, &mut pixels, scale);
+            (records, pixels.data().to_vec())
+        };
+        let actual = render(actual);
+        let expected = render(expected);
+        assert_eq!(actual.0, expected.0, "exact cold styles/topology/geometry DPR={scale}");
+        if let Some(index) = actual.1.iter().zip(&expected.1).position(|(a, b)| a != b) {
+            let pixel = index / 4;
+            let offset = pixel * 4;
+            panic!("DPR={scale} pixel ({},{}): {:?} != {:?}",
+                pixel % (640.0 * scale) as usize, pixel / (640.0 * scale) as usize,
+                &actual.1[offset..offset + 4], &expected.1[offset..offset + 4]);
+        }
+        assert_eq!(actual.1.len(), expected.1.len());
+    }
+
+    #[test]
+    fn linked_replace_identical_source_exact_canonical_parity_and_changed_fallbacks() {
+        for case in 0..14 {
+            let mut actual = linked_replace_fixture();
+            let mut sheet = actual.loaded_stylesheet_slots[&0].clone();
+            let mut url = "https://identical-replace.test/first.css".to_string();
+            let mut media = String::new();
+            match case {
+                1 => sheet.rules[1].declarations.insert("color".into(), "red".into()),
+                2 => sheet.rules.swap(1, 2),
+                3 => sheet.parse_and_add_author(":root{--new-color:red}"),
+                4 => sheet.parse_and_add_author("@font-face{font-family:NewFace;src:local(NewFace)}"),
+                5 => { actual.root.attach_shadow(crate::types::ShadowMode::Open,
+                    "<link rel=stylesheet href='https://identical-replace.test/first.css'><div class=probe>Shadow</div>"); },
+                6 => actual.style_dirty = true,
+                7 => { actual.document_stylesheets.swap(0, 1); actual.style_dirty = true; },
+                8 => url = "https://identical-replace.test/other.css".into(),
+                9 => media = "(min-width:1px)".into(),
+                10 => actual.document_stylesheets.push(DocumentStylesheet::Linked {
+                    href: "first.css".into(), media: "(min-width:99999px)".into() }),
+                11 => actual.stylesheet.set_media_environment(640.0, 241.0, 1.0),
+                13 => sheet.source_count = sheet.source_count.saturating_add(1),
+                _ => {}
+            }
+            let mut expected = actual.clone();
+            // Dirty provenance forces the original canonical replacement path.
+            expected.style_dirty = true;
+            let mut actual_changed = false;
+            let mut expected_changed = false;
+            for (doc, changed) in [(&mut actual, &mut actual_changed), (&mut expected, &mut expected_changed)] {
+                let (tx, rx) = std::sync::mpsc::channel();
+                doc.pending_stylesheets = Some(rx);
+                let update = if case == 12 {
+                    PendingStylesheetResult::fragment(0, url.clone(), sheet.clone(), media.clone())
+                } else {
+                    PendingStylesheetResult::replace(0, url.clone(), sheet.clone(), media.clone())
+                };
+                tx.send(update).unwrap();
+                drop(tx);
+                *changed = doc.poll_pending_stylesheets_budgeted(8, std::time::Duration::ZERO);
+                assert!(doc.pending_stylesheets.is_none());
+            }
+            assert_eq!(actual_changed, case != 0, "case={case}");
+            assert!(expected_changed, "canonical replacement case={case}");
+            assert!(crate::css::cascade_preparation::same_sheet_source(&actual.stylesheet, &expected.stylesheet), "case={case}");
+            assert_eq!(actual.loaded_stylesheet_slots[&0].source_count, expected.loaded_stylesheet_slots[&0].source_count);
+            for scale in [1.0, 2.0] { assert_linked_replace_pixels(&actual, &expected, scale); }
+        }
+    }
+
+    #[test]
+    fn linked_replace_changed_sources_retire_pending_frame_worker() {
+        for case in 0..4 {
+            let mut frame = crate::EngineFrame::new(linked_replace_fixture(), 640.0, 240.0);
+            frame.set_initial_cascade_preparation_enabled(true);
+            frame.doc.style_dirty = false;
+            let launch_before = std::time::Instant::now();
+            frame.update_frame_detailed();
+            let launch_after = std::time::Instant::now();
+            assert!(frame.initial_cascade_preparation_pending());
+            assert!(frame.initial_cascade_snapshot_started().is_none());
+            let mut sheet = frame.doc.loaded_stylesheet_slots[&0].clone();
+            match case {
+                0 => sheet.rules[1].declarations.insert("color".into(), "red".into()),
+                1 => sheet.rules.swap(1, 2),
+                2 => sheet.parse_and_add_author(":root{--new-color:red}"),
+                _ => sheet.parse_and_add_author("@font-face{font-family:NewFace;src:local(NewFace)}"),
+            }
+            let (tx, rx) = std::sync::mpsc::channel();
+            frame.doc.pending_stylesheets = Some(rx);
+            tx.send(PendingStylesheetResult::replace(0,
+                "https://identical-replace.test/first.css".into(), sheet, String::new())).unwrap();
+            drop(tx);
+            assert!(frame.poll_streamed_stylesheets(), "case={case}");
+            let retired_snapshot_started = frame.initial_cascade_snapshot_started().unwrap();
+            assert!(retired_snapshot_started >= launch_before
+                && retired_snapshot_started <= launch_after,
+                "changed source must retire the original job, case={case}");
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            frame.update_frame_detailed();
+            // Leave no actively executing fixture job behind.
+            while frame.initial_cascade_preparation_pending() || frame.geometry_preparation_pending() {
+                assert!(std::time::Instant::now() < deadline, "replacement commit case={case}");
+                frame.update_frame_detailed();
+                std::thread::yield_now();
+            }
+            assert!(frame.initial_cascade_snapshot_started().unwrap() > launch_after,
+                "changed source must commit a replacement launch, case={case}");
+        }
+    }
+
+    #[test]
+    fn empty_stylesheet_completion_does_not_restyle_but_imported_rules_do() {
+        for ordered in [false, true] {
+            let mut doc = Document::new();
+            doc.preserve_stylesheet_document_order = ordered;
+            doc.base_url = "https://example.test/".into();
+            doc.document_stylesheets.push(DocumentStylesheet::Linked {
+                href: "app.css".into(),
+                media: String::new(),
+            });
+            let url = "https://example.test/app.css".to_string();
+            let (tx, rx) = std::sync::mpsc::channel();
+            doc.pending_stylesheets = Some(rx);
+            doc.style_dirty = false;
+            let initial_rules = doc.stylesheet.rules.len();
+
+            // Completion of an empty sheet must consume budget, not swallow
+            // the following imported rules into the same one-item poll.
+            tx.send(PendingStylesheetResult::fragment(
+                0,
+                url.clone(),
+                crate::css::Stylesheet::default(),
+                String::new(),
+            ))
+            .unwrap();
+            tx.send(PendingStylesheetResult::fragment(
+                0,
+                url.clone(),
+                stylesheet_with_rule(".imported"),
+                String::new(),
+            ))
+            .unwrap();
+            assert!(!doc.poll_pending_stylesheets_budgeted(1, std::time::Duration::ZERO));
+            assert!(!doc.style_dirty);
+            assert_eq!(doc.stylesheet.rules.len(), initial_rules);
+            assert!(doc.loaded_stylesheet_slots.contains_key(&0));
+            assert!(doc.pending_stylesheets.is_some());
+            if ordered {
+                assert!(doc.loaded_linked_stylesheets.contains_key(&url));
+            } else {
+                assert!(doc.pending_stylesheet_base.is_none());
+            }
+
+            assert!(doc.poll_pending_stylesheets_budgeted(1, std::time::Duration::ZERO));
+            assert!(doc.style_dirty);
+            assert!(doc.stylesheet.rules.iter().any(|r| r.original_selector == ".imported"));
+            doc.style_dirty = false;
+            let rules_after_import = doc.stylesheet.rules.len();
+            tx.send(PendingStylesheetResult::fragment(
+                0,
+                url.clone(),
+                crate::css::Stylesheet::default(),
+                String::new(),
+            ))
+            .unwrap();
+            assert!(!doc.poll_pending_stylesheets_budgeted(1, std::time::Duration::ZERO));
+            assert!(!doc.style_dirty);
+            assert_eq!(doc.stylesheet.rules.len(), rules_after_import);
+            assert!(
+                doc.loaded_stylesheet_slots[&0].rules.iter()
+                    .any(|r| r.original_selector == ".imported")
+            );
+
+            // A completion must not clear dirtiness from another source.
+            doc.style_dirty = true;
+            tx.send(PendingStylesheetResult::fragment(
+                0,
+                url.clone(),
+                crate::css::Stylesheet::default(),
+                String::new(),
+            ))
+            .unwrap();
+            assert!(!doc.poll_pending_stylesheets_budgeted(1, std::time::Duration::ZERO));
+            assert!(doc.style_dirty);
+            doc.style_dirty = false;
+
+            tx.send(PendingStylesheetResult::fragment(
+                0,
+                url.clone(),
+                stylesheet_with_rule(".parent"),
+                String::new(),
+            ))
+            .unwrap();
+            assert!(doc.poll_pending_stylesheets_budgeted(1, std::time::Duration::ZERO));
+            assert!(doc.style_dirty);
+            assert!(doc.stylesheet.rules.iter().any(|r| r.original_selector == ".parent"));
+            doc.style_dirty = false;
+
+            tx.send(PendingStylesheetResult::replace(
+                0,
+                url,
+                crate::css::Stylesheet::default(),
+                String::new(),
+            ))
+            .unwrap();
+            assert!(doc.poll_pending_stylesheets_budgeted(1, std::time::Duration::ZERO));
+            assert!(doc.style_dirty);
+            assert!(
+                !doc.stylesheet.rules.iter()
+                    .any(|r| matches!(r.original_selector.as_str(), ".imported" | ".parent"))
+            );
+            doc.style_dirty = false;
+            drop(tx);
+            assert!(!doc.poll_pending_stylesheets_budgeted(1, std::time::Duration::ZERO));
+            assert!(!doc.style_dirty);
+            assert!(doc.pending_stylesheets.is_none());
+        }
+    }
+
+    #[test]
+    fn stylesheet_metadata_fragments_still_restyle() {
+        for ordered in [false, true] {
+            for css in [
+                "/* parsed source-only update */",
+                "@layer imported;",
+                "@media (min-width: 99999px) { @layer imported; }",
+                "@font-face { font-family: Imported; src: url(imported.woff2); }",
+                "@media (min-width: 99999px) { @keyframes imported { to { opacity: 0; } } }",
+                "@page { margin: 12px; }",
+                "@counter-style imported { system: cyclic; symbols: x; }",
+                ":root { --imported: red; }",
+            ] {
+                let mut doc = Document::new();
+                doc.preserve_stylesheet_document_order = ordered;
+                doc.base_url = "https://example.test/".into();
+                doc.document_stylesheets.push(DocumentStylesheet::Linked {
+                    href: "app.css".into(),
+                    media: String::new(),
+                });
+                let mut sheet = crate::css::Stylesheet::default();
+                sheet.parse_and_add_author(css);
+                let source_count = sheet.source_count;
+                assert!(
+                    sheet.source_count > 0
+                        || !sheet.rules.is_empty()
+                        || !sheet.is_plain_rules_fragment(),
+                    "{css}"
+                );
+                let (tx, rx) = std::sync::mpsc::channel();
+                doc.pending_stylesheets = Some(rx);
+                doc.style_dirty = false;
+                tx.send(PendingStylesheetResult::fragment(
+                    0,
+                    "https://example.test/app.css".into(),
+                    sheet,
+                    String::new(),
+                ))
+                .unwrap();
+                assert!(
+                    doc.poll_pending_stylesheets_budgeted(1, std::time::Duration::ZERO),
+                    "{css}"
+                );
+                assert!(doc.style_dirty, "{css}");
+                assert_eq!(doc.loaded_stylesheet_slots[&0].source_count, source_count);
+                assert!(doc.stylesheet.source_count >= source_count);
+            }
+        }
+    }
+
+    #[test]
     fn pending_stylesheet_replacement_discards_partial_rules() {
         let mut doc = Document::new();
         doc.preserve_stylesheet_document_order = true;
@@ -2718,8 +5902,11 @@ mod tests {
     #[test]
     fn pending_image_poll_respects_the_live_budget() {
         let mut doc = Document::new();
-        for _ in 0..3 {
-            doc.root.children.push(WebCore::new("img"));
+        for i in 0..3 {
+            let mut node = WebCore::new("img");
+            node.resolved_src = format!("memory:{i}");
+            node.attributes.insert("src", node.resolved_src.clone());
+            doc.root.children.push(node);
         }
         let decoded =
             crate::html::DecodedImage::Raster(std::sync::Arc::new(vec![255, 0, 0, 255]), 1, 1);
@@ -2752,6 +5939,73 @@ mod tests {
     }
 
     #[test]
+    fn external_svg_completion_invalidates_paint_without_changing_layout() {
+        let mut doc = Document::new();
+        doc.base_url = "https://example.test/page".into();
+        let mut icon = WebCore::new("svg");
+        icon.svg_document = Some(crate::svg::parse_svg_document(
+            r##"<svg viewBox="0 0 24 24"><use href="/icons.svg#earth"/></svg>"##,
+        ).unwrap());
+        icon.layout.border_rect = Rect { x: 10.0, y: 20.0, w: 24.0, h: 24.0 };
+        doc.root.children.push(icon);
+        let mut sprite = crate::svg::parse_svg_document(
+            r#"<svg><symbol id="earth"><circle cx="12" cy="12" r="10"/></symbol></svg>"#,
+        ).unwrap();
+        // The image pipeline publishes URL-bound documents; nested references
+        // must resolve against the fetched resource, not the embedding page.
+        sprite.resource_base = Some("https://example.test/icons.svg".into());
+        let sprite = std::sync::Arc::new(sprite);
+        let (tx, rx) = std::sync::mpsc::channel();
+        tx.send(PendingImageResult::Loaded {
+            node_id: 0, path: vec![0], target: PendingImageTarget::SvgReference,
+            url: "https://example.test/icons.svg".into(),
+            decoded: crate::html::DecodedImage::SvgDocument(sprite.clone(), 0.0, 0.0),
+        }).unwrap();
+        doc.pending_images = Some(rx);
+        let poll = doc.poll_pending_images_detailed();
+        assert!(poll.loaded_any);
+        assert!(!poll.needs_relayout);
+        assert_eq!(poll.paint_rects, vec![doc.root.children[0].layout.border_rect]);
+        let owner = doc.root.children[0].svg_document.as_ref().unwrap();
+        assert!(std::sync::Arc::ptr_eq(&owner.external_documents["/icons.svg"], &sprite));
+        assert_eq!(owner.external_documents["/icons.svg"].resource_base.as_deref(),
+            Some("https://example.test/icons.svg"));
+        assert!(owner.pending_external_uses(&doc.base_url).is_empty());
+    }
+
+    #[test]
+    fn streamed_image_dimensions_invalidate_percentage_intrinsic_ancestors() {
+        let mut doc = Document::new();
+        let mut figure = WebCore::new("figure");
+        figure.layout.layout_dirty = false;
+        let mut image = WebCore::new("img");
+        image.node_id = 12;
+        image.resolved_src = "memory:image".into();
+        image.layout.layout_dirty = false;
+        image.layout.last_containing_height = Some(189.0);
+        let style = std::sync::Arc::make_mut(&mut image.style);
+        crate::css::apply_property(style, "width", "100%");
+        crate::css::apply_property(style, "height", "100%");
+        figure.children.push(image);
+        doc.root.children.push(figure);
+        let (tx, rx) = std::sync::mpsc::channel();
+        doc.pending_images = Some(rx);
+        tx.send(PendingImageResult::Dimensions {
+            node_id: 12,
+            path: vec![0, 0],
+            target: PendingImageTarget::Element,
+            url: "memory:image".into(),
+            width: 384,
+            height: 216,
+        }).unwrap();
+        let poll = doc.poll_pending_images_budgeted(1, std::time::Duration::ZERO);
+        assert!(poll.needs_relayout);
+        assert!(doc.root.children[0].layout.intrinsic_dirty);
+        assert!(doc.root.children[0].has_dirty_layout_descendant);
+        assert!(doc.root.children[0].children[0].layout.layout_dirty);
+    }
+
+    #[test]
     fn image_results_use_verified_path_and_relocate_stale_node_ids() {
         let mut doc = Document::new();
         let mut first = WebCore::new("div");
@@ -2759,6 +6013,7 @@ mod tests {
         first.layout.layout_dirty = false;
         let mut image = WebCore::new("img");
         image.node_id = 12;
+        image.resolved_src = "memory:image".into();
         image.layout.layout_dirty = false;
         doc.root.children.push(first);
         doc.root.children.push(image);
@@ -2810,6 +6065,205 @@ mod tests {
             doc.root.children[1].layout.layout_dirty,
             "relocated image must dirty its current path"
         );
+    }
+
+    #[test]
+    fn identical_raster_completion_omits_damage_but_finishes_bookkeeping() {
+        for fallback in [false, true] {
+            let mut doc = Document::new();
+            let pixels = std::sync::Arc::new(vec![20, 40, 60, 255].repeat(4));
+            let mut node = WebCore::new("img");
+            node.resolved_src = "memory:identical".into();
+            // Fallback completions authenticate against authored source attributes,
+            // independently of the selected request's resolved_src.
+            if fallback { node.attributes.insert("src", "memory:identical"); }
+            crate::html::set_decoded_image_on_node(&mut node,
+                DecodedImage::Raster(pixels.clone(), 2, 2));
+            node.image_is_fallback = fallback;
+            node.layout.border_rect = Rect::new(10.0, 20.0, 30.0, 40.0);
+            node.layout.layout_dirty = false;
+            node.layout.intrinsic_dirty = false;
+            doc.root.children.push(node);
+            let target = if fallback { PendingImageTarget::ElementFallback }
+                else { PendingImageTarget::Element };
+            doc.image_load_errors.push((vec![0], target, "memory:identical".into(), "old error".into()));
+            let (tx, rx) = std::sync::mpsc::channel();
+            doc.pending_images = Some(rx);
+            tx.send(PendingImageResult::Loaded {
+                node_id: 0, path: vec![0], target, url: "memory:identical".into(),
+                decoded: DecodedImage::Raster(pixels.clone(), 2, 2),
+            }).unwrap();
+            drop(tx);
+            let poll = doc.poll_pending_images_detailed();
+            assert!(poll.loaded_any, "terminal bookkeeping must still run: fallback={fallback}");
+            assert!(!poll.needs_relayout);
+            assert_eq!(poll.paint_rects.len(), 0, "identical completion adds zero paint operations");
+            assert!(doc.pending_images.is_none());
+            assert!(doc.image_load_errors.is_empty());
+            let node = &doc.root.children[0];
+            assert!(std::sync::Arc::ptr_eq(node.image_data.as_ref().unwrap(), &pixels));
+            assert_eq!(node.image_is_fallback, fallback);
+            assert!(!node.image_load_failed);
+            assert!(node.native_image_complete());
+            assert_eq!(node.native_image_current_source(), "memory:identical");
+            assert!(!node.layout.layout_dirty && !node.layout.intrinsic_dirty);
+        }
+    }
+
+    #[test]
+    fn identical_raster_completion_rejects_untrusted_fallback_source() {
+        for source in [None, Some("memory:new-fallback")] {
+            let mut doc = Document::new();
+            let pixels = std::sync::Arc::new(vec![20, 40, 60, 255].repeat(4));
+            let mut node = WebCore::new("img");
+            node.resolved_src = "memory:identical".into();
+            if let Some(source) = source { node.attributes.insert("src", source); }
+            crate::html::set_decoded_image_on_node(&mut node,
+                DecodedImage::Raster(pixels.clone(), 2, 2));
+            node.image_is_fallback = true;
+            node.layout.border_rect = Rect::new(10.0, 20.0, 30.0, 40.0);
+            node.layout.layout_dirty = false;
+            node.layout.intrinsic_dirty = false;
+            doc.root.children.push(node);
+            let error = (vec![0], PendingImageTarget::ElementFallback,
+                "memory:identical".into(), "old error".into());
+            doc.image_load_errors.push(error.clone());
+            let (tx, rx) = std::sync::mpsc::channel();
+            doc.pending_images = Some(rx);
+            tx.send(PendingImageResult::Loaded {
+                node_id: 0, path: vec![0], target: PendingImageTarget::ElementFallback,
+                url: "memory:identical".into(),
+                decoded: DecodedImage::Raster(pixels.clone(), 2, 2),
+            }).unwrap();
+            drop(tx);
+            let poll = doc.poll_pending_images_detailed();
+            assert!(!poll.loaded_any && !poll.needs_relayout);
+            assert!(poll.paint_rects.is_empty());
+            assert!(doc.pending_images.is_none());
+            assert_eq!(doc.image_load_errors, vec![error]);
+            let node = &doc.root.children[0];
+            assert!(std::sync::Arc::ptr_eq(node.image_data.as_ref().unwrap(), &pixels));
+            assert_eq!((node.image_width, node.image_height), (2, 2));
+            assert!(node.image_is_fallback);
+            assert_eq!(node.native_image_current_source(), "memory:identical");
+            assert!(node.native_image_requests.as_ref().unwrap().pending.is_none());
+            assert!(!node.image_load_failed);
+            assert!(!node.layout.layout_dirty && !node.layout.intrinsic_dirty);
+        }
+    }
+
+    #[test]
+    fn identical_raster_completion_requires_exact_payload_dimensions_and_state() {
+        for mode in 0..8 {
+            let mut doc = Document::new();
+            let pixels = std::sync::Arc::new(vec![20, 40, 60, 255].repeat(4));
+            let mut node = WebCore::new("img");
+            node.resolved_src = "memory:identical".into();
+            crate::html::set_decoded_image_on_node(&mut node,
+                DecodedImage::Raster(pixels.clone(), 2, 2));
+            node.layout.border_rect = Rect::new(10.0, 20.0, 30.0, 40.0);
+            let incoming = match mode {
+                0 => std::sync::Arc::new(pixels.as_ref().clone()),
+                _ => pixels.clone(),
+            };
+            match mode {
+                1 => node.image_width = 1,
+                2 => node.image_data_height = 1,
+                3 => node.image_load_failed = true,
+                4 => node.image_is_fallback = true,
+                5 => node.svg_document = Some(crate::svg::parse_svg_document(
+                    "<svg width='2' height='2'/>").unwrap()),
+                6 => node.animated_image_frame = 1,
+                7 => node.animated_image_last_tick = Some(std::time::Instant::now()),
+                _ => {}
+            }
+            doc.root.children.push(node);
+            let (tx, rx) = std::sync::mpsc::channel();
+            doc.pending_images = Some(rx);
+            tx.send(PendingImageResult::Loaded {
+                node_id: 0, path: vec![0], target: PendingImageTarget::Element,
+                url: "memory:identical".into(),
+                decoded: DecodedImage::Raster(incoming.clone(), 2, 2),
+            }).unwrap();
+            drop(tx);
+            let poll = doc.poll_pending_images_detailed();
+            assert!(poll.loaded_any, "mode {mode}");
+            assert_eq!(poll.needs_relayout, mode == 1, "mode {mode}");
+            if mode != 1 {
+                assert_eq!(poll.paint_rects, vec![doc.root.children[0].layout.border_rect], "mode {mode}");
+            }
+            let node = &doc.root.children[0];
+            assert!(std::sync::Arc::ptr_eq(node.image_data.as_ref().unwrap(), &incoming));
+            assert_eq!((node.image_width, node.image_height), (2, 2));
+            assert_eq!((node.image_data_width, node.image_data_height), (2, 2));
+            assert!(!node.image_load_failed && !node.image_is_fallback);
+            assert!(node.svg_document.is_none() && node.animated_image.is_none());
+            assert_eq!(node.animated_image_frame, 0);
+            assert!(node.animated_image_last_tick.is_none());
+        }
+    }
+
+    #[test]
+    fn streamed_svg_background_starts_animation_clock_without_relayout() {
+        let mut doc = Document::new();
+        doc.base_url = "https://example.test/".into();
+        let mut node = WebCore::new("div");
+        node.layout.border_rect = crate::types::Rect { x: 0.0, y: 0.0, w: 38.0, h: 38.0 };
+        crate::css::apply_property(std::sync::Arc::make_mut(&mut node.style),
+            "background-image", "url(spinner.svg)");
+        doc.root.children.push(node);
+        let svg = br#"<svg width="38" height="38"><rect width="10" height="10"><animate attributeName="x" from="0" to="20" dur="1s" repeatCount="indefinite"/></rect></svg>"#;
+        let (tx, rx) = std::sync::mpsc::channel();
+        doc.pending_images = Some(rx);
+        tx.send(PendingImageResult::Loaded {
+            node_id: 0,
+            path: vec![0],
+            target: PendingImageTarget::Background,
+            url: "https://example.test/spinner.svg".into(),
+            decoded: crate::images::decode_image_bytes_ex(svg).unwrap(),
+        }).unwrap();
+        assert!(!doc.needs_animation_frame);
+        let poll = doc.poll_pending_images_detailed();
+        assert!(poll.loaded_any && !poll.needs_relayout);
+        assert_eq!(poll.paint_rects, vec![doc.root.children[0].layout.border_rect]);
+        assert!(doc.needs_animation_frame);
+        assert_eq!(doc.root.children[0].svg_background_sources.len(), 1);
+    }
+
+    #[test]
+    fn css_svg_mask_reference_streamed_publication_rejects_stale_source() {
+        let mut doc = Document::new();
+        doc.base_url = "https://example.test/".into();
+        let mut node = WebCore::new("div");
+        node.layout.border_rect = crate::types::Rect::new(0.0, 0.0, 20.0, 10.0);
+        crate::css::apply_property(std::sync::Arc::make_mut(&mut node.style),
+            "mask-image", "url(new.svg#m)");
+        doc.root.children.push(node);
+        let source = std::sync::Arc::new(crate::svg::parse_svg_document(
+            "<svg><defs><mask id='m'><rect width='20' height='10' fill='white'/></mask></defs></svg>").unwrap());
+        let (tx, rx) = std::sync::mpsc::channel();
+        doc.pending_images = Some(rx);
+        let result = |url: &str| PendingImageResult::Loaded {
+            node_id: 0, path: vec![0], target: PendingImageTarget::Mask,
+            url: url.into(), decoded: crate::html::DecodedImage::SvgDocument(source.clone(), 0.0, 0.0),
+        };
+        // The current request is still running while the obsolete result arrives.
+        doc.images_in_flight.store(1, std::sync::atomic::Ordering::SeqCst);
+        tx.send(result("https://example.test/old.svg#m")).unwrap();
+        assert!(!doc.poll_pending_images_detailed().loaded_any);
+        assert!(doc.root.children[0].mask_images.is_none());
+        assert!(doc.pending_images.is_some(), "an in-flight current request retains the receiver");
+        tx.send(result("https://example.test/new.svg#m")).unwrap();
+        // Match the worker protocol: publish the result before decrementing.
+        doc.images_in_flight.store(0, std::sync::atomic::Ordering::SeqCst);
+        let update = doc.poll_pending_images_detailed();
+        assert!(update.loaded_any && !update.needs_relayout);
+        let node = &doc.root.children[0];
+        let retained = node.mask_images.as_ref().unwrap().svg_for_source(0,
+            node.style.mask_source_key(0).unwrap()).unwrap();
+        assert!(std::sync::Arc::ptr_eq(&retained.document, &source));
+        assert_eq!(retained.fragment, "m");
+        assert!(node.mask_images.as_ref().unwrap().first.is_none(), "publication must not rasterize the document");
     }
 
     #[test]
@@ -2898,6 +6352,115 @@ mod tests {
             doc.pending_images.is_none(),
             "a drained disconnected queue is released"
         );
+    }
+
+    #[test]
+    fn native_request_failed_candidate_retains_fallback_in_either_delivery_order() {
+        for failure_first in [false, true] {
+            for vector in [false, true] {
+                let mut doc = Document::new();
+                doc.base_url = "https://example.test/".into();
+                let mut image = WebCore::new("img");
+                image.node_id = 12;
+                image.attributes.insert("src", "fallback.png");
+                image.attributes.insert("srcset", "selected.png 2x");
+                image.begin_native_image_request("https://example.test/selected.png");
+                image.resolved_src = "https://example.test/selected.png".into();
+                image.layout.border_rect = Rect::new(0.0, 0.0, 50.0, 40.0);
+                doc.root.children.push(image);
+                let (tx, rx) = std::sync::mpsc::channel();
+                doc.pending_images = Some(rx);
+                let decoded = if vector {
+                    crate::html::DecodedImage::Svg(
+                        "<svg xmlns='http://www.w3.org/2000/svg' width='2' height='2'><path d='M0 0h2v2H0z'/></svg>".into(),
+                        2.0, 2.0)
+                } else {
+                    crate::html::DecodedImage::Raster(std::sync::Arc::new(vec![255; 16]), 2, 2)
+                };
+                let loaded = PendingImageResult::Loaded {
+                    node_id: 12, path: vec![0], target: PendingImageTarget::ElementFallback,
+                    url: "https://example.test/fallback.png".into(), decoded,
+                };
+                let failed = PendingImageResult::Failed {
+                    node_id: 12, path: vec![0], target: PendingImageTarget::Element,
+                    url: "https://example.test/selected.png".into(), error: "HTTP 404".into(),
+                };
+                let results = if failure_first { [failed, loaded] } else { [loaded, failed] };
+                for result in results {
+                    tx.send(result).unwrap();
+                    doc.poll_pending_images_budgeted(1, std::time::Duration::ZERO);
+                }
+                let image = &doc.root.children[0];
+                assert!(!image.image_load_failed);
+                assert!(image.image_is_fallback);
+                assert_eq!((image.image_width, image.image_height), (2, 2));
+                assert!(image.image_data.is_some() || image.svg_document.is_some());
+                assert_eq!(image.native_image_current_source(), "https://example.test/fallback.png");
+                assert!(image.native_image_complete());
+                assert!(!image.native_image_needs_request());
+                let image = &mut doc.root.children[0];
+                assert!(image.stage_native_image_dimensions("https://example.test/selected.png", 900, 700));
+                assert!(image.stage_native_image_preview("https://example.test/selected.png",
+                    &crate::html::DecodedImage::Raster(std::sync::Arc::new(vec![0; 4]), 1, 1)));
+                assert!(image.native_image_complete());
+                assert_eq!((image.image_width, image.image_height), (2, 2));
+            }
+        }
+    }
+
+    #[test]
+    fn native_request_pending_previews_do_not_damage_current_pixels() {
+        let mut doc = Document::new();
+        doc.base_url = "https://example.test/".into();
+        let mut image = WebCore::new("img");
+        image.node_id = 12;
+        image.attributes.insert("src", "a.png");
+        image.resolved_src = "https://example.test/a.png".into();
+        image.layout.border_rect = Rect::new(10.0, 20.0, 50.0, 40.0);
+        crate::images::set_decoded_image_on_node(&mut image,
+            crate::html::DecodedImage::Raster(std::sync::Arc::new(vec![255; 16]), 2, 2));
+        let original = image.image_data.clone().unwrap();
+        assert!(image.begin_native_image_request("https://example.test/b.png"));
+        image.resolved_src = "https://example.test/b.png".into();
+        doc.root.children.push(image);
+        let (tx, rx) = std::sync::mpsc::channel();
+        doc.pending_images = Some(rx);
+        let decoded = crate::html::DecodedImage::Raster(std::sync::Arc::new(vec![0; 800]), 20, 10);
+        tx.send(PendingImageResult::Dimensions {
+            node_id: 12, path: vec![0], target: PendingImageTarget::Element,
+            url: "https://example.test/b.png".into(), width: 20, height: 10,
+        }).unwrap();
+        tx.send(PendingImageResult::Preview {
+            node_id: 12, path: vec![0], target: PendingImageTarget::Element,
+            url: "https://example.test/b.png".into(), decoded: decoded.clone(),
+        }).unwrap();
+        for _ in 0..2 {
+            let poll = doc.poll_pending_images_budgeted(1, std::time::Duration::ZERO);
+            assert!(!poll.loaded_any);
+            assert!(!poll.needs_relayout);
+            assert!(poll.paint_rects.is_empty());
+            assert!(std::sync::Arc::ptr_eq(&original, doc.root.children[0].image_data.as_ref().unwrap()));
+            assert_eq!(doc.image_current_src(12).as_deref(), Some("https://example.test/a.png"));
+            assert_eq!(doc.image_complete(12), Some(false));
+        }
+        tx.send(PendingImageResult::Loaded {
+            node_id: 12, path: vec![0], target: PendingImageTarget::Element,
+            url: "https://example.test/b.png".into(), decoded,
+        }).unwrap();
+        let poll = doc.poll_pending_images_budgeted(1, std::time::Duration::ZERO);
+        assert!(poll.loaded_any);
+        assert_eq!(doc.image_current_src(12).as_deref(), Some("https://example.test/b.png"));
+        assert_eq!(doc.image_complete(12), Some(true));
+        assert_eq!((doc.root.children[0].image_width, doc.root.children[0].image_height), (20, 10));
+        // Late previews must not overwrite the completed buffer or reopen the request.
+        let completed = doc.root.children[0].image_data.clone().unwrap();
+        tx.send(PendingImageResult::Preview {
+            node_id: 12, path: vec![0], target: PendingImageTarget::Element,
+            url: "https://example.test/b.png".into(),
+            decoded: crate::html::DecodedImage::Raster(std::sync::Arc::new(vec![255; 4]), 1, 1),
+        }).unwrap();
+        assert!(!doc.poll_pending_images_budgeted(1, std::time::Duration::ZERO).loaded_any);
+        assert!(std::sync::Arc::ptr_eq(&completed, doc.root.children[0].image_data.as_ref().unwrap()));
     }
 
     #[test]

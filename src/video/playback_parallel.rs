@@ -1,6 +1,6 @@
 //! A single incremental demuxer, with independent bounded codec workers.
 
-use super::{Control, Packet, PcmSender, PendingAudioClock, VideoUpdate, POLL, AUDIO_LEAD, VIDEO_LEAD};
+use super::{Control, Packet, PcmSender, PendingAudioClock, VideoUpdate, POLL, AUDIO_LEAD, video_frame_needs_pacing};
 use super::super::{AudioSamples, MediaSample, StreamingMediaDecoder};
 use super::super::webm::{VideoPacket, WebmMediaDecoder, WebmPacket, WebmStream};
 use std::collections::VecDeque;
@@ -9,6 +9,29 @@ use std::sync::{Arc, atomic::{AtomicBool, AtomicUsize, Ordering}, mpsc};
 use std::time::Instant;
 
 const VIDEO_BYTES: usize = 32 * 1024 * 1024;
+
+fn read_stream_chunk(reader: &mut dyn Read, bytes: &mut [u8], control: &Control,
+    generation: u64, stop: &AtomicBool) -> std::io::Result<usize>
+{
+    while active(control, generation, stop) {
+        let result = {
+            let _span = crate::profile::span(crate::profile::Phase::MediaBufferRead);
+            reader.read(bytes)
+        };
+        match result {
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted
+                || error.kind() == std::io::ErrorKind::TimedOut
+                || error.get_ref().and_then(|source| source.downcast_ref::<reqwest::Error>())
+                    .is_some_and(reqwest::Error::is_timeout) => {
+                // A blocking response's read deadline cancels that wait, not
+                // the response body. Keep its cursor and the incremental demuxer.
+                std::thread::sleep(POLL);
+            }
+            result => return result,
+        }
+    }
+    Err(std::io::Error::new(std::io::ErrorKind::Interrupted, "media read cancelled"))
+}
 
 struct AudioPreroll {
     cutoff_ns: i128,
@@ -60,10 +83,47 @@ mod tests {
     use std::time::{Duration, Instant};
 
     #[test]
+    fn streaming_http_body_survives_read_timeout_without_reopening() {
+        use std::io::Write;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut socket, _) = listener.accept().unwrap();
+            socket.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+            let mut request = Vec::new();
+            let mut byte = [0];
+            while !request.ends_with(b"\r\n\r\n") {
+                socket.read_exact(&mut byte).unwrap();
+                request.push(byte[0]);
+            }
+            socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 6\r\nConnection: close\r\n\r\nabc").unwrap();
+            std::thread::sleep(Duration::from_millis(180));
+            socket.write_all(b"def").unwrap();
+        });
+        let client = reqwest::blocking::Client::builder().no_proxy()
+            .timeout(Duration::from_millis(50)).build().unwrap();
+        let mut response = client.get(format!("http://{address}/video.webm")).send().unwrap();
+        let control = control(false);
+        let stop = AtomicBool::new(false);
+        let mut body = Vec::new();
+        let mut bytes = [0; 3];
+        loop {
+            let count = read_stream_chunk(&mut response, &mut bytes, &control, control.generation(), &stop).unwrap();
+            if count == 0 { break; }
+            body.extend_from_slice(&bytes[..count]);
+        }
+        assert_eq!(body, b"abcdef");
+        server.join().unwrap();
+        control.cancelled.store(true, Ordering::Release);
+        assert_eq!(read_stream_chunk(&mut response, &mut bytes, &control, control.generation(), &stop)
+            .unwrap_err().kind(), std::io::ErrorKind::Interrupted);
+    }
+
+    #[test]
     fn seeking_keeps_track_preroll_and_the_overlapping_boundary_block() {
         use webmedia::audio::webm::{WebmAudioBlock, WebmAudioCodec, WebmAudioTrack};
         let track = WebmAudioTrack { number: 1, codec: WebmAudioCodec::Opus,
-            sampling_frequency: 48_000.0, channels: 2, codec_private: vec![],
+            sampling_frequency: 48_000.0, channels: 2, bit_depth: None, codec_private: vec![],
             codec_delay_ns: 6_500_000, seek_pre_roll_ns: 80_000_000,
             default_duration_ns: None };
         let mut preroll = AudioPreroll::new(60.0, Some(&track));
@@ -134,6 +194,7 @@ mod tests {
             origin: Instant::now(), anchor_ns: AtomicU64::new(0), generation: AtomicU64::new(0),
             completed: AtomicU64::new(0), audio_clock: AtomicU64::new(u64::from(f32::NAN.to_bits())),
             audio_disabled: AtomicBool::new(false),
+            video_visible: AtomicBool::new(true),
         })
     }
 
@@ -516,12 +577,15 @@ pub(super) fn pad_audio(control: &Control, pcm: &PcmSender, generation: u64, off
 
 fn audio_worker(control: &Control, pcm: &PcmSender, generation: u64, offset: f64,
     stop: &AtomicBool, rx: mpsc::Receiver<AudioInput>, mut decoder: WebmMediaDecoder,
-    startup: &Instant, trace_audio: bool, pending_clock: &PendingAudioClock<'_>) -> f64
+    startup: &Instant, trace_audio: bool, pending_clock: &PendingAudioClock<'_>,
+    track: Option<&webmedia::audio::webm::WebmAudioTrack>) -> f64
 {
     let mut end = 0.0f64;
     let mut format = None;
     let mut failed = false;
     let mut first_audio = true;
+    let track_info = track.map(|track|
+        (track.codec, track.sampling_frequency, track.channels, track.bit_depth));
     while active(control, generation, stop) {
         let input = match rx.recv_timeout(POLL) {
             Ok(input) => input,
@@ -542,13 +606,16 @@ fn audio_worker(control: &Control, pcm: &PcmSender, generation: u64, offset: f64
             }
             AudioInput::Packet(packet) => {
                 if failed { continue; }
-                let mut result = decoder.push_packet(packet);
+                let mut result = {
+                    let _span = crate::profile::span(crate::profile::Phase::MediaAudioDecode);
+                    decoder.push_packet(packet)
+                };
                 loop {
                     if !active(control, generation, stop) { pending_clock.release(); return end; }
                     let samples = match result {
                         Ok(samples) => samples,
                         Err(error) => {
-                            eprintln!("WebM audio decode failed (no substitute PCM): {error:?}");
+                            eprintln!("WebM audio decode failed: {error:?}; codec/rate/channels/bits={track_info:?}; video continues independently");
                             failed = true;
                             disable_audio(control, generation);
                             break;
@@ -585,7 +652,7 @@ fn audio_worker(control: &Control, pcm: &PcmSender, generation: u64, offset: f64
                                 pending_clock.handoff(eligible_end);
                             }
                             MediaSample::AudioError(error) => {
-                                eprintln!("WebM audio decode failed (no substitute PCM): {error:?}");
+                                eprintln!("WebM audio decode failed: {error:?}; codec/rate/channels/bits={track_info:?}; video continues independently");
                                 failed = true;
                                 disable_audio(control, generation);
                                 break;
@@ -594,7 +661,10 @@ fn audio_worker(control: &Control, pcm: &PcmSender, generation: u64, offset: f64
                         }
                     }
                     if failed || !decoder.has_buffered_samples() { break; }
-                    result = decoder.drain_packet();
+                    result = {
+                        let _span = crate::profile::span(crate::profile::Phase::MediaAudioDecode);
+                        decoder.drain_packet()
+                    };
                 }
             }
         }
@@ -624,6 +694,11 @@ fn video_worker(control: &Control, generation: u64, offset: f32, stop: &AtomicBo
     let mut catchup_packets = 0;
     let mut seek_frames = 0;
     while active(control, generation, stop) {
+        while (control.paused() || !control.video_visible())
+            && !first && active(control, generation, stop) {
+            std::thread::sleep(POLL);
+        }
+        if !active(control, generation, stop) { break; }
         if pending.is_empty() && !finished {
             match rx.recv_timeout(POLL) {
                 Ok(VideoInput::Packet(packet)) => pending.push_back(packet),
@@ -639,7 +714,7 @@ fn video_worker(control: &Control, generation: u64, offset: f32, stop: &AtomicBo
                 Err(mpsc::TryRecvError::Empty) => break,
             }
         }
-        if let Some(clock) = control.audio_time().or_else(|| (seek_time > offset).then_some(seek_time)) {
+        if let Some(clock) = Some(control.time()).filter(|clock| clock.is_finite()) {
             let key = pending.iter().rposition(|packet|
                 packet.packet.key_frame && packet.packet.timestamp + offset <= clock);
             if let Some(index) = key.filter(|index| *index > 0) {
@@ -652,9 +727,6 @@ fn video_worker(control: &Control, generation: u64, offset: f32, stop: &AtomicBo
             if finished { break; }
             continue;
         };
-        while control.paused() && !first && active(control, generation, stop) {
-            std::thread::sleep(POLL);
-        }
         if !active(control, generation, stop) { break; }
         if epoch != Some(encoded.epoch) {
             if !encoded.packet.key_frame { continue; }
@@ -664,7 +736,10 @@ fn video_worker(control: &Control, generation: u64, offset: f32, stop: &AtomicBo
             if trace { resets += 1; }
         }
         let started = trace.then(Instant::now);
-        let mut result = decoder.push_packet(WebmPacket::Video(encoded.packet));
+        let mut result = {
+            let _span = crate::profile::span(crate::profile::Phase::MediaVideoDecode);
+            decoder.push_packet(WebmPacket::Video(encoded.packet))
+        };
         if let Some(started) = started { decode_time += started.elapsed(); }
         loop {
             if !active(control, generation, stop) { return; }
@@ -684,7 +759,7 @@ fn video_worker(control: &Control, generation: u64, offset: f32, stop: &AtomicBo
                         continue;
                     }
                     let started = trace.then(Instant::now);
-                    while ((!first && control.paused()) || frame.timestamp > control.time() + VIDEO_LEAD)
+                    while video_frame_needs_pacing(control, first, frame.timestamp)
                         && active(control, generation, stop)
                     { std::thread::sleep(POLL); }
                     if !active(control, generation, stop) { return; }
@@ -720,7 +795,10 @@ fn video_worker(control: &Control, generation: u64, offset: f32, stop: &AtomicBo
             }
             if !decoder.has_buffered_samples() { break; }
             let started = trace.then(Instant::now);
-            result = decoder.drain_packet();
+            result = {
+                let _span = crate::profile::span(crate::profile::Phase::MediaVideoDecode);
+                decoder.drain_packet()
+            };
             if let Some(started) = started { decode_time += started.elapsed(); }
         }
         // Keep the byte reservation alive through all frames in this packet.
@@ -748,16 +826,27 @@ pub(super) fn decode_webm(control: Arc<Control>, pcm: PcmSender,
         last_generation = generation;
         let stop = AtomicBool::new(false);
         let pending_clock = PendingAudioClock::new(&control, generation);
-        let Some(mut reader) = open() else { eprintln!("WebM media download failed"); return; };
+        let reader = {
+            let _span = crate::profile::span(crate::profile::Phase::MediaOpen);
+            open()
+        };
+        let Some(mut reader) = reader else { eprintln!("WebM media download failed"); return; };
         let mut stream = WebmStream::new();
         let initial = loop {
             if control.cancelled() { return; }
             if control.generation() != generation { continue 'restart; }
-            let count = match reader.read(&mut bytes) {
+            let read = read_stream_chunk(reader.as_mut(), &mut bytes, &control, generation, &stop);
+            let count = match read {
                 Ok(count) => count,
-                Err(error) => { eprintln!("WebM media read failed: {error}"); return; }
+                Err(_) if control.cancelled() => return,
+                Err(_) if control.generation() != generation => continue 'restart,
+                Err(error) => { eprintln!("WebM media read failed: {error:?}"); return; }
             };
-            let packets = match stream.push_packets(&bytes[..count]) {
+            let demuxed = {
+                let _span = crate::profile::span(crate::profile::Phase::MediaDemux);
+                stream.push_packets(&bytes[..count])
+            };
+            let packets = match demuxed {
                 Ok(packets) => packets,
                 Err(error) => { eprintln!("WebM demux failed: {error:?}"); return; }
             };
@@ -786,12 +875,14 @@ pub(super) fn decode_webm(control: Arc<Control>, pcm: PcmSender,
         let audio_decoder = WebmMediaDecoder::from_tracks(&stream);
         let video_decoder = WebmMediaDecoder::from_tracks(&stream);
         let has_audio = stream.audio_track().is_some();
+        let audio_track = stream.audio_track().cloned();
         let mut audio_preroll = AudioPreroll::new(
             f64::from((f32::from_bits(control.time.load(Ordering::Acquire)) - offset).max(0.0)),
             stream.audio_track());
         let (audio_end, video_end) = std::thread::scope(|scope| {
             let audio = scope.spawn(|| audio_worker(&control, &pcm, generation, f64::from(offset),
-                &stop, audio_rx, audio_decoder, &startup, trace_audio, &pending_clock));
+                &stop, audio_rx, audio_decoder, &startup, trace_audio, &pending_clock,
+                audio_track.as_ref()));
             let video = scope.spawn(|| video_worker(&control, generation, offset, &stop,
                 &video_failed, video_rx, video_decoder, &mut emit));
             let mut packets: VecDeque<_> = initial.into();
@@ -872,10 +963,12 @@ pub(super) fn decode_webm(control: Arc<Control>, pcm: PcmSender,
                     }
                 }
                 if !active(&control, generation, &stop) { break; }
-                let count = match reader.read(&mut bytes) {
+                let read = read_stream_chunk(reader.as_mut(), &mut bytes, &control, generation, &stop);
+                let count = match read {
                     Ok(count) => count,
                     Err(error) => {
-                        eprintln!("WebM media read failed: {error}");
+                        if !active(&control, generation, &stop) { break; }
+                        eprintln!("WebM media read failed: {error:?}");
                         stop.store(true, Ordering::Release);
                         break;
                     }
@@ -894,7 +987,11 @@ pub(super) fn decode_webm(control: Arc<Control>, pcm: PcmSender,
                     send(&audio_tx, AudioInput::Finish { duration, video_end }, &control, generation, &stop);
                     break;
                 }
-                packets = match stream.push_packets(&bytes[..count]) {
+                let demuxed = {
+                    let _span = crate::profile::span(crate::profile::Phase::MediaDemux);
+                    stream.push_packets(&bytes[..count])
+                };
+                packets = match demuxed {
                     Ok(packets) => packets.into(),
                     Err(error) => {
                         eprintln!("WebM demux failed: {error:?}");

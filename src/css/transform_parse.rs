@@ -18,27 +18,23 @@ pub fn parse_css_transform_checked(v: &str) -> Option<crate::types::CssTransform
     use crate::types::{CssTransform, TransformOp};
     let mut ops = Vec::new();
     let v = v.trim();
-    if v.eq_ignore_ascii_case("none") {
+    if super::syntax::keyword_eq(v, "none") {
         return Some(CssTransform::default());
     }
     if v.is_empty() {
         return None;
     }
-    // Simple tokenizer: split on function calls like "translate(10px, 20px) rotate(45deg)"
-    let mut rest = v;
+    let (leading, _) = super::syntax::trivia_prefix(v);
+    let mut rest = &v[leading..];
+    if rest.is_empty() { return None; }
     while !rest.is_empty() {
-        rest = rest.trim_start();
+        let (trivia, _) = super::syntax::trivia_prefix(rest);
+        rest = &rest[trivia..];
         if rest.is_empty() {
             break;
         }
-        // Find function name up to '('
-        let paren_pos = match rest.find('(') {
-            Some(p) => p,
-            None => return None,
-        };
-        let func = rest[..paren_pos].trim().to_ascii_lowercase();
-        let after_paren = &rest[paren_pos..];
-        let (args_str, after_func) = consume_parenthesized(after_paren)?;
+        let (name, args_str, after_func) = transform_function_prefix(rest)?;
+        let func = name.to_ascii_lowercase();
         rest = after_func;
 
         let raw = split_transform_args(args_str);
@@ -53,15 +49,8 @@ pub fn parse_css_transform_checked(v: &str) -> Option<crate::types::CssTransform
             return None;
         }
         let len = |i: usize, percent: bool| parse_transform_length(raw[i], percent);
-        let ang = |i: usize| {
-            let value = raw[i];
-            // Transform functions, unlike the rotate property, allow literal zero.
-            if value.parse::<f32>().is_ok_and(|n| n == 0.0) {
-                Some(0.0)
-            } else {
-                parse_transform_angle(value)
-            }
-        };
+        // Transform functions, unlike the rotate property, allow literal zero.
+        let ang = |i: usize| super::calc::parse_css_angle_or_zero_deg(raw[i]);
         let scale = |i: usize| parse_transform_scale(raw[i]);
         let number = |i: usize| super::calc::parse_css_number(raw[i]);
 
@@ -77,11 +66,11 @@ pub fn parse_css_transform_checked(v: &str) -> Option<crate::types::CssTransform
             "translatex" => ops.push(TransformOp::TranslateX(len(0, true)?)),
             "translatey" => ops.push(TransformOp::TranslateY(len(0, true)?)),
             "translate3d" => {
-                len(2, false)?;
                 ops.push(TransformOp::Translate(len(0, true)?, len(1, true)?));
+                ops.push(TransformOp::TranslateZ(len(2, false)?));
             }
             "translatez" => {
-                len(0, false)?;
+                ops.push(TransformOp::TranslateZ(len(0, false)?));
             }
             "scale" => ops.push(TransformOp::Scale(
                 scale(0)?,
@@ -138,7 +127,60 @@ pub fn parse_css_transform_checked(v: &str) -> Option<crate::types::CssTransform
             _ => return None,
         }
     }
+    // Valid depth-only functions can intentionally produce no affine ops.
     Some(CssTransform { ops })
+}
+
+fn transform_function_prefix(source: &str) -> Option<(std::borrow::Cow<'_, str>, &str, &str)> {
+    let (trivia, _) = super::syntax::trivia_prefix(source);
+    let source = &source[trivia..];
+    let (name, body_start, function) = super::syntax::name_token(source)?;
+    if !function { return None; }
+    let (body, end) = super::syntax::function_body(source, body_start)?;
+    Some((name, body, &source[end..]))
+}
+
+#[cfg(test)]
+mod constant_depth_tests {
+    use super::*;
+
+    #[test]
+    fn depth_translation_is_retained_without_changing_xy() {
+        let transform = parse_css_transform_checked("translate3d(10px, 20px, -1px)").unwrap();
+        assert!(matches!(transform.ops.as_slice(), [TransformOp::Translate(CssLength::Px(10.0), CssLength::Px(20.0)), TransformOp::TranslateZ(CssLength::Px(-1.0))]));
+        assert!(parse_css_transform_checked("translateZ(20%)").is_none());
+        assert!(matches!(parse_css_transform_checked("translateZ(-1px)").unwrap().ops.as_slice(), [TransformOp::TranslateZ(CssLength::Px(-1.0))]));
+    }
+
+    #[test]
+    fn constant_depth_guard_excludes_nonplanar_transforms() {
+        assert!(transform_list_has_constant_depth("translateZ(-1px) rotate(20deg) scale(2)"));
+        for transform in ["perspective(100px)", "rotateX(20deg)", "rotateY(20deg)", "scaleZ(2)", "matrix3d(1,0,0,0,0,1,0,0,0,0,1,0,0,0,0,1)"] {
+            assert!(!transform_list_has_constant_depth(transform), "{transform}");
+        }
+    }
+}
+
+/// Constant-depth planes can share the affine renderer. Perspective and
+/// rotations out of the plane retain the existing rendering fallback.
+pub(crate) fn transform_list_has_constant_depth(source: &str) -> bool {
+    let mut rest = source.trim();
+    if rest.is_empty() || super::syntax::keyword_eq(rest, "none") {
+        return true;
+    }
+    while !rest.is_empty() {
+        let (trivia, _) = super::syntax::trivia_prefix(rest);
+        rest = &rest[trivia..];
+        if rest.is_empty() { break; }
+        let Some((name, _, tail)) = transform_function_prefix(rest) else { return false; };
+        if !["translate", "translatex", "translatey", "translatez", "translate3d",
+            "scale", "scalex", "scaley", "rotate", "rotatez", "skew", "skewx", "skewy", "matrix"]
+            .iter().any(|allowed| name.eq_ignore_ascii_case(allowed)) {
+            return false;
+        }
+        rest = tail.trim_start();
+    }
+    true
 }
 
 fn parse_transform_length(value: &str, percentage: bool) -> Option<CssLength> {
@@ -153,7 +195,7 @@ fn parse_transform_length(value: &str, percentage: bool) -> Option<CssLength> {
             | CssLength::FitContentArg(_)
             | CssLength::Content
             | CssLength::Stretch
-    ) || value.parse::<f32>().is_ok_and(|number| number != 0.0)
+    ) || super::calc::parse_css_number(value).is_some_and(|number| number != 0.0)
         || (!percentage && length.has_percentage())
     {
         return None;
@@ -162,27 +204,12 @@ fn parse_transform_length(value: &str, percentage: bool) -> Option<CssLength> {
 }
 
 fn parse_transform_angle(value: &str) -> Option<f32> {
-    if super::calc::is_math_function(value) {
-        return super::calc::parse_math_angle_deg(value);
-    }
-    let lower = value.to_ascii_lowercase();
-    let number = ["turn", "grad", "rad", "deg"]
-        .iter()
-        .find_map(|unit| lower.strip_suffix(unit))?;
-    number.parse::<f32>().ok().filter(|n| n.is_finite())?;
-    super::calc::parse_math_angle_deg(&format!("calc({value})"))
+    super::calc::parse_css_angle_deg(value)
 }
 
 fn parse_transform_scale(value: &str) -> Option<f32> {
     super::calc::parse_css_number(value)
-        .or_else(|| {
-            value
-                .strip_suffix('%')?
-                .parse::<f32>()
-                .ok()
-                .map(|n| n / 100.0)
-        })
-        .or_else(|| super::calc::parse_math_alpha(value))
+        .or_else(|| super::calc::parse_css_percentage(value).map(|number| number / 100.0))
         .filter(|n| n.is_finite())
 }
 
@@ -244,13 +271,13 @@ pub fn parse_individual_scale(v: &str) -> Option<crate::types::CssTransform> {
 
 fn individual_transform_values(v: &str) -> Option<Vec<&str>> {
     let value = v.trim();
-    if value.eq_ignore_ascii_case("none") {
+    if super::syntax::keyword_token(value).is_some_and(|keyword| keyword.eq_ignore_ascii_case("none")) {
         return Some(Vec::new());
     }
     if value.is_empty() {
         return None;
     }
-    Some(split_top_level_whitespace(value))
+    Some(super::syntax::split_component_values(value))
 }
 
 /// Parse a CSS `transform-origin` into a pair of lengths from the reference
@@ -263,75 +290,34 @@ fn individual_transform_values(v: &str) -> Option<Vec<&str>> {
 /// flung the element off-screen. Keeping the `CssLength` makes both kinds
 /// resolve correctly against the same containing size (the box's own).
 pub fn parse_transform_origin(v: &str) -> (CssLength, CssLength) {
-    // css-transforms-1 §transform-origin: `left`/`right` name the HORIZONTAL
-    // axis and `top`/`bottom` the vertical one whichever position they appear
-    // in, while a length or `center` is positional — x first, then y. Treating
-    // every first token as x made `transform-origin: top` mean `left`.
-    let mut x: Option<CssLength> = None;
-    let mut y: Option<CssLength> = None;
-    let mut positional: Vec<CssLength> = Vec::new();
-    // A third component is the z offset, which this engine does not use.
-    for tok in split_top_level_whitespace(v).into_iter().take(2) {
-        match tok.to_ascii_lowercase().as_str() {
-            "left" => x = Some(CssLength::Percent(0.0)),
-            "right" => x = Some(CssLength::Percent(100.0)),
-            "top" => y = Some(CssLength::Percent(0.0)),
-            "bottom" => y = Some(CssLength::Percent(100.0)),
-            "center" => positional.push(CssLength::Percent(50.0)),
-            _ => positional.push(match crate::css::value_parse::parse_length_checked(tok) {
-                Some(l) if !l.is_auto() => l,
-                _ => CssLength::Percent(50.0),
-            }),
-        }
-    }
-    for p in positional {
-        if x.is_none() {
-            x = Some(p);
-        } else if y.is_none() {
-            y = Some(p);
-        }
-    }
-    (
-        x.unwrap_or(CssLength::Percent(50.0)),
-        y.unwrap_or(CssLength::Percent(50.0)),
-    )
+    parse_transform_origin_checked(v)
+        .map(|origin| (origin.x, origin.y))
+        .unwrap_or((CssLength::Percent(50.0), CssLength::Percent(50.0)))
 }
 
-pub(crate) fn consume_parenthesized(src: &str) -> Option<(&str, &str)> {
-    if !src.starts_with('(') {
-        return None;
-    }
-    let mut depth = 0usize;
-    let mut quote = None;
-    let mut escape = false;
-    for (i, ch) in src.char_indices() {
-        if escape {
-            escape = false;
-            continue;
-        }
-        if ch == '\\' {
-            escape = true;
-            continue;
-        }
-        if let Some(q) = quote {
-            if ch == q {
-                quote = None;
-            }
-            continue;
-        }
-        match ch {
-            '"' | '\'' => quote = Some(ch),
-            '(' => depth += 1,
-            ')' => {
-                depth = depth.saturating_sub(1);
-                if depth == 0 {
-                    return Some((&src[1..i], &src[i + 1..]));
+pub(crate) fn parse_transform_origin_checked(v: &str) -> Option<crate::types::TransformOrigin> {
+    let parts = super::syntax::split_component_values(v);
+    let mut depth = CssLength::Zero;
+    let xy = match parts.as_slice() {
+        [_, _] | [_] => parts.as_slice(),
+        [_, _, z] => {
+            depth = if super::calc::is_math_function(z) {
+                super::calc::parse_math_length_without_percentage(z)?
+            } else {
+                let length = super::value_parse::parse_box_length(
+                    z, super::value_parse::BoxLengthGrammar::Offset,
+                )?;
+                if length.has_percentage() || matches!(length, CssLength::Auto) {
+                    return None;
                 }
-            }
-            _ => {}
+                length
+            };
+            &parts[..2]
         }
-    }
-    None
+        _ => return None,
+    };
+    let (x, y) = super::property_defs::parse_position_pair_tokens(xy)?;
+    Some(crate::types::TransformOrigin { x, y, z: depth })
 }
 
 fn split_transform_args(src: &str) -> Vec<&str> {
@@ -341,56 +327,104 @@ fn split_transform_args(src: &str) -> Vec<&str> {
         .collect()
 }
 
-fn split_top_level_whitespace(src: &str) -> Vec<&str> {
-    split_top_level(src, char::is_whitespace)
-}
+#[cfg(test)]
+mod transform_numeric_grammar_tests {
+    use super::*;
+    use crate::css::properties::PropertyId;
 
-fn split_top_level<F>(src: &str, mut is_separator: F) -> Vec<&str>
-where
-    F: FnMut(char) -> bool,
-{
-    let mut out = Vec::new();
-    let mut depth = 0usize;
-    let mut quote = None;
-    let mut start: Option<usize> = None;
-    let mut escape = false;
-    for (i, ch) in src.char_indices() {
-        if start.is_none() && !is_separator(ch) {
-            start = Some(i);
-        }
-        if escape {
-            escape = false;
-            continue;
-        }
-        if ch == '\\' {
-            escape = true;
-            continue;
-        }
-        if let Some(q) = quote {
-            if ch == q {
-                quote = None;
+    #[test]
+    fn transform_numeric_grammar_rejects_malformed_scale_tokens_atomically() {
+        for value in ["1.", "+1.", "-1.", "10.%", ".5.%", "1.e2", "1.e2%",
+            "1e", "1e+", "1e-", "10 %", "10/**/%", r"10\%", r"10\25",
+            "NaN", "inf", "Infinity", "1e999", "1e999%", "1px", "calc(10.%)",
+            "calc(1.)", "min(1., 2)", "calc(1px)"] {
+            assert!(parse_transform_scale(value).is_none(), "{value}");
+            for individual in [value.to_owned(), format!("2 {value}"), format!("2 3 {value}")] {
+                assert!(parse_individual_scale(&individual).is_none(), "scale: {individual}");
             }
-            continue;
+            for function in [format!("scale({value})"), format!("scale(2, {value})"),
+                format!("scaleX({value})"), format!("scaleY({value})"),
+                format!("scaleZ({value})"), format!("scale3d(2, 3, {value})")] {
+                let list = format!("translateX(7px) {function} rotate(90deg)");
+                assert!(parse_css_transform_checked(&list).is_none(), "{list}");
+            }
         }
-        match ch {
-            '"' | '\'' => quote = Some(ch),
-            '(' => depth += 1,
-            ')' => depth = depth.saturating_sub(1),
-            _ if depth == 0 && is_separator(ch) => {
-                if let Some(s) = start.take() {
-                    if s < i {
-                        out.push(src[s..i].trim());
-                    }
+    }
+
+    #[test]
+    fn transform_numeric_grammar_preserves_scale_math_scientific_and_escapes() {
+        for (value, expected) in [("1e2%", 1.0), ("-5E1%", -0.5), ("+2.5e-1", 0.25),
+            ("-.5", -0.5), ("150%", 1.5), ("calc(1 + 2)", 3.0),
+            ("calc(25% * 2)", 0.5), ("min(50%, 75%)", 0.5),
+            ("clamp(.25, .5, 1)", 0.5), (r"\63 alc(50% * 2)", 1.0)] {
+            assert_eq!(parse_transform_scale(value), Some(expected), "{value}");
+            assert_eq!(parse_individual_scale(value).unwrap().ops,
+                vec![TransformOp::Scale(expected, expected)], "{value}");
+            assert_eq!(parse_css_transform_checked(&format!(r"sc\61 le({value})")).unwrap().ops,
+                vec![TransformOp::Scale(expected, expected)], "{value}");
+            assert_eq!(parse_css_transform_checked(&format!("scale3d({value}, 2, 1)")).unwrap().ops,
+                vec![TransformOp::Scale(expected, 2.0)], "{value}");
+        }
+        assert_eq!(parse_css_transform_checked("scale(calc(1 /*)*/ + 1))").unwrap().ops,
+            vec![TransformOp::Scale(2.0, 2.0)]);
+        let transform = parse_css_transform_checked(r"/*lead*/sc\61 le(50%)/**/rotate(9e1d\65 g)/*tail*/").unwrap();
+        assert_eq!(transform.ops, vec![TransformOp::Scale(0.5, 0.5), TransformOp::Rotate(90.0)]);
+        assert!(transform_list_has_constant_depth(r"sc\61 le(50%)/**/rotate(90deg)"));
+        assert!(parse_css_transform_checked(r"n\6f ne").unwrap().ops.is_empty());
+    }
+
+    #[test]
+    fn transform_numeric_grammar_angles_and_function_boundaries_use_css_tokens() {
+        for value in ["0.", "+0.", "-0.", "0.e0", "1.deg", "1.e2deg", "10.%"] {
+            for function in ["rotate", "rotateX", "rotateY", "skew", "skewX", "skewY"] {
+                let source = format!("{function}({value})");
+                assert!(parse_css_transform_checked(&source).is_none(), "{source}");
+            }
+            assert!(parse_individual_rotate(value).is_none(), "rotate: {value}");
+        }
+        for value in ["0", "-0", "+0e2"] {
+            assert_eq!(parse_css_transform_checked(&format!("rotate({value})")).unwrap().ops,
+                vec![TransformOp::Rotate(0.0)]);
+            assert!(parse_individual_rotate(value).is_none(), "individual rotate requires an angle");
+        }
+        assert_eq!(parse_individual_rotate(r"9e1d\65 g").unwrap().ops, vec![TransformOp::Rotate(90.0)]);
+        for value in ["/**/", "scale (1)", "scale/**/(1)", "sc/**/ale(1)",
+            "scale(1)junk", "scale(1))", "scale(1]", "scale(1,)" ] {
+            assert!(parse_css_transform_checked(value).is_none(), "{value}");
+        }
+    }
+
+    #[test]
+    fn transform_numeric_grammar_invalid_overrides_preserve_style_and_supports() {
+        for compiled in [false, true] {
+            let mut style = ComputedStyle::default();
+            crate::css::apply_property(&mut style, "transform", "translateX(7px) scale(2)");
+            crate::css::apply_property(&mut style, "scale", "2 3");
+            crate::css::apply_property(&mut style, "rotate", "90deg");
+            let before = style.clone();
+            for (property, id, invalid) in [
+                ("transform", PropertyId::Transform, "translateX(9px) scale(10.%)"),
+                ("transform", PropertyId::Transform, "scale(2) rotate(0.)"),
+                ("scale", PropertyId::Scale, "4 10.%"),
+                ("scale", PropertyId::Scale, "4 5 1."),
+                ("rotate", PropertyId::Rotate, "1.deg"),
+            ] {
+                if compiled {
+                    let value = crate::css::rule::pre_parse_value(id, invalid);
+                    crate::css::apply::apply_css_value(&mut style, id, &value);
+                } else {
+                    crate::css::apply_property(&mut style, property, invalid);
                 }
+                assert_eq!(style.css_transform, before.css_transform, "{invalid}, compiled={compiled}");
+                assert_eq!(style.transform, before.transform, "{invalid}, compiled={compiled}");
+                assert_eq!(style.css_scale, before.css_scale, "{invalid}, compiled={compiled}");
+                assert_eq!(style.css_rotate, before.css_rotate, "{invalid}, compiled={compiled}");
+                assert!(!crate::css::supports_condition_matches(&format!("({property}: {invalid})")));
             }
-            _ => {}
+        }
+        for condition in ["(scale: 1e2% -50%)", r"(scale: \63 alc(50% * 2))",
+            r"(transform: sc\61 le(1e2%))", r"(rotate: 9e1d\65 g)"] {
+            assert!(crate::css::supports_condition_matches(condition), "{condition}");
         }
     }
-    if let Some(s) = start {
-        let tail = src[s..].trim();
-        if !tail.is_empty() {
-            out.push(tail);
-        }
-    }
-    out
 }

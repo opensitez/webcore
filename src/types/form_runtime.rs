@@ -11,13 +11,41 @@ use std::collections::{HashMap, HashSet};
 impl Document {
     /// Runs local defaults after an accepted click; navigation stays with the browser.
     pub(crate) fn activate_control_click(&mut self, target: u32) -> bool {
-        let form_click = handle_form_click(&mut self.root, target, &mut self.on_form_event);
+        let effective = if self.get_node(target).is_some_and(is_direct_form_control) {
+            target
+        } else {
+            form_click_effective_target(&self.root, target).unwrap_or(target)
+        };
+        let control = if self.get_node(effective).is_some_and(|node| node.tag == "label") {
+            find_label_control_id(&self.root, effective).unwrap_or(effective)
+        } else { effective };
+        let native_checked = self.get_node(control).is_some_and(|node| node.tag == "input"
+            && matches!(normalize_input_type(node.attributes.get("type").map(String::as_str)
+                .unwrap_or("text")).as_str(), "checkbox" | "radio"));
+        let cursor_only = self.get_node(control).is_some_and(|node| node.tag == "input"
+            && (is_text_input(node) || normalize_input_type(node.attributes.get("type")
+                .map(String::as_str).unwrap_or("text")) == "text"));
+        let state_change = native_checked.then(||
+            crate::css::capture_native_state_change(self, crate::css::NativeSelectorState::Checked));
+        let was_checked = self.checked(control);
+        let form_click = handle_form_click_resolved(&mut self.root, control, &mut self.on_form_event);
         if form_click.is_none() {
             self.fire_element_click(target);
         }
         let changed = form_click.unwrap_or(false);
         if changed {
-            self.style_dirty = true;
+            if let Some(change) = state_change {
+                crate::css::finish_native_state_change(self, change);
+            } else if !cursor_only {
+                self.style_dirty = true;
+            }
+        }
+        if native_checked && was_checked != self.checked(control) {
+            for event_type in ["input", "change"] {
+                let mut event = crate::dom::events::DomEvent::new(event_type, control);
+                event.composed = event_type == "input";
+                self.dispatch_dom_event(&mut event);
+            }
         }
         self.activate_dialog_command(find_form_parent_id(&self.root, target)) || changed
     }
@@ -29,6 +57,18 @@ impl Document {
 /// Handle a click on a form element: toggle checkbox, select radio, fire form events.
 /// Returns Some(true) if a redraw is needed, Some(false) if handled but no redraw, None if not a form element.
 pub fn handle_form_click(
+    root: &mut WebCore,
+    target: u32,
+    callback: &mut Option<FormEventCallback>,
+) -> Option<bool> {
+    let effective = form_click_effective_target(root, target)?;
+    let control = if find_node(root, effective)?.tag == "label" {
+        find_label_control_id(root, effective)?
+    } else { effective };
+    handle_form_click_resolved(root, control, callback)
+}
+
+fn handle_form_click_resolved(
     root: &mut WebCore,
     target: u32,
     callback: &mut Option<FormEventCallback>,
@@ -57,74 +97,6 @@ pub fn handle_form_click(
         }
         None
     }
-    fn find_label_control_id(root: &WebCore, label_id: u32) -> Option<u32> {
-        fn find_by_html_id(node: &WebCore, id: &str) -> Option<u32> {
-            if node.attributes.get("id").is_some_and(|value| value == id) && is_labelable(node) {
-                return Some(node.node_id);
-            }
-            for child in &node.children {
-                if let Some(found) = find_by_html_id(child, id) {
-                    return Some(found);
-                }
-            }
-            None
-        }
-        fn first_labelable_descendant(node: &WebCore) -> Option<u32> {
-            for child in &node.children {
-                if is_labelable(child) {
-                    return Some(child.node_id);
-                }
-                if let Some(found) = first_labelable_descendant(child) {
-                    return Some(found);
-                }
-            }
-            None
-        }
-        let label = find_ref(root, label_id)?;
-        if label.tag != "label" {
-            return None;
-        }
-        if let Some(for_id) = label.attributes.get("for") {
-            if let Some(control) = find_by_html_id(root, for_id) {
-                return Some(control);
-            }
-        }
-        first_labelable_descendant(label)
-    }
-    fn is_labelable(node: &WebCore) -> bool {
-        matches!(
-            node.tag.as_str(),
-            "button" | "input" | "meter" | "output" | "progress" | "select" | "textarea"
-        ) && node
-            .attributes
-            .get("type")
-            .is_none_or(|ty| !ty.eq_ignore_ascii_case("hidden"))
-    }
-
-    // If the target is a #text node, find the parent form element instead.
-    // This handles clicks on text inside <select>, <button>, etc.
-    let effective_target = {
-        let node = find_ref(root, target)?;
-        if node.tag == "#text" {
-            // Walk the tree to find the parent of this text node
-            fn find_parent_id(node: &WebCore, child_id: u32) -> Option<u32> {
-                for c in &node.children {
-                    if c.node_id == child_id {
-                        return Some(node.node_id);
-                    }
-                    if let Some(p) = find_parent_id(c, child_id) {
-                        return Some(p);
-                    }
-                }
-                None
-            }
-            find_parent_id(root, target).unwrap_or(target)
-        } else {
-            target
-        }
-    };
-    let target = effective_target;
-
     // Disabled elements don't respond to clicks, including controls disabled
     // by a containing fieldset except through its first legend.
     let target_node = find_ref(root, target)?;
@@ -161,13 +133,6 @@ pub fn handle_form_click(
     };
 
     match tag.as_str() {
-        "label" => {
-            let control_id = find_label_control_id(root, target)?;
-            if control_id == target {
-                return None;
-            }
-            handle_form_click(root, control_id, callback)
-        }
         "input" => {
             match input_type.as_str() {
                 "checkbox" => {
@@ -337,14 +302,97 @@ pub fn handle_form_click(
     }
 }
 
-fn normalize_input_type(raw: &str) -> String {
-    let ty = raw.trim().to_ascii_lowercase();
-    match ty.as_str() {
-        "hidden" | "text" | "search" | "tel" | "url" | "email" | "password" | "date" | "month"
-        | "week" | "time" | "datetime-local" | "number" | "range" | "color" | "checkbox"
-        | "radio" | "file" | "submit" | "image" | "reset" | "button" => ty,
-        _ => "text".to_string(),
+fn is_direct_form_control(node: &WebCore) -> bool {
+    matches!(node.tag.as_str(), "input" | "select" | "textarea" | "button")
+}
+
+#[cfg(test)]
+thread_local! {
+    static LABEL_ANCESTRY_SEARCHES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static LABEL_ASSOCIATION_SEARCHES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+fn form_click_effective_target(root: &WebCore, target: u32) -> Option<u32> {
+    let node = find_node(root, target)?;
+    if is_direct_form_control(node) { return Some(target); }
+    #[cfg(test)]
+    LABEL_ANCESTRY_SEARCHES.with(|count| count.set(count.get() + 1));
+    enum Search {
+        Missing,
+        Pending,
+        Label(u32),
+        Interactive,
     }
+    fn interactive(node: &WebCore) -> bool {
+        match node.tag.as_str() {
+            "button" | "details" | "embed" | "iframe" | "label" | "select" | "textarea" => true,
+            "a" => node.attributes.contains_key("href"),
+            "audio" | "video" => node.attributes.contains_key("controls"),
+            "img" | "object" => node.attributes.contains_key("usemap"),
+            "input" => normalize_input_type(node.attributes.get("type")
+                .map(String::as_str).unwrap_or("text")) != "hidden",
+            _ => false,
+        }
+    }
+    // Resolve the nearest label while unwinding the target's ancestry. Links
+    // and other interactive descendants stop label forwarding, including text
+    // and spans inside those descendants.
+    fn search(node: &WebCore, target: u32) -> Search {
+        let found = if node.node_id == target {
+            Search::Pending
+        } else {
+            node.children.iter().map(|child| search(child, target))
+                .find(|found| !matches!(found, Search::Missing))
+                .unwrap_or(Search::Missing)
+        };
+        if matches!(found, Search::Pending) {
+            if node.tag == "label" { Search::Label(node.node_id) }
+            else if interactive(node) { Search::Interactive }
+            else { Search::Pending }
+        } else { found }
+    }
+    if let Search::Label(id) = search(root, target) { return Some(id); }
+    if node.tag != "#text" { return Some(target); }
+    fn parent(node: &WebCore, target: u32) -> Option<u32> {
+        node.children.iter().find_map(|child| {
+            if child.node_id == target { Some(node.node_id) }
+            else { parent(child, target) }
+        })
+    }
+    Some(parent(root, target).unwrap_or(target))
+}
+
+fn find_label_control_id(root: &WebCore, label_id: u32) -> Option<u32> {
+    #[cfg(test)]
+    LABEL_ASSOCIATION_SEARCHES.with(|count| count.set(count.get() + 1));
+    fn is_labelable(node: &WebCore) -> bool {
+        matches!(node.tag.as_str(), "button" | "input" | "meter" | "output"
+            | "progress" | "select" | "textarea")
+            && node.attributes.get("type").is_none_or(|ty| !ty.eq_ignore_ascii_case("hidden"))
+    }
+    fn find_by_html_id<'a>(node: &'a WebCore, id: &str) -> Option<&'a WebCore> {
+        if node.attributes.get("id").is_some_and(|value| value == id) {
+            return Some(node);
+        }
+        node.children.iter().find_map(|child| find_by_html_id(child, id))
+    }
+    fn first_labelable_descendant(node: &WebCore) -> Option<u32> {
+        node.children.iter().find_map(|child| {
+            if is_labelable(child) { Some(child.node_id) }
+            else { first_labelable_descendant(child) }
+        })
+    }
+    let label = find_node(root, label_id)?;
+    if label.tag != "label" { return None; }
+    if let Some(for_id) = label.attributes.get("for") {
+        return find_by_html_id(root, for_id)
+            .filter(|node| is_labelable(node)).map(|node| node.node_id);
+    }
+    first_labelable_descendant(label)
+}
+
+fn normalize_input_type(raw: &str) -> String {
+    crate::html::forms::normalized_input_type(raw).to_string()
 }
 
 fn normalize_button_type(raw: &str) -> String {
@@ -444,6 +492,35 @@ pub fn form_owner_id(root: &WebCore, target_id: u32) -> Option<u32> {
             .map(|form| form.node_id);
     }
     ancestor_form_id(root, target_id)
+}
+
+pub(crate) fn is_submit_button(node: &WebCore) -> bool {
+    let kind = node.attributes.get("type").map(String::as_str).unwrap_or("");
+    match node.tag.as_str() {
+        "button" => !kind.eq_ignore_ascii_case("button") && !kind.eq_ignore_ascii_case("reset"),
+        "input" => kind.eq_ignore_ascii_case("submit") || kind.eq_ignore_ascii_case("image"),
+        _ => false,
+    }
+}
+
+/// The first owned submit button, including disabled buttons (HTML default button).
+pub(crate) fn default_submit_button(root: &WebCore, form_id: u32) -> Option<u32> {
+    let form = find_node(root, form_id).filter(|node| node.tag == "form")?;
+    let explicit_id = form.attributes.get("id").filter(|id|
+        !id.is_empty() && find_by_html_id(root, id).is_some_and(|node| node.node_id == form_id));
+    let mut pending = vec![(root, None)];
+    while let Some((node, inherited_owner)) = pending.pop() {
+        let owner = if node.tag == "form" { Some(node.node_id) } else { inherited_owner };
+        if is_submit_button(node) {
+            let owned = match node.attributes.get("form") {
+                Some(named) => explicit_id.is_some_and(|id| id == named),
+                None => owner == Some(form_id),
+            };
+            if owned { return Some(node.node_id); }
+        }
+        pending.extend(node.children.iter().rev().map(|child| (child, owner)));
+    }
+    None
 }
 
 fn first_legend_child_id(fieldset: &WebCore) -> Option<u32> {
@@ -1011,9 +1088,269 @@ pub fn apply_autofocus(doc: &mut Document) {
 }
 
 #[cfg(test)]
+mod label_activation_tests {
+    use super::*;
+
+    #[test]
+    fn direct_control_skips_label_search_and_nested_target_resolves_once() {
+        let mut doc = crate::parse_html("<input id=toggle type=checkbox><label for=toggle><span id=leaf>Consent</span></label>");
+        let toggle = doc.get_element_by_id("toggle").unwrap();
+        let leaf = doc.get_element_by_id("leaf").unwrap();
+        for target in [toggle, leaf] {
+            LABEL_ANCESTRY_SEARCHES.with(|count| count.set(0));
+            LABEL_ASSOCIATION_SEARCHES.with(|count| count.set(0));
+            assert!(doc.activate_control_click(target));
+            let expected = usize::from(target == leaf);
+            assert_eq!(LABEL_ANCESTRY_SEARCHES.with(|count| count.get()), expected);
+            assert_eq!(LABEL_ASSOCIATION_SEARCHES.with(|count| count.get()), expected);
+            LABEL_ANCESTRY_SEARCHES.with(|count| count.set(0));
+            LABEL_ASSOCIATION_SEARCHES.with(|count| count.set(0));
+            assert_eq!(handle_form_click(&mut doc.root, target, &mut None), Some(true));
+            assert_eq!(LABEL_ANCESTRY_SEARCHES.with(|count| count.get()), expected);
+            assert_eq!(LABEL_ASSOCIATION_SEARCHES.with(|count| count.get()), expected);
+        }
+    }
+
+    #[test]
+    fn explicit_for_never_falls_back_to_nested_control() {
+        for for_id in ["missing", "", "nonlabelable", "hidden"] {
+            let mut doc = crate::parse_html(&format!(
+                "<div id=nonlabelable></div><input id=hidden type=hidden><label id=label for='{for_id}'><input id=toggle type=checkbox><span id=leaf>Consent</span></label>"
+            ));
+            let label = doc.get_element_by_id("label").unwrap();
+            let leaf = doc.get_element_by_id("leaf").unwrap();
+            let toggle = doc.get_element_by_id("toggle").unwrap();
+            assert_eq!(find_label_control_id(&doc.root, label), None, "{for_id}");
+            assert!(!doc.activate_control_click(leaf), "{for_id}");
+            assert!(!doc.get_node(toggle).unwrap().checkedness);
+            assert_eq!(handle_form_click(&mut doc.root, leaf, &mut None), None);
+            assert!(!doc.get_node(toggle).unwrap().checkedness);
+            assert!(doc.activate_control_click(toggle), "an invalid label must not disable its input");
+        }
+    }
+
+    #[test]
+    fn explicit_for_uses_first_duplicate_id_even_when_not_labelable() {
+        for first in ["<div id=duplicate></div>", "<input id=duplicate type=hidden>"] {
+            let mut doc = crate::parse_html(&format!(
+                "{first}<input id=duplicate type=checkbox><label id=label for=duplicate><span id=leaf>Consent</span></label>"
+            ));
+            let label = doc.get_element_by_id("label").unwrap();
+            let leaf = doc.get_element_by_id("leaf").unwrap();
+            assert_eq!(find_label_control_id(&doc.root, label), None);
+            assert!(!doc.activate_control_click(leaf));
+            for id in doc.query_selector_all("input[type=checkbox]") {
+                assert!(!doc.get_node(id).unwrap().checkedness);
+            }
+        }
+        let mut doc = crate::parse_html("<input id=duplicate type=checkbox><input id=duplicate type=checkbox><label for=duplicate><span id=leaf>Consent</span></label>");
+        let leaf = doc.get_element_by_id("leaf").unwrap();
+        assert!(doc.activate_control_click(leaf));
+        let controls = doc.query_selector_all("input[type=checkbox]");
+        assert_eq!(controls.len(), 2);
+        assert!(doc.get_node(controls[0]).unwrap().checkedness);
+        assert!(!doc.get_node(controls[1]).unwrap().checkedness);
+    }
+
+    #[test]
+    fn nested_label_descendants_use_native_checkedness_and_selector_invalidation() {
+        for label in [
+            "<label for=toggle><span><strong id=leaf>Consent</strong></span></label>",
+            "<label><input id=toggle type=checkbox><span><strong id=leaf>Consent</strong></span></label>",
+        ] {
+            let input = if label.contains("for=") { "<input id=toggle type=checkbox>" } else { "" };
+            let mut doc = crate::parse_html(&format!(
+                "<style>input:checked{{color:red}}label{{display:block}}</style>{input}{label}"
+            ));
+            let mut engine = crate::layout::LayoutEngine::new();
+            engine.layout(&mut doc, 400.0);
+            let toggle = doc.get_element_by_id("toggle").unwrap();
+            let leaf = doc.get_element_by_id("leaf").unwrap();
+            let text = doc.get_node(leaf).unwrap().children[0].node_id;
+            for target in [leaf, text] {
+                assert!(doc.activate_control_click(target));
+                assert!(doc.get_node(toggle).unwrap().checkedness);
+                engine.layout(&mut doc, 400.0);
+                assert_eq!(doc.query_selector_all("input:checked"), vec![toggle]);
+                assert_eq!(doc.get_node(toggle).unwrap().style.color, crate::css::parse_color("red").unwrap());
+                assert!(doc.activate_control_click(target));
+                assert!(!doc.get_node(toggle).unwrap().checkedness);
+                assert!(doc.get_node(toggle).unwrap().dirty_checked);
+                assert!(!doc.get_node(toggle).unwrap().attributes.contains_key("checked"));
+                engine.layout(&mut doc, 400.0);
+                assert!(doc.query_selector_all("input:checked").is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn nested_label_radio_matches_direct_control_activation() {
+        let html = "<input id=peer type=radio name=choice checked><input id=toggle type=radio name=choice><label for=toggle><span><em id=leaf>Choose</em></span></label>";
+        let mut nested = crate::parse_html(html);
+        let mut direct = crate::parse_html(html);
+        let leaf = nested.get_element_by_id("leaf").unwrap();
+        let toggle = direct.get_element_by_id("toggle").unwrap();
+        assert!(nested.activate_control_click(leaf));
+        assert!(direct.activate_control_click(toggle));
+        for name in ["peer", "toggle"] {
+            let a = nested.get_node(nested.get_element_by_id(name).unwrap()).unwrap();
+            let b = direct.get_node(direct.get_element_by_id(name).unwrap()).unwrap();
+            assert_eq!((a.checkedness, a.dirty_checked), (b.checkedness, b.dirty_checked));
+            assert_eq!(a.attributes.get("checked"), b.attributes.get("checked"));
+        }
+    }
+
+    #[test]
+    fn interactive_label_descendants_do_not_forward_to_checkbox() {
+        for descendant in [
+            "<a href=/privacy><span id=leaf>Privacy</span></a>",
+            "<button type=button><span id=leaf>Button</span></button>",
+            "<select><option id=leaf>Choice</option></select>",
+            "<video controls><span id=leaf>Video</span></video>",
+            "<a href=/privacy id=leaf>Privacy</a>",
+        ] {
+            let mut doc = crate::parse_html(&format!(
+                "<input id=toggle type=checkbox><label for=toggle>{descendant}</label>"
+            ));
+            let leaf = doc.get_element_by_id("leaf").unwrap();
+            let toggle = doc.get_element_by_id("toggle").unwrap();
+            doc.activate_control_click(leaf);
+            assert!(!doc.get_node(toggle).unwrap().checkedness, "{descendant}");
+            assert!(!doc.get_node(toggle).unwrap().dirty_checked, "{descendant}");
+        }
+    }
+
+    #[test]
+    fn nested_labels_preserve_disabled_control_and_first_legend_rules() {
+        for (html, expected) in [
+            ("<input id=toggle type=checkbox disabled><label for=toggle><span id=leaf>Consent</span></label>", false),
+            ("<fieldset disabled><input id=toggle type=checkbox></fieldset><label for=toggle><span id=leaf>Consent</span></label>", false),
+            ("<fieldset disabled><legend><label><input id=toggle type=checkbox><span id=leaf>Consent</span></label></legend></fieldset>", true),
+        ] {
+            let mut doc = crate::parse_html(html);
+            let leaf = doc.get_element_by_id("leaf").unwrap();
+            let toggle = doc.get_element_by_id("toggle").unwrap();
+            assert_eq!(doc.activate_control_click(leaf), expected);
+            assert_eq!(doc.get_node(toggle).unwrap().checkedness, expected);
+        }
+    }
+
+    #[test]
+    fn scrolled_transformed_nested_label_pointer_click_respects_cancellation() {
+        for cancel in [false, true] {
+            let mut doc = crate::parse_html("<style>body{margin:0}label{display:block}#leaf{display:block;width:120px;height:30px;transform:translate(15px,10px)}</style><div style='height:200px'></div><input id=toggle type=checkbox><label id=label for=toggle><span><strong id=leaf>Consent</strong></span></label><div style='height:1000px'></div>");
+            doc.device_pixel_ratio = 2.0;
+            let mut engine = crate::layout::LayoutEngine::new();
+            engine.viewport_h = 300.0;
+            engine.layout(&mut doc, 400.0);
+            doc.scroll_y = 100.0;
+            let leaf = doc.get_element_by_id("leaf").unwrap();
+            let label = doc.get_element_by_id("label").unwrap();
+            let toggle = doc.get_element_by_id("toggle").unwrap();
+            let positions = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+            let captured = positions.clone();
+            doc.add_event_listener(leaf, "click", Box::new(move |event, _| {
+                captured.lock().unwrap().push((event.client_x, event.client_y));
+            }), crate::dom::events::ListenerOptions::capture(false));
+            if cancel {
+                doc.add_event_listener(label, "click", Box::new(|event, _| event.prevent_default()),
+                    crate::dom::events::ListenerOptions::capture(false));
+            }
+            let rect = doc.get_node(leaf).unwrap().layout.border_rect;
+            let point = (rect.x + 25.0, rect.y + 20.0);
+            let hit = doc.pointer_hit(point, 0).expect("translated label must be hit");
+            assert_eq!(form_click_effective_target(&doc.root, hit), Some(label));
+            for event in [HtmlEventType::MouseDown, HtmlEventType::MouseUp] {
+                doc.process_mouse_event(event, point, 0);
+            }
+            assert_eq!(doc.get_node(toggle).unwrap().checkedness, !cancel);
+            assert_eq!(doc.get_node(toggle).unwrap().dirty_checked, !cancel);
+            assert_eq!(*positions.lock().unwrap(), vec![(point.0 - doc.scroll_x, point.1 - doc.scroll_y)]);
+            engine.layout(&mut doc, 400.0);
+            assert_eq!(doc.query_selector_all("input:checked").len(), usize::from(!cancel));
+        }
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use std::sync::{Arc, Mutex};
+
+    #[test]
+    fn checked_control_notifications_bubble_once_after_native_state_changes() {
+        let mut doc = crate::parse_html("<div id=parent><input id=check type=checkbox><input id=radio type=radio name=mode><input id=disabled type=checkbox disabled></div>");
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let parent = doc.get_element_by_id("parent").unwrap();
+        for kind in ["input", "change"] {
+            let events = events.clone();
+            doc.add_event_listener(parent, kind, Box::new(move |event, doc| {
+                events.lock().unwrap().push((kind, event.target, doc.checked(event.target)));
+            }), crate::dom::events::ListenerOptions::default());
+        }
+        let check = doc.get_element_by_id("check").unwrap();
+        doc.activate_control_click(check);
+        assert_eq!(*events.lock().unwrap(), [("input", check, true), ("change", check, true)]);
+        events.lock().unwrap().clear();
+        let radio = doc.get_element_by_id("radio").unwrap();
+        doc.activate_control_click(radio);
+        doc.activate_control_click(radio);
+        let disabled = doc.get_element_by_id("disabled").unwrap();
+        doc.activate_control_click(disabled);
+        assert_eq!(*events.lock().unwrap(), [("input", radio, true), ("change", radio, true)]);
+    }
+
+    #[test]
+    fn native_text_control_click_preserves_bounded_focus_and_cursor_state() {
+        for kind in ["text", "search", "unknown-type"] {
+            let html = format!("<style>body{{margin:0}}input{{display:block;width:180px;height:30px}}input:focus+label{{color:blue}}</style><input id=edit type='{kind}' value=abc><label id=status>Status</label><div id=other>Other</div><div><template shadowrootmode=closed><iframe></iframe></template></div>");
+            let mut doc = crate::parse_html(&html);
+            let mut oracle = crate::parse_html(&html);
+            let mut engine = crate::layout::LayoutEngine::new();
+            let mut full = crate::layout::LayoutEngine::new();
+            engine.viewport_h = 300.0;
+            full.viewport_h = 300.0;
+            engine.layout(&mut doc, 400.0);
+            full.layout(&mut oracle, 400.0);
+            let id = doc.get_element_by_id("edit").unwrap();
+            let other = doc.get_element_by_id("other").unwrap();
+            let unchanged = doc.get_node(other).unwrap().style.clone();
+            let rect = doc.get_node(id).unwrap().layout.border_rect;
+            let point = (rect.x + rect.w / 2.0, rect.y + rect.h / 2.0);
+            for event in [HtmlEventType::MouseDown, HtmlEventType::MouseUp] {
+                doc.process_mouse_event(event, point, 0);
+                oracle.process_mouse_event(event, point, 0);
+                assert!(!doc.style_dirty, "{kind}: cursor-only click must not replace bounded focus with full cascade");
+                engine.layout(&mut doc, 400.0);
+                oracle.style_dirty = true;
+                full.layout(&mut oracle, 400.0);
+                for name in ["edit", "status", "other"] {
+                    assert_eq!(doc.get_node(doc.get_element_by_id(name).unwrap()).unwrap().style.as_ref(),
+                        oracle.get_node(oracle.get_element_by_id(name).unwrap()).unwrap().style.as_ref(),
+                        "kind={kind} subject={name}");
+                }
+                assert!(Arc::ptr_eq(&unchanged, &doc.get_node(other).unwrap().style));
+            }
+            assert_eq!(doc.focused_box, id);
+            assert_eq!(input_value(doc.get_node(id).unwrap()), "abc");
+            assert_eq!(doc.get_node(id).unwrap().input_cursor, 3);
+            assert_eq!(doc.get_node(id).unwrap().input_sel_anchor, 3);
+            doc.style_dirty = true;
+            assert!(doc.activate_control_click(id));
+            assert!(doc.style_dirty, "cursor redraw must not clear independent DOM/CSSOM dirtiness");
+        }
+    }
+
+    #[test]
+    fn native_text_control_cursor_click_without_state_rules_does_not_dirty_style() {
+        let mut doc = crate::parse_html("<input id=edit value=abc>");
+        doc.style_dirty = false;
+        let id = doc.get_element_by_id("edit").unwrap();
+        assert!(doc.activate_control_click(id));
+        assert!(!doc.style_dirty && !doc.native_state_dirty);
+        assert_eq!(doc.get_node(id).unwrap().input_cursor, 3);
+        assert_eq!(doc.get_node(id).unwrap().input_sel_anchor, 3);
+    }
 
     #[test]
     fn standalone_button_does_not_submit_current_page() {

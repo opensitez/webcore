@@ -8,7 +8,7 @@ use crate::html::*;
 use std::collections::{HashMap, HashSet};
 
 pub fn is_focusable_node(node: &WebCore) -> bool {
-    if matches!(node.style.display, Display::None) {
+    if matches!(node.used_display(), Display::None) {
         return false;
     }
     if !node.style.visibility {
@@ -49,7 +49,7 @@ pub(crate) fn collect_focusable_ordered(
     positive: &mut Vec<(u32, i32)>,
     normal: &mut Vec<u32>,
 ) {
-    if matches!(node.style.display, Display::None) {
+    if matches!(node.used_display(), Display::None) {
         return;
     }
     if !node.style.visibility {
@@ -81,6 +81,7 @@ pub(crate) fn collect_focusable_ordered(
         None => {}
     }
 
+    if node.has_css_replacement_image() { return; }
     for child in &node.children {
         collect_focusable_ordered(child, positive, normal);
     }
