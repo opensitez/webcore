@@ -62,7 +62,7 @@ accessibility = ["dep:accesskit", "dep:accesskit_winit"]
 audio-symphonia = ["webmedia/audio-symphonia"]
 
 [dependencies]
-accelerate = { version = "0.2.0", path = "../accelerate" }
+accelerate = "0.2.0"
 webcanvas = "0.2.0"
 webmedia = { version = "0.2.0", features = ["font", "acceleration"] }
 accesskit        = { version = "0.17", optional = true }
