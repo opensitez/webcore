@@ -1,0 +1,49 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<title>Computed Viewport Dependencies</title>
+<style>
+html { font: 18px monospace; }
+body { margin: 24px; background: white; color: #202124; }
+h1 { font-size: 24px; }
+h2 { font-size: 18px; margin-top: 24px; }
+.row { display: flex; gap: 12px; }
+.row > span { padding: 8px; border: 1px solid #777; background: #e5f1ef; }
+.reference { order: 9; }
+@property --registered-width { syntax: '<length>'; inherits: false; initial-value: 1vw; }
+#registered { order: calc(var(--registered-width) / 1px); }
+#width { order: calc(1vw / 1px); }
+#height { order: calc(1vh / 1px); }
+#height + .reference { order: 5; }
+.variables { --rank: calc(1vw / 1px); }
+#variable { order: var(--rank); }
+.font { font-size: 1vw; }
+#font { order: calc(1em / 1px); }
+.sample { display: inline-block; padding: 8px; margin-right: 24px; }
+#shadow { box-shadow: 1vw 0 0 #198477; }
+#filter { filter: blur(.1vw); }
+#tabs { tab-size: 1vw; white-space: pre; }
+#pseudo::before { content: 'V'; font-size: 1vw; }
+#dashes { stroke-dasharray: 1vw; }
+#stable { width: 160px; border: 1px solid #777; padding: 8px; }
+</style>
+<h1>Computed Viewport Dependencies</h1>
+<h2>Width</h2>
+<div class="row"><span id="width">Viewport</span><span class="reference">Nine</span></div>
+<h2>Height</h2>
+<div class="row"><span id="height">Viewport</span><span class="reference">Five</span></div>
+<h2>Inherited Variable</h2>
+<div class="row variables"><span id="variable">Variable</span><span class="reference">Nine</span></div>
+<h2>Registered Initial</h2>
+<div class="row"><span id="registered">Registered</span><span class="reference">Nine</span></div>
+<h2>Inherited Font</h2>
+<div class="row font"><span id="font">Font</span><span class="reference">Nine</span></div>
+<h2>Paint And Text</h2>
+<div id="shadow" class="sample">Shadow</div>
+<div id="filter" class="sample">Filter</div>
+<div id="pseudo" class="sample">Pseudo</div>
+<pre id="tabs">a	b	c</pre>
+<svg width="160" height="20" viewBox="0 0 160 20"><path id="dashes" d="M0 10H160" fill="none" stroke="#198477" stroke-width="4"/></svg>
+<h2>Independent Branch</h2>
+<div id="stable">Stable</div>
+</html>

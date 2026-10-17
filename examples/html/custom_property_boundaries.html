@@ -10,9 +10,16 @@
   #bad-space { padding: calc(var(--size)+ 1px); }
   #good-space { padding: calc(var(--size) + 1px); }
   #border { --width: 3px; --color: blue; border: solid var(--width)var(--color); }
+  @property --edge { syntax: '\2a '; inherits: f\61lse; initial-value: solid; }
+  @property --tone { syntax: "\*"; inherits: tr\75 e; initial-value: red; }
+  #registered-parent { --edge: dashed; --tone: blue; }
+  #registered-child { border-style: var(--edge); color: var(--tone); }
 </style>
 <div class="case" id="suffix">A suffix cannot create a dimension</div>
 <div class="case" id="nested">Nested tokens remain separate</div>
 <div class="case" id="bad-space">Substitution cannot supply operator whitespace</div>
 <div class="case" id="good-space">Explicit operator whitespace is valid</div>
 <div class="case" id="border">Adjacent border components remain distinct</div>
+<div id="registered-parent">
+  <div class="case" id="registered-child">Escaped registration: solid border, blue text</div>
+</div>

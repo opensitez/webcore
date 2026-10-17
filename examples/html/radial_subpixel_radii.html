@@ -1,0 +1,22 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Positive subpixel radial radii</title>
+<style>
+body { margin: 12px; font: 14px/20px sans-serif; }
+main { display: grid; grid-template-columns: repeat(3, 160px); gap: 12px; }
+.case { width: 160px; height: 100px; }
+#circle { background: radial-gradient(circle .25px at 50px 50px, red, blue 10000%); }
+#wide { background: radial-gradient(ellipse .75px .25px at 50px 50px, red, blue 10000%); }
+#tall { background: radial-gradient(ellipse .25px .75px at 50px 50px, red, blue 10000%); }
+#side { background: radial-gradient(circle closest-side at .25px 50px, red, blue 10000%); }
+#ellipse-side { background: radial-gradient(ellipse closest-side at .25px 50px, red, blue 10000%); }
+#lengths { background: radial-gradient(circle .25px at 50px 50px, red 10px, blue 25px); }
+</style>
+<main>
+<div class="case" id="circle">Subpixel circle</div>
+<div class="case" id="wide">Subpixel wide</div>
+<div class="case" id="tall">Subpixel tall</div>
+<div class="case" id="side">Circle near edge</div>
+<div class="case" id="ellipse-side">Ellipse near edge</div>
+<div class="case" id="lengths">Length stops</div>
+</main>

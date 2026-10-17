@@ -1,0 +1,25 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<title>Counter padding</title>
+<style>
+body { margin:24px; font:20px/32px Arial,sans-serif; }
+ol { list-style-position:inside; padding:0; margin:0 0 24px; }
+@counter-style signed { system:numeric; symbols:"0" "1"; pad:3 "0"; prefix:"["; suffix:"] "; }
+@counter-style wrapped { system:extends signed; negative:"(" ")"; }
+@counter-style combined { system:cyclic; symbols:"e\301"; pad:4 "0"; prefix:"["; suffix:"] "; }
+@counter-style combined-sign { system:extends signed; negative:"e\301"; }
+#signed { list-style-type:signed; }
+#wrapped { list-style-type:wrapped; }
+#combined { list-style-type:combined; }
+#combined-sign { list-style-type:combined-sign; }
+#generated { counter-reset:n -1; }
+#generated::before { content:counter(n,wrapped) " "; }
+</style>
+<h1>Counter padding</h1>
+<ol class="case" id="signed" start="-1"><li>Minus sign participates in padding</li></ol>
+<ol class="case" id="wrapped" start="-1"><li>Paired negative signs participate in padding</li></ol>
+<ol class="case" id="combined"><li>Combining characters count as one grapheme</li></ol>
+<ol class="case" id="combined-sign" start="-1"><li>Combining negative sign counts as one grapheme</li></ol>
+<p class="case" id="generated">Generated counter uses the same padding</p>
+</html>

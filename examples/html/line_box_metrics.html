@@ -1,0 +1,21 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Line box metrics</title>
+<style>
+body { margin:24px; font:16px serif; }
+.row { width:120px; margin:12px 0; outline:1px solid #444; }
+img, .box { width:40px; height:40px; margin:3px; border:1px solid #17683b; background:#d5eedb; }
+.box { display:inline-block; }
+#zero, #block { line-height:0; }
+#tight { line-height:6px; }
+#normal { line-height:24px; }
+#tall { line-height:40px; }
+#fractional { font:14px/1.4 serif; }
+</style>
+<h1>Line box metrics</h1>
+<div id="zero" class="row"><img width="40" height="40"></div>
+<div id="tight" class="row"><img width="40" height="40"></div>
+<div id="normal" class="row"><img width="40" height="40"></div>
+<div id="tall" class="row"><img width="40" height="40"></div>
+<div id="block" class="row"><span class="box"></span></div>
+<div id="fractional" class="row">A<br>B<br>C<br>D</div>

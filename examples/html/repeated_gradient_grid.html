@@ -1,0 +1,20 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<title>Small Repeated Gradient Tiles</title>
+<style>
+body { margin: 0; font: 16px/24px sans-serif; }
+main { position: relative; height: 820px; isolation: isolate; }
+main::before, main::after { content: ""; position: absolute; inset: 0; }
+main::before {
+  z-index: -2;
+  background-image: linear-gradient(90deg, #777 0px, #777 2px, #7770 1px, #7770 10px),
+    linear-gradient(#777 0px, #777 2px, #7770 1px, #7770 10px);
+  background-size: 40px 2px, 2px 40px;
+  background-position: -2px -2px;
+}
+main::after { z-index: -1; background: radial-gradient(circle, #fff0 100px, #fff 350px); }
+h1 { margin: 0; padding: 24px; font-size: 24px; }
+</style>
+<main><h1>Small Repeated Gradient Tiles</h1></main>
+</html>

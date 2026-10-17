@@ -1,0 +1,27 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<title>Image rendering</title>
+<style>
+:root { --pixels:url('data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAYAAABytg0kAAAAE0lEQVR4nGP4z8AAQmAKSDAwAAA/0gX7BydG0gAAAABJRU5ErkJggg=='); }
+body { margin:24px; font-family:sans-serif; }
+.case { display:inline-block; vertical-align:top; margin:12px; }
+.case img, .case svg, .background { display:block; width:91px; height:65px; margin-bottom:16px; }
+.background { background-image:var(--pixels); background-size:91px 65px; background-repeat:no-repeat; }
+.border { width:71px; height:45px; border:10px solid transparent; border-image:var(--pixels) 1 fill stretch; }
+.pixelated { image-rendering:pixelated; }
+.pixelated:hover { image-rendering:auto; }
+.contrast { image-rendering:-webkit-optimize-contrast; }
+</style>
+<section class="case auto"><h2>Auto</h2>
+<img src="data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAYAAABytg0kAAAAE0lEQVR4nGP4z8AAQmAKSDAwAAA/0gX7BydG0gAAAABJRU5ErkJggg==" alt="Color grid">
+<div class="background"></div><div class="border"></div></section>
+<section class="case pixelated"><h2>Pixelated</h2>
+<img src="data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAYAAABytg0kAAAAE0lEQVR4nGP4z8AAQmAKSDAwAAA/0gX7BydG0gAAAABJRU5ErkJggg==" alt="Color grid">
+<div class="background"></div><div class="border"></div>
+<svg viewBox="0 0 91 65"><image width="91" height="65" preserveAspectRatio="none" href="data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAYAAABytg0kAAAAE0lEQVR4nGP4z8AAQmAKSDAwAAA/0gX7BydG0gAAAABJRU5ErkJggg=="/></svg>
+</section>
+<section class="case contrast"><h2>Contrast</h2>
+<img src="data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAYAAABytg0kAAAAE0lEQVR4nGP4z8AAQmAKSDAwAAA/0gX7BydG0gAAAABJRU5ErkJggg==" alt="Color grid">
+<div class="background"></div><div class="border"></div></section>
+</html>

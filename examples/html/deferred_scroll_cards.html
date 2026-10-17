@@ -1,0 +1,17 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Deferred Scroll Cards</title>
+<style>
+body { margin: 0; background: white; }
+#cards { width: 400px; height: 180px; display: flex; gap: 16px; overflow: auto hidden; }
+.card { flex: 0 0 200px; height: 160px; position: relative; }
+.picture { position: absolute; inset: 0; background: rgb(211, 29, 149); }
+.raised { z-index: 1; }
+.caption { position: relative; z-index: 2; color: white; }
+</style>
+<div id="cards">
+  <div class="card"><div id="first" class="picture"></div><p class="caption">First card</p></div>
+  <div class="card raised"><div id="second" class="picture"></div><p class="caption">Second card</p></div>
+  <div class="card"><div id="third" class="picture"></div><p class="caption">Third card</p></div>
+</div>
+<p>The content below stays visible while the cards scroll.</p>

@@ -1,0 +1,193 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>Multiple caption axes</title>
+  <style>
+    body { margin:24px; color:#202428; background:white; font:14px/20px Arial,sans-serif; }
+    h1 { font-size:24px; line-height:32px; margin:0 0 24px; }
+    h2 { font-size:16px; line-height:24px; margin:0; }
+    section { margin:0; padding:20px 0; border-bottom:1px solid #c8cdd2; }
+    .stage { padding:60px 80px; min-height:120px; }
+    table { width:180px; table-layout:fixed; border-collapse:separate; border-spacing:0; margin:0; padding:0; border:0; }
+    caption { caption-side:top; height:20px; margin:0; padding:0; border:0; font-size:0; line-height:0; }
+    .caption-a { width:20px; background:#d94444; }
+    .caption-b { width:30px; background:#3974cf; }
+    td { width:180px; height:60px; margin:0; padding:0; border:0; background:#46b69a; font-size:0; line-height:0; }
+    .ltr { direction:ltr; }
+    .rtl { direction:rtl; }
+    .ltr caption { direction:rtl; }
+    .rtl caption { direction:ltr; }
+    .bottom caption { caption-side:bottom; }
+    .wm-htb { writing-mode:horizontal-tb; }
+    .wm-vrl { writing-mode:vertical-rl; }
+    .wm-vlr { writing-mode:vertical-lr; }
+    .wm-srl { writing-mode:sideways-rl; }
+    .wm-slr { writing-mode:sideways-lr; }
+  </style>
+</head>
+<body>
+  <h1>Multiple caption axes</h1>
+  <section id="multi-htb-ltr-top">
+    <h2>Horizontal TB / LTR / Top</h2>
+    <div class="stage"><table id="multi-htb-ltr-top-table" class="wm-htb ltr">
+      <caption id="multi-htb-ltr-top-caption-a" class="caption-a"></caption>
+      <caption id="multi-htb-ltr-top-caption-b" class="caption-b"></caption>
+      <tbody><tr id="multi-htb-ltr-top-row"><td id="multi-htb-ltr-top-cell"></td></tr></tbody>
+    </table></div>
+  </section>
+  <section id="multi-htb-rtl-top">
+    <h2>Horizontal TB / RTL / Top</h2>
+    <div class="stage"><table id="multi-htb-rtl-top-table" class="wm-htb rtl">
+      <caption id="multi-htb-rtl-top-caption-a" class="caption-a"></caption>
+      <caption id="multi-htb-rtl-top-caption-b" class="caption-b"></caption>
+      <tbody><tr id="multi-htb-rtl-top-row"><td id="multi-htb-rtl-top-cell"></td></tr></tbody>
+    </table></div>
+  </section>
+  <section id="multi-htb-ltr-bottom">
+    <h2>Horizontal TB / LTR / Bottom</h2>
+    <div class="stage"><table id="multi-htb-ltr-bottom-table" class="wm-htb ltr bottom">
+      <caption id="multi-htb-ltr-bottom-caption-a" class="caption-a"></caption>
+      <caption id="multi-htb-ltr-bottom-caption-b" class="caption-b"></caption>
+      <tbody><tr id="multi-htb-ltr-bottom-row"><td id="multi-htb-ltr-bottom-cell"></td></tr></tbody>
+    </table></div>
+  </section>
+  <section id="multi-htb-rtl-bottom">
+    <h2>Horizontal TB / RTL / Bottom</h2>
+    <div class="stage"><table id="multi-htb-rtl-bottom-table" class="wm-htb rtl bottom">
+      <caption id="multi-htb-rtl-bottom-caption-a" class="caption-a"></caption>
+      <caption id="multi-htb-rtl-bottom-caption-b" class="caption-b"></caption>
+      <tbody><tr id="multi-htb-rtl-bottom-row"><td id="multi-htb-rtl-bottom-cell"></td></tr></tbody>
+    </table></div>
+  </section>
+  <section id="multi-vrl-ltr-top">
+    <h2>Vertical RL / LTR / Top</h2>
+    <div class="stage"><table id="multi-vrl-ltr-top-table" class="wm-vrl ltr">
+      <caption id="multi-vrl-ltr-top-caption-a" class="caption-a"></caption>
+      <caption id="multi-vrl-ltr-top-caption-b" class="caption-b"></caption>
+      <tbody><tr id="multi-vrl-ltr-top-row"><td id="multi-vrl-ltr-top-cell"></td></tr></tbody>
+    </table></div>
+  </section>
+  <section id="multi-vrl-rtl-top">
+    <h2>Vertical RL / RTL / Top</h2>
+    <div class="stage"><table id="multi-vrl-rtl-top-table" class="wm-vrl rtl">
+      <caption id="multi-vrl-rtl-top-caption-a" class="caption-a"></caption>
+      <caption id="multi-vrl-rtl-top-caption-b" class="caption-b"></caption>
+      <tbody><tr id="multi-vrl-rtl-top-row"><td id="multi-vrl-rtl-top-cell"></td></tr></tbody>
+    </table></div>
+  </section>
+  <section id="multi-vrl-ltr-bottom">
+    <h2>Vertical RL / LTR / Bottom</h2>
+    <div class="stage"><table id="multi-vrl-ltr-bottom-table" class="wm-vrl ltr bottom">
+      <caption id="multi-vrl-ltr-bottom-caption-a" class="caption-a"></caption>
+      <caption id="multi-vrl-ltr-bottom-caption-b" class="caption-b"></caption>
+      <tbody><tr id="multi-vrl-ltr-bottom-row"><td id="multi-vrl-ltr-bottom-cell"></td></tr></tbody>
+    </table></div>
+  </section>
+  <section id="multi-vrl-rtl-bottom">
+    <h2>Vertical RL / RTL / Bottom</h2>
+    <div class="stage"><table id="multi-vrl-rtl-bottom-table" class="wm-vrl rtl bottom">
+      <caption id="multi-vrl-rtl-bottom-caption-a" class="caption-a"></caption>
+      <caption id="multi-vrl-rtl-bottom-caption-b" class="caption-b"></caption>
+      <tbody><tr id="multi-vrl-rtl-bottom-row"><td id="multi-vrl-rtl-bottom-cell"></td></tr></tbody>
+    </table></div>
+  </section>
+  <section id="multi-vlr-ltr-top">
+    <h2>Vertical LR / LTR / Top</h2>
+    <div class="stage"><table id="multi-vlr-ltr-top-table" class="wm-vlr ltr">
+      <caption id="multi-vlr-ltr-top-caption-a" class="caption-a"></caption>
+      <caption id="multi-vlr-ltr-top-caption-b" class="caption-b"></caption>
+      <tbody><tr id="multi-vlr-ltr-top-row"><td id="multi-vlr-ltr-top-cell"></td></tr></tbody>
+    </table></div>
+  </section>
+  <section id="multi-vlr-rtl-top">
+    <h2>Vertical LR / RTL / Top</h2>
+    <div class="stage"><table id="multi-vlr-rtl-top-table" class="wm-vlr rtl">
+      <caption id="multi-vlr-rtl-top-caption-a" class="caption-a"></caption>
+      <caption id="multi-vlr-rtl-top-caption-b" class="caption-b"></caption>
+      <tbody><tr id="multi-vlr-rtl-top-row"><td id="multi-vlr-rtl-top-cell"></td></tr></tbody>
+    </table></div>
+  </section>
+  <section id="multi-vlr-ltr-bottom">
+    <h2>Vertical LR / LTR / Bottom</h2>
+    <div class="stage"><table id="multi-vlr-ltr-bottom-table" class="wm-vlr ltr bottom">
+      <caption id="multi-vlr-ltr-bottom-caption-a" class="caption-a"></caption>
+      <caption id="multi-vlr-ltr-bottom-caption-b" class="caption-b"></caption>
+      <tbody><tr id="multi-vlr-ltr-bottom-row"><td id="multi-vlr-ltr-bottom-cell"></td></tr></tbody>
+    </table></div>
+  </section>
+  <section id="multi-vlr-rtl-bottom">
+    <h2>Vertical LR / RTL / Bottom</h2>
+    <div class="stage"><table id="multi-vlr-rtl-bottom-table" class="wm-vlr rtl bottom">
+      <caption id="multi-vlr-rtl-bottom-caption-a" class="caption-a"></caption>
+      <caption id="multi-vlr-rtl-bottom-caption-b" class="caption-b"></caption>
+      <tbody><tr id="multi-vlr-rtl-bottom-row"><td id="multi-vlr-rtl-bottom-cell"></td></tr></tbody>
+    </table></div>
+  </section>
+  <section id="multi-srl-ltr-top">
+    <h2>Sideways RL / LTR / Top</h2>
+    <div class="stage"><table id="multi-srl-ltr-top-table" class="wm-srl ltr">
+      <caption id="multi-srl-ltr-top-caption-a" class="caption-a"></caption>
+      <caption id="multi-srl-ltr-top-caption-b" class="caption-b"></caption>
+      <tbody><tr id="multi-srl-ltr-top-row"><td id="multi-srl-ltr-top-cell"></td></tr></tbody>
+    </table></div>
+  </section>
+  <section id="multi-srl-rtl-top">
+    <h2>Sideways RL / RTL / Top</h2>
+    <div class="stage"><table id="multi-srl-rtl-top-table" class="wm-srl rtl">
+      <caption id="multi-srl-rtl-top-caption-a" class="caption-a"></caption>
+      <caption id="multi-srl-rtl-top-caption-b" class="caption-b"></caption>
+      <tbody><tr id="multi-srl-rtl-top-row"><td id="multi-srl-rtl-top-cell"></td></tr></tbody>
+    </table></div>
+  </section>
+  <section id="multi-srl-ltr-bottom">
+    <h2>Sideways RL / LTR / Bottom</h2>
+    <div class="stage"><table id="multi-srl-ltr-bottom-table" class="wm-srl ltr bottom">
+      <caption id="multi-srl-ltr-bottom-caption-a" class="caption-a"></caption>
+      <caption id="multi-srl-ltr-bottom-caption-b" class="caption-b"></caption>
+      <tbody><tr id="multi-srl-ltr-bottom-row"><td id="multi-srl-ltr-bottom-cell"></td></tr></tbody>
+    </table></div>
+  </section>
+  <section id="multi-srl-rtl-bottom">
+    <h2>Sideways RL / RTL / Bottom</h2>
+    <div class="stage"><table id="multi-srl-rtl-bottom-table" class="wm-srl rtl bottom">
+      <caption id="multi-srl-rtl-bottom-caption-a" class="caption-a"></caption>
+      <caption id="multi-srl-rtl-bottom-caption-b" class="caption-b"></caption>
+      <tbody><tr id="multi-srl-rtl-bottom-row"><td id="multi-srl-rtl-bottom-cell"></td></tr></tbody>
+    </table></div>
+  </section>
+  <section id="multi-slr-ltr-top">
+    <h2>Sideways LR / LTR / Top</h2>
+    <div class="stage"><table id="multi-slr-ltr-top-table" class="wm-slr ltr">
+      <caption id="multi-slr-ltr-top-caption-a" class="caption-a"></caption>
+      <caption id="multi-slr-ltr-top-caption-b" class="caption-b"></caption>
+      <tbody><tr id="multi-slr-ltr-top-row"><td id="multi-slr-ltr-top-cell"></td></tr></tbody>
+    </table></div>
+  </section>
+  <section id="multi-slr-rtl-top">
+    <h2>Sideways LR / RTL / Top</h2>
+    <div class="stage"><table id="multi-slr-rtl-top-table" class="wm-slr rtl">
+      <caption id="multi-slr-rtl-top-caption-a" class="caption-a"></caption>
+      <caption id="multi-slr-rtl-top-caption-b" class="caption-b"></caption>
+      <tbody><tr id="multi-slr-rtl-top-row"><td id="multi-slr-rtl-top-cell"></td></tr></tbody>
+    </table></div>
+  </section>
+  <section id="multi-slr-ltr-bottom">
+    <h2>Sideways LR / LTR / Bottom</h2>
+    <div class="stage"><table id="multi-slr-ltr-bottom-table" class="wm-slr ltr bottom">
+      <caption id="multi-slr-ltr-bottom-caption-a" class="caption-a"></caption>
+      <caption id="multi-slr-ltr-bottom-caption-b" class="caption-b"></caption>
+      <tbody><tr id="multi-slr-ltr-bottom-row"><td id="multi-slr-ltr-bottom-cell"></td></tr></tbody>
+    </table></div>
+  </section>
+  <section id="multi-slr-rtl-bottom">
+    <h2>Sideways LR / RTL / Bottom</h2>
+    <div class="stage"><table id="multi-slr-rtl-bottom-table" class="wm-slr rtl bottom">
+      <caption id="multi-slr-rtl-bottom-caption-a" class="caption-a"></caption>
+      <caption id="multi-slr-rtl-bottom-caption-b" class="caption-b"></caption>
+      <tbody><tr id="multi-slr-rtl-bottom-row"><td id="multi-slr-rtl-bottom-cell"></td></tr></tbody>
+    </table></div>
+  </section>
+</body>
+</html>

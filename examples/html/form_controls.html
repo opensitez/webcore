@@ -1,0 +1,90 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>HTML Control Audit</title>
+<style>
+:root { color-scheme: light dark; font-family: sans-serif; }
+body { margin: 24px; }
+form { max-width: 900px; }
+fieldset { margin-block: 20px; padding: 16px; }
+.fields { display: grid; grid-template-columns: repeat(auto-fit,minmax(240px,1fr)); gap: 16px; }
+label { display: block; }
+label > input:not([type=checkbox]):not([type=radio]), label > textarea, label > select { display: block; margin-top: 6px; max-width: 100%; }
+.styled { color: #132c50; background: #f2f8ff; border: 2px solid #436a98; border-radius: 6px; padding: 8px; font: inherit; }
+.styled::placeholder { color: #784a72; opacity: .8; }
+.styled:focus-visible { outline: 3px solid #e09224; outline-offset: 2px; }
+textarea { resize: both; }
+.rtl { direction: rtl; }
+</style>
+<h1>HTML Control Audit</h1>
+<form action="about:blank" method="get">
+<input type="hidden" name="hidden" value="included">
+<fieldset><legend>Text and numeric controls</legend><div class="fields">
+<label>Text<input class="styled" name="text" placeholder="Visible placeholder" maxlength="40" required></label>
+<label>UTF-16 length limit<input class="styled" name="short-text" value="ab" maxlength="2"></label>
+<label>Multiline length limit<textarea class="styled" name="short-notes" maxlength="2">ab</textarea></label>
+<label>Search<input class="styled" type="search" name="search" placeholder="Search text"></label>
+<label>Password<input class="styled" type="password" name="password" value="secret" autocomplete="current-password"></label>
+<label>Email<input class="styled" type="email" name="email" multiple placeholder="name@example.com"></label>
+<label>URL<input class="styled" type="url" name="url" placeholder="https://example.com"></label>
+<label>Telephone<input class="styled" type="tel" name="tel" placeholder="Telephone" inputmode="tel"></label>
+<label>Number<input class="styled" type="number" name="number" min="0" max="10" step=".5" value="2"></label>
+<label>Suggestions<input class="styled" name="suggestion" list="choices" placeholder="Type a fruit"><datalist id="choices"><option value="Apple"><option value="Apricot"><option value="Banana"></datalist></label>
+<label>Read-only<input class="styled" readonly value="Cannot edit"></label>
+<label>Disabled<input class="styled" disabled value="Cannot focus"></label>
+<label>Multiline<textarea class="styled" name="notes" rows="3" cols="24" placeholder="Multiple lines"></textarea></label>
+<label class="rtl">RTL text<input class="styled" dir="rtl" name="rtl" value="مرحبا بالعالم"></label>
+<label>RTL multiline<textarea id="rtl-notes" class="styled" dir="rtl" name="rtl-notes" rows="3" cols="24">مرحبا بالعالم</textarea></label>
+<label>Editable multiline<div id="editable-notes" class="styled" contenteditable="true" role="textbox" aria-multiline="true">Editable text</div></label>
+<label>RTL editable multiline<div id="rtl-editable-notes" class="styled" dir="rtl" contenteditable="plaintext-only" role="textbox" aria-multiline="true">مرحبا بالعالم</div></label>
+<label>Styled live value<input id="styled-value" class="styled" name="typography" value="Hello world" style="font-style:italic;font-weight:700;letter-spacing:2px;word-spacing:4px;text-transform:uppercase;text-decoration:underline;text-shadow:1px 1px 0 #aac7ee"></label>
+</div></fieldset>
+<fieldset><legend>Selection controls</legend><div class="fields">
+<label>Drop-down<select class="styled" name="single"><option>Alpha</option><option disabled>Disabled</option><optgroup label="Enabled group"><option selected>Beta</option><option>Gamma</option></optgroup><optgroup label="Disabled group" disabled><option>Blocked</option></optgroup></select></label>
+<label>Listbox<select class="styled" name="list" size="4"><option>A</option><option>B</option><option>C</option><option>D</option><option>E</option></select></label>
+<label>Multiple<select class="styled" name="multiple" multiple size="4"><option selected>A</option><option disabled>B</option><option>C</option><option selected>D</option><option>E</option><option>F</option><option>G</option><option>H</option></select></label>
+<label>Scrollable options<select class="styled" name="long" id="long-options">
+<option>Item 01</option><option>Item 02</option><option>Item 03</option><option>Item 04</option><option>Item 05</option>
+<option>Item 06</option><option>Item 07</option><option>Item 08</option><option>Item 09</option><option>Item 10</option>
+<option>Item 11</option><option>Item 12</option><option>Item 13</option><option>Item 14</option><option>Item 15</option>
+<option>Item 16</option><option>Item 17</option><option>Item 18</option><option>Item 19</option><option selected>Item 20</option>
+</select></label>
+<label><input type="checkbox" name="checked" checked> Checked</label>
+<label><input type="checkbox" name="unchecked"> Unchecked</label>
+<div><label><input type="radio" name="radio" value="a" checked> Radio A</label><label><input type="radio" name="radio" value="b"> Radio B</label></div>
+<label>Range<input type="range" name="range" min="0" max="100" step="5" value="35"></label>
+</div></fieldset>
+<fieldset><legend>Pickers</legend><div class="fields">
+<label>Date<input type="date" name="date" value="2026-10-04"></label>
+<label>Time<input type="time" name="time" value="12:30"></label>
+<label>Local date/time<input type="datetime-local" name="datetime" value="2026-10-04T12:30"></label>
+<label>Month<input type="month" name="month" value="2026-10"></label>
+<label>Week<input type="week" name="week" value="2026-W40"></label>
+<label>Color<input type="color" name="color" value="#436a98"></label>
+<label>Files<input type="file" name="files" accept="image/*" multiple></label>
+</div></fieldset>
+<fieldset disabled><legend><label><input name="legend" value="Legend exception"></label></legend><label>Disabled by fieldset<input name="blocked" value="Blocked"></label></fieldset>
+<fieldset><legend>Buttons and status</legend>
+<button type="submit" class="styled">Submit</button> <button type="reset" class="styled">Reset</button> <button type="button" class="styled">Button</button>
+<input type="submit" value="Input submit"> <input type="reset" value="Input reset"> <input type="button" value="Input button">
+<input id="image-submit" type="image" name="image-submit" alt="Image submit" width="80" height="28" src="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='80' height='28'%3E%3Crect width='80' height='28' fill='%23436a98'/%3E%3Cpath d='M30 14h20m-6-6 6 6-6 6' fill='none' stroke='white' stroke-width='2'/%3E%3C/svg%3E">
+<input id="disabled-image-submit" type="image" name="disabled-image" disabled alt="Disabled image submit" width="80" height="28" src="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='80' height='28'%3E%3Crect width='80' height='28' fill='%23888888'/%3E%3C/svg%3E">
+<label>Progress<progress value="35" max="100">35%</progress></label>
+<label>Indeterminate progress<progress>Loading</progress></label>
+<label>Meter<meter min="0" max="100" low="20" high="80" optimum="50" value="60">60</meter></label>
+<output name="result">Output value</output>
+</fieldset>
+</form>
+<fieldset id="page-selection"><legend>Page text selection</legend>
+<p id="inline-selection" style="user-select:none"><span id="selection-first" style="user-select:text">Selectable first</span> Excluded middle <span id="selection-last" style="user-select:text">Selectable last</span></p>
+<p id="mixed-selection">Ordinary text <span style="user-select:none">Excluded span</span> Ordinary ending</p>
+</fieldset>
+<details><summary>Disclosure</summary><p>Disclosure content</p></details>
+<button type="button" popovertarget="popover">Open popover</button><div id="popover" popover>Popover content <button type="button" popovertarget="popover" popovertargetaction="hide">Close</button></div>
+<dialog open><p>Non-modal dialog</p><form method="dialog"><button>Close dialog</button></form></dialog>
+<button id="modal-open" type="button" commandfor="audit-modal" command="show-modal">Open modal dialog</button>
+<dialog id="audit-modal"><p>Modal dialog</p><input autofocus placeholder="Dialog focus">
+<button type="button" commandfor="audit-modal" command="request-close" value="cancel">Cancel</button>
+<form method="dialog"><button value="accepted">Accept</button></form></dialog>
+</html>

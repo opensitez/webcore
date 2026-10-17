@@ -1,0 +1,34 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>SVG filter shared CSS cascade</title>
+<style>
+body { margin: 32px; font: 16px sans-serif; color: #202020; background: white; }
+svg { display: block; }
+#inherited, #override { color-interpolation-filters: sRGB; }
+#override-primitive { color-interpolation-filters: linearRGB; }
+</style>
+<h1>SVG filter shared CSS cascade</h1>
+<section>
+<svg width="640" height="104" xmlns="http://www.w3.org/2000/svg">
+  <defs><filter id="default-filter"><feComponentTransfer id="default-primitive"><feFuncR type="linear" slope=".5"/><feFuncG type="linear" slope=".5"/><feFuncB type="linear" slope=".5"/></feComponentTransfer></filter></defs>
+  <rect x="0" y="8" width="128" height="80" fill="white" filter="url(#default-filter)"/>
+  <rect x="160" y="8" width="128" height="80" fill="#bcbcbc"/>
+  <text x="320" y="52">Default linearRGB: 188</text>
+</svg>
+</section>
+<section id="inherited">
+<svg width="640" height="104" xmlns="http://www.w3.org/2000/svg">
+  <defs><filter id="inherited-filter"><feComponentTransfer id="inherited-primitive"><feFuncR type="linear" slope=".5"/><feFuncG type="linear" slope=".5"/><feFuncB type="linear" slope=".5"/></feComponentTransfer></filter></defs>
+  <rect x="0" y="8" width="128" height="80" fill="white" filter="url(#inherited-filter)"/>
+  <rect x="160" y="8" width="128" height="80" fill="#808080"/>
+  <text x="320" y="52">Outside-HTML inheritance: 128</text>
+</svg>
+</section>
+<section id="override">
+<svg width="640" height="104" xmlns="http://www.w3.org/2000/svg">
+  <defs><filter id="override-filter"><feComponentTransfer id="override-primitive"><feFuncR type="linear" slope=".5"/><feFuncG type="linear" slope=".5"/><feFuncB type="linear" slope=".5"/></feComponentTransfer></filter></defs>
+  <rect x="0" y="8" width="128" height="80" fill="white" filter="url(#override-filter)"/>
+  <rect x="160" y="8" width="128" height="80" fill="#bcbcbc"/>
+  <text x="320" y="52">Outside-HTML override: 188</text>
+</svg>
+</section>

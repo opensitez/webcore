@@ -1,0 +1,21 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<title>Sideways axes and logical readback</title>
+<style>
+body { margin: 24px; font: 16px Arial, sans-serif; }
+.case { display: inline-block; vertical-align: top; margin: 12px; }
+.flow { width: 120px; height: 160px; padding: 8px; border: 2px solid #47535c; background: #ddd; }
+.child { width: 30px; height: 40px; background: #268358; margin: 0;
+  padding-inline-start: 3px; border-inline-start: 6px solid #b22;
+  border-start-start-radius: 12px 18px; }
+#lr-ltr { writing-mode: sideways-lr; direction: ltr; }
+#lr-rtl { writing-mode: sideways-lr; direction: rtl; }
+#rl-ltr { writing-mode: sideways-rl; direction: ltr; }
+#rl-rtl { writing-mode: sideways-rl; direction: rtl; }
+</style>
+<div class="case"><p>sideways-lr / ltr</p><div class="flow" id="lr-ltr"><div class="child" id="a"></div></div></div>
+<div class="case"><p>sideways-lr / rtl</p><div class="flow" id="lr-rtl"><div class="child" id="b"></div></div></div>
+<div class="case"><p>sideways-rl / ltr</p><div class="flow" id="rl-ltr"><div class="child" id="c"></div></div></div>
+<div class="case"><p>sideways-rl / rtl</p><div class="flow" id="rl-rtl"><div class="child" id="d"></div></div></div>
+</html>

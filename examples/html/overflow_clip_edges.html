@@ -1,0 +1,50 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Overflow clip edges</title>
+<style>
+body { margin: 24px; font: 16px Arial, sans-serif; }
+.case { display: inline-block; vertical-align: top; margin: 12px; }
+.label { height: 24px; }
+.box { width: 100px; height: 100px; padding: 10px; border: 10px solid #b94d65; border-radius: 20px; }
+.child { position: relative; left: -30px; top: -30px; width: 150px; height: 150px; background: #247fa8; }
+#hidden-content { overflow: hidden; overflow-clip-margin: content-box; }
+#auto-content { overflow: auto; overflow-clip-margin: content-box 5px; }
+#scroll-inset { overflow: scroll; overflow-clip-margin: padding-box -5px; }
+#hidden-border { overflow: hidden; overflow-clip-margin: border-box -50px; }
+#clip-outset { overflow: clip; overflow-clip-margin: content-box 30px; }
+#clip-inset { overflow: clip; overflow-clip-margin: padding-box -5px; }
+#hidden-outset { overflow: hidden; overflow-clip-margin: padding-box 30px; }
+#default-edge { overflow: clip; }
+.replaced { width: 100px; height: 70px; padding: 10px; border: 5px solid #b94d65; background: #d5eedb; }
+#visible-image { overflow: visible; overflow-clip-margin: border-box 5px; }
+#scroll-image { overflow: scroll; overflow-clip-margin: content-box 15px; scrollbar-gutter: stable both-edges; }
+.flow-root { display: flow-root; width: 140px; }
+.floated { float: left; width: 30px; height: 60px; background: #247fa8; }
+.margin-child { height: 20px; margin-top: 30px; background: #247fa8; }
+#float-clip, #margin-clip { overflow: clip; }
+#float-hidden, #margin-hidden { overflow: hidden; }
+</style>
+</head>
+<body>
+<div class="case"><div class="label">Hidden content edge</div><div id="hidden-content" class="box"><div class="child"></div></div></div>
+<div class="case"><div class="label">Auto content + 5px</div><div id="auto-content" class="box"><div class="child"></div></div></div>
+<div class="case"><div class="label">Scroll inset</div><div id="scroll-inset" class="box"><div class="child"></div></div></div>
+<div class="case"><div class="label">Hidden border edge</div><div id="hidden-border" class="box"><div class="child"></div></div></div>
+<div class="case"><div class="label">Clip content + 30px</div><div id="clip-outset" class="box"><div class="child"></div></div></div>
+<div class="case"><div class="label">Clip inset</div><div id="clip-inset" class="box"><div class="child"></div></div></div>
+<div class="case"><div class="label">Hidden + 30px</div><div id="hidden-outset" class="box"><div class="child"></div></div></div>
+<div class="case"><div class="label">Initial padding edge</div><div id="default-edge" class="box"><div class="child"></div></div></div>
+<div class="case"><div class="label">Image UA content edge</div><img id="default-image" class="replaced" alt="" src="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 70'%3E%3Cpath fill='%23247fa8' d='M0 0H100V70H0Z'/%3E%3C/svg%3E"></div>
+<div class="case"><div class="label">Canvas UA content edge</div><canvas id="default-canvas" class="replaced"></canvas></div>
+<div class="case"><div class="label">Author visible edge</div><img id="visible-image" class="replaced" alt="" src="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 70'%3E%3Cpath fill='%23247fa8' d='M0 0H100V70H0Z'/%3E%3C/svg%3E"></div>
+<div class="case"><div class="label">Image scroll uses clip</div><img id="scroll-image" class="replaced" alt="" src="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 70'%3E%3Cpath fill='%23247fa8' d='M0 0H100V70H0Z'/%3E%3C/svg%3E"></div>
+<div class="case"><div class="label">Visible float context</div><div class="flow-root"><div id="float-visible"><div class="floated"></div></div></div></div>
+<div class="case"><div class="label">Clip float context</div><div class="flow-root"><div id="float-clip"><div class="floated"></div></div></div></div>
+<div class="case"><div class="label">Hidden float context</div><div class="flow-root"><div id="float-hidden"><div class="floated"></div></div></div></div>
+<div class="case"><div class="label">Visible child margin</div><div class="flow-root"><div id="margin-visible"><div class="margin-child"></div></div></div></div>
+<div class="case"><div class="label">Clip child margin</div><div class="flow-root"><div id="margin-clip"><div class="margin-child"></div></div></div></div>
+<div class="case"><div class="label">Hidden child margin</div><div class="flow-root"><div id="margin-hidden"><div class="margin-child"></div></div></div></div>
+</body>
+</html>

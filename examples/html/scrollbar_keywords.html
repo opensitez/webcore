@@ -1,0 +1,37 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<title>Scrollbar keyword grammar</title>
+<style>
+  body { margin: 24px; font-family: sans-serif; }
+  section { display: flex; gap: 24px; margin-bottom: 24px; }
+  .pane { width: 180px; height: 90px; overflow: auto; border: 1px solid #345; }
+  .content { background: #d8e8de; min-height: 150px; }
+  #canonical { scrollbar-width: thin; scrollbar-gutter: stable both-edges; }
+  #reordered { scrollbar-width: THIN; scrollbar-gutter: both-edges stable; }
+  #comments { scrollbar-width: th\69 n; scrollbar-gutter: st\61 ble/**/both-edges; }
+  #invalid { scrollbar-width: thin; scrollbar-gutter: stable both-edges;
+    scrollbar-width: auto thin; scrollbar-gutter: both-edges; }
+  #variable { --gutter: both-edges stable; scrollbar-width: thin; scrollbar-gutter: var(--gutter); }
+  #auto { scrollbar-width: auto; scrollbar-gutter: auto; }
+  .inline-pane { font-size: 16px; line-height: 24px; }
+  #inline-stable { scrollbar-width: thin; scrollbar-gutter: stable both-edges; }
+  #inline-forced { overflow-y: scroll; }
+</style>
+<h1>Scrollbar keyword grammar</h1>
+<section>
+  <div><h2>Canonical</h2><div id="canonical" class="pane"><div class="content">Thin, stable, both edges</div></div></div>
+  <div><h2>Reordered</h2><div id="reordered" class="pane"><div class="content">Same computed keywords</div></div></div>
+  <div><h2>Escapes</h2><div id="comments" class="pane"><div class="content">Comments separate components</div></div></div>
+</section>
+<section>
+  <div><h2>Invalid later rule</h2><div id="invalid" class="pane"><div class="content">Previous valid declaration retained</div></div></div>
+  <div><h2>Variable</h2><div id="variable" class="pane"><div class="content">Substituted unordered keywords</div></div></div>
+  <div><h2>Auto</h2><div id="auto" class="pane"><div class="content">Automatic scrollbar policy</div></div></div>
+</section>
+<section>
+  <div><h2>Inline stable</h2><div id="inline-stable" class="pane inline-pane">Text-only contents reserve both gutters and wrap within the remaining width. More words provide vertical overflow.</div></div>
+  <div><h2>Inline forced</h2><div id="inline-forced" class="pane inline-pane">Text-only contents reserve a scrollbar even when the first line is short.</div></div>
+  <div><h2>Inline auto</h2><div id="inline-auto" class="pane inline-pane">Short first line.<br id="inline-break">Longer following lines must rewrap when vertical overflow requires a scrollbar beside this text.</div></div>
+</section>
+</html>

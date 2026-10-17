@@ -1,0 +1,19 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<title>Hover fragment cache</title>
+<style>
+body { margin: 24px; font: 16px Arial, sans-serif; }
+.row { width: 240px; height: 40px; margin: 16px 0; background: #eee; }
+#paint:hover { background: #abc; outline: 3px solid #246; outline-offset: 4px; }
+#size:hover { width: 320px; }
+#inline:hover { background: #fe8; }
+#inline:hover + span { background: #acf; }
+</style>
+Prefix text
+<div id="paint" class="row">Paint-only hover</div>
+<span id="inline">Inline target</span><span id="sibling">Adjacent sibling</span>
+<div id="size" class="row">Width-changing hover</div>
+Footer text
+<div id="end">End of document</div>
+</html>

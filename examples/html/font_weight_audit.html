@@ -1,0 +1,69 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<title>Font Weight Audit</title>
+<style>
+@font-face {
+  font-family: WeightProbe;
+  src: url("../../src/tests/fixtures/fonts/VeraMono.ttf") format("truetype");
+  font-weight: 400;
+  font-style: normal;
+}
+@font-face {
+  font-family: RangeProbe;
+  src: url("../../src/tests/fixtures/fonts/VeraMono.ttf") format("truetype");
+  font-weight: 100 900;
+  font-style: normal;
+}
+body { margin:24px; font:16px/24px Arial,sans-serif; color:#202020; background:white; }
+h2 { margin:24px 0 8px; font:700 18px/24px Arial,sans-serif; }
+.row { display:flex; align-items:baseline; gap:24px; margin:8px 0; }
+.label { width:180px; flex-shrink:0; }
+.sample { font-size:24px; line-height:32px; }
+.webfont { font-family:WeightProbe,Arial,sans-serif; }
+.w100 { font-weight:100; } .w400 { font-weight:400; }
+.w450 { font-weight:450; } .fractional { font-weight:450.5; }
+.w600 { font-weight:600; } .w700 { font-weight:700; }
+.w900 { font-weight:900; } .no-synthesis { font-synthesis-weight:none; }
+.parent400 { font-weight:400; } .parent700 { font-weight:700; }
+.parent99 { font-weight:99; } .parent950 { font-weight:950; }
+.bolder { font-weight:bolder; } .lighter { font-weight:lighter; }
+.dark { color:white; background:#1243bf; padding:8px 0; }
+.rangefont { font-family:RangeProbe,monospace; }
+.italic { font-style:italic; }
+.no-style-synthesis { font-synthesis-style:none; }
+.weight-transition { font-weight:400; transition:font-weight 2s linear; }
+.weight-transition:hover { font-weight:700; }
+.weight-animation { animation:audit-weight 4s linear infinite alternate; }
+@keyframes audit-weight { from { font-weight:normal; } to { font-weight:bold; } }
+</style>
+<h2>Weight Transition And Animation</h2>
+<div class="row"><span class="label">400 to 700 transition</span><span id="weightTransition" class="sample weight-transition">Hamburgefontsiv AVMW 0123</span></div>
+<div class="row"><span class="label">normal to bold animation</span><span id="weightAnimation" class="sample weight-animation">Hamburgefontsiv AVMW 0123</span></div>
+<h2>Installed Arial Faces</h2>
+<div class="row"><span class="label">100</span><span id="arial100" class="sample w100">Hamburgefontsiv AVMW 0123</span></div>
+<div class="row"><span class="label">400 / normal</span><span id="arial400" class="sample w400">Hamburgefontsiv AVMW 0123</span></div>
+<div class="row"><span class="label">450</span><span id="arial450" class="sample w450">Hamburgefontsiv AVMW 0123</span></div>
+<div class="row"><span class="label">450.5</span><span id="arialFractional" class="sample fractional">Hamburgefontsiv AVMW 0123</span></div>
+<div class="row"><span class="label">600</span><span id="arial600" class="sample w600">Hamburgefontsiv AVMW 0123</span></div>
+<div class="row"><span class="label">700 / bold</span><span id="arial700" class="sample w700">Hamburgefontsiv AVMW 0123</span></div>
+<div class="row"><span class="label">900</span><span id="arial900" class="sample w900">Hamburgefontsiv AVMW 0123</span></div>
+<h2>Regular-Only Web Font</h2>
+<div class="row"><span class="label">400</span><span id="web400" class="sample webfont w400">Hamburgefontsiv AVMW 0123</span></div>
+<div class="row"><span class="label">700 / synthesis auto</span><span id="web700" class="sample webfont w700">Hamburgefontsiv AVMW 0123</span></div>
+<div class="row"><span class="label">700 / synthesis none</span><span id="web700None" class="sample webfont w700 no-synthesis">Hamburgefontsiv AVMW 0123</span></div>
+<h2>Relative Weights</h2>
+<div class="row parent400"><span class="label">400 then bolder</span><span id="relativeBolder" class="sample bolder">Hamburgefontsiv AVMW 0123</span></div>
+<div class="row parent700"><span class="label">700 then lighter</span><span id="relativeLighter" class="sample lighter">Hamburgefontsiv AVMW 0123</span></div>
+<div class="row parent99"><span class="label">99 then lighter</span><span id="relativeLightExtreme" class="sample lighter">Hamburgefontsiv AVMW 0123</span></div>
+<div class="row parent950"><span class="label">950 then bolder</span><span id="relativeBoldExtreme" class="sample bolder">Hamburgefontsiv AVMW 0123</span></div>
+<h2>Light Glyphs On Dark Background</h2>
+<div class="row dark"><span class="label">Arial 400</span><span id="dark400" class="sample w400">Hamburgefontsiv AVMW 0123</span></div>
+<div class="row dark"><span class="label">Arial 700</span><span id="dark700" class="sample w700">Hamburgefontsiv AVMW 0123</span></div>
+<h2>Descriptor Range And Style Synthesis</h2>
+<div class="row"><span class="label">100-900 descriptor, 700</span><span id="range700" class="sample rangefont w700">Hamburgefontsiv AVMW 0123</span></div>
+<div class="row"><span class="label">Italic / synthesis auto</span><span id="webItalic" class="sample webfont italic">Hamburgefontsiv AVMW 0123</span></div>
+<div class="row"><span class="label">Italic / synthesis none</span><span id="webItalicNone" class="sample webfont italic no-style-synthesis">Hamburgefontsiv AVMW 0123</span></div>
+<h2>Mixed Runs And Cache Reuse</h2>
+<div class="row"><span class="label">400 / 700 / 400</span><span id="mixedWeights" class="sample webfont"><span class="w400">AVMW</span> <span class="w700">AVMW</span> <span class="w400">AVMW</span></span></div>
+</html>

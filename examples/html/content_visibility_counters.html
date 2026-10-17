@@ -1,0 +1,16 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Content visibility counters</title>
+<style>
+  body { margin: 24px; font: 18px/1.5 sans-serif; }
+  section { margin-block: 24px; counter-reset: n 7; }
+  .scope { content-visibility: auto; counter-increment: n; }
+  .inner, .tail { counter-increment: n; }
+  .read::before, .scope::after { content: counters(n, ".") "|"; }
+  .quotes { quotes: "[" "]" "{" "}"; }
+  .quotes .scope, .quotes .inner, .quotes .tail { counter-increment: none; }
+  .quotes .first::before, .quotes .scope::before, .quotes .inner::before { content: open-quote; }
+  .quotes .scope::after, .quotes .tail::before { content: close-quote; }
+</style>
+<section><div class="scope read">Scope <span class="inner read">Inner </span></div><span class="tail read">Tail</span></section>
+<section class="quotes"><span class="first">First </span><div class="scope">Scope <span class="inner">Inner </span></div><span class="tail">Tail</span></section>

@@ -1,0 +1,17 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<title>Calculated Integer Precision</title>
+<style>
+  body { margin: 24px; color: #17212b; background: white; font: 15px/1.5 monospace; isolation: isolate; }
+  h1 { font: bold 24px/1.4 Arial, sans-serif; }
+  .row { position: relative; margin: 16px 0; order: var(--value); z-index: var(--value); counter-reset: r var(--value) s 0 i 0; counter-set: s var(--value); counter-increment: i var(--value); }
+  .row::after { content: counter(r) " / " counter(s) " / " counter(i); }
+</style>
+<h1>Calculated Integer Precision</h1>
+<div id="positive" class="row" style="--value:calc(16777216 + 1)">Positive: </div>
+<div id="negative" class="row" style="--value:calc(-16777216 - 1)">Negative: </div>
+<div id="tie" class="row" style="--value:calc(-16777216 - 1.5)">Negative tie: </div>
+<div id="upper" class="row" style="--value:calc(2147483520 + 126)">Upper boundary: </div>
+<div id="lower" class="row" style="--value:calc(-2147483520 - 127)">Lower boundary: </div>
+</html>

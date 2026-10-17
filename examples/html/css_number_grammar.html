@@ -1,0 +1,94 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>CSS number token grammar</title>
+<style>
+  body { margin: 24px; color: #20252a; background: #fff; font: 14px sans-serif; }
+  h1 { font-size: 22px; }
+  p { margin: 16px 0 5px; }
+  .track { display: flex; width: 400px; max-width: 100%; height: 22px; }
+  .sample { flex: 3 4 40px; min-width: 0; background: #187d70; }
+  .control { flex: 1 1 40px; min-width: 0; background: #c44262; }
+  #literal { flex-grow: 1.; flex-shrink: 2.; }
+  #exponent-dot { flex-grow: 1.e2; flex-shrink: 1.e+2; }
+  #shorthand { flex: 1. 2 80px; }
+  #scientific { flex-grow: +3E+0; flex-shrink: .4e1; }
+  #math { flex-grow: calc(+1e0 + 2e0); flex-shrink: calc(-2e0 + +6e0); }
+  #comments { flex-grow: /**/+3e0/**/; flex-shrink: /**/.4E1/**/; }
+  #escaped { flex-grow: \63 alc(1e0 + 2e0); }
+  #query-valid { flex-grow: 1; }
+  @supports (flex-grow: 1.) { #query-invalid { flex-grow: 1; } }
+  @supports (flex-grow: +3e0) { #query-valid { flex-grow: 3; } }
+  .line-sample { font-size: 20px; line-height: 1.5; width: 400px; max-width: 100%; background: #e5f2ef; }
+  #line-invalid { line-height: 1.; line-height: 1.e2; line-height: 150.% !important; }
+  #line-percent { line-height: +1.5e2%; }
+  #line-math { line-height: calc(10px + 100%); }
+  #line-unit { line-height: 30px; }
+  #line-query-valid { line-height: 1; }
+  @supports (line-height: 1.) { #line-query-invalid { line-height: 1; } }
+  @supports (line-height: calc(1 + .5)) { #line-query-valid { line-height: 1.5; } }
+  .opacity-sample { opacity: .625; width: 400px; max-width: 100%; height: 22px; background: #187d70; }
+  #opacity-invalid { opacity: 1.; opacity: 1.e-1; opacity: 10.% !important; }
+  #opacity-percent { opacity: +6.25e1%; }
+  #opacity-math { opacity: calc(50% + 12.5%); }
+  #opacity-query-valid { opacity: 1; }
+  @supports (opacity: 10.%) { #opacity-query-invalid { opacity: 1; } }
+  @supports (opacity: +6.25e-1) { #opacity-query-valid { opacity: .625; } }
+</style>
+<h1>CSS number token grammar</h1>
+<p>Reference: every track should match this 280 / 120 split at full width.</p>
+<div class="track"><div class="sample" id="reference"></div><div class="control"></div></div>
+<p>Trailing decimal point: invalid longhands preserve 3 / 4 / 40px.</p>
+<div class="track"><div class="sample" id="literal"></div><div class="control"></div></div>
+<p>Decimal point before exponent: invalid longhands.</p>
+<div class="track"><div class="sample" id="exponent-dot"></div><div class="control"></div></div>
+<p>Invalid inline override.</p>
+<div class="track"><div class="sample" id="inline" style="flex-grow: 1.; flex-shrink: 2."></div><div class="control"></div></div>
+<p>Invalid shorthand: all three components stay unchanged.</p>
+<div class="track"><div class="sample" id="shorthand"></div><div class="control"></div></div>
+<p>Valid scientific notation and signs.</p>
+<div class="track"><div class="sample" id="scientific"></div><div class="control"></div></div>
+<p>Valid typed calculations and signed operands.</p>
+<div class="track"><div class="sample" id="math"></div><div class="control"></div></div>
+<p>Comments surrounding numeric tokens.</p>
+<div class="track"><div class="sample" id="comments"></div><div class="control"></div></div>
+<p>Escaped calculation function name.</p>
+<div class="track"><div class="sample" id="escaped"></div><div class="control"></div></div>
+<p>Invalid number feature query must not match.</p>
+<div class="track"><div class="sample" id="query-invalid"></div><div class="control"></div></div>
+<p>Valid scientific number feature query must match.</p>
+<div class="track"><div class="sample" id="query-valid"></div><div class="control"></div></div>
+<h2>Line-height</h2>
+<p>Reference: each two-line sample has 30px line spacing.</p>
+<div class="line-sample" id="line-reference">First line<br>Second line</div>
+<p>Invalid compiled overrides, including an important percentage.</p>
+<div class="line-sample" id="line-invalid">First line<br>Second line</div>
+<p>Invalid inline override.</p>
+<div class="line-sample" id="line-inline" style="line-height: 1.">First line<br>Second line</div>
+<p>Valid scientific percentage.</p>
+<div class="line-sample" id="line-percent">First line<br>Second line</div>
+<p>Valid mixed length and percentage calculation.</p>
+<div class="line-sample" id="line-math">First line<br>Second line</div>
+<p>Valid pixel length.</p>
+<div class="line-sample" id="line-unit">First line<br>Second line</div>
+<p>Invalid line-height query must not match.</p>
+<div class="line-sample" id="line-query-invalid">First line<br>Second line</div>
+<p>Valid line-height math query must match.</p>
+<div class="line-sample" id="line-query-valid">First line<br>Second line</div>
+<h2>Opacity</h2>
+<p>Reference: all swatches should have opacity .625 over white.</p>
+<div class="opacity-sample" id="opacity-reference"></div>
+<p>Invalid compiled overrides, including an important percentage.</p>
+<div class="opacity-sample" id="opacity-invalid"></div>
+<p>Invalid inline override.</p>
+<div class="opacity-sample" id="opacity-inline" style="opacity: 1.e-1"></div>
+<p>Valid scientific percentage.</p>
+<div class="opacity-sample" id="opacity-percent"></div>
+<p>Valid percentage calculation.</p>
+<div class="opacity-sample" id="opacity-math"></div>
+<p>Invalid opacity query must not match.</p>
+<div class="opacity-sample" id="opacity-query-invalid"></div>
+<p>Valid scientific opacity query must match.</p>
+<div class="opacity-sample" id="opacity-query-valid"></div>
+</html>

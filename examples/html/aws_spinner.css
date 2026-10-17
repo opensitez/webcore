@@ -1,0 +1,54 @@
+/* AWS cached rt-global-nav.4d526fd5c8.css; framework scope omitted. */
+.awsm-ik-loader-container {
+  animation: spinner-rotator .7s linear infinite;
+  box-sizing: border-box;
+  display: inline-block;
+  height: 20px;
+  line-height: 0;
+  padding: 2px;
+  vertical-align: top;
+  width: 20px;
+}
+.awsm-ik-loader-container .loader-circle.loader-circle-left:after {
+  animation-name: spinner-line-left;
+  left: 0;
+}
+.awsm-ik-loader-container .loader-circle.loader-circle-right:after {
+  animation-name: spinner-line-right;
+  left: -100%;
+}
+.awsm-ik-loader-container .loader-circle {
+  display: inline-block;
+  height: 100%;
+  overflow: hidden;
+  position: relative;
+  width: 50%;
+}
+.awsm-ik-loader-container .loader-circle:after {
+  animation: 1.5s ease-in-out infinite;
+  border-color: currentcolor transparent transparent currentcolor;
+  border-radius: 50%;
+  border-style: solid;
+  border-width: 2px;
+  box-sizing: border-box;
+  content: "";
+  height: 100%;
+  left: 0;
+  position: absolute;
+  top: 0;
+  width: 200%;
+}
+@keyframes spinner-rotator {
+  0% { transform: rotate(0); }
+  to { transform: rotate(1turn); }
+}
+@keyframes spinner-line-left {
+  0% { transform: rotate(0); }
+  50% { transform: rotate(120deg); }
+  to { transform: rotate(0); }
+}
+@keyframes spinner-line-right {
+  0% { transform: rotate(90deg); }
+  50% { transform: rotate(-30deg); }
+  to { transform: rotate(90deg); }
+}

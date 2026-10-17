@@ -1,0 +1,37 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Positioned Percentage Basis</title>
+<style>
+  body { margin: 24px; font: 16px/1.5 sans-serif; color: #172026; background: #fff; }
+  h1 { font-size: 24px; }
+  h2 { font-size: 16px; margin: 16px 0 4px; }
+  .stage { position: relative; width: 600px; max-width: 100%; height: 90px;
+    background: #edf0f3; outline: 1px solid #adb8c0; }
+  .popup { position: absolute; top: 0; right: 0; max-width: 50%;
+    color: #fff; background: #16665e; }
+  .child { width: 240px; max-width: 100%; height: 40px; }
+  #flex { display: flex; flex-direction: column; }
+  #grid { display: grid; }
+  #padding { padding-inline: 5%; }
+  #border { box-sizing: border-box; padding-inline: 5%; border: 2px solid #183d65; }
+  .inset-stage { width: 400px; }
+  #inset { left: 80px; right: auto; max-width: none; padding-inline: 5%;
+    border: 2px solid #183d65; margin-inline: 2%; }
+  .atoms span { display: inline-block; width: 200px; height: 20px; }
+  #stretch { left: 20px; right: 20px; padding: 5%; box-sizing: border-box; }
+</style>
+<h1>Positioned Percentage Basis</h1>
+<h2>Block</h2>
+<div class="stage"><div class="popup" id="block"><div class="child">Block content</div></div></div>
+<h2>Column Flex</h2>
+<div class="stage"><div class="popup" id="flex"><div class="child">Flex content</div></div></div>
+<h2>Grid</h2>
+<div class="stage"><div class="popup" id="grid"><div class="child">Grid content</div></div></div>
+<h2>Percentage Padding</h2>
+<div class="stage"><div class="popup" id="padding"><div class="child">Padded content</div></div></div>
+<h2>Border-Box Maximum</h2>
+<div class="stage"><div class="popup" id="border"><div class="child">Border-box content</div></div></div>
+<h2>Inset And Percentage Edges</h2>
+<div class="stage inset-stage"><div class="popup" id="inset"><div class="atoms"><span>First</span> <span>Second</span></div></div></div>
+<h2>Stretch With Border-Box Maximum</h2>
+<div class="stage inset-stage"><div class="popup" id="stretch">Clamped content</div></div>

@@ -1,0 +1,28 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Mutability states</title>
+<style>
+body { margin:24px; font:1rem sans-serif; }
+.probe { padding:8px; margin:8px 0; border:3px solid; }
+.probe:read-only { border-color:#b32323; background:#ffe4e4; }
+.probe:read-write { border-color:#147b39; background:#d8f5df; }
+.probe:hover { outline:2px solid #333; }
+</style>
+<h1>Mutability states</h1>
+<input id="text" class="probe" value="Text">
+<input id="readonly" class="probe" readonly value="Read only">
+<input id="disabled" class="probe" disabled value="Disabled">
+<input id="unknown" class="probe" type="unknown" value="Unknown input type">
+<input id="upper" class="probe" type="CHECKBOX">
+<input id="spaced" class="probe" type=" checkbox " value="Spaced keyword">
+<button id="button" class="probe">Button</button>
+<select id="select" class="probe"><option>Select</option></select>
+<textarea id="area" class="probe">Textarea</textarea>
+<fieldset disabled><legend><input id="legend" class="probe" value="Legend exception"></legend>
+<input id="fieldset" class="probe" value="Disabled fieldset"></fieldset>
+<div id="host" class="probe" contenteditable="plaintext-only">Editable host
+<p id="child" class="probe">Inherited editing</p>
+<div id="barrier" class="probe" contenteditable="false">Editing barrier
+<p id="blocked" class="probe">Read only descendant</p>
+<p id="override" class="probe" contenteditable="TRUE">Explicit editing override</p>
+</div></div>

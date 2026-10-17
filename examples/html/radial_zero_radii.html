@@ -1,0 +1,32 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Degenerate radial gradients</title>
+<style>
+body { margin:12px; font:14px/20px sans-serif; }
+main { display:grid; grid-template-columns:repeat(3,160px); gap:12px; }
+.case { width:160px; height:100px; color:white; }
+#circle { background:radial-gradient(circle 0px,red,blue); }
+#edge { background:radial-gradient(circle closest-side at left center,red,blue); }
+#width { background:radial-gradient(ellipse 0px 20px,red,blue); }
+#height { background:radial-gradient(ellipse 20px 0px,red,blue); }
+#both { background:radial-gradient(ellipse 0px 0px,red,blue); }
+#length { background:radial-gradient(ellipse 0px 20px,red 0px,blue 40px); }
+#circle-length { background:radial-gradient(circle 0px,red 0px,blue 40px); }
+#height-length { background:radial-gradient(ellipse 20px 0px,red 0px,blue 40px); }
+#both-length { background:radial-gradient(ellipse 0px 0px,red 0px,blue 40px); }
+#positive-circle { background:radial-gradient(circle .01px,red 0px,blue 40px); }
+#positive-width { background:radial-gradient(ellipse .01px 1000000px,red 0px,blue 40px); }
+</style>
+<main>
+<div class="case" id="circle">Zero circle</div>
+<div class="case" id="edge">Circle on box edge</div>
+<div class="case" id="width">Zero ellipse width</div>
+<div class="case" id="height">Zero ellipse height</div>
+<div class="case" id="both">Both ellipse radii zero</div>
+<div class="case" id="length">Zero width, length stops</div>
+<div class="case" id="circle-length">Zero circle, length stops</div>
+<div class="case" id="height-length">Zero height, length stops</div>
+<div class="case" id="both-length">Both zero, length stops</div>
+<div class="case" id="positive-circle">Tiny positive circle</div>
+<div class="case" id="positive-width">Tiny positive width</div>
+</main>

@@ -1,0 +1,41 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<title>Discontinuous easing boundaries</title>
+<style>
+body { margin:24px; font:18px/28px Arial,sans-serif; }
+.row { display:flex; align-items:center; gap:16px; margin:16px 0; }
+.sample { width:80px; height:40px; background:#198c53;
+    animation-name:fade; animation-duration:1s; animation-fill-mode:both;
+    animation-play-state:paused; }
+@keyframes fade { from { opacity:0; } to { opacity:1; } }
+#before { animation-timing-function:step-start; animation-delay:1s; }
+#active { animation-timing-function:step-start; }
+#reverse-end { animation-timing-function:step-start; animation-direction:reverse; animation-delay:-1s; }
+#fraction-end { animation-timing-function:steps(2,end); animation-iteration-count:.5;
+    animation-direction:reverse; animation-delay:-.5s; }
+#normal-end { animation-timing-function:steps(2,end); animation-delay:-1s; }
+#linear-before { animation-timing-function:linear(.2 0%,.8 0%,1 100%); animation-delay:1s; }
+#linear-active { animation-timing-function:linear(.2 0%,.8 0%,1 100%); }
+#linear-end { animation-timing-function:linear(.2,.6); animation-delay:-1s; }
+#bezier-flat-start { animation-timing-function:cubic-bezier(0,.333333333333,0,.666666666667); animation-delay:-.000001s; }
+#bezier-flat-mid { animation-timing-function:cubic-bezier(0,.333333333333,0,.666666666667); animation-delay:-.125s; }
+#bezier-flat-end { animation-timing-function:cubic-bezier(1,.333333333333,1,.666666666667); animation-delay:-.875s; }
+#iteration-start { animation-timing-function:steps(2,end); animation-iteration-count:2; animation-delay:-1s; }
+#iteration-reverse { animation-timing-function:steps(2,end); animation-iteration-count:2; animation-direction:reverse; animation-delay:-1s; }
+</style>
+<h1>Discontinuous easing boundaries</h1>
+<div class="row"><div class="sample" id="before"></div><span>Before phase, step-start</span></div>
+<div class="row"><div class="sample" id="active"></div><span>Active start, step-start</span></div>
+<div class="row"><div class="sample" id="reverse-end"></div><span>After phase, reversed step-start</span></div>
+<div class="row"><div class="sample" id="fraction-end"></div><span>Fractional reversed endpoint, step-end</span></div>
+<div class="row"><div class="sample" id="normal-end"></div><span>Normal final endpoint, step-end</span></div>
+<div class="row"><div class="sample" id="linear-before"></div><span>Before phase, repeated first linear input</span></div>
+<div class="row"><div class="sample" id="linear-active"></div><span>Active phase, repeated first linear input</span></div>
+<div class="row"><div class="sample" id="linear-end"></div><span>Final keyframe interval retains its non-unit easing output</span></div>
+<div class="row"><div class="sample" id="bezier-flat-start"></div><span>Nearly zero progress with a flat X tangent</span></div>
+<div class="row"><div class="sample" id="bezier-flat-mid"></div><span>Flat X start, exact cube-root midpoint</span></div>
+<div class="row"><div class="sample" id="bezier-flat-end"></div><span>Flat X end, exact reverse cube-root midpoint</span></div>
+<div class="row"><div class="sample" id="iteration-start"></div><span>Second active iteration starts at zero, not the previous endpoint</span></div>
+<div class="row"><div class="sample" id="iteration-reverse"></div><span>Second reversed iteration starts at one</span></div>
+</html>

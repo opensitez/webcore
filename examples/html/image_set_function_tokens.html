@@ -1,0 +1,28 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>CSS-token image-set functions</title>
+<style>
+body { margin: 12px; font: 14px/20px sans-serif; }
+main { display: grid; grid-template-columns: repeat(3, 160px); gap: 12px; }
+.case { width: 160px; height: 100px; background-color: lime; background-repeat: no-repeat; background-size: 100% 100%; }
+:root { --image: "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='160' height='100'%3E%3Crect width='160' height='100' fill='red'/%3E%3C/svg%3E"; }
+#escaped { background-image: ima\67 e-set(var(--image) 1x); }
+#webkit { background: -webkit-image-set(var(--image) 1x) center / 100% 100% no-repeat; }
+#webkit-escaped { background: -webkit-ima\67 e-set(var(--image) 1x) center / 100% 100% no-repeat; }
+#unit { background-image: image-set(var(--image) 96d\70 i); }
+#type { background-image: image-set(var(--image) t\79 pe("image/svg+xml")); }
+#type-png { background-image: image-set(var(--image) t\79 pe("image/png")); }
+#supports { background-image: none; }
+@supports (background-image: ima\67 e-set("a.png" 1x)) {
+  #supports { background-image: image-set(var(--image) 1x); }
+}
+</style>
+<main>
+<div class="case" id="escaped">Escaped image-set</div>
+<div class="case" id="webkit">Webkit shorthand</div>
+<div class="case" id="webkit-escaped">Escaped alias</div>
+<div class="case" id="unit">Escaped dpi unit</div>
+<div class="case" id="type">SVG MIME negotiation</div>
+<div class="case" id="supports">Supports</div>
+<div class="case" id="type-png">Escaped PNG type hint</div>
+</main>

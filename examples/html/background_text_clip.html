@@ -1,0 +1,54 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<title>Text Background Painting Areas</title>
+<style>
+  html { background: white; }
+  body { margin: 32px; color: #20272b; font: 16px/24px Arial, sans-serif; }
+  h1 { font-size: 24px; }
+  h2 { font-size: 18px; margin: 32px 0 12px; }
+  section { min-height: 110px; }
+  .sample {
+    width: 180px; padding: 8px; border: 2px solid #456b7b;
+    font: italic 32px/44px Arial, sans-serif; white-space: nowrap;
+    background-image: linear-gradient(90deg, #cc2452, #15825d);
+    background-clip: text; color: transparent;
+  }
+  .fixed { background-attachment: fixed; }
+  .solid { background-image: none; background-color: #15825d; }
+  .foreground { color: rgba(20, 30, 60, .5); }
+  .child { display: inline-block; transform: translate(70px, 0); }
+  .rotated { transform-origin: left center; transform: rotate(12deg); }
+  .scroller { width: 400px; height: 90px; overflow: auto; }
+  .local { background-attachment: local; }
+  .wide { width: 700px; height: 150px; }
+  .fragmented { width: 180px; }
+  .fragmented .sample { display: inline; white-space: normal; padding: 3px 8px; }
+  .clone { box-decoration-break: clone; }
+</style>
+<h1>Text Background Painting Areas</h1>
+<section><h2>Fixed gradient, overflowing glyphs</h2>
+  <div id="fixed-overflow" class="sample fixed">ABCDEFGHIJKLMN</div>
+</section>
+<section><h2>Solid background, overflowing glyphs</h2>
+  <div id="solid-overflow" class="sample solid">ABCDEFGHIJKLMN</div>
+</section>
+<section><h2>Translucent foreground remains outside the background</h2>
+  <div id="foreground-overflow" class="sample fixed foreground">ABCDEFGHIJKLMN</div>
+</section>
+<section><h2>Transformed descendant retains the owner's painting area</h2>
+  <div id="descendant-owner" class="sample fixed"><span class="child">ABCDEFGHIJKLMN</span></div>
+</section>
+<section><h2>Rotated owner and translucent foreground</h2>
+  <div id="rotated-owner" class="sample fixed foreground rotated">ABCDEFGHIJKLMN</div>
+</section>
+<section><h2>Local background and stationary scrollport</h2>
+  <div id="local-owner" class="sample local scroller"><div class="wide">First line<br>Second line<br>Third line</div></div>
+</section>
+<section class="fragmented"><h2>Sliced inline fragments</h2>
+  <span id="slice-owner" class="sample">First second third fourth fifth sixth.</span>
+</section>
+<section class="fragmented"><h2>Cloned inline fragments</h2>
+  <span id="clone-owner" class="sample clone">First second third fourth fifth sixth.</span>
+</section>
+</html>

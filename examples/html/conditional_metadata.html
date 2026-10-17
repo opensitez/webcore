@@ -1,0 +1,28 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Conditional CSS metadata</title>
+<link rel="stylesheet" href="conditional_metadata.css">
+<style>
+body { margin:24px; font:16px/1.5 sans-serif; }
+h1 { font-size:24px; }
+.case { margin:12px 0; padding:8px; border:2px solid green; }
+#external { width:var(--external-size, 199px); height:24px; background:green; }
+#global { width:var(--global-size, 199px); height:24px; background:green; }
+#disabled { color:var(--disabled-color, green); }
+@container absent (width > 99999px) {
+  @scope (.absent) {
+    @property --global-size { syntax:'<length>'; inherits:false; initial-value:73px; }
+  }
+}
+@supports (unknown-property:no) {
+  @property --disabled-color { syntax:'<color>'; inherits:false; initial-value:red; }
+  @font-face { font-family:Blocked; src:url(never-loaded.woff2); }
+  @page { margin:99in; }
+}
+</style>
+<h1>Conditional CSS metadata</h1>
+<p>Registration-only external sheet</p>
+<div class="case" id="external"></div>
+<p>Global registration in container and scope</p>
+<div class="case" id="global"></div>
+<div class="case" id="disabled">Unsupported metadata stays inactive</div>

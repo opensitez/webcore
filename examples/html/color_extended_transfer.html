@@ -1,0 +1,25 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Extended Negative Color Transfer</title>
+<style>
+body { margin: 24px; font: 16px sans-serif; color: #222; background: white; }
+h1 { font-size: 24px; }
+.row { display: flex; gap: 16px; margin: 16px 0; align-items: center; }
+.sample, .reference { width: 120px; height: 64px; }
+.label { width: 200px; }
+#negative-red { background: color(display-p3 -0.5 0.5 0.5); }
+#negative-green { background: color(display-p3 0.5 -0.5 0.5); }
+#percent { background: color(display-p3 50% -50% 50%); }
+#toe { background: color(display-p3 -0.04 0.3 0.6); }
+#alpha { background: color(display-p3 0.5 -0.5 0.5 / 40%); }
+#invalid-space { background: rgb(7 19 31); background: color(unknown -0.5 0.5 0.5); }
+#invalid-short { background: rgb(7 19 31); background: color(display-p3 -0.5 0.5); }
+</style>
+<h1>Extended Negative Color Transfer</h1>
+<div class="row"><span class="label">Negative red</span><div class="sample" id="negative-red"></div><div class="reference" style="background:rgb(0 132 130)"></div></div>
+<div class="row"><span class="label">Negative green</span><div class="sample" id="negative-green"></div><div class="reference" style="background:rgb(151 0 136)"></div></div>
+<div class="row"><span class="label">Percentage channels</span><div class="sample" id="percent"></div><div class="reference" style="background:rgb(151 0 136)"></div></div>
+<div class="row"><span class="label">Linear toe</span><div class="sample" id="toe"></div><div class="reference" style="background:rgb(0 78 158)"></div></div>
+<div class="row"><span class="label">40% alpha</span><div class="sample" id="alpha"></div><div class="reference" style="background:rgb(151 0 136 / 40%)"></div></div>
+<div class="row"><span class="label">Unknown space fallback</span><div class="sample" id="invalid-space"></div><div class="reference" style="background:rgb(7 19 31)"></div></div>
+<div class="row"><span class="label">Missing channel fallback</span><div class="sample" id="invalid-short"></div><div class="reference" style="background:rgb(7 19 31)"></div></div>

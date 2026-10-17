@@ -1,0 +1,21 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<title>Directional resize grips</title>
+<style>
+body { margin: 24px; font: 16px sans-serif; }
+.box { width: 160px; height: 90px; margin: 24px; padding: 8px;
+  border: 1px solid #555; overflow: hidden; resize: both; }
+#rtl { direction: rtl; }
+#clip { overflow: clip; }
+#scaled { transform: scale(1.25); transform-origin: top left; margin-bottom: 50px; }
+#pane { width: 250px; height: 150px; overflow: auto; border: 1px solid #999; }
+#nested { margin: 40px; }
+.spacer { height: 150px; width: 400px; }
+</style>
+<div id="ltr" class="box">LTR: drag the bottom-right corner.</div>
+<div id="rtl" class="box">RTL: drag the bottom-left corner.</div>
+<div id="clip" class="box">Clipped overflow: no resize grip.</div>
+<div id="scaled" class="box">Scaled: drag movement maps to local CSS pixels.</div>
+<div id="pane"><div id="nested" class="box">Nested scroller: the handle follows the box.</div><div class="spacer"></div></div>
+</html>

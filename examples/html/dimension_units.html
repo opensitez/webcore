@@ -12,6 +12,17 @@
   #invalid { padding: 0.; border-width: 1.px }
   #percent-unit { padding: 10\25 }
   @supports (padding: 10p\78) { #supports { padding: 10p\78 } }
+  #auto-margin { margin-left:a\75 to; margin-right:a\75 to }
+  #min-content { width:m\69 n-content }
+  #max-content { width:MAX-C\4f NTENT }
+  #fit-function { width:f\69 t-content(200px) }
+  #sizing-variable { --size:m\69 n-content; width:var(--size) }
+  #invalid-sizing { width:fit-content(banana) }
+  @supports (width:a\75 to) { #sizing-supports { padding:12px } }
+  #sizing-rule { width:220px; width:none !important }
+  #maximum-rule { max-width:100px; max-width:auto !important }
+  #unitless-rule { width:3 !important }
+  #range-check { min-width:calc(-10px); max-width:calc(min(-20px, 2px) + 110px) }
 </style>
 <div class="case" id="escaped">Escaped unit</div>
 <div class="case" id="terminated">Hex escape with terminator</div>
@@ -21,3 +32,14 @@
 <div class="case" id="invalid">Invalid numeric syntax preserves values</div>
 <div class="case" id="percent-unit">Escaped percent is not a percentage</div>
 <div class="case" id="supports">Shared feature-query parsing</div>
+<div class="case" id="auto-margin">Escaped auto margins</div>
+<div class="case" id="min-content">Intrinsic size</div>
+<div class="case" id="max-content">Intrinsic size</div>
+<div class="case" id="fit-function">Escaped sizing function</div>
+<div class="case" id="sizing-variable">Variable intrinsic size</div>
+<div class="case" id="invalid-sizing">Invalid sizing function keeps width</div>
+<div class="case" id="sizing-supports">Sizing keyword feature query</div>
+<div class="case" id="sizing-rule">Invalid important none keeps width</div>
+<div class="case" id="maximum-rule">Invalid maximum auto keeps limit</div>
+<div class="case" id="unitless-rule">Nonzero unitless size rejects</div>
+<div class="case" id="range-check">Final range clamp</div>

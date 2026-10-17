@@ -1,0 +1,76 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>Decoration and caption grammar</title>
+  <style>
+    body { margin:24px; color:#18343a; background:white; font:18px/30px Arial,sans-serif; }
+    h1 { font-size:26px; }
+    h2 { font-size:20px; margin-top:28px; }
+    .decoration { margin:16px 0; }
+    #reset { text-decoration-color:red; text-decoration-thickness:8px; text-decoration:underline; }
+    #duplicate-color { text-decoration:none; text-decoration:underline red blue; }
+    #duplicate-style { text-decoration:none; text-decoration:underline dotted wavy; }
+    #duplicate-line { text-decoration:none; text-decoration:underline underline; }
+    #combined { text-decoration:rgb(12,110,80) wavy underline overline 3px; }
+    #math { text-decoration:underline calc(1px + 1px); }
+    .captions { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:24px; max-width:800px; }
+    table { width:180px; border-spacing:0; table-layout:fixed; }
+    caption { width:40px; height:40px; padding:0; background:#edcc88; }
+    td { width:180px; height:60px; padding:0; background:#9dd8c8; }
+    #start-ltr caption,#start-rtl caption { caption-side:inline-start; }
+    #end-ltr caption,#end-rtl caption { caption-side:inline-end; }
+    #start-rtl,#end-rtl { direction:rtl; }
+    #caption-controls .rtl { direction:rtl; }
+    #caption-controls .rtl caption { direction:ltr; }
+    #caption-controls .ltr caption { direction:rtl; }
+    .vertical-rl { writing-mode:vertical-rl; }
+    .vertical-lr { writing-mode:vertical-lr; }
+    .sideways-rl { writing-mode:sideways-rl; }
+    .sideways-lr { writing-mode:sideways-lr; }
+    #caption-controls .bottom caption { caption-side:bottom; }
+    @media(max-width:550px) { .captions { grid-template-columns:minmax(0,1fr); } }
+  </style>
+</head>
+<body>
+  <h1>Decoration and caption grammar</h1>
+  <h2>Text decoration</h2>
+  <p class="decoration" id="reset">Omitted channels reset to their initial values</p>
+  <p class="decoration" id="duplicate-color">Duplicate color keeps the preceding none</p>
+  <p class="decoration" id="duplicate-style">Duplicate style keeps the preceding none</p>
+  <p class="decoration" id="duplicate-line">Duplicate line keeps the preceding none</p>
+  <p class="decoration" id="combined">Combined line, style, color and thickness</p>
+  <p class="decoration" id="math">Calculated thickness</p>
+  <h2>Supported caption controls</h2>
+  <div id="caption-controls" class="captions">
+    <section><h3>Horizontal LTR top</h3><table class="ltr"><caption>A</caption><tr><td>Grid</td></tr></table></section>
+    <section><h3>Horizontal RTL top</h3><table class="rtl"><caption>A</caption><tr><td>Grid</td></tr></table></section>
+    <section><h3>Horizontal LTR bottom</h3><table class="ltr bottom"><caption>A</caption><tr><td>Grid</td></tr></table></section>
+    <section><h3>Horizontal RTL bottom</h3><table class="rtl bottom"><caption>A</caption><tr><td>Grid</td></tr></table></section>
+    <section><h3>Vertical RL LTR top</h3><table class="vertical-rl ltr"><caption>A</caption><tr><td>Grid</td></tr></table></section>
+    <section><h3>Vertical RL RTL top</h3><table class="vertical-rl rtl"><caption>A</caption><tr><td>Grid</td></tr></table></section>
+    <section><h3>Vertical RL LTR bottom</h3><table class="vertical-rl ltr bottom"><caption>A</caption><tr><td>Grid</td></tr></table></section>
+    <section><h3>Vertical RL RTL bottom</h3><table class="vertical-rl rtl bottom"><caption>A</caption><tr><td>Grid</td></tr></table></section>
+    <section><h3>Vertical LR LTR top</h3><table class="vertical-lr ltr"><caption>A</caption><tr><td>Grid</td></tr></table></section>
+    <section><h3>Vertical LR RTL top</h3><table class="vertical-lr rtl"><caption>A</caption><tr><td>Grid</td></tr></table></section>
+    <section><h3>Vertical LR LTR bottom</h3><table class="vertical-lr ltr bottom"><caption>A</caption><tr><td>Grid</td></tr></table></section>
+    <section><h3>Vertical LR RTL bottom</h3><table class="vertical-lr rtl bottom"><caption>A</caption><tr><td>Grid</td></tr></table></section>
+    <section><h3>Sideways RL LTR top</h3><table class="sideways-rl ltr"><caption>A</caption><tr><td>Grid</td></tr></table></section>
+    <section><h3>Sideways RL RTL top</h3><table class="sideways-rl rtl"><caption>A</caption><tr><td>Grid</td></tr></table></section>
+    <section><h3>Sideways RL LTR bottom</h3><table class="sideways-rl ltr bottom"><caption>A</caption><tr><td>Grid</td></tr></table></section>
+    <section><h3>Sideways RL RTL bottom</h3><table class="sideways-rl rtl bottom"><caption>A</caption><tr><td>Grid</td></tr></table></section>
+    <section><h3>Sideways LR LTR top</h3><table class="sideways-lr ltr"><caption>A</caption><tr><td>Grid</td></tr></table></section>
+    <section><h3>Sideways LR RTL top</h3><table class="sideways-lr rtl"><caption>A</caption><tr><td>Grid</td></tr></table></section>
+    <section><h3>Sideways LR LTR bottom</h3><table class="sideways-lr ltr bottom"><caption>A</caption><tr><td>Grid</td></tr></table></section>
+    <section><h3>Sideways LR RTL bottom</h3><table class="sideways-lr rtl bottom"><caption>A</caption><tr><td>Grid</td></tr></table></section>
+  </div>
+  <h2>Logical captions</h2>
+  <div class="captions">
+    <section><h3>LTR start</h3><table id="start-ltr"><caption>A</caption><tr><td>Grid</td></tr></table></section>
+    <section><h3>RTL start</h3><table id="start-rtl"><caption>B</caption><tr><td>Grid</td></tr></table></section>
+    <section><h3>LTR end</h3><table id="end-ltr"><caption>C</caption><tr><td>Grid</td></tr></table></section>
+    <section><h3>RTL end</h3><table id="end-rtl"><caption>D</caption><tr><td>Grid</td></tr></table></section>
+  </div>
+</body>
+</html>

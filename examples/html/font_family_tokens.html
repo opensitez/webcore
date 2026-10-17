@@ -1,0 +1,25 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Font family tokens</title>
+<style>
+@font-face { font-family:"A,B"; src:url("../../src/tests/fixtures/fonts/bootstrap-icons-1.11.3.woff2") format("woff2"); }
+@font-face { font-family:CommaFace; src:url("../../src/tests/fixtures/fonts/bootstrap-icons-1.11.3.woff2") format("woff2"); }
+@font-face { font-family:"serif"; src:url("../../src/tests/fixtures/fonts/bootstrap-icons-1.11.3.woff2") format("woff2"); }
+body { margin:16px; font:14px/20px sans-serif; background:white; color:black; }
+main { display:grid; grid-template-columns:repeat(3,240px); gap:16px; }
+.sample { height:80px; background:#eee; font-size:32px; line-height:80px; color:#087f5b; }
+#quoted { font-family:"A,B",monospace; }
+#escaped { font-family:A\,B,monospace; }
+#reference { font-family:CommaFace,monospace; }
+#named { font-family:"serif",monospace; }
+#generic { font-family:serif; }
+#invalid { font-family:monospace; font-family:"Lucida" Grande; }
+</style>
+<main>
+<section>Quoted comma<div class="sample" id="quoted">&#xf101;&#xf102;&#xf103;</div></section>
+<section>Escaped comma<div class="sample" id="escaped">&#xf101;&#xf102;&#xf103;</div></section>
+<section>Plain-name reference<div class="sample" id="reference">&#xf101;&#xf102;&#xf103;</div></section>
+<section>Named serif face<div class="sample" id="named">&#xf101;&#xf102;&#xf103;</div></section>
+<section>Generic serif<div class="sample" id="generic">Family names</div></section>
+<section>Invalid preserves previous<div class="sample" id="invalid">Family names</div></section>
+</main>

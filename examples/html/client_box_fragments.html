@@ -1,0 +1,23 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<title>Client box fragments</title>
+<style>
+body { margin: 24px; font: 16px sans-serif; }
+.row { width: 180px; margin-bottom: 20px; }
+#block { width: 100px; padding: 10px; border: 3px solid #2585a8; }
+#inline { padding: 2px; border: 1px solid #d93952; }
+#hidden { display: none; translate: 40px 50px; }
+#contents { display: contents; translate: 300px 200px; }
+#zero { width: 0; height: 20px; }
+#caption-table { width:180px; border-spacing:0; border:2px solid #2585a8; }
+#caption-table caption { height:20px; margin:4px 0 10px; padding:0; background:#d8ede4; }
+#caption-table td { height:24px; padding:0; }
+</style>
+<div id="block">alpha beta gamma delta epsilon</div>
+<div class="row"><span id="inline">alpha beta gamma delta epsilon</span></div>
+<div id="hidden"><div id="hidden-child">hidden</div></div>
+<div id="contents"><div id="contents-child" class="row">contents child</div></div>
+<div id="zero"></div>
+<table id="caption-table"><caption id="caption">Table caption</caption><tr><td>Grid box</td></tr></table>
+</html>

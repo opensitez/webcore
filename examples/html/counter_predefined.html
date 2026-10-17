@@ -1,0 +1,29 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<title>Predefined counter inheritance</title>
+<style>
+body { margin:24px; font:20px/32px Arial,sans-serif; }
+ol { list-style-position:inside; padding:0; margin:0 0 24px; }
+@counter-style roman { system:extends upper-roman; prefix:"["; suffix:"] "; }
+@counter-style latin { system:extends UPPER-LATIN; prefix:"["; suffix:"] "; }
+@counter-style zero { system:extends decimal-leading-zero; prefix:"["; suffix:"] "; }
+@counter-style cjk { system:extends cjk-earthly-branch; prefix:"["; }
+@counter-style dot { system:extends disc; prefix:"["; suffix:"] "; }
+#roman, #roman-fallback { list-style-type:roman; }
+#latin { list-style-type:latin; }
+#zero { list-style-type:zero; }
+#cjk { list-style-type:cjk; }
+#dot { list-style-type:dot; }
+#generated { counter-reset:n 9; }
+#generated::before { content:counter(n,roman) " "; }
+</style>
+<h1>Predefined counter inheritance</h1>
+<ol class="case" id="roman" start="944"><li>Additive Roman base</li></ol>
+<ol class="case" id="roman-fallback" start="4000"><li>Roman range fallback</li></ol>
+<ol class="case" id="latin" start="27"><li>Alphabetic alias with uppercase reference</li></ol>
+<ol class="case" id="zero" start="1"><li>Inherited padding</li></ol>
+<ol class="case" id="cjk" start="13"><li>Fixed base falls back to CJK decimal</li></ol>
+<ol class="case" id="dot"><li>Standard symbolic base</li></ol>
+<p class="case" id="generated">Generated counter uses the Roman base</p>
+</html>

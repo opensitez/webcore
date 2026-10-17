@@ -1,0 +1,24 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Scalar math computed-value boundaries</title>
+<style>
+body { margin: 20px; font: 16px sans-serif; color: #222; background: white; }
+.case { width: 100px; height: 20px; margin: 12px 0; background: #008577; }
+#opacity { opacity: .75; opacity: calc(0 / 0); }
+#percentage { opacity: .75; opacity: calc(NaN * 1%); }
+#nested { opacity: .75; opacity: clamp(.25, calc(NaN), .75); }
+#integer { order: 7; order: sqrt(-1); }
+#grow { flex-grow: 3; flex-grow: calc(NaN); }
+#angle { rotate: 30deg; rotate: calc(NaN * 1deg); }
+#positive { width: calc(100px * clamp(0, 1 / 0, 1)); }
+#negative { width: calc(60px + 100px * clamp(0, 1 / calc(-1 * 0), 1)); background: #9d2850; }
+</style>
+<h1>Scalar math boundaries</h1>
+<div id="opacity" class="case"></div>
+<div id="percentage" class="case"></div>
+<div id="nested" class="case"></div>
+<div id="integer" class="case"></div>
+<div id="grow" class="case"></div>
+<div id="angle" class="case"></div>
+<div id="positive" class="case"></div>
+<div id="negative" class="case"></div>

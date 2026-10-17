@@ -1,0 +1,18 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Terminal image failures</title>
+<style>
+  body { margin: 32px; font: 18px sans-serif; }
+  img { width: 96px; height: 48px; border: 1px solid #aaa; margin: 12px; }
+  #small { width: 8px; height: 12px; }
+  #empty-failed-auto { width: 96px; height: auto; }
+</style>
+<h1>Terminal image failures</h1>
+<p>The first box has no request and stays empty. Invalid image bytes show the
+   failure indicator. The small box clips the indicator to its content area.</p>
+<img id="empty" alt="">
+<img id="failed" src="data:image/png;base64,bogus">
+<img id="small" src="data:image/png;base64,bogus">
+<img id="ready" src="data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7">
+<img id="empty-failed-auto" alt="" src="data:image/png;base64,bogus">
+<img id="empty-failed-fixed" alt="" src="data:image/png;base64,bogus">

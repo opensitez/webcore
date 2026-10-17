@@ -1,0 +1,22 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<title>Hover Block Decoration</title>
+<style>
+html { scrollbar-width: none; }
+body { margin: 0; background: white; color: #212427; font: 16px/24px sans-serif; }
+nav { display: flex; gap: 16px; padding: 16px; }
+.pill { display: flex; padding: 8px 12px; border: 1px solid; border-radius: 8px;
+  color: inherit; text-decoration: none; }
+.pill p { margin: 0; }
+.pill:is(:hover, :focus-visible, :active) { text-decoration: underline; background: #defef6; }
+.own { text-decoration: overline; }
+#off { height: 80px; }
+</style>
+<nav>
+  <a id="film" class="pill" href="#film"><p>Film</p></a>
+  <a id="science" class="pill" href="#science"><p>Science &amp; Technology</p></a>
+  <a id="own" class="pill" href="#own"><p class="own">Own decoration</p></a>
+</nav>
+<div id="off"></div>
+</html>

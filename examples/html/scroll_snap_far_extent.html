@@ -1,0 +1,12 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<title>Far Positioned Scroll Extent</title>
+<style>
+html, body { margin: 0; padding: 0; }
+html { scroll-snap-type: y mandatory; }
+#target { position: absolute; top: 5000px; left: 0; width: 100px; height: 100px; background: #19865b; scroll-snap-align: start; }
+#spacer { height: 800px; }
+</style>
+<div id="target"></div><div id="spacer"></div>
+</html>

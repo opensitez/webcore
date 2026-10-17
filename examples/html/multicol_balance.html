@@ -8,8 +8,21 @@ body { margin: 24px; font: 16px sans-serif; }
 .columns > div:nth-child(even) { background: #b9c9ee; }
 .span { column-span: all; height: 20px; background: #f5b96f !important; }
 .auto { column-fill: auto; }
+.keyword { columns: 3; column-fill: auto; column-gap: 0; width: 300px; margin-bottom: 24px; }
+.keyword > div { height: 28px; background: #9ed9c3; }
+.keyword > div:nth-child(even) { background: #b9c9ee; }
+#legacy-break { page-break-before: always; }
+#modern-break { break-before: column; }
+#typed-group { break-inside: avoid-column; }
+#typed-group > div { height: 30px; background: #9ed9c3; }
 </style>
 <h1>Uneven atomic items</h1>
+<h2>Page-only legacy break</h2>
+<div class="keyword" id="legacy-keywords"><div>A</div><div id="legacy-break">B</div><div>C</div></div>
+<h2>Column break</h2>
+<div class="keyword" id="modern-keywords"><div>A</div><div id="modern-break">B</div><div>C</div></div>
+<h2>Column-specific keep-together</h2>
+<div class="columns" id="typed-keywords"><div id="typed-group"><div>A</div><div>B</div><div>C</div></div></div>
 <div class="columns" id="uneven">
   <div id="a" style="height:80px">A</div>
   <div id="b" style="height:40px">B</div>

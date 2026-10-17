@@ -1,0 +1,54 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Gradient stops outside the nominal line</title>
+<style>
+body { margin: 12px; font: 14px/20px sans-serif; background: white; }
+main { display: grid; grid-template-columns: repeat(4, 120px); gap: 12px; }
+.case { width: 120px; height: 100px; }
+#negative { background: linear-gradient(to right, red -100%, blue 100%); }
+#late { background: linear-gradient(to right, red, blue 200%); }
+#both { background: linear-gradient(to right, red -100%, blue 200%); }
+#before { background: linear-gradient(to right, red -100%, blue -50%); }
+#after { background: linear-gradient(to right, red 150%, blue 200%); }
+#hard { background: linear-gradient(to right, red -100%, red 50%, blue 50%, blue 200%); }
+#transparent { background: linear-gradient(to right, red -100%, transparent); }
+#radial-late { background: radial-gradient(circle 20px at 50px 50px, red, blue 200%); }
+#radial-negative { background: radial-gradient(circle 20px at 50px 50px, red -100%, blue); }
+#ellipse { background: radial-gradient(ellipse 20px 40px at 50px 50px, red -100%, blue 200%); }
+#corner { background: linear-gradient(to bottom right, red -100%, blue 200%); }
+#zero { background: linear-gradient(to right, red -100%, red 0%, blue 0%, blue 200%); }
+#partial-linear { background: linear-gradient(to right, rgba(255,0,0,.25), rgba(0,0,255,.75)); }
+#partial-radial { background: radial-gradient(circle 50px at center, rgba(255,0,0,.25), rgba(0,0,255,.75)); }
+#partial-repeat { background: repeating-linear-gradient(to right, rgba(255,0,0,.25), rgba(0,0,255,.75) 30px); }
+#hint-linear { background: linear-gradient(to right, red, 20%, blue); }
+#hint-radial { background: radial-gradient(circle 50px at center, red, 20%, blue); }
+#hint-repeat { background: repeating-linear-gradient(to right, red, 6px, blue 30px); }
+#hint-length { background: linear-gradient(to right, red, calc(1em + 10px), blue); }
+#readback-layers { background-image: none, linear-gradient(to right, red, blue), none; background-size: auto, auto, auto, auto; }
+#readback-radii { background: radial-gradient(circle 2em at 25% 3em, red, blue); }
+#readback-corner { background: linear-gradient(to bottom right, currentColor, 20%, blue); color: rgb(12,34,56); }
+</style>
+<main>
+<div class="case" id="negative">Negative start</div>
+<div class="case" id="late">Late end</div>
+<div class="case" id="both">Both ends</div>
+<div class="case" id="before">All before</div>
+<div class="case" id="after">All after</div>
+<div class="case" id="hard">Hard edge</div>
+<div class="case" id="transparent">Transparent</div>
+<div class="case" id="radial-late">Radial late</div>
+<div class="case" id="radial-negative">Radial negative</div>
+<div class="case" id="ellipse">Ellipse both</div>
+<div class="case" id="corner">Corner both</div>
+<div class="case" id="zero">Hard zero</div>
+<div class="case" id="partial-linear">Partial alpha</div>
+<div class="case" id="partial-radial">Partial radial</div>
+<div class="case" id="partial-repeat">Partial repeat</div>
+<div class="case" id="hint-linear">Linear hint</div>
+<div class="case" id="hint-radial">Radial hint</div>
+<div class="case" id="hint-repeat">Repeating hint</div>
+<div class="case" id="hint-length">Mixed-unit hint</div>
+<div class="case" id="readback-layers">Explicit empty layers</div>
+<div class="case" id="readback-radii">Relative radial geometry</div>
+<div class="case" id="readback-corner">Corner and currentColor</div>
+</main>

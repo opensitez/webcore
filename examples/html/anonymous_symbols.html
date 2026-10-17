@@ -1,0 +1,37 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<title>Anonymous counter symbols</title>
+<style>
+body { margin:24px; font:16px/24px Arial,sans-serif; color:#202124; background:white; }
+h1 { font-size:24px; line-height:32px; }
+ol { padding-left:48px; margin:0 0 12px; }
+.inside { list-style-position:inside; }
+#symbolic { list-style-type:symbols('*' '+'); }
+#cyclic { list-style:symbols(cyclic 'A' 'B') inside; }
+#numeric { list-style:symbols(numeric '0' '1') inside; }
+#alphabetic { list-style:symbols(alphabetic 'a' 'b') inside; }
+#fixed { list-style:symbols(fixed 'X' 'Y') inside; }
+#empty { list-style:symbols('') inside; }
+#escaped { list-style:s\79 mbols(CYCLIC '\41 ' '\22 ') inside; }
+#invalid { list-style:square inside; list-style-type:symbols(numeric 'X'); }
+#generated { counter-reset:n 5; }
+#generated::before { content:counter(n,symbols(numeric '0' '1')) ' / '; }
+#nested { counter-reset:n 1; }
+#nested span { counter-reset:n 2; }
+#nested span::before { content:counters(n,'.',symbols(cyclic 'A' 'B')) ' / '; }
+#rtl { direction:rtl; list-style:symbols(numeric '0' '1') inside; }
+</style>
+<h1>Anonymous counter symbols</h1>
+<ol class="case" id="symbolic" start="3"><li>Symbolic repetition</li><li>Second symbol</li><li>Third repetition</li></ol>
+<ol class="case" id="cyclic" start="0"><li>Cyclic zero</li><li>Cyclic one</li><li>Cyclic two</li></ol>
+<ol class="case" id="numeric" start="-2"><li>Negative binary</li><li>Negative one</li><li>Zero</li><li>One</li></ol>
+<ol class="case" id="alphabetic" start="5"><li>Alphabetic five</li><li>Alphabetic six</li></ol>
+<ol class="case" id="fixed" start="2"><li>Fixed second</li><li>Decimal fallback</li></ol>
+<ol class="case" id="empty"><li>Empty symbol</li></ol>
+<ol class="case" id="escaped"><li>Escaped function and string</li><li>Escaped quote</li></ol>
+<ol class="case" id="invalid"><li>Invalid function preserves square</li></ol>
+<p class="case" id="generated">Generated representation</p>
+<p class="case" id="nested"><span>Nested representations</span></p>
+<ol class="case" id="rtl" start="-2"><li>RTL binary</li></ol>
+</html>

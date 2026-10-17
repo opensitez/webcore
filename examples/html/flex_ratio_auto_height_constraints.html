@@ -1,0 +1,25 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Flex ratio auto-height constraints</title>
+<style>
+  body { margin: 0; font: 16px sans-serif; }
+  .row { display: flex; width: 900px; align-items: start; }
+  main { width: 770px; }
+  .player { display: flex; flex-direction: column; width: 770px;
+    aspect-ratio: 16 / 9; min-height: 0; }
+  h1 { height: 48px; margin: 0 0 10px; }
+  .flow { height: 674px; }
+  #fixed .player { height: 433.125px; }
+  #scroll .player { overflow: auto; }
+  #zero-items .player > * { min-height: 0; }
+  #small .flow { height: 100px; }
+  #row-ratio .player { flex-direction: row; }
+  #default-min .player { min-height: auto; }
+</style>
+<div id="auto" class="row"><main><div class="player"><div><h1></h1></div><nav><div class="flow"></div></nav></div></main></div>
+<div id="fixed" class="row"><main><div class="player"><div><h1></h1></div><nav><div class="flow"></div></nav></div></main></div>
+<div id="scroll" class="row"><main><div class="player"><div><h1></h1></div><nav><div class="flow"></div></nav></div></main></div>
+<div id="zero-items" class="row"><main><div class="player"><div><h1></h1></div><nav><div class="flow"></div></nav></div></main></div>
+<div id="small" class="row"><main><div class="player"><div><h1></h1></div><nav><div class="flow"></div></nav></div></main></div>
+<div id="row-ratio" class="row"><main><div class="player"><div><h1></h1></div><nav><div class="flow"></div></nav></div></main></div>
+<div id="default-min" class="row"><main><div class="player"><div><h1></h1></div><nav><div class="flow"></div></nav></div></main></div>

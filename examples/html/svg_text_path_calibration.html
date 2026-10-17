@@ -1,0 +1,18 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>SVG text path calibration</title>
+<style>
+body { margin:16px; font:14px/20px sans-serif; background:white; color:black; }
+main { display:grid; grid-template-columns:repeat(3,240px); gap:16px; }
+svg { display:block; width:240px; height:100px; background:#eee; }
+.guide { fill:none; stroke:#bbb; }
+text { font:20px sans-serif; fill:#087f5b; }
+</style>
+<main>
+<section>Calibrated number<svg><defs><path id="a" d="M20 70H220" pathLength="20"/></defs><use class="guide" href="#a"/><text><textPath href="#a" startOffset="4">SVG text</textPath></text></svg></section>
+<section>Absolute reference<svg><defs><path id="b" d="M20 70H220"/></defs><use class="guide" href="#b"/><text><textPath href="#b" startOffset="40">SVG text</textPath></text></svg></section>
+<section>Calibrated pixels<svg><defs><path id="c" d="M20 70H220" pathLength="20"/></defs><use class="guide" href="#c"/><text><textPath href="#c" startOffset="4px">SVG text</textPath></text></svg></section>
+<section>Calibrated percentage<svg><defs><path id="d" d="M20 70H220" pathLength="20"/></defs><use class="guide" href="#d"/><text><textPath href="#d" startOffset="20%">SVG text</textPath></text></svg></section>
+<section>Percentage reference<svg><defs><path id="e" d="M20 70H220"/></defs><use class="guide" href="#e"/><text><textPath href="#e" startOffset="20%">SVG text</textPath></text></svg></section>
+<section>Negative calibrated offset<svg><defs><path id="f" d="M20 70H220" pathLength="20"/></defs><use class="guide" href="#f"/><text><textPath href="#f" startOffset="-1">SVG text</textPath></text></svg></section>
+</main>

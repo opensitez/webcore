@@ -1,0 +1,31 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<title>Counter inheritance</title>
+<style>
+body { margin:24px; font:20px/32px Arial,sans-serif; }
+ol { list-style-position:inside; padding:0; margin:0 0 24px; }
+@counter-style entry { system:extends cycle-b; }
+@counter-style cycle-b { system:extends cycle-c; prefix:"["; suffix:"] "; }
+@counter-style cycle-c { system:extends cycle-b; prefix:"{"; suffix:"} "; pad:4 "0"; }
+@counter-style self-cycle { system:extends self-cycle; prefix:"<"; suffix:"> "; pad:3 "0"; }
+@counter-style missing { system:extends not-defined; prefix:"("; suffix:") "; pad:3 "0"; }
+@counter-style explicit { system:extends decimal; suffix:") "; }
+#entry { list-style-type:entry; }
+#cycle-b { list-style-type:cycle-b; }
+#cycle-c { list-style-type:cycle-c; }
+#self-cycle { list-style-type:self-cycle; }
+#missing { list-style-type:missing; }
+#explicit { list-style-type:explicit; }
+#generated { counter-reset:n 12; }
+#generated::before { content:counter(n,entry) " "; }
+</style>
+<h1>Counter inheritance</h1>
+<ol class="case" id="entry" start="12"><li>Chain entering a cycle</li></ol>
+<ol class="case" id="cycle-b" start="12"><li>Cycle member preserves its own descriptors</li></ol>
+<ol class="case" id="cycle-c" start="12"><li>Other member retains its own padding</li></ol>
+<ol class="case" id="self-cycle" start="-1"><li>Self-cycle extends decimal</li></ol>
+<ol class="case" id="missing" start="2"><li>Undefined base extends decimal</li></ol>
+<ol class="case" id="explicit" start="2"><li>Explicit decimal inheritance</li></ol>
+<p class="case" id="generated">Generated counter follows the same chain</p>
+</html>

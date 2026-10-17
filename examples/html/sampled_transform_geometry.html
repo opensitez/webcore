@@ -1,0 +1,27 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<title>Sampled transform geometry</title>
+<style>
+body { margin: 24px; font: 16px sans-serif; }
+.row { height: 110px; }
+.box { width: 80px; height: 60px; background: #53bdb0; overflow: hidden;
+  resize: both; transform-origin: 0 0; will-change: transform;
+  animation-duration: 1s; animation-delay: -.5s; animation-play-state: paused; }
+@keyframes move { from { transform: translateX(0); } to { transform: translateX(120px); } }
+@keyframes individual { from, to { translate: 60px 0; } }
+@keyframes grow { from, to { scale: 1.5; } }
+@keyframes turn { from, to { rotate: 15deg; } }
+@keyframes remove { from, to { transform: none; } }
+#move { animation-name: move; }
+#individual { animation-name: individual; }
+#grow { animation-name: grow; }
+#turn { animation-name: turn; }
+#remove { transform: scale(1.5); animation-name: remove; }
+</style>
+<div class="row"><div id="move" class="box">Transform</div></div>
+<div class="row"><div id="individual" class="box">Translate</div></div>
+<div class="row"><div id="grow" class="box">Scale</div></div>
+<div class="row"><div id="turn" class="box">Rotate</div></div>
+<div class="row"><div id="remove" class="box">None</div></div>
+</html>

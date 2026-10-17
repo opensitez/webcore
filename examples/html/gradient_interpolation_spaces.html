@@ -1,0 +1,42 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Gradient interpolation spaces</title>
+<style>
+body { margin:12px; font:14px/20px sans-serif; }
+main { display:grid; grid-template-columns:repeat(3,160px); gap:12px; }
+.case { width:160px; height:100px; background:lime; }
+#srgb { background-image:linear-gradient(to right in srgb,black,white); }
+#linear { background-image:linear-gradient(to right in srgb-linear,black,white); }
+#lab { background-image:linear-gradient(to right in lab,red,blue); }
+#oklab { background-image:linear-gradient(to right in oklab,red,blue); }
+#hsl { background-image:linear-gradient(to right in hsl longer hue,red,blue); }
+#hwb { background-image:linear-gradient(to right in hwb,red,blue); }
+#lch { background-image:linear-gradient(to right in lch increasing hue,red,blue); }
+#oklch { background-image:linear-gradient(to right in oklch decreasing hue,red,blue); }
+#hint { background-image:linear-gradient(to right in oklab,red,20%,blue); }
+#radial { background-image:radial-gradient(circle in srgb-linear,black,white); }
+#conic { background-image:conic-gradient(in hsl longer hue,red,blue); }
+#alpha { background-image:linear-gradient(to right in oklab,rgb(255 0 0 / 20%),rgb(0 0 255 / 80%)); }
+#single { background-image:linear-gradient(to right in hsl longer hue,red 20%); }
+#double { background-image:linear-gradient(to right in hsl longer hue,red 0% 100%); }
+#xyz50 { background-image:linear-gradient(to right in xyz-d50,black,white); }
+#xyz65 { background-image:linear-gradient(to right in xyz,black,white); }
+#p3 { background-image:linear-gradient(to right in display-p3,red,blue); }
+#p3linear { background-image:linear-gradient(to right in display-p3-linear,red,blue); }
+#a98 { background-image:linear-gradient(to right in a98-rgb,red,blue); }
+#prophoto { background-image:linear-gradient(to right in prophoto-rgb,red,blue); }
+#rec2020 { background-image:linear-gradient(to right in rec2020,red,blue); }
+</style>
+<main>
+<div class=case id=srgb>sRGB</div><div class=case id=linear>Linear sRGB</div>
+<div class=case id=lab>Lab</div><div class=case id=oklab>Oklab</div>
+<div class=case id=hsl>HSL longer hue</div><div class=case id=hwb>HWB</div>
+<div class=case id=lch>LCH increasing hue</div><div class=case id=oklch>Oklch decreasing hue</div>
+<div class=case id=hint>Oklab with hint</div><div class=case id=radial>Linear-light radial</div>
+<div class=case id=conic>HSL conic</div><div class=case id=alpha>Premultiplied alpha</div>
+<div class=case id=single>One stop</div><div class=case id=double>Two positions</div>
+<div class=case id=xyz50>XYZ D50</div><div class=case id=xyz65>XYZ D65 alias</div>
+<div class=case id=p3>Display P3</div><div class=case id=p3linear>Linear P3</div>
+<div class=case id=a98>A98 RGB</div><div class=case id=prophoto>ProPhoto RGB</div>
+<div class=case id=rec2020>Rec.2020</div>
+</main>

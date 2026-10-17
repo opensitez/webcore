@@ -1,0 +1,38 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Script-specific generic families</title>
+<style>
+body { margin: 24px; font: 16px/24px sans-serif; color: #222; background: white; }
+main { max-width: 720px; }
+.case { display: block; margin: 12px 0; font: 24px/32px monospace; }
+#fangsong { font-family: generic(fangsong), monospace; }
+#kai { font-family: generic(kai), monospace; }
+#khmer { font-family: generic(khmer-mul), monospace; }
+#nastaliq { font-family: generic(nastaliq), monospace; }
+#escaped { font-family: \67 eneric(\6b ai), monospace; }
+#invalid { font-family: generic(serif), sans-serif; }
+#quoted { font-family: "generic(kai)", monospace; }
+input { width: 320px; }
+#input { font-family: generic(kai), monospace; }
+#math { font-family: math, monospace; }
+#ui-serif { font-family: ui-serif, monospace; }
+#ui-sans { font-family: ui-sans-serif, monospace; }
+#ui-mono { font-family: ui-monospace, serif; }
+#ui-rounded { font-family: ui-rounded, monospace; }
+</style>
+<main>
+<h1>Script-specific generic families</h1>
+<p id="fangsong" class="case">Fang Song: office AV 123</p>
+<p id="kai" class="case">Kai: office AV 123</p>
+<p id="khmer" class="case">Khmer Mul: office AV 123</p>
+<p id="nastaliq" class="case">Nastaliq: office AV 123</p>
+<p id="escaped" class="case">Escaped Kai: office AV 123</p>
+<p id="invalid" class="case">Invalid: office AV 123</p>
+<p id="quoted" class="case">Quoted name: office AV 123</p>
+<input id="input" class="case" value="office AV 123">
+<p id="math" class="case">Math: office AV 123</p>
+<p id="ui-serif" class="case">UI Serif: office AV 123</p>
+<p id="ui-sans" class="case">UI Sans: office AV 123</p>
+<p id="ui-mono" class="case">UI Mono: office AV 123</p>
+<p id="ui-rounded" class="case">UI Rounded: office AV 123</p>
+</main>

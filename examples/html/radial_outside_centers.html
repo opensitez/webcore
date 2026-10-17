@@ -1,0 +1,34 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Radial centers outside the gradient box</title>
+<style>
+  body { margin: 12px; font: 14px/20px sans-serif; }
+  main { display: grid; grid-template-columns: repeat(4, 120px); gap: 12px; }
+  .case { width: 120px; height: 100px; color: white; }
+  #ellipse-left { background: radial-gradient(ellipse closest-corner at -20px 50px, red, blue); }
+  #ellipse-right { background: radial-gradient(ellipse closest-corner at 140px 50px, red, blue); }
+  #ellipse-top { background: radial-gradient(ellipse closest-corner at 60px -20px, red, blue); }
+  #ellipse-bottom { background: radial-gradient(ellipse closest-corner at 60px 120px, red, blue); }
+  #circle-left { background: radial-gradient(circle closest-corner at -20px 50px, red, blue); }
+  #circle-right { background: radial-gradient(circle closest-corner at 140px 50px, red, blue); }
+  #circle-top { background: radial-gradient(circle closest-corner at 60px -20px, red, blue); }
+  #circle-bottom { background: radial-gradient(circle closest-corner at 60px 120px, red, blue); }
+  #ellipse-near { background: radial-gradient(ellipse closest-side at -20px -20px, red, blue); }
+  #ellipse-far { background: radial-gradient(ellipse farthest-side at -20px -20px, red, blue); }
+  #circle-near { background: radial-gradient(circle closest-side at -20px -20px, red, blue); }
+  #circle-far { background: radial-gradient(circle farthest-side at -20px -20px, red, blue); }
+</style>
+<main>
+  <div class="case" id="ellipse-left">Ellipse left</div>
+  <div class="case" id="ellipse-right">Ellipse right</div>
+  <div class="case" id="ellipse-top">Ellipse top</div>
+  <div class="case" id="ellipse-bottom">Ellipse bottom</div>
+  <div class="case" id="circle-left">Circle left</div>
+  <div class="case" id="circle-right">Circle right</div>
+  <div class="case" id="circle-top">Circle top</div>
+  <div class="case" id="circle-bottom">Circle bottom</div>
+  <div class="case" id="ellipse-near">Ellipse near sides</div>
+  <div class="case" id="ellipse-far">Ellipse far sides</div>
+  <div class="case" id="circle-near">Circle near side</div>
+  <div class="case" id="circle-far">Circle far side</div>
+</main>

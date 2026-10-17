@@ -1,0 +1,22 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Container style values</title>
+<style>
+  body { margin: 24px; font: 16px/24px sans-serif; }
+  .panel { container-name: panel; --mode: ready; margin: 8px; padding: 4px; border: 2px solid red; }
+  .case { width: 260px; margin-block: 8px; padding: 8px; background: pink; }
+  @container panel style(--mode: ready) { #custom { background: lightgreen; } }
+  @container panel style(margin: 8px) { #margin { background: lightgreen; } }
+  @container panel style(padding: 4px) { #padding { background: lightgreen; } }
+  @container panel style(border: 2px solid red) { #border { background: lightgreen; } }
+  @container panel style(padding-inline: 4px) { #logical { background: lightgreen; } }
+  @container panel style(border: 3px solid red) { #mismatch { background: lightgreen; } }
+</style>
+<div class="panel">
+  <div class="case" id="custom">Custom property control</div>
+  <div class="case" id="margin">Equal margin shorthand</div>
+  <div class="case" id="padding">Equal padding shorthand</div>
+  <div class="case" id="border">Equal border shorthand</div>
+  <div class="case" id="logical">Equal logical padding</div>
+  <div class="case" id="mismatch">Unequal border remains pink</div>
+</div>

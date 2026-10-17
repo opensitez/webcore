@@ -1,0 +1,31 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Text background compositing</title>
+  <style>
+    body { margin: 24px; background: white; color: #17303a; font: 16px/1.5 Arial, sans-serif; }
+    h1 { font-size: 24px; }
+    p { margin: 20px 0; }
+    .sample { font-size: 48px; line-height: 1.2; background: linear-gradient(90deg, #d40b89, #125bee); background-clip: text; }
+    .transparent { color: transparent; }
+    .translucent { color: rgb(0 0 0 / 50%); }
+    .opaque { color: black; }
+    .solid { background: rgb(20 180 100 / 60%); background-clip: text; }
+    .clipped { width: 190px; overflow: hidden; }
+    .transformed { margin: 35px 0; }
+    #translated { display: inline-block; transform: translate(13px, 7px); }
+    #rotated { display: inline-block; transform: rotate(7deg) scale(0.9); }
+  </style>
+</head>
+<body>
+  <h1>Text background compositing</h1>
+  <p><span id="transparent" class="sample transparent"><span>Transparent</span><input hidden></span></p>
+  <p><span id="translucent" class="sample translucent"><span>Translucent</span><input hidden></span></p>
+  <p><span id="opaque" class="sample opaque"><span>Opaque</span><input hidden></span></p>
+  <p><span id="solid" class="sample solid translucent"><span>Solid color</span><input hidden></span></p>
+  <div class="clipped"><span id="clipped" class="sample translucent"><span>Clipped text</span><input hidden></span></div>
+  <p class="transformed"><span id="translated" class="sample transparent">Translated</span></p>
+  <p class="transformed"><span id="rotated" class="sample translucent">Rotated</span></p>
+</body>
+</html>

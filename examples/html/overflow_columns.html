@@ -1,0 +1,39 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<title>Overflow Columns</title>
+<style>
+body { margin:20px; font:16px sans-serif; color:#18252b; background:white }
+h1 { font-size:24px }
+h2 { font-size:16px; margin:20px 0 8px }
+.stage { padding:0 220px; width:440px }
+.columns { width:210px; height:30px; columns:2; column-fill:auto; column-gap:10px; background:#e8edef }
+.columns > div { height:20px; break-inside:avoid; background:#9dded0 }
+.columns > div:nth-child(even) { background:#b8d6ed }
+.forced > div + div { break-before:column }
+.rtl { direction:rtl }
+.maximum { height:auto; max-height:30px }
+.clamped { height:100px; max-height:30px }
+.minimum { height:30px; min-height:50px }
+.border-box { height:auto; max-height:50px; box-sizing:border-box; padding:10px 0 }
+</style>
+<h1>Overflow Columns</h1>
+<main class="stage">
+<h2>LTR Height Limit</h2>
+<div class="columns" id="ltr"><div>A</div><div>B</div><div>C</div><div>D</div></div>
+<h2>RTL Height Limit</h2>
+<div class="columns rtl" id="rtl"><div>A</div><div>B</div><div>C</div><div>D</div></div>
+<h2>LTR Explicit Breaks</h2>
+<div class="columns forced" id="forced-ltr"><div>A</div><div>B</div><div>C</div><div>D</div></div>
+<h2>RTL Explicit Breaks</h2>
+<div class="columns forced rtl" id="forced-rtl"><div>A</div><div>B</div><div>C</div><div>D</div></div>
+<h2>Auto Height With Maximum</h2>
+<div class="columns maximum" id="maximum"><div>A</div><div>B</div><div>C</div><div>D</div></div>
+<h2>Height Clamped By Maximum</h2>
+<div class="columns clamped" id="clamped"><div>A</div><div>B</div><div>C</div><div>D</div></div>
+<h2>Height Raised By Minimum</h2>
+<div class="columns minimum" id="minimum"><div>A</div><div>B</div><div>C</div><div>D</div></div>
+<h2>Border-Box Maximum With Padding</h2>
+<div class="columns border-box" id="border-box"><div>A</div><div>B</div><div>C</div><div>D</div></div>
+</main>
+</html>

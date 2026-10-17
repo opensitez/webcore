@@ -1,0 +1,28 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>CSS stylesheet recovery</title>
+<style>
+body { margin:20px; font:16px/24px sans-serif; }
+.case { margin:8px 0; padding:12px; width:420px; color:white; background:gray; }
+</style>
+<style>#qualified { background:green</style>
+<style>@media all { #media { background:green</style>
+<style>@supports (display:block) { #supports { background:green</style>
+<style>@layer named { #layer { background:green !important</style>
+<style>@m\65 dia all { #escaped { background:green } }</style>
+<style>
+#unknown { background:green; }
+@mediabogus all { #unknown { background:red; } }
+@unknown fn(a;{b});
+#following { background:green; }
+[data-x="{;}"] { background:green; }
+</style>
+<h1>CSS stylesheet recovery</h1>
+<div class="case" id="qualified">Qualified rule closes at EOF</div>
+<div class="case" id="media">Media group closes at EOF</div>
+<div class="case" id="supports">Supports group closes at EOF</div>
+<div class="case" id="layer">Layer group closes at EOF</div>
+<div class="case" id="escaped">Escaped at-keyword remains valid</div>
+<div class="case" id="unknown">Unknown at-keyword does not act as media</div>
+<div class="case" id="following">Later rule survives prelude punctuation</div>
+<div class="case" id="attribute" data-x="{;}">Selector string is not a block delimiter</div>

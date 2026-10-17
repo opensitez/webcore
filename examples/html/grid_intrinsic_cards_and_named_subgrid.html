@@ -1,0 +1,30 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Intrinsic grid cards, adjacent variable tracks, and named subgrid</title>
+<style>
+  body { margin: 0; font: 16px sans-serif; }
+  header { --first: 120px; --second: 59px; display: grid; height: 120px;
+    grid-template-rows: var(--first)var(--second); background: #e0e7ef; }
+  header > div { display: flex; align-items: center; }
+  header span { display: block; height: 40px; background: #a6c5d4; }
+  .carousel { overflow-x: auto; padding: 24px; }
+  .cards { display: grid; grid-auto-flow: column; gap: 24px;
+    width: max-content; padding-right: 32px; }
+  .card { width: min(309px, calc(100vw - 3rem)); box-sizing: border-box;
+    padding: 32px; border: 3px solid #507359; height: 160px;
+    display: flex; flex-wrap: wrap; background: #e2f0e5; }
+  .layout { display: grid; grid-template-columns: 32px [main-content-start]
+    minmax(0, 1fr) minmax(0, 1fr) [main-content-end] 32px; }
+  .subgrid { display: grid; grid-template-columns: subgrid; grid-column: 1 / -1; }
+  .main { grid-column: main-content; height: 80px; background: #e3b9b9; }
+  .position-grid { position: relative; display: grid; width: 400px; height: 120px;
+    justify-items: center; align-items: center; background: #eee; }
+  .absolute { position: absolute; width: 100px; height: 40px; background: #88a9c1; }
+</style>
+<header><div><span>Adjacent variable tracks</span></div></header>
+<div class="carousel"><div class="cards">
+  <div class="card">First card</div><div class="card">Second card</div>
+  <div class="card">Third card</div><div class="card">Fourth card</div>
+</div></div>
+<div class="layout"><section class="subgrid"><div class="main">Inherited named lines</div></section></div>
+<div class="position-grid"><div class="absolute"></div></div>

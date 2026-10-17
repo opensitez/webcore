@@ -1,0 +1,20 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>SVG font sizes</title>
+<style>
+body { margin:16px; font:14px/20px sans-serif; color:#162b24; background:white; }
+main { display:grid; grid-template-columns:repeat(2,280px); gap:16px; }
+svg { display:block; width:280px; height:80px; background:#eef5f1; }
+img { display:block; width:280px; height:80px; background:#eef5f1; }
+text { fill:#087f5b; font-family:monospace; }
+</style>
+<main>
+<section>Standalone inherited percentage<img src="svg_font_sizes_percent.svg" alt="SVG sizes"></section>
+<section>Standalone 30px reference<img src="svg_font_sizes_reference.svg" alt="SVG sizes"></section>
+<section>Inherited percentage<svg font-size="20" viewBox="0 0 280 80"><text x="8" y="44" font-size="150%">SVG sizes</text></svg></section>
+<section>30px reference<svg viewBox="0 0 280 80"><text x="8" y="44" font-size="30">SVG sizes</text></svg></section>
+<section>Zero parent, sized descendant<svg font-size="0" viewBox="0 0 280 80"><text x="8" y="44">hidden<tspan font-size="30">SVG sizes</tspan></text></svg></section>
+<section>30px reference<svg viewBox="0 0 280 80"><text x="8" y="44" font-size="30">SVG sizes</text></svg></section>
+<section>Zero-size positioned text (empty)<svg font-size="0" viewBox="0 0 280 80"><text x="8 40 70" y="44">SVG</text></svg></section>
+<section>Zero-size text path (empty)<svg font-size="0" viewBox="0 0 280 80"><defs><path id="line" d="M8 44H260"/></defs><text><textPath href="#line">SVG sizes</textPath></text></svg></section>
+</main>

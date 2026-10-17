@@ -1,0 +1,26 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Conditional keyframe definitions</title>
+<style>
+body { margin: 32px; font: 16px sans-serif; }
+.case { margin: 16px 0; width: 240px; padding: 12px; background: #cce9dd; }
+.case { animation: move 2s linear -1s both infinite paused; }
+@keyframes move { from, to { transform: translateX(10px); } }
+@media (min-width: 800px) {
+  @keyframes move { from, to { transform: translateX(50px); } }
+}
+@layer early, late;
+@layer late { @keyframes layered { from, to { transform: translateX(30px); } } }
+@layer early { @keyframes layered { from, to { transform: translateX(90px); } } }
+#layered { animation-name: layered; }
+@container absent (width > 9999px) {
+  @keyframes global { from, to { transform: translateX(20px); } }
+}
+#container { animation-name: global; }
+@scope (.absent) { @keyframes scoped { from, to { transform: translateX(40px); } } }
+#scope { animation-name: scoped; }
+</style>
+<div class="case" id="media">Wide: 50px. Narrow: 10px.</div>
+<div class="case" id="layered">Later layer wins: 30px.</div>
+<div class="case" id="container">Global container definition: 20px.</div>
+<div class="case" id="scope">Global scope definition: 40px.</div>

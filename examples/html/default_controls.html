@@ -1,0 +1,23 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Default form controls</title>
+<style>
+body { font: 18px sans-serif; margin: 24px; }
+form { margin: 16px 0; }
+button, input { font: inherit; }
+:default { outline: 3px solid #16804a; outline-offset: 3px; }
+</style>
+<button id="external" form="first" disabled>External first submit</button>
+<form id="first">
+  <button id="later">Later submit</button>
+  <input type="submit" value="Last submit">
+</form>
+<form id="second">
+  <button type="button">Ordinary button</button>
+  <button id="implicit">First submit</button>
+  <button>Second submit</button>
+</form>
+<button>Unowned button</button>
+<p><label><input type="checkbox" checked> Initially checked</label></p>
+<p><input type="text" checked value="Not a default input"></p>
+<select><option selected>Initially selected</option><option>Other option</option></select>

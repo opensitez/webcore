@@ -1,0 +1,63 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<title>Font Face Feature Defaults</title>
+<style>
+@font-face { font-family:FaceDefault; src:local("Arial"),local("Liberation Sans"); }
+@font-face { font-family:FaceDisabled; src:local("Arial"),local("Liberation Sans"); font-feature-settings:"kern" off,"liga" off; }
+@font-face { font-family:FaceEnabled; src:local("Arial"),local("Liberation Sans"); font-feature-settings:"kern" on,"liga" on; }
+@font-face { font-family:FaceCaps; src:local("Hoefler Text"),local("Liberation Serif"),local("Georgia"); }
+body { margin:24px; font:16px/1.4 sans-serif; color:#202124; background:white; }
+section { margin:20px 0; }
+h1 { font:24px/1.4 sans-serif; }
+h2 { font:16px/1.4 sans-serif; margin:4px 0; }
+.sample { display:inline-block; font-size:48px; line-height:60px; white-space:pre; background:#eef4f7; }
+.default { font-family:FaceDefault,sans-serif; }
+.disabled { font-family:FaceDisabled,sans-serif; }
+.enabled { font-family:FaceEnabled,sans-serif; }
+.override { font-feature-settings:"kern" on,"liga" on; }
+.override-off { font-feature-settings:"kern" off,"liga" off; }
+.variant-on { font-variant-ligatures:common-ligatures; }
+.variant-off { font-variant-ligatures:none; }
+.numeric { font-variant-numeric:oldstyle-nums tabular-nums slashed-zero; }
+.numeric-reference { font-feature-settings:"onum" 1,"tnum" 1,"zero" 1; }
+.asian { font-variant-east-asian:jis04 full-width ruby; }
+.asian-reference { font-feature-settings:"jp04" 1,"fwid" 1,"ruby" 1; }
+.caps-face { font-family:FaceCaps,serif; }
+.caps { font-variant-caps:all-small-caps; font-synthesis:none; }
+.caps-reference { font-feature-settings:"smcp" 1,"c2sc" 1; font-synthesis:none; }
+.position { font-variant-position:super; font-synthesis:none; }
+.position-reference { font-feature-settings:"sups" 1; font-synthesis:none; }
+.caps-override { font-variant:all-small-caps super; font-feature-settings:"smcp" 0,"sups" 0; font-synthesis:none; }
+.caps-override-reference { font-feature-settings:"c2sc" 1,"smcp" 0,"sups" 0; font-synthesis:none; }
+input,textarea { font-family:inherit; font-size:32px; line-height:40px; width:320px; box-sizing:border-box; }
+textarea { height:100px; }
+</style>
+<h1>Font face feature defaults</h1>
+<section class="default"><h2>Default face</h2><span class="sample" id="default">office AV</span></section>
+<section class="disabled"><h2>Face descriptor disables kerning and ligatures</h2><span class="sample" id="disabled">office AV</span></section>
+<section class="enabled"><h2>Face descriptor enables kerning and ligatures</h2><span class="sample" id="enabled">office AV</span></section>
+<section class="disabled"><h2>Element override enables features on disabled face</h2><span class="sample override" id="override">office AV</span></section>
+<section class="enabled"><h2>Element override disables features on enabled face</h2><span class="sample override-off" id="override-off">office AV</span></section>
+<section class="disabled"><h2>Control value and placeholder</h2>
+<input id="value" value="office AV"><input id="placeholder" placeholder="office AV">
+<textarea id="multiline">office AV
+office AV</textarea></section>
+<section class="disabled override"><h2>Inherited override on control values and placeholders</h2>
+<input id="value-override" value="office AV"><input id="placeholder-override" placeholder="office AV">
+<textarea id="multiline-override">office AV
+office AV</textarea></section>
+<section class="enabled override-off"><h2>Disabled override on control values and placeholders</h2>
+<input id="value-override-off" value="office AV"><input id="placeholder-override-off" placeholder="office AV">
+<textarea id="multiline-override-off">office AV
+office AV</textarea></section>
+<section class="disabled"><h2>Ligature variant enables features on disabled face</h2><span class="sample variant-on" id="variant-on">office AV</span></section>
+<section class="enabled"><h2>Ligature variant disables optional features</h2><span class="sample variant-off" id="variant-off">office AV</span></section>
+<section class="disabled"><h2>Numeric variant and explicit reference</h2><span class="sample numeric" id="numeric">0123456789 1/2 1st</span> <span class="sample numeric-reference" id="numeric-reference">0123456789 1/2 1st</span></section>
+<section class="default"><h2>East Asian variant and explicit reference</h2><span class="sample asian" id="asian">&#26085;&#26412;&#35486; ABC 123</span> <span class="sample asian-reference" id="asian-reference">&#26085;&#26412;&#35486; ABC 123</span></section>
+<section class="disabled variant-on"><h2>Inherited variant on controls</h2><input id="variant-value" value="office AV"><input id="variant-placeholder" placeholder="office AV"><textarea id="variant-area">office AV</textarea></section>
+<section class="caps-face"><h2>Native capitals and explicit reference</h2><span class="sample caps" id="caps">Abc office</span> <span class="sample caps-reference" id="caps-reference">Abc office</span></section>
+<section class="caps-face"><h2>Native superscripts and explicit reference</h2><span class="sample position" id="position">abc 123</span> <span class="sample position-reference" id="position-reference">abc 123</span></section>
+<section class="caps-face"><h2>Explicit settings override capitals and position</h2><span class="sample caps-override" id="caps-override">Abc 123</span> <span class="sample caps-override-reference" id="caps-override-reference">Abc 123</span></section>
+<section class="caps-face caps"><h2>Inherited native capitals on controls</h2><input id="caps-value" value="Abc office"><input id="caps-placeholder" placeholder="Abc office"><textarea id="caps-area">Abc office</textarea></section>
+</html>

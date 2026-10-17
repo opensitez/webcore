@@ -1,0 +1,26 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Tab Size</title>
+<style>
+html { font-size: 18px; }
+body { margin: 24px; font-family: monospace; }
+section { width: 360px; margin-bottom: 16px; }
+pre { margin: 0; font-family: monospace; font-size: inherit; }
+#length { font-size: 20px; tab-size: 2em; }
+#inherited { font-size: 10px; }
+#fraction { tab-size: 2.5; }
+#math { tab-size: calc(1rem + 3px); }
+#zero { tab-size: calc(-2px); }
+#invalid { tab-size: 4; tab-size: calc(0% + 10px); }
+</style>
+</head>
+<body>
+<section id="length"><pre>A&#9;B</pre><pre id="inherited">A&#9;B</pre></section>
+<section id="fraction"><pre>A&#9;B</pre></section>
+<section id="math"><pre>A&#9;B</pre></section>
+<section id="zero"><pre>A&#9;B</pre></section>
+<section id="invalid"><pre>A&#9;B</pre></section>
+</body>
+</html>

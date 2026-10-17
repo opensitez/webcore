@@ -1,0 +1,18 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>SVG font presentation</title>
+<style>
+body { margin:16px; font:14px/20px sans-serif; background:white; color:black; }
+main { display:grid; grid-template-columns:repeat(3,240px); gap:16px; }
+svg { display:block; width:240px; height:100px; background:#eee; }
+#override { font-size:18px; font-family:serif; font-weight:400; font-style:normal; }
+text { fill:#087f5b; }
+</style>
+<main>
+<section>Presentation attributes<svg><text id="attrs" x="12" y="60" font-size="26" font-family="monospace" font-weight="700" font-style="italic">SVG fonts</text></svg></section>
+<section>CSS reference<svg><text id="reference" x="12" y="60" style="font-size:26px;font-family:monospace;font-weight:700;font-style:italic">SVG fonts</text></svg></section>
+<section>Inherited percentage<svg font-size="20" font-family="monospace"><g font-size="130%"><text id="relative" x="12" y="60">SVG fonts</text></g></svg></section>
+<section>Author CSS wins<svg><text id="override" x="12" y="60" font-size="40" font-family="monospace" font-weight="700" font-style="italic">SVG fonts</text></svg></section>
+<section>HTML ignores SVG hints<svg font-size="20"><foreignObject width="240" height="100"><div id="html" xmlns="http://www.w3.org/1999/xhtml" font-size="99" font-weight="900">HTML text</div></foreignObject></svg></section>
+<section>Invalid attribute inherits<svg font-size="26" font-family="monospace"><text id="invalid" x="12" y="60" font-size="26px trailing">SVG fonts</text></svg></section>
+</main>

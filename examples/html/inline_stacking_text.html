@@ -1,0 +1,58 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<title>Inline stacking text</title>
+<style>
+  html { background: white; }
+  body { margin: 24px; color: #182c36; font: 20px/40px Arial, sans-serif; }
+  h1 { font-size: 24px; line-height: 32px; }
+  section { margin-block: 24px; }
+  h2 { font-size: 16px; line-height: 24px; font-weight: 400; }
+  .row { width: 420px; max-width: 100%; background: #e3eef1; }
+  a { padding: 2px 8px; background: linear-gradient(#a4d3eb, #e2b0d8); color: #142935; }
+  .fade { opacity: .6; }
+  .inner { opacity: .5; }
+  .shift { transform: translate(12px, 3px); }
+  .shadow { text-shadow: 3px 4px 1px #a53650; }
+  .wrap { width: 220px; }
+  .clip { overflow: hidden; height: 40px; }
+  .ink { color: transparent; background-clip: text; }
+</style>
+<h1>Inline stacking text</h1>
+<section>
+  <h2>Plain and opacity-owned links</h2>
+  <div class="row">Before <a id="plain">Plain</a> <a id="faded" class="fade">Faded</a> after</div>
+</section>
+<section>
+  <h2>Nested opacity groups</h2>
+  <div class="row">Before <a id="outer" class="fade">Outer <span id="inner" class="inner">Inner</span> end</a> after</div>
+</section>
+<section>
+  <h2>Transform on a non-replaced inline</h2>
+  <div class="row">Before <a id="shifted" class="shift fade">Shifted</a> after</div>
+</section>
+<section>
+  <h2>Wrapped opacity-owned gradient text</h2>
+  <div class="row wrap">Before <a id="wrapped" class="fade ink">Wrapped gradient text continues.</a> after</div>
+</section>
+<section>
+  <h2>Text shadow inside opacity</h2>
+  <div class="row">Before <a id="shadowed" class="fade shadow">Shadow</a> after</div>
+</section>
+<section>
+  <h2>Ancestor overflow clip</h2>
+  <div class="row wrap clip">Before <a id="clipped" class="fade shadow">Wrapped shadow remains clipped by its ancestor.</a> after</div>
+</section>
+<section>
+  <h2>Solid clipped text</h2>
+  <div class="row">Before <a id="solid-ink" class="fade ink" style="background-image:none;background-color:#16715b">Solid ink</a> after</div>
+</section>
+<section>
+  <h2>Fixed attachment</h2>
+  <div class="row wrap">Before <a id="fixed-ink" class="fade ink" style="background-attachment:fixed">Fixed gradient text continues.</a> after</div>
+</section>
+<section>
+  <h2>Local attachment</h2>
+  <div class="row wrap">Before <a id="local-ink" class="fade ink" style="background-attachment:local">Local gradient text continues.</a> after</div>
+</section>
+</html>

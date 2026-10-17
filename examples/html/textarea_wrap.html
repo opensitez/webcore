@@ -1,0 +1,20 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Textarea Wrapping Audit</title>
+<style>
+body { font-family: Arial, sans-serif; margin: 24px; }
+main { display: grid; grid-template-columns: repeat(2, 280px); gap: 24px; }
+label { display: block; }
+textarea { display: block; width: 240px; height: 72px; margin-top: 8px;
+  padding: 8px; font: 16px/24px Arial, sans-serif; border: 1px solid #777; }
+.decorated { text-decoration: underline; text-shadow: 2px 2px 2px #728ba6; }
+</style>
+<h1>Textarea Wrapping Audit</h1>
+<main>
+<label>Soft wrap<textarea id="soft">Alpha beta gamma delta epsilon zeta eta theta. This paragraph continues across several visual rows without explicit newlines.</textarea></label>
+<label>Wrap off<textarea id="off" wrap="off">Alpha beta gamma delta epsilon zeta eta theta. This paragraph stays on one logical row.</textarea></label>
+<label>RTL wrap<textarea id="rtl" dir="rtl">مرحبا بالعالم هذا نص طويل لاختبار التفاف السطور ومكان المؤشر والتنقل بين السطور</textarea></label>
+<label>Wrapped placeholder<textarea id="placeholder" placeholder="Alpha beta gamma delta epsilon zeta eta theta. This placeholder continues across several visual rows."></textarea></label>
+<label>Decoration and shadow<textarea id="shadow" class="decorated">Alpha beta gamma delta epsilon zeta eta theta. These decorations and shadows follow each visual row.</textarea></label>
+<label>Content-sized<textarea id="content" style="height:auto;field-sizing:content;max-width:240px">Alpha beta gamma delta epsilon zeta eta theta. This control grows to contain its wrapped rows.</textarea></label>
+</main>

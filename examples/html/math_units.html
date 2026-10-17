@@ -5,6 +5,8 @@
   body { margin: 0; font: 16px/24px sans-serif }
   .case { width: 260px; margin: 12px; padding: 4px; border: 3px solid green }
   #hex { padding: calc(10\70 x + 2px) }
+  #mixed-case { padding: C\41 LC(10P\58  + 2PX) }
+  #mixed-round { padding: ROUND(U\50, 11PX, 5PX) }
   #terminator { padding: calc(10p\78  + 2px) }
   #relative { padding: calc(.5\72 em * 2) }
   #minimum { padding: min(1e1p\78, 20px) }
@@ -21,6 +23,8 @@
   @supports (padding: c\61 lc(10px + 2px)) { #escaped-supports { padding: 12px } }
 </style>
 <div class="case" id="hex">Hex unit in calculation</div>
+<div class="case" id="mixed-case">Mixed-case escaped function and unit</div>
+<div class="case" id="mixed-round">Mixed-case escaped rounding strategy</div>
 <div class="case" id="terminator">Escape and operator whitespace</div>
 <div class="case" id="relative">Relative unit in multiplication</div>
 <div class="case" id="minimum">Escaped unit in minimum</div>

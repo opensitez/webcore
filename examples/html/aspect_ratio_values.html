@@ -1,0 +1,29 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<title>Aspect Ratio Computed Values</title>
+<style>
+body { margin:24px; font:18px/28px Arial,sans-serif; }
+main { display:flex; flex-wrap:wrap; align-items:flex-start; gap:24px; }
+section { width:180px; }
+.sample { display:block; width:160px; background:#198c53; }
+#pair { aspect-ratio:16 / 9 auto; }
+#auto-pair { aspect-ratio:\61 uto/**/80/80; }
+#single { aspect-ratio:2; }
+#math { aspect-ratio:calc(8 / 2) / sqrt(4); }
+#zero { aspect-ratio:0 / 2; height:40px; }
+#auto-image { aspect-ratio:auto 80 / 80; height:auto; }
+#fixed-image { aspect-ratio:80 / 80; height:auto; }
+@supports (aspect-ratio:16 / 9 auto) { #auto-pair { background:#1b5fa9; } }
+</style>
+<h1>Aspect ratio values</h1>
+<main>
+<section><p>16 / 9 auto</p><div class="sample" id="pair"></div></section>
+<section><p>auto 80 / 80</p><div class="sample" id="auto-pair"></div></section>
+<section><p>2</p><div class="sample" id="single"></div></section>
+<section><p>calc(8 / 2) / sqrt(4)</p><div class="sample" id="math"></div></section>
+<section><p>0 / 2</p><div class="sample" id="zero"></div></section>
+<section><p>auto 80 / 80 image</p><img class="sample" id="auto-image" width="80" height="80" alt="" src="data:image/svg+xml,%3Csvg%20xmlns='http://www.w3.org/2000/svg'%20width='240'%20height='160'%3E%3Crect%20width='240'%20height='160'%20fill='%23198c53'/%3E%3C/svg%3E"></section>
+<section><p>80 / 80 image</p><img class="sample" id="fixed-image" width="80" height="80" alt="" src="data:image/svg+xml,%3Csvg%20xmlns='http://www.w3.org/2000/svg'%20width='240'%20height='160'%3E%3Crect%20width='240'%20height='160'%20fill='%23198c53'/%3E%3C/svg%3E"></section>
+</main>
+</html>

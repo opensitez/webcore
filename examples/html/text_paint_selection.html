@@ -1,0 +1,13 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Text Paint Selection</title>
+<style>
+body { margin: 24px; font: 700 64px/1.4 sans-serif; color: white; background: #141414; }
+::selection { color: #ffff00; background: #006060; }
+#outline { -webkit-text-fill-color: transparent; -webkit-text-stroke: 3px #ff3030; }
+#fill { -webkit-text-fill-color: #3060ff; -webkit-text-stroke: 3px #ff3030; }
+#current { color: #30ff60; -webkit-text-stroke: 3px currentColor; }
+</style>
+<div id="outline">OUTLINE</div>
+<div id="fill">FILL</div>
+<div id="current">CURRENT</div>

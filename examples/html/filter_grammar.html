@@ -1,0 +1,19 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Filter Grammar</title>
+<style>
+body { margin: 24px; font: 18px/1.5 sans-serif; background: white; color: black; }
+.sample { width: 120px; height: 64px; margin: 16px; background: #408060; }
+#invalid-number { filter: brightness(.5); filter: brightness(1.); }
+#invalid-function { filter: brightness(.5); filter: brightness (1); }
+#invalid-length { filter: blur(1px); filter: blur(0.); }
+#escaped { filter: bri\67 htness(/**/50%/**/) hue-rotate(.5t\75 rn); }
+#math { filter: brightness(calc(1 / 2)) hue-rotate(calc(.25turn + 90deg)); }
+#shadow { filter: drop-shadow(1px/**/2px 3px #304060); }
+</style>
+<div class="sample" id="invalid-number">Number</div>
+<div class="sample" id="invalid-function">Function</div>
+<div class="sample" id="invalid-length">Length</div>
+<div class="sample" id="escaped">Escaped</div>
+<div class="sample" id="math">Math</div>
+<div class="sample" id="shadow">Shadow</div>

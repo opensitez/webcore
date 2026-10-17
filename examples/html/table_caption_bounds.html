@@ -1,0 +1,25 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<title>Table Caption Bounds</title>
+<style>
+  body { margin: 24px; color: #17212b; background: white; font: 16px/1.5 Arial, sans-serif; }
+  h1 { font-size: 24px; }
+  h2 { margin: 0 0 12px; font-size: 16px; }
+  section { padding: 18px 0; border-bottom: 1px solid #c4cbd2; }
+  table { border: 8px solid #157c69; padding: 4px; border-spacing: 2px; }
+  caption { box-sizing: border-box; padding: 4px; border: 2px solid #637b92; background: #eef4f8; }
+  td { padding: 4px; border: 1px solid #637b92; }
+  .fixed-caption { width: 200px; }
+  .bounded-caption { width: 240px; min-width: 120px; max-width: 180px; }
+  .keyword-caption { width: max-content; min-width: min-content; max-width: 200px; }
+  .cyclic-caption { width: 50%; min-width: calc(50% + 20px); max-width: 70%; }
+  .nested { border-width: 2px; padding: 2px; }
+</style>
+<h1>Table Caption Bounds</h1>
+<section><h2>Decorated outer minimum</h2><table id="decorated"><caption class="fixed-caption">Caption</caption><tr><td>Cell</td></tr></table></section>
+<section><h2>Preferred width with bounds</h2><table id="bounded"><caption class="bounded-caption">Caption</caption><tr><td>Cell</td></tr></table></section>
+<section><h2>Intrinsic keyword and spanning cell</h2><table id="keyword"><caption class="keyword-caption">Caption with several short words</caption><tr><td>A</td><td>B</td></tr><tr><td colspan="2">Spanning cell</td></tr></table></section>
+<section><h2>Cyclic percentage bounds</h2><table id="cyclic"><caption class="cyclic-caption">Caption words</caption><tr><td>Cell</td></tr></table></section>
+<section><h2>Nested and right-to-left</h2><table id="rtl" dir="rtl"><caption class="fixed-caption">Caption</caption><tr><td><table class="nested"><caption>Nested caption</caption><tr><td>A</td><td>B</td></tr></table></td></tr></table></section>
+</html>

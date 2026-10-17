@@ -2,6 +2,7 @@
 <meta charset="utf-8">
 <title>Border patterns</title>
 <style>
+  html { font-size: 20px }
   body { margin: 0; font: 16px sans-serif }
   .case { width: 200px; height: 64px; margin: 16px; background: lightblue; border: 6px dashed green }
   #dots { border-style: dotted }
@@ -15,7 +16,19 @@
   #ridge { border-style: ridge }
   #inset { border-style: inset }
   #outset { border-style: outset }
+  .unequal-rounded { border-width: 12px 24px 18px 6px; border-radius: 42px 24px 36px 18px / 24px 36px 18px 30px }
+  #rounded-unequal-double { border-style: double }
+  #rounded-unequal-groove { border-style: groove }
+  #rounded-unequal-ridge { border-style: ridge }
+  #rounded-unequal-inset { border-style: inset }
+  #rounded-unequal-outset { border-style: outset }
+  #rounded-collapsed { width: 0; height: 0; border: 30px double green; border-radius: 50% }
+  .collapsed { margin: 16px; border-collapse: collapse; border: .5rem solid red }
+  .collapsed td { font-size: 30px; padding: 8px; border: .2em solid blue }
+  #cell-wins td { border-width: .4em }
 </style>
+<table class="collapsed" id="table-wins"><tr><td>Table border: 10px</td></tr></table>
+<table class="collapsed" id="cell-wins"><tr><td>Cell border: 12px</td></tr></table>
 <div class="case" id="dashes">Dashes</div>
 <div class="case" id="dots">Dots</div>
 <div class="case" id="round-dashes">Rounded dashes</div>
@@ -28,3 +41,9 @@
 <div class="case" id="ridge">Ridge</div>
 <div class="case" id="inset">Inset</div>
 <div class="case" id="outset">Outset</div>
+<div class="case unequal-rounded" id="rounded-unequal-double">Rounded unequal double</div>
+<div class="case unequal-rounded" id="rounded-unequal-groove">Rounded unequal groove</div>
+<div class="case unequal-rounded" id="rounded-unequal-ridge">Rounded unequal ridge</div>
+<div class="case unequal-rounded" id="rounded-unequal-inset">Rounded unequal inset</div>
+<div class="case unequal-rounded" id="rounded-unequal-outset">Rounded unequal outset</div>
+<div class="case" id="rounded-collapsed"></div>

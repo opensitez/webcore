@@ -1,0 +1,25 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Implicit Submission Audit</title>
+<style>
+body { font-family: sans-serif; margin: 24px; }
+form { margin: 16px 0; padding: 12px; border: 1px solid #888; }
+input, button { font: inherit; }
+</style>
+<h1>Implicit Submission Audit</h1>
+<button id="external-submit" form="external-form" name="go" value="external"
+        formaction="form_controls.html">External Default Button</button>
+<form id="external-form" action="implicit_submission.html">
+  <label>Query <input id="external-query" name="q" value="ready" required></label>
+  <input type="hidden" name="token" value="included">
+  <button name="go" value="internal">Internal Button</button>
+</form>
+<form id="blocked-form" action="form_controls.html">
+  <label>Disabled default <input id="blocked-query" name="q" value="blocked"></label>
+  <button disabled>Disabled Default</button>
+  <button>Later Button</button>
+</form>
+<form id="no-button-form" action="form_controls.html">
+  <label>First <input id="first-query" name="first" value="first"></label>
+  <label>Second <input name="second" value="second"></label>
+</form>

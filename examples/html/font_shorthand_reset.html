@@ -1,0 +1,52 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<title>Font Shorthand Reset And Inheritance</title>
+<style>
+body { margin:16px; background:white; color:#202124; font:14px/1.5 sans-serif }
+section { margin-bottom:16px; border-bottom:1px solid #bbb }
+h2 { font:14px/20px sans-serif; margin:0 }
+p { margin:4px 0 }
+#parent { font:italic small-caps 700 condensed 22px/2 serif;
+  font-variant-numeric:tabular-nums; font-variant-ligatures:no-common-ligatures;
+  font-variant-east-asian:jis04; font-variant-alternates:historical-forms;
+  font-variant-emoji:text; font-variant-position:sub;
+  font-feature-settings:'kern' off; font-variation-settings:'wght' 650 }
+#inherit,#unset { font-stretch:expanded; font-variant-caps:normal;
+  font-variant-numeric:oldstyle-nums; font-feature-settings:'kern' on }
+#inherit { font:inherit } #unset { font:unset }
+#initial { font:italic small-caps 700 condensed 22px/2 serif;
+  font-variant-numeric:tabular-nums; font-feature-settings:'kern' off;
+  font-variation-settings:'wght' 650; font:initial }
+#initial-reference { font:initial }
+#relative-parent { font-weight:100 }
+#mutable { font:20px/1.5 serif }
+#relative-reference { font:bolder 20px/1.5 serif }
+#variant-parent { font-variant:all-small-caps oldstyle-nums tabular-nums emoji }
+#variant-reset { font-variant:lining-nums }
+#variant-invalid { font-variant:lining-nums; font-variant:sub super }
+#variant-none { font-variant:none }
+#variant-all { font-variant:no-common-ligatures all-small-caps oldstyle-nums tabular-nums jis04 ruby super emoji historical-forms styleset(Alpha, Beta) }
+#variant-keywords { font-variant-caps:ALL\2d SMALL-CAPS; font-variant-position:SUPER; font-variant-emoji:EMOJI }
+#variant-escaped { font-variant:STYLESET(\41 lpha, \42 eta) swash(A\ B) }
+#variant-escaped-reference { font-variant:styleset(Alpha, Beta) swash(A\ B) }
+#variant-digit-name { font-variant:annotation(\31 Name) }
+</style>
+<section id="parent"><h2>Inherit and unset replace earlier variant and feature declarations</h2>
+<p id="inherit">Inherited font properties</p><p id="unset">Inherited font properties</p>
+<p id="inherit-reference">Inherited font properties</p></section>
+<section><h2>Initial resets supported subproperties</h2>
+<p id="initial">Initial font properties</p><p id="initial-reference">Initial font properties</p></section>
+<section id="relative-parent"><h2>Live CSSOM font assignment preserves relative weight and numeric line height</h2>
+<p id="mutable">Relative font properties</p><p id="relative-reference">Relative font properties</p></section>
+<section id="variant-parent"><h2>Variant shorthand resets, inheritance and atomic rejection</h2>
+<p id="variant-inherit">Inherited 012345</p>
+<p id="variant-reset">Reset 012345</p>
+<p id="variant-invalid">Invalid conflict preserves reset 012345</p>
+<p id="variant-none">Disabled ligatures 012345</p></section>
+<section><h2>Variant component groups and escaped longhands</h2>
+<p id="variant-all">All groups 012345</p><p id="variant-keywords">Escaped keyword groups 012345</p></section>
+<section><h2>Equivalent alternate-name spellings</h2>
+<p id="variant-escaped">Named alternates 012345</p><p id="variant-escaped-reference">Named alternates 012345</p>
+<p id="variant-digit-name">Digit-starting alternate name 012345</p></section>
+</html>

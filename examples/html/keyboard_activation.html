@@ -1,0 +1,28 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<title>Keyboard Activation Audit</title>
+<style>
+body { margin: 24px; font: 16px/1.5 sans-serif; }
+form { display: flex; align-items: center; gap: 16px; flex-wrap: wrap; }
+button, input { font: inherit; }
+button { padding: 8px 16px; }
+button:active { background: #f4ce55; }
+#press { width: 100px; background: #176ac5; color: white; }
+#press:active { width: 160px; background: #f4ce55; color: #202020; }
+:focus-visible { outline: 2px solid #176ac5; outline-offset: 3px; }
+#destination { margin-top: 24px; }
+</style>
+<h1>Keyboard Activation Audit</h1>
+<p><a id="link" href="#destination">Destination</a></p>
+<form action="textarea_wrap.html">
+  <label>Text <input id="text" name="text" value="default"></label>
+  <label><input id="check" type="checkbox" name="enabled"> Enabled</label>
+  <button id="press" type="button"><span id="press-label">Press</span></button>
+  <button id="submit" name="action" value="submit">Submit</button>
+  <input id="image" type="image" name="picture" width="48" height="48" alt="Image submit"
+    src="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='48' height='48' viewBox='0 0 48 48'%3E%3Crect width='48' height='48' fill='%23176ac5'/%3E%3Cpath d='M12 24h24m-9-9 9 9-9 9' fill='none' stroke='white' stroke-width='3'/%3E%3C/svg%3E">
+  <button id="disabled" disabled>Disabled</button>
+</form>
+<h2 id="destination">Destination</h2>
+</html>

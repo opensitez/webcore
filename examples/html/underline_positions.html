@@ -1,0 +1,27 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<title>Underline positions and offsets</title>
+<style>
+body { margin: 24px; font-family: sans-serif; color: #202020; background: white; }
+p { margin: 12px 0; font-size: 32px; line-height: 1.5;
+    text-decoration: underline #cc2244 solid 2px; text-decoration-skip-ink: none; }
+#zero { text-underline-offset: 0; }
+#negative { text-underline-offset: -4px; }
+#percentage { text-underline-offset: 20%; }
+#math { text-underline-offset: calc(20% - 2px); }
+#font { text-underline-position: from-font; }
+#font-zero { text-underline-position: from-font left; text-underline-offset: 0; }
+#font-shift { text-underline-position: right from-font; text-underline-offset: 4px; }
+#under { text-underline-position: left under; }
+</style>
+<p id="automatic">Automatic offset</p>
+<p id="zero">Explicit zero offset</p>
+<p id="negative">Negative offset</p>
+<p id="percentage">Percentage offset</p>
+<p id="math">Calculated offset</p>
+<p id="font">Font position, automatic offset</p>
+<p id="font-zero">Font position, zero offset</p>
+<p id="font-shift">Font position, shifted offset</p>
+<p id="under">Under with side keyword</p>
+</html>

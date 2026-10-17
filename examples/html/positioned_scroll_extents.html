@@ -1,0 +1,20 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<title>Final Positioned Scroll Extents</title>
+<style>
+body { margin: 0; font: 16px/1.5 sans-serif; }
+h1, p { margin: 16px; }
+.pane { width: 400px; height: 120px; overflow: auto; outline: 1px solid #555; margin-bottom: 24px; }
+.outer { position: relative; width: 300px; margin-left: 100px; background: #e2f4ea; }
+.inner { width: 60px; }
+svg { display: block; width: 60px; height: 60px; }
+a::before { content: ''; position: absolute; inset: 0; }
+#fitted { direction: rtl; }
+#overflow .outer { width: 500px; }
+</style>
+<h1>Final Positioned Scroll Extents</h1>
+<p>The fitted pane has no horizontal range. The wide pane retains a real horizontal range.</p>
+<div id="fitted" class="pane"><div class="outer"><div class="inner"><a href="#fitted"><svg viewBox="0 0 60 60"><circle cx="30" cy="30" r="20" fill="#187443"/></svg></a></div></div></div>
+<div id="overflow" class="pane"><div class="outer"><div class="inner"><a href="#overflow"><svg viewBox="0 0 60 60"><circle cx="30" cy="30" r="20" fill="#187443"/></svg></a></div></div></div>
+</html>

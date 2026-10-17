@@ -1,0 +1,35 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<title>Slider Orientation</title>
+<style>
+  :root { font-family: system-ui; color-scheme: light; }
+  body { margin: 24px; }
+  section { display: grid; grid-template-columns: 160px repeat(3, 160px); gap: 16px; margin-block: 24px; }
+  input, progress, meter { width: 120px; height: 120px; margin: 0; accent-color: #16745a; }
+  .target { direction: rtl; writing-mode: vertical-rl; }
+  .target-ltr { slider-orientation: left-to-right; }
+  .target-rtl { slider-orientation: right-to-left; }
+  .target-down { slider-orientation: top-to-bottom; }
+  .target-up { slider-orientation: bottom-to-top; }
+  .ref-ltr { direction: ltr; writing-mode: horizontal-tb; }
+  .ref-rtl { direction: rtl; writing-mode: horizontal-tb; }
+  .ref-down { direction: ltr; writing-mode: vertical-lr; }
+  .ref-up { direction: rtl; writing-mode: vertical-lr; }
+</style>
+<h1>Slider Orientation</h1>
+<h2>Explicit Orientation</h2>
+<section id="targets">
+  <span>Left to Right</span><input class="target target-ltr" type="range" value="25"><progress class="target target-ltr" value="25" max="100"></progress><meter class="target target-ltr" value="25" max="100"></meter>
+  <span>Right to Left</span><input class="target target-rtl" type="range" value="25"><progress class="target target-rtl" value="25" max="100"></progress><meter class="target target-rtl" value="25" max="100"></meter>
+  <span>Top to Bottom</span><input class="target target-down" type="range" value="25"><progress class="target target-down" value="25" max="100"></progress><meter class="target target-down" value="25" max="100"></meter>
+  <span>Bottom to Top</span><input class="target target-up" type="range" value="25"><progress class="target target-up" value="25" max="100"></progress><meter class="target target-up" value="25" max="100"></meter>
+</section>
+<h2>Writing Mode References</h2>
+<section id="references">
+  <span>Left to Right</span><input class="ref-ltr" type="range" value="25"><progress class="ref-ltr" value="25" max="100"></progress><meter class="ref-ltr" value="25" max="100"></meter>
+  <span>Right to Left</span><input class="ref-rtl" type="range" value="25"><progress class="ref-rtl" value="25" max="100"></progress><meter class="ref-rtl" value="25" max="100"></meter>
+  <span>Top to Bottom</span><input class="ref-down" type="range" value="25"><progress class="ref-down" value="25" max="100"></progress><meter class="ref-down" value="25" max="100"></meter>
+  <span>Bottom to Top</span><input class="ref-up" type="range" value="25"><progress class="ref-up" value="25" max="100"></progress><meter class="ref-up" value="25" max="100"></meter>
+</section>
+</html>

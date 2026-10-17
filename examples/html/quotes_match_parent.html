@@ -1,0 +1,70 @@
+<!doctype html>
+<html lang="ja" style="quotes:match-parent">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Quotes Match Parent</title>
+<style>
+  body { margin:24px; color:#20252a; background:white; font:18px/1.6 sans-serif; }
+  h1 { font-size:24px; margin:0 0 16px; }
+  .row { border-top:1px solid #ccd2d7; padding:12px 0; }
+  .label { display:block; font:13px/1.4 monospace; color:#52616b; margin-bottom:6px; }
+  .match { quotes:match-parent; }
+  .auto { quotes:auto; }
+  .pairs { quotes:"[" "]" "{" "}"; }
+  .silent { quotes:none; }
+  .material::before { content:open-quote; quotes:match-parent; display:inline-block; }
+  .material::after { content:close-quote; quotes:match-parent; display:inline-block; }
+  .hover-none:hover { quotes:none; }
+  .hover-pairs:hover { quotes:"[" "]" "{" "}"; }
+</style>
+<h1>Quotes Match Parent</h1>
+<div class="row" lang="de">
+  <span class="label">Root fallback</span>
+  <q lang="en">Root<q lang="de">Nested</q></q>
+</div>
+<div class="row" lang="de">
+  <span class="label">Parent auto, bound German</span>
+  <div class="auto" lang="ja"><q class="match" lang="en">George<q lang="ja">Amal</q></q></div>
+</div>
+<div class="row" lang="de">
+  <span class="label">Same-keyword chain</span>
+  <div class="auto" lang="ja"><section class="match" lang="en"><q class="match" lang="ja">Outer<q lang="en">Inner</q></q></section></div>
+</div>
+<div class="row pairs" lang="ja">
+  <span class="label">Explicit grandparent pairs</span>
+  <div class="match" lang="de"><q class="match" lang="en">Outer<q>Inner</q></q></div>
+</div>
+<div class="row silent">
+  <span class="label">Parent none</span>
+  <div class="match"><q class="match">Silent</q></div>
+</div>
+<div class="row" lang="de">
+  <span class="label">Materialized before and after</span>
+  <div class="auto material" lang="ja">Generated</div>
+</div>
+<div class="row" lang="de">
+  <span class="label">Style containment</span>
+  <div class="auto" lang="ja"><section class="match" style="contain:style" lang="en"><q>Outer<q>Inner</q></q></section></div>
+</div>
+<div class="row" lang="de">
+  <span class="label">Shadow boundary</span>
+  <div class="auto" lang="ja">
+    <template shadowrootmode="open">
+      <style>q{quotes:match-parent}q::before{content:open-quote}q::after{content:close-quote}</style>
+      <q lang="en">Shadow<q lang="ja">Nested</q></q>
+    </template>
+  </div>
+</div>
+<div class="row" id="live-grand" lang="en">
+  <span class="label">Language and parent policy</span>
+  <div class="auto" id="live-parent" lang="ja"><q class="match" lang="de">Live</q></div>
+</div>
+<div class="row" lang="de">
+  <span class="label">Hover parent: none</span>
+  <div class="auto hover-none" lang="ja"><q class="match" lang="en">Silent on hover</q></div>
+</div>
+<div class="row" lang="de">
+  <span class="label">Hover parent: explicit pairs</span>
+  <div class="auto hover-pairs" lang="ja"><q class="match" lang="en">Outer<q>Inner</q></q></div>
+</div>
+</html>

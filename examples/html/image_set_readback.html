@@ -1,0 +1,26 @@
+<!doctype html>
+<html>
+<meta charset="utf-8">
+<title>Computed image-set values</title>
+<style>
+body { margin: 24px; font: 18px Arial, sans-serif; }
+.sample { width: 160px; height: 80px; margin: 16px 0; background-color: #eee; }
+#density { background-image: image-set("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='160' height='80'%3E%3Crect width='160' height='80' fill='%231b7951'/%3E%3C/svg%3E" 96dpi, "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='320' height='160'%3E%3Crect width='320' height='160' fill='%231b7951'/%3E%3C/svg%3E" calc(1dppx + 1dppx) type("image/svg+xml")); }
+#unsupported { background-image: image-set("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='160' height='80'%3E%3Crect width='160' height='80' fill='%23275eaa'/%3E%3C/svg%3E" 1x, "unsupported.bin" 3x type("application/unknown")); }
+#relative { background-image: image-set("../images/low.png" 1x, url("../images/high.png") 2x); }
+#mask { background: #c34969; mask-image: none, image-set("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='160' height='80'%3E%3Crect width='160' height='80' fill='white'/%3E%3C/svg%3E" 1x); }
+#zero, #clamped { height: 30px; background-color: #1b7951; background-image: linear-gradient(red, red); }
+#zero { background-image: image-set("zero.png" 0dpi); }
+#clamped { background-image: image-set("negative.png" calc(-2dppx)); }
+#invalid-mask { height: 30px; background: red; mask-image: image-set("zero-mask.png" 0x); }
+</style>
+<p>Density and MIME descriptors</p>
+<div class="sample" id="density"></div>
+<div class="sample" id="unsupported"></div>
+<div class="sample" id="relative"></div>
+<div class="sample" id="mask"></div>
+<p>Zero-density options replace earlier images without painting them</p>
+<div class="sample" id="zero"></div>
+<div class="sample" id="clamped"></div>
+<div class="sample" id="invalid-mask"></div>
+</html>

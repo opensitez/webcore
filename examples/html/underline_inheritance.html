@@ -1,0 +1,23 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<title>Underline offset inheritance</title>
+<style>
+html { font-size: 20px; }
+body { margin:24px; font-family:sans-serif; background:white; color:#202020; }
+.parent { margin-bottom:18px; font-size:20px; }
+.child { font-size:40px; line-height:1.5; text-decoration:underline #cc2244 solid 2px;
+    text-decoration-skip-ink:none; }
+#em-parent { text-underline-offset:.2em; }
+#em-parent:hover { font-size:30px; }
+#percent-parent { text-underline-offset:20%; }
+#mixed-parent { text-underline-offset:calc(10% + .2em); }
+#min-parent { text-underline-offset:min(20%, 1em); }
+#rem-parent { text-underline-offset:.2rem; }
+</style>
+<div id="em-parent" class="parent"><span id="em-child" class="child">Inherited em length</span></div>
+<div id="percent-parent" class="parent"><span id="percent-child" class="child">Inherited percentage</span></div>
+<div id="mixed-parent" class="parent"><span id="mixed-child" class="child">Inherited mixed calculation</span></div>
+<div id="min-parent" class="parent"><span id="min-child" class="child">Inherited minimum</span></div>
+<div id="rem-parent" class="parent"><span id="rem-child" class="child">Inherited root-relative length</span></div>
+</html>

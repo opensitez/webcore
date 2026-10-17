@@ -1,0 +1,50 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Rounded nonuniform border follow-up</title>
+<style>
+body { margin: 20px; background: white; color: black; font: 14px sans-serif; }
+main { display: flex; flex-wrap: wrap; gap: 24px; max-width: 1000px; }
+figure { margin: 0; width: 220px; }
+figcaption { margin-bottom: 8px; }
+.sample { box-sizing: border-box; width: 200px; height: 160px;
+  border-width: 18px 24px 15px 12px; border-color: #64788c;
+  border-radius: 48px 54px 45px 51px / 42px 48px 51px 45px; }
+#double { border-style: double; }
+#groove { border-style: groove; }
+#ridge { border-style: ridge; }
+#inset { border-style: inset; }
+#outset { border-style: outset; }
+#mixed { border-style: solid double groove ridge; }
+#narrow-x { border-style: double; border-radius: .25px / 48px; }
+#narrow-y { border-style: ridge; border-radius: 48px / .25px; }
+#sharp-inner { border-style: inset; border-radius: 48px / .25px;
+  border-color: rgba(100,120,140,.7); opacity: .5; }
+#partial-double, #partial-ridge { width: 130px; height: 130px;
+  border-width: 30px; border-radius: 0 130px 0 0; }
+#partial-double { border-style: double; }
+#partial-ridge { border-style: ridge; border-width: 30px 36px 24px 18px; }
+#empty-double, #empty-inset { width: 130px; height: 130px;
+  border-radius: 0 130px 0 0; }
+#empty-double { border-style: double; border-width: 75px 75px 50px 50px; }
+#empty-inset { border-style: inset; border-width: 60px 60px 50px 50px;
+  border-color: rgba(100,120,140,.7); opacity: .5; }
+.clip { width: 110px; height: 170px; overflow: hidden; }
+#alpha { border-style: inset solid outset inset;
+  border-color: rgba(100,120,140,.7); opacity: .5; transform: translate(3.25px,5.5px); }
+</style>
+<main>
+<figure><figcaption>Double</figcaption><div class="sample" id="double"></div></figure>
+<figure><figcaption>Groove</figcaption><div class="sample" id="groove"></div></figure>
+<figure><figcaption>Ridge</figcaption><div class="sample" id="ridge"></div></figure>
+<figure><figcaption>Inset</figcaption><div class="sample" id="inset"></div></figure>
+<figure><figcaption>Outset</figcaption><div class="sample" id="outset"></div></figure>
+<figure><figcaption>Mixed solid and bands</figcaption><div class="sample" id="mixed"></div></figure>
+<figure><figcaption>Narrow horizontal radius</figcaption><div class="sample" id="narrow-x"></div></figure>
+<figure><figcaption>Narrow vertical radius</figcaption><div class="sample" id="narrow-y"></div></figure>
+<figure><figcaption>Sharp translucent inner corners</figcaption><div class="sample" id="sharp-inner"></div></figure>
+<figure><figcaption>Single-corner partial double arcs</figcaption><div class="sample" id="partial-double"></div></figure>
+<figure><figcaption>Unequal-width partial ridge arcs</figcaption><div class="sample" id="partial-ridge"></div></figure>
+<figure><figcaption>Empty curved double interior</figcaption><div class="sample" id="empty-double"></div></figure>
+<figure><figcaption>Empty translucent inset interior</figcaption><div class="sample" id="empty-inset"></div></figure>
+<figure><figcaption>Clipped translucent mixed sides</figcaption><div class="clip"><div class="sample" id="alpha"></div></div></figure>
+</main>

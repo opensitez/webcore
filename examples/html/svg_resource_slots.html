@@ -1,0 +1,19 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<title>SVG resource slots</title>
+<style>
+body { margin: 24px; font-family: sans-serif; }
+.case { display: inline-block; width: 160px; height: 160px; border: 1px solid #999; margin: 12px; }
+</style>
+<svg class="case" viewBox="0 0 100 100">
+  <image href="svg_resource_pixel.svg" width="100" height="100"/>
+</svg>
+<svg class="case" viewBox="0 0 100 100">
+  <defs><filter id="picture" x="0" y="0" width="1" height="1">
+    <feImage href="svg_resource_pixel.svg" preserveAspectRatio="none"/>
+  </filter></defs>
+  <rect width="100" height="100" filter="url(#picture)"/>
+</svg>
+<img class="case" src="svg_resource_outer.svg" alt="Nested SVG image">
+</html>

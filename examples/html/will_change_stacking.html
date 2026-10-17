@@ -1,0 +1,27 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Will-change stacking contexts</title>
+<style>
+body { margin: 24px; font: 16px Arial; }
+.cases { display: flex; flex-wrap: wrap; gap: 24px; }
+.case { width: 100px; }
+.context { position: relative; width: 60px; height: 60px; }
+.high { position: absolute; inset: 0; z-index: 999; background: #d42653; }
+.following { position: relative; z-index: 1; margin-top: -60px; width: 60px; height: 60px; background: #245fc5; }
+#opacity { will-change: opacity; }
+#isolation { will-change: isolation; }
+#blend { will-change: mix-blend-mode; }
+#escaped { will-change: \6f pacity; }
+#zindex { will-change: z-index; }
+#clip { will-change: clip-path; }
+</style>
+<h1>Will-change stacking</h1>
+<div class="cases">
+<div class="case"><p>Opacity</p><div id="opacity" class="context"><div class="high"></div></div><div class="following"></div></div>
+<div class="case"><p>Isolation</p><div id="isolation" class="context"><div class="high"></div></div><div class="following"></div></div>
+<div class="case"><p>Blend mode</p><div id="blend" class="context"><div class="high"></div></div><div class="following"></div></div>
+<div class="case"><p>Escaped name</p><div id="escaped" class="context"><div class="high"></div></div><div class="following"></div></div>
+<div class="case"><p>Z-index</p><div id="zindex" class="context"><div class="high"></div></div><div class="following"></div></div>
+<div class="case"><p>Clip path</p><div id="clip" class="context"><div class="high"></div></div><div class="following"></div></div>
+<div class="case"><p>No hint</p><div id="control" class="context"><div class="high"></div></div><div class="following"></div></div>
+</div>

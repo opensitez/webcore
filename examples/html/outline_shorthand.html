@@ -1,0 +1,28 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<title>Outline Components And Contextual Lengths</title>
+<style>
+html { font-size: 20px; }
+body { margin: 24px; font: 14px/1.5 sans-serif; background: white; color: #24383e; }
+main { display: grid; grid-template-columns: repeat(2, 220px); gap: 28px; padding: 12px; }
+.sample { box-sizing: border-box; width: 220px; min-height: 80px; padding: 14px; border: 1px solid #bbb; border-radius: 8px; }
+#reset { outline: 8px dashed red; outline: 0; }
+#medium { outline: solid; color: #15745a; }
+#relative { font-size: 24px; outline: .25em solid #b02d57; outline-offset: .25rem; }
+#math { font-size: 40px; outline: calc(.1em + 1px) solid #205aa0; outline-offset: calc(.25rem - 2px); }
+#negative { outline: thick solid #925500; outline-offset: -8px; }
+#invalid { outline: 3px solid #23765b; outline: 5px 8px dashed red; }
+#hover { outline: 2px solid currentColor; color: #007581; transition: outline-width .3s, outline-offset .3s, color .3s; }
+#hover:hover { outline-width: .5em; outline-offset: .3em; color: #a42060; }
+</style>
+<main>
+<div id="reset" class="sample">Reset To Zero</div>
+<div id="medium" class="sample">Omitted Width And Color</div>
+<div id="relative" class="sample">Font And Root Units</div>
+<div id="math" class="sample">Mixed Length Math</div>
+<div id="negative" class="sample">Negative Offset</div>
+<div id="invalid" class="sample">Invalid Duplicate Width</div>
+<div id="hover" class="sample">Current Color Transition</div>
+</main>
+</html>

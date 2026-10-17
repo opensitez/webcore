@@ -1,0 +1,57 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Fragment decorations</title>
+  <style>
+    body { margin: 24px; color: #17303a; background: white; font: 18px/36px Arial, sans-serif; }
+    h1 { font-size: 24px; line-height: 32px; }
+    h2 { font-size: 16px; line-height: 24px; margin: 0 0 12px; font-weight: 400; }
+    main { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 32px; max-width: 960px; }
+    .line { width: 230px; max-width: 100%; }
+    .decoration { padding: 3px 12px; border: 2px solid #087e75; border-radius: 10px;
+      background: linear-gradient(90deg, #b4dcd0, #eeb3cb); }
+    .slice { box-decoration-break: slice; -webkit-box-decoration-break: slice; }
+    .clone { box-decoration-break: clone; -webkit-box-decoration-break: clone; }
+    .text { font-size: 32px; line-height: 42px; color: transparent;
+      background: linear-gradient(90deg, #d40b89, #125bee); background-clip: text; }
+    .length { background-image: linear-gradient(90deg, #d40b89 40px, #125bee 280px); }
+    .radial { background-image: radial-gradient(ellipse at left center, #d40b89, #125bee); }
+    .asymmetric { padding-left: 7px; padding-right: 13px; border-left-width: 2px; border-right-width: 3px; }
+    .nested { padding: 1px 4px; border: 1px solid #a53650; background: #f5dce7; }
+    .float { float: left; width: 35px; height: 50px; background: #d6e4ea; }
+    .atomic { display: inline-block; width: 18px; height: 18px; background: #a53650; }
+    @media (max-width: 620px) { main { grid-template-columns: minmax(0, 1fr); } }
+  </style>
+</head>
+<body>
+  <h1>Fragment decorations</h1>
+  <main>
+    <section><h2>Sliced padding, border and background</h2>
+      <div class="line"><span class="decoration slice" id="slice-box">One two three four five six seven eight nine.</span></div></section>
+    <section><h2>Cloned padding, border and background</h2>
+      <div class="line"><span class="decoration clone" id="clone-box">One two three four five six seven eight nine.</span></div></section>
+    <section><h2>Sliced text gradient</h2>
+      <div class="line"><span class="text slice" id="slice-text">Wrapped gradient continues.</span></div></section>
+    <section><h2>Cloned text gradient</h2>
+      <div class="line"><span class="text clone" id="clone-text">Wrapped gradient continues.</span></div></section>
+    <section><h2>RTL sliced text gradient</h2>
+      <div class="line" dir="rtl"><span class="text slice" id="rtl-text" lang="ar">نص متدرج يمتد عبر عدة أسطر</span></div></section>
+    <section><h2>RTL cloned borders and padding</h2>
+      <div class="line" dir="rtl"><span class="decoration clone" id="rtl-clone" lang="ar">نص محاط بحدود يمتد عبر عدة أسطر</span></div></section>
+    <section><h2>Length-based stops on a sliced strip</h2>
+      <div class="line"><span class="text length slice" id="length-stops">Length stops across wrapped text.</span></div></section>
+    <section><h2>Radial gradient on a sliced strip</h2>
+      <div class="line"><span class="text radial slice" id="radial-text">Radial stops across wrapped text.</span></div></section>
+    <section><h2>Asymmetric cloned edges</h2>
+      <div class="line"><span class="decoration clone asymmetric" id="asymmetric-clone">One two three four five six seven eight nine.</span></div></section>
+    <section><h2>Nested clones and forced break</h2>
+      <div class="line"><span class="decoration clone" id="nested-clone">One <span class="nested clone" id="nested-inner">two three<br>four five six</span> seven eight.</span></div></section>
+    <section><h2>Cloned edges beside a float</h2>
+      <div class="line"><i class="float"></i><span class="decoration clone" id="float-clone">One two <i class="atomic"></i> three four five six seven eight.</span></div></section>
+    <section><h2>Asymmetric RTL cloned edges</h2>
+      <div class="line" dir="rtl"><span class="decoration clone asymmetric" id="rtl-asymmetric-clone" lang="ar">نص محاط بحدود يمتد عبر عدة أسطر</span></div></section>
+  </main>
+</body>
+</html>

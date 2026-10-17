@@ -1,0 +1,38 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Grid Template Areas</title>
+<style>
+  body { margin: 24px; color: #172026; background: white; font: 16px/1.5 sans-serif; }
+  h1 { font-size: 24px; }
+  h2 { margin: 20px 0 6px; font-size: 16px; }
+  .sample { display: grid; width: 600px; max-width: 100%; gap: 8px; background: #edf0f3; }
+  .sample > div { padding: 8px; box-sizing: border-box; background: #c5e8e2; }
+  #areas { height: 160px;
+    grid-template: [top] "header header" 40px [middle] "nav main" minmax(60px, 1fr) [bottom]
+      / [left] 120px [center] minmax(0, 1fr) [right]; }
+  #areas .header { grid-area: header; background: #183d65; color: white; }
+  #areas .nav { grid-area: nav; }
+  #areas .main { grid-area: main; background: #eedb9f; }
+  #dots { grid-template: "left...right" 40px / 80px 20px minmax(0, 1fr); }
+  #dots .left { grid-area: left; }
+  #dots .right { grid-area: right; background: #eedb9f; }
+  #fallback { grid-template: "a a" 40px / 1fr 1fr;
+    grid-template: "a a" "a b" / 1fr 1fr; }
+  #fallback > div { grid-area: a; }
+  #math { --row: calc(60px / 2); grid-template: "a b" var(--row) / 100px 1fr; }
+  #math .a { grid-area: a; }
+  #math .b { grid-area: b; background: #eedb9f; }
+  @media (max-width: 600px) {
+    #areas { height: 230px;
+      grid-template: "header" 40px "nav" 50px "main" minmax(60px, 1fr) / minmax(0, 1fr); }
+  }
+</style>
+<h1>Grid Template Areas</h1>
+<h2>Named Lines And Quoted Areas</h2>
+<div class="sample" id="areas"><div class="header">Header</div><div class="nav">Navigation</div><div class="main">Main</div></div>
+<h2>Compact Null-Cell Token</h2>
+<div class="sample" id="dots"><div class="left">Left</div><div class="right">Right</div></div>
+<h2>Nonrectangular Declaration Fallback</h2>
+<div class="sample" id="fallback"><div>Retained area</div></div>
+<h2>Substituted Row Calculation</h2>
+<div class="sample" id="math"><div class="a">First</div><div class="b">Second</div></div>

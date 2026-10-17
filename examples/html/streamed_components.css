@@ -1,0 +1,8 @@
+body { margin:20px; font:16px/24px sans-serif; }
+.case { margin:8px 0; padding:12px; width:420px; color:white; background:gray; }
+#url-braces { --opaque:url(a};{b); background:green; }
+#bad-url { --opaque:url(a"};{b); background:green; }
+#escaped-url { --opaque:u\72l(a\);{b); background:green; }
+#components { --opaque:fn({a;b},[c;d]); background:green; }
+#dimensions { --opaque:1.2e+3url("};{b"); background:green; }
+#later { background:green; }

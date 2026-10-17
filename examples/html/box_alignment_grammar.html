@@ -1,0 +1,96 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Box alignment grammar</title>
+<style>
+  body { margin: 24px; background: white; color: #20252a; font: 14px sans-serif; }
+  h1 { margin: 0 0 24px; font-size: 22px; }
+  .case { display: inline-block; vertical-align: top; width: 212px; margin: 0 20px 28px 0; }
+  .case h2 { margin: 0 0 12px; font-size: 14px; line-height: 20px; }
+  .stage { display: grid; width: 160px; height: 64px; grid-template-columns: 160px; grid-template-rows: 64px; overflow: hidden; outline: 1px solid #20252a; }
+  .subject { width: 200px; height: 90px; background: #187d70; color: white; }
+  .origin { display: block; width: 16px; height: 16px; background: #c44262; }
+  .caption { display: block; margin: 8px; white-space: nowrap; }
+  #safe-reference { align-items: safe center; justify-items: safe center; }
+  #safe-items { place-items: safe center; }
+  #plain-reference { place-items: center; }
+  #safe-then-plain { place-items: safe center; align-items: center; justify-items: center; }
+  #invalid-place { place-items: safe center; place-items: center safe stretch; }
+  #invalid-longhands { place-items: safe center; align-items: auto; justify-items: safe stretch; }
+  #safe-self > .subject { place-self: safe center; }
+  #safe-content { grid-template-columns: 200px; grid-template-rows: 90px; place-content: safe center; }
+  #baseline-default { grid-template-columns: 60px; grid-template-rows: 40px; place-content: first baseline; }
+  #baseline-default > .subject { width: 60px; height: 40px; }
+  #safe-end { align-items: safe end; }
+  #unsafe-override { align-items: safe center; }
+  #unsafe-override > .subject { align-self: unsafe center; }
+  #auto-margins > .subject { height:40px; align-self:end; margin-block:auto; }
+  #safe-subgrid { align-items:safe center; }
+  #safe-subgrid > .subject { display:grid; grid-template-columns:subgrid; }
+  .row-subgrid { display:grid; grid-template-rows:subgrid; align-items:safe center; }
+  #safe-positioned { position:relative; }
+  #safe-positioned > .subject { position:absolute; place-self:safe center; }
+</style>
+<h1>Box alignment grammar</h1>
+<section class="case">
+  <h2>Safe longhand reference</h2>
+  <div class="stage" id="safe-reference"><div class="subject"><span class="origin"></span><span class="caption">Safe center</span></div></div>
+</section>
+<section class="case">
+  <h2>place-items: safe center</h2>
+  <div class="stage" id="safe-items"><div class="subject"><span class="origin"></span><span class="caption">Safe center</span></div></div>
+</section>
+<section class="case">
+  <h2>Plain center reference</h2>
+  <div class="stage" id="plain-reference"><div class="subject"><span class="origin"></span><span class="caption">Plain center</span></div></div>
+</section>
+<section class="case">
+  <h2>Safe then plain longhands</h2>
+  <div class="stage" id="safe-then-plain"><div class="subject"><span class="origin"></span><span class="caption">Plain center</span></div></div>
+</section>
+<section class="case">
+  <h2>Invalid later place-items</h2>
+  <div class="stage" id="invalid-place"><div class="subject"><span class="origin"></span><span class="caption">Safe center</span></div></div>
+</section>
+<section class="case">
+  <h2>Invalid later longhands</h2>
+  <div class="stage" id="invalid-longhands"><div class="subject"><span class="origin"></span><span class="caption">Safe center</span></div></div>
+</section>
+<section class="case">
+  <h2>place-self: safe center</h2>
+  <div class="stage" id="safe-self"><div class="subject"><span class="origin"></span><span class="caption">Safe center</span></div></div>
+</section>
+<section class="case">
+  <h2>place-content: safe center</h2>
+  <div class="stage" id="safe-content"><div class="subject"><span class="origin"></span><span class="caption">Safe center</span></div></div>
+</section>
+<section class="case">
+  <h2>First baseline / default start</h2>
+  <div class="stage" id="baseline-default"><div class="subject"><span class="origin"></span></div></div>
+</section>
+<section class="case">
+  <h2>Safe end overflow</h2>
+  <div class="stage" id="safe-end"><div class="subject"><span class="origin"></span><span class="caption">Safe end</span></div></div>
+</section>
+<section class="case">
+  <h2>Explicit unsafe override</h2>
+  <div class="stage" id="unsafe-override"><div class="subject"><span class="origin"></span><span class="caption">Unsafe center</span></div></div>
+</section>
+<section class="case">
+  <h2>Auto block margins</h2>
+  <div class="stage" id="auto-margins"><div class="subject"><span class="origin"></span><span class="caption">Auto margins</span></div></div>
+</section>
+<section class="case">
+  <h2>Oversized column subgrid</h2>
+  <div class="stage" id="safe-subgrid"><div class="subject"><span class="origin"></span><span class="caption">Safe center</span></div></div>
+</section>
+<section class="case">
+  <h2>Inherited subgrid row</h2>
+  <div class="stage"><div class="row-subgrid"><div class="subject"><span class="origin"></span><span class="caption">Safe center</span></div></div></div>
+</section>
+<section class="case">
+  <h2>Positioned safe center</h2>
+  <div class="stage" id="safe-positioned"><div class="subject"><span class="origin"></span><span class="caption">Safe center</span></div></div>
+</section>
+</html>

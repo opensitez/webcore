@@ -1,0 +1,52 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>CSS-token gradient functions</title>
+<style>
+body { margin: 12px; font: 14px/20px sans-serif; }
+main { display: grid; grid-template-columns: repeat(3, 160px); gap: 12px; }
+.case { width: 160px; height: 100px; background: lime; }
+#linear { background-image: l\69 near-gradient(red, blue); }
+#radial { background-image: r\61 dial-gradient(red, blue); }
+#shorthand { background: l\69 near-gradient(to right, red, blue) no-repeat center / 80% 80%; }
+#comment { background: linear-gradient(red calc(0% /* ) , */ + 0%), blue); }
+#invalid { background-image: linear-gradient(red, blue) extra; }
+#zero-angle { background-image:linear-gradient(0, red, blue); }
+#math-angle { background-image:linear-gradient(calc(1turn / 8), red, blue); }
+#escaped-direction { background-image:linear-gradient(t\6f  r\69ght, red, blue); }
+#radial-keywords { background-image:radial-gradient(c\69 rcle a\74  r\69 ght t\6f p, red, blue); }
+#radial-length { background-image:radial-gradient(circle calc(2em + 10px), red, blue); }
+#radial-invalid { background-image:linear-gradient(90deg, red, blue); background-image:radial-gradient(circle calc(0% + 10px), red, blue); }
+#conic-math { background-image:conic-gradient(from 0, red calc(10% + 36deg), blue max(50%, 270deg)); }
+#conic-escaped { background-image:conic-gradient(fr\6f m calc(1turn / 4) a\74  center, r\65 d c\61lc(10% + 36deg), blue max(50%, 270deg)); }
+#escaped-color { background-image:radial-gradient(r\65 d 10%, blue); }
+#conic-invalid { background-image:linear-gradient(90deg, red, blue); background-image:conic-gradient(at center from 45deg, red, blue); }
+#conic-percent { background-image:conic-gradient(red calc(10% + 10%), blue 75%); }
+#conic-mixed-units { background-image:conic-gradient(from 90deg, red 20%, blue 270deg); }
+#conic-hint { background-image:conic-gradient(red 10deg, 90deg, blue 300deg); }
+#conic-two-position { background-image:conic-gradient(red 10deg 50%, blue 300deg); }
+@supports (background-image: l\69 near-gradient(red, blue)) {
+  #supports { background-image: linear-gradient(to right, red, blue); }
+}
+</style>
+<main>
+<div class="case" id="linear">Escaped linear</div>
+<div class="case" id="radial">Escaped radial</div>
+<div class="case" id="shorthand">Shorthand</div>
+<div class="case" id="comment">Comment delimiters</div>
+<div class="case" id="invalid">Invalid suffix</div>
+<div class="case" id="supports">Supports escaped name</div>
+<div class="case" id="zero-angle">Unitless zero angle</div>
+<div class="case" id="math-angle">Typed angle math</div>
+<div class="case" id="escaped-direction">Escaped direction</div>
+<div class="case" id="radial-keywords">Escaped radial descriptor</div>
+<div class="case" id="radial-length">Contextual circle radius</div>
+<div class="case" id="radial-invalid">Invalid circle preserves image</div>
+<div class="case" id="conic-math">Angle-percentage math</div>
+<div class="case" id="conic-escaped">Escaped conic descriptor</div>
+<div class="case" id="escaped-color">Escaped stop color</div>
+<div class="case" id="conic-invalid">Invalid conic order</div>
+<div class="case" id="conic-percent">Percentage math type</div>
+<div class="case" id="conic-mixed-units">Mixed stop units</div>
+<div class="case" id="conic-hint">Angular transition hint</div>
+<div class="case" id="conic-two-position">Two-position angular stop</div>
+</main>

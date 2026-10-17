@@ -1,0 +1,23 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Signed inline margins</title>
+<style>
+body { margin:48px; font:16px/20px Arial; }
+.row { width:200px; margin:24px 0; outline:1px solid #555; }
+.rtl { direction:rtl; }
+.negative { display:inline-block; width:40px; height:10px; margin:0 -30px; background:#c43b45; }
+.next { display:inline-block; width:10px; height:10px; background:#237bb5; }
+.flex .negative { display:inline-flex; }
+.grid .negative { display:inline-grid; }
+a { color:#17683b; background:#d5eedb; }
+</style>
+<h1>Signed inline margins</h1>
+<div class="row"><span class="negative"></span><span class="next"></span></div>
+<div class="row rtl"><span class="negative"></span><span class="next"></span></div>
+<div class="row rtl"><span class="next"></span><span class="negative"></span></div>
+<div class="row flex"><span class="negative"></span><span class="next"></span></div>
+<div class="row grid rtl"><span class="next"></span><span class="negative"></span></div>
+<div class="row"><span class="negative"></span><a href="#target">X</a></div>
+<div class="row rtl"><span class="negative"></span><a href="#target">X</a></div>
+<div class="row rtl"><a href="#target">X</a><span class="negative"></span></div>
+<div id="target">Target</div>

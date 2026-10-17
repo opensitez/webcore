@@ -1,0 +1,29 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Supports function tokens</title>
+<style>
+body { margin: 20px; }
+p { width: 200px; padding: 10px; color: black; }
+@supports sel\65 ctor(p) { #escaped { color: green; } }
+@supports font\2d format(woff2) { #format { color: green; } }
+@supports selector (p) { #spaced { color: red; } }
+@supports (selector (p)) { #enclosed { color: red; } }
+@supports n\6f t (display: unsupported) { #negated { color: green; } }
+@supports (display: block) a\6e d (color: red) { #conjunction { color: green; } }
+@supports (display: unsupported) \6f r (color: red) { #disjunction { color: green; } }
+@supports font-format(woff\32 ) { #format-argument { color: green; } }
+@supports font-tech(var\69 ations) { #tech-argument { color: green; } }
+@supports font-format("woff2") { #quoted-format { color: red; } }
+@supports font-tech(variations-opentype) { #tech-alias { color: red; } }
+</style>
+<p id="escaped">Escaped selector</p>
+<p id="format">Escaped font format</p>
+<p id="spaced">Separated identifier</p>
+<p id="enclosed">General enclosed</p>
+<p id="negated">Escaped negation</p>
+<p id="conjunction">Escaped conjunction</p>
+<p id="disjunction">Escaped disjunction</p>
+<p id="format-argument">Escaped format argument</p>
+<p id="tech-argument">Escaped technology argument</p>
+<p id="quoted-format">Quoted format</p>
+<p id="tech-alias">Source-only alias</p>

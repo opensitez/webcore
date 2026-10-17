@@ -1,0 +1,24 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<title>Automatic quotation languages</title>
+<style>
+body { font: 20px Arial, sans-serif; margin: 24px; }
+section { margin-bottom: 24px; }
+q::before { content: open-quote; }
+q::after { content: close-quote; }
+.explicit { quotes: "[" "]" "{" "}"; }
+</style>
+<section id="english" lang="en"><q>English <q>nested <q>deep</q></q></q></section>
+<section id="german" lang="de"><q>Deutsch <q>nested</q></q></section>
+<section id="swiss" lang="de-CH"><q>Swiss <q>nested</q></q></section>
+<section id="french" lang="fr"><q>French <q>nested</q></q></section>
+<section id="japanese" lang="ja"><q>Japanese <q>nested</q></q></section>
+<section id="mixed" lang="de"><q>German <q lang="ja">Japanese</q></q></section>
+<section id="empty" lang="de"><q lang="">Unknown language</q></section>
+<section id="explicit" lang="ja" class="explicit"><q>Explicit <q>nested</q></q></section>
+<section id="hebrew-alias" lang="iw"><q>Hebrew alias <q>nested</q></q></section>
+<section id="hebrew-reference" lang="he"><q>Hebrew preferred <q>nested</q></q></section>
+<section id="romanian-alias" lang="mo-MD"><q>Romanian alias <q>nested</q></q></section>
+<section id="romanian-reference" lang="ro-MD"><q>Romanian preferred <q>nested</q></q></section>
+</html>

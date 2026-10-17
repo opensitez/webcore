@@ -1,0 +1,21 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Attribute tokens</title>
+<style>
+body { margin:24px; font:1rem sans-serif; }
+.sample { margin:12px 0; padding:12px; background:#ffe4e4; border:3px solid #b32323; }
+[data-label="a~=b"], [data-label="say\"hi"], [data-\6c abel=\66 oo],
+[data-label="FOO"\69], [data-label/* ] ' */~=bar] {
+  background:#d8f5df; border-color:#147b39;
+}
+[data-label="a~=b" bogus], .sample { background:#b32323; }
+[data-label~/**/="a~=b"], .sample { background:black; }
+@supports selector([data-label="a~=b"]) { #operators { color:#147b39; } }
+@supports selector([data-label="a~=b" extra]) { .sample { background:black; } }
+</style>
+<h1>Attribute tokens</h1>
+<div id="operators" class="sample" data-label="a~=b">Quoted operator</div>
+<div id="quote" class="sample" data-label='say"hi'>Escaped quote</div>
+<div id="identifier" class="sample" data-label="foo">Escaped identifier</div>
+<div id="flag" class="sample" data-label="FoO">Escaped case flag</div>
+<div id="comments" class="sample" data-label="bar baz">Comments between tokens</div>

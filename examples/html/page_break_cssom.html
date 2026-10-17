@@ -1,0 +1,22 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<title>Page Break CSSOM</title>
+<style>
+body { margin:20px; font:16px sans-serif; color:#17232c; background:white }
+h1 { font-size:24px }
+h2 { font-size:16px; margin:20px 0 8px }
+.columns { width:200px; columns:2; column-fill:auto; column-gap:0 }
+.columns > div { height:20px; background:#a6ded1 }
+.columns > div + div { background:#bed7ef }
+</style>
+<h1>Page Break CSSOM</h1>
+<h2>Legacy Page Break</h2>
+<div class="columns"><div>A</div><div id="legacy" style="page-break-before:always">B</div></div>
+<h2>Important Alias With Later Modern Declaration</h2>
+<div class="columns"><div>A</div><div id="important" style="page-break-before:always!important;break-before:column">B</div></div>
+<h2>Pending Legacy Variable</h2>
+<div class="columns"><div>A</div><div id="pending" style="--kind:always;page-break-before:var(--kind)">B</div></div>
+<h2>Mutable Modern Column Break</h2>
+<div class="columns"><div>A</div><div id="mutable" style="break-before:column">B</div></div>
+</html>

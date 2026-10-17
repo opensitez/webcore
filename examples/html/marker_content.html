@@ -1,0 +1,25 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Marker content</title>
+<style>
+  body { margin: 24px; font: 18px/1.5 sans-serif; }
+  li { margin-block: 8px; }
+  #none::marker { content: none; }
+  #empty::marker { content: ""; }
+  #label::marker { content: "label "; text-transform: uppercase; color: teal; }
+  #attribute::marker { content: attr(data-label) " "; color: crimson; }
+  #counter::marker { content: "[" counter(list-item) "] "; }
+  #alpha { list-style-type: lower-alpha; }
+  #alpha::marker { text-transform: uppercase; }
+  #alternative::marker { content: "badge " / "accessible badge"; }
+</style>
+<ol>
+  <li>Normal automatic marker</li>
+  <li id="none">No generated marker</li>
+  <li id="empty">Empty generated marker</li>
+  <li id="label">Transformed custom marker</li>
+  <li id="attribute" data-label="Attribute">Originating-element attribute</li>
+  <li id="counter">Automatic list-item counter</li>
+  <li id="alpha">Transformed alphabetic marker</li>
+  <li id="alternative">Alternate accessible text is not painted</li>
+</ol>

@@ -1,0 +1,27 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<title>Japanese predefined counter catalogue</title>
+<style>
+body { margin:24px; font:20px/32px Arial,sans-serif; }
+h1 { font-size:26px; line-height:36px; }
+ol { list-style-position:inside; padding:0; margin:0 0 12px; }
+.informal { list-style-type:japanese-informal; }
+.formal { list-style-type:japanese-formal; }
+@counter-style inherited { system:extends japanese-formal; prefix:"["; suffix:"] "; }
+#inherited { list-style-type:inherited; }
+#generated { counter-reset:n -10; margin:0; }
+#generated::before { content:counter(n,japanese-informal) " / " counter(n,japanese-formal) " "; }
+</style>
+<h1>Japanese predefined counter catalogue</h1>
+<ol class="case informal" start="1111"><li id="informal">Informal</li></ol>
+<ol class="case formal" start="1111"><li id="formal">Formal</li></ol>
+<ol class="case informal" start="0"><li id="zero-informal">Informal zero</li></ol>
+<ol class="case formal" start="0"><li id="zero-formal">Formal zero</li></ol>
+<ol class="case informal" start="-10"><li id="negative">Negative</li></ol>
+<ol class="case formal" start="9999"><li id="boundary">Range boundary</li></ol>
+<ol class="case informal" start="10000"><li id="fallback">CJK decimal fallback</li></ol>
+<ol class="case formal" start="-10000"><li id="negative-fallback">Decimal fallback through CJK</li></ol>
+<ol class="case" id="inherited" start="10"><li>Inherited formal algorithm</li></ol>
+<p class="case" id="generated">Generated representations</p>
+</html>

@@ -1,0 +1,24 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Calculated integer range limits</title>
+<style>
+body { margin: 20px; font: 16px sans-serif; color: #222; background: white; }
+.case { width: 100px; height: 20px; margin: 12px 0; background: #008577; order: 7; z-index: 7; }
+#positive { order: calc(infinity); z-index: calc(infinity); }
+#negative { order: calc(-infinity); z-index: calc(-infinity); }
+#divide { order: calc(1 / 0); z-index: calc(1 / 0); }
+#overflow { order: calc(1e38 * 1e38); z-index: calc(1e38 * 1e38); }
+#bounded { order: min(infinity, 7.5); z-index: max(-infinity, -1.5); }
+#nan { order: calc(infinity / infinity); z-index: calc(infinity - infinity); }
+#restricted { widows: 7; orphans: 7; widows: calc(infinity); orphans: calc(-infinity); }
+#invalid { order: calc(infinity * 1px); z-index: infinity; background: #9d2850; }
+</style>
+<h1>Calculated integer range limits</h1>
+<div id="positive" class="case"></div>
+<div id="negative" class="case"></div>
+<div id="divide" class="case"></div>
+<div id="overflow" class="case"></div>
+<div id="bounded" class="case"></div>
+<div id="nan" class="case"></div>
+<div id="restricted" class="case"></div>
+<div id="invalid" class="case"></div>

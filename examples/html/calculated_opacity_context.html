@@ -1,0 +1,33 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Calculated opacity contexts</title>
+  <style>
+    html { font-size: 20px; }
+    body { margin: 24px; color: #192e39; background: white; font: 20px system-ui; }
+    h1 { font-size: 24px; }
+    .row { display: flex; align-items: center; gap: 16px; margin: 12px 0; }
+    .sample { width: 96px; height: 32px; background: #087f75; flex: none; }
+    #em { font-size: 20px; opacity: calc(1em / 100px); }
+    #rem { font-size: 10px; opacity: calc(1rem / 100px); }
+    #viewport { opacity: calc(1vw / 100px); }
+    #percentage { opacity: calc((1em / 1px) * 1%); }
+    #limited { opacity: calc(1em / 1px); }
+    #hover { font-size: 20px; opacity: calc(1em / 100px); }
+    #hover:hover { font-size: 40px; }
+    #container { container-type: size; width: 200px; height: 56px; }
+    #query { opacity: calc(1cqw / 10px); }
+  </style>
+</head>
+<body>
+  <h1>Calculated opacity contexts</h1>
+  <div class="row"><div class="sample" id="em"></div><span>Element font</span></div>
+  <div class="row"><div class="sample" id="rem"></div><span>Root font</span></div>
+  <div class="row"><div class="sample" id="viewport"></div><span>Viewport</span></div>
+  <div class="row"><div class="sample" id="percentage"></div><span>Typed percentage calculation</span></div>
+  <div class="row"><div class="sample" id="limited"></div><span>Final range limit</span></div>
+  <div class="row"><div class="sample" id="hover"></div><span>Hover font change</span></div>
+  <div id="container"><div class="sample" id="query"></div></div>
+</body>
+</html>

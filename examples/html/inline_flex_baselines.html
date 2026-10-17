@@ -1,0 +1,19 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<title>Inline Flex Baselines</title>
+<style>
+body { margin: 0; font: 16px/20px monospace; }
+.row { width: 400px; margin-bottom: 4px; background: #eee; }
+.flex { display: inline-flex; background: #cfc; }
+.flex > div { height: 20px; }
+button { display: block; padding: 0; border: 0; font: 16px/24px sans-serif; }
+.inner { display: inline-flex; align-items: center; justify-content: center;
+  box-sizing: border-box; width: 40px; height: 40px; font: 12px/15px sans-serif;
+  border-radius: 50%; background: #111; color: white; }
+.icon { width: 24px; height: 24px; fill: currentColor; }
+</style>
+<div id="empty-row" class="row"><div id="empty-flex" class="flex"><div style="width:60px"></div><div style="width:40px"></div></div></div>
+<button id="button"><span class="inner"><svg id="icon" class="icon" viewBox="0 0 24 24"><path d="M4 4L20 12L4 20Z"/></svg></span></button>
+<div id="text-row" class="row"><div id="text-flex" class="flex"><div>First</div><div>Second</div></div></div>
+</html>

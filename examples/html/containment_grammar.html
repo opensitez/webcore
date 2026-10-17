@@ -1,0 +1,70 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Containment sizing grammar</title>
+<style>
+body { margin: 24px; font: 16px Arial, sans-serif; }
+.sample { display: inline-block; content-visibility: hidden; contain-intrinsic-size: 80px 60px; background: #287c8a; margin-right: 12px; }
+#relative { contain-intrinsic-size: -2em; }
+#unitless { contain-intrinsic-size: 12; }
+#incomplete { contain-intrinsic-size: 80px auto; }
+#variable { --size: auto calc(50px + 30px) auto 60px; contain-intrinsic-size: var(--size); }
+#pair { contain-intrinsic-size: auto 80px auto 60px; }
+#escaped { contain-intrinsic-size: \61 uto 80\70 x \61 uto 60px; }
+@supports (contain-intrinsic-size: auto auto) { .sample { contain-intrinsic-size: 180px; } }
+@supports (contain-intrinsic-size: auto none) { #pair { background: #8a287c; } }
+.longhand { display: block; margin-top: 12px; content-visibility: hidden; contain-intrinsic-size: 80px 60px; background: #287c8a; }
+#horizontal-logical { contain-intrinsic-width: 100px; contain-intrinsic-inline-size: auto 80px; }
+#vertical-logical { contain-intrinsic-block-size: 80px; contain-intrinsic-inline-size: auto 60px; writing-mode: vertical-rl; }
+#vertical-physical { contain-intrinsic-inline-size: auto 40px; contain-intrinsic-height: 60px; writing-mode: vertical-lr; }
+#shorthand-reset { contain-intrinsic-inline-size: auto 30px; contain-intrinsic-size: 80px 60px; }
+#invalid-longhand { contain-intrinsic-inline-size: auto 80px; contain-intrinsic-width: -2em; }
+.context { width: 180px; margin: 10px 0; background: #ccc; }
+.context > div { height: 20px; margin: 40px 0 30px; background: #287c8a; }
+#layout-context { contain: layout; }
+#paint-context { contain: paint; }
+#auto-context { content-visibility: auto; }
+#query-context { container-type: inline-size; }
+.limit { display: inline-block; content-visibility: hidden; contain-intrinsic-size: 80px 60px; background: #287c8a; margin: 10px; }
+#minimum-limit { min-width: 100px; min-height: 80px; }
+#maximum-limit { max-width: 50px; max-height: 40px; }
+#conflicting-limit { min-width: 100px; max-width: 50px; min-height: 80px; max-height: 40px; }
+#border-box-limit { box-sizing: border-box; padding: 10px; border: 5px solid; min-width: 100px; max-width: 50px; min-height: 80px; max-height: 40px; }
+#percentage-parent { width: 400px; height: 200px; background: #ccc; }
+#percentage-limit { margin: 0; min-width: 50%; min-height: 50%; }
+.eligibility { content-visibility: hidden; }
+#eligibility-table { width: 220px; border-spacing: 0; }
+#eligibility-table td { padding: 8px; }
+.intrinsic-case { display: inline-block; width: min-content; margin: 8px; background: #ddd; }
+.size-eligibility { contain: size; contain-intrinsic-size: 5px; }
+.inline-size-eligibility { contain: inline-size; contain-intrinsic-size: 5px; }
+.intrinsic-table { width: max-content; border-spacing: 0; }
+</style>
+<div id="relative" class="sample"></div>
+<div id="unitless" class="sample"></div>
+<div id="incomplete" class="sample"></div>
+<div id="variable" class="sample"></div>
+<div id="pair" class="sample"></div>
+<div id="escaped" class="sample"></div>
+<div id="horizontal-logical" class="longhand"></div>
+<div id="vertical-logical" class="longhand"></div>
+<div id="vertical-physical" class="longhand"></div>
+<div id="shorthand-reset" class="longhand"></div>
+<div id="invalid-longhand" class="longhand"></div>
+<div id="layout-context" class="context"><div></div></div>
+<div id="paint-context" class="context"><div></div></div>
+<div id="auto-context" class="context"><div></div></div>
+<div id="query-context" class="context"><div></div></div>
+<div id="minimum-limit" class="limit"></div>
+<div id="maximum-limit" class="limit"></div>
+<div id="conflicting-limit" class="limit"></div>
+<div id="border-box-limit" class="limit"></div>
+<div id="percentage-parent"><div id="percentage-limit" class="limit"></div></div>
+<div id="eligibility-inline"><span class="eligibility"><a href="#eligibility-inline">Visible inline text</a></span></div>
+<table id="eligibility-table" class="eligibility"><tbody class="eligibility"><tr class="eligibility"><td class="eligibility"><a href="#eligibility-table">Visible table text</a></td></tr></tbody></table>
+<div id="eligibility-contents" class="eligibility" style="display:contents"><a href="#eligibility-contents">Visible boxless contents</a></div>
+<div id="intrinsic-inline-control" class="intrinsic-case"><span>UnbrokenContent</span></div>
+<div id="intrinsic-inline-size" class="intrinsic-case"><span class="size-eligibility">UnbrokenContent</span></div>
+<div id="intrinsic-inline-inline-size" class="intrinsic-case"><span class="inline-size-eligibility">UnbrokenContent</span></div>
+<table id="intrinsic-table-control" class="intrinsic-table"><tr><td>UnbrokenContent</td></tr></table>
+<table id="intrinsic-table-size" class="intrinsic-table size-eligibility"><tr><td>UnbrokenContent</td></tr></table>
+<table id="intrinsic-table-inline-size" class="intrinsic-table inline-size-eligibility"><tr><td>UnbrokenContent</td></tr></table>

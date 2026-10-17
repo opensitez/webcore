@@ -1,0 +1,41 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Positioned flex axes</title>
+<style>
+body { margin:24px; font:14px/20px Arial; }
+h1 { font:bold 20px/28px Arial; }
+.cases { display:grid; grid-template-columns:repeat(4,190px); gap:24px; }
+.case { padding-left:40px; min-height:170px; }
+.box { position:relative; display:flex; justify-content:center; align-items:center; width:120px; height:80px; padding:7px; border:3px solid #526474; background:#e8eef2; }
+.child { position:absolute; width:20px; height:20px; background:#235bc4; }
+.rl { writing-mode:vertical-rl; }
+.rtl { direction:rtl; }
+.column { flex-direction:column; }
+.large { justify-content:flex-start; }
+.large > .child { width:160px; height:100px; background:#235bc4b3; }
+.safe { align-items:safe center; }
+.selfsafe > .child { align-self:safe center; }
+.selfunsafe > .child { align-self:unsafe center; }
+.live > .child { align-self:unsafe center; }
+.live:hover > .child { align-self:safe center; }
+</style>
+<h1>Independent static axes</h1>
+<div class="cases">
+<div class="case"><p>Horizontal explicit left</p><div id="left" class="box"><div class="child" style="left:22px"></div></div></div>
+<div class="case"><p>Horizontal explicit top</p><div id="top" class="box"><div class="child" style="top:12px"></div></div></div>
+<div class="case"><p>Vertical explicit left</p><div id="vleft" class="box rl"><div class="child" style="left:22px"></div></div></div>
+<div class="case"><p>Vertical explicit top</p><div id="vtop" class="box rl"><div class="child" style="top:12px"></div></div></div>
+<div class="case"><p>Explicit horizontal axis, auto margins</p><div id="hmargin" class="box rl"><div class="child" style="left:22px;right:18px;margin:auto"></div></div></div>
+<div class="case"><p>Explicit vertical axis, auto margins</p><div id="vmargin" class="box rl"><div class="child" style="top:12px;bottom:14px;margin:auto"></div></div></div>
+</div>
+<h1>Safe cross-axis alignment</h1>
+<div class="cases">
+<div class="case"><p>Horizontal unsafe center</p><div id="hunsafe" class="box large"><div class="child"></div></div></div>
+<div class="case"><p>Horizontal safe center</p><div id="hsafe" class="box large safe"><div class="child"></div></div></div>
+<div class="case"><p>Vertical unsafe center</p><div id="vunsafe" class="box large rl"><div class="child"></div></div></div>
+<div class="case"><p>Vertical safe center</p><div id="vsafe" class="box large rl safe"><div class="child"></div></div></div>
+<div class="case"><p>RTL column self safe</p><div id="selfsafe" class="box large rtl column selfsafe"><div class="child"></div></div></div>
+<div class="case"><p>RTL column self unsafe overrides parent</p><div id="selfunsafe" class="box large rtl column safe selfunsafe"><div class="child"></div></div></div>
+<div class="case"><p>Horizontal safe center on hover</p><div id="live" class="box large live"><div class="child"></div></div></div>
+<div class="case"><p>Vertical safe center on hover</p><div id="vlive" class="box large rl live"><div class="child"></div></div></div>
+</div>

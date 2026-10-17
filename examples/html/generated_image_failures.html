@@ -1,0 +1,23 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<title>CSS Image Failure States</title>
+<style>
+  body { margin: 24px; font: 16px/1.5 Arial, sans-serif; color: #17212b; background: white; }
+  h1 { font-size: 24px; }
+  section { padding: 16px 0; border-bottom: 1px solid #c4cbd2; }
+  h2 { font-size: 16px; margin: 0 0 8px; }
+  .replacement { content: url("data:image/png;base64,AAAA"); width: 64px; height: 32px; border: 1px solid #157c69; }
+  .empty { content: url(""); }
+  .generated::before { content: url("data:image/png;base64,AAAA"); }
+  .mixed::before { content: "Before " url("data:image/png;base64,AAAA") " after"; }
+  .restore:hover { content: normal; }
+</style>
+<h1>CSS Image Failure States</h1>
+<section><h2>HTML image failure</h2><img src="data:image/png;base64,AAAA" alt="HTML alternative"></section>
+<section><h2>CSS replacement failure</h2><img class="replacement" alt="Suppressed HTML alternative"></section>
+<section><h2>Empty replacement</h2><img class="replacement empty" alt="Suppressed HTML alternative"></section>
+<section><h2>Generated replacement</h2><span class="generated">Original element text</span></section>
+<section><h2>Mixed generated content</h2><span class="mixed">Original element text</span></section>
+<section><h2>Restore on hover</h2><img class="replacement restore" alt="Restored HTML alternative" src="data:image/png;base64,AAAA"></section>
+</html>

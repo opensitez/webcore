@@ -1,0 +1,48 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<title>List shorthand grammar</title>
+<style>
+body { margin:24px; font:16px/24px Arial, sans-serif; }
+ul, ol { padding:0; margin:0 0 24px; }
+#before { list-style:none disc inside; }
+#after { list-style:inside disc none; }
+#invalid { list-style:upper-alpha inside; list-style:disc square; }
+#reset { list-style:inside square; list-style:circle; margin-left:24px; }
+#escaped { list-style:d\69 sc in\73 ide n\6f ne; }
+#image, #rtl-image { list-style:disc inside; }
+#image li::marker, #rtl-image li::marker {
+    content:url("data:image/svg+xml,%3Csvg%20xmlns='http://www.w3.org/2000/svg'%20width='32'%20height='16'%3E%3Crect%20width='32'%20height='16'%20fill='green'/%3E%3C/svg%3E");
+}
+#rtl-image { direction:rtl; }
+#literal { list-style:"X " inside none; }
+#literal-empty { list-style:"" inside; }
+#literal-keyword { list-style:"none" outside; margin-left:40px; }
+#numeric-small, #numeric-large, #numeric-rtl { list-style:decimal outside; margin-left:40px; }
+#numeric-small { font-size:16px; }
+#numeric-large { font-size:32px; line-height:40px; }
+#numeric-rtl { direction:rtl; font:32px/40px monospace; margin-right:40px; }
+@counter-style bracket { system:cyclic; symbols:"A"; suffix:"]"; }
+#cjk { list-style:cjk-decimal inside; }
+#custom-suffix { list-style:bracket inside; }
+#hebrew { list-style:hebrew outside; margin-left:40px; }
+#negative-rtl { direction:rtl; list-style:decimal outside; margin-right:96px; font:32px/40px monospace; }
+</style>
+<ul id="before"><li>None before type</li><li>Second item</li></ul>
+<ul id="after"><li>None after type</li><li>Second item</li></ul>
+<ul id="invalid"><li>Conflicting types keep prior declaration</li><li>Second item</li></ul>
+<ul id="reset"><li>Omitted position resets to outside</li><li>Second item</li></ul>
+<ul id="escaped"><li>Escaped component keywords</li><li>Second item</li></ul>
+<ul id="image"><li><span>Generated image marker</span></li><li><span>Second image marker</span></li></ul>
+<ul id="rtl-image"><li><span>RTL generated image marker</span></li><li><span>Second RTL image marker</span></li></ul>
+<ul id="literal"><li><span>Exact quoted marker</span></li></ul>
+<ul id="literal-empty"><li><span>Empty string has no marker</span></li></ul>
+<ul id="literal-keyword"><li><span>Quoted keyword is literal text</span></li></ul>
+<ul id="numeric-small"><li><span>Numeric marker at body size</span></li></ul>
+<ul id="numeric-large"><li><span>Numeric marker at twice body size</span></li></ul>
+<ul id="numeric-rtl"><li><span>RTL numeric marker in monospace</span></li></ul>
+<ul id="cjk"><li><span>CJK suffix without a space</span></li></ul>
+<ul id="custom-suffix"><li><span>Authored suffix without a space</span></li></ul>
+<ol id="hebrew" start="15"><li><span>Hebrew counter in an LTR paragraph</span></li></ol>
+<ol id="negative-rtl" start="-2"><li><span>Negative RTL counter</span></li></ol>
+</html>

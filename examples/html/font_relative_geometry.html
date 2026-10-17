@@ -1,0 +1,42 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<title>Font-relative geometry</title>
+<style>
+html { font: 20px monospace; }
+body { margin: 24px; }
+h1 { font-size: 24px; }
+.row { margin: 20px 0; }
+.bar { height: 24px; background: #167d8d; font-size: 30px; }
+#ch { width: 4ch; }
+#ex { width: 4ex; }
+#cap { width: 4cap; }
+#root { width: 4rch; }
+#math { width: calc(4ch + 2rch); }
+#nested { width: min(300px, calc(4ch + 2rch)); }
+#padding { width: 4ch; padding: 1ch; border: 1px solid #333; }
+.typography { font-size: 30px; white-space: pre; margin: 12px 0; }
+.typography span { background: #e7f0f1; }
+#spaced { letter-spacing: .25ch; word-spacing: .5ex; }
+#leading { line-height: 3cap; }
+#root-spaced { letter-spacing: .25rch; }
+input { font: 30px monospace; letter-spacing: .25ch; word-spacing: .5ex;
+  line-height: 3cap; width: 400px; }
+input::placeholder { font-size: 22px; letter-spacing: .5ch; }
+</style>
+<h1>Font-relative geometry</h1>
+<div class="row">ch<div class="bar" id="ch"></div></div>
+<div class="row">ex<div class="bar" id="ex"></div></div>
+<div class="row">cap<div class="bar" id="cap"></div></div>
+<div class="row">rch<div class="bar" id="root"></div></div>
+<div class="row">calc<div class="bar" id="math"></div></div>
+<div class="row">min / calc<div class="bar" id="nested"></div></div>
+<div class="row">padding<div class="bar" id="padding"></div></div>
+<h1>Font-relative typography</h1>
+<div class="typography"><span id="unspaced">a b c</span></div>
+<div class="typography"><span id="spaced">a b c</span></div>
+<div class="typography" id="leading">first line<br>second line</div>
+<div class="typography"><span id="root-spaced">root spacing</span></div>
+<p><input id="value-spacing" value="a b c"></p>
+<p><input id="placeholder-spacing" placeholder="a b c"></p>
+</html>

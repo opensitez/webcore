@@ -1,0 +1,35 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Table first-baseline alignment</title>
+  <style>
+    body { margin: 24px; font: 16px/20px Arial, sans-serif; color: #17303a; background: white; }
+    h1 { font-size: 24px; }
+    h2 { font-size: 18px; margin: 20px 0 8px; }
+    table { border-collapse: separate; border-spacing: 0; width: 480px; table-layout: fixed; }
+    td { padding: 0; vertical-align: baseline; background: #e4f0e9; }
+    td + td { background: #e7def0; }
+    .top-padding { padding-top: 20px; }
+    .bottom-padding { padding-bottom: 20px; }
+    .top { vertical-align: top; }
+    .middle { vertical-align: middle; }
+    .bottom { vertical-align: bottom; }
+    .nested { margin: 0; }
+    .large { font-size: 24px; line-height: 30px; }
+  </style>
+</head>
+<body>
+  <h1>Table first-baseline alignment</h1>
+  <h2>Opposite padding</h2>
+  <table id="padding"><tr><td id="padding-a" class="top-padding">A</td><td id="padding-b" class="bottom-padding">B</td></tr></table>
+  <h2>Multiple lines and nested blocks</h2>
+  <table id="lines"><tr><td id="lines-a" class="top-padding">First<br>Second</td><td id="lines-b"><div class="nested">Nested first<br>Nested second</div></td></tr></table>
+  <h2>Mixed alignment controls</h2>
+  <table id="mixed"><tr><td id="mixed-a" class="top-padding">Baseline</td><td id="mixed-b" class="bottom-padding">Baseline</td><td id="mixed-top" class="top">Top</td><td id="mixed-middle" class="middle">Middle</td><td id="mixed-bottom" class="bottom">Bottom</td></tr></table>
+  <h2>Different font metrics</h2>
+  <table id="fonts"><tr><td id="fonts-a">Small</td><td id="fonts-b" class="large">Large</td></tr></table>
+  <h2>Collapsed borders</h2>
+  <table id="collapsed" style="border-collapse:collapse"><tr><td id="collapsed-a" class="top-padding" style="border:2px solid #247567">A</td><td id="collapsed-b" class="bottom-padding" style="border:4px solid #705795">B</td></tr></table>
+</body>
+</html>

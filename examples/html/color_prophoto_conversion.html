@@ -1,0 +1,33 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>ProPhoto D50 Color Conversion</title>
+<style>
+body { margin: 24px; font: 16px sans-serif; color: #222; background: white; }
+h1 { font-size: 24px; }
+.row { display: flex; gap: 16px; margin: 12px 0; align-items: center; }
+.sample, .reference { width: 120px; height: 48px; }
+.label { width: 220px; }
+#mixed { background: color(prophoto-rgb .4 .5 .6); }
+#percent { background: color(PROPHOTO-RGB 40% 50% 60%); }
+#gray { background: color(prophoto-rgb .5 .5 .5); }
+#toe { background: color(prophoto-rgb .02 .03 .04); }
+#negative { background: color(prophoto-rgb .5 -.5 .5); }
+#over-range { background: color(prophoto-rgb 1.2 .2 .4); }
+#alpha { background: color(prophoto-rgb .4 .5 .6 / 40%); }
+#missing-alpha { background: color(prophoto-rgb .4 .5 .6 / none); }
+#invalid-channel { background: rgb(7 19 31); background: color(prophoto-rgb bogus .5 .6); }
+#invalid-extra { background: rgb(7 19 31); background: color(prophoto-rgb .4 .5 .6 .4); }
+#invalid-alpha { background: rgb(7 19 31); background: color(prophoto-rgb .4 .5 .6 / bogus); }
+</style>
+<h1>ProPhoto D50 Color Conversion</h1>
+<div class="row"><span class="label">D50 mixed channels</span><div class="sample" id="mixed"></div><div class="reference" style="background:rgb(69 151 173)"></div></div>
+<div class="row"><span class="label">Percentage channels</span><div class="sample" id="percent"></div><div class="reference" style="background:rgb(69 151 173)"></div></div>
+<div class="row"><span class="label">Gamma gray</span><div class="sample" id="gray"></div><div class="reference" style="background:rgb(146 146 146)"></div></div>
+<div class="row"><span class="label">Linear toe</span><div class="sample" id="toe"></div><div class="reference" style="background:rgb(1 7 11)"></div></div>
+<div class="row"><span class="label">Negative green</span><div class="sample" id="negative"></div><div class="reference" style="background:rgb(219 0 165)"></div></div>
+<div class="row"><span class="label">Over-range red</span><div class="sample" id="over-range"></div><div class="reference" style="background:rgb(255 0 124)"></div></div>
+<div class="row"><span class="label">40% alpha</span><div class="sample" id="alpha"></div><div class="reference" style="background:rgb(69 151 173 / 40%)"></div></div>
+<div class="row"><span class="label">Missing alpha</span><div class="sample" id="missing-alpha"></div><div class="reference" style="background:rgb(69 151 173 / 0)"></div></div>
+<div class="row"><span class="label">Invalid channel fallback</span><div class="sample" id="invalid-channel"></div><div class="reference" style="background:rgb(7 19 31)"></div></div>
+<div class="row"><span class="label">Extra channel fallback</span><div class="sample" id="invalid-extra"></div><div class="reference" style="background:rgb(7 19 31)"></div></div>
+<div class="row"><span class="label">Invalid alpha fallback</span><div class="sample" id="invalid-alpha"></div><div class="reference" style="background:rgb(7 19 31)"></div></div>

@@ -1,0 +1,16 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>SVG foreignObject alpha</title>
+<style>
+body { margin:16px; font:14px/20px sans-serif; background:white; color:black; }
+main { display:grid; grid-template-columns:repeat(3,240px); gap:16px; }
+svg { display:block; width:240px; height:100px; background:#eee; }
+</style>
+<main>
+<section>Transparent HTML layer<svg><foreignObject x="20" y="20" width="200" height="60"><div xmlns="http://www.w3.org/1999/xhtml" style="width:200px;height:60px"></div></foreignObject></svg></section>
+<section>Half-alpha HTML<svg><rect width="240" height="100" fill="#0050ff"/><foreignObject x="20" y="20" width="200" height="60"><div xmlns="http://www.w3.org/1999/xhtml" style="width:100px;height:60px;background:rgba(255,0,0,.5)"></div></foreignObject></svg></section>
+<section>Half-alpha SVG reference<svg><rect width="240" height="100" fill="#0050ff"/><rect x="20" y="20" width="100" height="60" fill="red" fill-opacity=".5"/></svg></section>
+<section>Group-opacity HTML<svg><rect width="240" height="100" fill="#0050ff"/><foreignObject x="20" y="20" width="200" height="60" opacity=".5"><div xmlns="http://www.w3.org/1999/xhtml" style="width:100px;height:60px;background:rgba(255,0,0,.5)"></div></foreignObject></svg></section>
+<section>Group-opacity SVG reference<svg><rect width="240" height="100" fill="#0050ff"/><g opacity=".5"><rect x="20" y="20" width="100" height="60" fill="red" fill-opacity=".5"/></g></svg></section>
+<section>Author background remains<svg><foreignObject x="20" y="20" width="200" height="60"><div xmlns="http://www.w3.org/1999/xhtml" style="width:200px;height:60px;background:white"></div></foreignObject></svg></section>
+</main>

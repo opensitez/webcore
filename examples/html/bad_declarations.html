@@ -1,0 +1,26 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>CSS declaration recovery</title>
+<style>
+body { margin:20px; font:16px/24px sans-serif; }
+.case { margin:8px 0; padding:12px; width:360px; color:white; background:green; }
+#bad-string { --paint:green; --paint:"broken
+; background:var(--paint); }
+#bad-url { --paint:green; --paint:url(a"b); background:var(--paint); }
+#bad-close { --paint:green; --paint:red); background:var(--paint); }
+#bad-nested { --paint:green; --paint:fn([red)]); background:var(--paint); }
+#bad-priority { --paint:green; --paint:red !no !important; background:var(--paint); }
+#bad-repeat-priority { --paint:green; --paint:red !important !important; background:var(--paint); }
+#escaped-newline::after { content:" a\
+b"; }
+#literal-priority::after { content:" !important; url(a b)"; }
+</style>
+<h1>CSS declaration recovery</h1>
+<div class="case" id="bad-string">Bad string preserves green</div>
+<div class="case" id="bad-url">Bad URL preserves green</div>
+<div class="case" id="bad-close">Unmatched closer preserves green</div>
+<div class="case" id="bad-nested">Nested unmatched closer preserves green</div>
+<div class="case" id="bad-priority">Invalid priority preserves green</div>
+<div class="case" id="bad-repeat-priority">Repeated priority preserves green</div>
+<div class="case" id="escaped-newline">Escaped newline joins:</div>
+<div class="case" id="literal-priority">Quoted punctuation stays literal:</div>

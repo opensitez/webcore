@@ -1,0 +1,19 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Preserved Whitespace Wrapping</title>
+<style>
+  body { margin: 24px; font: 16px/20px monospace; }
+  h2 { font: bold 16px/20px sans-serif; margin: 24px 0 8px; }
+  .case { white-space: break-spaces; background: #ddeedd; }
+  #trailing, #leading, #nested { width: 1ch; }
+  #minimum { width: min-content; }
+  #maximum { width: max-content; }
+  #newline { width: 4ch; }
+</style>
+<h2>Trailing Spaces</h2><div id="trailing" class="case">A   </div>
+<h2>Leading Spaces</h2><div id="leading" class="case">   A</div>
+<h2>Intrinsic Minimum</h2><div id="minimum" class="case">A   </div>
+<h2>Intrinsic Maximum</h2><div id="maximum" class="case">A   </div>
+<h2>Nested Runs</h2><div id="nested" class="case">A <span> </span> B</div>
+<h2>Preserved Line Break</h2><div id="newline" class="case">A  
+B</div>

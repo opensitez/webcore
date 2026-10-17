@@ -1,0 +1,21 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<title>Text overflow clusters</title>
+<style>
+body { margin: 24px; font: 16px sans-serif; }
+h1 { font-size: 24px; }
+.row { margin: 24px 0; }
+.pane { width: 6.5ch; font: 20px monospace; white-space: nowrap;
+        overflow: auto; text-overflow: '<' '>'; border: 1px solid #555; }
+#accent { width: 4.5ch; }
+#first { width: 1.5ch; overflow: hidden; text-overflow: clip '>'; }
+#single { width: 6.5ch; overflow: hidden; text-overflow: ellipsis; }
+.red { color: #b02035; }
+</style>
+<h1>Text overflow clusters</h1>
+<div class="row"><div id="styled" class="pane"><span>abcde</span><span class="red">fghijklmnop</span></div></div>
+<div class="row"><div id="accent" class="pane">abcde&#x301;fghijklmnop</div></div>
+<div class="row"><div id="first" class="pane">abcdefgh</div></div>
+<div class="row"><div id="single" class="pane">abcdefghijklmnop</div></div>
+</html>

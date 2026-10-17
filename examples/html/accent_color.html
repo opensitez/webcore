@@ -1,0 +1,25 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<title>Native control accents</title>
+<style>
+body { margin: 24px; font: 16px Arial, sans-serif; }
+.row { display: flex; align-items: center; gap: 16px; margin-block: 20px; }
+.row span { width: 120px; }
+input[type=checkbox],input[type=radio] { width: 24px; height: 24px; }
+input[type=range],progress { width: 120px; }
+#red { accent-color: #b22; }
+#light { accent-color: #f4ed4c; }
+#inherited { color: #268358; accent-color: currentColor; }
+#inherited input,#inherited progress { color: blue; }
+#plain { accent-color: purple; }
+#plain input,#plain progress { appearance: none; }
+@keyframes tint { from { accent-color: #b22; } to { accent-color: #268358; } }
+#animated { animation: tint 3s linear infinite alternate; }
+</style>
+<div class="row" id="red"><span>Dark accent</span><input id="check" type="checkbox" checked><input type="radio" checked><input type="range" value="50"><progress value=".6"></progress></div>
+<div class="row" id="light"><span>Light accent</span><input type="checkbox" checked><input type="radio" checked><input type="range" value="50"><progress value=".6"></progress></div>
+<div class="row" id="inherited"><span>Inherited color</span><input id="inherited-check" type="checkbox" checked><input type="radio" checked><input type="range" value="50"><progress value=".6"></progress></div>
+<div class="row" id="plain"><span>Appearance none</span><input type="checkbox" checked><input type="radio" checked><input type="range" value="50"><progress value=".6"></progress></div>
+<div class="row" id="animated"><span>Animated accent</span><input type="checkbox" checked><input type="radio" checked><input type="range" value="50"><progress value=".6"></progress></div>
+</html>

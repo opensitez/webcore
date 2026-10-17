@@ -1,0 +1,24 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Literal integer supported ranges</title>
+<style>
+body { margin: 20px; font: 16px sans-serif; color: #222; background: white; }
+.case { width: 100px; height: 20px; margin: 12px 0; background: #008577; order: 7; z-index: 7; }
+#positive { order: 2147483648; z-index: 2147483648; }
+#negative { order: -2147483649; z-index: -2147483649; }
+#huge { order: 999999999999999999999999999999999999999999999999999; z-index: 999999999999999999999999999999999999999999999999999; }
+#exact { order: 2147483646; z-index: 2147483646; }
+#decimal { order: 2147483648.0; z-index: 2147483648.0; background: #9d2850; }
+#exponent { order: 2147483648e0; z-index: 2147483648e0; background: #9d2850; }
+#suffix { order: 2147483648junk; z-index: 2147483648junk; background: #9d2850; }
+#inline { background: #306ab1; }
+</style>
+<h1>Literal integer supported ranges</h1>
+<div id="positive" class="case"></div>
+<div id="negative" class="case"></div>
+<div id="huge" class="case"></div>
+<div id="exact" class="case"></div>
+<div id="decimal" class="case"></div>
+<div id="exponent" class="case"></div>
+<div id="suffix" class="case"></div>
+<div id="inline" class="case" style="order:+2147483648;z-index:+2147483648"></div>

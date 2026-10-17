@@ -1,0 +1,20 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Class token boundaries</title>
+<style>
+body { margin:24px; font:1rem sans-serif; }
+.probe { margin:12px 0; padding:12px; border:3px solid #147b39; background:#ffe4e4; }
+.alpha, .beta { background:#b32323; }
+.alpha\a0 beta, .alpha\2003 beta, .alpha\202f beta { background:#d8f5df; }
+#ascii.alpha.beta { background:#d8f5df; }
+.alpha\a0 beta > .child { background:#d8f5df; }
+.alpha\a0 beta:hover { border-color:#222; }
+.row > :nth-child(1 of .alpha\a0 beta) { color:#147b39; }
+</style>
+<h1>Class token boundaries</h1>
+<div id="nbsp" class="probe alpha&#160;beta">Nonbreaking space is inside one class token</div>
+<div id="emspace" class="probe alpha&#8195;beta">Em space is inside one class token</div>
+<div id="narrow" class="probe alpha&#8239;beta">Narrow nonbreaking space is inside one class token</div>
+<div id="ascii" class="probe alpha beta">ASCII space separates two class tokens</div>
+<section class="alpha&#160;beta"><div id="child" class="probe child">Descendant class matching</div></section>
+<div class="row"><div id="filtered" class="probe alpha&#160;beta">Filtered sibling class matching</div></div>

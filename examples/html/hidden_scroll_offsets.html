@@ -1,0 +1,33 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<title>Hidden Scroll Offsets</title>
+<style>
+body { margin:20px; font:16px sans-serif; color:#17212a; background:white }
+main { display:grid; grid-template-columns:repeat(2,240px); gap:24px }
+h1 { font-size:24px }
+h2 { font-size:16px; margin:0 0 8px }
+.pane { position:relative; width:180px; height:70px; overflow:hidden; border:1px solid #53636f }
+.content { width:420px; height:180px; background:#a6ded1 }
+#inline { white-space:pre; background:#d6e6f4 }
+#columns { columns:2; column-gap:0; column-fill:auto }
+#flex { display:flex }
+#flex .content { flex-shrink:0 }
+#grid { display:grid; grid-template-columns:420px; grid-auto-rows:180px }
+#positioned span { position:absolute; left:300px; top:150px; width:20px; height:10px; background:#ce3558 }
+</style>
+<h1>Hidden Scroll Offsets</h1>
+<main>
+<section><h2>Block</h2><div class="pane" id="block"><div class="content">Block content</div></div></section>
+<section><h2>Inline</h2><div class="pane" id="inline">one two three four five six seven eight nine ten
+second line
+third line
+fourth line
+fifth line
+sixth line</div></section>
+<section><h2>Columns</h2><div class="pane" id="columns"><div class="content">Column content</div></div></section>
+<section><h2>Flex</h2><div class="pane" id="flex"><div class="content">Flex content</div></div></section>
+<section><h2>Grid</h2><div class="pane" id="grid"><div class="content">Grid content</div></div></section>
+<section><h2>Positioned Inline</h2><div class="pane" id="positioned">text<span></span></div></section>
+</main>
+</html>

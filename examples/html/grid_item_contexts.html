@@ -1,0 +1,20 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Grid item formatting contexts</title>
+<style>
+body { margin:24px; font:16px Arial; }
+.cases { display:grid; grid-template-columns:240px 240px; gap:24px; align-items:start; }
+.case { display:grid; grid-template-columns:100px; align-items:start; justify-items:start; }
+.item { width:100px; background:#dcebd5; }
+.item p { margin:16px 0; height:20px; }
+.subgrid { display:grid; grid-template-columns:subgrid; align-items:start; justify-items:start; }
+.flex { display:flex; }
+.float { float:left; width:60px; height:40px; background:#c9dcf3; }
+</style>
+<h1>Grid item contexts</h1>
+<div class="cases">
+<section><h2>Grid</h2><div class="case"><div id="grid-item" class="item"><p id="grid-first">First</p><p id="grid-last">Last</p></div></div></section>
+<section><h2>Subgrid</h2><div class="case"><div class="subgrid"><div id="subgrid-item" class="item"><p id="subgrid-first">First</p><p id="subgrid-last">Last</p></div></div></div></section>
+<section><h2>Flex control</h2><div class="flex"><div id="flex-item" class="item"><p id="flex-first">First</p><p id="flex-last">Last</p></div></div></section>
+<section><h2>Float containment</h2><div class="case"><div id="float-item" class="item"><div class="float"></div></div></div></section>
+</div>

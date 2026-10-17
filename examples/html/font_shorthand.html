@@ -1,0 +1,28 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<title>Font Shorthand Validation</title>
+<style>
+body { margin:16px; color:#202124; background:white; font:14px/1.5 sans-serif }
+section { margin-bottom:16px; border-bottom:1px solid #bbb }
+h2 { font:14px/20px sans-serif; margin:0 }
+p { margin:4px 0 }
+.reference { font-style:italic; font-weight:700; font-size:20px; line-height:28px; font-family:serif }
+#invalid { font:italic 700 20px/28px serif; font:normal 16px/invalid sans-serif }
+#duplicate { font:italic 700 20px/28px serif; font:italic italic 12px monospace }
+#family { font:italic 700 20px/28px serif; font:12px serif, }
+.math-reference { font-style:italic; font-variant:small-caps; font-weight:650; font-stretch:condensed; font-size:20px; line-height:1.4; font-family:serif }
+#math { font:condensed 650 small-caps italic calc(12px + 8px) / calc(1 + .4) serif }
+#comments { font:italic/**/700/**/20px/**/ / /**/28px/**/serif }
+</style>
+<section><h2>Invalid line height preserves the whole previous font</h2>
+<p id="invalid">Same font, size and baseline.</p><p class="reference">Same font, size and baseline.</p></section>
+<section><h2>Duplicate style preserves the whole previous font</h2>
+<p id="duplicate">Same font, size and baseline.</p><p class="reference">Same font, size and baseline.</p></section>
+<section><h2>Trailing family comma preserves the whole previous font</h2>
+<p id="family">Same font, size and baseline.</p><p class="reference">Same font, size and baseline.</p></section>
+<section><h2>Math components agree with longhands</h2>
+<p id="math">Same font, size and baseline.</p><p class="math-reference">Same font, size and baseline.</p></section>
+<section><h2>Comments separate shorthand components</h2>
+<p id="comments">Same font, size and baseline.</p><p class="reference">Same font, size and baseline.</p></section>
+</html>

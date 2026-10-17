@@ -1,0 +1,36 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>CSS-wide keyword tokens</title>
+<style>
+body { margin: 20px; font: 16px sans-serif; }
+.parent { color: purple; --tone: green; }
+.case { width: 240px; padding: 8px; margin: 8px; border: 2px solid; }
+#inherit { color: red; color: \69 nherit; }
+#initial { color: red; color: \69 nitial; }
+#unset { color: red; color: \75 nset; }
+#revert { color: red; color: re\76 ert; }
+@layer base, theme;
+@layer base { #layer { color: green; } }
+@layer theme { #layer { color: red; color: re\76 ert-layer; } }
+#variable { color: var(--absent, \69 nherit); }
+#custom { --tone: \69 nitial; color: var(--tone, red); }
+@supports (border: \69 nherit) { #query { color: green; } }
+#current { color: red; color: curr\65 ntColor; background-color:currentColor; }
+#current-variable { --paint:currentColor; color:red; color:var(--paint); }
+#current-important { color:red!important; color:currentColor!important; }
+</style>
+<div class="parent">
+<div class="case" id="inherit">Escaped inherit</div>
+<div class="case" id="initial">Escaped initial</div>
+<div class="case" id="unset">Escaped unset</div>
+<div class="case" id="revert">Escaped revert</div>
+<div class="case" id="layer">Escaped revert-layer</div>
+<div class="case" id="variable">Variable fallback</div>
+<div class="case" id="custom">Custom initial is invalid</div>
+<div class="case" id="query">Feature query</div>
+<div class="case" id="inline" style="color:red;color:\69 nherit">Inline inherit</div>
+<div class="case" id="current">Current color inherits</div>
+<div class="case" id="current-variable">Variable current color</div>
+<div class="case" id="current-important">Important current color</div>
+<div class="case" id="current-inline" style="color:red;color:currentColor">Inline current color</div>
+</div>

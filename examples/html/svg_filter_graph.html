@@ -1,0 +1,33 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<title>SVG Filter Graph Inputs</title>
+<style>
+body { margin: 24px; font: 16px sans-serif; }
+main { display: grid; grid-template-columns: repeat(2, 220px); gap: 24px; }
+svg { display: block; width: 180px; height: 100px; background: #eee; }
+p { margin: 8px 0; }
+</style>
+<main>
+<section><p>Immutable named branch</p><svg viewBox="0 0 180 100"><defs><filter id="branch" filterUnits="userSpaceOnUse" x="0" y="0" width="180" height="100"><feColorMatrix type="saturate" values="0" result="gray"/><feGaussianBlur stdDeviation="6" result="blurred"/><feMerge><feMergeNode in="gray"/><feMergeNode in="blurred"/></feMerge></filter></defs><rect x="40" y="20" width="100" height="60" fill="#cc6644" opacity=".7" filter="url(#branch)"/></svg></section>
+<section><p>Last named consumer</p><svg viewBox="0 0 180 100"><defs><filter id="last" filterUnits="userSpaceOnUse" x="0" y="0" width="180" height="100"><feColorMatrix type="saturate" values="0" result="gray"/><feGaussianBlur in="gray" stdDeviation="6"/></filter></defs><rect x="40" y="20" width="100" height="60" fill="#cc6644" opacity=".7" filter="url(#last)"/></svg></section>
+<section><p>Original SourceGraphic</p><svg viewBox="0 0 180 100"><defs><filter id="source" filterUnits="userSpaceOnUse" x="0" y="0" width="180" height="100"><feGaussianBlur stdDeviation="6"/><feMerge><feMergeNode in="SourceGraphic"/></feMerge></filter></defs><rect x="40" y="20" width="100" height="60" fill="#cc6644" filter="url(#source)"/></svg></section>
+<section><p>Shared SourceAlpha</p><svg viewBox="0 0 180 100"><defs><filter id="alpha" filterUnits="userSpaceOnUse" x="0" y="0" width="180" height="100"><feGaussianBlur in="SourceAlpha" stdDeviation="6" result="blurred"/><feMerge><feMergeNode in="SourceAlpha"/><feMergeNode in="blurred"/></feMerge></filter></defs><rect x="40" y="20" width="100" height="60" fill="#cc6644" opacity=".7" filter="url(#alpha)"/></svg></section>
+<section><p>Default secondary input</p><svg viewBox="0 0 180 100"><defs><filter id="secondary" filterUnits="userSpaceOnUse" x="0" y="0" width="180" height="100"><feFlood flood-color="blue"/><feComposite operator="out"/></filter></defs><rect x="40" y="20" width="100" height="60" fill="#cc6644" filter="url(#secondary)"/></svg></section>
+<section><p>Empty merge</p><svg viewBox="0 0 180 100"><defs><filter id="empty" filterUnits="userSpaceOnUse" x="0" y="0" width="180" height="100"><feMerge/></filter></defs><rect x="40" y="20" width="100" height="60" fill="#cc6644" filter="url(#empty)"/></svg></section>
+<section><p>Nested filtered child</p><svg viewBox="0 0 180 100"><defs><filter id="outer" filterUnits="userSpaceOnUse" x="0" y="0" width="180" height="100"><feColorMatrix/></filter><filter id="inner" filterUnits="userSpaceOnUse" x="40" y="20" width="100" height="60"><feFlood flood-color="blue"/></filter></defs><g opacity=".5" filter="url(#outer)"><rect x="40" y="20" width="100" height="60" fill="red" filter="url(#inner)"/></g></svg></section>
+</main>
+<h2>Filter color cascade</h2>
+<style>
+.css-flood { flood-color:rgba(255,0,0,.5); flood-opacity:calc(50% / 2); }
+.css-shadow { flood-color:#087f8c; flood-opacity:50%; }
+#live-filter:hover feFlood { flood-color:currentColor; color:#087f8c; flood-opacity:50%; }
+</style>
+<main>
+<section><p>CSS and multiplied alpha</p><svg viewBox="0 0 180 100"><defs><filter id="css-flood" filterUnits="userSpaceOnUse" x="0" y="0" width="180" height="100"><feFlood class="css-flood" flood-color="blue"/></filter></defs><rect width="180" height="100" filter="url(#css-flood)"/></svg></section>
+<section><p>Definition currentColor</p><svg viewBox="0 0 180 100"><defs style="color:blue"><filter id="definition-color" filterUnits="userSpaceOnUse" x="0" y="0" width="180" height="100"><feFlood style="flood-color:currentColor"/></filter></defs><rect width="180" height="100" style="color:red" filter="url(#definition-color)"/></svg></section>
+<section><p>Explicit inheritance</p><svg viewBox="0 0 180 100"><defs><filter id="inherited-flood" style="flood-color:lime;flood-opacity:50%" filterUnits="userSpaceOnUse" x="0" y="0" width="180" height="100"><feFlood style="flood-color:inherit;flood-opacity:inherit"/></filter></defs><rect width="180" height="100" filter="url(#inherited-flood)"/></svg></section>
+<section><p>CSS shadow color</p><svg viewBox="0 0 180 100"><defs><filter id="css-shadow" filterUnits="userSpaceOnUse" x="0" y="0" width="180" height="100"><feDropShadow class="css-shadow" dx="20" dy="10" stdDeviation="0"/></filter></defs><rect x="20" y="20" width="100" height="50" fill="#eee" filter="url(#css-shadow)"/></svg></section>
+<section id="live-filter"><p>Live definition repaint</p><svg viewBox="0 0 180 100"><defs><filter id="live-ink" filterUnits="userSpaceOnUse" x="0" y="0" width="180" height="100"><feFlood id="live-flood" flood-color="blue"/></filter></defs><rect width="180" height="100" filter="url(#live-ink)"/></svg></section>
+</main>
+</html>

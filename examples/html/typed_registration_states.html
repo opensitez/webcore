@@ -1,0 +1,36 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Registered properties: states and pseudos</title>
+<style>
+@property --size { syntax: "<length>"; inherits: false; initial-value: 7px; }
+@property --tall { syntax: "<length>"; inherits: true; initial-value: 9px; }
+@property --gap { syntax: "<length>"; inherits: false; initial-value: 3px; }
+@property --ink { syntax: "<color>"; inherits: false; initial-value: black; }
+html { font-size: 10px; }
+body { margin: 24px; font: 16px sans-serif; color: #222; }
+.parent { --tall: 24px; }
+.target { font-size: 20px; --size: 50px; --tall: 60px; --local: 2em;
+  margin: 12px 0; border-left: 4px solid #777; }
+.target::before { content: "Before"; display: inline-block; font-size: 30px; color: blue;
+  --size: red; --tall: red; --gap: calc(2em + 1rem); --ink: currentcolor;
+  width: var(--size); height: var(--tall); padding-left: var(--gap); background-color: var(--ink); }
+.target::after { content: "After"; display: inline-block; width: var(--size); height: var(--tall); background: #ccc; }
+.target:hover { font-size: 30px; color: blue; --size: red; --tall: red;
+  --gap: var(--local); --ink: currentcolor; width: var(--size); height: var(--tall);
+  padding-left: var(--gap); background-color: var(--ink); }
+.inherit { --size: 50px; }
+.inherit::before { content: "Explicit inherit"; display: block; --size: inherit; width: var(--size); background: #bde; }
+.cycle { --size: 50px; }
+.cycle::before { content: "Cycle"; display: block; --size: var(--loop); --loop: var(--size); width: var(--size); background: #fdb; }
+.cache { --gap: 1em; --ink: currentcolor; width: var(--gap); height: 40px; background: var(--ink); }
+#small { font-size: 20px; color: red; }
+#large { font-size: 40px; color: blue; }
+</style>
+<h1>Registered properties: states and pseudos</h1>
+<p>Static expected values, not computed output: before width 7px, height 60px,
+padding-left 70px, blue background; after width 7px, height 60px.</p>
+<div class="parent"><div class="target">Target</div></div>
+<p>Hover target: width 7px, height 24px, padding-left 60px, blue background.</p>
+<div class="inherit">Explicit-inherit pseudo width: 50px.</div>
+<div class="cycle">Cyclic pseudo width: 7px.</div>
+<div><div id="small" class="cache"></div><div id="large" class="cache"></div></div>

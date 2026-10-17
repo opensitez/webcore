@@ -1,0 +1,27 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Nested math result dimensions</title>
+<style>
+body { margin: 20px; font: 16px sans-serif; background: white; color: #222; }
+.case { width: 80px; height: 20px; margin: 12px 0; background: #008577; }
+#nested-calc { width: calc(calc(20px * 5px) / 1px); }
+#nested-abs { width: calc(abs(20px * 5px) / 1px); }
+#nested-min { width: calc(min(20px * 5px, 120px * 1px) / 1px); }
+#inverse { width: calc(abs(1 / 1px) * 100px * 1px); }
+#valid-product { width: calc(20px * 5px / 1px); }
+#valid-abs { width: abs(20px * 5px / 1px); }
+#valid-nested { width: calc(abs(-20px) * 5px / 1px); }
+#query { background: #9d2850; }
+@supports (width: calc(abs(20px * 5px) / 1px)) {
+  #query { width: 100px; }
+}
+</style>
+<h1>Nested math result dimensions</h1>
+<div id="nested-calc" class="case"></div>
+<div id="nested-abs" class="case"></div>
+<div id="nested-min" class="case"></div>
+<div id="inverse" class="case"></div>
+<div id="valid-product" class="case"></div>
+<div id="valid-abs" class="case"></div>
+<div id="valid-nested" class="case"></div>
+<div id="query" class="case"></div>

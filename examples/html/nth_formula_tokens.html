@@ -1,0 +1,43 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>An+B selector tokens</title>
+<style>
+body { margin: 20px; font-family: sans-serif; }
+section { display: inline-block; vertical-align: top; width: 200px; }
+p { color: black; margin: 8px; }
+#escaped p:nth-child(2\6e +1) { color: green; }
+#negative p:nth-child(-n + 3) { color: green; }
+#invalid p:nth-child(2 n) { color: red; }
+#invalid p:nth-child(2n bogus) { color: red; }
+#filtered p:nth-child(2 \6f f .pick) { color: green; }
+#specific p:nth-child(1 of .pick) { color: green; }
+#specific p:nth-child(2 of :where(.pick)) { color: green; }
+#specific p:nth-child(3 of :is(.pick,#absent)) { color: green; }
+#specific .pick.pick { color: red; }
+#lists :is(.a\,b,.plain) { color: green; }
+#lists :where([data-label="]"],.plain) { color: green; }
+#positions p:nth-last-of-type(2) + label { color: green; }
+#positions p:nth-of-type(3) { color: green; }
+#positions p:nth-last-child(2) + span { color: green; }
+#compiled-filters span:nth-child(2 of .pick,label) { color: green; }
+#compiled-filters label:nth-last-child(2 of .pick,label) { color: green; }
+#compiled-filters p:nth-child(4 of .pick,label) { color: green; }
+#logical:has(span:nth-child(2)) { border: 2px solid green; }
+#logical:has(p:nth-child(2 of [data-on])) { background: #e8f5e9; }
+#logical > span:nth-child(2 of [data-on]), #logical > label:nth-last-child(2 of [data-on]) { color: green; }
+#sibling-anchor { color: red; }
+#sibling-anchor:has(+ .next + .after) { color: green; }
+#sibling-anchor:has(+ em) { color: red; }
+#ancestor-relational .card:has(+ .card) > em { color: green; }
+</style>
+<section id="escaped"><p>Escaped: one</p><p>Escaped: two</p><p>Escaped: three</p><p>Escaped: four</p><p>Escaped: five</p></section>
+<section id="negative"><p>Negative: one</p><p>Negative: two</p><p>Negative: three</p><p>Negative: four</p><p>Negative: five</p></section>
+<section id="invalid"><p>Invalid: one</p><p>Invalid: two</p><p>Invalid: three</p><p>Invalid: four</p><p>Invalid: five</p></section>
+<section id="filtered"><p class="pick">Filtered: one</p><p>Filtered: two</p><p class="pick">Filtered: three</p><p class="pick">Filtered: four</p><p>Filtered: five</p></section>
+<section id="specific"><p class="pick">Filter wins</p><p class="pick">Where loses</p><p class="pick">Unmatched ID contributes</p></section>
+<section id="lists"><p class="a,b">Escaped comma</p><p data-label="]">Quoted bracket</p><p class="plain">List branch</p></section>
+<section id="positions"><p>Position: one</p><p>Position: two</p><label>Sibling from end</label><p>Type: three</p><span>Last sibling</span></section>
+<section id="compiled-filters"><p class="pick">Filtered list: one</p><span class="pick">Filtered list: two</span><p>Excluded</p><label>Filtered list: three</label><p class="pick">Filtered list: four</p></section>
+<section id="logical"><p data-on>Logical: first</p>Text<span id="logical-two" data-on>Logical: second</span><p id="logical-third" data-on>Logical: third</p><label id="logical-four" data-on>Logical: fourth</label><p data-on>Logical: fifth</p></section>
+<section id="relational"><p id="sibling-anchor">Anchored sibling chain</p><div class="next"><em>Nested is not adjacent</em></div><p class="after" data-on>Third sibling</p><p data-on>Last sibling</p></section>
+<section id="ancestor-relational"><div class="card"><em id="ancestor-target">Ancestor sibling relation</em></div><div class="card">Following card</div></section>

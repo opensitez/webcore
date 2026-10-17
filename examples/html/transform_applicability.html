@@ -1,0 +1,17 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Transform applicability</title>
+<style>
+body { margin: 24px; font: 16px Arial; }
+.row { margin-bottom: 24px; }
+#plain, #inline { background: #cbe8dc; padding: 4px; }
+#inline { transform: translateX(100px); will-change: transform; }
+#atomic { display: inline-block; width: 80px; height: 30px; background: #edbdce; transform: translateX(100px); }
+#contents { display: contents; transform: translateX(100px); }
+#child { width: 80px; height: 30px; background: #d4e5fb; }
+#fixed { position: fixed; right: 12px; top: 12px; width: 40px; height: 30px; background: #b4c9ef; }
+</style>
+<div class="row"><span id="plain">Inline reference</span></div>
+<div class="row"><span id="inline">Inline transform ignored</span></div>
+<div class="row"><span id="atomic">Atomic</span></div>
+<div id="contents"><div id="child">Contents child</div><div id="fixed"></div></div>

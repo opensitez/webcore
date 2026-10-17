@@ -1,0 +1,191 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Table span widths</title>
+<style>
+body { margin: 24px; font: 16px sans-serif; color: #222; background: white; }
+h1 { font-size: 24px; }
+h2 { font-size: 16px; margin: 20px 0 8px; }
+table { border-spacing: 0; margin-bottom: 12px; }
+td { padding: 0; height: 20px; background: #d8edf2; }
+td:first-child { background: #f4d9dc; }
+i { display: block; height: 10px; }
+.fixed-cell { width: 100px; }
+.small { width: 20px; }
+.wide { width: 300px; }
+#explicit-span { width: 500px; }
+#spacing { border-spacing: 10px; }
+#caption caption { min-width: 360px; height: 20px; text-align: left; }
+#collapsed { border-collapse: collapse; }
+#collapsed td { border: 4px solid #444; }
+#rowspan { border-collapse: collapse; }
+#rowspan td { width: 90px; height: 40px; }
+#rowspan tr:first-child { border-left: 4px solid red; }
+#rowspan tr:last-child { border-left: 6px solid blue; }
+#fixed { table-layout: fixed; width: 300px; }
+.perimeter { border-collapse: collapse; border-left: 6px solid blue; }
+.perimeter td { width: 90px; height: 40px; }
+#perimeter-content td { width: auto; }
+#perimeter-content i { width: 90px; }
+#perimeter-right { border-left: 0; border-right: 6px solid blue; }
+.percentage { width: 500px; }
+</style>
+<h1>Table span widths</h1>
+<h2>Mixed cell widths, span first</h2>
+<table id="span-first" class="case">
+<tbody>
+<tr><td colspan="2"><i class="wide"></i></td></tr>
+<tr><td class="fixed-cell"><i class="small"></i></td><td><i class="small"></i></td></tr>
+</tbody></table>
+<h2>Mixed cell widths, span last</h2>
+<table id="span-last" class="case">
+<tbody>
+<tr><td class="fixed-cell"><i class="small"></i></td><td><i class="small"></i></td></tr>
+<tr><td colspan="2"><i class="wide"></i></td></tr>
+</tbody></table>
+<h2>Column width</h2>
+<table id="column" class="case">
+<colgroup><col style="width:100px"><col></colgroup>
+<tbody>
+<tr><td colspan="2"><i class="wide"></i></td></tr>
+<tr><td><i class="small"></i></td><td><i class="small"></i></td></tr>
+</tbody></table>
+<h2>Explicit span, remaining table width</h2>
+<table id="explicit-span" class="case">
+<tbody>
+<tr><td colspan="2" style="width:300px"></td></tr>
+<tr><td class="fixed-cell"></td><td><i class="small"></i></td></tr>
+</tbody></table>
+<h2>RTL</h2>
+<table id="rtl" class="case" style="direction:rtl">
+<tbody>
+<tr><td colspan="2"><i class="wide"></i></td></tr>
+<tr><td class="fixed-cell"><i class="small"></i></td><td><i class="small"></i></td></tr>
+</tbody></table>
+<h2>Separated spacing</h2>
+<table id="spacing" class="case">
+<tbody>
+<tr><td colspan="2"><i class="wide"></i></td></tr>
+<tr><td class="fixed-cell"></td><td><i class="small"></i></td></tr>
+</tbody></table>
+<h2>Caption minimum</h2>
+<table id="caption" class="case">
+<caption>Caption</caption>
+<tbody>
+<tr><td colspan="2"><i class="wide"></i></td></tr>
+<tr><td class="fixed-cell"></td><td><i class="small"></i></td></tr>
+</tbody></table>
+<h2>Collapsed span</h2>
+<table id="collapsed" class="case">
+<tbody>
+<tr><td colspan="2"><i class="wide"></i></td></tr>
+<tr><td class="fixed-cell"></td><td><i class="small"></i></td></tr>
+</tbody></table>
+<h2>Rowspan with unequal row perimeter borders</h2>
+<table id="rowspan" class="case">
+<tbody>
+<tr><td rowspan="2"></td><td></td></tr><tr><td></td></tr>
+</tbody></table>
+<h2>Fixed-layout control</h2>
+<table id="fixed" class="case">
+<tbody>
+<tr><td colspan="2" style="width:300px"></td></tr><tr><td></td><td></td></tr>
+</tbody></table>
+<h2>One-row perimeter control</h2>
+<table id="perimeter-single" class="case perimeter">
+<tbody>
+<tr><td></td><td></td></tr>
+</tbody></table>
+<h2>Two-row perimeter control, no rowspan</h2>
+<table id="perimeter-rows" class="case perimeter">
+<tbody>
+<tr><td></td><td></td></tr><tr><td></td><td></td></tr>
+</tbody></table>
+<h2>Content-derived perimeter widths</h2>
+<table id="perimeter-content" class="case perimeter">
+<tbody>
+<tr><td><i></i></td><td><i></i></td></tr><tr><td><i></i></td><td><i></i></td></tr>
+</tbody></table>
+<h2>Right perimeter control</h2>
+<table id="perimeter-right" class="case perimeter">
+<tbody>
+<tr><td></td><td></td></tr><tr><td></td><td></td></tr>
+</tbody></table>
+<h2>RTL perimeter control</h2>
+<table id="perimeter-rtl" class="case perimeter" style="direction:rtl">
+<tbody>
+<tr><td></td><td></td></tr><tr><td></td><td></td></tr>
+</tbody></table>
+<h2>Percentage span with an existing percentage column</h2>
+<table id="percent-residual" class="case percentage"><tbody>
+<tr><td colspan="2" style="width:60%"></td><td></td></tr>
+<tr><td style="width:20%"><i class="small"></i></td><td><i class="small"></i></td><td><i style="width:100px"></i></td></tr>
+</tbody></table>
+<h2>Single-column percentage control</h2>
+<table id="percent-control" class="case percentage"><tbody>
+<tr><td colspan="2"></td><td></td></tr>
+<tr><td style="width:20%"><i class="small"></i></td><td style="width:40%"><i class="small"></i></td><td><i style="width:100px"></i></td></tr>
+</tbody></table>
+<h2>Percentage span with zero-width baselines</h2>
+<table id="percent-zero" class="case percentage"><tbody>
+<tr><td colspan="2" style="width:60%"></td><td></td></tr>
+<tr><td></td><td></td><td><i style="width:100px"></i></td></tr>
+</tbody></table>
+<h2>Percentage span with unequal content baselines</h2>
+<table id="percent-weighted" class="case percentage"><tbody>
+<tr><td colspan="2" style="width:60%"></td><td></td></tr>
+<tr><td><i class="small"></i></td><td><i style="width:60px"></i></td><td><i style="width:100px"></i></td></tr>
+</tbody></table>
+<h2>Cell percentage capped by percentage max-width</h2>
+<table id="percent-cap-cell" class="case percentage"><tbody>
+<tr><td style="width:80%;max-width:40%"><i class="small"></i></td><td><i style="width:100px"></i></td></tr>
+</tbody></table>
+<h2>Span percentage capped by percentage max-width</h2>
+<table id="percent-cap-span" class="case percentage"><tbody>
+<tr><td colspan="2" style="width:60%;max-width:40%"></td><td></td></tr>
+<tr><td style="width:20%"><i class="small"></i></td><td><i class="small"></i></td><td><i style="width:100px"></i></td></tr>
+</tbody></table>
+<h2>Column percentage capped by percentage max-width</h2>
+<table id="percent-cap-column" class="case percentage">
+<colgroup><col style="width:80%;max-width:40%"><col></colgroup><tbody>
+<tr><td><i class="small"></i></td><td><i style="width:100px"></i></td></tr>
+</tbody></table>
+<h2>Column-group percentage capped by percentage max-width</h2>
+<table id="percent-cap-group" class="case percentage">
+<colgroup span="1" style="width:80%;max-width:40%"></colgroup><colgroup span="1"></colgroup><tbody>
+<tr><td><i class="small"></i></td><td><i style="width:100px"></i></td></tr>
+</tbody></table>
+<h2>Caption wrapper and spaced internal tracks</h2>
+<table id="track-boxes" class="case" style="border-spacing:10px 7px">
+<caption style="height:24px;text-align:left">Top caption</caption>
+<colgroup id="track-group"><col id="track-span" span="2" style="width:40px"><col id="track-last" style="width:80px"></colgroup>
+<tbody id="track-rows"><tr id="track-row"><td></td><td></td><td></td></tr><tr><td></td><td></td><td></td></tr></tbody>
+<caption style="caption-side:bottom;height:24px;text-align:left">Bottom caption</caption>
+</table>
+<h2>RTL internal tracks</h2>
+<table id="track-boxes-rtl" class="case" style="border-spacing:10px 7px;direction:rtl">
+<caption style="height:24px;text-align:left">Top caption</caption>
+<colgroup><col span="2" style="width:40px"><col style="width:80px"></colgroup>
+<tbody><tr><td></td><td></td><td></td></tr><tr><td></td><td></td><td></td></tr></tbody>
+</table>
+<h2>Implicit column-group tracks</h2>
+<table id="track-boxes-implicit" class="case" style="border-spacing:10px 7px">
+<colgroup span="2" style="width:40px"></colgroup><colgroup style="width:80px"></colgroup>
+<tbody><tr><td></td><td></td><td></td></tr><tr><td></td><td></td><td></td></tr></tbody>
+</table>
+<h2>Collapsed internal tracks</h2>
+<table id="track-boxes-collapsed" class="case" style="border-collapse:collapse;border-spacing:10px 7px">
+<caption style="height:24px;text-align:left">Top caption</caption>
+<colgroup><col span="2" style="width:40px"><col style="width:80px"></colgroup>
+<tbody><tr><td></td><td></td><td></td></tr><tr><td></td><td></td><td></td></tr></tbody>
+</table>
+<h2>Relative captions retain their normal flow reservation</h2>
+<table id="relative-caption-control" class="case" style="width:200px">
+<caption style="height:24px;text-align:left">Top caption</caption>
+<tbody><tr><td></td></tr></tbody>
+<caption style="caption-side:bottom;height:24px;text-align:left">Bottom caption</caption>
+</table>
+<table id="relative-captions" class="case" style="width:200px">
+<caption id="relative-top" style="height:24px;text-align:left;position:relative;left:15px;top:8px">Top caption</caption>
+<tbody><tr><td></td></tr></tbody>
+<caption id="relative-bottom" style="caption-side:bottom;height:24px;text-align:left;position:relative;right:9px;top:-6px">Bottom caption</caption>
+</table>

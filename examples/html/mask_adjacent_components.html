@@ -1,0 +1,16 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Adjacent Mask Components</title>
+<style>
+  body { margin: 32px; background: white; }
+  button { width: 48px; height: 48px; padding: 8px; border: 0; background: #ddd; }
+  button::before { content: ""; display: block; width: 32px; height: 32px; background: #11385b; }
+  #adjacent::before {
+    mask: url(data:image/svg+xml,%3Csvg%20xmlns=%22http://www.w3.org/2000/svg%22%20viewBox=%220%200%2032%2032%22%3E%3Ccircle%20cx=%2216%22%20cy=%2216%22%20r=%2212%22%20fill=%22white%22/%3E%3C/svg%3E)no-repeat center center / contain;
+  }
+  #spaced::before {
+    mask: url(data:image/svg+xml,%3Csvg%20xmlns=%22http://www.w3.org/2000/svg%22%20viewBox=%220%200%2032%2032%22%3E%3Ccircle%20cx=%2216%22%20cy=%2216%22%20r=%2212%22%20fill=%22white%22/%3E%3C/svg%3E) no-repeat center center / contain;
+  }
+</style>
+<button id="adjacent" aria-label="Adjacent mask tokens"></button>
+<button id="spaced" aria-label="Spaced mask tokens"></button>

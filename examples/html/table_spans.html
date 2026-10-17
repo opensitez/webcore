@@ -1,0 +1,24 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Table span layout</title>
+<style>
+body { margin: 24px; font: 1rem sans-serif; }
+table { border-collapse: collapse; margin-block: 24px; }
+td { width: 60px; height: 30px; padding: 0; border: 1px solid #555; }
+td[rowspan] { background: #d9f4df; }
+</style>
+<h1>Table span layout</h1>
+<table id="extra-columns">
+<tr><td rowspan="2">A</td><td>B</td></tr>
+<tr><td>C</td><td>D</td><td id="last-cell">E</td></tr>
+</table>
+<table id="zero-span">
+<tbody><tr><td rowspan="0">A</td><td>B</td></tr>
+<tr><td>C</td></tr><tr><td>D</td></tr></tbody>
+<tbody><tr><td id="next-group">E</td><td>F</td></tr></tbody>
+</table>
+<table id="group-boundary">
+<tbody><tr><td rowspan="65534">A</td><td>B</td></tr>
+<tr><td>C</td></tr><tr><td>D</td></tr></tbody>
+<tbody><tr><td>E</td><td>F</td></tr></tbody>
+</table>

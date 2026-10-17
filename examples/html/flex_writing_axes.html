@@ -1,0 +1,63 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Flex writing axes</title>
+<style>
+body { margin:24px; font:14px/20px Arial; }
+h1 { font:bold 20px/28px Arial; }
+.cases { display:grid; grid-template-columns:repeat(4,160px); gap:24px; }
+.box { display:flex; width:120px; height:80px; background:#e8eef2; outline:1px solid #526474; }
+.child { width:20px; height:20px; flex:none; background:#235bc4; }
+.rl { writing-mode:vertical-rl; }
+.lr { writing-mode:vertical-lr; }
+.rtl { direction:rtl; }
+.column { flex-direction:column; }
+.row-reverse { flex-direction:row-reverse; }
+.column-reverse { flex-direction:column-reverse; }
+.positioned { position:relative; padding:7px; border:3px solid #526474; }
+.positioned > .child { position:absolute; }
+.gaps { column-gap:11px; row-gap:7px; }
+.percent-gaps { column-gap:10%; row-gap:20%; }
+.auto-margin > .child { margin:auto; }
+.fixed-margin > .child { margin:3px 4px 5px 6px; }
+.explicit-insets > .child { left:22px; top:12px; }
+</style>
+<h1>Flex writing axes</h1>
+<div class="cases">
+<div><p>Vertical RL row</p><div id="a" class="box rl"><div class="child"></div></div></div>
+<div><p>Vertical RL RTL row</p><div id="b" class="box rl rtl"><div class="child"></div></div></div>
+<div><p>Vertical RL row-reverse</p><div id="c" class="box rl row-reverse"><div class="child"></div></div></div>
+<div><p>Vertical RL column</p><div id="d" class="box rl column"><div class="child"></div></div></div>
+<div><p>Vertical RL column-reverse</p><div id="e" class="box rl column-reverse"><div class="child"></div></div></div>
+<div><p>Vertical LR row</p><div id="f" class="box lr"><div class="child"></div></div></div>
+<div><p>Vertical LR RTL column</p><div id="g" class="box lr rtl column"><div class="child"></div></div></div>
+<div><p>Horizontal RTL column</p><div id="h" class="box rtl column"><div class="child"></div></div></div>
+</div>
+<h1>Positioned flex children</h1>
+<div class="cases">
+<div><p>Vertical RL row</p><div id="i" class="box positioned rl"><div class="child"></div></div></div>
+<div><p>Vertical RL RTL row</p><div id="j" class="box positioned rl rtl"><div class="child"></div></div></div>
+<div><p>Vertical RL row-reverse</p><div id="k" class="box positioned rl row-reverse"><div class="child"></div></div></div>
+<div><p>Vertical RL column</p><div id="l" class="box positioned rl column"><div class="child"></div></div></div>
+<div><p>Vertical RL column-reverse</p><div id="m" class="box positioned rl column-reverse"><div class="child"></div></div></div>
+<div><p>Vertical LR row</p><div id="n" class="box positioned lr"><div class="child"></div></div></div>
+<div><p>Vertical LR RTL column</p><div id="o" class="box positioned lr rtl column"><div class="child"></div></div></div>
+<div><p>Horizontal RTL column</p><div id="p" class="box positioned rtl column"><div class="child"></div></div></div>
+</div>
+<h1>Positioned margins and explicit insets</h1>
+<div class="cases">
+<div><p>Vertical RL auto margins</p><div id="ma" class="box positioned rl auto-margin"><div class="child"></div></div></div>
+<div><p>Vertical RTL auto margins</p><div id="mb" class="box positioned rl rtl auto-margin"><div class="child"></div></div></div>
+<div><p>Vertical LR authored margins</p><div id="mc" class="box positioned lr fixed-margin"><div class="child"></div></div></div>
+<div><p>Horizontal explicit insets</p><div id="md" class="box positioned explicit-insets"><div class="child"></div></div></div>
+</div>
+<h1>Logical flex gaps</h1>
+<div class="cases">
+<div><p>Horizontal row fixed</p><div id="q" class="box gaps"><div class="child"></div><div class="child"></div></div></div>
+<div><p>Horizontal column fixed</p><div id="r" class="box gaps column"><div class="child"></div><div class="child"></div></div></div>
+<div><p>Vertical row fixed</p><div id="s" class="box gaps rl"><div class="child"></div><div class="child"></div></div></div>
+<div><p>Vertical column fixed</p><div id="t" class="box gaps rl column"><div class="child"></div><div class="child"></div></div></div>
+<div><p>Horizontal row percent</p><div id="u" class="box percent-gaps"><div class="child"></div><div class="child"></div></div></div>
+<div><p>Horizontal column percent</p><div id="v" class="box percent-gaps column"><div class="child"></div><div class="child"></div></div></div>
+<div><p>Vertical row percent</p><div id="w" class="box percent-gaps rl"><div class="child"></div><div class="child"></div></div></div>
+<div><p>Vertical column percent</p><div id="x" class="box percent-gaps rl column"><div class="child"></div><div class="child"></div></div></div>
+</div>

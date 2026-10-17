@@ -1,0 +1,40 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Native progress lifecycle</title>
+<style>
+  html { background: white; }
+  body { margin: 24px; color: #18343a; font: 16px/24px Arial, sans-serif; }
+  h1 { font-size: 24px; line-height: 32px; }
+  main { display: grid; grid-template-columns: repeat(2, minmax(0, 280px)); gap: 24px; }
+  section { min-width: 0; }
+  h2 { margin: 0 0 12px; font-size: 16px; line-height: 24px; font-weight: normal; }
+  progress, meter { display: block; width: 240px; height: 20px; accent-color: #087e75; }
+  #fractional { position: relative; left: .25px; top: .5px; }
+  #clipped-owner { width: 160px; overflow: hidden; border-radius: 9px; }
+  #transformed-owner { transform: translate(3px, 2px) rotate(4deg); transform-origin: left center; }
+  #opacity-owner { opacity: .6; }
+  #vertical { writing-mode: vertical-rl; width: 20px; height: 100px; }
+  #scroller { width: 260px; height: 72px; overflow: auto; border: 1px solid #71928e; }
+  .spacer { height: 90px; }
+  #suppressed { appearance: none; }
+  #below-fold { margin-top: 950px; }
+  @media (max-width: 640px) { main { grid-template-columns: minmax(0, 280px); } }
+</style>
+<h1>Native progress lifecycle</h1>
+<main>
+  <section><h2>Indeterminate</h2><progress id="plain"></progress></section>
+  <section><h2>Determinate</h2><progress id="determinate" value=".6"></progress></section>
+  <section><h2>Fractional placement</h2><progress id="fractional"></progress></section>
+  <section><h2>Rounded overflow clip</h2><div id="clipped-owner"><progress id="clipped"></progress></div></section>
+  <section><h2>Transform</h2><div id="transformed-owner"><progress id="transformed"></progress></div></section>
+  <section><h2>Opacity</h2><div id="opacity-owner"><progress id="opacity"></progress></div></section>
+  <section><h2>RTL</h2><progress id="rtl" dir="rtl"></progress></section>
+  <section><h2>Vertical RTL</h2><progress id="vertical" dir="rtl"></progress></section>
+  <section><h2>Overflow re-entry</h2><div id="scroller"><div class="spacer"></div><progress id="nested"></progress><div class="spacer"></div></div></section>
+  <section><h2>Author appearance disabled</h2><progress id="suppressed"></progress></section>
+  <section><h2>Meter</h2><meter id="meter" value=".6"></meter></section>
+</main>
+<section id="below-fold"><h2>Viewport re-entry</h2><progress id="offscreen"></progress></section>
+</html>

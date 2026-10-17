@@ -1,0 +1,36 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<title>Outline styles</title>
+<style>
+body { margin: 32px; font: 14px/20px Arial, sans-serif; background: white; }
+h1 { font: 20px/28px Arial, sans-serif; margin: 0 0 28px; }
+.gallery { display: grid; grid-template-columns: repeat(4, 120px); gap: 40px 36px; }
+.case { height: 80px; }
+.box { width: 100px; height: 40px; margin: 12px 10px; background: #f7f7f7;
+  outline: 6px solid #b46432; outline-offset: 4px; }
+.round { border-radius: 12px; }
+#dashed { outline-style: dashed; }
+#dotted { outline-style: dotted; }
+#double { outline-style: double; }
+#groove { outline-style: groove; }
+#ridge { outline-style: ridge; }
+#inset { outline-style: inset; }
+#outset { outline-style: outset; }
+#negative { outline: 8px solid red; outline-offset: -100px; }
+#negative-double { outline: 8px double blue; outline-offset: -100px; }
+</style>
+<h1>Outline styles</h1>
+<div class="gallery">
+<div class="case">Solid<div id="solid" class="box"></div></div>
+<div class="case">Dashed<div id="dashed" class="box round"></div></div>
+<div class="case">Dotted<div id="dotted" class="box round"></div></div>
+<div class="case">Double<div id="double" class="box round"></div></div>
+<div class="case">Groove<div id="groove" class="box round"></div></div>
+<div class="case">Ridge<div id="ridge" class="box round"></div></div>
+<div class="case">Inset<div id="inset" class="box round"></div></div>
+<div class="case">Outset<div id="outset" class="box round"></div></div>
+<div class="case">Negative offset<div id="negative" class="box"></div></div>
+<div class="case">Negative double<div id="negative-double" class="box"></div></div>
+</div>
+</html>

@@ -1,0 +1,52 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Grid track grammar</title>
+<style>
+  body { margin: 24px; color: #20252a; background: white; font: 14px sans-serif; }
+  h1 { font-size: 22px; }
+  p { margin: 16px 0 5px; }
+  .grid { display: grid; width: 400px; max-width: 100%; grid-template-columns: [start] 120px [middle] 1fr [end]; grid-template-rows: 30px; gap: 8px; }
+  .grid > div { min-width: 0; background: #187d70; }
+  .grid > div + div { background: #c44262; }
+  #bad-fr { grid-template-columns: 1.fr 1fr; }
+  #bad-px { grid-template-columns: 1.px 1fr; }
+  #bad-number { grid-template-columns: 120 1fr; }
+  #bad-repeat { grid-template-columns: [lost] repeat(2, 1.fr); }
+  #bad-minmax { grid-template-columns: minmax(1fr, 120px) 1fr; }
+  #bad-shorthand { grid-template: 60px / 1.px 1fr; }
+  #math { grid-template-columns: calc(100px + 20px) 1fr; }
+  #minmax { grid-template-columns: minmax(120px, 120px) 1fr; }
+  #repeat { grid-template-columns: repeat(1, [start] 120px) [middle] 1fr [end]; }
+  #auto-fit { grid-template-columns: repeat(auto-fit, minmax(120px, 1fr)); }
+  .subgrid { grid-column: 1 / -1; display: grid; grid-template-columns: subgrid; }
+  .subgrid > div { background: #187d70; }
+  .subgrid > div + div { background: #c44262; }
+</style>
+<h1>Grid track grammar</h1>
+<p>Reference: 120px / remaining width, 30px row.</p>
+<div class="grid" id="reference"><div></div><div></div></div>
+<p>Invalid fractional token preserves the reference.</p>
+<div class="grid" id="bad-fr"><div></div><div></div></div>
+<p>Invalid pixel token preserves the reference.</p>
+<div class="grid" id="bad-px"><div></div><div></div></div>
+<p>Invalid nonzero unitless track preserves the reference.</p>
+<div class="grid" id="bad-number"><div></div><div></div></div>
+<p>Invalid repeat body preserves tracks and line names.</p>
+<div class="grid" id="bad-repeat"><div></div><div></div></div>
+<p>Invalid flexible minimum preserves the reference.</p>
+<div class="grid" id="bad-minmax"><div></div><div></div></div>
+<p>Invalid shorthand preserves both columns and row height.</p>
+<div class="grid" id="bad-shorthand"><div></div><div></div></div>
+<p>Valid calculation matches the reference.</p>
+<div class="grid" id="math"><div></div><div></div></div>
+<p>Valid minmax matches the reference.</p>
+<div class="grid" id="minmax"><div></div><div></div></div>
+<p>Valid named repeat matches the reference.</p>
+<div class="grid" id="repeat"><div></div><div></div></div>
+<p>Valid auto-fit: three equal tracks at full width.</p>
+<div class="grid" id="auto-fit"><div></div><div></div><div></div></div>
+<p>Valid subgrid inherits the reference columns.</p>
+<div class="grid"><div class="subgrid"><div></div><div></div></div></div>
+</html>

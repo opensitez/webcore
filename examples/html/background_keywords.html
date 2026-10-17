@@ -1,0 +1,41 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<title>Background Keyword Tokens</title>
+<style>
+body { margin:24px; font:16px/24px Arial,sans-serif; color:#17262b; }
+main { display:grid; grid-template-columns:280px 280px; gap:20px; }
+.sample { width:240px; height:72px; padding:12px; border:2px solid #394b54;
+  background:linear-gradient(90deg,#168174 50%,transparent 50%) 0 0/24px 24px repeat-x content-box padding-box #d9e8ed; }
+#escaped { background:linear-gradient(90deg,#168174 50%,transparent 50%) 0 0/24px 24px r\65 peat-x c\6f ntent-box p\61 dding-box #d9e8ed; }
+#comments { background-repeat:sp\61 ce/**/round; }
+#reference { background-repeat:space round; }
+#fallback { background-repeat:no-repeat; background-repeat:re/**/peat; }
+#query { background-repeat:no-repeat; }
+.texture { background-image:url("data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAYAAABytg0kAAAAE0lEQVR4nGMQayxpYIABS++Q/wAa0ANjo205igAAAABJRU5ErkJggg==");
+  background-size:2px 2px; background-repeat:repeat; background-position:.25px .75px;
+  border-radius:8px; }
+#texture-reference { image-rendering:smooth; }
+.space-edge { width:100px; height:60px; padding:20px; border:0;
+  background-origin:content-box; background-clip:padding-box;
+  background-size:30px 20px; background-repeat:space no-repeat;
+  background-position:0 0; background-color:transparent; }
+#space-raster-edge { background-image:url("data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/iZk9HQAAAABJRU5ErkJggg=="); }
+#space-gradient-edge { background-image:linear-gradient(red,red); }
+@supports(background-repeat:sp\61 ce/**/round) { #query { background-repeat:space round; } }
+@supports(background-repeat:repeat-x repeat-y) { #query { border-color:red; } }
+@supports(background-clip:no-clip) { #query { color:red; } }
+</style>
+<main>
+<div class="sample" id="plain">Plain shorthand</div>
+<div class="sample" id="escaped">Escaped shorthand</div>
+<div class="sample" id="comments">Comment-separated repeat</div>
+<div class="sample" id="reference">Plain repeat reference</div>
+<div class="sample" id="fallback">Invalid split-token fallback</div>
+<div class="sample" id="query">Feature-query result</div>
+<div class="sample texture" id="texture">Repeated translucent raster</div>
+<div class="sample texture" id="texture-reference">Explicit smooth raster</div>
+<div class="sample space-edge" id="space-raster-edge" aria-label="Space raster outside positioning area"></div>
+<div class="sample space-edge" id="space-gradient-edge" aria-label="Space gradient outside positioning area"></div>
+</main>
+</html>

@@ -1,0 +1,50 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<title>CSS timing tokens</title>
+<style>
+body { margin:24px; font:18px/28px Arial,sans-serif; }
+.case { margin:12px 0; padding:12px; border:1px solid #555;
+    transition:opacity 2s, width 3s; animation:pulse 2s, glow 3s; }
+#escaped { transition-duration:1\6d s, 2S; animation-duration:1\6d s, 2S; }
+#invalid { transition-duration:1ms, garbage; animation-duration:1ms,; }
+#delay { transition-delay:-5MS, calc(1s / 2); animation-delay:-5MS, calc(1s / 2); }
+#clamped { transition-duration:calc(-1s), 2s; animation-duration:calc(-1s), 2s; }
+#variable { --time:1\6d s; transition-duration:var(--time), 2S;
+    animation-duration:var(--time), 2S; }
+@supports (transition-duration:1\6d s) { #supported { border-color:green; } }
+#assignment { animation:3s none backwards; }
+#disabled-slot { animation:none 2s, glow 3s paused; }
+#invalid-shorthand { animation:pulse 2s paused; animation:glow 1s, pulse 1s 2s 3s; }
+#escaped-shorthand { animation:p\75 lse 2S EASE-IN -5MS 3 ALTERNATE BOTH PAUSED; }
+#easing-math { transition-timing-function:cubic-bezier(calc(1 / 2), min(0,1), .5, max(1,0)), st\65 ps(calc(1 + 2), JUMP-END);
+    animation-timing-function:cubic-bezier(calc(1 / 2), min(0,1), .5, max(1,0)), st\65 ps(calc(1 + 2), JUMP-END); }
+#easing-linear { transition-timing-function:linear(0% 0, 25% calc(1 / 2) 50%, 100% 1);
+    animation-timing-function:linear(0% 0, 25% calc(1 / 2) 50%, 100% 1); }
+#easing-canonical { transition-timing-function:linear(0 0%, .5 25% 50%, 1 100%);
+    animation-timing-function:linear(0 0%, .5 25% 50%, 1 100%); }
+#easing-invalid { transition-timing-function:ease-in, linear; animation-timing-function:ease-in, linear;
+    transition-timing-function:linear, nonsense; animation-timing-function:linear, nonsense; }
+#easing-omitted { transition:opacity 2s linear(0, .25, 1); animation:pulse 2s linear(0, .25, 1); }
+#easing-expanded { transition:opacity 2s linear(0, .25 25% 75%, 1); animation:pulse 2s linear(0, .25 25% 75%, 1); }
+#easing-fixed { transition:opacity 2s linear(0 20%, .5 10%, 1); animation:pulse 2s linear(0 20%, .5 10%, 1); }
+</style>
+<h1>CSS timing tokens</h1>
+<div class="case" id="escaped">Escaped and uppercase units</div>
+<div class="case" id="invalid">Invalid list preserves earlier durations</div>
+<div class="case" id="delay">Negative and calculated delays</div>
+<div class="case" id="clamped">Calculated negative duration clamps to zero</div>
+<div class="case" id="variable">Custom property timing units</div>
+<div class="case" id="supported">Escaped unit feature query</div>
+<div class="case" id="assignment">Later fill keyword becomes an animation name</div>
+<div class="case" id="disabled-slot">Disabled first slot retains its duration</div>
+<div class="case" id="invalid-shorthand">Invalid later shorthand preserves the earlier value</div>
+<div class="case" id="escaped-shorthand">Escaped name and uppercase shorthand components</div>
+<div class="case" id="easing-math">Calculated Bezier and escaped step functions</div>
+<div class="case" id="easing-linear">Linear output and percentages in either order</div>
+<div class="case" id="easing-canonical">Canonical linear control point readback</div>
+<div class="case" id="easing-invalid">Invalid easing list preserves the previous list</div>
+<div class="case" id="easing-omitted">Omitted inputs stay omitted in readback</div>
+<div class="case" id="easing-expanded">Two input positions expand without inventing omitted ones</div>
+<div class="case" id="easing-fixed">Decreasing authored inputs use their fixed positions</div>
+</html>

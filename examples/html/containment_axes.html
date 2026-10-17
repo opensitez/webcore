@@ -1,0 +1,27 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Containment sizing axes</title>
+<style>
+body { margin: 24px; font: 14px/20px Arial; }
+h1 { font: bold 20px/28px Arial; }
+.cases { display: grid; grid-template-columns: repeat(4, 160px); gap: 24px; }
+.case { height: 120px; }
+.box { width: 120px; contain-intrinsic-height: 23px; background: #d2e8f9; outline: 1px solid #225577; font: 10px/20px Arial; }
+.child { width: 80px; height: 60px; background: #bde1c5; }
+.vertical { writing-mode: vertical-rl; contain: inline-size; }
+.flex { display: flex; }
+.grid { display: grid; }
+.inline { display: inline-block; }
+.full { contain: size; }
+</style>
+<h1>Containment sizing axes</h1>
+<div class="cases">
+<div class="case"><p>Horizontal control</p><div id="control" class="box" style="contain:inline-size"><div class="child"></div></div></div>
+<div class="case"><p>Vertical block</p><div id="block" class="box vertical"><div class="child"></div></div></div>
+<div class="case"><p>Vertical flex</p><div id="flex" class="box vertical flex"><div class="child"></div></div></div>
+<div class="case"><p>Vertical grid</p><div id="grid" class="box vertical grid"><div class="child"></div></div></div>
+<div class="case"><p>Vertical inline-block</p><div id="inline" class="box vertical inline"><div class="child"></div></div></div>
+<div class="case"><p>Vertical text</p><div id="text" class="box vertical">Text content</div></div>
+<div class="case"><p>Full containment text</p><div id="full" class="box full">Text content</div></div>
+<div class="case"><p>Query container</p><div id="query" class="box" style="writing-mode:vertical-lr;container-type:inline-size"><div class="child"></div></div></div>
+</div>

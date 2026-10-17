@@ -1,0 +1,21 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<title>Range Direction</title>
+<style>
+  :root { color-scheme: light dark; font-family: system-ui; }
+  body { margin: 32px; }
+  main { display: grid; grid-template-columns: repeat(2, 240px); gap: 24px; }
+  label { display: flex; flex-direction: column; align-items: start; gap: 12px; }
+  input { accent-color: #16745a; width: 200px; height: 24px; }
+  .vertical { writing-mode: vertical-lr; width: 24px; height: 160px; }
+  .rtl { direction: rtl; }
+</style>
+<h1>Range Direction</h1>
+<main>
+  <label>Horizontal LTR<input id="horizontal-ltr" type="range" min="0" max="100" value="25"></label>
+  <label>Horizontal RTL<input id="horizontal-rtl" class="rtl" type="range" min="0" max="100" value="25"></label>
+  <label>Vertical LTR<input id="vertical-ltr" class="vertical" type="range" min="0" max="100" value="25"></label>
+  <label>Vertical RTL<input id="vertical-rtl" class="vertical rtl" type="range" min="0" max="100" value="25"></label>
+</main>
+</html>

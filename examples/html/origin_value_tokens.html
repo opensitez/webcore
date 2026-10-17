@@ -1,0 +1,35 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Origin value tokens</title>
+<style>
+body { margin:24px; font:16px sans-serif; }
+.sample { display:inline-block; vertical-align:top; width:320px; margin:0 16px 20px 0; }
+.space { width:300px; height:180px; background:#e1f0f8; border:3px solid #147b39; }
+.space img { display:block; width:180px; height:100px; margin:30px 40px; transform:rotate(20deg); }
+.sample p { margin:8px 0; }
+#fallback { transform-origin:23px 37px; transform-origin:left left; }
+#escaped { transform-origin:t\6f p r\69 ght; }
+#surplus { transform-origin:23px 37px; transform-origin:right 10px bottom 20px; }
+#math { transform-origin:calc(50% + 2px) top; }
+#depth { transform-origin:calc(50% + 2px) top calc(1em - 2rem); }
+#perspective-math { perspective-origin:calc(50% + 2px) top; border-color:black; }
+#perspective-four { perspective-origin:right 10px bottom 20px; border-color:black; }
+#animated-origin { font-size:40px; transform-origin:calc(50% + 1em) center; animation:origin-sample 1s linear -0.5s both paused; }
+#animated-perspective { perspective-origin:left top; animation:perspective-sample 1s linear -0.5s both paused; }
+@keyframes origin-sample { to { transform-origin:right top 1em; } }
+@keyframes perspective-sample { to { perspective-origin:right 10px bottom 20px; } }
+@supports (transform-origin:left left) { #fallback-space { border-color:black; } }
+@supports (transform-origin:right 10px bottom 20px) { #surplus-space { border-color:black; } }
+@supports (perspective-origin:calc(50% + 2px) top) { #perspective-math { border-color:#147b39; } }
+@supports (perspective-origin:right 10px bottom 20px) { #perspective-four { border-color:#147b39; } }
+</style>
+<h1>Origin value tokens</h1>
+<div class="sample"><div id="fallback-space" class="space"><img id="fallback" src="../silicon.png"></div><p>Invalid axes preserve fallback</p></div>
+<div class="sample"><div class="space"><img id="escaped" src="../silicon.png"></div><p>Escaped origin keywords</p></div>
+<div class="sample"><div id="surplus-space" class="space"><img id="surplus" src="../silicon.png"></div><p>Surplus transform components</p></div>
+<div class="sample"><div class="space"><img id="math" src="../silicon.png"></div><p>Nested math origin</p></div>
+<div class="sample"><div class="space"><img id="depth" src="../silicon.png"></div><p>Retained signed depth origin</p></div>
+<div class="sample"><div id="perspective-math" class="space"><img src="../silicon.png"></div><p>Perspective math grammar</p></div>
+<div class="sample"><div id="perspective-four" class="space"><img src="../silicon.png"></div><p>Perspective edge grammar</p></div>
+<div class="sample"><div class="space"><img id="animated-origin" src="../silicon.png"></div><p>Paused contextual origin midpoint</p></div>
+<div class="sample"><div id="animated-perspective" class="space"><img src="../silicon.png"></div><p>Paused perspective midpoint</p></div>

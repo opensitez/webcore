@@ -1,0 +1,22 @@
+<!doctype html>
+<html>
+<meta charset="utf-8">
+<title>Language range selectors</title>
+<style>
+body { font: 18px Arial, sans-serif; margin: 24px; }
+p { padding: 8px; border: 1px solid #555; }
+p:lang(fr, "de-*-DE") { color: #126b32; }
+p:lang("*-Latn") { background: #dcecff; }
+p:lang("") { background: #fff0cc; }
+p:lang(\*-Latn) { border-color: #237bc0; }
+p:lang(de, *) { background: red; }
+</style>
+<div lang="de-Latn-DE">
+<p id="german">German, Latin script, Germany</p>
+<div lang=""><p id="untagged">Unknown language, inheritance stopped</p></div>
+</div>
+<p id="french" lang="fr">French</p>
+<p id="private" lang="de-x-DE">Private-use boundary</p>
+<p id="undetermined" lang="und">Explicitly undetermined</p>
+<p id="unknown">Untagged document</p>
+</html>

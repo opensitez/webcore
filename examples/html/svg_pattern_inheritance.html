@@ -1,0 +1,38 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<title>SVG Pattern Inheritance</title>
+<style>
+body { margin: 24px; font-family: sans-serif; }
+svg { display: block; margin-bottom: 24px; }
+</style>
+<h1>SVG Pattern Inheritance</h1>
+<h2>Definition-tree fill</h2>
+<svg width="300" height="40" viewBox="0 0 300 40" fill="red">
+  <defs fill="blue" style="display:none">
+    <pattern id="definition" width="30" height="100%" patternUnits="userSpaceOnUse">
+      <rect width="15" height="40"/>
+    </pattern>
+  </defs>
+  <rect width="300" height="40" fill="url(#definition)"/>
+</svg>
+<h2>Independent repeated uses</h2>
+<svg width="300" height="40" viewBox="0 0 300 40">
+  <defs>
+    <pattern id="repeat" width="30" height="40" patternUnits="userSpaceOnUse">
+      <path d="M0 20H5L10 5L15 35L20 20H30" fill="none" stroke="black"/>
+    </pattern>
+  </defs>
+  <rect width="140" height="40" fill="url(#repeat)"/>
+  <rect x="160" width="140" height="40" fill="url(#repeat)"/>
+</svg>
+<h2>Explicit circular reference fallback</h2>
+<svg width="300" height="40" viewBox="0 0 300 40">
+  <defs>
+    <pattern id="cycle" width="30" height="40" patternUnits="userSpaceOnUse">
+      <rect width="15" height="40" fill="url(#cycle) green"/>
+    </pattern>
+  </defs>
+  <rect width="300" height="40" fill="url(#cycle)"/>
+</svg>
+</html>

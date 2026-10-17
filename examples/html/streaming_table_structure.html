@@ -1,0 +1,27 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<title>Streaming Table Structure</title>
+<style>
+body { margin:20px; font:16px/20px sans-serif; color:#18252b; background:white }
+h1 { font-size:24px }
+h2 { font-size:16px; margin:20px 0 8px }
+table { border-spacing:0; width:200px }
+td, th { padding:4px; border:1px solid #53636f }
+table > tbody > tr > td { background:#b6ded3 }
+thead { background:#bad9ed }
+tfoot { background:#eedb98 }
+#nested { width:60px }
+</style>
+<h1>Streaming Table Structure</h1>
+<h2>Implicit Row Group</h2>
+<table id="rows"><tr><td id="a">A</td></tr><tr><td id="b">B</td></tr></table>
+<h2>Bare Cells</h2>
+<table id="cells"><td id="c">C</td><td id="d">D</td></table>
+<h2>Implicit Column Group</h2>
+<table id="columns"><col style="width:60px"><col style="width:140px"><tr><td>E</td><td>F</td></tr></table>
+<h2>Omitted Closing Tags</h2>
+<table id="groups"><thead><tr><th>Head<tbody><td><b>First<tr><td>Second<tfoot><td>Foot</table>
+<h2>Nested Table</h2>
+<table id="outer"><tr><td><table id="nested"><tr><td>N</td></tr></table></td></tr></table>
+</html>

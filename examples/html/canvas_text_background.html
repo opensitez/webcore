@@ -1,0 +1,21 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<title>Canvas and local text backgrounds</title>
+<style>
+  html { min-height: 100%; }
+  body {
+    margin: 24px;
+    font: 24px/48px Arial, sans-serif;
+    background: linear-gradient(90deg, #165d9c, #1b8167);
+    background-clip: text;
+    color: transparent;
+  }
+  #local {
+    background: linear-gradient(90deg, #e9bf3b, white);
+    background-clip: text;
+  }
+</style>
+Canvas-owned text <span id="inherited">must not acquire a local fill.</span>
+<span id="local">Local descendant fill</span>
+</html>

@@ -1,0 +1,33 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Tab stops</title>
+<style>
+body { margin:24px; font:16px sans-serif; }
+.probe { white-space:pre; font:16px/24px monospace; tab-size:40px; margin:12px 0; border:1px solid #333; width:240px; }
+.marker { display:inline-block; width:2px; height:16px; background:#147b39; vertical-align:middle; }
+#indent { text-indent:20px; }
+#zero { tab-size:0; }
+#number { tab-size:4; }
+#fraction { tab-size:2.5; }
+#threshold { tab-size:40px; }
+#wrap { white-space:pre-wrap; width:60px; }
+#intrinsic { width:max-content; }
+#hang-right, #hang-forced { white-space:pre-wrap; text-align:right; width:80px; }
+#break { white-space:break-spaces; width:60px; }
+#hang-overflow { white-space:pre-wrap; text-align:right; width:20px; }
+#minimum { white-space:pre-wrap; width:min-content; }
+</style>
+<h1>Tab stops</h1>
+<div id="length" class="probe">A&#9;<span id="length-stop" class="marker"></span>B</div>
+<div id="indent" class="probe">A&#9;<span id="indent-stop" class="marker"></span>B</div>
+<div id="zero" class="probe">A&#9;<span id="zero-stop" class="marker"></span>B</div>
+<div id="number" class="probe">A&#9;<span id="number-stop" class="marker"></span>B</div>
+<div id="fraction" class="probe">A&#9;<span id="fraction-stop" class="marker"></span>B</div>
+<div id="threshold" class="probe">AAAA&#9;<span id="threshold-stop" class="marker"></span>B</div>
+<div id="wrap" class="probe">A&#9;BB&#9;C</div>
+<div id="intrinsic" class="probe">A&#9;B&#9;C</div>
+<div id="hang-right" class="probe">A  </div>
+<div id="hang-forced" class="probe">A  &#10;B</div>
+<div id="break" class="probe">A&#9;BB&#9;C</div>
+<div id="hang-overflow" class="probe">A  </div>
+<div id="minimum" class="probe">A&#9;BB&#9;C</div>

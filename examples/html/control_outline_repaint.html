@@ -1,0 +1,15 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<title>Control outline repaint</title>
+<style>
+body { margin: 0; background: #eef; font: 16px Arial, sans-serif; }
+input { position: absolute; left: 40px; top: 40px; width: 180px; height: 30px;
+  box-sizing: border-box; background: white; border: 1px solid #888;
+  outline: 2px solid blue; outline-offset: 3px; }
+input:focus { outline: 5px dashed red; outline-offset: 8px; }
+button { position: absolute; left: 40px; top: 110px; }
+</style>
+<input id="edit" value="Focus outline">
+<button id="blur" type="button">Move focus</button>
+</html>

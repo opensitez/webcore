@@ -1,0 +1,25 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Repeating gradients</title>
+<style>
+body { margin:12px; font:14px/20px sans-serif; }
+main { display:grid; grid-template-columns:repeat(3,160px); gap:12px; }
+.case { width:160px; height:100px; color:black; }
+#linear { background:repeating-linear-gradient(to right,red 0px,blue 20px); }
+#offset { background:repeating-linear-gradient(to right,red 10px,blue 30px); }
+#negative { background:repeating-linear-gradient(to right,red -10px,blue 10px); }
+#radial { background:repeating-radial-gradient(circle 20px,red 0px,blue 10px); }
+#radial-offset { background:repeating-radial-gradient(circle 20px,red 10px,blue 30px); }
+#radial-negative { background:repeating-radial-gradient(circle 20px,red -10px,blue 10px); }
+#zero { background:repeating-linear-gradient(to right,red 10px,blue 10px); }
+#small { background:repeating-linear-gradient(to right,red 0px,blue .01px); }
+#height { background:repeating-radial-gradient(ellipse 20px 0px,red 0px,blue 20px); }
+#alpha { background-color:white; background-image:repeating-linear-gradient(to right,transparent 10px,red 10px); }
+#text { font:bold 28px/40px sans-serif; background:repeating-linear-gradient(to right,red 0px,blue 20px); background-clip:text; color:transparent; }
+</style>
+<main>
+<div class="case" id="linear">Linear</div><div class="case" id="offset">Positive offset</div><div class="case" id="negative">Negative offset</div>
+<div class="case" id="radial">Radial</div><div class="case" id="radial-offset">Radial offset</div><div class="case" id="radial-negative">Radial negative</div>
+<div class="case" id="zero">Zero period</div><div class="case" id="small">Subpixel period</div><div class="case" id="height">Zero ellipse height</div>
+<div class="case" id="alpha">Premultiplied average</div><div class="case" id="text">Repeating text</div>
+</main>

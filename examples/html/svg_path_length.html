@@ -1,0 +1,20 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>SVG path length calibration</title>
+<style>
+body { margin:16px; font:14px/20px sans-serif; background:white; color:black; }
+main { display:grid; grid-template-columns:repeat(3,160px); gap:16px; }
+svg { display:block; width:100px; height:100px; background:#eee; }
+path,rect { fill:none; stroke:#087f5b; stroke-width:4px; }
+</style>
+<main>
+<section>Calibrated<svg><path id="calibrated" d="M0 50H100" pathLength="10" stroke-dasharray="1 2" stroke-dashoffset=".5"/></svg></section>
+<section>Reference<svg><path id="reference" d="M0 50H100" stroke-dasharray="10 20" stroke-dashoffset="5"/></svg></section>
+<section>Percentages<svg><path id="percent" d="M0 50H100" pathLength="10" stroke-dasharray="10% 20%" stroke-dashoffset="5%"/></svg></section>
+<section>Mixed math<svg><path id="mixed" d="M0 50H100" pathLength="10" style="stroke-dasharray:calc(1px + 10%) 2px;stroke-dashoffset:calc(.5px + 5%)"/></svg></section>
+<section>Math reference<svg><path id="mixed-reference" d="M0 50H100" stroke-dasharray="20 20" stroke-dashoffset="10"/></svg></section>
+<section>Basic shape<svg><rect id="shape" x="10" y="10" width="80" height="80" pathLength="32" stroke-dasharray="1 2" stroke-dashoffset=".5"/></svg></section>
+<section>Zero length<svg><path id="zero-positive" d="M0 50H100" pathLength="0" stroke-dasharray="1 1"/></svg></section>
+<section>Zero dash<svg><path id="zero-gap" d="M0 50H100" pathLength="0" stroke-dasharray="0 1"/></svg></section>
+<section>Zero percentage<svg><path id="zero-percent" d="M0 50H100" pathLength="0" stroke-dasharray="10% 20%"/></svg></section>
+</main>

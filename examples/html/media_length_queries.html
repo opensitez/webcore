@@ -1,0 +1,22 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<title>Media Length Queries</title>
+<style>
+  body { margin: 24px; color: #18212a; background: white; font: 16px/1.5 sans-serif; }
+  h1 { font-size: 24px; }
+  .case { padding: 12px; margin: 12px 0; border: 3px solid #25985c; }
+  #exact { border-color: #64717d; }
+  @media (width: 1440px) { #exact { border-color: #25985c; } }
+  @media (width: 100vw) { #viewport { background: #e6f6ec; } }
+  @media (min-width: calc(100px + 0%)) { #invalid { background: #e89c98; } }
+  @media not (min-width: calc(100px + 10%)) { #negated { background: #e89c98; } }
+  @media (width >= calc(100px + 10%)), (width: 100vw) { #recovery { background: #e6f6ec; } }
+</style>
+<h1>Media Length Queries</h1>
+<div id="exact" class="case">Exact width: green border only at 1440 CSS pixels.</div>
+<div id="viewport" class="case">Current viewport: pale green at every width.</div>
+<div id="invalid" class="case">Percentage calculation: white, including a zero percentage.</div>
+<div id="negated" class="case">Invalid calculation under negation: white.</div>
+<div id="recovery" class="case">Valid comma-list alternative: pale green.</div>
+</html>

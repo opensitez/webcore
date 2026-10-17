@@ -1,0 +1,78 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Logical viewport border images and masks</title>
+  <style>
+    :root {
+      --tile: 10vi 4vb;
+      --place: 1vi 1vb;
+      --raster: url("data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAYAAABytg0kAAAAE0lEQVR4nGP4z8AAQmAKSDAwAAA/0gX7BydG0gAAAABJRU5ErkJggg==");
+    }
+    body { margin: 24px; color: #203438; background: white; font: 16px/22px Arial, sans-serif; }
+    h1 { margin: 0 0 24px; font-size: 24px; line-height: 30px; }
+    main { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 24px 32px; max-width: 900px; }
+    h2 { margin: 0 0 8px; font-size: 16px; line-height: 22px; font-weight: 400; }
+    .stage { box-sizing: border-box; width: 100%; height: 120px; padding: 12px; background: #eef2f3; }
+    .vertical { writing-mode: vertical-rl; }
+    .border-target {
+      box-sizing: border-box; width: 240px; max-width: 100%; height: 88px;
+      border: 8px solid transparent; background: white;
+      border-image-source: linear-gradient(45deg, #087e75, #ce4d78);
+      border-image-slice: 1; border-image-repeat: stretch;
+    }
+    #border-physical { border-image-width: 1vw; border-image-outset: .3vh; }
+    #border-logical { border-image-width: calc(.7vi + 1%); border-image-outset: .3vb; }
+    .mask-target {
+      width: 280px; max-width: 100%; height: 90px;
+      background: #087e75; background-image: linear-gradient(90deg, #087e75, #ce4d78);
+      mask-size: var(--tile); mask-position: var(--place); mask-repeat: no-repeat;
+    }
+    .gradient { mask-image: linear-gradient(white, white); }
+    .bitmap { mask-image: var(--raster); mask-mode: alpha; }
+    .inherited-context { writing-mode: horizontal-tb; mask-size: 10vi 4vb; mask-position: 1vi 1vb; }
+    #mask-inherited { mask-size: inherit; mask-position: inherit; }
+    @media (max-width: 620px) {
+      main { grid-template-columns: minmax(0, 1fr); }
+    }
+  </style>
+</head>
+<body>
+  <h1>Logical viewport border images and masks</h1>
+  <main>
+    <section>
+      <h2>Physical viewport border image</h2>
+      <div class="stage"><div class="border-target" id="border-physical"></div></div>
+    </section>
+    <section>
+      <h2>Vertical logical border image</h2>
+      <div class="stage"><div class="border-target vertical" id="border-logical"></div></div>
+    </section>
+    <section>
+      <h2>Horizontal gradient mask</h2>
+      <div class="stage"><div class="mask-target gradient" id="mask-gradient-horizontal"></div></div>
+    </section>
+    <section>
+      <h2>Vertical gradient mask</h2>
+      <div class="stage"><div class="mask-target gradient vertical" id="mask-gradient-vertical"></div></div>
+    </section>
+    <section>
+      <h2>Horizontal bitmap mask</h2>
+      <div class="stage"><div class="mask-target bitmap" id="mask-bitmap-horizontal"></div></div>
+    </section>
+    <section>
+      <h2>Vertical bitmap mask</h2>
+      <div class="stage"><div class="mask-target bitmap vertical" id="mask-bitmap-vertical"></div></div>
+    </section>
+    <section>
+      <h2>Inherited horizontal mask lengths</h2>
+      <div class="stage inherited-context"><div class="mask-target gradient vertical" id="mask-inherited"></div></div>
+    </section>
+    <section>
+      <h2>Inherited tokens, vertical mask lengths</h2>
+      <div class="stage"><div class="mask-target gradient vertical" id="mask-variable"></div></div>
+    </section>
+  </main>
+</body>
+</html>

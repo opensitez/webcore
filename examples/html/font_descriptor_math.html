@@ -1,0 +1,23 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Font descriptor calculations</title>
+<style>
+body { margin: 24px; font-family: Arial, sans-serif; font-size: 20px; }
+.case { width: 480px; margin-bottom: 16px; padding: 8px; background: #e7f0ec; color: #152721; }
+@font-face {
+  font-family: "Calculated Metrics";
+  src: local("Arial");
+  size-adjust: calc(80% + 30%);
+  ascent-override: min(120%, 130%);
+  descent-override: calc(10% + 10%);
+  line-gap-override: calc(2% * 5);
+}
+#metrics { font-family: "Calculated Metrics", sans-serif; }
+#weight { font-weight: calc(400 + 300); font-weight: 1001; }
+#width { font-width: calc(80% + 20%); font-width: -10%; }
+#style { font-style: italic; font-style: oblique 100deg; }
+</style>
+<div class="case" id="metrics">Calculated font metrics and glyph size</div>
+<div class="case" id="weight">Calculated weight keeps valid fallback</div>
+<div class="case" id="width">Calculated width keeps valid fallback</div>
+<div class="case" id="style">Invalid slant keeps italic fallback</div>

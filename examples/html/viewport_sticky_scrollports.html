@@ -1,0 +1,24 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Viewport and local sticky scrollports</title>
+<style>
+html { overflow: auto; }
+body { margin: 0; font: 20px/1.4 sans-serif; }
+.sticky { position: sticky; width: 240px; height: 40px; color: white; }
+#normal { top: 20px; background: red; }
+#deferred { top: 70px; z-index: 10; background: navy; }
+#local { margin: 80px 16px; width: 280px; height: 160px; overflow: auto; border: 2px solid black; }
+#local .sticky { top: 12px; background: green; }
+.space { height: 1400px; }
+#local .space { height: 500px; }
+</style>
+</head>
+<body>
+<div id="normal" class="sticky">Normal sticky</div>
+<div id="deferred" class="sticky">Deferred sticky</div>
+<div id="local"><div class="sticky">Local sticky</div><div class="space"></div></div>
+<div class="space"></div>
+</body>
+</html>

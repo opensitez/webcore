@@ -1,0 +1,49 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<title>Counter image symbols</title>
+<style>
+body { margin:24px; font:20px/32px Arial,sans-serif; color:#202124; background:white; }
+h1 { font-size:24px; line-height:32px; }
+ol { padding-left:100px; margin:0 0 12px; }
+@counter-style binary { system:numeric; symbols:url(counter_symbol_wide.svg) url(counter_symbol_tall.svg); suffix:' '; }
+@counter-style tally { system:additive; additive-symbols:2 url(counter_symbol_wide.svg),1 url(counter_symbol_tall.svg); suffix:' '; }
+@counter-style decorated { system:extends binary; prefix:'[';suffix:'] ';negative:'(';pad:4 url(counter_symbol_tall.svg); }
+#anonymous { list-style:symbols(cyclic url(counter_symbol_wide.svg) 'B') inside; }
+#numeric { list-style:binary inside; }
+#additive { list-style:tally inside; }
+#decorated { list-style:decorated inside; }
+#outside { list-style:symbols(cyclic url(counter_symbol_wide.svg)) outside; }
+#rtl { direction:rtl; list-style:symbols(cyclic url(counter_symbol_tall.svg)) outside; }
+#ratio { list-style:symbols(cyclic url(counter_symbol_ratio.svg)) inside; }
+#unsized { list-style:symbols(cyclic url(counter_symbol_unsized.svg)) inside; }
+#failed { list-style:symbols(cyclic url('data:image/png;base64,broken')) inside; }
+#generated { counter-reset:n 3; }
+#generated::before { content:'[' counter(n,binary) '] '; }
+#nested { counter-reset:n 1; }
+#nested span { counter-reset:n 2; }
+#nested span::before { content:counters(n,'/',symbols(cyclic url(counter_symbol_wide.svg) 'B')) ' '; }
+#authored { list-style:decimal inside;counter-reset:n 1; }
+#authored::marker { content:'<' counter(n,binary) '> '; }
+.reference { margin:0 0 12px; padding-left:100px; }
+.reference img { vertical-align:baseline; }
+.reference .ratio { width:20px;height:10px; }
+.reference .unsized,.reference .failed { width:20px;height:20px; }
+.reference .failed { visibility:hidden; }
+</style>
+<h1>Counter image symbols</h1>
+<ol class="case" id="anonymous"><li><span>Anonymous image</span></li><li><span>Text second symbol</span></li></ol>
+<ol class="case" id="numeric" start="3"><li><span>Binary three</span></li></ol>
+<ol class="case" id="additive" start="3"><li><span>Additive three</span></li></ol>
+<ol class="case" id="decorated" start="-3"><li><span>Signed and padded</span></li></ol>
+<ol class="case" id="outside"><li><span>Outside LTR</span></li></ol>
+<ol class="case" id="rtl"><li><span>Outside RTL</span></li></ol>
+<ol class="case" id="ratio"><li><span>Ratio-only default</span></li></ol>
+<ol class="case" id="unsized"><li><span>No natural size</span></li></ol>
+<ol class="case" id="failed"><li><span>Transparent invalid symbol</span></li></ol>
+<p class="case" id="generated">Generated binary</p>
+<p class="case" id="nested"><span>Nested mixed symbols</span></p>
+<li class="case" id="authored">Authored marker counter</li>
+<p class="reference" id="reference-natural"><img src="counter_symbol_wide.svg" alt=""><img src="counter_symbol_tall.svg" alt=""> Natural image reference</p>
+<p class="reference" id="reference-default"><img class="ratio" src="counter_symbol_ratio.svg" alt=""><img class="unsized" src="counter_symbol_unsized.svg" alt=""><img class="failed" src="data:image/png;base64,broken" alt=""> Default size reference</p>
+</html>

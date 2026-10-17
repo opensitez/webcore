@@ -1,0 +1,26 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<title>Transformed Scroll Extents</title>
+<style>
+body { margin: 24px; font: 16px sans-serif; }
+section { margin-bottom: 24px; }
+.port { width: 240px; height: 90px; overflow: auto; border: 1px solid #555; }
+.box { width: 80px; height: 30px; background: #19865b; }
+.translate .box { transform: translateX(180px); }
+.grow .box { width: 160px; transform: scaleX(2); transform-origin: 0 0; }
+.shrink .box { width: 320px; transform: scaleX(.5); transform-origin: 0 0; }
+.absolute { position: relative; }
+.absolute .box { position: absolute; }
+.nested .wrapper { transform: translateX(100px); }
+.nested .box { transform: translateX(100px); }
+.centred button { position: relative; display: block; margin-left: 200px; width: 32px; height: 32px; }
+.centred button::before { content: ""; position: absolute; left: 50%; top: 50%; width: 100%; height: 100%; min-width: 44px; min-height: 44px; transform: translate(-50%, -50%); background: #b7356e; opacity: .5; }
+</style>
+<section><h2>Translated Box</h2><div class="port translate"><div class="box"></div></div></section>
+<section><h2>Enlarged Box</h2><div class="port grow"><div class="box"></div></div></section>
+<section><h2>Reduced Box</h2><div class="port shrink"><div class="box"></div></div></section>
+<section><h2>Reduced Positioned Box</h2><div class="port shrink absolute"><div class="box"></div></div></section>
+<section><h2>Nested Translation</h2><div class="port nested"><div class="wrapper"><div class="box"></div></div></div></section>
+<section><h2>Centred Hit Area</h2><div class="port centred"><button aria-label="Close">X</button></div></section>
+</html>

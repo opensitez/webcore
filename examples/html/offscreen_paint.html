@@ -1,0 +1,23 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Offscreen paint bounds</title>
+<style>
+body { margin: 0; padding: 24px; font: 16px/20px Arial, sans-serif; }
+.case { height: 90px; }
+.label { margin-bottom: 8px; }
+.box { position: relative; left: calc(100vw + 10px); width: 40px; height: 40px; }
+.child { position: relative; left: calc(-100vw); width: 40px; height: 40px; background: #d22; }
+#outset { left: 1100px; overflow: clip; overflow-clip-margin: 1100px; }
+#outset .child { left: -1100px; }
+#one-axis { overflow-x: visible; overflow-y: clip; }
+#shadow { overflow: hidden; box-shadow: calc(-100vw) 0 #d22; }
+#transform { overflow: hidden; transform: translateX(calc(-100vw)); background: #d22; }
+#outline { left: calc(100vw - 20px); overflow: hidden; outline: 30px solid #d22; }
+#viewport-margin { overflow: clip; overflow-clip-margin: calc(100vw + 30px); }
+</style>
+<div class="case"><div class="label">Expanded clip edge</div><div class="box" id="outset"><div class="child"></div></div></div>
+<div class="case"><div class="label">Visible horizontal axis</div><div class="box" id="one-axis"><div class="child"></div></div></div>
+<div class="case"><div class="label">Offscreen box, visible shadow</div><div class="box" id="shadow"></div></div>
+<div class="case"><div class="label">Transformed box</div><div class="box" id="transform"></div></div>
+<div class="case"><div class="label">Outline at right viewport edge</div><div class="box" id="outline"></div></div>
+<div class="case"><div class="label">Viewport-unit clip edge</div><div class="box" id="viewport-margin"><div class="child"></div></div></div>

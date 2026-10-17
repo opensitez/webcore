@@ -1,0 +1,35 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Logical viewport length contexts</title>
+  <style>
+    body { margin: 24px; font: 16px/20px Arial, sans-serif; color: #17303a; background: white; }
+    h1 { font-size: 24px; }
+    .row { display: flex; align-items: flex-start; gap: 24px; margin: 12px 0; }
+    .box { flex: none; width: 10vi; height: 6vb; background: #b4dcd0; }
+    .vertical { writing-mode: vertical-rl; }
+    #left { writing-mode: vertical-lr; }
+    #prefix { width: calc(1svi + 1lvi + 1dvi); height: 30px; }
+    #parent { padding-left: 10vi; --logical: 10vi; }
+    #inherited { padding-left: inherit; width: 60px; height: 20px; background: #d7c5e9; }
+    #variable { width: var(--logical); height: 20px; background: #bdd7ee; }
+    #translated { width: 80px; height: 30px; transform: translateX(3vi); background: #d7c5e9; }
+    #font { font-size: 2vi; line-height: 1.2; }
+    #opacity { width: 80px; height: 30px; opacity: calc(1vi / 100px); background: #087f75; }
+    #query { container-type: size; width: 300px; height: 70px; }
+    #mixed { width: calc(10vi + 10cqi); height: 30px; background: #bdd7ee; }
+  </style>
+</head>
+<body>
+  <h1>Logical viewport length contexts</h1>
+  <div class="row"><div class="box" id="horizontal"></div><span>Horizontal axes</span></div>
+  <div class="row"><div class="box vertical" id="right"></div><span>Vertical right-to-left</span></div>
+  <div class="row"><div class="box" id="left"></div><span>Vertical left-to-right</span></div>
+  <div class="row"><div class="box vertical" id="prefix"></div><span>Small, large and dynamic logical units</span></div>
+  <div id="parent"><div class="vertical" id="inherited"></div><div class="vertical" id="variable"></div></div>
+  <div class="row"><div class="vertical" id="translated"></div><span>Logical transform length</span></div>
+  <div class="row"><div class="vertical" id="font">Font</div><div class="vertical" id="opacity"></div></div>
+  <div id="query"><div class="vertical" id="mixed"></div></div>
+</body>
+</html>

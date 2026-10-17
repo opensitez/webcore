@@ -1,0 +1,35 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Fixed table cell box offsets</title>
+  <style>
+    body { margin: 24px; font: 16px system-ui; color: #182b35; background: white; }
+    h2 { font-size: 18px; margin: 20px 0 8px; }
+    table { table-layout: fixed; width: 300px; border-collapse: separate; border-spacing: 0; }
+    td { padding: 0; height: 32px; background: #d9ece8; }
+    td + td { background: #e7e1f2; }
+    .specified { width: 80px; padding: 10px; border: 2px solid #247567; box-sizing: content-box; }
+    #border .specified { box-sizing: border-box; }
+    #percentage .specified { width: 25%; }
+    #span .specified { width: 100px; }
+    #affine .specified { width: calc(40px + 20%); }
+    #responsive { width: 80%; }
+  </style>
+</head>
+<body>
+  <h1>Fixed table cell box offsets</h1>
+  <h2>Content box</h2>
+  <table id="content"><tr><td id="content-first" class="specified">A</td><td id="content-last">B</td></tr></table>
+  <h2>Border box</h2>
+  <table id="border"><tr><td id="border-first" class="specified">A</td><td id="border-last">B</td></tr></table>
+  <h2>Percentage</h2>
+  <table id="percentage"><tr><td id="percentage-first" class="specified">A</td><td id="percentage-last">B</td></tr></table>
+  <h2>Spanning cell</h2>
+  <table id="span"><tr><td id="span-first" class="specified" colspan="2">A</td><td id="span-last">B</td></tr></table>
+  <h2>Affine width</h2>
+  <table id="affine"><tr><td id="affine-first" class="specified">A</td><td id="affine-last">B</td></tr></table>
+  <h2>Responsive table</h2>
+  <table id="responsive"><tr><td id="responsive-first" class="specified">A</td><td id="responsive-last">B</td></tr></table>
+</body>
+</html>

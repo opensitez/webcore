@@ -1,0 +1,42 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<title>Containment positioning and paint</title>
+<style>
+body { margin: 24px; font: 16px Arial, sans-serif; }
+.case { display: inline-block; vertical-align: top; width: 160px; height: 100px; padding: 10px; margin: 12px; background: #ddd; overflow-clip-margin: 5px; }
+.absolute { position: absolute; left: 10px; top: 15px; width: 20px; height: 20px; background: #247fa8; }
+.fixed { position: fixed; right: 10px; bottom: 15px; width: 20px; height: 20px; background: #a82449; }
+.relative-wrapper { position: relative; }
+#layout { contain: layout; }
+#paint { contain: paint; }
+#auto { content-visibility: auto; }
+.overflow-case { margin: 12px; width: 80px; height: 30px; background: #ddd; overflow-clip-margin: 5px; }
+.overflow-child { position: relative; width: 120px; height: 20px; background: #247fa8; }
+#paint-overflow { contain: paint; }
+#auto-overflow { content-visibility: auto; }
+.baseline-row { margin: 12px; }
+.baseline-box { display: inline-block; width: 100px; height: 80px; margin-bottom: 7px; background: #ddd; }
+#baseline-layout { contain: layout; }
+#baseline-auto { content-visibility: auto; }
+#baseline-paint { contain: paint; }
+.edge-row { margin: 12px; line-height: 20px; background: #ddd; }
+.edge-box { display: inline-block; width: 40px; }
+#edge-top { vertical-align: top; height: 60px; margin: 10px; background: #247fa8; }
+#edge-bottom { vertical-align: bottom; height: 20px; margin: 5px; background: #a82449; }
+#edge-short { vertical-align: bottom; height: 4px; background: #247fa8; }
+#edge-text-box { vertical-align: top; height: 80px; background: #247fa8; }
+#edge-text-bottom-box { vertical-align: bottom; height: 80px; background: #247fa8; }
+</style>
+<div id="layout" class="case"><div id="layout-absolute" class="absolute"></div><div class="relative-wrapper"><div id="layout-fixed" class="fixed"></div></div></div>
+<div id="paint" class="case"><div id="paint-absolute" class="absolute"></div><div class="relative-wrapper"><div id="paint-fixed" class="fixed"></div></div></div>
+<div id="auto" class="case"><div id="auto-absolute" class="absolute"></div><div class="relative-wrapper"><div id="auto-fixed" class="fixed"></div></div></div>
+<div id="paint-overflow" class="overflow-case"><div id="paint-overflow-child" class="overflow-child"></div></div>
+<div id="auto-overflow" class="overflow-case"><div id="auto-overflow-child" class="overflow-child"></div></div>
+<div class="baseline-row"><div id="baseline-layout" class="baseline-box">text</div><div id="baseline-empty" class="baseline-box"></div><div id="baseline-auto" class="baseline-box">text</div></div>
+<div class="baseline-row"><div id="baseline-paint" class="baseline-box">text</div><div id="baseline-control" class="baseline-box">text</div></div>
+<div id="edge-mixed" class="edge-row"><span id="edge-top" class="edge-box"></span><span id="edge-bottom" class="edge-box"></span></div>
+<div id="edge-strut" class="edge-row"><span id="edge-short" class="edge-box"></span></div>
+<div id="edge-text" class="edge-row">text <span id="edge-text-box" class="edge-box"></span></div>
+<div id="edge-text-bottom" class="edge-row">text <span id="edge-text-bottom-box" class="edge-box"></span></div>
+</html>

@@ -1,0 +1,30 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Dense Gradient Tiling</title>
+<style>
+body { margin: 16px; background: #fff; color: #111; font: 14px sans-serif; }
+.case { display: inline-block; width: 220px; height: 100px; margin: 8px;
+  border: 10px solid transparent; border-radius: 12px;
+  background-origin: padding-box; background-clip: border-box;
+  background-image: linear-gradient(90deg, #e0404080, #2070e080);
+  background-size: 3px 1px; background-position: -1px 2px; }
+#repeat { background-repeat: repeat; }
+#space { background-repeat: space; background-size: 30px .1px; }
+#round { background-repeat: round; background-size: 31px .1px; }
+#mixed { background-repeat: space round; background-size: 31px .1px; }
+#single { background-repeat: repeat no-repeat; background-size: .01px 60px; }
+#tiny { background-size: .000001px .000001px; }
+#radial { background-image: radial-gradient(ellipse, #00a08080, #d0006080); background-repeat: round; }
+#conic { background-image: conic-gradient(#f008, #0af8, #f008); background-repeat: space; }
+#transformed { transform: matrix(1,.1,.2,1,0,0); background-repeat: space round; }
+#fallback { background-repeat: no-repeat repeat; background-size: 2000000px .000001px;
+  background-position: center top; }
+#blend { background-blend-mode: multiply; background-color: #ddd;
+  background-image: linear-gradient(90deg, #e0404080, #2070e080), linear-gradient(#fff, #8ac); }
+</style>
+<div class="case" id="repeat"></div><div class="case" id="space"></div>
+<div class="case" id="round"></div><div class="case" id="mixed"></div>
+<div class="case" id="single"></div><div class="case" id="tiny"></div>
+<div class="case" id="radial"></div><div class="case" id="conic"></div>
+<div class="case" id="transformed"></div><div class="case" id="blend"></div>
+<div class="case" id="fallback"></div>

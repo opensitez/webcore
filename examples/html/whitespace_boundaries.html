@@ -1,0 +1,25 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Preserved whitespace boundaries</title>
+<style>
+body { margin:24px; font:16px sans-serif; }
+.probe { font:16px/24px monospace; white-space:pre-wrap; width:20px; margin:12px 0; outline:1px solid #444; }
+.padding { padding-right:10px; background:#d5eedb; }
+.border { border-right:10px solid #17683b; }
+.margin { margin-right:10px; background:#d5eedb; }
+.minimum { width:min-content; }
+.wide { width:80px; text-align:right; }
+</style>
+<h1>Preserved whitespace boundaries</h1>
+<div id="plain" class="probe">A  </div>
+<div id="padding" class="probe"><span class="padding">A  </span></div>
+<div id="border" class="probe"><span class="border">A  </span></div>
+<div id="margin" class="probe"><span class="margin">A  </span></div>
+<div id="nested" class="probe"><span class="padding"><span>A  </span></span></div>
+<div id="minimum-padding" class="probe minimum"><span class="padding">A  </span></div>
+<div id="minimum-border" class="probe minimum"><span class="border">A  </span></div>
+<div id="wide-padding" class="probe wide"><span class="padding">A  </span></div>
+<div id="following" class="probe"><span class="padding">A  </span>B</div>
+<div id="nested-edges" class="probe"><span class="padding"><span class="border">A  </span></span></div>
+<div id="minimum-split" class="probe minimum"><span>A  </span><span>BB</span></div>
+<div id="minimum-next" class="probe minimum">A  <span class="padding">BB  </span></div>

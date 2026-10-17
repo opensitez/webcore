@@ -1,0 +1,59 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<title>Border image math</title>
+<style>
+body { margin:40px; font:16px/24px Arial, sans-serif; background:#edf0f4; }
+:root { --art:url("data:image/svg+xml,%3Csvg%20xmlns='http://www.w3.org/2000/svg'%20width='30'%20height='30'%3E%3Crect%20width='30'%20height='30'%20fill='teal'/%3E%3C/svg%3E"); }
+main { display:grid; grid-template-columns:repeat(2,260px); gap:48px; }
+.case { box-sizing:border-box; width:260px; height:132px; padding:32px;
+    background:white; border:solid transparent; border-width:2px 4px 6px 8px;
+    border-image-source:var(--art); border-image-slice:10; }
+#number { border-image-width:calc(2 + 1); }
+#length { border-image-width:calc(6px + 6px); }
+#percentage { border-image-width:calc(5% + 5%); }
+#outset { border-image-width:calc(2 + 1); border-image-outset:calc(1 + 1); }
+#relative { border-image-width:min(1em, 20px); border-image-outset:calc(1em / 2); }
+#clamped { border-image-width:calc(2 - 3); border-image-outset:calc(1 - 2); }
+#shorthand { border-image:var(--art) calc(5 + 5) / calc(1 + 1) / calc(1 - 1) stretch; }
+.gradient { border-width:10px; }
+#linear { border-image:linear-gradient(to right, red, blue) 20 / 10px; }
+#radial { border-image:radial-gradient(ellipse at 30% 40%, gold, teal) 20 / 10px; }
+#conic { border-image:conic-gradient(red, gold, blue, red) 20 / 10px; }
+#repeating { border-image:repeating-linear-gradient(45deg, teal 0 8px, gold 8px 16px) 20 / 10px round; }
+#gradient-auto { color:purple; border-image:linear-gradient(currentColor, gold) 20 / auto; }
+#gradient-fill { border-image:linear-gradient(to right, pink, lightblue) 20 fill / 10px; }
+#fractional-raster { border-width:10px;
+    border-image:url("data:image/svg+xml,%3Csvg%20xmlns='http://www.w3.org/2000/svg'%20width='6'%20height='6'%3E%3Cpath%20fill='red'%20d='M0%200H2V6H0Z'/%3E%3Cpath%20fill='green'%20d='M2%200H4V6H2Z'/%3E%3Cpath%20fill='blue'%20d='M4%200H6V6H4Z'/%3E%3C/svg%3E") 25% / 10px; }
+#source-list { border-image-source:linear-gradient(red,blue), none; }
+#source-one-stop { border-image-source:linear-gradient(red); }
+#escaped-none { border:8px solid teal; border-image-source:linear-gradient(red,blue);
+    border-image-source:n\6f ne; background-image:linear-gradient(red,blue);
+    background-image:n\6f ne; }
+#escaped-components { border-width:10px;
+    border-image:linear-gradient(pink,lightblue) 20 f\69 ll / a\75 to / 0 \72 ound stretch; }
+@supports (border-image-source:linear-gradient(red,blue), none) {
+    #source-list { background:red; }
+}
+</style>
+<main>
+<div class="case" id="number"><span>Number-valued calculation</span></div>
+<div class="case" id="length"><span>Length-valued calculation</span></div>
+<div class="case" id="percentage"><span>Percentage-valued calculation</span></div>
+<div class="case" id="outset"><span>Number-valued outset</span></div>
+<div class="case" id="relative"><span>Font-relative minimum</span></div>
+<div class="case" id="clamped"><span>Negative math clamps to zero</span></div>
+<div class="case" id="shorthand"><span>Typed shorthand components</span></div>
+<div class="case gradient" id="linear"><span>Linear nine-slice source</span></div>
+<div class="case gradient" id="radial"><span>Radial nine-slice source</span></div>
+<div class="case gradient" id="conic"><span>Conic nine-slice source</span></div>
+<div class="case gradient" id="repeating"><span>Repeating gradient and round edges</span></div>
+<div class="case gradient" id="gradient-auto"><span>Current color and auto width</span></div>
+<div class="case gradient" id="gradient-fill"><span>Filled gradient center</span></div>
+<div class="case" id="fractional-raster"><span>Fractional raster slice coordinates</span></div>
+<div class="case" id="source-list"><span>Invalid image list preserves the source</span></div>
+<div class="case" id="source-one-stop"><span>Single-stop gradient paints solid red</span></div>
+<div class="case" id="escaped-none"><span>Escaped none clears the gradient source</span></div>
+<div class="case" id="escaped-components"><span>Escaped fill, auto and round</span></div>
+</main>
+</html>

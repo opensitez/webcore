@@ -1,0 +1,24 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>SVG stroke distances</title>
+<style>
+body { margin:16px; font:14px/20px sans-serif; background:white; color:black; }
+main { display:grid; grid-template-columns:repeat(3,160px); gap:16px; }
+svg { display:block; width:100px; height:100px; background:#eee; }
+path { fill:none; stroke:#087f5b; stroke-width:4px; }
+#css { stroke-dasharray:10px 20%; stroke-dashoffset:5px; }
+#units { font-size:10px; stroke-dasharray:1em 2em; stroke-dashoffset:.5em; }
+#variable { --pattern:10px 20%; stroke-dasharray:var(--pattern); stroke-dashoffset:5px; }
+#reset { stroke-dasharray:initial; }
+</style>
+<main>
+<section>Attributes<svg><path class="case" id="attribute" d="M0 50H100" stroke-dasharray="10 20" stroke-dashoffset="5"/></svg></section>
+<section>Stylesheet<svg><path class="case" id="css" d="M0 50H100"/></svg></section>
+<section>Font-relative units<svg><path class="case" id="units" d="M0 50H100"/></svg></section>
+<section>Variable<svg><path class="case" id="variable" d="M0 50H100"/></svg></section>
+<section>Inherited<svg><g style="font-size:10px;stroke-dasharray:1em 20%;stroke-dashoffset:.5em"><path class="case" id="inherited" style="font-size:20px" d="M0 50H100"/></g></svg></section>
+<section>Reset<svg><path class="case" id="reset" d="M0 50H100" stroke-dasharray="10 20"/></svg></section>
+<section>Odd list<svg><path class="case" id="odd" d="M0 50H100" stroke-dasharray="10 20 30"/></svg></section>
+<section>Repeated list<svg><path class="case" id="even" d="M0 50H100" stroke-dasharray="10 20 30 10 20 30"/></svg></section>
+<section>Zero list<svg><path class="case" id="zero" d="M0 50H100" stroke-dasharray="0 0"/></svg></section>
+</main>

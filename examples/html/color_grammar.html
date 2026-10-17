@@ -1,0 +1,25 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Color function grammar</title>
+<style>
+body { margin:20px; font:16px sans-serif; }
+.case { width:280px; margin:8px; padding:8px; border:3px solid; color:purple; }
+#escaped { color:r\67 b(10 20 30 / 50%); }
+#legacy { color:RGBA(10,20,30,0.5); }
+#math { color:rgb(calc(5 + 5) min(20,30) 30 / calc(25% * 2)); }
+#clamped { color:rgb(200%, -20%, 50%); }
+#mixed { color:rgb(100% 0 0); }
+#bad-channel { color:rgb(bad 2 3); }
+#bad-legacy { color:rgb(1,2%,3); }
+#extra { color:rgb(1 2 3 0.5); }
+#empty-alpha { color:rgb(1 2 3 /); }
+</style>
+<div class="case" id="escaped">Escaped RGB function</div>
+<div class="case" id="legacy">Legacy alpha</div>
+<div class="case" id="math">Nested channel and alpha math</div>
+<div class="case" id="clamped">Clamped percentage channels</div>
+<div class="case" id="mixed">Mixed modern channels</div>
+<div class="case" id="bad-channel">Invalid channel retains purple</div>
+<div class="case" id="bad-legacy">Mixed legacy types retain purple</div>
+<div class="case" id="extra">Extra channel retains purple</div>
+<div class="case" id="empty-alpha">Missing alpha retains purple</div>

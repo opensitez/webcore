@@ -1,0 +1,63 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Equal-span Grid Growth</title>
+<style>
+  body { margin:24px; font:16px/20px sans-serif; }
+  section { margin-bottom:24px; }
+  .grid { display:grid; width:300px; justify-content:start; align-content:start; background:#eee; }
+  .columns { grid-template-columns:auto auto auto; }
+  .rows { grid-template-rows:auto auto auto; }
+  .marker { background:#68b899; }
+  .columns .base { width:10px; grid-row:1; }
+  .columns .span { width:100px; }
+  .columns .marker { height:20px; grid-row:4; }
+  .rows .base { height:10px; grid-column:1; }
+  .rows .span { height:100px; }
+  .rows .marker { width:20px; grid-column:4; }
+</style>
+<section>Overlapping column spans
+<div id="columns" class="grid columns">
+  <div class="base" style="grid-column:1"></div><div class="base" style="grid-column:2"></div><div class="base" style="grid-column:3"></div>
+  <div class="span" style="grid-column:1/3;grid-row:2"></div><div class="span" style="grid-column:2/4;grid-row:3"></div>
+  <div id="c1" class="marker" style="grid-column:1"></div><div id="c2" class="marker" style="grid-column:2"></div><div id="c3" class="marker" style="grid-column:3"></div>
+</div></section>
+<section>Fixed track plus an intrinsic track
+<div id="fixed-auto" class="grid" style="grid-template-columns:100px auto">
+  <div style="grid-column:1/3;width:300px;height:20px"></div>
+  <div id="fixed-marker" class="marker" style="grid-column:1;height:20px"></div>
+  <div id="auto-marker" class="marker" style="grid-column:2;height:20px"></div>
+</div></section>
+<section>Fixed row plus an intrinsic row
+<div id="fixed-row-auto" class="grid" style="grid-template-rows:100px auto;grid-template-columns:20px 20px">
+  <div style="grid-row:1/3;grid-column:1;height:300px"></div>
+  <div id="fixed-row-marker" class="marker" style="grid-row:1;grid-column:2"></div>
+  <div id="auto-row-marker" class="marker" style="grid-row:2;grid-column:2"></div>
+</div></section>
+<section>Zero fixed row plus an intrinsic row
+<div id="zero-row-auto" class="grid" style="grid-template-rows:0px auto;grid-template-columns:20px 20px">
+  <div style="grid-row:1/3;grid-column:1;height:300px"></div>
+  <div id="zero-row-marker" class="marker" style="grid-row:1;grid-column:2"></div>
+  <div id="zero-auto-marker" class="marker" style="grid-row:2;grid-column:2"></div>
+</div></section>
+<section>Fixed implicit row with overflowing content
+<div id="implicit-fixed" class="grid" style="grid-auto-rows:25px;grid-template-columns:20px 20px">
+  <div style="height:100px"></div><div id="implicit-row-marker" class="marker"></div>
+</div></section>
+<section>Reversed column spans with gaps
+<div id="columns-gap" class="grid columns" style="gap:10px">
+  <div class="base" style="grid-column:1"></div><div class="base" style="grid-column:2"></div><div class="base" style="grid-column:3"></div>
+  <div class="span" style="grid-column:2/4;grid-row:3"></div><div class="span" style="grid-column:1/3;grid-row:2"></div>
+  <div id="g1" class="marker" style="grid-column:1"></div><div id="g2" class="marker" style="grid-column:2"></div><div id="g3" class="marker" style="grid-column:3"></div>
+</div></section>
+<section>Overlapping row spans
+<div id="rows" class="grid rows">
+  <div class="base" style="grid-row:1"></div><div class="base" style="grid-row:2"></div><div class="base" style="grid-row:3"></div>
+  <div class="span" style="grid-row:1/3;grid-column:2"></div><div class="span" style="grid-row:2/4;grid-column:3"></div>
+  <div id="r1" class="marker" style="grid-row:1"></div><div id="r2" class="marker" style="grid-row:2"></div><div id="r3" class="marker" style="grid-row:3"></div>
+</div></section>
+<section>Reversed row spans with gaps
+<div id="rows-gap" class="grid rows" style="gap:10px">
+  <div class="base" style="grid-row:1"></div><div class="base" style="grid-row:2"></div><div class="base" style="grid-row:3"></div>
+  <div class="span" style="grid-row:2/4;grid-column:3"></div><div class="span" style="grid-row:1/3;grid-column:2"></div>
+  <div id="s1" class="marker" style="grid-row:1"></div><div id="s2" class="marker" style="grid-row:2"></div><div id="s3" class="marker" style="grid-row:3"></div>
+</div></section>

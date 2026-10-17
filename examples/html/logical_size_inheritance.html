@@ -1,0 +1,35 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<title>Logical size and corner inheritance</title>
+<style>
+body { margin: 24px; font: 18px Arial, sans-serif; }
+.parent { writing-mode: vertical-rl; direction: rtl; width: 120px; height: 180px;
+  min-width: 40px; min-height: 60px; max-width: 240px; max-height: 300px;
+  border-radius: 3px 5px 7px 9px / 11px 13px 15px 17px; margin: 16px;
+  background: #ddd; }
+.child { inline-size: inherit; block-size: inherit;
+  min-inline-size: inherit; min-block-size: inherit;
+  max-inline-size: inherit; max-block-size: inherit;
+  border-start-start-radius: inherit; border-start-end-radius: inherit;
+  border-end-start-radius: inherit; border-end-end-radius: inherit;
+  background: #268358; }
+#physical-last { inline-size: inherit; height: 77px;
+  border-start-start-radius: inherit; border-bottom-right-radius: 21px 23px; }
+#logical-last { height: 77px; inline-size: inherit;
+  border-bottom-right-radius: 21px 23px; border-start-start-radius: inherit; }
+#cross-axis { writing-mode: horizontal-tb; direction: ltr; }
+#priority-parent { width: 210px; color: red; border-radius: 12px; }
+.priority { width: inherit; color: inherit; border-start-start-radius: inherit;
+  height: 30px; margin: 12px 0; background: #ddd; }
+#important { width: 80px !important; color: blue !important;
+  border-top-left-radius: 4px !important; }
+</style>
+<p>Same axes</p><div class="parent"><div class="child" id="same"></div></div>
+<p>Physical declaration last</p><div class="parent"><div class="child" id="physical-last"></div></div>
+<p>Logical declaration last</p><div class="parent"><div class="child" id="logical-last"></div></div>
+<p>Cross-axis inheritance (spec/browser difference)</p><div class="parent"><div class="child" id="cross-axis"></div></div>
+<p>Important and inline winners after inherit</p>
+<div id="priority-parent"><div class="priority" id="important">Important</div>
+<div class="priority" id="inline" style="width:70px;color:green;border-top-left-radius:6px">Inline</div></div>
+</html>

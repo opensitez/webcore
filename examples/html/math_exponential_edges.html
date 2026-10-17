@@ -1,0 +1,27 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>CSS exponential special values</title>
+<style>
+body { margin: 24px; font: 16px/24px sans-serif; color: #222; background: white; }
+main { max-width: 640px; }
+.row { margin: 16px 0; }
+.track { width: 200px; height: 24px; background: #e5e8ed; }
+.case { height: 24px; background: #008577; width: 100px; }
+#unit { width: calc((pow(1, infinity) + 4) * 20px); }
+#negative-unit { width: calc((pow(-1, -infinity) + 4) * 20px); }
+#invalid-base { width: calc((log(2, 1) + 4) * 20px); }
+#zero { width: calc((clamp(-4, log(0, .5), 4) + 4) * 20px); }
+#infinite { width: calc((clamp(-4, log(infinity, .5), 4) + 4) * 20px); }
+#finite { width: calc((log(8, .5) + 7) * 20px); }
+#sign { width: calc(clamp(0, 1 / log(1, .5), 4) * 20px); }
+</style>
+<main>
+<h1>CSS exponential special values</h1>
+<div class="row">Unit base, infinite exponent<div class="track"><div class="case" id="unit"></div></div></div>
+<div class="row">Negative unit base, negative infinite exponent<div class="track"><div class="case" id="negative-unit"></div></div></div>
+<div class="row">Logarithm with unit base<div class="track"><div class="case" id="invalid-base"></div></div></div>
+<div class="row">Logarithm of zero, fractional base<div class="track"><div class="case" id="zero"></div></div></div>
+<div class="row">Logarithm of infinity, fractional base<div class="track"><div class="case" id="infinite"></div></div></div>
+<div class="row">Finite fractional-base logarithm<div class="track"><div class="case" id="finite"></div></div></div>
+<div class="row">Reciprocal logarithm of one<div class="track"><div class="case" id="sign"></div></div></div>
+</main>

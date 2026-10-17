@@ -1,0 +1,58 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<title>Zero Font Size</title>
+<style>
+body { margin:24px; font:14px/1.5 sans-serif; color:#202124; background:white }
+h1 { font-size:24px; margin:0 0 16px }
+section { padding:12px 0; border-top:1px solid #ddd }
+h2 { margin:0 0 8px; font-size:16px }
+.zero { font-size:0 }
+.line { line-height:32px; background:#e0f3e7 }
+.spaced { letter-spacing:12px; word-spacing:10px; background:#e6edff }
+.visible { font:16px/24px sans-serif; background:#fff0bb }
+.atomic { display:inline-block; width:48px; height:24px; background:#64b6ac }
+.overlay { position:relative; width:240px; height:48px; background:#edf0f2 }
+.overlay a { position:absolute; inset:0; display:flex; font-size:0; line-height:1.5 }
+input, textarea { font-size:0; line-height:24px; letter-spacing:8px; width:180px; padding:6px; border:1px solid #777; vertical-align:top }
+textarea { height:48px }
+table { border-collapse:collapse; margin-top:8px }
+td, th { padding:4px 12px 4px 0; text-align:left }
+#pseudo::before { content:'zero generated content'; font-size:0 }
+.decoration-row { min-height:48px; padding:8px; background:#f3f5f7 }
+.decorated { font-size:0; line-height:32px; letter-spacing:12px;
+  text-decoration-line:underline; text-decoration-color:#d12448;
+  text-decoration-thickness:4px; text-underline-offset:3px }
+.decorated.words { letter-spacing:0; word-spacing:20px }
+.decorated.no-spacing { letter-spacing:0 }
+.decorated.transformed { display:inline-block; transform:translate(20px, 5px) rotate(10deg) }
+.decorated.multiple-lines { text-decoration-line:underline overline line-through;
+  text-decoration-color:#126d54 }
+</style>
+<h1>Zero Font Size</h1>
+<section><h2>Zero Glyphs</h2><div id="normal" class="zero">Latin العربية မြန်မာဘာသာ</div>
+<div id="line" class="zero line">Explicit line height</div>
+<div id="spacing" class="zero line spaced">AB C<span class="atomic"></span>D</div></section>
+<section><h2>Descendants</h2><div id="host" class="zero line">Zero parent <span class="visible">16px descendant</span> Zero tail</div>
+<div id="pseudo"></div></section>
+<section><h2>Absolute Link</h2><div class="overlay"><a id="overlay" href="#normal" aria-label="Zero-font overlay"></a></div></section>
+<section><h2>Controls</h2><input id="input" value="AB C" aria-label="Zero-font input">
+<textarea id="textarea" aria-label="Zero-font textarea">AB
+CD</textarea></section>
+<section><h2>Decorations With Zero Glyph Ink</h2>
+<div class="decoration-row"><span id="letter-decoration" class="decorated">ABCD</span></div>
+<div class="decoration-row"><span id="word-decoration" class="decorated words">A B C</span></div>
+<div class="decoration-row"><span id="empty-decoration" class="decorated no-spacing">ABCD</span></div>
+<div class="decoration-row"><span id="transformed-decoration" class="decorated transformed">ABCD</span></div>
+<div class="decoration-row"><span id="multiple-decoration" class="decorated multiple-lines">ABCD</span></div>
+<div class="decoration-row"><span id="mixed-decoration" class="decorated">AB<span class="visible">Visible descendant</span>CD</span></div>
+</section>
+<section><h2>Expected Values</h2><table><thead><tr><th>Selector</th><th>Expected Font Size</th><th>Expected Line Height</th></tr></thead>
+<tbody>
+<tr><td>#normal</td><td>0px</td><td>0px</td></tr>
+<tr><td>#line, #spacing, #host</td><td>0px</td><td>32px</td></tr>
+<tr><td>#host .visible</td><td>16px</td><td>24px</td></tr>
+<tr><td>#overlay</td><td>0px</td><td>0px</td></tr>
+<tr><td>#input, #textarea</td><td>0px</td><td>24px</td></tr>
+</tbody></table></section>
+</html>

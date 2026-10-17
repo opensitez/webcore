@@ -1,0 +1,52 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Grid Fit-Content Limits</title>
+<style>
+  body { margin: 20px; font: 16px sans-serif; }
+  .cases { display: grid; grid-template-columns: repeat(3, 200px); gap: 20px; align-items: start; }
+  .grid { display: grid; width: 200px; grid-template-rows: fit-content(50px) 20px; align-content: start; background: #eeeeee; }
+  .item { background: #35a775; }
+  .content { height: 200px; }
+  .next { background: #e85656; min-height: 20px; }
+  #zero .item { min-height: 0; }
+  #hidden .item { overflow: hidden; }
+  #minimum .item { min-height: 80px; }
+  #definite { height: 100px; }
+  #definite .item { min-height: 0; }
+  #implicit { grid-template-rows: none; grid-auto-rows: fit-content(50px); }
+  #implicit .item { min-height: 0; }
+  #percent { height: 200px; grid-template-rows: fit-content(25%) 20px; }
+  #percent .item { min-height: 0; }
+  .spanning { position: relative; grid-template-rows: fit-content(50px) auto; }
+  .span { grid-column: 1; grid-row: 1 / 3; min-height: 0; }
+  .first { grid-column: 1; grid-row: 1; background: #35a77580; }
+  .second { grid-column: 1; grid-row: 2; background: #e8565680; }
+  #reverse { grid-template-rows: auto fit-content(50px); }
+  #both { grid-template-rows: fit-content(50px) fit-content(50px); }
+  #span-minimum .span { min-height: 200px; }
+  .columns { width: 300px; grid-template-columns: fit-content(50px) auto; grid-template-rows: 40px; justify-content: start; }
+  .columns .span { grid-column: 1 / 3; grid-row: 1; min-width: 0; }
+  .columns .content { width: 200px; height: 20px; }
+  .columns .first { grid-column: 1; grid-row: 1; }
+  .columns .second { grid-column: 2; grid-row: 1; }
+  #columns-reverse { grid-template-columns: auto fit-content(50px); }
+  #columns-both { grid-template-columns: fit-content(50px) fit-content(50px); }
+  #columns-minimum .span { min-width: 200px; }
+</style>
+<h1>Grid Fit-Content Limits</h1>
+<div class="cases">
+  <div id="zero" class="grid"><div class="item"><div class="content"></div></div><div class="next"></div></div>
+  <div id="hidden" class="grid"><div class="item"><div class="content"></div></div><div class="next"></div></div>
+  <div id="minimum" class="grid"><div class="item"><div class="content"></div></div><div class="next"></div></div>
+  <div id="definite" class="grid"><div class="item"><div class="content"></div></div><div class="next"></div></div>
+  <div id="implicit" class="grid"><div class="item"><div class="content"></div></div><div class="next"></div></div>
+  <div id="percent" class="grid"><div class="item"><div class="content"></div></div><div class="next"></div></div>
+  <div id="spanning" class="grid spanning"><div class="span"><div class="content"></div></div><div class="first"></div><div class="second"></div></div>
+  <div id="reverse" class="grid spanning"><div class="span"><div class="content"></div></div><div class="first"></div><div class="second"></div></div>
+  <div id="both" class="grid spanning"><div class="span"><div class="content"></div></div><div class="first"></div><div class="second"></div></div>
+  <div id="span-minimum" class="grid spanning"><div class="span"><div class="content"></div></div><div class="first"></div><div class="second"></div></div>
+</div>
+<div id="columns" class="grid columns"><div class="span"><div class="content"></div></div><div class="first"></div><div class="second"></div></div>
+<div id="columns-reverse" class="grid columns"><div class="span"><div class="content"></div></div><div class="first"></div><div class="second"></div></div>
+<div id="columns-both" class="grid columns"><div class="span"><div class="content"></div></div><div class="first"></div><div class="second"></div></div>
+<div id="columns-minimum" class="grid columns"><div class="span"><div class="content"></div></div><div class="first"></div><div class="second"></div></div>

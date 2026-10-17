@@ -1,0 +1,52 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<title>Background attachment</title>
+<style>
+  html { background: white; }
+  body { margin: 24px; font: 16px/24px Arial, sans-serif; color: #172c37; }
+  h1 { font-size: 24px; }
+  h2 { margin: 0 0 12px; font-size: 18px; }
+  .samples { display: grid; grid-template-columns: repeat(2, 320px); gap: 32px; }
+  .sample {
+    width: 264px; height: 144px; padding: 12px;
+    border: 4px solid #172c37;
+    background-color: #eee;
+    background-repeat: no-repeat;
+    background-position: 20px 16px;
+    background-size: 280px 160px;
+  }
+  .gradient { background-image: linear-gradient(110deg, #ca3654, #e8ca36 45%, #268b73); }
+  .image { background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='280' height='160' viewBox='0 0 280 160'%3E%3Cpath fill='%23ca3654' d='M0 0h140v80H0z'/%3E%3Cpath fill='%23e8ca36' d='M140 0h140v80H140z'/%3E%3Cpath fill='%23268b73' d='M0 80h140v80H0z'/%3E%3Cpath fill='%232e72af' d='M140 80h140v80H140z'/%3E%3C/svg%3E"); }
+  .fixed { background-attachment: fixed; }
+  .local { background-attachment: local; }
+  .scroll { background-attachment: scroll; }
+  .scroller { overflow: auto; background-size: 100% 100%; }
+  .content { width: 440px; height: 300px; line-height: 60px; }
+  .captured { transform: translate(8px, 4px); }
+  .tail { height: 500px; }
+  .ink { background-clip: text; color: transparent; font-size: 24px; line-height: 36px; }
+  .solid-ink { background-color: #ca3654; background-attachment: fixed; }
+  .mixed-ink { background-color: rgba(200, 40, 70, .5); background-image: linear-gradient(transparent, transparent), none; }
+  .box-bottom { background-clip: text, border-box; }
+  .text-bottom { background-clip: border-box, text; }
+  section { margin-block: 32px; }
+</style>
+<h1>Background attachment</h1>
+<section class="samples">
+  <div><h2>Viewport gradient</h2><div id="fixed-gradient" class="sample fixed gradient"></div></div>
+  <div><h2>Viewport image</h2><div id="fixed-image" class="sample fixed image"></div></div>
+  <div><h2>Local gradient</h2><div id="local-gradient" class="sample scroller local gradient"><div class="content">First<br>Second<br>Third<br>Fourth<br>Fifth</div></div></div>
+  <div><h2>Local image</h2><div id="local-image" class="sample scroller local image"><div class="content">First<br>Second<br>Third<br>Fourth<br>Fifth</div></div></div>
+  <div><h2>Box gradient</h2><div id="scroll-gradient" class="sample scroller scroll gradient"><div class="content">First<br>Second<br>Third<br>Fourth<br>Fifth</div></div></div>
+  <div><h2>Box image</h2><div id="scroll-image" class="sample scroller scroll image"><div class="content">First<br>Second<br>Third<br>Fourth<br>Fifth</div></div></div>
+  <div class="captured"><h2>Transformed fixed gradient</h2><div id="captured-gradient" class="sample fixed gradient"></div></div>
+  <div class="captured"><h2>Transformed fixed image</h2><div id="captured-image" class="sample fixed image"></div></div>
+  <div><h2>Viewport text fill</h2><div id="fixed-ink" class="sample fixed gradient ink">Viewport anchored gradient text across lines.</div></div>
+  <div><h2>Local text fill</h2><div id="local-ink" class="sample scroller local gradient ink"><div class="content">First<br>Second<br>Third<br>Fourth<br>Fifth</div></div></div>
+  <div><h2>Fixed solid text below fold</h2><div id="fixed-solid-ink" class="sample ink solid-ink">Solid color <b>across scroll positions.</b></div></div>
+  <div><h2>Color clipped to bottom box</h2><div id="box-bottom-ink" class="sample ink mixed-ink box-bottom">Transparent text over a colored box.</div></div>
+  <div><h2>Color clipped to bottom text</h2><div id="text-bottom-ink" class="sample ink mixed-ink text-bottom">Colored glyphs over a transparent box.</div></div>
+</section>
+<div class="tail"></div>
+</html>

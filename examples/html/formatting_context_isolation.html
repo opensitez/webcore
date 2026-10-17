@@ -1,0 +1,34 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Item formatting-context isolation</title>
+  <style>
+    body { margin: 24px; color: #17303a; background: white; font: 16px/20px Arial, sans-serif; }
+    h1 { font-size: 24px; }
+    h2 { font-size: 18px; margin: 20px 0 8px; }
+    .host { width: 260px; background: #e3edf6; }
+    .flex { display: flex; align-items: flex-start; }
+    .grid { display: grid; grid-template-columns: 1fr; align-items: start; }
+    .item { width: 200px; background: #dcefe6; }
+    .first { margin: 24px 0 0; height: 24px; background: #b9dccc; }
+    .float { float: left; width: 80px; height: 100px; background: #d3c4eb; }
+    .after { height: 12px; background: #8368aa; }
+  </style>
+</head>
+<body>
+  <h1>Item formatting-context isolation</h1>
+  <h2>Flex item</h2>
+  <div id="flex" class="host flex"><div id="flex-item" class="item"><span><div id="flex-first" class="first">Block</div>Tail</span></div></div>
+  <div class="after"></div>
+  <h2>Grid item</h2>
+  <div id="grid" class="host grid"><div id="grid-item" class="item"><span><div id="grid-first" class="first">Block</div>Tail</span></div></div>
+  <div class="after"></div>
+  <h2>Ordinary flow control</h2>
+  <div id="ordinary" class="host"><div id="ordinary-item" class="item"><span><div id="ordinary-first" class="first">Block</div>Tail</span></div></div>
+  <div class="after"></div>
+  <h2>Float inside flex item</h2>
+  <div id="float-flex" class="host flex"><div id="float-item" class="item"><span><div id="float" class="float"></div>Tail</span></div></div>
+  <div class="after"></div>
+</body>
+</html>

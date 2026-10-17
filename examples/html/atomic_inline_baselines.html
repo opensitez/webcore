@@ -1,0 +1,33 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Atomic inline baselines</title>
+<style>
+  * { margin: 0; padding: 0; }
+  .nav { width: 1000px; }
+  .links { display: inline-flex; width: 1000px; height: 50px; background: lightblue; }
+  .menu { display: inline-flex; width: 40px; height: 40px; margin-left: -40px; position: sticky; background: lightgreen; }
+  #bordered-menu { appearance: none; border: 3px solid black; padding-bottom: 5px; }
+  .strut-fixture { font: 16px/20px Menlo; }
+  .strut-fixture span { display: inline-block; width: 50px; height: 20px; background: lightblue; }
+  .fixed-nav { font: 14px/40px Arial; }
+  .fixed-nav .item, .fixed-nav li { display: inline-block; height: 40px; width: 80px; background: lightgreen; }
+  .fixed-nav ul { display: inline-block; margin: 0; padding: 0; list-style: none; }
+  .float-nav { float: left; font: 14px/40px Arial; }
+  .float-nav h2, .float-nav ul, .float-nav a { display: inline-block; margin: 0; padding: 0; }
+  .float-nav h2 { width: 167px; height: 35px; margin-right: 10px; background: lightblue; }
+  .float-nav li { display: inline-block; width: 110px; height: 40px; background: lightgreen; }
+  .float-nav a { width: 44px; height: 16px; margin: 0 10px; background: coral; }
+</style>
+<div class="nav"><header class="links" id="links"></header><button class="menu" id="menu"></button></div>
+<div class="nav"><header class="links" id="bordered-links"></header><button class="menu" id="bordered-menu"></button></div>
+<div class="strut-fixture" id="strut-fixture"><span id="strut-atomic"></span></div>
+<nav class="fixed-nav" id="fixed-nav">
+  <span class="item" id="fixed-first"></span>
+  <ul id="fixed-nested"><li></li><li></li></ul>
+  <span class="item" id="fixed-last"></span>
+</nav>
+<nav class="float-nav" id="float-nav">
+  <h2 id="float-logo"></h2>
+  <ul id="float-site"><li></li><li></li><li></li><li></li><li></li></ul>
+  <a id="float-button"></a>
+</nav>

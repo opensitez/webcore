@@ -1,0 +1,22 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<title>Counter representation limits</title>
+<style>
+body { margin:24px; font:16px/24px Arial,sans-serif; }
+ol { list-style-position:inside; padding:0; margin:0 0 24px; }
+@counter-style digits { system:numeric; symbols:"0" ".............................."; prefix:"["; suffix:"] "; }
+@counter-style letters { system:alphabetic; symbols:"a" ".............................."; prefix:"["; suffix:"] "; }
+#numeric-limit, #numeric-fallback, #negative-fallback { list-style-type:digits; }
+#alphabetic-limit, #alphabetic-fallback { list-style-type:letters; }
+#generated { counter-reset:item 7; }
+#generated::before { content:counter(item,digits) " "; }
+</style>
+<h1>Counter representation limits</h1>
+<ol class="case" id="numeric-limit" start="3"><li>Numeric representation at 60 codepoints</li></ol>
+<ol class="case" id="numeric-fallback" start="7"><li>Numeric representation above the limit</li></ol>
+<ol class="case" id="negative-fallback" start="-3"><li>Negative representation above the limit</li></ol>
+<ol class="case" id="alphabetic-limit" start="6"><li>Alphabetic representation at 60 codepoints</li></ol>
+<ol class="case" id="alphabetic-fallback" start="14"><li>Alphabetic representation above the limit</li></ol>
+<p class="case" id="generated">Generated counter above the limit</p>
+</html>

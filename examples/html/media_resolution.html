@@ -1,0 +1,23 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Media resolution</title>
+<link rel="stylesheet" href="media_resolution_high.css" media="(min-resolution: 2dppx)">
+<style>
+  body { margin: 16px; font: 16px/24px sans-serif }
+  .case { width: 280px; padding: 12px; margin-block: 12px; border: 3px solid black; background: pink }
+  @media (resolution: 1dppx) { #one { background: lightgreen } }
+  @media (resolution: 2dppx) { #two { background: lightgreen } }
+  @media (1dppx < resolution <= 2dppx) { #range { background: lightgreen } }
+  @media (resolution: calc(1dppx + 96dpi)) { #math { background: lightgreen } }
+  @media screen and ((min-resolution: 2dppx) or (width: 1px)) { #nested { background: lightgreen } }
+  @media not (resolution: -300dpi) { #negative { background: lightgreen } }
+  @media (max-resolution: infinite) { #infinite { background: lightgreen } }
+</style>
+<div class="case" id="one">Exactly one device pixel per CSS pixel</div>
+<div class="case" id="two">Exactly two device pixels per CSS pixel</div>
+<div class="case" id="range">Resolution range</div>
+<div class="case" id="math">Mixed resolution units in calculation</div>
+<div class="case" id="nested">Nested media conditions</div>
+<div class="case" id="negative">Negated negative resolution</div>
+<div class="case" id="infinite">Finite output below infinite resolution</div>
+<div class="case" id="linked">Linked high-density stylesheet</div>

@@ -1,0 +1,22 @@
+@layer base, theme;
+body { margin: 24px; font: 16px/1.5 sans-serif; }
+h1 { font-size: 24px; }
+.case { padding: 8px; margin: 8px 0; border: 2px solid green; color: green; }
+.container { container-type: inline-size; container-name: panel; width: 500px; }
+@layer base { #layer { color: red; border-color: red; } }
+@media screen and (min-width: 700px) {
+  @supports (display: grid) {
+    #media { color: rgb(0, 100, 0); border-color: rgb(0, 100, 0); }
+    @layer theme { #layer { color: green; border-color: green; } }
+  }
+  @container panel (width > 400px) {
+    #container { color: rgb(0, 100, 0); border-color: rgb(0, 100, 0); }
+  }
+  @scope (.scope) {
+    #scope { color: rgb(0, 100, 0); border-color: rgb(0, 100, 0); }
+  }
+  @supports (unknown-property: no) {
+    #disabled { color: red; border-color: red; }
+  }
+}
+#last { color: rgb(0, 100, 0); border-color: rgb(0, 100, 0); }

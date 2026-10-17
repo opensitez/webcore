@@ -1,0 +1,30 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Collapsed table border origins</title>
+<style>
+body { margin: 24px; font: 1rem sans-serif; }
+table { border-collapse: collapse; margin: 24px 0; }
+td { width: 90px; height: 40px; padding: 0; }
+#row tr { border-bottom: 6px solid red; }
+#row td { border-bottom: 2px solid blue; background: #ffeb3b; }
+#group tbody { border: 5px solid green; }
+#columns col:first-child { border-top: 3px solid red; }
+#columns col:last-child { border-top: 5px solid blue; }
+#column-group colgroup { border: 5px solid purple; }
+#column-group col { border-left: 2px solid orange; }
+#rowspan tr:first-child { border-left: 4px solid red; }
+#rowspan tr:last-child { border-left: 6px solid blue; }
+#rtl { direction: rtl; }
+#rtl td:first-child { border-left: 3px solid red; }
+#rtl td:last-child { border-right: 3px solid blue; }
+#ragged { border-bottom: 5px solid blue; }
+#ragged tr:first-child { border-bottom: 3px solid red; }
+</style>
+<h1>Collapsed table border origins</h1>
+<table id="row"><tr><td>Row wins</td><td>Row wins</td></tr></table>
+<table id="group"><tbody><tr><td>Group</td><td>Group</td></tr><tr><td>Group</td><td>Group</td></tr></tbody></table>
+<table id="columns"><colgroup><col><col></colgroup><tr><td colspan="2">Split top edge</td></tr><tr><td>Red column</td><td>Blue column</td></tr></table>
+<table id="column-group"><colgroup span="2"></colgroup><tr><td>Group</td><td>Group</td></tr></table>
+<table id="rowspan"><tr><td rowspan="2">Split left edge</td><td>Top</td></tr><tr><td>Bottom</td></tr></table>
+<table id="rtl"><tr><td>First</td><td>Second</td></tr></table>
+<table id="ragged"><tr><td>Row edge</td><td>Row edge</td></tr><tr><td>Table edge</td></tr></table>

@@ -1,0 +1,18 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<title>Transformed scroll snap areas</title>
+<style>
+body { margin: 24px; font: 16px sans-serif; }
+.port { width: 200px; height: 100px; overflow: auto; margin-bottom: 30px; border: 1px solid #777; }
+.wrapper { display: flow-root; width: 200px; height: 200px; transform: scale(2); transform-origin: 0 0; }
+.target { width: 80px; height: 40px; background: #58b7a7; scroll-snap-align: start; scroll-margin: 3px 5px 7px 11px; }
+.spacer { width: 800px; height: 800px; }
+#vertical { scroll-snap-type: y mandatory; }
+#vertical .target { margin-top: 100px; transform: translateY(30px); }
+#horizontal { scroll-snap-type: x mandatory; }
+#horizontal .target { margin-left: 100px; transform: translateX(30px); }
+</style>
+<div id="vertical" class="port"><div class="wrapper"><div class="target">Vertical</div></div><div class="spacer"></div></div>
+<div id="horizontal" class="port"><div class="wrapper"><div class="target">Horizontal</div></div><div class="spacer"></div></div>
+</html>

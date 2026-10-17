@@ -1,0 +1,24 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<title>Filtered sibling layout</title>
+<style>
+body { margin:24px; font:16px Arial, sans-serif; }
+section { margin-bottom:24px; }
+section > span { display:inline-block; width:40px; height:24px; background:#f8d6d9; }
+section > div { height:24px; background:#d6eaf8; }
+#empty > span:nth-child(2 of :empty),
+#relational > span:nth-child(2 of :has(> b)),
+#reverse > span:nth-last-child(2 of :empty),
+#attributes > span:nth-last-child(1 of [data-pick]),
+#types > div:nth-last-child(3 of span:nth-last-of-type(-n+2), div) { background:#63bd9a; }
+#states > input:nth-last-child(1 of :checked) { outline:3px solid #13835d; }
+</style>
+<h1>Filtered sibling layout</h1>
+<section id="empty"><span></span><div>Block separator</div><span></span></section>
+<section id="relational"><span><b></b></span><div>Block separator</div><span><b></b></span></section>
+<section id="reverse"><span></span><div>Block separator</div><span></span></section>
+<section id="types"><span></span><span></span><div>Type-position filter</div><span></span><span></span></section>
+<section id="attributes"><span data-pick></span><span></span><span data-pick></span></section>
+<section id="states"><input type="checkbox" checked><input type="checkbox"><input type="checkbox" checked></section>
+</html>

@@ -1,0 +1,32 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Block-In-Inline Splitting</title>
+<style>
+body { margin:24px; font:16px/20px Arial,sans-serif; color:#171717; background:white; }
+h1 { font-size:22px; line-height:28px; }
+h2 { font-size:16px; line-height:20px; margin:24px 0 8px; }
+.flow { max-width:480px; margin-bottom:16px; outline:1px solid #888; }
+.block { height:32px; margin:0; background:#c9e5d8; }
+.segment { margin:0; }
+.decorated .owner { line-height:28px; padding:7px 5px; border:3px solid #a23e58; }
+.decorated .inner { line-height:24px; }
+.rtl { direction:rtl; }
+.pure .media { display:block; width:100%; height:152px; background:#d1e2f4; }
+.pure .content { margin-top:12px; height:80px; background:#c9e5d8; }
+.preserved { white-space:pre-wrap; }
+</style>
+<h1>Block-In-Inline Splitting</h1>
+<h2>Nested Inline</h2>
+<div id=mixed class=flow><span>BeforeA</span> <span class=owner><span class=inner><span>InnerB</span><div class=block>BlockC</div><span>InnerD</span></span></span> <span>AfterE</span></div>
+<h2>Anonymous Paragraph Reference</h2>
+<div id=reference class=flow><div class=segment><span>BeforeA</span> <span><span>InnerB</span></span></div><div class=block>BlockC</div><div class=segment><span><span>InnerD</span></span> <span>AfterE</span></div></div>
+<h2>Inline Edges And Leading</h2>
+<div id=decorated class="flow decorated"><span>BeforeA</span> <span class=owner><span class=inner><span>InnerB</span><div class=block>BlockC</div><span>InnerD</span></span></span> <span>AfterE</span></div>
+<h2>RTL</h2>
+<div id=rtl class="flow rtl"><span>BeforeA</span> <span><span><span>InnerB</span><div class=block>BlockC</div><span>InnerD</span></span></span> <span>AfterE</span></div>
+<h2>Empty Inline Edges</h2>
+<div id=pure class="flow pure"><span><span><div class=media></div></span><div class=content></div></span></div>
+<h2>Preserved Spaces</h2>
+<div id=preserved class="flow preserved"><span>   <span>  <div class=block>BlockC</div>  </span>   </span></div>
+<h2>Nonbreaking Spaces</h2>
+<div id=nonbreaking class=flow><span>&nbsp;<span>&nbsp;<div class=block>BlockC</div>&nbsp;</span>&nbsp;</span></div>

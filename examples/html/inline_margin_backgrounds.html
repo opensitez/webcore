@@ -1,0 +1,37 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<title>Inline Margin Backgrounds</title>
+<style>
+  body { margin:24px; color:#18232c; background:white; font:16px/48px sans-serif }
+  h1 { margin:0 0 16px; font-size:24px }
+  h2 { margin:16px 0 4px; font-size:16px; line-height:24px }
+  .row { border-block:1px solid #ccd4d9; position:relative; left:.25px; top:.25px }
+  a { margin-inline:16px; padding:8px 12px; color:inherit; text-decoration:none;
+      background:rgba(0,80,140,.22); border-radius:4px }
+  a:hover { background:rgba(0,80,140,.5) }
+  .child { margin-inline:4px 7px; padding-inline:2px; border-inline-start:1px solid }
+  .pseudo::after { content:'\25bc'; font-size:10px; margin-inline:4px 7px; padding-inline:2px }
+  .rtl { direction:rtl }
+  .clone { box-decoration-break:clone }
+  .bidi { direction:ltr; width:260px }
+  .bidi a { margin:0; padding:0; border-radius:0 }
+  .atom { display:inline-block; width:17px; height:12px; margin-inline:3px 5px; background:#c44262 }
+  .empty { margin:0; padding:0; border:0; outline:1px solid #c44262 }
+</style>
+<h1>Inline Margin Backgrounds</h1>
+<h2>LTR Nested / Generated</h2>
+<div class="row"><a href="#nested-ltr" id="nested-ltr">U.S.<span class="child">&#9660;</span></a><a href="#pseudo-ltr" class="pseudo" id="pseudo-ltr">U.S.</a></div>
+<h2>RTL Nested / Generated</h2>
+<div class="row rtl" id="adjacent-rtl"><a href="#nested-rtl" id="nested-rtl">&#1593;&#1585;&#1576;&#1610;<span class="child">&#9660;</span></a><a href="#pseudo-rtl" class="pseudo" id="pseudo-rtl">&#1593;&#1585;&#1576;&#1610;</a><a href="#hebrew-rtl" id="hebrew-rtl">&#1488;&#1489;&#1490;&#1491;</a></div>
+<h2>RTL Atomic Object</h2>
+<div class="row rtl" id="atomic-rtl"><a href="#atomic-first" id="atomic-first">&#1488;&#1489;&#1490;&#1491;</a><a href="#atomic-owner" id="atomic-owner"><span id="atomic-before">&#1488;&#1489;&#1490;&#1491;</span><i class="atom" id="atomic-object"></i><span id="atomic-after">&#1488;&#1489;&#1490;&#1491;</span></a><a href="#atomic-last" id="atomic-last">&#1593;&#1585;&#1576;&#1610;</a></div>
+<h2>Empty Inline Boundaries</h2>
+<div class="row rtl" id="empty-rtl"><span class="empty" id="empty-start"></span>&#1488;&#1489;&#1490;<span class="empty" id="empty-middle"></span>ABC<span class="empty" id="empty-end"></span></div>
+<div class="row bidi" id="empty-mixed">ABC<span class="empty" id="empty-mixed-middle"></span>&#1488;&#1489;&#1490;</div>
+<div class="row rtl" id="empty-atomic"><a href="#empty-atomic-owner" id="empty-atomic-owner">&#1488;&#1489;&#1490;<span class="empty" id="empty-before-object"></span><i class="atom" id="empty-object"></i><span class="empty" id="empty-after-object"></span>&#1488;&#1489;&#1490;</a></div>
+<h2>Clone</h2>
+<div class="row"><a href="#clone" class="pseudo clone" id="clone">Politics</a></div>
+<h2>Mixed Bidi / Wrap</h2>
+<div class="row bidi"><a href="#bidi" id="bidi">abc &#1488;&#1489;&#1490;</a> XYZ <a href="#bidi-end">&#1491;&#1492;&#1493; def repeated words for wrapping</a></div>
+</html>

@@ -1,0 +1,27 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<title>Direct counter overrides</title>
+<style>
+body { margin:24px; font:20px/32px Arial,sans-serif; }
+ol { list-style-position:inside; padding:0; margin:0 0 24px; }
+@media(min-width:700px) {
+    @counter-style upper-roman { system:cyclic; symbols:X; prefix:'['; suffix:'] '; }
+    @counter-style lower-alpha { system:cyclic; symbols:Y; suffix:'! '; }
+    @counter-style arabic-indic { system:cyclic; symbols:Z; suffix:'? '; }
+}
+#roman, #explicit { list-style-type:upper-roman; }
+#alias { list-style-type:lower-latin; }
+#numeric { list-style-type:arabic-indic; }
+#kana { list-style-type:hiragana; }
+#hebrew { list-style-type:hebrew; }
+#explicit li::marker { content:'! '; }
+</style>
+<h1>Direct counter overrides</h1>
+<ol class="case" id="roman" start="9"><li>Roman override</li></ol>
+<ol class="case" id="alias"><li>Alias follows its base override</li></ol>
+<ol class="case" id="numeric" start="2"><li>Script-digit override</li></ol>
+<ol class="case" id="kana"><li>Normative kana suffix</li></ol>
+<ol class="case" id="hebrew" start="15"><li>Normative Hebrew additive representation</li></ol>
+<ol class="case" id="explicit" start="9"><li>Explicit marker content takes precedence</li></ol>
+</html>

@@ -1,0 +1,16 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Grid Height Limits</title>
+<style>
+  body { margin:0; }
+  .grid { display:grid; width:200px; grid-template-rows:1fr 2fr; }
+  .item { overflow:hidden; }
+  .content { height:100px; }
+</style>
+<div id="minimum" class="grid" style="min-height:600px"><div id="min1" class="item"><div class="content"></div></div><div id="min2" class="item"><div class="content"></div></div></div>
+<div id="maximum" class="grid" style="max-height:150px"><div id="max1" class="item"><div class="content"></div></div><div id="max2" class="item"><div class="content"></div></div></div>
+<div id="visible-limit" class="grid" style="max-height:150px"><div id="visible1"><div class="content"></div></div><div id="visible2"><div class="content"></div></div></div>
+<div id="conflict" style="display:grid;grid-template-rows:1fr;min-height:200px;max-height:100px"><div id="conflict1"></div></div>
+<div id="border-limit" style="display:grid;grid-template-rows:1fr;box-sizing:border-box;padding:10px;border:2px solid;height:500px;max-height:200px"><div id="border1"></div></div>
+<div id="empty-limit" style="display:grid;min-height:75px;max-height:10px"></div>
+<div><div id="unresolved-limit" style="display:grid;grid-template-rows:1fr;max-height:50%"><div id="unresolved1" class="content"></div></div></div>

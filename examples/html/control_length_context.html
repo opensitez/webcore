@@ -1,0 +1,36 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<title>Control Length Context</title>
+<style>
+html { font: 18px monospace; }
+body { margin: 24px; color: #202124; background: white; }
+h1 { font-size: 24px; }
+h2 { font-size: 18px; }
+input, textarea { font: inherit; box-sizing: border-box; border: 1px solid #666;
+  padding: 8px; background: white; color: #202124; }
+.scope { container-type: size; width: min(600px, 80vw); height: 340px;
+  border: 2px solid #19786b; padding: 16px; }
+.scope input { width: 95%; letter-spacing: calc(.2vw + 1cqi);
+  word-spacing: calc(.1vh + 1cqb); line-height: calc(1em + 1cqb);
+  text-indent: calc(.5vw + 1cqi); text-decoration: underline;
+  text-decoration-thickness: calc(1px + .1cqi);
+  text-underline-offset: calc(1px + .1vh); }
+.scope input::placeholder { font-size: 16px; letter-spacing: calc(.2vw + 1cqi); }
+.nested { container-type: inline-size; width: 70%; margin-top: 24px; }
+#rtl { direction: rtl; }
+#viewport { width: 80vw; height: 100px; letter-spacing: .2vmax;
+  word-spacing: .2vmin; line-height: calc(1em + 1vh); }
+</style>
+<h1>Control Length Context</h1>
+<div class="scope">
+  <h2>Size Container</h2>
+  <p><input id="value" value="Value a b c"></p>
+  <p><input id="placeholder" placeholder="Placeholder a b c"></p>
+  <div class="nested"><input id="nested" value="Nested a b c"></div>
+  <p><input id="rtl" value="RTL 123 abc"></p>
+</div>
+<h2>Viewport Fallback</h2>
+<textarea id="viewport">First line
+Second line</textarea>
+</html>

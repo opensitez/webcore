@@ -1,0 +1,49 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<title>Viewport Backgrounds and Masks</title>
+<style>
+body { margin: 24px; font-family: sans-serif; }
+.samples { display: flex; flex-wrap: wrap; gap: 24px; }
+figure { margin: 0; }
+figcaption { margin-bottom: 12px; }
+.sample { width: 300px; height: 200px; border: 1px solid black; }
+#layers {
+  background-image: linear-gradient(red, blue), linear-gradient(green, white);
+  background-size: 20vw 10vh, 10vw 5vh;
+  background-position: calc(10vw + 8px) 5vh, right -200vw top;
+  background-repeat: no-repeat;
+}
+#mask {
+  background: linear-gradient(red, blue);
+  mask-image: linear-gradient(white, white);
+  mask-size: 20vw 10vh;
+  mask-position: calc(10vw + 8px) 5vh;
+  mask-repeat: no-repeat;
+}
+#mixed {
+  background: linear-gradient(red, blue) calc(10vw + 8px) 5vh / 20vw 10vh no-repeat;
+}
+#radial {
+  background: radial-gradient(ellipse 10vw 5vh at calc(5vw + 10px) 10vh, red, blue);
+}
+#radial-mask {
+  background: blue;
+  mask-image: radial-gradient(ellipse 10vw 5vh at calc(5vw + 10px) 10vh, white, transparent);
+  mask-repeat: no-repeat;
+}
+#radial-border {
+  border: 10px solid transparent;
+  border-image: radial-gradient(ellipse 10vw 5vh at calc(5vw + 10px) 10vh, red, blue) 10 fill;
+}
+</style>
+<h1>Viewport Backgrounds and Masks</h1>
+<div class="samples">
+  <figure><figcaption>Layered Background</figcaption><div class="sample" id="layers"></div></figure>
+  <figure><figcaption>Gradient Mask</figcaption><div class="sample" id="mask"></div></figure>
+  <figure><figcaption>Background Shorthand</figcaption><div class="sample" id="mixed"></div></figure>
+  <figure><figcaption>Radial Background</figcaption><div class="sample" id="radial"></div></figure>
+  <figure><figcaption>Radial Mask</figcaption><div class="sample" id="radial-mask"></div></figure>
+  <figure><figcaption>Radial Border Image</figcaption><div class="sample" id="radial-border"></div></figure>
+</div>
+</html>

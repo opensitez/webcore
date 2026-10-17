@@ -1,0 +1,40 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<title>Content Image Replacement</title>
+<style>
+  body { margin: 24px; color: #17212b; background: white; font: 16px/1.5 Arial, sans-serif; }
+  h1 { font-size: 24px; }
+  h2 { margin: 0 0 12px; font-size: 16px; }
+  section { padding: 18px 0; border-bottom: 1px solid #c4cbd2; }
+  .image { content: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='80' height='36' viewBox='0 0 80 36'%3E%3Crect width='80' height='36' fill='%23157c69'/%3E%3Ccircle cx='40' cy='18' r='10' fill='white'/%3E%3C/svg%3E"); }
+  .image::before { content: "BEFORE "; }
+  .image::after { content: " AFTER"; }
+  .sized { width: 96px; height: 44px; padding: 4px; border: 2px solid #157c69; object-fit: contain; }
+  .block { display: block; }
+  .inline { display: inline; }
+  .flex { display: flex; }
+  .failure { content: url("data:image/png;base64,AAAA"); }
+  .empty { content: url(""); }
+  .restore:hover { content: normal; }
+  .switch:hover { content: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='36' height='80'%3E%3Crect width='36' height='80' fill='%23d75038'/%3E%3C/svg%3E"); }
+  .positioned { position: relative; }
+  .suppressed { position: absolute; left: 140px; top: 0; width: 140px; background: #ffdb74; }
+  .contents { display: contents; }
+  .none { display: none; }
+  .fallback { content: normal; }
+  .gradient { content: linear-gradient(90deg, #157c69, #d75038); }
+</style>
+<h1>Content Image Replacement</h1>
+<section><h2>Inline natural size</h2>Before <span id="inline" class="image inline">Suppressed <b>authored text</b></span> after</section>
+<section><h2>Block and flex display</h2><div id="block" class="image sized block">Suppressed block text</div><div id="flex" class="image sized flex">Suppressed flex text</div></section>
+<section><h2>Positioned descendants</h2><div id="positioned" class="image sized positioned">Suppressed text<a class="suppressed" href="#target">Suppressed link</a></div></section>
+<section><h2>Shadow content</h2><div id="shadow" class="image sized"><template shadowrootmode="open"><strong>Suppressed shadow text</strong></template>Suppressed light text</div></section>
+<section><h2>Invalid and empty images</h2><span id="failed-auto" class="image failure">Suppressed failure text</span><div id="failed-sized" class="image sized failure">Suppressed failure text</div><div id="empty" class="image sized empty">Suppressed empty-source text</div></section>
+<section><h2>Restoration and source change</h2><div id="restore" class="image sized restore">Current authored <a href="#target">link</a></div><div id="switch" class="image sized switch">Suppressed changing text</div></section>
+<section><h2>Native SVG restoration</h2><svg id="native-svg" class="image restore" xmlns="http://www.w3.org/2000/svg" width="80" height="36" viewBox="0 0 80 36"><rect width="80" height="36" fill="#d75038"/><path d="M10 18H70" stroke="white" stroke-width="4"/></svg></section>
+<section><h2>Display suppression</h2>Before <span id="contents" class="image contents">Suppressed contents text</span><span id="none" class="image none">Suppressed none text</span> after</section>
+<section><h2>Author override</h2><div id="normal" class="image fallback">Normal content remains visible</div></section>
+<section><h2>Gradient replacement</h2><div id="gradient" class="gradient sized">Suppressed gradient text</div></section>
+<footer id="target">End</footer>
+</html>

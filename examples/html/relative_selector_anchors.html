@@ -1,0 +1,31 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<title>Relative Selector Anchors</title>
+<style>
+body { margin: 24px; font: 16px sans-serif; }
+main { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 16px; max-width: 900px; }
+section { border: 1px solid #888; padding: 12px; }
+.anchor { padding: 12px; border: 4px solid #b83232; }
+.positive:has(+ .next .badge), .general:has(~ .later > .badge),
+.child:has(> .nested > .badge), .negative:not(:has(+ .next .badge)),
+.wrong-row:not(:has(+ .next .badge)), .wrong-child:not(:has(> .badge)) { border-color: #16753c; }
+.badge { display: inline-block; padding: 4px; }
+</style>
+<h1>Relative Selector Anchors</h1>
+<main>
+<section><div class="anchor positive" id="adjacent">Adjacent descendant</div>
+  <!-- A comment is not a sibling element. -->
+  <div class="next"><span class="badge">Badge</span></div></section>
+<section><div class="anchor general" id="general">Later sibling descendant</div>
+  <div>Intervening sibling</div><div class="later"><b class="badge">Badge</b></div></section>
+<section><div class="anchor child" id="child">Direct child chain
+  <div class="nested"><span class="badge">Badge</span></div></div></section>
+<section><div class="anchor negative" id="negative">No adjacent badge</div>
+  <div class="next">Empty next sibling</div></section>
+<section><div class="anchor wrong-row" id="wrong-row">Badge in a different row</div>
+  <div class="next">No badge here</div><div><div class="next"><span class="badge">Other badge</span></div></div></section>
+<section><div class="anchor wrong-child" id="wrong-child">Badge is not a direct child
+  <div><span class="badge">Nested badge</span></div></div></section>
+</main>
+</html>

@@ -1,0 +1,23 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>CSS lexical URL functions</title>
+<style>
+body { margin: 12px; font: 14px/20px sans-serif; }
+main { display: grid; grid-template-columns: repeat(3, 160px); gap: 12px; }
+.case { width: 160px; height: 100px; background-color: lime; background-size: 100% 100%; }
+#escaped { background-image: u\72 l("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='160' height='100'%3E%3Crect width='160' height='100' fill='red'/%3E%3C/svg%3E"); }
+#shorthand { background: u\72 l("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='160' height='100'%3E%3Crect width='160' height='100' fill='red'/%3E%3C/svg%3E") center / 100% 100% no-repeat; }
+#comment { background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='160' height='100'%3E%3Crect width='160' height='100' fill='red'/%3E%3C/svg%3E" /* ) */ ); }
+#mask { background-color: red; mask-image: u\72 l("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='160' height='100'%3E%3Crect width='160' height='100' fill='red'/%3E%3C/svg%3E"); mask-size: 100% 100%; }
+#mask-shorthand { background-color: red; mask: u\72 l("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='160' height='100'%3E%3Crect width='160' height='100' fill='red'/%3E%3C/svg%3E") center / 100% 100% no-repeat; }
+#supports { background-color: lime; }
+@supports (background-image: u\72 l("a.svg")) { #supports { background-color: red; } }
+</style>
+<main>
+<div class="case" id="escaped">Escaped URL</div>
+<div class="case" id="shorthand">Background shorthand</div>
+<div class="case" id="comment">Quoted URL with comment</div>
+<div class="case" id="mask">Escaped mask</div>
+<div class="case" id="mask-shorthand">Mask shorthand</div>
+<div class="case" id="supports">Supports escaped URL</div>
+</main>

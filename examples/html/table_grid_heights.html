@@ -1,0 +1,37 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<title>Table grid heights</title>
+<style>
+body { margin:24px; font:16px Arial, sans-serif; }
+.cases { display:flex; align-items:flex-start; flex-wrap:wrap; gap:24px; }
+table { width:160px; height:100px; border:2px solid #2585a8; border-spacing:0; }
+caption { height:24px; margin-bottom:10px; background:#d8ede4; }
+td { padding:0; vertical-align:top; }
+.cell { background:#d6eaf8; }
+#empty caption { caption-side:bottom; margin:10px 0 0; }
+#first { height:25%; background:#f8d6d9; }
+#percent-child { height:50%; background:#d6eaf8; }
+#grown-cell { height:140px; background:#f8d6d9; }
+.transparent { display:contents; }
+#promoted-child { height:50%; background:#d6eaf8; }
+.inline-percent { display:inline-block; height:50%; width:20px; background:#d6eaf8; }
+#positioned { height:auto; }
+#positioned-cell { position:relative; }
+#positioned-child { position:absolute; top:0; left:0; height:50%; width:20px; background:#d6eaf8; }
+#positioned-flow { height:50%; background:#f8d6d9; }
+#positioned-tall { height:100px; }
+</style>
+<main class="cases">
+<table id="top" class="case"><caption id="top-caption">Top caption</caption><tbody><tr><td id="top-cell" class="cell"></td></tr></tbody></table>
+<table id="empty" class="case"><caption id="empty-caption">Empty grid</caption></table>
+<table id="rows" class="case"><caption>Row percentages</caption><tbody><tr id="first"><td></td></tr><tr id="second"><td class="cell"></td></tr></tbody></table>
+<table id="children" class="case"><caption>Child percentage</caption><tbody><tr><td><div id="percent-child"></div></td></tr></tbody></table>
+<table id="grown" class="case"><caption>Content minimum</caption><tbody><tr><td id="grown-cell"></td></tr></tbody></table>
+<table id="transparent" class="case"><caption>Transparent wrappers</caption><tbody><tr><td><div class="transparent"><div class="transparent"><div id="promoted-child"></div></div></div></td></tr></tbody></table>
+<table id="inline-flow" class="case"><caption>Inline flow</caption><tbody><tr><td><span><i id="inline-child" class="inline-percent"></i></span></td></tr></tbody></table>
+<table id="anonymous-flow" class="case"><caption>Anonymous flow</caption><tbody><tr><td><span><i id="anonymous-child" class="inline-percent"></i></span><div style="height:10px"></div></td></tr></tbody></table>
+<table id="block-boundary" class="case"><caption>Real block boundary</caption><tbody><tr><td><div><span><i id="blocked-child" class="inline-percent"></i></span></div></td></tr></tbody></table>
+<table id="positioned" class="case"><caption>Positioned content</caption><tbody><tr><td id="positioned-cell"><div id="positioned-child"></div><div id="positioned-flow"></div></td><td id="positioned-tall"></td></tr></tbody></table>
+</main>
+</html>

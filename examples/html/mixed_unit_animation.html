@@ -11,8 +11,46 @@ body { margin: 24px; font: 20px/1.5 sans-serif; }
 @keyframes move { from { transform: translateX(1em); } to { transform: translateX(20px); } }
 @keyframes percentage { from { transform: translateX(10px); } to { transform: translateX(50%); } }
 @keyframes absolute { from { transform: translateX(1in); } to { transform: translateX(48px); } }
+.filter-box { width: 200px; height: 40px; margin: 24px 0; background: #257b66;
+              color: red; font-size: 30px; animation: filters 2s linear -1s paused both; }
+#filter-padding { animation-name: filter-padding; }
+#filter-mismatch { animation-name: filter-mismatch; }
+@keyframes filters { from { filter: none; } to { filter: brightness(3) drop-shadow(currentColor 1em 0 0); } }
+@keyframes filter-padding { from { filter: blur(0); } to { filter: blur(0) brightness(3); } }
+@keyframes filter-mismatch { from { filter: brightness(0); } to { filter: contrast(0); } }
+.shadow-box { width: 240px; margin: 30px 0; padding: 8px; background: white;
+              color: red; font: 30px sans-serif; animation: shadow-identity 2s linear -1s paused both; }
+#shadow-padding { animation-name: shadow-padding; }
+#shadow-inset { animation-name: shadow-inset; }
+@keyframes shadow-identity { from { box-shadow: none; text-shadow: none; }
+                           to { box-shadow: 1em 0 currentColor; text-shadow: 4px 4px blue; } }
+@keyframes shadow-padding { from { box-shadow: 2px 2px red; }
+                          to { box-shadow: 6px 6px red, 12px 12px blue; } }
+@keyframes shadow-inset { from { box-shadow: 0 0 0 4px red; }
+                        to { box-shadow: inset 0 0 0 4px blue; } }
+.inheritance-box { font: 24px/1.5 sans-serif; color: red; text-shadow: none;
+    animation: inherited-samples 2s linear -1s paused both; }
+.inheritance-box > span { display: block; }
+#inherited-local { color: red; text-shadow: none; }
+#inherited-explicit { color: inherit; text-shadow: inherit; }
+@keyframes inherited-samples { from { color: blue; text-shadow: 2px 0 blue; }
+    to { color: blue; text-shadow: 2px 0 blue; } }
 </style>
 <h1>Mixed-unit animation midpoints</h1>
 <div class="track"><div class="box" id="font">25px offset</div></div>
 <div class="track"><div class="box" id="percentage">55px offset</div></div>
 <div class="track"><div class="box" id="absolute">72px offset</div></div>
+<h2>Filter list midpoints</h2>
+<div class="filter-box" id="filter-identity">Identity</div>
+<div class="filter-box" id="filter-padding">Padding</div>
+<div class="filter-box" id="filter-mismatch">Mismatch</div>
+<h2>Shadow list midpoints</h2>
+<div class="shadow-box" id="shadow-identity">Transparent identity</div>
+<div class="shadow-box" id="shadow-padding">List padding</div>
+<div class="shadow-box" id="shadow-inset">Inset mismatch</div>
+<h2>Inherited animation boundaries</h2>
+<div class="inheritance-box" id="inherited-parent">
+<span id="inherited-plain">Inherited blue text and shadow</span>
+<span id="inherited-local">Local red text without shadow</span>
+<span id="inherited-explicit">Explicitly inherited blue text and shadow</span>
+</div>

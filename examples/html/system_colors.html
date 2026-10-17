@@ -1,0 +1,30 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<title>Contextual system colors</title>
+<style>
+body { margin: 24px; font: 20px sans-serif; background: white; }
+section { padding: 18px; margin-bottom: 24px; color: CanvasText; background: Canvas;
+    border: 2px solid ButtonBorder; }
+#light { color-scheme: light; }
+#dark { color-scheme: dark; }
+.field { color: FieldText; background: Field; padding: 10px; margin: 12px 0; }
+.gradient { background: linear-gradient(90deg, Canvas, ButtonFace); padding: 10px;
+    box-shadow: 0 3px 5px CanvasText; }
+.choice { color: light-dark(CanvasText, LinkText); }
+.switched { color-scheme: light; color: CanvasText; background: Canvas; padding: 8px; }
+</style>
+<section id="light">
+    <p id="light-text">Light canvas text</p>
+    <div class="field" id="light-field">Field text</div>
+    <div class="gradient" id="light-gradient">System-color gradient and shadow</div>
+    <p class="choice" id="light-choice">Light-dark choice</p>
+</section>
+<section id="dark">
+    <p id="dark-text">Dark canvas text</p>
+    <div class="field" id="dark-field">Field text</div>
+    <div class="gradient" id="dark-gradient">System-color gradient and shadow</div>
+    <p class="choice" id="dark-choice">Light-dark choice</p>
+    <div class="switched" id="switched">Nested light context</div>
+</section>
+</html>

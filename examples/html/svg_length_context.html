@@ -1,0 +1,15 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>SVG length contexts</title>
+<style>
+html { font-size:24px; }
+body { margin:16px; font:14px/20px sans-serif; color:#162b24; background:white; }
+main { display:grid; grid-template-columns:repeat(2,280px); gap:16px; }
+svg, img { display:block; width:280px; height:100px; background:#eef5f1; }
+</style>
+<main>
+<section>Standalone root 20px<img src="svg_length_context.svg" alt="SVG root-relative lengths"></section>
+<section>Standalone pixel reference<img src="svg_length_context_reference.svg" alt="SVG root-relative reference"></section>
+<section>Inline HTML root 24px<svg font-size="20" viewBox="0 0 280 100"><g font-size="10"><rect x="1em" y="1rem" width="calc(2rem + 1em)" height="1rem" fill="#087f5b"/></g></svg></section>
+<section>Inline pixel reference<svg viewBox="0 0 280 100"><rect x="10" y="24" width="58" height="24" fill="#087f5b"/></svg></section>
+</main>

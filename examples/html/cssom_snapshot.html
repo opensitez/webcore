@@ -1,0 +1,14 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>CSSOM Snapshot Stability</title>
+<style>
+  body { margin: 24px; font: 16px/20px monospace; }
+  #legal { width: 220px; padding: 8px; border: 1px solid; }
+  #legal a { display: inline-block; color: #1755a6; }
+  .size { width: 100px; height: 60px; padding: 10px; border: 2px solid; margin-top: 24px; }
+  #content { transform: scale(1.25); transform-origin: top left; }
+  #border { box-sizing: border-box; transform: scale(1.25); transform-origin: top left; }
+</style>
+<p id="legal">By continuing you accept the <a href="#content">terms of use</a> and the <a href="#border">privacy policy</a>.</p>
+<div id="content" class="size">Content Box</div>
+<div id="border" class="size">Border Box</div>

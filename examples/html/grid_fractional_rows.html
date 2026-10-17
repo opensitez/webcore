@@ -1,0 +1,37 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Fractional Grid Tracks</title>
+<style>
+  body { margin:24px; font:16px/20px sans-serif; }
+  section { margin-bottom:20px; }
+  .grid { display:grid; width:300px; background:#e8eef4; }
+  .item { padding:1px; overflow:hidden; background:#b8d9c4; }
+  .content { height:100px; }
+</style>
+<section>Collapsed auto-minimum row
+  <div id="closed" class="grid" style="grid-template-rows:0fr"><div class="item"><div class="content"></div></div></div>
+</section>
+<section>Visible-overflow minimum
+  <div id="visible" class="grid" style="grid-template-rows:0fr"><div style="padding:1px"><div class="content"></div></div></div>
+</section>
+<section>Explicit zero minimum
+  <div id="fixed-min" class="grid" style="grid-template-rows:minmax(0px,0fr)"><div class="item"><div class="content"></div></div></div>
+</section>
+<section>Half fraction with indefinite height
+  <div id="partial" class="grid" style="grid-template-rows:0.5fr"><div style="overflow:hidden"><div class="content"></div></div></div>
+</section>
+<section>Unequal fractions with indefinite height
+  <div id="unequal" class="grid" style="grid-template-rows:1fr 2fr"><div style="overflow:hidden"><div class="content"></div></div><div style="overflow:hidden"><div class="content"></div></div></div>
+</section>
+<section>Frozen column minimum
+  <div class="grid" style="grid-template-columns:minmax(200px,1fr) minmax(0px,1fr)"><div style="height:20px"></div><div id="column"></div></div>
+</section>
+<section>Partial column fractions
+  <div class="grid" style="grid-template-columns:minmax(0px,0.25fr) minmax(0px,0.25fr)"><div style="height:20px"></div><div id="partial-column"></div></div>
+</section>
+<section>Frozen row minimum
+  <div class="grid" style="height:300px;grid-template-rows:minmax(200px,1fr) minmax(0px,1fr)"><div></div><div id="row"></div></div>
+</section>
+<section>Partial row fractions
+  <div class="grid" style="height:300px;grid-template-rows:minmax(0px,0.25fr) minmax(0px,0.25fr)"><div></div><div id="partial-row"></div></div>
+</section>

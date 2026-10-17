@@ -1,0 +1,24 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Grid Track and Flex Text Boundaries</title>
+<style>
+  * { margin: 0; padding: 0; box-sizing: border-box; }
+  body { font: 16px/20px Arial, sans-serif; padding: 24px; }
+  section { margin-bottom: 24px; }
+  .row { display: flex; align-items: center; font-weight: 700; }
+  .icon { width: 18px; height: 18px; background: green; }
+  #grid { display: grid; width: 400px; grid-template-columns: 1fr;
+    grid-template-rows: 40px [logo] auto 8px [heading] auto 24px [download] auto 64px;
+    background: #eee; }
+  #grid > div { grid-column: 1 / -1; }
+  #logo { grid-row: logo; height: 63px; background: #bbd; }
+  #heading { grid-row: heading; height: 168px; background: #dbb; }
+  #download { grid-row: download; height: 198px; background: #bdb; }
+  #fallback { width: 120px; height: 20px; background: #dde; }
+</style>
+<section>
+  <div class="row" id="plain">Top Stories<span class="icon"></span></div>
+  <div class="row" id="spaced">Top Stories  <span class="icon"></span></div>
+</section>
+<section id="grid"><div id="logo">Logo</div><div id="heading">Heading</div><div id="download">Download</div></section>
+<div id="fallback" style="width: calc(100% / (2 + var(--missing)) - 8px)">Invalid computed width</div>

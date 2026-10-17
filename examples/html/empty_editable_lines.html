@@ -1,0 +1,63 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Empty Ordinary And Editable Lines</title>
+<style>
+  html { font-size: 20px; }
+  body { margin: 24px; font: 24px/36px Arial, sans-serif; color: #17212b; }
+  h1 { font: bold 24px/32px Arial, sans-serif; }
+  h2 { font: inherit; }
+  section { margin-block: 20px; }
+  .label { font: 14px/20px Arial, sans-serif; }
+  .case { display: flow-root; width: 240px; background: #e5f1ff; }
+  .sample { margin: 0; padding: 0; border: 0; font: inherit; }
+  .after { height: 3px; background: #ce3151; }
+  .atomic .sample { display: inline-block; vertical-align: top; }
+  .atomic { font-size: 0; line-height: 0; }
+  .atomic .sample { font: 24px/36px Arial, sans-serif; }
+  .vertical { writing-mode: vertical-rl; text-orientation: sideways; }
+  .vertical.case { width: auto; height: 120px; }
+  .vertical .after { width: 3px; height: auto; }
+  .fixed { width: 17px; height: 13px; }
+  .ua-margins p { font: inherit; }
+</style>
+<h1>Empty Ordinary And Editable Lines</h1>
+<section>
+  <div class="label">Ordinary empty block boxes, margins reset</div>
+  <div class="case"><div id="ordinary-div" class="sample"></div><div class="after"></div></div>
+  <div class="case"><p id="ordinary-p" class="sample"></p><div class="after"></div></div>
+  <div class="case"><h2 id="ordinary-heading" class="sample"></h2><div class="after"></div></div>
+</section>
+<section>
+  <div class="label">Ordinary empty inline-block boxes</div>
+  <div class="case atomic"><div id="atomic-div" class="sample"></div><div class="after"></div></div>
+  <div class="case atomic"><p id="atomic-p" class="sample"></p><div class="after"></div></div>
+  <div class="case atomic"><h2 id="atomic-heading" class="sample"></h2><div class="after"></div></div>
+</section>
+<section>
+  <div class="label">Inherited editing, explicit false, and nested re-entry</div>
+  <div class="case" contenteditable="true" id="editing-host">
+    <p id="inherited-p" class="sample"></p>
+    <div id="inherited-div" class="sample"></div>
+    <h2 id="inherited-heading" class="sample"></h2>
+    <div contenteditable="false">
+      <p id="disabled-p" class="sample"></p>
+      <div contenteditable="plaintext-only"><p id="reenabled-p" class="sample"></p></div>
+    </div>
+    <p id="inherited-fixed-p" class="sample fixed"></p>
+    <div class="after"></div>
+  </div>
+</section>
+<section>
+  <div class="label">Vertical ordinary and inherited editable paragraphs</div>
+  <div class="case vertical"><p id="vertical-ordinary-p" class="sample"></p><div class="after"></div></div>
+  <div class="case vertical" contenteditable="true">
+    <p id="vertical-inherited-p" class="sample"></p>
+    <p id="vertical-disabled-p" class="sample" contenteditable="false"></p>
+    <p id="vertical-inherited-fixed-p" class="sample fixed"></p>
+    <div class="after"></div>
+  </div>
+</section>
+<section>
+  <div class="label">Ordinary empty paragraph with UA margins retained</div>
+  <div class="case ua-margins"><p id="ordinary-ua-p"></p><div class="after"></div></div>
+</section>

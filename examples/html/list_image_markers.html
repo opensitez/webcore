@@ -1,0 +1,29 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<title>Image Markers</title>
+<style>
+body { margin:24px; font:16px/24px Arial,sans-serif; }
+ol { padding:0; margin:0 0 24px; list-style-position:inside; }
+.image { list-style-image:url("data:image/svg+xml,%3Csvg%20xmlns='http://www.w3.org/2000/svg'%20width='32'%20height='16'%3E%3Crect%20width='32'%20height='16'%20fill='green'/%3E%3C/svg%3E"); }
+.rtl { direction:rtl; }
+.failed { list-style-image:url("data:image/png;base64,invalid"); }
+.literal { list-style-type:"Fallback "; }
+.outside { list-style-position:outside; margin-inline:64px; }
+#override li::marker { content:"Authored "; }
+.authored li::marker { content:url("data:image/svg+xml,%3Csvg%20xmlns='http://www.w3.org/2000/svg'%20width='32'%20height='16'%3E%3Crect%20width='32'%20height='16'%20fill='red'/%3E%3C/svg%3E"); }
+.oversized { width:200px; margin-left:80px; border:1px solid #888; }
+.oversized img { width:250px; height:30px; background:green; }
+</style>
+<ol class="image" id="ltr"><li><span>Image followed by one space</span></li></ol>
+<ol class="image rtl" id="rtl"><li><span>RTL image followed by one space</span></li></ol>
+<ol class="failed" id="failed"><li><span>Failed image falls back to decimal</span></li></ol>
+<ol class="failed literal" id="literal"><li><span>Failed image falls back to literal text</span></li></ol>
+<ol class="image" id="override"><li><span>Authored content overrides the image</span></li></ol>
+<ol class="image outside" id="outside-ltr"><li><span>Outside image stays outside the principal box</span></li></ol>
+<ol class="image outside rtl" id="outside-rtl"><li><span>RTL outside image is on the right</span></li></ol>
+<ol class="failed outside" id="outside-failed"><li><span>Outside failure falls back to decimal</span></li></ol>
+<ol class="authored outside" id="authored-outside-ltr"><li><span>Authored outside image uses the element resource</span></li></ol>
+<ol class="authored outside rtl" id="authored-outside-rtl"><li><span>RTL authored outside image stays on the right</span></li></ol>
+<div class="oversized rtl" id="oversized"><img alt="" src="data:image/svg+xml,%3Csvg%20xmlns='http://www.w3.org/2000/svg'%20width='250'%20height='30'%3E%3Crect%20width='250'%20height='30'%20fill='green'/%3E%3C/svg%3E"></div>
+</html>

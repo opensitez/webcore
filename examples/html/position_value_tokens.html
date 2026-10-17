@@ -1,0 +1,25 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Position value tokens</title>
+<style>
+body { margin:24px; font:16px sans-serif; }
+.sample { display:inline-block; vertical-align:top; width:320px; margin:0 16px 20px 0; }
+.sample img { display:block; box-sizing:content-box; width:300px; height:180px; object-fit:none; background:#e1f0f8; border:3px solid #147b39; }
+.sample p { margin:8px 0; }
+#fallback { object-position:23px 37px; object-position:left left; }
+#escaped { object-position:r\69 ght 10px b\6f ttom 20px; }
+#center { object-position:center 12px; }
+#three { object-position:23px 37px; object-position:right 10px top; }
+#variable { --edge:right 10px bottom 20px; object-position:var(--edge); }
+#background { width:300px; height:180px; border:3px solid #147b39; background-color:#e1f0f8; background-image:url(../silicon.png); background-repeat:no-repeat; background-position:r\69 ght 10px b\6f ttom 20px; }
+@supports (object-position:left left) { #fallback { border-color:black; } }
+@supports (object-position:right 10px top) { #three { border-color:black; } }
+@supports (background-position-x:top) { #background { border-color:black; } }
+</style>
+<h1>Position value tokens</h1>
+<div class="sample"><img id="fallback" src="../silicon.png"><p>Invalid axes preserve fallback</p></div>
+<div class="sample"><img id="escaped" src="../silicon.png"><p>Escaped edge offsets</p></div>
+<div class="sample"><img id="center" src="../silicon.png"><p>Centered horizontal coordinate</p></div>
+<div class="sample"><img id="three" src="../silicon.png"><p>Generic three-value rejection</p></div>
+<div class="sample"><img id="variable" src="../silicon.png"><p>Variable-backed edges</p></div>
+<div class="sample"><div id="background"></div><p>Shared background edge tokens</p></div>

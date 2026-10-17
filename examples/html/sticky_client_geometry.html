@@ -1,0 +1,30 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<title>Sticky client geometry</title>
+<style>
+body { margin: 0; font: 16px sans-serif; }
+#wrapper { height: 400px; background: #eee; }
+.spacer { height: 100px; }
+#sticky { position: sticky; top: 10px; height: 30px; background: #2585a8; }
+#child { height: 20px; width: 80px; background: #ccec71; }
+#rotated { position: sticky; top: 45px; height: 30px; width: 80px; transform: rotate(180deg); background: #2585a8; }
+#rotated-child { height: 20px; width: 80px; background: #ccec71; }
+#fixed { position: fixed; top: 7px; right: 15px; width: 30px; height: 20px; background: #d93952; }
+.tail { height: 500px; }
+#port { height: 100px; width: 200px; overflow: auto; border: 2px solid black; }
+#nested { position: sticky; top: 8px; height: 30px; background: #2585a8; }
+#nested-child { height: 20px; width: 80px; translate: 3px 4px; background: #ccec71; }
+</style>
+<div id="wrapper">
+  <div class="spacer"></div>
+  <div id="sticky"><div id="child"></div><div id="fixed"></div></div>
+  <div id="rotated"><div id="rotated-child"></div></div>
+</div>
+<div id="port">
+  <div class="spacer"></div>
+  <div id="nested"><div id="nested-child"></div></div>
+  <div class="tail"></div>
+</div>
+<div class="tail"></div>
+</html>

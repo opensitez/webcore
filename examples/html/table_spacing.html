@@ -1,0 +1,49 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>Table spacing</title>
+  <style>
+    body { margin:24px; font:16px/24px Arial,sans-serif; color:#243438; background:white; }
+    h1 { font-size:24px; }
+    h2 { font-size:18px; margin:20px 0 8px; }
+    .cases { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:24px; max-width:1100px; }
+    table { width:100%; table-layout:fixed; border-collapse:separate; background:#e8eef0; }
+    td { padding:4px; background:#a7d9c6; }
+    td + td { background:#edcc88; }
+    #pair { border-spacing:8px 16px; }
+    #single { border-spacing:12px; }
+    .owner { font-size:20px; border-spacing:1em 2em; }
+    #inherited { font-size:30px; border-spacing:inherit; }
+    #invalid { border-spacing:8px 16px; border-spacing:-3px; border-spacing:10%; border-spacing:1px 2px 3px; }
+    #math { border-spacing:calc(12px - 20px)clamp(4px,2vw,20px); }
+    #sample { animation:spacing 2s linear both paused; animation-delay:-1s; }
+    #moving { animation:spacing 2s linear infinite alternate; }
+    .spans { border-spacing:10px; }
+    .spans td { padding:0; border:0; font-size:0; line-height:0; vertical-align:top; }
+    .tall { height:100px; }
+    .alignment { font:20px/40px Arial,sans-serif; }
+    .alignment span { background:#edcc88; }
+    #lower { vertical-align:-4px; }
+    #percentage { vertical-align:-25%; }
+    #calculated { vertical-align:calc(20% + 1em); }
+    @keyframes spacing { from { border-spacing:4px 8px; } to { border-spacing:20px 32px; } }
+    @media(max-width:650px) { .cases { grid-template-columns:minmax(0,1fr); } }
+  </style>
+</head>
+<body>
+  <h1>Table spacing</h1>
+  <div class="cases">
+    <section><h2>Horizontal 8px, vertical 16px</h2><table id="pair"><tr><td>A</td><td>B</td></tr><tr><td>C</td><td>D</td></tr></table></section>
+    <section><h2>Both axes 12px</h2><table id="single"><tr><td>A</td><td>B</td></tr><tr><td>C</td><td>D</td></tr></table></section>
+    <section class="owner"><h2>Inherited 20px and 40px</h2><table id="inherited"><tr><td>A</td><td>B</td></tr><tr><td>C</td><td>D</td></tr></table></section>
+    <section><h2>Invalid later declarations</h2><table id="invalid"><tr><td>A</td><td>B</td></tr><tr><td>C</td><td>D</td></tr></table></section>
+    <section><h2>Clamped math</h2><table id="math"><tr><td>A</td><td>B</td></tr><tr><td>C</td><td>D</td></tr></table></section>
+    <section><h2>Paused midpoint: 12px and 20px</h2><table id="sample"><tr><td>A</td><td>B</td></tr><tr><td>C</td><td>D</td></tr></table></section>
+    <section><h2>Animated pair</h2><table id="moving"><tr><td>A</td><td>B</td></tr><tr><td>C</td><td>D</td></tr></table></section>
+    <section><h2>Overlapping equal rowspans</h2><table id="overlap" class="spans"><tr><td id="span-a" class="tall" rowspan="2"></td><td></td></tr><tr><td id="span-b" class="tall" rowspan="2"></td></tr><tr><td></td></tr></table></section>
+    <section><h2>Signed stylesheet alignment</h2><p class="alignment">Text <span id="lower">Lower</span> <span id="percentage">Percent</span> <span id="calculated">Math</span></p></section>
+  </div>
+</body>
+</html>

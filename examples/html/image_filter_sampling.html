@@ -1,0 +1,31 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<title>Filter image sampling</title>
+<style>
+body { margin:24px; font-family:sans-serif; }
+.case { display:inline-block; margin:12px; vertical-align:top; }
+.case svg { display:block; width:91px; height:65px; }
+.force { image-rendering:pixelated!important; }
+</style>
+<section class="case"><h2>Definition default</h2>
+<svg viewBox="0 0 91 65"><defs><filter id="f1" x="0" y="0" width="1" height="1">
+<feImage preserveAspectRatio="none" href="data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAYAAABytg0kAAAAE0lEQVR4nGP4z8AAQmAKSDAwAAA/0gX7BydG0gAAAABJRU5ErkJggg=="/>
+</filter></defs><rect width="91" height="65" style="image-rendering:pixelated" filter="url(#f1)"/></svg>
+</section>
+<section class="case"><h2>Inherited</h2>
+<svg viewBox="0 0 91 65"><defs style="image-rendering:pixelated"><filter id="f2" x="0" y="0" width="1" height="1">
+<feImage preserveAspectRatio="none" href="data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAYAAABytg0kAAAAE0lEQVR4nGP4z8AAQmAKSDAwAAA/0gX7BydG0gAAAABJRU5ErkJggg=="/>
+</filter></defs><rect width="91" height="65" filter="url(#f2)"/></svg>
+</section>
+<section class="case"><h2>Initial</h2>
+<svg viewBox="0 0 91 65"><defs style="image-rendering:pixelated"><filter id="f3" x="0" y="0" width="1" height="1">
+<feImage style="image-rendering:initial" preserveAspectRatio="none" href="data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAYAAABytg0kAAAAE0lEQVR4nGP4z8AAQmAKSDAwAAA/0gX7BydG0gAAAABJRU5ErkJggg=="/>
+</filter></defs><rect width="91" height="65" filter="url(#f3)"/></svg>
+</section>
+<section class="case"><h2>Important</h2>
+<svg viewBox="0 0 91 65"><defs><filter id="f4" x="0" y="0" width="1" height="1">
+<feImage class="force" style="image-rendering:auto" preserveAspectRatio="none" href="data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAYAAABytg0kAAAAE0lEQVR4nGP4z8AAQmAKSDAwAAA/0gX7BydG0gAAAABJRU5ErkJggg=="/>
+</filter></defs><rect width="91" height="65" filter="url(#f4)"/></svg>
+</section>
+</html>

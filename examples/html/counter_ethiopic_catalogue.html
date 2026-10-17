@@ -1,0 +1,28 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<title>Ethiopic predefined counter catalogue</title>
+<style>
+body { margin:24px; font:20px/32px Arial,sans-serif; }
+h1 { font-size:26px; line-height:36px; }
+ol { list-style:ethiopic-numeric inside; padding:0; margin:0 0 12px; }
+@counter-style inherited { system:extends ethiopic-numeric; prefix:"["; suffix:"] "; }
+#inherited { list-style-type:inherited; }
+#generated { counter-reset:n 78010092; margin:0; }
+#generated::before { content:counter(n,ethiopic-numeric) " "; }
+</style>
+<h1>Ethiopic predefined counter catalogue</h1>
+<ol class="case" start="1"><li id="one">Standalone one</li></ol>
+<ol class="case" start="100"><li id="hundred">Hundred suppresses one</li></ol>
+<ol class="case" start="101"><li id="hundred-one">Trailing one retained</li></ol>
+<ol class="case" start="10000"><li id="ten-thousand">Ten-thousand group</li></ol>
+<ol class="case" start="10001"><li id="ten-thousand-one">Even low-group one retained</li></ol>
+<ol class="case" start="1000001"><li id="million-one">Odd leading-group one suppressed</li></ol>
+<ol class="case" start="100000000"><li id="empty-even">Empty even-group separator retained</li></ol>
+<ol class="case" start="78010092"><li id="example">Normative grouping example</li></ol>
+<ol class="case" start="2147483647"><li id="maximum">Largest supported counter value</li></ol>
+<ol class="case" start="0"><li id="zero">Zero decimal fallback</li></ol>
+<ol class="case" start="-1"><li id="negative">Negative decimal fallback</li></ol>
+<ol class="case" id="inherited" start="222"><li>Inherited algorithm and wrapper</li></ol>
+<p class="case" id="generated">Generated representation</p>
+</html>

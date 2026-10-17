@@ -1,0 +1,27 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Font and keyframe grammar</title>
+<style>
+body { font-family: sans-serif; margin: 24px; }
+.case { width: 240px; height: 40px; margin-bottom: 12px; background: green; color: white; }
+@font-face { font-family: "Local;{Face"; src: local("Arial"); }
+#font { font-family: "Local;{Face", sans-serif; }
+@k\65 yframes p\75 lse { FROM { opacity: .5; } t\6f { opacity: 1; } }
+#escaped { animation: pulse 2s linear -1s both paused; }
+@keyframes "quoted;{name" { from { transform: translateX(0px); } TO { transform: translateX(40px); } }
+#quoted { animation: "quoted;{name" 2s linear -1s both paused; }
+@keyframes invalid-list { from { opacity: 1; } 0%, 101% { opacity: 0; } to { opacity: 1; } }
+#invalid { animation: invalid-list 2s linear -1s both paused; }
+@supports (display: definitely-invalid) { @keyframes hidden { from { opacity: 0; } to { opacity: 0; } } }
+#supports { animation: hidden 2s linear -1s both paused; }
+@keyframes "none" { from { transform: translateX(0px); } to { transform: translateX(60px); } }
+#quoted-none { animation: "none" 2s linear -1s both paused; }
+#keyword-none { animation-name: none; animation-duration: 2s; animation-delay: -1s; animation-fill-mode: both; animation-play-state: paused; }
+</style>
+<div class="case" id="font">Quoted local font family</div>
+<div class="case" id="escaped">Escaped keyframes: opacity .75</div>
+<div class="case" id="quoted">Quoted name: translated 20px</div>
+<div class="case" id="invalid">Invalid list keeps opacity 1</div>
+<div class="case" id="supports">False supports keeps opacity 1</div>
+<div class="case" id="quoted-none">Quoted none: translated 30px</div>
+<div class="case" id="keyword-none">Keyword none: no animation</div>

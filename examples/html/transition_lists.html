@@ -1,0 +1,22 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Independent transition lists</title>
+<style>
+  body { margin: 32px; font: 18px sans-serif; }
+  .track { width: 440px; height: 80px; margin: 24px 0; background: #eee; }
+  .box { width: 80px; height: 80px; background: #168b70; opacity: 1;
+    --duration: 1200;
+    transition-property: transform, opacity;
+    transition-duration: calc(var(--duration) * 1ms), 600ms;
+    transition-delay: 0s;
+    transition-timing-function: linear, ease-in; }
+  .track:hover .box { transform: translateX(360px); opacity: .4; }
+  #single .box { transition-property: transform; }
+  #none .box { transition: none 2s 50ms linear; }
+</style>
+<h1>Independent transition lists</h1>
+<p>Hover each track. The first transitions position and opacity; the second
+   transitions position only. The last changes immediately.</p>
+<div id="multiple" class="track"><div class="box"></div></div>
+<div id="single" class="track"><div class="box"></div></div>
+<div id="none" class="track"><div class="box"></div></div>

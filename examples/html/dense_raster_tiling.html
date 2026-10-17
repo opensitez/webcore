@@ -1,0 +1,34 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Dense Raster Background Tiling</title>
+<style>
+body { margin: 16px; background: white; font: 14px sans-serif; color: #222; }
+.case { display: inline-block; width: 120px; height: 60px; margin: 8px;
+  border: 8px solid transparent; border-radius: 4px;
+  background-origin: padding-box; background-clip: border-box;
+  background-image: url("data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGNoUGBoAAAC5QEhimGCowAAAABJRU5ErkJggg==");
+  background-size: .00006103515625px 60px; background-position: -1px 0;
+  background-repeat: repeat no-repeat; }
+.space { background-repeat: space no-repeat; }
+.round { background-repeat: round no-repeat; }
+.vertical { background-size: 120px .00006103515625px; background-repeat: no-repeat repeat; }
+.vertical.space { background-repeat: no-repeat space; }
+.vertical.round { background-repeat: no-repeat round; }
+.crisp { image-rendering: crisp-edges; }
+.pixelated { image-rendering: pixelated; }
+.gaps { background-size: 31px .01px; background-repeat: space round; }
+.transformed { transform: matrix(1,.125,.25,1,0,0); opacity: .5; }
+.huge { background-size: 2000000px .000000000001px; background-repeat: no-repeat repeat;
+  background-position: center top; }
+.reference { background: rgba(128,32,0,.5019607843); background-clip: border-box; }
+.grid { background-image: url("data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAYAAABytg0kAAAAE0lEQVR4nGP4z8AAQmAKSDAwAAA/0gX7BydG0gAAAABJRU5ErkJggg==");
+  background-size: 5px 7px; background-repeat: space round; }
+</style>
+<div class="case" id="repeat-x"></div><div class="case space" id="space-x"></div>
+<div class="case round" id="round-x"></div><div class="case vertical" id="repeat-y"></div>
+<div class="case vertical space" id="space-y"></div><div class="case vertical round" id="round-y"></div>
+<div class="case crisp" id="crisp"></div><div class="case pixelated" id="pixelated"></div>
+<div class="case gaps" id="gaps"></div><div class="case transformed" id="transformed"></div>
+<div class="case huge" id="huge"></div><div class="case reference" id="reference"></div>
+<div class="case grid" id="grid-auto"></div><div class="case grid crisp" id="grid-crisp"></div>
+<div class="case grid pixelated" id="grid-pixelated"></div>

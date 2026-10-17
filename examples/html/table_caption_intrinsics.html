@@ -1,0 +1,36 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Floated table caption intrinsics</title>
+<style>
+body { margin:24px; font:16px serif; }
+.host { display:flow-root; width:752px; max-width:100%; margin-bottom:24px; outline:1px solid #888; }
+figure { display:table; margin:0; border:1px solid; border-bottom:0; border-collapse:collapse; line-height:0; }
+#left { float:left; }
+#right { float:right; }
+figure > a { display:block; }
+img { margin:3px; border:1px solid; background:#d8ede4; }
+figcaption { display:table-caption; caption-side:bottom; padding:0 6px 6px; border:1px solid; border-top:0; font-size:14px; line-height:1.4; }
+.empty { border-spacing:20px; margin-bottom:16px; outline:1px solid #888; }
+.empty caption { width:80px; height:24px; padding:0; background:#d8ede4; }
+#empty-bottom caption { caption-side:bottom; }
+#empty-collapse { border-collapse:collapse; }
+.multi { display:table; border-spacing:0; margin-bottom:16px; outline:1px solid #888; }
+.multi .cap { display:table-caption; height:20px; background:#d8ede4; }
+.multi .first { width:80px; }
+.multi .second { width:160px; height:15px; }
+.multi .bottom { width:120px; height:10px; caption-side:bottom; background:#f4d9e5; }
+.multi .row { display:table-row; }
+.multi .cell { display:table-cell; width:100px; height:30px; padding:0; background:#d9e2f4; }
+</style>
+<h1>Floated table caption intrinsics</h1>
+<div id="host-left" class="host"><figure id="left"><a><img width="250" height="147"></a><figcaption>An overhead picture of Talladega Superspeedway. The track was built using the remains of the defunct Anniston Air Force Base.</figcaption></figure></div>
+<div id="host-right" class="host"><figure id="right"><a><img width="250" height="147"></a><figcaption>An overhead picture of Talladega Superspeedway. The track was built using the remains of the defunct Anniston Air Force Base.</figcaption></figure></div>
+<h2>Caption-only tables</h2>
+<table id="empty-top" class="empty"><caption>Caption</caption></table>
+<table id="empty-bottom" class="empty"><caption>Caption</caption></table>
+<table id="empty-collapse" class="empty"><caption>Caption</caption></table>
+<h2>Multiple captions</h2>
+<div id="multi-empty" class="multi"><div class="cap bottom">Bottom</div><div class="cap first">First</div><div class="cap second">Second</div></div>
+<div id="multi-grid" class="multi"><div class="cap bottom">Bottom</div><div class="cap first">First</div><div class="row"><div class="cell">Cell</div></div><div class="cap second">Second</div></div>
+<div id="multi-margins" class="multi"><div class="cap first" style="margin-bottom:12px">First</div><div class="cap second" style="margin-top:8px">Second</div></div>
+<div id="multi-negative" class="multi"><div class="cap first" style="margin-bottom:-12px">First</div><div class="cap second" style="margin-top:-8px">Second</div></div>

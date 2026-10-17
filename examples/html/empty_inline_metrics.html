@@ -1,0 +1,39 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Inline owner metrics</title>
+<style>
+body { margin:24px; font:16px serif; }
+.row { width:240px; font:16px/20px serif; margin:12px 0; outline:1px solid #444; }
+.large { font:32px/48px serif; background:#d5eedb; }
+.small { font:16px/20px serif; }
+.padding { padding:4px 10px; border:1px solid #17683b; }
+.raised { vertical-align:10px; }
+#wrapped { width:80px; }
+#contents .large { display:contents; }
+#hidden .large { display:none; }
+#absolute .large { position:absolute; }
+.boundary { width:240px; margin:16px 0; background:#d5eedb; }
+.separator { height:1px; margin-bottom:6px; background:#17683b; }
+#flow-root-empty { display:flow-root; }
+#padding-empty { padding-bottom:2px; }
+#border-empty { border-bottom:2px solid #17683b; }
+.flow-root { display:flow-root; }
+</style>
+<h1>Inline owner metrics</h1>
+<div id="empty" class="row">A<span id="empty-owner" class="large"></span>B</div>
+<div id="padded" class="row">A<span id="padded-owner" class="large padding"></span>B</div>
+<div id="nested" class="row">A<span id="nested-owner" class="large"><span class="small">B</span></span>C</div>
+<div id="wrapped" class="row"><span id="wrapped-owner" class="large"><span class="small">AA BB CC DD EE FF</span></span></div>
+<div id="raised" class="row">A<span id="raised-owner" class="large raised"></span>B</div>
+<div id="alone" class="row"><span id="alone-owner" class="large"></span></div>
+<div id="alone-padded" class="row"><span id="alone-padded-owner" class="large padding"></span></div>
+<div id="contents" class="row">A<span class="large"><span class="small">B</span></span>C</div>
+<div id="hidden" class="row">A<span class="large"></span>B</div>
+<div id="absolute" class="row">A<span class="large"></span>B</div>
+<h2>Pinned<span id="out-of-flow-owner"><svg style="display:none"></svg><span style="position:absolute;width:1px;height:1px">Loading</span></span></h2>
+<div id="flow-root-boundary" class="boundary"><div class="separator"></div><div id="flow-root-empty"><span><span> </span></span></div></div>
+<div id="padding-boundary" class="boundary"><div class="separator"></div><div id="padding-empty"><span><span> </span></span></div></div>
+<div id="border-boundary" class="boundary"><div class="separator"></div><div id="border-empty"><span><span> </span></span></div></div>
+<div id="decorated-flow-root" class="boundary flow-root"><span style="padding-left:5px"></span></div>
+<div id="atomic-flow-root" class="boundary flow-root"><span style="display:inline-block;width:10px;height:0"></span></div>
+<div id="editable-flow-root" class="boundary flow-root"><div contenteditable="true"></div></div>

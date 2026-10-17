@@ -1,0 +1,47 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Text Stroke</title>
+<style>
+body { margin: 24px; color: white; background: black; font: 700 64px/1.2 sans-serif; }
+.outline { color: black; -webkit-text-stroke: 1px white; }
+.transparent { color: red; -webkit-text-fill-color: transparent; -webkit-text-stroke: 2px white; }
+.scaled { transform: translateX(24px) rotate(8deg); transform-origin: left center; }
+.inherited { -webkit-text-stroke: .025em #f6d48a; -webkit-text-fill-color: #124c7c; }
+.outline:hover { -webkit-text-stroke-color: #f6d48a; }
+.shadow { color: transparent; -webkit-text-stroke: 4px black; text-shadow: 0 24px 3px #f6d48a; }
+.controls { font: 24px/1.4 sans-serif; }
+.controls input, .controls textarea, .controls select, .controls button {
+  font: inherit; color: black; background: black; border: 1px solid #888;
+  -webkit-text-fill-color: transparent; -webkit-text-stroke: 1px #f6d48a;
+}
+.controls input::placeholder { color: white; -webkit-text-stroke-color: currentColor; }
+.controls input::file-selector-button {
+  color: white; background: black; font: inherit;
+  -webkit-text-fill-color: #124c7c; -webkit-text-stroke: 1px #f6d48a;
+  paint-order: stroke fill;
+}
+.stroke-first { color: #124c7c; -webkit-text-stroke: 4px #f6d48a; paint-order: stroke fill; }
+.markers { font: 32px/1.5 sans-serif; }
+.markers li::marker { -webkit-text-fill-color: transparent; -webkit-text-stroke: 1px #f6d48a; }
+.markers .inherited-marker { -webkit-text-fill-color: transparent; -webkit-text-stroke: 1px #f6d48a; }
+</style>
+<div class="outline" id="our">OUR</div>
+<div>PROGRAMS</div>
+<div class="transparent" id="hollow">HOLLOW</div>
+<div class="outline scaled" id="transformed">OUTLINE</div>
+<div class="inherited"><span id="inherited">Inherited</span></div>
+<div class="shadow" id="shadow">SHADOW</div>
+<section class="controls">
+  <input id="value" value="Value" aria-label="Value">
+  <input id="placeholder" placeholder="Placeholder" aria-label="Placeholder">
+  <textarea id="multiline" rows="2" aria-label="Multiline">First
+Second</textarea>
+  <select id="select" aria-label="Select"><option>Selected</option><option>Other</option></select>
+  <button id="button">Button</button>
+  <input id="file" type="file" aria-label="File">
+</section>
+<div class="stroke-first" id="stroke-first">STROKE FIRST</div>
+<ol class="markers">
+  <li id="marker">Local marker text paint</li>
+  <li id="inherited-marker" class="inherited-marker">Inherited textual marker</li>
+</ol>

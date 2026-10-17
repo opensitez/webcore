@@ -1,0 +1,22 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<title>Generated gradient masks</title>
+<style>
+body { margin: 24px; font: 18px Arial, sans-serif; background: white; }
+.sample { width: 180px; height: 70px; margin: 12px 0; background: #268358; }
+#alpha { mask-image: linear-gradient(to right, transparent 50%, black 50%); }
+#luminance { mask: linear-gradient(to right, black 50%, white 50%) luminance; }
+#repeat { mask-image: repeating-linear-gradient(to right, black 0px, black 15px, transparent 15px, transparent 30px); }
+#radial { mask-image: radial-gradient(circle at center, black 30px, transparent 30px); }
+#tiles { mask: linear-gradient(to right, black 50%, transparent 50%) 0 0 / 40px 100% repeat; }
+#live { color: white; mask-image: linear-gradient(currentColor, currentColor); mask-mode: luminance; }
+#live:hover { color: black; }
+</style>
+<p>Alpha</p><div class="sample" id="alpha"></div>
+<p>Luminance</p><div class="sample" id="luminance"></div>
+<p>Repeating gradient</p><div class="sample" id="repeat"></div>
+<p>Radial</p><div class="sample" id="radial"></div>
+<p>Repeated mask tiles</p><div class="sample" id="tiles"></div>
+<p>Live currentColor (hover)</p><div class="sample" id="live"></div>
+</html>

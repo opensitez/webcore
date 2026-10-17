@@ -8,8 +8,22 @@
     transform: translateX(0px); transition: transform 4s linear; }
   .track:hover .box { transform: translateX(400px); }
   #eased .box { transition-timing-function: cubic-bezier(.333333, 0, .666667, 0); }
+  .keyword { width: 500px; padding: 12px; margin: 16px 0;
+    border: 4px solid #168b70; text-align: left; }
+  #discrete { transition: text-align 2s linear allow-discrete,
+    border-top-style 2s linear allow-discrete; }
+  #normal { transition: text-align 2s linear, border-top-style 2s linear; }
+  .keyword:hover { text-align: right; border-top-style: dashed; }
+  #colors { border-color: #ff0000 #008000 #0000ff #000000;
+    transition: border-color 2s linear; }
+  #colors:hover { border-color: #800080; }
 </style>
 <h1>Transition reversal</h1>
 <p>Hover a track, leave before completion, and hover again.</p>
 <div id="linear" class="track"><div class="box"></div></div>
 <div id="eased" class="track"><div class="box"></div></div>
+<h2>Discrete keyword transitions</h2>
+<div id="discrete" class="keyword">Allow discrete: flips halfway</div>
+<div id="normal" class="keyword">Normal: changes immediately</div>
+<h2>Shorthand longhands</h2>
+<div id="colors" class="keyword">Each border side keeps its own starting color</div>

@@ -1,0 +1,25 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<title>Color mix alpha</title>
+<style>
+body { margin:24px; font:18px sans-serif; background:white; color:black; }
+.row { margin-bottom:18px; }
+.swatch { display:inline-block; width:180px; height:80px; margin-right:12px; border:2px solid black; }
+#transparent { background:color-mix(in srgb, #434fcf, transparent 30%); }
+#transparent-reference { background:rgba(67,79,207,.7); }
+#leftover { background:color-mix(in srgb, red 20%, blue 20%); }
+#leftover-reference { background:rgba(128,0,128,.4); }
+#linear { background:color-mix(in srgb-linear, red, transparent); }
+#linear-reference { background:rgba(255,0,0,.5); }
+#lab { background:color-mix(in oklab, #434fcf, transparent); }
+#lab-reference { background:rgba(67,79,207,.5); }
+#invalid { background:green; background:color-mix(in srgb junk, red, blue); }
+#invalid-reference { background:green; }
+</style>
+<div class="row"><div id="transparent" class="swatch"></div><div id="transparent-reference" class="swatch"></div>Transparent contribution</div>
+<div class="row"><div id="leftover" class="swatch"></div><div id="leftover-reference" class="swatch"></div>Leftover alpha</div>
+<div class="row"><div id="linear" class="swatch"></div><div id="linear-reference" class="swatch"></div>Linear sRGB</div>
+<div class="row"><div id="lab" class="swatch"></div><div id="lab-reference" class="swatch"></div>Oklab</div>
+<div class="row"><div id="invalid" class="swatch"></div><div id="invalid-reference" class="swatch"></div>Invalid header preserves green</div>
+</html>

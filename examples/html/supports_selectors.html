@@ -1,0 +1,79 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<title>Conditional Selector Follow-Up</title>
+<style>
+@namespace s url(http://www.w3.org/2000/svg);
+body { margin: 24px; font: 16px sans-serif; color: #202124; background: #fff; }
+h1 { font-size: 24px; }
+.probe { padding: 12px; margin: 8px 0; border: 3px solid #666; background: #eceff1; }
+x-probe { display: block; }
+@supports selector(*|p[|title]) {
+    *|p#namespace[|title] { background: #d7f3df; border-color: #16813a; }
+}
+@supports selector(*/**/|/**/p[|/**/\74 itle]) {
+    */**/|/**/p#namespace-tokens[|/**/\74 itle] { background: #d7f3df; border-color: #16813a; }
+}
+@supports selector(*| p) { #namespace-tokens { background: #ffdada; } }
+@supports selector(:is(.probe, missing|p)) { #namespace-tokens { background: #ffdada; } }
+@supports selector(:DIR(\72 tl)) {
+    #direction:DIR(\72 tl) { background: #d7f3df; border-color: #16813a; }
+}
+@supports selector(:dir(sideways)) {
+    #unknown-direction { background: #d7f3df; border-color: #16813a; }
+}
+#unknown-direction:dir(sideways) { background: #ffdada; }
+@supports selector(:is([title=")"], [title="("])) {
+    #quoted:is([title=")"], [title="("]) { background: #d7f3df; border-color: #16813a; }
+}
+@supports selector(section:has(> *|span)) {
+    #relative:has(> *|span) { background: #d7f3df; border-color: #16813a; }
+}
+#forgiving:where(.probe, :hover(foo)) { background: #d7f3df; border-color: #16813a; }
+@supports selector(:where(.probe, :hover(foo))) { #forgiving { background: #ffdada; } }
+#named { background: #d7f3df; border-color: #16813a; }
+@supports selector(s|p) { #named { background: #dbeafe; border-color: #2563eb; } }
+#column { background: #d7f3df; border-color: #16813a; }
+@supports selector(col || td) { #column { background: #dbeafe; border-color: #2563eb; } }
+#unsupported { background: #d7f3df; border-color: #16813a; }
+@supports selector(:state(active)) { #unsupported { background: #dbeafe; border-color: #2563eb; } }
+#specificity:not(.missing, .other) { color: #c00; }
+.probe#specificity { color: #16813a; }
+@supports selector(:is(\2a, *)) {
+    :is(\2a, *)#escaped-type { color: #16813a; }
+}
+#escaped-type { color: #c00; }
+</style>
+<h1>Conditional Selector Follow-Up</h1>
+<p class="probe" id="namespace" title="ok">Any-namespace type and empty-prefix attribute</p>
+<p class="probe" id="namespace-tokens" title="ok">Qualified-name comments and escaped local names</p>
+<p class="probe" id="direction" dir="rtl">Escaped direction argument</p>
+<p class="probe" id="unknown-direction" dir="rtl">Valid direction identifier with defined never-match behavior</p>
+<p class="probe" id="quoted" title=")">Quoted parentheses in a functional list</p>
+<section class="probe" id="relative"><span>Relative child selector</span></section>
+<p class="probe" id="forgiving">Forgiving rule, strict feature query</p>
+<p class="probe" id="named">Named namespace matching remains unsupported here</p>
+<p class="probe" id="column">Column matching remains unsupported here</p>
+<p class="probe" id="unsupported">Custom-state matching remains unsupported here</p>
+<p class="probe" id="specificity">Negation-list maximum specificity</p>
+<p class="probe" id="escaped-type">Escaped type is not a universal selector</p>
+<x-probe class="probe active" id="host-specificity">
+    <template shadowrootmode="open">
+        <style>
+            :host(.active) { color: #16813a; }
+            :host { color: #c00; }
+        </style>
+        Host argument specificity
+    </template>
+</x-probe>
+<x-probe class="probe" id="slotted-specificity">
+    <template shadowrootmode="open">
+        <style>
+            #primary::slotted(.active) { color: #16813a; }
+            ::slotted(#assigned) { color: #c00; }
+        </style>
+        <slot id="primary"></slot>
+    </template>
+    <span class="active" id="assigned">Slotted origin and argument specificity</span>
+</x-probe>
+</html>

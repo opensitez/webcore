@@ -1,0 +1,54 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>HTML Fill And Stroke</title>
+<style>
+body { margin: 24px; background: #141414; color: white; font: 700 48px/1.4 sans-serif; }
+.pair { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 24px; margin-bottom: 24px; }
+.column-label { font: 600 18px/1.4 sans-serif; }
+@keyframes paint-sample {
+  from { stroke-color: #f6d48a; stroke-width: 1px; stroke-dashoffset: 0px; }
+  to { stroke-color: #7ecfff; stroke-width: 4px; stroke-dashoffset: -20px; }
+}
+#animated-paint { fill-color: transparent; stroke-color: #f6d48a; stroke-width: 1px; stroke-dasharray: 6px 4px; animation: paint-sample 2s linear infinite alternate; }
+#animated-paint::before { content: '['; }
+#animated-paint::after { content: ']'; stroke-color: #f03030; }
+#transition-paint { fill-color: transparent; stroke-color: #f6d48a; stroke-width: 1px; transition: stroke-width 800ms linear, stroke-color 800ms linear; }
+#transition-paint:hover { stroke-width: 5px; stroke-color: #7ecfff; }
+#solid { fill-color: #f6d48a; }
+#solid-reference { -webkit-text-fill-color: #f6d48a; }
+#outline { fill-color: transparent; stroke-color: #f6d48a; stroke-width: 3px; }
+#outline-reference { -webkit-text-fill-color: transparent; -webkit-text-stroke: 3px #f6d48a; }
+#layered { fill-color: transparent; stroke-color: #f03030, #3070ff; stroke-width: 2px, 8px; stroke-opacity: .5; }
+#dashed { fill-color: transparent; stroke-color: #f6d48a; stroke-width: 3px; stroke-dasharray: 6px 4px; }
+#order { fill-color: #124c7c; stroke-color: #f6d48a; stroke-width: 4px; paint-order: stroke fill; }
+#order-reference { -webkit-text-fill-color: #124c7c; -webkit-text-stroke: 4px #f6d48a; paint-order: stroke fill; }
+#transformed { fill-color: transparent; stroke-color: #f6d48a; stroke-width: 2px; transform: rotate(8deg); transform-origin: left center; }
+#shadow { fill-color: transparent; stroke-color: black; stroke-width: 4px; text-shadow: 0 20px 3px #f6d48a; }
+.controls { font: 24px/1.4 sans-serif; }
+.controls input, .controls textarea, .controls button { font: inherit; color: white; background: black; border: 1px solid #888; fill-color: transparent; stroke-color: #f6d48a; stroke-width: 1px; }
+.controls input::placeholder { stroke-color: white; }
+.controls input::file-selector-button { font: inherit; background: black; fill-color: #124c7c; stroke-color: #f6d48a; stroke-width: 1px; paint-order: stroke fill; }
+#paint-container { container-type: size; width: 50vw; height: 120px; margin-top: 24px; }
+#context-owner { font: 20px/1.4 sans-serif; fill-color: transparent; stroke-color: #f6d48a; stroke-width: .5cqi; }
+#context-owner::before { display: block; content: 'BEFORE'; stroke-width: .5cqi; fill-opacity: calc(1cqi / 10px); }
+#context-owner::after { display: block; content: 'AFTER'; stroke-width: 1cqi; fill-opacity: calc(1cqi / 10px); }
+</style>
+<section class="pair"><div class="column-label">CSS Fill and Stroke draft</div><div class="column-label">Compatibility / SVG reference</div></section>
+<section class="pair"><div id="solid">SOLID</div><div id="solid-reference">SOLID</div></section>
+<section class="pair"><div id="outline">OUTLINE</div><div id="outline-reference">OUTLINE</div></section>
+<section class="pair"><div id="order">STROKE FIRST</div><div id="order-reference">STROKE FIRST</div></section>
+<section class="pair"><div id="dashed">DASHED</div><svg width="464" height="67" aria-label="SVG dash reference"><text x="0" y="50" font-family="sans-serif" font-size="48" font-weight="700" fill="none" stroke="#f6d48a" stroke-width="3" stroke-dasharray="6 4">DASHED</text></svg></section>
+<div id="layered">LAYERED</div>
+<div id="transformed">TRANSFORM</div>
+<div id="shadow">SHADOW</div>
+<section class="controls">
+<input id="value" value="Value" aria-label="Value">
+<input id="placeholder" placeholder="Placeholder" aria-label="Placeholder">
+<textarea id="multiline" rows="2" aria-label="Multiline">First
+Second</textarea>
+<button id="button">Button</button>
+<input id="file" type="file" aria-label="File">
+</section>
+<section id="paint-container"><div id="context-owner">OWNER</div></section>
+<div id="animated-paint">ANIMATED PAINT</div>
+<div id="transition-paint">TRANSITION PAINT</div>

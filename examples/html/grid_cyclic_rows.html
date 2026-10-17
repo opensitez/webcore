@@ -1,0 +1,45 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Cyclic Grid Row Sizes</title>
+<style>
+  body { margin:24px; font:16px/20px sans-serif; }
+  section { margin-bottom:24px; }
+  .grid { display:grid; width:100px; grid-template-columns:50px 50px; align-content:start; background:#eee; }
+  .content { height:100px; }
+  .marker { background:#68b899; }
+</style>
+<section>Explicit percentage calculation
+<div id="calculated" class="grid" style="grid-template-rows:calc(50px + 50%) auto">
+  <div class="content" style="grid-row:1;grid-column:1"></div><div class="content" style="grid-row:2;grid-column:1"></div>
+  <div id="calc1" class="marker" style="grid-row:1;grid-column:2"></div><div id="calc2" class="marker" style="grid-row:2;grid-column:2"></div>
+</div></section>
+<section>Minimum height becomes the percentage basis
+<div id="minimum" class="grid" style="grid-template-rows:calc(50px + 50%) auto;min-height:300px">
+  <div class="content" style="grid-row:1;grid-column:1"></div><div class="content" style="grid-row:2;grid-column:1"></div>
+  <div id="min1" class="marker" style="grid-row:1;grid-column:2"></div><div id="min2" class="marker" style="grid-row:2;grid-column:2"></div>
+</div></section>
+<section>Maximum height becomes the percentage basis
+<div id="maximum" class="grid" style="grid-template-rows:calc(50px + 50%) auto;max-height:150px">
+  <div class="content" style="grid-row:1;grid-column:1"></div><div class="content" style="grid-row:2;grid-column:1"></div>
+  <div id="max1" class="marker" style="grid-row:1;grid-column:2"></div><div id="max2" class="marker" style="grid-row:2;grid-column:2"></div>
+</div></section>
+<section>Percentage calculation alongside a flexible row
+<div id="flexible" class="grid" style="grid-template-rows:calc(50px + 50%) 1fr">
+  <div class="content" style="grid-row:1;grid-column:1"></div><div class="content" style="grid-row:2;grid-column:1;overflow:hidden"></div>
+  <div id="flex1" class="marker" style="grid-row:1;grid-column:2"></div><div id="flex2" class="marker" style="grid-row:2;grid-column:2"></div>
+</div></section>
+<section>Implicit percentage calculation
+<div id="implicit" class="grid" style="grid-auto-rows:calc(50px + 50%)">
+  <div class="content" style="grid-row:1;grid-column:1"></div><div class="content" style="grid-row:2;grid-column:1"></div>
+  <div id="implicit1" class="marker" style="grid-row:1;grid-column:2"></div><div id="implicit2" class="marker" style="grid-row:2;grid-column:2"></div>
+</div></section>
+<section>Spanning percentage calculation
+<div id="spanning" class="grid" style="grid-template-rows:calc(50px + 50%) auto">
+  <div style="grid-row:1/3;grid-column:1;height:300px"></div>
+  <div id="span1" class="marker" style="grid-row:1;grid-column:2"></div><div id="span2" class="marker" style="grid-row:2;grid-column:2"></div>
+</div></section>
+<section>Spanning plain percentage
+<div id="percentage" class="grid" style="grid-template-rows:50% auto">
+  <div style="grid-row:1/3;grid-column:1;height:300px"></div>
+  <div id="percent1" class="marker" style="grid-row:1;grid-column:2"></div><div id="percent2" class="marker" style="grid-row:2;grid-column:2"></div>
+</div></section>

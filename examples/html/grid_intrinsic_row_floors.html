@@ -1,0 +1,22 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<title>Grid Intrinsic Row Floors</title>
+<style>
+  body { margin: 24px; font: 16px/1.5 Arial, sans-serif; background: white; color: #17212b; }
+  h1 { font-size: 24px; }
+  h2 { font-size: 16px; }
+  section { padding-bottom: 20px; }
+  .grid { display: grid; width: 200px; align-content: start; grid-template-columns: 100px; }
+  .item { height: 100px; background: #157c69; }
+  .marker { height: 10px; background: #c95073; align-self: start; }
+  #floor { grid-template-rows: minmax(min-content, 40px) 20px; row-gap: 7px; }
+  #cyclic { grid-template-rows: minmax(0px, max-content) 50%; }
+  #fit { grid-template-rows: fit-content(150px) 50%; }
+  .subgrid { display: grid; grid-template-rows: subgrid; grid-row: 1; }
+</style>
+<h1>Grid Intrinsic Row Floors</h1>
+<section><h2>Intrinsic minimum exceeds fixed maximum</h2><div class="grid" id="floor"><div class="item" id="floor-item"></div><div class="marker" id="floor-marker"></div></div></section>
+<section><h2>Cyclic percentage with zero minimum</h2><div class="grid" id="cyclic"><div class="subgrid" id="cyclic-sub"><div class="item"></div></div><div class="marker" id="cyclic-marker"></div></div></section>
+<section><h2>Cyclic percentage with automatic minimum</h2><div class="grid" id="fit"><div class="subgrid" id="fit-sub"><div class="item"></div></div><div class="marker" id="fit-marker"></div></div></section>
+</html>

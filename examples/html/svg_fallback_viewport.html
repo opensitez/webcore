@@ -1,0 +1,15 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>SVG Fallback Viewports</title>
+<style>
+  body { font: 16px sans-serif; margin: 24px; }
+  section { margin-bottom: 24px; }
+  svg { background: #e7eef5; }
+  .sized { width: 24px; height: 24px; }
+  .width-only { width: 24px; }
+  .height-only { height: 24px; }
+</style>
+<section><button><svg id="fallback"><rect width="100%" height="100%" fill="#176b50"/></svg>Default</button></section>
+<section><button><svg id="sized" class="sized"><rect width="100%" height="100%" fill="#176b50"/></svg>Sized</button></section>
+<section><svg id="width" class="width-only"><rect width="100%" height="100%" fill="#176b50"/></svg></section>
+<section><svg id="height" class="height-only"><rect width="100%" height="100%" fill="#176b50"/></svg></section>

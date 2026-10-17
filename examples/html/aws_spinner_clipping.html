@@ -1,0 +1,43 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<title>AWS Spinner Clipping</title>
+<link rel="stylesheet" href="aws_spinner.css">
+<style>
+  body { margin: 24px; min-height: 1600px; color: white; background: #111b26; font: 16px/24px sans-serif; }
+  h1 { font-size: 24px; }
+  .samples { display: flex; flex-wrap: wrap; gap: 32px; }
+  figure { margin: 0; width: 136px; }
+  figcaption { margin-top: 12px; }
+  .stage { height: 40px; padding: 10px; border: 1px solid #8494a5; }
+  .static { animation: none; transform: rotate(0deg); }
+  .static .loader-circle:after { animation: none !important; transform: rotate(0deg); }
+  .phase-zero .loader-circle-right:after { transform: rotate(90deg); }
+  .phase-middle { transform: rotate(45deg); }
+  .phase-middle .loader-circle-left:after { transform: rotate(60deg); }
+  .phase-middle .loader-circle-right:after { transform: rotate(30deg); }
+  .phase-peak { transform: rotate(90deg); }
+  .phase-peak .loader-circle-left:after { transform: rotate(120deg); }
+  .phase-peak .loader-circle-right:after { transform: rotate(-30deg); }
+  .circle { display: inline-block; width: 16px; height: 16px; box-sizing: border-box;
+    border: 2px solid white; border-radius: 50%; margin: 2px; }
+  .half { display: inline-block; width: 8px; height: 16px; overflow: hidden; margin: 2px; }
+  .half .circle { margin: 0; }
+  .fixed-header { position: fixed; top: 0; right: 12px; z-index: 10;
+    padding: 8px; background: #25384c; }
+  .sticky-header { position: sticky; top: 44px; z-index: 5; margin: 40px 0;
+    padding: 8px; height: 24px; background: #25384c; }
+  .fixed-header .awsm-ik-loader-container,
+  .sticky-header .awsm-ik-loader-container { margin-left: 12px; }
+</style>
+<h1>AWS Spinner Clipping</h1>
+<div class="fixed-header">Fixed<span id="fixed-dynamic" class="awsm-ik-loader-container"><span class="loader-circle loader-circle-left"></span><span class="loader-circle loader-circle-right"></span></span></div>
+<div class="sticky-header">Sticky<span id="sticky-dynamic" class="awsm-ik-loader-container"><span class="loader-circle loader-circle-left"></span><span class="loader-circle loader-circle-right"></span></span></div>
+<div class="samples">
+  <figure><div class="stage"><span id="zero" class="awsm-ik-loader-container static phase-zero"><span class="loader-circle loader-circle-left"></span><span class="loader-circle loader-circle-right"></span></span></div><figcaption>0 / 0 / 90 degrees</figcaption></figure>
+  <figure><div class="stage"><span id="middle" class="awsm-ik-loader-container static phase-middle"><span class="loader-circle loader-circle-left"></span><span class="loader-circle loader-circle-right"></span></span></div><figcaption>45 / 60 / 30 degrees</figcaption></figure>
+  <figure><div class="stage"><span id="peak" class="awsm-ik-loader-container static phase-peak"><span class="loader-circle loader-circle-left"></span><span class="loader-circle loader-circle-right"></span></span></div><figcaption>90 / 120 / -30 degrees</figcaption></figure>
+  <figure><div class="stage"><span id="dynamic" class="awsm-ik-loader-container"><span class="loader-circle loader-circle-left"></span><span class="loader-circle loader-circle-right"></span></span></div><figcaption>Animated</figcaption></figure>
+  <figure><div class="stage"><span class="circle"></span><span class="half"><span class="circle"></span></span></div><figcaption>Full / clipped circle</figcaption></figure>
+</div>
+</html>

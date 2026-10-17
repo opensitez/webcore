@@ -1,0 +1,31 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<title>Table Width Constraints</title>
+<style>
+body { margin:20px; font:16px sans-serif; color:#18252b; background:white }
+h1 { font-size:24px }
+h2 { font-size:16px; margin:0 0 8px }
+main { display:grid; grid-template-columns:repeat(2,240px); gap:24px }
+table { border-spacing:0; font:10px/14px monospace; background:#b6ded3 }
+td { padding:0 }
+#auto-max { max-width:80px }
+#minimum { width:40px; min-width:120px }
+#conflict { width:200px; min-width:120px; max-width:80px }
+#zero { width:200px; max-width:0 }
+#grid-floor, #caption-floor { max-width:80px }
+#grid-floor div { width:140px; height:10px; background:#b5d7eb }
+#caption-floor caption { min-width:120px; background:#b5d7eb }
+#border-box { width:40px; min-width:120px; box-sizing:border-box; padding:10px; border:5px solid #53636f }
+</style>
+<h1>Table Width Constraints</h1>
+<main>
+<section><h2>Auto Maximum</h2><table id="auto-max"><tr><td>alpha beta gamma delta epsilon zeta eta theta iota kappa</td></tr></table></section>
+<section><h2>Specified Minimum</h2><table id="minimum"><tr><td>x</td></tr></table></section>
+<section><h2>Minimum Overrides Maximum</h2><table id="conflict"><tr><td>x</td></tr></table></section>
+<section><h2>Zero Maximum</h2><table id="zero"><tr><td></td></tr></table></section>
+<section><h2>Grid Minimum Floor</h2><table id="grid-floor"><tr><td><div></div></td></tr></table></section>
+<section><h2>Caption Minimum Floor</h2><table id="caption-floor"><caption>caption</caption><tr><td>x</td></tr></table></section>
+<section><h2>Border-Box Minimum</h2><table id="border-box"><tr><td>x</td></tr></table></section>
+</main>
+</html>

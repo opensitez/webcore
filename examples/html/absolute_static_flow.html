@@ -1,0 +1,21 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<title>Absolute Static Flow Positions</title>
+<style>
+body { margin: 16px; font: 16px/24px sans-serif; }
+h1 { font-size: 22px; }
+.media { position: relative; width: 400px; margin-bottom: 24px; outline: 1px solid #173c37; }
+.media svg { display: inline-block; width: 100%; height: 100px; }
+.controls { position: absolute; display: flex; width: 100%; height: 20px; bottom: 8px; background: #ffd96a; }
+#rtl { direction: rtl; }
+#cursor { position: relative; width: 400px; height: 24px; outline: 1px solid #173c37; }
+#flow { display: inline-block; width: 80px; height: 24px; background: #d5f0e5; }
+#cursor-overlay { position: absolute; display: inline-block; width: 20px; height: 24px; bottom: 0; background: #2473a2; }
+#cursor:hover #cursor-overlay { display: block; }
+</style>
+<h1>Absolute Static Flow Positions</h1>
+<div class="media" id="ltr"><svg viewBox="0 0 400 100"><rect width="400" height="100" fill="#d5f0e5"/></svg><div class="controls">LTR block control bar</div></div>
+<div class="media" id="rtl"><svg viewBox="0 0 400 100"><rect width="400" height="100" fill="#d5f0e5"/></svg><div class="controls">RTL block control bar</div></div>
+<div id="cursor"><span id="flow"></span><span id="cursor-overlay"></span></div>
+</html>

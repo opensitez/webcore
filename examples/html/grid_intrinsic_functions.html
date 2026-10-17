@@ -1,0 +1,24 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Grid Intrinsic Functions</title>
+<style>
+  body { margin:20px; font:16px sans-serif; }
+  .grid { display:grid; width:300px; grid-template-rows:30px; justify-content:start; margin-bottom:12px; background:#eeeeee; }
+  .span { grid-column:1/3; grid-row:1; min-width:0; }
+  .content { width:200px; height:20px; }
+  .first { grid-column:1; grid-row:1; background:#35a77580; }
+  .second { grid-column:2; grid-row:1; background:#e8565680; }
+  #min { grid-template-columns:min-content auto; }
+  #max { grid-template-columns:max-content auto; }
+  #reverse { grid-template-columns:auto max-content; }
+  #minmax { grid-template-columns:minmax(min-content,max-content) auto; }
+  #max-limit { grid-template-columns:minmax(0,min-content) auto; }
+  #both { grid-template-columns:min-content max-content; }
+</style>
+<h1>Grid Intrinsic Functions</h1>
+<div id="min" class="grid"><div class="span"><div class="content"></div></div><div class="first"></div><div class="second"></div></div>
+<div id="max" class="grid"><div class="span"><div class="content"></div></div><div class="first"></div><div class="second"></div></div>
+<div id="reverse" class="grid"><div class="span"><div class="content"></div></div><div class="first"></div><div class="second"></div></div>
+<div id="minmax" class="grid"><div class="span"><div class="content"></div></div><div class="first"></div><div class="second"></div></div>
+<div id="max-limit" class="grid"><div class="span"><div class="content"></div></div><div class="first"></div><div class="second"></div></div>
+<div id="both" class="grid"><div class="span"><div class="content"></div></div><div class="first"></div><div class="second"></div></div>
