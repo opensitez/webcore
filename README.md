@@ -50,6 +50,55 @@ fn main() {
 
 ## Examples
 
+### Standalone Browser
+
+Webcore can own the native browser window, navigation controls, inspector, and
+page scheduling. `BrowserView` remains available for embedded pages without
+browser controls.
+
+```rust,no_run
+use webcore::browser::{Browser, BrowserChrome, BrowserOptions};
+
+fn main() -> Result<(), winit::error::EventLoopError> {
+    let mut browser = Browser::open(BrowserOptions {
+        chrome: BrowserChrome::NONE,
+        ..BrowserOptions::default()
+    })?;
+    browser.navigate("https://example.com");
+    browser.run()
+}
+```
+
+Use `BrowserChrome::default()` for tabs, an address bar, and navigation buttons.
+Set `BrowserOptions.url_overrides.newtab` to replace the built-in new-tab page
+with a host URL; the launcher exposes the same option as `--new-tab-url URL`.
+`browser.handle()` exposes in-process navigation and inspector control to host
+tasks. See [the inspector guide](examples/debugserver.md) for embedded inspection,
+optional debug transport, and Chrome comparison. The inspector protocol is custom,
+not CDP.
+
+Hosts that build their DOM programmatically can adopt it without reparsing HTML:
+
+```rust,no_run
+let document = webcore::browser::BrowserDocument::new(webcore::parse_html(
+    "<body><button id='action'>Run</button></body>",
+));
+let mut browser = webcore::browser::Browser::open(webcore::browser::BrowserOptions {
+    chrome: webcore::browser::BrowserChrome::NONE,
+    ..Default::default()
+})?;
+let context = browser.attach_document(document.clone());
+// Host DOM operations use document.read()/write(); release the guard before
+// invoking guest callbacks or calling browser/view methods.
+browser.run()?;
+# Ok::<(), winit::error::EventLoopError>(())
+```
+
+`BrowserGuest` optionally supplies guest callback execution and its next wake
+deadline. It never paints, forwards native input, or runs an OS event loop.
+Attached contexts use the same Window/Document registry as the DOM bridge;
+`BrowserView::document()` and its mutable variants return scoped document guards.
+
 The repository includes several examples demonstrating the capabilities of `webcore`. You can run them using `cargo run --example <name>`:
 
 - `demo`: Combined local demo browser with a `Demos` menu for switching pages
