@@ -47,6 +47,52 @@ fn image_with_percent_max_width_does_not_expand_flex_basis() {
     );
 }
 
+#[test]
+fn percentage_video_does_not_wrap_flex_columns_at_intrinsic_width() {
+    fn set_decoded_size(node: &mut WebCore) {
+        if node.attributes.get("id").is_some_and(|id| id == "media") {
+            node.image_width = 1440;
+            node.image_height = 1080;
+            webcore::dom::mark_layout_dirty(node);
+        }
+        for child in &mut node.children {
+            set_decoded_size(child);
+        }
+    }
+    for tag in ["video", "canvas"] {
+        for constraint in ["width:100%", "max-width:100%"] {
+            let html = format!(
+                "<style>body{{margin:0}} .row{{display:flex;flex-wrap:wrap;width:1216px;gap:24px}} \
+                 .column{{flex:1 1 0}} .center{{flex:2 1 0}} \
+                 .inner{{width:100%}} {tag}{{display:block;{constraint};height:auto}}</style>\
+                 <div class='row'><div id='left' class='column'>Left</div>\
+                 <div id='center' class='column center'><div class='inner'>\
+                 <{tag} id='media'></{tag}></div></div>\
+                 <div id='right' class='column'>Right</div></div>"
+            );
+            let mut d = load_html(&html, 1280.0);
+            for decoded in [false, true] {
+                if decoded {
+                    set_decoded_size(&mut d.root);
+                    webcore::LayoutEngine::new().layout_no_cascade(&mut d, 1280.0);
+                }
+                let left = by_id(&d.root, "left").unwrap().layout.content_rect;
+                let center = by_id(&d.root, "center").unwrap().layout.content_rect;
+                let right = by_id(&d.root, "right").unwrap().layout.content_rect;
+                let media = by_id(&d.root, "media").unwrap().layout.content_rect;
+                assert!(
+                    (center.w - 584.0).abs() < 1.0,
+                    "{tag} {constraint} decoded={decoded}: {center:?}"
+                );
+                assert!((left.y - center.y).abs() < 1.0 && (right.y - center.y).abs() < 1.0);
+                assert!(media.w <= center.w + 1.0, "{tag} {constraint}: {media:?}");
+                let ratio = if decoded { 0.75 } else { 0.5 };
+                assert!((media.h - media.w * ratio).abs() < 1.0);
+            }
+        }
+    }
+}
+
 // ╔══════════════════════════════════════════════════════════════╗
 // ║  FLEX: absolute children excluded from flex layout          ║
 // ╚══════════════════════════════════════════════════════════════╝

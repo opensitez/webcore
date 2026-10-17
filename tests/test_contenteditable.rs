@@ -11,6 +11,40 @@ use webcore::dom::{
 use webcore::parse_html;
 use webcore::types::*;
 
+#[test]
+fn typography_edits_invalidate_only_the_affected_run_metrics() {
+    for edit in 0..4 {
+        let mut node = WebCore::new("p");
+        node.layout.inline_runs = (0..2)
+            .map(|index| InlineRun {
+                text_offset: index * 4,
+                length: 4,
+                style: ComputedStyle::default(),
+                path: Vec::new(),
+                metrics: Some(InlineRunMetrics {
+                    font_size: 16.0,
+                    ascent: 15.0,
+                    line_height: 20.0,
+                    letter_spacing: 0.0, word_spacing: 0.0,
+                }),
+            })
+            .collect();
+        let range = TextRange { start: 0, end: 4 };
+        match edit {
+            0 => toggle_bold(&mut node, &range),
+            1 => toggle_italic(&mut node, &range),
+            2 => set_font_size(&mut node, &range, 24.0),
+            _ => webcore::dom::set_font_family(&mut node, &range, "serif"),
+        }
+        assert!(node.layout.inline_runs[0].metrics.is_none());
+        assert!(node.layout.inline_runs[1].metrics.is_some());
+        assert!(node.layout.layout_dirty);
+        assert!(node.layout.intrinsic_dirty);
+        toggle_underline(&mut node, &TextRange { start: 4, end: 8 });
+        assert!(node.layout.inline_runs[1].metrics.is_some());
+    }
+}
+
 fn find_box<'a, F: Fn(&WebCore) -> bool>(root: &'a WebCore, pred: &F) -> Option<&'a WebCore> {
     if pred(root) {
         return Some(root);
@@ -94,6 +128,7 @@ fn ce_toggle_bold_turns_on() {
         length: 11,
         style: ComputedStyle::default(),
         path: Vec::new(),
+        metrics: None,
     }];
     let range = TextRange { start: 0, end: 11 };
     toggle_bold(&mut b, &range);
@@ -114,6 +149,7 @@ fn ce_toggle_bold_turns_off_when_all_bold() {
         length: 5,
         style,
         path: Vec::new(),
+        metrics: None,
     }];
     let range = TextRange { start: 0, end: 5 };
     toggle_bold(&mut b, &range);
@@ -134,12 +170,14 @@ fn ce_toggle_bold_partial_range() {
             length: 5,
             style: ComputedStyle::default(),
             path: Vec::new(),
+            metrics: None,
         }, // "Hello"
         InlineRun {
             text_offset: 6,
             length: 5,
             style: ComputedStyle::default(),
             path: Vec::new(),
+            metrics: None,
         }, // "World"
     ];
     // Toggle bold on "World" only
@@ -168,6 +206,7 @@ fn ce_toggle_italic_turns_on() {
         length: 4,
         style: ComputedStyle::default(),
         path: Vec::new(),
+        metrics: None,
     }];
     let range = TextRange { start: 0, end: 4 };
     toggle_italic(&mut b, &range);
@@ -185,6 +224,7 @@ fn ce_toggle_italic_turns_off() {
         length: 4,
         style,
         path: Vec::new(),
+        metrics: None,
     }];
     let range = TextRange { start: 0, end: 4 };
     toggle_italic(&mut b, &range);
@@ -204,6 +244,7 @@ fn ce_toggle_underline_turns_on() {
         length: 4,
         style: ComputedStyle::default(),
         path: Vec::new(),
+        metrics: None,
     }];
     let range = TextRange { start: 0, end: 4 };
     toggle_underline(&mut b, &range);
@@ -224,6 +265,7 @@ fn ce_toggle_underline_turns_off() {
         length: 4,
         style,
         path: Vec::new(),
+        metrics: None,
     }];
     let range = TextRange { start: 0, end: 4 };
     toggle_underline(&mut b, &range);
@@ -246,6 +288,7 @@ fn ce_set_font_size() {
         length: 5,
         style: ComputedStyle::default(),
         path: Vec::new(),
+        metrics: None,
     }];
     let range = TextRange { start: 0, end: 5 };
     set_font_size(&mut b, &range, 24.0);
@@ -262,12 +305,14 @@ fn ce_set_font_size_partial() {
             length: 5,
             style: ComputedStyle::default(),
             path: Vec::new(),
+            metrics: None,
         },
         InlineRun {
             text_offset: 6,
             length: 5,
             style: ComputedStyle::default(),
             path: Vec::new(),
+            metrics: None,
         },
     ];
     // Set size only on "World"
@@ -294,6 +339,7 @@ fn ce_set_text_color() {
         length: 5,
         style: ComputedStyle::default(),
         path: Vec::new(),
+        metrics: None,
     }];
     let range = TextRange { start: 0, end: 5 };
     set_text_color(&mut b, &range, Color::rgb(255, 0, 0));
@@ -310,12 +356,14 @@ fn ce_set_text_color_partial() {
             length: 5,
             style: ComputedStyle::default(),
             path: Vec::new(),
+            metrics: None,
         },
         InlineRun {
             text_offset: 6,
             length: 5,
             style: ComputedStyle::default(),
             path: Vec::new(),
+            metrics: None,
         },
     ];
     // Color only "World" blue

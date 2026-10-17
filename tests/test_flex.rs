@@ -7,6 +7,32 @@ use webcore::css::apply_property;
 use webcore::types::*;
 use webcore::{load_html, parse_html};
 
+#[test]
+fn stretched_nested_flex_resolves_percentage_image_containers() {
+    let doc = load_html("<style>body{margin:0}.outer,.inner{display:flex}.inner{flex:1}.image-column{width:100px;height:100%}.image-wrapper{height:100%;position:relative}.image-wrapper img{position:absolute;width:100%;height:100%;object-fit:cover}.text{height:270px;width:200px}</style><div class=outer><div class=inner><div class=image-column><div class=image-wrapper id=wrapper><img id=image></div></div><div class=text></div></div></div>", 400.0);
+    for id in ["wrapper", "image"] {
+        let node = find_box(&doc.root, &|node| node.attributes.get("id").is_some_and(|value| value == id)).unwrap();
+        assert!((node.layout.border_rect.h - 270.0).abs() < 0.01, "{id}: {:?}", node.layout.border_rect);
+    }
+}
+
+#[test]
+fn indefinite_percentage_flex_item_does_not_qualify_for_stretch() {
+    let doc = load_html("<style>body{margin:0}.row{display:flex}.fixed{height:100px;width:100px}#percentage{height:50%;width:100px}</style><div class=row><div class=fixed></div><div id=percentage></div></div>", 400.0);
+    let node = find_box(&doc.root, &|node| node.attributes.get("id").is_some_and(|id| id == "percentage")).unwrap();
+    assert_eq!(node.layout.content_rect.h, 0.0);
+}
+
+#[test]
+fn flex_height_limits_resolve_before_percentage_children() {
+    for (minimum, expected_height) in [("0px", 60.0), ("80%", 120.0)] {
+        let doc = load_html(&format!("<style>body{{margin:0}}#parent{{height:200px}}#flex{{display:flex;height:100%;max-height:50%;min-height:{minimum};padding:20px;box-sizing:border-box}}#child{{height:100%;width:30px}}</style><div id=parent><div id=flex><div id=child></div></div></div>"), 400.0);
+        let child = find_box(&doc.root, &|node| node.attributes.get("id").is_some_and(|id| id == "child")).unwrap();
+        assert!((child.layout.content_rect.h - expected_height).abs() < 0.01,
+            "min {minimum}: {:?}", child.layout.content_rect);
+    }
+}
+
 // ── Helpers ──────────────────────────────────────────────────────────────────
 
 fn parse_and_layout(html: &str, viewport_width: f32) -> Document {

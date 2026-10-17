@@ -15,15 +15,178 @@ fn find_box<'a>(root: &'a WebCore, pred: &dyn Fn(&WebCore) -> bool) -> Option<&'
     None
 }
 
+fn find_box_mut<'a>(root: &'a mut WebCore, pred: &dyn Fn(&WebCore) -> bool) -> Option<&'a mut WebCore> {
+    if pred(root) {
+        return Some(root);
+    }
+    root.children.iter_mut().find_map(|child| find_box_mut(child, pred))
+}
+
 // ============================================================
 // CSS property parsing: display: grid
 // ============================================================
+
+#[test]
+fn auto_grid_track_measures_nested_percentage_height_image_at_used_ratio() {
+    for (height, expected) in [(80, 46.0 * 840.0 / 355.0 + 24.0), (50, 26.0 * 840.0 / 355.0 + 24.0)] {
+        let doc = load_html(&format!("<style>body{{margin:0}}#grid{{display:grid;width:600px;height:{height}px;grid-template-columns:1fr auto 1fr;grid-template-rows:minmax(0,auto)}}#center{{display:flex;align-items:center;justify-content:center}}a{{display:flex;height:100%;max-height:70px;padding:12px;box-sizing:border-box}}picture{{display:block;height:100%;max-height:100%}}img{{display:block;width:auto;height:100%;max-height:100%;max-width:100%}}</style><div id=grid><div></div><div id=center><a><picture><img width=840 height=355></picture></a></div><div></div></div>"), 800.0);
+        let center = find_box(&doc.root, &|node| node.attributes.get("id").is_some_and(|id| id == "center")).unwrap();
+        assert!((center.layout.border_rect.w - expected).abs() < 0.1, "height {height}: {:?}, expected {expected}", center.layout.border_rect);
+        assert!((center.layout.border_rect.x - (600.0 - expected) / 2.0).abs() < 0.1);
+        let image = find_box(center, &|node| node.tag == "img").unwrap();
+        let expected_height = if height == 80 { 46.0 } else { 26.0 };
+        assert!((image.layout.border_rect.h - expected_height).abs() < 0.1, "{height}: {:?}", image.layout.border_rect);
+    }
+}
 
 #[test]
 fn grid_display_parse() {
     let mut style = ComputedStyle::default();
     apply_property(&mut style, "display", "grid");
     assert_eq!(style.display, Display::Grid);
+}
+
+#[test]
+fn responsive_fractional_grid_keeps_percentage_image_cards_in_equal_tracks() {
+    let html = "<style>body{margin:0}ul{margin:0;padding:0;list-style:none;display:grid;gap:40px 32px;grid-template-columns:repeat(1,1fr)}@media(min-width:576px){ul{grid-template-columns:repeat(2,1fr)}}@media(min-width:976px){ul{grid-template-columns:repeat(4,1fr)}}li{position:relative}figure{margin:0}picture,img{display:block}img{width:100%;height:auto}</style><ul><li id=a><article><figure><picture><img width=1200 height=800></picture></figure><h3>Good friends</h3></article></li><li id=b><article><figure><picture><img width=1200 height=800></picture></figure><h3>Another story</h3></article></li><li id=c>Third story</li><li id=d>Fourth story</li></ul>";
+    for (viewport, columns) in [(1280.0, 4), (832.0, 2)] {
+        let html = format!("{html}<style>li:first-child>article::after{{content:'';position:absolute;bottom:-20px;left:0;right:0;width:calc(100vw - 32px);height:1px}}@media(min-width:976px){{li:first-child>article::after{{display:none}}}}</style>");
+        let doc = load_html(&html, viewport);
+        let grid = find_box(&doc.root, &|node| node.tag == "ul").unwrap();
+        assert_eq!(grid.style.rare().grid_template_columns.len(), columns);
+        let width = (viewport - 32.0 * (columns - 1) as f32) / columns as f32;
+        for (index, id) in ["a", "b", "c", "d"].iter().enumerate() {
+            let item = find_box(&doc.root, &|node| node.attributes.get("id").is_some_and(|value| value == id)).unwrap();
+            assert!((item.layout.border_rect.w - width).abs() < 0.1, "{viewport} {id}: {:?}", item.layout.border_rect);
+            assert!((item.layout.border_rect.x - (index % columns) as f32 * (width + 32.0)).abs() < 0.1);
+        }
+    }
+}
+
+#[test]
+fn grid_intrinsic_contributions_exclude_hidden_and_positioned_pseudos() {
+    for pseudo in ["before", "after"] {
+        for excluded in ["display:none", "position:absolute", "position:fixed"] {
+            let html = format!("<style>body{{margin:0}}#grid{{display:grid;width:600px;grid-template-columns:1fr 1fr}}#item::{pseudo}{{content:'Separator';display:block;width:900px;padding:10px;margin:20px;{excluded}}}</style><div id=grid><div id=item>Short story</div><div>Another story</div></div>");
+            let doc = load_html(&html, 1000.0);
+            let item = find_box(&doc.root, &|node| node.attributes.get("id").is_some_and(|id| id == "item")).unwrap();
+            assert!((item.layout.border_rect.w - 300.0).abs() < 0.1, "{pseudo} {excluded}: {:?}", item.layout.border_rect);
+            let engine = webcore::layout::LayoutEngine::new();
+            let initial_font = ComputedStyle::INITIAL_FONT_SIZE_PX;
+            assert!(engine.min_content_width(item, initial_font, initial_font) < 300.0, "{pseudo} {excluded}");
+            assert!(engine.max_content_width(item, initial_font, initial_font) < 300.0, "{pseudo} {excluded}");
+        }
+        let html = format!("<style>body{{margin:0}}#grid{{display:grid;width:600px;grid-template-columns:1fr 1fr}}#item::{pseudo}{{content:'';display:block;width:900px}}</style><div id=grid><div id=item>Short story</div><div>Another story</div></div>");
+        let doc = load_html(&html, 1000.0);
+        let item = find_box(&doc.root, &|node| node.attributes.get("id").is_some_and(|id| id == "item")).unwrap();
+        assert!((item.layout.border_rect.w - 900.0).abs() < 0.1, "in-flow {pseudo}: {:?}", item.layout.border_rect);
+    }
+}
+
+#[test]
+fn responsive_grid_keeps_published_image_ratios_across_warm_resizes() {
+    let html = "<style>body{margin:0}#grid{display:grid;grid-template-columns:repeat(2,1fr);gap:40px 32px}article{position:relative}picture,img{display:block}img{width:100%;height:100%}article::after{content:'';position:absolute;width:calc(100vw - 32px);height:1px}@media(min-width:976px){#grid{grid-template-columns:repeat(4,1fr)}article::after{display:none}}</style><div id=grid><article><picture><img src='memory:warm-ratio' width=80 height=80></picture></article><article><picture><img src='memory:warm-ratio' width=80 height=80></picture></article><article><picture><img src='memory:warm-ratio' width=80 height=80></picture></article><article><picture><img src='memory:warm-ratio' width=80 height=80></picture></article></div>";
+    let mut doc = parse_html(html);
+    let mut engine = webcore::layout::LayoutEngine::new();
+    engine.layout(&mut doc, 1280.0);
+    let grid = find_box(&doc.root, &|node| node.attributes.get("id").is_some_and(|id| id == "grid")).unwrap();
+    let ids: Vec<_> = grid.children.iter().map(|article| {
+        find_box(article, &|node| node.tag == "img").unwrap().node_id
+    }).collect();
+    let (tx, rx) = std::sync::mpsc::channel();
+    doc.pending_images = Some(rx);
+    for node_id in ids {
+        tx.send(PendingImageResult::Dimensions {
+            node_id, path: Vec::new(), target: PendingImageTarget::Element,
+            url: "memory:warm-ratio".into(), width: 291, height: 194,
+        }).unwrap();
+    }
+    drop(tx);
+    assert!(doc.poll_pending_images_detailed().needs_relayout);
+    for viewport in [1280.0, 832.0, 1280.0, 832.0, 1280.0] {
+        engine.layout(&mut doc, viewport);
+        let columns = if viewport >= 976.0 { 4 } else { 2 };
+        let width = (viewport - 32.0 * (columns - 1) as f32) / columns as f32;
+        let height = width * 194.0 / 291.0;
+        let grid = find_box(&doc.root, &|node| node.attributes.get("id").is_some_and(|id| id == "grid")).unwrap();
+        let rows = 4 / columns;
+        assert!((grid.layout.border_rect.h - (height * rows as f32 + 40.0 * (rows - 1) as f32)).abs() < 0.1,
+            "viewport {viewport}: {:?}", grid.layout.border_rect);
+        for (index, article) in grid.children.iter().enumerate() {
+            let image = find_box(article, &|node| node.tag == "img").unwrap();
+            assert!((article.layout.border_rect.w - width).abs() < 0.1);
+            assert!((image.layout.border_rect.h - height).abs() < 0.1);
+            assert!((article.layout.border_rect.x - (index % columns) as f32 * (width + 32.0)).abs() < 0.1);
+            assert!((article.layout.border_rect.y - (index / columns) as f32 * (height + 40.0)).abs() < 0.1);
+        }
+    }
+}
+
+#[test]
+fn grid_percentage_height_image_relayouts_after_dimension_publication() {
+    for metadata_only in [true, false] {
+        for definite_height in [false, true] {
+            let picture_height = if definite_height { "height:192px" } else { "" };
+            let html = format!("<style>body{{margin:0}}#grid{{display:grid;width:1248px;grid-template-columns:repeat(4,1fr);gap:32px}}picture{{display:block;{picture_height}}}img{{display:block;width:100%;height:100%}}</style><div id=grid><div><picture><img id=image src='memory:ratio' width=80 height=80></picture></div><div></div><div></div><div></div></div>");
+            let mut doc = parse_html(&html);
+            let mut engine = webcore::layout::LayoutEngine::new();
+            engine.layout(&mut doc, 1280.0);
+            let is_image = |node: &WebCore| node.attributes.get("id").is_some_and(|id| id == "image");
+            let before = find_box(&doc.root, &is_image).unwrap();
+            let id = before.node_id;
+            let initial_height = if definite_height { 192.0 } else { 288.0 };
+            assert!((before.layout.border_rect.h - initial_height).abs() < 0.1);
+            assert_eq!(before.layout.last_containing_height.is_some(), definite_height);
+            assert!(!before.layout.layout_dirty);
+            let (tx, rx) = std::sync::mpsc::channel();
+            doc.pending_images = Some(rx);
+            let result = if metadata_only {
+                PendingImageResult::Dimensions {
+                    node_id: id, path: Vec::new(), target: PendingImageTarget::Element,
+                    url: "memory:ratio".into(), width: 291, height: 194,
+                }
+            } else {
+                PendingImageResult::Loaded {
+                    node_id: id, path: Vec::new(), target: PendingImageTarget::Element,
+                    url: "memory:ratio".into(),
+                    decoded: webcore::html::DecodedImage::Raster(
+                        std::sync::Arc::new(vec![255; 291 * 194 * 4]), 291, 194),
+                }
+            };
+            tx.send(result).unwrap();
+            drop(tx);
+            let poll = doc.poll_pending_images_detailed();
+            assert_eq!(poll.needs_relayout, !definite_height, "metadata={metadata_only} definite={definite_height}");
+            let image = find_box(&doc.root, &is_image).unwrap();
+            assert_eq!((image.image_width, image.image_height), (291, 194));
+            assert_eq!(image.layout.layout_dirty, !definite_height);
+            engine.layout_no_cascade(&mut doc, 1280.0);
+            let image = find_box(&doc.root, &is_image).unwrap();
+            assert!((image.layout.border_rect.w - 288.0).abs() < 0.1);
+            assert!((image.layout.border_rect.h - 192.0).abs() < 0.1, "metadata={metadata_only} definite={definite_height}: {:?}", image.layout.border_rect);
+            let grid = find_box(&doc.root, &|node| node.attributes.get("id").is_some_and(|id| id == "grid")).unwrap();
+            assert!((grid.layout.border_rect.h - 192.0).abs() < 0.1);
+        }
+    }
+}
+
+#[test]
+fn grid_decoded_image_ratio_keeps_authored_non_auto_ratio() {
+    for (ratio, expected_height) in [("1 / 1", 288.0), ("auto 1 / 1", 192.0)] {
+        let html = format!("<style>body{{margin:0}}#grid{{display:grid;width:1248px;grid-template-columns:repeat(4,1fr);gap:32px}}img{{display:block;width:100%;height:auto;aspect-ratio:{ratio}}}</style><div id=grid><div><img id=image width=80 height=80></div><div></div><div></div><div></div></div>");
+        let mut doc = parse_html(&html);
+        let is_image = |node: &WebCore| node.attributes.get("id").is_some_and(|id| id == "image");
+        let image = find_box_mut(&mut doc.root, &is_image).unwrap();
+        image.image_width = 291;
+        image.image_height = 194;
+        let mut engine = webcore::layout::LayoutEngine::new();
+        engine.layout(&mut doc, 1280.0);
+        let image = find_box(&doc.root, &is_image).unwrap();
+        assert_eq!(image.style.aspect_ratio, Some(1.0));
+        assert_eq!(image.style.aspect_ratio_auto, ratio.starts_with("auto"));
+        assert!((image.layout.border_rect.w - 288.0).abs() < 0.1);
+        assert!((image.layout.border_rect.h - expected_height).abs() < 0.1, "{ratio}: {:?}", image.layout.border_rect);
+    }
 }
 
 // ============================================================

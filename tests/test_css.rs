@@ -58,10 +58,87 @@ fn css_multiple_values() {
 // ============================================================
 
 #[test]
+fn supports_functions_follow_css_token_boundaries() {
+    for condition in [
+        r"sel\65 ctor(p)",
+        r"\73 elector(p)",
+        r"(sel\65 ctor(p))",
+        r"font\2d format(woff2)",
+        "SELECTOR(p)",
+    ] {
+        let css = format!("@supports {condition} {{ p {{ color: red; }} }}");
+        assert_eq!(parse_stylesheet(&css).unwrap_or_default().len(), 1, "{condition}");
+    }
+    for condition in [
+        "selector (p)",
+        "selector/**/ (p)",
+        "(selector (p))",
+        "font-format (woff2)",
+        "selector(p) trailing",
+        "selector(p] )",
+    ] {
+        let css = format!("@supports {condition} {{ p {{ color: red; }} }}");
+        assert!(parse_stylesheet(&css).unwrap_or_default().is_empty(), "{condition}");
+    }
+}
+
+#[test]
 fn css_stylesheet_rules() {
     let rules =
         parse_stylesheet("p { color: blue; } .big { font-size: 24px; }").unwrap_or_default();
     assert!(rules.len() >= 2);
+}
+
+#[test]
+fn supports_logical_operators_use_identifier_tokens() {
+    for condition in [
+        r"n\6f t (display: unsupported)",
+        r"(display: block) a\6e d (color: red)",
+        r"(display: unsupported) \6f r (color: red)",
+        r"(n\6f t (display: unsupported)) and (color: red)",
+        "(content: 'and or not') or (color: red)",
+    ] {
+        let css = format!("@supports {condition} {{ p {{ color: red; }} }}");
+        assert_eq!(parse_stylesheet(&css).unwrap_or_default().len(), 1, "{condition}");
+    }
+    for condition in [
+        r"(display: block) a\6e d (color: red) or (display: block)",
+        "(display: block) and(color: red)",
+        "not(display: unsupported)",
+        "(display: block] or (color: red)",
+        "(display: block) and",
+    ] {
+        let css = format!("@supports {condition} {{ p {{ color: red; }} }}");
+        assert!(parse_stylesheet(&css).unwrap_or_default().is_empty(), "{condition}");
+    }
+}
+
+#[test]
+fn supports_font_queries_validate_decoded_keywords_not_source_aliases() {
+    for condition in [
+        r"font-format(woff\32 )",
+        r"font-tech(var\69 ations)",
+        "font-format(WOFF2)",
+        "font-tech(features-opentype)",
+        "font-format(embedded-opentype)",
+    ] {
+        let css = format!("@supports {condition} {{ p {{ color: red; }} }}");
+        assert_eq!(parse_stylesheet(&css).unwrap_or_default().len(), 1, "{condition}");
+    }
+    for condition in [
+        "font-format(\"woff2\")",
+        "font-format('woff2')",
+        "font-format(\" woff2 \")",
+        "font-format(font/woff2)",
+        "font-format(eot)",
+        "font-format(woff2 extra)",
+        "font-tech(variations-opentype)",
+        "font-tech('variations')",
+        "font-tech(variations, features-opentype)",
+    ] {
+        let css = format!("@supports {condition} {{ p {{ color: red; }} }}");
+        assert!(parse_stylesheet(&css).unwrap_or_default().is_empty(), "{condition}");
+    }
 }
 
 #[test]
@@ -319,7 +396,7 @@ fn css_outline_properties() {
     let mut s = ComputedStyle::default();
     apply_property(&mut s, "outline-width", "2px");
     assert!(
-        (s.outline_width - 2.0).abs() < 0.1,
+        s.outline_width == CssLength::Px(2.0),
         "outline-width 2px expected"
     );
     apply_property(&mut s, "outline-style", "solid");
@@ -328,7 +405,7 @@ fn css_outline_properties() {
     assert_eq!(s.outline_style, BorderStyle::Dashed);
     apply_property(&mut s, "outline-offset", "3px");
     assert!(
-        (s.outline_offset - 3.0).abs() < 0.1,
+        s.outline_offset == CssLength::Px(3.0),
         "outline-offset 3px expected"
     );
 }

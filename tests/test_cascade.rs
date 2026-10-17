@@ -2,6 +2,15 @@
 // CSS Cascade Priority Tests: UA stylesheet < author <style> < inline style=""
 
 use webcore::css::apply_property;
+
+#[test]
+fn label_ua_display_is_inline_and_author_display_still_wins() {
+    let doc = webcore::load_html("<style>#explicit{display:inline-block}</style><div>Before<label id=plain>Ordinary label</label>After<label id=explicit>Explicit label</label></div>", 400.0);
+    for (id, expected) in [("plain", webcore::types::Display::Inline), ("explicit", webcore::types::Display::InlineBlock)] {
+        let node = doc.get_node(doc.get_element_by_id(id).unwrap()).unwrap();
+        assert_eq!(node.style.display, expected, "{id}");
+    }
+}
 use webcore::layout::LayoutEngine;
 use webcore::types::*;
 use webcore::{load_html, parse_html};

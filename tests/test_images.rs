@@ -26,7 +26,7 @@ fn img_element_parsed() {
     let doc = parse_html("<img src=\"test.png\" width=\"100\" height=\"50\">");
     let b = find_box(&doc.root, &|b| b.tag == "img");
     assert!(b.is_some());
-    assert_eq!(b.unwrap().style.display, Display::InlineBlock);
+    assert_eq!(b.unwrap().style.display, Display::Inline);
 }
 
 #[test]
@@ -171,4 +171,55 @@ fn img_alt_attribute_preserved() {
     let doc = parse_html("<img src=\"test.png\" alt=\"A test image\">");
     let b = find_box(&doc.root, &|b| b.tag == "img").unwrap();
     assert_eq!(b.get_attr("alt"), Some("A test image"));
+}
+
+#[test]
+fn streamed_image_completion_keeps_progressive_order_amid_unused_metadata() {
+    use std::sync::{Arc, mpsc};
+    use std::time::Duration;
+    use webcore::html::DecodedImage;
+
+    let mut doc = parse_html("<img id=hero src='memory:hero' style='width:20px;height:10px'>");
+    let id = doc.get_element_by_id("hero").unwrap();
+    fn set_bounds(node: &mut WebCore, id: u32) {
+        if node.node_id == id { node.layout.border_rect = Rect::new(0.0, 0.0, 20.0, 10.0); }
+        for child in &mut node.children { set_bounds(child, id); }
+    }
+    set_bounds(&mut doc.root, id);
+    doc.rebuild_node_index();
+    let (tx, rx) = mpsc::sync_channel(8);
+    let dimensions = |target, url: &str| PendingImageResult::Dimensions {
+        node_id: id, path: Vec::new(), target, url: url.into(), width: 20, height: 10,
+    };
+    tx.send(dimensions(PendingImageTarget::Background, "memory:background")).unwrap();
+    tx.send(PendingImageResult::Failed {
+        node_id: id, path: Vec::new(), target: PendingImageTarget::Background,
+        url: "memory:background".into(), error: "unavailable background".into(),
+    }).unwrap();
+    tx.send(dimensions(PendingImageTarget::Element, "memory:hero")).unwrap();
+    tx.send(PendingImageResult::Preview {
+        node_id: id, path: Vec::new(), target: PendingImageTarget::Element,
+        url: "memory:hero".into(),
+        decoded: DecodedImage::Raster(Arc::new(vec![1; 800]), 20, 10),
+    }).unwrap();
+    for (url, value) in [("memory:hero", 2), ("memory:old-source", 3)] {
+        tx.send(PendingImageResult::Loaded {
+            node_id: id, path: Vec::new(), target: PendingImageTarget::Element,
+            url: url.into(), decoded: DecodedImage::Raster(Arc::new(vec![value; 800]), 20, 10),
+        }).unwrap();
+    }
+    drop(tx);
+    doc.pending_images = Some(rx);
+    for expected in [None, None, None, Some(1), Some(2), Some(2)] {
+        doc.poll_pending_images_budgeted(1, Duration::ZERO);
+        let image = find_box(&doc.root, &|node| node.node_id == id).unwrap();
+        assert_eq!(image.image_data.as_ref().map(|pixels| pixels[0]), expected);
+    }
+    doc.poll_pending_images_budgeted(1, Duration::ZERO);
+    assert!(doc.pending_images.is_none());
+    let image = find_box(&doc.root, &|node| node.node_id == id).unwrap();
+    assert_eq!((image.image_width, image.image_height), (20, 10));
+    assert_eq!(image.image_data.as_ref().unwrap().as_slice(), &[2; 800]);
+    assert_eq!(doc.image_load_errors.len(), 1);
+    assert_eq!(doc.image_load_errors[0].2, "memory:background");
 }

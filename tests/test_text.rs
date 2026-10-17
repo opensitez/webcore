@@ -351,22 +351,21 @@ fn overflow_wrap_anywhere() {
 #[test]
 fn tab_size_default() {
     let style = ComputedStyle::default();
-    // Default tab size should be a positive integer
-    assert!(style.tab_size > 0);
+    assert_eq!(style.rare().tab_size, TabSize::INITIAL);
 }
 
 #[test]
 fn tab_size_parsed() {
     let mut style = ComputedStyle::default();
     apply_property(&mut style, "tab-size", "4");
-    assert_eq!(style.tab_size, 4);
+    assert_eq!(style.rare().tab_size, TabSize::Number(4.0));
 }
 
 #[test]
 fn tab_size_eight() {
     let mut style = ComputedStyle::default();
     apply_property(&mut style, "tab-size", "8");
-    assert_eq!(style.tab_size, 8);
+    assert_eq!(style.rare().tab_size, TabSize::Number(8.0));
 }
 
 // ============================================================

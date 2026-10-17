@@ -940,12 +940,16 @@ fn html_script_content_suppressed() {
 }
 
 #[test]
-fn html_noscript_content_suppressed() {
-    // NoscriptContentSuppressed: noscript text not in rendered output.
+fn html_head_noscript_nonspace_text_reprocessed_into_body() {
     let doc = parse(
         r#"<html><head><noscript>Enable JS</noscript></head><body><p>Text</p></body></html>"#,
     );
-    assert!(!doc_text(&doc).contains("Enable JS"));
+    let head = doc.root.children.iter().find(|node| node.tag == "head").unwrap();
+    let body = doc.root.children.iter().find(|node| node.tag == "body").unwrap();
+    assert!(!visible_text(head).contains("Enable JS"));
+    assert!(visible_text(body).contains("Enable JS"));
+    assert_eq!(body.children.iter().filter(|node| node.tag == "body").count(), 0);
+    assert_eq!(head.children.iter().filter(|node| node.tag == "noscript").count(), 1);
 }
 
 #[test]

@@ -13,6 +13,40 @@ use tiny_skia::Pixmap;
 use webcore::types::*;
 use webcore::{Renderer, load_html, parse_html};
 
+#[test]
+fn nested_transformed_scroller_retains_visible_text_after_snap() {
+    let mut renderer = Renderer::new();
+    let mut doc = renderer.load_html_vp("<style>body{margin:0;background:white}#pane{width:200px;height:100px;overflow:auto;scroll-snap-type:y mandatory}#wrapper{display:flow-root;width:200px;height:200px;transform:scale(2);transform-origin:0 0}#target{width:80px;height:40px;margin-top:100px;transform:translateY(30px);background:#58b7a7;color:black;scroll-snap-align:start;scroll-margin-top:3px}#spacer{height:800px;width:800px}</style><div id=pane><div id=wrapper><div id=target>Vertical</div></div><div id=spacer></div></div>", 300.0, 300.0);
+    let pane = doc.get_element_by_id("pane").unwrap();
+    let mut pixels = Pixmap::new(300, 300).unwrap();
+    renderer.render(&mut doc, &mut pixels, 1.0);
+    doc.element_scroll_to(pane, 0.0, 250.0);
+    assert_eq!(doc.get_node(pane).unwrap().layout.scroll_top, 257.0);
+    // BrowserView invalidates element-scroll commands; this test uses Renderer directly.
+    renderer.invalidate_display_list();
+    let dark_pixels = |pixels: &Pixmap| {
+        (0..80).flat_map(|y| (0..180).map(move |x| (x, y)))
+            .filter(|&(x, y)| {
+                let pixel = pixels.pixel(x, y).unwrap();
+                pixel.red() < 60 && pixel.green() < 60 && pixel.blue() < 60 && pixel.alpha() > 0
+            }).count()
+    };
+    for _ in 0..2 {
+        renderer.render(&mut doc, &mut pixels, 1.0);
+        let list = webcore::renderer::display_list_builder::build_display_list(&doc.root, 300.0, 300.0);
+        let text_y = list.commands.iter().find_map(|command| match command {
+            webcore::renderer::display_list::PaintCmd::Text { text, y, .. } if text.contains("Vertical") => Some(*y),
+            _ => None,
+        }).expect("visible transformed text must be recorded before replay");
+        assert!((text_y + 157.0).abs() < 20.0, "text must retain its local scrolled origin: {text_y}");
+        let mut reference = Pixmap::new(300, 300).unwrap();
+        webcore::renderer::display_list_replay::replay_with_text(&list, &mut reference, 1.0, &mut renderer.font_system, &mut renderer.swash_cache);
+        assert!(dark_pixels(&reference) > 20, "full replay must paint transformed text");
+        let dark = dark_pixels(&pixels);
+        assert!(dark > 20, "visible transformed text must not be culled: {dark}");
+    }
+}
+
 // ─── Helpers ──────────────────────────────────────────────────────────────────
 
 fn find_box<'a>(root: &'a WebCore, pred: &dyn Fn(&WebCore) -> bool) -> Option<&'a WebCore> {
@@ -284,7 +318,7 @@ fn text_shadow_render_smoke() {
     let p = find_box(&doc.root, &|b| b.tag == "p");
     assert!(p.is_some());
     assert!(
-        p.unwrap().style.text_shadow.is_some(),
+        !p.unwrap().style.text_shadow.is_empty(),
         "text-shadow should be parsed"
     );
 }
@@ -305,7 +339,7 @@ fn outline_render_smoke() {
     assert!(b.is_some());
     let b = b.unwrap();
     // Outline should be parsed
-    assert!(b.style.outline_width > 0.0, "outline_width should be > 0");
+    assert!(b.style.outline_width.resolve(ComputedStyle::INITIAL_FONT_SIZE_PX, 0.0, ComputedStyle::INITIAL_FONT_SIZE_PX) > 0.0, "outline_width should be > 0");
     assert_eq!(b.style.outline_style, BorderStyle::Solid);
     // Outline does NOT affect content_rect width (unlike border)
     let w = b.layout.content_rect.w;

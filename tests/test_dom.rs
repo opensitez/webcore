@@ -12,6 +12,34 @@ fn parse(html: &str) -> Document {
     parse_html(html)
 }
 
+#[test]
+fn repeated_text_content_updates_do_not_retain_rendered_text() {
+    let mut doc = parse("<div id='calendar'><span id='day'></span></div>");
+    let day = doc.get_element_by_id("day").unwrap();
+    let mut layout = webcore::LayoutEngine::new();
+    for text in ["1", "2", "3"] {
+        doc.set_text_content(day, text);
+        layout.layout(&mut doc, 400.0);
+        let children = doc.child_nodes(day);
+        assert_eq!(children.len(), 1);
+        assert_eq!(doc.text_content(day), text);
+        let day_box = doc.get_box_by_id(day).unwrap();
+        assert_eq!(day_box.children.len(), 1);
+        assert_eq!(day_box.children[0].text, text);
+        let list =
+            webcore::renderer::display_list_builder::build_display_list(&doc.root, 400.0, 300.0);
+        let painted: Vec<&str> = list
+            .commands
+            .iter()
+            .filter_map(|command| match command {
+                webcore::renderer::display_list::PaintCmd::Text { text, .. } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(painted, [text]);
+    }
+}
+
 fn find_box<'a, F: Fn(&WebCore) -> bool>(root: &'a WebCore, pred: &F) -> Option<&'a WebCore> {
     if pred(root) {
         return Some(root);

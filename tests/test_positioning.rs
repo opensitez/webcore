@@ -29,6 +29,26 @@ fn find<'a>(root: &'a WebCore, pred: &dyn Fn(&WebCore) -> bool) -> Option<&'a We
 
 // === STATIC ===
 #[test]
+fn sticky_negative_margin_hero_keeps_full_bleed_media_at_viewport_origin() {
+    let d = load_html("<style>body{margin:0}header{height:100px}main{display:flow-root;position:relative;padding:0 30px}#hero{display:flex;position:sticky;top:0;height:300px;margin:-100px -30px 0}#media{position:absolute;inset:0}#after{height:1000px}</style><header></header><main><div id=hero><div><div id=media></div></div></div><div id=after></div></main>", 400.0);
+    for name in ["hero", "media"] {
+        let id = d.get_element_by_id(name).unwrap();
+        let rect = d.get_bounding_client_rect(id).unwrap();
+        assert!(rect.x.abs() < 0.01 && rect.y.abs() < 0.01, "{name}: {rect:?}");
+        assert!((rect.w - 400.0).abs() < 0.01, "{name}: {rect:?}");
+    }
+}
+
+#[test]
+fn sticky_insets_use_border_edges_and_do_not_shift_auto_axis() {
+    let mut d = load_html("<style>body{margin:0}#parent{display:flow-root;padding:0 30px;height:500px}#sticky{position:sticky;top:0;width:100px;height:40px;border:4px solid red;margin-left:-30px}#after{height:1200px}</style><div id=parent><div id=sticky></div></div><div id=after></div>", 400.0);
+    d.scroll_y = 100.0;
+    let id = d.get_element_by_id("sticky").unwrap();
+    let rect = d.get_bounding_client_rect(id).unwrap();
+    assert!(rect.x.abs() < 0.01 && rect.y.abs() < 0.01, "{rect:?}");
+}
+
+#[test]
 fn static_stack() {
     let d = load_html(
         "<div style='width:400px'><div id='a' style='height:50px'>A</div><div id='b' style='height:60px'>B</div></div>",

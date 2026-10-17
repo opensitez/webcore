@@ -5,6 +5,40 @@ use webcore::types::*;
 use webcore::{LayoutEngine, load_html};
 
 #[test]
+fn nested_transforms_snap_before_unscaled_margin_outsets() {
+    for horizontal in [false, true] {
+        let axis = if horizontal { "x" } else { "y" };
+        let offset = if horizontal { "margin-left:100px;transform:translateX(30px)" } else { "margin-top:100px;transform:translateY(30px)" };
+        let mut doc = parse_and_layout(&format!("<style>body{{margin:0}}#pane{{width:200px;height:100px;overflow:auto;scroll-snap-type:{axis} mandatory}}#wrapper{{display:flow-root;width:200px;height:200px;transform:scale(2);transform-origin:0 0}}#target{{width:80px;height:40px;scroll-snap-align:start;scroll-margin:3px 5px 7px 11px;{offset}}}#spacer{{width:800px;height:800px}}</style><div id=pane><div id=wrapper><div id=target></div></div><div id=spacer></div></div>"), 400.0);
+        let pane = doc.get_element_by_id("pane").unwrap();
+        doc.element_scroll_to(pane, if horizontal { 250.0 } else { 0.0 }, if horizontal { 0.0 } else { 250.0 });
+        let node = doc.get_node(pane).unwrap();
+        let actual = if horizontal { node.layout.scroll_left } else { node.layout.scroll_top };
+        assert!((actual - if horizontal { 249.0 } else { 257.0 }).abs() < 0.01, "{axis}: {actual}");
+    }
+}
+
+#[test]
+fn snap_selection_keeps_absolute_relative_and_proximity_behavior() {
+    let mut doc = parse_and_layout("<style>body{margin:0}#pane{position:relative;width:200px;height:100px;overflow:auto;scroll-snap-type:y mandatory}.target{position:absolute;width:80px;height:40px;scroll-snap-align:start}#first{top:100px;scroll-snap-stop:always}#second{top:240px;scroll-snap-stop:always}#third{top:400px}#spacer{height:1000px}</style><div id=pane><div id=first class=target></div><div id=second class=target></div><div id=third class=target></div><div id=spacer></div></div>", 400.0);
+    let pane = doc.get_element_by_id("pane").unwrap();
+    doc.element_scroll_by(pane, 0.0, 300.0);
+    assert_eq!(doc.get_node(pane).unwrap().layout.scroll_top, 100.0);
+    doc.element_scroll_to(pane, 0.0, 300.0);
+    assert_eq!(doc.get_node(pane).unwrap().layout.scroll_top, 240.0);
+    doc.element_scroll_to(pane, 0.0, 400.0);
+    doc.element_scroll_by(pane, 0.0, -400.0);
+    assert_eq!(doc.get_node(pane).unwrap().layout.scroll_top, 240.0);
+
+    let mut doc = parse_and_layout("<style>body{margin:0}#pane{position:relative;width:200px;height:100px;overflow:auto;scroll-snap-type:y proximity}#target{position:absolute;top:100px;width:80px;height:40px;scroll-snap-align:start}#spacer{height:1000px}</style><div id=pane><div id=target></div><div id=spacer></div></div>", 400.0);
+    let pane = doc.get_element_by_id("pane").unwrap();
+    doc.element_scroll_to(pane, 0.0, 160.0);
+    assert_eq!(doc.get_node(pane).unwrap().layout.scroll_top, 160.0);
+    doc.element_scroll_to(pane, 0.0, 150.0);
+    assert_eq!(doc.get_node(pane).unwrap().layout.scroll_top, 100.0);
+}
+
+#[test]
 fn body_scroll_overflow_does_not_clip_zero_height_body_content() {
     use webcore::renderer::display_list::PaintCmd;
     use webcore::renderer::display_list_builder::build_display_list;

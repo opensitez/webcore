@@ -167,6 +167,54 @@ fn inline_block_with_wide_content_moves_below_sibling_floats() {
     );
 }
 
+#[test]
+fn float_atomic_inline_between_two_floats_uses_inherited_line_whitespace() {
+    for whitespace in ["normal", "nowrap", "pre"] {
+        for child_whitespace in ["normal", "nowrap"] {
+            for width in [400, 600] {
+                let html = format!(
+                    "<style>body{{margin:0}}#outer{{white-space:{whitespace};font:10px/20px monospace}}#row{{width:1000px;overflow:hidden}}#left{{float:left;width:220px;height:40px}}#right{{float:right;width:300px;height:40px}}#atomic{{display:inline-block;width:{width}px;height:20px;vertical-align:top;white-space:{child_whitespace}}}</style><div id=outer><div id=row><span id=left></span><span id=right></span><span id=atomic></span></div></div>"
+                );
+                let doc = load_html(&html, 1000.0);
+                let by_id = |id: &str| {
+                    find_box(&doc.root, &|b| {
+                        b.attributes.get("id").is_some_and(|value| value == id)
+                    })
+                    .unwrap()
+                };
+                let row = by_id("row");
+                let left = by_id("left");
+                let right = by_id("right");
+                let atomic = by_id("atomic");
+                let must_clear = whitespace == "normal" && width > 480;
+                assert_eq!(
+                    atomic.layout.border_rect.y,
+                    if must_clear {
+                        left.layout.margin_rect.bottom()
+                    } else {
+                        left.layout.margin_rect.y
+                    },
+                    "{whitespace}/{child_whitespace}/width={width}"
+                );
+                assert_eq!(atomic.layout.border_rect.w, width as f32);
+                assert_eq!(
+                    atomic.layout.border_rect.x,
+                    if must_clear {
+                        row.layout.content_rect.x
+                    } else {
+                        left.layout.margin_rect.right()
+                    }
+                );
+                if width <= 480 {
+                    assert!(atomic.layout.border_rect.right() <= right.layout.margin_rect.x);
+                } else if !must_clear {
+                    assert!(atomic.layout.border_rect.right() > right.layout.margin_rect.x);
+                }
+            }
+        }
+    }
+}
+
 // ============================================================
 // Anonymous inline formatting context (horizontal flow)
 // ============================================================
@@ -563,10 +611,10 @@ fn text_shadow_parsed_and_inherited() {
     .unwrap();
     eprintln!("link text_shadow: {:?}", link.style.text_shadow);
     assert!(
-        link.style.text_shadow.is_some(),
+        !link.style.text_shadow.is_empty(),
         "text-shadow should be set on h2 a"
     );
-    let ts = link.style.text_shadow.as_ref().unwrap();
+    let ts = &link.style.text_shadow[0];
     assert!((ts.offset_x - 1.0).abs() < 0.1, "offset_x={}", ts.offset_x);
     assert!((ts.offset_y - 1.0).abs() < 0.1, "offset_y={}", ts.offset_y);
     assert!((ts.blur - 3.0).abs() < 0.1, "blur={}", ts.blur);

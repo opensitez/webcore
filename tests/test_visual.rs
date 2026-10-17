@@ -97,7 +97,7 @@ fn overflow_visible_default() {
 fn outline_shorthand() {
     let doc = parse_html("<div style=\"outline: 2px solid red;\">Outlined</div>");
     let b = find_box(&doc.root, &|b| {
-        b.style.outline_width == 2.0 && b.style.outline_style == BorderStyle::Solid
+        b.style.outline_width == CssLength::Px(2.0) && b.style.outline_style == BorderStyle::Solid
     });
     assert!(b.is_some());
 }
@@ -109,10 +109,10 @@ fn outline_individual() {
     apply_property(&mut style, "outline-style", "dashed");
     apply_property(&mut style, "outline-color", "blue");
     apply_property(&mut style, "outline-offset", "5px");
-    assert_eq!(style.outline_width, 3.0);
+    assert_eq!(style.outline_width, CssLength::Px(3.0));
     assert_eq!(style.outline_style, BorderStyle::Dashed);
     assert_eq!(style.outline_color, Color::rgb(0, 0, 255));
-    assert_eq!(style.outline_offset, 5.0);
+    assert_eq!(style.outline_offset, CssLength::Px(5.0));
 }
 
 #[test]

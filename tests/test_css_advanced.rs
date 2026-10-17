@@ -18,7 +18,7 @@ fn style_with(prop: &str, val: &str) -> ComputedStyle {
 #[test]
 fn css_adv_text_shadow_basic() {
     let s = style_with("text-shadow", "2px 3px red");
-    let ts = s.text_shadow.as_ref().expect("text-shadow should be set");
+    let ts = s.text_shadow.first().expect("text-shadow should be set");
     assert_eq!(ts.offset_x, 2.0);
     assert_eq!(ts.offset_y, 3.0);
     assert_eq!(ts.color, Color::rgb(255, 0, 0));
@@ -27,7 +27,7 @@ fn css_adv_text_shadow_basic() {
 #[test]
 fn css_adv_text_shadow_with_blur() {
     let s = style_with("text-shadow", "1px 2px 5px blue");
-    let ts = s.text_shadow.as_ref().expect("text-shadow should be set");
+    let ts = s.text_shadow.first().expect("text-shadow should be set");
     assert_eq!(ts.offset_x, 1.0);
     assert_eq!(ts.offset_y, 2.0);
     assert_eq!(ts.blur, 5.0);
@@ -38,15 +38,15 @@ fn css_adv_text_shadow_with_blur() {
 fn css_adv_text_shadow_none() {
     let mut s = ComputedStyle::default();
     apply_property(&mut s, "text-shadow", "2px 3px red");
-    assert!(s.text_shadow.is_some());
+    assert!(!s.text_shadow.is_empty());
     apply_property(&mut s, "text-shadow", "none");
-    assert!(s.text_shadow.is_none());
+    assert!(s.text_shadow.is_empty());
 }
 
 #[test]
 fn css_adv_text_shadow_default_color() {
     let s = style_with("text-shadow", "3px 4px");
-    let ts = s.text_shadow.as_ref().expect("text-shadow should be set");
+    let ts = s.text_shadow.first().expect("text-shadow should be set");
     assert_eq!(ts.offset_x, 3.0);
     assert_eq!(ts.offset_y, 4.0);
 }

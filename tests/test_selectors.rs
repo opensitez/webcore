@@ -3,10 +3,6 @@
 // Scope: portable tests for CSS selector parsing, specificity, and matching.
 //
 // Skipped tests (reason noted per test):
-//   - NthChildParsing a/b fields: C++ stores numeric a,b on the struct; Rust stores
-//     the raw string "nth-child(2n+1)" as PseudoClass. No a/b fields to check.
-//   - NthChildOdd / NthChildEven / NthChildSimpleNumber: same reason — numeric
-//     a and b fields are not exposed in the Rust API.
 //   - FirstChildMatch / LastChildMatch / OnlyChildMatch (C++ SimpleSelector form):
 //     these used a manually-built C++ SimpleSelector struct; ported below using
 //     load_html + matches_with_ancestors instead.
@@ -14,6 +10,434 @@
 use webcore::css::{AttrOp, Combinator, SelectorPart, parse_selector};
 use webcore::parse_html;
 use webcore::types::CssLength;
+
+#[test]
+fn relational_subject_terms_keep_context_after_left_relation_matching() {
+    let html = "<main class=owner><p class=before></p><section id=anchor><span class=badge></span></section><aside class=after></aside></main>";
+    for doc in [parse_html(html), webcore::load_html(html, 400.0)] {
+        let anchor = doc.get_element_by_id("anchor").unwrap();
+        for (source, matches) in [
+            (".owner #anchor:has(.badge)", true),
+            (".owner > #anchor:has(.badge):has(span)", true),
+            (".before + #anchor:has(+ .after)", true),
+            (".before ~ #anchor:has(.badge)", true),
+            (".owner > .before + #anchor:has(.badge)", true),
+            (".owner:has(.badge) > #anchor:has(.badge)", true),
+            (".owner #anchor:is(:has(.badge))", true),
+            (".owner #anchor:where(:has(.badge))", true),
+            (".owner #anchor:not(:has(.missing))", true),
+            (".owner #anchor:has(.missing)", false),
+            (".owner #anchor:has(.badge):has(.missing)", false),
+            (".owner > #anchor:has(span:nth-child(1))", true),
+            (".before + #anchor:has(span:nth-of-type(1))", true),
+            (".missing #anchor:has(.badge)", false),
+            (".missing > #anchor:has(.badge)", false),
+            (".missing + #anchor:has(.badge)", false),
+            (".missing ~ #anchor:has(.badge)", false),
+            (".owner #anchor:has(.badge):focus", false),
+        ] {
+            let expected = if matches { vec![anchor] } else { vec![] };
+            assert_eq!(doc.query_selector_all(source), expected, "{source}");
+        }
+    }
+}
+
+#[test]
+fn deferred_relational_terms_apply_in_the_production_cascade() {
+    let doc = webcore::load_html("<style>\
+        .owner:has(.outside) > #anchor:has(.inside){color:green}\
+        .owner:has(.inside) > #anchor:has(.outside){color:red}\
+        .owner > .before + #anchor:has(.inside){background-color:blue}\
+        .missing #anchor:has(.inside){color:red}\
+        .owner #anchor:has(.inside):has(.missing){color:red}\
+        .owner #anchor:has(.inside:nth-child(1)){border-top:3px solid black}\
+        </style><main class=owner><span class=outside></span><p class=before></p>\
+        <section id=anchor><span class=inside>Inside</span></section></main>", 400.0);
+    let anchor = doc.get_node(doc.get_element_by_id("anchor").unwrap()).unwrap();
+    assert_eq!(anchor.style.color, webcore::types::Color::rgb(0, 128, 0));
+    assert_eq!(anchor.style.background_color, webcore::types::Color::rgb(0, 0, 255));
+}
+
+#[test]
+fn filtered_nth_uses_shared_attribute_structural_and_complex_matching() {
+    let doc = parse_html("<section class=row><p id=one class=pick data-on></p>Text<span id=two class=pick data-on></span><p id=excluded></p><label id=three data-on></label><p id=four class=pick data-on></p></section>");
+    for (selector, expected) in [
+        ("span:nth-child(2 of [data-on])", "two"),
+        ("label:nth-last-child(2 of [data-on])", "three"),
+        ("label:nth-child(2 of :not(.pick))", "three"),
+        ("p:nth-child(2 of :nth-child(odd))", "excluded"),
+        ("p:nth-child(2 of :nth-last-child(odd))", "excluded"),
+        ("span:nth-last-child(2 of :nth-of-type(1))", "two"),
+        ("p:nth-child(3 of .row > .pick)", "four"),
+        ("p:nth-child(2 of .pick + *)", "excluded"),
+        ("p:nth-last-child(1 of .pick ~ *)", "four"),
+        ("span:nth-child(2 of :is([data-on],label))", "two"),
+        ("p:nth-child(2 of :nth-child(2 of .pick,label),#excluded)", "excluded"),
+    ] {
+        assert!(parse_selector(selector).valid, "{selector}");
+        assert_eq!(doc.query_selector_all(selector), vec![doc.get_element_by_id(expected).unwrap()], "{selector}");
+    }
+    let doc = webcore::load_html("<style>span:nth-child(2 of [data-on]){color:green}p:nth-child(2 of :nth-last-child(odd)){color:green}</style><section><p data-on></p><span id=two data-on>Second</span><p id=excluded>Third</p><label data-on></label><p data-on></p></section>", 400.0);
+    for id in ["two", "excluded"] {
+        let node = doc.get_element_by_id(id).unwrap();
+        assert_eq!(doc.get_node(node).unwrap().style.color, webcore::types::Color::rgb(0, 128, 0), "{id}");
+    }
+}
+
+#[test]
+fn filtered_nth_keeps_live_control_state_and_ancestor_positions() {
+    let mut doc = parse_html("<section><input id=first type=checkbox checked><input id=second type=checkbox><input id=third type=checkbox checked></section>");
+    let first = doc.get_element_by_id("first").unwrap();
+    let second = doc.get_element_by_id("second").unwrap();
+    let third = doc.get_element_by_id("third").unwrap();
+    assert_eq!(doc.query_selector_all("input:nth-child(2 of :checked)"), vec![third]);
+    doc.set_checked(second, true);
+    doc.set_checked(first, false);
+    assert_eq!(doc.query_selector_all("input:nth-child(1 of :checked)"), vec![second]);
+    assert_eq!(doc.query_selector_all("input:nth-last-child(1 of :checked)"), vec![third]);
+    let html = "<style>section:nth-child(2 of [data-row]) > span{color:green}</style><main><section data-row><span></span></section>Text<section><span></span></section><section data-row><span id=target>Target</span></section></main>";
+    let doc = webcore::load_html(html, 400.0);
+    let target = doc.get_element_by_id("target").unwrap();
+    assert_eq!(doc.query_selector_all("section:nth-child(2 of [data-row]) > span"), vec![target]);
+    assert_eq!(doc.get_node(target).unwrap().style.color, webcore::types::Color::rgb(0, 128, 0));
+}
+
+#[test]
+fn post_layout_queries_keep_logical_sibling_and_type_positions() {
+    let html = "<section class=row><p id=one class=pick data-on>First</p>Text<span id=two class=pick data-on>Second</span><p id=excluded>Third</p><label id=three data-on>Fourth</label><p id=four class=pick data-on>Fifth</p></section>";
+    let parsed = parse_html(html);
+    let laid_out = webcore::load_html(html, 400.0);
+    for selector in [
+        ".row > *", "span:nth-child(2)", "label:nth-last-child(2)",
+        "p:nth-of-type(2)", "p:nth-last-of-type(2)",
+        "p + span", "span + p", "span ~ label", "label + p",
+        "span:nth-child(2 of [data-on])", "label:nth-last-child(2 of [data-on])",
+        "p:nth-child(2 of :nth-child(odd))", "p:nth-child(2 of .pick + *)",
+    ] {
+        let ids = |doc: &webcore::types::Document| doc.query_selector_all(selector).into_iter()
+            .map(|id| doc.get_node(id).unwrap().attributes.get("id").cloned().unwrap_or_default())
+            .collect::<Vec<_>>();
+        assert_eq!(ids(&laid_out), ids(&parsed), "{selector}");
+    }
+}
+
+#[test]
+fn has_descendants_keep_structural_and_filtered_positions_after_layout() {
+    let html = "<main id=anchor><section><p>First</p>Text<span data-on>Second</span><p data-on>Third</p></section></main>";
+    for doc in [parse_html(html), webcore::load_html(html, 400.0)] {
+        let anchor = doc.get_element_by_id("anchor").unwrap();
+        for selector in ["main:has(span:nth-child(2))", "main:has(p:nth-of-type(2))",
+            "main:has(> section > p:nth-last-child(1))",
+            "main:has(p:nth-child(2 of [data-on]))", "main:has(span + p)"] {
+            assert_eq!(doc.query_selector_all(selector), vec![anchor], "{selector}");
+        }
+        assert!(doc.query_selector_all("main:has(span:first-child)").is_empty());
+    }
+}
+
+#[test]
+fn has_sibling_chains_preserve_anchor_and_real_positions() {
+    let html = "<section><p id=anchor></p>Text<div class=next><em id=nested>Nested</em></div><p class=after data-on>After</p><p class=last data-on>Last</p></section>";
+    for doc in [parse_html(html), webcore::load_html(html, 400.0)] {
+        let anchor = doc.get_element_by_id("anchor").unwrap();
+        for selector in ["#anchor:has(+ .next)", "#anchor:has(+ .next > em)",
+            "#anchor:has(+ .next + .after)", "#anchor:has(~ p:nth-child(4))",
+            "#anchor:has(~ p:nth-last-child(1))", "#anchor:has(~ p:nth-child(2 of [data-on]))"] {
+            assert_eq!(doc.query_selector_all(selector), vec![anchor], "{selector}");
+        }
+        for selector in ["#anchor:has(+ em)", "#anchor:has(~ em)",
+            "#anchor:has(+ .after)", "#anchor:has(+ .next > strong)",
+            "#anchor:has(~ p:first-child)", "#anchor:has(+ .next + .last)"] {
+            assert!(doc.query_selector_all(selector).is_empty(), "{selector}");
+        }
+    }
+    let doc = webcore::load_html("<style>#anchor:has(+ .next + .after){color:green}#anchor:has(+ em){color:red}</style><section><p id=anchor>Anchor</p><div class=next><em>Nested</em></div><p class=after>After</p></section>", 400.0);
+    assert_eq!(doc.get_node(doc.get_element_by_id("anchor").unwrap()).unwrap().style.color,
+        webcore::types::Color::rgb(0, 128, 0));
+}
+
+#[test]
+fn ancestor_has_preserves_following_sibling_nodes() {
+    let html = "<main><section class=card><em id=target>Target</em></section>Text<section class=card data-on><span></span></section><section class=last></section></main>";
+    for doc in [parse_html(html), webcore::load_html(html, 400.0)] {
+        let target = doc.get_element_by_id("target").unwrap();
+        for selector in [".card:has(+ .card) > em", ".card:has(+ .card) em",
+            ".card:has(~ .last) em", ".card:has(+ section:nth-child(2 of .card)) em",
+            ".card:has(+ section:nth-child(2 of main > .card)) em"] {
+            assert_eq!(doc.query_selector_all(selector), vec![target], "{selector}");
+        }
+        assert!(doc.query_selector_all(".card:has(+ .last) em").is_empty());
+    }
+    let doc = webcore::load_html("<style>.card:has(+ .card) > em{color:green}</style><main><section class=card><em id=target>Target</em></section><section class=card></section></main>", 400.0);
+    assert_eq!(doc.get_node(doc.get_element_by_id("target").unwrap()).unwrap().style.color,
+        webcore::types::Color::rgb(0, 128, 0));
+}
+
+#[test]
+fn ancestor_has_forward_dependency_keeps_wrapped_and_descendant_matches() {
+    let html = "<style>.card:is(:has(+ .next)) > em{color:green}.card:has(.a + .b) em{background-color:blue}</style><main><section class=card><span class=a></span>Text<span class=b></span><em id=target>Target</em></section>Text<section class=next></section><section class=last></section></main>";
+    for doc in [parse_html(html), webcore::load_html(html, 400.0)] {
+        let target = doc.get_element_by_id("target").unwrap();
+        for relation in [" > em", " em"] {
+            for anchor in [
+                ".card:not(:not(:has(+ .next)))",
+                ".card:is(.missing,:has(+ .next))",
+                ".card:where(:has(~ .last))",
+                ".card:nth-child(1 of :has(+ .next))",
+                ".card:nth-last-child(2 of :where(:has(~ .last)))",
+                ".card:has(.missing,+ .next)",
+                ".card:has(> .missing,~ .last)",
+                ".card:has(.a + .b)",
+                ".card:not(:has(.b + .a))",
+                ".card:where(:has(> .a + .b))",
+            ] {
+                let selector = format!("{anchor}{relation}");
+                assert!(parse_selector(&selector).valid, "{selector}");
+                assert_eq!(doc.query_selector_all(&selector), vec![target], "{selector}");
+            }
+            for anchor in [
+                ".card:not(:has(+ .next))",
+                ".card:is(:has(+ .last))",
+                ".card:where(:has(~ .missing))",
+                ".card:nth-child(1 of :has(+ .last))",
+                ".card:nth-last-child(1 of :where(:has(~ .last)))",
+                ".card:has(.missing,+ .last)",
+                ".card:has(.b + .a)",
+            ] {
+                let selector = format!("{anchor}{relation}");
+                assert!(parse_selector(&selector).valid, "{selector}");
+                assert!(doc.query_selector_all(&selector).is_empty(), "{selector}");
+            }
+        }
+    }
+    let doc = webcore::load_html(html, 400.0);
+    let target = doc.get_node(doc.get_element_by_id("target").unwrap()).unwrap();
+    assert_eq!(target.style.color, webcore::types::Color::rgb(0, 128, 0));
+    assert_eq!(target.style.background_color, webcore::types::Color::rgb(0, 0, 255));
+}
+
+#[test]
+fn ancestor_has_forward_dependency_keeps_independent_cascade_matches() {
+    let body = "<main><section class=card><span class=a></span>Text<span class=b></span><em id=target>Target</em></section>Text<section class=next></section><section class=last></section></main>";
+    for relation in [" > em", " em"] {
+        for (anchor, matches) in [
+            (".card:not(:not(:has(+ .next)))", true),
+            (".card:is(.missing,:has(+ .next))", true),
+            (".card:where(:has(~ .last))", true),
+            (".card:nth-child(1 of :has(+ .next))", true),
+            (".card:nth-last-child(2 of :where(:has(~ .last)))", true),
+            (".card:has(.missing,+ .next)", true),
+            (".card:has(> .missing,~ .last)", true),
+            (".card:has(.a + .b)", true),
+            (".card:not(:has(.b + .a))", true),
+            (".card:where(:has(> .a + .b))", true),
+            (".card:not(:has(+ .next))", false),
+            (".card:is(:has(+ .last))", false),
+            (".card:where(:has(~ .missing))", false),
+            (".card:nth-child(1 of :has(+ .last))", false),
+            (".card:nth-last-child(1 of :where(:has(~ .last)))", false),
+            (".card:has(.missing,+ .last)", false),
+            (".card:has(.b + .a)", false),
+        ] {
+            let selector = format!("{anchor}{relation}");
+            assert!(parse_selector(&selector).valid, "{selector}");
+            let html = format!("<style>#target{{color:red}}{selector}{{color:green!important}}</style>{body}");
+            let doc = webcore::load_html(&html, 400.0);
+            let target = doc.get_node(doc.get_element_by_id("target").unwrap()).unwrap();
+            let expected = if matches {
+                webcore::types::Color::rgb(0, 128, 0)
+            } else {
+                webcore::types::Color::rgb(255, 0, 0)
+            };
+            assert_eq!(target.style.color, expected, "{selector}");
+        }
+    }
+}
+
+#[test]
+fn container_rules_use_element_only_filtered_sibling_positions() {
+    let doc = webcore::load_html("<style>main{container-type:inline-size}@container (min-width:1px){span:nth-child(2 of [data-on]){color:green}label:nth-last-child(2 of [data-on]){color:green}}</style><main><section><p data-on></p>Text<span id=two data-on>Second</span><p></p><label id=three data-on>Third</label><p data-on></p></section></main>", 400.0);
+    for id in ["two", "three"] {
+        let node = doc.get_element_by_id(id).unwrap();
+        let parent = doc.get_node(doc.parent_node(node)).unwrap();
+        assert!(doc.stylesheet.has_sibling_sensitive_rules);
+        assert_eq!(doc.get_node(node).unwrap().style.color, webcore::types::Color::rgb(0, 128, 0), "{id}: siblings {:?}",
+            parent.children.iter().map(|child| (&child.tag, child.node_id)).collect::<Vec<_>>());
+    }
+}
+
+#[test]
+fn filtered_nth_compiles_real_selector_lists_once() {
+    let doc = parse_html("<section><p id=one class=pick></p><span id=two class=pick></span><p id=excluded></p><label id=three></label><p id=four class=pick></p></section>");
+    for (source, expected) in [
+        ("span:nth-child(2 of .pick,label)", "two"),
+        ("label:nth-last-child(2 of .pick,label)", "three"),
+        ("p:nth-child(4 of .pick,label)", "four"),
+    ] {
+        let selector = parse_selector(source);
+        assert!(selector.valid, "{source}");
+        assert!(selector.parts.iter().any(|part| matches!(part,
+            SelectorPart::NthFiltered { selectors, .. } if selectors.len() == 2)));
+        let found = doc.query_selector_all(source);
+        assert_eq!(found, vec![doc.get_element_by_id(expected).unwrap()], "{source}");
+        let serialized = webcore::html::serializer::serialize_selector(&selector);
+        assert_eq!(doc.query_selector_all(&serialized), found, "{serialized}");
+        assert_eq!(parse_selector(&serialized).specificity(), selector.specificity());
+    }
+    for source in ["p:nth-child(2 of .pick,)", "p:nth-child(2 of ,label)",
+        "p:nth-child(2 of .pick,:unknown)", "p:nth-child(2 of ::before)"] {
+        assert!(!parse_selector(source).valid, "{source}");
+    }
+    let doc = webcore::load_html("<style>span:nth-child(2 of .pick,label){color:green}</style><section><p class=pick></p><span id=two class=pick>Second</span><label></label></section>", 400.0);
+    let node = doc.get_element_by_id("two").unwrap();
+    assert_eq!(doc.get_node(node).unwrap().style.color, webcore::types::Color::rgb(0, 128, 0));
+    let hovered = parse_selector("p:nth-child(1 of :hover,.pick)");
+    assert!(hovered.has_hover);
+    assert!(!hovered.is_simple);
+    let negated = parse_selector("p:nth-last-child(1 of :not(:hover),.pick)");
+    assert!(negated.has_negated_hover);
+    let mut sheet = webcore::css::Stylesheet::default();
+    sheet.parse_and_add_author("p:nth-child(1 of :hover,.pick){color:green}");
+    sheet.rebuild_index();
+    assert!(sheet.has_sibling_sensitive_rules);
+}
+
+#[test]
+fn selector_lists_preserve_escaped_commas_and_string_brackets() {
+    let doc = parse_html("<section><p id=comma class='a,b'></p><p id=bracket data-label=']'></p><p id=plain class=plain></p></section>");
+    for selector in [r":is(.a\,b,.plain)", r":where(.a\,b,.plain)"] {
+        let parsed = parse_selector(selector);
+        assert!(parsed.valid, "{selector}");
+        assert_eq!(doc.query_selector_all(selector).len(), 2, "{selector}");
+    }
+    let selector = r#":is([data-label="]"],.plain)"#;
+    assert!(parse_selector(selector).valid);
+    assert_eq!(doc.query_selector_all(selector).len(), 2);
+    let doc = webcore::load_html(r#"<style>.a\,b, [data-label="]"], .plain { color: green; }</style><section><p id=comma class='a,b'></p><p id=bracket data-label=']'></p><p id=plain class=plain></p></section>"#, 400.0);
+    for id in ["comma", "bracket", "plain"] {
+        let node = doc.get_element_by_id(id).unwrap();
+        assert_eq!(doc.get_node(node).unwrap().style.color, webcore::types::Color::rgb(0, 128, 0), "{id}");
+    }
+}
+
+#[test]
+fn nth_specificity_includes_filter_not_only_matching_branch() {
+    for (selector, specificity) in [
+        ("li:nth-child(2 of .pick)", 21),
+        ("li:nth-last-child(2 of #pick)", 111),
+        ("li:nth-child(2 of :is(.pick,#absent))", 111),
+        ("li:nth-child(2 of :where(#pick))", 11),
+        (r"li:nth-child(2 \6f f .pick)", 21),
+    ] {
+        let parsed = parse_selector(selector);
+        assert!(parsed.valid, "{selector}");
+        assert_eq!(parsed.specificity(), specificity, "{selector}");
+    }
+}
+
+#[test]
+fn filtered_nth_specificity_controls_the_real_cascade() {
+    for (filter, expected) in [
+        (".pick", webcore::types::Color::rgb(0, 128, 0)),
+        (":is(.pick,#absent)", webcore::types::Color::rgb(0, 128, 0)),
+        (":where(.pick)", webcore::types::Color::rgb(255, 0, 0)),
+    ] {
+        let doc = webcore::load_html(&format!("<style>p:nth-child(1 of {filter}){{color:green}}.pick.pick{{color:red}}</style><section><p id=target class=pick>Target</p></section>"), 400.0);
+        let id = doc.get_element_by_id("target").unwrap();
+        assert_eq!(doc.get_node(id).unwrap().style.color, expected, "{filter}");
+    }
+}
+
+#[test]
+fn nth_formula_validation_preserves_token_boundaries() {
+    for formula in ["odd", "EVEN", "2N+1", "+n - 2", "-n- 3", "2n - 1", r"2\6e +1", r"\6e + 2"] {
+        assert!(parse_selector(&format!("p:nth-child({formula})")).valid, "{formula}");
+    }
+    for formula in ["2 n", "+ n", "+ 2n", "2n + -1", "2n bogus", "2n+", "2.0n", "2e0n", "n 2", "n--2", "n- +2"] {
+        assert!(!parse_selector(&format!("p:nth-child({formula})")).valid, "{formula}");
+        let css = format!("@supports selector(p:nth-child({formula})) {{ p {{ color: red; }} }}");
+        assert!(webcore::css::parse_stylesheet(&css).unwrap_or_default().is_empty(), "{formula}");
+    }
+    assert!(!parse_selector("p:nth-of-type(2 of .pick)").valid);
+    for selector in ["p:nth-child", "p:nth-last-child", "p:nth-of-type", "p:nth-last-of-type"] {
+        assert!(!parse_selector(selector).valid, "{selector}");
+    }
+    let css = "@supports selector(p:nth-child(2 of :is(p,:unknown))) { p { color: red; } }";
+    assert!(webcore::css::parse_stylesheet(css).unwrap_or_default().is_empty());
+}
+
+#[test]
+fn nth_formula_matching_handles_escapes_signs_and_large_offsets() {
+    let doc = parse_html("<section><p></p><p></p><p></p><p></p><p></p></section>");
+    for (formula, count) in [
+        ("ODD", 3), ("2N + 1", 3), ("-n + 3", 3), ("n- 3", 5),
+        (r"2\6e +1", 3), (r"\6e - 2", 5), ("0n+2", 1),
+        ("2147483648n-2147483646", 1), ("-9223372036854775808n+3", 1),
+    ] {
+        assert_eq!(doc.query_selector_all(&format!("p:nth-child({formula})")).len(), count, "{formula}");
+    }
+}
+
+#[test]
+fn compiled_nth_variants_keep_positions_and_cssom_roundtrips() {
+    let doc = parse_html("<section><p id=one></p>Text<p id=two></p><label id=label></label><p id=three></p><span id=last></span></section>");
+    for (source, expected) in [
+        ("p:nth-child(2)", "two"),
+        ("p:nth-last-child(2)", "three"),
+        ("p:nth-of-type(2)", "two"),
+        ("p:nth-last-of-type(2)", "two"),
+        ("p:nth-last-of-type(2) + label", "label"),
+        ("p:nth-last-child(4) + label", "label"),
+        ("p:nth-of-type(2) ~ span", "last"),
+        ("p:nth-last-of-type(1) + span", "last"),
+    ] {
+        let parsed = parse_selector(source);
+        assert!(parsed.valid, "{source}");
+        assert!(parsed.parts.iter().any(|part| matches!(part, SelectorPart::Nth { .. })), "{source}");
+        assert!(!parsed.is_simple, "{source}");
+        let result = doc.query_selector_all(source);
+        assert_eq!(result, vec![doc.get_element_by_id(expected).unwrap()], "{source}");
+        let serialized = webcore::html::serializer::serialize_selector(&parsed);
+        assert_eq!(doc.query_selector_all(&serialized), result, "{serialized}");
+        assert_eq!(parse_selector(&serialized).specificity(), parsed.specificity());
+    }
+    let doc = webcore::load_html("<style>p:nth-last-of-type(2) + label { color: green; } p:nth-last-of-type(1) + span { color: green; }</style><section><p></p><p></p><label id=label></label><p></p><span id=last></span></section>", 400.0);
+    for id in ["label", "last"] {
+        let node = doc.get_element_by_id(id).unwrap();
+        assert_eq!(doc.get_node(node).unwrap().style.color, webcore::types::Color::rgb(0, 128, 0), "{id}");
+    }
+}
+
+#[test]
+fn compiled_nth_keeps_nested_sibling_invalidation_metadata() {
+    for selector in [
+        "p:nth-child(2)", "p:nth-last-child(2)", "p:nth-of-type(2)",
+        "p:nth-last-of-type(2)", "p:is(:nth-child(2))",
+        "p:where(:nth-of-type(2))", "p:not(:nth-last-child(2))",
+        "section:has(p:nth-child(2))",
+    ] {
+        let mut sheet = webcore::css::Stylesheet::default();
+        sheet.parse_and_add_author(&format!("{selector} {{ color: green; }}"));
+        sheet.rebuild_index();
+        assert!(sheet.has_sibling_sensitive_rules, "{selector}");
+    }
+}
+
+#[test]
+fn nth_filtered_keyword_is_decoded_without_merging_selector_tokens() {
+    let doc = parse_html("<section><p class='pick'></p><p></p><p class='pick'></p><p class='pick'></p></section>");
+    for selector in [
+        r"p:nth-child(2 \6f f .pick)",
+        r"p:nth-last-child(2 o\66 .pick)",
+        "p:nth-child(2 OF.pick)",
+    ] {
+        assert!(parse_selector(selector).valid, "{selector}");
+        assert_eq!(doc.query_selector_all(selector).len(), 1, "{selector}");
+    }
+    for selector in ["p:nth-child(2 .of)", "p:nth-child(2 of)", "p:nth-child(2 of .pick[)"] {
+        assert!(!parse_selector(selector).valid, "{selector}");
+    }
+}
 
 // ─── Helper: find a box in the tree matching a predicate ─────────────────────
 
@@ -48,6 +472,7 @@ fn ancestor_info(
         type_sibling_count: sibling_count,
         node_id: b.node_id,
         auto_direction: None,
+        siblings: Default::default(),
         prev_siblings: Vec::new().into(),
     }
 }
@@ -423,61 +848,44 @@ fn last_child_parsing() {
     );
 }
 
-// Skipped: NthChildParsing — C++ checks pc.a == 2 and pc.b == 1 from a parsed struct.
-// In Rust, nth-child is stored as PseudoClass("nth-child(2n+1)") — no separate a/b fields.
-// We verify only that the string is stored correctly.
 #[test]
-fn nth_child_parsing_string() {
+fn nth_child_parsing_coefficients() {
     let sel = parse_selector("li:nth-child(2n+1)");
     let found = sel
         .parts
         .iter()
-        .any(|p| matches!(p, SelectorPart::PseudoClass(name) if name.starts_with("nth-child")));
-    assert!(
-        found,
-        "li:nth-child(2n+1) should store a PseudoClass containing \"nth-child\""
-    );
+        .any(|p| matches!(p, SelectorPart::Nth { a: 2, b: 1, from_end: false, of_type: false }));
+    assert!(found);
 }
 
-// Skipped: NthChildOdd, NthChildEven, NthChildSimpleNumber — check numeric a/b fields
-// not available in the Rust API. String storage is verified below.
 #[test]
-fn nth_child_odd_string() {
+fn nth_child_odd_coefficients() {
     let sel = parse_selector("li:nth-child(odd)");
     let found = sel
         .parts
         .iter()
-        .any(|p| matches!(p, SelectorPart::PseudoClass(name) if name.contains("nth-child")));
-    assert!(
-        found,
-        "li:nth-child(odd) should store a PseudoClass containing \"nth-child\""
-    );
+        .any(|p| matches!(p, SelectorPart::Nth { a: 2, b: 1, from_end: false, of_type: false }));
+    assert!(found);
 }
 
 #[test]
-fn nth_child_even_string() {
+fn nth_child_even_coefficients() {
     let sel = parse_selector("li:nth-child(even)");
     let found = sel
         .parts
         .iter()
-        .any(|p| matches!(p, SelectorPart::PseudoClass(name) if name.contains("nth-child")));
-    assert!(
-        found,
-        "li:nth-child(even) should store a PseudoClass containing \"nth-child\""
-    );
+        .any(|p| matches!(p, SelectorPart::Nth { a: 2, b: 0, from_end: false, of_type: false }));
+    assert!(found);
 }
 
 #[test]
-fn nth_child_simple_number_string() {
+fn nth_child_simple_number_coefficients() {
     let sel = parse_selector("li:nth-child(3)");
     let found = sel
         .parts
         .iter()
-        .any(|p| matches!(p, SelectorPart::PseudoClass(name) if name.contains("nth-child")));
-    assert!(
-        found,
-        "li:nth-child(3) should store a PseudoClass containing \"nth-child\""
-    );
+        .any(|p| matches!(p, SelectorPart::Nth { a: 0, b: 3, from_end: false, of_type: false }));
+    assert!(found);
 }
 
 #[test]

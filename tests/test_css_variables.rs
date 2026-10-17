@@ -643,17 +643,17 @@ fn var_html_class_selector() {
 // ╚══════════════════════════════════════════════════════════════╝
 
 #[test]
-fn var_empty_value_uses_fallback() {
+fn var_empty_value_is_valid_and_does_not_use_fallback() {
     let doc = load_html(
         concat!(
-            "<style>:root { --empty: ; } p { color: var(--empty, #00ff00); }</style>",
-            "<p id='t'>Fallback</p>",
+            "<style>:root { --empty: ; } body { color: #123456; } p { color: var(--empty, #00ff00); }</style>",
+            "<p id='t'>Inherited</p>",
         ),
         800.0,
     );
     let t = by_id(&doc.root, "t").unwrap();
-    // Empty var should trigger fallback
-    assert_eq!(t.style.color.g, 255, "empty var should use fallback green");
+    // An empty custom property is valid; the substituted color is not.
+    assert_eq!(t.style.color, webcore::types::Color::rgb(0x12, 0x34, 0x56));
 }
 
 #[test]
