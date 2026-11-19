@@ -25,7 +25,10 @@ pub(crate) fn parse_viewbox_value(val: Option<&str>) -> Option<(u32, u32)> {
         .filter(|s| !s.is_empty())
         .filter_map(|s| s.parse().ok())
         .collect();
-    if parts.len() >= 4 {
+    // SVG 2 §8.6: a negative width or height is an error that makes the
+    // attribute ignored, as `geometry::parse_view_box` reads it (WPT svg
+    // `viewBox-baseVal-change-invalid`).
+    if parts.len() >= 4 && parts[2] >= 0.0 && parts[3] >= 0.0 {
         Some((parts[2].round() as u32, parts[3].round() as u32))
     } else {
         None
@@ -77,6 +80,69 @@ pub(crate) fn build_inline_svg_source_from_node(node: &WebCore) -> InlineSvgSour
         .map(serialize_svg_dom_node)
         .collect::<String>();
     build_inline_svg_source(&node.attributes, &body)
+}
+
+/// Rebuild an inline `<svg>` root's native tree from its DOM children after
+/// script insertions or removals, and rebind the tree path of every element
+/// child (paths count element children only, as in the native tree).
+pub(crate) fn rebuild_inline_svg_document(node: &mut WebCore) {
+    let source = build_inline_svg_source_from_node(node);
+    let Ok(document) = super::parse_svg_document(&source.markup) else { return; };
+    fn bind(children: &mut [WebCore], native: &super::SvgNode, path: &mut Vec<usize>) {
+        let mut natives = native.children.iter();
+        let mut index = 0;
+        for child in children.iter_mut() {
+            if !child.is_element() { continue; }
+            match natives.next() {
+                Some(native_child) => {
+                    path.push(index);
+                    if child.svg_tree_path.as_ref() != Some(path) {
+                        child.svg_tree_path = Some(path.clone());
+                    }
+                    bind(&mut child.children, native_child, path);
+                    path.pop();
+                    index += 1;
+                }
+                None => clear(child),
+            }
+        }
+    }
+    fn clear(node: &mut WebCore) {
+        node.svg_tree_path = None;
+        for child in &mut node.children { clear(child); }
+    }
+    bind(&mut node.children, &document.root, &mut Vec::new());
+    let mut document = document;
+    // Wrapped text lines stay until the next layout rebuilds them.
+    if let Some(old) = node.svg_document.as_deref_mut() {
+        document.text_lines = old.text_lines.clone();
+        document.current_view = old.current_view;
+        document.quirks = old.quirks;
+        document.timing_sample = std::mem::take(&mut old.timing_sample);
+    }
+    node.svg_document = Some(Box::new(document));
+    node.svg_viewbox_w = source.viewbox_w;
+    node.svg_viewbox_h = source.viewbox_h;
+}
+
+/// Re-derive the state an inline `<svg>` owner caches from its SVG tree's
+/// attributes at parse time, as `build_inline_svg_source` derives it, after
+/// a script changed one (`sync_svg_attribute`). Only the root's `viewBox`
+/// size is cached on the owner (`svg_viewbox_w`/`_h`, the intrinsic ratio);
+/// nested `<svg>`, `<symbol>`, `<marker>` and `<pattern>` viewBoxes,
+/// `preserveAspectRatio` and the rest are read from the tree at paint time,
+/// and the root's `width`/`height` reach its style through the cascade's
+/// presentation hints. A stale size painted a live `viewBox` change wrong
+/// (WPT svg `viewBox-baseVal-change-invalid`).
+pub(crate) fn rederive_cached_svg_state(owner: &mut WebCore) {
+    let Some(document) = owner.svg_document.as_deref() else { return; };
+    let (w, h) = parse_viewbox_value(document.root.attr_ascii_case_insensitive("viewBox"))
+        .map_or((0.0, 0.0), |(w, h)| (w as f32, h as f32));
+    if (owner.svg_viewbox_w, owner.svg_viewbox_h) != (w, h) {
+        (owner.svg_viewbox_w, owner.svg_viewbox_h) = (w, h);
+        owner.layout.layout_dirty = true;
+        owner.layout.intrinsic_dirty = true;
+    }
 }
 
 fn serialize_svg_dom_node(node: &WebCore) -> String {
@@ -219,12 +285,12 @@ mod tests {
         for (units, x2) in [("userSpaceOnUse", "20"), ("objectBoundingBox", "1")] {
             let markup = format!(r##"<svg width="20" height="10" viewBox="0 0 20 10" preserveAspectRatio="none"><defs><linearGradient id="g" gradientUnits="{units}" gradientTransform="translate(0 0)" spreadMethod="pad" x1="0" y1="0" x2="{x2}" y2="0"><stop stop-color="red"/><stop offset="1" stop-color="blue"/></linearGradient></defs><rect width="20" height="10" fill="url(#g)"/></svg>"##);
             let static_doc = crate::parse_html(&markup);
-            let native = find_svg(&static_doc.root).unwrap().svg_document.as_ref().unwrap();
+            let native = find_svg(&static_doc.root).unwrap().svg_document.as_deref().unwrap();
             let expected = raster(native, 20, 10);
             for chunk_size in [1, 7, markup.len()] {
                 let frame = streamed_svg(&markup, chunk_size);
                 let svg = find_svg(&frame.doc.root).unwrap();
-                let streamed = svg.svg_document.as_ref().unwrap();
+                let streamed = svg.svg_document.as_deref().unwrap();
                 assert_eq!(streamed.root.attr("viewBox"), Some("0 0 20 10"));
                 assert_eq!(streamed.root.attr("preserveAspectRatio"), Some("none"));
                 let gradient = &streamed.root.children[0].children[0];
@@ -265,7 +331,7 @@ mod tests {
         let expected = raster(&parse_svg_document(markup).unwrap(), 20, 20);
         let frame = streamed_svg(markup, 11);
         let svg = find_svg(&frame.doc.root).unwrap();
-        let actual = raster(svg.svg_document.as_ref().unwrap(), 20, 20);
+        let actual = raster(svg.svg_document.as_deref().unwrap(), 20, 20);
         assert_eq!(actual, expected);
         let left = (10 * 20) * 4;
         let right = (10 * 20 + 19) * 4;

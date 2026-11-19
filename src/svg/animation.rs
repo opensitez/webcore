@@ -573,8 +573,8 @@ fn parse_animate_motion_rotate(raw: &str) -> Option<SvgAnimateMotionRotate> {
     }
 }
 
-pub(crate) fn tick_svg_animations(root: &mut WebCore, now: std::time::Instant) -> bool {
-    tick_svg_animations_with_damage(root, now).0
+pub(crate) fn tick_svg_animations(doc: &mut crate::Document, now: std::time::Instant) -> bool {
+    tick_svg_document_animations_in_band(doc, now, None).0
 }
 
 pub(crate) fn tick_svg_animations_with_damage(
@@ -590,9 +590,433 @@ pub(crate) fn tick_svg_animations_in_band(
     now: std::time::Instant,
     paint_band: Option<crate::types::Rect>,
 ) -> (bool, bool, Vec<crate::types::Rect>) {
+    tick_svg_animation_sample(root, now, paint_band, &mut None)
+}
+
+/// Samples a live document timeline and queues trusted timing events after
+/// the sampling traversal. Detached image and snapshot callers use the
+/// paint-only sampler.
+pub(crate) fn tick_svg_document_animations_in_band(
+    doc: &mut crate::Document,
+    now: std::time::Instant,
+    paint_band: Option<crate::types::Rect>,
+) -> (bool, bool, Vec<crate::types::Rect>) {
+    tick_live_svg_animation_sample(doc, now, paint_band, None).0
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SvgTimingEvent {
+    Begin,
+    Repeat(i32),
+    End,
+}
+
+impl SvgTimingEvent {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Begin => "beginEvent",
+            Self::Repeat(_) => "repeatEvent",
+            Self::End => "endEvent",
+        }
+    }
+
+    fn detail(self) -> i32 {
+        match self {
+            Self::Repeat(iteration) => iteration,
+            Self::Begin | Self::End => 0,
+        }
+    }
+}
+
+#[derive(Debug)]
+struct SvgTimingSample {
+    elapsed: f32,
+    paused_at: Option<f32>,
+    observes_inline_timing: bool,
+    inline_deadline: Option<f32>,
+    immediate: Vec<(u32, f32, SvgTimingEvent)>,
+}
+
+/// Live time-event delivery is local to the SVG root's own tree. Parsed
+/// tree equivalence and paint clones do not depend on its history.
+#[derive(Debug, Default)]
+pub(crate) struct SvgTimingSampleSlot(Option<Box<SvgTimingSample>>);
+
+impl Clone for SvgTimingSampleSlot {
+    fn clone(&self) -> Self {
+        Self::default()
+    }
+}
+
+impl PartialEq for SvgTimingSampleSlot {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+
+impl SvgTimingSampleSlot {
+    fn sample_at(&mut self, elapsed: f32) -> &mut SvgTimingSample {
+        self.0.get_or_insert_with(|| Box::new(SvgTimingSample {
+            elapsed, paused_at: None, observes_inline_timing: false,
+            inline_deadline: None, immediate: Vec::new(),
+        }))
+    }
+
+    pub(crate) fn paused_elapsed(&self) -> Option<f32> {
+        self.0.as_deref().and_then(|sample| sample.paused_at)
+    }
+
+    pub(crate) fn pause(&mut self, elapsed: f32) {
+        self.sample_at(elapsed).paused_at.get_or_insert(elapsed);
+    }
+
+    pub(crate) fn clear_pause(&mut self) {
+        if let Some(sample) = self.0.as_deref_mut() {
+            sample.paused_at = None;
+        }
+    }
+
+    pub(crate) fn seek(&mut self, elapsed: f32) {
+        let sample = self.sample_at(elapsed);
+        sample.elapsed = elapsed;
+        if sample.paused_at.is_some() {
+            sample.paused_at = Some(elapsed);
+        }
+        sample.immediate.clear();
+        sample.inline_deadline = sample.observes_inline_timing.then_some(elapsed);
+    }
+
+    pub(crate) fn record_control(&mut self, elapsed: f32, target: u32, ended: bool, began: bool) {
+        let Some(sample) = self.0.as_deref_mut() else {
+            if ended || began { self.seek(elapsed); }
+            return;
+        };
+        sample.inline_deadline = sample.observes_inline_timing.then_some(elapsed);
+        if ended { sample.immediate.push((target, elapsed, SvgTimingEvent::End)); }
+        if began { sample.immediate.push((target, elapsed, SvgTimingEvent::Begin)); }
+    }
+
+    fn advance(&mut self, elapsed: f32, observes_inline_timing: bool, inline_deadline: Option<f32>) {
+        let sample = self.sample_at(elapsed);
+        if elapsed < sample.elapsed { sample.immediate.clear(); }
+        sample.elapsed = elapsed;
+        sample.observes_inline_timing = observes_inline_timing;
+        sample.inline_deadline = inline_deadline;
+        sample.immediate.retain(|(_, instant, _)| *instant > elapsed);
+    }
+}
+
+/// Next native time boundary needed by a current Replay callback.
+#[cfg(any(feature = "replay", test))]
+pub(crate) fn svg_timing_deadline(doc: &crate::Document, observers: &SvgTimingObservers)
+    -> Option<std::time::Instant>
+{
+    let mut next = None;
+    let mut nodes = vec![&doc.root];
+    while let Some(node) = nodes.pop() {
+        if node.has_css_replacement_image() { continue; }
+        nodes.extend(&node.children);
+        // This Replay proxy receives events that reach the realm's Window.
+        // Non-composed timing events in a shadow tree use a different path.
+        let (Some(start), Some(svg)) = (node.svg_animation_start_time, node.svg_document.as_deref())
+        else { continue; };
+        let Some(sample) = svg.timing_sample.0.as_deref().filter(|sample| sample.paused_at.is_none())
+        else { continue; };
+        let registered = if observers.nodes.is_empty() { None } else {
+            registered_svg_timing_deadline(doc, node, svg, sample.elapsed, observers)
+        };
+        let Some(deadline) = sample.inline_deadline.into_iter().chain(registered).min_by(f32::total_cmp)
+            .and_then(|seconds| std::time::Duration::try_from_secs_f32(seconds).ok())
+            .and_then(|offset| start.checked_add(offset))
+        else { continue; };
+        next = Some(next.map_or(deadline, |previous: std::time::Instant| previous.min(deadline)));
+    }
+    next
+}
+
+/// Compute only for currently observed animation targets. Keeping this
+/// query separate from the stored inline deadline makes removal, `once`,
+/// and a new layout path effective before the next scheduled task.
+#[cfg(any(feature = "replay", test))]
+#[inline(never)]
+fn registered_svg_timing_deadline(doc: &crate::Document, owner: &WebCore, svg: &SvgDocument,
+    elapsed: f32, observers: &SvgTimingObservers) -> Option<f32>
+{
+    let mut targets = Vec::new();
+    let mut nodes: Vec<_> = owner.children.iter().collect();
+    while let Some(node) = nodes.pop() {
+        if node.svg_document.is_some() { continue; }
+        nodes.extend(&node.children);
+        if node.node_id == 0 { continue; }
+        let Some(path) = node.svg_tree_path.as_deref() else { continue; };
+        let Some(anim) = node_at_path_ref(&svg.root, path).and_then(|node| node.animation.as_ref())
+        else { continue; };
+        let interest = observers.for_target(doc, node.node_id);
+        if interest.any() { targets.push((path, anim, interest)); }
+    }
+    if targets.is_empty() { return None; }
+    let metadata = collect_animation_metadata::<false>(&svg.root);
+    let mut timing = SvgTimingFrame::new(elapsed, elapsed);
+    for (path, anim, interest) in targets {
+        timing.observe_animation(anim, path, &metadata.animation_defs,
+            &metadata.animation_paths, &owner.svg_animation_controls, interest);
+    }
+    timing.deadline
+}
+
+#[derive(Clone, Copy, Default)]
+struct SvgTimingInterest(u8);
+
+impl SvgTimingInterest {
+    const BEGIN: u8 = 1;
+    const REPEAT: u8 = 2;
+    const END: u8 = 4;
+
+    fn authored(node: &SvgNode) -> Self {
+        let has_handler = |name| node.attr_ascii_case_insensitive(name)
+            .is_some_and(|body| !body.trim().is_empty());
+        let mut mask = 0;
+        if has_handler("onbegin") { mask |= Self::BEGIN; }
+        if has_handler("onrepeat") { mask |= Self::REPEAT; }
+        if has_handler("onend") { mask |= Self::END; }
+        Self(mask)
+    }
+
+    fn any(self) -> bool { self.0 != 0 }
+}
+
+/// The active JS registrations of one Replay realm. Native Window proxy
+/// listeners used for event delivery do not add any entries here.
+#[cfg(any(feature = "replay", test))]
+#[derive(Default)]
+pub(crate) struct SvgTimingObservers {
+    nodes: HashMap<u32, [u8; 2]>,
+    has_capture: bool,
+}
+
+#[cfg(any(feature = "replay", test))]
+impl SvgTimingObservers {
+    pub(crate) fn register(&mut self, target: u32, event: &str, capture: bool) {
+        let bit = match event {
+            "beginEvent" => SvgTimingInterest::BEGIN,
+            "repeatEvent" => SvgTimingInterest::REPEAT,
+            "endEvent" => SvgTimingInterest::END,
+            _ => return,
+        };
+        self.nodes.entry(target).or_default()[usize::from(capture)] |= bit;
+        self.has_capture |= capture;
+    }
+
+    fn for_target(&self, doc: &crate::Document, target: u32) -> SvgTimingInterest {
+        let [bubble, capture] = self.nodes.get(&target).copied().unwrap_or_default();
+        let mut mask = bubble | capture;
+        if self.has_capture {
+            let path = doc.input_propagation_path(target);
+            if let Some((&(_, host), ancestors)) = path.split_last() {
+                for &(id, ancestor_host) in ancestors {
+                    // SVG time events do not bubble or cross a shadow root.
+                    if (host == 0 || ancestor_host == host) && let Some(&[_, capture]) = self.nodes.get(&id) {
+                        mask |= capture;
+                    }
+                }
+            }
+        }
+        SvgTimingInterest(mask)
+    }
+}
+
+struct SvgTimingBoundary {
+    path: Vec<usize>,
+    elapsed: f32,
+    event: SvgTimingEvent,
+}
+
+struct SvgTimingFrame {
+    previous: f32,
+    elapsed: f32,
+    pending: bool,
+    observes_timing: bool,
+    deadline: Option<f32>,
+    boundaries: Vec<SvgTimingBoundary>,
+}
+
+impl SvgTimingFrame {
+    fn new(previous: f32, elapsed: f32) -> Self {
+        Self { previous, elapsed, pending: false, observes_timing: false,
+            deadline: None, boundaries: Vec::new() }
+    }
+
+    fn record_deadline(&mut self, elapsed: f32) {
+        if elapsed.is_finite() && elapsed > self.elapsed
+            && self.deadline.is_none_or(|previous| elapsed < previous)
+        {
+            self.deadline = Some(elapsed);
+        }
+    }
+
+    fn record(&mut self, path: &[usize], elapsed: f32, event: SvgTimingEvent) {
+        if self.previous < elapsed && elapsed <= self.elapsed {
+            self.boundaries.push(SvgTimingBoundary { path: path.to_vec(), elapsed, event });
+        }
+    }
+
+    fn observe_interval(&mut self, anim: &SvgAnimationElement, path: &[usize], begin: f32, end: f32,
+        interest: SvgTimingInterest)
+    {
+        if begin > self.elapsed {
+            self.pending = true;
+            if interest.any() { self.record_deadline(begin); }
+            return;
+        }
+        self.record(path, begin, SvgTimingEvent::Begin);
+        self.pending |= end.is_finite() && end > self.elapsed;
+        if interest.0 & SvgTimingInterest::END != 0 { self.record_deadline(end); }
+        if let Some(simple) = duration_seconds(anim).filter(|simple| simple.is_finite() && *simple > 0.0) {
+            let repeat_end = (begin + repeated_duration_seconds(anim, simple)).min(end);
+            let simple = f64::from(simple);
+            let begin = f64::from(begin);
+            let first = (((f64::from(self.previous) - begin) / simple).floor() as i64)
+                .max(0).saturating_add(1);
+            let mut iteration = first;
+            loop {
+                let boundary = (begin + simple * iteration as f64) as f32;
+                if boundary >= repeat_end { break; }
+                if boundary > self.elapsed {
+                    self.pending = true;
+                    if interest.0 & SvgTimingInterest::REPEAT != 0 { self.record_deadline(boundary); }
+                    break;
+                }
+                self.record(path, boundary, SvgTimingEvent::Repeat(
+                    i32::try_from(iteration).unwrap_or(i32::MAX)));
+                let Some(next) = iteration.checked_add(1) else { break };
+                iteration = next;
+            }
+        }
+        self.record(path, end, SvgTimingEvent::End);
+    }
+
+    #[inline(never)]
+    fn observe_animation(
+        &mut self,
+        anim: &SvgAnimationElement,
+        path: &[usize],
+        definitions: &HashMap<String, SvgAnimationElement>,
+        paths: &HashMap<String, Vec<usize>>,
+        controls: &[SvgAnimationControl],
+        interest: SvgTimingInterest,
+    ) {
+        self.observes_timing |= interest.any();
+        let mut starts = Vec::new();
+        let accepted = runtime_begin_seconds_with_history(anim, path, self.elapsed, definitions,
+            paths, controls, &mut Vec::new(), Some(&mut starts));
+        let fallback = accepted.is_none().then(|| begin_seconds(anim, definitions)).flatten();
+        starts.dedup_by(|first, second| first == second);
+        let mut starts = starts.into_iter().chain(fallback).peekable();
+        while let Some(begin) = starts.next() {
+            let active = set_active_duration_seconds_for_path(anim, path, begin, definitions, paths, controls);
+            let end = (begin + active).min(starts.peek().copied().unwrap_or(f32::INFINITY));
+            self.observe_interval(anim, path, begin, end, interest);
+        }
+        let started = accepted.or(fallback).is_some_and(|begin| begin <= self.elapsed);
+        if anim.restart != SvgAnimationRestart::Never || !started {
+            let elapsed = self.elapsed;
+            let mut future = anim.begin.iter().filter_map(|time| match time {
+                SvgAnimationTime::Seconds(at) => Some(*at),
+                _ => None,
+            }).chain(controls.iter().filter_map(|(target, kind, at)| {
+                (target.as_slice() == path && kind == "begin").then_some(*at)
+            })).filter(|at| *at > elapsed);
+            if interest.any() {
+                if let Some(next) = future.min_by(f32::total_cmp) {
+                    self.pending = true;
+                    self.record_deadline(next);
+                }
+            } else {
+                self.pending |= future.next().is_some();
+            }
+        }
+    }
+}
+
+#[inline(never)]
+fn append_svg_timing_targets(
+    owner: &WebCore,
+    mut boundaries: Vec<SvgTimingBoundary>,
+    prior: &SvgTimingSampleSlot,
+    targets: &mut Vec<(u32, SvgTimingEvent)>,
+) {
+    if boundaries.is_empty() { return; }
+    let mut projected = HashMap::new();
+    let mut children: Vec<_> = owner.children.iter().rev().collect();
+    while let Some(node) = children.pop() {
+        if node.svg_document.is_some() { continue; }
+        if node.node_id != 0 && let Some(path) = node.svg_tree_path.as_deref() {
+            projected.insert(path, node.node_id);
+        }
+        children.extend(node.children.iter().rev());
+    }
+    boundaries.sort_by(|a, b| a.elapsed.total_cmp(&b.elapsed).then_with(|| a.path.cmp(&b.path)));
+    for boundary in boundaries {
+        let Some(&target) = projected.get(boundary.path.as_slice()) else { continue };
+        if prior.0.as_deref().is_some_and(|sample| sample.immediate.iter().any(|&(id, at, event)|
+            id == target && at == boundary.elapsed && event == boundary.event))
+        {
+            continue;
+        }
+        targets.push((target, boundary.event));
+    }
+}
+
+#[derive(Default)]
+struct LiveSvgSample {
+    initial_begins: Vec<u32>,
+    timing_targets: Vec<(u32, SvgTimingEvent)>,
+    hidden_timing_running: bool,
+    class_dirty: bool,
+    class_timeline: bool,
+    class_overlay: Option<SvgClassOverlay>,
+}
+
+pub(crate) fn sample_svg_classes_for_layout(
+    doc: &mut crate::Document,
+    now: std::time::Instant,
+) -> (bool, SvgClassOverlay, bool) {
+    let (result, overlay, class_timeline) = tick_live_svg_animation_sample(doc, now, None, Some(SvgClassOverlay::new()));
+    (result.0, overlay.unwrap(), class_timeline)
+}
+
+fn tick_live_svg_animation_sample(
+    doc: &mut crate::Document,
+    now: std::time::Instant,
+    paint_band: Option<crate::types::Rect>,
+    class_overlay: Option<SvgClassOverlay>,
+) -> ((bool, bool, Vec<crate::types::Rect>), Option<SvgClassOverlay>, bool) {
+    let mut live = Some(LiveSvgSample { class_overlay, ..Default::default() });
+    let mut result = tick_svg_animation_sample(&mut doc.root, now, paint_band, &mut live);
+    let live = live.unwrap();
+    if live.hidden_timing_running && doc.event_targets.has_svg_timing_listener() {
+        result.1 = true;
+    }
+    doc.style_dirty |= live.class_dirty;
+    for target in live.initial_begins {
+        doc.queue_svg_timing_task(target, SvgTimingEvent::Begin.name(), 0);
+    }
+    for (target, event) in live.timing_targets {
+        doc.queue_svg_timing_task(target, event.name(), event.detail());
+    }
+    (result, live.class_overlay, live.class_timeline)
+}
+
+fn tick_svg_animation_sample(
+    root: &mut WebCore,
+    now: std::time::Instant,
+    paint_band: Option<crate::types::Rect>,
+    live: &mut Option<LiveSvgSample>,
+) -> (bool, bool, Vec<crate::types::Rect>) {
     let mut still_running = false;
     let mut visible_running = false;
     let mut damage = Vec::new();
+    let mut hidden = [false; 2];
     tick_svg_animations_in_node(
         root,
         now,
@@ -600,8 +1024,50 @@ pub(crate) fn tick_svg_animations_in_band(
         &mut still_running,
         &mut visible_running,
         &mut damage,
+        live,
+        &mut hidden,
     );
+    if hidden.iter().any(|flag| *flag) {
+        referencing_svg_damage(root, hidden, &mut visible_running, &mut damage);
+    }
     (still_running, visible_running, damage)
+}
+
+/// An inline `<svg>` root that is not rendered (`display: none`) still runs
+/// its timeline, and `<use>` instances in other roots mirror its animated
+/// elements (SVG 2 §5.6.3): when such a root's sample changed
+/// (`hidden[0]`) or still runs (`hidden[1]`), the roots that reference
+/// another document's element repaint and keep the frame clock going.
+#[inline(never)]
+fn referencing_svg_damage(
+    root: &WebCore,
+    hidden: [bool; 2],
+    visible_running: &mut bool,
+    damage: &mut Vec<crate::types::Rect>,
+) {
+    fn references_elsewhere(node: &SvgNode, own: &std::collections::HashSet<&str>) -> bool {
+        node.reference_href().and_then(|href| href.strip_prefix('#')).is_some_and(|id| !own.contains(id))
+            || node.children.iter().any(|child| references_elsewhere(child, own))
+    }
+    fn ids<'a>(node: &'a SvgNode, out: &mut std::collections::HashSet<&'a str>) {
+        if let Some(id) = node.attr("id") { out.insert(id); }
+        for child in &node.children { ids(child, out); }
+    }
+    let mut nodes = vec![root];
+    while let Some(node) = nodes.pop() {
+        if let Some(doc) = node.svg_document.as_deref().filter(|_| node.tag == "svg") {
+            let mut own = std::collections::HashSet::new();
+            ids(&doc.root, &mut own);
+            if node.style.text.visibility && node.used_display() != crate::types::Display::None
+                && references_elsewhere(&doc.root, &own)
+            {
+                if hidden[0] { damage.push(node.layout.border_rect); }
+                *visible_running |= hidden[1];
+            }
+            continue;
+        }
+        nodes.extend(node.children.iter());
+    }
 }
 
 #[cfg(test)]
@@ -623,6 +1089,14 @@ fn record_svg_visibility_work(index: usize) {
 #[path = "animation_visibility_tests.rs"]
 mod payload_visibility_tests;
 
+/// The current SVG document time, including the held time of a paused
+/// native SVG root. Images have independent animation clocks.
+pub(crate) fn svg_animation_elapsed_at(node: &WebCore, now: std::time::Instant) -> f32 {
+    node.svg_document.as_deref().and_then(|doc| doc.timing_sample.paused_elapsed())
+        .unwrap_or_else(|| node.svg_animation_start_time
+            .map_or(0.0, |start| now.saturating_duration_since(start).as_secs_f32()))
+}
+
 fn tick_svg_animations_in_node(
     node: &mut WebCore,
     now: std::time::Instant,
@@ -630,6 +1104,8 @@ fn tick_svg_animations_in_node(
     still_running: &mut bool,
     visible_running: &mut bool,
     damage: &mut Vec<crate::types::Rect>,
+    live: &mut Option<LiveSvgSample>,
+    hidden: &mut [bool; 2],
 ) {
     #[cfg(test)]
     record_svg_visibility_work(0);
@@ -644,7 +1120,7 @@ fn tick_svg_animations_in_node(
     let visible = has_svg_payload && {
         #[cfg(test)]
         record_svg_visibility_work(1);
-        node.style.visibility
+        node.style.text.visibility
             && {
                 #[cfg(test)]
                 record_svg_visibility_work(2);
@@ -670,31 +1146,94 @@ fn tick_svg_animations_in_node(
             *visible_running |= visible && running;
             if visible && changed { damage.push(node.layout.border_rect); }
         }
-    } else if let Some(doc) = node.svg_document.as_ref() {
+    } else if let Some(doc) = node.svg_document.as_deref() {
         if document_has_svg_animations(&doc) {
-            let start = *node.svg_animation_start_time.get_or_insert(now);
-            let elapsed = now.duration_since(start).as_secs_f32();
+            if node.svg_animation_start_time.is_none()
+                && node.svg_tree_path.is_some()
+                && node.tag == "svg"
+                && let Some(live) = live
+            {
+                initial_svg_begin_targets(node, doc, &mut live.initial_begins);
+            }
+            node.svg_animation_start_time.get_or_insert(now);
+            let elapsed = svg_animation_elapsed_at(node, now);
+            let paused = doc.timing_sample.paused_elapsed().is_some();
             let mut node_running = false;
-            let sampled = sample_svg_animation_overrides_with_controls(
+            let live_root = live.is_some() && node.tag == "svg" && node.svg_tree_path.is_some();
+            let mut timing = live_root.then(|| {
+                let previous = doc.timing_sample.0.as_deref().map_or(elapsed, |sample| sample.elapsed);
+                SvgTimingFrame::new(previous.min(elapsed), elapsed)
+            });
+            let sampled = sample_svg_animation_frame(
                 doc,
                 elapsed,
                 &node.svg_animation_controls,
                 &mut node_running,
+                &mut timing,
             );
+            node_running &= !paused;
             *still_running |= node_running;
             *visible_running |= visible && node_running;
+            // A hidden root's elements may still show through `<use>` in
+            // another root (`referencing_svg_damage`).
+            // Only an unrendered root: an offscreen one keeps its suspension.
+            let hidden_root = !visible && node.tag == "svg" && !css_replaced
+                && node.used_display() == crate::types::Display::None;
+            hidden[1] |= hidden_root && node_running;
+            if node.tag == "svg" && node.svg_tree_path.is_some() && let Some(live) = live {
+                if (live.class_overlay.is_some() && !live.class_timeline) || (node_running && !visible) {
+                    let class_timeline = has_svg_class_timeline(node);
+                    live.class_timeline |= class_timeline;
+                    // An offscreen class may style a visible node through a
+                    // combinator. Keep ticking until its interval settles.
+                    *visible_running |= class_timeline && node_running;
+                }
+                let previous = &node.svg_animation_overrides;
+                if previous.iter().any(|(_, name, _)| name == "class")
+                    || sampled.iter().any(|(_, name, _)| name == "class")
+                {
+                    let classes = effective_svg_classes(doc, &sampled);
+                    if previous != &sampled {
+                        live.class_dirty |= effective_svg_classes(doc, previous) != classes;
+                    }
+                    if let Some(overlay) = &mut live.class_overlay {
+                        append_projected_classes(node, &classes, overlay);
+                    }
+                }
+            }
+            if let Some(timing) = timing && let Some(live) = live {
+                let pending = timing.pending && !paused;
+                *still_running |= pending;
+                *visible_running |= visible && pending;
+                live.hidden_timing_running |= !visible && pending;
+                append_svg_timing_targets(node, timing.boundaries, &doc.timing_sample, &mut live.timing_targets);
+                if let Some(doc) = node.svg_document.as_deref_mut() {
+                    doc.timing_sample.advance(elapsed, timing.observes_timing, timing.deadline);
+                }
+            }
             if node.svg_animation_overrides != sampled {
                 if visible {
                     damage.push(node.layout.border_rect);
                 }
+                hidden[0] |= hidden_root;
                 node.svg_animation_overrides = sampled;
             }
         } else {
+            if node.tag == "svg" && let Some(live) = live
+                && node.svg_animation_overrides.iter().any(|(_, name, _)| name == "class")
+            {
+                live.class_dirty |= !effective_svg_classes(doc, &node.svg_animation_overrides).is_empty();
+            }
             if visible && !node.svg_animation_overrides.is_empty() {
                 damage.push(node.layout.border_rect);
             }
             node.svg_animation_overrides.clear();
-            node.svg_animation_start_time = None;
+            if doc.timing_sample.paused_elapsed().is_none() {
+                node.svg_animation_start_time = None;
+                if let Some(doc) = node.svg_document.as_deref_mut() {
+                    doc.timing_sample = Default::default();
+                }
+            }
         }
     }
     let mut background_changed = false;
@@ -728,17 +1267,200 @@ fn tick_svg_animations_in_node(
             still_running,
             visible_running,
             damage,
+            live,
+            hidden,
         );
     }
     if let Some(shadow) = node.shadow_root.as_mut() {
         for child in &mut shadow.children {
-            tick_svg_animations_in_node(child, now, paint_band, still_running, visible_running, damage);
+            tick_svg_animations_in_node(child, now, paint_band, still_running, visible_running, damage, live, hidden);
         }
     }
 }
 
+/// SVG Animations §§2.3 and 5.1: the intervals starting with the time
+/// container enter their active duration at the first live sample.
+#[inline(never)]
+fn initial_svg_begin_targets(owner: &WebCore, doc: &SvgDocument, output: &mut Vec<u32>) {
+    use std::collections::HashSet;
+    fn initial_paths(
+        node: &SvgNode,
+        path: &mut Vec<usize>,
+        metadata: &SvgAnimationMetadata,
+        controls: &[SvgAnimationControl],
+        out: &mut HashSet<Vec<usize>>,
+    ) {
+        if !super::condition::switch_accepts(node) { return; }
+        if let Some(animation) = &node.animation
+            && active_svg_interval_start(animation, path, 0.0, metadata, controls).is_some()
+        {
+            out.insert(path.clone());
+        }
+        for (index, child) in node.children.iter().enumerate() {
+            path.push(index);
+            initial_paths(child, path, metadata, controls, out);
+            path.pop();
+        }
+    }
+
+    let metadata = collect_animation_metadata::<false>(&doc.root);
+    let mut active = HashSet::new();
+    initial_paths(&doc.root, &mut Vec::new(), &metadata, &owner.svg_animation_controls, &mut active);
+    if active.is_empty() { return; }
+    let mut pending: Vec<&WebCore> = owner.children.iter().rev().collect();
+    while let Some(node) = pending.pop() {
+        if node.svg_document.is_some() { continue; }
+        if node.node_id != 0
+            && let Some(path) = node.svg_tree_path.as_deref()
+            && active.remove(path)
+        {
+            output.push(node.node_id);
+            if active.is_empty() { break; }
+        }
+        pending.extend(node.children.iter().rev());
+    }
+}
+
+fn active_svg_interval_start(
+    animation: &SvgAnimationElement,
+    path: &[usize],
+    elapsed: f32,
+    metadata: &SvgAnimationMetadata,
+    controls: &[SvgAnimationControl],
+) -> Option<f32> {
+    let start = begin_seconds_for_path(animation, path, elapsed,
+        &metadata.animation_defs, &metadata.animation_paths, controls)?;
+    let active = set_active_duration_seconds_for_path(animation, path, start,
+        &metadata.animation_defs, &metadata.animation_paths, controls);
+    (start <= elapsed && elapsed < start + active).then_some(start)
+}
+
+/// Apply an instance time. Immediate operations can compare the accepted
+/// intervals at one sampling time, without advancing the time container.
+/// SVG Animations §5.1: when playback restarts, end precedes begin.
+pub(crate) fn push_svg_animation_control(
+    doc: &SvgDocument,
+    controls: &mut Vec<SvgAnimationControl>,
+    path: Vec<usize>,
+    kind: &str,
+    elapsed: f32,
+    offset: f32,
+) -> (bool, bool) {
+    let animation = if offset <= 0.0 && super::condition::switch_accepts(&doc.root) {
+        path.iter().try_fold(&doc.root, |parent, &index| {
+            parent.children.get(index).filter(|child| super::condition::switch_accepts(child))
+        }).and_then(|node| node.animation.as_ref())
+    } else {
+        None
+    };
+    let Some(animation) = animation else {
+        controls.push((path, kind.to_string(), elapsed + offset));
+        return (false, false);
+    };
+    let metadata = collect_animation_metadata::<false>(&doc.root);
+    let before = active_svg_interval_start(animation, &path, elapsed, &metadata, controls);
+    controls.push((path, kind.to_string(), elapsed + offset));
+    let path = &controls.last().unwrap().0;
+    let after = active_svg_interval_start(animation, path, elapsed, &metadata, controls);
+    let changed = before != after;
+    (changed && before.is_some(), changed && after.is_some())
+}
+
 pub(crate) fn document_has_svg_animations(doc: &SvgDocument) -> bool {
     node_has_svg_animations(&doc.root)
+}
+
+pub(crate) fn has_svg_class_timeline(owner: &WebCore) -> bool {
+    owner.tag == "svg" && owner.svg_tree_path.is_some()
+        && owner.svg_document.as_deref().is_some_and(|doc| doc.has_class_timeline)
+}
+
+type ClassSample<'a> = HashMap<&'a [usize], &'a str>;
+
+fn effective_svg_classes<'a>(doc: &SvgDocument, samples: &'a [SvgAnimationOverride]) -> ClassSample<'a> {
+    let mut classes: ClassSample<'a> = samples.iter()
+        .filter(|(_, name, _)| name == "class")
+        .map(|(path, _, value)| (path.as_slice(), value.as_str()))
+        .collect();
+    classes.retain(|path, value| node_at_path_ref(&doc.root, path)
+        .is_some_and(|source| source.attr("class") != Some(*value)));
+    classes
+}
+
+pub(crate) type SvgClassOverlay = HashMap<u32, String>;
+
+pub(crate) fn current_projected_svg_classes(root: &WebCore) -> SvgClassOverlay {
+    let mut classes = SvgClassOverlay::new();
+    let mut pending = vec![root];
+    while let Some(node) = pending.pop() {
+        if node.tag == "svg" && node.svg_tree_path.is_some()
+            && let Some(doc) = node.svg_document.as_deref()
+            && node.svg_animation_overrides.iter().any(|(_, name, _)| name == "class")
+        {
+            append_projected_classes(node, &effective_svg_classes(doc, &node.svg_animation_overrides), &mut classes);
+        }
+        pending.extend(node.children.iter());
+        if let Some(shadow) = &node.shadow_root { pending.extend(shadow.children.iter()); }
+    }
+    classes
+}
+
+pub(crate) fn svg_class_changes_at(owner: &WebCore, elapsed: f32) -> bool {
+    if !has_svg_class_timeline(owner) { return false; }
+    let doc = owner.svg_document.as_deref().unwrap();
+    let samples = sample_svg_animation_overrides_with_controls(
+        doc, elapsed, &owner.svg_animation_controls, &mut false);
+    effective_svg_classes(doc, &owner.svg_animation_overrides) != effective_svg_classes(doc, &samples)
+}
+
+fn append_projected_classes(owner: &WebCore, classes: &ClassSample<'_>, out: &mut SvgClassOverlay) {
+    if classes.is_empty() { return; }
+    let mut pending = vec![owner];
+    while let Some(node) = pending.pop() {
+        if !std::ptr::eq(node, owner) && node.svg_document.is_some() { continue; }
+        if node.node_id != 0 && let Some(value) = node.svg_tree_path.as_deref()
+            .and_then(|path| classes.get(path))
+        {
+            out.insert(node.node_id, (*value).to_string());
+        }
+        pending.extend(node.children.iter());
+        if let Some(shadow) = &node.shadow_root { pending.extend(shadow.children.iter()); }
+    }
+}
+
+/// Give ordinary CSS matching and style sharing one consistent effective
+/// class per projection. Never change the arena's authored DOM attributes.
+/// This scope is for synchronous CSS-only code and must end before callbacks.
+pub(crate) fn with_projected_svg_classes<T>(
+    root: &mut WebCore,
+    classes: &SvgClassOverlay,
+    cascade: impl FnOnce(&mut WebCore) -> T,
+) -> T {
+    if classes.is_empty() { return cascade(root); }
+
+    fn for_each(root: &mut WebCore, mut change: impl FnMut(&mut WebCore)) {
+        let mut pending = vec![root];
+        while let Some(node) = pending.pop() {
+            change(node);
+            pending.extend(node.children.iter_mut());
+            if let Some(shadow) = &mut node.shadow_root { pending.extend(shadow.children.iter_mut()); }
+        }
+    }
+
+    struct Restore<'a>(&'a mut WebCore);
+    impl Drop for Restore<'_> {
+        fn drop(&mut self) {
+            // CSS may copy projected nodes. Their COW attributes carry the
+            // original value as well, so every surviving copy is restored.
+            for_each(self.0, |node| node.attributes.leave_svg_class());
+        }
+    }
+
+    let scope = Restore(root);
+    for_each(&mut *scope.0, |node| {
+        if let Some(class) = classes.get(&node.node_id) { node.attributes.enter_svg_class(class); }
+    });
+    cascade(scope.0)
 }
 
 fn node_has_svg_animations(node: &SvgNode) -> bool {
@@ -753,12 +1475,66 @@ pub(crate) fn sample_svg_animation_overrides(
     sample_svg_animation_overrides_with_controls(doc, elapsed_s, &[], still_running)
 }
 
+/// The document time of an SVG image `elapsed_s` seconds after its timeline
+/// began, under the temporal media fragment of its URL (`#t=npt:3,3.01`,
+/// Media Fragments URI 1.0 §4.2.1, which SVG 2 §16.2 applies to SVG
+/// documents): the timeline starts at the fragment's start and holds at its
+/// end (`true` once held there). `None` when the fragment has no valid
+/// `t=` dimension.
+#[inline(never)]
+fn media_fragment_time(fragment: &str, elapsed_s: f32) -> Option<(f32, bool)> {
+    fn clock(value: &str) -> Option<f32> {
+        // npt-sec `3`, `3.5`, or npt-hhmmss / npt-mmss `[h:]mm:ss[.f]`.
+        let mut seconds = 0.0f32;
+        let parts: Vec<&str> = value.split(':').collect();
+        if parts.len() > 3 { return None; }
+        for (index, part) in parts.iter().enumerate() {
+            let last = index + 1 == parts.len();
+            let ok = !part.is_empty() && part.chars().all(|c| c.is_ascii_digit() || (last && c == '.'));
+            if !ok { return None; }
+            let number: f32 = part.parse().ok()?;
+            if index > 0 && number >= 60.0 { return None; }
+            seconds = seconds * 60.0 + number;
+        }
+        seconds.is_finite().then_some(seconds)
+    }
+    let value = fragment.split('&').rev().find_map(|pair| pair.strip_prefix("t="))?;
+    let value = value.strip_prefix("npt:").unwrap_or(value);
+    let (start, end) = match value.split_once(',') {
+        Some((start, end)) => (start, Some(end)),
+        None => (value, None),
+    };
+    let start = if start.is_empty() { 0.0 } else { clock(start)? };
+    let end = match end { Some(end) => Some(clock(end)?), None => None };
+    if end.is_some_and(|end| end <= start) { return None; }
+    let time = start + elapsed_s.max(0.0);
+    Some(match end {
+        Some(end) if time >= end => (end, true),
+        _ => (time, false),
+    })
+}
+
 pub(crate) fn sample_svg_animation_overrides_with_controls(
     doc: &SvgDocument,
     elapsed_s: f32,
     controls: &[SvgAnimationControl],
     still_running: &mut bool,
 ) -> Vec<SvgAnimationOverride> {
+    sample_svg_animation_frame(doc, elapsed_s, controls, still_running, &mut None)
+}
+
+fn sample_svg_animation_frame(
+    doc: &SvgDocument,
+    elapsed_s: f32,
+    controls: &[SvgAnimationControl],
+    still_running: &mut bool,
+    timing: &mut Option<SvgTimingFrame>,
+) -> Vec<SvgAnimationOverride> {
+    let (elapsed_s, held) = doc.target_id.as_deref().filter(|fragment| fragment.contains("t="))
+        .and_then(|fragment| media_fragment_time(fragment, elapsed_s)).unwrap_or((elapsed_s, false));
+    // A timeline held at its fragment's end no longer runs.
+    let mut held_running = false;
+    let still_running = if held { &mut held_running } else { still_running };
     let SvgAnimationMetadata { id_paths, animation_defs, animation_paths, has_motion } =
         collect_animation_metadata::<true>(&doc.root);
 
@@ -777,6 +1553,7 @@ pub(crate) fn sample_svg_animation_overrides_with_controls(
         &mut out,
         &mut ordinary_values,
         false,
+        timing,
     );
     #[cfg(test)]
     let has_motion = has_motion || fused_metadata_tests::reference_enabled();
@@ -798,6 +1575,7 @@ pub(crate) fn sample_svg_animation_overrides_with_controls(
         &mut motion,
         &mut HashMap::new(),
         true,
+        timing,
     );
     for (path, attr, value) in motion {
         let base = ordinary_values
@@ -969,7 +1747,7 @@ fn collect_animation_metadata<const ID_REFS: bool>(root: &SvgNode) -> SvgAnimati
             if ID_REFS {
                 #[cfg(test)]
                 fused_metadata_tests::record(1);
-                out.id_paths.push((id.to_string(), path.clone(), node.attr("d").map(str::to_string)));
+                out.id_paths.push((id.to_string(), path.clone(), motion_path_data(node)));
             }
             if let Some(animation) = &node.animation {
                 #[cfg(test)]
@@ -1007,6 +1785,7 @@ fn collect_animation_samples(
     out: &mut Vec<SvgAnimationOverride>,
     active_values: &mut HashMap<(Vec<usize>, String), String>,
     motion_only: bool,
+    timing: &mut Option<SvgTimingFrame>,
 ) {
     #[cfg(test)]
     parent_path_tests::record(0, 1);
@@ -1015,6 +1794,10 @@ fn collect_animation_samples(
     if let Some(anim) = &node.animation
         && (anim.kind == SvgAnimationKind::AnimateMotion) == motion_only
     {
+        if let Some(timing) = timing {
+            timing.observe_animation(anim, path, animation_defs, animation_paths, controls,
+                SvgTimingInterest::authored(node));
+        }
         let target_path = anim
             .href
             .as_deref()
@@ -1071,6 +1854,10 @@ fn collect_animation_samples(
     }
 
     for (idx, child) in node.children.iter().enumerate() {
+        // SVG 2 §5.8.4: a subtree whose conditional processing attributes
+        // are false is not rendered, and the animations in it do not apply
+        // (WPT svg/animations `conditional-processing-01`).
+        if !super::condition::switch_accepts(child) { continue; }
         path.push(idx);
         collect_animation_samples(
             root,
@@ -1085,6 +1872,7 @@ fn collect_animation_samples(
             out,
             active_values,
             motion_only,
+            timing,
         );
         path.pop();
     }
@@ -1342,7 +2130,7 @@ fn sample_animation(
             animation_paths,
             controls,
         );
-        if local_s > active_s {
+        if local_s >= active_s {
             return (anim.fill_mode == SvgAnimationFillMode::Freeze).then_some(value);
         }
         return Some(value);
@@ -1362,7 +2150,7 @@ fn sample_animation(
         animation_paths,
         controls,
     );
-    if local_s > active_s {
+    if local_s >= active_s {
         return (anim.fill_mode == SvgAnimationFillMode::Freeze)
             .then(|| {
                 let final_value = sample_animation_at_progress(anim, 1.0, base_value)?;
@@ -1413,7 +2201,10 @@ fn animation_still_running(
         }
         return false;
     };
-    if elapsed_s < begin_s {
+    if elapsed_s < begin_s
+        || (anim.restart != SvgAnimationRestart::Never && anim.begin.iter().any(|time|
+            matches!(time, SvgAnimationTime::Seconds(at) if *at > elapsed_s)))
+    {
         return true;
     }
     if anim.kind == SvgAnimationKind::Set {
@@ -1489,6 +2280,20 @@ fn runtime_begin_seconds_inner(
     controls: &[SvgAnimationControl],
     stack: &mut Vec<Vec<usize>>,
 ) -> Option<f32> {
+    runtime_begin_seconds_with_history(anim, animation_path, elapsed_s, animation_defs,
+        animation_paths, controls, stack, None)
+}
+
+fn runtime_begin_seconds_with_history(
+    anim: &SvgAnimationElement,
+    animation_path: &[usize],
+    elapsed_s: f32,
+    animation_defs: &HashMap<String, SvgAnimationElement>,
+    animation_paths: &HashMap<String, Vec<usize>>,
+    controls: &[SvgAnimationControl],
+    stack: &mut Vec<Vec<usize>>,
+    mut history: Option<&mut Vec<f32>>,
+) -> Option<f32> {
     if stack.iter().any(|seen| seen.as_slice() == animation_path) {
         return None;
     }
@@ -1512,11 +2317,25 @@ fn runtime_begin_seconds_inner(
             true,
         )
     }));
+    // A single authored start with no runtime candidate already takes
+    // the static fallback. Keep that common case allocation-free here.
+    if !begins.is_empty() || anim.begin.len() != 1 {
+        begins.extend(anim.begin.iter().filter_map(|time| match time {
+            SvgAnimationTime::Seconds(at) if *at <= elapsed_s => Some(*at),
+            _ => None,
+        }));
+    }
     begins.sort_by(|a, b| a.total_cmp(b));
 
     let accepted = match anim.restart {
-        SvgAnimationRestart::Always => begins.into_iter().max_by(|a, b| a.total_cmp(b)),
-        SvgAnimationRestart::Never => begins.into_iter().next(),
+        SvgAnimationRestart::Always => {
+            if let Some(history) = history { history.extend_from_slice(&begins); }
+            begins.last().copied()
+        }
+        SvgAnimationRestart::Never => {
+            if let Some(history) = history { history.extend(begins.first().copied()); }
+            begins.first().copied()
+        },
         SvgAnimationRestart::WhenNotActive => {
             let dur_s = duration_seconds(anim);
             let mut accepted = None;
@@ -1524,7 +2343,7 @@ fn runtime_begin_seconds_inner(
                 let active_at_begin = match (accepted, dur_s) {
                     (Some(prev), Some(dur_s)) => {
                         begin_s
-                            <= prev
+                            < prev
                                 + active_duration_seconds_for_path(
                                     anim,
                                     animation_path,
@@ -1540,6 +2359,7 @@ fn runtime_begin_seconds_inner(
                 };
                 if !active_at_begin {
                     accepted = Some(begin_s);
+                    if let Some(history) = history.as_deref_mut() { history.push(begin_s); }
                 }
             }
             accepted
@@ -1773,6 +2593,15 @@ fn set_active_duration_seconds_for_path(
     active
 }
 
+fn repeated_duration_seconds(anim: &SvgAnimationElement, dur_s: f32) -> f32 {
+    let repeated = match anim.repeat_count {
+        SvgRepeatCount::Once => dur_s,
+        SvgRepeatCount::Count(count) => dur_s * count.max(0.0),
+        SvgRepeatCount::Indefinite => f32::INFINITY,
+    };
+    repeat_duration_seconds(anim).map_or(repeated, |repeat_dur| repeated.min(repeat_dur))
+}
+
 fn active_duration_seconds_inner(
     anim: &SvgAnimationElement,
     begin_s: f32,
@@ -1780,16 +2609,7 @@ fn active_duration_seconds_inner(
     animation_defs: &HashMap<String, SvgAnimationElement>,
     stack: &mut Vec<String>,
 ) -> f32 {
-    let repeated = match anim.repeat_count {
-        SvgRepeatCount::Once => dur_s,
-        SvgRepeatCount::Count(count) => dur_s * count.max(0.0),
-        SvgRepeatCount::Indefinite => f32::INFINITY,
-    };
-    let repeated = if let Some(repeat_dur) = repeat_duration_seconds(anim) {
-        repeated.min(repeat_dur)
-    } else {
-        repeated
-    };
+    let repeated = repeated_duration_seconds(anim, dur_s);
     let active = if let Some(end_s) = first_static_end_seconds_inner(anim, animation_defs, stack) {
         repeated.min((end_s - begin_s).max(0.0))
     } else {
@@ -1907,6 +2727,13 @@ fn sample_animation_at_progress(
                     eased_segment_progress(anim, 0, progress),
                     anim.calc_mode,
                 )
+            } else if progress < 0.5 && parse_color(to).is_none()
+                && interpolate_number_lists(to, to, 0.0).is_none()
+            {
+                // A non-interpolable to-animation of a property with no
+                // attribute: the underlying (cascaded) value holds for the
+                // first half (SMIL 3 §3.6.4).
+                None
             } else {
                 Some(to.clone())
             }
@@ -2057,8 +2884,11 @@ fn segment_progress(value_count: usize, key_times: &[f32], idx: usize, progress:
 }
 
 fn interpolate_svg_value(from: &str, to: &str, t: f32, calc_mode: SvgCalcMode) -> Option<String> {
+    // SMIL 3 §3.6.4 (SVG 2 §19.2.9): a discrete from-to animation, and a
+    // non-interpolable one under any calcMode, takes each value for half
+    // the simple duration (WPT svg/animations `animate-display-to-none-001`).
     if matches!(calc_mode, SvgCalcMode::Discrete) {
-        return Some(if t < 1.0 { from } else { to }.to_string());
+        return Some(if t < 0.5 { from } else { to }.to_string());
     }
     if let (Some(a), Some(b)) = (parse_color(from), parse_color(to)) {
         let mix = |x: u8, y: u8| x as f32 + (y as f32 - x as f32) * t;
@@ -2073,7 +2903,7 @@ fn interpolate_svg_value(from: &str, to: &str, t: f32, calc_mode: SvgCalcMode) -
     if let Some(value) = interpolate_number_lists(from, to, t) {
         return Some(value);
     }
-    Some(if t < 1.0 { from } else { to }.to_string())
+    Some(if t < 0.5 { from } else { to }.to_string())
 }
 
 fn compose_additive_value(
@@ -2257,6 +3087,21 @@ fn format_transform_animation_value(anim: &SvgAnimationElement, raw: &str) -> St
     }
 }
 
+/// A path element's data for an `<mpath>` reference: the CSS `d` property
+/// from its `style` attribute (`d: path("…")`, SVG 2 §9.3.1) over the `d`
+/// attribute; `d: none` has none (WPT svg/path/property `mpath`).
+fn motion_path_data(node: &SvgNode) -> Option<String> {
+    let styled = node.attr("style").and_then(|style| {
+        let (normal, important) = crate::css::parser::parse_declarations_important(style);
+        important.get("d").or_else(|| normal.get("d")).cloned()
+    });
+    let Some(value) = styled else { return node.attr("d").map(str::to_string) };
+    let inner = value.trim().strip_prefix("path(")?.strip_suffix(')')?.trim();
+    inner.strip_prefix('"').and_then(|inner| inner.strip_suffix('"'))
+        .or_else(|| inner.strip_prefix('\'').and_then(|inner| inner.strip_suffix('\'')))
+        .map(str::to_string)
+}
+
 fn resolve_animation_motion_path(
     anim: &SvgAnimationElement,
     node: &SvgNode,
@@ -2319,7 +3164,7 @@ fn sample_motion_transform(
         animation_paths,
         controls,
     );
-    if local_s > active_s {
+    if local_s >= active_s {
         return (anim.fill_mode == SvgAnimationFillMode::Freeze)
             .then(|| motion_transform_at_progress(anim, 1.0, motion_path, base_value))
             .flatten();
@@ -2484,6 +3329,370 @@ mod tests {
     use crate::svg::parse_svg_document;
 
     #[test]
+    fn svg_class_scope_restores_projected_copies_after_cascade() {
+        let mut root = WebCore::new("svg");
+        root.node_id = 1;
+        root.attributes.insert("class", "");
+        let mut child = WebCore::new("g");
+        child.node_id = 2;
+        root.children.push(child);
+        let classes = SvgClassOverlay::from([(1, "sampled".into()), (2, "sampled".into())]);
+
+        with_projected_svg_classes(&mut root, &classes, |root| {
+            assert_eq!(root.attributes.get("class").map(String::as_str), Some("sampled"));
+            assert_eq!(root.attributes.authored_attribute("class").map(String::as_str), Some(""));
+            assert!(root.children[0].attributes.authored_attribute("class").is_none());
+            let copy = root.children[0].clone();
+            root.children.push(copy);
+        });
+
+        assert_eq!(root.attributes.get("class").map(String::as_str), Some(""));
+        assert!(root.children.iter().all(|child| child.attributes.get("class").is_none()));
+    }
+
+    #[test]
+    fn animated_class_changes_css_selectors_without_mutating_authored_attributes() {
+        let now = std::time::Instant::now();
+        let _clock = crate::frame::inset_animation_work_tests::Clock::at(now);
+        let markup = r#"<style>
+            #present {fill:green}
+            #present[class=sampled] {fill:red}
+            .sampled + rect {fill:blue}
+            .context[data-other] #peer {stroke:purple}
+            g.sampled > rect {fill:lime}
+            svg.sampled #absent:hover #child {fill:yellow}
+        </style><div class="context" id="context">
+          <svg id="svg" width="80" height="80">
+            <set attributeName="class" to="sampled" dur="2s"/>
+            <rect id="present" class="authored" width="20" height="20">
+              <set attributeName="class" to="sampled" dur="2s"/>
+            </rect>
+            <rect id="peer" x="20" width="20" height="20"/>
+            <g id="absent">
+              <set attributeName="class" to="sampled" dur="2s"/>
+              <rect id="child" x="40" width="20" height="20"/>
+            </g>
+          </svg>
+        </div>"#;
+        let mut renderer = crate::Renderer::new();
+        let mut doc = renderer.load_html_vp(markup, 90.0, 90.0);
+        let root = doc.get_element_by_id("svg").unwrap();
+        let present = doc.get_element_by_id("present").unwrap();
+        let absent = doc.get_element_by_id("absent").unwrap();
+        let peer = doc.get_element_by_id("peer").unwrap();
+        let child = doc.get_element_by_id("child").unwrap();
+        assert_eq!(doc.get_attribute(present, "class").as_deref(), Some("authored"));
+        assert!(doc.get_attribute(absent, "class").is_none());
+        assert!(doc.get_attribute(root, "class").is_none());
+        assert_eq!(doc.query_selector("#present.authored"), Some(present));
+        assert!(doc.query_selector(".sampled").is_none());
+        assert_eq!(doc.computed_style_property_current(present, "fill"), "rgb(255, 0, 0)");
+        assert_eq!(doc.computed_style_property_current(peer, "fill"), "rgb(0, 0, 255)");
+        assert_eq!(doc.computed_style_property_current(child, "fill"), "rgb(0, 255, 0)");
+        assert!(crate::css::cascade_preparation::CascadePreparation::start(&doc, 90.0, 90.0, 0, None).is_none());
+
+        doc.set_attribute(doc.get_element_by_id("context").unwrap(), "data-other", "1");
+        doc.update_computed_style(renderer.layout_engine());
+        assert_eq!(doc.computed_style_property_current(peer, "stroke"), "rgb(128, 0, 128)");
+        assert_eq!(doc.computed_style_property_current(peer, "fill"), "rgb(0, 0, 255)");
+        assert!(doc.get_attribute(absent, "class").is_none());
+
+        assert!(renderer.layout_engine().has_effective_svg_classes());
+        doc.hovered_box = absent;
+        doc.hover_changed = true;
+        doc.update_computed_style(renderer.layout_engine());
+        assert_eq!(doc.computed_style_property_current(child, "fill"), "rgb(255, 255, 0)");
+
+        assert!(!doc.style_dirty);
+        tick_svg_document_animations_in_band(&mut doc, now + std::time::Duration::from_secs(1), None);
+        assert!(!doc.style_dirty, "an unchanged effective class must not recascade");
+
+        assert!(doc.svg_set_current_time(root, 2.0));
+        doc.update_computed_style(renderer.layout_engine());
+        assert!(!renderer.layout_engine().has_effective_svg_classes());
+        assert_eq!(doc.computed_style_property_current(present, "fill"), "rgb(0, 128, 0)");
+        assert_eq!(doc.computed_style_property_current(peer, "fill"), "rgb(0, 0, 0)");
+        assert_eq!(doc.computed_style_property_current(child, "fill"), "rgb(0, 0, 0)");
+        assert_eq!(doc.get_attribute(present, "class").as_deref(), Some("authored"));
+    }
+
+    #[test]
+    fn initial_live_svg_begin_event_reaches_the_animation_once() {
+        let mut renderer = crate::Renderer::new();
+        let mut doc = renderer.load_html_vp(r#"<svg id="root" width="20" height="20">
+            <rect width="20" height="20">
+              <set id="initial" attributeName="fill" to="green" dur="2s"/>
+              <set id="future" attributeName="fill" to="red" begin="1s" dur="2s"/>
+            </rect>
+            <g systemLanguage="x-no-such-language">
+              <set id="blocked" attributeName="fill" to="red" dur="2s"/>
+            </g>
+        </svg>"#, 30.0, 30.0);
+        let root = doc.get_element_by_id("root").unwrap();
+        let initial = doc.get_element_by_id("initial").unwrap();
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let hits = seen.clone();
+        doc.add_event_listener(root, "beginEvent", Box::new(move |event, _| {
+            hits.lock().unwrap().push((event.target, event.bubbles, event.cancelable, event.is_trusted));
+        }), crate::dom::events::ListenerOptions::capture(true));
+        doc.run_queued_tasks();
+        tick_svg_animations(&mut doc, std::time::Instant::now());
+        doc.run_queued_tasks();
+        assert_eq!(&*seen.lock().unwrap(), &[(initial, false, false, true)]);
+    }
+
+    #[test]
+    fn immediate_svg_controls_queue_accepted_interval_transitions() {
+        let zero = std::time::Instant::now();
+        let clock = crate::frame::inset_animation_work_tests::Clock::at(zero);
+        let mut renderer = crate::Renderer::new();
+        let mut doc = renderer.load_html_vp(r#"<svg id="root" width="20" height="20">
+            <rect width="20" height="20">
+              <set id="restarts" attributeName="fill" to="green" begin="indefinite" dur="5s"/>
+              <set id="once" attributeName="fill" to="red" begin="indefinite" dur="5s" restart="never"/>
+            </rect>
+            <g systemLanguage="x-no-such-language">
+              <set id="blocked" attributeName="fill" to="red" begin="indefinite" dur="5s"/>
+            </g>
+        </svg>"#, 30.0, 30.0);
+        let root = doc.get_element_by_id("root").unwrap();
+        let restarts = doc.get_element_by_id("restarts").unwrap();
+        let once = doc.get_element_by_id("once").unwrap();
+        let blocked = doc.get_element_by_id("blocked").unwrap();
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        for kind in ["beginEvent", "endEvent"] {
+            let hits = seen.clone();
+            doc.add_event_listener(root, kind, Box::new(move |event, _| {
+                hits.lock().unwrap().push((event.target, event.event_type.clone()));
+            }), crate::dom::events::ListenerOptions::capture(true));
+        }
+        assert!(doc.svg_begin_element(restarts));
+        assert!(doc.svg_begin_element(once));
+        assert!(doc.svg_begin_element(blocked));
+        clock.set(zero + std::time::Duration::from_secs(1));
+        assert!(doc.svg_begin_element(restarts));
+        assert!(doc.svg_begin_element(once));
+        clock.set(zero + std::time::Duration::from_secs(2));
+        assert!(doc.svg_end_element(restarts));
+        assert!(doc.svg_begin_element_at(restarts, 1.0));
+        doc.run_queued_tasks();
+        let seen = seen.lock().unwrap();
+        let actual: Vec<_> = seen.iter().map(|(id, event)| (*id, event.as_str())).collect();
+        assert_eq!(actual, [
+            (restarts, "beginEvent"), (once, "beginEvent"),
+            (restarts, "endEvent"), (restarts, "beginEvent"), (restarts, "endEvent"),
+        ]);
+    }
+
+    #[test]
+    fn natural_svg_timing_reports_crossed_intervals_in_order() {
+        use crate::dom::events::ListenerOptions;
+        use std::sync::{Arc, Mutex};
+        use std::time::{Duration, Instant};
+
+        let zero = Instant::now();
+        let clock = crate::frame::inset_animation_work_tests::Clock::at(zero);
+        let mut renderer = crate::Renderer::new();
+        let mut doc = renderer.load_html_vp(r#"<svg id="root" width="20" height="20">
+            <rect width="20" height="20">
+                <animate id="restarts" attributeName="x" from="0" to="2"
+                    begin="0s;0.5s" dur="1s" repeatCount="2"/>
+                <set id="timekeeper" attributeName="visibility" to="visible" begin="0s" end="2.75s"/>
+            </rect>
+        </svg>"#, 30.0, 30.0);
+        let root = doc.get_element_by_id("root").unwrap();
+        let restarts = doc.get_element_by_id("restarts").unwrap();
+        let timekeeper = doc.get_element_by_id("timekeeper").unwrap();
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        for name in ["beginEvent", "repeatEvent", "endEvent"] {
+            let seen = Arc::clone(&seen);
+            doc.add_event_listener(root, name, Box::new(move |event, _| {
+                assert!(event.is_trusted && !event.bubbles && !event.cancelable);
+                seen.lock().unwrap().push((event.target, name, event.ui_detail()));
+            }), ListenerOptions::capture(true));
+        }
+        // A live timing listener needs another frame even when SVG paint
+        // is outside the retained band.
+        let offscreen = Some(crate::types::Rect::new(200.0, 200.0, 100.0, 100.0));
+        assert!(tick_svg_document_animations_in_band(&mut doc, zero, offscreen).1);
+        doc.run_queued_tasks();
+        assert_eq!(&*seen.lock().unwrap(), &[
+            (restarts, "beginEvent", 0), (timekeeper, "beginEvent", 0),
+        ]);
+        seen.lock().unwrap().clear();
+
+        let end = zero + Duration::from_secs(3);
+        clock.set(end);
+        assert!(!tick_svg_document_animations_in_band(&mut doc, end, offscreen).1);
+        doc.run_queued_tasks();
+        assert_eq!(&*seen.lock().unwrap(), &[
+            (restarts, "endEvent", 0), (restarts, "beginEvent", 0),
+            (restarts, "repeatEvent", 1), (restarts, "endEvent", 0),
+            (timekeeper, "endEvent", 0),
+        ]);
+        tick_svg_animations(&mut doc, end);
+        assert_eq!(doc.run_queued_tasks(), 0);
+    }
+
+    #[test]
+    fn natural_svg_timing_does_not_repeat_immediate_control_events() {
+        use crate::dom::events::ListenerOptions;
+        use std::sync::{Arc, Mutex};
+        use std::time::{Duration, Instant};
+
+        let zero = Instant::now();
+        let clock = crate::frame::inset_animation_work_tests::Clock::at(zero);
+        let mut renderer = crate::Renderer::new();
+        let mut doc = renderer.load_html_vp(r#"<svg id="root" width="20" height="20">
+            <rect><set id="animation" attributeName="fill" to="green" begin="indefinite" dur="1s"/></rect>
+        </svg>"#, 30.0, 30.0);
+        let target = doc.get_element_by_id("animation").unwrap();
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        for name in ["beginEvent", "endEvent"] {
+            let seen = Arc::clone(&seen);
+            doc.add_event_listener(target, name, Box::new(move |_, _| {
+                seen.lock().unwrap().push(name);
+            }), ListenerOptions::default());
+        }
+        tick_svg_animations(&mut doc, zero);
+        clock.set(zero + Duration::from_millis(250));
+        assert!(doc.svg_begin_element(target));
+        doc.run_queued_tasks();
+        clock.set(zero + Duration::from_millis(500));
+        assert!(doc.svg_begin_element(target));
+        doc.run_queued_tasks();
+        assert!(doc.svg_begin_element_at(target, 1.5));
+        let later = zero + Duration::from_millis(2250);
+        clock.set(later);
+        tick_svg_animations(&mut doc, later);
+        doc.run_queued_tasks();
+        assert_eq!(&*seen.lock().unwrap(), &[
+            "beginEvent", "endEvent", "beginEvent", "endEvent", "beginEvent",
+        ]);
+    }
+
+    #[test]
+    fn natural_svg_timing_preserves_live_tree_rebuilds_and_baselines_a_seek() {
+        use crate::dom::events::ListenerOptions;
+        use std::sync::{Arc, Mutex};
+        use std::time::{Duration, Instant};
+
+        let zero = Instant::now();
+        let clock = crate::frame::inset_animation_work_tests::Clock::at(zero);
+        let mut renderer = crate::Renderer::new();
+        let mut doc = renderer.load_html_vp(r#"<svg id="root" width="20" height="20">
+            <rect><animate id="animation" attributeName="x" from="0" to="2" dur="1s" repeatCount="3"/></rect>
+        </svg>"#, 30.0, 30.0);
+        let root = doc.get_element_by_id("root").unwrap();
+        let target = doc.get_element_by_id("animation").unwrap();
+        let iterations = Arc::new(Mutex::new(Vec::new()));
+        let seen = Arc::clone(&iterations);
+        doc.add_event_listener(target, "repeatEvent", Box::new(move |event, _| {
+            seen.lock().unwrap().push(event.ui_detail());
+        }), ListenerOptions::default());
+        tick_svg_animations(&mut doc, zero);
+        let seek = zero + Duration::from_millis(1400);
+        clock.set(seek);
+        assert!(doc.svg_set_current_time(root, 1.4));
+        let owner = doc.find_webcore_mut(root).unwrap();
+        let native = owner.svg_document.as_deref().unwrap();
+        assert!(native.timing_sample.0.is_some());
+        assert!(native.clone().timing_sample.0.is_none());
+        super::super::source::rebuild_inline_svg_document(owner);
+
+        let later = zero + Duration::from_millis(2250);
+        clock.set(later);
+        tick_svg_animations(&mut doc, later);
+        doc.run_queued_tasks();
+        assert_eq!(&*iterations.lock().unwrap(), &[2]);
+    }
+
+    #[test]
+    fn svg_pause_holds_sampling_and_survives_a_seek_and_live_rebuild() {
+        use std::time::{Duration, Instant};
+
+        let zero = Instant::now();
+        let clock = crate::frame::inset_animation_work_tests::Clock::at(zero);
+        let mut renderer = crate::Renderer::new();
+        let mut doc = renderer.load_html_vp(r#"<svg id="root" width="20" height="20">
+            <rect width="20" height="20">
+                <animate attributeName="x" from="0" to="10" dur="10s"/>
+            </rect>
+        </svg><svg id="peer" width="20" height="20"/>"#, 50.0, 30.0);
+        let root = doc.get_element_by_id("root").unwrap();
+        let peer = doc.get_element_by_id("peer").unwrap();
+        assert!(tick_svg_animations(&mut doc, zero));
+
+        let paused_at = zero + Duration::from_secs(1);
+        clock.set(paused_at);
+        assert!(doc.svg_set_animations_paused(root, true));
+        assert!(doc.svg_animations_paused(root));
+        assert!(!doc.svg_animations_paused(peer));
+        assert!(!tick_svg_animations(&mut doc, paused_at));
+        let held = doc.find_webcore(root).unwrap().svg_animation_overrides.clone();
+
+        let late = zero + Duration::from_secs(4);
+        clock.set(late);
+        assert!(doc.svg_set_animations_paused(root, true));
+        assert_eq!(doc.svg_animation_current_time(root), Some(1.0));
+        assert!(!tick_svg_animations(&mut doc, late));
+        assert_eq!(doc.find_webcore(root).unwrap().svg_animation_overrides, held);
+        assert!(doc.svg_set_current_time(root, 2.0));
+        super::super::source::rebuild_inline_svg_document(doc.find_webcore_mut(root).unwrap());
+        assert!(doc.svg_animations_paused(root));
+        assert!(!tick_svg_animations(&mut doc, late));
+        assert_ne!(doc.find_webcore(root).unwrap().svg_animation_overrides, held);
+        assert_eq!(doc.svg_animation_current_time(root), Some(2.0));
+
+        assert!(doc.svg_set_animations_paused(root, false));
+        assert!(!doc.svg_animations_paused(root));
+        let resumed = late + Duration::from_millis(500);
+        clock.set(resumed);
+        assert!(tick_svg_animations(&mut doc, resumed));
+        assert_eq!(doc.svg_animation_current_time(root), Some(2.5));
+    }
+
+    /// Media Fragments URI 1.0 §4.2.1 temporal fragments on an SVG image
+    /// (WPT svg/animations `media-fragment-override-animation`).
+    #[test]
+    fn media_fragment_time_starts_and_holds_the_timeline() {
+        assert_eq!(media_fragment_time("t=npt:3,3.01", 0.0), Some((3.0, false)));
+        assert_eq!(media_fragment_time("t=npt:3,3.01", 1.0), Some((3.01, true)));
+        assert_eq!(media_fragment_time("t=2", 0.5), Some((2.5, false)));
+        assert_eq!(media_fragment_time("t=,4", 0.5), Some((0.5, false)));
+        assert_eq!(media_fragment_time("xywh=1,2,3,4&t=0:01:02.5", 0.0), Some((62.5, false)));
+        for invalid in ["t=a", "t=3,2", "t=0:60", "id"] {
+            assert_eq!(media_fragment_time(invalid, 0.0), None, "{invalid}");
+        }
+        let mut doc = parse_svg_document(r#"<svg xmlns="http://www.w3.org/2000/svg"><rect fill="red"><set attributeName="fill" to="green" begin="3s" dur="0.5s"/></rect></svg>"#).unwrap();
+        doc.target_id = Some("t=npt:3,3.01".into());
+        let mut running = false;
+        let overrides = sample_svg_animation_overrides(&doc, 0.0, &mut running);
+        assert!(overrides.iter().any(|(_, name, value)| name == "fill" && value == "green"), "{overrides:?}");
+        let mut running = false;
+        sample_svg_animation_overrides(&doc, 5.0, &mut running);
+        assert!(!running, "held at the fragment end");
+    }
+
+    /// SVG 2 §5.8.4: animations inside a subtree whose conditional
+    /// processing attributes are false do not apply (WPT svg/animations
+    /// `conditional-processing-01`).
+    #[test]
+    fn animations_in_a_failed_conditional_subtree_do_not_apply() {
+        let doc = parse_svg_document(
+            r##"<svg xmlns:xlink="http://www.w3.org/1999/xlink"><g systemLanguage="x-xl"><set xlink:href="#r" attributeName="width" begin="0s" to="0"/></g><rect id="r" width="100" height="100"/></svg>"##,
+        )
+        .unwrap();
+        let mut running = false;
+        assert!(sample_svg_animation_overrides(&doc, 2.0, &mut running).is_empty());
+        let doc = parse_svg_document(
+            r##"<svg xmlns:xlink="http://www.w3.org/1999/xlink"><g><set xlink:href="#r" attributeName="width" begin="0s" to="0"/></g><rect id="r" width="100" height="100"/></svg>"##,
+        )
+        .unwrap();
+        assert_eq!(sample_svg_animation_overrides(&doc, 2.0, &mut running).len(), 1);
+    }
+
+    #[test]
     fn samples_basic_animate_fill() {
         let doc = parse_svg_document(
             r#"<svg><rect id="r" fill="red"><animate attributeName="fill" from="red" to="blue" dur="2s"/></rect></svg>"#,
@@ -2525,6 +3734,34 @@ mod tests {
             "expected midpoint purple fill, got {}",
             overrides[0].2
         );
+    }
+
+    #[test]
+    fn inline_smil_deadlines_skip_unobserved_repeats_and_hold_while_paused() {
+        use std::time::{Duration, Instant};
+
+        let mut doc = crate::parse_html(r#"
+            <svg><rect><animate attributeName="x" from="0" to="10" dur="10ms" repeatCount="indefinite"/></rect></svg>
+            <svg id="observed" style="display:none"><rect><animate attributeName="fill"
+                values="red;green" begin="0.25s" dur="0.25s" onend="capture()"/></rect></svg>
+            "#);
+        let owner = doc.get_element_by_id("observed").unwrap();
+        let epoch = Instant::now();
+        let begin = epoch + Duration::from_millis(250);
+        let end = epoch + Duration::from_millis(500);
+        tick_svg_animations(&mut doc, epoch);
+        assert_eq!(svg_timing_deadline(&doc, &SvgTimingObservers::default()), Some(begin));
+        tick_svg_animations(&mut doc, begin);
+        assert_eq!(svg_timing_deadline(&doc, &SvgTimingObservers::default()), Some(end));
+
+        let slot = &mut doc.find_webcore_mut(owner).unwrap().svg_document.as_deref_mut().unwrap().timing_sample;
+        slot.pause(0.25);
+        assert_eq!(svg_timing_deadline(&doc, &SvgTimingObservers::default()), None);
+        let slot = &mut doc.find_webcore_mut(owner).unwrap().svg_document.as_deref_mut().unwrap().timing_sample;
+        slot.clear_pause();
+        assert_eq!(svg_timing_deadline(&doc, &SvgTimingObservers::default()), Some(end));
+        tick_svg_animations(&mut doc, end);
+        assert_eq!(svg_timing_deadline(&doc, &SvgTimingObservers::default()), None);
     }
 
     #[test]
@@ -3533,6 +4770,47 @@ mod tests {
         .unwrap();
         let controls = animation_controls_for_access_key(&doc, "m", 1.0);
         assert_eq!(controls, vec![(vec![0, 0], "begin".to_string(), 1.25)]);
+    }
+
+    #[test]
+    fn authored_clock_starts_follow_the_restart_policy_and_keep_future_intervals_running() {
+        for (restart, first, later) in [
+            ("always", "20", Some("20")),
+            ("whenNotActive", "60", Some("20")),
+            ("never", "60", None),
+        ] {
+            let doc = parse_svg_document(&format!(
+                r#"<svg><rect><animate attributeName="x" values="0;80" begin="0s;1s;4s" dur="2s" restart="{restart}"/></rect></svg>"#,
+            )).unwrap();
+            let mut running = false;
+            let overrides = sample_svg_animation_overrides(&doc, 1.5, &mut running);
+            assert_eq!(overrides.first().map(|value| value.2.as_str()), Some(first), "{restart}");
+            assert!(running, "{restart}");
+
+            running = false;
+            let gap = sample_svg_animation_overrides(&doc, 3.5, &mut running);
+            assert!(gap.is_empty(), "{restart}");
+            assert_eq!(running, later.is_some(), "{restart}");
+
+            running = false;
+            let overrides = sample_svg_animation_overrides(&doc, 4.5, &mut running);
+            assert_eq!(overrides.first().map(|value| value.2.as_str()), later, "{restart}");
+            assert_eq!(running, later.is_some(), "{restart}");
+        }
+    }
+
+    #[test]
+    fn when_not_active_can_restart_at_the_exact_interval_end() {
+        let doc = parse_svg_document(r#"<svg><rect>
+            <animate attributeName="x" from="0" to="40" begin="0s;2s"
+                dur="2s" restart="whenNotActive"/>
+        </rect></svg>"#).unwrap();
+        let mut timing = Some(SvgTimingFrame::new(0.0, 2.5));
+        let overrides = sample_svg_animation_frame(&doc, 2.5, &[], &mut false, &mut timing);
+        assert_eq!(overrides.first().map(|value| value.2.as_str()), Some("10"));
+        let events = timing.unwrap().boundaries;
+        let events: Vec<_> = events.iter().map(|event| (event.elapsed, event.event)).collect();
+        assert_eq!(events, [(2.0, SvgTimingEvent::End), (2.0, SvgTimingEvent::Begin)]);
     }
 
     #[test]

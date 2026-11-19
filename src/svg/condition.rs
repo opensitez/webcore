@@ -2,17 +2,25 @@
 
 use super::SvgNode;
 
+/// Whether an element's conditional processing attributes evaluate to true
+/// (SVG 2 §5.8.4). They apply to every element, not only `<switch>`
+/// children: a false one is not rendered.
 pub(crate) fn switch_accepts(node: &SvgNode) -> bool {
-    if !required_features_match(node.attr_ascii_case_insensitive("requiredFeatures")) {
-        return false;
-    }
-    if node
-        .attr_ascii_case_insensitive("requiredExtensions")
-        .is_some_and(|value| value.split_ascii_whitespace().next().is_some())
-    {
-        return false;
-    }
-    system_language_matches(node.attr_ascii_case_insensitive("systemLanguage"))
+    required_features_match(node.attr_ascii_case_insensitive("requiredFeatures"))
+        && required_extensions_match(node.attr_ascii_case_insensitive("requiredExtensions"))
+        && system_language_matches(node.attr_ascii_case_insensitive("systemLanguage"))
+}
+
+/// `requiredExtensions` (SVG 2 §5.8.5): true when every listed URL names a
+/// supported extension; an empty list is false. The one extension is
+/// HTML in `<foreignObject>`, named by the XHTML namespace (SVG 2's
+/// non-normative suggestion; Chrome accepts it, WPT
+/// `requiredextensions-xhtml.tentative`).
+fn required_extensions_match(value: Option<&str>) -> bool {
+    let Some(value) = value else { return true; };
+    let mut extensions = value.split_ascii_whitespace().peekable();
+    extensions.peek().is_some()
+        && extensions.all(|extension| extension == "http://www.w3.org/1999/xhtml")
 }
 
 fn required_features_match(value: Option<&str>) -> bool {
@@ -51,9 +59,10 @@ fn system_language_matches(value: Option<&str>) -> bool {
     let Some(value) = value else {
         return true;
     };
+    // An empty `systemLanguage` evaluates to false (SVG 2 §5.8.5).
     let value = value.trim();
     if value.is_empty() {
-        return true;
+        return false;
     }
     value
         .split(',')

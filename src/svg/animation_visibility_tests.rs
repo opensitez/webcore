@@ -13,7 +13,7 @@ fn legacy_tick(node: &mut WebCore, now: Instant, band: Option<Rect>,
 {
     record_svg_visibility_work(0);
     record_svg_visibility_work(1);
-    let visible = node.style.visibility && {
+    let visible = node.style.text.visibility && {
         record_svg_visibility_work(2);
         node.used_display() != Display::None
     } && band.is_none_or(|band| {
@@ -32,7 +32,7 @@ fn legacy_tick(node: &mut WebCore, now: Instant, band: Option<Rect>,
             *visible_running |= visible && active;
             if visible && changed { damage.push(node.layout.border_rect); }
         }
-    } else if let Some(doc) = node.svg_document.as_ref() {
+    } else if let Some(doc) = node.svg_document.as_deref() {
         if document_has_svg_animations(doc) {
             let start = *node.svg_animation_start_time.get_or_insert(now);
             let elapsed = now.duration_since(start).as_secs_f32();
@@ -83,8 +83,8 @@ fn plain(id: u32) -> WebCore {
     let mut node = WebCore::new("div");
     node.node_id = id;
     let style = Arc::make_mut(&mut node.style);
-    style.display = Display::Block;
-    style.visibility = true;
+    style.box_.display = Display::Block;
+    style.text.visibility = true;
     node.layout.border_rect = Rect::new(0.0, 0.0, 16.0, 16.0);
     node
 }
@@ -96,10 +96,10 @@ fn svg(source: &str) -> SvgDocument {
 fn payload(kind: &str, id: u32) -> WebCore {
     let mut node = plain(id);
     match kind {
-        "native" => node.svg_document = Some(svg(ANIMATED)),
-        "static" => node.svg_document = Some(svg(STATIC)),
+        "native" => node.svg_document = Some(Box::new(svg(ANIMATED))),
+        "static" => node.svg_document = Some(Box::new(svg(STATIC))),
         "background" => {
-            Arc::make_mut(&mut node.style).background_image_url = "fixture.svg".into();
+            Arc::make_mut(&mut node.style).background.background_image_url = "fixture.svg".into();
             node.svg_background_sources.push(SvgBackgroundSource {
                 layer_index: None, document: Arc::new(svg(ANIMATED)), source_key: "fixture.svg".into(),
                 resolution: 1.0, animation_eligible: true, start_time: None, overrides: Vec::new(),
@@ -131,7 +131,7 @@ fn payload(kind: &str, id: u32) -> WebCore {
 fn pixels(doc: &SvgDocument, overrides: &[(Vec<usize>, String, String)], node: &WebCore) -> Vec<u8> {
     let sampled = svg_document_with_animation_overrides(doc, overrides);
     let pixels = crate::svg::rasterize_svg_document_to_rgba(&sampled, 16, 16,
-        (16.0, 16.0), node.style.color, None, None).expect("fixture rasterizes");
+        (16.0, 16.0), node.style.text.color, None, None).expect("fixture rasterizes");
     assert!(pixels.chunks_exact(4).any(|pixel| pixel[3] != 0), "nonblank pixel oracle");
     pixels
 }
@@ -233,8 +233,8 @@ fn svg_payload_visibility_frozen_payload_hidden_offscreen_and_reentry_parity() {
                 for root in [&mut a, &mut b] {
                     let node = &mut root.children[0];
                     let style = Arc::make_mut(&mut node.style);
-                    style.visibility = step == 3 || mode != "hidden";
-                    style.display = if step != 3 && mode == "none" { Display::None } else { Display::Block };
+                    style.text.visibility = step == 3 || mode != "hidden";
+                    style.box_.display = if step != 3 && mode == "none" { Display::None } else { Display::Block };
                     node.layout.border_rect = if step != 3 && mode == "offscreen" {
                         Rect::new(0.0, 100.0, 16.0, 16.0)
                     } else if step != 3 && mode == "zero" {
@@ -272,7 +272,7 @@ fn svg_payload_visibility_frozen_payload_hidden_offscreen_and_reentry_parity() {
 fn svg_payload_visibility_shadow_hidden_parent_and_replacement_traversal_parity() {
     let now = Instant::now();
     let mut a = plain(1);
-    Arc::make_mut(&mut a.style).display = Display::None;
+    Arc::make_mut(&mut a.style).box_.display = Display::None;
     a.children.push(payload("native", 2));
     a.attach_shadow(crate::types::ShadowMode::Open, "");
     a.shadow_root.as_mut().unwrap().children.clear();
@@ -283,7 +283,7 @@ fn svg_payload_visibility_shadow_hidden_parent_and_replacement_traversal_parity(
     replaced.shadow_root.as_mut().unwrap().children.clear();
     replaced.shadow_root.as_mut().unwrap().children.push(payload("native", 6));
     // Native SVG is suppressed by CSS replacement, even by a raster resource.
-    replaced.svg_document = Some(svg(ANIMATED));
+    replaced.svg_document = Some(Box::new(svg(ANIMATED)));
     a.children.push(replaced);
     let mut b = a.clone();
     let (tick, work, old) = pair(&mut a, &mut b, now, Some(Rect::new(0.0, 0.0, 20.0, 20.0)));
@@ -325,7 +325,7 @@ fn svg_payload_visibility_combined_owners_preserve_damage_and_replacement_preced
     let band = Some(Rect::new(0.0, 0.0, 20.0, 20.0));
     for kind in ["native", "content", "raster-content", "stale-content"] {
         let mut a = payload("background", 1);
-        a.svg_document = Some(svg(ANIMATED));
+        a.svg_document = Some(Box::new(svg(ANIMATED)));
         if kind != "native" {
             let content = payload(if kind == "stale-content" { "content" } else { kind }, 1);
             crate::css::apply_property(Arc::make_mut(&mut a.style), "content", "url(fixture.svg)");
@@ -359,7 +359,7 @@ fn svg_payload_visibility_native_cleanup_and_control_changes_parity() {
         pair(&mut a, &mut b, now + Duration::from_millis(500), band);
         let previous = a.svg_animation_overrides.clone();
         for node in [&mut a, &mut b] {
-            node.svg_document = Some(svg(&ANIMATED.replace("values=\"0;8\"", "values=\"8;0\"")));
+            node.svg_document = Some(Box::new(svg(&ANIMATED.replace("values=\"0;8\"", "values=\"8;0\""))));
         }
         pair(&mut a, &mut b, now + Duration::from_millis(625), band);
         assert_ne!(a.svg_animation_overrides, previous, "changed source is sampled immediately");
@@ -374,8 +374,8 @@ fn svg_payload_visibility_native_cleanup_and_control_changes_parity() {
         pair(&mut a, &mut b, now + Duration::from_millis(1250), band);
         assert!(!a.svg_animation_overrides.is_empty());
         for node in [&mut a, &mut b] {
-            node.svg_document = Some(svg(STATIC));
-            Arc::make_mut(&mut node.style).visibility = !hidden;
+            node.svg_document = Some(Box::new(svg(STATIC)));
+            Arc::make_mut(&mut node.style).text.visibility = !hidden;
         }
         let (tick, work, _) = pair(&mut a, &mut b, now + Duration::from_millis(1500), band);
         assert!(!tick.0 && !tick.1);
@@ -404,7 +404,7 @@ fn svg_payload_visibility_background_source_eligibility_and_content_replacement_
     assert_eq!(a.svg_background_sources[0].overrides, initial);
     for node in [&mut a, &mut b] {
         node.svg_background_sources[0].animation_eligible = true;
-        Arc::make_mut(&mut node.style).background_image_url = "changed.svg".into();
+        Arc::make_mut(&mut node.style).background.background_image_url = "changed.svg".into();
     }
     let (tick, _, _) = pair(&mut a, &mut b, now + Duration::from_millis(750), band);
     assert!(!tick.0 && tick.2.is_empty());
@@ -439,7 +439,7 @@ fn svg_payload_visibility_background_source_eligibility_and_content_replacement_
     for node in [&mut a, &mut b] {
         crate::css::apply_property(Arc::make_mut(&mut node.style), "content", "normal");
         assert!(crate::types::reconcile_content_image(node, "https://example.test/"));
-        node.svg_document = Some(svg(ANIMATED));
+        node.svg_document = Some(Box::new(svg(ANIMATED)));
     }
     let (tick, work, _) = pair(&mut a, &mut b, now + Duration::from_millis(1250), band);
     assert!(tick.0 && tick.1);

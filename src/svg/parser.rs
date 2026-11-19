@@ -3,10 +3,12 @@
 //! This parser intentionally starts with SVG document/tree concerns only. CSS
 //! cascade, layout, and paint are separate phases in this module.
 
-use super::animation::parse_animation_element;
+use super::animation::{SvgAnimationKind, parse_animation_element};
 use super::tree::{SvgAttribute, SvgDocument, SvgNode};
 
-const MAX_ELEMENT_DEPTH: usize = 256;
+/// Element nesting stops at the depth every pass shares
+/// (`stack_guard::MAX_TREE_DEPTH`); the parse itself is iterative.
+const MAX_ELEMENT_DEPTH: usize = crate::layout::stack_guard::MAX_TREE_DEPTH;
 const MAX_ENTITY_DEPTH: usize = 32;
 const MAX_ENTITY_DECLARATIONS: usize = 1024;
 const MAX_ENTITY_EXPANSION_BYTES: usize = 8 * 1024 * 1024;
@@ -18,12 +20,24 @@ pub struct SvgParseError {
 }
 
 pub fn parse_svg_document(input: &str) -> Result<SvgDocument, SvgParseError> {
+    parse_svg_document_mode(input, false)
+}
+
+/// Inline `<svg>` in an HTML document is foreign content: the HTML parser
+/// matches an end tag against the open elements by ASCII-lowercased name
+/// (`</clippath>` closes `<clipPath>`), popping up to the match, and ignores
+/// an end tag that matches none (HTML §13.2.6.5), where XML would reject it.
+pub fn parse_inline_svg_document(input: &str) -> Result<SvgDocument, SvgParseError> {
+    parse_svg_document_mode(input, true)
+}
+
+fn parse_svg_document_mode(input: &str, html: bool) -> Result<SvgDocument, SvgParseError> {
     let mut parser = Parser { input, pos: 0, entities: Default::default(),
-        entity_budget: MAX_ENTITY_EXPANSION_BYTES };
+        entity_budget: MAX_ENTITY_EXPANSION_BYTES, html, has_class_timeline: false };
     parser.skip_misc()?;
     let root = parser.parse_element()?;
     parser.skip_misc()?;
-    Ok(SvgDocument { root, target_id: None, external_documents: Default::default(), external_images: Default::default(), resource_base: None, image_document: false })
+    Ok(SvgDocument { root, has_class_timeline: parser.has_class_timeline, timing_sample: Default::default(), target_id: None, external_documents: Default::default(), cors_gradient_documents: None, external_images: Default::default(), resource_base: None, image_document: false, image_fonts: None, link_source: None, text_lines: Default::default(), projected_text_geometry: None, current_view: None, quirks: false })
 }
 
 struct Parser<'a> {
@@ -31,9 +45,19 @@ struct Parser<'a> {
     pos: usize,
     entities: std::collections::HashMap<&'a str, &'a str>,
     entity_budget: usize,
+    html: bool,
+    has_class_timeline: bool,
 }
 
 impl<'a> Parser<'a> {
+    fn finalize_animation(&mut self, node: &mut SvgNode) {
+        node.animation = parse_animation_element(node);
+        self.has_class_timeline |= node.animation.as_ref().is_some_and(|animation| {
+            animation.kind != SvgAnimationKind::AnimateMotion
+                && animation.target_attribute.as_deref() == Some("class")
+        });
+    }
+
     fn parse_open_element(&mut self) -> Result<(SvgNode, bool, String), SvgParseError> {
         self.expect("<")?;
         if self.starts_with("/") {
@@ -45,7 +69,7 @@ impl<'a> Parser<'a> {
         loop {
             self.skip_ws();
             if self.consume("/>") {
-                node.animation = parse_animation_element(&node);
+                self.finalize_animation(&mut node);
                 return Ok((node, true, name.to_string()));
             }
             if self.consume(">") {
@@ -62,10 +86,13 @@ impl<'a> Parser<'a> {
             return Ok(root);
         }
         let mut stack = vec![(root, name)];
+        // Open elements closed early by the depth bound, whose end tags are
+        // still to come (see the `<` arm).
+        let mut flattened: Vec<String> = Vec::new();
         loop {
             if self.pos >= self.input.len() {
                 while let Some((mut node, _)) = stack.pop() {
-                    node.animation = parse_animation_element(&node);
+                    self.finalize_animation(&mut node);
                     if let Some(parent) = stack.last_mut() {
                         parent.0.children.push(node);
                     } else {
@@ -79,14 +106,33 @@ impl<'a> Parser<'a> {
                 let close = self.parse_name()?;
                 self.skip_ws();
                 self.expect(">")?;
+                if let Some(last) = flattened.last()
+                    && (if self.html { last.eq_ignore_ascii_case(&close) } else { *last == close })
+                {
+                    flattened.pop();
+                    continue;
+                }
+                if self.html {
+                    // Pop the elements above the lowercased match into their
+                    // parents; an end tag naming no open element is ignored.
+                    let Some(depth) = stack.iter().rposition(|(_, name)| name.eq_ignore_ascii_case(&close)) else {
+                        continue;
+                    };
+                    while stack.len() > depth + 1 {
+                        let (mut node, _) = stack.pop().expect("above the match");
+                        self.finalize_animation(&mut node);
+                        stack.last_mut().expect("match stays open").0.children.push(node);
+                    }
+                }
                 let (mut node, name) = stack.pop().expect("SVG parser retains its open root");
+                let name = if self.html { close.to_string() } else { name };
                 if close != name {
                     return Err(self.error(&format!(
                         "mismatched closing tag: expected </{}>, got </{}>",
                         name, close
                     )));
                 }
-                node.animation = parse_animation_element(&node);
+                self.finalize_animation(&mut node);
                 if let Some(parent) = stack.last_mut() {
                     parent.0.children.push(node);
                     continue;
@@ -106,10 +152,16 @@ impl<'a> Parser<'a> {
                 continue;
             }
             if self.starts_with("<") {
-                if stack.len() >= MAX_ELEMENT_DEPTH {
-                    return Err(self.error("SVG element nesting limit exceeded"));
-                }
                 let (child, closed, name) = self.parse_open_element()?;
+                // Past the shared tree-depth bound, a new element becomes a
+                // sibling of the deepest open one instead of its child, as
+                // the HTML parser does (Blink's 512 rule): nothing is dropped.
+                if stack.len() >= MAX_ELEMENT_DEPTH {
+                    let (mut deepest, deepest_name) = stack.pop().expect("depth bound > 1");
+                    self.finalize_animation(&mut deepest);
+                    stack.last_mut().expect("depth bound > 1").0.children.push(deepest);
+                    flattened.push(deepest_name);
+                }
                 if closed {
                     stack.last_mut().unwrap().0.children.push(child);
                 } else {
@@ -139,9 +191,15 @@ impl<'a> Parser<'a> {
     fn parse_attribute(&mut self) -> Result<SvgAttribute, SvgParseError> {
         let raw_name = self.parse_name()?;
         self.skip_ws();
-        self.expect("=")?;
-        self.skip_ws();
-        let value = self.parse_quoted_or_unquoted_value()?;
+        // HTML tokenization permits attributes with an omitted value,
+        // including on descendants of a foreign-content integration point.
+        let value = if self.html && !self.starts_with("=") {
+            ""
+        } else {
+            self.expect("=")?;
+            self.skip_ws();
+            self.parse_quoted_or_unquoted_value()?
+        };
         let (namespace, name) = match raw_name.split_once(':') {
             Some((ns, local)) => (Some(ns.to_string()), local.to_string()),
             None => (None, raw_name.to_string()),
@@ -692,6 +750,25 @@ mod tests {
     }
 
     #[test]
+    fn inline_svg_accepts_html_attributes_with_omitted_values() {
+        let source = r#"<svg focusable><foreignObject width="10" height="10">
+            <video autoplay id="v" src="/media/test.webm" loop></video>
+        </foreignObject><rect width="3" height="4"/></svg>"#;
+        let doc = parse_inline_svg_document(source).unwrap();
+        assert_eq!(doc.root.attr("focusable"), Some(""));
+        let video = &doc.root.children[0].children[0];
+        assert_eq!(video.kind, SvgElementKind::Unknown("video".to_string()));
+        assert_eq!(video.attr("autoplay"), Some(""));
+        assert_eq!(video.attr("id"), Some("v"));
+        assert_eq!(video.attr("src"), Some("/media/test.webm"));
+        assert_eq!(video.attr("loop"), Some(""));
+        assert_eq!(doc.root.children[1].kind, SvgElementKind::Rect);
+
+        let xml = r#"<svg><foreignObject><video autoplay></video></foreignObject></svg>"#;
+        assert!(parse_svg_document(xml).is_err());
+    }
+
+    #[test]
     fn parses_metadata_and_anchor_as_typed_elements() {
         let doc = parse_svg_document(
             r##"<svg><title>Name</title><desc>Desc</desc><metadata>m</metadata><a href="#x"><rect/></a></svg>"##,
@@ -828,15 +905,27 @@ mod tests {
             "</g>".repeat(MAX_ELEMENT_DEPTH)
         );
         assert!(parse_svg_document(&at_limit).is_ok());
+        fn depth_and_count(node: &SvgNode) -> (usize, usize) {
+            node.children.iter().map(depth_and_count)
+                .fold((1, 1), |(depth, count), (d, c)| (depth.max(d + 1), count + c))
+        }
         for closed in [false, true] {
             let mut excessive = "<g>".repeat(20_000);
             if closed {
                 excessive.push_str(&"</g>".repeat(20_000));
             }
-            let err = parse_svg_document(&excessive).unwrap_err();
-            assert_eq!(err.message, "SVG element nesting limit exceeded");
-            assert_eq!(err.offset, MAX_ELEMENT_DEPTH * 3);
+            let doc = parse_svg_document(&excessive).expect("deep nesting is flattened, not an error");
+            assert_eq!(depth_and_count(&doc.root), (MAX_ELEMENT_DEPTH, 20_000));
         }
+        // MAX_TREE_DEPTH + 10: the ten extra levels and the innermost rect
+        // become siblings at the bound; the closing tags still balance, so
+        // the trailing circle lands back in the root.
+        let extra = MAX_ELEMENT_DEPTH + 10;
+        let source = format!("<svg>{}<rect id='leaf' width='1' height='1'/>{}<circle id='after' r='1'/></svg>",
+            "<g>".repeat(extra - 1), "</g>".repeat(extra - 1));
+        let doc = parse_svg_document(&source).expect("past the bound");
+        assert_eq!(depth_and_count(&doc.root), (MAX_ELEMENT_DEPTH, extra + 2));
+        assert_eq!(doc.root.children.last().and_then(|node| node.attr("id")), Some("after"));
         assert!(parse_svg_document("<svg><rect width='1' height='1'/></svg>").is_ok());
     }
 
