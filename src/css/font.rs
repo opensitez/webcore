@@ -24,6 +24,7 @@ pub(crate) fn computed_font_settings<T>(mut settings: Vec<(String, T)>) -> Vec<(
 
 pub(crate) struct FontShorthand {
     pub style: FontStyle,
+    pub oblique_angle: Option<f32>,
     pub small_caps: bool,
     pub weight: ShorthandWeight,
     pub stretch: Option<f32>,
@@ -34,17 +35,36 @@ pub(crate) struct FontShorthand {
 }
 
 pub(crate) enum ParsedFontShorthand {
-    System,
+    /// A system font keyword, resolved to its explicit subproperties.
+    System(FontShorthand),
     Explicit(FontShorthand),
+}
+
+/// CSS Fonts 4 §2.8 system fonts, resolved as Chrome does on macOS: the
+/// system UI family at NSFont systemFontSize (13), smallSystemFontSize (11)
+/// for small-caption and labelFontSize (10) for status-bar. Every other
+/// subproperty is not a platform preference and takes its initial value.
+pub(crate) fn system_font(keyword: &str) -> Option<FontShorthand> {
+    let size = match keyword {
+        "caption" | "icon" | "menu" | "message-box" => 13.0,
+        "small-caption" => 11.0,
+        "status-bar" => 10.0,
+        _ => return None,
+    };
+    Some(FontShorthand {
+        style: FontStyle::Normal, oblique_angle: None, small_caps: false,
+        weight: ShorthandWeight::Absolute(FontWeight::Normal), stretch: None, size: CssLength::Px(size), line_height: CssLength::Auto, line_height_number: None,
+        family: "system-ui".into(),
+    })
 }
 
 pub(crate) fn parse_font_shorthand(value: &str) -> Option<ParsedFontShorthand> {
     let tokens = super::syntax::split_component_tokens(value);
-    if tokens.len() == 1 && font_keyword(tokens[0]).is_some_and(|name|
-        matches!(name.as_str(), "caption" | "icon" | "menu" | "message-box" | "small-caption" | "status-bar")) {
-        return Some(ParsedFontShorthand::System);
+    if let [token] = tokens[..] && let Some(system) = font_keyword(token).and_then(|name| system_font(&name)) {
+        return Some(ParsedFontShorthand::System(system));
     }
     let mut style = None;
+    let mut oblique_angle = None;
     let mut weight = None;
     let mut stretch = None;
     let mut small_caps = false;
@@ -64,7 +84,9 @@ pub(crate) fn parse_font_shorthand(value: &str) -> Option<ParsedFontShorthand> {
                 style = Some(if keyword == "italic" { FontStyle::Italic } else { FontStyle::Oblique });
                 if keyword == "oblique" && tokens.get(index + 1)
                     .is_some_and(|angle| super::calc::parse_css_angle_deg(angle).is_some()) {
-                    super::font_face::normalize_font_style(&format!("{token} {}", tokens[index + 1]), false)?;
+                    let (parsed, angle) =
+                        super::font_face::parse_font_style(&format!("{token} {}", tokens[index + 1]))?;
+                    (style, oblique_angle) = (Some(parsed), angle);
                     index += 1;
                 }
             }
@@ -108,7 +130,7 @@ pub(crate) fn parse_font_shorthand(value: &str) -> Option<ParsedFontShorthand> {
     let offset = tokens.get(index)?.as_ptr() as usize - value.as_ptr() as usize;
     let family = normalize_font_families(value.get(offset..)?)?;
     Some(ParsedFontShorthand::Explicit(FontShorthand {
-        style: style.unwrap_or(FontStyle::Normal), small_caps,
+        style: style.unwrap_or(FontStyle::Normal), oblique_angle, small_caps,
         weight: weight.unwrap_or(ShorthandWeight::Absolute(FontWeight::Normal)),
         stretch, size, line_height, line_height_number, family,
     }))
@@ -321,7 +343,12 @@ pub(crate) struct ParsedFontFamily {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum ScriptGenericFamily { Fangsong, Kai, KhmerMul, Nastaliq }
+pub(crate) enum ScriptGenericFamily {
+    Fangsong, Kai, KhmerMul, Nastaliq,
+    /// Not authored: `serif` (true) or `sans-serif` as resolved for a content
+    /// language, inserted before that generic by `font_families_for_render`.
+    Language(crate::types::CjkLocale, bool),
+}
 
 impl ScriptGenericFamily {
     fn parse(name: &str) -> Option<Self> {
@@ -340,6 +367,8 @@ impl ScriptGenericFamily {
             Self::Kai => "generic(kai)",
             Self::KhmerMul => "generic(khmer-mul)",
             Self::Nastaliq => "generic(nastaliq)",
+            Self::Language(_, true) => "serif",
+            Self::Language(_, false) => "sans-serif",
         }
     }
 
@@ -388,7 +417,10 @@ pub(crate) fn font_families_for_render(raw: &str) -> std::sync::Arc<[ParsedFontF
     }) {
         return families;
     }
-    let families: std::sync::Arc<[ParsedFontFamily]> = parse_font_families(raw).unwrap_or_default().into();
+    let (locale, stack) = crate::types::CjkLocale::split_family(raw);
+    let mut parsed = parse_font_families(stack).unwrap_or_default();
+    if locale != crate::types::CjkLocale::None { parsed = with_language_generics(parsed, locale); }
+    let families: std::sync::Arc<[ParsedFontFamily]> = parsed.into();
     let bytes = raw.len() + families.len() * std::mem::size_of::<ParsedFontFamily>()
         + families.iter().map(|family| family.name.len()).sum::<usize>();
     if bytes <= MAX_PARSED_FAMILY_CACHE_BYTES {
@@ -408,9 +440,53 @@ pub(crate) fn font_families_for_render(raw: &str) -> std::sync::Arc<[ParsedFontF
     families
 }
 
+/// A stack tagged with a content language (`FontGroup::sync_family_locale`)
+/// tries the language's faces before each `serif`/`sans-serif`, and after a
+/// stack with no generic, which would otherwise end on the default face.
+fn with_language_generics(families: Vec<ParsedFontFamily>, locale: crate::types::CjkLocale) -> Vec<ParsedFontFamily> {
+    let language = |serif: bool| ParsedFontFamily {
+        name: if serif { "serif" } else { "sans-serif" }.into(), quoted: false,
+        script_generic: Some(ScriptGenericFamily::Language(locale, serif)),
+    };
+    let mut out = Vec::with_capacity(families.len() + 1);
+    let mut generic = false;
+    for family in families {
+        if !family.quoted && family.script_generic.is_none() && matches!(family.name.as_str(), "serif" | "sans-serif") {
+            out.push(language(family.name == "serif"));
+        }
+        generic |= family.is_generic();
+        // The system UI font's own fallback cascade follows the content
+        // language (Chrome on macOS takes U+76F4 under `lang=ja` from
+        // Hiragino Sans, under `lang=zh` from PingFang; WPT css-fonts
+        // `system-ui-ja`, `system-ui-zh`, `system-ui-ja-vs-zh`), so the
+        // language's sans faces follow `system-ui` before the next family.
+        let system = !family.quoted && family.script_generic.is_none()
+            && matches!(family.name.to_ascii_lowercase().as_str(), "system-ui" | "-apple-system" | "blinkmacsystemfont");
+        out.push(family);
+        if system { out.push(language(false)); }
+    }
+    if !generic { out.push(language(false)); }
+    out
+}
+
+/// Whether the used face of a stack can be the generic `serif`/`sans-serif`
+/// or the default face, which follow the content language, rather than
+/// another generic that comes first.
+pub(crate) fn generic_follows_language(families: &str) -> bool {
+    for family in font_families_for_render(families).iter() {
+        if family.quoted || family.script_generic.is_some() { continue; }
+        match family.name.to_ascii_lowercase().as_str() {
+            "serif" | "sans-serif" | "system-ui" | "-apple-system" | "blinkmacsystemfont" => return true,
+            "monospace" | "cursive" | "fantasy" => return false,
+            _ => {}
+        }
+    }
+    true
+}
+
 fn family_keyword(name: &str) -> bool {
     matches!(name.to_ascii_lowercase().as_str(), "serif" | "sans-serif" | "system-ui"
-        | "cursive" | "fantasy" | "math" | "monospace" | "ui-serif"
+        | "cursive" | "fantasy" | "math" | "emoji" | "monospace" | "ui-serif"
         | "ui-sans-serif" | "ui-monospace" | "ui-rounded" | "fangsong")
 }
 
@@ -421,7 +497,7 @@ fn reserved_family_identifier(name: &str) -> bool {
 
 pub(crate) fn parse_font_families(raw: &str) -> Option<Vec<ParsedFontFamily>> {
     let mut families = Vec::new();
-    let mut rest = raw;
+    let mut rest = crate::types::CjkLocale::split_family(raw).1;
     loop {
         rest = &rest[super::syntax::trivia_prefix(rest).0..];
         if rest.is_empty() { return None; }
@@ -499,7 +575,7 @@ mod family_grammar_tests {
                 assert!(super::super::parser::supports_declaration_matches(property, &source), "{property}: {source}");
                 let mut style = crate::types::ComputedStyle::default();
                 super::super::apply_property(&mut style, property, &source);
-                let names = super::split_font_families(&style.font_family);
+                let names = super::split_font_families(&style.font.font_family);
                 assert_eq!(names, ["-apple-system", "BlinkMacSystemFont", name, "system-ui", "Arial", "sans-serif"]);
             }
         }
@@ -528,7 +604,7 @@ mod family_grammar_tests {
                 assert!(super::super::parser::supports_declaration_matches(property, &source));
                 let mut style = crate::types::ComputedStyle::default();
                 super::super::apply_property(&mut style, property, &source);
-                assert_eq!(style.font_family, format!("{expected}, monospace"));
+                assert_eq!(style.font.font_family, format!("{expected}, monospace"));
             }
         }
         let parsed = super::parse_font_families("\"generic(kai)\", generic(kai), serif").unwrap();
@@ -550,7 +626,7 @@ mod family_grammar_tests {
             let mut style = crate::types::ComputedStyle::default();
             super::super::apply_property(&mut style, "font-family", "monospace");
             super::super::apply_property(&mut style, "font-family", source);
-            assert_eq!(style.font_family, "monospace", "{source}");
+            assert_eq!(style.font.font_family, "monospace", "{source}");
         }
     }
 
@@ -582,19 +658,19 @@ mod family_grammar_tests {
             let mut style = crate::types::ComputedStyle::default();
             super::super::apply_property(&mut style, "font", value);
             assert!(super::super::parser::supports_declaration_matches("font", value));
-            assert_eq!(style.font_style, crate::types::FontStyle::Italic);
-            assert!(style.small_caps);
-            assert_eq!(style.font_weight, crate::types::FontWeight::Value(650));
-            assert_eq!(style.font_stretch, 75.0);
-            assert_eq!(style.font_size.resolve_vp(16.0, 100.0, 16.0, 100.0, 100.0), 16.0);
-            assert_eq!(style.line_height, crate::types::CssLength::Em(1.5));
-            assert_eq!(super::split_font_families(&style.font_family), ["A,B", "serif"]);
+            assert_eq!(style.font.font_style, crate::types::FontStyle::Italic);
+            assert!(style.font.small_caps);
+            assert_eq!(style.font.font_weight, crate::types::FontWeight::Value(650));
+            assert_eq!(style.font.font_stretch, 75.0);
+            assert_eq!(style.font.font_size.resolve_vp(16.0, 100.0, 16.0, 100.0, 100.0), 16.0);
+            assert_eq!(style.font.line_height, crate::types::CssLength::Em(1.5));
+            assert_eq!(super::split_font_families(&style.font.font_family), ["A,B", "serif"]);
         }
         let mut style = crate::types::ComputedStyle::default();
         super::super::apply_property(&mut style, "line-height", "2");
         for value in ["-1", "-2px", "auto", "NaN", "infinity", "normal garbage"] {
             super::super::apply_property(&mut style, "line-height", value);
-            assert_eq!(style.line_height, crate::types::CssLength::Em(2.0), "{value}");
+            assert_eq!(style.font.line_height, crate::types::CssLength::Em(2.0), "{value}");
             assert!(!super::super::parser::supports_declaration_matches("line-height", value));
         }
     }
@@ -657,7 +733,7 @@ mod family_grammar_tests {
             assert!(parse_font_families(raw).is_none(), "{raw}");
             assert!(!crate::css::parser::supports_declaration_matches("font-family", raw), "{raw}");
             crate::css::apply_property(&mut style, "font-family", raw);
-            assert_eq!(style.font_family, "monospace", "{raw}");
+            assert_eq!(style.font.font_family, "monospace", "{raw}");
         }
     }
 
@@ -670,8 +746,8 @@ mod family_grammar_tests {
             assert!(crate::css::parser::supports_declaration_matches(property, source));
             let mut style = ComputedStyle::default();
             crate::css::apply_property(&mut style, property, source);
-            assert_eq!(style.font_family, expected);
-            if property == "font" { assert_eq!(style.font_size, crate::types::CssLength::Px(16.0)); }
+            assert_eq!(style.font.font_family, expected);
+            if property == "font" { assert_eq!(style.font.font_size, crate::types::CssLength::Px(16.0)); }
         }
     }
 
@@ -681,7 +757,7 @@ mod family_grammar_tests {
         let doc = renderer.load_html_vp(r#"<!doctype html><style>#compiled{font-family:"A,B",monospace}#variable{--family:A\,B,monospace;font-family:var(--family)}</style><p id='compiled'>Compiled</p><p id='inline' style='font-family:"A,B",monospace'>Inline</p><p id='variable'>Variable</p><p id='shorthand' style='font:20px "A,B",monospace'>Shorthand</p>"#, 400.0, 200.0);
         for id in ["compiled", "inline", "variable", "shorthand"] {
             let node = doc.get_element_by_id(id).unwrap();
-            assert_eq!(split_font_families(&doc.get_computed_style(node).unwrap().font_family),
+            assert_eq!(split_font_families(&doc.get_computed_style(node).unwrap().font.font_family),
                 ["A,B", "monospace"], "{id}");
         }
     }
@@ -885,11 +961,11 @@ mod tests {
         super::super::apply_css_value(&mut style, PropertyId::FontStretch, &width);
         super::super::apply_property(&mut style, "font-weight", "1001");
         super::super::apply_property(&mut style, "font-width", "-10%");
-        assert_eq!(style.font_weight.value(), 550);
-        assert_eq!(style.font_stretch, 95.0);
+        assert_eq!(style.font.font_weight.value(), 550);
+        assert_eq!(style.font.font_stretch, 95.0);
         super::super::apply_property(&mut style, "font-style", "italic");
         super::super::apply_property(&mut style, "font-style", "oblique 100deg");
-        assert_eq!(style.font_style, FontStyle::Italic);
+        assert_eq!(style.font.font_style, FontStyle::Italic);
         for condition in [
             "(font-width: calc(80% + 15%))",
             "(font-weight: calc(400 + 150))",
@@ -977,4 +1053,10 @@ mod tests {
             assert!(parse_variation_settings_checked(value).is_none(), "{value}");
         }
     }
+}
+
+/// Whether the family list is exactly the generic `monospace`: browsers then
+/// use the fixed-pitch default size (`monospace, monospace` opts out).
+pub(crate) fn is_bare_monospace(families: &str) -> bool {
+    families.trim().eq_ignore_ascii_case("monospace")
 }

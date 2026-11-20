@@ -182,7 +182,7 @@ fn resolve_fill(style: &ComputedStyle, context: HtmlTextPaintContext) -> Result<
     if colors.len() != 1 { return Err(GeneralPaintReason::InvalidList(PropertyId::FillColor)); }
     // Fill-rule does not alter font-defined glyph interiors. Fragmentation
     // areas affect resource positioning, not uniform solid paint.
-    Ok(SolidFill { color: colors[0].resolve(style.color),
+    Ok(SolidFill { color: colors[0].resolve(style.text.color),
         opacity: opacity(style, PropertyId::FillOpacity, context)? })
 }
 
@@ -206,7 +206,7 @@ fn resolve_stroke(style: &ComputedStyle, context: HtmlTextPaintContext)
     for width in used_widths { resolve_width(width, context, percentage_basis)?; }
     Ok(SolidStroke { opacity: opacity(style, PropertyId::StrokeOpacity, context)?,
         geometry: geometry(style)?, dash: resolve_dash(style, context)?,
-        images, colors, widths: used_widths, layer_count, current_color: style.color, context, percentage_basis })
+        images, colors, widths: used_widths, layer_count, current_color: style.text.color, context, percentage_basis })
 }
 
 fn geometry(style: &ComputedStyle) -> Result<SolidStrokeGeometry, GeneralPaintReason> {
@@ -375,6 +375,7 @@ mod tests {
         let fonts = crate::types::FontRelativeMetrics {
             current: crate::types::FontRelativeRatios { ch: Some(0.5), ..Default::default() },
             root: Default::default(),
+            ..Default::default()
         };
         fill_stroke::finalize_with_context(&mut style, &fill_stroke::PaintLengthContext {
             font_px: 20.0, root_font_px: 16.0, viewport: [800.0, 200.0],
@@ -388,7 +389,7 @@ mod tests {
 
     fn style(declarations: &[(&str, &str)]) -> ComputedStyle {
         let mut style = ComputedStyle::default();
-        style.color = Color::rgb(12, 34, 56);
+        style.text.color = Color::rgb(12, 34, 56);
         for &(name, value) in declarations { super::super::apply_property(&mut style, name, value); }
         style
     }
@@ -427,7 +428,7 @@ mod tests {
             ("-webkit-text-fill-color", "red"), ("fill-rule", "evenodd")]);
         let paint = resolve(&fill_style, context());
         let PaintChannel::ResolvedSolid(fill) = paint.fill else { panic!("solid fill"); };
-        assert_eq!(fill.color, fill_style.color);
+        assert_eq!(fill.color, fill_style.text.color);
         assert_eq!(fill.color.a, 255);
         assert_eq!(fill.opacity, 0.25);
         assert!(matches!(paint.stroke, PaintChannel::Untouched));
@@ -452,7 +453,7 @@ mod tests {
         assert_eq!(layers.iter().map(|l| l.width).collect::<Vec<_>>(), [2.0, 40.0, 2.0, 40.0, 2.0]);
         assert_eq!(layers.iter().map(|l| l.color).collect::<Vec<_>>(),
             [Color::TRANSPARENT, Color::TRANSPARENT, Color::TRANSPARENT,
-                Color::rgb(255, 0, 0), style.color]);
+                Color::rgb(255, 0, 0), style.text.color]);
         let style = self::style(&[("stroke-color", "red, blue, green"),
             ("stroke-image", "none"), ("stroke-width", "1px, 2px, 3px, 4px, 5px")]);
         let stroke = self::stroke(&style);

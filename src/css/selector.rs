@@ -8,11 +8,63 @@ use std::collections::{HashMap, HashSet};
 
 // ─── CSS Rule & Selector ─────────────────────────────────────────────────────
 
+#[path = "namespace.rs"]
+pub(crate) mod namespace;
+pub use namespace::NamespaceConstraint;
+
+/// A class selector's name and its interned atom.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct ClassName {
+    name: String,
+    atom: super::atoms::Atom,
+}
+
+impl ClassName {
+    pub fn new(name: impl Into<String>) -> Self {
+        let name = name.into();
+        let atom = super::atoms::intern(&name);
+        Self { name, atom }
+    }
+
+    pub(crate) fn atom(&self) -> super::atoms::Atom {
+        self.atom
+    }
+}
+
+impl From<String> for ClassName {
+    fn from(name: String) -> Self { Self::new(name) }
+}
+
+impl From<&str> for ClassName {
+    fn from(name: &str) -> Self { Self::new(name) }
+}
+
+impl std::ops::Deref for ClassName {
+    type Target = String;
+    fn deref(&self) -> &String { &self.name }
+}
+
+impl PartialEq<str> for ClassName {
+    fn eq(&self, other: &str) -> bool { self.name == other }
+}
+
+impl PartialEq<&str> for ClassName {
+    fn eq(&self, other: &&str) -> bool { self.name == *other }
+}
+
+impl std::fmt::Display for ClassName {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(&self.name)
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Hash)]
 pub enum SelectorPart {
     Tag(String),
+    /// Namespace of the element represented by this compound; zero specificity.
+    Namespace(NamespaceConstraint),
     Id(String),
-    Class(String),
+    Class(ClassName),
     Universal,
     PseudoClass(String),
     /// Parsed An+B, evaluated without tokenizing during selector matching.
@@ -41,6 +93,7 @@ pub enum SelectorPart {
     /// stylesheet spells those `[type=hidden i]`, and without the flag the
     /// parser folded the ` i` into the value and the rule matched nothing.
     Attribute {
+        namespace: NamespaceConstraint,
         name: String,
         op: AttrOp,
         value: String,
@@ -85,6 +138,9 @@ pub enum AttrOp {
 /// more damaging of the two wrong answers.
 pub fn is_known_pseudo_class(name: &str) -> bool {
     let base = name.split('(').next().unwrap_or(name);
+    if base == "active-view-transition" {
+        return name == base;
+    }
     if base.starts_with('-') {
         return true;
     }
@@ -118,17 +174,19 @@ pub fn is_known_pseudo_class(name: &str) -> bool {
         | "fullscreen" | "modal" | "picture-in-picture" | "popover-open"
         | "open" | "closed" | "heading"
         // Shadow tree
-        | "host" | "host-context" | "defined" | "state" | "slotted"
+        | "host" | "host-context" | "defined" | "state" | "slotted" | "has-slotted"
     )
 }
 
 /// Recognition alone is not sufficient for a truthful selector() query.
 /// Keep recognized-but-inert selectors valid in ordinary unforgiving lists.
+/// `:buffering`, `:stalled` and `:volume-locked` are supported: they match
+/// per HTML §4.16.3, and this UA's synchronous media runtime never stalls a
+/// fetch or locks the volume, so their false answers are the right ones.
 pub(super) fn pseudo_class_has_matching_support(name: &str) -> bool {
     is_known_pseudo_class(name) && !name.starts_with('-') && !matches!(name,
         "matches" | "any" | "current" | "past" | "future" | "heading"
-        | "fullscreen" | "picture-in-picture"
-        | "buffering" | "stalled" | "volume-locked")
+        | "picture-in-picture")
 }
 
 #[cfg(test)]
@@ -144,6 +202,10 @@ mod conditional_selector_follow_up_tests {
             let selector = super::super::parser::parse_selector(source);
             assert!(selector.valid, "{source}");
             assert!(selector.matches_box(node), "{source}");
+        }
+        for source in ["|p", "* |p"] {
+            let selector = super::super::parser::parse_selector(source);
+            assert!(selector.valid && !selector.matches_box(node), "{source}: HTML p has a namespace");
         }
         for (source, specificity) in [
             ("*|p", 1), ("*|*", 0), ("[|title]", 10),
@@ -290,6 +352,9 @@ pub struct CssSelector {
     pub has_negated_hover: bool,
     pub has_active: bool,
     pub has_visited: bool,
+    /// Mentions `:link`, whose answer for a subject link differs between its
+    /// normal style and its visited variant (selectors-4 §9.1).
+    pub has_link: bool,
     /// Parts with :hover/:active/:visited stripped. Cached to avoid per-match allocation.
     pub base_parts: SelectorParts,
     /// True when selector is a single simple selector (`.class`, `tag`, `#id`) with
@@ -311,6 +376,7 @@ impl CssSelector {
         let has_negated_hover = parts.iter().any(selector_part_has_negated_hover);
         let has_active = selector_parts_have_state_impl(&parts, "active", false);
         let has_visited = selector_parts_have_state_impl(&parts, "visited", false);
+        let has_link = selector_parts_have_state_impl(&parts, "link", false);
         let base_parts = if has_hover || has_active || has_visited {
             strip_state_pseudos_from_parts(&parts)
         } else {
@@ -339,6 +405,7 @@ impl CssSelector {
             has_negated_hover,
             has_active,
             has_visited,
+            has_link,
             base_parts: base_parts.into(),
             is_simple,
             valid: true,
@@ -443,6 +510,7 @@ impl CssSelector {
             type_child_index: 0,
             type_sibling_count: 1,
             html_box: Some(b),
+            namespaces: Some(&b.namespaces),
             ancestor_nodes: &[],
             hover_chain: &empty_hover,
             focus_within_chain: &empty_focus,
@@ -476,6 +544,7 @@ impl CssSelector {
             type_child_index: 0,
             type_sibling_count: 1,
             html_box: Some(b),
+            namespaces: Some(&b.namespaces),
             ancestor_nodes: &[],
             hover_chain: &empty_hover,
             focus_within_chain: &empty_focus,
@@ -510,6 +579,7 @@ impl CssSelector {
         ancestors: &[AncestorInfo],
         ctx: &MatchContext<'_>,
     ) -> bool {
+        let ctx = MatchContext { namespaces: Some(&b.namespaces), ..*ctx };
         matches_selector_with_ancestors(
             &self.parts,
             &b.tag,
@@ -517,7 +587,7 @@ impl CssSelector {
             child_index,
             sibling_count,
             ancestors,
-            ctx,
+            &ctx,
         )
     }
 
@@ -546,7 +616,9 @@ impl NativeSelectorState {
         const VALUE: &[&str] = &["placeholder-shown", "blank", "valid", "invalid",
             "in-range", "out-of-range", "user-valid", "user-invalid"];
         match self {
-            Self::Value => VALUE.iter().any(|state| selector_has_state(selector, state)),
+            // `:dir()` reads a dir=auto text control's value (HTML §3.2.6.4).
+            Self::Value => VALUE.iter().any(|state| selector_has_state(selector, state))
+                || selector_parts_have_dir(&selector.parts),
             Self::Focus => ["focus", "focus-visible", "focus-within"].iter()
                 .any(|state| selector_has_state(selector, state)),
             Self::Checked => ["checked", "indeterminate", "default"].iter()
@@ -562,6 +634,17 @@ impl NativeSelectorState {
             || rule.scopes.iter().any(|scope| scope.root.iter().chain(scope.limit.iter())
                 .any(|selector| self.affects(selector)))
     }
+}
+
+fn selector_parts_have_dir(parts: &[SelectorPart]) -> bool {
+    parts.iter().any(|part| match part {
+        SelectorPart::PseudoClass(name) => name.get(..4).is_some_and(|head| head.eq_ignore_ascii_case("dir(")),
+        SelectorPart::Not(inner) => selector_parts_have_dir(&inner.parts),
+        SelectorPart::Is(list) | SelectorPart::Where(list) | SelectorPart::Has(list)
+            | SelectorPart::NthFiltered { selectors: list, .. } =>
+            list.iter().any(|selector| selector_parts_have_dir(&selector.parts)),
+        _ => false,
+    })
 }
 
 fn selector_part_has_negated_hover(part: &SelectorPart) -> bool {

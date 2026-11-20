@@ -36,7 +36,8 @@ pub(crate) fn longhand_is_padding(name: &str) -> Option<bool> {
 
 pub(crate) fn animation_value<'a>(style: &'a ComputedStyle, name: &str) -> Option<&'a CssLength> {
     use super::properties::PropertyId::*;
-    let id = super::properties::physical_longhand(super::properties::resolve(name), style.writing_mode, style.direction);
+    let (mode, direction) = style.logical_property_axes();
+    let id = super::properties::physical_longhand(super::properties::resolve(name), mode, direction);
     let (is_padding, side) = match id {
         ScrollPaddingTop => (true, PhysicalSide::Top),
         ScrollPaddingRight => (true, PhysicalSide::Right),

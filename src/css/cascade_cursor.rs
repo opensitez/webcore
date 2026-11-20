@@ -6,7 +6,9 @@ use crate::types::Document;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use crate::css::cascade_parallel::{CascadeCancellation, CascadeCancelled, PreparedChildRow,
-    prepare_cascade_match_for_cursor, sibling_type_tag};
+    prepare_cascade_match_for_cursor};
+#[cfg(test)]
+use crate::css::cascade_parallel::sibling_type_tag;
 use super::cascade_preparation::PreparedCascadeSnapshot;
 
 enum CursorSnapshot {
@@ -33,7 +35,7 @@ pub struct CascadeCursorProgress {
 struct Visit {
     path: Vec<usize>,
     parent_style: Option<Arc<ComputedStyle>>,
-    vars: Arc<HashMap<String, String>>,
+    vars: Arc<crate::types::var_map::VarMap>,
     root_font_px: f32,
     child_index: usize,
     sibling_count: usize,
@@ -64,15 +66,16 @@ impl ChildRow {
     }
 
     fn new(children: &[WebCore]) -> Self {
-        let tags: Vec<_> = children.iter().map(|child| sibling_type_tag(&child.tag)).collect();
-        let mut running: HashMap<&str, usize> = HashMap::new();
+        let tags: Vec<_> = children.iter()
+            .map(|child| super::super::matching::expanded_name_key(&child.namespaces, &child.tag)).collect();
+        let mut running = HashMap::new();
         let type_indices = tags.iter().map(|tag| {
-            let next = running.entry(tag.as_ref()).or_insert(0usize);
+            let next = running.entry(tag).or_insert(0usize);
             let index = *next;
             *next += 1;
             index
         }).collect();
-        let type_totals = tags.iter().map(|tag| running[tag.as_ref()]).collect();
+        let type_totals = tags.iter().map(|tag| running[tag]).collect();
         let mut element_count = 0;
         let element_indices = children.iter().map(|child| {
             if child.is_element() {
@@ -95,7 +98,9 @@ struct OpenNode {
     visit: Visit,
     state: CascadedNodeState,
     child_style: Arc<ComputedStyle>,
-    child_vars: Arc<HashMap<String, String>>,
+    child_vars: Arc<crate::types::var_map::VarMap>,
+    /// A `details`' content slot: its slotted children inherit from it.
+    details_slot: Option<crate::css::details_slot::FlatTreeParents>,
     row: ChildRow,
     pushed_ancestor: bool,
 }
@@ -150,14 +155,18 @@ impl CascadeCursor {
 
     fn prepare<const CANCELLABLE: bool>(snapshot: CursorSnapshot, cancellation: &CascadeCancellation<'_>) -> Result<Self, CascadeCancelled> {
         cancellation.check::<CANCELLABLE>()?;
-        let (mut snapshot, authentication) = match snapshot {
+        let (mut snapshot, authentication, view_transition_state) = match snapshot {
             CursorSnapshot::Source(mut document) => {
                 #[cfg(test)]
                 crate::css::cascade_preparation::CURSOR_SOURCE_NORMALIZATIONS.with(|count| count.set(count.get() + 1));
                 crate::layout::block::unwrap_all_anonymous_blocks(&mut document.root);
-                (document, IndexAuthentication::Required)
+                let view_transition_state = document.active_view_transition_selector_state();
+                (document, IndexAuthentication::Required, view_transition_state)
             }
-            CursorSnapshot::Prepared(prepared) => (prepared.into_document(), IndexAuthentication::OwnedPrepared),
+            CursorSnapshot::Prepared(prepared) => {
+                let (document, view_transition_state) = prepared.into_parts();
+                (document, IndexAuthentication::OwnedPrepared, view_transition_state)
+            }
         };
         cancellation.check::<CANCELLABLE>()?;
         snapshot.stylesheet.set_media_environment(
@@ -179,7 +188,7 @@ impl CascadeCursor {
             let prepared = prepare_cascade_match_for_cursor::<CANCELLABLE>(
                 &snapshot.root, &snapshot.stylesheet, snapshot.viewport_w, snapshot.viewport_h,
                 cancellation,
-            )?;
+            )?.with_view_transition_state(&view_transition_state);
             cancellation.check::<CANCELLABLE>()?;
             let matches = if CANCELLABLE {
                 prepared.matches_cancellable(snapshot.focused_box, snapshot.keyboard_focus,
@@ -198,10 +207,12 @@ impl CascadeCursor {
             child_index: 0, sibling_count: 1, type_child_index: 0, type_sibling_count: 1,
             siblings: Arc::new(Vec::new()), sibling_pos: 0, share_key: None,
         };
+        let mut sharing = ShareCache::new();
+        sharing.view_transition_state = view_transition_state;
         Ok(Self {
             snapshot, matches, prepared_rows, checkpoints: vec![Checkpoint::Replay, Checkpoint::Enter(visit)],
             ancestors: Vec::new(), candidates: Vec::new(), counters: CounterState::default(),
-            sharing: ShareCache::new(), hover, focus, active, target, fallback,
+            sharing, hover, focus, active, target, fallback,
             completed: false, completed_nodes: 0,
         })
     }
@@ -237,10 +248,11 @@ impl CascadeCursor {
         let started = Instant::now();
         if self.fallback {
             let doc = &mut self.snapshot;
-            apply_cascade_vp_hover_target_url_with_active(
+            super::cascade::apply_cascade_with_document_state(
                 &mut doc.root, &doc.stylesheet, None, ComputedStyle::INITIAL_FONT_SIZE_PX,
                 doc.viewport_w, doc.viewport_h, doc.focused_box, doc.keyboard_focus,
                 &self.hover, self.target, &doc.base_url, doc.active_box,
+                &self.sharing.view_transition_state,
             );
             self.checkpoints.clear();
             self.completed = true;
@@ -278,8 +290,8 @@ impl CascadeCursor {
         let (node, following) = node_and_following_at_mut(&mut self.snapshot.root, &visit.path);
         let before = node.style.clone();
         if matches!(node.tag.as_str(), "::before" | "::after") {
-            if visit.parent_style.as_ref().is_some_and(|parent| flex_or_grid(parent.display)) {
-                blockify_flex_or_grid_item(Arc::make_mut(&mut node.style));
+            if let Some(parent) = visit.parent_style.as_ref() {
+                blockify_for_parent(parent, &mut node.style);
             }
             node.layout.layout_dirty = true;
             self.completed_nodes += 1;
@@ -322,8 +334,9 @@ impl CascadeCursor {
         };
         let pushed_ancestor = !node.children.is_empty();
         if pushed_ancestor {
-            self.ancestors.push(AncestorInfo {
-                tag: node.tag.clone(), attributes: Arc::new(node.attributes.clone()),
+            self.ancestors.push(AncestorInfo { shadow_host: false,
+                focus_host: crate::css::matching::is_focus_host(node, self.snapshot.focused_box, &self.focus),
+                tag: node.tag.clone(), namespaces: node.namespaces.clone(), attributes: Arc::new(node.attributes.clone()),
                 auto_direction: super::super::matching::auto_direction(node),
                 child_index: visit.child_index, sibling_count: visit.sibling_count,
                 type_child_index: visit.type_child_index, type_sibling_count: visit.type_sibling_count,
@@ -334,6 +347,7 @@ impl CascadeCursor {
         }
         let child_style = node.style.clone();
         let child_vars = state.local_vars.clone().unwrap_or_else(|| visit.vars.clone());
+        let details_slot = crate::css::details_slot::FlatTreeParents::of(node);
         let row = if let Some(row) = self.prepared_rows.remove(&node.node_id)
             .filter(|row| row.matches_children(&node.children))
         {
@@ -345,7 +359,7 @@ impl CascadeCursor {
             ChildRow::new(&node.children)
         };
         self.checkpoints.push(Checkpoint::Children(OpenNode {
-            visit, state, child_style, child_vars, row, pushed_ancestor,
+            visit, state, child_style, child_vars, details_slot, row, pushed_ancestor,
         }));
         false
     }
@@ -358,14 +372,21 @@ impl CascadeCursor {
             let child = &parent.children[i];
             let mut path = open.visit.path.clone();
             path.push(i);
+            // A slotted child inherits from its slot (css-scoping-1 §3.1;
+            // HTML §15.3.8 `::details-content`).
+            let slotted = open.details_slot.as_ref().and_then(|parents| parents.slot_style(i, child));
+            let (parent_style, vars) = match slotted {
+                Some(slot) => (slot.clone(), slot.custom_props.clone()),
+                None => (open.child_style.clone(), open.child_vars.clone()),
+            };
             let visit = Visit {
-                path, parent_style: Some(open.child_style.clone()), vars: open.child_vars.clone(),
+                path, parent_style: Some(parent_style.clone()), vars,
                 root_font_px: open.state.root_font_px,
                 child_index: if child.is_element() { open.row.element_indices[i] } else { i },
                 sibling_count: if child.is_element() { open.row.element_count } else { open.row.count },
                 type_child_index: open.row.type_indices[i], type_sibling_count: open.row.type_totals[i],
                 siblings: open.row.siblings.clone(), sibling_pos: open.row.element_indices[i],
-                share_key: cascade_child_share_key_with_candidate_admission(child, &self.snapshot.stylesheet, parent.node_id, &open.child_style,
+                share_key: cascade_child_share_key_with_candidate_admission(child, &self.snapshot.stylesheet, parent.node_id, &parent_style,
                     self.snapshot.focused_box, &self.hover, &self.active, &mut self.candidates, &mut self.sharing,
                     open.row.sharing_candidate_admission.get(i).copied().flatten()),
             };
@@ -385,16 +406,10 @@ impl CascadeCursor {
     fn complete_child(&mut self, visit: &Visit) {
         if let Some(parent) = &visit.parent_style {
             let child = node_at_mut(&mut self.snapshot.root, &visit.path);
-            if flex_or_grid(parent.display) {
-                blockify_flex_or_grid_item(Arc::make_mut(&mut child.style));
-            }
+            blockify_for_parent(parent, &mut child.style);
             cache_cascaded_child_style(child, visit.share_key.clone(), &mut self.sharing);
         }
     }
-}
-
-fn flex_or_grid(display: Display) -> bool {
-    matches!(display, Display::Flex | Display::InlineFlex | Display::Grid | Display::InlineGrid)
 }
 
 fn cursor_whole_pass_fallback(root: &WebCore,
@@ -845,7 +860,7 @@ mod tests {
         while !cursor.is_complete() {
             cursor.step(1, Duration::ZERO);
             let current = find(cursor.root());
-            if current.color == crate::Color::rgb(255, 0, 0) {
+            if current.text.color == crate::Color::rgb(255, 0, 0) {
                 if let Some(previous) = &retained { assert!(Arc::ptr_eq(previous, &current)); }
                 else { retained = Some(current); }
             }
@@ -915,7 +930,7 @@ mod tests {
             while !cursor.is_complete() { cursor.step(1, Duration::ZERO); }
             let anchor = crate::tests::harness::find_box(cursor.root(), &|node|
                 node.attributes.get("id").is_some_and(|id| id == "anchor")).unwrap();
-            assert_eq!(anchor.style.color, crate::Color::rgb(255, 0, 0),
+            assert_eq!(anchor.style.text.color, crate::Color::rgb(255, 0, 0),
                 "zero_id={zero_id}, zero_sibling_id={zero_sibling_id}");
             assert_tree(cursor.root(), &expected);
         }

@@ -9,31 +9,45 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use super::rule::SharedCssPreparation;
 
+/// Rule indices by selector key (id, class, tag or attribute name). Lookups
+/// compare the full key, so the index uses the fixed-key hasher.
+pub(crate) type RuleIndex = HashMap<String, Vec<usize>, crate::layout::fast_hash::FastBuildHasher>;
+
 #[derive(Clone, Debug)]
 struct PreparedIndexIdentity {
-    by_id: std::sync::Weak<HashMap<String, Vec<usize>>>,
-    by_class: std::sync::Weak<HashMap<String, Vec<usize>>>,
-    by_tag: std::sync::Weak<HashMap<String, Vec<usize>>>,
+    by_id: std::sync::Weak<RuleIndex>,
+    by_class: std::sync::Weak<RuleIndex>,
+    by_tag: std::sync::Weak<RuleIndex>,
+    by_attribute: std::sync::Weak<RuleIndex>,
     universal: std::sync::Weak<Vec<usize>>,
     flags: std::sync::Weak<Vec<u8>>,
+    root_variables: std::sync::Weak<Vec<usize>>,
     native: std::sync::Weak<[Vec<usize>; 4]>,
-    aggregate: [bool; 4],
+    aggregate: [bool; 5],
 }
 
 const MAX_ROOT_VARIABLE_RULES: usize = 1024;
 const MAX_ROOT_VARIABLE_DECLARATIONS: usize = 8192;
 const MAX_ROOT_VARIABLE_BYTES: usize = 256 * 1024;
 
-// These values are resolved during the cascade, rather than against a live
-// viewport during layout/paint. Custom properties can feed any such value.
+// These values are resolved during the cascade, or retained as used geometry
+// behind layout reuse guards. Custom properties can feed any such value.
 pub(super) fn viewport_computed_property(name: &str) -> bool {
     use properties::PropertyId::*;
     let id = properties::resolve(name);
     name.starts_with("--") || super::fill_stroke::is_property(id)
         || matches!(id,
         Font | FontSize | Order | ZIndex | Opacity | TabSize | TextUnderlineOffset
-        | StrokeWidth | StrokeDasharray | StrokeDashoffset | Filter | BoxShadow | TextShadow
-        | BorderSpacing)
+        | ColumnRule | ColumnRuleWidth | RowRule | RowRuleWidth
+        // Line widths snap to device pixels at computed-value time.
+        | Border | BorderTop | BorderRight | BorderBottom | BorderLeft | BorderWidth
+        | BorderTopWidth | BorderRightWidth | BorderBottomWidth | BorderLeftWidth
+        | BorderBlock | BorderBlockStart | BorderBlockEnd | BorderBlockWidth
+        | BorderBlockStartWidth | BorderBlockEndWidth | BorderInline | BorderInlineStart
+        | BorderInlineEnd | BorderInlineWidth | BorderInlineStartWidth | BorderInlineEndWidth
+        | Outline | OutlineWidth
+        | StrokeWidth | StrokeDasharray | StrokeDashoffset | SvgPathLength | Filter | BoxShadow | TextShadow
+        | BorderSpacing | GridRowStart | GridRowEnd | GridColumnStart | GridColumnEnd | GridRow | GridColumn | GridArea)
 }
 
 pub(super) fn viewport_value_axes(value: &str) -> u8 {
@@ -59,12 +73,116 @@ pub(super) fn viewport_value_axes(value: &str) -> u8 {
 pub(super) fn viewport_declaration_axes<'a>(
     declarations: impl Iterator<Item = (&'a String, &'a String)>,
 ) -> u8 {
-    declarations.fold(0, |axes, (name, value)| {
+    let mut axes = 0;
+    for (name, value) in declarations {
+        #[cfg(test)]
+        viewport_declaration_axes_tests::record_work(0);
+        // css-values-5 §8: an `if(media(…))` value depends on the viewport
+        // in any property, custom ones included (WPT if-media-invalidation).
+        axes |= super::arbitrary_substitution::if_media_axes(value);
         let value_axes = viewport_value_axes(value);
-        axes | if viewport_computed_property(name.strip_prefix("hover-").unwrap_or(name)) {
+        if value_axes == 0 { continue; }
+        #[cfg(test)]
+        viewport_declaration_axes_tests::record_work(1);
+        axes |= if viewport_computed_property(name.strip_prefix("hover-").unwrap_or(name)) {
             value_axes
-        } else { value_axes & 4 }
-    })
+        } else { value_axes & 4 };
+        // viewport_value_axes emits only width, height and logical-axis bits.
+        if axes == 7 { break; }
+    }
+    axes
+}
+
+#[cfg(test)]
+mod viewport_declaration_axes_tests {
+    use super::*;
+
+    thread_local! {
+        static WORK: std::cell::Cell<Option<[usize; 2]>> = const { std::cell::Cell::new(None) };
+    }
+
+    pub(super) fn record_work(index: usize) {
+        WORK.with(|work| {
+            if let Some(mut counts) = work.get() {
+                counts[index] += 1;
+                work.set(Some(counts));
+            }
+        });
+    }
+
+    fn original(declarations: &[(String, String)]) -> (u8, [usize; 2]) {
+        let mut work = [0; 2];
+        let axes = declarations.iter().fold(0, |axes, (name, value)| {
+            work[0] += 1;
+            let value_axes = viewport_value_axes(value);
+            work[1] += 1;
+            axes | if viewport_computed_property(name.strip_prefix("hover-").unwrap_or(name)) {
+                value_axes
+            } else { value_axes & 4 }
+        });
+        (axes, work)
+    }
+
+    fn compare(declarations: &[(String, String)]) -> (u8, [usize; 2], [usize; 2]) {
+        struct Guard(Option<[usize; 2]>);
+        impl Drop for Guard {
+            fn drop(&mut self) { WORK.with(|work| work.set(self.0)); }
+        }
+        let (expected, original_work) = original(declarations);
+        let _guard = Guard(WORK.with(|work| work.replace(Some([0; 2]))));
+        let actual = viewport_declaration_axes(declarations.iter().map(|(name, value)| (name, value)));
+        assert_eq!(actual, expected, "{declarations:?}");
+        assert_eq!(actual & !7, 0);
+        (actual, WORK.with(|work| work.get().unwrap()), original_work)
+    }
+
+    #[test]
+    fn viewport_declaration_axes_frozen_oracle_preserves_all_bits_and_sources() {
+        let names = ["font-size", "width", "--custom", "hover-font-size", "hover-width",
+            "hover---custom", "unknown-property", "fill-size", "grid-template"];
+        let values = ["red", "12px", "var(--size)", "calc(1px + 2px)", "1vw", "1vh",
+            "1vmin", "1vmax", "1svw", "1lvh", "1dvw", "1cqw", "1cqh",
+            "1cqi", "1cqb", "1cqmin", "1cqmax", "1vi", "1vb", "1svi", "1svb",
+            "1lvi", "1lvb", "1dvi", "1dvb", "1VW", r"1v\77", r"1\76 i",
+            "calc(1vw + 2vh)", "min(1vi, 2px)", "\"1vi\"", "url(icon.svg)"];
+        assert_eq!(compare(&[]), (0, [0, 0], [0, 0]));
+        for name in names {
+            for value in values {
+                assert_eq!(viewport_value_axes(value) & !7, 0, "{value}");
+                let declaration = (name.to_owned(), value.to_owned());
+                compare(std::slice::from_ref(&declaration));
+                for prefix in ["1vw", "1vh", "1vi"] {
+                    compare(&[("--prefix".into(), prefix.into()), declaration.clone(),
+                        ("font-size".into(), "1vb".into())]);
+                }
+            }
+        }
+        for (value, expected) in [("1vw", 1), ("1vh", 2), ("1vmin", 3), ("1vi", 7)] {
+            assert_eq!(compare(&[("--custom".into(), value.into())]).0, expected);
+            assert_eq!(compare(&[("hover-font-size".into(), value.into())]).0, expected);
+            assert_eq!(compare(&[("width".into(), value.into())]).0, expected & 4);
+        }
+    }
+
+    #[test]
+    fn viewport_declaration_axes_zero_values_skip_property_resolution_exactly() {
+        let declarations = [("font-size", "12px"), ("--custom", "red"),
+            ("hover-width", "calc(1px + 2px)"), ("opacity", "var(--size)")]
+            .map(|(name, value)| (name.to_owned(), value.to_owned()));
+        assert_eq!(compare(&declarations), (0, [4, 0], [4, 4]));
+    }
+
+    #[test]
+    fn viewport_declaration_axes_saturates_only_at_all_three_bits() {
+        let mut declarations = vec![("width".into(), "1vi".into()),
+            ("font-size".into(), "1vw".into()), ("font-size".into(), "1vh".into())];
+        declarations.extend((0..128).map(|_| ("--tail".into(), "1vb".into())));
+        assert_eq!(compare(&declarations), (7, [3, 3], [131, 131]));
+        let declarations = [("font-size", "1vw"), ("font-size", "1vh"),
+            ("color", "red"), ("width", "1vw"), ("--tail", "12px")]
+            .map(|(name, value)| (name.to_owned(), value.to_owned()));
+        assert_eq!(compare(&declarations), (3, [5, 3], [5, 5]));
+    }
 }
 
 pub(super) fn viewport_length_axes(value: &CssLength) -> u8 {
@@ -109,13 +227,98 @@ fn viewport_compiled_axes(id: properties::PropertyId, value: &CssValue) -> u8 {
         CssValue::Raw(value) => viewport_value_axes(value),
         CssValue::PreparedPaint(value) => value.viewport_axes(),
         CssValue::PreparedGridTemplate(value) => viewport_value_axes(value.source()),
+        CssValue::PreparedGridPlacement(value) => viewport_value_axes(&value.source),
         CssValue::TextDecoration(value) => viewport_length_axes(&value.thickness),
         // Programmatic typed-only shadow declarations expose no raw source or
         // public component accessor. Conservatively retain both axes.
         CssValue::Shadows(_) => 3,
         _ => 0,
     };
+    if axes == 0 { return 0; }
     if viewport_computed_property(property_defs::get(id).name) { axes } else { axes & 4 }
+}
+
+#[cfg(test)]
+#[path = "stylesheet_compiled_viewport_tests.rs"]
+mod compiled_viewport_tests;
+
+#[cfg(test)]
+#[path = "stylesheet_child_sharing_tests.rs"]
+mod child_sharing_admission_tests;
+
+#[inline]
+fn rule_viewport_axes(rule: &CssRule) -> u8 {
+    #[cfg(test)]
+    if compiled_viewport_tests::original_enabled() {
+        return compiled_viewport_tests::original_loop::<false>(rule);
+    }
+    rule_viewport_axes_impl::<false>(rule)
+}
+
+#[inline]
+fn rule_viewport_axes_impl<const COUNT: bool>(rule: &CssRule) -> u8 {
+    let mut axes = viewport_declaration_axes(rule.declarations.iter()
+        .chain(rule.important_declarations.iter()).map(|(name, value)| (name, value)));
+    for (id, value) in rule.compiled_decls.iter().chain(rule.compiled_important.iter()) {
+        if axes == 7 { break; }
+        #[cfg(test)]
+        if COUNT { compiled_viewport_tests::record_work(0); }
+        // Source-backed strings and recursive payloads retain membership-first
+        // ordering. Only bounded typed contributions are worth testing early.
+        let cheap = match value {
+            CssValue::Length(length) => !matches!(length,
+                CssLength::CalcExpr(_) | CssLength::Min(_) | CssLength::Max(_) | CssLength::Clamp(_)),
+            CssValue::Raw(_) | CssValue::PreparedGridTemplate(_) | CssValue::PreparedGridPlacement(_)
+                | CssValue::IntegerCalculation(_) | CssValue::OpacityCalculation(_, _)
+                | CssValue::LengthList(_) | CssValue::LengthPair(_) | CssValue::TextDecoration(_)
+                | CssValue::PreparedPaint(_) | CssValue::Shadows(_) => false,
+            _ => true,
+        };
+        let contribution = cheap.then(|| {
+            #[cfg(test)]
+            if COUNT { compiled_viewport_tests::record_work(1); }
+            viewport_compiled_axes(*id, value)
+        });
+        if contribution.is_some_and(|bits| bits & !axes == 0) { continue; }
+        let name = property_defs::get(*id).name;
+        let contains = |declarations: &Declarations| declarations.iter().any(|(candidate, _)| {
+            #[cfg(test)]
+            if COUNT { compiled_viewport_tests::record_work(2); }
+            candidate == name
+        });
+        if !contains(&rule.declarations) && !contains(&rule.important_declarations) {
+            axes |= contribution.unwrap_or_else(|| {
+                #[cfg(test)]
+                if COUNT { compiled_viewport_tests::record_work(1); }
+                viewport_compiled_axes(*id, value)
+            });
+        }
+    }
+    axes
+}
+
+#[cfg(test)]
+#[test]
+fn retained_multicol_rule_viewport_metadata_survives_raw_and_prepared_declarations() {
+    use properties::PropertyId;
+    for (id, source, expected) in [
+        (PropertyId::ColumnRuleWidth, "2vw", 1),
+        (PropertyId::ColumnRuleWidth, "calc(1vw + 2vh)", 3),
+        (PropertyId::ColumnRuleWidth, "2cqw", 1),
+        (PropertyId::ColumnRuleWidth, "3px", 0),
+        (PropertyId::ColumnRule, "2vw solid currentcolor", 1),
+        (PropertyId::ColumnRule, "2vh dotted red", 2),
+        (PropertyId::ColumnRule, "2vi solid blue", 7),
+    ] {
+        let prepared = super::rule::pre_parse_value(id, source);
+        if id == PropertyId::ColumnRuleWidth {
+            assert!(matches!(&prepared, CssValue::Length(_)), "{source}");
+        }
+        assert_eq!(viewport_compiled_axes(id, &prepared), expected, "prepared {source}");
+        assert_eq!(viewport_compiled_axes(id, &CssValue::Raw(source.into())), expected, "raw {source}");
+        let declaration = (property_defs::get(id).name.to_owned(), source.to_owned());
+        assert_eq!(viewport_declaration_axes(std::iter::once((&declaration.0, &declaration.1))), expected);
+    }
 }
 
 #[cfg(test)]
@@ -184,12 +387,12 @@ struct RootVariableRule {
 #[derive(Debug)]
 struct RootVariablePreparation {
     rules: Vec<RootVariableRule>,
-    output: HashMap<String, String>,
+    output: crate::types::var_map::VarMap,
 }
 
 impl RootVariablePreparation {
     fn matches(&self, rules: &[CssRule], matched: &[(u32, usize, Option<u32>)],
-        output: &HashMap<String, String>) -> bool {
+        output: &crate::types::var_map::VarMap) -> bool {
         self.rules.len() == matched.len()
             && self.rules.iter().zip(matched).all(|(previous, &(specificity, index, _))| {
                 let rule = &rules[index];
@@ -242,6 +445,12 @@ thread_local! {
     // Actual sort calls and canonical resolver calls.
     static ROOT_VARIABLE_WORK: std::cell::Cell<[usize; 2]> = const { std::cell::Cell::new([0; 2]) };
     static ROOT_VARIABLE_ELIGIBILITY_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static ROOT_VARIABLE_INDEX_CLASSIFICATIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static ROOT_VARIABLE_FULL_SCAN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static ROOT_VARIABLE_COUNT_ELIGIBILITY: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
+    static REGISTRATION_FINALIZATION_ORIGINAL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static REGISTRATION_FINALIZATION_CALLS: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+    static SNAPSHOT_REPLACEMENT_ORIGINAL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 fn is_root_variable_selector(selector: &str) -> bool {
@@ -296,19 +505,75 @@ fn effective_layer_ranks(order: &[String]) -> HashMap<String, u32> {
 
 // ─── Stylesheet ───────────────────────────────────────────────────────────────
 
+/// Where a CSSOM tree insertion lands: the list's group (`None`: the
+/// sheet) and the group the new rule goes before, when the target child is one.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct GroupPlace {
+    parent: Option<usize>,
+    first_after: Option<usize>,
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct Stylesheet {
     pub rules: Vec<CssRule>,
-    pub variables: HashMap<String, String>, // CSS custom properties from :root
+    /// A quirks-mode document's sheet: rules admitted to it take the
+    /// unitless length quirk (`css::quirks`). Inherited from the quirks UA sheet.
+    pub(crate) quirks_unitless_lengths: bool,
+    pub variables: crate::types::var_map::VarMap, // CSS custom properties from :root
     root_variable_preparation: Option<Arc<RootVariablePreparation>>,
     pub font_faces: Vec<FontFaceDecl>,
+    /// `@font-face` rules inside a feature-free `@media` that does not
+    /// match: listed by the CSSOM, never loaded (`CssomRuleKind::InertFontFace`).
+    pub(crate) inert_font_faces: Vec<FontFaceDecl>,
+    /// Parsed `@font-feature-values` rules, in source order.
+    pub font_feature_values: Vec<super::font_feature_values::FontFeatureValuesRule>,
+    /// Parsed `@font-palette-values` rules, in source order.
+    pub font_palette_values: Vec<super::font_palette::FontPaletteValuesRule>,
+    /// Parsed `@position-try` rules, in source order.
+    pub position_try: Vec<super::anchor::PositionTryRule>,
+    /// Parsed `@view-transition` rules, in source order
+    /// (css-view-transitions-2 §3.1; `resolve_view_transition`).
+    pub view_transition_rules: Vec<super::view_transition::ViewTransitionRule>,
     /// Parsed `@page` rules. Screen layout ignores them; print/pagination can
     /// consume the preserved descriptors without reparsing raw CSS.
     pub page_rules: Vec<PageRule>,
     /// Parsed `@counter-style` rules, preserved for custom list marker support.
     pub counter_styles: Vec<CounterStyleRule>,
+    /// A shadow tree's sheet: the enclosing tree scopes' `@counter-style`
+    /// rules, innermost scope first (css-scoping-1 §3.5, a name resolves in
+    /// its declaration's scope and then outward). Each scope holds the rules
+    /// matching its media, in sheet order. Empty for a document sheet; set
+    /// by the cascade when it enters the shadow tree.
+    pub(crate) enclosing_counter_styles: Vec<Arc<Vec<CounterStyleRule>>>,
+    /// The tree scope this sheet styles (css-scoping-1 §3.5): its shadow
+    /// host's node id, 0 for the document. Set where the cascade enters the
+    /// shadow tree and where a shadow sheet is rebuilt; the applicators stamp
+    /// it on the tree-scoped values they set (`css::tree_scope::settle`).
+    pub(crate) tree_scope: u32,
+    /// Where the page, counter-style, position-try, font-feature-values and
+    /// keyframes rules sit among the style rules, for the CSSOM rule list.
+    pub(crate) cssom_order: Vec<super::cssom_rules::CssomSlot>,
+    /// Top-level `@import`/`@namespace`/`@layer` statements, for the CSSOM
+    /// rule list only.
+    pub statement_rules: Vec<super::cssom_rules::StatementRule>,
+    /// The grouping rules (`@media`, `@supports`, `@layer`, `@container`,
+    /// `@scope`, `@starting-style` blocks) as ranges over the flat CSSOM
+    /// list, for the CSSOM tree (`cssom_children`). Empty, with no
+    /// allocation, for a sheet without groups.
+    pub cssom_groups: Vec<super::cssom_rules::CssomGroup>,
+    /// While a stylesheet streams: the CSSOM groups (indices into
+    /// `cssom_groups`) of the grouping rules that are open, outermost first
+    /// (`open_streamed_cssom_group`). Units parsed inside them join them.
+    /// `None` is a level opened before this sheet's first unit (an earlier
+    /// stream batch): `append_fragment` resolves it against the receiving
+    /// sheet's open groups, using `streamed_outer_ends` (each such level's
+    /// flat end here) and `streamed_adopt` (groups whose parent is such a
+    /// level: group index, level).
+    streamed_cssom_open: Vec<Option<usize>>,
+    streamed_outer_ends: Vec<Option<usize>>,
+    streamed_adopt: Vec<(usize, usize)>,
     pub property_registrations: Vec<super::PropertyRegistration>,
-    pub(crate) registered_properties: Arc<HashMap<String, super::PropertyRegistration>>,
+    pub(crate) registered_properties: Arc<super::PropertyRegistrations>,
     pub(crate) counter_style_viewport: (f32, f32),
     /// Parsed `@keyframes` blocks, keyed by animation name.
     pub keyframes: HashMap<String, Arc<Vec<KeyframeStop>>>,
@@ -319,11 +584,16 @@ pub struct Stylesheet {
     keyframe_layer_names: Vec<String>,
     /// Selector index: rule indices bucketed by the key selector's id/class/tag.
     /// Built lazily before cascade; avoids O(rules) scan per element.
-    idx_by_id: SharedCssPreparation<HashMap<String, Vec<usize>>>,
-    idx_by_class: SharedCssPreparation<HashMap<String, Vec<usize>>>,
-    idx_by_tag: SharedCssPreparation<HashMap<String, Vec<usize>>>,
+    idx_by_id: SharedCssPreparation<RuleIndex>,
+    idx_by_class: SharedCssPreparation<RuleIndex>,
+    idx_by_tag: SharedCssPreparation<RuleIndex>,
+    /// Rules whose subject is keyed only by an attribute's presence, by the
+    /// attribute's lowercase name.
+    idx_by_attribute: SharedCssPreparation<RuleIndex>,
     idx_universal: SharedCssPreparation<Vec<usize>>, // rules with * or no specific key selector
     idx_rule_flags: SharedCssPreparation<Vec<u8>>,   // length is the indexed prefix; cleared when indices shift
+    // Static eligibility only. Media truth is evaluated at each resolution.
+    idx_root_variable_rules: SharedCssPreparation<Vec<usize>>,
     indexed_source_rules: SharedCssPreparation<Vec<CssRule>>,
     prepared_index_identity: Option<PreparedIndexIdentity>,
     idx_dirty: bool,
@@ -335,10 +605,22 @@ pub struct Stylesheet {
     layer_viewport: (f32, f32),
     /// Evaluation environment belongs to this sheet instance, never parsed caches.
     media_device_pixel_ratio: Option<f32>,
+    /// Preferred paper dimensions for this document's print media queries.
+    print_media_size: Option<(f32, f32)>,
     indexed_layer_order: Vec<String>,
     /// When true, the cascade stores matched CSS rules on each WebCore
     /// for inspector display. Off by default to avoid memory overhead.
     pub inspect_mode: bool,
+    /// When true, every element with a matching `::backdrop` rule gets its
+    /// backdrop style. Otherwise only top-layer elements do (css-position-4
+    /// §3.2: only they have one); a `getComputedStyle` read of another
+    /// element's `::backdrop` sets this and restyles.
+    pub eager_backdrops: bool,
+    /// When true, every element builds its own `::selection` style. Otherwise
+    /// elements whose selection inputs are equal share one, which is exact
+    /// for what paint reads (`highlight::SharedSelectionKey`); a
+    /// `getComputedStyle` read of a shared selection sets this and restyles.
+    pub unshared_selections: bool,
     /// True if any selector can tell two same-`(tag, class)` siblings apart —
     /// a sibling combinator (`+`, `~`) or a positional pseudo-class
     /// (`:nth-child`, `:first-child`, …).
@@ -350,7 +632,8 @@ pub struct Stylesheet {
     /// is off for a sheet that can make the distinction.
     pub has_sibling_sensitive_rules: bool,
     /// Ancestor `:has()` selectors need the ancestor's subtree, not only its
-    /// compact tag/attribute snapshot, during rule matching.
+    /// compact tag/attribute snapshot, during rule matching. So do column
+    /// combinators (`col || td`), which read the table's columns and rows.
     pub has_ancestor_has_rules: bool,
     /// True if any rule has :hover on a non-subject selector part (descendant hover rules).
     /// When true, descendants of hover-changed nodes must also be re-cascaded.
@@ -358,11 +641,264 @@ pub struct Stylesheet {
     /// Any selector may depend on a control's live value or user-input state.
     /// Updated by `rebuild_index`; includes nested and relational selectors.
     pub has_value_state_rules: bool,
+    /// Any declaration holds `attr()` or `if()` (css-values-5 §7–8), so the
+    /// cascade installs the element scope they read
+    /// (`arbitrary_substitution::enter`). Updated by `rebuild_index`.
+    pub(crate) has_arbitrary_substitution: bool,
+    /// A rule uses css-values-5 `sibling-index()`/`sibling-count()`.
+    pub(crate) has_tree_counting: bool,
     /// Rule indices potentially affected by native control state changes.
     /// Append-only indexing follows the existing selector index lifetime.
     pub(crate) native_state_rules: SharedCssPreparation<[Vec<usize>; 4]>,
     /// Tracks source-only sheet updates without retaining another copy of CSS text.
     pub(crate) source_count: usize,
+    /// The root element's computed `line-height`, for `rlh` in the
+    /// `font-size`/`line-height` of other elements during cascade.
+    pub(crate) root_line_height: RootLineHeight,
+    /// The root element's effective zoom (`css::zoom`), the basis of `rem`
+    /// under zoom. Each stylesheet (each document) owns its own.
+    pub(crate) root_zoom: RootZoom,
+    /// Measured `line-height: normal` heights for `lh`/`rlh` in `font-size`
+    /// and `line-height`, filled from layout's font system.
+    pub(crate) normal_line_heights: NormalLineHeights,
+    /// Changes whenever the selector index is rebuilt over changed rules
+    /// (`rebuild_selector_index` authenticates every rule against its
+    /// indexed snapshot, so any insert, delete, edit or sheet toggle that
+    /// reaches the cascade moves it). Drawn from one process-wide counter,
+    /// so two sheets never share a value; 0 = never indexed. Keys caches
+    /// of styles computed outside the document tree (SVG `<use>` instance
+    /// trees, `svg::instance`).
+    pub(crate) generation: u64,
+}
+
+/// The fields of a style that pick and size its first available font, for
+/// `line-height: normal` (css-values-4 §6.1.1: `lh`/`rlh` take the font's
+/// line spacing). Two styles with equal keys measure the same.
+#[derive(Clone, Debug, PartialEq)]
+struct NormalLineFont {
+    family: String,
+    weight: u16,
+    style: crate::types::FontStyle,
+    stretch: u32,
+    size_adjust: Option<super::font_adjust::FontSizeAdjust>,
+    px: u32,
+}
+
+impl NormalLineFont {
+    fn of(style: &ComputedStyle, font_px: f32) -> Self {
+        Self {
+            family: style.font.font_family.clone(),
+            weight: style.font.font_weight.with_weight_axis(&style.rare().font_variation_settings).value(),
+            style: style.font.font_style,
+            stretch: style.font.font_stretch.to_bits(),
+            size_adjust: style.rare().font_size_adjust.clone(),
+            px: font_px.to_bits(),
+        }
+    }
+}
+
+/// A font's measured `line-height: normal` (px at its size) and its
+/// `ex`/`ch`/`ic`/`cap` ratios.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct MeasuredFont {
+    pub(crate) normal_line_height: f32,
+    pub(crate) ratios: crate::types::FontRelativeRatios,
+}
+
+impl MeasuredFont {
+    fn bits(&self) -> [Option<u32>; 5] {
+        [Some(self.normal_line_height), self.ratios.ex, self.ratios.ch, self.ratios.ic, self.ratios.cap]
+            .map(|value| value.map(f32::to_bits))
+    }
+}
+
+#[derive(Debug, Default)]
+struct NormalLineHeightTable {
+    /// Each font with its style (for re-measuring), its measurement, and
+    /// whether a cascade consumed it (only those make a change recascade).
+    measured: Vec<(NormalLineFont, Arc<ComputedStyle>, MeasuredFont, bool)>,
+    /// Fonts the cascade needed but could not measure (no font system on
+    /// its thread); layout measures them and cascades again.
+    missed: Vec<(NormalLineFont, Arc<ComputedStyle>)>,
+    /// The root's `normal` font, so a descendant consuming `rlh` marks it
+    /// consumed, or records it as missed when it was not measured.
+    /// The root's font, and whether its line height is `normal`, so a
+    /// descendant consuming `rlh` marks it consumed (or missed) and root
+    /// font units (`rex`…) in `line-height` can be measured.
+    root: Option<(NormalLineFont, Arc<ComputedStyle>, bool)>,
+}
+
+/// A document's measured fonts: `line-height: normal` heights (per first
+/// available font and size) and font-relative ratios, for `lh`/`rlh` in
+/// `font-size`/`line-height` and `ex`/`ch`/`ic`/`cap` in `line-height`. The
+/// cascade has no font system: layout installs one for the thread it
+/// cascades on (`css::CascadeFontMeasure`), and lookups on other threads (or
+/// outside layout) only read fonts measured before. A miss takes the
+/// fontless fallback and is recorded, so layout can measure it and cascade
+/// once more (`LayoutEngine::measure_cascade_normal_line_heights`).
+/// Clones share it, as they share the cascade.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct NormalLineHeights(Arc<std::sync::Mutex<NormalLineHeightTable>>);
+
+const MAX_NORMAL_LINE_HEIGHTS: usize = 256;
+
+impl NormalLineHeights {
+    fn table(&self) -> std::sync::MutexGuard<'_, NormalLineHeightTable> {
+        self.0.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// The measurement of `style`'s font at `font_px`, measuring it with the
+    /// installed measurer when this thread has one. `None` (and, with
+    /// `record`, a recorded miss) when it cannot be measured here.
+    pub(crate) fn measure(&self, style: &ComputedStyle, font_px: f32, record: bool) -> Option<MeasuredFont> {
+        let key = NormalLineFont::of(style, font_px);
+        if let Some(entry) = self.table().measured.iter_mut().find(|entry| entry.0 == key) {
+            entry.3 |= record;
+            return Some(entry.2);
+        }
+        let Some(measured) = super::measure_cascade_font(style, font_px) else {
+            if record {
+                let mut table = self.table();
+                if !table.missed.iter().any(|(font, _)| *font == key) {
+                    table.missed.push((key, Arc::new(style.clone())));
+                }
+            }
+            return None;
+        };
+        let mut table = self.table();
+        if table.measured.len() >= MAX_NORMAL_LINE_HEIGHTS { table.measured.clear(); }
+        if let Some(entry) = table.measured.iter_mut().find(|entry| entry.0 == key) {
+            entry.3 |= record;
+        } else {
+            table.measured.push((key, Arc::new(style.clone()), measured, record));
+        }
+        Some(measured)
+    }
+
+    /// The normal line height of `style`'s font at `font_px` (see `measure`).
+    pub(crate) fn lookup(&self, style: &ComputedStyle, font_px: f32, record: bool) -> Option<f32> {
+        self.measure(style, font_px, record).map(|measured| measured.normal_line_height)
+    }
+
+    /// The root's `normal` line height for `rlh`, without recording a miss:
+    /// every root publishes its basis, and only a consumer of `rlh` should
+    /// make layout measure it (`record_root_consumer`).
+    pub(crate) fn lookup_root(&self, style: &ComputedStyle, font_px: f32) -> Option<f32> {
+        let normal = style.font.line_height.is_auto();
+        self.table().root = Some((NormalLineFont::of(style, font_px), Arc::new(style.clone()), normal));
+        if normal { self.lookup(style, font_px, false) } else { None }
+    }
+
+    /// The root font's `ex`/`ch`/`ic`/`cap` ratios for root font units in
+    /// `line-height`, measured like `measure` (a miss is recorded).
+    pub(crate) fn root_ratios(&self) -> Option<crate::types::FontRelativeRatios> {
+        let (key, style, _) = self.table().root.clone()?;
+        self.measure(&style, f32::from_bits(key.px), true).map(|measured| measured.ratios)
+    }
+
+    /// An `rlh` consumer read the root's basis: mark a `normal` root's font
+    /// consumed, or missed when it was not measured.
+    pub(crate) fn record_root_consumer(&self) {
+        let mut table = self.table();
+        let Some((key, style, true)) = table.root.clone() else { return; };
+        if let Some(entry) = table.measured.iter_mut().find(|entry| entry.0 == key) {
+            entry.3 = true;
+        } else if !table.missed.iter().any(|(font, _)| *font == key) {
+            table.missed.push((key, style));
+        }
+    }
+
+    pub(crate) fn has_misses(&self) -> bool { !self.table().missed.is_empty() }
+
+    #[cfg(test)]
+    pub(crate) fn measured_len(&self) -> usize { self.table().measured.len() }
+
+    /// Measures every missed font (and, with `refresh`, re-measures every
+    /// measured one, e.g. after a font load). True when a cascade must run
+    /// again: something was missed, or a measurement changed.
+    pub(crate) fn measure_pending(&self, refresh: bool,
+        measure: &mut dyn FnMut(&ComputedStyle, f32) -> MeasuredFont) -> bool {
+        let (missed, measured) = {
+            let mut table = self.table();
+            let missed = std::mem::take(&mut table.missed);
+            if missed.is_empty() && (!refresh || !table.measured.iter().any(|entry| entry.3)) { return false; }
+            // Only consumed measurements can change a computed value.
+            let measured = if refresh {
+                table.measured.iter().filter(|entry| entry.3).cloned().collect()
+            } else { Vec::new() };
+            (missed, measured)
+        };
+        let mut changed = !missed.is_empty();
+        let mut updates = Vec::new();
+        for (key, style, before, consumed) in measured {
+            let now = measure(&style, f32::from_bits(key.px));
+            if consumed && now.bits() != before.bits() { changed = true; }
+            updates.push((key, style, now, consumed));
+        }
+        for (key, style) in missed {
+            let now = measure(&style, f32::from_bits(key.px));
+            updates.push((key, style, now, true));
+        }
+        let mut table = self.table();
+        for (key, style, now, consumed) in updates {
+            if let Some(entry) = table.measured.iter_mut().find(|entry| entry.0 == key) {
+                entry.2 = now;
+                entry.3 |= consumed;
+            } else {
+                if table.measured.len() >= MAX_NORMAL_LINE_HEIGHTS { table.measured.clear(); }
+                table.measured.push((key, style, now, consumed));
+            }
+        }
+        changed
+    }
+}
+
+/// The root element's computed `line-height` basis, published when the root
+/// is cascaded (before its descendants, on any worker) and read for `rlh`
+/// (css-values-4 §6.1.1). Clones share it, as they share the cascade.
+#[derive(Clone, Debug)]
+pub(crate) struct RootLineHeight(Arc<std::sync::atomic::AtomicU64>);
+
+/// `Stylesheet::root_zoom`. Not shared by clones: a cloned stylesheet (a
+/// nested document's) starts from the value and keeps its own.
+#[derive(Debug)]
+pub(crate) struct RootZoom(std::sync::atomic::AtomicU32);
+
+impl Default for RootZoom {
+    fn default() -> Self { Self(std::sync::atomic::AtomicU32::new(1.0f32.to_bits())) }
+}
+
+impl Clone for RootZoom {
+    fn clone(&self) -> Self { Self(std::sync::atomic::AtomicU32::new(self.0.load(std::sync::atomic::Ordering::Relaxed))) }
+}
+
+impl RootZoom {
+    pub(crate) fn set(&self, zoom: f32) {
+        self.0.store(zoom.to_bits(), std::sync::atomic::Ordering::Relaxed);
+    }
+
+    pub(crate) fn get(&self) -> f32 {
+        f32::from_bits(self.0.load(std::sync::atomic::Ordering::Relaxed))
+    }
+}
+
+impl Default for RootLineHeight {
+    fn default() -> Self { Self(Arc::new(std::sync::atomic::AtomicU64::new(u64::MAX))) }
+}
+
+impl RootLineHeight {
+    pub(crate) fn set(&self, basis: Option<crate::types::LineHeightBasis>) {
+        let bits = basis.map_or(u64::MAX, |basis|
+            (u64::from(basis.per_em.to_bits()) << 32) | u64::from(basis.px.to_bits()));
+        self.0.store(bits, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    pub(crate) fn get(&self) -> Option<crate::types::LineHeightBasis> {
+        let bits = self.0.load(std::sync::atomic::Ordering::Relaxed);
+        (bits != u64::MAX).then(|| crate::types::LineHeightBasis {
+            per_em: f32::from_bits((bits >> 32) as u32), px: f32::from_bits(bits as u32),
+        })
+    }
 }
 
 #[cfg(test)]
@@ -486,6 +1022,286 @@ mod cascade_source_snapshot_tests {
         for (rule, original) in rebuilt.rules.iter().zip(&sheet.rules) {
             assert_eq!(format!("{:?}", rule.compiled_decls), format!("{:?}", original.compiled_decls));
             assert_eq!(format!("{:?}", rule.compiled_important), format!("{:?}", original.compiled_important));
+        }
+    }
+}
+
+#[cfg(test)]
+mod indexed_snapshot_retention_tests {
+    use super::*;
+
+    fn original_mode<T>(original: bool, run: impl FnOnce() -> T) -> T {
+        struct Restore(bool);
+        impl Drop for Restore {
+            fn drop(&mut self) { SNAPSHOT_REPLACEMENT_ORIGINAL.set(self.0); }
+        }
+        let _restore = Restore(SNAPSHOT_REPLACEMENT_ORIGINAL.replace(original));
+        run()
+    }
+
+    fn prefix() -> Stylesheet {
+        let mut sheet = Stylesheet::default();
+        sheet.parse_and_add_author(".prefix{display:block;color:black}");
+        sheet.set_media_environment(640.0, 480.0, 1.0);
+        sheet.rebuild_index();
+        sheet
+    }
+
+    fn fragment(count: usize) -> Stylesheet {
+        let mut sheet = Stylesheet::default();
+        let mut css: String = (0..count).map(|i| format!(
+            ".shell .r-{i}:hover::before{{content:'{i}';color:red;width:12px;height:14px!important}}"
+        )).collect();
+        css.push_str(":root{--tone:blue}.item{color:var(--tone);width:17px}\
+            @media(min-width:600px){.item{height:19px}}\
+            @scope (.owner) to (.stop){.item{opacity:.5}}\
+            @container card (min-width:100px){.item{padding-left:3px}}\
+            .host:has(.child) input:checked{border-left-width:2px}\
+            @property --edge{syntax:'<length>';inherits:false;initial-value:3px}\
+            @keyframes pulse{to{opacity:.4}}");
+        sheet.parse_and_add_author(&css);
+        sheet.set_media_environment(640.0, 480.0, 1.0);
+        sheet.rebuild_index();
+        sheet
+    }
+
+    fn snapshot_addresses(sheet: &Stylesheet) -> Vec<usize> {
+        sheet.indexed_source_rules.iter().map(|rule| rule.original_selector.as_ptr() as usize).collect()
+    }
+
+    fn assert_same(actual: &Stylesheet, expected: &Stylesheet) {
+        assert_eq!(format!("{:?}", actual.rules), format!("{:?}", expected.rules));
+        assert_eq!(format!("{:?}", actual.indexed_source_rules), format!("{:?}", expected.indexed_source_rules));
+        assert_eq!(actual.idx_by_id, expected.idx_by_id);
+        assert_eq!(actual.idx_by_class, expected.idx_by_class);
+        assert_eq!(actual.idx_by_tag, expected.idx_by_tag);
+        assert_eq!(actual.idx_universal, expected.idx_universal);
+        assert_eq!(actual.idx_rule_flags, expected.idx_rule_flags);
+        assert_eq!(actual.idx_root_variable_rules, expected.idx_root_variable_rules);
+        assert_eq!(actual.native_state_rules, expected.native_state_rules);
+        assert_eq!(actual.aggregate_index_flags(), expected.aggregate_index_flags());
+        assert_eq!(actual.registered_properties, expected.registered_properties);
+        assert_eq!(actual.variables, expected.variables);
+        assert_eq!(format!("{:?}", actual.keyframes), format!("{:?}", expected.keyframes));
+        assert_eq!(actual.active_layer_order(), expected.active_layer_order());
+        assert_eq!(actual.cascade_preparation_is_current(), expected.cascade_preparation_is_current());
+        for class in ["prefix", "item", "r-0"] {
+            let mut node = WebCore::new("input");
+            node.attributes.insert("class", class);
+            node.checkedness = true;
+            let mut oracle = node.clone();
+            apply_cascade_vp(&mut node, actual, None, 16.0, 640.0, 480.0, 0, false);
+            apply_cascade_vp(&mut oracle, expected, None, 16.0, 640.0, 480.0, 0, false);
+            assert_eq!(node.style.as_ref(), oracle.style.as_ref(), "class={class}");
+        }
+    }
+
+    #[test]
+    fn indexed_snapshot_retention_prepared_append_preserves_storage_and_exact_output() {
+        let mut prepared = prefix();
+        prepared.append_fragment(fragment(1024));
+        let before = snapshot_addresses(&prepared);
+        let mut actual = prepared.clone();
+        let mut expected = prepared.clone();
+        super::super::rule::DECLARATION_COMPILATIONS.set(0);
+        actual.rebuild_index();
+        assert_eq!(super::super::rule::DECLARATION_COMPILATIONS.get(), 0);
+        assert_eq!(snapshot_addresses(&actual), before);
+        assert!(actual.indexed_source_rules.shares_preparation(&prepared.indexed_source_rules),
+            "retention must avoid detaching the shared snapshot vector too");
+        super::super::rule::DECLARATION_COMPILATIONS.set(0);
+        original_mode(true, || expected.rebuild_index());
+        assert_eq!(super::super::rule::DECLARATION_COMPILATIONS.get(), 0);
+        assert!(!expected.indexed_source_rules.shares_preparation(&prepared.indexed_source_rules));
+        assert_eq!(snapshot_addresses(&expected).iter().zip(&before)
+            .filter(|(after, before)| after != before).count(), before.len(),
+            "the old suffix write detaches and deep-copies the entire shared vector");
+        assert_same(&actual, &expected);
+        assert!(actual.cascade_preparation_is_current());
+        actual.resolve_variables_for_viewport(640.0, 480.0);
+        original_mode(true, || expected.resolve_variables_for_viewport(640.0, 480.0));
+        assert_same(&actual, &expected);
+    }
+
+    #[test]
+    fn indexed_snapshot_retention_suffix_mutations_refresh_exact_sources() {
+        let mut prepared = prefix();
+        prepared.append_fragment(fragment(1));
+        let mutations: [(&str, fn(&mut Stylesheet)); 22] = [
+            ("declaration", |s| s.rules[1].declarations.insert("width".into(), "21px".into())),
+            ("important", |s| s.rules[1].important_declarations.insert("height".into(), "23px".into())),
+            ("compiled", |s| s.rules[1].compiled_decls[0].1 = CssValue::Raw("bad".into())),
+            ("compiled important", |s| s.rules[1].compiled_important.clear()),
+            ("selector", |s| s.rules[1].selectors[0].parts[0] = SelectorPart::Class("changed".into())),
+            ("original selector", |s| s.rules[1].original_selector = ".changed".into()),
+            ("specificity", |s| s.rules[1].specificity += 1),
+            ("layer", |s| s.rules[1].layer = "changed".into()),
+            ("media", |s| s.rules[1].media_condition = MediaConditions::Query("print".into())),
+            ("container", |s| s.rules[1].container_condition = "(min-width:5px)".into()),
+            ("nested container", |s| s.rules[1].nested_container_conditions.push("(max-width:20px)".into())),
+            ("container name", |s| s.rules[1].container_name = "changed".into()),
+            ("scope", |s| s.rules[1].scopes = s.rules.iter()
+                .find(|rule| !rule.scopes.is_empty()).unwrap().scopes.clone()),
+            ("hover", |s| s.rules[1].is_hover = false),
+            ("pseudo element", |s| s.rules[1].pseudo_element = PseudoElement::After),
+            ("slotted", |s| s.rules[1].is_slotted = true),
+            ("slot selector", |s| s.rules[1].slotted_slot_selector = Some(s.rules[0].selectors[0].clone())),
+            ("custom property flag", |s| s.rules[1].has_custom_properties = true),
+            ("revert flag", |s| s.rules[1].has_revert_value = true),
+            ("source selector", |s| s.indexed_source_rules[1].original_selector = ".poison".into()),
+            ("source compiled", |s| s.indexed_source_rules[1].compiled_decls.clear()),
+            ("source flag", |s| s.indexed_source_rules[1].has_var_refs = true),
+        ];
+        for (name, mutate) in mutations {
+            let mut actual = prepared.clone();
+            mutate(&mut actual);
+            let mut expected = actual.clone();
+            let old = snapshot_addresses(&actual)[1];
+            actual.rebuild_index();
+            original_mode(true, || expected.rebuild_index());
+            assert_same(&actual, &expected);
+            assert_ne!(snapshot_addresses(&actual)[1], old, "stale snapshot retained: {name}");
+            assert!(Stylesheet::indexed_source_fields_match(&actual.rules[1], &actual.indexed_source_rules[1]), "{name}");
+        }
+    }
+
+    #[test]
+    fn indexed_snapshot_retention_preserves_unprepared_insert_layer_and_full_rebuild_paths() {
+        for case in 0..5 {
+            let mut actual = prefix();
+            match case {
+                0 => {
+                    let mut raw = Stylesheet::default();
+                    raw.parse_and_add_author(".item{width:13px}");
+                    actual.append_fragment(raw);
+                }
+                1 => {
+                    let mut plain = Stylesheet::default();
+                    plain.parse_and_add_author(".item{height:13px}.other{opacity:.3}");
+                    plain.rebuild_index();
+                    actual.insert_plain_rules_fragment(0, plain);
+                }
+                2 => {
+                    let mut layered = Stylesheet::default();
+                    layered.parse_and_add_author("@media(min-width:600px){@layer early,late;}\
+                        @media(max-width:599px){@layer late,early;}\
+                        @layer early{.item{color:red}}@layer late{.item{color:blue}}");
+                    layered.set_media_environment(640.0, 480.0, 1.0);
+                    layered.rebuild_index();
+                    actual.append_fragment(layered);
+                    actual.set_media_environment(320.0, 480.0, 2.0);
+                }
+                3 => {
+                    actual.append_fragment(fragment(2));
+                    actual.idx_by_class.get_mut("prefix").unwrap()[0] = usize::MAX;
+                }
+                _ => {
+                    actual.append_fragment(fragment(2));
+                    actual.rules[0].declarations.insert("color".into(), "green".into());
+                }
+            }
+            let mut expected = actual.clone();
+            actual.rebuild_index();
+            original_mode(true, || expected.rebuild_index());
+            assert_same(&actual, &expected);
+            assert!(actual.cascade_preparation_is_current(), "case={case}");
+            if case == 2 {
+                let mut item = WebCore::new("div");
+                item.attributes.insert("class", "item");
+                apply_cascade_vp(&mut item, &actual, None, 16.0, 320.0, 480.0, 0, false);
+                assert_eq!(item.style.text.color, Color::rgb(255, 0, 0));
+            }
+            actual.set_media_environment(960.0, 720.0, 1.0);
+            expected.set_media_environment(960.0, 720.0, 1.0);
+            actual.resolve_variables_for_viewport(960.0, 720.0);
+            original_mode(true, || expected.resolve_variables_for_viewport(960.0, 720.0));
+            assert_same(&actual, &expected);
+            if case == 2 {
+                let mut item = WebCore::new("div");
+                item.attributes.insert("class", "item");
+                apply_cascade_vp(&mut item, &actual, None, 16.0, 960.0, 720.0, 0, false);
+                assert_eq!(item.style.text.color, Color::rgb(0, 0, 255));
+            }
+        }
+    }
+
+    #[test]
+    fn indexed_snapshot_retention_typed_only_suffix_matches_original() {
+        let mut typed = Stylesheet::default();
+        typed.parse_and_add_author(".item{width:17px;height:23px!important}");
+        typed.rebuild_index();
+        typed.rules[0].declarations = Declarations::new();
+        typed.rules[0].important_declarations = Declarations::new();
+        typed.indexed_source_rules[0] = typed.rules[0].clone();
+        assert!(typed.cascade_preparation_is_current());
+        let mut prepared = prefix();
+        prepared.append_fragment(typed);
+        let before = snapshot_addresses(&prepared);
+        let mut actual = prepared.clone();
+        let mut expected = prepared.clone();
+        actual.rebuild_index();
+        original_mode(true, || expected.rebuild_index());
+        assert_same(&actual, &expected);
+        assert_eq!(snapshot_addresses(&actual), before);
+        assert!(!actual.rules[1].compiled_decls.is_empty());
+        assert!(!actual.rules[1].compiled_important.is_empty());
+        actual.rules[1].compiled_decls[0].1 = CssValue::Length(CssLength::Px(99.0));
+        expected.rules[1].compiled_decls[0].1 = CssValue::Length(CssLength::Px(99.0));
+        actual.rebuild_index();
+        original_mode(true, || expected.rebuild_index());
+        assert_same(&actual, &expected);
+        assert!(actual.rules[1].compiled_decls.is_empty());
+        assert!(actual.rules[1].compiled_important.is_empty());
+    }
+
+    #[test]
+    fn indexed_snapshot_retention_equal_content_new_source_recompiles() {
+        let mut actual = prefix();
+        actual.append_fragment(fragment(1));
+        let old_compiled = actual.rules[1].compiled_decls.clone();
+        let mut replacement = Declarations::new();
+        for (name, value) in &actual.rules[1].declarations {
+            replacement.append_source(name.clone(), value.clone());
+        }
+        assert_eq!(replacement, actual.rules[1].declarations);
+        assert!(!replacement.shares_source(&actual.rules[1].declarations));
+        actual.rules[1].declarations = replacement;
+        let mut expected = actual.clone();
+        super::super::rule::DECLARATION_COMPILATIONS.set(0);
+        actual.rebuild_index();
+        assert_eq!(super::super::rule::DECLARATION_COMPILATIONS.get(), 1);
+        super::super::rule::DECLARATION_COMPILATIONS.set(0);
+        original_mode(true, || expected.rebuild_index());
+        assert_eq!(super::super::rule::DECLARATION_COMPILATIONS.get(), 1);
+        assert!(!actual.rules[1].compiled_decls.shares_preparation(&old_compiled));
+        assert_same(&actual, &expected);
+    }
+
+    #[test]
+    #[ignore = "paired complete prepared append/index benchmark; run optimized with --ignored --nocapture"]
+    fn indexed_snapshot_retention_complete_operation_benchmark() {
+        use std::hint::black_box;
+        for (rules, iterations) in [(8, 128), (1024, 8), (8192, 2)] {
+            let base = prefix();
+            let source = fragment(rules);
+            let mut observations = [Vec::new(), Vec::new()];
+            for pair in 0..5 {
+                for original in if pair % 2 == 0 { [true, false] } else { [false, true] } {
+                    let elapsed = original_mode(original, || {
+                        let start = std::time::Instant::now();
+                        for _ in 0..iterations {
+                            let mut output = base.clone();
+                            output.append_fragment(source.clone());
+                            output.rebuild_index();
+                            black_box(output);
+                        }
+                        start.elapsed().as_nanos() as f64 / iterations as f64
+                    });
+                    observations[usize::from(original)].push(elapsed);
+                }
+            }
+            for values in &mut observations { values.sort_by(f64::total_cmp); }
+            println!("rules={rules} original_ns={:.0} retained_ns={:.0}", observations[1][2], observations[0][2]);
         }
     }
 }
@@ -704,14 +1520,18 @@ mod cascade_prepared_reuse_tests {
 }
 
 impl Stylesheet {
-    fn aggregate_index_flags(&self) -> [bool; 4] {
+    fn aggregate_index_flags(&self) -> [bool; 5] {
         [self.has_sibling_sensitive_rules, self.has_ancestor_has_rules,
-            self.has_hover_descendant_rules, self.has_value_state_rules]
+            self.has_hover_descendant_rules, self.has_value_state_rules, self.has_arbitrary_substitution]
     }
 
     fn indexed_source_matches(rule: &CssRule, source: &CssRule) -> bool {
         #[cfg(test)]
         INDEX_SOURCE_COMPARISONS.with(|count| count.set(count.get() + 1));
+        Self::indexed_source_fields_match(rule, source)
+    }
+
+    fn indexed_source_fields_match(rule: &CssRule, source: &CssRule) -> bool {
         macro_rules! fields {
             ($($field:ident),+ $(,)?) => { true $(&& rule.$field == source.$field)+ };
         }
@@ -719,7 +1539,7 @@ impl Stylesheet {
             layer, layer_rank, media_condition, container_condition, nested_container_conditions,
             container_name, scope_selector, scope_limit_selector, scopes,
             original_selector, is_hover, is_slotted, slotted_slot_selector,
-            pseudo_element, has_var_refs, has_custom_properties, has_revert_value)
+            pseudo_element, has_var_refs, has_custom_properties, has_revert_value, starting_style)
             && rule.compiled_decls.shares_preparation(&source.compiled_decls)
             && rule.compiled_important.shares_preparation(&source.compiled_important)
     }
@@ -732,6 +1552,7 @@ impl Stylesheet {
             && rule.has_var_refs == source.has_var_refs
             && rule.has_custom_properties == source.has_custom_properties
             && rule.has_revert_value == source.has_revert_value
+            && rule.container_font_units == source.container_font_units
     }
 
     fn indexed_prefix_is_current(&self) -> bool {
@@ -747,8 +1568,10 @@ impl Stylesheet {
             && self.idx_by_id.has_preparation_identity(&identity.by_id)
             && self.idx_by_class.has_preparation_identity(&identity.by_class)
             && self.idx_by_tag.has_preparation_identity(&identity.by_tag)
+            && self.idx_by_attribute.has_preparation_identity(&identity.by_attribute)
             && self.idx_universal.has_preparation_identity(&identity.universal)
             && self.idx_rule_flags.has_preparation_identity(&identity.flags)
+            && self.idx_root_variable_rules.has_preparation_identity(&identity.root_variables)
             && self.native_state_rules.has_preparation_identity(&identity.native)
             && identity.aggregate == self.aggregate_index_flags()
     }
@@ -767,6 +1590,7 @@ impl Stylesheet {
             && self.indexed_layer_order == self.active_layer_order()
     }
 
+    #[cfg(test)]
     pub(crate) fn clone_for_cascade_worker(&self) -> Self {
         self.clone_for_cascade_worker_with_preparation().0
     }
@@ -785,8 +1609,16 @@ impl Stylesheet {
             variables: self.variables.clone(),
             root_variable_preparation: self.root_variable_preparation.clone(),
             font_faces: self.font_faces.clone(),
+            inert_font_faces: self.inert_font_faces.clone(),
+            font_feature_values: self.font_feature_values.clone(),
+            font_palette_values: self.font_palette_values.clone(),
+            position_try: self.position_try.clone(),
+            view_transition_rules: self.view_transition_rules.clone(),
             page_rules: self.page_rules.clone(),
             counter_styles: self.counter_styles.clone(),
+            cssom_order: self.cssom_order.clone(),
+            statement_rules: self.statement_rules.clone(),
+            cssom_groups: self.cssom_groups.clone(),
             property_registrations: self.property_registrations.clone(),
             registered_properties: self.registered_properties.clone(),
             counter_style_viewport: self.counter_style_viewport,
@@ -796,8 +1628,12 @@ impl Stylesheet {
             layer_declarations: self.layer_declarations.clone(),
             layer_viewport: self.layer_viewport,
             media_device_pixel_ratio: self.media_device_pixel_ratio,
+            print_media_size: self.print_media_size,
             inspect_mode: self.inspect_mode,
+            eager_backdrops: self.eager_backdrops,
+            unshared_selections: self.unshared_selections,
             source_count: self.source_count,
+            quirks_unitless_lengths: self.quirks_unitless_lengths,
             idx_dirty: true,
             keyframe_selection_dirty: true,
             ..Self::default()
@@ -809,10 +1645,11 @@ impl Stylesheet {
     fn probe_rule(rule: &CssRule) -> CssRule {
         macro_rules! fields {
             ($($field:ident),+ $(,)?) => {{
-                let CssRule { compiled_decls: _, compiled_important: _, $($field),+ } = rule;
+                let CssRule { compiled_decls: _, compiled_important: _, container_font_units: _, $($field),+ } = rule;
                 CssRule {
                     compiled_decls: Default::default(),
                     compiled_important: Default::default(),
+                    container_font_units: Default::default(),
                     $($field: $field.clone()),+
                 }
             }};
@@ -822,7 +1659,8 @@ impl Stylesheet {
             layer_rank, media_condition, container_condition, nested_container_conditions,
             container_name, scope_selector, scope_limit_selector, scopes, original_selector,
             is_hover, has_var_refs, has_custom_properties, has_revert_value, pseudo_element,
-            is_slotted, slotted_slot_selector,
+            is_slotted, slotted_slot_selector, part_names, part_state, part_pseudo, nested_marker, details_content_pseudo, selector_list,
+            starting_style,
         )
     }
 
@@ -832,6 +1670,7 @@ impl Stylesheet {
         sheet.layer_declarations = self.layer_declarations.clone();
         sheet.layer_viewport = self.layer_viewport;
         sheet.media_device_pixel_ratio = self.media_device_pixel_ratio;
+        sheet.print_media_size = self.print_media_size;
         for index in indices { sheet.add_rule(Self::probe_rule(&self.rules[index])); }
         sheet.rebuild_selector_index(false);
         sheet
@@ -840,7 +1679,9 @@ impl Stylesheet {
     fn probe_rule_matches(rule: &CssRule, probe: &CssRule) -> bool {
         macro_rules! fields {
             ($($field:ident),+ $(,)?) => {{
-                let CssRule { compiled_decls: _, compiled_important: _, $($field),+ } = rule;
+                // `selector_list` is CSSOM bookkeeping with a per-parse id, not cascade payload.
+                let CssRule { compiled_decls: _, compiled_important: _, container_font_units: _, selector_list: _,
+                    $($field),+ } = rule;
                 true $(&& $field == &probe.$field)+
             }};
         }
@@ -849,7 +1690,7 @@ impl Stylesheet {
             layer_rank, media_condition, container_condition, nested_container_conditions,
             container_name, scope_selector, scope_limit_selector, scopes, original_selector,
             is_hover, has_var_refs, has_custom_properties, has_revert_value, pseudo_element,
-            is_slotted, slotted_slot_selector,
+            is_slotted, slotted_slot_selector, part_names, part_state, part_pseudo, nested_marker, details_content_pseudo, starting_style,
         )
     }
 
@@ -858,6 +1699,10 @@ impl Stylesheet {
             rule.selectors.iter().chain(rule.scope_selector.iter()).chain(rule.scope_limit_selector.iter())
                 .chain(rule.scopes.iter().flat_map(|scope| scope.root.iter().chain(scope.limit.iter())))
                 .any(|selector| selector_has_state(selector, "hover")).then_some(i))
+    }
+
+    pub(crate) fn has_hover_selectors(&self) -> bool {
+        self.hover_rule_indices().next().is_some()
     }
 
     /// Reuse immutable matching preparation, never DOM-dependent match results.
@@ -871,6 +1716,7 @@ impl Stylesheet {
                 && sheet.layer_declarations == self.layer_declarations
                 && sheet.layer_viewport == self.layer_viewport
                 && sheet.media_device_pixel_ratio == self.media_device_pixel_ratio
+                && sheet.print_media_size == self.print_media_size
                 && indices.iter().zip(&sheet.rules).all(|(index, probe)|
                     Self::probe_rule_matches(&self.rules[*index], probe)))
             {
@@ -903,20 +1749,36 @@ impl Stylesheet {
         self.state_subset(self.hover_rule_indices())
     }
 
-    pub fn add_rule(&mut self, rule: CssRule) {
+    pub fn add_rule(&mut self, mut rule: CssRule) {
+        self.admit_rule(&mut rule);
         self.rules.push(rule);
         self.idx_dirty = true;
+    }
+
+    /// Apply this sheet's document-mode parsing quirks to a rule entering it.
+    fn admit_rule(&self, rule: &mut CssRule) {
+        if !self.quirks_unitless_lengths { return; }
+        let normal = super::quirks::apply_unitless_lengths(&mut rule.declarations);
+        let important = super::quirks::apply_unitless_lengths(&mut rule.important_declarations);
+        if normal || important { rule.compile_declarations(); }
     }
 
     /// CSSOM-like `CSSStyleSheet.insertRule()`: parse exactly one rule and
     /// insert it at the requested rule-list index.
     pub fn insert_rule(&mut self, css_text: &str, index: usize) -> Result<usize, String> {
-        self.insert_rule_with_origin(css_text, index, false)
+        self.insert_rule_with_origin(css_text, index, false, None)
     }
 
     /// CSSOM-like `CSSStyleSheet.insertRule()` for author-origin document sheets.
     pub fn insert_author_rule(&mut self, css_text: &str, index: usize) -> Result<usize, String> {
-        self.insert_rule_with_origin(css_text, index, true)
+        self.insert_rule_with_origin(css_text, index, true, None)
+    }
+
+    fn has_import_or_namespace(&self, rules: &[super::cssom_rules::CssomRuleRef]) -> bool {
+        use super::cssom_rules::{CssomRuleKind, CssomRuleRef, StatementKind};
+        rules.iter().any(|rule| matches!(rule,
+            CssomRuleRef::Other(CssomRuleKind::Statement, i)
+                if matches!(self.statement_rules[*i].kind, StatementKind::Import | StatementKind::Namespace)))
     }
 
     fn insert_rule_with_origin(
@@ -924,49 +1786,1097 @@ impl Stylesheet {
         css_text: &str,
         index: usize,
         author_origin: bool,
+        place: Option<GroupPlace>,
     ) -> Result<usize, String> {
-        if index > self.rules.len() {
+        use super::cssom_rules::CssomRuleRef;
+        let mut order = self.cssom_rule_refs();
+        if index > order.len() {
             return Err("IndexSizeError".to_string());
         }
-
         let cleaned = strip_css_comments(css_text);
+        if super::syntax::has_cssom_rule_tail(&cleaned) {
+            return Err("SyntaxError".to_string());
+        }
+        if let Some(kind) = super::cssom_rules::CssomRuleKind::of_rule_text(&cleaned) {
+            return self.insert_other_rule(kind, css_text, index, author_origin, order, place);
+        }
+
         let Some(mut parsed) = parse_stylesheet_cleaned(&cleaned) else {
             return Err("SyntaxError".to_string());
         };
-        if parsed.len() != 1 {
+        // Exactly one style rule: a selector list parses to one rule per
+        // selector, all sharing a list id.
+        let one_rule = parsed.len() == 1
+            || (parsed.len() > 1 && parsed[0].selector_list.0 != 0
+                && parsed.iter().all(|rule| rule.selector_list == parsed[0].selector_list));
+        if !one_rule {
             return Err("SyntaxError".to_string());
         }
-
-        let mut rule = parsed.remove(0);
-        if author_origin {
-            rule.specificity = rule.specificity.saturating_add(AUTHOR_ORIGIN_BOOST);
+        // CSSOM rule insertion keeps imports and namespaces ahead of
+        // style rules in this source sheet. Flat aggregate edits have
+        // already validated the source and may span several sheets.
+        if place.is_some_and(|place| place.parent.is_none()) && self.has_import_or_namespace(&order[index..]) {
+            return Err("HierarchyRequestError".to_string());
         }
-        self.rules.insert(index, rule);
+
+        let count = parsed.len();
+        for rule in &mut parsed {
+            if author_origin {
+                rule.specificity = rule.specificity.saturating_add(AUTHOR_ORIGIN_BOOST);
+            }
+            self.admit_rule(rule);
+        }
+        // Before the next listed style rule at or after `index`.
+        let position = order[index..].iter().find_map(|entry| match entry {
+            CssomRuleRef::Style(position) => Some(*position),
+            CssomRuleRef::Other(..) => None,
+        }).unwrap_or(self.rules.len());
+        for (offset, rule) in parsed.into_iter().enumerate() {
+            self.rules.insert(position + offset, rule);
+        }
+        for entry in &mut order {
+            if let CssomRuleRef::Style(existing) = entry && *existing >= position { *existing += count; }
+        }
+        order.insert(index, CssomRuleRef::Style(position));
+        self.set_cssom_order(&order);
+        self.shift_groups_for_insert(index, 1, place);
         self.source_count += 1;
         self.idx_dirty = true;
         self.idx_rule_flags.clear();
         Ok(index)
     }
 
+    /// `insertRule()` of a page, counter-style, position-try,
+    /// font-feature-values or keyframes rule: parsed alone through the
+    /// ordinary sheet path, which must yield exactly that one rule.
+    fn insert_other_rule(&mut self, kind: super::cssom_rules::CssomRuleKind, css_text: &str, index: usize,
+        author_origin: bool, mut order: Vec<super::cssom_rules::CssomRuleRef>, place: Option<GroupPlace>)
+        -> Result<usize, String> {
+        use super::cssom_rules::{CssomRuleKind, CssomRuleRef};
+        let mut scratch = Stylesheet { quirks_unitless_lengths: self.quirks_unitless_lengths, ..Stylesheet::default() };
+        if author_origin { scratch.parse_and_add_author(css_text); } else { scratch.parse_and_add(css_text); }
+        let parsed = CssomRuleKind::ALL.map(|kind| scratch.cssom_list_len(kind));
+        if !scratch.rules.is_empty() || parsed.iter().sum::<usize>() != 1 || scratch.cssom_list_len(kind) != 1 {
+            return Err("SyntaxError".to_string());
+        }
+        // Before the next rule of the same kind at or after `index`.
+        let position = order[index..].iter().find_map(|entry| match entry {
+            CssomRuleRef::Other(other, position) if *other == kind => Some(*position),
+            _ => None,
+        }).unwrap_or(self.cssom_list_len(kind));
+        match kind {
+            CssomRuleKind::Page => self.page_rules.insert(position, scratch.page_rules.remove(0)),
+            CssomRuleKind::CounterStyle => self.counter_styles.insert(position, scratch.counter_styles.remove(0)),
+            CssomRuleKind::PositionTry => self.position_try.insert(position, scratch.position_try.remove(0)),
+            CssomRuleKind::ViewTransition =>
+                self.view_transition_rules.insert(position, scratch.view_transition_rules.remove(0)),
+            CssomRuleKind::FontFeatureValues =>
+                self.font_feature_values.insert(position, scratch.font_feature_values.remove(0)),
+            CssomRuleKind::FontPaletteValues =>
+                self.font_palette_values.insert(position, scratch.font_palette_values.remove(0)),
+            CssomRuleKind::Keyframes => {
+                self.keyframe_rules.insert(position, scratch.keyframe_rules.remove(0));
+                self.keyframe_selection_dirty = true;
+                self.resolve_keyframes();
+            }
+            // The face is listed; its font loads with the next document font pass.
+            CssomRuleKind::FontFace => self.font_faces.insert(position, scratch.font_faces.remove(0)),
+            CssomRuleKind::InertFontFace =>
+                self.inert_font_faces.insert(position, scratch.inert_font_faces.remove(0)),
+            CssomRuleKind::Property => {
+                self.property_registrations.insert(position, scratch.property_registrations.remove(0));
+                self.resolve_property_registrations();
+            }
+            CssomRuleKind::Statement => {
+                use super::cssom_rules::StatementKind;
+                let rule = scratch.statement_rules.remove(0);
+                // cssom-1 §6.4.5 "insert a CSS rule" step 5: `@import`
+                // only among leading imports and layer statements, any
+                // statement only before style and block rules when it is an
+                // `@import`/`@namespace`.
+                let before = &order[..index];
+                let after = &order[index..];
+                let statement = |entry: &CssomRuleRef, kinds: &[StatementKind]| matches!(entry,
+                    CssomRuleRef::Other(CssomRuleKind::Statement, i) if kinds.contains(&self.statement_rules[*i].kind));
+                match rule.kind {
+                    StatementKind::Import => {
+                        if !before.iter().all(|entry| statement(entry, &[StatementKind::Import, StatementKind::Layer])) {
+                            return Err("HierarchyRequestError".to_string());
+                        }
+                    }
+                    StatementKind::Namespace => {
+                        if order.iter().any(|entry| !statement(entry, &[StatementKind::Import, StatementKind::Namespace])) {
+                            return Err("InvalidStateError".to_string());
+                        }
+                        if after.iter().any(|entry| statement(entry, &[StatementKind::Import])) {
+                            return Err("HierarchyRequestError".to_string());
+                        }
+                    }
+                    StatementKind::Layer => {
+                        if after.iter().any(|entry| statement(entry, &[StatementKind::Import, StatementKind::Namespace]))
+                            && before.iter().any(|entry| !statement(entry, &[StatementKind::Layer]))
+                        {
+                            return Err("HierarchyRequestError".to_string());
+                        }
+                        // The names join the layer order when new; an
+                        // inserted statement does not reorder known layers.
+                        for name in &rule.names {
+                            if !self.layer_order.iter().any(|known| known == name) {
+                                self.layer_order.push(name.clone());
+                            }
+                        }
+                        self.layer_declarations.append(&mut scratch.layer_declarations);
+                        self.idx_dirty = true;
+                    }
+                }
+                self.statement_rules.insert(position, rule);
+            }
+        }
+        for entry in &mut order {
+            if let CssomRuleRef::Other(other, existing) = entry && *other == kind && *existing >= position {
+                *existing += 1;
+            }
+        }
+        order.insert(index, CssomRuleRef::Other(kind, position));
+        self.set_cssom_order(&order);
+        self.shift_groups_for_insert(index, 1, place);
+        self.source_count += 1;
+        Ok(index)
+    }
+
     /// CSSOM-like `CSSStyleSheet.deleteRule()`.
     pub fn delete_rule(&mut self, index: usize) -> Result<(), String> {
-        if index >= self.rules.len() {
+        use super::cssom_rules::{CssomRuleKind, CssomRuleRef};
+        let mut order = self.cssom_rule_refs();
+        if index >= order.len() {
             return Err("IndexSizeError".to_string());
         }
-
-        self.rules.remove(index);
-        self.idx_dirty = true;
-        self.idx_rule_flags.clear();
+        let removed = order.remove(index);
+        let mut removed_rules = 1;
+        match removed {
+            CssomRuleRef::Style(position) => {
+                // Every rule of the selector list.
+                let end = self.style_rule_group_end(position);
+                removed_rules = end - position;
+                self.rules.drain(position..end);
+                self.idx_dirty = true;
+                self.idx_rule_flags.clear();
+            }
+            CssomRuleRef::Other(kind, position) => match kind {
+                CssomRuleKind::Page => { self.page_rules.remove(position); }
+                CssomRuleKind::CounterStyle => { self.counter_styles.remove(position); }
+                CssomRuleKind::PositionTry => { self.position_try.remove(position); }
+                CssomRuleKind::ViewTransition => { self.view_transition_rules.remove(position); }
+                CssomRuleKind::FontFeatureValues => { self.font_feature_values.remove(position); }
+                CssomRuleKind::FontPaletteValues => { self.font_palette_values.remove(position); }
+                CssomRuleKind::Keyframes => {
+                    self.keyframe_rules.remove(position);
+                    self.keyframe_selection_dirty = true;
+                    if self.keyframe_rules.is_empty() { self.keyframes.clear(); }
+                    self.resolve_keyframes();
+                }
+                CssomRuleKind::FontFace => { self.font_faces.remove(position); }
+                CssomRuleKind::InertFontFace => { self.inert_font_faces.remove(position); }
+                CssomRuleKind::Property => {
+                    self.property_registrations.remove(position);
+                    self.resolve_property_registrations();
+                }
+                // The CSSOM entry goes; a removed layer statement does not
+                // reorder layers already in `layer_order`.
+                CssomRuleKind::Statement => { self.statement_rules.remove(position); }
+            },
+        }
+        for entry in &mut order {
+            match (entry, removed) {
+                (CssomRuleRef::Style(existing), CssomRuleRef::Style(position)) if *existing > position =>
+                    *existing -= removed_rules,
+                (CssomRuleRef::Other(other, existing), CssomRuleRef::Other(kind, position))
+                    if *other == kind && *existing > position => *existing -= 1,
+                _ => {}
+            }
+        }
+        self.set_cssom_order(&order);
+        self.shift_groups_for_delete(index, 1);
         Ok(())
     }
 
-    /// CSSOM-like `cssRules`, serialized as `CSSRule.cssText`.
+    // ── The CSSOM tree: grouping rules (cssom-1 §6.4.7 CSSGroupingRule) ──
+
+    /// Groups strictly inside `parent` (`None`: every group).
+    fn group_within(&self, group: usize, parent: Option<usize>) -> bool {
+        let Some(parent) = parent else { return true; };
+        let mut at = self.cssom_groups[group].parent;
+        while let Some(index) = at {
+            if index == parent { return true; }
+            at = self.cssom_groups[index].parent;
+        }
+        false
+    }
+
+    /// `group` and its ancestors.
+    /// The resolved contexts of `group` and its ancestors, outermost first,
+    /// with a false `@supports` turned into `not all` so rules parsed in it
+    /// are kept, inert.
+    fn inert_context_chain(&self, group: Option<usize>) -> Vec<super::parser::GroupRule> {
+        self.group_ancestors(group).into_iter().rev().map(|group| {
+            let context = self.cssom_groups[group].context.clone();
+            if context.enabled() { context } else { super::parser::GroupRule::Media("not all".to_string()) }
+        }).collect()
+    }
+
+    /// The `cssText`s of a false `@supports` group's rules, parsed from its
+    /// kept text (`CssomGroup::inert_source`); `None` for other groups.
+    fn inert_group_css_rules(&self, group: usize) -> Option<Vec<String>> {
+        if let Some(block) = self.cssom_groups.get(group)?.nested_block.as_deref() {
+            return Some(super::parser::nested_style_rule_text(&self.cssom_groups[group].prelude, block).1);
+        }
+        let source = self.cssom_groups.get(group)?.inert_source.as_deref()?;
+        let mut scratch = Stylesheet { quirks_unitless_lengths: self.quirks_unitless_lengths, ..Stylesheet::default() };
+        scratch.parse_and_add_author_in_context(source, &self.inert_context_chain(Some(group)));
+        scratch.grouped_css_rules(&[])
+    }
+
+    /// Before an edit at `path`, splice the rules of every false `@supports`
+    /// group on it into the flat lists (inert under `not all`), so indices
+    /// inside the group name real rules. Only scripts that edit such a group
+    /// pay for the inert rules.
+    fn materialize_inert_groups(&mut self, path: &[usize]) {
+        for depth in 1..=path.len() {
+            let Some(super::cssom_rules::CssomEntry::Group(group)) = self.cssom_entry_at(&path[..depth]) else { return };
+            let Some(source) = self.cssom_groups[group].inert_source.take() else { continue };
+            let chain = self.inert_context_chain(Some(group));
+            let mut scratch = Stylesheet { quirks_unitless_lengths: self.quirks_unitless_lengths, ..Stylesheet::default() };
+            scratch.parse_and_add_author_in_context(&source, &chain);
+            if scratch.cssom_rule_refs().is_empty() && scratch.cssom_groups.is_empty() { continue; }
+            let end = self.cssom_groups[group].end;
+            self.splice_cssom_fragment(scratch, end, GroupPlace { parent: Some(group), first_after: None });
+        }
+    }
+
+    fn group_ancestors(&self, group: Option<usize>) -> Vec<usize> {
+        let mut out = Vec::new();
+        let mut at = group;
+        while let Some(index) = at {
+            out.push(index);
+            at = self.cssom_groups[index].parent;
+        }
+        out
+    }
+
+    /// Keep the group ranges in step with `n` flat leaves inserted at flat
+    /// index `p`. With a `place` (a tree insertion) the groups enclosing the
+    /// target list grow and the groups after the insertion point move; a
+    /// flat insertion grows the groups that strictly contain `p` and moves
+    /// those starting at or after it. Returns where groups added at that
+    /// point go in the preorder list.
+    fn shift_groups_for_insert(&mut self, p: usize, n: usize, place: Option<GroupPlace>) -> usize {
+        if self.cssom_groups.is_empty() { return 0; }
+        let ancestors = place.map(|place| self.group_ancestors(place.parent)).unwrap_or_default();
+        let mut first_shifted = None;
+        for index in 0..self.cssom_groups.len() {
+            let (start, end) = (self.cssom_groups[index].start, self.cssom_groups[index].end);
+            let (grow, shift) = match place {
+                None => (start < p && p < end, start >= p),
+                Some(_) if ancestors.contains(&index) => (true, false),
+                Some(_) if start != p => (false, start > p),
+                // An empty group at `p` before the target child stays put.
+                Some(place) => (false, match place.first_after {
+                    Some(first) => index >= first,
+                    None => !self.group_within(index, place.parent),
+                }),
+            };
+            let group = &mut self.cssom_groups[index];
+            if shift {
+                group.start += n;
+                group.end += n;
+                first_shifted.get_or_insert(index);
+            } else if grow {
+                group.end += n;
+            }
+        }
+        first_shifted.unwrap_or(self.cssom_groups.len())
+    }
+
+    /// Keep the group ranges in step with the flat leaves `f..f + n` removed.
+    fn shift_groups_for_delete(&mut self, f: usize, n: usize) {
+        let shift = |bound: &mut usize| {
+            if *bound >= f + n { *bound -= n; } else if *bound > f { *bound = f; }
+        };
+        for group in &mut self.cssom_groups {
+            shift(&mut group.start);
+            shift(&mut group.end);
+        }
+    }
+
+    /// Whether the groups nest properly inside the flat list (tests).
+    pub fn cssom_groups_well_formed(&self) -> bool {
+        let len = self.cssom_rule_refs().len();
+        self.cssom_groups.iter().enumerate().all(|(index, group)| {
+            group.start <= group.end && group.end <= len && match group.parent {
+                None => true,
+                Some(parent) => parent < index && {
+                    let outer = &self.cssom_groups[parent];
+                    outer.start <= group.start && group.end <= outer.end
+                },
+            }
+        })
+    }
+
+    /// The entries of one CSSOM rule list in the tree view: the sheet's
+    /// `cssRules` (`None`) or a grouping rule's.
+    pub fn cssom_children(&self, parent: Option<usize>) -> Vec<super::cssom_rules::CssomEntry> {
+        self.cssom_children_in(&self.cssom_rule_refs(), parent)
+    }
+
+    fn cssom_children_in(&self, refs: &[super::cssom_rules::CssomRuleRef], parent: Option<usize>)
+        -> Vec<super::cssom_rules::CssomEntry> {
+        use super::cssom_rules::CssomEntry;
+        let (low, high) = match parent {
+            // A style rule's own flat rule leads its range; its children follow.
+            Some(group) if self.cssom_groups[group].nested_block.is_some() =>
+                ((self.cssom_groups[group].start + 1).min(self.cssom_groups[group].end), self.cssom_groups[group].end.min(refs.len())),
+            Some(group) => (self.cssom_groups[group].start, self.cssom_groups[group].end.min(refs.len())),
+            None => (0, refs.len()),
+        };
+        let mut groups = self.cssom_groups.iter().enumerate()
+            .filter(|(_, group)| group.parent == parent)
+            .map(|(index, group)| (index, group.start, group.end)).peekable();
+        let mut out = Vec::new();
+        let mut at = low;
+        loop {
+            if let Some(&(index, start, end)) = groups.peek() && start <= at {
+                out.push(CssomEntry::Group(index));
+                at = at.max(end);
+                groups.next();
+                continue;
+            }
+            if at >= high { break; }
+            out.push(CssomEntry::Rule { flat: at, rule: refs[at] });
+            at += 1;
+        }
+        out.extend(groups.map(|(index, ..)| CssomEntry::Group(index)));
+        out
+    }
+
+    /// The entry at a tree `path` (child indices from the sheet down).
+    pub fn cssom_entry_at(&self, path: &[usize]) -> Option<super::cssom_rules::CssomEntry> {
+        use super::cssom_rules::CssomEntry;
+        let refs = self.cssom_rule_refs();
+        let mut parent = None;
+        for (depth, index) in path.iter().enumerate() {
+            let entry = *self.cssom_children_in(&refs, parent).get(*index)?;
+            if depth + 1 == path.len() { return Some(entry); }
+            let CssomEntry::Group(group) = entry else { return None; };
+            parent = Some(group);
+        }
+        None
+    }
+
+    /// The grouping rule at `path`, if that entry is one.
+    pub fn cssom_group_at(&self, path: &[usize]) -> Option<&super::cssom_rules::CssomGroup> {
+        match self.cssom_entry_at(path)? {
+            super::cssom_rules::CssomEntry::Group(group) => self.cssom_groups.get(group),
+            super::cssom_rules::CssomEntry::Rule { .. } => None,
+        }
+    }
+
+    /// The flat CSSOM index (`cssom_rule_refs`) of the rule at `path`, so
+    /// the flat style-rule helpers can edit a rule inside a group.
+    pub fn cssom_flat_index_at(&self, path: &[usize]) -> Option<usize> {
+        match self.cssom_entry_at(path)? {
+            super::cssom_rules::CssomEntry::Rule { flat, .. } => Some(flat),
+            // A style rule with nested rules: its own flat rule leads its range.
+            super::cssom_rules::CssomEntry::Group(group) if self.cssom_groups[group].nested_block.is_some() =>
+                Some(self.cssom_groups[group].start),
+            super::cssom_rules::CssomEntry::Group(_) => None,
+        }
+    }
+
+    /// The list a tree path names: the sheet (empty path) or a group.
+    fn cssom_list_at(&self, path: &[usize]) -> Result<Option<usize>, String> {
+        if path.is_empty() { return Ok(None); }
+        match self.cssom_entry_at(path) {
+            Some(super::cssom_rules::CssomEntry::Group(group)) => Ok(Some(group)),
+            Some(_) => Err("HierarchyRequestError".to_string()),
+            None => Err("IndexSizeError".to_string()),
+        }
+    }
+
+    fn cssom_entry_text_in(&self, refs: &[super::cssom_rules::CssomRuleRef],
+        entry: super::cssom_rules::CssomEntry) -> String {
+        use super::cssom_rules::CssomEntry;
+        match entry {
+            CssomEntry::Rule { rule, .. } => self.cssom_ref_text(rule),
+            CssomEntry::Group(group) if self.cssom_groups[group].nested_block.is_some() =>
+                super::parser::nested_style_rule_text(&self.cssom_groups[group].prelude,
+                    self.cssom_groups[group].nested_block.as_deref().unwrap_or_default()).0,
+            // Chrome 155: `@media x {\n  child\n  child\n}`, children not re-indented.
+            CssomEntry::Group(group) => {
+                let mut text = self.cssom_groups[group].css_text_head();
+                text.push('\n');
+                let children = self.inert_group_css_rules(group).unwrap_or_else(|| self.cssom_children_in(refs, Some(group))
+                    .into_iter().map(|child| self.cssom_entry_text_in(refs, child)).collect());
+                for child in children {
+                    text.push_str("  ");
+                    text.push_str(&child);
+                    text.push('\n');
+                }
+                text.push('}');
+                text
+            }
+        }
+    }
+
+    pub(crate) fn cssom_page_rule_index_at(&self, path: &[usize]) -> Option<usize> {
+        use super::cssom_rules::{CssomEntry, CssomRuleKind, CssomRuleRef};
+        if path.is_empty() { return None; }
+        match self.cssom_entry_at(path)? {
+            CssomEntry::Rule {
+                rule: CssomRuleRef::Other(CssomRuleKind::Page, index),
+                ..
+            } => Some(index),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn cssom_page_rule_at(&self, path: &[usize]) -> Option<&super::rule::PageRule> {
+        self.page_rules.get(self.cssom_page_rule_index_at(path)?)
+    }
+
+    pub(crate) fn cssom_view_transition_rule_at(&self, path: &[usize])
+        -> Option<&super::view_transition::ViewTransitionRule>
+    {
+        use super::cssom_rules::{CssomEntry, CssomRuleKind, CssomRuleRef};
+        match self.cssom_entry_at(path)? {
+            CssomEntry::Rule {
+                rule: CssomRuleRef::Other(CssomRuleKind::ViewTransition, index), ..
+            } => self.view_transition_rules.get(index),
+            _ => None,
+        }
+    }
+
+    /// `cssText` of the entry at `path`.
+    pub fn cssom_text_at(&self, path: &[usize]) -> Option<String> {
+        if let Some((&index, parent)) = path.split_last()
+            && let Some(page) = self.cssom_page_rule_at(parent)
+        {
+            return page.css_rules().get(index).map(super::rule::PageMarginRule::css_text);
+        }
+        let entry = self.cssom_entry_at(path)?;
+        Some(self.cssom_entry_text_in(&self.cssom_rule_refs(), entry))
+    }
+
+    /// `cssRules` in the tree view, serialized: the sheet's (empty path),
+    /// where a grouping rule is one entry, or the grouping rule's at `path`.
+    pub fn grouped_css_rules(&self, path: &[usize]) -> Option<Vec<String>> {
+        if let Some(page) = self.cssom_page_rule_at(path) {
+            return Some(page.css_rules().iter().map(super::rule::PageMarginRule::css_text).collect());
+        }
+        let parent = self.cssom_list_at(path).ok()?;
+        if let Some(texts) = parent.and_then(|group| self.inert_group_css_rules(group)) { return Some(texts); }
+        let refs = self.cssom_rule_refs();
+        Some(self.cssom_children_in(&refs, parent).into_iter()
+            .map(|entry| self.cssom_entry_text_in(&refs, entry)).collect())
+    }
+
+    /// `insertRule(text, index)` on the sheet (empty `path`) or on the
+    /// grouping rule at `path` (cssom-1 §6.4.7, "insert a CSS rule"). A
+    /// rule inserted into a group takes the group's context (media, layer,
+    /// container, scope, starting style), parsed with the groups' resolved
+    /// rules, so an anonymous layer keeps its name. `@import` and
+    /// `@namespace` cannot go into a group.
+    pub fn insert_rule_in(&mut self, path: &[usize], css_text: &str, index: usize, author_origin: bool)
+        -> Result<usize, String> {
+        use super::cssom_rules::CssomEntry;
+        use super::parser::GroupRule;
+        if let Some(page) = self.cssom_page_rule_index_at(path) {
+            let rules = &mut self.page_rules[page].margin_rules;
+            if index > rules.len() {
+                return Err("IndexSizeError".into());
+            }
+            let rule = super::parser::parse_page_margin_rule_for_insert(css_text).map_err(str::to_string)?;
+            rules.insert(index, rule);
+            return Ok(index);
+        }
+        self.materialize_inert_groups(path);
+        if let Some(source) = self.style_rule_source_at(path) {
+            let (prelude, block) = source?;
+            return self.edit_nested_style_rule(path, &prelude, &block, index, Some(css_text), author_origin)
+                .map(|_| index);
+        }
+        let parent = self.cssom_list_at(path)?;
+        let refs = self.cssom_rule_refs();
+        let children = self.cssom_children_in(&refs, parent);
+        if index > children.len() { return Err("IndexSizeError".to_string()); }
+        let p = match children.get(index) {
+            Some(CssomEntry::Rule { flat, .. }) => *flat,
+            Some(CssomEntry::Group(group)) => self.cssom_groups[*group].start,
+            None => parent.map_or(refs.len(), |group| self.cssom_groups[group].end),
+        };
+        let first_after = match children.get(index) { Some(CssomEntry::Group(group)) => Some(*group), _ => None };
+        let place = GroupPlace { parent, first_after };
+        let cleaned = strip_css_comments(css_text);
+        let keyword = super::syntax::at_keyword(cleaned.trim_start()).map(|(name, _)| name.to_ascii_lowercase());
+        let grouping = Self::is_grouping_rule_text(css_text);
+        // A style rule with nested rules is one CSSOM rule over several flat
+        // rules: it takes the fragment path, which records its group.
+        let nests = keyword.is_none() && super::parser::style_rule_text_nests(css_text);
+        if parent.is_none() && !grouping && !nests {
+            return self.insert_rule_with_origin(css_text, p, author_origin, Some(place)).map(|_| index);
+        }
+        if super::syntax::has_cssom_rule_tail(&cleaned) {
+            return Err("SyntaxError".to_string());
+        }
+        if parent.is_some() && matches!(keyword.as_deref(), Some("import" | "namespace")) {
+            return Err("HierarchyRequestError".to_string());
+        }
+        // A false `@supports` keeps its inserted rules, inert.
+        let mut chain: Vec<GroupRule> = self.group_ancestors(parent).into_iter().rev()
+            .map(|group| self.cssom_groups[group].context.clone()).collect();
+        for group in &mut chain {
+            if !group.enabled() { *group = GroupRule::Media("not all".to_string()); }
+        }
+        let mut scratch = Stylesheet { quirks_unitless_lengths: self.quirks_unitless_lengths, ..Stylesheet::default() };
+        if author_origin { scratch.parse_and_add_author_in_context(css_text, &chain); }
+        else { scratch.parse_and_add_in_context(css_text, &chain); }
+        let parsed = scratch.cssom_children(None);
+        let is_group = matches!(parsed.as_slice(), [CssomEntry::Group(_)]);
+        let nested_style = matches!(parsed.as_slice(), [CssomEntry::Group(group)]
+            if scratch.cssom_groups[*group].nested_block.is_some());
+        if parsed.len() != 1 || (grouping != is_group && !(nests && nested_style)) {
+            return Err("SyntaxError".to_string());
+        }
+        if parent.is_none() && self.has_import_or_namespace(&refs[p..]) {
+            return Err("HierarchyRequestError".to_string());
+        }
+        self.splice_cssom_fragment(scratch, p, place);
+        Ok(index)
+    }
+
+    /// css-nesting-1 §3 `CSSStyleRule.insertRule`/`deleteRule` on the style
+    /// rule at `path` (the group `group`, with nested rules): its block is
+    /// edited in source (`parser::edit_nested_block`) and the rule is
+    /// re-parsed in place, so the cascade's flat rules, the CSSOM tree and
+    /// the rule's `cssText` all follow. A child that does not survive the
+    /// re-parse (an invalid selector) is a `SyntaxError` and leaves the rule
+    /// as it was.
+    fn edit_nested_style_rule(&mut self, path: &[usize], prelude: &str, block: &str, index: usize,
+        insert: Option<&str>, author_origin: bool) -> Result<(), String>
+    {
+        let before = super::parser::nested_style_rule_text(&prelude, &block).1.len();
+        let edited = super::parser::edit_nested_block(block, index, insert).map_err(str::to_string)?;
+        let expected = if insert.is_some() { before + 1 } else { before - 1 };
+        let (outer, at) = path.split_at(path.len() - 1);
+        let replace = |sheet: &mut Self, block: &str| -> Result<(), String> {
+            sheet.delete_rule_in(outer, at[0])?;
+            sheet.insert_rule_in(outer, &format!("{prelude} {{{block}}}"), at[0], author_origin).map(|_| ())
+        };
+        replace(self, &edited)?;
+        let after = match self.cssom_entry_at(path) {
+            Some(super::cssom_rules::CssomEntry::Group(group)) => self.cssom_groups[group].nested_block.as_deref()
+                .map(|block| super::parser::nested_style_rule_text(prelude, block).1.len()),
+            _ => Some(0),
+        };
+        if after != Some(expected) {
+            replace(self, block)?;
+            return Err("SyntaxError".to_string());
+        }
+        Ok(())
+    }
+
+    /// The selector and block source of the style rule at `path`, whose own
+    /// `cssRules` an edit there changes: a rule with nested rules keeps its
+    /// block (`CssomGroup::nested_block`); a plain one has only declarations,
+    /// taken from its `cssText`. `None` for every other entry.
+    ///
+    /// Below a style rule with nested rules, the tree lists that rule's
+    /// expanded flat rules, which are not its source children, so an edit
+    /// there is `NotSupportedError` (only the outermost style rule's
+    /// `cssRules` are editable).
+    /// Whether an edit of the list at `path` edits a style rule's block
+    /// (`style_rule_source_at`), which no flat edit mirrors.
+    pub(crate) fn edits_style_rule_block(&self, path: &[usize]) -> bool {
+        self.style_rule_source_at(path).is_some()
+    }
+
+    fn style_rule_source_at(&self, path: &[usize]) -> Option<Result<(String, String), String>> {
+        use super::cssom_rules::{CssomEntry, CssomRuleRef};
+        if path.is_empty() { return None; }
+        for depth in 1..path.len() {
+            if let Some(CssomEntry::Group(group)) = self.cssom_entry_at(&path[..depth])
+                && self.cssom_groups[group].nested_block.is_some()
+            {
+                return Some(Err("NotSupportedError".to_string()));
+            }
+        }
+        match self.cssom_entry_at(path)? {
+            CssomEntry::Group(group) => {
+                let group = &self.cssom_groups[group];
+                Some(Ok((group.prelude.clone(), group.nested_block.as_deref()?.to_string())))
+            }
+            CssomEntry::Rule { rule: rule @ CssomRuleRef::Style(_), .. } => {
+                let text = self.cssom_ref_text(rule);
+                let (prelude, rest) = text.split_once('{')?;
+                Some(Ok((prelude.trim().to_string(), rest.trim_end().strip_suffix('}')?.to_string())))
+            }
+            CssomEntry::Rule { .. } => None,
+        }
+    }
+
+    /// Whether `css_text` starts a grouping rule (`@media … {`, not a
+    /// `@layer a;` statement).
+    pub(crate) fn is_grouping_rule_text(css_text: &str) -> bool {
+        use super::cssom_rules::{CssomRuleKind, GroupingKind};
+        let cleaned = strip_css_comments(css_text);
+        super::syntax::at_keyword(cleaned.trim_start()).is_some_and(|(name, _)| GroupingKind::of_name(&name).is_some())
+            && CssomRuleKind::of_rule_text(&cleaned) != Some(CssomRuleKind::Statement)
+    }
+
+    /// `deleteRule(index)` on the sheet (empty `path`) or the grouping rule
+    /// at `path`. Deleting a grouping rule removes every rule inside it.
+    pub fn delete_rule_in(&mut self, path: &[usize], index: usize) -> Result<(), String> {
+        use super::cssom_rules::CssomEntry;
+        if let Some(page) = self.cssom_page_rule_index_at(path) {
+            let rules = &mut self.page_rules[page].margin_rules;
+            if index >= rules.len() {
+                return Err("IndexSizeError".into());
+            }
+            rules.remove(index);
+            return Ok(());
+        }
+        self.materialize_inert_groups(path);
+        if let Some(source) = self.style_rule_source_at(path) {
+            let (prelude, block) = source?;
+            return self.edit_nested_style_rule(path, &prelude, &block, index, None, true);
+        }
+        let parent = self.cssom_list_at(path)?;
+        let Some(entry) = self.cssom_children(parent).get(index).copied() else {
+            return Err("IndexSizeError".to_string());
+        };
+        match entry {
+            CssomEntry::Rule { flat, .. } => self.delete_rule(flat),
+            CssomEntry::Group(group) => {
+                let (start, end) = (self.cssom_groups[group].start, self.cssom_groups[group].end);
+                let count = 1 + (group + 1..self.cssom_groups.len())
+                    .take_while(|&other| self.group_within(other, Some(group))).count();
+                self.cssom_groups.drain(group..group + count);
+                for other in &mut self.cssom_groups {
+                    if let Some(parent) = other.parent.as_mut() && *parent > group { *parent -= count; }
+                }
+                for flat in (start..end).rev() { self.delete_rule(flat)?; }
+                self.source_count += 1;
+                Ok(())
+            }
+        }
+    }
+
+    /// Splice a parsed one-rule sheet into this one at flat CSSOM index `p`:
+    /// its rules join each list before the next rule of that list at or
+    /// after `p`, and its groups join the tree at `place`.
+    fn splice_cssom_fragment(&mut self, mut scratch: Stylesheet, p: usize, place: GroupPlace) {
+        use super::cssom_rules::{CssomRuleKind, CssomRuleRef};
+        let order = self.cssom_rule_refs();
+        let scratch_order = scratch.cssom_rule_refs();
+        let slot = |kind: CssomRuleKind| CssomRuleKind::ALL.iter().position(|other| *other == kind).unwrap_or(0);
+        let style_at = order[p..].iter().find_map(|entry| match entry {
+            CssomRuleRef::Style(index) => Some(*index),
+            CssomRuleRef::Other(..) => None,
+        }).unwrap_or(self.rules.len());
+        let kind_at = CssomRuleKind::ALL.map(|kind| order[p..].iter().find_map(|entry| match entry {
+            CssomRuleRef::Other(other, index) if *other == kind => Some(*index),
+            _ => None,
+        }).unwrap_or(self.cssom_list_len(kind)));
+        let added_style = scratch.rules.len();
+        let added = CssomRuleKind::ALL.map(|kind| scratch.cssom_list_len(kind));
+        fn splice<T>(list: &mut Vec<T>, at: usize, items: &mut Vec<T>) { list.splice(at..at, items.drain(..)); }
+        splice(&mut self.rules, style_at, &mut scratch.rules);
+        splice(&mut self.page_rules, kind_at[slot(CssomRuleKind::Page)], &mut scratch.page_rules);
+        splice(&mut self.counter_styles, kind_at[slot(CssomRuleKind::CounterStyle)], &mut scratch.counter_styles);
+        splice(&mut self.position_try, kind_at[slot(CssomRuleKind::PositionTry)], &mut scratch.position_try);
+        splice(&mut self.view_transition_rules, kind_at[slot(CssomRuleKind::ViewTransition)],
+            &mut scratch.view_transition_rules);
+        splice(&mut self.font_feature_values, kind_at[slot(CssomRuleKind::FontFeatureValues)],
+            &mut scratch.font_feature_values);
+        splice(&mut self.font_palette_values, kind_at[slot(CssomRuleKind::FontPaletteValues)],
+            &mut scratch.font_palette_values);
+        splice(&mut self.keyframe_rules, kind_at[slot(CssomRuleKind::Keyframes)], &mut scratch.keyframe_rules);
+        splice(&mut self.font_faces, kind_at[slot(CssomRuleKind::FontFace)], &mut scratch.font_faces);
+        splice(&mut self.inert_font_faces, kind_at[slot(CssomRuleKind::InertFontFace)], &mut scratch.inert_font_faces);
+        splice(&mut self.property_registrations, kind_at[slot(CssomRuleKind::Property)],
+            &mut scratch.property_registrations);
+        splice(&mut self.statement_rules, kind_at[slot(CssomRuleKind::Statement)], &mut scratch.statement_rules);
+        for name in std::mem::take(&mut scratch.layer_order) {
+            if !self.layer_order.iter().any(|known| *known == name) { self.layer_order.push(name); }
+        }
+        self.layer_declarations.append(&mut scratch.layer_declarations);
+        let shift = |entry: CssomRuleRef| match entry {
+            CssomRuleRef::Style(index) if index >= style_at => CssomRuleRef::Style(index + added_style),
+            CssomRuleRef::Other(kind, index) if index >= kind_at[slot(kind)] =>
+                CssomRuleRef::Other(kind, index + added[slot(kind)]),
+            entry => entry,
+        };
+        let mut new_order: Vec<CssomRuleRef> = order[..p].iter().map(|entry| shift(*entry)).collect();
+        new_order.extend(scratch_order.iter().map(|entry| match *entry {
+            CssomRuleRef::Style(index) => CssomRuleRef::Style(style_at + index),
+            CssomRuleRef::Other(kind, index) => CssomRuleRef::Other(kind, kind_at[slot(kind)] + index),
+        }));
+        new_order.extend(order[p..].iter().map(|entry| shift(*entry)));
+        self.set_cssom_order(&new_order);
+        let at = self.shift_groups_for_insert(p, scratch_order.len(), Some(place));
+        let groups: Vec<_> = std::mem::take(&mut scratch.cssom_groups).into_iter().map(|mut group| {
+            group.start += p;
+            group.end += p;
+            group.parent = match group.parent { None => place.parent, Some(inner) => Some(inner + at) };
+            group
+        }).collect();
+        let count = groups.len();
+        for group in &mut self.cssom_groups {
+            if let Some(parent) = group.parent.as_mut() && *parent >= at { *parent += count; }
+        }
+        self.cssom_groups.splice(at..at, groups);
+        if added[slot(CssomRuleKind::Keyframes)] != 0 {
+            self.keyframe_selection_dirty = true;
+            self.resolve_keyframes();
+        }
+        if added[slot(CssomRuleKind::Property)] != 0 { self.resolve_property_registrations(); }
+        self.source_count += 1;
+        self.idx_dirty = true;
+        self.idx_rule_flags.clear();
+    }
+
+    /// The FLAT CSSOM leaf list (grouping rules list their rules inline;
+    /// the tree-shaped `cssRules` is `grouped_css_rules`), serialized as
+    /// `CSSRule.cssText`, with the page, counter-style, position-try, font-feature-values and keyframes
+    /// rules at their source positions among the style rules.
     pub fn css_rules(&self) -> Vec<String> {
-        self.rules
-            .iter()
-            .map(crate::html::serialize_rule)
-            .filter(|text| !text.is_empty())
-            .collect()
+        self.cssom_rule_refs().into_iter().map(|entry| self.cssom_ref_text(entry)).collect()
+    }
+
+    /// `cssText` of one flat CSSOM leaf.
+    pub(crate) fn cssom_ref_text(&self, entry: super::cssom_rules::CssomRuleRef) -> String {
+        use super::cssom_rules::{CssomRuleKind, CssomRuleRef};
+        match entry {
+            // Namespaced `attr()` names serialize as written (`p|x`).
+            CssomRuleRef::Style(index) =>
+                super::arbitrary_substitution::unmark_attr_namespaces(&self.style_rule_group_text(index)).into_owned(),
+            CssomRuleRef::Other(CssomRuleKind::Page, index) => self.page_rules[index].css_text(),
+            CssomRuleRef::Other(CssomRuleKind::CounterStyle, index) => self.counter_styles[index].css_text(),
+            CssomRuleRef::Other(CssomRuleKind::PositionTry, index) => self.position_try[index].css_text(),
+            CssomRuleRef::Other(CssomRuleKind::ViewTransition, index) => self.view_transition_rules[index].css_text(),
+            CssomRuleRef::Other(CssomRuleKind::FontFeatureValues, index) => self.font_feature_values[index].css_text(),
+            CssomRuleRef::Other(CssomRuleKind::FontPaletteValues, index) => self.font_palette_values[index].css_text(),
+            CssomRuleRef::Other(CssomRuleKind::Keyframes, index) => self.keyframe_rules[index].css_text(),
+            CssomRuleRef::Other(CssomRuleKind::FontFace, index) => self.font_faces[index].css_text(),
+            CssomRuleRef::Other(CssomRuleKind::InertFontFace, index) => self.inert_font_faces[index].css_text(),
+            CssomRuleRef::Other(CssomRuleKind::Property, index) => self.property_registrations[index].css_text(),
+            CssomRuleRef::Other(CssomRuleKind::Statement, index) => self.statement_rules[index].css_text(),
+        }
+    }
+
+    /// CSSOM-like `CSSStyleRule.selectorText` setter for the style rule (or
+    /// selector list) at rule-list `index` (cssom-1 §6.4.3): the new list
+    /// replaces the old one and keeps the declarations and the rule's
+    /// grouping context (media, layer, container, scope). An invalid list,
+    /// or an index that is not a style rule, changes nothing (`false`).
+    pub fn set_style_rule_selector_text(&mut self, index: usize, text: &str) -> bool {
+        use super::cssom_rules::CssomRuleRef;
+        let mut order = self.cssom_rule_refs();
+        let Some(CssomRuleRef::Style(position)) = order.get(index).copied() else { return false; };
+        let end = self.style_rule_group_end(position);
+        let Some(parsed) = parse_stylesheet_cleaned(&format!("{} {{ }}", strip_css_comments(text))) else {
+            return false;
+        };
+        let one_list = parsed.len() == 1
+            || (parsed.len() > 1 && parsed[0].selector_list.0 != 0
+                && parsed.iter().all(|rule| rule.selector_list == parsed[0].selector_list));
+        if !one_list { return false; }
+        let template = self.rules[position].clone();
+        let boost = if template.specificity >= AUTHOR_ORIGIN_BOOST { AUTHOR_ORIGIN_BOOST } else { 0 };
+        let replacements: Vec<CssRule> = parsed.into_iter().map(|mut rule| {
+            rule.declarations = template.declarations.clone();
+            rule.important_declarations = template.important_declarations.clone();
+            rule.specificity = rule.specificity.saturating_add(boost);
+            rule.layer = template.layer.clone();
+            rule.layer_rank = template.layer_rank;
+            rule.media_condition = template.media_condition.clone();
+            rule.container_condition = template.container_condition.clone();
+            rule.nested_container_conditions = template.nested_container_conditions.clone();
+            rule.container_name = template.container_name.clone();
+            rule.scope_selector = template.scope_selector.clone();
+            rule.scope_limit_selector = template.scope_limit_selector.clone();
+            rule.scopes = template.scopes.clone();
+            rule.has_var_refs = template.has_var_refs;
+            rule.has_custom_properties = template.has_custom_properties;
+            rule.has_revert_value = template.has_revert_value;
+            rule.starting_style = template.starting_style;
+            rule
+        }).collect();
+        let added = replacements.len();
+        let removed = end - position;
+        self.rules.splice(position..end, replacements);
+        for entry in &mut order {
+            if let CssomRuleRef::Style(existing) = entry && *existing > position {
+                *existing = *existing + added - removed;
+            }
+        }
+        self.set_cssom_order(&order);
+        self.source_count += 1;
+        self.idx_dirty = true;
+        self.idx_rule_flags.clear();
+        true
+    }
+
+    /// The rule-list position of style rule `index`, if it is one.
+    fn style_rule_position(&self, index: usize) -> Option<usize> {
+        match self.cssom_rule_refs().get(index).copied() {
+            Some(super::cssom_rules::CssomRuleRef::Style(position)) => Some(position),
+            _ => None,
+        }
+    }
+
+    /// The CSSOM property name: custom properties keep their case.
+    fn cssom_property_name(name: &str) -> String {
+        let name = name.trim();
+        if name.starts_with("--") { name.to_string() } else { name.to_ascii_lowercase() }
+    }
+
+    /// CSSOM-like `CSSStyleRule.style.getPropertyValue()`/`getPropertyPriority()`
+    /// for the style rule at rule-list `index`: the declared value of `name`
+    /// and whether it is `!important`. Shorthands are not assembled from
+    /// longhands.
+    pub fn style_rule_property(&self, index: usize, name: &str) -> Option<(String, bool)> {
+        let rule = &self.rules[self.style_rule_position(index)?];
+        let name = Self::cssom_property_name(name);
+        let unmark = |value: &String| super::arbitrary_substitution::unmark_attr_namespaces(value).into_owned();
+        if let Some(value) = rule.important_declarations.get(&name) { return Some((unmark(value), true)); }
+        rule.declarations.get(&name).map(|value| (unmark(value), false))
+    }
+
+    /// CSSOM-like `CSSStyleRule.style.setProperty()` on the style rule (or
+    /// selector list) at rule-list `index` (cssom-1 §6.7.1): a valid value
+    /// replaces the declaration in place (or appends one) and sets its
+    /// priority; an empty value removes it. An invalid value or priority, or
+    /// an index that is not a style rule, changes nothing (`false`).
+    pub fn set_style_rule_property(&mut self, index: usize, name: &str, value: &str, priority: &str) -> bool {
+        let Some(position) = self.style_rule_position(index) else { return false; };
+        let name = Self::cssom_property_name(name);
+        let value = value.trim();
+        if value.is_empty() { return self.remove_style_rule_property(index, &name).is_some(); }
+        let important = match priority.trim() {
+            "" => false,
+            priority if priority.eq_ignore_ascii_case("important") => true,
+            _ => return false,
+        };
+        if !super::parser::supports_declaration_matches(&name, value) { return false; }
+        let value = super::parser::declaration_value_text(&name, value);
+        let end = self.style_rule_group_end(position);
+        for rule in &mut self.rules[position..end] {
+            let (target, other) = if important {
+                (&mut rule.important_declarations, &mut rule.declarations)
+            } else {
+                (&mut rule.declarations, &mut rule.important_declarations)
+            };
+            other.retain_declarations(|property, _| property != name);
+            if !target.rewrite_values(|property, _| (property == name).then(|| value.clone())) {
+                target.append_source(name.clone(), value.clone());
+            }
+            rule.compile_declarations();
+        }
+        self.note_style_rules_changed();
+        true
+    }
+
+    /// CSSOM-like `CSSStyleRule.style.removeProperty()`: the removed
+    /// declaration's value, or `None` when the rule had none.
+    pub fn remove_style_rule_property(&mut self, index: usize, name: &str) -> Option<String> {
+        let (old, _) = self.style_rule_property(index, name)?;
+        let position = self.style_rule_position(index)?;
+        let name = Self::cssom_property_name(name);
+        let end = self.style_rule_group_end(position);
+        for rule in &mut self.rules[position..end] {
+            rule.declarations.retain_declarations(|property, _| property != name);
+            rule.important_declarations.retain_declarations(|property, _| property != name);
+            rule.compile_declarations();
+        }
+        self.note_style_rules_changed();
+        Some(old)
+    }
+
+    fn note_style_rules_changed(&mut self) {
+        self.source_count += 1;
+        self.idx_dirty = true;
+        self.idx_rule_flags.clear();
+    }
+
+    /// Mutate one `CSSKeyframesRule` (`appendRule`/`deleteRule`), then
+    /// re-resolve the keyframes animations use. `None` for an out-of-range index.
+    pub(crate) fn with_keyframes_rule<R>(&mut self, index: usize,
+        edit: impl FnOnce(&mut super::keyframes::KeyframeRule) -> R) -> Option<R> {
+        let rule = self.keyframe_rules.get_mut(index)?;
+        let result = edit(rule);
+        self.keyframe_selection_dirty = true;
+        self.resolve_keyframes();
+        Some(result)
+    }
+
+    /// One past the last rule of the selector list that starts at `index`.
+    fn style_rule_group_end(&self, index: usize) -> usize {
+        let list = self.rules[index].selector_list;
+        let mut end = index + 1;
+        if list.0 != 0 {
+            while end < self.rules.len() && self.rules[end].selector_list == list { end += 1; }
+        }
+        end
+    }
+
+    /// `CSSStyleRule.cssText` of the rule (or selector list) at `index`:
+    /// the selectors joined with `, ` and the shared declarations.
+    fn style_rule_group_text(&self, index: usize) -> String {
+        let end = self.style_rule_group_end(index);
+        if end == index + 1 { return crate::html::serialize_rule(&self.rules[index]); }
+        let mut first = Self::probe_rule(&self.rules[index]);
+        first.original_selector = self.rules[index..end].iter()
+            .map(|rule| rule.original_selector.as_str()).collect::<Vec<_>>().join(", ");
+        crate::html::serialize_rule(&first)
+    }
+
+    pub(crate) fn cssom_list_len(&self, kind: super::cssom_rules::CssomRuleKind) -> usize {
+        use super::cssom_rules::CssomRuleKind;
+        match kind {
+            CssomRuleKind::Page => self.page_rules.len(),
+            CssomRuleKind::CounterStyle => self.counter_styles.len(),
+            CssomRuleKind::PositionTry => self.position_try.len(),
+            CssomRuleKind::ViewTransition => self.view_transition_rules.len(),
+            CssomRuleKind::FontFeatureValues => self.font_feature_values.len(),
+            CssomRuleKind::FontPaletteValues => self.font_palette_values.len(),
+            CssomRuleKind::Keyframes => self.keyframe_rules.len(),
+            CssomRuleKind::FontFace => self.font_faces.len(),
+            CssomRuleKind::InertFontFace => self.inert_font_faces.len(),
+            CssomRuleKind::Property => self.property_registrations.len(),
+            CssomRuleKind::Statement => self.statement_rules.len(),
+        }
+    }
+
+    /// The CSSOM rule list (`cssRules`): style rules with a selector, and the
+    /// per-kind at-rules at their recorded positions. An at-rule with no
+    /// recorded position (added to its list directly) comes last.
+    pub fn cssom_rule_refs(&self) -> Vec<super::cssom_rules::CssomRuleRef> {
+        use super::cssom_rules::{CssomRuleKind, CssomRuleRef};
+        let mut seen: Vec<Vec<bool>> = CssomRuleKind::ALL.iter().map(|kind| vec![false; self.cssom_list_len(*kind)]).collect();
+        let kind_slot = |kind: CssomRuleKind| CssomRuleKind::ALL.iter().position(|other| *other == kind).unwrap_or(0);
+        let mut slots = self.cssom_order.clone();
+        slots.sort_by_key(|slot| slot.anchor);
+        let mut out = Vec::with_capacity(self.rules.len() + slots.len());
+        let mut push_slot = |out: &mut Vec<CssomRuleRef>, slot: &super::cssom_rules::CssomSlot| {
+            if let Some(flag) = seen[kind_slot(slot.kind)].get_mut(slot.index) && !*flag {
+                *flag = true;
+                out.push(CssomRuleRef::Other(slot.kind, slot.index));
+            }
+        };
+        let mut next = 0;
+        for (index, rule) in self.rules.iter().enumerate() {
+            while next < slots.len() && slots[next].anchor <= index {
+                push_slot(&mut out, &slots[next]);
+                next += 1;
+            }
+            // The rules of one selector list are one entry.
+            let continues_list = rule.selector_list.0 != 0 && index > 0
+                && self.rules[index - 1].selector_list == rule.selector_list;
+            if !continues_list && crate::html::serializer::rule_has_selector_text(rule) {
+                out.push(CssomRuleRef::Style(index));
+            }
+        }
+        for slot in &slots[next..] { push_slot(&mut out, slot); }
+        for (kind, flags) in CssomRuleKind::ALL.iter().zip(&seen) {
+            for (index, flag) in flags.iter().enumerate() {
+                if !*flag { out.push(CssomRuleRef::Other(*kind, index)); }
+            }
+        }
+        out
+    }
+
+    /// Record `order` (a complete rule list) as the at-rules' positions.
+    fn set_cssom_order(&mut self, order: &[super::cssom_rules::CssomRuleRef]) {
+        use super::cssom_rules::{CssomRuleRef, CssomSlot};
+        let mut next_style = self.rules.len();
+        let mut slots = Vec::new();
+        for entry in order.iter().rev() {
+            match *entry {
+                CssomRuleRef::Style(index) => next_style = index,
+                CssomRuleRef::Other(kind, index) => slots.push(CssomSlot { kind, index, anchor: next_style }),
+            }
+        }
+        slots.reverse();
+        self.cssom_order = slots;
+    }
+
+    /// Append the positions one parse recorded: `rules_before` style rules
+    /// and `lists_before` at-rules of each kind preceded it.
+    fn push_recorded_cssom_order(&mut self, recorded: super::parser::RuleOrderRecorder, rules_before: usize,
+        lists_before: [usize; super::cssom_rules::CssomRuleKind::ALL.len()]) {
+        use super::cssom_rules::{CssomRuleKind, CssomSlot};
+        let mut statements = recorded.statements;
+        statements.sort_by_key(|(offset, _)| *offset);
+        self.statement_rules.extend(statements.into_iter().map(|(_, rule)| rule));
+        let mut recorded_rules = recorded.rules;
+        recorded_rules.sort_by_key(|(_, offset)| *offset);
+        let mut counts = lists_before;
+        for (kind, offset) in &recorded_rules {
+            let slot = CssomRuleKind::ALL.iter().position(|other| other == kind).unwrap_or(0);
+            let anchor = rules_before + recorded.style_offsets.partition_point(|style| style < offset);
+            self.cssom_order.push(CssomSlot { kind: *kind, index: counts[slot], anchor: anchor.min(self.rules.len()) });
+            counts[slot] += 1;
+        }
+        if !recorded.groups.is_empty() {
+            self.push_recorded_groups(recorded.groups, &recorded.style_offsets, &recorded_rules, rules_before, lists_before);
+        }
+    }
+
+    /// Turn the grouping rules one parse recorded (byte spans) into ranges
+    /// over the flat CSSOM list, from the source offsets of the leaves the
+    /// same parse added.
+    fn push_recorded_groups(&mut self, mut recorded: Vec<super::parser::RecordedGroup>, style_offsets: &[usize],
+        recorded_rules: &[(super::cssom_rules::CssomRuleKind, usize)], rules_before: usize, lists_before: [usize; super::cssom_rules::CssomRuleKind::ALL.len()]) {
+        use super::cssom_rules::{CssomGroup, CssomRuleKind, CssomRuleRef};
+        let slot = |kind: CssomRuleKind| CssomRuleKind::ALL.iter().position(|other| *other == kind).unwrap_or(0);
+        let mut kind_offsets: [Vec<usize>; CssomRuleKind::ALL.len()] = Default::default();
+        for (kind, offset) in recorded_rules { kind_offsets[slot(*kind)].push(*offset); }
+        // The source offset of each flat leaf this parse added, in list order.
+        let refs = self.cssom_rule_refs();
+        let mut base = None;
+        let mut offsets = Vec::new();
+        for (flat, entry) in refs.iter().enumerate() {
+            let offset = match *entry {
+                CssomRuleRef::Style(index) if index >= rules_before => style_offsets.get(index - rules_before).copied(),
+                CssomRuleRef::Other(kind, index) if index >= lists_before[slot(kind)] =>
+                    kind_offsets[slot(kind)].get(index - lists_before[slot(kind)]).copied(),
+                _ => None,
+            };
+            if let Some(offset) = offset {
+                base.get_or_insert(flat);
+                offsets.push(offset);
+            } else if base.is_some() {
+                break;
+            }
+        }
+        let base = base.unwrap_or(refs.len());
+        recorded.sort_by(|a, b| a.start.cmp(&b.start).then(b.end.cmp(&a.end)));
+        let mut open: Vec<(usize, usize)> = Vec::new();
+        for group in recorded {
+            while open.last().is_some_and(|(_, end)| *end <= group.start) { open.pop(); }
+            let index = self.cssom_groups.len();
+            self.cssom_groups.push(CssomGroup {
+                kind: group.kind,
+                prelude: group.prelude,
+                context: group.context,
+                parent: open.last().map(|(parent, _)| *parent),
+                start: base + offsets.iter().filter(|offset| **offset < group.start).count(),
+                end: base + offsets.iter().filter(|offset| **offset < group.end).count(),
+                inert_source: group.inert.map(String::into_boxed_str),
+                nested_block: group.nested_block.map(String::into_boxed_str),
+            });
+            open.push((index, group.end));
+        }
     }
 
     /// Parse a CSS string and append its rules. Also extracts CSS variables from `:root`.
@@ -985,10 +2895,17 @@ impl Stylesheet {
     }
 
     fn parse_and_add_author_in_context(&mut self, css: &str, groups: &[super::parser::GroupRule]) {
+        self.parse_and_add_author_with_namespaces(css, groups, &mut super::parser::NamespaceState::default());
+    }
+
+    fn parse_and_add_author_with_namespaces(&mut self, css: &str, groups: &[super::parser::GroupRule],
+        namespaces: &mut super::parser::NamespaceState) {
         let before = self.rules.len();
         let before_counters = self.counter_styles.len();
         let before_keyframes = self.keyframe_rules.len();
-        self.parse_and_add_in_context(css, groups);
+        let before_statements = self.statement_rules.len();
+        self.parse_and_add_with_namespaces(css, groups, namespaces);
+        for rule in &mut self.statement_rules[before_statements..] { rule.author_origin = true; }
         for rule in &mut self.rules[before..] {
             rule.specificity = rule.specificity.saturating_add(AUTHOR_ORIGIN_BOOST);
         }
@@ -1002,11 +2919,62 @@ impl Stylesheet {
         self.resolve_keyframes();
     }
 
+    /// Merge the HTML parser's author sheet (its inline `<style>`s) into this
+    /// UA sheet. The destructuring names every field, so a field added to
+    /// `Stylesheet` fails to compile here until the merge decides about it:
+    /// the field-by-field copy this replaces dropped `@position-try`,
+    /// `@font-feature-values` and `@font-palette-values`, which markup-built
+    /// shadow trees (`attachShadow()` + `innerHTML`) then never had.
+    pub(crate) fn absorb_parsed_author(&mut self, parsed: Stylesheet) {
+        let Stylesheet {
+            rules, variables, source_count, keyframes, keyframe_rules, font_faces, inert_font_faces,
+            font_feature_values, font_palette_values, position_try, view_transition_rules, page_rules, statement_rules,
+            counter_styles, property_registrations, layer_declarations, layer_order,
+            // Derived from the rules or the environment, rebuilt by this sheet.
+            quirks_unitless_lengths: _, root_variable_preparation: _, enclosing_counter_styles: _,
+            tree_scope: _, cssom_order: _, cssom_groups: _, streamed_cssom_open: _, streamed_outer_ends: _,
+            streamed_adopt: _, registered_properties: _, counter_style_viewport: _,
+            keyframe_selection_dirty: _, keyframe_conditions: _, keyframe_layer_conditions: _,
+            keyframe_layer_names: _, idx_by_id: _, idx_by_class: _, idx_by_tag: _, idx_by_attribute: _,
+            idx_universal: _, idx_rule_flags: _, idx_root_variable_rules: _, indexed_source_rules: _,
+            prepared_index_identity: _, idx_dirty: _, layer_viewport: _, media_device_pixel_ratio: _,
+            print_media_size: _,
+            indexed_layer_order: _, inspect_mode: _, eager_backdrops: _, unshared_selections: _,
+            has_sibling_sensitive_rules: _, has_ancestor_has_rules: _, has_hover_descendant_rules: _,
+            has_value_state_rules: _, has_arbitrary_substitution: _, has_tree_counting: _,
+            native_state_rules: _, root_line_height: _, root_zoom: _, normal_line_heights: _, generation: _,
+        } = parsed;
+        // Author rules must always win over UA rules regardless of selector
+        // specificity — see `css::AUTHOR_ORIGIN_BOOST`.
+        self.push_author_rules(rules);
+        for (name, value) in variables { self.variables.insert(name, value); }
+        self.source_count += source_count;
+        self.keyframes.extend(keyframes);
+        self.keyframe_rules.extend(keyframe_rules.into_iter().map(|mut rule| { rule.author_origin = true; rule }));
+        self.font_faces.extend(font_faces);
+        self.inert_font_faces.extend(inert_font_faces);
+        self.font_feature_values.extend(font_feature_values);
+        self.font_palette_values.extend(font_palette_values);
+        self.position_try.extend(position_try);
+        self.view_transition_rules.extend(view_transition_rules);
+        self.page_rules.extend(page_rules);
+        // `@import`/`@namespace`/`@layer` statements for the CSSOM rule list.
+        self.statement_rules.extend(statement_rules.into_iter().map(|mut rule| { rule.author_origin = true; rule }));
+        self.counter_styles.extend(counter_styles);
+        self.property_registrations.extend(property_registrations);
+        self.layer_declarations.extend(layer_declarations);
+        for name in layer_order {
+            if !self.layer_order.contains(&name) { self.layer_order.push(name); }
+        }
+        self.resolve_keyframes();
+    }
+
     /// Append already-parsed rules as author-origin.
     pub fn push_author_rules(&mut self, rules: impl IntoIterator<Item = CssRule>) {
         let before = self.rules.len();
         for mut rule in rules {
             rule.specificity = rule.specificity.saturating_add(AUTHOR_ORIGIN_BOOST);
+            self.admit_rule(&mut rule);
             self.rules.push(rule);
         }
         if self.rules.len() != before {
@@ -1017,27 +2985,95 @@ impl Stylesheet {
     /// Append an already-parsed stylesheet fragment. Resource workers use this
     /// to hand the document a parsed CSS handle instead of forcing the UI frame
     /// to parse a full external stylesheet synchronously.
+    /// Whether the sheet holds a prelude-less `@scope` block (`@scope {…}`
+    /// or `@scope to (…) {…}`): one pass over the rules' (almost always
+    /// empty) scope frames, no allocation.
+    pub(crate) fn has_implicit_scopes(&self) -> bool {
+        self.rules.iter().any(|rule| rule.scopes.iter().any(|frame| frame.root.is_none()))
+    }
+
+    /// Give the prelude-less `@scope` frames of `rules[first..]` their
+    /// scoping root `root`: the owning `<style>`'s parent element, or the
+    /// shadow host for a `<style>` directly in a shadow root (css-cascade-6
+    /// §2.2.1). Call it on the owner's own copy: parsed sheets are shared by
+    /// text between owners.
+    pub(crate) fn scope_implicit_roots_from(&mut self, first: usize, root: u32) {
+        if root == 0 || !self.has_implicit_scopes() {
+            return;
+        }
+        for rule in self.rules.iter_mut().skip(first) {
+            for frame in &mut rule.scopes {
+                if frame.root.is_none() && frame.implicit_root.is_none() {
+                    frame.implicit_root = Some(root);
+                }
+            }
+        }
+    }
+
     pub fn append_fragment(&mut self, mut fragment: Stylesheet) {
         let before = self.rules.len();
         self.retain_fragment_compilation_sources(before, &fragment);
-        self.keyframe_selection_dirty |= !fragment.keyframes.is_empty()
-            || !fragment.keyframe_rules.is_empty();
-        self.variables.extend(fragment.variables);
-        self.source_count += fragment.source_count;
-        self.font_faces.append(&mut fragment.font_faces);
-        self.page_rules.append(&mut fragment.page_rules);
-        self.counter_styles.append(&mut fragment.counter_styles);
-        self.property_registrations.append(&mut fragment.property_registrations);
-        self.keyframes.extend(fragment.keyframes);
-        self.keyframe_rules.append(&mut fragment.keyframe_rules);
-        self.layer_declarations
-            .append(&mut fragment.layer_declarations);
-        for name in fragment.layer_order {
-            if !self.layer_order.iter().any(|n| *n == name) {
-                self.layer_order.push(name);
-            }
+        let lists_before = super::cssom_rules::CssomRuleKind::ALL.map(|kind| self.cssom_list_len(kind));
+        let streamed = !fragment.streamed_cssom_open.is_empty() || !self.streamed_cssom_open.is_empty()
+            || !fragment.streamed_outer_ends.is_empty();
+        if !fragment.cssom_groups.is_empty() || streamed {
+            let flat_before = self.cssom_rule_refs().len();
+            let groups_before = self.cssom_groups.len();
+            self.cssom_groups.extend(std::mem::take(&mut fragment.cssom_groups).into_iter().map(|mut group| {
+                group.start += flat_before;
+                group.end += flat_before;
+                group.parent = group.parent.map(|parent| parent + groups_before);
+                group
+            }));
+            if streamed { self.join_streamed_fragment(&fragment, flat_before, groups_before); }
         }
-        self.rules.append(&mut fragment.rules);
+        for mut slot in std::mem::take(&mut fragment.cssom_order) {
+            let kind = super::cssom_rules::CssomRuleKind::ALL.iter().position(|other| *other == slot.kind).unwrap_or(0);
+            slot.index += lists_before[kind];
+            slot.anchor += before;
+            self.cssom_order.push(slot);
+        }
+        // Every field is named (no `..`): a field added to `Stylesheet`
+        // fails to compile here until this merge decides about it.
+        let Stylesheet {
+            mut rules, variables, source_count, keyframes, keyframe_rules, font_faces, inert_font_faces,
+            font_feature_values, font_palette_values, position_try, view_transition_rules, page_rules, statement_rules,
+            counter_styles, property_registrations, layer_declarations, layer_order,
+            // Moved above (CSSOM bookkeeping), or derived and rebuilt here.
+            cssom_order: _, cssom_groups: _, streamed_cssom_open: _, streamed_outer_ends: _, streamed_adopt: _,
+            quirks_unitless_lengths: _, root_variable_preparation: _, enclosing_counter_styles: _,
+            tree_scope: _, registered_properties: _, counter_style_viewport: _,
+            keyframe_selection_dirty: _, keyframe_conditions: _, keyframe_layer_conditions: _,
+            keyframe_layer_names: _, idx_by_id: _, idx_by_class: _, idx_by_tag: _, idx_by_attribute: _,
+            idx_universal: _, idx_rule_flags: _, idx_root_variable_rules: _, indexed_source_rules: _,
+            prepared_index_identity: _, idx_dirty: _, layer_viewport: _, media_device_pixel_ratio: _,
+            print_media_size: _,
+            indexed_layer_order: _, inspect_mode: _, eager_backdrops: _, unshared_selections: _,
+            has_sibling_sensitive_rules: _, has_ancestor_has_rules: _, has_hover_descendant_rules: _,
+            has_value_state_rules: _, has_arbitrary_substitution: _, has_tree_counting: _,
+            native_state_rules: _, root_line_height: _, root_zoom: _, normal_line_heights: _, generation: _,
+        } = fragment;
+        self.keyframe_selection_dirty |= !keyframes.is_empty() || !keyframe_rules.is_empty();
+        self.variables.extend(variables);
+        self.source_count += source_count;
+        self.font_faces.extend(font_faces);
+        self.inert_font_faces.extend(inert_font_faces);
+        self.font_feature_values.extend(font_feature_values);
+        self.font_palette_values.extend(font_palette_values);
+        self.position_try.extend(position_try);
+        self.view_transition_rules.extend(view_transition_rules);
+        self.page_rules.extend(page_rules);
+        self.statement_rules.extend(statement_rules);
+        self.counter_styles.extend(counter_styles);
+        self.property_registrations.extend(property_registrations);
+        self.keyframes.extend(keyframes);
+        self.keyframe_rules.extend(keyframe_rules);
+        self.layer_declarations.extend(layer_declarations);
+        for name in layer_order {
+            if !self.layer_order.contains(&name) { self.layer_order.push(name); }
+        }
+        for rule in &mut rules { self.admit_rule(rule); }
+        self.rules.append(&mut rules);
         self.resolve_keyframes();
         self.resolve_property_registrations();
         if self.rules.len() != before {
@@ -1048,7 +3084,13 @@ impl Stylesheet {
     pub(crate) fn is_plain_rules_fragment(&self) -> bool {
         self.variables.is_empty()
             && self.font_faces.is_empty()
+            && self.inert_font_faces.is_empty()
+            && self.font_feature_values.is_empty()
+            && self.font_palette_values.is_empty()
+            && self.position_try.is_empty()
+            && self.view_transition_rules.is_empty()
             && self.page_rules.is_empty()
+            && self.statement_rules.is_empty()
             && self.counter_styles.is_empty()
             && self.property_registrations.is_empty()
             && self.keyframes.is_empty()
@@ -1063,7 +3105,34 @@ impl Stylesheet {
         self.source_count += fragment.source_count;
         if !fragment.rules.is_empty() {
             self.retain_fragment_compilation_sources(at, &fragment);
+            let count = fragment.rules.len();
+            // The fragment's leaves enter the flat CSSOM list before the
+            // first listed rule at or after `at`.
+            let groups = (!self.cssom_groups.is_empty() || !fragment.cssom_groups.is_empty()).then(|| {
+                let refs = self.cssom_rule_refs();
+                let p = refs.iter().position(|entry| match entry {
+                    super::cssom_rules::CssomRuleRef::Style(index) => *index >= at,
+                    super::cssom_rules::CssomRuleRef::Other(_, _) => false,
+                }).unwrap_or(refs.len());
+                (p, fragment.cssom_rule_refs().len(), std::mem::take(&mut fragment.cssom_groups))
+            });
+            for slot in &mut self.cssom_order {
+                if slot.anchor > at { slot.anchor += count; }
+            }
             self.rules.splice(at..at, fragment.rules.drain(..));
+            if let Some((p, added, groups)) = groups {
+                let place = self.shift_groups_for_insert(p, added, None);
+                let total = groups.len();
+                for group in &mut self.cssom_groups {
+                    if let Some(parent) = group.parent.as_mut() && *parent >= place { *parent += total; }
+                }
+                self.cssom_groups.splice(place..place, groups.into_iter().map(|mut group| {
+                    group.start += p;
+                    group.end += p;
+                    group.parent = group.parent.map(|parent| parent + place);
+                    group
+                }));
+            }
             self.idx_dirty = true;
             self.idx_rule_flags.clear();
         }
@@ -1093,7 +3162,7 @@ impl Stylesheet {
     /// could beat one outright — on a site whose CSS is mostly external, which
     /// is most sites, the cascade came out wrong.
     pub fn parse_and_add_with_base(&mut self, css: &str, css_base_url: &str) {
-        let resolved = resolve_css_urls(css, css_base_url);
+        let resolved = super::selector::namespace::resolve_urls(css, css_base_url);
         self.parse_and_add_author(&resolved);
     }
 
@@ -1129,19 +3198,141 @@ impl Stylesheet {
         media: &super::media_query::MediaConditions,
         groups: &[super::parser::GroupRule],
     ) {
+        self.parse_and_add_streamed_group_with_namespaces(css, css_base_url, media, groups,
+            &mut super::parser::NamespaceState::default());
+    }
+
+    /// A streamed grouping rule opened (`CssStreamUnit::Open`): `chain` is
+    /// the open groups, this one last, `header` its text before `{`. It gets
+    /// an empty CSSOM group inside the enclosing open one; the units parsed
+    /// in it grow it (`parse_and_add_streamed_group_with_namespaces`), so a
+    /// streamed sheet lists the tree a whole parse would.
+    pub(crate) fn open_streamed_cssom_group(&mut self, chain: &[super::parser::GroupRule], header: &str) {
+        use super::cssom_rules::{CssomGroup, GroupingKind};
+        use super::parser::GroupRule;
+        let Some(context) = chain.last() else { return };
+        self.begin_streamed_unit(chain.len() - 1);
+        let header = header.trim();
+        let (name, prelude) = super::syntax::at_keyword(header)
+            .map_or((String::new(), header), |(name, end)| (name.into_owned(), &header[end..]));
+        let kind = GroupingKind::of_name(&name).unwrap_or(match context {
+            GroupRule::Media(_) => GroupingKind::Media,
+            GroupRule::Supports(_) => GroupingKind::Supports,
+            GroupRule::Container { .. } => GroupingKind::Container,
+            GroupRule::Scope(_) => GroupingKind::Scope,
+            GroupRule::Layer(_) => GroupingKind::Layer,
+            GroupRule::StartingStyle => GroupingKind::StartingStyle,
+        });
+        let at = self.cssom_rule_refs().len();
+        let parent = self.streamed_cssom_open.last().copied().flatten();
+        let prelude = if kind == GroupingKind::Container {
+            super::container_text::serialize_container_prelude(prelude)
+        } else {
+            prelude.split_ascii_whitespace().collect::<Vec<_>>().join(" ")
+        };
+        self.cssom_groups.push(CssomGroup { kind, prelude,
+            context: context.clone(), parent, start: at, end: at, inert_source: None, nested_block: None });
+        let group = self.cssom_groups.len() - 1;
+        if let Some(None) = self.streamed_cssom_open.last() {
+            self.streamed_adopt.push((group, self.streamed_cssom_open.len() - 1));
+        }
+        self.streamed_cssom_open.push(Some(group));
+    }
+
+    pub(crate) fn parse_and_add_streamed_group_with_namespaces(
+        &mut self, css: &str, css_base_url: &str,
+        media: &super::media_query::MediaConditions, groups: &[super::parser::GroupRule],
+        namespaces: &mut super::parser::NamespaceState,
+    ) {
+        let groups_before = self.begin_streamed_unit(groups.len());
+        self.parse_and_add_streamed_unit(css, css_base_url, media, groups, namespaces);
+        self.end_streamed_unit(groups_before);
+    }
+
+    /// Before a streamed unit inside `depth` open groups: groups deeper than
+    /// that have closed. Returns the group count for `end_streamed_unit`.
+    /// `append_fragment` of a stream batch: groups the batch left open at
+    /// levels an earlier batch opened grow over its leaves and adopt its
+    /// groups, and the batch's open chain becomes this sheet's.
+    fn join_streamed_fragment(&mut self, fragment: &Stylesheet, flat_before: usize, groups_before: usize) {
+        let open = std::mem::take(&mut self.streamed_cssom_open);
+        let resolve = |level: usize| open.get(level).copied().flatten();
+        for (level, end) in fragment.streamed_outer_ends.iter().enumerate() {
+            if let (Some(group), Some(end)) = (resolve(level), end) {
+                self.cssom_groups[group].end = self.cssom_groups[group].end.max(flat_before + end);
+            }
+        }
+        for &(group, level) in &fragment.streamed_adopt {
+            if let Some(parent) = resolve(level) { self.cssom_groups[groups_before + group].parent = Some(parent); }
+        }
+        self.streamed_cssom_open = fragment.streamed_cssom_open.iter().enumerate()
+            .map(|(level, group)| match group {
+                Some(group) => Some(group + groups_before),
+                None => resolve(level),
+            }).collect();
+    }
+
+    fn begin_streamed_unit(&mut self, depth: usize) -> usize {
+        self.streamed_cssom_open.truncate(depth);
+        // Levels this sheet never saw open were opened by an earlier batch.
+        while self.streamed_cssom_open.len() < depth { self.streamed_cssom_open.push(None); }
+        self.cssom_groups.len()
+    }
+
+    /// After a streamed unit: its leaves and its own top-level groups join
+    /// the innermost open group, and every open group grows over them.
+    fn end_streamed_unit(&mut self, groups_before: usize) {
+        let Some(&innermost) = self.streamed_cssom_open.last() else { return };
+        let end = self.cssom_rule_refs().len();
+        let level = self.streamed_cssom_open.len() - 1;
+        for group in groups_before..self.cssom_groups.len() {
+            if self.cssom_groups[group].parent.is_some() { continue; }
+            match innermost {
+                Some(innermost) => self.cssom_groups[group].parent = Some(innermost),
+                None => self.streamed_adopt.push((group, level)),
+            }
+        }
+        for (level, open) in self.streamed_cssom_open.iter().enumerate() {
+            match open {
+                Some(open) => self.cssom_groups[*open].end = end,
+                None => {
+                    if self.streamed_outer_ends.len() <= level { self.streamed_outer_ends.resize(level + 1, None); }
+                    self.streamed_outer_ends[level] = Some(end);
+                }
+            }
+        }
+    }
+
+    fn parse_and_add_streamed_unit(
+        &mut self, css: &str, css_base_url: &str,
+        media: &super::media_query::MediaConditions, groups: &[super::parser::GroupRule],
+        namespaces: &mut super::parser::NamespaceState,
+    ) {
         if media.is_empty() {
-            let resolved = resolve_css_urls(css, css_base_url);
-            self.parse_and_add_author_in_context(&resolved, groups);
+            let resolved = super::selector::namespace::resolve_urls(css, css_base_url);
+            self.parse_and_add_author_with_namespaces(&resolved, groups, namespaces);
         } else {
             let before = self.rules.len();
             let before_counters = self.counter_styles.len();
             let before_layers = self.layer_declarations.len();
             let before_keyframes = self.keyframe_rules.len();
             let before_registrations = self.property_registrations.len();
-            let resolved = resolve_css_urls(css, css_base_url);
-            self.parse_and_add_author_in_context(&resolved, groups);
+            let before_feature_values = self.font_feature_values.len();
+            let before_palette_values = self.font_palette_values.len();
+            let before_view_transitions = self.view_transition_rules.len();
+            let resolved = super::selector::namespace::resolve_urls(css, css_base_url);
+            self.parse_and_add_author_with_namespaces(&resolved, groups, namespaces);
             for rule in &mut self.rules[before..] {
                 rule.media_condition = rule.media_condition.and(media);
+            }
+            for rule in &mut self.font_feature_values[before_feature_values..] {
+                rule.media_condition = media.and(&rule.media_condition);
+            }
+            for rule in &mut self.font_palette_values[before_palette_values..] {
+                rule.media_condition = media.and(&rule.media_condition);
+            }
+            for rule in &mut self.view_transition_rules[before_view_transitions..] {
+                rule.media_condition = media.and(&rule.media_condition);
             }
             for rule in &mut self.counter_styles[before_counters..] {
                 rule.media_condition = rule.media_condition.and(media);
@@ -1175,6 +3366,62 @@ impl Stylesheet {
             .unwrap_or(0)
     }
 
+    /// `@font-feature-values` rules in cascade order: by layer, unlayered
+    /// last, then in source order, so later definitions win when merged.
+    /// Rules whose `@media` (or link media) does not match the current
+    /// viewport are left out; before any viewport is known all take part.
+    pub(crate) fn font_feature_values_in_cascade_order(&self)
+        -> std::borrow::Cow<'_, [super::font_feature_values::FontFeatureValuesRule]> {
+        let (vw, vh) = self.layer_viewport;
+        let active = |rule: &super::font_feature_values::FontFeatureValuesRule|
+            vw <= 0.0 || self.media_matches(&rule.media_condition, vw, vh);
+        let all_active = self.font_feature_values.iter().all(|rule| active(rule));
+        if all_active && self.font_feature_values.iter().all(|rule| rule.layer.is_empty()) {
+            return std::borrow::Cow::Borrowed(&self.font_feature_values);
+        }
+        let ranks = effective_layer_ranks(&self.active_layer_order());
+        let mut rules: Vec<_> = self.font_feature_values.iter().filter(|rule| active(rule)).cloned().collect();
+        rules.sort_by_key(|rule| if rule.layer.is_empty() { u32::MAX }
+            else { ranks.get(rule.layer.as_str()).copied().unwrap_or(0) });
+        std::borrow::Cow::Owned(rules)
+    }
+
+    /// `@font-palette-values` rules in cascade order (layers, unlayered last,
+    /// then source order; later definitions win), without those whose
+    /// `@media` does not match the current viewport.
+    pub(crate) fn font_palette_values_in_cascade_order(&self)
+        -> std::borrow::Cow<'_, [super::font_palette::FontPaletteValuesRule]> {
+        let (vw, vh) = self.layer_viewport;
+        let active = |rule: &super::font_palette::FontPaletteValuesRule|
+            vw <= 0.0 || self.media_matches(&rule.media_condition, vw, vh);
+        if self.font_palette_values.iter().all(|rule| active(rule) && rule.layer.is_empty()) {
+            return std::borrow::Cow::Borrowed(&self.font_palette_values);
+        }
+        let ranks = effective_layer_ranks(&self.active_layer_order());
+        let mut rules: Vec<_> = self.font_palette_values.iter().filter(|rule| active(rule)).cloned().collect();
+        rules.sort_by_key(|rule| if rule.layer.is_empty() { u32::MAX }
+            else { ranks.get(rule.layer.as_str()).copied().unwrap_or(0) });
+        std::borrow::Cow::Owned(rules)
+    }
+
+    /// "Resolve @view-transition rule" (css-view-transitions-2 §7.1): the
+    /// last `@view-transition` rule in cascade order (layers, unlayered last,
+    /// then source order) whose media match the `vw`×`vh` viewport decides
+    /// alone, its descriptors do not cascade from earlier rules: `Some` of
+    /// its types for `navigation: auto`, `None` (skip) otherwise.
+    pub(crate) fn resolve_view_transition(&self, vw: f32, vh: f32) -> Option<Vec<String>> {
+        if self.view_transition_rules.is_empty() { return None; }
+        let ranks = effective_layer_ranks(&self.active_layer_order());
+        let rank = |rule: &super::view_transition::ViewTransitionRule| if rule.layer.is_empty() { u32::MAX }
+            else { ranks.get(rule.layer.as_str()).copied().unwrap_or(0) };
+        let mut last: Option<&super::view_transition::ViewTransitionRule> = None;
+        for rule in self.view_transition_rules.iter().filter(|rule| self.media_matches(&rule.media_condition, vw, vh)) {
+            if last.is_none_or(|best| rank(rule) >= rank(best)) { last = Some(rule); }
+        }
+        let rule = last?;
+        (rule.navigation == Some(true)).then(|| rule.active_types())
+    }
+
     pub(crate) fn set_layer_viewport(&mut self, vw: f32, vh: f32) {
         self.layer_viewport = (vw, vh);
         self.counter_style_viewport = (vw, vh);
@@ -1193,9 +3440,56 @@ impl Stylesheet {
         self.set_layer_viewport(vw, vh);
     }
 
-    pub(crate) fn media_matches(&self, condition: &MediaConditions, vw: f32, vh: f32) -> bool {
-        condition.matches_for_device_pixel_ratio(vw, vh, self.device_pixel_ratio())
+    pub(crate) fn print_media_size(&self) -> Option<(f32, f32)> {
+        self.print_media_size
     }
+
+    pub(crate) fn set_print_media_size(&mut self, size: Option<(f32, f32)>) -> bool {
+        std::mem::replace(&mut self.print_media_size, size) != size
+    }
+
+    pub(crate) fn media_dimensions(&self, vw: f32, vh: f32) -> (f32, f32) {
+        self.print_media_size.unwrap_or((vw, vh))
+    }
+
+    pub(crate) fn media_matches(&self, condition: &MediaConditions, vw: f32, vh: f32) -> bool {
+        let (width, height) = self.media_dimensions(vw, vh);
+        condition.matches_for_device_pixel_ratio(width, height, self.device_pixel_ratio())
+    }
+
+    /// Whether each rule's `@media` condition holds in this viewport, by rule
+    /// index: the per-pass table matching reads instead of parsing condition
+    /// text per element.
+    pub(crate) fn rule_media_matches(&self, vw: f32, vh: f32) -> Vec<bool> {
+        let mut media = RuleMediaMatches::new(self, vw, vh);
+        self.rules.iter().map(|rule| media.rule(rule)).collect()
+    }
+}
+
+/// Builds a [`Stylesheet::rule_media_matches`] table one rule at a time,
+/// evaluating each distinct condition once (rules in one `@media` block
+/// repeat it).
+pub(crate) struct RuleMediaMatches<'a> {
+    sheet: &'a Stylesheet,
+    vw: f32,
+    vh: f32,
+    seen: HashMap<&'a MediaConditions, bool>,
+}
+
+impl<'a> RuleMediaMatches<'a> {
+    pub(crate) fn new(sheet: &'a Stylesheet, vw: f32, vh: f32) -> Self {
+        Self { sheet, vw, vh, seen: HashMap::new() }
+    }
+
+    pub(crate) fn rule(&mut self, rule: &'a CssRule) -> bool {
+        let condition = &rule.media_condition;
+        let (sheet, vw, vh) = (self.sheet, self.vw, self.vh);
+        condition.is_empty()
+            || *self.seen.entry(condition).or_insert_with(|| sheet.media_matches(condition, vw, vh))
+    }
+}
+
+impl Stylesheet {
 
     /// Compare media truth at a fixed device environment, including global
     /// at-rules that can change computed styles without an ordinary rule match.
@@ -1204,17 +3498,51 @@ impl Stylesheet {
         &self, previous: (f32, f32), current: (f32, f32),
     ) -> bool {
         if previous == current { return false; }
+        let mut flips = self.media_flips(previous, current);
         self.rules.iter().map(|rule| &rule.media_condition)
             .chain(self.counter_styles.iter().map(|rule| &rule.media_condition))
             .chain(self.property_registrations.iter().map(|registration| &registration.media_condition))
             .chain(self.layer_declarations.iter().map(|(_, condition)| condition))
             .chain(self.keyframe_rules.iter().map(|rule| &rule.media_condition))
-            .any(|condition| !condition.is_empty()
-                && self.media_matches(condition, previous.0, previous.1)
-                    != self.media_matches(condition, current.0, current.1))
+            .chain(self.font_feature_values.iter().map(|rule| &rule.media_condition))
+            .chain(self.font_palette_values.iter().map(|rule| &rule.media_condition))
+            .chain(self.view_transition_rules.iter().map(|rule| &rule.media_condition))
+            .any(|condition| flips(condition))
+    }
+
+    /// Whether a condition's outcome differs between the two viewports. Rules
+    /// in one `@media` block repeat its condition, so each distinct condition
+    /// is evaluated once.
+    fn media_flips<'a>(&'a self, previous: (f32, f32), current: (f32, f32))
+        -> impl FnMut(&'a super::media_query::MediaConditions) -> bool {
+        let mut outcomes = HashMap::new();
+        move |condition| !condition.is_empty() && *outcomes.entry(condition).or_insert_with(||
+            self.media_matches(condition, previous.0, previous.1)
+                != self.media_matches(condition, current.0, current.1))
+    }
+
+    /// Style rules whose media outcome differs between the two viewports, or
+    /// `None` when a counter style, property registration, layer declaration
+    /// or keyframes rule flips: those change styles beyond rule subjects.
+    pub(crate) fn flipped_media_rules(
+        &self, previous: (f32, f32), current: (f32, f32),
+    ) -> Option<Vec<usize>> {
+        let mut flips = self.media_flips(previous, current);
+        // Keyframes are read when animations sync and sample, after any cascade,
+        // so a flipped @keyframes changes no computed style.
+        if self.counter_styles.iter().any(|rule| flips(&rule.media_condition))
+            || self.property_registrations.iter().any(|registration| flips(&registration.media_condition))
+            || self.layer_declarations.iter().any(|(_, condition)| flips(condition))
+        { return None; }
+        Some(self.rules.iter().enumerate()
+            .filter(|(_, rule)| flips(&rule.media_condition)).map(|(index, _)| index).collect())
     }
 
     fn resolve_property_registrations(&mut self) {
+        #[cfg(test)]
+        REGISTRATION_FINALIZATION_CALLS.with(|calls| {
+            if let Some(count) = calls.get() { calls.set(Some(count + 1)); }
+        });
         let mut active = HashMap::new();
         for registration in &self.property_registrations {
             if self.layer_viewport.0 <= 0.0
@@ -1240,7 +3568,7 @@ impl Stylesheet {
         if self.keyframe_rules.is_empty() {
             return;
         }
-        let (vw, vh) = self.layer_viewport;
+        let (vw, vh) = self.media_dimensions(self.layer_viewport.0, self.layer_viewport.1);
         let dpr = self.device_pixel_ratio();
         let matches = |condition: &MediaConditions| {
             condition.matches_for_device_pixel_ratio(vw, vh, dpr)
@@ -1368,6 +3696,12 @@ impl Stylesheet {
     }
 
     fn parse_and_add_in_context(&mut self, css: &str, groups: &[super::parser::GroupRule]) {
+        self.parse_and_add_with_namespaces(css, groups, &mut super::parser::NamespaceState::default());
+    }
+
+    fn parse_and_add_with_namespaces(&mut self, css: &str, groups: &[super::parser::GroupRule],
+        namespaces: &mut super::parser::NamespaceState) {
+        if !groups.is_empty() { namespaces.close(); }
         if groups.iter().any(|group| !group.enabled()) { return; }
         let _profile_css = crate::profile::span(crate::profile::Phase::CssParse);
         // Strip comments once, share the cleaned string across all extractors.
@@ -1377,11 +3711,51 @@ impl Stylesheet {
         // resolve_variables_for_viewport() which runs after all CSS is loaded.
         extract_root_variables_cleaned(cleaned, &mut self.variables);
         self.source_count += 1;
-        crate::css::parser::extract_font_and_page_rules_cleaned(
-            cleaned, &mut self.font_faces, &mut self.page_rules);
-        crate::css::parser::reset_declared_layers();
-        let (parsed, counter_styles, keyframes, registrations) =
-            crate::css::parser::parse_stylesheet_definitions_in_context_cleaned(cleaned, groups);
+        let rules_before = self.rules.len();
+        let feature_values_before = self.font_feature_values.len();
+        let palette_values_before = self.font_palette_values.len();
+        let view_transitions_before = self.view_transition_rules.len();
+        let lists_before = super::cssom_rules::CssomRuleKind::ALL.map(|kind| self.cssom_list_len(kind));
+        let pages_before = self.page_rules.len();
+        let ((parsed, counter_styles, keyframes, registrations), recorded) =
+            crate::css::parser::record_rule_order(cleaned, || {
+                crate::css::parser::extract_font_and_page_rules_with_namespaces_cleaned(
+                    cleaned, &mut self.font_faces, &mut self.inert_font_faces, &mut self.font_feature_values,
+                    &mut self.font_palette_values,
+                    &mut self.position_try,
+                    &mut self.view_transition_rules,
+                    &mut self.page_rules, namespaces,
+                    &groups.iter().fold(super::media_query::MediaConditions::default(), |media, group| group.media(&media)));
+                crate::css::parser::reset_declared_layers();
+                crate::css::parser::parse_stylesheet_definitions_with_namespaces_cleaned(cleaned, groups, namespaces)
+            });
+        // A unit inside `@layer` groups (a streamed or inserted rule): its
+        // `@page` rules sit in the enclosing layer, as when the whole sheet
+        // is walked at once (css-cascade-5 §6.4; css-page-3 §7).
+        let outer_layer = groups.iter().fold("", |layer, group| group.layer(layer));
+        if !outer_layer.is_empty() {
+            for page in &mut self.page_rules[pages_before..] {
+                page.layer = super::parser::qualify_layer_name(outer_layer, &page.layer);
+                if page.layer.is_empty() { page.layer = outer_layer.to_string(); }
+            }
+            for rule in &mut self.view_transition_rules[view_transitions_before..] {
+                rule.layer = super::parser::qualify_layer_name(outer_layer, &rule.layer);
+                if rule.layer.is_empty() { rule.layer = outer_layer.to_string(); }
+            }
+        }
+        if groups.iter().any(|group| matches!(group, super::parser::GroupRule::Media(_))) {
+            let media = groups.iter().fold(super::media_query::MediaConditions::default(),
+                |media, group| group.media(&media));
+            for rule in &mut self.font_feature_values[feature_values_before..] {
+                rule.media_condition = media.and(&rule.media_condition);
+            }
+            for rule in &mut self.font_palette_values[palette_values_before..] {
+                rule.media_condition = media.and(&rule.media_condition);
+            }
+            for rule in &mut self.view_transition_rules[view_transitions_before..] {
+                rule.media_condition = media.and(&rule.media_condition);
+            }
+        }
         self.counter_styles.extend(counter_styles);
         self.property_registrations.extend(registrations);
         self.keyframe_rules.extend(keyframes);
@@ -1397,11 +3771,13 @@ impl Stylesheet {
             }
             self.layer_declarations
                 .extend(crate::css::parser::declared_layer_events());
-            for r in rules {
+            for mut r in rules {
+                self.admit_rule(&mut r);
                 self.rules.push(r);
             }
             self.idx_dirty = true;
         }
+        self.push_recorded_cssom_order(recorded, rules_before, lists_before);
         self.resolve_keyframes();
         self.resolve_property_registrations();
     }
@@ -1411,24 +3787,22 @@ impl Stylesheet {
     pub fn resolve_variables_for_viewport(&mut self, vw: f32, vh: f32) {
         self.counter_style_viewport = (vw, vh);
         self.layer_viewport = (vw, vh);
-        self.resolve_property_registrations();
-        self.resolve_keyframes();
-        self.rebuild_index();
-        let mut matched: Vec<_> = self
-            .rules
-            .iter()
-            .enumerate()
-            .filter(|(_, rule)| {
-                #[cfg(test)]
-                ROOT_VARIABLE_ELIGIBILITY_VISITS.with(|visits| visits.set(visits.get() + 1));
-                matches!(rule.pseudo_element, super::rule::PseudoElement::None)
-                    && rule.container_condition.is_empty()
-                    && rule.scopes.is_empty()
-                    && is_root_variable_selector(&rule.original_selector)
-                    && (vw <= 0.0 || self.media_matches(&rule.media_condition, vw, vh))
-            })
-            .map(|(index, rule)| (rule.specificity, index, None))
-            .collect();
+        {
+            let _definitions = crate::profile::span(crate::profile::Phase::CssFinalizeDefinitions);
+            self.resolve_property_registrations();
+            self.resolve_keyframes();
+        }
+        // Registration inputs have not changed since the finalization above.
+        #[cfg(not(test))]
+        self.rebuild_selector_index(true);
+        #[cfg(test)]
+        if REGISTRATION_FINALIZATION_ORIGINAL.get() {
+            self.rebuild_index();
+        } else {
+            self.rebuild_selector_index(true);
+        }
+        let root_match = crate::profile::span(crate::profile::Phase::CssRootVariableMatch);
+        let mut matched = self.root_variable_matches(vw, vh);
         #[cfg(not(test))]
         let reuse = true;
         #[cfg(test)]
@@ -1438,10 +3812,14 @@ impl Stylesheet {
         {
             return;
         }
+        drop(root_match);
         // Capture source order before the canonical sorts; no second eligibility scan.
+        let root_capture = crate::profile::span(crate::profile::Phase::CssRootVariableCapture);
         let preparation = reuse.then(|| RootVariablePreparation::capture_rules(&self.rules, &matched)).flatten();
         self.root_variable_preparation = None;
         self.variables.clear();
+        drop(root_capture);
+        let _root_resolve = crate::profile::span(crate::profile::Phase::CssRootVariableResolve);
         #[cfg(test)]
         ROOT_VARIABLE_WORK.with(|work| { let mut counts = work.get(); counts[0] += 1; work.set(counts); });
         matched.sort_by(|&a, &b| super::cascade::normal_cascade_cmp(&self.rules, a, b));
@@ -1486,7 +3864,7 @@ impl Stylesheet {
         ROOT_VARIABLE_WORK.with(|work| { let mut counts = work.get(); counts[1] += 1; work.set(counts); });
         super::cascade::resolve_cascaded_custom_properties(
             &declarations,
-            &HashMap::new(),
+            &crate::types::var_map::VarMap::new(),
             &mut self.variables,
         );
         if let Some((rules, mut bytes)) = preparation {
@@ -1501,6 +3879,24 @@ impl Stylesheet {
                 }));
             }
         }
+    }
+
+    // Called only after rebuild_index has authenticated the complete ordered
+    // rule source, including public same-count eligibility/source edits.
+    fn root_variable_matches(&self, vw: f32, vh: f32) -> Vec<(u32, usize, Option<u32>)> {
+        #[cfg(test)]
+        if ROOT_VARIABLE_FULL_SCAN.get() {
+            return root_variable_eligibility_tests::original_full_scan(self, vw, vh);
+        }
+        self.idx_root_variable_rules.iter().filter_map(|&index| {
+            #[cfg(test)]
+            if ROOT_VARIABLE_COUNT_ELIGIBILITY.get() {
+                ROOT_VARIABLE_ELIGIBILITY_VISITS.set(ROOT_VARIABLE_ELIGIBILITY_VISITS.get() + 1);
+            }
+            let rule = &self.rules[index];
+            (vw <= 0.0 || self.media_matches(&rule.media_condition, vw, vh))
+                .then_some((rule.specificity, index, None))
+        }).collect()
     }
 
     pub(crate) fn may_change_root_variables(&self) -> bool {
@@ -1529,13 +3925,24 @@ impl Stylesheet {
     }
 
     fn rebuild_selector_index(&mut self, compile_declarations: bool) {
-        let active_layer_order = self.active_layer_order();
-        let layer_order_changed = self.indexed_layer_order != active_layer_order;
-        let prefix_current = self.indexed_prefix_is_current();
+        #[cfg(test)]
+        let retain_snapshots = !SNAPSHOT_REPLACEMENT_ORIGINAL.get();
+        #[cfg(not(test))]
+        let retain_snapshots = true;
+        let (active_layer_order, layer_order_changed, prefix_current) = {
+            let _authenticate = crate::profile::span(crate::profile::Phase::CssIndexAuthenticate);
+            let active_layer_order = self.active_layer_order();
+            let layer_order_changed = self.indexed_layer_order != active_layer_order;
+            let prefix_current = self.indexed_prefix_is_current();
+            (active_layer_order, layer_order_changed, prefix_current)
+        };
         if prefix_current && !self.idx_dirty && self.idx_rule_flags.len() == self.rules.len() && !layer_order_changed
         {
             return;
         }
+        let _rebuild = crate::profile::span(crate::profile::Phase::CssIndexRebuild);
+        static NEXT_GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        self.generation = NEXT_GENERATION.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let layer_ranks = effective_layer_ranks(&active_layer_order);
         if layer_order_changed {
             for rule in &mut self.rules {
@@ -1565,28 +3972,39 @@ impl Stylesheet {
             self.idx_by_id = Default::default();
             self.idx_by_class = Default::default();
             self.idx_by_tag = Default::default();
+            self.idx_by_attribute = Default::default();
             self.idx_universal = Default::default();
             self.idx_rule_flags = Default::default();
+            self.idx_root_variable_rules = Default::default();
             self.indexed_source_rules = Default::default();
             self.has_sibling_sensitive_rules = false;
             self.has_ancestor_has_rules = false;
             self.has_hover_descendant_rules = false;
             self.has_value_state_rules = false;
+            self.has_arbitrary_substitution = false;
+            self.has_tree_counting = false;
             self.native_state_rules = Default::default();
         }
         for i in first..self.rules.len() {
             let rule = &self.rules[i];
-            let mut viewport_axes = viewport_declaration_axes(rule.declarations.iter()
-                .chain(rule.important_declarations.iter()).map(|(name, value)| (name, value)));
-            for (id, value) in rule.compiled_decls.iter().chain(rule.compiled_important.iter()) {
-                // Ordinary authored declarations already have an exact token
-                // summary. Also support programmatic typed-only rules.
-                let name = property_defs::get(*id).name;
-                if !rule.declarations.contains_key(name) && !rule.important_declarations.contains_key(name) {
-                    viewport_axes |= viewport_compiled_axes(*id, value);
-                }
+            #[cfg(test)]
+            if ROOT_VARIABLE_COUNT_ELIGIBILITY.get() {
+                ROOT_VARIABLE_INDEX_CLASSIFICATIONS.set(ROOT_VARIABLE_INDEX_CLASSIFICATIONS.get() + 1);
             }
-            let flags = u8::from(rule.selectors.iter().any(selector_is_sibling_sensitive))
+            if matches!(rule.pseudo_element, super::rule::PseudoElement::None)
+                && rule.container_condition.is_empty() && rule.scopes.is_empty()
+                && !rule.starting_style
+                && is_root_variable_selector(&rule.original_selector)
+            { self.idx_root_variable_rules.push(i); }
+            let viewport_axes = rule_viewport_axes(rule);
+            // css-values-5 §9: a rule using `sibling-index()`/`sibling-count()`
+            // computes differently for each sibling, so it is sibling-sensitive
+            // like `:nth-child()`: no style sharing between siblings, and a
+            // sibling insertion or removal restyles them.
+            let tree_counting = rule_uses_tree_counting(rule);
+            self.has_tree_counting |= tree_counting;
+            let flags = u8::from(rule.selectors.iter().any(selector_is_sibling_sensitive) || tree_counting)
+                | (u8::from(tree_counting) << 5)
                 | (u8::from(!rule.scopes.is_empty()
                     || !rule.container_condition.is_empty()
                     || rule.is_slotted
@@ -1596,7 +4014,15 @@ impl Stylesheet {
             self.has_sibling_sensitive_rules |= flags & 1 != 0;
             self.idx_rule_flags.push(flags);
             let keys = rule_key_selectors(rule);
-            if keys.is_empty() {
+            // Empty rules (`a { }`) are indexed too: subject probes clear their
+            // declarations, and a CSSOM `style.setProperty` can fill them.
+            // A `@starting-style` rule is never a cascade candidate
+            // (css-transitions-2 §4): `Document::starting_style_values` reads
+            // it when an element's first style update starts transitions.
+            // View transition pseudo-element rules style the transition's
+            // pseudo tree only (`css::view_transition`), never an element.
+            if rule.starting_style || matches!(rule.pseudo_element, super::rule::PseudoElement::ViewTransition(_)) {
+            } else if keys.is_empty() {
                 self.idx_universal.push(i);
             } else {
                 for key in keys {
@@ -1604,6 +4030,7 @@ impl Stylesheet {
                         SelectorKey::Id(s) => self.idx_by_id.entry(s).or_default().push(i),
                         SelectorKey::Class(s) => self.idx_by_class.entry(s).or_default().push(i),
                         SelectorKey::Tag(s) => self.idx_by_tag.entry(s).or_default().push(i),
+                        SelectorKey::Attribute(s) => self.idx_by_attribute.entry(s).or_default().push(i),
                         SelectorKey::Universal => self.idx_universal.push(i),
                     }
                 }
@@ -1624,9 +4051,36 @@ impl Stylesheet {
                 {
                     self.rules[i].compile_declarations();
                 }
-                if i < self.indexed_source_rules.len() {
-                    self.indexed_source_rules[i] = self.rules[i].clone();
-                } else { self.indexed_source_rules.push(self.rules[i].clone()); }
+                // Prepared appends already supplied complete source snapshots.
+                // Check after compilation/rank updates; neither declaration-only
+                // equality nor the indexed prefix authenticates this suffix.
+                let retained = retain_snapshots && first != 0
+                    && self.indexed_source_rules.get(i).is_some_and(|source|
+                        Self::indexed_source_fields_match(&self.rules[i], source));
+                if !retained {
+                    if i < self.indexed_source_rules.len() {
+                        self.indexed_source_rules[i] = self.rules[i].clone();
+                    } else { self.indexed_source_rules.push(self.rules[i].clone()); }
+                }
+            }
+        }
+        // css-values-5 §9: a custom property holding a tree-counting function
+        // carries it into every `var()` that substitutes it, so with one in
+        // the sheet, rules reading variables are tree-position-sensitive too
+        // (no sharing between siblings; sibling changes restyle). Sheets
+        // without tree counting skip this pass.
+        if self.has_tree_counting && self.rules.iter().any(|rule| (&rule.declarations).into_iter()
+            .chain(&rule.important_declarations)
+            .any(|(prop, value)| prop.starts_with("--") && super::arbitrary_substitution::contains_tree_counting(value)))
+        {
+            for (index, rule) in self.rules.iter().enumerate() {
+                if (&rule.declarations).into_iter().chain(&rule.important_declarations)
+                    .any(|(prop, value)| !prop.starts_with("--") && value.contains("var("))
+                    && let Some(flags) = self.idx_rule_flags.get_mut(index)
+                {
+                    *flags |= 1 | 32;
+                    self.has_sibling_sensitive_rules = true;
+                }
             }
         }
         let appended = &self.rules[first..];
@@ -1638,6 +4092,9 @@ impl Stylesheet {
         self.has_value_state_rules |= appended
             .iter()
             .any(|rule| rule.selectors.iter().any(selector_has_value_state));
+        self.has_arbitrary_substitution |= appended.iter().any(|rule| (&rule.declarations).into_iter()
+            .chain(&rule.important_declarations)
+            .any(|(prop, value)| super::arbitrary_substitution::needs_element_scope(prop, value)));
         self.has_ancestor_has_rules |= appended.iter().any(|rule| {
             rule.selectors.iter().any(|selector| {
                 selector
@@ -1645,6 +4102,7 @@ impl Stylesheet {
                     .iter()
                     .rposition(|part| matches!(part, SelectorPart::Combinator(_)))
                     .is_some_and(|end| selector.parts[..end].iter().any(selector_part_contains_has))
+                    || selector.parts.iter().any(|part| matches!(part, SelectorPart::Combinator(Combinator::Column)))
             })
         });
 
@@ -1683,8 +4141,10 @@ impl Stylesheet {
         if compile_declarations {
             self.prepared_index_identity = Some(PreparedIndexIdentity {
                 by_id: self.idx_by_id.preparation_identity(), by_class: self.idx_by_class.preparation_identity(),
-                by_tag: self.idx_by_tag.preparation_identity(), universal: self.idx_universal.preparation_identity(),
+                by_tag: self.idx_by_tag.preparation_identity(), by_attribute: self.idx_by_attribute.preparation_identity(),
+                universal: self.idx_universal.preparation_identity(),
                 flags: self.idx_rule_flags.preparation_identity(), native: self.native_state_rules.preparation_identity(),
+                root_variables: self.idx_root_variable_rules.preparation_identity(),
                 aggregate: self.aggregate_index_flags(),
             });
         }
@@ -1737,6 +4197,55 @@ impl Stylesheet {
                 out.extend_from_slice(indices);
             }
         }
+        // Without the element's attributes every attribute-keyed rule stays a
+        // candidate.
+        for indices in self.idx_by_attribute.values() {
+            out.extend_from_slice(indices);
+        }
+        Self::dedup_candidates(out);
+    }
+
+    /// [`Self::candidate_rules`] that admits attribute-keyed rules only for
+    /// attributes the element carries.
+    /// Rules every element takes as candidates (no tag, id, class or
+    /// attribute key).
+    #[cfg(test)]
+    pub(crate) fn universal_candidates(&self) -> &[usize] { &self.idx_universal }
+
+    pub(crate) fn candidate_rules_with_attributes<'a>(
+        &self,
+        tag: &str,
+        id: Option<&str>,
+        classes: impl IntoIterator<Item = &'a str>,
+        attributes: impl IntoIterator<Item = &'a String>,
+        out: &mut Vec<usize>,
+    ) {
+        out.clear();
+        out.extend_from_slice(&self.idx_universal);
+        let mut tag_buf = [0u8; 32];
+        if let Some(indices) = self.idx_by_tag.get(&*lowercase_key(tag, &mut tag_buf)) {
+            out.extend_from_slice(indices);
+        }
+        if let Some(indices) = id.and_then(|id| self.idx_by_id.get(id)) {
+            out.extend_from_slice(indices);
+        }
+        for class in classes {
+            if let Some(indices) = self.idx_by_class.get(class) {
+                out.extend_from_slice(indices);
+            }
+        }
+        if !self.idx_by_attribute.is_empty() {
+            let mut name_buf = [0u8; 32];
+            for name in attributes {
+                if let Some(indices) = self.idx_by_attribute.get(&*lowercase_key(name, &mut name_buf)) {
+                    out.extend_from_slice(indices);
+                }
+            }
+        }
+        Self::dedup_candidates(out);
+    }
+
+    fn dedup_candidates(out: &mut Vec<usize>) {
         // Reuse a generation-stamped scratch table. Large stylesheets otherwise
         // allocate and clear a fresh bitset for every element in every cascade.
         if out.len() > 1 {
@@ -1769,6 +4278,7 @@ impl Stylesheet {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn candidate_rules_are_sibling_sensitive(&self, candidates: &[usize]) -> bool {
         candidates.iter().any(|&rule_idx| {
             self.idx_rule_flags
@@ -1777,6 +4287,7 @@ impl Stylesheet {
         })
     }
 
+    #[cfg(test)]
     pub(crate) fn candidate_rules_need_selector_context(&self, candidates: &[usize]) -> bool {
         candidates.iter().any(|&rule_idx| {
             self.idx_rule_flags
@@ -1785,9 +4296,34 @@ impl Stylesheet {
         })
     }
 
+    pub(crate) fn candidate_rules_allow_child_sharing(&self, candidates: &[usize]) -> bool {
+        self.child_sharing_candidates_impl::<false>(candidates)
+    }
+
+    fn child_sharing_candidates_impl<const COUNT: bool>(&self, candidates: &[usize]) -> bool {
+        let rejected = 2 | u8::from(self.has_sibling_sensitive_rules);
+        !candidates.iter().any(|&rule_idx| {
+            #[cfg(test)]
+            if COUNT { child_sharing_admission_tests::record_visit(); }
+            self.idx_rule_flags.get(rule_idx).is_some_and(|flags| flags & rejected != 0)
+        })
+    }
+
+    /// Whether the rule at `index` uses `sibling-index()`/`sibling-count()`,
+    /// so its result differs between siblings with equal inputs.
+    pub(crate) fn rule_uses_tree_counting(&self, index: usize) -> bool {
+        self.idx_rule_flags.get(index).is_some_and(|flags| flags & 32 != 0)
+    }
+
     pub(super) fn rule_viewport_axes(&self, index: usize) -> u8 {
         self.idx_rule_flags.get(index).map_or(0, |flags| (flags >> 2) & 7)
     }
+}
+
+/// Whether a declaration of `rule` names a tree-counting function.
+fn rule_uses_tree_counting(rule: &CssRule) -> bool {
+    (&rule.declarations).into_iter().chain(&rule.important_declarations)
+        .any(|(_, value)| super::arbitrary_substitution::contains_tree_counting(value))
 }
 
 fn selector_has_value_state(sel: &CssSelector) -> bool {
@@ -1824,12 +4360,15 @@ fn selector_is_sibling_sensitive(sel: &CssSelector) -> bool {
 fn selector_needs_sharing_context(selector: &CssSelector) -> bool {
     selector.parts.iter().any(|part| match part {
         SelectorPart::Tag(_) | SelectorPart::Id(_) | SelectorPart::Class(_)
-        | SelectorPart::Universal | SelectorPart::Attribute { .. } => false,
+        | SelectorPart::Universal | SelectorPart::Attribute { .. }
+        // The share key carries the element's and attributes' expanded names.
+        | SelectorPart::Namespace(_) => false,
         SelectorPart::Not(inner) => selector_needs_sharing_context(inner),
         SelectorPart::Is(list) | SelectorPart::Where(list) =>
             list.iter().any(selector_needs_sharing_context),
         SelectorPart::PseudoClass(name) => !matches!(name.as_str(),
-            "empty" | "visited" | "modal" | "popover-open"
+            "empty" | "visited" | "modal" | "popover-open" | "fullscreen"
+            | "-webcore-in-top-layer" | "-webcore-modal-in-top-layer"
             | "checked" | "indeterminate" | "autofill" | "focus" | "focus-visible"),
         _ => true,
     })
@@ -1842,8 +4381,9 @@ pub(super) fn parts_are_sibling_sensitive(parts: &[SelectorPart]) -> bool {
         SelectorPart::Not(inner) => selector_is_sibling_sensitive(inner),
         SelectorPart::Is(list) | SelectorPart::Where(list) | SelectorPart::Has(list) =>
             list.iter().any(selector_is_sibling_sensitive),
+        // A cell's column depends on the cells before it and above it.
         SelectorPart::Combinator(c) => {
-            matches!(c, Combinator::AdjacentSibling | Combinator::GeneralSibling)
+            matches!(c, Combinator::AdjacentSibling | Combinator::GeneralSibling | Combinator::Column)
         }
         SelectorPart::PseudoClass(pc) => {
             let name = pc.split('(').next().unwrap_or(pc);
@@ -1878,11 +4418,26 @@ pub(crate) fn selector_part_contains_has(part: &SelectorPart) -> bool {
     }
 }
 
+/// `name` in ASCII lowercase, on the stack when it fits.
+fn lowercase_key<'a>(name: &'a str, buf: &'a mut [u8; 32]) -> std::borrow::Cow<'a, str> {
+    if !name.bytes().any(|byte| byte.is_ascii_uppercase()) {
+        return std::borrow::Cow::Borrowed(name);
+    }
+    let Some(lowered) = buf.get_mut(..name.len()) else {
+        return std::borrow::Cow::Owned(name.to_ascii_lowercase());
+    };
+    lowered.copy_from_slice(name.as_bytes());
+    lowered.make_ascii_lowercase();
+    std::borrow::Cow::Borrowed(std::str::from_utf8(lowered).unwrap_or(name))
+}
+
 /// Key extracted from the rightmost simple selector of a rule.
 enum SelectorKey {
     Id(String),
     Class(String),
     Tag(String),
+    /// A no-namespace attribute the subject must carry, lowercased.
+    Attribute(String),
     Universal,
 }
 
@@ -1897,6 +4452,7 @@ fn subject_selector_keys(sel: &CssSelector) -> Vec<SelectorKey> {
     let mut best_id = None;
     let mut best_class = None;
     let mut best_tag = None;
+    let mut best_attribute = None;
     for part in sel.parts.iter().rev() {
         match part {
             SelectorPart::Combinator(_) => break,
@@ -1906,12 +4462,17 @@ fn subject_selector_keys(sel: &CssSelector) -> Vec<SelectorKey> {
             }
             SelectorPart::Class(s) => {
                 if best_class.is_none() {
-                    best_class = Some(s.clone());
+                    best_class = Some(String::clone(s));
                 }
             }
             SelectorPart::Tag(t) if t != "*" => {
                 if best_tag.is_none() {
                     best_tag = Some(t.to_ascii_lowercase());
+                }
+            }
+            SelectorPart::Attribute { namespace: super::selector::NamespaceConstraint::None, name, .. } => {
+                if best_attribute.is_none() {
+                    best_attribute = Some(name.to_ascii_lowercase());
                 }
             }
             _ => {}
@@ -1923,6 +4484,14 @@ fn subject_selector_keys(sel: &CssSelector) -> Vec<SelectorKey> {
         return vec![SelectorKey::Class(cls)];
     } else if let Some(tag) = best_tag {
         return vec![SelectorKey::Tag(tag)];
+    } else if let Some(attribute) = best_attribute {
+        return vec![SelectorKey::Attribute(attribute)];
+    }
+    // `:root` matches only an element whose tag is `html`, in any case.
+    if sel.parts.iter().rev().take_while(|part| !matches!(part, SelectorPart::Combinator(_)))
+        .any(|part| matches!(part, SelectorPart::PseudoClass(name) if name == "root"))
+    {
+        return vec![SelectorKey::Tag("html".into())];
     }
 
     // A positive function constrains this subject only if every alternative
@@ -1951,6 +4520,436 @@ fn subject_selector_keys(sel: &CssSelector) -> Vec<SelectorKey> {
 }
 
 #[cfg(test)]
+mod registration_finalization_tests {
+    use super::*;
+
+    fn mode<R>(original: bool, count: bool, run: impl FnOnce() -> R) -> (R, usize) {
+        struct Restore(bool, Option<usize>);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                REGISTRATION_FINALIZATION_ORIGINAL.set(self.0);
+                REGISTRATION_FINALIZATION_CALLS.set(self.1);
+            }
+        }
+        let _restore = Restore(REGISTRATION_FINALIZATION_ORIGINAL.replace(original),
+            REGISTRATION_FINALIZATION_CALLS.replace(count.then_some(0)));
+        let result = run();
+        (result, REGISTRATION_FINALIZATION_CALLS.get().unwrap_or(0))
+    }
+
+    fn check(input: &Stylesheet, width: f32, dpr: f32) -> Stylesheet {
+        let mut actual = input.clone();
+        let mut expected = input.clone();
+        // Set DPR without pre-finalizing registrations: the operation under test
+        // must observe descriptor/map/media changes itself.
+        actual.media_device_pixel_ratio = Some(dpr);
+        expected.media_device_pixel_ratio = Some(dpr);
+        let (_, original_calls) = mode(true, true, ||
+            expected.resolve_variables_for_viewport(width, 400.0));
+        let (_, actual_calls) = mode(false, true, ||
+            actual.resolve_variables_for_viewport(width, 400.0));
+        assert_eq!(original_calls, if input.idx_dirty { 2 } else { 1 });
+        assert_eq!(actual_calls, 1);
+        assert_eq!(actual.source_count, input.source_count);
+        assert_eq!(actual.source_count, expected.source_count);
+        assert_eq!(actual.idx_dirty, expected.idx_dirty);
+        assert!(!actual.idx_dirty);
+        assert_eq!(actual.registered_properties, expected.registered_properties);
+        assert_eq!(actual.variables, expected.variables);
+        assert_eq!(actual.idx_root_variable_rules.as_slice(), expected.idx_root_variable_rules.as_slice());
+        let candidates = root_variable_eligibility_tests::original_full_scan(&actual, -1.0, 400.0)
+            .into_iter().map(|(_, index, _)| index).collect::<Vec<_>>();
+        assert_eq!(actual.idx_root_variable_rules.as_slice(), candidates.as_slice());
+        assert_eq!(actual.root_variable_matches(width, 400.0),
+            root_variable_eligibility_tests::original_full_scan(&actual, width, 400.0));
+        assert!(actual.cascade_preparation_is_current());
+        actual
+    }
+
+    fn fixture(registration_only: bool) -> Stylesheet {
+        let mut sheet = Stylesheet::default();
+        sheet.parse_and_add_author(r#"
+            @property --edge {syntax:"*";inherits:false;initial-value:base}
+            @media(min-width:600px) {
+                @property --edge {syntax:"*";inherits:true;initial-value:wide}}
+            @media(min-resolution:2dppx) {
+                @property --edge {syntax:"*";inherits:false;initial-value:double}}
+        "#);
+        if !registration_only {
+            sheet.parse_and_add_author(":root{--value:base}.ordinary{color:red}\
+                @media(min-width:600px){html{--value:wide}}\
+                @media(min-resolution:2dppx){:root{--resolution:double}}");
+        }
+        sheet
+    }
+
+    #[test]
+    fn registration_finalization_dirty_clean_and_registration_only_counts() {
+        for registration_only in [false, true] {
+            let mut sheet = fixture(registration_only);
+            assert!(sheet.source_count > 0);
+            assert_eq!(sheet.rules.is_empty(), registration_only);
+            sheet.idx_dirty = true;
+            let clean = check(&sheet, 800.0, 1.0);
+            let repeated = check(&clean, 800.0, 1.0);
+            assert!(Arc::ptr_eq(&clean.registered_properties, &repeated.registered_properties));
+            assert_eq!(repeated.variables.get("--value").map(String::as_str),
+                if registration_only { None } else { Some("base") });
+        }
+        let mut empty = Stylesheet::default();
+        empty.idx_dirty = true;
+        let clean = check(&empty, 800.0, 1.0);
+        check(&clean, 800.0, 1.0);
+    }
+
+    #[test]
+    fn registration_finalization_media_dpr_descriptor_and_map_mutations() {
+        for registration_only in [false, true] {
+            let mut sheet = check(&fixture(registration_only), 800.0, 1.0);
+            for (width, dpr, winner) in [
+                (320.0, 1.0, "base"), (800.0, 1.0, "wide"),
+                (800.0, 2.0, "double"), (320.0, 2.0, "double"),
+                (320.0, 1.0, "base"),
+            ] {
+                for dirty in [false, true] {
+                    sheet.idx_dirty = dirty;
+                    sheet = check(&sheet, width, dpr);
+                    assert_eq!(sheet.registered_properties["--edge"].initial_value.as_deref(), Some(winner));
+                }
+            }
+            for dirty in [false, true] {
+                let mut edited = sheet.clone();
+                let count = edited.property_registrations.len();
+                edited.property_registrations[0].initial_value = Some("edited".into());
+                edited.property_registrations[0].inherits = true;
+                edited.idx_dirty = dirty;
+                let repaired = check(&edited, 320.0, 1.0);
+                assert_eq!(repaired.property_registrations.len(), count);
+                assert_eq!(repaired.registered_properties["--edge"], edited.property_registrations[0]);
+                for tamper in 0..3 {
+                    let mut edited = repaired.clone();
+                    let map = Arc::make_mut(&mut edited.registered_properties);
+                    match tamper {
+                        0 => map.get_mut("--edge").unwrap().initial_value = Some("tampered".into()),
+                        1 => map.clear(),
+                        _ => {
+                            let mut extra = map["--edge"].clone();
+                            extra.name = "--extra".into();
+                            map.insert(extra.name.clone(), extra);
+                        }
+                    }
+                    edited.idx_dirty = dirty;
+                    assert_eq!(check(&edited, 320.0, 1.0).registered_properties,
+                        repaired.registered_properties);
+                }
+            }
+        }
+        let mut edited = check(&fixture(false), 800.0, 1.0);
+        // Public same-count source edits must still reauthenticate candidates.
+        edited.rules[1].original_selector = ":root".into();
+        edited.rules[0].declarations.insert("--value".into(), "edited".into());
+        assert!(!edited.idx_dirty);
+        check(&edited, 800.0, 1.0);
+    }
+
+    #[test]
+    #[ignore = "paired complete registration-finalization benchmark; run optimized with --ignored --nocapture"]
+    fn registration_finalization_complete_operation_benchmark() {
+        use std::{hint::black_box, time::Instant};
+        for (name, ordinary, registrations) in [
+            ("empty", 0, 0), ("single", 0, 1),
+            ("registration-only", 0, 128), ("sparse", 4096, 8),
+        ] {
+            let mut source = (0..ordinary).map(|i| format!(".item-{i}{{color:red}}"))
+                .collect::<String>();
+            for i in 0..registrations {
+                source.push_str(&format!("@property --r-{i}{{syntax:'*';inherits:false;initial-value:base}}"));
+            }
+            if ordinary > 0 { source.push_str(":root{--value:base}"); }
+            let mut base = Stylesheet::default();
+            base.parse_and_add_author(&source);
+            base.resolve_variables_for_viewport(800.0, 400.0);
+            for dirty in [false, true] {
+                let mut elapsed = [Vec::new(), Vec::new()];
+                for sample in 0..9 {
+                    for original in [sample % 2 == 0, sample % 2 != 0] {
+                        let mut sheets = (0..16).map(|_| {
+                            let mut sheet = base.clone();
+                            sheet.idx_dirty = dirty;
+                            sheet
+                        }).collect::<Vec<_>>();
+                        let (duration, _) = mode(original, false, || {
+                            let start = Instant::now();
+                            for sheet in &mut sheets {
+                                sheet.resolve_variables_for_viewport(black_box(800.0), 400.0);
+                                black_box(&sheet.variables);
+                                black_box(&sheet.registered_properties);
+                            }
+                            start.elapsed()
+                        });
+                        for sheet in &sheets {
+                            assert_eq!(sheet.source_count, base.source_count);
+                            assert!(!sheet.idx_dirty);
+                            assert_eq!(sheet.variables, base.variables);
+                            assert_eq!(sheet.registered_properties, base.registered_properties);
+                            assert_eq!(sheet.idx_root_variable_rules.as_slice(), base.idx_root_variable_rules.as_slice());
+                        }
+                        if sample >= 2 { elapsed[usize::from(original)].push(duration); }
+                    }
+                }
+                elapsed.iter_mut().for_each(|samples| samples.sort_unstable());
+                let optimized = elapsed[0][3] / 16;
+                let original = elapsed[1][3] / 16;
+                eprintln!("registration-finalization {name}/dirty={dirty}: original={original:?}/op optimized={optimized:?}/op ratio={:.3}",
+                    optimized.as_secs_f64() / original.as_secs_f64());
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod root_variable_eligibility_tests {
+    use super::*;
+
+    // Frozen original full-scan collection. Keep the literal/case/whitespace
+    // test here independent of the new index builder's helper.
+    pub(super) fn original_full_scan(sheet: &Stylesheet, vw: f32, vh: f32)
+        -> Vec<(u32, usize, Option<u32>)>
+    {
+        sheet.rules.iter().enumerate().filter(|(_, rule)| {
+            if ROOT_VARIABLE_COUNT_ELIGIBILITY.get() {
+                ROOT_VARIABLE_ELIGIBILITY_VISITS.set(ROOT_VARIABLE_ELIGIBILITY_VISITS.get() + 1);
+            }
+            let selector = rule.original_selector.trim();
+            matches!(rule.pseudo_element, PseudoElement::None)
+                && rule.container_condition.is_empty() && rule.scopes.is_empty()
+                && (selector == "*" || selector.eq_ignore_ascii_case(":root")
+                    || selector.eq_ignore_ascii_case("html"))
+                && (vw <= 0.0 || sheet.media_matches(&rule.media_condition, vw, vh))
+        }).map(|(index, rule)| (rule.specificity, index, None)).collect()
+    }
+
+    fn full_scan_mode<R>(original: bool, run: impl FnOnce() -> R) -> R {
+        struct Restore(bool);
+        impl Drop for Restore { fn drop(&mut self) { ROOT_VARIABLE_FULL_SCAN.set(self.0); } }
+        let _restore = Restore(ROOT_VARIABLE_FULL_SCAN.replace(original));
+        run()
+    }
+
+    fn check(sheet: &mut Stylesheet, width: f32, dpr: f32) {
+        let mut expected = sheet.clone();
+        expected.set_media_environment(width, 400.0, dpr);
+        full_scan_mode(true, || expected.resolve_variables_for_viewport(width, 400.0));
+        sheet.set_media_environment(width, 400.0, dpr);
+        full_scan_mode(false, || sheet.resolve_variables_for_viewport(width, 400.0));
+        assert_eq!(sheet.variables, expected.variables);
+        assert_eq!(sheet.registered_properties, expected.registered_properties);
+        assert_eq!(sheet.active_layer_order(), expected.active_layer_order());
+        assert_eq!(sheet.rules.iter().map(|r| r.layer_rank).collect::<Vec<_>>(),
+            expected.rules.iter().map(|r| r.layer_rank).collect::<Vec<_>>());
+        assert_eq!(sheet.root_variable_matches(width, 400.0), original_full_scan(sheet, width, 400.0));
+        let ordered = original_full_scan(sheet, -1.0, 400.0).into_iter()
+            .map(|(_, index, _)| index).collect::<Vec<_>>();
+        assert_eq!(sheet.idx_root_variable_rules.as_slice(), ordered.as_slice());
+        assert!(sheet.cascade_preparation_is_current());
+    }
+
+    fn fixture() -> Stylesheet {
+        let mut sheet = Stylesheet::default();
+        sheet.parse_and_add_author(r#"
+            @layer first,second;
+            @layer first{:root{--value:first;--important:first!important}}
+            @layer second{html{--value:second;--important:second!important}}
+            *{--universal:yes}:ROOT{--case:yes}HTML{--type:yes}
+            html,:root{--list:excluded}.outside{--outside:excluded}
+            :root::before{--pseudo:excluded}
+            @container(min-width:1px){:root{--container:excluded}}
+            @scope(.host){:root{--scoped:excluded}}
+            @media(min-width:600px){:root{--media:wide}}
+            @media(max-width:599px){:root{--media:narrow}}
+            @media(min-resolution:2dppx){:root{--resolution:double}}
+            @property --registered{syntax:'<length>';inherits:false;initial-value:3px}
+            @media(min-width:600px){@property --registered{syntax:'<length>';inherits:true;initial-value:7px}}
+        "#);
+        sheet
+    }
+
+    #[test]
+    fn root_variable_eligibility_frozen_scan_media_case_order_and_registrations() {
+        let mut sheet = fixture();
+        for (width, dpr) in [(800.0, 1.0), (320.0, 2.0), (0.0, 1.0), (800.0, 2.0)] {
+            check(&mut sheet, width, dpr);
+        }
+        assert_eq!(sheet.variables.get("--media").map(String::as_str), Some("wide"));
+        assert!(!sheet.variables.contains_key("--container"));
+        assert!(!sheet.variables.contains_key("--scoped"));
+        let root = sheet.idx_root_variable_rules[0];
+        sheet.rules[root].original_selector = " \t:RoOt\n".into();
+        check(&mut sheet, 640.0, 1.0);
+    }
+
+    #[test]
+    fn root_variable_eligibility_append_reorder_replace_and_raw_same_count_edits() {
+        let mut base = fixture();
+        check(&mut base, 800.0, 1.0);
+        let root = base.idx_root_variable_rules[0];
+        let outside = base.rules.iter().position(|r| r.original_selector == ".outside").unwrap();
+        for mutation in ["append", "raw-append", "insert", "delete", "reorder", "replace",
+            "become-root", "lose-root", "pseudo", "container", "scope", "media", "declaration",
+            "important-order", "candidate-storage"]
+        {
+            let mut sheet = base.clone();
+            match mutation {
+                "append" => {
+                    let mut fragment = Stylesheet::default();
+                    fragment.parse_and_add_author(":root{--value:appended}");
+                    fragment.rebuild_index();
+                    sheet.append_fragment(fragment);
+                }
+                "raw-append" => { sheet.rules.push(sheet.rules[root].clone()); }
+                "insert" => { sheet.insert_author_rule(":root{--value:inserted}", 0).unwrap(); }
+                // `deleteRule` takes a CSSOM index; statements may precede the rule.
+                "delete" => {
+                    let index = sheet.cssom_rule_refs().iter()
+                        .position(|entry| *entry == crate::css::cssom_rules::CssomRuleRef::Style(root)).unwrap();
+                    sheet.delete_rule(index).unwrap();
+                }
+                "reorder" => { sheet.rules.swap(root, outside); }
+                "replace" => { sheet.rules[root] = sheet.rules[outside].clone(); }
+                "become-root" => { sheet.rules[outside].original_selector = "HTML".into(); }
+                "lose-root" => { sheet.rules[root].original_selector = ".lost".into(); }
+                "pseudo" => { sheet.rules[root].pseudo_element = PseudoElement::Before; }
+                "container" => { sheet.rules[root].container_condition = "(width>1px)".into(); }
+                "scope" => {
+                    let scoped = sheet.rules.iter().find(|r| !r.scopes.is_empty()).unwrap().scopes.clone();
+                    sheet.rules[root].scopes = scoped;
+                }
+                "media" => { sheet.rules[root].media_condition = MediaConditions::Query("(width>9999px)".into()); }
+                "declaration" => { sheet.rules[root].declarations.insert("--value".into(), "raw".into()); }
+                "important-order" => {
+                    sheet.rules[root].important_declarations.insert("--important".into(), "raw".into());
+                    sheet.rules[root].specificity += 10;
+                }
+                "candidate-storage" => { sheet.idx_root_variable_rules.clear(); }
+                _ => unreachable!(),
+            }
+            assert!(!sheet.cascade_preparation_is_current(), "must reject stale preparation: {mutation}");
+            check(&mut sheet, 800.0, 1.0);
+            check(&mut sheet, 320.0, 2.0);
+            assert!(base.cascade_preparation_is_current(), "COW isolation: {mutation}");
+        }
+    }
+
+    #[test]
+    fn root_variable_eligibility_strict_scan_work_and_authenticated_append_prefix() {
+        let mut sheet = Stylesheet::default();
+        let mut source = (0..4096).map(|i| format!(".item-{i}{{color:red}}")).collect::<String>();
+        source.push_str(":root{--base:one}@media(min-width:600px){html{--base:two}}");
+        sheet.parse_and_add_author(&source);
+        let rules = sheet.rules.len();
+        ROOT_VARIABLE_INDEX_CLASSIFICATIONS.set(0); ROOT_VARIABLE_ELIGIBILITY_VISITS.set(0);
+        sheet.resolve_variables_for_viewport(800.0, 400.0);
+        assert_eq!(ROOT_VARIABLE_INDEX_CLASSIFICATIONS.get(), rules, "cold classification is not hidden");
+        assert_eq!(ROOT_VARIABLE_ELIGIBILITY_VISITS.get(), 2);
+        for width in [320.0, 800.0, 800.0] {
+            ROOT_VARIABLE_INDEX_CLASSIFICATIONS.set(0); ROOT_VARIABLE_ELIGIBILITY_VISITS.set(0);
+            INDEX_SOURCE_COMPARISONS.set(0);
+            sheet.resolve_variables_for_viewport(width, 400.0);
+            assert_eq!(INDEX_SOURCE_COMPARISONS.get(), rules, "retain exact full source authentication");
+            assert_eq!(ROOT_VARIABLE_INDEX_CLASSIFICATIONS.get(), 0);
+            assert_eq!(ROOT_VARIABLE_ELIGIBILITY_VISITS.get(), 2);
+            ROOT_VARIABLE_ELIGIBILITY_VISITS.set(0);
+            original_full_scan(&sheet, width, 400.0);
+            assert_eq!(ROOT_VARIABLE_ELIGIBILITY_VISITS.get(), rules);
+        }
+        let mut fragment = Stylesheet::default();
+        fragment.parse_and_add_author("*{--suffix:yes}");
+        sheet.append_fragment(fragment);
+        ROOT_VARIABLE_INDEX_CLASSIFICATIONS.set(0); ROOT_VARIABLE_ELIGIBILITY_VISITS.set(0);
+        sheet.resolve_variables_for_viewport(800.0, 400.0);
+        assert_eq!(ROOT_VARIABLE_INDEX_CLASSIFICATIONS.get(), 1, "classify only authenticated append suffix");
+        assert_eq!(ROOT_VARIABLE_ELIGIBILITY_VISITS.get(), 3);
+        let root = sheet.idx_root_variable_rules[0];
+        sheet.rules[root].original_selector = ".removed".into();
+        ROOT_VARIABLE_INDEX_CLASSIFICATIONS.set(0); ROOT_VARIABLE_ELIGIBILITY_VISITS.set(0);
+        sheet.resolve_variables_for_viewport(800.0, 400.0);
+        assert_eq!(ROOT_VARIABLE_INDEX_CLASSIFICATIONS.get(), rules + 1, "same-count edit rebuilds eligibility");
+        assert_eq!(ROOT_VARIABLE_ELIGIBILITY_VISITS.get(), 2);
+    }
+
+    #[test]
+    #[ignore = "paired complete root-variable resolution benchmark; run optimized with --ignored --nocapture"]
+    fn root_variable_eligibility_complete_operation_benchmark() {
+        use std::{hint::black_box, time::{Duration, Instant}};
+
+        struct RestoreCounters(bool);
+        impl Drop for RestoreCounters {
+            fn drop(&mut self) { ROOT_VARIABLE_COUNT_ELIGIBILITY.set(self.0); }
+        }
+        let _restore = RestoreCounters(ROOT_VARIABLE_COUNT_ELIGIBILITY.replace(false));
+        // Both modes retain canonical index preparation and exact source authentication.
+        // This isolates indexed consumption, not a pre-change binary baseline. Existing
+        // source-authentication/result-reuse test counters remain identical in both modes.
+        for (name, ordinary, roots) in [
+            ("single", 0, 1), ("small", 8, 2), ("sparse", 4096, 2),
+            ("navigation", 40_000, 2), ("dense", 0, 128),
+        ] {
+            let mut source = (0..ordinary).map(|i| format!(".item-{i}{{color:red}}"))
+                .collect::<String>();
+            for i in 0..roots {
+                source.push_str(&format!(":root{{--value-{i}:{i}}}"));
+            }
+            source.push_str("@media(min-width:600px){html{--media:wide}}\
+                @media(max-width:599px){html{--media:narrow}}\
+                @property --registered{syntax:'<length>';inherits:false;initial-value:3px}");
+            let mut cold = Stylesheet::default();
+            cold.parse_and_add_author(&source);
+            let mut warm = cold.clone();
+            check(&mut warm, 800.0, 1.0);
+            check(&mut warm, 320.0, 1.0);
+            for operation in ["cold", "unchanged", "media-transition"] {
+                let batch = if operation == "cold" { 1 } else {
+                    (8192 / warm.rules.len().max(1)).clamp(1, 64)
+                };
+                let mut elapsed = [Vec::new(), Vec::new()];
+                // Alternating paired order limits systematic warm-cache/order bias.
+                for sample in 0..9 {
+                    for mode in [sample % 2, 1 - sample % 2] {
+                        let mut sheet = if operation == "cold" { cold.clone() } else { warm.clone() };
+                        let duration = full_scan_mode(mode == 0, || {
+                            let start = Instant::now();
+                            for iteration in 0..batch {
+                                let width = if operation == "media-transition" && iteration % 2 == 0 {
+                                    800.0
+                                } else { 320.0 };
+                                sheet.set_media_environment(width, 400.0, 1.0);
+                                sheet.resolve_variables_for_viewport(black_box(width), 400.0);
+                                black_box(&sheet.variables);
+                            }
+                            start.elapsed()
+                        });
+                        if sample >= 2 { elapsed[mode].push(duration); }
+                        assert_eq!(sheet.variables.get("--media").map(String::as_str),
+                            Some(if operation == "media-transition" && (batch - 1) % 2 == 0 {
+                                "wide"
+                            } else { "narrow" }));
+                    }
+                }
+                let mut median = |mode: usize| -> Duration {
+                    elapsed[mode].sort_unstable();
+                    elapsed[mode][elapsed[mode].len() / 2] / batch as u32
+                };
+                let original = median(0);
+                let indexed = median(1);
+                eprintln!("root-eligibility {name}/{operation}: rules={} candidates={} full-scan={original:?}/op indexed={indexed:?}/op ratio={:.3}",
+                    warm.rules.len(), warm.idx_root_variable_rules.len(),
+                    indexed.as_secs_f64() / original.as_secs_f64());
+            }
+        }
+    }
+}
+
+#[cfg(test)]
 mod root_variable_preparation_tests {
     use super::*;
 
@@ -1972,8 +4971,8 @@ mod root_variable_preparation_tests {
         sheet.resolve_variables_for_viewport(width, 400.0);
         assert_eq!(sheet.variables, oracle.variables);
         assert_eq!(ROOT_VARIABLE_WORK.with(|work| work.get()), expected_work);
-        assert_eq!(ROOT_VARIABLE_ELIGIBILITY_VISITS.with(|visits| visits.get()), sheet.rules.len(),
-            "exactly one eligibility scan, including cold and rejected preparations");
+        assert_eq!(ROOT_VARIABLE_ELIGIBILITY_VISITS.with(|visits| visits.get()), sheet.idx_root_variable_rules.len(),
+            "visit only authenticated root candidates, including cold and rejected preparations");
     }
 
     #[test]
@@ -2178,8 +5177,8 @@ mod root_variable_preparation_tests {
                 if node.node_id == id { return Some(node); }
                 node.children.iter().find_map(|child| find(child, id))
             }
-            assert_ne!(find(&actual[0].0, probe).unwrap().style.background_color,
-                find(&actual[2].0, probe).unwrap().style.background_color,
+            assert_ne!(find(&actual[0].0, probe).unwrap().style.background.background_color,
+                find(&actual[2].0, probe).unwrap().style.background.background_color,
                 "media/layer transition must affect actual styles");
             assert!(actual[0].1 == actual[3].1, "return to original viewport must restore exact pixels");
         }
@@ -2652,6 +5651,7 @@ mod index_tests {
             reference.idx_by_id.clear();
             reference.idx_by_class.clear();
             reference.idx_by_tag.clear();
+            reference.idx_by_attribute.clear();
             reference.idx_universal = (0..reference.rules.len()).collect();
             for hovered in [0, first, two] {
                 let hover = crate::css::build_hover_chain(&doc.root, hovered);
@@ -2885,9 +5885,9 @@ mod index_tests {
         apply_cascade(&mut actual, &sheet, None, 16.0);
         apply_cascade(&mut expected, &oracle, None, 16.0);
         assert_eq!(actual.style.as_ref(), expected.style.as_ref());
-        assert_eq!(actual.style.color, Color::rgb(0, 0, 255));
-        assert_eq!(actual.style.width, CssLength::Px(17.0));
-        assert_eq!(actual.style.height, CssLength::Px(19.0));
+        assert_eq!(actual.style.text.color, Color::rgb(0, 0, 255));
+        assert_eq!(actual.style.box_.width, CssLength::Px(17.0));
+        assert_eq!(actual.style.box_.height, CssLength::Px(19.0));
     }
 
     #[test]
@@ -3270,6 +6270,190 @@ mod index_tests {
             sheet.set_layer_viewport(width, 600.0);
             sheet.rebuild_index();
             assert_eq!(sheet.layer_rank(first), 0, "{width}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod candidate_bucket_survey {
+    use std::collections::HashMap;
+
+    /// Where each element's candidate rules come from, and why the rules every
+    /// element receives have no subject key.
+    #[test]
+    #[ignore = "requires saved pages; diagnostic"]
+    fn candidate_buckets() {
+        for name in ["apnews.htm", "yahoofinance.html"] {
+            let Some(html) = crate::layout::viewport_first_survey::inline_site(name) else { continue; };
+            let mut renderer = crate::Renderer::from_font_system(
+                crate::layout::inline_layout::cache_test_font_system(false));
+            let mut frame = crate::frame::EngineFrame::new(crate::parse_html(&html), 1200.0, 816.0);
+            frame.engine.font_system = Some(&mut renderer.font_system);
+            frame.update_frame();
+            frame.engine.font_system = None;
+            let sheet = &frame.doc.stylesheet;
+            let (mut elements, mut sums) = (0usize, [0usize; 4]);
+            let (mut by_tag, mut by_class) = (HashMap::<String, usize>::new(), HashMap::<String, usize>::new());
+            crate::Document::walk_all(&frame.doc.root, &mut |node| if node.is_element() {
+                elements += 1;
+                sums[0] += sheet.idx_universal.len();
+                if let Some(rules) = sheet.idx_by_tag.get(node.tag.as_str()) {
+                    sums[1] += rules.len();
+                    *by_tag.entry(node.tag.clone()).or_default() += rules.len();
+                }
+                if let Some(rules) = node.attributes.get("id").and_then(|id| sheet.idx_by_id.get(id.as_str())) {
+                    sums[2] += rules.len();
+                }
+                for class in node.attributes.get("class").map(|c| c.as_str()).unwrap_or("").split_ascii_whitespace() {
+                    if let Some(rules) = sheet.idx_by_class.get(class) {
+                        sums[3] += rules.len();
+                        *by_class.entry(class.to_string()).or_default() += rules.len();
+                    }
+                }
+            });
+            let per = |total: usize| total as f64 / elements as f64;
+            println!("{name}: {elements} elements; candidates per element: universal {:.1}, tag {:.1}, id {:.1}, class {:.1}",
+                per(sums[0]), per(sums[1]), per(sums[2]), per(sums[3]));
+            let top = |map: HashMap<String, usize>| {
+                let mut entries: Vec<_> = map.into_iter().collect();
+                entries.sort_by(|a, b| b.1.cmp(&a.1));
+                entries.into_iter().take(8).map(|(key, total)| format!("{key} {:.1}", per(total))).collect::<Vec<_>>()
+            };
+            println!("{name}: top tag buckets per element {:?}", top(by_tag));
+            println!("{name}: top class buckets per element {:?}", top(by_class));
+            let mut kinds = HashMap::<&str, usize>::new();
+            let mut samples = HashMap::<&str, Vec<&str>>::new();
+            for &index in sheet.idx_universal.iter() {
+                let rule = &sheet.rules[index];
+                let subject: Vec<_> = rule.selectors.iter().flat_map(|selector| selector.parts.iter().rev()
+                    .take_while(|part| !matches!(part, super::SelectorPart::Combinator(_)))).collect();
+                let kind = if subject.iter().any(|part| matches!(part, super::SelectorPart::Attribute { .. })) { "attribute" }
+                    else if subject.iter().any(|part| matches!(part, super::SelectorPart::Not(_))) { "not" }
+                    else if subject.iter().any(|part| matches!(part, super::SelectorPart::Is(_) | super::SelectorPart::Where(_))) { "is/where" }
+                    else if subject.iter().any(|part| matches!(part, super::SelectorPart::PseudoClass(_))) { "pseudo-class" }
+                    else if !matches!(rule.pseudo_element, super::super::rule::PseudoElement::None) { "pseudo-element" }
+                    else { "universal" };
+                *kinds.entry(kind).or_default() += 1;
+                let list = samples.entry(kind).or_default();
+                if list.len() < 4 { list.push(rule.original_selector.as_str()); }
+            }
+            println!("{name}: {} universal rules by subject kind {kinds:?}", sheet.idx_universal.len());
+            println!("{name}: universal samples {samples:?}");
+        }
+    }
+
+    /// Ceiling for sharing match results between equivalent elements: an
+    /// element is equivalent to an earlier one when its parent is equivalent,
+    /// its tag and the attributes selectors can read are equal, and none of its
+    /// candidate rules reads position, siblings, descendants or other state.
+    #[test]
+    #[ignore = "requires saved pages; diagnostic"]
+    fn match_equivalence_ceiling() {
+        use super::{Combinator, CssSelector, SelectorPart};
+        fn selector_sensitive(selector: &CssSelector) -> bool { selector.parts.iter().any(part_sensitive) }
+        fn part_sensitive(part: &SelectorPart) -> bool {
+            match part {
+                SelectorPart::Tag(_) | SelectorPart::Universal | SelectorPart::Namespace(_) | SelectorPart::Id(_)
+                    | SelectorPart::Class(_) | SelectorPart::Attribute { .. } | SelectorPart::PseudoElement(_) => false,
+                SelectorPart::Combinator(combinator) => !matches!(combinator, Combinator::Descendant | Combinator::Child),
+                SelectorPart::Not(selector) => selector_sensitive(selector),
+                SelectorPart::Is(list) | SelectorPart::Where(list) => list.iter().any(selector_sensitive),
+                SelectorPart::PseudoClass(name) => !matches!(name.as_str(), "hover" | "active" | "visited" | "link"
+                    | "any-link" | "root" | "focus" | "focus-visible" | "focus-within" | "modal" | "popover-open" | "fullscreen"
+                    | "-webcore-in-top-layer" | "-webcore-modal-in-top-layer"
+                    | "open" | "closed"),
+                _ => true,
+            }
+        }
+        fn attribute_names(part: &SelectorPart, names: &mut HashSet<String>) {
+            match part {
+                SelectorPart::Attribute { name, .. } => { names.insert(name.to_ascii_lowercase()); }
+                SelectorPart::Not(selector) => selector.parts.iter().for_each(|part| attribute_names(part, names)),
+                SelectorPart::Is(list) | SelectorPart::Where(list) | SelectorPart::Has(list) =>
+                    list.iter().for_each(|selector| selector.parts.iter().for_each(|part| attribute_names(part, names))),
+                _ => {}
+            }
+        }
+        use std::collections::HashSet;
+        for name in ["apnews.htm", "yahoofinance.html"] {
+            let Some(html) = crate::layout::viewport_first_survey::inline_site(name) else { continue; };
+            let mut renderer = crate::Renderer::from_font_system(
+                crate::layout::inline_layout::cache_test_font_system(false));
+            let mut frame = crate::frame::EngineFrame::new(crate::parse_html(&html), 1200.0, 816.0);
+            frame.engine.font_system = Some(&mut renderer.font_system);
+            frame.update_frame();
+            frame.engine.font_system = None;
+            let sheet = &frame.doc.stylesheet;
+            let sensitive_rules: Vec<bool> = sheet.rules.iter().map(|rule| rule.is_slotted || !rule.scopes.is_empty()
+                || rule.scope_selector.is_some() || rule.selectors.iter().any(selector_sensitive)).collect();
+            let mut read = HashSet::from(["id".to_string(), "class".to_string(), "href".to_string(), "open".to_string()]);
+            for rule in &sheet.rules {
+                for selector in &rule.selectors { selector.parts.iter().for_each(|part| attribute_names(part, &mut read)); }
+            }
+            struct Walk<'a> {
+                sheet: &'a super::Stylesheet, sensitive_rules: &'a [bool], read: &'a HashSet<String>,
+                classes: HashMap<(u32, String, Vec<(String, String)>), u32>,
+                sensitive_keys: HashMap<(String, Vec<(String, String)>), bool>,
+                elements: usize, shared: usize, sensitive: usize, next: u32, buf: Vec<usize>,
+                // Elements per sensitive candidate rule.
+                blame: HashMap<usize, usize>,
+            }
+            fn walk(node: &crate::types::WebCore, parent: u32, state: &mut Walk<'_>) {
+                let mut class = parent;
+                if node.is_element() {
+                    state.elements += 1;
+                    let mut attributes: Vec<(String, String)> = node.attributes.iter()
+                        .filter(|(name, _)| state.read.contains(&name.to_ascii_lowercase()))
+                        .map(|(name, value)| (name.to_string(), value.to_string())).collect();
+                    attributes.sort();
+                    let local = (node.tag.clone(), attributes);
+                    let sensitive = if let Some(&known) = state.sensitive_keys.get(&local) { known } else {
+                        let class_attr = node.attributes.get("class").map(String::as_str).unwrap_or("");
+                        state.sheet.candidate_rules_with_attributes(&node.tag, node.attributes.get("id").map(String::as_str),
+                            class_attr.split_ascii_whitespace(), node.attributes.keys(), &mut state.buf);
+                        let known = state.buf.iter().any(|&rule| state.sensitive_rules[rule]);
+                        state.sensitive_keys.insert(local.clone(), known);
+                        known
+                    };
+                    if sensitive {
+                        let class_attr = node.attributes.get("class").map(String::as_str).unwrap_or("");
+                        state.sheet.candidate_rules_with_attributes(&node.tag, node.attributes.get("id").map(String::as_str),
+                            class_attr.split_ascii_whitespace(), node.attributes.keys(), &mut state.buf);
+                        for &rule in state.buf.iter().filter(|&&rule| state.sensitive_rules[rule]) {
+                            *state.blame.entry(rule).or_default() += 1;
+                        }
+                    }
+                    if sensitive || node.namespaces.has_namespaced_attributes() || node.top_layer_kind.is_some() {
+                        state.sensitive += 1;
+                        state.next += 1;
+                        class = state.next;
+                    } else {
+                        let key = (parent, local.0, local.1);
+                        if let Some(&existing) = state.classes.get(&key) {
+                            state.shared += 1;
+                            class = existing;
+                        } else {
+                            state.next += 1;
+                            class = state.next;
+                            state.classes.insert(key, class);
+                        }
+                    }
+                }
+                for child in &node.children { walk(child, class, state); }
+            }
+            let mut state = Walk { sheet, sensitive_rules: &sensitive_rules, read: &read, classes: HashMap::new(),
+                sensitive_keys: HashMap::new(), elements: 0, shared: 0, sensitive: 0, next: 0, buf: Vec::new(),
+                blame: HashMap::new() };
+            walk(&frame.doc.root, 0, &mut state);
+            let mut blame: Vec<(usize, usize)> = state.blame.iter().map(|(&rule, &count)| (count, rule)).collect();
+            blame.sort_unstable_by(|a, b| b.cmp(a));
+            for (count, rule) in blame.iter().take(25) {
+                println!("{name}: sensitive rule on {count} elements: {}",
+                    sheet.rules[*rule].original_selector.chars().take(100).collect::<String>());
+            }
+            println!("{name}: {} elements, {} equivalent to an earlier one ({:.0}%), {} sensitive, {} sensitive rules of {}, \
+                attributes read by selectors {}", state.elements, state.shared, state.shared as f64 * 100.0 / state.elements as f64,
+                state.sensitive, sensitive_rules.iter().filter(|&&s| s).count(), sheet.rules.len(), read.len());
         }
     }
 }

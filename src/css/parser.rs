@@ -5,6 +5,329 @@ use super::*;
 use crate::types::*;
 use rayon::prelude::*;
 use std::collections::{HashMap, HashSet};
+pub(crate) use super::selector::namespace::{NamespaceBindings, NamespaceState};
+#[cfg(test)]
+#[path = "namespace_tests.rs"]
+mod namespace_tests;
+
+// ─── Rule source order ───────────────────────────────────────────────────────
+
+/// Where the rules of one sheet parse sit in its source, so the CSSOM rule
+/// list can interleave style rules with the at-rules kept in per-kind lists
+/// (cssom-1 §6.4.5 `cssRules`). Offsets are bytes into the parsed text.
+#[derive(Debug, Default)]
+pub(crate) struct RuleOrderRecorder {
+    base: usize,
+    len: usize,
+    /// The offset of each emitted style rule, in emission (= source) order.
+    pub(crate) style_offsets: Vec<usize>,
+    /// Non-style rules by kind and offset, in the order each walk met them.
+    pub(crate) rules: Vec<(super::cssom_rules::CssomRuleKind, usize)>,
+    /// Top-level statement at-rules with their offsets (`CssomRuleKind::Statement`).
+    pub(crate) statements: Vec<(usize, super::cssom_rules::StatementRule)>,
+    /// Grouping rules (`@media`, `@supports`, `@layer` blocks, …) with the
+    /// byte span from their `@` to past their `}`, in source order.
+    pub(crate) groups: Vec<RecordedGroup>,
+}
+
+/// One grouping rule a parse met, for the CSSOM tree (`CssomGroup`).
+#[derive(Debug)]
+pub(crate) struct RecordedGroup {
+    pub(crate) start: usize,
+    pub(crate) end: usize,
+    pub(crate) kind: super::cssom_rules::GroupingKind,
+    pub(crate) prelude: String,
+    pub(crate) context: GroupRule,
+    /// A false `@supports` block's contents, which the cascade never parses;
+    /// the CSSOM lists them from this text (`CssomGroup::inert_source`).
+    pub(crate) inert: Option<String>,
+    /// A style rule's block when it holds nested rules (`GroupingKind::Style`).
+    pub(crate) nested_block: Option<String>,
+}
+
+/// Record a grouping rule whose text (from `@` to past its block) is `text`.
+fn note_group(text: &str, kind: super::cssom_rules::GroupingKind, prelude: &str, context: &GroupRule,
+    inert: Option<&str>) {
+    let len = text.len();
+    with_rule_order(text, |recorder, offset| {
+        let prelude = if kind == super::cssom_rules::GroupingKind::Container {
+            super::container_text::serialize_container_prelude(prelude)
+        } else {
+            prelude.split_ascii_whitespace().collect::<Vec<_>>().join(" ")
+        };
+        recorder.groups.push(RecordedGroup { start: offset, end: offset + len, kind, prelude, context: context.clone(),
+            inert: inert.filter(|block| !block.trim().is_empty()).map(str::to_string), nested_block: None });
+    });
+}
+
+/// Record a style rule (from its selector to past its block, `text`) that
+/// holds nested rules: the CSSOM lists it as one `CSSStyleRule` whose
+/// `cssRules` are the nested ones (css-nesting-1 §2; cssom-1 §6.4.3). The
+/// cascade keeps its expanded flat rules.
+fn note_style_group(text: &str, selector: &str, block: &str) {
+    let len = text.len();
+    with_rule_order(text, |recorder, offset| {
+        recorder.groups.push(RecordedGroup { start: offset, end: offset + len,
+            kind: super::cssom_rules::GroupingKind::Style,
+            prelude: selector.split_ascii_whitespace().collect::<Vec<_>>().join(" "),
+            // Not an insertion context: `insert_rule_in` edits a style
+            // rule's block (`Stylesheet::edit_nested_style_rule`).
+            context: GroupRule::Media(String::new()), inert: None, nested_block: Some(block.to_string()) });
+    });
+}
+
+/// A style rule block's items in order: `(None, declarations)` runs and
+/// `(Some(prelude), body)` nested rules, split as `split_nested_style_rules`
+/// splits them.
+fn nested_block_items(block: &str) -> Vec<(Option<&str>, &str)> {
+    let mut items = Vec::new();
+    let mut cursor = 0usize;
+    let mut run_start = 0usize;
+    while let Some(relative_brace) = find_next_top_level_open_brace(&block[cursor..]) {
+        let brace = cursor + relative_brace;
+        let before = &block[cursor..brace];
+        let selector_start = cursor + super::syntax::top_level_delimiters(before, b';').last().map_or(0, |end| end + 1);
+        let selector = block[selector_start..brace].trim();
+        let (body, after) = consume_block(&block[brace..]);
+        let after_idx = block.len() - after.len();
+        if declaration_parts(selector).is_some_and(|(name, value)| name.starts_with("--") || value.trim().is_empty()) {
+            cursor = after_idx;
+            continue;
+        }
+        items.push((None, &block[run_start..selector_start]));
+        if !selector.is_empty() { items.push((Some(selector), body)); }
+        cursor = after_idx;
+        run_start = after_idx;
+    }
+    items.push((None, &block[run_start..]));
+    items
+}
+
+fn nested_declarations_text(text: &str) -> String {
+    let (normal, important) = parse_declarations_important(text);
+    super::cssom_rules::declarations_css_text(&normal, &important)
+}
+
+/// cssom-1 §6.4.3 `cssText` and `cssRules` of a style rule with nested
+/// rules, from its source, in Chrome 155's form: `p {\n  color: red;\n
+/// & span { color: blue; }\n}`. A nested selector without `&` is relative
+/// (`& span`); declarations after a nested rule are a
+/// `CSSNestedDeclarations` (`color: blue;`); a nested group rule lists
+/// its declarations the same way.
+pub(crate) fn nested_style_rule_text(selector: &str, block: &str) -> (String, Vec<String>) {
+    let mut own = String::new();
+    let mut children = Vec::new();
+    for (prelude, body) in nested_block_items(block) {
+        match prelude {
+            None => {
+                let text = nested_declarations_text(body);
+                if text.is_empty() { continue; }
+                if children.is_empty() {
+                    if !own.is_empty() { own.push(' '); }
+                    own.push_str(&text);
+                } else { children.push(text); }
+            }
+            Some(prelude) => children.push(nested_child_text(prelude, body)),
+        }
+    }
+    let text = if children.is_empty() {
+        if own.is_empty() { format!("{selector} {{ }}") } else { format!("{selector} {{ {own} }}") }
+    } else {
+        let mut text = format!("{selector} {{\n");
+        if !own.is_empty() { text.push_str(&format!("  {own}\n")); }
+        for child in &children { text.push_str(&format!("  {child}\n")); }
+        text.push('}');
+        text
+    };
+    (text, children)
+}
+
+/// css-nesting-1 §3 / cssom-1 §6.4.3 `CSSStyleRule.insertRule`/`deleteRule`
+/// on a style rule's own `cssRules` (the children of `nested_style_rule_text`):
+/// the rule's block with child `index` removed (`insert: None`), or with
+/// `insert` (one nested style or group rule, or declarations, which make a
+/// `CSSNestedDeclarations`) placed before child `index`. The rule's own
+/// leading declarations stay first. Errors are the DOMException names.
+pub(crate) fn edit_nested_block(block: &str, index: usize, insert: Option<&str>) -> Result<String, &'static str> {
+    fn declarations(body: &str) -> Option<String> {
+        if nested_declarations_text(body).is_empty() { return None; }
+        let raw = body.trim();
+        Some(if raw.ends_with(';') { raw.to_string() } else { format!("{raw};") })
+    }
+    let mut own = String::new();
+    let mut children: Vec<String> = Vec::new();
+    for (prelude, body) in nested_block_items(block) {
+        match prelude {
+            None => {
+                let Some(text) = declarations(body) else { continue };
+                if children.is_empty() { own.push_str(&text); own.push(' '); } else { children.push(text); }
+            }
+            Some(prelude) => children.push(format!("{prelude} {{{body}}}")),
+        }
+    }
+    match insert {
+        None => {
+            if index >= children.len() { return Err("IndexSizeError"); }
+            children.remove(index);
+        }
+        Some(text) => {
+            if index > children.len() { return Err("IndexSizeError"); }
+            let cleaned = strip_css_comments(text);
+            let items: Vec<_> = nested_block_items(&cleaned).into_iter()
+                .filter(|(prelude, body)| prelude.is_some() || declarations(body).is_some()).collect();
+            const NESTED_GROUPS: [&str; 6] = ["media", "supports", "layer", "container", "scope", "starting-style"];
+            let child = match items.as_slice() {
+                [(Some(prelude), body)] => {
+                    if super::syntax::has_cssom_rule_tail(&cleaned) { return Err("SyntaxError"); }
+                    if let Some((name, _)) = super::syntax::at_keyword(prelude)
+                        && !NESTED_GROUPS.iter().any(|group| name.eq_ignore_ascii_case(group))
+                    {
+                        return Err("SyntaxError");
+                    }
+                    format!("{prelude} {{{body}}}")
+                }
+                [(None, body)] => declarations(body).ok_or("SyntaxError")?,
+                _ => return Err("SyntaxError"),
+            };
+            children.insert(index, child);
+        }
+    }
+    let mut out = own;
+    for child in children { out.push_str(&child); out.push(' '); }
+    Ok(out)
+}
+
+/// Whether the style rule `text` holds nested rules (css-nesting-1 §2), so
+/// it parses to one `CSSStyleRule` over several flat rules.
+pub(crate) fn style_rule_text_nests(text: &str) -> bool {
+    let cleaned = strip_css_comments(text);
+    let Some(brace) = find_next_top_level_open_brace(&cleaned) else { return false; };
+    let (body, _) = consume_block(&cleaned[brace..]);
+    nested_block_items(body).iter().any(|(prelude, _)| prelude.is_some())
+}
+
+fn nested_child_text(prelude: &str, body: &str) -> String {
+    if prelude.starts_with('@') {
+        let head = prelude.split_ascii_whitespace().collect::<Vec<_>>().join(" ");
+        let mut text = format!("{head} {{\n");
+        for (inner, inner_body) in nested_block_items(body) {
+            let child = match inner {
+                None => nested_declarations_text(inner_body),
+                Some(inner) => nested_child_text(inner, inner_body),
+            };
+            if !child.is_empty() { text.push_str(&format!("  {child}\n")); }
+        }
+        text.push('}');
+        return text;
+    }
+    let relative = split_selectors(prelude).into_iter().map(str::trim).filter(|selector| !selector.is_empty())
+        .map(|selector| if selector.contains('&') { selector.to_string() } else { format!("& {selector}") })
+        .collect::<Vec<_>>().join(", ");
+    nested_style_rule_text(&relative, body).0
+}
+
+thread_local! {
+    static RULE_ORDER: std::cell::RefCell<Option<RuleOrderRecorder>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Run `parse` over `source` while recording rule positions. Only text that
+/// is a slice of `source` is recorded; nested rules rebuilt with `format!`
+/// are attributed to their parent rule.
+pub(crate) fn record_rule_order<T>(source: &str, parse: impl FnOnce() -> T) -> (T, RuleOrderRecorder) {
+    struct Restore(Option<Option<RuleOrderRecorder>>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            if let Some(previous) = self.0.take() { RULE_ORDER.with(|slot| *slot.borrow_mut() = previous); }
+        }
+    }
+    let previous = RULE_ORDER.with(|slot| slot.replace(Some(RuleOrderRecorder {
+        base: source.as_ptr() as usize, len: source.len(), ..RuleOrderRecorder::default()
+    })));
+    let mut restore = Restore(Some(previous));
+    let result = parse();
+    let previous = restore.0.take().unwrap_or_default();
+    let recorded = RULE_ORDER.with(|slot| std::mem::replace(&mut *slot.borrow_mut(), previous));
+    (result, recorded.unwrap_or_default())
+}
+
+fn with_rule_order(text: &str, record: impl FnOnce(&mut RuleOrderRecorder, usize)) {
+    RULE_ORDER.with(|slot| {
+        let mut slot = slot.borrow_mut();
+        let Some(recorder) = slot.as_mut() else { return; };
+        let pointer = text.as_ptr() as usize;
+        if pointer >= recorder.base && pointer < recorder.base + recorder.len {
+            let offset = pointer - recorder.base;
+            record(recorder, offset);
+        }
+    });
+}
+
+fn note_style_rules(text: &str, count: usize) {
+    if count == 0 { return; }
+    with_rule_order(text, |recorder, offset| recorder.style_offsets.extend(std::iter::repeat_n(offset, count)));
+}
+
+fn note_rule(kind: super::cssom_rules::CssomRuleKind, text: &str) {
+    with_rule_order(text, |recorder, offset| recorder.rules.push((kind, offset)));
+}
+
+thread_local! {
+    /// How many grouping rules `parse_stylesheet_inner` is inside.
+    static GROUP_DEPTH: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// A top-level `@import`/`@namespace`/`@layer` statement, for the CSSOM
+/// list. Statements nested in a grouping rule are not listed (grouping rules
+/// list their style rules flat). `@import` counts only before any other
+/// rule but `@layer` statements, `@namespace` only before style and block
+/// rules, as their validity rules say (css-cascade-5 §2, css-namespaces-3 §2).
+fn note_statement(text: &str) {
+    let Some(rule) = super::cssom_rules::StatementRule::parse(text) else { return; };
+    use super::cssom_rules::{CssomRuleKind, StatementKind};
+    // A `@layer a;` statement inside a grouping rule is listed in that
+    // group's `cssRules` (a `CSSLayerStatementRule`); `@import` and
+    // `@namespace` are invalid there.
+    if GROUP_DEPTH.with(std::cell::Cell::get) != 0 {
+        if rule.kind == StatementKind::Layer {
+            with_rule_order(text, |recorder, offset| {
+                recorder.rules.push((CssomRuleKind::Statement, offset));
+                recorder.statements.push((offset, rule));
+            });
+        }
+        return;
+    }
+    with_rule_order(text, |recorder, offset| {
+        let earlier: Vec<StatementKind> = recorder.statements.iter().map(|(_, rule)| rule.kind).collect();
+        let only_statements = recorder.style_offsets.is_empty()
+            && recorder.rules.iter().all(|(kind, _)| *kind == CssomRuleKind::Statement);
+        let valid = match rule.kind {
+            StatementKind::Layer => true,
+            StatementKind::Import => only_statements
+                && earlier.iter().all(|kind| matches!(kind, StatementKind::Import | StatementKind::Layer)),
+            StatementKind::Namespace => only_statements,
+        };
+        if valid {
+            recorder.rules.push((CssomRuleKind::Statement, offset));
+            recorder.statements.push((offset, rule));
+        }
+    });
+}
+
+/// Whether every query in `media` is media types and keywords only (`print`,
+/// `not all`, `screen, print`), so it evaluates the same at every viewport.
+fn media_is_feature_free(media: &MediaConditions) -> bool {
+    match media {
+        MediaConditions::Any => true,
+        MediaConditions::Query(query) => !query.contains('('),
+        MediaConditions::All(queries) => queries.iter().all(|query| !query.contains('(')),
+    }
+}
+
+/// A fresh `CssRule::selector_list` id for the rules of one selector list.
+fn next_selector_list_id() -> u32 {
+    static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1);
+    NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed).max(1)
+}
 
 // ─── CSS Parser ──────────────────────────────────────────────────────────────
 
@@ -29,27 +352,34 @@ pub(crate) fn parse_stylesheet_with_counter_styles_cleaned(
         &mut counter_styles,
         &mut Vec::new(),
         &mut Vec::new(),
+        &mut NamespaceState::default(),
     );
     (rules, counter_styles)
 }
 
-pub(crate) fn parse_stylesheet_definitions_in_context_cleaned(
-    css: &str,
-    groups: &[GroupRule],
+pub(crate) fn parse_stylesheet_definitions_with_namespaces_cleaned(
+    css: &str, groups: &[GroupRule], namespaces: &mut NamespaceState,
 ) -> (
-    Option<Vec<CssRule>>,
-    Vec<CounterStyleRule>,
-    Vec<super::keyframes::KeyframeRule>,
-    Vec<super::PropertyRegistration>,
+    Option<Vec<CssRule>>, Vec<CounterStyleRule>,
+    Vec<super::keyframes::KeyframeRule>, Vec<super::PropertyRegistration>,
 ) {
     let mut counters = Vec::new();
     let mut keyframes = Vec::new();
     let mut registrations = Vec::new();
+    if !groups.is_empty() { namespaces.close(); }
     if groups.iter().any(|group| !group.enabled()) {
         return (Some(Vec::new()), counters, keyframes, registrations);
     }
     let media = groups.iter().fold(MediaConditions::default(), |media, group| group.media(&media));
     let layer = groups.iter().fold("", |layer, group| group.layer(layer));
+    let mut nested;
+    let context = if groups.is_empty() { namespaces } else {
+        namespaces.close();
+        nested = namespaces.nested();
+        &mut nested
+    };
+    // A streamed unit inside grouping rules is nested for statement listing.
+    GROUP_DEPTH.with(|depth| depth.set(depth.get() + groups.len()));
     let mut rules = parse_stylesheet_inner(
         css,
         &media,
@@ -57,7 +387,9 @@ pub(crate) fn parse_stylesheet_definitions_in_context_cleaned(
         &mut counters,
         &mut keyframes,
         &mut registrations,
+        context,
     );
+    GROUP_DEPTH.with(|depth| depth.set(depth.get() - groups.len()));
     if let Some(rules) = &mut rules {
         for group in groups.iter().rev() { group.apply_rules(rules); }
     }
@@ -75,26 +407,109 @@ pub(crate) fn extract_page_rules_cleaned(css: &str) -> Vec<PageRule> {
 
 fn append_global_page_rule(rule: &RuleBlock<'_>, rules: &mut Vec<PageRule>) {
     if !rule.name.as_ref().is_some_and(|name| name.eq_ignore_ascii_case("page")) { return; }
+    // An invalid <page-selector-list> drops the whole rule (css-page-3 §3).
+    let Some((selectors, selector)) = super::page::parse_page_selector_list_with_text(rule.prelude) else { return; };
     let (declarations, important_declarations, margin_rules) = parse_page_block(rule.body);
-    if !declarations.is_empty() || !important_declarations.is_empty() || !margin_rules.is_empty() {
-        rules.push(PageRule {
-            selector: rule.prelude.to_owned(), declarations, important_declarations, margin_rules,
-        });
-    }
+    // An empty `@page { }` is still a rule (a `CSSPageRule` in `cssRules`,
+    // as in Chrome 155); it matches pages and declares nothing.
+    rules.push(PageRule {
+        selector, selectors, declarations, important_declarations, margin_rules, layer: String::new(),
+    });
 }
 
+#[cfg(test)]
 pub(crate) fn extract_font_and_page_rules_cleaned(
     css: &str, faces: &mut Vec<FontFaceDecl>, pages: &mut Vec<PageRule>,
+) {
+    extract_font_and_page_rules_with_namespaces_cleaned(css, faces, &mut Vec::new(), &mut Vec::new(), &mut Vec::new(),
+        &mut Vec::new(), &mut Vec::new(), pages,
+        &NamespaceState::default(), &MediaConditions::default());
+}
+
+pub(crate) fn extract_font_and_page_rules_with_namespaces_cleaned(
+    css: &str, faces: &mut Vec<FontFaceDecl>, inert_faces: &mut Vec<FontFaceDecl>,
+    feature_values: &mut Vec<super::font_feature_values::FontFeatureValuesRule>,
+    palette_values: &mut Vec<super::font_palette::FontPaletteValuesRule>,
+    position_try: &mut Vec<super::anchor::PositionTryRule>,
+    view_transitions: &mut Vec<super::view_transition::ViewTransitionRule>,
+    pages: &mut Vec<PageRule>, namespaces: &NamespaceState, outer_media: &MediaConditions,
 ) {
     #[cfg(test)]
     if GLOBAL_DEFINITIONS_LEGACY.with(|flag| flag.get()) {
         super::animation::extract_font_faces_cleaned(css, faces);
-        pages.extend(extract_page_rules_cleaned(css));
+        // A walk of its own for the pages, with the cascade layer each
+        // `@page` sits in (css-cascade-5 §6.4; css-page-3 §7), as the
+        // fused walk records it.
+        let bindings = super::selector::namespace::bindings_for_source(css, namespaces);
+        for (rule, layer, _) in global_rule_blocks_with_layers(css, bindings) {
+            let before = pages.len();
+            append_global_page_rule(&rule, pages);
+            for page in &mut pages[before..] { page.layer = layer.to_string(); }
+        }
         return;
     }
-    for rule in global_rule_blocks(css) {
+    let bindings = super::selector::namespace::bindings_for_source(css, namespaces);
+    use super::cssom_rules::CssomRuleKind;
+    for (rule, layer, media) in global_rule_blocks_with_layers(css, bindings) {
+        let before = faces.len();
         super::animation::append_global_font_face(&rule, faces);
+        if faces.len() != before {
+            // css-conditional-3 §3: an `@font-face` inside `@media` applies
+            // only while the query matches (WPT `at-media-content-002`). A face
+            // carries no media condition, so a feature-free query (media
+            // types, `not all`) is decided here; a query with features keeps
+            // the face whatever the viewport.
+            // It stays listed by the CSSOM (cssom-1 §6.4.7), inert.
+            // The enclosing groups of an inserted or streamed unit count too.
+            let media = if outer_media.is_empty() { std::borrow::Cow::Borrowed(&media) }
+                else { std::borrow::Cow::Owned(outer_media.and(&media)) };
+            if media_is_feature_free(&media) && !media.matches(0.0, 0.0) {
+                inert_faces.extend(faces.drain(before..));
+                note_rule(CssomRuleKind::InertFontFace, rule.prelude);
+            } else {
+                note_rule(CssomRuleKind::FontFace, rule.prelude);
+            }
+        }
+        // css-view-transitions-2 §3.1: the cross-document opt-in, with its
+        // layer and media like `@font-palette-values`.
+        if rule.name.as_ref().is_some_and(|name| name.eq_ignore_ascii_case("view-transition"))
+            && let Some(mut parsed) = super::view_transition::parse_view_transition_rule(rule.prelude, rule.body) {
+            parsed.layer = layer.to_string();
+            parsed.media_condition = media.clone();
+            view_transitions.push(parsed);
+            note_rule(CssomRuleKind::ViewTransition, rule.prelude);
+        }
+        if rule.name.as_ref().is_some_and(|name| name.eq_ignore_ascii_case("font-palette-values")) {
+            let before = palette_values.len();
+            palette_values.extend(super::font_palette::parse_font_palette_values(rule.prelude, rule.body)
+                .map(|mut parsed| {
+                    parsed.layer = layer.to_string();
+                    parsed.media_condition = media.clone();
+                    parsed
+                }));
+            if palette_values.len() != before { note_rule(CssomRuleKind::FontPaletteValues, rule.prelude); }
+        }
+        if rule.name.as_ref().is_some_and(|name| name.eq_ignore_ascii_case("font-feature-values")) {
+            let before = feature_values.len();
+            feature_values.extend(super::font_feature_values::parse_font_feature_values(rule.prelude, rule.body)
+                .map(|mut parsed| {
+                    parsed.layer = layer.to_string();
+                    parsed.media_condition = media;
+                    parsed
+                }));
+            if feature_values.len() != before { note_rule(CssomRuleKind::FontFeatureValues, rule.prelude); }
+        }
+        if rule.name.as_ref().is_some_and(|name| name.eq_ignore_ascii_case("position-try")) {
+            let before = position_try.len();
+            position_try.extend(super::anchor::parse_position_try_rule(rule.prelude, rule.body));
+            if position_try.len() != before { note_rule(CssomRuleKind::PositionTry, rule.prelude); }
+        }
+        let before = pages.len();
         append_global_page_rule(&rule, pages);
+        if pages.len() != before {
+            for page in &mut pages[before..] { page.layer = layer.to_string(); }
+            note_rule(CssomRuleKind::Page, rule.prelude);
+        }
     }
 }
 
@@ -156,7 +571,7 @@ mod global_definitions_fused_tests {
         assert_eq!(actual.0.iter().map(|face| face.family.as_str()).collect::<Vec<_>>(),
             ["First", "Second", "Third"]);
         assert_eq!(actual.1.iter().map(|page| page.selector.as_str()).collect::<Vec<_>>(),
-            [":first", ":left", ":right"]);
+            [":first", ":left", ":right", ""], "the empty `@page{{}}` is kept as a rule");
         assert_eq!(actual.1[0].margin_rules.len(), 1);
     }
 
@@ -265,17 +680,31 @@ fn parse_page_block(block: &str) -> (Declarations, Declarations, Vec<PageMarginR
     let (declarations_css, nested) = split_nested_style_rules(block);
     let mut margin_rules = Vec::new();
     for (header, body) in nested {
-        let Some((name, end)) = super::syntax::at_keyword(header) else { continue; };
-        if header[end..].trim().is_empty() && is_page_margin_at_rule(&name) {
-            let (declarations, important_declarations) = parse_declarations_important(body);
-            margin_rules.push(PageMarginRule {
-                name: name.to_ascii_lowercase(), declarations, important_declarations,
-            });
-        }
+        margin_rules.extend(page_margin_rule(header, body));
     }
 
     let (declarations, important_declarations) = parse_declarations_important(&declarations_css);
     (declarations, important_declarations, margin_rules)
+}
+
+fn page_margin_rule(header: &str, body: &str) -> Option<PageMarginRule> {
+    let (name, end) = super::syntax::at_keyword(header)?;
+    if !header[end..].trim().is_empty() || !is_page_margin_at_rule(&name) {
+        return None;
+    }
+    let (declarations, important_declarations) = parse_declarations_important(body);
+    Some(PageMarginRule { name: name.to_ascii_lowercase(), declarations, important_declarations })
+}
+
+/// Parse the one rule admitted by CSSPageRule's CSSGroupingRule list.
+pub(crate) fn parse_page_margin_rule_for_insert(css: &str) -> Result<PageMarginRule, &'static str> {
+    let cleaned = strip_css_comments(css);
+    let css = cleaned.trim();
+    let (open, delimiter) = super::syntax::rule_prelude_end(css).ok_or("SyntaxError")?;
+    if delimiter != b'{' { return Err("HierarchyRequestError"); }
+    let (body, tail) = consume_block(&css[open..]);
+    if !tail.trim().is_empty() { return Err("SyntaxError"); }
+    page_margin_rule(css[..open].trim_end(), body).ok_or("HierarchyRequestError")
 }
 
 fn is_page_margin_at_rule(name: &str) -> bool {
@@ -301,8 +730,12 @@ fn is_page_margin_at_rule(name: &str) -> bool {
 }
 
 pub(crate) fn supports_condition_matches(condition: &str) -> bool {
+    supports_condition_matches_with_namespaces(condition, &NamespaceBindings::default())
+}
+
+pub(crate) fn supports_condition_matches_with_namespaces(condition: &str, namespaces: &NamespaceBindings) -> bool {
     let stripped = strip_css_comments(condition);
-    parse_and_eval_supports_condition(stripped.trim()).unwrap_or(false)
+    parse_and_eval_supports_condition(stripped.trim(), namespaces).unwrap_or(false)
 }
 
 enum SupportsLogicalOp<'a> {
@@ -311,7 +744,7 @@ enum SupportsLogicalOp<'a> {
     Or(Vec<&'a str>),
 }
 
-fn parse_and_eval_supports_condition(cond: &str) -> Option<bool> {
+fn parse_and_eval_supports_condition(cond: &str, namespaces: &NamespaceBindings) -> Option<bool> {
     let cond = cond.trim();
     if cond.is_empty() {
         return None;
@@ -326,7 +759,7 @@ fn parse_and_eval_supports_condition(cond: &str) -> Option<bool> {
         ) {
             return None;
         }
-        let inner_val = parse_and_eval_supports_in_parens(rest)?;
+        let inner_val = parse_and_eval_supports_in_parens(rest, namespaces)?;
         return Some(!inner_val);
     }
 
@@ -335,7 +768,7 @@ fn parse_and_eval_supports_condition(cond: &str) -> Option<bool> {
         Ok(SupportsLogicalOp::And(parts)) => {
             let mut result = true;
             for part in parts {
-                let part_val = parse_and_eval_supports_in_parens(part.trim())?;
+                let part_val = parse_and_eval_supports_in_parens(part.trim(), namespaces)?;
                 result = result && part_val;
             }
             Some(result)
@@ -343,16 +776,16 @@ fn parse_and_eval_supports_condition(cond: &str) -> Option<bool> {
         Ok(SupportsLogicalOp::Or(parts)) => {
             let mut result = false;
             for part in parts {
-                let part_val = parse_and_eval_supports_in_parens(part.trim())?;
+                let part_val = parse_and_eval_supports_in_parens(part.trim(), namespaces)?;
                 result = result || part_val;
             }
             Some(result)
         }
-        Ok(SupportsLogicalOp::None) => parse_and_eval_supports_in_parens(cond),
+        Ok(SupportsLogicalOp::None) => parse_and_eval_supports_in_parens(cond, namespaces),
     }
 }
 
-fn parse_and_eval_supports_in_parens(s: &str) -> Option<bool> {
+fn parse_and_eval_supports_in_parens(s: &str, namespaces: &NamespaceBindings) -> Option<bool> {
     let s = s.trim();
     if s.is_empty() {
         return None;
@@ -373,18 +806,25 @@ fn parse_and_eval_supports_in_parens(s: &str) -> Option<bool> {
             )
             || (inner.starts_with('(') && inner.ends_with(')') && outer_parens_enclose(inner))
         {
-            return parse_and_eval_supports_condition(inner);
+            return parse_and_eval_supports_condition(inner, namespaces);
+        }
+
+        // css-conditional-5 §2: `( <supports-condition-name> )` names an
+        // `@supports-condition` rule of this stylesheet.
+        if let Some(name) = super::syntax::keyword_token(inner).filter(|name| is_extension_name(name)) {
+            return Some(namespaces.supports_condition(&name));
         }
 
         // Check for function token inside parens, e.g. (selector(p))
         if let Some((ident, args)) = parse_functional_token(inner) {
-            return Some(eval_functional_token(&ident, args));
+            return Some(eval_functional_token(&ident, args, namespaces));
         }
 
         // Check for declaration inside parens: (prop: value)
         if let Some((prop, raw_val)) = declaration_parts(inner) {
             if let Some((clean_val, _important)) = strip_important_flag(raw_val) {
-                return Some(supports_declaration_matches(&prop, clean_val));
+                let Some(clean_val) = resolve_attr_namespaces(clean_val, namespaces) else { return Some(false); };
+                return Some(supports_declaration_matches(&prop, &declaration_value_text(&prop, &clean_val)));
             } else {
                 // Invalid exclamation flag like !bad
                 return Some(false);
@@ -397,14 +837,14 @@ fn parse_and_eval_supports_in_parens(s: &str) -> Option<bool> {
 
     // Top-level functional token, e.g. selector(...), font-format(...), font-tech(...)
     if let Some((ident, args)) = parse_functional_token(s) {
-        return Some(eval_functional_token(&ident, args));
+        return Some(eval_functional_token(&ident, args, namespaces));
     }
 
     // Neither enclosed in parens nor a valid functional token -> syntax error
     None
 }
 
-fn eval_functional_token(ident: &str, args: &str) -> bool {
+fn eval_functional_token(ident: &str, args: &str, namespaces: &NamespaceBindings) -> bool {
     let ident_lower = ident.to_ascii_lowercase();
     match ident_lower.as_str() {
         "selector" => {
@@ -416,11 +856,26 @@ fn eval_functional_token(ident: &str, args: &str) -> bool {
             if selectors.len() != 1 {
                 return false;
             }
-            if !parse_selector_for_support(selector).valid {
+            // `::part()` is parsed apart from ordinary selectors; supported
+            // exactly when a style rule with it would be active.
+            if let Some(part) = super::shadow_parts::split_part_selector(selector) {
+                // A pseudo-element never precedes `::part()` (css-shadow-parts-1
+                // §4.2; WPT CSS-supports-details-content-pseudo-parsing:
+                // `::details-content::part(a)` is unsupported).
+                let host_valid = part.host.is_empty() || {
+                    let host = parse_selector_impl(part.host, true, false, false, namespaces, false);
+                    host.valid && !host.parts.iter().any(|piece| matches!(piece, SelectorPart::PseudoElement(_)))
+                };
+                let (state, pseudo) = split_part_state(part.state, namespaces);
+                let state_valid = state.is_empty()
+                    || parse_selector_impl(&format!("*{state}"), true, false, false, namespaces, false).valid;
+                return host_valid && state_valid && pseudo != PseudoElement::Ignored;
+            }
+            if !parse_selector_impl(selector, true, false, false, namespaces, false).valid {
                 return false;
             }
-            let (base, pseudo, _, _) = strip_pseudo_element(selectors[0].trim());
-            pseudo != PseudoElement::Ignored && parse_selector_for_support(&base).valid
+            let (base, pseudo, _, _) = strip_pseudo_element_with_namespaces(selectors[0].trim(), namespaces);
+            pseudo != PseudoElement::Ignored && parse_selector_impl(&base, true, false, false, namespaces, false).valid
         }
         "font-format" => feature_keyword(args).is_some_and(|format| {
             matches!(format.to_ascii_lowercase().as_str(),
@@ -435,8 +890,105 @@ fn eval_functional_token(ident: &str, args: &str) -> bool {
                     | "color-cbdt" | "variations" | "palettes" | "incremental")
                 && super::font_face::supports_font_tech(&tech)
         }),
+        // css-conditional-5 §3.1: one <at-keyword-token> the UA would accept
+        // in any context (`@charset` is not an at-rule).
+        "at-rule" => {
+            let argument = args.trim();
+            super::syntax::at_keyword(argument)
+                .filter(|(_, end)| *end == argument.len())
+                .is_some_and(|(name, _)| supported_at_rule(&name))
+        }
+        // No named feature is supported: the engine has neither feature.
+        "named-feature" => false,
+        // A supported environment variable, given as one identifier.
+        "env" => super::syntax::keyword_token(args.trim())
+            .is_some_and(|name| super::value_parse::is_known_environment_variable(&name)),
         _ => false, // <general-enclosed> unknown function: valid syntax, returns false
     }
+}
+
+/// `<extension-name>`: a dashed ident other than `--` alone.
+fn is_extension_name(name: &str) -> bool {
+    name.len() > 2 && name.starts_with("--")
+}
+
+/// `@supports-condition <supports-condition-name> { <block-contents> }`
+/// (css-conditional-5 §8): the name and whether the UA supports everything
+/// the block uses. `None` when the prelude is not one `<extension-name>`
+/// (the rule is invalid and defines nothing).
+pub(crate) fn supports_condition_rule(prelude: &str, body: &str, namespaces: &NamespaceBindings)
+    -> Option<(String, bool)> {
+    let prelude = strip_css_comments(prelude);
+    let name = super::syntax::keyword_token(prelude.trim()).filter(|name| is_extension_name(name))?;
+    let body = strip_css_comments(body);
+    Some((name.into_owned(), supports_condition_block(&body, namespaces)))
+}
+
+/// `supports_condition_rule` for one whole rule's text; `None` unless it is
+/// an `@supports-condition` block rule.
+pub(crate) fn supports_condition_unit(unit: &str, namespaces: &NamespaceBindings) -> Option<(String, bool)> {
+    let cleaned = strip_css_comments(unit);
+    let unit = cleaned.trim();
+    let (name, name_end) = super::syntax::at_keyword(unit)?;
+    if !name.eq_ignore_ascii_case("supports-condition") { return None; }
+    let Some((end, b'{')) = super::syntax::rule_prelude_end(unit) else { return None; };
+    let (body, _) = consume_block(&unit[end..]);
+    supports_condition_rule(&unit[name_end..end], body, namespaces)
+}
+
+/// Every item of a `@supports-condition` block (or a style rule nested in
+/// it) must be supported: a declaration as `@supports (decl)` tests it, a
+/// style rule by its selector list and its own contents, an at-rule by its
+/// name (`@supports` also by its condition). An empty block uses nothing,
+/// so it is supported.
+fn supports_condition_block(body: &str, namespaces: &NamespaceBindings) -> bool {
+    let mut source = body;
+    loop {
+        source = source.trim_start();
+        while let Some(rest) = source.strip_prefix(';') { source = rest.trim_start(); }
+        if source.is_empty() { return true; }
+        let at = super::syntax::at_keyword(source);
+        let (item, block, rest) = match super::syntax::rule_prelude_end(source) {
+            Some((end, b'{')) => {
+                let (block, rest) = consume_block(&source[end..]);
+                (&source[..end], Some(block), rest)
+            }
+            Some((end, _)) => (&source[..end], None, &source[end + 1..]),
+            None => (source, None, ""),
+        };
+        let supported = match (at, block) {
+            (Some((name, name_end)), _) => supported_at_rule(&name)
+                && (!name.eq_ignore_ascii_case("supports")
+                    || supports_condition_matches_with_namespaces(&item[name_end..], namespaces)),
+            (None, Some(block)) => {
+                let selectors = split_selectors(item.trim());
+                !selectors.is_empty()
+                    && selectors.iter().all(|selector| eval_functional_token("selector", selector, namespaces))
+                    && supports_condition_block(block, namespaces)
+            }
+            (None, None) => declaration_parts(item.trim()).is_some_and(|(prop, raw)| {
+                strip_important_flag(raw).is_some_and(|(value, _)| {
+                    resolve_attr_namespaces(value, namespaces).is_some_and(|value|
+                        supports_declaration_matches(&prop, &declaration_value_text(&prop, &value)))
+                })
+            }),
+        };
+        if !supported { return false; }
+        source = rest;
+    }
+}
+
+/// The at-rules this parser accepts somewhere: top-level, grouping, nested
+/// `@page` margin boxes and `@font-feature-values` feature blocks.
+fn supported_at_rule(name: &str) -> bool {
+    let name = name.to_ascii_lowercase();
+    matches!(name.as_str(),
+        "import" | "namespace" | "media" | "supports" | "container" | "scope" | "layer" | "starting-style"
+            | "property" | "keyframes" | "-webkit-keyframes" | "counter-style" | "font-face"
+            | "font-feature-values" | "position-try" | "page" | "view-transition"
+            | "stylistic" | "historical-forms" | "styleset" | "character-variant" | "swash"
+            | "ornaments" | "annotation")
+        || is_page_margin_at_rule(&name)
 }
 
 fn strip_important_flag(val: &str) -> Option<(&str, bool)> {
@@ -539,6 +1091,9 @@ fn outer_parens_enclose(s: &str) -> bool {
 }
 
 pub(crate) fn supports_declaration_matches(prop: &str, value: &str) -> bool {
+    if prop.starts_with("--") {
+        return var_function_validity(value.trim()).is_ok();
+    }
     let id = crate::css::properties::resolve(prop);
     if super::fill_stroke::is_property(id) {
         // Storing a value is not evidence of paint support.
@@ -554,11 +1109,12 @@ pub(crate) fn supports_declaration_matches(prop: &str, value: &str) -> bool {
 
 /// Storage validation is independent of whether paint support is advertised.
 pub(crate) fn declaration_is_valid(prop: &str, value: &str) -> bool {
-    if value.is_empty() {
-        return false;
-    }
+    // css-variables-2 §2: an empty custom property value is valid.
     if prop.starts_with("--") {
         return true;
+    }
+    if value.is_empty() {
+        return false;
     }
 
     let id = crate::css::properties::resolve(prop);
@@ -575,6 +1131,22 @@ pub(crate) fn declaration_is_valid(prop: &str, value: &str) -> bool {
         Err(()) => return false,
         Ok(false) => {}
     }
+    // css-values-5 §9: `sibling-index()`/`sibling-count()` are `<integer>`s
+    // resolved per element; the declaration is valid where an integer is.
+    if super::arbitrary_substitution::contains_tree_counting(value) {
+        return super::arbitrary_substitution::tree_counting_parse_placeholder(value)
+            .is_some_and(|placeholder| declaration_is_valid(prop, &placeholder));
+    }
+    // css-values-5 §7–8: `attr()` and `if()` substitute at computed-value
+    // time; content's untyped `attr()` keeps content's own grammar.
+    if !(matches!(id, crate::css::properties::PropertyId::Content)
+        && super::arbitrary_substitution::legacy_content_attr_only(value))
+        && let Some(valid) = super::arbitrary_substitution::parse_time_validity(value) {
+        return valid;
+    }
+    if let Some(well_formed) = super::value_parse::env_functions_well_formed(value) {
+        return well_formed;
+    }
 
     if matches!(id, crate::css::properties::PropertyId::Content) {
         return supports_content_value(value);
@@ -584,6 +1156,19 @@ pub(crate) fn declaration_is_valid(prop: &str, value: &str) -> bool {
 }
 
 fn contains_valid_var_function(value: &str) -> Result<bool, ()> {
+    var_function_validity(value)
+}
+
+/// `Err` when a `var()` in `value` is malformed: an empty name argument, or
+/// a name or fallback that breaks the `<declaration-value>` grammar (a
+/// top-level `!` or `;`, a bad string; `variable-supports-41/42`:
+/// `(--a: var(--b,!))` fails, as in Chrome 156). Whether the name is a
+/// `<custom-property-name>` is decided at computed-value time
+/// (css-variables-2 "replace a var() function"; WPT `variable-supports-30/64`:
+/// `(color: var(1px))` and `(--a: var(1px))` hold; `variable-declaration-29`:
+/// `var(--, green)` takes its fallback). Chrome 156 drops `var(1px)` at parse
+/// time, a documented spec-over-Chrome difference.
+fn var_function_validity(value: &str) -> Result<bool, ()> {
     if super::syntax::find_function(value, "var").is_none() { return Ok(false); }
     let value = if let Some(priority) = super::syntax::declaration_priority(value).ok_or(())? {
         if !super::syntax::keyword_eq(&value[priority + 1..], "important") { return Err(()); }
@@ -605,7 +1190,13 @@ fn contains_valid_var_function(value: &str) -> Result<bool, ()> {
                 if name.eq_ignore_ascii_case("var") {
                     let (name, fallback) = super::apply::split_top_level_comma(body)
                         .map_or((body, None), |(name, fallback)| (name, Some(fallback)));
-                    if super::apply::variable_name(name).is_none() { return Err(()); }
+                    // The name argument is a non-empty `<declaration-value>`
+                    // at parse time (`var()` and `var(,x)` are malformed). A
+                    // nested `var()` may supply it (this engine's documented
+                    // extension, `var(var(--name))`); its own arguments are
+                    // checked like any other function body.
+                    if super::syntax::trivia_prefix(name).0 == name.len() { return Err(()); }
+                    pending.push((name, true));
                     found = true;
                     if let Some(fallback) = fallback { pending.push((fallback, true)); }
                 } else {
@@ -635,6 +1226,98 @@ fn supports_content_value(value: &str) -> bool {
     super::content_value_for_source(value).is_some()
 }
 
+/// css-values-5 §8.6 and css-namespaces-3 §4: `attr()` names a
+/// `<q-name>`; a declared prefix is valid and names the attribute by
+/// namespace URI and local name (`arbitrary_substitution::namespace_marker`;
+/// such an `attr()` takes the arbitrary-substitution path, in `content`
+/// too), `|name` is the null namespace, and an undeclared
+/// prefix or `*|` makes the declaration invalid (`None`). WPT
+/// `at-supports-namespace-001`.
+fn resolve_attr_namespaces<'a>(value: &'a str, namespaces: &NamespaceBindings)
+    -> Option<std::borrow::Cow<'a, str>> {
+    // `@supports` only asks for validity: the local name stands in.
+    resolve_attr_namespaces_in(value, namespaces, false, false)
+}
+
+/// `resolve_attr_namespaces`; with `lenient` (an arbitrary-substitution
+/// `attr()` outside `content`, css-values-5 §7.7), an undeclared prefix or
+/// `*|` names no attribute instead of invalidating the declaration, so the
+/// fallback applies at computed-value time (WPT attr-namespace-non-existing).
+/// The name becomes `\20 <local>`, which no attribute name can match.
+///
+/// With `mark`, a declared prefix becomes the namespace marker
+/// (`arbitrary_substitution::namespace_marker`). A name the author wrote
+/// with U+0001 (escaped) could imitate that marker, so it names no
+/// attribute (lenient) or invalidates the declaration: only this pass makes
+/// markers. No attribute name holds U+0001 (XML names exclude it and
+/// `setAttribute` rejects it), so nothing real is lost.
+fn resolve_attr_namespaces_in<'a>(value: &'a str, namespaces: &NamespaceBindings, lenient: bool, mark: bool)
+    -> Option<std::borrow::Cow<'a, str>> {
+    if !(value.contains('|') || value.contains('\\')) || super::syntax::find_function(value, "attr").is_none() {
+        return Some(std::borrow::Cow::Borrowed(value));
+    }
+    let mut out = String::with_capacity(value.len());
+    let mut rest = value;
+    while let Some((_, body_start)) = super::syntax::find_function(rest, "attr") {
+        out.push_str(&rest[..body_start]);
+        let body = &rest[body_start..];
+        let (leading, _) = super::syntax::trivia_prefix(body);
+        if let Some((decoded, consumed, false)) = super::syntax::name_token(&body[leading..])
+            && decoded.contains('\u{1}') {
+            if !lenient { return None; }
+            out.push_str(&body[..leading]);
+            out.push_str("\\20 forged");
+            rest = &body[leading + consumed..];
+            continue;
+        }
+        let name_end = body[leading..].find(|ch: char| ch.is_whitespace() || matches!(ch, ',' | ')'))
+            .map_or(body.len(), |index| leading + index);
+        let name = &body[leading..name_end];
+        out.push_str(&body[..leading]);
+        if let Some(bar) = name.find('|') {
+            let prefix = &name[..bar];
+            let resolved = (!prefix.is_empty() && prefix != "*").then(|| namespaces.resolve(prefix)).flatten();
+            if prefix == "*" || (!prefix.is_empty() && resolved.is_none()) {
+                if !lenient { return None; }
+                out.push_str("\\20 ");
+            }
+            // A declared prefix names (namespace, local name): the URI rides
+            // in the name as an escaped marker that no attribute name can
+            // hold, read back by `arbitrary_substitution::attribute`.
+            if mark && let Some(super::namespace::NamespaceConstraint::Uri(uri)) = &resolved {
+                out.push_str(&super::arbitrary_substitution::namespace_marker(uri, prefix));
+            }
+            out.push_str(&name[bar + 1..]);
+        } else {
+            out.push_str(name);
+        }
+        rest = &body[name_end..];
+    }
+    out.push_str(rest);
+    Some(std::borrow::Cow::Owned(out))
+}
+
+/// Apply [`resolve_attr_namespaces`] to a parsed block: declarations with an
+/// undeclared prefix drop, declared prefixes are resolved in place.
+fn resolve_declaration_attr_namespaces(declarations: &mut Declarations, namespaces: &NamespaceBindings) {
+    if !declarations.iter().any(|(_, value)| value.contains('|') || value.contains('\\')) { return; }
+    let lenient = |prop: &str| !prop.eq_ignore_ascii_case("content");
+    declarations.retain_declarations(|prop, value|
+        resolve_attr_namespaces_in(value, namespaces, lenient(prop), true).is_some());
+    declarations.rewrite_values(|prop, value| match resolve_attr_namespaces_in(value, namespaces, lenient(prop), true) {
+        Some(std::borrow::Cow::Owned(resolved)) if resolved != value => Some(resolved),
+        _ => None,
+    });
+}
+
+/// The namespace pass for a `style` attribute, which declares no prefixes:
+/// `attr(p|x)` names no attribute (dropped in `content`), and an
+/// author-written U+0001 name cannot imitate the namespace marker. Values
+/// without `|` or `\\` cost one byte scan.
+pub(crate) fn neutralize_inline_attr_names(declarations: &mut Declarations) {
+    resolve_declaration_attr_namespaces(declarations, &NamespaceBindings::default());
+}
+
 fn keyword_token_end(s: &str, keyword: &str) -> Option<usize> {
     let (name, end, function) = super::syntax::name_token(s)?;
     (!function && name.eq_ignore_ascii_case(keyword)).then_some(end)
@@ -647,10 +1330,18 @@ pub(crate) enum GroupRule {
     Container { condition: String, name: String },
     Scope(crate::css::rule::ScopeFrame),
     Layer(String),
+    /// `@starting-style { … }` (css-transitions-2 §4): its style rules only
+    /// define elements' starting styles. The prelude must be empty.
+    StartingStyle,
 }
 
 impl GroupRule {
     pub(crate) fn parse(header: &str, parent_layer: &str) -> Option<Self> {
+        Self::parse_with_namespaces(header, parent_layer, &NamespaceBindings::default())
+    }
+
+    pub(crate) fn parse_with_namespaces(header: &str, parent_layer: &str,
+        namespaces: &NamespaceBindings) -> Option<Self> {
         let cleaned = strip_css_comments(header);
         let header = cleaned.trim();
         let (name, end) = super::syntax::at_keyword(header)?;
@@ -658,18 +1349,24 @@ impl GroupRule {
         if name.eq_ignore_ascii_case("media") {
             Some(Self::Media(argument.to_owned()))
         } else if name.eq_ignore_ascii_case("supports") {
-            Some(Self::Supports(supports_condition_matches(argument)))
+            Some(Self::Supports(supports_condition_matches_with_namespaces(argument, namespaces)))
         } else if name.eq_ignore_ascii_case("container") {
             let first = crate::css::value_parse::split_top_level_commas(argument)
                 .into_iter().next().unwrap_or(argument);
             let (name, _) = crate::css::container::parse_container_branch_header(first);
             Some(Self::Container { condition: argument.to_owned(), name: name.to_owned() })
         } else if name.eq_ignore_ascii_case("scope") {
-            let (root, limit) = extract_scope_selectors(argument);
-            Some(Self::Scope(crate::css::rule::ScopeFrame { root, limit }))
+            let Some((root, limit)) = extract_scope_selectors(argument, namespaces) else {
+                return Some(Self::Supports(false));
+            };
+            Some(Self::Scope(crate::css::rule::ScopeFrame { root, limit, implicit_root: None }))
         } else if name.eq_ignore_ascii_case("layer") {
             Some(Self::Layer(if argument.is_empty() { next_anonymous_layer_name() }
                 else { qualify_layer_name(parent_layer, argument) }))
+        } else if name.eq_ignore_ascii_case("starting-style") {
+            // A prelude makes the rule invalid (css-syntax-3 §9.1); the
+            // disabled sentinel drops its block.
+            Some(if argument.is_empty() { Self::StartingStyle } else { Self::Supports(false) })
         } else { None }
     }
 
@@ -698,6 +1395,7 @@ impl GroupRule {
                     if rule.scope_limit_selector.is_none() { rule.scope_limit_selector = frame.limit.clone(); }
                 }
                 Self::Layer(name) if rule.layer.is_empty() => rule.layer = name.clone(),
+                Self::StartingStyle => rule.starting_style = true,
                 _ => {}
             }
         }
@@ -711,14 +1409,19 @@ fn parse_stylesheet_inner(
     counter_styles: &mut Vec<CounterStyleRule>,
     keyframes: &mut Vec<super::keyframes::KeyframeRule>,
     registrations: &mut Vec<super::PropertyRegistration>,
+    namespaces: &mut NamespaceState,
 ) -> Option<Vec<CssRule>> {
     let mut rules = Vec::new();
-    let mut s = css.trim();
+    let mut s = css.trim_start();
 
     while !s.is_empty() {
         s = s.trim_start();
         if s.is_empty() {
             break;
+        }
+        if let Some(rest) = s.strip_prefix("<!--").or_else(|| s.strip_prefix("-->")) {
+            s = rest;
+            continue;
         }
 
         // @rules
@@ -728,6 +1431,9 @@ fn parse_stylesheet_inner(
             let (end, delimiter) = super::syntax::rule_prelude_end(s).unwrap_or((s.len(), b';'));
             // EOF terminates statement at-rules; punctuation inside components does not.
             if delimiter == b';' {
+                let statement_end = end + usize::from(end < s.len());
+                namespaces.statement(&at_name, s[name_end..end].trim(), &s[..statement_end]);
+                note_statement(&s[..statement_end]);
                 if at_name.eq_ignore_ascii_case("layer") {
                     for name in s[name_end..end].split(',') {
                         let n = name.trim();
@@ -741,51 +1447,80 @@ fn parse_stylesheet_inner(
                 continue;
             }
             let brace = end;
+            if super::selector::namespace::block_closes_declarations(&at_name) { namespaces.close(); }
             let at_header = s[..brace].trim();
             let rest_from_brace = &s[brace..];
             let (inner_block, after_block) = consume_block(rest_from_brace);
 
-            let group = GroupRule::parse(at_header, parent_layer);
+            let group = GroupRule::parse_with_namespaces(at_header, parent_layer, &namespaces.bindings);
             if let Some(group) = group {
+                // An invalid `@scope`/`@starting-style` prelude drops the rule
+                // (the disabled sentinel); a false `@supports` is still a rule.
+                if let Some(kind) = super::cssom_rules::GroupingKind::of_name(&at_name)
+                    && (group.enabled() || kind == super::cssom_rules::GroupingKind::Supports)
+                {
+                    let span = s.len() - after_block.len();
+                    note_group(&s[..span], kind, &at_header[name_end..], &group,
+                        (!group.enabled()).then_some(inner_block));
+                }
                 if group.enabled() {
                     let media = group.media(parent_media);
                     let layer = group.layer(parent_layer);
                     if let GroupRule::Layer(name) = &group { declare_layer(name, parent_media); }
-                    if let Some(mut inner_rules) = parse_stylesheet_inner(inner_block, &media, layer,
-                        counter_styles, keyframes, registrations) {
+                    GROUP_DEPTH.with(|depth| depth.set(depth.get() + 1));
+                    let inner = parse_stylesheet_inner(inner_block, &media, layer,
+                        counter_styles, keyframes, registrations, &mut namespaces.nested());
+                    GROUP_DEPTH.with(|depth| depth.set(depth.get() - 1));
+                    if let Some(mut inner_rules) = inner {
                         group.apply_rules(&mut inner_rules);
                         rules.extend(inner_rules);
                     }
+                }
+            } else if at_name.eq_ignore_ascii_case("supports-condition") {
+                // Defines a name for later conditions; its block never applies.
+                if let Some((name, supported)) =
+                    supports_condition_rule(&at_header[name_end..], inner_block, &namespaces.bindings)
+                {
+                    namespaces.bindings.define_supports_condition(name, supported);
                 }
             } else if at_name.eq_ignore_ascii_case("property") {
                 if let Some(registration) = super::registered_properties::parse_universal_registration(
                     at_header[name_end..].trim(), inner_block, parent_media,
                 ) {
                     registrations.push(registration);
+                    note_rule(super::cssom_rules::CssomRuleKind::Property, at_header);
                 }
             } else if at_name.eq_ignore_ascii_case("keyframes")
                 || at_name.eq_ignore_ascii_case("-webkit-keyframes")
             {
                 if let Some(name) = super::keyframes::keyframes_name(at_header[name_end..].trim()) {
+                    note_rule(super::cssom_rules::CssomRuleKind::Keyframes, s);
                     keyframes.push(super::keyframes::KeyframeRule {
                         name,
                         stops: std::sync::Arc::new(super::keyframes::parse_keyframe_stops(
                             inner_block,
                         )),
+                        blocks: std::sync::Arc::new(super::keyframes::parse_keyframe_blocks(inner_block)),
                         media_condition: parent_media.clone(),
                         layer: parent_layer.to_string(),
                         author_origin: false,
                     });
                 }
             } else if at_name.eq_ignore_ascii_case("counter-style") {
-                let name = at_header[name_end..].trim();
+                // css-counter-styles-3 §3: the prelude is one <counter-style-name>,
+                // a <custom-ident> other than `none`.
+                let name = super::syntax::keyword_token(at_header[name_end..].trim())
+                    .filter(|name| !["none", "initial", "inherit", "unset", "revert", "revert-layer", "default"]
+                        .iter().any(|keyword| name.eq_ignore_ascii_case(keyword)))
+                    .map(|name| name.into_owned());
                 let (declarations, important_declarations) =
                     parse_declarations_important(inner_block);
-                if !name.is_empty()
+                if let Some(name) = name
                     && (!declarations.is_empty() || !important_declarations.is_empty())
                 {
+                    let declarations = valid_counter_style_descriptors(inner_block, &declarations);
                     let mut rule = CounterStyleRule {
-                        name: name.to_string(),
+                        name,
                         declarations,
                         important_declarations,
                         media_condition: parent_media.clone(),
@@ -794,7 +1529,14 @@ fn parse_stylesheet_inner(
                         ..CounterStyleRule::default()
                     };
                     compile_counter_style_descriptors(&mut rule);
-                    counter_styles.push(rule);
+                    // §3.1.7: an `extends` rule with `symbols` or
+                    // `additive-symbols` is invalid.
+                    let extends = rule.declarations.get("system").is_some_and(|system| system.trim()
+                        .get(..7).is_some_and(|head| head.eq_ignore_ascii_case("extends")));
+                    if !(extends && (rule.symbols.is_some() || rule.additive_symbols.is_some())) {
+                        note_rule(super::cssom_rules::CssomRuleKind::CounterStyle, s);
+                        counter_styles.push(rule);
+                    }
                 }
             }
             // else: @keyframes, @font-face, etc. — skip the block
@@ -804,6 +1546,9 @@ fn parse_stylesheet_inner(
         }
 
         // Selector(s) { declarations }
+        namespaces.close();
+        let rule_source = s;
+        let rules_before = rules.len();
         let brace_pos = match find_next_top_level_open_brace(s) {
             Some(p) => p,
             None => break,
@@ -814,7 +1559,9 @@ fn parse_stylesheet_inner(
         s = rest;
 
         let (decl_text, nested_rules) = split_nested_style_rules(decl_block);
-        let (declarations, important_declarations) = parse_declarations_important(&decl_text);
+        let (mut declarations, mut important_declarations) = parse_declarations_important(&decl_text);
+        resolve_declaration_attr_namespaces(&mut declarations, &namespaces.bindings);
+        resolve_declaration_attr_namespaces(&mut important_declarations, &namespaces.bindings);
 
         // A rule's selector list is NOT forgiving (Selectors §3.1): if any one
         // selector in it is invalid, the entire rule is dropped — `div,
@@ -830,26 +1577,33 @@ fn parse_stylesheet_inner(
                 continue;
             }
             let (sel_for_match, pseudo_elem, is_slotted, slotted_slot_selector) =
-                strip_pseudo_element(sel_str);
-            let original = parse_selector(sel_str);
+                strip_pseudo_element_with_namespaces(sel_str, &namespaces.bindings);
+            let original = parse_selector_with_namespaces(sel_str, &namespaces.bindings);
             if !original.valid {
                 list_is_valid = false;
                 break;
             }
             let slotted_specificity = is_slotted.then(|| original.specificity());
-            let sel = if sel_for_match == sel_str { original } else { parse_selector(&sel_for_match) };
+            let sel = if sel_for_match == sel_str { original } else { parse_selector_with_namespaces(&sel_for_match, &namespaces.bindings) };
             if !sel.valid {
                 list_is_valid = false;
                 break;
             }
-            let specificity = slotted_specificity.unwrap_or_else(|| sel.specificity());
+            let specificity = slotted_specificity.unwrap_or_else(|| sel.specificity())
+                + if let PseudoElement::ViewTransition(code) = pseudo_elem {
+                    super::view_transition::specificity(code) } else { 0 };
             selectors.push((sel_str, sel, pseudo_elem, is_slotted, slotted_slot_selector, specificity));
         }
         if !list_is_valid {
             continue;
         }
 
-        if !declarations.is_empty() || !important_declarations.is_empty() {
+        // cssom-1 §6.4.3: `a, b { … }` is one `CSSStyleRule`; the cascade
+        // keeps one rule per selector, so they share a list id. A rule with
+        // no declarations is kept for the CSSOM (`a { }` is listed) but not
+        // indexed for matching.
+        let selector_list = super::rule::SelectorListId(if selectors.len() > 1 { next_selector_list_id() } else { 0 });
+        {
             for (sel_str, sel, pseudo_elem, is_slotted, slotted_slot_selector, sp) in selectors {
                 let original_selector = sel_str.to_string();
 
@@ -879,12 +1633,40 @@ fn parse_stylesheet_inner(
                 rule.original_selector = original_selector;
                 rule.is_hover = is_hover;
                 rule.pseudo_element = pseudo_elem;
+                rule.nested_marker = nested_selector_marker(sel_str, pseudo_elem);
+                rule.details_content_pseudo = nested_details_content_pseudo(sel_str, pseudo_elem);
+                rule.selector_list = selector_list;
                 rule.is_slotted = is_slotted;
                 rule.slotted_slot_selector = slotted_slot_selector;
+                if let Some(part) = super::shadow_parts::split_part_selector(sel_str) {
+                    // A part rule never styles the host itself, even with a
+                    // trailing pseudo-element; it stays inert unless valid.
+                    rule.pseudo_element = PseudoElement::Ignored;
+                    let host = parse_selector_with_namespaces(if part.host.is_empty() { "*" } else { part.host },
+                        &namespaces.bindings);
+                    // A trailing pseudo-element styles the part's own one
+                    // (`::part(label)::before`); `::part()` cannot follow.
+                    let (state_text, part_pseudo) = split_part_state(part.state, &namespaces.bindings);
+                    let state = (!state_text.is_empty())
+                        .then(|| parse_selector_with_namespaces(&format!("*{state_text}"), &namespaces.bindings));
+                    if host.valid && state.as_ref().is_none_or(|state| state.valid)
+                        && part_pseudo != PseudoElement::Ignored {
+                        // `::part()` counts as a pseudo-element; its state as classes.
+                        rule.specificity = host.specificity() + 1 + state.as_ref().map_or(0, CssSelector::specificity)
+                            + u32::from(part_pseudo != PseudoElement::None);
+                        rule.selectors = vec![host];
+                        rule.part_names = Some(part.names);
+                        rule.part_state = state;
+                        rule.part_pseudo = part_pseudo;
+                    }
+                }
                 rules.push(rule);
             }
         }
 
+        if !nested_rules.is_empty() {
+            note_style_group(&rule_source[..rule_source.len() - s.len()], selector_text, decl_block);
+        }
         for (nested_selector, nested_block) in nested_rules {
             let nested_css = if nested_selector.trim_start().starts_with('@') {
                 format!(
@@ -905,10 +1687,12 @@ fn parse_stylesheet_inner(
                 &mut Vec::new(),
                 &mut Vec::new(),
                 &mut Vec::new(),
+                &mut namespaces.nested(),
             ) {
                 rules.extend(inner_rules);
             }
         }
+        note_style_rules(rule_source, rules.len() - rules_before);
     }
 
     Some(rules)
@@ -930,7 +1714,13 @@ fn split_nested_style_rules(block: &str) -> (std::borrow::Cow<'_, str>, Vec<(&st
         let (nested_block, after) = consume_block(&block[brace..]);
         let after_idx = block.len() - after.len();
         let declarations = declarations.get_or_insert_with(String::new);
-        if declaration_parts(selector).is_some_and(|(name, _)| name.starts_with("--")) {
+        // css-syntax-3 §5.4.4: `name:` followed by a `{}` block as the entire
+        // value is a declaration (`color: { [ var(--a) ] }`, WPT
+        // `variable-reference-18`), as is any custom property; `a:hover { }`
+        // (a value before the block) is a nested rule.
+        if declaration_parts(selector)
+            .is_some_and(|(name, value)| name.starts_with("--") || value.trim().is_empty())
+        {
             declarations.push_str(&block[cursor..after_idx]);
             cursor = after_idx;
             continue;
@@ -1361,7 +2151,19 @@ fn part_arguments_valid(source: &str) -> bool {
     !names.is_empty() && names.iter().all(|name| super::syntax::keyword_token(name).is_some())
 }
 
-fn strip_pseudo_element(sel: &str) -> (String, PseudoElement, bool, Option<CssSelector>) {
+/// Split what follows `::part(...)` into its pseudo-classes and a trailing
+/// pseudo-element (`None` when absent, `Ignored` when unsupported).
+fn split_part_state(state: &str, namespaces: &NamespaceBindings) -> (String, PseudoElement) {
+    if !state.contains("::") { return (state.to_owned(), PseudoElement::None); }
+    let (base, pseudo, _, _) = strip_pseudo_element_with_namespaces(&format!("*{state}"), namespaces);
+    let base = base.trim().strip_prefix('*').unwrap_or(base.trim()).to_owned();
+    // A second `::` left over (`::part(a)::part(b)`) is unsupported.
+    if base.contains("::") || pseudo == PseudoElement::None { return (base, PseudoElement::Ignored); }
+    (base, pseudo)
+}
+
+fn strip_pseudo_element_with_namespaces(sel: &str, namespaces: &NamespaceBindings)
+    -> (String, PseudoElement, bool, Option<CssSelector>) {
     // Only top-level colon tokens can introduce a rule's pseudo-element.
     // Attribute strings and nested functional lists are opaque here.
     for pos in super::syntax::top_level_delimiters(sel, b':') {
@@ -1379,31 +2181,115 @@ fn strip_pseudo_element(sel: &str) -> (String, PseudoElement, bool, Option<CssSe
                 return (String::new(), PseudoElement::Ignored, false, None);
             };
             if name == "part" && part_arguments_valid(inner) {
-                let clean = format!("{}{}", &sel[..pos], &sel[start + end..]);
+                // A trailing pseudo-element belongs to the part, not the host.
+                let (state, pseudo) = split_part_state(&sel[start + end..], namespaces);
+                if pseudo == PseudoElement::Ignored {
+                    return (String::new(), PseudoElement::Ignored, false, None);
+                }
+                let clean = format!("{}{}", &sel[..pos], state);
                 let clean = if clean.trim().is_empty() { "*".into() } else { clean };
                 return (clean, PseudoElement::Ignored, false, None);
+            }
+            // CSS Custom Highlight API §3.1: `::highlight(<custom-ident>)`,
+            // last in the selector (no pseudo-classes may follow it).
+            if name == "highlight" && double {
+                let rest = &sel[start + end..];
+                // `::highlight(*)` is the universal base (tentative).
+                let ident = if inner.trim() == "*" { Some("*".to_string()) } else { super::syntax::keyword_token(inner).map(|k| k.into_owned()) };
+                let Some(ident) = ident.filter(|_| rest.trim().is_empty())
+                else { return (String::new(), PseudoElement::Ignored, false, None); };
+                let prefix = &sel[..pos];
+                let implied = prefix.trim_end().ends_with(['>', '+', '~'])
+                    || (prefix.ends_with(char::is_whitespace) && !prefix.trim().is_empty());
+                let clean = format!("{}{}", prefix, if implied { "*" } else { "" }).trim().to_string();
+                let clean = if clean.is_empty() { "*".to_string() } else { clean };
+                return (clean, PseudoElement::Highlight(super::cascade::highlight::intern(&ident)), false, None);
+            }
+            // css-view-transitions-1 §3.2: the named view transition
+            // pseudo-elements, last in the selector (`:only-child` may follow).
+            if double && let Some(kind) = super::view_transition::functional_kind(&name) {
+                let Some(code) = super::view_transition::encode(kind, Some(inner), &sel[start + end..])
+                else { return (String::new(), PseudoElement::Ignored, false, None); };
+                let prefix = &sel[..pos];
+                let implied = prefix.trim_end().ends_with(['>', '+', '~'])
+                    || (prefix.ends_with(char::is_whitespace) && !prefix.trim().is_empty());
+                let clean = format!("{}{}", prefix, if implied { "*" } else { "" }).trim().to_string();
+                let clean = if clean.is_empty() { "*".to_string() } else { clean };
+                return (clean, PseudoElement::ViewTransition(code), false, None);
             }
             if name != "slotted" {
                 return (String::new(), PseudoElement::Ignored, false, None);
             }
-            let clean = format!("{}{}", inner.trim(), &sel[start + end..]);
+            // css-scoping-1 §3.2.2: only a tree-abiding pseudo-element may
+            // follow `::slotted()`; it styles that part of the slotted node.
+            let mut rest = &sel[start + end..];
+            let mut slotted_pseudo = PseudoElement::None;
+            if let Some(name) = rest.strip_prefix("::") {
+                let lower = name.to_ascii_lowercase();
+                match simple_pseudo_element(&lower) {
+                    Some((len, pe @ (PseudoElement::Before | PseudoElement::After | PseudoElement::Marker
+                        | PseudoElement::Placeholder | PseudoElement::FileSelectorButton
+                        | PseudoElement::DetailsContent)))
+                        if len == name.len() => {
+                        slotted_pseudo = pe;
+                        rest = "";
+                    }
+                    _ => return (String::new(), PseudoElement::Ignored, false, None),
+                }
+            }
+            let clean = format!("{}{}", inner.trim(), rest);
             let prefix = sel[..pos].trim();
             let slot_selector = if prefix.is_empty() {
                 None
             } else {
-                let parsed = parse_selector(prefix);
+                // The slot is the subject of what precedes `::slotted()`: after
+                // a trailing combinator (`:host ::slotted(x)`, `.wrap >
+                // ::slotted(x)`) it is the implied `*` compound.
+                let trailing = sel[..pos].ends_with(char::is_whitespace)
+                    || prefix.ends_with(['>', '+', '~']);
+                let source = if trailing { format!("{prefix} *") } else { prefix.to_string() };
+                let parsed = parse_selector_with_namespaces(&source, namespaces);
                 if parsed.valid { Some(parsed) } else { None }
             };
-            return (clean, PseudoElement::None, true, slot_selector);
+            return (clean, slotted_pseudo, true, slot_selector);
         }
         let pe = if let Some((_, pe)) = simple_pseudo_element(&name) {
             pe
+        } else if name == "target-text" && double {
+            // css-pseudo-4 §3.1: a highlight pseudo, cascaded and painted
+            // with the custom highlights under a reserved name.
+            PseudoElement::Highlight(super::cascade::highlight::intern(super::cascade::highlight::TARGET_TEXT))
         } else if name == "-webkit-scrollbar" {
             PseudoElement::None
+        } else if name == "view-transition" && double {
+            let Some(code) = super::view_transition::encode(super::view_transition::VtPseudo::Root, None,
+                &sel[start + consumed..])
+            else { return (String::new(), PseudoElement::Ignored, false, None); };
+            let prefix = &sel[..pos];
+            let implied = prefix.trim_end().ends_with(['>', '+', '~'])
+                || (prefix.ends_with(char::is_whitespace) && !prefix.trim().is_empty());
+            let clean = format!("{}{}", prefix, if implied { "*" } else { "" }).trim().to_string();
+            let clean = if clean.is_empty() { "*".to_string() } else { clean };
+            return (clean, PseudoElement::ViewTransition(code), false, None);
         } else {
             return (String::new(), PseudoElement::Ignored, false, None);
         };
-        let clean = format!("{}{}", &sel[..pos], &sel[start + consumed..])
+        // A pseudo-element right after a combinator (`.a > ::before`,
+        // `.a :before`) belongs to an implied `*`, not to the left compound.
+        let prefix = &sel[..pos];
+        let implied = prefix.trim_end().ends_with(['>', '+', '~'])
+            || (prefix.ends_with(char::is_whitespace) && !prefix.trim().is_empty());
+        let rest = &sel[start + consumed..];
+        // `::before::marker` / `::after::marker` keep the outer pseudo; the
+        // rule records the nested marker (`nested_selector_marker`).
+        let rest = if matches!(pe, PseudoElement::Before | PseudoElement::After)
+            && rest.eq_ignore_ascii_case("::marker") { "" } else { rest };
+        // `::details-content::before` (and `::after`, `::first-letter`,
+        // `::first-line`) keep `::details-content` as the rule's pseudo; the
+        // rule records the nested one (`nested_details_content_pseudo`).
+        let rest = if pe == PseudoElement::DetailsContent
+            && rest.strip_prefix("::").and_then(nested_details_content_pseudo_name).is_some() { "" } else { rest };
+        let clean = format!("{}{}{}", prefix, if implied { "*" } else { "" }, rest)
             .trim()
             .to_string();
         let clean = if clean.is_empty() {
@@ -1414,6 +2300,36 @@ fn strip_pseudo_element(sel: &str) -> (String, PseudoElement, bool, Option<CssSe
         return (clean, pe, false, None);
     }
     (sel.to_string(), PseudoElement::None, false, None)
+}
+
+/// The pseudo-element a `::details-content` may carry of its own box
+/// (css-pseudo-4 §11), by name.
+fn nested_details_content_pseudo_name(name: &str) -> Option<super::rule::DetailsContentPseudo> {
+    use super::rule::DetailsContentPseudo as Nested;
+    [("before", Nested::Before), ("after", Nested::After),
+        ("first-letter", Nested::FirstLetter), ("first-line", Nested::FirstLine)]
+        .into_iter().find(|(known, _)| name.eq_ignore_ascii_case(known)).map(|(_, pseudo)| pseudo)
+}
+
+/// The pseudo-element a `::details-content` rule's selector ends in
+/// (`details::details-content::before` styles the slot box's `::before`),
+/// or `None` for a rule that styles the slot box itself.
+fn nested_details_content_pseudo(selector: &str, pseudo: PseudoElement) -> super::rule::DetailsContentPseudo {
+    if pseudo != PseudoElement::DetailsContent { return super::rule::DetailsContentPseudo::None; }
+    let lower = selector.to_ascii_lowercase();
+    lower.rfind("::details-content::")
+        .and_then(|at| nested_details_content_pseudo_name(&lower[at + "::details-content::".len()..]))
+        .unwrap_or_default()
+}
+
+/// Whether a `::before`/`::after` rule's selector ends in `::marker`, i.e.
+/// it styles the marker of that pseudo-element (css-pseudo-4 §4; WPT
+/// css-lists/nested-marker-styling).
+fn nested_selector_marker(selector: &str, pseudo: PseudoElement) -> bool {
+    const SUFFIX: &str = "::marker";
+    matches!(pseudo, PseudoElement::Before | PseudoElement::After)
+        && selector.len() > SUFFIX.len()
+        && selector.get(selector.len() - SUFFIX.len()..).is_some_and(|tail| tail.eq_ignore_ascii_case(SUFFIX))
 }
 
 pub(crate) fn consume_block(s: &str) -> (&str, &str) {
@@ -1468,30 +2384,77 @@ pub(crate) fn rule_blocks(mut source: &str) -> impl Iterator<Item = RuleBlock<'_
 /// Walk global definitions in supported grouping rules without copying bodies
 /// or recursively entering ordinary style rules and opaque token contents.
 pub(crate) fn global_rule_blocks(css: &str) -> impl Iterator<Item = RuleBlock<'_>> {
+    let bindings = super::selector::namespace::bindings_for_source(css, &NamespaceState::default());
+    global_rule_blocks_with_namespaces(css, bindings)
+}
+
+fn global_rule_blocks_with_namespaces(css: &str, namespaces: NamespaceBindings)
+    -> impl Iterator<Item = RuleBlock<'_>> {
+    global_rule_blocks_with_layers(css, namespaces).map(|(rule, _, _)| rule)
+}
+
+/// Global rule blocks with the cascade layer each sits in (qualified, `""`
+/// when unlayered; an anonymous layer gets a name no layer order lists).
+/// Global rule blocks with the cascade layer and the `@media` conditions
+/// around each (`@supports` is evaluated here; `@container`/`@scope` do not
+/// apply to global definitions).
+fn global_rule_blocks_with_layers(css: &str, namespaces: NamespaceBindings)
+    -> impl Iterator<Item = (RuleBlock<'_>, std::rc::Rc<str>, MediaConditions)> {
     #[cfg(test)]
     GLOBAL_DEFINITIONS_WORK.with(|work| {
         let mut value = work.get(); value[0] += 1; work.set(value);
     });
-    let mut stack = vec![rule_blocks(css)];
+    let mut stack: Vec<(_, std::rc::Rc<str>, MediaConditions)> =
+        vec![(rule_blocks(css), std::rc::Rc::from(""), MediaConditions::default())];
+    let mut namespaces = namespaces;
     std::iter::from_fn(move || {
         loop {
-            let Some(rule) = stack.last_mut()?.next() else {
+            let Some(rule) = stack.last_mut()?.0.next() else {
                 stack.pop();
                 continue;
             };
+            let layer = stack.last()?.1.clone();
+            let media = stack.last()?.2.clone();
             if let Some(name) = &rule.name {
-                if name.eq_ignore_ascii_case("supports") {
-                    if supports_condition_matches(rule.prelude) {
-                        stack.push(rule_blocks(rule.body));
+                // css-conditional-5 §8: a named condition is defined from
+                // its rule on; a top-level definition, as in the sequential
+                // and streamed parses.
+                if name.eq_ignore_ascii_case("supports-condition") {
+                    if stack.len() == 1
+                        && let Some((name, supported)) =
+                            supports_condition_rule(rule.prelude, rule.body, &namespaces)
+                    {
+                        namespaces.define_supports_condition(name, supported);
                     }
                     continue;
                 }
-                if name.eq_ignore_ascii_case("media")
-                    || name.eq_ignore_ascii_case("container")
-                    || name.eq_ignore_ascii_case("layer")
+                if name.eq_ignore_ascii_case("supports") {
+                    if supports_condition_matches_with_namespaces(rule.prelude, &namespaces) {
+                        stack.push((rule_blocks(rule.body), layer, media));
+                    }
+                    continue;
+                }
+                if name.eq_ignore_ascii_case("media") {
+                    let inner = media.with_query(rule.prelude);
+                    stack.push((rule_blocks(rule.body), layer, inner));
+                    continue;
+                }
+                if name.eq_ignore_ascii_case("layer") {
+                    let inner: std::rc::Rc<str> = if rule.prelude.trim().is_empty() {
+                        std::rc::Rc::from(format!("{layer}\u{0}anonymous").as_str())
+                    } else {
+                        std::rc::Rc::from(qualify_layer_name(&layer, rule.prelude).as_str())
+                    };
+                    stack.push((rule_blocks(rule.body), inner, media));
+                    continue;
+                }
+                // Name-defining rules in `@starting-style` apply as usual
+                // (css-transitions-2 §4; WPT `starting-style-name-defining-rules`).
+                if name.eq_ignore_ascii_case("container")
                     || name.eq_ignore_ascii_case("scope")
+                    || (name.eq_ignore_ascii_case("starting-style") && rule.prelude.trim().is_empty())
                 {
-                    stack.push(rule_blocks(rule.body));
+                    stack.push((rule_blocks(rule.body), layer, media));
                     continue;
                 }
             }
@@ -1499,39 +2462,60 @@ pub(crate) fn global_rule_blocks(css: &str) -> impl Iterator<Item = RuleBlock<'_
             GLOBAL_DEFINITIONS_WORK.with(|work| {
                 let mut value = work.get(); value[1] += 1; work.set(value);
             });
-            return Some(rule);
+            return Some((rule, layer, media));
         }
     })
 }
 
-fn extract_scope_selectors(prelude: &str) -> (Option<CssSelector>, Option<CssSelector>) {
-    let rest = prelude.trim();
-    let Some(open) = rest.find('(') else {
-        return (None, None);
+fn extract_scope_selectors(prelude: &str, namespaces: &NamespaceBindings)
+    -> Option<(Option<CssSelector>, Option<CssSelector>)> {
+    let mut rest = prelude.trim();
+    let root = if rest.starts_with('(') {
+        let close = matching_paren(rest, 0)?;
+        let selector = parse_scope_selector(&rest[1..close], namespaces)?;
+        rest = rest[close + 1..].trim_start();
+        Some(selector)
+    } else { None };
+    let limit = if rest.is_empty() { None } else {
+        let end = keyword_token_end(rest, "to")?;
+        rest = rest[end..].trim_start();
+        if !rest.starts_with('(') { return None; }
+        let close = matching_paren(rest, 0)?;
+        let selector = parse_scope_selector(&rest[1..close], namespaces)?;
+        rest = rest[close + 1..].trim();
+        Some(selector)
     };
-    let Some(close) = matching_paren(rest, open) else {
-        return (None, None);
-    };
-    let root_selector = parse_scope_selector(&rest[open + 1..close]);
-    let tail = rest[close + 1..].trim_start();
-    let limit_selector = tail
-        .strip_prefix("to")
-        .and_then(|tail| {
-            let tail = tail.trim_start();
-            let open = tail.find('(')?;
-            let close = matching_paren(tail, open)?;
-            Some(&tail[open + 1..close])
-        })
-        .and_then(parse_scope_selector);
-    (root_selector, limit_selector)
+    rest.is_empty().then_some((root, limit))
 }
 
-fn parse_scope_selector(selector: &str) -> Option<CssSelector> {
+/// A `:host()`/`:host-context()` argument as the matcher reparses it, which
+/// it does without the sheet's `@namespace` bindings. A shadow host is always
+/// an HTML element (DOM `attachShadow`, declarative shadow roots), so a
+/// namespace constraint naming the HTML namespace holds (`*|`) and any other
+/// never does (`:not(*)`; WPT css-shadow `css-scoping-shadow-host-namespace`).
+/// For `:host-context()` the same reading applies to the host's ancestors:
+/// an SVG ancestor of a `<foreignObject>` host is not matched by a namespaced
+/// argument, and an HTML-namespace type also matches a same-named non-HTML
+/// ancestor.
+fn host_argument_text(selector: &CssSelector) -> String {
+    let mut selector = selector.clone();
+    for part in &mut selector.parts {
+        if let SelectorPart::Namespace(NamespaceConstraint::Uri(uri)) = part {
+            if uri.as_str() != "http://www.w3.org/1999/xhtml" {
+                return ":not(*)".into();
+            }
+            *part = SelectorPart::Namespace(NamespaceConstraint::Any);
+        }
+    }
+    crate::html::serializer::serialize_selector(&selector)
+}
+
+fn parse_scope_selector(selector: &str, namespaces: &NamespaceBindings) -> Option<CssSelector> {
     let selector = selector.trim();
     if selector.is_empty() {
         return None;
     }
-    let parsed = parse_selector(selector);
+    let parsed = parse_selector_with_namespaces(selector, namespaces);
     parsed.valid.then_some(parsed)
 }
 
@@ -1792,6 +2776,37 @@ fn declaration_parts(declaration: &str) -> Option<(String, &str)> {
     Some((name, &declaration[colon + 1..]))
 }
 
+/// A declaration's stored value text. Ordinary properties decode identifier
+/// escapes; custom properties keep their tokens verbatim.
+pub(crate) fn declaration_value_text(prop: &str, value: &str) -> String {
+    if prop.starts_with("--") { return value.to_string(); }
+    let decoded = super::syntax::decode_value_escapes(value);
+    // A multi-keyword `display` keeps its shortest keyword (css-display-3 §2.7).
+    if prop == "display"
+        && let Some(keyword) = super::display_value::canonical_specified_display(&decoded)
+    {
+        return keyword.to_string();
+    }
+    if prop.eq_ignore_ascii_case("text-indent")
+        && let Some(canonical) = super::property_defs::canonical_text_indent(&decoded)
+    {
+        return canonical;
+    }
+    if matches!(prop, "translate" | "rotate" | "scale")
+        && let Some(canonical) = super::transform_parse::canonical_individual_transform(prop, &decoded)
+    {
+        return canonical;
+    }
+    // Gradient preludes keep Chrome's shortest specified form (css-images-4 §3.2).
+    if matches!(prop, "background" | "background-image" | "mask" | "mask-image" | "-webkit-mask"
+        | "-webkit-mask-image" | "border-image" | "border-image-source" | "list-style" | "list-style-image")
+        && let Some(canonical) = super::gradient_specified::canonical_radial_gradients(&decoded)
+    {
+        return canonical;
+    }
+    decoded.into_owned()
+}
+
 /// Parse "prop: value; prop: value; ..." into a map.
 /// Strips `!important` from values.
 pub fn parse_declarations(block: &str) -> HashMap<String, String> {
@@ -1807,12 +2822,24 @@ pub fn parse_declarations(block: &str) -> HashMap<String, String> {
             let Some((value, _)) = strip_important_flag(raw_value) else {
                 continue;
             };
+            if tree_counting_declaration_invalid(&prop, value) {
+                continue;
+            }
             if !prop.is_empty() && (!value.is_empty() || prop.starts_with("--")) {
-                map.insert(prop, value.to_string());
+                let value = declaration_value_text(&prop, value);
+                map.insert(prop, value);
             }
         }
     }
     map
+}
+
+/// A declaration holding a tree-counting function that the property's
+/// grammar rejects with an `<integer>` in its place (css-values-5 §9).
+/// Custom properties keep the function as tokens.
+fn tree_counting_declaration_invalid(prop: &str, value: &str) -> bool {
+    !prop.starts_with("--") && super::arbitrary_substitution::contains_tree_counting(value)
+        && !declaration_is_valid(prop, value)
 }
 
 /// Parse declarations, splitting into (normal, important) maps.
@@ -1822,28 +2849,98 @@ pub fn parse_declarations_important(block: &str) -> (Declarations, Declarations)
     let block = cleaned.as_ref();
     let mut normal = Declarations::new();
     let mut important = Declarations::new();
-    for decl in split_declarations(block) {
+    let declarations = split_declarations(block);
+    let last = declarations.len().saturating_sub(1);
+    for (index, decl) in declarations.into_iter().enumerate() {
         let decl = decl.trim_start();
         if decl.is_empty() {
+            continue;
+        }
+        // css-syntax-3 §5.4: a sheet that ends inside a string, function or
+        // block closes it at EOF, so the last declaration keeps its value
+        // (WPT `variable-reference-25…29/33/35`: `color: var(--a` at the end
+        // of a `<style>` is `var(--a)`).
+        let closed;
+        let decl = if index == last
+            && decl.bytes().any(|byte| matches!(byte, b'(' | b'[' | b'{' | b'"' | b'\''))
+            && let Some(value) = super::syntax::close_at_eof(decl)
+        {
+            closed = value;
+            closed.as_str()
+        } else { decl };
+        // css-syntax-3 §4.3.5/§4.3.6: a string broken by a newline or a
+        // `url(` broken by a quote or newline is a bad-string/bad-url token,
+        // and a declaration holding one is invalid (the value is trimmed
+        // below, which would otherwise turn `"⏎` at the end of a sheet into
+        // a string closed at EOF; WPT `variable-reference-32/34`).
+        if (decl.contains('\n') || decl.as_bytes().windows(4).any(|part| part.eq_ignore_ascii_case(b"url(")))
+            && super::syntax::has_bad_token(decl)
+        {
             continue;
         }
         if let Some((prop, raw_value)) = declaration_parts(decl) {
             let Some((value, is_important)) = strip_important_flag(raw_value) else {
                 continue;
             };
+            // css-variables-2 §2.3: a `var()` whose name is empty or whose
+            // name or fallback breaks the `<declaration-value>` grammar (a
+            // top-level `;` or `!`) makes the declaration invalid at parse
+            // time, so it drops instead of replacing an earlier value (WPT
+            // `variable-reference-07/08`, `variable-declaration-11…13`); the
+            // name itself is checked at computed-value time.
+            if super::syntax::find_function(value, "var").is_some()
+                && var_function_validity(value).is_err()
+            {
+                continue;
+            }
+            // css-values-5 §9: `sibling-index()`/`sibling-count()` are
+            // `<integer>`s, typed at parse time like any other value
+            // (`width: sibling-index()` drops as `width: 3` does).
+            if tree_counting_declaration_invalid(&prop, value) {
+                continue;
+            }
             if !prop.is_empty() && (!value.is_empty() || prop.starts_with("--")) {
+                let value = declaration_value_text(&prop, value);
                 if is_important {
-                    important.append_source(prop, value.to_string());
+                    important.append_source(prop, value);
                 } else {
-                    normal.append_source(prop, value.to_string());
+                    normal.append_source(prop, value);
                 }
             }
         }
     }
+    if block.len() >= 11 && block.as_bytes().windows(11).any(|part| part.eq_ignore_ascii_case(b"revert-rule")) {
+        normal.drop_shadowed_by_revert_rule();
+        important.drop_shadowed_by_revert_rule();
+    }
     (normal, important)
 }
 
-fn compile_counter_style_descriptors(rule: &mut CounterStyleRule) {
+/// `@counter-style` descriptors: like a declaration block, but an invalid
+/// value is dropped instead of replacing an earlier valid one
+/// (css-syntax-3 §5.4.4; WPT `descriptor-fallback-invalid`: `fallback: "*"`
+/// leaves the earlier `fallback: decimal-leading-zero`).
+pub(super) fn valid_counter_style_descriptors(block: &str, declarations: &Declarations) -> Declarations {
+    let cleaned = super::syntax::normalize_input(block);
+    let mut valid = Declarations::new();
+    for decl in split_declarations(cleaned.as_ref()) {
+        let Some((prop, raw_value)) = declaration_parts(decl.trim_start()) else { continue };
+        let Some((value, false)) = strip_important_flag(raw_value) else { continue };
+        let value = declaration_value_text(&prop, value);
+        if super::cssom_rules::counter_style_descriptor_valid(&prop, &value) {
+            valid.append_source(prop, value);
+        }
+    }
+    // Descriptors the validator does not know keep their last value.
+    for (name, value) in declarations {
+        if !super::cssom_rules::COUNTER_STYLE_DESCRIPTORS.contains(&name.as_str()) {
+            valid.append_source(name.clone(), value.clone());
+        }
+    }
+    valid
+}
+
+pub(super) fn compile_counter_style_descriptors(rule: &mut CounterStyleRule) {
     for (name, value) in &rule.declarations {
         match name.as_str() {
             "range" => {
@@ -1896,14 +2993,14 @@ pub(super) fn parse_counter_style_symbol(value: &str) -> Option<std::sync::Arc<C
     Some(std::sync::Arc::new(CounterSymbol::text(text)))
 }
 
-fn parse_counter_style_symbols(value: &str) -> Option<std::sync::Arc<[std::sync::Arc<CounterSymbol>]>> {
+pub(super) fn parse_counter_style_symbols(value: &str) -> Option<std::sync::Arc<[std::sync::Arc<CounterSymbol>]>> {
     let parts = super::syntax::split_component_tokens(value);
     if parts.is_empty() { return None; }
     let symbols: Option<Vec<_>> = parts.into_iter().map(parse_counter_style_symbol).collect();
     Some(symbols?.into())
 }
 
-fn parse_counter_style_negative(value: &str) -> Option<CounterStyleNegative> {
+pub(super) fn parse_counter_style_negative(value: &str) -> Option<CounterStyleNegative> {
     let parts = super::syntax::split_component_tokens(value);
     let (before, after) = match parts.as_slice() {
         [before] => (parse_counter_style_symbol(before)?, std::sync::Arc::new(CounterSymbol::text(""))),
@@ -1913,7 +3010,7 @@ fn parse_counter_style_negative(value: &str) -> Option<CounterStyleNegative> {
     Some(CounterStyleNegative { before, after })
 }
 
-fn parse_counter_style_weighted_symbol(value: &str) -> Option<(i64, std::sync::Arc<CounterSymbol>)> {
+pub(super) fn parse_counter_style_weighted_symbol(value: &str) -> Option<(i64, std::sync::Arc<CounterSymbol>)> {
     let parts = super::syntax::split_component_tokens(value);
     let [first, second] = parts.as_slice() else { return None };
     let (weight, symbol, integer) = if let Some(weight) = counter_style_integer(first) {
@@ -1924,7 +3021,7 @@ fn parse_counter_style_weighted_symbol(value: &str) -> Option<(i64, std::sync::A
     (weight >= 0 || super::calc::is_math_function(integer)).then_some((weight.max(0), symbol))
 }
 
-fn parse_counter_style_additive_symbols(value: &str) -> Option<std::sync::Arc<[(i64, std::sync::Arc<CounterSymbol>)]>> {
+pub(super) fn parse_counter_style_additive_symbols(value: &str) -> Option<std::sync::Arc<[(i64, std::sync::Arc<CounterSymbol>)]>> {
     let mut symbols = Vec::new();
     let mut start = 0;
     let mut previous = None;
@@ -1940,7 +3037,7 @@ fn parse_counter_style_additive_symbols(value: &str) -> Option<std::sync::Arc<[(
     Some(symbols.into())
 }
 
-fn parse_counter_style_range(value: &str) -> Option<CounterStyleRange> {
+pub(super) fn parse_counter_style_range(value: &str) -> Option<CounterStyleRange> {
     if super::syntax::keyword_token(value).is_some_and(|name| name.eq_ignore_ascii_case("auto")) {
         return Some(CounterStyleRange::Auto);
     }
@@ -1971,22 +3068,87 @@ fn counter_range_bound(value: &str, lower: bool) -> Option<i32> {
 
 fn counter_style_integer(value: &str) -> Option<i64> {
     if let Ok(integer) = value.parse::<i64>() { return Some(integer); }
-    if let Some(integer) = super::calc::parse_css_integer(value) { return Some(i64::from(integer)); }
+    if let Some(integer) = super::calc::parse_descriptor_integer(value) { return Some(i64::from(integer)); }
     let digits = value.strip_prefix('+').or_else(|| value.strip_prefix('-')).unwrap_or(value);
     (!digits.is_empty() && digits.bytes().all(|byte| byte.is_ascii_digit()))
         .then_some(if value.starts_with('-') { i64::MIN } else { i64::MAX })
 }
 
 /// Parse a single CSS selector string into a CssSelector.
+#[cfg(test)]
+mod view_transition_type_selector_tests {
+    use super::*;
+
+    #[test]
+    fn view_transition_pseudo_selectors_distinguish_user_actions_and_element_states() {
+        for pseudo in ["::view-transition", "::view-transition-new(root)",
+            "::view-transition-group-children(root)"]
+        {
+            for state in [":visited", ":enabled", ":disabled", ":checked", ":not(:visited)"] {
+                let selector = format!("{pseudo}{state}");
+                assert!(!parse_selector(&selector).valid, "{selector}");
+                assert!(!parse_selector_for_support(&selector).valid, "{selector}");
+            }
+            for state in [":hover", ":active", ":focus-visible", ":not(:focus)"] {
+                let selector = format!("{pseudo}{state}");
+                assert!(parse_selector(&selector).valid, "{selector}");
+                assert!(parse_selector_for_support(&selector).valid, "{selector}");
+            }
+        }
+        assert!(parse_selector("::view-transition-old(root):not(:only-child)").valid);
+        assert!(!parse_selector("::view-transition:only-child").valid);
+        assert!(parse_selector("a:visited").valid);
+        assert!(parse_selector("input:enabled").valid);
+    }
+
+    #[test]
+    fn transition_type_arguments_require_case_sensitive_custom_idents() {
+        for selector in [
+            ":active-view-transition-type(Foo, Bar)",
+            r":active-view-transition-type(/**/Foo, bar\,baz/**/)",
+            r":active-view-transition-type(\66 oo, -different)",
+        ] {
+            assert!(parse_selector(selector).valid, "{selector}");
+            assert!(parse_selector_for_support(selector).valid, "{selector}");
+        }
+        for selector in [
+            ":active-view-transition-type",
+            ":active-view-transition-type()",
+            ":active-view-transition-type(*)",
+            ":active-view-transition-type(foo,)",
+            ":active-view-transition-type(,foo)",
+            ":active-view-transition-type(foo bar)",
+            ":active-view-transition-type(foo, NoNe)",
+            ":active-view-transition-type(-UA-foo)",
+            r":active-view-transition-type(\6e one)",
+            r":active-view-transition-type(\2d uA-foo)",
+            ":active-view-transition-type(revert-layer)",
+            ":active-view-transition-type(default)",
+        ] {
+            assert!(!parse_selector(selector).valid, "{selector}");
+            assert!(!parse_selector_for_support(selector).valid, "{selector}");
+        }
+        let selector = parse_selector(r":active-view-transition-type(Foo, ba\72 )");
+        let serialized = crate::html::serializer::serialize_selector(&selector);
+        assert_eq!(serialized, ":active-view-transition-type(Foo, bar)");
+        assert_eq!(selector.specificity(), parse_selector(":active-view-transition").specificity());
+    }
+}
+
 pub fn parse_selector(s: &str) -> CssSelector {
-    parse_selector_impl(s, false, false, false)
+    parse_selector_with_namespaces(s, &NamespaceBindings::default())
+}
+
+pub(crate) fn parse_selector_with_namespaces(s: &str, namespaces: &NamespaceBindings) -> CssSelector {
+    parse_selector_impl(s, false, false, false, namespaces, false)
 }
 
 pub(super) fn parse_selector_for_support(s: &str) -> CssSelector {
-    parse_selector_impl(s, true, false, false)
+    parse_selector_impl(s, true, false, false, &NamespaceBindings::default(), false)
 }
 
-fn parse_selector_impl(s: &str, strict_support: bool, inside_has: bool, relative: bool) -> CssSelector {
+fn parse_selector_impl(s: &str, strict_support: bool, inside_has: bool, relative: bool,
+    namespaces: &NamespaceBindings, suppress_subject_default: bool) -> CssSelector {
     let normalized = super::syntax::normalize_input(s);
     let s = normalized.trim();
     let mut parts = Vec::new();
@@ -2030,13 +3192,14 @@ fn parse_selector_impl(s: &str, strict_support: bool, inside_has: bool, relative
                         skip_selector_trivia(&mut chars);
                         parts.push(SelectorPart::Combinator(Combinator::GeneralSibling));
                     }
-                    Some('|') => {
+                    Some('|') if chars.clone().nth(1) == Some('|') => {
                         chars.next();
                         if chars.peek() == Some(&'|') {
                             chars.next();
                             skip_selector_trivia(&mut chars);
                             parts.push(SelectorPart::Combinator(Combinator::Column));
-                            valid &= !strict_support; // Recognized, but no column-association matcher.
+                            // `:has()` searches have no column matcher.
+                            valid &= !(strict_support && inside_has);
                         } else {
                             valid = false;
                         }
@@ -2070,9 +3233,11 @@ fn parse_selector_impl(s: &str, strict_support: bool, inside_has: bool, relative
                     chars.next();
                     skip_selector_trivia(&mut chars);
                     parts.push(SelectorPart::Combinator(Combinator::Column));
-                    valid &= !strict_support;
+                    valid &= !(strict_support && inside_has);
                 } else {
-                    valid = false;
+                    valid &= parts.is_empty() || matches!(parts.last(), Some(SelectorPart::Combinator(_)));
+                    parts.push(SelectorPart::Namespace(NamespaceConstraint::None));
+                    valid &= read_type_local(&mut chars, &mut parts);
                 }
             }
             '#' => {
@@ -2085,7 +3250,7 @@ fn parse_selector_impl(s: &str, strict_support: bool, inside_has: bool, relative
                 chars.next();
                 valid &= starts_css_ident(&chars);
                 let cls = read_ident(&mut chars);
-                parts.push(SelectorPart::Class(cls));
+                parts.push(SelectorPart::Class(cls.into()));
             }
             ':' => {
                 chars.next();
@@ -2100,6 +3265,10 @@ fn parse_selector_impl(s: &str, strict_support: bool, inside_has: bool, relative
                 if !is_elem && name == "-webkit-any-link" && chars.peek() != Some(&'(') {
                     name = "any-link".into();
                 }
+                // HTML §4.16.3: `:-webkit-autofill` is a legacy alias of `:autofill`.
+                if !is_elem && name == "-webkit-autofill" && chars.peek() != Some(&'(') {
+                    name = "autofill".into();
+                }
                 // consume optional (...)
                 if chars.peek() == Some(&'(') {
                     // Collect balanced args (respecting nested parens)
@@ -2108,11 +3277,21 @@ fn parse_selector_impl(s: &str, strict_support: bool, inside_has: bool, relative
                         valid = false;
                         String::new()
                     });
-                    if is_elem && !matches!(name.as_str(), "slotted" | "part") {
+                    if is_elem && !matches!(name.as_str(), "slotted" | "part" | "highlight")
+                        && super::view_transition::functional_kind(&name).is_none() {
                         valid = false;
                     }
                     if !is_elem {
                         match name.as_str() {
+                            "active-view-transition-type" => {
+                                if let Some(types) = super::view_transition::type_selector_arguments(&args) {
+                                    let arguments = types.iter().map(|name|
+                                        super::syntax::serialize_identifier(name)).collect::<Vec<_>>().join(", ");
+                                    parts.push(SelectorPart::PseudoClass(format!("{name}({arguments})")));
+                                } else {
+                                    valid = false;
+                                }
+                            }
                             // `:not()` and `:has()` take a NON-forgiving list —
                             // one unrecognised branch invalidates the selector
                             // that contains them.
@@ -2124,7 +3303,7 @@ fn parse_selector_impl(s: &str, strict_support: bool, inside_has: bool, relative
                                 // as something far weaker than written.
                                 let selectors: Vec<CssSelector> = split_selectors(&args)
                                     .into_iter()
-                                    .map(|s| parse_real_selector(s, strict_support, inside_has))
+                                    .map(|s| parse_real_selector(s, strict_support, inside_has, namespaces, true))
                                     .collect();
                                 if selectors.is_empty() || selectors.iter().any(|s| !s.valid) {
                                     valid = false;
@@ -2150,7 +3329,7 @@ fn parse_selector_impl(s: &str, strict_support: bool, inside_has: bool, relative
                             "is" => {
                                 let selectors: Vec<CssSelector> = split_selectors(&args)
                                     .into_iter()
-                                    .map(|s| parse_real_selector(s, strict_support, inside_has))
+                                    .map(|s| parse_real_selector(s, strict_support, inside_has, namespaces, true))
                                     .filter(|s| s.valid || strict_support)
                                     .collect();
                                 if strict_support && (selectors.is_empty() || selectors.iter().any(|s| !s.valid))
@@ -2162,7 +3341,7 @@ fn parse_selector_impl(s: &str, strict_support: bool, inside_has: bool, relative
                             "where" => {
                                 let selectors: Vec<CssSelector> = split_selectors(&args)
                                     .into_iter()
-                                    .map(|s| parse_real_selector(s, strict_support, inside_has))
+                                    .map(|s| parse_real_selector(s, strict_support, inside_has, namespaces, true))
                                     .filter(|s| s.valid || strict_support)
                                     .collect();
                                 if strict_support && (selectors.is_empty() || selectors.iter().any(|s| !s.valid))
@@ -2180,7 +3359,7 @@ fn parse_selector_impl(s: &str, strict_support: bool, inside_has: bool, relative
                                 // "has an h1 that contains an h2".
                                 let selectors: Vec<CssSelector> = split_selectors(&args)
                                     .into_iter()
-                                    .map(|s| parse_selector_impl(s, strict_support, true, true))
+                                    .map(|s| parse_selector_impl(s, strict_support, true, true, namespaces, false))
                                     .collect();
                                 if selectors.is_empty() || selectors.iter().any(|s| !s.valid) {
                                     valid = false;
@@ -2204,7 +3383,7 @@ fn parse_selector_impl(s: &str, strict_support: bool, inside_has: bool, relative
                             "nth-child" | "nth-last-child" => {
                                 if let Some((formula, filter)) = super::matching::split_nth_of(&args) {
                                     let selectors: Vec<_> = split_selectors(filter).into_iter()
-                                        .map(|source| parse_real_selector(source, strict_support, inside_has)).collect();
+                                        .map(|source| parse_real_selector(source, strict_support, inside_has, namespaces, false)).collect();
                                     valid &= !selectors.is_empty() && selectors.iter().all(|selector|
                                         selector.valid && !selector.parts.iter().any(|part|
                                             matches!(part, SelectorPart::PseudoElement(_))));
@@ -2223,17 +3402,31 @@ fn parse_selector_impl(s: &str, strict_support: bool, inside_has: bool, relative
                             }
                             _ => {
                                 let mut args = args;
-                                if matches!(name.as_str(), "host" | "host-context") {
+                                if matches!(name.as_str(), "host" | "host-context" | "has-slotted") {
                                     let selectors: Vec<_> = split_selectors(&args).into_iter()
-                                        .map(|source| parse_real_selector(source, strict_support, inside_has))
+                                        .map(|source| parse_real_selector(source, strict_support, inside_has, namespaces, false))
                                         .collect();
-                                    valid &= selectors.len() == 1 && selectors.iter().all(|selector|
-                                        selector.valid && !selector.parts.iter().any(|part|
-                                            matches!(part, SelectorPart::Combinator(_))));
+                                    // `:has-slotted()` takes a selector list
+                                    // (css-scoping-1 §3.3) whose selectors may
+                                    // chain light-tree siblings (`div + div`,
+                                    // not `div > span`: WPT
+                                    // `parse-has-slotted.tentative`); the host
+                                    // forms one compound.
+                                    let has_slotted = name == "has-slotted";
+                                    valid &= (has_slotted || selectors.len() == 1)
+                                        && !selectors.is_empty() && selectors.iter().all(|selector|
+                                        selector.valid && !selector.parts.iter().any(|part| match part {
+                                            SelectorPart::Combinator(Combinator::AdjacentSibling | Combinator::GeneralSibling) => !has_slotted,
+                                            SelectorPart::Combinator(_) => true,
+                                            _ => false,
+                                        }));
                                     // These arguments are reparsed by the matcher; retain the
                                     // forgiving-list pruning performed in the enclosing context.
-                                    args = selectors.iter().map(crate::html::serializer::serialize_selector)
-                                        .collect::<Vec<_>>().join(", ");
+                                    args = selectors.iter().map(|selector| if has_slotted {
+                                        crate::html::serializer::serialize_selector(selector)
+                                    } else {
+                                        host_argument_text(selector)
+                                    }).collect::<Vec<_>>().join(", ");
                                 } else if name == "dir" {
                                     if let Some(direction) = super::syntax::keyword_token(&args) {
                                         args = direction.into_owned();
@@ -2243,7 +3436,7 @@ fn parse_selector_impl(s: &str, strict_support: bool, inside_has: bool, relative
                                         valid = false;
                                     }
                                 }
-                                if !matches!(name.as_str(), "lang" | "dir" | "host" | "host-context")
+                                if !matches!(name.as_str(), "lang" | "dir" | "host" | "host-context" | "has-slotted")
                                     || (name == "lang" && !super::language::valid_arguments(&args))
                                     || (matches!(name.as_str(), "nth-child" | "nth-last-child" | "nth-of-type" | "nth-last-of-type")
                                         && !super::matching::nth_arguments_valid(&name, &args, strict_support))
@@ -2254,11 +3447,18 @@ fn parse_selector_impl(s: &str, strict_support: bool, inside_has: bool, relative
                                 parts.push(SelectorPart::PseudoClass(full_name));
                             }
                         }
+                    } else if name == "highlight" {
+                        // `::highlight(<custom-ident>)` (CSS Custom Highlight API §3.1).
+                        valid &= !inside_has && (args.trim() == "*" || super::syntax::keyword_token(&args).is_some());
+                        parts.push(SelectorPart::PseudoElement(format!("highlight({args})")));
+                    } else if super::view_transition::functional_kind(&name).is_some() {
+                        valid &= !inside_has && super::view_transition::valid_argument(&args, strict_support);
+                        parts.push(SelectorPart::PseudoElement(format!("{name}({args})")));
                     } else if name == "part" {
                         valid &= !strict_support && part_arguments_valid(&args);
                         parts.push(SelectorPart::PseudoElement(format!("part({args})")));
                     } else {
-                        let argument = parse_real_selector(&args, strict_support, inside_has);
+                        let argument = parse_real_selector(&args, strict_support, inside_has, namespaces, false);
                         valid &= name == "slotted" && argument.valid
                             && !argument.parts.iter().any(|part| matches!(part, SelectorPart::Combinator(_)))
                             && split_selectors(&args).len() == 1;
@@ -2267,7 +3467,8 @@ fn parse_selector_impl(s: &str, strict_support: bool, inside_has: bool, relative
                     }
                 } else if is_elem || matches!(name.as_str(), "before" | "after" | "first-line" | "first-letter") {
                     valid &= !inside_has;
-                    if simple_pseudo_element(&name).is_none() && name != "-webkit-scrollbar" {
+                    if simple_pseudo_element(&name).is_none() && name != "-webkit-scrollbar"
+                        && !(is_elem && matches!(name.as_str(), "target-text" | "view-transition")) {
                         valid = false;
                     }
                     parts.push(SelectorPart::PseudoElement(name));
@@ -2321,29 +3522,33 @@ fn parse_selector_impl(s: &str, strict_support: bool, inside_has: bool, relative
                 if !closed || quote.is_some() {
                     valid = false;
                 }
-                if let Some((name, op, value, case_sensitive)) = parse_attr_selector(&attr_str) {
-                    parts.push(SelectorPart::Attribute { name, op, value, case_sensitive });
+                if let Some((namespace, name, op, value, case_sensitive)) = parse_attr_selector(&attr_str, namespaces) {
+                    parts.push(SelectorPart::Attribute { namespace, name, op, value, case_sensitive });
                 } else {
                     valid = false;
                 }
+            }
+            // css-nesting-1 §3.1: a nesting selector that is not inside a
+            // style rule (the top level of a sheet, a `selector()` feature
+            // query) is equivalent to `:scope`. Nested rules expand `&`
+            // textually before their selectors are parsed, so only those
+            // reach here.
+            '&' => {
+                chars.next();
+                parts.push(SelectorPart::PseudoClass("scope".to_string()));
             }
             '*' => {
                 chars.next();
                 valid &=
                     parts.is_empty() || matches!(parts.last(), Some(SelectorPart::Combinator(_)));
-                // Any-namespace type selectors have exactly the existing tag
-                // matcher's semantics. Other namespace constraints do not.
                 if chars.peek() == Some(&'|') && chars.clone().nth(1) != Some('|') {
                     chars.next();
-                    if chars.peek() == Some(&'*') {
-                        chars.next();
-                        parts.push(SelectorPart::Universal);
-                    } else {
-                        valid &= starts_css_ident(&chars);
-                        let tag = read_ident(&mut chars);
-                        parts.push(SelectorPart::Tag(tag.to_ascii_lowercase()));
-                    }
+                    parts.push(SelectorPart::Namespace(NamespaceConstraint::Any));
+                    valid &= read_type_local(&mut chars, &mut parts);
                 } else {
+                    if let Some(namespace) = &namespaces.default {
+                        parts.push(SelectorPart::Namespace(namespace.clone()));
+                    }
                     parts.push(SelectorPart::Universal);
                 }
             }
@@ -2353,7 +3558,18 @@ fn parse_selector_impl(s: &str, strict_support: bool, inside_has: bool, relative
                 if !tag.is_empty() {
                     valid &= parts.is_empty()
                         || matches!(parts.last(), Some(SelectorPart::Combinator(_)));
-                    parts.push(SelectorPart::Tag(tag.to_ascii_lowercase()));
+                    if chars.peek() == Some(&'|') && chars.clone().nth(1) != Some('|') {
+                        chars.next();
+                        if let Some(namespace) = namespaces.resolve(&tag) {
+                            parts.push(SelectorPart::Namespace(namespace));
+                        } else { valid = false; }
+                        valid &= read_type_local(&mut chars, &mut parts);
+                    } else {
+                        if let Some(namespace) = &namespaces.default {
+                            parts.push(SelectorPart::Namespace(namespace.clone()));
+                        }
+                        parts.push(SelectorPart::Tag(tag));
+                    }
                 } else {
                     chars.next(); // skip unknown
                 }
@@ -2368,13 +3584,121 @@ fn parse_selector_impl(s: &str, strict_support: bool, inside_has: bool, relative
     if let Some(index) = parts.iter().position(|part| matches!(part, SelectorPart::PseudoElement(_))) {
         // The current pseudo rule representation cannot match descendants or
         // additional compound selectors following a pseudo-element.
-        valid &= parts[index + 1..].iter().all(|part| matches!(part, SelectorPart::PseudoClass(_)));
+        // `::part()` may be followed by one further pseudo-element of the
+        // part's own (css-shadow-parts-1 §4.2), but not another `::part()`.
+        let after_part = matches!(&parts[index], SelectorPart::PseudoElement(name) if name.starts_with("part("));
+        // css-scoping-1 §3.2.2: `::slotted()` may be followed by one
+        // tree-abiding pseudo-element (`::slotted(*)::placeholder`).
+        let after_slotted = matches!(&parts[index], SelectorPart::PseudoElement(name) if name.starts_with("slotted("));
+        // css-pseudo-4 §4: `::before` and `::after` take a `::marker` of
+        // their own (`::before::marker`).
+        let before_after = matches!(&parts[index], SelectorPart::PseudoElement(name)
+            if matches!(name.as_str(), "before" | "after"));
+        // css-pseudo-4 §11 (element-backed pseudo-elements): `::details-content`
+        // takes the tree-abiding `::before`/`::after` and the typographic
+        // `::first-letter`/`::first-line` of its own box, but not `::part()`
+        // (WPT css-conditional/js/CSS-supports-details-content-pseudo-parsing).
+        let details_content = matches!(&parts[index], SelectorPart::PseudoElement(name) if name == "details-content");
+        let mut trailing = 0;
+        // Selectors-4 §3.6.3 / css-shadow-parts-1 §4.2: tree-structural
+        // pseudo-classes and the shadow-scoping `:host`, `:host-context()`
+        // and `:scope` never follow a pseudo-element (Chrome 155 agrees,
+        // including after `::slotted()` and `::part()`). Chrome also rejects
+        // user-action pseudo-classes such as `::before:hover`, which the spec
+        // allows; those stay valid here.
+        use super::view_transition::{VtPseudo, functional_kind};
+        let view_transition = match &parts[index] {
+            SelectorPart::PseudoElement(name) if name == "view-transition" => Some(VtPseudo::Root),
+            SelectorPart::PseudoElement(name) => name.split('(').next().and_then(functional_kind),
+            _ => None,
+        };
+        // Selectors-4 §3.6.3, one rule for what may follow a pseudo-element:
+        // pseudo-classes other than the tree-structural and shadow-scoping
+        // ones (the named view transition pseudo-elements also take
+        // `:only-child`), and the logical combinations `:is()`, `:where()`
+        // and `:not()` whose arguments hold only such pseudo-classes (WPT
+        // css-shadow `part/interaction-with-nested-pseudo-class`:
+        // `::part(x):is(:focus)`).
+        fn allowed_after_pseudo_element(part: &SelectorPart, view_transition: Option<VtPseudo>) -> bool {
+            let arguments = |selector: &CssSelector| selector.valid && !selector.parts.is_empty()
+                && selector.parts.iter().all(|part| allowed_after_pseudo_element(part, view_transition));
+            match part {
+                // Selectors 4 §3.6.3 permits user-action states on pseudos.
+                // View Transitions 2 §5.1 also allows :only-child on descendants.
+                SelectorPart::PseudoClass(name) if view_transition.is_some() => {
+                    matches!(name.as_str(), "hover" | "active" | "focus" | "focus-visible" | "focus-within")
+                        || (view_transition != Some(VtPseudo::Root) && name == "only-child")
+                }
+                SelectorPart::PseudoClass(name) => !matches!(name.split('(').next().unwrap_or(name),
+                    "root" | "empty" | "first-child" | "last-child" | "only-child" | "first-of-type"
+                    | "last-of-type" | "only-of-type" | "nth-child" | "nth-last-child" | "nth-of-type"
+                    | "nth-last-of-type" | "nth-col" | "nth-last-col" | "host" | "host-context" | "scope"),
+                SelectorPart::Is(list) | SelectorPart::Where(list) => !list.is_empty() && list.iter().all(arguments),
+                SelectorPart::Not(inner) => arguments(inner),
+                _ => false,
+            }
+        }
+        valid &= parts[index + 1..].iter().all(|part| match part {
+            SelectorPart::PseudoClass(_) | SelectorPart::Is(_) | SelectorPart::Where(_) | SelectorPart::Not(_) =>
+                allowed_after_pseudo_element(part, view_transition),
+            SelectorPart::PseudoElement(name) if after_part && !name.starts_with("part(") => {
+                trailing += 1;
+                trailing == 1
+            }
+            SelectorPart::PseudoElement(name) if after_slotted && matches!(name.as_str(),
+                "before" | "after" | "marker" | "placeholder" | "file-selector-button" | "details-content") => {
+                trailing += 1;
+                trailing == 1
+            }
+            SelectorPart::PseudoElement(name) if before_after && name == "marker" => {
+                trailing += 1;
+                trailing == 1
+            }
+            SelectorPart::PseudoElement(name) if details_content
+                && nested_details_content_pseudo_name(name).is_some() => {
+                trailing += 1;
+                trailing == 1
+            }
+            _ => false,
+        });
+    }
+    // A default namespace also constrains an omitted universal, except the
+    // subject compound inside :is(), :where() and :not() (Selectors 4).
+    if let Some(namespace) = &namespaces.default {
+        let mut start = 0;
+        let mut insertions = Vec::new();
+        for end in 0..=parts.len() {
+            if end == parts.len() || matches!(parts[end], SelectorPart::Combinator(_)) {
+                if start < end && !(suppress_subject_default && end == parts.len())
+                    && !parts[start..end].iter().any(|part| matches!(part,
+                        SelectorPart::Namespace(_) | SelectorPart::Tag(_) | SelectorPart::Universal))
+                { insertions.push(start); }
+                start = end + 1;
+            }
+        }
+        for index in insertions.into_iter().rev() {
+            parts.insert(index, SelectorPart::Namespace(namespace.clone()));
+        }
     }
     CssSelector::new_checked(parts, valid)
 }
 
-fn parse_real_selector(s: &str, strict_support: bool, inside_has: bool) -> CssSelector {
-    let mut selector = parse_selector_impl(s, strict_support, inside_has, false);
+fn read_type_local(chars: &mut std::iter::Peekable<std::str::Chars>, parts: &mut Vec<SelectorPart>) -> bool {
+    if chars.peek() == Some(&'*') {
+        chars.next();
+        parts.push(SelectorPart::Universal);
+        true
+    } else {
+        let valid = starts_css_ident(chars);
+        let name = read_ident(chars);
+        if !name.is_empty() { parts.push(SelectorPart::Tag(name)); }
+        valid
+    }
+}
+
+fn parse_real_selector(s: &str, strict_support: bool, inside_has: bool,
+    namespaces: &NamespaceBindings, suppress_subject_default: bool) -> CssSelector {
+    let mut selector = parse_selector_impl(s, strict_support, inside_has, false, namespaces, suppress_subject_default);
     selector.valid &= !selector.parts.iter().any(|part| matches!(part, SelectorPart::PseudoElement(_)));
     selector
 }
@@ -2530,18 +3854,28 @@ fn read_balanced_parens(chars: &mut std::iter::Peekable<std::str::Chars>) -> Opt
     None
 }
 
-fn parse_attr_selector(source: &str) -> Option<(String, AttrOp, String, Option<bool>)> {
+fn parse_attr_selector(source: &str, namespaces: &NamespaceBindings)
+    -> Option<(NamespaceConstraint, String, AttrOp, String, Option<bool>)> {
     let skip_trivia = |s: &str| super::syntax::trivia_prefix(s).0;
     let source = &source[skip_trivia(source)..];
-    // Unqualified attribute names already mean no namespace (Selectors 4
-    // section 6.3.3); the explicit empty prefix is the same operation.
-    let source = source.strip_prefix('|').unwrap_or(source);
+    let (namespace, source) = if let Some(source) = source.strip_prefix("*|") {
+        (NamespaceConstraint::Any, source)
+    } else if let Some(source) = source.strip_prefix('|') {
+        (NamespaceConstraint::None, source)
+    } else {
+        let (prefix, end, function) = super::syntax::name_token(source)?;
+        if function { return None; }
+        let rest = &source[end..];
+        if rest.starts_with('|') && !rest.starts_with("|=") {
+            (namespaces.resolve(&prefix)?, &rest[1..])
+        } else { (NamespaceConstraint::None, source) }
+    };
     let (name, end, function) = super::syntax::name_token(source)?;
     if function { return None; }
     let mut rest = &source[end..];
     rest = &rest[skip_trivia(rest)..];
     if rest.is_empty() {
-        return Some((name.into_owned(), AttrOp::Exists, String::new(), None));
+        return Some((namespace, name.into_owned(), AttrOp::Exists, String::new(), None));
     }
     let op = match rest.as_bytes().first()? {
         b'=' => AttrOp::Eq,
@@ -2574,7 +3908,7 @@ fn parse_attr_selector(source: &str) -> Option<(String, AttrOp, String, Option<b
         else if flag.eq_ignore_ascii_case("s") { Some(true) }
         else { return None; }
     };
-    Some((name.into_owned(), op, value.into_owned(), case_sensitive))
+    Some((namespace, name.into_owned(), op, value.into_owned(), case_sensitive))
 }
 
 thread_local! {
@@ -2597,7 +3931,7 @@ fn next_anonymous_layer_name() -> String {
     LAYER_ORDER.with(|l| format!("__webcore_anonymous_layer_{}", l.borrow().len()))
 }
 
-fn qualify_layer_name(parent_layer: &str, name: &str) -> String {
+pub(crate) fn qualify_layer_name(parent_layer: &str, name: &str) -> String {
     let name = name.trim();
     if parent_layer.is_empty() || name.is_empty() {
         name.to_string()
@@ -2635,23 +3969,24 @@ mod conditional_selector_follow_up_tests {
 
     #[test]
     fn conditional_selector_follow_up_namespace_subset() {
-        for source in ["*|p", "*|*", "*|p[|data-kind='yes' i]", ":is(*|p, [|title])"] {
+        for source in ["*|p", "*|*", "|p", "|*", "[*|href]", "*|p[|data-kind='yes' i]", ":is(*|p, [|title])"] {
             assert!(parse_selector(source).valid, "{source}");
             assert!(supports_condition_matches(&format!("selector({source})")), "{source}");
         }
-        for source in ["svg|rect", "|p", "|*", "[svg|href]", "[*|href]", "*|", "*| p", "[| title]"] {
+        for source in ["svg|rect", "[svg|href]", "*|", "*| p", "[| title]"] {
             assert!(!parse_selector(source).valid, "{source}");
             assert!(!supports_condition_matches(&format!("selector({source})")), "{source}");
         }
         let rules = parse_stylesheet("@namespace s url(http://www.w3.org/2000/svg); @supports selector(s|rect) { .bad { color:red } } @supports selector(*|p) { .good { color:green } }").unwrap();
-        assert_eq!(rules.len(), 1);
-        assert_eq!(rules[0].original_selector, ".good");
+        assert_eq!(rules.len(), 2);
+        assert_eq!(rules[0].original_selector, ".bad");
+        assert_eq!(rules[1].original_selector, ".good");
     }
 
     #[test]
     fn conditional_selector_follow_up_namespace_token_boundaries() {
         for source in [
-            "* /**/|p", "*| /**/p", "[| /**/title]", "[* /**/|title]",
+            "*| /**/p", "[| /**/title]", "[* /**/|title]",
             "*|p|q", "*|.probe", "*|#probe", "[|*]", "[|title|other]",
             r"\2a|p", r"[\2a|title]",
         ] {
@@ -2667,11 +4002,16 @@ mod conditional_selector_follow_up_tests {
             assert_eq!(parse_selector(source).valid, expected, "{source}");
             assert_eq!(supports_condition_matches(&format!("selector({source})")), expected, "{source}");
         }
+        // Whitespace before `|` is a descendant combinator: `*` then the no-namespace `|p`.
+        let descendant = parse_selector("* /**/|p");
+        assert!(descendant.valid);
+        assert_eq!(descendant.specificity(), 1);
+        assert!(supports_condition_matches("selector(* /**/|p)"));
     }
 
     #[test]
     fn conditional_selector_follow_up_namespace_forgiving_lists() {
-        for unsupported in ["s|p", "|p", "[*|title]", "[s|title]"] {
+        for unsupported in ["s|p", "[s|title]"] {
             let source = format!(":is(.probe, {unsupported})");
             let selector = parse_selector(&source);
             assert!(selector.valid, "{source}");
@@ -2694,23 +4034,24 @@ mod conditional_selector_follow_up_tests {
                 */**/|/**/p[|/**/\74 itle] { color:green; }
             }
             @supports selector(*| p) { .probe { color:blue; } }
-            @supports selector([*|title]) { .probe { color:blue; } }
+            @supports selector([missing|title]) { .probe { color:blue; } }
             .probe:is(.probe, s|p) { background-color:yellow; }
             @supports selector(:is(.probe,s|p)) { .probe { color:blue; } }
             </style><p id=probe class=probe title=ok>Probe</p>"#), 400.0, 300.0);
         frame.update_frame();
         let id = frame.doc.get_element_by_id("probe").unwrap();
         let node = frame.doc.find_webcore(id).unwrap();
-        assert_eq!(node.style.color, Color::rgb(0, 128, 0));
-        assert_eq!(node.style.background_color, Color::rgb(255, 255, 0));
+        assert_eq!(node.style.text.color, Color::rgb(0, 128, 0));
+        assert_eq!(node.style.background.background_color, Color::rgb(255, 255, 0));
         assert_eq!(frame.doc.query_selector_all(r"*/**/|/**/p[|/**/\74 itle]"), vec![id]);
     }
 
     #[test]
-    fn recognized_inert_selectors_preserve_rules_without_claiming_support() {
+    fn recognized_part_and_column_selectors_preserve_rules_and_claim_support() {
         for source in ["col || td", "col||td", "x-card::part(button)", "::part(button label)"] {
             assert!(parse_selector(source).valid, "{source}");
-            assert!(!supports_condition_matches(&format!("selector({source})")), "{source}");
+            // `::part()` and the column combinator are implemented and supported.
+            assert!(supports_condition_matches(&format!("selector({source})")), "{source}");
             let rules = parse_stylesheet(&format!(".plain, {source} {{ color: red }}")).unwrap();
             assert_eq!(rules.len(), 2, "recognized syntax must not invalidate the selector list: {source}");
             if source.contains("::part") {
@@ -2730,8 +4071,8 @@ mod conditional_selector_follow_up_tests {
         let mut root = WebCore::new("x-card");
         root.children.push(WebCore::new("td"));
         apply_cascade(&mut root, &sheet, None, 16.0);
-        assert_ne!(root.style.color, Color::rgb(255, 0, 0));
-        assert_ne!(root.children[0].style.color, Color::rgb(255, 0, 0));
+        assert_ne!(root.style.text.color, Color::rgb(255, 0, 0));
+        assert_ne!(root.children[0].style.text.color, Color::rgb(255, 0, 0));
     }
 
     #[test]
@@ -2769,12 +4110,12 @@ mod conditional_selector_follow_up_tests {
                 apply_cascade(&mut root, &sheet, None, 16.0);
                 let icon = &root.children[0];
                 let before = icon.style.before_style.as_ref().expect("matched pseudo style");
-                assert_eq!(before.display, Display::InlineBlock, "{colons} filler={filler}");
-                assert_eq!(before.font_family, "glyphs");
+                assert_eq!(before.box_.display, Display::InlineBlock, "{colons} filler={filler}");
+                assert_eq!(before.font.font_family, "glyphs");
                 let generated = icon.children.iter().find(|child| child.tag == "::before")
                     .expect("atomic inline pseudo must materialize");
                 assert_eq!(generated.text, "\u{e87a}");
-                assert_eq!(generated.style.width, CssLength::Em(1.0));
+                assert_eq!(generated.style.box_.width, CssLength::Em(1.0));
             }
         }
     }
@@ -2820,7 +4161,7 @@ mod conditional_selector_follow_up_tests {
 
     #[test]
     fn conditional_selector_follow_up_forgiving_vs_strict() {
-        for branch in ["svg|rect", "[*|href]", ":hover(foo)", ":state(active)", "::before", "> p"] {
+        for branch in ["svg|rect", "[unknown|href]", ":hover(foo)", ":state(active)", "::before", "> p"] {
             for function in ["is", "where"] {
                 let source = format!(":{function}(.good, {branch})");
                 let selector = parse_selector(&source);
@@ -2858,9 +4199,9 @@ mod conditional_selector_follow_up_tests {
         frame.update_frame();
         let id = frame.doc.get_element_by_id("sample").unwrap();
         let node = frame.doc.find_webcore(id).unwrap();
-        assert_eq!(node.style.color, Color::rgb(0, 128, 0));
-        assert_eq!(node.style.background_color, Color::rgb(255, 255, 0));
-        assert_eq!(node.style.border_top_color, Color::rgb(255, 0, 0));
+        assert_eq!(node.style.text.color, Color::rgb(0, 128, 0));
+        assert_eq!(node.style.background.background_color, Color::rgb(255, 255, 0));
+        assert_eq!(node.style.border.border_top_color, Color::rgb(255, 0, 0));
         assert_eq!(frame.doc.query_selector_all(r#"*|p[|title]:dir(\72 tl):is([title=")"] )"#), vec![id]);
     }
 
@@ -2891,7 +4232,7 @@ mod conditional_selector_follow_up_tests {
             </style><p id=probe class=probe dir=rtl>Probe</p>"#), 400.0, 300.0);
         frame.update_frame();
         let id = frame.doc.get_element_by_id("probe").unwrap();
-        assert_eq!(frame.doc.find_webcore(id).unwrap().style.color, Color::rgb(0, 128, 0));
+        assert_eq!(frame.doc.find_webcore(id).unwrap().style.text.color, Color::rgb(0, 128, 0));
         assert!(frame.doc.query_selector_all(":dir(sideways)").is_empty());
         assert_eq!(frame.doc.query_selector_all(".probe:not(:dir(sideways))"), vec![id]);
     }
@@ -2907,9 +4248,10 @@ mod conditional_selector_follow_up_tests {
         let mut host = WebCore::new("x-panel");
         host.attributes.insert("id", "host");
         host.attributes.insert("class", "active");
-        super::super::ua_sheet::apply_host_rules(&mut host, &sheet, &HashMap::new(), &[]);
-        assert_eq!(host.style.color, Color::rgb(0, 128, 0));
-        assert_eq!(host.style.background_color, Color::rgb(0, 128, 0));
+        super::super::ua_sheet::apply_host_rules(&mut host, &sheet, &Stylesheet::default(),
+            &crate::types::var_map::VarMap::new(), &[], 0, 1, 400.0, 300.0, &|_| false);
+        assert_eq!(host.style.text.color, Color::rgb(0, 128, 0));
+        assert_eq!(host.style.background.background_color, Color::rgb(0, 128, 0));
     }
 
     #[test]
@@ -2928,9 +4270,9 @@ mod conditional_selector_follow_up_tests {
         assigned.attributes.insert("id", "assigned");
         assigned.attributes.insert("class", "active");
         assigned.data.insert(crate::types::PROJECTED_SLOT_MARKER.into(), "1".into());
-        super::super::cascade::apply_slotted_rules_to_projected(&mut assigned, Some(&slot),
+        super::super::cascade::apply_slotted_rules_to_projected(&mut assigned, Some(&slot), &[],
             &sheet, None, 400.0, 300.0, &mut Vec::new());
-        assert_eq!(assigned.style.color, Color::rgb(0, 128, 0));
+        assert_eq!(assigned.style.text.color, Color::rgb(0, 128, 0));
     }
 
     #[test]
@@ -2941,7 +4283,7 @@ mod conditional_selector_follow_up_tests {
             </style><p id=probe>Probe</p>"#), 400.0, 300.0);
         frame.update_frame();
         let id = frame.doc.get_element_by_id("probe").unwrap();
-        assert_eq!(frame.doc.find_webcore(id).unwrap().style.color, Color::rgb(0, 128, 0));
+        assert_eq!(frame.doc.find_webcore(id).unwrap().style.text.color, Color::rgb(0, 128, 0));
     }
 
     #[test]

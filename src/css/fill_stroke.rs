@@ -13,6 +13,7 @@ use crate::types::ComputedStyle;
 pub(crate) enum Target { Fill, Stroke }
 
 impl Target {
+    #[cfg(test)]
     pub(crate) fn initial_color(self) -> PaintColor {
         match self {
             Self::Fill => PaintColor::CurrentColor,
@@ -26,11 +27,21 @@ impl Target {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub(crate) enum PaintColor { CurrentColor, Color(Color) }
+pub(crate) enum PaintColor {
+    CurrentColor,
+    Color(Color),
+    /// An SVG paint shorthand's explicit `none`. Its color longhand
+    /// still resolves to transparent for ordinary CSS color consumers.
+    None,
+}
 
 impl PaintColor {
     pub(crate) fn resolve(self, current: Color) -> Color {
-        match self { Self::CurrentColor => current, Self::Color(color) => color }
+        match self {
+            Self::CurrentColor => current,
+            Self::Color(color) => color,
+            Self::None => Color::TRANSPARENT,
+        }
     }
 }
 
@@ -302,7 +313,7 @@ pub(crate) struct ComputedPaint {
 }
 
 #[derive(Clone, Debug, PartialEq)]
-struct PaintOwner {
+pub(crate) struct PaintOwner {
     font: crate::layout::inline_layout::FontRelativeSelection,
     font_px: f32,
     root_font_px: f32,
@@ -310,6 +321,41 @@ struct PaintOwner {
     query: [Option<f32>; 4],
     fallback_vertical: bool,
     axes: crate::types::ViewportAxes,
+}
+
+impl PaintOwner {
+    pub(crate) fn capture(style: &ComputedStyle, font_px: f32, root_font_px: f32,
+        viewport: [f32; 2], query: crate::types::QueryContainerSizes) -> Self {
+        Self { font: crate::layout::inline_layout::FontRelativeSelection::capture(style),
+            font_px, root_font_px, viewport,
+            query: [query.width, query.height, query.inline, query.block],
+            fallback_vertical: query.fallback_vertical,
+            axes: crate::types::ViewportAxes::from(style.text.writing_mode) }
+    }
+
+    pub(crate) fn viewport(&self) -> [f32; 2] { self.viewport }
+
+    pub(crate) fn retained_heap_bytes(&self, seen: &mut std::collections::HashSet<usize>) -> usize {
+        self.font.retained_heap_bytes(seen)
+    }
+
+    pub(crate) fn computed_length(&self, source: &CssLength, fonts: Option<&mut cosmic_text::FontSystem>,
+        root: crate::types::FontRelativeRatios, viewport: [f32; 2], allow_fallback: bool) -> Option<CssLength> {
+        let metrics = match fonts {
+            Some(fonts) if source.has_font_relative() => self.font.metrics(fonts, root),
+            _ => crate::types::FontRelativeMetrics { root, ..Default::default() },
+        };
+        if !allow_fallback && check_metric(source, &metrics).is_err() { return None; }
+        let query = crate::types::QueryContainerSizes {
+            width: self.query[0], height: self.query[1], inline: self.query[2], block: self.query[3],
+            fallback_vertical: self.fallback_vertical,
+        };
+        let mut computed = source.clone();
+        super::calc::compute_owner_length_percentage(&mut computed, &|length|
+            length.resolve_font_query_vp_in(self.font_px, 0.0, self.root_font_px,
+                viewport[0], viewport[1], query, &metrics, self.axes));
+        Some(computed)
+    }
 }
 
 #[derive(Debug)]
@@ -389,9 +435,15 @@ pub(crate) fn legacy_value_valid(id: PropertyId, source: &str) -> bool {
             let tokens = super::syntax::split_component_tokens(source);
             match tokens.as_slice() {
                 [one] => parse_color(one).is_some() || matches!(parse_source(one),
-                    Some(PaintSource::None | PaintSource::Url(_))),
-                [image, color] => matches!(parse_source(image), Some(PaintSource::Url(_)))
-                    && parse_color(color).is_some(),
+                    Some(PaintSource::None | PaintSource::Url(_)))
+                    // SVG 2 §13.4; `svg/paint.rs` resolves them.
+                    || super::syntax::keyword_eq(one, "context-fill")
+                    || super::syntax::keyword_eq(one, "context-stroke"),
+                // SVG 2 §13.2 `<paint>`: `<url> [none | <color>]?`; a `none`
+                // fallback paints nothing when the reference is invalid
+                // (WPT svg/pservers `fill-fallback-none-2`/`-3`).
+                [image, fallback] => matches!(parse_source(image), Some(PaintSource::Url(_)))
+                    && (parse_color(fallback).is_some() || super::syntax::keyword_eq(fallback, "none")),
                 _ => false,
             }
         }
@@ -467,9 +519,11 @@ pub(crate) fn prepare(id: PropertyId, source: &str) -> Option<Arc<PreparedPaint>
     let mut assignments = Vec::new();
     if let Some(Declaration::Shorthand(target, paint)) = parsed {
         let ids = def.longhands;
-        let colors = if target == Target::Fill {
-            Arc::from([paint.layers.last().unwrap().color])
-        } else { paint.layers.iter().map(|layer| layer.color).collect::<Vec<_>>().into() };
+        let colors = match target {
+            _ if super::syntax::keyword_eq(source, "none") => Arc::from([PaintColor::None]),
+            Target::Fill => Arc::from([paint.layers.last().unwrap().color]),
+            Target::Stroke => paint.layers.iter().map(|layer| layer.color).collect::<Vec<_>>().into(),
+        };
         assignments.push((ids[0], Declaration::Colors(target, colors)));
         assignments.push((ids[1], Declaration::Images(target,
             paint.layers.iter().map(|layer| layer.source.clone()).collect::<Vec<_>>().into())));
@@ -501,6 +555,15 @@ pub(crate) fn apply_prepared(style: &mut ComputedStyle, prepared: &PreparedPaint
             PropertyId::StrokeDashoffset => super::property_defs::apply_svg_dashoffset(style, source),
             _ => {}
         }
+    }
+    // A `fill`/`stroke` only the legacy SVG grammar accepts (`url(#x) none`)
+    // is still this element's paint: an inherited typed channel (a parent's
+    // `fill: red`) must not resupply its color as the server's fallback
+    // (WPT svg/pservers `fill-fallback-none-2`).
+    if prepared.legacy_source.is_some() && prepared.assignments.is_empty()
+        && matches!(id, PropertyId::Fill | PropertyId::Stroke)
+    {
+        clear_provenance(style, id);
     }
     for (id, value) in prepared.assignments.iter() {
         store(style, *id, value.clone());
@@ -541,6 +604,19 @@ fn map_lengths(value: &mut Declaration, needs: &impl Fn(&CssLength) -> bool,
             for value in Arc::make_mut(values) { apply(value); },
         Declaration::DashOffset(value) | Declaration::DashCorner(Some(value)) => apply(value),
         _ => {}
+    }
+}
+
+/// CSS `zoom` (`css::zoom`): multiplies the stored paint lengths by each
+/// property's (length, rem) factors.
+pub(crate) fn zoom_lengths(style: &mut ComputedStyle, factors: &dyn Fn(PropertyId) -> (f32, f32)) {
+    let Some(paint) = style.rare().fill_stroke.as_ref() else { return; };
+    if !paint.entries.iter().any(|(id, _)| factors(*id) != (1.0, 1.0)) { return; }
+    let paint = style.rare_mut().fill_stroke.as_mut().unwrap();
+    for (id, value) in &mut Arc::make_mut(paint).entries {
+        let (f, rem) = factors(*id);
+        if (f, rem) == (1.0, 1.0) { continue; }
+        map_lengths(value, &|_| true, &|length| super::zoom::scale_length(length, f, rem));
     }
 }
 
@@ -590,6 +666,7 @@ fn requires_owner(value: &CssLength) -> bool {
     value.has_font_relative() || super::length_needs_container_context(value)
 }
 
+#[cfg(test)]
 pub(crate) fn needs_owner_context(style: &ComputedStyle) -> bool {
     style.rare().fill_stroke.as_ref().is_some_and(|paint| paint.entries.iter().any(|(_, value)| {
         let mut owner = matches!(value, Declaration::Opacity(_, PaintOpacity::Calculation(_, _)));
@@ -612,13 +689,7 @@ pub(crate) fn bind_owner_context(style: &mut ComputedStyle, font_px: f32,
         }
     }).cloned().collect();
     if pending.is_empty() { return; }
-    let owner = Arc::new(PaintOwner {
-        font: crate::layout::inline_layout::FontRelativeSelection::capture(style),
-        font_px, root_font_px, viewport,
-        query: [query.width, query.height, query.inline, query.block],
-        fallback_vertical: query.fallback_vertical,
-        axes: crate::types::ViewportAxes::from(style.writing_mode),
-    });
+    let owner = Arc::new(PaintOwner::capture(style, font_px, root_font_px, viewport, query));
     let paint = Arc::make_mut(style.rare_mut().fill_stroke.as_mut().unwrap());
     for (id, source) in pending {
         paint.owners.push((id, Arc::new(OwnerPaint {
@@ -649,14 +720,14 @@ pub(crate) fn with_table_spacing_viewport(mut self, viewport: [f32; 2]) -> Self 
 /// Called by the existing geometry finalization visit, not a separate tree walk.
 pub(crate) fn finalize_node(&mut self, node: &mut crate::types::WebCore) {
     fn has_bound_style(style: &ComputedStyle) -> bool {
-        super::table_spacing::has_owner(style)
+        super::decoration_thickness::has_owner(style) || super::table_spacing::has_owner(style)
             || style.rare().fill_stroke.as_ref().is_some_and(|paint| !paint.owners.is_empty())
-            || [&style.hover_style, &style.active_style, &style.visited_style,
-                &style.before_style, &style.after_style, &style.marker_style,
-                &style.placeholder_style, &style.selection_style, &style.first_line_style,
-                &style.first_letter_style, &style.backdrop_style,
-                &style.file_selector_button_style, &style.details_content_style,
-                &style.spelling_error_style, &style.grammar_error_style].into_iter().flatten()
+            || [style.hover_style.as_deref(), style.active_style.as_deref(), style.visited_style.as_deref(),
+                style.before_style.as_deref(), style.after_style.as_deref(), style.marker_style.as_deref(),
+                style.placeholder_style.as_deref(), style.selection_style.as_deref(), style.first_line_style.as_deref(),
+                style.first_letter_style.as_deref(), style.backdrop_style.as_deref(),
+                style.file_selector_button_style.as_deref(), style.details_content_style.as_deref(),
+                style.spelling_error_style.as_deref(), style.grammar_error_style.as_deref()].into_iter().flatten()
                 .any(|style| has_bound_style(style))
     }
     if !has_bound_style(&node.style)
@@ -670,18 +741,19 @@ pub(crate) fn finalize_node(&mut self, node: &mut crate::types::WebCore) {
         root_key: [Option<u32>; 4], root_metrics: crate::types::FontRelativeRatios,
         viewport: Option<[f32; 2]>) -> bool
     {
-        super::table_spacing::needs_update(style, scope, root_metrics, viewport)
+        super::decoration_thickness::needs_update(style, scope, root_metrics, viewport)
+            || super::table_spacing::needs_update(style, scope, root_metrics, viewport)
             || style.rare().fill_stroke.as_ref().is_some_and(|paint| paint.owners.iter().any(|(id, bound)| {
             let cache = bound.resolved.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
             !cache.as_ref().is_some_and(|(cached_scope, cached_root, computed)|
                 *cached_scope == scope && *cached_root == root_key
                     && value(style, *id).as_deref() == Some(computed))
-        })) || [&style.hover_style, &style.active_style, &style.visited_style,
-            &style.before_style, &style.after_style, &style.marker_style,
-            &style.placeholder_style, &style.selection_style, &style.first_line_style,
-            &style.first_letter_style, &style.backdrop_style,
-            &style.file_selector_button_style, &style.details_content_style,
-            &style.spelling_error_style, &style.grammar_error_style].into_iter().flatten()
+        })) || [style.hover_style.as_deref(), style.active_style.as_deref(), style.visited_style.as_deref(),
+            style.before_style.as_deref(), style.after_style.as_deref(), style.marker_style.as_deref(),
+            style.placeholder_style.as_deref(), style.selection_style.as_deref(), style.first_line_style.as_deref(),
+            style.first_letter_style.as_deref(), style.backdrop_style.as_deref(),
+            style.file_selector_button_style.as_deref(), style.details_content_style.as_deref(),
+            style.spelling_error_style.as_deref(), style.grammar_error_style.as_deref()].into_iter().flatten()
             .any(|style| needs_update(style, scope, root_key, root_metrics, viewport))
     }
     fn style(style: &mut ComputedStyle, fonts: &mut cosmic_text::FontSystem,
@@ -689,6 +761,7 @@ pub(crate) fn finalize_node(&mut self, node: &mut crate::types::WebCore) {
         viewport: Option<[f32; 2]>)
     {
         super::table_spacing::finalize(style, fonts, root_metrics, viewport);
+        super::decoration_thickness::finalize(style, fonts, root_metrics, viewport);
         let owners = style.rare().fill_stroke.as_ref().map(|paint| paint.owners.clone()).unwrap_or_default();
         for (id, bound) in owners {
             let scope = crate::layout::inline_layout::font_paint_cache_scope(fonts);
@@ -697,10 +770,7 @@ pub(crate) fn finalize_node(&mut self, node: &mut crate::types::WebCore) {
                 && *cached_scope == scope && *cached_root == root_key
             { value.clone() } else {
                 let owner = &bound.owner;
-                let metrics = crate::types::FontRelativeMetrics {
-                    current: owner.font.measure(fonts),
-                    root: root_metrics,
-                };
+                let metrics = owner.font.metrics(fonts, root_metrics);
                 let context = PaintLengthContext {
                     font_px: owner.font_px, root_font_px: owner.root_font_px, viewport: owner.viewport,
                     query: crate::types::QueryContainerSizes {
@@ -728,12 +798,12 @@ pub(crate) fn finalize_node(&mut self, node: &mut crate::types::WebCore) {
             metrics: crate::types::FontRelativeRatios, key: [Option<u32>; 4], viewport: Option<[f32; 2]>)
         {
             style(value, fonts, metrics, key, viewport);
-            for nested in [&mut value.hover_style, &mut value.active_style, &mut value.visited_style,
-                &mut value.before_style, &mut value.after_style, &mut value.marker_style,
-                &mut value.placeholder_style, &mut value.selection_style, &mut value.first_line_style,
-                &mut value.first_letter_style, &mut value.backdrop_style,
-                &mut value.file_selector_button_style, &mut value.details_content_style,
-                &mut value.spelling_error_style, &mut value.grammar_error_style].into_iter().flatten()
+            for nested in [value.hover_style.as_deref_mut(), value.active_style.as_deref_mut(), value.visited_style.as_deref_mut(),
+                value.before_style.as_mut().map(Arc::make_mut), value.after_style.as_mut().map(Arc::make_mut), value.marker_style.as_mut().map(Arc::make_mut),
+                value.placeholder_style.as_mut().map(Arc::make_mut), value.selection_style.as_mut().map(Arc::make_mut), value.first_line_style.as_mut().map(Arc::make_mut),
+                value.first_letter_style.as_mut().map(Arc::make_mut), value.backdrop_style.as_mut().map(Arc::make_mut),
+                value.file_selector_button_style.as_mut().map(Arc::make_mut), value.details_content_style.as_mut().map(Arc::make_mut),
+                value.spelling_error_style.as_mut().map(Arc::make_mut), value.grammar_error_style.as_mut().map(Arc::make_mut)].into_iter().flatten()
             { visit_style(nested, fonts, metrics, key, viewport); }
         }
         let scope = crate::layout::inline_layout::font_paint_cache_scope(fonts);
@@ -765,7 +835,7 @@ fn finalize_tree_with_fonts(root: &mut crate::types::WebCore, fonts: &mut cosmic
 
 /// Fontless cascade callbacks must not freeze guessed metrics or container bases.
 pub(crate) fn finalize(style: &mut ComputedStyle, resolve: &impl Fn(&CssLength) -> f32) {
-    bind_viewport_axes(style, crate::types::ViewportAxes::from(style.writing_mode));
+    bind_viewport_axes(style, crate::types::ViewportAxes::from(style.text.writing_mode));
     let ready = |value: &CssLength| needs_computation(value) && !requires_owner(value);
     if !style.rare().fill_stroke.as_ref().is_some_and(|paint| paint.entries.iter().any(|(_, value)| {
         let mut any = false;
@@ -813,6 +883,8 @@ fn check_metric(value: &CssLength, fonts: &crate::types::FontRelativeMetrics) ->
             let ratio = match unit {
                 Ex => fonts.current.ex, Ch => fonts.current.ch, Ic => fonts.current.ic, Cap => fonts.current.cap,
                 Rex => fonts.root.ex, Rch => fonts.root.ch, Ric => fonts.root.ic, Rcap => fonts.root.cap,
+                // Line-height units have a fontless fallback.
+                Lh | Rlh => Some(1.0),
             };
             if !ratio.is_some_and(|ratio| ratio.is_finite() && ratio >= 0.0) {
                 return Err(PaintContextError::MissingFontMetric(*unit));
@@ -964,7 +1036,7 @@ pub(crate) fn computed_css(style: &ComputedStyle, id: PropertyId,
         && !style.rare().fill_stroke.as_ref()
             .is_some_and(|paint| paint.entries.iter().any(|(key, _)| *key == id)) { return None; }
     let declaration = value(style, id)?;
-    Some(serialize(declaration.as_ref(), Some(style.color), length, base))
+    Some(serialize(declaration.as_ref(), Some(style.text.color), length, base))
 }
 
 pub(crate) fn inline_expansion(id: PropertyId, source: &str) -> Option<Vec<(&'static str, String)>> {
@@ -1221,6 +1293,7 @@ pub(crate) fn stroke_layer<'a>(
 }
 
 /// A valid final fill image suppresses the fallback color, even if transparent.
+#[cfg(test)]
 pub(crate) fn fill_uses_color(final_image_is_valid: bool) -> bool { !final_image_is_valid }
 
 /// CSS Fill/Stroke's basis, not SVG's legacy normalized diagonal.
@@ -1240,6 +1313,7 @@ mod tests {
         FontRelativeMetrics {
             current: FontRelativeRatios { ex: Some(0.4), ch: Some(0.7), ic: Some(1.1), cap: Some(0.8) },
             root: FontRelativeRatios { ex: Some(0.3), ch: Some(0.6), ic: Some(1.2), cap: Some(0.9) },
+            ..Default::default()
         }
     }
 
@@ -1375,7 +1449,7 @@ mod tests {
                 let actual = generated(owner, tag).expect("generated pseudo retained after reconstruction");
                 assert_eq!(actual.text, if tag == "::before" { "before" } else { "after" },
                     "{tag} reconstruction must preserve nonempty generated content");
-                assert_eq!(actual.style.font_size, CssLength::Px(20.0));
+                assert_eq!(actual.style.font.font_size, CssLength::Px(20.0));
                 let expected = CssLength::Px(viewport * 0.005 * factor);
                 assert_eq!(first_paint_width(pseudo), expected, "owner {tag}, viewport {viewport}");
                 assert_eq!(first_paint_width(&actual.style), expected, "generated {tag}, viewport {viewport}");
@@ -1415,11 +1489,13 @@ mod tests {
             engine.layout(&mut doc, 800.0);
             let owner_style = &doc.get_box_by_id(owner).unwrap().style;
             let width = first_paint_width(owner_style);
-            let expected = (3.0 + f64::from(ch * 20.0) + f64::from(height / 100.0)) as f32;
+            // The owner is vertical, so `1cqi` is 1% of the container's height
+            // (WPT container-units-selection: units follow the element's axes).
+            let expected = (2.0 + f64::from(ch * 20.0) + f64::from(height / 100.0)) as f32;
             assert_eq!(width.resolve(20.0, 0.0, 16.0), expected);
             assert_eq!(first_paint_width(&doc.get_box_by_id(child).unwrap().style), width);
             assert_eq!(value(owner_style, PropertyId::FillOpacity).unwrap().as_ref(),
-                &Declaration::Opacity(Target::Fill, PaintOpacity::Number(0.3)));
+                &Declaration::Opacity(Target::Fill, PaintOpacity::Number(0.2)));
         }
     }
 
@@ -1434,7 +1510,7 @@ mod tests {
         ] {
             let prepared = prepare(PropertyId::StrokeWidth, source).unwrap();
             let mut owner = ComputedStyle::default();
-            owner.writing_mode = crate::types::WritingMode::VerticalRL;
+            owner.text.writing_mode = crate::types::WritingMode::VerticalRL;
             apply_prepared(&mut owner, &prepared);
             assert!(needs_owner_context(&owner), "{source}");
             // The fontless cascade must not invoke guessed metric/container resolution.
@@ -1624,6 +1700,25 @@ mod tests {
             crate::css::apply_property(&mut geometry, name, source);
             assert_eq!(geometry.rare().fill_stroke_provenance, 0, "{name}");
         }
+    }
+
+    #[test]
+    fn css_fill_stroke_none_shorthand_keeps_html_transparent_color_readback() {
+        let mut doc = crate::parse_html("<p id=t>Text</p>");
+        let id = doc.get_element_by_id("t").unwrap();
+        let transparent = "rgba(0, 0, 0, 0)";
+        doc.set_style_property(id, "stroke", "none");
+        assert_eq!(doc.get_style_property(id, "stroke").as_deref(), Some("none"));
+        assert_eq!(doc.get_style_property(id, "stroke-color").as_deref(), Some(transparent));
+        assert_eq!(doc.computed_style_property(id, "stroke-color"), transparent);
+        doc.set_style_property(id, "stroke-color", "transparent");
+        assert_eq!(doc.computed_style_property(id, "stroke-color"), transparent);
+        doc.set_style_property(id, "fill", "none");
+        assert_eq!(doc.get_style_property(id, "fill").as_deref(), Some("none"));
+        assert_eq!(doc.get_style_property(id, "fill-color").as_deref(), Some(transparent));
+        assert_eq!(doc.computed_style_property(id, "fill-color"), transparent);
+        doc.set_style_property(id, "fill-color", "transparent");
+        assert_eq!(doc.computed_style_property(id, "fill-color"), transparent);
     }
 
     #[test]

@@ -151,7 +151,7 @@ mod tests {
         }
         let mut style = ComputedStyle::default();
         apply_property(&mut style, "-webkit-text-fill-color", "blue");
-        let color = style.color;
+        let color = style.text.color;
         apply_property(&mut style, "-webkit-text-stroke", "2px red");
         apply_property(&mut style, "-webkit-text-stroke", "white");
         assert_eq!(style.rare().text_stroke_width, CssLength::Zero);
@@ -160,7 +160,7 @@ mod tests {
         assert_eq!(style.rare().text_stroke_width, CssLength::Px(1.0));
         assert_eq!(style.rare().text_stroke_color, None);
         assert_eq!(style.rare().text_fill_color, Some(Color::rgb(0, 0, 255)));
-        assert_eq!(style.color, color);
+        assert_eq!(style.text.color, color);
     }
 
     #[test]
@@ -203,7 +203,7 @@ mod tests {
             let child = &node("child").style;
             assert_eq!(child.rare().text_stroke_width, CssLength::Px(3.0));
             assert_eq!(child.rare().text_stroke_color, None);
-            assert_eq!(child.rare().text_stroke_color.unwrap_or(child.color), Color::rgb(0, 0, 255));
+            assert_eq!(child.rare().text_stroke_color.unwrap_or(child.text.color), Color::rgb(0, 0, 255));
             assert_eq!(child.before_style.as_ref().unwrap().rare().text_stroke_width, CssLength::Px(3.0));
             assert_eq!(node("parent").style.after_style.as_ref().unwrap().rare().text_stroke_width, CssLength::Px(4.0));
             assert_eq!(node("own").style.rare().text_stroke_color, Some(Color::WHITE));

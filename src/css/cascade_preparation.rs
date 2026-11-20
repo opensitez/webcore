@@ -2,13 +2,15 @@
 //! Frame scheduling must opt in; this module never replaces a live document.
 
 use super::{CascadeCursor, ColorSchemePreference, CssRule, Stylesheet};
+use super::view_transition::ViewTransitionSelectorState;
 use crate::types::{ComputedStyle, Document, DocumentKind, KeyframeStop, WebCore};
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, mpsc};
 use std::time::Duration;
 
-const MAX_DEPTH: usize = 256;
+/// The shared tree-depth limit (`layout::stack_guard::MAX_TREE_DEPTH`).
+const MAX_DEPTH: usize = crate::css::MAX_CASCADE_DEPTH;
 
 mod snapshot_timing {
     use std::time::Instant;
@@ -117,6 +119,7 @@ mod snapshot_timing {
 thread_local! {
     static FORCE_GLOBAL_CASCADE_DIRTY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static CASCADE_PUBLICATION_WORK: std::cell::Cell<[usize; 2]> = const { std::cell::Cell::new([0; 2]) };
+    static ORIGINAL_PREPARED_INVALIDATION: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// Private ownership proof: initial admission rejected formatting nodes, or
@@ -124,6 +127,7 @@ thread_local! {
 /// No mutable document is exposed between this boundary and source installation.
 struct NormalizedCascadeSnapshot {
     document: Document,
+    view_transition_state: ViewTransitionSelectorState,
 }
 
 /// Constructed only after normalized-tree ownership and canonical source
@@ -131,10 +135,11 @@ struct NormalizedCascadeSnapshot {
 /// No mutable snapshot is exposed before cursor construction.
 pub(super) struct PreparedCascadeSnapshot {
     document: Document,
+    view_transition_state: ViewTransitionSelectorState,
 }
 
 impl PreparedCascadeSnapshot {
-    pub(super) fn into_document(self) -> Document { self.document }
+    pub(super) fn into_parts(self) -> (Document, ViewTransitionSelectorState) { (self.document, self.view_transition_state) }
 }
 
 pub(crate) enum CascadePreparationPoll {
@@ -157,6 +162,24 @@ pub(crate) enum CascadeCommitPoll {
 pub(crate) enum CascadeCommitError {
     Stale,
     Unsupported,
+}
+
+/// Why a prepared settled cascade cannot continue into private geometry.
+pub(crate) enum BeginGeometryError {
+    Refused(CascadeCommitError),
+    /// The cascade is exact for the live document, but its publication starts
+    /// a runtime effect (or needs settlement) that only owner layout performs.
+    /// The caller may still commit it and run the full-cascade owner layout.
+    Ineligible(Box<PreparedCascade>),
+}
+
+impl std::fmt::Debug for BeginGeometryError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Refused(error) => write!(f, "Refused({error:?})"),
+            Self::Ineligible(_) => f.write_str("Ineligible"),
+        }
+    }
 }
 
 pub(crate) struct CascadePreparation {
@@ -190,6 +213,47 @@ impl JointCascadeGeometryPreparation {
     pub(crate) fn running(&self) -> bool { self.geometry.running() }
 
     pub(crate) fn retire(&mut self) { self.geometry.retire(); }
+
+    pub(crate) fn identity(&self) -> crate::layout::preparation::GeometryJobIdentity {
+        self.geometry.identity()
+    }
+
+    pub(crate) fn matches_identity(&self, identity: &crate::layout::preparation::GeometryJobIdentity) -> bool {
+        self.geometry.matches_identity(identity)
+    }
+
+    pub(crate) fn produces_visible_checkpoints(&self) -> bool { self.geometry.produces_visible_checkpoints() }
+
+    fn visible_identities(&self, live: &Document, engine: &crate::layout::LayoutEngine,
+        width: f32, height: f32, request_epoch: u64,
+    ) -> Result<HashMap<u32, u32>, crate::layout::preparation::VisiblePrefixRejection> {
+        use crate::layout::preparation::VisiblePrefixRejection as Reject;
+        if self.geometry.checkpoint_finished() { return Err(Reject::Finished); }
+        if !self.inputs.matches(live, width, height, request_epoch)
+            || !self.geometry.live_matches(live, engine) { return Err(Reject::Stale); }
+        if !self.inputs.accepts_output_mode::<LogicalChildren>(self.geometry.snapshot()) {
+            return Err(Reject::Dependencies);
+        }
+        joint_publication_identities(&live.root, &self.geometry.snapshot().root).ok_or(Reject::Mapping)
+    }
+
+    pub(crate) fn poll_visible(&mut self, live: &Document, engine: &crate::layout::LayoutEngine,
+        width: f32, height: f32, request_epoch: u64,
+    ) -> Result<Option<crate::layout::preparation::VisibleGeometrySnapshot>,
+        crate::layout::preparation::VisiblePrefixRejection> {
+        // Empty/disabled/already-admitted channels must not walk the document.
+        let Some(snapshot) = self.geometry.take_visible_snapshot()? else { return Ok(None); };
+        let identities = self.visible_identities(live, engine, width, height, request_epoch)?;
+        self.geometry.admit_visible_snapshot(live, engine, snapshot, width, height, &identities).map(Some)
+    }
+
+    pub(crate) fn validate_visible_checkpoint(&self, live: &Document, engine: &crate::layout::LayoutEngine,
+        snapshot: &crate::layout::preparation::VisibleGeometrySnapshot,
+        width: f32, height: f32, request_epoch: u64,
+    ) -> Result<(), crate::layout::preparation::VisiblePrefixRejection> {
+        let identities = self.visible_identities(live, engine, width, height, request_epoch)?;
+        self.geometry.validate_visible_checkpoint(live, engine, snapshot, width, height, &identities)
+    }
 
     pub(crate) fn poll(&mut self, live: &Document, engine: &mut crate::layout::LayoutEngine,
         width: f32, height: f32, request_epoch: u64,
@@ -246,6 +310,7 @@ struct NodeInput {
     tag: String,
     text: String,
     attrs: crate::dom::attrs::AttrMap,
+    namespaces: Arc<crate::types::NamespaceMetadata>,
     style: Arc<ComputedStyle>,
     children: usize,
     value: Option<String>,
@@ -280,6 +345,7 @@ impl NodeInput {
             tag: node.tag.clone(),
             text: node.text.clone(),
             attrs: node.attributes.clone(),
+            namespaces: node.namespaces.clone(),
             style: node.style.clone(),
             children: node.children.len(),
             value: node.value_state.clone(),
@@ -315,12 +381,14 @@ impl NodeInput {
             && self.text == node.text
             && self.children == node.children.len()
             && self.attrs == node.attributes
+            && self.namespaces == node.namespaces
             && node.shadow_root.is_none()
             && !crate::types::is_projected_slot_subtree(node)
     }
 
     fn matches(&self, node: &WebCore) -> bool {
         self.same_topology(node)
+            && !crate::svg::animation::has_svg_class_timeline(node)
             && (Arc::ptr_eq(&self.style, &node.style) || self.style.as_ref() == node.style.as_ref())
             && self.value == node.value_state
             && self.data == node.data
@@ -369,6 +437,7 @@ pub(crate) struct CascadeDocumentEnvironment {
     quirks: crate::html::doctype::QuirksMode,
     character_set: String,
     interactions: [u32; 4],
+    view_transition_state: ViewTransitionSelectorState,
     keyboard_focus: bool,
     visited_urls: HashSet<String>,
     custom_validity: HashMap<u32, String>,
@@ -382,6 +451,7 @@ impl CascadeDocumentEnvironment {
             kind: doc.kind, doctype: doc.doctype, quirks: doc.quirks,
             character_set: doc.character_set.clone(),
             interactions: [doc.hovered_box, doc.focused_box, doc.active_box, doc.fragment_target_id()],
+            view_transition_state: doc.active_view_transition_selector_state(),
             keyboard_focus: doc.keyboard_focus, visited_urls: doc.visited_urls.clone(),
             custom_validity: doc.custom_validity.clone(), color_scheme: super::color_scheme_preference(),
         }
@@ -392,6 +462,7 @@ impl CascadeDocumentEnvironment {
             && self.kind == doc.kind && self.doctype == doc.doctype && self.quirks == doc.quirks
             && self.character_set == doc.character_set && self.keyboard_focus == doc.keyboard_focus
             && self.interactions == [doc.hovered_box, doc.focused_box, doc.active_box, doc.fragment_target_id()]
+            && self.view_transition_state.matches_document(doc)
             && self.visited_urls == doc.visited_urls && self.custom_validity == doc.custom_validity
             && self.color_scheme == super::color_scheme_preference()
     }
@@ -410,6 +481,7 @@ fn walk(root: &WebCore, mut visit: impl FnMut(&WebCore)) {
 #[cfg(test)]
 thread_local! {
     static ADMISSION_TOPOLOGY_WALKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static ADMISSION_TOPOLOGY_NODES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static LIVE_VALIDATION_WALKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static LIVE_VALIDATION_NODES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static OUTPUT_VALIDATION_WALKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
@@ -426,45 +498,50 @@ fn supported_environment(doc: &Document, width: f32, height: f32) -> bool {
         && doc.transition_states.is_empty()
 }
 
-fn supported(doc: &Document, width: f32, height: f32) -> bool {
-    if !supported_environment(doc, width, height) {
-        return false;
-    }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CascadeAdmission { Plain, Settled, Unsupported }
+
+fn classify_admission(doc: &Document, width: f32, height: f32,
+    allow_settled: bool,
+) -> CascadeAdmission {
+    if !supported_environment(doc, width, height) { return CascadeAdmission::Unsupported; }
     #[cfg(test)]
     ADMISSION_TOPOLOGY_WALKS.with(|count| count.set(count.get() + 1));
     let mut ids = HashSet::new();
     let mut pending = vec![(&doc.root, 0)];
+    let mut admission = CascadeAdmission::Plain;
     while let Some((node, depth)) = pending.pop() {
+        #[cfg(test)]
+        ADMISSION_TOPOLOGY_NODES.with(|count| count.set(count.get() + 1));
         if depth >= MAX_DEPTH
             || node.shadow_root.is_some()
+            || crate::svg::animation::has_svg_class_timeline(node)
             || crate::types::is_projected_slot_subtree(node)
-            || node.tag.starts_with("::")
-            || node.tag.starts_with("anonymous-")
             || (node.node_id != 0 && !ids.insert(node.node_id))
         {
-            return false;
+            return CascadeAdmission::Unsupported;
+        }
+        if node.tag.starts_with("::") {
+            if !allow_settled || !is_generated_root(node) { return CascadeAdmission::Unsupported; }
+            admission = CascadeAdmission::Settled;
+        }
+        if node.tag.starts_with("anonymous-") {
+            if !allow_settled || !crate::layout::preparation::anonymous(node)
+                || !node.text.is_empty() || !node.attributes.is_empty()
+            { return CascadeAdmission::Unsupported; }
+            admission = CascadeAdmission::Settled;
         }
         pending.extend(node.children.iter().map(|child| (child, depth + 1)));
     }
-    true
+    admission
+}
+
+fn supported(doc: &Document, width: f32, height: f32) -> bool {
+    classify_admission(doc, width, height, false) == CascadeAdmission::Plain
 }
 
 fn supported_settled(doc: &Document, width: f32, height: f32) -> bool {
-    if !supported_environment(doc, width, height) { return false; }
-    let mut ids = HashSet::new();
-    let mut pending = vec![(&doc.root, 0)];
-    while let Some((node, depth)) = pending.pop() {
-        if depth >= MAX_DEPTH || node.shadow_root.is_some()
-            || crate::types::is_projected_slot_subtree(node)
-            || (node.tag.starts_with("::") && !is_generated_root(node))
-            || (node.tag.starts_with("anonymous-")
-                && (!crate::layout::preparation::anonymous(node)
-                    || !node.text.is_empty() || !node.attributes.is_empty()))
-            || (node.node_id != 0 && !ids.insert(node.node_id))
-        { return false; }
-        pending.extend(node.children.iter().map(|child| (child, depth + 1)));
-    }
-    true
+    classify_admission(doc, width, height, true) != CascadeAdmission::Unsupported
 }
 
 fn settled_authored_inputs(root: &WebCore) -> Option<Vec<(usize, usize)>> {
@@ -472,7 +549,7 @@ fn settled_authored_inputs(root: &WebCore) -> Option<Vec<(usize, usize)>> {
     let mut physical = HashMap::new();
     walk(root, |node| { let index = physical.len(); physical.insert(node as *const WebCore as usize, index); });
     let mut nodes = vec![(0, 0)];
-    let mut parents = [0usize; MAX_DEPTH];
+    let mut parents = vec![0usize; MAX_DEPTH];
     let mut cursor = AuthoredCursor::<true>::new(root);
     while let Some((node, depth)) = cursor.next().ok()? {
         let depth = depth + 1;
@@ -533,17 +610,21 @@ impl CascadeInputs {
     }
 
     fn matches(&self, doc: &Document, width: f32, height: f32, request_epoch: u64) -> bool {
-        if !supported_environment(doc, width, height)
-            || self.request_epoch != request_epoch
-            || self.requested_viewport != [width, height].map(f32::to_bits)
-            || self.document_viewport
-                != [doc.viewport_w, doc.viewport_h, doc.device_pixel_ratio].map(f32::to_bits)
-            || !self.environment.matches(doc)
-            || self.layout_generation != doc.layout_generation
-            || !same_sheet_source(&self.sheet, &doc.stylesheet)
-        {
-            return false;
-        }
+        self.mismatch(doc, width, height, request_epoch).is_none()
+    }
+
+    /// The first input that no longer matches the live document, if any.
+    fn mismatch(&self, doc: &Document, width: f32, height: f32, request_epoch: u64) -> Option<&'static str> {
+        let reason = if !supported_environment(doc, width, height) { "environment-unsupported" }
+            else if self.request_epoch != request_epoch { "request-epoch" }
+            else if self.requested_viewport != [width, height].map(f32::to_bits) { "requested-viewport" }
+            else if self.document_viewport
+                != [doc.viewport_w, doc.viewport_h, doc.device_pixel_ratio].map(f32::to_bits) { "document-viewport" }
+            else if !self.environment.matches(doc) { "environment" }
+            else if self.layout_generation != doc.layout_generation { "layout-generation" }
+            else if !same_sheet_source(&self.sheet, &doc.stylesheet) { "stylesheet" }
+            else { "" };
+        if !reason.is_empty() { return Some(reason); }
         // Admission authenticated depth/IDs once. Exact ordered identities and
         // child counts below also authenticate live topology, including reparents.
         #[cfg(test)]
@@ -559,7 +640,7 @@ impl CascadeInputs {
                 .is_some_and(|input| input.matches(node));
             index += 1;
         });
-        matches && index == self.nodes.len()
+        (!matches || index != self.nodes.len()).then_some("topology")
     }
 
     fn accepts_output(&self, doc: &Document) -> bool {
@@ -580,6 +661,8 @@ impl CascadeInputs {
                 }
                 crate::profile::record_resource_for(epoch, "cascade-output",
                     &format!("{}#{}", failure.tag, failure.node_id), failure.reason, 0, elapsed);
+                crate::profile::record_rejection("cascade-output",
+                    format!("{} {}#{}", failure.reason, failure.tag, failure.node_id));
             }
             accepted
         } else {
@@ -607,7 +690,7 @@ impl CascadeInputs {
             failure: &mut Option<CascadeOutputFailure>,
         ) -> Option<bool> {
             use crate::types::{Display, GeneratedContentPart as Part, ListStylePosition, Position, WhiteSpace};
-            if owner.style.display != Display::ListItem { return None; }
+            if !owner.style.is_list_item() { return None; }
             let marker_style = owner.style.marker_style.as_deref().unwrap_or(&owner.style);
             let source = owner.style.marker_style.as_deref()
                 .map_or("", |style| style.rare().content.trim());
@@ -616,11 +699,11 @@ impl CascadeInputs {
             }
             let authored = owner.style.marker_style.is_some()
                 && !matches!(source, "" | "normal" | "initial" | "unset");
-            let list_image = !owner.style.list_style_image.is_empty() && !authored;
+            let list_image = !owner.style.text.list_style_image.is_empty() && !authored;
             let counter_parts = if authored { &marker_style.rare().resolved_counter_parts }
                 else { &owner.style.rare().resolved_counter_parts };
             if !list_image && (counter_parts.is_empty()
-                || (!authored && !owner.style.list_style_image.is_empty())) { return None; }
+                || (!authored && !owner.style.text.list_style_image.is_empty())) { return None; }
 
             // Authenticate exactly the two parts-producing canonical marker
             // branches, without replaying generation or cloning an owner tree.
@@ -629,26 +712,29 @@ impl CascadeInputs {
                 Ok(first) => first,
                 Err(()) => return Some(reject_cascade_output::<DIAGNOSTIC>(failure, node, "marker-parts-cursor")),
             };
+            let (list_image_source, _) = super::value_parse::list_style_image_source(
+                &owner.style.text.list_style_image);
             let failed = list_image && first.is_some_and(|image| image.tag == "img"
-                && image.attributes.get("src") == Some(&owner.style.list_style_image)
+                && image.attributes.get("src").is_some_and(|src| src == list_image_source.as_ref())
                 && image.image_load_failed);
-            let parts = if list_image {
-                vec![Part::CounterImage(owner.style.list_style_image.clone()),
-                    Part::Text(if failed { super::cascade::default_marker_text(owner) } else { " ".into() })]
-            } else { counter_parts.clone() };
-            if !parts.iter().all(|part| matches!(part, Part::Text(_) | Part::Image(_) | Part::CounterImage(_))) {
-                return Some(reject_cascade_output::<DIAGNOSTIC>(failure, node, "marker-parts-source"));
-            }
             let mut expected = ComputedStyle::default();
             expected.inherit_from(marker_style);
-            expected.display = Display::Inline;
-            expected.unicode_bidi = marker_style.unicode_bidi;
-            if list_image { expected.white_space = WhiteSpace::Pre; }
-            expected.rare_mut().resolved_counter_parts = parts.clone();
-            if owner.style.list_style_position == ListStylePosition::Outside {
-                expected.display = Display::Block;
-                expected.position = Position::Absolute;
+            expected.box_.display = Display::Inline;
+            expected.box_.unicode_bidi = marker_style.box_.unicode_bidi;
+            if list_image { expected.text.white_space = WhiteSpace::Pre; }
+            if owner.style.used_list_style_position() == ListStylePosition::Outside {
+                expected.box_.display = Display::Block;
+                expected.box_.position = Position::Absolute;
             }
+            let parts = if list_image {
+                super::cascade::list_image_marker_parts(owner,
+                    list_image_source.as_ref(), failed, &mut expected)
+            } else { counter_parts.clone() };
+            if !parts.iter().all(|part| matches!(part, Part::Text(_) | Part::Image(_) | Part::CounterImage(_))
+                || list_image && matches!(part, Part::Gradient(_))) {
+                return Some(reject_cascade_output::<DIAGNOSTIC>(failure, node, "marker-parts-source"));
+            }
+            expected.rare_mut().resolved_counter_parts = parts.clone();
             if !node.text.is_empty() || *node.style != expected {
                 return Some(reject_cascade_output::<DIAGNOSTIC>(failure, node, "marker-parts-style"));
             }
@@ -670,11 +756,18 @@ impl CascadeInputs {
                         && child.attributes.len() == 1 && child.attributes.get("src") == Some(url)
                         && child.generated_content_image
                         && child.counter_symbol_image == matches!(part, Part::CounterImage(_)),
+                    Part::Gradient(_) => child.tag == super::cascade::GENERATED_GRADIENT_TAG
+                        && child.text.is_empty() && child.attributes.is_empty()
+                        && !child.counter_symbol_image && !child.generated_content_image,
                     _ => false,
                 };
                 let mut inherited = ComputedStyle::default();
                 inherited.inherit_from(&expected);
-                if failed && index == 0 { inherited.display = Display::None; }
+                if failed && index == 0 { inherited.box_.display = Display::None; }
+                if let Part::Gradient(source) = part {
+                    inherited.rare_mut().content = source.clone();
+                    super::cascade::size_gradient_marker_child(&mut inherited);
+                }
                 if !body || *child.style != inherited {
                     return Some(reject_cascade_output::<DIAGNOSTIC>(failure, child, "marker-parts-child-body"));
                 }
@@ -702,8 +795,9 @@ impl CascadeInputs {
                 if let Some(accepted) = parts_marker::<C, DIAGNOSTIC>(node, owner, authored, seen, failure) {
                     return accepted;
                 }
-                if owner.style.display != Display::ListItem
-                    || owner.style.list_style_position != ListStylePosition::Inside
+                if !owner.style.is_list_item()
+                    || (owner.style.used_list_style_position() != ListStylePosition::Inside
+                        && !super::cascade::outside_text_marker(owner))
                 {
                     return reject_cascade_output::<DIAGNOSTIC>(failure, node, "generated-marker-owner");
                 }
@@ -725,8 +819,9 @@ impl CascadeInputs {
                 // while blockifying display and item participation.
                 // Check the remaining style without reproducing blockification.
                 let mut style = node.style.as_ref().clone();
-                style.display = source.display;
-                style.normal_flow_display = source.normal_flow_display;
+                style.box_.display = source.box_.display;
+                style.box_.block_ruby = source.box_.block_ruby;
+                style.box_.normal_flow_display = source.box_.normal_flow_display;
                 style.is_flex_or_grid_item = source.is_flex_or_grid_item;
                 if style != *source {
                     return reject_cascade_output::<DIAGNOSTIC>(failure, node, "generated-style-mismatch");
@@ -736,7 +831,7 @@ impl CascadeInputs {
                     _ => None,
                 }
             };
-            let wrapped_text = node.tag != "::marker" && matches!(node.style.display,
+            let wrapped_text = node.tag != "::marker" && matches!(node.style.box_.display,
                 Display::Flex | Display::InlineFlex | Display::Grid | Display::InlineGrid);
             // Canonical mixed literal/image content uses the shared part merger.
             // Keep initial admission unchanged; do not infer unresolved counters.
@@ -745,28 +840,24 @@ impl CascadeInputs {
                     .rare().content_template.as_slice()
             } else { node.style.rare().content_template.as_slice() };
             if settled && image.is_none()
-                && parts.iter().any(|part| matches!(part, GeneratedContentPart::Image(_)))
+                && (parts.iter().any(|part| matches!(part, GeneratedContentPart::Image(_)))
+                    // A lone gradient replaces the pseudo; among other parts
+                    // it is a replaced child (`cascade::generated_content_gradient`).
+                    || parts.len() > 1 && parts.iter().any(|part| matches!(part, GeneratedContentPart::Gradient(_))))
             {
-                if !parts.iter().all(|part|
-                    matches!(part, GeneratedContentPart::Text(_) | GeneratedContentPart::Image(_)))
+                if !parts.iter().all(|part| matches!(part, GeneratedContentPart::Text(_)
+                    | GeneratedContentPart::Image(_) | GeneratedContentPart::Gradient(_)))
                 { return reject_cascade_output::<DIAGNOSTIC>(failure, node, "generated-mixed-parts"); }
                 let mut merged = Vec::new();
                 super::apply::append_generated_parts(&mut merged, parts.to_vec());
-                // Canonical document replay updates the first text item (or
-                // the pseudo itself) with the complete resolved text. Images
-                // and subsequent items keep their materialized part values.
-                let mut quote_depth = 0;
-                let replay_text = super::apply::render_content_parts(&merged, None, &mut quote_depth);
-                let replay_item = node.tag != "::marker"
-                    && matches!(merged.first(), Some(GeneratedContentPart::Text(_)));
-                let expected_text = if node.tag != "::marker" && !replay_item {
-                    replay_text.as_str()
-                } else { "" };
-                if node.text != expected_text {
+                // Canonical document replay rebuilds the children from the
+                // resolved parts (`cascade::replay_document_generated_content`):
+                // each text child holds its own part and the pseudo no text.
+                if !node.text.is_empty() {
                     return reject_cascade_output::<DIAGNOSTIC>(failure, node, "generated-mixed-text");
                 }
                 let mut children = C::children(node);
-                for (index, part) in merged.into_iter().enumerate() {
+                for part in merged {
                     let Ok(Some(child)) = children.next() else {
                         return reject_cascade_output::<DIAGNOSTIC>(failure, node, "generated-mixed-child-missing");
                     };
@@ -775,13 +866,14 @@ impl CascadeInputs {
                     }
                     if !match part {
                             GeneratedContentPart::Text(text) => child.tag == "#text"
-                                && child.text.as_str() == if replay_item && index == 0 {
-                                    replay_text.as_str()
-                                } else { text.as_str() }
-                                && child.attributes.is_empty(),
+                                && child.text == text && child.attributes.is_empty(),
                             GeneratedContentPart::Image(url) => child.tag == "img" && child.text.is_empty()
                                 && child.attributes.len() == 1 && child.attributes.get("src") == Some(&url)
                                 && !child.counter_symbol_image,
+                            GeneratedContentPart::Gradient(source) =>
+                                child.tag == super::cascade::GENERATED_GRADIENT_TAG && child.text.is_empty()
+                                && child.attributes.is_empty() && !child.generated_content_image
+                                && !child.counter_symbol_image && child.style.rare().content == source,
                         _ => false,
                     } { return reject_cascade_output::<DIAGNOSTIC>(failure, child, "generated-mixed-child-body"); }
                 }
@@ -974,8 +1066,30 @@ fn apply_cascade_fields(live: &mut WebCore, prepared: &mut WebCore) -> Arc<Compu
     previous
 }
 
+// None retains the original postorder recursive invalidator for the oracle.
+// Some carries a call-local obligation, never inferred from existing dirty flags.
+fn publication_invalidation() -> Option<bool> {
+    #[cfg(test)]
+    if ORIGINAL_PREPARED_INVALIDATION.get() { return None; }
+    Some(false)
+}
+
+fn inherited_publication_invalidation(previous: &ComputedStyle, prepared: &ComputedStyle,
+    inherited: Option<bool>,
+) -> Option<bool> {
+    inherited.map(|dirty| dirty || super::cascade::cascade_style_invalidates_subtree(previous, prepared))
+}
+
+#[cfg(test)]
 fn finish_prepared_cascade_node(live: &mut WebCore, prepared: &WebCore,
     previous: Arc<ComputedStyle>, inputs: &CascadeLayoutInputs, structural: bool,
+) {
+    finish_prepared_cascade_node_mode(live, prepared, previous, inputs, structural, None);
+}
+
+fn finish_prepared_cascade_node_mode(live: &mut WebCore, prepared: &WebCore,
+    previous: Arc<ComputedStyle>, inputs: &CascadeLayoutInputs, structural: bool,
+    invalidation: Option<bool>,
 ) {
     // The validated worker began with these flags. Publish only its new dirty
     // decisions; owner-side resource/paint changes remain authoritative.
@@ -991,7 +1105,20 @@ fn finish_prepared_cascade_node(live: &mut WebCore, prepared: &WebCore,
             && !f32::from_bits(input.intrinsic_width).is_nan()
         { live.layout.cached_intrinsic_w.set(f32::NAN); }
     }
-    let changed = super::cascade::finish_cascade_style(live, previous);
+    let changed = if let Some(invalidate) = invalidation {
+        let changed = super::cascade::finish_cascade_style_local(live, previous);
+        if invalidate {
+            // Publication has finished reconciling children and restoring any
+            // retained pseudo layout. Clear the final caches, not replaced ones.
+            super::cascade::mark_layout_node_dirty(live);
+            // Admission excludes shadows; retain exact helper semantics if a
+            // standalone publication caller ever supplies one.
+            if let Some(shadow) = &mut live.shadow_root {
+                for child in &mut shadow.children { super::cascade::mark_layout_subtree_dirty(child); }
+            }
+        }
+        changed
+    } else { super::cascade::finish_cascade_style(live, previous) };
     #[cfg(test)]
     let structural = structural || FORCE_GLOBAL_CASCADE_DIRTY.with(|flag| flag.get());
     if structural || changed { super::cascade::mark_cascade_structure_dirty(live); }
@@ -1007,8 +1134,10 @@ fn finish_prepared_cascade_node(live: &mut WebCore, prepared: &WebCore,
 
 // Reconcile only within one authenticated authored owner's pseudo role. Never
 // transfer a decoded payload across roles or changed content-image sources.
-fn reconcile_generated(live: &mut WebCore, prepared: WebCore, inputs: &CascadeLayoutInputs) {
-    reconcile_generated_mode::<false>(live, prepared, inputs);
+fn reconcile_generated(live: &mut WebCore, prepared: WebCore, inputs: &CascadeLayoutInputs,
+    invalidation: Option<bool>,
+) {
+    reconcile_generated_mode::<false>(live, prepared, inputs, invalidation);
 }
 
 fn generated_child_reusable(old: &WebCore, new: &WebCore) -> bool {
@@ -1018,8 +1147,13 @@ fn generated_child_reusable(old: &WebCore, new: &WebCore) -> bool {
             && old.generated_content_image == new.generated_content_image))
 }
 
-fn reconcile_generated_mode<const GEOMETRY: bool>(live: &mut WebCore, mut prepared: WebCore, inputs: &CascadeLayoutInputs) {
+fn reconcile_generated_mode<const GEOMETRY: bool>(live: &mut WebCore, mut prepared: WebCore,
+    inputs: &CascadeLayoutInputs, inherited_invalidation: Option<bool>,
+) {
     if GEOMETRY { joint_publication_visit(); }
+    let invalidation = if GEOMETRY { None } else {
+        inherited_publication_invalidation(&live.style, &prepared.style, inherited_invalidation)
+    };
     if !GEOMETRY && is_generated_root(live) {
         let worker_layout = std::mem::take(&mut prepared.layout);
         if super::cascade::preserve_cascade_pseudo_layout(&mut prepared, live) {
@@ -1027,7 +1161,7 @@ fn reconcile_generated_mode<const GEOMETRY: bool>(live: &mut WebCore, mut prepar
         }
         prepared.layout = worker_layout;
     }
-    let background_matches = live.style.background_image_url == prepared.style.background_image_url;
+    let background_matches = live.style.background.background_image_url == prepared.style.background.background_image_url;
     if !background_matches {
         live.bg_image_data = prepared.bg_image_data.take();
         live.bg_image_width = prepared.bg_image_width;
@@ -1069,36 +1203,50 @@ fn reconcile_generated_mode<const GEOMETRY: bool>(live: &mut WebCore, mut prepar
     fn rebuild<const GEOMETRY: bool>(mut child: WebCore,
         previous: &mut std::collections::VecDeque<WebCore>,
         inputs: &CascadeLayoutInputs,
+        invalidation: Option<bool>,
     ) -> WebCore {
         if GEOMETRY {
             joint_publication_visit();
             if crate::layout::preparation::anonymous(&child) {
                 child.children = std::mem::take(&mut child.children).into_iter()
-                    .map(|child| rebuild::<GEOMETRY>(child, previous, inputs)).collect();
+                    .map(|child| rebuild::<GEOMETRY>(child, previous, inputs, invalidation)).collect();
                 return child;
             }
         }
         let old = previous.pop_front().filter(|old| generated_child_reusable(old, &child));
         if let Some(mut old) = old {
+            let invalidation = if GEOMETRY { None } else {
+                inherited_publication_invalidation(&old.style, &child.style, invalidation)
+            };
             let changed_text = old.text != child.text;
             let previous_style = apply_cascade_fields(&mut old, &mut child);
             old.text = std::mem::take(&mut child.text);
-            if !GEOMETRY { finish_prepared_cascade_node(&mut old, &child, previous_style, inputs, changed_text); }
+            if !GEOMETRY {
+                // Authenticated generated children are leaves. Preserve the
+                // recursive effect on any unvisited retained children too.
+                if invalidation == Some(true) {
+                    for child in &mut old.children { super::cascade::mark_layout_subtree_dirty(child); }
+                }
+                finish_prepared_cascade_node_mode(&mut old, &child, previous_style, inputs, changed_text, invalidation);
+            }
             if GEOMETRY {
                 super::cascade::mark_cascade_structure_dirty(&mut old);
                 crate::layout::preparation::commit_node(&mut old, &mut child);
             }
             old
-        } else { child }
+        } else {
+            if invalidation == Some(true) { super::cascade::mark_layout_subtree_dirty(&mut child); }
+            child
+        }
     }
     let mut children = Vec::with_capacity(prepared.children.len());
     for child in std::mem::take(&mut prepared.children) {
-        children.push(rebuild::<GEOMETRY>(child, &mut previous, inputs));
+        children.push(rebuild::<GEOMETRY>(child, &mut previous, inputs, invalidation));
     }
     let previous_style = apply_cascade_fields(live, &mut prepared);
     live.text = std::mem::take(&mut prepared.text);
     live.children = children;
-    if !GEOMETRY { finish_prepared_cascade_node(live, &prepared, previous_style, inputs, structural); }
+    if !GEOMETRY { finish_prepared_cascade_node_mode(live, &prepared, previous_style, inputs, structural, invalidation); }
     if GEOMETRY {
         super::cascade::mark_cascade_structure_dirty(live);
         crate::layout::preparation::commit_node(live, &mut prepared);
@@ -1193,7 +1341,7 @@ fn publish_joint_fields(live: &mut WebCore, mut prepared: WebCore) {
                 && old.tag == new.tag && (is_generated_root(new) || old.node_id == new.node_id));
     if same_roles {
         for (old, new) in live.children.iter_mut().zip(prepared.children) {
-            if is_generated_root(&new) { reconcile_generated_mode::<true>(old, new, &HashMap::new()); }
+            if is_generated_root(&new) { reconcile_generated_mode::<true>(old, new, &HashMap::new(), None); }
             else { publish_joint_fields(old, new); }
         }
         return;
@@ -1219,7 +1367,7 @@ fn publish_joint_fields(live: &mut WebCore, mut prepared: WebCore) {
         } else if is_generated_root(&new) {
             if let Some(index) = generated.iter().position(|old| old.tag == new.tag) {
                 let mut old = generated.remove(index);
-                reconcile_generated_mode::<true>(&mut old, new, &HashMap::new());
+                reconcile_generated_mode::<true>(&mut old, new, &HashMap::new(), None);
                 old
             } else { new }
         } else {
@@ -1233,7 +1381,14 @@ fn publish_joint_fields(live: &mut WebCore, mut prepared: WebCore) {
     debug_assert!(authored.is_empty());
 }
 
-fn apply_settled_cascade(live: &mut WebCore, mut prepared: WebCore, inputs: &CascadeLayoutInputs) {
+fn apply_settled_cascade(live: &mut WebCore, prepared: WebCore, inputs: &CascadeLayoutInputs) {
+    apply_settled_cascade_mode(live, prepared, inputs, publication_invalidation());
+}
+
+fn apply_settled_cascade_mode(live: &mut WebCore, mut prepared: WebCore,
+    inputs: &CascadeLayoutInputs, inherited_invalidation: Option<bool>,
+) {
+    let invalidation = inherited_publication_invalidation(&live.style, &prepared.style, inherited_invalidation);
     let previous_style = apply_cascade_fields(live, &mut prepared);
     let same_roles = live.children.len() == prepared.children.len()
         && live.children.iter().zip(&prepared.children).all(|(old, new)|
@@ -1241,10 +1396,10 @@ fn apply_settled_cascade(live: &mut WebCore, mut prepared: WebCore, inputs: &Cas
     if same_roles {
         let generated = prepared.children.iter().any(is_generated_root);
         for (old, new) in live.children.iter_mut().zip(std::mem::take(&mut prepared.children)) {
-            if is_generated_root(&new) { reconcile_generated(old, new, inputs); }
-            else { apply_settled_cascade(old, new, inputs); }
+            if is_generated_root(&new) { reconcile_generated(old, new, inputs, invalidation); }
+            else { apply_settled_cascade_mode(old, new, inputs, invalidation); }
         }
-        finish_prepared_cascade_node(live, &prepared, previous_style, inputs, generated);
+        finish_prepared_cascade_node_mode(live, &prepared, previous_style, inputs, generated, invalidation);
         return;
     }
     let mut generated = Vec::new();
@@ -1259,18 +1414,22 @@ fn apply_settled_cascade(live: &mut WebCore, mut prepared: WebCore, inputs: &Cas
         if is_generated_root(&new) {
             if let Some(index) = generated.iter().position(|old| old.tag == new.tag) {
                 let mut old = generated.remove(index);
-                reconcile_generated(&mut old, new, inputs);
+                reconcile_generated(&mut old, new, inputs, invalidation);
                 children.push(old);
-            } else { children.push(new); }
+            } else {
+                let mut new = new;
+                if invalidation == Some(true) { super::cascade::mark_layout_subtree_dirty(&mut new); }
+                children.push(new);
+            }
         } else {
             let mut old = authored.next().expect("validated settled authored child");
-            apply_settled_cascade(&mut old, new, inputs);
+            apply_settled_cascade_mode(&mut old, new, inputs, invalidation);
             children.push(old);
         }
     }
     debug_assert!(authored.next().is_none());
     live.children = children;
-    finish_prepared_cascade_node(live, &prepared, previous_style, inputs, true);
+    finish_prepared_cascade_node_mode(live, &prepared, previous_style, inputs, true, invalidation);
 }
 
 fn same_rule_source(a: &CssRule, b: &CssRule) -> bool {
@@ -1295,7 +1454,8 @@ fn same_rule_source(a: &CssRule, b: &CssRule) -> bool {
         is_hover,
         pseudo_element,
         is_slotted,
-        slotted_slot_selector
+        slotted_slot_selector,
+        starting_style
     )
 }
 
@@ -1316,6 +1476,10 @@ pub(crate) fn same_sheet_source(a: &Stylesheet, b: &Stylesheet) -> bool {
             .all(|(a, b)| same_rule_source(a, b))
         && a.variables == b.variables
         && a.font_faces == b.font_faces
+        && a.font_feature_values == b.font_feature_values
+        && a.font_palette_values == b.font_palette_values
+        && a.position_try == b.position_try
+        && a.view_transition_rules == b.view_transition_rules
         && a.page_rules == b.page_rules
         && a.counter_styles == b.counter_styles
         && a.property_registrations == b.property_registrations
@@ -1373,6 +1537,8 @@ fn install_snapshot_sources(snapshot: &mut Document, source: &Stylesheet, prepar
         .stylesheet
         .set_media_environment(snapshot.viewport_w, snapshot.viewport_h, snapshot.device_pixel_ratio);
     snapshot.stylesheet.inspect_mode = source.inspect_mode;
+    snapshot.stylesheet.eager_backdrops = source.eager_backdrops;
+    snapshot.stylesheet.unshared_selections = source.unshared_selections;
     snapshot.stylesheet.append_fragment(source.clone());
     snapshot.stylesheet.resolve_variables_for_viewport(snapshot.viewport_w, snapshot.viewport_h);
 }
@@ -1382,16 +1548,83 @@ fn install_owned_snapshot_sources(mut snapshot: Document, source: &Stylesheet,
     prepared: bool) -> PreparedCascadeSnapshot {
     // Raw test inputs do not carry admission provenance. Keep canonical cleanup.
     crate::layout::block::unwrap_all_anonymous_blocks(&mut snapshot.root);
-    install_normalized_snapshot_sources(NormalizedCascadeSnapshot { document: snapshot }, source, prepared)
+    install_normalized_snapshot_sources(NormalizedCascadeSnapshot { document: snapshot, view_transition_state: ViewTransitionSelectorState::default() }, source, prepared)
 }
 
 fn install_normalized_snapshot_sources(snapshot: NormalizedCascadeSnapshot, source: &Stylesheet,
     prepared: bool) -> PreparedCascadeSnapshot {
-    let mut snapshot = snapshot.document;
+    let NormalizedCascadeSnapshot { document: mut snapshot, view_transition_state } = snapshot;
     // Both installation branches perform the canonical authenticated rebuild;
     // the captured boolean chooses source assembly, never authorizes a bypass.
     install_snapshot_sources(&mut snapshot, source, prepared);
-    PreparedCascadeSnapshot { document: snapshot }
+    PreparedCascadeSnapshot { document: snapshot, view_transition_state }
+}
+
+/// Restyles a snapshot whose styles are current at `previous` for its own
+/// viewport, as the owner's resize path does: flipped media rules and
+/// viewport-dependent values mark their subjects, and the incremental cascade
+/// restyles those and the descendants they pass different values to. The
+/// markers' layout flags serve an owner that lays out the same tree; here
+/// they are undone before the cascade, which then sets exactly the layout
+/// invalidation it would set for the full cursor's restyle. Err returns the
+/// snapshot untouched for the full cursor.
+fn viewport_incremental_cascade(snapshot: PreparedCascadeSnapshot, previous: (f32, f32))
+    -> Result<Document, PreparedCascadeSnapshot>
+{
+    // The clone has no transition runtime. A full cursor consumes the
+    // captured selector state directly when a transition is active.
+    if snapshot.view_transition_state.active() { return Err(snapshot); }
+    let (mut doc, view_transition_state) = snapshot.into_parts();
+    let current = (doc.viewport_w, doc.viewport_h);
+    let root_font_px = match doc.root.style.font.font_size {
+        crate::types::CssLength::Px(value) if value >= 0.0 => value,
+        _ => return Err(PreparedCascadeSnapshot { document: doc, view_transition_state }),
+    };
+    if !previous.0.is_finite() || !previous.1.is_finite() {
+        return Err(PreparedCascadeSnapshot { document: doc, view_transition_state });
+    }
+    doc.stylesheet.set_media_environment(doc.viewport_w, doc.viewport_h, doc.device_pixel_ratio);
+    if !doc.stylesheet.prepared_index_environment_is_current() { doc.stylesheet.rebuild_index(); }
+    fn capture(node: &WebCore, flags: &mut CascadeLayoutInputs) {
+        if is_generated_root(node) { return; }
+        flags.insert(node.node_id, CascadeLayoutInput::capture(node));
+        for child in &node.children { capture(child, flags); }
+    }
+    fn restore(node: &mut WebCore, flags: &CascadeLayoutInputs) {
+        if is_generated_root(node) { return; }
+        if let Some(input) = flags.get(&node.node_id) {
+            [node.layout.layout_dirty, node.layout.intrinsic_dirty,
+                node.layout.paint_dirty, node.has_dirty_layout_descendant] = input.flags;
+            node.layout.cached_intrinsic_w.set(f32::from_bits(input.intrinsic_width));
+        }
+        for child in &mut node.children { restore(child, flags); }
+    }
+    let mut flags = CascadeLayoutInputs::new();
+    capture(&doc.root, &mut flags);
+    let media_flip = if doc.stylesheet.media_outcomes_changed(previous, current) {
+        // A refusal marks nothing.
+        match super::cascade_incremental::mark_media_flip_subjects(&mut doc, previous, current) {
+            Some(marking) => Some(marking),
+            None => return Err(PreparedCascadeSnapshot { document: doc, view_transition_state }),
+        }
+    } else { None };
+    let marked = super::cascade_incremental::mark_viewport_style_subjects(&mut doc.root, previous, current)
+        | media_flip.is_some();
+    if marked {
+        restore(&mut doc.root, &flags);
+        let apply = if media_flip == Some(super::cascade_incremental::MediaFlipMarking::SubjectsWithVariables) {
+            super::cascade_incremental::apply_cascade_incremental_with_variable_refresh
+        } else {
+            super::cascade_incremental::apply_cascade_incremental_with_viewport_refresh
+        };
+        let hover = crate::css::build_hover_chain(&doc.root, doc.hovered_box);
+        let target = doc.fragment_target_id();
+        apply(&mut doc.root, &doc.stylesheet, None, root_font_px, doc.viewport_w, doc.viewport_h,
+            doc.focused_box, doc.keyboard_focus, &hover, doc.active_box, target, &doc.base_url,
+            &view_transition_state);
+        crate::css::clear_cascade_dirty(&mut doc.root);
+    }
+    Ok(doc)
 }
 
 #[cfg(test)]
@@ -1419,7 +1652,7 @@ impl CascadePreparation {
         request_epoch: u64,
         wake: Option<Arc<dyn Fn() + Send + Sync>>,
     ) -> Option<Self> {
-        Self::start_mode(doc, width, height, request_epoch, wake, false)
+        Self::start_mode(doc, width, height, request_epoch, wake, false, None)
     }
 
     /// Settled formatting/generated input, with the same runtime exclusions.
@@ -1428,15 +1661,59 @@ impl CascadePreparation {
         doc: &Document, width: f32, height: f32, request_epoch: u64,
         wake: Option<Arc<dyn Fn() + Send + Sync>>,
     ) -> Option<Self> {
-        Self::start_mode(doc, width, height, request_epoch, wake, true)
+        Self::start_mode(doc, width, height, request_epoch, wake, true, None)
+    }
+
+    /// A settled transaction for a resize from `previous`, the viewport the
+    /// live styles were computed at. When styles are otherwise clean the
+    /// worker restyles only what the viewport change reaches.
+    pub(crate) fn start_settled_resize(
+        doc: &Document, width: f32, height: f32, request_epoch: u64,
+        wake: Option<Arc<dyn Fn() + Send + Sync>>, previous: (f32, f32),
+    ) -> Option<Self> {
+        Self::start_mode(doc, width, height, request_epoch, wake, true, Some(previous))
+    }
+
+    /// Prefer plain input, admitting authenticated settled topology when needed,
+    /// without retrying the initial topology scan. The caller retains the same
+    /// canonical-geometry-before-publication obligation as start_settled().
+    pub(crate) fn start_initial_or_settled(
+        doc: &Document, width: f32, height: f32, request_epoch: u64,
+        wake: Option<Arc<dyn Fn() + Send + Sync>>,
+    ) -> Option<Self> {
+        let admission = classify_admission(doc, width, height, true);
+        Self::start_admitted(doc, width, height, request_epoch, wake.clone(), admission, None)
+            .or_else(|| {
+                // Preserve the old launch-failure retry without rescanning the
+                // already authenticated plain (and therefore settled) topology.
+                if admission == CascadeAdmission::Plain {
+                    Self::start_admitted(doc, width, height, request_epoch, wake, CascadeAdmission::Settled, None)
+                } else { None }
+            })
     }
 
     fn start_mode(
         doc: &Document, width: f32, height: f32, request_epoch: u64,
-        wake: Option<Arc<dyn Fn() + Send + Sync>>, settled: bool,
+        wake: Option<Arc<dyn Fn() + Send + Sync>>, settled: bool, previous: Option<(f32, f32)>,
     ) -> Option<Self> {
         if !(if settled { supported_settled(doc, width, height) }
             else { supported(doc, width, height) }) { return None; }
+        Self::start_admitted(doc, width, height, request_epoch, wake,
+            if settled { CascadeAdmission::Settled } else { CascadeAdmission::Plain }, previous)
+    }
+
+    fn start_admitted(
+        doc: &Document, width: f32, height: f32, request_epoch: u64,
+        wake: Option<Arc<dyn Fn() + Send + Sync>>, admission: CascadeAdmission,
+        previous: Option<(f32, f32)>,
+    ) -> Option<Self> {
+        let settled = match admission {
+            CascadeAdmission::Plain => false,
+            CascadeAdmission::Settled => true,
+            CascadeAdmission::Unsupported => return None,
+        };
+        // Pending style changes need the whole-subtree restyle of the full cursor.
+        let incremental = previous.filter(|_| settled && !doc.style_dirty);
         let _capture = crate::profile::span(crate::profile::Phase::CascadePrepareSnapshot);
         let mut timing = snapshot_timing::Probe::begin();
         let mut inputs = CascadeInputs::capture_timed(doc, width, height, request_epoch, &mut timing);
@@ -1453,7 +1730,8 @@ impl CascadePreparation {
         }
         // Initial supported() excludes every anonymous node; settled input was
         // normalized above. Stylesheet installation cannot change this topology.
-        let snapshot = NormalizedCascadeSnapshot { document: snapshot };
+        let snapshot = NormalizedCascadeSnapshot { document: snapshot,
+            view_transition_state: inputs.environment.view_transition_state.clone() };
         let source = inputs.sheet.clone();
         let source_prepared = inputs.sheet_prepared;
         let (sender, receiver) = mpsc::channel();
@@ -1467,6 +1745,7 @@ impl CascadePreparation {
         std::thread::Builder::new()
             .name("webcore-cascade".into())
             .spawn(move || {
+                crate::scheduling::mark_user_waiting_thread();
                 let _completion = completion;
                 let _worker = crate::profile::span(crate::profile::Phase::CascadePrepareWorker);
                 if worker_cancelled.load(Ordering::Acquire) {
@@ -1478,6 +1757,26 @@ impl CascadePreparation {
                     count_attribution(crate::profile::Phase::CascadePrepareCancelAfterInstall);
                     return;
                 }
+                let restyled = match incremental {
+                    Some(previous) => viewport_incremental_cascade(snapshot, previous),
+                    None => Err(snapshot),
+                };
+                let snapshot = match restyled {
+                    Ok(document) => {
+                        if worker_cancelled.load(Ordering::Acquire) {
+                            count_attribution(crate::profile::Phase::CascadePrepareCancelBeforeSend);
+                            return;
+                        }
+                        let result = sender.send(Some(document));
+                        count_attribution(if result.is_ok() {
+                            crate::profile::Phase::CascadePrepareResultSent
+                        } else {
+                            crate::profile::Phase::CascadePrepareSendFailed
+                        });
+                        return;
+                    }
+                    Err(snapshot) => snapshot,
+                };
                 let Ok(mut cursor) = CascadeCursor::new_prepared_cancellable(snapshot, &worker_cancelled) else {
                     count_attribution(crate::profile::Phase::CascadePrepareCancelCursorPrepare);
                     return;
@@ -1639,12 +1938,40 @@ impl PreparedCascade {
     pub(crate) fn begin_geometry(self, live: &Document, engine: &mut crate::layout::LayoutEngine,
         width: f32, height: f32, request_epoch: u64,
         wake: Option<Arc<dyn Fn() + Send + Sync>>,
-    ) -> Result<JointCascadeGeometryPreparation, CascadeCommitError> {
-        if self.worker_running() { return Err(CascadeCommitError::Unsupported); }
-        if !self.inputs.matches(live, width, height, request_epoch) {
-            return Err(CascadeCommitError::Stale);
+    ) -> Result<JointCascadeGeometryPreparation, BeginGeometryError> {
+        self.begin_geometry_mode(live, engine, width, height, request_epoch, wake, false)
+    }
+
+    pub(crate) fn begin_geometry_with_visible(self, live: &Document, engine: &mut crate::layout::LayoutEngine,
+        width: f32, height: f32, request_epoch: u64,
+        wake: Option<Arc<dyn Fn() + Send + Sync>>,
+    ) -> Result<JointCascadeGeometryPreparation, BeginGeometryError> {
+        self.begin_geometry_mode(live, engine, width, height, request_epoch, wake, true)
+    }
+
+    fn begin_geometry_mode(self, live: &Document, engine: &mut crate::layout::LayoutEngine,
+        width: f32, height: f32, request_epoch: u64,
+        wake: Option<Arc<dyn Fn() + Send + Sync>>, visible: bool,
+    ) -> Result<JointCascadeGeometryPreparation, BeginGeometryError> {
+        let refuse = |reason: &'static str, error| {
+            crate::profile::record_rejection("settled-geometry", reason);
+            Err(BeginGeometryError::Refused(error))
+        };
+        // Inputs first: Unsupported then also certifies that the live document
+        // is still the one the transaction captured.
+        if let Some(reason) = self.inputs.mismatch(live, width, height, request_epoch) {
+            return refuse(reason, CascadeCommitError::Stale);
         }
-        if !self.inputs.accepts_output(&self.snapshot) { return Err(CascadeCommitError::Unsupported); }
+        if self.worker_running() { return refuse("worker-running", CascadeCommitError::Unsupported); }
+        if !self.inputs.accepts_output(&self.snapshot) {
+            return refuse("output", CascadeCommitError::Unsupported);
+        }
+        if let Some(rejection) = crate::layout::preparation::joint_cascade_rejection(
+            &self.snapshot, live, engine, width, height)
+        {
+            crate::profile::record_rejection("joint-geometry", rejection);
+            return Err(BeginGeometryError::Ineligible(Box::new(self)));
+        }
         let mut private = joint_snapshot(live);
         crate::layout::block::unwrap_all_anonymous_blocks(&mut private.root);
         apply_settled_cascade(&mut private.root, self.snapshot.root, &self.inputs.layout_inputs());
@@ -1652,8 +1979,16 @@ impl PreparedCascade {
         private.viewport_w = width;
         private.viewport_h = height;
         private.rebuild_node_index();
-        let geometry = crate::layout::preparation::JointGeometryPreparation::start(
-            live, private, engine, width, height, wake).ok_or(CascadeCommitError::Unsupported)?;
+        let geometry = if visible {
+            crate::layout::preparation::JointGeometryPreparation::start_with_visible(
+                live, private, engine, width, height, wake)
+        } else {
+            crate::layout::preparation::JointGeometryPreparation::start(
+                live, private, engine, width, height, wake)
+        };
+        let Some(geometry) = geometry else {
+            return refuse("joint-geometry-start", CascadeCommitError::Unsupported);
+        };
         Ok(JointCascadeGeometryPreparation { inputs: self.inputs, geometry })
     }
 
@@ -1681,7 +2016,10 @@ impl PreparedCascade {
             return Err(CascadeCommitError::Unsupported);
         }
         drop(validation);
-        fn apply(live: &mut WebCore, mut prepared: WebCore, inputs: &CascadeLayoutInputs) {
+        fn apply(live: &mut WebCore, mut prepared: WebCore, inputs: &CascadeLayoutInputs,
+            inherited_invalidation: Option<bool>,
+        ) {
+            let invalidation = inherited_publication_invalidation(&live.style, &prepared.style, inherited_invalidation);
             let previous_style = apply_cascade_fields(live, &mut prepared);
             let generated = prepared.children.iter().any(is_generated_root);
             if generated {
@@ -1689,10 +2027,12 @@ impl PreparedCascade {
                 let mut children = Vec::with_capacity(prepared.children.len());
                 for prepared in std::mem::take(&mut prepared.children) {
                     if is_generated_root(&prepared) {
+                        let mut prepared = prepared;
+                        if invalidation == Some(true) { super::cascade::mark_layout_subtree_dirty(&mut prepared); }
                         children.push(prepared);
                     } else {
                         let mut child = authored.next().expect("validated authored child");
-                        apply(&mut child, prepared, inputs);
+                        apply(&mut child, prepared, inputs, invalidation);
                         children.push(child);
                     }
                 }
@@ -1702,16 +2042,16 @@ impl PreparedCascade {
                 // Preserve allocations/addresses when this parent's child list
                 // has no generated additions, even if a descendant does.
                 for (live, prepared) in live.children.iter_mut().zip(std::mem::take(&mut prepared.children)) {
-                    apply(live, prepared, inputs);
+                    apply(live, prepared, inputs, invalidation);
                 }
             }
-            finish_prepared_cascade_node(live, &prepared, previous_style, inputs, generated);
+            finish_prepared_cascade_node_mode(live, &prepared, previous_style, inputs, generated, invalidation);
         }
         let layout_inputs = self.inputs.layout_inputs();
         if self.inputs.settled_authored.is_some() {
             crate::layout::block::unwrap_all_anonymous_blocks(&mut live.root);
             apply_settled_cascade(&mut live.root, self.snapshot.root, &layout_inputs);
-        } else { apply(&mut live.root, self.snapshot.root, &layout_inputs); }
+        } else { apply(&mut live.root, self.snapshot.root, &layout_inputs, publication_invalidation()); }
         live.viewport_w = width;
         live.viewport_h = height;
         // Validated sources are identical. Publish the fresh compilation/index
@@ -1756,7 +2096,7 @@ mod tests {
         super::super::cascade::sync_inside_text_marker(owner);
         let marker = output_marker(&prepared.snapshot);
         assert_eq!(marker.children.len(), 1, "append_generated_text removes the empty fallback text");
-        assert_eq!(marker.children[0].style.display, crate::types::Display::None);
+        assert_eq!(marker.children[0].style.box_.display, crate::types::Display::None);
         assert!(prepared.inputs.accepts_output(&prepared.snapshot));
     }
 
@@ -1765,14 +2105,14 @@ mod tests {
         let doc = marker_source("li{list-style:symbols(cyclic url('symbol.png')) inside}");
         let mut prepared = complete_async(&doc);
         let owner = crate::dom::query_selector(&prepared.snapshot.root, "#item").unwrap();
-        assert!(owner.style.list_style_image.is_empty());
+        assert!(owner.style.text.list_style_image.is_empty());
         assert!(output_marker(&prepared.snapshot).children[0].counter_symbol_image);
         let before_style = output_marker(&prepared.snapshot).children[0].style.clone();
         output_marker_mut(&mut prepared.snapshot).children[0].image_load_failed = true;
         let owner = crate::dom::query_selector_mut(&mut prepared.snapshot.root, "#item").unwrap();
         assert!(!super::super::cascade::sync_inside_text_marker(owner));
         assert_eq!(output_marker(&prepared.snapshot).children[0].style.as_ref(), before_style.as_ref());
-        assert_ne!(output_marker(&prepared.snapshot).children[0].style.display, crate::types::Display::None);
+        assert_ne!(output_marker(&prepared.snapshot).children[0].style.box_.display, crate::types::Display::None);
         assert!(prepared.inputs.accepts_output(&prepared.snapshot));
     }
 
@@ -1808,13 +2148,14 @@ mod tests {
                 assert!(prepared.inputs.accepts_output(&prepared.snapshot));
                 let marker = output_marker(&prepared.snapshot);
                 assert!(marker.text.is_empty());
-                assert_eq!(marker.children.len(), 2);
+                // The image alone, followed by Chrome's fixed 7px gap.
+                assert_eq!(marker.children.len(), 1);
                 let owner = crate::dom::query_selector(&prepared.snapshot.root, "#item").unwrap();
-                assert_eq!(marker.children[0].attributes.get("src"), Some(&owner.style.list_style_image));
+                assert_eq!(marker.children[0].attributes.get("src"), Some(&owner.style.text.list_style_image));
                 assert!(marker.children[0].counter_symbol_image && marker.children[0].generated_content_image);
-                assert_eq!(marker.children[1].text, " ");
-                assert_eq!(marker.style.white_space, crate::types::WhiteSpace::Pre);
-                assert_eq!(marker.style.position == crate::types::Position::Absolute, position == "outside");
+                assert_eq!(marker.style.spacing.margin_right, crate::types::CssLength::Px(7.0));
+                assert_eq!(marker.style.text.white_space, crate::types::WhiteSpace::Pre);
+                assert_eq!(marker.style.box_.position == crate::types::Position::Absolute, position == "outside");
             }
             for css in [
                 format!("@counter-style badge{{system:cyclic;symbols:url('marker.svg') 'B';suffix:' '}}li{{list-style:badge {position}}}"),
@@ -1838,21 +2179,21 @@ mod tests {
         let prepared = complete_async(&doc);
         for mutation in ["owner-display", "owner-source", "owner-content-none", "position", "parts", "marker-text",
             "image-source", "counter-flag", "generated-flag", "child-style", "zero-id", "duplicate-id",
-            "extra-child", "missing-child", "nested-child", "text", "role"] {
+            "extra-child", "missing-child", "nested-child", "gap", "role"] {
             let mut output = prepared.snapshot.clone();
             match mutation {
                 "owner-display" => {
                     let owner = crate::dom::query_selector_mut(&mut output.root, "#item").unwrap();
-                    Arc::make_mut(&mut owner.style).display = crate::types::Display::Block;
+                    Arc::make_mut(&mut owner.style).box_.display = crate::types::Display::Block;
                 }
                 "owner-source" => {
                     let owner = crate::dom::query_selector_mut(&mut output.root, "#item").unwrap();
-                    Arc::make_mut(&mut owner.style).list_style_image = "other.svg".into();
+                    Arc::make_mut(&mut owner.style).text.list_style_image = "other.svg".into();
                 }
                 "owner-content-none" => {
                     let owner = crate::dom::query_selector_mut(&mut output.root, "#item").unwrap();
                     let mut style = ComputedStyle::default(); style.rare_mut().content = "none".into();
-                    Arc::make_mut(&mut owner.style).marker_style = Some(Box::new(style));
+                    Arc::make_mut(&mut owner.style).marker_style = Some(std::sync::Arc::new(style));
                 }
                 "role" => {
                     let owner = crate::dom::query_selector_mut(&mut output.root, "#item").unwrap();
@@ -1861,19 +2202,19 @@ mod tests {
                 mutation => {
                     let marker = output_marker_mut(&mut output);
                     match mutation {
-                        "position" => Arc::make_mut(&mut marker.style).position = crate::types::Position::Static,
+                        "position" => Arc::make_mut(&mut marker.style).box_.position = crate::types::Position::Static,
                         "parts" => Arc::make_mut(&mut marker.style).rare_mut().resolved_counter_parts.clear(),
                         "marker-text" => marker.text = "bad".into(),
                         "image-source" => { marker.children[0].attributes.insert("src", "other.svg"); }
                         "counter-flag" => marker.children[0].counter_symbol_image = false,
                         "generated-flag" => marker.children[0].generated_content_image = false,
-                        "child-style" => Arc::make_mut(&mut marker.children[0].style).position = crate::types::Position::Fixed,
+                        "child-style" => Arc::make_mut(&mut marker.children[0].style).box_.position = crate::types::Position::Fixed,
                         "zero-id" => marker.children[0].node_id = 0,
-                        "duplicate-id" => marker.children[1].node_id = marker.children[0].node_id,
+                        "duplicate-id" => marker.node_id = marker.children[0].node_id,
                         "extra-child" => marker.children.push(WebCore::new("#text")),
                         "missing-child" => { marker.children.pop(); }
                         "nested-child" => marker.children[0].children.push(WebCore::new("span")),
-                        "text" => marker.children[1].text = "bad".into(),
+                        "gap" => Arc::make_mut(&mut marker.style).spacing.margin_right = crate::types::CssLength::Zero,
                         _ => unreachable!(),
                     }
                 }
@@ -1902,7 +2243,7 @@ mod tests {
         assert!(!fallback.is_empty());
         assert!(prepared.inputs.accepts_output(&prepared.snapshot));
         let marker = output_marker(&prepared.snapshot);
-        assert_eq!(marker.children[0].style.display, crate::types::Display::None);
+        assert_eq!(marker.children[0].style.box_.display, crate::types::Display::None);
         assert_eq!(marker.children[1].text, fallback);
         output_marker_mut(&mut prepared.snapshot).children[0].attributes.insert("src", "other.svg");
         assert!(!prepared.inputs.accepts_output(&prepared.snapshot));
@@ -1932,8 +2273,8 @@ mod tests {
         prepared_replacement.commit(&mut replacement, 640.0, 480.0, 9).unwrap();
         let replaced = &output_marker(&replacement).children[0];
         let replacement_owner = crate::dom::query_selector(&replacement.root, "#item").unwrap();
-        assert_eq!(replaced.attributes.get("src"), Some(&replacement_owner.style.list_style_image));
-        assert!(replacement_owner.style.list_style_image.ends_with("replacement.svg"));
+        assert_eq!(replaced.attributes.get("src"), Some(&replacement_owner.style.text.list_style_image));
+        assert!(replacement_owner.style.text.list_style_image.ends_with("replacement.svg"));
         assert_ne!(replaced.node_id, image_id);
         assert!(replaced.image_data.is_none(), "changed source must not inherit the old decoded payload");
 
@@ -1949,7 +2290,7 @@ mod tests {
             error: "test failure".into() }).unwrap();
         let poll = live.poll_pending_images_budgeted(1, Duration::ZERO);
         assert!(poll.needs_relayout);
-        assert_eq!(output_marker(&live).children[0].style.display, crate::types::Display::None);
+        assert_eq!(output_marker(&live).children[0].style.box_.display, crate::types::Display::None);
         let fallback = output_marker(&live).children[1].text.clone();
         assert!(!fallback.is_empty());
         assert_eq!(prepared.commit(&mut live, 640.0, 480.0, 9), Err(CascadeCommitError::Stale));
@@ -2058,8 +2399,8 @@ mod tests {
             let mut changed = doc.clone();
             let mut pseudo = WebCore::new("::before");
             pseudo.node_id = crate::dom::arena::next_shadow_node_id();
-            Arc::make_mut(&mut changed.root.style).before_style = Some(Box::new(pseudo.style.as_ref().clone()));
-            Arc::make_mut(&mut pseudo.style).font_weight = crate::types::FontWeight::Bold;
+            Arc::make_mut(&mut changed.root.style).before_style = Some(std::sync::Arc::new(pseudo.style.as_ref().clone()));
+            Arc::make_mut(&mut pseudo.style).font.font_weight = crate::types::FontWeight::Bold;
             changed.root.children.insert(0, pseudo);
             check(&changed, false, Some("generated-style-mismatch"));
         }
@@ -2154,16 +2495,315 @@ mod tests {
             let mut prepared = live.clone();
             let style = Arc::make_mut(&mut prepared.style);
             match case {
-                "width" => style.width = crate::types::CssLength::Px(80.0),
-                "font" => style.font_size = crate::types::CssLength::Px(24.0),
-                "paint" => style.color = crate::types::Color::rgb(255, 0, 0),
+                "width" => style.box_.width = crate::types::CssLength::Px(80.0),
+                "font" => style.font.font_size = crate::types::CssLength::Px(24.0),
+                "paint" => style.text.color = crate::types::Color::rgb(255, 0, 0),
                 "variables" => { Arc::make_mut(&mut style.custom_props).insert("--size".into(), "80px".into()); }
-                _ => style.display = crate::types::Display::None,
+                _ => style.box_.display = crate::types::Display::None,
             }
             let previous = apply_cascade_fields(&mut live, &mut prepared);
             finish_prepared_cascade_node(&mut live, &prepared, previous, &inputs, false);
             assert!(live.layout.layout_dirty && live.layout.intrinsic_dirty && live.layout.paint_dirty && live.has_dirty_layout_descendant, "case={case}");
             assert!(live.layout.cached_intrinsic_w.get().is_nan(), "case={case}");
+        }
+    }
+
+    fn prepared_invalidation_mode<R>(original: bool, run: impl FnOnce() -> R) -> (R, usize) {
+        struct Restore(bool);
+        impl Drop for Restore {
+            fn drop(&mut self) { ORIGINAL_PREPARED_INVALIDATION.set(self.0); }
+        }
+        let _restore = Restore(ORIGINAL_PREPARED_INVALIDATION.replace(original));
+        super::super::cascade::SUBTREE_INVALIDATION_NODE_VISITS.set(0);
+        let result = run();
+        (result, super::super::cascade::SUBTREE_INVALIDATION_NODE_VISITS.get())
+    }
+
+    fn seed_invalidation_caches(node: &mut WebCore) {
+        node.layout.last_containing_width = 640.0;
+        node.layout.layout_dirty = false;
+        node.layout.intrinsic_dirty = false;
+        node.layout.paint_dirty = false;
+        node.has_dirty_layout_descendant = false;
+        node.layout.cached_intrinsic_w.set(37.0);
+        node.layout.line_cache.push(crate::types::LayoutLine {
+            width: 37.0, char_x: vec![0.0, 13.0, 37.0], ..Default::default()
+        });
+        for child in &mut node.children { seed_invalidation_caches(child); }
+        if let Some(shadow) = &mut node.shadow_root {
+            for child in &mut shadow.children { seed_invalidation_caches(child); }
+        }
+    }
+
+    fn compare_invalidation_state(a: &WebCore, b: &WebCore) {
+        compare_styles(a, b);
+        assert_eq!(a.node_id, b.node_id);
+        assert_eq!((a.layout.layout_dirty, a.layout.intrinsic_dirty, a.layout.paint_dirty,
+            a.has_dirty_layout_descendant, a.cascade_dirty, a.has_dirty_descendant),
+            (b.layout.layout_dirty, b.layout.intrinsic_dirty, b.layout.paint_dirty,
+            b.has_dirty_layout_descendant, b.cascade_dirty, b.has_dirty_descendant), "{}", a.tag);
+        assert_eq!(a.layout.cached_intrinsic_w.get().to_bits(), b.layout.cached_intrinsic_w.get().to_bits());
+        assert_eq!(format!("{:?}", a.layout.line_cache), format!("{:?}", b.layout.line_cache));
+        assert_eq!(format!("{:?}", a.layout.inline_runs), format!("{:?}", b.layout.inline_runs));
+        for (a, b) in a.children.iter().zip(&b.children) { compare_invalidation_state(a, b); }
+        if let (Some(a), Some(b)) = (&a.shadow_root, &b.shadow_root) {
+            for (a, b) in a.children.iter().zip(&b.children) { compare_invalidation_state(a, b); }
+        }
+    }
+
+    fn publish_invalidation_fixture(doc: &Document, snapshot: &Document, settled: bool, original: bool)
+        -> (Document, usize)
+    {
+        let mut live = doc.clone();
+        let mut inputs = CascadeInputs::capture(doc, 640.0, 480.0, 0);
+        if settled { inputs.settled_authored = Some(settled_authored_inputs(&doc.root).unwrap()); }
+        let prepared = PreparedCascade { inputs, snapshot: snapshot.clone(), worker: None };
+        let (_, visits) = prepared_invalidation_mode(original, || {
+            assert_eq!(prepared.commit(&mut live, 640.0, 480.0, 0), Ok(()));
+        });
+        (live, visits)
+    }
+
+    #[test]
+    fn prepared_subtree_invalidation_nested_original_oracle_and_exact_work() {
+        // Debug publication holds owned WebCore values at each level in both
+        // modes; 64 levels fit the default 2 MiB test-thread stack.
+        std::thread::Builder::new().stack_size(2 * 1024 * 1024).spawn(|| {
+            for depth in [1, 16, 64] {
+                let mut doc = initial_fixture("");
+                let mut root = WebCore::new("div");
+                Arc::make_mut(&mut root.style).box_.text_decoration.underline = true;
+                for _ in 1..depth {
+                    let mut parent = WebCore::new("div");
+                    Arc::make_mut(&mut parent.style).box_.text_decoration.underline = true;
+                    parent.children.push(root); root = parent;
+                }
+                doc.root = root;
+                seed_invalidation_caches(&mut doc.root);
+                let mut snapshot = prepare_snapshot(&doc, 640.0, 480.0);
+                fn recolor(node: &mut WebCore) {
+                    Arc::make_mut(&mut node.style).text.color = crate::types::Color::rgb(255, 0, 0);
+                    for child in &mut node.children { recolor(child); }
+                }
+                recolor(&mut snapshot.root);
+                for settled in [false, true] {
+                    let (old, old_work) = publish_invalidation_fixture(&doc, &snapshot, settled, true);
+                    let (new, work) = publish_invalidation_fixture(&doc, &snapshot, settled, false);
+                    compare_invalidation_state(&new.root, &old.root);
+                    assert_eq!(old_work, depth * (depth + 1) / 2);
+                    assert_eq!(work, depth);
+                }
+            }
+        }).unwrap().join().unwrap();
+    }
+
+    #[test]
+    fn prepared_subtree_invalidation_unchanged_shallow_and_predirty_caches_match_original() {
+        for case in ["unchanged", "parent", "siblings", "predirty"] {
+            let mut doc = initial_fixture("");
+            doc.root = WebCore::new("main");
+            for _ in 0..32 { doc.root.children.push(WebCore::new("div")); }
+            Arc::make_mut(&mut doc.root.style).box_.text_decoration.underline = true;
+            for child in &mut doc.root.children {
+                Arc::make_mut(&mut child.style).box_.text_decoration.underline = true;
+            }
+            seed_invalidation_caches(&mut doc.root);
+            if case == "predirty" {
+                fn dirty(node: &mut WebCore) {
+                    node.layout.layout_dirty = true; node.layout.intrinsic_dirty = true;
+                    node.has_dirty_layout_descendant = true;
+                    for child in &mut node.children { dirty(child); }
+                }
+                dirty(&mut doc.root);
+            }
+            let retained = doc.root.style.clone();
+            let mut snapshot = prepare_snapshot(&doc, 640.0, 480.0);
+            if case == "parent" || case == "predirty" {
+                Arc::make_mut(&mut snapshot.root.style).text.color = crate::types::Color::rgb(255, 0, 0);
+            } else if case == "siblings" {
+                for child in snapshot.root.children.iter_mut().take(2) {
+                    Arc::make_mut(&mut child.style).text.color = crate::types::Color::rgb(255, 0, 0);
+                }
+            }
+            let (old, old_work) = publish_invalidation_fixture(&doc, &snapshot, false, true);
+            let (new, work) = publish_invalidation_fixture(&doc, &snapshot, false, false);
+            compare_invalidation_state(&new.root, &old.root);
+            let expected = match case { "unchanged" => 0, "siblings" => 2, _ => 33 };
+            assert_eq!((old_work, work), (expected, expected), "{case}");
+            if case == "unchanged" || case == "siblings" {
+                assert!(Arc::ptr_eq(&new.root.style, &retained));
+                assert_eq!(new.root.layout.line_cache.len(), 1);
+                assert_eq!(new.root.children[31].layout.line_cache.len(), 1);
+            } else {
+                assert!(new.root.children.iter().all(|child| child.layout.line_cache.is_empty()));
+            }
+        }
+    }
+
+    #[test]
+    fn prepared_subtree_invalidation_generated_reconciliation_and_wrappers_match_original() {
+        for case in ["retained", "insert", "remove", "mixed"] {
+            let css = match case {
+                "insert" => "",
+                "mixed" => "main::before{content:'Head' url('badge.svg') 'Tail';display:flex}",
+                _ => "main::before{content:'Prefix';display:block}main::after{content:'Suffix'}",
+            };
+            let mut doc = settled_fixture(css);
+            seed_invalidation_caches(&mut doc.root);
+            let extra = match case {
+                "insert" => "main::before{content:'New';display:block}",
+                "remove" => "main::before{content:none}main::after{content:none}",
+                _ => "",
+            };
+            doc.stylesheet.parse_and_add_author(&format!(
+                "main{{text-decoration:underline;color:red}}{extra}"));
+            doc.stylesheet.rebuild_index();
+            let prepared = complete_settled_async(&doc, 640.0);
+            let (mut old, _) = publish_invalidation_fixture(&doc, &prepared.snapshot, true, true);
+            let (mut new, _) = publish_invalidation_fixture(&doc, &prepared.snapshot, true, false);
+            compare_invalidation_state(&new.root, &old.root);
+            let mut engine = crate::layout::LayoutEngine::new();
+            let mut reference = crate::layout::LayoutEngine::new();
+            engine.viewport_h = 480.0; reference.viewport_h = 480.0;
+            engine.layout_after_full_cascade(&mut new, 640.0);
+            reference.layout_after_full_cascade(&mut old, 640.0);
+            compare_geometry(&new.root, &old.root);
+        }
+    }
+
+    #[test]
+    #[ignore = "manual optimized paired complete-publication benchmark"]
+    fn prepared_subtree_invalidation_complete_publication_release_benchmark() {
+        use std::hint::black_box;
+        use std::time::Instant;
+
+        assert!(!cfg!(debug_assertions), "run this ignored benchmark in an optimized test binary");
+        struct RestoreCounting(bool);
+        impl Drop for RestoreCounting {
+            fn drop(&mut self) { super::super::cascade::COUNT_SUBTREE_INVALIDATION_NODES.set(self.0); }
+        }
+        let _counting = RestoreCounting(super::super::cascade::COUNT_SUBTREE_INVALIDATION_NODES.replace(false));
+
+        fn batch(doc: &Document, snapshot: &Document, original: bool, iterations: usize) -> f64 {
+            // Preparation/cloning is identical and outside timing. Each receipt
+            // is consumed once; validation, publication, index rebuilding and
+            // receipt destruction are all inside the measured commit call.
+            let mut jobs = (0..iterations).map(|_| {
+                let live = doc.clone();
+                let prepared = PreparedCascade { inputs: CascadeInputs::capture(doc, 640.0, 480.0, 0),
+                    snapshot: snapshot.clone(), worker: None };
+                (live, Some(prepared))
+            }).collect::<Vec<_>>();
+            let (elapsed, visits) = prepared_invalidation_mode(original, || {
+                let start = Instant::now();
+                for (live, prepared) in &mut jobs {
+                    black_box(prepared.take().unwrap().commit(black_box(live), 640.0, 480.0, 0)).unwrap();
+                }
+                start.elapsed().as_secs_f64()
+            });
+            assert_eq!(visits, 0, "invalidation work counting must be disabled while timing");
+            black_box(&jobs);
+            elapsed * 1e6 / iterations as f64
+        }
+
+        fn median(samples: &mut [f64]) -> f64 {
+            samples.sort_by(f64::total_cmp);
+            let middle = samples.len() / 2;
+            (samples[middle - 1] + samples[middle]) / 2.0
+        }
+
+        eprintln!("Prepared publication: full commit, no parse/capture/reset/output-drop timed; invalidation counts OFF, residual test guards/instrumentation remain. Ratio new/original >1 is slower.");
+        for case in ["shallow", "unchanged", "wide", "nested"] {
+            let mut doc = initial_fixture("");
+            doc.root = WebCore::new("div");
+            Arc::make_mut(&mut doc.root.style).box_.text_decoration.underline = true;
+            if case == "nested" {
+                for _ in 1..64 {
+                    let mut parent = WebCore::new("div");
+                    Arc::make_mut(&mut parent.style).box_.text_decoration.underline = true;
+                    parent.children.push(doc.root); doc.root = parent;
+                }
+            } else {
+                let count = if case == "shallow" { 1 } else { 128 };
+                for _ in 0..count {
+                    let mut child = WebCore::new("div");
+                    Arc::make_mut(&mut child.style).box_.text_decoration.underline = true;
+                    doc.root.children.push(child);
+                }
+            }
+            seed_invalidation_caches(&mut doc.root);
+            let mut snapshot = prepare_snapshot(&doc, 640.0, 480.0);
+            fn recolor(node: &mut WebCore) {
+                Arc::make_mut(&mut node.style).text.color = crate::types::Color::rgb(255, 0, 0);
+                for child in &mut node.children { recolor(child); }
+            }
+            match case {
+                "nested" => recolor(&mut snapshot.root),
+                "wide" => { for child in &mut snapshot.root.children { recolor(child); } }
+                "shallow" => { Arc::make_mut(&mut snapshot.root.style).text.color = crate::types::Color::rgb(255, 0, 0); }
+                _ => {}
+            }
+            let (old, _) = publish_invalidation_fixture(&doc, &snapshot, false, true);
+            let (new, _) = publish_invalidation_fixture(&doc, &snapshot, false, false);
+            compare_invalidation_state(&new.root, &old.root);
+            let estimate = batch(&doc, &snapshot, true, 1);
+            let iterations = (2000.0 / estimate.max(1.0)).ceil().clamp(1.0, 64.0) as usize;
+            let (mut old_times, mut new_times, mut ratios) = (Vec::new(), Vec::new(), Vec::new());
+            for trial in 0..14 {
+                let mut pair = [0.0; 2];
+                for original in if trial % 2 == 0 { [true, false] } else { [false, true] } {
+                    pair[usize::from(!original)] = batch(&doc, &snapshot, original, iterations);
+                }
+                if trial >= 2 {
+                    old_times.push(pair[0]); new_times.push(pair[1]); ratios.push(pair[1] / pair[0]);
+                }
+            }
+            let old_us = median(&mut old_times);
+            let new_us = median(&mut new_times);
+            let ratio = median(&mut ratios);
+            eprintln!("Prepared publication {case} n={iterations} pairs=12: original={old_us:.3}us new={new_us:.3}us delta={:+.3}us paired ratio={ratio:.4} range={:.4}..{:.4}",
+                new_us - old_us, ratios[0], ratios[ratios.len() - 1]);
+        }
+    }
+
+    #[test]
+    fn prepared_subtree_invalidation_general_wrapper_preserves_shadow_and_predicate_oracle() {
+        // Frozen pre-extraction style completion; the general synchronous path
+        // must retain both its predicate and recursive shadow/cache effects.
+        fn original(root: &mut WebCore, previous: Arc<ComputedStyle>) -> bool {
+            let display = matches!(previous.box_.display, crate::types::Display::None)
+                != matches!(root.style.box_.display, crate::types::Display::None);
+            let decorated = |style: &ComputedStyle| style.box_.text_decoration.has_lines();
+            let decoration = (decorated(&previous) || decorated(&root.style))
+                && (previous.box_.text_decoration != root.style.box_.text_decoration
+                    || previous.box_.text_decoration_color != root.style.box_.text_decoration_color
+                    || previous.box_.text_decoration_color.unwrap_or(previous.text.color)
+                        != root.style.box_.text_decoration_color.unwrap_or(root.style.text.color)
+                    || previous.box_.text_decoration_style != root.style.box_.text_decoration_style
+                    || previous.box_.text_decoration_thickness != root.style.box_.text_decoration_thickness);
+            let changed = !Arc::ptr_eq(&root.style, &previous) && root.style.as_ref() != previous.as_ref();
+            if changed || root.layout.last_containing_width <= 0.0 { root.layout.layout_dirty = true; }
+            if !changed { root.style = previous; }
+            if display || decoration { super::super::cascade::mark_layout_subtree_dirty(root); }
+            changed
+        }
+        for (property, value) in [("color", "red"), ("display", "none"),
+            ("text-decoration", "none"), ("text-decoration", "overline"),
+            ("text-decoration-color", "blue"), ("text-decoration-style", "wavy"),
+            ("text-decoration-thickness", "3px"), ("width", "12px"), ("color", "black")]
+        {
+            let mut node = WebCore::new("div");
+            node.children.push(WebCore::new("span"));
+            node.attach_shadow(crate::types::ShadowMode::Open, "<b>Shadow</b>");
+            Arc::make_mut(&mut node.style).box_.text_decoration.underline = true;
+            seed_invalidation_caches(&mut node);
+            let previous = node.style.clone();
+            super::super::apply_property(Arc::make_mut(&mut node.style), property, value);
+            let mut expected = node.clone();
+            let old = original(&mut expected, previous.clone());
+            let new = super::super::cascade::finish_cascade_style(&mut node, previous);
+            assert_eq!(new, old, "{property}:{value}");
+            compare_invalidation_state(&node, &expected);
         }
     }
 
@@ -2252,7 +2892,7 @@ mod tests {
         let inputs = HashMap::from([(live.node_id, CascadeLayoutInput::capture(&live))]);
         let mut prepared = live.clone();
         prepared.text = "new counter text".into();
-        reconcile_generated(&mut live, prepared, &inputs);
+        reconcile_generated(&mut live, prepared, &inputs, None);
         assert!(Arc::ptr_eq(&live.style, &identity));
         assert_eq!(live.text, "new counter text");
         assert!(live.layout.layout_dirty && live.layout.intrinsic_dirty && live.layout.paint_dirty);
@@ -2284,7 +2924,7 @@ mod tests {
                             let owner = doc.find_webcore_mut(id).unwrap();
                             let mut wrapper = WebCore::new("anonymous-block");
                             wrapper.node_id = 0;
-                            Arc::make_mut(&mut wrapper.style).display = crate::types::Display::Block;
+                            Arc::make_mut(&mut wrapper.style).box_.display = crate::types::Display::Block;
                             wrapper.children = std::mem::take(&mut owner.children);
                             owner.children.push(wrapper);
                         }
@@ -2344,6 +2984,29 @@ mod tests {
         doc
     }
 
+    #[test]
+    fn prepared_cascade_authenticates_and_matches_the_active_view_transition() {
+        let mut doc = initial_fixture("html:active-view-transition-type(Foo) #entry { color: green }");
+        let before = CascadeDocumentEnvironment::capture(&doc);
+        doc.start_view_transition(vec!["Foo".into()]);
+        assert!(!before.matches(&doc));
+        let active = CascadeDocumentEnvironment::capture(&doc);
+        let snapshot = normalized_handoff_input(&doc, false);
+        let mut cursor = CascadeCursor::new_prepared_cancellable(snapshot, &AtomicBool::new(false)).unwrap();
+        while !cursor.is_complete() {
+            cursor.step(128, Duration::ZERO);
+        }
+        let result = cursor.into_document().unwrap();
+        let leaf = result.query_selector("#entry").unwrap();
+        assert_eq!(result.computed_style_property_current(leaf, "color"), "rgb(0, 128, 0)");
+        assert!(active.matches(&doc));
+        doc.view_transition.as_mut().unwrap().types = vec!["foo".into()];
+        assert!(!active.matches(&doc));
+        doc.clear_view_transition();
+        assert!(!active.matches(&doc));
+        assert!(before.matches(&doc));
+    }
+
     fn normalized_handoff_input(doc: &Document, settled: bool) -> PreparedCascadeSnapshot {
         let mut inputs = CascadeInputs::capture(doc, 640.0, 480.0, 7);
         let mut snapshot = prepare_snapshot(doc, 640.0, 480.0);
@@ -2355,8 +3018,8 @@ mod tests {
         } else {
             assert!(supported(doc, 640.0, 480.0));
         }
-        install_normalized_snapshot_sources(NormalizedCascadeSnapshot { document: snapshot },
-            &inputs.sheet, inputs.sheet_prepared)
+        install_normalized_snapshot_sources(NormalizedCascadeSnapshot { document: snapshot,
+            view_transition_state: inputs.environment.view_transition_state.clone() }, &inputs.sheet, inputs.sheet_prepared)
     }
 
     #[test]
@@ -2572,7 +3235,7 @@ mod tests {
             let mut doc = fixture();
             let PreparedCascade { inputs, mut snapshot, .. } = complete(&doc);
             match mutation {
-                "style" => Arc::make_mut(&mut doc.root.style).color = crate::types::Color::rgb(1, 2, 3),
+                "style" => Arc::make_mut(&mut doc.root.style).text.color = crate::types::Color::rgb(1, 2, 3),
                 "text" => doc.root.children[0].text.push_str("changed"),
                 "output" => snapshot.root.tag = "invalid".into(),
                 _ => {}
@@ -2612,7 +3275,7 @@ mod tests {
             reset_commit_counts();
             assert!(matches!(job.poll_and_commit(&mut doc, 640.0, 480.0, 0), CascadeCommitPoll::Pending));
             assert_eq!(commit_counts(), (0, 0, 0));
-            if changed { Arc::make_mut(&mut doc.root.style).color = crate::types::Color::WHITE; }
+            if changed { Arc::make_mut(&mut doc.root.style).text.color = crate::types::Color::WHITE; }
             let before = doc.root.style.clone();
             sender.send(None).unwrap();
             let result = job.poll_and_commit(&mut doc, 640.0, 480.0, 0);
@@ -2646,7 +3309,7 @@ mod tests {
                 else { panic!("valid completed output must be ready"); };
             assert_eq!(counts(), (0, 1, nodes), "poll must validate live nodes once without repeating admission");
             if changed_after_poll {
-                Arc::make_mut(&mut doc.root.style).color = crate::types::Color::rgb(1, 2, 3);
+                Arc::make_mut(&mut doc.root.style).text.color = crate::types::Color::rgb(1, 2, 3);
             }
             let style = doc.root.style.clone();
             reset_counts();
@@ -2844,7 +3507,7 @@ mod tests {
         let mut cursor = CascadeCursor::new(snapshot);
         while !cursor.is_complete() { cursor.step(3, Duration::ZERO); }
         let output = cursor.into_document().unwrap();
-        assert_eq!(output.root.style.font_size, crate::types::CssLength::Px(20.0));
+        assert_eq!(output.root.style.font.font_size, crate::types::CssLength::Px(20.0));
         assert!(output.stylesheet.inspect_mode);
         assert_eq!(output.stylesheet.device_pixel_ratio(), doc.device_pixel_ratio);
         assert_eq!(format!("{:?}", doc.stylesheet.rules[rule].compiled_decls), compiled);
@@ -2951,6 +3614,55 @@ mod tests {
         }
     }
 
+    fn settled_snapshot_at(doc: &Document, width: f32, height: f32) -> PreparedCascadeSnapshot {
+        let inputs = CascadeInputs::capture(doc, width, height, 7);
+        let mut snapshot = prepare_snapshot(doc, width, height);
+        crate::layout::block::unwrap_all_anonymous_blocks(&mut snapshot.root);
+        install_normalized_snapshot_sources(NormalizedCascadeSnapshot { document: snapshot,
+            view_transition_state: inputs.environment.view_transition_state.clone() }, &inputs.sheet, inputs.sheet_prepared)
+    }
+
+    #[test]
+    fn viewport_incremental_worker_cascade_matches_full_cursor() {
+        let css = "main::before{content:'P';display:block;width:10vw}\
+            @media(min-width:700px){main{color:red}a::after{content:'wide'}}\
+            @media(min-width:700px){main{--badge:'Wide'}}a::after{content:var(--badge)}\
+            aside{border-left:2vw solid}aside span{border-left-width:inherit;border-left-style:solid}\
+            ol{font-size:2vw}#entry{height:5vh;margin-top:1vmin}\
+            @property --gap{syntax:'<length>';inherits:true;initial-value:1vw}\
+            @property --pad{syntax:'<length>';inherits:false;initial-value:2px}\
+            @media(min-width:700px){main{--gap:1em;font-size:20px}}\
+            main *{padding-left:var(--gap);--pad:1em;margin-left:var(--pad)}aside{outline:var(--pad) solid}";
+        let doc = settled_fixture(css);
+        for (width, height) in [(800.0, 480.0), (640.0, 300.0), (500.0, 700.0), (640.0, 480.0)] {
+            let mut full = CascadeCursor::new_prepared_cancellable(
+                settled_snapshot_at(&doc, width, height), &AtomicBool::new(false)).unwrap();
+            while !full.is_complete() { full.step(64, Duration::ZERO); }
+            let expected = full.into_document().unwrap();
+            let actual = viewport_incremental_cascade(settled_snapshot_at(&doc, width, height), (640.0, 480.0))
+                .unwrap_or_else(|_| panic!("{width}x{height} refused"));
+            compare_styles(&actual.root, &expected.root);
+            // Layout invalidation published onto the live tree.
+            let publish = |output: Document| {
+                let inputs = CascadeInputs::capture(&doc, width, height, 7);
+                let mut live = joint_snapshot(&doc);
+                crate::layout::block::unwrap_all_anonymous_blocks(&mut live.root);
+                apply_settled_cascade(&mut live.root, output.root, &inputs.layout_inputs());
+                live
+            };
+            // The cursor restyles every node and may invalidate more; the
+            // incremental lane must never invalidate a node the cursor keeps.
+            fn compare_flags(a: &WebCore, b: &WebCore, size: (f32, f32)) {
+                if is_generated_root(a) { return; }
+                let (a_flags, b_flags) = (CascadeLayoutInput::capture(a).flags, CascadeLayoutInput::capture(b).flags);
+                assert!(a_flags.iter().zip(b_flags).all(|(a, b)| !a || b),
+                    "{size:?} {} #{}: incremental {a_flags:?} cursor {b_flags:?}", a.tag, a.node_id);
+                for (a, b) in a.children.iter().zip(&b.children) { compare_flags(a, b, size); }
+            }
+            compare_flags(&publish(actual).root, &publish(expected).root, (width, height));
+        }
+    }
+
     fn compare_styles(a: &WebCore, b: &WebCore) {
         assert_eq!(a.tag, b.tag);
         assert_eq!(a.text, b.text, "{}", a.tag);
@@ -3022,6 +3734,256 @@ mod tests {
         }
     }
 
+    // Frozen pre-classifier admission, including its original traversal order
+    // and early exits. Do not implement this oracle through classify_admission.
+    fn original_initial_or_settled_admission(doc: &Document, width: f32, height: f32)
+        -> (CascadeAdmission, usize, usize)
+    {
+        fn original(doc: &Document, width: f32, height: f32, settled: bool,
+            walks: &mut usize, visits: &mut usize,
+        ) -> bool {
+            if !(width.is_finite() && width > 0.0 && height.is_finite() && height > 0.0
+                && doc.device_pixel_ratio.is_finite() && doc.device_pixel_ratio > 0.0
+                && doc.animation_overrides.is_empty() && doc.active_animations.is_empty()
+                && doc.transition_states.is_empty()) { return false; }
+            *walks += 1;
+            let mut ids = HashSet::new();
+            let mut pending = vec![(&doc.root, 0)];
+            while let Some((node, depth)) = pending.pop() {
+                *visits += 1;
+                if depth >= MAX_DEPTH || node.shadow_root.is_some()
+                    || crate::types::is_projected_slot_subtree(node)
+                    || (node.tag.starts_with("::") && (!settled
+                        || !matches!(node.tag.as_str(), "::before" | "::after" | "::marker")))
+                    || (node.tag.starts_with("anonymous-") && (!settled
+                        || !crate::layout::preparation::anonymous(node)
+                        || !node.text.is_empty() || !node.attributes.is_empty()))
+                    || (node.node_id != 0 && !ids.insert(node.node_id))
+                { return false; }
+                pending.extend(node.children.iter().map(|child| (child, depth + 1)));
+            }
+            true
+        }
+        let (mut walks, mut visits) = (0, 0);
+        let admission = if original(doc, width, height, false, &mut walks, &mut visits) {
+            CascadeAdmission::Plain
+        } else if original(doc, width, height, true, &mut walks, &mut visits) {
+            CascadeAdmission::Settled
+        } else { CascadeAdmission::Unsupported };
+        (admission, walks, visits)
+    }
+
+    #[test]
+    fn combined_cascade_admission_matches_original_environment_topology_and_depth() {
+        let source = initial_fixture("");
+        for case in ["plain", "before", "after", "marker", "unknown-pseudo",
+            "wrapper", "table-wrapper", "unknown-wrapper", "wrapper-text", "wrapper-attribute",
+            "duplicate", "zero-ids", "shadow", "projected", "generated-projected",
+            "depth-limit", "depth-overflow", "width", "height", "dpr",
+            "animation", "active-animation", "transition"]
+        {
+            let mut doc = source.clone();
+            let (mut width, mut height) = (640.0, 480.0);
+            match case {
+                "before" | "after" | "marker" | "unknown-pseudo" => {
+                    doc.root.children.push(WebCore::new(match case {
+                        "before" => "::before", "after" => "::after", "marker" => "::marker",
+                        _ => "::unknown",
+                    }));
+                }
+                "wrapper" | "table-wrapper" | "unknown-wrapper" | "wrapper-text" | "wrapper-attribute" => {
+                    let mut node = WebCore::new(match case {
+                        "table-wrapper" => "anonymous-table-cell",
+                        "unknown-wrapper" => "anonymous-unknown", _ => "anonymous-block",
+                    });
+                    // Canonical formatting wrappers have no authored DOM ID.
+                    node.node_id = 0;
+                    if case == "wrapper-text" { node.text = "Not empty".into(); }
+                    if case == "wrapper-attribute" { node.attributes.insert("class", "named"); }
+                    doc.root.children.push(node);
+                }
+                "duplicate" => {
+                    let id = doc.get_element_by_id("owner").unwrap();
+                    let mut node = WebCore::new("div"); node.node_id = id;
+                    doc.root.children.push(node);
+                }
+                "zero-ids" => {
+                    for tag in ["div", "span"] {
+                        let mut node = WebCore::new(tag); node.node_id = 0;
+                        doc.root.children.push(node);
+                    }
+                }
+                "shadow" => { doc.root.attach_shadow(crate::types::ShadowMode::Open, "<b></b>"); }
+                "projected" => { doc.root.data.insert(crate::types::PROJECTED_SLOT_MARKER.into(), "1".into()); }
+                "generated-projected" => {
+                    let mut node = WebCore::new("::before");
+                    let mut child = WebCore::new("b");
+                    child.data.insert(crate::types::PROJECTED_SLOT_MARKER.into(), "1".into());
+                    node.children.push(child); doc.root.children.push(node);
+                }
+                "depth-limit" | "depth-overflow" => {
+                    let depth = if case == "depth-limit" { MAX_DEPTH - 1 } else { MAX_DEPTH };
+                    let mut root = WebCore::new("div"); root.node_id = 1000;
+                    for index in 0..depth {
+                        let mut parent = WebCore::new("div"); parent.node_id = 1001 + index as u32;
+                        parent.children.push(root); root = parent;
+                    }
+                    doc.root = root;
+                }
+                "width" => width = f32::NAN,
+                "height" => height = 0.0,
+                "dpr" => doc.device_pixel_ratio = f32::INFINITY,
+                "animation" => { doc.animation_overrides.insert(0, Vec::new()); }
+                "active-animation" => {
+                    doc.active_animations.push(crate::types::AnimState {
+                        element_id: 0, animation: Default::default(), start_time: std::time::Instant::now(),
+                        paused_at: None, start_event_fired: false, last_iteration_event: 0,
+                        list_order: 0, end_event_fired: false,
+                        phase: crate::types::animation_types::AnimationPhase::Before,
+                        script_play_state: None,
+                        web_animation: false,
+                        persist_view_transition_target: false,
+                        script_timing: false, effect_override: Default::default(),
+                        playback_rate: 1.0,
+                    });
+                }
+                "transition" => { doc.transition_states.insert(0, Vec::new()); }
+                _ => {}
+            }
+            let (expected, _, _) = original_initial_or_settled_admission(&doc, width, height);
+            ADMISSION_TOPOLOGY_WALKS.set(0);
+            assert_eq!(classify_admission(&doc, width, height, true), expected, "{case}");
+            assert_eq!(ADMISSION_TOPOLOGY_WALKS.get(), usize::from(supported_environment(&doc, width, height)), "{case}");
+            assert_eq!(supported(&doc, width, height), expected == CascadeAdmission::Plain, "initial {case}");
+            assert_eq!(supported_settled(&doc, width, height), expected != CascadeAdmission::Unsupported, "settled {case}");
+            let literal = match case {
+                "plain" | "zero-ids" | "depth-limit" => CascadeAdmission::Plain,
+                "before" | "after" | "marker" | "wrapper" | "table-wrapper" => CascadeAdmission::Settled,
+                _ => CascadeAdmission::Unsupported,
+            };
+            assert_eq!(expected, literal, "oracle must exercise intended category: {case}");
+            if expected == CascadeAdmission::Unsupported {
+                ADMISSION_TOPOLOGY_WALKS.set(0);
+                assert!(CascadePreparation::start_initial_or_settled(&doc, width, height, 9, None).is_none(), "{case}");
+                assert_eq!(ADMISSION_TOPOLOGY_WALKS.get(), usize::from(supported_environment(&doc, width, height)), "startup {case}");
+            }
+        }
+    }
+
+    #[test]
+    fn combined_cascade_admission_one_walk_exact_plain_and_settled_node_counts() {
+        let mut doc = initial_fixture("");
+        doc.root = WebCore::new("html");
+        doc.root.node_id = 0;
+        // The old initial walk encounters the wrapper last, then starts over.
+        let mut wrapper = WebCore::new("anonymous-block"); wrapper.node_id = 0;
+        doc.root.children.push(wrapper);
+        for index in 1..=1024 {
+            let mut node = WebCore::new("span"); node.node_id = index;
+            doc.root.children.push(node);
+        }
+        for settled in [true, false] {
+            if !settled { doc.root.children.remove(0); }
+            let (expected, old_walks, old_visits) = original_initial_or_settled_admission(&doc, 640.0, 480.0);
+            ADMISSION_TOPOLOGY_WALKS.set(0); ADMISSION_TOPOLOGY_NODES.set(0);
+            assert_eq!(classify_admission(&doc, 640.0, 480.0, true), expected);
+            let nodes = if settled { 1026 } else { 1025 };
+            assert_eq!(ADMISSION_TOPOLOGY_WALKS.get(), 1);
+            assert_eq!(ADMISSION_TOPOLOGY_NODES.get(), nodes);
+            assert_eq!(old_walks, if settled { 2 } else { 1 });
+            assert_eq!(old_visits, nodes * old_walks);
+        }
+    }
+
+    fn combined_admission_fixture(kind: &str) -> Document {
+        match kind {
+            "plain" => initial_fixture("main::before{content:'New';display:block}"),
+            "generated" => settled_fixture("main::before{content:'Existing';display:block}main::after{content:'After'}"),
+            "wrappers" => {
+                let mut doc = initial_fixture("");
+                let owner = doc.get_element_by_id("owner").unwrap();
+                let node = doc.get_box_by_id_mut(owner).unwrap();
+                let mut wrapper = WebCore::new("anonymous-block");
+                wrapper.node_id = 0;
+                wrapper.children = std::mem::take(&mut node.children);
+                node.children.push(wrapper);
+                doc
+            }
+            _ => unreachable!(),
+        }
+    }
+
+    fn finish_combined_admission_job(mut job: CascadePreparation, doc: &Document) -> PreparedCascade {
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            match job.poll(doc, 640.0, 480.0, 9) {
+                CascadePreparationPoll::Pending => {
+                    assert!(std::time::Instant::now() < deadline);
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                CascadePreparationPoll::Ready(prepared) => return prepared,
+                _ => panic!("combined admission worker did not produce supported output"),
+            }
+        }
+    }
+
+    #[test]
+    fn combined_cascade_admission_worker_commit_matches_original_plain_generated_and_wrappers() {
+        for kind in ["plain", "generated", "wrappers"] {
+            let mut actual = combined_admission_fixture(kind);
+            let mut expected = actual.clone();
+            let (classification, _, _) = original_initial_or_settled_admission(&actual, 640.0, 480.0);
+            let mut nodes = 0;
+            walk(&actual.root, |_| nodes += 1);
+            ADMISSION_TOPOLOGY_WALKS.set(0); ADMISSION_TOPOLOGY_NODES.set(0);
+            let job = CascadePreparation::start_initial_or_settled(&actual, 640.0, 480.0, 9, None).unwrap();
+            assert_eq!((ADMISSION_TOPOLOGY_WALKS.get(), ADMISSION_TOPOLOGY_NODES.get()), (1, nodes),
+                "startup must consume admission without revalidation: {kind}");
+            assert_eq!(job.inputs.as_ref().unwrap().settled_authored.is_some(), classification == CascadeAdmission::Settled);
+            let prepared = finish_combined_admission_job(job, &actual);
+            let old_job = CascadePreparation::start(&expected, 640.0, 480.0, 9, None)
+                .or_else(|| CascadePreparation::start_settled(&expected, 640.0, 480.0, 9, None)).unwrap();
+            let reference = finish_combined_admission_job(old_job, &expected);
+            compare_styles(&prepared.snapshot.root, &reference.snapshot.root);
+            prepared.commit(&mut actual, 640.0, 480.0, 9).unwrap();
+            reference.commit(&mut expected, 640.0, 480.0, 9).unwrap();
+            compare_styles(&actual.root, &expected.root);
+            let mut engine = crate::layout::LayoutEngine::new();
+            let mut old_engine = crate::layout::LayoutEngine::new();
+            engine.viewport_h = 480.0; old_engine.viewport_h = 480.0;
+            engine.layout_after_full_cascade(&mut actual, 640.0);
+            old_engine.layout_after_full_cascade(&mut expected, 640.0);
+            compare_geometry(&actual.root, &expected.root);
+        }
+    }
+
+    #[test]
+    fn combined_cascade_admission_keeps_generated_authentication_and_stale_commit_fences() {
+        let mut forged = initial_fixture("");
+        forged.root.children.push(WebCore::new("::before"));
+        assert_eq!(classify_admission(&forged, 640.0, 480.0, true), CascadeAdmission::Settled);
+        assert!(CascadePreparation::start_settled(&forged, 640.0, 480.0, 9, None).is_none());
+        assert!(CascadePreparation::start_initial_or_settled(&forged, 640.0, 480.0, 9, None).is_none());
+        for kind in ["plain", "generated", "wrappers"] {
+            let mut actual = combined_admission_fixture(kind);
+            let mut expected = actual.clone();
+            let job = CascadePreparation::start_initial_or_settled(&actual, 640.0, 480.0, 9, None).unwrap();
+            let prepared = finish_combined_admission_job(job, &actual);
+            let job = CascadePreparation::start(&expected, 640.0, 480.0, 9, None)
+                .or_else(|| CascadePreparation::start_settled(&expected, 640.0, 480.0, 9, None)).unwrap();
+            let reference = finish_combined_admission_job(job, &expected);
+            for doc in [&mut actual, &mut expected] {
+                let owner = doc.get_element_by_id("owner").unwrap();
+                doc.get_box_by_id_mut(owner).unwrap().attributes.insert("class", "raw-stale-edit");
+            }
+            let before = actual.root.style.clone();
+            assert_eq!(prepared.commit(&mut actual, 640.0, 480.0, 9), Err(CascadeCommitError::Stale));
+            assert_eq!(reference.commit(&mut expected, 640.0, 480.0, 9), Err(CascadeCommitError::Stale));
+            assert!(Arc::ptr_eq(&before, &actual.root.style));
+            compare_styles(&actual.root, &expected.root);
+        }
+    }
+
     fn settled_generated_id(doc: &Document, owner: u32, role: &str) -> u32 {
         let owner = doc.get_box_by_id(owner).unwrap();
         let mut cursor = crate::layout::preparation::AuthoredCursor::<false>::new(owner);
@@ -3056,6 +4018,197 @@ mod tests {
                 JointPreparationPoll::Ready => break,
                 _ => panic!("joint transaction did not become ready"),
             }
+        }
+    }
+
+    struct JointPrefixRelease(Option<std::sync::mpsc::Sender<()>>);
+
+    impl JointPrefixRelease {
+        fn release(&mut self) {
+            if let Some(sender) = self.0.take() { let _ = sender.send(()); }
+        }
+    }
+
+    impl Drop for JointPrefixRelease {
+        fn drop(&mut self) { self.release(); }
+    }
+
+    fn joint_prefix_fixture() -> Document {
+        let mut doc = crate::html::parse_html_with_hooks_defer_cascade(
+            "<style>body{margin:0;background:white}#prefix{height:520px;background:red}\
+             .tail{height:120px;background:blue}@media(max-width:400px){#prefix{background:green}}</style>\
+             <div id=prefix><img id=photo src='photo.png' width=20 height=10></div>\
+             <div class=tail></div><div class=tail></div><div class=tail></div>",
+            "https://example.test/", |_, _| {});
+        doc.viewport_w = 640.0;
+        doc.viewport_h = 480.0;
+        let photo = doc.get_element_by_id("photo").unwrap();
+        let image = doc.get_box_by_id_mut(photo).unwrap();
+        image.image_width = 20;
+        image.image_height = 10;
+        image.image_data_width = 20;
+        image.image_data_height = 10;
+        image.image_data = Some(Arc::new([23, 41, 73, 255].repeat(20 * 10)));
+        doc
+    }
+
+    fn joint_paused_prefix(doc: &Document, engine: &mut crate::layout::LayoutEngine)
+        -> (JointCascadeGeometryPreparation, crate::layout::preparation::VisibleGeometrySnapshot,
+            JointPrefixRelease)
+    {
+        let prepared = complete_settled_async(doc, 320.0);
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while prepared.worker_running() {
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::yield_now();
+        }
+        let (announced, announcement) = std::sync::mpsc::channel();
+        let (resume, resumed) = std::sync::mpsc::channel();
+        let release = JointPrefixRelease(Some(resume));
+        let resumed = std::sync::Mutex::new(resumed);
+        let once = AtomicBool::new(false);
+        // Only geometry receives this callback: cascade completion cannot pause it.
+        let wake = Arc::new(move || {
+            if !once.swap(true, Ordering::AcqRel) {
+                let _ = announced.send(());
+                let _ = resumed.lock().unwrap().recv();
+            }
+        });
+        let mut job = prepared.begin_geometry_with_visible(doc, engine, 320.0, 480.0, 9,
+            Some(wake)).unwrap();
+        assert!(job.produces_visible_checkpoints());
+        announcement.recv_timeout(Duration::from_secs(10)).unwrap();
+        let snapshot = job.poll_visible(doc, engine, 320.0, 480.0, 9)
+            .unwrap().expect("geometry must publish a prefix before its full result");
+        assert!(job.running(), "tail remains paused until explicit release");
+        assert!(matches!(job.poll(doc, engine, 320.0, 480.0, 9), JointPreparationPoll::Pending),
+            "prefix handoff must not publish the full result");
+        (job, snapshot, release)
+    }
+
+    #[test]
+    fn joint_visible_prefix_paused_tail_keeps_owner_unchanged_and_commits_cold_dpr_1_2() {
+        for dpr in [1.0, 2.0] {
+            let mut renderer = crate::Renderer::from_font_system(
+                crate::layout::inline_layout::cache_test_font_system(false));
+            let mut doc = joint_prefix_fixture();
+            doc.device_pixel_ratio = dpr;
+            let mut engine = crate::layout::LayoutEngine::new();
+            engine.viewport_h = 480.0;
+            engine.scale = dpr;
+            engine.font_system = Some(&mut renderer.font_system);
+            engine.layout(&mut doc, 640.0);
+            engine.reset_layout_call_count();
+            let before = doc.root.clone();
+            let generation = doc.layout_generation;
+            let source = CascadeInputs::capture(&doc, 320.0, 480.0, 9);
+            let mut oracle = doc.clone();
+            let (mut job, snapshot, mut release) = joint_paused_prefix(&doc, &mut engine);
+            assert_eq!(snapshot.visible_band, crate::types::Rect::new(0.0, 0.0, 320.0, 480.0));
+            let prefix = doc.get_element_by_id("prefix").unwrap();
+            assert!(snapshot.completed.iter().any(|subtree|
+                subtree.node.node_id == prefix && subtree.node.layout.content_rect.w == 320.0));
+            assert_eq!(job.validate_visible_checkpoint(&doc, &engine, &snapshot, 320.0, 480.0, 9), Ok(()));
+            let body = crate::dom::query_selector(&doc.root, "body").map(|node| node.node_id);
+            let canvas = crate::renderer::VisibleCheckpointCanvas {
+                root_is_html: doc.root.tag == "html", body_node_id: body,
+            };
+            let paint = renderer.prepare_visible_checkpoint(&snapshot, canvas, dpr,
+                0, 0, &Default::default(), "").expect("joint prefix must be paintable");
+            let mut prefix_pixels = tiny_skia::Pixmap::new((320.0 * dpr) as u32, (480.0 * dpr) as u32).unwrap();
+            assert!(renderer.render_visible_checkpoint(&paint, &mut prefix_pixels, dpr));
+            assert!(job.running());
+            assert!(source.matches(&doc, 320.0, 480.0, 9));
+            compare_geometry(&doc.root, &before);
+            assert!(Arc::ptr_eq(&doc.root.style, &before.style));
+            assert_eq!(doc.layout_generation, generation);
+            assert_eq!(doc.viewport_w, 640.0);
+            assert_eq!(engine.viewport_w, 640.0);
+            assert_eq!(engine.layout_call_count(), 0);
+            release.release();
+            joint_ready(&mut job, &doc, &mut engine, 320.0);
+            assert_eq!(job.geometry.geometry_passes(), 1);
+            job.commit(&mut doc, &mut engine, 320.0, 480.0, 9).unwrap();
+            assert_eq!(doc.layout_generation, generation.wrapping_add(1));
+            assert_eq!(engine.layout_call_count(), 0);
+            let mut cold = crate::layout::LayoutEngine::new();
+            cold.viewport_h = 480.0;
+            cold.scale = dpr;
+            cold.font_system = Some(&mut renderer.font_system);
+            cold.layout(&mut oracle, 320.0);
+            compare_geometry(&doc.root, &oracle.root);
+            let mut actual = tiny_skia::Pixmap::new(prefix_pixels.width(), prefix_pixels.height()).unwrap();
+            let mut expected = tiny_skia::Pixmap::new(actual.width(), actual.height()).unwrap();
+            renderer.invalidate_display_list();
+            renderer.render(&mut doc, &mut actual, dpr);
+            renderer.invalidate_display_list();
+            renderer.render(&mut oracle, &mut expected, dpr);
+            assert!(actual.data() == expected.data(), "final cold parity DPR {dpr}");
+            assert!(prefix_pixels.data() == expected.data(), "paused prefix cold parity DPR {dpr}");
+        }
+    }
+
+    #[test]
+    fn joint_visible_prefix_revalidates_current_resources_source_epoch_and_scroll() {
+        use crate::layout::preparation::VisiblePrefixRejection;
+        let mut doc = joint_prefix_fixture();
+        let mut engine = crate::layout::LayoutEngine::new();
+        engine.viewport_h = 480.0;
+        engine.layout(&mut doc, 640.0);
+        engine.reset_layout_call_count();
+        let (mut job, snapshot, mut release) = joint_paused_prefix(&doc, &mut engine);
+        for case in ["resource", "source", "css", "epoch", "scroll", "generation"] {
+            let mut changed = doc.clone();
+            let photo = changed.get_element_by_id("photo").unwrap();
+            match case {
+                "resource" => {
+                    let image = changed.get_box_by_id_mut(photo).unwrap();
+                    let old = image.image_data.as_ref().unwrap();
+                    image.image_data = Some(Arc::new(old.as_ref().clone()));
+                }
+                "source" => changed.get_box_by_id_mut(photo).unwrap().resolved_src = "other.png".into(),
+                "css" => changed.stylesheet.parse_and_add_author("#prefix{background:blue}"),
+                "scroll" => changed.scroll_y = 1.0,
+                "generation" => changed.layout_generation += 1,
+                _ => {}
+            }
+            assert_eq!(job.validate_visible_checkpoint(&changed, &engine, &snapshot, 320.0, 480.0,
+                if case == "epoch" { 10 } else { 9 }), Err(VisiblePrefixRejection::Stale), "{case}");
+            assert!(job.running(), "validation must not release the tail: {case}");
+            assert_eq!(job.validate_visible_checkpoint(&doc, &engine, &snapshot, 320.0, 480.0, 9), Ok(()));
+        }
+        assert_eq!(engine.layout_call_count(), 0);
+        release.release();
+        joint_ready(&mut job, &doc, &mut engine, 320.0);
+        job.commit(&mut doc, &mut engine, 320.0, 480.0, 9).unwrap();
+    }
+
+    #[test]
+    fn joint_visible_prefix_is_opt_in_and_container_settlement_stays_full_only() {
+        for container in [false, true] {
+            let mut doc = joint_prefix_fixture();
+            if container {
+                doc.stylesheet.parse_and_add_author(
+                    "#prefix{container-type:inline-size}@container(min-width:100px){.tail{height:130px}}");
+            }
+            let mut engine = crate::layout::LayoutEngine::new();
+            engine.viewport_h = 480.0;
+            engine.layout(&mut doc, 640.0);
+            let prepared = complete_settled_async(&doc, 320.0);
+            let deadline = std::time::Instant::now() + Duration::from_secs(10);
+            while prepared.worker_running() {
+                assert!(std::time::Instant::now() < deadline);
+                std::thread::yield_now();
+            }
+            let mut job = if container {
+                prepared.begin_geometry_with_visible(&doc, &mut engine, 320.0, 480.0, 9, None)
+            } else {
+                prepared.begin_geometry(&doc, &mut engine, 320.0, 480.0, 9, None)
+            }.unwrap();
+            assert!(!job.produces_visible_checkpoints());
+            assert!(job.poll_visible(&doc, &engine, 320.0, 480.0, 9).unwrap().is_none());
+            joint_ready(&mut job, &doc, &mut engine, 320.0);
+            job.commit(&mut doc, &mut engine, 320.0, 480.0, 9).unwrap();
         }
     }
 
@@ -3857,7 +5010,7 @@ mod tests {
         let prepared = complete_async(&doc);
         let owner = doc.get_element_by_id("owner").unwrap();
         let node = doc.get_box_by_id_mut(owner).unwrap();
-        Arc::make_mut(&mut node.style).color = crate::types::Color::rgb(1, 2, 3);
+        Arc::make_mut(&mut node.style).text.color = crate::types::Color::rgb(1, 2, 3);
         let changed = node.style.clone();
         let children = node.children.len();
         let root_style = doc.root.style.clone();
@@ -3962,7 +5115,7 @@ mod tests {
             .insert("font-size".into(), "20px".into());
         let prepared = complete(&doc);
         assert_eq!(
-            prepared.snapshot.root.style.font_size,
+            prepared.snapshot.root.style.font.font_size,
             crate::types::CssLength::Px(20.0)
         );
     }
@@ -3988,7 +5141,7 @@ mod tests {
         changed.navigation_url = Some("https://example.test/other#target".into());
         assert!(!inputs.matches(&changed, 640.0, 480.0, 0));
         let mut changed = doc.clone();
-        Arc::make_mut(&mut changed.root.style).font_weight = crate::types::FontWeight::Bold;
+        Arc::make_mut(&mut changed.root.style).font.font_weight = crate::types::FontWeight::Bold;
         assert!(!inputs.matches(&changed, 640.0, 480.0, 0));
     }
 

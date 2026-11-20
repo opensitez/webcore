@@ -22,6 +22,7 @@ impl ShadowValue {
             spread: length(&self.lengths[3]),
             color: self.color.unwrap_or(current_color),
             inset: self.inset,
+            current_color: self.color.is_none(),
         }
     }
 }
@@ -191,6 +192,40 @@ pub(crate) fn resolve_shadow_css(
     )
 }
 
+/// CSS Backgrounds 3: accumulation adds paired shadows component-wise,
+/// padding the shorter list with transparent zero shadows. Lists whose paired
+/// `inset` keywords differ are not additive.
+pub(crate) fn accumulate_shadow_css(base: &str, effect: &str, box_shadow: bool) -> Option<String> {
+    let base = animation_shadows(base, box_shadow)?;
+    let effect = animation_shadows(effect, box_shadow)?;
+    if !compatible(&base, &effect) {
+        return None;
+    }
+    if base.is_empty() && effect.is_empty() {
+        return Some("none".into());
+    }
+    let initial = ComputedStyle::INITIAL_FONT_SIZE_PX;
+    let length = |value: &CssLength| value.resolve_vp(initial, 0.0, initial, 0.0, 0.0);
+    let resolve = |list: &[ShadowValue], index: usize, inset: bool| list.get(index).map_or(
+        BoxShadow { offset_x: 0.0, offset_y: 0.0, blur: 0.0, spread: 0.0, color: Color::TRANSPARENT, inset,
+            current_color: false },
+        |value| value.resolve(Color::BLACK, &length));
+    let shadows = (0..base.len().max(effect.len())).map(|index| {
+        let inset = base.get(index).or_else(|| effect.get(index)).unwrap().inset;
+        let (a, b) = (resolve(&base, index, inset), resolve(&effect, index, inset));
+        shadow_css(BoxShadow {
+            offset_x: a.offset_x + b.offset_x,
+            offset_y: a.offset_y + b.offset_y,
+            blur: (a.blur + b.blur).max(0.0),
+            spread: a.spread + b.spread,
+            inset,
+            color: crate::types::animation_composition::add_srgb_colors(a.color, b.color),
+            current_color: false,
+        }, box_shadow)
+    });
+    Some(shadows.collect::<Vec<_>>().join(", "))
+}
+
 pub(crate) fn interpolate_shadow_css(
     from: &str,
     to: &str,
@@ -218,6 +253,7 @@ pub(crate) fn interpolate_shadow_css(
             spread: 0.0,
             color: Color::rgba(0, 0, 0, 0),
             inset,
+            current_color: false,
         };
         let a = from.get(index).map_or_else(
             || blank.clone(),
@@ -236,6 +272,7 @@ pub(crate) fn interpolate_shadow_css(
                 color: crate::types::animation_helpers::interpolate_srgb_color(
                     a.color, b.color, progress,
                 ),
+                current_color: false,
             },
             box_shadow,
         ));
@@ -262,7 +299,7 @@ pub(crate) fn apply_text_shadow_values(
         values
             .iter()
             .map(|value| {
-                let shadow = value.resolve(style.color, &|length| {
+                let shadow = value.resolve(style.text.color, &|length| {
                     length.resolve_vp(font, 0.0, initial, 0.0, 0.0)
                 });
                 TextShadow {
@@ -270,6 +307,7 @@ pub(crate) fn apply_text_shadow_values(
                     offset_y: shadow.offset_y,
                     blur: shadow.blur,
                     color: shadow.color,
+                    current_color: shadow.current_color,
                 }
             })
             .collect::<Vec<_>>()
@@ -295,12 +333,13 @@ pub(crate) fn finalize_text_shadows(
         .iter_mut()
         .zip(values.iter())
     {
-        let shadow = value.resolve(style.color, length);
+        let shadow = value.resolve(style.text.color, length);
         *computed = TextShadow {
             offset_x: shadow.offset_x,
             offset_y: shadow.offset_y,
             blur: shadow.blur,
             color: shadow.color,
+            current_color: shadow.current_color,
         };
     }
 }
@@ -318,9 +357,9 @@ pub(crate) fn apply_box_shadow_values(
 ) {
     let initial = ComputedStyle::INITIAL_FONT_SIZE_PX;
     let font = style.font_size_px(initial, initial);
-    let color = style.color;
-    style.box_shadow.clear();
-    style.box_shadow.extend(values.iter().map(|shadow| {
+    let color = style.text.color;
+    style.effects.box_shadow.clear();
+    style.effects.box_shadow.extend(values.iter().map(|shadow| {
         shadow.resolve(color, &|length| {
             length.resolve_vp(font, 0.0, initial, 0.0, 0.0)
         })
@@ -336,10 +375,18 @@ pub(crate) fn finalize_box_shadows(style: &mut ComputedStyle, length: &impl Fn(&
         .as_mut()
         .and_then(|rare| rare.box_shadow_values.take())
     else {
+        // Inherited (already computed) shadows: `currentcolor` resolves
+        // against this element's color (WPT `box-shadow-currentcolor`).
+        let color = style.text.color;
+        if style.effects.box_shadow.iter().any(|shadow| shadow.current_color && shadow.color != color) {
+            for shadow in style.effects.box_shadow.iter_mut().filter(|shadow| shadow.current_color) {
+                shadow.color = color;
+            }
+        }
         return;
     };
-    for (shadow, value) in style.box_shadow.iter_mut().zip(values.iter()) {
-        *shadow = value.resolve(style.color, length);
+    for (shadow, value) in style.effects.box_shadow.iter_mut().zip(values.iter()) {
+        *shadow = value.resolve(style.text.color, length);
     }
 }
 

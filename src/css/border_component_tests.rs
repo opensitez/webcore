@@ -33,9 +33,9 @@ fn border_component_tokens_nonzero_adjacent_width_color_serial_compiled_supports
     apply_property(&mut style, "color", "blue");
     apply_property(&mut style, "border", "solid 8px#d33a2c");
     finalize_current_color(&mut style);
-    assert_eq!(style.border_left_width, CssLength::Px(8.0));
-    assert_eq!(style.border_left_style, BorderStyle::Solid);
-    assert_eq!(style.border_left_color, Color::rgb(211, 58, 44));
+    assert_eq!(style.border.border_left_width, CssLength::Px(8.0));
+    assert_eq!(style.border.border_left_style, BorderStyle::Solid);
+    assert_eq!(style.border.border_left_color, Color::rgb(211, 58, 44));
 }
 
 #[test]
@@ -113,9 +113,9 @@ fn border_component_tokens_streamed_variable_updates_match_cold_content_geometry
     fn assert_geometry(doc: &crate::Document, edge: f32, color: Color) {
         let wrapper = doc.find_webcore(doc.get_element_by_id("wrapper").unwrap()).unwrap();
         let image = doc.find_webcore(doc.get_element_by_id("image").unwrap()).unwrap();
-        assert_eq!(wrapper.style.border_left_width, CssLength::Px(edge));
-        assert_eq!(wrapper.style.border_left_style, BorderStyle::Solid);
-        assert_eq!(wrapper.style.border_left_color, color);
+        assert_eq!(wrapper.style.border.border_left_width, CssLength::Px(edge));
+        assert_eq!(wrapper.style.border.border_left_style, BorderStyle::Solid);
+        assert_eq!(wrapper.style.border.border_left_color, color);
         assert!((wrapper.layout.border_rect.w - 192.0).abs() < 0.01);
         assert!((image.layout.border_rect.w - (192.0 - 2.0 * edge)).abs() < 0.01);
     }

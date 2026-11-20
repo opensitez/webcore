@@ -25,11 +25,56 @@ pub fn set_color_scheme_preference(pref: ColorSchemePreference) {
     );
 }
 
+thread_local! {
+    static EMBEDDED_IMAGE_PREFERENCE: std::cell::Cell<Option<ColorSchemePreference>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// Restores the previous embedded-image preference when dropped.
+#[must_use]
+pub(crate) struct EmbeddedImageColorScheme(Option<ColorSchemePreference>, std::marker::PhantomData<std::rc::Rc<()>>);
+
+impl Drop for EmbeddedImageColorScheme {
+    fn drop(&mut self) {
+        EMBEDDED_IMAGE_PREFERENCE.with(|preference| preference.set(self.0));
+    }
+}
+
+/// css-color-adjust-1 §2.3: an SVG image's preferred color scheme is the
+/// used color scheme of the element embedding it. While the returned guard
+/// lives, `color_scheme_preference()` on this thread reports `dark` or
+/// `light` from the embedder's `color-scheme`, so the image's own
+/// `color-scheme`, `light-dark()` and `prefers-color-scheme` follow it.
+pub(crate) fn enter_embedded_image_color_scheme(embedder_scheme: &str) -> EmbeddedImageColorScheme {
+    let dark = super::value_parse::used_dark_scheme(embedder_scheme, color_scheme_preference());
+    let previous = EMBEDDED_IMAGE_PREFERENCE.with(|preference| preference.replace(Some(
+        if dark { ColorSchemePreference::Dark } else { ColorSchemePreference::Light })));
+    EmbeddedImageColorScheme(previous, std::marker::PhantomData)
+}
+
 pub fn color_scheme_preference() -> ColorSchemePreference {
+    if let Some(preference) = EMBEDDED_IMAGE_PREFERENCE.with(std::cell::Cell::get) {
+        return preference;
+    }
     match COLOR_SCHEME_PREFERENCE.load(Ordering::Relaxed) {
         1 => ColorSchemePreference::Dark,
         _ => ColorSchemePreference::Light,
     }
+}
+
+static PRINT_MEDIA: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Selects the media type media queries evaluate against: `print` when
+/// `true` (a host laying a document out for printing or a PDF), otherwise
+/// `screen`. Process-global, like `set_color_scheme_preference`; restyle
+/// afterwards so `@media print` rules and `<link media=print>` sheets apply.
+pub fn set_print_media(print: bool) {
+    PRINT_MEDIA.store(print, Ordering::Relaxed);
+}
+
+/// Whether media queries evaluate as the `print` media type.
+pub fn print_media() -> bool {
+    PRINT_MEDIA.load(Ordering::Relaxed)
 }
 
 // ─── Media Query Evaluator ───────────────────────────────────────────────────
@@ -124,10 +169,22 @@ pub fn evaluate_media(condition: &str, vw: f32, vh: f32) -> bool {
 
 /// Evaluate against the output device's pixel density, without global state.
 pub fn evaluate_media_for_device_pixel_ratio(condition: &str, vw: f32, vh: f32, dpr: f32) -> bool {
+    #[cfg(test)]
+    evaluation_counts::record();
     if !dpr.is_finite() || dpr <= 0.0 {
         return false;
     }
     evaluate_media_value(condition, vw, vh, dpr).unwrap_or(false)
+}
+
+/// Condition texts evaluated on this thread, for tests that bound how often
+/// matching parses `@media` conditions.
+#[cfg(test)]
+pub(crate) mod evaluation_counts {
+    use std::cell::Cell;
+    thread_local! { static COUNT: Cell<usize> = const { Cell::new(0) }; }
+    pub(crate) fn record() { COUNT.with(|count| count.set(count.get() + 1)); }
+    pub(crate) fn take() -> usize { COUNT.with(|count| count.replace(0)) }
 }
 
 // `None` is the Media Queries "unknown" value. It is not ordinary false:
@@ -249,12 +306,14 @@ fn evaluate_media_value(condition: &str, vw: f32, vh: f32, dpr: f32) -> Option<b
             return None;
         }
         return Some(match name.to_ascii_lowercase().as_str() {
-            "screen" | "all" => true,
-            // Everything that is not a screen. The deprecated types are listed
-            // because they must not match either — a `<link media="handheld">`
-            // sheet applying to a desktop render is the same failure as the
-            // print one.
-            "print" | "speech" | "aural" | "braille" | "embossed" | "handheld" | "projection"
+            "all" => true,
+            "screen" => !print_media(),
+            "print" => print_media(),
+            // Everything that is neither screen nor print. The deprecated
+            // types are listed because they must not match either — a
+            // `<link media="handheld">` sheet applying to a desktop render
+            // is the same failure as a print one on screen.
+            "speech" | "aural" | "braille" | "embossed" | "handheld" | "projection"
             | "tty" | "tv" => false,
             // Media Queries 4: an unknown media type never matches.
             _ => false,
@@ -299,7 +358,7 @@ fn evaluate_media_value(condition: &str, vw: f32, vh: f32, dpr: f32) -> Option<b
                 | CssLength::MinContent
                 | CssLength::MaxContent
                 | CssLength::FitContent
-                | CssLength::FitContentArg(_)
+                | CssLength::FitContentArg(_) | CssLength::CalcSize(_)
                 | CssLength::Stretch
         ) {
             return None;
@@ -309,103 +368,103 @@ fn evaluate_media_value(condition: &str, vw: f32, vh: f32, dpr: f32) -> Option<b
         resolved.is_finite().then_some(resolved)
     };
 
-    fn media_dimension(feature: &str, width: f32, height: f32) -> Option<f32> {
-        match feature {
-            "width" | "inline-size" => Some(width),
-            "height" | "block-size" => Some(height),
-            _ => None,
-        }
-    }
+    evaluate_media_feature(lower, vw, vh, dpr, &media_query_px)
+}
 
-    if let Some(rest) = lower.strip_prefix("min-width:") {
-        return media_query_px(rest).map(|value| vw >= value);
-    }
-    if let Some(rest) = lower.strip_prefix("max-width:") {
-        return media_query_px(rest).map(|value| vw <= value);
-    }
-    if let Some(rest) = lower.strip_prefix("min-height:") {
-        return media_query_px(rest).map(|value| vh >= value);
-    }
-    if let Some(rest) = lower.strip_prefix("max-height:") {
-        return media_query_px(rest).map(|value| vh <= value);
-    }
-    if let Some(rest) = lower.strip_prefix("orientation:") {
-        return match rest.trim() {
-            "landscape" => Some(vw > vh),
-            "portrait" => Some(vh >= vw),
-            _ => None,
-        };
-    }
-    if let Some(rest) = lower.strip_prefix("prefers-color-scheme:") {
-        return match rest.trim() {
-            "light" => Some(color_scheme_preference() == ColorSchemePreference::Light),
-            "dark" => Some(color_scheme_preference() == ColorSchemePreference::Dark),
-            _ => None,
-        };
-    }
-    if let Some(rest) = lower.strip_prefix("hover:") {
-        return match rest.trim() {
-            "hover" => Some(true),
-            "none" => Some(false),
-            _ => None,
-        };
-    }
-    if let Some(rest) = lower.strip_prefix("pointer:") {
-        return match rest.trim() {
-            "fine" => Some(true),
-            "coarse" | "none" => Some(false),
-            _ => None,
-        };
-    }
-    // ⛔ ANSWER THE PREFERENCE FEATURES. Falling through to the fail-open
-    // default made a feature match BOTH of its mutually exclusive values, so
-    // `(prefers-reduced-motion: reduce)` and `(no-preference)` both applied and
-    // source order decided. This engine has no OS preference channel, so it
-    // reports the defaults of an ordinary desktop UA — which is a real answer,
-    // not a guess, and stops the self-contradiction.
-    for (feature, matching, allowed) in [
-        (
-            "prefers-reduced-motion:",
-            "no-preference",
-            &["no-preference", "reduce"][..],
-        ),
-        (
-            "prefers-contrast:",
-            "no-preference",
-            &["no-preference", "more", "less", "custom"],
-        ),
-        (
-            "prefers-reduced-transparency:",
-            "no-preference",
-            &["no-preference", "reduce"],
-        ),
-        (
-            "prefers-reduced-data:",
-            "no-preference",
-            &["no-preference", "reduce"],
-        ),
-        ("forced-colors:", "none", &["none", "active"]),
-        ("inverted-colors:", "none", &["none", "inverted"]),
-        ("any-hover:", "hover", &["none", "hover"]),
-        ("any-pointer:", "fine", &["none", "coarse", "fine"]),
-        ("scripting:", "none", &["none", "initial-only", "enabled"]),
-        ("update:", "fast", &["none", "slow", "fast"]),
-    ] {
-        if let Some(rest) = lower.strip_prefix(feature) {
-            let value = rest.trim();
-            return allowed.contains(&value).then_some(value == matching);
-        }
-    }
+/// The value type of a "range" media feature (mediaqueries-5 §2.4.3).
+#[derive(Clone, Copy, PartialEq)]
+enum MediaRange {
+    Length,
+    Ratio,
+    Resolution,
+    Integer,
+    Number,
+}
 
-    // Resolution uses the same typed math/unit parser as property values.
-    // Negative values are valid queries, not unknown; output density is positive.
-    fn media_resolution(value: &str) -> Option<f32> {
-        if value.trim().eq_ignore_ascii_case("infinite") {
-            return Some(f32::INFINITY);
+/// A range feature's type and the output device's value for it. This UA
+/// has no separate screen: the device dimensions are the viewport's.
+fn media_range_feature(name: &str, vw: f32, vh: f32, dpr: f32) -> Option<(MediaRange, f64)> {
+    Some(match name {
+        "width" | "device-width" | "inline-size" => (MediaRange::Length, f64::from(vw)),
+        "height" | "device-height" | "block-size" => (MediaRange::Length, f64::from(vh)),
+        "aspect-ratio" | "device-aspect-ratio" => (MediaRange::Ratio, f64::from(vw) / f64::from(vh)),
+        "resolution" => (MediaRange::Resolution, f64::from(dpr)),
+        // 8 bits per color component; no color lookup table; not monochrome.
+        "color" => (MediaRange::Integer, 8.0),
+        "color-index" | "monochrome" => (MediaRange::Integer, 0.0),
+        // One unfolded viewport segment on each axis.
+        "horizontal-viewport-segments" | "vertical-viewport-segments" => (MediaRange::Integer, 1.0),
+        // Compat §3.1: a <number> of device pixels per CSS pixel.
+        "-webkit-device-pixel-ratio" => (MediaRange::Number, f64::from(dpr)),
+        _ => return None,
+    })
+}
+
+/// A discrete feature's allowed values, the device's current value, and the
+/// value (if any) that evaluates false in a boolean context.
+fn media_discrete_feature(name: &str, vw: f32, vh: f32) -> Option<(&'static [&'static str], &'static str, &'static str)> {
+    let dark = color_scheme_preference() == ColorSchemePreference::Dark;
+    let scheme = if dark { "dark" } else { "light" };
+    Some(match name {
+        "orientation" => (&["portrait", "landscape"], if vh >= vw { "portrait" } else { "landscape" }, ""),
+        "prefers-color-scheme" | "ua-color-scheme" => (&["light", "dark"], scheme, ""),
+        "forced-colors" => (&["none", "active"], if super::forced_colors() { "active" } else { "none" }, "none"),
+        "hover" | "any-hover" => (&["none", "hover"], "hover", "none"),
+        "pointer" | "any-pointer" => (&["none", "coarse", "fine"], "fine", "none"),
+        // This engine has no OS preference channel: an ordinary desktop UA's
+        // defaults, each `no-preference`/`none` false in a boolean context.
+        "prefers-reduced-motion" | "prefers-reduced-transparency" | "prefers-reduced-data" =>
+            (&["no-preference", "reduce"], "no-preference", "no-preference"),
+        "prefers-contrast" => (&["no-preference", "more", "less", "custom"], "no-preference", "no-preference"),
+        "inverted-colors" => (&["none", "inverted"], "none", "none"),
+        "scripting" => (&["none", "initial-only", "enabled"], "none", "none"),
+        "update" => (&["none", "slow", "fast"], "fast", "none"),
+        "scan" => (&["interlace", "progressive"], "progressive", ""),
+        "overflow-block" => (&["none", "scroll", "paged"], "scroll", "none"),
+        "overflow-inline" => (&["none", "scroll"], "scroll", "none"),
+        "dynamic-range" | "video-dynamic-range" => (&["standard", "high"], "standard", ""),
+        "color-gamut" | "video-color-gamut" => (&["srgb", "p3", "rec2020"], "srgb", ""),
+        "display-mode" => (&["fullscreen", "standalone", "minimal-ui", "browser", "picture-in-picture"], "browser", ""),
+        "environment-blending" => (&["opaque", "additive", "subtractive"], "opaque", ""),
+        "device-posture" => (&["continuous", "folded"], "continuous", ""),
+        _ => return None,
+    })
+}
+
+/// `<ratio> = <number [0,∞]> [ / <number [0,∞]> ]?`, compared by division
+/// (css-values-4 §6.2), so a degenerate `0/0` compares false to everything.
+fn media_ratio(value: &str) -> Option<f64> {
+    let (first, second) = match super::syntax::top_level_delimiters(value, b'/').next() {
+        Some(at) => (&value[..at], Some(&value[at + 1..])),
+        None => (value, None),
+    };
+    let number = |part: &str| super::calc::parse_css_number(part.trim()).filter(|number| *number >= 0.0);
+    let first = f64::from(number(first)?);
+    let second = second.map_or(Some(1.0), |second| number(second).map(f64::from))?;
+    Some(first / second)
+}
+
+/// mediaqueries-5 §2.4: one media feature in plain, prefixed, range or
+/// boolean form. `None` is the "unknown" result of an unknown feature or value.
+fn evaluate_media_feature(
+    feature: &str,
+    vw: f32,
+    vh: f32,
+    dpr: f32,
+    media_query_px: &impl Fn(&str) -> Option<f32>,
+) -> Option<bool> {
+    let parse_range = |kind: MediaRange, value: &str| -> Option<f64> {
+        let value = value.trim();
+        match kind {
+            MediaRange::Length => media_query_px(value).map(f64::from),
+            MediaRange::Ratio => media_ratio(value),
+            MediaRange::Resolution if value.eq_ignore_ascii_case("infinite") => Some(f64::INFINITY),
+            MediaRange::Resolution => super::calc::parse_css_resolution_dppx(value).map(f64::from),
+            MediaRange::Integer => super::calc::parse_css_integer(value).map(f64::from),
+            MediaRange::Number => super::calc::parse_css_number(value).map(f64::from),
         }
-        super::calc::parse_css_resolution_dppx(value)
-    }
-    fn compare_media_value(left: f32, right: f32, operator: &str) -> bool {
+    };
+    fn compare(left: f64, right: f64, operator: &str) -> bool {
         match operator {
             "<" => left < right,
             "<=" => left <= right,
@@ -415,85 +474,89 @@ fn evaluate_media_value(condition: &str, vw: f32, vh: f32, dpr: f32) -> Option<b
             _ => false,
         }
     }
-    if let Some(rest) = lower.strip_prefix("min-resolution:") {
-        return media_resolution(rest).map(|value| dpr >= value);
-    }
-    if let Some(rest) = lower.strip_prefix("max-resolution:") {
-        return media_resolution(rest).map(|value| dpr <= value);
-    }
-    if let Some(rest) = lower.strip_prefix("resolution:") {
-        return media_resolution(rest).map(|value| dpr == value);
-    }
-    if lower == "resolution" {
-        return Some(true);
-    }
 
-    if let Some(range) = split_range_comparisons(lower) {
+    // Range context: `(width > 10px)`, `(10px < width <= 20px)`.
+    if let Some(range) = split_range_comparisons(feature) {
         if !range.valid {
             return None;
         }
         let operands = range.operands();
         let operators = range.operators();
-        if operands.contains(&"resolution") {
-            if operands.len() == 2 {
-                if operands[0] == "resolution" {
-                    return media_resolution(operands[1])
-                        .map(|value| compare_media_value(dpr, value, operators[0]));
-                }
-                if operands[1] == "resolution" {
-                    return media_resolution(operands[0])
-                        .map(|value| compare_media_value(value, dpr, operators[0]));
-                }
-            } else if operands.len() == 3 && operands[1] == "resolution" {
-                let ordered = (operators[0].starts_with('<') && operators[1].starts_with('<'))
-                    || (operators[0].starts_with('>') && operators[1].starts_with('>'));
-                if !ordered { return None; }
-                return media_resolution(operands[0]).zip(media_resolution(operands[2]))
-                    .map(|(left, right)| compare_media_value(left, dpr, operators[0])
-                        && compare_media_value(dpr, right, operators[1]));
-            }
+        if operators.iter().any(|operator| operator.is_empty()) || operands.iter().any(|operand| operand.is_empty()) {
             return None;
         }
-        if operands.len() == 2 {
-            if let Some(dim) = media_dimension(operands[0], vw, vh) {
-                return media_query_px(operands[1])
-                    .map(|value| compare_media_value(dim, value, operators[0]));
+        let feature_at = |index: usize| media_range_feature(operands[index], vw, vh, dpr);
+        return match operands.len() {
+            2 => {
+                if let Some((kind, actual)) = feature_at(0) {
+                    parse_range(kind, operands[1]).map(|value| compare(actual, value, operators[0]))
+                } else {
+                    let (kind, actual) = feature_at(1)?;
+                    parse_range(kind, operands[0]).map(|value| compare(value, actual, operators[0]))
+                }
             }
-            if let Some(dim) = media_dimension(operands[1], vw, vh) {
-                return media_query_px(operands[0])
-                    .map(|value| compare_media_value(value, dim, operators[0]));
-            }
-        } else if operands.len() == 3 {
-            if let Some(dim) = media_dimension(operands[1], vw, vh) {
+            3 => {
+                let (kind, actual) = feature_at(1)?;
+                // Both comparisons must point the same way, and `=` cannot chain.
                 let ordered = (operators[0].starts_with('<') && operators[1].starts_with('<'))
                     || (operators[0].starts_with('>') && operators[1].starts_with('>'));
-                return media_query_px(operands[0])
-                    .zip(media_query_px(operands[2]))
-                    .map(|(left, right)| {
-                        ordered
-                            && compare_media_value(left, dim, operators[0])
-                            && compare_media_value(dim, right, operators[1])
-                    });
+                if !ordered {
+                    return None;
+                }
+                let left = parse_range(kind, operands[0])?;
+                let right = parse_range(kind, operands[2])?;
+                Some(compare(left, actual, operators[0]) && compare(actual, right, operators[1]))
             }
-        }
-        return None;
-    }
-    for (feature, dim) in [
-        ("width", vw),
-        ("height", vh),
-        ("inline-size", vw),
-        ("block-size", vh),
-    ] {
-        if let Some(value) = lower
-            .strip_prefix(feature)
-            .and_then(|rest| rest.strip_prefix(':'))
-        {
-            return media_query_px(value).map(|value| compare_media_value(dim, value, "="));
-        }
+            _ => None,
+        };
     }
 
-    // Unknown features stay unknown through negation and logical combinations.
-    None
+    let (name, value) = match feature.split_once(':') {
+        Some((name, value)) => (name.trim(), Some(value.trim())),
+        None => (feature.trim(), None),
+    };
+    if value.is_some_and(str::is_empty) {
+        return None;
+    }
+    // `min-`/`max-` prefixes apply to range features and need a value.
+    let (prefix, name) = if let Some(base) = name.strip_prefix("-webkit-min-").or_else(|| name.strip_prefix("-webkit-max-")) {
+        (Some(name.as_bytes()[9]), format!("-webkit-{base}"))
+    } else if let Some(base) = name.strip_prefix("min-").or_else(|| name.strip_prefix("max-")) {
+        (Some(name.as_bytes()[1]), base.to_string())
+    } else {
+        (None, name.to_string())
+    };
+    if let Some((kind, actual)) = media_range_feature(&name, vw, vh, dpr) {
+        let Some(value) = value else {
+            // Boolean context: true unless the value is zero.
+            return prefix.is_none().then_some(actual != 0.0);
+        };
+        let value = parse_range(kind, value)?;
+        return Some(match prefix {
+            Some(b'i') => actual >= value,
+            Some(_) => actual <= value,
+            None => actual == value,
+        });
+    }
+    if prefix.is_some() {
+        return None;
+    }
+    if name == "grid" {
+        // `<mq-boolean>`: this is not a grid device.
+        return match value {
+            None => Some(false),
+            Some(value) => match super::calc::parse_css_integer(value)? {
+                0 => Some(true),
+                1 => Some(false),
+                _ => None,
+            },
+        };
+    }
+    let (allowed, current, boolean_false) = media_discrete_feature(&name, vw, vh)?;
+    match value {
+        None => Some(current != boolean_false),
+        Some(value) => allowed.contains(&value).then_some(value == current),
+    }
 }
 
 /// Find an `and`/`or` token outside parentheses. Parentheses delimit tokens
@@ -665,6 +728,29 @@ mod resolution_context_tests {
         assert!(!evaluate_media(query, 1000.0, 600.0));
         assert!(evaluate_container(query, 800.0, 600.0));
         assert!(!evaluate_container(query, 1000.0, 600.0));
+    }
+
+    #[test]
+    #[ignore = "mutates the process-global media type: run alone with --ignored --test-threads=1"]
+    fn print_media_type_switches_screen_and_print_queries() {
+        struct Restore(bool);
+        impl Drop for Restore {
+            fn drop(&mut self) { set_print_media(self.0); }
+        }
+        let _restore = Restore(print_media());
+        set_print_media(true);
+        for query in ["print", "all", "only print", "not screen", "print and (min-width: 100px)"] {
+            assert!(evaluate_media(query, 800.0, 600.0), "{query}");
+        }
+        for query in ["screen", "not print", "only screen", "tv"] {
+            assert!(!evaluate_media(query, 800.0, 600.0), "{query}");
+        }
+        let doc = crate::html::parse_html("<style>p { color: red } @media print { p { color: green } }</style><p id=p>x</p>");
+        let id = doc.get_element_by_id("p").unwrap();
+        assert_eq!(doc.get_box_by_id(id).unwrap().style.text.color, crate::types::Color::rgb(0, 128, 0));
+        set_print_media(false);
+        assert!(evaluate_media("screen", 800.0, 600.0));
+        assert!(!evaluate_media("print", 800.0, 600.0));
     }
 
     #[test]

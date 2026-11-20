@@ -63,6 +63,26 @@ fn normalize_font_range(value: &str, parse: fn(&str) -> Option<f32>, unit: &str)
     )
 }
 
+/// A `font-style` property value: its keyword and, for `oblique <angle>`, the
+/// angle in degrees. `oblique 0deg` computes to `normal` (as in Chrome 154).
+pub(crate) fn parse_font_style(value: &str) -> Option<(crate::types::FontStyle, Option<f32>)> {
+    use crate::types::FontStyle;
+    let normalized = normalize_font_style(value, false)?;
+    let mut parts = normalized.split_whitespace();
+    Some(match parts.next()? {
+        "italic" => (FontStyle::Italic, None),
+        // Math results round to 1e-4deg, so `calc(10deg + 5deg)` is `15deg`.
+        "oblique" => match parts.next()
+            .map(|angle| super::calc::parse_css_angle_deg(angle).map(|angle| (angle * 1e4).round() / 1e4))
+        {
+            Some(Some(angle)) if angle == 0.0 => (FontStyle::Normal, None),
+            Some(angle) => (FontStyle::Oblique, Some(angle?)),
+            None => (FontStyle::Oblique, None),
+        },
+        _ => (FontStyle::Normal, None),
+    })
+}
+
 pub(crate) fn normalize_font_style(value: &str, descriptor: bool) -> Option<String> {
     let components = super::syntax::split_component_values(value);
     let keyword = super::font::font_keyword(components.first()?)?;
@@ -119,11 +139,15 @@ fn normalize_font_language(value: &str) -> Option<String> {
 pub(crate) fn parse_font_face_body(body: &str) -> Option<FontFaceDecl> {
     let (declarations, _) = super::parse_declarations_important(body);
     let mut face = FontFaceDecl::default();
+    // An empty `<string>` (`font-family: ""`) is a valid family name, so
+    // presence is tracked apart from the name itself.
+    let mut has_family = false;
     for (property, value) in &declarations {
         match property.as_str() {
             "font-family" => {
                 if let Some(family) = parse_font_face_family(value) {
                     face.family = family;
+                    has_family = true;
                 }
             }
             "src" => {
@@ -197,7 +221,7 @@ pub(crate) fn parse_font_face_body(body: &str) -> Option<FontFaceDecl> {
             _ => {}
         }
     }
-    (!face.family.is_empty() && !face.sources.is_empty()).then_some(face)
+    (has_family && !face.sources.is_empty()).then_some(face)
 }
 
 /// Extract a file path from a CSS url("...") or local("...") value.
@@ -249,10 +273,16 @@ pub(crate) fn supports_font_format(format: &str) -> bool {
     )
 }
 
+/// Font technologies the glyph pipeline handles. Rasterization goes through
+/// swash with `ColorOutline(0)` (COLRv0 layers over CPAL), `ColorBitmap`
+/// (`sbix` and `CBDT` strikes) and plain outlines, so those color formats are
+/// supported; COLRv1 paint graphs, SVG-in-OpenType, palettes (no
+/// `font-palette`) and Graphite are not.
 pub(crate) fn supports_font_tech(tech: &str) -> bool {
     matches!(
         tech.to_ascii_lowercase().as_str(),
         "features-opentype" | "features-aat" | "variations" | "variations-opentype"
+            | "color-colrv0" | "color-sbix" | "color-cbdt"
     )
 }
 
@@ -753,5 +783,14 @@ mod tests {
             faces[0].sources[0].kind,
             FontFaceSourceKind::Url("good.woff2".into())
         );
+    }
+
+    #[test]
+    fn font_face_empty_string_family_registers() {
+        let face = parse_font_face_body(r#"font-family: ""; src: url(a.ttf);"#)
+            .expect("an empty <string> is a valid family name");
+        assert_eq!(face.family, "");
+        assert!(parse_font_face_body("src: url(a.ttf);").is_none(), "no family at all is still dropped");
+        assert!(parse_font_face_body(r#"font-family: "" x; src: url(a.ttf);"#).is_none());
     }
 }

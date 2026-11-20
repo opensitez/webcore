@@ -25,6 +25,20 @@ fn ranges(mut input: &str, mut visit: impl FnMut(&str)) -> bool {
     }
 }
 
+/// HTML §3.2.6.2: an element's own language declaration, the one rule for
+/// every consumer (`:lang()`, the inherited content language, quotes):
+/// `xml:lang` in the XML namespace first (`setAttributeNS`, or the XML
+/// parser's `xml:` prefix), then a null-namespace `lang`. A null-namespace
+/// `xml:lang` (an HTML element's `<p xml:lang>`) has no effect.
+pub(crate) fn element_language<'a>(namespaces: &'a crate::types::NamespaceMetadata,
+    attrs: &'a crate::dom::attrs::AttrMap) -> Option<&'a str>
+{
+    namespaces.has_namespaced_attributes()
+        .then(|| namespaces.attribute_value(attrs, crate::types::Namespace::Xml.uri(), "lang"))
+        .flatten()
+        .or_else(|| namespaces.attribute_value(attrs, None, "lang"))
+}
+
 pub(super) fn valid_arguments(input: &str) -> bool {
     ranges(input, |_| {})
 }

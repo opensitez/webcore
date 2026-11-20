@@ -5,10 +5,7 @@ use crate::types::{CaptionSide, ComputedStyle, CssValue};
 fn caption_side_grammar_serial_compiled_and_supports_share_checked_keywords() {
     for (source, expected) in [
         ("top", CaptionSide::Top), ("BOTTOM", CaptionSide::Bottom),
-        ("left", CaptionSide::Left), ("right", CaptionSide::Right),
-        ("block-start", CaptionSide::BlockStart), ("block-end", CaptionSide::BlockEnd),
-        ("inline-start", CaptionSide::InlineStart), ("inline-end", CaptionSide::InlineEnd),
-        (r"l\65 ft", CaptionSide::Left), ("/*a*/right/*b*/", CaptionSide::Right),
+        (r"b\6f ttom", CaptionSide::Bottom), ("/*a*/top/*b*/", CaptionSide::Top),
     ] {
         assert!(super::supports_condition_matches(&format!("(caption-side:{source})")), "{source}");
         let prepared = pre_parse_value(PropertyId::CaptionSide, source);
@@ -18,16 +15,18 @@ fn caption_side_grammar_serial_compiled_and_supports_share_checked_keywords() {
         let mut compiled = ComputedStyle::default();
         apply_css_value(&mut compiled, PropertyId::CaptionSide, &prepared);
         assert_eq!(serial, compiled, "{source}");
-        assert_eq!(serial.caption_side, expected, "{source}");
+        assert_eq!(serial.text.caption_side, expected, "{source}");
     }
 }
 
 #[test]
 fn caption_side_grammar_invalid_values_preserve_style_and_inheritance_ownership() {
     for source in ["", "auto", "none", "center", "inline", "top bottom", "left,right",
+        // CSS 2.1 / Tables 3: only top | bottom. WPT and Chrome reject these.
+        "left", "right", "block-start", "block-end", "inline-start", "inline-end",
         "right junk", "1px", "inherit top", "var()"] {
         assert!(!super::supports_condition_matches(&format!("(caption-side:{source})")), "{source}");
-        for initial in [None, Some("inline-end")] {
+        for initial in [None, Some("bottom")] {
             let mut style = ComputedStyle::default();
             if let Some(value) = initial { apply_property(&mut style, "caption-side", value); }
             let expected = style.clone();
@@ -42,18 +41,18 @@ fn caption_side_grammar_invalid_values_preserve_style_and_inheritance_ownership(
 
 #[test]
 fn caption_side_grammar_cssom_variables_and_css_wide_values_keep_inheritance() {
-    let mut doc = crate::parse_html("<!doctype html><style>#owner{caption-side:right;--side:left}\
+    let mut doc = crate::parse_html("<!doctype html><style>#owner{caption-side:bottom;--side:top}\
         #var{caption-side:var(--side)}#bad{--bad:auto;caption-side:top;caption-side:var(--bad)}\
         </style><section id=owner><div id=child></div><div id=var></div><div id=bad></div></section>");
     let mut engine = crate::layout::LayoutEngine::new();
     engine.layout(&mut doc, 500.0);
-    for (name, expected) in [("child", "right"), ("var", "left"), ("bad", "right")] {
+    for (name, expected) in [("child", "bottom"), ("var", "top"), ("bad", "bottom")] {
         let id = doc.get_element_by_id(name).unwrap();
         assert_eq!(doc.computed_style_property_current(id, "caption-side"), expected, "{name}");
     }
     let child = doc.get_element_by_id("child").unwrap();
-    for (value, expected) in [("left", "left"), ("invalid", "left"), ("initial", "top"),
-        ("inherit", "right"), ("unset", "right"), ("inline-start", "inline-start")] {
+    for (value, expected) in [("top", "top"), ("invalid", "top"), ("initial", "top"),
+        ("inherit", "bottom"), ("unset", "bottom"), ("inline-start", "bottom")] {
         doc.set_style_property(child, "caption-side", value);
         engine.layout(&mut doc, 500.0);
         assert_eq!(doc.computed_style_property_current(child, "caption-side"), expected, "{value}");
@@ -62,14 +61,14 @@ fn caption_side_grammar_cssom_variables_and_css_wide_values_keep_inheritance() {
 
 #[test]
 fn caption_side_grammar_streamed_styles_keep_source_order_and_invalid_recovery() {
-    let mut doc = crate::parse_html("<!doctype html><style>section{caption-side:left}</style><section id=owner><div id=child></div></section>");
+    let mut doc = crate::parse_html("<!doctype html><style>section{caption-side:bottom}</style><section id=owner><div id=child></div></section>");
     let mut engine = crate::layout::LayoutEngine::new();
     engine.layout(&mut doc, 500.0);
     let child = doc.get_element_by_id("child").unwrap();
-    assert_eq!(doc.computed_style_property_current(child, "caption-side"), "left");
-    assert!(doc.add_streamed_inline_stylesheet("section{caption-side:right;caption-side:invalid}".into(), String::new()));
+    assert_eq!(doc.computed_style_property_current(child, "caption-side"), "bottom");
+    assert!(doc.add_streamed_inline_stylesheet("section{caption-side:top;caption-side:left}".into(), String::new()));
     doc.style_dirty = true;
     engine.invalidate_cascade();
     engine.layout(&mut doc, 500.0);
-    assert_eq!(doc.computed_style_property_current(child, "caption-side"), "right");
+    assert_eq!(doc.computed_style_property_current(child, "caption-side"), "top");
 }

@@ -32,16 +32,17 @@ fn japanese_catalogue_resolves_additive_zero_sign_suffix_and_fallback() {
             }
         }
     }
-    for (index, body) in [
-        (10000, "\u{4e00}\u{3007}\u{3007}\u{3007}\u{3007}"),
-        (-10000, "-10000"),
-        (i32::MAX, "\u{4e8c}\u{4e00}\u{56db}\u{4e03}\u{56db}\u{516b}\u{4e09}\u{516d}\u{56db}\u{4e03}"),
-        (i32::MIN, "-2147483648"),
+    // §7.1.2 extended range: every i32 is in range, so cjk-decimal is unused.
+    for (name, index, body) in [
+        ("japanese-informal", 10000, "一万"),
+        ("japanese-informal", -10000, "マイナス一万"),
+        ("japanese-informal", i32::MAX, "二十一億四千七百四十八万三千六百四十七"),
+        ("japanese-informal", i32::MIN, "マイナス二十一億四千七百四十八万三千六百四十八"),
+        ("JAPANESE-FORMAL", 10000, "壱萬"),
+        ("JAPANESE-FORMAL", i32::MAX, "弐拾壱億四阡七百四拾八萬参阡六百四拾七"),
     ] {
-        for name in ["japanese-informal", "JAPANESE-FORMAL"] {
-            assert_eq!(resolve_custom_counter_style_marker(&sheet, name, index),
-                Some(format!("{body}\u{3001}")), "{name} / {index}");
-        }
+        assert_eq!(resolve_custom_counter_style_marker(&sheet, name, index),
+            Some(format!("{body}\u{3001}")), "{name} / {index}");
     }
 }
 
@@ -56,9 +57,8 @@ fn japanese_catalogue_extends_reuses_descriptors_and_fallback_representation() {
     for (name, value, marker, body) in [
         ("inherited", -10, "[\u{30de}\u{30a4}\u{30ca}\u{30b9}\u{5341}]",
             "\u{30de}\u{30a4}\u{30ca}\u{30b9}\u{5341}"),
-        ("inherited", 10000, "[\u{4e00}\u{3007}\u{3007}\u{3007}\u{3007}]",
-            "\u{4e00}\u{3007}\u{3007}\u{3007}\u{3007}"),
-        ("inherited", -10000, "[-10000]", "-10000"),
+        ("inherited", 10000, "[一万]", "一万"),
+        ("inherited", -10000, "[マイナス一万]", "マイナス一万"),
         ("padded", -10, "(00\u{58f1}\u{62fe})\u{3001}", "(00\u{58f1}\u{62fe})"),
         ("bounded", 11, "XI\u{3001}", "XI"),
     ] {
@@ -68,8 +68,10 @@ fn japanese_catalogue_extends_reuses_descriptors_and_fallback_representation() {
         assert_eq!(resolve_styled_counters_in_content(&template, &counters, &sheet), body);
     }
     sheet.parse_and_add("@counter-style cjk-decimal { system:cyclic; symbols:X; prefix:'{'; suffix:'}'; }");
-    assert_eq!(resolve_custom_counter_style_marker(&sheet, "inherited", 10000).as_deref(), Some("[X]"));
-    assert_eq!(resolve_custom_counter_style_marker(&sheet, "japanese-formal", -10000).as_deref(), Some("X\u{3001}"));
+    // Only an authored range reaches the fallback now.
+    assert_eq!(resolve_custom_counter_style_marker(&sheet, "inherited", 10000).as_deref(), Some("[一万]"));
+    sheet.parse_and_add("@counter-style narrow { system:extends japanese-formal; range:-9999 9999; }");
+    assert_eq!(resolve_custom_counter_style_marker(&sheet, "narrow", -10000).as_deref(), Some("X\u{3001}"));
 }
 
 #[test]
@@ -111,7 +113,7 @@ fn japanese_catalogue_unchanged_frames_retain_resolved_output() {
         "tag={:?} node_id={} before_style={:?} before_content={:?} children={:?}",
         node.tag, node.node_id,
         node.style.before_style.as_ref().map(|style|
-            (style.display, &style.width, &style.rare().content)),
+            (style.box_.display, &style.box_.width, &style.rare().content)),
         node.style.before_content,
         node.children.iter().map(|child| (child.tag.as_str(), child.node_id)).collect::<Vec<_>>(),
     );
@@ -165,7 +167,7 @@ fn korean_catalogue_resolves_additive_zero_sign_space_suffix_and_fallback() {
     ] {
         let catalogue = predefined_counter_styles();
         let rule = &catalogue[name];
-        assert_eq!(rule.additive_symbols.as_ref().unwrap().len(), 37);
+        assert_eq!(rule.symbols.as_ref().unwrap().len(), 16);
         assert_eq!(rule.negative.as_ref().unwrap().before.as_text(), Some("\u{b9c8}\u{c774}\u{b108}\u{c2a4} "));
         assert_eq!(rule.suffix.as_ref().unwrap().as_text(), Some(", "));
         for (value, expected) in [0, 1, 10, 101, 1111, 9999].into_iter().zip(cases) {
@@ -181,15 +183,22 @@ fn korean_catalogue_resolves_additive_zero_sign_space_suffix_and_fallback() {
                 assert!(std::ptr::eq(catalogue, predefined_counter_styles()));
             }
         }
-        for (index, body) in [
-            (10000, "\u{4e00}\u{3007}\u{3007}\u{3007}\u{3007}"),
-            (-10000, "-10000"),
-            (i32::MAX, "\u{4e8c}\u{4e00}\u{56db}\u{4e03}\u{56db}\u{516b}\u{4e09}\u{516d}\u{56db}\u{4e03}"),
-            (i32::MIN, "-2147483648"),
-        ] {
-            assert_eq!(resolve_custom_counter_style_marker(&sheet, name, index),
-                Some(format!("{body}, ")), "{name} / {index}");
-        }
+    }
+    // §7.1.2 extended range: groups separated by spaces; korean-hanja-informal
+    // writes a ten-thousands group of 1 as the bare marker.
+    for (name, index, body) in [
+        ("korean-hangul-formal", 10000, "일만"),
+        ("korean-hangul-formal", 10001, "일만 일"),
+        ("korean-hangul-formal", -10000, "마이너스 일만"),
+        ("korean-hangul-formal", i32::MAX, "이십일억 사천칠백사십팔만 삼천육백사십칠"),
+        ("korean-hanja-informal", 10000, "萬"),
+        ("korean-hanja-informal", 100010000, "一億 萬"),
+        ("korean-hanja-informal", i32::MIN, "마이너스 二十一億 四千七百四十八萬 三千六百四十八"),
+        ("korean-hanja-formal", 10010, "壹萬 壹拾"),
+        ("korean-hanja-formal", i32::MAX, "貳拾壹億 四仟七百四拾八萬 參仟六百四拾七"),
+    ] {
+        assert_eq!(resolve_custom_counter_style_marker(&sheet, name, index),
+            Some(format!("{body}, ")), "{name} / {index}");
     }
 }
 
@@ -204,9 +213,8 @@ fn korean_catalogue_extends_preserves_wrappers_padding_and_fallback_overrides() 
     for (name, value, marker, body) in [
         ("inherited", -10, "[\u{b9c8}\u{c774}\u{b108}\u{c2a4} \u{c77c}\u{c2ed}]",
             "\u{b9c8}\u{c774}\u{b108}\u{c2a4} \u{c77c}\u{c2ed}"),
-        ("inherited", 10000, "[\u{4e00}\u{3007}\u{3007}\u{3007}\u{3007}]",
-            "\u{4e00}\u{3007}\u{3007}\u{3007}\u{3007}"),
-        ("inherited", -10000, "[-10000]", "-10000"),
+        ("inherited", 10000, "[일만]", "일만"),
+        ("inherited", -10000, "[마이너스 일만]", "마이너스 일만"),
         ("padded", -10, "(00\u{c77c}\u{c2ed}), ", "(00\u{c77c}\u{c2ed})"),
         ("bounded", 11, "XI, ", "XI"),
     ] {
@@ -220,12 +228,11 @@ fn korean_catalogue_extends_preserves_wrappers_padding_and_fallback_overrides() 
     assert_eq!(resolve_styled_counters_in_content(&template, &counters, &sheet),
         "\u{58f9}.\u{58f9}\u{62fe}");
     sheet.parse_and_add("@counter-style cjk-decimal { system:cyclic; symbols:X; prefix:'{'; suffix:'}'; }");
-    for name in ["korean-hangul-formal", "korean-hanja-informal", "korean-hanja-formal"] {
-        for value in [-10000, 10000] {
-            assert_eq!(resolve_custom_counter_style_marker(&sheet, name, value).as_deref(), Some("X, "));
-        }
+    sheet.parse_and_add("@counter-style narrow { system:extends korean-hanja-informal; range:-9999 9999; }");
+    for value in [-10000, 10000] {
+        assert_eq!(resolve_custom_counter_style_marker(&sheet, "narrow", value).as_deref(), Some("X, "));
     }
-    assert_eq!(resolve_custom_counter_style_marker(&sheet, "inherited", 10000).as_deref(), Some("[X]"));
+    assert_eq!(resolve_custom_counter_style_marker(&sheet, "inherited", 10000).as_deref(), Some("[일만]"));
 }
 
 #[test]
@@ -313,15 +320,23 @@ fn chinese_catalogue_required_examples_use_zero_elision_signs_and_fallback() {
                 assert_eq!(resolve_styled_counters_in_content(&template, &counters, &sheet), body);
             }
         }
-        for (index, body) in [
-            (10000, "\u{4e00}\u{3007}\u{3007}\u{3007}\u{3007}"),
-            (-10000, "-10000"),
-            (i32::MIN, "-2147483648"),
-            (i32::MAX, "\u{4e8c}\u{4e00}\u{56db}\u{4e03}\u{56db}\u{516b}\u{4e09}\u{516d}\u{56db}\u{4e03}"),
-        ] {
-            assert_eq!(resolve_custom_counter_style_marker(&sheet, name, index),
-                Some(format!("{body}\u{3001}")), "{name} / {index}");
-        }
+    }
+    // §7.1.2 extended range: four-digit groups, one zero per run of zeros
+    // across groups, and the informal 10-19 rule applied to each group
+    // (WPT `counter-simp-chinese-informal` etc.).
+    for (name, index, body) in [
+        ("simp-chinese-informal", 10000, "一万"),
+        ("simp-chinese-informal", 10010, "一万零十"),
+        ("simp-chinese-informal", 100100000, "一亿零十万"),
+        ("simp-chinese-informal", 110000000, "一亿一千万"),
+        ("simp-chinese-informal", 1000000000, "十亿"),
+        ("simp-chinese-informal", -10000, "负一万"),
+        ("simp-chinese-formal", 100010000, "壹亿零壹万"),
+        ("trad-chinese-informal", i32::MAX, "二十一億四千七百四十八萬三千六百四十七"),
+        ("trad-chinese-formal", i32::MIN, "負貳拾壹億肆仟柒佰肆拾捌萬參仟陸佰肆拾捌"),
+    ] {
+        assert_eq!(resolve_custom_counter_style_marker(&sheet, name, index),
+            Some(format!("{body}\u{3001}")), "{name} / {index}");
     }
     assert_eq!(resolve_custom_counter_style_marker(&sheet, "CJK-IDEOGRAPHIC", -19).as_deref(),
         Some("\u{8ca0}\u{5341}\u{4e5d}\u{3001}"));
@@ -369,7 +384,7 @@ fn chinese_catalogue_required_range_matches_decimal_string_reference() {
         let rule = &catalogue[name];
         assert_eq!(rule.predefined_algorithm, Some(algorithm));
         let symbols = rule.symbols.as_ref().unwrap();
-        assert_eq!(symbols.len(), 13);
+        assert_eq!(symbols.len(), 16);
         assert!(std::sync::Arc::ptr_eq(symbols, rule.clone().symbols.as_ref().unwrap()));
         let digits: Vec<char> = digits.chars().collect();
         let markers: Vec<char> = markers.chars().collect();
@@ -402,9 +417,8 @@ fn chinese_catalogue_extends_auto_range_padding_fallback_and_author_overrides() 
         ("inherited", 2, "[\u{8d30}]", "\u{8d30}"),
         ("padded", -10, "(00\u{58f9}\u{62fe})\u{3001}", "(00\u{58f9}\u{62fe})"),
         ("auto-range", 0, "\u{96f6}\u{3001}", "\u{96f6}"),
-        ("auto-range", 10000, "\u{4e00}\u{3007}\u{3007}\u{3007}\u{3007}\u{3001}",
-            "\u{4e00}\u{3007}\u{3007}\u{3007}\u{3007}"),
-        ("wider", 10000, "10000\u{3001}", "10000"),
+        ("auto-range", 10000, "一万\u{3001}", "一万"),
+        ("wider", 10000, "壹萬\u{3001}", "壹萬"),
         ("bounded", 11, "XI\u{3001}", "XI"),
     ] {
         assert_eq!(resolve_custom_counter_style_marker(&sheet, name, value).as_deref(), Some(marker));
@@ -417,7 +431,7 @@ fn chinese_catalogue_extends_auto_range_padding_fallback_and_author_overrides() 
     assert_eq!(resolve_styled_counters_in_content(&template, &counters, &sheet),
         "\u{5341}.\u{4e00}\u{767e}\u{96f6}\u{4e00}");
     sheet.parse_and_add("@counter-style cjk-decimal { system:cyclic; symbols:X; prefix:'{'; suffix:'}'; }");
-    assert_eq!(resolve_custom_counter_style_marker(&sheet, "inherited", 10000).as_deref(), Some("[X]"));
+    assert_eq!(resolve_custom_counter_style_marker(&sheet, "bounded", 0).as_deref(), Some("0\u{3001}"));
     sheet.parse_and_add("@media(max-width:500px) { @counter-style TRAD-CHINESE-INFORMAL { system:cyclic; symbols:Y; suffix:'!' } }");
     for width in [900.0, 300.0, 900.0] {
         sheet.counter_style_viewport = (width, 500.0);
@@ -624,4 +638,110 @@ fn ethiopic_catalogue_unchanged_frames_retain_resolved_output() {
         assert!(std::sync::Arc::ptr_eq(&generated, &frame.doc.get_box_by_id(generated_id).unwrap().style));
         assert!(std::ptr::eq(catalogue, predefined_counter_styles()));
     }
+}
+
+/// css-counter-styles-3 §7.1.2 (extended implementation): the longhand East
+/// Asian styles split values into four-digit groups. Expected strings are
+/// the WPT `counter-*-chinese-*` and `counter-*-extended` references.
+#[test]
+fn cjk_longhand_extended_range_matches_wpt_references() {
+    let sheet = Stylesheet::default();
+    for (name, value, body) in [
+        ("japanese-formal", 99999, "九萬九阡九百九拾九"),
+        ("japanese-formal", 12345, "壱萬弐阡参百四拾伍"),
+        ("japanese-formal", 10010, "壱萬壱拾"),
+        ("japanese-formal", 999999999, "九億九阡九百九拾九萬九阡九百九拾九"),
+        ("japanese-formal", 100100000, "壱億壱拾萬"),
+        ("japanese-formal", 1000000000, "壱拾億"),
+        ("japanese-formal", -100000000, "マイナス壱億"),
+        ("japanese-informal", 99999, "九万九千九百九十九"),
+        ("japanese-informal", 12345, "一万二千三百四十五"),
+        ("japanese-informal", 10010, "一万十"),
+        ("japanese-informal", 999999999, "九億九千九百九十九万九千九百九十九"),
+        ("japanese-informal", 100100000, "一億十万"),
+        ("japanese-informal", 1000000000, "十億"),
+        ("japanese-informal", -100000000, "マイナス一億"),
+        ("korean-hangul-formal", 99999, "구만 구천구백구십구"),
+        ("korean-hangul-formal", 12345, "일만 이천삼백사십오"),
+        ("korean-hangul-formal", 10010, "일만 일십"),
+        ("korean-hangul-formal", 999999999, "구억 구천구백구십구만 구천구백구십구"),
+        ("korean-hangul-formal", 100100000, "일억 일십만"),
+        ("korean-hangul-formal", 1000000000, "일십억"),
+        ("korean-hangul-formal", -100000000, "마이너스 일억"),
+        ("korean-hanja-formal", 99999, "九萬 九仟九百九拾九"),
+        ("korean-hanja-formal", 12345, "壹萬 貳仟參百四拾五"),
+        ("korean-hanja-formal", 10010, "壹萬 壹拾"),
+        ("korean-hanja-formal", 999999999, "九億 九仟九百九拾九萬 九仟九百九拾九"),
+        ("korean-hanja-formal", 100100000, "壹億 壹拾萬"),
+        ("korean-hanja-formal", 1000000000, "壹拾億"),
+        ("korean-hanja-formal", -100000000, "마이너스 壹億"),
+        ("korean-hanja-informal", 99999, "九萬 九千九百九十九"),
+        ("korean-hanja-informal", 12345, "萬 二千三百四十五"),
+        ("korean-hanja-informal", 10010, "萬 十"),
+        ("korean-hanja-informal", 999999999, "九億 九千九百九十九萬 九千九百九十九"),
+        ("korean-hanja-informal", 100100000, "一億 十萬"),
+        ("korean-hanja-informal", 1000000000, "十億"),
+        ("korean-hanja-informal", -100000000, "마이너스 一億"),
+        ("simp-chinese-formal", 99999, "玖万玖仟玖佰玖拾玖"),
+        ("simp-chinese-formal", 12345, "壹万贰仟叁佰肆拾伍"),
+        ("simp-chinese-formal", 10010, "壹万零壹拾"),
+        ("simp-chinese-formal", 999999999, "玖亿玖仟玖佰玖拾玖万玖仟玖佰玖拾玖"),
+        ("simp-chinese-formal", 100100000, "壹亿零壹拾万"),
+        ("simp-chinese-formal", 1000000000, "壹拾亿"),
+        ("simp-chinese-formal", -100000000, "负壹亿"),
+        ("simp-chinese-informal", 99999, "九万九千九百九十九"),
+        ("simp-chinese-informal", 12345, "一万二千三百四十五"),
+        ("simp-chinese-informal", 10010, "一万零十"),
+        ("simp-chinese-informal", 999999999, "九亿九千九百九十九万九千九百九十九"),
+        ("simp-chinese-informal", 100100000, "一亿零十万"),
+        ("simp-chinese-informal", 1000000000, "十亿"),
+        ("simp-chinese-informal", -100000000, "负一亿"),
+        ("trad-chinese-formal", 99999, "玖萬玖仟玖佰玖拾玖"),
+        ("trad-chinese-formal", 12345, "壹萬貳仟參佰肆拾伍"),
+        ("trad-chinese-formal", 10010, "壹萬零壹拾"),
+        ("trad-chinese-formal", 999999999, "玖億玖仟玖佰玖拾玖萬玖仟玖佰玖拾玖"),
+        ("trad-chinese-formal", 100100000, "壹億零壹拾萬"),
+        ("trad-chinese-formal", 1000000000, "壹拾億"),
+        ("trad-chinese-formal", -100000000, "負壹億"),
+        ("trad-chinese-informal", 99999, "九萬九千九百九十九"),
+        ("trad-chinese-informal", 12345, "一萬二千三百四十五"),
+        ("trad-chinese-informal", 10010, "一萬零十"),
+        ("trad-chinese-informal", 999999999, "九億九千九百九十九萬九千九百九十九"),
+        ("trad-chinese-informal", 100100000, "一億零十萬"),
+        ("trad-chinese-informal", 1000000000, "十億"),
+        ("trad-chinese-informal", -100000000, "負一億"),
+    ] {
+        let counters = HashMap::from([("n".to_string(), vec![value])]);
+        let template = crate::css::resolve_content_value(&format!("counter(n,{name})"));
+        assert_eq!(resolve_styled_counters_in_content(&template, &counters, &sheet), body, "{name} / {value}");
+    }
+}
+
+/// css-values-4: integers in `@counter-style` descriptors accept math
+/// functions; with no element, `em` resolves against the initial 16px font
+/// (WPT `descriptor-calc`: `sign(100em - 1px)` is 1).
+#[test]
+fn counter_style_descriptor_integers_accept_font_relative_calc() {
+    let mut calculated = Stylesheet::default();
+    calculated.parse_and_add(r#"
+        @counter-style a { system: extends upper-roman;
+            range: calc(2 - sign(100em - 1px)) calc(5 + sign(100em - 1px));
+            pad: calc(3 + sign(100em - 1px)) '*'; }
+        @counter-style b { system: fixed calc(1 + sign(100em - 1px)); symbols: g h; }
+        @counter-style c { system: additive; additive-symbols: calc(2 + sign(100em - 1px)) c, 2 b, 1 a; }
+    "#);
+    let mut literal = Stylesheet::default();
+    literal.parse_and_add(r#"
+        @counter-style a { system: extends upper-roman; range: 1 6; pad: 4 '*'; }
+        @counter-style b { system: fixed 2; symbols: g h; }
+        @counter-style c { system: additive; additive-symbols: 3 c, 2 b, 1 a; }
+    "#);
+    for name in ["a", "b", "c"] {
+        for value in 0..=10 {
+            assert_eq!(resolve_custom_counter_style_marker(&calculated, name, value),
+                resolve_custom_counter_style_marker(&literal, name, value), "{name} / {value}");
+        }
+    }
+    assert_eq!(resolve_custom_counter_style_marker(&calculated, "a", 2).as_deref(), Some("**II. "));
+    assert_eq!(resolve_custom_counter_style_marker(&calculated, "b", 2).as_deref(), Some("g. "));
 }

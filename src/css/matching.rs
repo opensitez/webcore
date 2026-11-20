@@ -12,20 +12,21 @@ use rayon::prelude::*;
 use std::collections::{HashMap, HashSet};
 use std::cell::RefCell;
 use std::hash::{Hash, Hasher};
+use super::view_transition::{INACTIVE_SELECTOR_STATE, ViewTransitionSelectorState};
 
 const HAS_CACHE_MAX_ENTRIES: usize = 4096;
 const HAS_CACHE_MAX_BYTES: usize = 512 * 1024;
 
 #[derive(Default)]
 struct HasMatchCache {
-    results: HashMap<HasMatchKey, Vec<(Vec<SelectorPart>, bool)>>,
+    results: HashMap<HasMatchKey, Vec<(Vec<SelectorPart>, bool)>, crate::layout::fast_hash::FastBuildHasher>,
     entries: usize,
     bytes: usize,
     #[cfg(test)]
     hits: usize,
 }
 
-#[derive(Hash, PartialEq, Eq)]
+#[derive(Clone, Hash, PartialEq, Eq)]
 struct HasMatchKey {
     anchor: usize,
     selector: u64,
@@ -37,7 +38,7 @@ struct HasMatchKey {
 }
 
 impl HasMatchKey {
-    fn new(node: &WebCore, selector: u64, index: usize, count: usize, ctx: &SelectorMatchContext<'_>) -> Self {
+    fn new(node: &WebCore, selector: u64, index: usize, count: usize, ctx: &SelectorMatchContext<'_, '_>) -> Self {
         Self {
             anchor: node as *const _ as usize,
             selector,
@@ -50,14 +51,76 @@ impl HasMatchKey {
     }
 }
 
+impl HasMatchCache {
+    fn get(&self, key: &HasMatchKey, parts: &[SelectorPart]) -> Option<bool> {
+        self.results.get(key).and_then(|bucket| bucket.iter()
+            .find(|(cached, _)| cached.as_slice() == parts).map(|(_, result)| *result))
+    }
+
+    fn insert(&mut self, key: HasMatchKey, parts: &[SelectorPart], result: bool) {
+        self.insert_within(key, parts, result, 1);
+    }
+
+    /// `insert` for one of `shares` caches that split the limits evenly.
+    fn insert_within(&mut self, key: HasMatchKey, parts: &[SelectorPart], result: bool, shares: usize) {
+        if self.entries >= HAS_CACHE_MAX_ENTRIES / shares { return; }
+        let bytes = selector_parts_storage(parts);
+        if bytes > (HAS_CACHE_MAX_BYTES / shares).saturating_sub(self.bytes) { return; }
+        self.results.entry(key).or_default().push((parts.to_vec(), result));
+        self.entries += 1;
+        self.bytes += bytes;
+    }
+}
+
+/// `:has()` results shared by every batch and thread of one matching pass.
+/// Its keys are node addresses, valid only while the pass holds the tree
+/// immutable: the pass owns it, and batches see it only while they run.
+///
+/// Split into shards by key so matching threads rarely wait on each other;
+/// the shards share the single cache's limits evenly.
+#[derive(Default)]
+pub(crate) struct SharedHasMatchCache([std::sync::Mutex<HasMatchCache>; HAS_CACHE_SHARDS]);
+
+const HAS_CACHE_SHARDS: usize = 16;
+
+impl SharedHasMatchCache {
+    fn shard(&self, key: &HasMatchKey) -> &std::sync::Mutex<HasMatchCache> {
+        &self.0[(key.selector ^ (key.anchor as u64).rotate_left(29)) as usize % HAS_CACHE_SHARDS]
+    }
+}
+
 thread_local! {
     static HAS_MATCH_CACHE: RefCell<Option<HasMatchCache>> = const { RefCell::new(None) };
+    static SHARED_HAS_MATCH_CACHE: RefCell<Option<std::sync::Arc<SharedHasMatchCache>>> =
+        const { RefCell::new(None) };
     #[cfg(test)]
     static MANDATORY_ANCESTOR_REFERENCE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    #[cfg(test)]
+    static HAS_CHILD_FORCE_DESCENT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    #[cfg(test)]
+    static HAS_SEARCH_SUBJECTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// `url` is the document's own URL, or that URL without its fragment (the
+/// document was loaded from it).
+pub(crate) fn is_document_url(url: &str, document_url: &str) -> bool {
+    url == document_url || document_url.split_once('#').is_some_and(|(base, _)| url == base)
+}
+
+/// Selectors 4 :any-link; :visited never matches anything else.
+/// Visitedness itself is paint-time knowledge
+/// (`display_list_builder::is_visited_link`); matching never consults it.
+/// An SVG `<a>` is a link through `href` or, without it, the deprecated
+/// `xlink:href` (SVG 2 §16.2; WPT svg/linking `href-a-element-attr-change`).
+/// No namespace is known here, so an HTML `<a xlink:href>` counts too.
+pub(crate) fn is_link(tag: &str, attrs: &crate::dom::attrs::AttrMap) -> bool {
+    (attrs.contains_key("href") && matches!(tag, "a" | "area" | "link"))
+        || (tag == "a" && attrs.contains_key("xlink:href"))
 }
 
 // The scope belongs to one immutable matching batch, never to a DOM or a
 // stylesheet lifetime. Dropping it also clears results after a panic.
+
 #[cfg(test)]
 fn with_has_match_cache<R>(f: impl FnOnce() -> R) -> R {
     with_has_match_cache_enabled(true, f)
@@ -75,13 +138,37 @@ pub(crate) fn with_has_match_cache_enabled<R>(enabled: bool, f: impl FnOnce() ->
     f()
 }
 
+#[cfg(test)]
+pub(crate) fn take_has_search_subjects() -> usize {
+    HAS_SEARCH_SUBJECTS.replace(0)
+}
+
+/// A batch scope that also reads and fills its pass's shared results.
+pub(crate) fn with_shared_has_match_cache<R>(enabled: bool,
+    shared: &std::sync::Arc<SharedHasMatchCache>, f: impl FnOnce() -> R) -> R {
+    struct Restore(Option<std::sync::Arc<SharedHasMatchCache>>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            SHARED_HAS_MATCH_CACHE.with(|cache| *cache.borrow_mut() = self.0.take());
+        }
+    }
+    let previous = SHARED_HAS_MATCH_CACHE.with(|cache| cache.replace(enabled.then(|| shared.clone())));
+    let _restore = Restore(previous);
+    with_has_match_cache_enabled(enabled, f)
+}
+
 fn selector_parts_storage(parts: &[SelectorPart]) -> usize {
     let mut bytes = std::mem::size_of_val(parts);
     for part in parts {
         let extra = match part {
-            SelectorPart::Tag(s) | SelectorPart::Id(s) | SelectorPart::Class(s)
+            SelectorPart::Tag(s) | SelectorPart::Id(s)
                 | SelectorPart::PseudoClass(s) | SelectorPart::PseudoElement(s) => s.len(),
-            SelectorPart::Attribute { name, value, .. } => name.len().saturating_add(value.len()),
+            SelectorPart::Class(s) => s.len(),
+            SelectorPart::Namespace(super::selector::NamespaceConstraint::Uri(uri)) => uri.len(),
+            SelectorPart::Attribute { namespace, name, value, .. } => name.len()
+                .saturating_add(value.len()).saturating_add(match namespace {
+                    super::selector::NamespaceConstraint::Uri(uri) => uri.len(), _ => 0,
+                }),
             SelectorPart::Not(selector) => selector_storage(selector),
             SelectorPart::Has(selectors) | SelectorPart::Is(selectors)
                 | SelectorPart::Where(selectors) | SelectorPart::NthFiltered { selectors, .. } =>
@@ -216,7 +303,7 @@ mod has_cache_tests {
         let node = doc.find_webcore(doc.get_element_by_id("owner").unwrap()).unwrap();
         let selector = parse_selector("main:has(.badge)");
         let SelectorPart::Has(arguments) = &selector.parts[1] else { panic!("expected has"); };
-        let mut hash = std::collections::hash_map::DefaultHasher::new();
+        let mut hash = crate::layout::fast_hash::FastHasher::default();
         arguments[0].parts.hash(&mut hash);
         with_has_match_cache(|| {
             // matches_box supplies an unpositioned subject context.
@@ -260,12 +347,12 @@ mod has_cache_tests {
 /// false negatives are not (would incorrectly skip matching rules).
 #[derive(Clone, PartialEq, Hash)]
 pub struct AncestorBloom {
-    bits: [u64; 4], // 256 bits
+    bits: [u64; 8], // 512 bits
 }
 
 impl AncestorBloom {
     pub fn new() -> Self {
-        Self { bits: [0; 4] }
+        Self { bits: [0; 8] }
     }
 
     pub(crate) fn contains_filter(&self, required: &Self) -> bool {
@@ -275,20 +362,28 @@ impl AncestorBloom {
             .all(|(available, required)| available & required == *required)
     }
 
+    /// The class and id keys every ancestor chain of a matching subject
+    /// holds: those of each compound followed by a child or descendant
+    /// combinator. Siblings share their parent, so such a compound is an
+    /// ancestor of the subject even across sibling combinators; a compound
+    /// followed by a sibling combinator is a sibling, not an ancestor.
+    /// Functional alternatives are not mandatory keys, and `||` relates
+    /// columns to cells outside the ancestor chain.
     pub(crate) fn required_ancestor_keys(parts: &[SelectorPart]) -> Self {
         let mut required = Self::new();
-        let Some(last) = parts.iter().rposition(|part|
-            matches!(part, SelectorPart::Combinator(_))) else { return required; };
-        // A sibling subject can depend on a key outside its ancestor chain.
-        // Functional alternatives are not mandatory keys either.
-        if parts[..=last].iter().any(|part| matches!(part,
-            SelectorPart::Combinator(combinator)
-                if !matches!(combinator, Combinator::Child | Combinator::Descendant))) {
+        if parts.iter().any(|part| matches!(part, SelectorPart::Combinator(Combinator::Column))) {
             return required;
         }
-        for part in &parts[..last] {
-            if let SelectorPart::Class(key) | SelectorPart::Id(key) = part {
-                required.add(key);
+        let mut compound: Vec<&str> = Vec::new();
+        for part in parts {
+            match part {
+                SelectorPart::Class(key) => compound.push(key),
+                SelectorPart::Id(key) => compound.push(key),
+                SelectorPart::Combinator(Combinator::Child | Combinator::Descendant) => {
+                    compound.drain(..).for_each(|key| required.add(key));
+                }
+                SelectorPart::Combinator(_) => compound.clear(),
+                _ => {}
             }
         }
         required
@@ -296,25 +391,27 @@ impl AncestorBloom {
 
     pub(crate) fn from_ancestors(ancestors: &[AncestorInfo]) -> Self {
         let mut bloom = Self::new();
-        for ancestor in ancestors {
-            if let Some(classes) = ancestor.attributes.get("class") {
-                for class in classes.split_ascii_whitespace() { bloom.add(class); }
-            }
-            if let Some(id) = ancestor.attributes.get("id") { bloom.add(id); }
-        }
+        for ancestor in ancestors { bloom.add_ancestor(&ancestor.attributes); }
         bloom
+    }
+
+    /// Adds the keys one ancestor contributes: its class tokens and its id.
+    pub(crate) fn add_ancestor(&mut self, attributes: &crate::dom::attrs::AttrMap) {
+        if let Some(classes) = attributes.get("class") {
+            for class in classes.split_ascii_whitespace() { self.add(class); }
+        }
+        if let Some(id) = attributes.get("id") { self.add(id); }
     }
 
     #[inline]
     fn hash(s: &str) -> (usize, usize) {
-        // Two simple hash functions for double-hashing
-        let mut h1: u32 = 0x811c9dc5;
-        let mut h2: u32 = 0;
-        for &b in s.as_bytes() {
-            h1 = h1.wrapping_mul(0x01000193) ^ (b as u32);
-            h2 = h2.wrapping_add(b as u32).wrapping_mul(31);
-        }
-        ((h1 as usize) % 256, (h2 as usize) % 256)
+        // Both bits from one 64-bit FNV-1a hash, mixed so its halves are independent.
+        let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+        for &b in s.as_bytes() { hash = (hash ^ b as u64).wrapping_mul(0x0100_0000_01b3); }
+        hash ^= hash >> 29;
+        hash = hash.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        hash ^= hash >> 32;
+        ((hash & 511) as usize, ((hash >> 32) & 511) as usize)
     }
 
     #[inline]
@@ -342,6 +439,181 @@ impl AncestorBloom {
         let (h1, h2) = Self::hash(s);
         (self.bits[h1 / 64] & (1 << (h1 % 64))) != 0 && (self.bits[h2 / 64] & (1 << (h2 % 64))) != 0
     }
+
+    /// The keys both filters require.
+    pub(crate) fn intersection(&self, other: &Self) -> Self {
+        Self { bits: std::array::from_fn(|word| self.bits[word] & other.bits[word]) }
+    }
+}
+
+/// One bit per ASCII-folded attribute local name. Folding on both sides keeps
+/// it a superset test for HTML's case-insensitive names and XML's exact ones.
+fn attribute_name_bit(name: &str) -> u64 {
+    let mut hash: u32 = 0x811c9dc5;
+    for &byte in name.as_bytes() {
+        hash = (hash ^ byte.to_ascii_lowercase() as u32).wrapping_mul(0x01000193);
+    }
+    1 << (hash % 64)
+}
+
+/// Attribute names a selector's subject compound reads directly. An element
+/// missing any of them cannot match; `:not()`/`:is()` arguments are not
+/// required and are left out.
+pub(crate) fn subject_attribute_mask(parts: &[SelectorPart]) -> u64 {
+    parts.iter().rev()
+        .take_while(|part| !matches!(part, SelectorPart::Combinator(_)))
+        .fold(0, |mask, part| mask | match part {
+            SelectorPart::Attribute { name, .. } => attribute_name_bit(name),
+            SelectorPart::Id(_) => attribute_name_bit("id"),
+            SelectorPart::Class(_) => attribute_name_bit("class"),
+            _ => 0,
+        })
+}
+
+/// Element states a subject pseudo-class requires: each bit is a necessary
+/// condition of the pseudo-class's own match in `matches_selector_in_context`.
+/// `:hover`, `:active` and `:visited` have none: the cascade files their rules
+/// into state buckets by matching the selector without the state.
+pub(crate) mod subject_state {
+    /// `:focus` and `:focus-visible`: the element is the focused box.
+    pub(crate) const FOCUSED: u8 = 1;
+    /// `:focus-within`: some element has focus.
+    pub(crate) const ANY_FOCUS: u8 = 2;
+    pub(crate) const ROOT: u8 = 4;
+    /// `:visited` without `:hover`/`:active`: only a link gets visited styles.
+    pub(crate) const LINK: u8 = 8;
+    /// `:modal`, `:popover-open`, `:fullscreen`: the element is in the top layer.
+    pub(crate) const TOP_LAYER: u8 = 16;
+}
+
+/// Class atoms every match of this selector's subject compound requires.
+/// Class atoms the subject compound requires: each `.class`, every token of a
+/// case-sensitive `[class="a b"]` (the attribute then splits into exactly those
+/// tokens) and the token of `[class~=a]`. A `class` attribute named in a
+/// specific namespace is not the one `.class` reads, so it adds nothing.
+pub(crate) fn subject_class_atoms(parts: &[SelectorPart]) -> Vec<crate::css::atoms::Atom> {
+    use super::selector::{AttrOp, NamespaceConstraint};
+    let mut atoms: Vec<_> = parts.iter().rev()
+        .take_while(|part| !matches!(part, SelectorPart::Combinator(_)))
+        .flat_map(|part| -> Vec<crate::css::atoms::Atom> { match part {
+            SelectorPart::Class(class) => vec![class.atom()],
+            SelectorPart::Attribute { namespace, name, op, value, case_sensitive }
+                if name == "class" && *case_sensitive != Some(false)
+                    && !matches!(namespace, NamespaceConstraint::Uri(_)) => match op {
+                AttrOp::Eq => value.split_ascii_whitespace().map(crate::css::atoms::intern).collect(),
+                AttrOp::Includes if !value.is_empty() && !value.bytes().any(|byte| byte.is_ascii_whitespace()) =>
+                    vec![crate::css::atoms::intern(value)],
+                _ => Vec::new(),
+            },
+            _ => Vec::new(),
+        } })
+        .collect();
+    atoms.sort_unstable();
+    atoms.dedup();
+    atoms
+}
+
+/// The `id` and `class` attribute values held anywhere in a tree, shadow
+/// trees included. Every compound of a selector matches some element, so a
+/// selector whose `[id…]` or `[class…]` test no value passes matches nothing.
+pub(crate) struct TreeAttributeValues<'a> {
+    id: Vec<&'a str>,
+    class: Vec<&'a str>,
+}
+
+impl<'a> TreeAttributeValues<'a> {
+    /// Whether some selector of the sheet tests `id` or `class` values.
+    pub(crate) fn read_by(rules: &[super::rule::CssRule]) -> bool {
+        rules.iter().any(|rule| rule.selectors.iter().any(|selector| selector.parts.iter().any(|part|
+            matches!(part, SelectorPart::Attribute { name, .. } if Self::values_named(name).is_some()))))
+    }
+
+    fn values_named(name: &str) -> Option<bool> {
+        if name.eq_ignore_ascii_case("id") { Some(true) }
+        else if name.eq_ignore_ascii_case("class") { Some(false) }
+        else { None }
+    }
+
+    pub(crate) fn collect(root: &'a crate::types::WebCore) -> Self {
+        fn walk<'a>(node: &'a crate::types::WebCore, id: &mut HashSet<&'a str>, class: &mut HashSet<&'a str>) {
+            for (name, value) in node.attributes.iter() {
+                // A namespaced `xml:id` still has the local name `id`.
+                match TreeAttributeValues::values_named(name.rsplit(':').next().unwrap_or(name)) {
+                    Some(true) => { id.insert(value); }
+                    Some(false) => { class.insert(value); }
+                    None => {}
+                }
+            }
+            for child in &node.children { walk(child, id, class); }
+            if let Some(shadow) = &node.shadow_root {
+                for child in &shadow.children { walk(child, id, class); }
+            }
+        }
+        let (mut id, mut class) = (HashSet::new(), HashSet::new());
+        walk(root, &mut id, &mut class);
+        Self { id: id.into_iter().collect(), class: class.into_iter().collect() }
+    }
+
+    /// False only when one of the selector's `id`/`class` value tests holds
+    /// on no value in the tree.
+    pub(crate) fn admit(&self, parts: &[SelectorPart]) -> bool {
+        parts.iter().all(|part| match part {
+            SelectorPart::Attribute { name, op, value, case_sensitive, .. } => match Self::values_named(name) {
+                Some(id) => (if id { &self.id } else { &self.class }).iter()
+                    .any(|actual| attribute_value_matches(actual, op, value, *case_sensitive)),
+                None => true,
+            },
+            _ => true,
+        })
+    }
+}
+
+/// The element's class atoms when they are what `.class` matching reads.
+pub(crate) fn element_class_atoms(node: &crate::types::WebCore) -> Option<&[crate::css::atoms::Atom]> {
+    (!node.namespaces.has_namespaced_attributes()).then(|| node.attributes.class_atoms())
+}
+
+pub(crate) fn subject_state_mask(parts: &[SelectorPart]) -> u8 {
+    let subject = || parts.iter().rev().take_while(|part| !matches!(part, SelectorPart::Combinator(_)));
+    // A `:hover`/`:active` subject also files its rule in the state buckets
+    // whatever its other pseudo-classes say, so `:visited` gates only alone.
+    let stateful = subject().any(|part| matches!(part, SelectorPart::PseudoClass(name)
+        if matches!(name.as_str(), "hover" | "active")));
+    subject().fold(0, |mask, part| mask | match part {
+        SelectorPart::PseudoClass(name) => match name.as_str() {
+            "focus" | "focus-visible" => subject_state::FOCUSED,
+            "focus-within" => subject_state::ANY_FOCUS,
+            "root" => subject_state::ROOT,
+            // `is_link` sets LINK (an SVG `<a>` may link through a plain
+            // `xlink:href` key, which no `href` attribute bit would admit).
+            "visited" | "link" | "any-link" if !stateful => subject_state::LINK,
+            "modal" | "popover-open" | "fullscreen" | "-webcore-in-top-layer"
+                | "-webcore-modal-in-top-layer" => subject_state::TOP_LAYER,
+            _ => 0,
+        },
+        _ => 0,
+    })
+}
+
+/// The `subject_state` bits this element has in one matching pass.
+pub(crate) fn element_state_mask(node: &crate::types::WebCore, focused_box: u32) -> u8 {
+    let id = node.node_id;
+    let mut mask = 0;
+    if focused_box != 0 {
+        mask |= subject_state::ANY_FOCUS;
+        // A shadow host may match `:focus` through its own shadow tree
+        // (`is_focus_host`); this gate only admits, the matcher decides.
+        if id != 0 && (id == focused_box || node.shadow_root.is_some()) { mask |= subject_state::FOCUSED; }
+    }
+    if node.is_document_element() { mask |= subject_state::ROOT; }
+    if is_link(&node.tag, &node.attributes) { mask |= subject_state::LINK; }
+    if node.top_layer_kind.is_some() { mask |= subject_state::TOP_LAYER; }
+    mask
+}
+
+/// The attribute local names an element carries, in any namespace.
+pub(crate) fn element_attribute_mask(attrs: &crate::dom::attrs::AttrMap, metadata: &NamespaceMetadata) -> u64 {
+    metadata.attributes_expanded(attrs).fold(0, |mask, (_, local, _)| mask | attribute_name_bit(local))
 }
 
 impl Default for AncestorBloom {
@@ -363,6 +635,7 @@ impl std::fmt::Debug for AncestorBloom {
 #[derive(Clone, Debug, Default)]
 pub struct AncestorInfo {
     pub tag: String,
+    pub namespaces: std::sync::Arc<crate::types::NamespaceMetadata>,
     pub attributes: std::sync::Arc<crate::dom::attrs::AttrMap>,
     pub child_index: usize,        // 0-based position among parent's children
     pub sibling_count: usize,      // total children of parent
@@ -374,6 +647,17 @@ pub struct AncestorInfo {
     /// Otherwise this may share the complete row instead of copying its prefix.
     pub prev_siblings: std::sync::Arc<Vec<SiblingInfo>>,
     pub siblings: std::sync::Arc<Vec<SiblingInfo>>,
+    /// The shadow host seen from inside its shadow tree. Selectors scoped to
+    /// that tree see it as featureless (selectors-4 §3.6.1: only `:host`,
+    /// `:host()` and `:host-context()` match it) and see none of its own
+    /// ancestors except through `:host-context()`.
+    pub shadow_host: bool,
+    /// A shadow host whose own shadow tree holds the focused element, so it
+    /// matches `:focus` (HTML §4.16.3 "focused area", WPT shadow-dom
+    /// `focus-pseudo-on-shadow-host-2`). The sequential cascade matches
+    /// ancestors without their boxes; this bit is `is_focus_host`, decided
+    /// where the ancestor is pushed, and false whenever nothing is focused.
+    pub focus_host: bool,
 }
 
 pub(crate) fn ancestor_sibling_fallback(
@@ -423,6 +707,7 @@ pub(crate) fn default_ltr_telephone(tag: &str, attrs: &crate::dom::attrs::AttrMa
 #[derive(Clone, Debug, Default)]
 pub struct SiblingInfo {
     pub tag: String,
+    pub namespaces: std::sync::Arc<crate::types::NamespaceMetadata>,
     pub id: String,
     pub class_attr: String,
     pub attributes: crate::dom::attrs::AttrMap,
@@ -435,6 +720,7 @@ impl SiblingInfo {
     pub fn from_node(node: &crate::types::WebCore) -> Self {
         Self {
             tag: node.tag.clone(),
+            namespaces: node.namespaces.clone(),
             id: node.attributes.get("id").cloned().unwrap_or_default(),
             class_attr: node.attributes.get("class").cloned().unwrap_or_default(),
             attributes: node.attributes.clone(),
@@ -569,14 +855,10 @@ impl SelectorTreeView {
         if self == Self::Raw || root.tag == "input"
             || root.tag == "textarea" && root.value_state.is_some()
         { return crate::layout::text::html_auto_direction(root); }
+        if let Some(direction) = crate::layout::text::slot_assigned_direction(root) { return direction; }
         let mut pending = vec![root];
         while let Some(node) = pending.pop() {
-            if matches!(node.tag.as_str(), "script" | "style" | "#comment")
-                || !std::ptr::eq(node, root) && (matches!(node.tag.as_str(), "bdi" | "textarea")
-                    || node.attributes.get("dir").is_some_and(|dir|
-                        dir.eq_ignore_ascii_case("ltr") || dir.eq_ignore_ascii_case("rtl")
-                            || dir.eq_ignore_ascii_case("auto")))
-            { continue; }
+            if crate::layout::text::auto_direction_skips(node, std::ptr::eq(node, root)) { continue; }
             if let Some(direction) = crate::layout::text::first_strong_direction(&node.text) {
                 return direction;
             }
@@ -741,6 +1023,8 @@ pub struct MatchContext<'a> {
     pub type_sibling_count: usize,
     /// Raw pointer to the WebCore being matched (for :has()).
     pub html_box: Option<&'a crate::types::WebCore>,
+    /// Expanded names for compact ancestor/sibling contexts without a live box.
+    pub namespaces: Option<&'a crate::types::NamespaceMetadata>,
     /// Read-only ancestor nodes during the selector pass, parallel to `ancestors`.
     pub ancestor_nodes: &'a [&'a crate::types::WebCore],
     /// Set of node IDs on the hover chain (hovered element + all ancestors).
@@ -779,16 +1063,54 @@ pub struct MatchContext<'a> {
 
 
 #[derive(Clone, Copy)]
-struct SelectorMatchContext<'a> {
+struct SelectorMatchContext<'a, 'state> {
     base: MatchContext<'a>,
     tree_view: SelectorTreeView,
+    host: HostScope,
+    view_transition_state: &'state ViewTransitionSelectorState,
+    /// `AncestorInfo::focus_host` of the ancestor being matched, which has
+    /// no `html_box` in the sequential cascade.
+    focus_host: bool,
 }
-impl<'a> SelectorMatchContext<'a> {
-    fn with_base<'b>(self, base: MatchContext<'b>) -> SelectorMatchContext<'b> {
-        SelectorMatchContext { base, tree_view: self.tree_view }
+
+/// How the element being matched relates to a shadow host marked in the
+/// ancestor row (`AncestorInfo::shadow_host`).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum HostScope {
+    /// No marked host: `:host` keeps its compact-context answer.
+    Unmarked,
+    /// An element inside the host's shadow tree: `:host` never matches it.
+    Inside,
+    /// The marked host itself, featureless for the shadow tree's selectors.
+    Featureless,
+}
+
+impl<'a, 'state> SelectorMatchContext<'a, 'state> {
+    fn with_base<'b>(self, base: MatchContext<'b>) -> SelectorMatchContext<'b, 'state> {
+        SelectorMatchContext {
+            base, tree_view: self.tree_view, host: HostScope::Unmarked, focus_host: false,
+            view_transition_state: self.view_transition_state,
+        }
+    }
+
+    fn with_host(mut self, host: HostScope) -> Self {
+        self.host = host;
+        self
+    }
+
+    fn with_focus_host(mut self, focus_host: bool) -> Self {
+        self.focus_host = focus_host;
+        self
+    }
+
+    fn namespace_metadata(&self) -> &crate::types::NamespaceMetadata {
+        static HTML: std::sync::LazyLock<crate::types::NamespaceMetadata> =
+            std::sync::LazyLock::new(crate::types::NamespaceMetadata::default);
+        self.html_box.map(|node| node.namespaces.as_ref())
+            .or(self.namespaces).unwrap_or(&HTML)
     }
 }
-impl<'a> std::ops::Deref for SelectorMatchContext<'a> {
+impl<'a> std::ops::Deref for SelectorMatchContext<'a, '_> {
     type Target = MatchContext<'a>;
     fn deref(&self) -> &Self::Target { &self.base }
 }
@@ -818,7 +1140,24 @@ pub(crate) fn matches_selector_with_ancestors_in_view(
     ctx: &MatchContext<'_>,
     tree_view: SelectorTreeView,
 ) -> bool {
-    let context = SelectorMatchContext { base: *ctx, tree_view };
+    matches_selector_with_view_transition(parts, tag, attrs, child_index,
+        sibling_count, ancestors, ctx, tree_view, &INACTIVE_SELECTOR_STATE)
+}
+
+pub(crate) fn matches_selector_with_view_transition(
+    parts: &[SelectorPart],
+    tag: &str,
+    attrs: &crate::dom::attrs::AttrMap,
+    child_index: usize,
+    sibling_count: usize,
+    ancestors: &[AncestorInfo],
+    ctx: &MatchContext<'_>,
+    tree_view: SelectorTreeView,
+    view_transition_state: &ViewTransitionSelectorState,
+) -> bool {
+    let context = SelectorMatchContext {
+        base: *ctx, tree_view, host: HostScope::Unmarked, focus_host: false, view_transition_state,
+    };
     matches_selector_in_context(parts, tag, attrs, child_index, sibling_count, ancestors, &context)
 }
 
@@ -829,8 +1168,29 @@ fn matches_selector_in_context(
     child_index: usize,
     sibling_count: usize,
     ancestors: &[AncestorInfo],
-    ctx: &SelectorMatchContext<'_>,
+    ctx: &SelectorMatchContext<'_, '_>,
 ) -> bool {
+    // selectors-4 §9.1: links are matched as unvisited (`:link` true,
+    // `:visited` false) for the normal style, the one CSSOM reads; the
+    // cascade matches again under `with_subject_visited` for the visited
+    // variant painted while the link is visited.
+    matches_selector_in_context_once(parts, tag, attrs, child_index, sibling_count, ancestors, ctx)
+}
+
+fn matches_selector_in_context_once(
+    parts: &[SelectorPart],
+    tag: &str,
+    attrs: &crate::dom::attrs::AttrMap,
+    child_index: usize,
+    sibling_count: usize,
+    ancestors: &[AncestorInfo],
+    ctx: &SelectorMatchContext<'_, '_>,
+) -> bool {
+    // A compound selector reads no ancestors, so it needs no ancestor-key memo.
+    if !parts.iter().any(|part| matches!(part, SelectorPart::Combinator(_))) {
+        return parts.is_empty()
+            || matches_compound_with_context(parts, tag, attrs, child_index, sibling_count, ancestors, ctx);
+    }
     let mut keys = MandatoryAncestorKeys::default();
     #[cfg(test)]
     { keys.reference = MANDATORY_ANCESTOR_REFERENCE.with(|flag| flag.get()); }
@@ -859,12 +1219,16 @@ struct MandatoryAncestorKeys {
 }
 
 impl MandatoryAncestorKeys {
-    fn contains(&mut self, part: &SelectorPart, ancestors: &[AncestorInfo], ctx: &SelectorMatchContext<'_>) -> bool {
+    fn contains(&mut self, part: &SelectorPart, ancestors: &[AncestorInfo], ctx: &SelectorMatchContext<'_, '_>) -> bool {
+        let matches = |ancestor: &AncestorInfo| {
+            let ancestor_ctx = ctx.with_base(MatchContext { html_box: None,
+                namespaces: Some(&ancestor.namespaces), ..ctx.base });
+            matches_part_in_context(part, &ancestor.tag, &ancestor.attributes,
+                ancestor.child_index, ancestor.sibling_count, ancestors, &ancestor_ctx)
+        };
         #[cfg(test)]
         if self.reference {
-            return ancestors.iter().any(|ancestor| matches_part_in_context(
-                part, &ancestor.tag, &ancestor.attributes, ancestor.child_index,
-                ancestor.sibling_count, ancestors, ctx));
+            return ancestors.iter().any(matches);
         }
         // Recursive descendant/child calls borrow prefixes of this same immutable
         // row. Facts never escape the outer call or dereference stored addresses.
@@ -879,15 +1243,40 @@ impl MandatoryAncestorKeys {
         }
         #[cfg(test)]
         { self.scans += 1; }
-        let first = ancestors.iter().position(|ancestor| matches_part_in_context(
-            part, &ancestor.tag, &ancestor.attributes, ancestor.child_index,
-            ancestor.sibling_count, ancestors, ctx));
+        let first = ancestors.iter().position(matches);
         self.facts[self.next] = Some(MandatoryAncestorFact {
             part, base: ancestors.as_ptr(), scanned: ancestors.len(), first,
         });
         self.next = (self.next + 1) % self.facts.len();
         first.is_some()
     }
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(crate) static ANCESTOR_PREFILTER_OFF: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// False only when the rightmost compound of `parts` cannot match `ancestor`:
+/// its tag, id or class parts disagree. Each check is the necessary condition
+/// `matches_part_in_context` evaluates for an element without namespaced
+/// attributes; other elements are always admitted.
+fn ancestor_may_match(parts: &[SelectorPart], ancestor: &AncestorInfo) -> bool {
+    #[cfg(test)]
+    if ANCESTOR_PREFILTER_OFF.with(|off| off.get()) { return true; }
+    let metadata = &ancestor.namespaces;
+    if metadata.has_namespaced_attributes() { return true; }
+    parts.iter().rev().take_while(|part| !matches!(part, SelectorPart::Combinator(_))).all(|part| match part {
+        SelectorPart::Tag(tag) if tag != "*" => {
+            let local = metadata.local_name(&ancestor.tag);
+            if metadata.namespace_uri() == Some(crate::dom::HTML_NAMESPACE) {
+                local.eq_ignore_ascii_case(tag)
+            } else { local == tag }
+        }
+        SelectorPart::Id(id) => ancestor.attributes.get("id").is_some_and(|value| value == id),
+        SelectorPart::Class(class) => ancestor.attributes.class_atoms().contains(&class.atom()),
+        _ => true,
+    })
 }
 
 fn matches_selector_with_ancestor_keys(
@@ -897,11 +1286,18 @@ fn matches_selector_with_ancestor_keys(
     child_index: usize,
     sibling_count: usize,
     ancestors: &[AncestorInfo],
-    ctx: &SelectorMatchContext<'_>,
+    ctx: &SelectorMatchContext<'_, '_>,
     keys: &mut MandatoryAncestorKeys,
 ) -> bool {
     if parts.is_empty() {
         return true;
+    }
+    // Inside its shadow tree the host has no parent or siblings: a compound
+    // that matched it cannot satisfy a combinator to its left.
+    if ctx.host == HostScope::Featureless
+        && parts.iter().any(|part| matches!(part, SelectorPart::Combinator(_)))
+    {
+        return false;
     }
 
     // Find the rightmost combinator in `parts`
@@ -955,7 +1351,10 @@ fn matches_selector_with_ancestor_keys(
                 Combinator::Descendant => {
                     // Left parts must match any ancestor
                     let needs_following_nodes = parts_may_need_forward_has_nodes(left_parts);
-                    for (i, anc) in ancestors.iter().enumerate() {
+                    // A shadow tree's selectors stop at its host (§3.6.1).
+                    let host_index = ancestors.iter().rposition(|ancestor| ancestor.shadow_host);
+                    for (i, anc) in ancestors.iter().enumerate().skip(host_index.unwrap_or(0)) {
+                        if !ancestor_may_match(left_parts, anc) { continue; }
                         let following = if needs_following_nodes {
                             following_logical_nodes(i.checked_sub(1).and_then(|index| ctx.ancestor_nodes.get(index)).copied(), anc.node_id, ctx.tree_view)
                         } else { Vec::new() };
@@ -965,6 +1364,7 @@ fn matches_selector_with_ancestor_keys(
                             type_child_index: anc.type_child_index,
                             type_sibling_count: anc.type_sibling_count,
                             html_box: ctx.ancestor_nodes.get(i).copied(),
+                            namespaces: Some(&anc.namespaces),
                             ancestor_nodes: &ctx.ancestor_nodes[..i.min(ctx.ancestor_nodes.len())],
                             hover_chain: ctx.hover_chain,
                             focus_within_chain: ctx.focus_within_chain,
@@ -978,7 +1378,11 @@ fn matches_selector_with_ancestor_keys(
                             siblings: &anc.siblings,
                             next_siblings: anc.siblings.get(anc.child_index + 1..).unwrap_or(&[]),
                             next_sibling_nodes: &following,
-                        });
+                        }).with_host(match host_index {
+                            None => HostScope::Unmarked,
+                            Some(host) if host == i => HostScope::Featureless,
+                            Some(_) => HostScope::Inside,
+                        }).with_focus_host(anc.focus_host);
                         if matches_selector_with_ancestor_keys(
                             left_parts,
                             &anc.tag,
@@ -997,6 +1401,7 @@ fn matches_selector_with_ancestor_keys(
                 Combinator::Child => {
                     // Left parts must match the direct parent (last ancestor)
                     if let Some(parent) = ancestors.last() {
+                        if !ancestor_may_match(left_parts, parent) { return false; }
                         let parent_ancestors = &ancestors[..ancestors.len() - 1];
                         let following = if parts_may_need_forward_has_nodes(left_parts) {
                             following_logical_nodes(ctx.ancestor_nodes.len().checked_sub(2)
@@ -1008,6 +1413,7 @@ fn matches_selector_with_ancestor_keys(
                             type_child_index: parent.type_child_index,
                             type_sibling_count: parent.type_sibling_count,
                             html_box: ctx.ancestor_nodes.last().copied(),
+                            namespaces: Some(&parent.namespaces),
                             ancestor_nodes: &ctx.ancestor_nodes
                                 [..ctx.ancestor_nodes.len().saturating_sub(1)],
                             hover_chain: ctx.hover_chain,
@@ -1022,7 +1428,13 @@ fn matches_selector_with_ancestor_keys(
                             siblings: &parent.siblings,
                             next_siblings: parent.siblings.get(parent.child_index + 1..).unwrap_or(&[]),
                             next_sibling_nodes: &following,
-                        });
+                        }).with_host(if parent.shadow_host {
+                            HostScope::Featureless
+                        } else if ctx.host == HostScope::Inside || parent_ancestors.iter().any(|ancestor| ancestor.shadow_host) {
+                            HostScope::Inside
+                        } else {
+                            HostScope::Unmarked
+                        }).with_focus_host(parent.focus_host);
                         matches_selector_with_ancestor_keys(
                             left_parts,
                             &parent.tag,
@@ -1071,14 +1483,474 @@ fn matches_selector_with_ancestor_keys(
                         )
                     })
                 }
-                // Column combinators need table-column association data in the
-                // match context. Until that exists, fail closed instead of
-                // degrading `col || td` to `col td` and styling every cell.
-                Combinator::Column => false,
+                // selectors-4 §15: a cell belongs to every column it spans.
+                // Needs the live ancestor boxes; contexts without them fail
+                // closed rather than degrading `col || td` to `col td`.
+                Combinator::Column => column_combinator_matches(left_parts, tag, ancestors, ctx, keys),
             })();
             relation_matches && right_parts.iter().filter(|part| matches!(part, SelectorPart::Has(_)))
                 .all(|part| matches_part_in_context(part, tag, attrs, child_index, sibling_count, ancestors, ctx))
         }
+    }
+}
+
+/// `left || cell`: whether some `col` covering one of the cell's grid columns
+/// matches `left_parts`.
+fn column_combinator_matches(
+    left_parts: &[SelectorPart],
+    tag: &str,
+    ancestors: &[AncestorInfo],
+    ctx: &SelectorMatchContext<'_, '_>,
+    keys: &mut MandatoryAncestorKeys,
+) -> bool {
+    if !(tag.eq_ignore_ascii_case("td") || tag.eq_ignore_ascii_case("th"))
+        || ctx.ancestor_nodes.len() != ancestors.len() {
+        return false;
+    }
+    let Some(table_index) = ancestors.iter().rposition(|ancestor| ancestor.tag.eq_ignore_ascii_case("table")) else {
+        return false;
+    };
+    let table = ctx.ancestor_nodes[table_index];
+    let Some((first, span)) = table_cell_columns(table, ctx.element_id) else { return false; };
+    let mut next_column = 0usize;
+    let table_children: Vec<&crate::types::WebCore> = table.children.iter().filter(|child| child.is_element()).collect();
+    let table_row = std::sync::Arc::new(table_children.iter().map(|child| SiblingInfo::from_node(child)).collect::<Vec<_>>());
+    for (group_index, group) in table_children.iter().copied().enumerate() {
+        if !group.tag.eq_ignore_ascii_case("colgroup") { continue; }
+        let cols: Vec<&crate::types::WebCore> = group.children.iter()
+            .filter(|child| child.is_element() && child.tag.eq_ignore_ascii_case("col")).collect();
+        if cols.is_empty() {
+            next_column += span_attribute(group, "span", 1000);
+            continue;
+        }
+        let mut group_ancestors = ancestors[..=table_index].to_vec();
+        let mut group_info = crate::css::cascade::projected_ancestor_info(group);
+        group_info.child_index = group_index;
+        group_info.sibling_count = table_children.len();
+        group_info.siblings = table_row.clone();
+        group_ancestors.push(group_info);
+        let mut group_nodes = ctx.ancestor_nodes[..=table_index].to_vec();
+        group_nodes.push(group);
+        let col_row: Vec<SiblingInfo> = cols.iter().map(|col| SiblingInfo::from_node(col)).collect();
+        for (col_index, col) in cols.iter().copied().enumerate() {
+            let col_span = span_attribute(col, "span", 1000);
+            let covers = next_column < first + span && first < next_column + col_span;
+            next_column += col_span;
+            if !covers { continue; }
+            let col_ctx = ctx.with_base(MatchContext {
+                type_child_index: col_index,
+                type_sibling_count: cols.len(),
+                html_box: Some(col),
+                namespaces: Some(&col.namespaces),
+                ancestor_nodes: &group_nodes,
+                element_id: col.node_id,
+                prev_siblings: &col_row[..col_index],
+                siblings: &col_row,
+                next_siblings: &col_row[col_index + 1..],
+                next_sibling_nodes: &[],
+                ..ctx.base
+            });
+            if matches_selector_with_ancestor_keys(left_parts, &col.tag, &col.attributes, col_index, cols.len(),
+                &group_ancestors, &col_ctx, keys) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// A `span`/`colspan`/`rowspan` attribute: a positive integer, else 1.
+fn span_attribute(node: &crate::types::WebCore, name: &str, max: usize) -> usize {
+    node.attributes.get(name).and_then(|value| value.trim().parse::<usize>().ok())
+        .filter(|&value| value > 0).unwrap_or(1).min(max)
+}
+
+/// The first grid column and column span of the cell `cell_id` in `table`,
+/// by the HTML table-forming algorithm (row groups in source order;
+/// `rowspan` stays within its group, and `rowspan=0` reaches its end).
+fn table_cell_columns(table: &crate::types::WebCore, cell_id: u32) -> Option<(usize, usize)> {
+    let is = |node: &crate::types::WebCore, name: &str| node.is_element() && node.tag.eq_ignore_ascii_case(name);
+    // Consecutive direct `tr` children form one implicit group.
+    let (mut groups, mut implicit_open): (Vec<Vec<&crate::types::WebCore>>, bool) = (Vec::new(), false);
+    for child in &table.children {
+        if is(child, "tr") {
+            if !implicit_open { groups.push(Vec::new()); implicit_open = true; }
+            groups.last_mut().unwrap().push(child);
+        } else if is(child, "thead") || is(child, "tbody") || is(child, "tfoot") {
+            groups.push(child.children.iter().filter(|row| is(row, "tr")).collect());
+            implicit_open = false;
+        }
+    }
+    for rows in groups {
+        // Remaining rows each column is occupied for, by earlier rowspans.
+        let mut occupied: Vec<usize> = Vec::new();
+        for (row_index, row) in rows.iter().enumerate() {
+            let mut column = 0;
+            for cell in row.children.iter().filter(|cell| is(cell, "td") || is(cell, "th")) {
+                while occupied.get(column).is_some_and(|&rows_left| rows_left > 0) { column += 1; }
+                let colspan = span_attribute(cell, "colspan", 1000);
+                if cell.node_id == cell_id { return Some((column, colspan)); }
+                let rowspan = match cell.attributes.get("rowspan").and_then(|value| value.trim().parse::<usize>().ok()) {
+                    Some(0) => rows.len() - row_index,
+                    Some(value) => value.clamp(1, 65534),
+                    None => 1,
+                };
+                if occupied.len() < column + colspan { occupied.resize(column + colspan, 0); }
+                for slot in &mut occupied[column..column + colspan] { *slot = (*slot).max(rowspan); }
+                column += colspan;
+            }
+            for slot in &mut occupied { *slot = slot.saturating_sub(1); }
+        }
+    }
+    None
+}
+
+/// Selectors-4 §3.6.1: how a compound fares against the featureless shadow
+/// host. `None` means it cannot match a featureless element at all (a type,
+/// class, attribute or other feature selector, which `:not()` does not
+/// rescue); `Some(matched)` otherwise. `:has()` constrains the host only next
+/// to something that can match it on its own (`:host:has(x)`, not `:has(x)`),
+/// and the default namespace is ignored.
+fn featureless_compound(
+    parts: &[SelectorPart],
+    tag: &str,
+    attrs: &crate::dom::attrs::AttrMap,
+    child_index: usize,
+    sibling_count: usize,
+    ancestors: &[AncestorInfo],
+    ctx: &SelectorMatchContext<'_, '_>,
+) -> Option<bool> {
+    let (mut matched, mut capable) = (true, false);
+    for part in parts {
+        match part {
+            SelectorPart::Namespace(_) | SelectorPart::Has(_) => {}
+            _ => {
+                matched &= featureless_part(part, tag, attrs, child_index, sibling_count, ancestors, ctx)?;
+                capable = true;
+            }
+        }
+    }
+    if !capable { return None; }
+    let plain = ctx.with_host(HostScope::Unmarked);
+    // css-scoping-1 §3.2.1: in its shadow tree the host's descendants are
+    // the shadow tree, not its light children, and it has no siblings.
+    // While its shadow tree is styled the host's shadow root is detached;
+    // `enter_host_has_scope` answered those `:has()` lists beforehand.
+    let shadow_host = ctx.html_box.filter(|host| host.shadow_root.is_some());
+    Some(matched && parts.iter().all(|part| match (part, shadow_host) {
+        (SelectorPart::Has(selectors), Some(host)) =>
+            host_has_matches(host, selectors, child_index, sibling_count, ancestors, &plain),
+        // Never the host's light children (css-scoping-1 §3.2.1): an
+        // unanswered list (a restyle that did not enter through the host)
+        // does not match.
+        (SelectorPart::Has(selectors), None) => HOST_HAS_RESULTS.with(|results| results.borrow()
+            .get(&(selectors.as_ptr() as usize)).copied()).unwrap_or(false),
+        _ => true,
+    }))
+}
+
+fn host_has_matches(
+    host: &crate::types::WebCore,
+    selectors: &[CssSelector],
+    child_index: usize,
+    sibling_count: usize,
+    ancestors: &[AncestorInfo],
+    ctx: &SelectorMatchContext<'_, '_>,
+) -> bool {
+    selectors.iter().any(|selector| !matches!(selector.parts.first(),
+        Some(SelectorPart::Combinator(Combinator::AdjacentSibling | Combinator::GeneralSibling | Combinator::Column)))
+        && has_descendant_matching_in(host, selector, child_index, sibling_count, ancestors, ctx, true))
+}
+
+thread_local! {
+    /// `:host:has()` answers for the shadow tree being styled, keyed by the
+    /// address of the `:has()` argument list in its shadow stylesheet.
+    static HOST_HAS_RESULTS: RefCell<HashMap<usize, bool>> = RefCell::new(HashMap::new());
+    /// What `:has-slotted` reads: each slot's assigned nodes, flattened
+    /// through slots of enclosing trees (DOM "find flattened slottables"),
+    /// keyed by the slot's node id and recorded when the cascade enters its
+    /// host. `flattened` is what the slot stands for when it is itself
+    /// slotted: its assigned nodes, or its fallback children.
+    static SLOT_ASSIGNED: RefCell<HashMap<u32, SlotAssignment>> = RefCell::new(HashMap::new());
+    /// `:host(<compound>)` answers where the compound holds `:has()`, keyed
+    /// by the pseudo-class text (`host(:has(section))`): the host is matched
+    /// as an ordinary element whose descendants are its light children (WPT
+    /// `host-has-001`..`003`), answered when the cascade enters the host.
+    static HOST_ARG_RESULTS: RefCell<HashMap<String, bool>> = RefCell::new(HashMap::new());
+}
+
+#[derive(Clone, Default)]
+struct SlotAssignment {
+    assigned: Vec<SlottedSnapshot>,
+    flattened: Vec<SlottedSnapshot>,
+}
+
+/// A flattened slottable as `:has-slotted()` matches it.
+#[derive(Clone)]
+struct SlottedSnapshot {
+    tag: String,
+    attributes: crate::dom::attrs::AttrMap,
+    /// A text node: it counts for `:has-slotted`, never for the functional
+    /// form.
+    text: bool,
+    /// The element row of its siblings in its own tree (the host's light
+    /// children, or the slot's fallback children) and its index there:
+    /// sibling combinators in the argument read the slottable's real
+    /// siblings (`:has-slotted(div + div)`, WPT `has-slotted-functional-007`).
+    siblings: std::sync::Arc<Vec<SiblingInfo>>,
+    index: usize,
+}
+
+
+/// Record the assigned nodes of every slot in `host`'s shadow tree (not of
+/// nested hosts, which record their own on entry) from its light children.
+fn record_slot_assignments(host: &crate::types::WebCore) {
+    let Some(root) = host.shadow_root.as_deref() else { return; };
+    SLOT_ASSIGNED.with(|map| record_slots_in(&root.children, &host.children, &mut map.borrow_mut()));
+}
+
+fn record_slots_in(children: &[crate::types::WebCore], light: &[crate::types::WebCore],
+    map: &mut HashMap<u32, SlotAssignment>)
+{
+    let element_row = |nodes: &[crate::types::WebCore]| std::sync::Arc::new(
+        nodes.iter().filter(|node| node.is_element()).map(SiblingInfo::from_node).collect::<Vec<_>>());
+    let light_row = element_row(light);
+    for child in children {
+        if child.tag == "slot" {
+            let name = child.attributes.get("name").map(String::as_str).unwrap_or("");
+            let mut assigned = Vec::new();
+            let mut index = 0;
+            for node in light {
+                let slot = node.attributes.get("slot").map(String::as_str).unwrap_or("");
+                if slot == name { push_flattened(node, map, &mut assigned, &light_row, index); }
+                index += usize::from(node.is_element());
+            }
+            let mut flattened = assigned.clone();
+            if flattened.is_empty() {
+                let fallback_row = element_row(&child.children);
+                let mut index = 0;
+                for fallback in &child.children {
+                    push_flattened(fallback, map, &mut flattened, &fallback_row, index);
+                    index += usize::from(fallback.is_element());
+                }
+            }
+            map.insert(child.node_id, SlotAssignment { assigned, flattened });
+        }
+        record_slots_in(&child.children, light, map);
+    }
+}
+
+fn push_flattened(node: &crate::types::WebCore, map: &HashMap<u32, SlotAssignment>, out: &mut Vec<SlottedSnapshot>,
+    siblings: &std::sync::Arc<Vec<SiblingInfo>>, index: usize)
+{
+    // Any text node counts, white space too, as for `assignedNodes()`
+    // (css-shadow-1 §3.2.5).
+    if node.is_text_node() {
+        out.push(SlottedSnapshot { tag: String::new(), attributes: Default::default(), text: true,
+            siblings: Default::default(), index: 0 });
+        return;
+    }
+    // A `<template>` is an ordinary slottable element: its children are
+    // its content, not light-tree nodes (HTML §4.12.3).
+    if !node.is_element() { return; }
+    if node.tag == "slot" {
+        if let Some(entry) = map.get(&node.node_id) {
+            out.extend(entry.flattened.iter().cloned());
+            return;
+        }
+    }
+    out.push(SlottedSnapshot { tag: node.tag.clone(), attributes: node.attributes.clone(), text: false,
+        siblings: siblings.clone(), index });
+}
+
+/// `:has-slotted` / `:has-slotted(<selector-list>)` on the slot `element_id`
+/// (css-scoping-1 §3.3): assigned nodes exist, or one of them (an element)
+/// matches the argument.
+fn has_slotted_matches(slot_id: u32, argument: Option<&str>, ctx: &SelectorMatchContext<'_, '_>) -> bool {
+    SLOT_ASSIGNED.with(|map| {
+        let map = map.borrow();
+        let Some(entry) = map.get(&slot_id) else { return false; };
+        let Some(argument) = argument else { return !entry.assigned.is_empty(); };
+        let selectors: Vec<CssSelector> = super::parser::split_selectors(argument).into_iter()
+            .map(parse_selector).filter(|selector| selector.valid && !selector.parts.is_empty()).collect();
+        entry.assigned.iter().filter(|node| !node.text).any(|node| {
+            let index = node.index.min(node.siblings.len());
+            let compact = ctx.with_base(MatchContext {
+                html_box: None, namespaces: None, ancestor_nodes: &[], element_id: 0,
+                prev_siblings: &node.siblings[..index], siblings: &node.siblings,
+                next_siblings: &node.siblings[index.saturating_add(1).min(node.siblings.len())..],
+                next_sibling_nodes: &[], ..ctx.base
+            });
+            selectors.iter().any(|selector| matches_selector_in_context(&selector.parts, &node.tag,
+                &node.attributes, index, node.siblings.len().max(1), &[], &compact))
+        })
+    })
+}
+
+/// Whether `selector`, from the host's own shadow stylesheet, matches the
+/// featureless host (selectors-4 §3.6.1, css-scoping-1 §3.2.1): only
+/// `:host`, `:host()` and `:host-context()` reach it, also through `:is()`,
+/// `:where()` and `:not()`; `ancestors` are the host's own, which
+/// `:host-context()` climbs.
+pub(crate) fn host_matches_shadow_selector(
+    host: &crate::types::WebCore,
+    selector: &CssSelector,
+    ancestors: &[AncestorInfo],
+    ctx: &MatchContext<'_>,
+) -> bool {
+    let context = SelectorMatchContext { base: *ctx, tree_view: SelectorTreeView::Raw, host: HostScope::Featureless, focus_host: false, view_transition_state: &INACTIVE_SELECTOR_STATE };
+    featureless_selector(&selector.parts, &host.tag, &host.attributes, 0, 1, ancestors, &context) == Some(true)
+}
+
+/// Restores the enclosing shadow tree's `:host:has()` answers.
+pub(crate) struct HostHasScope(Option<HashMap<usize, bool>>, Option<HashMap<String, bool>>);
+
+impl Drop for HostHasScope {
+    fn drop(&mut self) {
+        if let Some(previous) = self.0.take() {
+            HOST_HAS_RESULTS.with(|results| *results.borrow_mut() = previous);
+        }
+        if let Some(previous) = self.1.take() {
+            HOST_ARG_RESULTS.with(|results| *results.borrow_mut() = previous);
+        }
+    }
+}
+
+/// `:host(<compound>)` with a `:has()` inside, matched against the host as
+/// an ordinary element: its other simple selectors through the compact
+/// path, its `:has()` lists over the host's light children.
+fn host_argument_with_has_matches(
+    host: &crate::types::WebCore,
+    argument: &str,
+    ancestors: &[AncestorInfo],
+    ctx: &SelectorMatchContext<'_, '_>,
+) -> bool {
+    let parsed = parse_selector(argument.trim());
+    if !parsed.valid || parsed.parts.is_empty()
+        || parsed.parts.iter().any(|part| matches!(part, SelectorPart::Combinator(_))) {
+        return false;
+    }
+    let compact = ctx.with_base(MatchContext { html_box: None, ..ctx.base });
+    parsed.parts.iter().all(|part| match part {
+        SelectorPart::Has(selectors) => selectors.iter().any(|selector| !matches!(selector.parts.first(),
+            Some(SelectorPart::Combinator(Combinator::AdjacentSibling | Combinator::GeneralSibling | Combinator::Column)))
+            && has_descendant_matching_in(host, selector, 0, 1, ancestors, &compact, false)),
+        part => matches_part_in_context(part, &host.tag, &host.attributes, 0, 1, ancestors, &compact),
+    })
+}
+
+/// The `:host(...)` pseudo-classes of `parts` whose argument holds `:has()`.
+fn collect_host_has_arguments<'a>(parts: &'a [SelectorPart], out: &mut Vec<&'a str>) {
+    for part in parts {
+        match part {
+            SelectorPart::PseudoClass(name) if name.starts_with("host(") && name.contains(":has(") => out.push(name),
+            SelectorPart::Is(list) | SelectorPart::Where(list) | SelectorPart::Has(list) =>
+                list.iter().for_each(|selector| collect_host_has_arguments(&selector.parts, out)),
+            SelectorPart::Not(selector) => collect_host_has_arguments(&selector.parts, out),
+            _ => {}
+        }
+    }
+}
+
+/// Evaluate every `:has()` that sits next to `:host` in `selectors` (the
+/// host's shadow stylesheet) against the host's shadow tree, while `host`
+/// still holds its shadow root (css-scoping-1 §3.2.1, WPT `featureless-005`).
+pub(crate) fn enter_host_has_scope<'s>(
+    host: &crate::types::WebCore,
+    selectors: impl Iterator<Item = &'s CssSelector>,
+    ancestors: &[AncestorInfo],
+    ctx: &MatchContext<'_>,
+) -> HostHasScope {
+    let mut lists: Vec<&[CssSelector]> = Vec::new();
+    fn collect<'a>(parts: &'a [SelectorPart], lists: &mut Vec<&'a [CssSelector]>) {
+        for compound in parts.split(|part| matches!(part, SelectorPart::Combinator(_))) {
+            let hosted = compound.iter().any(|part| matches!(part, SelectorPart::PseudoClass(name)
+                if name == "host" || name.starts_with("host(") || name.starts_with("host-context(")));
+            for part in compound {
+                match part {
+                    SelectorPart::Has(list) if hosted => lists.push(list),
+                    SelectorPart::Is(list) | SelectorPart::Where(list) | SelectorPart::Has(list) =>
+                        list.iter().for_each(|selector| collect(&selector.parts, lists)),
+                    SelectorPart::Not(selector) => collect(&selector.parts, lists),
+                    _ => {}
+                }
+            }
+        }
+    }
+    let selectors: Vec<&CssSelector> = selectors.collect();
+    // Every host records its slots' assignments: a nested host's light child
+    // may be one of this tree's slots, which stands for its flattened nodes
+    // in the nested tree's `:has-slotted` (WPT `has-slotted-flattened-003`).
+    record_slot_assignments(host);
+    let mut arguments: Vec<&str> = Vec::new();
+    for selector in selectors {
+        collect(&selector.parts, &mut lists);
+        collect_host_has_arguments(&selector.parts, &mut arguments);
+    }
+    if lists.is_empty() && arguments.is_empty() { return HostHasScope(None, None); }
+    let context = SelectorMatchContext { base: *ctx, tree_view: SelectorTreeView::Raw, host: HostScope::Unmarked, focus_host: false, view_transition_state: &INACTIVE_SELECTOR_STATE };
+    let previous_arguments = (!arguments.is_empty()).then(|| {
+        let results: HashMap<String, bool> = arguments.iter().map(|name| (name.to_string(),
+            name.strip_prefix("host(").and_then(|rest| rest.strip_suffix(')'))
+                .is_some_and(|argument| host_argument_with_has_matches(host, argument, ancestors, &context)))).collect();
+        HOST_ARG_RESULTS.with(|current| std::mem::replace(&mut *current.borrow_mut(), results))
+    });
+    if lists.is_empty() { return HostHasScope(None, previous_arguments); }
+    let results: HashMap<usize, bool> = lists.iter().map(|list| (list.as_ptr() as usize,
+        host_has_matches(host, list, 0, 1, ancestors, &context))).collect();
+    let previous = HOST_HAS_RESULTS.with(|current| std::mem::replace(&mut *current.borrow_mut(), results));
+    HostHasScope(Some(previous), previous_arguments)
+}
+
+fn featureless_part(
+    part: &SelectorPart,
+    tag: &str,
+    attrs: &crate::dom::attrs::AttrMap,
+    child_index: usize,
+    sibling_count: usize,
+    ancestors: &[AncestorInfo],
+    ctx: &SelectorMatchContext<'_, '_>,
+) -> Option<bool> {
+    match part {
+        SelectorPart::PseudoClass(name) if name == "host" => Some(true),
+        SelectorPart::PseudoClass(name) if name.starts_with("host(") || name.starts_with("host-context(") => {
+            // The argument is matched against the host's own features (and,
+            // for `:host-context()`, its ancestors), through the compact path.
+            let compact = ctx.with_base(MatchContext { html_box: None, ..ctx.base });
+            Some(matches_part_in_context(part, tag, attrs, child_index, sibling_count, ancestors, &compact))
+        }
+        SelectorPart::Is(list) | SelectorPart::Where(list) => {
+            let mut result = None;
+            for selector in list {
+                match featureless_selector(&selector.parts, tag, attrs, child_index, sibling_count, ancestors, ctx) {
+                    Some(true) => return Some(true),
+                    Some(false) => result = Some(false),
+                    None => {}
+                }
+            }
+            result
+        }
+        SelectorPart::Not(selector) => featureless_selector(&selector.parts, tag, attrs,
+            child_index, sibling_count, ancestors, ctx).map(|matched| !matched),
+        _ => None,
+    }
+}
+
+/// A complex selector against the featureless host: only its rightmost
+/// compound can reach the host, and nothing in the shadow tree lies to its left.
+fn featureless_selector(
+    parts: &[SelectorPart],
+    tag: &str,
+    attrs: &crate::dom::attrs::AttrMap,
+    child_index: usize,
+    sibling_count: usize,
+    ancestors: &[AncestorInfo],
+    ctx: &SelectorMatchContext<'_, '_>,
+) -> Option<bool> {
+    match parts.iter().rposition(|part| matches!(part, SelectorPart::Combinator(_))) {
+        None => featureless_compound(parts, tag, attrs, child_index, sibling_count, ancestors, ctx),
+        Some(last) => featureless_compound(&parts[last + 1..], tag, attrs, child_index, sibling_count, ancestors, ctx)
+            .map(|_| false),
     }
 }
 
@@ -1089,8 +1961,11 @@ fn matches_compound_with_context(
     child_index: usize,
     sibling_count: usize,
     ancestors: &[AncestorInfo],
-    ctx: &SelectorMatchContext<'_>,
+    ctx: &SelectorMatchContext<'_, '_>,
 ) -> bool {
+    if ctx.host == HostScope::Featureless {
+        return featureless_compound(parts, tag, attrs, child_index, sibling_count, ancestors, ctx) == Some(true);
+    }
     for (index, part) in parts.iter().enumerate() {
         if matches!(part, SelectorPart::Has(_)) {
             // Compounds are conjunctions. Reject cheap trailing predicates
@@ -1143,12 +2018,40 @@ mod mandatory_ancestor_tests {
         MatchContext {
             focused_box: node.node_id, keyboard_focus: true,
             type_child_index: 0, type_sibling_count: 1, html_box: Some(node),
+            namespaces: Some(&node.namespaces),
             ancestor_nodes: ancestors, hover_chain: state, focus_within_chain: state,
             active_chain: state, element_id: node.node_id, scope_root_id: 0,
             anonymous_scope_anchor: None,
             target_id: node.node_id, document_url: "https://example.test/#target",
             prev_siblings: &[], next_siblings: &[], siblings: &[], next_sibling_nodes: &[],
         }
+    }
+
+    #[test]
+    fn active_view_transition_match_checks_the_current_document_root() {
+        let mut root = WebCore::new("html");
+        root.node_id = 1;
+        let mut child = WebCore::new("div");
+        child.node_id = 2;
+        let ancestors = [crate::css::cascade::projected_ancestor_info(&root)];
+        let ancestor_nodes = [&root];
+        let state = HashSet::new();
+        let ctx = context(&child, &ancestor_nodes, &state);
+        for (source, active, inactive) in [
+            ("html:active-view-transition div", true, false),
+            ("html:not(:active-view-transition) div", false, true),
+            ("div:active-view-transition", false, false),
+        ] {
+            let selector = parse_selector(source);
+            assert!(selector.valid, "{source}");
+            let matched = |root_id| matches_selector_with_view_transition(
+                &selector.parts, &child.tag, &child.attributes, 0, 1, &ancestors, &ctx,
+                SelectorTreeView::Raw, &ViewTransitionSelectorState::new(root_id, &[]),
+            );
+            assert_eq!(matched(root.node_id), active, "{source}");
+            assert_eq!(matched(0), inactive, "{source}");
+        }
+        assert!(!parse_selector(":active-view-transition()").valid);
     }
 
     #[test]
@@ -1175,6 +2078,39 @@ mod mandatory_ancestor_tests {
         assert!(!matches(&ctx, 0), "an identical row must not alias the borrowed row");
         ctx.anonymous_scope_anchor = None;
         assert!(!matches(&ctx, 0), "zero is still no public query scope");
+    }
+
+    /// Compounds followed by a child or descendant combinator are ancestors
+    /// of the subject across sibling combinators; their siblings are not.
+    /// Requiring them rejects exactly what full ancestor matching rejects.
+    #[test]
+    fn sibling_selectors_require_the_ancestors_left_of_child_and_descendant_combinators() {
+        let keys = |selector: &str| AncestorBloom::required_ancestor_keys(&parse_selector(selector).parts);
+        let chain = |names: &[&str]| { let mut bloom = AncestorBloom::new(); names.iter().for_each(|name| bloom.add(name)); bloom };
+        assert!(chain(&["v", "t"]).contains_filter(&keys(".v .t>*+*")));
+        assert!(!chain(&["t"]).contains_filter(&keys(".v .t>*+*")), "`.v` is a mandatory ancestor");
+        assert!(chain(&["b"]).contains_filter(&keys(".a+.b .c")), "`.a` is a sibling of an ancestor");
+        assert!(!chain(&[]).contains_filter(&keys(".a+.b .c")), "`.b` is a mandatory ancestor");
+        assert!(chain(&[]).contains_filter(&keys(".t col||td")), "a column is not an ancestor");
+        let doc = crate::parse_html("<main class=v><div class=t><b>1</b><i>2</i><b class=x>3</b></div></main>\
+            <section class=t><b>1</b><i>2</i><b class=x>3</b></section><p class=a></p><p class=b><span class=c>s</span></p>\
+            <p class=b><span class=c>t</span></p><p class=a></p><div class=a><p class=b><span class=c>u</span></p></div>");
+        let mut sheet = crate::css::Stylesheet::default();
+        sheet.parse_and_add_author(concat!(".v .t>*+*{color:red}.t>b~i{margin:1px}.a+.b .c{color:blue}",
+            ".v .t b+i{padding:1px}.t>*+.x{opacity:.5}.a~.b>.c{border:1px solid}.a .b+.b .c{color:teal}"));
+        sheet.rebuild_index();
+        let prepared = crate::css::cascade_parallel::prepare_cascade_match(&doc.root, &sheet, 400.0, 300.0, None, false);
+        let pool = rayon::ThreadPoolBuilder::new().num_threads(1).build().unwrap();
+        let none = HashSet::new();
+        let (filtered, full) = pool.install(|| (prepared.matches(0, false, &none, &none, &none, 0, ""),
+            reference(true, || prepared.matches(0, false, &none, &none, &none, 0, ""))));
+        assert_eq!(filtered.len(), full.len());
+        let mut matched = 0;
+        for (id, sets) in &full {
+            matched += sets.matched.len();
+            assert!(crate::css::cascade_incremental::match_sets_equal(sets, &filtered[id]), "matches differ for {id}");
+        }
+        assert!(matched >= 8, "{matched} matches");
     }
 
     fn fixture() -> (Vec<WebCore>, WebCore) {
@@ -1276,6 +2212,9 @@ mod mandatory_ancestor_tests {
         let ctx = SelectorMatchContext {
             base: context(&target, &ancestors, &state),
             tree_view: SelectorTreeView::Raw,
+            host: HostScope::Unmarked,
+            focus_host: false,
+            view_transition_state: &INACTIVE_SELECTOR_STATE,
         };
         let key = SelectorPart::Class("later".into());
         let missing = SelectorPart::Class("absent".into());
@@ -1292,7 +2231,7 @@ mod mandatory_ancestor_tests {
         changed[2].attributes = std::sync::Arc::new(crate::dom::attrs::AttrMap::new());
         assert!(!memo.contains(&key, &changed, &ctx));
         let parts: Vec<_> = (0..32).map(|index|
-            SelectorPart::Class(format!("absent-{index}"))).collect();
+            SelectorPart::Class(format!("absent-{index}").into())).collect();
         let mut bounded = MandatoryAncestorKeys::default();
         for part in &parts {
             assert!(!bounded.contains(&part, &infos, &ctx));
@@ -1316,7 +2255,7 @@ mod mandatory_ancestor_tests {
         for value in ["", "typed"] {
             input.value_state = Some(value.into());
             for tree_view in [SelectorTreeView::Raw, SelectorTreeView::NormalizedFormatting] {
-                let ctx = SelectorMatchContext { base: context(&input, &[], &state), tree_view };
+                let ctx = SelectorMatchContext { base: context(&input, &[], &state), tree_view, host: HostScope::Unmarked, focus_host: false, view_transition_state: &INACTIVE_SELECTOR_STATE };
                 assert_eq!(matches_part_in_context(&part, "input", &input.attributes,
                     0, 1, &[], &ctx), value.is_empty());
             }
@@ -1457,7 +2396,7 @@ fn matches_sibling(
     sibling_count: usize,
     subject_tag: &str,
     ancestors: &[AncestorInfo],
-    ctx: &SelectorMatchContext<'_>,
+    ctx: &SelectorMatchContext<'_, '_>,
 ) -> bool {
     let sibling_node = ctx.ancestor_nodes.last().and_then(|parent| {
         if sib.node_id == 0 { return None; }
@@ -1494,36 +2433,38 @@ fn matches_sibling(
         keyboard_focus: ctx.keyboard_focus,
         type_child_index: if needs_type_position {
             sib_prev.iter()
-                .filter(|other| other.tag.eq_ignore_ascii_case(&sib.tag))
+                .filter(|other| other.namespaces.same_expanded_name(&other.tag, &sib.namespaces, &sib.tag))
                 .count()
         } else {
             0
         },
         type_sibling_count: if !needs_type_position {
             0
-        } else if subject_tag.eq_ignore_ascii_case(&sib.tag) {
+        } else if ctx.namespace_metadata().same_expanded_name(subject_tag, &sib.namespaces, &sib.tag) {
             ctx.type_sibling_count
         } else if !ctx.siblings.is_empty() {
-            ctx.siblings.iter().filter(|other| other.tag.eq_ignore_ascii_case(&sib.tag)).count()
+            ctx.siblings.iter().filter(|other|
+                other.namespaces.same_expanded_name(&other.tag, &sib.namespaces, &sib.tag)).count()
         } else if let Some(parent) = ctx.ancestor_nodes.last() {
             let mut count = 0;
             if ctx.tree_view == SelectorTreeView::Raw {
                 let _ = crate::dom::query::visit_logical_element_children(parent, &mut |child| {
-                    count += usize::from(child.tag.eq_ignore_ascii_case(&sib.tag));
+                    count += usize::from(child.namespaces.same_expanded_name(&child.tag, &sib.namespaces, &sib.tag));
                     std::ops::ControlFlow::<()>::Continue(())
                 });
             } else {
                 for child in ctx.tree_view.element_children(parent) {
-                    count += usize::from(child.tag.eq_ignore_ascii_case(&sib.tag));
+                    count += usize::from(child.namespaces.same_expanded_name(&child.tag, &sib.namespaces, &sib.tag));
                 }
             }
             count
         } else {
             ctx.prev_siblings.iter().chain(ctx.next_siblings)
-                .filter(|other| other.tag.eq_ignore_ascii_case(&sib.tag)).count()
-                + usize::from(subject_tag.eq_ignore_ascii_case(&sib.tag))
+                .filter(|other| other.namespaces.same_expanded_name(&other.tag, &sib.namespaces, &sib.tag)).count()
+                + usize::from(ctx.namespace_metadata().same_expanded_name(subject_tag, &sib.namespaces, &sib.tag))
         },
         html_box: sibling_node,
+        namespaces: Some(&sib.namespaces),
         ancestor_nodes: ctx.ancestor_nodes,
         hover_chain: ctx.hover_chain,
         focus_within_chain: ctx.focus_within_chain,
@@ -1563,6 +2504,72 @@ fn parts_need_type_position(parts: &[SelectorPart]) -> bool {
     })
 }
 
+pub(crate) fn attribute_value_matches(actual: &str, op: &AttrOp, value: &str,
+    case_sensitive: Option<bool>) -> bool {
+    let fold = case_sensitive == Some(false);
+    let equals = |candidate: &str| {
+        if fold { candidate.eq_ignore_ascii_case(value) }
+        else { candidate == value }
+    };
+    let prefix = || actual.get(..value.len()).is_some_and(equals);
+    match op {
+        AttrOp::Exists => true,
+        AttrOp::Eq => equals(actual),
+        AttrOp::Includes => !value.is_empty() && actual.split_ascii_whitespace().any(equals),
+        AttrOp::StartsWith => !value.is_empty() && prefix(),
+        AttrOp::EndsWith => !value.is_empty() && actual.len().checked_sub(value.len())
+            .and_then(|start| actual.get(start..)).is_some_and(equals),
+        AttrOp::Contains => !value.is_empty() && if fold {
+            actual.as_bytes().windows(value.len()).any(|part| part.eq_ignore_ascii_case(value.as_bytes()))
+        } else { actual.contains(value) },
+        AttrOp::DashMatch => equals(actual)
+            || (prefix() && actual.as_bytes().get(value.len()) == Some(&b'-')),
+    }
+}
+
+pub(crate) fn namespace_constraint_matches(constraint: &super::selector::NamespaceConstraint,
+    uri: Option<&str>) -> bool {
+    use super::selector::NamespaceConstraint;
+    match constraint {
+        NamespaceConstraint::Any => true,
+        NamespaceConstraint::None => uri.is_none(),
+        NamespaceConstraint::Uri(expected) => uri == Some(expected.as_str()),
+    }
+}
+
+pub(crate) fn expanded_name_key<'a>(metadata: &'a crate::types::NamespaceMetadata,
+    qualified: &'a str) -> (crate::types::Namespace, std::borrow::Cow<'a, str>) {
+    let local = metadata.local_name(qualified);
+    let local = if metadata.namespace_uri() == Some(crate::dom::HTML_NAMESPACE)
+        && local.bytes().any(|byte| byte.is_ascii_uppercase()) {
+        std::borrow::Cow::Owned(local.to_ascii_lowercase())
+    } else { std::borrow::Cow::Borrowed(local) };
+    (metadata.namespace().clone(), local)
+}
+
+pub(crate) fn expanded_name_positions<'a>(nodes: impl IntoIterator<Item = &'a WebCore>)
+    -> Vec<(usize, usize)> {
+    expanded_name_key_positions(nodes.into_iter()
+        .map(|node| expanded_name_key(&node.namespaces, &node.tag)))
+}
+
+pub(crate) fn expanded_name_key_positions<'a>(
+    keys: impl IntoIterator<Item = (crate::types::Namespace, std::borrow::Cow<'a, str>)>)
+    -> Vec<(usize, usize)> {
+    let keys: Vec<_> = keys.into_iter().collect();
+    let mut totals = HashMap::<_, _, crate::layout::fast_hash::FastBuildHasher>::default();
+    let mut positions: Vec<_> = keys.iter().map(|key| {
+        let count = totals.entry(key).or_insert(0usize);
+        let index = *count;
+        *count += 1;
+        (index, 0)
+    }).collect();
+    for ((_, count), key) in positions.iter_mut().zip(&keys) {
+        *count = totals[key];
+    }
+    positions
+}
+
 pub(crate) fn matches_part_with_context(
     part: &SelectorPart,
     tag: &str,
@@ -1572,7 +2579,7 @@ pub(crate) fn matches_part_with_context(
     ancestors: &[AncestorInfo],
     ctx: &MatchContext<'_>,
 ) -> bool {
-    let context = SelectorMatchContext { base: *ctx, tree_view: SelectorTreeView::Raw };
+    let context = SelectorMatchContext { base: *ctx, tree_view: SelectorTreeView::Raw, host: HostScope::Unmarked, focus_host: false, view_transition_state: &INACTIVE_SELECTOR_STATE };
     matches_part_in_context(part, tag, attrs, child_index, sibling_count, ancestors, &context)
 }
 
@@ -1583,7 +2590,7 @@ fn matches_part_in_context(
     child_index: usize,
     sibling_count: usize,
     ancestors: &[AncestorInfo],
-    ctx: &SelectorMatchContext<'_>,
+    ctx: &SelectorMatchContext<'_, '_>,
 ) -> bool {
     match part {
         SelectorPart::Universal => true,
@@ -1616,13 +2623,26 @@ fn matches_part_in_context(
             };
             nth_position_matches(*a, *b, position)
         }
-        SelectorPart::Tag(t) => tag.eq_ignore_ascii_case(t),
-        SelectorPart::Id(id) => attrs.get("id").map(|s| s == id).unwrap_or(false),
-        SelectorPart::Class(cls) => attrs
-            .get("class")
-            .map(|s| s.split_ascii_whitespace().any(|c| c == cls))
-            .unwrap_or(false),
+        SelectorPart::Namespace(constraint) =>
+            namespace_constraint_matches(constraint, ctx.namespace_metadata().namespace_uri()),
+        SelectorPart::Tag(t) => {
+            let metadata = ctx.namespace_metadata();
+            let local = metadata.local_name(tag);
+            if metadata.namespace_uri() == Some(crate::dom::HTML_NAMESPACE) {
+                local.eq_ignore_ascii_case(t)
+            } else { local == t }
+        }
+        SelectorPart::Id(id) => ctx.namespace_metadata().attribute_value(attrs, None, "id")
+            .is_some_and(|value| value == id),
+        // The map's own `class` entry carries its tokens as atoms.
+        SelectorPart::Class(cls) => ctx.namespace_metadata().attribute_value(attrs, None, "class")
+            .is_some_and(|value| if attrs.get("class").is_some_and(|own| std::ptr::eq(own.as_str(), value)) {
+                attrs.class_atoms().contains(&cls.atom())
+            } else {
+                value.split_ascii_whitespace().any(|c| c == cls.as_str())
+            }),
         SelectorPart::Attribute {
+            namespace,
             name,
             op,
             value,
@@ -1641,37 +2661,17 @@ fn matches_part_in_context(
             // The tag name already worked this way (`eq_ignore_ascii_case`);
             // the attribute name was the half nobody folded, so `[DATA-foo]`
             // silently matched nothing.
-            let found = attrs.get(name).or_else(|| {
-                attrs
-                    .iter()
-                    .find(|(key, _)| key.eq_ignore_ascii_case(name))
-                    .map(|(_, v)| v)
-            });
+            let metadata = ctx.namespace_metadata();
+            let fold_name = metadata.namespace_uri() == Some(crate::dom::HTML_NAMESPACE);
             // Selectors §6.3. An explicit `s` forces case-sensitive matching,
             // an explicit `i` forces case-insensitive; with no flag the value
             // is matched case-sensitively, which is what HTML asks for on every
             // attribute the UA sheet does not tag with `i`.
-            let fold = case_sensitive == &Some(false);
-            let Some(av) = found else { return false; };
-            let equals = |candidate: &str| {
-                if fold { candidate.eq_ignore_ascii_case(value) }
-                else { candidate == value }
-            };
-            let prefix = || av.get(..value.len()).is_some_and(equals);
-            match op {
-                AttrOp::Exists => true,
-                AttrOp::Eq => equals(av),
-                AttrOp::Includes => !value.is_empty() && av.split_ascii_whitespace().any(equals),
-                AttrOp::StartsWith => !value.is_empty() && prefix(),
-                AttrOp::EndsWith => !value.is_empty() && av.len().checked_sub(value.len())
-                    .and_then(|start| av.get(start..)).is_some_and(equals),
-                AttrOp::Contains => !value.is_empty() && if fold {
-                    av.as_bytes().windows(value.len()).any(|part| part.eq_ignore_ascii_case(value.as_bytes()))
-                } else { av.contains(value.as_str()) },
-                AttrOp::DashMatch => {
-                    equals(av) || (prefix() && av.as_bytes().get(value.len()) == Some(&b'-'))
-                }
-            }
+            metadata.attributes_expanded(attrs).any(|(uri, local, actual)| {
+                namespace_constraint_matches(namespace, uri)
+                    && if fold_name { local.eq_ignore_ascii_case(name) } else { local == name }
+                    && attribute_value_matches(actual, op, value, *case_sensitive)
+            })
         }
         SelectorPart::Not(inner) => !matches_selector_in_context(&inner.parts, tag, attrs, child_index, sibling_count, ancestors, ctx),
         SelectorPart::Is(list) => list.iter().any(|sel| {
@@ -1698,14 +2698,28 @@ fn matches_part_in_context(
                 "first-of-type" => ctx.type_child_index == 0,
                 "last-of-type" => ctx.type_child_index + 1 == ctx.type_sibling_count,
                 "only-of-type" => ctx.type_sibling_count == 1,
-                "root" => tag.eq_ignore_ascii_case("html"),
+                "root" => ctx.namespace_metadata().is_document_element(tag),
+                // CSS View Transitions 2, #the-active-view-transition-pseudo.
+                "active-view-transition" => ctx.view_transition_state.matches_owner(ctx.element_id),
+                _ if pc.starts_with("active-view-transition-type(") => {
+                    ctx.view_transition_state.types_for(ctx.element_id).is_some_and(|types|
+                        !types.is_empty()
+                            && pc.strip_prefix("active-view-transition-type(")
+                                .and_then(|args| args.strip_suffix(')'))
+                                .and_then(super::view_transition::type_selector_arguments)
+                                .is_some_and(|arguments| arguments.iter().any(|argument|
+                                    types.iter().any(|name| name == argument.as_ref()))))
+                }
+                // Selectors-4 §9.1: with no scoping root (a stylesheet rule
+                // or a document-level query), `:scope` is `:root`.
                 "scope" => {
                     if ctx.scope_root_id != 0 { ctx.element_id == ctx.scope_root_id }
-                    else { ctx.element_id == 0 && ctx.anonymous_scope_anchor.is_some_and(|anchor| {
-                        ctx.html_box.is_some_and(|node| std::ptr::eq(node, anchor.node))
+                    else if let Some(anchor) = ctx.anonymous_scope_anchor {
+                        ctx.element_id == 0 && (ctx.html_box.is_some_and(|node| std::ptr::eq(node, anchor.node))
                             || (!anchor.siblings.is_empty()
-                                && std::ptr::eq(anchor.siblings, ctx.siblings) && child_index == anchor.index)
-                    }) }
+                                && std::ptr::eq(anchor.siblings, ctx.siblings) && child_index == anchor.index))
+                    }
+                    else { tag.eq_ignore_ascii_case("html") }
                 }
                 // Selectors §14.3 — no element children and no TEXT children.
                 // Comments and processing instructions do not count, which is
@@ -1725,9 +2739,10 @@ fn matches_part_in_context(
                 "focus" => {
                     if ctx.focused_box != 0 {
                         if let Some(b) = ctx.html_box {
-                            b.node_id != 0 && b.node_id == ctx.focused_box
+                            b.node_id != 0 && (b.node_id == ctx.focused_box
+                                || focused_in_own_shadow_tree(b, ctx))
                         } else {
-                            ctx.element_id != 0 && ctx.element_id == ctx.focused_box
+                            ctx.element_id != 0 && (ctx.element_id == ctx.focused_box || ctx.focus_host)
                         }
                     } else {
                         false
@@ -1752,18 +2767,16 @@ fn matches_part_in_context(
                             && ctx.keyboard_focus
                     }
                 }
+                // Selectors-4 §9.4: the focused element and its flat-tree
+                // ancestors. `focus_within_chain` (`build_hover_chain`) is
+                // the one fact every cascade path and query reads: it crosses
+                // into shadow trees and follows slot assignment, so a host
+                // whose shadow tree holds the focus matches, and so do the
+                // slot and shadow ancestors of a focused slotted node.
                 "focus-within" => {
-                    if ctx.focused_box != 0 {
-                        if let Some(b) = ctx.html_box {
-                            // Is this box itself focused, or does it contain the focused element?
-                            (b.node_id != 0 && b.node_id == ctx.focused_box)
-                                || is_or_contains_focused(b, ctx.focused_box, ctx.tree_view)
-                        } else {
-                            ctx.element_id != 0 && ctx.focus_within_chain.contains(&ctx.element_id)
-                        }
-                    } else {
-                        false
-                    }
+                    let id = ctx.html_box.map_or(ctx.element_id, |b| b.node_id);
+                    ctx.focused_box != 0 && id != 0
+                        && (id == ctx.focused_box || ctx.focus_within_chain.contains(&id))
                 }
                 // Form state
                 // `:checked` matches CHECKEDNESS (Selectors §11.1: "elements
@@ -1783,15 +2796,28 @@ fn matches_part_in_context(
                     ctx.html_box.and_then(|b| b.top_layer_kind),
                     Some(crate::types::TopLayerKind::Popover)
                 ),
-                "open" => {
-                    attrs.contains_key("open")
-                        || matches!(ctx.html_box.and_then(|b| b.top_layer_kind), Some(_))
-                }
-                "closed" => {
-                    matches!(tag, "details" | "dialog")
-                        && !attrs.contains_key("open")
-                        && ctx.html_box.and_then(|b| b.top_layer_kind).is_none()
-                }
+                "fullscreen" => matches!(
+                    ctx.html_box.and_then(|b| b.top_layer_kind),
+                    Some(crate::types::TopLayerKind::Fullscreen)
+                ),
+                // UA-sheet internals: in the top layer, pending removal
+                // included (css-position-4 §3.2 `::backdrop` box), and a
+                // modal dialog still in the top layer while it closes
+                // (Chrome's `:-internal-dialog-in-top-layer`; WPT
+                // css-position `overlay-transition-dialog` expects a
+                // closing modal to keep its modal layout and backdrop).
+                "-webcore-in-top-layer" => ctx.html_box.is_some_and(|b| b.top_layer_kind.is_some()),
+                "-webcore-modal-in-top-layer" => matches!(
+                    ctx.html_box.and_then(|b| b.top_layer_kind),
+                    Some(crate::types::TopLayerKind::ModalDialog | crate::types::TopLayerKind::ClosingModalDialog)
+                ),
+                // HTML §4.16.3: `details` and `dialog` whose `open` attribute
+                // is present (pickers of `select`/`input` have no open state
+                // here). An `open` attribute on any other element, and an
+                // open popover (`:popover-open`), do not match; Chrome 155
+                // agrees for `<div open>` and a shown popover.
+                "open" => matches!(tag, "details" | "dialog") && attrs.contains_key("open"),
+                "closed" => matches!(tag, "details" | "dialog") && !attrs.contains_key("open"),
                 "playing" => {
                     is_media_element_tag(tag)
                         && ctx
@@ -1805,7 +2831,11 @@ fn matches_part_in_context(
                     is_media_element_tag(tag) && ctx.html_box.is_some_and(|b| b.media_seeking)
                 }
                 "muted" => is_media_element_tag(tag) && ctx.html_box.is_some_and(|b| b.media_muted),
-                "buffering" | "stalled" | "volume-locked" => false,
+                "buffering" => is_media_element_tag(tag) && ctx.html_box.is_some_and(|b| b.media_buffering),
+                // `:stalled` needs the "is currently stalled" flag, which the
+                // media runtime does not track (no stall timeout); volume is
+                // never locked by this user agent.
+                "stalled" | "volume-locked" => false,
                 "checked" => {
                     if tag == "option" {
                         ctx.html_box
@@ -1827,11 +2857,19 @@ fn matches_part_in_context(
                 "read-only" => !is_read_write(tag, attrs, ancestors),
                 "read-write" => is_read_write(tag, attrs, ancestors),
                 // Link
-                "any-link" | "link" => {
-                    attrs.contains_key("href") && matches!(tag, "a" | "area" | "link")
-                }
+                "any-link" => is_link(tag, attrs),
+                // selectors-4 §9.1: every link matches exactly one of `:link`
+                // and `:visited`. Every link, the subject's ancestors and
+                // siblings included, is unvisited in the normal style (the one
+                // CSSOM and layout read: Chrome reports `a:link b` and never
+                // `a:visited span`) and visited in the visited variant
+                // (`with_subject_visited`), which only paint reads, and only
+                // while the link is in history (`is-where-visited`).
+                // Inside a `:has()` argument every link is unvisited.
+                "link" => is_link(tag, attrs) && (in_has_argument() || !subject_visited()),
                 "active" => ctx.active_chain.contains(&ctx.element_id),
-                "visited" => false,
+                // The mirror of `:link` above.
+                "visited" => !in_has_argument() && is_link(tag, attrs) && subject_visited(),
                 "hover" => {
                     // :hover matches when the element being matched is in the
                     // hover chain (the hovered element + all its ancestors).
@@ -1862,18 +2900,11 @@ fn matches_part_in_context(
                         None => attrs.get("value").map(|v| v.is_empty()).unwrap_or(true),
                     }
                 }
-                // A checkbox or radio put in the indeterminate state by script.
-                // It is NOT the `indeterminate` content attribute — there isn't
-                // one — so a box is the only place the answer can come from.
-                "indeterminate" => ctx
-                    .html_box
-                    .map(|b| {
-                        b.data
-                            .get("indeterminate")
-                            .map(|v| v == "true")
-                            .unwrap_or(false)
-                    })
-                    .unwrap_or(false),
+                // HTML's indeterminate flag affects selector matching for
+                // checkboxes, even though all inputs expose the IDL property.
+                "indeterminate" => tag == "input"
+                    && attrs.get("type").is_some_and(|kind| kind.eq_ignore_ascii_case("checkbox"))
+                    && ctx.html_box.is_some_and(|b| b.data.get("indeterminate").is_some_and(|v| v == "true")),
                 // Checked/selected defaults use markup, not live state. Submit
                 // defaults require the full form-owner/tree-order context.
                 "default" => match tag {
@@ -1941,13 +2972,17 @@ fn matches_part_in_context(
                     // Shadow DOM pseudo-classes: never match in non-shadow context
                     // Language and directionality come from HTML semantics, not CSS `direction`.
                     if let Some(want) = pc.strip_prefix("lang(").and_then(|s| s.strip_suffix(')')) {
-                        let found = attrs.get("lang").or_else(|| {
+                        let found = super::language::element_language(ctx.namespace_metadata(), attrs).or_else(|| {
                             ancestors
                                 .iter()
                                 .rev()
-                                .find_map(|a| a.attributes.get("lang"))
-                        });
-                        return super::language::matches(found.map(String::as_str), want);
+                                .find_map(|a| super::language::element_language(&a.namespaces, &a.attributes))
+                        })
+                            // HTML §3.2.6.2: then the pragma-set default
+                            // language, carried by the document element.
+                            .or_else(|| ctx.namespace_metadata().document_language())
+                            .or_else(|| ancestors.iter().find_map(|a| a.namespaces.document_language()));
+                        return super::language::matches(found, want);
                     }
                     if let Some(want) = pc.strip_prefix("dir(").and_then(|s| s.strip_suffix(')')) {
                         let want = want.trim();
@@ -2006,12 +3041,30 @@ fn matches_part_in_context(
                             crate::types::Direction::RTL => want.eq_ignore_ascii_case("rtl"),
                         };
                     }
+                    if tag == "slot" && pc.starts_with("has-slotted") {
+                        let argument = pc.strip_prefix("has-slotted(").and_then(|rest| rest.strip_suffix(')'));
+                        if pc == "has-slotted" || argument.is_some() {
+                            return has_slotted_matches(ctx.element_id, argument, ctx);
+                        }
+                    }
                     if pc == "host" {
-                        return ctx.html_box.is_none();
+                        return match ctx.host {
+                            HostScope::Unmarked => ctx.html_box.is_none(),
+                            HostScope::Inside => false,
+                            HostScope::Featureless => true,
+                        };
+                    }
+                    if ctx.host == HostScope::Inside && (pc.starts_with("host(") || pc.starts_with("host-context(")) {
+                        return false;
                     }
                     if let Some(arg) = pc.strip_prefix("host(").and_then(|s| s.strip_suffix(')')) {
                         if ctx.html_box.is_some() {
                             return false;
+                        }
+                        // A `:has()` in the argument was answered over the
+                        // host's light tree when the cascade entered it.
+                        if arg.contains(":has(") {
+                            return HOST_ARG_RESULTS.with(|results| results.borrow().get(pc).copied()).unwrap_or(false);
                         }
                         let parsed = parse_selector(arg.trim());
                         if parsed.parts.is_empty() {
@@ -2040,6 +3093,7 @@ fn matches_part_in_context(
                                 type_child_index: anc.type_child_index,
                                 type_sibling_count: anc.type_sibling_count,
                                 html_box: None,
+                                namespaces: Some(&anc.namespaces),
                                 ancestor_nodes: &ctx.ancestor_nodes
                                     [..i.min(ctx.ancestor_nodes.len())],
                                 hover_chain: ctx.hover_chain,
@@ -2054,7 +3108,7 @@ fn matches_part_in_context(
                                 siblings: &[],
                                 next_siblings: &[],
                                 next_sibling_nodes: &[],
-                            });
+                            }).with_focus_host(anc.focus_host);
                             matches_selector_in_context(&parsed.parts, &anc.tag, &anc.attributes, anc.child_index, anc.sibling_count, &ancestors[..i], &anc_ctx)
                         });
                     }
@@ -2259,6 +3313,7 @@ fn selector_validity(
 
 fn selector_has_user_input(node: &crate::types::WebCore) -> bool {
     node.dirty_value || node.dirty_checked || node.dirty_selectedness
+        || node.data.contains_key(crate::dom::validation_api::SUBMISSION_USER_VALIDITY)
 }
 
 fn selector_box_value(b: &crate::types::WebCore) -> std::borrow::Cow<'_, str> {
@@ -2306,24 +3361,32 @@ fn is_read_write(tag: &str, attrs: &crate::dom::attrs::AttrMap, ancestors: &[Anc
         .unwrap_or(false)
 }
 
-/// Check if `b` or any of its descendants is the focused element.
-fn is_or_contains_focused(b: &crate::types::WebCore, focused: u32, view: SelectorTreeView) -> bool {
-    if view == SelectorTreeView::Raw {
-        return b.children.iter().any(|child|
-            child.node_id != 0 && child.node_id == focused
-                || is_or_contains_focused(child, focused, view));
-    }
-    for child in view.child_row(b).iter() {
-        if child.node_id != 0 && child.node_id == focused {
-            return true;
-        }
-        if is_or_contains_focused(child, focused, view) {
-            return true;
-        }
-    }
-    false
+/// HTML §4.16.3 / selectors-4 §9.2: `:focus` also matches a shadow host
+/// whose shadow tree holds the focused element (WPT shadow-dom
+/// `focus-pseudo-on-shadow-host-1/2`). The focus chain says the focused
+/// element is in the host's flat subtree; it is in the shadow tree unless it
+/// is a shadow-including descendant of a light child (a slotted node, or a
+/// node in a slotted host's own shadow tree, which makes that host match).
+fn focused_in_own_shadow_tree(host: &crate::types::WebCore, ctx: &MatchContext<'_>) -> bool {
+    is_focus_host(host, ctx.focused_box, ctx.focus_within_chain)
 }
 
+/// The one test behind `:focus` on a shadow host, for a host matched with
+/// its box (`focused_in_own_shadow_tree`) and for `AncestorInfo::focus_host`.
+/// Nothing focused costs one comparison.
+pub(crate) fn is_focus_host(host: &crate::types::WebCore, focused_box: u32,
+    focus_within_chain: &std::collections::HashSet<u32>) -> bool {
+    fn shadow_including_contains(nodes: &[crate::types::WebCore], target: u32) -> bool {
+        nodes.iter().any(|node| node.node_id == target
+            || shadow_including_contains(&node.children, target)
+            || node.shadow_root.as_deref().is_some_and(|shadow| shadow_including_contains(&shadow.children, target)))
+    }
+    focused_box != 0 && host.node_id != 0 && host.shadow_root.is_some()
+        && focus_within_chain.contains(&host.node_id)
+        && !shadow_including_contains(&host.children, focused_box)
+}
+
+/// Whether a descendant of `b` is the node `target_id`.
 fn contains_node_id(b: &crate::types::WebCore, target_id: u32, view: SelectorTreeView) -> bool {
     if view == SelectorTreeView::Raw {
         return b.children.iter().any(|child|
@@ -2372,20 +3435,47 @@ fn has_descendant_matching(
     child_index: usize,
     sibling_count: usize,
     parent_ancestors: &[AncestorInfo],
-    ctx: &SelectorMatchContext<'_>,
+    ctx: &SelectorMatchContext<'_, '_>,
 ) -> bool {
-    // Match the terminal compound at every descendant, but anchor the first
-    // relation to this node. Restricting candidates to immediate children
-    // incorrectly rejects :has(> A > B) because B is not an immediate child.
+    has_descendant_matching_in(node, sel, child_index, sibling_count, parent_ancestors, ctx, false)
+}
+
+/// `shadow`: search the shadow tree of `node` (a featureless shadow host)
+/// instead of its light children.
+fn has_descendant_matching_in(
+    node: &crate::types::WebCore,
+    sel: &CssSelector,
+    child_index: usize,
+    sibling_count: usize,
+    parent_ancestors: &[AncestorInfo],
+    ctx: &SelectorMatchContext<'_, '_>,
+    shadow: bool,
+) -> bool {
+    // Only a single compound after '>' confines the terminal subject to this
+    // child row. Later combinators (including '> A > B' and '> A + B') keep
+    // the full search. Nested functional selectors retain their own contexts.
+    let mut direct_children_only = matches!(sel.parts.first(), Some(SelectorPart::Combinator(Combinator::Child)));
     let mut parts = vec![SelectorPart::PseudoClass("scope".into())];
     if !matches!(sel.parts.first(), Some(SelectorPart::Combinator(_))) {
         parts.push(SelectorPart::Combinator(Combinator::Descendant));
     }
-    parts.extend(sel.parts.iter().cloned());
+    if direct_children_only {
+        parts.push(sel.parts[0].clone());
+        // Classify the parsed top-level parts during their existing copy, not
+        // with a separate scan or retained metadata that public edits can stale.
+        parts.extend(sel.parts[1..].iter().cloned().inspect(|part| {
+            direct_children_only &= !matches!(part, SelectorPart::Combinator(_));
+        }));
+    } else {
+        parts.extend(sel.parts.iter().cloned());
+    }
+    #[cfg(test)]
+    let direct_children_only = direct_children_only && !HAS_CHILD_FORCE_DESCENT.get();
     let mut ancestors = parent_ancestors.to_vec();
     let siblings = std::sync::Arc::new(ctx.siblings.to_vec());
-    ancestors.push(AncestorInfo {
+    ancestors.push(AncestorInfo { shadow_host: false, focus_host: false,
         tag: node.tag.clone(),
+        namespaces: node.namespaces.clone(),
         attributes: std::sync::Arc::new(node.attributes.clone()),
         auto_direction: auto_direction_in_view(node, ctx.tree_view),
         child_index,
@@ -2405,33 +3495,42 @@ fn has_descendant_matching(
         ancestor_nodes: &ancestor_nodes,
         ..ctx.base
     });
-    matches_children_or_descendant(node, &parts, &mut ancestors, &anchored)
+    matches_children_or_descendant_in(node, &parts, &mut ancestors, &anchored, !direct_children_only, shadow)
 }
 
 fn matches_children_or_descendant(
     parent: &crate::types::WebCore,
     parts: &[SelectorPart],
     ancestors: &mut Vec<AncestorInfo>,
-    ctx: &SelectorMatchContext<'_>,
+    ctx: &SelectorMatchContext<'_, '_>,
+    descend: bool,
 ) -> bool {
-    let children = ctx.tree_view.element_children(parent);
+    matches_children_or_descendant_in(parent, parts, ancestors, ctx, descend, false)
+}
+
+fn matches_children_or_descendant_in(
+    parent: &crate::types::WebCore,
+    parts: &[SelectorPart],
+    ancestors: &mut Vec<AncestorInfo>,
+    ctx: &SelectorMatchContext<'_, '_>,
+    descend: bool,
+    shadow: bool,
+) -> bool {
+    let children: Vec<&crate::types::WebCore> = match parent.shadow_root.as_ref().filter(|_| shadow) {
+        Some(root) => root.children.iter().filter(|child| child.is_element()).collect(),
+        None => ctx.tree_view.element_children(parent),
+    };
     let siblings = if super::stylesheet::parts_are_sibling_sensitive(parts) {
         std::sync::Arc::new(children.iter().copied().map(SiblingInfo::from_node).collect::<Vec<_>>())
     } else {
         Default::default()
     };
-    let mut totals = std::collections::HashMap::new();
-    if parts_need_type_position(parts) {
-        for child in &children {
-            *totals.entry(child.tag.as_str()).or_insert(0usize) += 1;
-        }
-    }
-    let mut running = std::collections::HashMap::new();
+    let positions = parts_need_type_position(parts)
+        .then(|| expanded_name_positions(children.iter().copied()));
     for (index, child) in children.iter().copied().enumerate() {
-        let type_index = running.entry(child.tag.as_str()).or_insert(0usize);
         let child_ctx = ctx.with_base(MatchContext {
-            type_child_index: *type_index,
-            type_sibling_count: totals.get(child.tag.as_str()).copied().unwrap_or(1),
+            type_child_index: positions.as_ref().map_or(0, |positions| positions[index].0),
+            type_sibling_count: positions.as_ref().map_or(1, |positions| positions[index].1),
             html_box: Some(child),
             element_id: child.node_id,
             prev_siblings: siblings.get(..index).unwrap_or(&[]),
@@ -2440,8 +3539,7 @@ fn matches_children_or_descendant(
             next_sibling_nodes: &children[index + 1..],
             ..ctx.base
         });
-        *type_index += 1;
-        if matches_element_at_position(child, parts, ancestors, &child_ctx, index, children.len(), &siblings) {
+        if matches_element_at_position(child, parts, ancestors, &child_ctx, index, children.len(), &siblings, descend) {
             return true;
         }
     }
@@ -2452,11 +3550,14 @@ fn matches_element_at_position(
     elem: &crate::types::WebCore,
     parts: &[SelectorPart],
     ancestors: &mut Vec<AncestorInfo>,
-    ctx: &SelectorMatchContext<'_>,
+    ctx: &SelectorMatchContext<'_, '_>,
     index: usize,
     count: usize,
     siblings: &std::sync::Arc<Vec<SiblingInfo>>,
+    descend: bool,
 ) -> bool {
+    #[cfg(test)]
+    HAS_SEARCH_SUBJECTS.set(HAS_SEARCH_SUBJECTS.get() + 1);
     if matches_selector_in_context(
         parts,
         &elem.tag,
@@ -2468,8 +3569,10 @@ fn matches_element_at_position(
     ) {
         return true;
     }
-    ancestors.push(AncestorInfo {
+    if !descend { return false; }
+    ancestors.push(AncestorInfo { shadow_host: false, focus_host: false,
         tag: elem.tag.clone(),
+        namespaces: elem.namespaces.clone(),
         attributes: std::sync::Arc::new(elem.attributes.clone()),
         auto_direction: auto_direction_in_view(elem, ctx.tree_view),
         child_index: index,
@@ -2483,9 +3586,56 @@ fn matches_element_at_position(
     let mut ancestor_nodes = ctx.ancestor_nodes.to_vec();
     ancestor_nodes.push(elem);
     let descendant_ctx = ctx.with_base(MatchContext { ancestor_nodes: &ancestor_nodes, ..ctx.base });
-    let matched = matches_children_or_descendant(elem, parts, ancestors, &descendant_ctx);
+    let matched = matches_children_or_descendant(elem, parts, ancestors, &descendant_ctx, true);
     ancestors.pop();
     matched
+}
+
+thread_local! {
+    /// Depth of `:has()` argument evaluation on this thread. Inside an
+    /// argument every link is unvisited: `:link` matches any link and
+    /// `:visited` nothing (selectors-4 §9.1 privacy allowance; WPT
+    /// `has-visited`, Chrome 155 and Firefox agree).
+    static HAS_ARGUMENT_DEPTH: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+/// True while a `:has()` argument is being matched.
+pub(crate) fn in_has_argument() -> bool {
+    HAS_ARGUMENT_DEPTH.with(|depth| depth.get() != 0)
+}
+
+thread_local! {
+    /// Set while the cascade matches a visited variant
+    /// (`with_subject_visited`): every link's `:visited` is true, `:link` false.
+    static SUBJECT_VISITED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+fn subject_visited() -> bool { SUBJECT_VISITED.with(std::cell::Cell::get) }
+
+/// Run `f` with the subject link matched as visited (`:link` false,
+/// `:visited` true): the visited-variant match of selectors-4 §9.1.
+pub(crate) fn with_subject_visited<R>(f: impl FnOnce() -> R) -> R {
+    let _visited = SubjectVisitedScope::enter();
+    f()
+}
+
+struct SubjectVisitedScope(bool);
+impl SubjectVisitedScope {
+    fn enter() -> Self { Self(SUBJECT_VISITED.with(|visited| visited.replace(true))) }
+}
+impl Drop for SubjectVisitedScope {
+    fn drop(&mut self) { SUBJECT_VISITED.with(|visited| visited.set(self.0)); }
+}
+
+struct HasArgumentScope;
+impl HasArgumentScope {
+    fn enter() -> Self {
+        HAS_ARGUMENT_DEPTH.with(|depth| depth.set(depth.get() + 1));
+        Self
+    }
+}
+impl Drop for HasArgumentScope {
+    fn drop(&mut self) { HAS_ARGUMENT_DEPTH.with(|depth| depth.set(depth.get() - 1)); }
 }
 
 fn has_relative_matching(
@@ -2494,36 +3644,40 @@ fn has_relative_matching(
     child_index: usize,
     sibling_count: usize,
     parent_ancestors: &[AncestorInfo],
-    ctx: &SelectorMatchContext<'_>,
+    ctx: &SelectorMatchContext<'_, '_>,
 ) -> bool {
+    let _argument = HasArgumentScope::enter();
     if !HAS_MATCH_CACHE.with(|cache| cache.borrow().is_some()) {
         return has_relative_matching_uncached(node, sel, child_index, sibling_count, parent_ancestors, ctx);
     }
-    let mut hash = std::collections::hash_map::DefaultHasher::new();
+    // A bucket hash only: lookups compare the parts themselves.
+    let mut hash = crate::layout::fast_hash::FastHasher::default();
     sel.parts.hash(&mut hash);
     let key = HasMatchKey::new(node, hash.finish(), child_index, sibling_count, ctx);
     let cached = HAS_MATCH_CACHE.with(|cache| {
         let mut cache = cache.borrow_mut();
         let cache = cache.as_mut().unwrap();
-        let result = cache.results.get(&key).and_then(|bucket| bucket.iter()
-            .find(|(parts, _)| parts.as_slice() == sel.parts.as_slice()).map(|(_, result)| *result));
+        let result = cache.get(&key, &sel.parts);
         #[cfg(test)]
         if result.is_some() { cache.hits += 1; }
         result
     });
     if let Some(result) = cached { return result; }
-    // Release the RefCell borrow before matching: relative selectors may
+    let shared = SHARED_HAS_MATCH_CACHE.with(|cache| cache.borrow().clone());
+    let shared_result = shared.as_ref()
+        .and_then(|shared| shared.shard(&key).lock().ok().and_then(|cache| cache.get(&key, &sel.parts)));
+    // Release every borrow and lock before matching: relative selectors may
     // themselves contain relational filters. Hash collisions compare parts.
-    let result = has_relative_matching_uncached(node, sel, child_index, sibling_count, parent_ancestors, ctx);
+    let result = shared_result.unwrap_or_else(||
+        has_relative_matching_uncached(node, sel, child_index, sibling_count, parent_ancestors, ctx));
+    if shared_result.is_none()
+        && let Some(shared) = &shared
+        && let Ok(mut cache) = shared.shard(&key).lock()
+    {
+        cache.insert_within(key.clone(), &sel.parts, result, HAS_CACHE_SHARDS);
+    }
     HAS_MATCH_CACHE.with(|cache| {
-        let mut cache = cache.borrow_mut();
-        let cache = cache.as_mut().unwrap();
-        if cache.entries >= HAS_CACHE_MAX_ENTRIES { return; }
-        let bytes = selector_parts_storage(&sel.parts);
-        if bytes > HAS_CACHE_MAX_BYTES.saturating_sub(cache.bytes) { return; }
-        cache.results.entry(key).or_default().push((sel.parts.to_vec(), result));
-        cache.entries += 1;
-        cache.bytes += bytes;
+        if let Some(cache) = cache.borrow_mut().as_mut() { cache.insert(key, &sel.parts, result); }
     });
     result
 }
@@ -2534,7 +3688,7 @@ fn has_relative_matching_uncached(
     child_index: usize,
     sibling_count: usize,
     parent_ancestors: &[AncestorInfo],
-    ctx: &SelectorMatchContext<'_>,
+    ctx: &SelectorMatchContext<'_, '_>,
 ) -> bool {
     if let Some(SelectorPart::Combinator(c)) = sel.parts.first() {
         match c {
@@ -2555,19 +3709,8 @@ fn has_relative_matching_uncached(
                 let mut ancestors = parent_ancestors.to_vec();
                 let anchor_index = if ctx.siblings.is_empty() { ctx.prev_siblings.len() } else { child_index };
                 let needs_type = parts_need_type_position(&parts);
-                let type_positions = needs_type.then(|| {
-                    let mut totals = std::collections::HashMap::new();
-                    for sibling in siblings.iter() {
-                        *totals.entry(sibling.tag.as_str()).or_insert(0usize) += 1;
-                    }
-                    let mut running = std::collections::HashMap::new();
-                    siblings.iter().map(|sibling| {
-                        let position = running.entry(sibling.tag.as_str()).or_insert(0usize);
-                        let result = (*position, totals[sibling.tag.as_str()]);
-                        *position += 1;
-                        result
-                    }).collect::<Vec<_>>()
-                });
+                let type_positions = needs_type.then(|| expanded_name_key_positions(siblings.iter()
+                    .map(|sibling| expanded_name_key(&sibling.namespaces, &sibling.tag))));
                 let anonymous_anchor = AnonymousScopeAnchor { node, siblings: &siblings, index: anchor_index };
                 let mut next_index = anchor_index + 1;
                 for (offset, sibling) in ctx.next_sibling_nodes.iter().copied().enumerate() {
@@ -2591,7 +3734,7 @@ fn has_relative_matching_uncached(
                         ..ctx.base
                     });
                     if matches_element_at_position(sibling, &parts, &mut ancestors, &sibling_ctx,
-                        index, siblings.len(), &siblings) { return true; }
+                        index, siblings.len(), &siblings, true) { return true; }
                 }
                 return false;
             }
@@ -2661,6 +3804,176 @@ pub(crate) fn split_nth_of(inner: &str) -> Option<(&str, &str)> {
 }
 
 #[cfg(test)]
+mod has_child_search_tests {
+    use super::*;
+
+    fn mode<R>(force_descent: bool, run: impl FnOnce() -> R) -> (R, usize) {
+        struct Restore(bool);
+        impl Drop for Restore {
+            fn drop(&mut self) { HAS_CHILD_FORCE_DESCENT.set(self.0); }
+        }
+        let _restore = Restore(HAS_CHILD_FORCE_DESCENT.replace(force_descent));
+        HAS_SEARCH_SUBJECTS.set(0);
+        let result = run();
+        (result, HAS_SEARCH_SUBJECTS.get())
+    }
+
+    fn matches(node: &WebCore, source: &str, view: SelectorTreeView) -> bool {
+        let selector = parse_selector(source);
+        assert!(selector.valid, "{source}");
+        let empty = HashSet::new();
+        let siblings = std::sync::Arc::new(Vec::new());
+        let ctx = MatchContext {
+            focused_box: 0, keyboard_focus: false,
+            type_child_index: 0, type_sibling_count: 1,
+            html_box: Some(node), namespaces: Some(&node.namespaces), ancestor_nodes: &[],
+            hover_chain: &empty, focus_within_chain: &empty, active_chain: &empty,
+            element_id: node.node_id, scope_root_id: 0, anonymous_scope_anchor: None,
+            target_id: 0, document_url: "", prev_siblings: &[], siblings: &siblings,
+            next_siblings: &[], next_sibling_nodes: &[],
+        };
+        matches_selector_with_ancestors_in_view(&selector.parts, &node.tag, &node.attributes,
+            0, 1, &[], &ctx, view)
+    }
+
+    #[test]
+    fn has_child_search_exact_subject_reduction_positive_negative_and_anonymous() {
+        let leaves = "<b class=needle></b>".repeat(16);
+        let row = format!("<section>{leaves}</section>").repeat(64);
+        let doc = crate::parse_html(&format!("<main id=owner>{row}</main>"));
+        let owner = doc.get_element_by_id("owner").unwrap();
+        let input = doc.find_webcore(owner).unwrap();
+        for anonymous in [false, true] {
+            let mut node = input.clone();
+            if anonymous { node.node_id = 0; }
+            for positive in [false, true] {
+                if positive {
+                    node.children.last_mut().unwrap().attributes.insert("class", "needle");
+                }
+                for cached in [false, true] {
+                    let run = |force| mode(force, || with_has_match_cache_enabled(cached, ||
+                        matches(&node, "main:has(> .needle)", SelectorTreeView::Raw)));
+                    let (expected, old_work) = run(true);
+                    let (actual, new_work) = run(false);
+                    assert_eq!(expected, positive);
+                    assert_eq!(actual, expected);
+                    assert_eq!(new_work, 64);
+                    assert_eq!(old_work, if positive { 63 * 17 + 1 } else { 64 * 17 });
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn has_child_search_matches_full_descent_for_functional_positional_and_complex_relations() {
+        let doc = crate::parse_html("<main id=owner><section class=first><b class=needle></b></section><section class=second><input type=checkbox checked><i></i></section><aside></aside></main>");
+        let input = doc.find_webcore(doc.get_element_by_id("owner").unwrap()).unwrap();
+        for wrapped in [false, true] {
+            let mut node = input.clone();
+            if wrapped {
+                let mut wrapper = WebCore::new("anonymous-block");
+                wrapper.children = std::mem::take(&mut node.children);
+                node.children.push(wrapper);
+            }
+            for view in [SelectorTreeView::Raw, SelectorTreeView::NormalizedFormatting] {
+                for source in [
+                    "main:has(> .needle)", "main:has(> .missing)",
+                    "main:has(> section)", "main:has(> section:not(.first))",
+                    "main:has(> :is(section.second, .missing))",
+                    "main:has(> :where(main > section))",
+                    "main:has(> section:nth-child(2))",
+                    "main:has(> section:nth-last-child(2))",
+                    "main:has(> section:nth-of-type(2))",
+                    "main:has(> section:nth-child(2 of section))",
+                    "main:has(> section:is(.first + .second))",
+                    "main:has(> section:empty)", "main:has(> input:checked)",
+                    "main:has(> section > b)", "main:has(> section b)",
+                    "main:has(> section + section)", "main:has(> section ~ aside)",
+                    "main:has(.needle)", "main:has(> section + section > input:checked)",
+                    "main:has(> .missing, > aside)",
+                ] {
+                    let (expected, _) = mode(true, || matches(&node, source, view));
+                    let (actual, _) = mode(false, || matches(&node, source, view));
+                    assert_eq!(actual, expected, "{source} wrapped={wrapped} view={view:?}");
+                }
+            }
+        }
+        for source in ["main:has(> section > b)", "main:has(> section b)",
+            "main:has(> section + section)", "main:has(> section ~ aside)"] {
+            let (expected, old_work) = mode(true, || matches(input, source, SelectorTreeView::Raw));
+            let (actual, new_work) = mode(false, || matches(input, source, SelectorTreeView::Raw));
+            assert!(expected, "{source}");
+            assert_eq!((actual, new_work), (expected, old_work), "complex fallback {source}");
+        }
+    }
+
+    #[test]
+    fn has_child_search_ast_lists_escapes_comments_and_relative_siblings_match_full_descent() {
+        let doc = crate::parse_html("<div><main id=owner><section class='x>y' data-path='a > b'><b class=needle></b></section><aside></aside></main><article><b class=needle></b></article></div>");
+        let owner = doc.get_element_by_id("owner").unwrap();
+        for (source, wanted, unchanged_work) in [
+            ("#owner:has(> .missing, .needle)", true, false),
+            ("#owner:has(> .missing, + article .needle)", true, false),
+            ("#owner:has(+ article .needle)", true, true),
+            ("#owner:has(~ article > .needle)", true, true),
+            ("#owner:has(> section/**/>/**/b)", true, true),
+            ("#owner:has(> section/**/ b)", true, true),
+            ("#owner:has(> section/**/.missing)", false, false),
+            (r"#owner:has(> .x\>y)", true, false),
+            (r"#owner:has(> .x\+y)", false, false),
+            (r"#owner:has(> .x\3e y)", true, false),
+            ("#owner:has(> [data-path='a > b'])", true, false),
+            ("#owner:has(> :is(section > b, .missing))", false, false),
+            ("#owner:has(> :not(:is(section > b, aside)))", true, false),
+            ("#owner:has(> :where(section > b, aside))", true, false),
+        ] {
+            assert!(parse_selector(source).valid, "{source}");
+            let (expected, old_work) = mode(true, || doc.query_selector_all(source));
+            let (actual, new_work) = mode(false, || doc.query_selector_all(source));
+            assert_eq!(expected, if wanted { vec![owner] } else { Vec::new() }, "{source}");
+            assert_eq!(actual, expected, "{source}");
+            if unchanged_work { assert_eq!(new_work, old_work, "fallback {source}"); }
+        }
+    }
+
+    #[test]
+    fn has_child_search_cold_cascade_inheritance_pseudos_and_mutations_match_full_descent() {
+        fn exact(a: &WebCore, b: &WebCore) {
+            assert_eq!(a.tag, b.tag);
+            assert_eq!(a.text, b.text);
+            assert_eq!(a.style, b.style);
+            assert_eq!(a.children.len(), b.children.len());
+            for (a, b) in a.children.iter().zip(&b.children) { exact(a, b); }
+        }
+        let mut doc = crate::parse_html("<main id=owner><section id=child><b class=needle>Nested</b></section><input id=edit type=checkbox><span>Inherited</span></main>");
+        let owner = doc.get_element_by_id("owner").unwrap();
+        let child = doc.get_element_by_id("child").unwrap();
+        let edit = doc.get_element_by_id("edit").unwrap();
+        let mut sheet = Stylesheet::default();
+        sheet.parse_and_add_author("main{color:black}main:has(> .needle){color:red;--label:'direct'}main:has(> input:checked){color:green}main:has(> section > b){background:yellow}main:has(> .needle)::before{content:var(--label);color:blue}main:has(> .missing)::after{content:'absent'}");
+        sheet.rebuild_index();
+        for turn in 0..4 {
+            doc.find_webcore_mut(child).unwrap().attributes.insert("class",
+                if turn == 1 || turn == 2 { "needle" } else { "plain" });
+            doc.find_webcore_mut(edit).unwrap().checkedness = turn == 2;
+            let input = doc.find_webcore(owner).unwrap();
+            let cascade = |force| mode(force, || {
+                let mut output = input.clone();
+                apply_cascade(&mut output, &sheet, None, 16.0);
+                output
+            });
+            let (expected, _) = cascade(true);
+            let (actual, _) = cascade(false);
+            exact(&actual, &expected);
+            assert_eq!(actual.style.text.color, match turn {
+                1 => Color::rgb(255, 0, 0), 2 => Color::rgb(0, 128, 0),
+                _ => Color::rgb(0, 0, 0),
+            });
+        }
+    }
+}
+
+#[cfg(test)]
 mod nth_static_functional_tests {
     use super::*;
 
@@ -2690,7 +4003,7 @@ mod nth_static_functional_tests {
                     focused_box: 0, keyboard_focus: false,
                     type_child_index: nodes[..index].iter().filter(|other| other.tag == node.tag).count(),
                     type_sibling_count: nodes.iter().filter(|other| other.tag == node.tag).count(),
-                    html_box: Some(node), ancestor_nodes: &ancestors,
+                    html_box: Some(node), namespaces: Some(&node.namespaces), ancestor_nodes: &ancestors,
                     hover_chain: &state, focus_within_chain: &state, active_chain: &state,
                     element_id: node.node_id, scope_root_id: 0, anonymous_scope_anchor: None,
                     target_id: 0, document_url: "", prev_siblings: &siblings[..index],
@@ -2715,15 +4028,15 @@ mod nth_static_functional_tests {
         frame.update_frame();
         let first = frame.doc.get_element_by_id("first").unwrap();
         assert_eq!(frame.doc.query_selector_all("span:nth-last-child(1 of :empty)"), vec![first]);
-        assert_eq!(frame.doc.get_box_by_id(first).unwrap().style.background_color,
+        assert_eq!(frame.doc.get_box_by_id(first).unwrap().style.background.background_color,
             crate::types::Color::rgb(0, 128, 0));
         frame.feed_html_chunk(b"<span id=last></span></section>");
         frame.update_frame();
         let last = frame.doc.get_element_by_id("last").unwrap();
         assert_eq!(frame.doc.query_selector_all("span:nth-last-child(1 of :empty)"), vec![last]);
-        assert_eq!(frame.doc.get_box_by_id(first).unwrap().style.background_color,
+        assert_eq!(frame.doc.get_box_by_id(first).unwrap().style.background.background_color,
             crate::types::Color::rgb(255, 0, 0));
-        assert_eq!(frame.doc.get_box_by_id(last).unwrap().style.background_color,
+        assert_eq!(frame.doc.get_box_by_id(last).unwrap().style.background.background_color,
             crate::types::Color::rgb(0, 128, 0));
     }
 
@@ -2758,11 +4071,11 @@ mod mutability_selector_tests {
         let host = frame.doc.get_element_by_id("host").unwrap();
         let child = frame.doc.get_element_by_id("child").unwrap();
         let outside = frame.doc.get_element_by_id("outside").unwrap();
-        assert_eq!(frame.doc.find_webcore(child).unwrap().style.color, Color::rgb(0,0,255));
-        assert_eq!(frame.doc.find_webcore(outside).unwrap().style.color, Color::rgb(255,0,0));
+        assert_eq!(frame.doc.find_webcore(child).unwrap().style.text.color, Color::rgb(0,0,255));
+        assert_eq!(frame.doc.find_webcore(outside).unwrap().style.text.color, Color::rgb(255,0,0));
         frame.doc.set_attribute(host, "contenteditable", "false");
         frame.update_frame();
-        assert_eq!(frame.doc.find_webcore(child).unwrap().style.color, Color::rgb(255,0,0));
+        assert_eq!(frame.doc.find_webcore(child).unwrap().style.text.color, Color::rgb(255,0,0));
     }
 
     #[test]

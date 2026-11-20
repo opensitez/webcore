@@ -15,11 +15,30 @@ pub(super) fn declaration_grammar(id: PropertyId, value: &str) -> bool {
     if super::fill_stroke::is_property(id) {
         return super::fill_stroke::declaration_valid(id, value);
     }
+    if let Some(valid) = super::corner_shape::declaration_valid(id, value) {
+        return valid;
+    }
     if let Some(valid) = value_parse::border_declaration_valid(id, value) {
         return valid;
     }
     if value_parse::is_radius_property(id) {
         return value_parse::radius_declaration_valid(id, value);
+    }
+    if super::anchor::mentions_anchor(value) {
+        use super::anchor::{valid, AnchorContext};
+        return match id {
+            Top | Right | Bottom | Left | InsetBlockStart | InsetBlockEnd | InsetInlineStart
+            | InsetInlineEnd => valid(value, AnchorContext::Inset),
+            Inset => values(value, 1, 4, |part| part == "auto" || valid(part, AnchorContext::Inset)
+                || value_parse::parse_box_length(part, value_parse::BoxLengthGrammar::Offset).is_some()),
+            InsetBlock | InsetInline => values(value, 1, 2, |part| part == "auto"
+                || valid(part, AnchorContext::Inset)
+                || value_parse::parse_box_length(part, value_parse::BoxLengthGrammar::Offset).is_some()),
+            _ if value_parse::is_sizing_property(id) => valid(value, AnchorContext::Size),
+            _ if value_parse::box_length_grammar(id) == Some(value_parse::BoxLengthGrammar::Offset) =>
+                value_parse::parse_box_declaration(id, value).is_some(),
+            _ => false,
+        };
     }
     if value_parse::box_length_grammar(id).is_some() {
         return value_parse::parse_box_declaration(id, value).is_some();
@@ -30,6 +49,12 @@ pub(super) fn declaration_grammar(id: PropertyId, value: &str) -> bool {
     if super::box_alignment::is_property(id) {
         return super::box_alignment::parse(id, value).is_some();
     }
+    match id {
+        Hyphens => return value_parse::parse_hyphens(value).is_some(),
+        WordBreak => return value_parse::parse_word_break(value).is_some(),
+        OverflowWrap | WordWrap => return value_parse::parse_overflow_wrap(value).is_some(),
+        _ => {}
+    }
     let lower = value.to_ascii_lowercase();
     let v = lower.as_str();
     let keywords = |words: &str| words.split_whitespace().any(|word| word == v);
@@ -37,6 +62,9 @@ pub(super) fn declaration_grammar(id: PropertyId, value: &str) -> bool {
     match id {
         All => super::rule::css_wide_keyword(value).is_some(),
         PaintOrder => super::paint_order::parse(value).is_some(),
+        Zoom => super::zoom::parse(value).is_some(),
+        ClipRule | TextAnchor | DominantBaseline | MarkerStart | MarkerMid | MarkerEnd | Marker | SvgPathLength =>
+            super::svg_props::declaration_valid(id, value),
         WebkitTextStroke => super::text_stroke::parse_stroke(value).is_some(),
         WebkitTextStrokeWidth => super::text_stroke::parse_width(value).is_some(),
         WebkitTextStrokeColor | WebkitTextFillColor => super::text_stroke::parse_color(value).is_some(),
@@ -44,13 +72,20 @@ pub(super) fn declaration_grammar(id: PropertyId, value: &str) -> bool {
         GridAutoColumns | GridAutoRows => track_sizes(v),
         GridTemplateAreas => super::grid_parse::parse_grid_template_areas_checked(value).is_some(),
         GridAutoFlow => super::property_defs::parse_grid_auto_flow(value).is_some(),
-        GridColumnStart | GridColumnEnd | GridRowStart | GridRowEnd => grid_line(value),
-        GridColumn | GridRow => slash_list(value, 2, grid_line),
-        GridArea => slash_list(value, 4, grid_line),
+        FlowTolerance => super::property_defs::parse_flow_tolerance(value).is_some(),
+        BlockStepSize => super::rhythm::parse_size(value).is_some(),
+        BlockStepInsert => super::rhythm::parse_insert(value).is_some(),
+        BlockStepAlign => super::rhythm::parse_align(value).is_some(),
+        BlockStepRound => super::rhythm::parse_round(value).is_some(),
+        BlockStep => super::rhythm::parse_shorthand(value).is_some(),
+        GridLanesDirection => crate::types::GridLanesDirection::parse(value).is_some(),
+        GridLanesPack => keywords("normal dense"),
+        GridColumnStart | GridColumnEnd | GridRowStart | GridRowEnd | GridColumn | GridRow | GridArea =>
+            super::grid_parse::prepare_grid_placement(id, value).is_some(),
         GridTemplate => super::grid_parse::validate_grid_template(value),
         Grid => super::grid_parse::validate_grid(value),
         Display if keywords("flow-root contents") => true,
-        ContainerType => keywords("normal size inline-size"),
+        ContainerType => super::scroll_state::parse_container_type(value).is_some(),
         ContainerName => v == "none" || identifiers(value),
         Container => {
             let parts: Vec<_> = value.split('/').collect();
@@ -81,11 +116,15 @@ pub(super) fn declaration_grammar(id: PropertyId, value: &str) -> bool {
         TransformOrigin => super::transform_parse::parse_transform_origin_checked(value).is_some(),
         PerspectiveOrigin => super::property_defs::parse_object_position_pair(value).is_some(),
         ObjectPosition => super::property_defs::parse_object_position_pair(value).is_some(),
+        ObjectViewBox => super::property_defs::parse_object_view_box(value).is_some(),
+        LinkParameters => super::property_defs::parse_link_parameters(value).is_some(),
         BackgroundPosition => comma_list(value, |p| {
             super::property_defs::parse_background_position_pair(p).is_some()
         }),
+        // css-masking-1: `<position>#`, which (unlike `<bg-position>`) has no
+        // three-value form; Chrome 154 rejects `right 10% bottom` too.
         MaskPosition => comma_list(value, |p| {
-            super::property_defs::parse_background_position_pair(p).is_some()
+            super::property_defs::parse_object_position_pair(p).is_some()
         }),
         BackgroundPositionX | BackgroundPositionY => comma_list(value, |p| {
             super::property_defs::parse_background_position_axis(p, id == BackgroundPositionX).is_some()
@@ -115,7 +154,18 @@ pub(super) fn declaration_grammar(id: PropertyId, value: &str) -> bool {
         ColorScheme => v == "normal" || list("light dark only", 3),
         ForcedColorAdjust => keywords("auto none preserve-parent-color"),
         ColorInterpolation => keywords("auto srgb linearrgb"),
-        FontSize => value_parse::parse_font_size_checked(v).is_some(),
+        FontSize => value_parse::parse_font_size_checked(v).is_some() || v.eq_ignore_ascii_case("math"),
+        MathDepth => {
+            let value = v.trim();
+            value.eq_ignore_ascii_case("auto-add")
+                || calc::parse_css_integer(value).is_some()
+                || value.get(..4)
+                    .filter(|prefix| prefix.eq_ignore_ascii_case("add("))
+                    .and_then(|_| value.get(4..))
+                    .and_then(|body| body.strip_suffix(')'))
+                    .is_some_and(|body| calc::parse_css_integer(body.trim()).is_some())
+        }
+        MathStyle => keyword_list(v, "normal compact", 1),
         FontWeight => {
             super::font::font_keyword(value)
                 .is_some_and(|keyword| matches!(keyword.as_str(), "bolder" | "lighter"))
@@ -130,8 +180,12 @@ pub(super) fn declaration_grammar(id: PropertyId, value: &str) -> bool {
         FontStretch => super::font::parse_font_width(value).is_some(),
         FontFeatureSettings => super::font::parse_feature_settings_checked(value).is_some(),
         FontKerning => super::property_defs::parse_font_kerning(value).is_some(),
+        FontSizeAdjust => super::font_adjust::parse_font_size_adjust(value).is_some(),
+        FontOpticalSizing => super::font_adjust::parse_font_optical_sizing(value).is_some(),
+        FontLanguageOverride => super::font_adjust::parse_font_language_override(value).is_some(),
+        FontPalette => super::font_palette::parse_font_palette(value).is_some(),
         FontVariationSettings => super::font::parse_variation_settings_checked(value).is_some(),
-        FontSynthesis => v == "none" || list("weight style small-caps position", 4),
+        FontSynthesis => super::property_defs::parse_font_synthesis(value).is_some(),
         FontSynthesisWeight | FontSynthesisSmallCaps | FontSynthesisPosition => {
             keywords("auto none")
         }
@@ -142,11 +196,21 @@ pub(super) fn declaration_grammar(id: PropertyId, value: &str) -> bool {
         FontVariantLigatures | FontVariantNumeric | FontVariantEastAsian => {
             super::font::parse_font_variant_groups(value, id).is_some()
         }
-        TextWrap => list("wrap nowrap balance pretty stable auto", 2),
+        TextWrap => super::rule::parse_text_wrap(value).is_some(),
+        TextWrapMode => super::rule::parse_text_wrap_mode(value).is_some(),
+        TextWrapStyle => super::rule::parse_text_wrap_style(value).is_some(),
+        WhiteSpaceCollapse => super::rule::parse_white_space_collapse(value).is_some(),
         TextDecorationLine => super::value_parse::parse_decoration_line(value).is_some(),
         TextDecorationStyle => super::value_parse::parse_decoration_style(value).is_some(),
         TextDecorationThickness => super::value_parse::parse_decoration_thickness(value).is_some(),
         TextDecorationSkipInk => keywords("auto none all"),
+        TextDecorationFill | TextDecorationStroke => property_defs::parse_decoration_paint(value).is_some(),
+        TextDecorationInset => super::value_parse::parse_text_decoration_inset(value).is_some(),
+        TextDecorationSkipSpaces => super::property_defs::parse_text_decoration_skip_spaces(value).is_some(),
+        TextGroupAlign => super::property_defs::parse_text_group_align(value).is_some(),
+        TextBoxTrim => super::text_box::parse_trim(value).is_some(),
+        TextBoxEdge => super::text_box::TextBoxEdge::parse(value).is_some(),
+        TextBox => super::text_box::parse_shorthand(value).is_some(),
         TextUnderlinePosition => super::property_defs::parse_text_underline_position(value).is_some(),
         TextUnderlineOffset => super::value_parse::parse_box_length(
             value, super::value_parse::BoxLengthGrammar::Offset,
@@ -159,7 +223,18 @@ pub(super) fn declaration_grammar(id: PropertyId, value: &str) -> bool {
                 || css_string(value)
                 || list("filled open dot circle double-circle triangle sesame", 2)
         }
-        TextEmphasisPosition => list("over under left right", 2),
+        TextEmphasisPosition => super::property_defs::parse_text_emphasis_position(value).is_some(),
+        RubyPosition => super::property_defs::parse_ruby_position(value).is_some(),
+        RubyAlign => super::property_defs::parse_ruby_align(value).is_some(),
+        RubyOverhang => super::property_defs::parse_ruby_overhang(value).is_some(),
+        TextJustify => super::property_defs::parse_text_justify(value).is_some(),
+        TextAutospace => super::text_spacing::parse_text_autospace(value).is_some(),
+        TextSpacingTrim => super::text_spacing::parse_text_spacing_trim(value).is_some(),
+        HyphenateCharacter => super::property_defs::parse_hyphenate_character(value).is_some(),
+        HyphenateLimitChars => super::property_defs::parse_hyphenate_limit_chars(value).is_some(),
+        HangingPunctuation => super::text_spacing::parse_hanging_punctuation(value).is_some(),
+        WordSpaceTransform => super::text_spacing::parse_word_space_transform(value).is_some(),
+        TextFit => super::text_spacing::parse_text_fit(value).is_some(),
         TextEmphasis => {
             declaration_value(TextEmphasisStyle, value)
                 || values(v, 1, 3, |p| {
@@ -169,8 +244,7 @@ pub(super) fn declaration_grammar(id: PropertyId, value: &str) -> bool {
         TextOrientation => keywords("mixed upright sideways"),
         TextCombineUpright => keywords("none all"),
         WhiteSpace => super::rule::parse_white_space_keyword(value).is_some(),
-        OverflowWrap | WordWrap => keywords("normal anywhere break-word"),
-        Hyphens => keywords("none manual auto"),
+        Hyphens | WordBreak | OverflowWrap | WordWrap => unreachable!("checked above"),
         Direction => keywords("ltr rtl"),
         ListStyleType => value_parse::parse_list_style_type(value).is_some(),
         ListStylePosition => value_parse::parse_list_style_position(value).is_some(),
@@ -208,29 +282,16 @@ pub(super) fn declaration_grammar(id: PropertyId, value: &str) -> bool {
         ImageRendering => crate::types::ImageRendering::parse(value).is_some(),
         BoxDecorationBreak => crate::types::BoxDecorationBreak::parse(value).is_some(),
         MaskType => crate::types::SvgMaskType::parse(value).is_some(),
+        VectorEffect => keywords("none non-scaling-stroke"),
         ImageOrientation => keywords("none from-image"),
-        PointerEvents => keywords(
-            "auto none visiblepainted visiblefill visiblestroke visible painted fill stroke all bounding-box",
-        ),
+        PointerEvents => crate::types::PointerEvents::parse(value).is_some(),
         UserSelect => keywords("auto none text all contain"),
-        TouchAction => {
-            keywords("auto none manipulation")
-                || list(
-                    "pan-x pan-left pan-right pan-y pan-up pan-down pinch-zoom",
-                    3,
-                )
-        }
+        TouchAction => crate::types::TouchAction::parse(value).is_some(),
+        LineBreak => crate::types::LineBreak::parse(value).is_some(),
+        TextRendering => crate::types::TextRendering::parse(value).is_some(),
         Resize => keywords("none both horizontal vertical block inline"),
-        Cursor => comma_list(v, |p| {
-            keyword_list(
-                p,
-                "auto default none context-menu help pointer progress wait cell crosshair text vertical-text alias copy move no-drop not-allowed grab grabbing all-scroll col-resize row-resize n-resize e-resize s-resize w-resize ne-resize nw-resize se-resize sw-resize ew-resize ns-resize nesw-resize nwse-resize zoom-in zoom-out",
-                1,
-            ) || super::extract_url(p).is_some()
-        }),
-        Appearance => keywords(
-            "auto none textfield menulist-button button checkbox radio menulist listbox textarea searchfield push-button square-button slider-horizontal progress-bar meter",
-        ),
+        Cursor => cursor(v),
+        Appearance => super::property_defs::APPEARANCE_KEYWORDS.iter().any(|keyword| v.eq_ignore_ascii_case(keyword)),
         FieldSizing => keywords("fixed content"),
         SliderOrientation => crate::types::SliderOrientation::parse(value).is_some(),
         ScrollBehavior => keywords("auto smooth"),
@@ -244,25 +305,36 @@ pub(super) fn declaration_grammar(id: PropertyId, value: &str) -> bool {
         ScrollbarGutter => value_parse::parse_scrollbar_gutter(value).is_some(),
         ScrollbarColor => v == "auto" || values(v, 2, 2, color),
         Isolation => keywords("auto isolate"),
-        MixBlendMode | BackgroundBlendMode => comma_list(v, |p| {
-            keyword_list(
-                p,
-                "normal multiply screen overlay darken lighten color-dodge color-burn hard-light soft-light difference exclusion hue saturation color luminosity plus-lighter",
-                1,
-            )
-        }),
-        InterpolateSize => false, // Keyword storage exists, intrinsic-size interpolation does not.
+        Overlay => keywords("none auto"),
+        // One keyword table with the parser (`property_defs::BLEND_MODES`);
+        // `mix-blend-mode` takes one value, `background-blend-mode` a list.
+        MixBlendMode => property_defs::parse_mix_blend_mode(v).is_some(),
+        BackgroundBlendMode => comma_list(v, |p| property_defs::parse_mix_blend_mode(p).is_some()),
+        Interactivity => property_defs::parse_interactivity(v).is_some(),
+        InterpolateSize => keywords("numeric-only allow-keywords"),
         ColumnCount => value_parse::parse_column_count(value).is_some(),
         ColumnWidth => value_parse::parse_column_width(value).is_some(),
         Columns => value_parse::parse_columns(value).is_some(),
         ColumnSpan => keywords("none all"),
-        ColumnFill => keywords("auto balance balance-all"),
-        LineClamp => value_parse::parse_line_clamp(value).is_some(),
-        Orphans | Widows => calc::parse_positive_integer(v).is_some(),
+        ColumnFill => crate::types::ColumnFill::parse(value).is_some(),
+        ColumnHeight => value_parse::parse_column_height(value).is_some(),
+        ColumnWrap => crate::types::ColumnWrap::parse(value).is_some(),
+        LineClamp => value_parse::parse_line_clamp_shorthand(value).is_some(),
+        WebkitLineClamp => value_parse::parse_line_clamp(value).is_some(),
+        WebkitBoxOrient => super::property_defs::parse_webkit_box_orient(value).is_some(),
+        WebkitBoxAlign => super::property_defs::parse_webkit_box_align(value).is_some(),
+        WebkitBoxPack => super::property_defs::parse_webkit_box_pack(value).is_some(),
+        WebkitBoxDirection => super::property_defs::parse_webkit_box_direction(value).is_some(),
+        WebkitBoxFlex => super::property_defs::parse_webkit_box_flex(value).is_some(),
+        MaxLines => value_parse::parse_max_lines(value).is_some(),
+        BlockEllipsis => value_parse::parse_block_ellipsis(value).is_some(),
+        Continue => crate::types::OverflowContinue::parse(value).is_some(),
+        Orphans | Widows | FlexLineCount => calc::parse_positive_integer(v).is_some(),
         TabSize => super::value_parse::parse_tab_size(v).is_some(),
         PageBreakBefore | PageBreakAfter => value_parse::parse_break_before_after(value, true).is_some(),
         PageBreakInside => value_parse::parse_break_inside(value, true).is_some(),
         BreakBefore | BreakAfter => value_parse::parse_break_before_after(value, false).is_some(),
+        Page => super::page::parse_page_property(value).is_some(),
         BreakInside => value_parse::parse_break_inside(value, false).is_some(),
         Quotes => value_parse::parse_quotes(value).is_some(),
         CounterReset => super::apply::parse_counter_reset_checked(value).is_some(),
@@ -274,11 +346,14 @@ pub(super) fn declaration_grammar(id: PropertyId, value: &str) -> bool {
         StrokeDashoffset => super::svg_stroke::parse_distance(value, false).is_some(),
         ColorInterpolationFilters => crate::types::SvgFilterColorInterpolation::parse(value).is_some(),
         Fill | Stroke if v == "none" || v.starts_with("url(") => true,
+        OutlineColor if v.eq_ignore_ascii_case("auto") => true,
         Color
         | BackgroundColor
         | Fill
         | Stroke
         | FloodColor
+        | StopColor
+        | LightingColor
         | BorderTopColor
         | BorderRightColor
         | BorderBottomColor
@@ -289,9 +364,12 @@ pub(super) fn declaration_grammar(id: PropertyId, value: &str) -> bool {
         | BorderInlineEndColor
         | OutlineColor
         | TextDecorationColor
-        | TextEmphasisColor
-        | ColumnRuleColor => color(v),
-        CaretColor => v == "auto" || color(v),
+        | TextEmphasisColor => color(v),
+        ColumnRuleColor | RowRuleColor | RuleColor => super::gap_rule_colors::valid(value),
+        CaretColor => super::caret::color_valid(value),
+        CaretShape => super::caret::CaretShape::parse(value).is_some(),
+        CaretAnimation => super::caret::parse_animation(value).is_some(),
+        Caret => super::caret::parse_shorthand(value).is_some(),
         AccentColor => matches!(v, "auto" | "currentcolor") || color(v),
         MinInlineSize | MinBlockSize | MaxInlineSize | MaxBlockSize => {
             keywords("auto none min-content max-content fit-content stretch")
@@ -322,7 +400,10 @@ pub(super) fn declaration_grammar(id: PropertyId, value: &str) -> bool {
         PaddingBlock | PaddingInline => values(v, 1, 2, |p| length(p, true, false)),
         ScrollMargin => super::scroll_spacing::shorthand(value, false).is_some(),
         Overflow => list("visible hidden clip scroll auto", 2),
-        OverflowClipMargin => super::parse_overflow_clip_margin(v).is_some(),
+        OverflowClipMargin | OverflowClipMarginTop | OverflowClipMarginRight | OverflowClipMarginBottom
+        | OverflowClipMarginLeft | OverflowClipMarginBlockStart | OverflowClipMarginInlineStart
+        | OverflowClipMarginBlockEnd | OverflowClipMarginInlineEnd | OverflowClipMarginInline
+        | OverflowClipMarginBlock => super::parse_overflow_clip_margin(v).is_some(),
         BorderTopLeftRadius
         | BorderTopRightRadius
         | BorderBottomLeftRadius
@@ -336,16 +417,17 @@ pub(super) fn declaration_grammar(id: PropertyId, value: &str) -> bool {
         | BorderBlockEndStyle
         | BorderInlineStartStyle
         | BorderInlineEndStyle
-        | OutlineStyle
-        | ColumnRuleStyle => value_parse::try_parse_border_style(v).is_some(),
+        | ColumnRuleStyle | RowRuleStyle => value_parse::try_parse_border_style(v).is_some(),
+        OutlineStyle => value_parse::parse_outline_style(v).is_some(),
         BorderBlockStartWidth
         | BorderBlockEndWidth
         | BorderInlineStartWidth
         | BorderInlineEndWidth
         | OutlineWidth
-        | ColumnRuleWidth => keywords("thin medium thick") || length(v, false, false),
-        OutlineOffset => length(v, false, true),
+        | ColumnRuleWidth | RowRuleWidth => keywords("thin medium thick") || length(v, false, false),
+        OutlineOffset => v == "inset" || length(v, false, true),
         ShapeMargin => super::shape::valid_shape_margin(value),
+        ShapeImageThreshold => super::calc::parse_alpha_value(value).is_some(),
         BorderWidth => values(v, 1, 4, |p| declaration_value(OutlineWidth, p)),
         BorderBlockWidth | BorderInlineWidth => {
             values(v, 1, 2, |p| declaration_value(OutlineWidth, p))
@@ -360,7 +442,7 @@ pub(super) fn declaration_grammar(id: PropertyId, value: &str) -> bool {
         BorderColor => values(v, 1, 4, color),
         Border | BorderTop | BorderRight | BorderBottom | BorderLeft | BorderBlock
         | BorderInline | BorderBlockStart | BorderBlockEnd | BorderInlineStart
-        | BorderInlineEnd | Outline | ColumnRule => values(v, 1, 3, |p| {
+        | BorderInlineEnd | Outline | ColumnRule | RowRule => values(v, 1, 3, |p| {
             declaration_value(OutlineWidth, p)
                 || value_parse::try_parse_border_style(p).is_some()
                 || color(p)
@@ -405,6 +487,8 @@ pub(super) fn declaration_grammar(id: PropertyId, value: &str) -> bool {
         BackgroundClip => comma_list(value, |p| {
             super::property_defs::parse_background_clip_value(p).is_some()
         }),
+        SvgX | SvgY | SvgCx | SvgCy | SvgR | SvgRx | SvgRy => super::property_defs::svg_geometry_value_valid(
+            match id { SvgX => "x", SvgY => "y", SvgCx => "cx", SvgCy => "cy", SvgR => "r", SvgRx => "rx", _ => "ry" }, v),
         MaskMode => comma_list(v, |p| keyword_list(p, "match-source alpha luminance", 1)),
         MaskComposite => comma_list(v, |p| keyword_list(p, "add subtract intersect exclude", 1)),
         BorderImageRepeat => values(v, 1, 2, property_defs::is_border_image_repeat_keyword),
@@ -428,24 +512,54 @@ pub(super) fn declaration_grammar(id: PropertyId, value: &str) -> bool {
                         values(&p, 4, 4, |t| t == "auto" || length(t, false, true))
                     })
         }
-        MarginTrim => {
-            v == "none"
-                || list(
-                    "block inline block-start block-end inline-start inline-end",
-                    4,
-                )
-        }
+        MarginTrim => property_defs::parse_margin_trim(v).is_some(),
         // These currently only retain their tokens; no used-value consumer
         // implements the feature. Registration alone must not advertise it.
-        AnchorName | PositionAnchor | ViewTransitionName | AnimationTimeline | ScrollTimeline
-        | OffsetPath => false,
+        AnchorName => v == "none" || comma_list(v, |name| name.starts_with("--") && name.len() > 2
+            && super::syntax::keyword_token(name).is_some()),
+        AnchorScope => super::anchor::parse_anchor_scope(v).is_some(),
+        PositionAnchor => ["auto", "none", "normal"].iter().any(|keyword| v.eq_ignore_ascii_case(keyword)) || (v.starts_with("--") && v.len() > 2
+            && super::syntax::keyword_token(v).is_some()),
+        PositionArea => v == "none" || super::anchor::parse_position_area(v).is_some(),
+        PositionTryFallbacks => v == "none" || super::anchor::parse_try_fallbacks(v).is_some(),
+        PositionTryOrder => crate::types::PositionTryOrder::parse(v).is_some(),
+        PositionVisibility => super::anchor::parse_position_visibility(v).is_some(),
+        PositionTry => super::anchor::split_position_try(v).is_some(),
+        AnimationTimeline => crate::types::AnimationTimeline::parse_list(v).is_some(),
+        ScrollTimeline => crate::types::scroll_timeline_valid(v),
+        AnimationRange => crate::types::parse_animation_range(v).is_some(),
+        AnimationRangeStart | AnimationRangeEnd => crate::types::TimelineRangeEdge::parse_list(v).is_some(),
+        ScrollTimelineName | ViewTimelineName => crate::types::parse_view_timeline_names(v).is_some(),
+        ScrollTimelineAxis | ViewTimelineAxis => crate::types::parse_timeline_axes(v).is_some(),
+        ViewTimeline => crate::types::parse_view_timeline(v).is_some(),
+        ViewTimelineInset => crate::types::parse_view_timeline_insets(v).is_some(),
+        TimelineScope => crate::types::timeline_scope_valid(v),
+        OffsetPath => crate::types::motion::parse_offset_path(v).is_some(),
+        OffsetDistance => crate::types::motion::parse_offset_distance(v).is_some(),
+        OffsetRotate => crate::types::motion::parse_offset_rotate(v).is_some(),
+        OffsetAnchor => crate::types::motion::parse_offset_anchor(v).is_some(),
+        OffsetPosition => crate::types::motion::parse_offset_position(v).is_some(),
+        Offset => crate::types::motion::parse_offset_shorthand(v).is_some(),
+        // css-view-transitions-1: `none | <custom-ident>`, with the
+        // named-element rendering consolidation implemented.
+        ViewTransitionName => super::view_transition::valid_name_value(v),
+        // css-view-transitions-2 §3.3: `none | <custom-ident>+`.
+        ViewTransitionClass => super::view_transition::parse_class_value(v).is_some(),
+        ViewTransitionScope => super::view_transition::parse_scope_value(v).is_some(),
+        ViewTransitionGroup => super::view_transition::parse_group_value(v).is_some(),
         ZIndex if v == "auto" => true,
-        FloodOpacity => calc::parse_alpha_value(v).is_some(),
+        FloodOpacity | StopOpacity => calc::parse_alpha_value(v).is_some(),
         Opacity => calc::parse_opacity_value(v).is_some(),
         TextAlignLast => keyword_list(v, "auto start end left right center justify match-parent", 1),
         LetterSpacing | WordSpacing if super::syntax::keyword_eq(value, "normal") => true,
-        Display
-        | Position
+        // `<length-percentage>` only: no unitless numbers, `auto` or `none`
+        // (WPT `css-text/parsing/{letter,word}-spacing-invalid.html`,
+        // `text-indent-invalid.html`).
+        LetterSpacing | WordSpacing => length(v, true, true),
+        // `<length-percentage> && hanging? && each-line?` (css-text-3 §7.1).
+        TextIndent => super::property_defs::parse_text_indent(v).is_some(),
+        Display => super::display_value::parse_display_value(v).is_some(),
+        Position
         | Float
         | Clear
         | BoxSizing
@@ -479,12 +593,7 @@ pub(super) fn declaration_grammar(id: PropertyId, value: &str) -> bool {
         | Right
         | Bottom
         | Left
-        | LetterSpacing
-        | WordSpacing
         | TextAlign
-        | TextTransform
-        | TextIndent
-        | WordBreak
         | FlexDirection
         | FlexWrap
         | FlexGrow
@@ -500,13 +609,24 @@ pub(super) fn declaration_grammar(id: PropertyId, value: &str) -> bool {
             crate::types::CssValue::Raw(_)
         ),
         VerticalAlign => value_parse::parse_vertical_align_checked(v).is_some(),
+        // css-text-3/4: a case keyword combines with `full-width` and `full-size-kana`.
+        TextTransform => super::case_mapping::parse_text_transform(v).is_some(),
         Content | Unknown => false, // Content has its own structured validator.
+BorderTopRadius | BorderRightRadius | BorderBottomRadius | BorderLeftRadius | BorderBlockStartRadius
+        | BorderBlockEndRadius | BorderInlineStartRadius | BorderInlineEndRadius | CornerShape | CornerTopLeftShape
+        | CornerTopRightShape | CornerBottomRightShape | CornerBottomLeftShape | CornerStartStartShape
+        | CornerStartEndShape | CornerEndStartShape | CornerEndEndShape | CornerTopShape | CornerRightShape
+        | CornerBottomShape | CornerLeftShape | CornerBlockStartShape | CornerBlockEndShape
+        | CornerInlineStartShape | CornerInlineEndShape | Corner | CornerTopLeft | CornerTopRight
+        | CornerBottomRight | CornerBottomLeft | CornerStartStart | CornerStartEnd | CornerEndStart | CornerEndEnd
+        | CornerTop | CornerRight | CornerBottom | CornerLeft | CornerBlockStart | CornerBlockEnd
+        | CornerInlineStart | CornerInlineEnd | BorderShape => false, // `corner_shape::declaration_valid`; handled above.
 FillColor | FillImage | FillOrigin | FillPosition | FillSize | FillRepeat | FillOpacity | FillRule | FillBreak | StrokeColor | StrokeImage | StrokeOrigin | StrokePosition | StrokeSize | StrokeRepeat | StrokeOpacity | StrokeAlign | StrokeLinecap | StrokeLinejoin | StrokeMiterlimit | StrokeBreak | StrokeDashCorner | StrokeDashJustify => false, // Staged typed paint; handled above.
     }
 }
 
 fn keyword_list(v: &str, words: &str, max: usize) -> bool {
-    let tokens: Vec<_> = v.split_whitespace().collect();
+    let tokens: Vec<_> = super::syntax::split_component_values(v).into_iter().collect();
     !tokens.is_empty()
         && tokens.len() <= max
         && tokens
@@ -557,7 +677,8 @@ pub(super) fn length(v: &str, percent: bool, negative: bool) -> bool {
 }
 
 fn color(v: &str) -> bool {
-    super::syntax::keyword_eq(v, "currentcolor") || value_parse::parse_color(v).is_some()
+    // A colour function holding `currentcolor` is a `<color>` too (css-color-5).
+    value_parse::is_color_component(v)
 }
 
 fn ident(v: &str) -> bool {
@@ -569,26 +690,45 @@ fn ident(v: &str) -> bool {
 }
 
 fn identifiers(v: &str) -> bool {
-    !v.is_empty() && v.split_whitespace().all(ident)
+    !v.is_empty() && super::syntax::split_component_values(v).into_iter().all(ident)
 }
 fn css_string(v: &str) -> bool {
     super::apply::consume_css_string(v).is_some_and(|(_, rest)| rest.trim().is_empty())
 }
 
-fn grid_line(v: &str) -> bool {
-    if v == "auto" {
-        return true;
-    }
-    let parts = value_parse::split_css_values(v);
-    !parts.is_empty()
-        && parts.len() <= 3
-        && parts
-            .iter()
-            .all(|p| ident(p) || calc::parse_css_integer(p).is_some_and(|n| n != 0))
-}
-
 fn font_shorthand(v: &str) -> bool {
     super::font::parse_font_shorthand(v).is_some()
+}
+
+/// css-ui-4 `cursor`: `[<cursor-image> [<number> <number>]?,]* <keyword>`,
+/// where a cursor image is `url()`, `image-set()` or a `light-dark()` of
+/// those; gradients are not cursor images (WPT `cursor-valid`/`-invalid`).
+/// `v` is already lowercased.
+fn cursor(v: &str) -> bool {
+    const KEYWORDS: &str = "auto default none context-menu help pointer progress wait cell crosshair text vertical-text alias copy move no-drop not-allowed grab grabbing all-scroll col-resize row-resize n-resize e-resize s-resize w-resize ne-resize nw-resize se-resize sw-resize ew-resize ns-resize nesw-resize nwse-resize zoom-in zoom-out";
+    fn cursor_image(v: &str) -> bool {
+        let v = v.trim();
+        if let Some(inner) = v.strip_prefix("light-dark(").and_then(|rest| rest.strip_suffix(')')) {
+            let parts = value_parse::split_top_level_commas(inner);
+            return parts.len() == 2 && parts.iter().all(|part| {
+                let part = part.trim();
+                !part.starts_with("light-dark(") && cursor_image(part)
+            });
+        }
+        if v.starts_with("image-set(") || v.starts_with("-webkit-image-set(") { return image(v); }
+        super::apply::parse_url_function(v).is_some_and(|(_, end)| end == v.len())
+    }
+    let parts = value_parse::split_top_level_commas(v);
+    let Some((keyword, images)) = parts.split_last() else { return false };
+    keyword_list(keyword.trim(), KEYWORDS, 1) && images.iter().all(|item| {
+        let tokens = value_parse::split_css_values(item.trim());
+        match tokens.as_slice() {
+            [image] => cursor_image(image),
+            [image, x, y] => cursor_image(image)
+                && calc::parse_css_number(x).is_some() && calc::parse_css_number(y).is_some(),
+            _ => false,
+        }
+    })
 }
 
 pub(crate) fn image(v: &str) -> bool {

@@ -51,24 +51,26 @@ pub(crate) fn physical_longhand(
     let side = match id {
         MarginInlineStart
         | PaddingInlineStart
+        | OverflowClipMarginInlineStart
         | ScrollPaddingInlineStart
         | ScrollMarginInlineStart
         | InsetInlineStart
         | BorderInlineStartWidth
         | BorderInlineStartStyle
         | BorderInlineStartColor => inline_start_side(wm, dir),
-        MarginInlineEnd | PaddingInlineEnd | ScrollPaddingInlineEnd
+        MarginInlineEnd | PaddingInlineEnd | ScrollPaddingInlineEnd | OverflowClipMarginInlineEnd
         | ScrollMarginInlineEnd | InsetInlineEnd | BorderInlineEndWidth
         | BorderInlineEndStyle | BorderInlineEndColor => opposite(inline_start_side(wm, dir)),
         MarginBlockStart
         | PaddingBlockStart
+        | OverflowClipMarginBlockStart
         | ScrollPaddingBlockStart
         | ScrollMarginBlockStart
         | InsetBlockStart
         | BorderBlockStartWidth
         | BorderBlockStartStyle
         | BorderBlockStartColor => block_start_side(wm),
-        MarginBlockEnd | PaddingBlockEnd | ScrollPaddingBlockEnd
+        MarginBlockEnd | PaddingBlockEnd | ScrollPaddingBlockEnd | OverflowClipMarginBlockEnd
         | ScrollMarginBlockEnd | InsetBlockEnd | BorderBlockEndWidth
         | BorderBlockEndStyle | BorderBlockEndColor => opposite(block_start_side(wm)),
         _ => return id,
@@ -95,6 +97,10 @@ pub(crate) fn physical_longhand(
         InsetInlineStart | InsetInlineEnd | InsetBlockStart | InsetBlockEnd => {
             [Top, Right, Bottom, Left][index]
         }
+        OverflowClipMarginInlineStart | OverflowClipMarginInlineEnd
+        | OverflowClipMarginBlockStart | OverflowClipMarginBlockEnd => [
+            OverflowClipMarginTop, OverflowClipMarginRight, OverflowClipMarginBottom, OverflowClipMarginLeft,
+        ][index],
         BorderInlineStartWidth
         | BorderInlineEndWidth
         | BorderBlockStartWidth
@@ -201,6 +207,19 @@ property_ids! {
     BorderStartEndRadius,
     BorderEndStartRadius,
     BorderEndEndRadius,
+    // css-borders-4 §3.1 side radius shorthands and §3.9 corner shaping
+    // (`css::corner_shape`).
+    BorderTopRadius, BorderRightRadius, BorderBottomRadius, BorderLeftRadius,
+    BorderBlockStartRadius, BorderBlockEndRadius, BorderInlineStartRadius, BorderInlineEndRadius,
+    CornerShape, CornerTopLeftShape, CornerTopRightShape, CornerBottomRightShape, CornerBottomLeftShape,
+    CornerStartStartShape, CornerStartEndShape, CornerEndStartShape, CornerEndEndShape,
+    CornerTopShape, CornerRightShape, CornerBottomShape, CornerLeftShape,
+    CornerBlockStartShape, CornerBlockEndShape, CornerInlineStartShape, CornerInlineEndShape,
+    Corner, CornerTopLeft, CornerTopRight, CornerBottomRight, CornerBottomLeft,
+    CornerStartStart, CornerStartEnd, CornerEndStart, CornerEndEnd,
+    CornerTop, CornerRight, CornerBottom, CornerLeft,
+    CornerBlockStart, CornerBlockEnd, CornerInlineStart, CornerInlineEnd,
+    BorderShape,
     BorderCollapse,
     BorderSpacing,
     BorderImage,
@@ -225,6 +244,9 @@ property_ids! {
     StrokeWidth,
     FloodColor,
     FloodOpacity,
+    StopColor,
+    StopOpacity,
+    LightingColor,
     ColorInterpolationFilters,
     BackgroundImage,
     BackgroundSize,
@@ -239,6 +261,15 @@ property_ids! {
     Mask,
     MaskImage,
     MaskMode,
+    // SVG 2 geometry properties (`x`, `y`, `cx`, `cy`, `r`, `rx`, `ry`).
+    SvgX,
+    SvgY,
+    SvgCx,
+    SvgCy,
+    SvgR,
+    SvgRx,
+    SvgRy,
+    SvgPathLength,
     MaskRepeat,
     MaskPosition,
     MaskSize,
@@ -250,6 +281,8 @@ property_ids! {
     Font,
     FontFamily,
     FontSize,
+    MathDepth,
+    MathStyle,
     FontWeight,
     FontStyle,
     FontStretch,
@@ -258,8 +291,12 @@ property_ids! {
     FontVariantCaps,
     FontVariantEastAsian,
     FontVariantEmoji,
+    FontPalette,
     FontVariantLigatures,
     FontKerning,
+    FontSizeAdjust,
+    FontOpticalSizing,
+    FontLanguageOverride,
     FontVariantNumeric,
     FontVariantPosition,
     FontFeatureSettings,
@@ -282,10 +319,32 @@ property_ids! {
     TextDecorationColor,
     TextDecorationThickness,
     TextDecorationSkipInk,
+    TextDecorationFill,
+    TextDecorationStroke,
+    TextDecorationInset,
+    TextDecorationSkipSpaces,
+    // css-inline-3 §4
+    TextBoxTrim,
+    TextBoxEdge,
+    TextBox,
+    TextGroupAlign,
     TextEmphasis,
     TextEmphasisStyle,
     TextEmphasisColor,
     TextEmphasisPosition,
+    RubyPosition,
+    RubyAlign,
+    RubyOverhang,
+    TextJustify,
+    LineBreak,
+    TextRendering,
+    TextAutospace,
+    TextSpacingTrim,
+    HyphenateCharacter,
+    HyphenateLimitChars,
+    HangingPunctuation,
+    WordSpaceTransform,
+    TextFit,
     WebkitTextStroke,
     WebkitTextStrokeWidth,
     WebkitTextStrokeColor,
@@ -297,9 +356,12 @@ property_ids! {
     TextUnderlineOffset,
     TextUnderlinePosition,
     TextWrap,
+    TextWrapMode,
+    TextWrapStyle,
 
     // Whitespace & word handling
     WhiteSpace,
+    WhiteSpaceCollapse,
     WordBreak,
     WordWrap,
     OverflowWrap,
@@ -334,6 +396,7 @@ property_ids! {
     JustifyItems,
     JustifySelf,
     Order,
+    FlexLineCount,
     Gap,
     RowGap,
     ColumnGap,
@@ -354,6 +417,16 @@ property_ids! {
     GridArea,
     GridTemplate,
     Grid,
+    // css-grid-3 grid lanes
+    FlowTolerance,
+    // css-rhythm-1 block step sizing
+    BlockStepSize,
+    BlockStepInsert,
+    BlockStepAlign,
+    BlockStepRound,
+    BlockStep,
+    GridLanesDirection,
+    GridLanesPack,
 
     // Table
     TableLayout,
@@ -402,6 +475,8 @@ property_ids! {
     BackdropFilter,
     MixBlendMode,
     Isolation,
+    // css-position-4 §3.4; UA-controlled, see `WebCore::overlay_auto`.
+    Overlay,
     Contain,
     ContentVisibility,
     ContainIntrinsicSize,
@@ -424,7 +499,13 @@ property_ids! {
     Clip,
     ShapeOutside,
     ShapeMargin,
+    ShapeImageThreshold,
     OffsetPath,
+    OffsetDistance,
+    OffsetRotate,
+    OffsetAnchor,
+    OffsetPosition,
+    Offset,
 
     // Generated content
     Content,
@@ -436,6 +517,8 @@ property_ids! {
     // Object/image
     ObjectFit,
     ObjectPosition,
+    ObjectViewBox,
+    LinkParameters,
     AspectRatio,
     ImageOrientation,
     ImageRendering,
@@ -449,9 +532,17 @@ property_ids! {
     ColumnRuleStyle,
     ColumnRuleWidth,
     ColumnRule,
+    RowRuleColor,
+    RowRuleStyle,
+    RowRuleWidth,
+    RowRule,
+    RuleColor,
     ColumnFill,
+    ColumnHeight,
+    ColumnWrap,
 
     // Page/break
+    Page,
     PageBreakBefore,
     PageBreakAfter,
     PageBreakInside,
@@ -459,6 +550,15 @@ property_ids! {
     BreakAfter,
     BreakInside,
     LineClamp,
+    WebkitLineClamp,
+    WebkitBoxOrient,
+    WebkitBoxAlign,
+    WebkitBoxPack,
+    WebkitBoxDirection,
+    WebkitBoxFlex,
+    MaxLines,
+    BlockEllipsis,
+    Continue,
     Orphans,
     Widows,
 
@@ -469,6 +569,16 @@ property_ids! {
     ScrollSnapStop,
     OverflowAnchor,
     OverflowClipMargin,
+    OverflowClipMarginTop,
+    OverflowClipMarginRight,
+    OverflowClipMarginBottom,
+    OverflowClipMarginLeft,
+    OverflowClipMarginBlockStart,
+    OverflowClipMarginInlineStart,
+    OverflowClipMarginBlockEnd,
+    OverflowClipMarginInlineEnd,
+    OverflowClipMarginInline,
+    OverflowClipMarginBlock,
     ScrollPadding,
     ScrollPaddingTop,
     ScrollPaddingRight,
@@ -500,10 +610,23 @@ property_ids! {
     ScrollbarWidth,
     ScrollbarGutter,
     ScrollTimeline,
+    AnimationRange,
+    AnimationRangeStart,
+    AnimationRangeEnd,
+    ScrollTimelineName,
+    ScrollTimelineAxis,
+    ViewTimeline,
+    ViewTimelineName,
+    ViewTimelineAxis,
+    ViewTimelineInset,
+    TimelineScope,
 
     // UI
     AccentColor,
     CaretColor,
+    CaretShape,
+    CaretAnimation,
+    Caret,
     ColorScheme,
     ForcedColorAdjust,
     Appearance,
@@ -517,8 +640,17 @@ property_ids! {
 
     // Anchor positioning / view transitions
     AnchorName,
+    AnchorScope,
     PositionAnchor,
+    PositionArea,
+    PositionTry,
+    PositionTryFallbacks,
+    PositionTryOrder,
+    PositionVisibility,
     ViewTransitionName,
+    ViewTransitionClass,
+    ViewTransitionScope,
+    ViewTransitionGroup,
 
     // Logical sizing
     InlineSize,
@@ -585,6 +717,7 @@ property_ids! {
     // Misc
     ColorInterpolation,
     InterpolateSize,
+    Interactivity,
     MarginTrim,
     TabSize,
     Rotate,
@@ -595,6 +728,7 @@ property_ids! {
     StrokeDashoffset,
     BoxDecorationBreak,
     MaskType,
+    VectorEffect,
     FillColor,
     FillImage,
     FillOrigin,
@@ -619,11 +753,47 @@ property_ids! {
     StrokeDashCorner,
     StrokeDashJustify,
     PaintOrder,
+    // SVG 2 (`css::svg_props`).
+    ClipRule,
+    TextAnchor,
+    DominantBaseline,
+    MarkerStart,
+    MarkerMid,
+    MarkerEnd,
+    Marker,
+    // css-viewport-1 §5 (`css::zoom`).
+    Zoom,
     Unknown,
 }
 
 /// Map a CSS property name (lowercase) to its `PropertyId`.
+///
+/// Each defined property's own name is answered from a table holding
+/// `resolve_by_name`'s result for it; aliases, prefixed and unknown names take
+/// the match itself.
 pub fn resolve(name: &str) -> PropertyId {
+    static CANONICAL: std::sync::LazyLock<
+        std::collections::HashMap<&'static str, PropertyId, crate::layout::fast_hash::FastBuildHasher>,
+    > = std::sync::LazyLock::new(|| {
+        PROPERTY_IDS.iter()
+            .map(|&id| super::property_defs::get(id).name)
+            .filter(|name| !name.is_empty())
+            .map(|name| (name, resolve_by_name(name)))
+            .collect()
+    });
+    CANONICAL.get(name).copied().unwrap_or_else(|| resolve_by_name(name))
+}
+
+fn resolve_by_name(name: &str) -> PropertyId {
+    if let Some(id) = super::corner_shape::property_id(name) {
+        return id;
+    }
+    if let Some(id) = super::svg_props::property_id(name) {
+        return id;
+    }
+    if let Some(id) = super::zoom::property_id(name) {
+        return id;
+    }
     match name {
         "paint-order" => return PropertyId::PaintOrder,
         "fill-color" => return PropertyId::FillColor,
@@ -657,6 +827,13 @@ pub fn resolve(name: &str) -> PropertyId {
         "-webkit-text-stroke-width" => return PropertyId::WebkitTextStrokeWidth,
         "-webkit-text-stroke-color" => return PropertyId::WebkitTextStrokeColor,
         "-webkit-text-fill-color" => return PropertyId::WebkitTextFillColor,
+        // css-overflow-4 §5.5.1: `line-clamp: <integer> -webkit-legacy`.
+        "-webkit-line-clamp" => return PropertyId::WebkitLineClamp,
+        "-webkit-box-orient" => return PropertyId::WebkitBoxOrient,
+        "-webkit-box-align" => return PropertyId::WebkitBoxAlign,
+        "-webkit-box-pack" => return PropertyId::WebkitBoxPack,
+        "-webkit-box-direction" => return PropertyId::WebkitBoxDirection,
+        "-webkit-box-flex" => return PropertyId::WebkitBoxFlex,
         _ => {}
     }
     // Strip vendor prefixes first
@@ -682,6 +859,7 @@ pub fn resolve(name: &str) -> PropertyId {
         "box-sizing" => PropertyId::BoxSizing,
         "box-decoration-break" => PropertyId::BoxDecorationBreak,
         "mask-type" => PropertyId::MaskType,
+        "vector-effect" => PropertyId::VectorEffect,
         "overflow" => PropertyId::Overflow,
         "overflow-x" => PropertyId::OverflowX,
         "overflow-y" => PropertyId::OverflowY,
@@ -769,11 +947,22 @@ pub fn resolve(name: &str) -> PropertyId {
         "stroke-dashoffset" => PropertyId::StrokeDashoffset,
         "flood-color" => PropertyId::FloodColor,
         "flood-opacity" => PropertyId::FloodOpacity,
+        "stop-color" => PropertyId::StopColor,
+        "stop-opacity" => PropertyId::StopOpacity,
+        "lighting-color" => PropertyId::LightingColor,
         "color-interpolation-filters" => PropertyId::ColorInterpolationFilters,
         "background-image" => PropertyId::BackgroundImage,
         "mask" => PropertyId::Mask,
         "mask-image" => PropertyId::MaskImage,
         "mask-mode" => PropertyId::MaskMode,
+        "x" => PropertyId::SvgX,
+        "y" => PropertyId::SvgY,
+        "cx" => PropertyId::SvgCx,
+        "cy" => PropertyId::SvgCy,
+        "r" => PropertyId::SvgR,
+        "rx" => PropertyId::SvgRx,
+        "ry" => PropertyId::SvgRy,
+        "path-length" => PropertyId::SvgPathLength,
         "mask-repeat" => PropertyId::MaskRepeat,
         "mask-position" => PropertyId::MaskPosition,
         "mask-size" => PropertyId::MaskSize,
@@ -794,6 +983,8 @@ pub fn resolve(name: &str) -> PropertyId {
         "font" => PropertyId::Font,
         "font-family" => PropertyId::FontFamily,
         "font-size" => PropertyId::FontSize,
+        "math-depth" => PropertyId::MathDepth,
+        "math-style" => PropertyId::MathStyle,
         "font-weight" => PropertyId::FontWeight,
         "font-style" => PropertyId::FontStyle,
         "font-width" | "font-stretch" => PropertyId::FontStretch,
@@ -807,8 +998,12 @@ pub fn resolve(name: &str) -> PropertyId {
         "font-variant-caps" => PropertyId::FontVariantCaps,
         "font-variant-east-asian" => PropertyId::FontVariantEastAsian,
         "font-variant-emoji" => PropertyId::FontVariantEmoji,
+        "font-palette" => PropertyId::FontPalette,
         "font-variant-ligatures" => PropertyId::FontVariantLigatures,
         "font-kerning" => PropertyId::FontKerning,
+        "font-size-adjust" => PropertyId::FontSizeAdjust,
+        "font-optical-sizing" => PropertyId::FontOpticalSizing,
+        "font-language-override" => PropertyId::FontLanguageOverride,
         "font-variant-numeric" => PropertyId::FontVariantNumeric,
         "font-variant-position" => PropertyId::FontVariantPosition,
         "font-feature-settings" => PropertyId::FontFeatureSettings,
@@ -826,10 +1021,31 @@ pub fn resolve(name: &str) -> PropertyId {
         "text-decoration-color" => PropertyId::TextDecorationColor,
         "text-decoration-thickness" => PropertyId::TextDecorationThickness,
         "text-decoration-skip-ink" => PropertyId::TextDecorationSkipInk,
+        "text-decoration-fill" => PropertyId::TextDecorationFill,
+        "text-decoration-stroke" => PropertyId::TextDecorationStroke,
+        "text-decoration-inset" => PropertyId::TextDecorationInset,
+        "text-decoration-skip-spaces" => PropertyId::TextDecorationSkipSpaces,
+        "text-box-trim" => PropertyId::TextBoxTrim,
+        "text-box-edge" => PropertyId::TextBoxEdge,
+        "text-box" => PropertyId::TextBox,
+        "text-group-align" => PropertyId::TextGroupAlign,
         "text-emphasis" => PropertyId::TextEmphasis,
         "text-emphasis-style" => PropertyId::TextEmphasisStyle,
         "text-emphasis-color" => PropertyId::TextEmphasisColor,
         "text-emphasis-position" => PropertyId::TextEmphasisPosition,
+        "ruby-position" => PropertyId::RubyPosition,
+        "ruby-align" => PropertyId::RubyAlign,
+        "ruby-overhang" => PropertyId::RubyOverhang,
+        "text-justify" => PropertyId::TextJustify,
+        "line-break" => PropertyId::LineBreak,
+        "text-rendering" => PropertyId::TextRendering,
+        "text-autospace" => PropertyId::TextAutospace,
+        "text-spacing-trim" => PropertyId::TextSpacingTrim,
+        "hyphenate-character" => PropertyId::HyphenateCharacter,
+        "hyphenate-limit-chars" => PropertyId::HyphenateLimitChars,
+        "hanging-punctuation" => PropertyId::HangingPunctuation,
+        "word-space-transform" => PropertyId::WordSpaceTransform,
+        "text-fit" => PropertyId::TextFit,
         "text-transform" => PropertyId::TextTransform,
         "text-indent" => PropertyId::TextIndent,
         "text-overflow" => PropertyId::TextOverflow,
@@ -837,9 +1053,12 @@ pub fn resolve(name: &str) -> PropertyId {
         "text-underline-offset" => PropertyId::TextUnderlineOffset,
         "text-underline-position" => PropertyId::TextUnderlinePosition,
         "text-wrap" => PropertyId::TextWrap,
+        "text-wrap-mode" => PropertyId::TextWrapMode,
+        "text-wrap-style" => PropertyId::TextWrapStyle,
 
         // Whitespace
         "white-space" => PropertyId::WhiteSpace,
+        "white-space-collapse" => PropertyId::WhiteSpaceCollapse,
         "word-break" => PropertyId::WordBreak,
         "word-wrap" => PropertyId::WordWrap,
         "overflow-wrap" => PropertyId::OverflowWrap,
@@ -874,6 +1093,7 @@ pub fn resolve(name: &str) -> PropertyId {
         "justify-items" => PropertyId::JustifyItems,
         "justify-self" => PropertyId::JustifySelf,
         "order" => PropertyId::Order,
+        "flex-line-count" => PropertyId::FlexLineCount,
         "gap" | "grid-gap" => PropertyId::Gap,
         "row-gap" | "grid-row-gap" => PropertyId::RowGap,
         "column-gap" | "grid-column-gap" => PropertyId::ColumnGap,
@@ -894,6 +1114,15 @@ pub fn resolve(name: &str) -> PropertyId {
         "grid-area" => PropertyId::GridArea,
         "grid-template" => PropertyId::GridTemplate,
         "grid" => PropertyId::Grid,
+        // The draft names it `fit-tolerance`; WPT and Chrome use `flow-tolerance`.
+        "flow-tolerance" | "fit-tolerance" => PropertyId::FlowTolerance,
+        "block-step-size" => PropertyId::BlockStepSize,
+        "block-step-insert" => PropertyId::BlockStepInsert,
+        "block-step-align" => PropertyId::BlockStepAlign,
+        "block-step-round" => PropertyId::BlockStepRound,
+        "block-step" => PropertyId::BlockStep,
+        "grid-lanes-direction" => PropertyId::GridLanesDirection,
+        "grid-lanes-pack" => PropertyId::GridLanesPack,
 
         // Table
         "table-layout" => PropertyId::TableLayout,
@@ -942,6 +1171,7 @@ pub fn resolve(name: &str) -> PropertyId {
         "backdrop-filter" => PropertyId::BackdropFilter,
         "mix-blend-mode" => PropertyId::MixBlendMode,
         "isolation" => PropertyId::Isolation,
+        "overlay" => PropertyId::Overlay,
         "contain" => PropertyId::Contain,
         "content-visibility" => PropertyId::ContentVisibility,
         "contain-intrinsic-size" => PropertyId::ContainIntrinsicSize,
@@ -964,7 +1194,13 @@ pub fn resolve(name: &str) -> PropertyId {
         "clip" => PropertyId::Clip,
         "shape-outside" => PropertyId::ShapeOutside,
         "shape-margin" => PropertyId::ShapeMargin,
+        "shape-image-threshold" => PropertyId::ShapeImageThreshold,
         "offset-path" => PropertyId::OffsetPath,
+        "offset-distance" => PropertyId::OffsetDistance,
+        "offset-rotate" => PropertyId::OffsetRotate,
+        "offset-anchor" => PropertyId::OffsetAnchor,
+        "offset-position" => PropertyId::OffsetPosition,
+        "offset" => PropertyId::Offset,
 
         // Generated content
         "content" => PropertyId::Content,
@@ -976,6 +1212,8 @@ pub fn resolve(name: &str) -> PropertyId {
         // Object/image
         "object-fit" => PropertyId::ObjectFit,
         "object-position" => PropertyId::ObjectPosition,
+        "object-view-box" => PropertyId::ObjectViewBox,
+        "link-parameters" => PropertyId::LinkParameters,
         "aspect-ratio" => PropertyId::AspectRatio,
         "image-orientation" => PropertyId::ImageOrientation,
         "image-rendering" => PropertyId::ImageRendering,
@@ -989,9 +1227,17 @@ pub fn resolve(name: &str) -> PropertyId {
         "column-rule-style" => PropertyId::ColumnRuleStyle,
         "column-rule-width" => PropertyId::ColumnRuleWidth,
         "column-rule" => PropertyId::ColumnRule,
+        "row-rule-color" => PropertyId::RowRuleColor,
+        "row-rule-style" => PropertyId::RowRuleStyle,
+        "row-rule-width" => PropertyId::RowRuleWidth,
+        "row-rule" => PropertyId::RowRule,
+        "rule-color" => PropertyId::RuleColor,
         "column-fill" => PropertyId::ColumnFill,
+        "column-height" => PropertyId::ColumnHeight,
+        "column-wrap" => PropertyId::ColumnWrap,
 
         // Page/break
+        "page" => PropertyId::Page,
         "page-break-before" => PropertyId::PageBreakBefore,
         "page-break-after" => PropertyId::PageBreakAfter,
         "page-break-inside" => PropertyId::PageBreakInside,
@@ -999,7 +1245,9 @@ pub fn resolve(name: &str) -> PropertyId {
         "break-after" => PropertyId::BreakAfter,
         "break-inside" => PropertyId::BreakInside,
         "line-clamp" => PropertyId::LineClamp,
-        "-webkit-line-clamp" => PropertyId::LineClamp,
+        "max-lines" => PropertyId::MaxLines,
+        "block-ellipsis" => PropertyId::BlockEllipsis,
+        "continue" => PropertyId::Continue,
         "orphans" => PropertyId::Orphans,
         "widows" => PropertyId::Widows,
 
@@ -1010,6 +1258,16 @@ pub fn resolve(name: &str) -> PropertyId {
         "scroll-snap-stop" => PropertyId::ScrollSnapStop,
         "overflow-anchor" => PropertyId::OverflowAnchor,
         "overflow-clip-margin" => PropertyId::OverflowClipMargin,
+        "overflow-clip-margin-top" => PropertyId::OverflowClipMarginTop,
+        "overflow-clip-margin-right" => PropertyId::OverflowClipMarginRight,
+        "overflow-clip-margin-bottom" => PropertyId::OverflowClipMarginBottom,
+        "overflow-clip-margin-left" => PropertyId::OverflowClipMarginLeft,
+        "overflow-clip-margin-block-start" => PropertyId::OverflowClipMarginBlockStart,
+        "overflow-clip-margin-inline-start" => PropertyId::OverflowClipMarginInlineStart,
+        "overflow-clip-margin-block-end" => PropertyId::OverflowClipMarginBlockEnd,
+        "overflow-clip-margin-inline-end" => PropertyId::OverflowClipMarginInlineEnd,
+        "overflow-clip-margin-inline" => PropertyId::OverflowClipMarginInline,
+        "overflow-clip-margin-block" => PropertyId::OverflowClipMarginBlock,
         "scroll-padding" => PropertyId::ScrollPadding,
         "scroll-padding-top" => PropertyId::ScrollPaddingTop,
         "scroll-padding-right" => PropertyId::ScrollPaddingRight,
@@ -1041,10 +1299,23 @@ pub fn resolve(name: &str) -> PropertyId {
         "scrollbar-width" => PropertyId::ScrollbarWidth,
         "scrollbar-gutter" => PropertyId::ScrollbarGutter,
         "scroll-timeline" => PropertyId::ScrollTimeline,
+        "animation-range" => PropertyId::AnimationRange,
+        "animation-range-start" => PropertyId::AnimationRangeStart,
+        "animation-range-end" => PropertyId::AnimationRangeEnd,
+        "scroll-timeline-name" => PropertyId::ScrollTimelineName,
+        "scroll-timeline-axis" => PropertyId::ScrollTimelineAxis,
+        "view-timeline" => PropertyId::ViewTimeline,
+        "view-timeline-name" => PropertyId::ViewTimelineName,
+        "view-timeline-axis" => PropertyId::ViewTimelineAxis,
+        "view-timeline-inset" => PropertyId::ViewTimelineInset,
+        "timeline-scope" => PropertyId::TimelineScope,
 
         // UI
         "accent-color" => PropertyId::AccentColor,
         "caret-color" => PropertyId::CaretColor,
+        "caret-shape" => PropertyId::CaretShape,
+        "caret-animation" => PropertyId::CaretAnimation,
+        "caret" => PropertyId::Caret,
         "color-scheme" => PropertyId::ColorScheme,
         "forced-color-adjust" => PropertyId::ForcedColorAdjust,
         "appearance" => PropertyId::Appearance,
@@ -1058,8 +1329,17 @@ pub fn resolve(name: &str) -> PropertyId {
 
         // Anchor positioning / view transitions
         "anchor-name" => PropertyId::AnchorName,
+        "anchor-scope" => PropertyId::AnchorScope,
         "position-anchor" => PropertyId::PositionAnchor,
+        "position-area" => PropertyId::PositionArea,
+        "position-try" => PropertyId::PositionTry,
+        "position-try-fallbacks" => PropertyId::PositionTryFallbacks,
+        "position-try-order" => PropertyId::PositionTryOrder,
+        "position-visibility" => PropertyId::PositionVisibility,
         "view-transition-name" => PropertyId::ViewTransitionName,
+        "view-transition-class" => PropertyId::ViewTransitionClass,
+        "view-transition-scope" => PropertyId::ViewTransitionScope,
+        "view-transition-group" => PropertyId::ViewTransitionGroup,
 
         // Logical sizing
         "inline-size" => PropertyId::InlineSize,
@@ -1128,6 +1408,7 @@ pub fn resolve(name: &str) -> PropertyId {
         // Misc
         "color-interpolation" => PropertyId::ColorInterpolation,
         "interpolate-size" => PropertyId::InterpolateSize,
+        "interactivity" => PropertyId::Interactivity,
         "margin-trim" => PropertyId::MarginTrim,
         "tab-size" => PropertyId::TabSize,
         "rotate" => PropertyId::Rotate,
@@ -1149,6 +1430,7 @@ pub fn is_inherited(id: PropertyId) -> bool {
         id,
         PropertyId::Color
             | PropertyId::ColorInterpolationFilters
+            | PropertyId::ColorInterpolation
             | PropertyId::ImageRendering
             | PropertyId::FontFamily
             | PropertyId::FontSize
@@ -1160,8 +1442,12 @@ pub fn is_inherited(id: PropertyId) -> bool {
             | PropertyId::FontVariantCaps
             | PropertyId::FontVariantEastAsian
             | PropertyId::FontVariantEmoji
+            | PropertyId::FontPalette
             | PropertyId::FontVariantLigatures
             | PropertyId::FontKerning
+            | PropertyId::FontSizeAdjust
+            | PropertyId::FontOpticalSizing
+            | PropertyId::FontLanguageOverride
             | PropertyId::FontVariantNumeric
             | PropertyId::FontVariantPosition
             | PropertyId::FontFeatureSettings
@@ -1177,6 +1463,8 @@ pub fn is_inherited(id: PropertyId) -> bool {
             | PropertyId::WordSpacing
             | PropertyId::TextAlign
             | PropertyId::TextAlignLast
+            | PropertyId::TextDecorationSkipSpaces
+            | PropertyId::TextBoxEdge
             | PropertyId::TextIndent
             | PropertyId::TextTransform
             | PropertyId::TextDecorationSkipInk
@@ -1184,6 +1472,19 @@ pub fn is_inherited(id: PropertyId) -> bool {
             | PropertyId::TextEmphasisStyle
             | PropertyId::TextEmphasisColor
             | PropertyId::TextEmphasisPosition
+            | PropertyId::RubyPosition
+            | PropertyId::RubyAlign
+            | PropertyId::RubyOverhang
+            | PropertyId::TextJustify
+            | PropertyId::LineBreak
+            | PropertyId::TextRendering
+            | PropertyId::TextAutospace
+            | PropertyId::TextSpacingTrim
+            | PropertyId::HyphenateCharacter
+            | PropertyId::HyphenateLimitChars
+            | PropertyId::HangingPunctuation
+            | PropertyId::WordSpaceTransform
+            | PropertyId::TextFit
             | PropertyId::WebkitTextStroke
             | PropertyId::WebkitTextStrokeWidth
             | PropertyId::WebkitTextStrokeColor
@@ -1193,7 +1494,10 @@ pub fn is_inherited(id: PropertyId) -> bool {
             | PropertyId::TextUnderlinePosition
             | PropertyId::TextShadow
             | PropertyId::TextWrap
+            | PropertyId::TextWrapMode
+            | PropertyId::TextWrapStyle
             | PropertyId::WhiteSpace
+            | PropertyId::WhiteSpaceCollapse
             | PropertyId::WordBreak
             | PropertyId::WordWrap
             | PropertyId::OverflowWrap
@@ -1203,6 +1507,7 @@ pub fn is_inherited(id: PropertyId) -> bool {
             | PropertyId::TextOrientation
             | PropertyId::TextCombineUpright
             | PropertyId::InterpolateSize
+            | PropertyId::Interactivity
             | PropertyId::Visibility
             | PropertyId::Cursor
             | PropertyId::ListStyleType
@@ -1219,6 +1524,10 @@ pub fn is_inherited(id: PropertyId) -> bool {
             | PropertyId::EmptyCells
             | PropertyId::ColorScheme
             | PropertyId::AccentColor
+            | PropertyId::CaretColor
+            | PropertyId::CaretShape
+            | PropertyId::CaretAnimation
+            | PropertyId::Caret
     )
 }
 
@@ -1234,64 +1543,10 @@ pub(crate) fn includes_longhand(property: PropertyId, candidate: PropertyId) -> 
             .any(|&longhand| includes_longhand(longhand, candidate))
 }
 
-/// Returns true if the property is a shorthand that expands into longhands.
+/// Returns true if the property is a shorthand that expands into longhands,
+/// read from the shared definition tree. `transition` and `animation` expand
+/// through their own list parsers, so the tree records no longhands for them.
 pub fn is_shorthand(id: PropertyId) -> bool {
-    matches!(
-        id,
-        PropertyId::Margin
-            | PropertyId::Padding
-            | PropertyId::Border
-            | PropertyId::BorderTop
-            | PropertyId::BorderRight
-            | PropertyId::BorderBottom
-            | PropertyId::BorderLeft
-            | PropertyId::BorderWidth
-            | PropertyId::BorderStyle
-            | PropertyId::BorderColor
-            | PropertyId::BorderBlockWidth
-            | PropertyId::BorderInlineWidth
-            | PropertyId::BorderBlockStyle
-            | PropertyId::BorderInlineStyle
-            | PropertyId::BorderBlockColor
-            | PropertyId::BorderInlineColor
-            | PropertyId::BorderRadius
-            | PropertyId::Background
-            | PropertyId::BackgroundPosition
-            | PropertyId::Font
-            | PropertyId::Flex
-            | PropertyId::FlexFlow
-            | PropertyId::ListStyle
-            | PropertyId::TextDecoration
-            | PropertyId::Outline
-            | PropertyId::Transition
-            | PropertyId::Animation
-            | PropertyId::GridTemplate
-            | PropertyId::Grid
-            | PropertyId::GridArea
-            | PropertyId::GridColumn
-            | PropertyId::GridRow
-            | PropertyId::Gap
-            | PropertyId::Columns
-            | PropertyId::ColumnRule
-            | PropertyId::PlaceContent
-            | PropertyId::PlaceItems
-            | PropertyId::PlaceSelf
-            | PropertyId::Inset
-            | PropertyId::InsetBlock
-            | PropertyId::InsetInline
-            | PropertyId::MarginBlock
-            | PropertyId::MarginInline
-            | PropertyId::PaddingBlock
-            | PropertyId::PaddingInline
-            | PropertyId::ScrollPadding
-            | PropertyId::ScrollMargin
-            | PropertyId::ScrollPaddingBlock
-            | PropertyId::ScrollPaddingInline
-            | PropertyId::ScrollMarginBlock
-            | PropertyId::ScrollMarginInline
-            | PropertyId::OverscrollBehavior
-            | PropertyId::Overflow
-            | PropertyId::Container
-            | PropertyId::ContainIntrinsicSize
-    )
+    matches!(id, PropertyId::Transition | PropertyId::Animation)
+        || !super::property_defs::get(id).longhands.is_empty()
 }

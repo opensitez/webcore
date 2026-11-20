@@ -44,6 +44,8 @@ impl AlignmentProperty {
 pub enum AlignmentKeyword {
     Normal, Auto, Stretch, Start, End, SelfStart, SelfEnd, FlexStart, FlexEnd, Center,
     Left, Right, Baseline, LastBaseline, SpaceBetween, SpaceAround, SpaceEvenly, Legacy,
+    /// css-anchor-position-1 §4.4; `center` for boxes without a default anchor.
+    AnchorCenter,
 }
 
 impl AlignmentKeyword {
@@ -55,7 +57,7 @@ impl AlignmentKeyword {
             "center" => Self::Center, "left" => Self::Left, "right" => Self::Right,
             "baseline" => Self::Baseline, "space-between" => Self::SpaceBetween,
             "space-around" => Self::SpaceAround, "space-evenly" => Self::SpaceEvenly,
-            "legacy" => Self::Legacy, _ => return None,
+            "legacy" => Self::Legacy, "anchor-center" => Self::AnchorCenter, _ => return None,
         })
     }
 
@@ -68,6 +70,7 @@ impl AlignmentKeyword {
             Self::Baseline => "baseline", Self::LastBaseline => "last baseline",
             Self::SpaceBetween => "space-between", Self::SpaceAround => "space-around",
             Self::SpaceEvenly => "space-evenly", Self::Legacy => "legacy",
+            Self::AnchorCenter => "anchor-center",
         }
     }
 }
@@ -125,7 +128,13 @@ fn positional(property: AlignmentProperty, keyword: AlignmentKeyword) -> bool {
     matches!(keyword, Start | End | Center | FlexStart | FlexEnd)
         || !property.content() && matches!(keyword, SelfStart | SelfEnd)
         || property.inline() && matches!(keyword, Left | Right)
-        || property.self_alignment() && keyword == Normal
+        || property.self_alignment() && matches!(keyword, Normal | AnchorCenter)
+}
+
+/// Whether `property` (a self-alignment property) is `anchor-center`.
+pub(crate) fn is_anchor_center(style: &ComputedStyle, property: AlignmentProperty) -> bool {
+    style.rare().box_alignment.as_ref().and_then(|values| values[property.index()])
+        .is_some_and(|value| value.keyword == AlignmentKeyword::AnchorCenter)
 }
 
 fn component(property: AlignmentProperty, words: &[&str]) -> Option<AlignmentValue> {
@@ -213,15 +222,89 @@ pub(crate) fn apply(style: &mut ComputedStyle, declaration: AlignmentDeclaration
     if let Some((property, value)) = declaration.second { apply_value(style, property, value); }
 }
 
+/// Whether `property` holds a writing-mode-relative `start`/`end`
+/// (`self-start`/`self-end`), which the enum stores as `flex-start`/`flex-end`.
+/// Flex layout must not flip those with a reversed axis (css-align-3 §5.1).
+pub(crate) fn writing_mode_edge(style: &ComputedStyle, property: AlignmentProperty) -> bool {
+    style.rare().box_alignment.as_ref().and_then(|values| values[property.index()])
+        .is_some_and(|value| matches!(value.keyword, AlignmentKeyword::Start | AlignmentKeyword::End
+            | AlignmentKeyword::SelfStart | AlignmentKeyword::SelfEnd))
+}
+
+/// Whether `property` holds the physical `left`/`right`, which the enum
+/// stores as `flex-start`/`flex-end` and a right-to-left axis must not flip.
+pub(crate) fn is_left_or_right(style: &ComputedStyle, property: AlignmentProperty) -> bool {
+    style.rare().box_alignment.as_ref().and_then(|values| values[property.index()])
+        .is_some_and(|value| matches!(value.keyword, AlignmentKeyword::Left | AlignmentKeyword::Right))
+}
+
+/// Whether `property` holds `self-start` or `self-end`.
+pub(crate) fn is_self_edge(style: &ComputedStyle, property: AlignmentProperty) -> bool {
+    style.rare().box_alignment.as_ref().and_then(|values| values[property.index()])
+        .is_some_and(|value| matches!(value.keyword, AlignmentKeyword::SelfStart | AlignmentKeyword::SelfEnd))
+}
+
+/// css-align-3 §5.1: resolve a `self-start`/`self-end` self-alignment of a
+/// grid item (its own `align-self`/`justify-self`, or the container's
+/// `align-items`/`justify-items` when that is `auto`) to the container's
+/// `start`/`end`, or to the opposite edge with `flip` (the item's start side
+/// in that axis is the container's end side). Returns whether `style` changed.
+pub(crate) fn resolve_self_edge(style: &mut ComputedStyle, container: &ComputedStyle,
+    property: AlignmentProperty, flip: bool) -> bool {
+    let items = match property {
+        AlignmentProperty::AlignSelf => AlignmentProperty::AlignItems,
+        AlignmentProperty::JustifySelf => AlignmentProperty::JustifyItems,
+        _ => return false,
+    };
+    let stored = |style: &ComputedStyle, property: AlignmentProperty| style.rare().box_alignment.as_ref()
+        .and_then(|values| values[property.index()])
+        .filter(|value| matches!(value.keyword, AlignmentKeyword::SelfStart | AlignmentKeyword::SelfEnd));
+    let auto = match property {
+        AlignmentProperty::AlignSelf => style.layout.align_self == crate::types::AlignSelf::Auto,
+        _ => style.layout.justify_self == crate::types::AlignSelf::Auto,
+    };
+    let Some(value) = stored(style, property).or_else(|| auto.then(|| stored(container, items)).flatten())
+        else { return false };
+    let end = (value.keyword == AlignmentKeyword::SelfEnd) != flip;
+    let keyword = if end { AlignmentKeyword::End } else { AlignmentKeyword::Start };
+    apply_value(style, property, AlignmentValue { keyword, legacy: false, implicit_legacy: false, ..value });
+    true
+}
+
+/// `property`'s computed value with its exact keyword (`start`, `self-end`,
+/// `left`, ... which the layout enums fold into `flex-start`/`flex-end`).
+pub(crate) fn value_of(style: &ComputedStyle, property: AlignmentProperty) -> AlignmentValue {
+    style.rare().box_alignment.as_ref().and_then(|values| values[property.index()])
+        .unwrap_or_else(|| canonical_value(style, property))
+}
+
+/// Whether `property` computes to `normal` (or a bare `legacy`, which
+/// behaves as `normal` outside block containers).
+pub(crate) fn is_normal(style: &ComputedStyle, property: AlignmentProperty) -> bool {
+    let value = style.rare().box_alignment.as_ref().and_then(|values| values[property.index()])
+        .unwrap_or_else(|| canonical_value(style, property));
+    matches!(value.keyword, AlignmentKeyword::Normal | AlignmentKeyword::Legacy)
+}
+
 pub(crate) fn copy_metadata(destination: &mut ComputedStyle, source: &ComputedStyle, property: AlignmentProperty) {
     let bit = property.safety_bit();
-    destination.align_safety = (destination.align_safety & !bit) | (source.align_safety & bit);
+    destination.layout.align_safety = (destination.layout.align_safety & !bit) | (source.layout.align_safety & bit);
     set_metadata(destination, property, source.rare().box_alignment.as_ref().and_then(|values| values[property.index()]));
 }
 
 fn set_metadata(style: &mut ComputedStyle, property: AlignmentProperty, value: Option<AlignmentValue>) {
     let current = style.rare().box_alignment.as_ref().and_then(|values| values[property.index()]);
     if current == value { return; }
+    if property.self_alignment() {
+        let anchor_center = |value: Option<AlignmentValue>| value.is_some_and(|value| value.keyword == AlignmentKeyword::AnchorCenter);
+        let other = if property == AlignmentProperty::AlignSelf { AlignmentProperty::JustifySelf } else { AlignmentProperty::AlignSelf };
+        let marked = anchor_center(value) || is_anchor_center(style, other);
+        // A counted marker keeps the anchor-positioning walks enabled.
+        if marked != !style.rare().anchor_center.is_none() {
+            style.rare_mut().anchor_center = if marked { crate::types::AnchorText::new("anchor-center".to_owned()) }
+                else { crate::types::AnchorText::NONE };
+        }
+    }
     if let Some(value) = value {
         style.rare_mut().box_alignment.get_or_insert_with(|| Box::new([None; 6]))[property.index()] = Some(value);
     } else {
@@ -244,8 +327,8 @@ pub(crate) fn finalize(style: &mut ComputedStyle, parent: Option<&ComputedStyle>
     if let Some(value) = inherited {
         apply_value(style, property, AlignmentValue { implicit_legacy: true, ..value });
     } else {
-        style.justify_items = AlignItems::Stretch;
-        style.align_safety &= !property.safety_bit();
+        crate::set_if_changed!(style.layout.justify_items, AlignItems::Stretch);
+        crate::set_if_changed!(style.layout.align_safety, style.layout.align_safety & !property.safety_bit());
         set_metadata(style, property, None);
     }
 }
@@ -255,7 +338,7 @@ pub(crate) fn retained_heap_bytes(style: &ComputedStyle) -> usize {
 }
 
 pub(crate) fn clear_metadata(style: &mut ComputedStyle, property: AlignmentProperty) {
-    style.align_safety &= !property.safety_bit();
+    style.layout.align_safety &= !property.safety_bit();
     set_metadata(style, property, None);
 }
 
@@ -285,25 +368,59 @@ fn canonical_value(style: &ComputedStyle, property: AlignmentProperty) -> Alignm
         AlignSelf::FlexStart => FlexStart, AlignSelf::FlexEnd => FlexEnd,
         AlignSelf::Center => Center, AlignSelf::Baseline => Baseline, AlignSelf::LastBaseline => LastBaseline };
     let keyword = match property {
-        AlignmentProperty::AlignItems => items(style.align_items),
-        AlignmentProperty::JustifyItems => items(style.justify_items),
-        AlignmentProperty::AlignSelf => self_value(style.align_self),
-        AlignmentProperty::JustifySelf => self_value(style.justify_self),
-        AlignmentProperty::AlignContent => match style.align_content {
+        AlignmentProperty::AlignItems => items(style.layout.align_items),
+        AlignmentProperty::JustifyItems => items(style.layout.justify_items),
+        AlignmentProperty::AlignSelf => self_value(style.layout.align_self),
+        AlignmentProperty::JustifySelf => self_value(style.layout.justify_self),
+        AlignmentProperty::AlignContent => match style.layout.align_content {
             AlignContent::Stretch => Normal, AlignContent::FlexStart => FlexStart,
             AlignContent::FlexEnd => FlexEnd, AlignContent::Center => Center,
             AlignContent::SpaceBetween => SpaceBetween, AlignContent::SpaceAround => SpaceAround,
             AlignContent::SpaceEvenly => SpaceEvenly,
         },
-        AlignmentProperty::JustifyContent => match style.justify_content {
+        AlignmentProperty::JustifyContent => match style.layout.justify_content {
             JustifyContent::Normal => Normal, JustifyContent::FlexStart => FlexStart,
             JustifyContent::FlexEnd => FlexEnd, JustifyContent::Center => Center,
             JustifyContent::SpaceBetween => SpaceBetween, JustifyContent::SpaceAround => SpaceAround,
             JustifyContent::SpaceEvenly => SpaceEvenly, JustifyContent::Left => Left, JustifyContent::Right => Right,
         },
     };
-    AlignmentValue { safety: if style.align_safety & property.safety_bit() != 0 { AlignmentSafety::Safe }
+    AlignmentValue { safety: if style.layout.align_safety & property.safety_bit() != 0 { AlignmentSafety::Safe }
         else { AlignmentSafety::Unspecified }, ..AlignmentValue::plain(keyword) }
+}
+
+/// Swap the inline-axis (`justify-*`) and block-axis (`align-*`)
+/// alignment of `style`, for grid layout of a vertical container as its
+/// transposed physical grid (`layout::grid`). `left`/`right` become
+/// `start`/`end`, or `end`/`start` with `left_is_end` (the grid lays out a
+/// bottom-to-top line top to bottom and mirrors it).
+///
+/// `container` swaps the `*-content` and `*-items` pairs, `self_pair` the
+/// `*-self` pair: a grid item's self alignment follows its parent's axes,
+/// its own content and items alignment its own.
+pub(crate) fn transpose_axes_of(style: &mut ComputedStyle, left_is_end: bool, container: bool, self_pair: bool) {
+    use AlignmentProperty::*;
+    let (left, right) = if left_is_end { (AlignmentKeyword::End, AlignmentKeyword::Start) }
+        else { (AlignmentKeyword::Start, AlignmentKeyword::End) };
+    let current = |style: &ComputedStyle, property: AlignmentProperty| {
+        let value = style.rare().box_alignment.as_ref().and_then(|values| values[property.index()])
+            .unwrap_or_else(|| canonical_value(style, property));
+        let keyword = match value.keyword {
+            AlignmentKeyword::Left => left,
+            AlignmentKeyword::Right => right,
+            AlignmentKeyword::Legacy => AlignmentKeyword::Normal,
+            keyword => keyword,
+        };
+        AlignmentValue { keyword, legacy: false, implicit_legacy: false, ..value }
+    };
+    let pairs = [(AlignContent, JustifyContent), (AlignItems, JustifyItems), (AlignSelf, JustifySelf)];
+    let values = pairs.map(|(block, inline)| (current(style, block), current(style, inline)));
+    for ((block, inline), (block_value, inline_value)) in pairs.into_iter().zip(values) {
+        let wanted = if block == AlignSelf { self_pair } else { container };
+        if !wanted { continue; }
+        apply_value(style, block, inline_value);
+        apply_value(style, inline, block_value);
+    }
 }
 
 pub(crate) fn apply_value(style: &mut ComputedStyle, property: AlignmentProperty, value: AlignmentValue) {
@@ -311,27 +428,27 @@ pub(crate) fn apply_value(style: &mut ComputedStyle, property: AlignmentProperty
     let items = match value.keyword {
         Start | SelfStart | FlexStart | Left => AlignItems::FlexStart,
         End | SelfEnd | FlexEnd | Right => AlignItems::FlexEnd,
-        Center => AlignItems::Center, Baseline => AlignItems::Baseline,
+        Center | AnchorCenter => AlignItems::Center, Baseline => AlignItems::Baseline,
         LastBaseline => AlignItems::LastBaseline, _ => AlignItems::Stretch,
     };
     let self_value = match value.keyword {
         Auto => AlignSelf::Auto, Start | SelfStart | FlexStart | Left => AlignSelf::FlexStart,
         End | SelfEnd | FlexEnd | Right => AlignSelf::FlexEnd,
-        Center => AlignSelf::Center, Baseline => AlignSelf::Baseline,
+        Center | AnchorCenter => AlignSelf::Center, Baseline => AlignSelf::Baseline,
         LastBaseline => AlignSelf::LastBaseline, _ => AlignSelf::Stretch,
     };
     match property {
-        AlignmentProperty::AlignItems => style.align_items = items,
-        AlignmentProperty::JustifyItems => style.justify_items = items,
-        AlignmentProperty::AlignSelf => style.align_self = self_value,
-        AlignmentProperty::JustifySelf => style.justify_self = self_value,
-        AlignmentProperty::AlignContent => style.align_content = match value.keyword {
+        AlignmentProperty::AlignItems => style.layout.align_items = items,
+        AlignmentProperty::JustifyItems => style.layout.justify_items = items,
+        AlignmentProperty::AlignSelf => style.layout.align_self = self_value,
+        AlignmentProperty::JustifySelf => style.layout.justify_self = self_value,
+        AlignmentProperty::AlignContent => style.layout.align_content = match value.keyword {
             Start | FlexStart | Baseline | LastBaseline => AlignContent::FlexStart,
             End | FlexEnd => AlignContent::FlexEnd, Center => AlignContent::Center,
             SpaceBetween => AlignContent::SpaceBetween, SpaceAround => AlignContent::SpaceAround,
             SpaceEvenly => AlignContent::SpaceEvenly, _ => AlignContent::Stretch,
         },
-        AlignmentProperty::JustifyContent => style.justify_content = match value.keyword {
+        AlignmentProperty::JustifyContent => style.layout.justify_content = match value.keyword {
             Start | FlexStart => JustifyContent::FlexStart, End | FlexEnd => JustifyContent::FlexEnd,
             Center => JustifyContent::Center, Left => JustifyContent::Left, Right => JustifyContent::Right,
             SpaceBetween => JustifyContent::SpaceBetween, SpaceAround => JustifyContent::SpaceAround,
@@ -339,7 +456,7 @@ pub(crate) fn apply_value(style: &mut ComputedStyle, property: AlignmentProperty
         },
     }
     let bit = property.safety_bit();
-    style.align_safety = (style.align_safety & !bit)
+    style.layout.align_safety = (style.layout.align_safety & !bit)
         | if value.safety == AlignmentSafety::Safe { bit } else { 0 };
     let recoverable = value == AlignmentValue::initial(property)
         || property != AlignmentProperty::JustifyItems && value == canonical_value(style, property);
@@ -411,7 +528,7 @@ mod tests {
                 assert!(matches!(value, crate::types::CssValue::BoxAlignment(_)));
                 super::super::apply_css_value(&mut compiled, id, &value);
                 assert_eq!(raw, compiled, "{name}: {source}");
-                assert_eq!(raw.align_safety & bit != 0, source.starts_with("safe "));
+                assert_eq!(raw.layout.align_safety & bit != 0, source.starts_with("safe "));
             }
             let before = raw.clone();
             super::super::apply_property(&mut raw, name, "safe stretch");
@@ -422,7 +539,7 @@ mod tests {
         let before = style.clone();
         super::super::apply_property(&mut style, "place-items", "center safe stretch");
         assert_eq!(style, before);
-        assert_eq!((style.align_items, style.justify_items), (AlignItems::Center, AlignItems::Center));
+        assert_eq!((style.layout.align_items, style.layout.justify_items), (AlignItems::Center, AlignItems::Center));
     }
 
     #[test]
@@ -602,7 +719,7 @@ mod tests {
         let style = doc.get_computed_style(doc.get_element_by_id("reset").unwrap()).unwrap();
         assert_eq!(computed_value(style, PropertyId::AlignItems).as_deref(), Some("normal"));
         assert_eq!(computed_value(style, PropertyId::JustifyItems).as_deref(), Some("normal"));
-        assert_eq!(style.align_safety & (AlignmentProperty::AlignItems.safety_bit()
+        assert_eq!(style.layout.align_safety & (AlignmentProperty::AlignItems.safety_bit()
             | AlignmentProperty::JustifyItems.safety_bit()), 0);
     }
 }

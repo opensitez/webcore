@@ -760,17 +760,17 @@ fn parse_linear_points(inner: &str) -> Option<Vec<LinearEasingPoint>> {
 
 /// Extract unconditional root custom properties for stylesheet-level consumers.
 /// Selector-qualified properties remain in the cascade and apply only when matched.
-pub(crate) fn extract_root_variables_cleaned(css: &str, vars: &mut HashMap<String, String>) {
+pub(crate) fn extract_root_variables_cleaned(css: &str, vars: &mut crate::types::var_map::VarMap) {
     extract_root_variables_inner(css, vars);
 }
 
-fn extract_root_variables_inner(css: &str, vars: &mut HashMap<String, String>) {
+fn extract_root_variables_inner(css: &str, vars: &mut crate::types::var_map::VarMap) {
     extract_root_variables_vp(css, vars, 0.0, 0.0);
 }
 
 pub(crate) fn extract_root_variables_vp(
     css: &str,
-    vars: &mut HashMap<String, String>,
+    vars: &mut crate::types::var_map::VarMap,
     vw: f32,
     vh: f32,
 ) {

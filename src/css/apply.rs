@@ -56,6 +56,19 @@ pub fn apply_css_value(
         return;
     }
     use crate::types::CssValue;
+    // A later value replaces an earlier `inherit` of a `@position-try`
+    // property (`RareStyle::position_try_inherits`); one test when unset.
+    if !matches!(value, CssValue::Inherit | CssValue::Revert | CssValue::RevertLayer | CssValue::RevertRule)
+        && let Some(rare) = style.rare.as_deref_mut() && rare.position_try_inherits != 0 {
+        rare.position_try_inherits &= !super::anchor::try_inherit_bit(id);
+    }
+    if !matches!(value, CssValue::Raw(_) | CssValue::Revert | CssValue::RevertLayer | CssValue::RevertRule) {
+        super::forced_colors::clear_system_color(style, id);
+    }
+    if let CssValue::PreparedGridPlacement(value) = value {
+        super::grid_parse::apply_prepared_grid_placement(style, value);
+        return;
+    }
     if let CssValue::TextDecoration(parsed) = value {
         property_defs::apply_prepared_text_decoration(style, parsed);
         return;
@@ -77,7 +90,7 @@ pub fn apply_css_value(
         CssValue::Unset if properties::is_inherited(id) => {
             note_local_inherited_property(style, id, false)
         }
-        CssValue::Raw(_) | CssValue::Revert | CssValue::RevertLayer => {}
+        CssValue::Raw(_) | CssValue::Revert | CssValue::RevertLayer | CssValue::RevertRule => {}
         _ => note_local_inherited_property(style, id, true),
     }
     match value {
@@ -95,6 +108,7 @@ pub fn apply_css_value(
         CssValue::Initial | CssValue::Unset => {
             note_current_color(style, id, "");
             reset_to_initial(style, id);
+            mark_declared_transform(style, id);
             super::fill_stroke::mark_explicit(style, id);
             if matches!(id, properties::PropertyId::StrokeDasharray | properties::PropertyId::StrokeDashoffset) {
                 note_specified_svg_paint(style, id);
@@ -102,7 +116,8 @@ pub fn apply_css_value(
             return;
         }
         // These need cascade origin/layer context; handled by the cascade.
-        CssValue::Revert | CssValue::RevertLayer => return,
+        // `revert-rule` leaves the earlier rules' value (css-cascade-6 §7.4).
+        CssValue::Revert | CssValue::RevertLayer | CssValue::RevertRule => return,
         _ => note_specified_svg_paint(style, id),
     }
     match value {
@@ -110,7 +125,8 @@ pub fn apply_css_value(
         | CssValue::Unset
         | CssValue::Initial
         | CssValue::Revert
-        | CssValue::RevertLayer => {}
+        | CssValue::RevertLayer
+        | CssValue::RevertRule => {}
         CssValue::Length(l) => {
             if id == properties::PropertyId::StrokeDashoffset {
                 style.rare_mut().svg_stroke_dashoffset = Some(l.clone());
@@ -145,8 +161,8 @@ pub fn apply_css_value(
                     style.rare_mut().perspective_origin = Some(pair.clone());
                 }
                 properties::PropertyId::ObjectPosition => {
-                    style.object_position_x = pair[0].clone();
-                    style.object_position_y = pair[1].clone();
+                    crate::set_if_changed!(style.box_.object_position_x, pair[0].clone());
+                    crate::set_if_changed!(style.box_.object_position_y, pair[1].clone());
                 }
                 properties::PropertyId::BorderSpacing => {
                     property_defs::set_border_spacing(style, pair.as_ref().clone());
@@ -157,6 +173,7 @@ pub fn apply_css_value(
         }
         CssValue::PreparedPaint(_) => unreachable!("prepared paint is applied before generic dispatch"),
         CssValue::PreparedGridTemplate(_) => unreachable!("prepared grid is applied before generic dispatch"),
+        CssValue::PreparedGridPlacement(_) => unreachable!("prepared placement is applied before generic dispatch"),
         CssValue::BoxAlignment(_) => unreachable!("checked alignment is applied before generic dispatch"),
         CssValue::TextDecoration(_) => unreachable!("checked decoration is applied before generic dispatch"),
         CssValue::TextDecorationThicknessFromFont => {
@@ -197,101 +214,137 @@ pub fn apply_css_value(
         }
         // ── Keyword values — direct assignment, no parsing ──
         CssValue::Display(d) => {
-            style.display = *d;
-            style.normal_flow_display = None;
+            crate::set_if_changed!(style.box_.display, *d);
+            crate::set_if_changed!(style.box_.normal_flow_display, None);
+            crate::set_if_changed!(style.box_.list_item, false);
+            crate::set_if_changed!(style.box_.block_ruby, false);
+            crate::set_if_changed!(style.box_.grid_lanes, false);
+            crate::set_if_changed!(style.box_.ruby_part, crate::types::RubyPart::None);
+            crate::set_if_changed!(style.box_.webkit_box, false);
+            super::property_defs::set_layout_name(style, 0);
             return;
         }
         CssValue::Position(p) => {
-            style.position = *p;
+            crate::set_if_changed!(style.box_.position, *p);
             return;
         }
         CssValue::Float(f) => {
-            style.float = *f;
+            crate::set_if_changed!(style.box_.float, *f);
             return;
         }
         CssValue::Clear(c) => {
-            style.clear = *c;
+            crate::set_if_changed!(style.box_.clear, *c);
             return;
         }
         CssValue::BoxSizing(b) => {
-            style.box_sizing = *b;
+            crate::set_if_changed!(style.box_.box_sizing, *b);
             return;
         }
         CssValue::Overflow(o) => {
             use properties::PropertyId::*;
             match id {
-                OverflowX => style.overflow_x = *o,
-                OverflowY => style.overflow_y = *o,
+                OverflowX => crate::set_if_changed!(style.box_.overflow_x, *o),
+                OverflowY => crate::set_if_changed!(style.box_.overflow_y, *o),
                 _ => {
-                    style.overflow_x = *o;
-                    style.overflow_y = *o;
+                    crate::set_if_changed!(style.box_.overflow_x, *o);
+                    crate::set_if_changed!(style.box_.overflow_y, *o);
                 }
             }
             return;
         }
         CssValue::Visible(v) => {
-            style.visibility = *v;
+            crate::set_if_changed!(style.text.visibility, *v);
+            crate::set_if_changed!(style.text.visibility_collapse, false);
             return;
         }
         CssValue::TextAlign(a) => {
-            style.text_align = *a;
+            crate::set_if_changed!(style.text.text_align, *a);
+            crate::set_if_changed!(style.text.text_align_legacy, false);
             return;
         }
         CssValue::TextTransform(t) => {
-            style.text_transform = *t;
+            crate::set_if_changed!(style.text.text_transform, *t);
+            crate::set_if_changed!(style.text.text_transform_extra, 0);
             return;
         }
         CssValue::WhiteSpace(w) => {
-            style.white_space = *w;
+            crate::set_if_changed!(style.text.white_space, *w);
+            return;
+        }
+        CssValue::WhiteSpaceCollapse(value) => {
+            style.text.white_space.collapse = *value;
+            return;
+        }
+        CssValue::TextWrapMode(value) => {
+            style.text.white_space.wrap_mode = *value;
+            return;
+        }
+        CssValue::TextWrapStyle(value) => {
+            crate::set_if_changed!(style.text.text_wrap_style, *value);
+            return;
+        }
+        CssValue::TextWrap(mode, value) => {
+            style.text.white_space.wrap_mode = *mode;
+            crate::set_if_changed!(style.text.text_wrap_style, *value);
             return;
         }
         CssValue::FontWeight(w) => {
-            style.font_weight = *w;
+            crate::set_if_changed!(style.font.font_weight, *w);
             return;
         }
         CssValue::FontStyle(s) => {
-            style.font_style = *s;
+            crate::set_if_changed!(style.font.font_style, *s);
+            crate::set_if_changed!(style.font.font_style_oblique_angle, None);
             return;
         }
         CssValue::FlexDirection(d) => {
-            style.flex_direction = *d;
+            crate::set_if_changed!(style.layout.flex_direction, *d);
             return;
         }
         CssValue::FlexWrap(w) => {
-            style.flex_wrap = *w;
+            crate::set_if_changed!(style.layout.flex_wrap, *w);
             return;
         }
         CssValue::AlignItems(a) => {
-            style.align_items = *a;
+            crate::set_if_changed!(style.layout.align_items, *a);
             super::box_alignment::clear_metadata(style, super::box_alignment::AlignmentProperty::AlignItems);
             return;
         }
         CssValue::AlignSelf(a) => {
-            style.align_self = *a;
+            crate::set_if_changed!(style.layout.align_self, *a);
             super::box_alignment::clear_metadata(style, super::box_alignment::AlignmentProperty::AlignSelf);
             return;
         }
         CssValue::AlignContent(a) => {
-            style.align_content = *a;
+            crate::set_if_changed!(style.layout.align_content, *a);
             super::box_alignment::clear_metadata(style, super::box_alignment::AlignmentProperty::AlignContent);
             return;
         }
         CssValue::JustifyContent(j) => {
-            style.justify_content = *j;
+            crate::set_if_changed!(style.layout.justify_content, *j);
             super::box_alignment::clear_metadata(style, super::box_alignment::AlignmentProperty::JustifyContent);
             return;
         }
         CssValue::ListStyleType(l) => {
-            style.list_style_type = *l;
-            style.custom_list_style_type.clear();
+            crate::set_if_changed!(style.text.list_style_type, *l);
+            style.text.custom_list_style_type.clear();
+            style.text.counter_style_scope = 0;
             return;
         }
         CssValue::ListStylePosition(l) => {
-            style.list_style_position = *l;
+            crate::set_if_changed!(style.text.list_style_position, *l);
             return;
         }
         CssValue::WordBreak(w) => {
-            style.word_break = *w;
+            crate::set_if_changed!(style.text.word_break, *w);
+            return;
+        }
+        CssValue::OverflowWrap(value) => {
+            crate::set_if_changed!(style.text.overflow_wrap, *value);
+            return;
+        }
+        CssValue::Hyphens(value) => {
+            crate::set_if_changed!(style.text.hyphens, *value);
             return;
         }
         CssValue::BorderStyle(bs) => {
@@ -323,15 +376,15 @@ pub fn apply_css_value(
                 return;
             }
             match id {
-                BorderTopStyle => style.border_top_style = s,
-                BorderRightStyle => style.border_right_style = s,
-                BorderBottomStyle => style.border_bottom_style = s,
-                BorderLeftStyle => style.border_left_style = s,
+                BorderTopStyle => crate::set_if_changed!(style.border.border_top_style, s),
+                BorderRightStyle => crate::set_if_changed!(style.border.border_right_style, s),
+                BorderBottomStyle => crate::set_if_changed!(style.border.border_bottom_style, s),
+                BorderLeftStyle => crate::set_if_changed!(style.border.border_left_style, s),
                 BorderStyle => {
-                    style.border_top_style = s;
-                    style.border_right_style = s;
-                    style.border_bottom_style = s;
-                    style.border_left_style = s;
+                    crate::set_if_changed!(style.border.border_top_style, s);
+                    crate::set_if_changed!(style.border.border_right_style, s);
+                    crate::set_if_changed!(style.border.border_bottom_style, s);
+                    crate::set_if_changed!(style.border.border_left_style, s);
                 }
                 _ => {}
             }
@@ -339,19 +392,19 @@ pub fn apply_css_value(
             return;
         }
         CssValue::VerticalAlign(v) => {
-            style.vertical_align = v.clone();
+            crate::set_if_changed!(style.box_.vertical_align, v.clone());
             return;
         }
         CssValue::TextDecorationLine(line) => {
-            style.text_decoration = *line;
+            crate::set_if_changed!(style.box_.text_decoration, *line);
             return;
         }
         CssValue::TextDecorationStyle(decoration_style) => {
-            style.text_decoration_style = *decoration_style;
+            crate::set_if_changed!(style.box_.text_decoration_style, *decoration_style);
             return;
         }
         CssValue::CaptionSide(side) => {
-            style.caption_side = *side;
+            crate::set_if_changed!(style.text.caption_side, *side);
             return;
         }
         CssValue::Content(value) => {
@@ -390,6 +443,105 @@ pub fn apply_css_value(
 ///
 /// A later declaration of the same property that is NOT `currentColor` clears
 /// the bit, so the cascade's winner is the one that decides.
+/// Records (or drops) a colour function holding `currentcolor` for the
+/// colour properties `id` sets; see `RareStyle::current_color_functions`.
+/// Any other value for those properties takes the entry back.
+pub(crate) fn note_current_color_function(style: &mut ComputedStyle, id: properties::PropertyId, value: &str) {
+    use crate::types::*;
+    use properties::PropertyId as P;
+    const B_ALL: u16 = CURRENT_COLOR_BORDER_TOP | CURRENT_COLOR_BORDER_RIGHT
+        | CURRENT_COLOR_BORDER_BOTTOM | CURRENT_COLOR_BORDER_LEFT;
+    let sides = [CURRENT_COLOR_BORDER_TOP, CURRENT_COLOR_BORDER_RIGHT, CURRENT_COLOR_BORDER_BOTTOM,
+        CURRENT_COLOR_BORDER_LEFT];
+    let (bits, shorthand) = match id {
+        P::BorderTopColor => (CURRENT_COLOR_BORDER_TOP, false),
+        P::BorderRightColor => (CURRENT_COLOR_BORDER_RIGHT, false),
+        P::BorderBottomColor => (CURRENT_COLOR_BORDER_BOTTOM, false),
+        P::BorderLeftColor => (CURRENT_COLOR_BORDER_LEFT, false),
+        P::BorderTop => (CURRENT_COLOR_BORDER_TOP, true),
+        P::BorderRight => (CURRENT_COLOR_BORDER_RIGHT, true),
+        P::BorderBottom => (CURRENT_COLOR_BORDER_BOTTOM, true),
+        P::BorderLeft => (CURRENT_COLOR_BORDER_LEFT, true),
+        P::Border | P::BorderColor => (B_ALL, true),
+        P::OutlineColor => (CURRENT_COLOR_OUTLINE, false),
+        P::Outline => (CURRENT_COLOR_OUTLINE, true),
+        P::BackgroundColor => (CURRENT_COLOR_BACKGROUND, false),
+        P::ColumnRuleColor | P::RuleColor => (CURRENT_COLOR_COLUMN_RULE, false),
+        P::ColumnRule => (CURRENT_COLOR_COLUMN_RULE, true),
+        _ => return,
+    };
+    let mut found: Vec<(u16, &str)> = Vec::new();
+    if value.to_ascii_lowercase().contains("currentcolor") {
+        if id == P::BorderColor {
+            let parts = super::syntax::split_component_tokens(value);
+            let indices: &[usize] = match parts.len() {
+                1 => &[0, 0, 0, 0],
+                2 => &[0, 1, 0, 1],
+                3 => &[0, 1, 2, 1],
+                4 => &[0, 1, 2, 3],
+                _ => &[],
+            };
+            for (&index, &bit) in indices.iter().zip(&sides) {
+                if super::value_parse::is_current_color_function(parts[index]) {
+                    found.push((bit, parts[index]));
+                }
+            }
+        } else if shorthand {
+            if let Some(part) = super::syntax::split_component_values(value).into_iter()
+                .find(|part| super::value_parse::is_current_color_function(part))
+            {
+                for &bit in &sides { if bits & bit != 0 { found.push((bit, part)); } }
+                if bits & (CURRENT_COLOR_OUTLINE | CURRENT_COLOR_COLUMN_RULE) != 0 { found.push((bits, part)); }
+            }
+        } else if super::value_parse::is_current_color_function(value.trim()) {
+            found.push((bits, value.trim()));
+        }
+    }
+    if found.is_empty() && !style.rare().current_color_functions.iter().any(|(bit, _)| bits & bit != 0) {
+        return;
+    }
+    let entries = &mut style.rare_mut().current_color_functions;
+    entries.retain(|(bit, _)| bits & bit == 0);
+    entries.extend(found.into_iter().map(|(bit, part)| (bit, Box::from(part))));
+}
+
+/// `inherit` of a colour property whose parent value is a colour function
+/// holding `currentcolor`: the function itself inherits (css-color-5), to
+/// be resolved against this element's `color`.
+pub(crate) fn copy_current_color_function(d: &mut ComputedStyle, s: &ComputedStyle, bit: u16) {
+    let from = s.rare().current_color_functions.iter().find(|(own, _)| *own == bit).map(|(_, f)| f.clone());
+    if from.is_none() && !d.rare().current_color_functions.iter().any(|(own, _)| *own == bit) {
+        return;
+    }
+    let entries = &mut d.rare_mut().current_color_functions;
+    entries.retain(|(own, _)| *own != bit);
+    entries.extend(from.map(|function| (bit, function)));
+}
+
+fn resolve_current_color_functions(style: &mut ComputedStyle) {
+    use crate::types::*;
+    if style.rare().current_color_functions.is_empty() {
+        return;
+    }
+    let c = style.text.color;
+    let resolved: Vec<(u16, Color)> = style.rare().current_color_functions.iter()
+        .filter_map(|(bit, function)| super::value_parse::parse_color_with_current_color(function, c)
+            .map(|color| (*bit, color)))
+        .collect();
+    for (bit, color) in resolved {
+        match bit {
+            CURRENT_COLOR_BORDER_TOP => crate::set_if_changed!(style.border.border_top_color, color),
+            CURRENT_COLOR_BORDER_RIGHT => crate::set_if_changed!(style.border.border_right_color, color),
+            CURRENT_COLOR_BORDER_BOTTOM => crate::set_if_changed!(style.border.border_bottom_color, color),
+            CURRENT_COLOR_BORDER_LEFT => crate::set_if_changed!(style.border.border_left_color, color),
+            CURRENT_COLOR_OUTLINE => crate::set_if_changed!(style.border.outline_color, color),
+            CURRENT_COLOR_BACKGROUND => crate::set_if_changed!(style.background.background_color, color),
+            CURRENT_COLOR_COLUMN_RULE => crate::set_if_changed!(style.layout.column_rule_color, color),
+            _ => {}
+        }
+    }
+}
+
 pub(crate) fn note_current_color(
     style: &mut ComputedStyle,
     id: properties::PropertyId,
@@ -401,6 +553,7 @@ pub(crate) fn note_current_color(
         | CURRENT_COLOR_BORDER_RIGHT
         | CURRENT_COLOR_BORDER_BOTTOM
         | CURRENT_COLOR_BORDER_LEFT;
+    note_current_color_function(style, id, value);
     if id == P::BorderColor {
         // Expand currentColor ownership with the same TRBL mapping as the
         // color values. One currentColor component must not overwrite an
@@ -425,7 +578,22 @@ pub(crate) fn note_current_color(
             }
         }
         let previous = style.rare().current_color_props;
-        let next = (previous & !B_ALL) | pending;
+        let next = previous & !B_ALL;
+        style.border.box_current_color_props = (style.border.box_current_color_props & !B_ALL) | pending;
+        if next != previous { style.rare_mut().current_color_props = next; }
+        return;
+    }
+    if id == P::ScrollbarColor {
+        // `scrollbar-color: <thumb> <track>`; each may be `currentColor`.
+        const BOTH: u16 = CURRENT_COLOR_SCROLLBAR_THUMB | CURRENT_COLOR_SCROLLBAR_TRACK;
+        let tokens = super::syntax::split_component_values(value);
+        let mut bits = 0;
+        if tokens.len() == 2 {
+            if super::syntax::keyword_eq(&tokens[0], "currentcolor") { bits |= CURRENT_COLOR_SCROLLBAR_THUMB; }
+            if super::syntax::keyword_eq(&tokens[1], "currentcolor") { bits |= CURRENT_COLOR_SCROLLBAR_TRACK; }
+        }
+        let previous = style.rare().current_color_props;
+        let next = (previous & !BOTH) | bits;
         if next != previous { style.rare_mut().current_color_props = next; }
         return;
     }
@@ -438,10 +606,14 @@ pub(crate) fn note_current_color(
         P::OutlineColor | P::Outline => CURRENT_COLOR_OUTLINE,
         P::BackgroundColor | P::Background => CURRENT_COLOR_BACKGROUND,
         P::TextDecorationColor | P::TextDecoration => CURRENT_COLOR_TEXT_DECOR,
-        P::CaretColor => CURRENT_COLOR_CARET,
+        // `caret-color` keeps its keyword in `TextGroup::caret_current_color`
+        // (it inherits as `currentcolor`), so it needs no transient bit.
         P::Fill => CURRENT_COLOR_SVG_FILL,
         P::Stroke => CURRENT_COLOR_SVG_STROKE,
         P::FloodColor => CURRENT_COLOR_SVG_FLOOD,
+        P::StopColor => CURRENT_COLOR_SVG_STOP,
+        P::LightingColor => CURRENT_COLOR_SVG_LIGHTING,
+        P::ColumnRule | P::ColumnRuleColor | P::RuleColor => CURRENT_COLOR_COLUMN_RULE,
         _ => return,
     };
     // A shorthand carries the colour as one component among several, so every
@@ -449,7 +621,7 @@ pub(crate) fn note_current_color(
     // (`linear-gradient(currentColor,red)`) is not one: only a whole token is.
     let shorthand = matches!(
         id,
-        P::Border | P::BorderTop | P::BorderRight | P::BorderBottom | P::BorderLeft | P::Outline
+        P::Border | P::BorderTop | P::BorderRight | P::BorderBottom | P::BorderLeft | P::Outline | P::ColumnRule
     );
     let asks = if shorthand {
         let components = if id == P::Outline {
@@ -464,12 +636,24 @@ pub(crate) fn note_current_color(
     } else {
         super::syntax::split_component_values(value).iter()
             .any(|t| super::syntax::keyword_eq(t, "currentcolor"))
+            || (id == P::OutlineColor && super::syntax::keyword_eq(value.trim(), "auto"))
     };
+    if bit == CURRENT_COLOR_OUTLINE {
+        // `auto` is the initial colour, which an `outline` shorthand without
+        // a colour also sets (css-ui-4 §3.4).
+        let auto = asks && !super::syntax::split_component_values(value).iter()
+            .any(|t| super::syntax::keyword_eq(t, "currentcolor"));
+        crate::set_if_changed!(style.border.outline_color_auto, auto);
+    }
     if bit == CURRENT_COLOR_TEXT_DECOR && style.rare().text_decoration_current_color != asks {
         style.rare_mut().text_decoration_current_color = asks;
     }
-    if asks {
-        style.rare_mut().current_color_props |= bit;
+    let common = bit & INITIAL_BOX_CURRENT_COLOR;
+    let props = style.border.box_current_color_props;
+    crate::set_if_changed!(style.border.box_current_color_props, if asks { props | common } else { props & !common });
+    let transient = bit & !INITIAL_BOX_CURRENT_COLOR;
+    if asks && transient != 0 {
+        style.rare_mut().current_color_props |= transient;
     } else if style.rare().current_color_props & bit != 0 {
         style.rare_mut().current_color_props &= !bit;
     }
@@ -489,8 +673,7 @@ pub fn finalize_logical(style: &mut ComputedStyle) {
         return;
     }
     let decls = std::mem::take(&mut style.rare_mut().logical_declarations);
-    let wm = style.writing_mode;
-    let dir = style.direction;
+    let (wm, dir) = style.logical_property_axes();
     let i_start = inline_start_side(wm, dir);
     let i_end = opposite(i_start);
     let b_start = block_start_side(wm);
@@ -502,23 +685,26 @@ pub fn finalize_logical(style: &mut ComputedStyle) {
             LogicalDeclaration::ContainIntrinsicSize(axis, length, auto) => {
                 super::property_defs::set_contain_intrinsic_axis(style, axis, length, auto);
             }
+            LogicalDeclaration::CornerShape(slot, k) => {
+                super::corner_shape::apply_logical_shape(style, slot, k, wm, dir);
+            }
             LogicalDeclaration::Corner(slot, x, y) => match physical_corner(slot, wm, dir) {
                 LogicalCornerSlot::TopLeft => {
-                    style.border_top_left_radius = x;
-                    style.border_top_left_radius_y = y;
-                    style.border_radius = style.border_top_left_radius.clone();
+                    style.border.border_top_left_radius = x;
+                    style.border.border_top_left_radius_y = y;
+                    style.border.border_radius = style.border.border_top_left_radius.clone();
                 }
                 LogicalCornerSlot::TopRight => {
-                    style.border_top_right_radius = x;
-                    style.border_top_right_radius_y = y;
+                    style.border.border_top_right_radius = x;
+                    style.border.border_top_right_radius_y = y;
                 }
                 LogicalCornerSlot::BottomLeft => {
-                    style.border_bottom_left_radius = x;
-                    style.border_bottom_left_radius_y = y;
+                    style.border.border_bottom_left_radius = x;
+                    style.border.border_bottom_left_radius_y = y;
                 }
                 LogicalCornerSlot::BottomRight => {
-                    style.border_bottom_right_radius = x;
-                    style.border_bottom_right_radius_y = y;
+                    style.border.border_bottom_right_radius = x;
+                    style.border.border_bottom_right_radius_y = y;
                 }
                 _ => {}
             },
@@ -537,12 +723,12 @@ pub fn finalize_logical(style: &mut ComputedStyle) {
                     LogicalSlot::ScrollMarginBlockEnd => super::scroll_spacing::set(style, false, b_end, len),
                     LogicalSlot::ScrollMarginInlineStart => super::scroll_spacing::set(style, false, i_start, len),
                     LogicalSlot::ScrollMarginInlineEnd => super::scroll_spacing::set(style, false, i_end, len),
-                    LogicalSlot::WidthPhysical => style.width = len,
-                    LogicalSlot::HeightPhysical => style.height = len,
-                    LogicalSlot::MinWidthPhysical => style.min_width = len,
-                    LogicalSlot::MinHeightPhysical => style.min_height = len,
-                    LogicalSlot::MaxWidthPhysical => style.max_width = len,
-                    LogicalSlot::MaxHeightPhysical => style.max_height = len,
+                    LogicalSlot::WidthPhysical => style.box_.width = len,
+                    LogicalSlot::HeightPhysical => style.box_.height = len,
+                    LogicalSlot::MinWidthPhysical => style.box_.min_width = len,
+                    LogicalSlot::MinHeightPhysical => style.box_.min_height = len,
+                    LogicalSlot::MaxWidthPhysical => style.box_.max_width = len,
+                    LogicalSlot::MaxHeightPhysical => style.box_.max_height = len,
                     LogicalSlot::MarginInlineStart => set_margin(style, i_start, len),
                     LogicalSlot::MarginInlineEnd => set_margin(style, i_end, len),
                     LogicalSlot::MarginBlockStart => set_margin(style, b_start, len),
@@ -563,47 +749,57 @@ pub fn finalize_logical(style: &mut ComputedStyle) {
                     // horizontal; in a vertical writing mode it is the height.
                     LogicalSlot::InlineSize => {
                         if horizontal_inline {
-                            style.width = len
+                            style.box_.width = len
                         } else {
-                            style.height = len
+                            style.box_.height = len
                         }
                     }
                     LogicalSlot::BlockSize => {
                         if horizontal_inline {
-                            style.height = len
+                            style.box_.height = len
                         } else {
-                            style.width = len
+                            style.box_.width = len
                         }
                     }
                     LogicalSlot::MinInlineSize => {
                         if horizontal_inline {
-                            style.min_width = len
+                            style.box_.min_width = len
                         } else {
-                            style.min_height = len
+                            style.box_.min_height = len
                         }
                     }
                     LogicalSlot::MinBlockSize => {
                         if horizontal_inline {
-                            style.min_height = len
+                            style.box_.min_height = len
                         } else {
-                            style.min_width = len
+                            style.box_.min_width = len
                         }
                     }
                     LogicalSlot::MaxInlineSize => {
                         if horizontal_inline {
-                            style.max_width = len
+                            style.box_.max_width = len
                         } else {
-                            style.max_height = len
+                            style.box_.max_height = len
                         }
                     }
                     LogicalSlot::MaxBlockSize => {
                         if horizontal_inline {
-                            style.max_height = len
+                            style.box_.max_height = len
                         } else {
-                            style.max_width = len
+                            style.box_.max_width = len
                         }
                     }
                 }
+            }
+            LogicalDeclaration::OverflowClipMargin(slot, value) => {
+                let side = match slot {
+                    LogicalBorderSlot::Physical(side) => side,
+                    LogicalBorderSlot::InlineStart => i_start,
+                    LogicalBorderSlot::InlineEnd => i_end,
+                    LogicalBorderSlot::BlockStart => b_start,
+                    LogicalBorderSlot::BlockEnd => b_end,
+                };
+                super::overflow_clip::set_clip_margin_side(style, side, &value);
             }
             LogicalDeclaration::Border(decl) => {
                 let side = match decl.slot {
@@ -620,7 +816,8 @@ pub fn finalize_logical(style: &mut ComputedStyle) {
                     set_border_style(style, side, border_style);
                 }
                 if decl.current_color {
-                    set_border_color(style, side, style.color);
+                    set_border_color(style, side, style.text.color);
+                    style.border.box_current_color_props |= border_current_color_bit(side);
                 } else if let Some(color) = decl.color {
                     set_border_color(style, side, color);
                 }
@@ -667,35 +864,34 @@ pub(super) fn logical_border_from_style(
     slot: LogicalBorderSlot,
     aspect: BorderAspect,
 ) -> LogicalBorderValue {
+    let (wm, dir) = style.logical_property_axes();
     let side = match slot {
         LogicalBorderSlot::Physical(side) => side,
-        LogicalBorderSlot::InlineStart => inline_start_side(style.writing_mode, style.direction),
-        LogicalBorderSlot::InlineEnd => {
-            opposite(inline_start_side(style.writing_mode, style.direction))
-        }
-        LogicalBorderSlot::BlockStart => block_start_side(style.writing_mode),
-        LogicalBorderSlot::BlockEnd => opposite(block_start_side(style.writing_mode)),
+        LogicalBorderSlot::InlineStart => inline_start_side(wm, dir),
+        LogicalBorderSlot::InlineEnd => opposite(inline_start_side(wm, dir)),
+        LogicalBorderSlot::BlockStart => block_start_side(wm),
+        LogicalBorderSlot::BlockEnd => opposite(block_start_side(wm)),
     };
     let (width, border_style, color) = match side {
         PhysicalSide::Top => (
-            &style.border_top_width,
-            style.border_top_style,
-            style.border_top_color,
+            &style.border.border_top_width,
+            style.border.border_top_style,
+            style.border.border_top_color,
         ),
         PhysicalSide::Right => (
-            &style.border_right_width,
-            style.border_right_style,
-            style.border_right_color,
+            &style.border.border_right_width,
+            style.border.border_right_style,
+            style.border.border_right_color,
         ),
         PhysicalSide::Bottom => (
-            &style.border_bottom_width,
-            style.border_bottom_style,
-            style.border_bottom_color,
+            &style.border.border_bottom_width,
+            style.border.border_bottom_style,
+            style.border.border_bottom_color,
         ),
         PhysicalSide::Left => (
-            &style.border_left_width,
-            style.border_left_style,
-            style.border_left_color,
+            &style.border.border_left_width,
+            style.border.border_left_style,
+            style.border.border_left_color,
         ),
     };
     LogicalBorderValue {
@@ -703,93 +899,153 @@ pub(super) fn logical_border_from_style(
         width: matches!(aspect, BorderAspect::Width).then(|| width.clone()),
         style: matches!(aspect, BorderAspect::Style).then_some(border_style),
         color: matches!(aspect, BorderAspect::Color).then_some(color),
-        current_color: false,
+        current_color: matches!(aspect, BorderAspect::Color)
+            && style.border.box_current_color_props & border_current_color_bit(side) != 0,
     }
 }
 
+/// Without a containing block in hand, the element's own `direction` stands
+/// in for it; the cascade resolves first, with the parent's.
 pub fn finalize_logical_float_clear(style: &mut ComputedStyle) {
-    use crate::types::{Clear, Float, PhysicalSide};
+    let direction = style.text.direction;
+    resolve_logical_float_clear(style, direction);
+}
 
-    let inline_start = inline_start_side(style.writing_mode, style.direction);
-    let inline_end = opposite(inline_start);
-    style.float = match (style.float, inline_start, inline_end) {
-        (Float::InlineStart, PhysicalSide::Left, _) => Float::Left,
-        (Float::InlineStart, PhysicalSide::Right, _) => Float::Right,
-        (Float::InlineEnd, _, PhysicalSide::Left) => Float::Left,
-        (Float::InlineEnd, _, PhysicalSide::Right) => Float::Right,
-        (Float::InlineStart | Float::InlineEnd, _, _) => Float::None,
-        (other, _, _) => other,
+/// css-logical-1 §2.2: `inline-start`/`inline-end` name the containing
+/// block's inline-start/end side. `left`/`right` are line-relative in every
+/// writing mode (css-writing-modes-4 §6.3), and line-left is inline-start
+/// exactly when the direction is ltr, so the writing mode has no say here
+/// (Chrome: `float: inline-start` in a `vertical-rl; direction: rtl` box
+/// floats to the bottom, like `float: right`).
+pub(crate) fn resolve_logical_float_clear(style: &mut ComputedStyle, containing_direction: Direction) {
+    use crate::types::{Clear, Float};
+
+    let ltr = containing_direction != Direction::RTL;
+    let map_float = |float: Float| match float {
+        Float::InlineStart if ltr => Float::Left,
+        Float::InlineEnd if !ltr => Float::Left,
+        Float::InlineStart | Float::InlineEnd => Float::Right,
+        other => other,
     };
-    style.clear = match (style.clear, inline_start, inline_end) {
-        (Clear::InlineStart, PhysicalSide::Left, _) => Clear::Left,
-        (Clear::InlineStart, PhysicalSide::Right, _) => Clear::Right,
-        (Clear::InlineEnd, _, PhysicalSide::Left) => Clear::Left,
-        (Clear::InlineEnd, _, PhysicalSide::Right) => Clear::Right,
-        (Clear::InlineStart | Clear::InlineEnd, _, _) => Clear::None,
-        (other, _, _) => other,
+    let map_clear = |clear: Clear| match clear {
+        Clear::InlineStart if ltr => Clear::Left,
+        Clear::InlineEnd if !ltr => Clear::Left,
+        Clear::InlineStart | Clear::InlineEnd => Clear::Right,
+        other => other,
     };
+    // The computed value keeps the logical keyword (Chrome 154 too). A
+    // second resolution sees the mapped side; the keyword stays while it
+    // still maps there.
+    let specified_float = if map_float(style.box_.specified_float) == style.box_.float {
+        style.box_.specified_float
+    } else { style.box_.float };
+    let specified_clear = if map_clear(style.box_.specified_clear) == style.box_.clear {
+        style.box_.specified_clear
+    } else { style.box_.clear };
+    crate::set_if_changed!(style.box_.specified_float, specified_float);
+    crate::set_if_changed!(style.box_.specified_clear, specified_clear);
+    crate::set_if_changed!(style.box_.float, map_float(style.box_.float));
+    crate::set_if_changed!(style.box_.clear, map_clear(style.box_.clear));
 }
 
 fn set_margin(s: &mut ComputedStyle, side: crate::types::PhysicalSide, l: CssLength) {
     use crate::types::PhysicalSide as P;
     match side {
-        P::Top => s.margin_top = l,
-        P::Right => s.margin_right = l,
-        P::Bottom => s.margin_bottom = l,
-        P::Left => s.margin_left = l,
+        P::Top => s.spacing.margin_top = l,
+        P::Right => s.spacing.margin_right = l,
+        P::Bottom => s.spacing.margin_bottom = l,
+        P::Left => s.spacing.margin_left = l,
     }
 }
 fn set_padding(s: &mut ComputedStyle, side: crate::types::PhysicalSide, l: CssLength) {
     use crate::types::PhysicalSide as P;
     match side {
-        P::Top => s.padding_top = l,
-        P::Right => s.padding_right = l,
-        P::Bottom => s.padding_bottom = l,
-        P::Left => s.padding_left = l,
+        P::Top => s.spacing.padding_top = l,
+        P::Right => s.spacing.padding_right = l,
+        P::Bottom => s.spacing.padding_bottom = l,
+        P::Left => s.spacing.padding_left = l,
     }
 }
 fn set_inset(s: &mut ComputedStyle, side: crate::types::PhysicalSide, l: CssLength) {
     use crate::types::PhysicalSide as P;
     match side {
-        P::Top => s.top = l,
-        P::Right => s.right = l,
-        P::Bottom => s.bottom = l,
-        P::Left => s.left = l,
+        P::Top => s.box_.top = l,
+        P::Right => s.box_.right = l,
+        P::Bottom => s.box_.bottom = l,
+        P::Left => s.box_.left = l,
     }
 }
 fn set_border_width(s: &mut ComputedStyle, side: crate::types::PhysicalSide, l: CssLength) {
     use crate::types::PhysicalSide as P;
     match side {
-        P::Top => s.border_top_width = l,
-        P::Right => s.border_right_width = l,
-        P::Bottom => s.border_bottom_width = l,
-        P::Left => s.border_left_width = l,
+        P::Top => s.border.border_top_width = l,
+        P::Right => s.border.border_right_width = l,
+        P::Bottom => s.border.border_bottom_width = l,
+        P::Left => s.border.border_left_width = l,
     }
 }
 fn set_border_style(s: &mut ComputedStyle, side: crate::types::PhysicalSide, v: BorderStyle) {
     use crate::types::PhysicalSide as P;
     match side {
-        P::Top => s.border_top_style = v,
-        P::Right => s.border_right_style = v,
-        P::Bottom => s.border_bottom_style = v,
-        P::Left => s.border_left_style = v,
+        P::Top => s.border.border_top_style = v,
+        P::Right => s.border.border_right_style = v,
+        P::Bottom => s.border.border_bottom_style = v,
+        P::Left => s.border.border_left_style = v,
     }
 }
 fn set_border_color(s: &mut ComputedStyle, side: crate::types::PhysicalSide, c: Color) {
+    s.border.box_current_color_props &= !border_current_color_bit(side);
     use crate::types::PhysicalSide as P;
     match side {
-        P::Top => s.border_top_color = c,
-        P::Right => s.border_right_color = c,
-        P::Bottom => s.border_bottom_color = c,
-        P::Left => s.border_left_color = c,
+        P::Top => s.border.border_top_color = c,
+        P::Right => s.border.border_right_color = c,
+        P::Bottom => s.border.border_bottom_color = c,
+        P::Left => s.border.border_left_color = c,
+    }
+}
+
+fn border_current_color_bit(side: crate::types::PhysicalSide) -> u16 {
+    use crate::types::*;
+    match side {
+        PhysicalSide::Top => CURRENT_COLOR_BORDER_TOP,
+        PhysicalSide::Right => CURRENT_COLOR_BORDER_RIGHT,
+        PhysicalSide::Bottom => CURRENT_COLOR_BORDER_BOTTOM,
+        PhysicalSide::Left => CURRENT_COLOR_BORDER_LEFT,
     }
 }
 
 /// Copy the element's computed `color` into every property that asked for
 /// `currentColor`. Called once, after the whole cascade.
 pub fn finalize_current_color(style: &mut ComputedStyle) {
+    finalize_current_color_keywords(style);
+    resolve_current_color_functions(style);
+}
+
+fn finalize_current_color_keywords(style: &mut ComputedStyle) {
     use crate::types::*;
     let mask = style.rare().current_color_props;
+    let c = style.text.color;
+    let common = style.border.box_current_color_props;
+    if common & CURRENT_COLOR_BORDER_TOP != 0 { crate::set_if_changed!(style.border.border_top_color, c); }
+    if common & CURRENT_COLOR_BORDER_RIGHT != 0 { crate::set_if_changed!(style.border.border_right_color, c); }
+    if common & CURRENT_COLOR_BORDER_BOTTOM != 0 { crate::set_if_changed!(style.border.border_bottom_color, c); }
+    if common & CURRENT_COLOR_BORDER_LEFT != 0 { crate::set_if_changed!(style.border.border_left_color, c); }
+    if common & CURRENT_COLOR_COLUMN_RULE != 0 { crate::set_if_changed!(style.layout.column_rule_color, c); }
+    if common & CURRENT_COLOR_OUTLINE != 0 {
+        // css-ui-4 §3.4: `auto` on an `auto`-style outline takes the accent
+        // colour when one is set; otherwise both keywords are currentcolor.
+        let accent = if style.rare().accent_current_color { Some(c) } else { style.rare().accent_color };
+        let used = match accent {
+            Some(accent) if style.border.outline_color_auto && style.border.outline_auto => accent,
+            _ => c,
+        };
+        crate::set_if_changed!(style.border.outline_color, used);
+    }
+    // `None` already means currentcolor; only a copied (inherited) colour
+    // needs rebinding to this element's `color`.
+    if style.rare().text_decoration_current_color && style.box_.text_decoration_color.is_some() {
+        crate::set_if_changed!(style.box_.text_decoration_color, Some(c));
+    }
     let has_gradient_current_color = style
         .rare()
         .gradient_stops
@@ -800,48 +1056,52 @@ pub fn finalize_current_color(style: &mut ComputedStyle) {
             .additional_background_layers
             .iter()
             .any(|layer| layer.gradient_stops.iter().any(|stop| stop.current_color));
+    if style.text.caret_current_color && style.text.caret_color != Some(c) {
+        style.text.caret_color = Some(c);
+    }
+    if style.text.caret_text_current_color && style.text.caret_text_color != Some(c) {
+        style.text.caret_text_color = Some(c);
+    }
     if mask == 0 && !has_gradient_current_color && !style.rare().accent_current_color {
         return;
     }
-    let c = style.color;
     let rare = style.rare_mut();
     for stop in &mut rare.gradient_stops {
         if stop.current_color {
-            stop.color = c;
+            stop.color = stop.current_color_value(c);
             stop.current_color = false;
+            stop.resolved_current_color = true;
         }
     }
     for layer in &mut rare.additional_background_layers {
         for stop in &mut layer.gradient_stops {
             if stop.current_color {
-                stop.color = c;
+                stop.color = stop.current_color_value(c);
                 stop.current_color = false;
+                stop.resolved_current_color = true;
             }
         }
     }
     if mask & CURRENT_COLOR_BORDER_TOP != 0 {
-        style.border_top_color = c;
+        style.border.border_top_color = c;
     }
     if mask & CURRENT_COLOR_BORDER_RIGHT != 0 {
-        style.border_right_color = c;
+        style.border.border_right_color = c;
     }
     if mask & CURRENT_COLOR_BORDER_BOTTOM != 0 {
-        style.border_bottom_color = c;
+        style.border.border_bottom_color = c;
     }
     if mask & CURRENT_COLOR_BORDER_LEFT != 0 {
-        style.border_left_color = c;
-    }
-    if mask & CURRENT_COLOR_OUTLINE != 0 {
-        style.outline_color = c;
+        style.border.border_left_color = c;
     }
     if mask & CURRENT_COLOR_BACKGROUND != 0 {
-        style.background_color = c;
+        style.background.background_color = c;
     }
     if mask & CURRENT_COLOR_TEXT_DECOR != 0 {
-        style.text_decoration_color = Some(c);
+        style.box_.text_decoration_color = Some(c);
     }
     if mask & CURRENT_COLOR_CARET != 0 {
-        style.caret_color = Some(c);
+        style.text.caret_color = Some(c);
     }
     if mask & CURRENT_COLOR_SVG_FILL != 0 {
         style.svg_fill = Some(c);
@@ -852,12 +1112,29 @@ pub fn finalize_current_color(style: &mut ComputedStyle) {
     if mask & CURRENT_COLOR_SVG_FLOOD != 0 {
         style.rare_mut().svg_flood_color = c;
     }
+    if mask & CURRENT_COLOR_SVG_STOP != 0 {
+        style.rare_mut().svg_stop_color = c;
+    }
+    if mask & CURRENT_COLOR_SVG_LIGHTING != 0 {
+        style.rare_mut().svg_lighting_color = c;
+    }
     if style.rare().accent_current_color {
         style.rare_mut().accent_color = Some(c);
     }
+    if mask & CURRENT_COLOR_SCROLLBAR_THUMB != 0 {
+        style.scrollbar_thumb_color = Some(c);
+    }
+    if mask & CURRENT_COLOR_SCROLLBAR_TRACK != 0 {
+        style.scrollbar_track_color = Some(c);
+    }
     // The mask has done its job. Clearing it keeps it from riding along into a
-    // style that inherits from this one.
-    style.rare_mut().current_color_props = 0;
+    // style that inherits from this one. `scrollbar-color` is inherited and
+    // a `currentColor` component inherits as the keyword (css-color-4 §4.4),
+    // so its bits stay for `copy_scrollbar_color` to hand down.
+    let keep = mask & (CURRENT_COLOR_SCROLLBAR_THUMB | CURRENT_COLOR_SCROLLBAR_TRACK);
+    if style.rare().current_color_props != keep {
+        style.rare_mut().current_color_props = keep;
+    }
 }
 
 pub fn apply_property_by_id_str(
@@ -876,8 +1153,11 @@ pub fn apply_property_by_id_str(
         }
         return;
     }
-    let _color_context = super::value_parse::enter_color_scheme(&style.color_scheme, false);
+    let _color_context = super::value_parse::enter_color_scheme(&style.text.color_scheme, false);
     let v = super::rule::css_wide_keyword(value).unwrap_or_else(|| value.trim());
+    // css-cascade-6 §7.4: `revert-rule` acts as if the declaration were
+    // absent, so the value the earlier rules left stands.
+    if v == "revert-rule" { return; }
     if super::rule::css_wide_keyword(v).is_none() {
         use properties::PropertyId::*;
         let valid = match id {
@@ -886,6 +1166,12 @@ pub fn apply_property_by_id_str(
             TextDecorationStyle => Some(super::value_parse::parse_decoration_style(v).is_some()),
             TextDecorationColor => Some(super::syntax::keyword_eq(v, "currentcolor") || parse_color(v).is_some()),
             TextDecorationThickness => Some(super::value_parse::parse_decoration_thickness(v).is_some()),
+            TextDecorationInset => Some(super::value_parse::parse_text_decoration_inset(v).is_some()),
+            TextDecorationSkipSpaces => Some(super::property_defs::parse_text_decoration_skip_spaces(v).is_some()),
+            TextGroupAlign => Some(super::property_defs::parse_text_group_align(v).is_some()),
+            // Before any bookkeeping (`currentColor`, provenance) can react
+            // to a declaration that is about to be dropped.
+            _ if grammar_gated(id) => Some(declaration_grammar_memo(id, v)),
             _ => None,
         };
         if valid == Some(false) { return; }
@@ -906,7 +1192,7 @@ pub fn apply_property_by_id_str(
             note_local_inherited_property(style, id, false);
         } else if v.eq_ignore_ascii_case("initial")
             || (!matches!(id, properties::PropertyId::StrokeDasharray | properties::PropertyId::StrokeDashoffset)
-                && super::supports::declaration_grammar(id, v)) {
+                && declaration_grammar_memo(id, v)) {
             note_local_inherited_property(style, id, true);
         }
     }
@@ -948,7 +1234,9 @@ pub fn apply_property_by_id_str(
     }
     if !css_wide && id == properties::PropertyId::Outline {
         if let Some(components) = super::value_parse::parse_outline_components(v) {
-            property_defs::apply_outline_components(style, components);
+            note_current_color_function(style, id, v);
+            super::forced_colors::note_system_color(style, id, v);
+            property_defs::apply_outline_components(style, components, v);
         }
         return;
     }
@@ -956,6 +1244,11 @@ pub fn apply_property_by_id_str(
         return;
     }
     if !css_wide {
+        if matches!(id, properties::PropertyId::Fill | properties::PropertyId::Stroke
+            | properties::PropertyId::FillColor | properties::PropertyId::StrokeColor)
+        {
+            super::forced_colors::note_system_color(style, id, v);
+        }
         if super::fill_stroke::apply(style, id, v) { return; }
         match id {
             properties::PropertyId::StrokeDasharray => {
@@ -979,6 +1272,7 @@ pub fn apply_property_by_id_str(
     }
     note_specified_svg_paint(style, id);
     note_current_color(style, id, v);
+    super::forced_colors::note_system_color(style, id, v);
     // Same rule as the typed path above — see `apply_css_value`.
     if v.eq_ignore_ascii_case("unset") && properties::is_inherited(id) {
         super::fill_stroke::mark_explicit(style, id);
@@ -986,6 +1280,7 @@ pub fn apply_property_by_id_str(
     }
     if css_wide {
         reset_to_initial(style, id);
+        mark_declared_transform(style, id);
         if v.eq_ignore_ascii_case("initial") || v.eq_ignore_ascii_case("unset") {
             super::fill_stroke::mark_explicit(style, id);
         }
@@ -994,7 +1289,7 @@ pub fn apply_property_by_id_str(
     if let Some(grammar) = super::value_parse::box_length_grammar(id) {
         let longhands = property_defs::get(id).longhands;
         if longhands.is_empty() {
-            if let Some(value) = super::value_parse::parse_box_length(v, grammar) {
+            if let Some(value) = super::value_parse::parse_box_component(id, v, grammar) {
                 apply_length_value(style, id, &value);
             }
         } else {
@@ -1028,8 +1323,26 @@ pub fn apply_property_by_id_str(
         if applied { record_physical_box_declaration(style, id); }
         return;
     }
+    if let Some(applied) = super::overflow_clip::apply_clip_margin_declaration(style, id, v) {
+        if applied { record_physical_box_declaration(style, id); }
+        return;
+    }
     (property_defs::get(id).apply)(style, v);
     record_physical_box_declaration(style, id);
+}
+
+/// Properties whose appliers used to store something for an invalid value
+/// (`background-color: none` became transparent, `column-gap: -1px` was kept,
+/// `animation-direction: reverse, initial` took the list). Their checked
+/// grammar decides first, so an invalid declaration is dropped (css-syntax-3
+/// §8, WPT `*/parsing/*-invalid.html`).
+pub(super) fn grammar_gated(id: properties::PropertyId) -> bool {
+    use properties::PropertyId::*;
+    matches!(id, BackgroundColor | ColumnGap | RowGap | Gap | AnimationDirection | AnimationFillMode
+        | AnimationPlayState | AnimationIterationCount | AnimationComposition | BorderTopColor
+        | BorderRightColor | BorderBottomColor | BorderLeftColor | BorderBlockStartColor | BorderBlockEndColor
+        | BorderInlineStartColor | BorderInlineEndColor | TextDecorationSkipInk | OverflowAnchor
+        | ScrollSnapStop | BackfaceVisibility | TransformBox | LetterSpacing | WordSpacing | TextIndent | Cursor)
 }
 
 /// Keep physical spacing/inset/size writes ordered with deferred logical writes.
@@ -1060,6 +1373,12 @@ pub(crate) fn record_physical_box_declaration(
         style.rare_mut().logical_declarations.push(declaration);
         return;
     }
+    if let Some(side) = super::overflow_clip::physical_clip_margin_side(id) {
+        let value = super::overflow_clip::clip_margin_side(style, side).to_owned();
+        style.rare_mut().logical_declarations
+            .push(LogicalDeclaration::OverflowClipMargin(LogicalBorderSlot::Physical(side), value));
+        return;
+    }
     let border_side = match id {
         BorderTopWidth | BorderTopStyle | BorderTopColor => Some(PhysicalSide::Top),
         BorderRightWidth | BorderRightStyle | BorderRightColor => Some(PhysicalSide::Right),
@@ -1070,27 +1389,27 @@ pub(crate) fn record_physical_box_declaration(
     if let Some(side) = border_side {
         let (width, border_style, color, color_bit) = match side {
             PhysicalSide::Top => (
-                &style.border_top_width,
-                style.border_top_style,
-                style.border_top_color,
+                &style.border.border_top_width,
+                style.border.border_top_style,
+                style.border.border_top_color,
                 CURRENT_COLOR_BORDER_TOP,
             ),
             PhysicalSide::Right => (
-                &style.border_right_width,
-                style.border_right_style,
-                style.border_right_color,
+                &style.border.border_right_width,
+                style.border.border_right_style,
+                style.border.border_right_color,
                 CURRENT_COLOR_BORDER_RIGHT,
             ),
             PhysicalSide::Bottom => (
-                &style.border_bottom_width,
-                style.border_bottom_style,
-                style.border_bottom_color,
+                &style.border.border_bottom_width,
+                style.border.border_bottom_style,
+                style.border.border_bottom_color,
                 CURRENT_COLOR_BORDER_BOTTOM,
             ),
             PhysicalSide::Left => (
-                &style.border_left_width,
-                style.border_left_style,
-                style.border_left_color,
+                &style.border.border_left_width,
+                style.border.border_left_style,
+                style.border.border_left_color,
                 CURRENT_COLOR_BORDER_LEFT,
             ),
         };
@@ -1111,7 +1430,8 @@ pub(crate) fn record_physical_box_declaration(
             width: is_width.then(|| width.clone()),
             style: is_style.then_some(border_style),
             color: is_color.then_some(color),
-            current_color: is_color && style.rare().current_color_props & color_bit != 0,
+            current_color: is_color && (style.border.box_current_color_props
+                | style.rare().current_color_props) & color_bit != 0,
         };
         style
             .rare_mut()
@@ -1122,23 +1442,23 @@ pub(crate) fn record_physical_box_declaration(
     let corner = match id {
         BorderTopLeftRadius => Some((
             LogicalCornerSlot::TopLeft,
-            &style.border_top_left_radius,
-            &style.border_top_left_radius_y,
+            &style.border.border_top_left_radius,
+            &style.border.border_top_left_radius_y,
         )),
         BorderTopRightRadius => Some((
             LogicalCornerSlot::TopRight,
-            &style.border_top_right_radius,
-            &style.border_top_right_radius_y,
+            &style.border.border_top_right_radius,
+            &style.border.border_top_right_radius_y,
         )),
         BorderBottomLeftRadius => Some((
             LogicalCornerSlot::BottomLeft,
-            &style.border_bottom_left_radius,
-            &style.border_bottom_left_radius_y,
+            &style.border.border_bottom_left_radius,
+            &style.border.border_bottom_left_radius_y,
         )),
         BorderBottomRightRadius => Some((
             LogicalCornerSlot::BottomRight,
-            &style.border_bottom_right_radius,
-            &style.border_bottom_right_radius_y,
+            &style.border.border_bottom_right_radius,
+            &style.border.border_bottom_right_radius_y,
         )),
         _ => None,
     };
@@ -1150,51 +1470,51 @@ pub(crate) fn record_physical_box_declaration(
     let (slot, value) = match id {
         MarginTop => (
             LogicalSlot::MarginPhysical(PhysicalSide::Top),
-            style.margin_top.clone(),
+            style.spacing.margin_top.clone(),
         ),
         MarginRight => (
             LogicalSlot::MarginPhysical(PhysicalSide::Right),
-            style.margin_right.clone(),
+            style.spacing.margin_right.clone(),
         ),
         MarginBottom => (
             LogicalSlot::MarginPhysical(PhysicalSide::Bottom),
-            style.margin_bottom.clone(),
+            style.spacing.margin_bottom.clone(),
         ),
         MarginLeft => (
             LogicalSlot::MarginPhysical(PhysicalSide::Left),
-            style.margin_left.clone(),
+            style.spacing.margin_left.clone(),
         ),
         PaddingTop => (
             LogicalSlot::PaddingPhysical(PhysicalSide::Top),
-            style.padding_top.clone(),
+            style.spacing.padding_top.clone(),
         ),
         PaddingRight => (
             LogicalSlot::PaddingPhysical(PhysicalSide::Right),
-            style.padding_right.clone(),
+            style.spacing.padding_right.clone(),
         ),
         PaddingBottom => (
             LogicalSlot::PaddingPhysical(PhysicalSide::Bottom),
-            style.padding_bottom.clone(),
+            style.spacing.padding_bottom.clone(),
         ),
         PaddingLeft => (
             LogicalSlot::PaddingPhysical(PhysicalSide::Left),
-            style.padding_left.clone(),
+            style.spacing.padding_left.clone(),
         ),
         Top => (
             LogicalSlot::InsetPhysical(PhysicalSide::Top),
-            style.top.clone(),
+            style.box_.top.clone(),
         ),
         Right => (
             LogicalSlot::InsetPhysical(PhysicalSide::Right),
-            style.right.clone(),
+            style.box_.right.clone(),
         ),
         Bottom => (
             LogicalSlot::InsetPhysical(PhysicalSide::Bottom),
-            style.bottom.clone(),
+            style.box_.bottom.clone(),
         ),
         Left => (
             LogicalSlot::InsetPhysical(PhysicalSide::Left),
-            style.left.clone(),
+            style.box_.left.clone(),
         ),
         ScrollPaddingTop => (LogicalSlot::ScrollPaddingPhysical(PhysicalSide::Top), style.scroll_padding_top.clone()),
         ScrollPaddingRight => (LogicalSlot::ScrollPaddingPhysical(PhysicalSide::Right), style.scroll_padding_right.clone()),
@@ -1204,12 +1524,12 @@ pub(crate) fn record_physical_box_declaration(
         ScrollMarginRight => (LogicalSlot::ScrollMarginPhysical(PhysicalSide::Right), style.scroll_margin_right.clone()),
         ScrollMarginBottom => (LogicalSlot::ScrollMarginPhysical(PhysicalSide::Bottom), style.scroll_margin_bottom.clone()),
         ScrollMarginLeft => (LogicalSlot::ScrollMarginPhysical(PhysicalSide::Left), style.scroll_margin_left.clone()),
-        Width => (LogicalSlot::WidthPhysical, style.width.clone()),
-        Height => (LogicalSlot::HeightPhysical, style.height.clone()),
-        MinWidth => (LogicalSlot::MinWidthPhysical, style.min_width.clone()),
-        MinHeight => (LogicalSlot::MinHeightPhysical, style.min_height.clone()),
-        MaxWidth => (LogicalSlot::MaxWidthPhysical, style.max_width.clone()),
-        MaxHeight => (LogicalSlot::MaxHeightPhysical, style.max_height.clone()),
+        Width => (LogicalSlot::WidthPhysical, style.box_.width.clone()),
+        Height => (LogicalSlot::HeightPhysical, style.box_.height.clone()),
+        MinWidth => (LogicalSlot::MinWidthPhysical, style.box_.min_width.clone()),
+        MinHeight => (LogicalSlot::MinHeightPhysical, style.box_.min_height.clone()),
+        MaxWidth => (LogicalSlot::MaxWidthPhysical, style.box_.max_width.clone()),
+        MaxHeight => (LogicalSlot::MaxHeightPhysical, style.box_.max_height.clone()),
         _ => return,
     };
     style
@@ -1220,6 +1540,73 @@ pub(crate) fn record_physical_box_declaration(
 
 thread_local! {
     static CSS_INITIAL_STYLE: ComputedStyle = ComputedStyle::default();
+    static DECLARATION_MEMO: std::cell::RefCell<DeclarationMemo> = Default::default();
+    #[cfg(test)]
+    static DECLARATION_MEMO_DISABLED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Per-thread answers for pure functions of a declared value that every
+/// element applying the declaration would otherwise recompute.
+#[derive(Default)]
+struct DeclarationMemo {
+    grammar: HashMap<properties::PropertyId, HashMap<Box<str>, bool>>,
+    font_families: HashMap<Box<str>, Option<String>>,
+}
+
+const DECLARATION_MEMO_LIMIT: usize = 4096;
+
+fn memo_enabled() -> bool {
+    #[cfg(test)]
+    if DECLARATION_MEMO_DISABLED.with(|disabled| disabled.get()) { return false; }
+    true
+}
+
+/// `supports::declaration_grammar`, answered once per (property, value) per thread.
+pub(super) fn declaration_grammar_memo(id: properties::PropertyId, value: &str) -> bool {
+    if !memo_enabled() { return super::supports::declaration_grammar(id, value); }
+    DECLARATION_MEMO.with(|memo| {
+        if let Some(&valid) = memo.borrow().grammar.get(&id).and_then(|values| values.get(value)) {
+            return valid;
+        }
+        let valid = super::supports::declaration_grammar(id, value);
+        let mut memo = memo.borrow_mut();
+        let values = memo.grammar.entry(id).or_default();
+        if values.len() >= DECLARATION_MEMO_LIMIT { values.clear(); }
+        values.insert(value.into(), valid);
+        valid
+    })
+}
+
+/// `font::normalize_font_families`, answered once per value per thread.
+pub(super) fn normalize_font_families_memo(value: &str) -> Option<String> {
+    if !memo_enabled() { return super::font::normalize_font_families(value); }
+    DECLARATION_MEMO.with(|memo| {
+        if let Some(families) = memo.borrow().font_families.get(value) {
+            return families.clone();
+        }
+        let families = super::font::normalize_font_families(value);
+        let mut memo = memo.borrow_mut();
+        if memo.font_families.len() >= DECLARATION_MEMO_LIMIT { memo.font_families.clear(); }
+        memo.font_families.insert(value.into(), families.clone());
+        families
+    })
+}
+
+#[cfg(test)]
+pub(crate) struct DeclarationMemoMode(bool);
+
+#[cfg(test)]
+impl DeclarationMemoMode {
+    pub(crate) fn new(disabled: bool) -> Self {
+        Self(DECLARATION_MEMO_DISABLED.with(|flag| flag.replace(disabled)))
+    }
+}
+
+#[cfg(test)]
+impl Drop for DeclarationMemoMode {
+    fn drop(&mut self) {
+        DECLARATION_MEMO_DISABLED.with(|flag| flag.set(self.0));
+    }
 }
 
 pub(crate) fn initial_border_width() -> CssLength {
@@ -1233,6 +1620,14 @@ pub(crate) fn initial_border_width() -> CssLength {
 /// through `copy` silently did NOTHING. `flex: initial` left the item's grow,
 /// shrink and basis exactly as they were instead of returning them to
 /// `0 1 auto`. Only the longhands hold the values, so only they can be reset.
+/// A CSS-wide keyword on `transform` is still an author declaration, so it
+/// overrides an SVG `transform` presentation attribute like `none` does.
+fn mark_declared_transform(style: &mut ComputedStyle, id: properties::PropertyId) {
+    if id == properties::PropertyId::Transform && !style.effects.transform_none {
+        style.effects.transform_none = true;
+    }
+}
+
 pub(super) fn reset_to_initial(style: &mut ComputedStyle, id: properties::PropertyId) {
     use properties::PropertyId;
     let def = property_defs::get(id);
@@ -1268,12 +1663,12 @@ pub(super) fn reset_to_initial(style: &mut ComputedStyle, id: properties::Proper
     if let Some((slot, physical)) = size_slot {
         CSS_INITIAL_STYLE.with(|initial| {
             let value = match physical {
-                PropertyId::Width => &initial.width,
-                PropertyId::Height => &initial.height,
-                PropertyId::MinWidth => &initial.min_width,
-                PropertyId::MinHeight => &initial.min_height,
-                PropertyId::MaxWidth => &initial.max_width,
-                PropertyId::MaxHeight => &initial.max_height,
+                PropertyId::Width => &initial.box_.width,
+                PropertyId::Height => &initial.box_.height,
+                PropertyId::MinWidth => &initial.box_.min_width,
+                PropertyId::MinHeight => &initial.box_.min_height,
+                PropertyId::MaxWidth => &initial.box_.max_width,
+                PropertyId::MaxHeight => &initial.box_.max_height,
                 _ => unreachable!(),
             };
             style
@@ -1301,6 +1696,10 @@ pub(super) fn reset_to_initial(style: &mut ComputedStyle, id: properties::Proper
             | PropertyId::BorderStartEndRadius
             | PropertyId::BorderEndStartRadius
             | PropertyId::BorderEndEndRadius
+            | PropertyId::OverflowClipMarginBlockStart
+            | PropertyId::OverflowClipMarginBlockEnd
+            | PropertyId::OverflowClipMarginInlineStart
+            | PropertyId::OverflowClipMarginInlineEnd
     ) {
         // Logical declarations are applied after cascade, once writing mode is
         // known. Queue the initial value too, so it supersedes an earlier one.
@@ -1328,6 +1727,7 @@ pub(super) fn reset_to_initial(style: &mut ComputedStyle, id: properties::Proper
             | PropertyId::BorderRightColor
             | PropertyId::BorderBottomColor
             | PropertyId::BorderLeftColor
+            | PropertyId::ColumnRuleColor
     ) {
         note_current_color(style, id, "currentcolor");
     }
@@ -1355,8 +1755,18 @@ pub(crate) fn note_local_inherited_property(
     id: properties::PropertyId,
     local: bool,
 ) {
+    // fill-stroke-3: the `fill-color`/`fill-image` (`stroke-*`) longhands
+    // feed `fill` (`stroke`), so declaring one owns that inherited property
+    // (SVG 2 §5.6.2 instances read this; `svg::paint::apply_dom_computed_style`).
+    // Only a declaration sets it: an `inherit` longhand clears nothing.
+    use properties::PropertyId::{Fill, FillColor, FillImage, Stroke, StrokeColor, StrokeImage};
+    let id = match id {
+        FillColor | FillImage if local => Fill,
+        StrokeColor | StrokeImage if local => Stroke,
+        other => other,
+    };
     let mask = property_defs::inherited_property_mask(id);
-    if mask == 0 {
+    if mask.is_empty() {
         return;
     }
     let current = style.local_inherited_properties;
@@ -1398,21 +1808,21 @@ fn apply_length_value(
     }
     match id {
         BorderTopLeftRadius => {
-            style.border_top_left_radius = l.clone();
-            style.border_top_left_radius_y = l.clone();
-            style.border_radius = l.clone();
+            style.border.border_top_left_radius = l.clone();
+            style.border.border_top_left_radius_y = l.clone();
+            style.border.border_radius = l.clone();
         }
         BorderTopRightRadius => {
-            style.border_top_right_radius = l.clone();
-            style.border_top_right_radius_y = l.clone();
+            style.border.border_top_right_radius = l.clone();
+            style.border.border_top_right_radius_y = l.clone();
         }
         BorderBottomLeftRadius => {
-            style.border_bottom_left_radius = l.clone();
-            style.border_bottom_left_radius_y = l.clone();
+            style.border.border_bottom_left_radius = l.clone();
+            style.border.border_bottom_left_radius_y = l.clone();
         }
         BorderBottomRightRadius => {
-            style.border_bottom_right_radius = l.clone();
-            style.border_bottom_right_radius_y = l.clone();
+            style.border.border_bottom_right_radius = l.clone();
+            style.border.border_bottom_right_radius_y = l.clone();
         }
         BorderStartStartRadius
         | BorderStartEndRadius
@@ -1430,28 +1840,28 @@ fn apply_length_value(
                 .push(LogicalDeclaration::Corner(slot, l.clone(), l.clone()));
             return true;
         }
-        Width => style.width = l.clone(),
-        Height => style.height = l.clone(),
-        MinWidth => style.min_width = l.clone(),
-        MinHeight => style.min_height = l.clone(),
-        MaxWidth => style.max_width = l.clone(),
-        MaxHeight => style.max_height = l.clone(),
-        MarginTop => style.margin_top = l.clone(),
-        MarginRight => style.margin_right = l.clone(),
-        MarginBottom => style.margin_bottom = l.clone(),
-        MarginLeft => style.margin_left = l.clone(),
-        PaddingTop => style.padding_top = l.clone(),
-        PaddingRight => style.padding_right = l.clone(),
-        PaddingBottom => style.padding_bottom = l.clone(),
-        PaddingLeft => style.padding_left = l.clone(),
-        BorderTopWidth => style.border_top_width = l.clone(),
-        BorderRightWidth => style.border_right_width = l.clone(),
-        BorderBottomWidth => style.border_bottom_width = l.clone(),
-        BorderLeftWidth => style.border_left_width = l.clone(),
-        Top => style.top = l.clone(),
-        Right => style.right = l.clone(),
-        Bottom => style.bottom = l.clone(),
-        Left => style.left = l.clone(),
+        Width => crate::set_if_changed!(style.box_.width, l.clone()),
+        Height => crate::set_if_changed!(style.box_.height, l.clone()),
+        MinWidth => crate::set_if_changed!(style.box_.min_width, l.clone()),
+        MinHeight => crate::set_if_changed!(style.box_.min_height, l.clone()),
+        MaxWidth => crate::set_if_changed!(style.box_.max_width, l.clone()),
+        MaxHeight => crate::set_if_changed!(style.box_.max_height, l.clone()),
+        MarginTop => crate::set_if_changed!(style.spacing.margin_top, l.clone()),
+        MarginRight => crate::set_if_changed!(style.spacing.margin_right, l.clone()),
+        MarginBottom => crate::set_if_changed!(style.spacing.margin_bottom, l.clone()),
+        MarginLeft => crate::set_if_changed!(style.spacing.margin_left, l.clone()),
+        PaddingTop => crate::set_if_changed!(style.spacing.padding_top, l.clone()),
+        PaddingRight => crate::set_if_changed!(style.spacing.padding_right, l.clone()),
+        PaddingBottom => crate::set_if_changed!(style.spacing.padding_bottom, l.clone()),
+        PaddingLeft => crate::set_if_changed!(style.spacing.padding_left, l.clone()),
+        BorderTopWidth => crate::set_if_changed!(style.border.border_top_width, l.clone()),
+        BorderRightWidth => crate::set_if_changed!(style.border.border_right_width, l.clone()),
+        BorderBottomWidth => crate::set_if_changed!(style.border.border_bottom_width, l.clone()),
+        BorderLeftWidth => crate::set_if_changed!(style.border.border_left_width, l.clone()),
+        Top => crate::set_if_changed!(style.box_.top, l.clone()),
+        Right => crate::set_if_changed!(style.box_.right, l.clone()),
+        Bottom => crate::set_if_changed!(style.box_.bottom, l.clone()),
+        Left => crate::set_if_changed!(style.box_.left, l.clone()),
         MarginBlockStart | MarginBlockEnd | MarginInlineStart | MarginInlineEnd
         | PaddingBlockStart | PaddingBlockEnd | PaddingInlineStart | PaddingInlineEnd
         | InsetBlockStart | InsetBlockEnd | InsetInlineStart | InsetInlineEnd | InlineSize
@@ -1482,27 +1892,38 @@ fn apply_length_value(
                 .logical_declarations
                 .push(LogicalDeclaration::Length(slot, l.clone()));
         }
-        FlexBasis => style.flex_basis = l.clone(),
+        FlexBasis => crate::set_if_changed!(style.layout.flex_basis, l.clone()),
         // Retain symbolic units; cascade finalization resolves against the parent.
-        FontSize => style.font_size = l.clone(),
-        LineHeight => style.line_height = l.clone(),
-        LetterSpacing => style.letter_spacing = l.clone(),
-        WordSpacing => style.word_spacing = l.clone(),
-        TextIndent => style.text_indent = l.clone(),
+        FontSize => {
+            crate::set_if_changed!(style.font.font_size, l.clone());
+            crate::set_if_changed!(style.font.font_size_keyword, None);
+        }
+        LineHeight => crate::set_if_changed!(style.font.line_height, l.clone()),
+        LetterSpacing => crate::set_if_changed!(style.font.letter_spacing, l.clone()),
+        WordSpacing => crate::set_if_changed!(style.font.word_spacing, l.clone()),
+        TextIndent => {
+            crate::set_if_changed!(style.text.text_indent, l.clone());
+            crate::set_if_changed!(style.text.text_indent_flags, 0);
+        }
         Gap => {
-            style.row_gap = l.clone();
-            style.column_gap = l.clone();
-            style.gap = l.clone();
+            crate::set_if_changed!(style.layout.row_gap, l.clone());
+            crate::set_if_changed!(style.layout.column_gap, l.clone());
+            crate::set_if_changed!(style.layout.gap, l.clone());
         }
         RowGap => {
-            style.row_gap = l.clone();
-            style.gap = l.clone();
+            crate::set_if_changed!(style.layout.row_gap, l.clone());
+            crate::set_if_changed!(style.layout.gap, l.clone());
         }
-        ColumnGap => style.column_gap = l.clone(),
-        OutlineWidth => style.outline_width = l.clone(),
-        OutlineOffset => style.outline_offset = l.clone(),
+        ColumnGap => crate::set_if_changed!(style.layout.column_gap, l.clone()),
+        OutlineWidth => crate::set_if_changed!(style.border.outline_width, l.clone()),
+        ColumnRuleWidth => crate::set_if_changed!(style.layout.column_rule_width, l.clone()),
+        RowRuleWidth => crate::set_if_changed!(style.layout.row_rule_width, l.clone()),
+        OutlineOffset => {
+            crate::set_if_changed!(style.border.outline_offset, l.clone());
+            crate::set_if_changed!(style.border.outline_offset_inset, false);
+        }
         TextDecorationThickness => super::value_parse::set_decoration_thickness(style, l.clone(), false),
-        TextUnderlineOffset => style.text_underline_offset = l.clone(),
+        TextUnderlineOffset => crate::set_if_changed!(style.text.text_underline_offset, l.clone()),
         _ => return false, // Unhandled — caller falls back to string path
     }
     record_physical_box_declaration(style, id);
@@ -1529,17 +1950,31 @@ fn apply_color_value(
         return true;
     }
     match id {
-        Color => style.color = *c,
+        Color => crate::set_if_changed!(style.text.color, *c),
         Background => property_defs::apply_solid_background_color(style, *c),
-        BackgroundColor => style.background_color = *c,
-        BorderTopColor => style.border_top_color = *c,
-        BorderRightColor => style.border_right_color = *c,
-        BorderBottomColor => style.border_bottom_color = *c,
-        BorderLeftColor => style.border_left_color = *c,
-        OutlineColor => style.outline_color = *c,
-        CaretColor => style.caret_color = Some(*c),
-        TextDecorationColor => style.text_decoration_color = Some(*c),
-        ColumnRuleColor => style.column_rule_color = *c,
+        BackgroundColor => crate::set_if_changed!(style.background.background_color, *c),
+        BorderTopColor => crate::set_if_changed!(style.border.border_top_color, *c),
+        BorderRightColor => crate::set_if_changed!(style.border.border_right_color, *c),
+        BorderBottomColor => crate::set_if_changed!(style.border.border_bottom_color, *c),
+        BorderLeftColor => crate::set_if_changed!(style.border.border_left_color, *c),
+        OutlineColor => crate::set_if_changed!(style.border.outline_color, *c),
+        CaretColor => {
+            // A single `<color>` leaves the second component `auto`.
+            if style.text.caret_color != Some(*c) || style.text.caret_current_color
+                || style.text.caret_text_color.is_some() || style.text.caret_text_current_color
+            {
+                let text = &mut style.text;
+                text.caret_color = Some(*c);
+                text.caret_current_color = false;
+                text.caret_text_color = None;
+                text.caret_text_current_color = false;
+            }
+        }
+        TextDecorationColor => crate::set_if_changed!(style.box_.text_decoration_color, Some(*c)),
+        ColumnRuleColor => {
+            crate::set_if_changed!(style.layout.column_rule_color, *c);
+            crate::set_if_changed!(style.layout.gap_rule_colors[0], None);
+        }
         AccentColor => {
             if style.rare().accent_color != Some(*c) || style.rare().accent_current_color {
                 let rare = style.rare_mut();
@@ -1556,6 +1991,8 @@ fn apply_color_value(
             style.svg_stroke = Some(*c);
         }
         FloodColor => style.rare_mut().svg_flood_color = *c,
+        StopColor => style.rare_mut().svg_stop_color = *c,
+        LightingColor => style.rare_mut().svg_lighting_color = *c,
         _ => return false,
     }
     record_physical_box_declaration(style, id);
@@ -1569,12 +2006,13 @@ fn apply_number_value(style: &mut ComputedStyle, id: properties::PropertyId, n: 
             if style.rare().calculated_opacity.is_some() {
                 style.rare_mut().calculated_opacity = None;
             }
-            style.opacity = super::calc::calculated_opacity(f64::from(n), false);
+            crate::set_if_changed!(style.effects.opacity, super::calc::calculated_opacity(f64::from(n), false));
         }
         FloodOpacity => style.rare_mut().svg_flood_opacity = n.clamp(0.0, 1.0),
-        FlexGrow => style.flex_grow = n,
-        FlexShrink => style.flex_shrink = n,
-        FontStretch => style.font_stretch = n,
+        StopOpacity => style.rare_mut().svg_stop_opacity = n.clamp(0.0, 1.0),
+        FlexGrow => crate::set_if_changed!(style.layout.flex_grow, n),
+        FlexShrink => crate::set_if_changed!(style.layout.flex_shrink, n),
+        FontStretch => crate::set_if_changed!(style.font.font_stretch, n),
         _ => return false,
     }
     true
@@ -1584,14 +2022,14 @@ pub(crate) fn apply_integer_value(style: &mut ComputedStyle, id: properties::Pro
     use properties::PropertyId::*;
     match id {
         ZIndex => {
-            style.z_index = n;
-            style.z_index_is_auto = false;
+            crate::set_if_changed!(style.box_.z_index, n);
+            style.box_.z_index_is_auto = false;
             if style.rare().calculated_z_index.is_some() {
                 style.rare_mut().calculated_z_index = None;
             }
         }
         Order => {
-            style.order = n;
+            style.layout.order = n;
             if style.rare().calculated_order.is_some() {
                 style.rare_mut().calculated_order = None;
             }
@@ -1608,7 +2046,7 @@ pub(crate) fn apply_integer_calculation(
         properties::PropertyId::Order => style.rare_mut().calculated_order = Some(node),
         properties::PropertyId::ZIndex => {
             style.rare_mut().calculated_z_index = Some(node);
-            style.z_index_is_auto = false;
+            style.box_.z_index_is_auto = false;
         }
         _ => {}
     }
@@ -1619,23 +2057,169 @@ pub(crate) fn finalize_calculated_scalars(
     query: QueryContainerSizes,
 ) {
     if style.rare().calculated_order.is_none() && style.rare().calculated_z_index.is_none()
-        && style.rare().calculated_opacity.is_none() {
+        && style.rare().calculated_opacity.is_none()
+        && !style.rare().grid_placement.as_ref().is_some_and(|lines|
+            lines.iter().flatten().any(|line| line.calculation.is_some())) {
         return;
     }
-    let axes = ViewportAxes::from(style.writing_mode);
+    let axes = ViewportAxes::from(style.text.writing_mode);
     let rare = style.rare_mut();
     let order = rare.calculated_order.take();
     let z_index = rare.calculated_z_index.take();
     let opacity = rare.calculated_opacity.take();
     let resolve = |node: &CalcNode| node.resolve_font_query_vp_wide_in(
         font, 0.0, root_font, vw, vh, query, &FontRelativeMetrics::default(), axes);
-    if let Some(node) = order { style.order = super::calc::calculated_integer(resolve(&node)); }
-    if let Some(node) = z_index {
-        style.z_index = super::calc::calculated_integer(resolve(&node));
-        style.z_index_is_auto = false;
+    if let Some(node) = &order { style.layout.order = super::calc::calculated_integer(resolve(node)); }
+    if let Some(node) = &z_index {
+        style.box_.z_index = super::calc::calculated_integer(resolve(node));
+        style.box_.z_index_is_auto = false;
     }
-    if let Some((node, percentage)) = opacity {
-        style.opacity = super::calc::calculated_opacity(resolve(&node), percentage);
+    if let Some((node, percentage)) = &opacity {
+        style.effects.opacity = super::calc::calculated_opacity(resolve(node), *percentage);
+    }
+    // Font-metric math was resolved with fontless ratios; keep it for layout.
+    let metric = MetricScalars::new(
+        order.filter(|node| node.has_font_relative()).map(|node| (node, style.layout.order)),
+        z_index.filter(|node| node.has_font_relative()).map(|node| (node, style.box_.z_index)),
+        opacity.filter(|(node, _)| node.has_font_relative())
+            .map(|(node, percentage)| (node, percentage, style.effects.opacity)),
+    );
+    style.rare_mut().metric_scalars = metric.map(std::sync::Arc::new);
+    super::grid_parse::finalize_grid_placement(style, &resolve);
+}
+
+static LIVE_METRIC_SCALARS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// `order`, `z-index` and `opacity` calculations that read `ex`/`ch`/`ic`/
+/// `cap`/`lh` (or their root forms). The cascade has no font system, so it
+/// computes them with fontless ratios (`lh` with a `normal` line height as
+/// 1.2); layout redoes them with measured metrics before boxes are placed,
+/// as grid lines do (`grid_parse::refine_metric_grid_lines`).
+/// Each calculation keeps the fontless value finalization gave it: layout
+/// refines a property only while the style still holds that value, so a
+/// value set afterwards (an animation sample, a container-query or state
+/// style built from this one) is left alone.
+#[derive(Debug, PartialEq)]
+pub(crate) struct MetricScalars {
+    order: Option<(std::sync::Arc<CalcNode>, i32)>,
+    z_index: Option<(std::sync::Arc<CalcNode>, i32)>,
+    opacity: Option<(std::sync::Arc<CalcNode>, bool, f32)>,
+}
+
+impl MetricScalars {
+    fn new(order: Option<(std::sync::Arc<CalcNode>, i32)>, z_index: Option<(std::sync::Arc<CalcNode>, i32)>,
+        opacity: Option<(std::sync::Arc<CalcNode>, bool, f32)>) -> Option<Self> {
+        if order.is_none() && z_index.is_none() && opacity.is_none() { return None; }
+        LIVE_METRIC_SCALARS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Some(Self { order, z_index, opacity })
+    }
+}
+
+impl Drop for MetricScalars {
+    fn drop(&mut self) {
+        LIVE_METRIC_SCALARS.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// Whether any live style holds metric scalars, so layout's walk is needed.
+pub(crate) fn metric_scalars_live() -> bool {
+    LIVE_METRIC_SCALARS.load(std::sync::atomic::Ordering::Relaxed) != 0
+}
+
+/// Redo a style's metric `order`/`z-index`/`opacity` with `resolve`, which
+/// reads measured font metrics. Returns the refined style when a value
+/// changed, and whether `order` (a layout input) did.
+pub(crate) fn refine_metric_scalars(style: &ComputedStyle, resolve: &impl Fn(&CalcNode) -> f64)
+    -> Option<(ComputedStyle, bool)> {
+    let metric = style.rare().metric_scalars.as_ref()?;
+    let order = metric.order.as_ref().filter(|(_, fontless)| *fontless == style.layout.order)
+        .map(|(node, _)| super::calc::calculated_integer(resolve(node)));
+    let z_index = metric.z_index.as_ref().filter(|(_, fontless)| *fontless == style.box_.z_index)
+        .map(|(node, _)| super::calc::calculated_integer(resolve(node)));
+    let opacity = metric.opacity.as_ref().filter(|(_, _, fontless)| *fontless == style.effects.opacity)
+        .map(|(node, percentage, _)| super::calc::calculated_opacity(resolve(node), *percentage));
+    let order_changed = order.is_some_and(|order| order != style.layout.order);
+    let changed = order_changed || z_index.is_some_and(|z| z != style.box_.z_index)
+        || opacity.is_some_and(|opacity| opacity != style.effects.opacity);
+    if !changed { return None; }
+    let mut refined = style.clone();
+    if let Some(order) = order { refined.layout.order = order; }
+    if let Some(z_index) = z_index { refined.box_.z_index = z_index; }
+    if let Some(opacity) = opacity { refined.effects.opacity = opacity; }
+    Some((refined, order_changed))
+}
+
+/// css-values-4 §"snap a length as a line width" for one length in CSS px
+/// at `dpr` device pixels per px: whole device pixels stay, a nonzero width
+/// under one device pixel rounds away from zero to one, anything else rounds
+/// toward zero.
+pub(crate) fn snap_as_line_width(px: f32, dpr: f32) -> f32 {
+    let dpr = if dpr.is_finite() && dpr > 0.0 { dpr } else { 1.0 };
+    let device = px * dpr;
+    if !device.is_finite() || device == device.trunc() {
+        return px;
+    }
+    (if device.abs() < 1.0 { device.signum() } else { device.trunc() }) / dpr
+}
+
+/// css-backgrounds-3 §border-width, css-ui-4 §outline-width and
+/// css-multicol-1 §column-rule-width: the computed value is an absolute
+/// length snapped as a border width. Lengths that need font metrics (`ex`,
+/// `ch`) or a query container keep resolving in layout, unsnapped. Chrome 154
+/// also floors `outline-offset`; css-ui-4 does not ask for it and WPT
+/// `outline-offset-computed.html` accepts both, so it is left unsnapped.
+pub(crate) fn snap_line_widths(style: &mut ComputedStyle, dpr: f32, resolve: &dyn Fn(&CssLength) -> f32) {
+    // An inline box keeps its font-relative widths as specified: on the
+    // first line they resolve against the `::first-line` font instead.
+    let border = &style.border;
+    let widths = [&border.border_top_width, &border.border_right_width,
+        &border.border_bottom_width, &border.border_left_width];
+    let font_relative = style.box_.display == crate::types::Display::Inline && widths.iter().any(|length|
+        matches!(length, CssLength::Em(_) | CssLength::Calc(_)) || length.has_font_relative());
+    if font_relative {
+        let recorded = Some(Box::new((widths.map(Clone::clone), dpr)));
+        if style.rare().font_relative_border_widths != recorded {
+            style.rare_mut().font_relative_border_widths = recorded;
+        }
+    } else if style.rare().font_relative_border_widths.is_some() {
+        style.rare_mut().font_relative_border_widths = None;
+    }
+    let snapped = |length: &CssLength| -> Option<CssLength> {
+        let px = match length {
+            CssLength::Zero => return None,
+            CssLength::Px(px) => *px,
+            // Viewport-relative widths snap too: their declarations mark the
+            // element as a viewport-computed subject (`stylesheet::
+            // viewport_computed_property`), so a resize recascades them.
+            CssLength::Em(_) | CssLength::Rem(_) | CssLength::Calc(_)
+            | CssLength::Vw(_) | CssLength::Vh(_) | CssLength::Vmin(_) | CssLength::Vmax(_)
+            | CssLength::LogicalViewport(_, _) => resolve(length),
+            _ => return None,
+        };
+        let value = snap_as_line_width(px.max(0.0), dpr);
+        (*length != CssLength::Px(value) && value.is_finite()).then_some(CssLength::Px(value))
+    };
+    if let Some(value) = snapped(&style.border.border_top_width) { style.border.border_top_width = value; }
+    if let Some(value) = snapped(&style.border.border_right_width) { style.border.border_right_width = value; }
+    if let Some(value) = snapped(&style.border.border_bottom_width) { style.border.border_bottom_width = value; }
+    if let Some(value) = snapped(&style.border.border_left_width) { style.border.border_left_width = value; }
+    if let Some(value) = snapped(&style.border.outline_width) { style.border.outline_width = value; }
+    if let Some(value) = snapped(&style.layout.column_rule_width) { style.layout.column_rule_width = value; }
+    if let Some(value) = snapped(&style.layout.row_rule_width) { style.layout.row_rule_width = value; }
+    // What is left unresolved (`ex`, `ch`, container units) snaps in layout.
+    let border = &style.border;
+    let unresolved = [&border.border_top_width, &border.border_right_width, &border.border_bottom_width,
+        &border.border_left_width, &border.outline_width, &style.layout.column_rule_width, &style.layout.row_rule_width]
+        .iter().any(|length| !matches!(length, CssLength::Px(_) | CssLength::Zero));
+    let wanted = unresolved.then_some(dpr);
+    if style.rare().layout_line_width_dpr != wanted { style.rare_mut().layout_line_width_dpr = wanted; }
+    // `outline-offset` computes to an absolute length (css-ui-4 §3.5), so
+    // `inherit` hands down the parent's pixels rather than its `em`s (WPT
+    // css-ui `outline-010`). It is not a line width and does not snap.
+    // Viewport units stay symbolic: nothing recascades this on a resize.
+    if matches!(style.border.outline_offset, CssLength::Em(_) | CssLength::Rem(_)) {
+        let px = resolve(&style.border.outline_offset);
+        if px.is_finite() { style.border.outline_offset = CssLength::Px(px); }
     }
 }
 
@@ -1650,6 +2234,14 @@ pub(crate) fn finalize_calculated_integers(
 /// Parse a CSS `filter` value string into `CssFilters`.
 pub fn parse_css_filter(v: &str) -> crate::types::CssFilters {
     parse_css_filter_with_current_color(v, crate::types::Color::BLACK)
+}
+
+/// A `drop-shadow()` colour that names `currentcolor` inside a colour
+/// function (`color-mix(in srgb, currentcolor 99.9%, black)`, WPT
+/// `tainting-css-dropshadow-001`): parsed with `currentcolor` replaced by
+/// the element's colour. The taint bit is set by the caller either way.
+fn shadow_color_with_current_color(part: &str, current_color: Color) -> Option<Color> {
+    super::value_parse::parse_color_with_current_color(part, current_color)
 }
 
 pub fn parse_css_filter_with_current_color(
@@ -1673,18 +2265,18 @@ pub(crate) fn finalize_filter_values(
     style: &mut crate::types::ComputedStyle,
     resolve_length: &impl Fn(&crate::types::CssLength) -> f32,
 ) {
-    let _color_context = super::value_parse::enter_color_scheme(&style.color_scheme, true);
+    let _color_context = super::value_parse::enter_color_scheme(&style.text.color_scheme, true);
     if !style.rare().filter.is_empty() {
         if let Some(filters) =
-            parse_css_filter_resolved(&style.rare().filter, style.color, resolve_length)
+            parse_css_filter_resolved(&style.rare().filter, style.text.color, resolve_length)
         {
             style.rare_mut().filter = filters.to_css();
-            style.css_filter = filters;
+            style.effects.css_filter = filters;
         }
     }
     if !style.rare().backdrop_filter.is_empty() {
         if let Some(filters) =
-            parse_css_filter_resolved(&style.rare().backdrop_filter, style.color, resolve_length)
+            parse_css_filter_resolved(&style.rare().backdrop_filter, style.text.color, resolve_length)
         {
             style.rare_mut().backdrop_filter = filters.to_css();
         }
@@ -1763,6 +2355,7 @@ pub(crate) fn parse_css_filter_resolved(
         value.is_finite().then_some(value)
     }
     let mut ops = Vec::new();
+    let mut current_color_shadows = 0u32;
     if super::syntax::keyword_eq(v.trim(), "none") {
         return Some(CssFilters::default());
     }
@@ -1774,6 +2367,26 @@ pub(crate) fn parse_css_filter_resolved(
         rest = &rest[super::syntax::trivia_prefix(rest).0..];
         if rest.is_empty() {
             break;
+        }
+        // Filter Effects 1 `<url>`: an unquoted `url(#f)` is a url token, not
+        // a function; both spellings name an SVG `<filter>` resolved at paint.
+        if rest.get(..4).is_some_and(|name| name.eq_ignore_ascii_case("url(")) {
+            let body = &rest[4..];
+            let quote = body.trim_start().chars().next().filter(|c| *c == '"' || *c == '\'');
+            let close = match quote {
+                Some(q) => {
+                    let start = body.find(q)? + 1;
+                    start + body[start..].find(q)? + 1 + body[start + body[start..].find(q)? + 1..].find(')')?
+                }
+                None => body.find(')')?,
+            };
+            let url = body[..close].trim().trim_matches(|c| c == '"' || c == '\'');
+            if url.is_empty() {
+                return None;
+            }
+            ops.push(FilterOp::Url(url.to_string()));
+            rest = &body[close + 1..];
+            continue;
         }
         let (func, body_start, true) = super::syntax::name_token(rest)? else { return None };
         let (body, end) = super::syntax::function_body(rest, body_start)?;
@@ -1790,6 +2403,14 @@ pub(crate) fn parse_css_filter_resolved(
         };
         let func = func.to_ascii_lowercase();
         match func.as_str() {
+            // Filter Effects 1 `<url>`: resolved against the document at paint time.
+            "url" => {
+                let url = arg_str.trim().trim_matches(|c| c == '"' || c == '\'');
+                if url.is_empty() {
+                    return None;
+                }
+                ops.push(FilterOp::Url(url.to_string()));
+            }
             "blur" => {
                 let radius = filter_length_px(arg_str, 0.0)?;
                 if radius < 0.0 && !super::is_math_function(arg_str.trim()) {
@@ -1810,11 +2431,14 @@ pub(crate) fn parse_css_filter_resolved(
                 let mut lengths = Vec::new();
                 let mut color = None;
                 for part in parts {
+                    if color.is_none() && part.to_ascii_lowercase().contains("currentcolor") && ops.len() < 32 {
+                        current_color_shadows |= 1u32 << ops.len();
+                    }
                     if color.is_none() {
                         if let Some(c) = if super::syntax::keyword_eq(part, "currentcolor") {
                             Some(current_color)
                         } else {
-                            parse_color(part)
+                            parse_color(part).or_else(|| shadow_color_with_current_color(part, current_color))
                         } {
                             color = Some(c);
                             continue;
@@ -1832,6 +2456,8 @@ pub(crate) fn parse_css_filter_resolved(
                 if lengths.len() < 2 || lengths.len() > 3 {
                     return None;
                 }
+                // An omitted color is `currentcolor`.
+                if color.is_none() && ops.len() < 32 { current_color_shadows |= 1u32 << ops.len(); }
                 ops.push(FilterOp::DropShadow {
                     dx: lengths[0],
                     dy: lengths[1],
@@ -1842,7 +2468,7 @@ pub(crate) fn parse_css_filter_resolved(
             _ => return None,
         }
     }
-    (!ops.is_empty()).then_some(CssFilters { ops })
+    (!ops.is_empty()).then_some(CssFilters { ops, current_color_shadows })
 }
 
 /// Resolve `var(--name)` and `var(--name, fallback)` references in a CSS value.
@@ -1851,18 +2477,23 @@ pub(crate) fn parse_css_filter_resolved(
 /// preserved so the caller can discard the whole declaration. Substituting an
 /// empty string into a larger value like `calc(100% / var(--n))` corrupts valid
 /// CSS into a different invalid value, which then may parse as `auto`/zero.
-pub fn resolve_var_references(val: &str, variables: &HashMap<String, String>) -> String {
-    if !contains_var_function(val) {
-        return val.to_string();
-    }
-    let mut result = resolve_var_pass(val, variables);
+pub fn resolve_var_references(val: &str, variables: &crate::types::var_map::VarMap) -> String {
+    resolve_var_references_from(val, variables, first_var_function(val))
+}
+
+/// `resolve_var_references` with `val`'s first `var()` already found.
+fn resolve_var_references_from(
+    val: &str,
+    variables: &crate::types::var_map::VarMap,
+    first: Option<(usize, usize, usize)>,
+) -> String {
+    let Some(first) = first else { return val.to_string() };
+    let mut result = resolve_var_pass_from(val, variables, 0, first);
     // Iterate to resolve chained vars (var(--a) → var(--b) → value).
     // Max 10 iterations to prevent infinite loops from circular refs.
     for _ in 0..10 {
-        if !contains_var_function(&result) {
-            return result;
-        }
-        let next = resolve_var_pass(&result, variables);
+        let Some(first) = first_var_function(&result) else { return result };
+        let next = resolve_var_pass_from(&result, variables, 0, first);
         if next == result {
             break;
         } // no progress — unresolvable
@@ -1871,25 +2502,62 @@ pub fn resolve_var_references(val: &str, variables: &HashMap<String, String>) ->
     result
 }
 
+/// `resolve_var_references` for an ordinary property's value: identifier
+/// escapes that substitution brought in from a custom property (kept verbatim
+/// there, css-syntax-3 §4.3.7) are decoded, as declaration parsing would have
+/// (`--c: r\65 d; fill: var(--c)` is `red`). SVG presentation properties and
+/// container style queries use it.
+pub(crate) fn resolve_var_references_decoding_escapes(
+    val: &str, variables: &crate::types::var_map::VarMap,
+) -> String {
+    let substituted = contains_var_function(val);
+    let resolved = resolve_var_references(val, variables);
+    if substituted && resolved.contains('\\') && !contains_var_function(&resolved) {
+        super::syntax::decode_value_escapes(&resolved).into_owned()
+    } else {
+        resolved
+    }
+}
+
 pub(crate) fn resolve_var_references_for_color_scheme(
     val: &str,
-    variables: &HashMap<String, String>,
+    variables: &crate::types::var_map::VarMap,
     color_scheme: &str,
 ) -> String {
-    let resolved = resolve_var_references(val, variables);
+    resolve_substitutions_for_color_scheme(val, first_var_function(val), variables, color_scheme)
+}
+
+/// `resolve_var_references_for_color_scheme` with `val`'s first `var()`
+/// already found (`first_var_function`).
+pub(crate) fn resolve_substitutions_for_color_scheme(
+    val: &str,
+    first: Option<(usize, usize, usize)>,
+    variables: &crate::types::var_map::VarMap,
+    color_scheme: &str,
+) -> String {
+    let substituted = first.is_some();
+    let resolved = resolve_var_references_from(val, variables, first);
     let resolved = if contains_env_function(&resolved) {
         super::value_parse::resolve_environment_functions(&resolved).unwrap_or_default()
     } else {
         resolved
     };
-    resolve_light_dark_functions(&resolved, color_scheme)
+    // css-syntax-3 §4.3.7: custom properties keep their tokens verbatim, so
+    // an escaped name such as `\62 lock` reaches an ordinary property only by
+    // substitution; decode it now, as declaration parsing would have.
+    let resolved = if substituted && resolved.contains('\\') && !contains_var_function(&resolved) {
+        super::syntax::decode_value_escapes(&resolved).into_owned()
+    } else {
+        resolved
+    };
+    resolve_light_dark_functions_cow(std::borrow::Cow::Owned(resolved), color_scheme).into_owned()
 }
 
 pub(crate) fn contains_env_function(value: &str) -> bool {
     (value
         .as_bytes()
         .windows(4)
-        .any(|part| part.eq_ignore_ascii_case(b"env("))
+        .any(|part| part[0] | 0x20 == b'e' && part.eq_ignore_ascii_case(b"env("))
         || value.contains('\\'))
         && super::syntax::find_function(value, "env").is_some()
 }
@@ -1898,13 +2566,14 @@ pub(crate) fn value_needs_substitution(value: &str) -> bool {
     contains_var_function(value)
         || contains_env_function(value)
         || contains_light_dark_function(value)
+        || super::arbitrary_substitution::contains_attr_or_if(value)
 }
 
-fn contains_light_dark_function(value: &str) -> bool {
+pub(crate) fn contains_light_dark_function(value: &str) -> bool {
     (value
         .as_bytes()
         .windows(b"light-dark(".len())
-        .any(|part| part.eq_ignore_ascii_case(b"light-dark("))
+        .any(|part| part[0] | 0x20 == b'l' && part.eq_ignore_ascii_case(b"light-dark("))
         || value.contains('\\'))
         && super::syntax::find_function(value, "light-dark").is_some()
 }
@@ -1913,18 +2582,30 @@ pub(crate) fn value_mentions_revert(value: &str) -> bool {
     value
         .as_bytes()
         .windows(b"revert".len())
-        .any(|part| part.eq_ignore_ascii_case(b"revert"))
+        .any(|part| part[0] | 0x20 == b'r' && part.eq_ignore_ascii_case(b"revert"))
         || value.contains('\\') && super::syntax::contains_identifier(value, &["revert", "revert-layer"])
 }
 
-pub(crate) fn resolve_light_dark_functions(val: &str, color_scheme: &str) -> String {
+#[cfg(test)]
+fn resolve_light_dark_functions(val: &str, color_scheme: &str) -> String {
+    resolve_light_dark_functions_cow(std::borrow::Cow::Borrowed(val), color_scheme).into_owned()
+}
+
+fn resolve_light_dark_functions_cow<'a>(
+    val: std::borrow::Cow<'a, str>,
+    color_scheme: &str,
+) -> std::borrow::Cow<'a, str> {
+    if !contains_light_dark_function(&val) {
+        #[cfg(test)]
+        if let std::borrow::Cow::Owned(value) = &val {
+            owned_light_dark_handoff_tests::record_handoff(value.len());
+        }
+        return val;
+    }
     let dark = super::value_parse::color_scheme_context().unwrap_or_else(|| {
         super::value_parse::used_dark_scheme(color_scheme, crate::css::color_scheme_preference())
     });
-    if !contains_light_dark_function(val) {
-        return val.to_string();
-    }
-    resolve_light_dark_components(val, dark, 0)
+    std::borrow::Cow::Owned(resolve_light_dark_components(&val, dark, 0))
 }
 
 #[cfg(test)]
@@ -1974,6 +2655,173 @@ fn resolve_light_dark_components(val: &str, prefer_dark: bool, depth: usize) -> 
     }
     out.push(rest);
     out.finish()
+}
+
+#[cfg(test)]
+mod owned_light_dark_handoff_tests {
+    use super::*;
+    use std::cell::Cell;
+    use std::hint::black_box;
+    use std::time::{Duration, Instant};
+
+    std::thread_local! {
+        static HANDOFF_WORK: Cell<Option<[usize; 2]>> = const { Cell::new(None) };
+    }
+
+    pub(super) fn record_handoff(bytes: usize) {
+        if bytes != 0 {
+            HANDOFF_WORK.with(|work| {
+                if let Some([count, total]) = work.get() {
+                    work.set(Some([count + 1, total + bytes]));
+                }
+            });
+        }
+    }
+
+    // Frozen pre-handoff pipeline: deliberately do not call the new Cow helper.
+    fn original(val: &str, variables: &crate::types::var_map::VarMap, color_scheme: &str) -> String {
+        let resolved = resolve_var_references(val, variables);
+        let resolved = if contains_env_function(&resolved) {
+            super::super::value_parse::resolve_environment_functions(&resolved).unwrap_or_default()
+        } else {
+            resolved
+        };
+        let dark = super::super::value_parse::color_scheme_context().unwrap_or_else(|| {
+            super::super::value_parse::used_dark_scheme(color_scheme, crate::css::color_scheme_preference())
+        });
+        if !contains_light_dark_function(&resolved) {
+            return resolved.to_string();
+        }
+        resolve_light_dark_components(&resolved, dark, 0)
+    }
+
+    fn variables() -> crate::types::var_map::VarMap {
+        crate::types::var_map::VarMap::from([
+            ("--plain".into(), "17px".into()),
+            ("--choice".into(), "light-dark(white, black)".into()),
+            ("--environment".into(), "env(unknown, light-dark(red, blue))".into()),
+            ("--chain".into(), "var(--choice)".into()),
+            ("--empty".into(), String::new()),
+        ])
+    }
+
+    fn sources() -> Vec<&'static str> {
+        vec![
+            "", "17px", " red ", "inherit", "revert-layer", "calc(1px + 2px)",
+            "var(--plain)", "var(--choice)", "var(--chain)", "var(--environment)",
+            "var(--empty)", "var(--missing)", "var(--missing, 23px)",
+            "var(--missing, light-dark(red, blue))", "var(--missing, var(--plain))",
+            "env(safe-area-inset-top)", "env(unknown, 9px)", "env(unknown)",
+            "env(unknown, light-dark(red, blue))", "ENV(unknown, red)",
+            r"v\61 r(--choice)", r"e\6e v(unknown, light-dark(red, blue))",
+            r"light-\64 ark(white, black)", "LIGHT-DARK(white, black)",
+            "light-dark(red, light-dark(blue, rgb(1, 2, 3)))",
+            "light-dark(red, nonsense)", "light-dark(red, blue, green)",
+            "light-dark(red, blue", "/* light-dark(red, blue) */ red",
+            r#""light-dark(white, black)""#, r#""var(--choice)""#,
+            "url(light-dark(white,black))",
+        ]
+    }
+
+    #[test]
+    fn owned_light_dark_handoff_matches_frozen_original_pipeline() {
+        let variables = variables();
+        // Unscoped global-preference lookup is intentionally not covered: other
+        // tests may mutate it between the original and optimized calls.
+        for context in ["light", "dark"] {
+            let _context = super::super::value_parse::enter_color_scheme(context, true);
+            for scheme in ["normal", "light", "dark", "light dark", "dark light", "only light"] {
+                for source in sources() {
+                    assert_eq!(resolve_var_references_for_color_scheme(source, &variables, scheme),
+                        original(source, &variables, scheme), "{source:?}, {scheme}, {context:?}");
+                    let empty = crate::types::var_map::VarMap::new();
+                    assert_eq!(resolve_light_dark_functions(source, scheme),
+                        original_light_dark(source, scheme), "borrowed API: {source:?}, {scheme}");
+                    assert_eq!(resolve_var_references_for_color_scheme(source, &empty, scheme),
+                        original(source, &empty, scheme), "empty scope: {source:?}, {scheme}");
+                }
+            }
+        }
+    }
+
+    fn original_light_dark(val: &str, scheme: &str) -> String {
+        let dark = super::super::value_parse::color_scheme_context().unwrap_or_else(|| {
+            super::super::value_parse::used_dark_scheme(scheme, crate::css::color_scheme_preference())
+        });
+        if !contains_light_dark_function(val) { return val.to_string(); }
+        resolve_light_dark_components(val, dark, 0)
+    }
+
+    #[test]
+    fn owned_light_dark_handoff_counts_avoided_nonempty_clone_bytes() {
+        let _context = super::super::value_parse::enter_color_scheme("light", true);
+        struct Reset(Option<[usize; 2]>);
+        impl Drop for Reset {
+            fn drop(&mut self) { HANDOFF_WORK.with(|work| work.set(self.0)); }
+        }
+        let _reset = Reset(HANDOFF_WORK.with(|work| work.replace(Some([0; 2]))));
+        let variables = variables();
+        for (source, expected) in [
+            ("17px", "17px"), ("var(--plain)", "17px"),
+            ("env(unknown,9px)", "9px"), ("var(--missing, red)", "red"),
+        ] {
+            assert_eq!(resolve_var_references_for_color_scheme(source, &variables, "light"), expected);
+        }
+        assert_eq!(HANDOFF_WORK.with(Cell::get), Some([4, 14]));
+        for source in ["", "var(--empty)", "env(unknown)", "var(--choice)", "LIGHT-DARK(red, blue)"] {
+            assert_eq!(resolve_var_references_for_color_scheme(source, &variables, "light"),
+                original(source, &variables, "light"));
+        }
+        // Borrowed callers still receive owned output and must not count as handoffs.
+        assert_eq!(resolve_light_dark_functions("17px", "light"), "17px");
+        assert_eq!(HANDOFF_WORK.with(Cell::get), Some([4, 14]));
+        let owned = String::from("nonempty owned buffer");
+        let pointer = owned.as_ptr();
+        let result = resolve_light_dark_functions_cow(std::borrow::Cow::Owned(owned), "light").into_owned();
+        assert_eq!(result.as_ptr(), pointer, "the existing allocation must survive the handoff");
+    }
+
+    #[test]
+    #[ignore = "manual paired benchmark of complete variable/environment/light-dark resolution"]
+    fn owned_light_dark_handoff_complete_operation_paired_benchmark() {
+        let _context = super::super::value_parse::enter_color_scheme("dark", true);
+        let variables = variables();
+        let mut inputs: Vec<String> = sources().into_iter().map(str::to_owned).collect();
+        inputs.push("plain declaration payload ".repeat(128));
+        let run = |baseline: bool, iterations: usize| {
+            let start = Instant::now();
+            let mut bytes = 0usize;
+            for _ in 0..iterations {
+                for scheme in ["light", "dark", "light dark"] {
+                    for source in &inputs {
+                        let value = if baseline {
+                            original(black_box(source), black_box(&variables), black_box(scheme))
+                        } else {
+                            resolve_var_references_for_color_scheme(
+                                black_box(source), black_box(&variables), black_box(scheme))
+                        };
+                        bytes = bytes.wrapping_add(black_box(&value).len());
+                    }
+                }
+            }
+            (start.elapsed(), black_box(bytes))
+        };
+        assert_eq!(run(true, 2).1, run(false, 2).1);
+        let mut totals = [Duration::ZERO; 2];
+        for pair in 0..8 {
+            let order = if pair % 2 == 0 { [true, false] } else { [false, true] };
+            let mut bytes = [0; 2];
+            for baseline in order {
+                let (elapsed, count) = run(baseline, 500);
+                let index = usize::from(!baseline);
+                totals[index] += elapsed;
+                bytes[index] = count;
+                eprintln!("pair={pair} baseline={baseline} elapsed={elapsed:?} output_bytes={count}");
+            }
+            assert_eq!(bytes[0], bytes[1]);
+        }
+        eprintln!("complete-operation totals: original={:?} owned_handoff={:?}", totals[0], totals[1]);
+    }
 }
 
 #[cfg(test)]
@@ -2064,22 +2912,18 @@ pub(crate) fn split_top_level_comma(s: &str) -> Option<(&str, &str)> {
     Some((&s[..comma], &s[comma + 1..]))
 }
 
-pub(crate) fn resolve_var_pass(val: &str, variables: &HashMap<String, String>) -> String {
-    resolve_var_pass_with_depth(val, variables, 0)
-}
-
-fn resolve_var_pass_with_depth(
+/// One substitution pass over `val`, whose first `var()` is `first`.
+fn resolve_var_pass_from(
     val: &str,
-    variables: &HashMap<String, String>,
+    variables: &crate::types::var_map::VarMap,
     depth: usize,
+    first: (usize, usize, usize),
 ) -> String {
-    if !contains_var_function(val) {
-        return val.to_string();
-    }
     let mut out = super::syntax::ComponentWriter::default();
     let mut rest = val;
+    let mut found = Some(first);
     while !rest.is_empty() {
-        if let Some((start, body_start, end)) = find_var_function(rest) {
+        if let Some((start, body_start, end)) = found.take().or_else(|| first_var_function(rest)) {
             out.push(&rest[..start]);
             let inner = &rest[body_start..end - 1];
             let original = &rest[start..end];
@@ -2093,10 +2937,8 @@ fn resolve_var_pass_with_depth(
             let mut resolved_name = name.to_string();
             if depth < 32 {
                 for _ in 0..10 {
-                    if !contains_var_function(&resolved_name) {
-                        break;
-                    }
-                    let next = resolve_var_pass_with_depth(&resolved_name, variables, depth + 1);
+                    let Some(first) = first_var_function(&resolved_name) else { break };
+                    let next = resolve_var_pass_from(&resolved_name, variables, depth + 1, first);
                     if next == resolved_name {
                         break;
                     }
@@ -2121,12 +2963,19 @@ fn resolve_var_pass_with_depth(
 }
 
 pub(crate) fn contains_var_function(value: &str) -> bool {
+    first_var_function(value).is_some()
+}
+
+/// `find_var_function`, skipping the tokenizer for values that cannot spell a
+/// `var(` function token: one needs the literal bytes or an escape.
+pub(crate) fn first_var_function(value: &str) -> Option<(usize, usize, usize)> {
     (value
         .as_bytes()
         .windows(4)
-        .any(|part| part.eq_ignore_ascii_case(b"var("))
+        .any(|part| part[0] | 0x20 == b'v' && part.eq_ignore_ascii_case(b"var("))
         || value.contains('\\'))
-        && find_var_function(value).is_some()
+        .then(|| find_var_function(value))
+        .flatten()
 }
 
 pub(crate) fn find_var_function(value: &str) -> Option<(usize, usize, usize)> {
@@ -2275,7 +3124,10 @@ mod marker_content_grammar_tests {
         let counters = HashMap::from([("n".to_string(), vec![1, 2])]);
         for (source, expected) in [
             (r#"c\6f unter(\6e , upper-roman)"#, "II"),
-            (r#"COUNTERS(n, ",", "*")"#, "*,*"),
+            // A string is not a `<counter-style>` (css-lists-3; Chrome 156),
+            // so the whole value is invalid.
+            (r#"COUNTERS(n, ",", "*")"#, ""),
+            (r#"COUNTERS(n, ",", lower-alpha)"#, "a,b"),
             (r#"counters(missing, ".")"#, "0"),
         ] {
             let template = resolve_content_value(source);
@@ -2366,6 +3218,34 @@ fn parse_content_list(
             continue;
         }
         let (name, end, function) = super::syntax::name_token(token)?;
+        // css-images-4 §2.6: a `cross-fade()` is an `<image>` too; over
+        // images it is composited into one bitmap (`cross_fade_content_bitmap`).
+        if !alternative && function && (gradient_function_name(&name) || name.eq_ignore_ascii_case("cross-fade")) {
+            matches!(super::property_defs::parse_background_image_layer(token),
+                Some(super::property_defs::ParsedBackgroundImage::Gradient(_))).then_some(())?;
+            parts.push(crate::types::GeneratedContentPart::Gradient(token.to_owned()));
+            continue;
+        }
+        // `filter(url(...), <filters>)`: the image loads by its URL; the
+        // element-replacement painter runs the list over it at its concrete
+        // size (`content_value` keeps the source text).
+        if !alternative && function && name.eq_ignore_ascii_case("filter") {
+            match super::property_defs::parse_background_image_layer(token)? {
+                super::property_defs::ParsedBackgroundImage::ImageSet { url, .. } => parts.push(Image(url)),
+                super::property_defs::ParsedBackgroundImage::Gradient(_) =>
+                    parts.push(crate::types::GeneratedContentPart::Gradient(token.to_owned())),
+                _ => return None,
+            }
+            continue;
+        }
+        if !alternative && function && (name.eq_ignore_ascii_case("image-set")
+            || name.eq_ignore_ascii_case("-webkit-image-set"))
+        {
+            // The candidate for a 1x display, as for backgrounds; none usable is
+            // an invalid image.
+            parts.push(super::property_defs::content_image_set_part(token)?);
+            continue;
+        }
         if !function {
             if end != token.len() || alternative {
                 return None;
@@ -2405,13 +3285,20 @@ fn parse_content_list(
                         return None;
                     }
                 }
+                // css-lists-3 `counter()`: `<counter-style>` is a `<counter-style-name>`
+                // (css-counter-styles-3: a `<custom-ident>` other than `none`, so
+                // not a CSS-wide keyword or `default`) or `symbols()`. A string
+                // is not one, unlike in `list-style-type` (Chrome 156 agrees:
+                // `counter(x, "*")` and `counter(x, inherit)` are invalid). WPT
+                // `content-invalid` rejects `counter(x, none)` with the spec;
+                // Chrome 155 still accepts it (CSS 2.1 legacy).
                 if let Some(style) = args.get(minimum) {
-                    let ident = super::syntax::keyword_token(style);
-                    let string = super::syntax::string_token(style)
-                        .is_some_and(|(_, end)| end == style.len());
-                    if ident.is_none() && !string
-                        && super::value_parse::parse_symbols_counter_style(style).is_none() {
-                        return None;
+                    match super::syntax::keyword_token(style) {
+                        Some(ident) => if ["none", "initial", "inherit", "unset", "revert", "revert-layer", "default"]
+                            .iter().any(|keyword| ident.eq_ignore_ascii_case(keyword)) {
+                            return None;
+                        },
+                        None => { super::value_parse::parse_symbols_counter_style(style)?; }
                     }
                 }
                 parts.push(Text(format!("\x01{name}({body})\x01")));
@@ -2430,11 +3317,15 @@ fn parse_content_list(
                 {
                     return None;
                 }
-                if let Some(fallback) = args.get(1) {
-                    let (_, end) = super::syntax::string_token(fallback)?;
-                    if end != fallback.len() {
-                        return None;
-                    }
+                // css-values-5 §7.7: the fallback is any `<declaration-value>`;
+                // a non-string one invalidates the content only when it is
+                // used (WPT attr-notype-fallback).
+                if let Some(fallback) = args.get(1)
+                    && !super::syntax::string_token(fallback).is_some_and(|(_, end)| end == fallback.len())
+                    && attrs.is_some_and(|attrs| super::syntax::keyword_token(head[0]).is_none_or(|name|
+                        attrs.get(name.as_ref()).is_none() && attrs.get(name.to_ascii_lowercase().as_str()).is_none()))
+                {
+                    return None;
                 }
                 if let Some(attrs) = attrs {
                     parts.push(Text(resolve_attr_content(&format!("attr({body})"), attrs)));
@@ -2456,7 +3347,8 @@ pub(crate) fn render_content_parts(
     for part in parts {
         match part {
             Text(text) => out.push_str(text),
-            crate::types::GeneratedContentPart::Image(_) | crate::types::GeneratedContentPart::CounterImage(_) => {},
+            crate::types::GeneratedContentPart::Image(_) | crate::types::GeneratedContentPart::Gradient(_)
+                | crate::types::GeneratedContentPart::CounterImage(_) => {},
             Quote { open, emit } => {
                 if !open {
                     if *depth == 0 {
@@ -2500,7 +3392,13 @@ fn resolve_attr_content(tok: &str, attrs: &crate::dom::attrs::AttrMap) -> String
     let Some(name) = head.first().and_then(|token| super::syntax::keyword_token(token)) else {
         return String::new();
     };
-    if let Some(value) = attrs.get(name.as_ref()) {
+    // HTML lower-cases attribute names when parsing, so in an HTML document
+    // `attr(Foo)` names the attribute `foo` (css-values-5 attr(); WPT
+    // css-content attr-case-sensitivity-001).
+    if let Some(value) = attrs.get(name.as_ref())
+        .or_else(|| name.bytes().any(|byte| byte.is_ascii_uppercase())
+            .then(|| attrs.get(name.to_ascii_lowercase().as_str())).flatten())
+    {
         return value.clone();
     }
     args.get(1)
@@ -2509,6 +3407,7 @@ fn resolve_attr_content(tok: &str, attrs: &crate::dom::attrs::AttrMap) -> String
 }
 
 /// Resolve counter() and counters() through the caller's shared representation engine.
+#[cfg(test)]
 pub(crate) fn resolve_counters_in_content_with(
     content: &str,
     counters: &HashMap<String, Vec<i32>>,
@@ -2553,6 +3452,13 @@ pub(crate) fn resolve_counters_in_content_parts_with(
     let mut out = Vec::new();
     let mut rest = content;
     while let Some(start) = rest.find('\x01') {
+        // A U+0001 that opens no marker is text (`content: "\0001"`, WPT
+        // css-text `white-space/control-chars-001`).
+        if !(rest[start + 1..].starts_with("counter(") || rest[start + 1..].starts_with("counters(")) {
+            append_generated_text(&mut out, &rest[..start + 1]);
+            rest = &rest[start + 1..];
+            continue;
+        }
         append_generated_text(&mut out, &rest[..start]);
         rest = &rest[start + 1..];
         if let Some(end) = rest.find('\x01') {
@@ -2599,7 +3505,7 @@ pub(crate) fn resolve_counters_in_content_parts_with(
     out
 }
 
-fn split_counter_function_args(inner: &str) -> Vec<&str> {
+pub(super) fn split_counter_function_args(inner: &str) -> Vec<&str> {
     let mut args = Vec::new();
     let mut start = 0usize;
     for i in super::syntax::top_level_delimiters(inner, b',') {
@@ -3066,7 +3972,8 @@ fn parse_counter_declarations(
         {
             expression.push(function.next().unwrap());
         }
-        if function.peek() == Some(&'(') {
+        // `reversed(` starts the next counter, not a math-function value.
+        if function.peek() == Some(&'(') && !(allow_reversed && expression.eq_ignore_ascii_case("reversed")) {
             let mut depth = 0usize;
             for c in function.by_ref() {
                 expression.push(c);
@@ -3225,24 +4132,24 @@ pub fn apply_border_shorthand(style: &mut ComputedStyle, v: &str) {
     // Component tokens need not have whitespace between them (8px#d33a2c).
     for part in super::syntax::split_component_tokens(v) {
         if let Some(bs) = try_parse_border_style(part) {
-            style.border_top_style = bs;
-            style.border_right_style = bs;
-            style.border_bottom_style = bs;
-            style.border_left_style = bs;
+            style.border.border_top_style = bs;
+            style.border.border_right_style = bs;
+            style.border.border_bottom_style = bs;
+            style.border.border_left_style = bs;
         } else if let Some(c) = parse_color(part) {
-            style.border_top_color = c;
-            style.border_right_color = c;
-            style.border_bottom_color = c;
-            style.border_left_color = c;
+            style.border.border_top_color = c;
+            style.border.border_right_color = c;
+            style.border.border_bottom_color = c;
+            style.border.border_left_color = c;
         } else {
             let w = super::value_parse::parse_border_width(part).unwrap_or(CssLength::Auto);
             // `parse_length` reports an unrecognised token as `auto`; the
             // intrinsic keywords are equally not border widths.
             if !w.is_auto() {
-                style.border_top_width = w.clone();
-                style.border_right_width = w.clone();
-                style.border_bottom_width = w.clone();
-                style.border_left_width = w;
+                style.border.border_top_width = w.clone();
+                style.border.border_right_width = w.clone();
+                style.border.border_bottom_width = w.clone();
+                style.border.border_left_width = w;
             }
         }
     }
@@ -3287,9 +4194,44 @@ pub(crate) fn parse_url_function(v: &str) -> Option<(String, usize)> {
         let body = body.trim_start_matches([' ', '\t', '\n', '\r', '\x0c']);
         let (value, tail) = consume_css_string(body)?;
         let (trivia, _) = super::syntax::trivia_prefix(tail);
-        return (trivia == tail.len()).then_some((value, end));
+        if trivia == tail.len() { return Some((value, end)); }
+        return link_parameter_modifiers(&value, &tail[trivia..]).map(|value| (value, end));
     }
     Some((unescape_css_string(body), end))
+}
+
+/// css-link-params-1 §2.3: `url("file.svg" param(--name, value) ...)`. The
+/// `param()` url modifiers pass link parameters to the resource after the
+/// URL fragment's, so a name in both takes the modifier's value (§2: the
+/// list is the `link-parameters` property, then the fragment, then the
+/// modifiers, the last of a name winning). They are carried as the URL's
+/// `#param()` fragment list (`svg::resources::link_parameters_from_fragment`),
+/// which is how a computed `url()` serializes them. Both the draft's
+/// `param(--name: value)` and WPT's `param(--name, value)` separators are
+/// read. Any other modifier is invalid (css-values-4 §4.5.1, unknown
+/// `<url-modifier>`s); so is a modifier on a URL whose fragment is not a
+/// parameter list, which this form cannot carry.
+fn link_parameter_modifiers(url: &str, mut tail: &str) -> Option<String> {
+    let mut params = Vec::new();
+    while !tail.is_empty() {
+        let (name, start, true) = super::syntax::name_token(tail)? else { return None; };
+        if !name.eq_ignore_ascii_case("param") { return None; }
+        let (body, end) = super::syntax::function_body(tail, start)?;
+        let split = body.find([',', ':'])?;
+        let (name, value) = (body[..split].trim(), body[split + 1..].trim());
+        if !name.starts_with("--") || name.len() < 3 { return None; }
+        params.push(format!("param({name}, {value})"));
+        tail = &tail[end..];
+        let (trivia, _) = super::syntax::trivia_prefix(tail);
+        tail = &tail[trivia..];
+    }
+    let joined = params.join(", ");
+    Some(match url.split_once('#') {
+        None => format!("{url}#{joined}"),
+        Some((_, fragment)) if fragment.trim().is_empty() => format!("{}{joined}", url),
+        Some((_, fragment)) if fragment.trim_start().starts_with("param(") => format!("{url}, {joined}"),
+        Some(_) => return None,
+    })
 }
 
 /// Resolve all `url()` references in CSS text relative to the CSS file's URL.
@@ -3300,7 +4242,10 @@ pub fn resolve_css_urls(css: &str, css_base_url: &str) -> String {
 }
 
 fn resolve_css_urls_inner(css: &str, css_base_url: &str, rewrite_image_sets: bool) -> String {
-    if css_base_url.is_empty() || !css_base_url.contains("://") {
+    // A local `<link>` sheet's base is its absolute file path (`file://`
+    // already stripped); its relative URLs resolve against it too (WPT
+    // filter-effects `svg-relative-urls-002`).
+    if css_base_url.is_empty() || !(css_base_url.contains("://") || css_base_url.starts_with('/')) {
         return css.to_string();
     }
     let mut result = String::with_capacity(css.len());
@@ -3386,7 +4331,7 @@ fn append_resolved_css_url(result: &mut String, resolved: &str) {
 /// Returns (offset_x, offset_y, blur_radius, color).
 pub fn parse_shadow_value(v: &str) -> (f32, f32, f32, Color) {
     let initial = ComputedStyle::INITIAL_FONT_SIZE_PX;
-    let color = ComputedStyle::default().color;
+    let color = ComputedStyle::default().text.color;
     let Some(values) = super::shadow::parse_text_shadows(v) else {
         return (0.0, 0.0, 0.0, color);
     };
@@ -3503,17 +4448,46 @@ fn function_body(s: &str, open: usize) -> Option<&str> {
 struct RawStop {
     color: Color,
     current_color: bool,
+    authored: Option<Box<super::color_interpolation::AuthoredColor>>,
+    modern: bool,
     pos: Option<f32>,
     authored_position: Option<GradientStopPosition>,
     interpolation_hint: bool,
+    current_source: Option<Box<str>>,
 }
 
-fn parse_gradient_stop_color(value: &str) -> Option<(Color, bool)> {
+struct StopColor {
+    color: Color,
+    current_color: bool,
+    authored: Option<Box<super::color_interpolation::AuthoredColor>>,
+    modern: bool,
+    current_source: Option<Box<str>>,
+}
+
+fn parse_gradient_stop_color(value: &str) -> Option<StopColor> {
     if super::syntax::keyword_eq(value, "currentcolor") {
-        Some((Color::TRANSPARENT, true))
-    } else {
-        parse_color(value).map(|color| (color, false))
+        return Some(StopColor { color: Color::TRANSPARENT, current_color: true, authored: None, modern: false,
+            current_source: None });
     }
+    // A color function naming `currentcolor` resolves with the element's
+    // `color` at computed-value time, like the bare keyword (css-color-5 §3,
+    // WPT css-images color-stop-*-currentcolor-invalidation).
+    if super::value_parse::is_current_color_function(value) {
+        return Some(StopColor { color: Color::TRANSPARENT, current_color: true, authored: None,
+            modern: !super::value_parse::color_is_legacy(value), current_source: Some(value.into()) });
+    }
+    let color = parse_color(value)?;
+    use super::color_interpolation::ColorInterpolationSpace as Space;
+    // Kept when the sRGB bytes lose information: a missing component, or a
+    // color(srgb) outside the byte range, or a color in a wider space (an `lch()` or
+    // `color-mix()` stop interpolates from its exact values, css-color-4 §12).
+    let authored = super::value_parse::authored_color(value)
+        .filter(|authored| authored.missing.contains(&true)
+            || !matches!(authored.space, Space::Srgb | Space::Hsl | Space::Hwb)
+            || authored.space == Space::Srgb && authored.slots.iter().any(|slot| !(0.0..=255.0).contains(slot)))
+        .map(Box::new);
+    Some(StopColor { color, current_color: false, authored, modern: !super::value_parse::color_is_legacy(value),
+        current_source: None })
 }
 
 /// A stop position as a fraction of the gradient line.
@@ -3555,17 +4529,19 @@ fn push_color_stop(component: &str, conic: bool, out: &mut Vec<RawStop>) -> bool
     }
     let parts = super::syntax::split_component_tokens(c);
     let Some((first, positions)) = parts.split_first() else { return false; };
-    let (color, current_color) = match parse_gradient_stop_color(first) {
-        Some(c) => c,
-        None => return false,
+    let Some(StopColor { color, current_color, authored, modern, current_source }) = parse_gradient_stop_color(first) else {
+        return false;
     };
     if positions.is_empty() {
         out.push(RawStop {
             color,
             current_color,
+            authored,
+            modern,
             pos: None,
             authored_position: None,
             interpolation_hint: false,
+            current_source,
         });
         return true;
     }
@@ -3577,9 +4553,12 @@ fn push_color_stop(component: &str, conic: bool, out: &mut Vec<RawStop>) -> bool
         out.push(RawStop {
             color,
             current_color,
+            authored: authored.clone(),
+            modern,
             pos,
             authored_position: Some(authored_position),
             interpolation_hint: false,
+            current_source: current_source.clone(),
         });
     }
     true
@@ -3654,10 +4633,17 @@ pub(crate) fn resolve_gradient_color_stops_in_space(
     context: crate::types::TransformCtx,
     interpolation: Option<super::color_interpolation::ColorInterpolationMethod>,
 ) -> Vec<(Color, f32)> {
-    // The raster backend already interpolates in sRGB; explicit sRGB needs no
-    // extra samples, while its authored method remains available for CSSOM.
-    let interpolation = interpolation.filter(|method|
-        method.space != super::color_interpolation::ColorInterpolationSpace::Srgb);
+    use super::color_interpolation::{ColorInterpolationMethod, ColorInterpolationSpace, HueInterpolation};
+    // css-images-4 §3.1: an omitted method is Oklab unless every stop is a
+    // legacy color. The raster backend already interpolates in sRGB, so sRGB
+    // needs extra samples only to carry missing components.
+    let carrying = stops.iter().any(|stop| stop.authored.as_ref()
+        .is_some_and(|authored| authored.missing.contains(&true)));
+    let method = interpolation.or_else(|| stops.iter().any(|stop| stop.modern).then_some(
+        ColorInterpolationMethod { space: ColorInterpolationSpace::Oklab, hue: HueInterpolation::Shorter }));
+    let interpolation = method.filter(|method| carrying || method.space != ColorInterpolationSpace::Srgb)
+        .or_else(|| carrying.then_some(
+            ColorInterpolationMethod { space: ColorInterpolationSpace::Srgb, hue: HueInterpolation::Shorter }));
     let has_hints = stops.iter().any(|stop| stop.interpolation_hint);
     if !has_hints && interpolation.is_none()
         && stops
@@ -3676,16 +4662,22 @@ pub(crate) fn resolve_gradient_color_stops_in_space(
         .map(|stop| RawStop {
             color: stop.color,
             current_color: stop.current_color,
+            authored: stop.authored.clone(),
+            modern: stop.modern,
             authored_position: None,
             interpolation_hint: stop.interpolation_hint,
+            current_source: None,
             pos: stop.authored_position.as_ref().map(|position| match position {
                 GradientStopPosition::Angle(value) => *value / 360.0,
-                GradientStopPosition::LengthPercentage(position) => position.resolve_vp(
+                // Container units name the painted box's query containers
+                // (css-conditional-5 §container-lengths, WPT container-units-gradient).
+                GradientStopPosition::LengthPercentage(position) => position.resolve_query_vp(
                     context.font_px,
                     basis,
                     context.root_font_px,
                     context.viewport_w,
                     context.viewport_h,
+                    crate::renderer::display_list_builder::paint_query_sizes(),
                 ) / basis,
             }),
         })
@@ -3694,6 +4686,7 @@ pub(crate) fn resolve_gradient_color_stops_in_space(
     if has_hints || interpolation.is_some() {
         let resolved = used.iter().map(|stop| super::gradient_hints::Stop {
             color: stop.color,
+            authored: stop.authored.as_deref().copied(),
             position: stop.pos.unwrap_or(0.0),
             hint: stop.interpolation_hint,
         });
@@ -3719,7 +4712,7 @@ fn parse_legacy_webkit_gradient(style: &mut ComputedStyle, layer: &str, name_at:
         return;
     }
     let point = |value: &str| -> Option<(f32, f32)> {
-        let mut parts = value.split_whitespace();
+        let mut parts = super::syntax::split_component_values(value).into_iter();
         let coordinate = |part: &str| -> Option<f32> {
             match part.to_ascii_lowercase().as_str() {
                 "left" | "top" => Some(0.0),
@@ -3752,7 +4745,7 @@ fn parse_legacy_webkit_gradient(style: &mut ComputedStyle, layer: &str, name_at:
             }
             let position = parse_stop_position(components[0].trim())
                 .or_else(|| components[0].trim().parse::<f32>().ok());
-            if let (Some(position), Some((color, current_color))) =
+            if let (Some(position), Some(StopColor { color, current_color, .. })) =
                 (position, parse_gradient_stop_color(components[1].trim()))
             {
                 stops.push(GradientStop {
@@ -3761,6 +4754,10 @@ fn parse_legacy_webkit_gradient(style: &mut ComputedStyle, layer: &str, name_at:
                     current_color,
                     authored_position: Some(CssLength::Percent(position * 100.0).into()),
                     interpolation_hint: false,
+                    authored: None,
+                    modern: false,
+                    resolved_current_color: false,
+                    current_source: None,
                 });
             }
             continue;
@@ -3770,22 +4767,26 @@ fn parse_legacy_webkit_gradient(style: &mut ComputedStyle, layer: &str, name_at:
         let Some(inner) = function_body(arg, open) else {
             return;
         };
-        if let Some((color, current_color)) = parse_gradient_stop_color(inner.trim()) {
+        if let Some(StopColor { color, current_color, .. }) = parse_gradient_stop_color(inner.trim()) {
             stops.push(GradientStop {
                 color,
                 position,
                 current_color,
                 authored_position: Some(CssLength::Percent(position * 100.0).into()),
                 interpolation_hint: false,
+                authored: None,
+                modern: false,
+                resolved_current_color: false,
+                current_source: None,
             });
         }
     }
     if stops.len() < 2 {
         return;
     }
-    style.gradient_type = GradientType::Linear;
-    style.gradient_direction = GradientDirection::Angle(angle);
-    style.gradient_angle = angle;
+    style.background.gradient_type = GradientType::Linear;
+    style.background.gradient_direction = GradientDirection::Angle(angle);
+    style.background.gradient_angle = angle;
     style.rare_mut().gradient_stops = stops;
     style.rare_mut().gradient_interpolation = None;
 }
@@ -3898,6 +4899,8 @@ pub fn apply_gradient(style: &mut ComputedStyle, v: &str) {
             }
             if !tokens.is_empty() {
                 if !super::syntax::keyword_eq(tokens[0], "at") { return; }
+                // No 3-value `<position>` in gradients (WPT, Chrome 155).
+                if tokens[1..].iter().take_while(|token| !super::syntax::keyword_eq(token, "in")).count() == 3 { return; }
                 let Some(position) = super::property_defs::parse_background_position_pair(&tokens[1..].join(" ")) else { return; };
                 conic_position = position;
             }
@@ -3920,9 +4923,12 @@ pub fn apply_gradient(style: &mut ComputedStyle, v: &str) {
             raw.push(RawStop {
                 color: Color::TRANSPARENT,
                 current_color: false,
+                authored: None,
+                modern: false,
                 pos,
                 authored_position: Some(authored_position),
                 interpolation_hint: true,
+                current_source: None,
             });
             previous_hint = true;
         } else {
@@ -3937,8 +4943,8 @@ pub fn apply_gradient(style: &mut ComputedStyle, v: &str) {
             // **The direction is OPTIONAL** (css-images-3 §3.4.1). Only consume
             // the first component when it really is one; otherwise it is a
             // colour stop and belongs to the stop list.
-            style.gradient_direction = direction.unwrap_or_default();
-            style.gradient_angle = match style.gradient_direction {
+            style.background.gradient_direction = direction.unwrap_or_default();
+            style.background.gradient_angle = match style.background.gradient_direction {
                 GradientDirection::Angle(angle) => angle,
                 GradientDirection::Corner { x, y } => match (x, y) {
                     (1, -1) => 45.0,
@@ -3965,13 +4971,13 @@ pub fn apply_gradient(style: &mut ComputedStyle, v: &str) {
         GradientType::None => {}
         GradientType::Conic | GradientType::RepeatingConic => {
             reset_radial_gradient_descriptor(style);
-            style.gradient_angle = conic_angle;
-            style.gradient_direction = GradientDirection::Angle(conic_angle);
-            (style.gradient_radial_position_x, style.gradient_radial_position_y) = conic_position;
+            style.background.gradient_angle = conic_angle;
+            style.background.gradient_direction = GradientDirection::Angle(conic_angle);
+            (style.background.gradient_radial_position_x, style.background.gradient_radial_position_y) = conic_position;
         }
     }
 
-    style.gradient_type = kind;
+    style.background.gradient_type = kind;
     style.rare_mut().gradient_interpolation = interpolation;
     fixup_color_stops(&mut raw);
     let stops = &mut style.rare_mut().gradient_stops;
@@ -3982,16 +4988,20 @@ pub fn apply_gradient(style: &mut ComputedStyle, v: &str) {
         current_color: s.current_color,
         authored_position: s.authored_position.clone(),
         interpolation_hint: s.interpolation_hint,
+        authored: s.authored.clone(),
+        modern: s.modern,
+        resolved_current_color: false,
+        current_source: s.current_source.clone(),
     }));
 }
 
 fn reset_radial_gradient_descriptor(style: &mut ComputedStyle) {
-    style.gradient_radial_shape = GradientRadialShape::Ellipse;
-    style.gradient_radial_size = GradientRadialSize::FarthestCorner;
-    style.gradient_radial_radius_x = CssLength::Auto;
-    style.gradient_radial_radius_y = CssLength::Auto;
-    style.gradient_radial_position_x = CssLength::Percent(50.0);
-    style.gradient_radial_position_y = CssLength::Percent(50.0);
+    style.background.gradient_radial_shape = GradientRadialShape::Ellipse;
+    style.background.gradient_radial_size = GradientRadialSize::FarthestCorner;
+    style.background.gradient_radial_radius_x = CssLength::Auto;
+    style.background.gradient_radial_radius_y = CssLength::Auto;
+    style.background.gradient_radial_position_x = CssLength::Percent(50.0);
+    style.background.gradient_radial_position_y = CssLength::Percent(50.0);
 }
 
 fn apply_radial_gradient_descriptor(style: &mut ComputedStyle, descriptor: &str) -> bool {
@@ -3999,6 +5009,9 @@ fn apply_radial_gradient_descriptor(style: &mut ComputedStyle, descriptor: &str)
     let at = tokens.iter().position(|t| super::syntax::keyword_eq(t, "at"));
     let before = &tokens[..at.unwrap_or(tokens.len())];
     let position = if let Some(at) = at {
+        // css-images-4 `<position>` in gradients has no 3-value form
+        // (WPT `gradient-position-invalid`, Chrome 155).
+        if tokens.len() - at - 1 == 3 { return false; }
         let position = tokens[at + 1..].join(" ");
         let Some(position) = super::property_defs::parse_background_position_pair(&position) else {
             return false;
@@ -4061,63 +5074,67 @@ fn apply_radial_gradient_descriptor(style: &mut ComputedStyle, descriptor: &str)
         radii.push(length);
     }
     reset_radial_gradient_descriptor(style);
-    style.gradient_radial_shape = shape;
+    style.background.gradient_radial_shape = shape;
     if let Some(size) = size {
-        style.gradient_radial_size = size;
+        style.background.gradient_radial_size = size;
     }
     if let Some(rx) = radii.first() {
-        style.gradient_radial_radius_x = rx.clone();
-        style.gradient_radial_radius_y = radii.get(1).cloned().unwrap_or_else(|| rx.clone());
+        style.background.gradient_radial_radius_x = rx.clone();
+        style.background.gradient_radial_radius_y = radii.get(1).cloned().unwrap_or_else(|| rx.clone());
     }
 
     if let Some((x, y)) = position {
-        style.gradient_radial_position_x = x;
-        style.gradient_radial_position_y = y;
+        style.background.gradient_radial_position_x = x;
+        style.background.gradient_radial_position_y = y;
     }
     true
 }
 
 pub fn apply_font_shorthand(style: &mut ComputedStyle, v: &str) {
-    let Some(super::font::ParsedFontShorthand::Explicit(parsed)) =
+    let Some(super::font::ParsedFontShorthand::Explicit(parsed) | super::font::ParsedFontShorthand::System(parsed)) =
         super::font::parse_font_shorthand(v) else { return; };
     apply_parsed_font_shorthand(style, parsed);
 }
 
 pub(crate) fn apply_parsed_font_shorthand(style: &mut ComputedStyle, parsed: super::font::FontShorthand) {
-    let inherited_font_weight = style.relative_font_weight_base.unwrap_or(style.font_weight);
-    style.font_style = parsed.style;
-    style.small_caps = parsed.small_caps;
+    let inherited_font_weight = style.relative_font_weight_base.unwrap_or(style.font.font_weight);
+    style.font.font_style = parsed.style;
+    style.font.font_style_oblique_angle = parsed.oblique_angle;
+    style.font.small_caps = parsed.small_caps;
     CSS_INITIAL_STYLE.with(|defaults| {
-        style.font_variant_alternates.clone_from(&defaults.font_variant_alternates);
+        style.font.font_variant_alternates.clone_from(&defaults.font.font_variant_alternates);
         if parsed.small_caps {
-            style.font_variant_caps.clear();
-            style.font_variant_caps.push_str("small-caps");
+            style.font.font_variant_caps.clear();
+            style.font.font_variant_caps.push_str("small-caps");
         } else {
-            style.font_variant_caps.clone_from(&defaults.font_variant_caps);
+            style.font.font_variant_caps.clone_from(&defaults.font.font_variant_caps);
         }
-        style.font_variant_east_asian.clone_from(&defaults.font_variant_east_asian);
-        style.font_variant_emoji.clone_from(&defaults.font_variant_emoji);
-        style.font_variant_ligatures.clone_from(&defaults.font_variant_ligatures);
-        style.font_kerning = defaults.font_kerning;
-        style.font_variant_numeric.clone_from(&defaults.font_variant_numeric);
-        style.font_variant_position.clone_from(&defaults.font_variant_position);
-        style.font_stretch = parsed.stretch.unwrap_or(defaults.font_stretch);
+        style.font.font_variant_east_asian.clone_from(&defaults.font.font_variant_east_asian);
+        style.font.font_variant_emoji.clone_from(&defaults.font.font_variant_emoji);
+        style.font.font_variant_ligatures.clone_from(&defaults.font.font_variant_ligatures);
+        style.font.font_kerning = defaults.font.font_kerning;
+        style.font.font_variant_numeric.clone_from(&defaults.font.font_variant_numeric);
+        style.font.font_variant_position.clone_from(&defaults.font.font_variant_position);
+        style.font.font_stretch = parsed.stretch.unwrap_or(defaults.font.font_stretch);
     });
-    style.font_weight = match parsed.weight {
+    style.font.font_weight = match parsed.weight {
         super::font::ShorthandWeight::Absolute(weight) => weight,
         super::font::ShorthandWeight::Bolder => super::font::relative_bolder(inherited_font_weight),
         super::font::ShorthandWeight::Lighter => super::font::relative_lighter(inherited_font_weight),
     };
-    style.font_size = parsed.size;
-    style.line_height = parsed.line_height;
-    style.font_family = parsed.family;
+    style.font.font_size = parsed.size;
+    // Only `font-size` keywords record a `medium` multiple.
+    style.font.font_size_keyword = None;
+    style.font.line_height = parsed.line_height;
+    style.font.font_family = parsed.family;
+    style.font.sync_family_locale();
     if let Some(rare) = style.rare.as_deref_mut() {
         rare.font_feature_settings.clear();
         rare.compiled_font_feature_settings = None;
         rare.compiled_variant_features = None;
         rare.font_variation_settings.clear();
     }
-
+    super::font_adjust::reset(style);
 }
 
 

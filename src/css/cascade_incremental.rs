@@ -2,6 +2,7 @@
 
 #![allow(unused_imports)]
 use super::*;
+use super::view_transition::{INACTIVE_SELECTOR_STATE, ViewTransitionSelectorState};
 use crate::types::*;
 use rayon::prelude::*;
 use std::collections::{HashMap, HashSet};
@@ -31,11 +32,13 @@ pub(crate) fn mark_viewport_style_subjects(
 ) -> bool {
     let axes = u8::from(previous.0 != current.0) | (u8::from(previous.1 != current.1) << 1);
     if axes == 0 { return false; }
+    // Every subject is marked: the refresh restyles clean descendants only
+    // when a restyled ancestor passes them different values.
     fn mark(node: &mut WebCore, axes: u8) -> bool {
-        if node.style.rare().viewport_style_axes & axes != 0 {
+        let subject = node.style.rare().viewport_style_axes & axes != 0;
+        if subject {
             node.cascade_dirty = true;
             node.layout.layout_dirty = true;
-            return true;
         }
         let mut descendants = false;
         for child in &mut node.children { descendants |= mark(child, axes); }
@@ -51,7 +54,7 @@ pub(crate) fn mark_viewport_style_subjects(
         }
         node.has_dirty_descendant |= descendants;
         node.has_dirty_layout_descendant |= descendants;
-        descendants
+        subject || descendants
     }
     mark(root, axes)
 }
@@ -97,10 +100,11 @@ fn state_matches(doc: &Document, sheet: &Stylesheet) -> crate::css::cascade::Mat
     let hover = build_hover_chain(&doc.root, doc.hovered_box);
     let focus = build_hover_chain(&doc.root, doc.focused_box);
     let active = build_hover_chain(&doc.root, doc.active_box);
-    match_normalized_tree(
+    match_normalized_tree_with_view_transition(
         &doc.root, sheet, doc.viewport_w, doc.viewport_h,
         doc.focused_box, doc.keyboard_focus, &hover, &focus, &active,
         doc.fragment_target_id(), &doc.base_url, None, true,
+        &doc.active_view_transition_selector_state(),
     )
 }
 
@@ -110,13 +114,142 @@ pub(crate) fn mark_added_stylesheet_subjects(
     doc: &mut Document,
     range: std::ops::Range<usize>,
 ) -> Option<bool> {
-    let rules = doc.stylesheet.rules.get(range)?;
+    let rules = doc.stylesheet.rules.get(range)?.to_vec();
+    if doc.stylesheet.rules.iter().any(|rule|
+        !rule.container_condition.is_empty() || !rule.nested_container_conditions.is_empty())
+    { return None; }
+    mark_rule_subjects(doc, rules, false)
+}
+
+/// Rules whose media outcome flips on a viewport change restyle only the
+/// elements their selectors match, in either direction: each is probed with
+/// its media condition removed. Container settlement still runs after the
+/// incremental cascade, as for viewport-dependent subjects. `false` keeps the
+/// full cascade.
+/// How a resize's flipped media rules can be restyled incrementally.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum MediaFlipMarking {
+    /// Their subjects are marked; restyle them and their subtrees.
+    Subjects,
+    /// They also changed custom properties: elements that use or declare an
+    /// affected variable are marked, and every other element below a restyled
+    /// one only takes its parent's new variables.
+    SubjectsWithVariables,
+}
+
+pub(crate) fn mark_media_flip_subjects(
+    doc: &mut Document, previous: (f32, f32), current: (f32, f32),
+) -> Option<MediaFlipMarking> {
+    let indices = doc.stylesheet.flipped_media_rules(previous, current)?;
+    let mut rules: Vec<_> = indices.iter().map(|&index| {
+        let mut rule = doc.stylesheet.rules[index].clone();
+        rule.media_condition = Default::default();
+        rule
+    }).collect();
+    if rules.is_empty() { return None; }
+    let declares = |rule: &CssRule| rule.declarations.keys().chain(rule.important_declarations.keys())
+        .any(|name| name.starts_with("--"));
+    if !rules.iter().any(declares) {
+        // Counters reach elements beyond the rules' subjects.
+        if rules.iter().any(|rule| rule.declarations.keys().chain(rule.important_declarations.keys())
+            .any(|name| name.starts_with("counter-")))
+        {
+            return None;
+        }
+        originating_element_probes(&mut rules);
+        return mark_rule_subjects(doc, rules, false).map(|_| MediaFlipMarking::Subjects);
+    }
+    let sheet = &doc.stylesheet;
+    // Style queries read custom properties outside element declarations: keep
+    // the full cascade.
+    if crate::css::has_container_style_queries(sheet) {
+        return None;
+    }
+    // Keyframes that read variables are sampled against the animated element's
+    // scope: restyle every element that declares an animation.
+    let keyframes_read_variables = sheet.keyframes.values().any(|stops| stops.iter().any(|stop|
+        stop.properties.iter().any(|(_, value)| value.contains("--"))));
+    // Every custom property a flipped rule declares, closed over declarations
+    // that reference one of them.
+    let mut affected: HashSet<String> = rules.iter().flat_map(|rule|
+        rule.declarations.keys().chain(rule.important_declarations.keys()))
+        .filter(|name| name.starts_with("--")).cloned().collect();
+    let mentions = |value: &str, names: &HashSet<String>| value.contains("--")
+        && names.iter().any(|name| value.contains(name.as_str()));
+    loop {
+        let before = affected.len();
+        for rule in &sheet.rules {
+            for (name, value) in rule.declarations.iter().chain(rule.important_declarations.iter()) {
+                if name.starts_with("--") && !affected.contains(name) && mentions(value, &affected) {
+                    affected.insert(name.clone());
+                }
+            }
+        }
+        if affected.len() == before { break; }
+    }
+    // Rules that read an affected variable or declare any custom property
+    // (their scope is rebuilt over the new inherited one).
+    let flipped: HashSet<usize> = indices.iter().copied().collect();
+    rules.extend(sheet.rules.iter().enumerate()
+        .filter(|(index, rule)| !flipped.contains(index) && (declares(rule)
+            || rule.declarations.values().chain(rule.important_declarations.values())
+                .any(|value| mentions(value, &affected))
+            || keyframes_read_variables && rule.declarations.keys().chain(rule.important_declarations.keys())
+                .any(|name| name.starts_with("animation"))))
+        .map(|(_, rule)| rule.clone()));
+    originating_element_probes(&mut rules);
+    let mut inline = HashSet::new();
+    Document::walk_all(&doc.root, &mut |node| {
+        if node.attributes.get("style").is_some_and(|style| style.contains("--")) {
+            inline.insert(node.node_id);
+        }
+    });
+    mark_rule_subjects(doc, rules, true)?;
+    mark_changed_subject_ids(&mut doc.root, &inline);
+    Some(MediaFlipMarking::SubjectsWithVariables)
+}
+
+/// These rules only select elements to restyle, and restyling more is exact:
+/// match each one's originating elements regardless of its pseudo-element or
+/// container condition, with no declarations.
+fn originating_element_probes(rules: &mut [CssRule]) {
+    for rule in rules {
+        rule.pseudo_element = PseudoElement::None;
+        rule.container_condition = Default::default();
+        rule.nested_container_conditions = Default::default();
+        rule.declarations = Default::default();
+        rule.important_declarations = Default::default();
+    }
+}
+
+/// Why a resize flipping custom properties between `previous` and `current`
+/// cannot take the incremental variable path, decided from the stylesheet
+/// alone (no matching); `None` admits it.
+pub(crate) fn media_flip_variables_refusal(doc: &Document, previous: (f32, f32), current: (f32, f32))
+    -> Option<&'static str>
+{
+    let sheet = &doc.stylesheet;
+    let Some(indices) = sheet.flipped_media_rules(previous, current) else { return Some("flips-outside-rules"); };
+    let declares = |rule: &CssRule| rule.declarations.keys().chain(rule.important_declarations.keys())
+        .any(|name| name.starts_with("--"));
+    if indices.is_empty() { return Some("no-flipped-rules"); }
+    if !indices.iter().any(|&index| declares(&sheet.rules[index])) { return Some("no-flipped-variables"); }
+    let mut shadow = false;
+    Document::walk_all(&doc.root, &mut |node| shadow |= node.shadow_root.is_some());
+    if shadow { return Some("shadow-root"); }
+    if !sheet.counter_styles.is_empty() { return Some("counter-style"); }
+    if crate::css::has_container_style_queries(sheet) { return Some("style-query"); }
+    if !sheet.rules.iter().all(|rule| rule.scope_selector.is_none() && rule.scope_limit_selector.is_none()
+        && rule.scopes.is_empty() && !rule.is_slotted && rule.slotted_slot_selector.is_none())
+    { return Some("scoped-or-slotted-rule"); }
+    None
+}
+
+fn mark_rule_subjects(doc: &mut Document, rules: Vec<CssRule>, allow_custom_properties: bool) -> Option<bool> {
     if rules.is_empty() || !doc.stylesheet.counter_styles.is_empty()
         || rules.iter().any(|rule| !subject_probe_rule_scope_safe(rule)
-            || rule.declarations.keys().chain(rule.important_declarations.keys())
-                .any(|name| name.starts_with("--")))
-        || doc.stylesheet.rules.iter().any(|rule|
-            !rule.container_condition.is_empty() || !rule.nested_container_conditions.is_empty())
+            || (!allow_custom_properties && rule.declarations.keys().chain(rule.important_declarations.keys())
+                .any(|name| name.starts_with("--"))))
     {
         return None;
     }
@@ -124,7 +257,7 @@ pub(crate) fn mark_added_stylesheet_subjects(
     Document::walk_all(&doc.root, &mut |node| shadow |= node.shadow_root.is_some());
     if shadow { return None; }
     let mut sheet = Stylesheet::default();
-    sheet.rules = rules.to_vec();
+    sheet.rules = rules;
     sheet.set_media_environment(doc.viewport_w, doc.viewport_h, doc.device_pixel_ratio);
     sheet.rebuild_index();
     let mut destinations = state_matches(doc, &sheet);
@@ -159,6 +292,7 @@ fn state_matches_on_subjects(
     let matches = crate::css::cascade_parallel::prepare_cascade_probe(
         normalized.as_ref().unwrap_or(&doc.root), sheet,
         doc.viewport_w, doc.viewport_h, None, true, Some(&filter))
+        .with_view_transition_state(&doc.active_view_transition_selector_state())
         .matches(doc.focused_box, doc.keyboard_focus, &hover, &focus, &active,
             doc.fragment_target_id(), &doc.base_url);
     drop_normalized_match_tree(normalized, true);
@@ -381,6 +515,10 @@ fn local_state_matches(
     let mut matches = crate::css::cascade::MatchMap::new();
     let mut candidates = Vec::new();
     let siblings = std::sync::Arc::new(Vec::new());
+    let view_transition_state = doc.active_view_transition_selector_state();
+    // Each rule's `@media` truth, built once for the probe (not parsed per
+    // subject and candidate rule).
+    let mut media: Option<Vec<bool>> = None;
     for id in affected {
         let node = doc.get_node(*id)?;
         if node.node_id != *id { return None; }
@@ -399,11 +537,13 @@ fn local_state_matches(
         }
         #[cfg(test)]
         LOCAL_STATE_PROBE_MATCHER_CALLS.with(|count| count.set(count.get() + 1));
-        let sets = crate::css::cascade::match_rules(
+        let sets = crate::css::cascade::match_rules_for_document(
             node, sheet, &[], &[], 0, 1, 0, 1, doc.viewport_w, doc.viewport_h,
             doc.focused_box, doc.keyboard_focus, hover, focus, active,
             doc.fragment_target_id(), &doc.base_url, &[], &siblings, &[], &[],
-            &mut candidates, None,
+            &mut candidates,
+            Some(media.get_or_insert_with(|| sheet.rule_media_matches(doc.viewport_w, doc.viewport_h)).as_slice()),
+            &view_transition_state,
         );
         matches.insert(*id, sets);
     }
@@ -413,7 +553,8 @@ fn local_state_matches(
 fn hover_probe_unchanged_pseudo(name: &str) -> bool {
     // Both hover samples share one immutable active chain. This dependency
     // proof is not used for a changing active-state probe or empty contexts.
-    !matches!(name, "modal" | "popover-open") && borrowed_node_state_pseudo_supported(name)
+    !matches!(name, "modal" | "popover-open" | "fullscreen" | "-webcore-in-top-layer" | "-webcore-modal-in-top-layer")
+        && borrowed_node_state_pseudo_supported(name)
 }
 
 fn borrowed_node_state_pseudo_supported(name: &str) -> bool {
@@ -422,7 +563,8 @@ fn borrowed_node_state_pseudo_supported(name: &str) -> bool {
     matches!(name, "link" | "any-link" | "visited" | "focus" | "focus-visible"
         | "focus-within" | "active" | "disabled" | "enabled"
         | "checked" | "indeterminate" | "placeholder-shown" | "blank"
-        | "autofill" | "required" | "optional" | "modal" | "popover-open")
+        | "autofill" | "required" | "optional" | "modal" | "popover-open" | "fullscreen"
+        | "-webcore-in-top-layer" | "-webcore-modal-in-top-layer")
 }
 
 fn local_state_probe_rules(sheet: &Stylesheet, state: &str) -> HashSet<usize> {
@@ -762,25 +904,27 @@ fn matching_snapshot_fields(
     // into this selector-only view. State and DOM data retain Clone semantics.
     macro_rules! snapshot_fields {
         ($($field:ident),+; omit $($omitted:ident),+ $(,)?) => {{
-            let WebCore { children, shadow_root, layout: _, text: _, $($field),+, $($omitted),+ } = node;
+            let WebCore { children, shadow_root, layout: _, text: _, paint_state_flags, $($field),+, $($omitted),+ } = node;
             WebCore {
                 children: Vec::with_capacity(children.len()),
                 shadow_root: shadow_root.as_ref().map(|shadow|
                     Box::new(matching_shadow_snapshot_fields(shadow))),
                 layout: LayoutBox::default(),
                 text: snapshot_text,
+                paint_state_flags: *paint_state_flags & !(WebCore::SCOPED_VIEW_TRANSITION_INTRINSIC_HOLD
+                    | if retain_render { 0 } else { WebCore::EMBEDDED_SVG_REFERENCE_FILTER_ALLOWED }),
                 $($field: $field.clone()),+
                 , $($omitted: if retain_render { $omitted.clone() } else { Default::default() }),+
             }
         }};
     }
     snapshot_fields!(
-        tag, node_id, style, attributes, component_width, component_height,
+        tag, node_id, style, attributes, namespaces, component_width, component_height,
         resolved_src, native_image_requests, content_image, image_is_fallback, image_load_failed, counter_symbol_image, generated_content_image, image_data_width, image_data_height,
-        image_width, image_height, selected_source_dimensions,
+        image_width, image_height, image_source_density, selected_source_dimensions,
         animated_image_frame, animated_image_last_tick,
         media_current_time, media_duration, media_paused, media_ended, media_seeking,
-        media_muted, external_video_overlay, bg_image_width,
+        media_muted, media_buffering, external_video_overlay, bg_image_width,
         bg_image_height, bg_image_ratio_only, bg_image_resolution,
         svg_tree_path, svg_animation_overrides,
         svg_animation_controls, svg_animation_start_time, svg_viewbox_w, svg_viewbox_h,
@@ -796,13 +940,14 @@ fn matching_snapshot_fields(
 
 fn matching_shadow_snapshot_fields(shadow: &ShadowRoot) -> ShadowRoot {
     let ShadowRoot {
-        children, stylesheet, document_stylesheets, mode, node_id, delegates_focus,
-        slot_assignment, clonable, serializable, adopted_stylesheets,
+        children, stylesheet, document_stylesheets, style_scope_roots, mode, node_id, delegates_focus,
+        slot_assignment, clonable, serializable, adopted_stylesheets, slot_own_children, manual_slots,
     } = shadow;
     ShadowRoot {
         children: Vec::with_capacity(children.len()),
         stylesheet: stylesheet.clone(),
         document_stylesheets: document_stylesheets.clone(),
+        style_scope_roots: style_scope_roots.clone(),
         mode: *mode,
         node_id: *node_id,
         delegates_focus: *delegates_focus,
@@ -810,6 +955,8 @@ fn matching_shadow_snapshot_fields(shadow: &ShadowRoot) -> ShadowRoot {
         clonable: *clonable,
         serializable: *serializable,
         adopted_stylesheets: adopted_stylesheets.clone(),
+        slot_own_children: slot_own_children.clone(),
+        manual_slots: manual_slots.clone(),
     }
 }
 
@@ -879,6 +1026,15 @@ pub(super) fn match_normalized_tree(root: &WebCore, sheet: &Stylesheet, vw: f32,
     active: &HashSet<u32>, target: u32, url: &str, selected: Option<&HashSet<u32>>,
     candidates_only: bool,
 ) -> crate::css::cascade::MatchMap {
+    match_normalized_tree_with_view_transition(root, sheet, vw, vh, focused, keyboard,
+        hover, focus, active, target, url, selected, candidates_only, &INACTIVE_SELECTOR_STATE)
+}
+
+pub(super) fn match_normalized_tree_with_view_transition(root: &WebCore, sheet: &Stylesheet, vw: f32, vh: f32,
+    focused: u32, keyboard: bool, hover: &HashSet<u32>, focus: &HashSet<u32>,
+    active: &HashSet<u32>, target: u32, url: &str, selected: Option<&HashSet<u32>>,
+    candidates_only: bool, view_transition_state: &ViewTransitionSelectorState,
+) -> crate::css::cascade::MatchMap {
     #[cfg(test)]
     let borrowed_enabled = !FORCE_OWNED_NORMAL_MATCH.with(|flag| flag.get());
     #[cfg(not(test))]
@@ -887,12 +1043,13 @@ pub(super) fn match_normalized_tree(root: &WebCore, sheet: &Stylesheet, vw: f32,
         let prepared = crate::css::cascade_parallel::prepare_cascade_probe_in_view(
             root, sheet, vw, vh, selected, candidates_only, None,
             super::matching::SelectorTreeView::NormalizedFormatting);
-        return prepared.matches(focused, keyboard, hover, focus, active, target, url);
+        return prepared.with_view_transition_state(view_transition_state).matches(focused, keyboard, hover, focus, active, target, url);
     }
     let normalized = normalized_match_tree(root, sheet, candidates_only);
-    let matches = crate::css::cascade_parallel::match_tree_with_ancestor_nodes_filtered(
-        normalized.as_ref().unwrap_or(root), sheet,
-        vw, vh, focused, keyboard, hover, focus, active, target, url, selected, candidates_only);
+    let matches = crate::css::cascade_parallel::prepare_cascade_match(
+        normalized.as_ref().unwrap_or(root), sheet, vw, vh, selected, candidates_only)
+        .with_view_transition_state(view_transition_state)
+        .matches(focused, keyboard, hover, focus, active, target, url);
     drop_normalized_match_tree(normalized, candidates_only);
     matches
 }
@@ -934,7 +1091,12 @@ fn shadow_state_requires_full_cascade(root: &WebCore, targets: &HashSet<u32>) ->
         selector.parts.iter().any(|part| match part {
             // Functional forms can contain scope/state selectors (including
             // nth `of S`). Keep these unproven scoped cases on the old path.
-            SelectorPart::PseudoClass(name) => name == "host" || name.contains('('),
+            // `:lang()`/`:dir()` read language and direction, never host or
+            // interaction state; every shadow sheet carries the UA's
+            // `rt:lang(zh)` (css-ruby-1 Appendix A).
+            SelectorPart::PseudoClass(name) => name == "host" || (name.contains('(')
+                && !["lang(", "dir("].iter().any(|head| name.get(..head.len())
+                    .is_some_and(|start| start.eq_ignore_ascii_case(head)))),
             SelectorPart::Nth { .. } => true,
             SelectorPart::NthFiltered { .. } => true,
             SelectorPart::Not(inner) => host_dependent(inner),
@@ -1023,7 +1185,8 @@ pub(crate) fn change_active_target(doc: &mut Document, target: u32) -> bool {
         let normalized = normalized_match_tree(&doc.root, &sheet, true);
         let prepared = crate::css::cascade_parallel::prepare_cascade_probe(
             normalized.as_ref().unwrap_or(&doc.root), &sheet,
-            doc.viewport_w, doc.viewport_h, None, true, Some(&filter));
+            doc.viewport_w, doc.viewport_h, None, true, Some(&filter))
+        .with_view_transition_state(&doc.active_view_transition_selector_state());
         let matches = |active: &HashSet<u32>| prepared.matches(
             doc.focused_box, doc.keyboard_focus, &hover, &focus, active,
             doc.fragment_target_id(), &doc.base_url);
@@ -1368,9 +1531,11 @@ impl PreparedHoverMatch {
     pub(crate) fn apply(self, doc: &mut Document, root_font_px: f32,
         vw: f32, vh: f32, hover_chain: &HashSet<u32>) {
         let target_id = doc.fragment_target_id();
+        let view_transition_state = doc.active_view_transition_selector_state();
         apply_cascade_incremental_context_impl(&mut doc.root, &doc.stylesheet, None,
             root_font_px, vw, vh, doc.focused_box, doc.keyboard_focus, hover_chain,
-            doc.active_box, target_id, &doc.base_url, true, self.normalized.as_ref());
+            doc.active_box, target_id, &doc.base_url, true, self.normalized.as_ref(),
+            &view_transition_state);
     }
 }
 
@@ -1391,7 +1556,8 @@ pub(crate) fn mark_hover_match_changes(doc: &mut Document, old: &HashSet<u32>, n
 fn borrowed_selector_supported(selector: &CssSelector) -> bool {
         selector.valid && selector.parts.iter().all(|part| match part {
             SelectorPart::Tag(_) | SelectorPart::Id(_) | SelectorPart::Class(_)
-                | SelectorPart::Universal | SelectorPart::Attribute { .. } | SelectorPart::Nth { .. } => true,
+                | SelectorPart::Universal | SelectorPart::Attribute { .. } | SelectorPart::Nth { .. }
+                | SelectorPart::Namespace(_) => true,
             SelectorPart::Combinator(combinator) => !matches!(combinator, Combinator::Column),
             SelectorPart::Not(inner) => borrowed_selector_supported(inner),
             SelectorPart::Is(branches) | SelectorPart::Where(branches) | SelectorPart::Has(branches)
@@ -1561,7 +1727,8 @@ pub(crate) fn prepare_hover_match_changes(doc: &mut Document,
             let (before, after) = if let Some(matches) = local { matches } else {
                 let prepared = crate::css::cascade_parallel::prepare_cascade_probe_in_view(
                     normalized.as_ref().unwrap_or(&doc.root), &sheet,
-                    doc.viewport_w, doc.viewport_h, None, true, Some(&subjects_filter), view);
+                    doc.viewport_w, doc.viewport_h, None, true, Some(&subjects_filter), view)
+                .with_view_transition_state(&doc.active_view_transition_selector_state());
                 #[cfg(test)]
                 HOVER_PROBE_TARGET_RESOLUTIONS.with(|count| count.set(count.get() + 1));
                 let target_id = doc.fragment_target_id();
@@ -1676,8 +1843,9 @@ pub fn mark_hover_dirty(
             node.has_dirty_descendant = true;
             any_dirty = true;
         }
-        let anc = AncestorInfo {
+        let anc = AncestorInfo { shadow_host: false, focus_host: false,
             tag: node.tag.clone(),
+            namespaces: node.namespaces.clone(),
             attributes: std::sync::Arc::new(node.attributes.clone()),
             auto_direction: super::matching::auto_direction(node),
             child_index,
@@ -1691,16 +1859,10 @@ pub fn mark_hover_dirty(
         ancestors.push(anc);
 
         let child_count = node.children.len();
-        let mut type_counts = HashMap::new();
-        for child in &node.children {
-            *type_counts.entry(child.tag.clone()).or_insert(0usize) += 1;
-        }
-        let mut type_indices = HashMap::new();
+        let type_positions = super::matching::expanded_name_positions(node.children.iter());
         for i in 0..child_count {
             let child = &node.children[i];
-            let t_idx = *type_indices.entry(child.tag.clone()).or_insert(0usize);
-            let t_count = type_counts[child.tag.as_str()];
-            *type_indices.get_mut(child.tag.as_str()).unwrap() += 1;
+            let (t_idx, t_count) = type_positions[i];
             if !path.contains(&child.node_id) {
                 continue;
             }
@@ -1752,6 +1914,20 @@ pub fn mark_hover_dirty(
         0,
         1,
     );
+    propagate_layout_along_dirty_path(root);
+}
+
+/// Lays `has_dirty_layout_descendant` to every node an incremental cascade
+/// walk marked `layout_dirty`. Visits only the style-dirty path
+/// (`has_dirty_descendant`) and its children, not the whole tree.
+fn propagate_layout_along_dirty_path(node: &mut WebCore) -> bool {
+    let mut below = false;
+    for child in &mut node.children {
+        if child.has_dirty_descendant { propagate_layout_along_dirty_path(child); }
+        below |= child.layout.layout_dirty || child.has_dirty_layout_descendant;
+    }
+    if below { node.has_dirty_layout_descendant = true; }
+    node.layout.layout_dirty || node.has_dirty_layout_descendant
 }
 
 pub fn hover_change_requires_style(
@@ -1835,8 +2011,9 @@ pub fn hover_change_requires_style(
             return true;
         }
 
-        let anc = AncestorInfo {
+        let anc = AncestorInfo { shadow_host: false, focus_host: false,
             tag: node.tag.clone(),
+            namespaces: node.namespaces.clone(),
             attributes: std::sync::Arc::new(node.attributes.clone()),
             auto_direction: super::matching::auto_direction(node),
             child_index,
@@ -1850,16 +2027,10 @@ pub fn hover_change_requires_style(
         ancestors.push(anc);
 
         let child_count = node.children.len();
-        let mut type_counts = HashMap::new();
-        for child in &node.children {
-            *type_counts.entry(child.tag.as_str()).or_insert(0usize) += 1;
-        }
-        let mut type_indices = HashMap::new();
+        let type_positions = super::matching::expanded_name_positions(node.children.iter());
         for i in 0..child_count {
             let child = &node.children[i];
-            let t_idx = type_indices.entry(child.tag.as_str()).or_insert(0usize);
-            let index = *t_idx;
-            *t_idx += 1;
+            let (index, count) = type_positions[i];
             if !path.contains(&child.node_id) {
                 continue;
             }
@@ -1872,7 +2043,7 @@ pub fn hover_change_requires_style(
                 i,
                 child_count,
                 index,
-                type_counts[child.tag.as_str()],
+                count,
             ) {
                 ancestors.pop();
                 return true;
@@ -1907,6 +2078,7 @@ fn hover_descendant_anchor_matches(
         type_child_index,
         type_sibling_count,
         html_box: Some(node),
+        namespaces: Some(&node.namespaces),
         ancestor_nodes: &[],
         hover_chain: &empty_hover,
         focus_within_chain: &empty_focus,
@@ -2053,7 +2225,50 @@ pub fn apply_cascade_incremental_with_active(
     active_box: u32,
 ) {
     apply_cascade_incremental_context_impl(root, stylesheet, parent_style, root_font_px,
-        vw, vh, focused_box, keyboard_focus, hover_chain, active_box, 0, "", false, None);
+        vw, vh, focused_box, keyboard_focus, hover_chain, active_box, 0, "", false, None, &INACTIVE_SELECTOR_STATE);
+}
+
+thread_local! {
+    static VARIABLE_REFRESH: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static VIEWPORT_REFRESH: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// The incremental cascade after `mark_media_flip_subjects` reported flipped
+/// custom properties: unmarked elements below a restyled one only take the
+/// new variables (see `ShareCache::variable_refresh`).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn apply_cascade_incremental_with_variable_refresh(
+    root: &mut crate::types::WebCore, stylesheet: &Stylesheet, parent_style: Option<&ComputedStyle>,
+    root_font_px: f32, vw: f32, vh: f32, focused_box: u32, keyboard_focus: bool,
+    hover_chain: &std::collections::HashSet<u32>, active_box: u32, target_id: u32, document_url: &str,
+    view_transition_state: &ViewTransitionSelectorState,
+) {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) { VARIABLE_REFRESH.with(|flag| flag.set(self.0)); }
+    }
+    let _restore = Restore(VARIABLE_REFRESH.with(|flag| flag.replace(true)));
+    apply_cascade_incremental_context_impl(root, stylesheet, parent_style, root_font_px,
+        vw, vh, focused_box, keyboard_focus, hover_chain, active_box, target_id, document_url, true, None, view_transition_state);
+}
+
+/// The incremental cascade after `mark_viewport_style_subjects`: unmarked
+/// elements below a restyled subject restyle only when it passes them
+/// different values.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn apply_cascade_incremental_with_viewport_refresh(
+    root: &mut crate::types::WebCore, stylesheet: &Stylesheet, parent_style: Option<&ComputedStyle>,
+    root_font_px: f32, vw: f32, vh: f32, focused_box: u32, keyboard_focus: bool,
+    hover_chain: &std::collections::HashSet<u32>, active_box: u32, target_id: u32, document_url: &str,
+    view_transition_state: &ViewTransitionSelectorState,
+) {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) { VIEWPORT_REFRESH.with(|flag| flag.set(self.0)); }
+    }
+    let _restore = Restore(VIEWPORT_REFRESH.with(|flag| flag.replace(true)));
+    apply_cascade_incremental_context_impl(root, stylesheet, parent_style, root_font_px,
+        vw, vh, focused_box, keyboard_focus, hover_chain, active_box, target_id, document_url, true, None, view_transition_state);
 }
 
 pub(crate) fn apply_cascade_incremental_with_context(
@@ -2069,9 +2284,10 @@ pub(crate) fn apply_cascade_incremental_with_context(
     active_box: u32,
     target_id: u32,
     document_url: &str,
+    view_transition_state: &ViewTransitionSelectorState,
 ) {
     apply_cascade_incremental_context_impl(root, stylesheet, parent_style, root_font_px,
-        vw, vh, focused_box, keyboard_focus, hover_chain, active_box, target_id, document_url, true, None);
+        vw, vh, focused_box, keyboard_focus, hover_chain, active_box, target_id, document_url, true, None, view_transition_state);
 }
 
 fn apply_cascade_incremental_context_impl(
@@ -2089,6 +2305,7 @@ fn apply_cascade_incremental_context_impl(
     document_url: &str,
     complete_context: bool,
     normalized_match_root: Option<&WebCore>,
+    view_transition_state: &ViewTransitionSelectorState,
 ) {
     if !has_incremental_match_nodes(root) { return; }
     let mut retained_fragments = retain_dirty_inline_fragments(root);
@@ -2109,11 +2326,12 @@ fn apply_cascade_incremental_context_impl(
             None
         } else {
             Some(if let Some(matching_root) = normalized_match_root {
-                crate::css::cascade_parallel::match_tree_with_ancestor_nodes_filtered(
-                    matching_root, stylesheet, vw, vh, focused_box, keyboard_focus,
-                    hover_chain, &focus_within_chain, &active_chain, target_id,
-                    document_url, Some(&match_nodes), false)
-            } else { match_normalized_tree(
+                crate::css::cascade_parallel::prepare_cascade_match(
+                    matching_root, stylesheet, vw, vh, Some(&match_nodes), false)
+                    .with_view_transition_state(view_transition_state)
+                    .matches(focused_box, keyboard_focus, hover_chain, &focus_within_chain,
+                        &active_chain, target_id, document_url)
+            } else { match_normalized_tree_with_view_transition(
                 root,
                 stylesheet,
                 vw,
@@ -2127,6 +2345,7 @@ fn apply_cascade_incremental_context_impl(
                 document_url,
                 Some(&match_nodes),
                 false,
+                view_transition_state,
             ) })
         }
     } else {
@@ -2156,6 +2375,16 @@ fn apply_cascade_incremental_context_impl(
         &focus_within_chain,
         &active_chain,
         precomputed.as_mut(),
+        // One cache for the pass, as in a full cascade: separately restyled
+        // subtrees share rule plans, parsed inline declarations and styles.
+        &mut {
+            let mut cache = crate::css::cascade::ShareCache::new();
+            cache.view_transition_state = view_transition_state.clone();
+            cache.viewport_refresh = VIEWPORT_REFRESH.with(std::cell::Cell::get);
+            cache.variable_refresh = cache.viewport_refresh || VARIABLE_REFRESH.with(std::cell::Cell::get);
+            cache
+        },
+        None,
     );
     if let Some(started) = apply_started {
         crate::profile::record(crate::profile::Phase::CascadeApply, started.elapsed());
@@ -2322,7 +2551,7 @@ mod empty_hover_match_tests {
             let mut base = empty_footprint_fixture(16, "");
             let target = base.get_element_by_id("plain-b").unwrap();
             if host {
-                let mut variant = Box::new(ComputedStyle::default()); variant.color = Color::rgb(0, 0, 255);
+                let mut variant = Box::new(ComputedStyle::default()); variant.text.color = Color::rgb(0, 0, 255);
                 std::sync::Arc::make_mut(&mut base.find_webcore_mut(target).unwrap().style).hover_style = Some(variant);
             } else {
                 base.find_webcore_mut(target).unwrap().attributes.insert("style", "hover-color:blue");
@@ -2607,6 +2836,7 @@ mod empty_hover_match_tests {
             node.layout.layout_dirty = mask & 2 != 0;
             node.has_dirty_descendant = mask & 4 != 0;
             node.has_dirty_layout_descendant = mask & 8 != 0;
+            if mask & 10 != 0 { doc.propagate_dirty_layout(untouched); }
             doc.native_state_dirty = mask & 16 != 0;
             doc.native_state_geometry_reusable = mask & 32 != 0;
             for ids in [vec![leaf], vec![owner, leaf], vec![doc.root.node_id]] {
@@ -2643,6 +2873,7 @@ mod empty_hover_match_tests {
             node.layout.layout_dirty = mask & 2 != 0;
             node.has_dirty_descendant = mask & 4 != 0;
             node.has_dirty_layout_descendant = mask & 8 != 0;
+            if mask & 10 != 0 { actual.propagate_dirty_layout(leaf); }
             actual.native_state_dirty = mask & 16 != 0;
             actual.native_state_geometry_reusable = mask & 32 != 0;
             actual.style_dirty = mask & 64 != 0;
@@ -2676,7 +2907,7 @@ mod empty_hover_match_tests {
                 2 => { doc.node_index.insert(leaf, vec![u32::MAX]); }
                 3 => { changed.insert(0); }
                 4 => { doc.find_webcore_mut(leaf).unwrap().data.insert(crate::types::PROJECTED_SLOT_MARKER.into(), "1".into()); }
-                5 => { doc.find_webcore_mut(leaf).unwrap().attach_shadow(ShadowMode::Closed, "<span>Scoped</span>"); }
+                5 => { doc.find_webcore_for_layout_mut(leaf).unwrap().attach_shadow(ShadowMode::Closed, "<span>Scoped</span>"); }
                 6 => { for row in 0..65 { changed.insert(doc.get_element_by_id(&format!("row{row}")).unwrap()); } }
                 7 => {
                     let duplicate = doc.find_webcore(leaf).unwrap().clone();
@@ -3678,10 +3909,10 @@ mod empty_hover_match_tests {
                         }
                         let expected_subject = find(&expected, subject).unwrap();
                         let rule_applied = enabled && to == input;
-                        assert_eq!(expected_subject.style.color,
+                        assert_eq!(expected_subject.style.text.color,
                             if rule_applied { Color::rgb(255, 0, 0) } else { Color::BLACK },
                             "canonical color {css} enabled={enabled} to={to}");
-                        assert_eq!(expected_subject.style.font_size, CssLength::Px(
+                        assert_eq!(expected_subject.style.font.font_size, CssLength::Px(
                             if rule_applied { 23.0 } else { 16.0 }),
                             "canonical font {css} enabled={enabled} to={to}");
                         prepared.apply(&mut doc, 16.0, 800.0, 600.0, &new);
@@ -4148,7 +4379,7 @@ mod empty_hover_match_tests {
             &mut expected, &doc.stylesheet, None, 16.0, 800.0, 600.0,
             0, false, &new, 0, "", 0);
         apply_cascade_incremental_with_context(&mut doc.root, &doc.stylesheet,
-            None, 16.0, 800.0, 600.0, 0, false, &new, 0, 0, "");
+            None, 16.0, 800.0, 600.0, 0, false, &new, 0, 0, "", &INACTIVE_SELECTOR_STATE);
         let styles = |root: &WebCore| {
             let mut result = Vec::new();
             Document::walk_all(root, &mut |node| result.push((node.node_id, format!("{:?}", node.style))));
@@ -4169,7 +4400,7 @@ mod empty_hover_match_tests {
         shadow.delegates_focus = true;
         shadow.clonable = true;
         shadow.serializable = true;
-        shadow.adopted_stylesheets.push(".shadow{color:red}".into());
+        shadow.adopted_stylesheets.push(3);
         host.resolve_slots(400.0, 300.0);
         let row = doc.get_element_by_id("row").unwrap();
         let row = doc.find_webcore_mut(row).unwrap();
@@ -4215,7 +4446,7 @@ mod empty_hover_match_tests {
             intrinsic_width: 1, intrinsic_height: 1, width: 1, height: 1,
             frames: vec![crate::html::AnimatedImageFrame { pixels, duration_ms: 40 }],
             source_bytes: Some(std::sync::Arc::new(vec![1, 2, 3])),
-            fully_decoded: true, pending_decode: None,
+            fully_decoded: true, pending_decode: None, _live: Default::default(),
         });
         doc.root.matched_rules.push(crate::types::MatchedRule {
             selector: ".row:has(input:focus)".into(),
@@ -4344,13 +4575,14 @@ mod empty_hover_match_tests {
     }
 
     fn full_normal_fixture() -> Document {
-        let mut doc = borrowed_hover_probe_fixture();
+        // The alias rows add `a[href]` links: `:visited` only collects on links.
+        let mut doc = borrowed_hover_probe_fixture_with_alias(false, true);
         for pseudo in ["before", "after", "selection", "placeholder", "marker", "backdrop",
             "file-selector-button", "details-content", "spelling-error", "grammar-error",
             "first-line", "first-letter"] {
             doc.stylesheet.parse_and_add_author(&format!(".child::{pseudo}{{color:purple}}"));
         }
-        doc.stylesheet.parse_and_add_author(".child:active{color:red}.child:visited{color:blue}.child:hover{color:green}textarea:placeholder-shown{color:orange}textarea:blank{color:yellow}");
+        doc.stylesheet.parse_and_add_author(".child:active{color:red}.child:visited{color:blue}.CfR4cc:visited{color:blue}.child:hover{color:green}textarea:placeholder-shown{color:orange}textarea:blank{color:yellow}");
         doc.stylesheet.rebuild_index();
         assert!(borrowed_normal_probe_supported(&doc.root, &doc.stylesheet));
         doc
@@ -4422,7 +4654,7 @@ mod empty_hover_match_tests {
             for (id, sets) in &expected {
                 assert!(match_sets_equal(&actual[id], sets), "real UA all ordered slots open={open} node={id}");
             }
-            for (id, selector, matches) in [("dialog-state", "dialog:modal", open),
+            for (id, selector, matches) in [("dialog-state", "dialog:-webcore-modal-in-top-layer", open),
                 ("popover-state", "[popover]:not(:popover-open)", !open)] {
                 let index = doc.stylesheet.rules.iter().position(|rule| rule.original_selector == selector).unwrap();
                 let node = doc.get_element_by_id(id).unwrap();
@@ -4466,7 +4698,7 @@ mod empty_hover_match_tests {
                     let main = doc.get_element_by_id("main").unwrap();
                     let node = doc.find_webcore_mut(main).unwrap();
                     std::sync::Arc::make_mut(&mut node.style).container_type = ContainerType::InlineSize;
-                    std::sync::Arc::make_mut(&mut node.style).width = CssLength::Px(width);
+                    std::sync::Arc::make_mut(&mut node.style).box_.width = CssLength::Px(width);
                     engine.layout_no_cascade(&mut doc, 600.0);
                     for _ in 0..4 {
                         let changed = prepared.apply_with_normal_matches(&mut doc.root, &doc.stylesheet,
@@ -4498,7 +4730,7 @@ mod empty_hover_match_tests {
     fn borrowed_normal_match_all_slots_selected_live_controls_and_zero_copies() {
         let mut doc = full_normal_fixture();
         let selected: HashSet<_> = [0, doc.get_element_by_id("c0").unwrap(),
-            doc.get_element_by_id("t0").unwrap()].into_iter().collect();
+            doc.get_element_by_id("t0").unwrap(), doc.get_element_by_id("link0").unwrap()].into_iter().collect();
         for turn in 0..3 {
             let input = doc.get_element_by_id("i0").unwrap();
             let node = doc.find_webcore_mut(input).unwrap();
@@ -4521,8 +4753,11 @@ mod empty_hover_match_tests {
                         assert!(match_sets_equal(&actual[id], sets), "all ordered slots turn={turn} node={id}");
                     }
                     let child = &actual[&doc.get_element_by_id("c0").unwrap()];
+                    // Selectors 4: `:visited` never matches a non-link.
+                    assert!(child.visited_matched.is_empty(), "non-link child has no visited entries");
+                    let link = &actual[&doc.get_element_by_id("link0").unwrap()];
                     for (slot, entries) in [
-                        &child.matched, &child.hover_matched, &child.active_matched, &child.visited_matched,
+                        &child.matched, &child.hover_matched, &child.active_matched, &link.visited_matched,
                         &child.before_matched, &child.after_matched, &child.selection_matched,
                         &child.placeholder_matched, &child.marker_matched, &child.backdrop_matched,
                         &child.file_selector_button_matched, &child.details_content_matched,
@@ -4604,7 +4839,7 @@ mod empty_hover_match_tests {
                 doc.root.cascade_dirty = true;
                 let copies = matching_snapshot_node_copies();
                 apply_cascade_incremental_with_context(&mut doc.root, &doc.stylesheet, None,
-                    16.0, 240.0, 180.0, doc.focused_box, true, &hover, active, target, &doc.base_url);
+                    16.0, 240.0, 180.0, doc.focused_box, true, &hover, active, target, &doc.base_url, &INACTIVE_SELECTOR_STATE);
                 let copied = matching_snapshot_node_copies() - copies;
                 doc.style_dirty = false;
                 doc.hovered_box = doc.get_element_by_id("o0").unwrap();
@@ -4781,9 +5016,9 @@ mod empty_hover_match_tests {
             if alias {
                 let link = actual.get_node(actual.get_element_by_id("link0").unwrap()).unwrap();
                 let plain = actual.get_node(actual.get_element_by_id("plain0").unwrap()).unwrap();
-                assert_eq!(link.style.background_color, if name == Some("link0") { Color::rgb(0, 0, 255) }
+                assert_eq!(link.style.background.background_color, if name == Some("link0") { Color::rgb(0, 0, 255) }
                     else { Color::rgb(0, 0, 0) });
-                assert_eq!(plain.style.background_color, if name == Some("plain0") { Color::rgb(128, 0, 128) }
+                assert_eq!(plain.style.background.background_color, if name == Some("plain0") { Color::rgb(128, 0, 128) }
                     else { Color::rgb(0, 0, 0) });
             }
             previous = id;
@@ -4934,9 +5169,9 @@ mod empty_hover_match_tests {
                 let child = actual.get_node(actual.get_element_by_id(child).unwrap()).unwrap();
                 assert_eq!(child.layout.content_rect.w, 36.0);
                 assert_eq!(child.layout.content_rect.h, 12.0);
-                assert_eq!(child.style.margin_left, if active { CssLength::Px(17.0) } else { CssLength::Zero });
-                assert_eq!(child.style.padding_left, if active && width >= 100.0 { CssLength::Px(3.0) } else { CssLength::Zero });
-                assert_eq!(child.style.background_color, if active { Color::rgb(0, 0, 255) }
+                assert_eq!(child.style.spacing.margin_left, if active { CssLength::Px(17.0) } else { CssLength::Zero });
+                assert_eq!(child.style.spacing.padding_left, if active && width >= 100.0 { CssLength::Px(3.0) } else { CssLength::Zero });
+                assert_eq!(child.style.background.background_color, if active { Color::rgb(0, 0, 255) }
                     else if hovered { Color::rgb(255, 0, 0) } else { Color::rgb(0, 0, 0) });
             }
             let mut actual_pixels = tiny_skia::Pixmap::new((width * 1.5) as u32, 180).unwrap();
@@ -4991,7 +5226,7 @@ mod empty_hover_match_tests {
             assert!(mark_hover_match_changes(&mut reference, &old, &new));
             let target = reference.fragment_target_id();
             apply_cascade_incremental_with_context(&mut reference.root, &reference.stylesheet,
-                None, 16.0, 800.0, 600.0, 0, false, &new, 0, target, "");
+                None, 16.0, 800.0, 600.0, 0, false, &new, 0, target, "", &INACTIVE_SELECTOR_STATE);
         });
         let cold = doc.get_element_by_id("cold").unwrap();
         let lines = doc.get_node(cold).unwrap().children[0].layout.line_cache.as_ptr();
@@ -5067,15 +5302,15 @@ mod empty_hover_match_tests {
         mark_hover_match_changes(&mut reference, &new, &after);
         let target = reference.fragment_target_id();
         apply_cascade_incremental_with_context(&mut reference.root, &reference.stylesheet,
-            None, 16.0, 800.0, 600.0, a2, true, &after, 0, target, "");
+            None, 16.0, 800.0, 600.0, a2, true, &after, 0, target, "", &INACTIVE_SELECTOR_STATE);
         let prepared = prepare_hover_match_changes(&mut doc, &new, &after);
         prepared.apply(&mut doc, 16.0, 800.0, 600.0, &after);
         for name in ["a2", "a3", "b2", "b3", "check"] {
             assert_eq!(doc.get_node(doc.get_element_by_id(name).unwrap()).unwrap().style.as_ref(),
                 reference.get_node(reference.get_element_by_id(name).unwrap()).unwrap().style.as_ref(), "{name}");
         }
-        assert_eq!(doc.get_node(a2).unwrap().style.color, Color::rgb(255, 165, 0));
-        assert_eq!(doc.get_node(check).unwrap().style.background_color, Color::rgb(0, 128, 0));
+        assert_eq!(doc.get_node(a2).unwrap().style.text.color, Color::rgb(255, 165, 0));
+        assert_eq!(doc.get_node(check).unwrap().style.background.background_color, Color::rgb(0, 128, 0));
     }
 
     #[test]
@@ -5275,24 +5510,15 @@ mod empty_hover_match_tests {
 
     #[test]
     fn matching_snapshot_preserves_native_image_request_state() {
-        use crate::types::image_request::{ImageRequestAvailability, ImageRequestMetadata,
-            NativeImageRequests, PendingNativeImageRequest};
+        use crate::types::image_request::ImageRequestAvailability;
         let mut node = WebCore::new("img");
-        node.resolved_src = "https://example.test/new.png".into();
+        node.resolved_src = "https://example.test/old.png".into();
         node.image_data = Some(std::sync::Arc::new(vec![255; 24]));
-        node.native_image_requests = Some(Box::new(NativeImageRequests {
-            current: ImageRequestMetadata {
-                url: std::sync::Arc::from("https://example.test/old.png"),
-                state: ImageRequestAvailability::Complete,
-            },
-            pending: Some(PendingNativeImageRequest {
-                metadata: ImageRequestMetadata {
-                    url: std::sync::Arc::from(node.resolved_src.as_str()),
-                    state: ImageRequestAvailability::Partial,
-                },
-                dimensions: Some((200, 100)),
-            }),
-        }));
+        let candidate = "https://example.test/new.png";
+        assert!(node.begin_native_image_request(candidate));
+        node.resolved_src = candidate.into();
+        assert!(node.stage_native_image_preview(candidate,
+            &crate::html::DecodedImage::Raster(std::sync::Arc::new(Vec::new()), 200, 100)));
         for retain_render in [false, true] {
             let snapshot = matching_tree_snapshot_counted(&node, &mut None, retain_render);
             let original = node.native_image_requests.as_ref().unwrap();
@@ -5912,8 +6138,8 @@ mod empty_hover_match_tests {
         }
         assert!(doc.get_node(a).unwrap().style.hover_style.is_none(),
             "the previous sheet's hover variant must not survive apply");
-        assert_eq!(doc.get_node(b).unwrap().style.color, Color::rgb(0, 128, 0));
-        assert_eq!(doc.get_node(b).unwrap().style.background_color, Color::rgb(0, 0, 255));
+        assert_eq!(doc.get_node(b).unwrap().style.text.color, Color::rgb(0, 128, 0));
+        assert_eq!(doc.get_node(b).unwrap().style.background.background_color, Color::rgb(0, 0, 255));
     }
 
     #[test]
@@ -6482,7 +6708,7 @@ mod empty_hover_match_tests {
         assert_eq!(doc.get_node(row_id).unwrap().children[2].node_id, target_id,
             "only the dirty wrapper should be removed");
         apply_cascade_incremental_with_context(&mut doc.root, &doc.stylesheet,
-            None, 16.0, 400.0, 300.0, 0, false, &hovered, 0, 0, "");
+            None, 16.0, 400.0, 300.0, 0, false, &hovered, 0, 0, "", &INACTIVE_SELECTOR_STATE);
         doc.rebuild_node_index();
         let mut logical = doc.root.clone();
         crate::layout::block::unwrap_all_anonymous_blocks(&mut logical);
@@ -6497,10 +6723,10 @@ mod empty_hover_match_tests {
                 find(&oracle, id).unwrap().style.as_ref(), "full cascade parity node={id}");
         }
         let target = doc.get_node(target_id).unwrap();
-        assert_eq!(target.style.color, Color::rgb(255, 0, 0));
-        assert_eq!(target.style.background_color, Color::rgb(0, 0, 255));
-        assert_eq!(target.style.border_left_color, Color::rgb(0, 128, 0));
-        assert_eq!(target.style.outline_color, Color::rgb(255, 165, 0));
+        assert_eq!(target.style.text.color, Color::rgb(255, 0, 0));
+        assert_eq!(target.style.background.background_color, Color::rgb(0, 0, 255));
+        assert_eq!(target.style.border.border_left_color, Color::rgb(0, 128, 0));
+        assert_eq!(target.style.border.outline_color, Color::rgb(255, 165, 0));
         let clean_fragment = &doc.get_node(row_id).unwrap().children[0];
         assert_eq!(clean_fragment.tag, "anonymous-block");
         assert!(std::sync::Arc::ptr_eq(&fragment_style, &clean_fragment.style));
@@ -6539,7 +6765,7 @@ mod empty_hover_match_tests {
                     assert_eq!(actual.layout.border_rect, expected.layout.border_rect);
                 }
                 let target = doc.get_node(doc.get_element_by_id("target").unwrap()).unwrap();
-                assert_eq!(target.style.background_color, if hovered { Color::rgb(0, 0, 255) } else { Color::TRANSPARENT });
+                assert_eq!(target.style.background.background_color, if hovered { Color::rgb(0, 0, 255) } else { Color::TRANSPARENT });
             }
         }
     }
@@ -6548,11 +6774,11 @@ mod empty_hover_match_tests {
     fn native_outline_offset_reuses_geometry_without_hiding_box_changes() {
         let old = ComputedStyle::default();
         let mut focused = old.clone();
-        focused.outline_offset = crate::types::CssLength::Px(2.0);
+        focused.border.outline_offset = crate::types::CssLength::Px(2.0);
         assert_ne!(focused, old, "paint state must remain observable");
         assert!(focused.reuses_geometry_from(&old));
         assert!(old.reuses_geometry_from(&focused));
-        focused.padding_left = CssLength::Px(1.0);
+        focused.spacing.padding_left = CssLength::Px(1.0);
         assert!(!focused.reuses_geometry_from(&old), "actual box changes still require layout");
     }
 
@@ -6703,7 +6929,7 @@ mod empty_hover_match_tests {
         assert!(doc.set_focus_target(input, false));
         engine.layout(&mut doc, 400.0);
         let style = doc.get_node(input).unwrap().style.clone();
-        assert_eq!(style.outline_width, crate::types::CssLength::Px(2.0));
+        assert_eq!(style.border.outline_width, crate::types::CssLength::Px(2.0));
         assert!(doc.set_focus_target(input, true));
         assert!(!doc.style_dirty && !doc.native_state_dirty && !doc.has_dirty_layout());
         assert!(std::sync::Arc::ptr_eq(&style, &doc.get_node(input).unwrap().style));
@@ -6790,7 +7016,7 @@ mod empty_hover_match_tests {
                 oracle.get_node(oracle.get_element_by_id(name).unwrap()).unwrap().style.as_ref(), "{name}");
         }
         assert!(std::sync::Arc::ptr_eq(&untouched, &doc.get_node(other).unwrap().style));
-        assert_eq!(doc.get_node(doc.get_element_by_id("status").unwrap()).unwrap().style.color, Color::rgb(255, 0, 0));
+        assert_eq!(doc.get_node(doc.get_element_by_id("status").unwrap()).unwrap().style.text.color, Color::rgb(255, 0, 0));
     }
 
     #[test]
@@ -6893,7 +7119,7 @@ mod empty_hover_match_tests {
             let focus = doc.focused_box;
             apply_cascade_incremental_with_context(&mut doc.root, &doc.stylesheet,
                 None, root_font, 400.0, doc.viewport_h, focus, false,
-                &HashSet::new(), 0, target, &doc.base_url);
+                &HashSet::new(), 0, target, &doc.base_url, &INACTIVE_SELECTOR_STATE);
             clear_cascade_dirty(&mut doc.root);
             oracle.style_dirty = true;
             oracle_engine.layout(&mut oracle, 400.0);
@@ -6902,11 +7128,11 @@ mod empty_hover_match_tests {
                 let expected = oracle.get_node(oracle.get_element_by_id(name).unwrap()).unwrap();
                 assert_eq!(actual.style.as_ref(), expected.style.as_ref(), "exact full cascade parity checked={checked} subject={name}");
             }
-            assert_eq!(doc.get_node(target).unwrap().style.color,
+            assert_eq!(doc.get_node(target).unwrap().style.text.color,
                 if checked { Color::rgb(255, 0, 0) } else { Color::rgb(19, 87, 36) });
-            assert_eq!(doc.get_node(target).unwrap().style.outline_width, oracle.get_node(
-                oracle.get_element_by_id("status").unwrap()).unwrap().style.outline_width);
-            assert_eq!(doc.get_node(link).unwrap().style.color, Color::rgb(255, 165, 0));
+            assert_eq!(doc.get_node(target).unwrap().style.border.outline_width, oracle.get_node(
+                oracle.get_element_by_id("status").unwrap()).unwrap().style.border.outline_width);
+            assert_eq!(doc.get_node(link).unwrap().style.text.color, Color::rgb(255, 165, 0));
         }
     }
 
@@ -6922,11 +7148,11 @@ mod empty_hover_match_tests {
         apply_cascade_vp_hover_target_url_with_active(&mut doc.root, &doc.stylesheet,
             None, 16.0, 400.0, 300.0, 0, false, &HashSet::new(), id, url, 0);
         let expected = doc.get_node(id).unwrap().style.clone();
-        assert_eq!(expected.color, Color::rgb(255, 0, 0));
-        std::sync::Arc::make_mut(&mut doc.find_webcore_mut(id).unwrap().style).color = Color::rgb(0, 0, 0);
+        assert_eq!(expected.text.color, Color::rgb(255, 0, 0));
+        std::sync::Arc::make_mut(&mut doc.find_webcore_mut(id).unwrap().style).text.color = Color::rgb(0, 0, 0);
         assert!(mark_subject(&mut doc.root, id));
         apply_cascade_incremental_with_context(&mut doc.root, &doc.stylesheet,
-            None, 16.0, 400.0, 300.0, 0, false, &HashSet::new(), 0, id, url);
+            None, 16.0, 400.0, 300.0, 0, false, &HashSet::new(), 0, id, url, &INACTIVE_SELECTOR_STATE);
         assert_eq!(doc.get_node(id).unwrap().style.as_ref(), expected.as_ref());
     }
 
@@ -6964,7 +7190,7 @@ mod empty_hover_match_tests {
                         Some("b") => index == 2,
                         _ => false,
                     };
-                    assert_eq!(!actual.css_transform.ops.is_empty(), shifted, "{combinator} {target:?} {name}");
+                    assert_eq!(!actual.effects.css_transform.ops.is_empty(), shifted, "{combinator} {target:?} {name}");
                     if target.is_none() {
                         assert_eq!(actual.as_ref(), base[index].as_ref(), "reset {name}");
                     }
@@ -7080,15 +7306,13 @@ impl RetainedInlineFragments {
                 || node.style.before_style.is_some() || node.style.after_style.is_some()
                 || node.style.first_line_style.is_some() || node.style.first_letter_style.is_some()
                 || !node.style.counter_reset.is_empty() || !node.style.counter_increment.is_empty()
-                || !node.style.counter_set.is_empty() || node.style.display == Display::ListItem
+                || !node.style.counter_set.is_empty() || node.style.is_list_item()
                 || node.layout.inline_runs.iter().any(|run|
-                    run.style.text_decoration.underline || run.style.text_decoration.overline
-                        || run.style.text_decoration.strikethrough)
+                    run.style.box_.text_decoration.has_lines())
             {
                 if profile { eprintln!("[webcore fragment-reuse] capture-rejected owner={} node={} tag={} decorated={}",
                     root.node_id, node.node_id, node.tag, node.layout.inline_runs.iter().any(|run|
-                        run.style.text_decoration.underline || run.style.text_decoration.overline
-                            || run.style.text_decoration.strikethrough)); }
+                        run.style.box_.text_decoration.has_lines())); }
                 return None;
             }
             if is_layout_fragment(node) {
@@ -7150,7 +7374,7 @@ impl RetainedInlineFragments {
                     node.style.reuses_geometry_from_with_paint_color(style));
                     if !node.style.reuses_geometry_from_with_paint_color(style) {
                         let mut comparable = node.style.as_ref().clone();
-                        comparable.color = style.color;
+                        comparable.text.color = style.text.color;
                         eprintln!("[webcore fragment-reuse] {}", crate::layout::hover_reuse_style_difference(style, &comparable));
                     }
                 }
@@ -7161,7 +7385,7 @@ impl RetainedInlineFragments {
         if expected.next().is_some() { return; }
         let mut style = ComputedStyle::default();
         style.inherit_from(&root.style);
-        style.display = Display::Block;
+        style.box_.display = Display::Block;
         if self.fragments.iter().any(|(_, _, fragment)|
             !style.reuses_geometry_from_with_paint_color(&fragment.style))
         {
@@ -7196,13 +7420,16 @@ fn apply_cascade_incremental_walk(
     keyboard_focus: bool,
     target_id: u32,
     document_url: &str,
-    inherited_vars: &HashMap<String, String>,
+    inherited_vars: &crate::types::var_map::VarMap,
     candidates_buf: &mut Vec<usize>,
     counters: &mut crate::css::cascade::CounterState,
     hover_chain: &std::collections::HashSet<u32>,
     focus_within_chain: &std::collections::HashSet<u32>,
     active_chain: &std::collections::HashSet<u32>,
     mut precomputed: Option<&mut crate::css::cascade::MatchMap>,
+    share_cache: &mut crate::css::cascade::ShareCache,
+    // A host's slotted light child: its slot's `::slotted()` rules.
+    slotted: Option<&super::details_slot::SlottedFor<'_>>,
 ) {
     // SKIP: neither this node nor any descendant needs work
     if !node.cascade_dirty && !node.has_dirty_descendant {
@@ -7248,17 +7475,17 @@ fn apply_cascade_incremental_walk(
             &Default::default(),
             &[],
             &[],
-            // A cache local to this call: an incremental re-cascade
-            // touches one subtree, so nothing outside it can be shared into.
-            &mut crate::css::cascade::ShareCache::new(),
-            precomputed.as_deref_mut(),
+            share_cache,
+            precomputed.as_deref_mut(), slotted,
         );
         return;
     }
 
     // has_dirty_descendant only — don't re-cascade this node, just recurse into children
-    let anc = AncestorInfo {
+    let anc = AncestorInfo { shadow_host: false,
+        focus_host: super::matching::is_focus_host(node, focused_box, focus_within_chain),
         tag: node.tag.clone(),
+        namespaces: node.namespaces.clone(),
         attributes: std::sync::Arc::new(node.attributes.clone()),
         auto_direction: super::matching::auto_direction(node),
         child_index,
@@ -7274,32 +7501,34 @@ fn apply_cascade_incremental_walk(
     let parent_s = node.style.clone();
     let child_count = node.children.len();
     let dirty_children = {
-        let mut totals = HashMap::new();
-        for child in &node.children {
-            *totals.entry(child.tag.as_str()).or_insert(0usize) += 1;
-        }
-        let mut indices = HashMap::new();
+        let positions = super::matching::expanded_name_positions(node.children.iter());
         node.children
             .iter()
             .enumerate()
             .filter_map(|(i, child)| {
-                let index = indices.entry(child.tag.as_str()).or_insert(0usize);
-                let position = *index;
-                *index += 1;
                 (child.cascade_dirty || child.has_dirty_descendant).then_some((
                     i,
-                    position,
-                    totals[child.tag.as_str()],
+                    positions[i].0,
+                    positions[i].1,
                 ))
             })
             .collect::<Vec<_>>()
     };
+    // css-scoping-1 §3.1: a host's slotted light child inherits from its
+    // slot, whose style is current (a shadow-tree change recascades the
+    // host); HTML §15.3.8: a details' from `::details-content`.
+    let details_slot = super::details_slot::FlatTreeParents::of(node);
+    let host_info = node.shadow_root.is_some().then(|| crate::css::cascade::projected_ancestor_info(node));
+    let slotted_scope = node.shadow_root.as_deref().zip(host_info).and_then(|(shadow, host)|
+        super::details_slot::SlottedScope::of(shadow, &node.children, host));
     for (i, t_idx, t_count) in dirty_children {
+        let slotted = slotted_scope.as_ref().and_then(|scope| scope.for_child(i));
         let child = &mut node.children[i];
+        let parent_style = super::details_slot::FlatTreeParents::parent_style(details_slot.as_ref(), &parent_s, i, child);
         apply_cascade_incremental_walk(
             child,
             stylesheet,
-            Some(&parent_s),
+            Some(parent_style.as_ref()),
             root_font_px,
             ancestors,
             i,
@@ -7312,13 +7541,15 @@ fn apply_cascade_incremental_walk(
             keyboard_focus,
             target_id,
             document_url,
-            &parent_s.custom_props,
+            &parent_style.custom_props,
             candidates_buf,
             counters,
             hover_chain,
             focus_within_chain,
             active_chain,
             precomputed.as_deref_mut(),
+            share_cache,
+            slotted.as_ref(),
         );
     }
 
@@ -7350,9 +7581,26 @@ pub fn build_hover_chain(
         // still part of the document and may hold the original node ids for
         // slotted content. Hit testing and layout use effective children; this
         // fallback keeps :hover state aligned with document identity too.
-        if node.shadow_root.is_some() {
+        if let Some(shadow) = node.shadow_root.as_deref() {
             for child in &node.children {
                 if walk(child, target, path) {
+                    // Before layout projects it (or after a mutation
+                    // unprojected it), a slotted node sits in the light tree
+                    // only. In the flat tree its parent is its assigned slot
+                    // (selectors-4 §9.4 `:focus-within`, §9.5 `:hover`), so
+                    // the slot and its shadow ancestors join the chain
+                    // (`types::slots::assigned_slot`, the rule projection
+                    // uses). After projection the walk above already found
+                    // the projected copy under the slot.
+                    if let Some(slot) = crate::types::slots::assigned_slot(shadow, child) {
+                        let mut slot_path = Vec::new();
+                        for shadow_child in &shadow.children {
+                            if walk(shadow_child, slot.node_id, &mut slot_path) {
+                                break;
+                            }
+                        }
+                        path.extend(slot_path);
+                    }
                     return true;
                 }
             }
@@ -7385,7 +7633,7 @@ fn swap_hover_inner(
     ancestor_in_chain: bool,
 ) -> bool {
     // Skip synthetic pseudo-element children — their style is set by their parent
-    if node.tag == "::before" || node.tag == "::after" {
+    if node.tag == "::before" || node.tag == "::after" || node.tag == "::first-letter" {
         return false;
     }
 
@@ -7482,8 +7730,8 @@ fn swap_hover_inner(
             std::sync::Arc::make_mut(&mut node.style).active_style = as_backup;
             std::sync::Arc::make_mut(&mut node.style).visited_style = vs_backup;
             let new_inherited_style = node.style.clone();
-            crate::css::inherit::sync_inherited_descendants_after_parent_style_swap(
-                &mut node.children,
+            crate::css::inherit::sync_inherited_children_after_style_swap(
+                node,
                 &old_inherited_style,
                 &new_inherited_style,
             );
@@ -7498,16 +7746,21 @@ fn swap_hover_inner(
 
     for child in &mut node.children {
         changed |= swap_hover_inner(child, hover_chain, in_hover);
+        // A swapped shadow host is left for the cascade
+        // (`sync_inherited_children_after_style_swap`): the incremental walk
+        // reaches it through this path.
+        node.has_dirty_descendant |= child.cascade_dirty || child.has_dirty_descendant;
     }
 
     changed
 }
 
 #[allow(clippy::too_many_arguments)]
-/// Maximum DOM depth before we stop recursing to avoid stack overflow.
-/// Keep this below libtest's smaller worker-thread stack limit; real pages are
-/// normally far shallower, and extreme nesting degrades by inheriting.
-pub(crate) const MAX_CASCADE_DEPTH: usize = 256;
+/// The DOM depth past which the cascade stops descending: the limit every
+/// pass shares, `layout::stack_guard::MAX_TREE_DEPTH` (600), a fixed
+/// hostile-input limit above the HTML parser's DOM cap of 513. Runtime
+/// checks go through `stack_guard::cascade_depth_allows`/`max_tree_depth`.
+pub(crate) const MAX_CASCADE_DEPTH: usize = crate::layout::stack_guard::MAX_TREE_DEPTH;
 
 #[cfg(test)]
 mod viewport_style_invalidation_tests {
@@ -7529,13 +7782,56 @@ mod viewport_style_invalidation_tests {
         let root_font = doc.root_font_px();
         apply_cascade_incremental_with_context(&mut doc.root, &doc.stylesheet,
             None, root_font, viewport.0, viewport.1, 0, false,
-            &HashSet::new(), 0, 0, "");
+            &HashSet::new(), 0, 0, "", &INACTIVE_SELECTOR_STATE);
         clear_cascade_dirty(&mut doc.root);
         clear_descendant_dirty(&mut doc.root);
     }
 
     fn parity(doc: &Document, oracle: &Document, ids: &[&str]) {
         for id in ids { assert_eq!(style(doc, id).as_ref(), style(oracle, id).as_ref(), "{id}"); }
+    }
+
+    fn refresh(doc: &mut Document, viewport: (f32, f32)) {
+        let root_font = doc.root_font_px();
+        apply_cascade_incremental_with_viewport_refresh(&mut doc.root, &doc.stylesheet,
+            None, root_font, viewport.0, viewport.1, 0, false, &HashSet::new(), 0, 0, "", &INACTIVE_SELECTOR_STATE);
+        clear_cascade_dirty(&mut doc.root);
+        clear_descendant_dirty(&mut doc.root);
+    }
+
+    #[test]
+    fn viewport_refresh_restyles_only_descendants_given_different_values() {
+        let cases = [
+            // Only the subject changes; its descendants keep their styles.
+            ("<style>html{min-height:calc(100vh - 0px);order:calc(1vh / 1px)}#leaf{order:2}</style><div id=a><p id=b><b id=leaf>x</b></p></div>",
+                &["a", "b", "leaf"][..], &["a", "b", "leaf"][..]),
+            // Explicit inheritance of a non-inherited value follows the subject.
+            ("<style>#p{z-index:calc(1vh / 1px)}#c{z-index:inherit}</style><div id=p><div id=c><i id=g>x</i></div></div>",
+                &["p", "c", "g"][..], &["g"][..]),
+            // Inherited values pass to the whole subtree.
+            ("<style>#p{font-size:calc(2vh)}#c{order:calc(1em / 1px)}</style><div id=p><div id=c><i id=g>x</i></div></div>",
+                &["p", "c", "g"][..], &[][..]),
+            // A subject's registered variable reaches its unmarked users.
+            ("<style>@property --h{syntax:'<length>';inherits:true;initial-value:0px}#p{--h:calc(1vh)}#c{order:calc(var(--h) / 1px)}</style><div id=p><div id=c><i id=g>x</i></div></div>",
+                &["p", "c", "g"][..], &[][..]),
+        ];
+        for (html, ids, kept) in cases {
+            let mut doc = crate::parse_html(html);
+            let mut old = (800.0, 600.0);
+            full(&mut doc, old);
+            for next in [(800.0, 400.0), (1200.0, 700.0)] {
+                let retained: Vec<_> = kept.iter().map(|id| style(&doc, id).clone()).collect();
+                mark_viewport_style_subjects(&mut doc.root, old, next);
+                refresh(&mut doc, next);
+                let mut oracle = crate::parse_html(html);
+                full(&mut oracle, next);
+                parity(&doc, &oracle, ids);
+                for (id, before) in kept.iter().zip(&retained) {
+                    assert!(std::sync::Arc::ptr_eq(before, style(&doc, id)), "{id} restyled: {html}");
+                }
+                old = next;
+            }
+        }
     }
 
     #[test]
@@ -7571,8 +7867,8 @@ mod viewport_style_invalidation_tests {
             full(&mut oracle, next);
             parity(&doc, &oracle, &["source", "variable", "height", "inline", "dirty", "stable"]);
             assert!(std::sync::Arc::ptr_eq(&stable, style(&doc, "stable")));
-            assert_eq!(style(&doc, "variable").order, (next.0 / 100.0) as i32);
-            assert_eq!(style(&doc, "height").z_index, (next.1 / 100.0) as i32);
+            assert_eq!(style(&doc, "variable").layout.order, (next.0 / 100.0) as i32);
+            assert_eq!(style(&doc, "height").box_.z_index, (next.1 / 100.0) as i32);
             old = next;
         }
     }
@@ -7591,8 +7887,8 @@ mod viewport_style_invalidation_tests {
             full(&mut oracle, next);
             parity(&doc, &oracle, &["font", "child"]);
             let root_font = ComputedStyle::INITIAL_FONT_SIZE_PX + next.0 / 100.0;
-            assert_eq!(style(&doc, "font").order, (root_font + next.1 / 100.0) as i32);
-            assert_eq!(style(&doc, "child").z_index, root_font as i32);
+            assert_eq!(style(&doc, "font").layout.order, (root_font + next.1 / 100.0) as i32);
+            assert_eq!(style(&doc, "child").box_.z_index, root_font as i32);
             old = next;
         }
     }
@@ -7608,10 +7904,10 @@ mod viewport_style_invalidation_tests {
         let mut oracle = crate::parse_html(html);
         full(&mut oracle, (1200.0, 400.0));
         parity(&doc, &oracle, &["value", "pseudo", "stable"]);
-        assert_eq!(style(&doc, "value").box_shadow[0].offset_x, 12.0);
+        assert_eq!(style(&doc, "value").effects.box_shadow[0].offset_x, 12.0);
         assert_eq!(style(&doc, "value").text_shadow[0].offset_x, 4.0);
-        assert_eq!(style(&doc, "value").before_style.as_ref().unwrap().order, 4);
-        assert_eq!(style(&doc, "pseudo").after_style.as_ref().unwrap().order, 12);
+        assert_eq!(style(&doc, "value").before_style.as_ref().unwrap().layout.order, 4);
+        assert_eq!(style(&doc, "pseudo").after_style.as_ref().unwrap().layout.order, 12);
         assert!(std::sync::Arc::ptr_eq(&stable, style(&doc, "stable")));
     }
 
@@ -7625,15 +7921,15 @@ mod viewport_style_invalidation_tests {
         let stable = style(&doc, "stable").clone();
         assert!(mark_viewport_style_subjects(&mut doc.root, (800.0, 600.0), (800.0, 400.0)));
         incremental(&mut doc, (800.0, 400.0));
-        assert_eq!(style(&doc, "width").order, 8);
-        assert_eq!(style(&doc, "height").order, 4);
+        assert_eq!(style(&doc, "width").layout.order, 8);
+        assert_eq!(style(&doc, "height").layout.order, 4);
         let rule = doc.stylesheet.rules.iter_mut().find(|rule|
             rule.original_selector == "#width").unwrap();
         rule.declarations.insert("order".into(), "calc(1vh / 1px)".into());
         full(&mut doc, (800.0, 400.0));
         assert!(mark_viewport_style_subjects(&mut doc.root, (800.0, 400.0), (800.0, 600.0)));
         incremental(&mut doc, (800.0, 600.0));
-        assert_eq!(style(&doc, "width").order, 6);
+        assert_eq!(style(&doc, "width").layout.order, 6);
         // The explicit full source update above may replace stable's owner;
         // the resize itself still preserves the post-update independent owner.
         assert_eq!(stable.as_ref(), style(&doc, "stable").as_ref());
@@ -7655,8 +7951,8 @@ mod viewport_style_invalidation_tests {
             }).as_deref(), Some("12px"));
         assert_eq!(style(&doc, "value").custom_props.get("--size").map(String::as_str), Some("12px"),
             "actual scope: {:?}", style(&doc, "value").custom_props);
-        assert_eq!(style(&doc, "value").order, 12);
-        assert_eq!(style(&doc, "escaped").z_index, 12);
+        assert_eq!(style(&doc, "value").layout.order, 12);
+        assert_eq!(style(&doc, "escaped").box_.z_index, 12);
     }
 
     #[test]
@@ -7672,13 +7968,13 @@ mod viewport_style_invalidation_tests {
             full(&mut oracle, current);
             parity(&doc, &oracle, &["source", "initial", "invalid", "inherit", "pseudo"]);
             for id in ["initial", "invalid"] {
-                assert_eq!(style(&doc, id).order, (current.0 / 100.0) as i32, "{id}");
-                assert_eq!(style(&doc, id).z_index, (current.1 / 50.0) as i32, "{id}");
+                assert_eq!(style(&doc, id).layout.order, (current.0 / 100.0) as i32, "{id}");
+                assert_eq!(style(&doc, id).box_.z_index, (current.1 / 50.0) as i32, "{id}");
             }
-            assert_eq!(style(&doc, "inherit").order, (current.0 * 3.0 / 100.0) as i32);
+            assert_eq!(style(&doc, "inherit").layout.order, (current.0 * 3.0 / 100.0) as i32);
             let pseudo = style(&doc, "pseudo").before_style.as_ref().unwrap();
-            assert_eq!(pseudo.order, (current.0 / 100.0) as i32);
-            assert_eq!(pseudo.z_index, (current.1 / 50.0) as i32);
+            assert_eq!(pseudo.layout.order, (current.0 / 100.0) as i32);
+            assert_eq!(pseudo.box_.z_index, (current.1 / 50.0) as i32);
             previous = current;
         }
     }
@@ -7687,3 +7983,41 @@ mod viewport_style_invalidation_tests {
 // ═══════════════════════════════════════════════════════════════════════════════
 // Shared pseudo-element helpers — used by both sequential and parallel cascade
 // ═══════════════════════════════════════════════════════════════════════════════
+
+#[cfg(test)]
+mod local_probe_media_tests {
+    use super::*;
+
+    /// A hover restyle's bounded probe reads each rule's `@media` truth from
+    /// one table per probe, not by parsing condition text per subject and
+    /// candidate rule.
+    #[test]
+    fn local_state_probe_evaluates_media_conditions_once_per_probe() {
+        let (items, conditions) = (40, 30);
+        let mut css = String::from(".item:hover{color:red}");
+        for index in 0..conditions {
+            css.push_str(&format!("@media (min-width: {}px){{.item{{--m{index}:1}}}}", 10 + index));
+        }
+        let mut html = String::new();
+        for index in 0..items { html.push_str(&format!("<div id=i{index} class=item>item</div>")); }
+        let mut doc = crate::parse_html(&html);
+        doc.stylesheet = Stylesheet::default();
+        doc.stylesheet.parse_and_add_author(&css);
+        doc.stylesheet.rebuild_index();
+        doc.viewport_w = 800.0;
+        doc.viewport_h = 600.0;
+        let affected: HashSet<u32> = (0..items)
+            .map(|index| doc.get_element_by_id(&format!("i{index}")).unwrap()).collect();
+        let hover = HashSet::from([*affected.iter().next().unwrap()]);
+        let empty = HashSet::new();
+        crate::css::media_query::evaluation_counts::take();
+        let matches = local_state_matches(&doc, &doc.stylesheet, &affected, &hover, &empty, &empty)
+            .expect("a bounded probe");
+        let evaluated = crate::css::media_query::evaluation_counts::take();
+        assert_eq!(matches.len(), items);
+        // One table: each distinct condition once (per subject it was
+        // `items * conditions`, 1200).
+        assert!(evaluated <= conditions,
+            "{evaluated} media evaluations for {items} hover subjects x {conditions} conditions");
+    }
+}

@@ -11,9 +11,57 @@ use std::sync::Arc;
 pub(crate) struct KeyframeRule {
     pub name: String,
     pub stops: Arc<Vec<KeyframeStop>>,
+    /// The keyframe blocks as written, for the CSSOM (`cssRules`,
+    /// `cssText`, `keyText`, `appendRule`/`deleteRule`/`findRule`); `stops`
+    /// is derived from them.
+    pub blocks: Arc<Vec<KeyframeBlock>>,
     pub media_condition: MediaConditions,
     pub layer: String,
     pub author_origin: bool,
+}
+
+/// One keyframe block as written (a `CSSKeyframeRule`, css-animations-1
+/// §6.1): its key list normalized to percentages (`from, 50%` →
+/// `0%, 50%`) and its declarations in source order. `!important`
+/// declarations are ignored in keyframes (css-animations-1 §3), so they
+/// are not kept.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct KeyframeBlock {
+    pub key_text: String,
+    pub declarations: Vec<(String, String)>,
+}
+
+impl KeyframeBlock {
+    /// `CSSKeyframeRule.cssText`: `50%, 75% { color: red; }`.
+    pub(crate) fn css_text(&self) -> String {
+        let block: Vec<String> = self.declarations.iter().map(|(name, value)| format!("{name}: {value};")).collect();
+        if block.is_empty() { format!("{} {{ }}", self.key_text) } else { format!("{} {{ {} }}", self.key_text, block.join(" ")) }
+    }
+}
+
+/// A keyframe selector list (`from, 50%`) normalized to `0%, 50%`, or
+/// `None` when any selector is invalid.
+pub(crate) fn keyframe_key_list(prelude: &str) -> Option<String> {
+    let keys = prelude.split(',').map(|selector| keyframe_selector_offset(selector.trim())
+        .map(|offset| super::calc::serialize_math_literal(offset * 100.0, "%")))
+        .collect::<Option<Vec<_>>>()?;
+    Some(keys.join(", "))
+}
+
+/// The keyframe blocks of a `@keyframes` body, in source order; a block
+/// with an invalid selector is dropped, as `parse_keyframe_stops` drops it.
+pub(crate) fn parse_keyframe_blocks(block: &str) -> Vec<KeyframeBlock> {
+    super::parser::rule_blocks(block).filter(|rule| rule.name.is_none()).filter_map(|rule| {
+        let key_text = keyframe_key_list(rule.prelude)?;
+        let (normal, _) = parse_declarations_important(rule.body);
+        Some(KeyframeBlock { key_text, declarations: normal.iter().cloned().collect() })
+    }).collect()
+}
+
+/// The stops a list of blocks gives, through the same parse as a sheet.
+pub(crate) fn keyframe_stops_from_blocks(blocks: &[KeyframeBlock]) -> Vec<KeyframeStop> {
+    let body: Vec<String> = blocks.iter().map(KeyframeBlock::css_text).collect();
+    parse_keyframe_stops(&body.join(" "))
 }
 
 // ─── @keyframes extraction ────────────────────────────────────────────────────
@@ -84,6 +132,13 @@ pub(super) fn parse_keyframe_stops(block: &str) -> Vec<KeyframeStop> {
             .get("animation-timing-function")
             .or_else(|| props.get("-webkit-animation-timing-function"))
             .and_then(|value| super::animation::parse_easing_checked(value));
+        let composition = props.get("animation-composition")
+            .and_then(|value| match super::syntax::keyword_token(value.trim())?.to_ascii_lowercase().as_str() {
+                "replace" => Some(AnimationComposition::Replace),
+                "add" => Some(AnimationComposition::Add),
+                "accumulate" => Some(AnimationComposition::Accumulate),
+                _ => None,
+            });
         let mut prop_vec: Vec<(String, String)> = props
             .iter()
             .filter_map(|(k, v)| {
@@ -93,17 +148,14 @@ pub(super) fn parse_keyframe_stops(block: &str) -> Vec<KeyframeStop> {
                 ) {
                     return None;
                 }
-                if matches!(
-                    k.strip_prefix("-webkit-").unwrap_or(k),
-                    "animation"
-                        | "animation-name"
-                        | "animation-duration"
-                        | "animation-delay"
-                        | "animation-iteration-count"
-                        | "animation-direction"
-                        | "animation-fill-mode"
-                        | "animation-play-state"
-                ) {
+                if !keyframe_property_is_animatable(k.strip_prefix("-webkit-").unwrap_or(k)) {
+                    return None;
+                }
+                // css-cascade-6 §7.4: the animation origin has no earlier
+                // rule, so `revert-rule` leaves the property out of this
+                // keyframe and the underlying value fills it (as
+                // `revert-layer` does; WPT css-animations/revert-rule-keyframes).
+                if super::rule::css_wide_keyword(v) == Some("revert-rule") {
                     return None;
                 }
                 // Normalize color values to rgba() so interpolation works.
@@ -121,6 +173,8 @@ pub(super) fn parse_keyframe_stops(block: &str) -> Vec<KeyframeStop> {
                         | "fill"
                         | "stroke"
                         | "flood-color"
+                        | "stop-color"
+                        | "lighting-color"
                 );
                 if is_color_prop {
                     if let Some(c) = parse_color(&v) {
@@ -142,7 +196,7 @@ pub(super) fn parse_keyframe_stops(block: &str) -> Vec<KeyframeStop> {
         expand_text_stroke_keyframe_properties(&mut prop_vec);
 
         for offset in offsets {
-            merge_keyframe_stop(&mut stops, offset, &prop_vec, timing_fn.as_ref());
+            merge_keyframe_stop(&mut stops, offset, &prop_vec, timing_fn.as_ref(), composition.as_ref());
         }
     }
 
@@ -152,6 +206,18 @@ pub(super) fn parse_keyframe_stops(block: &str) -> Vec<KeyframeStop> {
             .unwrap_or(std::cmp::Ordering::Equal)
     });
     stops
+}
+
+/// css-animations-1 §3: keyframe declarations of properties that cannot be
+/// animated are ignored. Chrome 154 drops each of these from
+/// `getKeyframes()` and leaves the computed value untouched
+/// (`$S/animations/kf.html`); `display` and the other discrete properties stay.
+fn keyframe_property_is_animatable(name: &str) -> bool {
+    let name = name.to_ascii_lowercase();
+    !(["animation", "transition", "scroll-timeline", "view-timeline", "container"]
+        .iter().any(|family| name == *family || name.strip_prefix(family).is_some_and(|rest| rest.starts_with('-')))
+        || matches!(name.as_str(), "direction" | "unicode-bidi" | "writing-mode" | "text-orientation"
+            | "contain" | "will-change" | "interpolate-size" | "timeline-scope" | "text-combine-upright"))
 }
 
 fn set_text_stroke_keyframe_property(properties: &mut Vec<(String, String)>, name: &str, value: &str) {
@@ -285,7 +351,7 @@ pub(crate) fn prepare_text_stroke_keyframes(stops: &[KeyframeStop], style: &Comp
                 let pending = super::apply::value_needs_substitution(&value);
                 let value = if pending {
                     super::apply::resolve_var_references_for_color_scheme(
-                        &value, &style.custom_props, &style.color_scheme)
+                        &value, &style.custom_props, &style.text.color_scheme)
                 } else { value };
                 if pending {
                     stop.properties.retain(|(name, _)| !longhands.contains(&name.as_str()));
@@ -301,7 +367,7 @@ pub(crate) fn prepare_text_stroke_keyframes(stops: &[KeyframeStop], style: &Comp
             if (name == "-webkit-text-stroke" || shorthand.is_some())
                 && super::apply::value_needs_substitution(&value) {
                 let value = super::apply::resolve_var_references_for_color_scheme(
-                    &value, &style.custom_props, &style.color_scheme);
+                    &value, &style.custom_props, &style.text.color_scheme);
                 // A winning pending shorthand owns all components even if its
                 // substituted value is invalid; earlier declarations cannot revive.
                 stop.properties.retain(|(name, _)| {
@@ -465,11 +531,13 @@ fn merge_keyframe_stop(
     offset: f32,
     properties: &[(String, String)],
     timing_fn: Option<&EasingFn>,
+    composition: Option<&AnimationComposition>,
 ) {
-    if let Some(stop) = stops.iter_mut().find(|s| s.offset == offset) {
-        if let Some(timing_fn) = timing_fn {
-            stop.timing_fn = Some(timing_fn.clone());
-        }
+    // CSS Animations 2 §4: same-offset keyframes merge only when their easing
+    // and composite operation also match; otherwise each stays its own keyframe.
+    if let Some(stop) = stops.iter_mut().find(|s| s.offset == offset
+        && s.timing_fn.as_ref() == timing_fn && s.composition.as_ref() == composition)
+    {
         for (name, value) in properties {
             if is_paint_keyframe_property(name)
                 || is_component_longhand(name) || component_shorthand_longhands(name).is_some()
@@ -486,6 +554,7 @@ fn merge_keyframe_stop(
             offset,
             properties: properties.to_vec(),
             timing_fn: timing_fn.cloned(),
+            composition: composition.cloned(),
         });
     }
 }

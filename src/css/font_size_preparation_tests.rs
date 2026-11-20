@@ -43,8 +43,8 @@ fn snapshots(input: &WebCore, css: &str, raw: bool) -> Vec<WebCore> {
         (640.0, 480.0, 20.0, 16.0),
     ] {
         let mut parent = ComputedStyle::default();
-        parent.font_size = CssLength::Px(parent_px);
-        parent.color = crate::types::Color::rgb(12, 34, 56);
+        parent.font.font_size = CssLength::Px(parent_px);
+        parent.text.color = crate::types::Color::rgb(12, 34, 56);
         apply_cascade_vp(&mut tree, &sheet, Some(&parent), root_px,
             width, height, 0, false);
         snapshots.push(tree.clone());
@@ -79,14 +79,14 @@ fn font_size_typed_preparation_exact_raw_parser_work_cold_and_warm() {
         let sheet = sheet(css);
         let mut tree = input.clone();
         let mut outputs = Vec::new();
-        for _ in 0..3 {
+        for round in 0..3 {
             scope.reset();
             apply_cascade_vp(&mut tree, &sheet, None, 16.0, 800.0, 600.0, 0, false);
-            assert_eq!(scope.count(), if raw { 128 } else { 0 },
-                "64 applications: validation and assignment parse twice in raw oracle");
+            assert_eq!(scope.count(), if raw { 64 + usize::from(round == 0) } else { 0 },
+                "64 applications: the raw oracle parses each assignment, and validates the value once per thread");
             assert_eq!(tree.children.len(), 64);
             for child in &tree.children {
-                assert_eq!(child.style.font_size, CssLength::Px(20.0));
+                assert_eq!(child.style.font.font_size, CssLength::Px(20.0));
                 assert_ne!(child.style.local_inherited_properties, 0);
             }
             outputs.push(tree.clone());
@@ -133,7 +133,7 @@ fn font_size_typed_full_style_inheritance_units_invalid_keywords_and_contexts() 
             let button = &result[0].children[0].children[0];
             assert!(button.style.before_style.is_some(), "{source}/{mode}: pseudo required");
             assert!(button.style.hover_style.is_some(), "{source}/{mode}: state replay required");
-            assert!(matches!(button.style.font_size, CssLength::Px(_)),
+            assert!(matches!(button.style.font.font_size, CssLength::Px(_)),
                 "canonical finalization must compute font-size: {source}/{mode}");
         }
     }
@@ -180,7 +180,7 @@ fn font_size_typed_font_shorthand_important_inline_and_variable_parity() {
                     _ => None,
                 };
                 if let Some(expected) = expected {
-                    let CssLength::Px(actual) = results[0].children[0].style.font_size else {
+                    let CssLength::Px(actual) = results[0].children[0].style.font.font_size else {
                         panic!("variable winner must be computed");
                     };
                     assert!((actual - expected).abs() < 0.001, "{declarations}: {actual}");
@@ -199,7 +199,7 @@ fn font_size_typed_font_shorthand_important_inline_and_variable_parity() {
         sheet.rebuild_index();
         let mut tree = input.clone();
         apply_cascade_vp(&mut tree, &sheet, None, 16.0, 800.0, 600.0, 0, false);
-        assert_eq!(tree.children[0].style.font_size, CssLength::Px(31.0));
+        assert_eq!(tree.children[0].style.font.font_size, CssLength::Px(31.0));
     }
 }
 
@@ -238,7 +238,7 @@ fn font_size_typed_finalizes_relative_values_after_inheritance_and_root_changes(
     ] {
         let result = parity(&input, &format!(".item {{ font-size:{source} }}"));
         for (index, expected) in [(0, first), (2, changed)] {
-            let CssLength::Px(actual) = result[index].children[0].style.font_size else {
+            let CssLength::Px(actual) = result[index].children[0].style.font.font_size else {
                 panic!("font-size must be finalized: {source}");
             };
             assert!((actual - expected).abs() < 0.001, "{source}: {actual} != {expected}");
@@ -247,8 +247,8 @@ fn font_size_typed_finalizes_relative_values_after_inheritance_and_root_changes(
     input.tag = "html".into();
     let result = parity(&input, "html { font-size:20px } .item { font-size:2rem }");
     for tree in result {
-        assert_eq!(tree.style.font_size, CssLength::Px(20.0));
-        assert_eq!(tree.children[0].style.font_size, CssLength::Px(40.0));
+        assert_eq!(tree.style.font.font_size, CssLength::Px(20.0));
+        assert_eq!(tree.children[0].style.font.font_size, CssLength::Px(40.0));
     }
 }
 
@@ -267,7 +267,7 @@ fn font_size_typed_invalid_and_css_wide_winners_preserve_fallback_and_ownership(
             @layer theme {{ .item {{ font-size:13px; font-size:{source} }} }}
         "#);
         let result = parity(&input, &css);
-        assert_eq!(result[0].children[0].style.font_size, CssLength::Px(expected), "{source}");
+        assert_eq!(result[0].children[0].style.font.font_size, CssLength::Px(expected), "{source}");
     }
 }
 

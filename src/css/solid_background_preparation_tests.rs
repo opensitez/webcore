@@ -53,7 +53,7 @@ fn solid_background_typed_exact_color_parser_and_raw_application_work() {
             assert_eq!(scope.work(), if raw { [192, 64] } else { [0, 0] },
                 "three color parser entries and one raw shorthand per matched element");
             for child in &tree.children {
-                assert_eq!(child.style.background_color, Color::rgb(0x12, 0x34, 0x56));
+                assert_eq!(child.style.background.background_color, Color::rgb(0x12, 0x34, 0x56));
             }
             outputs.push(tree.clone());
         }
@@ -82,9 +82,9 @@ fn solid_background_typed_reuses_exact_reset_and_preserves_blend_and_other_prope
         apply_css_value(&mut typed, PropertyId::Background, &prepared);
         apply_property(&mut raw, "background", source);
         assert_eq!(typed, raw, "full reset/currentColor/blend parity: {source}");
-        assert!(typed.background_image_url.is_empty());
+        assert!(typed.background.background_image_url.is_empty());
         assert!(typed.rare().additional_background_layers.is_empty());
-        assert_eq!(typed.background_blend_mode, seed.background_blend_mode);
+        assert_eq!(typed.background.background_blend_mode, seed.background.background_blend_mode);
         assert_eq!(typed.rare().background_list_lengths, raw.rare().background_list_lengths);
     }
 }

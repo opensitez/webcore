@@ -8,6 +8,33 @@ use std::collections::{HashMap, HashSet};
 
 // ─── Value Parsers ────────────────────────────────────────────────────────────
 
+pub(super) fn parse_hyphens(value: &str) -> Option<Hyphens> {
+    let keyword = super::syntax::keyword_token(value)?;
+    if keyword.eq_ignore_ascii_case("none") { Some(Hyphens::None) }
+    else if keyword.eq_ignore_ascii_case("manual") { Some(Hyphens::Manual) }
+    else if keyword.eq_ignore_ascii_case("auto") { Some(Hyphens::Auto) }
+    else { None }
+}
+
+pub(super) fn parse_word_break(value: &str) -> Option<WordBreak> {
+    let keyword = super::syntax::keyword_token(value)?;
+    if keyword.eq_ignore_ascii_case("normal") { Some(WordBreak::Normal) }
+    else if keyword.eq_ignore_ascii_case("break-all") { Some(WordBreak::BreakAll) }
+    else if keyword.eq_ignore_ascii_case("keep-all") { Some(WordBreak::KeepAll) }
+    else if keyword.eq_ignore_ascii_case("break-word") { Some(WordBreak::BreakWord) }
+    else if keyword.eq_ignore_ascii_case("manual") { Some(WordBreak::Manual) }
+    else if keyword.eq_ignore_ascii_case("auto-phrase") { Some(WordBreak::AutoPhrase) }
+    else { None }
+}
+
+pub(super) fn parse_overflow_wrap(value: &str) -> Option<OverflowWrap> {
+    let keyword = super::syntax::keyword_token(value)?;
+    if keyword.eq_ignore_ascii_case("normal") { Some(OverflowWrap::Normal) }
+    else if keyword.eq_ignore_ascii_case("break-word") { Some(OverflowWrap::BreakWord) }
+    else if keyword.eq_ignore_ascii_case("anywhere") { Some(OverflowWrap::Anywhere) }
+    else { None }
+}
+
 pub(super) fn parse_quotes(value: &str) -> Option<CssQuotes> {
     let normalized = super::syntax::preprocess_input(value);
     let value = normalized.as_ref();
@@ -102,10 +129,63 @@ pub(super) fn parse_list_style_image(value: &str) -> Option<String> {
     if super::syntax::keyword_eq(value, "none") { return Some(String::new()); }
     let (leading, _) = super::syntax::trivia_prefix(value);
     let value = &value[leading..];
-    let (url, end) = super::apply::parse_url_function(value)?;
+    let Some((url, end)) = super::apply::parse_url_function(value) else {
+        return list_style_image_gradient(value).or_else(|| list_style_image_set_url(value));
+    };
     let tail = &value[end..];
     let (trailing, _) = super::syntax::trivia_prefix(tail);
     (trailing == tail.len()).then_some(url)
+}
+
+/// css-lists-3 `list-style-image: <image>`: a valid `image-set()` keeps its
+/// source text as the computed value (Chrome 156 serializes it so too);
+/// `list_style_image_source` resolves the 1x choice and its resolution.
+fn list_style_image_set_url(value: &str) -> Option<String> {
+    let value = value.trim_end_matches(|c: char| c.is_ascii_whitespace());
+    match super::property_defs::content_image_set_part(value)? {
+        crate::types::GeneratedContentPart::Image(_)
+        | crate::types::GeneratedContentPart::Gradient(_) => Some(value.to_owned()),
+        _ => None,
+    }
+}
+
+/// Whether a stored `list-style-image` value is `image-set()` source text.
+pub(crate) fn is_image_set_source(value: &str) -> bool {
+    matches!(super::syntax::name_token(value), Some((name, _, true))
+        if name.eq_ignore_ascii_case("image-set") || name.eq_ignore_ascii_case("-webkit-image-set"))
+}
+
+/// The image a stored `list-style-image` value names and its resolution:
+/// the 1x choice of an `image-set()` (css-images-4 §5.1, a URL or a
+/// gradient's source text), or the value itself at 1x.
+pub(crate) fn list_style_image_source(value: &str) -> (std::borrow::Cow<'_, str>, f32) {
+    use std::borrow::Cow;
+    if !is_image_set_source(value) { return (Cow::Borrowed(value), 1.0); }
+    match super::property_defs::content_image_set_choice(value) {
+        Some((crate::types::GeneratedContentPart::Image(url), resolution))
+        | Some((crate::types::GeneratedContentPart::Gradient(url), resolution)) => {
+            let resolution = if resolution.is_finite() && resolution > 0.0 { resolution } else { 1.0 };
+            (Cow::Owned(url), resolution)
+        }
+        _ => (Cow::Borrowed(""), 1.0),
+    }
+}
+
+/// A `<gradient>` marker image, stored as its source text in the
+/// `list-style-image` slot (`is_gradient_image_source` tells it from a URL).
+fn list_style_image_gradient(value: &str) -> Option<String> {
+    let value = value.trim_end_matches(|c: char| c.is_ascii_whitespace());
+    is_gradient_image_source(value).then(|| value.to_owned())
+}
+
+/// Whether a `list-style-image` value is a whole, valid `<gradient>` source
+/// rather than a resolved URL.
+pub(crate) fn is_gradient_image_source(value: &str) -> bool {
+    let Some((name, start, true)) = super::syntax::name_token(value) else { return false; };
+    if !super::apply::gradient_function_name(&name) { return false; }
+    let Some((_, end)) = super::syntax::function_body(value, start) else { return false; };
+    end == value.len() && matches!(super::property_defs::parse_background_image_layer(value),
+        Some(super::property_defs::ParsedBackgroundImage::Gradient(_)))
 }
 
 pub(super) fn parse_list_style(value: &str) -> Option<(std::borrow::Cow<'_, str>, ListStylePosition, String)> {
@@ -118,6 +198,8 @@ pub(super) fn parse_list_style(value: &str) -> Option<(std::borrow::Cow<'_, str>
     for part in parts {
         if let Some((url, end)) = super::apply::parse_url_function(part) {
             if end != part.len() || image.replace(url).is_some() { return None; }
+        } else if let Some(url) = list_style_image_gradient(part).or_else(|| list_style_image_set_url(part)) {
+            if image.replace(url).is_some() { return None; }
         } else {
             let token = parse_list_style_type(part)?;
             let ParsedListStyleType::Identifier(token) = token else {
@@ -152,7 +234,7 @@ mod list_style_tests {
             super::super::properties::PropertyId::ListStyleType, source));
         let mut style = ComputedStyle::default();
         super::super::apply_property(&mut style, "list-style-type", source);
-        assert_eq!(style.custom_list_style_type, r#"symbols(cyclic url("badge.svg") "A")"#);
+        assert_eq!(style.text.custom_list_style_type, r#"symbols(cyclic url("badge.svg") "A")"#);
         assert_eq!(crate::dom::computed_style::serialize_list_style_type(&style),
             r#"symbols(cyclic url("badge.svg") "A")"#);
         let rule = parse_symbols_counter_style(source).expect("anonymous image symbols must parse");
@@ -172,7 +254,7 @@ mod list_style_tests {
         let id = frame.doc.get_element_by_id("item").unwrap();
         let style = &frame.doc.get_box_by_id(id).unwrap().style;
         assert_eq!(style.marker_content, "A ");
-        assert_eq!(style.list_style_position, ListStylePosition::Inside);
+        assert_eq!(style.text.list_style_position, ListStylePosition::Inside);
         let marker_id = frame.doc.get_box_by_id(id).unwrap().children.iter()
             .find(|child| child.tag == "::marker").unwrap().node_id;
         frame.feed_html_chunk(br#"<style>ul{list-style-type:symbols('X' 'Y')}</style>"#);
@@ -194,11 +276,11 @@ mod list_style_tests {
         ] {
             let mut style = ComputedStyle::default();
             super::super::apply_property(&mut style, "list-style", &format!("inside {source}"));
-            assert_eq!(style.custom_list_style_type, expected, "{source}");
+            assert_eq!(style.text.custom_list_style_type, expected, "{source}");
             assert_eq!(crate::dom::computed_style::serialize_list_style_type(&style), expected);
             assert!(super::super::supports::declaration_value(
                 super::super::properties::PropertyId::ListStyleType, source));
-            assert_eq!(style.list_style_position, ListStylePosition::Inside);
+            assert_eq!(style.text.list_style_position, ListStylePosition::Inside);
         }
         for source in ["symbols()", "symbols(numeric 'x')", "symbols(alphabetic 'x')",
             "symbols(additive 'x')", "symbols(fixed 2 'x')", "symbols(cyclic word)",
@@ -207,7 +289,7 @@ mod list_style_tests {
             let mut style = ComputedStyle::default();
             super::super::apply_property(&mut style, "list-style", "square inside");
             super::super::apply_property(&mut style, "list-style", source);
-            assert_eq!(style.list_style_type, ListStyleType::Square, "{source}");
+            assert_eq!(style.text.list_style_type, ListStyleType::Square, "{source}");
             assert!(!super::super::supports::declaration_value(
                 super::super::properties::PropertyId::ListStyleType, source), "{source}");
         }
@@ -220,9 +302,9 @@ mod list_style_tests {
             ("\"\\\0\"", "\u{fffd}")] {
             let mut style = ComputedStyle::default();
             super::super::apply_property(&mut style, "list-style", &format!("{value} inside none"));
-            assert_eq!(style.list_style_type, ListStyleType::String);
-            assert_eq!(style.custom_list_style_type, expected);
-            assert_eq!(style.list_style_position, ListStylePosition::Inside);
+            assert_eq!(style.text.list_style_type, ListStyleType::String);
+            assert_eq!(style.text.custom_list_style_type, expected);
+            assert_eq!(style.text.list_style_position, ListStylePosition::Inside);
             assert!(super::super::supports::declaration_value(
                 super::super::properties::PropertyId::ListStyleType, value));
         }
@@ -230,7 +312,7 @@ mod list_style_tests {
             let mut style = ComputedStyle::default();
             super::super::apply_property(&mut style, "list-style", "square inside");
             super::super::apply_property(&mut style, "list-style", value);
-            assert_eq!(style.list_style_type, ListStyleType::Square, "{value:?}");
+            assert_eq!(style.text.list_style_type, ListStyleType::Square, "{value:?}");
             assert!(!super::super::supports::declaration_value(
                 super::super::properties::PropertyId::ListStyle, value));
         }
@@ -256,7 +338,7 @@ mod list_style_tests {
         frame.feed_html_chunk(br#"<style>ul{list-style-type:""}</style>"#);
         frame.update_frame();
         let item = frame.doc.get_box_by_id(id).unwrap();
-        assert_eq!(item.style.list_style_type, ListStyleType::String);
+        assert_eq!(item.style.text.list_style_type, ListStyleType::String);
         assert!(item.style.marker_content.is_empty());
         assert!(!item.children.iter().any(|child| child.tag == "::marker"));
     }
@@ -266,23 +348,23 @@ mod list_style_tests {
         for value in ["none disc inside", "inside disc none"] {
             let mut style = ComputedStyle::default();
             super::super::apply_property(&mut style, "list-style", value);
-            assert_eq!(style.list_style_type, ListStyleType::Disc, "{value}");
-            assert_eq!(style.list_style_position, ListStylePosition::Inside);
-            assert!(style.list_style_image.is_empty());
+            assert_eq!(style.text.list_style_type, ListStyleType::Disc, "{value}");
+            assert_eq!(style.text.list_style_position, ListStylePosition::Inside);
+            assert!(style.text.list_style_image.is_empty());
         }
         for value in ["none url('bullet icon.png')", "url('bullet icon.png') none"] {
             let mut style = ComputedStyle::default();
             super::super::apply_property(&mut style, "list-style", value);
-            assert_eq!(style.list_style_type, ListStyleType::None);
-            assert_eq!(style.list_style_image, "bullet icon.png", "{value}");
+            assert_eq!(style.text.list_style_type, ListStyleType::None);
+            assert_eq!(style.text.list_style_image, "bullet icon.png", "{value}");
         }
         for value in ["disc square", "inside outside", "none disc url(a.png)",
             "url(a.png) url(b.png)", "none none disc"] {
             let mut style = ComputedStyle::default();
             super::super::apply_property(&mut style, "list-style", "upper-alpha inside");
             super::super::apply_property(&mut style, "list-style", value);
-            assert_eq!(style.list_style_type, ListStyleType::UpperAlpha, "{value}");
-            assert_eq!(style.list_style_position, ListStylePosition::Inside, "{value}");
+            assert_eq!(style.text.list_style_type, ListStyleType::UpperAlpha, "{value}");
+            assert_eq!(style.text.list_style_position, ListStylePosition::Inside, "{value}");
             assert!(!super::super::supports::declaration_value(
                 super::super::properties::PropertyId::ListStyle, value), "{value}");
         }
@@ -293,26 +375,26 @@ mod list_style_tests {
         let mut style = ComputedStyle::default();
         for value in ["DISC INSIDE NONE", r"d\69 sc in\73 ide n\6f ne"] {
             super::super::apply_property(&mut style, "list-style", value);
-            assert_eq!(style.list_style_type, ListStyleType::Disc);
-            assert_eq!(style.list_style_position, ListStylePosition::Inside);
+            assert_eq!(style.text.list_style_type, ListStyleType::Disc);
+            assert_eq!(style.text.list_style_position, ListStylePosition::Inside);
         }
         super::super::apply_property(&mut style, "list-style", r"in\73 ide \31 counter");
-        assert_eq!(style.custom_list_style_type, "1counter");
+        assert_eq!(style.text.custom_list_style_type, "1counter");
         super::super::apply_property(&mut style, "list-style", "circle");
-        assert_eq!(style.list_style_type, ListStyleType::Circle);
-        assert_eq!(style.list_style_position, ListStylePosition::Outside);
-        assert!(style.custom_list_style_type.is_empty());
-        assert!(style.list_style_image.is_empty());
+        assert_eq!(style.text.list_style_type, ListStyleType::Circle);
+        assert_eq!(style.text.list_style_position, ListStylePosition::Outside);
+        assert!(style.text.custom_list_style_type.is_empty());
+        assert!(style.text.list_style_image.is_empty());
         super::super::apply_property(&mut style, "list-style-position", r"in\73 ide");
-        assert_eq!(style.list_style_position, ListStylePosition::Inside);
+        assert_eq!(style.text.list_style_position, ListStylePosition::Inside);
         super::super::apply_property(&mut style, "list-style-position", "outside inside");
-        assert_eq!(style.list_style_position, ListStylePosition::Inside);
+        assert_eq!(style.text.list_style_position, ListStylePosition::Inside);
         super::super::apply_property(&mut style, "list-style-image", " /*start*/ URL('bullet icon.png') /*end*/ ");
-        assert_eq!(style.list_style_image, "bullet icon.png");
+        assert_eq!(style.text.list_style_image, "bullet icon.png");
         super::super::apply_property(&mut style, "list-style-image", "url(bad.png) garbage");
-        assert_eq!(style.list_style_image, "bullet icon.png");
+        assert_eq!(style.text.list_style_image, "bullet icon.png");
         super::super::apply_property(&mut style, "list-style-image", r"n\6f ne");
-        assert!(style.list_style_image.is_empty());
+        assert!(style.text.list_style_image.is_empty());
         for value in ["url(a.png)garbage", "default", "disc inherit", "inside inside"] {
             assert!(!super::super::supports::declaration_value(
                 super::super::properties::PropertyId::ListStyle, value), "{value}");
@@ -326,17 +408,17 @@ mod list_style_tests {
         frame.feed_html_chunk(br#"<!doctype html><style>#list{list-style:upper-alpha inside}</style><ul id=list><li id=item>Item</li></ul>"#);
         frame.update_frame();
         let item = frame.doc.get_element_by_id("item").unwrap();
-        assert_eq!(frame.doc.get_box_by_id(item).unwrap().style.list_style_type, ListStyleType::UpperAlpha);
+        assert_eq!(frame.doc.get_box_by_id(item).unwrap().style.text.list_style_type, ListStyleType::UpperAlpha);
         frame.feed_html_chunk(b"<style>#list{list-style:inside disc none}</style>");
         frame.update_frame();
-        assert_eq!(frame.doc.get_box_by_id(item).unwrap().style.list_style_type, ListStyleType::Disc);
+        assert_eq!(frame.doc.get_box_by_id(item).unwrap().style.text.list_style_type, ListStyleType::Disc);
         let marker = frame.doc.get_box_by_id(item).unwrap().children.iter()
             .find(|child| child.tag == "::marker").unwrap();
         assert_eq!(marker.text, "\u{2022} ");
-        assert_eq!(frame.doc.get_box_by_id(item).unwrap().style.list_style_position, ListStylePosition::Inside);
+        assert_eq!(frame.doc.get_box_by_id(item).unwrap().style.text.list_style_position, ListStylePosition::Inside);
         frame.feed_html_chunk(b"<style>#list{list-style:circle square}</style>");
         frame.update_frame();
-        assert_eq!(frame.doc.get_box_by_id(item).unwrap().style.list_style_type, ListStyleType::Disc);
+        assert_eq!(frame.doc.get_box_by_id(item).unwrap().style.text.list_style_type, ListStyleType::Disc);
     }
 }
 
@@ -369,7 +451,11 @@ pub(super) fn parse_flex(value: &str) -> Option<(f32, f32, CssLength)> {
             factors_closed = factor_count > 0;
         }
     }
-    Some((factors[0], factors[1], basis.unwrap_or(CssLength::Zero)))
+    // An omitted basis is `0%`, not `0px`: css-flexbox-1 §7.1 says `0`, but
+    // WPT (flex-shorthand.html, flex-one-sets-flex-basis-to-zero-px.html)
+    // and every engine use `0%`, which behaves as `content` in a container
+    // whose main size is indefinite.
+    Some((factors[0], factors[1], basis.unwrap_or(CssLength::Percent(0.0))))
 }
 
 pub(super) fn parse_flex_basis(value: &str) -> Option<CssLength> {
@@ -388,6 +474,10 @@ pub(super) fn parse_flex_basis(value: &str) -> Option<CssLength> {
         });
     }
     if super::syntax::name_token(part).is_some_and(|(name, _, function)|
+        function && name.eq_ignore_ascii_case("calc-size")) {
+        return parse_calc_size(part).map(|size| CssLength::CalcSize(Box::new(size)));
+    }
+    if super::syntax::name_token(part).is_some_and(|(name, _, function)|
         function && name.eq_ignore_ascii_case("fit-content")) {
         return match parse_length_checked(part)? {
             size @ CssLength::FitContentArg(_) => Some(size),
@@ -397,15 +487,65 @@ pub(super) fn parse_flex_basis(value: &str) -> Option<CssLength> {
     parse_box_length(part, BoxLengthGrammar::Padding)
 }
 
+/// css-values-5 §6.2 `calc-size(<calc-size-basis>, <calc-sum>)` in
+/// canonical form (§6.2.1): a nested `calc-size()` or a `<calc-sum>` basis is
+/// substituted for `size`, leaving a sizing keyword or `any` as the basis.
+/// `size` may appear only when the basis is not `any`.
+pub(crate) fn parse_calc_size(value: &str) -> Option<crate::types::CalcSize> {
+    use crate::types::{CalcSize, CalcSizeBasis};
+    let (name, consumed, true) = super::syntax::name_token(value)? else { return None; };
+    if !name.eq_ignore_ascii_case("calc-size") { return None; }
+    let (body, end) = super::syntax::function_body(value, consumed)?;
+    if end != value.len() { return None; }
+    let args = split_top_level_commas(body);
+    let [basis, calculation] = args.as_slice() else { return None; };
+    let (basis, calculation) = (basis.trim(), calculation.trim());
+    let keyword = super::syntax::keyword_token(basis).and_then(|keyword| Some(match keyword.to_ascii_lowercase().as_str() {
+        "any" => CalcSizeBasis::Any,
+        "auto" => CalcSizeBasis::Auto,
+        "min-content" => CalcSizeBasis::MinContent,
+        "max-content" => CalcSizeBasis::MaxContent,
+        "fit-content" => CalcSizeBasis::FitContent,
+        "stretch" => CalcSizeBasis::Stretch,
+        "content" => CalcSizeBasis::Content,
+        _ => return None,
+    }));
+    if let Some(basis) = keyword {
+        let calculation = super::calc::parse_calc_size_calculation(calculation, basis != CalcSizeBasis::Any)?;
+        return Some(CalcSize { basis, calculation, specified: None });
+    }
+    if super::syntax::keyword_token(basis).is_some() { return None; }
+    // A nested `calc-size()` basis keeps its basis; its calculation is the
+    // outer one's `size`. A `<calc-sum>` basis is `any` with the sum as `size`.
+    // The written form is kept for serialization (`CalcSize::specified`).
+    use crate::types::{CalcSizeSpecified, CalcSizeSpecifiedBasis};
+    let (inner, written) = if super::syntax::name_token(basis).is_some_and(|(name, _, function)|
+        function && name.eq_ignore_ascii_case("calc-size")) {
+        let inner = parse_calc_size(basis)?;
+        let written = CalcSizeSpecifiedBasis::Nested(inner.clone());
+        (inner, written)
+    } else {
+        let sum = super::calc::parse_calc_size_calculation(basis, false)?;
+        let written = CalcSizeSpecifiedBasis::Length(sum.clone());
+        (CalcSize { basis: CalcSizeBasis::Any, calculation: sum, specified: None }, written)
+    };
+    let outer = super::calc::parse_calc_size_calculation(calculation, true)?;
+    Some(CalcSize { basis: inner.basis, calculation: outer.substitute_size(&inner.calculation),
+        specified: Some(Box::new(CalcSizeSpecified { basis: written, calculation: outer })) })
+}
+
 pub(super) fn is_sizing_property(id: properties::PropertyId) -> bool {
     use properties::PropertyId::*;
     matches!(id, Width | Height | MinWidth | MinHeight | MaxWidth | MaxHeight
         | InlineSize | BlockSize | MinInlineSize | MinBlockSize | MaxInlineSize | MaxBlockSize)
 }
 
-pub(super) fn parse_sizing_length(id: properties::PropertyId, value: &str) -> Option<CssLength> {
+pub(crate) fn parse_sizing_length(id: properties::PropertyId, value: &str) -> Option<CssLength> {
     use properties::PropertyId::*;
     if !is_sizing_property(id) { return None; }
+    if super::anchor::mentions_anchor(value) {
+        return super::anchor::parse(value, super::anchor::AnchorContext::Size);
+    }
     let maximum = matches!(id, MaxWidth | MaxHeight | MaxInlineSize | MaxBlockSize);
     if super::syntax::keyword_eq(value, "none") {
         return maximum.then_some(CssLength::None);
@@ -415,6 +555,10 @@ pub(super) fn parse_sizing_length(id: properties::PropertyId, value: &str) -> Op
     match parse_flex_basis(value)? {
         CssLength::Content => None,
         CssLength::Auto if maximum => None,
+        // css-values-5 §6.2: `auto` is not a basis where `auto` is invalid.
+        CssLength::CalcSize(size) if maximum && size.basis == crate::types::CalcSizeBasis::Auto => None,
+        // `content` is a flex-basis keyword, so not a basis here either.
+        CssLength::CalcSize(size) if size.basis == crate::types::CalcSizeBasis::Content => None,
         size => Some(size),
     }
 }
@@ -422,11 +566,76 @@ pub(super) fn parse_sizing_length(id: properties::PropertyId, value: &str) -> Op
 pub(super) fn parse_line_clamp(value: &str) -> Option<Option<u32>> {
     let parts = super::syntax::split_component_values(value);
     let [part] = parts.as_slice() else { return None; };
-    if super::syntax::keyword_eq(part, "none") {
+    parse_max_lines(part)
+}
+
+/// `max-lines: none | <integer [1,∞]>`.
+pub(super) fn parse_max_lines(value: &str) -> Option<Option<u32>> {
+    let value = value.trim();
+    if super::syntax::keyword_eq(value, "none") {
         Some(None)
     } else {
-        super::calc::parse_positive_integer(part).map(|lines| Some(lines as u32))
+        super::calc::parse_positive_integer(value).map(|lines| Some(lines as u32))
     }
+}
+
+/// `block-ellipsis: no-ellipsis | ellipsis | <string>` (the current draft and
+/// WPT `block-ellipsis-*`; the older `auto` spelling is invalid).
+pub(super) fn parse_block_ellipsis(value: &str) -> Option<crate::types::BlockEllipsis> {
+    parse_block_ellipsis_keyword(value, "ellipsis")
+}
+
+/// `default` names the default ellipsis keyword: `ellipsis` for the longhand,
+/// `ellipsis` or `auto` inside `line-clamp`, whose WPT valid values keep both.
+fn parse_block_ellipsis_keyword(value: &str, default: &str) -> Option<crate::types::BlockEllipsis> {
+    use crate::types::BlockEllipsis;
+    let value = value.trim();
+    if value.starts_with(['\'', '"']) {
+        let (text, rest) = super::apply::consume_css_string(value)?;
+        return rest.trim().is_empty().then(|| BlockEllipsis::String(text.into()));
+    }
+    let keyword = super::syntax::keyword_token(value)?;
+    if keyword.eq_ignore_ascii_case("ellipsis") || keyword.eq_ignore_ascii_case(default) { Some(BlockEllipsis::Auto) }
+    else if keyword.eq_ignore_ascii_case("no-ellipsis") { Some(BlockEllipsis::NoEllipsis) }
+    else { None }
+}
+
+/// The `line-clamp` shorthand (css-overflow-4 §5.5):
+/// `none | [<integer [1,∞]> || <'block-ellipsis'>] -webkit-legacy?`, as
+/// (`max-lines`, `block-ellipsis`, `continue`, height clamp too). A count
+/// with `auto` also clamps at the box's height limit when that comes earlier
+/// (WPT `line-clamp-041`, `-042`; a bare count does not, `line-clamp-011`).
+pub(super) fn parse_line_clamp_shorthand(value: &str)
+    -> Option<(Option<u32>, crate::types::BlockEllipsis, crate::types::OverflowContinue, bool)> {
+    use crate::types::{BlockEllipsis, OverflowContinue};
+    let parts = super::syntax::split_component_values(value);
+    if let [part] = parts.as_slice() && super::syntax::keyword_eq(part, "none") {
+        return Some((None, BlockEllipsis::NoEllipsis, OverflowContinue::Auto, false));
+    }
+    let mut parts = parts.as_slice();
+    let mut legacy = false;
+    if let [rest @ .., last] = parts && super::syntax::keyword_eq(last, "-webkit-legacy") {
+        legacy = true;
+        parts = rest;
+    }
+    // `auto` fills whichever slot is left: the ellipsis, or the line count,
+    // where it means no count (WPT `line-clamp-valid` `8 auto`; WPT
+    // `block-ellipsis-037` `auto no-ellipsis`, a height clamp).
+    let (mut lines, mut ellipsis, mut autos, mut count_slot) = (None, None, 0, false);
+    for part in parts {
+        if super::syntax::keyword_eq(part, "auto") { autos += 1; }
+        else if !count_slot && let Some(Some(count)) = parse_max_lines(part) { lines = Some(count); count_slot = true; }
+        else if ellipsis.is_none() && let Some(value) = parse_block_ellipsis_keyword(part, "ellipsis") { ellipsis = Some(value); }
+        else { return None; }
+    }
+    for _ in 0..autos {
+        if ellipsis.is_none() { ellipsis = Some(BlockEllipsis::Auto); }
+        else if !count_slot { count_slot = true; }
+        else { return None; }
+    }
+    if !count_slot && ellipsis.is_none() { return None; }
+    let continuation = if legacy { OverflowContinue::WebkitLegacy } else { OverflowContinue::Collapse };
+    Some((lines, ellipsis.unwrap_or(BlockEllipsis::Auto), continuation, lines.is_some() && autos > 0))
 }
 
 pub(super) fn parse_scrollbar_width(value: &str) -> Option<&'static str> {
@@ -518,7 +727,30 @@ pub(super) fn parse_column_width(value: &str) -> Option<CssLength> {
     (!length.has_percentage()).then_some(length)
 }
 
-pub(super) fn parse_columns(value: &str) -> Option<(Option<i32>, CssLength)> {
+/// css-multicol-2 `column-height`: `auto | <length [0,∞]>`; like
+/// `column-width`, percentages are not part of the grammar.
+pub(super) fn parse_column_height(value: &str) -> Option<CssLength> {
+    parse_column_width(value)
+}
+
+/// `columns: [ <'column-width'> || <'column-count'> ] [ / <'column-height'> ]?`
+/// (css-multicol-2 §4.3). Omitted longhands take their initial values.
+pub(super) fn parse_columns(value: &str) -> Option<(Option<i32>, CssLength, CssLength)> {
+    let mut slashes = super::syntax::top_level_delimiters(value, b'/');
+    let (head, height) = match slashes.next() {
+        Some(slash) => {
+            if slashes.next().is_some() { return None; }
+            let tail = &value[slash + 1..];
+            if super::syntax::split_component_values(tail).is_empty() { return None; }
+            (&value[..slash], parse_column_height(tail)?)
+        }
+        None => (value, CssLength::Auto),
+    };
+    let (count, width) = parse_column_width_count(head)?;
+    Some((count, width, height))
+}
+
+fn parse_column_width_count(value: &str) -> Option<(Option<i32>, CssLength)> {
     let parts = super::syntax::split_component_values(value);
     if parts.is_empty() || parts.len() > 2 { return None; }
     let mut count = None;
@@ -538,7 +770,7 @@ pub(super) fn parse_columns(value: &str) -> Option<(Option<i32>, CssLength)> {
 
 pub(super) fn parse_flex_flow(value: &str) -> Option<(FlexDirection, FlexWrap)> {
     let parts = super::syntax::split_component_values(value);
-    if parts.is_empty() || parts.len() > 2 { return None; }
+    if parts.is_empty() || parts.len() > 3 { return None; }
     let mut direction = None;
     let mut wrap = None;
     for part in parts {
@@ -552,12 +784,19 @@ pub(super) fn parse_flex_flow(value: &str) -> Option<(FlexDirection, FlexWrap)> 
                     _ => FlexDirection::Row,
                 });
             }
-            "nowrap" | "wrap" | "wrap-reverse" if wrap.is_none() => {
-                wrap = Some(match keyword.to_ascii_lowercase().as_str() {
-                    "wrap" => FlexWrap::Wrap,
-                    "wrap-reverse" => FlexWrap::WrapReverse,
-                    _ => FlexWrap::Nowrap,
-                });
+            "nowrap" | "wrap" | "wrap-reverse" | "balance" => {
+                // `[ wrap | wrap-reverse ] || balance` may be split around
+                // the direction; merge the halves through the one grammar.
+                let merged = match wrap {
+                    None => FlexWrap::parse(&keyword)?,
+                    Some(FlexWrap::Wrap) => FlexWrap::parse(&format!("wrap {keyword}"))?,
+                    Some(FlexWrap::WrapReverse) => FlexWrap::parse(&format!("wrap-reverse {keyword}"))?,
+                    Some(FlexWrap::Balance) if keyword.eq_ignore_ascii_case("wrap")
+                        || keyword.eq_ignore_ascii_case("wrap-reverse") =>
+                        FlexWrap::parse(&format!("{keyword} balance"))?,
+                    Some(_) => return None,
+                };
+                wrap = Some(merged);
             }
             _ => return None,
         }
@@ -669,6 +908,10 @@ pub fn parse_length(v: &str) -> CssLength {
     result
 }
 
+fn absolute_px(px: f32) -> CssLength {
+    CssLength::Px(if px.is_finite() { px } else { px.clamp(-crate::types::MAX_LENGTH_PX, crate::types::MAX_LENGTH_PX) })
+}
+
 fn parse_length_inner(v: &str) -> CssLength {
     if let Some((name, consumed, true)) = super::syntax::name_token(v) {
         if name.eq_ignore_ascii_case("fit-content") {
@@ -697,6 +940,10 @@ fn parse_length_inner(v: &str) -> CssLength {
         Some(value) => value,
         None => return CssLength::Auto,
     };
+    // css-values-4 §5.1: a literal that overflows f32 (`1e40px`) converts to
+    // the closest supported value rather than invalidating the declaration.
+    // Finite operands stay exact, since math functions clamp only their result.
+    let n = if n.is_finite() { n } else { n.clamp(-crate::types::MAX_LENGTH_PX, crate::types::MAX_LENGTH_PX) };
     let unit = if unit.bytes().any(|byte| byte.is_ascii_uppercase()) {
         std::borrow::Cow::Owned(unit.to_ascii_lowercase())
     } else {
@@ -713,12 +960,14 @@ fn parse_length_inner(v: &str) -> CssLength {
         // ── Absolute units, CSS Values 4 §6.2. Exact, not approximations:
         //    1in = 96px, 1cm = 96px/2.54, 1mm = cm/10, 1Q = cm/40,
         //    1pc = in/6, 1pt = in/72.
-        "in" => CssLength::Px(n * 96.0),
-        "cm" => CssLength::Px(n * 96.0 / 2.54),
-        "mm" => CssLength::Px(n * 96.0 / 25.4),
-        "q" => CssLength::Px(n * 96.0 / 101.6),
-        "pc" => CssLength::Px(n * 16.0),
-        "pt" => CssLength::Px(n * 96.0 / 72.0),
+        //    A finite literal whose px conversion overflows (`1e37in`)
+        //    saturates like an overflowing literal does.
+        "in" => absolute_px(n * 96.0),
+        "cm" => absolute_px(n * 96.0 / 2.54),
+        "mm" => absolute_px(n * 96.0 / 25.4),
+        "q" => absolute_px(n * 96.0 / 101.6),
+        "pc" => absolute_px(n * 16.0),
+        "pt" => absolute_px(n * 96.0 / 72.0),
         "vmin" => CssLength::Vmin(n),
         "vmax" => CssLength::Vmax(n),
         // ── Font-relative units, CSS Values 4 §6.1.1 ──
@@ -734,6 +983,8 @@ fn parse_length_inner(v: &str) -> CssLength {
         "rch" => CssLength::FontRelative(n, FontRelativeUnit::Rch),
         "ric" => CssLength::FontRelative(n, FontRelativeUnit::Ric),
         "rcap" => CssLength::FontRelative(n, FontRelativeUnit::Rcap),
+        "lh" => CssLength::FontRelative(n, FontRelativeUnit::Lh),
+        "rlh" => CssLength::FontRelative(n, FontRelativeUnit::Rlh),
         // ── Viewport variants, CSS Values 4 §6.1.2 ──
         //
         // The small, large and dynamic viewports coincide on a UA that shows
@@ -838,6 +1089,24 @@ fn parse_env_color(inner: &str) -> Option<Color> {
     parse_color(fallback?.trim())
 }
 
+/// css-env-1 §2: whether `value` holds `env()` functions, and if so whether
+/// each has an environment-variable name. Like `var()`, a well-formed
+/// `env()` makes a declaration valid at parse time.
+pub(super) fn env_functions_well_formed(value: &str) -> Option<bool> {
+    let mut offset = 0;
+    let mut found = false;
+    while let Some((_, body_start)) = super::syntax::find_function(&value[offset..], "env") {
+        found = true;
+        let source = &value[offset..];
+        let Some((body, end)) = super::syntax::function_body(source, body_start) else { return Some(false) };
+        if env_arguments(body).is_none() {
+            return Some(false);
+        }
+        offset += end;
+    }
+    found.then_some(true)
+}
+
 const MAX_ENV_SUBSTITUTION_DEPTH: usize = 128;
 
 pub(super) fn resolve_environment_functions(value: &str) -> Option<String> {
@@ -853,8 +1122,8 @@ pub(super) fn resolve_environment_functions(value: &str) -> Option<String> {
             let (body, end) = super::syntax::function_body(source, body_start)?;
             let (name, indexed, fallback) = env_arguments(body)?;
             out.push(&source[..start]);
-            if !indexed && is_zero_env_length(&name) {
-                out.push("0px");
+            if let Some(value) = environment_value(&name, indexed) {
+                out.push(value);
             } else {
                 out.push(&resolve(fallback?, depth + 1)?);
             }
@@ -864,6 +1133,24 @@ pub(super) fn resolve_environment_functions(value: &str) -> Option<String> {
         Some(out.finish())
     }
     resolve(value, 0)
+}
+
+/// css-env-1 §2: the UA-defined value of an environment variable, as the
+/// tokens `env()` substitutes. This UA has no display cutout or virtual
+/// keyboard, so those insets are zero, and no user text-scale preference, so
+/// `preferred-text-scale` is 1 (Chrome 155 agrees). `titlebar-area-*` exist
+/// only while a Window Controls Overlay is visible, which this UA never shows,
+/// and `viewport-segment-*` only on a multi-segment display, so they are
+/// unknown and take the fallback, as in Chrome.
+pub(crate) fn environment_value(name: &str, indexed: bool) -> Option<&'static str> {
+    if indexed { return None; }
+    if is_zero_env_length(name) { return Some("0px"); }
+    (name == "preferred-text-scale").then_some("1")
+}
+
+/// Whether `name` is a supported environment variable.
+pub(crate) fn is_known_environment_variable(name: &str) -> bool {
+    environment_value(name, false).is_some()
 }
 
 pub(crate) fn is_zero_env_length(name: &str) -> bool {
@@ -877,10 +1164,6 @@ pub(crate) fn is_zero_env_length(name: &str) -> bool {
             | "safe-area-max-inset-right"
             | "safe-area-max-inset-bottom"
             | "safe-area-max-inset-left"
-            | "titlebar-area-x"
-            | "titlebar-area-y"
-            | "titlebar-area-width"
-            | "titlebar-area-height"
             | "keyboard-inset-top"
             | "keyboard-inset-right"
             | "keyboard-inset-bottom"
@@ -935,9 +1218,9 @@ pub fn parse_length_checked(v: &str) -> Option<CssLength> {
 /// needs separate baseline properties and is intentionally not accepted here.
 pub(crate) fn parse_caption_side_checked(value: &str) -> Option<CaptionSide> {
     let value = super::syntax::keyword_token(value)?;
-    [CaptionSide::Top, CaptionSide::Bottom, CaptionSide::Left, CaptionSide::Right,
-        CaptionSide::BlockStart, CaptionSide::BlockEnd,
-        CaptionSide::InlineStart, CaptionSide::InlineEnd]
+    // CSS 2.1 / Tables 3 #caption-side: `top | bottom` only (WPT and Chrome
+    // reject left/right and the CSS Logical draft keywords).
+    [CaptionSide::Top, CaptionSide::Bottom]
         .into_iter().find(|side| value.eq_ignore_ascii_case(side.as_css_str()))
 }
 
@@ -986,7 +1269,8 @@ pub(crate) fn parse_decoration_thickness(value: &str) -> Option<CssLength> {
 }
 
 pub(crate) fn set_decoration_thickness(style: &mut ComputedStyle, value: CssLength, from_font: bool) {
-    style.text_decoration_thickness = value;
+    super::decoration_thickness::clear(style);
+    crate::set_if_changed!(style.box_.text_decoration_thickness, value);
     if style.rare().text_decoration_from_font != from_font {
         style.rare_mut().text_decoration_from_font = from_font;
     }
@@ -999,11 +1283,26 @@ pub(crate) fn parse_text_decoration(value: &str) -> Option<PreparedTextDecoratio
         style: TextDecorationStyle::Solid, color: None, thickness: CssLength::Auto, from_font: false };
     let (mut line_seen, mut none_seen, mut style_seen, mut color_seen, mut thickness_seen) =
         (false, false, false, false, false);
+    // `<'text-decoration-line'>` is one component of the `||` group, so its
+    // keywords are contiguous (WPT `text-decoration-invalid`: `overline blue
+    // underline`).
+    let mut line_closed = false;
     for token in tokens {
         let keyword = super::syntax::keyword_token(token);
         let word = keyword.as_deref().unwrap_or("");
+        let line_keyword = ["none", "spelling-error", "grammar-error", "underline", "overline", "line-through", "blink"]
+            .iter().any(|v| word.eq_ignore_ascii_case(v));
+        if line_keyword && line_closed { return None; }
+        if !line_keyword && line_seen { line_closed = true; }
         if word.eq_ignore_ascii_case("none") {
             if line_seen { return None; }
+            line_seen = true;
+            none_seen = true;
+        } else if word.eq_ignore_ascii_case("spelling-error") || word.eq_ignore_ascii_case("grammar-error") {
+            // css-text-decor-4 §2.1: a diagnostic line stands alone.
+            if line_seen { return None; }
+            if word.eq_ignore_ascii_case("spelling-error") { result.line.spelling_error = true; }
+            else { result.line.grammar_error = true; }
             line_seen = true;
             none_seen = true;
         } else if ["underline", "overline", "line-through", "blink"].iter().any(|v| word.eq_ignore_ascii_case(v)) {
@@ -1036,10 +1335,13 @@ pub(crate) fn parse_text_decoration(value: &str) -> Option<PreparedTextDecoratio
 
 pub(crate) fn parse_decoration_line(value: &str) -> Option<TextDecoration> {
     let tokens = super::syntax::split_component_tokens(value);
-    if !tokens.iter().all(|token| ["none", "underline", "overline", "line-through", "blink"].iter()
+    if !tokens.iter().all(|token| DECORATION_LINE_KEYWORDS.iter()
         .any(|name| super::syntax::keyword_eq(token, name))) { return None; }
     Some(parse_text_decoration(value)?.line)
 }
+
+const DECORATION_LINE_KEYWORDS: [&str; 7] =
+    ["none", "underline", "overline", "line-through", "blink", "spelling-error", "grammar-error"];
 
 pub(crate) fn decoration_inline_expansion(value: &str) -> Option<Vec<(&'static str, String)>> {
     if let Some(keyword) = super::css_wide_keyword(value) {
@@ -1052,13 +1354,15 @@ pub(crate) fn decoration_inline_expansion(value: &str) -> Option<Vec<(&'static s
     if parsed.line.overline { lines.push("overline"); }
     if parsed.line.strikethrough { lines.push("line-through"); }
     if parsed.line.blink { lines.push("blink"); }
+    if parsed.line.spelling_error { lines.push("spelling-error"); }
+    if parsed.line.grammar_error { lines.push("grammar-error"); }
     let style = match parsed.style { TextDecorationStyle::Solid => "solid", TextDecorationStyle::Double => "double",
         TextDecorationStyle::Dotted => "dotted", TextDecorationStyle::Dashed => "dashed", TextDecorationStyle::Wavy => "wavy" };
     // Keep a contextual colour expression intact for per-element computation.
     let color = tokens.iter().copied().find(|token|
         super::syntax::keyword_eq(token, "currentcolor") || parse_color(token).is_some())
         .unwrap_or("initial").to_owned();
-    let line_specified = tokens.iter().any(|token| ["none", "underline", "overline", "line-through", "blink"]
+    let line_specified = tokens.iter().any(|token| DECORATION_LINE_KEYWORDS
         .iter().any(|name| super::syntax::keyword_eq(token, name)));
     let style_specified = tokens.iter().any(|token| parse_decoration_style(token).is_some());
     let thickness_specified = tokens.iter().any(|token| parse_decoration_thickness(token).is_some());
@@ -1097,7 +1401,7 @@ mod vertical_align_grammar_tests;
 #[path = "../tests/test_text_decoration_grammar.rs"]
 mod text_decoration_grammar_tests;
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum BoxLengthGrammar {
     Offset,
     Padding,
@@ -1117,6 +1421,21 @@ pub(super) fn box_length_grammar(id: properties::PropertyId) -> Option<BoxLength
         | PaddingInlineEnd => Some(BoxLengthGrammar::Padding),
         _ => None,
     }
+}
+
+/// css-text-decor-4 §2.9.1 `text-decoration-inset`:
+/// `<length-percentage>{1,2} | auto`.
+pub(crate) fn parse_text_decoration_inset(value: &str) -> Option<crate::types::TextDecorationInset> {
+    use crate::types::TextDecorationInset;
+    let value = value.trim();
+    if super::syntax::keyword_eq(value, "auto") { return Some(TextDecorationInset::Auto); }
+    let parts = super::syntax::split_component_values(value);
+    if parts.is_empty() || parts.len() > 2 { return None; }
+    let one = |part: &str| parse_box_length(part, BoxLengthGrammar::Offset)
+        .filter(|length| !matches!(length, CssLength::Auto));
+    let start = one(parts[0])?;
+    let end = if parts.len() == 2 { one(parts[1])? } else { start.clone() };
+    Some(TextDecorationInset::Lengths(start, end))
 }
 
 /// Margin/inset allow auto and negative lengths; padding allows neither.
@@ -1208,6 +1527,19 @@ fn box_component_has_environment_independent_source(source: &str) -> bool {
         })
 }
 
+/// One box-grammar component; insets also accept anchor functions.
+pub(super) fn parse_box_component(id: properties::PropertyId, v: &str, grammar: BoxLengthGrammar) -> Option<CssLength> {
+    use properties::PropertyId::*;
+    let inset = matches!(id, Inset | Top | Right | Bottom | Left | InsetBlock | InsetBlockStart
+        | InsetBlockEnd | InsetInline | InsetInlineStart | InsetInlineEnd);
+    if super::anchor::mentions_anchor(v) {
+        // Margins accept anchor-size() only (css-anchor-position-1 §4.1).
+        let context = if inset { super::anchor::AnchorContext::Inset } else { super::anchor::AnchorContext::Margin };
+        return (grammar == BoxLengthGrammar::Offset).then(|| super::anchor::parse(v, context)).flatten();
+    }
+    parse_box_length(v, grammar)
+}
+
 pub(super) fn parse_box_declaration(
     id: properties::PropertyId,
     v: &str,
@@ -1231,7 +1563,7 @@ pub(super) fn parse_box_declaration(
     #[cfg(test)]
     BOX_DECLARATION_TOKEN_PARSES.with(|count| count.set(count.get() + parts.len()));
     let values: Vec<_> = parts.iter().copied()
-        .map(|p| parse_box_length(p, grammar))
+        .map(|p| parse_box_component(id, p, grammar))
         .collect::<Option<_>>()?;
     let prepared = super::rule::SharedCssPreparation::from(values);
     // These lengths remain symbolic until used-value resolution. Functions
@@ -1347,8 +1679,8 @@ mod box_declaration_preparation_tests {
                     _ => [0, 1, 2, 3],
                 };
                 for sides in [
-                    [&style.padding_top, &style.padding_right, &style.padding_bottom, &style.padding_left],
-                    [&style.margin_top, &style.margin_right, &style.margin_bottom, &style.margin_left],
+                    [&style.spacing.padding_top, &style.spacing.padding_right, &style.spacing.padding_bottom, &style.spacing.padding_left],
+                    [&style.spacing.margin_top, &style.spacing.margin_right, &style.spacing.margin_bottom, &style.spacing.margin_left],
                 ] {
                     for (actual, index) in sides.into_iter().zip(indices) {
                         assert_eq!(actual.resolve(16.0, 100.0, 16.0), values[index],
@@ -1374,9 +1706,9 @@ mod box_declaration_preparation_tests {
             item.attributes.insert("class", "item");
             apply_cascade_vp(&mut item, &sheet, None, 16.0, 320.0, 480.0, 0, false);
             let style = &item.style;
-            for value in [&style.padding_top, &style.padding_right, &style.padding_bottom,
-                &style.padding_left, &style.margin_top, &style.margin_right,
-                &style.margin_bottom, &style.margin_left]
+            for value in [&style.spacing.padding_top, &style.spacing.padding_right, &style.spacing.padding_bottom,
+                &style.spacing.padding_left, &style.spacing.margin_top, &style.spacing.margin_right,
+                &style.spacing.margin_bottom, &style.spacing.margin_left]
             {
                 assert_eq!(value.resolve(16.0, 100.0, 16.0), 0.0,
                     "invalid substituted winner must not revive earlier spacing: {source}");
@@ -1580,9 +1912,14 @@ pub(super) fn border_declaration_valid(id: properties::PropertyId, value: &str) 
     match id {
         Outline => return Some(parse_outline_components(value).is_some()),
         OutlineWidth => return Some(parse_border_width(value).is_some()),
-        OutlineOffset => return Some(parse_outline_offset(value).is_some()),
-        OutlineStyle => return Some(try_parse_border_style(value).is_some()),
-        OutlineColor => return Some(super::syntax::keyword_eq(value, "currentcolor") || parse_color(value).is_some()),
+        OutlineOffset => return Some(parse_outline_offset(value).is_some()
+            || super::syntax::keyword_eq(value.trim(), "inset")),
+        OutlineStyle => return Some(parse_outline_style(value).is_some()),
+        OutlineColor => return Some(super::syntax::keyword_eq(value.trim(), "auto") || is_color_component(value)),
+        ColumnRule | RowRule => return Some(parse_line_rule_components(value).is_some()),
+        ColumnRuleWidth | RowRuleWidth => return Some(parse_border_width(value).is_some()),
+        ColumnRuleStyle | RowRuleStyle => return Some(try_parse_border_style(value).is_some()),
+        ColumnRuleColor | RowRuleColor | RuleColor => return Some(super::gap_rule_colors::valid(value)),
         _ => {},
     }
     if let Some(limit) = border_width_limit(id) {
@@ -1622,8 +1959,7 @@ pub(super) fn border_declaration_valid(id: properties::PropertyId, value: &str) 
     if !(1..=limit).contains(&parts.len()) {
         return Some(false);
     }
-    let color =
-        |part: &str| super::syntax::keyword_eq(part, "currentcolor") || parse_color(part).is_some();
+    let color = |part: &str| is_color_component(part);
     if aspect != 0 {
         return Some(parts.iter().all(|part| {
             if aspect == 1 {
@@ -1652,7 +1988,39 @@ pub(super) fn border_declaration_valid(id: properties::PropertyId, value: &str) 
     Some(true)
 }
 
-pub(super) fn parse_outline_components(value: &str) -> Option<(CssLength, BorderStyle, Option<Color>)> {
+/// `outline-style: auto | <outline-line-style>` (css-ui-4 §3.3): a border
+/// style other than `hidden`, or `auto` (stored as `Solid` plus the flag).
+pub(crate) fn parse_outline_style(value: &str) -> Option<(BorderStyle, bool)> {
+    if super::syntax::keyword_token(value).is_some_and(|name| name.eq_ignore_ascii_case("auto")) {
+        return Some((BorderStyle::Solid, true));
+    }
+    try_parse_border_style(value).filter(|style| *style != BorderStyle::Hidden).map(|style| (style, false))
+}
+
+/// The `outline` shorthand: `<'outline-width'> || <'outline-style'> ||
+/// <'outline-color'>`, with `auto` among the styles and `hidden` excluded.
+/// The flag is `outline-style: auto`.
+pub(super) fn parse_outline_components(value: &str) -> Option<(CssLength, BorderStyle, Option<Color>, bool)> {
+    let parts = super::syntax::split_component_values(value);
+    fn is_auto(part: &str) -> bool {
+        super::syntax::keyword_token(part).is_some_and(|name| name.eq_ignore_ascii_case("auto"))
+    }
+    let autos = parts.iter().filter(|part| is_auto(part)).count();
+    if autos == 0 {
+        if parts.iter().any(|part| try_parse_border_style(part) == Some(BorderStyle::Hidden)) { return None; }
+        let (width, style, color) = parse_line_rule_components(value)?;
+        return Some((width, style, color, false));
+    }
+    if autos > 1 || parts.len() > 3 { return None; }
+    let rest: Vec<&str> = parts.into_iter().filter(|part| !is_auto(part)).collect();
+    if rest.iter().any(|part| try_parse_border_style(part).is_some()) { return None; }
+    if rest.is_empty() { return Some((super::apply::initial_border_width(), BorderStyle::Solid, None, true)); }
+    let (width, _, color) = parse_line_rule_components(&rest.join(" "))?;
+    Some((width, BorderStyle::Solid, color, true))
+}
+
+/// Shared unordered width/style/color grammar; omitted channels use CSS initials.
+pub(super) fn parse_line_rule_components(value: &str) -> Option<(CssLength, BorderStyle, Option<Color>)> {
     let parts = super::syntax::split_component_values(value);
     if !(1..=3).contains(&parts.len()) { return None; }
     let mut width = None;
@@ -1662,7 +2030,7 @@ pub(super) fn parse_outline_components(value: &str) -> Option<(CssLength, Border
     for part in parts {
         if let Some(parsed) = try_parse_border_style(part) {
             if style.replace(parsed).is_some() { return None; }
-        } else if super::syntax::keyword_eq(part, "currentcolor") || parse_color(part).is_some() {
+        } else if is_color_component(part) {
             if saw_color { return None; }
             color = parse_color(part);
             saw_color = true;
@@ -1787,7 +2155,13 @@ pub(crate) fn parse_line_height_checked(v: &str) -> Option<CssLength> {
     if let Some(n) = super::calc::parse_nonnegative_number(v) {
         return Some(CssLength::Em(n));
     }
-    parse_box_length(v, BoxLengthGrammar::Padding)
+    // `Em` is the number form, so an `em` length takes the one-term linear
+    // calc form: lengths compute to absolute values and must not inherit as a
+    // factor (CSS 2 §10.8.1; see `CssLength::inherited_line_height`).
+    match parse_box_length(v, BoxLengthGrammar::Padding)? {
+        CssLength::Em(n) if n != 0.0 => Some(CssLength::Calc(Box::new([0.0, 0.0, n, 0.0, 0.0, 0.0]))),
+        other => Some(other),
+    }
 }
 
 pub fn parse_overflow(v: &str) -> Overflow {
@@ -1823,7 +2197,7 @@ pub(crate) fn try_parse_border_style(v: &str) -> Option<BorderStyle> {
 }
 
 /// Parse a CSS color value into a `Color`.
-fn light_dark_arguments(value: &str) -> Option<Option<(&str, &str)>> {
+pub(crate) fn light_dark_arguments(value: &str) -> Option<Option<(&str, &str)>> {
     let (name, body_start, function) = super::syntax::name_token(value)?;
     if !function || !name.eq_ignore_ascii_case("light-dark") {
         return None;
@@ -1923,62 +2297,230 @@ fn rgb_function(source: &str) -> Option<Option<Color>> {
     })())
 }
 
-/// The channel-preserving relative HSL form used by translucent theme fills.
-/// Unsupported channel expressions must not fall through to absolute HSL.
-const MAX_RELATIVE_HSL_ORIGIN_FUNCTIONS: usize = 32;
+/// A `<hue>`: a number of degrees or an `<angle>`, literal or calculated.
+fn hue_component(value: &str, allow_none: bool) -> Option<f32> {
+    let value = value.trim();
+    if allow_none && super::syntax::keyword_eq(value, "none") { return Some(0.0); }
+    if super::is_math_function(value) {
+        // Infinite and NaN hues normalize to 0deg (css-color-4 §4.3); a
+        // calculation needing element context also falls back to 0deg. One
+        // whose type is not `<angle>` or `<number>` is invalid.
+        let lower = value.to_ascii_lowercase();
+        if !super::calc::math_is_angle_or_number(&lower) { return None; }
+        return Some(super::calc::parse_math_angle_deg(&lower).or_else(|| super::calc::parse_calc_number(&lower))
+            .filter(|deg| deg.is_finite()).unwrap_or(0.0));
+    }
+    let (number, unit) = super::syntax::number_and_unit(value)?;
+    let factor = [("", 1.0), ("deg", 1.0), ("grad", 0.9), ("rad", 180.0 / std::f32::consts::PI), ("turn", 360.0)]
+        .into_iter().find(|(name, _)| unit.eq_ignore_ascii_case(name))?.1;
+    Some(number * factor).filter(|deg| deg.is_finite())
+}
 
-fn relative_hsl_function(source: &str) -> Option<Option<Color>> {
+/// css-color-4 §7: `hsl()`/`hsla()`. The legacy comma form takes a hue, two
+/// percentages and an optional alpha; the modern form three components that
+/// may be numbers, percentages or `none`, then `/ alpha`. Anything else is
+/// invalid (WPT `css-color/parsing/color-invalid.html`: `hsla(1,2,3,4,5)`).
+fn hsl_function(source: &str) -> Option<Option<Color>> {
     let (leading, _) = super::syntax::trivia_prefix(source);
     let source = &source[leading..];
     let (name, start, function) = super::syntax::name_token(source)?;
     if !function || !(name.eq_ignore_ascii_case("hsl") || name.eq_ignore_ascii_case("hsla")) {
         return None;
     }
+    Some((|| {
+        let (body, end) = super::syntax::function_body(source, start)?;
+        let (trailing, _) = super::syntax::trivia_prefix(&source[end..]);
+        if end + trailing != source.len() { return None; }
+        let commas: Vec<_> = super::syntax::top_level_delimiters(body, b',').collect();
+        let legacy = !commas.is_empty();
+        let (channels, alpha) = if legacy {
+            if super::syntax::top_level_delimiters(body, b'/').next().is_some()
+                || !(commas.len() == 2 || commas.len() == 3) { return None; }
+            let channels = [&body[..commas[0]], &body[commas[0]+1..commas[1]],
+                &body[commas[1]+1..commas.get(2).copied().unwrap_or(body.len())]];
+            (channels, commas.get(2).map(|&i| &body[i+1..]))
+        } else {
+            let mut slashes = super::syntax::top_level_delimiters(body, b'/');
+            let slash = slashes.next();
+            if slashes.next().is_some() { return None; }
+            let parts = super::syntax::split_component_values(&body[..slash.unwrap_or(body.len())]);
+            if parts.len() != 3 { return None; }
+            ([parts[0], parts[1], parts[2]], slash.map(|i| &body[i+1..]))
+        };
+        let hue = hue_component(channels[0], !legacy)?;
+        let percent = |channel: &str| {
+            let (number, percentage) = rgb_component(channel, !legacy)?;
+            // The legacy form requires percentages.
+            (!legacy || percentage).then_some((number / 100.0).clamp(0.0, 1.0))
+        };
+        let (saturation, lightness) = (percent(channels[1])?, percent(channels[2])?);
+        let alpha = if let Some(alpha) = alpha {
+            let (n, percentage) = rgb_component(alpha, !legacy)?;
+            ((if percentage { n / 100.0 } else { n }).clamp(0.0, 1.0) * 255.0).round() as u8
+        } else { 255 };
+        let (r, g, b) = hsl_to_rgb(hue.rem_euclid(360.0) / 360.0, saturation, lightness);
+        // ⛔ ROUND, do not truncate: `hsl(120 50% 50%)` is `rgb(64, 191, 64)`.
+        Some(Color::rgba((r * 255.0).round() as u8, (g * 255.0).round() as u8, (b * 255.0).round() as u8, alpha))
+    })())
+}
+
+/// css-color-5 §4: relative color syntax. Nested origins recurse through
+/// `parse_color`, so their function openings are bounded first.
+const MAX_RELATIVE_ORIGIN_FUNCTIONS: usize = 32;
+
+/// A relative color resolved to the equivalent absolute color function, plus
+/// the origin itself when every channel is its own keyword (an exact identity).
+struct RelativeColor {
+    absolute: String,
+    identity: Option<Color>,
+}
+
+/// `Some(None)` is an invalid relative color; `None` is not a relative color.
+fn relative_color(source: &str) -> Option<Option<RelativeColor>> {
+    use super::color_interpolation::ColorInterpolationSpace as Space;
+    let (leading, _) = super::syntax::trivia_prefix(source);
+    let source = &source[leading..];
+    let (name, start, function) = super::syntax::name_token(source)?;
+    if !function { return None; }
+    let name = name.to_ascii_lowercase();
+    let (space, keywords) = match name.as_str() {
+        "rgb" | "rgba" => (Some(Space::Srgb), ["r", "g", "b"]),
+        "hsl" | "hsla" => (Some(Space::Hsl), ["h", "s", "l"]),
+        "hwb" => (Some(Space::Hwb), ["h", "w", "b"]),
+        "lab" => (Some(Space::Lab), ["l", "a", "b"]),
+        "lch" => (Some(Space::Lch), ["l", "c", "h"]),
+        "oklab" => (Some(Space::Oklab), ["l", "a", "b"]),
+        "oklch" => (Some(Space::Oklch), ["l", "c", "h"]),
+        "color" => (None, ["r", "g", "b"]),
+        _ => return None,
+    };
     let (body, end) = super::syntax::function_body(source, start)?;
-    let parts = super::syntax::split_component_values(body);
-    if !parts.first().is_some_and(|part| super::syntax::keyword_eq(part, "from")) {
+    if !super::syntax::split_component_values(body).first()
+        .is_some_and(|part| super::syntax::keyword_eq(part, "from"))
+    {
         return None;
     }
     Some((|| {
         let (trailing, _) = super::syntax::trivia_prefix(&source[end..]);
-        if end + trailing != source.len()
-            || super::syntax::top_level_delimiters(body, b',').next().is_some()
-        {
+        if end + trailing != source.len() || super::syntax::top_level_delimiters(body, b',').next().is_some() {
             return None;
         }
         let mut slashes = super::syntax::top_level_delimiters(body, b'/');
         let slash = slashes.next();
-        if slashes.next().is_some() {
-            return None;
-        }
+        if slashes.next().is_some() { return None; }
         let parts = super::syntax::split_component_values(&body[..slash.unwrap_or(body.len())]);
-        if parts.len() != 5
-            || !super::syntax::keyword_eq(parts[2], "h")
-            || !super::syntax::keyword_eq(parts[3], "s")
-            || !super::syntax::keyword_eq(parts[4], "l")
-        {
-            return None;
-        }
-        // Bound all function openings, not only consecutive relative HSL calls:
+        let origin_source = *parts.get(1)?;
+        // Bound all function openings, not only consecutive relative calls:
         // mixed color-function origins also recurse. Ignore comment contents.
-        let normalized_origin = super::syntax::normalize_input(parts[1]);
-        if normalized_origin.bytes().filter(|&byte| byte == b'(')
-            .take(MAX_RELATIVE_HSL_ORIGIN_FUNCTIONS + 1).count()
-            > MAX_RELATIVE_HSL_ORIGIN_FUNCTIONS
+        if super::syntax::normalize_input(origin_source).bytes().filter(|&byte| byte == b'(')
+            .take(MAX_RELATIVE_ORIGIN_FUNCTIONS + 1).count() > MAX_RELATIVE_ORIGIN_FUNCTIONS
         {
             return None;
         }
-        let mut origin = parse_color(parts[1])?;
-        if let Some(slash) = slash {
-            let alpha = body[slash + 1..].trim();
-            if !super::syntax::keyword_eq(alpha, "alpha") {
-                let (number, percentage) = rgb_component(alpha, true)?;
-                origin.a = ((if percentage { number / 100.0 } else { number })
-                    .clamp(0.0, 1.0) * 255.0).round() as u8;
+        // Resolve a relative origin once, so nesting recurses linearly.
+        let (origin, origin_authored) = match relative_color(origin_source) {
+            Some(inner) => {
+                let inner = inner?;
+                let color = inner.identity.or_else(|| parse_color(&inner.absolute))?;
+                (color, authored_color(&inner.absolute))
             }
+            None => (parse_color(origin_source)?, authored_color(origin_source)),
+        };
+        let mut channels = &parts[2..];
+        let (space, keywords, prefix) = match space {
+            Some(space) => (space, keywords, format!("{name}(")),
+            None => {
+                let name = super::syntax::keyword_token(channels.first()?)?.to_ascii_lowercase();
+                channels = &channels[1..];
+                let (space, keywords) = match name.as_str() {
+                    "srgb" => (Space::Srgb, keywords),
+                    "srgb-linear" => (Space::SrgbLinear, keywords),
+                    "display-p3" => (Space::DisplayP3, keywords),
+                    "display-p3-linear" => (Space::DisplayP3Linear, keywords),
+                    "a98-rgb" => (Space::A98Rgb, keywords),
+                    "prophoto-rgb" => (Space::ProPhotoRgb, keywords),
+                    "rec2020" => (Space::Rec2020, keywords),
+                    "xyz" | "xyz-d65" => (Space::XyzD65, ["x", "y", "z"]),
+                    "xyz-d50" => (Space::XyzD50, ["x", "y", "z"]),
+                    _ => return None,
+                };
+                (space, keywords, format!("color({name} "))
+            }
+        };
+        if channels.len() != 3 { return None; }
+        // Channel keywords are numbers in the function's own units (§4.2).
+        let slots = space.origin_slots(origin, origin_authored);
+        let values = match space {
+            Space::Srgb if prefix.starts_with("color") => slots.map(|value| value / 255.0),
+            Space::Hsl | Space::Hwb => [slots[2], slots[0] * 100.0, slots[1] * 100.0],
+            _ => slots,
+        };
+        let alpha = match origin_authored {
+            Some(authored) if authored.missing[3] => 0.0,
+            Some(super::color_interpolation::AuthoredColor { alpha: Some(alpha), .. }) => alpha / 255.0,
+            _ => origin.a as f64 / 255.0,
+        };
+        let bindings = [(keywords[0], values[0]), (keywords[1], values[1]), (keywords[2], values[2]),
+            ("alpha", alpha)];
+        let hue = match space {
+            Space::Hsl | Space::Hwb => Some(0),
+            Space::Lch | Space::Oklch => Some(2),
+            _ => None,
+        };
+        let mut absolute = prefix;
+        for (index, channel) in channels.iter().enumerate() {
+            if index > 0 { absolute.push(' '); }
+            absolute.push_str(&relative_component(channel, &bindings, hue == Some(index))?);
         }
-        Some(origin)
+        absolute.push_str(" / ");
+        let alpha_source = slash.map(|slash| body[slash + 1..].trim());
+        absolute.push_str(&match alpha_source {
+            Some(source) => relative_component(source, &bindings, false)?,
+            None => format!("{alpha}"),
+        });
+        absolute.push(')');
+        let identity = channels.iter().zip(keywords).all(|(channel, keyword)| super::syntax::keyword_eq(channel, keyword))
+            .then(|| parse_alpha_component(absolute.rsplit_once(" / ")?.1.trim_end_matches(')'))
+                .map(|alpha| Color { a: alpha, ..origin }))
+            .flatten();
+        Some(RelativeColor { absolute, identity })
     })())
+}
+
+/// One relative color component with its channel keywords bound, as an
+/// absolute literal: `none`, a number, a percentage, or a hue in degrees.
+fn relative_component(component: &str, bindings: &[(&str, f64)], hue: bool) -> Option<String> {
+    if super::syntax::keyword_eq(component, "none") { return Some("none".into()); }
+    let mut substituted = String::with_capacity(component.len());
+    let mut rest = component;
+    while let Some(first) = rest.chars().next() {
+        let numeric = first.is_ascii_digit() || first == '.'
+            || (matches!(first, '+' | '-') && rest[1..].starts_with(|c: char| c.is_ascii_digit() || c == '.'));
+        if numeric && let Some((_, _, consumed)) = super::syntax::numeric_token(rest) {
+            substituted.push_str(&rest[..consumed]);
+            rest = &rest[consumed..];
+        } else if let Some((name, consumed, function)) = super::syntax::name_token(rest) {
+            match bindings.iter().find(|(keyword, _)| !function && name.eq_ignore_ascii_case(keyword)) {
+                Some((_, value)) => substituted.push_str(&format!("{value}")),
+                None => substituted.push_str(&rest[..consumed]),
+            }
+            rest = &rest[consumed..];
+        } else {
+            substituted.push(first);
+            rest = &rest[first.len_utf8()..];
+        }
+    }
+    if let Some((number, percentage)) = super::calc::parse_math_number_or_percentage(&substituted) {
+        return Some(if percentage { format!("{number}%") } else { format!("{number}") });
+    }
+    hue.then(|| super::calc::parse_css_angle_deg(&substituted).map(|degrees| format!("{degrees}deg"))).flatten()
+}
+
+/// An absolute `<alpha-value>` literal, clamped, in 0..255.
+fn parse_alpha_component(source: &str) -> Option<u8> {
+    if super::syntax::keyword_eq(source, "none") { return Some(0); }
+    let (number, percentage) = super::calc::parse_math_number_or_percentage(source)?;
+    Some(((if percentage { number / 100.0 } else { number }).clamp(0.0, 1.0) * 255.0).round() as u8)
 }
 
 thread_local! {
@@ -2000,6 +2542,17 @@ pub(crate) fn used_dark_scheme(scheme: &str, preference: crate::css::ColorScheme
     dark && (!light || preference == crate::css::ColorSchemePreference::Dark)
 }
 
+/// css-color-adjust-1 §2.2: an embedded document normally paints over a
+/// transparent canvas, but when the embedding element's used color scheme
+/// differs from the embedded root's, its canvas is the opaque `Canvas`
+/// colour of the embedded root's scheme. `None` means transparent.
+pub(crate) fn embedded_canvas_color(embedder_scheme: &str, root_scheme: &str) -> Option<Color> {
+    let preference = crate::css::color_scheme_preference();
+    let root_dark = used_dark_scheme(root_scheme, preference);
+    if used_dark_scheme(embedder_scheme, preference) == root_dark { return None; }
+    system_color("canvas", root_dark)
+}
+
 pub(crate) fn color_scheme_context() -> Option<bool> {
     COLOR_SCHEME_CONTEXT.with(|context| context.get())
 }
@@ -2016,7 +2569,14 @@ pub(crate) fn enter_color_scheme(scheme: &str, replace: bool) -> ColorSchemeCont
     ColorSchemeContext(previous, std::marker::PhantomData)
 }
 
-const SYSTEM_COLOR_NAMES: &[&str] = &[
+/// Like `enter_color_scheme`, from an already resolved used scheme (always replaces).
+pub(crate) fn enter_used_color_scheme(dark: bool) -> ColorSchemeContext {
+    let previous = color_scheme_context();
+    COLOR_SCHEME_CONTEXT.with(|context| context.set(Some(dark)));
+    ColorSchemeContext(previous, std::marker::PhantomData)
+}
+
+pub(crate) const SYSTEM_COLOR_NAMES: &[&str] = &[
     "canvas", "canvastext", "linktext", "visitedtext", "activetext", "buttonface",
     "buttontext", "buttonborder", "field", "fieldtext", "highlight", "selecteditem",
     "highlighttext", "selecteditemtext", "graytext", "mark", "marktext", "accentcolor",
@@ -2037,6 +2597,28 @@ pub(crate) fn color_value_needs_context(id: super::properties::PropertyId, value
         | "column-rule" | "text-decoration" | "text-emphasis" | "box-shadow" | "text-shadow"
         | "filter" | "backdrop-filter" | "fill" | "stroke");
     color_grammar && super::syntax::contains_identifier(value, SYSTEM_COLOR_NAMES)
+}
+
+/// The index into `SYSTEM_COLOR_NAMES` of a bare system color keyword
+/// (escapes decoded, ASCII case-insensitive).
+pub(crate) fn system_color_index(token: &str) -> Option<usize> {
+    if token.contains('(') { return None; }
+    SYSTEM_COLOR_NAMES.iter().position(|name| super::syntax::keyword_eq(token, name))
+}
+
+/// Whether `value` mentions any system color keyword.
+pub(crate) fn mentions_system_color(value: &str) -> bool {
+    super::syntax::contains_identifier(value, SYSTEM_COLOR_NAMES)
+}
+
+/// A system color's light or dark palette value, for forced colors mode.
+pub(crate) fn forced_system_color(name: &str, prefer_dark: bool) -> Color {
+    system_color(name, prefer_dark).unwrap_or(Color::BLACK)
+}
+
+/// A system colour's UA value in the light or dark palette.
+pub(crate) fn system_color_value(name: &str, prefer_dark: bool) -> Option<Color> {
+    system_color(name, prefer_dark)
 }
 
 fn system_color(name: &str, prefer_dark: bool) -> Option<Color> {
@@ -2070,13 +2652,32 @@ mod system_color_context_tests {
     use super::*;
 
     #[test]
+    fn embedded_canvas_color_is_opaque_only_for_mismatched_schemes() {
+        let white = system_color("canvas", false);
+        let dark = system_color("canvas", true);
+        assert_ne!(white, dark);
+        for (preference, cases) in [
+            ("light", [("normal", "normal", None), ("dark", "normal", white), ("normal", "dark", dark),
+                ("dark", "dark", None), ("light dark", "light", None), ("light dark", "dark", dark)]),
+            ("dark", [("normal", "normal", None), ("dark", "normal", white), ("normal", "dark", dark),
+                ("dark", "dark", None), ("light dark", "light", white), ("light dark", "dark", None)]),
+        ] {
+            // The thread-local embedder preference stands in for the OS one.
+            let _scope = crate::css::media_query::enter_embedded_image_color_scheme(preference);
+            for (embedder, root, expected) in cases {
+                assert_eq!(embedded_canvas_color(embedder, root), expected, "{preference}: {embedder} / {root}");
+            }
+        }
+    }
+
+    #[test]
     fn system_colors_use_direct_property_scheme() {
         let mut style = crate::types::ComputedStyle::default();
-        style.color_scheme = "dark".into();
+        style.text.color_scheme = "dark".into();
         crate::css::apply::apply_property(&mut style, "color", "CanvasText");
-        assert_eq!(style.color, Color::WHITE);
+        assert_eq!(style.text.color, Color::WHITE);
         crate::css::apply::apply_property(&mut style, "background-color", r"C\61nvas");
-        assert!(style.background_color.r < 64);
+        assert!(style.background.background_color.r < 64);
     }
 
     #[test]
@@ -2110,11 +2711,11 @@ mod system_color_context_tests {
             <div id='override' class='dark' style='color-scheme:light'></div>");
         for id in ["compiled", "inline", "important", "variable", "inherit"] {
             let node_id = doc.get_element_by_id(id).unwrap();
-            assert_eq!(doc.get_node(node_id).unwrap().style.color, Color::WHITE, "{id}");
+            assert_eq!(doc.get_node(node_id).unwrap().style.text.color, Color::WHITE, "{id}");
             assert_eq!(doc.computed_style_property(node_id, "color"), "rgb(255, 255, 255)", "{id}");
         }
         for id in ["explicit", "override"] {
-            assert_eq!(doc.get_node(doc.get_element_by_id(id).unwrap()).unwrap().style.color, Color::BLACK, "{id}");
+            assert_eq!(doc.get_node(doc.get_element_by_id(id).unwrap()).unwrap().style.text.color, Color::BLACK, "{id}");
         }
     }
 
@@ -2137,25 +2738,25 @@ mod system_color_context_tests {
         ));
         for id in ["compiled", "inline"] {
             let style = &doc.get_node(doc.get_element_by_id(id).unwrap()).unwrap().style;
-            assert_eq!(style.color, Color::WHITE, "{id}");
-            assert_eq!(style.border_top_color, Color::WHITE, "{id}");
-            assert_eq!(style.outline_color, Color::WHITE, "{id}");
-            assert_eq!(style.box_shadow[0].color, Color::WHITE, "{id}");
+            assert_eq!(style.text.color, Color::WHITE, "{id}");
+            assert_eq!(style.border.border_top_color, Color::WHITE, "{id}");
+            assert_eq!(style.border.outline_color, Color::WHITE, "{id}");
+            assert_eq!(style.effects.box_shadow[0].color, Color::WHITE, "{id}");
             assert_eq!(style.text_shadow[0].color, Color::WHITE, "{id}");
             assert_eq!(style.rare().gradient_stops[0].color, Color::rgb(18,18,18), "{id}");
             assert_eq!(style.rare().gradient_stops[1].color, Color::WHITE, "{id}");
-            assert!(matches!(style.css_filter.ops[0], crate::types::FilterOp::DropShadow { color: Color::WHITE, .. }), "{id}");
-            assert_eq!(style.font_family, "Canvas", "{id}");
+            assert!(matches!(style.effects.css_filter.ops[0], crate::types::FilterOp::DropShadow { color: Color::WHITE, .. }), "{id}");
+            assert_eq!(style.font.font_family, "Canvas", "{id}");
             assert_eq!(style.custom_props.get("--token").map(String::as_str), Some("Canvas"), "{id}");
         }
         let variable = &doc.get_node(doc.get_element_by_id("variable").unwrap()).unwrap().style;
-        assert_eq!(variable.border_top_color, Color::WHITE);
-        assert_eq!(variable.box_shadow[0].color, Color::WHITE);
+        assert_eq!(variable.border.border_top_color, Color::WHITE);
+        assert_eq!(variable.effects.box_shadow[0].color, Color::WHITE);
         let supported = &doc.get_node(doc.get_element_by_id("supports").unwrap()).unwrap().style;
-        assert_eq!(supported.color, Color::WHITE);
+        assert_eq!(supported.text.color, Color::WHITE);
         let pseudo = &doc.get_node(doc.get_element_by_id("pseudo").unwrap()).unwrap().style;
-        assert_eq!(pseudo.before_style.as_ref().unwrap().color, Color::WHITE);
-        assert!(matches!(pseudo.before_style.as_ref().unwrap().css_filter.ops[0],
+        assert_eq!(pseudo.before_style.as_ref().unwrap().text.color, Color::WHITE);
+        assert!(matches!(pseudo.before_style.as_ref().unwrap().effects.css_filter.ops[0],
             crate::types::FilterOp::DropShadow { color: Color::WHITE, .. }));
         assert_eq!(pseudo.before_content, "Canvas");
 
@@ -2171,9 +2772,9 @@ mod system_color_context_tests {
             assert!(!color_value_needs_context(id, source), "{source}");
         }
         let mut style = crate::types::ComputedStyle::default();
-        style.color_scheme = "dark".into();
+        style.text.color_scheme = "dark".into();
         crate::css::apply::apply_property(&mut style, "background-image", "url(#Canvas)");
-        assert_eq!(style.background_image_url, "#Canvas");
+        assert_eq!(style.background.background_image_url, "#Canvas");
     }
 
     #[test]
@@ -2199,7 +2800,7 @@ mod system_color_context_tests {
             ("invalid", Color::BLACK), ("invalid-token", Color::BLACK), ("normal", Color::WHITE), ("fallback", Color::WHITE),
             ("inline-fallback", Color::WHITE), ("inline-layer", Color::WHITE)] {
             let node_id = doc.get_element_by_id(id).unwrap();
-            assert_eq!(doc.get_node(node_id).unwrap().style.color, color, "{id}");
+            assert_eq!(doc.get_node(node_id).unwrap().style.text.color, color, "{id}");
             assert_eq!(doc.computed_style_property(node_id, "color-scheme"),
                 if color == Color::WHITE { "dark" } else { "normal" }, "{id}");
         }
@@ -2221,13 +2822,13 @@ mod system_color_context_tests {
             #third {color:CanvasText}
             </style><div id='first'></div><div id='second'></div><div id='third'></div>");
         let first = &doc.get_node(doc.get_element_by_id("first").unwrap()).unwrap().style;
-        assert_eq!(first.color, Color::BLACK);
-        assert_eq!(first.hover_style.as_ref().unwrap().color, Color::WHITE);
+        assert_eq!(first.text.color, Color::BLACK);
+        assert_eq!(first.hover_style.as_ref().unwrap().text.color, Color::WHITE);
         let second = &doc.get_node(doc.get_element_by_id("second").unwrap()).unwrap().style;
-        assert_eq!(second.color, Color::WHITE);
-        assert_eq!(second.hover_style.as_ref().unwrap().color, Color::BLACK);
+        assert_eq!(second.text.color, Color::WHITE);
+        assert_eq!(second.hover_style.as_ref().unwrap().text.color, Color::BLACK);
         let third = &doc.get_node(doc.get_element_by_id("third").unwrap()).unwrap().style;
-        assert_eq!(third.color, Color::BLACK);
+        assert_eq!(third.text.color, Color::BLACK);
         assert_eq!(color_scheme_context(), None);
     }
 
@@ -2280,7 +2881,7 @@ mod system_color_context_tests {
         let mut found = false;
         crate::Document::walk_all(root, &mut |node| {
             if node.attributes.get("id").is_some_and(|value| value == id) {
-                assert_eq!(node.style.color, color, "{id}");
+                assert_eq!(node.style.text.color, color, "{id}");
                 found = true;
             }
         });
@@ -2396,6 +2997,46 @@ pub(super) mod solid_background_probe {
 #[cfg(test)]
 #[path = "solid_background_preparation_tests.rs"]
 mod solid_background_preparation_tests;
+
+/// A colour function that names `currentcolor` inside it (css-color-5
+/// `color-mix(in hsl, transparent 0%, currentColor 100%)`, relative colours),
+/// resolved with `current` as the element's `color`. The bare keyword and
+/// plain colours are not one (`None`).
+pub(crate) fn parse_color_with_current_color(part: &str, current: Color) -> Option<Color> {
+    let lower = part.to_ascii_lowercase();
+    if !part.is_ascii() || !lower.contains("currentcolor") || super::syntax::keyword_eq(part, "currentcolor") {
+        return None;
+    }
+    let replacement = format!("rgb({} {} {} / {})", current.r, current.g, current.b,
+        f32::from(current.a) / 255.0);
+    let mut out = String::with_capacity(part.len() + 16);
+    let mut rest = 0;
+    while let Some(found) = lower[rest..].find("currentcolor") {
+        out.push_str(&part[rest..rest + found]);
+        out.push_str(&replacement);
+        rest += found + "currentcolor".len();
+    }
+    out.push_str(&part[rest..]);
+    parse_color(&out)
+}
+
+/// Whether `part` is a colour function holding `currentcolor` (see
+/// `parse_color_with_current_color`); its computed value keeps the keyword,
+/// so it is resolved per element in `apply::finalize_current_color`.
+pub(crate) fn is_current_color_function(part: &str) -> bool {
+    // A byte scan first, so ordinary colors allocate nothing.
+    part.is_ascii() && part.len() > "currentcolor".len()
+        && part.as_bytes().windows(12).any(|window| window.eq_ignore_ascii_case(b"currentcolor"))
+        && !super::syntax::keyword_eq(part, "currentcolor") && parse_color(part).is_none()
+        && parse_color_with_current_color(part, Color::BLACK).is_some()
+}
+
+/// `<color>` as a shorthand component: a colour, `currentcolor`, or a colour
+/// function holding `currentcolor`.
+pub(crate) fn is_color_component(part: &str) -> bool {
+    super::syntax::keyword_eq(part, "currentcolor") || parse_color(part).is_some()
+        || is_current_color_function(part)
+}
 
 pub fn parse_color(v: &str) -> Option<Color> {
     #[cfg(test)]
@@ -2602,53 +3243,18 @@ pub fn parse_color(v: &str) -> Option<Color> {
         };
     }
 
+    if let Some(relative) = relative_color(source) {
+        let relative = relative?;
+        return relative.identity.or_else(|| parse_color(&relative.absolute));
+    }
+
     if let Some(result) = rgb_function(source) {
         return result;
     }
 
-    if let Some(result) = relative_hsl_function(source) {
-        return result;
-    }
 
-    // hsl (simplified: convert hsl to rgb)
-    if v.starts_with("hsl") {
-        let inner = v
-            .trim_start_matches("hsla")
-            .trim_start_matches("hsl")
-            .trim_start_matches('(')
-            .trim_end_matches(')');
-        let parts = split_color_components(inner);
-        if parts.len() >= 3 {
-            // The hue may carry an angle unit — `hsl(120deg …)`.
-            let h = parse_hue_deg(&parts[0]) / 360.0;
-            let s = parts[1]
-                .trim()
-                .trim_end_matches('%')
-                .parse::<f32>()
-                .unwrap_or(0.0)
-                / 100.0;
-            let l = parts[2]
-                .trim()
-                .trim_end_matches('%')
-                .parse::<f32>()
-                .unwrap_or(0.0)
-                / 100.0;
-            let a = if parts.len() >= 4 {
-                parse_alpha(&parts[3])
-            } else {
-                255
-            };
-            let (r, g, b) = hsl_to_rgb(h, s, l);
-            // ⛔ ROUND, do not truncate. `as u8` floors, so `hsl(120 50% 50%)`
-            // came out `rgb(63, 191, 63)` where every browser says
-            // `rgb(64, 191, 64)` — the channel is 63.75.
-            return Some(Color::rgba(
-                (r * 255.0).round() as u8,
-                (g * 255.0).round() as u8,
-                (b * 255.0).round() as u8,
-                a,
-            ));
-        }
+    if let Some(result) = hsl_function(source) {
+        return result;
     }
 
     // ── CSS Color 4 §7-§10 and Color 5 §3 — the spaces beyond sRGB ──
@@ -2679,8 +3285,7 @@ fn fn_body<'a>(v: &'a str, name: &str) -> Option<&'a str> {
     rest.strip_suffix(')')
 }
 
-/// `oklch()`, `oklab()`, `lab()`, `lch()`, `hwb()`, `color()` and
-/// `color-mix()`. Everything else returns `None` and falls through.
+/// Modern absolute, mixed and layered color functions.
 fn parse_modern_color(v: &str) -> Option<Color> {
     use crate::css::color_spaces as cs;
 
@@ -2688,15 +3293,20 @@ fn parse_modern_color(v: &str) -> Option<Color> {
     if let Some(body) = fn_body(v, "color-mix") {
         return parse_color_mix(body);
     }
+    if let Some(body) = fn_body(v, "contrast-color") {
+        return parse_contrast_color(body);
+    }
 
     if let Some((name, start, function)) = super::syntax::name_token(v)
-        && function && name.eq_ignore_ascii_case("color")
+        && function && (name.eq_ignore_ascii_case("color") || name.eq_ignore_ascii_case("color-layers"))
     {
         let (body, end) = super::syntax::function_body(v, start)?;
         let (trailing, _) = super::syntax::trivia_prefix(&v[end..]);
-        if end + trailing != v.len()
-            || super::syntax::top_level_delimiters(body, b',').next().is_some()
-        { return None; }
+        if end + trailing != v.len() { return None; }
+        if name.eq_ignore_ascii_case("color-layers") {
+            return super::color_layers::resolve(body);
+        }
+        if super::syntax::top_level_delimiters(body, b',').next().is_some() { return None; }
         let mut slashes = super::syntax::top_level_delimiters(body, b'/');
         let slash = slashes.next();
         if slashes.next().is_some() { return None; }
@@ -2829,7 +3439,7 @@ mod color_mix_alpha_tests {
                  <div id='compiled'></div><div id='inline' style='color:green;color:{source}'></div>"
             ));
             for id in ["compiled", "inline"] {
-                assert_eq!(doc.get_node(doc.get_element_by_id(id).unwrap()).unwrap().style.color,
+                assert_eq!(doc.get_node(doc.get_element_by_id(id).unwrap()).unwrap().style.text.color,
                     Color::rgb(0, 128, 0), "{source}: {id}");
             }
         }
@@ -2908,7 +3518,7 @@ mod color_mix_alpha_tests {
                  <div id='compiled'></div><div id='inline' style='color:green;color:{source}'></div>"
             ));
             for id in ["compiled", "inline"] {
-                assert_eq!(doc.get_node(doc.get_element_by_id(id).unwrap()).unwrap().style.color,
+                assert_eq!(doc.get_node(doc.get_element_by_id(id).unwrap()).unwrap().style.text.color,
                     Color::rgb(0, 128, 0), "{source}: {id}");
             }
         }
@@ -2934,15 +3544,15 @@ mod color_mix_alpha_tests {
             </style><div id='compiled'></div><div id='variable'></div>
             <div id='inline' style='color:{mix}'></div><div id='system'></div><div id='supports'></div>"));
         for id in ["compiled", "inline", "variable", "supports"] {
-            assert_eq!(doc.get_node(doc.get_element_by_id(id).unwrap()).unwrap().style.color, expected, "{id}");
+            assert_eq!(doc.get_node(doc.get_element_by_id(id).unwrap()).unwrap().style.text.color, expected, "{id}");
         }
         let style = &doc.get_node(doc.get_element_by_id("compiled").unwrap()).unwrap().style;
         assert_eq!(style.rare().gradient_stops[0].color, expected);
-        assert_eq!(style.border_top_color, expected);
-        assert_eq!(style.box_shadow[0].color, expected);
+        assert_eq!(style.border.border_top_color, expected);
+        assert_eq!(style.effects.box_shadow[0].color, expected);
         assert_eq!(style.text_shadow[0].color, expected);
         let system = &doc.get_node(doc.get_element_by_id("system").unwrap()).unwrap().style;
-        assert_eq!(system.color, Color::rgba(255, 255, 255, 128));
+        assert_eq!(system.text.color, Color::rgba(255, 255, 255, 128));
     }
 }
 
@@ -2983,6 +3593,56 @@ mod polar_color_mix_tests {
             let source = format!("color-mix(in {space}, rgb(255 0 0 / 20%), rgb(0 0 255 / 80%))");
             assert_eq!(parse_color(&source), Some(expected), "{source}");
         }
+    }
+
+    /// css-color-4 §12.2. Expected bytes are Chrome 154's, except the two
+    /// analogous-set cases: Chrome carries only individual components and
+    /// gives lch(60 20 120) and oklch(0.4 0.1 200 / 0.75), against the spec
+    /// examples' carried sets.
+    #[test]
+    fn color_mix_carries_missing_components_into_the_interpolation_space() {
+        for (source, expected) in [
+            // Same space: authored values are not clipped to sRGB first.
+            ("color-mix(in oklch, oklch(0.783 0.108 326.5), oklch(0.392 0.4 none))", Color::rgb(195, 34, 201)),
+            // A specified powerless hue still interpolates.
+            ("color-mix(in oklch, oklch(0.5 0 30), oklch(0.7 0.2 120))", Color::rgb(163, 119, 52)),
+            ("color-mix(in srgb, rgb(none 100 200), rgb(50 none 0))", Color::rgb(50, 100, 100)),
+            ("color-mix(in srgb, rgb(255 0 0 / none), rgb(0 0 255 / 0.5))", Color::rgba(128, 0, 128, 128)),
+            ("color-mix(in oklab, oklab(0.5 none 0.1), oklab(0.7 0.1 none))", Color::rgb(195, 96, 46)),
+            ("color-mix(in hsl, hsl(none 50% 50%), hsl(120 100% 25%))", Color::rgb(24, 167, 24)),
+            ("color-mix(in hwb, hwb(none 20% 30%), hwb(200 none 10%))", Color::rgb(51, 153, 204)),
+            ("color-mix(in xyz, color(xyz 0.2 none 0.3), color(xyz 0.5 0.4 0.1))", Color::rgb(173, 173, 108)),
+            // Analogous components across spaces.
+            // Chrome: 178 blue; the endpoint here is rounded through sRGB bytes.
+            ("color-mix(in oklab, lab(50% none none), lab(70% 40 -20))", Color::rgb(196, 114, 179)),
+            ("color-mix(in lch, hsl(120 50% none), lch(60 30 40))", Color::rgb(169, 137, 128)),
+            ("color-mix(in srgb, color(srgb 1 none 0), color(srgb-linear 0 0.5 1))", Color::rgb(128, 188, 128)),
+            // Analogous sets.
+            ("color-mix(in lch, lab(50% none none), lch(70% 40 120))", Color::rgb(125, 154, 81)),
+        ] {
+            assert_eq!(parse_color(source), Some(expected), "{source}");
+        }
+        // Chrome clips these out-of-gamut results; CSS Color 4 §13 maps them.
+        let oklch = |l: f64, c: f64, h: f64, alpha: u8| {
+            let (a, b) = crate::css::color_spaces::polar_to_rect(c, h);
+            let [r, g, b] = crate::css::color_spaces::linear_srgb_to_srgb(
+                crate::css::color_spaces::oklab_to_linear_srgb(l, a, b)).map(|c| (c * 255.0).round() as u8);
+            Color::rgba(r, g, b, alpha)
+        };
+        for (source, expected) in [
+            ("color-mix(in oklch, oklch(none 0.1 30), oklch(0.5 0.2 120))", oklch(0.5, 0.15, 75.0, 255)),
+            ("color-mix(in oklch, oklch(0.5 none 30), oklch(0.7 0.2 120))", oklch(0.6, 0.2, 75.0, 255)),
+            ("color-mix(in oklch, oklch(1.2 0.5 30), oklch(0.2 0.1 30))", oklch(0.6, 0.3, 30.0, 255)),
+            ("color-mix(in oklch, rgb(none none none / 50%), oklch(0.6 0.15 200))", oklch(0.6, 0.15, 200.0, 191)),
+        ] {
+            assert_eq!(parse_color(source), Some(expected), "{source}");
+        }
+        let hsl_hue = parse_color("color-mix(in oklch, hsl(none 100% 50%), oklch(0.7 0.15 200))").unwrap();
+        let red = crate::css::color_spaces::PolarSpace::Oklch.from_bytes(255, 0, 0).coordinates;
+        assert_eq!(hsl_hue, oklch((red[0] + 0.7) / 2.0, (red[1] + 0.15) / 2.0, 200.0, 255));
+        // Outside interpolation a missing alpha is zero.
+        assert_eq!(parse_color("hsl(120 50% 50% / none)").map(|color| color.a), Some(0));
+        assert_eq!(parse_color("oklch(0.5 0.1 30 / none)").map(|color| color.a), Some(0));
     }
 
     #[test]
@@ -3076,12 +3736,12 @@ mod polar_color_mix_tests {
                     </style><div id='compiled'></div><div id='variable'></div>
                     <div id='inline' style='color:{source}'></div><div id='supports'></div>"));
                 for id in ["compiled", "variable", "inline", "supports"] {
-                    assert_eq!(doc.get_node(doc.get_element_by_id(id).unwrap()).unwrap().style.color,
+                    assert_eq!(doc.get_node(doc.get_element_by_id(id).unwrap()).unwrap().style.text.color,
                         expected, "{source}: {id}");
                 }
                 let style = &doc.get_node(doc.get_element_by_id("compiled").unwrap()).unwrap().style;
-                assert_eq!(style.border_top_color, expected);
-                assert_eq!(style.box_shadow[0].color, expected);
+                assert_eq!(style.border.border_top_color, expected);
+                assert_eq!(style.effects.box_shadow[0].color, expected);
                 assert_eq!(style.rare().gradient_stops[0].color, expected);
             }
         }
@@ -3091,17 +3751,186 @@ mod polar_color_mix_tests {
 #[cfg(test)]
 use super::color_interpolation::HueInterpolation;
 
+/// css-color-4 §12.1 legacy colors: keywords, hex, and `rgb()`/`hsl()`/`hwb()`
+/// without `none` or relative `from`. A gradient interpolates in Oklab by
+/// default as soon as one stop is not legacy (css-images-4 §3.1).
+pub(crate) fn color_is_legacy(source: &str) -> bool {
+    let (leading, _) = super::syntax::trivia_prefix(source);
+    let source = &source[leading..];
+    let Some((name, start, true)) = super::syntax::name_token(source) else { return true };
+    if !matches!(name.to_ascii_lowercase().as_str(), "rgb" | "rgba" | "hsl" | "hsla" | "hwb") {
+        return false;
+    }
+    let relative = super::syntax::function_body(source, start).is_some_and(|(body, _)|
+        super::syntax::split_component_values(body).first()
+            .is_some_and(|first| super::syntax::keyword_eq(first, "from")));
+    !relative && authored_color(source).is_none_or(|color| !color.missing.contains(&true))
+}
+
 /// `color-mix(in <space>, <color> <pct>?, <color> <pct>?)` — css-color-5 §3.
-fn parse_color_mix(body: &str) -> Option<Color> {
-    let args = split_top_level_commas(body);
-    if args.len() != 3 {
+/// The authored components of a modern color function, for carrying
+/// missing components through `color-mix()` (css-color-4 §12.2). Legacy
+/// comma syntax cannot hold `none`; a relative color reads as its resolved
+/// absolute function, and unparsed math returns `None` and interpolates from
+/// its sRGB value.
+pub(crate) fn authored_color(source: &str) -> Option<super::color_interpolation::AuthoredColor> {
+    if let Some(relative) = relative_color(source) {
+        return authored_color(&relative?.absolute);
+    }
+    authored_absolute_color(source, true)
+}
+
+/// Modern CSSOM uses the computed channels and their space, before the
+/// conversion to the renderer's byte color. Relative RGB keeps its range.
+pub(super) fn computed_modern_color_components(source: &str)
+    -> Option<(super::color_interpolation::AuthoredColor, bool)>
+{
+    if let Some(relative) = relative_color(source) {
+        return Some((authored_absolute_color(&relative?.absolute, false)?, true));
+    }
+    if color_is_legacy(source) { return None; }
+    Some((authored_absolute_color(source, true)?, false))
+}
+
+fn authored_absolute_color(source: &str, clamp_legacy_rgb: bool)
+    -> Option<super::color_interpolation::AuthoredColor>
+{
+    use super::color_interpolation::ColorInterpolationSpace as Space;
+    let (leading, _) = super::syntax::trivia_prefix(source);
+    let source = &source[leading..];
+    let (name, start, function) = super::syntax::name_token(source)?;
+    if !function { return None; }
+    let (body, end) = super::syntax::function_body(source, start)?;
+    let (trailing, _) = super::syntax::trivia_prefix(&source[end..]);
+    if end + trailing != source.len() { return None; }
+    // css-color-5 §3: `color-mix()` computes to a color in its interpolation
+    // space, exact and unclipped, so a consumer interpolating in that space
+    // (a gradient through a mixed midpoint) sees the same values.
+    if name.eq_ignore_ascii_case("color-mix") {
+        let (prepared, w1, w2, alpha_multiplier) = prepare_color_mix(body)?;
+        return Some(prepared.mixed_authored(w1, w2, alpha_multiplier));
+    }
+    if super::syntax::top_level_delimiters(body, b',').next().is_some() {
         return None;
     }
-    let header = super::syntax::split_component_tokens(args[0]);
-    let method = super::color_interpolation::ColorInterpolationMethod::parse_tokens(&header)?;
+    let mut slashes = super::syntax::top_level_delimiters(body, b'/');
+    let slash = slashes.next();
+    if slashes.next().is_some() { return None; }
+    let mut parts = super::syntax::split_component_values(&body[..slash.unwrap_or(body.len())]);
+    let name = name.to_ascii_lowercase();
+    let space = match name.as_str() {
+        "rgb" | "rgba" => Space::Srgb,
+        "hsl" | "hsla" => Space::Hsl,
+        "hwb" => Space::Hwb,
+        "lab" => Space::Lab,
+        "lch" => Space::Lch,
+        "oklab" => Space::Oklab,
+        "oklch" => Space::Oklch,
+        "color" => {
+            let space = super::syntax::keyword_token(parts.first()?)?.to_ascii_lowercase();
+            parts.remove(0);
+            match space.as_str() {
+                "srgb" => Space::Srgb,
+                "srgb-linear" => Space::SrgbLinear,
+                "display-p3" => Space::DisplayP3,
+                "display-p3-linear" => Space::DisplayP3Linear,
+                "a98-rgb" => Space::A98Rgb,
+                "prophoto-rgb" => Space::ProPhotoRgb,
+                "rec2020" => Space::Rec2020,
+                "xyz" | "xyz-d65" => Space::XyzD65,
+                "xyz-d50" => Space::XyzD50,
+                _ => return None,
+            }
+        }
+        _ => return None,
+    };
+    if parts.len() != 3 { return None; }
+    let mut missing = [false; 4];
+    let mut alpha = Some(255.0);
+    if let Some(slash) = slash {
+        let source = &body[slash + 1..];
+        missing[3] = super::syntax::keyword_eq(source, "none");
+        alpha = color_number_component(source, true)
+            .map(|(number, percentage)| (if percentage { number / 100.0 } else { number }).clamp(0.0, 1.0) * 255.0);
+    }
+    let mut slots = [0.0; 3];
+    for (index, part) in parts.iter().enumerate() {
+        if super::syntax::keyword_eq(part, "none") {
+            missing[index] = true;
+            continue;
+        }
+        let hue_slot = match space {
+            Space::Hsl | Space::Hwb => Some(0),
+            Space::Lch | Space::Oklch => Some(2),
+            _ => None,
+        };
+        if hue_slot == Some(index) {
+            slots[index] = f64::from(parse_hue_deg(part));
+            continue;
+        }
+        let (number, percentage) = color_number_component(part, false)?;
+        // Percentage references and parse-time clamps, css-color-4 §5-§10.
+        slots[index] = match (space, index) {
+            (Space::Srgb, _) if name != "color" => {
+                let channel = if percentage { number * 2.55 } else { number };
+                if clamp_legacy_rgb { channel.clamp(0.0, 255.0) } else { channel }
+            }
+            (Space::Srgb, _) => if percentage { number * 2.55 } else { number * 255.0 },
+            (Space::Hsl | Space::Hwb, _) => (number / 100.0).max(0.0),
+            (Space::Lab | Space::Lch, 0) => number.clamp(0.0, 100.0),
+            (Space::Lab, _) => if percentage { number * 1.25 } else { number },
+            (Space::Lch, _) => (if percentage { number * 1.5 } else { number }).max(0.0),
+            (Space::Oklab | Space::Oklch, 0) => (if percentage { number / 100.0 } else { number }).clamp(0.0, 1.0),
+            (Space::Oklab, _) => if percentage { number * 0.004 } else { number },
+            (Space::Oklch, _) => (if percentage { number * 0.004 } else { number }).max(0.0),
+            _ => if percentage { number / 100.0 } else { number },
+        };
+    }
+    // Polar spaces keep the hue last in slot order.
+    if matches!(space, Space::Hsl | Space::Hwb) {
+        slots.rotate_left(1);
+        missing[..3].rotate_left(1);
+    }
+    Some(super::color_interpolation::AuthoredColor { space, slots, missing, alpha })
+}
+
+/// `contrast-color(<color>)`, css-color-5 §6: white or black, whichever has
+/// the higher WCAG 2.1 contrast with the color (white on a tie). Alpha is
+/// ignored, as Chrome 156 does.
+fn parse_contrast_color(body: &str) -> Option<Color> {
+    let color = parse_color(body.trim())?;
+    let [r, g, b] = super::color_spaces::bytes_to_linear_srgb(color.r, color.g, color.b);
+    let luminance = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+    let against_white = 1.05 / (luminance + 0.05);
+    let against_black = (luminance + 0.05) / 0.05;
+    Some(if against_white >= against_black { Color::WHITE } else { Color::BLACK })
+}
+
+fn parse_color_mix(body: &str) -> Option<Color> {
+    let (prepared, w1, w2, alpha_multiplier) = prepare_color_mix(body)?;
+    Some(prepared.sample_weights(w1, w2, alpha_multiplier))
+}
+
+/// The interpolation and normalized weights of a `color-mix()` body.
+fn prepare_color_mix(body: &str)
+    -> Option<(super::color_interpolation::PreparedColorInterpolation, f64, f64, f64)> {
+    use super::color_interpolation::{ColorInterpolationMethod, ColorInterpolationSpace, HueInterpolation};
+    let args = split_top_level_commas(body);
+    // css-color-5 §3: the interpolation method is optional and defaults to
+    // Oklab (`color-mix(currentColor, pink 0%)`, WPT css-images
+    // color-stop-color-mix-currentcolor-invalidation).
+    let header = super::syntax::split_component_tokens(args.first()?);
+    let (method, args) = if header.first().is_some_and(|token| super::syntax::keyword_eq(token, "in")) {
+        (ColorInterpolationMethod::parse_tokens(&header)?, &args[1..])
+    } else {
+        (ColorInterpolationMethod { space: ColorInterpolationSpace::Oklab, hue: HueInterpolation::Shorter }, &args[..])
+    };
+    if args.len() != 2 {
+        return None;
+    }
 
     // `<color> <percentage>` in either order.
-    let split_arg = |arg: &str| -> Option<(Color, Option<f64>)> {
+    let split_arg = |arg: &str| -> Option<((Color, Option<super::color_interpolation::AuthoredColor>), Option<f64>)> {
         let mut colour = None;
         let mut pct = None;
         // Escape terminators belong to the identifier, not argument whitespace.
@@ -3117,14 +3946,14 @@ fn parse_color_mix(body: &str) -> Option<Color> {
                 if pct.replace(f64::from(value)).is_some() {
                     return None;
                 }
-            } else if colour.replace(parse_color(token)?).is_some() {
+            } else if colour.replace((parse_color(token)?, authored_color(token))).is_some() {
                 return None;
             }
         }
         Some((colour?, pct))
     };
-    let (c1, p1) = split_arg(&args[1])?;
-    let (c2, p2) = split_arg(&args[2])?;
+    let (c1, p1) = split_arg(args[0])?;
+    let (c2, p2) = split_arg(args[1])?;
 
     // Omitted percentages split the remainder evenly; given ones are
     // normalised so the pair sums to 100%.
@@ -3144,7 +3973,7 @@ fn parse_color_mix(body: &str) -> Option<Color> {
     // Premultiply in the interpolation space, then unpremultiply using the
     // unrounded mixed alpha. The leftover-percentage multiplier affects only
     // the final alpha, not the unpremultiplied color channels.
-    Some(method.prepare(c1, c2).sample_weights(w1, w2, alpha_multiplier))
+    Some((method.prepare_authored([c1, c2]), w1, w2, alpha_multiplier))
 }
 
 fn hsl_to_rgb(h: f32, s: f32, l: f32) -> (f32, f32, f32) {
@@ -3199,7 +4028,7 @@ fn split_color_components(inner: &str) -> Vec<String> {
         Some((a, b)) => (a, Some(b)),
         None => (inner, None),
     };
-    let mut out: Vec<String> = rgb_part.split_whitespace().map(|s| s.to_string()).collect();
+    let mut out: Vec<String> = super::syntax::split_component_values(rgb_part).into_iter().map(|s| s.to_string()).collect();
     if let Some(a) = alpha_part {
         let a = a.trim();
         if !a.is_empty() {
@@ -3212,7 +4041,10 @@ fn split_color_components(inner: &str) -> Vec<String> {
 /// An alpha component: a number, or a percentage.
 fn parse_alpha(s: &str) -> u8 {
     let s = s.trim();
-    let v = if let Some(value) = super::calc::parse_math_alpha(s) {
+    // css-color-4 §4.4: a missing alpha is zero outside interpolation.
+    let v = if super::syntax::keyword_eq(s, "none") {
+        0.0
+    } else if let Some(value) = super::calc::parse_math_alpha(s) {
         value
     } else if let Some(p) = s.strip_suffix('%') {
         p.parse::<f32>().unwrap_or(100.0) / 100.0
@@ -3308,7 +4140,7 @@ mod math_function_color_mix_tests {
             ));
             for id in ["compiled", "inline", "supports"] {
                 let node = doc.get_node(doc.get_element_by_id(id).unwrap()).unwrap();
-                assert_eq!(node.style.color, expected, "{source}: {id}");
+                assert_eq!(node.style.text.color, expected, "{source}: {id}");
             }
         }
     }
@@ -3340,7 +4172,7 @@ mod math_function_color_mix_tests {
             ));
             for id in ["compiled", "inline"] {
                 let node = doc.get_node(doc.get_element_by_id(id).unwrap()).unwrap();
-                assert_eq!(node.style.color, Color::rgb(0, 128, 0), "{source:?}: {id}");
+                assert_eq!(node.style.text.color, Color::rgb(0, 128, 0), "{source:?}: {id}");
             }
         }
     }
@@ -3394,9 +4226,9 @@ mod relative_hsl_tests {
                 assert!(doc.process_mouse_event(crate::dom::HtmlEventType::MouseMove, point, 0));
                 renderer.layout_engine().layout(&mut doc, 160.0);
                 let overlay = find(&doc.root, "overlay");
-                assert_eq!(overlay.style.background_color, Color::rgba(11, 11, 11, alpha),
+                assert_eq!(overlay.style.background.background_color, Color::rgba(11, 11, 11, alpha),
                     "real variable/cascade path must preserve {percentage} alpha, hover={hovered}");
-                assert_eq!(overlay.style.opacity, if hovered { 1.0 } else { 0.0 });
+                assert_eq!(overlay.style.effects.opacity, if hovered { 1.0 } else { 0.0 });
                 let list = crate::renderer::display_list_builder::build_display_list(&doc.root, 160.0, 120.0);
                 let overlay_fills = list.commands.iter().filter(|command| matches!(command,
                     crate::renderer::display_list::PaintCmd::FillRect { rect, color, .. }
@@ -3425,7 +4257,7 @@ mod relative_hsl_tests {
 
     #[test]
     fn relative_hsl_academy_hover_fill_preserves_resolved_color_and_alpha() {
-        let variables = HashMap::from([
+        let variables = crate::types::var_map::VarMap::from([
             ("--cds-gray-900".into(), "#0b0b0b".into()),
             ("--cds-neutral-900".into(), "var(--cds-gray-900)".into()),
             ("--cds-fill-ghost-hover".into(),
@@ -3436,7 +4268,7 @@ mod relative_hsl_tests {
         assert_eq!(parse_color(&resolved), Some(Color::rgba(11, 11, 11, 19)));
         let mut style = ComputedStyle::default();
         crate::css::apply_property(&mut style, "background-color", &resolved);
-        assert_eq!(style.background_color, Color::rgba(11, 11, 11, 19));
+        assert_eq!(style.background.background_color, Color::rgba(11, 11, 11, 19));
         assert_eq!(parse_color("hsl(from #0b0b0b h s l / 5%)"),
             Some(Color::rgba(11, 11, 11, 13)));
     }
@@ -3465,9 +4297,9 @@ mod relative_hsl_tests {
         let nested = |depth| format!("{}#0b0b0b{}",
             "hsl(from ".repeat(depth), " h s l / 7.5%)".repeat(depth));
         assert_eq!(parse_color(&nested(2)), Some(Color::rgba(11, 11, 11, 19)));
-        assert_eq!(parse_color(&nested(MAX_RELATIVE_HSL_ORIGIN_FUNCTIONS + 1)),
+        assert_eq!(parse_color(&nested(MAX_RELATIVE_ORIGIN_FUNCTIONS + 1)),
             Some(Color::rgba(11, 11, 11, 19)));
-        assert_eq!(parse_color(&nested(MAX_RELATIVE_HSL_ORIGIN_FUNCTIONS + 2)), None);
+        assert_eq!(parse_color(&nested(MAX_RELATIVE_ORIGIN_FUNCTIONS + 2)), None);
         assert_eq!(parse_color(&nested(4096)), None);
 
         let origin = format!("{}#0b0b0b{}", "color-mix(in srgb, ".repeat(4096),
@@ -3479,13 +4311,12 @@ mod relative_hsl_tests {
     }
 
     #[test]
-    fn relative_hsl_malformed_or_unsupported_forms_do_not_become_opaque_black() {
+    fn relative_hsl_malformed_forms_do_not_become_opaque_black() {
         for input in [
             "hsl(from #123 h s)", "hsl(from #123 h s l extra)",
             "hsl(from #123 h s l /)", "hsl(from #123 h s l / bogus)",
             "hsl(from #123 h s l / 10% / 20%)", "hsl(from #123, h, s, l)",
             "hsl(from bogus h s l / 7.5%)", "hsl(from #123 h s l / 7.5%) trailing",
-            "hsl(from #123 h s calc(l + 5) / 7.5%)",
         ] {
             assert_eq!(parse_color(input), None, "{input}");
         }

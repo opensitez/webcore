@@ -25,8 +25,19 @@ fn parse(source: &str) -> Option<Arc<CssContentValue>> {
     PARSES.with(|count| count.set(count.get() + 1));
     let mut parts = super::apply::parse_content_parts_checked(source, None)?;
     let image = if parts.len() == 1 {
+        // An `image-set()` keeps its chosen option's resolution, which scales
+        // the replaced element's natural size (WPT `image-set-resolution-001`).
+        let resolution = super::syntax::name_token(source)
+            .filter(|(_, _, function)| *function)
+            .and_then(|(_, start, _)| super::syntax::function_body(source, start))
+            .and_then(|(_, end)| super::property_defs::content_image_set_choice(&source[..end]))
+            .map_or(1.0, |(_, resolution)| resolution);
+        let resolution_bits = resolution.to_bits();
         match parts.pop().unwrap() {
-            GeneratedContentPart::Image(url) => Some(CssContentImage { url: url.into() }),
+            GeneratedContentPart::Image(url) =>
+                Some(CssContentImage { url: url.into(), gradient: false, resolution_bits }),
+            GeneratedContentPart::Gradient(source) =>
+                Some(CssContentImage { url: source.into(), gradient: true, resolution_bits: 1f32.to_bits() }),
             _ => None,
         }
     } else { None };

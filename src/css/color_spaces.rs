@@ -442,7 +442,7 @@ fn rgb_to_hsl(rgb: [f64; 3]) -> [f64; 3] {
     [(hue * 60.0).rem_euclid(360.0), saturation, light]
 }
 
-fn hsl_to_srgb(hue: f64, saturation: f64, light: f64) -> [f64; 3] {
+pub(super) fn hsl_to_srgb(hue: f64, saturation: f64, light: f64) -> [f64; 3] {
     let hue = hue.rem_euclid(360.0) / 30.0;
     let a = saturation * light.min(1.0 - light);
     let channel = |n: f64| {
@@ -525,6 +525,16 @@ pub fn predefined_space_to_bytes(space: &str, c: [f64; 3]) -> Option<(u8, u8, u8
         _ => return None,
     };
     Some(linear_srgb_to_bytes(linear))
+}
+
+/// Linear sRGB to CIE XYZ, D65 or Bradford-adapted D50.
+pub(crate) fn linear_srgb_to_xyz(rgb: [f64; 3], d50: bool) -> [f64; 3] {
+    let xyz = mat3(LINEAR_SRGB_TO_XYZ_D65, rgb);
+    if d50 { mat3(D65_TO_D50, xyz) } else { xyz }
+}
+
+pub(crate) fn xyz_to_linear_srgb(xyz: [f64; 3], d50: bool) -> [f64; 3] {
+    mat3(XYZ_D65_TO_LINEAR_SRGB, if d50 { mat3(D50_TO_D65, xyz) } else { xyz })
 }
 
 /// sRGB bytes to linear light — the entry point for mixing.
@@ -623,7 +633,7 @@ mod prophoto_conversion_tests {
                 <div id='inline' style='color:{source}'></div><div id='variable'></div>
                 <div id='supports'></div>"));
             for id in ["compiled", "inherited", "inline", "variable", "supports"] {
-                assert_eq!(doc.get_node(doc.get_element_by_id(id).unwrap()).unwrap().style.color,
+                assert_eq!(doc.get_node(doc.get_element_by_id(id).unwrap()).unwrap().style.text.color,
                     expected, "{source}: {id}");
             }
         }
@@ -637,7 +647,7 @@ mod prophoto_conversion_tests {
     fn prophoto_invalid_declarations_keep_preceding_color() {
         let mut style = ComputedStyle::default();
         crate::css::apply::apply_property(&mut style, "background-color", "rgb(7 19 31)");
-        let original = style.background_color;
+        let original = style.background.background_color;
         for source in [
             "color(prophoto-rgb bogus .5 .6)", "color(prophoto-rgb .4 .5)",
             "color(prophoto-rgb .4 .5 .6 .4)", "color(prophoto-rgb .4 .5 .6 / bogus)",
@@ -645,7 +655,7 @@ mod prophoto_conversion_tests {
         ] {
             assert_eq!(crate::css::parse_color(source), None, "{source}");
             crate::css::apply::apply_property(&mut style, "background-color", source);
-            assert_eq!(style.background_color, original, "{source}");
+            assert_eq!(style.background.background_color, original, "{source}");
             assert!(!crate::css::supports::declaration_value(
                 crate::css::properties::PropertyId::BackgroundColor, source), "{source}");
         }
@@ -689,7 +699,7 @@ mod a98_conversion_tests {
             assert_eq!(crate::css::parse_color(source), Some(expected), "{source}");
             let mut style = ComputedStyle::default();
             crate::css::apply::apply_property(&mut style, "background-color", source);
-            assert_eq!(style.background_color, expected, "{source}");
+            assert_eq!(style.background.background_color, expected, "{source}");
             assert!(crate::css::supports::declaration_value(
                 crate::css::properties::PropertyId::BackgroundColor, source), "{source}");
         }
@@ -699,7 +709,7 @@ mod a98_conversion_tests {
     fn a98_invalid_declarations_keep_preceding_color() {
         let mut style = ComputedStyle::default();
         crate::css::apply::apply_property(&mut style, "background-color", "rgb(7 19 31)");
-        let original = style.background_color;
+        let original = style.background.background_color;
         for source in [
             "color(unknown 0.44 0.5 0.37)",
             "color(a98-rgb 0.44 0.5)",
@@ -715,7 +725,7 @@ mod a98_conversion_tests {
         ] {
             assert_eq!(crate::css::parse_color(source), None, "{source}");
             crate::css::apply::apply_property(&mut style, "background-color", source);
-            assert_eq!(style.background_color, original, "{source}");
+            assert_eq!(style.background.background_color, original, "{source}");
             assert!(!crate::css::supports::declaration_value(
                 crate::css::properties::PropertyId::BackgroundColor, source), "{source}");
         }
@@ -759,11 +769,11 @@ mod a98_conversion_tests {
             <div id='inline' style='color:{source}'></div><div id='variable'></div>
             <div id='supports'></div><div id='invalid'></div>"));
         for id in ["compiled", "inherited", "inline", "variable", "supports"] {
-            assert_eq!(doc.get_node(doc.get_element_by_id(id).unwrap()).unwrap().style.color,
+            assert_eq!(doc.get_node(doc.get_element_by_id(id).unwrap()).unwrap().style.text.color,
                 expected, "{id}");
         }
         assert_eq!(doc.get_node(doc.get_element_by_id("invalid").unwrap()).unwrap()
-            .style.background_color, Color::rgb(7, 19, 31));
+            .style.background.background_color, Color::rgb(7, 19, 31));
     }
 }
 
@@ -812,11 +822,11 @@ mod extended_srgb_conversion_tests {
     fn extended_color_conversion_keeps_invalid_declaration_fallbacks() {
         let mut style = ComputedStyle::default();
         crate::css::apply::apply_property(&mut style, "background-color", "rgb(7 19 31)");
-        let original = style.background_color;
+        let original = style.background.background_color;
         for source in ["color(unknown -0.5 0.5 0.5)", "color(display-p3 -0.5 0.5)"] {
             assert_eq!(crate::css::parse_color(source), None);
             crate::css::apply::apply_property(&mut style, "background-color", source);
-            assert_eq!(style.background_color, original, "{source}");
+            assert_eq!(style.background.background_color, original, "{source}");
         }
     }
 }

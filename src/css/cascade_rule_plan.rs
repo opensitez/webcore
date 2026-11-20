@@ -149,6 +149,10 @@ pub(super) struct PreparedRulePlan {
     pub has_revert: bool,
     pub has_vars: bool,
     pub has_explicit_display: bool,
+    /// Author rules' effect on widget fallback (css-ui-4 §7.2), in cascade
+    /// order: normal declarations, then `!important` ones. `None` = no
+    /// relevant declaration; see `cascade::appearance_disabling_effect`.
+    pub author_appearance_effect: (Option<bool>, Option<bool>),
     sources: Vec<SourceFacts>,
     variable_sources: std::sync::OnceLock<Option<VariableSources>>,
     context_payload: std::sync::OnceLock<Option<ContextValues>>,
@@ -342,7 +346,7 @@ impl PreparedRulePlan {
                         #[cfg(test)]
                         record_source_slot_work(0, 1);
                         let custom = name.starts_with("--");
-                        let context = matches!(name.as_str(), "font" | "font-size" | "color" | "writing-mode");
+                        let context = matches!(name.as_str(), "font" | "font-size" | "color" | "writing-mode" | "color-scheme");
                         if !custom && !context { continue; }
                         count += 1;
                         if count > limit { return None; }
@@ -537,7 +541,7 @@ fn append_inline_context(output: &mut Vec<(String, String)>, block: &Declaration
     for (name, value) in block {
         #[cfg(test)]
         record_source_slot_work(1, 1);
-        if matches!(name.as_str(), "font" | "font-size" | "color" | "writing-mode") {
+        if matches!(name.as_str(), "font" | "font-size" | "color" | "writing-mode" | "color-scheme") {
             output.push((name.clone(), value.clone()));
         }
     }
@@ -578,8 +582,8 @@ fn collect_custom_declarations<'a>(normal: &[RuleMatch], important: &[RuleMatch]
 
 #[derive(Default)]
 pub(super) struct RulePlanCache {
-    plans: HashMap<Vec<RuleMatch>, Arc<PreparedRulePlan>>,
-    pseudo_content_facts: HashMap<usize, PseudoContentFacts>,
+    plans: HashMap<Vec<RuleMatch>, Arc<PreparedRulePlan>, crate::layout::fast_hash::FastBuildHasher>,
+    pseudo_content_facts: HashMap<usize, PseudoContentFacts, crate::layout::fast_hash::FastBuildHasher>,
     retained_rules: usize,
     #[cfg(test)]
     pub preparations: usize,
@@ -674,6 +678,7 @@ impl RulePlanCache {
             has_revert: false,
             has_vars: false,
             has_explicit_display: false,
+            author_appearance_effect: (None, None),
             sources,
             variable_sources: std::sync::OnceLock::new(),
             context_payload: std::sync::OnceLock::new(),
@@ -681,12 +686,24 @@ impl RulePlanCache {
             pseudo_application_sources: std::sync::OnceLock::new(),
             color_scheme_sources: std::sync::OnceLock::new(),
         };
-        for &(_, index, _) in &matched {
+        for &(specificity, index, _) in &matched {
             let rule = &rules[index];
             plan.has_custom |= rule.has_custom_properties;
             plan.has_revert |= rule.has_revert_value;
             plan.has_vars |= rule.has_var_refs;
             plan.has_explicit_display |= rule.declarations.contains_key("display");
+        }
+        for &(specificity, index, _) in &plan.normal {
+            if !is_author_origin(specificity) { continue; }
+            if let Some(effect) = super::cascade::appearance_disabling_effect(&rules[index].declarations) {
+                plan.author_appearance_effect.0 = Some(effect);
+            }
+        }
+        for &(specificity, index, _) in &plan.important {
+            if !is_author_origin(specificity) { continue; }
+            if let Some(effect) = super::cascade::appearance_disabling_effect(&rules[index].important_declarations) {
+                plan.author_appearance_effect.1 = Some(effect);
+            }
         }
         let plan = Arc::new(plan);
         if let Some(previous) = self.plans.remove(matched.as_slice()) {
@@ -1051,9 +1068,9 @@ mod tests {
         rule.compiled_important.extend((0..48).map(|_| (properties::PropertyId::Height, CssValue::Initial)));
         let rules = vec![rule];
         let base = ComputedStyle::default();
-        let vars = HashMap::new();
+        let vars = crate::types::var_map::VarMap::new();
         let attrs = crate::dom::attrs::AttrMap::new();
-        let registrations = HashMap::new();
+        let registrations = crate::css::PropertyRegistrations::default();
         let context = PseudoRegistrationContext { registrations: &registrations,
             values: super::super::super::registered_properties::RegisteredValueContext::default() };
         let mut work = Vec::new();
@@ -1136,7 +1153,7 @@ mod tests {
     fn pseudo_content_facts_keep_authored_keywords_variables_rollback_and_compiled_tiers() {
         let _scope = PseudoContentScope::enter(false);
         let base = ComputedStyle::default();
-        let vars = HashMap::from([("--label".into(), "\"variable\"".into()),
+        let vars = crate::types::var_map::VarMap::from([("--label".into(), "\"variable\"".into()),
             ("--rollback".into(), "revert-layer".into())]);
         let mut attrs = crate::dom::attrs::AttrMap::new();
         attrs.insert("data-label", "attribute");
@@ -1305,8 +1322,8 @@ mod tests {
         let (expected, old_work) = run(true);
         assert_styles_equal(&actual, &expected);
         for child in &actual.children {
-            assert_eq!(child.style.width, CssLength::Px(32.0));
-            assert_eq!(child.style.height, CssLength::Px(12.0));
+            assert_eq!(child.style.box_.width, CssLength::Px(32.0));
+            assert_eq!(child.style.box_.height, CssLength::Px(12.0));
         }
         assert!(work[0] > 0 && work[1] > 0);
         assert!(old_work[0] > work[0] * 64, "source visits {work:?} / {old_work:?}");
@@ -1357,7 +1374,7 @@ mod tests {
                 let plan = cache.prepare(&sheet.rules, matched.clone());
                 assert!(!Arc::ptr_eq(&previous, &plan));
                 let base = ComputedStyle::default();
-                let vars = HashMap::from([("--scheme".into(), "dark".into())]);
+                let vars = crate::types::var_map::VarMap::from([("--scheme".into(), "dark".into())]);
                 assert_eq!(winning_color_scheme_prepared(&base, None, &sheet.rules,
                     &plan.normal, &vars, None, Some(&plan)),
                     winning_color_scheme(&base, None, &sheet.rules, &plan.normal, &vars, None));
@@ -1388,7 +1405,7 @@ mod tests {
             let plan = cache.prepare(&rules, matched.clone());
             if let Some(previous) = previous { assert!(!Arc::ptr_eq(&previous, &plan)); }
             let base = ComputedStyle::default();
-            let vars = HashMap::new();
+            let vars = crate::types::var_map::VarMap::new();
             assert_eq!(plan.has_color_scheme_sources(&rules), Some(
                 rule_color_schemes(&rules[0], false).next().is_some()));
             assert_eq!(winning_color_scheme_prepared(&base, None, &rules, &plan.normal,
@@ -1431,12 +1448,12 @@ mod tests {
             let mut output = Vec::new();
             for turn in 0..128 {
                 let mut base = ComputedStyle::default();
-                base.font_size = CssLength::Px(12.0 + (turn % 7) as f32);
-                base.font_weight = FontWeight::Value(400 + (turn % 4) * 100);
-                base.direction = if turn % 2 == 0 { Direction::LTR } else { Direction::RTL };
+                base.font.font_size = CssLength::Px(12.0 + (turn % 7) as f32);
+                base.font.font_weight = FontWeight::Value(400 + (turn % 4) * 100);
+                base.text.direction = if turn % 2 == 0 { Direction::LTR } else { Direction::RTL };
                 base.href = format!("/neutral-{turn}");
-                base.text_decoration.underline = turn % 3 == 0;
-                let vars = HashMap::from([("--parent".into(), format!("{turn}px"))]);
+                base.box_.text_decoration.underline = turn % 3 == 0;
+                let vars = crate::types::var_map::VarMap::from([("--parent".into(), format!("{turn}px"))]);
                 let attrs = crate::dom::attrs::AttrMap::new();
                 let context = PseudoRegistrationContext {
                     registrations: &sheet.registered_properties,
@@ -1444,8 +1461,8 @@ mod tests {
                         font: 12.0 + (turn % 7) as f32, root_font: 16.0,
                         width: 300.0 + turn as f32, height: 200.0,
                         query: QueryContainerSizes { width: Some(100.0 + turn as f32), ..Default::default() },
-                        axes: ViewportAxes::from(base.writing_mode),
-                        color: base.color,
+                        axes: ViewportAxes::from(base.text.writing_mode),
+                        color: base.text.color,
                     },
                 };
                 let mut matched = pseudo_matches(&sheet.rules);
@@ -1455,7 +1472,7 @@ mod tests {
                 } else {
                     build_pseudo_style_shared(&mut matched, &base, &vars, &attrs, &sheet.rules, &context)
                 }.unwrap();
-                assert_eq!(style.1.font_size, base.font_size);
+                assert_eq!(style.1.font.font_size, base.font.font_size);
                 assert_eq!(style.1.href, base.href);
                 output.push(style);
             }
@@ -1512,8 +1529,8 @@ mod tests {
                 registration.inherits = true;
             }
             let mut base = ComputedStyle::default();
-            base.font_size = CssLength::Px(15.0 + turn as f32);
-            let vars = HashMap::from([("--tone".into(), if turn % 2 == 0 { "green".into() } else { "purple".into() }),
+            base.font.font_size = CssLength::Px(15.0 + turn as f32);
+            let vars = crate::types::var_map::VarMap::from([("--tone".into(), if turn % 2 == 0 { "green".into() } else { "purple".into() }),
                 ("--space".into(), "19px".into()), ("--label".into(), format!("\"neutral-{turn}\""))]);
             let attrs = crate::dom::attrs::AttrMap::new();
             let context = PseudoRegistrationContext {
@@ -1522,8 +1539,8 @@ mod tests {
                     font: 15.0 + turn as f32, root_font: 10.0 + turn as f32,
                     width: 600.0 + turn as f32 * 100.0, height: 200.0,
                     query: QueryContainerSizes { width: Some(100.0 + turn as f32 * 20.0), ..Default::default() },
-                    axes: ViewportAxes::from(base.writing_mode),
-                    color: base.color,
+                    axes: ViewportAxes::from(base.text.writing_mode),
+                    color: base.text.color,
                 },
             };
             for retain_source in [false, true] {
@@ -1636,8 +1653,8 @@ mod tests {
         let (expected, uncached) = run(true);
         assert_styles_equal(&actual, &expected);
         for child in &actual.children {
-            assert_eq!(child.style.width, CssLength::Px(4.0));
-            assert_eq!(child.style.color, actual.style.color);
+            assert_eq!(child.style.box_.width, CssLength::Px(4.0));
+            assert_eq!(child.style.text.color, actual.style.text.color);
         }
         assert!(cached[0] > 0);
         assert_eq!(cached[1], 0);

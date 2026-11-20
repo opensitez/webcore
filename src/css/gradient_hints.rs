@@ -5,6 +5,8 @@ use crate::types::Color;
 #[derive(Clone, Copy)]
 pub(super) struct Stop {
     pub color: Color,
+    /// Present when a component is `none` (css-color-4 §12.2).
+    pub authored: Option<super::color_interpolation::AuthoredColor>,
     pub position: f32,
     pub hint: bool,
 }
@@ -50,12 +52,16 @@ pub(super) fn expand_in_space(stops: impl IntoIterator<Item = Stop>,
             } else if ratio >= 1.0 {
                 out.push((a.color, stop.position)); out.push((stop.color, stop.position));
             } else {
-                let prepared = method.prepare(a.color, stop.color);
+                let prepared = method.prepare_authored([(a.color, a.authored), (stop.color, stop.authored)]);
                 let exponent = 0.5_f32.ln() / ratio.ln();
                 let sample = |p: f32| prepared.sample_with_premultiplied(if ratio == 0.5 { p as f64 }
                     else { p.powf(exponent) as f64 });
                 let position = |p: f32| a.position + span * p;
-                segment(&sample, &position, 0.0, 1.0, a.color, stop.color, 0, &mut out);
+                // Carried components make each pair's endpoints its own, so a
+                // stop between two pairs may change color abruptly.
+                let (start, end) = (sample(0.0).0, sample(1.0).0);
+                if out.last() != Some(&(start, a.position)) { out.push((start, a.position)); }
+                segment(&sample, &position, 0.0, 1.0, start, end, 0, &mut out);
             }
         } else { out.push((stop.color, stop.position)); }
         previous = Some(stop);
@@ -141,9 +147,9 @@ mod tests {
         // Red/blue's Oklab midpoint is rgb(140, 83, 162), independently of H.
         for hint in [0.02, 0.2, 0.8, 0.98] {
             let stops = expand_in_space([
-                Stop { color: Color::rgb(255, 0, 0), position: 0.0, hint: false },
-                Stop { color: Color::TRANSPARENT, position: hint, hint: true },
-                Stop { color: Color::rgb(0, 0, 255), position: 1.0, hint: false },
+                Stop { color: Color::rgb(255, 0, 0), authored: None, position: 0.0, hint: false },
+                Stop { color: Color::TRANSPARENT, authored: None, position: hint, hint: true },
+                Stop { color: Color::rgb(0, 0, 255), authored: None, position: 1.0, hint: false },
             ], method);
             let pair = stops.windows(2).find(|pair| pair[0].1 <= hint && hint <= pair[1].1).unwrap();
             let actual = crate::types::interpolate_srgb_color(pair[0].0, pair[1].0,
@@ -164,9 +170,9 @@ mod tests {
                 (Color::rgba(255,0,0,51), Color::rgba(0,0,255,204))] {
                 for hint in [0.2_f32, 0.5, 0.8] {
                     let expanded = expand_in_space([
-                        Stop { color:first, position:0.0, hint:false },
-                        Stop { color:Color::TRANSPARENT, position:hint, hint:true },
-                        Stop { color:last, position:1.0, hint:false }], method);
+                        Stop { color:first, authored: None, position:0.0, hint:false },
+                        Stop { color:Color::TRANSPARENT, authored: None, position:hint, hint:true },
+                        Stop { color:last, authored: None, position:1.0, hint:false }], method);
                     let prepared = method.prepare(first,last);
                     for step in 1..1000 {
                         let p = step as f32 / 1000.0;
@@ -194,16 +200,19 @@ mod tests {
             let expanded = expand([
                 Stop {
                     color: first,
+                    authored: None,
                     position: 0.0,
                     hint: false,
                 },
                 Stop {
                     color: Color::TRANSPARENT,
+                    authored: None,
                     position: hint,
                     hint: true,
                 },
                 Stop {
                     color: last,
+                    authored: None,
                     position: 1.0,
                     hint: false,
                 },
@@ -251,16 +260,19 @@ mod tests {
             let stops = [
                 Stop {
                     color: Color::rgba(255, 0, 0, 255),
+                    authored: None,
                     position: 0.0,
                     hint: false,
                 },
                 Stop {
                     color: Color::TRANSPARENT,
+                    authored: None,
                     position: hint,
                     hint: true,
                 },
                 Stop {
                     color: Color::rgba(0, 0, 255, 255),
+                    authored: None,
                     position: 1.0,
                     hint: false,
                 },
@@ -291,16 +303,19 @@ mod tests {
             let stops = [
                 Stop {
                     color: Color::rgba(255, 0, 0, 255),
+                    authored: None,
                     position: 0.0,
                     hint: false,
                 },
                 Stop {
                     color: Color::TRANSPARENT,
+                    authored: None,
                     position: hint,
                     hint: true,
                 },
                 Stop {
                     color: Color::rgba(0, 0, 255, 255),
+                    authored: None,
                     position: 1.0,
                     hint: false,
                 },

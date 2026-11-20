@@ -11,7 +11,8 @@ const MAX_INHERITED_STYLE_PARENTS: usize = 256;
 struct InheritedStyleEntry {
     // Retention prevents address reuse and forces subsequent parent edits to COW.
     parent: std::sync::Arc<ComputedStyle>,
-    initial: Option<ComputedStyle>,
+    /// Boxed so map growth moves a pointer, not a whole style.
+    initial: Option<Box<ComputedStyle>>,
 }
 
 #[derive(Default)]
@@ -33,7 +34,7 @@ fn uncached_initial_style(parent: Option<&ComputedStyle>) -> ComputedStyle {
         #[cfg(test)]
         INHERITED_STYLE_INITIALIZATIONS.with(|count| count.set(count.get() + 1));
         style.inherit_from(parent);
-        style.relative_font_weight_base = Some(parent.font_weight);
+        style.relative_font_weight_base = Some(parent.font.font_weight);
     }
     style
 }
@@ -58,6 +59,12 @@ impl InheritedStyleCache {
         self.order.push_back(identity);
     }
 
+    /// The retained `Arc` of a registered parent, found by its address.
+    pub(super) fn registered_parent(&self, parent: &ComputedStyle) -> Option<&std::sync::Arc<ComputedStyle>> {
+        self.parents.get(&(parent as *const ComputedStyle as usize))
+            .map(|entry| &entry.parent).filter(|retained| std::ptr::eq(retained.as_ref(), parent))
+    }
+
     pub(super) fn initial_style(&mut self, parent: Option<&ComputedStyle>) -> ComputedStyle {
         #[cfg(test)]
         if INHERITED_STYLE_REUSE_DISABLED.with(|disabled| disabled.get()) {
@@ -70,7 +77,7 @@ impl InheritedStyleCache {
             return uncached_initial_style(Some(parent));
         };
         debug_assert!(std::ptr::eq(parent, entry.parent.as_ref()));
-        entry.initial.get_or_insert_with(|| uncached_initial_style(Some(parent))).clone()
+        entry.initial.get_or_insert_with(|| Box::new(uncached_initial_style(Some(parent)))).as_ref().clone()
     }
 }
 
@@ -467,8 +474,9 @@ pub(crate) fn copy_property_from_style(
         }
         return;
     }
+    super::forced_colors::copy_system_color(style, parent, id);
     let mask = property_defs::inherited_property_mask(id);
-    if mask != 0 {
+    if !mask.is_empty() {
         let current = style.local_inherited_properties;
         let updated = (current & !mask) | (parent.local_inherited_properties & mask);
         if current != updated {
@@ -483,33 +491,34 @@ pub(crate) fn copy_property_from_style(
             .push(LogicalDeclaration::Border(value));
         return;
     }
+    let (writing_mode, direction) = parent.logical_property_axes();
     let size = match id {
-        InlineSize => Some((LogicalSlot::InlineSize, &parent.width, &parent.height)),
-        BlockSize => Some((LogicalSlot::BlockSize, &parent.height, &parent.width)),
+        InlineSize => Some((LogicalSlot::InlineSize, &parent.box_.width, &parent.box_.height)),
+        BlockSize => Some((LogicalSlot::BlockSize, &parent.box_.height, &parent.box_.width)),
         MinInlineSize => Some((
             LogicalSlot::MinInlineSize,
-            &parent.min_width,
-            &parent.min_height,
+            &parent.box_.min_width,
+            &parent.box_.min_height,
         )),
         MinBlockSize => Some((
             LogicalSlot::MinBlockSize,
-            &parent.min_height,
-            &parent.min_width,
+            &parent.box_.min_height,
+            &parent.box_.min_width,
         )),
         MaxInlineSize => Some((
             LogicalSlot::MaxInlineSize,
-            &parent.max_width,
-            &parent.max_height,
+            &parent.box_.max_width,
+            &parent.box_.max_height,
         )),
         MaxBlockSize => Some((
             LogicalSlot::MaxBlockSize,
-            &parent.max_height,
-            &parent.max_width,
+            &parent.box_.max_height,
+            &parent.box_.max_width,
         )),
         _ => None,
     };
     if let Some((slot, horizontal, vertical)) = size {
-        let value = if inline_axis_is_horizontal(parent.writing_mode) {
+        let value = if inline_axis_is_horizontal(writing_mode) {
             horizontal
         } else {
             vertical
@@ -528,22 +537,22 @@ pub(crate) fn copy_property_from_style(
         _ => None,
     };
     if let Some(slot) = corner {
-        let (x, y) = match physical_corner(slot, parent.writing_mode, parent.direction) {
+        let (x, y) = match physical_corner(slot, writing_mode, direction) {
             LogicalCornerSlot::TopLeft => (
-                &parent.border_top_left_radius,
-                &parent.border_top_left_radius_y,
+                &parent.border.border_top_left_radius,
+                &parent.border.border_top_left_radius_y,
             ),
             LogicalCornerSlot::TopRight => (
-                &parent.border_top_right_radius,
-                &parent.border_top_right_radius_y,
+                &parent.border.border_top_right_radius,
+                &parent.border.border_top_right_radius_y,
             ),
             LogicalCornerSlot::BottomLeft => (
-                &parent.border_bottom_left_radius,
-                &parent.border_bottom_left_radius_y,
+                &parent.border.border_bottom_left_radius,
+                &parent.border.border_bottom_left_radius_y,
             ),
             LogicalCornerSlot::BottomRight => (
-                &parent.border_bottom_right_radius,
-                &parent.border_bottom_right_radius_y,
+                &parent.border.border_bottom_right_radius,
+                &parent.border.border_bottom_right_radius_y,
             ),
             _ => unreachable!("resolved corner must be physical"),
         };
@@ -553,86 +562,91 @@ pub(crate) fn copy_property_from_style(
             .push(LogicalDeclaration::Corner(slot, x.clone(), y.clone()));
         return;
     }
+    if let Some(slot) = super::overflow_clip::logical_clip_margin_slot(id) {
+        let value = super::overflow_clip::clip_margin_longhand_value(parent, id).unwrap_or("0px").to_owned();
+        style.rare_mut().logical_declarations.push(LogicalDeclaration::OverflowClipMargin(slot, value));
+        return;
+    }
     let (slot, side) = match id {
         ScrollPaddingBlockStart => (
             LogicalSlot::ScrollPaddingBlockStart,
-            block_start_side(parent.writing_mode),
+            block_start_side(writing_mode),
         ),
         ScrollPaddingBlockEnd => (
             LogicalSlot::ScrollPaddingBlockEnd,
-            opposite(block_start_side(parent.writing_mode)),
+            opposite(block_start_side(writing_mode)),
         ),
         ScrollPaddingInlineStart => (
             LogicalSlot::ScrollPaddingInlineStart,
-            inline_start_side(parent.writing_mode, parent.direction),
+            inline_start_side(writing_mode, direction),
         ),
         ScrollPaddingInlineEnd => (
             LogicalSlot::ScrollPaddingInlineEnd,
-            opposite(inline_start_side(parent.writing_mode, parent.direction)),
+            opposite(inline_start_side(writing_mode, direction)),
         ),
         ScrollMarginBlockStart => (
             LogicalSlot::ScrollMarginBlockStart,
-            block_start_side(parent.writing_mode),
+            block_start_side(writing_mode),
         ),
         ScrollMarginBlockEnd => (
             LogicalSlot::ScrollMarginBlockEnd,
-            opposite(block_start_side(parent.writing_mode)),
+            opposite(block_start_side(writing_mode)),
         ),
         ScrollMarginInlineStart => (
             LogicalSlot::ScrollMarginInlineStart,
-            inline_start_side(parent.writing_mode, parent.direction),
+            inline_start_side(writing_mode, direction),
         ),
         ScrollMarginInlineEnd => (
             LogicalSlot::ScrollMarginInlineEnd,
-            opposite(inline_start_side(parent.writing_mode, parent.direction)),
+            opposite(inline_start_side(writing_mode, direction)),
         ),
         MarginInlineStart => (
             LogicalSlot::MarginInlineStart,
-            inline_start_side(parent.writing_mode, parent.direction),
+            inline_start_side(writing_mode, direction),
         ),
         MarginInlineEnd => (
             LogicalSlot::MarginInlineEnd,
-            opposite(inline_start_side(parent.writing_mode, parent.direction)),
+            opposite(inline_start_side(writing_mode, direction)),
         ),
         MarginBlockStart => (
             LogicalSlot::MarginBlockStart,
-            block_start_side(parent.writing_mode),
+            block_start_side(writing_mode),
         ),
         MarginBlockEnd => (
             LogicalSlot::MarginBlockEnd,
-            opposite(block_start_side(parent.writing_mode)),
+            opposite(block_start_side(writing_mode)),
         ),
         PaddingInlineStart => (
             LogicalSlot::PaddingInlineStart,
-            inline_start_side(parent.writing_mode, parent.direction),
+            inline_start_side(writing_mode, direction),
         ),
         PaddingInlineEnd => (
             LogicalSlot::PaddingInlineEnd,
-            opposite(inline_start_side(parent.writing_mode, parent.direction)),
+            opposite(inline_start_side(writing_mode, direction)),
         ),
         PaddingBlockStart => (
             LogicalSlot::PaddingBlockStart,
-            block_start_side(parent.writing_mode),
+            block_start_side(writing_mode),
         ),
         PaddingBlockEnd => (
             LogicalSlot::PaddingBlockEnd,
-            opposite(block_start_side(parent.writing_mode)),
+            opposite(block_start_side(writing_mode)),
         ),
         InsetInlineStart => (
             LogicalSlot::InsetInlineStart,
-            inline_start_side(parent.writing_mode, parent.direction),
+            inline_start_side(writing_mode, direction),
         ),
         InsetInlineEnd => (
             LogicalSlot::InsetInlineEnd,
-            opposite(inline_start_side(parent.writing_mode, parent.direction)),
+            opposite(inline_start_side(writing_mode, direction)),
         ),
         InsetBlockStart => (
             LogicalSlot::InsetBlockStart,
-            block_start_side(parent.writing_mode),
+            block_start_side(writing_mode),
         ),
         InsetBlockEnd => (
             LogicalSlot::InsetBlockEnd,
-            opposite(block_start_side(parent.writing_mode)),
+            opposite(block_start_side(writing_mode)),
         ),
         _ => return copy_non_logical_property_from_style(style, parent, prop),
     };
@@ -647,25 +661,25 @@ pub(crate) fn copy_property_from_style(
         | LogicalSlot::MarginInlineEnd
         | LogicalSlot::MarginBlockStart
         | LogicalSlot::MarginBlockEnd => match side {
-            PhysicalSide::Top => &parent.margin_top,
-            PhysicalSide::Right => &parent.margin_right,
-            PhysicalSide::Bottom => &parent.margin_bottom,
-            PhysicalSide::Left => &parent.margin_left,
+            PhysicalSide::Top => &parent.spacing.margin_top,
+            PhysicalSide::Right => &parent.spacing.margin_right,
+            PhysicalSide::Bottom => &parent.spacing.margin_bottom,
+            PhysicalSide::Left => &parent.spacing.margin_left,
         },
         LogicalSlot::PaddingInlineStart
         | LogicalSlot::PaddingInlineEnd
         | LogicalSlot::PaddingBlockStart
         | LogicalSlot::PaddingBlockEnd => match side {
-            PhysicalSide::Top => &parent.padding_top,
-            PhysicalSide::Right => &parent.padding_right,
-            PhysicalSide::Bottom => &parent.padding_bottom,
-            PhysicalSide::Left => &parent.padding_left,
+            PhysicalSide::Top => &parent.spacing.padding_top,
+            PhysicalSide::Right => &parent.spacing.padding_right,
+            PhysicalSide::Bottom => &parent.spacing.padding_bottom,
+            PhysicalSide::Left => &parent.spacing.padding_left,
         },
         _ => match side {
-            PhysicalSide::Top => &parent.top,
-            PhysicalSide::Right => &parent.right,
-            PhysicalSide::Bottom => &parent.bottom,
-            PhysicalSide::Left => &parent.left,
+            PhysicalSide::Top => &parent.box_.top,
+            PhysicalSide::Right => &parent.box_.right,
+            PhysicalSide::Bottom => &parent.box_.bottom,
+            PhysicalSide::Left => &parent.box_.left,
         },
     };
     style
@@ -685,9 +699,110 @@ pub fn apply_animation_overrides(
 pub type AnimationStyleRestore = Vec<(u32, std::sync::Arc<ComputedStyle>)>;
 
 fn apply_animation_property(style: &mut ComputedStyle, prop: &str, value: &str) {
+    // css-position-4 §3.4: only a transition sample sets `overlay`; the
+    // cascade's `apply_overlay` ignores declarations.
+    if prop == "overlay" {
+        let auto = value.trim().eq_ignore_ascii_case("auto");
+        if style.effects.overlay_sample != Some(auto) { style.effects.overlay_sample = Some(auto); }
+        return;
+    }
     let ownership = style.local_inherited_properties;
     apply_property(style, prop, value);
     style.local_inherited_properties = ownership;
+}
+
+/// Applies animation samples to a style as the scoped overrides do (the
+/// ownership bits stay with declarations). The SVG painter applies an
+/// instance element's own samples with it.
+pub(crate) fn apply_animation_samples(style: &mut ComputedStyle, samples: &[(String, String)]) {
+    for (prop, value) in samples { apply_animation_property(style, prop, value); }
+}
+
+/// The paint-time scoped overrides: [`apply_animation_overrides_scoped_with_context`]
+/// plus each SVG `<use>` element's instance samples and styled shadow tree
+/// (`RareStyle::use_instance`, `svg::instance`), saved into the same
+/// restore list.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn apply_paint_animation_overrides(
+    node: &mut WebCore,
+    overrides: &HashMap<u32, Vec<(String, String)>>,
+    instance_samples: &HashMap<u32, std::sync::Arc<Vec<(u32, Vec<(String, String)>)>>>,
+    instance_trees: &HashMap<u32, std::sync::Arc<crate::svg::instance::InstanceTree>>,
+    fonts: Option<&mut cosmic_text::FontSystem>,
+    viewport: [f32; 2],
+    root_font_px: f32,
+) -> AnimationStyleRestore {
+    let mut restore = if overrides.is_empty() { AnimationStyleRestore::new() }
+        else { apply_animation_overrides_scoped_with_context(node, overrides, fonts, viewport, root_font_px) };
+    if instance_samples.is_empty() && instance_trees.is_empty() { return restore; }
+    type Samples = HashMap<u32, std::sync::Arc<Vec<(u32, Vec<(String, String)>)>>>;
+    type Trees = HashMap<u32, std::sync::Arc<crate::svg::instance::InstanceTree>>;
+    // One walk for every `<use>`.
+    fn attach(node: &mut WebCore, samples: &Samples, trees: &Trees,
+        saved: &HashSet<u32>, restore: &mut AnimationStyleRestore, left: &mut usize)
+    {
+        let own_samples = samples.get(&node.node_id);
+        let own_tree = trees.get(&node.node_id);
+        if own_samples.is_some() || own_tree.is_some() {
+            if !saved.contains(&node.node_id) { restore.push((node.node_id, node.style.clone())); }
+            std::sync::Arc::make_mut(&mut node.style).rare_mut().use_instance =
+                Some(std::sync::Arc::new(crate::svg::instance::UseInstancePaint {
+                    samples: own_samples.cloned(), tree: own_tree.cloned() }));
+            *left -= 1;
+        }
+        for child in &mut node.children {
+            if *left == 0 { return; }
+            attach(child, samples, trees, saved, restore, left);
+        }
+    }
+    let saved: HashSet<u32> = restore.iter().map(|(id, _)| *id).collect();
+    let mut left = instance_trees.len() + instance_samples.keys().filter(|id| !instance_trees.contains_key(id)).count();
+    attach(node, instance_samples, instance_trees, &saved, &mut restore, &mut left);
+    restore
+}
+
+/// web-animations-1 §side-effects: an element whose in-effect animation
+/// effect (running, paused or filling) targets a property acts as if its
+/// `will-change` named it. Done for the properties that make a backdrop
+/// root (filter-effects-2 §backdrop-root), so an opacity animation at 1 still
+/// bounds what its descendants' `backdrop-filter` samples (WPT
+/// `backdrop-filter-backdrop-root-animation-in-effect`). CSS Animations 1
+/// §2 also implies transform behavior even before a CSS effect starts.
+fn imply_will_change_for_animated_roots(style: &mut ComputedStyle, props: &[(String, String)]) {
+    const ROOT_PROPERTIES: [&str; 8] = ["opacity", "filter", "backdrop-filter", "mix-blend-mode",
+        "clip-path", "mask", "mask-image", "mask-border"];
+    let mut names: Vec<&str> = Vec::new();
+    for (prop, _) in props {
+        let hint: &str = if prop == crate::types::animation_runtime::DELAYED_TRANSFORM_HINT {
+            "transform"
+        } else if ROOT_PROPERTIES.iter().any(|root| prop.eq_ignore_ascii_case(root)) {
+            prop
+        } else {
+            continue;
+        };
+        if !names.iter().any(|name| name.eq_ignore_ascii_case(hint)) {
+            names.push(hint);
+        }
+    }
+    if names.is_empty() { return; }
+    let existing = style.effects.will_change.trim();
+    let mut all_named = true;
+    for name in &names {
+        let mut named = false;
+        property_defs::for_each_will_change_name(existing, |hint| named |= hint.eq_ignore_ascii_case(name));
+        all_named &= named;
+    }
+    if all_named { return; }
+    let mut value = if existing.is_empty() || existing.eq_ignore_ascii_case("auto") {
+        String::new()
+    } else {
+        existing.to_string()
+    };
+    for name in names {
+        if !value.is_empty() { value.push_str(", "); }
+        value.push_str(name);
+    }
+    apply_animation_property(style, "will-change", &value);
 }
 
 /// Temporarily apply animation samples on top of computed style.
@@ -716,8 +831,26 @@ pub(crate) fn animation_overrides_use_font_context(
 ) -> bool {
     overrides.values().flatten().any(|(name, _)| {
         let id = properties::resolve(name);
-        super::fill_stroke::is_property(id) || id == properties::PropertyId::BorderSpacing
+        super::fill_stroke::is_property(id) || matches!(id, properties::PropertyId::BorderSpacing
+            | properties::PropertyId::TextDecorationThickness | properties::PropertyId::TextDecoration)
     })
+}
+
+/// A sampled `list-style-type` formats its markers through the counter
+/// styles in scope, as a cascaded one does (css-lists-3 §3,
+/// css-counter-styles-3 §1; WPT css-shadow `scoped-reference-animation-001/
+/// 002`). The cascade published the base style's markers, so after the
+/// samples are applied (layout and paint) they are republished. Every node
+/// whose marker can change took the sample (directly or inherited) and is
+/// in that application's restore list.
+pub(crate) fn republish_sampled_markers(root: &mut WebCore, stylesheet: &super::Stylesheet,
+    overrides: &HashMap<u32, Vec<(String, String)>>)
+{
+    if overrides.values().flatten()
+        .any(|(property, _)| matches!(property.as_str(), "list-style-type" | "list-style"))
+    {
+        super::resolve_document_generated_content(root, stylesheet);
+    }
 }
 
 pub(crate) fn apply_animation_overrides_scoped_with_context(
@@ -769,19 +902,20 @@ fn apply_animation_overrides_scoped_impl(
         let has_inheriting_pseudo = [&parent.before_style, &parent.after_style, &parent.marker_style,
             &parent.placeholder_style, &parent.first_line_style, &parent.first_letter_style,
             &parent.file_selector_button_style].into_iter().flatten().any(|pseudo|
-                paint.iter().any(|(_, mask)| pseudo.local_inherited_properties & mask == 0));
+                paint.iter().any(|(_, mask)| pseudo.local_inherited_properties & *mask == 0));
         if !has_inheriting_pseudo { return; }
         let style = std::sync::Arc::make_mut(&mut node.style);
         for pseudo in [&mut style.before_style, &mut style.after_style, &mut style.marker_style,
             &mut style.placeholder_style, &mut style.first_line_style, &mut style.first_letter_style,
             &mut style.file_selector_button_style].into_iter().flatten()
         {
+            let pseudo = std::sync::Arc::make_mut(pseudo);
             for &(property, mask) in &paint {
                 if pseudo.local_inherited_properties & mask == 0 {
-                    copy_property_from_parent(pseudo.as_mut(), &parent, property);
+                    copy_property_from_parent(pseudo, &parent, property);
                 }
             }
-            super::apply::finalize_current_color(pseudo.as_mut());
+            super::apply::finalize_current_color(pseudo);
         }
     }
 
@@ -815,6 +949,15 @@ fn apply_animation_overrides_scoped_impl(
                         copy_property_from_parent(style, parent, prop);
                     } else { apply_animation_property(style, prop, val); }
                 }
+                // An animated font size changes the px a relative line-height
+                // inherits (CSS 2 §10.8.1).
+                let line_mask = property_defs::inherited_property_mask(properties::PropertyId::LineHeight);
+                if child.style.local_inherited_properties & line_mask == 0
+                    && inherited.iter().any(|(prop, _)| matches!(*prop, "font-size" | "font"))
+                    && parent.font.line_height.inherited_line_height(1.0).is_some()
+                {
+                    copy_property_from_parent(std::sync::Arc::make_mut(&mut child.style), parent, "line-height");
+                }
                 super::apply::finalize_current_color(std::sync::Arc::make_mut(&mut child.style));
                 propagate_pseudo_paint(child, &inherited);
                 propagate_scoped(&mut child.children, &child.style, &inherited, saved, seen);
@@ -829,19 +972,60 @@ fn apply_animation_overrides_scoped_impl(
         seen: &mut HashSet<u32>,
         context: &mut Option<&mut AnimationPaintPreparation<'_>>,
     ) {
+        // A slot's projected copy of a light child shares its original's id;
+        // the original (walked as a light child) takes the sample. Saving
+        // the copy's style first restored it onto the original.
+        if crate::types::is_projected_slot_subtree(node) { return; }
         if let Some(props) = overrides.get(&node.node_id) {
             remember(node, saved, seen);
-            for (prop, val) in props {
-                apply_animation_property(std::sync::Arc::make_mut(&mut node.style), prop, val);
+            // Names in keyframe values (`position-try-fallbacks`, anchors)
+            // belong to the keyframes' tree (css-scoping-1 §3.5; WPT
+            // css-animations `keyframes-tree-scoped-property-with-var`),
+            // taken as the tree that declared `animation-name`: the
+            // element's unstamped values are the document's, then the
+            // samples take that tree. (When the keyframes were found in an
+            // outer tree, their names still resolve from the inner tree
+            // outward.) Nothing is stamped for document animations.
+            let keyframes_scope = super::tree_scope::of(&node.style, super::tree_scope::ANIMATION_NAME);
+            if keyframes_scope != 0 {
+                super::tree_scope::settle(&mut node.style, 0);
             }
+            for (prop, val) in props {
+                if prop != crate::types::animation_runtime::DELAYED_TRANSFORM_HINT {
+                    apply_animation_property(std::sync::Arc::make_mut(&mut node.style), prop, val);
+                }
+            }
+            if keyframes_scope != 0 {
+                super::tree_scope::settle(&mut node.style, keyframes_scope);
+            }
+            imply_will_change_for_animated_roots(std::sync::Arc::make_mut(&mut node.style), props);
             super::apply::finalize_current_color(std::sync::Arc::make_mut(&mut node.style));
+            // A visited link paints its colours from its visited variant
+            // (selectors-4 §9.1), which the animation reaches too, below the
+            // variant's own `!important` declarations (css-cascade-5 §6.1;
+            // WPT css-animations `animation-important-002`).
+            if node.style.visited_style.is_some() {
+                let style = std::sync::Arc::make_mut(&mut node.style);
+                if let Some(visited) = style.visited_style.as_deref_mut() {
+                    for (prop, val) in props {
+                        if super::cascade::VISITED_SAFE_PROPERTIES.contains(&prop.as_str())
+                            && !visited.rare().important_properties.contains(&properties::resolve(prop))
+                        {
+                            apply_animation_property(visited, prop, val);
+                        }
+                    }
+                    super::apply::finalize_current_color(visited);
+                }
+            }
             if let Some(context) = context.as_deref_mut() {
                 let query = super::container::font_query_sizes(context.containers.iter().rev(),
-                    node.style.writing_mode);
+                    node.style.text.writing_mode);
                 let font_px = node.style.font_size_px(context.root_font_px, context.root_font_px);
                 super::fill_stroke::bind_owner_context(std::sync::Arc::make_mut(&mut node.style),
                     font_px, context.root_font_px, context.viewport, query);
                 super::table_spacing::bind_owner_context(std::sync::Arc::make_mut(&mut node.style),
+                    font_px, context.root_font_px, context.viewport, query);
+                super::decoration_thickness::bind_owner_context(std::sync::Arc::make_mut(&mut node.style),
                     font_px, context.root_font_px, context.viewport, query);
                 context.fonts.finalize_node(node);
             }
@@ -868,11 +1052,20 @@ fn apply_animation_overrides_scoped_impl(
             && node.style.container_type != ContainerType::Normal
         {
             context.containers.push(super::container::ContainerEntry {
-                width: node.layout.content_rect.w, height: node.layout.content_rect.h,
-                container_type: node.style.container_type, name: String::new(), style: node.style.clone(),
+                scroll_state: None,
+                width: if super::container::size_container_eligible(node) { node.layout.content_rect.w } else { f32::NAN },
+                height: node.layout.content_rect.h,
+                container_type: node.style.container_type, name: String::new(), style: node.style.clone(), attrs: node.attributes.clone(),
             });
             true
         } else { false };
+        // A shadow tree's elements paint their samples too (css-scoping-1
+        // §3.5 tree-scoped animations).
+        if let Some(shadow) = node.shadow_root.as_deref_mut() {
+            for child in &mut shadow.children {
+                walk(child, overrides, saved, seen, context);
+            }
+        }
         for child in &mut node.children {
             walk(child, overrides, saved, seen, context);
         }
@@ -891,8 +1084,14 @@ pub fn restore_animation_overrides(node: &mut WebCore, restore: AnimationStyleRe
     }
     let styles: HashMap<u32, std::sync::Arc<ComputedStyle>> = restore.into_iter().collect();
     fn walk(node: &mut WebCore, styles: &HashMap<u32, std::sync::Arc<ComputedStyle>>) {
+        if crate::types::is_projected_slot_subtree(node) { return; }
         if let Some(style) = styles.get(&node.node_id) {
             node.style = style.clone();
+        }
+        if let Some(shadow) = node.shadow_root.as_deref_mut() {
+            for child in &mut shadow.children {
+                walk(child, styles);
+            }
         }
         for child in &mut node.children {
             walk(child, styles);
@@ -911,33 +1110,82 @@ fn is_inherited_css_prop(prop: &str) -> bool {
 }
 
 pub(crate) fn sync_inherited_descendants_after_parent_style_swap(
-    children: &mut Vec<WebCore>,
+    children: &mut [WebCore],
     old_parent: &ComputedStyle,
     new_parent: &ComputedStyle,
 ) {
+    let writing_context_changed = old_parent.text.writing_mode != new_parent.text.writing_mode
+        || old_parent.child_box_writing_mode() != new_parent.child_box_writing_mode();
     for child in children {
         let old_child = (*child.style).clone();
-        {
-            let style = std::sync::Arc::make_mut(&mut child.style);
-            sync_inherited_property(style, &old_child, old_parent, new_parent, "color");
-            sync_inherited_property(style, &old_child, old_parent, new_parent, "font-size");
-            sync_inherited_property(style, &old_child, old_parent, new_parent, "font-weight");
-            sync_inherited_property(style, &old_child, old_parent, new_parent, "font-style");
-            sync_inherited_property(style, &old_child, old_parent, new_parent, "font-family");
-            sync_inherited_property(style, &old_child, old_parent, new_parent, "line-height");
-            sync_inherited_property(style, &old_child, old_parent, new_parent, "letter-spacing");
-            sync_inherited_property(style, &old_child, old_parent, new_parent, "word-spacing");
-            sync_inherited_property(style, &old_child, old_parent, new_parent, "text-indent");
-            sync_inherited_property(style, &old_child, old_parent, new_parent, "text-transform");
-            sync_inherited_property(style, &old_child, old_parent, new_parent, "visibility");
-            sync_inherited_property(style, &old_child, old_parent, new_parent, "cursor");
-        }
+        sync_inherited_style(std::sync::Arc::make_mut(&mut child.style), &old_child, old_parent, new_parent,
+            writing_context_changed, child.tag != "#text" && child.tag != "#comment");
         let new_child = child.style.clone();
-        sync_inherited_descendants_after_parent_style_swap(
-            &mut child.children,
-            &old_child,
-            &new_child,
-        );
+        if writing_context_changed && (new_child.text.writing_mode != old_child.text.writing_mode
+            || new_child.box_parent_writing_mode != old_child.box_parent_writing_mode
+            || new_child.box_.display != old_child.box_.display)
+        {
+            child.layout.layout_dirty = true;
+            child.layout.intrinsic_dirty = true;
+        }
+        sync_inherited_children_after_style_swap(child, &old_child, &new_child);
+    }
+}
+
+/// [`sync_inherited_descendants_after_parent_style_swap`] for the children
+/// of `node`, whose style swapped from `old` to `new`.
+///
+/// HTML §15.3.8: a details' slotted children inherit from its
+/// `::details-content` style, so they follow that style's swap. A hover swap
+/// keeps the pseudo styles it had; the slot style is then carried along like
+/// a child of the details.
+///
+/// A shadow host's light children inherit from their slots (css-scoping-1
+/// §3.1), and a swap never visits the shadow tree those slots are in, so the
+/// host is left cascade-dirty instead: the cascade restyles its shadow tree
+/// and then each light child under its slot (`FlatTreeParents`). Its light
+/// children never take the host's swapped values directly.
+pub(crate) fn sync_inherited_children_after_style_swap(node: &mut WebCore, old: &ComputedStyle, new: &ComputedStyle) {
+    if node.shadow_root.is_some() {
+        node.cascade_dirty = true;
+        return;
+    }
+    let slot = (node.tag == "details").then(|| old.details_content_style.clone()
+        .zip(super::details_slot::FlatTreeParents::of_details(new, &node.children))).flatten();
+    let Some((old_slot, new_slot)) = slot else {
+        sync_inherited_descendants_after_parent_style_swap(&mut node.children, old, new);
+        return;
+    };
+    let writing_context_changed = old.text.writing_mode != new.text.writing_mode
+        || old.child_box_writing_mode() != new.child_box_writing_mode();
+    let super::details_slot::FlatTreeParents::Details { style: new_slot_base, .. } = &new_slot else { return };
+    let carried = std::sync::Arc::ptr_eq(&old_slot, new_slot_base).then(|| {
+        let mut carried = (*old_slot).clone();
+        sync_inherited_style(&mut carried, &old_slot, old, new, writing_context_changed, true);
+        carried
+    });
+    let new_slot_style = carried.as_ref().unwrap_or(new_slot_base);
+    for (index, child) in node.children.iter_mut().enumerate() {
+        let (old, new) = if new_slot.slot_style(index, child).is_some() { (&*old_slot, new_slot_style) } else { (old, new) };
+        sync_inherited_descendants_after_parent_style_swap(std::slice::from_mut(child), old, new);
+    }
+}
+
+/// Carry a parent's inherited-property swap into one child style.
+fn sync_inherited_style(style: &mut ComputedStyle, old_child: &ComputedStyle, old_parent: &ComputedStyle,
+    new_parent: &ComputedStyle, writing_context_changed: bool, element: bool) {
+    for prop in ["color", "font-size", "math-depth", "math-style", "font-weight", "font-style", "font-family", "line-height",
+        "letter-spacing", "word-spacing", "text-indent", "text-transform", "visibility", "cursor"] {
+        sync_inherited_property(style, old_child, old_parent, new_parent, prop);
+    }
+    if writing_context_changed {
+        sync_inherited_property(style, old_child, old_parent, new_parent, "writing-mode");
+        if element {
+            super::cascade::finalize_box_display(style, Some(new_parent));
+        }
+    }
+    if style.text.color != old_child.text.color {
+        super::finalize_current_color(style);
     }
 }
 
@@ -960,18 +1208,26 @@ fn sync_inherited_property(
 
 fn inherited_property_same(a: &ComputedStyle, b: &ComputedStyle, prop: &str) -> bool {
     match prop {
-        "color" => a.color == b.color,
-        "font-size" => a.font_size == b.font_size,
-        "font-weight" => a.font_weight == b.font_weight,
-        "font-style" => a.font_style == b.font_style,
-        "font-family" => a.font_family == b.font_family,
-        "line-height" => a.line_height == b.line_height,
-        "letter-spacing" => a.letter_spacing == b.letter_spacing,
-        "word-spacing" => a.word_spacing == b.word_spacing,
-        "text-indent" => a.text_indent == b.text_indent,
-        "text-transform" => a.text_transform == b.text_transform,
-        "visibility" => a.visibility == b.visibility,
-        "cursor" => a.cursor == b.cursor,
+        "color" => a.text.color == b.text.color,
+        "font-size" => a.font.font_size == b.font.font_size,
+        "math-depth" => a.font.math_depth == b.font.math_depth,
+        "math-style" => a.font.math_style == b.font.math_style,
+        "font-weight" => a.font.font_weight == b.font.font_weight,
+        "font-style" => a.font.font_style == b.font.font_style,
+        "font-family" => a.font.font_family == b.font.font_family,
+        // A relative length inherits as px of the owner's font size.
+        "line-height" => a.font.line_height == b.font.line_height
+            && (a.font.font_size == b.font.font_size || a.font.line_height.inherited_line_height(1.0).is_none()),
+        "letter-spacing" => a.font.letter_spacing == b.font.letter_spacing,
+        "word-spacing" => a.font.word_spacing == b.font.word_spacing,
+        "text-indent" => a.text.text_indent == b.text.text_indent
+            && a.text.text_indent_flags == b.text.text_indent_flags,
+        "text-transform" => a.text.text_transform == b.text.text_transform
+            && a.text.text_transform_extra == b.text.text_transform_extra,
+        "visibility" => a.text.visibility == b.text.visibility
+            && a.text.visibility_collapse == b.text.visibility_collapse,
+        "cursor" => a.text.cursor == b.text.cursor,
+        "writing-mode" => a.text.writing_mode == b.text.writing_mode,
         _ => false,
     }
 }
@@ -986,6 +1242,16 @@ pub(crate) fn copy_property_from_parent(
     prop: &str,
 ) {
     copy_property_from_style(style, parent, prop);
+    super::tree_scope::keep_inherited_scope(style, properties::resolve(prop));
+    // css-writing-modes-4 §8: the root's style holds the body's writing mode
+    // as used values; `inherit` takes its computed ones.
+    if let Some((mode, direction)) = parent.rare().root_own_writing {
+        match prop {
+            "writing-mode" => crate::set_if_changed!(style.text.writing_mode, mode),
+            "direction" => crate::set_if_changed!(style.text.direction, direction),
+            _ => {}
+        }
+    }
     super::apply::note_local_inherited_property(style, properties::resolve(prop), false);
 }
 
@@ -997,137 +1263,178 @@ fn copy_non_logical_property_from_style(
     prop: &str,
 ) {
     match prop {
-        "font-size" => style.font_size = parent.font_size.clone(),
-        "font-weight" => style.font_weight = parent.font_weight,
-        "font-family" => style.font_family = parent.font_family.clone(),
-        "font-style" => style.font_style = parent.font_style,
-        "color" => style.color = parent.color,
-        "line-height" => style.line_height = parent.line_height.clone(),
-        "text-align" => style.text_align = parent.text_align,
-        "text-align-last" => (super::property_defs::get(super::properties::PropertyId::TextAlignLast).copy)(style, parent),
-        "text-decoration" => (super::property_defs::get(super::properties::PropertyId::TextDecoration).copy)(style, parent),
-        "letter-spacing" => style.letter_spacing = parent.letter_spacing.clone(),
-        "word-spacing" => style.word_spacing = parent.word_spacing.clone(),
-        "white-space" => style.white_space = parent.white_space,
-        "text-transform" => style.text_transform = parent.text_transform,
-        "direction" => style.direction = parent.direction,
-        "visibility" => style.visibility = parent.visibility,
-        "cursor" => style.cursor = parent.cursor,
-        "display" => {
-            style.display = parent.display;
-            style.normal_flow_display = None;
+        "font-size" => {
+            crate::set_if_changed!(style.font.font_size, parent.font.font_size.clone());
+            crate::set_if_changed!(style.font.font_size_keyword, parent.font.font_size_keyword);
+            style.font.font_size_math = false;
         }
-        "width" => style.width = parent.width.clone(),
-        "height" => style.height = parent.height.clone(),
-        "margin-top" => style.margin_top = parent.margin_top.clone(),
-        "margin-right" => style.margin_right = parent.margin_right.clone(),
-        "margin-bottom" => style.margin_bottom = parent.margin_bottom.clone(),
-        "margin-left" => style.margin_left = parent.margin_left.clone(),
-        "padding-top" => style.padding_top = parent.padding_top.clone(),
-        "padding-right" => style.padding_right = parent.padding_right.clone(),
-        "padding-bottom" => style.padding_bottom = parent.padding_bottom.clone(),
-        "padding-left" => style.padding_left = parent.padding_left.clone(),
-        "border-top-width" => style.border_top_width = parent.border_top_width.clone(),
-        "border-right-width" => style.border_right_width = parent.border_right_width.clone(),
-        "border-bottom-width" => style.border_bottom_width = parent.border_bottom_width.clone(),
-        "border-left-width" => style.border_left_width = parent.border_left_width.clone(),
-        "border-top-color" => style.border_top_color = parent.border_top_color,
-        "border-right-color" => style.border_right_color = parent.border_right_color,
-        "border-bottom-color" => style.border_bottom_color = parent.border_bottom_color,
-        "border-left-color" => style.border_left_color = parent.border_left_color,
+        "math-depth" => {
+            style.font.math_depth = parent.font.math_depth;
+            style.font.math_depth_specified = None;
+        }
+        "math-style" => crate::set_if_changed!(style.font.math_style, parent.font.math_style),
+        "font-weight" => crate::set_if_changed!(style.font.font_weight, parent.font.font_weight),
+        "font-family" => {
+            crate::set_if_changed!(style.font.font_family, parent.font.font_family.clone());
+            if style.font.content_locale != parent.font.content_locale { style.font.sync_family_locale(); }
+        }
+        "font-style" => crate::set_if_changed!(style.font.font_style, parent.font.font_style),
+        "color" => crate::set_if_changed!(style.text.color, parent.text.color),
+        "line-height" => {
+            let inherited = match parent.font.font_size {
+                CssLength::Px(font_px) => parent.font.line_height.inherited_line_height(font_px),
+                _ => None,
+            };
+            crate::set_if_changed!(style.font.line_height,
+                inherited.unwrap_or_else(|| parent.font.line_height.clone()));
+        }
+        "text-align" => {
+            crate::set_if_changed!(style.text.text_align, parent.text.text_align);
+            crate::set_if_changed!(style.text.text_align_legacy, parent.text.text_align_legacy);
+        }
+        "text-align-last" => (super::property_defs::get(super::properties::PropertyId::TextAlignLast).copy)(style, parent),
+        "text-decoration-skip-spaces" => (super::property_defs::get(super::properties::PropertyId::TextDecorationSkipSpaces).copy)(style, parent),
+        "text-decoration" => (super::property_defs::get(super::properties::PropertyId::TextDecoration).copy)(style, parent),
+        "letter-spacing" => crate::set_if_changed!(style.font.letter_spacing, parent.font.letter_spacing.clone()),
+        "word-spacing" => crate::set_if_changed!(style.font.word_spacing, parent.font.word_spacing.clone()),
+        "white-space" => crate::set_if_changed!(style.text.white_space, parent.text.white_space),
+        "text-transform" => {
+            crate::set_if_changed!(style.text.text_transform, parent.text.text_transform);
+            crate::set_if_changed!(style.text.text_transform_extra, parent.text.text_transform_extra)
+        }
+        "direction" => crate::set_if_changed!(style.text.direction, parent.text.direction),
+        "visibility" => {
+            // A `position-visibility`-hidden parent passes on its cascaded value.
+            crate::set_if_changed!(style.text.visibility,
+                parent.text.visibility || parent.rare().position_visibility_hidden);
+            crate::set_if_changed!(style.text.visibility_collapse, parent.text.visibility_collapse);
+        }
+        "cursor" => crate::set_if_changed!(style.text.cursor, parent.text.cursor),
+        "display" => {
+            crate::set_if_changed!(style.box_.display, parent.box_.display);
+            crate::set_if_changed!(style.box_.list_item, parent.box_.list_item);
+            crate::set_if_changed!(style.box_.block_ruby, parent.box_.block_ruby);
+            crate::set_if_changed!(style.box_.grid_lanes, parent.box_.grid_lanes);
+            crate::set_if_changed!(style.box_.ruby_part, parent.box_.ruby_part);
+            crate::css::property_defs::set_layout_name(style, parent.rare.as_deref().map_or(0, |rare| rare.layout_name));
+            style.box_.normal_flow_display = None;
+        }
+        "width" => crate::set_if_changed!(style.box_.width, parent.box_.width.clone()),
+        "height" => crate::set_if_changed!(style.box_.height, parent.box_.height.clone()),
+        "margin-top" => crate::set_if_changed!(style.spacing.margin_top, parent.spacing.margin_top.clone()),
+        "margin-right" => crate::set_if_changed!(style.spacing.margin_right, parent.spacing.margin_right.clone()),
+        "margin-bottom" => crate::set_if_changed!(style.spacing.margin_bottom, parent.spacing.margin_bottom.clone()),
+        "margin-left" => crate::set_if_changed!(style.spacing.margin_left, parent.spacing.margin_left.clone()),
+        "padding-top" => crate::set_if_changed!(style.spacing.padding_top, parent.spacing.padding_top.clone()),
+        "padding-right" => crate::set_if_changed!(style.spacing.padding_right, parent.spacing.padding_right.clone()),
+        "padding-bottom" => crate::set_if_changed!(style.spacing.padding_bottom, parent.spacing.padding_bottom.clone()),
+        "padding-left" => crate::set_if_changed!(style.spacing.padding_left, parent.spacing.padding_left.clone()),
+        "border-top-width" => crate::set_if_changed!(style.border.border_top_width, parent.border.border_top_width.clone()),
+        "border-right-width" => crate::set_if_changed!(style.border.border_right_width, parent.border.border_right_width.clone()),
+        "border-bottom-width" => crate::set_if_changed!(style.border.border_bottom_width, parent.border.border_bottom_width.clone()),
+        "border-left-width" => crate::set_if_changed!(style.border.border_left_width, parent.border.border_left_width.clone()),
+        "border-top-color" | "border-right-color" | "border-bottom-color" | "border-left-color" => {
+            let id = properties::resolve(prop);
+            (property_defs::get(id).copy)(style, parent);
+            super::apply::record_physical_box_declaration(style, id);
+        }
         "border" => {
-            style.border_top_width = parent.border_top_width.clone();
-            style.border_right_width = parent.border_right_width.clone();
-            style.border_bottom_width = parent.border_bottom_width.clone();
-            style.border_left_width = parent.border_left_width.clone();
-            style.border_top_color = parent.border_top_color;
-            style.border_right_color = parent.border_right_color;
-            style.border_bottom_color = parent.border_bottom_color;
-            style.border_left_color = parent.border_left_color;
-            style.border_top_style = parent.border_top_style;
-            style.border_right_style = parent.border_right_style;
-            style.border_bottom_style = parent.border_bottom_style;
-            style.border_left_style = parent.border_left_style;
+            crate::set_if_changed!(style.border.border_top_width, parent.border.border_top_width.clone());
+            crate::set_if_changed!(style.border.border_right_width, parent.border.border_right_width.clone());
+            crate::set_if_changed!(style.border.border_bottom_width, parent.border.border_bottom_width.clone());
+            crate::set_if_changed!(style.border.border_left_width, parent.border.border_left_width.clone());
+            crate::set_if_changed!(style.border.border_top_color, parent.border.border_top_color);
+            crate::set_if_changed!(style.border.border_right_color, parent.border.border_right_color);
+            crate::set_if_changed!(style.border.border_bottom_color, parent.border.border_bottom_color);
+            crate::set_if_changed!(style.border.border_left_color, parent.border.border_left_color);
+            crate::set_if_changed!(style.border.border_top_style, parent.border.border_top_style);
+            crate::set_if_changed!(style.border.border_right_style, parent.border.border_right_style);
+            crate::set_if_changed!(style.border.border_bottom_style, parent.border.border_bottom_style);
+            crate::set_if_changed!(style.border.border_left_style, parent.border.border_left_style);
         }
         "margin" => {
-            style.margin_top = parent.margin_top.clone();
-            style.margin_right = parent.margin_right.clone();
-            style.margin_bottom = parent.margin_bottom.clone();
-            style.margin_left = parent.margin_left.clone();
+            crate::set_if_changed!(style.spacing.margin_top, parent.spacing.margin_top.clone());
+            crate::set_if_changed!(style.spacing.margin_right, parent.spacing.margin_right.clone());
+            crate::set_if_changed!(style.spacing.margin_bottom, parent.spacing.margin_bottom.clone());
+            crate::set_if_changed!(style.spacing.margin_left, parent.spacing.margin_left.clone());
         }
         "padding" => {
-            style.padding_top = parent.padding_top.clone();
-            style.padding_right = parent.padding_right.clone();
-            style.padding_bottom = parent.padding_bottom.clone();
-            style.padding_left = parent.padding_left.clone();
+            crate::set_if_changed!(style.spacing.padding_top, parent.spacing.padding_top.clone());
+            crate::set_if_changed!(style.spacing.padding_right, parent.spacing.padding_right.clone());
+            crate::set_if_changed!(style.spacing.padding_bottom, parent.spacing.padding_bottom.clone());
+            crate::set_if_changed!(style.spacing.padding_left, parent.spacing.padding_left.clone());
         }
-        "background-color" => style.background_color = parent.background_color,
-        "background" => style.background_color = parent.background_color,
+        "background-color" => crate::set_if_changed!(style.background.background_color, parent.background.background_color),
+        "background" => crate::set_if_changed!(style.background.background_color, parent.background.background_color),
         "opacity" => (property_defs::get(super::properties::PropertyId::Opacity).copy)(style, parent),
         "overflow" => {
-            style.overflow_x = parent.overflow_x;
-            style.overflow_y = parent.overflow_y;
+            crate::set_if_changed!(style.box_.overflow_x, parent.box_.overflow_x);
+            crate::set_if_changed!(style.box_.overflow_y, parent.box_.overflow_y);
         }
         "flex" => {
-            style.flex_grow = parent.flex_grow;
-            style.flex_shrink = parent.flex_shrink;
-            style.flex_basis = parent.flex_basis.clone();
+            crate::set_if_changed!(style.layout.flex_grow, parent.layout.flex_grow);
+            crate::set_if_changed!(style.layout.flex_shrink, parent.layout.flex_shrink);
+            crate::set_if_changed!(style.layout.flex_basis, parent.layout.flex_basis.clone());
         }
         "flex-flow" => {
-            style.flex_direction = parent.flex_direction;
-            style.flex_wrap = parent.flex_wrap;
+            crate::set_if_changed!(style.layout.flex_direction, parent.layout.flex_direction);
+            crate::set_if_changed!(style.layout.flex_wrap, parent.layout.flex_wrap);
         }
-        "overflow-x" => style.overflow_x = parent.overflow_x,
-        "overflow-y" => style.overflow_y = parent.overflow_y,
-        "position" => style.position = parent.position,
-        "float" => style.float = parent.float,
-        "box-sizing" => style.box_sizing = parent.box_sizing,
-        "text-indent" => style.text_indent = parent.text_indent.clone(),
+        "overflow-x" => crate::set_if_changed!(style.box_.overflow_x, parent.box_.overflow_x),
+        "overflow-y" => crate::set_if_changed!(style.box_.overflow_y, parent.box_.overflow_y),
+        "position" => crate::set_if_changed!(style.box_.position, parent.box_.position),
+        "float" => crate::set_if_changed!(style.box_.float, parent.box_.float),
+        "box-sizing" => crate::set_if_changed!(style.box_.box_sizing, parent.box_.box_sizing),
+        "text-indent" => {
+            crate::set_if_changed!(style.text.text_indent, parent.text.text_indent.clone());
+            crate::set_if_changed!(style.text.text_indent_flags, parent.text.text_indent_flags);
+        }
         "list-style-type" => {
-            style.list_style_type = parent.list_style_type;
-            style.custom_list_style_type = parent.custom_list_style_type.clone();
+            crate::set_if_changed!(style.text.list_style_type, parent.text.list_style_type);
+            crate::set_if_changed!(style.text.custom_list_style_type, parent.text.custom_list_style_type.clone());
+            crate::set_if_changed!(style.text.counter_style_scope, parent.text.counter_style_scope);
         }
-        "vertical-align" => style.vertical_align = parent.vertical_align.clone(),
+        "vertical-align" => crate::set_if_changed!(style.box_.vertical_align, parent.box_.vertical_align.clone()),
         "text-overflow" => {
-            style.text_overflow = parent.text_overflow.clone();
+            crate::set_if_changed!(style.box_.text_overflow, parent.box_.text_overflow.clone());
         }
-        "word-break" => style.word_break = parent.word_break,
-        "overflow-wrap" => style.overflow_wrap = parent.overflow_wrap,
-        "font-stretch" => style.font_stretch = parent.font_stretch,
+        "word-break" => crate::set_if_changed!(style.text.word_break, parent.text.word_break),
+        "overflow-wrap" => crate::set_if_changed!(style.text.overflow_wrap, parent.text.overflow_wrap),
+        "font-stretch" => crate::set_if_changed!(style.font.font_stretch, parent.font.font_stretch),
         "font-variant-alternates" => {
-            style.font_variant_alternates = parent.font_variant_alternates.clone()
+            style.font.font_variant_alternates = parent.font.font_variant_alternates.clone()
         }
         "font-variant-caps" => {
-            style.small_caps = parent.small_caps;
-            style.font_variant_caps = parent.font_variant_caps.clone();
+            crate::set_if_changed!(style.font.small_caps, parent.font.small_caps);
+            crate::set_if_changed!(style.font.font_variant_caps, parent.font.font_variant_caps.clone());
         }
         "font-variant-east-asian" => {
-            style.font_variant_east_asian = parent.font_variant_east_asian.clone()
+            style.font.font_variant_east_asian = parent.font.font_variant_east_asian.clone()
         }
-        "font-variant-emoji" => style.font_variant_emoji = parent.font_variant_emoji.clone(),
+        "font-variant-emoji" => crate::set_if_changed!(style.font.font_variant_emoji, parent.font.font_variant_emoji.clone()),
         "font-variant-ligatures" => {
-            style.font_variant_ligatures = parent.font_variant_ligatures.clone()
+            style.font.font_variant_ligatures = parent.font.font_variant_ligatures.clone()
         }
-        "font-kerning" => style.font_kerning = parent.font_kerning,
-        "font-variant-numeric" => style.font_variant_numeric = parent.font_variant_numeric.clone(),
+        "font-kerning" => crate::set_if_changed!(style.font.font_kerning, parent.font.font_kerning),
+        "font-variant-numeric" => crate::set_if_changed!(style.font.font_variant_numeric, parent.font.font_variant_numeric.clone()),
         "font-variant-position" => {
-            style.font_variant_position = parent.font_variant_position.clone()
+            style.font.font_variant_position = parent.font.font_variant_position.clone()
         }
-        "font-synthesis-weight" => style.font_synthesis_weight = parent.font_synthesis_weight,
-        "font-synthesis-style" => style.font_synthesis_style = parent.font_synthesis_style,
+        "font-synthesis-weight" => crate::set_if_changed!(style.font.font_synthesis_weight, parent.font.font_synthesis_weight),
+        "font-synthesis-style" => crate::set_if_changed!(style.font.font_synthesis_style, parent.font.font_synthesis_style),
         "font-synthesis-small-caps" => {
-            style.font_synthesis_small_caps = parent.font_synthesis_small_caps
+            style.font.font_synthesis_small_caps = parent.font.font_synthesis_small_caps
         }
-        "font-synthesis-position" => style.font_synthesis_position = parent.font_synthesis_position,
+        "font-synthesis-position" => crate::set_if_changed!(style.font.font_synthesis_position, parent.font.font_synthesis_position),
         "text-shadow" => {
             style.text_shadow = parent.text_shadow.clone();
             if style.rare.is_some() || parent.rare().text_shadow_values.is_some() {
                 style.rare_mut().text_shadow_values = parent.rare().text_shadow_values.clone();
             }
         }
-        "color-scheme" => style.color_scheme = parent.color_scheme.clone(),
-        "forced-color-adjust" => style.forced_color_adjust = parent.forced_color_adjust.clone(),
-        "text-orientation" => style.text_orientation = parent.text_orientation,
+        "color-scheme" => crate::set_if_changed!(style.text.color_scheme, parent.text.color_scheme.clone()),
+        "forced-color-adjust" => crate::set_if_changed!(style.text.forced_color_adjust, parent.text.forced_color_adjust.clone()),
+        "text-orientation" => crate::set_if_changed!(style.text.text_orientation, parent.text.text_orientation),
         _ => {
             let def = property_defs::get(properties::resolve(prop));
             for &longhand in def.longhands {

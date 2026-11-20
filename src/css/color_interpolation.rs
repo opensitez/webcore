@@ -162,45 +162,165 @@ impl ColorInterpolationMethod {
     }
 
     pub(crate) fn prepare(self, first: Color, second: Color) -> PreparedColorInterpolation {
-        let coordinates = |color: Color| {
-            if let Some(space) = self.space.polar() {
-                let color = space.from_bytes(color.r, color.g, color.b);
-                return ([color.coordinates[0], color.coordinates[1], 0.0], color.hue);
-            }
-            if let Some(space) = self.space.rgb() {
-                return (space.from_linear_srgb(cs::bytes_to_linear_srgb(color.r, color.g, color.b)), None);
-            }
-            let rgb = match self.space {
-                ColorInterpolationSpace::Srgb => [color.r as f64, color.g as f64, color.b as f64],
-                // XYZ conversion and D50 adaptation are linear matrices, so
-                // premultiplied interpolation commutes with both. Keep the
-                // equivalent linear-sRGB coordinates and avoid round trips.
-                ColorInterpolationSpace::SrgbLinear
-                | ColorInterpolationSpace::DisplayP3Linear
-                | ColorInterpolationSpace::XyzD50
-                | ColorInterpolationSpace::XyzD65 => {
-                    cs::bytes_to_linear_srgb(color.r, color.g, color.b)
-                }
-                ColorInterpolationSpace::Lab => {
-                    cs::linear_srgb_to_lab(cs::bytes_to_linear_srgb(color.r, color.g, color.b))
-                }
-                ColorInterpolationSpace::Oklab => {
-                    cs::linear_srgb_to_oklab(cs::bytes_to_linear_srgb(color.r, color.g, color.b))
-                }
-                _ => unreachable!(),
+        self.prepare_authored([(first, None), (second, None)])
+    }
+
+    /// css-color-4 §12.2. An endpoint's authored missing components are
+    /// carried into this space and take the other endpoint's value; one
+    /// authored in this space keeps its exact, unclipped values, and its
+    /// specified powerless hue stays (only conversion makes it missing, §4.4.1).
+    pub(crate) fn prepare_authored(
+        self,
+        endpoints: [(Color, Option<AuthoredColor>); 2],
+    ) -> PreparedColorInterpolation {
+        let space = self.space;
+        let ends = endpoints.map(|(color, authored)| {
+            let direct = authored.filter(|authored| authored.space == space);
+            let (slots, hue) = match direct {
+                Some(authored) => (authored.slots, Some(authored.slots[2])),
+                None => self.byte_slots(color),
             };
-            (rgb, None)
-        };
-        let (a, ah) = coordinates(first);
-        let (b, bh) = coordinates(second);
+            let missing = authored.map_or([false; 4], |authored| {
+                let [a, b, c] = if authored.space == space {
+                    [authored.missing[0], authored.missing[1], authored.missing[2]]
+                } else {
+                    carried_components(authored.space.analogs(), authored.missing, space.analogs())
+                };
+                [a, b, c, authored.missing[3]]
+            });
+            let alpha = authored.and_then(|authored| authored.alpha).unwrap_or(color.a as f64);
+            (slots, hue, alpha, missing)
+        });
+        let polar = space.polar();
+        let mut slots = [ends[0].0, ends[1].0];
+        let mut hues = [ends[0].1, ends[1].1];
+        let mut alpha = [ends[0].2, ends[1].2];
+        for (end, other) in [(0, 1), (1, 0)] {
+            let (missing, other_missing) = (ends[end].3, ends[other].3);
+            for slot in 0..3 {
+                if !missing[slot] { continue; }
+                let value = (!other_missing[slot]).then_some(ends[other].0[slot]);
+                if polar.is_some() && slot == 2 {
+                    hues[end] = None;
+                } else {
+                    slots[end][slot] = value.unwrap_or(0.0);
+                }
+            }
+            if missing[3] {
+                alpha[end] = if other_missing[3] { 0.0 } else { ends[other].2 };
+            }
+        }
+        let coordinates = slots.map(|slots| space.internal_from_slots(slots));
+        // css-color-4 §12.2: a component missing from both endpoints stays
+        // missing in the result.
+        let mut missing: [bool; 4] = std::array::from_fn(|i| ends[0].3[i] && ends[1].3[i]);
+        if polar.is_some() { missing[2] = hues[0].is_none() && hues[1].is_none(); }
         PreparedColorInterpolation {
             method: self,
-            first: std::array::from_fn(|i| a[i] * first.a as f64),
-            second: std::array::from_fn(|i| b[i] * second.a as f64),
-            alpha: [first.a as f64, second.a as f64],
-            hues: [ah.or(bh).unwrap_or(0.0), bh.or(ah).unwrap_or(0.0)],
+            first: std::array::from_fn(|i| coordinates[0][i] * alpha[0]),
+            second: std::array::from_fn(|i| coordinates[1][i] * alpha[1]),
+            alpha,
+            hues: [hues[0].or(hues[1]).unwrap_or(0.0), hues[1].or(hues[0]).unwrap_or(0.0)],
+            missing,
         }
     }
+
+    /// An sRGB color's components in slot order and units, with its hue
+    /// (`None` when powerless) for polar spaces.
+    fn byte_slots(self, color: Color) -> ([f64; 3], Option<f64>) {
+        if let Some(space) = self.space.polar() {
+            let color = space.from_bytes(color.r, color.g, color.b);
+            return ([color.coordinates[0], color.coordinates[1], 0.0], color.hue);
+        }
+        if let Some(space) = self.space.rgb() {
+            return (space.from_linear_srgb(cs::bytes_to_linear_srgb(color.r, color.g, color.b)), None);
+        }
+        let linear = cs::bytes_to_linear_srgb(color.r, color.g, color.b);
+        let slots = match self.space {
+            ColorInterpolationSpace::Srgb => [color.r, color.g, color.b].map(f64::from),
+            ColorInterpolationSpace::Lab => cs::linear_srgb_to_lab(linear),
+            ColorInterpolationSpace::Oklab => cs::linear_srgb_to_oklab(linear),
+            _ => self.space.slots_from_linear(linear),
+        };
+        (slots, None)
+    }
+}
+
+impl ColorInterpolationSpace {
+    /// css-color-5 §4.1: an origin color's components in this space's slot
+    /// order and units, with missing and powerless components as zero. An
+    /// origin authored in this space keeps its exact, unclipped values.
+    pub(crate) fn origin_slots(self, color: Color, authored: Option<AuthoredColor>) -> [f64; 3] {
+        if let Some(authored) = authored.filter(|authored| authored.space == self) {
+            return std::array::from_fn(|i| if authored.missing[i] { 0.0 } else { authored.slots[i] });
+        }
+        let (mut slots, hue) = ColorInterpolationMethod { space: self, hue: HueInterpolation::Shorter }
+            .byte_slots(color);
+        if self.polar().is_some() { slots[2] = hue.unwrap_or(0.0); }
+        slots
+    }
+
+    /// css-color-4 §12.2 categories in slot order: rectangular channels, or
+    /// a polar space's two coordinates followed by its hue.
+    fn analogs(self) -> [Analog; 3] {
+        use Analog::*;
+        match self {
+            Self::Lab | Self::Oklab => [Lightness, OpponentA, OpponentB],
+            Self::Hsl => [Colorfulness, Lightness, Hue],
+            Self::Hwb => [Whiteness, Blackness, Hue],
+            Self::Lch | Self::Oklch => [Lightness, Colorfulness, Hue],
+            _ => [Red, Green, Blue],
+        }
+    }
+
+    /// Linear-light spaces interpolate as their equivalent linear sRGB, since
+    /// the matrices commute with premultiplied interpolation.
+    fn slots_from_linear(self, linear: [f64; 3]) -> [f64; 3] {
+        match self {
+            Self::XyzD50 => cs::linear_srgb_to_xyz(linear, true),
+            Self::XyzD65 => cs::linear_srgb_to_xyz(linear, false),
+            Self::DisplayP3Linear => cs::RgbSpace::DisplayP3Linear.from_linear_srgb(linear),
+            _ => linear,
+        }
+    }
+
+    /// Slot values to the coordinates premultiplied interpolation uses.
+    fn internal_from_slots(self, slots: [f64; 3]) -> [f64; 3] {
+        match self {
+            Self::XyzD50 => cs::xyz_to_linear_srgb(slots, true),
+            Self::XyzD65 => cs::xyz_to_linear_srgb(slots, false),
+            Self::DisplayP3Linear => cs::RgbSpace::DisplayP3Linear.to_linear_srgb(slots),
+            Self::Hsl | Self::Hwb | Self::Lch | Self::Oklch => [slots[0], slots[1], 0.0],
+            _ => slots,
+        }
+    }
+}
+
+/// css-color-4 §12.2 component categories.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Analog {
+    Red, Green, Blue, Lightness, Colorfulness, Hue, OpponentA, OpponentB, Whiteness, Blackness,
+}
+
+/// A color function's authored components: its space, values in that
+/// space's slot order (hue last for polar spaces) and units (sRGB in
+/// 0..255), and which of them, then alpha, were `none` (css-color-4 §4.4).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct AuthoredColor {
+    pub space: ColorInterpolationSpace,
+    pub slots: [f64; 3],
+    pub missing: [bool; 4],
+    /// The unrounded alpha in 0..255, when it parsed.
+    pub alpha: Option<f64>,
+}
+
+/// Missing analogous components carry individually. The components left
+/// without analogs form an analogous set, carried when all are missing.
+fn carried_components(source: [Analog; 3], missing: [bool; 4], target: [Analog; 3]) -> [bool; 3] {
+    let source_missing = |category| (0..3).any(|i| source[i] == category && missing[i]);
+    let unmatched: Vec<usize> = (0..3).filter(|&i| !target.contains(&source[i])).collect();
+    let set_missing = !unmatched.is_empty() && unmatched.iter().all(|&i| missing[i]);
+    target.map(|category| source_missing(category) || (set_missing && !source.contains(&category)))
 }
 
 /// Endpoint conversion and premultiplication happen once, not per sample.
@@ -210,9 +330,35 @@ pub(crate) struct PreparedColorInterpolation {
     second: [f64; 3],
     alpha: [f64; 2],
     hues: [f64; 2],
+    /// Components missing from both endpoints, then alpha.
+    missing: [bool; 4],
 }
 
 impl PreparedColorInterpolation {
+    /// css-color-5 §3: the mixed color in the interpolation space itself,
+    /// unrounded and not gamut mapped, as `color-mix()` computes it. Weights
+    /// are already normalized; `alpha_multiplier` scales only the alpha.
+    pub(crate) fn mixed_authored(&self, first_weight: f64, second_weight: f64, alpha_multiplier: f64)
+        -> AuthoredColor {
+        let space = self.method.space;
+        let alpha = self.alpha[0] * first_weight + self.alpha[1] * second_weight;
+        let internal = std::array::from_fn::<_, 3, _>(|i| if alpha > 0.0 {
+            (self.first[i] * first_weight + self.second[i] * second_weight) / alpha
+        } else { 0.0 });
+        let mut slots = match space {
+            ColorInterpolationSpace::XyzD50 | ColorInterpolationSpace::XyzD65
+            | ColorInterpolationSpace::DisplayP3Linear => space.slots_from_linear(internal),
+            _ => internal,
+        };
+        if space.polar().is_some() {
+            slots[2] = self.method.hue.interpolate(self.hues[0], self.hues[1], second_weight);
+        }
+        for (slot, missing) in slots.iter_mut().zip(self.missing) {
+            if missing { *slot = 0.0; }
+        }
+        AuthoredColor { space, slots, missing: self.missing, alpha: Some(alpha * alpha_multiplier) }
+    }
+
     #[cfg(test)]
     pub(crate) fn sample(&self, progress: f64, alpha_multiplier: f64) -> Color {
         self.sample_weights(1.0 - progress, progress, alpha_multiplier)

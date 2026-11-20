@@ -10,6 +10,7 @@
 
 #![allow(unused_imports)]
 use super::*;
+use super::view_transition::{INACTIVE_SELECTOR_STATE, ViewTransitionSelectorState};
 use crate::css::cascade::{MatchMap, MatchSets, RuleMatchDiagnostics, match_rules, match_rules_with_diagnostics};
 use crate::types::*;
 use rayon::prelude::*;
@@ -136,8 +137,12 @@ unsafe impl Sync for MatchSiblingNodes<'_> {}
 /// and a matcher without one silently answers false.
 struct CascadeWorkItem<'a> {
     node: MatchNode<'a>,
-    ancestors: Vec<AncestorInfo>,
-    ancestor_nodes: Vec<MatchNode<'a>>,
+    /// Shared by every element child of one parent.
+    ancestors: std::sync::Arc<Vec<AncestorInfo>>,
+    /// Equals `AncestorBloom::from_ancestors(&ancestors)`, built one level at a
+    /// time during the flatten.
+    ancestor_bloom: crate::css::matching::AncestorBloom,
+    ancestor_nodes: std::sync::Arc<Vec<MatchNode<'a>>>,
     child_index: usize,
     sibling_count: usize,
     type_child_index: usize,
@@ -151,6 +156,9 @@ struct CascadeWorkItem<'a> {
     sibling_nodes: std::sync::Arc<MatchSiblingNodes<'a>>,
     raw_child_index: usize,
     sharing_candidate_admission: std::sync::atomic::AtomicU8,
+    /// Index of the work item whose match results this one takes in the
+    /// current pass; its own index when it matches itself.
+    match_leader: std::sync::atomic::AtomicU32,
     #[cfg(test)]
     candidate_collections: std::sync::atomic::AtomicUsize,
 }
@@ -175,6 +183,10 @@ impl PreparedChildRow {
             && self.element_count == self.siblings.len() && self.child_ids.len() == children.len()
             && self.sharing_candidate_admission.len() == self.count
             && self.child_ids.iter().zip(children).all(|(id, child)| *id != 0 && *id == child.node_id)
+            && self.siblings.iter().zip(children.iter().filter(|child| child.is_element()))
+                .all(|(previous, current)| previous.tag == current.tag
+                    && (std::sync::Arc::ptr_eq(&previous.namespaces, &current.namespaces)
+                        || previous.namespaces == current.namespaces))
     }
 }
 
@@ -232,8 +244,9 @@ impl ProbeCandidateFilter<'_> {
 // Plan against this immutable borrow before allocating selector contexts.
 // Context for retained subjects still comes from the complete sibling row.
 fn plan_probe_traversal(node: &WebCore, depth: usize, match_nodes: Option<&HashSet<u32>>, filter: &mut ProbeCandidateFilter<'_>, plan: &mut ProbeTraversal, tree_view: crate::css::matching::SelectorTreeView) -> bool {
-    if depth >= MAX_CASCADE_DEPTH || !node.is_element()
-        || matches!(node.tag.as_str(), "::before" | "::after") {
+    if depth >= crate::layout::stack_guard::max_tree_depth() || !node.is_element()
+        || matches!(node.tag.as_str(), "::before" | "::after")
+        || !crate::layout::stack_guard::debug_stack_has_room() {
         return false;
     }
     let own = node.node_id != 0
@@ -297,7 +310,7 @@ fn flatten_local_probe<'a>(
     let affected = filter.subjects_filter.unwrap().affected_nodes;
     let mut pending = vec![(root, 0)];
     while let Some((node, depth)) = pending.pop() {
-        if depth >= MAX_CASCADE_DEPTH || !node.is_element()
+        if depth >= crate::layout::stack_guard::max_tree_depth() || !node.is_element()
             || matches!(node.tag.as_str(), "::before" | "::after") {
             continue;
         }
@@ -312,11 +325,13 @@ fn flatten_local_probe<'a>(
             } else { false };
             if eligible {
                 out.push(CascadeWorkItem {
-                    node: MatchNode(node), ancestors: Vec::new(), ancestor_nodes: Vec::new(),
+                    node: MatchNode(node), ancestors: Default::default(),
+                    ancestor_bloom: crate::css::matching::AncestorBloom::new(), ancestor_nodes: Default::default(),
                     child_index: 0, sibling_count: 1, type_child_index: 0, type_sibling_count: 1,
                     siblings: siblings.clone(), sibling_pos: 0,
                     sibling_nodes: sibling_nodes.clone(), raw_child_index: 0,
                     sharing_candidate_admission: std::sync::atomic::AtomicU8::new(0),
+                    match_leader: std::sync::atomic::AtomicU32::new(u32::MAX),
                     #[cfg(test)]
                     candidate_collections: std::sync::atomic::AtomicUsize::new(0),
                 });
@@ -326,12 +341,23 @@ fn flatten_local_probe<'a>(
     }
 }
 
+/// One parent's ancestor chain, shared by its children's work items.
+#[derive(Default)]
+struct AncestorSnapshot<'a> {
+    ancestors: std::sync::Arc<Vec<AncestorInfo>>,
+    nodes: std::sync::Arc<Vec<MatchNode<'a>>>,
+}
+
 /// Pass 1: flatten the DOM tree into a work list.
 /// Each element gets its ancestor chain snapshot (needed for descendant selectors).
+/// `ancestor_bloom` holds the keys of `ancestors`; each level passes its
+/// children a copy extended by the keys of the `AncestorInfo` it pushes.
 fn flatten_tree_for_cascade<'a, const CANCELLABLE: bool>(
     node: &'a crate::types::WebCore,
     ancestors: &mut Vec<AncestorInfo>,
+    ancestor_bloom: &crate::css::matching::AncestorBloom,
     ancestor_nodes: &mut Vec<MatchNode<'a>>,
+    snapshot: &AncestorSnapshot<'a>,
     child_index: usize,
     sibling_count: usize,
     type_child_index: usize,
@@ -349,11 +375,15 @@ fn flatten_tree_for_cascade<'a, const CANCELLABLE: bool>(
 ) -> Result<(), CascadeCancelled> {
     cancellation.flatten_checkpoint::<CANCELLABLE>()?;
     let children = tree_view.child_row(node);
-    if ancestors.len() >= MAX_CASCADE_DEPTH {
+    // The shared depth limit; debug builds also stop when the stack runs
+    // low (unoptimised frames here are about 3.7 KB a level).
+    if ancestors.len() >= crate::layout::stack_guard::max_tree_depth()
+        || !crate::layout::stack_guard::debug_stack_has_room()
+    {
         return Ok(());
     }
     // Non-elements and pseudo-elements never match a selector.
-    if !node.is_element() || node.tag == "::before" || node.tag == "::after" {
+    if !node.is_element() || node.tag == "::before" || node.tag == "::after" || node.tag == "::first-letter" {
         return Ok(());
     }
     if candidate_filter.as_ref().and_then(|filter| filter.traversal.as_ref())
@@ -374,8 +404,9 @@ fn flatten_tree_for_cascade<'a, const CANCELLABLE: bool>(
         // siblings of candidates, including scoped and relational selectors.
         if eligible { out.push(CascadeWorkItem {
             node: MatchNode(node),
-            ancestors: ancestors.clone(),
-            ancestor_nodes: ancestor_nodes.clone(),
+            ancestors: snapshot.ancestors.clone(),
+            ancestor_bloom: ancestor_bloom.clone(),
+            ancestor_nodes: snapshot.nodes.clone(),
             child_index,
             sibling_count,
             type_child_index,
@@ -385,6 +416,7 @@ fn flatten_tree_for_cascade<'a, const CANCELLABLE: bool>(
             sibling_nodes: sibling_nodes.clone(),
             raw_child_index,
             sharing_candidate_admission: std::sync::atomic::AtomicU8::new(0),
+            match_leader: std::sync::atomic::AtomicU32::new(u32::MAX),
             #[cfg(test)]
             candidate_collections: std::sync::atomic::AtomicUsize::new(0),
         }); }
@@ -400,8 +432,9 @@ fn flatten_tree_for_cascade<'a, const CANCELLABLE: bool>(
     }
 
     let ancestry_only = candidate_filter.as_ref().is_some_and(|filter| filter.ancestry_only);
-    ancestors.push(AncestorInfo {
+    ancestors.push(AncestorInfo { shadow_host: false, focus_host: false,
         tag: node.tag.clone(),
+        namespaces: node.namespaces.clone(),
         attributes: std::sync::Arc::new(node.attributes.clone()),
         auto_direction: super::matching::auto_direction_in_view(node, tree_view),
         child_index,
@@ -414,6 +447,11 @@ fn flatten_tree_for_cascade<'a, const CANCELLABLE: bool>(
             else { super::matching::ancestor_sibling_fallback(siblings, child_index, &siblings[..sibling_pos]) },
     });
     ancestor_nodes.push(MatchNode(node));
+    let child_snapshot = AncestorSnapshot {
+        ancestors: std::sync::Arc::new(ancestors.clone()), nodes: std::sync::Arc::new(ancestor_nodes.clone()),
+    };
+    let mut child_bloom = ancestor_bloom.clone();
+    child_bloom.add_ancestor(&node.attributes);
 
     // This proof excludes sibling/positional/relational/scope selectors.
     // Keep real ancestry and element positions, but avoid constructing type
@@ -423,7 +461,7 @@ fn flatten_tree_for_cascade<'a, const CANCELLABLE: bool>(
         let mut position = 0;
         for child in children.iter() {
             if !child.is_element() { continue; }
-            flatten_tree_for_cascade::<CANCELLABLE>(child, ancestors, ancestor_nodes, position, count, 0, 1, siblings, 0, sibling_nodes, 0, out, match_nodes, candidate_filter.as_deref_mut(), cancellation, tree_view, cursor_rows.as_deref_mut())?;
+            flatten_tree_for_cascade::<CANCELLABLE>(child, ancestors, &child_bloom, ancestor_nodes, &child_snapshot, position, count, 0, 1, siblings, 0, sibling_nodes, 0, out, match_nodes, candidate_filter.as_deref_mut(), cancellation, tree_view, cursor_rows.as_deref_mut())?;
             position += 1;
         }
         ancestors.pop();
@@ -434,17 +472,17 @@ fn flatten_tree_for_cascade<'a, const CANCELLABLE: bool>(
     let n_children = children.len();
     if n_children > 0 {
         let child_tags = collect_preparation::<CANCELLABLE, _, _>(children.iter(),
-            cancellation, |c| sibling_type_tag(&c.tag))?;
-        let mut type_running: HashMap<&str, usize> = HashMap::new();
+            cancellation, |c| super::matching::expanded_name_key(&c.namespaces, &c.tag))?;
+        let mut type_running = HashMap::new();
         let type_counts = collect_preparation::<CANCELLABLE, _, _>(child_tags.iter(), cancellation,
             |tag| {
-                let slot = type_running.entry(tag.as_ref()).or_insert(0);
+                let slot = type_running.entry(tag).or_insert(0);
                 let idx = *slot;
                 *slot += 1;
                 idx
             })?;
         let type_totals = collect_preparation::<CANCELLABLE, _, _>(child_tags.iter(), cancellation,
-            |tag| *type_running.get(tag.as_ref()).unwrap_or(&0))?;
+            |tag| *type_running.get(tag).unwrap_or(&0))?;
         let n_elem_children = children.iter().filter(|c| c.is_element()).count();
         let mut elem_pos = 0usize;
         let elem_indices = collect_preparation::<CANCELLABLE, _, _>(children.iter(), cancellation,
@@ -472,7 +510,7 @@ fn flatten_tree_for_cascade<'a, const CANCELLABLE: bool>(
             } else {
                 (elem_indices[i], n_elem_children)
             };
-            flatten_tree_for_cascade::<CANCELLABLE>(child, ancestors, ancestor_nodes, ci, ns, type_counts[i], type_totals[i], &child_siblings, elem_indices[i], &child_nodes, i, out, match_nodes, candidate_filter.as_deref_mut(), cancellation, tree_view, cursor_rows.as_deref_mut())?;
+            flatten_tree_for_cascade::<CANCELLABLE>(child, ancestors, &child_bloom, ancestor_nodes, &child_snapshot, ci, ns, type_counts[i], type_totals[i], &child_siblings, elem_indices[i], &child_nodes, i, out, match_nodes, candidate_filter.as_deref_mut(), cancellation, tree_view, cursor_rows.as_deref_mut())?;
         }
         // Cursor application changes styles, not this row's authored identities.
         // Keep only owned metadata; zero-ID rows retain canonical reconstruction.
@@ -549,27 +587,40 @@ pub fn apply_cascade_parallel_with_active(
     target_id: u32,
     document_url: &str,
 ) {
+    apply_cascade_parallel_with_document_state(root, stylesheet, parent_style, root_font_px,
+        vw, vh, focused_box, keyboard_focus, hover_chain, focus_within_chain, active_chain,
+        target_id, document_url, &INACTIVE_SELECTOR_STATE);
+}
+
+pub(super) fn apply_cascade_parallel_with_document_state(
+    root: &mut crate::types::WebCore,
+    stylesheet: &Stylesheet,
+    parent_style: Option<&ComputedStyle>,
+    root_font_px: f32,
+    vw: f32,
+    vh: f32,
+    focused_box: u32,
+    keyboard_focus: bool,
+    hover_chain: &std::collections::HashSet<u32>,
+    focus_within_chain: &std::collections::HashSet<u32>,
+    active_chain: &std::collections::HashSet<u32>,
+    target_id: u32,
+    document_url: &str,
+    view_transition_state: &ViewTransitionSelectorState,
+) {
     // The work items borrow `root`, so passes 1 and 2 are scoped: the immutable
     // borrow has to end before pass 3 takes the tree mutably.
-    let mut match_map = match_tree_with_ancestor_nodes(
-        root,
-        stylesheet,
-        vw,
-        vh,
-        focused_box,
-        keyboard_focus,
-        hover_chain,
-        focus_within_chain,
-        active_chain,
-        target_id,
-        document_url,
-    );
+    let mut match_map = prepare_cascade_match(root, stylesheet, vw, vh, None, false)
+        .with_view_transition_state(view_transition_state)
+        .matches(focused_box, keyboard_focus, hover_chain, focus_within_chain,
+            active_chain, target_id, document_url);
 
     let _apply_profile = crate::profile::span(crate::profile::Phase::CascadeApply);
     let mut ancestors: Vec<AncestorInfo> = Vec::new();
     let mut candidates_buf: Vec<usize> = Vec::new();
     let mut counters = crate::css::cascade::CounterState::default();
     let mut share_cache = crate::css::cascade::ShareCache::new();
+    share_cache.view_transition_state = view_transition_state.clone();
     apply_cascade_inner(
         root,
         stylesheet,
@@ -597,7 +648,7 @@ pub fn apply_cascade_parallel_with_active(
         &[],
         &[],
         &mut share_cache,
-        Some(&mut match_map),
+        Some(&mut match_map), None,
     );
     crate::css::cascade::resolve_document_generated_content(root, stylesheet);
 }
@@ -652,13 +703,20 @@ pub(crate) fn match_tree_with_ancestor_nodes_filtered(
             active_chain, target_id, document_url)
 }
 
+/// Largest run of subjects one rayon job matches.
+const MAX_MATCH_BATCH: usize = 64;
+
 pub(crate) struct PreparedCascadeMatch<'a> {
+    view_transition_state: ViewTransitionSelectorState,
     tree_view: crate::css::matching::SelectorTreeView,
     work_items: Vec<CascadeWorkItem<'a>>,
     stylesheet: &'a Stylesheet,
     // Filtered results are delta-only, not complete cascade application maps.
     subjects_filter: Option<&'a ProbeSubjectFilter<'a>>,
     media_matches: Vec<bool>,
+    rule_gates: Vec<crate::css::cascade::RuleGate>,
+    /// Per work item, its match-equivalence key (`u32::MAX`: matches alone).
+    equivalence_keys: Vec<u32>,
     vw: f32,
     vh: f32,
     cursor_rows: Option<HashMap<u32, PreparedChildRow>>,
@@ -749,24 +807,197 @@ fn prepare_cascade_probe_impl<'a, const CANCELLABLE: bool>(
             plan_probe_traversal(root, 0, match_nodes, filter, &mut plan, tree_view);
             filter.traversal = Some(plan);
         }
-        flatten_tree_for_cascade::<CANCELLABLE>(root, &mut ancestors, &mut ancestor_nodes, 0, 1, 0, 1, &no_siblings, 0, &no_sibling_nodes, 0, &mut work_items, match_nodes, candidate_filter.as_mut(), cancellation, tree_view, cursor_rows.as_mut())?;
+        flatten_tree_for_cascade::<CANCELLABLE>(root, &mut ancestors, &crate::css::matching::AncestorBloom::new(), &mut ancestor_nodes, &AncestorSnapshot::default(), 0, 1, 0, 1, &no_siblings, 0, &no_sibling_nodes, 0, &mut work_items, match_nodes, candidate_filter.as_mut(), cancellation, tree_view, cursor_rows.as_mut())?;
     }
     if let Some(filter) = &candidate_filter {
         crate::profile::record_count(crate::profile::Phase::CascadeProbeSubjects, filter.subjects);
         crate::profile::record_count(crate::profile::Phase::CascadeProbePrunedSubjects, filter.pruned);
     }
 
-    let mut media_cache = HashMap::new();
+    let mut media = super::stylesheet::RuleMediaMatches::new(stylesheet, vw, vh);
     let media_matches = collect_preparation::<CANCELLABLE, _, _>(stylesheet.rules.iter(), cancellation,
-        |rule| {
-            let condition = &rule.media_condition;
-            condition.is_empty()
-                || *media_cache
-                    .entry(condition)
-                    .or_insert_with(|| stylesheet.media_matches(condition, vw, vh))
-        })?;
+        |rule| media.rule(rule))?;
+    // A full pass sees the whole tree, so a rule testing `id`/`class` values
+    // no element holds is refused; a partial pass cannot tell.
+    let tree_values = (match_nodes.is_none()
+        && crate::css::matching::TreeAttributeValues::read_by(&stylesheet.rules))
+        .then(|| crate::css::matching::TreeAttributeValues::collect(root));
+    let rule_gates = collect_preparation::<CANCELLABLE, _, _>(stylesheet.rules.iter().zip(&media_matches), cancellation,
+        |(rule, &media)| crate::css::cascade::RuleGate::new(rule, media, tree_values.as_ref()))?;
     cancellation.check::<CANCELLABLE>()?;
-    Ok(PreparedCascadeMatch { tree_view, work_items, stylesheet, subjects_filter, media_matches, vw, vh, cursor_rows })
+    let equivalence_keys = match_equivalence_keys(stylesheet, &rule_gates, &work_items);
+    Ok(PreparedCascadeMatch { view_transition_state: ViewTransitionSelectorState::default(), tree_view, work_items, stylesheet, subjects_filter, media_matches, rule_gates,
+        equivalence_keys, vw, vh, cursor_rows })
+}
+
+/// True when matching a rule can read more of an element than its tag, its
+/// namespace, the attributes selectors name, its ancestors' same facts, the
+/// hover/active/focus/link state and top-layer membership: position,
+/// siblings, descendants, scope roots, slots, parts and every other
+/// pseudo-class or pseudo-element. Top-layer elements match alone, so
+/// `:modal`, `:popover-open`, `:fullscreen`, `:open` and `:closed` read only
+/// the `open` attribute on every element that shares. `:disabled` and
+/// `:enabled` read the `disabled` attribute of the element and its fieldsets,
+/// plus whether an ancestor `legend` is its fieldset's first; legends match
+/// alone. `:host` reads only the tree context, and a vendor-prefixed
+/// pseudo-class never matches.
+fn rule_reads_beyond_equivalence_key(rule: &crate::css::rule::CssRule) -> bool {
+    fn selector(selector: &crate::css::CssSelector) -> bool { selector.parts.iter().any(part) }
+    fn part(part: &crate::css::SelectorPart) -> bool {
+        use crate::css::SelectorPart;
+        match part {
+            SelectorPart::Tag(_) | SelectorPart::Universal | SelectorPart::Namespace(_) | SelectorPart::Id(_)
+                | SelectorPart::Class(_) | SelectorPart::Attribute { .. } => false,
+            SelectorPart::Combinator(combinator) => !matches!(combinator,
+                crate::css::Combinator::Descendant | crate::css::Combinator::Child),
+            SelectorPart::Not(inner) => selector(inner),
+            SelectorPart::Is(list) | SelectorPart::Where(list) => list.iter().any(selector),
+            SelectorPart::PseudoClass(name) => !matches!(name.as_str(), "hover" | "active" | "visited" | "link"
+                | "any-link" | "root" | "focus" | "focus-visible" | "focus-within" | "modal" | "popover-open" | "fullscreen"
+                | "open" | "closed" | "disabled" | "enabled" | "host") && !name.starts_with('-'),
+            SelectorPart::PseudoElement(name) => !matches!(name.as_str(), "before" | "after" | "marker"
+                | "placeholder" | "selection" | "first-line" | "first-letter" | "backdrop"),
+            _ => true,
+        }
+    }
+    rule.is_slotted || rule.part_names.is_some() || !rule.scopes.is_empty() || rule.scope_selector.is_some()
+        || rule.selectors.iter().any(selector)
+}
+
+/// Whether some selector of `rule` has a subject compound whose class, id and
+/// attribute selectors hold on `node`. Elements with one equivalence key agree
+/// on every attribute a selector reads, so one evaluation serves the key.
+pub(crate) fn subject_may_match(rule: &crate::css::rule::CssRule, node: &WebCore) -> bool {
+    use crate::css::SelectorPart;
+    if rule.is_slotted || rule.part_names.is_some() || !rule.scopes.is_empty() || rule.scope_selector.is_some() {
+        return true;
+    }
+    let none = HashSet::new();
+    let ctx = crate::css::matching::MatchContext {
+        focused_box: 0, keyboard_focus: false, type_child_index: 0, type_sibling_count: 1, html_box: Some(node),
+        namespaces: Some(&node.namespaces), ancestor_nodes: &[], hover_chain: &none, focus_within_chain: &none,
+        active_chain: &none, element_id: node.node_id, scope_root_id: 0, anonymous_scope_anchor: None,
+        target_id: 0, document_url: "", prev_siblings: &[], siblings: &[], next_siblings: &[],
+        next_sibling_nodes: &[],
+    };
+    rule.selectors.iter().any(|selector| {
+        let subject = selector.parts.iter().rposition(|part| matches!(part, SelectorPart::Combinator(_)))
+            .map_or(0, |combinator| combinator + 1);
+        selector.parts[subject..].iter().all(|part|
+            !matches!(part, SelectorPart::Class(_) | SelectorPart::Id(_) | SelectorPart::Attribute { .. })
+                || crate::css::matching::matches_part_with_context(part, &node.tag, &node.attributes, 0, 1, &[], &ctx))
+    })
+}
+
+/// Lower-case attribute names any selector of the sheet names, plus the
+/// attributes `#id`, `.class`, `:link`, `:open` and `:disabled` read.
+fn attributes_read_by_selectors(stylesheet: &Stylesheet) -> HashSet<String> {
+    fn collect(part: &crate::css::SelectorPart, names: &mut HashSet<String>) {
+        use crate::css::SelectorPart;
+        match part {
+            SelectorPart::Attribute { name, .. } => { names.insert(name.to_ascii_lowercase()); }
+            SelectorPart::Not(selector) => selector.parts.iter().for_each(|part| collect(part, names)),
+            SelectorPart::Is(list) | SelectorPart::Where(list) | SelectorPart::Has(list)
+                | SelectorPart::NthFiltered { selectors: list, .. } =>
+                list.iter().for_each(|selector| selector.parts.iter().for_each(|part| collect(part, names))),
+            _ => {}
+        }
+    }
+    let mut names: HashSet<String> = ["id", "class", "href", "open", "disabled"].into_iter().map(String::from).collect();
+    for rule in &stylesheet.rules {
+        for selector in rule.selectors.iter().chain(&rule.scope_selector) {
+            selector.parts.iter().for_each(|part| collect(part, &mut names));
+        }
+    }
+    names
+}
+
+fn read_attributes<'n>(node: &'n WebCore, read: &'n HashSet<String>) -> impl Iterator<Item = (&'n String, &'n String)> + 'n {
+    node.attributes.iter().filter(move |(name, _)| if name.bytes().any(|byte| byte.is_ascii_uppercase()) {
+        read.contains(&name.to_ascii_lowercase())
+    } else { read.contains(name.as_str()) })
+}
+
+fn same_equivalence_key(a: &WebCore, b: &WebCore, read: &HashSet<String>) -> bool {
+    a.tag == b.tag && a.namespaces.namespace_uri() == b.namespaces.namespace_uri()
+        && a.namespaces.local_name(&a.tag) == b.namespaces.local_name(&b.tag)
+        && read_attributes(a, read).count() == read_attributes(b, read).count()
+        && read_attributes(a, read).all(|(name, value)| b.attributes.get(name) == Some(value))
+}
+
+/// Per work item, an id shared exactly by the elements whose own matching
+/// inputs are equal: tag, namespace and selector-read attributes, with no
+/// admitted candidate rule that reads beyond them. A rule its gate rejects
+/// cannot match whatever it reads, and elements under equivalent parents have
+/// equal ancestor blooms, so only gate-admitted rules count. `u32::MAX` for
+/// elements that match alone. Whether two elements share results also needs
+/// equivalent parents and no element state, decided per pass in
+/// `assign_match_leaders`.
+fn match_equivalence_keys(stylesheet: &Stylesheet, rule_gates: &[crate::css::cascade::RuleGate],
+    work_items: &[CascadeWorkItem<'_>]) -> Vec<u32>
+{
+    use std::hash::{Hash, Hasher};
+    let beyond: Vec<bool> = stylesheet.rules.iter().map(rule_reads_beyond_equivalence_key).collect();
+    let read = attributes_read_by_selectors(stylesheet);
+    let mut representatives: HashMap<u64, Vec<(usize, u32, Box<[usize]>)>, crate::layout::fast_hash::FastBuildHasher>
+        = HashMap::default();
+    let mut candidates = Vec::new();
+    let mut next = 0u32;
+    work_items.iter().enumerate().map(|(index, item)| {
+        let node = item.node.0;
+        if !node.is_element() || node.node_id == 0 || node.namespaces.has_namespaced_attributes()
+            || node.shadow_root.is_some() || node.top_layer_kind.is_some() || node.tag == "legend"
+            || crate::types::slots::is_projected_slot_subtree(node)
+        {
+            return u32::MAX;
+        }
+        let mut hasher = crate::layout::fast_hash::FastHasher::default();
+        node.tag.hash(&mut hasher);
+        let attributes = read_attributes(node, &read).fold(0u64, |sum, (name, value)| {
+            let mut hasher = crate::layout::fast_hash::FastHasher::default();
+            (name, value).hash(&mut hasher);
+            sum.wrapping_add(hasher.finish())
+        });
+        attributes.hash(&mut hasher);
+        let bucket = representatives.entry(hasher.finish()).or_default();
+        let position = bucket.iter().position(|(representative, _, _)|
+            same_equivalence_key(work_items[*representative].node.0, node, &read));
+        let (key, sensitive) = match position {
+            Some(position) => (bucket[position].1, &bucket[position].2),
+            None => {
+                let class = node.attributes.get("class").map(String::as_str).unwrap_or("");
+                stylesheet.candidate_rules_with_attributes(&node.tag, node.attributes.get("id").map(String::as_str),
+                    class.split_ascii_whitespace(), node.attributes.keys(), &mut candidates);
+                next += 1;
+                bucket.push((index, next, candidates.iter().copied()
+                    .filter(|&rule| beyond[rule] && subject_may_match(&stylesheet.rules[rule], node)).collect()));
+                let last = bucket.last().unwrap();
+                (last.1, &last.2)
+            }
+        };
+        if sensitive.is_empty() { return key; }
+        let attributes = crate::css::matching::element_attribute_mask(&node.attributes, &node.namespaces);
+        let classes = crate::css::matching::element_class_atoms(node);
+        let admits = |rule: usize| rule_gates.get(rule)
+            .is_none_or(|gate| gate.admits(&item.ancestor_bloom, attributes, u8::MAX, classes));
+        #[cfg(test)]
+        MATCH_EQUIVALENCE_BLAME.with_borrow_mut(|blame| if let Some(blame) = blame {
+            for &rule in sensitive.iter().filter(|&&rule| admits(rule)) { *blame.entry(rule).or_default() += 1; }
+        });
+        if sensitive.iter().any(|&rule| admits(rule)) { u32::MAX } else { key }
+    }).collect()
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(crate) static MATCH_EQUIVALENCE_OFF: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    pub(crate) static MATCH_EQUIVALENCE_FOLLOWERS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// Groups elements by their own key alone: a deliberately unsound sharing
+    /// that the parity test must detect.
+    pub(crate) static MATCH_EQUIVALENCE_IGNORE_PARENT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// When set, elements per gate-admitted sensitive rule that makes them match alone.
+    pub(crate) static MATCH_EQUIVALENCE_BLAME: std::cell::RefCell<Option<HashMap<usize, usize>>> =
+        const { std::cell::RefCell::new(None) };
 }
 
 fn has_match_cache_enabled() -> bool {
@@ -796,7 +1027,7 @@ fn match_cascade_subject<'a, const DIAGNOSTICS: bool, const CANCELLABLE: bool>(
 ) -> (u32, MatchSets) {
     ancestor_nodes.clear();
     ancestor_nodes.extend(item.ancestor_nodes.iter().map(|node| node.0));
-    let sets = crate::css::cascade::match_rules_with_diagnostics_in_view::<DIAGNOSTICS>(item.node.0, prepared.stylesheet, &item.ancestors, ancestor_nodes, item.child_index, item.sibling_count, item.type_child_index, item.type_sibling_count, prepared.vw, prepared.vh, inputs.focused_box, inputs.keyboard_focus, inputs.hover, inputs.focus, inputs.active, inputs.target, inputs.url, &item.siblings[..item.sibling_pos], &item.siblings, &item.siblings[item.sibling_pos.saturating_add(1).min(item.siblings.len())..], item.sibling_nodes.0.get(item.raw_child_index + 1..).unwrap_or(&[]), candidates, Some(&prepared.media_matches), diagnostics, inputs.rule_filter, prepared.tree_view);
+    let sets = crate::css::cascade::match_rules_with_diagnostics_in_view::<DIAGNOSTICS>(item.node.0, prepared.stylesheet, &item.ancestors, Some(&item.ancestor_bloom), ancestor_nodes, item.child_index, item.sibling_count, item.type_child_index, item.type_sibling_count, prepared.vw, prepared.vh, inputs.focused_box, inputs.keyboard_focus, inputs.hover, inputs.focus, inputs.active, inputs.target, inputs.url, &item.siblings[..item.sibling_pos], &item.siblings, &item.siblings[item.sibling_pos.saturating_add(1).min(item.siblings.len())..], item.sibling_nodes.0.get(item.raw_child_index + 1..).unwrap_or(&[]), candidates, Some(&prepared.media_matches), Some(&prepared.rule_gates), diagnostics, inputs.rule_filter, prepared.tree_view, &prepared.view_transition_state);
     if prepared.cursor_rows.is_some() && item.ancestors.last().is_some_and(|parent|
         crate::css::cascade::child_can_request_sharing(item.node.0, parent.node_id,
             inputs.hover, inputs.active))
@@ -816,6 +1047,82 @@ fn match_cascade_subject<'a, const DIAGNOSTICS: bool, const CANCELLABLE: bool>(
 }
 
 impl PreparedCascadeMatch<'_> {
+    pub(super) fn with_view_transition_state(mut self, state: &ViewTransitionSelectorState) -> Self {
+        self.view_transition_state = state.clone();
+        self
+    }
+
+    /// Marks each work item's leader for this pass: an element follows the
+    /// first element with the same equivalence key under an equivalent parent,
+    /// unless it or its parent carries hover, active, focus or target state.
+    /// Returns whether any item follows another.
+    fn assign_match_leaders(&self, inputs: &CascadeMatchInputs<'_>) -> bool {
+        let mut followers = false;
+        #[cfg(test)]
+        let off = MATCH_EQUIVALENCE_OFF.with(|off| off.get());
+        #[cfg(not(test))]
+        let off = false;
+        let mut class_of: HashMap<u32, u32> = HashMap::with_capacity(self.work_items.len());
+        let mut classes: HashMap<(u32, u32), (u32, u32)> = HashMap::new();
+        let mut next = 0u32;
+        // `:focus-within` reads the focused box's ancestry, not only the chain.
+        let focus_ancestors: HashSet<u32> = (inputs.focused_box != 0).then(|| self.work_items.iter()
+            .find(|item| item.node.0.node_id == inputs.focused_box)
+            .map(|item| item.ancestors.iter().map(|ancestor| ancestor.node_id).collect()))
+            .flatten().unwrap_or_default();
+        for (index, item) in self.work_items.iter().enumerate() {
+            let id = item.node.0.node_id;
+            let stateful = inputs.hover.contains(&id) || inputs.active.contains(&id) || inputs.focus.contains(&id)
+                || id == inputs.focused_box || id == inputs.target || self.view_transition_state.matches_owner(id)
+                || focus_ancestors.contains(&id);
+            let key = self.equivalence_keys.get(index).copied().unwrap_or(u32::MAX);
+            let parent = item.ancestors.last().and_then(|parent| class_of.get(&parent.node_id).copied());
+            #[cfg(test)]
+            let parent = parent.map(|parent| if MATCH_EQUIVALENCE_IGNORE_PARENT.with(|ignore| ignore.get()) { 0 } else { parent });
+            let (class, leader) = match parent {
+                Some(parent) if !off && !stateful && key != u32::MAX && self.subjects_filter.is_none()
+                    && inputs.rule_filter.is_none() =>
+                    *classes.entry((parent, key)).or_insert_with(|| { next += 1; (next, index as u32) }),
+                _ => { next += 1; (next, index as u32) }
+            };
+            if id != 0 { class_of.insert(id, class); }
+            followers |= leader != index as u32;
+            item.match_leader.store(leader, Ordering::Relaxed);
+        }
+        followers
+    }
+
+    fn is_match_leader(&self, item: &CascadeWorkItem<'_>) -> bool {
+        let leader = item.match_leader.load(Ordering::Relaxed) as usize;
+        leader == u32::MAX as usize || std::ptr::eq(&self.work_items[leader], item)
+    }
+
+    /// Followers take their leader's match sets; the cursor's child-sharing
+    /// admission still reads each follower's own candidates.
+    fn fill_match_followers(&self, matches: &mut MatchMap, inputs: &CascadeMatchInputs<'_>) {
+        let mut candidates = Vec::new();
+        for item in &self.work_items {
+            if self.is_match_leader(item) { continue; }
+            let leader = &self.work_items[item.match_leader.load(Ordering::Relaxed) as usize];
+            let Some(sets) = matches.get(&leader.node.0.node_id).cloned() else { continue; };
+            #[cfg(test)]
+            MATCH_EQUIVALENCE_FOLLOWERS.with(|followers| followers.set(followers.get() + 1));
+            matches.insert(item.node.0.node_id, sets);
+            if self.cursor_rows.is_some() && item.ancestors.last().is_some_and(|parent|
+                crate::css::cascade::child_can_request_sharing(item.node.0, parent.node_id, inputs.hover, inputs.active))
+            {
+                let node = item.node.0;
+                let class = node.attributes.get("class").map(String::as_str).unwrap_or("");
+                self.stylesheet.candidate_rules_with_attributes(&node.tag, node.attributes.get("id").map(String::as_str),
+                    class.split_ascii_whitespace(), node.attributes.keys(), &mut candidates);
+                let admission = crate::css::cascade::candidate_rules_allow_child_sharing(self.stylesheet, &candidates);
+                item.sharing_candidate_admission.store(if admission { 2 } else { 1 }, Ordering::Relaxed);
+                #[cfg(test)]
+                item.candidate_collections.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+    }
+
     pub(super) fn into_cursor_rows(mut self) -> HashMap<u32, PreparedChildRow> {
         if let Some(rows) = &mut self.cursor_rows {
             for item in &self.work_items {
@@ -908,16 +1215,17 @@ impl PreparedCascadeMatch<'_> {
             )?;
             (matches, Some(diagnostics))
         } else {
+            let followers = self.assign_match_leaders(&inputs);
+            let shared_has = std::sync::Arc::new(super::matching::SharedHasMatchCache::default());
             let parallel_jobs = rayon::current_num_threads().saturating_mul(8).max(1);
-            let batch_size = self.work_items.len().div_ceil(parallel_jobs).clamp(1, 64);
-            let matches = if CANCELLABLE { self.work_items
-                .par_chunks(batch_size)
-                .flat_map_iter(|items| super::matching::with_has_match_cache_enabled(cache_enabled, || {
+            let batch_size = self.work_items.len().div_ceil(parallel_jobs).clamp(1, MAX_MATCH_BATCH);
+            let cancellable_batch = |items: &[CascadeWorkItem<'_>]|
+                super::matching::with_shared_has_match_cache(cache_enabled, &shared_has, || {
                     if let Err(cancelled) = cancellation.check::<CANCELLABLE>() { return vec![Err(cancelled)]; }
                     let mut candidates_buf = Vec::<usize>::new();
                     let mut ancestor_nodes = Vec::new();
                     let mut results = Vec::with_capacity(items.len());
-                    for item in items {
+                    for item in items.iter().filter(|item| self.is_match_leader(item)) {
                         if let Err(cancelled) = cancellation.check::<CANCELLABLE>() {
                             results.push(Err(cancelled));
                             break;
@@ -926,19 +1234,28 @@ impl PreparedCascadeMatch<'_> {
                             &inputs, &mut candidates_buf, &mut ancestor_nodes, None, cancellation)));
                     }
                     results
-                }))
-                .collect::<Result<MatchMap, CascadeCancelled>>()?
-            } else {
-                self.work_items.par_chunks(batch_size).flat_map_iter(|items|
-                    super::matching::with_has_match_cache_enabled(cache_enabled, || {
-                        let mut candidates = Vec::new();
-                        let mut ancestor_nodes = Vec::new();
-                        items.iter().map(|item| match_cascade_subject::<false, CANCELLABLE>(
-                            item, self, &inputs, &mut candidates, &mut ancestor_nodes, None, cancellation,
-                        )).collect::<Vec<_>>()
-                    })
-                ).collect::<MatchMap>()
+                });
+            let batch = |items: &[CascadeWorkItem<'_>]|
+                super::matching::with_shared_has_match_cache(cache_enabled, &shared_has, || {
+                    let mut candidates = Vec::new();
+                    let mut ancestor_nodes = Vec::new();
+                    items.iter().filter(|item| self.is_match_leader(item)).map(|item| match_cascade_subject::<false, CANCELLABLE>(
+                        item, self, &inputs, &mut candidates, &mut ancestor_nodes, None, cancellation,
+                    )).collect::<Vec<_>>()
+                });
+            // One batch of subjects costs less than waking the pool and waiting
+            // on its latch: match it in place.
+            let in_place = self.work_items.len() <= MAX_MATCH_BATCH;
+            let matches = match (CANCELLABLE, in_place) {
+                (true, true) => cancellable_batch(&self.work_items).into_iter()
+                    .collect::<Result<MatchMap, CascadeCancelled>>()?,
+                (true, false) => self.work_items.par_chunks(batch_size).flat_map_iter(cancellable_batch)
+                    .collect::<Result<MatchMap, CascadeCancelled>>()?,
+                (false, true) => batch(&self.work_items).into_iter().collect::<MatchMap>(),
+                (false, false) => self.work_items.par_chunks(batch_size).flat_map_iter(batch).collect::<MatchMap>(),
             };
+            let mut matches = matches;
+            if followers { self.fill_match_followers(&mut matches, &inputs); }
             cancellation.check::<CANCELLABLE>()?;
             (matches, None)
         };
@@ -1010,9 +1327,10 @@ impl PreparedCascadeMatch<'_> {
         let rule_filter = self.subjects_filter.map(|_| &allows as &(dyn Fn(usize, u32) -> bool + Sync));
         let inputs = CascadeMatchInputs { focused_box, keyboard_focus, hover: hover_chain,
             focus: focus_within_chain, active: active_chain, target: target_id, url: document_url, rule_filter };
+        let shared_has = std::sync::Arc::new(super::matching::SharedHasMatchCache::default());
         let jobs = rayon::current_num_threads().clamp(1, 32);
         let chunk_size = self.work_items.len().div_ceil(jobs).max(1);
-        let batches = if CANCELLABLE { self.work_items.par_chunks(chunk_size).map(|items| super::matching::with_has_match_cache_enabled(cache_enabled, || {
+        let batches = if CANCELLABLE { self.work_items.par_chunks(chunk_size).map(|items| super::matching::with_shared_has_match_cache(cache_enabled, &shared_has, || {
             cancellation.check::<CANCELLABLE>()?;
             let mut candidates = Vec::new();
             let mut ancestor_nodes = Vec::new();
@@ -1026,7 +1344,7 @@ impl PreparedCascadeMatch<'_> {
         })).collect::<Result<Vec<_>, CascadeCancelled>>()?
         } else {
             self.work_items.par_chunks(chunk_size).map(|items|
-                super::matching::with_has_match_cache_enabled(cache_enabled, || {
+                super::matching::with_shared_has_match_cache(cache_enabled, &shared_has, || {
                     let mut candidates = Vec::new();
                     let mut ancestor_nodes = Vec::new();
                     let mut diagnostics = RuleMatchDiagnostics::new(self.stylesheet.rules.len());
@@ -1052,6 +1370,604 @@ impl PreparedCascadeMatch<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Saved-page matching workload for CPU profiling: the apnews snapshot's
+    /// author sheets in document order, matched repeatedly on the global pool.
+    #[test]
+    #[ignore = "requires saved pages; diagnostic"]
+    fn most_expensive_rules_by_match_time() {
+        for name in ["apnews.htm", "yahoofinance.html"] {
+            let Some(html) = crate::layout::viewport_first_survey::inline_site(name) else { continue; };
+            let mut renderer = crate::Renderer::from_font_system(
+                crate::layout::inline_layout::cache_test_font_system(false));
+            let mut frame = crate::frame::EngineFrame::new(crate::parse_html(&html), 1200.0, 816.0);
+            frame.engine.font_system = Some(&mut renderer.font_system);
+            frame.update_frame();
+            frame.engine.font_system = None;
+            let sheet = &frame.doc.stylesheet;
+            let prepared = prepare_cascade_match(&frame.doc.root, sheet, 1200.0, 816.0, None, false);
+            let none = HashSet::new();
+            let pool = rayon::ThreadPoolBuilder::new().num_threads(1).build().unwrap();
+            let (matched, diagnostics) = pool.install(||
+                prepared.matches_with_rule_diagnostics(0, false, &none, &none, &none, 0, "", false));
+            let ranked = diagnostics.ranked();
+            let total: u64 = ranked.iter().map(|entry| entry.2).sum();
+            let hits = |rule: usize| matched.values().filter(|sets| sets.matched.iter()
+                .chain(&sets.before_matched).chain(&sets.after_matched).chain(&sets.hover_matched)
+                .any(|entry| entry.1 == rule)).count();
+            println!("{name}: {} elements, top-128 rules {:.1} ms", prepared.work_items.len(), total as f64 / 1e6);
+            for &(rule, attempts, ns) in ranked.iter().take(30) {
+                println!("{name}: {:5.1}% {attempts:6} tries {:6} hits {:5} ns/try  {}",
+                    ns as f64 * 100.0 / total as f64, hits(rule), ns / attempts.max(1),
+                    sheet.rules[rule].original_selector.chars().take(110).collect::<String>());
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "release matching profile fixture; needs the saved apnews page"]
+    fn apnews_full_match_profile_fixture() {
+        let root = std::path::Path::new("/Users/youness/www/html/websites");
+        let Ok(html) = std::fs::read_to_string(root.join("apnews.htm")) else { return; };
+        let doc = crate::parse_html(&html);
+        let mut sheet = Stylesheet::default();
+        let mut pending = vec![&doc.root];
+        let mut order = Vec::new();
+        while let Some(node) = pending.pop() {
+            order.push(node);
+            pending.extend(node.children.iter().rev());
+        }
+        for node in order {
+            if node.tag == "style" {
+                sheet.parse_and_add_author(&node.text_content());
+            } else if node.tag == "link" && node.attributes.get("rel").is_some_and(|rel| rel.contains("stylesheet"))
+                && let Some(href) = node.attributes.get("href")
+                && let Ok(css) = std::fs::read_to_string(root.join(href.trim_start_matches("./")))
+            {
+                sheet.parse_and_add_author(&css);
+            }
+        }
+        sheet.rebuild_index();
+        let prepared = prepare_cascade_match(&doc.root, &sheet, 1200.0, 816.0, None, false);
+        let none = HashSet::new();
+        let rounds = 20;
+        let started = std::time::Instant::now();
+        let mut matched = 0;
+        for _ in 0..rounds {
+            matched = prepared.matches(0, false, &none, &none, &none, 0, "").len();
+        }
+        eprintln!("apnews match: {} items, {} rules, {matched} matched, {:.1} ms/round",
+            prepared.work_items.len(), sheet.rules.len(),
+            started.elapsed().as_secs_f64() * 1000.0 / rounds as f64);
+        // Interleaved single-thread rounds: gated pass vs ungated reference.
+        let pool = rayon::ThreadPoolBuilder::new().num_threads(1).build().unwrap();
+        let (mut gated, mut ungated) = (Vec::new(), Vec::new());
+        for _ in 0..6 {
+            let started = std::time::Instant::now();
+            pool.install(|| prepared.matches(0, false, &none, &none, &none, 0, ""));
+            gated.push(started.elapsed().as_secs_f64() * 1000.0);
+            let started = std::time::Instant::now();
+            pool.install(|| {
+                crate::css::cascade::RULE_GATES_REFERENCE.set(true);
+                prepared.matches(0, false, &none, &none, &none, 0, "");
+                crate::css::cascade::RULE_GATES_REFERENCE.set(false);
+            });
+            ungated.push(started.elapsed().as_secs_f64() * 1000.0);
+        }
+        gated.sort_by(f64::total_cmp);
+        ungated.sort_by(f64::total_cmp);
+        eprintln!("apnews single-thread: gated {gated:.0?} ungated {ungated:.0?}");
+        let (mut candidates, mut eligible, mut scoped, mut bloomed) = (0usize, 0usize, 0usize, 0usize);
+        let mut buf = Vec::new();
+        for item in &prepared.work_items {
+            let node = item.node.0;
+            let class = node.attributes.get("class").map(String::as_str).unwrap_or("");
+            sheet.candidate_rules(&node.tag, node.attributes.get("id").map(String::as_str),
+                class.split_ascii_whitespace(), &mut buf);
+            let bloom = crate::css::matching::AncestorBloom::from_ancestors(&item.ancestors);
+            candidates += buf.len();
+            for &idx in &buf {
+                let rule = &sheet.rules[idx];
+                if rule.is_slotted || !prepared.media_matches[idx] || !rule.container_condition.is_empty() { continue; }
+                eligible += 1;
+                scoped += usize::from(!rule.scopes.is_empty() || rule.scope_selector.is_some());
+                bloomed += usize::from(rule.selectors.iter().any(|sel| bloom.contains_filter(&sel.required_ancestors)));
+            }
+        }
+        eprintln!("apnews funnel: {candidates} candidates, {eligible} eligible, {scoped} scoped, {bloomed} past bloom");
+        let mut universal = Vec::new();
+        sheet.candidate_rules("zzz", None, std::iter::empty::<&str>(), &mut universal);
+        let mut shapes: HashMap<String, usize> = HashMap::new();
+        for &idx in &universal {
+            for sel in &sheet.rules[idx].selectors {
+                let subject: Vec<String> = sel.parts.iter().rev()
+                    .take_while(|part| !matches!(part, SelectorPart::Combinator(_)))
+                    .map(|part| format!("{part:?}").chars().take_while(|c| c.is_alphanumeric()).collect())
+                    .collect();
+                *shapes.entry(subject.join("+")).or_default() += 1;
+            }
+        }
+        let mut shapes: Vec<_> = shapes.into_iter().collect();
+        shapes.sort_by(|a, b| b.1.cmp(&a.1));
+        eprintln!("apnews universal: {} rules; shapes {:?}", universal.len(), &shapes[..shapes.len().min(15)]);
+        let mut attrs: HashMap<String, usize> = HashMap::new();
+        for &idx in &universal {
+            for sel in &sheet.rules[idx].selectors {
+                for part in sel.parts.iter().rev().take_while(|part| !matches!(part, SelectorPart::Combinator(_))) {
+                    if let SelectorPart::Attribute { name, op, .. } = part {
+                        *attrs.entry(format!("{name} {op:?}")).or_default() += 1;
+                    }
+                }
+            }
+        }
+        let mut attrs: Vec<_> = attrs.into_iter().collect();
+        attrs.sort_by(|a, b| b.1.cmp(&a.1));
+        let with_class = prepared.work_items.iter().filter(|item| item.node.0.attributes.contains_key("class")).count();
+        eprintln!("apnews attrs: {with_class} elements with class; {:?}", &attrs[..attrs.len().min(15)]);
+    }
+
+    #[test]
+    #[ignore = "release container settlement profile fixture; needs the saved apnews page"]
+    fn apnews_container_settlement_profile_fixture() {
+        let root = std::path::Path::new("/Users/youness/www/html/websites");
+        let Ok(source) = std::fs::read_to_string(root.join("apnews.htm")) else { return; };
+        // Linked sheets become inline sheets at the same document position.
+        let mut html = String::with_capacity(source.len() * 2);
+        let mut rest = source.as_str();
+        while let Some(start) = rest.find("<link") {
+            html.push_str(&rest[..start]);
+            let end = rest[start..].find('>').map_or(rest.len(), |end| start + end + 1);
+            let tag = &rest[start..end];
+            let href = tag.split("href=").nth(1).and_then(|value| {
+                let quote = value.chars().next()?;
+                if quote == '"' || quote == '\'' { value[1..].split(quote).next() } else { value.split([' ', '>']).next() }
+            });
+            match href.filter(|_| tag.contains("stylesheet"))
+                .and_then(|href| std::fs::read_to_string(root.join(href.trim_start_matches("./"))).ok())
+            {
+                Some(css) => { html.push_str("<style>"); html.push_str(&css); html.push_str("</style>"); }
+                None => html.push_str(tag),
+            }
+            rest = &rest[end..];
+        }
+        html.push_str(rest);
+        let mut renderer = crate::Renderer::from_font_system(crate::layout::inline_layout::cache_test_font_system(false));
+        let mut frame = crate::frame::EngineFrame::new(crate::parse_html(&html), 1200.0, 816.0);
+        frame.engine.font_system = Some(&mut renderer.font_system);
+        crate::profile::enable();
+        for (step, width) in [1200.0, 900.0, 1200.0, 700.0].into_iter().enumerate() {
+            if step > 0 { frame.resize(width, 816.0); }
+            crate::profile::reset();
+            let generation = frame.doc.layout_generation;
+            let started = std::time::Instant::now();
+            frame.update_frame();
+            let elapsed = started.elapsed().as_secs_f64() * 1000.0;
+            let snapshot = crate::profile::snapshot();
+            let queries = &snapshot.timings[crate::profile::Phase::GeometryContainerQueries as usize];
+            eprintln!("apnews width {width}: update {elapsed:.0} ms, generations +{}, container settlement {:.0} ms",
+                frame.doc.layout_generation - generation, queries.total_ns as f64 / 1e6);
+            for resource in snapshot.resources.iter().filter(|resource|
+                matches!(resource.kind, "container-normal-matches" | "container-query-pass" | "container-geometry-pass"
+                    | "container-interleaved-unsettled" | "container-interleaved-skipped"
+                    | "container-interleaved-begin" | "container-interleaved-resolves"))
+            {
+                eprintln!("  {} {:.0} ms {}", resource.kind, resource.duration_ns as f64 / 1e6,
+                    resource.url.rsplit(".htm").next().unwrap_or(""));
+            }
+            let mut phases: Vec<_> = crate::profile::Phase::ALL.iter()
+                .map(|phase| (phase.name(), snapshot.timings[*phase as usize]))
+                .filter(|(_, timing)| timing.total_ns > 20_000_000).collect();
+            phases.sort_by_key(|(_, timing)| std::cmp::Reverse(timing.total_ns));
+            eprintln!("  phases: {}", phases.iter().take(30)
+                .map(|(name, timing)| format!("{name}={}/{:.0}", timing.count, timing.total_ns as f64 / 1e6))
+                .collect::<Vec<_>>().join(" "));
+        }
+    }
+
+    /// The ancestor tag/id/class prefilter only skips ancestors the full
+    /// compound match rejects: results equal matching without it.
+    #[test]
+    fn ancestor_prefilter_equals_full_ancestor_matching() {
+        let doc = crate::parse_html("<main id=m class='wrap Outer'><section class='a b'><DIV id=d class=c>\
+            <svg><g class=gg><rect class=r/></g></svg><p class=t xml:lang=en><span id=s class='x y'>t</span></p>\
+            </DIV></section><ul><li class=c><a class=y href=#>l</a></li></ul></main>");
+        let mut sheet = Stylesheet::default();
+        sheet.parse_and_add_author(concat!(
+            ".wrap span{color:red}#m .x{color:blue}section.a.b span{margin:1px}div#d > p{padding:1px}",
+            "DIV p span{opacity:.5}.Outer .y{opacity:.4}.outer .y{opacity:.3}main > section > div{border:1px solid}",
+            "svg g rect{fill:red}g.gg > rect{stroke:blue}.a .c .t > .x{color:teal}ul li a.y{color:navy}",
+            ".missing span{color:gray}#nope > p{color:white}*.c > p{margin:2px}li.c > a{margin:3px}",
+            "[xml|lang] span{color:pink}.t span{color:olive}"));
+        sheet.rebuild_index();
+        let prepared = prepare_cascade_match(&doc.root, &sheet, 400.0, 300.0, None, false);
+        let pool = rayon::ThreadPoolBuilder::new().num_threads(1).build().unwrap();
+        let none = HashSet::new();
+        let (filtered, full) = pool.install(|| {
+            let filtered = prepared.matches(0, false, &none, &none, &none, 0, "");
+            crate::css::matching::ANCESTOR_PREFILTER_OFF.with(|off| off.set(true));
+            let full = prepared.matches(0, false, &none, &none, &none, 0, "");
+            crate::css::matching::ANCESTOR_PREFILTER_OFF.with(|off| off.set(false));
+            (filtered, full)
+        });
+        assert_eq!(filtered.len(), full.len());
+        let mut matched = 0;
+        for (id, sets) in &full {
+            matched += sets.matched.len();
+            assert!(crate::css::cascade_incremental::match_sets_equal(sets, &filtered[id]), "matches differ for {id}");
+        }
+        assert!(matched > 10, "{matched} matches");
+    }
+
+    /// Elements that share an equivalence key under equivalent parents take
+    /// their leader's match sets; every hover, active and focus target still
+    /// gets exactly the sets each element computes for itself.
+    #[test]
+    fn match_equivalence_sharing_equals_matching_every_element() {
+        let doc = crate::parse_html(concat!("<main id=m class=feed>",
+            "<ul class=list><li class=item><a href=/a class=title>a</a><span class=meta>1</span></li>",
+            "<li class=item><a href=/b class=title>b</a><span class=meta>2</span></li>",
+            "<li class=item id=third><a href=/a class=title>c</a><span class=meta>3</span></li>",
+            "<li class='item hot'><a class=title>d</a><span class=meta>4</span></li></ul>",
+            "<div class=card data-kind=x><p class=t>p</p><p class=t>q</p><p class=t lang=fr>r</p></div>",
+            "<div class=card data-kind=y><p class=t>p</p><p class=t>q</p></div>",
+            "<section class=card><p class=t>s</p></section><input class=f><input class=f placeholder=x>",
+            "<nav class=menu><a class=m href=/x><b>x</b><i>1</i></a><a class=m href=/x><b>y</b><i>2</i></a>",
+            "<a class=m href=/y><b>z</b></a><a class=m href=/x><b>w</b></a></nav>",
+            "<div class=zzz><b>1</b><b>2</b><b>3</b></div>",
+            "<ul class=zz2><li class=a-item>1</li><li class=a-item>2</li><li class=a-item>3</li><li class=other>4</li>",
+            "<li class=other>5</li><li class='FreeStar Advertisement'><b>6</b></li><li class='FreeStar Advertisement'>7</li></ul>",
+            "<details open><span class=d>o</span></details><details><span class=d>c</span></details><details><span class=d>c</span></details>",
+            "<fieldset disabled><legend><input class=g></legend><legend><input class=g></legend><input class=g></fieldset>",
+            "<fieldset><input class=g><input class=g disabled></fieldset></main>"));
+        let mut sheet = Stylesheet::default();
+        sheet.parse_and_add_author(concat!(
+            ".item a{color:red}.item:hover .title{color:blue}li:nth-child(2) .title{margin:1px}li + li > .meta{padding:1px}",
+            ".hot .title{opacity:.5}#third .meta{opacity:.4}a[href='/a']{color:teal}a:link{color:navy}",
+            ".card[data-kind=x] .t{margin:2px}div.card > p{padding:2px}.card p:first-child{color:green}",
+            ".t:lang(fr){color:pink}.t::before{content:'-'}p.t:empty{color:gray}:focus-within > .t{color:olive}",
+            "input::placeholder{color:silver}input.f:focus{outline:1px solid}main p ~ p{border:1px solid}",
+            ".feed .t:hover{color:maroon}:root .item{border:2px solid}.t:active{color:purple}",
+            "nav a b{color:red}.m:hover > b{color:blue}a[href='/y'] b{margin:4px}.menu:focus-within i{color:teal}",
+            ".zzz > :first-child{color:lime}.zzz :last-child{margin:5px}",
+            "[class$=-item]:first-child{color:lime}.zz2 [class$=-item]:nth-child(2){margin:3px}",
+            "[class='FreeStar Advertisement']:has(b){color:red}",
+            ":modal::backdrop,:popover-open::backdrop{color:red}details:open > .d{color:teal}:closed .d{margin:6px}",
+            ".g:disabled{color:red}.g:enabled{color:green}:-moz-focusring{outline:1px solid}:host{color:blue}"));
+        sheet.rebuild_index();
+        let prepared = prepare_cascade_match(&doc.root, &sheet, 400.0, 300.0, None, false);
+        let pool = rayon::ThreadPoolBuilder::new().num_threads(1).build().unwrap();
+        let none = HashSet::new();
+        let mut targets = vec![0];
+        fn walk(node: &WebCore, targets: &mut Vec<u32>) {
+            if node.is_element() { targets.push(node.node_id); }
+            node.children.iter().for_each(|child| walk(child, targets));
+        }
+        walk(&doc.root, &mut targets);
+        let (mut followers, mut checked) = (0, 0);
+        for &target in &targets {
+            let chain = if target == 0 { HashSet::new() } else { build_hover_chain(&doc.root, target) };
+            for (hover, active, focus, focused) in [(&chain, &none, &none, 0), (&none, &chain, &none, 0),
+                (&none, &none, &chain, target), (&none, &none, &none, target)]
+            {
+                let (shared, alone) = pool.install(|| {
+                    MATCH_EQUIVALENCE_FOLLOWERS.with(|count| count.set(0));
+                    let shared = prepared.matches(focused, false, hover, focus, active, 0, "");
+                    followers += MATCH_EQUIVALENCE_FOLLOWERS.with(|count| count.get());
+                    MATCH_EQUIVALENCE_OFF.with(|off| off.set(true));
+                    let alone = prepared.matches(focused, false, hover, focus, active, 0, "");
+                    MATCH_EQUIVALENCE_OFF.with(|off| off.set(false));
+                    (shared, alone)
+                });
+                assert_eq!(shared.len(), alone.len());
+                for (id, sets) in &alone {
+                    checked += sets.matched.len() + sets.hover_matched.len() + sets.before_matched.len();
+                    assert!(crate::css::cascade_incremental::match_sets_equal(sets, &shared[id]),
+                        "matches differ for {id} with target {target}");
+                }
+            }
+        }
+        assert!(followers > 100, "{followers} followers");
+        assert!(checked > 100, "{checked} matches");
+        // The parity check can fail: sharing without the parent's group
+        // matches `details:open > .d` for spans under closed details.
+        let wrong = pool.install(|| {
+            MATCH_EQUIVALENCE_IGNORE_PARENT.with(|ignore| ignore.set(true));
+            let wrong = prepared.matches(0, false, &none, &none, &none, 0, "");
+            MATCH_EQUIVALENCE_IGNORE_PARENT.with(|ignore| ignore.set(false));
+            MATCH_EQUIVALENCE_OFF.with(|off| off.set(true));
+            let alone = prepared.matches(0, false, &none, &none, &none, 0, "");
+            MATCH_EQUIVALENCE_OFF.with(|off| off.set(false));
+            alone.iter().filter(|(id, sets)|
+                !crate::css::cascade_incremental::match_sets_equal(sets, &wrong[*id])).count()
+        });
+        assert!(wrong > 0, "ignoring the parent's group must change some element's matches");
+    }
+
+    /// Saved pages through the production prepare and match: elements that
+    /// match alone, followers per pass, and the gate-admitted sensitive rules
+    /// that make elements match alone.
+    #[test]
+    #[ignore = "requires saved pages; diagnostic"]
+    fn saved_page_match_sharing_survey() {
+        for name in ["apnews.htm", "yahoofinance.html"] {
+            let Some(html) = crate::layout::viewport_first_survey::inline_site(name) else { continue; };
+            let mut renderer = crate::Renderer::from_font_system(
+                crate::layout::inline_layout::cache_test_font_system(false));
+            let mut frame = crate::frame::EngineFrame::new(crate::parse_html(&html), 1200.0, 816.0);
+            frame.engine.font_system = Some(&mut renderer.font_system);
+            frame.update_frame();
+            frame.engine.font_system = None;
+            let sheet = &frame.doc.stylesheet;
+            MATCH_EQUIVALENCE_BLAME.set(Some(HashMap::new()));
+            let prepared = prepare_cascade_match(&frame.doc.root, sheet, 1200.0, 816.0, None, false);
+            let blame = MATCH_EQUIVALENCE_BLAME.take().unwrap_or_default();
+            let alone = prepared.equivalence_keys.iter().filter(|&&key| key == u32::MAX).count();
+            let none = HashSet::new();
+            let pool = rayon::ThreadPoolBuilder::new().num_threads(1).build().unwrap();
+            let followers = pool.install(|| {
+                MATCH_EQUIVALENCE_FOLLOWERS.set(0);
+                prepared.matches(0, false, &none, &none, &none, 0, "");
+                MATCH_EQUIVALENCE_FOLLOWERS.get()
+            });
+            println!("{name}: {} work items, {alone} match alone by key, {followers} followers ({:.0}%)",
+                prepared.work_items.len(), followers as f64 * 100.0 / prepared.work_items.len().max(1) as f64);
+            let mut blame: Vec<(usize, usize)> = blame.into_iter().map(|(rule, count)| (count, rule)).collect();
+            blame.sort_unstable_by(|a, b| b.cmp(a));
+            for (count, rule) in blame.iter().take(20) {
+                println!("{name}: admitted sensitive rule on {count} elements: {}",
+                    sheet.rules[*rule].original_selector.chars().take(100).collect::<String>());
+            }
+            // Every element matched alone: which admitted rules fail most, and
+            // whether their subject compound already rules them out.
+            use std::sync::atomic::Ordering::Relaxed;
+            crate::css::cascade::match_funnel::RULES_ENABLED.store(true, Relaxed);
+            crate::css::cascade::match_funnel::take_rules();
+            pool.install(|| {
+                MATCH_EQUIVALENCE_OFF.set(true);
+                prepared.matches(0, false, &none, &none, &none, 0, "");
+                MATCH_EQUIVALENCE_OFF.set(false);
+            });
+            crate::css::cascade::match_funnel::RULES_ENABLED.store(false, Relaxed);
+            let rules = crate::css::cascade::match_funnel::take_rules();
+            let (tried, matched, held) = rules.iter().fold((0, 0, 0), |sum, row| (sum.0 + row[0], sum.1 + row[1], sum.2 + row[2]));
+            let failed = tried - matched;
+            println!("{name}: selector attempts {tried}, matched {matched}, failed {failed}: subject compound already \
+                fails on {} ({:.0}%), context part fails on {held}", failed - held,
+                (failed - held) as f64 * 100.0 / failed.max(1) as f64);
+            let mut order: Vec<usize> = (0..rules.len()).collect();
+            order.sort_unstable_by_key(|&rule| std::cmp::Reverse(rules[rule][0] - rules[rule][1]));
+            for &rule in order.iter().take(25) {
+                let [tried, matched, held] = rules[rule];
+                println!("{name}: failed {:>6} (subject held {held:>6}, matched {matched:>5}): {}", tried - matched,
+                    sheet.rules[rule].original_selector.chars().take(110).collect::<String>());
+            }
+        }
+    }
+
+    /// A bare `::backdrop` rule builds a backdrop only for top-layer elements;
+    /// reading another element's `::backdrop` computes it on demand with the
+    /// value it would have had, and leaving the top layer drops the backdrop.
+    #[test]
+    fn backdrops_build_for_the_top_layer_and_on_demand_elsewhere() {
+        let mut doc = crate::parse_html("<style>::backdrop{--tw-ring:0;color:rgb(1, 2, 3)}</style>\
+            <div id=p>plain</div><dialog id=d>modal</dialog>");
+        let (plain, dialog) = (doc.get_element_by_id("p").unwrap(), doc.get_element_by_id("d").unwrap());
+        doc.add_to_top_layer(dialog, crate::types::TopLayerKind::ModalDialog);
+        doc.computed_style_property(plain, "color");
+        let backdrop = |doc: &crate::types::Document, id| doc.find_webcore(id).unwrap().style.backdrop_style.is_some();
+        assert!(backdrop(&doc, dialog), "a modal dialog has a backdrop");
+        assert!(!backdrop(&doc, plain), "an ordinary element builds no backdrop");
+        doc.remove_from_top_layer(dialog);
+        doc.computed_style_property(plain, "color");
+        assert!(!backdrop(&doc, dialog), "leaving the top layer drops the backdrop");
+        assert_eq!(doc.computed_style_pseudo_property(plain, "::backdrop", "color"), "rgb(1, 2, 3)");
+        assert!(backdrop(&doc, plain) && doc.stylesheet.eager_backdrops);
+        assert_eq!(doc.computed_style_pseudo_property(dialog, "::backdrop", "color"), "rgb(1, 2, 3)");
+    }
+
+    /// `[class="a b"]` and `[class~=a]` subjects require their class tokens;
+    /// case-insensitive, namespaced and substring forms require none. Gated
+    /// matching equals ungated matching on every element.
+    #[test]
+    fn class_attribute_selectors_gate_on_their_tokens() {
+        let atoms = |selector: &str| crate::css::matching::subject_class_atoms(&crate::css::parse_selector(selector).parts);
+        let interned = |names: &[&str]| { let mut atoms: Vec<_> = names.iter().map(|name| crate::css::atoms::intern(name)).collect();
+            atoms.sort_unstable(); atoms };
+        assert_eq!(atoms("[class='b  a']"), interned(&["a", "b"]));
+        assert_eq!(atoms("p[class~=a]"), interned(&["a"]));
+        assert_eq!(atoms(".c[class='a b']"), interned(&["a", "b", "c"]));
+        for none in ["[class='a' i]", "[class*=a]", "[class^=a]", "[class$=a]", "[class|=a]", "[class~='a b']",
+            "[class='']", "[CLASS=a]", "[class=a] span", "[data-class=a]"] {
+            assert!(atoms(none).is_empty(), "{none} requires no class token");
+        }
+        let doc = crate::parse_html("<main><p class='a b'>1</p><p class='b a'>2</p><p class=' a  b '>3</p>\
+            <p class=A>4</p><p class=a>5</p><p>6</p><p class='ab'>7</p><div class='a b'><span class=c>8</span></div></main>");
+        let mut sheet = Stylesheet::default();
+        sheet.parse_and_add_author(concat!("[class='a b']{color:red}[class='b a']{margin:1px}[class~=a]{padding:1px}",
+            "[class='a' i]{opacity:.5}[class*=b]{border:1px solid}[class='A']{color:blue}[class=''] {color:teal}",
+            "[class='a b'] span{color:green}[class~='a b']{color:navy}[class=a].a{margin:2px}"));
+        sheet.rebuild_index();
+        let prepared = prepare_cascade_match(&doc.root, &sheet, 400.0, 300.0, None, false);
+        let pool = rayon::ThreadPoolBuilder::new().num_threads(1).build().unwrap();
+        let none = HashSet::new();
+        let (gated, ungated) = pool.install(|| {
+            let gated = prepared.matches(0, false, &none, &none, &none, 0, "");
+            crate::css::cascade::RULE_GATES_REFERENCE.set(true);
+            let ungated = prepared.matches(0, false, &none, &none, &none, 0, "");
+            crate::css::cascade::RULE_GATES_REFERENCE.set(false);
+            (gated, ungated)
+        });
+        let mut matched = 0;
+        for (id, sets) in &ungated {
+            matched += sets.matched.len();
+            assert!(crate::css::cascade_incremental::match_sets_equal(sets, &gated[id]), "gated matches differ for {id}");
+        }
+        assert!(matched >= 12, "{matched} matches");
+    }
+
+    /// State gates skip `:focus*`, `:root` and `:link` subjects only on
+    /// elements without that state, and never `:hover`/`:active` rules (their
+    /// state buckets match without the state): results equal ungated matching
+    /// for every hover, focus and active target.
+    #[test]
+    fn rule_state_gates_equal_ungated_matching() {
+        let mut doc = crate::parse_html("<main id=m><a id=l href=#x class='x y'>link</a><a id=n class=x>plain</a>\
+            <input id=i class='z x'><p id=p tabindex=0 class='a b'>text <span id=s class=b>inner</span></p>\
+            <dialog id=d>modal</dialog><div id=v popover>pop</div></main>");
+        let dialog = doc.get_element_by_id("d").unwrap();
+        doc.add_to_top_layer(dialog, crate::types::TopLayerKind::ModalDialog);
+        let mut sheet = Stylesheet::default();
+        sheet.parse_and_add_author(concat!(
+            ":visited{color:red}a:visited{margin:4px}:hover:visited{padding:4px}:visited:active{opacity:.2}",
+            ":modal{color:blue}:modal::backdrop{margin:3px}:popover-open::backdrop{color:red}",
+            ":fullscreen:not(html){padding:3px}dialog:modal > *{color:lime}::backdrop{opacity:.1}",
+            ":hover{color:red}a:hover{color:blue}:active{margin:1px}:focus{outline:1px solid}",
+            ":focus-visible{padding:1px}:focus-within{border:1px solid}:root{color:green}",
+            ":link{color:teal}a:any-link{color:navy}:hover,:root{opacity:.5}:is(:hover,:focus){opacity:.4}",
+            "p:not(:hover){opacity:.3}main :hover > span{color:pink}",
+            ".a.b{margin:2px}.b.a span{margin:3px}.x.y,.x.z{padding:2px}.x.y,.q{padding:3px}a.x:hover{color:olive}"));
+        sheet.rebuild_index();
+        let prepared = prepare_cascade_match(&doc.root, &sheet, 400.0, 300.0, None, false);
+        let pool = rayon::ThreadPoolBuilder::new().num_threads(1).build().unwrap();
+        let mut ids = vec![0];
+        ids.extend(["m", "l", "n", "i", "p", "s", "d", "v"].map(|id| doc.get_element_by_id(id).unwrap()));
+        let none = HashSet::new();
+        let (mut gated_away, mut checked) = (0, 0);
+        for &target in &ids {
+            let chain = build_hover_chain(&doc.root, target);
+            for (hover, active, focused, keyboard) in [(&chain, &none, 0, false), (&none, &chain, 0, false),
+                (&none, &none, target, false), (&none, &none, target, true), (&chain, &chain, target, true)]
+            {
+                let (gated, ungated) = pool.install(|| {
+                    let gated = prepared.matches(focused, keyboard, hover, &chain, active, 0, "");
+                    crate::css::cascade::RULE_GATES_REFERENCE.set(true);
+                    let ungated = prepared.matches(focused, keyboard, hover, &chain, active, 0, "");
+                    crate::css::cascade::RULE_GATES_REFERENCE.set(false);
+                    (gated, ungated)
+                });
+                assert_eq!(gated.len(), ungated.len());
+                for (id, sets) in &ungated {
+                    checked += 1;
+                    assert!(crate::css::cascade_incremental::match_sets_equal(sets, &gated[id]),
+                        "gated matches differ for {id} (target {target}, focused {focused})");
+                }
+            }
+        }
+        for item in &prepared.work_items {
+            let node = item.node.0;
+            let states = crate::css::matching::element_state_mask(node, 0);
+            let attributes = crate::css::matching::element_attribute_mask(&node.attributes, &node.namespaces);
+            let bloom = crate::css::matching::AncestorBloom::from_ancestors(&item.ancestors);
+            gated_away += prepared.rule_gates.iter().filter(|gate| !gate.admits(&bloom, attributes, states, None)).count();
+        }
+        assert!(checked > 0 && gated_away > 0, "{checked} compared, {gated_away} gated");
+    }
+
+    /// Rule gates only skip rules no selector of which can match: results
+    /// equal ungated matching across attribute case, namespaces and lists.
+    #[test]
+    fn rule_gates_skip_only_rules_that_cannot_match() {
+        let mut html = String::from("<main class=wrap>");
+        for i in 0..40 {
+            html.push_str(&format!("<div data-module=m{i}><p data-x class=c{} title=t>x</p><span lang=en>y</span></div>", i % 3));
+        }
+        html.push_str("<svg><a xlink:href=#n><rect viewBox='0 0 1 1'/></a></svg></main>");
+        let doc = crate::parse_html(&html);
+        let mut sheet = Stylesheet::default();
+        sheet.parse_and_add_author(concat!(
+            "[data-module]{color:red}[DATA-X]{margin:1px}[class=c1]{padding:1px}",
+            "[title=t]{border:1px solid}.wrap [lang]{color:blue}.absent [lang]{color:green}",
+            "[data-missing],[data-x]{opacity:.5}[data-missing]{opacity:.1}",
+            "[*|href]{color:teal}[viewbox]{color:navy}:not([data-x])[title]{color:pink}",
+            "[data-missing]:hover{color:gray}[data-x]:hover{color:white}"));
+        // Parsed lists split into one rule per selector; a rule may still carry several.
+        let selector = |source: &str| sheet.rules.iter()
+            .find(|rule| rule.original_selector == source).unwrap().selectors[0].clone();
+        let mut listed = sheet.rules[0].clone();
+        listed.original_selector = "[data-missing], .absent [lang], [data-x]".into();
+        listed.selectors = vec![selector("[data-missing]"), selector(".absent [lang]"), selector("[data-x]")];
+        sheet.rules.push(listed);
+        sheet.rebuild_index();
+        let prepared = prepare_cascade_match(&doc.root, &sheet, 800.0, 600.0, None, false);
+        let none = HashSet::new();
+        let matched = assert_scratch_match_parity(&prepared, 0, false, &none, &none, &none, 0);
+        assert!(matched.values().any(|sets| !sets.matched.is_empty()));
+        let (mut candidates, mut admitted) = (0, 0);
+        let mut buf = Vec::new();
+        for item in &prepared.work_items {
+            let node = item.node.0;
+            let class = node.attributes.get("class").map(String::as_str).unwrap_or("");
+            sheet.candidate_rules(&node.tag, node.attributes.get("id").map(String::as_str),
+                class.split_ascii_whitespace(), &mut buf);
+            let bloom = crate::css::matching::AncestorBloom::from_ancestors(&item.ancestors);
+            let attributes = crate::css::matching::element_attribute_mask(&node.attributes, &node.namespaces);
+            candidates += buf.len();
+            admitted += buf.iter().filter(|&&idx| prepared.rule_gates[idx].admits(&bloom, attributes, u8::MAX, None)).count();
+        }
+        assert!(admitted * 2 < candidates, "{admitted} of {candidates} admitted");
+    }
+
+    /// A full pass refuses rules whose `id`/`class` value tests hold on no
+    /// element and matches exactly as a pass over every element by id does.
+    #[test]
+    fn tree_attribute_values_refuse_only_rules_that_cannot_match() {
+        let doc = crate::parse_html("<main><div id=taboola-1><p class='promo c1'>x</p></div>\
+            <svg><rect class=shape xml:id=r /></svg><section id=en-gb><i class=x-y>i</i></section></main>");
+        let mut sheet = Stylesheet::default();
+        let present = ["div[id^=taboola-] *", "[class*=omo]", "[CLASS$=c1]", "[id|=en]", "[class~=c1]",
+            "[class=shape]", "[class*=PROMO i]", "[id]", "main [class^=x-]"];
+        let absent = ["div[id^=outbrain-] *", "[class*=nativo]", "[class*=PROMO]", "[id|=fr]",
+            "[class~=promo-c1]", "[class*='']", ".promo [class$=zz]", "[id^=absent]"];
+        for selector in present.iter().chain(&absent) { sheet.parse_and_add_author(&format!("{selector}{{color:red}}")); }
+        sheet.rebuild_index();
+        let full = prepare_cascade_match(&doc.root, &sheet, 800.0, 600.0, None, false);
+        for (rule, gate) in sheet.rules.iter().zip(&full.rule_gates) {
+            let source = rule.original_selector.trim();
+            let expected = present.contains(&source);
+            assert_eq!(gate.admitted(), expected, "{source}");
+        }
+        let mut every = HashSet::new();
+        crate::Document::walk_all(&doc.root, &mut |node| { if node.is_element() { every.insert(node.node_id); } });
+        let by_id = prepare_cascade_match(&doc.root, &sheet, 800.0, 600.0, Some(&every), false);
+        assert!(by_id.rule_gates.iter().all(|gate| gate.admitted()), "a partial pass admits every rule");
+        let none = HashSet::new();
+        let expected = by_id.matches(0, false, &none, &none, &none, 0, "https://example.test/");
+        let actual = full.matches(0, false, &none, &none, &none, 0, "https://example.test/");
+        assert_eq!(expected.len(), actual.len());
+        for (id, sets) in &expected {
+            assert!(crate::css::cascade_incremental::match_sets_equal(sets, &actual[id]), "matches differ for {id}");
+        }
+        assert!(actual.values().any(|sets| !sets.matched.is_empty()));
+    }
+
+    /// Batches of one pass share `:has()` results: subjects under common
+    /// ancestors search each ancestor's subtree once, not once per batch.
+    #[test]
+    fn has_results_are_shared_across_batches_of_one_pass() {
+        let mut html = String::from("<main>");
+        for _ in 0..300 { html.push_str("<div class=two><p class=info>x</p></div>"); }
+        html.push_str("<section class=media><b class=pm>m</b></section></main>");
+        let doc = crate::parse_html(&html);
+        let mut elements = 0;
+        crate::Document::walk_all(&doc.root, &mut |node| elements += usize::from(node.is_element()));
+        let mut sheet = Stylesheet::default();
+        sheet.parse_and_add_author(":not(:has(.media .pm)) .two .info{color:red}");
+        sheet.rebuild_index();
+        let prepared = prepare_cascade_match(&doc.root, &sheet, 400.0, 300.0, None, false);
+        // One worker runs every batch, so the per-thread search count is the pass's.
+        let pool = rayon::ThreadPoolBuilder::new().num_threads(1).build().unwrap();
+        let (matched, searches) = pool.install(|| {
+            crate::css::matching::take_has_search_subjects();
+            let none = HashSet::new();
+            let matches = prepared.matches(0, false, &none, &none, &none, 0, "");
+            (matches.values().filter(|sets| !sets.matched.is_empty()).count(),
+                crate::css::matching::take_has_search_subjects())
+        });
+        assert_eq!(matched, 0, "every ancestor of .two contains .media .pm");
+        assert!(prepared.work_items.len() > 64 * 4, "the pass spans several batches");
+        assert!(searches <= 4 * elements && searches > 0,
+            "{searches} :has search subjects over {elements} elements: each ancestor is searched once");
+    }
 
     fn cancellation_fixture() -> Document {
         let nodes = (0..256).map(|index| format!(
@@ -1093,8 +2009,11 @@ mod tests {
         let active = CascadeCancellation { flag: Some(&flag), probe: Some(&active_probe) };
         let actual = prepared.matches_with_cache_impl::<true>(0, false,
             &empty, &empty, &empty, 0, "", true, &active).unwrap();
-        assert_eq!(active_probe.match_visits.load(Ordering::Relaxed), expected.len());
-        assert!(active_probe.flag_checks.load(Ordering::Relaxed) >= expected.len());
+        // Followers take their leader's sets without running the matcher.
+        let leaders = prepared.work_items.iter().filter(|item| prepared.is_match_leader(item)).count();
+        assert!(leaders < expected.len(), "{leaders} leaders of {}", expected.len());
+        assert_eq!(active_probe.match_visits.load(Ordering::Relaxed), leaders);
+        assert!(active_probe.flag_checks.load(Ordering::Relaxed) >= leaders);
         assert_eq!(actual.len(), expected.len());
         for (id, sets) in &expected {
             assert!(crate::css::cascade_incremental::match_sets_equal(sets, &actual[id]));
@@ -1225,13 +2144,13 @@ mod tests {
         sheet.parse_and_add_author("input:checked + section .leaf{color:red}input:checked ~ section .leaf{background:blue}section:nth-child(3) > .leaf{border-color:green}section:has(+section .leaf) > .leaf{font-weight:700}.owner:has(input:checked) .leaf{color:purple}@scope (.owner){section ~ section > .leaf::before{content:'scoped'}}");
         sheet.rebuild_index();
         let mut prepared = prepare_cascade_match(&doc.root, &sheet, 400.0, 300.0, None, false);
-        assert!(prepared.work_items.iter().flat_map(|item| &item.ancestors)
+        assert!(prepared.work_items.iter().flat_map(|item| item.ancestors.iter())
             .any(|ancestor| ancestor.child_index > 0 && std::sync::Arc::ptr_eq(&ancestor.siblings, &ancestor.prev_siblings)));
         let none = HashSet::new();
         let actual = prepared.matches(0, false, &none, &none, &none, 0, "");
         assert!(actual.values().any(|sets| !sets.before_matched.is_empty()));
         for item in &mut prepared.work_items {
-            for ancestor in &mut item.ancestors {
+            for ancestor in std::sync::Arc::make_mut(&mut item.ancestors) {
                 if let Some(previous) = ancestor.siblings.get(..ancestor.child_index) {
                     ancestor.prev_siblings = std::sync::Arc::new(previous.to_vec());
                 }
@@ -1430,11 +2349,15 @@ mod tests {
         sheet.parse_and_add_author("*{color:red}");
         sheet.rebuild_index();
         let prepared = PreparedCascadeMatch {
+            view_transition_state: ViewTransitionSelectorState::default(),
             tree_view: crate::css::matching::SelectorTreeView::Raw,
             work_items: Vec::new(), stylesheet: &sheet,
             subjects_filter: None,
             cursor_rows: None,
-            media_matches: vec![true; sheet.rules.len()], vw: 400.0, vh: 300.0,
+            media_matches: vec![true; sheet.rules.len()],
+            rule_gates: sheet.rules.iter().map(|rule| crate::css::cascade::RuleGate::new(rule, true, None)).collect(),
+            equivalence_keys: Vec::new(),
+            vw: 400.0, vh: 300.0,
         };
         let none = HashSet::new();
         let (matches, diagnostics) = prepared.matches_with_rule_diagnostics(
@@ -1647,6 +2570,44 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn flattened_ancestor_bloom_equals_bloom_of_ancestor_snapshot() {
+        let doc = crate::parse_html(concat!(
+            "<main id=root class='page wide'>Text",
+            "<section class='owner card' id=owner><input id=edit>",
+            "<div class='row  even'><span class=target id=target>Text</span><b></b></div>",
+            "<div class=row id=second><p class='leaf a b c'><i id=deep class=x>i</i></p></div></section>",
+            "<aside><ul class=list><li class=item>1</li><li id=two>2</li></ul></aside></main>",
+        ));
+        let check = |prepared: &PreparedCascadeMatch<'_>, label: &str| {
+            assert!(!prepared.work_items.is_empty(), "{label}");
+            for item in &prepared.work_items {
+                assert_eq!(item.ancestor_bloom,
+                    crate::css::matching::AncestorBloom::from_ancestors(&item.ancestors),
+                    "{label} node={}", item.node.0.node_id);
+            }
+            assert!(prepared.work_items.iter().any(|item|
+                item.ancestor_bloom != crate::css::matching::AncestorBloom::new()), "{label}");
+        };
+        let mut sheet = Stylesheet::default();
+        sheet.parse_and_add_author(".owner .target{color:red}#second p{color:blue}li{color:green}");
+        sheet.rebuild_index();
+        check(&prepare_cascade_match(&doc.root, &sheet, 400.0, 300.0, None, false), "full");
+        check(&prepare_cascade_match(&doc.root, &sheet, 400.0, 300.0, None, true), "candidates");
+        let mut probe_sheet = Stylesheet::default();
+        probe_sheet.parse_and_add_author(".owner .target:hover{color:red}.row > p:focus{color:blue}.list li:active{color:green}");
+        probe_sheet.rebuild_index();
+        assert!(ancestry_only_probe_sheet(&probe_sheet));
+        let none = HashSet::new();
+        let no_nodes = HashSet::new();
+        let filter = ProbeSubjectFilter {
+            local_rules: &none, affected_nodes: &no_nodes,
+            ancestor_hover: None, context_free: false,
+        };
+        check(&prepare_cascade_probe(&doc.root, &probe_sheet, 400.0, 300.0, None, true, Some(&filter)),
+            "ancestry_only");
     }
 
     #[test]
@@ -2126,7 +3087,7 @@ mod tests {
         let target = doc.get_element_by_id("target").unwrap();
         let selected = HashSet::from([target]);
         let mut items = Vec::new();
-        flatten_tree_for_cascade::<false>(&doc.root, &mut Vec::new(), &mut Vec::new(), 0, 1, 0, 1, &std::sync::Arc::new(Vec::new()), 0, &std::sync::Arc::new(MatchSiblingNodes(Vec::new())), 0, &mut items, Some(&selected), None, &CascadeCancellation::new(None), crate::css::matching::SelectorTreeView::Raw, None).unwrap();
+        flatten_tree_for_cascade::<false>(&doc.root, &mut Vec::new(), &crate::css::matching::AncestorBloom::new(), &mut Vec::new(), &AncestorSnapshot::default(), 0, 1, 0, 1, &std::sync::Arc::new(Vec::new()), 0, &std::sync::Arc::new(MatchSiblingNodes(Vec::new())), 0, &mut items, Some(&selected), None, &CascadeCancellation::new(None), crate::css::matching::SelectorTreeView::Raw, None).unwrap();
         assert_eq!(items.len(), 1);
         let item = &items[0];
         assert_eq!(item.node.0.node_id, target);
@@ -2145,7 +3106,7 @@ mod tests {
             "<div><span id='first'></span><span id='second'></span><span id='third'></span></div>",
         );
         let mut work_items = Vec::new();
-        flatten_tree_for_cascade::<false>(&doc.root, &mut Vec::new(), &mut Vec::new(), 0, 1, 0, 1, &std::sync::Arc::new(Vec::new()), 0, &std::sync::Arc::new(MatchSiblingNodes(Vec::new())), 0, &mut work_items, None, None, &CascadeCancellation::new(None), crate::css::matching::SelectorTreeView::Raw, None).unwrap();
+        flatten_tree_for_cascade::<false>(&doc.root, &mut Vec::new(), &crate::css::matching::AncestorBloom::new(), &mut Vec::new(), &AncestorSnapshot::default(), 0, 1, 0, 1, &std::sync::Arc::new(Vec::new()), 0, &std::sync::Arc::new(MatchSiblingNodes(Vec::new())), 0, &mut work_items, None, None, &CascadeCancellation::new(None), crate::css::matching::SelectorTreeView::Raw, None).unwrap();
         let find = |id| {
             work_items
                 .iter()
@@ -2206,7 +3167,7 @@ mod tests {
             crate::dom::query_selector(&doc.root, ".target")
                 .unwrap()
                 .style
-                .color
+                .text.color
         };
         assert_eq!(apply(800.0), Color::rgb(255, 0, 0));
         assert_eq!(apply(400.0), Color::rgb(0, 0, 255));

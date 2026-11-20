@@ -112,6 +112,97 @@ pub(super) fn ident_code_point(ch: char) -> bool {
             | 0xF900..=0xFDCF | 0xFDF0..=0xFFFD | 0x10000..=0x10FFFF)
 }
 
+/// CSS Syntax 3 §4.3.7: decode escapes in a declaration value's names so
+/// keyword and function matching sees `block` for `\62 lock`. An escape is
+/// decoded only where its character retokenizes the same: a name-start
+/// character (`e`/`E` excepted directly after a digit), or a digit or `-`
+/// continuing a name that already holds a name-start character or opens with
+/// `--`. Anything else (`\2d 5px`, the `\30` in `1\30 px` or `-5\30 px`, the
+/// `\31` in `-\31 0px`) stays escaped, as do strings and `url()` contents.
+pub(crate) fn decode_value_escapes(value: &str) -> std::borrow::Cow<'_, str> {
+    if !value.contains('\\') {
+        return std::borrow::Cow::Borrowed(value);
+    }
+    let mut out = String::with_capacity(value.len());
+    let mut in_name = false;
+    let mut name_start_at = 0;
+    let mut name_out_start = 0;
+    let mut chars = value.char_indices().peekable();
+    while let Some((at, ch)) = chars.next() {
+        match ch {
+            '"' | '\'' => {
+                in_name = false;
+                out.push(ch);
+                while let Some((_, inner)) = chars.next() {
+                    out.push(inner);
+                    if inner == '\\' {
+                        if let Some((_, escaped)) = chars.next() { out.push(escaped); }
+                    } else if inner == ch {
+                        break;
+                    }
+                }
+            }
+            '(' if in_name && is_url_name(&value[name_start_at..at])
+                && !value[at + 1..].trim_start().starts_with(['"', '\'']) =>
+            {
+                in_name = false;
+                out.push(ch);
+                while let Some((_, inner)) = chars.next() {
+                    out.push(inner);
+                    if inner == '\\' {
+                        if let Some((_, escaped)) = chars.next() { out.push(escaped); }
+                    } else if inner == ')' {
+                        break;
+                    }
+                }
+            }
+            '\\' => {
+                let mut rest = value[at + 1..].chars().peekable();
+                let before = rest.clone().count();
+                let decoded = super::parser::read_css_ident_escape(&mut rest);
+                let consumed: usize = value[at + 1..].chars().take(before - rest.count())
+                    .map(char::len_utf8).sum();
+                let raw = &value[at..at + 1 + consumed];
+                let after_digit = out.chars().last().is_some_and(|last| last.is_ascii_digit());
+                // A digit or `-` keeps a name a name only once it is one: `-5`
+                // and `-` alone still tokenize as numbers.
+                let real_name = in_name && {
+                    let name = &out[name_out_start..];
+                    name.starts_with("--") || name.chars()
+                        .any(|ch| ch.is_ascii_alphabetic() || ch == '_' || !ch.is_ascii())
+                };
+                let safe = decoded.is_some_and(|decoded| {
+                    let name_start = decoded.is_ascii_alphabetic() || decoded == '_' || !decoded.is_ascii();
+                    (name_start && ident_code_point(decoded)
+                        && !(after_digit && !in_name && matches!(decoded, 'e' | 'E')))
+                        || (real_name && (decoded.is_ascii_digit() || decoded == '-'))
+                });
+                if safe {
+                    if !in_name { name_start_at = at; name_out_start = out.len(); }
+                    out.push(decoded.unwrap());
+                    in_name = true;
+                } else {
+                    if !in_name && consumed > 0 { name_start_at = at; name_out_start = out.len(); }
+                    out.push_str(raw);
+                    in_name = consumed > 0;
+                }
+                for _ in 0..raw[1..].chars().count() { chars.next(); }
+            }
+            _ => {
+                // A `-` before a digit or `.` is a number's sign.
+                let sign = ch == '-' && !in_name
+                    && chars.peek().is_some_and(|&(_, next)| next.is_ascii_digit() || next == '.');
+                let continues = !sign && ident_code_point(ch) && (in_name
+                    || ch.is_ascii_alphabetic() || ch == '_' || !ch.is_ascii() || ch == '-');
+                if continues && !in_name { name_start_at = at; name_out_start = out.len(); }
+                in_name = continues && !(ch.is_ascii_digit() && !in_name);
+                out.push(ch);
+            }
+        }
+    }
+    std::borrow::Cow::Owned(out)
+}
+
 fn escape(bytes: &[u8], at: usize) -> bool {
     bytes.get(at) == Some(&b'\\')
         && bytes
@@ -535,6 +626,18 @@ impl RuleBoundaryScanner {
     }
 }
 
+/// CSS Syntax's parse-a-rule entry point requires EOF after the first rule.
+pub(super) fn has_cssom_rule_tail(source: &str) -> bool {
+    let mut first_end = None;
+    RuleBoundaryScanner::default().scan(source, true, |end| {
+        first_end.get_or_insert(end);
+    });
+    first_end.is_some_and(|end| {
+        let tail = &source[end..];
+        trivia_prefix(tail).0 != tail.len()
+    })
+}
+
 /// Comments disappear between tokens but do not satisfy grammar requiring whitespace.
 pub(super) fn trivia_prefix(source: &str) -> (usize, bool) {
     let mut tokens = Tokens::new(source);
@@ -660,6 +763,14 @@ pub(super) fn at_keyword(source: &str) -> Option<(std::borrow::Cow<'_, str>, usi
         .then(|| decode_name(&token.text[1..]).map(|name| (name, token.text.len())))?
 }
 
+/// The decoded name and byte length of an `<ident-token>` at the start of
+/// `source`, if one starts there.
+pub(super) fn consume_identifier(source: &str) -> Option<(String, usize)> {
+    let token = Tokens::new(source).next()?;
+    (token.kind == Kind::Ident)
+        .then(|| decode_name(token.text).map(|name| (name.into_owned(), token.text.len())))?
+}
+
 fn decode_name(source: &str) -> Option<std::borrow::Cow<'_, str>> {
     if !source.contains('\\') {
         return Some(std::borrow::Cow::Borrowed(source));
@@ -713,7 +824,7 @@ pub(super) fn find_function(source: &str, name: &str) -> Option<(usize, usize)> 
 }
 
 /// URL tokens are opaque; quoted URLs instead have a function and string body.
-pub(super) fn url_body(source: &str) -> Option<(&str, usize, bool)> {
+pub(crate) fn url_body(source: &str) -> Option<(&str, usize, bool)> {
     let name_end = consume_name(source, 0);
     if source.as_bytes().get(name_end) != Some(&b'(') || !is_url_name(&source[..name_end]) {
         return None;
@@ -956,6 +1067,74 @@ pub(super) fn rewrite_dimension_units<'a>(source: &'a str,
     } else { std::borrow::Cow::Borrowed(source) }
 }
 
+/// Multiplies each dimension token by `factor(unit)` (a `None` keeps it), and
+/// the translation numbers of `matrix()`/`matrix3d()` by `matrix` when given:
+/// a matrix's e/f (m41..m43) are lengths in px written as numbers, and
+/// `matrix3d()`'s perspective terms (m14, m24, m34, per px) are divided by it. Strings,
+/// URLs and percentages are untouched. Used by CSS `zoom` (`css::zoom`).
+pub(super) fn scale_dimensions<'a>(source: &'a str, mut factor: impl FnMut(&str) -> Option<f32>,
+    matrix: Option<f32>,
+) -> std::borrow::Cow<'a, str> {
+    fn number(value: f32) -> String {
+        if value == value.trunc() && value.abs() < 1e15 { format!("{}", value as i64) } else { format!("{value}") }
+    }
+    let mut out: Option<String> = None;
+    let mut copied = 0;
+    // (translation argument indices, per-px argument indices, current
+    // argument index, paren depth)
+    let mut matrix_args: Option<(&[usize], &[usize], usize, usize)> = None;
+    let mut depth = 0usize;
+    for token in Tokens::new(source) {
+        let mut replacement = None;
+        match token.kind {
+            Kind::Function => {
+                depth += 1;
+                if matrix.is_some() && matrix_args.is_none() {
+                    let name = token.text[..token.text.len() - 1].to_ascii_lowercase();
+                    matrix_args = match name.as_str() {
+                        "matrix" => Some((&[4, 5], &[], 0, depth)),
+                        "matrix3d" => Some((&[12, 13, 14], &[3, 7, 11], 0, depth)),
+                        _ => None,
+                    };
+                }
+            }
+            Kind::Open(_) => depth += 1,
+            Kind::Close(_) => {
+                if matrix_args.is_some_and(|(_, _, _, at)| at == depth) { matrix_args = None; }
+                depth = depth.saturating_sub(1);
+            }
+            Kind::Delim(b',') => {
+                if let Some((_, _, index, at)) = &mut matrix_args && *at == depth { *index += 1; }
+            }
+            Kind::Number => {
+                if let (Some(scale), Some((lengths, per_px, index, at))) = (matrix, matrix_args)
+                    && at == depth && (lengths.contains(&index) || per_px.contains(&index))
+                    && let Ok(value) = token.text.parse::<f32>() && value != 0.0 {
+                    replacement = Some(number(if lengths.contains(&index) { value * scale } else { value / scale }));
+                }
+            }
+            Kind::Dimension => {
+                if let Some((value, unit, _)) = numeric_token(token.text)
+                    && let Some(scale) = factor(&unit) && scale != 1.0 {
+                    let end = consume_number(token.text.as_bytes(), 0);
+                    replacement = Some(format!("{}{}", number(value * scale), &token.text[end..]));
+                }
+            }
+            _ => {}
+        }
+        if let Some(replacement) = replacement {
+            let out = out.get_or_insert_with(|| String::with_capacity(source.len()));
+            out.push_str(&source[copied..token.start]);
+            out.push_str(&replacement);
+            copied = token.start + token.text.len();
+        }
+    }
+    if let Some(mut out) = out {
+        out.push_str(&source[copied..]);
+        std::borrow::Cow::Owned(out)
+    } else { std::borrow::Cow::Borrowed(source) }
+}
+
 impl<'a> Tokens<'a> {
     fn new(source: &'a str) -> Self {
         Self { source, offset: 0 }
@@ -1156,6 +1335,11 @@ impl ComponentWriter {
     pub(super) fn finish(self) -> String {
         self.output
     }
+
+    /// Bytes written so far.
+    pub(super) fn len(&self) -> usize {
+        self.output.len()
+    }
 }
 
 /// Find punctuation outside component blocks; strings and URL tokens are opaque.
@@ -1243,6 +1427,43 @@ pub(super) fn visit_top_level_idents(
 
 /// Validate the declaration-value token grammar and locate its optional priority.
 /// Open blocks and strings are closed implicitly at EOF by CSS tokenization.
+/// css-syntax-3 §5.4: EOF closes every open string, function and block.
+/// `Some` appends the missing quote and closers to a source that ends
+/// inside one (`var(--a, "` becomes `var(--a, "")`); `None` when nothing
+/// is open.
+/// Whether `source` holds a bad-string or bad-url token (css-syntax-3
+/// §4.3.5/§4.3.6), which makes any declaration containing it invalid.
+pub(crate) fn has_bad_token(source: &str) -> bool {
+    Tokens::new(source).any(|token| matches!(token.kind, Kind::BadString | Kind::BadUrl))
+}
+
+pub(crate) fn close_at_eof(source: &str) -> Option<String> {
+    let mut blocks = Vec::new();
+    let mut open_quote = None;
+    for token in Tokens::new(source) {
+        match token.kind {
+            // A bad string or url (a newline inside the quotes) makes the
+            // declaration invalid; closing it would revive it.
+            Kind::BadString | Kind::BadUrl => return None,
+            Kind::Function | Kind::Open(b'(') => blocks.push(')'),
+            Kind::Open(b'[') => blocks.push(']'),
+            Kind::Open(b'{') => blocks.push('}'),
+            Kind::Close(byte) => { if blocks.last() == Some(&(byte as char)) { blocks.pop(); } }
+            Kind::String => {
+                let (_, _, closed) = Tokens::new(token.text).string(0);
+                if !closed { open_quote = Some(token.text.as_bytes()[0] as char); }
+            }
+            _ => {}
+        }
+    }
+    if blocks.is_empty() && open_quote.is_none() { return None; }
+    let mut closed = String::with_capacity(source.len() + blocks.len() + 1);
+    closed.push_str(source);
+    closed.extend(open_quote);
+    closed.extend(blocks.iter().rev());
+    Some(closed)
+}
+
 pub(super) fn declaration_priority(source: &str) -> Option<Option<usize>> {
     let mut blocks = Vec::new();
     let mut priority = None;
@@ -1263,6 +1484,32 @@ pub(super) fn declaration_priority(source: &str) -> Option<Option<usize>> {
         }
     }
     Some(priority)
+}
+
+/// The byte offset of the first top-level `:` of `source` (outside strings,
+/// functions and blocks), for splitting a `<style-feature-plain>`.
+pub(super) fn top_level_colon(source: &str) -> Option<usize> {
+    let mut depth = 0usize;
+    for token in Tokens::new(source) {
+        match token.kind {
+            Kind::Function | Kind::Open(_) => depth += 1,
+            Kind::Close(_) => depth = depth.saturating_sub(1),
+            Kind::Delim(b':') if depth == 0 => return Some(token.start),
+            _ => {}
+        }
+    }
+    None
+}
+
+/// css-syntax-3 §8.2 `<declaration-value>` (no bad tokens, unmatched
+/// closers, top-level `;` or `!`), optionally followed by `!important`
+/// when `priority` is allowed (a `<style-feature-plain>` value).
+pub(super) fn is_declaration_value(source: &str, priority: bool) -> bool {
+    match declaration_priority(source) {
+        Some(None) => true,
+        Some(Some(at)) => priority && source[at + 1..].trim().eq_ignore_ascii_case("important"),
+        None => false,
+    }
 }
 
 pub(super) fn normalize_comments(source: &str) -> String {
@@ -1327,7 +1574,7 @@ pub(crate) fn split_component_tokens(source: &str) -> Vec<&str> {
     values
 }
 
-pub(super) fn split_component_values(source: &str) -> Vec<&str> {
+pub(crate) fn split_component_values(source: &str) -> Vec<&str> {
     let mut values = Vec::new();
     let mut blocks = Vec::new();
     let mut start = None;

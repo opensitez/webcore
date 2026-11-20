@@ -69,7 +69,7 @@ pub(crate) fn compute_length_percentage(
 /// Bit 2 is a cached source hint, so viewport-free styles avoid the field walk.
 pub(crate) fn bind_computed_viewport_axes(style: &mut ComputedStyle) {
     if style.rare().viewport_style_axes & 4 == 0 { return; }
-    let axes = ViewportAxes::from(style.writing_mode);
+    let axes = ViewportAxes::from(style.text.writing_mode);
     super::fill_stroke::bind_viewport_axes(style, axes);
     fn bind_source(source: &mut String, axes: ViewportAxes) {
         if let std::borrow::Cow::Owned(bound) = super::syntax::rewrite_dimension_units(source,
@@ -77,72 +77,72 @@ pub(crate) fn bind_computed_viewport_axes(style: &mut ComputedStyle) {
             *source = bound;
         }
     }
-    bind_source(&mut style.border_image_width, axes);
-    bind_source(&mut style.border_image_outset, axes);
-    if style.css_transform.bind_viewport_axes(axes) {
-        style.transform = style.css_transform.computed_source();
+    bind_source(&mut style.border.border_image_width, axes);
+    bind_source(&mut style.border.border_image_outset, axes);
+    if style.effects.css_transform.bind_viewport_axes(axes) {
+        style.effects.transform = style.effects.css_transform.computed_source();
     }
-    style.css_translate.bind_viewport_axes(axes);
-    style.css_rotate.bind_viewport_axes(axes);
-    style.css_scale.bind_viewport_axes(axes);
-    style.width.bind_viewport_axes(axes);
-    style.height.bind_viewport_axes(axes);
-    style.min_width.bind_viewport_axes(axes);
-    style.max_width.bind_viewport_axes(axes);
-    style.min_height.bind_viewport_axes(axes);
-    style.max_height.bind_viewport_axes(axes);
-    style.margin_top.bind_viewport_axes(axes);
-    style.margin_right.bind_viewport_axes(axes);
-    style.margin_bottom.bind_viewport_axes(axes);
-    style.margin_left.bind_viewport_axes(axes);
-    style.padding_top.bind_viewport_axes(axes);
-    style.padding_right.bind_viewport_axes(axes);
-    style.padding_bottom.bind_viewport_axes(axes);
-    style.padding_left.bind_viewport_axes(axes);
-    style.border_top_width.bind_viewport_axes(axes);
-    style.border_right_width.bind_viewport_axes(axes);
-    style.border_bottom_width.bind_viewport_axes(axes);
-    style.border_left_width.bind_viewport_axes(axes);
-    style.border_radius.bind_viewport_axes(axes);
-    style.top.bind_viewport_axes(axes);
-    style.right.bind_viewport_axes(axes);
-    style.bottom.bind_viewport_axes(axes);
-    style.left.bind_viewport_axes(axes);
-    style.font_size.bind_viewport_axes(axes);
-    style.line_height.bind_viewport_axes(axes);
-    style.letter_spacing.bind_viewport_axes(axes);
-    style.word_spacing.bind_viewport_axes(axes);
-    style.text_indent.bind_viewport_axes(axes);
-    style.flex_basis.bind_viewport_axes(axes);
-    style.gap.bind_viewport_axes(axes);
-    style.row_gap.bind_viewport_axes(axes);
-    style.column_gap.bind_viewport_axes(axes);
-    style.gradient_radial_radius_x.bind_viewport_axes(axes);
-    style.gradient_radial_radius_y.bind_viewport_axes(axes);
-    style.gradient_radial_position_x.bind_viewport_axes(axes);
-    style.gradient_radial_position_y.bind_viewport_axes(axes);
-    style.background_size_w.bind_viewport_axes(axes);
-    style.background_size_h.bind_viewport_axes(axes);
-    style.background_position_x.bind_viewport_axes(axes);
-    style.background_position_y.bind_viewport_axes(axes);
-    style.outline_width.bind_viewport_axes(axes);
-    style.outline_offset.bind_viewport_axes(axes);
+    style.effects.css_translate.bind_viewport_axes(axes);
+    style.effects.css_rotate.bind_viewport_axes(axes);
+    style.effects.css_scale.bind_viewport_axes(axes);
+    style.box_.width.bind_viewport_axes(axes);
+    style.box_.height.bind_viewport_axes(axes);
+    style.box_.min_width.bind_viewport_axes(axes);
+    style.box_.max_width.bind_viewport_axes(axes);
+    style.box_.min_height.bind_viewport_axes(axes);
+    style.box_.max_height.bind_viewport_axes(axes);
+    style.spacing.margin_top.bind_viewport_axes(axes);
+    style.spacing.margin_right.bind_viewport_axes(axes);
+    style.spacing.margin_bottom.bind_viewport_axes(axes);
+    style.spacing.margin_left.bind_viewport_axes(axes);
+    style.spacing.padding_top.bind_viewport_axes(axes);
+    style.spacing.padding_right.bind_viewport_axes(axes);
+    style.spacing.padding_bottom.bind_viewport_axes(axes);
+    style.spacing.padding_left.bind_viewport_axes(axes);
+    style.border.border_top_width.bind_viewport_axes(axes);
+    style.border.border_right_width.bind_viewport_axes(axes);
+    style.border.border_bottom_width.bind_viewport_axes(axes);
+    style.border.border_left_width.bind_viewport_axes(axes);
+    style.border.border_radius.bind_viewport_axes(axes);
+    style.box_.top.bind_viewport_axes(axes);
+    style.box_.right.bind_viewport_axes(axes);
+    style.box_.bottom.bind_viewport_axes(axes);
+    style.box_.left.bind_viewport_axes(axes);
+    style.font.font_size.bind_viewport_axes(axes);
+    style.font.line_height.bind_viewport_axes(axes);
+    style.font.letter_spacing.bind_viewport_axes(axes);
+    style.font.word_spacing.bind_viewport_axes(axes);
+    style.text.text_indent.bind_viewport_axes(axes);
+    style.layout.flex_basis.bind_viewport_axes(axes);
+    style.layout.gap.bind_viewport_axes(axes);
+    style.layout.row_gap.bind_viewport_axes(axes);
+    style.layout.column_gap.bind_viewport_axes(axes);
+    style.background.gradient_radial_radius_x.bind_viewport_axes(axes);
+    style.background.gradient_radial_radius_y.bind_viewport_axes(axes);
+    style.background.gradient_radial_position_x.bind_viewport_axes(axes);
+    style.background.gradient_radial_position_y.bind_viewport_axes(axes);
+    style.background.background_size_w.bind_viewport_axes(axes);
+    style.background.background_size_h.bind_viewport_axes(axes);
+    style.background.background_position_x.bind_viewport_axes(axes);
+    style.background.background_position_y.bind_viewport_axes(axes);
+    style.border.outline_width.bind_viewport_axes(axes);
+    style.border.outline_offset.bind_viewport_axes(axes);
     style.border_spacing_h.bind_viewport_axes(axes);
     style.border_spacing_v.bind_viewport_axes(axes);
     style.cell_padding.bind_viewport_axes(axes);
-    style.border_top_left_radius.bind_viewport_axes(axes);
-    style.border_top_right_radius.bind_viewport_axes(axes);
-    style.border_bottom_left_radius.bind_viewport_axes(axes);
-    style.border_bottom_right_radius.bind_viewport_axes(axes);
-    style.border_top_left_radius_y.bind_viewport_axes(axes);
-    style.border_top_right_radius_y.bind_viewport_axes(axes);
-    style.border_bottom_right_radius_y.bind_viewport_axes(axes);
-    style.border_bottom_left_radius_y.bind_viewport_axes(axes);
-    style.object_position_x.bind_viewport_axes(axes);
-    style.object_position_y.bind_viewport_axes(axes);
-    style.text_decoration_thickness.bind_viewport_axes(axes);
-    style.contain_intrinsic_width.bind_viewport_axes(axes);
-    style.contain_intrinsic_height.bind_viewport_axes(axes);
+    style.border.border_top_left_radius.bind_viewport_axes(axes);
+    style.border.border_top_right_radius.bind_viewport_axes(axes);
+    style.border.border_bottom_left_radius.bind_viewport_axes(axes);
+    style.border.border_bottom_right_radius.bind_viewport_axes(axes);
+    style.border.border_top_left_radius_y.bind_viewport_axes(axes);
+    style.border.border_top_right_radius_y.bind_viewport_axes(axes);
+    style.border.border_bottom_right_radius_y.bind_viewport_axes(axes);
+    style.border.border_bottom_left_radius_y.bind_viewport_axes(axes);
+    style.box_.object_position_x.bind_viewport_axes(axes);
+    style.box_.object_position_y.bind_viewport_axes(axes);
+    style.box_.text_decoration_thickness.bind_viewport_axes(axes);
+    style.box_.contain_intrinsic_width.bind_viewport_axes(axes);
+    style.box_.contain_intrinsic_height.bind_viewport_axes(axes);
     style.scroll_padding_top.bind_viewport_axes(axes);
     style.scroll_padding_right.bind_viewport_axes(axes);
     style.scroll_padding_bottom.bind_viewport_axes(axes);
@@ -152,9 +152,11 @@ pub(crate) fn bind_computed_viewport_axes(style: &mut ComputedStyle) {
     style.scroll_margin_bottom.bind_viewport_axes(axes);
     style.scroll_margin_left.bind_viewport_axes(axes);
     style.shape_margin.bind_viewport_axes(axes);
-    style.column_width.bind_viewport_axes(axes);
-    style.column_rule_width.bind_viewport_axes(axes);
-    style.text_underline_offset.bind_viewport_axes(axes);
+    style.layout.column_width.bind_viewport_axes(axes);
+    style.layout.column_height.bind_viewport_axes(axes);
+    style.layout.column_rule_width.bind_viewport_axes(axes);
+    style.layout.row_rule_width.bind_viewport_axes(axes);
+    style.text.text_underline_offset.bind_viewport_axes(axes);
     fn stops(values: &mut [GradientStop], axes: ViewportAxes) {
         for stop in values {
             if let Some(GradientStopPosition::LengthPercentage(value)) = &mut stop.authored_position {
@@ -176,13 +178,14 @@ pub(crate) fn bind_computed_viewport_axes(style: &mut ComputedStyle) {
                 .into_iter().flatten() { value.bind_viewport_axes(axes); }
         }
     }
-    tracks(std::slice::from_mut(&mut style.grid_auto_columns), axes);
-    tracks(std::slice::from_mut(&mut style.grid_auto_rows), axes);
+    tracks(std::slice::from_mut(&mut style.layout.grid_auto_columns), axes);
+    tracks(std::slice::from_mut(&mut style.layout.grid_auto_rows), axes);
+    if matches!(style.text.tab_size, TabSize::Length(_))
+        && let TabSize::Length(value) = &mut style.text.tab_size { value.bind_viewport_axes(axes); }
     let rare = style.rare_mut();
     rare.text_stroke_width.bind_viewport_axes(axes);
     bind_source(&mut rare.mask_position, axes);
     bind_source(&mut rare.mask_size, axes);
-    if let TabSize::Length(value) = &mut rare.tab_size { value.bind_viewport_axes(axes); }
     for value in [&mut rare.svg_stroke_width, &mut rare.svg_stroke_dashoffset].into_iter().flatten() {
         value.bind_viewport_axes(axes);
     }
@@ -202,13 +205,16 @@ pub(crate) fn bind_computed_viewport_axes(style: &mut ComputedStyle) {
     stops(&mut rare.gradient_stops, axes);
     for value in &mut rare.additional_background_layers { layer(value, axes); }
     for value in [&mut rare.mask_gradient, &mut rare.border_image_gradient].into_iter().flatten() {
-        layer(&mut std::sync::Arc::make_mut(value).image, axes);
+        if let Some(image) = std::sync::Arc::make_mut(value).gradient_mut() { layer(image, axes); }
     }
     for value in &mut rare.additional_mask_images {
-        if let Some(value) = &mut value.gradient { layer(&mut std::sync::Arc::make_mut(value).image, axes); }
+        if let Some(image) = value.gradient.as_mut().and_then(|value| std::sync::Arc::make_mut(value).gradient_mut()) {
+            layer(image, axes);
+        }
     }
     for values in [&mut rare.grid_auto_columns_tail, &mut rare.grid_auto_rows_tail,
-        &mut rare.grid_template_columns, &mut rare.grid_template_rows, &mut rare.auto_repeat_columns] {
+        &mut rare.grid_template_columns, &mut rare.grid_template_rows, &mut rare.auto_repeat_columns,
+        &mut rare.auto_repeat_rows] {
         tracks(values, axes);
     }
 }
@@ -248,6 +254,12 @@ fn compute_length_percentage_in(value: &mut CssLength, resolve: &impl Fn(&CssLen
         | CssLength::Cqmin(_) | CssLength::Cqmax(_) if viewport != ComputedViewport::OwnerResolved => {},
         CssLength::Calc(terms) if percentages || viewport == ComputedViewport::Live &&
             (terms[4] != 0.0 || terms[5] != 0.0 || terms[4].is_sign_negative() || terms[5].is_sign_negative()) => {
+            // Computed linear values can cross several inheritance/finalization
+            // boundaries. Do not resolve their absolute component again.
+            let end = if viewport == ComputedViewport::Live { 4 } else { 6 };
+            if terms[2..end].iter().all(|term| *term == 0.0 && !term.is_sign_negative()) {
+                return;
+            }
             let percent = std::mem::replace(&mut terms[0], 0.0);
             let vw = if viewport == ComputedViewport::Live { std::mem::replace(&mut terms[4], 0.0) } else { 0.0 };
             let vh = if viewport == ComputedViewport::Live { std::mem::replace(&mut terms[5], 0.0) } else { 0.0 };
@@ -264,7 +276,23 @@ fn compute_length_percentage_in(value: &mut CssLength, resolve: &impl Fn(&CssLen
             for arg in args.iter_mut() { compute_length_percentage_in(arg, resolve, viewport); }
         },
         CssLength::FitContentArg(arg) => compute_length_percentage_in(arg, resolve, viewport),
+        CssLength::CalcSize(size) => compute_calc_size_lengths(size, resolve, viewport),
         _ => *value = CssLength::Px(resolve(value)),
+    }
+}
+
+/// The canonical calculation and the written form alike: the computed value
+/// serializes as written with absolute lengths (Chrome 155:
+/// `calc-size(30px, 25em)` computes to `calc-size(30px, 400px)`).
+fn compute_calc_size_lengths(size: &mut crate::types::CalcSize, resolve: &impl Fn(&CssLength) -> f32,
+    viewport: ComputedViewport) {
+    compute_calculation_lengths(&mut size.calculation, resolve, viewport);
+    if let Some(written) = size.specified.as_mut() {
+        compute_calculation_lengths(&mut written.calculation, resolve, viewport);
+        match &mut written.basis {
+            crate::types::CalcSizeSpecifiedBasis::Length(sum) => compute_calculation_lengths(sum, resolve, viewport),
+            crate::types::CalcSizeSpecifiedBasis::Nested(inner) => compute_calc_size_lengths(inner, resolve, viewport),
+        }
     }
 }
 
@@ -287,6 +315,7 @@ pub(crate) fn length_needs_viewport_context(value: &CssLength) -> bool {
         CssLength::Min(values) | CssLength::Max(values) => values.iter().any(length_needs_viewport_context),
         CssLength::Clamp(values) => values.iter().any(length_needs_viewport_context),
         CssLength::FitContentArg(value) => length_needs_viewport_context(value),
+        CssLength::CalcSize(value) => calculation(&value.calculation),
         _ => false,
     }
 }
@@ -330,6 +359,7 @@ fn computed_lengths_preserve_measured_font_units_without_freezing_fallbacks() {
     let fonts = crate::types::FontRelativeMetrics {
         current: crate::types::FontRelativeRatios { ch: Some(0.7), ..Default::default() },
         root: crate::types::FontRelativeRatios { ch: Some(0.6), ..Default::default() },
+        ..Default::default()
     };
     for (source, expected) in [
         (".25rch", 3.0),
@@ -376,8 +406,111 @@ fn computed_length_components_reuse_trees_and_keep_deferred_units() {
         QueryContainerSizes { width: Some(100.0), ..Default::default() }) - 22.0).abs() < 0.001);
 }
 
+#[cfg(test)]
+#[test]
+fn owner_computed_lengths_freeze_measured_and_container_components_not_percentages() {
+    let metrics = FontRelativeMetrics {
+        current: FontRelativeRatios { ex: Some(0.45), ch: Some(0.7), ic: Some(0.95), cap: Some(0.65) },
+        root: FontRelativeRatios { ex: Some(0.5), ch: Some(0.6), ic: Some(1.0), cap: Some(0.75) },
+        ..Default::default()
+    };
+    let query = QueryContainerSizes { width: Some(300.0), height: Some(200.0),
+        inline: Some(300.0), block: Some(200.0), fallback_vertical: false };
+    for axes in [ViewportAxes::Horizontal, ViewportAxes::Vertical] {
+        for source in [
+            "1ex", "1ch", "1ic", "1cap", "1rex", "1rch", "1ric", "1rcap",
+            "10cqw", "10cqh", "10cqi", "10cqb", "10cqmin", "10cqmax",
+            "calc(10% + 1ch + 10cqi)",
+            "calc(10% + 1rch + 10cqb)",
+            "min(calc(10% + 1ch), 10cqi)",
+            "clamp(1ex, calc(25% + 1rcap), 20cqmax)",
+            "hypot(10%, 1ch, 10cqi)",
+            "round(up, calc(10% + 1ch), 1rch)",
+        ] {
+            let specified = super::parse_length(source);
+            let mut computed = specified.clone();
+            let resolve_owner = |length: &CssLength, basis| length.resolve_font_query_vp_in(
+                20.0, basis, 12.0, 800.0, 600.0, query, &metrics, axes);
+            compute_owner_length_percentage(&mut computed, &|length| resolve_owner(length, 0.0));
+            assert!(!computed.has_font_relative(), "{source}: {computed:?}");
+            assert!(!super::length_needs_container_context(&computed), "{source}: {computed:?}");
+            assert_eq!(computed.has_percentage(), specified.has_percentage(), "{source}");
+            for basis in [0.0, 40.0, 120.0] {
+                let expected = resolve_owner(&specified, basis);
+                // The inheritor deliberately has different fonts, containers,
+                // viewport and writing axes; only its percentage basis is live.
+                let used = computed.resolve_font_query_vp_in(70.0, basis, 30.0,
+                    400.0, 1000.0, QueryContainerSizes::default(),
+                    &FontRelativeMetrics::default(), ViewportAxes::Horizontal);
+                assert!((used - expected).abs() < 0.001,
+                    "{source}, {axes:?}, basis={basis}: {used} != {expected}");
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn owner_computed_length_finalization_is_idempotent_for_retained_math() {
+    for source in ["10%", "calc(10% + 2em)", "min(10%, 2em)",
+        "clamp(1px, calc(25% + 1rem), 100px)", "hypot(10%, 2em)"] {
+        let mut value = super::parse_length(source);
+        compute_owner_length_percentage(&mut value, &|length| length.resolve(20.0, 0.0, 12.0));
+        let first = value.clone();
+        compute_owner_length_percentage(&mut value, &|length| length.resolve(70.0, 0.0, 30.0));
+        assert_eq!(value, first, "already-computed source changed: {source}");
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn computed_linear_lengths_skip_resolver_without_losing_live_bases() {
+    for source in ["calc(10% + 2px)", "calc(25% - 1px)", "calc(10% + 2em)"] {
+        let mut value = super::parse_length(source);
+        compute_owner_length_percentage(&mut value, &|length| length.resolve(20.0, 0.0, 12.0));
+        let first = value.clone();
+        compute_owner_length_percentage(&mut value, &|_| panic!("computed value resolved again: {source}"));
+        assert_eq!(value, first);
+    }
+    for source in ["calc(10% + 2px + 1vw)", "calc(2em + 1vh)"] {
+        let mut value = super::parse_length(source);
+        compute_length_percentage_live_viewport(&mut value, &|length| length.resolve_vp(20.0, 0.0, 12.0, 800.0, 600.0));
+        let first = value.clone();
+        compute_length_percentage_live_viewport(&mut value, &|_| panic!("live bases must remain relative"));
+        assert_eq!(value, first);
+        assert!(length_needs_viewport_context(&value));
+    }
+    let calls = std::cell::Cell::new(0);
+    let mut signed = CssLength::Calc(Box::new([10.0, 2.0, -0.0, 0.0, 0.0, 0.0]));
+    compute_owner_length_percentage(&mut signed, &|length| {
+        calls.set(calls.get() + 1);
+        length.resolve(20.0, 0.0, 12.0)
+    });
+    assert_eq!(calls.get(), 1, "signed relative zero still requires its context");
+}
+
 /// Serialize the calculation tree without losing operation precedence or units.
 /// The caller chooses specified-value or computed-value length serialization.
+/// `calc-size(<basis>, <calculation>)`, the calculation without its outer
+/// parentheses, leaves serialized by `length` (css-values-5 §6.2).
+/// A length or nested `calc-size()` basis serializes as written.
+pub(crate) fn serialize_calc_size(value: &crate::types::CalcSize, length: &impl Fn(&CssLength) -> String) -> String {
+    fn bare(node: &CalcNode, length: &impl Fn(&CssLength) -> String) -> String {
+        let calculation = serialize_calculation(node, length);
+        calculation.strip_prefix('(').and_then(|rest| rest.strip_suffix(')'))
+            .filter(|inner| { let mut depth = 0i32; inner.chars().all(|c| { depth += i32::from(c == '(') - i32::from(c == ')'); depth >= 0 }) })
+            .map_or_else(|| calculation.clone(), str::to_owned)
+    }
+    let Some(written) = value.specified.as_deref() else {
+        return format!("calc-size({}, {})", value.basis.as_css_str(), bare(&value.calculation, length));
+    };
+    let basis = match &written.basis {
+        crate::types::CalcSizeSpecifiedBasis::Length(sum) => bare(sum, length),
+        crate::types::CalcSizeSpecifiedBasis::Nested(inner) => serialize_calc_size(inner, length),
+    };
+    format!("calc-size({basis}, {})", bare(&written.calculation, length))
+}
+
 pub(crate) fn serialize_calculation(
     node: &CalcNode,
     length: &impl Fn(&CssLength) -> String,
@@ -385,6 +518,8 @@ pub(crate) fn serialize_calculation(
     let child = |node: &CalcNode| serialize_calculation(node, length);
     match node {
         CalcNode::Value(value) => length(value),
+        CalcNode::Scalar(value, CalcScalarUnit::Size) => if *value == 1.0 { "size".into() }
+            else { format!("({} * size)", serialize_math_literal(*value, "")) },
         CalcNode::Scalar(value, unit) => serialize_math_literal(
             *value,
             match unit {
@@ -394,6 +529,7 @@ pub(crate) fn serialize_calculation(
                 CalcScalarUnit::Hertz => "Hz",
                 CalcScalarUnit::Dppx => "dppx",
                 CalcScalarUnit::Percent => "%",
+                CalcScalarUnit::Size => "",
             },
         ),
         CalcNode::Add(a, b) => format!("({} + {})", child(a), child(b)),
@@ -499,12 +635,60 @@ pub(crate) fn parse_math_length(value: &str) -> CssLength {
     if result.dimension != LENGTH {
         return CssLength::Auto;
     }
-    compact_length(result.node)
+    clamped_absolute_length(result.node).unwrap_or_else(|node| compact_length(node))
+}
+
+/// The calculation argument of `calc-size()` (css-values-5 §6.2): a
+/// `<calc-sum>` length-percentage, where `size` names the basis when
+/// `size` is true. The tree is kept as written.
+pub(crate) fn parse_calc_size_calculation(value: &str, size: bool) -> Option<CalcNode> {
+    let mut parser = MathParser { input: value, pos: 0, percentage_hint: Some(LENGTH), depth: 0, size };
+    let result = parser.sum()?;
+    parser.whitespace();
+    (parser.pos == value.len() && result.dimension == LENGTH).then_some(fold_size_factors(result.node))
+}
+
+/// `size * 2` and `size / 2` as one `size` term with its factor, which
+/// serializes as `2 * size` / `0.5 * size` (WPT `calc-size-parsing`).
+fn fold_size_factors(node: CalcNode) -> CalcNode {
+    let fold = |node: Box<CalcNode>| Box::new(fold_size_factors(*node));
+    match node {
+        CalcNode::Mul(a, k) => match fold_size_factors(*a) {
+            CalcNode::Scalar(v, CalcScalarUnit::Size) => CalcNode::Scalar(v * k, CalcScalarUnit::Size),
+            a => CalcNode::Mul(Box::new(a), k),
+        },
+        CalcNode::Div(a, k) => match fold_size_factors(*a) {
+            CalcNode::Scalar(v, CalcScalarUnit::Size) if k != 0.0 => CalcNode::Scalar(v / k, CalcScalarUnit::Size),
+            a => CalcNode::Div(Box::new(a), k),
+        },
+        CalcNode::Add(a, b) => CalcNode::Add(fold(a), fold(b)),
+        CalcNode::Sub(a, b) => CalcNode::Sub(fold(a), fold(b)),
+        CalcNode::Product(a, b) => CalcNode::Product(fold(a), fold(b)),
+        CalcNode::Quotient(a, b) => CalcNode::Quotient(fold(a), fold(b)),
+        CalcNode::Function(function, args) => CalcNode::Function(function, args.into_iter().map(fold_size_factors).collect()),
+        node => node,
+    }
 }
 
 pub(crate) fn parse_math_length_without_percentage(value: &str) -> Option<CssLength> {
     let result = MathParser::parse(value, false)?;
-    (result.dimension == LENGTH).then(|| compact_length(result.node))
+    (result.dimension == LENGTH)
+        .then(|| clamped_absolute_length(result.node).unwrap_or_else(|node| compact_length(node)))
+}
+
+/// css-values-4 §10.12: a completed absolute-length calculation beyond the
+/// supported range (±∞ included) clamps into it; NaN censors to zero.
+/// Relative calculations keep their tree and resolve in context.
+fn clamped_absolute_length(node: CalcNode) -> Result<CssLength, CalcNode> {
+    if !context_independent(&node) {
+        return Err(node);
+    }
+    let value = node.resolve_context_free_wide();
+    let limit = f64::from(crate::types::MAX_LENGTH_PX);
+    if value.is_nan() || value.abs() <= limit {
+        return Err(node);
+    }
+    Ok(CssLength::Px(value.clamp(-limit, limit) as f32))
 }
 
 pub(crate) fn parse_calc_number(value: &str) -> Option<f32> {
@@ -533,7 +717,10 @@ pub(crate) fn parse_css_number(value: &str) -> Option<f32> {
         }
         number
     } else {
-        parse_calc_number(value)?
+        // css-values-4 §10.12: a completed calculation's infinite result
+        // clamps to the largest finite number (Chrome 154: `flex-grow:
+        // calc(infinity)` computes to 3.40282e+38); NaN already censored to 0.
+        parse_calc_number(value)?.clamp(f32::MIN, f32::MAX)
     };
     number.is_finite().then_some(number)
 }
@@ -566,6 +753,26 @@ pub(crate) fn parse_css_integer(value: &str) -> Option<i32> {
     Some(calculated_integer(number))
 }
 
+/// An `<integer>` in an at-rule descriptor (`@counter-style` `range`, `pad`,
+/// `system: fixed`, `additive-symbols` weights). There is no element, so
+/// font-relative units resolve against the initial font, `medium` = 16px
+/// (css-values-4 §6.1.1 "when specified in media queries and other contexts
+/// without an element"); WPT css-counter-styles `descriptor-calc` uses
+/// `sign(100em - 1px)`. Percentages have nothing to refer to.
+pub(crate) fn parse_descriptor_integer(value: &str) -> Option<i32> {
+    let value = value.trim();
+    if !is_math_function(value) {
+        return parse_css_integer(value);
+    }
+    let result = MathParser::parse(value, false)?;
+    if result.dimension != NUMBER || result.node.has_percentage() {
+        return None;
+    }
+    let number = result.node.resolve_font_query_vp_wide(16.0, 0.0, 16.0, 0.0, 0.0,
+        QueryContainerSizes::default(), &FontRelativeMetrics::default());
+    Some(calculated_integer(number))
+}
+
 pub(crate) fn calculated_integer(number: f64) -> i32 {
     let number = if number.is_nan() { 0.0 } else { number };
     // Saturate only the final integer conversion; nested infinities must
@@ -575,14 +782,32 @@ pub(crate) fn calculated_integer(number: f64) -> i32 {
 
 /// Retain context-dependent number calculations for computed-value resolution.
 pub(crate) fn parse_integer_value(value: &str) -> Option<CssValue> {
+    parse_integer_value_in(value, false)
+}
+
+/// Grid-line integers also accept `ex`/`ch`/`ic`/`cap`/`lh` math: layout
+/// redoes it with measured metrics (`grid_parse::refine_metric_grid_lines`)
+/// before placement, so the cascade's fontless ratios are only provisional.
+pub(crate) fn parse_grid_integer_value(value: &str) -> Option<CssValue> {
+    parse_integer_value_in(value, true)
+}
+
+/// `z-index` and `order` accept the same metric math as grid lines; layout
+/// redoes it with measured metrics (`apply::refine_metric_scalars`).
+pub(crate) fn parse_layout_integer_value(value: &str) -> Option<CssValue> {
+    parse_integer_value_in(value, true)
+}
+
+fn parse_integer_value_in(value: &str, font_metrics_in_layout: bool) -> Option<CssValue> {
     let value = value.trim();
     if !is_math_function(value) {
         return parse_css_integer(value).map(CssValue::Integer);
     }
     let result = MathParser::parse(value, false)?;
     // Font metrics are not available in the cascade yet. Do not substitute
-    // fontless fallback ratios for a font that has not been measured.
-    if result.dimension != NUMBER || result.node.has_font_relative() {
+    // fontless fallback ratios for a font that has not been measured, unless
+    // layout measures it again (grid lines).
+    if result.dimension != NUMBER || result.node.has_font_relative() && !font_metrics_in_layout {
         return None;
     }
     Some(if context_independent(&result.node) {
@@ -656,6 +881,18 @@ pub(crate) fn parse_css_angle_deg(value: &str) -> Option<f32> {
             return number.is_finite().then_some(number);
         }
     }
+    // A completed infinite angle calculation clamps to the representable
+    // range (css-values-4 §10.12): ±f32::MAX degrees. Chrome 154 clamps
+    // `rotate: calc(infinity * 1deg)` to ±2.86708e+15deg instead; both are
+    // implementation-defined limits.
+    let value = value.trim();
+    if is_math_function(value) {
+        return resolve_numeric_dimension_wide(value, ANGLE).map(|radians| {
+            let degrees = radians.to_degrees();
+            if degrees.is_nan() || degrees == 0.0 { 0.0 }
+            else { degrees.clamp(f64::from(f32::MIN), f64::from(f32::MAX)) as f32 }
+        });
+    }
     parse_css_dimension(value, ANGLE)
         .map(f32::to_degrees)
         .filter(|number| number.is_finite())
@@ -701,18 +938,21 @@ pub(crate) fn parse_css_angle_percentage(value: &str) -> Option<AnglePercentage>
     }
     if let Some(result) = MathParser::parse(value, false) {
         if !context_independent(&result.node) { return None; }
+        // css-values-4 §10.12: a completed infinite calculation clamps to the
+        // largest representable value (WPT conic-gradient-001,
+        // `lime 0 calc(Infinity * 1%)`); NaN is already censored to 0.
         let number = censor_top_level_zero(result.node.resolve_vp(0.0, 0.0, 0.0, 0.0, 0.0));
-        if !number.is_finite() { return None; }
+        let finite = |value: f32| value.clamp(f32::MIN, f32::MAX);
         return match result.dimension {
-            ANGLE => Some(AnglePercentage::Degrees(number.to_degrees())),
-            [0, 0, 0, 0, 0, 1] => Some(AnglePercentage::Percent(number)),
+            ANGLE => Some(AnglePercentage::Degrees(finite(number.to_degrees()))),
+            [0, 0, 0, 0, 0, 1] => Some(AnglePercentage::Percent(finite(number))),
             _ => None,
         };
     }
     let result = MathParser::parse_hint(value, Some(ANGLE))?;
     if result.dimension != ANGLE || !context_independent(&result.node) { return None; }
     let radians = censor_top_level_zero(result.node.resolve_vp(0.0, 0.0, 0.0, 0.0, 0.0));
-    radians.is_finite().then_some(AnglePercentage::Degrees(radians.to_degrees()))
+    Some(AnglePercentage::Degrees(radians.to_degrees().clamp(f32::MIN, f32::MAX)))
 }
 
 #[cfg(test)]
@@ -724,12 +964,33 @@ pub(crate) fn parse_math_angle_deg(value: &str) -> Option<f32> {
     parse_numeric_dimension(value, ANGLE).map(f32::to_degrees)
 }
 
+/// Whether a math function's type is `<angle>` or `<number>` (a `<hue>`),
+/// whether or not it needs element context to resolve. `calc(1turn * 1turn)`
+/// is neither (css-values-4 §10.9 type checking).
+pub(crate) fn math_is_angle_or_number(value: &str) -> bool {
+    is_math_function(value)
+        && MathParser::parse(value, false).is_some_and(|result| matches!(result.dimension, NUMBER | ANGLE))
+}
+
 pub(crate) fn parse_math_time_ms(value: &str) -> Option<f32> {
     parse_numeric_dimension(value, [0, 0, 1, 0, 0, 0]).map(|v| v * 1000.0)
 }
 
 pub(crate) fn parse_math_resolution_dppx(value: &str) -> Option<f32> {
     parse_numeric_dimension(value, [0, 0, 0, 0, 1, 0])
+}
+
+/// A `<resolution>` calculation that needs element context
+/// (`calc(1dppx * sign(1em - 10px))`, css-values-4 §10.7: valid wherever a
+/// resolution is). `image-set()` chooses its option outside any element, so
+/// it resolves against the initial font size (16px) and no viewport.
+pub(crate) fn parse_contextual_resolution_dppx(value: &str) -> Option<f32> {
+    if !is_math_function(value) { return None; }
+    let result = MathParser::parse(value, false)?;
+    if result.dimension != [0, 0, 0, 0, 1, 0] { return None; }
+    let number = result.node.resolve_font_query_vp_wide(16.0, 0.0, 16.0, 0.0, 0.0,
+        QueryContainerSizes::default(), &FontRelativeMetrics::default());
+    Some(censor_top_level_zero(number as f32))
 }
 
 pub(crate) fn parse_css_resolution_dppx(value: &str) -> Option<f32> {
@@ -746,8 +1007,11 @@ pub(crate) fn parse_math_alpha(value: &str) -> Option<f32> {
 
 /// Opacity retains a number/percentage calculation until its real length
 /// context is known. Other alpha consumers keep their context-free API.
+/// Font-metric math (`calc(1ex / 20px)`) is valid, as in Chrome 155: the
+/// cascade finalizes it with fontless ratios and layout measures it again
+/// (`apply::refine_metric_scalars`).
 pub(crate) fn parse_opacity_value(value: &str) -> Option<CssValue> {
-    parse_contextual_opacity(value, false)
+    parse_contextual_opacity(value, true)
 }
 
 /// Typed paint has a measured declaring-owner finalization boundary.
@@ -800,7 +1064,7 @@ pub(crate) fn parse_math_number_or_percentage(value: &str) -> Option<(f32, bool)
 
 fn context_independent(node: &CalcNode) -> bool {
     match node {
-        CalcNode::Scalar(_, _) => true,
+        CalcNode::Scalar(_, unit) => *unit != CalcScalarUnit::Size,
         CalcNode::Value(CssLength::Px(_) | CssLength::Zero) => true,
         CalcNode::Value(_) => false,
         CalcNode::Add(a, b)
@@ -844,7 +1108,7 @@ fn compact_length(node: CalcNode) -> CssLength {
 
 // A failed fold leaves the original node untouched, including nested IEEE
 // special values, without allocating a temporary fallback tree.
-fn linear_length(node: &CalcNode) -> Option<CssLength> {
+pub(crate) fn linear_length(node: &CalcNode) -> Option<CssLength> {
     fn coefficients(node: &CalcNode) -> Option<([f64; 6], u8)> {
         let mut out = [0.0; 6];
         let present;
@@ -942,6 +1206,8 @@ struct MathParser<'a> {
     pos: usize,
     percentage_hint: Option<Dimension>,
     depth: usize,
+    /// `size` names the basis of the enclosing `calc-size()` (css-values-5 §6.2).
+    size: bool,
 }
 
 impl<'a> MathParser<'a> {
@@ -956,6 +1222,7 @@ impl<'a> MathParser<'a> {
             pos: 0,
             percentage_hint,
             depth: 0,
+            size: false,
         };
         let result = parser.sum()?;
         parser.whitespace();
@@ -1083,15 +1350,27 @@ impl<'a> MathParser<'a> {
             let name = lowercase_name(name);
             if function {
                 if name == "env" {
+                    // css-env-1 §3: substitute the variable's value (or the
+                    // fallback) and read it as a parenthesized operand, so a
+                    // number variable such as `preferred-text-scale` stays a
+                    // number.
                     let (_, end) = super::syntax::function_body(&self.input[start..], consumed)?;
                     self.pos = start + end;
-                    let value = parse_length(&self.input[start..self.pos]);
-                    return (!matches!(value, CssLength::Auto)).then_some(Calculation {
-                        node: CalcNode::Value(value),
-                        dimension: LENGTH,
-                    });
+                    if self.depth >= MAX_CALC_DEPTH { return None; }
+                    let substituted = super::value_parse::resolve_environment_functions(
+                        &self.input[start..self.pos])?;
+                    let mut parser = MathParser {
+                        input: &substituted, pos: 0, percentage_hint: self.percentage_hint, depth: self.depth + 1,
+                        size: self.size,
+                    };
+                    let result = parser.sum()?;
+                    parser.whitespace();
+                    return (parser.pos == substituted.len()).then_some(result);
                 }
                 return self.function(&name);
+            }
+            if self.size && name.as_ref() == "size" {
+                return Some(Calculation { node: CalcNode::Scalar(1.0, CalcScalarUnit::Size), dimension: LENGTH });
             }
             return Some(Calculation::number(match name.as_ref() {
                 "pi" => std::f32::consts::PI,
@@ -1376,14 +1655,14 @@ mod nested_function_dimension_tests {
             let mut style = ComputedStyle::default();
             crate::css::apply_property(&mut style, "width", "80px");
             crate::css::apply_property(&mut style, "width", source);
-            assert_eq!(style.width, CssLength::Px(80.0), "{source}");
+            assert_eq!(style.box_.width, CssLength::Px(80.0), "{source}");
             assert!(!crate::css::supports::declaration_value(PropertyId::Width, source), "{source}");
         }
         let source = "calc(calc(20px * 5px) / 1px)";
         assert!(crate::css::supports::declaration_value(PropertyId::Width, source));
         let mut style = ComputedStyle::default();
         crate::css::apply_property(&mut style, "width", source);
-        assert_eq!(style.width.resolve(16.0, 100.0, 16.0), 100.0);
+        assert_eq!(style.box_.width.resolve(16.0, 100.0, 16.0), 100.0);
     }
 }
 
@@ -1414,7 +1693,7 @@ mod scalar_math_boundary_tests {
         let mut style = ComputedStyle::default();
         crate::css::apply_property(&mut style, "opacity", ".75");
         crate::css::apply_property(&mut style, "opacity", "calc(pow(1, infinity) + .5)");
-        assert_eq!(style.opacity, 0.0);
+        assert_eq!(style.effects.opacity, 0.0);
     }
 
     #[test]
@@ -1461,13 +1740,13 @@ mod scalar_math_boundary_tests {
         let mut style = ComputedStyle::default();
         crate::css::apply_property(&mut style, "opacity", ".75");
         crate::css::apply_property(&mut style, "opacity", "calc(0 / 0)");
-        assert_eq!(style.opacity, 0.0);
+        assert_eq!(style.effects.opacity, 0.0);
         crate::css::apply_property(&mut style, "order", "7");
         crate::css::apply_property(&mut style, "order", "sqrt(-1)");
-        assert_eq!(style.order, 0);
+        assert_eq!(style.layout.order, 0);
         crate::css::apply_property(&mut style, "flex-grow", "3");
         crate::css::apply_property(&mut style, "flex-grow", "calc(NaN)");
-        assert_eq!(style.flex_grow, 0.0);
+        assert_eq!(style.layout.flex_grow, 0.0);
     }
 }
 
@@ -1615,7 +1894,10 @@ mod math_edge_conformance_tests {
         for (basis, viewport, expected) in [(800.0, 800.0, 20.0), (500.0, 400.0, 1e38), (1200.0, 1200.0, 20.0)] {
             assert_eq!(value.resolve_vp(16.0, basis, 16.0, viewport, 600.0), expected);
         }
-        assert_eq!(parse_math_length("calc(1e38px * 10 / 10)"), CssLength::Px(1e38));
+        // The widened intermediate does not overflow; the completed absolute
+        // length then clamps to the supported range (css-values-4 §10.12).
+        assert_eq!(parse_math_length("calc(1e38px * 10 / 10)"), CssLength::Px(crate::types::MAX_LENGTH_PX));
+        assert_eq!(parse_math_length("calc(1e6px * 10 / 10)"), CssLength::Px(1e6));
         // Tiny final coefficients retain their AST until the basis can recover them.
         let value = parse_math_length("calc(1e-38em * 1e-10)");
         assert!(matches!(&value, CssLength::CalcExpr(_)));
@@ -1628,6 +1910,7 @@ mod math_edge_conformance_tests {
         let fonts = FontRelativeMetrics {
             current: FontRelativeRatios { ch: Some(0.7), ..Default::default() },
             root: FontRelativeRatios { ch: Some(0.6), ..Default::default() },
+            ..Default::default()
         };
         for (source, root_relative) in [
             ("calc((1e38ch * 10) / (1e38px * 10) * 1px)", false),
@@ -1805,9 +2088,9 @@ mod integer_saturation_math_tests {
                 let mut style = ComputedStyle::default();
                 crate::css::apply_property(&mut style, name, "7");
                 crate::css::apply::apply_css_value(&mut style, id, &compiled);
-                let actual = if id == PropertyId::Order { style.order } else { style.z_index };
+                let actual = if id == PropertyId::Order { style.layout.order } else { style.box_.z_index };
                 assert_eq!(actual, expected, "{name}: {source}");
-                if id == PropertyId::ZIndex { assert!(!style.z_index_is_auto); }
+                if id == PropertyId::ZIndex { assert!(!style.box_.z_index_is_auto); }
             }
         }
         assert!(crate::css::supports::declaration_value(PropertyId::Widows, "calc(infinity)"));
@@ -1866,13 +2149,13 @@ mod integer_precision_boundary_tests {
             for _ in 0..3 {
                 for (compiled, expected) in &values {
                     crate::css::apply::apply_css_value(&mut style, id, compiled);
-                    let actual = if id == PropertyId::Order { style.order } else { style.z_index };
+                    let actual = if id == PropertyId::Order { style.layout.order } else { style.box_.z_index };
                     assert_eq!(actual, *expected, "{name}");
-                    if id == PropertyId::ZIndex { assert!(!style.z_index_is_auto); }
+                    if id == PropertyId::ZIndex { assert!(!style.box_.z_index_is_auto); }
                 }
             }
             crate::css::apply_property(&mut style, name, "calc(1px)");
-            let actual = if id == PropertyId::Order { style.order } else { style.z_index };
+            let actual = if id == PropertyId::Order { style.layout.order } else { style.box_.z_index };
             assert_eq!(actual, i32::MAX - 1, "invalid dimension replaced {name}");
         }
     }
@@ -1937,10 +2220,10 @@ mod literal_integer_range_tests {
             assert!(matches!(compiled, CssValue::Integer(i32::MAX)), "{name}: {compiled:?}");
             let mut style = ComputedStyle::default();
             crate::css::apply::apply_css_value(&mut style, id, &compiled);
-            assert_eq!(if id == PropertyId::Order { style.order } else { style.z_index }, i32::MAX);
+            assert_eq!(if id == PropertyId::Order { style.layout.order } else { style.box_.z_index }, i32::MAX);
             crate::css::apply_property(&mut style, name, "7");
             crate::css::apply_property(&mut style, name, "2147483648junk");
-            assert_eq!(if id == PropertyId::Order { style.order } else { style.z_index }, 7);
+            assert_eq!(if id == PropertyId::Order { style.layout.order } else { style.box_.z_index }, 7);
         }
     }
 }
@@ -2000,16 +2283,16 @@ mod logical_viewport_tests {
                 assert_eq!(find(&doc.root, id).style.as_ref(), find(&cold.root, id).style.as_ref());
             }
             let child = &find(&doc.root, "child").style;
-            close(child.padding_left.resolve_vp(20.0, width, 16.0, width, height), width / 10.0);
-            close(child.width.resolve_vp(20.0, width, 16.0, width, height), height / 10.0);
+            close(child.spacing.padding_left.resolve_vp(20.0, width, 16.0, width, height), width / 10.0);
+            close(child.box_.width.resolve_vp(20.0, width, 16.0, width, height), height / 10.0);
             close(child.font_size_px(20.0, 16.0), width / 50.0);
-            close(child.opacity, height / 10000.0);
+            close(child.effects.opacity, height / 10000.0);
             let pseudo = child.before_style.as_ref().unwrap();
-            close(pseudo.width.resolve_vp(20.0, width, 16.0, width, height), width / 10.0);
+            close(pseudo.box_.width.resolve_vp(20.0, width, 16.0, width, height), width / 10.0);
             close(pseudo.font_size_px(20.0, 16.0), width / 50.0);
             let vertical = &find(&doc.root, "vertical").style;
             close(vertical.font_size_px(20.0, 16.0), height / 50.0);
-            close(vertical.width.resolve_vp(20.0, width, 16.0, width, height), height * 0.11 + width * 0.1);
+            close(vertical.box_.width.resolve_vp(20.0, width, 16.0, width, height), height * 0.11 + width * 0.1);
         }
     }
 
@@ -2020,8 +2303,8 @@ mod logical_viewport_tests {
             "logical viewport units depend on the CSS writing-mode property");
         for (width, height) in [(800.0, 600.0), (1000.0, 400.0), (800.0, 600.0)] {
             cascade(&mut doc, width, height);
-            assert_eq!(find(&doc.root, "value").style.width, CssLength::Px(height / 10.0));
-            assert_eq!(find(&doc.root, "reset").style.width, CssLength::Px(width / 100.0));
+            assert_eq!(find(&doc.root, "value").style.box_.width, CssLength::Px(height / 10.0));
+            assert_eq!(find(&doc.root, "reset").style.box_.width, CssLength::Px(width / 100.0));
         }
     }
 
@@ -2052,12 +2335,12 @@ mod logical_viewport_tests {
             }
             let inherited = &find(&doc.root, "child").style;
             let own = &find(&doc.root, "own").style;
-            assert_eq!(inherited.border_image_width, "calc(1vw + 5%)");
-            assert_eq!(inherited.border_image_outset, "1vh");
+            assert_eq!(inherited.border.border_image_width, "calc(1vw + 5%)");
+            assert_eq!(inherited.border.border_image_outset, "1vh");
             assert_eq!(inherited.rare().mask_size, "10vw 10vh");
             assert_eq!(inherited.rare().mask_position, "1vw 1vh");
-            assert_eq!(own.border_image_width, "calc(1vh + 5%)");
-            assert_eq!(own.border_image_outset, "1vw");
+            assert_eq!(own.border.border_image_width, "calc(1vh + 5%)");
+            assert_eq!(own.border.border_image_outset, "1vw");
             assert_eq!(own.rare().mask_size, "10vh 10vw");
             assert_eq!(own.rare().mask_position, "1vh 1vw");
         }
@@ -2066,35 +2349,35 @@ mod logical_viewport_tests {
         cascade(&mut doc, 800.0, 600.0);
         let inherited = &find(&doc.root, "child").style;
         assert_eq!(inherited.rare().mask_size, "10vh 10vw");
-        assert_eq!(inherited.border_image_outset, "1vw");
+        assert_eq!(inherited.border.border_image_outset, "1vw");
         let own = &find(&doc.root, "own").style;
         let initial = ComputedStyle::default();
         assert_eq!(own.rare().mask_size, initial.rare().mask_size);
         assert_eq!(own.rare().mask_position, initial.rare().mask_position);
-        assert_eq!(own.border_image_width, initial.border_image_width);
-        assert_eq!(own.border_image_outset, initial.border_image_outset);
+        assert_eq!(own.border.border_image_width, initial.border.border_image_width);
+        assert_eq!(own.border.border_image_outset, initial.border.border_image_outset);
     }
 
     #[test]
     fn logical_viewport_transform_matrices_follow_mutated_axes_without_mutating_ast() {
         let parsed = crate::css::parse_css_transform_checked("translate(calc(10vi + 1px),10vb)").unwrap();
         let mut style = ComputedStyle::default();
-        style.css_transform = parsed.clone();
+        style.effects.css_transform = parsed.clone();
         let context = TransformCtx { font_px:20.0, root_font_px:16.0, viewport_w:800.0, viewport_h:600.0 };
         for (mode, x, y) in [(WritingMode::HorizontalTB, 81.0, 60.0),
             (WritingMode::VerticalRL, 61.0, 80.0), (WritingMode::SidewaysLR, 61.0, 80.0),
             (WritingMode::HorizontalTB, 81.0, 60.0)] {
-            style.writing_mode = mode;
+            style.text.writing_mode = mode;
             let matrix = crate::renderer::display_list_builder::compute_transform_matrix_raw(&style, 200.0, 100.0, &context);
             close(matrix[4], x); close(matrix[5], y);
-            assert_eq!(style.css_transform, parsed);
+            assert_eq!(style.effects.css_transform, parsed);
         }
-        style.css_transform = crate::css::parse_css_transform_checked("scale(2)").unwrap();
+        style.effects.css_transform = crate::css::parse_css_transform_checked("scale(2)").unwrap();
         style.rare_mut().transform_origin = Some(std::sync::Arc::new(
             crate::css::transform_parse::parse_transform_origin_checked("10vi 10vb").unwrap()));
         for (mode, x, y) in [(WritingMode::HorizontalTB, -80.0, -60.0),
             (WritingMode::VerticalLR, -60.0, -80.0), (WritingMode::HorizontalTB, -80.0, -60.0)] {
-            style.writing_mode = mode;
+            style.text.writing_mode = mode;
             let matrix = crate::renderer::display_list_builder::compute_transform_matrix(
                 &style, &Rect::new(0.0, 0.0, 200.0, 100.0), &context);
             close(matrix[4], x); close(matrix[5], y);
@@ -2122,7 +2405,7 @@ mod logical_viewport_tests {
                 close(origin.y.resolve_vp(20.0, 100.0, 16.0, width, height), y);
                 let snapshot = crate::types::animation_helpers::extract_animation_style_for(style, |name| name == "transform");
                 let mut restored = ComputedStyle::default();
-                restored.writing_mode = style.writing_mode;
+                restored.text.writing_mode = style.text.writing_mode;
                 crate::css::apply_property(&mut restored, "transform", &snapshot["transform"]);
                 let matrix = crate::renderer::display_list_builder::compute_transform_matrix_raw(&restored, 200.0, 100.0, &context);
                 close(matrix[4], x); close(matrix[5], y);
@@ -2190,7 +2473,7 @@ mod deferred_opacity_tests {
                     &style.rare().calculated_opacity.as_ref().unwrap().0));
                 crate::css::apply::finalize_calculated_scalars(&mut style,
                     font, root, width, 600.0, QueryContainerSizes::default());
-                close(style.opacity, expected[index]);
+                close(style.effects.opacity, expected[index]);
                 assert!(style.rare().calculated_opacity.is_none());
             }
         }
@@ -2212,8 +2495,8 @@ mod deferred_opacity_tests {
             crate::css::apply_property(&mut style, "opacity", source);
             crate::css::apply::finalize_calculated_scalars(&mut style,
                 20.0, 16.0, 800.0, 600.0, QueryContainerSizes::default());
-            close(style.opacity, expected);
-            if expected == 0.0 { assert!(!style.opacity.is_sign_negative(), "{source}"); }
+            close(style.effects.opacity, expected);
+            if expected == 0.0 { assert!(!style.effects.opacity.is_sign_negative(), "{source}"); }
         }
         let value = crate::css::rule::pre_parse_value(PropertyId::Opacity, "calc(1em / 1em)");
         for (font, expected) in [(0.0, 0.0), (20.0, 1.0), (0.0, 0.0)] {
@@ -2221,14 +2504,14 @@ mod deferred_opacity_tests {
             crate::css::apply::apply_css_value(&mut style, PropertyId::Opacity, &value);
             crate::css::apply::finalize_calculated_scalars(&mut style,
                 font, 16.0, 800.0, 600.0, QueryContainerSizes::default());
-            close(style.opacity, expected);
+            close(style.effects.opacity, expected);
         }
     }
 
     #[test]
     fn opacity_invalid_types_preserve_pending_winner_and_valid_overrides_clear_it() {
         for invalid in ["calc(1em)", "calc(.25 + 25%)", "calc(1em + 1)",
-            "calc(1em / 100px) junk", "calc(1ch / 100px)", "NaN", "1px"] {
+            "calc(1em / 100px) junk", "NaN", "1px"] {
             let mut style = ComputedStyle::default();
             crate::css::apply_property(&mut style, "opacity", "calc(1em / 100px)");
             crate::css::apply_property(&mut style, "opacity", invalid);
@@ -2236,14 +2519,14 @@ mod deferred_opacity_tests {
             assert!(!crate::css::supports::declaration_value(PropertyId::Opacity, invalid), "{invalid}");
             crate::css::apply::finalize_calculated_scalars(&mut style,
                 20.0, 16.0, 800.0, 600.0, QueryContainerSizes::default());
-            close(style.opacity, 0.2);
+            close(style.effects.opacity, 0.2);
         }
         for (source, expected) in [(".7", 0.7), ("25%", 0.25), ("initial", 1.0), ("unset", 1.0)] {
             let mut style = ComputedStyle::default();
             crate::css::apply_property(&mut style, "opacity", "calc(1em / 100px)");
             crate::css::apply_property(&mut style, "opacity", source);
             assert!(style.rare().calculated_opacity.is_none(), "{source}");
-            close(style.opacity, expected);
+            close(style.effects.opacity, expected);
         }
     }
 
@@ -2258,11 +2541,11 @@ mod deferred_opacity_tests {
             for id in ["source", "child", "variable", "hover"] {
                 assert_eq!(find(&doc.root, id).style.as_ref(), find(&cold.root, id).style.as_ref(), "{id}");
             }
-            close(find(&doc.root, "source").style.opacity, 0.3 + width / 10000.0);
-            close(find(&doc.root, "child").style.opacity, 0.3 + width / 10000.0);
-            close(find(&doc.root, "variable").style.opacity, 0.3);
-            close(find(&doc.root, "source").style.before_style.as_ref().unwrap().opacity, 0.1);
-            close(find(&doc.root, "hover").style.hover_style.as_ref().unwrap().opacity, 0.4);
+            close(find(&doc.root, "source").style.effects.opacity, 0.3 + width / 10000.0);
+            close(find(&doc.root, "child").style.effects.opacity, 0.3 + width / 10000.0);
+            close(find(&doc.root, "variable").style.effects.opacity, 0.3);
+            close(find(&doc.root, "source").style.before_style.as_ref().unwrap().effects.opacity, 0.1);
+            close(find(&doc.root, "hover").style.hover_style.as_ref().unwrap().effects.opacity, 0.4);
         }
     }
 
@@ -2278,7 +2561,7 @@ mod deferred_opacity_tests {
             &style.rare().calculated_opacity.as_ref().unwrap().0));
         crate::css::apply::finalize_calculated_scalars(&mut style,
             30.0, 16.0, 800.0, 600.0, QueryContainerSizes::default());
-        close(style.opacity, 0.3);
+        close(style.effects.opacity, 0.3);
 
         crate::css::apply_property(&mut snapshot, "opacity", ".6");
         crate::css::apply_property(&mut style, "opacity", "calc(1em / 100px)");
@@ -2286,19 +2569,19 @@ mod deferred_opacity_tests {
         assert!(style.rare().calculated_opacity.is_none());
         crate::css::apply::finalize_calculated_scalars(&mut style,
             90.0, 16.0, 800.0, 600.0, QueryContainerSizes::default());
-        close(style.opacity, 0.6);
+        close(style.effects.opacity, 0.6);
     }
 
     #[test]
     fn opacity_layer_rollback_and_important_reset_preserve_computed_inheritance() {
         let doc = crate::parse_html("<style>@layer base,override;@layer base{#a{opacity:calc(1em / 100px)}}@layer override{#a{opacity:.9;opacity:revert-layer}}#a{font-size:30px}#b{opacity:inherit;font-size:2px}#initial{opacity:calc(1em / 100px);opacity:initial}#unset{opacity:calc(1em / 100px);opacity:unset}#revert{opacity:calc(1em / 100px);opacity:revert}#invalid{--bad:1px;opacity:.4;opacity:var(--bad)}#important{opacity:calc(1em / 100px)!important;font-size:25px}</style><div id=a><div id=b></div></div><div id=initial></div><div id=unset></div><div id=revert></div><div id=invalid></div><div id=important style='opacity:.8'></div>");
-        close(find(&doc.root, "a").style.opacity, 0.3);
-        close(find(&doc.root, "b").style.opacity, 0.3);
-        close(find(&doc.root, "initial").style.opacity, 1.0);
-        close(find(&doc.root, "unset").style.opacity, 1.0);
-        close(find(&doc.root, "revert").style.opacity, 1.0);
-        close(find(&doc.root, "invalid").style.opacity, 1.0);
-        close(find(&doc.root, "important").style.opacity, 0.25);
+        close(find(&doc.root, "a").style.effects.opacity, 0.3);
+        close(find(&doc.root, "b").style.effects.opacity, 0.3);
+        close(find(&doc.root, "initial").style.effects.opacity, 1.0);
+        close(find(&doc.root, "unset").style.effects.opacity, 1.0);
+        close(find(&doc.root, "revert").style.effects.opacity, 1.0);
+        close(find(&doc.root, "invalid").style.effects.opacity, 1.0);
+        close(find(&doc.root, "important").style.effects.opacity, 0.25);
         for id in ["a", "b", "initial", "unset", "revert", "invalid", "important"] {
             assert!(find(&doc.root, id).style.rare().calculated_opacity.is_none());
         }
@@ -2317,13 +2600,14 @@ mod deferred_opacity_tests {
             let root_font = doc.root_font_px();
             crate::css::apply_cascade_incremental_with_context(&mut doc.root, &doc.stylesheet,
                 None, root_font, current.0, current.1, 0, false,
-                &std::collections::HashSet::new(), 0, 0, "");
+                &std::collections::HashSet::new(), 0, 0, "",
+                &crate::css::view_transition::INACTIVE_SELECTOR_STATE);
             crate::css::clear_cascade_dirty(&mut doc.root);
             crate::css::clear_descendant_dirty(&mut doc.root);
             let mut cold = crate::parse_html(html);
             full(&mut cold, current.0, current.1);
             assert_eq!(find(&doc.root, "value").style.as_ref(), find(&cold.root, "value").style.as_ref());
-            close(find(&doc.root, "value").style.opacity, current.0 / 10000.0);
+            close(find(&doc.root, "value").style.effects.opacity, current.0 / 10000.0);
             assert!(std::sync::Arc::ptr_eq(&stable, &find(&doc.root, "stable").style));
             previous = current;
         }
@@ -2335,17 +2619,17 @@ mod deferred_opacity_tests {
         let parent = find(&doc.root, "container");
         for width in [200.0, 400.0, 200.0] {
             let mut node = find(&doc.root, "a").clone();
-            let entry = crate::css::container::ContainerEntry {
+            let entry = crate::css::container::ContainerEntry { scroll_state: None,
                 width, height:300.0, container_type:parent.style.container_type,
-                name:String::new(), style:parent.style.clone(),
+                name:String::new(), style:parent.style.clone(), attrs: parent.attributes.clone(),
             };
             crate::css::container::apply_container_cascade_tree(&mut node, &doc.stylesheet,
                 &[entry], &[], 0, 1, 0, 1, ComputedStyle::INITIAL_FONT_SIZE_PX,
                 800.0, 600.0, 0, false);
-            close(node.style.opacity, width / 1000.0);
-            close(find(&node, "b").style.opacity, width / 1000.0);
-            close(node.style.before_style.as_ref().unwrap().opacity, 0.03);
-            close(node.style.hover_style.as_ref().unwrap().opacity, width / 2000.0);
+            close(node.style.effects.opacity, width / 1000.0);
+            close(find(&node, "b").style.effects.opacity, width / 1000.0);
+            close(node.style.before_style.as_ref().unwrap().effects.opacity, 0.03);
+            close(node.style.hover_style.as_ref().unwrap().effects.opacity, width / 2000.0);
         }
     }
 }
@@ -2380,7 +2664,7 @@ mod deferred_integer_tests {
                 crate::css::apply::finalize_calculated_integers(&mut style,
                     basis, basis, basis * 100.0, 600.0,
                     QueryContainerSizes { inline: Some(basis * 100.0), ..Default::default() });
-                assert_eq!(style.order, 16777216 + basis as i32, "{source}");
+                assert_eq!(style.layout.order, 16777216 + basis as i32, "{source}");
                 assert!(style.rare().calculated_order.is_none());
             }
         }
@@ -2388,9 +2672,12 @@ mod deferred_integer_tests {
 
     #[test]
     fn deferred_integer_type_checks_overrides_and_top_level_special_values() {
-        for source in ["calc(1em)", "calc(1em + 1)", "calc(1ch / 1px)",
-            "calc(1cap / 1px)", "calc(1em / 1px) junk"] {
+        for source in ["calc(1em)", "calc(1em + 1)", "calc(1em / 1px) junk"] {
             assert!(matches!(crate::css::rule::pre_parse_value(PropertyId::Order, source), CssValue::Raw(_)), "{source}");
+        }
+        // Font-metric math is valid, as in Chrome 155; layout measures it.
+        for source in ["calc(1ch / 1px)", "calc(1cap / 1px)", "calc(1lh / 1px)"] {
+            assert!(matches!(crate::css::rule::pre_parse_value(PropertyId::Order, source), CssValue::IntegerCalculation(_)), "{source}");
         }
         for (source, expected) in [("calc(1em / 0px)", i32::MAX),
             ("calc(-1em / 0px)", i32::MIN), ("calc(0em / 0px)", 0),
@@ -2401,7 +2688,7 @@ mod deferred_integer_tests {
             assert!(style.rare().calculated_order.is_some(), "invalid override: {source}");
             crate::css::apply::finalize_calculated_integers(&mut style,
                 1.0, 20.0, 800.0, 600.0, QueryContainerSizes::default());
-            assert_eq!(style.order, expected, "{source}");
+            assert_eq!(style.layout.order, expected, "{source}");
         }
         for (name, replacement) in [("order", "7"), ("order", "initial"),
             ("order", "unset"), ("z-index", "auto"), ("z-index", "initial")] {
@@ -2427,7 +2714,7 @@ mod deferred_integer_tests {
             crate::css::apply::apply_css_value(&mut style, PropertyId::Order, &value);
             crate::css::apply::finalize_calculated_integers(&mut style,
                 23.0, 19.0, 800.0, 600.0, query);
-            assert_eq!(style.order, expected, "{source}");
+            assert_eq!(style.layout.order, expected, "{source}");
         }
         for (source, expected) in [("calc(1em / 1px)", 0),
             ("calc(1em / 0em)", 0), ("calc((1em / 1px) + .5)", 1),
@@ -2436,7 +2723,7 @@ mod deferred_integer_tests {
             crate::css::apply_property(&mut style, "order", source);
             crate::css::apply::finalize_calculated_integers(&mut style,
                 0.0, 19.0, 800.0, 600.0, query);
-            assert_eq!(style.order, expected, "{source}");
+            assert_eq!(style.layout.order, expected, "{source}");
         }
     }
 
@@ -2454,12 +2741,12 @@ mod deferred_integer_tests {
             crate::css::apply_cascade_vp(&mut doc.root, &doc.stylesheet, None,
                 16.0, width, 600.0, 0, false);
             let parent = find(&doc.root, "parent");
-            assert_eq!((parent.style.order, parent.style.z_index), (30, 20));
+            assert_eq!((parent.style.layout.order, parent.style.box_.z_index), (30, 20));
             let child = find(&doc.root, "child");
-            assert_eq!((child.style.order, child.style.z_index), (30, 20));
+            assert_eq!((child.style.layout.order, child.style.box_.z_index), (30, 20));
             let viewport = find(&doc.root, "viewport");
-            assert_eq!(viewport.style.order, 23 + (width / 10.0) as i32);
-            assert_eq!(viewport.style.before_style.as_ref().unwrap().order, 9);
+            assert_eq!(viewport.style.layout.order, 23 + (width / 10.0) as i32);
+            assert_eq!(viewport.style.before_style.as_ref().unwrap().layout.order, 9);
         }
     }
 
@@ -2472,7 +2759,7 @@ mod deferred_integer_tests {
             #a { font-size:27px }
             </style><div id='a'></div>"#);
         let node = find(&doc.root, "a");
-        assert_eq!((node.style.order, node.style.z_index), (27, -27));
+        assert_eq!((node.style.layout.order, node.style.box_.z_index), (27, -27));
         assert!(node.style.rare().calculated_order.is_none());
         assert!(node.style.rare().calculated_z_index.is_none());
     }
@@ -2488,15 +2775,15 @@ mod deferred_integer_tests {
             // Use the established contextual cascade without a layout/build dependency.
             let mut node = find(&doc.root, "a").clone();
             let parent = find(&doc.root, "container");
-            let entry = crate::css::container::ContainerEntry {
+            let entry = crate::css::container::ContainerEntry { scroll_state: None,
                 width, height:300.0, container_type:parent.style.container_type,
-                name:String::new(), style:parent.style.clone(),
+                name:String::new(), style:parent.style.clone(), attrs: parent.attributes.clone(),
             };
             crate::css::container::apply_container_cascade_tree(&mut node, &doc.stylesheet,
                 &[entry], &[], 0, 1, 0, 1, 16.0, 800.0, 600.0, 0, false);
-            assert_eq!((node.style.order, node.style.z_index), (11 + (width / 10.0) as i32, 30));
+            assert_eq!((node.style.layout.order, node.style.box_.z_index), (11 + (width / 10.0) as i32, 30));
             let child = find(&node, "b");
-            assert_eq!((child.style.order, child.style.z_index), (node.style.order, 30));
+            assert_eq!((child.style.layout.order, child.style.box_.z_index), (node.style.layout.order, 30));
             // Repeat the public cascade against the same compiled stylesheet.
             crate::css::apply_cascade_vp(&mut doc.root, &doc.stylesheet, None,
                 16.0, 800.0, 600.0, 0, false);
@@ -2565,9 +2852,9 @@ mod css_number_grammar_tests {
                     } else {
                         crate::css::apply_property(&mut style, name, &value);
                     }
-                    assert_eq!((style.flex_grow, style.flex_shrink), (3.0, 4.0),
+                    assert_eq!((style.layout.flex_grow, style.layout.flex_shrink), (3.0, 4.0),
                         "{name}: {source}, compiled={compiled}");
-                    assert!(matches!(style.flex_basis, CssLength::Px(40.0)),
+                    assert!(matches!(style.layout.flex_basis, CssLength::Px(40.0)),
                         "{name}: {source}, compiled={compiled}");
                 }
             }
@@ -2586,8 +2873,8 @@ mod css_number_grammar_tests {
         for id in ["reference", "literal", "exponent-dot", "inline", "shorthand",
             "scientific", "math", "comments", "escaped", "query-invalid", "query-valid"] {
             let style = &find(&doc.root, id).expect(id).style;
-            assert_eq!((style.flex_grow, style.flex_shrink), (3.0, 4.0), "{id}");
-            assert!(matches!(style.flex_basis, CssLength::Px(40.0)), "{id}");
+            assert_eq!((style.layout.flex_grow, style.layout.flex_shrink), (3.0, 4.0), "{id}");
+            assert!(matches!(style.layout.flex_basis, CssLength::Px(40.0)), "{id}");
         }
     }
 
@@ -2619,9 +2906,9 @@ mod css_number_grammar_tests {
                     } else {
                         crate::css::apply_property(&mut style, name, source);
                     }
-                    assert_eq!(style.line_height, CssLength::Em(1.5),
+                    assert_eq!(style.font.line_height, CssLength::Em(1.5),
                         "{name}: {source}, compiled={compiled}");
-                    assert_eq!(style.opacity, 0.625, "{name}: {source}, compiled={compiled}");
+                    assert_eq!(style.effects.opacity, 0.625, "{name}: {source}, compiled={compiled}");
                 }
             }
         }
@@ -2658,8 +2945,8 @@ mod css_number_grammar_tests {
             assert!(matches!(value, CssValue::Length(_)), "{source}: {value:?}");
             let mut compiled = ComputedStyle::default();
             crate::css::apply::apply_css_value(&mut compiled, PropertyId::LineHeight, &value);
-            assert_eq!(direct.line_height, compiled.line_height, "{source}");
-            let actual = compiled.line_height.resolve_vp(20.0, 20.0, 16.0, 800.0, 600.0);
+            assert_eq!(direct.font.line_height, compiled.font.line_height, "{source}");
+            let actual = compiled.font.line_height.resolve_vp(20.0, 20.0, 16.0, 800.0, 600.0);
             assert!((actual - expected).abs() < 0.00001, "{source}: {actual} != {expected}");
         }
         let value = crate::css::rule::pre_parse_value(PropertyId::LineHeight, "normal");
@@ -2687,8 +2974,8 @@ mod css_number_grammar_tests {
                 }
                 crate::css::apply::finalize_calculated_scalars(&mut style,
                     20.0, 16.0, 800.0, 600.0, QueryContainerSizes::default());
-                assert!((style.opacity - expected).abs() < 0.000001,
-                    "{source}, compiled={compiled}: {}", style.opacity);
+                assert!((style.effects.opacity - expected).abs() < 0.000001,
+                    "{source}, compiled={compiled}: {}", style.effects.opacity);
             }
         }
     }
@@ -2724,13 +3011,13 @@ mod css_number_grammar_tests {
         for id in ["line-reference", "line-invalid", "line-inline", "line-percent",
             "line-math", "line-unit", "line-query-invalid", "line-query-valid"] {
             let node = doc.get_box_by_id(doc.get_element_by_id(id).expect(id)).expect(id);
-            let actual = node.style.line_height.resolve_vp(20.0, 20.0, 16.0, 800.0, 600.0);
+            let actual = node.style.font.line_height.resolve_vp(20.0, 20.0, 16.0, 800.0, 600.0);
             assert!((actual - 30.0).abs() < 0.00001, "{id}: {actual}");
         }
         for id in ["opacity-reference", "opacity-invalid", "opacity-inline", "opacity-percent",
             "opacity-math", "opacity-query-invalid", "opacity-query-valid"] {
             let node = doc.get_box_by_id(doc.get_element_by_id(id).expect(id)).expect(id);
-            assert_eq!(node.style.opacity, 0.625, "{id}");
+            assert_eq!(node.style.effects.opacity, 0.625, "{id}");
         }
     }
 }

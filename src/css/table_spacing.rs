@@ -79,7 +79,7 @@ pub(crate) fn bind_owner_context(style: &mut ComputedStyle, font_px: f32, root_f
         return;
     }
     let source = [style.border_spacing_h.clone(), style.border_spacing_v.clone()];
-    let axes = ViewportAxes::from(style.writing_mode);
+    let axes = ViewportAxes::from(style.text.writing_mode);
     if !source.iter().any(CssLength::has_font_relative) {
         let values = source.map(|value| {
             if absolute(&value) { value } else {
@@ -119,6 +119,8 @@ fn metrics_available(value: &CssLength, metrics: &FontRelativeMetrics) -> bool {
                 FontRelativeUnit::Ic => metrics.current.ic, FontRelativeUnit::Cap => metrics.current.cap,
                 FontRelativeUnit::Rex => metrics.root.ex, FontRelativeUnit::Rch => metrics.root.ch,
                 FontRelativeUnit::Ric => metrics.root.ic, FontRelativeUnit::Rcap => metrics.root.cap,
+                // Line-height units have a fontless fallback.
+                FontRelativeUnit::Lh | FontRelativeUnit::Rlh => Some(1.0),
             };
             ratio.is_some_and(|ratio| ratio.is_finite() && ratio >= 0.0)
         }
@@ -155,7 +157,7 @@ impl TableSpacingOwner {
             && cached.scope == scope && cached.root == key && cached.viewport == viewport {
             return cached.values;
         }
-        let metrics = FontRelativeMetrics { current: self.font.measure(fonts), root };
+        let metrics = self.font.metrics(fonts, root);
         let values = self.source.iter().all(|value| metrics_available(value, &metrics))
             .then(|| self.evaluate(&metrics, viewport));
         *cached = Some(ResolvedSpacing {
@@ -200,8 +202,8 @@ pub(crate) fn used_pair(style: &ComputedStyle, fonts: Option<&mut cosmic_text::F
     let owner = style.rare().table_spacing_owner.as_ref()?;
     let metrics = if let Some(fonts) = fonts {
         if let Some(values) = owner.resolve(fonts, root, viewport) { return Some(values); }
-        FontRelativeMetrics { current: owner.font.measure(fonts), root }
-    } else { FontRelativeMetrics { current: FontRelativeRatios::default(), root } };
+        owner.font.metrics(fonts, root)
+    } else { FontRelativeMetrics { current: FontRelativeRatios::default(), root, ..Default::default() } };
     Some(owner.evaluate(&metrics, viewport))
 }
 
@@ -230,8 +232,8 @@ mod tests {
 
     fn measured_owner(source: &str) -> ComputedStyle {
         let mut style = ComputedStyle::default();
-        style.font_family = "'Rune Cache Fixture'".into();
-        style.font_size = CssLength::Px(20.0);
+        style.font.font_family = "'Rune Cache Fixture'".into();
+        style.font.font_size = CssLength::Px(20.0);
         assign(&mut style, source);
         bind_owner_context(&mut style, 20.0, 12.0, [800.0, 600.0], QueryContainerSizes {
             width: Some(300.0), height: Some(200.0), inline: Some(300.0), block: Some(200.0),
@@ -260,7 +262,7 @@ mod tests {
         bind_owner_context(&mut style, 20.0, 12.0, [800.0, 600.0], QueryContainerSizes::default());
         let mut child = ComputedStyle::default();
         copy(&mut child, &style);
-        child.font_size = CssLength::Px(40.0);
+        child.font.font_size = CssLength::Px(40.0);
         bind_owner_context(&mut child, 40.0, 12.0, [800.0, 600.0], QueryContainerSizes::default());
         assert_eq!(child.border_spacing_h, CssLength::Px(20.0));
         assert_eq!(child.border_spacing_v, CssLength::Px(40.0));
@@ -292,8 +294,8 @@ mod tests {
         let owner = parent.rare().table_spacing_owner.clone().unwrap();
         let mut child = ComputedStyle::default();
         copy(&mut child, &parent);
-        child.font_size = CssLength::Px(80.0);
-        child.font_family = "monospace".into();
+        child.font.font_size = CssLength::Px(80.0);
+        child.font.font_family = "monospace".into();
         bind_owner_context(&mut child, 80.0, 12.0, [800.0, 600.0], QueryContainerSizes {
             width: Some(900.0), inline: Some(900.0), ..Default::default()
         });
