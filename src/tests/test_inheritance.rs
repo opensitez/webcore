@@ -13,11 +13,11 @@ fn test_font_size_inheritance_em() {
 
     // Parent div should be 2 * 16px = 32px
     let div = find_box(&doc.root, &|b| b.tag == "div").expect("div not found");
-    assert_eq!(div.style.font_size, CssLength::Px(32.0));
+    assert_eq!(div.style.font.font_size, CssLength::Px(32.0));
 
     // Child p should inherit 32px as Px, NOT 2em
     let p = find_box(&doc.root, &|b| b.tag == "p").expect("p not found");
-    assert_eq!(p.style.font_size, CssLength::Px(32.0));
+    assert_eq!(p.style.font.font_size, CssLength::Px(32.0));
 }
 
 #[test]
@@ -40,7 +40,7 @@ fn test_nested_em_scaling() {
     })
     .expect("inner div not found");
     // Outer div resolved to 32px. Inner div resolves 2em against 32px -> 64px.
-    assert_eq!(inner.style.font_size, CssLength::Px(64.0));
+    assert_eq!(inner.style.font.font_size, CssLength::Px(64.0));
 }
 
 #[test]
@@ -51,7 +51,7 @@ fn test_h1_ua_font_size() {
 
     let h1 = find_box(&doc.root, &|b| b.tag == "h1").expect("h1 not found");
     // Default root is 16px, h1 is 2em -> 32px
-    assert_eq!(h1.style.font_size, CssLength::Px(32.0));
+    assert_eq!(h1.style.font.font_size, CssLength::Px(32.0));
 }
 
 #[test]
@@ -65,7 +65,7 @@ fn test_rem_resolution() {
     let doc = parse_and_layout(html, 800.0);
 
     let p = find_box(&doc.root, &|b| b.tag == "p").expect("p not found");
-    assert_eq!(p.style.font_size, CssLength::Px(16.0));
+    assert_eq!(p.style.font.font_size, CssLength::Px(16.0));
 }
 
 #[test]
@@ -75,7 +75,7 @@ fn test_pt_resolution() {
     let doc = parse_and_layout(html, 800.0);
 
     let p = find_box(&doc.root, &|b| b.tag == "p").expect("p not found");
-    assert_eq!(p.style.font_size, CssLength::Px(16.0));
+    assert_eq!(p.style.font.font_size, CssLength::Px(16.0));
 }
 
 // ── text-shadow inheritance ───────────────────────────────────────────────────
@@ -144,7 +144,7 @@ fn test_inline_span_background_propagated_to_text_run() {
     // The span itself should have the colour
     let span = find_box(&doc.root, &|b| b.tag == "span").expect("span not found");
     assert_eq!(
-        span.style.background_color,
+        span.style.background.background_color,
         Color::rgb(255, 255, 0),
         "span should have yellow background"
     );
@@ -157,7 +157,7 @@ fn test_inline_span_background_propagated_to_text_run() {
     );
     for run in &p.layout.inline_runs {
         assert_eq!(
-            run.style.background_color,
+            run.style.background.background_color,
             Color::rgb(255, 255, 0),
             "all runs under highlighted span should carry yellow background"
         );

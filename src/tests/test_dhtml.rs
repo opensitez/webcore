@@ -19,17 +19,17 @@ fn frame(html: &str) -> EngineFrame {
 
 #[test]
 fn color_inherits_to_children() {
-    let mut f = frame(r#"<div style="color: red"><p id="child">text</p></div>"#);
+    let f = frame(r#"<div style="color: red"><p id="child">text</p></div>"#);
     let child = f.doc.get_element_by_id("child").unwrap();
     let node = f.doc.get_box_by_id(child).unwrap();
     let style = node.style.clone();
-    assert_eq!(style.color.r, 255, "red should inherit to child");
-    assert_eq!(style.color.g, 0);
+    assert_eq!(style.text.color.r, 255, "red should inherit to child");
+    assert_eq!(style.text.color.g, 0);
 }
 
 #[test]
 fn font_size_inherits() {
-    let mut f = frame(r#"<div style="font-size: 24px"><span id="s">text</span></div>"#);
+    let f = frame(r#"<div style="font-size: 24px"><span id="s">text</span></div>"#);
     let s = f.doc.get_element_by_id("s").unwrap();
     let node = f.doc.get_box_by_id(s).unwrap();
     let style = node.style.clone();
@@ -43,25 +43,25 @@ fn font_size_inherits() {
 
 #[test]
 fn background_does_not_inherit() {
-    let mut f = frame(r#"<div style="background-color: blue"><p id="child">text</p></div>"#);
+    let f = frame(r#"<div style="background-color: blue"><p id="child">text</p></div>"#);
     let child = f.doc.get_element_by_id("child").unwrap();
     let node = f.doc.get_box_by_id(child).unwrap();
     let style = node.style.clone();
     // Background should NOT inherit — child should have transparent/default
     assert_ne!(
-        style.background_color.b, 255,
+        style.background.background_color.b, 255,
         "background should not inherit"
     );
 }
 
 #[test]
 fn display_does_not_inherit() {
-    let mut f = frame(r#"<div style="display: flex"><span id="child">text</span></div>"#);
+    let f = frame(r#"<div style="display: flex"><span id="child">text</span></div>"#);
     let child = f.doc.get_element_by_id("child").unwrap();
     let node = f.doc.get_box_by_id(child).unwrap();
     let style = node.style.clone();
     assert_ne!(
-        style.display,
+        style.box_.display,
         crate::types::Display::Flex,
         "display should not inherit"
     );
@@ -80,7 +80,7 @@ fn add_class_triggers_style_update() {
 
     // Before: default color (black)
     let node = f.doc.get_box_by_id(p).unwrap();
-    assert_eq!(node.style.color.r, 0);
+    assert_eq!(node.style.text.color.r, 0);
 
     // Add class and update
     f.toggle_class(p, "red");
@@ -89,7 +89,7 @@ fn add_class_triggers_style_update() {
     // After: red
     let node = f.doc.get_box_by_id(p).unwrap();
     assert_eq!(
-        node.style.color.r, 255,
+        node.style.text.color.r, 255,
         "adding .red class should make text red"
     );
 }
@@ -166,7 +166,6 @@ fn click_handler_can_modify_dom() {
     let html = r#"<html><head><style>.active { color: red; }</style></head>
         <body><button id="btn">Toggle</button><p id="target">text</p></body></html>"#;
     let mut f = frame(html);
-    let btn = f.doc.get_element_by_id("btn").unwrap();
     let target = f.doc.get_element_by_id("target").unwrap();
 
     // Simulate: click toggles .active class on target
@@ -176,7 +175,7 @@ fn click_handler_can_modify_dom() {
 
     let node = f.doc.get_box_by_id(target).unwrap();
     assert_eq!(
-        node.style.color.r, 255,
+        node.style.text.color.r, 255,
         "target should be red after class add"
     );
 }
@@ -211,11 +210,11 @@ fn prevent_default_works() {
 fn inline_style_overrides_class() {
     let html = r#"<html><head><style>.blue { color: blue; }</style></head>
         <body><p id="p" class="blue" style="color: red">text</p></body></html>"#;
-    let mut f = frame(html);
+    let f = frame(html);
     let p = f.doc.get_element_by_id("p").unwrap();
 
     let node = f.doc.get_box_by_id(p).unwrap();
-    let color = node.style.color;
+    let color = node.style.text.color;
     assert_eq!(
         color.r, 255,
         "inline style should override class: r={}",
@@ -231,11 +230,11 @@ fn class_selector_overrides_tag() {
         .red { color: red; }
     </style></head>
     <body><p id="p" class="red">text</p></body></html>"#;
-    let mut f = frame(html);
+    let f = frame(html);
     let p = f.doc.get_element_by_id("p").unwrap();
 
     let node = f.doc.get_box_by_id(p).unwrap();
-    let color = node.style.color;
+    let color = node.style.text.color;
     assert_eq!(color.r, 255, "class should override tag: r={}", color.r);
 }
 
@@ -245,7 +244,7 @@ fn class_selector_overrides_tag() {
 
 #[test]
 fn border_box_sizing() {
-    let mut f = frame(
+    let f = frame(
         r#"
         <div id="a" style="width: 200px; padding: 20px; box-sizing: content-box">a</div>
         <div id="b" style="width: 200px; padding: 20px; box-sizing: border-box">b</div>
@@ -273,7 +272,7 @@ fn border_box_sizing() {
 
 #[test]
 fn nested_percentage_resolves_correctly() {
-    let mut f = frame(
+    let f = frame(
         r#"
         <div style="width: 600px">
             <div style="width: 50%">
@@ -298,14 +297,14 @@ fn nested_percentage_resolves_correctly() {
 
 #[test]
 fn max_width_constrains_element() {
-    let mut f = frame(r#"<div id="box" style="max-width: 300px">content</div>"#);
+    let f = frame(r#"<div id="box" style="max-width: 300px">content</div>"#);
     let w = f.doc.offset_width(f.doc.get_element_by_id("box").unwrap());
     assert!(w <= 301.0, "max-width 300px should constrain: got {}", w);
 }
 
 #[test]
 fn min_function_in_width() {
-    let mut f = frame(r#"<div id="box" style="width: min(300px, 50%)">x</div>"#);
+    let f = frame(r#"<div id="box" style="width: min(300px, 50%)">x</div>"#);
     let w = f.doc.offset_width(f.doc.get_element_by_id("box").unwrap());
     // 50% of ~784 (body) = ~392, min(300, 392) = 300
     assert!(

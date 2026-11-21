@@ -172,22 +172,12 @@ fn enumerating_candidates_frees_nothing() {
     );
 }
 
-/// ⛔ Shadow nodes are NOT arena nodes, so they can never be candidates — and
-/// that is why the two guards that used to be here were vacuous.
-///
-/// `attachShadow` and the shadow tree take ids from `next_shadow_node_id()`,
-/// which counts DOWN from `u32::MAX - 2`, while `detached_candidates` scans
-/// `1..arena.len()`. Measured: a fresh shadow root is `4294967293` against an
-/// arena length of 6, and `is_alive` is false for every node in it.
-///
-/// `retained_ids` still records the `ShadowRoot`'s own id — it IS a node in
-/// the spec and `attachShadow` hands it to a caller — but that line cannot
-/// fire today, and a line no test can falsify is worth saying so about.
-///
-/// The day shadow nodes join the arena this goes red, which is the right
-/// moment to re-read `retained_ids`: its shadow walk becomes load-bearing.
+/// Shadow trees are arena nodes (the `::slotted()` row's item C): the
+/// `ShadowRoot` is a `DocumentFragment` node and its tree hangs under it.
+/// They are not candidates, because `retained_ids` walks the shadow tree
+/// and names the root's own id, which `attachShadow` hands to script.
 #[test]
-fn shadow_nodes_live_outside_the_arena() {
+fn shadow_nodes_are_arena_nodes_the_document_names() {
     let mut d = doc();
     let host = d.get_element_by_id("host").unwrap();
     let root = d
@@ -195,23 +185,14 @@ fn shadow_nodes_live_outside_the_arena() {
         .expect("attachShadow returns the root");
     d.set_shadow_inner_html(host, "<p id=inner>x</p>");
 
-    assert!(
-        crate::dom::arena::is_shadow_node_id(root),
-        "the shadow root's id comes from the shadow counter, not the arena"
-    );
-    assert!(
-        root >= d.arena.len() as u32,
-        "so it is outside the range `detached_candidates` scans"
-    );
+    assert!(d.arena.is_alive(crate::dom::arena::NodeId(root)), "the root is an arena node");
     let kids = d.shadow_children(host);
-    assert!(
-        !kids.is_empty(),
-        "the shadow tree must have content to test"
-    );
+    assert!(!kids.is_empty(), "the shadow tree must have content to test");
+    let candidates = d.detached_candidates();
+    assert!(!candidates.contains(&root), "the root is named");
     for id in kids {
-        assert!(
-            !d.arena.is_alive(crate::dom::arena::NodeId(id)),
-            "shadow child {id} is not an arena node"
-        );
+        assert!(d.arena.is_alive(crate::dom::arena::NodeId(id)), "shadow child {id} is an arena node");
+        assert_eq!(d.parent_node(id), root);
+        assert!(!candidates.contains(&id), "shadow child {id} is named");
     }
 }

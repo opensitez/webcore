@@ -1,6 +1,5 @@
 use super::harness::*;
 use crate::html::{decode_entities, parse_html};
-use crate::layout::LayoutEngine;
 /// Tests for parser robustness fixes:
 /// - decode_entities: bare `&` without `;` treated as literal
 /// - Iterative parser: deep nesting doesn't stack-overflow
@@ -19,14 +18,18 @@ fn stylesheet_eof_recovers_rule_and_group_blocks() {
         ".outer{.a{color:green;width:12px",
     ] {
         let rules = crate::css::parse_stylesheet(source).unwrap();
-        assert_eq!(rules.len(), 1, "{source}");
+        // The `.outer` parent of a nested rule is kept as an empty rule for
+        // the CSSOM; exactly one rule carries the recovered declarations.
+        let styled: Vec<_> = rules.iter().filter(|rule| !rule.declarations.is_empty()).collect();
+        assert_eq!(rules.len(), if source.starts_with(".outer") { 2 } else { 1 }, "{source}");
+        assert_eq!(styled.len(), 1, "{source}");
         assert_eq!(
-            rules[0].declarations.get("color").map(String::as_str),
+            styled[0].declarations.get("color").map(String::as_str),
             Some("green"),
             "{source}"
         );
         assert_eq!(
-            rules[0].declarations.get("width").map(String::as_str),
+            styled[0].declarations.get("width").map(String::as_str),
             Some("12px"),
             "{source}"
         );

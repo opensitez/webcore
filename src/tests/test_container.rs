@@ -144,11 +144,11 @@ mod container_paint_convergence {
                 "leaf query paint must invalidate its paint cache at width={width}"
             );
             assert_eq!(
-                find_by_id(&doc.root, "a").unwrap().style.background_color,
+                find_by_id(&doc.root, "a").unwrap().style.background.background_color,
                 a_color
             );
             assert_eq!(
-                find_by_id(&doc.root, "b").unwrap().style.background_color,
+                find_by_id(&doc.root, "b").unwrap().style.background.background_color,
                 b_color
             );
             assert_eq!(apply(&mut doc, &mut prepared, &mut applied), (false, false));
@@ -183,9 +183,9 @@ mod container_paint_convergence {
             (true, true)
         );
         let target = find_by_id(&doc.root, "target").unwrap();
-        assert_eq!(target.style.font_size, CssLength::Px(20.0));
+        assert_eq!(target.style.font.font_size, CssLength::Px(20.0));
         assert_eq!(
-            target.style.before_style.as_ref().unwrap().font_size,
+            target.style.before_style.as_ref().unwrap().font.font_size,
             CssLength::Px(10.0)
         );
     }
@@ -197,39 +197,59 @@ mod paint_color_geometry_reuse {
     #[test]
     fn color_comparison_is_opt_in_and_preserves_geometry_boundaries() {
         let mut old = ComputedStyle::default();
-        old.color = Color::rgb(12, 34, 56);
-        old.svg_fill = Some(old.color);
-        old.svg_stroke = Some(old.color);
-        old.text_decoration_color = Some(old.color);
+        old.text.color = Color::rgb(12, 34, 56);
+        old.svg_fill = Some(old.text.color);
+        old.svg_stroke = Some(old.text.color);
+        old.box_.text_decoration_color = Some(old.text.color);
         old.rare_mut().current_color_props =
             CURRENT_COLOR_SVG_FILL | CURRENT_COLOR_SVG_STROKE | CURRENT_COLOR_TEXT_DECOR;
         old.rare_mut().accent_current_color = true;
-        old.rare_mut().accent_color = Some(old.color);
+        old.rare_mut().accent_color = Some(old.text.color);
         let mut pseudo = ComputedStyle::default();
-        pseudo.color = old.color;
-        old.before_style = Some(Box::new(pseudo));
+        pseudo.text.color = old.text.color;
+        old.before_style = Some(std::sync::Arc::new(pseudo));
         let mut new = old.clone();
-        new.color = Color::rgb(80, 100, 120);
-        new.svg_fill = Some(new.color);
-        new.svg_stroke = Some(new.color);
-        new.text_decoration_color = Some(new.color);
-        new.rare_mut().accent_color = Some(new.color);
-        new.before_style.as_mut().unwrap().color = new.color;
+        new.text.color = Color::rgb(80, 100, 120);
+        new.svg_fill = Some(new.text.color);
+        new.svg_stroke = Some(new.text.color);
+        new.box_.text_decoration_color = Some(new.text.color);
+        new.rare_mut().accent_color = Some(new.text.color);
+        new.before_style.as_mut().map(std::sync::Arc::make_mut).unwrap().text.color = new.text.color;
         assert!(!new.reuses_geometry_from(&old));
         assert!(new.reuses_geometry_from_with_paint_color(&old));
         for change in 0..4 {
             let mut changed = new.clone();
             match change {
-                0 => changed.font_size = CssLength::Px(30.0),
-                1 => changed.width = CssLength::Px(60.0),
+                0 => changed.font.font_size = CssLength::Px(30.0),
+                1 => changed.box_.width = CssLength::Px(60.0),
                 2 => changed.rare_mut().svg_stroke_width = Some(CssLength::Px(4.0)),
-                _ => changed.before_style.as_mut().unwrap().font_size = CssLength::Px(30.0),
+                _ => changed.before_style.as_mut().map(std::sync::Arc::make_mut).unwrap().font.font_size = CssLength::Px(30.0),
             }
             assert!(
                 !changed.reuses_geometry_from_with_paint_color(&old),
                 "change {change}"
             );
         }
+    }
+
+    #[test]
+    fn dormant_decoration_color_reuses_geometry_without_masking_active_decorations() {
+        let mut old = ComputedStyle::default();
+        old.box_.text_decoration_color = Some(Color::rgb(12, 34, 56));
+        let mut new = old.clone();
+        new.box_.text_decoration_color = Some(Color::rgb(80, 100, 120));
+        assert!(!new.reuses_geometry_from(&old), "conservative callers must opt in");
+        assert!(new.reuses_geometry_from_with_paint_color(&old));
+        assert!(old.reuses_geometry_from_with_paint_color(&new));
+        for line in ["underline", "overline", "line-through"] {
+            let mut decorated_old = old.clone();
+            let mut decorated_new = new.clone();
+            crate::css::apply_property(&mut decorated_old, "text-decoration-line", line);
+            crate::css::apply_property(&mut decorated_new, "text-decoration-line", line);
+            assert!(!decorated_new.reuses_geometry_from_with_paint_color(&decorated_old), "{line}");
+        }
+        new.before_style = Some(std::sync::Arc::new(new.clone()));
+        assert!(!new.reuses_geometry_from_with_paint_color(&old), "generated content still differs");
     }
 
     #[test]
@@ -261,7 +281,7 @@ mod paint_color_geometry_reuse {
             let row = find_by_id(&doc.root, "row").unwrap();
             assert_eq!(row.layout.border_rect, rect);
             assert_eq!(row.layout.line_cache.len(), line_count);
-            assert_eq!(row.style.color, expected);
+            assert_eq!(row.style.text.color, expected);
             assert_eq!(
                 find_by_id(&doc.root, "following")
                     .unwrap()
@@ -306,7 +326,7 @@ mod paint_color_geometry_reuse {
                 assert_eq!(engine.layout_call_count(), 0, "hover={hovered} query={queried_radius}");
                 let row = find_by_id(&doc.root, "row").unwrap();
                 assert_eq!(row.layout.border_rect, rect);
-                assert_eq!(row.style.border_radius, if hovered { CssLength::Px(20.0) }
+                assert_eq!(row.style.border.border_radius, if hovered { CssLength::Px(20.0) }
                     else if queried_radius { CssLength::Px(12.0) } else { CssLength::Zero });
                 assert!(!doc.has_dirty_layout());
                 let list = crate::renderer::display_list_builder::build_display_list(
@@ -419,6 +439,54 @@ mod paint_color_geometry_reuse {
                     if text.contains("Inherited headline") && *color == if hovered {
                         Color::rgb(255, 0, 0)
                     } else { Color::rgb(0, 0, 0) })));
+        }
+    }
+
+    #[test]
+    fn mixed_inline_hover_custom_heading_pixels_match_fresh_layout() {
+        let html = r#"<style>body{margin:0;font:16px/24px 'Rune Cache Fixture'}
+            #row{width:250px;color:black}h3:hover{color:red}h3{margin:0}</style>
+            <div id=row><bsp-headline><h3 id=title>
+            <a style='color:inherit;text-decoration:none'>Inherited headline</a>
+            </h3></bsp-headline><div>Block footer</div><span>Untouched tail</span></div>"#;
+        for scale in [1.0, 2.0] {
+            for tiles in [false, true] {
+                let make = || {
+                    let mut renderer = crate::Renderer::from_font_system(
+                        crate::layout::inline_layout::cache_test_font_system(false));
+                    renderer.use_tiles = tiles;
+                    renderer.set_scale(scale);
+                    let mut doc = renderer.load_html_vp(html, 400.0, 300.0);
+                    doc.device_pixel_ratio = scale;
+                    renderer.layout_engine().layout(&mut doc, 400.0);
+                    (renderer, doc)
+                };
+                let (mut renderer, mut doc) = make();
+                let (mut canonical, mut reference) = make();
+                let mut baseline = None;
+                for active in [false, true, false, true] {
+                    for current in [&mut doc, &mut reference] {
+                        current.hovered_box = if active { current.get_element_by_id("title").unwrap() } else { 0 };
+                        current.hover_changed = true;
+                    }
+                    renderer.layout_engine().reset_layout_call_count();
+                    renderer.layout_engine().layout(&mut doc, 400.0);
+                    assert_eq!(renderer.layout_engine().layout_call_count(), 0, "DPR={scale} tiles={tiles} hover={active}");
+                    canonical.layout_engine().invalidate_cascade();
+                    crate::css::cascade::mark_layout_subtree_dirty(&mut reference.root);
+                    canonical.layout_engine().layout(&mut reference, 400.0);
+                    let mut actual = tiny_skia::Pixmap::new((400.0 * scale) as u32, (300.0 * scale) as u32).unwrap();
+                    let mut expected = actual.clone();
+                    renderer.render(&mut doc, &mut actual, scale);
+                    canonical.render(&mut reference, &mut expected, scale);
+                    assert!(actual.data() == expected.data(), "DPR={scale} tiles={tiles} hover={active}");
+                    if let Some(pixels) = &baseline {
+                        assert_eq!(actual.data() == pixels, !active, "hover must change and restore glyph pixels");
+                    } else {
+                        baseline = Some(actual.data().to_vec());
+                    }
+                }
+            }
         }
     }
 
@@ -554,8 +622,8 @@ mod paint_color_geometry_reuse {
             assert_eq!(engine.layout_call_count(), 0, "{point:?}");
             let swatch = find_by_id(&doc.root, "swatch").unwrap();
             assert_eq!(swatch.layout.border_rect, rect);
-            assert_eq!(swatch.style.background_color, expected);
-            assert_eq!(swatch.style.border_top_color, expected);
+            assert_eq!(swatch.style.background.background_color, expected);
+            assert_eq!(swatch.style.border.border_top_color, expected);
             let list =
                 crate::renderer::display_list_builder::build_display_list(&doc.root, 400.0, 300.0);
             assert!(list.commands.iter().any(|cmd| matches!(cmd,
@@ -577,15 +645,15 @@ mod paint_color_geometry_reuse {
         for pseudo in ["before", "after"] {
             let mut root = WebCore::new("div");
             let mut source = ComputedStyle::default();
-            source.display = Display::Block;
-            source.color = Color::rgb(255, 0, 0);
+            source.box_.display = Display::Block;
+            source.text.color = Color::rgb(255, 0, 0);
             let root_style = std::sync::Arc::make_mut(&mut root.style);
             if pseudo == "before" {
                 root_style.before_content = "Badge".into();
-                root_style.before_style = Some(Box::new(source.clone()));
+                root_style.before_style = Some(std::sync::Arc::new(source.clone()));
             } else {
                 root_style.after_content = "Badge".into();
-                root_style.after_style = Some(Box::new(source.clone()));
+                root_style.after_style = Some(std::sync::Arc::new(source.clone()));
             }
             crate::css::cascade::build_pseudo_element_boxes(&mut root);
             for (offset, length, style) in [(0, 2, source.clone()), (2, 3, source.clone())] {
@@ -606,16 +674,16 @@ mod paint_color_geometry_reuse {
                 let root_style = std::sync::Arc::make_mut(&mut root.style);
                 if pseudo == "before" {
                     root_style.before_content = "Badge".into();
-                    root_style.before_style.as_mut().unwrap().color = color;
+                    root_style.before_style.as_mut().map(std::sync::Arc::make_mut).unwrap().text.color = color;
                 } else {
                     root_style.after_content = "Badge".into();
-                    root_style.after_style.as_mut().unwrap().color = color;
+                    root_style.after_style.as_mut().map(std::sync::Arc::make_mut).unwrap().text.color = color;
                 }
                 crate::css::cascade::build_pseudo_element_boxes(&mut root);
                 let runs = &root.children[0].layout.inline_runs;
                 assert_eq!(runs.len(), 2);
-                assert_eq!(runs[0].style.color, color);
-                assert_eq!(runs[1].style.color, color);
+                assert_eq!(runs[0].style.text.color, color);
+                assert_eq!(runs[1].style.text.color, color);
                 for (index, run) in runs.iter().enumerate() {
                     assert_eq!(run.text_offset, if index == 0 { 0 } else { 2 });
                     assert_eq!(run.length, if index == 0 { 2 } else { 3 });
@@ -636,30 +704,30 @@ mod paint_color_geometry_reuse {
             for local_kind in 0..4 {
                 let mut root = WebCore::new("div");
                 let mut source = ComputedStyle::default();
-                source.display = Display::Block;
-                source.color = Color::rgb(255, 0, 0);
+                source.box_.display = Display::Block;
+                source.text.color = Color::rgb(255, 0, 0);
                 let mut local = ComputedStyle::default();
                 crate::css::apply_property(&mut local, "color", "red");
                 match local_kind {
-                    1 => source.first_line_style = Some(Box::new(local.clone())),
-                    2 => source.first_letter_style = Some(Box::new(local.clone())),
+                    1 => source.first_line_style = Some(std::sync::Arc::new(local.clone())),
+                    2 => source.first_letter_style = Some(std::sync::Arc::new(local.clone())),
                     3 => crate::css::apply_property(&mut source, "color", "red"),
                     _ => {}
                 }
                 let root_style = std::sync::Arc::make_mut(&mut root.style);
                 if pseudo == "before" {
                     root_style.before_content = "Badge".into();
-                    root_style.before_style = Some(Box::new(source.clone()));
+                    root_style.before_style = Some(std::sync::Arc::new(source.clone()));
                 } else {
                     root_style.after_content = "Badge".into();
-                    root_style.after_style = Some(Box::new(source.clone()));
+                    root_style.after_style = Some(std::sync::Arc::new(source.clone()));
                 }
                 crate::css::cascade::build_pseudo_element_boxes(&mut root);
                 let mut run_style = source.clone();
                 if local_kind == 0 {
                     crate::css::apply_property(&mut run_style, "color", "red");
                 }
-                assert_eq!(run_style.color, source.color);
+                assert_eq!(run_style.text.color, source.text.color);
                 root.children[0].layout.inline_runs.push(InlineRun {
                     text_offset: 0,
                     length: 5,
@@ -675,12 +743,12 @@ mod paint_color_geometry_reuse {
                 let root_style = std::sync::Arc::make_mut(&mut root.style);
                 let source = if pseudo == "before" {
                     root_style.before_content = "Badge".into();
-                    root_style.before_style.as_mut().unwrap()
+                    root_style.before_style.as_mut().map(std::sync::Arc::make_mut).unwrap()
                 } else {
                     root_style.after_content = "Badge".into();
-                    root_style.after_style.as_mut().unwrap()
+                    root_style.after_style.as_mut().map(std::sync::Arc::make_mut).unwrap()
                 };
-                source.color = Color::rgb(0, 0, 255);
+                source.text.color = Color::rgb(0, 0, 255);
                 crate::css::cascade::build_pseudo_element_boxes(&mut root);
                 let generated = &root.children[0];
                 assert!(
@@ -728,7 +796,7 @@ mod paint_color_geometry_reuse {
                     } else {
                         16.0
                     };
-                    assert_eq!(generated.style.font_size, CssLength::Px(expected_font));
+                    assert_eq!(generated.style.font.font_size, CssLength::Px(expected_font));
                     assert!(!generated.layout.line_cache.is_empty());
                     let list = crate::renderer::display_list_builder::build_display_list(
                         &doc.root, 400.0, 300.0,
@@ -807,7 +875,7 @@ mod paint_color_geometry_reuse {
             assert_eq!(engine.layout_call_count(), 0, "{point:?}");
             let target = find_by_id(&doc.root, "target").unwrap();
             assert_eq!(target.layout.border_rect, rect);
-            assert_eq!(find_by_id(&doc.root, "row").unwrap().style.color, expected);
+            assert_eq!(find_by_id(&doc.root, "row").unwrap().style.text.color, expected);
             let list =
                 crate::renderer::display_list_builder::build_display_list(&doc.root, 400.0, 300.0);
             assert!(list.commands.iter().any(|cmd| matches!(cmd,
@@ -832,7 +900,7 @@ mod paint_color_geometry_reuse {
             let paint = find_by_id(&doc.root, "target")
                 .unwrap()
                 .style
-                .background_color;
+                .background.background_color;
             for (point, expected) in [
                 ((10.0, 30.0), Color::rgb(0, 0, 255)),
                 ((390.0, 290.0), Color::rgb(255, 0, 0)),
@@ -844,7 +912,7 @@ mod paint_color_geometry_reuse {
                 assert!(!doc.has_dirty_layout());
                 let target = find_by_id(&doc.root, "target").unwrap();
                 assert_eq!(target.layout.border_rect, rect);
-                assert_eq!(target.style.background_color, paint);
+                assert_eq!(target.style.background.background_color, paint);
                 let list = crate::renderer::display_list_builder::build_display_list(
                     &doc.root, 400.0, 300.0,
                 );
@@ -878,11 +946,11 @@ mod paint_color_geometry_reuse {
             engine.layout(&mut doc, 400.0);
             assert_eq!(engine.layout_call_count(), 0, "{point:?}");
             assert_eq!(
-                find_by_id(&doc.root, "a").unwrap().style.background_color,
+                find_by_id(&doc.root, "a").unwrap().style.background.background_color,
                 a_color
             );
             assert_eq!(
-                find_by_id(&doc.root, "b").unwrap().style.background_color,
+                find_by_id(&doc.root, "b").unwrap().style.background.background_color,
                 b_color
             );
             assert!(!doc.has_dirty_layout());
@@ -978,7 +1046,7 @@ mod paint_color_geometry_reuse {
                 engine.layout(&mut doc, 400.0);
                 assert!(engine.layout_call_count() > 0, "{declaration} {point:?}");
                 assert_eq!(
-                    find_by_id(&doc.root, "target").unwrap().style.color,
+                    find_by_id(&doc.root, "target").unwrap().style.text.color,
                     Color::rgb(0, 128, 0),
                     "{declaration} {point:?}"
                 );
@@ -1089,22 +1157,22 @@ mod paint_color_geometry_reuse {
             if border {
                 let style = &find_by_id(&doc.root, "target").unwrap().style;
                 assert_eq!(
-                    style.border_top_color,
+                    style.border.border_top_color,
                     Color::rgb(255, 0, 0),
                     "initial {declaration}"
                 );
                 assert_eq!(
-                    style.border_right_color,
+                    style.border.border_right_color,
                     Color::rgb(255, 0, 0),
                     "initial {declaration}"
                 );
                 assert_eq!(
-                    style.border_bottom_color,
+                    style.border.border_bottom_color,
                     Color::rgb(255, 0, 0),
                     "initial {declaration}"
                 );
                 assert_eq!(
-                    style.border_left_color,
+                    style.border.border_left_color,
                     Color::rgb(255, 0, 0),
                     "initial {declaration}"
                 );
@@ -1113,7 +1181,7 @@ mod paint_color_geometry_reuse {
                     find_by_id(&doc.root, "target")
                         .unwrap()
                         .style
-                        .background_color,
+                        .background.background_color,
                     Color::rgb(0, 128, 0),
                     "initial {declaration}"
                 );
@@ -1130,25 +1198,25 @@ mod paint_color_geometry_reuse {
                 }
                 let target = find_by_id(&doc.root, "target").unwrap();
                 assert_eq!(target.layout.border_rect, rect, "{declaration}");
-                assert_eq!(target.style.color, expected_color, "{declaration}");
+                assert_eq!(target.style.text.color, expected_color, "{declaration}");
                 let list = crate::renderer::display_list_builder::build_display_list(
                     &doc.root, 400.0, 300.0,
                 );
                 if border {
                     assert_eq!(
-                        target.style.border_top_color, expected_color,
+                        target.style.border.border_top_color, expected_color,
                         "{declaration}"
                     );
                     assert_eq!(
-                        target.style.border_right_color, expected_color,
+                        target.style.border.border_right_color, expected_color,
                         "{declaration}"
                     );
                     assert_eq!(
-                        target.style.border_bottom_color, expected_color,
+                        target.style.border.border_bottom_color, expected_color,
                         "{declaration}"
                     );
                     assert_eq!(
-                        target.style.border_left_color, expected_color,
+                        target.style.border.border_left_color, expected_color,
                         "{declaration}"
                     );
                     assert!(
@@ -1159,7 +1227,7 @@ mod paint_color_geometry_reuse {
                     );
                 } else {
                     assert_eq!(
-                        target.style.background_color,
+                        target.style.background.background_color,
                         Color::rgb(0, 128, 0),
                         "{declaration}"
                     );
@@ -1204,10 +1272,10 @@ mod paint_color_geometry_reuse {
             let target = find_by_id(&doc.root, "target").unwrap();
             assert_eq!(target.layout.border_rect, rect);
             let before = target.style.before_style.as_ref().unwrap();
-            assert_eq!(before.background_color, Color::rgb(0, 128, 0));
-            assert_eq!(before.color, expected_color);
+            assert_eq!(before.background.background_color, Color::rgb(0, 128, 0));
+            assert_eq!(before.text.color, expected_color);
             let pseudo = find_box(&doc.root, &|node| node.tag == "::before").unwrap();
-            assert_eq!(pseudo.style.background_color, Color::rgb(0, 128, 0));
+            assert_eq!(pseudo.style.background.background_color, Color::rgb(0, 128, 0));
             let list =
                 crate::renderer::display_list_builder::build_display_list(&doc.root, 400.0, 300.0);
             assert!(list.commands.iter().any(|cmd| matches!(cmd,
@@ -1243,7 +1311,7 @@ mod paint_color_geometry_reuse {
             doc.process_mouse_event(crate::dom::HtmlEventType::MouseMove, point, 0);
             engine.layout(&mut doc, 400.0);
             assert!(engine.layout_call_count() > 0, "{point:?}");
-            assert_eq!(find_by_id(&doc.root, "row").unwrap().style.color, expected);
+            assert_eq!(find_by_id(&doc.root, "row").unwrap().style.text.color, expected);
         }
     }
 
@@ -1342,7 +1410,7 @@ fn containment_formatting_context_encloses_floats_without_forcing_size_containme
         let node = find_by_id(&doc.root, "box").unwrap();
         assert_eq!(node.layout.content_rect.h, 100.0, "{containment}");
         assert!(
-            !node.style.contain_size,
+            !node.style.box_.contain_size,
             "{containment} must not imply full size containment"
         );
     }
@@ -1359,16 +1427,16 @@ fn containment_formatting_context_respects_box_eligibility() {
         Display::None,
     ] {
         let mut style = ComputedStyle::default();
-        style.display = display;
-        style.contain_layout = true;
+        style.box_.display = display;
+        style.box_.contain_layout = true;
         assert!(
             !crate::layout::block::establishes_bfc(&style),
             "{display:?}"
         );
     }
     let mut style = ComputedStyle::default();
-    style.display = Display::TableCell;
-    style.contain_paint = true;
+    style.box_.display = Display::TableCell;
+    style.box_.contain_paint = true;
     assert!(crate::layout::block::establishes_bfc(&style));
 }
 
@@ -1535,7 +1603,7 @@ fn content_visibility_ignored_boxes_keep_descendant_layout_and_paint() {
         let inner = find_by_id(&doc.root, "inner").unwrap();
         assert!(!outer.skips_contents(), "{html}");
         assert_eq!(
-            outer.style.content_visibility,
+            outer.style.box_.content_visibility,
             ContentVisibility::Hidden,
             "specified value stays intact"
         );
@@ -1583,7 +1651,7 @@ fn ignored_content_visibility_does_not_block_scroll_into_view() {
 #[test]
 fn content_visibility_applicability_distinguishes_atomic_and_blockified_inlines() {
     let mut node = WebCore::new("span");
-    std::sync::Arc::make_mut(&mut node.style).content_visibility = ContentVisibility::Hidden;
+    std::sync::Arc::make_mut(&mut node.style).box_.content_visibility = ContentVisibility::Hidden;
     assert!(!node.skips_contents());
     for tag in [
         "img", "input", "select", "textarea", "button", "progress", "meter", "svg", "video",
@@ -1593,10 +1661,10 @@ fn content_visibility_applicability_distinguishes_atomic_and_blockified_inlines(
         assert!(node.skips_contents(), "{tag}");
     }
     node.tag = "span".into();
-    std::sync::Arc::make_mut(&mut node.style).float = Float::Left;
+    std::sync::Arc::make_mut(&mut node.style).box_.float = Float::Left;
     assert!(node.skips_contents());
-    std::sync::Arc::make_mut(&mut node.style).float = Float::None;
-    std::sync::Arc::make_mut(&mut node.style).position = Position::Absolute;
+    std::sync::Arc::make_mut(&mut node.style).box_.float = Float::None;
+    std::sync::Arc::make_mut(&mut node.style).box_.position = Position::Absolute;
     assert!(node.skips_contents());
 }
 
@@ -1770,7 +1838,7 @@ fn boxless_dom_children_preserve_a_single_text_row() {
     assert!((first.layout.border_rect.y - last.layout.border_rect.y).abs() < 0.1);
     assert!(following.layout.border_rect.y < first.layout.border_rect.y + 30.0);
     assert_eq!(
-        find_by_id(&doc.root, "hidden").unwrap().style.display,
+        find_by_id(&doc.root, "hidden").unwrap().style.box_.display,
         Display::None
     );
 }
@@ -1958,7 +2026,7 @@ fn zero_height_size_container_applies_aspect_ratio_rule() {
         800.0,
     );
     assert_eq!(
-        find_by_id(&doc.root, "target").unwrap().style.color,
+        find_by_id(&doc.root, "target").unwrap().style.text.color,
         Color::rgb(0, 128, 0)
     );
 }
@@ -1974,7 +2042,7 @@ fn name_only_container_query_selects_named_ancestor() {
         800.0,
     );
     assert_eq!(
-        find_by_id(&doc.root, "target").unwrap().style.color,
+        find_by_id(&doc.root, "target").unwrap().style.text.color,
         Color::rgb(0, 128, 0)
     );
 }
@@ -1995,8 +2063,8 @@ fn orientation_query_skips_inline_size_container_but_style_query_uses_it() {
         800.0,
     );
     let target = find_by_id(&doc.root, "target").unwrap();
-    assert_eq!(target.style.color, Color::rgb(0, 128, 0));
-    assert_eq!(target.style.background_color, Color::rgb(0, 0, 255));
+    assert_eq!(target.style.text.color, Color::rgb(0, 128, 0));
+    assert_eq!(target.style.background.background_color, Color::rgb(0, 0, 255));
 }
 
 // ── Layout effect of @container rules ─────────────────────────────────────────
@@ -2018,9 +2086,9 @@ fn container_query_candidates_keep_stylesheet_source_order() {
     let target = find_by_id(&doc.root, "target").expect("target");
     assert_eq!(
         (
-            target.style.color.r,
-            target.style.color.g,
-            target.style.color.b
+            target.style.text.color.r,
+            target.style.text.color.g,
+            target.style.text.color.b
         ),
         (0, 0, 255)
     );
@@ -2045,15 +2113,15 @@ fn container_query_preserves_nested_and_ancestor_type_positions() {
         800.0,
     );
     assert_eq!(
-        find_by_id(&doc.root, "target").unwrap().style.color,
+        find_by_id(&doc.root, "target").unwrap().style.text.color,
         Color::rgb(255, 0, 0)
     );
     assert_ne!(
-        find_by_id(&doc.root, "first-child").unwrap().style.color,
+        find_by_id(&doc.root, "first-child").unwrap().style.text.color,
         Color::rgb(255, 0, 0)
     );
     assert_ne!(
-        find_by_id(&doc.root, "first-group").unwrap().style.color,
+        find_by_id(&doc.root, "first-group").unwrap().style.text.color,
         Color::rgb(255, 0, 0)
     );
 }
@@ -2076,7 +2144,7 @@ fn container_query_applies_style_when_wide() {
     );
     let inner = find_by_id(&doc.root, "inner").expect("inner");
     // font_size is stored as CssLength; we check font_size_px resolves to ~24px
-    let font_px = inner.style.font_size.resolve(16.0, 0.0, 16.0);
+    let font_px = inner.style.font.font_size.resolve(16.0, 0.0, 16.0);
     assert!(
         (font_px - 24.0).abs() < 1.0,
         "font-size should be 24px when container is wide, got {}",
@@ -2101,7 +2169,7 @@ fn container_query_does_not_apply_when_narrow() {
         800.0,
     );
     let inner = find_by_id(&doc.root, "inner").expect("inner");
-    let font_px = inner.style.font_size.resolve(16.0, 0.0, 16.0);
+    let font_px = inner.style.font.font_size.resolve(16.0, 0.0, 16.0);
     // Default font-size is 16px; should NOT be 32px
     assert!(
         (font_px - 32.0).abs() > 1.0,
@@ -2234,14 +2302,14 @@ fn container_query_rule_removal_restores_the_pre_query_style() {
         )
     };
     assert!(apply(&mut doc));
-    assert_eq!(doc.get_node(target_id).unwrap().style.color.r, 255);
+    assert_eq!(doc.get_node(target_id).unwrap().style.text.color.r, 255);
     doc.get_box_by_id_mut(outer_id)
         .unwrap()
         .layout
         .content_rect
         .w = 100.0;
     assert!(apply(&mut doc));
-    assert_eq!(doc.get_node(target_id).unwrap().style.color.b, 255);
+    assert_eq!(doc.get_node(target_id).unwrap().style.text.color.b, 255);
     assert!(!apply(&mut doc));
 }
 
@@ -2284,7 +2352,7 @@ fn changed_container_rule_set_with_same_style_is_a_no_op() {
         .content_rect
         .w = 175.0;
     assert!(!apply(&mut doc));
-    assert_eq!(doc.get_node(target_id).unwrap().style.color.r, 255);
+    assert_eq!(doc.get_node(target_id).unwrap().style.text.color.r, 255);
 }
 
 #[test]
@@ -2307,11 +2375,11 @@ fn inline_size_container_does_not_answer_height_queries() {
     );
     let inner = find_by_id(&doc.root, "inner").expect("inner");
     assert_eq!(
-        inner.style.color.b, 255,
+        inner.style.text.color.b, 255,
         "inline-size container should still answer inline/width queries"
     );
     assert_eq!(
-        inner.style.background_color.a, 0,
+        inner.style.background.background_color.a, 0,
         "inline-size container must not answer block/height queries"
     );
 }
@@ -2332,7 +2400,7 @@ fn unsupported_container_style_queries_fail_closed() {
     let target = find_by_id(&doc.root, "target").expect("target");
 
     assert_eq!(
-        target.style.color,
+        target.style.text.color,
         Color::rgb(255, 0, 0),
         "unsupported style queries must not fail open and apply inner rules"
     );
@@ -2353,7 +2421,7 @@ fn container_style_query_matches_computed_container_style() {
     let doc = parse_and_layout(html, 800.0);
     let target = find_by_id(&doc.root, "target").expect("target");
 
-    assert_eq!(target.style.color, Color::rgb(0, 128, 0));
+    assert_eq!(target.style.text.color, Color::rgb(0, 128, 0));
 }
 
 #[test]
@@ -2376,7 +2444,7 @@ fn container_style_query_can_be_combined_with_size_conditions() {
     let doc = parse_and_layout(html, 800.0);
     let target = find_by_id(&doc.root, "target").expect("target");
 
-    assert_eq!(target.style.color, Color::rgb(0, 128, 0));
+    assert_eq!(target.style.text.color, Color::rgb(0, 128, 0));
 }
 
 #[test]
@@ -2394,7 +2462,26 @@ fn container_style_query_matches_color_values() {
     let doc = parse_and_layout(html, 800.0);
     let target = find_by_id(&doc.root, "target").expect("target");
 
-    assert_eq!(target.style.color, Color::rgb(0, 128, 0));
+    assert_eq!(target.style.text.color, Color::rgb(0, 128, 0));
+}
+
+#[test]
+fn column_fill_style_queries_distinguish_balance_all_from_auto_and_initial() {
+    for actual in ["balance", "balance-all", "auto"] {
+        for wanted in ["balance", "balance-all", "auto"] {
+            let doc = parse_and_layout(&format!(r#"<style>
+                #scope{{container-name:panel;column-fill:{actual}}}
+                #equal,#boolean{{color:red}}
+                @container panel style(column-fill:{wanted}){{#equal{{color:green}}}}
+                @container panel style(column-fill){{#boolean{{color:green}}}}
+                </style><div id=scope><span id=equal>x</span><span id=boolean>x</span></div>"#), 400.0);
+            for (id, matches) in [("equal", actual == wanted), ("boolean", actual != "balance")] {
+                let target = find_by_id(&doc.root, id).unwrap();
+                assert_eq!(target.style.text.color, if matches { Color::rgb(0, 128, 0) } else { Color::rgb(255, 0, 0) },
+                    "{id}: actual={actual}, wanted={wanted}");
+            }
+        }
+    }
 }
 
 #[test]
@@ -2410,7 +2497,7 @@ fn style_query_uses_nearest_normal_container_and_preserves_custom_property_case(
         800.0,
     );
     assert_eq!(
-        find_by_id(&doc.root, "target").unwrap().style.color,
+        find_by_id(&doc.root, "target").unwrap().style.text.color,
         Color::rgb(0, 128, 0)
     );
 }
@@ -2427,7 +2514,7 @@ fn size_query_skips_normal_and_incompatible_inline_size_containers() {
         800.0,
     );
     assert_eq!(
-        find_by_id(&doc.root, "target").unwrap().style.color,
+        find_by_id(&doc.root, "target").unwrap().style.text.color,
         Color::rgb(0, 128, 0)
     );
 }
@@ -2445,7 +2532,7 @@ fn comma_container_alternative_retains_style_query_context() {
         800.0,
     );
     assert_eq!(
-        find_by_id(&doc.root, "target").unwrap().style.color,
+        find_by_id(&doc.root, "target").unwrap().style.text.color,
         Color::rgb(0, 128, 0)
     );
 }
@@ -2464,7 +2551,7 @@ fn comma_container_alternatives_select_their_own_named_ancestors() {
         800.0,
     );
     assert_eq!(
-        find_by_id(&doc.root, "target").unwrap().style.color,
+        find_by_id(&doc.root, "target").unwrap().style.text.color,
         Color::rgb(0, 128, 0)
     );
 }
@@ -2489,7 +2576,7 @@ fn nested_container_queries_keep_both_named_conditions() {
         );
         let doc = parse_and_layout(&html, 800.0);
         assert_eq!(
-            find_by_id(&doc.root, "target").unwrap().style.color,
+            find_by_id(&doc.root, "target").unwrap().style.text.color,
             expected,
             "mode={mode}"
         );
@@ -2510,7 +2597,7 @@ fn nested_container_queries_and_their_comma_alternatives() {
         800.0,
     );
     assert_eq!(
-        find_by_id(&doc.root, "target").unwrap().style.color,
+        find_by_id(&doc.root, "target").unwrap().style.text.color,
         Color::rgb(255, 0, 0)
     );
 }
@@ -2526,7 +2613,7 @@ fn boolean_custom_property_style_query_uses_computed_presence() {
         800.0,
     );
     assert_eq!(
-        find_by_id(&doc.root, "target").unwrap().style.color,
+        find_by_id(&doc.root, "target").unwrap().style.text.color,
         Color::rgb(0, 128, 0)
     );
 }
@@ -2549,7 +2636,7 @@ fn container_style_query_combines_parenthesized_features() {
         );
         let doc = parse_and_layout(&html, 800.0);
         assert_eq!(
-            find_by_id(&doc.root, "target").unwrap().style.color,
+            find_by_id(&doc.root, "target").unwrap().style.text.color,
             expected,
             "mode={mode}, enabled={enabled}"
         );
@@ -2576,14 +2663,14 @@ fn container_style_query_supports_or_not_and_literal_and_values() {
         800.0,
     );
     assert_eq!(
-        find_by_id(&doc.root, "target").unwrap().style.color,
+        find_by_id(&doc.root, "target").unwrap().style.text.color,
         Color::rgb(0, 128, 0)
     );
     assert_eq!(
         find_by_id(&doc.root, "target")
             .unwrap()
             .style
-            .font_weight
+            .font.font_weight
             .value(),
         700
     );
@@ -2591,7 +2678,7 @@ fn container_style_query_supports_or_not_and_literal_and_values() {
         find_by_id(&doc.root, "target")
             .unwrap()
             .style
-            .background_color,
+            .background.background_color,
         Color::rgb(0, 0, 255)
     );
 }
@@ -2609,7 +2696,7 @@ fn container_style_query_compares_computed_weight_and_resolved_color() {
         800.0,
     );
     assert_eq!(
-        find_by_id(&doc.root, "target").unwrap().style.color,
+        find_by_id(&doc.root, "target").unwrap().style.text.color,
         Color::rgb(0, 128, 0)
     );
 }
@@ -2690,7 +2777,7 @@ fn container_viewport_units_use_viewport_not_container_size() {
         800.0,
     );
     assert_eq!(
-        find_by_id(&doc.root, "target").unwrap().style.color,
+        find_by_id(&doc.root, "target").unwrap().style.text.color,
         Color::rgb(0, 128, 0)
     );
 }
@@ -2751,7 +2838,7 @@ fn container_size_ranges_support_value_first_and_two_sided_syntax() {
         800.0,
     );
     assert_eq!(
-        find_by_id(&doc.root, "range-target").unwrap().style.color,
+        find_by_id(&doc.root, "range-target").unwrap().style.text.color,
         Color::rgb(0, 128, 0),
     );
 }
@@ -2778,8 +2865,8 @@ fn container_style_ranges_compare_values_and_reject_mixed_types() {
         800.0,
     );
     let target = find_by_id(&doc.root, "target").unwrap();
-    assert_eq!(target.style.color, Color::rgb(0, 128, 0));
-    assert_eq!(target.style.background_color, Color::rgb(0, 0, 255));
+    assert_eq!(target.style.text.color, Color::rgb(0, 128, 0));
+    assert_eq!(target.style.background.background_color, Color::rgb(0, 0, 255));
 }
 
 #[test]
@@ -2797,10 +2884,10 @@ fn container_style_ranges_convert_compatible_units_and_unitless_zero() {
         800.0,
     );
     let target = find_by_id(&doc.root, "target").unwrap();
-    assert_eq!(target.style.color, Color::rgb(0, 128, 0));
-    assert_eq!(target.style.background_color, Color::rgb(0, 0, 255));
-    assert_eq!(target.style.font_weight.value(), 700);
-    assert_eq!(target.style.font_style, crate::types::FontStyle::Italic);
+    assert_eq!(target.style.text.color, Color::rgb(0, 128, 0));
+    assert_eq!(target.style.background.background_color, Color::rgb(0, 0, 255));
+    assert_eq!(target.style.font.font_weight.value(), 700);
+    assert_eq!(target.style.font.font_style, crate::types::FontStyle::Italic);
 }
 
 #[test]
@@ -2861,7 +2948,7 @@ fn container_style_math_range_applies_in_document_cascade() {
         800.0,
     );
     assert_eq!(
-        find_by_id(&doc.root, "target").unwrap().style.color,
+        find_by_id(&doc.root, "target").unwrap().style.text.color,
         Color::rgb(0, 128, 0)
     );
 }
@@ -2885,7 +2972,7 @@ fn container_query_max_width_applies_when_narrow() {
     let inner = find_by_id(&doc.root, "inner").expect("inner");
     // Red background = rgba(255,0,0,255)
     assert_eq!(
-        inner.style.background_color.r, 255,
+        inner.style.background.background_color.r, 255,
         "background should be red when container is narrow"
     );
 }
@@ -2912,7 +2999,7 @@ fn named_container_query_matches_correct_ancestor() {
     );
     let target = find_by_id(&doc.root, "target").expect("target");
     assert_eq!(
-        target.style.background_color.b, 255,
+        target.style.background.background_color.b, 255,
         "background should be blue via named container 'main'"
     );
 }
@@ -2936,7 +3023,7 @@ fn named_container_query_does_not_match_wrong_name() {
     let target = find_by_id(&doc.root, "target").expect("target");
     // Green background = rgba(0,128,0,255)
     assert!(
-        target.style.background_color.g < 200,
+        target.style.background.background_color.g < 200,
         "background should NOT be green: sidebar is only 100px, rule needs 300px"
     );
 }
@@ -3473,7 +3560,7 @@ fn contain_intrinsic_size_grammar_is_atomic_and_shared_with_supports() {
         );
         let mut style = ComputedStyle::default();
         apply_property(&mut style, "contain-intrinsic-size", valid);
-        assert_ne!(style.contain_intrinsic_width, CssLength::Auto, "{valid}");
+        assert_ne!(style.box_.contain_intrinsic_width, CssLength::Auto, "{valid}");
     }
     for invalid in [
         "auto",
@@ -3502,12 +3589,12 @@ fn contain_intrinsic_size_grammar_is_atomic_and_shared_with_supports() {
         apply_property(&mut style, "contain-intrinsic-size", "auto 30px auto 45px");
         apply_property(&mut style, "contain-intrinsic-size", invalid);
         assert_eq!(
-            style.contain_intrinsic_width,
+            style.box_.contain_intrinsic_width,
             CssLength::Px(30.0),
             "{invalid}"
         );
         assert_eq!(
-            style.contain_intrinsic_height,
+            style.box_.contain_intrinsic_height,
             CssLength::Px(45.0),
             "{invalid}"
         );
@@ -3573,7 +3660,7 @@ fn auto_contain_intrinsic_size_remembers_visible_content_size() {
     assert_eq!(doc.find_webcore(id).unwrap().layout.content_rect.h, 80.0);
     assert_eq!(crate::hit_test_box_at(&doc.root, (10.0, 10.0), 0), child_id);
     let node = doc.find_webcore_mut(id).unwrap();
-    std::sync::Arc::make_mut(&mut node.style).content_visibility = ContentVisibility::Hidden;
+    std::sync::Arc::make_mut(&mut node.style).box_.content_visibility = ContentVisibility::Hidden;
     node.layout.layout_dirty = true;
 
     let mut engine = crate::layout::LayoutEngine::new();
@@ -3592,7 +3679,7 @@ fn auto_contain_intrinsic_size_survives_size_containment() {
     );
     let id = find_by_id(&doc.root, "box").unwrap().node_id;
     let node = doc.find_webcore_mut(id).unwrap();
-    std::sync::Arc::make_mut(&mut node.style).contain_size = true;
+    std::sync::Arc::make_mut(&mut node.style).box_.contain_size = true;
     node.layout.layout_dirty = true;
 
     let mut engine = crate::layout::LayoutEngine::new();
@@ -3637,7 +3724,7 @@ fn hidden_content_visibility_blocks_hits_on_previously_laid_out_children() {
     let inner_id = find_by_id(&doc.root, "inner").unwrap().node_id;
     assert_eq!(crate::hit_test_box_at(&doc.root, (10.0, 10.0), 0), inner_id);
     std::sync::Arc::make_mut(&mut doc.find_webcore_mut(outer_id).unwrap().style)
-        .content_visibility = ContentVisibility::Hidden;
+        .box_.content_visibility = ContentVisibility::Hidden;
     assert_eq!(crate::hit_test_box_at(&doc.root, (10.0, 10.0), 0), outer_id);
 }
 
@@ -3730,7 +3817,7 @@ mod container_font_units {
     }
 
     fn font(doc: &crate::types::Document, id: &str) -> f32 {
-        let value = &find_by_id(&doc.root, id).unwrap().style.font_size;
+        let value = &find_by_id(&doc.root, id).unwrap().style.font.font_size;
         let CssLength::Px(value) = value else {
             panic!("{id}: expected computed pixels, got {value:?}")
         };
@@ -3751,7 +3838,7 @@ mod container_font_units {
             .map(|id| {
                 (
                     *id,
-                    find_by_id(&doc.root, id).unwrap().style.line_height.clone(),
+                    find_by_id(&doc.root, id).unwrap().style.font.line_height.clone(),
                 )
             })
             .collect();
@@ -3760,8 +3847,8 @@ mod container_font_units {
         for (id, length) in lengths {
             let style = &find_by_id(&doc.root, id).unwrap().style;
             assert_eq!(font(&doc, id), 20.0);
-            assert_eq!(style.line_height, length, "{id}");
-            assert_eq!(style.line_height.resolve(20.0, 20.0, 16.0), 25.0, "{id}");
+            assert_eq!(style.font.line_height, length, "{id}");
+            assert_eq!(style.font.line_height.resolve(20.0, 20.0, 16.0), 25.0, "{id}");
         }
     }
 
@@ -3818,12 +3905,12 @@ mod container_font_units {
         let expected = find_by_id(&doc.root, "heading")
             .unwrap()
             .style
-            .font_size
+            .font.font_size
             .clone();
         let mut applied = HashMap::new();
         assert!(postpass(&mut doc, &mut applied));
         assert_eq!(
-            find_by_id(&doc.root, "heading").unwrap().style.font_size,
+            find_by_id(&doc.root, "heading").unwrap().style.font.font_size,
             expected
         );
         assert!(!postpass(&mut doc, &mut applied));
@@ -3891,14 +3978,14 @@ mod container_font_units {
                 after_content,
             ),
         ] {
-            assert_eq!(pseudo.font_size, CssLength::Px(expected), "{tag}");
+            assert_eq!(pseudo.font.font_size, CssLength::Px(expected), "{tag}");
             assert_eq!(pseudo.rare().content, content, "{tag}");
             let generated = heading
                 .children
                 .iter()
                 .find(|child| child.tag == tag)
                 .unwrap_or_else(|| panic!("missing generated {tag}"));
-            assert_eq!(generated.style.font_size, CssLength::Px(expected), "{tag}");
+            assert_eq!(generated.style.font.font_size, CssLength::Px(expected), "{tag}");
         }
     }
 
@@ -3943,7 +4030,7 @@ mod container_font_units {
                 ),
             ] {
                 assert_eq!(
-                    pseudo.font_size,
+                    pseudo.font.font_size,
                     CssLength::Px(expected),
                     "{tag} at {width}"
                 );
@@ -3953,7 +4040,7 @@ mod container_font_units {
                     .find(|child| child.tag == tag)
                     .unwrap();
                 assert_eq!(
-                    generated.style.font_size,
+                    generated.style.font.font_size,
                     CssLength::Px(expected),
                     "generated {tag}"
                 );
@@ -3981,14 +4068,18 @@ mod container_font_units {
         find_mut(&mut doc.root, "widget").layout.content_rect.h = 120.0;
         assert!(postpass(&mut doc, &mut HashMap::new()));
         let widget = find_by_id(&doc.root, "widget").unwrap();
-        assert_eq!(font(&doc, "widget"), 16.0);
+        // Container units follow the element's own axes (WPT
+        // container-units-selection): the vertical widget's `2cqi` is 2% of
+        // the outer size container's height, its `::after` `10cqb` 10% of the
+        // outer width (the vertical inline-size widget accepts only height).
+        assert_eq!(font(&doc, "widget"), 12.0);
         assert_eq!(
-            widget.style.before_style.as_ref().unwrap().font_size,
+            widget.style.before_style.as_ref().unwrap().font.font_size,
             CssLength::Px(12.0)
         );
         assert_eq!(
-            widget.style.after_style.as_ref().unwrap().font_size,
-            CssLength::Px(60.0)
+            widget.style.after_style.as_ref().unwrap().font.font_size,
+            CssLength::Px(80.0)
         );
     }
 
@@ -4009,7 +4100,7 @@ mod container_font_units {
                 .before_style
                 .as_ref()
                 .unwrap()
-                .font_size,
+                .font.font_size,
             CssLength::Px(90.0)
         );
     }
@@ -4120,9 +4211,9 @@ mod container_font_units {
                 &hover,
             );
             let node = find_by_id(&reused, "widget").unwrap();
-            assert_eq!(node.style.font_size, CssLength::Px(2.0_f32 / 100.0 * outer));
+            assert_eq!(node.style.font.font_size, CssLength::Px(2.0_f32 / 100.0 * outer));
             assert_eq!(
-                node.style.before_style.as_ref().unwrap().font_size,
+                node.style.before_style.as_ref().unwrap().font.font_size,
                 CssLength::Px(10.0_f32 / 100.0 * widget)
             );
             assert!(!compare_prepared_pass(
@@ -4184,7 +4275,7 @@ mod container_font_units {
                 &hover,
             );
             assert_eq!(
-                find_by_id(&reused, "label").unwrap().style.font_size,
+                find_by_id(&reused, "label").unwrap().style.font.font_size,
                 CssLength::Px(expected)
             );
         }
@@ -4232,9 +4323,487 @@ mod container_font_units {
                 &hover,
             );
             assert_eq!(
-                find_by_id(&reused, "control").unwrap().style.font_size,
+                find_by_id(&reused, "control").unwrap().style.font.font_size,
                 CssLength::Px(expected)
             );
         }
     }
+}
+
+/// css-values-4 §6.1.1 `rlh` in `@container style()`: the query resolves it
+/// against the root's computed line height (25px here).
+#[test]
+fn container_style_queries_resolve_rlh_against_the_root_line_height() {
+    let doc = parse_and_layout(
+        "<style>html{font-size:20px;line-height:25px}\
+         #c{padding-left:50px}\
+         #a,#b{color:red}\
+         @container style(padding-left: 2rlh){#a{color:green}}\
+         @container style(padding-left: 1rlh){#b{color:green}}</style>\
+         <div id=c><span id=a>a</span><span id=b>b</span></div>",
+        400.0,
+    );
+    let color = |id: &str| doc.get_node(doc.get_element_by_id(id).unwrap()).unwrap().style.text.color;
+    assert_eq!(color("a"), Color::rgb(0, 128, 0), "50px == 2rlh");
+    assert_eq!(color("b"), Color::rgb(255, 0, 0), "50px != 1rlh");
+}
+
+/// WPT `pseudo-elements-002` (static part): `@container` rules for
+/// `::before`/`::after`/`::marker` apply, and a pseudo-element queries its
+/// originating element as a container (css-conditional-5 §2.2).
+#[test]
+fn container_rules_for_pseudo_elements_query_the_originating_element() {
+    let doc = parse_and_layout(r#"<style>
+        .c{container-type:inline-size}
+        @container (max-width:100px){#c1::before{content:"PASS"} #c3::after{content:"PASS"}}
+        @container (min-width:150px){#c1::before{content:"FAIL"} #c2::before{content:"WIDE"}}
+        #outer{container-type:inline-size;width:300px}
+        @container (min-width:250px){#inner::before{content:"OUTER"} li::marker{color:green}}
+        </style>
+        <div id=c1 class=c style="width:100px"></div><div id=c2 class=c style="width:200px"></div>
+        <div id=c3 class=c style="width:100px"></div>
+        <div id=outer><div id=inner></div><ol><li id=li>x</li></ol></div>"#, 800.0);
+    let style = |id: &str| doc.get_node(doc.get_element_by_id(id).unwrap()).unwrap().style.clone();
+    assert_eq!(style("c1").before_content, "PASS");
+    assert_eq!(style("c2").before_content, "WIDE");
+    assert_eq!(style("c3").after_content, "PASS");
+    assert_eq!(style("inner").before_content, "OUTER");
+    let marker = style("li").marker_style.clone().expect("marker style");
+    assert_eq!(marker.text.color, Color::rgb(0, 128, 0));
+    let generated = find_box(&doc.root, &|node| node.tag == "::before"
+        && node.style.before_content == "PASS");
+    assert!(generated.is_some() || style("c1").before_style.is_some());
+}
+
+/// WPT `query-style-color` (first half): every element is a style
+/// container, so `.x::before` in `@container style(--c: black)` reads the
+/// originating element's `--c`; a registered `<color>` compares computed
+/// values (`#000`, `rgb(0 0 0)`, `color(srgb 0 0 0)` all equal `black`).
+#[test]
+fn style_queries_compare_registered_custom_properties_by_computed_value() {
+    let doc = parse_and_layout(r#"<style>
+        @property --c { syntax: "<color>"; initial-value: transparent; inherits: true; }
+        @property --n { syntax: "<length>"; initial-value: 0px; inherits: false; }
+        .x::before{content:"";background:red}
+        @container style(--c: black){ .x::before{background:green} }
+        .y{color:red}
+        @container style(--n: 1in){ .y{color:green} }
+        .z{color:green}
+        @container style(--n){ .z{color:red} }
+        .w{color:red}
+        @container style(--d: black){ .w{color:green} }
+        </style>
+        <div id=a class=x style="--c: black"></div>
+        <div id=b class=x style="--c: #000"></div>
+        <div id=c class=x style="--c: rgb(calc(5 - 5) 0 0)"></div>
+        <div id=d class=x style="--c: color(srgb 0 0 0)"></div>
+        <div id=e class=x style="--c: white"></div>
+        <div style="--n: 96px"><div id=f class=y></div></div>
+        <div style="--n: 0px"><div id=g class=z></div></div>
+        <div style="--d: #000"><div id=h class=w></div></div>"#, 800.0);
+    let style = |id: &str| doc.get_node(doc.get_element_by_id(id).unwrap()).unwrap().style.clone();
+    let green = Color::rgb(0, 128, 0);
+    for id in ["a", "b", "c", "d"] {
+        let before = style(id).before_style.clone().expect("before style");
+        assert_eq!(before.background.background_color, green, "{id}");
+    }
+    let before = style("e").before_style.clone().unwrap();
+    assert_eq!(before.background.background_color, Color::rgb(255, 0, 0));
+    assert_eq!(style("f").text.color, green, "registered lengths compare computed px");
+    assert_eq!(style("g").text.color, green, "a registered property at its initial value is false");
+    // Unregistered properties keep token comparison: `#000` is not `black`.
+    assert_eq!(style("h").text.color, Color::rgb(255, 0, 0));
+}
+
+/// css-contain-2 §3.2 (WPT `contain-size-replaced-001…006`): a
+/// size-contained replaced element has natural size 0×0 and no natural
+/// ratio; `contain-intrinsic-size` replaces the zero.
+#[test]
+fn size_contained_replaced_elements_have_zero_natural_size() {
+    let doc = parse_and_layout(r#"<style>body{margin:0} *{contain:size} body,html{contain:none}
+        .cis{contain-intrinsic-size:40px 20px}</style>
+        <canvas id=canvas></canvas><iframe id=iframe style="border:0"></iframe><video id=video></video>
+        <svg id=svg width=100 viewBox="0 0 50 50"></svg><canvas id=sized class=cis></canvas>
+        <div style="container-type:size;display:inline-block"></div><canvas id=float style="float:left;width:min-content;height:min-content"></canvas>"#, 800.0);
+    let size = |id: &str| {
+        let rect = doc.get_node(doc.get_element_by_id(id).unwrap()).unwrap().layout.content_rect;
+        (rect.w, rect.h)
+    };
+    assert_eq!(size("canvas"), (0.0, 0.0));
+    assert_eq!(size("iframe"), (0.0, 0.0));
+    assert_eq!(size("video"), (0.0, 0.0));
+    assert_eq!(size("svg"), (100.0, 0.0), "the viewBox ratio no longer transfers the width");
+    assert_eq!(size("sized"), (40.0, 20.0));
+    assert_eq!(size("float"), (0.0, 0.0));
+}
+
+/// css-contain-2 §3.3 (WPT `contain-layout-ink-overflow-013…020`): the
+/// contents of a layout-contained box are ink overflow, so they do not
+/// extend an ancestor scroller's scrollable overflow; its own box does.
+#[test]
+fn layout_contained_contents_are_ink_overflow_for_ancestors() {
+    for (contain, expect_wide) in [("layout", false), ("none", true)] {
+        let doc = parse_and_layout(&format!(r#"<style>body{{margin:0}}
+            #outer{{width:100px;height:100px;overflow:auto;font:20px/20px monospace}}
+            #inner{{contain:{contain};width:50px;height:50px;white-space:nowrap}}
+            #inner > div{{width:400px;height:300px}}</style>
+            <div id=outer><div id=inner><div></div></div></div>"#), 800.0);
+        let outer = doc.get_node(doc.get_element_by_id("outer").unwrap()).unwrap();
+        assert_eq!(outer.layout.scroll_width > 200.0, expect_wide, "{contain}: {}", outer.layout.scroll_width);
+        assert_eq!(outer.layout.scroll_height > 200.0, expect_wide, "{contain}: {}", outer.layout.scroll_height);
+    }
+}
+
+/// A query-only pseudo-element paint survives hover replay and class
+/// changes: the base is red and only the `@container` rule makes it green.
+#[test]
+fn container_pseudo_rules_survive_hover_and_class_restyles() {
+    let mut doc = crate::html::parse_html(r#"<style>body{margin:0}
+        #outer{width:200px;height:100px;container-type:inline-size;color:red}
+        #outer:hover{color:blue}#target{width:80px}
+        #target::before{content:"Badge";display:block;width:40px;height:20px;background:red}
+        @container (min-width:150px){#target::before{background-color:green}}
+        </style><div id=outer><div id=target></div></div>"#);
+    let mut engine = crate::layout::LayoutEngine::new();
+    engine.viewport_h = 300.0;
+    engine.layout(&mut doc, 400.0);
+    let green = Color::rgb(0, 128, 0);
+    let before = |doc: &Document| {
+        let id = doc.get_element_by_id("target").unwrap();
+        doc.get_node(id).unwrap().style.before_style.as_ref().unwrap().background.background_color
+    };
+    assert_eq!(before(&doc), green);
+    for point in [(10.0, 40.0), (390.0, 290.0)] {
+        doc.process_mouse_event(crate::dom::HtmlEventType::MouseMove, point, 0);
+        engine.layout(&mut doc, 400.0);
+        assert_eq!(before(&doc), green, "{point:?}");
+    }
+    let target = doc.get_element_by_id("target").unwrap();
+    doc.set_attribute(target, "class", "changed");
+    engine.layout(&mut doc, 400.0);
+    assert_eq!(before(&doc), green, "class change");
+}
+
+/// A size-contained shrink-to-fit scroller is as wide as an empty one: its
+/// classic vertical scrollbar gutter (WPT `contain-size-inline-block-002`).
+#[test]
+fn size_contained_scroller_keeps_its_scrollbar_gutter() {
+    let html = |contain: &str| format!(r#"<style>body{{margin:0}}
+        #t{{display:inline-block;overflow:scroll;scrollbar-width:auto;{contain}}}</style>
+        <div id=t>{}</div>"#, if contain.is_empty() { "" } else { "<div style='width:100px;height:100px'></div>" });
+    let width = |html: String| {
+        let doc = parse_and_layout(&html, 800.0);
+        doc.get_node(doc.get_element_by_id("t").unwrap()).unwrap().layout.border_rect.w
+    };
+    assert_eq!(width(html("contain:size")), width(html("")));
+}
+
+/// WPT `font-relative-units`: `em`/`rem` (and other relative lengths) in a
+/// size feature resolve against the query container's computed values, not
+/// the media-query initial font size.
+#[test]
+fn size_query_font_units_use_the_container_font() {
+    let doc = parse_and_layout(r#"<style>:root{font-size:10px}
+        #c{container-type:inline-size;width:100px;font-size:100px}
+        .t{color:red}
+        @container (width: 1em){ #a{color:green} }
+        @container (width: 10rem){ #b{color:green} }
+        @container (width: 6.25em){ #x{color:green} }
+        </style><div id=c><div id=a class=t></div><div id=b class=t></div><div id=x class=t></div></div>"#, 800.0);
+    let color = |id: &str| doc.get_node(doc.get_element_by_id(id).unwrap()).unwrap().style.text.color;
+    assert_eq!(color("a"), Color::rgb(0, 128, 0));
+    assert_eq!(color("b"), Color::rgb(0, 128, 0));
+    assert_eq!(color("x"), Color::rgb(255, 0, 0), "6.25em is 625px here, not 100px");
+}
+
+/// css-cascade defaulting keywords as `style()` query values name the
+/// container's parent's value (`unset` is `inherit` for custom properties and
+/// inherited registrations, `initial` otherwise), and a registered value's
+/// container units resolve against the container's own query containers
+/// (WPT `custom-property-style-queries`: `inherit`, `unset`, `50cqi`).
+#[test]
+fn style_query_values_inherit_unset_and_container_units_use_the_containers_scope() {
+    let doc = parse_and_layout(r#"<style>
+        @property --len{syntax:"<length>";inherits:false;initial-value:10px}
+        @property --inh{syntax:"<length>";inherits:true;initial-value:10px}
+        .t{color:red}
+        #g{--i:baz;--i-no:baz;--inh:30px}
+        #p{--i-no:bar;--u-no:baz;--len:100px}
+        #sz{container-type:inline-size;width:200px}
+        @container style(--i: inherit){ #a{color:green} }
+        @container not style(--i-no: inherit){ #b{color:green} }
+        @container style(--u: unset){ #c{color:green} }
+        @container not style(--u-no: unset){ #d{color:green} }
+        @container style(--len: 50cqi){ #e{color:green} }
+        @container style(--len: unset){ #f{color:green} }
+        @container style(--inh: unset){ #h{color:green} }
+        @container style(--inh: inherit){ #i{color:green} }
+        </style><div id=sz><div id=g><div id=p><div id=a class=t></div><div id=b class=t></div>
+        <div id=c class=t></div><div id=d class=t></div><div id=e class=t></div><div id=f class=t></div>
+        <div id=h class=t></div><div id=i class=t></div></div></div></div>"#, 800.0);
+    let color = |id: &str| doc.get_node(doc.get_element_by_id(id).unwrap()).unwrap().style.text.color;
+    for id in ["a", "b", "c", "d", "e", "h", "i"] { assert_eq!(color(id), Color::rgb(0, 128, 0), "{id}"); }
+    // `--len` is not inherited: `unset` is its initial 10px, not the 100px set on the container.
+    assert_eq!(color("f"), Color::rgb(255, 0, 0), "f");
+}
+
+/// A registered `<color>` declared as `light-dark()` computes with the
+/// element's own `color-scheme`, so `style()` sees the dark colour under
+/// `color-scheme: dark` (WPT `registered-color-style-queries`).
+#[test]
+fn registered_light_dark_values_follow_the_containers_color_scheme() {
+    let doc = parse_and_layout(r#"<style>
+        @property --reg-color{syntax:"<color>";inherits:false;initial-value:red}
+        .t{color:red}
+        #light{color-scheme:light} #dark{color-scheme:dark} #inherited{color-scheme:dark}
+        .container{--reg-color:light-dark(white, black)}
+        @container style(--reg-color: white){ #t1{color:green} }
+        @container style(--reg-color: black){ #t2{color:green} #t3{color:green} }
+        </style><div id=light class=container><div id=t1 class=t></div></div>
+        <div id=dark class=container><div id=t2 class=t></div></div>
+        <div id=inherited><div class=container><div id=t3 class=t></div></div></div>"#, 800.0);
+    let color = |id: &str| doc.get_node(doc.get_element_by_id(id).unwrap()).unwrap().style.text.color;
+    for id in ["t1", "t2", "t3"] { assert_eq!(color(id), Color::rgb(0, 128, 0), "{id}"); }
+    let dark = doc.get_node(doc.get_element_by_id("dark").unwrap()).unwrap();
+    assert_eq!(dark.style.custom_props.get("--reg-color").map(|v| v.trim().to_string()),
+        Some("rgba(0, 0, 0, 1)".into()));
+}
+
+/// WPT `custom-property-style-queries` (static part): `!important` is not
+/// part of the queried value, and an unregistered property's initial value
+/// is the guaranteed-invalid value, which `initial` and an unsubstitutable
+/// `var()` name.
+#[test]
+fn style_queries_handle_important_initial_and_invalid_var() {
+    let doc = parse_and_layout(r#"<style>
+        .t{color:red}
+        #p{--foo:bar;--explicit:initial}
+        @container style(--foo: bar !important){ #a{color:green} }
+        @container style(--missing: initial){ #b{color:green} }
+        @container style(--explicit: initial){ #c{color:green} }
+        @container style(--missing: var(--unknown)){ #d{color:green} }
+        @container style(--foo: initial){ #e{color:green} }
+        @container style(--foo: var(--unknown)){ #f{color:green} }
+        </style><div id=p><div id=a class=t></div><div id=b class=t></div><div id=c class=t></div>
+        <div id=d class=t></div><div id=e class=t></div><div id=f class=t></div></div>"#, 800.0);
+    let color = |id: &str| doc.get_node(doc.get_element_by_id(id).unwrap()).unwrap().style.text.color;
+    for id in ["a", "b", "c", "d"] { assert_eq!(color(id), Color::rgb(0, 128, 0), "{id}"); }
+    for id in ["e", "f"] { assert_eq!(color(id), Color::rgb(255, 0, 0), "{id}"); }
+}
+
+/// A size container's query size is its content box less the scrollbars it
+/// always shows (`overflow: scroll`, `scrollbar-gutter: stable`); an `auto`
+/// bar depends on the contents the query decides, so it does not shrink the
+/// size (Chrome 156; WPT `scrollbar-container-units-block/-inline`).
+#[test]
+fn container_query_sizes_exclude_always_present_scrollbars() {
+    let doc = parse_and_layout(r#"<style>
+        .c{container-type:size;width:100px;height:100px;display:inline-block}
+        .c>div{width:200px;height:200px}
+        #a{overflow-x:scroll}#b{overflow-x:auto}#c{overflow-y:scroll}#d{overflow-y:auto}
+        #e{overflow:auto;scrollbar-gutter:stable}
+        #a>div{height:100cqh}#c>div{width:100cqw}
+        .t{color:red}
+        @container (height: 90px){ #a>div{color:green} }
+        @container (height: 100px){ #b>div{color:green} }
+        @container (width: 90px){ #c>div,#e>div{color:green} }
+        @container (width: 100px){ #d>div{color:green} }
+        </style><div id=a class=c><div class=t></div></div><div id=b class=c><div class=t></div></div>
+        <div id=c class=c><div class=t></div></div><div id=d class=c><div class=t></div></div>
+        <div id=e class=c><div class=t></div></div>"#, 800.0);
+    for id in ["a", "b", "c", "d", "e"] {
+        let container = doc.get_element_by_id(id).unwrap();
+        let child = doc.get_node(container).unwrap().children.iter()
+            .find(|child| child.is_element()).unwrap();
+        assert_eq!(child.style.text.color, Color::rgb(0, 128, 0), "#{id}");
+        let (w, h) = crate::css::container::query_content_size(doc.get_box_by_id(container).unwrap());
+        let expected = match id { "a" => (100.0, 90.0), "c" | "e" => (90.0, 100.0), _ => (100.0, 100.0) };
+        assert_eq!((w, h), expected, "#{id}");
+        // Container units measure the same size (WPT `scrollbar-container-units-*`).
+        let child = doc.get_box_by_id(container).unwrap().children.iter().find(|c| c.is_element()).unwrap();
+        if id == "a" { assert_eq!(child.layout.border_rect.h, 90.0, "100cqh under overflow-x: scroll"); }
+        if id == "c" { assert_eq!(child.layout.border_rect.w, 90.0, "100cqw under overflow-y: scroll"); }
+    }
+}
+
+/// An `<svg>` root is a size container for its `<foreignObject>` contents,
+/// and a size container INSIDE the foreignObject answers queries too: the
+/// foreignObject is a layout root in the main tree (`layout::foreign_object`),
+/// so its content has a laid-out size (WPT `svg-foreignobject-child-container`).
+#[test]
+fn svg_roots_are_size_containers_for_foreign_object_contents() {
+    let doc = parse_and_layout(r#"<style>svg{display:block;width:200px;height:200px;container-type:size}
+        #container{width:100px;height:100px;container-type:size}
+        @container (width = 100px){ #inner{color:green} }
+        @container (width = 200px){ #outer{color:green} }
+        </style><svg><foreignObject><div id=container><div id=inner>Green</div></div>
+        <div id=outer>Green</div></foreignObject></svg>"#, 800.0);
+    let color = |id: &str| doc.get_node(doc.get_element_by_id(id).unwrap()).unwrap().style.text.color;
+    assert_eq!(color("outer"), Color::rgb(0, 128, 0), "the svg root is a 200px container");
+    assert_eq!(color("inner"), Color::rgb(0, 128, 0), "#container inside the foreignObject is a 100px container");
+}
+
+/// css-contain-2 §1 / css-conditional-5: containment does not apply to SVG
+/// internal elements, so a `<foreignObject>` with `container-type: size` is
+/// selected as the query container but its size features are unknown (WPT
+/// css-conditional `svg-foreignobject-no-size-container`, Chrome 158): neither
+/// `(width = 100px)` nor its negation holds, and the outer svg's size does
+/// not leak through.
+#[test]
+fn svg_foreign_objects_are_not_size_containers() {
+    let doc = parse_and_layout(r#"<style>svg{display:block;width:200px;height:200px;container-type:size}
+        foreignObject{display:block;width:100px;height:100px;container-type:size;container-name:fo}
+        @container (width = 100px){ #a{color:red} }
+        @container not (width = 100px){ #b{color:red} }
+        @container (width = 200px){ #c{color:red} }
+        @container fo style(--x: 1){ #d{color:green} }
+        </style><svg><foreignObject style='--x: 1'><div id=a>A</div><div id=b>B</div><div id=c>C</div>
+        <div id=d>D</div></foreignObject></svg>"#, 800.0);
+    let node = |id: &str| doc.get_node(doc.get_element_by_id(id).unwrap()).unwrap();
+    for id in ["a", "b", "c"] {
+        assert_eq!(node(id).style.text.color, Color::rgb(0, 0, 0), "{id}: size features are unknown");
+    }
+    assert_eq!(node("d").style.text.color, Color::rgb(0, 128, 0), "still a named style container");
+}
+
+/// Container units at layout time skip a `<foreignObject>` with
+/// `container-type: size` too: `10cqw` is 10% of the svg root's 200px
+/// (Chrome 158: 20px).
+#[test]
+fn container_units_skip_svg_foreign_objects() {
+    let doc = parse_and_layout(r#"<style>svg{display:block;width:200px;height:200px;container-type:size}
+        foreignObject{display:block;width:100px;height:100px;container-type:size}
+        #e{width:10cqw;height:10px}
+        </style><svg><foreignObject><div id=e>E</div></foreignObject></svg>"#, 800.0);
+    let rect = doc.get_node(doc.get_element_by_id("e").unwrap()).unwrap().layout.border_rect;
+    assert!((rect.w - 20.0).abs() < 0.01, "{rect:?}");
+}
+
+#[test]
+fn registered_colors_with_none_components_do_not_match_their_resolved_color() {
+    // css-color-4 §4.4 / WPT css-conditional `query-style-color`: a `none`
+    // component survives in the registered `<color>` computed value (Chrome
+    // 156: `hwb(none 0% 100%)`, `color(srgb none 0 0)`), so the colour
+    // renders black but is not equal to `black`.
+    let doc = parse_and_layout(
+        r#"<html><head><style>
+          @property --c { syntax: "<color>"; initial-value: transparent; inherits: true; }
+          div { border-left: 4px solid var(--c); }
+          .t { color: red; }
+          @container style(--c: black) { .t { color: green; } }
+        </style></head><body>
+          <div id="a" style="--c: hwb(none 0 100)"><span class="t">x</span></div>
+          <div id="b" style="--c: hsl(none 0 0)"><span class="t">x</span></div>
+          <div id="c" style="--c: color(srgb none 0 0)"><span class="t">x</span></div>
+          <div id="d" style="--c: rgb(none 0 0)"><span class="t">x</span></div>
+          <div id="e" style="--c: oklch(0 0 none)"><span class="t">x</span></div>
+          <div id="f" style="--c: hwb(0 0 100)"><span class="t">x</span></div>
+          <div id="g" style="--c: color(srgb-linear 0 0 0)"><span class="t">x</span></div>
+        </body></html>"#,
+        800.0,
+    );
+    let computed = |id: &str| find_by_id(&doc.root, id).unwrap().style.custom_props.get("--c")
+        .map(|value| value.to_string()).unwrap_or_default();
+    assert_eq!(computed("a"), "hwb(none 0% 100%)");
+    assert_eq!(computed("b"), "hsl(none 0% 0%)");
+    assert_eq!(computed("c"), "color(srgb none 0 0)");
+    assert_eq!(computed("d"), "color(srgb none 0 0)");
+    assert_eq!(computed("e"), "oklch(0 0 none)");
+    assert_eq!(computed("f"), "rgba(0, 0, 0, 1)");
+    for id in ["a", "b", "c", "d", "e", "f", "g"] {
+        let div = find_by_id(&doc.root, id).unwrap();
+        assert_eq!(div.style.border.border_left_color, Color::rgb(0, 0, 0), "{id} renders black");
+        let text = div.children.iter().find(|child| child.tag == "span").unwrap();
+        let expected = if matches!(id, "f" | "g") { Color::rgb(0, 128, 0) } else { Color::rgb(255, 0, 0) };
+        assert_eq!(text.style.text.color, expected, "{id} query result");
+    }
+}
+
+#[test]
+fn a_later_legend_is_rendered_when_the_first_is_hidden_by_a_query() {
+    // HTML §15.3.13: the rendered legend is the first legend child that is
+    // not `display: none`; it shrinks to fit and sits in the border (WPT
+    // css-conditional `fieldset-legend-change`). Both legends carry the same
+    // text so their fit-content widths compare under a proportional font.
+    let html = |width: u32| format!(r#"<html><head><style>
+          body {{ margin: 0; font: 16px/20px 'Rune Cache Fixture'; }}
+          fieldset {{ width: {width}px; container-type: inline-size; margin: 0; padding: 10px; border: 2px solid; }}
+          @container (min-width: 300px) {{ #first {{ display: none; }} }}
+        </style></head><body><fieldset id="f"><legend id="first">Legend</legend><legend id="second">Legend</legend></fieldset></body></html>"#);
+    let wide = parse_and_layout(&html(400), 800.0);
+    let narrow = parse_and_layout(&html(200), 800.0);
+    let rect = |doc: &Document, id: &str| find_by_id(&doc.root, id).unwrap().layout.border_rect;
+    let narrow_first = rect(&narrow, "first");
+    let wide_second = rect(&wide, "second");
+    assert!(narrow_first.w < 100.0, "the first legend shrinks to fit: {narrow_first:?}");
+    assert_eq!(wide_second.y, narrow_first.y, "the promoted legend sits in the border");
+    assert!((wide_second.w - narrow_first.w).abs() < 0.5, "the promoted legend shrinks to fit: {wide_second:?}");
+    assert!(rect(&narrow, "second").w > 150.0, "an unrendered legend keeps the full width");
+    assert_eq!(rect(&wide, "f").h, rect(&narrow, "f").h - rect(&narrow, "second").h,
+        "the fieldset no longer holds a second block");
+}
+
+#[test]
+fn registered_light_dark_colors_follow_the_element_color_scheme() {
+    // css-color-5 §2: a registered `<color>` computes `light-dark()` with the
+    // element's used color-scheme, set on the element itself or inherited
+    // (WPT css-conditional `registered-color-style-queries`).
+    let doc = parse_and_layout(
+        r#"<html><head><style>
+          @property --c { syntax: "<color>"; inherits: false; initial-value: red; }
+          #light { color-scheme: light; }
+          #dark, #outer { color-scheme: dark; }
+          .c { --c: light-dark(white, black); }
+          @container style(--c: white) { .t { color: green; } }
+          @container style(--c: black) { .t { color: blue; } }
+        </style></head><body>
+          <div id="light" class="c"><span id="tl" class="t">x</span></div>
+          <div id="dark" class="c"><span id="td" class="t">x</span></div>
+          <div id="outer"><div id="inherited" class="c"><span id="ti" class="t">x</span></div></div>
+          <div id="plain" class="c"><span id="tp" class="t">x</span></div>
+        </body></html>"#,
+        800.0,
+    );
+    let computed = |id: &str| find_by_id(&doc.root, id).unwrap().style.custom_props.get("--c")
+        .map(|value| value.to_string()).unwrap_or_default();
+    let color = |id: &str| find_by_id(&doc.root, id).unwrap().style.text.color;
+    assert_eq!(computed("light"), "rgba(255, 255, 255, 1)");
+    assert_eq!(computed("dark"), "rgba(0, 0, 0, 1)", "own color-scheme: dark");
+    assert_eq!(computed("inherited"), "rgba(0, 0, 0, 1)", "inherited color-scheme: dark");
+    assert_eq!(computed("plain"), "rgba(255, 255, 255, 1)", "normal scheme is light");
+    assert_eq!(color("tl"), Color::rgb(0, 128, 0));
+    assert_eq!(color("td"), Color::rgb(0, 0, 255));
+    assert_eq!(color("ti"), Color::rgb(0, 0, 255));
+    assert_eq!(color("tp"), Color::rgb(0, 128, 0));
+    // The preliminary scheme is the one the element's own style uses.
+    for id in ["light", "dark", "inherited"] {
+        let style = &find_by_id(&doc.root, id).unwrap().style;
+        let dark = style.text.color_scheme.contains("dark");
+        assert_eq!(computed(id) == "rgba(0, 0, 0, 1)", dark, "{id}: scheme {:?}", style.text.color_scheme);
+    }
+}
+
+#[test]
+fn registered_light_dark_scope_cache_never_crosses_schemes() {
+    // The variable-scope cache keys on the scheme a registered `light-dark()`
+    // reads: siblings with the same declarations and inherited variables but
+    // different parent schemes do not share a computed scope, in either
+    // order, and an element's own `color-scheme` wins over its parent's.
+    let computed = |doc: &crate::types::Document, id: &str| find_by_id(&doc.root, id).unwrap().style.custom_props
+        .get("--c").map(|value| value.to_string()).unwrap_or_default();
+    let head = r#"<html><head><style>
+          @property --c { syntax: "<color>"; inherits: false; initial-value: red; }
+          .dark { color-scheme: dark; } .c { --c: light-dark(white, black); }
+        </style></head><body>"#;
+    let (white, black) = ("rgba(255, 255, 255, 1)", "rgba(0, 0, 0, 1)");
+    let dark_first = parse_and_layout(&format!("{head}<div class=dark><div id=d class=c></div></div>\
+        <div><div id=n class=c></div></div>\
+        <div class=dark><div id=own class=c style='color-scheme: light'></div></div></body></html>"), 800.0);
+    assert_eq!(computed(&dark_first, "d"), black);
+    assert_eq!(computed(&dark_first, "n"), white, "normal after dark");
+    assert_eq!(computed(&dark_first, "own"), white, "own light wins over the dark parent");
+    let normal_first = parse_and_layout(&format!("{head}<div><div id=n class=c></div></div>\
+        <div class=dark><div id=d class=c></div></div></body></html>"), 800.0);
+    assert_eq!(computed(&normal_first, "n"), white);
+    assert_eq!(computed(&normal_first, "d"), black, "dark after normal");
 }

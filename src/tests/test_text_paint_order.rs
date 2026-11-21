@@ -9,8 +9,7 @@ fn paint(
     draw_text_cmd_with_gradient(&mut pixels, fonts, glyphs, scale, 8.25, 10.5,
         text, "sans-serif", 48.0, 700, 0, 100.0, 70.0, &fill,
         &Default::default(), 0.0, 0.0, false, None, None,
-        selected.then_some(TextPaintSelection { rects: &rects, foreground: Color::rgb(255, 255, 0) }),
-        None, None, FontSynthesis::default(), stroke.then_some(TextStrokePaint {
+        selected.then_some(TextPaintSelection { rects: &rects, foreground: Color::rgb(255, 255, 0) }), None, FontSynthesis::default(), stroke.then_some(TextStrokePaint {
             width: 4.0, color: Color::rgb(255, 0, 0), stroke_first, layers: None, opacity: 1.0,
         }));
     pixels
@@ -71,7 +70,7 @@ fn text_paint_order_selected_stroke_local_surface_matches_full_surface() {
                 8.25, 10.5, "office OUR", "sans-serif", 48.0, 700, 0, 100.0, 70.0,
                 &Color::rgb(0, 0, 255), &Default::default(), 0.0, 0.0, false,
                 None, None, Some(TextPaintSelection { rects: &rects,
-                    foreground: Color::rgb(255, 255, 0) }), None, origin, None,
+                    foreground: Color::rgb(255, 255, 0) }), origin, None,
                 FontSynthesis::default(), Some(TextStrokePaint {
                     width: 4.0, color: Color::rgb(255, 0, 0), stroke_first, layers: None, opacity: 1.0,
                 }));
@@ -105,7 +104,7 @@ fn text_paint_order_translucent_stroke_seam_with_clip_and_selection() {
                     8.25, 10.5, &text, "sans-serif", 48.0, 700, 0, 100.0, 70.0,
                     &Color::rgba(0, 0, 255, 180), &Default::default(), 0.0, 0.0, false,
                     Some(&mask), None, Some(TextPaintSelection { rects: &rects,
-                        foreground: Color::rgba(255, 255, 0, 160) }), None, origin, None,
+                        foreground: Color::rgba(255, 255, 0, 160) }), origin, None,
                     FontSynthesis::default(), Some(TextStrokePaint {
                         width: 4.0, color: Color::rgba(255, 0, 0, 128), stroke_first, layers: None, opacity: 1.0,
                     }));

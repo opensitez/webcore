@@ -106,7 +106,7 @@ fn svg_dom_resolver_exact_wide_deep_and_nonprojected_work() {
     }
     project(&doc.root, &mut dom, &mut Vec::new());
     let raster = || crate::svg::rasterize_svg_document_to_rgba_with_fonts(&doc, 16, 16,
-        (16.0, 16.0), Color::BLACK, None, None, &HashMap::new(), Some(&dom), None, None, None).unwrap();
+        (16.0, 16.0), Color::BLACK, None, None, &crate::types::var_map::VarMap::new(), Some(&dom), None, None, None).unwrap();
     let (actual, work) = run(false, raster);
     let (expected, old) = run(true, raster);
     assert_eq!(actual, expected);
@@ -249,7 +249,7 @@ fn svg_dom_resolver_budget_break_and_absent_dom_do_no_setup() {
         let mut pixels = Pixmap::new(16, 16).unwrap();
         let state = PaintState::default();
         state.remaining_nodes.set(budget);
-        let (_, work) = run(false, || paint_children(&doc.root, &mut pixels, state,
+        let (_, work) = run(false, || paint_children(&doc.root, &mut pixels, &state,
             Transform::identity(), &HashMap::new(), &[], &mut Vec::new(), &mut Vec::new(),
             None, true, projected.then_some(&dom)));
         assert_eq!(work, [0; 8]);
@@ -281,7 +281,7 @@ fn svg_dom_resolver_positive_early_budget_avoids_width_setup_and_matches_pixels(
                     let mut pixels = Pixmap::new(16, 16).unwrap();
                     let state = PaintState::default();
                     state.remaining_nodes.set(budget);
-                    paint_children(&doc.root, &mut pixels, state, Transform::identity(),
+                    paint_children(&doc.root, &mut pixels, &state, Transform::identity(),
                         &HashMap::new(), &[], &mut Vec::new(), &mut Vec::new(),
                         None, true, Some(&dom));
                     pixels.data().to_vec()
@@ -328,12 +328,12 @@ fn compare_pixels(source: &str, mutate: impl Fn(&mut WebCore)) -> ([usize; 8], [
     let id = document.get_element_by_id("root").unwrap();
     let mut dom = document.get_box_by_id(id).unwrap().clone();
     mutate(&mut dom);
-    let base = dom.svg_document.as_ref().unwrap();
+    let base = dom.svg_document.as_deref().unwrap();
     let mut animated = false;
     let overrides = crate::svg::animation::sample_svg_animation_overrides(base, 0.5, &mut animated);
     let sampled = crate::svg::animation::svg_document_with_animation_overrides(base, &overrides);
     let raster = || crate::svg::rasterize_svg_document_to_rgba_with_fonts(&sampled, 64, 32,
-        (64.0, 32.0), dom.style.color, dom.style.svg_fill, None, &dom.style.custom_props,
+        (64.0, 32.0), dom.style.text.color, dom.style.svg_fill, None, &dom.style.custom_props,
         Some(&dom), None, None, None).expect("raster oracle");
     let (actual, work) = run(false, raster);
     let (expected, old) = run(true, raster);
@@ -357,7 +357,7 @@ fn svg_dom_resolver_pixels_raw_projection_source_use_foreignobject_and_shadow_pa
                     2 => root.children.insert(0, node("#text", 0, None)),
                     3 => {
                         let mut duplicate = root.children.last().unwrap().clone();
-                        Arc::make_mut(&mut duplicate.style).color = Color::rgb(231, 29, 41);
+                        Arc::make_mut(&mut duplicate.style).text.color = Color::rgb(231, 29, 41);
                         duplicate.node_id = 0;
                         let mut wrapper = node("g", u32::MAX, Some(vec![999]));
                         wrapper.children.push(duplicate); root.children.insert(0, wrapper);
@@ -373,8 +373,8 @@ fn svg_dom_resolver_pixels_raw_projection_source_use_foreignobject_and_shadow_pa
                         root.children[0].children.push(child);
                     }
                     7 => {
-                        root.svg_document.as_mut().unwrap().root.children.reverse();
-                        Arc::make_mut(&mut root.children[0].style).color = Color::rgb(11, 193, 71);
+                        root.svg_document.as_deref_mut().unwrap().root.children.reverse();
+                        Arc::make_mut(&mut root.children[0].style).text.color = Color::rgb(11, 193, 71);
                     }
                     _ => {}
                 }

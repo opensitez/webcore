@@ -15,18 +15,18 @@ fn font_synthesis_style_parser_and_shared_policy_are_lossless() {
         ("/* before */ oblique-only /* after */", FontSynthesisStyle::ObliqueOnly),
     ] {
         apply_property(&mut style, "font-synthesis-style", value);
-        assert_eq!(style.font_synthesis_style, expected, "{value}");
+        assert_eq!(style.font.font_synthesis_style, expected, "{value}");
         assert_eq!(style.font_synthesis().style, expected);
     }
     for invalid in ["italic", "oblique", "oblique-only auto", "none,auto", "'none'", "auto()", "oblique-/**/only"] {
         apply_property(&mut style, "font-synthesis-style", invalid);
-        assert_eq!(style.font_synthesis_style, FontSynthesisStyle::ObliqueOnly, "{invalid}");
+        assert_eq!(style.font.font_synthesis_style, FontSynthesisStyle::ObliqueOnly, "{invalid}");
     }
     apply_property(&mut style, "font-synthesis-weight", "none");
     apply_property(&mut style, "font-synthesis-small-caps", "none");
     apply_property(&mut style, "font-synthesis-position", "none");
     assert_eq!(style.font_synthesis(), FontSynthesis {
-        weight: false, style: FontSynthesisStyle::ObliqueOnly, small_caps: false, position: false,
+        weight: false, style: FontSynthesisStyle::ObliqueOnly, small_caps: false, position: false, upright_oblique: false, size_adjust: None,
     });
 }
 
@@ -34,10 +34,11 @@ fn font_synthesis_style_parser_and_shared_policy_are_lossless() {
 fn font_synthesis_shorthands_preserve_existing_resets() {
     let mut style = ComputedStyle::default();
     for (value, expected) in [
-        ("none", FontSynthesis { weight: false, style: FontSynthesisStyle::None, small_caps: false, position: false }),
-        ("style", FontSynthesis { weight: false, style: FontSynthesisStyle::Auto, small_caps: false, position: false }),
-        ("weight small-caps position", FontSynthesis { weight: true, style: FontSynthesisStyle::None, small_caps: true, position: true }),
-        ("auto", FontSynthesis::default()),
+        ("none", FontSynthesis { weight: false, style: FontSynthesisStyle::None, small_caps: false, position: false , upright_oblique: false, size_adjust: None }),
+        ("style", FontSynthesis { weight: false, style: FontSynthesisStyle::Auto, small_caps: false, position: false , upright_oblique: false, size_adjust: None }),
+        ("weight small-caps position", FontSynthesis { weight: true, style: FontSynthesisStyle::None, small_caps: true, position: true , upright_oblique: false, size_adjust: None }),
+        // `auto` is not a `font-synthesis` value (WPT, Chrome 155).
+        ("weight style small-caps position", FontSynthesis::default()),
     ] {
         apply_property(&mut style, "font-synthesis-style", "oblique-only");
         apply_property(&mut style, "font-synthesis", value);
@@ -45,9 +46,9 @@ fn font_synthesis_shorthands_preserve_existing_resets() {
     }
     apply_property(&mut style, "font-synthesis-style", "oblique-only");
     apply_property(&mut style, "font", "initial");
-    assert_eq!(style.font_synthesis_style, FontSynthesisStyle::ObliqueOnly);
+    assert_eq!(style.font.font_synthesis_style, FontSynthesisStyle::ObliqueOnly);
     apply_property(&mut style, "font-synthesis-style", "initial");
-    assert_eq!(style.font_synthesis_style, FontSynthesisStyle::Auto);
+    assert_eq!(style.font.font_synthesis_style, FontSynthesisStyle::Auto);
 }
 
 #[test]
@@ -55,9 +56,11 @@ fn font_synthesis_oblique_only_inheritance_and_cssom_match_both_paths() {
     let mut renderer = crate::Renderer::new();
     let mut doc = renderer.load_html("<style>#host{font-synthesis:none;font-synthesis-style:oblique-only}#explicit{font-synthesis-style:inherit}#unset{font-synthesis-style:unset}#initial{font-synthesis-style:initial}#shorthand{font-synthesis:style}#hidden{display:none}</style><div id=host><span id=child>Child</span><span id=explicit>Explicit</span><span id=unset>Unset</span><span id=initial>Initial</span><span id=shorthand>Shorthand</span><span id=hidden>Hidden</span></div>", 400.0);
     for (name, expected_style, shorthand) in [
-        ("host", "oblique-only", ""), ("child", "oblique-only", ""),
-        ("explicit", "oblique-only", ""), ("unset", "oblique-only", ""),
-        ("hidden", "oblique-only", ""), ("initial", "auto", "style"),
+        // css-fonts-4 lists `oblique-only` in the shorthand (WPT
+        // `font-synthesis-computed`; Chrome 155 lacks it).
+        ("host", "oblique-only", "oblique-only"), ("child", "oblique-only", "oblique-only"),
+        ("explicit", "oblique-only", "oblique-only"), ("unset", "oblique-only", "oblique-only"),
+        ("hidden", "oblique-only", "oblique-only"), ("initial", "auto", "style"),
         ("shorthand", "auto", "style"),
     ] {
         let id = doc.get_element_by_id(name).unwrap();

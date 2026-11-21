@@ -69,7 +69,7 @@ fn ua_inline_replaced_img_and_embedded_svg_compute_inline_in_both_document_modes
         for name in ["image", "svg"] {
             let id = document.get_element_by_id(name).unwrap();
             let node = document.get_box_by_id(id).unwrap();
-            assert_eq!(node.style.display, Display::Inline, "{doctype:?}/{name}");
+            assert_eq!(node.style.box_.display, Display::Inline, "{doctype:?}/{name}");
             assert_eq!(document.computed_style_property(id, "display"), "inline");
         }
     }
@@ -81,7 +81,7 @@ fn ua_inline_replaced_decoded_dimensions_and_intrinsic_width_remain_atomic() {
     let engine = crate::layout::LayoutEngine::new();
     for (name, color) in [("image", [220, 30, 50, 255]), ("svg", [40, 160, 112, 255])] {
         let node = document.get_box_by_id(document.get_element_by_id(name).unwrap()).unwrap();
-        assert_eq!(node.style.display, Display::Inline);
+        assert_eq!(node.style.box_.display, Display::Inline);
         assert!(node.is_atomic_inline_replaced());
         assert_eq!(engine.intrinsic_dimensions(node), Some((24.0, 18.0)));
         assert_eq!((node.layout.content_rect.w, node.layout.content_rect.h), (24.0, 18.0));
@@ -124,7 +124,7 @@ fn ua_inline_replaced_default_matches_explicit_inline_and_preserves_author_displ
         let (mut blocks, _) = decoded_fixture("display:inline-block", width);
         for name in ["image", "svg"] {
             let id = blocks.get_element_by_id(name).unwrap();
-            assert_eq!(blocks.get_box_by_id(id).unwrap().style.display, Display::InlineBlock);
+            assert_eq!(blocks.get_box_by_id(id).unwrap().style.box_.display, Display::InlineBlock);
             assert_eq!(blocks.computed_style_property(id, "display"), "inline-block");
             assert_eq!((rect(&blocks, name).w, rect(&blocks, name).h), (24.0, 18.0));
         }

@@ -241,12 +241,12 @@ fn popover_open_now_matches_and_drives_the_ua_display_rule() {
     let m = el(&d, "pm");
     d.recascade();
     assert_eq!(
-        d.get_computed_style(m).map(|s| s.display),
+        d.get_computed_style(m).map(|s| s.box_.display),
         Some(crate::types::Display::None),
         "`[popover]:not(:popover-open)` hides it"
     );
     assert_eq!(
-        d.get_computed_style(m).map(|s| s.position),
+        d.get_computed_style(m).map(|s| s.box_.position),
         Some(Position::Fixed),
         "and `[popover]` positions it"
     );
@@ -254,7 +254,7 @@ fn popover_open_now_matches_and_drives_the_ua_display_rule() {
     d.show_popover(m);
     d.recascade();
     assert_ne!(
-        d.get_computed_style(m).map(|s| s.display),
+        d.get_computed_style(m).map(|s| s.box_.display),
         Some(crate::types::Display::None),
         "showing it makes the negation stop matching"
     );
@@ -278,11 +278,11 @@ fn modal_matches_show_modal_and_not_show() {
     );
     d.recascade();
     assert_eq!(
-        d.get_computed_style(modal).map(|s| s.position),
+        d.get_computed_style(modal).map(|s| s.box_.position),
         Some(Position::Fixed)
     );
     assert_ne!(
-        d.get_computed_style(plain).map(|s| s.position),
+        d.get_computed_style(plain).map(|s| s.box_.position),
         Some(Position::Fixed)
     );
 
@@ -290,7 +290,7 @@ fn modal_matches_show_modal_and_not_show() {
     d.recascade();
     assert!(d.top_layer_nodes().is_empty());
     assert_ne!(
-        d.get_computed_style(modal).map(|s| s.position),
+        d.get_computed_style(modal).map(|s| s.box_.position),
         Some(Position::Fixed),
         "closing drops the rule with the membership"
     );
@@ -376,7 +376,7 @@ fn the_two_kinds_do_not_answer_each_others_pseudo_class() {
     // check is the popover's own display: it is SHOWING, so the negation must
     // not hide it, even with a modal dialog sitting in the layer beside it.
     assert_ne!(
-        d.get_computed_style(pop).map(|s| s.display),
+        d.get_computed_style(pop).map(|s| s.box_.display),
         Some(crate::types::Display::None),
         "an open popover stays visible while a modal is also in the layer"
     );
@@ -386,12 +386,12 @@ fn the_two_kinds_do_not_answer_each_others_pseudo_class() {
     d.hide_popover(pop);
     d.recascade();
     assert_eq!(
-        d.get_computed_style(pop).map(|s| s.display),
+        d.get_computed_style(pop).map(|s| s.box_.display),
         Some(crate::types::Display::None),
         "a modal in the layer must not keep `:popover-open` true"
     );
     assert_eq!(
-        d.get_computed_style(modal).map(|s| s.position),
+        d.get_computed_style(modal).map(|s| s.box_.position),
         Some(Position::Fixed),
         "and the modal is still modal"
     );
@@ -432,7 +432,7 @@ fn the_pseudo_classes_are_keyed_on_the_kind_not_on_membership() {
     assert_eq!(d.top_layer_nodes(), &[dlg, pop], "both kinds in the layer");
     d.recascade();
 
-    let colour = |d: &Document, id: u32| d.get_computed_style(id).map(|s| s.color);
+    let colour = |d: &Document, id: u32| d.get_computed_style(id).map(|s| s.text.color);
     let modal_colour = crate::types::Color {
         r: 1,
         g: 2,

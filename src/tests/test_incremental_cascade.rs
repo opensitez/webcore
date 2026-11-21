@@ -13,14 +13,14 @@ fn svg_color_hint_resolves_variables_before_author_rules() {
     let mut doc = renderer.load_html("<style>body{--ink:255,255,255;color:#111}svg{fill:currentColor}#override{color:blue}</style><svg id=hint color='rgb(var(--ink, 17,17,17))'><path d='M0 0H24V24H0Z'/></svg><svg id=fallback color='rgb(var(--missing, 255,0,0))'></svg><svg id=override color='rgb(var(--ink))'></svg>", 400.0);
     for (id, expected) in [("hint", crate::Color::WHITE), ("fallback", crate::Color::rgb(255,0,0)), ("override", crate::Color::rgb(0,0,255))] {
         let node = doc.get_node(doc.get_element_by_id(id).unwrap()).unwrap();
-        assert_eq!(node.style.color, expected, "{id}");
+        assert_eq!(node.style.text.color, expected, "{id}");
         assert_eq!(node.style.svg_fill, Some(expected), "{id}");
     }
     let body = doc.get_elements_by_tag_name("body")[0];
     doc.set_attribute(body, "style", "--ink:0,128,0");
     renderer.layout_engine().layout(&mut doc, 400.0);
     let hint = doc.get_node(doc.get_element_by_id("hint").unwrap()).unwrap();
-    assert_eq!(hint.style.color, crate::Color::rgb(0,128,0));
+    assert_eq!(hint.style.text.color, crate::Color::rgb(0,128,0));
     assert_eq!(hint.style.svg_fill, Some(crate::Color::rgb(0,128,0)));
 }
 
@@ -147,11 +147,11 @@ fn hover_late_mixed_sibling_keeps_nth_of_type_position() {
     );
     clear_cascade_dirty(&mut doc.root);
     assert_eq!(
-        by_id(&doc.root, "item150").unwrap().style.color,
+        by_id(&doc.root, "item150").unwrap().style.text.color,
         crate::types::Color::rgb(255, 0, 0)
     );
     assert_ne!(
-        by_id(&doc.root, "item149").unwrap().style.color,
+        by_id(&doc.root, "item149").unwrap().style.text.color,
         crate::types::Color::rgb(255, 0, 0)
     );
 
@@ -175,7 +175,7 @@ fn hover_late_mixed_sibling_keeps_nth_of_type_position() {
         &empty,
     );
     assert_ne!(
-        by_id(&doc.root, "item150").unwrap().style.color,
+        by_id(&doc.root, "item150").unwrap().style.text.color,
         crate::types::Color::rgb(255, 0, 0)
     );
 }
@@ -255,7 +255,7 @@ fn hover_recascade_unwraps_anonymous_table_ancestors() {
     assert!(
         menu.children
             .iter()
-            .all(|child| child.style.display == Display::TableCell)
+            .all(|child| child.style.box_.display == Display::TableCell)
     );
 
     mark_hover_dirty(
@@ -281,7 +281,7 @@ fn hover_recascade_unwraps_anonymous_table_ancestors() {
     assert!(
         menu.children
             .iter()
-            .all(|child| child.style.display == Display::TableCell)
+            .all(|child| child.style.box_.display == Display::TableCell)
     );
 }
 
@@ -425,11 +425,11 @@ fn incremental_cascade_correctness() {
     let full_link_style = find_style(&doc_full.root, link_id).unwrap();
     let inc_link_style = find_style(&doc_inc.root, link_id).unwrap();
     assert_eq!(
-        full_link_style.color.r, inc_link_style.color.r,
+        full_link_style.text.color.r, inc_link_style.text.color.r,
         "color.r mismatch: full={} inc={}",
-        full_link_style.color.r, inc_link_style.color.r
+        full_link_style.text.color.r, inc_link_style.text.color.r
     );
-    assert_eq!(full_link_style.color.g, inc_link_style.color.g);
+    assert_eq!(full_link_style.text.color.g, inc_link_style.text.color.g);
 }
 
 #[test]
@@ -560,7 +560,6 @@ fn incremental_cascade_skips_clean_subtrees() {
 
     // Now do an incremental hover and measure layout
     let nav2 = doc_layout.get_element_by_id("nav2").unwrap();
-    let chain_nav2 = build_hover_chain(&doc_layout.root, nav2);
     doc_layout.rebuild_node_map();
     doc_layout.hover_changed = true;
     doc_layout.hovered_box = nav2;
@@ -671,7 +670,7 @@ fn dump_boxes(node: &crate::types::WebCore, depth: usize, out: &mut String) {
         "{:indent$}{} [{:?}] {}x{}\n",
         "",
         node.tag,
-        node.style.display,
+        node.style.box_.display,
         node.layout.margin_rect.w,
         node.layout.margin_rect.h,
         indent = depth * 2,
@@ -783,15 +782,15 @@ fn parallel_cascade_matches_the_adjacent_sibling_combinator() {
     );
     let second = by_id(&doc.root, "second").unwrap();
     assert_eq!(
-        second.style.position,
+        second.style.box_.position,
         crate::types::Position::Absolute,
         "span + span must match the second span"
     );
     // Blockified because it is out of flow (CSS Display 3 §2.7).
-    assert_eq!(second.style.display, crate::types::Display::Block);
+    assert_eq!(second.style.box_.display, crate::types::Display::Block);
     let first = by_id(&doc.root, "first").unwrap();
     assert_eq!(
-        first.style.position,
+        first.style.box_.position,
         crate::types::Position::Static,
         "and must not match the first"
     );
@@ -807,13 +806,13 @@ fn parallel_cascade_matches_the_general_sibling_combinator() {
     );
     for id in ["b", "c"] {
         assert_eq!(
-            by_id(&doc.root, id).unwrap().style.position,
+            by_id(&doc.root, id).unwrap().style.box_.position,
             crate::types::Position::Absolute,
             "#a ~ span must match #{id}"
         );
     }
     assert_eq!(
-        by_id(&doc.root, "a").unwrap().style.position,
+        by_id(&doc.root, "a").unwrap().style.box_.position,
         crate::types::Position::Static,
         "and not the subject itself"
     );
@@ -828,11 +827,11 @@ fn parallel_cascade_matches_a_sibling_under_a_descendant() {
         "<label class='btn icon-only'><span id=icon></span>\n<span id=label>Menu</span></label>",
     );
     assert_eq!(
-        by_id(&doc.root, "label").unwrap().style.position,
+        by_id(&doc.root, "label").unwrap().style.box_.position,
         crate::types::Position::Absolute
     );
     assert_eq!(
-        by_id(&doc.root, "icon").unwrap().style.position,
+        by_id(&doc.root, "icon").unwrap().style.box_.position,
         crate::types::Position::Static
     );
 }
@@ -845,7 +844,7 @@ fn parallel_cascade_applies_simple_class_rule_with_trailing_class_space() {
     );
     let t = by_id(&doc.root, "t").unwrap();
     assert_eq!(
-        t.style.background_color,
+        t.style.background.background_color,
         crate::types::Color {
             r: 0xc0,
             g: 0,
@@ -853,7 +852,7 @@ fn parallel_cascade_applies_simple_class_rule_with_trailing_class_space() {
             a: 255,
         }
     );
-    assert_eq!(t.style.margin_top, crate::types::CssLength::Px(20.0));
+    assert_eq!(t.style.spacing.margin_top, crate::types::CssLength::Px(20.0));
 }
 
 #[test]
@@ -868,7 +867,7 @@ fn style_sharing_keeps_descendant_selector_ancestor_context() {
     let plain = by_id(&doc.root, "plain").unwrap();
     let scoped = by_id(&doc.root, "scoped").unwrap();
     assert_eq!(
-        plain.style.background_color,
+        plain.style.background.background_color,
         crate::types::Color {
             r: 0,
             g: 0,
@@ -877,7 +876,7 @@ fn style_sharing_keeps_descendant_selector_ancestor_context() {
         }
     );
     assert_eq!(
-        scoped.style.background_color,
+        scoped.style.background.background_color,
         crate::types::Color {
             r: 0xc0,
             g: 0,
@@ -885,7 +884,7 @@ fn style_sharing_keeps_descendant_selector_ancestor_context() {
             a: 255,
         }
     );
-    assert_eq!(scoped.style.margin_top, crate::types::CssLength::Px(20.0));
+    assert_eq!(scoped.style.spacing.margin_top, crate::types::CssLength::Px(20.0));
 }
 
 // ── The two cascades must agree ──────────────────────────────────────────────
@@ -1131,7 +1130,7 @@ fn a_generated_pseudo_box_does_not_shift_its_siblings_results() {
             "{name}: the ::before box must exist, or this test proves nothing"
         );
         assert_eq!(
-            by_id(&doc.root, "s").unwrap().style.color,
+            by_id(&doc.root, "s").unwrap().style.text.color,
             crate::types::Color {
                 r: 2,
                 g: 4,
@@ -1141,7 +1140,7 @@ fn a_generated_pseudo_box_does_not_shift_its_siblings_results() {
             "{name}: #s"
         );
         assert_eq!(
-            by_id(&doc.root, "t").unwrap().style.color,
+            by_id(&doc.root, "t").unwrap().style.text.color,
             crate::types::Color {
                 r: 6,
                 g: 4,
@@ -1275,4 +1274,31 @@ fn a_re_cascade_does_not_change_a_page_that_loaded_on_the_parallel_path() {
             panic!("re-cascade changed #{id}, which is not in the hover chain: {d}");
         }
     }
+}
+
+/// Sampling fixture: alternating hover transitions on the large document,
+/// timed per transition against one full cascade.
+#[test]
+#[ignore]
+fn hover_transition_cost_fixture() {
+    let html = generate_large_doc(200);
+    let mut doc = parse_html(&html);
+    let empty = HashSet::new();
+    let started = std::time::Instant::now();
+    apply_cascade_vp_hover(&mut doc.root, &doc.stylesheet, None, 16.0, 800.0, 600.0, 0, false, &empty);
+    let full = started.elapsed();
+    clear_cascade_dirty(&mut doc.root);
+    doc.rebuild_node_map();
+    let targets = [doc.get_element_by_id("nav0").unwrap(), doc.get_element_by_id("nav1").unwrap()];
+    let chains = targets.map(|target| build_hover_chain(&doc.root, target));
+    let rounds = 400;
+    let started = std::time::Instant::now();
+    for round in 0..rounds {
+        let (old, new) = (&chains[round % 2], &chains[(round + 1) % 2]);
+        mark_hover_dirty(&mut doc.root, &doc.stylesheet, old, new,
+            doc.stylesheet.has_hover_descendant_rules, &HashSet::new());
+        apply_cascade_incremental(&mut doc.root, &doc.stylesheet, None, 16.0, 800.0, 600.0, 0, false, new);
+        clear_cascade_dirty(&mut doc.root);
+    }
+    println!("full cascade {full:?}; hover transition {:?} per round", started.elapsed() / rounds as u32);
 }

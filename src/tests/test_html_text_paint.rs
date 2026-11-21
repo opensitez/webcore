@@ -251,7 +251,7 @@ fn html_glyph_paint_recording_shares_values_and_releases_source_owners() {
         }
         assert!(std::sync::Arc::ptr_eq(&first,
             &used_glyph_paint(&style, 24.0, 16.0, Some([400.0, 100.0])).unwrap()));
-        style.color = Color::rgb(0, 0, 255);
+        style.text.color = Color::rgb(0, 0, 255);
         let changed = used_glyph_paint(&style, 24.0, 16.0, Some([400.0, 100.0])).unwrap();
         assert!(!std::sync::Arc::ptr_eq(&first, &changed));
         assert_eq!(changed.fill, Some(Color::rgb(0, 0, 255)));

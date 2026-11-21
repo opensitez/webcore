@@ -75,3 +75,24 @@ fn svg_presentation_paint_stroke_none_and_foreign_html_keep_their_own_scope() {
     renderer.render(&mut document, &mut pixels, 1.0);
     assert_eq!(pixel(&pixels, 4, 12), [255; 4], "local stroke=none must suppress inherited stroke paint");
 }
+
+#[test]
+fn svg_presentation_paint_opacity_attributes_apply_to_computed_paint() {
+    for (svg, css) in [
+        ("<rect x=8 y=8 width=24 height=24 fill=none stroke=currentColor stroke-width=8 stroke-opacity=0.25 />", ""),
+        ("<rect x=8 y=8 width=24 height=24 fill=none stroke=black stroke-width=8 class=faint />", ".faint{stroke-opacity:.25}"),
+        ("<g stroke-opacity=0.25><rect x=8 y=8 width=24 height=24 fill=none stroke=black stroke-width=8 /></g>", ""),
+        ("<g stroke=black><rect x=8 y=8 width=24 height=24 fill=none stroke-width=8 stroke-opacity=0.25 /></g>", ""),
+        ("<rect x=4 y=4 width=32 height=32 fill=black fill-opacity=0.25 />", ""),
+    ] {
+        let source = format!("<!doctype html><style>body{{margin:0;background:white;color:black}}{css}</style>\
+            <svg width=40 height=40>{svg}</svg>");
+        let mut renderer = Renderer::new();
+        let mut document = renderer.load_html_vp(&source, 40.0, 40.0);
+        let mut pixels = Pixmap::new(40, 40).unwrap();
+        renderer.render(&mut document, &mut pixels, 1.0);
+        let [r, g, b, a] = pixel(&pixels, 8, 20);
+        assert!([r, g, b].iter().all(|channel| channel.abs_diff(191) <= 1) && a == 255,
+            "{svg} {css}: a quarter-opaque black paint over white, got {:?}", [r, g, b, a]);
+    }
+}

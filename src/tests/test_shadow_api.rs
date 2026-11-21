@@ -200,12 +200,12 @@ fn host_argument_descendant_selector_styles_shadow_descendant() {
     let host = find_shadow(&d.root, "A").unwrap();
     let p = find_shadow(&d.root, "p").unwrap();
     assert_eq!(
-        p.style.color,
+        p.style.text.color,
         crate::types::Color::rgb(7, 8, 9),
         ":host(.big) p should style the shadow descendant"
     );
     assert_ne!(
-        host.style.color,
+        host.style.text.color,
         crate::types::Color::rgb(7, 8, 9),
         "the descendant selector must not be applied as a host-only rule"
     );
@@ -354,7 +354,9 @@ fn adopted_stylesheets_are_recorded_and_applied() {
     let a0 = d0.query_selector("#a").unwrap();
     let sr0 = d0.shadow_root_of(a0).unwrap();
     let mut d = d0;
-    d.set_shadow_adopted_stylesheets(sr0, vec!["span { height: 40px; display: block }".into()]);
+    let sheet = d.create_constructed_sheet(None);
+    d.replace_constructed_sheet(sheet, "span { height: 40px; display: block }");
+    d.set_shadow_adopted_stylesheets(sr0, vec![sheet]);
     // Recorded...
     assert_eq!(d.shadow_adopted_stylesheets(sr0).len(), 1);
     // ...and actually styling the tree, not just stored.
@@ -407,8 +409,8 @@ fn a_shadow_node_has_an_identity_of_its_own() {
     assert_ne!(kids[0], host, "a shadow child is NOT its host");
     assert_eq!(d.tag_name(kids[0]), Some("p"), "and answers its own tag");
     assert!(
-        crate::dom::arena::is_shadow_node_id(kids[0]),
-        "shadow ids come from the descending space, which the arena's ascending one cannot reach"
+        d.arena.is_alive(crate::dom::arena::NodeId(kids[0])),
+        "a shadow child is an arena node, with an id no light node shares"
     );
 }
 
@@ -792,4 +794,192 @@ fn a_processing_instruction_in_shadow_markup_is_a_comment() {
         "ab",
         "so the comment exclusion covers it"
     );
+}
+
+/// ⛔ WPT shadow-dom `slot-fallback-content-003` and `-005` aborted the whole
+/// probe at `dom/arena.rs:354`: a shadow tree has no arena nodes (its ids come
+/// from `next_shadow_node_id`), and `append_child`/`insert_before`/
+/// `remove_child` handed those ids to the arena. They now ask
+/// `Document::tree_slot` and move the render-tree boxes of the shadow tree.
+#[test]
+fn dom_mutations_reach_a_shadow_tree_without_arena_nodes() {
+    let mut d = doc("<div id=host>light</div>");
+    let host = d.get_element_by_id("host").unwrap();
+    let root = d.attach_shadow(host, ShadowMode::Open).unwrap();
+    d.set_shadow_inner_html(host, "<slot id=s name=n>F<div id=b>B</div></slot>");
+    let slot = d.shadow_query_selector(host, "#s").unwrap();
+    let b = d.shadow_query_selector(host, "#b").unwrap();
+    assert!(d.arena.is_alive(crate::dom::arena::NodeId(slot)), "shadow trees are arena nodes");
+    assert_eq!(d.parent_node(slot), root);
+
+    // `slot.appendChild(newDiv)` (slot-fallback-content-003).
+    let a = d.create_element("div");
+    d.append_child(slot, a);
+    assert_eq!(d.child_nodes(slot).last(), Some(&a), "the new node is the slot's last child");
+    assert_eq!(d.parent_node(a), slot);
+
+    // `slot.insertBefore(p, b)` inside the shadow tree.
+    let p = d.create_element("p");
+    d.insert_before(slot, p, b);
+    let kids = d.child_nodes(slot);
+    let at = |id| kids.iter().position(|k| *k == id).unwrap();
+    assert_eq!(at(p) + 1, at(b), "inserted right before the reference");
+
+    // `b.remove()`: it leaves the shadow tree and stays usable, detached.
+    d.remove(b);
+    assert!(!d.child_nodes(slot).contains(&b));
+    assert_eq!(d.parent_node(b), 0);
+
+    // `shadowRoot.appendChild(span)`, then `slot.remove()`
+    // (slot-fallback-content-005).
+    let span = d.create_element("span");
+    d.append_child(root, span);
+    assert_eq!(d.child_nodes(root).last(), Some(&span));
+    assert!(d.is_connected(span), "an arena node in a connected host's shadow tree is connected");
+    assert!(d.is_connected(a));
+    d.remove(slot);
+    assert!(!d.child_nodes(root).contains(&slot));
+    assert_eq!(d.child_nodes(root), vec![span]);
+
+    // A moved-in arena node can be removed again from the shadow tree.
+    let mut f = crate::frame::EngineFrame::new(d, 800.0, 600.0);
+    f.update_frame();
+    f.doc.remove(span);
+    assert!(f.doc.child_nodes(root).is_empty());
+    f.update_frame();
+}
+
+
+/// The `::slotted()` row's item C, stage 1: shadow trees are arena nodes.
+/// The ShadowRoot is a `DocumentFragment` node (declarative or scripted),
+/// `innerHTML` keeps its id, `getRootNode()` answers it, and a slot's
+/// `childNodes` stay its own (fallback) children after layout projects the
+/// host's light children into the slot's render box.
+#[test]
+fn shadow_trees_are_arena_nodes() {
+    let d = doc(r#"<div id=dsd><template shadowrootmode="open"><slot id=s><i>fallback</i></slot></template><b>light</b></div>"#);
+    let host = d.get_element_by_id("dsd").unwrap();
+    let root = d.shadow_root_of(host).expect("a declarative root");
+    assert!(d.arena.is_alive(crate::dom::arena::NodeId(root)));
+    assert_eq!(d.node_type(root), 11);
+    let slot = d.shadow_query_selector(host, "#s").unwrap();
+    assert_eq!(d.parent_node(slot), root);
+    assert_eq!(d.get_root_node(slot, false), root, "a shadow node's root is its ShadowRoot");
+    assert_eq!(d.get_root_node(slot, true), d.document_node(), "composed crosses to the document");
+    assert!(d.is_connected(slot));
+
+    let mut f = crate::frame::EngineFrame::new(d, 800.0, 600.0);
+    f.update_frame();
+    let kids: Vec<_> = f.doc.child_nodes(slot).into_iter().filter_map(|c| f.doc.tag_name(c).map(str::to_owned)).collect();
+    assert_eq!(kids, vec!["i".to_string()], "the slot's DOM children are its fallback, not the projected <b>");
+
+    let mut d = doc("<div id=host></div>");
+    let host = d.get_element_by_id("host").unwrap();
+    let root = d.attach_shadow(host, ShadowMode::Open).unwrap();
+    assert!(d.arena.is_alive(crate::dom::arena::NodeId(root)));
+    d.set_shadow_inner_html(host, "<p>one</p>");
+    let first = d.child_nodes(root);
+    d.set_shadow_inner_html(host, "<p>two</p><p>three</p>");
+    assert_eq!(d.shadow_root_of(host), Some(root), "innerHTML keeps the root");
+    let second = d.child_nodes(root);
+    assert_eq!(second.len(), 2);
+    assert!(first.iter().all(|old| !second.contains(old)));
+    assert_eq!(d.parent_node(first[0]), 0, "the old content is detached");
+}
+
+/// Stage 3 of item C: a slot's own children (fallback) are parked while it
+/// shows assigned nodes (`ShadowRoot::slot_own_children`) and come back,
+/// restyled, once nothing is assigned. A value the slot gives them changed
+/// while they were hidden must reach them (the cascade runs on them again,
+/// `Document::flush_slot_assignments`).
+#[test]
+fn fallback_returns_restyled_after_the_assigned_node_leaves() {
+    let d = doc(r#"<div id=host><template shadowrootmode="open"><slot id=s name=n style="color: rgb(255, 0, 0)"><i>fallback</i></slot></template><b id=b slot=n>light</b></div>"#);
+    let host = d.get_element_by_id("host").unwrap();
+    let b = d.get_element_by_id("b").unwrap();
+    let slot = d.shadow_query_selector(host, "#s").unwrap();
+    let mut f = crate::frame::EngineFrame::new(d, 800.0, 600.0);
+    f.update_frame();
+    let tags = |f: &crate::frame::EngineFrame| f.doc.find_webcore(slot).unwrap().children.iter()
+        .filter(|c| c.is_element()).map(|c| c.tag.clone()).collect::<Vec<_>>();
+    assert_eq!(tags(&f), vec!["b"], "the slot shows its assigned node");
+    f.doc.set_attribute(slot, "style", "color: rgb(0, 128, 0)");
+    f.update_frame();
+    f.doc.remove(b);
+    f.update_frame();
+    assert_eq!(tags(&f), vec!["i"], "the fallback is back");
+    let i = f.doc.find_webcore(slot).unwrap().children.iter().find(|c| c.tag == "i").unwrap();
+    assert_eq!(i.style.text.color, crate::types::Color::rgb(0, 128, 0), "with the slot's current color");
+}
+
+/// Every DOM mutation that can unassign a slot's nodes brings its fallback
+/// back: the arena's insert/remove/attribute primitives record the host
+/// (`DomArena::take_slot_assignment_changes`), whatever API made the change.
+#[test]
+fn every_unassigning_mutation_restores_the_fallback() {
+    type Mutation = fn(&mut crate::Document, u32, u32, u32);
+    let mutations: [(&str, Mutation); 9] = [
+        ("remove", |d, _, b, _| d.remove(b)),
+        ("remove_child", |d, _, b, _| d.remove_child(b)),
+        ("removeAttribute slot", |d, _, b, _| d.remove_attribute(b, "slot")),
+        ("setAttribute slot", |d, _, b, _| d.set_attribute(b, "slot", "other")),
+        ("textContent on host", |d, host, _, _| d.set_text_content(host, "")),
+        ("innerHTML on host", |d, host, _, _| d.set_inner_html(host, "<u>x</u>")),
+        ("replaceChild", |d, host, b, _| { let u = d.create_element("u"); d.replace_child(host, u, b); }),
+        ("slot name", |d, _, _, slot| d.set_attribute(slot, "name", "renamed")),
+        ("move to another parent", |d, _, b, _| { let body = d.body().unwrap(); d.append_child(body, b); }),
+    ];
+    for (label, mutate) in mutations {
+        let d = doc(r#"<div id=host><template shadowrootmode="open"><slot id=s name=n><i>fallback</i></slot></template><b id=b slot=n>light</b></div>"#);
+        let host = d.get_element_by_id("host").unwrap();
+        let b = d.get_element_by_id("b").unwrap();
+        let slot = d.shadow_query_selector(host, "#s").unwrap();
+        let mut f = crate::frame::EngineFrame::new(d, 800.0, 600.0);
+        f.update_frame();
+        assert!(f.doc.find_webcore(slot).unwrap().children.iter().any(|c| c.tag == "b"), "{label}: assigned first");
+        mutate(&mut f.doc, host, b, slot);
+        f.update_frame();
+        let kids: Vec<_> = f.doc.find_webcore(slot).unwrap().children.iter()
+            .filter(|c| c.is_element()).map(|c| c.tag.clone()).collect();
+        assert_eq!(kids, vec!["i"], "{label}: the fallback is back");
+    }
+}
+
+/// A `<style>` appended to a shadow root styles that tree and never the
+/// document (WPT shadow-dom `untriaged/styles/not-apply-in-shadow-root-001`):
+/// the document's dynamic `<style>` tracking skips shadow-tree owners, and
+/// the shadow sheet is rebuilt from the tree's own style elements.
+#[test]
+fn a_style_appended_to_a_shadow_root_styles_only_its_tree() {
+    let mut d = doc("<div id=host style='width:10px;height:10px'></div>");
+    let host = d.get_element_by_id("host").unwrap();
+    let root = d.attach_shadow(host, ShadowMode::Open).unwrap();
+    d.set_shadow_inner_html(host, "<p id=inner>x</p>");
+    let style = d.create_element("style");
+    d.set_text_content(style, "div { color: rgb(255, 0, 0) } p { color: rgb(0, 128, 0) }");
+    d.append_child(root, style);
+    let mut f = crate::frame::EngineFrame::new(d, 800.0, 600.0);
+    f.update_frame();
+    let host_box = f.doc.find_webcore(host).unwrap();
+    assert_ne!(host_box.style.text.color, crate::types::Color::rgb(255, 0, 0), "the host is not styled by its shadow sheet's `div`");
+    let inner = f.doc.shadow_query_selector(host, "#inner").unwrap();
+    assert_eq!(f.doc.find_webcore(inner).unwrap().style.text.color, crate::types::Color::rgb(0, 128, 0));
+}
+
+/// `attachShadow` on a detached element, then `shadowRoot.appendChild`
+/// (WPT shadow-dom `directionality-002`): the shadow root of a host not yet
+/// in the document still takes children.
+#[test]
+fn a_detached_hosts_shadow_root_takes_children() {
+    let mut d = doc("<body></body>");
+    let host = d.create_element("div");
+    let root = d.attach_shadow(host, ShadowMode::Open).unwrap();
+    let slot = d.create_element("slot");
+    d.append_child(root, slot);
+    assert_eq!(d.child_nodes(root), vec![slot]);
+    assert!(!d.is_connected(slot));
+    let body = d.body().unwrap();
+    d.append_child(body, host);
+    assert!(d.is_connected(slot));
+    assert_eq!(d.shadow_children(host), vec![slot]);
 }

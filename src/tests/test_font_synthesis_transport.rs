@@ -15,7 +15,7 @@ fn font_synthesis_transport_preserves_run_shadow_and_marker_styles() {
         li::marker{content:'PolicyMarker';font-synthesis:weight}
         </style><p id=run>PolicyRun</p><ul><li>PolicyItem</li></ul>"#);
     let restricted = FontSynthesis { weight: false, style: FontSynthesisStyle::ObliqueOnly,
-        small_caps: false, position: false };
+        small_caps: false, position: false, upright_oblique: false, size_adjust: None };
     let mut seen = [false; 3];
     for command in &list.commands {
         match command {
@@ -27,9 +27,12 @@ fn font_synthesis_transport_preserves_run_shadow_and_marker_styles() {
                 assert_eq!(*font_synthesis, restricted);
                 seen[1] = true;
             }
-            PaintCmd::ListMarker { text, font_synthesis, .. } if text == "PolicyMarker" => {
+            // The marker paints as a `ListMarker` command or, as a horizontal
+            // outside text marker box (highlight r2), as its own text run.
+            PaintCmd::ListMarker { text, font_synthesis, .. } | PaintCmd::Text { text, font_synthesis, .. }
+                if text == "PolicyMarker" => {
                 assert_eq!(*font_synthesis, FontSynthesis { weight: true,
-                    style: FontSynthesisStyle::None, small_caps: false, position: false });
+                    style: FontSynthesisStyle::None, small_caps: false, position: false, upright_oblique: false, size_adjust: None });
                 seen[2] = true;
             }
             _ => {}
@@ -46,7 +49,7 @@ fn font_synthesis_transport_keeps_control_and_pseudo_policies_separate() {
         #file::file-selector-button{font-synthesis:weight; font-synthesis-style:oblique-only}
         </style><input placeholder='PolicyPlaceholder' value='PolicyValue'><input id=file type=file>"#);
     let none = FontSynthesis { weight: false, style: FontSynthesisStyle::None,
-        small_caps: false, position: false };
+        small_caps: false, position: false, upright_oblique: false, size_adjust: None };
     let mut controls = 0;
     for command in &list.commands {
         let PaintCmd::FormElement { input_type, font_synthesis, value_typography,
@@ -67,9 +70,11 @@ fn font_synthesis_transport_keeps_control_and_pseudo_policies_separate() {
 
 #[test]
 fn font_synthesis_transport_invalidates_retained_command_equality() {
+    // Text `::marker` content paints as marker-box text (`PaintCmd::Text`);
+    // a `disc` symbol keeps its `ListMarker` command.
     let list = build(r#"<!doctype html><style>
-        p{text-shadow:1px 1px red}li::marker{content:'Marker'}input::placeholder{color:gray}
-        </style><p>Run</p><ul><li>Item</li></ul><input placeholder='Placeholder'><input type=file>"#);
+        p{text-shadow:1px 1px red}li.m::marker{content:'Marker'}input::placeholder{color:gray}
+        </style><p>Run</p><ul><li class=m>Item</li><li>Disc</li></ul><input placeholder='Placeholder'><input type=file>"#);
     let mut changed = [false; 4];
     for command in &list.commands {
         let mut next = command.clone();

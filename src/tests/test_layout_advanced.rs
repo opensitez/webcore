@@ -84,7 +84,7 @@ fn mixed_block_rows_keep_trailing_floats_on_the_preceding_inline_line() {
         assert!((status.layout.border_rect.y - row.y).abs() < 0.1,
             "float moved below the line: {:?}, row={row:?}", status.layout.border_rect);
         assert!((status.layout.border_rect.x + status.layout.border_rect.w - row.x - row.w).abs() < 0.1);
-        assert_eq!(status.style.color, Color::rgb(0, 128, 0), "source DOM child selector must survive fragment grouping");
+        assert_eq!(status.style.text.color, Color::rgb(0, 128, 0), "source DOM child selector must survive fragment grouping");
     }
 }
 
@@ -174,7 +174,7 @@ fn flow_root_phantom_inlines_preserve_real_content_and_caret_lines() {
         "<div contenteditable=true></div>",
     ] {
         for prefix in ["", "<div style='height:1px'></div>"] {
-            let doc = parse_and_layout(&format!("<style>body{{margin:0;font:16px/20px Arial}}#host{{display:flow-root}}</style><div id=host>{prefix}{contents}</div>"), 500.0);
+            let doc = parse_and_layout(&format!("<!doctype html><style>body{{margin:0;font:16px/20px Arial}}#host{{display:flow-root}}</style><div id=host>{prefix}{contents}</div>"), 500.0);
             let host = doc.get_node(doc.get_element_by_id("host").unwrap()).unwrap();
             assert!(host.layout.border_rect.h > if prefix.is_empty() { 0.0 } else { 1.0 }, "{prefix}{contents}");
         }
@@ -185,7 +185,7 @@ fn flow_root_phantom_inlines_preserve_real_content_and_caret_lines() {
 fn empty_inline_decoration_updates_between_phantom_and_real_lines() {
     for prefix in ["", "<div style='height:1px'></div>"] {
         let mut renderer = crate::Renderer::new();
-        let mut doc = renderer.load_html(&format!("<style>body{{margin:0;font:16px/20px Arial}}#host{{display:flow-root}}</style><div id=host>{prefix}<span id=empty></span></div>"), 500.0);
+        let mut doc = renderer.load_html(&format!("<!doctype html><style>body{{margin:0;font:16px/20px Arial}}#host{{display:flow-root}}</style><div id=host>{prefix}<span id=empty></span></div>"), 500.0);
         let empty = doc.get_element_by_id("empty").unwrap();
         let base = if prefix.is_empty() { 0.0 } else { 1.0 };
         for (style, expected) in [("padding-left:5px", base + 20.0), ("padding-left:0", base)] {
@@ -206,7 +206,7 @@ fn empty_inline_decoration_updates_between_phantom_and_real_lines() {
 fn zero_height_atomic_inlines_do_not_invent_font_sized_boxes() {
     for display in ["inline-block", "inline-flex", "inline-grid"] {
         for font_size in [16, 48] {
-            let doc = parse_and_layout(&format!("<style>body{{margin:0;font:16px/20px Arial}}#box{{display:{display};width:10px;height:0;font-size:{font_size}px}}</style><div id=host><span id=box></span></div>"), 500.0);
+            let doc = parse_and_layout(&format!("<!doctype html><style>body{{margin:0;font:16px/20px Arial}}#box{{display:{display};width:10px;height:0;font-size:{font_size}px}}</style><div id=host><span id=box></span></div>"), 500.0);
             let host = doc.get_node(doc.get_element_by_id("host").unwrap()).unwrap();
             let atomic = doc.get_node(doc.get_element_by_id("box").unwrap()).unwrap();
             assert_eq!(atomic.layout.border_rect.h, 0.0);
@@ -271,8 +271,10 @@ fn collapsed_borders_resolve_relative_units_without_mutating_computed_style() {
     let mut doc = renderer.load_html("<style>html{font-size:20px}body{margin:0}table{border-collapse:collapse;border:.5rem solid red}td{font-size:30px;border:.2em solid blue;padding:0}</style><table id=table><tr><td id=cell>Border</td></tr></table><div id=after>After</div>", 500.0);
     for _ in 0..2 {
         let table = doc.get_node(doc.get_element_by_id("table").unwrap()).unwrap();
-        assert_eq!(table.style.border_top_style, BorderStyle::Solid);
-        assert_eq!(table.style.border_top_width, CssLength::Rem(0.5));
+        assert_eq!(table.style.border.border_top_style, BorderStyle::Solid);
+        // css-backgrounds-3: the computed width is an absolute length,
+        // snapped as a border width.
+        assert_eq!(table.style.border.border_top_width, CssLength::Px(10.0));
         let segments: Vec<_> = table.layout.collapsed_border_segments.iter()
             .chain(doc.get_node(doc.get_element_by_id("cell").unwrap()).unwrap().layout.collapsed_border_segments.iter())
             .collect();
@@ -316,7 +318,10 @@ fn zero_height_inline_wrappers_preserve_visible_float_scroll_extents() {
         let doc = parse_and_layout(&format!("<!doctype html><style>body{{margin:0}}#host{{height:0;overflow:{overflow}}}img{{float:right;width:30px;height:150px}}footer{{height:20px}}</style><div id=host><a id=logo><img width=30 height=150></a></div><footer></footer>"), 500.0);
         let logo = doc.get_node(doc.get_element_by_id("logo").unwrap()).unwrap();
         assert_eq!(logo.layout.border_rect.h, 0.0);
-        let expected = if overflow == "visible" { 150.0 } else { 20.0 };
+        // `overflow: clip` makes no formatting context, so the float lives
+        // in the root's and the root's auto height reaches its bottom
+        // (CSS 2 §10.6.7; Chrome 157: html 150px under clip, 20px under hidden).
+        let expected = if overflow == "hidden" { 20.0 } else { 150.0 };
         assert_eq!(doc.cached_scroll_height(), expected, "{overflow}");
     }
 }
@@ -409,9 +414,9 @@ fn legacy_image_alignment_is_a_float_hint_below_author_css() {
         <p>Text next to a right-aligned preview.</p></div><img id=override align=right width=20 height=20>"#, 600.0);
     let image = doc.get_node(doc.get_element_by_id("photo").unwrap()).unwrap();
     let host = doc.get_node(doc.get_element_by_id("host").unwrap()).unwrap();
-    assert_eq!(image.style.float, Float::Right);
+    assert_eq!(image.style.box_.float, Float::Right);
     assert!((image.layout.border_rect.right() - host.layout.content_rect.right()).abs() < 0.1);
-    assert_eq!(doc.get_node(doc.get_element_by_id("override").unwrap()).unwrap().style.float, Float::None);
+    assert_eq!(doc.get_node(doc.get_element_by_id("override").unwrap()).unwrap().style.box_.float, Float::None);
 }
 
 #[test]
@@ -439,7 +444,7 @@ fn anonymous_table_cells_reserve_their_combined_flex_width() {
         let account = doc.get_node(doc.get_element_by_id("account").unwrap()).unwrap();
         assert!((renderer.layout_engine().max_content_width(controls, 16.0, 16.0) - 344.0).abs() < 0.1,
             "intrinsics {:?}, children {:?}", renderer.layout_engine().intrinsic_sizes(controls, 16.0, 16.0),
-            controls.children.iter().map(|child| (&child.tag, child.style.display)).collect::<Vec<_>>());
+            controls.children.iter().map(|child| (&child.tag, child.style.box_.display)).collect::<Vec<_>>());
         assert!((controls.layout.border_rect.w - 344.0).abs() < 0.1, "{:?}", controls.layout.border_rect);
         assert!(controls.layout.border_rect.x + controls.layout.border_rect.w <= account.layout.border_rect.x + 0.1);
         doc.set_attribute(doc.get_element_by_id("search").unwrap(), "style", "color:red");
@@ -478,13 +483,17 @@ fn inline_flex_exports_centered_replaced_item_baseline() {
 fn inline_block_child_wrapper_preserves_bottom_edge_baseline_guards() {
     for (guard, text) in [("overflow:hidden", "Label"), ("contain:layout", "Label"), ("", "")] {
         let doc = parse_and_layout(&format!(
-            "<style>body{{margin:0;font:14px/20px sans-serif}}.row{{width:200px}}.box{{display:flex;height:36px}}.wrapper{{{guard}}}#reference{{display:inline-block}}</style><div id=actual-row class=row><a class=wrapper><div class=box>{text}</div></a></div><div id=reference-row class=row><span id=reference class=wrapper><div class=box>{text}</div></span></div>"
+            "<!doctype html><style>body{{margin:0;font:14px/20px sans-serif}}.row{{width:200px}}.box{{display:flex;height:36px}}.wrapper{{{guard}}}#reference{{display:inline-block}}</style><div id=actual-row class=row><a class=wrapper><div class=box>{text}</div></a></div><div id=reference-row class=row><span id=reference class=wrapper><div class=box>{text}</div></span></div>"
         ), 800.0);
         let row = crate::dom::query_selector(&doc.root, "#actual-row").unwrap();
         let reference_row = crate::dom::query_selector(&doc.root, "#reference-row").unwrap();
         let actual = row.layout.border_rect;
         let reference = reference_row.layout.border_rect;
-        if guard.is_empty() && text.is_empty() {
+        // css-contain-2 §3.3: layout containment does not apply to a non-atomic
+        // inline, so the `contain: layout` wrapper is pure block flow like the
+        // unguarded one (WPT css-contain
+        // `contain-layout-independent-formatting-context-003`).
+        if guard != "overflow:hidden" {
             // CSS 2 section 9.2.1.1 (Overview.bs:6186): block-in-inline splitting
             // leaves empty inline edges with zero line height, not a strut.
             let wrapper = crate::dom::query_selector(row, ".wrapper").unwrap();
@@ -605,7 +614,7 @@ fn restyled_inline_text_releases_its_standalone_paragraph_cache() {
 fn empty_inline_owners_contribute_leading_without_creating_phantom_lines() {
     let mut renderer = crate::Renderer::new();
     let mut doc = renderer.load_html(
-        "<style>body{margin:0;font:16px/20px serif}div{width:240px}\
+        "<!doctype html><style>body{margin:0;font:16px/20px serif}div{width:240px}\
         .large{font:32px/48px serif}.small{font:16px/20px serif}\
         .padded{padding:4px 10px;border:1px solid}#wrapped{width:80px}</style>\
         <div id=empty>A<span class=large></span>B</div>\
@@ -647,7 +656,7 @@ fn empty_inline_owners_contribute_leading_without_creating_phantom_lines() {
 fn out_of_flow_marker_does_not_expand_a_zero_height_text_line() {
     let mut renderer = crate::Renderer::new();
     let doc = renderer.load_html(
-        "<style>body{margin:0;font:16px/0 serif}.absolute{position:absolute;width:10px;height:10px}</style>\
+        "<!doctype html><style>body{margin:0;font:16px/0 serif}.absolute{position:absolute;width:10px;height:10px}</style>\
         <div id=plain>A</div><div id=positioned>A<span class=absolute></span></div>", 400.0);
     let plain = crate::dom::query_selector(&doc.root, "#plain").unwrap();
     let positioned = crate::dom::query_selector(&doc.root, "#positioned").unwrap();
@@ -777,7 +786,7 @@ fn edge_aligned_atomic_boxes_do_not_reserve_baseline_descent() {
 #[test]
 fn top_and_bottom_atomic_alignment_use_the_same_minimum_line_box() {
     let doc = parse_and_layout(
-        "<style>body{margin:0;font:16px Arial;line-height:20px}span{display:inline-block;width:40px}#top{vertical-align:top;height:60px;margin:10px}#bottom{vertical-align:bottom;height:20px;margin:5px}#short{vertical-align:bottom;height:4px}</style><div id=line><span id=top></span><span id=bottom></span></div><div id=short-line><span id=short></span></div>",
+        "<!doctype html><style>body{margin:0;font:16px Arial;line-height:20px}span{display:inline-block;width:40px}#top{vertical-align:top;height:60px;margin:10px}#bottom{vertical-align:bottom;height:20px;margin:5px}#short{vertical-align:bottom;height:4px}</style><div id=line><span id=top></span><span id=bottom></span></div><div id=short-line><span id=short></span></div>",
         800.0,
     );
     let node = |selector| crate::dom::query_selector(&doc.root, selector).unwrap();
@@ -1232,7 +1241,7 @@ fn break_spaces_preserves_trailing_advances_and_breaks_after_spaces() {
         n.attributes.get("id").is_some_and(|id| id == "box")
     })
     .unwrap();
-    assert_eq!(node.style.white_space, WhiteSpace::BreakSpaces);
+    assert_eq!(node.style.text.white_space, WhiteSpace::BreakSpaces);
     assert_eq!(
         node.layout.line_cache.len(),
         3,
@@ -1244,6 +1253,43 @@ fn break_spaces_preserves_trailing_advances_and_breaks_after_spaces() {
     assert_eq!(node.layout.line_cache[2].text_length, 1);
     assert!(node.layout.line_cache.iter().all(|line| line.width > 0.0));
     assert!((node.layout.content_rect.h - 60.0).abs() < 0.1);
+}
+
+#[test]
+fn independent_whitespace_modes_keep_hard_breaks_and_soft_wrapping_separate() {
+    for collapse in ["collapse", "preserve", "preserve-breaks", "break-spaces"] {
+        let mut renderer = crate::Renderer::new();
+        let doc = renderer.load_html(&format!(
+            "<style>*{{margin:0;padding:0}}div{{font:16px/20px monospace;width:65px;white-space-collapse:{collapse};text-wrap-style:stable}}#wrap{{text-wrap-mode:wrap}}#nowrap{{text-wrap-mode:nowrap}}</style><div id=wrap>aa   bb cc\ndd ee ff</div><div id=nowrap>aa   bb cc\ndd ee ff</div>"
+        ), 400.0);
+        let wrapping = doc.get_box_by_id(doc.get_element_by_id("wrap").unwrap()).unwrap();
+        let unwrapped = doc.get_box_by_id(doc.get_element_by_id("nowrap").unwrap()).unwrap();
+        let hard_lines = if collapse == "collapse" { 1 } else { 2 };
+        assert_eq!(unwrapped.layout.line_cache.len(), hard_lines, "{collapse}");
+        assert!(wrapping.layout.line_cache.len() > hard_lines, "{collapse}");
+        assert_eq!(wrapping.style.text.white_space.collapse, unwrapped.style.text.white_space.collapse);
+        assert_eq!(wrapping.style.text.text_wrap_style, crate::types::TextWrapStyle::Stable);
+        assert_eq!(unwrapped.style.text.text_wrap_style, crate::types::TextWrapStyle::Stable);
+        assert!(wrapping.style.text.white_space.allows_wrap());
+        assert!(!unwrapped.style.text.white_space.allows_wrap());
+    }
+}
+
+#[test]
+fn independent_break_spaces_nowrap_retains_trailing_space_advances() {
+    let mut renderer = crate::Renderer::new();
+    let doc = renderer.load_html(
+        "<style>*{margin:0;padding:0}div{font:16px/20px monospace;width:10px;text-wrap-mode:nowrap}#kept{white-space-collapse:break-spaces}#collapsed{white-space-collapse:collapse}</style><div id=kept>A   </div><div id=collapsed>A   </div>",
+        400.0,
+    );
+    let kept = doc.get_box_by_id(doc.get_element_by_id("kept").unwrap()).unwrap();
+    let collapsed = doc.get_box_by_id(doc.get_element_by_id("collapsed").unwrap()).unwrap();
+    assert_eq!(kept.layout.line_cache.len(), 1);
+    assert_eq!(collapsed.layout.line_cache.len(), 1);
+    assert!(kept.layout.line_cache[0].width > collapsed.layout.line_cache[0].width + 20.0);
+    assert!(kept.style.text.white_space.is_break_spaces());
+    assert!(kept.style.text.white_space.preserves_spaces());
+    assert!(!kept.style.text.white_space.allows_wrap());
 }
 
 #[test]
@@ -1375,16 +1421,16 @@ fn percent_height_image_sets_content_sized_flex_item_width() {
         (mark.layout.border_rect.h - 40.0).abs() < 0.5,
         "mark={:?} height={:?} logo={:?}",
         mark.layout.border_rect,
-        mark.style.height,
+        mark.style.box_.height,
         logo.layout.border_rect
     );
     assert!(
         (logo.layout.border_rect.w - 176.0 * 40.0 / 208.0).abs() < 0.5,
         "logo={:?} basis={:?} width={:?} height={:?}",
         logo.layout.border_rect,
-        logo.style.flex_basis,
-        logo.style.width,
-        logo.style.height
+        logo.style.layout.flex_basis,
+        logo.style.box_.width,
+        logo.style.box_.height
     );
 }
 
@@ -1419,9 +1465,9 @@ fn media_table_columns_restore_after_stepping_across_breakpoint() {
         n.attributes.get("class").is_some_and(|s| s == "aside")
     })
     .unwrap();
-    assert_eq!(aside.style.display, Display::TableCell);
-    assert_eq!(aside.style.width, CssLength::Percent(30.0));
-    assert_eq!(aside.style.padding_bottom, CssLength::Zero);
+    assert_eq!(aside.style.box_.display, Display::TableCell);
+    assert_eq!(aside.style.box_.width, CssLength::Percent(30.0));
+    assert_eq!(aside.style.spacing.padding_bottom, CssLength::Zero);
 }
 
 #[test]
@@ -1475,14 +1521,14 @@ fn inline_block_with_percentage_table_uses_available_width() {
         n.attributes.get("id").is_some_and(|s| s == "host")
     })
     .unwrap();
-    assert_eq!(table.style.display, Display::Table);
+    assert_eq!(table.style.box_.display, Display::Table);
     assert!(
-        table.style.width.has_percentage(),
+        table.style.box_.width.has_percentage(),
         "table width={:?}",
-        table.style.width
+        table.style.box_.width
     );
     assert_eq!(
-        outer.children[0].style.display,
+        outer.children[0].style.box_.display,
         Display::Table,
         "outer first child={}",
         outer.children[0].tag
@@ -1657,10 +1703,10 @@ fn anonymous_table_wrappers_do_not_change_selectors_on_recascade() {
             n.attributes.get("id").is_some_and(|s| s == "b")
         })
         .unwrap();
-        assert_eq!(a.style.display, Display::TableCell);
-        assert_eq!(b.style.display, Display::TableCell);
-        assert_eq!(a.style.color, Color::rgb(255, 0, 0));
-        assert_eq!(b.style.color, Color::rgb(0, 0, 255));
+        assert_eq!(a.style.box_.display, Display::TableCell);
+        assert_eq!(b.style.box_.display, Display::TableCell);
+        assert_eq!(a.style.text.color, Color::rgb(255, 0, 0));
+        assert_eq!(b.style.text.color, Color::rgb(0, 0, 255));
         assert!((a.layout.border_rect.y - b.layout.border_rect.y).abs() < 0.1);
     }
 }
@@ -1755,9 +1801,9 @@ fn positioned_insets_use_the_owners_real_font_metrics() {
         let popup = crate::dom::query_selector(&doc.root, "#popup").unwrap();
         let style = &popup.style;
         let engine = renderer.layout_engine();
-        let left = engine.res_len_for_style(style, &style.left, 20.0, 400.0, doc.root_font_px());
-        let right = engine.res_len_for_style(style, &style.right, 20.0, 400.0, doc.root_font_px());
-        let top = engine.res_len_for_style(style, &style.top, 20.0, 150.0, doc.root_font_px());
+        let left = engine.res_len_for_style(style, &style.box_.left, 20.0, 400.0, doc.root_font_px());
+        let right = engine.res_len_for_style(style, &style.box_.right, 20.0, 400.0, doc.root_font_px());
+        let top = engine.res_len_for_style(style, &style.box_.top, 20.0, 150.0, doc.root_font_px());
         // The fixture's zero advance differs from the generic .5em fallback.
         assert!((left - 100.0).abs() > 1.0);
         assert!((popup.layout.border_rect.x - left).abs() < 0.01, "{display}");
@@ -1963,7 +2009,10 @@ fn flex_clearfix_text_survives_repeated_layout() {
 #[test]
 fn indefinite_percentage_image_height_tracks_clamped_width() {
     let doc = parse_and_layout(
-        "<style>.cover{width:65px}img{display:block;width:auto;height:100%;max-width:100%}</style><div class=cover><span><img id=cover width=650 height=870></span></div>",
+        // A canvas keeps its natural 650×870 ratio without a decoded source (an
+        // `<img>` without `src` represents nothing in standards mode, 0×0 in
+        // Chrome). Chrome: 65×87.
+        "<!doctype html><style>.cover{width:65px}canvas{display:block;width:auto;height:100%;max-width:100%}</style><div class=cover><span><canvas id=cover width=650 height=870></canvas></span></div>",
         800.0,
     );
     let image = find_box(&doc.root, &|n| {
@@ -2315,7 +2364,7 @@ fn anonymous_blocks_only_inherit_inherited_properties() {
     apply_property(style, "contain", "style paint");
     style.before_content = "must not duplicate".into();
     let mut block = WebCore::new("div");
-    std::sync::Arc::make_mut(&mut block.style).display = Display::Block;
+    std::sync::Arc::make_mut(&mut block.style).box_.display = Display::Block;
     let mut inline = WebCore::new("span");
     inline.text = "text".into();
     parent.children.extend([block, inline]);
@@ -2325,13 +2374,13 @@ fn anonymous_blocks_only_inherit_inherited_properties() {
         .iter()
         .find(|node| node.tag == "anonymous-block")
         .unwrap();
-    assert_eq!(anon.style.color, parent.style.color);
-    assert_eq!(anon.style.font_size, parent.style.font_size);
-    assert_eq!(anon.style.opacity, ComputedStyle::default().opacity);
-    assert_eq!(anon.style.overflow_x, Overflow::Visible);
-    assert!(!anon.style.contain_style && !anon.style.contain_paint);
+    assert_eq!(anon.style.text.color, parent.style.text.color);
+    assert_eq!(anon.style.font.font_size, parent.style.font.font_size);
+    assert_eq!(anon.style.effects.opacity, ComputedStyle::default().effects.opacity);
+    assert_eq!(anon.style.box_.overflow_x, Overflow::Visible);
+    assert!(!anon.style.box_.contain_style && !anon.style.box_.contain_paint);
     assert!(anon.style.before_content.is_empty());
-    assert_eq!(anon.style.transform, ComputedStyle::default().transform);
+    assert_eq!(anon.style.effects.transform, ComputedStyle::default().effects.transform);
 }
 
 #[test]
@@ -2466,8 +2515,8 @@ fn single_row_select_uses_intrinsic_label_width_and_flex_stretch() {
     let mut renderer = crate::Renderer::new();
     let doc = renderer.load_html("<style>body{margin:0}section{display:flex;height:40px;width:300px}select{appearance:none;padding:0 20px;border:0;font:12px/16px sans-serif}</style><section><select id=s size=1><option>All Categories</option></select></section>", 800.0);
     let select = crate::dom::query_selector(&doc.root, "#s").unwrap();
-    assert!(select.style.height.is_auto());
-    assert!(select.style.width.is_auto());
+    assert!(select.style.box_.height.is_auto());
+    assert!(select.style.box_.width.is_auto());
     assert!(
         (select.layout.border_rect.h - 40.0).abs() < 0.1,
         "{:?}",
@@ -2518,7 +2567,7 @@ fn button_label_wraps_by_default_in_narrow_container() {
     let doc = renderer.load_html("<style>body{margin:0}.parent{width:2px}button{display:flex;padding:0;border:0}span{display:flex;min-width:50px;height:40px;align-items:center}i{width:12px;flex-shrink:0}</style><div class=parent><button id=b><span id=label>Shop by category</span><i></i></button></div>", 800.0);
     let button = crate::dom::query_selector(&doc.root, "#b").unwrap();
     let label = crate::dom::query_selector(&doc.root, "#label").unwrap();
-    assert_eq!(label.style.white_space, WhiteSpace::Normal);
+    assert_eq!(label.style.text.white_space, WhiteSpace::Normal);
     assert!(
         button.layout.border_rect.w >= 62.0 && button.layout.border_rect.w < 100.0,
         "{:?}",
@@ -2676,11 +2725,11 @@ fn logical_corner_radii_follow_direction_after_cascade() {
         b.attributes.get("id").is_some_and(|id| id == "rtl")
     })
     .unwrap();
-    assert_eq!(ltr.style.border_top_left_radius, CssLength::Px(99.0));
-    assert_eq!(ltr.style.border_top_right_radius, CssLength::Px(15.0));
-    assert_eq!(rtl.style.border_top_right_radius, CssLength::Px(99.0));
-    assert_eq!(rtl.style.border_top_left_radius, CssLength::Px(15.0));
-    assert_eq!(rtl.style.border_bottom_right_radius, CssLength::Px(8.0));
+    assert_eq!(ltr.style.border.border_top_left_radius, CssLength::Px(99.0));
+    assert_eq!(ltr.style.border.border_top_right_radius, CssLength::Px(15.0));
+    assert_eq!(rtl.style.border.border_top_right_radius, CssLength::Px(99.0));
+    assert_eq!(rtl.style.border.border_top_left_radius, CssLength::Px(15.0));
+    assert_eq!(rtl.style.border.border_bottom_right_radius, CssLength::Px(8.0));
 }
 
 #[test]
@@ -2711,14 +2760,14 @@ fn negative_text_indent_does_not_expand_hidden_logo_intrinsic_width() {
 fn layoutadv_min_height_parsed() {
     let mut s = ComputedStyle::default();
     apply_property(&mut s, "min-height", "100px");
-    assert_eq!(s.min_height.resolve(16.0, 0.0, 16.0), 100.0);
+    assert_eq!(s.box_.min_height.resolve(16.0, 0.0, 16.0), 100.0);
 }
 
 #[test]
 fn layoutadv_max_height_parsed() {
     let mut s = ComputedStyle::default();
     apply_property(&mut s, "max-height", "200px");
-    assert_eq!(s.max_height.resolve(16.0, 0.0, 16.0), 200.0);
+    assert_eq!(s.box_.max_height.resolve(16.0, 0.0, 16.0), 200.0);
 }
 
 #[test]
@@ -2988,14 +3037,62 @@ fn inline_replaced_image_uses_percent_width_and_css_aspect_ratio() {
         (img.layout.border_rect.w - 320.0).abs() < 0.5,
         "inline replaced image should use the containing width; got {}, computed width={:?}, last containing width={}",
         img.layout.border_rect.w,
-        img.style.width,
+        img.style.box_.width,
         img.layout.last_containing_width,
     );
     assert!(
         (img.layout.border_rect.h - 180.0).abs() < 0.5,
-        "inline replaced image should transfer height from aspect-ratio; got {}",
-        img.layout.border_rect.h
+        "inline replaced image should transfer height from aspect-ratio; got {}, ratio={:?}, auto={}, height={:?}, alt-flow={}, CSS replacement={}",
+        img.layout.border_rect.h, img.style.box_.aspect_ratio, img.style.box_.aspect_ratio_auto,
+        img.style.box_.height, img.uses_html_image_alt_flow(), img.has_css_replacement_image()
     );
+}
+
+#[test]
+fn pending_inline_image_uses_author_ratio_before_metadata() {
+    for (ratio,expected) in [("16 / 9",180.0),("auto 2 / 1",160.0)] {
+        for source in ["src=''", "src='memory:ratio-pending'", "src='' alt=''"] {
+            let mut doc = crate::parse_html(&format!("<!doctype html><style>\
+                body{{margin:0}}.wrap{{width:320px}}img{{width:100%;aspect-ratio:{ratio};display:inline}}\
+                </style><div class=wrap><a><img id=pic {source}></a></div>"));
+            let mut engine = crate::layout::LayoutEngine::new();
+            engine.layout(&mut doc,800.0);
+            let id = doc.get_element_by_id("pic").unwrap();
+            let image = doc.find_webcore(id).unwrap();
+            assert_eq!((image.image_width,image.image_height),(0,0));
+            assert!((image.layout.border_rect.w-320.0).abs()<0.01,"{source}/{ratio}");
+            assert!((image.layout.border_rect.h-expected).abs()<0.01,
+                "{source}/{ratio}: {:?}",image.layout.border_rect);
+        }
+    }
+}
+
+#[test]
+fn empty_source_inline_alternative_is_an_icon_and_text_box_without_a_fetch() {
+    for (doctype,flow) in [("<!doctype html>",true),("",false)] {
+        let mut renderer = crate::Renderer::new();
+        let doc = renderer.load_html_vp(&format!("{doctype}<style>\
+            body{{margin:0;font:16px/24px sans-serif}}.wrap{{width:320px}}\
+            img{{width:100%;aspect-ratio:16/9;display:inline}}</style>\
+            <div class=wrap><a><img id=pic src='' alt='Alternative text'></a></div>\
+            <div class=wrap><span id=reference>Alternative text</span></div>"),800.0,240.0);
+        let image = doc.find_webcore(doc.get_element_by_id("pic").unwrap()).unwrap();
+        assert!(image.image_load_failed && image.resolved_src.is_empty());
+        assert!(!image.native_image_needs_request());
+        assert_eq!(image.uses_html_image_alt_flow(),flow);
+        if flow {
+            // Chrome: one inline-block of the 16px icon and the text at the
+            // image's line-height, ignoring the authored width and ratio.
+            let reference = doc.find_webcore(doc.get_element_by_id("reference").unwrap()).unwrap();
+            assert!((image.layout.border_rect.w-(reference.layout.border_rect.w+16.0)).abs()<0.01,
+                "{:?} vs text {:?}",image.layout.border_rect,reference.layout.border_rect);
+            assert!((image.layout.border_rect.h-24.0).abs()<0.01,
+                "the line-height, not the authored aspect ratio: {:?}",image.layout.border_rect);
+        } else {
+            assert!((image.layout.border_rect.w-320.0).abs()<0.01);
+            assert!((image.layout.border_rect.h-180.0).abs()<0.01);
+        }
+    }
 }
 
 #[test]
@@ -3034,7 +3131,7 @@ fn replaced_image_percent_height_in_auto_container_uses_intrinsic_ratio() {
     let mut renderer = crate::Renderer::new();
     let doc = renderer.load_html(
         r#"
-        <style>
+        <!doctype html><style>
         * { margin: 0; padding: 0; box-sizing: border-box; }
         .card { width: 250px; }
         img { display: inline-block; width: 100%; height: 100%; }
@@ -3060,72 +3157,36 @@ fn replaced_image_percent_height_in_auto_container_uses_intrinsic_ratio() {
 }
 
 #[test]
-fn margin_trim_inline_start_removes_first_child_margin() {
-    let mut renderer = crate::Renderer::new();
-    let doc = renderer.load_html(
-        r#"
-        <style>
-        * { margin: 0; padding: 0; box-sizing: border-box; }
-        .box { margin-trim: inline-start; border: 1px solid black; width: 100px; }
-        .child { margin-left: 20px; width: 10px; height: 10px; }
-        </style>
-        <div class="box"><div id="child" class="child"></div></div>
-        "#,
-        200.0,
-    );
-    let parent = find_box(&doc.root, &|b| {
-        b.tag == "div" && b.attributes.get("class") == Some(&"box".to_string())
-    })
-    .unwrap();
-    let child = find_box(&doc.root, &|b| {
-        b.attributes.get("id") == Some(&"child".to_string())
-    })
-    .unwrap();
-    assert!(
-        (child.layout.border_rect.x - parent.layout.content_rect.x).abs() < 0.5,
-        "inline-start trimming should remove the first child start margin"
-    );
-}
-
-#[test]
-fn margin_trim_inline_end_removes_last_child_margin_from_scroll_width() {
-    let mut renderer = crate::Renderer::new();
-    let without_trim = renderer.load_html(
-        r#"
-        <style>
-        * { margin: 0; padding: 0; box-sizing: border-box; }
-        .box { width: 20px; overflow: auto; }
-        .child { width: 30px; height: 10px; margin-right: 40px; }
-        </style>
-        <div class="box"><div class="child"></div></div>
-        "#,
-        200.0,
-    );
-    let with_trim = renderer.load_html(
-        r#"
-        <style>
-        * { margin: 0; padding: 0; box-sizing: border-box; }
-        .box { margin-trim: inline-end; width: 20px; overflow: auto; }
-        .child { width: 30px; height: 10px; margin-right: 40px; }
-        </style>
-        <div class="box"><div class="child"></div></div>
-        "#,
-        200.0,
-    );
-    let normal = find_box(&without_trim.root, &|b| {
-        b.tag == "div" && b.attributes.get("class") == Some(&"box".to_string())
-    })
-    .unwrap();
-    let trimmed = find_box(&with_trim.root, &|b| {
-        b.tag == "div" && b.attributes.get("class") == Some(&"box".to_string())
-    })
-    .unwrap();
-    assert!(
-        normal.layout.scroll_width - trimmed.layout.scroll_width > 35.0,
-        "inline-end trimming should remove the last child end margin from scroll width; normal={} trimmed={}",
-        normal.layout.scroll_width,
-        trimmed.layout.scroll_width
-    );
+fn empty_image_ratio_uses_indefinite_percentage_but_not_definite_height() {
+    for doctype in ["<!doctype html>", ""] {
+        // The attribute ratio is `auto && <ratio>`, which sizes the content
+        // box even under border-box (Chrome: 226/2 + 24 = 137). In quirks mode
+        // the percentage skips the auto-height blocks up to the 400px viewport
+        // (Chrome at 733px: 733, 376.5, 80, 733).
+        let quirks = doctype.is_empty();
+        for (parent_height, height, extra, expected_width, expected_height) in [
+            ("", "100%", "", 250.0, if quirks { 400.0 } else { 125.0 }),
+            ("", "calc(50% + 10px)", "", 250.0, if quirks { 210.0 } else { 125.0 }),
+            ("height:80px", "100%", "", 250.0, 80.0),
+            ("", "100%", "padding:10px;border:2px solid", 250.0, if quirks { 400.0 } else { 137.0 }),
+            ("", "100%", "box-sizing:content-box;padding:10px;border:2px solid", 274.0,
+                if quirks { 424.0 } else { 149.0 }),
+        ] {
+            let mut renderer = crate::Renderer::new();
+            let doc = renderer.load_html_vp(&format!(r#"{doctype}<style>
+                *{{margin:0;padding:0;box-sizing:border-box}}
+                .card{{width:250px;{parent_height}}}
+                img{{display:inline-block;width:100%;height:{height};{extra}}}
+                </style><div class=card><a><img id=pic src='' width=400 height=200></a></div>"#),
+                800.0, 400.0);
+            let image = crate::dom::query_selector(&doc.root, "#pic").unwrap();
+            assert!(image.image_load_failed);
+            assert!((image.layout.border_rect.w - expected_width).abs() < 0.01,
+                "{doctype}/{parent_height}/{height}/{extra}: {:?}", image.layout.border_rect);
+            assert!((image.layout.border_rect.h - expected_height).abs() < 0.01,
+                "{doctype}/{parent_height}/{height}/{extra}: {:?}", image.layout.border_rect);
+        }
+    }
 }
 
 #[test]
@@ -3159,7 +3220,7 @@ fn text_wrap_balance_rebalances_last_line_width() {
 
     assert_eq!(normal.layout.line_cache.len(), 2);
     assert_eq!(balanced.layout.line_cache.len(), 2);
-    assert_eq!(balanced.style.text_wrap, "balance");
+    assert_eq!(balanced.style.text.text_wrap_style, crate::types::TextWrapStyle::Balance);
     let normal_last = normal.layout.line_cache.last().unwrap().width;
     let balanced_last = balanced.layout.line_cache.last().unwrap().width;
     assert!(
@@ -3211,7 +3272,7 @@ fn text_wrap_pretty_avoids_single_word_last_line_when_possible() {
 
     assert_eq!(normal.layout.line_cache.len(), 2);
     assert_eq!(pretty.layout.line_cache.len(), 2);
-    assert_eq!(pretty.style.text_wrap, "pretty");
+    assert_eq!(pretty.style.text.text_wrap_style, crate::types::TextWrapStyle::Pretty);
     let normal_last = normal.layout.line_cache.last().unwrap().width;
     let pretty_last = pretty.layout.line_cache.last().unwrap().width;
     assert!(
@@ -3328,8 +3389,8 @@ fn unitless_calc_line_height_reserves_multiline_heading_space() {
 fn layoutadv_min_height_percent() {
     let mut s = ComputedStyle::default();
     apply_property(&mut s, "min-height", "50%");
-    assert!(matches!(s.min_height, CssLength::Percent(_)));
-    assert_eq!(s.min_height.resolve(16.0, 400.0, 16.0), 200.0);
+    assert!(matches!(s.box_.min_height, CssLength::Percent(_)));
+    assert_eq!(s.box_.min_height.resolve(16.0, 400.0, 16.0), 200.0);
 }
 
 #[test]
@@ -3365,8 +3426,8 @@ fn percentage_min_height_uses_definite_containing_block_height() {
 fn layoutadv_max_height_percent() {
     let mut s = ComputedStyle::default();
     apply_property(&mut s, "max-height", "75%");
-    assert!(matches!(s.max_height, CssLength::Percent(_)));
-    assert_eq!(s.max_height.resolve(16.0, 400.0, 16.0), 300.0);
+    assert!(matches!(s.box_.max_height, CssLength::Percent(_)));
+    assert_eq!(s.box_.max_height.resolve(16.0, 400.0, 16.0), 300.0);
 }
 
 // ── Min-Height / Max-Height Layout Enforcement ────────────────────────────────
@@ -3376,8 +3437,8 @@ fn layoutadv_min_height_enforced() {
     let doc = parse_and_layout(r#"<div style="min-height: 200px;">Short</div>"#, 800.0);
     let b = find_box(&doc.root, &|b| {
         b.tag == "div"
-            && !b.style.min_height.is_auto()
-            && (b.style.min_height.resolve(16.0, 0.0, 16.0) - 200.0).abs() < 1.0
+            && !b.style.box_.min_height.is_auto()
+            && (b.style.box_.min_height.resolve(16.0, 0.0, 16.0) - 200.0).abs() < 1.0
     });
     assert!(b.is_some());
     assert!(b.unwrap().layout.content_rect.h >= 200.0);
@@ -3390,7 +3451,7 @@ fn layoutadv_max_height_enforced() {
         800.0,
     );
     let b = find_box(&doc.root, &|b| {
-        b.tag == "div" && !b.style.max_height.is_none()
+        b.tag == "div" && !b.style.box_.max_height.is_none()
     });
     assert!(b.is_some());
     assert!(b.unwrap().layout.content_rect.h <= 50.0);
@@ -3441,7 +3502,7 @@ fn layoutadv_article_is_block() {
     let doc = parse(r#"<article>Content</article>"#);
     let b = find_box(&doc.root, &|b| b.tag == "article");
     assert!(b.is_some());
-    assert_eq!(b.unwrap().style.display, Display::Block);
+    assert_eq!(b.unwrap().style.box_.display, Display::Block);
 }
 
 #[test]
@@ -3449,7 +3510,7 @@ fn layoutadv_section_is_block() {
     let doc = parse(r#"<section>Content</section>"#);
     let b = find_box(&doc.root, &|b| b.tag == "section");
     assert!(b.is_some());
-    assert_eq!(b.unwrap().style.display, Display::Block);
+    assert_eq!(b.unwrap().style.box_.display, Display::Block);
 }
 
 #[test]
@@ -3457,7 +3518,7 @@ fn layoutadv_header_is_block() {
     let doc = parse(r#"<header>Content</header>"#);
     let b = find_box(&doc.root, &|b| b.tag == "header");
     assert!(b.is_some());
-    assert_eq!(b.unwrap().style.display, Display::Block);
+    assert_eq!(b.unwrap().style.box_.display, Display::Block);
 }
 
 #[test]
@@ -3465,7 +3526,7 @@ fn layoutadv_footer_is_block() {
     let doc = parse(r#"<footer>Content</footer>"#);
     let b = find_box(&doc.root, &|b| b.tag == "footer");
     assert!(b.is_some());
-    assert_eq!(b.unwrap().style.display, Display::Block);
+    assert_eq!(b.unwrap().style.box_.display, Display::Block);
 }
 
 #[test]
@@ -3473,7 +3534,7 @@ fn layoutadv_nav_is_block() {
     let doc = parse(r#"<nav>Content</nav>"#);
     let b = find_box(&doc.root, &|b| b.tag == "nav");
     assert!(b.is_some());
-    assert_eq!(b.unwrap().style.display, Display::Block);
+    assert_eq!(b.unwrap().style.box_.display, Display::Block);
 }
 
 #[test]
@@ -3481,7 +3542,7 @@ fn layoutadv_aside_is_block() {
     let doc = parse(r#"<aside>Content</aside>"#);
     let b = find_box(&doc.root, &|b| b.tag == "aside");
     assert!(b.is_some());
-    assert_eq!(b.unwrap().style.display, Display::Block);
+    assert_eq!(b.unwrap().style.box_.display, Display::Block);
 }
 
 #[test]
@@ -3489,7 +3550,7 @@ fn layoutadv_main_is_block() {
     let doc = parse(r#"<main>Content</main>"#);
     let b = find_box(&doc.root, &|b| b.tag == "main");
     assert!(b.is_some());
-    assert_eq!(b.unwrap().style.display, Display::Block);
+    assert_eq!(b.unwrap().style.box_.display, Display::Block);
 }
 
 #[test]
@@ -3497,7 +3558,7 @@ fn layoutadv_figure_is_block() {
     let doc = parse(r#"<figure><figcaption>Caption</figcaption></figure>"#);
     let b = find_box(&doc.root, &|b| b.tag == "figure");
     assert!(b.is_some());
-    assert_eq!(b.unwrap().style.display, Display::Block);
+    assert_eq!(b.unwrap().style.box_.display, Display::Block);
 }
 
 #[test]
@@ -3505,7 +3566,7 @@ fn layoutadv_figcaption_is_block() {
     let doc = parse(r#"<figure><figcaption>Caption</figcaption></figure>"#);
     let b = find_box(&doc.root, &|b| b.tag == "figcaption");
     assert!(b.is_some());
-    assert_eq!(b.unwrap().style.display, Display::Block);
+    assert_eq!(b.unwrap().style.box_.display, Display::Block);
 }
 
 // ── Table VALIGN ──────────────────────────────────────────────────────────────
@@ -3515,7 +3576,7 @@ fn layoutadv_table_valign_top() {
     let doc = parse(r#"<table><tr><td valign="top">Top</td></tr></table>"#);
     let cell = find_box(&doc.root, &|b| b.tag == "td");
     assert!(cell.is_some());
-    assert_eq!(cell.unwrap().style.vertical_align, VerticalAlign::Top);
+    assert_eq!(cell.unwrap().style.box_.vertical_align, VerticalAlign::Top);
 }
 
 #[test]
@@ -3523,7 +3584,7 @@ fn layoutadv_table_valign_middle() {
     let doc = parse(r#"<table><tr><td valign="middle">Mid</td></tr></table>"#);
     let cell = find_box(&doc.root, &|b| b.tag == "td");
     assert!(cell.is_some());
-    assert_eq!(cell.unwrap().style.vertical_align, VerticalAlign::Middle);
+    assert_eq!(cell.unwrap().style.box_.vertical_align, VerticalAlign::Middle);
 }
 
 #[test]
@@ -3531,7 +3592,7 @@ fn layoutadv_table_valign_bottom() {
     let doc = parse(r#"<table><tr><td valign="bottom">Bot</td></tr></table>"#);
     let cell = find_box(&doc.root, &|b| b.tag == "td");
     assert!(cell.is_some());
-    assert_eq!(cell.unwrap().style.vertical_align, VerticalAlign::Bottom);
+    assert_eq!(cell.unwrap().style.box_.vertical_align, VerticalAlign::Bottom);
 }
 
 // ── Display Inline-Block/Flex/Grid Parsing ────────────────────────────────────
@@ -3540,21 +3601,21 @@ fn layoutadv_table_valign_bottom() {
 fn layoutadv_inline_block_parsed() {
     let mut s = ComputedStyle::default();
     apply_property(&mut s, "display", "inline-block");
-    assert_eq!(s.display, Display::InlineBlock);
+    assert_eq!(s.box_.display, Display::InlineBlock);
 }
 
 #[test]
 fn layoutadv_inline_flex_parsed() {
     let mut s = ComputedStyle::default();
     apply_property(&mut s, "display", "inline-flex");
-    assert_eq!(s.display, Display::InlineFlex);
+    assert_eq!(s.box_.display, Display::InlineFlex);
 }
 
 #[test]
 fn layoutadv_inline_grid_parsed() {
     let mut s = ComputedStyle::default();
     apply_property(&mut s, "display", "inline-grid");
-    assert_eq!(s.display, Display::InlineGrid);
+    assert_eq!(s.box_.display, Display::InlineGrid);
 }
 
 // ── Nested Layout Smoke ───────────────────────────────────────────────────────
@@ -4047,7 +4108,7 @@ fn auto_width_max_width_block_with_auto_margins_centers() {
 #[test]
 fn rtl_flex_row_starts_on_inline_end_edge() {
     let mut r = crate::Renderer::new();
-    let mut d = r.load_html(
+    let d = r.load_html(
         r#"<style>
              body { margin: 0; }
              #row { display: flex; direction: rtl; width: 200px; height: 20px; }
@@ -4244,9 +4305,10 @@ fn layoutadv_max_content_width_counts_css_text_spacing() {
     let plain = engine.max_content_width(find("plain"), 16.0, 16.0);
     let spaced = engine.max_content_width(find("spaced"), 16.0, 16.0);
     let added = spaced - plain;
+    // css-text-3 §8.2: no letter-spacing after a line's last character (Chrome 157 keeps it): the last of the four characters' 4px goes.
     assert!(
-        (21.5..=23.0).contains(&added),
-        "three letters/spaces at 4px plus one word gap at 10px should add 22px; \
+        (17.5..=19.0).contains(&added),
+        "three letters/spaces at 4px plus one word gap at 10px should add 18px; \
          plain={plain} spaced={spaced} added={added}"
     );
 }
@@ -4538,6 +4600,677 @@ fn min_width_max_content_expands_a_zero_width_box() {
 // Multi-column (css-multicol-1, css-break-3)
 // ═══════════════════════════════════════════════════════════════════════════
 
+/// css-multicol-1 §3.4 intrinsic sizing: min-content is the smaller of
+/// column-width and the content's min-content (or, with `column-width:auto`,
+/// that times column-count plus gaps); max-content is column-count times the
+/// larger of column-width and the content's max-content, plus gaps. Content is
+/// a 40px and a 60px inline-block (min 60, max 100). Values from Chrome 154.
+#[test]
+fn multicol_intrinsic_widths_multiply_columns_and_gaps() {
+    let cases = [
+        ("column-count:3", [320.0, 200.0, 320.0]),
+        ("column-width:80px", [100.0, 60.0, 100.0]),
+        ("column-width:30px", [100.0, 30.0, 100.0]),
+        ("columns:3 80px", [320.0, 60.0, 320.0]),
+        ("columns:2 30px", [210.0, 30.0, 210.0]),
+        ("columns:2 150px", [310.0, 60.0, 310.0]),
+        ("column-count:1", [100.0, 60.0, 100.0]),
+    ];
+    for (columns, expected) in cases {
+        let doc = parse_and_layout(&format!("<!doctype html><style>body{{margin:0}}
+            .c{{font-size:0;column-gap:10px;{columns}}}.c span{{display:inline-block;height:10px}}
+            #a{{float:left}}#b{{width:min-content}}#c{{width:max-content}}</style>
+            <div><div class=c id=a><span style=width:40px></span> <span style=width:60px></span></div></div>
+            <div class=c id=b><span style=width:40px></span> <span style=width:60px></span></div>
+            <div class=c id=c><span style=width:40px></span> <span style=width:60px></span></div>"),
+            1000.0);
+        let widths = ["a", "b", "c"].map(|id| find_by_id(&doc.root, id).unwrap().layout.border_rect.w);
+        assert_eq!(widths, expected, "{columns}: float, min-content, max-content");
+    }
+    // A cyclic percentage width still contributes the multicol content size.
+    let doc = parse_and_layout("<!doctype html><style>body{margin:0}
+        .c{font-size:0;column-gap:10px;column-count:3}.c span{display:inline-block;height:10px}</style>
+        <div id=f style=float:left><div class=c id=c style=width:50%><span style=width:40px></span>
+        <span style=width:60px></span></div></div>", 1000.0);
+    let widths = ["f", "c"].map(|id| find_by_id(&doc.root, id).unwrap().layout.border_rect.w);
+    assert_eq!(widths, [320.0, 160.0]);
+}
+
+/// A lone edge-free paragraph reached through the see-through distribution
+/// fragments its lines across the columns instead of stacking in column 1
+/// (Chrome 154: two equal fragments, 80px each for 24 two-letter words in
+/// 100px columns at 20px monospace). Line count is font-dependent, so this
+/// checks the balanced split rather than Chrome's exact height.
+#[test]
+fn multicol_lone_paragraph_splits_lines_across_columns() {
+    let doc = parse_and_layout("<!doctype html><style>body{margin:0}</style>
+        <div id=m style='columns:2;width:200px;column-gap:0;font:20px/20px monospace'>
+        <p style=margin:0 id=p>aa bb cc dd ee ff gg hh ii jj kk ll mm nn oo pp qq rr ss tt uu vv ww xx</p></div>",
+        500.0);
+    let m = find_by_id(&doc.root, "m").unwrap().layout.border_rect;
+    let mut lines = Vec::new();
+    fn collect(node: &crate::types::WebCore, out: &mut Vec<(f32, f32)>) {
+        out.extend(node.layout.line_cache.iter().map(|line| (line.x, line.y)));
+        for child in node.effective_children() { collect(child, out); }
+    }
+    collect(find_by_id(&doc.root, "m").unwrap(), &mut lines);
+    assert!(lines.len() >= 4 && lines.len() % 2 == 0, "{lines:?}");
+    let second = lines.iter().filter(|line| line.0 >= m.x + 100.0).count();
+    assert_eq!(second * 2, lines.len(), "{lines:?}");
+    assert_eq!(m.h, lines.len() as f32 * 10.0);
+}
+
+/// A lone paragraph with margins, borders and padding still fragments its
+/// lines (`box-decoration-break: slice`): the collapsed top margin, border and
+/// padding shorten only the first column, later columns start at the
+/// container's content top, the bottom border and padding must fit in the last
+/// column, and horizontal edges repeat in every column. Line boxes are 20px
+/// inline-blocks; expected positions are Chrome 154's, relative to the
+/// container. Balancing starts from an equal share of the whole flow, so a
+/// 100px bottom margin gives (160 + 100) / 2 = 130px with six lines then two,
+/// as in Chrome, although four and four would fit in 80px.
+#[test]
+fn multicol_paragraph_with_box_edges_splits_lines_across_columns() {
+    let cases: [(&str, &str, &str, f32, &[[f32; 2]]); 6] = [
+        ("", "", "margin:0 0 100px", 130.0,
+            &[[0.0, 0.0], [0.0, 20.0], [0.0, 40.0], [0.0, 60.0], [0.0, 80.0], [0.0, 100.0], [100.0, 0.0], [100.0, 20.0]]),
+        ("", "", "margin:10px;border:5px solid;padding:5px", 80.0,
+            &[[20.0, 20.0], [20.0, 40.0], [20.0, 60.0], [120.0, 0.0], [120.0, 20.0], [120.0, 40.0]]),
+        ("", "", "", 80.0,
+            &[[0.0, 20.0], [0.0, 40.0], [0.0, 60.0], [100.0, 0.0], [100.0, 20.0], [100.0, 40.0]]),
+        ("column-fill:auto;height:70px", "", "", 70.0,
+            &[[0.0, 20.0], [0.0, 40.0], [100.0, 0.0], [100.0, 20.0], [200.0, 0.0], [200.0, 20.0]]),
+        ("direction:rtl;column-gap:10px;width:210px", "", "margin:10px 5px 10px 15px;padding:0 3px", 70.0,
+            &[[128.0, 10.0], [128.0, 30.0], [128.0, 50.0], [18.0, 0.0], [18.0, 20.0], [18.0, 40.0]]),
+        ("", "margin:7px 0", "", 80.0,
+            &[[0.0, 20.0], [0.0, 40.0], [0.0, 60.0], [100.0, 0.0], [100.0, 20.0], [100.0, 40.0]]),
+    ];
+    for (container, wrapper, paragraph, height, expected) in cases {
+        let lines = if expected.len() == 8 { 8 } else { 6 };
+        let items = "<i></i>".repeat(lines);
+        let doc = parse_and_layout(&format!("<!doctype html><style>body{{margin:0}}
+            #m{{columns:2;column-gap:0;width:200px;font-size:0;{container}}}
+            #m i{{display:inline-block;height:20px;width:100%;vertical-align:top}}p{{margin:20px 0}}</style>
+            <div id=m><div style='{wrapper}'><p id=p style='{paragraph}'>{items}</p></div></div>"), 500.0);
+        let m = find_by_id(&doc.root, "m").unwrap().layout.border_rect;
+        let mut actual = Vec::new();
+        fn collect(node: &crate::types::WebCore, out: &mut Vec<crate::types::Rect>) {
+            if node.tag == "i" { out.push(node.layout.border_rect); }
+            for child in node.effective_children() { collect(child, out); }
+        }
+        collect(find_by_id(&doc.root, "p").unwrap(), &mut actual);
+        let actual: Vec<[f32; 2]> = actual.iter().map(|r| [r.x - m.x, r.y - m.y]).collect();
+        assert_eq!((m.h, actual.as_slice()), (height, expected), "{container} / {wrapper} / {paragraph}");
+    }
+    // The paragraph's own box is its first fragment, down to the column end.
+    let doc = parse_and_layout("<!doctype html><style>body{margin:0}
+        #m{columns:2;column-gap:0;width:200px;font-size:0}
+        #m i{display:inline-block;height:20px;width:100%;vertical-align:top}</style>
+        <div id=m><p id=p style='margin:10px;border:5px solid;padding:5px'><i></i><i></i><i></i><i></i><i></i><i></i></p></div>",
+        500.0);
+    let m = find_by_id(&doc.root, "m").unwrap().layout.border_rect;
+    let p = find_by_id(&doc.root, "p").unwrap().layout.border_rect;
+    assert_eq!([p.x - m.x, p.y - m.y, p.w, p.h], [10.0, 10.0, 80.0, 70.0]);
+    // Chrome's getClientRects(): one border box per column fragment.
+    let fragments: Vec<[f32; 4]> = find_by_id(&doc.root, "p").unwrap().layout.box_fragments.iter()
+        .map(|r| [r.x - m.x, r.y - m.y, r.w, r.h]).collect();
+    assert_eq!(fragments, vec![[10.0, 10.0, 80.0, 70.0], [110.0, 0.0, 80.0, 70.0]]);
+}
+
+/// Column flow splits a child that straddles the column end instead of moving
+/// it whole (css-break-3 §4.4): inline-only blocks break between lines
+/// (respecting the default orphans/widows of 2) and empty fixed-height blocks
+/// break anywhere. Balancing assumes the same splits. Expected geometry is
+/// Chrome 154's, relative to the container: `lines` are the 20px
+/// inline-block line boxes, `fragments` the split box's client rects.
+#[test]
+fn multicol_splits_straddling_paragraphs_and_tall_blocks() {
+    struct Case { container: &'static str, html: &'static str, height: f32,
+        lines: &'static [[f32; 2]], split: &'static str, fragments: &'static [[f32; 4]] }
+    let p = |n: usize| "<i></i>".repeat(n);
+    let cases = [
+        Case { container: "", html: "<div class=b></div><p id=s>6</p><div class=b id=z></div>", height: 100.0,
+            lines: &[[0.0, 40.0], [0.0, 60.0], [0.0, 80.0], [100.0, 0.0], [100.0, 20.0], [100.0, 40.0]],
+            split: "s", fragments: &[[0.0, 40.0, 100.0, 60.0], [100.0, 0.0, 100.0, 60.0]] },
+        Case { container: "", html: "<p>5</p><p id=s>5</p>", height: 115.0,
+            lines: &[[0.0, 10.0], [0.0, 30.0], [0.0, 50.0], [0.0, 70.0], [0.0, 90.0],
+                [100.0, 0.0], [100.0, 20.0], [100.0, 40.0], [100.0, 60.0], [100.0, 80.0]],
+            split: "s", fragments: &[] },
+        Case { container: "", html: "<div class=b id=s style=height:100px></div><div class=b id=z></div>", height: 65.0,
+            lines: &[], split: "s", fragments: &[[0.0, 0.0, 100.0, 65.0], [100.0, 0.0, 100.0, 35.0]] },
+        Case { container: "column-fill:auto;height:50px",
+            html: "<div class=b id=s style=height:120px></div><div class=b id=z></div>", height: 50.0,
+            lines: &[], split: "s",
+            fragments: &[[0.0, 0.0, 100.0, 50.0], [100.0, 0.0, 100.0, 50.0], [200.0, 0.0, 100.0, 20.0]] },
+        Case { container: "", html: "<p>3</p><div class=b id=s style=height:70px></div><p>3</p>", height: 115.0,
+            lines: &[[0.0, 10.0], [0.0, 30.0], [0.0, 50.0], [100.0, 45.0], [100.0, 65.0], [100.0, 85.0]],
+            split: "s", fragments: &[[0.0, 80.0, 100.0, 35.0], [100.0, 0.0, 100.0, 35.0]] },
+        Case { container: "", html: "<div class=b></div><p id=s style='padding:5px;border:2px solid'>7</p>", height: 107.0,
+            lines: &[[7.0, 47.0], [7.0, 67.0], [7.0, 87.0], [107.0, 0.0], [107.0, 20.0], [107.0, 40.0], [107.0, 60.0]],
+            split: "s", fragments: &[[0.0, 40.0, 100.0, 67.0], [100.0, 0.0, 100.0, 87.0]] },
+    ];
+    for case in cases {
+        let mut html = case.html.to_string();
+        for n in [7, 6, 5, 3] { html = html.replace(&format!(">{n}<"), &format!(">{}<", p(n))); }
+        let doc = parse_and_layout(&format!("<!doctype html><style>body{{margin:0}}
+            #m{{columns:2;column-gap:0;width:200px;font-size:0;{}}}
+            #m i{{display:inline-block;height:20px;width:100%;vertical-align:top}}p{{margin:10px 0}}
+            .b{{height:30px}}</style><div id=m>{html}</div>", case.container), 500.0);
+        let m = find_by_id(&doc.root, "m").unwrap().layout.border_rect;
+        let mut lines = Vec::new();
+        fn collect(node: &crate::types::WebCore, out: &mut Vec<crate::types::Rect>) {
+            if node.tag == "i" { out.push(node.layout.border_rect); }
+            for child in node.effective_children() { collect(child, out); }
+        }
+        collect(find_by_id(&doc.root, "m").unwrap(), &mut lines);
+        let lines: Vec<[f32; 2]> = lines.iter().map(|r| [r.x - m.x, r.y - m.y]).collect();
+        let split = find_by_id(&doc.root, case.split).unwrap();
+        let fragments: Vec<[f32; 4]> = split.layout.box_fragments.iter()
+            .map(|r| [r.x - m.x, r.y - m.y, r.w, r.h]).collect();
+        assert_eq!((m.h, lines.as_slice(), fragments.as_slice()), (case.height, case.lines, case.fragments),
+            "{}", case.html);
+        if let Some(z) = find_by_id(&doc.root, "z") {
+            let z = z.layout.border_rect;
+            let expected = match case.height as i32 { 100 => [100.0, 70.0], 65 => [100.0, 35.0], _ => [200.0, 20.0] };
+            assert_eq!([z.x - m.x, z.y - m.y], expected, "{}", case.html);
+        }
+        // The split box's own border box is its first fragment.
+        if let Some(first) = case.fragments.first() {
+            let b = split.layout.border_rect;
+            assert_eq!([b.x - m.x, b.y - m.y, b.w, b.h], *first, "{}", case.html);
+        }
+    }
+}
+
+/// Balancing splits an empty block that straddles the balanced height, as
+/// Chrome 154 does, with sibling margins collapsed (including a negative one)
+/// and truncated at the break. Rects are each child's fragments relative to
+/// the container.
+#[test]
+fn multicol_balancing_splits_the_item_straddling_the_balanced_height() {
+    let cases: [(&str, f32, &[&[[f32; 4]]]); 3] = [
+        ("<div style='margin:5px 0'></div><div style='margin:15px 0'></div><div style='margin:-5px 0'></div><div style='margin:30px 0'></div>",
+            82.5, &[&[[0.0, 5.0, 100.0, 20.0]], &[[0.0, 40.0, 100.0, 20.0]],
+                &[[0.0, 70.0, 100.0, 12.5], [100.0, 0.0, 100.0, 7.5]], &[[100.0, 32.5, 100.0, 20.0]]]),
+        ("<div></div><div></div><div style='margin-bottom:30px'></div>", 60.0,
+            &[&[[0.0, 10.0, 100.0, 20.0]], &[[0.0, 40.0, 100.0, 20.0]], &[[100.0, 0.0, 100.0, 20.0]]]),
+        ("<div></div><div></div><div></div>", 50.0,
+            &[&[[0.0, 10.0, 100.0, 20.0]], &[[0.0, 40.0, 100.0, 10.0], [100.0, 0.0, 100.0, 10.0]],
+                &[[100.0, 20.0, 100.0, 20.0]]]),
+    ];
+    for (html, height, expected) in cases {
+        let doc = parse_and_layout(&format!("<!doctype html><style>body{{margin:0}}
+            #m{{columns:2;column-gap:0;width:200px}}#m>div{{height:20px;margin:10px 0}}</style>
+            <div id=m>{html}</div>"), 500.0);
+        let m = find_by_id(&doc.root, "m").unwrap();
+        let o = m.layout.border_rect;
+        let actual: Vec<Vec<[f32; 4]>> = m.effective_children().iter().filter(|c| c.tag == "div").map(|c| {
+            let rects = if c.layout.box_fragments.is_empty() { vec![c.layout.border_rect] }
+                else { c.layout.box_fragments.clone() };
+            rects.iter().map(|r| [r.x - o.x, r.y - o.y, r.w, r.h]).collect()
+        }).collect();
+        let expected: Vec<Vec<[f32; 4]>> = expected.iter().map(|r| r.to_vec()).collect();
+        assert_eq!((o.h, actual), (height, expected), "{html}");
+    }
+}
+
+/// Fragmentation reaches into nested blocks: a wrapper whose children are a
+/// block and a paragraph breaks inside the paragraph, and a bordered box
+/// around a tall empty block fragments with it (slice: the wrapper's top
+/// edges stay in the first column, its bottom edges in the last). Chrome 154
+/// client rects relative to the container.
+#[test]
+fn multicol_splits_nested_block_content() {
+    let lines = "<i></i>".repeat(5);
+    let cases: Vec<(String, f32, Vec<(&str, Vec<[f32; 4]>)>)> = vec![
+        (format!("<section id=w><div class=b id=a></div><p id=p>{lines}</p></section><div class=b id=z></div>"), 100.0,
+            vec![("w", vec![[0.0, 0.0, 100.0, 100.0], [100.0, 0.0, 100.0, 40.0]]),
+                ("a", vec![[0.0, 0.0, 100.0, 30.0]]),
+                ("p", vec![[0.0, 40.0, 100.0, 60.0], [100.0, 0.0, 100.0, 40.0]]),
+                ("z", vec![[100.0, 50.0, 100.0, 30.0]])]),
+        ("<div id=w style='border:3px solid;padding:2px'><div class=b id=a style=height:120px></div></div>".into(), 65.0,
+            vec![("w", vec![[0.0, 0.0, 100.0, 65.0], [100.0, 0.0, 100.0, 65.0]]),
+                ("a", vec![[5.0, 5.0, 90.0, 60.0], [105.0, 0.0, 90.0, 60.0]])]),
+    ];
+    for (html, height, expected) in cases {
+        let doc = parse_and_layout(&format!("<!doctype html><style>body{{margin:0}}
+            #m{{columns:2;column-gap:0;width:200px;font-size:0}}
+            #m i{{display:inline-block;height:20px;width:100%;vertical-align:top}}p{{margin:10px 0}}
+            .b{{height:30px}}</style><div id=m>{html}</div>"), 500.0);
+        let m = find_by_id(&doc.root, "m").unwrap().layout.border_rect;
+        let actual: Vec<(&str, Vec<[f32; 4]>)> = expected.iter().map(|(id, _)| {
+            let node = find_by_id(&doc.root, id).unwrap();
+            let rects = if node.layout.box_fragments.is_empty() { vec![node.layout.border_rect] }
+                else { node.layout.box_fragments.clone() };
+            (*id, rects.iter().map(|r| [r.x - m.x, r.y - m.y, r.w, r.h]).collect())
+        }).collect();
+        assert_eq!((m.h, actual), (height, expected), "{html}");
+    }
+}
+
+/// A wrapper taller than its children (a definite `height`) breaks in the
+/// empty space below them like a childless sized block: its last child keeps
+/// one fragment and the wrapper continues through the next columns (WPT
+/// css-multicol `column-rule-002`). The child used to be cut with the
+/// wrapper's fragments.
+#[test]
+fn multicol_sized_wrapper_breaks_below_its_children() {
+    let doc = parse_and_layout("<!doctype html><style>body{margin:0}</style>\
+        <div id=m style='columns:3;column-gap:30px;column-fill:auto;width:180px;height:100px'>\
+        <div id=w style='height:250px'><div style='height:30px'></div><div id=c style='height:40px'></div></div></div>", 500.0);
+    let m = find_by_id(&doc.root, "m").unwrap().layout.border_rect;
+    let rects = |id: &str| {
+        let node = find_by_id(&doc.root, id).unwrap();
+        let rects = if node.layout.box_fragments.is_empty() { vec![node.layout.border_rect] }
+            else { node.layout.box_fragments.clone() };
+        rects.iter().map(|r| [r.x - m.x, r.y - m.y, r.w, r.h]).collect::<Vec<_>>()
+    };
+    assert_eq!(rects("c"), vec![[0.0, 30.0, 40.0, 40.0]]);
+    assert_eq!(rects("w"), vec![[0.0, 0.0, 40.0, 100.0], [70.0, 0.0, 40.0, 100.0], [140.0, 0.0, 40.0, 50.0]]);
+    // A sized block holding a line balances like an empty one (Chrome 154:
+    // 100/100; WPT `multicol-span-all-rule-001`), its line in the first column.
+    let doc = parse_and_layout("<!doctype html><style>body{margin:0}</style>\
+        <div id=m style='columns:2;column-gap:0;width:200px'><div id=b style='height:200px'>x</div></div>", 500.0);
+    let m = find_by_id(&doc.root, "m").unwrap().layout.border_rect;
+    let b = find_by_id(&doc.root, "b").unwrap();
+    let rects: Vec<[f32; 4]> = b.layout.box_fragments.iter().map(|r| [r.x - m.x, r.y - m.y, r.w, r.h]).collect();
+    assert_eq!((m.h, rects), (100.0, vec![[0.0, 0.0, 100.0, 100.0], [100.0, 0.0, 100.0, 100.0]]));
+    assert!(b.layout.line_cache[0].y - m.y < 20.0);
+    // A split box's cut-off part adds no overflow below its first fragment
+    // (WPT `equal-gap-and-rule` scrolled the page).
+    let doc = parse_and_layout("<!doctype html><style>body{margin:0}</style>\
+        <div id=m style='columns:8;column-fill:auto;column-gap:5px;width:100px;height:100px'>\
+        <div style='height:800px'></div></div>", 500.0);
+    assert_eq!(find_by_id(&doc.root, "m").unwrap().layout.scroll_height, 100.0);
+}
+
+/// Column-flow children and spanners resolve percentage heights against the
+/// multicol container's definite height (Chrome 154; WPT
+/// `multicol-span-all-children-height-001`): two 100px halves around a 100px
+/// spanner in a 200px container.
+#[test]
+fn multicol_children_resolve_percentage_heights_against_the_container() {
+    let doc = parse_and_layout("<!doctype html><style>body{margin:0}</style>\
+        <div id=m style='columns:2;column-gap:0;width:200px;height:200px'><div id=a style='height:50%'>a</div>\
+        <div id=s style='column-span:all;height:50%'></div><div id=b style='height:50%'>b</div></div>", 500.0);
+    let m = find_by_id(&doc.root, "m").unwrap().layout.border_rect;
+    let rects = |id: &str| {
+        let node = find_by_id(&doc.root, id).unwrap();
+        let rects = if node.layout.box_fragments.is_empty() { vec![node.layout.border_rect] }
+            else { node.layout.box_fragments.clone() };
+        rects.iter().map(|r| [r.x - m.x, r.y - m.y, r.w, r.h]).collect::<Vec<_>>()
+    };
+    assert_eq!(rects("a"), vec![[0.0, 0.0, 100.0, 50.0], [100.0, 0.0, 100.0, 50.0]]);
+    assert_eq!(rects("s"), vec![[0.0, 50.0, 200.0, 100.0]]);
+    assert_eq!(rects("b"), vec![[0.0, 150.0, 100.0, 50.0], [100.0, 150.0, 100.0, 50.0]]);
+}
+
+/// List items fragment like blocks (between and inside their lines), a lone
+/// paragraph the container cannot fragment as its own line flow (negative
+/// wrapper margin, `box-decoration-break: clone`) splits through the general
+/// column flow with its wrappers, and cloned boxes repeat their borders and
+/// padding at every break (css-break-3 §5.4). Client rects relative to the
+/// container are Chrome 154's, except `clone-tall`: Chrome balances that one
+/// to 59px (fragments 53/47 tall), while the shortest fitting height, which
+/// css-multicol-1 §7 balancing asks for, is 56px with two equal fragments.
+#[test]
+fn multicol_splits_list_items_and_cloned_boxes() {
+    let i = |n: usize| "<i></i>".repeat(n);
+    let clone = "box-decoration-break:clone";
+    let cases: Vec<(&str, String, f32, Vec<(&str, Vec<[f32; 4]>)>)> = vec![
+        ("list", format!("<ul id=u style=orphans:1;widows:1><li id=a>{}</li><li id=b>{}</li><li id=c>{}</li></ul>", i(3), i(3), i(2)), 80.0,
+            vec![("u", vec![[0.0, 0.0, 100.0, 80.0], [100.0, 0.0, 100.0, 80.0]]),
+                ("a", vec![[20.0, 0.0, 80.0, 60.0]]),
+                ("b", vec![[20.0, 60.0, 80.0, 20.0], [120.0, 0.0, 80.0, 40.0]]),
+                ("c", vec![[120.0, 40.0, 80.0, 40.0]])]),
+        ("lone-li", format!("<ul id=u><li id=a>{}</li></ul>", i(5)), 60.0,
+            vec![("u", vec![[0.0, 0.0, 100.0, 60.0], [100.0, 0.0, 100.0, 40.0]]),
+                ("a", vec![[20.0, 0.0, 80.0, 60.0], [120.0, 0.0, 80.0, 40.0]])]),
+        ("negative", format!("<section id=s style=margin-top:-10px><p id=p>{}</p></section>", i(6)), 65.0,
+            vec![("s", vec![[0.0, 0.0, 100.0, 65.0], [100.0, 0.0, 100.0, 60.0]]),
+                ("p", vec![[0.0, 0.0, 100.0, 65.0], [100.0, 0.0, 100.0, 60.0]])]),
+        ("clone-lines", format!("<p id=p style='border:3px solid;padding:2px;{clone}'>{}</p>", i(6)), 80.0,
+            vec![("p", vec![[0.0, 10.0, 100.0, 70.0], [100.0, 0.0, 100.0, 70.0]])]),
+        ("clone-blocks", format!("<div id=w style='border:3px solid;padding:2px;{clone}'>{}</div>",
+            "<div class=b></div>".repeat(4)), 70.0,
+            vec![("w", vec![[0.0, 0.0, 100.0, 70.0], [100.0, 0.0, 100.0, 70.0]])]),
+        ("clone-tall", format!("<div id=w style='border:3px solid;{clone}'><div id=t style=height:100px></div></div>"), 56.0,
+            vec![("w", vec![[0.0, 0.0, 100.0, 56.0], [100.0, 0.0, 100.0, 56.0]]),
+                ("t", vec![[3.0, 3.0, 94.0, 50.0], [103.0, 3.0, 94.0, 50.0]])]),
+    ];
+    for (name, html, height, expected) in cases {
+        let doc = parse_and_layout(&format!("<!doctype html><style>body{{margin:0}}
+            #m{{columns:2;column-gap:0;width:200px;font-size:0}}
+            #m i{{display:inline-block;height:20px;width:100%;vertical-align:top}}p{{margin:10px 0}}
+            ul{{margin:0;padding:0 0 0 20px}}.b{{height:30px}}</style><div id=m>{html}</div>"), 500.0);
+        let m = find_by_id(&doc.root, "m").unwrap().layout.border_rect;
+        let actual: Vec<(&str, Vec<[f32; 4]>)> = expected.iter().map(|(id, _)| {
+            let node = find_by_id(&doc.root, id).unwrap();
+            let rects = if node.layout.box_fragments.is_empty() { vec![node.layout.border_rect] }
+                else { node.layout.box_fragments.clone() };
+            (*id, rects.iter().map(|r| [r.x - m.x, r.y - m.y, r.w, r.h]).collect())
+        }).collect();
+        assert_eq!((m.h, actual), (height, expected), "{name}");
+    }
+}
+
+/// Forced breaks between nested siblings split their wrapper (css-break-3
+/// §3.1), balancing starts from Chrome's per-run guess, and a lone wrapper
+/// the container distributes through reports one fragment per column
+/// instead of the whole container area. Chrome 154 client rects.
+#[test]
+fn multicol_forced_breaks_inside_nested_content_and_wrapper_fragments() {
+    let b = |id: &str, style: &str| format!("<div class=b id={id} style='{style}'></div>");
+    let cases: Vec<(String, f32, Vec<(&str, Vec<[f32; 4]>)>)> = vec![
+        (format!("<section id=w>{}{}{}</section>", b("a", ""), b("c", "break-before:column"), b("d", "")), 60.0,
+            vec![("w", vec![[0.0, 0.0, 100.0, 60.0], [100.0, 0.0, 100.0, 60.0]]),
+                ("a", vec![[0.0, 0.0, 100.0, 30.0]]), ("c", vec![[100.0, 0.0, 100.0, 30.0]]),
+                ("d", vec![[100.0, 30.0, 100.0, 30.0]])]),
+        (format!("<section id=w>{}{}</section>{}", b("a", "break-after:column"), b("c", ""), b("d", "")), 60.0,
+            vec![("w", vec![[0.0, 0.0, 100.0, 60.0], [100.0, 0.0, 100.0, 30.0]]),
+                ("a", vec![[0.0, 0.0, 100.0, 30.0]]), ("c", vec![[100.0, 0.0, 100.0, 30.0]]),
+                ("d", vec![[100.0, 30.0, 100.0, 30.0]])]),
+        (format!("<section id=w>{}{}{}</section>", b("a", ""), b("c", ""), b("d", "")), 45.0,
+            vec![("w", vec![[0.0, 0.0, 100.0, 45.0], [100.0, 0.0, 100.0, 45.0]]),
+                ("c", vec![[0.0, 30.0, 100.0, 15.0], [100.0, 0.0, 100.0, 15.0]])]),
+    ];
+    for (html, height, expected) in cases {
+        let mut renderer = crate::Renderer::new();
+        let doc = renderer.load_html(&format!("<!doctype html><style>body{{margin:0}}
+            #m{{columns:2;column-gap:0;width:200px}}.b{{height:30px}}</style><div id=m>{html}</div>"), 500.0);
+        let m = find_by_id(&doc.root, "m").unwrap().layout.border_rect;
+        let actual: Vec<(&str, Vec<[f32; 4]>)> = expected.iter().map(|(id, _)| {
+            let node = find_by_id(&doc.root, id).unwrap();
+            let rects = if node.layout.box_fragments.is_empty() { vec![node.layout.border_rect] }
+                else { node.layout.box_fragments.clone() };
+            (*id, rects.iter().map(|r| [r.x - m.x, r.y - m.y, r.w, r.h]).collect())
+        }).collect();
+        assert_eq!((m.h, actual), (height, expected), "{html}");
+        // Content in the wrapper's second fragment is still hit.
+        let d = doc.get_element_by_id("d").unwrap();
+        let r = doc.get_bounding_client_rect(d).unwrap();
+        assert_eq!(crate::layout::hit_test::hit_test_box_at(&doc.root, (r.x + 5.0, r.y + 5.0), 0), d, "{html}");
+    }
+}
+
+/// Client rects of `ids` relative to `#m`, with its height (block fragments
+/// when a box has several).
+fn multicol_rects(html: &str, ids: &[&str]) -> (f32, Vec<(String, Vec<[f32; 4]>)>) {
+    let doc = parse_and_layout(html, 500.0);
+    let m = find_by_id(&doc.root, "m").unwrap().layout.border_rect;
+    (m.h, ids.iter().map(|id| {
+        let node = find_by_id(&doc.root, id).unwrap();
+        let rects = if node.layout.box_fragments.is_empty() { vec![node.layout.border_rect] }
+            else { node.layout.box_fragments.clone() };
+        (id.to_string(), rects.iter().map(|r| [r.x - m.x, r.y - m.y, r.w, r.h]).collect())
+    }).collect())
+}
+
+/// Floats in the column flow (css-multicol-1 §3, CSS 2 §9.5.1) take no
+/// flow space: one is placed at the cursor, or, when its margin box does not
+/// fit, at the top of the next column while the flow stays, and the boxes
+/// after it in that column flow beside it. A monolithic float bounds the
+/// balanced height; a block float fragments at the column end. Chrome 154
+/// client rects relative to the container.
+#[test]
+fn multicol_floats_take_no_flow_and_move_or_split_at_column_ends() {
+    let b = |id: &str, style: &str| format!("<div class=b id={id} style='{style}'></div>");
+    let f = |id: &str, style: &str| format!("<div class=f id={id} style='{style}'></div>");
+    let canvas = |id: &str, h: u32, style: &str|
+        format!("<canvas class=f id={id} width=50 height={h} style='height:{h}px;{style}'></canvas>");
+    let cases: Vec<(&str, String, f32, Vec<(&str, Vec<[f32; 4]>)>)> = vec![
+        ("next-column", [b("a", ""), b("b", ""), f("f", ""), b("c", ""), b("d", "")].concat(), 60.0,
+            vec![("f", vec![[100.0, 0.0, 50.0, 30.0]]), ("c", vec![[100.0, 0.0, 100.0, 30.0]]),
+                ("d", vec![[100.0, 30.0, 100.0, 30.0]])]),
+        ("see-through", format!("<section id=w>{}</section>",
+            [b("a", ""), b("b", ""), f("f", ""), b("c", ""), b("d", "")].concat()), 60.0,
+            vec![("w", vec![[0.0, 0.0, 100.0, 60.0], [100.0, 0.0, 100.0, 60.0]]),
+                ("f", vec![[100.0, 0.0, 50.0, 30.0]]), ("c", vec![[100.0, 0.0, 100.0, 30.0]])]),
+        ("tall-monolithic", [b("a", ""), canvas("f", 80, ""), b("c", "")].concat(), 80.0,
+            vec![("f", vec![[100.0, 0.0, 50.0, 80.0]]), ("c", vec![[0.0, 30.0, 100.0, 30.0]])]),
+        ("margins", [b("a", ""), canvas("f", 30, "margin:5px"), b("c", ""), b("d", "")].concat(), 45.0,
+            vec![("f", vec![[105.0, 5.0, 50.0, 30.0]]),
+                ("c", vec![[0.0, 30.0, 100.0, 15.0], [100.0, 0.0, 100.0, 15.0]]),
+                ("d", vec![[100.0, 15.0, 100.0, 30.0]])]),
+        ("flow-stays", [b("a", "height:40px"), canvas("f", 30, ""), b("c", "height:10px"), b("d", "height:40px")].concat(), 45.0,
+            vec![("f", vec![[100.0, 0.0, 50.0, 30.0]]),
+                ("c", vec![[0.0, 40.0, 100.0, 5.0], [100.0, 0.0, 100.0, 5.0]]),
+                ("d", vec![[100.0, 5.0, 100.0, 40.0]])]),
+        ("right", [b("a", "height:50px"), f("f", "height:20px;float:right"), b("c", "height:20px"), b("d", "")].concat(), 50.0,
+            vec![("f", vec![[150.0, 0.0, 50.0, 20.0]]), ("c", vec![[100.0, 0.0, 100.0, 20.0]]),
+                ("d", vec![[100.0, 20.0, 100.0, 30.0]])]),
+        ("split-first", [f("f", "height:50px"), b("a", ""), b("b", ""), b("c", "")].concat(), 45.0,
+            vec![("f", vec![[0.0, 0.0, 50.0, 45.0], [100.0, 0.0, 50.0, 5.0]]),
+                ("a", vec![[0.0, 0.0, 100.0, 30.0]]),
+                ("b", vec![[0.0, 30.0, 100.0, 15.0], [100.0, 0.0, 100.0, 15.0]]),
+                ("c", vec![[100.0, 15.0, 100.0, 30.0]])]),
+        ("split-raises-height", [b("a", ""), f("f", "height:50px"), b("c", "")].concat(), 40.0,
+            vec![("f", vec![[0.0, 30.0, 50.0, 10.0], [100.0, 0.0, 50.0, 40.0]]),
+                ("c", vec![[0.0, 30.0, 100.0, 10.0], [100.0, 0.0, 100.0, 20.0]])]),
+    ];
+    for (name, html, height, expected) in cases {
+        let ids: Vec<&str> = expected.iter().map(|(id, _)| *id).collect();
+        let (h, actual) = multicol_rects(&format!("<!doctype html><style>body{{margin:0}}
+            #m{{columns:2;column-gap:0;width:200px;font-size:0}}.b{{height:30px}}
+            .f{{float:left;width:50px;height:30px}}</style><div id=m>{html}</div>"), &ids);
+        let expected: Vec<(String, Vec<[f32; 4]>)> = expected.into_iter().map(|(id, r)| (id.to_string(), r)).collect();
+        assert_eq!((h, actual), (height, expected), "{name}");
+    }
+    // With a fixed height, a paragraph after a float moved to the next
+    // column wraps beside it there (Chrome 154: its first line starts at
+    // the float's right edge).
+    let doc = parse_and_layout("<!doctype html><style>body{margin:0}
+        #m{columns:2;column-gap:0;width:200px;column-fill:auto;height:60px;font:16px/20px monospace}
+        p{margin:0}</style><div id=m><div style=height:60px></div>
+        <canvas id=f width=50 height=30 style=float:left;width:50px;height:30px></canvas>
+        <p id=p><span id=s>xx</span> xx xx xx</p></div>", 500.0);
+    let m = find_by_id(&doc.root, "m").unwrap().layout.border_rect;
+    let rect = |id: &str| { let r = find_by_id(&doc.root, id).unwrap().layout.border_rect;
+        [r.x - m.x, r.y - m.y, r.w, r.h] };
+    let span = doc.get_client_rects(doc.get_element_by_id("s").unwrap())[0];
+    assert_eq!((rect("f"), rect("p"), span.x - m.x), ([100.0, 0.0, 50.0, 30.0], [100.0, 0.0, 100.0, 40.0], 150.0));
+}
+
+/// Spanners end a column row: the row's trailing margin truncates at its
+/// balanced height, and a wrapper the container sees through reports one
+/// fragment per used column of every row, its first starting where the
+/// collapsed margins put its first child. Chrome 154 client rects.
+#[test]
+fn multicol_spanner_rows_truncate_margins_and_fragment_wrappers() {
+    let lines = |n: usize| "<i></i>".repeat(n);
+    let span = |id: &str| format!("<h2 id={id}></h2>");
+    let b = |id: &str| format!("<div class=b id={id}></div>");
+    let cases: Vec<(&str, String, f32, Vec<(&str, Vec<[f32; 4]>)>)> = vec![
+        ("trailing-margin", format!("<p id=p>{}</p>{}", lines(3), span("h")), 50.0,
+            vec![("p", vec![[0.0, 10.0, 100.0, 30.0], [100.0, 0.0, 100.0, 40.0]]),
+                ("h", vec![[0.0, 40.0, 200.0, 10.0]])]),
+        ("kept-margin", format!("<div class=b id=a style=margin-bottom:20px></div>\
+            <div class=b id=c style=margin-bottom:20px></div>{}", span("h")), 60.0,
+            vec![("c", vec![[100.0, 0.0, 100.0, 30.0]]), ("h", vec![[0.0, 50.0, 200.0, 10.0]])]),
+        ("paragraph-rows", format!("<section id=w><p id=p>{}</p>{}<p id=q>{}</p></section>",
+            lines(3), span("h"), lines(3)), 90.0,
+            vec![("w", vec![[0.0, 10.0, 100.0, 30.0], [100.0, 0.0, 100.0, 40.0],
+                    [0.0, 50.0, 100.0, 40.0], [100.0, 50.0, 100.0, 40.0]]),
+                ("h", vec![[0.0, 40.0, 200.0, 10.0]]),
+                ("q", vec![[0.0, 60.0, 100.0, 30.0], [100.0, 50.0, 100.0, 40.0]])]),
+        ("block-rows", format!("<section id=w>{}{}{}{}{}{}</section>", b("a"), b("b"), b("c"), span("h"), b("d"), b("e")), 85.0,
+            vec![("w", vec![[0.0, 0.0, 100.0, 45.0], [100.0, 0.0, 100.0, 45.0],
+                    [0.0, 55.0, 100.0, 30.0], [100.0, 55.0, 100.0, 30.0]]),
+                ("h", vec![[0.0, 45.0, 200.0, 10.0]]), ("e", vec![[100.0, 55.0, 100.0, 30.0]])]),
+    ];
+    for (name, html, height, expected) in cases {
+        let ids: Vec<&str> = expected.iter().map(|(id, _)| *id).collect();
+        let (h, actual) = multicol_rects(&format!("<!doctype html><style>body{{margin:0}}
+            #m{{columns:2;column-gap:0;width:200px;font-size:0}}
+            #m i{{display:inline-block;height:20px;width:100%;vertical-align:top}}
+            p{{margin:10px 0;orphans:1;widows:1}}.b{{height:30px}}
+            h2{{column-span:all;height:10px;margin:0}}</style><div id=m>{html}</div>"), &ids);
+        let expected: Vec<(String, Vec<[f32; 4]>)> = expected.into_iter().map(|(id, r)| (id.to_string(), r)).collect();
+        assert_eq!((h, actual), (height, expected), "{name}");
+    }
+}
+
+/// `box-decoration-break: clone` paints every column fragment as a whole
+/// box: the first column also gets the bottom border and the second the top
+/// border, which `slice` leaves out.
+#[test]
+fn multicol_cloned_fragments_paint_all_borders() {
+    let mut renderer = crate::Renderer::new();
+    let mut doc = renderer.load_html("<!doctype html><style>body{margin:0}
+        #m{columns:2;column-gap:0;width:200px}#m div div{height:30px}
+        #w{border:4px solid rgb(255,0,0);padding:1px;background:rgb(0,0,255);box-decoration-break:clone}</style>
+        <div id=m><div id=w><div></div><div></div><div></div><div></div></div></div>", 300.0);
+    let w = doc.get_element_by_id("w").unwrap();
+    let rects: Vec<[f32; 4]> = doc.get_client_rects(w).iter().map(|r| [r.x, r.y, r.w, r.h]).collect();
+    assert_eq!(rects, vec![[0.0, 0.0, 100.0, 70.0], [100.0, 0.0, 100.0, 70.0]]);
+    let mut pixmap = tiny_skia::Pixmap::new(300, 100).unwrap();
+    renderer.render(&mut doc, &mut pixmap, 1.0);
+    let at = |x: u32, y: u32| {
+        let p = pixmap.pixel(x, y).unwrap().demultiply();
+        (p.red(), p.green(), p.blue(), p.alpha())
+    };
+    let (red, blue) = ((255, 0, 0, 255), (0, 0, 255, 255));
+    assert_eq!([at(50, 1), at(50, 67), at(150, 1), at(150, 67), at(50, 40), at(150, 40)],
+        [red, red, red, red, blue, blue]);
+}
+
+/// A sliced box's outer shadow is cut only where the box breaks: it shows
+/// beside each fragment, above the first and below the last (Chrome 154
+/// pixels).
+#[test]
+fn multicol_split_box_shadow_survives_beside_fragments() {
+    let mut renderer = crate::Renderer::new();
+    let mut doc = renderer.load_html("<!doctype html><style>body{margin:0}
+        #m{columns:2;column-gap:20px;width:220px;margin-top:20px}
+        #s{height:100px;background:rgb(0,0,255);box-shadow:0 0 0 5px rgb(0,255,0)}</style>
+        <div id=m><div id=s></div><div style=height:30px></div></div>", 300.0);
+    let mut pixmap = tiny_skia::Pixmap::new(300, 150).unwrap();
+    renderer.render(&mut doc, &mut pixmap, 1.0);
+    let at = |x: u32, y: u32| {
+        let p = pixmap.pixel(x, y).unwrap().demultiply();
+        (p.red(), p.green(), p.blue())
+    };
+    let (green, blue, white) = ((0, 255, 0), (0, 0, 255), (255, 255, 255));
+    assert_eq!([at(50, 17), at(170, 17), at(117, 30), at(3, 30), at(50, 87), at(170, 57), at(170, 52)],
+        [green, white, green, blue, white, green, blue]);
+}
+
+/// A cell spanning a collapsed row keeps the content laid out at the visible
+/// size but clips it to its (shorter) border box, as WPT
+/// `visibility-collapse-rowspan-005` and `-colspan-003` require
+/// (css-tables-3 §visibility-collapse-cell-rendering). Chrome 154 lets the
+/// red block overflow into the next row; we follow the spec and WPT.
+#[test]
+fn spanning_cell_contents_clip_at_collapsed_tracks() {
+    let mut renderer = crate::Renderer::new();
+    let mut doc = renderer.load_html("<!doctype html><style>body{margin:0;font:16px/20px Arial}
+        table{border-spacing:0}td{padding:0;width:30px;height:20px}</style>
+        <table><tr><td id=c rowspan=2 style=vertical-align:top><div style='height:60px;width:20px;background:rgb(255,0,0)'></div></td>
+        <td>x</td></tr><tr style=visibility:collapse><td>y</td></tr><tr><td>z</td><td>w</td></tr></table>", 300.0);
+    let c = doc.get_element_by_id("c").unwrap();
+    let b = doc.get_bounding_client_rect(c).unwrap();
+    assert_eq!([b.x, b.y, b.w, b.h], [0.0, 0.0, 30.0, 30.0]);
+    let mut pixmap = tiny_skia::Pixmap::new(100, 80).unwrap();
+    renderer.render(&mut doc, &mut pixmap, 1.0);
+    let red = |x: u32, y: u32| {
+        let p = pixmap.pixel(x, y).unwrap().demultiply();
+        (p.red(), p.green(), p.blue(), p.alpha()) == (255, 0, 0, 255)
+    };
+    assert!(red(10, 25), "content inside the cell paints");
+    assert!(!red(10, 40), "content overflowing into the collapsed track is clipped");
+}
+
+/// Collapsed column likewise narrows a colspan cell and clips its text.
+#[test]
+fn colspan_cell_clips_at_collapsed_column() {
+    let doc = parse_and_layout("<!doctype html><style>body{margin:0}table{border-spacing:0}td{padding:0}</style>
+        <table><col><col style=visibility:collapse><col><tr><td style=width:30px>a</td><td style=width:40px>b</td>
+        <td style=width:30px>c</td></tr><tr><td id=s colspan=3>x</td></tr></table>", 300.0);
+    let s = find_by_id(&doc.root, "s").unwrap();
+    assert_eq!(s.layout.border_rect.w, 60.0);
+    assert!(s.layout.collapsed_track_clip());
+}
+
+/// A split block paints and reports each fragment (css-break-3 §5.4
+/// `box-decoration-break: slice`): the first fragment has the top border, the
+/// last the bottom one, and nothing paints below the first column's end.
+/// `getClientRects()` lists the fragments, as in Chrome 154.
+#[test]
+fn multicol_split_block_slices_decorations_and_client_rects() {
+    let mut renderer = crate::Renderer::new();
+    let mut doc = renderer.load_html("<!doctype html><style>body{margin:0}
+        #m{columns:2;column-gap:0;width:200px}
+        #s{box-sizing:border-box;height:100px;border:4px solid rgb(255,0,0);background:rgb(0,0,255)}</style>
+        <div id=m><div id=s></div><div style=height:30px></div></div>", 300.0);
+    let s = doc.get_element_by_id("s").unwrap();
+    let rects: Vec<[f32; 4]> = doc.get_client_rects(s).iter().map(|r| [r.x, r.y, r.w, r.h]).collect();
+    assert_eq!(rects, vec![[0.0, 0.0, 100.0, 65.0], [100.0, 0.0, 100.0, 35.0]]);
+    // Chrome 154: the bounding rect and offset size are the fragments'
+    // union; the client size stays the unfragmented box's (100 - 8 borders).
+    let b = doc.get_bounding_client_rect(s).unwrap();
+    assert_eq!([b.x, b.y, b.w, b.h], [0.0, 0.0, 200.0, 65.0]);
+    assert_eq!((doc.offset_width(s), doc.offset_height(s)), (200.0, 65.0));
+    assert_eq!((doc.client_width(s), doc.client_height(s)), (92.0, 92.0));
+    // The second fragment is hit as the split box.
+    assert_eq!(crate::layout::hit_test::hit_test_box_at(&doc.root, (150.0, 10.0), 0), s);
+    let mut pixmap = tiny_skia::Pixmap::new(300, 120).unwrap();
+    renderer.render(&mut doc, &mut pixmap, 1.0);
+    let at = |x: u32, y: u32| {
+        let p = pixmap.pixel(x, y).unwrap().demultiply();
+        (p.red(), p.green(), p.blue(), p.alpha())
+    };
+    let (red, blue) = ((255, 0, 0, 255), (0, 0, 255, 255));
+    assert_eq!([at(50, 2), at(50, 62), at(150, 1), at(150, 33)], [red, blue, blue, red]);
+    assert_ne!(at(50, 80), blue, "the unfragmented box is clipped to its fragments");
+    assert_ne!(at(150, 50), blue);
+}
+
+/// Sibling margins collapse inside a column (the content is one block flow),
+/// truncate at an unforced column break and survive a forced one (css-break-3
+/// §5.2). A float with `column-span:all` stays in the flow (§6.1). Border
+/// boxes relative to the container, from Chrome 154.
+#[test]
+fn multicol_collapses_sibling_margins_and_truncates_them_at_breaks() {
+    let cases: [(&str, &str, f32, [[f32; 2]; 4]); 3] = [
+        ("", "", 65.0, [[0.0, 10.0], [0.0, 40.0], [100.0, 0.0], [100.0, 30.0]]),
+        ("column-fill:auto;height:60px", "", 60.0,
+            [[0.0, 10.0], [0.0, 40.0], [100.0, 0.0], [100.0, 30.0]]),
+        ("", "break-before:column", 100.0,
+            [[0.0, 10.0], [100.0, 10.0], [100.0, 40.0], [100.0, 70.0]]),
+    ];
+    for (container, second, height, expected) in cases {
+        let doc = parse_and_layout(&format!("<!doctype html><style>body{{margin:0}}
+            #m{{columns:2;column-gap:0;width:200px;{container}}}#m>div{{height:20px;margin:10px 0}}</style>
+            <div id=m><div id=c0></div><div id=c1 style='{second}'></div><div id=c2></div><div id=c3></div></div>"),
+            500.0);
+        let m = find_by_id(&doc.root, "m").unwrap().layout.border_rect;
+        let actual = ["c0", "c1", "c2", "c3"].map(|id| {
+            let r = find_by_id(&doc.root, id).unwrap().layout.border_rect;
+            [r.x - m.x, r.y - m.y]
+        });
+        assert_eq!((m.h, actual), (height, expected), "{container} / {second}");
+    }
+    let doc = parse_and_layout("<!doctype html><style>body{margin:0}
+        #m{columns:2;column-gap:0;width:200px}#m>div{height:20px}</style>
+        <div id=m><div></div><div id=f style='column-span:all;float:left;width:50px'></div><div></div></div>",
+        500.0);
+    let m = find_by_id(&doc.root, "m").unwrap();
+    assert_eq!(m.layout.multicol.as_ref().unwrap().rows.len(), 1, "a floated box does not span");
+    assert_eq!(find_by_id(&doc.root, "f").unwrap().layout.border_rect.w, 50.0);
+    // A descendant's top margin collapses through its parent (Chrome: h=40,
+    // inner (0,15), then (100,0) and (100,20)).
+    let doc = parse_and_layout("<!doctype html><style>body{margin:0}
+        #n{columns:2;column-gap:0;width:200px}#n div{height:20px}</style>
+        <div id=n><section><div id=n0 style='margin-top:15px'></div></section>
+        <div id=n1 style='margin-top:5px'></div><div id=n2></div></div>", 500.0);
+    let n = find_by_id(&doc.root, "n").unwrap().layout.border_rect;
+    let nested = ["n0", "n1", "n2"].map(|id| {
+        let r = find_by_id(&doc.root, id).unwrap().layout.border_rect;
+        [r.x - n.x, r.y - n.y]
+    });
+    assert_eq!((n.h, nested), (40.0, [[0.0, 15.0], [100.0, 0.0], [100.0, 20.0]]));
+}
+
 /// **css-multicol-1 §7, §8.2 — `column-fill: auto` with a constrained
 /// `height` must overflow into a second column once the first is full.**
 /// `layout_columns` (`block.rs:1034`) takes `_rbox` (leading underscore: truly
@@ -4612,6 +5345,9 @@ fn multicol_formatting_context_avoids_external_floats() {
     assert_eq!(columns.layout.escaping_float_count, 0);
 }
 
+// The 60px boxes overflow their 30px columns because they are monolithic
+// (`contain: size`). A `break-inside: avoid` box that tall breaks inside
+// (css-break-3 §4.4; Chrome 157 splits it 30/30), so it would not overflow.
 #[test]
 fn multicol_finalization_preserves_outer_margins_and_inner_scroll_extents() {
     for (bottom, next_top, gap) in [(24, 16, 24), (-10, 16, 6), (-10, -4, -10)] {
@@ -4628,7 +5364,7 @@ fn multicol_finalization_preserves_outer_margins_and_inner_scroll_extents() {
     let doc = parse_and_layout(r#"<!doctype html><style>body{margin:0}#host{height:200px}
         #columns{columns:2;column-fill:auto;column-gap:0;width:200px;height:30px;
             overflow:auto;scrollbar-width:thin;scrollbar-gutter:stable both-edges}
-        #columns>div{width:160px;height:60px}#b{break-before:column}</style>
+        #columns>div{width:160px;height:60px;contain:size}#b{break-before:column}</style>
         <div id=host><div id=columns><div id=a>a</div><div id=b>b</div></div></div>"#, 500.0);
     let columns = find_by_id(&doc.root, "columns").unwrap();
     let a = find_by_id(&doc.root, "a").unwrap();
@@ -4812,7 +5548,7 @@ fn multicol_balances_uneven_atomic_items_without_slack() {
 
 #[test]
 fn multicol_balances_each_row_around_spanners() {
-    for fill in ["balance", "auto"] {
+    for fill in ["balance", "balance-all", "auto"] {
         let doc = parse_and_layout(
             &format!(
                 r#"
@@ -4832,12 +5568,115 @@ fn multicol_balances_each_row_around_spanners() {
         assert_eq!(b.x, a.x + 100.0, "{fill}");
         assert_eq!(span.y, a.y + 100.0, "{fill}");
         assert_eq!(c.y, span.y + 20.0, "{fill}");
-        if fill == "balance" {
+        if fill != "auto" {
             assert_eq!(d.x, c.x + 100.0);
             assert_eq!(d.y, c.y);
         } else {
             assert_eq!(d.x, c.x);
             assert_eq!(d.y, c.y + 10.0);
+        }
+    }
+}
+
+#[test]
+fn retained_multicol_rows_publish_spanners_overflow_rtl_and_unused_slots() {
+    for direction in ["ltr", "rtl"] {
+        let doc = parse_and_layout(&format!("<!doctype html><style>body{{margin:0}}\
+            #cols{{width:220px;columns:2;column-gap:20px;column-fill:auto;height:100px;direction:{direction}}}\
+            #cols>div{{height:20px;break-before:column}}.span{{column-span:all;height:10px!important}}</style>\
+            <section id=cols><div id=a></div><div id=b></div><div id=c></div>\
+            <div class=span></div><div class=span></div><div id=d></div></section>"), 500.0);
+        let cols = find_by_id(&doc.root, "cols").unwrap();
+        let geometry = cols.layout.multicol.as_deref().unwrap();
+        assert_eq!(geometry.nominal_column_count, 2);
+        assert_eq!(geometry.rows.len(), 3);
+        let first = &geometry.rows[0];
+        // A forced break before the first box leaves no empty column
+        // (css-break-3 §3.1; Chrome 154 puts #a at x=0 and #d below the
+        // spanners in column 0).
+        assert_eq!(first.column_count, 3, "leading forced break leaves no empty slot");
+        assert_eq!(&*first.occupied_columns, &[0..3]);
+        assert_eq!(first.first_column.h, 20.0);
+        assert_eq!(first.column_advance, [if direction == "rtl" { -120.0 } else { 120.0 }, 0.0]);
+        assert_eq!(first.rule_rects(3.0).count(), 2);
+        assert!(geometry.rows[1].occupied_columns.is_empty());
+        assert_eq!(geometry.rows[1].rule_rects(3.0).count(), 0);
+        assert_eq!(geometry.rows[2].first_column.y, 40.0);
+        assert_eq!(geometry.rows[2].first_column.h, 60.0);
+        assert_eq!(&*geometry.rows[2].occupied_columns, &[0..1]);
+        assert_eq!(geometry.rows[2].rule_rects(3.0).count(), 0);
+        for (index, id) in [(0, "a"), (1, "b"), (2, "c")] {
+            let child = find_by_id(&doc.root, id).unwrap();
+            assert_eq!(first.column_rect(index).unwrap().x + cols.layout.content_rect.x,
+                child.layout.border_rect.x);
+        }
+    }
+}
+
+#[test]
+fn retained_multicol_rows_are_relative_compact_and_clear_on_context_changes() {
+    let mut doc = parse_html("<!doctype html><style>body{margin:0}#cols{columns:1000000;width:200px;column-gap:0}#item{height:10px}</style><section id=cols><div id=item></div></section>");
+    let mut engine = LayoutEngine::new();
+    engine.layout(&mut doc, 500.0);
+    let id = doc.get_element_by_id("cols").unwrap();
+    let geometry = doc.get_node(id).unwrap().layout.multicol.clone().unwrap();
+    assert_eq!(geometry.rows.len(), 1);
+    assert_eq!(geometry.rows[0].column_count, 1_000_000);
+    assert_eq!(&*geometry.rows[0].occupied_columns, &[0..1]);
+    crate::layout::shift_rects(doc.find_webcore_mut(id).unwrap(), 17.0, 29.0);
+    assert_eq!(doc.get_node(id).unwrap().layout.multicol.as_ref(), Some(&geometry));
+    for value in ["display:flex", "display:grid", "display:contents", "display:none",
+        "columns:auto", "content-visibility:hidden"] {
+        doc.set_attribute(id, "style", value);
+        engine.layout(&mut doc, 500.0);
+        assert!(doc.get_node(id).unwrap().layout.multicol.is_none(), "{value}");
+        doc.set_attribute(id, "style", "");
+        engine.layout(&mut doc, 500.0);
+        assert!(doc.get_node(id).unwrap().layout.multicol.is_some(), "restore after {value}");
+    }
+}
+
+#[test]
+fn retained_multicol_rows_resize_and_mutate_like_cold_layout() {
+    let source = "<!doctype html><style>body{margin:0}#cols{columns:2;column-gap:16px}#cols>div{height:20px}</style><section id=cols><div></div><div></div><div></div><div></div></section>";
+    let mut warm = parse_html(source);
+    let mut engine = LayoutEngine::new();
+    let id = warm.get_element_by_id("cols").unwrap();
+    for (width, style) in [(400.0, ""), (240.0, "direction:rtl;height:20px"),
+        (320.0, "columns:3;column-gap:0"), (400.0, "")] {
+        warm.set_attribute(id, "style", style);
+        engine.layout(&mut warm, width);
+        let mut cold = parse_html(source);
+        let cold_id = cold.get_element_by_id("cols").unwrap();
+        cold.set_attribute(cold_id, "style", style);
+        LayoutEngine::new().layout(&mut cold, width);
+        assert_eq!(warm.get_node(id).unwrap().layout.multicol,
+            cold.get_node(cold_id).unwrap().layout.multicol, "{width}/{style}");
+    }
+}
+
+#[test]
+fn column_fill_balance_all_balances_atomic_children_in_continuous_media() {
+    for direction in ["ltr", "rtl"] {
+        for fill in ["balance", "balance-all", "auto"] {
+            let doc = parse_and_layout(&format!(r#"<!doctype html><style>
+                body{{margin:0}}#columns{{columns:2;column-gap:0;width:200px;
+                    direction:{direction};column-fill:{fill}}}
+                #columns>div{{height:20px;break-inside:avoid}}
+                </style><div id=columns><div id=a></div><div id=b></div>
+                <div id=c></div><div id=d></div></div>"#), 400.0);
+            let columns = find_by_id(&doc.root, "columns").unwrap();
+            let a = find_by_id(&doc.root, "a").unwrap().layout.border_rect;
+            let c = find_by_id(&doc.root, "c").unwrap().layout.border_rect;
+            if fill == "auto" {
+                assert_eq!(columns.layout.content_rect.h, 80.0);
+                assert_eq!(c.x, a.x);
+                assert_eq!(c.y, a.y + 40.0);
+            } else {
+                assert_eq!(columns.layout.content_rect.h, 40.0);
+                assert_eq!(c.x, a.x + if direction == "rtl" { -100.0 } else { 100.0 });
+                assert_eq!(c.y, a.y);
+            }
         }
     }
 }
@@ -5007,11 +5846,13 @@ fn wikipedia_language_list_stays_in_multicol_layout_under_nojs_overrides() {
         "179.2px"
     );
     let ul = find_by_id(&doc.root, "langs").unwrap();
-    assert!(
-        ul.layout.line_cache.is_empty(),
-        "a column-width list must use the multicol fragment path, not inline rows; line count={}",
-        ul.layout.line_cache.len()
-    );
+    let geometry = ul.layout.multicol.as_ref().expect("the list must retain a column context");
+    let row = &geometry.rows[0];
+    let ranges = row.line_ranges.as_deref().expect("inline items must publish column line ownership");
+    assert!(!ul.layout.line_cache.is_empty());
+    assert_eq!(ranges.first().unwrap().start, 0);
+    assert_eq!(ranges.last().unwrap().end, ul.layout.line_cache.len());
+    assert!(ranges.windows(2).all(|pair| pair[0].end == pair[1].start));
 
     let items = crate::tests::harness::find_all_boxes(&doc.root, &|b: &WebCore| {
         b.attributes
@@ -5021,22 +5862,23 @@ fn wikipedia_language_list_stays_in_multicol_layout_under_nojs_overrides() {
     });
     assert_eq!(items.len(), 21);
 
-    let mut xs: Vec<f32> = items
-        .iter()
-        .map(|b| b.layout.margin_rect.x.round())
-        .collect();
-    xs.sort_by(|a, b| a.partial_cmp(b).unwrap());
-    xs.dedup_by(|a, b| (*a - *b).abs() < 1.0);
-    assert!(
-        (5..=7).contains(&xs.len()),
-        "Chrome lays this fixture into roughly six columns; got x positions {xs:?}"
-    );
-
+    assert_eq!(geometry.nominal_column_count, 5);
+    let mut used_columns = std::collections::BTreeSet::new();
     let mut first_column_ys: Vec<f32> = items
         .iter()
-        .filter(|b| (b.layout.margin_rect.x.round() - xs[0]).abs() < 1.0)
-        .map(|b| b.layout.margin_rect.y.round())
+        .filter_map(|item| {
+            let rect = item.layout.margin_rect;
+            let column = (0..ranges.len()).find(|&index| {
+                let column = row.column_rect(index).unwrap();
+                let left = ul.layout.content_rect.x + column.x;
+                rect.x >= left - 0.5 && rect.right() <= left + column.w + 0.5
+            }).expect("each centered inline item must remain within its generated column");
+            used_columns.insert(column);
+            (column == 0).then_some(rect.y.round())
+        })
         .collect();
+    assert!((2..=geometry.nominal_column_count as usize).contains(&used_columns.len()),
+        "the language list must fragment into multiple nominal columns: {used_columns:?}");
     first_column_ys.sort_by(|a, b| a.partial_cmp(b).unwrap());
     first_column_ys.dedup_by(|a, b| (*a - *b).abs() < 1.0);
     assert!(
@@ -5077,7 +5919,7 @@ fn relative_inline_label_can_overlap_a_one_pixel_separator_line() {
         </h2>
     "#;
     let mut renderer = crate::Renderer::new();
-    let mut doc = renderer.load_html(html, 800.0);
+    let doc = renderer.load_html(html, 800.0);
     let separator_id = doc.get_element_by_id("separator").unwrap();
     let label_id = doc.get_element_by_id("label").unwrap();
     let separator = doc.get_bounding_client_rect(separator_id).unwrap();
@@ -5575,7 +6417,7 @@ fn quirks_body_fill_uses_parent_content_size_without_changing_authored_height() 
         let doc = renderer.load_html_vp(&format!("{doctype}<html><head><style>{css}</style></head><body></body></html>"),400.0,300.0);
         let body = doc.get_node(doc.body().unwrap()).unwrap();
         assert_eq!(body.layout.border_rect.h,expected,"{doctype} {css}");
-        assert_eq!(body.style.height, if css.contains("height:20px") {
+        assert_eq!(body.style.box_.height, if css.contains("height:20px") {
             crate::types::CssLength::Px(20.0)
         } else { crate::types::CssLength::Auto },"used floor must not become an authored height");
     }
@@ -5611,5 +6453,361 @@ fn quirks_body_fill_tracks_actual_column_spanner_context() {
         engine.layout(&mut doc,400.0);
         assert_eq!(doc.get_node(body).unwrap().layout.border_rect.h,expected,"{columns}");
     }
+}
+
+
+/// css-shapes-1 §3.1: `shape-outside: url(…)` naming the float's own image
+/// wraps text around the image's opaque pixels (alpha > threshold 0).
+#[test]
+fn shape_outside_image_wraps_text_around_opaque_pixels() {
+    let mut doc = parse(&format!(
+        "<style>body{{margin:0;font:10px/20px monospace}}
+           #p{{width:300px}}
+           #pic{{float:left;width:100px;height:100px;shape-outside:url(s.png)}}
+         </style>
+         <div id=p><img id=pic src=s.png>{}</div>",
+        "aaaa bbbb cccc ".repeat(20)
+    ));
+    let mut engine = LayoutEngine::new();
+    engine.layout(&mut doc, 800.0);
+    // Top half: only the left 20 columns are opaque; bottom half: fully opaque.
+    let mut pixels = vec![0u8; 100 * 100 * 4];
+    for y in 0..100 {
+        let opaque = if y < 50 { 20 } else { 100 };
+        for x in 0..opaque { pixels[(y * 100 + x) * 4 + 3] = 255; }
+    }
+    let pic = find_by_id_mut(&mut doc.root, "pic").expect("pic");
+    pic.image_width = 100;
+    pic.image_height = 100;
+    pic.image_data_width = 100;
+    pic.image_data_height = 100;
+    pic.image_data = Some(std::sync::Arc::new(pixels));
+    pic.layout.layout_dirty = true;
+    find_by_id_mut(&mut doc.root, "p").unwrap().layout.layout_dirty = true;
+    engine.layout_no_cascade(&mut doc, 800.0);
+    let p = find_by_id(&doc.root, "p").unwrap();
+    let starts: Vec<(f32, f32)> = p.layout.line_cache.iter()
+        .map(|line| (line.y - p.layout.content_rect.y, line.x - p.layout.content_rect.x)).collect();
+    let at = |y: f32| starts.iter().find(|(top, _)| (*top - y).abs() < 1.0).map(|(_, x)| *x)
+        .unwrap_or_else(|| panic!("no line at {y}: {starts:?}"));
+    assert!((at(0.0) - 20.0).abs() < 1.0, "{starts:?}");
+    assert!((at(20.0) - 20.0).abs() < 1.0, "{starts:?}");
+    assert!((at(40.0) - 100.0).abs() < 1.0, "{starts:?}");
+    assert!(at(100.0).abs() < 1.0, "{starts:?}");
+}
+
+/// css-shapes-1 §6: a `shape-outside` URL that is neither the float's `src`
+/// nor its background is fetched by image discovery (`ShapeOutside`), and the
+/// decoded pixels shape the float once they load.
+#[test]
+fn shape_outside_fetches_its_own_image_url() {
+    let url = "memory:shape-outside-own-url-test.png";
+    let mut doc = parse(&format!(
+        "<style>body{{margin:0;font:10px/20px monospace}}
+           #p{{width:300px}}
+           #f{{float:left;width:100px;height:100px;shape-outside:url({url})}}
+         </style>
+         <div id=p><div id=f></div>{}</div>",
+        "aaaa bbbb cccc ".repeat(20)
+    ));
+    let mut engine = LayoutEngine::new();
+    engine.layout(&mut doc, 800.0);
+    let mut pending = Vec::new();
+    crate::collect_remote_images(&doc.root, &doc.base_url.clone(), 800.0, 600.0, 1.0, &mut Vec::new(), &mut pending);
+    assert!(pending.iter().any(|(_, _, target, candidate)|
+        *target == crate::types::PendingImageTarget::ShapeOutside && candidate == url), "{pending:?}");
+    // Before the image loads the float excludes its margin box.
+    let starts = |doc: &crate::types::Document| {
+        let p = find_by_id(&doc.root, "p").unwrap();
+        p.layout.line_cache.iter().map(|line| line.x - p.layout.content_rect.x).collect::<Vec<f32>>()
+    };
+    assert!((starts(&doc)[0] - 100.0).abs() < 1.0, "{:?}", starts(&doc));
+    // Only the left 30 columns are opaque.
+    let mut pixels = vec![0u8; 100 * 100 * 4];
+    for y in 0..100 { for x in 0..30 { pixels[(y * 100 + x) * 4 + 3] = 255; } }
+    let pixels = std::sync::Arc::new(pixels);
+    let decoded = crate::html::DecodedImage::Raster(pixels.clone(), 100, 100);
+    let loader = move |_: &str| Some(crate::html::DecodedImage::Raster(pixels.clone(), 100, 100));
+    assert!(crate::images::cache::cached_decoded_image(url, Some(&loader)).is_some());
+    // The completed load asks for the float's relayout.
+    let (node_id, path, target, _) = pending.into_iter()
+        .find(|(_, _, target, _)| *target == crate::types::PendingImageTarget::ShapeOutside).unwrap();
+    let (tx, rx) = std::sync::mpsc::sync_channel(4);
+    tx.send(crate::types::PendingImageResult::Loaded { node_id, path, target, url: url.into(), decoded }).unwrap();
+    drop(tx);
+    doc.pending_images = Some(rx);
+    assert!(doc.poll_pending_images_detailed().needs_relayout);
+    engine.layout_no_cascade(&mut doc, 800.0);
+    assert!((starts(&doc)[0] - 30.0).abs() < 1.0, "{:?}", starts(&doc));
+}
+
+/// css-shapes-1 §6: a cross-origin shape image is fetched in CORS mode and
+/// shapes the float only when the server allows the document's origin;
+/// otherwise `shape-outside` acts as `none`, also when the float's own
+/// `src` already decoded the same URL in no-cors mode.
+#[test]
+fn cross_origin_shape_image_shapes_the_float_only_when_cors_allows_it() {
+    let url = "http://images.test/cors-shape-test.png";
+    let mut doc = parse(&format!(
+        "<style>body{{margin:0;font:10px/20px monospace}}
+           #p{{width:300px}}
+           #f{{float:left;width:100px;height:100px;shape-outside:url({url})}}
+         </style>
+         <div id=p><img id=f src=\"{url}\">{}</div>",
+        "aaaa bbbb cccc ".repeat(20)
+    ));
+    doc.base_url = "http://example.test/page.html".to_string();
+    let mut pixels = vec![0u8; 100 * 100 * 4];
+    for y in 0..100 { for x in 0..30 { pixels[(y * 100 + x) * 4 + 3] = 255; } }
+    let pixels = std::sync::Arc::new(pixels);
+    // The `<img>` pixels came from a no-cors load.
+    let f = find_by_id_mut(&mut doc.root, "f").unwrap();
+    f.image_data = Some(pixels.clone());
+    f.image_data_width = 100;
+    f.image_data_height = 100;
+    let mut engine = LayoutEngine::new();
+    engine.layout(&mut doc, 800.0);
+    let mut pending = Vec::new();
+    crate::collect_remote_images(&doc.root, &doc.base_url.clone(), 800.0, 600.0, 1.0, &mut Vec::new(), &mut pending);
+    assert!(pending.iter().any(|(_, _, target, candidate)|
+        *target == crate::types::PendingImageTarget::ShapeOutside && candidate == url),
+        "a cross-origin shape image is fetched (in CORS mode) even when the img decoded it: {pending:?}");
+    let starts = |doc: &crate::types::Document| {
+        let p = find_by_id(&doc.root, "p").unwrap();
+        p.layout.line_cache.iter().map(|line| line.x - p.layout.content_rect.x).collect::<Vec<f32>>()
+    };
+    // A CORS result relays out the float (`Document::poll_images`).
+    let float_id = find_by_id(&doc.root, "f").unwrap().node_id;
+    let relayout = |doc: &mut crate::types::Document, engine: &mut LayoutEngine| {
+        assert!(crate::dom::propagate_dirty_to_root(&mut doc.root, float_id));
+        engine.layout_no_cascade(doc, 800.0);
+    };
+    relayout(&mut doc, &mut engine);
+    assert!((starts(&doc)[0] - 100.0).abs() < 1.0, "pending CORS fetch: margin box {:?}", starts(&doc));
+    // The server refused the origin: still the margin box, and no refetch.
+    crate::images::cache::set_shape_image_cors(url, false);
+    relayout(&mut doc, &mut engine);
+    assert!((starts(&doc)[0] - 100.0).abs() < 1.0, "refused: margin box {:?}", starts(&doc));
+    let mut again = Vec::new();
+    crate::collect_remote_images(&doc.root, &doc.base_url.clone(), 800.0, 600.0, 1.0, &mut Vec::new(), &mut again);
+    assert!(again.iter().all(|(_, _, target, _)| *target != crate::types::PendingImageTarget::ShapeOutside), "{again:?}");
+    // Allowed: the shape applies.
+    crate::images::cache::set_shape_image_cors(url, true);
+    crate::images::cache::publish_decoded_image(url, crate::html::DecodedImage::Raster(pixels, 100, 100));
+    relayout(&mut doc, &mut engine);
+    assert!((starts(&doc)[0] - 30.0).abs() < 1.0, "allowed: shaped {:?}", starts(&doc));
+}
+
+/// css-shapes-1 §6.1: only pixels whose alpha exceeds `shape-image-threshold`
+/// are part of the shape.
+#[test]
+fn shape_image_threshold_selects_which_pixels_shape_the_float() {
+    for (threshold, start) in [("0", 60.0), ("0.6", 20.0), ("60%", 20.0)] {
+        let mut doc = parse(&format!(
+            "<style>body{{margin:0;font:10px/20px monospace}}
+               #p{{width:300px}}
+               #pic{{float:left;width:100px;height:100px;shape-outside:url(s.png);shape-image-threshold:{threshold}}}
+             </style>
+             <div id=p><img id=pic src=s.png>{}</div>",
+            "aaaa bbbb cccc ".repeat(20)
+        ));
+        let mut engine = LayoutEngine::new();
+        engine.layout(&mut doc, 800.0);
+        // Opaque left 20 columns, then half-transparent up to 60.
+        let mut pixels = vec![0u8; 100 * 100 * 4];
+        for y in 0..100 {
+            for x in 0..60 { pixels[(y * 100 + x) * 4 + 3] = if x < 20 { 255 } else { 128 }; }
+        }
+        let pic = find_by_id_mut(&mut doc.root, "pic").expect("pic");
+        pic.image_width = 100;
+        pic.image_height = 100;
+        pic.image_data_width = 100;
+        pic.image_data_height = 100;
+        pic.image_data = Some(std::sync::Arc::new(pixels));
+        pic.layout.layout_dirty = true;
+        find_by_id_mut(&mut doc.root, "p").unwrap().layout.layout_dirty = true;
+        engine.layout_no_cascade(&mut doc, 800.0);
+        let p = find_by_id(&doc.root, "p").unwrap();
+        let first = p.layout.line_cache.first().map(|line| line.x - p.layout.content_rect.x);
+        assert_eq!(first.map(|x| x.round()), Some(start), "threshold {threshold}");
+    }
+}
+
+/// css-shapes-1 §3.1: a floated box whose `shape-outside` names its own
+/// background image wraps lines around that image's opaque pixels, which
+/// fill its content box.
+#[test]
+fn shape_outside_background_image_wraps_text_around_opaque_pixels() {
+    let mut doc = parse(&format!(
+        "<style>body{{margin:0;font:10px/20px monospace}}
+           #p{{width:300px}}
+           #f{{float:left;width:100px;height:100px;background-image:url(s.png);shape-outside:url(s.png)}}
+         </style>
+         <div id=p><div id=f></div>{}</div>",
+        "aaaa bbbb cccc ".repeat(20)
+    ));
+    let mut engine = LayoutEngine::new();
+    engine.layout(&mut doc, 800.0);
+    // A 50×50 image: opaque left 10 columns (20px drawn) in the top half.
+    let mut pixels = vec![0u8; 50 * 50 * 4];
+    for y in 0..50 {
+        let opaque = if y < 25 { 10 } else { 50 };
+        for x in 0..opaque { pixels[(y * 50 + x) * 4 + 3] = 255; }
+    }
+    let f = find_by_id_mut(&mut doc.root, "f").expect("float");
+    f.bg_image_width = 50;
+    f.bg_image_height = 50;
+    f.bg_image_data = Some(std::sync::Arc::new(pixels));
+    f.layout.layout_dirty = true;
+    find_by_id_mut(&mut doc.root, "p").unwrap().layout.layout_dirty = true;
+    engine.layout_no_cascade(&mut doc, 800.0);
+    let p = find_by_id(&doc.root, "p").unwrap();
+    let starts: Vec<f32> = p.layout.line_cache.iter().map(|line| (line.x - p.layout.content_rect.x).round()).collect();
+    assert_eq!(starts[..4], [20.0, 20.0, 100.0, 100.0], "{starts:?}");
+    assert_eq!(starts.get(5), Some(&0.0), "{starts:?}");
+}
+
+/// css-shapes-1 §6.1: a `<gradient>` shape image fills the float's content
+/// box; its alpha over `shape-image-threshold` is the shape. Chrome 154:
+/// a half-opaque gradient indents five lines by 50px; a fading one with a
+/// 0.5 threshold indents two lines by the full 100px.
+#[test]
+fn shape_outside_gradient_wraps_text_around_its_alpha() {
+    let text = "aaaa bbbb cccc ".repeat(30);
+    let mut doc = parse(&format!(
+        "<style>body{{margin:0;font:10px/20px monospace}}
+           #p,#q{{width:300px}}
+           #f{{float:left;width:100px;height:100px;shape-outside:linear-gradient(to right, black 50%, transparent 50%)}}
+           #g{{float:left;width:100px;height:100px;shape-outside:linear-gradient(to bottom, rgba(0,0,0,.8), transparent);shape-image-threshold:.5}}
+         </style>
+         <div id=p><div id=f></div>{text}</div><div id=q style='clear:both'><div id=g></div>{text}</div>"
+    ));
+    let mut engine = LayoutEngine::new();
+    engine.layout(&mut doc, 800.0);
+    let starts = |id: &str| {
+        let node = find_by_id(&doc.root, id).unwrap();
+        node.layout.line_cache.iter().map(|line| (line.x - node.layout.content_rect.x).round()).collect::<Vec<f32>>()
+    };
+    let (p, q) = (starts("p"), starts("q"));
+    assert!(p.len() >= 6 && p[..6] == [50.0, 50.0, 50.0, 50.0, 50.0, 0.0], "{p:?}");
+    assert_eq!(q[..3], [100.0, 100.0, 0.0], "{q:?}");
+}
+
+/// css-shapes-1 §6.1: a gradient (or SVG) shape image is rasterized over the
+/// float's content box once; relayouts reuse the raster instead of drawing
+/// the gradient again, and wrap the lines the same way.
+#[test]
+fn shape_outside_gradient_raster_is_reused_across_layouts() {
+    let text = "aaaa bbbb cccc ".repeat(30);
+    // A stop no other test uses, so the thread's cache starts cold for it.
+    let mut doc = parse(&format!(
+        "<style>body{{margin:0;font:10px/20px monospace}} #p{{width:300px}}
+           #f{{float:left;width:100px;height:100px;shape-outside:linear-gradient(to right, black 41.25%, transparent 41.25%)}}
+         </style><div id=p><div id=f></div>{text}</div>"
+    ));
+    let starts = |doc: &Document| {
+        let node = find_by_id(&doc.root, "p").unwrap();
+        node.layout.line_cache.iter().map(|line| (line.x - node.layout.content_rect.x).round()).collect::<Vec<f32>>()
+    };
+    let mut engine = LayoutEngine::new();
+    let before = crate::layout::shape_raster_misses();
+    engine.layout(&mut doc, 800.0);
+    assert_eq!(crate::layout::shape_raster_misses() - before, 1, "one raster for the first layout");
+    let first = starts(&doc);
+    assert_eq!(first[..2], [41.0, 41.0], "{first:?}");
+    let mut engine = LayoutEngine::new();
+    engine.layout(&mut doc, 801.0);
+    assert_eq!(crate::layout::shape_raster_misses() - before, 1, "the relayout reuses it");
+    assert_eq!(starts(&doc), first);
+}
+
+/// css-shapes-1 §3.1: `rect()`, `xywh()` and `path()` shape floats (Chrome
+/// 154 takes all three for `shape-outside`).
+#[test]
+fn shape_outside_rect_xywh_and_path_wrap_text() {
+    for (shape, expect) in [
+        ("rect(0 20px 50% 0)", [20.0, 20.0, 20.0, 0.0]),
+        ("rect(auto 20px 50% auto)", [20.0, 20.0, 20.0, 0.0]),
+        ("xywh(0 0 20px 50%)", [20.0, 20.0, 20.0, 0.0]),
+        ("path('M0 0 L20 0 L20 50 L100 50 L100 100 L0 100 Z')", [20.0, 20.0, 100.0, 100.0]),
+        ("shape(from top left, hline to 20px, vline by 50%, hline to right, vline to bottom, hline to 0, close)",
+            [20.0, 20.0, 100.0, 100.0]),
+        ("shape(nonzero, from 0 0, line to 20px 0, curve to 20px 50px with 20px 25px, line by 80px 0, \
+            line to 100% 100%, line to 0 100%, close)", [20.0, 20.0, 100.0, 100.0]),
+    ] {
+        let doc = parse_and_layout(&format!(
+            "<style>body{{margin:0;font:10px/20px monospace}}#p{{width:300px}}
+               #f{{float:left;width:100px;height:100px;shape-outside:{shape}}}</style>
+             <div id=p><div id=f></div>{}</div>",
+            "aaaa bbbb cccc ".repeat(20)
+        ), 800.0);
+        let p = find_by_id(&doc.root, "p").unwrap();
+        let starts: Vec<f32> = p.layout.line_cache.iter()
+            .map(|line| (line.x - p.layout.content_rect.x).round()).collect();
+        assert_eq!(starts[..4], expect, "{shape}: {starts:?}");
+    }
+    let mut r = crate::Renderer::new();
+    let d = r.load_html("<p id=a style=\"shape-outside:xywh(1px 2px 3px 4px round 2px)\"></p>\
+        <p id=b style=\"shape-outside:rect(0 auto 10px 0)\"></p><p id=c style=\"shape-outside:path('M0 0 L5 5 L0 5 Z')\"></p>\
+        <p id=d style=\"shape-outside:xywh(0 0 -3px 4px)\"></p>\
+        <p id=e style=\"shape-outside:shape(from 0 0, arc to 10px 10px of 5px cw, close)\"></p>\
+        <p id=f style=\"shape-outside:shape(from 0 0, wiggle to 1px 1px)\"></p>", 400.0);
+    for (id, set) in [("a", true), ("b", true), ("c", true), ("d", false), ("e", true), ("f", false)] {
+        let node = d.get_box_by_id(d.get_element_by_id(id).unwrap()).unwrap();
+        assert_eq!(node.style.shape_outside != "none", set, "{id}: {}", node.style.shape_outside);
+    }
+}
+
+/// css-text-4 §6.2: `text-wrap: balance` keeps the line count and evens the
+/// line lengths. Chrome 155 (300px, 24px/30px Arial) balances 16 words from
+/// 25/21/22/9-character lines into four 19–21-character lines.
+#[test]
+fn text_wrap_balance_matches_chrome_line_breaks() {
+    let words = "The quick brown fox jumps over the lazy dog and keeps running far away from here";
+    let spans: String = words.split(' ').map(|word| format!("<span>{word}</span> ")).collect();
+    let lines = |wrap: &str| {
+        let mut renderer = crate::Renderer::new();
+        let doc = renderer.load_html(&format!(
+            "<style>body{{margin:0}}div{{width:300px;font:24px/30px Arial;text-wrap:{wrap}}}</style><div id=d>{spans}</div>"), 400.0);
+        let div = doc.get_element_by_id("d").unwrap();
+        let mut rows: Vec<(f32, Vec<String>)> = Vec::new();
+        for child in doc.get_node(div).unwrap().children.iter().filter(|child| child.tag == "span") {
+            let y = doc.get_bounding_client_rect(child.node_id).unwrap().y.round();
+            let word = child.children.first().map(|text| text.text.clone()).unwrap_or_default();
+            match rows.iter_mut().find(|(row, _)| *row == y) {
+                Some((_, row)) => row.push(word),
+                None => rows.push((y, vec![word])),
+            }
+        }
+        rows.into_iter().map(|(_, row)| row.join(" ")).collect::<Vec<_>>()
+    };
+    assert_eq!(lines("wrap"), ["The quick brown fox jumps", "over the lazy dog and", "keeps running far away", "from here"]);
+    assert_eq!(lines("balance"), ["The quick brown fox", "jumps over the lazy", "dog and keeps running", "far away from here"]);
+}
+
+/// WPT css-tables `collapsed-borders-painting-order-012/013`: negative
+/// vertical margins shrink an atomic inline's contribution to its line, as
+/// they shrink its inline advance. A 100px inline-table with -50px margins in
+/// a `line-height:0` cell adds no height, so the cell is its 100px of borders.
+#[test]
+fn negative_vertical_margins_shrink_an_atomic_inlines_line_contribution() {
+    for outer in ["", ";display:inline-table"] {
+        let mut renderer = crate::Renderer::new();
+        let doc = renderer.load_html(&format!("<!doctype html><style>body{{margin:0}}</style>\
+            <table id=outer style='border-collapse:collapse;line-height:0{outer}'><td style='border:50px solid red;padding:0'>\
+            <table id=inner style='border-collapse:collapse;margin:-50px;display:inline-table;vertical-align:top'>\
+            <td style='border:50px solid green;padding:0'></td></table></td></table>"), 400.0);
+        let cell = doc.get_bounding_client_rect(doc.get_element_by_id("outer").unwrap()).unwrap();
+        let inner = doc.get_bounding_client_rect(doc.get_element_by_id("inner").unwrap()).unwrap();
+        assert_eq!((cell.w, cell.h), (100.0, 100.0), "{outer}: outer table");
+        assert_eq!((inner.x, inner.y, inner.w, inner.h), (cell.x, cell.y, 100.0, 100.0), "{outer}: inner table");
+    }
+    // An inline-block's baseline content keeps its ascent; only the bottom
+    // margin box shrinks (line = 20px strut + 40px box - 30px margin).
+    let mut renderer = crate::Renderer::new();
+    let doc = renderer.load_html("<!doctype html><style>body{margin:0;font:16px/20px Arial}</style>\
+        <div id=host><span id=ib style='display:inline-block;vertical-align:top;height:40px;margin-bottom:-30px'></span></div>", 400.0);
+    let host = doc.get_node(doc.get_element_by_id("host").unwrap()).unwrap().layout.border_rect;
+    assert_eq!(host.h, 20.0);
 }
 

@@ -147,3 +147,19 @@ fn nested_block_flow_paragraph_wraps_the_same_as_a_direct_block_beside_a_float()
     assert!(actual_lines[0].0 >= cover.layout.margin_rect.right() - 0.1,
         "text lines {actual_lines:?} overlap float {:?}", cover.layout.margin_rect);
 }
+
+#[test]
+fn a_collapsing_margin_moves_only_the_static_axes_of_an_absolute_box() {
+    // Chrome 154: the margin collapsing through <section> and <body> moves the
+    // flow, not the initial containing block the inset axes resolve against.
+    let mut doc = parse_html("<style>*{margin:0}p{line-height:18px}i{position:absolute;width:20px;height:20px}</style>
+        <section><i id=a style='top:10px;left:10px'></i><i id=b style='left:40px'></i>
+        <i id=c style='top:10px'></i><p style='margin-top:150px'>x</p></section>
+        <div style='position:relative'><i id=d style='top:10px;left:70px'></i>
+        <p style='margin-top:50px'>x</p></div>");
+    LayoutEngine::new().layout(&mut doc, 800.0);
+    for (id, x, y) in [("a", 10.0, 10.0), ("b", 40.0, 150.0), ("c", 0.0, 10.0), ("d", 70.0, 228.0)] {
+        let rect = rect(&doc, id);
+        assert!((rect.x - x).abs() < 0.1 && (rect.y - y).abs() < 0.1, "{id}: {rect:?}");
+    }
+}

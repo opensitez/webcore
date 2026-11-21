@@ -12,10 +12,10 @@ const BACKGROUND: Color = Color::rgb(17, 27, 38);
 
 fn border_colors(style: &ComputedStyle) -> [Color; 4] {
     [
-        style.border_top_color,
-        style.border_right_color,
-        style.border_bottom_color,
-        style.border_left_color,
+        style.border.border_top_color,
+        style.border.border_right_color,
+        style.border.border_bottom_color,
+        style.border.border_left_color,
     ]
 }
 
@@ -87,7 +87,7 @@ fn aws_spinner_currentcolor_longhand_override_preserves_other_pending_properties
         border_colors(&style),
         [Color::TRANSPARENT, Color::TRANSPARENT, current, current]
     );
-    assert_eq!(style.outline_color, current);
+    assert_eq!(style.border.outline_color, current);
 }
 
 #[test]
@@ -174,8 +174,10 @@ fn pixels(list: &DisplayList, scale: f32) -> tiny_skia::Pixmap {
 fn rotation(angle: f32) -> [f32; 6] {
     // Match the recorder's floating-point evaluation order. Near half turns,
     // equivalent regrouping can put an antialiased clip on a different raster edge.
-    let radians = angle * std::f32::consts::PI / 180.0;
-    let (s, c) = (radians.sin(), radians.cos());
+    // Quarter turns are exact, as in the recorder's `rotate()`
+    // (`quarter_turn_sin_cos`, Blink's snapping).
+    let (s, c) = crate::types::quarter_turn_sin_cos(angle)
+        .unwrap_or_else(|| { let radians = angle * std::f32::consts::PI / 180.0; (radians.sin(), radians.cos()) });
     [
         c,
         s,

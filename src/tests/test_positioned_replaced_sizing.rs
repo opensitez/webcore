@@ -114,14 +114,14 @@ fn replaced(tag: &str) -> WebCore {
     node.image_height = if matches!(tag, "video" | "audio") { 450 } else { 0 };
     if tag == "svg" { node.svg_viewbox_w = 800.0; node.svg_viewbox_h = 450.0; }
     let style = std::sync::Arc::make_mut(&mut node.style);
-    style.display = Display::InlineBlock;
-    style.position = Position::Absolute;
-    style.width = CssLength::Auto;
-    style.height = CssLength::Percent(100.0);
-    style.max_width = CssLength::Percent(100.0);
-    style.left = CssLength::Percent(50.0);
-    style.right = CssLength::Px(0.0);
-    style.top = CssLength::Percent(50.0);
+    style.box_.display = Display::InlineBlock;
+    style.box_.position = Position::Absolute;
+    style.box_.width = CssLength::Auto;
+    style.box_.height = CssLength::Percent(100.0);
+    style.box_.max_width = CssLength::Percent(100.0);
+    style.box_.left = CssLength::Percent(50.0);
+    style.box_.right = CssLength::Px(0.0);
+    style.box_.top = CssLength::Percent(50.0);
     if tag == "input" { node.attributes.insert("type", "image"); }
     if matches!(tag, "div" | "button") {
         crate::css::apply_property(std::sync::Arc::make_mut(&mut node.style),
@@ -139,7 +139,7 @@ fn positioned_replaced_families_share_width_guard_cold_and_warm() {
     for tag in ["img", "canvas", "video", "audio", "svg", "input", "div", "button"] {
         for position in [Position::Absolute, Position::Fixed] {
             let mut node = replaced(tag);
-            std::sync::Arc::make_mut(&mut node.style).position = position;
+            std::sync::Arc::make_mut(&mut node.style).box_.position = position;
             let engine = LayoutEngine::new();
             let parent = Rect::new(464.0, 479.0, 792.0, 445.5);
             engine.fixed_cb.set(parent);
@@ -162,9 +162,9 @@ fn positioned_replaced_families_keep_auto_height_ratio_with_opposing_insets() {
     for tag in ["img", "canvas", "video", "audio", "svg", "input", "div", "button"] {
         let mut node = replaced(tag);
         let style = std::sync::Arc::make_mut(&mut node.style);
-        style.width = CssLength::Px(171.0);
-        style.height = CssLength::Auto;
-        style.bottom = CssLength::Percent(50.0);
+        style.box_.width = CssLength::Px(171.0);
+        style.box_.height = CssLength::Auto;
+        style.box_.bottom = CssLength::Percent(50.0);
         let engine = LayoutEngine::new();
         layout_positioned(&engine, &mut node, Rect::new(0.0, 0.0, 792.0, 445.5), 16.0, 16.0);
         assert_eq!(node.layout.content_rect.w.to_bits(), 171.0_f32.to_bits(), "{tag}");
@@ -178,13 +178,13 @@ fn positioned_nonreplaced_div_and_button_still_stretch_opposing_insets() {
     for tag in ["div", "button"] {
         let mut node = WebCore::new(tag);
         let style = std::sync::Arc::make_mut(&mut node.style);
-        style.position = Position::Absolute;
-        style.width = CssLength::Auto;
-        style.height = CssLength::Auto;
-        style.left = CssLength::Px(10.0);
-        style.right = CssLength::Px(20.0);
-        style.top = CssLength::Px(5.0);
-        style.bottom = CssLength::Px(15.0);
+        style.box_.position = Position::Absolute;
+        style.box_.width = CssLength::Auto;
+        style.box_.height = CssLength::Auto;
+        style.box_.left = CssLength::Px(10.0);
+        style.box_.right = CssLength::Px(20.0);
+        style.box_.top = CssLength::Px(5.0);
+        style.box_.bottom = CssLength::Px(15.0);
         let engine = LayoutEngine::new();
         layout_positioned(&engine, &mut node, Rect::new(0.0, 0.0, 792.0, 445.5), 16.0, 16.0);
         assert_eq!(bits(node.layout.content_rect), [10.0_f32, 5.0, 762.0, 425.5].map(f32::to_bits));
@@ -212,23 +212,31 @@ fn positioned_nonreplaced_div_and_button_still_shrink_to_remaining_width() {
 }
 
 #[test]
-fn positioned_native_controls_keep_existing_canonical_fallback_size() {
+fn positioned_semi_replaced_controls_stretch_and_iframe_keeps_fallback_size() {
     for tag in ["input", "select", "textarea", "progress", "meter", "iframe"] {
         let mut node = WebCore::new(tag);
         let style = std::sync::Arc::make_mut(&mut node.style);
-        style.position = Position::Absolute;
-        style.left = CssLength::Px(10.0);
-        style.right = CssLength::Px(20.0);
-        style.top = CssLength::Px(5.0);
-        style.bottom = CssLength::Px(15.0);
+        style.box_.position = Position::Absolute;
+        style.box_.left = CssLength::Px(10.0);
+        style.box_.right = CssLength::Px(20.0);
+        style.box_.top = CssLength::Px(5.0);
+        style.box_.bottom = CssLength::Px(15.0);
         assert!(is_native_replaced_control(&node));
         let mut reference = node.clone();
         let engine = LayoutEngine::new();
         engine.layout_box(&mut reference, &Constraints::with_height(792.0, 445.5, 0.0, 0.0, 16.0, 16.0));
         let expected = [reference.layout.content_rect.w, reference.layout.content_rect.h].map(f32::to_bits);
         layout_positioned(&engine, &mut node, Rect::new(0.0, 0.0, 792.0, 445.5), 16.0, 16.0);
-        assert_eq!([node.layout.content_rect.w, node.layout.content_rect.h].map(f32::to_bits), expected, "{tag}");
-        assert_eq!(node.layout.last_forced_width, None, "{tag}");
-        assert_eq!(node.layout.last_forced_height, None, "{tag}");
+        if tag == "iframe" {
+            // Replaced: auto sizes keep the fallback size.
+            assert_eq!([node.layout.content_rect.w, node.layout.content_rect.h].map(f32::to_bits), expected, "{tag}");
+            assert_eq!(node.layout.last_forced_width, None, "{tag}");
+            assert_eq!(node.layout.last_forced_height, None, "{tag}");
+        } else {
+            // Semi-replaced controls stretch between opposing insets
+            // (csswg-drafts#6789, WPT position-absolute-semi-replaced-stretch-*).
+            assert_eq!([node.layout.content_rect.w, node.layout.content_rect.h].map(f32::to_bits),
+                [762.0_f32, 425.5].map(f32::to_bits), "{tag}");
+        }
     }
 }

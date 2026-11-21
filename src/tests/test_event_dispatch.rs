@@ -1,9 +1,62 @@
 //! Tests for the NodeId-based event dispatch with capture/bubble phases.
 
-use crate::dom::arena::NodeId;
 use crate::dom::events::{DomEvent, EventPhase};
 use crate::html::parse_html;
 use std::sync::{Arc, Mutex};
+
+#[test]
+fn svg_use_pointer_events_run_source_listeners_on_distinct_instances() {
+    use crate::dom::{HtmlEventType, events::ListenerOptions};
+
+    let mut renderer = crate::renderer::Renderer::new();
+    let mut doc = renderer.load_html_vp(
+        "<!doctype html><style>body{margin:0}</style><svg width='140' height='60'>\
+         <defs><rect id='shape' width='40' height='40'/></defs>\
+         <use id='first' href='#shape'/><use id='second' href='#shape' x='60'/></svg>",
+        200.0, 100.0,
+    );
+    let source = doc.get_element_by_id("shape").unwrap();
+    let first = doc.get_element_by_id("first").unwrap();
+    let second = doc.get_element_by_id("second").unwrap();
+    let hovered = Arc::new(Mutex::new(Vec::new()));
+    let clicked = Arc::new(Mutex::new(Vec::new()));
+    let outside = Arc::new(Mutex::new(Vec::new()));
+    for (kind, log) in [("mouseover", &hovered), ("click", &clicked)] {
+        let log = Arc::clone(log);
+        doc.add_event_listener(source, kind, Box::new(move |event, doc| {
+            assert_eq!(event.current_target, event.target);
+            assert_eq!(event.phase, EventPhase::Target);
+            assert_eq!(event.composed_path.first(), Some(&event.target));
+            assert!(!event.composed_path.contains(&source));
+            let instance = doc.svg_use_event_handle(event.target).expect("instance target");
+            assert_eq!(instance.corresponding, Some(source));
+            log.lock().unwrap().push((instance.outer_host, instance.id));
+        }), ListenerOptions { once: kind == "click", ..Default::default() });
+    }
+    for host in [first, second] {
+        let log = Arc::clone(&outside);
+        doc.add_event_listener(host, "click", Box::new(move |event, _| {
+            assert_eq!(event.current_target, host);
+            assert_eq!(event.target, host);
+            assert_eq!(event.phase, EventPhase::Target);
+            assert_eq!(event.composed_path.first(), Some(&host));
+            log.lock().unwrap().push(host);
+        }), ListenerOptions::default());
+    }
+
+    for point in [(10.0, 10.0), (10.0, 10.0), (70.0, 10.0)] {
+        doc.process_pointer_motion(point);
+        doc.process_mouse_event(HtmlEventType::MouseDown, point, 0);
+        doc.process_mouse_event(HtmlEventType::MouseUp, point, 0);
+    }
+    let hovered = hovered.lock().unwrap();
+    assert_eq!(hovered.len(), 2);
+    assert_eq!(hovered[0].0, first);
+    assert_eq!(hovered[1].0, second);
+    assert_ne!(hovered[0].1, hovered[1].1);
+    assert_eq!(*clicked.lock().unwrap(), *hovered);
+    assert_eq!(*outside.lock().unwrap(), [first, first, second]);
+}
 
 #[test]
 fn pointer_motion_shares_target_and_orders_compatibility_events() {
@@ -458,9 +511,36 @@ fn transparent_checkbox_overlay_accepts_pointer_activation() {
         doc.process_mouse_event(crate::dom::HtmlEventType::MouseUp, (20.0, 20.0), 0);
         engine.layout(&mut doc, 400.0);
         assert_eq!(doc.get_node(toggle).unwrap().checkedness, expected);
-        assert_eq!(doc.get_node(panel).unwrap().style.display == crate::types::Display::Block, expected);
+        assert_eq!(doc.get_node(panel).unwrap().style.box_.display == crate::types::Display::Block, expected);
     }
     doc.set_attribute(toggle, "style", "pointer-events:none");
     engine.layout(&mut doc, 400.0);
     assert_ne!(doc.pointer_hit((20.0, 20.0), 0), Some(toggle));
+}
+
+/// css-position-4 §3.2: a hit on a modal dialog's `::backdrop` targets the
+/// dialog itself, so `event.target === dialog` detects clicks outside its
+/// box; `pointer-events: none` on the backdrop leaves no target.
+#[test]
+fn backdrop_hits_target_the_modal_dialog() {
+    for (css, expect_dialog) in [("", true), ("dialog::backdrop{pointer-events:none}", false)] {
+        let mut doc = parse_html(&format!("<style>body{{margin:0}}{css}</style><div id=page style='height:300px'>page</div>\
+            <dialog id=d style='width:100px;height:50px'>inside</dialog>"));
+        doc.viewport_w = 800.0;
+        doc.viewport_h = 600.0;
+        let dialog = doc.get_element_by_id("d").unwrap();
+        doc.show_dialog(dialog, true);
+        crate::layout::LayoutEngine::new().layout(&mut doc, 800.0);
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let sink = log.clone();
+        let root = doc.get_element_by_id("page").map(|_| doc.root.node_id).unwrap();
+        doc.add_event_listener(root, "mousedown", Box::new(move |event, _| {
+            sink.lock().unwrap().push(event.target);
+        }), crate::dom::events::ListenerOptions::capture(true));
+        doc.process_mouse_event(crate::dom::HtmlEventType::MouseDown, (10.0, 10.0), 0);
+        let page = doc.get_element_by_id("page").unwrap();
+        let targets = log.lock().unwrap().clone();
+        assert!(!targets.contains(&page), "{css}: the page under a modal is inert");
+        assert_eq!(targets.contains(&dialog), expect_dialog, "{css}: {targets:?}");
+    }
 }

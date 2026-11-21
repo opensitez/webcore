@@ -121,7 +121,7 @@ fn head_noscript_reprocessing_fires_resource_hooks_once_and_merges_root_body_sty
     assert_eq!(body.attributes.get("class").map(String::as_str), Some("late"));
     assert_eq!(body.attributes.get("style").map(String::as_str), Some("color:blue"));
     assert_eq!(body.attributes.get("data-second").map(String::as_str), Some("yes"));
-    assert_eq!(body.style.color, Color::rgb(0, 0, 255));
+    assert_eq!(body.style.text.color, Color::rgb(0, 0, 255));
     assert_eq!(document.root.attributes.get("class").map(String::as_str), Some("first"));
     assert_eq!(document.root.attributes.get("lang").map(String::as_str), Some("en"));
     assert_eq!(document.root.attributes.get("data-extra").map(String::as_str), Some("yes"));
@@ -205,8 +205,8 @@ fn head_noscript_frame_consumes_body_attributes_and_live_text_continuations() {
     let body = bodies[0];
     assert_eq!(body.attributes.get("class").map(String::as_str), Some("late"));
     assert_eq!(body.attributes.get("data-extra").map(String::as_str), Some("yes"));
-    assert_eq!(body.style.color, Color::rgb(0, 0, 255));
-    assert_eq!(body.style.background_color, Color::rgb(0, 128, 0));
+    assert_eq!(body.style.text.color, Color::rgb(0, 0, 255));
+    assert_eq!(body.style.background.background_color, Color::rgb(0, 128, 0));
     assert_eq!(frame.doc.root.attributes.get("class").map(String::as_str), Some("first"));
     assert_eq!(frame.doc.root.attributes.get("lang").map(String::as_str), Some("en"));
 }
@@ -312,7 +312,7 @@ fn head_noscript_style_single_owner_real_frame_matches_cold_at_every_split_and_e
             frame.engine.layout(&mut cold, 400.0);
             assert_eq!(owner_rule_count(&cold), rule_count);
             let cold_id = cold.get_element_by_id("noscript-style-owner").unwrap();
-            assert_eq!(cold.get_node(cold_id).unwrap().style.color, expected_color);
+            assert_eq!(cold.get_node(cold_id).unwrap().style.text.color, expected_color);
             let sources = owner_sources(&cold);
             for split in 0..=source.len() {
                 frame.start_streaming("https://example.test/");
@@ -324,7 +324,7 @@ fn head_noscript_style_single_owner_real_frame_matches_cold_at_every_split_and_e
                 assert_eq!(owner_rule_count(&frame.doc), rule_count, "no duplicate rule registration at split={split}");
                 frame.engine.layout(&mut frame.doc, 400.0);
                 let id = frame.doc.get_element_by_id("noscript-style-owner").unwrap();
-                assert_eq!(frame.doc.get_node(id).unwrap().style.color, expected_color,
+                assert_eq!(frame.doc.get_node(id).unwrap().style.text.color, expected_color,
                     "source order/media vs cold, split={split}, closed={closed}");
                 assert_style_owner_slots(&frame.doc);
             }
@@ -348,7 +348,7 @@ fn head_noscript_style_single_owner_keeps_worker_publication_and_dynamic_slot_id
     assert_eq!(owner_rule_count(&frame.doc), 3);
     frame.engine.layout(&mut frame.doc, 400.0);
     let id = frame.doc.get_element_by_id("noscript-style-owner").unwrap();
-    assert_eq!(frame.doc.get_node(id).unwrap().style.color, Color::rgb(77, 88, 99));
+    assert_eq!(frame.doc.get_node(id).unwrap().style.text.color, Color::rgb(77, 88, 99));
 
     let tail = frame.doc.get_element_by_id("tail").unwrap();
     frame.doc.set_text_content(tail, &format!("{OWNER_SELECTOR}{{color:rgb(101,102,103)}}"));
@@ -357,5 +357,5 @@ fn head_noscript_style_single_owner_keeps_worker_publication_and_dynamic_slot_id
     frame.engine.layout(&mut frame.doc, 400.0);
     assert_style_owner_slots(&frame.doc);
     assert_eq!(owner_rule_count(&frame.doc), 3, "later DOM updates reuse the same owner slot");
-    assert_eq!(frame.doc.get_node(id).unwrap().style.color, Color::rgb(101, 102, 103));
+    assert_eq!(frame.doc.get_node(id).unwrap().style.text.color, Color::rgb(101, 102, 103));
 }

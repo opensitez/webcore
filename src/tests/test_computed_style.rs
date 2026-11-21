@@ -377,20 +377,17 @@ fn a_replaced_inline_does_have_a_used_size() {
     );
     let img = d.get_element_by_id("i").unwrap();
     let span = d.get_element_by_id("s").unwrap();
-    // ⛔ A real UA-stylesheet divergence, pinned rather than papered over:
-    // Chrome lays `<img>` out as `display: inline` and this crate uses
-    // `inline-block`. Either way it has a used size, so the ANSWER agrees —
-    // but the branch it arrives through does not.
     assert_eq!(
         d.computed_style_property(img, "display"),
-        "inline-block",
-        "Chrome says `inline` here"
+        "inline",
+        "a replaced inline keeps its UA display"
     );
-    assert_ne!(
+    assert_eq!(
         d.computed_style_property(img, "width"),
-        "auto",
-        "and it has a used width"
+        "30px",
+        "a replaced inline has its specified used width"
     );
+    assert_eq!(d.computed_style_property(img, "height"), "20px");
     assert_eq!(
         d.computed_style_property(span, "width"),
         "auto",
@@ -462,4 +459,30 @@ fn a_relative_boxs_opposite_edges_mirror_each_other() {
     for edge in ["top", "left", "bottom", "right"] {
         assert_eq!(d.computed_style_property(z, edge), "0px", "{edge}");
     }
+}
+
+/// cssom-1 resolved values: every inset of an absolute/fixed box is its used
+/// value, from the containing block's PADDING edge to the box's MARGIN edge
+/// (CSS 2.1 §10.3.7, §10.6.4). The box's own margins are not part of it, and
+/// the containing block's border is not either. Chrome 155
+/// (`agent-tools/cv3/chrome/insets.html`, same CSS): a `10px 4px 186px 96px`,
+/// b `190px 92px 6px 8px`, f `9px 12px` and the rest of the viewport.
+#[test]
+fn out_of_flow_insets_run_from_the_padding_edge_to_the_margin_edge() {
+    let mut renderer = crate::Renderer::new();
+    let mut d = renderer.load_html("<!DOCTYPE html><style>\
+        body{margin:0} #cb{position:relative;margin:5px;width:200px;height:100px;border:3px solid;padding:7px 11px}\
+        #a{position:absolute;left:10px;top:4px;width:20px;height:10px;margin:1px 2px 3px 4px}\
+        #b{position:absolute;right:6px;bottom:8px;width:20px;height:10px;margin:1px 2px 3px 4px}\
+        #f{position:fixed;left:9px;top:12px;width:30px;height:15px;margin:2px}\
+        </style><div id=cb><div id=a></div><div id=b></div></div><div id=f></div>", 800.0);
+    let mut insets = |name: &str| {
+        let id = d.get_element_by_id(name).unwrap();
+        ["left", "top", "right", "bottom"].map(|p| d.computed_style_property(id, p)).join(" ")
+    };
+    assert_eq!(insets("a"), "10px 4px 186px 96px");
+    assert_eq!(insets("b"), "190px 92px 6px 8px");
+    let f = insets("f");
+    let viewport_h = d.viewport_h;
+    assert_eq!(f, format!("9px 12px 757px {}px", viewport_h - 31.0));
 }

@@ -2,6 +2,156 @@ use crate::layout::LayoutEngine;
 use crate::tests::harness::{find_box, parse, parse_and_layout};
 use crate::types::*;
 
+#[test]
+fn grid_named_span_occupancy_covers_the_whole_probed_extent() {
+    for flow in ["row", "column"] {
+        let html = format!("<!doctype html><style>body{{margin:0}}\
+            #g{{display:grid;grid-template-columns:1px;grid-template-rows:[R]1px;\
+                grid-auto-rows:1px;grid-auto-flow:{flow}}}\
+            #a{{grid-column:1;grid-row:R / span 200 R}}\
+            #b,#c{{grid-column:1;grid-row:span 200}}</style>\
+            <div id=g><div id=a></div><div id=b></div><div id=c></div></div>");
+        let doc = parse_and_layout(&html,400.0);
+        let a = crate::dom::query_selector(&doc.root,"#a").unwrap().layout.border_rect;
+        let b = crate::dom::query_selector(&doc.root,"#b").unwrap().layout.border_rect;
+        let c = crate::dom::query_selector(&doc.root,"#c").unwrap().layout.border_rect;
+        assert_eq!((a.y,a.h,b.y,b.h,c.y,c.h),
+            (0.0,200.0,200.0,200.0,400.0,200.0),"{flow}");
+    }
+}
+
+#[test]
+fn grid_auto_spans_grow_past_individual_span_limits_without_overlap() {
+    for (flow, placement, expected) in [
+        ("row", "grid-row:span 200", [(0.0,0.0),(0.0,200.0),(0.0,400.0)]),
+        ("column", "grid-row:span 200", [(0.0,0.0),(1.0,0.0),(2.0,0.0)]),
+        ("column", "grid-column:span 200", [(0.0,0.0),(200.0,0.0),(400.0,0.0)]),
+    ] {
+        let html = format!("<!doctype html><style>body{{margin:0}}\
+            #g{{display:grid;grid-template-columns:1px;grid-template-rows:1px;\
+                grid-auto-columns:1px;grid-auto-rows:1px;grid-auto-flow:{flow}}}\
+            #g>div{{{placement}}}</style>\
+            <div id=g><div id=a></div><div id=b></div><div id=c></div></div>");
+        let doc = parse_and_layout(&html,800.0);
+        for (id, expected) in ["a","b","c"].into_iter().zip(expected) {
+            let rect = crate::dom::query_selector(&doc.root,&format!("#{id}")).unwrap().layout.border_rect;
+            assert_eq!((rect.x,rect.y),expected,"{flow}; {placement}; {id}: {rect:?}");
+        }
+    }
+}
+
+#[test]
+fn grid_named_span_chrome_fixture_geometry() {
+    let html = include_str!("../../examples/html/grid_line_math.html");
+    for width in [1000.0, 500.0] {
+        let doc = parse_and_layout(html, width);
+        for (name, x, y, w, h) in [
+            ("forward", 64.0, 0.0, 96.0, 24.0),
+            ("backward", 160.0, 0.0, 96.0, 24.0),
+            ("forward-two", 64.0, 0.0, 192.0, 24.0),
+            ("backward-two", 64.0, 0.0, 192.0, 24.0),
+            ("both-spans", 0.0, 0.0, 32.0, 24.0),
+            ("unanchored", 0.0, 0.0, 32.0, 24.0),
+            ("positive-implicit", 288.0, 0.0, 32.0, 24.0),
+            ("negative-implicit", 0.0, 0.0, 32.0, 24.0),
+            ("absent-positive", 320.0, 0.0, 32.0, 24.0),
+            ("absent-negative", 0.0, 0.0, 32.0, 24.0),
+            ("search-side", 0.0, 0.0, 128.0, 24.0),
+            ("row-forward", 0.0, 48.0, 128.0, 72.0),
+            ("row-backward", 0.0, 120.0, 128.0, 72.0),
+        ] {
+            let parent = crate::dom::query_selector(&doc.root, &format!("#case-{name}")).unwrap();
+            let child = crate::dom::query_selector(&doc.root, &format!("#named-{name}")).unwrap();
+            let p = parent.layout.content_rect;
+            let r = child.layout.border_rect;
+            for (actual, expected) in [(r.x-p.x,x), (r.y-p.y,y), (r.w,w), (r.h,h)] {
+                assert!((actual-expected).abs() < 0.01,
+                    "{name} viewport {width}: {r:?} relative to {p:?}; expected {x},{y},{w},{h}");
+            }
+        }
+    }
+}
+
+#[test]
+fn grid_named_end_only_is_definite_in_both_auto_flows() {
+    for flow in ["row", "column"] {
+        for (placement, expected) in [
+            ("grid-column-end:3 N", (32.0,0.0)),
+            ("grid-row-end:3 N", (0.0,24.0)),
+        ] {
+            let html = format!("<!doctype html><style>body{{margin:0}}#grid{{display:grid;width:96px;\
+                grid-template-columns:[N]32px [N]32px [N]32px [N];\
+                grid-template-rows:[N]24px [N]24px [N]24px [N];grid-auto-flow:{flow}}}\
+                #block{{grid-area:1/1/2/2}}#item{{{placement}}}</style>\
+                <div id=grid><div id=block></div><div id=item></div></div>");
+            let doc = parse_and_layout(&html,400.0);
+            let rect = crate::dom::query_selector(&doc.root,"#item").unwrap().layout.border_rect;
+            assert_eq!((rect.x,rect.y,rect.w,rect.h),(expected.0,expected.1,32.0,24.0),"{flow}: {placement}");
+        }
+    }
+}
+
+#[test]
+fn grid_named_subgrid_searches_stay_within_inherited_tracks() {
+    for (placement,x,w) in [
+        ("N / span 2 N",0.0,64.0),
+        ("span 2 N / -1 N",64.0,64.0),
+        ("4 N / span 3 N",96.0,32.0),
+        ("-6 N / span 2 N",0.0,32.0),
+    ] {
+        let html = format!("<!doctype html><style>body{{margin:0}}#grid{{display:grid;width:128px;\
+            grid-template-columns:[N]32px [N]32px [N]32px [N]32px [N];grid-template-rows:24px}}\
+            #sub{{display:grid;grid-column:1/-1;grid-template-columns:subgrid;grid-template-rows:24px}}\
+            #item{{grid-column:{placement};grid-row:1}}</style>\
+            <div id=grid><div id=sub><div id=item></div></div></div>");
+        let doc = parse_and_layout(&html,400.0);
+        let sub = crate::dom::query_selector(&doc.root,"#sub").unwrap().layout.content_rect;
+        let rect = crate::dom::query_selector(&doc.root,"#item").unwrap().layout.border_rect;
+        assert_eq!((rect.x-sub.x,rect.w),(x,w),"{placement}");
+        assert!(rect.x >= sub.x && rect.x+rect.w <= sub.x+sub.w,"{placement}: {rect:?} in {sub:?}");
+    }
+}
+
+#[test]
+fn grid_named_span_warm_mutation_resize_pixels_match_fresh() {
+    use crate::layout::inline_layout::cache_test_font_system;
+    fn html(placement: &str) -> String {
+        format!("<!doctype html><style>body{{margin:0;background:white}}#grid{{display:grid;\
+            width:100%;grid-template-columns:[N]32px [N]32px [N]32px [N]32px [N];\
+            grid-auto-columns:32px;grid-auto-rows:24px}}#item{{grid-column:{placement};\
+            height:24px;min-width:0;background:#a6d9ca}}</style><div id=grid><div id=item></div></div>")
+    }
+    for dpr in [1.0,2.0] {
+        for tiled in [false,true] {
+            let mut warm = crate::Renderer::from_font_system(cache_test_font_system(false));
+            warm.use_tiles = tiled;
+            let mut doc = warm.load_html_vp(&html("N / span 2 N"),400.0,120.0);
+            let id = doc.get_element_by_id("item").unwrap();
+            for (placement,width) in [("N / span 2 N",400.0),("-6 N / span 2 N",320.0),
+                ("6 N / span 1",400.0),("span 2 N / -1 N",320.0),("N / span N",400.0)] {
+                doc.set_style_property(id,"grid-column",placement);
+                let engine = warm.layout_engine();
+                engine.viewport_h = 120.0;
+                engine.layout(&mut doc,width);
+                let mut actual = tiny_skia::Pixmap::new((width*dpr) as u32,(120.0*dpr) as u32).unwrap();
+                warm.render(&mut doc,&mut actual,dpr);
+                let mut fresh = crate::Renderer::from_font_system(cache_test_font_system(false));
+                fresh.use_tiles = tiled;
+                let mut cold = fresh.load_html_vp(&html(placement),width,120.0);
+                let a = crate::dom::query_selector(&doc.root,"#item").unwrap().layout.border_rect;
+                let b = crate::dom::query_selector(&cold.root,"#item").unwrap().layout.border_rect;
+                assert_eq!(a,b,"{placement}, {width}");
+                let mut expected = tiny_skia::Pixmap::new(actual.width(),actual.height()).unwrap();
+                fresh.render(&mut cold,&mut expected,dpr);
+                let difference = actual.data().chunks_exact(4).zip(expected.data().chunks_exact(4))
+                    .enumerate().find(|(_, (a,b))| a != b)
+                    .map(|(i,(a,b))| (i % actual.width() as usize,i / actual.width() as usize,a,b));
+                assert!(difference.is_none(),"{placement}, width={width}, DPR={dpr}, tiles={tiled}: {difference:?}");
+            }
+        }
+    }
+}
+
 fn subgrid_stretch_fixture(parent: &str, subgrid: &str, children: &str) -> String {
     format!("<!doctype html><style>body{{margin:0}}\
         #grid{{display:grid;width:400px;max-width:100%;grid-template-columns:120px 1fr;\
@@ -489,14 +639,14 @@ fn grid_inline_alignment_safety_inherit_and_initial_preserve_other_flags() {
         "<style>#parent{justify-items:safe center;justify-self:safe end}#inherited{justify-items:inherit;justify-self:inherit;align-items:safe center}#reset{justify-items:safe end;justify-self:safe end;justify-items:initial;justify-self:initial;align-items:safe center}</style><div id=parent><div id=inherited></div><div id=reset></div></div>"
     );
     let inherited = crate::dom::query_selector(&doc.root, "#inherited").unwrap();
-    assert_eq!(inherited.style.justify_items, AlignItems::Center);
-    assert_eq!(inherited.style.justify_self, AlignSelf::FlexEnd);
+    assert_eq!(inherited.style.layout.justify_items, AlignItems::Center);
+    assert_eq!(inherited.style.layout.justify_self, AlignSelf::FlexEnd);
     let horizontal = SAFETY_JUSTIFY_ITEMS | SAFETY_JUSTIFY_SELF;
-    assert_eq!(inherited.style.align_safety & horizontal, horizontal);
-    assert_ne!(inherited.style.align_safety & SAFETY_ALIGN_ITEMS, 0);
+    assert_eq!(inherited.style.layout.align_safety & horizontal, horizontal);
+    assert_ne!(inherited.style.layout.align_safety & SAFETY_ALIGN_ITEMS, 0);
     let reset = crate::dom::query_selector(&doc.root, "#reset").unwrap();
-    assert_eq!(reset.style.align_safety & horizontal, 0);
-    assert_ne!(reset.style.align_safety & SAFETY_ALIGN_ITEMS, 0);
+    assert_eq!(reset.style.layout.align_safety & horizontal, 0);
+    assert_ne!(reset.style.layout.align_safety & SAFETY_ALIGN_ITEMS, 0);
 }
 
 #[test]
@@ -537,8 +687,8 @@ fn grid_zero_fraction_inline_layout_clips_resting_label_and_reveals_full_track()
         let content = node("#content").layout.border_rect;
         let icon = node("#icon").layout.border_rect;
         let after = node("#after").layout.border_rect;
-        assert_eq!(grid.style.display, Display::InlineGrid);
-        assert_eq!(grid.style.overflow_x, Overflow::Hidden);
+        assert_eq!(grid.style.box_.display, Display::InlineGrid);
+        assert_eq!(grid.style.box_.overflow_x, Overflow::Hidden);
         assert!((grid_rect.w - expected_width).abs() < 0.1,
             "{tracks}: inline-grid used size {grid_rect:?}");
         assert!((icon.x - grid_rect.x - icon_offset).abs() < 0.1,
@@ -594,13 +744,15 @@ fn grid_zero_fraction_intrinsics_preserve_gaps_edges_and_complex_fallback() {
     let sizes = crate::layout::grid::intrinsic_column_sizes(&engine, grid, 16.0, 16.0).unwrap();
     assert!((sizes.min_content - 31.0).abs() < 0.1, "{sizes:?}");
     assert!((sizes.max_content - 31.0).abs() < 0.1, "{sizes:?}");
-    for extra in ["grid-column:span 2", "grid-column:2", "grid-row:2"] {
-        let doc = parse(&format!(
-            "<style>#grid{{display:inline-grid;grid-template-columns:0fr auto}}#item{{{extra}}}</style><div id=grid><span id=item>Label</span><span>Icon</span></div>"
-        ));
-        let grid = crate::dom::query_selector(&doc.root, "#grid").unwrap();
-        assert!(crate::layout::grid::intrinsic_column_sizes(&engine, grid, 16.0, 16.0).is_none());
-    }
+    // A span over the flexible column leaves the fast path for the full
+    // column sizing (`grid_lanes::grid_intrinsic_fallback`): the 30px item
+    // sets the `0fr` column's base, and css-grid-1 §11.5 step 4 grows it to
+    // the 40px span, the `auto` column staying empty: 40px either way.
+    let doc = parse("<style>#grid{display:inline-grid;grid-template-columns:0fr auto}#item{grid-column:span 2;\
+        width:40px;height:5px}#icon{width:30px;height:5px}</style><div id=grid><span id=item></span><span id=icon></span></div>");
+    let grid = crate::dom::query_selector(&doc.root, "#grid").unwrap();
+    let sizes = crate::layout::grid::intrinsic_column_sizes(&engine, grid, 16.0, 16.0).unwrap();
+    assert!((sizes.min_content - 40.0).abs() < 0.1 && (sizes.max_content - 40.0).abs() < 0.1, "{sizes:?}");
 }
 
 #[test]
@@ -680,11 +832,23 @@ fn picture_grid_item_keeps_its_named_area_and_image_constraints() {
 
 #[test]
 fn image_auto_ratio_keeps_natural_dimensions_after_max_width() {
-    let doc = parse_and_layout(r"<style>
+    let mut renderer = crate::Renderer::new();
+    let mut doc = renderer.load_html(r"<style>
         #parent{width:280px}img{display:block;width:auto;height:auto;max-width:100%;aspect-ratio:auto 2/1}
-        </style><div id=parent><img id=image width=1000 height=400></div>", 800.0);
+        </style><div id=parent><img id=image src='data:image/svg+xml,%3Csvg%20xmlns=%22http://www.w3.org/2000/svg%22%20width=%221000%22%20height=%22400%22/%3E' width=1000 height=400></div>", 800.0);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        doc.poll_pending_images();
+        if crate::dom::query_selector(&doc.root, "#image").unwrap().svg_document.is_some() { break; }
+        assert!(std::time::Instant::now() < deadline,
+            "inline SVG never decoded: {:?}", doc.image_load_errors);
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    renderer.layout_engine().layout(&mut doc, 800.0);
     let image = crate::dom::query_selector(&doc.root, "#image").unwrap();
-    assert!(image.style.aspect_ratio_auto);
+    assert!(image.svg_document.is_some() && !image.image_load_failed,
+        "the natural-ratio test must provide a decoded image, not dimension attributes alone");
+    assert!(image.style.box_.aspect_ratio_auto);
     assert!((image.layout.content_rect.w - 280.0).abs() < 0.1);
     assert!((image.layout.content_rect.h - 112.0).abs() < 0.1);
 }
@@ -984,7 +1148,7 @@ fn nested_grid_none_template_keeps_implicit_fit_content_tracks() {
         800.0,
     );
     let grid = crate::dom::query_selector(&doc.root, "#implicit").unwrap();
-    assert_eq!(grid.style.grid_auto_rows.kind, GridTrackKind::FitContent);
+    assert_eq!(grid.style.layout.grid_auto_rows.kind, GridTrackKind::FitContent);
     assert!(grid.style.rare().grid_template_rows.is_empty(), "none must remove explicit tracks");
     assert_eq!(grid.layout.border_rect.h, 70.0);
     assert_eq!(crate::dom::query_selector(&doc.root, "#first").unwrap().layout.border_rect.h, 50.0);
@@ -999,7 +1163,7 @@ fn none_grid_templates_remove_explicit_tracks_in_both_axes() {
         let grid = crate::dom::query_selector(&doc.root, "#grid").unwrap();
         assert!(grid.style.rare().grid_template_rows.is_empty());
         assert!(grid.style.rare().grid_template_columns.is_empty());
-        assert!(grid.style.grid_col_line_names.is_empty());
+        assert!(grid.style.layout.grid_col_line_names.is_empty());
         let item = crate::dom::query_selector(&doc.root, "#item").unwrap();
         assert_eq!(item.layout.border_rect.w, 40.0);
         assert_eq!(item.layout.border_rect.h, 50.0);
@@ -1191,19 +1355,19 @@ fn independent_layout_cache_reuses_only_matching_context_and_forced_sizes() {
     constraints.force_independent_formatting_context = false;
     engine.layout_box(node, &constraints);
     assert_eq!(node.layout.collapsed_margin_top, 16.0);
-    std::sync::Arc::make_mut(&mut node.style).width = CssLength::Px(50.0);
+    std::sync::Arc::make_mut(&mut node.style).box_.width = CssLength::Px(50.0);
     node.layout.layout_dirty = true;
     engine.layout_box(node, &constraints);
-    std::sync::Arc::make_mut(&mut node.style).width = CssLength::Auto;
+    std::sync::Arc::make_mut(&mut node.style).box_.width = CssLength::Auto;
     engine.layout_box(node, &constraints);
     assert_eq!(
         node.layout.content_rect.w, 100.0,
         "restored auto width must not reuse a temporary pixel width"
     );
-    std::sync::Arc::make_mut(&mut node.style).height = CssLength::Px(70.0);
+    std::sync::Arc::make_mut(&mut node.style).box_.height = CssLength::Px(70.0);
     node.layout.layout_dirty = true;
     engine.layout_box(node, &constraints);
-    std::sync::Arc::make_mut(&mut node.style).height = CssLength::Auto;
+    std::sync::Arc::make_mut(&mut node.style).box_.height = CssLength::Auto;
     engine.layout_box(node, &constraints);
     assert_eq!(
         node.layout.content_rect.h, 20.0,
@@ -1214,7 +1378,7 @@ fn independent_layout_cache_reuses_only_matching_context_and_forced_sizes() {
         .iter_mut()
         .find(|child| child.tag == "p")
         .unwrap();
-    std::sync::Arc::make_mut(&mut child.style).height = CssLength::Px(40.0);
+    std::sync::Arc::make_mut(&mut child.style).box_.height = CssLength::Px(40.0);
     child.layout.layout_dirty = true;
     node.has_dirty_layout_descendant = true;
     engine.layout_box(node, &constraints);
@@ -1251,8 +1415,8 @@ fn grid_bare_named_rows_preserve_hero_spacer_tracks() {
             (rect.y - y).abs() < 0.1 && (rect.h - h).abs() < 0.1,
             "{id}: {rect:?}"
         );
-        assert_eq!(item.style.grid_row_start_name, id);
-        assert_eq!(item.style.grid_row_end_name, id);
+        assert_eq!(item.style.layout.grid_row_start_name, id);
+        assert_eq!(item.style.layout.grid_row_end_name, id);
     }
     let grid = find_by_id(&doc.root, "grid").unwrap().layout.border_rect;
     assert!((grid.h - 565.0).abs() < 0.1, "{grid:?}");
@@ -1345,8 +1509,8 @@ fn grid_literal_suffixed_identifiers_keep_their_own_edge_precedence() {
             200.0,
         );
         let item = find_by_id(&doc.root, "item").unwrap();
-        assert_eq!(item.style.grid_row_start_name, "heading-start");
-        assert_eq!(item.style.grid_row_end_name, "heading-end");
+        assert_eq!(item.style.layout.grid_row_start_name, "heading-start");
+        assert_eq!(item.style.layout.grid_row_end_name, "heading-end");
         let rect = item.layout.border_rect;
         let (y, h) = if nested_edges {
             (30.0, 70.0)
@@ -1382,10 +1546,13 @@ fn grid_numbered_names_bypass_area_edges_and_default_end_to_auto() {
             200.0,
         );
         let item = find_by_id(&doc.root, "item").unwrap();
-        assert_eq!(item.style.grid_row_start_name, name);
-        assert_eq!(item.style.grid_column_start_name, name);
-        assert!(item.style.grid_row_end_name.is_empty());
-        assert!(item.style.grid_column_end_name.is_empty());
+        let canonical = if name.contains("-2") { "-2 heading" } else { "2 heading" };
+        assert_eq!(item.style.layout.grid_row_start_name, canonical);
+        assert_eq!(item.style.layout.grid_column_start_name, canonical);
+        assert_eq!(item.style.layout.grid_row_end, 0);
+        assert_eq!(item.style.layout.grid_column_end, 0);
+        assert!(item.style.layout.grid_row_end_name.is_empty());
+        assert!(item.style.layout.grid_column_end_name.is_empty());
         let rect = item.layout.border_rect;
         assert!(
             (rect.x - offset).abs() < 0.1
@@ -1497,9 +1664,12 @@ fn nested_auto_grids_do_not_remeasure_percentages_in_auto_block_descendants() {
     let calls = crate::layout::perf::counters().layout_calls;
     crate::layout::perf::disable();
     let leaf = find_by_id(&doc.root, "leaf").unwrap().layout.border_rect;
+    // css-grid-1 §11 note: the innermost item is stretched to its 24px row,
+    // which makes its height definite, so `#leaf`'s 50% resolves to 12px
+    // (Chrome 154 agrees). Only that item is laid out again.
     assert!(
-        (leaf.h - 24.0).abs() < 0.1,
-        "auto containing block percentage changed: {leaf:?}"
+        (leaf.h - 12.0).abs() < 0.1,
+        "stretched containing block percentage: {leaf:?}"
     );
     assert!(
         calls < 180,
@@ -1624,6 +1794,10 @@ fn two_part_grid_area_places_items_on_the_same_row() {
     assert!((first.layout.border_rect.x - second.layout.border_rect.x).abs() < 1.0);
 }
 
+/// `grid-area: 1 / -1` puts both items at column line -1 (line 2), in an
+/// implicit `auto` column after the explicit 128px one, so the fit-content
+/// grid is 256px wide (Chrome 154: width 256 at x 130). It used to measure
+/// 128px when the intrinsic pass fell back to block-like measurement.
 #[test]
 fn fit_content_grid_container_shrinks_to_its_track() {
     let doc = parse_and_layout(
@@ -1636,12 +1810,12 @@ fn fit_content_grid_container_shrinks_to_its_track() {
     );
     let grid = find_by_id(&doc.root, "grid").unwrap();
     assert!(
-        (grid.layout.border_rect.w - 128.0).abs() < 1.0,
+        (grid.layout.border_rect.w - 256.0).abs() < 1.0,
         "{:?}",
         grid.layout.border_rect
     );
     assert!(
-        (grid.layout.border_rect.x - 194.0).abs() < 1.0,
+        (grid.layout.border_rect.x - 130.0).abs() < 1.0,
         "{:?}",
         grid.layout.border_rect
     );
@@ -1729,7 +1903,7 @@ fn unresolved_var_in_calc_resets_winning_width_to_initial() {
     let b = find_by_id(&doc.root, "box").unwrap();
 
     // Invalid at computed-value time uses the initial value, not an earlier cascade winner.
-    assert!(b.style.width.is_auto());
+    assert!(b.style.box_.width.is_auto());
     assert!((b.layout.border_rect.w - 784.0).abs() < 0.1);
 }
 
@@ -2229,10 +2403,10 @@ fn subgrid_columns_flag_set_in_style() {
     );
     let sub = find_by_id(&doc.root, "sub").expect("sub");
     assert!(
-        sub.style.subgrid_columns,
+        sub.style.layout.subgrid_columns,
         "subgrid_columns flag must be set"
     );
-    assert!(!sub.style.subgrid_rows, "subgrid_rows must not be set");
+    assert!(!sub.style.layout.subgrid_rows, "subgrid_rows must not be set");
 }
 
 #[test]
@@ -2654,7 +2828,7 @@ fn subgrid_rows_flag_set_in_style() {
         400.0,
     );
     let sub = find_by_id(&doc.root, "sub").expect("sub");
-    assert!(sub.style.subgrid_rows, "subgrid_rows flag must be set");
+    assert!(sub.style.layout.subgrid_rows, "subgrid_rows flag must be set");
 }
 
 #[test]
@@ -2681,8 +2855,8 @@ fn subgrid_both_axes() {
         400.0,
     );
     let sub = find_by_id(&doc.root, "sub").expect("sub");
-    assert!(sub.style.subgrid_columns, "subgrid_columns must be set");
-    assert!(sub.style.subgrid_rows, "subgrid_rows must be set");
+    assert!(sub.style.layout.subgrid_columns, "subgrid_columns must be set");
+    assert!(sub.style.layout.subgrid_rows, "subgrid_rows must be set");
 
     let a = find_by_id(&doc.root, "a").expect("a");
     let b = find_by_id(&doc.root, "b").expect("b");
@@ -4377,4 +4551,949 @@ fn grid_string_api_uses_typed_tracks_and_shared_fractions() {
             );
         }
     }
+}
+
+fn grid_test_rects(html: &str, ids: &[&str]) -> Vec<(String, [f32; 4])> {
+    let doc = parse_and_layout(html, 1280.0);
+    ids.iter().map(|id| {
+        let r = crate::dom::query_selector(&doc.root, &format!("#{id}")).unwrap().layout.border_rect;
+        (id.to_string(), [r.x, r.y, r.w, r.h])
+    }).collect()
+}
+
+fn assert_grid_sizes(html: &str, expected: &[(&str, [f32; 2])]) {
+    let ids: Vec<&str> = expected.iter().map(|(id, _)| *id).collect();
+    for ((id, got), (_, want)) in grid_test_rects(html, &ids).into_iter().zip(expected) {
+        assert!((got[2] - want[0]).abs() < 0.6 && (got[3] - want[1]).abs() < 0.6,
+            "{id}: {got:?} vs Chrome size {want:?}");
+    }
+}
+
+/// css-grid-2 §6.2: `normal` stretches an item only when it has no preferred
+/// aspect ratio and, if replaced, no natural size in that axis; otherwise the
+/// item is sized as a block-level box (Chrome 154 sizes in a 300x200 area).
+#[test]
+fn normal_self_alignment_does_not_stretch_replaced_or_ratio_items() {
+    let html = "<!doctype html><style>body{margin:0}.g{display:inline-grid;grid-template:200px / 300px;vertical-align:top}</style>\
+        <div class=g><div id=a style='aspect-ratio:2/1'></div></div>\
+        <div class=g><div id=b style='aspect-ratio:2/1;height:50px'></div></div>\
+        <div class=g><div id=c style='aspect-ratio:1/1;width:50px'></div></div>\
+        <div class=g><div id=d style='aspect-ratio:1/1;align-self:stretch'></div></div>\
+        <div class=g style='align-items:stretch'><div id=e style='aspect-ratio:1/1'></div></div>\
+        <div class=g><svg id=h viewBox='0 0 1 1'></svg></div>\
+        <div class=g><svg id=i viewBox='0 0 1 1' style='height:100px'></svg></div>\
+        <div class=g><svg id=k width=30></svg></div>\
+        <div class=g><canvas id=l width=30 height=10 style='align-self:stretch'></canvas></div>\
+        <div class=g style='justify-items:stretch'><canvas id=m width=30 height=10></canvas></div>\
+        <div class=g><canvas id=n width=30 height=10 style='align-self:normal;justify-self:normal'></canvas></div>\
+        <div class=g><canvas id=s width=30 height=10 style='align-self:stretch;justify-self:stretch'></canvas></div>\
+        <div class=g><div id=o></div></div>";
+    assert_grid_sizes(html, &[("a", [300.0, 150.0]), ("b", [100.0, 50.0]), ("c", [50.0, 50.0]), ("d", [200.0, 200.0]),
+        ("e", [200.0, 200.0]), ("h", [300.0, 300.0]), ("i", [100.0, 100.0]), ("k", [30.0, 150.0]),
+        ("l", [600.0, 200.0]), ("m", [300.0, 100.0]), ("n", [30.0, 10.0]), ("s", [300.0, 200.0]), ("o", [300.0, 200.0])]);
+}
+
+/// css-grid-1 §6.6: an item's grid area is indefinite while its auto row is
+/// sized, so a percentage `min-height` counts as 0 there; the auto row then
+/// takes the 7px left by `1px auto 2px` in a 10px grid (Chrome 154, WPT
+/// `grid-items/grid-item-percentage-sizes-*`).
+#[test]
+fn percentage_min_height_counts_as_zero_while_sizing_auto_rows() {
+    let html = "<!doctype html><style>body{margin:0}.g{display:inline-grid;height:10px;width:10px;\
+        grid:1px auto 2px / 3px auto 4px;place-items:start;vertical-align:top;margin-right:30px}\
+        .i{grid-area:2/2}.c{height:30px;width:30px}</style>\
+        <div class=g><div id=a class=i style='min-height:100%;height:100%;min-width:100%;width:100%'><div class=c></div></div>\
+        <div id=r style='grid-area:2/1;align-self:stretch'></div></div>\
+        <div class=g><div id=b class=i style='min-height:100%'><div class=c></div></div></div>\
+        <div class=g><div id=c class=i style='min-height:100%;height:100%'><div class=c></div></div></div>\
+        <div class=g><div id=d class=i style='min-width:100%;width:100%'><div class=c></div></div></div>\
+        <div class=g style='height:auto'><div id=e class=i style='min-height:100%;height:100%'><div class=c></div></div></div>";
+    assert_grid_sizes(html, &[("a", [3.0, 7.0]), ("r", [0.0, 7.0]), ("b", [30.0, 30.0]), ("c", [30.0, 7.0]),
+        ("d", [3.0, 30.0]), ("e", [30.0, 30.0])]);
+}
+
+/// css-grid-2 §9.1: an absolutely positioned descendant whose containing
+/// block is a grid container (not a grid item itself) takes its grid area
+/// as containing block; an `auto` end line is the padding edge, so
+/// `grid-area: 1/1` runs from line 1 to it (Chrome 154, WPT
+/// `abspos/positioned-grid-descendant-containing-block-009…015`).
+#[test]
+fn abspos_grid_descendants_use_their_grid_area() {
+    let html = "<!doctype html><style>body{margin:0}.g{position:relative;display:grid;width:200px;height:200px;\
+        grid-template-columns:100px 100px;grid-template-rows:100px 100px}.a{position:absolute;background:green}</style>\
+        <div class=g style='padding:20px'><div style='grid-area:1/1'><div id=a class=a style='grid-area:1/1;width:50%;height:50%'></div></div></div>\
+        <div class=g><div style='grid-area:1/1'><div id=b class=a style='grid-column:1/3;grid-row:1/2;width:50%;height:100%'></div></div></div>\
+        <div class=g><div style='grid-area:1/1'><div id=c class=a style='grid-column:2;grid-row:1/3;top:0;left:0;width:100%;height:50%'></div></div></div>\
+        <div class=g><div style='grid-area:2/2'><div id=d class=a style='width:50%;height:50%'></div></div></div>";
+    let want = [("a", [20.0, 20.0, 110.0, 110.0]), ("b", [0.0, 240.0, 100.0, 100.0]), ("c", [100.0, 440.0, 100.0, 100.0]),
+        ("d", [100.0, 740.0, 100.0, 100.0])];
+    let ids: Vec<&str> = want.iter().map(|(id, _)| *id).collect();
+    for ((id, got), (_, want)) in grid_test_rects(html, &ids).into_iter().zip(want) {
+        assert!(got.iter().zip(want).all(|(a, b)| (a - b).abs() < 0.6), "{id}: {got:?} vs Chrome {want:?}");
+    }
+}
+
+/// Intrinsic column sizing with definite rows (css-grid-1 §6.6, §12.4):
+/// a `height: 100%` item in a 50px row resolves against the row, so its 2:1
+/// `height: 100%` canvas makes the column 100px; an orthogonal item
+/// stretched over a 100px row wraps its two 100px-tall spans into one
+/// 100px-wide column; and a `vertical-rl` grid's auto width includes an
+/// item's `margin-left: 50%` of its 100px inline size. `.5fr` takes half
+/// of the item it holds (§12.7.1). Chrome 154 (WPT `grid-items/grid-item-
+/// inline-contribution-001`, `grid-size-with-orthogonal-child-002`,
+/// `grid-items-percentage-margins-vertical-rl-001`).
+#[test]
+fn intrinsic_columns_use_definite_rows_and_fractional_flex() {
+    let html = "<!doctype html><style>body{margin:0}.g{display:inline-grid;vertical-align:top;margin-right:10px}</style>\
+        <div class=g id=g1 style='grid-template-columns:minmax(0,.5fr);grid-template-rows:minmax(0,.5fr)'>\
+        <div style='width:200px;height:200px'></div></div>\
+        <div class=g id=g2 style='height:100px;grid-template-rows:50px'><div id=i2 style='height:100%'>\
+        <canvas width=20 height=10 style='height:100%;display:block'></canvas></div></div>\
+        <div class=g id=g3 style='grid-template-rows:100px'><div style='writing-mode:vertical-lr'>\
+        <span style='display:inline-block;inline-size:100px;block-size:50px'></span>\
+        <span style='display:inline-block;inline-size:100px;block-size:50px'></span></div></div>\
+        <div class=g id=g4 style='writing-mode:vertical-rl;grid-template-columns:100px;height:500px;justify-items:start'>\
+        <div id=i4 style='margin-left:50%;width:10px;height:10px'></div><div id=j4 style='width:10px;height:100%'></div></div>";
+    let rects = grid_test_rects(html, &["g1", "g2", "i2", "g3", "g4", "i4", "j4"]);
+    let size = |i: usize| [rects[i].1[2], rects[i].1[3]];
+    assert_eq!(size(0), [100.0, 100.0], "g1");
+    assert_eq!(size(1), [100.0, 100.0], "g2");
+    assert_eq!(size(2), [100.0, 50.0], "i2");
+    assert_eq!(size(3), [100.0, 100.0], "g3");
+    assert_eq!(size(4), [70.0, 500.0], "g4");
+    let g4x = rects[4].1[0];
+    assert_eq!((rects[5].1[0] - g4x, rects[6].1[0] - g4x), (60.0, 0.0), "vertical-rl item offsets");
+}
+
+/// `grid-template-areas` only names lines: an inline grid whose items are all
+/// auto-placed is as wide as its four 50px columns (Chrome 154: 200px).
+#[test]
+fn template_areas_with_auto_placed_items_keep_the_track_width() {
+    let html = "<!doctype html><style>body{margin:0}.g{display:inline-grid;vertical-align:top;grid-auto-rows:50px;\
+        grid-template-columns:[col] 50px [col] 50px [col] 50px [col] 50px;grid-template-areas:'A . . .'}</style>\
+        <div class=g id=g><div></div><div></div><div></div><div></div><div id=e style='grid-column:col'></div></div>";
+    let rects = grid_test_rects(html, &["g", "e"]);
+    assert_eq!([rects[0].1[2], rects[0].1[3]], [200.0, 100.0], "grid");
+    assert_eq!([rects[1].1[0], rects[1].1[1], rects[1].1[2]], [0.0, 50.0, 50.0], "item on the first `col` line");
+}
+
+/// css-grid-1 §12.1 step 3: an item whose column contribution depends on
+/// the row size (a `height: 100%` item holding a square `height: 100%`
+/// canvas) is measured again once the rows are sized: the 100px row from
+/// the other column makes its column 100px (Chrome 154, WPT
+/// `grid-items/grid-item-inline-contribution-002`).
+#[test]
+fn columns_are_resolved_again_against_the_sized_rows() {
+    let html = "<!doctype html><style>body{margin:0}</style>\
+        <div style='display:grid;width:0;grid-template:auto / auto auto'>\
+        <div id=a style='height:100%'><canvas id=c width=10 height=10 style='height:100%'></canvas></div>\
+        <div id=b><div style='height:100px'></div></div></div>";
+    let rects = grid_test_rects(html, &["a", "c", "b"]);
+    assert_eq!(rects[0].1, [0.0, 0.0, 100.0, 100.0], "item");
+    assert_eq!([rects[1].1[2], rects[1].1[3]], [100.0, 100.0], "canvas");
+    assert_eq!(rects[2].1[0], 100.0, "second column");
+}
+
+/// css-align-3 §6.1: `stretch` (and `normal`) leave an item with an auto
+/// margin in that axis unstretched: it is fit-content (or, replaced, sized
+/// through its ratio) and the auto margins take the free space (Chrome 154,
+/// WPT `alignment/replaced-alignment-with-aspect-ratio-006/007`).
+#[test]
+fn auto_margins_disable_grid_item_stretch() {
+    let html = "<!doctype html><style>body{margin:0}.g{display:grid;grid-template:100px / 300px;width:300px;\
+        margin-bottom:10px}.c{width:20px;height:10px}</style>\
+        <div class=g><div id=a style='margin-left:auto'><div class=c></div></div></div>\
+        <div class=g><div id=b style='margin-top:auto'><div class=c></div></div></div>\
+        <div class=g><div id=c style='justify-self:stretch;margin-right:auto;align-self:stretch'><div class=c></div></div></div>\
+        <div class=g><canvas id=d width=50 height=50 style='align-self:stretch;justify-self:stretch;margin-right:auto'></canvas></div>\
+        <div class=g><canvas id=e width=50 height=50 style='align-self:stretch;justify-self:stretch;margin-bottom:auto'></canvas></div>\
+        <div class=g><div id=f style='margin:auto'><div class=c></div></div></div>";
+    let want = [("a", [280.0, 0.0, 20.0, 100.0]), ("b", [0.0, 200.0, 300.0, 10.0]), ("c", [0.0, 220.0, 20.0, 100.0]),
+        ("d", [0.0, 330.0, 100.0, 100.0]), ("e", [0.0, 440.0, 300.0, 300.0]), ("f", [140.0, 595.0, 20.0, 10.0])];
+    let ids: Vec<&str> = want.iter().map(|(id, _)| *id).collect();
+    for ((id, got), (_, want)) in grid_test_rects(html, &ids).into_iter().zip(want) {
+        assert!(got.iter().zip(want).all(|(a, b)| (a - b).abs() < 0.6), "{id}: {got:?} vs Chrome {want:?}");
+    }
+}
+
+/// css-grid-1 §7.2.1: while a shrink-to-fit grid's width depends on its
+/// tracks, a percentage column counts as `auto`; it then resolves against
+/// the resulting width (Chrome 154: 100px grid, columns 40/20/40).
+#[test]
+fn percentage_columns_count_as_auto_in_the_intrinsic_width() {
+    let html = "<!doctype html><style>body{margin:0}.grid{display:grid;float:left;grid-template-columns:auto 20% auto}\
+        .grid>div{height:10px}</style><div class=grid id=g><div id=a style='width:20px'></div>\
+        <div id=b style='width:20px;grid-column:3'></div><div id=c style='width:60px;grid-column:2'></div></div>";
+    let want = [("g", [0.0, 0.0, 100.0, 20.0]), ("a", [0.0, 0.0, 20.0, 10.0]),
+        ("b", [60.0, 0.0, 20.0, 10.0]), ("c", [40.0, 10.0, 60.0, 10.0])];
+    let ids: Vec<&str> = want.iter().map(|(id, _)| *id).collect();
+    for ((id, got), (_, want)) in grid_test_rects(html, &ids).into_iter().zip(want) {
+        assert!(got.iter().zip(want).all(|(a, b)| (a - b).abs() < 0.6), "{id}: {got:?} vs Chrome {want:?}");
+    }
+}
+
+/// css-grid-1 §7.1: template areas extend the explicit grid, so negative
+/// lines count from the areas' end, for grid items and positioned
+/// descendants alike (Chrome 154; WPT `subgrid/abs-pos-001`).
+#[test]
+fn template_areas_extend_the_explicit_grid_for_negative_lines() {
+    let html = "<!doctype html><style>body{margin:0}.g{display:grid;grid:auto / repeat(3,30px);\
+        grid-template-areas:'. . . . .';grid-auto-columns:100px;width:500px;position:relative;place-content:start}</style>\
+        <div class=g><div id=a style='grid-column:2/-1;height:10px'></div></div>\
+        <div class=g><div><i id=b style='position:absolute;left:0;right:0;grid-column:2/-1;height:10px'></i></div></div>";
+    let want = [("a", [30.0, 0.0, 260.0, 10.0]), ("b", [30.0, 10.0, 260.0, 10.0])];
+    let ids: Vec<&str> = want.iter().map(|(id, _)| *id).collect();
+    for ((id, got), (_, want)) in grid_test_rects(html, &ids).into_iter().zip(want) {
+        assert!(got.iter().zip(want).all(|(a, b)| (a - b).abs() < 0.6), "{id}: {got:?} vs Chrome {want:?}");
+    }
+}
+
+/// css-grid-1 §12.5: a span over `minmax(auto, 0)` tracks grows their base
+/// sizes by its minimum contribution (here its 100px of borders, with
+/// `min-width: 0`), not its max-content width (WPT `layout-algorithm/
+/// grid-intrinsic-track-sizes-min-size-001`; Chrome 154: 100px).
+#[test]
+fn spans_over_auto_minimum_tracks_size_the_intrinsic_width() {
+    let html = "<!doctype html><style>body{margin:0}</style><div id=g style='display:inline-grid;\
+        grid-template-columns:minmax(auto,0) minmax(auto,0);height:100px'><div id=t style='grid-column:1/span 2;\
+        border-inline:50px solid green;min-width:0'><div style='display:inline-block;width:100px;height:10px'></div></div></div>";
+    assert_grid_sizes(html, &[("g", [100.0, 100.0]), ("t", [100.0, 100.0])]);
+}
+
+/// css-position-3 §4.1: with both horizontal insets `auto`, an abspos box
+/// shrinks into the space from its static position to the containing
+/// block's far edge, also when that position lies before its grid area
+/// (WPT `abspos/descendant-static-position-003`; Chrome 154).
+#[test]
+fn auto_inset_abspos_shrinks_from_its_static_position() {
+    let html = "<!doctype html><style>body{margin:0}.f{float:left;width:20px;height:40px}</style>\
+        <div style='position:relative;display:grid;grid:40px/10px 33px;width:100px;justify-content:end;padding-left:8px'>\
+        <div style='padding-left:3px'><div id=a style='position:absolute;grid-column:2/3'><div class=f></div><div class=f></div></div></div></div>\
+        <div style='position:relative;width:200px'><div style='padding-left:170px'><div id=b style='position:absolute'>\
+        <div class=f></div><div class=f></div></div></div></div>";
+    let want = [("a", [68.0, 0.0, 40.0, 40.0]), ("b", [170.0, 40.0, 30.0, 80.0])];
+    let ids: Vec<&str> = want.iter().map(|(id, _)| *id).collect();
+    for ((id, got), (_, want)) in grid_test_rects(html, &ids).into_iter().zip(want) {
+        assert!(got.iter().zip(want).all(|(a, b)| (a - b).abs() < 0.6), "{id}: {got:?} vs Chrome {want:?}");
+    }
+}
+
+/// css-grid-1 §7.1, §9.1: a grid with no tracks still has line 1 in each
+/// axis, at its content box's start, which abspos items can name (WPT
+/// `abspos/positioned-grid-items-022`; Chrome 154).
+#[test]
+fn abspos_items_find_line_one_of_a_trackless_grid() {
+    let html = "<!doctype html><style>body{margin:0}#g{display:grid;width:100px;height:100px;position:relative;padding:5px}\
+        #g>div{position:absolute;inset:0;width:100%;height:100%}</style>\
+        <div id=g><div id=a style='grid-area:1/1/auto/auto'></div><div id=b style='grid-area:auto/auto/1/1'></div></div>";
+    let want = [("a", [5.0, 5.0, 105.0, 105.0]), ("b", [0.0, 0.0, 5.0, 5.0])];
+    let ids: Vec<&str> = want.iter().map(|(id, _)| *id).collect();
+    for ((id, got), (_, want)) in grid_test_rects(html, &ids).into_iter().zip(want) {
+        assert!(got.iter().zip(want).all(|(a, b)| (a - b).abs() < 0.6), "{id}: {got:?} vs Chrome {want:?}");
+    }
+}
+
+/// css-grid-1 §7.2.3.2 with css-sizing-4 §5.1: an auto-width grid counts
+/// its `auto-fill` columns against the block-axis limits carried over by
+/// `aspect-ratio` (WPT `grid-definition/grid-auto-repeat-aspect-ratio-001`;
+/// Chrome 154: 100px square).
+#[test]
+fn auto_repeat_columns_count_against_ratio_transferred_limits() {
+    let html = "<!doctype html><div id=g style='display:inline-grid;aspect-ratio:1/1;min-height:60px;\
+        grid-template-columns:repeat(auto-fill,50px)'></div>";
+    assert_grid_sizes(html, &[("g", [100.0, 100.0])]);
+}
+
+/// CSS 2.1 §11.1.1 / css-overflow-3 §3.3: `body { overflow: hidden }`
+/// propagates to the viewport, so the body's used overflow is `visible`: it
+/// is no BFC, and a child's top margin collapses through it.
+#[test]
+fn propagated_body_overflow_is_not_a_formatting_context() {
+    for (html_style, body_bfc) in [("", false), ("html{overflow:auto}", true)] {
+        let source = format!("<!doctype html><style>{html_style}body{{overflow:hidden;margin:0}}\
+            #c{{margin-top:20px;height:10px}}</style><div id=c></div>");
+        let doc = parse_and_layout(&source, 400.0);
+        let body = crate::dom::query_selector(&doc.root, "body").unwrap();
+        let child = crate::dom::query_selector(&doc.root, "#c").unwrap();
+        assert_eq!(body.layout.overflow_to_viewport, !body_bfc, "{html_style}");
+        assert_eq!(body.used_overflow().1 == Overflow::Visible, !body_bfc, "{html_style}");
+        let expected_body_y = if body_bfc { 0.0 } else { 20.0 };
+        assert_eq!((body.layout.border_rect.y, child.layout.border_rect.y), (expected_body_y, 20.0),
+            "{html_style}");
+    }
+}
+
+/// css-grid-2 §9: a subgrid's line-name list takes integer and `auto-fill`
+/// repeats. `auto-fill` repeats as often as the fixed name sets leave room
+/// for in the span's lines; names past the last line are ignored (the
+/// expected names are the comments in WPT `subgrid/repeat-auto-fill-001`).
+#[test]
+fn subgrid_line_name_repeats_fill_the_span() {
+    for (list, expected) in [
+        ("repeat(auto-fill, [y]) [z] [z] [z] [z] [z]", "z z z z z"),
+        ("[x] [x] repeat(auto-fill, [y]) [z] [z] [z]", "x x z z z"),
+        ("[x] [x] [x] [x] [x] repeat(auto-fill, [y]) [z] [z]", "x x x x x"),
+        ("repeat(auto-fill, [y]) [z] [z] [z] [z]", "y z z z z"),
+        ("[x] [x] repeat(auto-fill, [y]) [z]", "x x y y z"),
+        ("[x] repeat(auto-fill, [y]) [z]", "x y y y z"),
+        ("repeat(auto-fill, [y])", "y y y y y"),
+        ("[x] repeat(auto-fill, [y]) repeat(100, [z])", "x z z z z"),
+        ("repeat(100, [x]) repeat(auto-fill, [y])", "x x x x x"),
+        ("repeat(2, [x] [y]) [z]", "x y x y z"),
+    ] {
+        let source = format!("<!doctype html><style>body{{margin:0}}\
+            #g{{display:grid;grid-auto-columns:15px}}\
+            #s{{display:grid;grid-column:3 / span 4;grid-template-columns:subgrid {list}}}</style>\
+            <div id=g><div id=s></div></div>");
+        let doc = parse_and_layout(&source, 400.0);
+        let s = crate::dom::query_selector(&doc.root, "#s").unwrap();
+        assert!(s.style.layout.subgrid_columns, "{list}");
+        let names = crate::layout::grid::subgrid_axis_line_names_for_test(&s.style, 0, 4);
+        let actual = (0..5).map(|line| {
+            let mut at: Vec<&str> = names.iter().filter(|(_, lines)| lines.contains(&line))
+                .map(|(name, _)| name.as_str()).collect();
+            at.sort();
+            at.join(",")
+        }).collect::<Vec<_>>().join(" ");
+        assert_eq!(actual, expected, "{list}");
+    }
+    // An invalid repeat inside the list makes the declaration invalid.
+    for invalid in ["subgrid repeat(auto-fill, [a]) repeat(auto-fill, [b])", "subgrid repeat(2, 10px)",
+        "subgrid repeat(0, [a])"] {
+        assert!(crate::css::grid_parse::parse_track_list_checked(invalid).is_none(), "{invalid}");
+    }
+}
+
+/// css-grid-2 §9: the subgrid's own `column-gap` replaces the parent's
+/// inside it, each gutter stays centred on the parent's, and the edge
+/// tracks lose the subgrid's margin, border and padding (WPT
+/// `subgrid/grid-gap-*`).
+#[test]
+fn subgrid_columns_use_their_own_gap_and_edges() {
+    let source = "<!doctype html><style>body{margin:0}\
+        #g{display:grid;grid-template-columns:100px 100px 100px;column-gap:20px;width:340px}\
+        #s{display:grid;grid-column:1 / 4;grid-template-columns:subgrid;column-gap:10px;padding:0 5px;height:10px}\
+        #s>div{height:10px}</style>\
+        <div id=g><div id=s><div id=a></div><div id=b></div><div id=c></div></div></div>";
+    let doc = parse_and_layout(source, 400.0);
+    let rect = |id: &str| crate::dom::query_selector(&doc.root, id).unwrap().layout.border_rect;
+    // Parent columns sit at 0, 120 and 240. Gutters are 10px, centred on the
+    // parent's (110..120 becomes 115..125 minus 5 on each side).
+    assert_eq!((rect("#a").x, rect("#a").w), (5.0, 100.0));
+    assert_eq!((rect("#b").x, rect("#b").w), (115.0, 110.0));
+    assert_eq!((rect("#c").x, rect("#c").w), (235.0, 100.0));
+}
+
+/// css-grid-2 §9: a column subgrid's items size the parent's columns, with
+/// the subgrid's padding as extra margin on its edge items and half the gap
+/// difference on items beside an inner gutter. A nested column subgrid
+/// shares the same tracks and passes its items up.
+#[test]
+fn column_subgrid_items_size_the_parent_columns() {
+    let source = "<!doctype html><style>body{margin:0}\
+        #g{display:inline-grid;grid-template-columns:auto auto auto;column-gap:20px}\
+        #s{display:grid;grid-column:1 / 4;grid-template-columns:subgrid;column-gap:10px;padding:0 7px}\
+        #n{display:grid;grid-column:2 / 4;grid-template-columns:subgrid}\
+        i{display:block;height:10px}</style>\
+        <div id=g><div id=s><i id=a style='width:50px'></i>\
+        <div id=n><i id=b style='width:60px'></i><i id=c style='width:30px'></i></div></div></div>";
+    let doc = parse_and_layout(source, 800.0);
+    let rect = |id: &str| crate::dom::query_selector(&doc.root, id).unwrap().layout.border_rect;
+    // Column 1: 7 + 50 - 5 = 52. Column 2: 60 - 5 - 5 = 50. Column 3: 30 - 5 + 7 = 32.
+    assert_eq!(rect("#g").w, 52.0 + 50.0 + 32.0 + 40.0);
+    assert_eq!((rect("#a").x, rect("#a").w), (7.0, 50.0));
+    assert_eq!((rect("#b").x, rect("#b").w), (67.0, 60.0));
+    assert_eq!((rect("#c").x, rect("#c").w), (137.0, 30.0));
+}
+
+/// css-grid-2 §9: a row subgrid's columns are a standalone axis sized by
+/// the whole grid algorithm (WPT `subgrid/standalone-axis-size-001`), and
+/// a subgridded axis has no implicit tracks: an item past the span clamps
+/// into it.
+#[test]
+fn row_subgrid_sizes_its_standalone_columns_and_clamps_rows() {
+    let source = "<!doctype html><style>body{margin:0}\
+        #g{display:grid;grid-template-rows:40px 60px;grid-template-columns:200px}\
+        #s{display:grid;grid-row:1 / 3;grid-template-rows:subgrid;width:min-content;\
+            grid-template-columns:auto auto;align-items:start;justify-self:start}\
+        i{display:block;height:10px}</style>\
+        <div id=g><div id=s><i id=a style='width:30px'></i><i id=b style='width:50px'></i>\
+        <i id=c style='width:20px;grid-column:1;grid-row:5'></i></div></div>";
+    let doc = parse_and_layout(source, 400.0);
+    let rect = |id: &str| crate::dom::query_selector(&doc.root, id).unwrap().layout.border_rect;
+    assert_eq!((rect("#s").w, rect("#s").h), (80.0, 100.0));
+    assert_eq!((rect("#a").x, rect("#b").x), (0.0, 30.0));
+    // `grid-row: 5` clamps to the last of the two subgridded rows.
+    assert_eq!((rect("#c").x, rect("#c").y), (0.0, 40.0));
+}
+
+/// css-grid-2 §9.1: a grid item forced to establish an independent
+/// formatting context (layout containment here) is no subgrid; its
+/// `subgrid` rows behave as `none` (WPT `subgrid/independent-formatting-context`).
+#[test]
+fn contained_grid_items_are_not_subgrids() {
+    let source = "<!doctype html><style>body{margin:0}\
+        #g{display:grid;grid-template-rows:30px 70px;width:100px}\
+        #s{display:grid;grid-template-rows:subgrid;grid-row:1 / 3;height:100px;align-content:start}\
+        #f{grid-row:2;height:10px}</style>\
+        <div id=g><div id=s style='contain:layout'><div id=f></div></div></div>";
+    let doc = parse_and_layout(source, 400.0);
+    let f = crate::dom::query_selector(&doc.root, "#f").unwrap().layout.border_rect;
+    // As a subgrid, row 2 would start at the parent's 30px; as a plain grid
+    // its implicit rows pack at the top and the empty first one is 0px.
+    assert_eq!(f.y, 0.0);
+    let s = crate::dom::query_selector(&doc.root, "#s").unwrap();
+    assert!(!s.style.layout.subgrid_rows);
+}
+
+/// css-grid-2 §9: a subgrid gap wider than the parent's leaves a negative
+/// share for a 0px parent track; the item beside that gutter still sits
+/// half the gap difference past the parent's line (WPT `subgrid/grid-gap-010`).
+#[test]
+fn subgrid_gap_wider_than_an_empty_parent_track_keeps_line_positions() {
+    let source = "<!doctype html><style>body{margin:0}</style>\
+        <div id=g style='display:grid;grid-template-columns:auto 200px;width:200px'>\
+        <div id=s style='display:grid;grid-template-columns:subgrid;gap:100px;grid-column:span 2'>\
+        <div id=i style='width:100px;height:100px;grid-column:2'></div></div></div>";
+    let doc = parse_and_layout(source, 400.0);
+    let rect = |id: &str| crate::dom::query_selector(&doc.root, id).unwrap().layout.border_rect;
+    assert_eq!((rect("#s").x, rect("#s").w, rect("#i").x), (0.0, 200.0, 50.0));
+}
+
+/// css-position-3 §3.1 with css-grid-1 §9: a relatively positioned grid
+/// item's percentage insets resolve against its grid area, whose height is
+/// definite: `top: 50%` in a 40px row moves it 20px, not half the width.
+#[test]
+fn relative_grid_item_percentage_top_uses_the_area_height() {
+    let source = "<!doctype html><style>body{margin:0}</style>\
+        <div style='display:grid;grid-template-columns:200px 100px;grid-template-rows:40px'>\
+        <div id=a style='position:relative;top:50%;left:10%;height:10px'></div></div>";
+    let doc = parse_and_layout(source, 400.0);
+    let a = crate::dom::query_selector(&doc.root, "#a").unwrap().layout.border_rect;
+    assert_eq!((a.x, a.y), (20.0, 20.0));
+}
+
+/// css-grid-1 §11 note: a stretched grid item's height is definite, so a
+/// percentage height inside it resolves even when stretching leaves the
+/// item at its content height (WPT css-flexbox `dynamic-grid-flex-abspos`).
+#[test]
+fn stretched_grid_item_gives_percentage_children_a_definite_height() {
+    let source = "<!doctype html><style>body{margin:0}</style><div style='display:grid'>\
+        <div style='display:flex'><div style='height:20px;width:5px'></div>\
+        <div id=p style='height:50%;width:5px'></div></div></div>";
+    let doc = parse_and_layout(source, 400.0);
+    assert_eq!(crate::dom::query_selector(&doc.root, "#p").unwrap().layout.border_rect.h, 10.0);
+}
+
+/// css-grid-1 §11 note: a stretched grid item's height is definite, so a
+/// relatively positioned child's percentage `top` resolves against it (WPT
+/// css-grid `relative-grandchild`).
+#[test]
+fn stretched_grid_item_resolves_percentage_top_of_relative_child() {
+    let source = "<!doctype html><style>body{margin:0}</style>\
+        <div style='display:grid;width:100px;height:100px'><div>\
+        <div id=r style='position:relative;height:100px;top:-50%'></div></div></div>";
+    let doc = parse_and_layout(source, 400.0);
+    assert_eq!(crate::dom::query_selector(&doc.root, "#r").unwrap().layout.border_rect.y, -50.0);
+}
+
+/// css-grid-1 §7.2.3.2, css-grid-2 §9: a subgrid inside a parent whose
+/// empty `auto-fit` rows collapsed inherits only the names of its own lines:
+/// the `[x y]` line of the collapsed track before it is not its start line
+/// (WPT `subgrid/parent-repeat-auto-fit-002`).
+#[test]
+fn subgrid_after_collapsed_auto_fit_tracks_keeps_its_own_line_names() {
+    let source = "<!doctype html><style>body{margin:0}\
+        #g{display:grid;width:50px;height:50px;grid-template-columns:repeat(auto-fit,10px);\
+        grid-template-rows:[x] 2px [x] repeat(auto-fit,[y] 10px) [z] 1px [z]}\
+        #s{display:grid;grid:subgrid/subgrid;grid-column:1/-1;grid-row:3/span 4}</style>\
+        <div id=g><div id=s><div id=a style='grid-row:y 2'></div><div id=b style='grid-row:x'></div></div></div>";
+    let doc = parse_and_layout(source, 400.0);
+    let rect = |id: &str| crate::dom::query_selector(&doc.root, id).unwrap().layout.border_rect;
+    // Rows: 2px, the collapsed y track, y 10px ×3 (the subgrid's first
+    // three), 1px. `y 2` is the subgrid's second line; `x` names no line of
+    // the subgrid, so it clamps to the last track.
+    assert_eq!((rect("#s").y, rect("#s").h), (2.0, 31.0));
+    assert_eq!((rect("#a").x, rect("#a").y, rect("#a").h), (0.0, 12.0, 10.0));
+    assert_eq!((rect("#b").x, rect("#b").y, rect("#b").h), (0.0, 32.0, 1.0));
+}
+
+/// css-grid-2 §9: definite lines past a subgridded axis clamp into it
+/// before auto-placement, so a later column-locked item does not overlap a
+/// clamped one (WPT `subgrid/repeat-auto-fill-001`, `placement-implicit-001`).
+#[test]
+fn subgrid_clamps_definite_lines_before_auto_placement() {
+    let source = "<!doctype html><style>body{margin:0}\
+        #g{display:inline-grid;grid-auto-columns:15px}\
+        #s{display:grid;grid-template-columns:subgrid;grid-column:1/span 4;grid-auto-rows:8px}</style>\
+        <div id=g><div id=s><div id=a style='grid-column:6'></div><div id=b style='grid-column:4'></div></div></div>";
+    let doc = parse_and_layout(source, 400.0);
+    let rect = |id: &str| crate::dom::query_selector(&doc.root, id).unwrap().layout.border_rect;
+    // Relative to the inline grid, whose line position follows its first
+    // item's synthesized baseline (css-grid-1 §10.10).
+    let top = rect("#g").y;
+    assert_eq!((rect("#a").x, rect("#a").y - top), (45.0, 0.0));
+    assert_eq!((rect("#b").x, rect("#b").y - top), (45.0, 8.0));
+}
+
+/// css-sizing-3 §5.1: a `width: min-content` grid item contributes its
+/// min-content width to a max-content column (WPT
+/// `subgrid/standalone-axis-size-005`). css-grid-1 §6.6: a percentage
+/// width caps the content-based minimum, resolved against zero while the
+/// column is sized (`standalone-axis-size-004`).
+#[test]
+fn keyword_and_percentage_widths_shape_grid_item_contributions() {
+    let source = "<!doctype html><style>body{margin:0}\
+        #g{display:grid;width:max-content;grid-template-columns:minmax(min-content,max-content)}\
+        #i{width:min-content;font-size:0}#i>b{display:inline-block;width:100px;height:50px}\
+        #h{display:inline-grid;grid-template:100px/minmax(auto,100px)}#p{width:100%}</style>\
+        <div id=g><div id=i><b></b><b></b></div></div>\
+        <div id=h><div id=p><div style='width:200px'></div></div></div>";
+    let doc = parse_and_layout(source, 800.0);
+    let rect = |id: &str| crate::dom::query_selector(&doc.root, id).unwrap().layout.border_rect;
+    assert_eq!((rect("#g").w, rect("#i").h), (100.0, 100.0));
+    assert_eq!((rect("#h").w, rect("#p").w), (100.0, 100.0));
+}
+
+/// css-grid-2 §9: a row subgrid contributes to the parent's rows through
+/// its items and edges only, not as one spanning item (WPT
+/// `subgrid/grid-gap-002`).
+#[test]
+fn row_subgrid_does_not_contribute_its_own_height() {
+    let source = "<!doctype html><style>body{margin:0}\
+        #g{display:grid;grid-template-rows:repeat(3,auto);place-content:start}\
+        #s{display:grid;grid:subgrid/auto;grid-row:1/span 3;row-gap:10px}\
+        #s>div{height:20px}</style>\
+        <div id=g><div id=s><div></div><div></div></div></div>";
+    let doc = parse_and_layout(source, 400.0);
+    let rect = |id: &str| crate::dom::query_selector(&doc.root, id).unwrap().layout.border_rect;
+    // Rows: 20 + 5 and 5 + 20 + 5 (items beside a gutter carry half the
+    // gap difference); the empty last row gets nothing.
+    assert_eq!(rect("#g").h, 55.0);
+}
+
+/// css-grid-2 §9: a subgrid whose direction differs from its parent's takes
+/// the parent's columns in reverse, with the line names reversed too (WPT
+/// `subgrid/line-names-012`, `repeat-auto-fill-004`).
+#[test]
+fn reversed_direction_subgrid_takes_columns_in_reverse() {
+    let source = "<!doctype html><style>body{margin:0}\
+        #g{display:grid;grid-template-columns:[p] 10px 20px 30px;width:60px}\
+        #s{display:grid;grid-template-columns:subgrid;grid-column:1/4;direction:rtl}</style>\
+        <div id=g><div id=s><div id=a style='height:5px'></div><div id=b style='grid-column:p;height:5px'></div></div></div>";
+    let doc = parse_and_layout(source, 400.0);
+    let rect = |id: &str| crate::dom::query_selector(&doc.root, id).unwrap().layout.border_rect;
+    // Subgrid column 1 is the parent's right 30px column; parent line `p`
+    // (its left edge) is the subgrid's last line, so `p` starts there and
+    // clamps into the last (leftmost, 10px) track.
+    assert_eq!((rect("#a").x, rect("#a").w), (30.0, 30.0));
+    assert_eq!((rect("#b").x, rect("#b").w), (0.0, 10.0));
+}
+
+/// css-grid-1 §8.5 step 2 inside a row subgrid: an item locked to the
+/// subgrid's second row contributes to the parent's second row (WPT
+/// `subgrid/overflow-hidden-does-not-prohibit-subgrid`).
+#[test]
+fn row_subgrid_row_locked_item_sizes_its_own_row() {
+    let source = "<!doctype html><style>body{margin:0}\
+        #g{display:grid;width:200px;grid-template:auto auto/100px 100px}\
+        #s{grid-row:span 2;grid-column:2;display:grid;grid-template-rows:subgrid;overflow:hidden}\
+        #i{width:50px;height:50px;grid-row:2}</style>\
+        <div id=g><div id=s><div id=i></div></div></div>";
+    let doc = parse_and_layout(source, 400.0);
+    let rect = |id: &str| crate::dom::query_selector(&doc.root, id).unwrap().layout.border_rect;
+    assert_eq!((rect("#g").h, rect("#s").h, rect("#i").y), (50.0, 50.0, 0.0));
+}
+
+/// css-grid-2 §9: baseline-aligned items of a row subgrid share the
+/// parent's baseline groups (WPT `subgrid/subgrid-baseline-*`): a small
+/// parent item moves down to the large subgrid item's baseline.
+#[test]
+fn row_subgrid_items_share_the_parent_row_baseline() {
+    let source = "<!doctype html><style>body{margin:0}\
+        #g{display:grid;grid:auto auto/auto auto;place-items:baseline start}\
+        #s{display:grid;grid:subgrid/auto;grid-row:1/span 2;grid-column:2;place-items:inherit}\
+        #y{grid-area:2/1;font-size:10px;line-height:1}#x{grid-row:2;font-size:40px;line-height:1}</style>\
+        <div id=g><div id=y>a</div><div id=s><div id=x>a</div></div></div>";
+    let doc = parse_and_layout(source, 400.0);
+    let rect = |id: &str| crate::dom::query_selector(&doc.root, id).unwrap().layout.border_rect;
+    let (x, y) = (rect("#x"), rect("#y"));
+    // Both bottoms sit near the shared baseline: `#y` is pushed down by
+    // about 3/4 of the 30px ascent difference.
+    assert!(y.y > x.y + 15.0, "x {x:?} y {y:?}");
+    assert!((y.y + y.h - (x.y + x.h)).abs() < 8.0, "x {x:?} y {y:?}");
+}
+
+/// css-grid-1 §8.5 in the intrinsic column pass: a row-locked item with an
+/// auto column (step 2) and a column-locked item spanning two auto rows both
+/// size an inline grid's columns (WPT
+/// `subgrid/overflow-hidden-does-not-prohibit-subgrid`).
+#[test]
+fn intrinsic_columns_place_row_locked_and_row_spanning_items() {
+    let source = "<!doctype html><style>body{margin:0}\
+        .g{display:inline-grid;grid-template:auto auto/auto auto}.g>div{width:50px;height:50px}</style>\
+        <div class=g id=a><div style='grid-row:1'></div><div style='grid-row:span 2;grid-column:2'></div></div><br>\
+        <div class=g id=c><div style='grid-row:1'></div><div style='grid-column:2'></div></div>";
+    let doc = parse_and_layout(source, 800.0);
+    let rect = |id: &str| crate::dom::query_selector(&doc.root, id).unwrap().layout.border_rect;
+    assert_eq!(rect("#a").w, 100.0);
+    assert_eq!(rect("#c").w, 100.0);
+}
+
+/// css-align-3 §8.3, css-grid-2 §9: a row subgrid's percentage `row-gap`
+/// refers to its content height, the span of its parent rows, not its
+/// width (WPT `subgrid/grid-gap-003`; Chrome 154: `10%` of 100px is 10px,
+/// half of it taken from each track beside a gutter).
+#[test]
+fn row_subgrid_percentage_gap_uses_its_height() {
+    let source = "<!doctype html><style>body{margin:0}\
+        #g{display:grid;grid-template-rows:20px 30px 50px;grid-template-columns:100px}\
+        #s{display:grid;grid-row:1/4;grid-template-rows:subgrid;row-gap:10%;width:200px}</style>\
+        <div id=g><div id=s><div id=a></div><div id=b></div><div id=c></div></div></div>";
+    let doc = parse_and_layout(source, 400.0);
+    let rect = |id: &str| crate::dom::query_selector(&doc.root, id).unwrap().layout.border_rect;
+    assert_eq!([rect("#a").y, rect("#a").h, rect("#b").y, rect("#b").h, rect("#c").y, rect("#c").h],
+        [0.0, 15.0, 25.0, 20.0, 55.0, 45.0]);
+}
+
+
+/// css-grid-1 §9.1: an absolutely positioned descendant of a subgrid whose
+/// containing block is an ancestor grid takes that grid's lines; names that
+/// only the subgrid has are unknown there, so the box spans the padding box
+/// and its `auto` block insets keep its static position inside the subgrid
+/// (WPT `subgrid/line-names-007`; Chrome 154).
+#[test]
+fn abspos_in_subgrid_resolves_against_the_ancestor_grid_with_static_block_position() {
+    let source = "<!doctype html><style>body{margin:0;font:12px/1 monospace}\
+        .g{position:relative;display:grid;grid:10px/repeat(10,30px);grid-auto-rows:20px;border:1px solid;padding:1px 2px}\
+        .s{display:grid;grid-column:2/span 2;grid:auto/subgrid;padding:4px 33px 1px 10px;border:3px solid}\
+        x{position:absolute;left:0;right:0;height:5px}</style>\
+        <div class=g><n style='grid-row:1'></n><div class=s style=\"grid-template-areas:'. a a a a'\"><x id=x1 style='grid-column:a-end -1'></x></div></div>\
+        <div class=g><n style='grid-row:1'></n><div class=s style='grid-template-columns:subgrid [a]'><x id=x2 style='grid-column:a -1'></x></div></div>\
+        <div class=g><n style='grid-row:1'></n><div class=s><x id=x3></x></div></div>";
+    let doc = parse_and_layout(source, 1280.0);
+    let rect = |id: &str| crate::dom::query_selector(&doc.root, id).unwrap().layout.border_rect;
+    for (id, y) in [("#x1", 9.0), ("#x2", 23.0), ("#x3", 37.0)] {
+        let r = rect(id);
+        assert_eq!([r.x, r.y, r.w], [1.0, y, 1278.0], "{id}");
+    }
+}
+
+/// css-grid-1 §9.1, css-grid-2 §9: absolutely positioned children of a
+/// relatively positioned subgrid take their area from the subgrid's own
+/// lines, at its final position, and the subgrid still spans its parent
+/// columns when an edge is wider than its track (WPT `subgrid/abs-pos-002`,
+/// whose reference puts line 3 at 57px from the padding edge; Chrome 154
+/// gives 57.75 and a 47.75px area for 3/5, so the WPT reference is followed).
+#[test]
+fn abspos_children_of_a_relative_subgrid_use_its_lines() {
+    let source = "<!doctype html><style>body{margin:0}\
+        .g{display:grid;grid:repeat(2,auto)/repeat(10,30px);border:1px solid;padding:1px 2px}\
+        .s{position:relative;display:grid;grid:auto/subgrid;grid-column:2/span 8;grid-row:2;\
+        padding:4px 33px 1px 10px;border:3px solid;min-height:12px}\
+        x{position:absolute;top:0;bottom:0;left:0;right:0}</style>\
+        <div class=g><i style='grid-row:1;height:10px'></i><div class=s id=s1><x id=x1 style='grid-column:3/5'></x></div></div>\
+        <div class=g><i style='grid-row:1;height:10px'></i><div class=s id=s2><x id=x2 style='grid-column:auto/3'></x></div></div>";
+    let doc = parse_and_layout(source, 800.0);
+    let rect = |id: &str| crate::dom::query_selector(&doc.root, id).unwrap().layout.border_rect;
+    for (id, want) in [("#s1", [33.0, 12.0, 240.0, 23.0]), ("#x1", [93.0, 15.0, 60.0, 17.0]),
+        ("#s2", [33.0, 49.0, 240.0, 23.0]), ("#x2", [36.0, 52.0, 57.0, 17.0])] {
+        let r = rect(id);
+        assert!([r.x, r.y, r.w, r.h].iter().zip(want).all(|(a, b)| (a - b).abs() < 1.0), "{id}: {r:?} vs {want:?}");
+    }
+}
+
+/// css-grid-1 §7.2: a relative-length track (`1em`) is a fixed breadth, so a
+/// shrink-to-fit grid is its tracks and gaps wide, not its widest item, and
+/// an auto track grows for an auto-placed item spanning it (WPT
+/// `subgrid/grid-gap-004-ref`; Chrome 154: 176px and 190px).
+#[test]
+fn relative_length_tracks_and_auto_spans_size_an_inline_grid() {
+    let source = "<!doctype html><style>body{margin:0}</style>\
+        <div id=a style='display:inline-grid;font-size:16px;grid:100px 1em/100px 1em;gap:60px'><i style='grid-area:2/2'>c</i></div>\
+        <div id=b style='display:inline-grid;grid:100px auto/100px auto;gap:20px;border:3px solid'>\
+        <div style='grid-area:span 2/span 2;display:grid;font-size:24px;grid:100px 1em/100px 1em;gap:60px'><i style='grid-area:2/2'></i></div></div>";
+    let doc = parse_and_layout(source, 800.0);
+    let width = |id: &str| crate::dom::query_selector(&doc.root, id).unwrap().layout.border_rect.w;
+    assert!((width("#a") - 176.0).abs() < 0.5, "a: {}", width("#a"));
+    assert!((width("#b") - 190.0).abs() < 0.5, "b: {}", width("#b"));
+}
+
+/// A placed item's percentage `max-height` cannot change its width, so the
+/// grid's intrinsic width still comes from its tracks: a 100px column gives a
+/// 100px flex item (WPT `grid-items/grid-item-overflow-auto-max-height-
+/// percentage`; Chrome 154).
+#[test]
+fn percentage_max_height_item_keeps_the_grid_intrinsic_width() {
+    let source = "<!doctype html><style>body{margin:0}</style><div style='display:flex'>\
+        <div id=g style='display:grid;grid-template-columns:100px;grid-template-rows:50px 1fr;overflow:hidden'>\
+        <div></div><div style='grid-row:2/3;overflow:auto;max-height:100%'><div style='height:400px'></div></div></div></div>";
+    let doc = parse_and_layout(source, 800.0);
+    let r = crate::dom::query_selector(&doc.root, "#g").unwrap().layout.border_rect;
+    assert!((r.w - 100.0).abs() < 0.5, "{r:?}");
+}
+
+/// css-grid-2 §9.3: a named area that only partly overlaps a subgrid gives
+/// it the area's implicit lines at its first and last lines (WPT
+/// `subgrid/line-names-005`).
+#[test]
+fn partly_overlapping_area_names_clamp_to_the_subgrid() {
+    let doc = parse_and_layout("<!doctype html><style>body{margin:0}</style>\
+        <div style='display:grid;grid-template-columns:repeat(10,50px);grid-template-areas:\"a a a a a a a a a a\"'>\
+        <div style='display:grid;grid-template-columns:subgrid;grid-column:6 / span 5;grid-row:2'>\
+        <div id=x style='grid-column:a'>x</div></div></div>", 800.0);
+    let x = crate::dom::query_selector(&doc.root, "#x").unwrap().layout.border_rect;
+    assert_eq!((x.x, x.w), (250.0, 250.0), "{x:?}");
+}
+
+/// A vertical-rl `overflow: scroll` subgrid starts its own (x) axis beside
+/// its vertical scrollbar, as a block scroller does (WPT
+/// `subgrid/scrollbar-gutter-001`).
+#[test]
+fn vertical_scroll_subgrid_keeps_items_clear_of_its_scrollbar() {
+    let doc = parse_and_layout("<!doctype html><style>body{margin:0}</style>\
+        <div style='display:inline-grid;inline-size:75px;writing-mode:vertical-rl'>\
+        <div id=s style='display:grid;grid:auto / subgrid;block-size:75px;overflow:scroll'>\
+        <div id=i style='inline-size:50px;block-size:50px'></div></div></div>", 800.0);
+    let s = crate::dom::query_selector(&doc.root, "#s").unwrap();
+    let i = crate::dom::query_selector(&doc.root, "#i").unwrap().layout.border_rect;
+    let right = s.layout.border_rect.right();
+    assert!(i.right() <= right - 1.0, "item under the bar: {i:?} in {:?}", s.layout.border_rect);
+}
+
+/// css-grid-1 §8.5 step 4, column flow: the cursor moves down the rows of
+/// the implicit grid, which the items placed in steps 1 and 2 extend, before
+/// it opens a new column. Only the explicit row tracks used to count, so a
+/// grid without a row template put every auto item in a new column; a
+/// vertical grid, laid out transposed, places its auto items the same way
+/// (WPT `alignment/self-baseline/grid-self-baseline-two-dimensional`:
+/// Chrome 154 fills row 4 of a vertical-lr grid left to right).
+#[test]
+fn column_flow_cursor_runs_down_the_rows_placed_items_opened() {
+    let doc = parse_and_layout("<!doctype html><style>body{margin:0}\
+        #g{display:grid;grid-auto-flow:column;grid-auto-columns:10px;grid-auto-rows:10px}\
+        #g>div{width:10px;height:10px}</style>\
+        <div id=g><div style='grid-column:1;grid-row:1'></div><div style='grid-column:1;grid-row:2'></div>\
+        <div style='grid-column:1;grid-row:3'></div><div id=a></div><div id=b></div><div id=c></div>\
+        <div id=d></div></div>\
+        <div id=v style='display:grid;writing-mode:vertical-lr;grid-auto-columns:10px;grid-auto-rows:10px'>\
+        <div style='grid-column:1;grid-row:1'></div><div style='grid-column:2;grid-row:1'></div>\
+        <div style='grid-column:3;grid-row:1'></div><div id=e></div><div id=f></div><div id=h></div>\
+        <div id=i></div></div>", 400.0);
+    let rect = |id: &str| crate::dom::query_selector(&doc.root, &format!("#{id}")).unwrap().layout.border_rect;
+    // Column 2 holds rows 1–3, then column 3 starts.
+    assert_eq!((rect("a").x, rect("a").y), (10.0, 0.0));
+    assert_eq!((rect("b").x, rect("b").y), (10.0, 10.0));
+    assert_eq!((rect("c").x, rect("c").y), (10.0, 20.0));
+    assert_eq!((rect("d").x, rect("d").y), (20.0, 0.0));
+    // The vertical grid's row flow runs down its logical columns (y) before
+    // opening a logical row (x): row 2 is filled top to bottom.
+    let top = rect("v").y;
+    assert_eq!((rect("e").x, rect("e").y - top), (10.0, 0.0));
+    assert_eq!((rect("f").x, rect("f").y - top), (10.0, 10.0));
+    assert_eq!((rect("h").x, rect("h").y - top), (10.0, 20.0));
+    assert_eq!((rect("i").x, rect("i").y - top), (20.0, 0.0));
+}
+
+/// css-grid-1 §7.2.3.2: with only a definite minimum, `auto-fill` repeats
+/// the fewest times that reach it. A shrink-to-fit inline or floated grid
+/// with `min-width: 60%` of a 100px block resolves that minimum against
+/// the block (WPT `grid-definition/grid-auto-repeat-dynamic-001`, Chrome
+/// 154: two 50px columns make a 100px grid, not one column in a 60px one).
+#[test]
+fn percentage_min_width_of_a_shrink_to_fit_grid_bounds_its_auto_repetitions() {
+    let doc = crate::tests::harness::parse_and_layout("<!doctype html><body style='margin:0'>\
+        <div style='width:100px'><div id=a style='display:inline-grid;min-width:60%;height:20px;\
+        grid-template-columns:repeat(auto-fill,50px)'></div></div>\
+        <div style='width:100px'><div id=b style='float:left;display:grid;min-width:60%;height:20px;\
+        grid-template-columns:repeat(auto-fill,50px)'></div></div>", 800.0);
+    for id in ["a", "b"] {
+        let r = find_by_id(&doc.root, id).unwrap().layout.border_rect;
+        assert!((r.w - 100.0).abs() < 0.5, "#{id}: {r:?}");
+    }
+}
+
+/// css-sizing-4 §5.1: an auto-height grid with `aspect-ratio` has the
+/// height its width transfers, so its `auto-fill` rows fit that height
+/// instead of reaching the `min-height` (WPT grid-lanes `track-sizing/
+/// auto-repeat/row-auto-repeat-003`; Chrome 154: a 1/1 inline grid 60px
+/// wide from `min-height: 60px` holds one 50px row and stays 60px tall).
+#[test]
+fn aspect_ratio_height_fits_the_auto_repeated_rows() {
+    let doc = crate::tests::harness::parse_and_layout("<!doctype html><body style='margin:0'>\
+        <div id=a style='display:inline-grid;aspect-ratio:1/1;min-height:60px;\
+        grid-template-rows:repeat(auto-fill,50px)'></div>", 800.0);
+    let r = find_by_id(&doc.root, "a").unwrap().layout.border_rect;
+    assert!((r.w - 60.0).abs() < 0.5 && (r.h - 60.0).abs() < 0.5, "{r:?}");
+}
+
+/// Under a min-content constraint, an item spanning a flexible track and a
+/// fixed one contributes only its minimum (zero for `min-width: auto`,
+/// css-grid-2 §6.6), so the `1fr` column stays empty and the grid is as
+/// wide as its 30px column; under max-content the fraction takes the rest
+/// (WPT `grid-flex-spanning-items-001`; Chrome 154: 50px and 320px wide
+/// with 10px borders).
+#[test]
+fn min_content_grid_ignores_a_spanning_items_contribution_across_a_flexible_track() {
+    let doc = crate::tests::harness::parse_and_layout("<!doctype html><body style='margin:0'>\
+        <div id=a style='display:grid;grid-template-columns:1fr 30px;border:10px solid;width:min-content'>\
+        <div style='grid-column:1/span 2'><div style='width:300px;height:50px'></div></div></div>\
+        <div id=b style='display:grid;grid-template-columns:1fr 30px;border:10px solid;width:max-content'>\
+        <div style='grid-column:1/span 2'><div style='width:300px;height:50px'></div></div></div>\
+        <div id=c style='display:grid;grid-template-columns:1fr 30px;border:10px solid;width:min-content'>\
+        <div style='grid-column:1/span 2'><div style='width:300px;height:50px'></div></div>\
+        <div style='width:100px'></div></div>", 800.0);
+    let widths: Vec<f32> = ["a", "b", "c"].iter().map(|id| find_by_id(&doc.root, id).unwrap().layout.border_rect.w).collect();
+    assert_eq!(widths.iter().map(|w| w.round()).collect::<Vec<_>>(), vec![50.0, 320.0, 150.0], "{widths:?}");
+}
+
+/// css-grid-2 §6.6: an automatic minimum in a row whose maximum is fixed clamps
+/// the item's content to that maximum but keeps its margins, padding and a
+/// specified height (WPT `grid-minimum-size-grid-items-022/023`, Chrome 154).
+#[test]
+fn fixed_maximum_rows_clamp_only_the_content_of_an_automatic_minimum() {
+    let doc = crate::tests::harness::parse_and_layout("<!doctype html><style>body{margin:0}\
+        .grid{display:grid;width:50px;height:50px;grid-template-columns:25px 25px;grid-template-rows:minmax(auto,0px)}\
+        </style>\
+        <div class=grid id=a><div style='height:10px'>X</div><div></div></div>\
+        <div class=grid id=c><div style='margin:5px 0'></div><div></div></div>\
+        <div class=grid id=e><div style='padding:5px 0;writing-mode:vertical-lr'></div><div></div></div>\
+        <div class=grid id=f><div style='font:10px/1 Ahem'>XXXXX</div><div></div></div>", 800.0);
+    let second = |id: &str| find_by_id(&doc.root, id).unwrap().children.last().unwrap().layout.border_rect.h.round();
+    assert_eq!(second("a"), 10.0, "a `height: 10px` item sizes the row");
+    assert_eq!(second("c"), 10.0, "5px margins stay in the minimum");
+    assert_eq!(second("e"), 10.0, "5px padding stays in the minimum");
+    assert_eq!(second("f"), 0.0, "a 10px line of text is clamped to the 0px maximum");
+}
+
+/// css-grid-2 §6.6: a span over columns whose maximums are all fixed clamps
+/// the content-based minimum to their sum with the gutters (WPT
+/// `grid-minimum-size-grid-items-024/025`).
+#[test]
+fn fixed_maximum_column_spans_clamp_the_automatic_minimum() {
+    let doc = crate::tests::harness::parse_and_layout("<!doctype html><style>body{margin:0}\
+        .grid{display:grid;width:50px;height:50px;font:10px/1 Ahem}</style>\
+        <div class=grid id=a style='grid-template-columns:minmax(auto,0px) minmax(auto,0px)'>\
+        <div style='grid-column:1/span 2'>XXXXXXXXXX</div></div>\
+        <div class=grid id=b style='grid-template-columns:minmax(auto,20px) minmax(auto,20px)'>\
+        <div style='grid-column:1/span 2'>XXXXXXXXXX</div></div>\
+        <div class=grid id=c style='grid-template-columns:minmax(auto,20px) minmax(auto,20px);column-gap:10px'>\
+        <div style='grid-column:1/span 2'>XXXXXXXXXX</div></div>", 800.0);
+    let item = |id: &str| find_by_id(&doc.root, id).unwrap().children[0].layout.border_rect.w.round();
+    assert_eq!(item("a"), 0.0);
+    assert_eq!(item("b"), 40.0);
+    assert_eq!(item("c"), 50.0, "the gutter joins the two 20px maximums");
+}
+
+/// css-grid-1 §12.1 step 3: a stretched `auto`-height item holding a
+/// `height: 100%` canvas changes its min-content contribution once the
+/// (auto) row is sized, so the columns are re-resolved once (WPT
+/// `grid-item-inline-contribution-003/005`: the canvas and its column are
+/// 100px, as in Chrome 154).
+#[test]
+fn stretched_items_with_percentage_height_canvases_re_resolve_the_columns() {
+    let doc = crate::tests::harness::parse_and_layout("<!doctype html><style>body{margin:0}</style>\
+        <div id=a style='display:grid;width:0;grid-template:auto / auto auto'>\
+        <div><canvas width=10 height=10 style='height:100%'></canvas></div><div><div style='height:100px'></div></div></div>\
+        <div id=b style='display:grid;width:0;grid-template:auto / auto auto'>\
+        <div style='grid-row:1 / 2'><canvas width=10 height=10 style='height:100%'></canvas></div>\
+        <div style='grid-row:1 / 2'><div style='height:100px'></div></div></div>", 800.0);
+    for id in ["a", "b"] {
+        let grid = find_by_id(&doc.root, id).unwrap();
+        let item = grid.children[0].layout.border_rect;
+        let canvas = grid.children[0].children[0].layout.border_rect;
+        assert_eq!((item.w, item.h), (100.0, 100.0), "{id}: {item:?}");
+        assert_eq!((canvas.w, canvas.h), (100.0, 100.0), "{id}: {canvas:?}");
+    }
+}
+
+/// css-grid-2 §6.6 with baseline shims: a `minmax(auto, <length>)` row
+/// clamps an item's automatic minimum to the length, but never below its
+/// edges plus its baseline shim (WPT `grid-minimum-contribution-baseline-
+/// shim`: 25px of padding and a 50px shim need 75px of a `minmax(auto,
+/// 0px)` row, 88px of a `minmax(auto, 88px)` one and 100px past that).
+#[test]
+fn baseline_shims_stay_outside_the_fixed_maximum_clamp_of_rows() {
+    let item = "<div class=item1></div><div class=item2></div><div class=area></div>";
+    let doc = crate::tests::harness::parse_and_layout(&format!("<!doctype html><style>body{{margin:0}}\
+        .grid{{display:grid;font-size:0;height:0;width:0;margin-bottom:125px;grid-template-columns:50px 50px;align-items:baseline}}\
+        .item1{{padding-top:25px}}.item2{{padding-bottom:25px}}\
+        .item1::before,.item2::before{{content:'';display:inline-block;width:25px;height:25px;vertical-align:bottom}}\
+        .item2::before{{vertical-align:top}}.grid{{position:relative}}\
+        .area{{position:absolute;left:0;right:0;top:0;bottom:0;grid-column:1 / 3;grid-row:1 / 2}}</style>\
+        <div class=grid id=a style='grid-template-rows:minmax(auto,0px)'>{item}</div>\
+        <div class=grid id=b style='grid-template-rows:minmax(auto,75px)'>{item}</div>\
+        <div class=grid id=c style='grid-template-rows:minmax(auto,88px)'>{item}</div>\
+        <div class=grid id=d style='grid-template-rows:minmax(auto,100px)'>{item}</div>\
+        <div class=grid id=e style='grid-template-rows:minmax(auto,150px)'>{item}</div>"), 800.0);
+    let row = |id: &str| {
+        let grid = find_by_id(&doc.root, id).unwrap();
+        let (a, b, area) = (grid.children[0].layout.border_rect, grid.children[1].layout.border_rect,
+            grid.children[2].layout.border_rect);
+        (a.y - grid.layout.border_rect.y, b.y - grid.layout.border_rect.y, area.h)
+    }; // (item 1 top, item 2 top, row height)
+    assert_eq!(row("a"), (0.0, 50.0, 75.0));
+    assert_eq!(row("b"), (0.0, 50.0, 75.0));
+    assert_eq!(row("c"), (0.0, 50.0, 88.0));
+    assert_eq!(row("d"), (0.0, 50.0, 100.0));
+    assert_eq!(row("e"), (0.0, 50.0, 100.0));
+}
+
+/// css-writing-modes-4 §7.3: a vertical grid's auto width is its block
+/// size, the rows' total, also when an item's percentage block size keeps
+/// the intrinsic pass from sizing it (WPT `grid-row-axis-self-baseline-
+/// synthesized-003`: a vertical-rl `100px 200px` grid is 300px wide with
+/// its first row at the right).
+#[test]
+fn vertical_grids_with_percentage_items_are_as_wide_as_their_rows() {
+    let doc = crate::tests::harness::parse_and_layout("<!doctype html><style>body{margin:0}\
+        .grid{display:grid;grid:100px 200px / 200px 100px;position:relative;writing-mode:vertical-rl}</style>\
+        <div class=grid id=a><div style='grid-column:1;grid-row:1;height:50%'></div></div>\
+        <div class=grid id=b><div style='grid-column:1;grid-row:1'></div></div>", 800.0);
+    for id in ["a", "b"] {
+        let grid = find_by_id(&doc.root, id).unwrap();
+        let item = grid.children[0].layout.border_rect;
+        assert_eq!((grid.layout.border_rect.w, grid.layout.border_rect.h), (300.0, 300.0), "{id}");
+        assert_eq!((item.x, item.w), (200.0, 100.0), "{id}: first row at the right: {item:?}");
+    }
+    let a = find_by_id(&doc.root, "a").unwrap().children[0].layout.border_rect;
+    assert_eq!(a.h, 100.0, "50% of the 200px column");
+}
+
+/// css-grid-2 §12.5: a baseline shim is part of an item's contributions,
+/// so it also raises the growth limit of a row whose minimum is fixed:
+/// `minmax(0px, auto)` rows hold their shifted items (WPT `grid-lanes-
+/// baseline-alignment-affects-intrinsic-size-002-ref`; Chrome 154: 40,
+/// 110, 50 and 70px rows).
+#[test]
+fn baseline_shims_raise_the_growth_limit_of_fixed_minimum_rows() {
+    let doc = crate::tests::harness::parse_and_layout("<!doctype html><style>body{margin:0}\
+        .g{display:grid;grid-template-columns:repeat(3,50px);width:200px;align-items:baseline;font-family:Ahem;line-height:1}\
+        .g > div{width:50px;font-size:20px}</style>\
+        <div class=g id=a style='grid-template-rows:minmax(0px,auto)'><div style='padding-top:20px'>É</div><div>É</div></div>\
+        <div class=g id=b style='grid-template-rows:minmax(0px,min-content)'>\
+        <div style='padding-top:20px;align-self:last baseline'>É<br>É<br>É</div><div style='padding-bottom:30px'>É</div>\
+        <div style='padding-bottom:30px;align-self:last baseline'>É</div></div>\
+        <div class=g id=c style='grid-template-rows:minmax(0px,auto)'><div style='margin-top:10px'>É</div>\
+        <div style='padding-bottom:20px'>É</div></div>\
+        <div class=g id=d style='grid-template-rows:minmax(0px,auto)'><div style='margin-top:20px;padding-top:10px'>É</div>\
+        <div style='margin-top:10px;padding-bottom:20px'>É</div></div>", 800.0);
+    let heights: Vec<f32> = ["a", "b", "c", "d"].iter()
+        .map(|id| find_by_id(&doc.root, id).unwrap().layout.border_rect.h).collect();
+    assert_eq!(heights, [40.0, 110.0, 50.0, 70.0]);
+}
+
+/// css-grid-2 §12.5: spanning baseline-aligned items add their shims to
+/// their contributions too (WPT `grid-lanes-baseline-alignment-affects-
+/// intrinsic-size-004-ref`: Ahem items of 36px and 24px ascents spanning two
+/// `minmax(0px, auto)` rows need 36 + 6 = 42px; Chrome 154 gives 41 with its
+/// Ahem rounding).
+#[test]
+fn spanning_baseline_items_add_their_shims_to_the_rows_they_span() {
+    let doc = crate::tests::harness::parse_and_layout("<!doctype html><style>body{margin:0}\
+        .g{display:grid;grid-template-columns:repeat(3,50px);grid-template-rows:minmax(0px,auto) minmax(0px,auto);\
+        width:200px;align-items:baseline;font-family:Ahem;line-height:1}.g > div{width:50px;grid-row:1 / span 2}</style>\
+        <div class=g id=a><div style='font-size:20px;padding-top:20px'>É</div><div style='font-size:30px'>É</div></div>",
+        800.0);
+    assert_eq!(find_by_id(&doc.root, "a").unwrap().layout.border_rect.h, 42.0);
 }

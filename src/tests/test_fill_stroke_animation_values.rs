@@ -9,12 +9,12 @@ fn sample(property: &str, from: &str, to: &str, t: f32) -> Declaration {
 #[test]
 fn fill_stroke_animation_values_requested_defaults_do_not_select_sources() {
     let mut style = ComputedStyle::default();
-    style.color = Color::rgb(12, 34, 56);
+    style.text.color = Color::rgb(12, 34, 56);
     let before = style.clone();
     let values = extract_animation_style_for(&style,
         |property| FILL_STROKE_ANIMATION_LONGHANDS.contains(&property));
     assert_eq!(values.len(), FILL_STROKE_ANIMATION_LONGHANDS.len());
-    assert_eq!(crate::css::parse_color(&values["fill-color"]), Some(style.color));
+    assert_eq!(crate::css::parse_color(&values["fill-color"]), Some(style.text.color));
     assert_eq!(crate::css::parse_color(&values["stroke-color"]), Some(Color::TRANSPARENT));
     assert_eq!(values["stroke-width"], "1px");
     assert_eq!(values["stroke-dasharray"], "none");
@@ -136,12 +136,14 @@ fn fill_stroke_animation_values_math_is_typed_and_does_not_use_reference_box() {
 
 #[test]
 fn fill_stroke_animation_values_discrete_geometry_and_opacity_are_property_specific() {
-    for property in ["stroke-align", "stroke-linecap", "stroke-linejoin", "stroke-miterlimit",
+    for property in ["stroke-align", "stroke-linecap", "stroke-linejoin",
         "stroke-break", "fill-break", "fill-rule", "stroke-dash-justify", "fill-origin", "stroke-repeat"] {
         assert!(is_discrete_transition_property(property), "{property}");
     }
-    assert_eq!(interpolate_property_value("stroke-miterlimit", "2", "8", 0.49), "2");
-    assert_eq!(interpolate_property_value("stroke-miterlimit", "2", "8", 0.5), "8");
+    assert!(!is_discrete_transition_property("stroke-miterlimit"));
+    assert!(!transition_values_are_discrete("stroke-miterlimit", "4", "14"));
+    assert_eq!(interpolate_property_value("stroke-miterlimit", "4", "14", 0.3), "7");
+    assert_eq!(interpolate_property_value("stroke-miterlimit", "2", "8", -0.5), "1");
     assert_eq!(interpolate_property_value("fill-opacity", "25%", "75%", 0.5), "0.5");
     assert!(transition_values_are_discrete("stroke-dash-corner", "none", "2px"));
     assert!(!transition_values_are_discrete("stroke-dash-corner", "2px", "1em"));
@@ -172,7 +174,7 @@ fn fill_stroke_animation_values_current_color_uses_explicit_context_without_gues
 #[test]
 fn fill_stroke_animation_values_keyframe_snapshots_preserve_symbolic_paint_only() {
     let mut style = ComputedStyle::default();
-    style.color = Color::rgb(12, 34, 56);
+    style.text.color = Color::rgb(12, 34, 56);
     for (property, value) in [("fill-color", "currentcolor"),
         ("stroke-color", "red, currentcolor"), ("-webkit-text-stroke-color", "currentcolor"),
         ("-webkit-text-fill-color", "currentcolor")] {
@@ -238,7 +240,7 @@ fn fill_stroke_animation_values_prefixed_current_color_uses_sample_context() {
 #[test]
 fn fill_stroke_animation_values_symbolic_underlying_endpoints_follow_new_frame_color() {
     let mut style = ComputedStyle::default();
-    style.color = Color::rgb(0, 255, 0);
+    style.text.color = Color::rgb(0, 255, 0);
     let values = extract_keyframe_style_for(&style, |property|
         matches!(property, "fill-color" | "-webkit-text-stroke-color" | "-webkit-text-fill-color"));
     for property in ["fill-color", "-webkit-text-stroke-color", "-webkit-text-fill-color"] {

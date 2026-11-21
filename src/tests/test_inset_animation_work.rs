@@ -4,7 +4,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
 
-type Work = BTreeMap<(&'static str, u32), usize>;
+pub(crate) type Work = BTreeMap<(&'static str, u32), usize>;
 thread_local! {
     static NOW: Cell<Option<Instant>> = const { Cell::new(None) };
     static WORK: RefCell<Option<Work>> = const { RefCell::new(None) };
@@ -33,7 +33,7 @@ pub(crate) fn table_trace(
         "dirty": [l.layout_dirty, l.intrinsic_dirty,
             node.has_dirty_descendant, node.has_dirty_layout_descendant],
         "intrinsic_bits": l.cached_intrinsic_w.get().to_bits(),
-        "style_auto": [node.style.width.is_auto(), node.style.height.is_auto()],
+        "style_auto": [node.style.box_.width.is_auto(), node.style.box_.height.is_auto()],
         "last": {
             "width": l.last_containing_width, "height": l.last_containing_height,
             "forced_width": l.last_forced_width, "forced_height": l.last_forced_height,
@@ -68,7 +68,7 @@ impl Clock {
 impl Drop for Clock {
     fn drop(&mut self) { NOW.with(|slot| slot.set(self.0)); }
 }
-fn measure<T>(run: impl FnOnce() -> T) -> (T, Work) {
+pub(crate) fn measure<T>(run: impl FnOnce() -> T) -> (T, Work) {
     struct Restore(Option<Work>);
     impl Drop for Restore {
         fn drop(&mut self) { WORK.with(|slot| *slot.borrow_mut() = self.0.take()); }

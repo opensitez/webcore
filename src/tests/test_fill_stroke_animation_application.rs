@@ -94,8 +94,8 @@ fn fill_stroke_animation_application_reaches_inherited_pseudos_and_preserves_loc
         let mask = property_defs::inherited_property_mask(FillColor);
         local.local_inherited_properties |= mask | property_defs::inherited_property_mask(Color);
         let style = std::sync::Arc::make_mut(&mut node.style);
-        style.before_style = Some(Box::new(inherited));
-        style.after_style = Some(Box::new(local));
+        style.before_style = Some(std::sync::Arc::new(inherited));
+        style.after_style = Some(std::sync::Arc::new(local));
     }
     let before: Vec<_> = [owner, child].into_iter().map(|id|
         document.get_box_by_id(id).unwrap().style.clone()).collect();
@@ -109,8 +109,8 @@ fn fill_stroke_animation_application_reaches_inherited_pseudos_and_preserves_loc
         assert_eq!(typed(style.before_style.as_ref().unwrap(), FillColor), typed(style, FillColor));
         assert_eq!(typed(style.after_style.as_ref().unwrap(), FillColor),
             typed(before[0].after_style.as_ref().unwrap(), FillColor));
-        assert_eq!(style.before_style.as_ref().unwrap().color, crate::types::Color::rgb(0, 0, 255));
-        assert_eq!(style.after_style.as_ref().unwrap().color, crate::types::Color::rgb(0, 128, 0));
+        assert_eq!(style.before_style.as_ref().unwrap().text.color, crate::types::Color::rgb(0, 0, 255));
+        assert_eq!(style.after_style.as_ref().unwrap().text.color, crate::types::Color::rgb(0, 128, 0));
     }
     restore_animation_overrides(&mut document.root, restore);
     for (id, original) in [owner, child].into_iter().zip(before) {

@@ -29,8 +29,8 @@ fn vertical_align_grammar_keywords_signed_dimensions_and_math_share_typed_admiss
         crate::css::apply_property(&mut direct, "vertical-align", source);
         let mut compiled = ComputedStyle::default();
         crate::css::apply_css_value(&mut compiled, PropertyId::VerticalAlign, &parsed);
-        assert_eq!(direct.vertical_align, expected, "direct {source}");
-        assert_eq!(compiled.vertical_align, expected, "compiled {source}");
+        assert_eq!(direct.box_.vertical_align, expected, "direct {source}");
+        assert_eq!(compiled.box_.vertical_align, expected, "compiled {source}");
     }
     for (source, expected) in [
         ("calc(20% + 1em)", 28.0), ("min(10%, 2px)", 2.0),
@@ -53,14 +53,14 @@ fn vertical_align_grammar_invalid_declarations_preserve_direct_and_compiled_valu
         assert!(parse_vertical_align_checked(source).is_none(), "{source}");
         assert!(!crate::css::parser::supports_declaration_matches("vertical-align", source), "{source}");
         let mut direct = ComputedStyle::default();
-        direct.vertical_align = VerticalAlign::Super;
+        direct.box_.vertical_align = VerticalAlign::Super;
         crate::css::apply_property(&mut direct, "vertical-align", source);
-        assert_eq!(direct.vertical_align, VerticalAlign::Super, "direct {source}");
+        assert_eq!(direct.box_.vertical_align, VerticalAlign::Super, "direct {source}");
         let parsed = crate::css::pre_parse_value(PropertyId::VerticalAlign, source);
         let mut compiled = ComputedStyle::default();
-        compiled.vertical_align = VerticalAlign::Super;
+        compiled.box_.vertical_align = VerticalAlign::Super;
         crate::css::apply_css_value(&mut compiled, PropertyId::VerticalAlign, &parsed);
-        assert_eq!(compiled.vertical_align, VerticalAlign::Super, "compiled {source}");
+        assert_eq!(compiled.box_.vertical_align, VerticalAlign::Super, "compiled {source}");
     }
 }
 
@@ -84,7 +84,7 @@ fn vertical_align_grammar_stylesheet_inline_and_supports_rules_admit_legacy_leng
         assert_eq!(doc.computed_style_property(doc.get_element_by_id(id).unwrap(), "vertical-align"), expected, "{id}");
     }
     let math = doc.find_webcore(doc.get_element_by_id("math").unwrap()).unwrap();
-    let VerticalAlign::Length(value) = &math.style.vertical_align else { panic!("math declaration dropped") };
+    let VerticalAlign::Length(value) = &math.style.box_.vertical_align else { panic!("math declaration dropped") };
     assert!((value.resolve(20.0, 40.0, 16.0) - 28.0).abs() < 0.001);
 }
 
@@ -114,4 +114,29 @@ fn vertical_align_grammar_pending_variables_use_shared_checked_application() {
     for (id, expected) in [("valid", "-4px"), ("invalid", "baseline"), ("fallback", "-25%")] {
         assert_eq!(doc.computed_style_property(doc.get_element_by_id(id).unwrap(), "vertical-align"), expected, "{id}");
     }
+}
+
+/// CSS 2.1 §10.8.1: `top`/`bottom` align the box's (signed) margin edge with
+/// the line box, so a negative margin lets an atomic inline overhang its
+/// line. `margin_rect` never shrinks below the border box, which used to
+/// put a `margin-bottom:-75px` inline-block's border bottom on the line
+/// bottom (WPT CSS2 `zorder/z-index-020`). Chrome 154: the 100px box on a
+/// 25px line at y=25 starts at 25; a `margin-top:-30px` top-aligned box
+/// starts 30px above its line.
+#[test]
+fn edge_aligned_atomics_honour_negative_margins() {
+    let doc = crate::tests::harness::parse_and_layout(r#"<!doctype html><style>
+        body{margin:0}.c{width:200px;height:300px;font-size:0;line-height:0}
+        .c div{width:80px;height:80px;padding:10px}</style>
+        <div class=c id=c><div style="margin-bottom:-75px"></div>
+        <div id=b style="display:inline-block;vertical-align:bottom;margin-bottom:-75px;margin-left:50px"></div>
+        <div id=n style="margin-left:100px"></div></div>
+        <div class=c id=c2><div id=t style="display:inline-block;vertical-align:top;margin-top:-30px"></div>
+        <div id=n2></div></div>"#, 800.0);
+    let rect = |id: &str| crate::dom::query_selector(&doc.root, &format!("#{id}")).unwrap().layout.border_rect;
+    let top = |id: &str, c: &str| rect(id).y - rect(c).y;
+    assert!((top("b", "c") - 25.0).abs() < 0.5, "{:?}", rect("b"));
+    assert!((top("n", "c") - 50.0).abs() < 0.5, "{:?}", rect("n"));
+    assert!((top("t", "c2") + 30.0).abs() < 0.5, "{:?}", rect("t"));
+    assert!((top("n2", "c2") - 70.0).abs() < 0.5, "{:?}", rect("n2"));
 }

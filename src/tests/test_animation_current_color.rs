@@ -109,7 +109,7 @@ fn color_transition(start: std::time::Instant) -> TransitionState {
         property: "color".into(), from_value: from.clone(), to_value: to,
         reversing_adjusted_start_value: from, reversing_shortening_factor: 1.0,
         start_time: start, duration_ms: 1000.0, delay_ms: 0.0,
-        timing_fn: EasingFn::Linear, allow_discrete: false, start_event_fired: false,
+        timing_fn: EasingFn::Linear, allow_discrete: false, start_event_fired: false, sampled_to_value: None, custom: None,
     }
 }
 

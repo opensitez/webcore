@@ -88,12 +88,12 @@ fn box_decoration_block_descendant_hover_leave_matches_fresh_pixels_dpr_1_2() {
                 else if update.paint_only_display_list_rebuild { renderer.invalidate_paint_only_display_list(); }
                 for name in ["film", "science"] {
                     let node = frame.doc.get_node(frame.doc.get_element_by_id(name).unwrap()).unwrap();
-                    let expected = node.style.text_decoration.underline;
+                    let expected = node.style.box_.text_decoration.underline;
                     let mut runs = 0;
                     crate::Document::walk_all(node, &mut |child| {
                         for run in &child.layout.inline_runs {
                             if run.length > 0 {
-                                assert_eq!(run.style.text_decoration.underline, expected,
+                                assert_eq!(run.style.box_.text_decoration.underline, expected,
                                     "stale block run: {display}, {target}, {event:?}, {name}");
                                 runs += 1;
                             }
@@ -189,8 +189,8 @@ fn box_decoration_source_hover_color_style_thickness_matches_fresh_pixels_dpr_1_
                 let child = frame.doc.get_node(child_id).unwrap();
                 assert_eq!(&*child.style, &*child_style,
                     "child computed style must stay unchanged: {case}, hover={hovering}");
-                assert_eq!(child.style.color, Color::BLACK);
-                assert!(!child.style.text_decoration.underline);
+                assert_eq!(child.style.text.color, Color::BLACK);
+                assert!(!child.style.box_.text_decoration.underline);
                 let decoration = painted_decoration(&mut renderer, &frame.doc, "Black text");
                 assert!(decoration.underline, "ancestor remains decorated");
                 assert_eq!(decoration.color, if hovering && case == "currentColor" {
@@ -232,9 +232,9 @@ fn box_decoration_reaches_anonymous_flex_and_grid_text_without_css_inheritance()
         let mut renderer = crate::Renderer::new();
         let doc = renderer.load_html(&format!("<style>body{{margin:0}}#link{{display:{display};width:160px;font:400 19.6px/30px sans-serif;color:rgb(11,57,162);text-decoration:underline;text-decoration-thickness:from-font;text-underline-offset:3.92px}}</style><a id=link href='/'>Home</a>"), 400.0);
         let link = doc.get_node(doc.get_element_by_id("link").unwrap()).unwrap();
-        assert!(link.style.text_decoration.underline);
+        assert!(link.style.box_.text_decoration.underline);
         let text = link.children.iter().find(|child| child.is_text_node()).unwrap();
-        assert!(!text.style.text_decoration.underline, "decoration is not CSS inheritance");
+        assert!(!text.style.box_.text_decoration.underline, "decoration is not CSS inheritance");
         let decoration = painted_decoration(&mut renderer, &doc, "Home");
         assert!(decoration.underline, "display={display}");
         assert_eq!(decoration.color, Color::rgb(11,57,162));

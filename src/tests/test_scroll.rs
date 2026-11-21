@@ -377,8 +377,8 @@ fn overflow_clip_stops_element_smooth_scroll_and_rejects_new_offsets() {
     assert_eq!(doc.smooth_scrolls.len(), 1);
     let node = doc.get_box_by_id_mut(pane).unwrap();
     let style = std::sync::Arc::make_mut(&mut node.style);
-    style.overflow_x = Overflow::Clip;
-    style.overflow_y = Overflow::Clip;
+    style.box_.overflow_x = Overflow::Clip;
+    style.box_.overflow_y = Overflow::Clip;
     doc.tick_smooth_scrolls(std::time::Instant::now() + std::time::Duration::from_millis(100));
     assert!(doc.smooth_scrolls.is_empty());
     doc.element_scroll_to(pane, 50.0, 50.0);
@@ -402,6 +402,34 @@ fn transformed_nested_snap_area_uses_container_coordinates_on_both_axes() {
 }
 
 #[test]
+fn bottom_start_block_scroll_extents_follow_the_inner_gutter_edges() {
+    for (mode, direction) in [("vertical-lr", "rtl"), ("vertical-rl", "rtl"), ("sideways-lr", "ltr")] {
+        for (overflow, gutter, height, expected_port) in [
+            ("scroll", "auto", 400.0_f32, 90.0_f32),
+            ("auto", "auto", 400.0, 90.0),
+            ("scroll", "stable both-edges", 85.0, 80.0),
+            ("scroll", "stable both-edges", 65.0, 80.0),
+        ] {
+            let mut doc = layout(&format!("<!doctype html><style>body{{margin:0}}\
+                #port{{writing-mode:{mode};direction:{direction};width:150px;height:100px;\
+                overflow:{overflow};scrollbar-gutter:{gutter}}}#child{{width:300px;height:{height}px}}\
+                </style><div id=port><div id=child></div></div>"));
+            let port_id = doc.get_element_by_id("port").unwrap();
+            let child_id = doc.get_element_by_id("child").unwrap();
+            let viewport = doc.get_node(port_id).unwrap().scrollport_rect();
+            let description = format!("{mode} {direction}, {overflow}/{gutter}, height={height}");
+            assert_eq!(viewport.h, expected_port, "{description}");
+            assert_eq!(doc.get_bounding_client_rect(child_id).unwrap().bottom(), viewport.bottom(), "{description}");
+            assert_eq!(doc.element_scroll_height(port_id), height.max(expected_port), "{description}");
+            doc.element_scroll_to(port_id, 0.0, -1000.0);
+            assert_eq!(doc.element_scroll_top(port_id), (expected_port - height).min(0.0), "{description}");
+            assert_eq!(doc.get_bounding_client_rect(child_id).unwrap().y,
+                viewport.y + (expected_port - height).max(0.0), "{description}");
+        }
+    }
+}
+
+#[test]
 fn fractional_scroll_bounds_do_not_gain_overflow_from_document_offsets() {
     let engine = LayoutEngine::new();
     let mut node = WebCore::new("div");
@@ -409,15 +437,21 @@ fn fractional_scroll_bounds_do_not_gain_overflow_from_document_offsets() {
         let content = Rect::new(origin, origin, 291.33334, 426.93332);
         let mut child = WebCore::new("div");
         child.layout.margin_rect = content;
+        child.layout.border_rect = content;
         child.layout.content_rect = content;
         child.layout.scroll_width = content.w;
         child.layout.scroll_height = content.h;
         node.children = vec![child];
-        let extent = crate::layout::scroll_extents_from_children(&engine, &node, content.x, content.y, content.w, content.h);
+        let extent = crate::layout::scroll_extents_from_children(&engine, &node, content.x, content.y, content.w, content.h, None);
         assert_eq!(extent, (content.w, content.h), "equal edges at {origin} must not create scrollbars");
-        node.children[0].layout.margin_rect.w += 0.25;
-        node.children[0].layout.margin_rect.h += 0.25;
-        let extent = crate::layout::scroll_extents_from_children(&engine, &node, content.x, content.y, content.w, content.h);
+        // The child's border box grows: a box that is no scroll container
+        // passes border boxes, not margin boxes, up (css-overflow-3 §2.2).
+        let layout = &mut node.children[0].layout;
+        for rect in [&mut layout.margin_rect, &mut layout.border_rect] {
+            rect.w += 0.25;
+            rect.h += 0.25;
+        }
+        let extent = crate::layout::scroll_extents_from_children(&engine, &node, content.x, content.y, content.w, content.h, None);
         assert!(extent.0 > content.w + 0.24 && extent.1 > content.h + 0.24,
             "real fractional overflow must survive: {origin}: {extent:?}");
     }
@@ -555,10 +589,26 @@ fn hidden_programmatic_offsets_survive_relayout_and_clamp_after_content_removal(
     for (kind, css, content) in [
         ("block", "", "<div id=content style='width:600px;height:120px'></div>"),
         ("inline", "white-space:pre", "one two three four five six seven eight nine ten\none two three\none two three\none two three\none two three\none two three"),
-        ("columns", "columns:2;column-fill:auto;column-gap:0", "<div id=content style='width:600px;height:120px'></div>"),
         ("flex", "display:flex", "<div id=content style='width:600px;height:120px;flex-shrink:0'></div>"),
         ("grid", "display:grid;grid-template-columns:600px;grid-auto-rows:120px", "<div id=content></div>"),
     ] {
+        hidden_programmatic_offsets_case(kind, css, content);
+    }
+}
+
+/// The multicol case of the test above. The content is monolithic
+/// (replaced), so it overflows its column instead of fragmenting (Chrome
+/// 157: scrollHeight 120, scrollTop 15). A `break-inside: avoid-column`
+/// block is not monolithic: taller than the column, the avoid is relaxed and
+/// it fragments (Chrome 157: scrollHeight 40, scrollTop stays 0).
+#[test]
+fn hidden_programmatic_offsets_survive_in_columns_with_monolithic_overflow() {
+    hidden_programmatic_offsets_case("columns", "columns:2;column-fill:auto;column-gap:0",
+        "<canvas id=content width=600 height=120 style='display:block;width:600px;height:120px'></canvas>");
+}
+
+fn hidden_programmatic_offsets_case(kind: &str, css: &str, content: &str) {
+    {
         let mut doc = layout(&format!("<!doctype html><style>body{{margin:0}}#pane{{width:100px;height:40px;overflow:hidden;{css}}}</style><div id=pane>{content}</div>"));
         let pane = doc.get_element_by_id("pane").unwrap();
         doc.element_scroll_to(pane, 20.0, 15.0);
@@ -738,6 +788,24 @@ fn css_resize_grip_follows_sampled_transform_without_recascade() {
         assert_eq!(doc.get_style_property(id, "width").as_deref(), Some(width));
         assert_eq!(doc.get_style_property(id, "height").as_deref(), Some(height));
     }
+}
+
+/// A transform that changes during the drag (an animation's sampled value)
+/// is followed, as in Blink's `PaintLayerScrollableArea::Resize`: each move
+/// maps the pointer through the current transform and keeps the corner at
+/// the press's grab offset, rather than replaying screen deltas through the
+/// transform captured at the press.
+#[test]
+fn css_resize_drag_follows_a_transform_that_changes_mid_drag() {
+    use crate::dom::HtmlEventType;
+    let mut doc = layout("<style>body{margin:0}#box{position:absolute;left:80px;top:40px;width:80px;height:60px;overflow:hidden;resize:both}</style><div id=box></div>");
+    let id = doc.get_element_by_id("box").unwrap();
+    doc.animation_overrides.insert(id, vec![("translate".into(), "0px 0".into())]);
+    assert!(doc.process_scrollbar_event(HtmlEventType::MouseDown, 155.0, 95.0, 400.0, 300.0));
+    doc.animation_overrides.insert(id, vec![("translate".into(), "40px 0".into())]);
+    assert!(doc.process_scrollbar_event(HtmlEventType::MouseUp, 215.0, 105.0, 400.0, 300.0));
+    assert_eq!(doc.get_style_property(id, "width").as_deref(), Some("100px"), "the corner meets the pointer");
+    assert_eq!(doc.get_style_property(id, "height").as_deref(), Some("70px"));
 }
 
 #[test]
@@ -1039,43 +1107,46 @@ fn subtree_shift_translates_descendant_static_positions_not_own_flow_position() 
     let mut root = WebCore::new("div");
     let style = std::sync::Arc::make_mut(&mut root.style);
     // Manual nodes bypass the UA cascade; the capturing ancestor must be transformable.
-    style.display = Display::Block;
-    style.position = Position::Relative;
-    style.left = CssLength::Px(7.0);
-    style.top = CssLength::Px(9.0);
+    style.box_.display = Display::Block;
+    style.box_.position = Position::Relative;
+    style.box_.left = CssLength::Px(7.0);
+    style.box_.top = CssLength::Px(9.0);
     root.layout.content_rect = Rect::new(100.0, 50.0, 80.0, 40.0);
     root.layout.baseline = 90.0;
     root.layout.abs_static_x = Some(100.0);
     root.layout.abs_static_y = Some(50.0);
     let mut child = WebCore::new("div");
-    std::sync::Arc::make_mut(&mut child.style).position = Position::Absolute;
+    std::sync::Arc::make_mut(&mut child.style).box_.position = Position::Absolute;
     child.layout.content_rect = Rect::new(110.0, 60.0, 20.0, 10.0);
     child.layout.baseline = 70.0;
     child.layout.abs_static_x = Some(110.0);
     child.layout.abs_static_y = Some(60.0);
     let mut fixed = child.clone();
-    std::sync::Arc::make_mut(&mut fixed.style).position = Position::Fixed;
+    std::sync::Arc::make_mut(&mut fixed.style).box_.position = Position::Fixed;
     root.children.extend([child, fixed]);
     crate::layout::block::apply_relative_offset(&crate::layout::LayoutEngine::new(), &mut root, 16.0, 400.0, 16.0);
     assert_eq!(root.layout.content_rect.x, 107.0);
     assert_eq!(root.layout.content_rect.y, 59.0);
     assert_eq!(root.layout.baseline, 99.0);
     assert_eq!(root.children[0].layout.baseline, 79.0);
-    assert_eq!(root.children[1].layout.baseline, 70.0);
+    // CSS 2.1 §10.3.7/§10.6.4: a fixed box with auto insets sits at its
+    // static position, which the parent's relative offset moves (Chrome
+    // agrees); only an inset axis stays put (`shift_rects_with_fixed_containment`).
+    assert_eq!(root.children[1].layout.baseline, 79.0);
     assert_eq!((root.layout.abs_static_x, root.layout.abs_static_y), (Some(100.0), Some(50.0)));
     assert_eq!((root.children[0].layout.abs_static_x, root.children[0].layout.abs_static_y),
         (Some(117.0), Some(69.0)));
     assert_eq!((root.children[1].layout.abs_static_x, root.children[1].layout.abs_static_y),
-        (Some(110.0), Some(60.0)), "viewport-fixed subtree remains stationary");
+        (Some(117.0), Some(69.0)), "viewport-fixed static position follows the relative offset");
     crate::layout::shift_rects(&mut root.children[0], 30.0, 20.0);
     assert_eq!(root.children[0].layout.baseline, 99.0);
     assert_eq!((root.children[0].layout.abs_static_x, root.children[0].layout.abs_static_y),
         (Some(117.0), Some(69.0)), "absolute placement must not shift its own flow target");
-    std::sync::Arc::make_mut(&mut root.style).transform = "translateX(0px)".into();
+    std::sync::Arc::make_mut(&mut root.style).effects.transform = "translateX(0px)".into();
     crate::layout::shift_rects(&mut root, 100.0, 40.0);
-    assert_eq!(root.children[1].layout.baseline, 110.0);
+    assert_eq!(root.children[1].layout.baseline, 119.0);
     assert_eq!((root.children[1].layout.abs_static_x, root.children[1].layout.abs_static_y),
-        (Some(210.0), Some(100.0)), "locally captured fixed subtree follows its ancestor");
+        (Some(217.0), Some(109.0)), "locally captured fixed subtree follows its ancestor");
 }
 
 #[test]
@@ -1186,22 +1257,22 @@ fn positioned_child_scroll_extent_stays_local_across_temporary_origins() {
         for left in [4.0, 45.0] {
             let mut node = WebCore::new("div");
             let style = std::sync::Arc::make_mut(&mut node.style);
-            style.display = Display::Block;
-            style.position = Position::Relative;
-            style.width = CssLength::Px(40.0);
-            style.height = CssLength::Px(20.0);
-            style.overflow_x = Overflow::Visible;
+            style.box_.display = Display::Block;
+            style.box_.position = Position::Relative;
+            style.box_.width = CssLength::Px(40.0);
+            style.box_.height = CssLength::Px(20.0);
+            style.box_.overflow_x = Overflow::Visible;
             if position == Position::Fixed {
-                style.transform = "translateX(0px)".into();
+                style.effects.transform = "translateX(0px)".into();
             }
             let mut child = WebCore::new("div");
             let style = std::sync::Arc::make_mut(&mut child.style);
-            style.display = Display::Block;
-            style.position = position;
-            style.left = CssLength::Px(left);
-            style.top = CssLength::Px(2.0);
-            style.width = CssLength::Px(20.0);
-            style.height = CssLength::Px(12.0);
+            style.box_.display = Display::Block;
+            style.box_.position = position;
+            style.box_.left = CssLength::Px(left);
+            style.box_.top = CssLength::Px(2.0);
+            style.box_.width = CssLength::Px(20.0);
+            style.box_.height = CssLength::Px(12.0);
             node.children.push(child);
             let engine = LayoutEngine::new();
             for x in [1100.0, 0.0, 700.0, 0.0] {
@@ -1423,6 +1494,25 @@ fn scroll_extent_cache_tracks_layout_generation_and_dirty_tree() {
     );
 }
 
+/// A layout run outside the frame loop (a script forcing layout) leaves the
+/// layout generation alone; the cached extent must still follow it (WPT
+/// css-ruby `block-ruby-003` kept a viewport scrollbar from an earlier,
+/// taller layout).
+#[test]
+fn direct_relayout_refreshes_the_cached_scroll_height() {
+    let mut doc = parse_html("<body style='margin:0'><div id=tall style='height:5000px'></div></body>");
+    let mut engine = LayoutEngine::new();
+    engine.viewport_w = 400.0;
+    engine.viewport_h = 300.0;
+    engine.layout(&mut doc, 400.0);
+    assert!(doc.cached_scroll_height() >= 5000.0);
+    let tall = doc.get_element_by_id("tall").unwrap();
+    doc.remove_child(tall);
+    engine.layout(&mut doc, 400.0);
+    let height = doc.cached_scroll_height();
+    assert!(height < 1000.0, "stale document height {height}");
+}
+
 fn scroll_anomaly_source(height: f32) -> String {
     // This fixture measures content overflow, without quirks-mode viewport filling.
     format!("<!doctype html><html><head><style>body{{margin:0}}#normal{{height:{height}px}}#contents{{display:contents}}</style></head><body><div id=normal></div><span id=contents></span><span id=blank>text</span><div id=zero></div></body></html>")
@@ -1442,9 +1532,9 @@ fn scroll_anomaly_snapshot(doc: &Document) -> String {
         let l = &node.layout;
         format!(
             "tag={} node={} id={:?} display={:?} height={:?} min/max={:?}/{:?} position={:?} float={:?} containment(size/inline/layout)={}/{}/{} visibility={:?} disclosure_skipped={} dirty={}/{} content={:?} margin={:?} scroll_h={} text={:?}",
-            node.tag, node.node_id, node.attributes.get("id"), s.display, s.height,
-            s.min_height, s.max_height, s.position, s.float, s.contain_size,
-            s.contain_inline_size, s.contain_layout, s.content_visibility,
+            node.tag, node.node_id, node.attributes.get("id"), s.box_.display, s.box_.height,
+            s.box_.min_height, s.box_.max_height, s.box_.position, s.box_.float, s.box_.contain_size,
+            s.box_.contain_inline_size, s.box_.contain_layout, s.box_.content_visibility,
             l.disclosure_content_skipped, l.layout_dirty, node.has_dirty_layout_descendant,
             l.content_rect, l.margin_rect, l.scroll_height, node.text,
         )
@@ -1468,14 +1558,14 @@ fn assert_scroll_anomaly_styles(doc: &Document, height: f32, boundary: &str) {
     let snapshot = scroll_anomaly_snapshot(doc);
     for selector in ["html", "body", "#normal"] {
         let node = scroll_anomaly_node(doc, selector).unwrap_or_else(|| panic!("{boundary}: missing {selector}\n{snapshot}"));
-        assert_eq!(node.style.display, Display::Block,
+        assert_eq!(node.style.box_.display, Display::Block,
             "{boundary}: source display boundary for {selector}, source height={height}\n{snapshot}");
     }
     let normal = scroll_anomaly_node(doc, "#normal").unwrap();
-    assert_eq!(normal.style.height, crate::types::CssLength::Px(height),
+    assert_eq!(normal.style.box_.height, crate::types::CssLength::Px(height),
         "{boundary}: source height boundary, expected {height}px\n{snapshot}");
     let contents = scroll_anomaly_node(doc, "#contents").unwrap();
-    assert_eq!(contents.style.display, Display::Contents,
+    assert_eq!(contents.style.box_.display, Display::Contents,
         "{boundary}: source display boundary for #contents\n{snapshot}");
 }
 
@@ -1625,15 +1715,15 @@ fn responsive_order_inherit_overrides_base_order() {
     );
     let first = query(&doc, "#first").unwrap();
     let second = query(&doc, "#second").unwrap();
-    assert_eq!(first.style.order, 0);
+    assert_eq!(first.style.layout.order, 0);
     assert!(first.layout.border_rect.y <= second.layout.border_rect.y);
 }
 
 #[test]
 fn stale_anonymous_blocks_can_be_unwrapped_before_flex_or_grid_layout() {
     let mut container = WebCore::new("div");
-    std::sync::Arc::make_mut(&mut container.style).display = Display::Flex;
-    std::sync::Arc::make_mut(&mut container.style).flex_direction =
+    std::sync::Arc::make_mut(&mut container.style).box_.display = Display::Flex;
+    std::sync::Arc::make_mut(&mut container.style).layout.flex_direction =
         crate::types::FlexDirection::Column;
 
     let mut heading = WebCore::new("h2");
@@ -2586,6 +2676,85 @@ fn oversized_snap_areas_allow_panning_but_keep_nested_snap_positions() {
     }
 }
 
+/// css-scroll-snap-1 §5 with reversed scroll origins: wheel gestures over an
+/// `rtl` carousel and a `vertical-rl` block-axis scroller move toward
+/// negative `scrollLeft` and settle on the start-aligned area in that
+/// direction, as `scrollBy` does (Chrome 155: -150 for both).
+#[test]
+fn wheel_snapping_follows_rtl_and_vertical_rl_scroll_origins() {
+    let mut doc = layout(r#"<style>body{margin:0}
+.s{width:200px;height:100px;overflow:auto;scroll-snap-type:x mandatory;display:flex;scrollbar-width:none}
+.c{flex:none;width:150px;height:80px;scroll-snap-align:start}
+.vb{writing-mode:vertical-rl;width:200px;height:100px;overflow:auto;scroll-snap-type:x mandatory;scrollbar-width:none}
+.vb div{block-size:150px;inline-size:80px;scroll-snap-align:start}</style>
+<div class=s id=a dir=rtl><div class=c></div><div class=c></div><div class=c></div><div class=c></div></div>
+<div class=vb id=b><div></div><div></div><div></div><div></div></div>"#);
+    for (id, y) in [("a", 50.0), ("b", 150.0)] {
+        let scroller = doc.get_element_by_id(id).unwrap();
+        assert!(doc.process_wheel_event_xy((100.0, y), 100.0, 0.0), "{id}");
+        assert_eq!(doc.element_scroll_left(scroller), -100.0, "{id}: the wheel moves at once");
+        settle_wheel_gesture(&mut doc);
+        assert_eq!(doc.element_scroll_left(scroller), -150.0, "{id}: settles on the next area");
+        assert!(doc.process_wheel_event_xy((100.0, y), 170.0, 0.0), "{id}");
+        settle_wheel_gesture(&mut doc);
+        assert_eq!(doc.element_scroll_left(scroller), -300.0, "{id}");
+        assert!(doc.process_wheel_event_xy((100.0, y), -100.0, 0.0), "{id}");
+        settle_wheel_gesture(&mut doc);
+        assert_eq!(doc.element_scroll_left(scroller), -150.0, "{id}: back toward the origin");
+    }
+}
+
+/// css-scroll-snap-1 §6.2/§6.3 after initial layout (WPT
+/// `snap-after-initial-layout/scroll-snap-initial-layout-000` and
+/// `scroll-snap-writing-mode-000`, Chrome 155): a `both mandatory` target
+/// off-screen on both axes is snapped to; a proximity scroller snaps its
+/// initial position to a target 2px away but not to one 110px away; an
+/// oversized area aligned by its own (inverted) writing mode settles at the
+/// nearest position where it covers the snapport.
+#[test]
+fn initial_layout_snaps_both_axes_proximity_and_oversized_areas() {
+    let doc = layout(r#"<style>body{margin:0}
+.s{overflow:hidden;width:100px;height:100px;scroll-snap-type:both mandatory}
+.p{scroll-snap-type:both proximity}
+.s>div{width:30px}.s>div>div{height:30px;scroll-snap-align:start}
+.w{overflow:hidden;width:50px;height:50px;scroll-snap-type:both mandatory}
+.area{width:200px;height:200px}
+.t{margin:5px;width:51px;height:51px;border-bottom:20px solid red;border-right:20px solid red;scroll-snap-align:start;
+writing-mode:vertical-rl;direction:rtl}</style>
+<div class=s id=both><div style="padding:110px"><div></div></div></div>
+<div class="s p" id=near><div style="padding:2px 110px 110px 2px"><div></div></div></div>
+<div class="s p" id=far><div style="padding:110px"><div></div></div></div>
+<div class=w id=big><div class=area><div class=t></div></div></div>"#);
+    let at = |id: &str| {
+        let node = query(&doc, &format!("#{id}")).unwrap();
+        (node.layout.scroll_left, node.layout.scroll_top)
+    };
+    assert_eq!(at("both"), (110.0, 110.0));
+    assert_eq!(at("near"), (2.0, 2.0));
+    assert_eq!(at("far"), (0.0, 0.0));
+    assert_eq!(at("big"), (5.0, 5.0));
+}
+
+/// Snap selection over a long document stays linear: 20000 snap areas in
+/// the viewport settle five wheel gestures within seconds in a debug build
+/// (bounded generously here for loaded test runs).
+#[test]
+fn wheel_snapping_scales_to_large_documents() {
+    let items = "<div class=item></div>".repeat(20_000);
+    let mut doc = layout(&format!(r#"<style>html,body{{margin:0}} html{{scroll-snap-type:y mandatory}}
+        .item{{height:30px;scroll-snap-align:start}}</style><main>{items}</main>"#));
+    let started = std::time::Instant::now();
+    for step in 1..=5 {
+        assert!(doc.process_wheel_event((50.0, 50.0), -115.0));
+        settle_wheel_gesture(&mut doc);
+        assert_eq!(doc.scroll_y, step as f32 * 120.0, "step {step}");
+    }
+    let elapsed = started.elapsed();
+    eprintln!("wheel_snapping_scales_to_large_documents: five gestures over 20000 areas took {elapsed:?}");
+    // Generous: debug builds under a loaded parallel test run.
+    assert!(elapsed < std::time::Duration::from_secs(30), "five snapped gestures took {elapsed:?}");
+}
+
 #[test]
 fn wheel_snap_gesture_accumulates_without_chaining_and_settles_on_browser_clock() {
     let mut doc = wheel_carousel_document();
@@ -2650,6 +2819,151 @@ fn viewport_scrollbar_snaps_after_release() {
         "scroll_y={}",
         doc.scroll_y
     );
+}
+
+#[test]
+fn vertical_rl_viewport_has_a_signed_horizontal_scrolling_area() {
+    let mut doc = layout(
+        "<!doctype html><style>html{writing-mode:vertical-rl;overflow:hidden}body{margin:0}\
+         div{block-size:100px;inline-size:100px}#spacer{block-size:1000px}\
+         #fixed{position:fixed;left:0;top:0;width:5px;height:5px}</style>\
+         <div id=first></div><div id=second></div><div id=spacer></div><div id=fixed></div>",
+    );
+    let first = doc.get_element_by_id("first").unwrap();
+    let second = doc.get_element_by_id("second").unwrap();
+    let fixed = doc.get_element_by_id("fixed").unwrap();
+    let root = doc.root.node_id;
+    assert_eq!(doc.scroll_x, 0.0);
+    assert_eq!(doc.element_scroll_width(root), 1200.0);
+    assert_eq!(doc.get_bounding_client_rect(first).unwrap().right(), 400.0);
+    assert!(!doc.scroll_viewport_by_user(-100.0, 0.0, 400.0, 300.0));
+    assert!(doc.viewport_scroll_to(-100.0, 0.0, 400.0, 300.0));
+    assert_eq!(doc.element_scroll_left(root), -100.0);
+    assert_eq!(doc.get_bounding_client_rect(second).unwrap().right(), 400.0);
+    assert_eq!(doc.get_bounding_client_rect(fixed).unwrap().x, 0.0);
+    assert!(doc.viewport_scroll_to(-10000.0, 0.0, 400.0, 300.0));
+    assert_eq!(doc.scroll_x, -800.0);
+    assert!(doc.viewport_scroll_to(100.0, 0.0, 400.0, 300.0));
+    assert_eq!(doc.scroll_x, 0.0);
+}
+
+#[test]
+fn vertical_rl_viewport_resize_keeps_the_second_column_at_its_right_edge() {
+    let first = "<div style='block-size:100px'></div>";
+    let second = "<div id=second style='block-size:100px;background:green'></div>";
+    let remaining = "<div style='block-size:1000px'></div>";
+    for reverse_flex in [false, true] {
+        let flow = if reverse_flex {
+            format!("<div style='display:flex;flex-direction:column-reverse'>{remaining}{second}{first}</div>")
+        } else {
+            format!("{first}{second}{remaining}")
+        };
+        let mut doc = parse_html(&format!(
+            "<!doctype html><style>html{{writing-mode:vertical-rl;overflow:hidden;background:red}}\
+             body{{margin:0}}</style>{flow}",
+        ));
+        let second = doc.get_element_by_id("second").unwrap();
+        let mut renderer = crate::Renderer::new();
+        doc.viewport_w = 300.0;
+        doc.viewport_h = 100.0;
+        let engine = renderer.layout_engine();
+        engine.viewport_h = 100.0;
+        engine.layout(&mut doc, 300.0);
+        assert!(doc.viewport_scroll_to(-100.0, 0.0, 300.0, 100.0));
+        assert_eq!(doc.get_bounding_client_rect(second).unwrap().right(), 300.0, "flex={reverse_flex}");
+
+        doc.viewport_w = 100.0;
+        engine.layout(&mut doc, 100.0);
+        assert_eq!(doc.scroll_x, -100.0, "flex={reverse_flex}");
+        assert_eq!(doc.get_bounding_client_rect(second).unwrap().right(), 100.0, "flex={reverse_flex}");
+
+        for tiled in [false, true] {
+            renderer.use_tiles = tiled;
+            renderer.invalidate_display_list();
+            for scale in [1.0, 1.5] {
+                let side = (100.0 * scale) as u32;
+                let mut pixels = tiny_skia::Pixmap::new(side, side).unwrap();
+                renderer.render(&mut doc, &mut pixels, scale);
+                assert_eq!(doc.scroll_x, -100.0, "flex={reverse_flex}, tiles={tiled}, DPR={scale}");
+                assert!(
+                    pixels.data().chunks_exact(4).all(|pixel| pixel == [0, 128, 0, 255]),
+                    "flex={reverse_flex}, tiles={tiled}, DPR={scale}",
+                );
+            }
+        }
+
+        doc.set_viewport(300.0, 100.0);
+        assert_eq!(doc.scroll_x, -100.0, "standalone resize, flex={reverse_flex}");
+        assert_eq!(doc.get_bounding_client_rect(second).unwrap().right(), 300.0, "flex={reverse_flex}");
+    }
+}
+
+#[test]
+fn horizontal_viewport_scrollbar_drags_and_clicks_in_its_positive_range() {
+    use crate::dom::HtmlEventType::{MouseDown, MouseMove, MouseUp};
+    let mut renderer = crate::Renderer::new();
+    let markup = "<svg xmlns='http://www.w3.org/2000/svg' width='800' height='100' style='direction:rtl'/>";
+    let mut doc = renderer.load_svg_document_with_base(markup, "", 400.0, 300.0);
+    renderer.layout_engine().layout(&mut doc, 400.0);
+    assert_eq!(doc.cached_scroll_width(), 800.0);
+    assert!(doc.process_scrollbar_event(MouseDown, 50.0, 295.0, 400.0, 300.0));
+    assert!(doc.process_scrollbar_event(MouseMove, 100.0, 295.0, 400.0, 300.0));
+    assert_eq!((doc.scroll_x, doc.scroll_y), (100.0, 0.0));
+    assert!(doc.process_scrollbar_event(MouseMove, -100.0, 295.0, 400.0, 300.0));
+    assert_eq!(doc.scroll_x, 0.0);
+    assert!(doc.process_scrollbar_event(MouseUp, -100.0, 295.0, 400.0, 300.0));
+    assert!(doc.process_scrollbar_event(MouseDown, 390.0, 295.0, 400.0, 300.0));
+    assert_eq!(doc.scroll_x, 400.0);
+    assert!(doc.process_scrollbar_event(MouseUp, 390.0, 295.0, 400.0, 300.0));
+
+    for style in ["overflow-x:hidden", "scrollbar-width:none"] {
+        let markup = format!("<svg xmlns='http://www.w3.org/2000/svg' width='800' height='100' style='{style}'/>");
+        let mut doc = renderer.load_svg_document_with_base(&markup, "", 400.0, 300.0);
+        renderer.layout_engine().layout(&mut doc, 400.0);
+        assert!(!doc.process_scrollbar_event(MouseDown, 390.0, 295.0, 400.0, 300.0), "{style}");
+        assert_eq!((doc.scroll_x, doc.scroll_y), (0.0, 0.0), "{style}");
+    }
+
+    let markup = "<svg xmlns='http://www.w3.org/2000/svg' width='800' height='600'/>";
+    let mut doc = renderer.load_svg_document_with_base(markup, "", 400.0, 300.0);
+    renderer.layout_engine().layout(&mut doc, 400.0);
+    assert!(doc.process_scrollbar_event(MouseDown, 395.0, 295.0, 400.0, 300.0));
+    assert!(doc.scrollbar_drag.as_ref().is_some_and(|drag|
+        matches!(drag.kind, crate::types::ScrollbarDragKind::Viewport)));
+    assert_eq!(doc.scroll_x, 0.0);
+    assert!(doc.process_scrollbar_event(MouseUp, 395.0, 295.0, 400.0, 300.0));
+}
+
+#[test]
+fn right_starting_viewport_scrollbar_drags_left_from_zero() {
+    use crate::dom::HtmlEventType::{MouseDown, MouseMove, MouseUp};
+    for (axes, extent) in [
+        ("writing-mode:vertical-rl", "block-size:800px;inline-size:100px"),
+        ("direction:rtl", "width:800px;height:100px"),
+    ] {
+        let mut doc = layout(&format!("<!doctype html><style>html{{{axes}}}body{{margin:0}}</style>\
+            <div style='{extent}'></div>"));
+        assert_eq!(doc.cached_scroll_width(), 800.0, "{axes}");
+        assert_eq!(doc.scroll_x, 0.0);
+        let mut renderer = crate::Renderer::new();
+        let mut pixels = tiny_skia::Pixmap::new(400, 300).unwrap();
+        renderer.render(&mut doc, &mut pixels, 1.0);
+        let left = pixels.pixel(50, 294).unwrap();
+        let right = pixels.pixel(350, 294).unwrap();
+        assert!(right.red() < left.red(), "{axes}: the right thumb is darker than the track");
+
+        assert!(doc.process_scrollbar_event(MouseDown, 350.0, 295.0, 400.0, 300.0));
+        assert!(doc.process_scrollbar_event(MouseMove, 300.0, 295.0, 400.0, 300.0));
+        assert_eq!(doc.scroll_x, -100.0, "{axes}");
+        assert!(doc.process_scrollbar_event(MouseMove, 450.0, 295.0, 400.0, 300.0));
+        assert_eq!(doc.scroll_x, 0.0, "{axes}");
+        assert!(doc.process_scrollbar_event(MouseUp, 450.0, 295.0, 400.0, 300.0));
+        assert!(doc.process_scrollbar_event(MouseDown, 10.0, 295.0, 400.0, 300.0));
+        assert_eq!(doc.scroll_x, -400.0, "{axes}");
+        assert!(doc.process_scrollbar_event(MouseUp, 10.0, 295.0, 400.0, 300.0));
+        assert!(doc.scroll_viewport_by_user(60.0, 0.0, 400.0, 300.0));
+        assert_eq!(doc.scroll_x, -340.0, "{axes}");
+    }
 }
 
 #[test]
@@ -2751,7 +3065,7 @@ fn viewport_ignores_vertical_snap_area_outside_horizontal_snapport() {
     assert!(offscreen.x >= 400.0, "offscreen={offscreen:?}");
     assert!((offscreen.y - 120.0).abs() < 0.5, "offscreen={offscreen:?}");
     assert!((visible.y - 200.0).abs() < 0.5, "visible={visible:?}");
-    assert!(doc.viewport_scroll_to(0.0, 140.0, 400.0, 300.0));
+    doc.viewport_scroll_to(0.0, 140.0, 400.0, 300.0); // Layout already re-snapped (mandatory); may not move.
     assert!(
         (doc.scroll_y - 200.0).abs() < 0.5,
         "scroll_y={}",
@@ -2777,7 +3091,7 @@ fn viewport_ignores_horizontal_snap_area_outside_vertical_snapport() {
     assert!(offscreen.y >= 300.0, "offscreen={offscreen:?}");
     assert!((offscreen.x - 120.0).abs() < 0.5, "offscreen={offscreen:?}");
     assert!((visible.x - 200.0).abs() < 0.5, "visible={visible:?}");
-    assert!(doc.viewport_scroll_to(140.0, 0.0, 400.0, 300.0));
+    doc.viewport_scroll_to(140.0, 0.0, 400.0, 300.0); // Layout already re-snapped (mandatory); may not move.
     assert!(
         (doc.scroll_x - 200.0).abs() < 0.5,
         "scroll_x={}",
@@ -2811,7 +3125,7 @@ fn viewport_rejects_snap_area_invisible_after_scroll_clamp() {
 fn distant_positioned_box_retains_real_viewport_extent_and_snap_target() {
     let mut doc = layout("<style>html,body{margin:0;padding:0}html{scroll-snap-type:y mandatory}#target{position:absolute;top:5000px;left:0;width:100px;height:100px;scroll-snap-align:start}#spacer{height:800px}</style><div id=target></div><div id=spacer></div>");
     assert_eq!(doc.cached_scroll_height(), 5100.0);
-    assert!(doc.viewport_scroll_to(0.0, 400.0, 400.0, 300.0));
+    doc.viewport_scroll_to(0.0, 400.0, 400.0, 300.0); // Layout already re-snapped (mandatory); may not move.
     assert_eq!(doc.scroll_y, 4800.0);
 }
 
@@ -2827,13 +3141,18 @@ fn two_axis_scrollbar_corner_does_not_start_a_vertical_drag() {
     );
     assert!(query(&doc, "#box").unwrap().layout.scroll_width > 40.0);
     assert!(query(&doc, "#box").unwrap().layout.scroll_height > 40.0);
-    assert!(!doc.process_scrollbar_event(
+    // The scroll corner consumes the press (the content under it is clipped
+    // away) but drags neither bar and scrolls nothing.
+    assert!(doc.process_scrollbar_event(
         crate::dom::HtmlEventType::MouseDown,
         35.0,
         35.0,
         400.0,
         300.0,
     ));
+    assert!(doc.scrollbar_drag.is_none());
+    let b = query(&doc, "#box").unwrap();
+    assert_eq!((b.layout.scroll_left, b.layout.scroll_top), (0.0, 0.0));
     assert!(doc.process_scrollbar_event(
         crate::dom::HtmlEventType::MouseDown,
         35.0,
@@ -2913,13 +3232,15 @@ fn padded_scrollbar_hit_regions_match_the_painted_tracks() {
         #inner { width: 120px; height: 120px; }
     </style></head><body><div id="box"><div id="inner"></div></div></body></html>"#,
     );
-    assert!(!doc.process_scrollbar_event(
+    // The scroll corner consumes the press without starting a drag.
+    assert!(doc.process_scrollbar_event(
         crate::dom::HtmlEventType::MouseDown,
         55.0,
         55.0,
         400.0,
         300.0,
     ));
+    assert!(doc.scrollbar_drag.is_none());
     assert!(doc.process_scrollbar_event(
         crate::dom::HtmlEventType::MouseDown,
         55.0,
@@ -3040,7 +3361,7 @@ fn scroll_snap_type_parsed_correctly() {
     let mut ss = Stylesheet::default();
     ss.parse_and_add("#box { scroll-snap-type: y mandatory; }");
     // Apply cascade to a box
-    let mut doc = layout(
+    let doc = layout(
         r#"<html><head><style>
         #box { overflow-y: scroll; height: 100px; scroll-snap-type: y mandatory; }
         .item { scroll-snap-align: start; height: 100px; }
@@ -3229,8 +3550,8 @@ fn snap_targets_include_transforms_before_scroll_margin_outsets() {
         let mut doc = layout(&format!(
             "<style>#box{{height:100px;overflow-y:scroll;scroll-snap-type:y mandatory;scroll-padding-top:10px}}.spacer{{height:100px}}.wrapper{{{wrapper}}}#target{{height:50px;scroll-snap-align:start;scroll-margin-top:15px;{target}}}</style><div id=box><div class=spacer></div><div class=wrapper><div id=target></div></div><div style='height:200px'></div></div>"
         ));
-        let rect = query(&doc, "#box").unwrap().layout.content_rect;
-        doc.process_wheel_event((rect.x + 10.0, rect.y + 10.0), -105.0);
+        // A mandatory container rests on its snap position after layout
+        // (css-scroll-snap-1 §6.2; Chrome: 105 for the first case).
         let top = query(&doc, "#box").unwrap().layout.scroll_top;
         assert!(
             (top - 105.0).abs() < 0.5,
@@ -3324,11 +3645,11 @@ fn snapport_uses_padding_box_not_content_box() {
         .item { flex:none; height:100px; scroll-snap-align:start; }
         </style><div id=box><div class=item></div><div class=item></div><div class=item></div></div>"#,
     );
-    let box_rect = query(&doc, "#box").unwrap().layout.content_rect;
-    doc.process_wheel_event((box_rect.x + 10.0, box_rect.y + 10.0), -110.0);
-
+    // The first item's border starts 20px into the padding box; minus the
+    // 10px scroll-padding it snaps at 10, where the container rests after
+    // layout (Chrome: 10).
     let scroll_top = query(&doc, "#box").unwrap().layout.scroll_top;
-    assert!((scroll_top - 110.0).abs() < 0.5, "scroll_top={scroll_top}");
+    assert!((scroll_top - 10.0).abs() < 0.5, "scroll_top={scroll_top}");
 }
 
 // ── 6. overscroll-behavior parsing ─────────────────────────────────────────────
@@ -3386,5 +3707,238 @@ fn sticky_element_has_sticky_position() {
     </body></html>"#,
     );
     let s = query(&doc, "#sticky").expect("sticky");
-    assert_eq!(s.style.position, crate::types::Position::Sticky);
+    assert_eq!(s.style.box_.position, crate::types::Position::Sticky);
+}
+
+/// css-scroll-snap-1 §6.2: after layout, a viewport with mandatory snapping
+/// rests on a snap position. With the only target past the scroll range,
+/// Chrome settles at the maximum offset (document 5100px tall, viewport 300px).
+#[test]
+fn mandatory_viewport_snapping_resnaps_after_layout() {
+    let doc = layout("<style>html,body{margin:0;padding:0}html{scroll-snap-type:y mandatory}#target{position:absolute;top:5000px;left:0;width:100px;height:100px;scroll-snap-align:start}#spacer{height:800px}</style><div id=target></div><div id=spacer></div>");
+    assert_eq!(doc.scroll_y, 4800.0);
+    let proximity = layout("<style>html,body{margin:0;padding:0}html{scroll-snap-type:y proximity}#target{position:absolute;top:5000px;left:0;width:100px;height:100px;scroll-snap-align:start}</style><div id=target></div>");
+    assert_eq!(proximity.scroll_y, 0.0, "proximity snapping does not move an unsnapped viewport");
+}
+
+/// css-scroll-snap-1 §6.2 for element scroll containers. Chrome, after
+/// `scrollTop = 100` and the first 100px item growing to 150px, re-snaps the
+/// mandatory container to 150; with the last item removed from a container
+/// scrolled to 300 it settles on 200.
+#[test]
+fn mandatory_element_snapping_resnaps_after_layout() {
+    let mut doc = layout("<!doctype html><style>body{margin:0}.s{height:100px;overflow:auto}\
+        .s>div{height:100px;scroll-snap-align:start}#s,#t{scroll-snap-type:y mandatory}\
+        #p{scroll-snap-type:y proximity}</style>\
+        <div id=s class=s><div id=a></div><div></div><div></div><div></div></div>\
+        <div id=t class=s><div></div><div></div><div></div><div id=last></div></div>\
+        <div id=p class=s><div id=pa></div><div></div><div></div><div></div></div>");
+    let [s, t, p, a, pa, last] = ["s", "t", "p", "a", "pa", "last"]
+        .map(|name| doc.get_element_by_id(name).unwrap());
+    doc.element_scroll_to(s, 0.0, 100.0);
+    doc.element_scroll_to(t, 0.0, 300.0);
+    doc.element_scroll_to(p, 0.0, 100.0);
+    assert_eq!((doc.element_scroll_top(s), doc.element_scroll_top(t)), (100.0, 300.0));
+    doc.set_style_property(a, "height", "150px");
+    doc.set_style_property(pa, "height", "150px");
+    doc.set_style_property(last, "display", "none");
+    let mut engine = LayoutEngine::new();
+    engine.layout(&mut doc, 400.0);
+    assert_eq!(doc.element_scroll_top(s), 150.0, "re-snapped to the moved target");
+    assert_eq!(doc.element_scroll_top(t), 200.0, "clamped onto the last snap position");
+    // Scroll anchoring moves the proximity container with its content too.
+    assert_eq!(doc.element_scroll_top(p), 150.0, "anchored, not snapped");
+
+    // Without content moving, only snapping changes the offset: the target
+    // at 0 loses its alignment. Chrome: mandatory 100, proximity 0.
+    let mut doc = layout("<!doctype html><style>.s{height:100px;overflow:auto}\
+        .s>div{height:100px;scroll-snap-align:start}#m{scroll-snap-type:y mandatory}\
+        #p{scroll-snap-type:y proximity}</style>\
+        <div id=m class=s><div id=a></div><div></div><div></div></div>\
+        <div id=p class=s><div id=b></div><div></div><div></div></div>");
+    let [m, p, a, b] = ["m", "p", "a", "b"].map(|name| doc.get_element_by_id(name).unwrap());
+    doc.set_style_property(a, "scroll-snap-align", "none");
+    doc.set_style_property(b, "scroll-snap-align", "none");
+    LayoutEngine::new().layout(&mut doc, 400.0);
+    assert_eq!(doc.element_scroll_top(m), 100.0, "mandatory re-snaps");
+    assert_eq!(doc.element_scroll_top(p), 0.0, "proximity stays");
+}
+
+fn record_scroll_events(doc: &mut Document, target: u32) -> std::sync::Arc<std::sync::Mutex<Vec<String>>> {
+    let log = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    for name in ["scroll", "scrollend"] {
+        let seen = log.clone();
+        doc.add_event_listener(
+            target,
+            name,
+            Box::new(move |event, _| {
+                seen.lock().unwrap().push(format!("{}@{}", event.event_type, event.target));
+            }),
+            crate::dom::events::ListenerOptions::default(),
+        );
+    }
+    log
+}
+
+#[test]
+fn instant_scrolls_fire_scrollend_after_scroll_in_the_same_steps() {
+    let mut doc = layout(
+        r#"<style>body { margin:0; height:900px }
+        #box { overflow:auto; width:100px; height:60px }
+        #inner { width:300px; height:300px }</style>
+        <div id=box><div id=inner></div></div>"#,
+    );
+    let id = query(&doc, "#box").unwrap().node_id;
+    let element = record_scroll_events(&mut doc, id);
+    let document = record_scroll_events(&mut doc, crate::dom::events::DOCUMENT_TARGET);
+    doc.element_scroll_to(id, 0.0, 40.0);
+    doc.viewport_scroll_to(0.0, 50.0, 400.0, 300.0);
+    assert!(element.lock().unwrap().is_empty(), "both wait for the scroll steps");
+    doc.run_scroll_steps();
+    assert_eq!(
+        *element.lock().unwrap(),
+        [format!("scroll@{id}"), format!("scrollend@{id}")]
+    );
+    let doc_target = crate::dom::events::DOCUMENT_TARGET;
+    // Element events do not bubble; the document's own pair arrives last
+    // because every scroll event precedes every scrollend event.
+    assert_eq!(
+        *document.lock().unwrap(),
+        [format!("scroll@{doc_target}"), format!("scrollend@{doc_target}")]
+    );
+    element.lock().unwrap().clear();
+    doc.element_scroll_to(id, 0.0, 40.0);
+    doc.run_scroll_steps();
+    assert!(element.lock().unwrap().is_empty(), "a scroll that moves nothing has no scrollend");
+}
+
+#[test]
+fn smooth_scroll_fires_scrollend_only_when_the_motion_completes() {
+    let mut doc = layout(
+        r#"<style>body { margin:0 }
+        #box { overflow:auto; width:100px; height:60px; scroll-behavior:smooth }
+        #inner { width:300px; height:300px }</style>
+        <div id=box><div id=inner></div></div>"#,
+    );
+    let id = query(&doc, "#box").unwrap().node_id;
+    let log = record_scroll_events(&mut doc, id);
+    let start = std::time::Instant::now();
+    doc.element_scroll_to(id, 0.0, 100.0);
+    doc.tick_smooth_scrolls(start + std::time::Duration::from_millis(100));
+    doc.run_scroll_steps();
+    assert_eq!(*log.lock().unwrap(), [format!("scroll@{id}")]);
+    // Replacing the motion aborts the first scroll without completing it.
+    doc.element_scroll_to(id, 0.0, 120.0);
+    doc.tick_smooth_scrolls(start + std::time::Duration::from_secs(2));
+    doc.run_scroll_steps();
+    assert_eq!(doc.element_scroll_top(id), 120.0);
+    assert_eq!(
+        *log.lock().unwrap(),
+        [format!("scroll@{id}"), format!("scroll@{id}"), format!("scrollend@{id}")]
+    );
+}
+
+#[test]
+fn wheel_scroll_fires_one_scrollend_after_the_quiet_period() {
+    let mut doc = layout(
+        r#"<style>body { margin:0 }
+        #box { overflow:auto; width:100px; height:60px }
+        #inner { width:300px; height:300px }</style>
+        <div id=box><div id=inner></div></div>"#,
+    );
+    let id = query(&doc, "#box").unwrap().node_id;
+    let log = record_scroll_events(&mut doc, id);
+    assert!(doc.process_wheel_event((20.0, 20.0), -20.0));
+    assert!(doc.process_wheel_event((20.0, 20.0), -20.0));
+    doc.run_scroll_steps();
+    assert_eq!(*log.lock().unwrap(), [format!("scroll@{id}")]);
+    assert!(doc.has_user_scroll_end_deadline(), "the pending scroll end needs a frame clock");
+    doc.tick_smooth_scrolls(std::time::Instant::now());
+    doc.run_scroll_steps();
+    assert_eq!(log.lock().unwrap().len(), 1, "still inside the quiet period");
+    doc.tick_smooth_scrolls(
+        std::time::Instant::now() + crate::types::input_scroll::USER_SCROLL_END_QUIET_PERIOD * 2,
+    );
+    doc.run_scroll_steps();
+    assert_eq!(*log.lock().unwrap(), [format!("scroll@{id}"), format!("scrollend@{id}")]);
+    assert!(doc.user_scroll_end_deadlines.is_empty());
+}
+
+#[test]
+fn scrollbar_drag_fires_scrollend_on_release_only_if_it_scrolled() {
+    use crate::dom::HtmlEventType::{MouseDown, MouseMove, MouseUp};
+    let mut doc = layout(
+        r#"<style>body { margin:0 }
+        #box { overflow-y:scroll; width:100px; height:100px }
+        #inner { height:400px }</style>
+        <div id=box><div id=inner></div></div>"#,
+    );
+    let id = query(&doc, "#box").unwrap().node_id;
+    let log = record_scroll_events(&mut doc, id);
+    let rect = query(&doc, "#box").unwrap().layout.padding_rect;
+    let bar_x = rect.x + rect.w - 4.0;
+    // Pressing on the thumb and releasing without moving scrolls nothing.
+    assert!(doc.process_scrollbar_event(MouseDown, bar_x, rect.y + 5.0, 400.0, 300.0));
+    assert!(doc.process_scrollbar_event(MouseUp, bar_x, rect.y + 5.0, 400.0, 300.0));
+    doc.run_scroll_steps();
+    assert!(log.lock().unwrap().is_empty());
+    assert!(doc.process_scrollbar_event(MouseDown, bar_x, rect.y + 5.0, 400.0, 300.0));
+    assert!(doc.process_scrollbar_event(MouseMove, bar_x, rect.y + 25.0, 400.0, 300.0));
+    doc.run_scroll_steps();
+    assert_eq!(*log.lock().unwrap(), [format!("scroll@{id}")], "a held drag is not complete");
+    assert!(doc.process_scrollbar_event(MouseUp, bar_x, rect.y + 25.0, 400.0, 300.0));
+    doc.run_scroll_steps();
+    assert_eq!(*log.lock().unwrap(), [format!("scroll@{id}"), format!("scrollend@{id}")]);
+}
+
+/// WPT css-ruby `block-ruby-003`: text inserted into each ruby with a
+/// layout after every insertion must leave the document as tall as a fresh
+/// layout of the result (the incremental page kept a scrollbar).
+#[test]
+fn incremental_ruby_insertions_keep_the_fresh_document_height() {
+    let style = "<style>html,body{font:10px/1 monospace}ruby{display:ruby}rbb{display:block ruby}grid{display:grid}\
+        .mbp{margin:1px 3px 5px 7px;padding:3px 5px 7px 1px;border-width:3px 1px 7px 5px;border-style:solid}\
+        rbc{display:ruby-base-container}rtc{display:ruby-text-container}</style>";
+    let body = |x: &str| format!("{style}<ruby class=mbp>{x}<rt>る</rt></ruby>\
+        <grid>A<ruby class=mbp>{x}<rt>る</rt></ruby>B</grid>\
+        <grid>A<ruby class=mbp>{x}<rt>る</rt></ruby>B</grid>\
+        <grid>A<ruby>{x}<rt>る</rt></ruby><ruby>{x}<rbc></rbc></ruby>B</grid>\
+        <grid>A<ruby>{x}</ruby><ruby>{x}<rbc><rt>る</rt></rbc></ruby>B</grid>\
+        <ruby>{x}<rt><rbb>{x}る</rbb></rt></ruby>\
+        <ruby>{x}<rbc><rbb>{x}る</rbb></rbc></ruby>\
+        <ruby>{x}<rtc><rbb>{x}る</rbb></rtc></ruby>\
+        <rbb class=mbp>{x}</rbb><rbb class=mbp>{x}<rt>る</rt></rbb><rbb class=mbp>{x}<rb>X</rb></rbb>");
+    let mut engine = LayoutEngine::new();
+    engine.viewport_w = 800.0;
+    engine.viewport_h = 600.0;
+    let mut doc = parse_html(&body(""));
+    engine.layout(&mut doc, 800.0);
+    let mut targets = crate::dom::query_selector_all_ids(&doc.root, "ruby,rbb");
+    targets.sort();
+    let mut heights = Vec::new();
+    for id in targets {
+        let text = doc.create_text_node("X");
+        match doc.get_node(id).and_then(|node| node.children.first()).map(|child| child.node_id) {
+            Some(first) => doc.insert_before(id, text, first),
+            None => doc.append_child(id, text),
+        }
+        engine.layout(&mut doc, 800.0);
+        heights.push(doc.root.layout.scroll_height);
+    }
+    let mut fresh = parse_html(&body("X"));
+    let mut fresh_engine = LayoutEngine::new();
+    fresh_engine.viewport_w = 800.0;
+    fresh_engine.viewport_h = 600.0;
+    fresh_engine.layout(&mut fresh, 800.0);
+    fn dump(node: &crate::types::WebCore, depth: usize, out: &mut String) {
+        out.push_str(&format!("{}{} {:?} sh={} dirty={}\n", "  ".repeat(depth), node.tag,
+            node.layout.margin_rect, node.layout.scroll_height, node.layout.layout_dirty));
+        for child in &node.children { dump(child, depth + 1, out); }
+    }
+    let (mut incremental, mut fresh_dump) = (String::new(), String::new());
+    dump(&doc.root, 0, &mut incremental);
+    dump(&fresh.root, 0, &mut fresh_dump);
+    assert!((doc.cached_scroll_height() - fresh.cached_scroll_height()).abs() < 1.0,
+        "incremental {} fresh {} steps {heights:?}\n{incremental}\nFRESH\n{fresh_dump}",
+        doc.cached_scroll_height(), fresh.cached_scroll_height());
 }

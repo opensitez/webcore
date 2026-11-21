@@ -141,8 +141,8 @@ fn grid_shorthand_grammar_css_wide_resets_and_inherits_every_longhand() {
         assert_eq!(actual, copied, "{id:?}");
     }
     let rollback = &crate::dom::query_selector(&doc.root, "#rollback").unwrap().style;
-    assert_eq!(rollback.grid_auto_flow, GridAutoFlow::Row);
-    assert_eq!(rollback.grid_auto_rows, GridTrackSize::fixed(10.0));
+    assert_eq!(rollback.layout.grid_auto_flow, GridAutoFlow::Row);
+    assert_eq!(rollback.layout.grid_auto_rows, GridTrackSize::fixed(10.0));
     assert_eq!(rollback.rare().grid_auto_rows_tail, vec![GridTrackSize::fixed(15.0)]);
     assert_eq!(rollback.rare().grid_template_columns, vec![GridTrackSize::fixed(60.0)]);
 }
@@ -170,7 +170,7 @@ fn grid_shorthand_grammar_prepared_and_substituted_payloads_keep_their_contracts
     let mut doc = crate::parse_html(r#"<style>#grid{--grid:auto-flow 20px 30px / 1fr;grid:var(--grid)}</style><div id=grid></div>"#);
     crate::layout::LayoutEngine::new().layout(&mut doc, 500.0);
     let style = &crate::dom::query_selector(&doc.root, "#grid").unwrap().style;
-    assert_eq!(style.grid_auto_rows, GridTrackSize::fixed(20.0));
+    assert_eq!(style.layout.grid_auto_rows, GridTrackSize::fixed(20.0));
     assert_eq!(style.rare().grid_auto_rows_tail, vec![GridTrackSize::fixed(30.0)]);
 }
 
@@ -363,11 +363,11 @@ fn grid_template_grammar_resets_only_explicit_grid_and_all_old_line_metadata() {
     apply_property(&mut style, "grid-template-columns", "[old] repeat(auto-fit,20px)");
     apply_property(&mut style, "grid-template-rows", "subgrid [old]");
     apply_property(&mut style, "grid-template", r#"[top] "a" [bottom]"#);
-    assert!(!style.subgrid_rows && !style.subgrid_columns);
+    assert!(!style.layout.subgrid_rows && !style.layout.subgrid_columns);
     assert!(style.rare().auto_repeat_columns.is_empty());
     assert!(!style.rare().auto_fit_columns);
-    assert!(style.grid_col_line_names.is_empty());
-    assert!(!style.grid_row_line_names.contains_key("old"));
+    assert!(style.layout.grid_col_line_names.is_empty());
+    assert!(!style.layout.grid_row_line_names.contains_key("old"));
     assert_eq!(style.rare().grid_template_rows[0].kind, GridTrackKind::Auto);
     apply_property(&mut style, "grid-template", "none");
     assert_eq!(style, implicit);

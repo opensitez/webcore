@@ -139,8 +139,8 @@ fn bidi_link_hover_and_activation_follow_painted_runs() {
             assert_eq!(doc.pointer_link(point, 0).as_deref(), Some(href));
             doc.process_mouse_event(crate::dom::HtmlEventType::MouseMove, point, 0);
             renderer.layout_engine().layout(&mut doc, 600.0);
-            assert!(doc.get_node(target).unwrap().style.text_decoration.underline);
-            assert!(!doc.get_node(doc.get_element_by_id(other).unwrap()).unwrap().style.text_decoration.underline);
+            assert!(doc.get_node(target).unwrap().style.box_.text_decoration.underline);
+            assert!(!doc.get_node(doc.get_element_by_id(other).unwrap()).unwrap().style.box_.text_decoration.underline);
             doc.scroll_y = 40.0;
             assert_eq!(doc.element_from_point(point.0, point.1 - 40.0), Some(target));
             doc.scroll_y = 0.0;
@@ -176,7 +176,7 @@ fn wrapped_mixed_direction_links_keep_only_the_painted_link_hovered() {
                     doc.process_mouse_event(crate::dom::HtmlEventType::MouseMove, point, 0);
                     renderer.layout_engine().layout(&mut doc, 600.0);
                     for id in ["first", "second"] {
-                        assert!(!doc.get_node(doc.get_element_by_id(id).unwrap()).unwrap().style.text_decoration.underline);
+                        assert!(!doc.get_node(doc.get_element_by_id(id).unwrap()).unwrap().style.box_.text_decoration.underline);
                     }
                     continue;
                 };
@@ -188,8 +188,8 @@ fn wrapped_mixed_direction_links_keep_only_the_painted_link_hovered() {
                 assert_eq!(doc.pointer_link(point, 0).as_deref(), Some(href));
                 doc.process_mouse_event(crate::dom::HtmlEventType::MouseMove, point, 0);
                 renderer.layout_engine().layout(&mut doc, 600.0);
-                assert!(doc.get_node(anchor).unwrap().style.text_decoration.underline);
-                assert!(!doc.get_node(doc.get_element_by_id(other).unwrap()).unwrap().style.text_decoration.underline);
+                assert!(doc.get_node(anchor).unwrap().style.box_.text_decoration.underline);
+                assert!(!doc.get_node(doc.get_element_by_id(other).unwrap()).unwrap().style.box_.text_decoration.underline);
                 doc.scroll_y = 40.0;
                 assert_eq!(doc.element_from_point(point.0, point.1 - 40.0), Some(target));
                 doc.scroll_y = 0.0;
@@ -199,7 +199,7 @@ fn wrapped_mixed_direction_links_keep_only_the_painted_link_hovered() {
             doc.process_mouse_event(crate::dom::HtmlEventType::MouseMove, (0.0, 0.0), 0);
             renderer.layout_engine().layout(&mut doc, 600.0);
             for id in ["first", "second"] {
-                assert!(!doc.get_node(doc.get_element_by_id(id).unwrap()).unwrap().style.text_decoration.underline);
+                assert!(!doc.get_node(doc.get_element_by_id(id).unwrap()).unwrap().style.box_.text_decoration.underline);
             }
         }
     }
@@ -282,8 +282,8 @@ fn anonymous_inline_pointer_targets_survive_geometry_changes_without_changing_te
         doc.process_mouse_event(crate::dom::HtmlEventType::MouseMove, point, 0);
         engine.layout(&mut doc, 600.0);
         assert_eq!(doc.hovered_box, inline);
-        assert_eq!(doc.get_node(inline).unwrap().style.background_color, Color::rgb(255, 238, 136));
-        assert_eq!(doc.get_node(sibling).unwrap().style.background_color, Color::rgb(170, 204, 255));
+        assert_eq!(doc.get_node(inline).unwrap().style.background.background_color, Color::rgb(255, 238, 136));
+        assert_eq!(doc.get_node(sibling).unwrap().style.background.background_color, Color::rgb(170, 204, 255));
         let rect = doc.get_node(size).unwrap().layout.border_rect;
         doc.process_mouse_event(crate::dom::HtmlEventType::MouseMove, (rect.x + 5.0, rect.y + 5.0), 0);
         engine.layout(&mut doc, 600.0);
@@ -489,13 +489,13 @@ fn coalesced_pointer_moves_clear_the_last_painted_hover() {
     engine.layout(&mut doc, 800.0);
     for id in ["a", "b"] {
         assert_eq!(
-            find_by_id(&doc.root, id).unwrap().style.background_color,
+            find_by_id(&doc.root, id).unwrap().style.background.background_color,
             Color::rgb(255, 255, 255),
             "{id} retained an obsolete hover"
         );
     }
     assert_eq!(
-        find_by_id(&doc.root, "c").unwrap().style.background_color,
+        find_by_id(&doc.root, "c").unwrap().style.background.background_color,
         Color::rgb(255, 0, 0)
     );
 }
@@ -527,7 +527,7 @@ fn mouse_leave_preserves_previous_hover_for_recascade() {
     eng.viewport_h = 900.0;
     eng.layout(&mut doc, 800.0);
     assert_eq!(
-        find_by_id(&doc.root, "link").unwrap().style.color,
+        find_by_id(&doc.root, "link").unwrap().style.text.color,
         Color::rgb(255, 0, 0)
     );
 
@@ -538,7 +538,7 @@ fn mouse_leave_preserves_previous_hover_for_recascade() {
     );
     eng.layout(&mut doc, 800.0);
     assert_eq!(
-        find_by_id(&doc.root, "link").unwrap().style.color,
+        find_by_id(&doc.root, "link").unwrap().style.text.color,
         Color::rgb(0, 0, 0)
     );
 }
@@ -575,7 +575,7 @@ fn mouse_leave_after_incremental_hover_relayout_clears_hover() {
         hovered.style.font_size_px(16.0, 16.0) > normal_font,
         "hover should enlarge the link for the regression setup"
     );
-    assert_eq!(hovered.style.color, Color::rgb(255, 0, 0));
+    assert_eq!(hovered.style.text.color, Color::rgb(255, 0, 0));
 
     assert!(
         doc.process_mouse_event(crate::dom::HtmlEventType::MouseMove, (400.0, 400.0), 0),
@@ -583,7 +583,7 @@ fn mouse_leave_after_incremental_hover_relayout_clears_hover() {
     );
     eng.layout(&mut doc, 800.0);
     let cleared = find_by_id(&doc.root, "link").unwrap();
-    assert_eq!(cleared.style.color, Color::rgb(0, 0, 0));
+    assert_eq!(cleared.style.text.color, Color::rgb(0, 0, 0));
     assert_eq!(cleared.style.font_size_px(16.0, 16.0), normal_font);
 }
 
@@ -645,7 +645,7 @@ fn incremental_hover_keeps_rem_font_sizes_on_computed_root() {
         "incremental hover recascade must keep rem units on the computed root font"
     );
     assert!(
-        strong.style.text_decoration.underline,
+        strong.style.box_.text_decoration.underline,
         "the hover descendant rule should still apply"
     );
 }
@@ -667,12 +667,12 @@ fn hover_self_changes_color() {
 
     // Before hover: color should be black
     let btn = find_by_id(&doc.root, "btn").unwrap();
-    assert_eq!(btn.style.color, Color::rgb(0, 0, 0), "before hover: black");
+    assert_eq!(btn.style.text.color, Color::rgb(0, 0, 0), "before hover: black");
 
     // After hovering #btn
     recascade_with_hover(&mut doc, "btn");
     let btn = find_by_id(&doc.root, "btn").unwrap();
-    assert_eq!(btn.style.color, Color::rgb(255, 0, 0), "after hover: red");
+    assert_eq!(btn.style.text.color, Color::rgb(255, 0, 0), "after hover: red");
 }
 
 #[test]
@@ -697,10 +697,10 @@ fn hover_color_updates_inherited_text_descendant_style() {
     recascade_with_hover(&mut doc, "btn");
 
     let btn = find_by_id(&doc.root, "btn").unwrap();
-    assert_eq!(btn.style.color, Color::rgb(255, 255, 255));
+    assert_eq!(btn.style.text.color, Color::rgb(255, 255, 255));
     let text = find_text_descendant(btn).unwrap();
     assert_eq!(
-        text.style.color,
+        text.style.text.color,
         Color::rgb(255, 255, 255),
         "hover-swapped inherited color must reach cached text-node styles"
     );
@@ -730,7 +730,7 @@ fn parent_hover_reveals_child_display_block() {
     // Before hover: dropdown should be display:none (no height)
     let dropdown = find_by_id(&doc.root, "dropdown").unwrap();
     assert_eq!(
-        dropdown.style.display,
+        dropdown.style.box_.display,
         Display::None,
         "before hover: dropdown should be display:none"
     );
@@ -739,7 +739,7 @@ fn parent_hover_reveals_child_display_block() {
     recascade_with_hover(&mut doc, "menu");
     let dropdown = find_by_id(&doc.root, "dropdown").unwrap();
     assert_ne!(
-        dropdown.style.display,
+        dropdown.style.box_.display,
         Display::None,
         "after hovering parent: dropdown should be display:block"
     );
@@ -805,7 +805,7 @@ fn hover_on_sibling_within_parent_activates_child() {
     recascade_with_hover(&mut doc, "label");
     let dropdown = find_by_id(&doc.root, "dropdown").unwrap();
     assert_ne!(
-        dropdown.style.display,
+        dropdown.style.box_.display,
         Display::None,
         "hovering sibling label should activate parent:hover child rule"
     );
@@ -834,7 +834,7 @@ fn hover_outside_parent_does_not_activate_child() {
     recascade_with_hover(&mut doc, "outside");
     let dropdown = find_by_id(&doc.root, "dropdown").unwrap();
     assert_eq!(
-        dropdown.style.display,
+        dropdown.style.box_.display,
         Display::None,
         "hovering outside parent should NOT activate dropdown"
     );
@@ -869,12 +869,12 @@ fn only_hovered_menu_opens() {
     let sub1 = find_by_id(&doc.root, "sub1").unwrap();
     let sub2 = find_by_id(&doc.root, "sub2").unwrap();
     assert_ne!(
-        sub1.style.display,
+        sub1.style.box_.display,
         Display::None,
         "hovered menu should open"
     );
     assert_eq!(
-        sub2.style.display,
+        sub2.style.box_.display,
         Display::None,
         "other menu should stay closed"
     );
@@ -902,7 +902,7 @@ fn grandparent_hover_affects_grandchild() {
     recascade_with_hover(&mut doc, "container");
     let tip = find_by_id(&doc.root, "tip").unwrap();
     assert!(
-        tip.style.visibility,
+        tip.style.text.visibility,
         "grandparent hover should make grandchild visible"
     );
 }
@@ -927,11 +927,11 @@ fn hover_swap_preserves_non_hover_pseudo_styles() {
 
     let item = find_by_id(&doc.root, "item").unwrap();
     assert_eq!(
-        item.style.selection_style.as_ref().map(|style| style.color),
+        item.style.selection_style.as_ref().map(|style| style.text.color),
         Some(Color::rgb(10, 20, 30))
     );
     assert_eq!(
-        item.style.marker_style.as_ref().map(|style| style.color),
+        item.style.marker_style.as_ref().map(|style| style.text.color),
         Some(Color::rgb(40, 50, 60))
     );
 
@@ -941,7 +941,7 @@ fn hover_swap_preserves_non_hover_pseudo_styles() {
             .style
             .placeholder_style
             .as_ref()
-            .map(|style| style.color),
+            .map(|style| style.text.color),
         Some(Color::rgb(70, 80, 90))
     );
 }
@@ -981,7 +981,7 @@ fn usps_nav_dropdown_max_height_on_hover() {
     let dd = find_by_id(&doc.root, "dropdown").unwrap();
     eprintln!(
         "after hover link: dropdown max_height={:?} h={}",
-        dd.style.max_height, dd.layout.content_rect.h
+        dd.style.box_.max_height, dd.layout.content_rect.h
     );
     assert!(
         dd.layout.content_rect.h > 5.0,
@@ -1045,7 +1045,7 @@ fn usps_hover_before_and_dropdown_on_link_hover() {
     let dd2 = find_by_id(&doc.root, "dd2").unwrap();
     eprintln!(
         "[test] after hover link1: dd1 max_height={:?} h={}, dd2 h={}",
-        dd1.style.max_height, dd1.layout.content_rect.h, dd2.layout.content_rect.h
+        dd1.style.box_.max_height, dd1.layout.content_rect.h, dd2.layout.content_rect.h
     );
     assert!(
         dd1.layout.content_rect.h > 5.0,
@@ -1113,13 +1113,13 @@ fn hover_reverts_on_hover_out() {
     // Hover on btn
     recascade_with_hover(&mut doc, "btn");
     let btn = find_by_id(&doc.root, "btn").unwrap();
-    assert_eq!(btn.style.color, Color::rgb(255, 0, 0), "hovered: red");
+    assert_eq!(btn.style.text.color, Color::rgb(255, 0, 0), "hovered: red");
 
     // Hover on a different element (simulates hover-out of btn)
     recascade_with_hover(&mut doc, "other");
     let btn = find_by_id(&doc.root, "btn").unwrap();
     assert_eq!(
-        btn.style.color,
+        btn.style.text.color,
         Color::rgb(0, 0, 0),
         "after hover-out: should revert to black"
     );
@@ -1228,11 +1228,11 @@ fn float_blockifies_whatever_the_declaration_order() {
         800.0,
     );
     assert_eq!(
-        find_by_id(&doc.root, "a").unwrap().style.display,
+        find_by_id(&doc.root, "a").unwrap().style.box_.display,
         Display::Block
     );
     assert_eq!(
-        find_by_id(&doc.root, "b").unwrap().style.display,
+        find_by_id(&doc.root, "b").unwrap().style.box_.display,
         Display::Block
     );
 }
@@ -1253,19 +1253,19 @@ fn absolute_position_blockifies_display() {
         800.0,
     );
     assert_eq!(
-        find_by_id(&doc.root, "a").unwrap().style.display,
+        find_by_id(&doc.root, "a").unwrap().style.box_.display,
         Display::Block
     );
     assert_eq!(
-        find_by_id(&doc.root, "b").unwrap().style.display,
+        find_by_id(&doc.root, "b").unwrap().style.box_.display,
         Display::Block
     );
     assert_eq!(
-        find_by_id(&doc.root, "c").unwrap().style.display,
+        find_by_id(&doc.root, "c").unwrap().style.box_.display,
         Display::Flex
     );
     assert_eq!(
-        find_by_id(&doc.root, "d").unwrap().style.display,
+        find_by_id(&doc.root, "d").unwrap().style.box_.display,
         Display::Inline,
         "an in-flow box keeps its inline display"
     );
@@ -1287,8 +1287,8 @@ fn hover_recascade_agrees_about_blockified_display() {
     );
     let read = |d: &Document| {
         (
-            find_by_class(&d.root, "logo").unwrap().style.display,
-            find_by_class(&d.root, "clip").unwrap().style.display,
+            find_by_class(&d.root, "logo").unwrap().style.box_.display,
+            find_by_class(&d.root, "clip").unwrap().style.box_.display,
         )
     };
     let first = read(&doc);
@@ -1632,7 +1632,7 @@ fn mozilla_shaped_hover_dropdown_hits_and_activates_panel_link() {
         find_by_id(&doc.root, "products-panel")
             .unwrap()
             .style
-            .display,
+            .box_.display,
         Display::None
     ));
 
@@ -1653,7 +1653,7 @@ fn mozilla_shaped_hover_dropdown_hits_and_activates_panel_link() {
     eng.layout(&mut doc, 800.0);
 
     let panel = find_by_id(&doc.root, "products-panel").unwrap();
-    assert!(matches!(panel.style.display, Display::Block));
+    assert!(matches!(panel.style.box_.display, Display::Block));
 
     let first_product = find_by_id(&doc.root, "first-product").unwrap();
     let target_id = first_product.node_id;

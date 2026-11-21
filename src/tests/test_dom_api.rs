@@ -4,6 +4,21 @@ use crate::dom::arena::NodeId;
 use crate::html::parse_html;
 use crate::types::{CssLength, Rect};
 
+/// CSSOM `getPropertyValue(shorthand)` serializes the longhands it was set
+/// to; setting that serialization back must declare the same longhands.
+fn assert_shorthand_serialization_round_trips(doc: &crate::types::Document, div: u32, shorthand: &str, specified: &str) {
+    let serialized = doc.get_style_property(div, shorthand).unwrap_or_default();
+    assert!(!serialized.is_empty(), "{shorthand} serializes");
+    let important = if specified.ends_with("!important") { " !important" } else { "" };
+    let css_text = |value: &str| {
+        let mut fresh = parse_html("<ul><li></li></ul>");
+        let id = fresh.query_selector("li").unwrap();
+        fresh.set_style_property(id, shorthand, value);
+        fresh.style_css_text(id)
+    };
+    assert_eq!(css_text(&format!("{serialized}{important}")), css_text(specified), "{shorthand}: {serialized}");
+}
+
 #[test]
 fn anchor_fragment_scroll_nested_start_alignment_and_viewport() {
     let mut renderer = crate::Renderer::new();
@@ -499,9 +514,9 @@ fn picture_dimension_source_supports_partial_invalid_and_percentage_hints() {
     ] {
         let doc = parse_html(&format!("<picture><source srcset='same.png' {attrs}><img id=target src='same.png' width=25 height=25></picture>"));
         let node = doc.find_webcore(doc.get_element_by_id("target").unwrap()).unwrap();
-        assert_eq!(node.style.width, width, "{attrs}");
-        assert_eq!(node.style.height, height, "{attrs}");
-        assert_eq!(node.style.aspect_ratio, ratio, "{attrs}");
+        assert_eq!(node.style.box_.width, width, "{attrs}");
+        assert_eq!(node.style.box_.height, height, "{attrs}");
+        assert_eq!(node.style.box_.aspect_ratio, ratio, "{attrs}");
         assert_eq!((node.image_width, node.image_height), (0, 0));
         assert_eq!(doc.get_attribute(node.node_id, "width").as_deref(), Some("25"));
     }
@@ -544,9 +559,9 @@ fn picture_source_dimensions_are_css_hints_not_natural_metadata() {
     let node = doc.find_webcore(img).unwrap();
     assert_eq!(node.resolved_src, "https://example.test/hero.webp");
     assert_eq!((node.image_width, node.image_height), (0, 0));
-    assert_eq!(node.style.width, crate::types::CssLength::Percent(100.0));
-    assert_eq!(node.style.height, crate::types::CssLength::Auto);
-    assert_eq!(node.style.aspect_ratio, Some(640.0 / 360.0));
+    assert_eq!(node.style.box_.width, crate::types::CssLength::Percent(100.0));
+    assert_eq!(node.style.box_.height, crate::types::CssLength::Auto);
+    assert_eq!(node.style.box_.aspect_ratio, Some(640.0 / 360.0));
     assert_eq!(
         doc.get_attribute(img, "style").as_deref(),
         Some("width:100%;height:auto")
@@ -589,6 +604,237 @@ fn query_selector_by_id() {
 }
 
 #[test]
+fn elements_from_point_preserves_negative_transformed_and_pseudo_order() {
+    let mut renderer = crate::Renderer::new();
+    let doc = renderer.load_html_vp(r#"<!doctype html><style>
+        body { margin: 0 }
+        #stack { position: absolute; inset: 0 auto auto 0; width: 180px; height: 90px; z-index: 0 }
+        #behind, #front { position: absolute; top: 12px; left: 12px; width: 60px; height: 45px }
+        #behind { z-index: -1 }
+        #flow { margin: 12px; width: 60px; height: 45px }
+        #front { transform: translateX(20px); z-index: 2 }
+        #owner, #middle { position: absolute; top: 105px; left: 12px; width: 60px; height: 32px }
+        #owner::before { position: absolute; inset: 0; content: ""; z-index: 2 }
+        #middle { z-index: 1 }
+        </style><div id=stack><div id=behind></div><div id=flow></div><div id=front></div></div>
+        <div id=owner></div><div id=middle></div>"#, 220.0, 180.0);
+    let [stack, behind, flow, front, owner, middle] = ["stack", "behind", "flow", "front", "owner", "middle"]
+        .map(|name| doc.get_element_by_id(name).unwrap());
+    let root = doc.document_element().unwrap();
+
+    // All these positioned boxes are transparent and have no painted text.
+    let overlap = doc.elements_from_point(45.0, 30.0);
+    assert!(overlap.starts_with(&[front, flow, behind, stack]), "{overlap:?}");
+    assert_eq!(overlap.last(), Some(&root));
+    let before_transform = doc.elements_from_point(20.0, 30.0);
+    assert!(before_transform.starts_with(&[flow, behind, stack]), "{before_transform:?}");
+    assert!(!before_transform.contains(&front));
+
+    let interleaved = doc.elements_from_point(25.0, 115.0);
+    assert!(interleaved.starts_with(&[owner, middle, owner]), "{interleaved:?}");
+    assert_eq!(interleaved.last(), Some(&root));
+}
+
+#[test]
+fn elements_from_point_preserves_projected_depth_and_the_parent_plane() {
+    let mut renderer = crate::Renderer::new();
+    let doc = renderer.load_html_vp(r#"<!doctype html><style>
+        body { margin: 0 }
+        #stage { position: relative; width: 120px; height: 120px;
+                 transform: translateZ(0px); transform-style: preserve-3d; background: white }
+        #front, #rear { position: absolute; inset: 10px; }
+        #front { background: red; transform: translateZ(40px) }
+        #rear { background: blue; transform: translateZ(-40px) }
+        </style><div id=stage><div id=front></div><div id=rear></div></div>"#, 200.0, 160.0);
+    let [front, stage, rear] = ["front", "stage", "rear"]
+        .map(|name| doc.get_element_by_id(name).unwrap());
+    let at = doc.elements_from_point(40.0, 40.0);
+    assert_eq!(doc.element_from_point(40.0, 40.0), Some(front));
+    assert!(at.starts_with(&[front, stage, rear]), "{at:?}");
+}
+
+#[test]
+fn elements_from_point_preserves_svg_shape_and_foreign_object_order() {
+    let mut renderer = crate::Renderer::new();
+    let doc = renderer.load_html_vp(r#"<!doctype html><style>
+        body { margin: 0 }
+        #content { position: relative; width: 80px; height: 60px }
+        #inner { position: absolute; inset: 5px }
+        </style><svg id=svg width=180 height=120>
+        <rect id=back x=5 y=5 width=65 height=60 fill=blue />
+        <rect x=5 y=5 width=65 height=60 fill=green pointer-events=none />
+        <rect id=top x=10 y=10 width=50 height=45 fill=red />
+        <foreignObject id=foreign x=85 y=15 width=80 height=60>
+            <div xmlns="http://www.w3.org/1999/xhtml" id=content><div id=inner></div></div>
+        </foreignObject></svg>"#, 200.0, 160.0);
+    let [svg, back, top, foreign, content, inner] = ["svg", "back", "top", "foreign", "content", "inner"]
+        .map(|name| doc.get_element_by_id(name).unwrap());
+    let shapes = doc.elements_from_point(26.0, 26.0);
+    assert!(shapes.starts_with(&[top, back, svg]), "{shapes:?}");
+    let html_content = doc.elements_from_point(110.0, 36.0);
+    assert!(html_content.starts_with(&[inner, content, foreign, svg]), "{html_content:?}");
+}
+
+#[test]
+fn elements_from_point_combines_inline_aliases_and_honors_clips() {
+    let mut renderer = crate::Renderer::new();
+    let doc = renderer.load_html_vp(r#"<!doctype html><style>
+        html { overflow: scroll }
+        body { margin: 0; min-height: 300px; min-width: 300px }
+        #clip { position: absolute; top: 20px; left: 10px; width: 54px; height: 34px; overflow: hidden }
+        #clipped { width: 90px; height: 24px; transform: translateX(4px) }
+        #inline-layout { position: absolute; top: 100px; left: 10px; font: 20px / 7px monospace }
+        </style><div id=clip><div id=clipped></div></div>
+        <div id=inline-layout><span id=inline-owner>AAAA<br>BBBB</span></div>"#, 220.0, 180.0);
+    let [clipped, inline_owner] = ["clipped", "inline-owner"].map(|name| doc.get_element_by_id(name).unwrap());
+    let root = doc.document_element().unwrap();
+    assert!(doc.elements_from_point(20.0, 30.0).contains(&clipped));
+    assert!(!doc.elements_from_point(75.0, 30.0).contains(&clipped));
+    assert!(doc.elements_from_point(-1.0, 30.0).is_empty());
+    assert!(doc.elements_from_point(221.0, 30.0).is_empty());
+    let scrollbar = doc.root.style.scrollbar_width_px();
+    assert!(scrollbar > 0.0);
+    assert!(doc.elements_from_point(220.0 - scrollbar / 2.0, 60.0).is_empty());
+    assert!(doc.elements_from_point(60.0, 180.0 - scrollbar / 2.0).is_empty());
+
+    let fragments = doc.get_client_rects(inline_owner);
+    assert!(fragments.len() >= 2, "{fragments:?}");
+    let (first, last) = (fragments[0], *fragments.last().unwrap());
+    let (left, right) = (first.x.max(last.x), first.right().min(last.right()));
+    let (top, bottom) = (first.y.max(last.y), first.bottom().min(last.bottom()));
+    assert!(left < right && top < bottom, "{fragments:?}");
+    let inline = doc.elements_from_point((left + right) / 2.0, (top + bottom) / 2.0);
+    assert_eq!(inline.first(), Some(&inline_owner));
+    assert_eq!(inline.iter().filter(|&&id| id == inline_owner).count(), 1);
+    assert_eq!(inline.last(), Some(&root));
+}
+
+#[test]
+fn elements_from_point_keeps_eligible_descendants_and_containing_block_clips() {
+    let mut renderer = crate::Renderer::new();
+    let doc = renderer.load_html_vp(r#"<!doctype html><style>
+        body { margin: 0 }
+        #scroller, #containing-block { position: absolute; left: 10px; width: 40px; height: 40px; overflow: hidden }
+        #scroller { top: 10px }
+        #containing-block { top: 80px; transform: translateX(0px) }
+        #escaping, #clipped { position: fixed; left: 65px; width: 20px; height: 20px }
+        #escaping { top: 20px }
+        #clipped { top: 10px }
+        #hidden { position: absolute; left: 120px; width: 40px; height: 40px; visibility: hidden }
+        #eligible { width: 25px; height: 25px; visibility: visible }
+        #no-pointer { position: absolute; top: 65px; left: 120px; width: 40px; height: 40px; pointer-events: none }
+        #contents { display: contents; position: fixed }
+        #eligible-pointer { width: 25px; height: 25px; pointer-events: auto }
+        </style><div id=scroller><div id=escaping></div></div>
+        <div id=containing-block><div id=clipped></div></div>
+        <div id=hidden><div id=eligible></div></div>
+        <div id=no-pointer><div id=contents><div id=eligible-pointer></div></div></div>"#, 190.0, 150.0);
+    let [escaping, clipped, eligible, hidden, no_pointer, contents, eligible_pointer] =
+        ["escaping", "clipped", "eligible", "hidden", "no-pointer", "contents", "eligible-pointer"]
+        .map(|name| doc.get_element_by_id(name).unwrap());
+    assert!(doc.elements_from_point(72.0, 24.0).contains(&escaping));
+    assert!(!doc.elements_from_point(82.0, 94.0).contains(&clipped));
+    let restored_visibility = doc.elements_from_point(132.0, 12.0);
+    assert!(restored_visibility.contains(&eligible));
+    assert!(!restored_visibility.contains(&hidden));
+    let restored_pointer = doc.elements_from_point(132.0, 77.0);
+    assert!(restored_pointer.contains(&eligible_pointer));
+    assert!(!restored_pointer.contains(&no_pointer));
+    assert!(!restored_pointer.contains(&contents));
+}
+
+#[test]
+fn elements_from_point_uses_flex_order_and_counts_popover_once() {
+    let mut renderer = crate::Renderer::new();
+    let mut doc = renderer.load_html_vp(r#"<!doctype html><style>
+        body { margin: 0 }
+        #stack { display: flex }
+        #first, #second { flex: none; width: 60px; height: 40px; margin-right: -60px }
+        #first { order: 2 }
+        #popover { position: absolute; inset: 0 auto auto 0; margin: 0; padding: 0;
+                   border: 0; width: 60px; height: 40px }
+        </style><div id=stack><div id=first></div><div id=second></div></div>
+        <div popover id=popover></div>"#, 210.0, 120.0);
+    let [first, second, popover] = ["first", "second", "popover"]
+        .map(|name| doc.get_element_by_id(name).unwrap());
+    let in_flow = doc.elements_from_point(20.0, 20.0);
+    assert!(in_flow.starts_with(&[first, second]), "{in_flow:?}");
+    assert!(!in_flow.contains(&popover));
+
+    assert!(doc.show_popover(popover));
+    doc.update_computed_style(renderer.layout_engine());
+    let open = doc.elements_from_point(20.0, 20.0);
+    assert!(open.starts_with(&[popover, first, second]), "{open:?}");
+    assert_eq!(open.iter().filter(|&&id| id == popover).count(), 1);
+}
+
+#[test]
+fn elements_from_point_retargets_a_held_document_and_its_active_snapshot() {
+    let mut renderer = crate::Renderer::new();
+    let mut doc = renderer.load_html_vp(r#"<!doctype html><style>
+        html { view-transition-name: none }
+        body { margin: 0 }
+        #under { position: absolute; inset: 0; background: blue }
+        #target { position: absolute; width: 40px; height: 40px; z-index: 1;
+                  background: red; view-transition-name: target }
+        html::view-transition { pointer-events: none }
+        html::view-transition-group(target) { animation-play-state: paused; pointer-events: auto }
+        </style><div id=under></div><div id=target></div>"#, 200.0, 100.0);
+    let [under, target] = ["under", "target"].map(|name| doc.get_element_by_id(name).unwrap());
+    let root = doc.document_element().unwrap();
+    assert!(doc.elements_from_point(20.0, 20.0).starts_with(&[target, under]));
+
+    doc.start_view_transition(Vec::new());
+    assert_eq!(renderer.capture_view_transition_old(&mut doc), None);
+    assert_eq!(doc.elements_from_point(20.0, 20.0), [root]);
+    assert!(doc.elements_from_point(-1.0, 20.0).is_empty());
+    assert!(doc.elements_from_point(201.0, 20.0).is_empty());
+
+    assert_eq!(doc.activate_view_transition(), None);
+    assert_eq!(doc.element_from_point(20.0, 20.0), Some(root));
+    let overlay = doc.elements_from_point(20.0, 20.0);
+    assert!(overlay.starts_with(&[root, under]), "{overlay:?}");
+    assert!(!overlay.contains(&target));
+    assert_eq!(overlay.last(), Some(&root));
+    assert_eq!(doc.elements_from_point(80.0, 20.0).first(), Some(&under));
+
+    assert!(doc.skip_view_transition("AbortError").is_some());
+    doc.update_computed_style(renderer.layout_engine());
+    assert!(doc.elements_from_point(20.0, 20.0).starts_with(&[target, under]));
+}
+
+#[test]
+fn element_from_point_excludes_outside_viewport_and_rendered_scrollbar_tracks() {
+    let mut renderer = crate::Renderer::new();
+    let mut doc = renderer.load_html_vp(
+        r#"<!doctype html><style>
+            html { overflow: scroll; scrollbar-width: thin }
+            body { margin: 0 }
+            #ink { width: 160px; height: 140px; background: blue }
+            </style><div id=ink></div>"#,
+        100.0,
+        80.0,
+    );
+    let root = doc.document_element().unwrap();
+    let ink = doc.get_element_by_id("ink").unwrap();
+    assert!(doc.cached_scroll_width() > 100.0 && doc.cached_scroll_height() > 80.0);
+    assert!(doc.root.style.scrollbar_width_px() > 1.0);
+    assert_eq!(doc.element_from_point(40.0, 30.0), Some(ink));
+    assert_eq!(doc.element_from_point(101.0, 30.0), None);
+    assert_eq!(doc.element_from_point(40.0, 81.0), None);
+    assert_eq!(doc.element_from_point(99.0, 30.0), None);
+    assert_eq!(doc.element_from_point(40.0, 79.0), None);
+
+    doc.set_style_property(root, "scrollbar-width", "none");
+    doc.update_computed_style(renderer.layout_engine());
+    assert_eq!(doc.root.style.scrollbar_width_px(), 0.0);
+    assert_eq!(doc.element_from_point(99.0, 30.0), Some(ink));
+    assert_eq!(doc.element_from_point(40.0, 79.0), Some(ink));
+    assert_eq!(doc.element_from_point(101.0, 30.0), None);
+    assert_eq!(doc.element_from_point(40.0, 81.0), None);
+}
+
+#[test]
 fn get_client_rects_reports_a_wrapped_blocks_border_box_not_its_text_lines() {
     let mut renderer = crate::Renderer::new();
     let doc = renderer.load_html(
@@ -604,7 +850,9 @@ fn get_client_rects_reports_a_wrapped_blocks_border_box_not_its_text_lines() {
 }
 
 #[test]
-fn table_client_rects_exclude_the_wrapper_and_caption_margins() {
+fn table_client_rects_are_one_wrapper_box_with_caption_margins() {
+    // Chrome: getClientRects() is [[0,0,100,70]], the caption's 8px/12px
+    // margins included.
     let mut renderer = crate::Renderer::new();
     let doc = renderer.load_html("<style>body{margin:0}table{width:100px;border-spacing:0}\
         caption{height:20px;margin:8px 0 12px;padding:0}td{height:30px;padding:0}\
@@ -612,14 +860,14 @@ fn table_client_rects_exclude_the_wrapper_and_caption_margins() {
     let table = doc.get_element_by_id("t").unwrap();
     let caption = doc.get_element_by_id("c").unwrap();
     let rects = doc.get_client_rects(table);
-    assert_eq!(rects, [Rect::new(0.0, 40.0, 100.0, 30.0), Rect::new(0.0, 8.0, 100.0, 20.0)]);
-    assert_eq!(doc.get_client_rects(caption), [rects[1]]);
-    assert_eq!(doc.get_bounding_client_rect(table), Some(Rect::new(0.0, 8.0, 100.0, 62.0)));
+    assert_eq!(rects, [Rect::new(0.0, 0.0, 100.0, 70.0)]);
+    assert_eq!(doc.get_client_rects(caption), [Rect::new(0.0, 8.0, 100.0, 20.0)]);
+    assert_eq!(doc.get_bounding_client_rect(table), Some(Rect::new(0.0, 0.0, 100.0, 70.0)));
     assert_eq!(doc.get_node(table).unwrap().layout.border_rect, Rect::new(0.0, 0.0, 100.0, 70.0));
 }
 
 #[test]
-fn table_client_rects_keep_zero_area_grid_and_multiple_caption_boxes() {
+fn table_client_rects_wrap_zero_area_grids_and_multiple_captions() {
     let mut renderer = crate::Renderer::new();
     for with_cells in [false, true] {
         let row = if with_cells { "<div class=row><div class=cell></div></div>" } else { "" };
@@ -630,12 +878,13 @@ fn table_client_rects_keep_zero_area_grid_and_multiple_caption_boxes() {
         let table = doc.get_element_by_id("t").unwrap();
         let a = doc.get_element_by_id("a").unwrap();
         let b = doc.get_element_by_id("b").unwrap();
+        // Chrome: one wrapper rect, [0,0,100,40] or [0,0,100,70] with cells.
         let rects = doc.get_client_rects(table);
-        assert_eq!(rects.len(), 3);
-        assert_eq!(rects[0], Rect::new(0.0, 20.0, 100.0, if with_cells {30.0} else {0.0}));
-        assert_eq!(rects[1], doc.get_bounding_client_rect(b).unwrap());
-        assert_eq!(rects[2], doc.get_bounding_client_rect(a).unwrap());
-        assert_eq!(doc.get_bounding_client_rect(table).unwrap().h, if with_cells {70.0} else {40.0});
+        let h = if with_cells {70.0} else {40.0};
+        assert_eq!(rects, [Rect::new(0.0, 0.0, 100.0, h)]);
+        let (a, b) = (doc.get_bounding_client_rect(a).unwrap(), doc.get_bounding_client_rect(b).unwrap());
+        assert_eq!((a.y, b.y), (0.0, h - 20.0));
+        assert_eq!(doc.get_bounding_client_rect(table).unwrap().h, h);
     }
 }
 
@@ -650,7 +899,8 @@ fn table_client_rects_follow_transforms_scrolling_and_display_changes() {
     let table = doc.get_element_by_id("t").unwrap();
     let host = doc.get_element_by_id("host").unwrap();
     let before = doc.get_client_rects(table);
-    assert_eq!(before, [Rect::new(10.0, 27.0, 100.0, 30.0), Rect::new(10.0, 7.0, 100.0, 20.0)]);
+    // Chrome: [[10,7,100,50]], one wrapper rect including the caption.
+    assert_eq!(before, [Rect::new(10.0, 7.0, 100.0, 50.0)]);
     doc.get_box_by_id_mut(host).unwrap().layout.scroll_top = 12.0;
     doc.scroll_y = 5.0;
     let after = doc.get_client_rects(table);
@@ -1647,7 +1897,7 @@ fn set_style_property_expands_box_and_pair_shorthands() {
     let div = doc.query_selector("div").unwrap();
 
     doc.set_style_property(div, "margin", "10px 20px");
-    assert_eq!(doc.get_style_property(div, "margin"), None);
+    assert_shorthand_serialization_round_trips(&doc, div, "margin", "10px 20px");
     assert_eq!(
         doc.get_style_property(div, "margin-top"),
         Some("10px".to_string())
@@ -1666,7 +1916,7 @@ fn set_style_property_expands_box_and_pair_shorthands() {
     );
 
     doc.set_style_property(div, "gap", "4px 8px !important");
-    assert_eq!(doc.get_style_property(div, "gap"), None);
+    assert_shorthand_serialization_round_trips(&doc, div, "gap", "4px 8px !important");
     assert_eq!(
         doc.get_style_property(div, "row-gap"),
         Some("4px".to_string())
@@ -1681,7 +1931,7 @@ fn set_style_property_expands_box_and_pair_shorthands() {
     );
 
     doc.set_style_property(div, "border", "2px solid red !important");
-    assert_eq!(doc.get_style_property(div, "border"), None);
+    assert_shorthand_serialization_round_trips(&doc, div, "border", "2px solid red !important");
     assert_eq!(
         doc.get_style_property(div, "border-top-width"),
         Some("2px".to_string())
@@ -1718,7 +1968,7 @@ fn set_style_property_expands_box_and_pair_shorthands() {
     );
 
     doc.set_style_property(div, "outline", "3px dotted green");
-    assert_eq!(doc.get_style_property(div, "outline"), None);
+    assert_shorthand_serialization_round_trips(&doc, div, "outline", "3px dotted green");
     assert_eq!(
         doc.get_style_property(div, "outline-width"),
         Some("3px".to_string())
@@ -1729,11 +1979,11 @@ fn set_style_property_expands_box_and_pair_shorthands() {
     );
     assert_eq!(
         doc.get_style_property(div, "outline-color"),
-        Some("rgb(0, 128, 0)".to_string())
+        Some("green".to_string())
     );
 
     doc.set_style_property(div, "columns", "120px 3 !important");
-    assert_eq!(doc.get_style_property(div, "columns"), None);
+    assert_shorthand_serialization_round_trips(&doc, div, "columns", "120px 3 !important");
     assert_eq!(
         doc.get_style_property(div, "column-width"),
         Some("120px".to_string())
@@ -1748,7 +1998,7 @@ fn set_style_property_expands_box_and_pair_shorthands() {
     );
 
     doc.set_style_property(div, "column-rule", "4px dashed blue");
-    assert_eq!(doc.get_style_property(div, "column-rule"), None);
+    assert_shorthand_serialization_round_trips(&doc, div, "column-rule", "4px dashed blue");
     assert_eq!(
         doc.get_style_property(div, "column-rule-width"),
         Some("4px".to_string())
@@ -1761,6 +2011,13 @@ fn set_style_property_expands_box_and_pair_shorthands() {
         doc.get_style_property(div, "column-rule-color"),
         Some("rgb(0, 0, 255)".to_string())
     );
+
+    for value in ["solid", "2px dotted currentcolor"] {
+        doc.set_style_property(div, "column-rule", value);
+        assert_eq!(doc.get_style_property(div, "column-rule-color").as_deref(), Some("currentcolor"));
+    }
+    doc.set_style_property(div, "column-rule", "solid");
+    assert_eq!(doc.get_style_property(div, "column-rule-width").as_deref(), Some("3px"));
 
     doc.set_style_property(div, "margin", "");
     assert_eq!(doc.get_style_property(div, "margin-top"), None);
@@ -1800,7 +2057,7 @@ fn set_style_property_expands_font_shorthand() {
         r#"italic small-caps 700 condensed 16px/20px "A B" !important"#,
     );
 
-    assert_eq!(doc.get_style_property(div, "font"), None);
+    assert_shorthand_serialization_round_trips(&doc, div, "font", r#"italic small-caps 700 condensed 16px/20px "A B" !important"#);
     assert_eq!(
         doc.get_style_property(div, "font-style"),
         Some("italic".to_string())
@@ -1856,7 +2113,7 @@ fn set_style_property_expands_background_shorthand() {
         r#"red url("hero.png") left top / cover no-repeat fixed content-box padding-box !important"#,
     );
 
-    assert_eq!(doc.get_style_property(div, "background"), None);
+    assert_shorthand_serialization_round_trips(&doc, div, "background", r#"red url("hero.png") left top / cover no-repeat fixed content-box padding-box !important"#);
     assert_eq!(
         doc.get_style_property(div, "background-color"),
         Some("rgb(255, 0, 0)".to_string())
@@ -1914,7 +2171,7 @@ fn set_style_property_expands_mask_shorthand() {
         r#"url("mask.svg") no-repeat center / contain content-box border-box alpha exclude !important"#,
     );
 
-    assert_eq!(doc.get_style_property(div, "mask"), None);
+    assert_shorthand_serialization_round_trips(&doc, div, "mask", r#"url("mask.svg") no-repeat center / contain content-box border-box alpha exclude !important"#);
     assert_eq!(
         doc.get_style_property(div, "mask-image"),
         Some(r#"url("mask.svg")"#.to_string())
@@ -1989,7 +2246,7 @@ fn set_style_property_expands_border_image_shorthand() {
         "url(border.png) 30 fill / 10px / 2px round stretch !important",
     );
 
-    assert_eq!(doc.get_style_property(div, "border-image"), None);
+    assert_shorthand_serialization_round_trips(&doc, div, "border-image", "url(border.png) 30 fill / 10px / 2px round stretch !important");
     assert_eq!(
         doc.get_style_property(div, "border-image-source"),
         Some("url(border.png)".to_string())
@@ -2033,7 +2290,7 @@ fn set_style_property_expands_list_style_shorthand() {
         r#"inside square url("marker.svg") !important"#,
     );
 
-    assert_eq!(doc.get_style_property(li, "list-style"), None);
+    assert_shorthand_serialization_round_trips(&doc, li, "list-style", r#"inside square url("marker.svg") !important"#);
     assert_eq!(
         doc.get_style_property(li, "list-style-type"),
         Some("square".to_string())
@@ -2105,7 +2362,7 @@ fn set_style_property_expands_transition_shorthand() {
         "opacity 200ms ease-in 50ms, display 1s step-end allow-discrete !important",
     );
 
-    assert_eq!(doc.get_style_property(div, "transition"), None);
+    assert_shorthand_serialization_round_trips(&doc, div, "transition", "opacity 200ms ease-in 50ms, display 1s step-end allow-discrete !important");
     assert_eq!(
         doc.get_style_property(div, "transition-property"),
         Some("opacity, display".to_string())
@@ -2153,7 +2410,7 @@ fn set_style_property_expands_animation_shorthand() {
         "fade 200ms ease-in 50ms infinite alternate both paused, slide 1s step-end 2 reverse forwards running !important",
     );
 
-    assert_eq!(doc.get_style_property(div, "animation"), None);
+    assert_shorthand_serialization_round_trips(&doc, div, "animation", "fade 200ms ease-in 50ms infinite alternate both paused, slide 1s step-end 2 reverse forwards running !important");
     assert_eq!(
         doc.get_style_property(div, "animation-name"),
         Some("fade, slide".to_string())
@@ -2488,7 +2745,7 @@ fn a_dialog_is_closed_until_shown_and_only_a_modal_is_fixed() {
     // INLINE style, so it reports `""` for a `position` that came from a
     // stylesheet. Noted in `architecture.md`; asserting through it here would
     // have tested the fallback rather than the rule.
-    let pos = |d: &crate::types::Document, id: u32| d.get_computed_style(id).map(|s| s.position);
+    let pos = |d: &crate::types::Document, id: u32| d.get_computed_style(id).map(|s| s.box_.position);
     assert_eq!(
         pos(&doc, modal),
         Some(crate::types::Position::Fixed),
@@ -2666,7 +2923,7 @@ fn head_is_synthesised_even_when_the_markup_omits_it() {
     // value per CSSOM §6.4.2, and a UA default was never declared anywhere.
     let head_box = doc.root.children.iter().find(|c| c.tag == "head").unwrap();
     assert_eq!(
-        head_box.style.display,
+        head_box.style.box_.display,
         crate::types::Display::None,
         "head is in the tree but draws nothing"
     );
@@ -3297,6 +3554,56 @@ fn window_visual_viewport_reports_layout_viewport_and_scroll() {
     assert_eq!(crate::window::visual_viewport(w), None);
 }
 
+/// cssom-view-1 §12: a pinch zoom splits the visual viewport from the layout
+/// viewport. Its size is the layout size over the scale, its offsets are
+/// clamped inside, a scale change fires `resize` at it and an offset change
+/// fires `scroll`.
+#[test]
+fn window_visual_viewport_follows_pinch_zoom_and_fires_its_events() {
+    let w = crate::window::open("vv-zoom", "width=400,height=200");
+    let doc_id = crate::window::document(w).unwrap();
+    let events = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    crate::dom::registry::with_document(doc_id, |doc| {
+        doc.scroll_y = 50.0;
+        for kind in ["resize", "scroll"] {
+            let events = events.clone();
+            doc.add_event_listener(crate::dom::events::VISUAL_VIEWPORT_TARGET, kind, Box::new(move |event, _| {
+                events.lock().unwrap().push(event.event_type.clone());
+            }), crate::dom::events::ListenerOptions::default());
+        }
+    });
+    crate::window::set_visual_viewport(w, 2.0, 50.0, 500.0);
+    let vv = crate::window::visual_viewport(w).unwrap();
+    assert_eq!((vv.width, vv.height, vv.scale), (200.0, 100.0, 2.0));
+    assert_eq!((vv.offset_left, vv.offset_top), (50.0, 100.0), "offsets stay inside the layout viewport");
+    assert_eq!((vv.page_left, vv.page_top), (50.0, 150.0));
+    let scroll_steps = || crate::dom::registry::with_document(doc_id, |doc| { doc.run_scroll_steps(); });
+    assert_eq!(*events.lock().unwrap(), ["resize"], "scroll waits for the scroll steps");
+    scroll_steps();
+    assert_eq!(*events.lock().unwrap(), ["resize", "scroll"]);
+    crate::window::set_visual_viewport(w, 2.0, 30.0, 100.0);
+    crate::window::set_visual_viewport(w, 2.0, 20.0, 100.0);
+    scroll_steps();
+    assert_eq!(*events.lock().unwrap(), ["resize", "scroll", "scroll"], "pans coalesce and only scroll");
+    crate::window::set_visual_viewport(w, 2.0, 20.0, 100.0);
+    crate::window::set_visual_viewport(w, 0.5, 0.0, 0.0);
+    crate::window::set_visual_viewport(w, f64::NAN, 0.0, 0.0);
+    scroll_steps();
+    assert_eq!(events.lock().unwrap().len(), 3, "no change and invalid input fire nothing");
+    // The pans complete once quiet: one scrollend at the visual viewport.
+    crate::dom::registry::with_document(doc_id, |doc| {
+        let events = events.clone();
+        doc.add_event_listener(crate::dom::events::VISUAL_VIEWPORT_TARGET, "scrollend", Box::new(move |event, _| {
+            events.lock().unwrap().push(event.event_type.clone());
+        }), crate::dom::events::ListenerOptions::default());
+        doc.tick_smooth_scrolls(std::time::Instant::now()
+            + crate::types::input_scroll::USER_SCROLL_END_QUIET_PERIOD * 2);
+        doc.run_scroll_steps();
+    });
+    assert_eq!(*events.lock().unwrap(), ["resize", "scroll", "scroll", "scrollend"]);
+    crate::window::close(w);
+}
+
 #[test]
 fn scoped_query_selector_matches_scope_root() {
     let doc = parse_html("<section id='scope'><p id='a'></p><div><p id='b'></p></div></section>");
@@ -3468,6 +3775,16 @@ fn html_media_play_pause_tick_and_events_are_stateful() {
     assert!(doc.media_play(video));
     assert_eq!(doc.media_paused(video), Some(false));
 
+    // A video clock only advances while decoded frames are available (HTML:
+    // no playback progress without data), so feed a synthetic 2 s stream.
+    let frames = [0.0, 0.5, 1.0, 1.5, 2.0].map(|timestamp| crate::video::VideoFrame {
+        presentation_size: None,
+        width: 1,
+        height: 1,
+        rgba: Arc::new(vec![0, 0, 0, 255]),
+        timestamp,
+    });
+    assert!(doc.media_queue_video_frames(video, frames.to_vec()));
     let start = Instant::now();
     doc.media_states.get_mut(&video).unwrap().last_tick = Some(start);
     assert!(doc.tick_media(start + Duration::from_millis(750)));
@@ -3478,6 +3795,8 @@ fn html_media_play_pause_tick_and_events_are_stateful() {
     assert_eq!(doc.media_ended(video), Some(true));
     assert_eq!(doc.media_paused(video), Some(true));
 
+    // Media events are queued tasks (HTML §4.8.11); run the event loop turn.
+    doc.run_queued_tasks();
     let seen = seen.lock().unwrap();
     assert!(seen.iter().any(|e| e == "loadedmetadata"));
     assert!(seen.iter().any(|e| e == "play"));
@@ -3606,9 +3925,9 @@ fn clicking_video_timeline_seeks_without_toggling_playback() {
     let video = frame.doc.get_element_by_id("movie").unwrap();
     assert_eq!(frame.doc.media_paused(video), Some(true));
 
-    let rect = frame.doc.find_webcore(video).unwrap().layout.content_rect;
-    let timeline_w = rect.w - 116.0;
-    let point = (rect.x + 54.0 + timeline_w * 0.5, rect.y + rect.h - 17.0);
+    let layout =
+        crate::video::controls::media_control_layout(frame.doc.find_webcore(video).unwrap()).unwrap();
+    let point = (layout.timeline_x + layout.timeline_w * 0.5, layout.rail_y + layout.rail_h * 0.5);
 
     frame
         .doc
@@ -3682,6 +4001,7 @@ fn media_load_without_source_reports_no_source_instead_of_ready() {
         Some(crate::types::MEDIA_HAVE_NOTHING)
     );
     assert_eq!(doc.media_paused(video), Some(true));
+    doc.run_queued_tasks();
     assert_eq!(
         seen.lock().unwrap().as_slice(),
         &["loadstart".to_string(), "error".to_string()]
@@ -3695,6 +4015,8 @@ fn html_media_load_selects_source_and_fires_ready_events() {
 
     let mut doc =
         parse_html(r#"<audio id="sound" data-duration="3"><source src="tone.ogg"></audio>"#);
+    // The parse-time resource selection's events are a turn of their own.
+    doc.run_queued_tasks();
     let audio = doc.get_element_by_id("sound").unwrap();
     let seen = Arc::new(Mutex::new(Vec::<String>::new()));
 
@@ -3720,6 +4042,8 @@ fn html_media_load_selects_source_and_fires_ready_events() {
     assert_eq!(doc.media_current_src(audio).as_deref(), Some("tone.ogg"));
     assert!(doc.media_load(audio));
     assert_eq!(doc.media_duration(audio), Some(3.0));
+    assert!(seen.lock().unwrap().is_empty(), "queued, not dispatched inside load()");
+    doc.run_queued_tasks();
     assert_eq!(
         *seen.lock().unwrap(),
         vec![
@@ -3737,13 +4061,14 @@ fn html_media_load_selects_source_and_fires_ready_events() {
 fn html_media_source_selection_uses_type_support() {
     let doc = parse_html(
         r#"<video id="movie">
-            <source src="clip.mov" type="video/quicktime">
+            <source src="clip.mov" type="video/quicktime; codecs=&quot;hvc1&quot;">
             <source src="clip.mp4" type="video/mp4; codecs=&quot;avc1.42E01E&quot;">
         </video>"#,
     );
     let video = doc.get_element_by_id("movie").unwrap();
 
-    assert_eq!(doc.media_can_play_type(video, "video/quicktime"), Some(""));
+    // QuickTime/AVC is a supported MP4 alias; HEVC is not decodable here.
+    assert_eq!(doc.media_can_play_type(video, "video/quicktime; codecs=\"hvc1\""), Some(""));
     assert_eq!(doc.media_can_play_type(video, "video/mp4"), Some("maybe"));
     assert_eq!(doc.media_current_src(video).as_deref(), Some("clip.mp4"));
 }
@@ -3868,6 +4193,8 @@ fn html_media_eventbase_starts_svg_animation_by_dom_id() {
     );
     let video = doc.get_element_by_id("movie").unwrap();
     assert!(doc.media_play(video));
+    // `play` is a queued media element task (HTML §4.8.11).
+    doc.run_queued_tasks();
 
     let svg_root = doc.query_selector("svg").unwrap();
     let root = doc.find_webcore(svg_root).unwrap();
@@ -4393,7 +4720,7 @@ fn svg_image_resource_arrival_repaints_owner_without_changing_layout() {
     let mut doc = crate::types::Document::new();
     doc.base_url = "https://example.test/index.html".into();
     let mut svg = WebCore::new("svg");
-    svg.svg_document = Some(crate::svg::parse_svg_document("<svg><image href='photo.png'/></svg>").unwrap());
+    svg.svg_document = Some(Box::new(crate::svg::parse_svg_document("<svg><image href='photo.png'/></svg>").unwrap()));
     svg.layout.border_rect = Rect::new(10.0, 20.0, 100.0, 80.0);
     svg.layout.layout_dirty = false;
     svg.layout.intrinsic_dirty = false;
@@ -4410,17 +4737,21 @@ fn svg_image_resource_arrival_repaints_owner_without_changing_layout() {
     assert!(!poll.needs_relayout);
     assert_eq!(poll.paint_rects, [Rect::new(10.0, 20.0, 100.0, 80.0)]);
     assert!(!doc.root.children[0].layout.layout_dirty);
-    assert!(doc.root.children[0].svg_document.as_ref().unwrap().pending_external_resources(&doc.base_url).is_empty());
+    assert!(doc.root.children[0].svg_document.as_deref().unwrap().pending_external_resources(&doc.base_url).is_empty());
 }
 
 #[test]
 fn terminal_empty_alt_images_use_zero_natural_size_without_collapsing_css_boxes() {
-    for (doctype, expected_auto_height) in [("<!doctype html>", 0.0),
-        ("", crate::images::BROKEN_IMAGE_ICON_SIZE)] {
+    // Standards mode collapses a width-only empty alternative to its edges
+    // (Chrome: 0×0 content); quirks mode keeps the sized fallback.
+    // Chrome: in standards mode an image with neither src nor alt has a 0×0
+    // natural size (`missing` is 96×0); quirks mode keeps the icon fallback.
+    for (doctype, expected_auto, missing_h) in [("<!doctype html>", (0.0, 0.0), 0.0),
+        ("", (96.0, crate::images::BROKEN_IMAGE_ICON_SIZE), crate::images::BROKEN_IMAGE_ICON_SIZE)] {
         let mut doc = parse_html(&format!("{doctype}<img id=auto alt='' style='width:96px'>
             <img id=fixed alt='' style='width:60px;height:40px'>
             <img id=zero alt=''>
-            <img id=pending alt='' style='width:96px'>
+            <img id=pending src='memory:pending-empty-alt' alt='' style='width:96px'>
             <img id=missing style='width:96px'>"));
         for name in ["auto", "fixed", "zero", "missing"] {
             let id = doc.get_element_by_id(name).unwrap();
@@ -4429,10 +4760,10 @@ fn terminal_empty_alt_images_use_zero_natural_size_without_collapsing_css_boxes(
         crate::layout::LayoutEngine::new().layout(&mut doc, 400.0);
         let node = |name| doc.find_webcore(doc.get_element_by_id(name).unwrap()).unwrap();
         assert_eq!((node("auto").layout.content_rect.w, node("auto").layout.content_rect.h),
-            (96.0, expected_auto_height), "{doctype}");
+            expected_auto, "{doctype}");
         assert_eq!((node("fixed").layout.content_rect.w, node("fixed").layout.content_rect.h), (60.0, 40.0));
         assert_eq!((node("zero").layout.content_rect.w, node("zero").layout.content_rect.h), (0.0, 0.0));
-        assert_eq!(node("missing").layout.content_rect.h, crate::images::BROKEN_IMAGE_ICON_SIZE);
+        assert_eq!(node("missing").layout.content_rect.h, missing_h, "{doctype}");
         assert!(!node("pending").terminal_empty_image());
         assert_eq!((node("auto").image_width, node("auto").image_height), (0, 0));
     }
@@ -4641,4 +4972,69 @@ fn stale_mask_image_set_response_does_not_replace_new_source() {
             .first
             .is_some()
     );
+}
+
+
+
+/// HTML rendering: a failed `alt=""` image represents nothing (Chrome:
+/// `width:96px; height:auto` leaves just its 1px borders, 2×2), unless both
+/// dimensions are specified (96×48 stays sized).
+#[test]
+fn failed_empty_alt_image_without_both_dimensions_has_no_content_box() {
+    let mut doc = parse_html("<!doctype html><style>img{border:1px solid}</style>\
+        <img id=auto alt='' style='width:96px;height:auto'><img id=fixed alt='' style='width:96px;height:48px'>");
+    for name in ["auto", "fixed"] {
+        let id = doc.get_element_by_id(name).unwrap();
+        doc.find_webcore_mut(id).unwrap().image_load_failed = true;
+    }
+    crate::layout::LayoutEngine::new().layout(&mut doc, 400.0);
+    let rect = |name: &str| doc.get_bounding_client_rect(doc.get_element_by_id(name).unwrap()).unwrap();
+    assert_eq!((rect("auto").w, rect("auto").h), (2.0, 2.0));
+    assert_eq!((rect("fixed").w, rect("fixed").h), (98.0, 50.0));
+}
+
+/// CSSOM View §7: a table's client rect is its table wrapper box, which
+/// holds the caption as well as the table box. Chrome 155 (16px Arial):
+/// an inline-table with a top caption and a block table with a bottom
+/// caption each report one 40px rect spanning caption and table.
+#[test]
+fn table_client_rects_are_the_wrapper_box_including_the_caption() {
+    let mut renderer = crate::Renderer::new();
+    let doc = renderer.load_html(r#"<!doctype html><style>body{margin:0;font:16px Arial}td{padding:0}table{border-spacing:0}</style>
+        <div>ab <table id=t style="display:inline-table;border:2px solid"><caption id=c>cap</caption><tr><td id=x>x</td></tr></table> cd</div>
+        <div><table id=t2 style="border:2px solid;margin:5px"><caption id=c2 style="caption-side:bottom">bottom</caption><tr><td id=y>y</td></tr></table></div>"#, 400.0);
+    for (table, caption, cell) in [("t", "c", "x"), ("t2", "c2", "y")] {
+        let id = |name: &str| doc.get_element_by_id(name).unwrap();
+        let rects = doc.get_client_rects(id(table));
+        assert_eq!(rects.len(), 1, "{table}: {rects:?}");
+        let (r, c, x) = (rects[0], doc.get_bounding_client_rect(id(caption)).unwrap(),
+            doc.get_bounding_client_rect(id(cell)).unwrap());
+        let contains = |outer: crate::types::Rect, inner: crate::types::Rect| outer.x <= inner.x + 0.5
+            && outer.y <= inner.y + 0.5 && outer.right() >= inner.right() - 0.5 && outer.bottom() >= inner.bottom() - 0.5;
+        assert!(contains(r, c) && contains(r, x), "{table}: {r:?} holds caption {c:?} and cell {x:?}");
+        assert!((r.h - 40.0).abs() < 3.0, "{table}: {r:?}");
+        let bounds = doc.get_bounding_client_rect(id(table)).unwrap();
+        assert_eq!(bounds, r);
+        assert!((doc.offset_height(id(table)) - r.h).abs() < 1.0, "{table}: offsetHeight");
+    }
+}
+
+/// css-break-3 §5.4: `box-decoration-break: clone` gives every fragment of
+/// a wrapped inline its own borders and padding, which also take inline
+/// space where the line breaks. Chrome 155 (16px/30px Arial, 120px block,
+/// 3px border, 10px padding): slice gives 68.1 then 70.8 wide rects;
+/// clone gives 112.3 then 52.7, each fragment starting at the line start.
+#[test]
+fn cloned_inline_fragments_each_take_their_borders_and_padding() {
+    let mut renderer = crate::Renderer::new();
+    let doc = renderer.load_html(r#"<!doctype html><style>body{margin:0;font:16px/30px Arial}div{width:120px}
+        span{border:3px solid;padding:0 10px}</style>
+        <div>aa <span id=a>bbb ccc ddd eee</span> ff</div>
+        <div><span id=b style="box-decoration-break:clone">bbb ccc ddd eee</span> ff</div>"#, 400.0);
+    let rects = |name: &str| doc.get_client_rects(doc.get_element_by_id(name).unwrap()).iter()
+        .map(|r| [r.x, r.w]).collect::<Vec<_>>();
+    let close = |actual: Vec<[f32; 2]>, expected: [[f32; 2]; 2]| actual.len() == 2
+        && actual.iter().zip(expected).all(|(a, e)| (a[0] - e[0]).abs() < 3.0 && (a[1] - e[1]).abs() < 4.0);
+    assert!(close(rects("a"), [[22.3, 68.1], [0.0, 70.8]]), "slice: {:?}", rects("a"));
+    assert!(close(rects("b"), [[0.0, 112.3], [0.0, 52.7]]), "clone: {:?}", rects("b"));
 }

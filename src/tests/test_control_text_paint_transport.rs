@@ -221,17 +221,17 @@ fn control_text_paint_transport_file_button_context_is_retained() {
     assert!(!control_uses_length_context(&style));
     let mut button = ComputedStyle::default();
     button.rare_mut().text_stroke_width = CssLength::Cqi(1.0);
-    style.file_selector_button_style = Some(Box::new(button));
+    style.file_selector_button_style = Some(std::sync::Arc::new(button));
     assert!(control_uses_length_context(&style));
 }
 
 fn fallback_marker_node(kind: crate::types::ListStyleType) -> crate::types::WebCore {
     let mut node = crate::types::WebCore::new("li");
     let style = std::sync::Arc::make_mut(&mut node.style);
-    style.display = crate::types::Display::ListItem;
-    style.list_style_type = kind;
-    style.font_size = CssLength::Px(20.0);
-    style.color = Color::rgb(0, 128, 0);
+    style.box_.display = crate::types::Display::ListItem;
+    style.text.list_style_type = kind;
+    style.font.font_size = CssLength::Px(20.0);
+    style.text.color = Color::rgb(0, 128, 0);
     node.layout.content_rect = crate::types::Rect::new(100.0, 50.0, 180.0, 30.0);
     node.layout.padding_rect = node.layout.content_rect;
     node.layout.border_rect = node.layout.content_rect;
@@ -249,7 +249,7 @@ fn fallback_marker_text_paint_transport_preserves_positions_and_bidi_scopes() {
         let mut node = fallback_marker_node(kind);
         let style = std::sync::Arc::make_mut(&mut node.style);
         style.marker_content = text.into();
-        style.direction = direction;
+        style.text.direction = direction;
         let plain = build_display_list(&node, 400.0, 200.0);
         let style = std::sync::Arc::make_mut(&mut node.style);
         style.rare_mut().text_fill_color = Some(Color::TRANSPARENT);
@@ -290,19 +290,25 @@ fn fallback_marker_text_paint_transport_preserves_positions_and_bidi_scopes() {
 }
 
 #[test]
-fn fallback_marker_text_paint_transport_does_not_change_geometric_bullets() {
+fn geometric_bullets_ignore_text_stroke_and_take_text_fill_color() {
     use crate::types::ListStyleType;
     for kind in [ListStyleType::Disc, ListStyleType::Circle, ListStyleType::Square] {
         let mut node = fallback_marker_node(kind);
         let plain = build_display_list(&node, 400.0, 200.0);
         let style = std::sync::Arc::make_mut(&mut node.style);
-        style.rare_mut().text_fill_color = Some(Color::TRANSPARENT);
         style.rare_mut().text_stroke_width = CssLength::Px(10.0);
         style.rare_mut().text_stroke_color = Some(Color::WHITE);
         let painted = build_display_list(&node, 400.0, 200.0);
         assert_eq!(plain.commands, painted.commands);
         assert!(painted.commands.iter().any(|cmd| matches!(cmd,
             PaintCmd::ListMarker { marker_type: 0..=2, .. })));
+        // Symbols are glyphs in Chrome: `-webkit-text-fill-color` paints them
+        // (WPT `css-lists/marker-webkit-text-fill-color`, Chrome 156 green).
+        let style = std::sync::Arc::make_mut(&mut node.style);
+        style.rare_mut().text_fill_color = Some(Color::rgb(0, 128, 0));
+        let filled = build_display_list(&node, 400.0, 200.0);
+        assert!(filled.commands.iter().any(|cmd| matches!(cmd,
+            PaintCmd::ListMarker { marker_type: 0..=2, color, .. } if *color == Color::rgb(0, 128, 0))), "{kind:?}");
     }
 }
 
@@ -314,8 +320,11 @@ fn fallback_marker_text_paint_transport_does_not_change_image_markers() {
         .write_to(&mut bytes, image::ImageFormat::Png).unwrap();
     let source = format!("data:image/png;base64,{}",
         base64::engine::general_purpose::STANDARD.encode(bytes.into_inner()));
+    // Paint only looks image inputs up (`images::paint_image_ready`); stand in
+    // for the resource worker that decodes them (`lib::push_paint_inputs`).
+    crate::cached_decoded_image_result(&source, None).unwrap();
     let mut node = fallback_marker_node(crate::types::ListStyleType::Decimal);
-    std::sync::Arc::make_mut(&mut node.style).list_style_image = source;
+    std::sync::Arc::make_mut(&mut node.style).text.list_style_image = source;
     let plain = build_display_list(&node, 400.0, 200.0);
     let style = std::sync::Arc::make_mut(&mut node.style);
     style.rare_mut().text_fill_color = Some(Color::TRANSPARENT);
@@ -336,8 +345,8 @@ fn fallback_marker_text_paint_transport_uses_marker_pseudo_current_color() {
     style.rare_mut().text_stroke_color = None;
     // Model inherited compatibility paint, not declarations on ::marker.
     let mut marker = style.clone();
-    marker.color = Color::rgb(0, 0, 255);
-    style.marker_style = Some(Box::new(marker));
+    marker.text.color = Color::rgb(0, 0, 255);
+    style.marker_style = Some(std::sync::Arc::new(marker));
     let painted = build_display_list(&node, 400.0, 200.0);
     assert!(painted.commands.iter().any(|cmd| matches!(cmd,
         PaintCmd::PushTextStroke { width, color, .. }
@@ -390,7 +399,7 @@ fn control_text_paint_transport_width_uses_metrics_and_saved_context() {
         query: crate::types::QueryContainerSizes { inline: Some(300.0), ..Default::default() },
     }));
     let mut style = ComputedStyle::default();
-    style.font_size = CssLength::Px(20.0);
+    style.font.font_size = CssLength::Px(20.0);
     let mut metrics = FontRelativeMetrics::default();
     metrics.current.ch = Some(0.6);
     metrics.root.ch = Some(0.7);
@@ -413,7 +422,7 @@ fn control_text_paint_transport_width_uses_metrics_and_saved_context() {
     }
     let mut placeholder = ComputedStyle::default();
     placeholder.rare_mut().text_stroke_width = CssLength::Vh(1.0);
-    style.placeholder_style = Some(Box::new(placeholder));
+    style.placeholder_style = Some(std::sync::Arc::new(placeholder));
     assert!(control_uses_length_context(&style));
 }
 

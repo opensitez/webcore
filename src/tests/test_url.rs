@@ -614,7 +614,7 @@ fn a_port_that_is_not_a_number_is_a_parse_failure() {
 }
 
 #[test]
-fn credentials_split_at_the_LAST_at_sign() {
+fn credentials_split_at_the_last_at_sign() {
     // `http://u@ser:pw@example.com/` is user `u@ser`, host `example.com`.
     // ⛔ Chrome percent-encodes the `@` into `u%40ser`; this parser does no
     // encoding normalization at all (named in architecture.md), so it keeps

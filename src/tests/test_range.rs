@@ -476,7 +476,7 @@ fn insert_node_at_an_element_offset_needs_no_split() {
 #[test]
 fn surround_contents_wraps_and_refuses_a_partially_covered_element() {
     let mut d = page();
-    let (t1, t2, ..) = texts(&d);
+    let (t1, ..) = texts(&d);
     let p1 = el(&d, "p1");
     let r = d.create_range();
     d.range_set_start(r, t1, 1);

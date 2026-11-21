@@ -5,6 +5,66 @@ mod tests {
     use crate::tests::harness::parse_and_layout;
 
     #[test]
+    fn a_bfc_moves_below_floats_when_its_padding_and_borders_do_not_fit() {
+        // Chrome 154, 420px. Under a `width:100%` float a padded BFC drops
+        // below it at full width (space.com's hero caption was 40px wide);
+        // beside a 400px float a 20px band holds 10px of padding or squeezed
+        // text, but not 30px of padding, a 25px border or `min-width:30px`.
+        let doc = parse_and_layout("<style>*{margin:0}body{width:420px}.f{float:left;width:100%;height:50px}
+            .f2{float:left;width:400px;height:50px}.o{overflow:hidden}.r{display:flow-root}</style>
+            <div class=r><div class=f id=fa></div><div class=o id=a style='padding:0 20px'>text text</div></div>
+            <div class=r><div class=f2 id=fc></div><div class=o id=c style='padding:0 5px'>t</div></div>
+            <div class=r><div class=f2 id=fd></div><div class=o id=d style='padding:0 15px'>t</div></div>
+            <div class=r><div class=f2 id=fe></div><div class=o id=e>texttexttext</div></div>
+            <div class=r><div class=f2 id=fh></div><div class=o id=h style='border-left:25px solid'></div></div>
+            <div class=r><div class=f2 id=fg></div><div class=o id=g style='min-width:30px'>t</div></div>", 420.0);
+        let find = |id: &str| crate::tests::test_grid::find_by_id(&doc.root, id).unwrap();
+        for (id, x, below, w) in [("a", 0.0, true, 420.0), ("c", 400.0, false, 20.0), ("d", 0.0, true, 420.0),
+            ("e", 400.0, false, 20.0), ("h", 0.0, true, 420.0), ("g", 0.0, true, 420.0)] {
+            let (r, float) = (find(id).layout.border_rect, find(&format!("f{id}")).layout.border_rect);
+            let y = float.y + if below { 50.0 } else { 0.0 };
+            assert!((r.x - x).abs() < 0.5 && (r.w - w).abs() < 0.5 && (r.y - y).abs() < 0.5, "#{id}: {r:?} after {float:?}");
+        }
+    }
+
+    #[test]
+    fn bfc_margins_may_overlap_floats_while_the_border_box_avoids_them() {
+        // Chrome 154, body 1000px, right float 300×400. mediawiki.org's
+        // main-page flex row (`margin-right:384px` beside a floated photo)
+        // was 484px instead of 836px, wrapping its three cards to two.
+        let doc = parse_and_layout("<style>*{margin:0}body{width:1000px}#f{float:right;width:300px;height:400px}
+            .r{display:flex;height:20px}.o{overflow:hidden;height:20px}.l{float:left;width:200px;height:400px}</style>
+            <div id=f></div>
+            <div class=r id=a style='margin-right:384px'></div>
+            <div class=o id=b style='margin-right:100px'></div>
+            <div class=o id=c style='margin-left:100px;margin-right:400px'></div>
+            <div class=o id=d style='margin-right:301px'></div>
+            <div class=r id=e></div>", 1000.0);
+        let rect = |id: &str| crate::tests::test_grid::find_by_id(&doc.root, id).unwrap().layout.border_rect;
+        for (id, x, y, w) in [("a", 0.0, 0.0, 616.0), ("b", 0.0, 20.0, 700.0), ("c", 100.0, 40.0, 500.0),
+            ("d", 0.0, 60.0, 699.0), ("e", 0.0, 80.0, 700.0)] {
+            let r = rect(id);
+            assert!((r.x - x).abs() < 0.5 && (r.y - y).abs() < 0.5 && (r.w - w).abs() < 0.5, "#{id}: {r:?}");
+        }
+        // A left float: the margin lies under it, the border box starts after it.
+        let doc = parse_and_layout("<style>*{margin:0}body{width:1000px}#f{float:left;width:200px;height:100px}
+            .o{overflow:hidden;height:20px}</style><div id=f></div>
+            <div class=o id=a style='margin-left:150px'></div><div class=o id=b style='margin-left:250px'></div>", 1000.0);
+        let rect = |id: &str| crate::tests::test_grid::find_by_id(&doc.root, id).unwrap().layout.border_rect;
+        assert!((rect("a").x - 200.0).abs() < 0.5 && (rect("a").w - 800.0).abs() < 0.5, "{:?}", rect("a"));
+        assert!((rect("b").x - 250.0).abs() < 0.5 && (rect("b").w - 750.0).abs() < 0.5, "{:?}", rect("b"));
+        // mediawiki.org at 1920px: 1220px content, a 330px floated photo,
+        // and three `flex:1; min-width:210px` cards share one 836px row.
+        let doc = parse_and_layout("<style>*{margin:0}body{width:1220px}#f{float:right;width:330px;height:300px}
+            .row{display:flex;flex-flow:row wrap;gap:10px;margin-right:384px}
+            .box{flex:1;min-width:210px;border:1px solid;padding:0 10px 10px;height:50px}</style>
+            <div id=f></div><div class=row id=row><div class=box id=a></div><div class=box id=b></div><div class=box id=c></div></div>", 1220.0);
+        let rect = |id: &str| crate::tests::test_grid::find_by_id(&doc.root, id).unwrap().layout.border_rect;
+        assert!((rect("row").w - 836.0).abs() < 0.5, "{:?}", rect("row"));
+        assert!(rect("a").y == rect("c").y && (rect("c").right() - 836.0).abs() < 0.5, "{:?} {:?}", rect("a"), rect("c"));
+    }
+
+    #[test]
     fn overflow_clip_shares_float_context_and_allows_child_margin_collapse() {
         for overflow in ["visible", "clip", "hidden"] {
             let doc = parse_and_layout(&format!(
@@ -40,7 +100,7 @@ mod tests {
                         let prefix =
                             crate::tests::test_grid::find_by_id(&doc.root, "prefix").unwrap();
                         assert_eq!(
-                            prefix.style.float,
+                            prefix.style.box_.float,
                             if side == "left" {
                                 Float::Left
                             } else {
@@ -68,9 +128,9 @@ mod tests {
                                 line.width
                                     > row.layout.content_rect.w - prefix.layout.margin_rect.w
                             );
-                            assert_eq!(row.style.line_height, CssLength::Px(20.0));
+                            assert_eq!(row.style.font.line_height, CssLength::Px(20.0));
                             assert!(matches!(
-                                row.style.white_space,
+                                row.style.text.white_space,
                                 WhiteSpace::Nowrap | WhiteSpace::Pre
                             ));
                         }
@@ -140,8 +200,8 @@ mod tests {
         for pass in 0..3 {
             let row = crate::tests::test_grid::find_by_id(&doc.root, "row").unwrap();
             let text = crate::tests::test_grid::find_by_id(&doc.root, "text").unwrap();
-            assert_eq!(row.style.white_space, crate::types::WhiteSpace::Nowrap);
-            assert_eq!(text.style.white_space, crate::types::WhiteSpace::Nowrap);
+            assert_eq!(row.style.text.white_space, crate::types::WhiteSpace::Nowrap);
+            assert_eq!(text.style.text.white_space, crate::types::WhiteSpace::Nowrap);
             assert_eq!(row.layout.line_cache.len(), 1, "pass={pass}");
             let line = &row.layout.line_cache[0];
             assert_eq!(line.y, row.layout.content_rect.y, "pass={pass}");

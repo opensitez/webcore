@@ -11,23 +11,20 @@ fn node<'a>(doc: &'a Document, id: &str) -> &'a WebCore {
 #[test]
 fn table_caption_mapping_all_axes_use_wrapper_context() {
     use PhysicalSide::*;
-    // Logical 1 #caption-side and Writing Modes 4 #logical-to-physical.
-    for (mode, block, line_left, ltr_inline, rtl_inline) in [
-        (WritingMode::HorizontalTB, Top, Left, Left, Right),
-        (WritingMode::VerticalRL, Right, Top, Top, Bottom),
-        (WritingMode::VerticalLR, Left, Top, Top, Bottom),
-        (WritingMode::SidewaysRL, Right, Top, Top, Bottom),
-        (WritingMode::SidewaysLR, Left, Bottom, Bottom, Top),
+    // Tables 3 #caption-side and Writing Modes 4 #logical-to-physical.
+    for (mode, block) in [
+        (WritingMode::HorizontalTB, Top),
+        (WritingMode::VerticalRL, Right),
+        (WritingMode::VerticalLR, Left),
+        (WritingMode::SidewaysRL, Right),
+        (WritingMode::SidewaysLR, Left),
     ] {
-        for (direction, inline) in [(Direction::LTR, ltr_inline), (Direction::RTL, rtl_inline)] {
+        for direction in [Direction::LTR, Direction::RTL] {
             let mut wrapper = ComputedStyle::default();
-            wrapper.writing_mode = mode;
-            wrapper.direction = direction;
+            wrapper.text.writing_mode = mode;
+            wrapper.text.direction = direction;
             for (side, expected) in [
-                (CaptionSide::Top, block), (CaptionSide::BlockStart, block),
-                (CaptionSide::Bottom, opposite(block)), (CaptionSide::BlockEnd, opposite(block)),
-                (CaptionSide::Left, line_left), (CaptionSide::Right, opposite(line_left)),
-                (CaptionSide::InlineStart, inline), (CaptionSide::InlineEnd, opposite(inline)),
+                (CaptionSide::Top, block), (CaptionSide::Bottom, opposite(block)),
             ] {
                 assert_eq!(caption_physical_side(side, &wrapper), expected, "{mode:?}/{direction:?}/{side:?}");
             }
@@ -49,11 +46,10 @@ fn table_caption_mapping_horizontal_reservation_matches_placement() {
     for direction in ["ltr", "rtl"] {
         for caption_direction in ["ltr", "rtl"] {
             for (side, physical) in [
-                ("top", PhysicalSide::Top), ("block-start", PhysicalSide::Top),
-                ("bottom", PhysicalSide::Bottom), ("block-end", PhysicalSide::Bottom),
-                ("left", PhysicalSide::Left), ("right", PhysicalSide::Right),
-                ("inline-start", if direction == "rtl" { PhysicalSide::Right } else { PhysicalSide::Left }),
-                ("inline-end", if direction == "rtl" { PhysicalSide::Left } else { PhysicalSide::Right }),
+                ("top", PhysicalSide::Top), ("bottom", PhysicalSide::Bottom),
+                // Rejected keywords fall back to the initial `top`.
+                ("block-end", PhysicalSide::Top), ("left", PhysicalSide::Top),
+                ("right", PhysicalSide::Top), ("inline-end", PhysicalSide::Top),
             ] {
                 let mut doc = crate::parse_html(&source(direction, caption_direction, side));
                 LayoutEngine::new().layout(&mut doc, 300.0);
@@ -99,23 +95,23 @@ fn table_caption_mapping_intrinsic_classification_uses_mapped_physical_axis() {
     let measure = |mode, direction, side| {
         let mut table = original.clone();
         let style = std::sync::Arc::make_mut(&mut table.style);
-        style.writing_mode = mode;
-        style.direction = direction;
-        std::sync::Arc::make_mut(&mut table.children[caption_index].style).caption_side = side;
+        style.text.writing_mode = mode;
+        style.text.direction = direction;
+        std::sync::Arc::make_mut(&mut table.children[caption_index].style).text.caption_side = side;
         (intrinsic_min_content_width(&engine, &table, 16.0, 16.0),
             intrinsic_max_content_width(&engine, &table, 16.0, 16.0))
     };
     let top = measure(WritingMode::HorizontalTB, Direction::LTR, CaptionSide::Top);
-    let left = measure(WritingMode::HorizontalTB, Direction::LTR, CaptionSide::Left);
+    // A vertical-rl wrapper maps `top` to the physical right: a side caption.
+    let left = measure(WritingMode::VerticalRL, Direction::LTR, CaptionSide::Top);
     assert!(left.1 > top.1, "side captions use max-content rather than CAPMIN");
     for mode in [WritingMode::HorizontalTB, WritingMode::VerticalRL, WritingMode::VerticalLR,
         WritingMode::SidewaysRL, WritingMode::SidewaysLR] {
         for direction in [Direction::LTR, Direction::RTL] {
             let mut wrapper = ComputedStyle::default();
-            wrapper.writing_mode = mode;
-            wrapper.direction = direction;
-            for side in [CaptionSide::Top, CaptionSide::Bottom, CaptionSide::Left, CaptionSide::Right,
-                CaptionSide::BlockStart, CaptionSide::BlockEnd, CaptionSide::InlineStart, CaptionSide::InlineEnd] {
+            wrapper.text.writing_mode = mode;
+            wrapper.text.direction = direction;
+            for side in [CaptionSide::Top, CaptionSide::Bottom] {
                 let expected = match caption_physical_side(side, &wrapper) {
                     PhysicalSide::Top | PhysicalSide::Bottom => top,
                     PhysicalSide::Left | PhysicalSide::Right => left,
@@ -128,14 +124,14 @@ fn table_caption_mapping_intrinsic_classification_uses_mapped_physical_axis() {
 
 #[test]
 fn table_caption_mapping_direction_mutation_resize_matches_cold() {
-    let mut frame = crate::frame::EngineFrame::new(crate::parse_html(&source("ltr", "rtl", "inline-start")), 300.0, 200.0);
+    let mut frame = crate::frame::EngineFrame::new(crate::parse_html(&source("ltr", "rtl", "top")), 300.0, 200.0);
     frame.update_frame();
     let table_id = frame.doc.get_element_by_id("table").unwrap();
     frame.doc.set_attribute(table_id, "style", "direction:rtl");
     frame.update_frame();
     frame.set_viewport(500.0, 200.0);
     frame.update_frame();
-    let mut cold = crate::parse_html(&source("ltr", "rtl", "inline-start"));
+    let mut cold = crate::parse_html(&source("ltr", "rtl", "top"));
     let cold_id = cold.get_element_by_id("table").unwrap();
     cold.set_attribute(cold_id, "style", "direction:rtl");
     LayoutEngine::new().layout(&mut cold, 500.0);
@@ -143,7 +139,7 @@ fn table_caption_mapping_direction_mutation_resize_matches_cold() {
         assert_eq!(node(&frame.doc, id).layout.border_rect, node(&cold, id).layout.border_rect, "{id}");
     }
     let table = node(&frame.doc, "table");
-    close(node(&frame.doc, "caption").layout.border_rect.x, table.layout.box_fragments[0].right());
+    close(node(&frame.doc, "caption").layout.border_rect.right(), table.layout.box_fragments[0].right());
     let styles: Vec<_> = ["table", "caption", "cell"].map(|id| node(&frame.doc, id).style.clone()).into();
     frame.engine.layout_no_cascade(&mut frame.doc, 500.0);
     for (id, style) in ["table", "caption", "cell"].into_iter().zip(styles) {
@@ -203,8 +199,8 @@ fn table_caption_mapping_inline_alignment_preserves_sizes_and_used_margins() {
                 let before = if autos.0 { CssLength::Auto } else { CssLength::Px(5.0) };
                 let after = if autos.1 { CssLength::Auto } else { CssLength::Px(7.0) };
                 let horizontal = inline_axis_is_horizontal(mode);
-                if horizontal { style.margin_left = before; style.margin_right = after; }
-                else { style.margin_top = before; style.margin_bottom = after; }
+                if horizontal { style.spacing.margin_left = before; style.spacing.margin_right = after; }
+                else { style.spacing.margin_top = before; style.spacing.margin_bottom = after; }
                 caption.layout.border_rect = Rect::new(10.0, 20.0, 40.0, 40.0);
                 caption.layout.content_rect = caption.layout.border_rect;
                 caption.layout.padding_rect = caption.layout.border_rect;
@@ -214,8 +210,8 @@ fn table_caption_mapping_inline_alignment_preserves_sizes_and_used_margins() {
                 caption.layout.resolved_margin_bottom = 7.0;
                 caption.layout.margin_rect = Rect::new(5.0, 15.0, 52.0, 52.0);
                 let mut wrapper = ComputedStyle::default();
-                wrapper.writing_mode = mode;
-                wrapper.direction = direction;
+                wrapper.text.writing_mode = mode;
+                wrapper.text.direction = direction;
                 let available = Rect::new(100.0, 200.0, 180.0, 60.0);
                 align_caption_inline(caption, &wrapper, available);
                 close(caption.layout.border_rect.w, 40.0);
@@ -336,23 +332,6 @@ fn multiple_source(mode: &str, direction: &str, side: &str) -> String {
         caption{{caption-side:{side};direction:{opposite};height:20px;padding:0;margin:0}}\
         #a{{width:20px}}#b{{width:30px}}td{{width:180px;height:60px;padding:0;font-size:0;line-height:0}}\
         </style><table id=table><caption id=a></caption><caption id=b></caption><tr><td id=cell></td></tr></table>")
-}
-
-#[test]
-fn table_caption_multiple_inline_side_keeps_y_stack() {
-    // Chrome rejects these keywords; this protects existing native inline-side
-    // behavior rather than claiming browser parity for unsupported syntax.
-    for direction in ["ltr", "rtl"] {
-        for side in ["inline-start", "inline-end"] {
-            let mut doc = crate::parse_html(&multiple_source("horizontal-tb", direction, side));
-            LayoutEngine::new().layout(&mut doc, 400.0);
-            let a = node(&doc, "a").layout.border_rect;
-            let b = node(&doc, "b").layout.border_rect;
-            close(b.y, a.bottom());
-            close(node(&doc, "table").layout.border_rect.w, 210.0);
-            close(node(&doc, "table").layout.box_fragments[0].w, 180.0);
-        }
-    }
 }
 
 #[test]

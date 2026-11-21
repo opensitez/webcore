@@ -2,8 +2,8 @@ use super::*;
 use crate::css::properties::PropertyId;
 
 fn components(style: &ComputedStyle) -> (TextDecoration, TextDecorationStyle, Option<Color>, CssLength, bool) {
-    (style.text_decoration, style.text_decoration_style, style.text_decoration_color,
-        style.text_decoration_thickness.clone(), style.rare().text_decoration_from_font)
+    (style.box_.text_decoration, style.box_.text_decoration_style, style.box_.text_decoration_color,
+        style.box_.text_decoration_thickness.clone(), style.rare().text_decoration_from_font)
 }
 
 #[test]
@@ -116,11 +116,11 @@ fn text_decoration_grammar_prepared_payload_is_shared_and_resets_four_components
     let mut style = ComputedStyle::default();
     crate::css::apply_property(&mut style, "text-decoration", "overline wavy red 8px");
     crate::css::apply_css_value(&mut style, PropertyId::TextDecoration, &parsed);
-    assert!(style.text_decoration.underline);
-    assert!(!style.text_decoration.overline);
-    assert_eq!(style.text_decoration_style, TextDecorationStyle::Solid);
-    assert_eq!(style.text_decoration_color, None);
-    assert_eq!(style.text_decoration_thickness, CssLength::Auto);
+    assert!(style.box_.text_decoration.underline);
+    assert!(!style.box_.text_decoration.overline);
+    assert_eq!(style.box_.text_decoration_style, TextDecorationStyle::Solid);
+    assert_eq!(style.box_.text_decoration_color, None);
+    assert_eq!(style.box_.text_decoration_thickness, CssLength::Auto);
     assert_eq!(crate::css::property_defs::get(PropertyId::TextDecoration).longhands,
         &[PropertyId::TextDecorationLine, PropertyId::TextDecorationStyle,
             PropertyId::TextDecorationColor, PropertyId::TextDecorationThickness]);
@@ -248,13 +248,15 @@ fn text_decoration_grammar_contextual_colors_and_inherited_copy_do_not_capture_o
         <p id=mix>Mixed</p><p id=light>Light</p><p id=dark>Dark</p>"#);
     let mut engine = crate::layout::LayoutEngine::new();
     engine.layout(&mut doc, 500.0);
-    for (name, color) in [("parent", "rgb(255, 0, 0)"), ("child", "rgb(255, 0, 0)"),
+    // CSS Color 4 §6.4: currentcolor computes to itself, so `inherit` copies the
+    // keyword and it resolves against the child's own blue `color`.
+    for (name, color) in [("parent", "rgb(255, 0, 0)"), ("child", "rgb(0, 0, 255)"),
         ("light", "rgb(255, 0, 0)"), ("dark", "rgb(0, 0, 255)")] {
         assert_eq!(computed(&doc, doc.get_element_by_id(name).unwrap())[2], color, "{name}");
     }
     let expected = parse_color("color-mix(in srgb, red, blue)").unwrap();
     let mixed = doc.find_webcore(doc.get_element_by_id("mix").unwrap()).unwrap();
-    assert_eq!(mixed.style.text_decoration_color, Some(expected));
+    assert_eq!(mixed.style.box_.text_decoration_color, Some(expected));
     for source in ["underline light-dark(red, blue)", "underline color-mix(in srgb, CanvasText, CanvasText)"] {
         assert!(matches!(crate::css::pre_parse_value(PropertyId::TextDecoration, source), CssValue::Raw(_)),
             "contextual color must remain per-element: {source}");
@@ -291,9 +293,71 @@ fn text_decoration_grammar_cssom_canonical_order_and_omitted_initial_components_
         <div id=parent><span id=child>Inherited</span></div>"#);
     let mut engine = crate::layout::LayoutEngine::new();
     engine.layout(&mut doc, 500.0);
+    // CSS Color 4: currentcolor computes to itself and inherits as a keyword,
+    // not as the parent's resolved red. Decoration propagation is separate.
     for (name, expected) in [("symbolic", "underline"), ("explicit", "underline rgb(255, 0, 0)"),
-        ("parent", "underline 4px"), ("child", "underline 4px rgb(255, 0, 0)")] {
+        ("parent", "underline 4px"), ("child", "underline 4px")] {
         assert_eq!(doc.computed_style_property_current(doc.get_element_by_id(name).unwrap(), "text-decoration"),
             expected, "{name}");
     }
+    let child = doc.find_webcore(doc.get_element_by_id("child").unwrap()).unwrap();
+    assert!(child.style.rare().text_decoration_current_color, "inherit keeps currentcolor symbolic");
+    assert_eq!(child.style.box_.text_decoration_color.unwrap_or(child.style.text.color), parse_color("blue").unwrap());
+    assert_eq!(child.style.text.color, parse_color("blue").unwrap());
+}
+
+/// A `currentcolor` decoration follows the text's colour: the
+/// `-webkit-text-stroke-color` when the text is stroked (and the stroke
+/// colour is set and opaque), else the `-webkit-text-fill-color`, each
+/// defaulting to `color` (Chrome 156; WPT `text-decoration-color`).
+#[test]
+fn currentcolor_decorations_take_the_text_stroke_or_fill_color() {
+    let doc = crate::Renderer::new().load_html("<!doctype html><style>u{text-decoration:underline}</style>
+        <u id=plain style='color:gray'>a</u>
+        <u id=set style='color:gray;text-decoration-color:blue'>a</u>
+        <u id=fill style='color:gray;-webkit-text-fill-color:green'>a</u>
+        <u id=stroke style='color:gray;-webkit-text-stroke:1px red;-webkit-text-fill-color:green'>a</u>
+        <u id=clear style='color:gray;-webkit-text-stroke:1px transparent;-webkit-text-fill-color:green'>a</u>
+        <u id=zero style='color:gray;-webkit-text-stroke:0 red'>a</u>", 400.0);
+    let color = |id: &str| doc.get_node(doc.get_element_by_id(id).unwrap()).unwrap().style.used_text_decoration_color();
+    let named = |name: &str| match name {
+        "gray" => crate::types::Color::rgba(128, 128, 128, 255),
+        "blue" => crate::types::Color::rgba(0, 0, 255, 255),
+        "green" => crate::types::Color::rgba(0, 128, 0, 255),
+        _ => crate::types::Color::rgba(255, 0, 0, 255),
+    };
+    assert_eq!(color("plain"), named("gray"));
+    assert_eq!(color("set"), named("blue"));
+    assert_eq!(color("fill"), named("green"));
+    assert_eq!(color("stroke"), named("red"));
+    assert_eq!(color("clear"), named("green"), "a transparent stroke does not colour the line");
+    assert_eq!(color("zero"), named("gray"));
+    assert_eq!(crate::types::DecorationOrigin::of(&doc.get_node(doc.get_element_by_id("stroke").unwrap()).unwrap().style).color,
+        named("red"));
+}
+
+/// css-text-decor-3 §2.1: the lines deriving from one decorating box keep a
+/// single thickness and position on a line, so a raised, smaller `<sup>`
+/// inside an underlined paragraph carries the paragraph's underline at the
+/// paragraph's baseline (WPT `text-decoration-subelements-002/003`).
+#[test]
+fn a_decorating_box_keeps_one_underline_thickness_and_position_under_a_superscript() {
+    let mut renderer = crate::Renderer::new();
+    let mut doc = renderer.load_html("<!doctype html><style>*{margin:0}body{background:white}
+        div{font:32px sans-serif;color:transparent;text-decoration:underline green;text-decoration-skip-ink:none}</style>
+        <div><span id=a>ab</span><sup id=s>2</sup><span id=b>cd</span></div>", 400.0);
+    let mut pm = tiny_skia::Pixmap::new(400, 80).unwrap();
+    renderer.render(&mut doc, &mut pm, 1.0);
+    let rect = |id: &str| doc.get_bounding_client_rect(doc.get_element_by_id(id).unwrap()).unwrap();
+    let green_rows = |r: crate::types::Rect| -> Vec<u32> {
+        let x = (r.x + r.w / 2.0) as u32;
+        (0..80).filter(|&y| {
+            let p = pm.pixel(x, y).unwrap();
+            p.green() > 100 && p.red() < 80 && p.blue() < 80
+        }).collect()
+    };
+    let (a, s, b) = (green_rows(rect("a")), green_rows(rect("s")), green_rows(rect("b")));
+    assert!(a.len() >= 2, "32px text underlines 3px thick: {a:?}");
+    assert_eq!(a, s, "the superscript carries the paragraph's underline unchanged");
+    assert_eq!(a, b);
 }

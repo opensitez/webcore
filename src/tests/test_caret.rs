@@ -46,9 +46,10 @@ fn zero_font_size_preserves_line_height_spacing_and_carets() {
         let node = doc.get_node(doc.get_element_by_id("row").unwrap()).unwrap();
         let line = &node.layout.line_cache[0];
         assert_eq!(line.height, 24.0);
-        assert!((line.width - 17.0).abs() < 0.01, "{}", line.width);
+        // css-text-3 §8.2: no letter-spacing after a line's last character (Chrome 157 keeps it).
+        assert!((line.width - 14.0).abs() < 0.01, "{}", line.width);
         assert!(!line.char_x.is_empty());
-        for (offset, expected) in [(0, 0.0), (1, 3.0), (2, 6.0), (3, 14.0), (4, 17.0)] {
+        for (offset, expected) in [(0, 0.0), (1, 3.0), (2, 6.0), (3, 14.0), (4, 14.0)] {
             assert!((line.char_x[offset] - expected).abs() < 0.01,
                 "scale={scale} byte={offset}: {:?}", line.char_x);
         }
@@ -130,14 +131,14 @@ fn normal_myanmar_selection_cluster_extent_matches_every_shaped_glyph() {
         let line = node.layout.line_cache[0].clone();
         let style = &node.layout.inline_runs[0].style;
         let font_px = style.font_size_px(16.0, 16.0)
-            * font_size_adjust_scale(&renderer.font_system, &style.font_family) * scale;
-        let family = resolve_css_family(&renderer.font_system, &style.font_family);
+            * font_size_adjust_scale(&renderer.font_system, &style.font.font_family) * scale;
+        let family = resolve_css_family(&renderer.font_system, &style.font.font_family);
         let attrs = Attrs::new().family(family.as_family())
-            .weight(weight_from_style(style.font_weight, &style.rare().font_variation_settings))
-            .stretch(stretch_from_percent(style.font_stretch));
-        let spans = css_font_spans(&mut renderer.font_system, text, &style.font_family, &attrs);
+            .weight(weight_from_style(style.font.font_weight, &style.rare().font_variation_settings))
+            .stretch(stretch_from_percent(style.font.font_stretch));
+        let spans = css_font_spans(&mut renderer.font_system, text, &style.font.font_family, &attrs);
         let mut buffer = Buffer::new(&mut renderer.font_system, Metrics::new(font_px, font_px * 1.2));
-        buffer.set_rich_text(&mut renderer.font_system,
+        buffer.set_rich_text(
             spans.iter().map(|(text, attrs)| (*text, attrs.as_attrs())), &attrs, Shaping::Advanced, None);
         buffer.shape_until_scroll(&mut renderer.font_system, false);
         let mut clusters = std::collections::BTreeMap::<(usize, usize), Vec<(f32, f32, u16)>>::new();
@@ -662,19 +663,6 @@ fn find_editable_box(root: &WebCore) -> Option<&WebCore> {
     None
 }
 
-/// Find any box that has a populated line_cache (inline content).
-fn find_box_with_lines(root: &WebCore) -> Option<&WebCore> {
-    if !root.layout.line_cache.is_empty() {
-        return Some(root);
-    }
-    for child in &root.children {
-        if let Some(b) = find_box_with_lines(child) {
-            return Some(b);
-        }
-    }
-    None
-}
-
 #[test]
 fn user_select_none_blocks_mouse_selection() {
     let mut doc = load_with_fonts(
@@ -736,6 +724,44 @@ fn user_select_all_selects_the_whole_element() {
         doc.editor.sel_args(),
         (Some(0), Some("select all text".len()))
     );
+}
+
+/// css-ui-4 §5.1: a selection started inside a `user-select: contain`
+/// element cannot be extended outside it. Chrome 155 does not implement
+/// `contain`; this follows the spec.
+#[test]
+fn user_select_contain_bounds_a_drag_started_inside() {
+    let mut doc = load_with_fonts(
+        r#"<style>
+             body { margin: 0; font: 16px/20px sans-serif; }
+             #c { user-select: contain; }
+           </style>
+           <div id="p">before <span id="c">inside text</span> after</div>"#,
+    );
+    let p = doc.get_element_by_id("p").unwrap();
+    let rect = doc.get_box_by_id(p).unwrap().layout.border_rect;
+    let start = "before ".len();
+    let end = start + "inside text".len();
+    let x_at = |doc: &crate::Document, offset: usize| {
+        let node = doc.get_box_by_id(p).unwrap();
+        let line = &node.layout.line_cache[0];
+        line.x + line.char_x[offset - line.text_start]
+    };
+    let y = rect.y + 10.0;
+    let anchor = x_at(&doc, start + 3) + 1.0;
+    for (to, expected) in [(rect.x + rect.w - 1.0, end), (rect.x + 1.0, start)] {
+        assert!(doc.editor.handle_mouse_event(&doc.root, HtmlEventType::MouseDown, (anchor, y), 0));
+        assert!(doc.editor.handle_mouse_event(&doc.root, HtmlEventType::MouseMove, (to, y), 0));
+        doc.editor.handle_mouse_event(&doc.root, HtmlEventType::MouseUp, (to, y), 0);
+        let (lo, hi) = ((start + 3).min(expected), (start + 3).max(expected));
+        assert_eq!(doc.editor.sel_args(), (Some(lo), Some(hi)), "drag to {to}");
+    }
+    // A drag started outside the element is not bounded by it.
+    let outside = x_at(&doc, 2) + 1.0;
+    doc.editor.handle_mouse_event(&doc.root, HtmlEventType::MouseDown, (outside, y), 0);
+    doc.editor.handle_mouse_event(&doc.root, HtmlEventType::MouseMove, (rect.x + rect.w - 1.0, y), 0);
+    let (_, hi) = doc.editor.sel_args();
+    assert!(hi.unwrap() > end, "{:?}", doc.editor.sel_args());
 }
 
 #[test]
@@ -1433,7 +1459,6 @@ fn bold_text_wider_than_normal() {
     let doc_b = load_with_fonts(r#"<p contenteditable="true"><strong>Hello</strong></p>"#);
     let line_width = |doc: &Document| {
         let node = find_editable_box(&doc.root).unwrap();
-        let flat = collect_flat_text(node);
         let line = &node.layout.line_cache[0];
         *line.char_x.last().unwrap_or(&0.0)
     };
@@ -1915,4 +1940,116 @@ fn enter_in_cell_caret_renders_on_new_line() {
         line0_y,
         preferred_line.y
     );
+}
+
+/// An empty list item with an outside marker keeps the marker's line box;
+/// one without a marker stays empty. Heights are Chrome 155's.
+#[test]
+fn empty_list_items_keep_their_outside_marker_line() {
+    let mut renderer = Renderer::new();
+    let doc = renderer.load_html("<style>body{margin:0;font:16px/20px sans-serif}ol,ul,p{margin:0;padding-left:40px}</style>\
+        <ol><li id=e1></li><li id=e2>x</li></ol><ul><li id=e3> </li></ul>\
+        <ul style='list-style-position:inside'><li id=i1></li></ul>\
+        <ul style='list-style-type:none'><li id=e4></li></ul>\
+        <ul><li id=e6></li></ul><style>#e6::marker{content:none}</style><p id=after>a</p>", 1280.0);
+    for (id, y, h) in [("e1", 0.0, 20.0), ("e2", 20.0, 20.0), ("e3", 40.0, 20.0), ("i1", 60.0, 20.0),
+        ("e4", 80.0, 0.0), ("e6", 80.0, 0.0), ("after", 80.0, 20.0)] {
+        let rect = doc.get_node(doc.get_element_by_id(id).unwrap()).unwrap().layout.border_rect;
+        assert_eq!((rect.y, rect.h), (y, h), "{id}");
+    }
+}
+
+/// UAX #9 L2: an odd-level run without RTL characters is painted reversed,
+/// with brackets mirrored (L4), because the shaper would lay it out LTR.
+/// Chrome 155 draws `<bdo dir=rtl>` Latin text and an RTL inside marker
+/// (".1") this way.
+#[test]
+fn odd_level_runs_without_rtl_characters_paint_in_visual_order() {
+    let mut renderer = Renderer::new();
+    let doc = renderer.load_html("<p>ab <bdo dir=rtl>c(d</bdo> e</p>\
+        <ol dir=rtl style='list-style-position:inside'><li>\u{5d0}\u{5d1}</li></ol>", 600.0);
+    let list = crate::renderer::display_list_builder::build_display_list(&doc.root, 600.0, 400.0);
+    let texts: Vec<&str> = list.commands.iter().filter_map(|command| match command {
+        crate::renderer::display_list::PaintCmd::Text { text, .. } => Some(text.as_str()),
+        _ => None,
+    }).collect();
+    assert!(texts.contains(&"d)c"), "{texts:?}");
+    assert!(texts.iter().any(|text| text.trim_start() == ".1" || *text == " ."), "{texts:?}");
+}
+
+
+/// Platform multi-click convention (not CSS): a second press at the same
+/// point selects a word, a third its paragraph; a drag after a double click
+/// grows by words. Chrome agrees; `user-select: contain` bounds the unit.
+#[test]
+fn double_and_triple_click_select_a_word_and_a_paragraph() {
+    let mut doc = load_with_fonts(
+        r#"<style>body { margin: 0; font: 16px/20px sans-serif; }
+             #c { user-select: contain; }</style>
+           <div id="p">alpha beta gamma<br>second line</div>
+           <div>outside <span id="c">inner text</span> after</div>"#,
+    );
+    let p = doc.get_element_by_id("p").unwrap();
+    let flat = collect_flat_text(doc.get_node(p).unwrap());
+    let node = doc.get_node(p).unwrap();
+    let line = node.layout.line_cache[0].clone();
+    let runs = node.layout.inline_runs.clone();
+    let beta = flat.find("beta").unwrap();
+    let x_of = |offset: usize| get_caret_x(&flat, &runs, &line, offset) + line.text_x_offset;
+    let y = line.y + line.height / 2.0;
+    let point = (x_of(beta + 1) + 0.5, y);
+    let press = |doc: &mut Document, point: (f32, f32)| {
+        doc.editor.handle_mouse_event(&doc.root, HtmlEventType::MouseDown, point, 0);
+        doc.editor.handle_mouse_event(&doc.root, HtmlEventType::MouseUp, point, 0);
+    };
+    press(&mut doc, point);
+    assert_eq!(doc.editor.sel_args(), (None, None), "a single click places a caret");
+    press(&mut doc, point);
+    assert_eq!(doc.editor.sel_args(), (Some(beta), Some(beta + 4)), "double click selects the word");
+    press(&mut doc, point);
+    assert_eq!(doc.editor.sel_args(), (Some(0), Some("alpha beta gamma".len())),
+        "triple click selects the paragraph up to the line break");
+
+    // The paragraph after the `<br>`.
+    let node = doc.get_node(p).unwrap();
+    let second = node.layout.line_cache[1].clone();
+    let second_x = get_caret_x(&flat, &runs, &second, second.text_start + 2) + second.text_x_offset;
+    let second_point = (second_x, second.y + second.height / 2.0);
+    doc.editor.click_streak_reset();
+    for _ in 0..3 {
+        press(&mut doc, second_point);
+    }
+    assert_eq!(doc.editor.sel_args(), (Some("alpha beta gamma".len()), Some(flat.len())));
+
+    // Double click then drag right grows by whole words.
+    doc.editor.click_streak_reset();
+    press(&mut doc, point);
+    doc.editor.handle_mouse_event(&doc.root, HtmlEventType::MouseDown, point, 0);
+    let gamma = flat.find("gamma").unwrap();
+    doc.editor.handle_mouse_event(&doc.root, HtmlEventType::MouseMove, (x_of(gamma + 2), y), 0);
+    assert_eq!(doc.editor.sel_args(), (Some(beta), Some(gamma + 5)));
+    doc.editor.handle_mouse_event(&doc.root, HtmlEventType::MouseMove, (x_of(1), y), 0);
+    assert_eq!(doc.editor.sel_args(), (Some(0), Some(beta + 4)), "leftward keeps the first word");
+    doc.editor.handle_mouse_event(&doc.root, HtmlEventType::MouseUp, (x_of(1), y), 0);
+
+    // A press that became a drag does not count towards a double click.
+    doc.editor.click_streak_reset();
+    doc.editor.handle_mouse_event(&doc.root, HtmlEventType::MouseDown, point, 0);
+    doc.editor.handle_mouse_event(&doc.root, HtmlEventType::MouseMove, (x_of(gamma + 2), y), 0);
+    doc.editor.handle_mouse_event(&doc.root, HtmlEventType::MouseUp, (x_of(gamma + 2), y), 0);
+    press(&mut doc, point);
+    assert_eq!(doc.editor.sel_args(), (None, None));
+
+    // Triple click inside `contain` stays inside it.
+    let c = doc.get_element_by_id("c").unwrap();
+    let rect = doc.get_box_by_id(c).unwrap().layout.border_rect;
+    let inner = (rect.x + 3.0, rect.y + rect.h * 0.5);
+    doc.editor.click_streak_reset();
+    for _ in 0..3 {
+        press(&mut doc, inner);
+    }
+    let owner = doc.editor.caret_box.unwrap();
+    let text = collect_flat_text(doc.get_node(owner).unwrap());
+    let (start, end) = doc.editor.sel_args();
+    assert_eq!(&text[start.unwrap()..end.unwrap()], "inner text");
 }

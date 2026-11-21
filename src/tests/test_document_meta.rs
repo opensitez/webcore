@@ -261,7 +261,7 @@ fn meta_color_scheme_sets_the_document_default_scheme() {
     let d = doc(r#"<!doctype html><html><head>
             <meta name="color-scheme" content="dark light">
         </head><body></body></html>"#);
-    assert_eq!(d.root.style.color_scheme, "dark light");
+    assert_eq!(d.root.style.text.color_scheme, "dark light");
 }
 
 #[test]
@@ -270,7 +270,7 @@ fn author_color_scheme_overrides_meta_color_scheme() {
             <meta name="color-scheme" content="dark">
             <style>html { color-scheme: light; }</style>
         </head><body></body></html>"#);
-    assert_eq!(d.root.style.color_scheme, "light");
+    assert_eq!(d.root.style.text.color_scheme, "light");
 }
 
 #[test]
@@ -278,7 +278,7 @@ fn invalid_meta_color_scheme_is_ignored() {
     let d = doc(r#"<!doctype html><html><head>
             <meta name="color-scheme" content="dark sepia">
         </head><body></body></html>"#);
-    assert_eq!(d.root.style.color_scheme, "normal");
+    assert_eq!(d.root.style.text.color_scheme, "normal");
 }
 
 // ─── the collections ────────────────────────────────────────────────────────
@@ -383,4 +383,28 @@ fn a_doctype_inside_the_body_is_ignored_outright() {
     assert_eq!(d.doctype(), None);
     assert_eq!(d.compat_mode(), "BackCompat");
     assert_eq!(d.child_nodes(d.document_node()).len(), 1);
+}
+
+/// HTML §4.2.5.5: a streamed `<meta name=color-scheme>` sets the page's
+/// supported schemes too, even after the root is styled; the first valid one
+/// wins and author CSS still overrides it.
+#[test]
+fn streamed_meta_color_scheme_sets_the_document_default_scheme() {
+    for (chunk, expected) in [
+        ("<meta name=color-scheme content=dark><meta name=color-scheme content=light>", "dark"),
+        ("<meta name=color-scheme content='dark sepia'>", "normal"),
+        ("<meta name=color-scheme content=dark><style>html{color-scheme:light}</style>", "light"),
+    ] {
+        let mut frame = crate::frame::EngineFrame::empty(320.0, 240.0);
+        frame.start_streaming("https://example.test/");
+        frame.feed_html_chunk(b"<!doctype html><html><head><title>t</title>");
+        frame.update_frame();
+        frame.feed_html_chunk(chunk.as_bytes());
+        frame.feed_html_chunk(b"</head><body><p id=p>x</p>");
+        frame.finish_loading();
+        frame.update_frame();
+        assert_eq!(frame.doc.root.style.text.color_scheme, expected, "{chunk}");
+        let p = frame.doc.get_element_by_id("p").unwrap();
+        assert_eq!(frame.doc.computed_style_property(p, "color-scheme"), expected, "inherited: {chunk}");
+    }
 }

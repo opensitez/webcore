@@ -239,6 +239,6 @@ fn css_content_feature_queries_agree_with_checked_declarations() {
         @supports(content: u\72l(icon.svg)){#test{background-color:blue}}
     </style><p id=test>checked query</p>"#);
     let node = doc.get_node(doc.get_element_by_id("test").unwrap()).unwrap();
-    assert_eq!(node.style.color, crate::types::Color::rgb(0, 128, 0));
-    assert_eq!(node.style.background_color, crate::types::Color::rgb(0, 0, 255));
+    assert_eq!(node.style.text.color, crate::types::Color::rgb(0, 128, 0));
+    assert_eq!(node.style.background.background_color, crate::types::Color::rgb(0, 0, 255));
 }

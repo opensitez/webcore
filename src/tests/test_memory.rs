@@ -70,7 +70,20 @@ fn the_data_model_sizes_are_what_the_plan_says() {
     // 2026-10-15 consolidated measurement: includes native resource state,
     // split-inline CSSOM provenance and table measurement constraint identity.
     // Sources and physical edges share one optional publication pointer.
-    assert_eq!(sizes, (1680, 3616, 368), "sizes moved");
+    // Retained multicol rows add one optional Box pointer to every LayoutBox.
+    // Independent whitespace axes replace the text-wrap String with a typed
+    // style value; the collapse/wrap pair keeps every supported combination.
+    // Expanded-name metadata adds one shared Arc pointer to every WebCore.
+    // A block-descendant line-clamp flag (clearing stale clamp ellipses on
+    // descendants that do not relayout) crosses a padding boundary: +8.
+    // Rare geometry (fieldset legend space, SVG text boxes) adds one optional
+    // Box pointer to every LayoutBox: +8.
+    // Eight shared field groups (`StyleGroup`) replace ~230 inline fields
+    // with one pointer each.
+    // 2026-11-13: `WebCore::svg_document` is boxed. `Option<SvgDocument>` was
+    // 720 bytes inline in every node (an `SvgNode` root plus resource maps)
+    // for a tree only `<svg>` roots and SVG images hold: 1720 → 1008.
+    assert_eq!(sizes, (1008, 1072, 392), "sizes moved");
 }
 
 #[test]
@@ -78,11 +91,25 @@ fn a_real_page_costs_what_the_plan_says() {
     let mut r = crate::Renderer::new();
     let doc = r.load_html(include_str!("../../examples/html/demo.html"), 900.0);
     let (nodes, node_bytes, distinct_styles, total) = tree_bytes(&doc.root);
-    // The current demo fixture has 160 nodes/styles. Total tracks the struct
-    // sizes above, so widening WebCore or ComputedStyle changes this record.
+    // The current demo fixture has 166 nodes/styles (HEAD 580cdc4 already
+    // measured 164, not the recorded 160; the namespace-aware parser adds 2
+    // more; demo.html itself is unchanged). Total tracks the struct sizes
+    // above, so widening WebCore or ComputedStyle changes this record.
     assert_eq!(
         (nodes, node_bytes, distinct_styles, total),
-        (160, 268_800, 160, 847_360),
+        // +1: the body-level whitespace text node HTML "in body" keeps.
+        // +8 bytes per node: the rare-geometry pointer.
+        // Shared field groups: each style holds pointers, not field copies.
+        // Elements with equal style inputs share one style.
+        // 2026-11-13: boxed `svg_document`, 712 bytes less per node.
+        // 2026-11-14 (cssom4): +2 nodes: the head `<title>` and `<style>`
+        // hold their text as a `#text` child, as HTML §13.2.6.4.4 builds it
+        // (the element keeps no second copy); the child shares the
+        // element's style, so no style is added.
+        // 2026-11-15 (shadow r6): -1 node: the white space between
+        // `</head>` and `<body>` is inserted in "after head" mode, into
+        // `<html>` (HTML §13.2.6.4.6), so it is no longer a body child.
+        (168, 169_344, 162, 340_416),
         "demo.html: nodes, node bytes, DISTINCT styles, total"
     );
 }
@@ -129,7 +156,7 @@ fn style_sharing_must_not_collapse_distinguishable_siblings() {
     );
     let col = |tag: &str, n: usize| {
         let ids = d.get_elements_by_tag_name(tag);
-        d.get_computed_style(ids[n]).map(|s| s.color).unwrap()
+        d.get_computed_style(ids[n]).map(|s| s.text.color).unwrap()
     };
     let black = crate::types::Color {
         r: 0,
@@ -198,7 +225,7 @@ fn every_sibling_sensitive_selector_form_turns_sharing_off() {
         let ids = d.get_elements_by_tag_name("i");
         assert_eq!(ids.len(), 2, "{rule}");
         for (n, id) in ids.iter().enumerate() {
-            let got = d.get_computed_style(*id).map(|s| s.color).unwrap();
+            let got = d.get_computed_style(*id).map(|s| s.text.color).unwrap();
             let want = if n == *hit { red } else { black };
             assert_eq!(got, want, "{rule}: child {n}");
         }
@@ -233,7 +260,7 @@ fn a_sheet_with_no_sibling_sensitive_rule_still_shares() {
         a: 255,
     };
     for id in ids {
-        assert_eq!(d.get_computed_style(id).map(|s| s.color), Some(blue));
+        assert_eq!(d.get_computed_style(id).map(|s| s.text.color), Some(blue));
     }
 }
 
@@ -249,7 +276,7 @@ fn shared_leaf_focus_state_moves_without_reusing_the_wrong_style() {
             crate::ComputedStyle::INITIAL_FONT_SIZE_PX, 900.0, 600.0,
             focused, true, &empty);
         for &id in &ids {
-            assert_eq!(doc.get_computed_style(id).unwrap().color,
+            assert_eq!(doc.get_computed_style(id).unwrap().text.color,
                 if id == focused { crate::Color::rgb(255, 0, 0) }
                 else { crate::Color::rgb(0, 0, 255) });
         }
@@ -349,7 +376,7 @@ fn style_sharing_must_not_ignore_other_attributes() {
     let got: Vec<crate::types::Color> = d
         .get_elements_by_tag_name("i")
         .into_iter()
-        .map(|id| d.get_computed_style(id).unwrap().color)
+        .map(|id| d.get_computed_style(id).unwrap().text.color)
         .collect();
     assert_eq!(
         got,
@@ -386,6 +413,7 @@ fn the_rare_property_ceiling_is_worth_measuring_before_building() {
             || !s.rare().grid_template_rows.is_empty()
             || !s.rare().grid_template_areas.is_empty()
             || !s.rare().auto_repeat_columns.is_empty()
+            || !s.rare().auto_repeat_rows.is_empty()
             || !s.rare().gradient_stops.is_empty()
             || !s.rare().animations.is_empty()
             || !s.rare().transitions.is_empty()
@@ -404,9 +432,10 @@ fn the_rare_property_ceiling_is_worth_measuring_before_building() {
     }
     let (mut total, mut with_rare) = (0, 0);
     walk(&doc.root, &mut total, &mut with_rare);
+    // 168 demo nodes, as recorded in `a_real_page_costs_what_the_plan_says`.
     assert_eq!(
         (total, with_rare),
-        (160, 3),
+        (168, 3),
         "rare-property usage on demo.html"
     );
 }
@@ -415,7 +444,7 @@ fn the_rare_property_ceiling_is_worth_measuring_before_building() {
 fn collect_drift(d: &crate::types::Document, n: &WebCore, drift: &mut Vec<String>) {
     // ⛔ A render box, not a node — skipped in full, not just in the
     // child comparison, or it reports itself as "missing from the arena".
-    if n.tag == "::before" || n.tag == "::after" {
+    if n.tag == "::before" || n.tag == "::after" || n.tag == "::first-letter" || n.tag == "::marker" {
         return;
     }
     let id = n.node_id;
@@ -442,7 +471,8 @@ fn collect_drift(d: &crate::types::Document, n: &WebCore, drift: &mut Vec<String
                 // `parentNode` and every traversal read the ARENA's links,
                 // so a structural disagreement is invisible to the checks
                 // above and visible to any caller.
-                // ⛔ `::before` / `::after` are render boxes, NOT nodes:
+                // ⛔ `::before` / `::after` / `::marker` (and a materialized
+                // `::first-letter`) are render boxes, NOT nodes:
                 // the DOM must not expose them in `childNodes`, so the
                 // arena is right to lack them and the comparison has to
                 // skip them. Asserted positively in
@@ -450,7 +480,7 @@ fn collect_drift(d: &crate::types::Document, n: &WebCore, drift: &mut Vec<String
                 let tree_kids: Vec<u32> = n
                     .children
                     .iter()
-                    .filter(|c| c.tag != "::before" && c.tag != "::after")
+                    .filter(|c| c.tag != "::before" && c.tag != "::after" && c.tag != "::first-letter" && c.tag != "::marker")
                     .map(|c| c.node_id)
                     .collect();
                 let arena_kids: Vec<u32> = d
@@ -859,13 +889,19 @@ fn no_example_page_drifts_between_its_two_representations() {
 fn pseudo_elements_are_boxes_not_nodes() {
     let mut r = crate::Renderer::new();
     let d = r.load_html(
-        "<style>#p::before { content: \"X\"; display: block }</style><p id=p>hi</p>",
+        "<style>#p::before { content: \"X\"; display: block }</style><p id=p>hi</p>\
+         <ol><li id=o>outside</li><li id=i style='list-style-position:inside'>inside</li></ol>",
         900.0,
     );
     let p = d.get_element_by_id("p").unwrap();
-    for kid in d.child_nodes(p) {
-        let name = d.node_name(kid);
-        assert!(!name.starts_with("::"), "childNodes must not expose {name}");
+    // A list item's `::marker` (inside, or outside since highlight r2) is a
+    // box too.
+    for id in ["p", "o", "i"] {
+        let element = d.get_element_by_id(id).unwrap();
+        for kid in d.child_nodes(element) {
+            let name = d.node_name(kid);
+            assert!(!name.starts_with("::"), "childNodes of #{id} must not expose {name}");
+        }
     }
     assert_eq!(
         d.text_content(p),
@@ -1548,4 +1584,191 @@ fn fixed_content_does_not_disable_scroll_surface_cache() {
         r.has_cached_content_surface(),
         "scrolling a page with fixed content should preserve the retained document surface"
     );
+}
+
+#[test]
+fn shared_leaf_keys_separate_expanded_names_of_same_tag_siblings() {
+    // Namespace parts are sharing-context-free only because the key carries
+    // expanded names; same-tag siblings in different namespaces must not share.
+    let mut d = crate::parse_html(concat!(
+        "<style>@namespace o url(urn:other); @namespace x url(http://www.w3.org/XML/1998/namespace);",
+        "o|i{color:rgb(255,0,0)} [x|space=preserve]{color:rgb(0,128,0)}</style><span id=host></span>"));
+    let host = d.get_element_by_id("host").unwrap();
+    let html = d.create_element("i");
+    let other = d.create_element_ns("urn:other", "i");
+    let plain = d.create_element("b");
+    let xml = d.create_element("b");
+    d.set_attribute(plain, "xml:space", "preserve");
+    d.set_attribute_ns(xml, "http://www.w3.org/XML/1998/namespace", "xml:space", "preserve");
+    for id in [html, other, plain, xml] { d.append_child(host, id); }
+    d.recascade();
+    let color = |id| d.get_computed_style(id).unwrap().text.color;
+    assert_eq!(color(other), crate::Color::rgb(255, 0, 0));
+    assert_ne!(color(html), crate::Color::rgb(255, 0, 0));
+    assert_eq!(color(xml), crate::Color::rgb(0, 128, 0));
+    assert_ne!(color(plain), crate::Color::rgb(0, 128, 0));
+}
+
+
+/// Layout stops descending when the thread's stack runs low, not only at a
+/// fixed depth: 1,000 nested blocks must load and paint on a 2 MiB thread
+/// (the default test-thread stack without `RUST_MIN_STACK`).
+#[test]
+fn deep_nesting_renders_on_a_small_thread_stack() {
+    let painted = std::thread::Builder::new().stack_size(2 * 1024 * 1024).spawn(|| {
+        let mut html = String::from("<style>div{color:red}</style>");
+        html.push_str(&"<div>".repeat(1000));
+        html.push('x');
+        html.push_str(&"</div>".repeat(1000));
+        let mut renderer = crate::Renderer::new();
+        let mut doc = renderer.load_html(&html, 300.0);
+        let mut pm = tiny_skia::Pixmap::new(300, 100).unwrap();
+        renderer.render(&mut doc, &mut pm, 1.0);
+        doc.root.node_id != 0
+    }).unwrap().join();
+    assert!(matches!(painted, Ok(true)), "overflowed or panicked");
+}
+
+/// Hit-testing stops descending when the stack runs low, as layout and paint
+/// do: a point over 1,000 nested blocks is tested on a 2 MiB thread.
+#[test]
+fn deep_nesting_hit_tests_on_a_small_thread_stack() {
+    let hit = std::thread::Builder::new().stack_size(2 * 1024 * 1024).spawn(|| {
+        let mut html = String::from("<style>body{margin:0}div{min-height:10px}</style>");
+        html.push_str(&"<div>".repeat(1000));
+        html.push('x');
+        html.push_str(&"</div>".repeat(1000));
+        let mut renderer = crate::Renderer::new();
+        let doc = renderer.load_html(&html, 300.0);
+        let _ = doc.pointer_hit((5.0, 5.0), 0);
+        true
+    }).unwrap().join();
+    assert!(matches!(hit, Ok(true)), "overflowed or panicked");
+}
+
+/// DOM serialization walks with an explicit stack: 20,000 nested elements
+/// (deeper than a parser builds, but reachable through DOM APIs) serialize
+/// on a 256 KiB thread.
+#[test]
+fn deep_nesting_serializes_on_a_small_thread_stack() {
+    let serialized = std::thread::Builder::new().stack_size(256 * 1024).spawn(|| {
+        let depth = 20_000;
+        let mut node = crate::types::WebCore::new("#text");
+        node.text = "x".into();
+        for _ in 0..depth {
+            let mut parent = crate::types::WebCore::new("b");
+            parent.children.push(node);
+            node = parent;
+        }
+        let mut out = String::new();
+        crate::html::serializer::serialize_box(&node, &mut out);
+        // Unnest before dropping: dropping the nest recursively would itself
+        // need a deep stack.
+        let mut pending = vec![node];
+        while let Some(mut next) = pending.pop() { pending.append(&mut next.children); }
+        (out.len() == depth * "<b></b>".len() + 1 && out.starts_with("<b><b>") && out.contains("<b>x</b>") && out.ends_with("</b></b>"))
+            .then_some(()).ok_or_else(|| format!("{} {:?} {:?}", out.len(), &out[..40.min(out.len())],
+                &out[out.len().saturating_sub(40)..]))
+    }).unwrap().join();
+    assert!(matches!(serialized, Ok(Ok(()))), "overflowed or panicked: {serialized:?}");
+}
+
+/// `cycles` repetitions of mixed formatting contexts (block, inline, flex,
+/// table, list item, grid, positioned, inline-block and float levels; 14
+/// elements per cycle) around a blue 20px leaf `#leaf`.
+fn deep_mixed_document(cycles: usize) -> String {
+    const LEVELS: [(&str, &str); 10] = [
+        ("<div>", "</div>"),
+        ("<span>a ", "</span>"),
+        ("<div style=display:flex>", "</div>"),
+        ("<table><tr><td>", "</td></tr></table>"),
+        ("<ul><li>", "</li></ul>"),
+        ("<div style=display:grid>", "</div>"),
+        ("<b>", "</b>"),
+        ("<div style=position:relative>", "</div>"),
+        ("<div style=display:inline-block>", "</div>"),
+        ("<div style=float:left>", "</div>"),
+    ];
+    let mut html = String::from("<style>body{margin:0;font-size:4px;line-height:4px}\
+        td,ul,li{margin:0;padding:0}ul{list-style:none}.deep{color:rgb(0,128,0)}</style>");
+    let mut close = Vec::new();
+    for cycle in 0..cycles {
+        for (open, end) in LEVELS { html.push_str(open); close.push(end); }
+        if cycle + 1 == cycles { html.push_str("<p class=deep id=deep>"); close.push("</p>"); }
+    }
+    html.push_str("<i id=leaf style=\"display:inline-block;width:20px;height:20px;background:rgb(0,0,255)\"></i>");
+    while let Some(end) = close.pop() { html.push_str(end); }
+    html
+}
+
+/// A deep page of mixed formatting contexts (`DEEP_MIXED_CYCLES` * 14
+/// elements deep) cascades, lays out and paints completely on a 2 MiB
+/// thread (the default test-thread stack without `RUST_MIN_STACK`): the
+/// deepest element matches its rule, and the leaf has a box and is inked.
+/// A 500-deep version of the same page must still load, paint, hit-test
+/// and relayout there without overflowing.
+#[test]
+fn deep_mixed_nesting_renders_completely_on_a_small_thread_stack() {
+    let checked = std::thread::Builder::new().stack_size(2 * 1024 * 1024).spawn(|| {
+        let mut renderer = crate::Renderer::new();
+        // `WC_DEEP_MIXED_CYCLES` overrides the depth, for measuring the bar.
+        let cycles = std::env::var("WC_DEEP_MIXED_CYCLES").ok().and_then(|v| v.parse().ok())
+            .unwrap_or(DEEP_MIXED_CYCLES);
+        let mut doc = renderer.load_html(&deep_mixed_document(cycles), 400.0);
+        let mut pm = tiny_skia::Pixmap::new(400, 400).unwrap();
+        renderer.render(&mut doc, &mut pm, 1.0);
+        let node = |id: &str| doc.get_node(doc.get_element_by_id(id).unwrap()).unwrap();
+        let color = node("deep").style.text.color;
+        let rect = node("leaf").layout.border_rect;
+        let (cx, cy) = ((rect.x + rect.w / 2.0) as u32, (rect.y + rect.h / 2.0) as u32);
+        let ink = pm.pixel(cx, cy).map(|p| (p.red(), p.green(), p.blue()));
+        let shallow = (color, rect, ink);
+
+        if std::env::var_os("WC_DEEP_MIXED_SKIP_HUGE").is_some() { return shallow; }
+        // 36 cycles is about 500 elements deep; 72 (1,000 deep) spends minutes
+        // in anonymous-table fixup (`prepare_anonymous_tables`), not in stack.
+        let mut doc = renderer.load_html(&deep_mixed_document(HUGE_MIXED_CYCLES), 400.0);
+        renderer.render(&mut doc, &mut pm, 1.0);
+        let _ = doc.pointer_hit((5.0, 5.0), 0);
+        renderer.layout_engine().layout(&mut doc, 300.0);
+        renderer.render(&mut doc, &mut pm, 1.0);
+        shallow
+    }).unwrap().join().expect("overflowed or panicked");
+    let (color, rect, ink) = checked;
+    assert_eq!(color, crate::Color::rgb(0, 128, 0), "the deepest element matches `.deep`");
+    assert!(rect.w == 20.0 && rect.h == 20.0, "the leaf is laid out: {rect:?}");
+    assert_eq!(ink, Some((0, 0, 255)), "the leaf is painted at {rect:?}");
+}
+
+/// Cycles of `deep_mixed_document` that must render completely on 2 MiB.
+/// Measured 2026-11-15 in a debug build: 4 cycles (56 elements) complete,
+/// at 5 (70) layout's stack guard stops before the leaf. Each cycle's
+/// inline, flex, grid and table levels cost 20-50 KiB of debug frames
+/// (`layout_inline_pass` alone is ~47 KiB). 3 keeps a margin; raise it as
+/// those frames shrink.
+const DEEP_MIXED_CYCLES: usize = 3;
+/// Cycles of the deeper page that must only load, paint and hit-test.
+const HUGE_MIXED_CYCLES: usize = 36;
+
+/// Probe (ignored): the inline sizes of `WebCore`'s larger fields, for
+/// attributing a change in `the_data_model_sizes_are_what_the_plan_says`.
+#[test]
+#[ignore]
+fn probe_webcore_field_sizes() {
+    use std::mem::size_of;
+    let sizes = [
+        ("WebCore", size_of::<WebCore>()),
+        ("LayoutBox", size_of::<LayoutBox>()),
+        ("AttrMap", size_of::<crate::dom::attrs::AttrMap>()),
+        ("Option<AnimatedImage>", size_of::<Option<crate::html::AnimatedImage>>()),
+        ("Option<SvgDocument>", size_of::<Option<crate::svg::SvgDocument>>()),
+        ("SvgNode", size_of::<crate::svg::tree::SvgNode>()),
+        ("HashMap<String,String>", size_of::<std::collections::HashMap<String, String>>()),
+        ("Vec<MatchedRule>", size_of::<Vec<crate::types::MatchedRule>>()),
+        ("Option<Instant>", size_of::<Option<std::time::Instant>>()),
+        ("Option<TopLayerKind>", size_of::<Option<crate::types::TopLayerKind>>()),
+        ("SelectionDirection", size_of::<crate::types::SelectionDirection>()),
+        ("Option<String>", size_of::<Option<String>>()),
+    ];
+    for (name, size) in sizes { println!("{name}: {size}"); }
 }

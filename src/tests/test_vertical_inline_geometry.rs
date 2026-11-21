@@ -101,7 +101,7 @@ fn vertical_inline_geometry_line_transform_and_inverse_agree_with_physical_rects
     {
         let geometry = InlineFlowGeometry {
             writing_mode: mode, logical_content: Rect::new(3.0, 5.0, 80.0, 40.0),
-        };
+         upright: false, };
         let content = Rect::new(120.0, 210.0, 40.0, 80.0);
         for line in [Rect::new(3.0, 5.0, 60.0, 20.0), Rect::new(3.0, 25.0, 80.0, 20.0)] {
             let physical = geometry.physical_rect(content, line);
@@ -162,8 +162,13 @@ fn vertical_inline_geometry_paint_matches_rotated_horizontal_text_without_reshap
             for columns in [1, 2] {
                 let mut renderer = fixture_renderer();
                 renderer.set_scale(scale);
-                let common = "body{margin:0;font:16px/24px 'Rune Cache Fixture'}\
-                    .text{position:absolute;text-decoration:underline}";
+                // Vertical typographic mode places underlines against the em
+                // box (css-text-decor-4 §2.7), not as rotated horizontal text
+                // does; `vertical_decorations_follow_text_underline_position_sides`
+                // covers it. The sideways modes keep the rotated underline.
+                let decoration = if mode.starts_with("sideways") { "underline" } else { "none" };
+                let common = format!("body{{margin:0;font:16px/24px 'Rune Cache Fixture'}}\
+                    .text{{position:absolute;text-decoration:{decoration}}}");
                 let text = if columns == 1 { "Font" } else { "Font<br>Font" };
                 let html = format!("<style>{common}#vertical{{left:20px;top:20px;writing-mode:{mode}}}</style>\
                     <div id=vertical class=text>{text}</div>");
@@ -323,7 +328,7 @@ fn vertical_inline_geometry_warm_layout_resize_and_hover_keep_the_mapping_and_pi
                 "exercise the unchanged layout fast path, not a rebuilding oracle");
             assert_eq!(after.layout_calls, before.layout_calls);
             assert!(node.layout.inline_flow_geometry().is_some(), "cached layout must retain its rotation");
-            assert_eq!(node.style.color, if hovered { crate::types::Color::rgb(0, 0, 255) }
+            assert_eq!(node.style.text.color, if hovered { crate::types::Color::rgb(0, 0, 255) }
                 else { crate::types::Color::BLACK });
             renderer.render(&mut document, &mut actual, scale);
 
@@ -436,6 +441,9 @@ fn vertical_inline_geometry_caret_pixels_follow_the_physical_line_cross_axis() {
             let flat = crate::layout::inline_layout::collect_flat_text(node);
             let x = crate::layout::hit_test::get_caret_x(&flat, &node.layout.inline_runs, line, offset);
             let segment = node.layout.caret_segment(line, x, line.height);
+            // The bar spans the font's content area (css caret row, Chrome 155).
+            let span = renderer.caret_content_span(&node.style.clone(), Some(line.ascent), line.height, 16.0);
+            let segment = Renderer::caret_span_segment(segment, span);
             if mode == "horizontal-tb" {
                 assert_eq!(segment[0].0, segment[1].0);
                 assert!(segment[0].1 != segment[1].1, "ordinary caret remains vertical");
@@ -446,9 +454,11 @@ fn vertical_inline_geometry_caret_pixels_follow_the_physical_line_cross_axis() {
             let child = node.effective_children().iter().filter(|child| child.is_text_node()).last().unwrap().node_id;
             let before = paint(&mut document, &mut renderer, scale);
             let mut expected = before.clone();
+            // Paint puts a vertical bar's edge on a whole device pixel.
+            let snapped = Renderer::snap_caret_bar(segment.map(|(x, y)| (x - document.scroll_x, y - document.scroll_y)), scale);
             let mut path = tiny_skia::PathBuilder::new();
-            path.move_to(segment[0].0 - document.scroll_x, segment[0].1 - document.scroll_y);
-            path.line_to(segment[1].0 - document.scroll_x, segment[1].1 - document.scroll_y);
+            path.move_to(snapped[0].0, snapped[0].1);
+            path.line_to(snapped[1].0, snapped[1].1);
             let mut stroke = tiny_skia::Stroke::default();
             stroke.width = Renderer::TEXT_CARET_STROKE_WIDTH;
             let mut ink = tiny_skia::Paint::default();
@@ -564,6 +574,10 @@ fn vertical_inline_geometry_empty_editing_host_caret_uses_actual_font_and_line_c
                 assert_eq!(font, if typography.contains("2rem") { 40.0 } else { 36.0 });
                 let line = &node.layout.line_cache[0];
                 let segment = node.layout.caret_segment(line, line.x, line.height.max(font));
+                // The bar spans the font's content area (css caret row, Chrome 155).
+                let span = renderer.caret_content_span(&node.style.clone(), Some(line.ascent),
+                    line.height.max(font), font);
+                let segment = Renderer::caret_span_segment(segment, span);
                 if mode == "horizontal-tb" { assert_eq!(segment[0].0, segment[1].0); }
                 else { assert_eq!(segment[0].1, segment[1].1); }
                 assert!(segment[0] != segment[1]);
@@ -572,9 +586,11 @@ fn vertical_inline_geometry_empty_editing_host_caret_uses_actual_font_and_line_c
                 let mut before = tiny_skia::Pixmap::new((260.0 * scale) as u32, (240.0 * scale) as u32).unwrap();
                 renderer.render(&mut document, &mut before, scale);
                 let mut expected = before.clone();
+                // Paint puts a vertical bar's edge on a whole device pixel.
+                let snapped = Renderer::snap_caret_bar(segment, scale);
                 let mut path = tiny_skia::PathBuilder::new();
-                path.move_to(segment[0].0, segment[0].1);
-                path.line_to(segment[1].0, segment[1].1);
+                path.move_to(snapped[0].0, snapped[0].1);
+                path.line_to(snapped[1].0, snapped[1].1);
                 let mut stroke = tiny_skia::Stroke::default();
                 stroke.width = Renderer::TEXT_CARET_STROKE_WIDTH;
                 let mut ink = tiny_skia::Paint::default();
@@ -705,4 +721,197 @@ fn vertical_inline_geometry_ordinary_empty_boxes_warm_host_toggle_matches_cold()
             }
         }
     }
+}
+
+// css-sizing-3 §3.2 in a vertical flow: a keyword `height` sizes the inline
+// axis from the vertical content, so a `height: max-content` span stays a
+// column (WPT css-ruby `ruby-overhang-spaces-vertical-*`).
+#[test]
+fn keyword_heights_size_a_vertical_inline_axis() {
+    let mut renderer = Renderer::new();
+    let document = renderer.load_html_vp("<style>body{margin:0;font:20px/30px sans-serif}\
+        span{writing-mode:vertical-lr}</style><body lang=ja>\
+        <div><span id=auto>あいう</span></div>\
+        <div><span id=max style=height:max-content>あいう</span></div>\
+        <div style=height:200px><span id=min style=height:min-content>あ い う</span></div>", 800.0, 600.0);
+    let (auto, max, min) = (border_rect(&document, "auto"), border_rect(&document, "max"), border_rect(&document, "min"));
+    assert_close(max.w, auto.w, "max-content column width");
+    assert_close(max.h, 60.0, "max-content inline size");
+    assert!(min.h < 30.0 && min.w > max.w, "min-content wraps into columns: {min:?}");
+}
+
+#[test]
+fn a_keyword_width_is_an_auto_vertical_block_size() {
+    // css-sizing-3: an intrinsic block size of a block container is its
+    // content's; the vertical box keeps its logical flow (WPT css-ruby
+    // `ruby-overhang-spaces-vertical-002`: `width: max-content` spans).
+    let mut renderer = Renderer::new();
+    let document = renderer.load_html_vp("<style>body{margin:0;font:20px/30px sans-serif}\
+        span{writing-mode:vertical-lr}</style><body lang=ja>\
+        <div><span id=auto>あいう</span></div>\
+        <div><span id=max style=width:max-content>あいう</span></div>", 800.0, 600.0);
+    let (auto, max) = (border_rect(&document, "auto"), border_rect(&document, "max"));
+    assert_close(max.w, auto.w, "one column wide");
+    assert_close(max.h, auto.h, "same inline size");
+}
+
+/// css-pseudo-4 §3.1: a selection over vertical text paints the
+/// `::selection` background behind the selected glyphs, in a floated
+/// vertical-rl box as in a plain one (WPT css-pseudo `active-selection-031`:
+/// six floated vertical "Selected Text" divs selected by script).
+#[test]
+fn a_selection_paints_its_background_over_vertical_text() {
+    let mut renderer = Renderer::new();
+    let mut doc = renderer.load_html(r#"<!doctype html><style>
+        body { margin: 0; background: white; }
+        div > div { color: red; float: left; font: 25px/1 sans-serif; margin-left: 16px; writing-mode: vertical-rl; }
+        div::selection { background-color: rgb(255, 255, 0); color: rgb(0, 128, 0); }
+        </style><div id=test><div id=a>Selected</div><div id=b class=vlr style="writing-mode:vertical-lr">Text</div></div>"#, 400.0);
+    let test = doc.get_element_by_id("test").unwrap();
+    let range = doc.create_range();
+    assert!(doc.range_select_node_contents(range, test));
+    doc.selection_add_range(range);
+    let segments = doc.editor.selection_segments(&doc.root);
+    let (a, b) = (doc.get_element_by_id("a").unwrap(), doc.get_element_by_id("b").unwrap());
+    assert_eq!(segments, vec![(a, 0, 8), (b, 0, 4)], "both vertical floats are selected");
+    doc.editor.caret_visible = false;
+    let mut pixmap = tiny_skia::Pixmap::new(400, 300).unwrap();
+    renderer.render(&mut doc, &mut pixmap, 1.0);
+    for id in ["a", "b"] {
+        let rect = border_rect(&doc, id);
+        // A pixel inside the first glyph's column: the selection background
+        // (yellow) or the selected text colour (green), never red or white.
+        let (x, y) = ((rect.x + rect.w / 2.0).round() as u32, (rect.y + 12.0).round() as u32);
+        // (or a blend of the two at a glyph edge).
+        let pixel = pixmap.pixel(x, y).unwrap();
+        let red = pixel.red() > 200 && pixel.green() < 100;
+        let white = pixel.red() > 240 && pixel.green() > 240 && pixel.blue() > 240;
+        assert!(!red && !white && pixel.green() > 100 && pixel.blue() < 80, "#{id} at ({x}, {y}): {pixel:?}");
+    }
+}
+
+/// CSS 2.1 §9.5 in a vertical-lr flow (WPT css-writing-modes
+/// `float-contiguous-vlr-007`): a same-mode block holding only floats shares
+/// the body's float context, so its left floats start past the paragraph's
+/// float along the inline axis and wrap to the next block position when the
+/// box's inline size runs out.
+#[test]
+fn vertical_lr_floats_of_a_float_only_block_follow_the_preceding_paragraphs_float() {
+    let html = "<!DOCTYPE html><style>html{writing-mode:vertical-lr}body{margin:8px}\
+        div{height:299px}p{margin:0}.f{float:left;width:100px;height:100px;display:block}\
+        .p{float:left;width:297px;height:35px;display:block}</style>\
+        <p><span class=p id=p></span></p>\
+        <div><span class=f id=a></span><span class=f id=b></span><span class=f id=c></span>\
+        <span class=f id=d></span></div>";
+    let mut renderer = Renderer::new();
+    let document = renderer.load_html_vp(html, 800.0, 600.0);
+    let p = border_rect(&document, "p");
+    assert_close(p.y, 8.0, "paragraph float top");
+    let expect = |id: &str, dx: f32, dy: f32| {
+        let r = border_rect(&document, id);
+        assert_close(r.x - p.x, dx, &format!("#{id} x"));
+        assert_close(r.y, dy, &format!("#{id} y"));
+    };
+    expect("a", 0.0, 43.0);
+    expect("b", 0.0, 143.0);
+    expect("c", 100.0, 43.0);
+    expect("d", 100.0, 143.0);
+}
+
+/// A turned (vertical) line's glyphs sit on whole device pixels along both
+/// axes, as horizontal glyphs do along x (`whole_pixel_glyph_offset`): a
+/// vertical-rl Ahem glyph in a box at `margin-left: 40.4px` fills columns
+/// 40..60 like the box's pixel-snapped background would, and a run split by
+/// an inline box at a fractional inline offset (0.6px) keeps every glyph
+/// edge on a pixel row, so no column or row is left half covered (css-grid
+/// `grid-baseline-align-cycles-001`, css-writing-modes
+/// `line-box-height-vlr-003`: split runs against a single-run reference).
+#[test]
+fn turned_glyphs_snap_to_whole_pixels_along_both_axes() {
+    let wpt = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("data/wpt/wpt");
+    let mut fonts = webcanvas::fonts::new_font_system();
+    let _ = fonts.db_mut().load_font_file(wpt.join("fonts/Ahem.ttf"));
+    let mut renderer = Renderer::from_font_system(fonts);
+    let mut doc = renderer.load_html_vp("<!doctype html><style>body{margin:0;background:white}\
+        div{margin-left:40.4px;writing-mode:vertical-rl;font:20px/1 Ahem;color:black;height:200px}\
+        #s{margin-top:0.6px}</style><div>XX<span id=s>X</span>X</div>", 400.0, 300.0);
+    doc.editor.caret_visible = false;
+    let mut pixmap = tiny_skia::Pixmap::new(400, 300).unwrap();
+    renderer.render(&mut doc, &mut pixmap, 1.0);
+    let value = |x: u32, y: u32| pixmap.pixel(x, y).unwrap().demultiply().red();
+    // The glyph column: 40..60 at every row of the four glyphs.
+    for y in [10u32, 30, 50, 70] {
+        assert_eq!(value(39, y), 255, "column 39 at row {y} is white");
+        assert_eq!(value(60, y), 255, "column 60 at row {y} is white");
+        assert_eq!((value(40, y), value(59, y)), (0, 0), "columns 40 and 59 at row {y} are black");
+    }
+    // Rows: "XX" fills 0..40; the span's glyph at 40.6 starts on row 41, the
+    // last glyph at 60.6 on row 61 and ends at 81, with no half-covered row.
+    for y in 0..90u32 {
+        let v = value(50, y);
+        assert!(v == 0 || v == 255, "row {y} at column 50 is {v}, neither black nor white");
+    }
+    assert_eq!((value(50, 39), value(50, 40), value(50, 41)), (0, 255, 0), "the split run starts on row 41");
+    assert_eq!((value(50, 80), value(50, 81)), (0, 255), "the last glyph ends at row 81");
+}
+
+/// A `sideways-lr` line runs bottom to top, so an inline box split over two
+/// lines keeps its inline-start edge (border, padding) at the bottom of its
+/// first fragment and its inline-end edge at the top of its last one; the
+/// other vertical modes keep them at the top and bottom (WPT
+/// css-writing-modes `border-slice-001`, Chrome 157: the `A` fragment of a
+/// 5px-bordered `A<br>B` span is bordered below, the `B` fragment above).
+#[test]
+fn sideways_lr_inline_fragments_slice_their_edges_bottom_to_top() {
+    for (mode, flipped) in [("sideways-lr", true), ("vertical-lr", false), ("vertical-rl", false), ("sideways-rl", false)] {
+        let doc = super::harness::parse_and_layout(&format!(r#"<!doctype html><style>body{{margin:0}}
+            #c{{writing-mode:{mode};font:20px/1 monospace;height:60px;width:100px}}
+            span{{border:5px solid fuchsia}}</style>
+            <div id=c><span id=s>A<br>B</span></div>"#), 800.0);
+        let span = crate::dom::query_selector(&doc.root, "#s").unwrap();
+        let layout = &span.layout;
+        assert_eq!((layout.vertical_inline_edges, layout.vertical_inline_edges_flipped), (true, flipped), "{mode}: edge flags");
+        assert_eq!(layout.box_fragments.len(), 2, "{mode}: two fragments");
+        let first = layout.box_fragments[0];
+        let last = layout.box_fragments[1];
+        let first_border = layout.inline_fragment_border_rect(first, 0, false);
+        let last_border = layout.inline_fragment_border_rect(last, 1, false);
+        // The inline-start border belongs to the first fragment only, on
+        // its start side; the inline-end border to the last, on its end side.
+        assert!((first_border.h - first.h - 5.0).abs() < 0.01 && (last_border.h - last.h - 5.0).abs() < 0.01,
+            "{mode}: one closed edge per fragment: {first_border:?} from {first:?}, {last_border:?} from {last:?}");
+        let (first_top_closed, last_top_closed) = (first_border.y < first.y - 0.01, last_border.y < last.y - 0.01);
+        assert_eq!((first_top_closed, last_top_closed), (!flipped, flipped),
+            "{mode}: first fragment closed at the top: {first_top_closed}, last: {last_top_closed}");
+        // Both fragments stay inside the 60px inline extent.
+        for border in [first_border, last_border] {
+            assert!(border.y >= -0.01 && border.bottom() <= 60.01, "{mode}: fragment border {border:?} inside the line");
+        }
+    }
+}
+
+/// Upright glyphs of runs whose line height leaves an odd leading stand in
+/// their cells as exactly as the others: replay floors the half-leading
+/// (`half_leading`), which would move a turned glyph half a pixel along the
+/// line and round it one pixel early (WPT css-writing-modes
+/// `central-baseline-alignment-002`: a 30px `O` at `line-height: 1.5` after
+/// a 60px and a 120px upright Ahem glyph starts 180px below the first).
+#[test]
+fn upright_glyphs_with_odd_leading_stand_on_their_cells() {
+    let wpt = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("data/wpt/wpt");
+    let mut fonts = webcanvas::fonts::new_font_system();
+    let _ = fonts.db_mut().load_font_file(wpt.join("fonts/Ahem.ttf"));
+    let mut renderer = Renderer::from_font_system(fonts);
+    let mut doc = renderer.load_html_vp("<!doctype html><style>body{margin:0;background:white}\
+        div{color:black;font:60px/1.5 Ahem;height:4em;text-orientation:upright;writing-mode:vertical-rl}\
+        #b{font-size:2em}#o{font-size:.5em}</style><div>A<span id=b>B</span><span id=o>O</span></div>", 400.0, 300.0);
+    doc.editor.caret_visible = false;
+    let mut pixmap = tiny_skia::Pixmap::new(400, 300).unwrap();
+    renderer.render(&mut doc, &mut pixmap, 1.0);
+    let x = (0..400u32).rev().find(|&x| pixmap.pixel(x, 5).unwrap().demultiply().red() < 128).expect("A's column");
+    // The column through the middle of the line, where all three glyphs stand.
+    let column = x - 29;
+    let ink: Vec<u32> = (0..300u32).filter(|&y| pixmap.pixel(column, y).unwrap().demultiply().red() < 128).collect();
+    assert_eq!((ink.first().copied(), ink.last().copied(), ink.len()), (Some(0), Some(209), 210),
+        "A 0..60, B 60..180 and O 180..210 along the column");
 }

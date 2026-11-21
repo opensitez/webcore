@@ -74,3 +74,21 @@ fn fill_stroke_keyframe_endpoints_revert_layer_uses_underlying_and_stale_index_f
         Some(("fill-opacity", "0.4")));
     assert_eq!(midpoint(&doc, id, &reverted)["fill-opacity"].parse::<f32>().unwrap(), 0.5);
 }
+
+/// css-animations-1 §3: `clip-path: inherit` in a keyframe is the parent's
+/// computed value, so it interpolates with the other keyframe (WPT
+/// css-masking `clip-path-animation-inherit`: halfway between
+/// `circle(20px at 20px 20px)` and the parent's `circle(50% at 0 0)`).
+#[test]
+fn clip_path_inherit_keyframes_read_the_parents_computed_value() {
+    let mut renderer = crate::Renderer::from_font_system(
+        crate::layout::inline_layout::cache_test_font_system(false));
+    let doc = renderer.load_html_vp("<!doctype html><style>#parent{clip-path:circle(50% at 0 0)}\
+        #child{width:100px;height:100px}</style><div id=parent><div id=child></div></div>", 800.0, 600.0);
+    let id = doc.get_element_by_id("child").unwrap();
+    let stops = endpoints(&doc, id, "from{clip-path:circle(20px at 20px 20px)}to{clip-path:inherit}", None);
+    let to: HashMap<_, _> = stops.last().unwrap().properties.iter().cloned().collect();
+    assert_eq!(to["clip-path"], "circle(50% at 0px 0px)");
+    let sample = midpoint(&doc, id, &stops);
+    assert_eq!(sample["clip-path"], "circle(calc(25% + 10px) at 10px 10px)");
+}

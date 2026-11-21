@@ -22,7 +22,7 @@ use std::cell::RefCell;
 use std::rc::Rc;
 
 /// Render one node in the canonical form described above.
-fn canon_into(node: &WebCore, depth: usize, out: &mut String) {
+fn canon_into(doc: &crate::types::Document, node: &WebCore, depth: usize, out: &mut String) {
     let pad = "  ".repeat(depth);
     if node.is_pseudo_element() {
         return;
@@ -67,14 +67,22 @@ fn canon_into(node: &WebCore, depth: usize, out: &mut String) {
         }
     }
     for c in &node.children {
-        canon_into(c, depth + 1, out);
+        canon_into(doc, c, depth + 1, out);
+    }
+    // A template's parsed children are its CONTENT (HTML §4.12.3), written
+    // as html5lib's tree-construction format does: a `content` line.
+    if let Some(content) = doc.template_content_box(node.node_id) {
+        out.push_str(&format!("{}  content\n", pad));
+        for c in &content.children {
+            canon_into(doc, c, depth + 2, out);
+        }
     }
 }
 
 fn canon(html: &str) -> String {
     let doc = parse_html(html);
     let mut s = String::new();
-    canon_into(&doc.root, 0, &mut s);
+    canon_into(&doc, &doc.root, 0, &mut s);
     s
 }
 
@@ -172,7 +180,7 @@ fn inline_svg_mixed_text_projection_roundtrips_through_dom_source() {
     assert_eq!(svg.children[3].svg_tree_path.as_deref(), Some(&[1][..]));
     let source = crate::svg::build_inline_svg_source_from_node(svg);
     let reparsed = crate::svg::parse_svg_document(&source.markup).unwrap();
-    let native = svg.svg_document.as_ref().unwrap();
+    let native = svg.svg_document.as_deref().unwrap();
     assert_eq!(reparsed.root.children, native.root.children);
     assert_eq!(reparsed.root.text, native.root.text);
     assert_eq!(reparsed.root.text_runs, native.root.text_runs);
@@ -194,6 +202,29 @@ fn inline_svg_mixed_text_projection_roundtrips_through_dom_source() {
 
 /// (markup, expected canonical tree) — cases webcore matches a browser on.
 const CASES: &[(&str, &str)] = &[
+    (
+        "<table><thead><tr><th>H<tbody><td><b>F<tr><td>S<tfoot><td>T</table>",
+        "html
+  head
+  body
+    table
+      thead
+        tr
+          th
+            \"H\"
+      tbody
+        tr
+          td
+            b
+              \"F\"
+        tr
+          td
+            \"S\"
+      tfoot
+        tr
+          td
+            \"T\"",
+    ),
     (
         "<table><tr><td>a</td></tr></table>",
         "html
@@ -796,8 +827,9 @@ const CASES: &[(&str, &str)] = &[
         "html
   head
     template
-      p
-        \"t\"
+      content
+        p
+          \"t\"
   body",
     ),
     (
@@ -807,8 +839,9 @@ const CASES: &[(&str, &str)] = &[
   body
     div
       template
-        td
-          \"x\"",
+        content
+          td
+            \"x\"",
     ),
     (
         "<div>&lt;&gt;&quot;&apos;&nbsp;</div>",
@@ -1131,8 +1164,7 @@ first</textarea>",
   head
   body
     xmp
-      b
-        \"x\"",
+      \"<b>x</b>\"",
     ),
     (
         "<listing><b>x</b></listing>",
@@ -1149,8 +1181,7 @@ first</textarea>",
   head
   body
     plaintext
-      b
-        \"x\"",
+      \"<b>x</b>\"",
     ),
     (
         "<div>a</br>b</div>",
@@ -1428,8 +1459,7 @@ first</textarea>",
   head
   body
     iframe
-      p
-        \"x\"",
+      \"<p>x</p>\"",
     ),
     (
         "<div><object><param name=a value=b></object></div>",
@@ -2329,7 +2359,7 @@ fn handled_noscript_keeps_the_scripting_enabled_raw_text_tree() {
         |tag, _, _| tag == "noscript",
     );
     let mut got = String::new();
-    canon_into(&doc.root, 0, &mut got);
+    canon_into(&doc, &doc.root, 0, &mut got);
     assert_eq!(
         got.trim_end(),
         "html\n  head\n  body\n    div\n      noscript\n        \"<p>fallback</p>\""

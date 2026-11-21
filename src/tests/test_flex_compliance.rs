@@ -809,7 +809,8 @@ fn flex_compliance_corpus_matches_a_browser() {
 
     for case in CASES {
         let mut r = Renderer::new();
-        let mut doc = r.load_html_vp(case.html, VIEWPORT_W, VIEWPORT_H);
+        // The browser numbers were captured in standards mode.
+        let doc = r.load_html_vp(&format!("<!doctype html>{}", case.html), VIEWPORT_W, VIEWPORT_H);
         for (id, ex, ey, ew, eh) in case.expect {
             let Some(node) = doc.get_element_by_id(id) else {
                 failures.push(format!("{}: #{} not found", case.name, id));
@@ -902,7 +903,7 @@ fn zz_probe_one_wpt() {
     if name.is_empty() {
         return;
     }
-    let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../data/wpt");
+    let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("data/wpt");
     let path = root.join("css-flexbox").join(&name);
     let raw = std::fs::read_to_string(&path).unwrap();
     let base = format!("file://{}", root.display());
@@ -934,4 +935,119 @@ fn zz_probe_one_wpt() {
             eprintln!("{mark} #{id} {attr} got {got} want {want}");
         }
     }
+}
+
+/// WPT `flex-basis-014.html` (Flexbox §9.8 item 1): an item stretched in a
+/// single-line row with a definite height has a definite height while its
+/// max-content flex base size is measured, so a child with `height:100%`
+/// and `aspect-ratio:2/1` makes it 100px wide in a 50px row. An item that is
+/// not stretched, or a row without a definite height, keeps 0.
+#[test]
+fn stretched_row_item_base_size_resolves_percentage_height_ratio() {
+    let item = |display: &str, extra: &str, row: &str| format!(
+        "<div style='display:flex;height:50px;{row}'><div class=item style='min-width:0;display:{display};{extra}'>\
+         <div style='height:100%;aspect-ratio:2/1'></div></div></div>");
+    let html = format!("<style>body{{margin:0}}</style>{}{}{}{}{}",
+        item("flex;flex-direction:column", "", ""), item("flex", "", ""), item("block", "", ""),
+        item("flex;flex-direction:column", "align-self:flex-start", ""),
+        item("flex;flex-direction:column", "", "height:auto"));
+    let mut r = Renderer::new();
+    let mut doc = r.load_html_vp(&html, VIEWPORT_W, VIEWPORT_H);
+    let widths: Vec<f32> = doc.query_selector_all(".item").into_iter().map(|id| doc.offset_width(id)).collect();
+    assert_eq!(widths, vec![100.0, 100.0, 100.0, 0.0, 0.0]);
+}
+
+/// Flexbox §8.5 / WPT `align-items-baseline-row-horz.html`: in a horizontal
+/// `align-items: baseline` row, an item without a parallel baseline (an
+/// empty block, an image, a vertical-rl box with text) synthesizes one from
+/// its border-box bottom, so a text sibling's first baseline lands on that
+/// edge (Chrome 154: 50px items, the text box moves down by 50 − ascent).
+#[test]
+fn baseline_row_synthesizes_missing_and_orthogonal_baselines_from_border_bottom() {
+    use crate::tests::harness::{find_box, parse_and_layout};
+    for item in ["<div id=a style='height:50px;width:20px'></div>",
+        "<div id=a style='height:50px;width:20px;writing-mode:vertical-rl'>ab</div>",
+        "<img id=a style='height:50px;width:20px'>",
+        "<div id=a style='height:50px;width:20px;margin-bottom:5px'></div>"]
+    {
+        let doc = parse_and_layout(&format!("<style>body{{margin:0;font:20px/1 sans-serif}}</style>\
+            <div style='display:flex;align-items:baseline'>{item}<div id=b>text</div></div>"), 400.0);
+        let node = |id: &str| find_box(&doc.root, &|n: &crate::types::WebCore|
+            n.attributes.get("id").map(String::as_str) == Some(id)).unwrap();
+        let (a, b) = (node("a"), node("b"));
+        let line = b.layout.line_cache.first().unwrap();
+        assert_eq!(a.layout.border_rect.y, 0.0, "{item}");
+        assert!((line.y + line.ascent - a.layout.border_rect.bottom()).abs() < 0.5,
+            "{item}: baseline {} vs bottom {}", line.y + line.ascent, a.layout.border_rect.bottom());
+    }
+}
+
+/// css-align-3 §5.1: `start`/`end` (and `self-start`/`self-end`) follow the
+/// writing mode, unlike `flex-start`/`flex-end`, so a reversed main axis or
+/// `wrap-reverse` does not flip them (WPT `align-content-wrap-005`). Chrome
+/// 154 offsets of 50x20 items in a 200x100 container.
+#[test]
+fn flex_start_end_keywords_ignore_reversed_axes() {
+    use crate::tests::harness::{find_box, parse_and_layout};
+    let cases: [(&str, &[(&str, f32, f32)]); 10] = [
+        ("flex-direction:row-reverse;justify-content:start", &[("a", 50.0, 0.0), ("b", 0.0, 0.0)]),
+        ("flex-direction:row-reverse;justify-content:end", &[("a", 150.0, 0.0), ("b", 100.0, 0.0)]),
+        ("flex-direction:row-reverse;justify-content:flex-start", &[("a", 150.0, 0.0), ("b", 100.0, 0.0)]),
+        ("flex-direction:column-reverse;justify-content:start", &[("a", 0.0, 20.0), ("b", 0.0, 0.0)]),
+        ("flex-direction:row-reverse;direction:rtl;justify-content:start", &[("a", 100.0, 0.0), ("b", 150.0, 0.0)]),
+        ("flex-wrap:wrap-reverse;align-items:start", &[("a", 0.0, 0.0)]),
+        ("flex-wrap:wrap-reverse;align-items:end", &[("a", 0.0, 80.0)]),
+        ("flex-wrap:wrap-reverse;align-items:self-start", &[("a", 0.0, 0.0)]),
+        ("flex-wrap:wrap-reverse;align-content:start;width:60px", &[("a", 0.0, 20.0), ("b", 0.0, 0.0)]),
+        ("flex-wrap:wrap-reverse;--x:0", &[("c", 0.0, 0.0), ("d", 50.0, 80.0)]),
+    ];
+    for (style, expected) in cases {
+        let doc = parse_and_layout(&format!("<style>body{{margin:0}}#m{{display:flex;width:200px;height:100px}}\
+            #m div{{width:50px;height:20px}}#c{{align-self:start}}#d{{align-self:end}}</style>\
+            <div id=m style='{style}'>{}</div>", if expected[0].0 == "c" { "<div id=c></div><div id=d></div>" }
+                else { "<div id=a></div><div id=b></div>" }), 400.0);
+        let node = |id: &str| find_box(&doc.root, &|n: &crate::types::WebCore|
+            n.attributes.get("id").map(String::as_str) == Some(id)).unwrap().layout.border_rect;
+        let m = node("m");
+        let actual: Vec<(&str, f32, f32)> = expected.iter()
+            .map(|&(id, _, _)| (id, node(id).x - m.x, node(id).y - m.y)).collect();
+        assert_eq!(actual, expected.to_vec(), "{style}");
+    }
+}
+
+/// Flexbox §9.4 step 7 / WPT `align-content-wrap-002`: a multi-line column
+/// sizes its lines from the items' fit-content widths, so 150px content in a
+/// 100px wrapping column makes a 170px line (10px margins) and the stretched
+/// items are 150 wide; a single-line column keeps the container's 80.
+#[test]
+fn wrapping_column_lines_use_fit_content_item_widths() {
+    use crate::tests::harness::{find_all_boxes, parse_and_layout};
+    for (wrap, width) in [("wrap", 150.0), ("nowrap", 80.0)] {
+        let doc = parse_and_layout(&format!("<style>body{{margin:0}}\
+            .c{{display:flex;flex-direction:column;flex-wrap:{wrap};width:100px;height:600px}}\
+            .i{{height:150px;margin:10px;flex:none}}</style><div class=c>\
+            <div class=i><div style=width:150px;height:100px></div></div>\
+            <div class=i><div style=width:100px;height:100px></div></div></div>"), 400.0);
+        let items = find_all_boxes(&doc.root, &|n: &crate::types::WebCore|
+            n.attributes.get("class").map(String::as_str) == Some("i"));
+        let widths: Vec<f32> = items.iter().map(|n| n.layout.border_rect.w).collect();
+        assert_eq!(widths, vec![width, width], "{wrap}");
+    }
+}
+
+/// WPT `align-content-horiz-002` and `flex-minimum-size-001`: a lone line
+/// with `align-content: space-between` falls back to `flex-start`, which
+/// `wrap-reverse` puts at the bottom; and an inline-flex row's max-content
+/// width is floored by an item's automatic minimum (100px content beside a
+/// `flex-basis: 20px` makes it 110px with 5px margins).
+#[test]
+fn single_line_space_between_and_auto_minimum_contributions() {
+    use crate::tests::harness::{find_box, parse_and_layout};
+    let doc = parse_and_layout("<style>body{margin:0}#w{display:flex;flex-wrap:wrap-reverse;width:20px;height:200px;\
+        align-content:space-between}#a{width:20px;height:10px;flex:none}#i{display:inline-flex}\
+        #item{margin:5px;flex-basis:20px}</style><div id=w><div id=a></div></div>\
+        <div id=i><div id=item><div style=width:100px;height:100px></div></div></div>", 400.0);
+    let node = |id: &str| find_box(&doc.root, &|n: &crate::types::WebCore|
+        n.attributes.get("id").map(String::as_str) == Some(id)).unwrap().layout.border_rect;
+    assert_eq!((node("a").y - node("w").y, node("i").w, node("item").w), (190.0, 110.0, 100.0));
 }

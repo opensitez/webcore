@@ -479,7 +479,7 @@ fn table_span_conformance_preserved_zero_percentage_maximum_is_cyclic() {
     let cell = doc.get_box_by_id_mut(id).unwrap();
     // The parser currently folds away zero percentage terms. Exercise the
     // table's rule with retained percentage provenance, not authored-text scans.
-    std::sync::Arc::make_mut(&mut cell.style).max_width =
+    std::sync::Arc::make_mut(&mut cell.style).box_.max_width =
         CssLength::CalcExpr(Box::new(CalcNode::Add(
             Box::new(CalcNode::Value(CssLength::Px(1.0))),
             Box::new(CalcNode::Value(CssLength::Percent(0.0))),
@@ -512,12 +512,14 @@ fn table_span_conformance_caption_outer_floor_counts_table_edges_once() {
                             );
                             let caption_border = if sizing == "border-box" { 200.0 } else { 216.0 };
                             let outer = caption_border + 10.0;
+                            // A collapsed table without columns has no
+                            // borders or padding (Chrome 154: 0×0).
                             let offsets = if collapse == "separate" {
                                 24.0
                             } else if cells {
                                 4.0
                             } else {
-                                8.0
+                                0.0
                             };
                             let content = outer - offsets;
                             let mut renderer = crate::Renderer::new();
@@ -851,7 +853,7 @@ fn table_span_conformance_mixed_percent_auto_cells_columns_and_spans() {
                         }
                         let requested = crate::dom::query_selector(&doc.root, ".request").unwrap();
                         assert!(
-                            requested.style.width.has_percentage(),
+                            requested.style.box_.width.has_percentage(),
                             "{request}: authored style must survive"
                         );
                     }
@@ -1022,8 +1024,10 @@ fn table_span_conformance_fixed_mixed_cells_columns_resize_and_zero_percent() {
     for origin in ["cell", "column"] {
         for direction in ["ltr", "rtl"] {
             for (request, expected) in [
-                ("calc(40px + 50%)", [200.0, 100.0]),
-                ("calc(40px + 0%)", [100.0, 200.0]),
+                // csswg-drafts#94 (WPT fixed-layout-calc-width-001, Chrome
+                // 154): a calc() mixing a length and a percentage is `auto`.
+                ("calc(40px + 50%)", [220.0, 80.0]),
+                ("calc(40px + 0%)", [220.0, 80.0]),
                 ("calc(40px + 150%)", [220.0, 80.0]),
             ] {
                 let columns = if origin == "column" {
@@ -1064,10 +1068,12 @@ fn table_span_conformance_fixed_mixed_spans_spacing_and_column_priority() {
             let mut renderer = crate::Renderer::new();
             let doc = renderer.load_html(&source, 800.0);
             close(element(&doc, "t").layout.border_rect.w, table_width);
-            close(element(&doc, "a").layout.border_rect.w, 25.0);
-            close(element(&doc, "b").layout.border_rect.w, 175.0);
-            close(element(&doc, "c").layout.border_rect.w, 100.0);
-            close(element(&doc, "s").layout.border_rect.w, 200.0 + spacing);
+            // The mixed calc() span is `auto` (csswg-drafts#94; Chrome 154
+            // gives 20/188/80 and a 214px span at 6px spacing in a 312px table).
+            close(element(&doc, "a").layout.border_rect.w, 20.0);
+            close(element(&doc, "b").layout.border_rect.w, 200.0);
+            close(element(&doc, "c").layout.border_rect.w, 80.0);
+            close(element(&doc, "s").layout.border_rect.w, 220.0 + spacing);
         }
     }
 }
@@ -1091,15 +1097,10 @@ fn table_span_conformance_fixed_percentage_cells_ignore_box_offsets() {
                 } else {
                     80.0
                 };
-                let excess = area - area * 0.5 - 40.0 - length_b;
-                close(
-                    a.layout.border_rect.w,
-                    40.0 + area * 0.5 + excess * 40.0 / (40.0 + length_b),
-                );
-                close(
-                    b.layout.border_rect.w,
-                    length_b + excess * length_b / (40.0 + length_b),
-                );
+                // `a`'s mixed calc() is `auto` (csswg-drafts#94; Chrome 154:
+                // 192/104 collapsed, content-box), so it takes the rest.
+                close(a.layout.border_rect.w, area - length_b);
+                close(b.layout.border_rect.w, length_b);
                 close(element(&doc, "t").layout.border_rect.w, 300.0);
             }
         }
@@ -1197,11 +1198,12 @@ fn table_span_conformance_fixed_mixed_mutation_and_assignable_resize() {
     frame.update_frame();
     let cell = frame.doc.get_element_by_id("a").unwrap();
     for (viewport, request, expected) in [
-        (400.0, "calc(40px + 50%)", [200.0, 100.0]),
-        (800.0, "calc(40px + 50%)", [400.0, 200.0]),
-        (400.0, "calc(40px + 0%)", [100.0, 200.0]),
+        // Mixed calc() widths are `auto` (csswg-drafts#94, Chrome 154).
+        (400.0, "calc(40px + 50%)", [220.0, 80.0]),
+        (800.0, "calc(40px + 50%)", [520.0, 80.0]),
+        (400.0, "calc(40px + 0%)", [220.0, 80.0]),
         (400.0, "calc(40px + 150%)", [220.0, 80.0]),
-        (400.0, "calc(40px + 50%)", [200.0, 100.0]),
+        (400.0, "calc(40px + 50%)", [220.0, 80.0]),
     ] {
         frame
             .doc
@@ -1234,8 +1236,11 @@ fn table_span_conformance_fixed_separate_offsets_cold_warm_and_percentage_except
                         .layout_no_cascade(&mut warm, viewport);
                     let cold = crate::Renderer::new().load_html(&source, viewport);
                     let table_width = viewport * 0.75;
+                    // `calc(80px + 0%)` is `auto` (csswg-drafts#94; Chrome 154: 150/150).
                     let width = if request == "40%" {
                         table_width * 0.4
+                    } else if request == "calc(80px + 0%)" {
+                        table_width / 2.0
                     } else if sizing == "content-box" && !request.contains('%') {
                         104.0
                     } else {
@@ -1359,8 +1364,9 @@ fn table_span_conformance_fixed_separate_offsets_without_intrinsic_measurements(
 #[test]
 fn table_span_conformance_fixed_separate_text_widths_follow_tables3_not_legacy_offsets() {
     // Tables 3 width-distribution-in-fixed-mode omits percentage cell offsets
-    // and splits affine widths into virtual tracks. The parent's Chrome GUI
-    // baseline instead has 99/201 for 25%, and 150/150 for the affine request.
+    // (the parent's Chrome GUI baseline has 99/201 for 25%). An affine calc()
+    // request is `auto` (csswg-drafts#94, WPT fixed-layout-calc-width-001),
+    // which matches Chrome's 150/150.
     // CSS2's content-width definition does not contain the Tables 3 exception.
     for (request, sizing, span, expected) in [
         ("80px", "content-box", 1, [104.0, 196.0]),
@@ -1368,7 +1374,7 @@ fn table_span_conformance_fixed_separate_text_widths_follow_tables3_not_legacy_o
         ("25%", "content-box", 1, [75.0, 225.0]),
         ("25%", "border-box", 1, [75.0, 225.0]),
         ("100px", "content-box", 2, [124.0, 176.0]),
-        ("calc(40px + 20%)", "content-box", 1, [100.0, 200.0]),
+        ("calc(40px + 20%)", "content-box", 1, [150.0, 150.0]),
     ] {
         for direction in ["ltr", "rtl"] {
             let source = format!(
@@ -1463,7 +1469,7 @@ fn table_span_conformance_rowmin_uses_block_content_and_excludes_positioned_over
                 close(cell.layout.border_rect.h, 30.0 + edges);
                 close(cell.layout.content_rect.h, 30.0);
                 close(element(&doc, "flow").layout.border_rect.h, 30.0);
-                assert_eq!(cell.style.height, CssLength::Px(32.0));
+                assert_eq!(cell.style.box_.height, CssLength::Px(32.0));
             }
         }
     }
@@ -1490,7 +1496,7 @@ fn table_span_conformance_rowmin_retains_rowspan_requests_and_descendant_heights
             );
             close(element(&doc, "flow").layout.border_rect.h, 30.0);
             assert!(!element(&doc, "flow").layout.last_table_cell_measurement);
-            assert_eq!(element(&doc, "a").style.height, CssLength::Px(80.0));
+            assert_eq!(element(&doc, "a").style.box_.height, CssLength::Px(80.0));
         }
     }
 }
@@ -1737,7 +1743,7 @@ fn table_span_conformance_baseline_below_cell_border_keeps_signed_descent() {
 #[test]
 fn table_span_conformance_baseline_prefix_uses_source_order_not_visual_y() {
     let mut cell = WebCore::new("td");
-    std::sync::Arc::make_mut(&mut cell.style).display = Display::TableCell;
+    std::sync::Arc::make_mut(&mut cell.style).box_.display = Display::TableCell;
     cell.layout.line_cache.push(crate::types::LayoutLine {
         y: 100.0,
         ascent: 8.0,
@@ -1748,8 +1754,8 @@ fn table_span_conformance_baseline_prefix_uses_source_order_not_visual_y() {
     before.text = "Before".into();
     let mut block = WebCore::new("div");
     let style = std::sync::Arc::make_mut(&mut block.style);
-    style.display = Display::Block;
-    style.position = Position::Relative;
+    style.box_.display = Display::Block;
+    style.box_.position = Position::Relative;
     block.layout.line_cache.push(crate::types::LayoutLine {
         y: 0.0,
         ascent: 8.0,
@@ -1762,7 +1768,7 @@ fn table_span_conformance_baseline_prefix_uses_source_order_not_visual_y() {
     cell.children[0].layout.line_cache[0].y = 200.0;
     close(first_table_cell_baseline(&cell).unwrap(), 208.0);
     let mut wrapper = WebCore::new("span");
-    std::sync::Arc::make_mut(&mut wrapper.style).display = Display::Inline;
+    std::sync::Arc::make_mut(&mut wrapper.style).box_.display = Display::Inline;
     wrapper.children = std::mem::take(&mut cell.children);
     cell.children.push(wrapper);
     close(first_table_cell_baseline(&cell).unwrap(), 208.0);

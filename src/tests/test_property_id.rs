@@ -129,3 +129,15 @@ fn compiled_declarations_populated() {
         }
     }
 }
+
+#[test]
+fn shorthands_come_from_the_definition_tree() {
+    // The former hand-kept list, plus shorthands it had missed.
+    for id in [PropertyId::Margin, PropertyId::Padding, PropertyId::Border, PropertyId::BorderTop, PropertyId::BorderRight, PropertyId::BorderBottom, PropertyId::BorderLeft, PropertyId::BorderWidth, PropertyId::BorderStyle, PropertyId::BorderColor, PropertyId::BorderBlockWidth, PropertyId::BorderInlineWidth, PropertyId::BorderBlockStyle, PropertyId::BorderInlineStyle, PropertyId::BorderBlockColor, PropertyId::BorderInlineColor, PropertyId::BorderRadius, PropertyId::Background, PropertyId::BackgroundPosition, PropertyId::Font, PropertyId::Flex, PropertyId::FlexFlow, PropertyId::ListStyle, PropertyId::TextDecoration, PropertyId::WhiteSpace, PropertyId::TextWrap, PropertyId::Outline, PropertyId::Transition, PropertyId::Animation, PropertyId::GridTemplate, PropertyId::Grid, PropertyId::GridArea, PropertyId::GridColumn, PropertyId::GridRow, PropertyId::Gap, PropertyId::Columns, PropertyId::ColumnRule, PropertyId::PlaceContent, PropertyId::PlaceItems, PropertyId::PlaceSelf, PropertyId::Inset, PropertyId::InsetBlock, PropertyId::InsetInline, PropertyId::MarginBlock, PropertyId::MarginInline, PropertyId::PaddingBlock, PropertyId::PaddingInline, PropertyId::ScrollPadding, PropertyId::ScrollMargin, PropertyId::ScrollPaddingBlock, PropertyId::ScrollPaddingInline, PropertyId::ScrollMarginBlock, PropertyId::ScrollMarginInline, PropertyId::OverscrollBehavior, PropertyId::Overflow, PropertyId::Container, PropertyId::ContainIntrinsicSize,
+        PropertyId::TextEmphasis] {
+        assert!(is_shorthand(id), "{id:?} expands into longhands");
+    }
+    for name in ["text-emphasis-style", "color", "margin-top", "--x"] {
+        assert!(!is_shorthand(resolve(name)), "{name} is not a shorthand");
+    }
+}

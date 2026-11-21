@@ -136,14 +136,14 @@ fn predefined_rgb_color_and_interpolation_values_reach_all_declaration_paths() {
             let expected = Color::rgb(channels[0],channels[1],channels[2]);
             assert_eq!(parse_color(&source), Some(expected), "{source}");
             assert!(crate::css::supports_condition_matches(&format!("(color:{source})")));
-            let mut doc = crate::parse_html(&format!("<style>#compiled{{color:{source}}}
+            let doc = crate::parse_html(&format!("<style>#compiled{{color:{source}}}
                 #variable{{--source:{source};color:var(--source)}}
                 @supports(color:{source}){{#supports{{color:{source}}}}}</style>
                 <p id=compiled></p><p id=variable></p><p id=supports></p>
                 <p id=inline style='color:{source}'></p>"));
             for id in ["compiled", "variable", "supports", "inline"] {
                 let node = doc.get_element_by_id(id).unwrap();
-                assert_eq!(doc.get_node(node).unwrap().style.color,expected,"{id}: {source}");
+                assert_eq!(doc.get_node(node).unwrap().style.text.color,expected,"{id}: {source}");
             }
         }
     }
@@ -265,8 +265,8 @@ fn gradient_descriptor_angles_use_shared_typed_math_and_tokens() {
         let source = format!("linear-gradient({descriptor}, red, blue)");
         let mut style = ComputedStyle::default();
         crate::css::apply_property(&mut style, "background-image", &source);
-        assert_eq!(style.gradient_type, GradientType::Linear, "{source}");
-        assert_eq!(style.gradient_direction, GradientDirection::Angle(angle), "{source}");
+        assert_eq!(style.background.gradient_type, GradientType::Linear, "{source}");
+        assert_eq!(style.background.gradient_direction, GradientDirection::Angle(angle), "{source}");
         assert!(crate::css::supports_condition_matches(&format!("(background-image:{source})")), "{source}");
     }
 }
@@ -278,10 +278,10 @@ fn gradient_radial_descriptors_preserve_tokens_and_radius_numeric_types() {
         "radial-gradient(circle/**/at/**/right/**/top, red, blue)"] {
         let mut style = ComputedStyle::default();
         crate::css::apply_property(&mut style, "background-image", source);
-        assert_eq!(style.gradient_type, GradientType::Radial, "{source}");
-        assert_eq!(style.gradient_radial_shape, GradientRadialShape::Circle);
-        assert_eq!(style.gradient_radial_position_x, CssLength::Percent(100.0));
-        assert_eq!(style.gradient_radial_position_y, CssLength::Percent(0.0));
+        assert_eq!(style.background.gradient_type, GradientType::Radial, "{source}");
+        assert_eq!(style.background.gradient_radial_shape, GradientRadialShape::Circle);
+        assert_eq!(style.background.gradient_radial_position_x, CssLength::Percent(100.0));
+        assert_eq!(style.background.gradient_radial_position_y, CssLength::Percent(0.0));
     }
     for source in ["radial-gradient(circle calc(20% + 10px), red, blue)",
         "radial-gradient(calc(0% + 10px), red, blue)",
@@ -304,7 +304,7 @@ fn gradient_conic_positions_share_angle_percentage_math() {
     ] {
         let mut style = ComputedStyle::default();
         crate::css::apply_property(&mut style, "background-image", source);
-        assert_eq!(style.gradient_type, GradientType::Conic, "{source}");
+        assert_eq!(style.background.gradient_type, GradientType::Conic, "{source}");
         let stops = &style.rare().gradient_stops;
         assert!((stops[0].position - 0.2).abs() < 0.00001, "{source}");
         assert!((stops[1].position - 0.75).abs() < 0.00001, "{source}");
@@ -320,7 +320,7 @@ fn gradient_color_stop_tokens_are_not_split_at_escape_terminators() {
         "linear-gradient(rgb(255/**/0/**/0)/**/10%, blue)"] {
         let mut style = ComputedStyle::default();
         crate::css::apply_property(&mut style, "background-image", source);
-        assert_ne!(style.gradient_type, GradientType::None, "{source}");
+        assert_ne!(style.background.gradient_type, GradientType::None, "{source}");
         assert_eq!(style.rare().gradient_stops[0].color, Color::rgb(255, 0, 0), "{source}");
         assert_eq!(style.rare().gradient_stops[0].position, 0.1);
     }
@@ -409,14 +409,14 @@ fn sizing_invalid_rules_preserve_winners_and_invalid_variables_use_initial_value
         <div id=variable>x</div><div id=max-variable>x</div><div id=logical>x</div>"#, 700.0);
     for id in ["rule", "inline"] {
         let style = &doc.get_box_by_id(doc.get_element_by_id(id).unwrap()).unwrap().style;
-        assert_eq!(style.width, CssLength::Px(83.0));
-        assert_eq!(style.max_width, CssLength::Px(120.0));
+        assert_eq!(style.box_.width, CssLength::Px(83.0));
+        assert_eq!(style.box_.max_width, CssLength::Px(120.0));
     }
     let get = |id| &doc.get_box_by_id(doc.get_element_by_id(id).unwrap()).unwrap().style;
-    assert_eq!(get("variable").width, CssLength::Auto);
-    assert_eq!(get("max-variable").max_width, CssLength::None);
-    assert_eq!(get("logical").height, CssLength::Px(47.0));
-    assert_eq!(get("logical").max_height, CssLength::Px(90.0));
+    assert_eq!(get("variable").box_.width, CssLength::Auto);
+    assert_eq!(get("max-variable").box_.max_width, CssLength::None);
+    assert_eq!(get("logical").box_.height, CssLength::Px(47.0));
+    assert_eq!(get("logical").box_.max_height, CssLength::Px(90.0));
 }
 
 #[test]
@@ -437,7 +437,7 @@ fn sizing_length_keywords_and_functions_use_shared_css_tokens() {
         let mut style = crate::types::ComputedStyle::default();
         apply_property(&mut style, "width", "37px");
         apply_property(&mut style, "width", value);
-        assert_eq!(style.width, expected, "applied {value}");
+        assert_eq!(style.box_.width, expected, "applied {value}");
         assert!(supports_condition_matches(&format!("(width:{value})")), "supports {value}");
     }
     let mut style = crate::types::ComputedStyle::default();
@@ -445,8 +445,8 @@ fn sizing_length_keywords_and_functions_use_shared_css_tokens() {
         assert!(supports_condition_matches(&format!("({property}:a\\75 to)")));
         apply_property(&mut style, property, r"a\75 to");
     }
-    assert_eq!(style.margin_left, CssLength::Auto);
-    assert_eq!(style.left, CssLength::Auto);
+    assert_eq!(style.spacing.margin_left, CssLength::Auto);
+    assert_eq!(style.box_.left, CssLength::Auto);
     for value in ["fit-content(banana)", "fit-content(auto)", "fit-content(-1px)",
         "fit-content(2)", "fit-content(10px) extra", "min/**/-content"] {
         let prior = style.clone();
@@ -602,7 +602,12 @@ fn transform_origin_retains_depth_and_serializes_resolved_lengths() {
     crate::css::apply_property(&mut style, "transform-origin", "left top 2em");
     let mut child = crate::types::ComputedStyle::default();
     (crate::css::property_defs::get(crate::css::properties::PropertyId::TransformOrigin).copy)(&mut child, &style);
-    assert_eq!(child.rare().transform_origin, style.rare().transform_origin);
+    // Inheritance keeps the depth, with `em` resolved against the source's
+    // font size (computed value is an absolute length; WPT
+    // `transform-inherit-origin-001`).
+    let inherited = child.rare().transform_origin.as_ref().unwrap();
+    assert_eq!((inherited.x.clone(), inherited.y.clone()), (crate::types::CssLength::Percent(0.0), crate::types::CssLength::Percent(0.0)));
+    assert_eq!(inherited.z, crate::types::CssLength::Px(32.0));
     crate::css::apply_property(&mut child, "transform-origin", "10px 20px");
     assert_eq!(child.rare().transform_origin.as_ref().unwrap().z, crate::types::CssLength::Zero);
 }
@@ -613,8 +618,8 @@ fn object_position_rejects_invalid_values_without_losing_fallback() {
         let mut style = crate::types::ComputedStyle::default();
         crate::css::apply_property(&mut style, "object-position", "23px 37px");
         crate::css::apply_property(&mut style, "object-position", value);
-        assert_eq!(style.object_position_x, crate::types::CssLength::Px(23.0), "{value}");
-        assert_eq!(style.object_position_y, crate::types::CssLength::Px(37.0), "{value}");
+        assert_eq!(style.box_.object_position_x, crate::types::CssLength::Px(23.0), "{value}");
+        assert_eq!(style.box_.object_position_y, crate::types::CssLength::Px(37.0), "{value}");
     }
 }
 
@@ -625,15 +630,15 @@ fn position_keywords_decode_shared_tokens_and_keep_axis_grammar() {
         let mut style = crate::types::ComputedStyle::default();
         crate::css::apply_property(&mut style, property, r"r\69 ght 10px b\6f ttom 20px");
         let (x, y) = if property == "object-position" {
-            (&style.object_position_x, &style.object_position_y)
-        } else { (&style.background_position_x, &style.background_position_y) };
+            (&style.box_.object_position_x, &style.box_.object_position_y)
+        } else { (&style.background.background_position_x, &style.background.background_position_y) };
         assert_eq!(x.resolve(16.0, 100.0, 16.0), 90.0, "{property}");
         assert_eq!(y.resolve(16.0, 100.0, 16.0), 80.0, "{property}");
     }
     let mut style = crate::types::ComputedStyle::default();
     crate::css::apply_property(&mut style, "object-position", "center 12px");
-    assert_eq!(style.object_position_x, CssLength::Percent(50.0));
-    assert_eq!(style.object_position_y, CssLength::Px(12.0));
+    assert_eq!(style.box_.object_position_x, CssLength::Percent(50.0));
+    assert_eq!(style.box_.object_position_y, CssLength::Px(12.0));
 }
 
 #[test]
@@ -666,9 +671,9 @@ fn object_position_validation_reaches_inline_variable_and_inheritance_paths() {
     );
     for (id, x, y) in [("ordinary",23.0,37.0), ("inline",23.0,37.0), ("variable",50.0,50.0), ("valid",90.0,80.0), ("inherited",5.0,7.0)] {
         let style = &crate::dom::query_selector(&doc.root, &format!("#{id}")).unwrap().style;
-        assert_eq!(style.object_position_x.resolve(16.0,100.0,16.0), x, "{id}");
-        assert_eq!(style.object_position_y.resolve(16.0,100.0,16.0), y, "{id}");
-        if id == "variable" { assert_eq!(style.object_position_x, CssLength::Percent(50.0)); }
+        assert_eq!(style.box_.object_position_x.resolve(16.0,100.0,16.0), x, "{id}");
+        assert_eq!(style.box_.object_position_y.resolve(16.0,100.0,16.0), y, "{id}");
+        if id == "variable" { assert_eq!(style.box_.object_position_x, CssLength::Percent(50.0)); }
     }
 }
 
@@ -775,7 +780,7 @@ fn css_urls_use_lexical_names_and_preserve_opaque_source() {
             let url = if property.starts_with("mask") {
                 &style.rare().mask_image_url
             } else {
-                &style.background_image_url
+                &style.background.background_image_url
             };
             assert_eq!(url, "icon.svg", "{property}: {source}");
         }
@@ -823,7 +828,7 @@ fn image_set_function_and_descriptor_names_follow_css_tokens() {
             let url = if property.starts_with("mask") {
                 &style.rare().mask_image_url
             } else {
-                &style.background_image_url
+                &style.background.background_image_url
             };
             assert_eq!(url, "low.png", "{property}: {source}");
         }
@@ -834,7 +839,7 @@ fn image_set_function_and_descriptor_names_follow_css_tokens() {
     ] {
         let mut style = crate::types::ComputedStyle::default();
         crate::css::apply_property(&mut style, "background", source);
-        assert_eq!(style.background_image_url, "low.png", "{source}");
+        assert_eq!(style.background.background_image_url, "low.png", "{source}");
     }
     for source in [
         r#"image-set("low.png" 1x) extra"#,
@@ -875,7 +880,7 @@ fn computed_image_set_preserves_options_and_resolves_urls_and_density() {
     ));
     assert_eq!(doc.layout_generation, generation);
     assert_eq!(
-        doc.get_node(target).unwrap().style.background_image_url,
+        doc.get_node(target).unwrap().style.background.background_image_url,
         "low.png"
     );
     assert_eq!(
@@ -930,7 +935,7 @@ fn external_image_set_string_urls_use_the_stylesheet_base() {
         "image-set(url(\"https://cdn.example.test/images/mask.svg\") 1dppx)"
     );
     assert_eq!(
-        doc.get_node(target).unwrap().style.background_image_url,
+        doc.get_node(target).unwrap().style.background.background_image_url,
         "https://cdn.example.test/images/low.png"
     );
     assert_eq!(
@@ -961,22 +966,22 @@ fn gradient_function_extraction_uses_css_tokens() {
         for property in ["background", "background-image"] {
             let mut style = crate::types::ComputedStyle::default();
             crate::css::apply_property(&mut style, property, source);
-            assert_eq!(style.gradient_type, kind, "{property}: {source}");
+            assert_eq!(style.background.gradient_type, kind, "{property}: {source}");
             assert_eq!(style.rare().gradient_stops.len(), 2, "{source}");
         }
     }
     let mut style = crate::types::ComputedStyle::default();
     crate::css::apply_gradient(&mut style, r#"url("linear-gradient(red, blue)")"#);
-    assert_eq!(style.gradient_type, GradientType::None);
+    assert_eq!(style.background.gradient_type, GradientType::None);
     crate::css::apply_gradient(&mut style, "/* linear-gradient(red,blue) */ none");
-    assert_eq!(style.gradient_type, GradientType::None);
+    assert_eq!(style.background.gradient_type, GradientType::None);
     crate::css::apply_gradient(&mut style, "linear-gradient(red, blue");
-    assert_eq!(style.gradient_type, GradientType::None);
+    assert_eq!(style.background.gradient_type, GradientType::None);
     crate::css::apply_gradient(
         &mut style,
         r#"url("linear-gradient(red, blue)"), radial-gradient(red, blue)"#,
     );
-    assert_eq!(style.gradient_type, GradientType::Radial);
+    assert_eq!(style.background.gradient_type, GradientType::Radial);
 }
 
 #[test]
@@ -995,7 +1000,7 @@ fn comma_components_use_shared_opaque_tokens_and_all_block_kinds() {
     ] {
         assert_eq!(split(source), expected, "{source}");
     }
-    let vars = std::collections::HashMap::from([("--color".to_string(), "green".to_string())]);
+    let vars = crate::types::var_map::VarMap::from([("--color".to_string(), "green".to_string())]);
     assert_eq!(
         crate::css::resolve_var_references("var(--color/* , ) */ , red)", &vars),
         "green"
@@ -1257,6 +1262,8 @@ fn container_units_use_viewport_without_an_eligible_container() {
 
 #[test]
 fn container_units_resolve_their_distinct_axes() {
+    // A horizontal element under a vertical size container: `cqi`/`cqb` follow
+    // the element's axes (width/height), not the container's logical ones.
     let query = QueryContainerSizes {
         width: Some(400.0),
         height: Some(300.0),
@@ -1267,8 +1274,8 @@ fn container_units_resolve_their_distinct_axes() {
     for (unit, expected) in [
         ("10cqw", 40.0),
         ("10cqh", 30.0),
-        ("10cqi", 30.0),
-        ("10cqb", 40.0),
+        ("10cqi", 40.0),
+        ("10cqb", 30.0),
         ("10cqmin", 30.0),
         ("10cqmax", 40.0),
         ("calc(5cqw + 5cqh)", 35.0),
@@ -1325,6 +1332,28 @@ fn env_length_works_inside_calc_expressions() {
             .resolve_vp(16.0, 100.0, 16.0, 800.0, 600.0),
         26.0
     );
+}
+
+/// css-env-1 §2: `preferred-text-scale` is the number 1 without a user text
+/// scale, `titlebar-area-*` are unknown without a Window Controls Overlay and
+/// take the fallback (Chrome 155: `calc(env(preferred-text-scale, 3) * 10px)`
+/// = 10px, `env(titlebar-area-width, 7px)` = 7px, opacity 1).
+#[test]
+fn env_preferred_text_scale_is_one_and_titlebar_area_takes_the_fallback() {
+    let px = |value: &str| parse_length(value).resolve_vp(16.0, 100.0, 16.0, 800.0, 600.0);
+    assert_eq!(px("calc(env(preferred-text-scale, 3) * 10px)"), 10.0);
+    assert_eq!(px("calc(env(unknown-scale, 3) * 10px)"), 30.0);
+    assert_eq!(px("env(titlebar-area-width, 7px)"), 7.0);
+    assert_eq!(px("calc(env(titlebar-area-x, 7px) + 1px)"), 8.0);
+    assert_eq!(px("env(keyboard-inset-height, 7px)"), 0.0);
+    assert!(crate::css::supports_condition_matches("env(preferred-text-scale)"));
+    assert!(!crate::css::supports_condition_matches("env(titlebar-area-x)"));
+    let mut renderer = crate::Renderer::new();
+    let doc = renderer.load_html("<div id=a style='opacity:0.2;opacity:env(preferred-text-scale, 0.5)'></div>\
+        <div id=b style='width:env(titlebar-area-width, 7px)'></div>", 400.0);
+    let style = |id: &str| doc.find_webcore(doc.get_element_by_id(id).unwrap()).unwrap().style.clone();
+    assert_eq!(style("a").effects.opacity, 1.0);
+    assert_eq!(doc.get_bounding_client_rect(doc.get_element_by_id("b").unwrap()).unwrap().w, 7.0);
 }
 
 #[test]
@@ -1510,7 +1539,7 @@ fn line_height_number_is_a_multiple_not_pixels() {
         // The string path.
         let mut s = crate::types::ComputedStyle::default();
         crate::css::apply_property(&mut s, "line-height", input);
-        assert_eq!(s.line_height, expect, "string path for {input:?}");
+        assert_eq!(s.font.line_height, expect, "string path for {input:?}");
 
         // The pre-parsed path, which is what the cascade normally takes.
         let id = crate::css::properties::PropertyId::LineHeight;
@@ -1518,7 +1547,7 @@ fn line_height_number_is_a_multiple_not_pixels() {
         let mut p = crate::types::ComputedStyle::default();
         crate::css::apply_css_value(&mut p, id, &pre);
         assert_eq!(
-            p.line_height, expect,
+            p.font.line_height, expect,
             "pre-parsed path for {input:?} (pre-parsed as {pre:?})"
         );
     }
@@ -1535,7 +1564,7 @@ fn line_height_with_a_unit_stays_a_length() {
         let mut p = crate::types::ComputedStyle::default();
         crate::css::apply_css_value(&mut p, id, &pre);
         assert_eq!(
-            s.line_height, p.line_height,
+            s.font.line_height, p.font.line_height,
             "the two value paths disagree about {input:?}"
         );
     }
@@ -1556,7 +1585,7 @@ fn background_image_url_forms_all_parse() {
         let mut s = crate::types::ComputedStyle::default();
         crate::css::apply_property(&mut s, "background-image", input);
         assert_eq!(
-            s.background_image_url,
+            s.background.background_image_url,
             "//upload.wikimedia.org/wikipedia/commons/a/aa/Wikipedia-logo-v2-o50.svg",
             "background-image did not parse: {input}"
         );
@@ -1573,14 +1602,14 @@ fn background_image_data_url_keeps_semicolon_and_comma_payload() {
         let mut s = crate::types::ComputedStyle::default();
         crate::css::apply_property(&mut s, "background-image", input);
         assert!(
-            s.background_image_url.starts_with("data:image/"),
+            s.background.background_image_url.starts_with("data:image/"),
             "background-image did not keep data URL: {input:?} -> {:?}",
-            s.background_image_url
+            s.background.background_image_url
         );
         assert!(
-            s.background_image_url.contains(';') && s.background_image_url.contains(','),
+            s.background.background_image_url.contains(';') && s.background.background_image_url.contains(','),
             "data URL metadata/payload separator was lost: {input:?} -> {:?}",
-            s.background_image_url
+            s.background.background_image_url
         );
     }
 }
@@ -1594,15 +1623,15 @@ fn background_image_data_url_keeps_escaped_quotes_in_svg_payload() {
         r#"url("data:image/svg+xml;utf8,<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 20 20\"><path d=\"M1 1h18v18H1z\"/></svg>")"#,
     );
     assert!(
-        s.background_image_url
+        s.background.background_image_url
             .starts_with("data:image/svg+xml;utf8,<svg")
     );
     assert!(
-        s.background_image_url
+        s.background.background_image_url
             .contains(r#"xmlns="http://www.w3.org/2000/svg""#)
     );
-    assert!(s.background_image_url.contains(r#"viewBox="0 0 20 20""#));
-    assert!(s.background_image_url.ends_with("</svg>"));
+    assert!(s.background.background_image_url.contains(r#"viewBox="0 0 20 20""#));
+    assert!(s.background.background_image_url.ends_with("</svg>"));
 }
 
 #[test]
@@ -1640,7 +1669,7 @@ fn background_image_image_set_selects_supported_one_x_candidate() {
         let mut s = crate::types::ComputedStyle::default();
         crate::css::apply_property(&mut s, "background-image", input);
         assert_eq!(
-            s.background_image_url, expected,
+            s.background.background_image_url, expected,
             "background-image image-set chose the wrong candidate for {input}"
         );
     }
@@ -1654,7 +1683,7 @@ fn background_image_url_containing_gradient_is_not_parsed_as_a_gradient() {
         "background-image",
         "url('/assets/gradient-logo.png')",
     );
-    assert_eq!(style.background_image_url, "/assets/gradient-logo.png");
+    assert_eq!(style.background.background_image_url, "/assets/gradient-logo.png");
     assert!(style.rare().background_image_set_source.is_none());
 
     crate::css::apply_property(
@@ -1662,7 +1691,7 @@ fn background_image_url_containing_gradient_is_not_parsed_as_a_gradient() {
         "background-image",
         "image-set(url('/assets/gradient-logo.png') 1x, url('/assets/gradient-logo@2x.png') 2x)",
     );
-    assert_eq!(style.background_image_url, "/assets/gradient-logo.png");
+    assert_eq!(style.background.background_image_url, "/assets/gradient-logo.png");
     assert!(style.rare().background_image_set_source.is_some());
 
     crate::css::apply_property(
@@ -1670,7 +1699,7 @@ fn background_image_url_containing_gradient_is_not_parsed_as_a_gradient() {
         "background",
         "url('/assets/gradient(logo).png') no-repeat center",
     );
-    assert_eq!(style.background_image_url, "/assets/gradient(logo).png");
+    assert_eq!(style.background.background_image_url, "/assets/gradient(logo).png");
     assert!(style.rare().background_image_set_source.is_none());
 
     crate::css::apply_property(
@@ -1678,7 +1707,7 @@ fn background_image_url_containing_gradient_is_not_parsed_as_a_gradient() {
         "background",
         "image-set(url('/assets/gradient(logo).png') 1x, url('/assets/gradient(logo)@2x.png') 2x) no-repeat center",
     );
-    assert_eq!(style.background_image_url, "/assets/gradient(logo).png");
+    assert_eq!(style.background.background_image_url, "/assets/gradient(logo).png");
     assert!(style.rare().background_image_set_source.is_some());
 }
 
@@ -1690,7 +1719,7 @@ fn invalid_background_image_layer_preserves_the_previous_declaration() {
         "background-image",
         "url(first.png), url(second.png)",
     );
-    assert_eq!(style.background_image_url, "first.png");
+    assert_eq!(style.background.background_image_url, "first.png");
     assert_eq!(
         style.rare().additional_background_layers[0].image_url,
         "second.png"
@@ -1704,7 +1733,7 @@ fn invalid_background_image_layer_preserves_the_previous_declaration() {
         "image-set(url(high.png) 2x, url(low.png) broken)",
     ] {
         crate::css::apply_property(&mut style, "background-image", invalid);
-        assert_eq!(style.background_image_url, "first.png", "{invalid}");
+        assert_eq!(style.background.background_image_url, "first.png", "{invalid}");
         assert_eq!(
             style.rare().additional_background_layers[0].image_url,
             "second.png",
@@ -1721,13 +1750,13 @@ fn background_shorthand_keeps_parentheses_in_quoted_url() {
         "background",
         "URL('/assets/gradient(foo)bar).png') no-repeat center",
     );
-    assert_eq!(style.background_image_url, "/assets/gradient(foo)bar).png");
+    assert_eq!(style.background.background_image_url, "/assets/gradient(foo)bar).png");
     assert_eq!(
-        style.background_position_x,
+        style.background.background_position_x,
         crate::types::CssLength::Percent(50.0)
     );
     assert_eq!(
-        style.background_position_y,
+        style.background.background_position_y,
         crate::types::CssLength::Percent(50.0)
     );
 }
@@ -1966,20 +1995,20 @@ fn image_set_rejects_malformed_descriptors_instead_of_using_one_x() {
         "background-image",
         "image-set(url(unsupported.bin) type('image/unsupported'))",
     );
-    assert_eq!(style.background_image_url, "");
+    assert_eq!(style.background.background_image_url, "");
     crate::css::apply_property(&mut style, "background-image", "url(original.png)");
     crate::css::apply_property(
         &mut style,
         "background-image",
         "image-set(url(bad.png) -1x, url(good.png) 2x)",
     );
-    assert_eq!(style.background_image_url, "original.png");
+    assert_eq!(style.background.background_image_url, "original.png");
     crate::css::apply_property(
         &mut style,
         "background",
         "red image-set(url(bad.png) -1x, url(good.png) 2x)",
     );
-    assert_eq!(style.background_image_url, "original.png");
+    assert_eq!(style.background.background_image_url, "original.png");
 
     crate::css::apply_property(&mut style, "mask-image", "url(original-mask.png)");
     crate::css::apply_property(
@@ -2040,7 +2069,7 @@ fn background_image_image_set_keeps_quoted_data_url_candidate_together() {
         "background-image",
         r#"image-set("data:image/png;base64,AAAA" 1x, url(hero@2x.png) 2x)"#,
     );
-    assert_eq!(s.background_image_url, "data:image/png;base64,AAAA");
+    assert_eq!(s.background.background_image_url, "data:image/png;base64,AAAA");
 }
 
 #[test]
@@ -2052,7 +2081,7 @@ fn background_image_image_set_works_in_multiple_layers() {
         "image-set(url(top@2x.png) 2x, url(top.png) 1x), image-set(url(bottom@2x.webp) 2x, url(bottom.webp) 1x)",
     );
 
-    assert_eq!(s.background_image_url, "top.png");
+    assert_eq!(s.background.background_image_url, "top.png");
     assert_eq!(s.rare().additional_background_layers.len(), 1);
     assert_eq!(
         s.rare().additional_background_layers[0].image_url,
@@ -2108,18 +2137,18 @@ fn background_shorthand_image_set_keeps_image_and_box_tokens() {
         "image-set(url(hero@2x.png) 2x, url(hero.png) 1x) center / cover no-repeat",
     );
 
-    assert_eq!(s.background_image_url, "hero.png");
-    assert_eq!(s.background_size, crate::types::BackgroundSize::Cover);
+    assert_eq!(s.background.background_image_url, "hero.png");
+    assert_eq!(s.background.background_size, crate::types::BackgroundSize::Cover);
     assert_eq!(
-        s.background_repeat,
+        s.background.background_repeat,
         crate::types::BackgroundRepeat::NoRepeat
     );
     assert_eq!(
-        s.background_position_x,
+        s.background.background_position_x,
         crate::types::CssLength::Percent(50.0)
     );
     assert_eq!(
-        s.background_position_y,
+        s.background.background_position_y,
         crate::types::CssLength::Percent(50.0)
     );
 }
@@ -2133,10 +2162,10 @@ fn background_shorthand_image_set_works_in_multiple_layers() {
         "image-set(url(top@2x.png) 2x, url(top.png) 1x) top left / 20px 10px no-repeat, image-set(url(bottom@2x.webp) 2x, url(bottom.webp) 1x) center / cover",
     );
 
-    assert_eq!(s.background_image_url, "top.png");
-    assert_eq!(s.background_size, crate::types::BackgroundSize::Explicit);
-    assert_eq!(s.background_size_w, crate::types::CssLength::Px(20.0));
-    assert_eq!(s.background_size_h, crate::types::CssLength::Px(10.0));
+    assert_eq!(s.background.background_image_url, "top.png");
+    assert_eq!(s.background.background_size, crate::types::BackgroundSize::Explicit);
+    assert_eq!(s.background.background_size_w, crate::types::CssLength::Px(20.0));
+    assert_eq!(s.background.background_size_h, crate::types::CssLength::Px(10.0));
     assert_eq!(s.rare().additional_background_layers.len(), 1);
     assert_eq!(
         s.rare().additional_background_layers[0].image_url,
@@ -2223,13 +2252,13 @@ fn border_image_shorthand_does_not_split_slashes_inside_image_urls() {
         "url('https://example.test/assets/border.svg') 20 / 4 / 2 round",
     );
     assert_eq!(
-        style.border_image_source,
+        style.border.border_image_source,
         "url('https://example.test/assets/border.svg')"
     );
-    assert_eq!(style.border_image_slice, "20");
-    assert_eq!(style.border_image_width, "4");
-    assert_eq!(style.border_image_outset, "2");
-    assert_eq!(style.border_image_repeat, "round");
+    assert_eq!(style.border.border_image_slice, "20");
+    assert_eq!(style.border.border_image_width, "4");
+    assert_eq!(style.border.border_image_outset, "2");
+    assert_eq!(style.border.border_image_repeat, "round");
 }
 
 /// And it must resolve against the document origin, keeping the scheme.
@@ -2287,7 +2316,7 @@ fn colour_keywords_are_case_insensitive() {
     ] {
         let mut s = crate::types::ComputedStyle::default();
         crate::css::apply_property(&mut s, "background-color", input);
-        let c = s.background_color;
+        let c = s.background.background_color;
         assert_eq!((c.r, c.g, c.b), expect, "background-color: {input}");
     }
 }
@@ -2298,8 +2327,8 @@ fn system_color_keywords_parse_case_insensitively() {
     crate::css::apply_property(&mut s, "background-color", "Canvas");
     crate::css::apply_property(&mut s, "color", "CanvasText");
 
-    assert_eq!(s.background_color, crate::types::Color::WHITE);
-    assert_eq!(s.color, crate::types::Color::BLACK);
+    assert_eq!(s.background.background_color, crate::types::Color::WHITE);
+    assert_eq!(s.text.color, crate::types::Color::BLACK);
 }
 
 #[test]
@@ -2337,7 +2366,7 @@ fn accent_color_does_not_overwrite_the_background() {
     let mut s = crate::types::ComputedStyle::default();
     crate::css::apply_property(&mut s, "background-color", "white");
     crate::css::apply_property(&mut s, "accent-color", "red");
-    let c = s.background_color;
+    let c = s.background.background_color;
     assert_eq!(
         (c.r, c.g, c.b),
         (255, 255, 255),
@@ -2355,7 +2384,7 @@ fn accent_color_does_not_overwrite_the_background() {
 fn font_size_xxx_large_is_not_zero() {
     let mut s = crate::types::ComputedStyle::default();
     crate::css::apply_property(&mut s, "font-size", "xxx-large");
-    let px = s.font_size.resolve(16.0, 0.0, 16.0);
+    let px = s.font.font_size.resolve(16.0, 0.0, 16.0);
     assert!(
         px > 30.0,
         "xxx-large should be larger than xx-large, got {px}"
@@ -2371,12 +2400,12 @@ fn overflow_clip_is_not_visible() {
     let mut s = crate::types::ComputedStyle::default();
     crate::css::apply_property(&mut s, "overflow", "clip");
     assert_eq!(
-        s.overflow_x,
+        s.box_.overflow_x,
         crate::types::Overflow::Clip,
         "overflow: clip must clip"
     );
     assert_eq!(
-        s.overflow_y,
+        s.box_.overflow_y,
         crate::types::Overflow::Clip,
         "overflow: clip must clip"
     );
@@ -2395,7 +2424,7 @@ fn current_color_resolves_to_the_elements_own_color() {
         let b =
             crate::tests::harness::find_box(&doc.root, &|b: &crate::types::WebCore| b.tag == "div")
                 .expect("div box");
-        b.style.border_top_color
+        b.style.border.border_top_color
     }
 
     let c = border_top("<div style='color: white; border: 1px solid currentColor'>x</div>");
@@ -2470,7 +2499,7 @@ fn modern_colour_syntax_parses() {
         // Sentinel: default `color` is black, and none of the expected
         // values are black, so a dropped declaration is unambiguous.
         crate::css::apply_property(&mut s, "color", input);
-        let c = s.color;
+        let c = s.text.color;
         let close = |a: u8, b: u8| (a as i32 - b as i32).abs() <= 2;
         assert!(
             close(c.r, expect.0) && close(c.g, expect.1) && close(c.b, expect.2),
@@ -2501,9 +2530,9 @@ fn opacity_accepts_percentage_and_calc() {
         let mut s = crate::types::ComputedStyle::default();
         crate::css::apply_property(&mut s, "opacity", input);
         assert!(
-            (s.opacity - expect).abs() < 0.01,
+            (s.effects.opacity - expect).abs() < 0.01,
             "opacity: {input} should resolve to {expect}, got {}",
-            s.opacity
+            s.effects.opacity
         );
     }
 }
@@ -2580,11 +2609,11 @@ fn calc_vmin_resolves_against_the_smaller_axis_like_bare_vmin() {
 /// ever recognise must not silently overwrite a value that DID parse.
 #[test]
 fn calc_does_not_silently_treat_an_unknown_unit_as_pixels() {
-    for bad in ["calc(1lh + 2px)", "calc(1zz + 2px)"] {
+    for bad in ["calc(1qq + 2px)", "calc(1zz + 2px)"] {
         let mut s = crate::types::ComputedStyle::default();
         crate::css::apply_property(&mut s, "width", "50px");
         crate::css::apply_property(&mut s, "width", bad);
-        let px = s.width.resolve(16.0, 0.0, 16.0);
+        let px = s.box_.width.resolve(16.0, 0.0, 16.0);
         assert_eq!(
             px, 50.0,
             "a calc() containing an unsupported unit must not silently overwrite a valid `width: 50px` (from {bad:?}); got {px}px"
@@ -2619,17 +2648,17 @@ fn logical_inline_margins_and_padding_follow_direction() {
         "<div id='t' style='direction:ltr; margin-inline-start:12px; padding-inline-end:7px'>x</div>",
     );
     assert_eq!(
-        ltr.margin_left,
+        ltr.spacing.margin_left,
         CssLength::Px(12.0),
         "ltr: inline-start is the left margin"
     );
     assert_ne!(
-        ltr.margin_right,
+        ltr.spacing.margin_right,
         CssLength::Px(12.0),
         "and not also the right"
     );
     assert_eq!(
-        ltr.padding_right,
+        ltr.spacing.padding_right,
         CssLength::Px(7.0),
         "ltr: inline-end is the right padding"
     );
@@ -2638,13 +2667,13 @@ fn logical_inline_margins_and_padding_follow_direction() {
         "<div id='t' style='direction:rtl; margin-inline-start:12px; padding-inline-end:7px'>x</div>",
     );
     assert_eq!(
-        rtl.margin_right,
+        rtl.spacing.margin_right,
         CssLength::Px(12.0),
         "rtl: inline-start is the RIGHT margin"
     );
-    assert_ne!(rtl.margin_left, CssLength::Px(12.0), "and not the left");
+    assert_ne!(rtl.spacing.margin_left, CssLength::Px(12.0), "and not the left");
     assert_eq!(
-        rtl.padding_left,
+        rtl.spacing.padding_left,
         CssLength::Px(7.0),
         "rtl: inline-end is the LEFT padding"
     );
@@ -2657,29 +2686,29 @@ fn two_value_logical_shorthands_resolve_in_flow_order() {
          padding-block:40px 32px; margin-inline:3px 7px; margin-block:2px 5px; \
          inset-inline:10px 20px; inset-block:4px 6px'>x</div>",
     );
-    assert_eq!(ltr.padding_left, CssLength::Px(24.0));
-    assert_eq!(ltr.padding_right, CssLength::Px(12.0));
-    assert_eq!(ltr.padding_top, CssLength::Px(40.0));
-    assert_eq!(ltr.padding_bottom, CssLength::Px(32.0));
-    assert_eq!(ltr.margin_left, CssLength::Px(3.0));
-    assert_eq!(ltr.margin_right, CssLength::Px(7.0));
-    assert_eq!(ltr.margin_top, CssLength::Px(2.0));
-    assert_eq!(ltr.margin_bottom, CssLength::Px(5.0));
-    assert_eq!(ltr.left, CssLength::Px(10.0));
-    assert_eq!(ltr.right, CssLength::Px(20.0));
-    assert_eq!(ltr.top, CssLength::Px(4.0));
-    assert_eq!(ltr.bottom, CssLength::Px(6.0));
+    assert_eq!(ltr.spacing.padding_left, CssLength::Px(24.0));
+    assert_eq!(ltr.spacing.padding_right, CssLength::Px(12.0));
+    assert_eq!(ltr.spacing.padding_top, CssLength::Px(40.0));
+    assert_eq!(ltr.spacing.padding_bottom, CssLength::Px(32.0));
+    assert_eq!(ltr.spacing.margin_left, CssLength::Px(3.0));
+    assert_eq!(ltr.spacing.margin_right, CssLength::Px(7.0));
+    assert_eq!(ltr.spacing.margin_top, CssLength::Px(2.0));
+    assert_eq!(ltr.spacing.margin_bottom, CssLength::Px(5.0));
+    assert_eq!(ltr.box_.left, CssLength::Px(10.0));
+    assert_eq!(ltr.box_.right, CssLength::Px(20.0));
+    assert_eq!(ltr.box_.top, CssLength::Px(4.0));
+    assert_eq!(ltr.box_.bottom, CssLength::Px(6.0));
 
     let rtl = cascaded(
         "<div id='t' style='direction:rtl; padding-inline:24px 12px; \
          margin-inline:3px 7px; inset-inline:10px 20px'>x</div>",
     );
-    assert_eq!(rtl.padding_right, CssLength::Px(24.0));
-    assert_eq!(rtl.padding_left, CssLength::Px(12.0));
-    assert_eq!(rtl.margin_right, CssLength::Px(3.0));
-    assert_eq!(rtl.margin_left, CssLength::Px(7.0));
-    assert_eq!(rtl.right, CssLength::Px(10.0));
-    assert_eq!(rtl.left, CssLength::Px(20.0));
+    assert_eq!(rtl.spacing.padding_right, CssLength::Px(24.0));
+    assert_eq!(rtl.spacing.padding_left, CssLength::Px(12.0));
+    assert_eq!(rtl.spacing.margin_right, CssLength::Px(3.0));
+    assert_eq!(rtl.spacing.margin_left, CssLength::Px(7.0));
+    assert_eq!(rtl.box_.right, CssLength::Px(10.0));
+    assert_eq!(rtl.box_.left, CssLength::Px(20.0));
 }
 
 #[test]
@@ -2689,14 +2718,14 @@ fn general_sibling_attribute_selector_matches_preceding_hidden_element() {
          <div><span data-checked='' style='display:none'></span>\
          <button><span id='t' class='label'>Less</span></button></div>",
     );
-    assert_eq!(matched.display, Display::None);
+    assert_eq!(matched.box_.display, Display::None);
 
     let unmatched = cascaded(
         "<style>span[data-checked=''] ~ button .label { display:none }</style>\
          <div><span data-checked='checked' style='display:none'></span>\
          <button><span id='t' class='label'>Less</span></button></div>",
     );
-    assert_ne!(unmatched.display, Display::None);
+    assert_ne!(unmatched.box_.display, Display::None);
 }
 
 /// css-logical-1 §4.1 defines `min-`/`max-inline-size` and `-block-size`
@@ -2710,22 +2739,22 @@ fn logical_min_and_max_sizes_map_to_physical_min_and_max() {
                        max-block-size:400px; min-block-size:50px'>x</div>",
     );
     assert_eq!(
-        s.max_width,
+        s.box_.max_width,
         CssLength::Px(300.0),
         "max-inline-size is max-width in horizontal-tb"
     );
     assert_eq!(
-        s.min_width,
+        s.box_.min_width,
         CssLength::Px(100.0),
         "min-inline-size is min-width"
     );
     assert_eq!(
-        s.max_height,
+        s.box_.max_height,
         CssLength::Px(400.0),
         "max-block-size is max-height"
     );
     assert_eq!(
-        s.min_height,
+        s.box_.min_height,
         CssLength::Px(50.0),
         "min-block-size is min-height"
     );
@@ -2736,21 +2765,21 @@ fn logical_borders_follow_direction_after_cascade() {
     let ltr = cascaded(
         "<div id='t' style='direction:ltr; border-inline-start:4px solid red; border-block-end-width:7px'>x</div>",
     );
-    assert_eq!(ltr.border_left_width, CssLength::Px(4.0));
-    assert_eq!(ltr.border_left_style, BorderStyle::Solid);
-    assert_eq!(ltr.border_left_color, Color::rgb(255, 0, 0));
-    assert_eq!(ltr.border_bottom_width, CssLength::Px(7.0));
+    assert_eq!(ltr.border.border_left_width, CssLength::Px(4.0));
+    assert_eq!(ltr.border.border_left_style, BorderStyle::Solid);
+    assert_eq!(ltr.border.border_left_color, Color::rgb(255, 0, 0));
+    assert_eq!(ltr.border.border_bottom_width, CssLength::Px(7.0));
 
     let rtl = cascaded(
         "<div id='t' style='border-inline-start-width:5px; border-inline-start-style:dashed; border-inline-start-color:blue; direction:rtl'>x</div>",
     );
     assert_eq!(
-        rtl.border_right_width,
+        rtl.border.border_right_width,
         CssLength::Px(5.0),
         "rtl inline-start maps to right even when direction is declared later"
     );
-    assert_eq!(rtl.border_right_style, BorderStyle::Dashed);
-    assert_eq!(rtl.border_right_color, Color::rgb(0, 0, 255));
+    assert_eq!(rtl.border.border_right_style, BorderStyle::Dashed);
+    assert_eq!(rtl.border.border_right_color, Color::rgb(0, 0, 255));
 }
 
 /// css-writing-modes-4 §6.4: `inline-size` is `width` only while the inline
@@ -2762,12 +2791,12 @@ fn inline_size_follows_the_writing_mode() {
         "<div id='t' style='writing-mode:vertical-rl; inline-size:120px; block-size:60px'>x</div>",
     );
     assert_eq!(
-        s.height,
+        s.box_.height,
         CssLength::Px(120.0),
         "vertical-rl: inline-size is the height"
     );
     assert_eq!(
-        s.width,
+        s.box_.width,
         CssLength::Px(60.0),
         "vertical-rl: block-size is the width"
     );
@@ -2785,16 +2814,16 @@ fn logical_mapping_does_not_depend_on_declaration_order() {
         "<div id='t' style='inset-inline-start:10px; direction:rtl; position:relative'>x</div>",
     );
     assert_eq!(
-        before.right,
+        before.box_.right,
         CssLength::Px(10.0),
         "rtl: inline-start is the right inset"
     );
     assert_eq!(
-        after.right, before.right,
+        after.box_.right, before.box_.right,
         "declaring `direction` after `inset-inline-start` must give the same answer, got {:?} vs {:?}",
-        after.right, before.right
+        after.box_.right, before.box_.right
     );
-    assert_eq!(after.left, before.left, "and the same left inset");
+    assert_eq!(after.box_.left, before.box_.left, "and the same left inset");
 }
 #[test]
 fn conic_gradients_normalize_angular_stops_and_preserve_centers() {
@@ -2802,10 +2831,10 @@ fn conic_gradients_normalize_angular_stops_and_preserve_centers() {
     let mut style = ComputedStyle::default();
     crate::css::apply_property(&mut style, "background-image",
         "conic-gradient(from .25turn at 25% 30%, red 0deg 90deg, 180deg, blue 1turn)");
-    assert_eq!(style.gradient_type, GradientType::Conic);
-    assert_eq!(style.gradient_angle, 90.0);
-    assert_eq!(style.gradient_radial_position_x, CssLength::Percent(25.0));
-    assert_eq!(style.gradient_radial_position_y, CssLength::Percent(30.0));
+    assert_eq!(style.background.gradient_type, GradientType::Conic);
+    assert_eq!(style.background.gradient_angle, 90.0);
+    assert_eq!(style.background.gradient_radial_position_x, CssLength::Percent(25.0));
+    assert_eq!(style.background.gradient_radial_position_y, CssLength::Percent(30.0));
     let stops = &style.rare().gradient_stops;
     assert_eq!(stops.len(), 4);
     assert_eq!(stops[1].position, 0.25);
@@ -2813,9 +2842,84 @@ fn conic_gradients_normalize_angular_stops_and_preserve_centers() {
     assert_eq!(stops[2].position, 0.5);
     assert_eq!(stops[3].position, 1.0);
     crate::css::apply_property(&mut style, "background-image", "repeating-conic-gradient(red 0%, blue 25%)");
-    assert_eq!(style.gradient_type, GradientType::RepeatingConic);
+    assert_eq!(style.background.gradient_type, GradientType::RepeatingConic);
     let mut invalid = ComputedStyle::default();
     crate::css::apply_property(&mut invalid, "background-image", "conic-gradient(red 10px, blue)");
-    assert_eq!(invalid.gradient_type, GradientType::None);
+    assert_eq!(invalid.background.gradient_type, GradientType::None);
 }
 
+
+/// css-color-5 §4 relative colors resolve to the absolute color Chrome 154
+/// computes (`getComputedStyle().color`, `$S/rc/a.html`), compared through the
+/// same absolute parser so both sides share gamut handling.
+#[test]
+fn relative_colors_bind_channel_keywords_in_every_color_function() {
+    let close = |a: crate::types::Color, b: crate::types::Color| {
+        [(a.r, b.r), (a.g, b.g), (a.b, b.b), (a.a, b.a)].iter().all(|&(x, y)| x.abs_diff(y) <= 1)
+    };
+    for (relative, chrome) in [
+        ("rgb(from red g r b)", "color(srgb 0 1 0)"),
+        ("rgb(from rgb(10 20 30) calc(r * 2) g b / 50%)", "color(srgb 0.0784314 0.0784314 0.117647 / 0.5)"),
+        ("rgb(from rgb(0 0 255 / 0.5) r g b / calc(alpha / 2))", "color(srgb 0 0 1 / 0.25)"),
+        ("rgb(from red 50% g b)", "color(srgb 0.5 0 0)"),
+        ("rgb(from red r none b)", "color(srgb 1 none 0)"),
+        ("rgb(from hsl(120 100% 50%) r g b)", "color(srgb 0 1 0)"),
+        ("hsl(from red calc(h + 120) s l)", "color(srgb 0 1 0)"),
+        ("hsl(from rgb(64 191 64) h s calc(l - 20))", "color(srgb 0.150588 0.449412 0.150588)"),
+        ("hsl(from red 90deg s l)", "color(srgb 0.5 1 0)"),
+        ("hsl(from white h s l)", "color(srgb 1 1 1)"),
+        ("hwb(from red h w calc(b + 50))", "color(srgb 0.5 0 0)"),
+        ("lab(from red l a b)", "lab(54.29 80.8198 69.8997)"),
+        ("lab(from red l 0 0)", "lab(54.29 0 0)"),
+        ("lch(from red l c calc(h + 180))", "lch(54.29 106.854 220.856)"),
+        ("lch(from red l c 0.25turn)", "lch(54.29 106.854 90)"),
+        ("lch(from rgb(255 0 0 / none) l c h / alpha)", "lch(54.29 106.854 40.856 / 0)"),
+        ("oklch(from red calc(l / 2) c h)", "oklch(0.313983 0.257704 29.2346)"),
+        ("oklch(from oklch(0.6 0.2 30) l 0 h)", "oklch(0.6 0 30)"),
+        ("oklch(from #123456 l c h / 0.5)", "oklch(0.319161 0.0724438 251.176 / 0.5)"),
+        ("oklab(from blue l b a)", "oklab(0.451981 -0.311523 -0.0324624)"),
+        ("color(from red display-p3 r g b)", "color(display-p3 0.91753 0.200241 0.138502)"),
+        ("color(from red xyz x y z)", "color(xyz-d65 0.412426 0.212648 0.0193173)"),
+        ("color(from red srgb b g r / 0.25)", "color(srgb 0 0 1 / 0.25)"),
+    ] {
+        let (got, want) = (parse_color(relative), parse_color(chrome));
+        assert!(want.is_some(), "{chrome} must parse");
+        assert!(got.zip(want).is_some_and(|(got, want)| close(got, want)), "{relative}: {got:?} vs Chrome {want:?}");
+    }
+    for invalid in ["rgb(from red r g)", "rgb(from red r g b q)", "rgb(from red, r, g, b)",
+        "lab(from red l c h)", "color(from red nowhere r g b)", "rgb(from nocolor r g b)"] {
+        assert_eq!(parse_color(invalid), None, "{invalid}");
+    }
+}
+
+/// css-fonts-4 §2.4: `font-style: oblique <angle>` keeps its angle through
+/// the cascade, inheritance and the `font` shorthand. Expected values are
+/// Chrome 154 `getComputedStyle().fontStyle` (`$S/ob/a.html`).
+#[test]
+fn oblique_font_style_keeps_its_angle_in_computed_values() {
+    let mut html = String::from("<div id=p style='font-style:oblique 25deg'><span id=child>c</span></div>");
+    let cases = [
+        ("oblique", "oblique"), ("oblique 14deg", "oblique 14deg"), ("oblique 40deg", "oblique 40deg"),
+        ("oblique -20deg", "oblique -20deg"), ("oblique 0deg", "normal"),
+        ("oblique calc(10deg + 5deg)", "oblique 15deg"), ("oblique 0.1turn", "oblique 36deg"),
+        ("italic", "italic"), ("oblique 91deg", "normal"), ("oblique 14deg 20deg", "normal"),
+        // WPT css-fonts/parsing/font-style-computed.html.
+        ("oblique calc(10deg - 10deg)", "normal"), ("oblique 90deg", "oblique 90deg"),
+        ("oblique calc(100deg)", "oblique 90deg"), ("oblique calc(-100deg)", "oblique -90deg"),
+        ("oblique calc(30deg * 2)", "oblique 60deg"),
+    ];
+    for (index, (value, _)) in cases.iter().enumerate() {
+        html.push_str(&format!("<div id=c{index} style='font-style:{value}'>x</div>"));
+    }
+    html.push_str("<div id=short style='font:oblique 30deg bold 12px serif'>s</div>");
+    let mut doc = crate::tests::harness::parse_and_layout(&html, 800.0);
+    let mut computed = |id: &str| {
+        let id = doc.get_element_by_id(id).unwrap();
+        doc.computed_style_property(id, "font-style")
+    };
+    for (index, (value, want)) in cases.iter().enumerate() {
+        assert_eq!(computed(&format!("c{index}")), *want, "font-style: {value}");
+    }
+    assert_eq!(computed("child"), "oblique 25deg", "inherited");
+    assert_eq!(computed("short"), "oblique 30deg", "font shorthand");
+}

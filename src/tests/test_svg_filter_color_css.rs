@@ -51,14 +51,14 @@ fn filter_color_css_checked_grammar_supports_and_canonical_serialization() {
     for (value, canonical) in [("auto", "auto"), ("sRGB", "srgb"), ("SRGB", "srgb"),
         ("linearRGB", "linearrgb"), (r"\73 RGB", "srgb"), ("/**/linearRGB/**/", "linearrgb")] {
         assert!(supports_declaration_matches(PROPERTY, value), "{value}");
-        let (_, mut doc, pixels) = render(&sample(&format!("#primitive{{{PROPERTY}:{value}}}"), "", ""));
+        let (_, doc, pixels) = render(&sample(&format!("#primitive{{{PROPERTY}:{value}}}"), "", ""));
         let id = doc.get_element_by_id("primitive").unwrap();
         assert_eq!(doc.computed_style_property_current(id, PROPERTY), canonical);
         assert_pixel(&pixels, if canonical == "srgb" { 128 } else { 188 });
     }
     for value in ["", "rgb", "linear", "sRGB linearRGB", "s/**/RGB", "'sRGB'", "sRGB()", "1", "none"] {
         assert!(!supports_declaration_matches(PROPERTY, value), "{value}");
-        let (_, mut doc, pixels) = render(&sample("#host{color-interpolation-filters:sRGB}", "",
+        let (_, doc, pixels) = render(&sample("#host{color-interpolation-filters:sRGB}", "",
             &format!("style=\"{PROPERTY}:{value}\"")));
         let id = doc.get_element_by_id("primitive").unwrap();
         assert_eq!(doc.computed_style_property_current(id, PROPERTY), "srgb", "{value}");
@@ -85,7 +85,7 @@ fn filter_color_css_outside_svg_inheritance_wide_keywords_and_reference_isolatio
         ("#host{--space:sRGB}#f{color-interpolation-filters:var(--space)}", "srgb", 128),
         ("#host{color-interpolation-filters:sRGB}#primitive{color-interpolation-filters:var(--absent)}", "srgb", 128),
     ] {
-        let (_, mut doc, pixels) = render(&sample(css, "", ""));
+        let (_, doc, pixels) = render(&sample(css, "", ""));
         let id = doc.get_element_by_id("primitive").unwrap();
         assert_eq!(doc.computed_style_property_current(id, PROPERTY), expected, "{css}");
         assert_pixel(&pixels, pixel);
@@ -102,7 +102,7 @@ fn filter_color_css_presentation_hints_layers_and_important_cascade_once() {
         ("@layer a{#primitive{color-interpolation-filters:sRGB}}@layer b{#primitive{color-interpolation-filters:linearRGB;color-interpolation-filters:revert-layer}}", "", "", "srgb", 128),
         ("@layer a{#primitive{color-interpolation-filters:sRGB!important}}@layer b{#primitive{color-interpolation-filters:linearRGB!important}}", "", "", "srgb", 128),
     ] {
-        let (_, mut doc, pixels) = render(&sample(css, filter, primitive));
+        let (_, doc, pixels) = render(&sample(css, filter, primitive));
         let id = doc.get_element_by_id("primitive").unwrap();
         assert_eq!(doc.computed_style_property_current(id, PROPERTY), expected, "{css}/{filter}/{primitive}");
         assert_pixel(&pixels, pixel);
@@ -112,7 +112,7 @@ fn filter_color_css_presentation_hints_layers_and_important_cascade_once() {
 #[test]
 fn filter_color_css_supports_rules_select_the_same_checked_property() {
     let css = "@supports (color-interpolation-filters:sRGB){#primitive{color-interpolation-filters:sRGB}}@supports (color-interpolation-filters:sRGB linearRGB){#primitive{color-interpolation-filters:linearRGB}}";
-    let (_, mut doc, pixels) = render(&sample(css, "", ""));
+    let (_, doc, pixels) = render(&sample(css, "", ""));
     let id = doc.get_element_by_id("primitive").unwrap();
     assert_eq!(doc.computed_style_property_current(id, PROPERTY), "srgb");
     assert_pixel(&pixels, 128);

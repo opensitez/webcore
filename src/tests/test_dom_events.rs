@@ -40,7 +40,7 @@ fn recascade_dark_class_changes_background() {
     // Before: body background should be white.
     let body_before = query_selector(&doc.root, "body").unwrap();
     assert_eq!(
-        body_before.style.background_color,
+        body_before.style.background.background_color,
         Color::rgb(0xff, 0xff, 0xff),
         "body should start with white background"
     );
@@ -52,7 +52,7 @@ fn recascade_dark_class_changes_background() {
     // After: body background should be the dark colour.
     let body_after = query_selector(&doc.root, "body").unwrap();
     assert_eq!(
-        body_after.style.background_color,
+        body_after.style.background.background_color,
         Color::rgb(0x0b, 0x12, 0x22),
         "body background should switch to dark colour after recascade"
     );
@@ -75,7 +75,7 @@ fn recascade_remove_class_restores_style() {
 
     let body = query_selector(&doc.root, "body").unwrap();
     assert_eq!(
-        body.style.background_color,
+        body.style.background.background_color,
         Color::rgb(0xff, 0xff, 0xff),
         "background should revert to white after removing dark class"
     );
@@ -96,7 +96,7 @@ fn recascade_toggle_class_round_trip() {
     doc.recascade();
     let div = query_selector(&doc.root, "div").unwrap();
     assert_eq!(
-        div.style.color,
+        div.style.text.color,
         Color::rgb(0xff, 0, 0),
         "color should be red when active"
     );
@@ -107,7 +107,7 @@ fn recascade_toggle_class_round_trip() {
     doc.recascade();
     let div = query_selector(&doc.root, "div").unwrap();
     assert_eq!(
-        div.style.color,
+        div.style.text.color,
         Color::rgb(0, 0, 0),
         "color should return to black"
     );
@@ -274,7 +274,7 @@ fn recascade_compact_class_reduces_padding() {
     // Normal mode: padding should be 20 px.
     let panel_before = query_selector(&doc.root, ".panel").unwrap();
     assert_eq!(
-        panel_before.style.padding_top.resolve(16.0, 800.0, 16.0),
+        panel_before.style.spacing.padding_top.resolve(16.0, 800.0, 16.0),
         20.0,
         "panel padding should start at 20px"
     );
@@ -285,7 +285,7 @@ fn recascade_compact_class_reduces_padding() {
 
     let panel_after = query_selector(&doc.root, ".panel").unwrap();
     assert_eq!(
-        panel_after.style.padding_top.resolve(16.0, 800.0, 16.0),
+        panel_after.style.spacing.padding_top.resolve(16.0, 800.0, 16.0),
         5.0,
         "panel padding should shrink to 5px in compact mode"
     );

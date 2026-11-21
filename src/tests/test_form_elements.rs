@@ -3,7 +3,7 @@ use crate::layout::LayoutEngine;
 use crate::renderer::display_list::PaintCmd;
 use crate::renderer::display_list_builder::build_display_list;
 use crate::types::*;
-use crate::{Document, Renderer, parse_html};
+use crate::{Document, parse_html};
 
 #[test]
 fn intrinsic_control_width_is_clamped_before_block_auto_margins() {
@@ -114,13 +114,13 @@ fn ua_buttons_use_flow_layout_without_forcing_author_buttons_to_flex() {
     let plain = doc.find_webcore(doc.get_element_by_id("plain").unwrap()).unwrap();
     let flex = doc.find_webcore(doc.get_element_by_id("flex").unwrap()).unwrap();
     let inline = doc.find_webcore(doc.get_element_by_id("inline").unwrap()).unwrap();
-    assert_eq!(plain.style.display, Display::Block);
-    assert_eq!(inline.style.display, Display::InlineBlock);
-    assert_eq!(plain.style.align_items, ComputedStyle::default().align_items);
-    assert_eq!(plain.style.justify_content, ComputedStyle::default().justify_content);
-    assert_eq!(flex.style.display, Display::Flex);
-    assert_eq!(flex.style.align_items, AlignItems::Center);
-    assert_eq!(flex.style.justify_content, JustifyContent::Center);
+    assert_eq!(plain.style.box_.display, Display::Block);
+    assert_eq!(inline.style.box_.display, Display::InlineBlock);
+    assert_eq!(plain.style.layout.align_items, ComputedStyle::default().layout.align_items);
+    assert_eq!(plain.style.layout.justify_content, ComputedStyle::default().layout.justify_content);
+    assert_eq!(flex.style.box_.display, Display::Flex);
+    assert_eq!(flex.style.layout.align_items, AlignItems::Center);
+    assert_eq!(flex.style.layout.justify_content, JustifyContent::Center);
 }
 
 #[test]
@@ -719,15 +719,15 @@ fn control_ua_box_sizing_depends_on_document_mode() {
             600.0,
         );
         assert_eq!(
-            find_by_id(&doc.root, "text").unwrap().style.box_sizing,
+            find_by_id(&doc.root, "text").unwrap().style.box_.box_sizing,
             expected
         );
         assert_eq!(
-            find_by_id(&doc.root, "area").unwrap().style.box_sizing,
+            find_by_id(&doc.root, "area").unwrap().style.box_.box_sizing,
             expected
         );
         assert_eq!(
-            find_by_id(&doc.root, "search").unwrap().style.box_sizing,
+            find_by_id(&doc.root, "search").unwrap().style.box_.box_sizing,
             BoxSizing::BorderBox
         );
     }
@@ -744,14 +744,14 @@ fn single_line_control_used_height_preserves_normal_font_minimum() {
     let tall = find_by_id(&doc.root, "tall").unwrap();
     assert!((short.layout.content_rect.h - normal.layout.content_rect.h).abs() < 0.01);
     assert!((tall.layout.content_rect.h - 40.0).abs() < 0.01);
-    assert_eq!(short.style.line_height, CssLength::Px(1.0));
+    assert_eq!(short.style.font.line_height, CssLength::Px(1.0));
 }
 
 #[test]
 fn text_input_has_correct_display() {
     let doc = layout_html(r#"<input type="text" value="hello">"#, 400.0);
     let input = find_by_tag(&doc.root, "input").unwrap();
-    assert_eq!(input.style.display, Display::InlineBlock);
+    assert_eq!(input.style.box_.display, Display::InlineBlock);
 }
 
 #[test]
@@ -763,6 +763,44 @@ fn text_input_has_width() {
         "input width {} should be > 100",
         input.layout.content_rect.w
     );
+}
+
+#[test]
+fn vertical_content_sized_fields_follow_the_editor_axes_and_wrap_at_constraints() {
+    let ahem = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("data/wpt/wpt/fonts/Ahem.ttf");
+    if !ahem.is_file() {
+        eprintln!("WPT Ahem fixture unavailable");
+        return;
+    }
+    let mut renderer = crate::Renderer::new();
+    renderer.font_system.db_mut().load_font_file(ahem).unwrap();
+    let doc = renderer.load_html_vp(
+        "<!doctype html><style>
+        input,textarea{display:block;box-sizing:content-box;appearance:none;padding:0;border:0;
+            margin:0;overflow:hidden;resize:none;font:20px/1 Ahem;field-sizing:content}
+        textarea{white-space:pre-wrap;overflow-wrap:anywhere}
+        .left{writing-mode:vertical-lr}.right{writing-mode:vertical-rl}
+        </style>
+        <input id=horizontal value='A A'>
+        <input id=left class=left value='A A'>
+        <input id=empty class=left>
+        <textarea id=hint class=right placeholder='A A&#10;AA'></textarea>
+        <textarea id=cap class=right style='max-height:40px'>AAAA</textarea>
+        <textarea id=fixed class=left style='width:75px'>AAAA</textarea>",
+        400.0, 320.0,
+    );
+    for (id, width, height) in [
+        ("horizontal", 60.0, 20.0),
+        ("left", 20.0, 60.0),
+        ("empty", 20.0, 1.0),
+        ("hint", 40.0, 60.0),
+        ("cap", 40.0, 40.0),
+        ("fixed", 75.0, 80.0),
+    ] {
+        let node = doc.get_node(doc.get_element_by_id(id).unwrap()).unwrap();
+        assert_eq!((node.layout.content_rect.w, node.layout.content_rect.h), (width, height), "{id}");
+    }
 }
 
 #[test]
@@ -899,23 +937,25 @@ fn text_input_has_border() {
 fn text_input_has_white_background() {
     let doc = layout_html(r#"<input type="text">"#, 400.0);
     let input = find_by_tag(&doc.root, "input").unwrap();
-    assert_eq!(input.style.background_color.r, 255);
-    assert_eq!(input.style.background_color.g, 255);
-    assert_eq!(input.style.background_color.b, 255);
+    assert_eq!(input.style.background.background_color.r, 255);
+    assert_eq!(input.style.background.background_color.g, 255);
+    assert_eq!(input.style.background.background_color.b, 255);
 }
 
 #[test]
-fn text_input_vertical_align_middle() {
+fn text_input_vertical_align_baseline() {
+    // Chrome computes `vertical-align: baseline` for text inputs; their
+    // baseline is the text baseline inside the field.
     let doc = layout_html(r#"<input type="text">"#, 400.0);
     let input = find_by_tag(&doc.root, "input").unwrap();
-    assert_eq!(input.style.vertical_align, VerticalAlign::Middle);
+    assert_eq!(input.style.box_.vertical_align, VerticalAlign::Baseline);
 }
 
 #[test]
 fn text_input_box_sizing_border_box() {
     let doc = layout_html(r#"<input type="text">"#, 400.0);
     let input = find_by_tag(&doc.root, "input").unwrap();
-    assert_eq!(input.style.box_sizing, BoxSizing::BorderBox);
+    assert_eq!(input.style.box_.box_sizing, BoxSizing::BorderBox);
 }
 
 #[test]
@@ -928,7 +968,7 @@ fn text_input_text_centered_vertically() {
     let input = find_by_tag(&doc.root, "input").unwrap();
     let font_px = input.style.font_size_px(16.0, 16.0);
     let (_, _, line_h) =
-        crate::layout::inline_layout::font_metrics(None, &input.style.font_family, font_px);
+        crate::layout::inline_layout::font_metrics(None, &input.style.font.font_family, font_px);
     let top_space = (input.layout.content_rect.h - line_h) / 2.0;
     assert!(
         top_space > 1.0,
@@ -1097,10 +1137,11 @@ fn process_form_input_key_space() {
 
 #[test]
 fn checkbox_has_correct_size() {
+    // Chrome: a 13×13 border box.
     let doc = layout_html(r#"<input type="checkbox">"#, 400.0);
     let input = find_by_tag(&doc.root, "input").unwrap();
-    assert_eq!(input.layout.content_rect.w, 16.0);
-    assert_eq!(input.layout.content_rect.h, 16.0);
+    assert_eq!(input.layout.content_rect.w, 13.0);
+    assert_eq!(input.layout.content_rect.h, 13.0);
 }
 
 #[test]
@@ -1115,7 +1156,7 @@ fn checkbox_transparent_background() {
     let doc = layout_html(r#"<input type="checkbox">"#, 400.0);
     let input = find_by_tag(&doc.root, "input").unwrap();
     assert_eq!(
-        input.style.background_color.a, 0,
+        input.style.background.background_color.a, 0,
         "checkbox bg should be transparent"
     );
 }
@@ -1142,11 +1183,10 @@ fn checkbox_text_not_overlapping() {
         "div should have line cache"
     );
     let line = &div.layout.line_cache[0];
-    // text_x_offset should be > 0 (accounting for checkbox)
+    let text_left = div.layout.content_rect.x + line.text_x_offset;
     assert!(
-        line.text_x_offset > 0.0,
-        "text_x_offset {} should be > 0",
-        line.text_x_offset
+        text_left >= input_right,
+        "label text starts at {text_left}, inside the checkbox margin box ending at {input_right}"
     );
 }
 
@@ -1154,10 +1194,11 @@ fn checkbox_text_not_overlapping() {
 
 #[test]
 fn radio_has_correct_size() {
+    // Chrome: a 13×13 border box.
     let doc = layout_html(r#"<input type="radio" name="g">"#, 400.0);
     let input = find_by_tag(&doc.root, "input").unwrap();
-    assert_eq!(input.layout.content_rect.w, 16.0);
-    assert_eq!(input.layout.content_rect.h, 16.0);
+    assert_eq!(input.layout.content_rect.w, 13.0);
+    assert_eq!(input.layout.content_rect.h, 13.0);
 }
 
 #[test]
@@ -1185,7 +1226,7 @@ fn submit_button_has_text_child() {
         "AFTER LAYOUT: submit button: tag={} type={:?} display={:?} children={}",
         input.tag,
         input.attributes.get("type"),
-        input.style.display,
+        input.style.box_.display,
         input.children.len()
     );
     for (i, c) in input.children.iter().enumerate() {
@@ -1234,7 +1275,7 @@ fn button_has_background() {
     let doc = layout_html(r#"<input type="submit" value="Go">"#, 400.0);
     let input = find_by_tag(&doc.root, "input").unwrap();
     assert!(
-        input.style.background_color.a > 0,
+        input.style.background.background_color.a > 0,
         "button should have background"
     );
 }
@@ -1243,7 +1284,7 @@ fn button_has_background() {
 fn button_display_inline_flex() {
     let doc = layout_html(r#"<input type="submit">"#, 400.0);
     let input = find_by_tag(&doc.root, "input").unwrap();
-    assert_eq!(input.style.display, Display::InlineFlex);
+    assert_eq!(input.style.box_.display, Display::InlineFlex);
 }
 
 #[test]
@@ -1378,7 +1419,7 @@ fn select_options_are_hidden() {
     for child in &select.children {
         if child.tag == "option" {
             assert_eq!(
-                child.style.display,
+                child.style.box_.display,
                 Display::None,
                 "options should be display:none"
             );
@@ -1561,7 +1602,7 @@ fn meter_has_size() {
 fn fieldset_is_block() {
     let doc = layout_html(r#"<fieldset><legend>Title</legend></fieldset>"#, 400.0);
     let fs = find_by_tag(&doc.root, "fieldset").unwrap();
-    assert_eq!(fs.style.display, Display::Block);
+    assert_eq!(fs.style.box_.display, Display::Block);
 }
 
 #[test]
@@ -1577,7 +1618,7 @@ fn fieldset_has_border() {
 fn hidden_input_is_display_none() {
     let doc = layout_html(r#"<input type="hidden" name="token" value="abc">"#, 400.0);
     let input = find_by_tag(&doc.root, "input").unwrap();
-    assert_eq!(input.style.display, Display::None);
+    assert_eq!(input.style.box_.display, Display::None);
 }
 
 // ── is_text_input helper ─────────────────────────────────────────────────────
@@ -1645,7 +1686,7 @@ fn select_option_inherits_color() {
         if child.tag == "option" {
             // Options should inherit color from select
             assert_eq!(
-                child.style.color.r, 255,
+                child.style.text.color.r, 255,
                 "option should inherit red color from select"
             );
         }
@@ -1663,7 +1704,7 @@ fn select_option_own_style_wins() {
     for child in &select.children {
         if child.tag == "option" {
             assert_eq!(
-                child.style.color.b, 255,
+                child.style.text.color.b, 255,
                 "option should have blue from own CSS rule"
             );
         }
@@ -1680,9 +1721,9 @@ fn select_option_background_applies() {
     let select = find_by_tag(&doc.root, "select").unwrap();
     for child in &select.children {
         if child.tag == "option" {
-            assert_eq!(child.style.background_color.r, 255);
-            assert_eq!(child.style.background_color.g, 255);
-            assert_eq!(child.style.background_color.b, 0);
+            assert_eq!(child.style.background.background_color.r, 255);
+            assert_eq!(child.style.background.background_color.g, 255);
+            assert_eq!(child.style.background.background_color.b, 0);
         }
     }
 }
@@ -1700,14 +1741,14 @@ fn select_dark_theme_options_readable() {
     );
     let select = find_by_tag(&doc.root, "select").unwrap();
     // The select itself has light text
-    assert!(select.style.color.r > 200, "select should have light color");
+    assert!(select.style.text.color.r > 200, "select should have light color");
     // Options inherit from select — they'll have light color too
     // The dropdown renderer must handle this (use dark text or option's own color)
     for child in &select.children {
         if child.tag == "option" {
             // Options inherit color from select
             assert!(
-                child.style.color.r > 200,
+                child.style.text.color.r > 200,
                 "option inherits light color from select"
             );
         }
@@ -1734,9 +1775,9 @@ fn textarea_css_override() {
         400.0,
     );
     let ta = find_by_tag(&doc.root, "textarea").unwrap();
-    assert_eq!(ta.style.background_color.r, 255);
-    assert_eq!(ta.style.color.r, 255);
-    assert_eq!(ta.style.color.g, 255);
+    assert_eq!(ta.style.background.background_color.r, 255);
+    assert_eq!(ta.style.text.color.r, 255);
+    assert_eq!(ta.style.text.color.g, 255);
 }
 
 #[test]
@@ -1798,7 +1839,7 @@ fn input_border_radius_override() {
         400.0,
     );
     let input = find_by_tag(&doc.root, "input").unwrap();
-    assert!((input.style.border_radius.resolve(16.0, 200.0, 16.0) - 10.0).abs() < 1.0);
+    assert!((input.style.border.border_radius.resolve(16.0, 200.0, 16.0) - 10.0).abs() < 1.0);
 }
 
 #[test]
@@ -1820,7 +1861,7 @@ fn button_element_has_background() {
     let doc = layout_html(r#"<button>Click</button>"#, 400.0);
     let btn = find_by_tag(&doc.root, "button").unwrap();
     assert!(
-        btn.style.background_color.a > 0,
+        btn.style.background.background_color.a > 0,
         "button should have default bg"
     );
 }
@@ -1834,9 +1875,9 @@ fn button_element_css_background_override() {
     );
     let btn = find_by_tag(&doc.root, "button").unwrap();
     assert_eq!(
-        btn.style.background_color.g, 128,
+        btn.style.background.background_color.g, 128,
         "green component should be 128, got {}",
-        btn.style.background_color.g
+        btn.style.background.background_color.g
     );
 }
 
@@ -1844,7 +1885,7 @@ fn button_element_css_background_override() {
 fn button_white_space_nowrap() {
     let doc = layout_html(r#"<input type="submit" value="Submit Form">"#, 400.0);
     let input = find_by_tag(&doc.root, "input").unwrap();
-    assert_eq!(input.style.white_space, crate::types::WhiteSpace::Nowrap);
+    assert_eq!(input.style.text.white_space, crate::types::WhiteSpace::Nowrap);
 }
 
 // ── Checkbox/Radio in label tests ────────────────────────────────────────────
@@ -1854,8 +1895,8 @@ fn checkbox_in_label_spacing() {
     let doc = layout_html(r#"<label><input type="checkbox"> Option</label>"#, 400.0);
     let input = find_by_tag(&doc.root, "input").unwrap();
     assert!(
-        input.layout.resolved_margin_right >= 4.0,
-        "checkbox should have right margin >= 4, got {}",
+        input.layout.resolved_margin_right == 3.0,
+        "checkbox has Chrome's 3px right margin, got {}",
         input.layout.resolved_margin_right
     );
 }
@@ -1868,8 +1909,8 @@ fn radio_in_label_spacing() {
     );
     let input = find_by_tag(&doc.root, "input").unwrap();
     assert!(
-        input.layout.resolved_margin_right >= 4.0,
-        "radio should have right margin >= 4, got {}",
+        input.layout.resolved_margin_right == 3.0,
+        "radio has Chrome's 3px right margin, got {}",
         input.layout.resolved_margin_right
     );
 }
@@ -1976,9 +2017,9 @@ fn disabled_input_has_reduced_opacity() {
     let doc = layout_html(r#"<input type="text" disabled>"#, 400.0);
     let input = find_by_tag(&doc.root, "input").unwrap();
     assert!(
-        input.style.opacity < 1.0,
+        input.style.effects.opacity < 1.0,
         "disabled input should have reduced opacity, got {}",
-        input.style.opacity
+        input.style.effects.opacity
     );
 }
 
@@ -1991,7 +2032,7 @@ fn disabled_input_matches_pseudo_class() {
     );
     let input = find_by_tag(&doc.root, "input").unwrap();
     assert!(
-        input.style.background_color.r < 255 || input.style.background_color.g < 255,
+        input.style.background.background_color.r < 255 || input.style.background.background_color.g < 255,
         "disabled input should match :disabled pseudo-class and get #eee bg"
     );
 }
@@ -2005,9 +2046,9 @@ fn disabled_button_matches_pseudo_class() {
     );
     let btn = find_by_tag(&doc.root, "button").unwrap();
     assert!(
-        btn.style.opacity < 0.9,
+        btn.style.effects.opacity < 0.9,
         "disabled button opacity {} should be < 0.9",
-        btn.style.opacity
+        btn.style.effects.opacity
     );
 }
 
@@ -2087,6 +2128,44 @@ fn label_for_attribute_preserved() {
 // ── Textarea rows/cols ──────────────────────────────────────────────────────
 
 #[test]
+fn text_inputs_use_the_same_default_block_size_in_each_writing_mode() {
+    for kind in ["text", "email", "password", "search", "tel", "url", "number"] {
+        let doc = layout_html(&format!(
+            "<!doctype html><style>input{{appearance:none;font:30px/1 monospace}}</style>\
+             <div><input id=horizontal type={kind}></div>\
+             <div><input id=vlr type={kind} style='writing-mode:vertical-lr'></div>\
+             <div><input id=vrl type={kind} style='writing-mode:vertical-rl'></div>\
+             <div><input id=slr type={kind} style='writing-mode:sideways-lr'></div>\
+             <div><input id=srl type={kind} style='writing-mode:sideways-rl'></div>"
+        ), 800.0);
+        let horizontal = find_by_id(&doc.root, "horizontal").unwrap().layout.border_rect;
+        for mode in ["vlr", "vrl", "slr", "srl"] {
+            let vertical = find_by_id(&doc.root, mode).unwrap().layout.border_rect;
+            assert_eq!((vertical.w, vertical.h), (horizontal.h, horizontal.w), "{kind} {mode}");
+            assert!(vertical.w < vertical.h, "{kind} {mode}: {vertical:?}");
+        }
+    }
+}
+
+#[test]
+fn textarea_default_rows_and_columns_follow_their_logical_axes() {
+    let doc = layout_html(
+        "<!doctype html><style>textarea{appearance:none;line-height:21px;border:0;padding:0}</style>\
+         <div><textarea id=horizontal rows=3 cols=20 style='overflow-y:hidden;overflow-x:scroll'></textarea></div>\
+         <div><textarea id=vertical rows=3 cols=20 style='writing-mode:vertical-lr;overflow-x:hidden;overflow-y:scroll'></textarea></div>\
+         <div><textarea id=width rows=3 cols=20 style='writing-mode:sideways-rl;overflow-x:hidden;overflow-y:scroll;width:44px'></textarea></div>\
+         <div><textarea id=height rows=3 cols=20 style='writing-mode:vertical-rl;overflow-x:hidden;overflow-y:scroll;height:47px'></textarea></div>",
+        900.0,
+    );
+    let rect = |id| find_by_id(&doc.root, id).unwrap().layout.content_rect;
+    let horizontal = rect("horizontal");
+    let vertical = rect("vertical");
+    assert_eq!((vertical.w, vertical.h), (horizontal.h, horizontal.w));
+    assert_eq!((rect("width").w, rect("width").h), (44.0, horizontal.w));
+    assert_eq!((rect("height").w, rect("height").h), (horizontal.h, 47.0));
+}
+
+#[test]
 fn textarea_character_dimensions_use_html_defaults_and_integer_parsing() {
     let doc = layout_html(
         "<!doctype html><textarea id=default></textarea><textarea id=explicit rows=2 cols=20></textarea><textarea id=zero rows=0 cols=0></textarea><textarea id=invalid rows=-2 cols=bad></textarea><textarea id=parsed rows='4 lines' cols='30 characters'></textarea>",
@@ -2099,38 +2178,44 @@ fn textarea_character_dimensions_use_html_defaults_and_integer_parsing() {
         assert_eq!(node.layout.content_rect.h, normal.layout.content_rect.h);
     }
     let parsed = find_by_id(&doc.root, "parsed").unwrap();
-    let scrollbar = normal.style.scrollbar_width_px();
+    // Chrome reserves the classic 16px scrollbar in a textarea's width.
+    let scrollbar = 16.0;
+    // Each width is `ceil(cols × average)` (Chrome), so 30 columns is 1.5×
+    // 20 columns to within the one pixel each rounding may add.
     assert!(
         (parsed.layout.content_rect.w
             - scrollbar
             - (normal.layout.content_rect.w - scrollbar) * 1.5)
             .abs()
-            < 0.01
+            < 1.0
     );
     assert!(
-        (parsed.layout.content_rect.h
-            - scrollbar
-            - (normal.layout.content_rect.h - scrollbar) * 2.0)
+        // Heights reserve no horizontal scrollbar (wrapped text never scrolls).
+        (parsed.layout.content_rect.h - normal.layout.content_rect.h * 2.0)
             .abs()
             < 0.01
     );
-    assert!(parsed.style.width.is_auto());
-    assert!(parsed.style.height.is_auto());
+    assert!(parsed.style.box_.width.is_auto());
+    assert!(parsed.style.box_.height.is_auto());
 }
 
 #[test]
 fn textarea_intrinsic_height_uses_author_line_height_and_scrollbar_metrics() {
+    // Chrome: rows × line-height; the scrollbar widens the box, and adds height
+    // only with `overflow: scroll` (wrapped text never scrolls horizontally).
     let doc = layout_html(
-        "<!doctype html><textarea id=a rows=3 style='line-height:21px;scrollbar-width:none'></textarea><textarea id=b rows=3 style='line-height:21px;scrollbar-width:thin'></textarea>",
+        "<!doctype html><textarea id=a rows=3 style='line-height:21px;scrollbar-width:none'></textarea><textarea id=b rows=3 style='line-height:21px;scrollbar-width:thin'></textarea>\
+         <textarea id=c rows=3 style='line-height:21px;overflow:scroll'></textarea><textarea id=d rows=3 style='line-height:21px;overflow:hidden'></textarea>",
         900.0,
     );
     let a = find_by_id(&doc.root, "a").unwrap();
     let b = find_by_id(&doc.root, "b").unwrap();
+    let c = find_by_id(&doc.root, "c").unwrap();
+    let d = find_by_id(&doc.root, "d").unwrap();
     assert_eq!(a.layout.content_rect.h, 63.0);
-    assert_eq!(
-        b.layout.content_rect.h - a.layout.content_rect.h,
-        b.style.scrollbar_width_px()
-    );
+    assert_eq!(b.layout.content_rect.h, 63.0);
+    assert_eq!(c.layout.content_rect.h - 63.0, c.style.scrollbar_width_px());
+    assert_eq!(d.layout.content_rect.w, a.layout.content_rect.w, "overflow:hidden reserves no scrollbar");
     assert_eq!(
         b.layout.content_rect.w - a.layout.content_rect.w,
         b.style.scrollbar_width_px()
@@ -2274,7 +2359,7 @@ fn native_listbox_and_textarea_overflow_use_element_scroll_extent() {
         let id = doc.get_element_by_id(name).unwrap();
         let node = doc.get_node(id).unwrap();
         let rect = node.layout.content_rect;
-        assert_eq!(node.style.overflow_y, crate::types::Overflow::Auto);
+        assert_eq!(node.style.box_.overflow_y, crate::types::Overflow::Auto);
         assert!(
             node.layout.scroll_height > rect.h,
             "{name} must expose native content overflow"
@@ -2319,15 +2404,19 @@ fn input_intrinsic_width_scales_with_font_metrics_in_normal_layout() {
     let large = find_by_id(&doc.root, "large").unwrap();
     let (average, maximum) = crate::layout::inline_layout::control_character_widths(
         &mut fonts,
-        &small.style.font_family,
+        &small.style.font.font_family,
         12.0,
-        small.style.font_weight,
-        small.style.font_style,
-        small.style.font_stretch,
+        small.style.font.font_weight,
+        small.style.font.font_style,
+        small.style.font.font_stretch,
     )
     .unwrap();
-    assert!((small.layout.content_rect.w - (9.0 * average + maximum)).abs() < 0.01);
-    assert!((large.layout.content_rect.w - small.layout.content_rect.w * 2.0).abs() < 0.01);
+    assert!((small.layout.content_rect.w - (9.0 * average + maximum).ceil()).abs() < 0.01);
+    let (average, maximum) = crate::layout::inline_layout::control_character_widths(
+        &mut fonts, &large.style.font.font_family, 24.0, large.style.font.font_weight, large.style.font.font_style, large.style.font.font_stretch,
+    ).unwrap();
+    assert!((large.layout.content_rect.w - (9.0 * average + maximum).ceil()).abs() < 0.01);
+    assert!(large.layout.content_rect.w > small.layout.content_rect.w * 1.9);
 }
 
 #[test]
@@ -2378,6 +2467,23 @@ fn author_css_overrides_textarea_rows_and_cols_hints() {
         "author height should outrank rows hint, got {}",
         textarea.layout.border_rect.h
     );
+}
+
+/// HTML §4.10.11 textarea defaults (20 cols, 2 rows) with Chrome 155's
+/// metrics: width `ceil(cols × average char width)` plus a scrollbar
+/// reserve, height `rows × line height`, inside 2px padding and 1px border.
+#[test]
+fn textarea_default_rows_and_cols_follow_character_metrics() {
+    let doc = layout_html(r#"<style>textarea{font:20px/30px monospace}</style>
+        <textarea id=a></textarea><textarea id=b rows=5 cols=10></textarea>
+        <textarea id=c rows=1 cols=1></textarea><textarea id=d rows=0 cols=-3></textarea>"#, 1200.0);
+    let rect = |id: &str| crate::tests::harness::find_box(&doc.root, &|node|
+        node.attributes.get("id").is_some_and(|value| value == id)).unwrap().layout.border_rect;
+    let (a, b, c, d) = (rect("a"), rect("b"), rect("c"), rect("d"));
+    assert_eq!((a.h, b.h, c.h), (2.0 * 30.0 + 6.0, 5.0 * 30.0 + 6.0, 30.0 + 6.0));
+    let average = (a.w - b.w) / 10.0;
+    assert!(average > 0.0 && ((b.w - c.w) - 9.0 * average).abs() <= 1.0, "{a:?} {b:?} {c:?}");
+    assert_eq!((d.w, d.h), (a.w, a.h), "invalid rows/cols fall back to the defaults");
 }
 
 // ── Disabled blocks form_input_key ──────────────────────────────────────────
@@ -2465,8 +2571,8 @@ fn input_css_background_override() {
         400.0,
     );
     let input = find_by_tag(&doc.root, "input").unwrap();
-    assert_eq!(input.style.background_color.r, 255);
-    assert_eq!(input.style.background_color.g, 0);
+    assert_eq!(input.style.background.background_color.r, 255);
+    assert_eq!(input.style.background.background_color.g, 0);
 }
 
 #[test]
@@ -2477,9 +2583,9 @@ fn button_css_background_override() {
     );
     let input = find_by_tag(&doc.root, "input").unwrap();
     assert_eq!(
-        input.style.background_color.b, 255,
+        input.style.background.background_color.b, 255,
         "button bg blue should be 255, got {}",
-        input.style.background_color.b
+        input.style.background.background_color.b
     );
 }
 
@@ -2682,7 +2788,7 @@ fn multi_row_form_inside_table_keeps_rows_and_controls_sized() {
     find_all_by_tag(&doc.root, "input", &mut inputs);
     let visible_inputs: Vec<_> = inputs
         .into_iter()
-        .filter(|input| !matches!(input.style.display, Display::None))
+        .filter(|input| !matches!(input.style.box_.display, Display::None))
         .collect();
     assert_eq!(visible_inputs.len(), 2);
     for input in visible_inputs {
@@ -2706,7 +2812,7 @@ fn form_inside_table_is_contents() {
     let doc = layout_html(r#"<table><form><tr><td>X</td></tr></form></table>"#, 400.0);
     let form = find_by_tag(&doc.root, "form").unwrap();
     assert_eq!(
-        form.style.display,
+        form.style.box_.display,
         Display::Contents,
         "form inside table should be display:contents"
     );
@@ -2958,10 +3064,10 @@ fn click_hidden_checkbox_for_css_dropdown_toggles_checked_state() {
     let cb = find_by_id(&doc.root, "toggle").unwrap();
     assert!(cb.checkedness, "hidden checkbox should still toggle");
     let menu = find_by_id(&doc.root, "menu").unwrap();
-    assert_eq!(menu.style.opacity, 1.0);
-    assert!(menu.style.visibility);
+    assert_eq!(menu.style.effects.opacity, 1.0);
+    assert!(menu.style.text.visibility);
     assert!(
-        menu.style.height.is_auto(),
+        menu.style.box_.height.is_auto(),
         "checked sibling rule should restore height:auto"
     );
 }
@@ -2990,9 +3096,9 @@ fn checked_class_sibling_selector_tracks_live_checkbox_state() {
     doc.recascade();
 
     let menu = find_by_id(&doc.root, "menu").unwrap();
-    assert_eq!(menu.style.opacity, 1.0);
-    assert!(menu.style.visibility);
-    assert!(menu.style.height.is_auto());
+    assert_eq!(menu.style.effects.opacity, 1.0);
+    assert!(menu.style.text.visibility);
+    assert!(menu.style.box_.height.is_auto());
 }
 
 #[test]
@@ -3432,7 +3538,7 @@ fn click_focuses_radio() {
 #[test]
 fn hidden_input_not_focusable_by_click() {
     // Hidden inputs can't be clicked since they have display:none
-    let mut doc = layout_html(r#"<input type="hidden" name="t">"#, 400.0);
+    let doc = layout_html(r#"<input type="hidden" name="t">"#, 400.0);
     // No border_rect to click — just verify focus stays null
     assert!(doc.focused_box == 0);
 }
@@ -4315,7 +4421,8 @@ fn number_input_spinner_clicks_use_the_same_step_and_bounds_as_arrow_keys() {
         r#"<input type="number" id="n" value="3" min="0" max="5" step="2">"#,
         400.0,
     );
-    let rect = find_by_id(&doc.root, "n").unwrap().layout.border_rect;
+    // The stepper occupies the content box's inline end, as hit testing measures it.
+    let rect = find_by_id(&doc.root, "n").unwrap().layout.content_rect;
     let x = rect.x + rect.w - crate::widgets::Stepper::well_width(rect.h) / 2.0;
     let click = |doc: &mut Document, y| {
         doc.process_mouse_event(crate::dom::HtmlEventType::MouseDown, (x, y), 0);
@@ -4409,7 +4516,7 @@ fn placeholder_pseudo_element_sets_placeholder_color() {
             .style
             .placeholder_style
             .as_ref()
-            .map(|style| style.color),
+            .map(|style| style.text.color),
         Some(Color::rgb(10, 20, 30))
     );
 }
@@ -4431,7 +4538,7 @@ fn focused_placeholder_opacity_replaces_unfocused_opacity() {
             .placeholder_style
             .as_ref()
             .unwrap()
-            .opacity
+            .effects.opacity
     };
     assert_eq!(opacity(&doc), 0.0);
     assert!(doc.focus_next());
@@ -4766,9 +4873,9 @@ fn disabled_input_has_opacity() {
     let doc = layout_html(r#"<input type="text" value="test" disabled>"#, 400.0);
     let input = find_by_tag(&doc.root, "input").unwrap();
     assert!(
-        input.style.opacity < 1.0,
+        input.style.effects.opacity < 1.0,
         "disabled should have reduced opacity, got {}",
-        input.style.opacity
+        input.style.effects.opacity
     );
 }
 
@@ -4889,7 +4996,7 @@ fn native_text_value_geometry_invalidation_respects_field_sizing() {
         let mut control = WebCore::new(tag);
         let style = std::sync::Arc::make_mut(&mut control.style);
         style.field_sizing = sizing.into();
-        style.writing_mode = writing_mode;
+        style.text.writing_mode = writing_mode;
         control.layout.layout_dirty = false;
         assert!(process_form_input_key(
             &mut control,
@@ -4947,13 +5054,16 @@ fn backspace_deletes_selection() {
     );
 }
 
+/// HTML §6.6.3: a disabled form control is not a focusable area.
+#[test]
 fn disabled_input_not_focusable() {
-    let doc = layout_html(r#"<input type="text" disabled>"#, 400.0);
-    let input = find_by_tag(&doc.root, "input").unwrap();
-    // Disabled elements should still be focusable per spec but...
-    // actually in browsers disabled inputs ARE focusable by click
-    // Let's just verify the attribute is there
-    assert!(input.attributes.contains_key("disabled"));
+    let mut doc = layout_html(r#"<input type="text" id=off disabled><input type="text" id=on>"#, 400.0);
+    let (off, on) = (doc.get_element_by_id("off").unwrap(), doc.get_element_by_id("on").unwrap());
+    assert!(!crate::types::is_focusable_node(doc.find_webcore(off).unwrap()));
+    doc.focus(off);
+    assert_ne!(doc.focused_box, off);
+    doc.focus(on);
+    assert_eq!(doc.focused_box, on);
 }
 
 // ── Input height stretches background ───────────────────────────────────────
@@ -4968,8 +5078,9 @@ fn input_explicit_height_stretches_padding_rect() {
     let input = find_by_id(&doc.root, "t").unwrap();
     // padding_rect.h should be at least 80px (the explicit height)
     assert!(
-        input.layout.padding_rect.h >= 78.0,
-        "padding_rect height {} should be >= 78 when height:80px is set",
+        // Quirks-mode border-box with Chrome's 2px UA border: 80 - 2 × 2.
+        input.layout.padding_rect.h >= 76.0,
+        "padding_rect height {} should be >= 76 when height:80px is set",
         input.layout.padding_rect.h
     );
     // border_rect should also reflect the height
@@ -5041,8 +5152,9 @@ fn button_explicit_height_stretches() {
     );
     let btn = find_by_id(&doc.root, "b").unwrap();
     assert!(
-        btn.layout.padding_rect.h >= 78.0,
-        "button padding_rect.h {} should be >= 78 with height:80px",
+        // Border-box with Chrome's 2px UA border: 80 - 2 × 2.
+        btn.layout.padding_rect.h >= 76.0,
+        "button padding_rect.h {} should be >= 76 with height:80px",
         btn.layout.padding_rect.h
     );
 }
@@ -5055,8 +5167,9 @@ fn submit_input_explicit_height_stretches() {
     );
     let sub = find_by_id(&doc.root, "s").unwrap();
     assert!(
-        sub.layout.padding_rect.h >= 58.0,
-        "submit padding_rect.h {} should be >= 58 with height:60px",
+        // Border-box with Chrome's 2px UA border: 60 - 2 × 2.
+        sub.layout.padding_rect.h >= 56.0,
+        "submit padding_rect.h {} should be >= 56 with height:60px",
         sub.layout.padding_rect.h
     );
 }
@@ -5154,7 +5267,7 @@ fn a_dropdown_row_can_be_picked_where_no_element_lies_beneath() {
     // inset 4px from the control's bottom edge. Derived rather than guessed —
     // a hardcoded 20px lands on row 1 and the test then "fails" over its own
     // arithmetic.
-    let font_px = 16.0;
+    let font_px = find_by_id(&doc.root, "s").unwrap().style.font_size_px(16.0, 16.0);
     let row_h = font_px * 1.8;
     let third = (br.x + br.w / 2.0, br.y + br.h + 4.0 + row_h * 2.5);
     doc.process_mouse_event(crate::dom::HtmlEventType::MouseDown, third, 0);
@@ -6377,4 +6490,46 @@ fn input_type_matching_is_ascii_case_insensitive_for_editing() {
         input_value(find_by_id(&doc.root, "x").unwrap()),
         "2026-09-22"
     );
+}
+
+/// Chrome's control geometry, measured: text inputs and buttons 21px tall at
+/// 13.333px Arial, closed selects `ceil(label) + 18` by `ascent + descent + 4`,
+/// all on the text baseline of the line they sit in.
+#[test]
+fn controls_match_chrome_box_geometry_and_baseline() {
+    let mut r = crate::Renderer::new();
+    let mut doc = r.load_html("<body style='margin:0;font:16px Arial'><div id=a>Text<input id=i value=x>more\
+        <select id=s><option>o</select><button id=b>b</button>end</div>\
+        <select id=s2 style='display:block;font-size:20px'><option>oooooooooo</select>", 1280.0);
+    let rect = |id: &str| doc.get_bounding_client_rect(doc.get_element_by_id(id).unwrap()).unwrap();
+    assert_eq!((rect("a").h, rect("i").y, rect("i").h), (21.0, 0.0, 21.0));
+    assert_eq!((rect("s").y, rect("s").w, rect("s").h), (1.0, 26.0, 19.0));
+    assert_eq!((rect("b").y, rect("b").h), (0.0, 21.0));
+    assert!((rect("b").w - 23.4).abs() < 0.1);
+    assert_eq!((rect("s2").w, rect("s2").h), (130.0, 26.0));
+}
+
+/// HTML §4.10.11: a `<textarea>`'s child text is its default value, painted
+/// once, by the control (not again as an inline text box), and setting
+/// `.value` leaves the child, and so `textContent`, alone.
+#[test]
+fn textarea_paints_its_text_once_and_value_leaves_text_content() {
+    let mut doc = layout_html("<textarea id=t>qzxv default</textarea>", 400.0);
+    let id = doc.get_element_by_id("t").unwrap();
+    let paints = |doc: &Document| {
+        let list = build_display_list(&doc.root, 400.0, 900.0);
+        let control: Vec<String> = list.commands.iter().filter_map(|command| match command {
+            PaintCmd::FormElement { tag, value, .. } if tag == "textarea" => Some(value.clone()),
+            _ => None,
+        }).collect();
+        let inline = list.commands.iter().filter(|command|
+            matches!(command, PaintCmd::Text { text, .. } if text.contains("qzxv") || text.contains("typed"))).count();
+        (control, inline)
+    };
+    assert_eq!(paints(&doc), (vec!["qzxv default".to_string()], 0), "the control paints the text once");
+    doc.set_value(id, "typed");
+    assert_eq!(doc.value(id), "typed");
+    assert_eq!(doc.text_content(id), "qzxv default", "the default value is the child text");
+    LayoutEngine::new().layout(&mut doc, 400.0);
+    assert_eq!(paints(&doc), (vec!["typed".to_string()], 0));
 }

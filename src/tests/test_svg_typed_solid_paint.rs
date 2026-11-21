@@ -5,13 +5,13 @@ fn svg_typed_solid_paint_color_only_keeps_legacy_url_and_applies_opacity() {
     use crate::css::{fill_stroke, properties::PropertyId};
 
     let mut style = crate::types::ComputedStyle::default();
-    style.color = Color::rgb(0, 0, 255);
+    style.text.color = Color::rgb(0, 0, 255);
     assert!(fill_stroke::apply(&mut style, PropertyId::FillColor, "currentcolor"));
     assert!(fill_stroke::apply(&mut style, PropertyId::FillOpacity, "0.5"));
-    let mut source = Some(PaintSource::Url("green".into(), Some(Color::rgb(255, 0, 0))));
-    apply_typed_svg_paint(&mut source, &style, fill_stroke::Target::Fill);
+    let mut source = Some(PaintSource::Url("green".into(), Some(Color::rgb(255, 0, 0)), 1.0));
+    apply_typed_svg_paint(&mut source, &style, fill_stroke::Target::Fill, style.text.color);
     match source {
-        Some(PaintSource::Url(id, Some(fallback))) => {
+        Some(PaintSource::Url(id, Some(fallback), _)) => {
             assert_eq!(id, "green");
             assert_eq!(fallback, Color::rgba(0, 0, 255, 128));
         }
@@ -102,17 +102,17 @@ fn svg_typed_solid_paint_defaults_current_color_and_url_servers_remain_distinct(
         let blue = Color::rgb(0, 0, 255);
         let red = Color::rgb(255, 0, 0);
         let green = Color::rgb(0, 128, 0);
-        // Native SVG text currently uses a URL's flat fallback, not its server.
-        // Keep that existing limitation distinct from shape server preservation.
+        // SVG 2 §13.3: text paints with a server like a shape does
+        // (`paint_text_with_servers`); a missing server uses the fallback.
         for (css, expected, text_expected, stroke) in [
             ("color:blue", Color::BLACK, Color::BLACK, false),
             ("color:blue;fill-image:none", Color::BLACK, Color::BLACK, false),
             ("color:blue;fill-color:currentcolor", blue, blue, false),
             ("fill-color:red", red, red, false),
-            ("fill:url(#green) red;fill-color:blue", green, blue, false),
+            ("fill:url(#green) red;fill-color:blue", green, green, false),
             ("fill:url(#missing) red;fill-color:blue", blue, blue, false),
             ("fill:url(#green) red;fill-image:none", red, red, false),
-            ("fill:none;stroke:url(#green) red;stroke-color:blue;stroke-width:3px", green, blue, true),
+            ("fill:none;stroke:url(#green) red;stroke-color:blue;stroke-width:3px", green, green, true),
             ("fill:none;stroke:url(#missing) red;stroke-color:blue;stroke-width:3px", blue, blue, true),
         ] {
             let mut renderer = crate::Renderer::from_font_system(

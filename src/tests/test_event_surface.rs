@@ -60,14 +60,16 @@ fn boundary_move(doc: &mut crate::Document, id: u32) {
 
 fn assert_boundary_log(log: &BoundaryLog, leaves: &[u32], enters: &[u32], old: u32, new: u32) {
     let actual = std::mem::take(&mut *log.lock().unwrap());
+    // Pointer Events "Mapping for devices that support hover": the pointer
+    // boundary sequence precedes the compatibility mouse boundary sequence.
     let mut expected = Vec::new();
-    for &id in leaves {
-        expected.push(("mouseleave".to_string(), id, new));
-        expected.push(("pointerleave".to_string(), id, new));
-    }
-    for &id in enters {
-        expected.push(("mouseenter".to_string(), id, old));
-        expected.push(("pointerenter".to_string(), id, old));
+    for (leave, enter) in [("pointerleave", "pointerenter"), ("mouseleave", "mouseenter")] {
+        for &id in leaves {
+            expected.push((leave.to_string(), id, new));
+        }
+        for &id in enters {
+            expected.push((enter.to_string(), id, old));
+        }
     }
     assert_eq!(actual, expected);
 }
@@ -129,17 +131,19 @@ fn ancestor_boundary_events_use_common_capture_and_keep_old_hover_during_dispatc
     }
     boundary_move(&mut doc, a);
     let mut expected = Vec::new();
-    for id in [outer, left, a] {
-        expected.push(("mouseenter".to_string(), id, 0, 0));
-        expected.push(("pointerenter".to_string(), id, 0, 0));
+    for kind in ["pointerenter", "mouseenter"] {
+        for id in [outer, left, a] {
+            expected.push((kind.to_string(), id, 0, 0));
+        }
     }
     assert_eq!(*captured.lock().unwrap(), expected);
     captured.lock().unwrap().clear();
     doc.leave_pointer();
     expected.clear();
-    for id in [a, left, outer] {
-        expected.push(("mouseleave".to_string(), id, 0, a));
-        expected.push(("pointerleave".to_string(), id, 0, a));
+    for kind in ["pointerleave", "mouseleave"] {
+        for id in [a, left, outer] {
+            expected.push((kind.to_string(), id, 0, a));
+        }
     }
     assert_eq!(*captured.lock().unwrap(), expected);
 }

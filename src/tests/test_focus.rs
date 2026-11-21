@@ -8,6 +8,37 @@ use crate::types::{Color, Document, ComputedStyle};
 
 // ── helpers ───────────────────────────────────────────────────────────────────
 
+/// HTML focusing steps scroll the focused element into view "if needed":
+/// the nearest edge in every scroller on the way, `overflow: hidden` ones
+/// included, and the viewport (WPT css-contain `contain-body-overflow-002`,
+/// where a paint-contained body keeps its `overflow: hidden` and the focused
+/// `<p>` below its first 200px must scroll the red box away).
+#[test]
+fn focus_scrolls_the_element_into_view_through_hidden_scrollers_and_the_viewport() {
+    let mut doc = parse_and_layout(
+        "<style>html,body,p,div{margin:0;width:200px;height:200px}         body{overflow:hidden;contain:paint}</style>         <div></div><p tabindex=1 id=t>x</p>",
+    );
+    let body = doc.body().unwrap();
+    let t = doc.get_element_by_id("t").unwrap();
+    doc.focus(t);
+    assert_eq!(doc.focused_box, t);
+    assert_eq!(doc.get_node(body).unwrap().layout.scroll_top, 200.0, "nearest edge: the box is scrolled up by its height");
+    assert_eq!(doc.scroll_y, 0.0, "the viewport does not scroll (html is 200px tall)");
+
+    let mut doc = parse_and_layout(
+        "<style>body{margin:0}</style><div style='height:2000px'></div>         <button id=b style='display:block;height:20px'>go</button>",
+    );
+    let b = doc.get_element_by_id("b").unwrap();
+    doc.focus(b);
+    assert_eq!(doc.focused_box, b);
+    // 600px viewport: the button's bottom (2020px) lands at the viewport bottom.
+    assert_eq!(doc.scroll_y, 2020.0 - doc.viewport_h);
+    // Already visible: focusing again moves nothing.
+    doc.focus(b);
+    doc.focus(doc.get_element_by_id("b").unwrap());
+    assert_eq!(doc.scroll_y, 2020.0 - doc.viewport_h);
+}
+
 #[test]
 fn active_cascade_controls_geometry_inheritance_and_release() {
     let mut doc = parse_and_layout(
@@ -106,7 +137,7 @@ fn active_cascade_does_not_share_pressed_style_between_identical_buttons() {
             engine.layout(&mut doc, 800.0);
             for id in &buttons {
                 assert_eq!(
-                    doc.get_node(*id).unwrap().style.color,
+                    doc.get_node(*id).unwrap().style.text.color,
                     if *id == pressed {
                         Color::rgb(255, 0, 0)
                     } else {
@@ -116,7 +147,7 @@ fn active_cascade_does_not_share_pressed_style_between_identical_buttons() {
             }
             let owner = doc.query_selector(".owner").unwrap();
             assert_eq!(
-                doc.get_node(owner).unwrap().style.background_color,
+                doc.get_node(owner).unwrap().style.background.background_color,
                 if pressed != 0 {
                     Color::rgb(0, 0, 255)
                 } else {
@@ -158,7 +189,7 @@ fn active_grouped_selector_keeps_other_matching_states() {
         doc.style_dirty = true;
         engine.layout(&mut doc, 800.0);
         assert_eq!(
-            doc.get_node(go).unwrap().style.color,
+            doc.get_node(go).unwrap().style.text.color,
             if hovered != 0 || pressed != 0 {
                 Color::rgb(255, 0, 0)
             } else {
@@ -328,13 +359,13 @@ fn focus_changes_preserve_hover_and_defer_styles_until_cssom_read() {
     let f = doc.get_element_by_id("f").unwrap();
     doc.hovered_box = a;
     let generation = doc.layout_generation;
-    let before = doc.get_node(a).unwrap().style.color;
+    let before = doc.get_node(a).unwrap().style.text.color;
     assert!(doc.focus_next());
     assert!(doc.focus_next());
     assert_eq!(doc.focused_box, b);
     assert_eq!(doc.hovered_box, a);
     assert_eq!(doc.layout_generation, generation);
-    assert_eq!(doc.get_node(a).unwrap().style.color, before);
+    assert_eq!(doc.get_node(a).unwrap().style.text.color, before);
     assert!(!doc.style_dirty && doc.native_state_dirty);
     assert_eq!(doc.computed_style_property(b, "color"), "rgb(255, 0, 0)");
     assert_eq!(
@@ -595,7 +626,7 @@ fn layout_stores_viewport_in_doc() {
 
 #[test]
 fn tab_fires_focus_event() {
-    use crate::dom::HtmlEventType;
+    
     use std::sync::{Arc, Mutex};
 
     let mut doc = parse_and_layout(
@@ -647,11 +678,11 @@ fn keyboard_focused_element_has_ua_outline() {
 
     let btn = crate::dom::query_selector(&doc.root, "#btn").unwrap();
     assert!(
-        btn.style.outline_width.resolve(ComputedStyle::INITIAL_FONT_SIZE_PX, 0.0, ComputedStyle::INITIAL_FONT_SIZE_PX) > 0.0,
+        btn.style.border.outline_width.resolve(ComputedStyle::INITIAL_FONT_SIZE_PX, 0.0, ComputedStyle::INITIAL_FONT_SIZE_PX) > 0.0,
         "keyboard-focused element must have UA outline"
     );
     assert_ne!(
-        btn.style.outline_style,
+        btn.style.border.outline_style,
         BorderStyle::None,
         "keyboard-focused element must have non-None outline_style"
     );
@@ -662,7 +693,7 @@ fn unfocused_element_has_no_ua_outline() {
     let doc = parse_and_layout("<html><body><button id=btn>Click</button></body></html>");
     let btn = crate::dom::query_selector(&doc.root, "#btn").unwrap();
     assert_eq!(
-        btn.style.outline_style,
+        btn.style.border.outline_style,
         BorderStyle::None,
         "unfocused element must not have an outline"
     );
@@ -694,7 +725,7 @@ fn mouse_focus_does_not_show_outline() {
 
     let btn = crate::dom::query_selector(&doc.root, "#btn").unwrap();
     assert_eq!(
-        btn.style.outline_style,
+        btn.style.border.outline_style,
         BorderStyle::None,
         "mouse-focused element must NOT get the :focus-visible UA outline"
     );
@@ -721,14 +752,14 @@ fn mouse_focus_styles_apply_on_next_layout() {
         crate::dom::query_selector(&doc.root, "#i")
             .unwrap()
             .style
-            .background_color,
+            .background.background_color,
         Color::rgb(0x12, 0x34, 0x56),
     );
     assert_eq!(
         crate::dom::query_selector(&doc.root, "#f")
             .unwrap()
             .style
-            .color,
+            .text.color,
         Color::rgb(0xab, 0xcd, 0xef),
     );
 }
@@ -750,7 +781,7 @@ fn author_can_override_focus_outline_color() {
     let btn = crate::dom::query_selector(&doc.root, "#btn").unwrap();
     // Author rule overrides UA outline color to red.
     assert_eq!(
-        btn.style.outline_color,
+        btn.style.border.outline_color,
         Color::rgb(0xff, 0x00, 0x00),
         "author :focus outline-color must override the UA default"
     );
@@ -769,7 +800,7 @@ fn author_can_suppress_focus_outline() {
 
     let btn = crate::dom::query_selector(&doc.root, "#btn").unwrap();
     assert_eq!(
-        btn.style.outline_style,
+        btn.style.border.outline_style,
         BorderStyle::None,
         "author outline:none must suppress the UA focus outline"
     );
@@ -790,7 +821,7 @@ fn focus_within_matches_custom_element_ancestor_across_siblings() {
 
     let panel = crate::dom::query_selector(&doc.root, "#panel").unwrap();
     assert_eq!(
-        panel.style.display,
+        panel.style.box_.display,
         Display::None,
         "unfocused custom menu fallback should hide its dropdown"
     );
@@ -814,7 +845,7 @@ fn focus_within_matches_custom_element_ancestor_across_siblings() {
 
     let panel = crate::dom::query_selector(&doc.root, "#panel").unwrap();
     assert_ne!(
-        panel.style.display,
+        panel.style.box_.display,
         Display::None,
         "focused sibling should make the custom-element ancestor match :focus-within"
     );
@@ -868,7 +899,7 @@ fn focus_within_revealed_absolute_child_under_display_contents_gets_layout() {
     engine.layout(&mut doc, 800.0);
 
     let panel = crate::dom::query_selector(&doc.root, "#panel").unwrap();
-    assert_eq!(panel.style.display, Display::Block);
+    assert_eq!(panel.style.box_.display, Display::Block);
     assert!(
         panel.layout.border_rect.w >= 179.0 && panel.layout.border_rect.h >= 47.0,
         "revealed absolute dropdown should have non-zero layout, got {:?}",
@@ -928,7 +959,7 @@ fn abspos_stretch_dropdown_under_display_contents_sizes_from_content() {
     engine.layout(&mut doc, 800.0);
 
     let panel = crate::dom::query_selector(&doc.root, "#panel").unwrap();
-    assert_eq!(panel.style.display, Display::Block);
+    assert_eq!(panel.style.box_.display, Display::Block);
     assert!(
         panel.layout.border_rect.w >= 350.0,
         "left/right abspos stretch should use containing width, got {:?}",
@@ -1000,7 +1031,7 @@ fn focused_display_contents_dropdown_relayouts_incrementally() {
 
     let panel = crate::dom::query_selector(&doc.root, "#panel").unwrap();
     let content = crate::dom::query_selector(&doc.root, "#content").unwrap();
-    assert_eq!(panel.style.display, Display::Block);
+    assert_eq!(panel.style.box_.display, Display::Block);
     assert!(
         panel.layout.border_rect.w >= 230.0 && panel.layout.border_rect.h > 24.0,
         "incrementally revealed dropdown should be laid out, got {:?}",
@@ -1065,7 +1096,7 @@ fn mouse_focused_text_input_shows_outline() {
 
     let inp = crate::dom::query_selector(&doc.root, "#inp").unwrap();
     assert!(
-        inp.style.outline_width.resolve(ComputedStyle::INITIAL_FONT_SIZE_PX, 0.0, ComputedStyle::INITIAL_FONT_SIZE_PX) > 0.0,
+        inp.style.border.outline_width.resolve(ComputedStyle::INITIAL_FONT_SIZE_PX, 0.0, ComputedStyle::INITIAL_FONT_SIZE_PX) > 0.0,
         "mouse-focused text input must still get :focus-visible outline"
     );
 }
@@ -1093,7 +1124,7 @@ fn mouse_focused_button_no_outline() {
 
     let btn = crate::dom::query_selector(&doc.root, "#btn").unwrap();
     assert_eq!(
-        btn.style.outline_style,
+        btn.style.border.outline_style,
         BorderStyle::None,
         "mouse-focused button must NOT show :focus-visible outline"
     );

@@ -91,8 +91,10 @@ fn streamed_variant_rules_refresh_inherited_shapes_without_changing_node_ids() {
         frame.update_frame();
         assert_eq!(frame.doc.get_element_by_id("target"), Some(id));
         let node = frame.doc.get_node(id).unwrap();
+        // `Wcap`/`Wpos` are the private caps/position-request markers for per-face synthesis.
         let actual: Vec<_> = node.style.shaping_font_features().into_iter().flat_map(|features|
-            features.features.clone()).map(|feature| (String::from_utf8_lossy(feature.tag.as_bytes()).into_owned(), feature.value)).collect();
+            features.features.clone()).filter(|feature| !matches!(feature.tag.as_bytes(), b"Wcap" | b"Wpos"))
+            .map(|feature| (String::from_utf8_lossy(feature.tag.as_bytes()).into_owned(), feature.value)).collect();
         let expected: Vec<_> = tags.into_iter().map(|(tag, value)| (tag.to_string(), value)).collect();
         assert_eq!(actual, expected);
         reference_rules.push_str(css);
@@ -330,7 +332,7 @@ fn feature_measurement_cache_and_inline_carets_match_face_override() {
                 scale,
                 "FeatureOff",
                 cosmic_text::Stretch::Normal,
-                explicit,
+                explicit, None,
             );
             let expected = if explicit.is_some() { on.0 } else { off.0 };
             assert!(
@@ -364,9 +366,10 @@ fn content_sized_input_placeholder_uses_pseudo_features_and_font_size() {
             "placeholder override must match enabled face defaults: {overridden} vs {reference}");
         let measured = measure_text_width_fs_attrs_features(
             &mut renderer.font_system, TEXT, 40.0, cosmic_text::Weight::NORMAL,
-            cosmic_text::Style::Normal, scale, "FeatureOn", cosmic_text::Stretch::Normal, None,
+            cosmic_text::Style::Normal, scale, "FeatureOn", cosmic_text::Stretch::Normal, None, None,
         );
-        assert!((reference - measured.ceil()).abs() < 0.05,
+        // Content sizing uses the unrounded advance, as Chrome 155 does.
+        assert!((reference - measured).abs() < 0.05,
             "empty input must measure the 40px placeholder, not its 12px value font: {reference} vs {measured}");
     }
 }

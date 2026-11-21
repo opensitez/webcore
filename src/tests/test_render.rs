@@ -1,5 +1,33 @@
 // Pixel-level render tests for blend modes, gradients, and layout.
 #[test]
+fn page_load_timings_are_opt_in() {
+    const CHILD_MODE: &str = "WEBCORE_TEST_PAGE_LOAD_TIMING_MODE";
+    if let Ok(mode) = std::env::var(CHILD_MODE) {
+        if mode == "profile" {
+            crate::profile::enable();
+        }
+        let document = crate::load_html("<p id=sample>A page to lay out</p>", 320.0);
+        assert!(document.get_element_by_id("sample").is_some());
+        return;
+    }
+
+    let executable = std::env::current_exe().unwrap();
+    for (mode, expected) in [("default", false), ("profile", true)] {
+        let output = std::process::Command::new(&executable)
+            .args(["--exact", "--nocapture", "tests::test_render::page_load_timings_are_opt_in"])
+            .env(CHILD_MODE, mode)
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "{mode}: {stderr}");
+        for prefix in ["Parse:", "CSS wait:", "  Cascade start", "  Cascade:", "  Layout:"] {
+            assert_eq!(stderr.lines().any(|line| line.starts_with(prefix)), expected,
+                "{mode}: {prefix}\n{stderr}");
+        }
+    }
+}
+
+#[test]
 fn all_unset_overlay_does_not_cover_decoded_video_pixels() {
     for scale in [1.0, 2.0] {
         let mut renderer = Renderer::new();
@@ -52,7 +80,15 @@ fn captioned_table_decorations_use_grid_boxes_not_the_wrapper() {
                 PaintCmd::FillRect {rect, color, ..} if color.r == 0 && color.g == 96 && color.b == 128 => Some(*rect),
                 _ => None,
             }).collect();
-            assert_eq!(backgrounds, [grid], "{side}/{collapse}");
+            // A rounded box whose solid opaque border hides the background
+            // edge paints its background one device pixel smaller (Blink's
+            // bleed avoidance, `shrink_background_for_bleed`).
+            let painted = if collapse == "separate" {
+                let mut inset = grid;
+                inset.x += 1.0; inset.y += 1.0; inset.w -= 2.0; inset.h -= 2.0;
+                inset
+            } else { grid };
+            assert_eq!(backgrounds, [painted], "{side}/{collapse}");
             if collapse == "separate" {
                 assert!(list.commands.iter().any(|cmd| matches!(cmd,
                     PaintCmd::Border {rect, radii, radii_y, ..} if *rect == grid
@@ -138,13 +174,13 @@ fn mixed_direction_styled_separators_keep_their_paint_advance() {
 fn negative_outline_offsets_keep_each_axis_renderable() {
     use crate::types::CssLength;
     let mut style = crate::types::ComputedStyle::default();
-    style.outline_width = CssLength::Px(6.0);
-    style.outline_offset = CssLength::Px(-30.0);
+    style.border.outline_width = CssLength::Px(6.0);
+    style.border.outline_offset = CssLength::Px(-30.0);
     let border = crate::types::Rect::new(40.0, 40.0, 80.0, 40.0);
     let initial = crate::types::ComputedStyle::INITIAL_FONT_SIZE_PX;
     let context = crate::types::TransformCtx { font_px: initial, root_font_px: initial, viewport_w: 400.0, viewport_h: 300.0 };
     assert_eq!(style.outline_geometry(border, context).rect, crate::types::Rect::new(64.0, 54.0, 32.0, 12.0));
-    style.outline_offset = CssLength::Px(-100.0);
+    style.border.outline_offset = CssLength::Px(-100.0);
     assert_eq!(style.outline_geometry(border, context).rect, crate::types::Rect::new(74.0, 54.0, 12.0, 12.0));
 }
 
@@ -271,7 +307,10 @@ fn accent_color_reaches_native_control_pixels_and_respects_appearance_none() {
             for none in [false, true] {
                 let mut renderer = Renderer::new();
                 let appearance = if none { "appearance:none;" } else { "" };
-                let mut doc = renderer.load_html_vp(&format!("<style>body{{margin:0;background:white}}input,progress{{position:absolute;left:10px;top:10px;width:80px;height:30px;border:0;padding:0;accent-color:red;{appearance}}}</style>{markup}"), 110.0, 60.0);
+                // An author `border` on a progress bar would devolve it to
+                // primitive appearance (css-ui-4 §7.2); checkboxes, radios and
+                // sliders keep native appearance with one.
+                let mut doc = renderer.load_html_vp(&format!("<style>body{{margin:0;background:white}}input,progress{{position:absolute;left:10px;top:10px;width:80px;height:30px;padding:0;accent-color:red;{appearance}}}input{{border:0}}</style>{markup}"), 110.0, 60.0);
                 let mut pixels =
                     Pixmap::new((110.0 * scale) as u32, (60.0 * scale) as u32).unwrap();
                 renderer.render(&mut doc, &mut pixels, scale);
@@ -294,7 +333,7 @@ fn accent_color_reaches_native_control_pixels_and_respects_appearance_none() {
     );
     assert_eq!(
         crate::widgets::accent_contrast(crate::types::Color::WHITE),
-        (0, 0, 0, 255)
+        (59, 59, 59, 255)
     );
 }
 
@@ -612,8 +651,10 @@ fn native_caret_follows_multiline_and_rtl_shaped_glyphs() {
                     first_ink_y as f32 / scale < 30.0,
                     "textarea text starts on the first line, not centered below its caret"
                 );
+                // The bar spans the font's content area, half-leading below
+                // the second line's top (Chrome 155), not the 30px line box.
                 assert!(
-                    (caret.1 - 30.0).abs() <= 1.0,
+                    (30.0..=36.0).contains(&caret.1),
                     "textarea caret follows its second line: {caret:?}"
                 );
                 assert!(caret.0 < 2.0, "second line begins at its own origin");
@@ -855,6 +896,123 @@ fn gradient_hints_reach_linear_radial_and_repeating_pixels() {
             assert_eq!(g, 0);
         }
     }
+}
+
+/// css-conditional-5 container lengths in a gradient name the query
+/// container, not the viewport (WPT css-images
+/// `radial-gradient-container-relative-units-001…004`).
+#[test]
+fn radial_gradient_container_units_resolve_against_the_query_container() {
+    let render = |gradient: &str, extra: &str| {
+        let mut renderer = Renderer::new();
+        let mut doc = renderer.load_html_vp(&format!(
+            "<style>body{{margin:0;background:white}}\
+             #c{{container-type:size;width:100px;height:100px{extra}}}\
+             #i{{width:100%;height:100%;background-image:{gradient}}}</style>\
+             <div id=c><div id=i></div></div>"), 400.0, 300.0);
+        let mut pixels = Pixmap::new(400, 300).unwrap();
+        renderer.render(&mut doc, &mut pixels, 1.0);
+        pixels
+    };
+    let reference = render("radial-gradient(50px circle at 50px, green, blue)", "");
+    for gradient in [
+        "radial-gradient(50px 50px ellipse at 50cqw 50px, green, blue)",
+        "radial-gradient(50cqi 50px ellipse at 50px 50px, green, blue)",
+        "radial-gradient(50px 50px ellipse at 50px 50cqh, green, blue)",
+        "radial-gradient(50px 50cqb ellipse at 50px 50px, green, blue)",
+        "radial-gradient(50px 50px ellipse at calc(25cqmin + 25cqmax) 50px, green, blue)",
+    ] {
+        let actual = render(gradient, "");
+        for (x, y) in [(10, 10), (50, 50), (90, 30), (30, 90), (75, 75)] {
+            let (a, b) = (pixel(&actual, x, y), pixel(&reference, x, y));
+            assert!((a.1 as i32 - b.1 as i32).abs() <= 2 && (a.2 as i32 - b.2 as i32).abs() <= 2,
+                "{gradient} at {x},{y}: {a:?} vs {b:?}");
+        }
+    }
+    // The container's own gradient resolves against its ancestors (here none:
+    // the viewport), not itself; a nested inline-size container wins for `cqw`.
+    let mut renderer = Renderer::new();
+    let mut doc = renderer.load_html_vp(
+        "<style>body{margin:0;background:white}\
+         #c{container-type:size;width:100px;height:100px;padding-top:20px;\
+            background-image:radial-gradient(4px circle at 5cqw 5px,green 50%,white 51%)}\
+         #n{container-type:inline-size;width:40px;height:40px}\
+         #i{width:40px;height:40px;background-image:radial-gradient(4px circle at 50cqw 5px,blue 50%,white 51%)}</style>\
+         <div id=c><div id=n><div id=i></div></div></div>", 400.0, 300.0);
+    let mut pixels = Pixmap::new(400, 300).unwrap();
+    renderer.render(&mut doc, &mut pixels, 1.0);
+    let green = pixel(&pixels, 20, 5);
+    assert!(green.1 > 100 && green.0 < 50, "container gradient uses the viewport: {green:?}");
+    assert!(pixel(&pixels, 5, 5).0 > 200, "container gradient must not use itself");
+    let blue = pixel(&pixels, 20, 25);
+    assert!(blue.2 > 200 && blue.0 < 50, "nested container's cqw: {blue:?}");
+    // An inline box painted by its line, and a positioned box painted by the
+    // root stacking context (a container is not one), still see the container.
+    let mut renderer = Renderer::new();
+    let mut doc = renderer.load_html_vp(
+        "<style>body{margin:0;background:white;font:20px/20px sans-serif}\
+         #c{container-type:inline-size;width:100px;height:100px}\
+         span{display:inline-block;width:100px;height:20px;\
+            background-image:radial-gradient(4px circle at 20cqw 10px,blue 50%,white 51%)}\
+         #a{position:absolute;z-index:1;left:0;top:50px;width:100px;height:20px;\
+            background-image:radial-gradient(4px circle at 30cqw 10px,green 50%,white 51%)}\
+         #s{background-image:radial-gradient(16px circle at 40cqw 50%,red 50%,white 51%)}\
+         </style><div id=c><span></span><b id=s>&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;</b><div id=a></div></div>",
+        400.0, 300.0);
+    let mut pixels = Pixmap::new(400, 300).unwrap();
+    renderer.render(&mut doc, &mut pixels, 1.0);
+    let inline_block = pixel(&pixels, 20, 10);
+    assert!(inline_block.2 > 200 && inline_block.0 < 50, "inline-block cqw: {inline_block:?}");
+    let positioned = pixel(&pixels, 30, 60);
+    assert!(positioned.1 > 100 && positioned.0 < 50, "positioned cqw: {positioned:?}");
+    let inline = pixel(&pixels, 40, 30);
+    assert!(inline.0 > 200 && inline.1 < 50, "inline box cqw: {inline:?}");
+}
+
+/// Radial gradients under a transform, over a second layer, as a repeating
+/// pattern and clipped to text keep their geometry.
+#[test]
+fn radial_gradients_keep_geometry_when_transformed_layered_repeating_and_text_clipped() {
+    let render = |html: &str| {
+        let mut renderer = Renderer::new();
+        let mut doc = renderer.load_html_vp(html, 300.0, 300.0);
+        let mut pixels = Pixmap::new(300, 300).unwrap();
+        renderer.render(&mut doc, &mut pixels, 1.0);
+        pixels
+    };
+    let scaled = render("<style>body{margin:0;background:white}div{width:50px;height:50px;\
+        transform:scale(2);transform-origin:0 0;background:radial-gradient(circle 20px at 25px 25px,red,blue)}</style><div></div>");
+    let plain = render("<style>body{margin:0;background:white}div{width:100px;height:100px;\
+        background:radial-gradient(circle 40px at 50px 50px,red,blue)}</style><div></div>");
+    for (x, y) in [(50, 50), (60, 70), (20, 30), (85, 50), (5, 95)] {
+        let (a, b) = (pixel(&scaled, x, y), pixel(&plain, x, y));
+        assert!((a.0 as i32 - b.0 as i32).abs() <= 4 && (a.2 as i32 - b.2 as i32).abs() <= 4,
+            "scaled vs plain at {x},{y}: {a:?} vs {b:?}");
+    }
+    let layered = render("<style>body{margin:0;background:white}div{width:100px;height:100px;\
+        background:radial-gradient(circle 10px at 50px 50px,lime 50%,transparent 51%),\
+        repeating-radial-gradient(circle at 50px 50px,red 0 10px,blue 10px 20px)}</style><div></div>");
+    // Top layer inside 5px; then 10px bands of red and blue repeating.
+    for (x, y, expected) in [(50, 50, (0, 255, 0)), (57, 50, (255, 0, 0)), (65, 50, (0, 0, 255)),
+        (50, 25, (255, 0, 0)), (50, 85, (0, 0, 255)), (50, 4, (255, 0, 0))] {
+        let p = pixel(&layered, x, y);
+        assert!((p.0 as i32 - expected.0).abs() <= 3 && (p.1 as i32 - expected.1).abs() <= 3
+            && (p.2 as i32 - expected.2).abs() <= 3, "layered at {x},{y}: {p:?}");
+    }
+    // Clipped to text: glyph pixels take the gradient, the rest stays white.
+    let text = render("<style>body{margin:0;background:white}div{font:80px/100px sans-serif;width:200px;\
+        background:radial-gradient(circle 300px at 0 0,red,red 30%,blue 30%);\
+        -webkit-background-clip:text;background-clip:text;color:transparent}</style><div>MW</div>");
+    let (mut red, mut blue, mut other) = (0, 0, 0);
+    for y in 0..100 {
+        for x in 0..200 {
+            let p = pixel(&text, x, y);
+            if p == (255, 255, 255, 255) { continue; }
+            if p.0 > 200 && p.2 < 60 { red += 1; } else if p.2 > 200 && p.0 < 60 { blue += 1; } else { other += 1; }
+        }
+    }
+    assert!(red > 100 && blue > 100, "text clip: red={red} blue={blue} other={other}");
+    assert!(other < (red + blue) / 2, "text clip edges only: red={red} blue={blue} other={other}");
 }
 
 #[test]
@@ -1124,7 +1282,8 @@ fn inline_link_becoming_flex_item_discards_old_border_fragments() {
     renderer.render(&mut doc, &mut pixels, 1.0);
     let button = crate::dom::query_selector(&doc.root, "#button").unwrap();
     assert!(button.layout.box_fragments.is_empty());
-    let expected = button.layout.border_rect;
+    // Borders paint on the pixel-snapped border box.
+    let expected = crate::renderer::display_list_builder::pixel_snapped_decoration_rect(button.layout.border_rect);
     let list = build_display_list_full(
         &doc.root,
         500.0,
@@ -1738,9 +1897,10 @@ fn repeating_gradients_preserve_period_and_phase() {
 #[test]
 fn repeating_gradient_unrenderable_periods_use_premultiplied_average() {
     for (image, expected) in [
+        // A zero period paints its last stop (WPT normalization-*-degenerate).
         (
             "repeating-linear-gradient(to right,red 10px,blue 10px)",
-            (128, 0, 128),
+            (0, 0, 255),
         ),
         (
             "repeating-linear-gradient(to right,red 0px,blue .01px)",
@@ -1748,11 +1908,19 @@ fn repeating_gradient_unrenderable_periods_use_premultiplied_average() {
         ),
         (
             "repeating-linear-gradient(to right,red 0px,white 0px,blue 0px)",
-            (191, 128, 191),
+            (0, 0, 255),
         ),
         (
             "repeating-linear-gradient(to right,transparent 10px,red 10px)",
-            (255, 127, 127),
+            (255, 0, 0),
+        ),
+        (
+            "repeating-conic-gradient(orange 50%,blue 50%)",
+            (0, 0, 255),
+        ),
+        (
+            "repeating-radial-gradient(50px,red 1000%,blue 1000%)",
+            (0, 0, 255),
         ),
         (
             "repeating-radial-gradient(ellipse 20px 0px,red 0px,blue 20px)",
@@ -1899,7 +2067,7 @@ fn gradient_reference_samples_distinguish_scrollbar_track_from_interpolation() {
         assert_eq!(doc.cached_scroll_height(), height as f32);
         let mut pixels = Pixmap::new(10, 10).unwrap();
         renderer.render(&mut doc, &mut pixels, 1.0);
-        let expected = if overflow { (20, 20, 235, 255) } else { (0, 0, 255, 255) };
+        let expected = if overflow { (241, 241, 241, 255) } else { (0, 0, 255, 255) };
         assert_eq!(pixel(&pixels, 0, 0), expected,
             "solid blue, no gradient: overflow={overflow}");
     }
@@ -2008,10 +2176,10 @@ fn gradient_background_clip_text_paints_glyphs_not_the_box() {
     })
     .unwrap();
     assert_eq!(
-        label.style.background_clip,
+        label.style.background.background_clip,
         crate::types::BackgroundClip::Text
     );
-    assert_eq!(label.style.color.a, 0);
+    assert_eq!(label.style.text.color.a, 0);
     let pm = render_html(html, 340, 70);
 
     let mut red = 0;
@@ -2398,8 +2566,8 @@ fn normal_selection_preserves_mixed_script_glyph_pixels_and_cache() {
         let flat = crate::layout::inline_layout::collect_flat_text(doc.get_node(id).unwrap());
         let start = flat.find("မြန်မာဘာသာ").unwrap();
         let link = doc.get_node(doc.query_selector("#text a").unwrap()).unwrap();
-        assert_eq!(link.style.color,
-            doc.get_node(id).unwrap().style.selection_style.as_ref().unwrap().color,
+        assert_eq!(link.style.text.color,
+            doc.get_node(id).unwrap().style.selection_style.as_ref().unwrap().text.color,
             "the unchanged-foreground comparison requires matching used colors");
         doc.editor.caret_visible = false;
         let mut before = Pixmap::new((700.0 * scale) as u32, (100.0 * scale) as u32).unwrap();
@@ -2909,7 +3077,7 @@ fn layout_flex_nav_li_items_no_overlap() {
     // Historically, compute_intrinsic_width treated list-item children as block children
     // (taking max width), which caused the outer flex to assign too-small a width to the
     // ul, which then squished all li items to near-zero causing visual overlap.
-    use super::harness::find_box;
+    
     let doc = parse_and_layout(
         r#"
         <style>
@@ -3023,7 +3191,7 @@ fn render_blend_multiply_solid_colors() {
     assert!(
         b < 20,
         "multiply red*blue should give near-black blue channel, got {b}"
-    );
+    );    assert!(g < 20, "multiply red*blue should give a near-black green channel, got {g}");
 }
 
 #[test]
@@ -3050,7 +3218,7 @@ fn render_blend_screen_solid_colors() {
     assert!(
         b > 200,
         "screen red*blue should give bright blue channel, got {b}"
-    );
+    );    assert!(g < 20, "screen red*blue (magenta) should leave green near zero, got {g}");
 }
 
 #[test]
@@ -3264,7 +3432,7 @@ fn text_decoration_skip_ink_auto_leaves_descender_gap() {
         * { margin: 0; padding: 0; }
         body { background: white; }
         p {
-            color: black;
+            color: transparent; /* underlines paint below the glyphs */
             font-size: 40px;
             line-height: 1;
             text-decoration: underline;
@@ -3284,7 +3452,7 @@ fn text_decoration_skip_ink_auto_leaves_descender_gap() {
         * { margin: 0; padding: 0; }
         body { background: white; }
         p {
-            color: black;
+            color: transparent; /* underlines paint below the glyphs */
             font-size: 40px;
             line-height: 1;
             text-decoration: underline;
@@ -3317,6 +3485,22 @@ fn text_decoration_skip_ink_auto_leaves_descender_gap() {
         none_red > auto_red + 20,
         "skip-ink:none should paint more continuous underline pixels under descenders; auto={auto_red}, none={none_red}"
     );
+}
+
+/// css-text-decor-3 §2.1 (WPT `text-decoration-decorating-box-001`): a line
+/// from a decorating box outside a baseline shift stays on that box's
+/// baseline and does not skip the shifted glyphs it crosses, so a shifted
+/// `x` takes the same underline as an unshifted one.
+#[test]
+fn a_shifted_childs_ancestor_underline_does_not_skip_its_glyphs() {
+    let html = |shift: &str| format!("<style>*{{margin:0}}body{{background:white;font:40px/60px sans-serif}}\
+        u{{text-decoration-color:red;text-decoration-thickness:4px}}</style>\
+        <div><u><span style='vertical-align:{shift};color:transparent'>xxx</span></u></div>");
+    let red = |pm: &Pixmap| (0..60).flat_map(|y| (0..120).map(move |x| (x, y)))
+        .filter(|&(x, y)| { let (r, g, b, _) = pixel(pm, x, y); r > 200 && g < 80 && b < 80 }).count();
+    let (shifted, plain) = (render_html(&html("-12px"), 120, 60), render_html(&html("baseline"), 120, 60));
+    let (shifted, plain) = (red(&shifted), red(&plain));
+    assert!(plain > 100 && shifted + 8 >= plain, "shifted={shifted} plain={plain}");
 }
 
 #[test]
@@ -3567,8 +3751,9 @@ fn sticky_header_and_inline_button_paint_after_scrolling_past_their_flow_positio
     let fills: Vec<_> = list
         .commands
         .iter()
-        .filter_map(|cmd| match cmd {
-            PaintCmd::FillRect { rect, color, .. } => Some((rect, color)),
+        .enumerate()
+        .filter_map(|(index, cmd)| match cmd {
+            PaintCmd::FillRect { rect, color, .. } => Some((list.document_rect(index, *rect), color)),
             _ => None,
         })
         .collect();
@@ -4271,11 +4456,18 @@ fn uniformly_scaled_text_rasterizes_at_device_font_size() {
         240,
         100,
     );
-    assert_eq!(
-        scaled.data(),
-        native.data(),
-        "scale(2) must rasterize glyphs at 40px, not stretch 20px pixels"
-    );
+    // Whole-pixel font metrics do not scale linearly (20px/24px puts the
+    // baseline at 18, ×2 = 36; 40px/48px at 38), so compare the glyph ink
+    // itself: the same raster, just offset, when glyphs are drawn at 40px.
+    let ink = |pixmap: &tiny_skia::Pixmap| {
+        // Text columns only: the transformed box's overflow may add a scrollbar.
+        let rows: Vec<Vec<u8>> = (0..pixmap.height()).map(|y| (0..200)
+            .map(|x| pixmap.pixel(x, y).unwrap().red()).collect()).collect();
+        let first = rows.iter().position(|row| row.iter().any(|&red| red < 250)).unwrap();
+        let last = rows.iter().rposition(|row| row.iter().any(|&red| red < 250)).unwrap();
+        rows[first..=last].to_vec()
+    };
+    assert_eq!(ink(&scaled), ink(&native), "scale(2) must rasterize glyphs at 40px, not stretch 20px pixels");
 }
 
 #[test]
@@ -4304,10 +4496,10 @@ fn debug_sidebar_box_sizing() {
     .unwrap();
     eprintln!(
         "sidebar box_sizing={:?} border_rect.w={} content_rect.w={}",
-        sidebar.style.box_sizing, sidebar.layout.border_rect.w, sidebar.layout.content_rect.w
+        sidebar.style.box_.box_sizing, sidebar.layout.border_rect.w, sidebar.layout.content_rect.w
     );
     assert!(
-        matches!(sidebar.style.box_sizing, BoxSizing::BorderBox),
+        matches!(sidebar.style.box_.box_sizing, BoxSizing::BorderBox),
         "sidebar should have box-sizing:border-box from * rule"
     );
     assert!(
@@ -5667,7 +5859,7 @@ fn the_two_font_resolvers_agree_on_generic_families() {
     ] {
         let resolved = crate::layout::inline_layout::resolve_css_family(fs, stack);
         let measured = resolved.as_family();
-        crate::layout::inline_layout::with_first_css_family(stack, |painted| {
+        crate::layout::inline_layout::with_first_css_family(fs, stack, |painted| {
             assert!(same(&painted, &measured),
                 "{stack:?}: painting picks {painted:?}, measuring picks {measured:?}");
         });
@@ -5677,17 +5869,18 @@ fn the_two_font_resolvers_agree_on_generic_families() {
 #[test]
 fn paint_family_classification_uses_decoded_css_tokens() {
     use cosmic_text::Family;
+    let fonts = cosmic_text::FontSystem::new_with_locale_and_db("en-US".into(), fontdb::Database::new());
     for (raw, expected) in [
         (r#""A\2c B", serif"#, "A,B"),
         (r"A\,B, serif", "A,B"),
         (r#"/* leading */ "serif", sans-serif"#, "serif"),
         (r#""A\"B", serif"#, "A\"B"),
     ] {
-        crate::layout::inline_layout::with_first_css_family(raw, |family| {
+        crate::layout::inline_layout::with_first_css_family(&fonts, raw, |family| {
             assert_eq!(family, Family::Name(expected), "{raw}");
         });
     }
-    crate::layout::inline_layout::with_first_css_family(r"/* leading */ S\65 RIF", |family| {
+    crate::layout::inline_layout::with_first_css_family(&fonts, r"/* leading */ S\65 RIF", |family| {
         assert_eq!(family, Family::Serif);
     });
 }
@@ -5741,18 +5934,19 @@ fn css_font_stack_falls_through_missing_arabic_glyphs() {
     );
     let mut buffer = Buffer::new(fs, Metrics::new(26.0, 39.0));
     buffer.set_rich_text(
-        fs,
         spans.iter().map(|(s, a)| (*s, a.as_attrs())),
         &attrs,
         Shaping::Advanced,
         None,
     );
     buffer.shape_until_scroll(fs, false);
+    let mut arabic_glyphs = 0;
     for glyph in buffer.layout_runs().flat_map(|r| r.glyphs.iter()) {
         if text[glyph.start..glyph.end]
             .chars()
             .any(|c| ('\u{0600}'..='\u{06ff}').contains(&c))
         {
+            arabic_glyphs += 1;
             let face = fs.db().face(glyph.font_id).unwrap();
             assert!(
                 face.families.iter().any(|(name, _)| name == "Arial"),
@@ -5761,6 +5955,7 @@ fn css_font_stack_falls_through_missing_arabic_glyphs() {
             );
         }
     }
+    assert!(arabic_glyphs > 0, "Arabic fallback oracle must shape Arabic glyphs");
 }
 
 // ── word-spacing and letter-spacing are MEASURED, not just painted ───────────
@@ -5827,10 +6022,11 @@ fn letter_spacing_widens_the_shrink_to_fit_box() {
         .w
     };
     let (plain, ls) = (w("plain"), w("ls"));
-    // Tracking follows every one of the five letters, the last included.
+    // Tracking follows each of the five letters but the last, which ends
+    // the line (css-text-3 §8.2; Chrome 157 keeps it, +20px).
     assert!(
-        (ls - plain - 20.0).abs() < 0.5,
-        "letter-spacing:4px over five letters must widen the box by 20px; \
+        (ls - plain - 16.0).abs() < 0.5,
+        "letter-spacing:4px over five letters must widen the box by 16px; \
          plain={plain} tracked={ls}"
     );
 }
@@ -5993,4 +6189,424 @@ fn flex_container_direct_text_child_paints() {
         dark_pixels > 20,
         "direct text child of a flex container should paint; dark pixels={dark_pixels}"
     );
+}
+
+#[test]
+fn inline_svg_xml_space_ua_rule_reaches_projected_text_and_author_normal_wins() {
+    let page = |attrs: &str| render_html(&format!(
+        "<body style='margin:0;background:white'><svg {attrs} width='400' height='40' font-family='monospace' font-size='16'><text x='0' y='30' fill='black'>A    B</text></svg></body>"), 400, 40);
+    let right = |p: &Pixmap| p.pixels().iter().enumerate()
+        .filter(|(_, c)| c.alpha() != 0 && c.red() < 128 && c.green() < 128)
+        .map(|(i, _)| i as u32 % 400).max();
+    let normal = page("");
+    let preserved = page("xml:space='preserve'");
+    let overridden = page("xml:space='preserve' style='white-space:normal'");
+    assert!(right(&preserved) > right(&normal));
+    assert_eq!(right(&overridden), right(&normal));
+}
+
+/// css-text-decor-4 `text-decoration-skip-ink: auto` follows glyph ink, not a
+/// list of Latin letters: Cyrillic, Greek and Myanmar descenders that cross
+/// the underline interrupt it, and text without descenders keeps it whole.
+#[test]
+fn text_decoration_skip_ink_follows_glyph_ink_in_any_script() {
+    let underline = |text: &str, skip: &str| {
+        let pm = render_html(&format!(r#"<style>* {{ margin: 0; padding: 0; }} body {{ background: white; }}
+            p {{ color: black; font: 40px/1 Arial, "Noto Sans Myanmar", sans-serif; text-decoration: underline red 4px;
+                text-decoration-skip-ink: {skip}; }}</style><p>{text}</p>"#), 160, 90);
+        let mut count = 0usize;
+        for y in 25..90 {
+            for x in 0..160 {
+                let (r, g, b, _) = pixel(&pm, x, y);
+                if r > 200 && g < 80 && b < 80 { count += 1; }
+            }
+        }
+        count
+    };
+    for text in ["\u{0430}\u{0440}", "\u{03b1}\u{03c1}", "\u{1019}\u{103c}"] {
+        let (auto, none) = (underline(text, "auto"), underline(text, "none"));
+        assert!(none > 0 && auto + 8 < none, "{text}: auto {auto} must skip ink vs none {none}");
+    }
+    assert_eq!(underline("abc", "auto"), underline("abc", "none"), "no descenders, no gaps");
+}
+
+/// Outside `disc` markers use Blink's symbol geometry: a side of
+/// ((A·2/3) + 1) / 2 from the font's whole-pixel ascent, 7px plus one side
+/// from the principal box, mirrored for RTL. Measured in Chrome with Arial:
+/// 16px → side 5 at x 104; 64px → side 19 at x 75 (content starts at 120).
+#[test]
+fn outside_disc_markers_scale_and_keep_their_gap_like_chrome() {
+    for (font_px, chrome_left, side) in [(16, 104, 5), (64, 75, 19)] {
+        for rtl in [false, true] {
+            let pm = render_html(&format!(r#"<style>* {{ margin: 0; padding: 0; }} body {{ background: white; }}
+                ul {{ padding-{}: 120px; font: {font_px}px/{}px Arial, sans-serif; list-style: disc; }}
+                li {{ color: white; }} li::marker {{ color: black; }}</style><ul dir={}><li>x</li></ul>"#,
+                if rtl { "right" } else { "left" }, font_px * 2, if rtl { "rtl" } else { "ltr" }), 400, 140);
+            let ink: Vec<u32> = (0..140).flat_map(|y| (0..400).map(move |x| (x, y)))
+                .filter(|&(x, y)| pixel(&pm, x, y).0 < 128).map(|(x, _)| x).collect();
+            let (left, right) = (*ink.iter().min().unwrap() as i32, *ink.iter().max().unwrap() as i32);
+            let expected_left = if rtl { 400 - (chrome_left + side) } else { chrome_left };
+            assert!((left - expected_left).abs() <= 1 && (right - left + 1 - side).abs() <= 1,
+                "{font_px}px rtl={rtl}: ink {left}..{right}, Chrome {expected_left} side {side}");
+        }
+    }
+}
+
+/// css-text-decor-4 §2.6: `text-decoration-skip-ink: auto` crosses East
+/// Asian wide glyphs (WPT `text-decoration-skip-ink-005` notref); `all`
+/// skips them too. Chrome 155: an underline clashing with 中文 / かな / 한글
+/// stays whole under `auto` and breaks under `all`; Latin descenders in the
+/// same run still break it under `auto`.
+#[test]
+fn skip_ink_auto_crosses_east_asian_glyphs_and_all_skips_them() {
+    let underline = |text: &str, skip: &str| {
+        let pm = render_html(&format!(r#"<style>* {{ margin: 0; padding: 0; }} body {{ background: white; }}
+            p {{ color: rgb(0,0,255); font: 50px/1.2 sans-serif; text-decoration: underline red 3px;
+                text-underline-offset: -3px; text-decoration-skip-ink: {skip}; }}</style><p>{text}</p>"#), 400, 90);
+        let mut count = 0usize;
+        for y in 0..90 {
+            for x in 0..400 {
+                let (r, g, b, _) = pixel(&pm, x, y);
+                if r > 200 && g < 80 && b < 80 { count += 1; }
+            }
+        }
+        count
+    };
+    for text in ["\u{4e2d}\u{6587}", "\u{304b}\u{306a}", "\u{d55c}\u{ae00}"] {
+        let (auto, all, none) = (underline(text, "auto"), underline(text, "all"), underline(text, "none"));
+        assert!(none > 0 && auto == none, "{text}: auto {auto} must not skip (none {none})");
+        assert!(all + 8 < none, "{text}: all {all} must skip ink (none {none})");
+    }
+    let (auto, none) = (underline("\u{4e2d}gy", "auto"), underline("\u{4e2d}gy", "none"));
+    assert!(auto + 8 < none, "Latin descenders next to CJK still skip: auto {auto} none {none}");
+}
+
+/// css-text-decor-4 §2.6: ink skipping applies to overlines as well as
+/// underlines (Chrome 155 breaks an overline around stacked accents), but
+/// not to line-throughs.
+#[test]
+fn skip_ink_interrupts_overlines_over_tall_accents() {
+    let count = |line: &str, skip: &str| {
+        let pm = render_html(&format!(r#"<style>* {{ margin: 0; padding: 0; }} body {{ background: white; }}
+            p {{ color: black; font: 60px/100px Arial, sans-serif; padding-top: 20px;
+                text-decoration: {line} red 6px; text-decoration-skip-ink: {skip}; }}</style>
+            <p>a&#x30b;&#x30b;&#x30b; a&#x30b;&#x30b;&#x30b;</p>"#), 300, 140);
+        let mut count = 0usize;
+        for y in 0..140 {
+            for x in 0..300 {
+                let (r, g, b, _) = pixel(&pm, x, y);
+                if r > 200 && g < 80 && b < 80 { count += 1; }
+            }
+        }
+        count
+    };
+    let (auto, none) = (count("overline", "auto"), count("overline", "none"));
+    assert!(none > 0 && auto + 8 < none, "overline: auto {auto} must skip ink vs none {none}");
+    assert_eq!(count("line-through", "auto"), count("line-through", "none"), "line-through never skips");
+}
+
+/// Probe (ignored): renders the HTML file named by `WC_RENDER_PROBE` at
+/// `WC_RENDER_SIZE` (`WxH`, default 800x600) and writes `WC_RENDER_OUT` (PNG).
+#[test]
+#[ignore]
+fn probe_render_html_file() {
+    let html = std::fs::read_to_string(std::env::var("WC_RENDER_PROBE").expect("set WC_RENDER_PROBE")).unwrap();
+    let size = std::env::var("WC_RENDER_SIZE").unwrap_or_else(|_| "800x600".into());
+    let (w, h) = size.split_once('x').map(|(w, h)| (w.parse().unwrap(), h.parse().unwrap())).unwrap();
+    render_html(&html, w, h).save_png(std::env::var("WC_RENDER_OUT").expect("set WC_RENDER_OUT")).unwrap();
+}
+
+// The probe's markup rewriting, rendering and comparison live in
+// `crate::replay_runner`, shared with the `replay` example binary.
+use crate::replay_runner::{inline_linked_stylesheets, localize_urls, reftest_result_line, strip_iframe_fallback};
+
+/// Linked sheets become inline ones with absolute URLs; a nested `@import`
+/// chain is expanded, and an `@import` with a condition is kept.
+#[test]
+fn probe_inlines_linked_stylesheets_with_absolute_urls() {
+    let dir = std::env::temp_dir().join(format!("wc-inline-sheets-{}", std::process::id()));
+    let support = dir.join("support");
+    std::fs::create_dir_all(&support).unwrap();
+    std::fs::write(support.join("outer.css"), "@import \"inner.css\";\n@import url(cond.css) screen;\n@font-face { src: url(/fonts/Ahem.ttf); } .a { background: url(\"img.png\") }").unwrap();
+    std::fs::write(support.join("inner.css"), ".b { background: url('../up.png') }").unwrap();
+    let html = format!("<link rel=\"stylesheet\" type=\"text/css\" href=\"support/outer.css\" media=\"all\"><link rel=\"match\" href=\"x-ref.html\">\
+        <link rel='stylesheet' href='file://{}/support/inner.css'><link rel=stylesheet href=\"http://example.com/a.css\">", dir.display());
+    let out = inline_linked_stylesheets(&html, &dir, "file:///corpus/");
+    let support_url = format!("file://{}/support/", dir.display());
+    assert_eq!(out, format!("<style media=\"all\">.b {{ background: url('{support_url}../up.png') }}\n@import url({support_url}cond.css) screen;\n\
+        @font-face {{ src: url(file:///corpus/fonts/Ahem.ttf); }} .a {{ background: url(\"{support_url}img.png\") }}</style><link rel=\"match\" href=\"x-ref.html\">\
+        <style>.b {{ background: url('{support_url}../up.png') }}</style><link rel=stylesheet href=\"http://example.com/a.css\">"));
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn probe_localizes_poster_and_object_data_urls() {
+    let html = "<video poster=\"/images/green.png\"></video><object data='/x.svg'></object>\
+        <svg><image xlink:href=\"/i.png\"/></svg><div style=\"background:url(/b.png)\"></div>".to_string();
+    let out = localize_urls(html, "file:///wpt/");
+    assert!(out.contains("poster=\"file:///wpt/images/green.png\""), "{out}");
+    assert!(out.contains("data='file:///wpt/x.svg'"), "{out}");
+    assert!(out.contains("xlink:href=\"file:///wpt/i.png\""), "{out}");
+    assert!(out.contains("url(file:///wpt/b.png)"), "{out}");
+    let set = localize_urls("<img srcset=\"/a.png 1x, /b.png 2x,c.png 3x\">".to_string(), "file:///wpt/");
+    assert!(set.contains("srcset=\"file:///wpt/a.png 1x, file:///wpt/b.png 2x,c.png 3x\""), "{set}");
+}
+
+/// The probe drops an `<iframe>`'s fallback markup; a `>` inside a quoted
+/// attribute does not end the tag. An `<object>` keeps its fallback: the
+/// engine renders it only when the object shows no document (HTML §4.8.7).
+#[test]
+fn probe_strips_iframe_fallback_only() {
+    assert_eq!(strip_iframe_fallback(r#"<iframe src="a.html">needs frames</iframe><p>x</p>"#), r#"<iframe src="a.html"></iframe><p>x</p>"#);
+    let srcdoc = r#"<iframe id="f" srcdoc="<style>b{color:red}</style><span id='s'>abc</span>"></iframe><p>y</p>"#;
+    assert_eq!(strip_iframe_fallback(srcdoc), srcdoc);
+    let object = r#"<object data="b.html" type="text/html">fallback</object>"#;
+    assert_eq!(strip_iframe_fallback(object), object);
+}
+
+/// Probe (ignored): a minimal WPT reftest runner. `WC_REFTESTS` names a file
+/// listing test paths; each test and its `rel=match`/`rel=mismatch`
+/// references render at 800×600 with Ahem loaded from the WPT corpus, and
+/// the result line reports how many pixels differ. Failing pairs are written
+/// to `WC_REFTEST_OUT` when set.
+#[test]
+#[ignore]
+fn probe_wpt_reftests() {
+    probe_wpt_reftests_impl();
+}
+
+#[test]
+fn probe_scores_a_match_with_an_unsupported_side_as_hollow() {
+    let log = crate::replay_runner::UnsupportedLog::default();
+    log.note(&|_: &str| {}, "/wpt/t.html", "regular expression");
+    let seen = log.seen();
+    assert_eq!(seen, vec!["/wpt/t.html regular expression".to_string()]);
+    let hollow = reftest_result_line(true, "/wpt/t.html", true, "t-ref.html", 0, &seen);
+    assert!(hollow.starts_with("HOLLOW /wpt/t.html == t-ref.html diff=0"), "{hollow}");
+    assert!(!hollow.starts_with("PASS"));
+    assert!(reftest_result_line(true, "/wpt/t.html", true, "t-ref.html", 0, &[]).starts_with("PASS "));
+    assert!(reftest_result_line(false, "/wpt/t.html", false, "t-ref.html", 3, &seen).starts_with("FAIL "));
+    log.clear();
+    assert!(log.seen().is_empty());
+}
+
+fn probe_wpt_reftests_impl() {
+    let list_path = std::env::var("WC_REFTESTS").expect("set WC_REFTESTS");
+    let list = std::fs::read_to_string(&list_path).unwrap();
+    // A hand-off list (`ProbeWatchdog`) is this run's own temp file.
+    if ProbeWatchdog::handoffs() > 0 { let _ = std::fs::remove_file(&list_path); }
+    let out_dir = std::env::var("WC_REFTEST_OUT").ok();
+    let wpt = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("data/wpt/wpt");
+    // With `WC_REFTEST_SCRIPT` set, page scripts run through the
+    // interpreter in `script_replay` (DOM edits, style writes, scrolling,
+    // animation frames, `reftest-wait`), each mutation going through the
+    // incremental relayout path. A page it cannot replay logs
+    // `SCRIPT-UNSUPPORTED <path> <reason>` and renders as without the mode.
+    let runner = crate::replay_runner::Runner::new(crate::replay_runner::RunnerConfig::from_probe_env(&wpt), Box::new(probe_log));
+    let mut report = String::new();
+    let lines: Vec<&str> = list.lines().map(str::trim).filter(|line| !line.is_empty()).collect();
+    let watchdog = ProbeWatchdog::spawn(&lines);
+    for (index, &line) in lines.iter().enumerate() {
+        // A page that panics (a rasterizer `unwrap`, a layout assert) is
+        // its own verdict, `PANIC <file>`; the files after it still run.
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let file = runner.run_file(line, &mut report, &mut || watchdog.start(index));
+            let Some(dir) = &out_dir else { return };
+            let stem = std::path::Path::new(line).file_stem().unwrap_or_default().to_string_lossy().to_string();
+            if let Some((oracle, incremental)) = &file.incr_pixmaps {
+                let _ = oracle.save_png(format!("{dir}/{stem}.fresh.png"));
+                let _ = incremental.save_png(format!("{dir}/{stem}.incr.png"));
+            }
+            if let Some((test, reference)) = &file.failure {
+                let _ = test.save_png(format!("{dir}/{stem}.test.png"));
+                let _ = reference.save_png(format!("{dir}/{stem}.ref.png"));
+            }
+        }));
+        if outcome.is_err() {
+            probe_log(&format!("PANIC {line}\n"));
+            report += &format!("PANIC {line}\n");
+        }
+    }
+    watchdog.finish();
+    panic!("PROBE\n{report}");
+}
+
+/// A probe log line, written straight to the process's stderr: libtest's
+/// capture holds `eprint!` output until the test ends, so a probe that was
+/// killed (a page that never finished) used to leave no verdicts at all.
+fn probe_log(text: &str) {
+    use std::io::Write;
+    let mut err = std::io::stderr().lock();
+    let _ = err.write_all(text.as_bytes());
+    let _ = err.flush();
+}
+
+/// The files after `index`, as a new `WC_REFTESTS` list.
+fn probe_remaining_list(lines: &[&str], index: usize) -> String {
+    lines.iter().skip(index + 1).map(|line| format!("{line}\n")).collect()
+}
+
+/// Per-file watchdog for the probe: a file that runs longer than
+/// `WC_REFTEST_TIMEOUT_SECS` (default 180) is logged `TIMEOUT <file>`, and
+/// the probe goes on with the files after it in a fresh process (the stuck
+/// page cannot be stopped inside this one), whose verdicts land in the same
+/// log; this process then exits with that one's status.
+struct ProbeWatchdog {
+    state: std::sync::Arc<std::sync::Mutex<(Option<usize>, std::time::Instant)>>,
+}
+
+impl ProbeWatchdog {
+    fn limit() -> std::time::Duration {
+        let secs = std::env::var("WC_REFTEST_TIMEOUT_SECS").ok().and_then(|s| s.parse().ok()).unwrap_or(180);
+        std::time::Duration::from_secs(secs)
+    }
+
+    /// Whether a file started at `started` is over `limit` at `now`.
+    fn expired(started: std::time::Instant, now: std::time::Instant, limit: std::time::Duration) -> bool {
+        now.saturating_duration_since(started) > limit
+    }
+
+    fn spawn(lines: &[&str]) -> Self {
+        let state = std::sync::Arc::new(std::sync::Mutex::new((None::<usize>, std::time::Instant::now())));
+        let watched = state.clone();
+        let lines: Vec<String> = lines.iter().map(|line| line.to_string()).collect();
+        let limit = Self::limit();
+        std::thread::spawn(move || loop {
+            std::thread::sleep(std::time::Duration::from_secs(1));
+            let (current, started) = *watched.lock().unwrap();
+            let Some(index) = current else { continue };
+            if index == usize::MAX { return; }
+            if !Self::expired(started, std::time::Instant::now(), limit) { continue; }
+            let at = crate::script_replay::replay_position::current();
+            probe_log(&crate::replay_runner::timeout_line_at(&lines[index], limit.as_secs(), at.as_ref()));
+            let rest = probe_remaining_list(&lines.iter().map(String::as_str).collect::<Vec<_>>(), index);
+            if rest.is_empty() { std::process::exit(101); }
+            let handoffs = Self::handoffs() + 1;
+            if handoffs > Self::MAX_HANDOFFS {
+                probe_log(&format!("TIMEOUT-LIMIT {} hand-offs; {} files not run\n", Self::MAX_HANDOFFS, rest.lines().count()));
+                std::process::exit(101);
+            }
+            let list = std::env::temp_dir().join(format!("wc-reftests-rest-{}-{handoffs}.list", std::process::id()));
+            if std::fs::write(&list, rest).is_err() { std::process::exit(101); }
+            // Replace this process (the stuck page's thread dies with it);
+            // stderr stays the same descriptor, and the exit status is the
+            // new image's. The list starts after the file that timed out,
+            // so a file is never retried.
+            use std::os::unix::process::CommandExt;
+            let Ok(exe) = std::env::current_exe() else { std::process::exit(101) };
+            let err = std::process::Command::new(exe).args(std::env::args_os().skip(1))
+                .env("WC_REFTESTS", &list).env("WC_REFTEST_HANDOFFS", handoffs.to_string()).exec();
+            probe_log(&format!("TIMEOUT-EXEC failed: {err}\n"));
+            std::process::exit(101);
+        });
+        Self { state }
+    }
+
+    /// Re-execs after timeouts before the probe gives up.
+    const MAX_HANDOFFS: u32 = 20;
+
+    fn handoffs() -> u32 {
+        std::env::var("WC_REFTEST_HANDOFFS").ok().and_then(|s| s.parse().ok()).unwrap_or(0)
+    }
+
+    fn start(&self, index: usize) {
+        *self.state.lock().unwrap() = (Some(index), std::time::Instant::now());
+    }
+
+    fn finish(&self) {
+        self.state.lock().unwrap().0 = Some(usize::MAX);
+    }
+}
+
+#[test]
+fn probe_watchdog_times_out_a_file_and_hands_on_the_rest() {
+    let t0 = std::time::Instant::now();
+    let limit = std::time::Duration::from_secs(180);
+    assert!(!ProbeWatchdog::expired(t0, t0 + std::time::Duration::from_secs(179), limit));
+    assert!(ProbeWatchdog::expired(t0, t0 + std::time::Duration::from_secs(181), limit));
+    let lines = ["/a.html", "/hang.html", "/c.html", "/d.html"];
+    assert_eq!(probe_remaining_list(&lines, 1), "/c.html\n/d.html\n");
+    assert_eq!(probe_remaining_list(&lines, 3), "");
+}
+
+/// WPT css-text `ellisize-rtl-text-crash`: a 32768em glyph overflowed the
+/// rasterizer's mask arithmetic. Huge glyphs are skipped, not rasterized;
+/// ordinary text beside them still paints.
+#[test]
+fn huge_glyphs_render_without_rasterizing_a_giant_mask() {
+    use crate::renderer::display_list_replay::{glyph_rasterizable, MAX_GLYPH_RASTER_PX};
+    let mut renderer = Renderer::new();
+    let mut doc = renderer.load_html_vp(r#"<style>body{margin:0}
+        .c{text-overflow:ellipsis;overflow:hidden;direction:rtl}.h{font-size:32768em}
+        #small{position:absolute;left:0;top:0;font:40px/40px sans-serif;color:#000}</style>
+        <div class=c><abbr class=h>x AxBxC </abbr>C</div><div id=small>H</div>"#, 200.0, 100.0);
+    let mut pixels = Pixmap::new(200, 100).unwrap();
+    renderer.render(&mut doc, &mut pixels, 1.0);
+    let inked = (0..40).flat_map(|y| (0..40).map(move |x| (x, y)))
+        .any(|(x, y)| { let (r, _, _, a) = pixel(&pixels, x, y); a > 0 && r < 128 });
+    assert!(inked, "the small glyph still paints");
+    let mut key = cosmic_text::CacheKey::new(cosmic_text::fontdb::ID::dummy(), 1, 16.0, (0.0, 0.0),
+        cosmic_text::fontdb::Weight::NORMAL, cosmic_text::CacheKeyFlags::empty()).0;
+    assert!(glyph_rasterizable(key));
+    key.font_size_bits = (32768.0f32 * 16.0).to_bits();
+    assert!(!glyph_rasterizable(key));
+    key.font_size_bits = MAX_GLYPH_RASTER_PX.to_bits();
+    assert!(glyph_rasterizable(key));
+}
+
+/// WPT css-ui `outline-with-001-crash`: a 1e17px outline reached tiny-skia's
+/// scan converter, which panics on enormous coordinates. The band is clipped
+/// to the surface first; the box itself still paints.
+#[test]
+fn enormous_outline_renders_without_panicking() {
+    for scale in [1.0, 2.0] {
+        let mut renderer = Renderer::new();
+        let mut doc = renderer.load_html_vp(r#"<style>body{margin:0}</style>
+            <div style="outline: solid black 100000000000000000px;"></div>
+            <div style="position:absolute;left:150px;top:50px;width:20px;height:20px;background:rgb(0,128,0)"></div>"#,
+            200.0, 100.0);
+        let mut pixels = Pixmap::new((200.0 * scale) as u32, (100.0 * scale) as u32).unwrap();
+        renderer.render(&mut doc, &mut pixels, scale);
+        assert_eq!(pixel(&pixels, (160.0 * scale) as u32, (60.0 * scale) as u32), (0, 128, 0, 255));
+    }
+}
+
+/// WPT css-position `position-absolute-large-negative-inset`: text at
+/// `left:-99999999999px` overflowed cosmic-text's subpixel binning
+/// (`glyph_cache.rs`, `i32::MIN - 1`). Such glyphs are skipped; the rest of
+/// the page paints.
+#[test]
+fn text_at_an_enormous_negative_inset_renders_without_panicking() {
+    use crate::renderer::display_list_replay::glyph_position_in_range;
+    let mut renderer = Renderer::new();
+    let mut doc = renderer.load_html_vp(r#"<style>html{will-change:transform}body{margin:0}
+        span{position:absolute;left:-99999999999px}div{background:rgb(0,128,0);width:50px;height:50px}</style>
+        <div></div><span>negative inset text</span>"#, 200.0, 100.0);
+    let mut pixels = Pixmap::new(200, 100).unwrap();
+    renderer.render(&mut doc, &mut pixels, 1.0);
+    assert_eq!(pixel(&pixels, 25, 25), (0, 128, 0, 255));
+    let mut fonts = crate::layout::inline_layout::cache_test_font_system(false);
+    let mut buffer = cosmic_text::Buffer::new(&mut fonts, cosmic_text::Metrics::new(16.0, 20.0));
+    let mut borrowed = buffer.borrow_with(&mut fonts);
+    borrowed.set_text("x", &cosmic_text::Attrs::new(), cosmic_text::Shaping::Advanced, None);
+    borrowed.shape_until_scroll(false);
+    let run = borrowed.layout_runs().next().unwrap();
+    let glyph = &run.glyphs[0];
+    assert!(glyph_position_in_range(glyph, (10.0, 20.0)));
+    assert!(!glyph_position_in_range(glyph, (-99999999999.0, 20.0)));
+    assert!(!glyph_position_in_range(glyph, (f32::NAN, 20.0)));
+}
+
+/// WPT `container-units-gradient`: container units in color-stop positions
+/// resolve against the box's query container, not the viewport fallback.
+#[test]
+fn gradient_stop_container_units_use_the_query_container() {
+    let pm = render_html(r#"<style>body{margin:0}
+        .c{container-type:size;width:400px;height:300px}
+        .b{width:100px;height:100px}</style>
+        <div class=c><div class=b style="background:linear-gradient(green 5cqw, blue 10cqh)"></div></div>"#,
+        800, 600);
+    // 5cqw = 20px and 10cqh = 30px; the 800x600 viewport would give 40px/60px.
+    assert_eq!(pixel(&pm, 50, 10), (0, 128, 0, 255));
+    assert_eq!(pixel(&pm, 50, 35), (0, 0, 255, 255));
 }

@@ -1,5 +1,4 @@
 use super::harness::*;
-use crate::css::apply_property;
 /// Tests for display:contents in block/flex layout contexts.
 ///
 /// Per CSS spec, an element with `display:contents` generates no box itself;
@@ -19,7 +18,7 @@ fn generated_box_child_query_crosses_only_transparent_visible_wrappers() {
         false
     }));
     assert_eq!(visited, ["leaf", "real", "after"]);
-    let mut percentage = |child: &WebCore| child.style.height.has_percentage();
+    let mut percentage = |child: &WebCore| child.style.box_.height.has_percentage();
     assert!(crate::layout::any_generated_box_child(query("#host"), &mut percentage));
     assert!(crate::layout::any_generated_box_child(query("#real"), &mut percentage));
     assert!(!crate::layout::any_generated_box_child(query(".transparent.percent"), &mut percentage));

@@ -111,23 +111,13 @@ fn parsing_malformed_markup_never_panics() {
 
 #[test]
 fn deeply_nested_markup_does_not_overflow() {
-    // ⚠ MEASURED LIMIT: parsing costs roughly **64 KB of STACK per nesting
-    // level** in a debug build, so ~120 elements deep fits an 8 MB stack.
-    // It was 100-128 KB (and ~80 deep) before `CssLength` was shrunk from 32
-    // to 16 bytes, which took `ComputedStyle` from 3352 to 2328.
-    //
-    // The cost is the CASCADE, which `parse_html` runs: `apply_cascade_inner`
-    // recurses per element and holds several `ComputedStyle` values (2328
-    // bytes each) plus two `WebCore` pseudo-element boxes live across the
-    // recursive call. The parser's own tree walks were rewritten to work in
-    // place for the same reason.
-    //
-    // This test runs on a thread with a browser-sized stack and asserts a
-    // depth real pages reach. It is a BOUNDARY, not a target: the fix is to
-    // shrink the cascade's frame, and when that lands this number should go up
-    // and the note above should come down.
+    // Parsing runs the cascade, which recurses per element: about 3.5 KiB
+    // per level in a debug build (2026-11-15; it was 64 KiB and more before
+    // the cascade's frames were shrunk), and below the fixed cascade depth
+    // `stack_guard` stops descending before the stack runs out. These depths
+    // run on the default 2 MiB test-thread stack.
     let handle = std::thread::Builder::new()
-        .stack_size(8 * 1024 * 1024)
+        .stack_size(2 * 1024 * 1024)
         .spawn(|| {
             let deep = "<div>".repeat(100);
             let _ = parse_html(&deep);
