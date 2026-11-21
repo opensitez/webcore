@@ -15,6 +15,7 @@ pub mod attr_nodes;
 pub mod attrs;
 pub mod canvas_api;
 pub mod clipboard;
+pub mod cssom_sheets;
 pub mod computed_style;
 pub mod custom_elements;
 pub mod dialog;
@@ -22,23 +23,37 @@ pub mod document_meta;
 pub mod event_handlers;
 pub mod events;
 pub mod form_association;
+pub mod fullscreen;
 pub mod gauges;
+pub mod highlight_registry;
 pub mod html_element;
 pub mod query;
 pub mod range;
 pub mod reclaim;
 pub mod reflect;
+pub mod resize_observer;
 pub mod registry;
 pub mod select;
 pub mod selection;
+pub mod selection_api;
+pub mod svg_geometry;
+pub(crate) mod style_declaration;
+pub(crate) use style_declaration::expand_shorthand_pairs;
+pub(crate) use style_declaration::Block as InlineDeclarationBlock;
 pub mod tables;
+pub mod template;
 pub mod token_list;
 pub mod token_list_api;
 pub mod top_layer;
 pub mod traversal;
 pub mod url;
 pub mod validation_api;
+pub mod view_transition;
+pub mod paint_worklet;
+pub mod layout_worklet;
+pub mod worklets;
 pub mod xml;
+pub mod xml_serializer;
 
 // Re-exported at `dom::` so the path matches the other engine's:
 // `webcore::dom::new_document` and `vybe_widgets::dom::new_document` are the
@@ -258,13 +273,29 @@ fn used_user_select(root: &WebCore, node: &WebCore, parent: UserSelect) -> UserS
     }
 }
 
+/// The used `user-select`, the outermost `all` element, and the innermost
+/// authored `contain` element around a selection point.
+type SelectContext<'a> = (UserSelect, Option<&'a WebCore>, Option<&'a WebCore>);
+
+/// css-ui-4 §5.1: an authored `contain` element bounds selections started in
+/// it. Editing hosts and text controls bound theirs through the caret box.
+fn select_contain<'a>(node: &'a WebCore, used: UserSelect, contain: Option<&'a WebCore>)
+    -> Option<&'a WebCore> {
+    if used == UserSelect::Contain && node.style.user_select == UserSelect::Contain {
+        Some(node)
+    } else {
+        contain
+    }
+}
+
 fn inline_user_select_context<'a>(
     root: &'a WebCore,
     node: &'a WebCore,
     path: &[usize],
     mut used: UserSelect,
     mut all: Option<&'a WebCore>,
-) -> (UserSelect, Option<&'a WebCore>) {
+    mut contain: Option<&'a WebCore>,
+) -> SelectContext<'a> {
     let mut descendant = node;
     for &index in path {
         let Some(child) = descendant.children.get(index) else {
@@ -280,8 +311,9 @@ fn inline_user_select_context<'a>(
         } else {
             None
         };
+        contain = select_contain(descendant, used, contain);
     }
-    (used, all)
+    (used, all, contain)
 }
 
 fn fragment_user_select_context<'a>(
@@ -290,14 +322,15 @@ fn fragment_user_select_context<'a>(
     offset: usize,
     used: UserSelect,
     all: Option<&'a WebCore>,
-) -> (UserSelect, Option<&'a WebCore>) {
+    contain: Option<&'a WebCore>,
+) -> SelectContext<'a> {
     if let Some(run) = node
         .layout
         .inline_runs
         .iter()
         .find(|run| offset >= run.text_offset && offset < run.text_offset + run.length)
     {
-        return inline_user_select_context(root, node, &run.path, used, all);
+        return inline_user_select_context(root, node, &run.path, used, all, contain);
     }
     for child in node.children.iter().filter(|child| child.node_id == 0) {
         let Some((start, end)) = crate::layout::inline_layout::flat_text_child_range(node, child)
@@ -305,10 +338,10 @@ fn fragment_user_select_context<'a>(
             continue;
         };
         if offset >= start && offset < end {
-            return fragment_user_select_context(root, child, offset - start, used, all);
+            return fragment_user_select_context(root, child, offset - start, used, all, contain);
         }
     }
-    (used, all)
+    (used, all, contain)
 }
 
 fn append_selectable_text_ranges(
@@ -327,7 +360,7 @@ fn append_selectable_text_ranges(
             if used != UserSelect::None && cursor < start {
                 ranges.push((base + cursor, base + start));
             }
-            let (run_used, _) = inline_user_select_context(root, node, &run.path, used, None);
+            let (run_used, ..) = inline_user_select_context(root, node, &run.path, used, None, None);
             if run_used != UserSelect::None && start < end {
                 ranges.push((base + start, base + end));
             }
@@ -357,7 +390,7 @@ fn user_select_context(
     root: &WebCore,
     target_id: u32,
     offset: usize,
-) -> Option<(UserSelect, Option<&WebCore>)> {
+) -> Option<SelectContext<'_>> {
     fn find<'a>(
         root: &'a WebCore,
         node: &'a WebCore,
@@ -365,21 +398,23 @@ fn user_select_context(
         offset: usize,
         parent: UserSelect,
         all: Option<&'a WebCore>,
-    ) -> Option<(UserSelect, Option<&'a WebCore>)> {
+        contain: Option<&'a WebCore>,
+    ) -> Option<SelectContext<'a>> {
         let used = used_user_select(root, node, parent);
         let all = if used == UserSelect::All {
             all.or(Some(node))
         } else {
             None
         };
+        let contain = select_contain(node, used, contain);
         if node.node_id == target {
-            return Some(fragment_user_select_context(root, node, offset, used, all));
+            return Some(fragment_user_select_context(root, node, offset, used, all, contain));
         }
         node.children
             .iter()
-            .find_map(|child| find(root, child, target, offset, used, all))
+            .find_map(|child| find(root, child, target, offset, used, all, contain))
     }
-    find(root, root, target_id, offset, UserSelect::Text, None)
+    find(root, root, target_id, offset, UserSelect::Text, None, None)
 }
 
 /// Simple CSS selector matching: `tag`, `#id`, `.class`, `*`.
@@ -506,18 +541,18 @@ pub fn remove_data(b: &mut WebCore, key: &str) {
 
 /// Hide a box (sets `display: none`).
 pub fn hide(b: &mut WebCore) {
-    std::sync::Arc::make_mut(&mut b.style).display = Display::None;
+    std::sync::Arc::make_mut(&mut b.style).box_.display = Display::None;
 }
 
 /// Show a box (restores block display if hidden).
 pub fn show(b: &mut WebCore) {
-    if b.style.display == Display::None {
-        std::sync::Arc::make_mut(&mut b.style).display = Display::Block;
+    if b.style.box_.display == Display::None {
+        std::sync::Arc::make_mut(&mut b.style).box_.display = Display::Block;
     }
 }
 
 pub fn is_visible(b: &WebCore) -> bool {
-    b.style.display != Display::None
+    b.style.box_.display != Display::None
 }
 
 // ─── Inline style property ───────────────────────────────────────────────────
@@ -713,6 +748,7 @@ pub fn propagate_dirty_to_root(root: &mut WebCore, target_id: u32) -> bool {
     for child in &mut root.children {
         if propagate_dirty_to_root(child, target_id) {
             root.has_dirty_descendant = true;
+            root.has_dirty_layout_descendant = true;
             root.layout.intrinsic_dirty = true;
             return true;
         }
@@ -744,7 +780,7 @@ pub fn set_text_content(b: &mut WebCore, text: &str) {
     tn.text = text.to_string();
     // Inherit style from parent so text rendering picks up font/color.
     tn.style = b.style.clone();
-    std::sync::Arc::make_mut(&mut tn.style).display = Display::Inline; // #text nodes must remain inline
+    std::sync::Arc::make_mut(&mut tn.style).box_.display = Display::Inline; // #text nodes must remain inline
     std::sync::Arc::make_mut(&mut tn.style).hover_style = None;
     std::sync::Arc::make_mut(&mut tn.style).active_style = None;
     std::sync::Arc::make_mut(&mut tn.style).visited_style = None;
@@ -768,11 +804,11 @@ pub fn toggle_bold(b: &mut WebCore, range: &TextRange) {
         .inline_runs
         .iter()
         .filter(|r| r.text_offset < range.end && r.text_offset + r.length > range.start)
-        .all(|r| r.style.font_weight.is_bold());
+        .all(|r| r.style.font.font_weight.is_bold());
 
     for run in &mut b.layout.inline_runs {
         if run.text_offset < range.end && run.text_offset + run.length > range.start {
-            run.style.font_weight = if was_bold {
+            run.style.font.font_weight = if was_bold {
                 FontWeight::Normal
             } else {
                 FontWeight::Bold
@@ -794,11 +830,11 @@ pub fn toggle_italic(b: &mut WebCore, range: &TextRange) {
         .inline_runs
         .iter()
         .filter(|r| r.text_offset < range.end && r.text_offset + r.length > range.start)
-        .all(|r| r.style.font_style == FontStyle::Italic);
+        .all(|r| r.style.font.font_style == FontStyle::Italic);
 
     for run in &mut b.layout.inline_runs {
         if run.text_offset < range.end && run.text_offset + run.length > range.start {
-            run.style.font_style = if was_italic {
+            run.style.font.font_style = if was_italic {
                 FontStyle::Normal
             } else {
                 FontStyle::Italic
@@ -819,11 +855,11 @@ pub fn toggle_underline(b: &mut WebCore, range: &TextRange) {
         .inline_runs
         .iter()
         .filter(|r| r.text_offset < range.end && r.text_offset + r.length > range.start)
-        .all(|r| r.style.text_decoration.underline);
+        .all(|r| r.style.box_.text_decoration.underline);
 
     for run in &mut b.layout.inline_runs {
         if run.text_offset < range.end && run.text_offset + run.length > range.start {
-            run.style.text_decoration.underline = !was_underline;
+            run.style.box_.text_decoration.underline = !was_underline;
         }
     }
 }
@@ -835,11 +871,11 @@ pub fn toggle_strikethrough(b: &mut WebCore, range: &TextRange) {
         .inline_runs
         .iter()
         .filter(|r| r.text_offset < range.end && r.text_offset + r.length > range.start)
-        .all(|r| r.style.text_decoration.strikethrough);
+        .all(|r| r.style.box_.text_decoration.strikethrough);
 
     for run in &mut b.layout.inline_runs {
         if run.text_offset < range.end && run.text_offset + run.length > range.start {
-            run.style.text_decoration.strikethrough = !was;
+            run.style.box_.text_decoration.strikethrough = !was;
         }
     }
 }
@@ -849,7 +885,7 @@ pub fn set_font_size(b: &mut WebCore, range: &TextRange, size_px: f32) {
     let mut changed = false;
     for run in &mut b.layout.inline_runs {
         if run.text_offset < range.end && run.text_offset + run.length > range.start {
-            run.style.font_size = CssLength::Px(size_px);
+            run.style.font.font_size = CssLength::Px(size_px);
             run.metrics = None;
             changed = true;
         }
@@ -864,7 +900,7 @@ pub fn set_font_family(b: &mut WebCore, range: &TextRange, family: &str) {
     let mut changed = false;
     for run in &mut b.layout.inline_runs {
         if run.text_offset < range.end && run.text_offset + run.length > range.start {
-            run.style.font_family = family.to_string();
+            run.style.font.font_family = family.to_string();
             run.metrics = None;
             changed = true;
         }
@@ -878,7 +914,7 @@ pub fn set_font_family(b: &mut WebCore, range: &TextRange, family: &str) {
 pub fn set_text_color(b: &mut WebCore, range: &TextRange, color: Color) {
     for run in &mut b.layout.inline_runs {
         if run.text_offset < range.end && run.text_offset + run.length > range.start {
-            run.style.color = color;
+            run.style.text.color = color;
         }
     }
 }
@@ -887,7 +923,7 @@ pub fn set_text_color(b: &mut WebCore, range: &TextRange, color: Color) {
 pub fn set_bg_color(b: &mut WebCore, range: &TextRange, color: Color) {
     for run in &mut b.layout.inline_runs {
         if run.text_offset < range.end && run.text_offset + run.length > range.start {
-            run.style.background_color = color;
+            run.style.background.background_color = color;
         }
     }
 }
@@ -997,7 +1033,12 @@ pub struct Editor {
     pub mouse_down: bool,
     pub has_focus: bool,
     pub read_only: bool,
+    pub(crate) design_mode: bool,
     selection_only: bool,
+    /// css-ui-4 §5.1: the `(owner, start, end)` text range of the
+    /// `user-select: contain` element a mouse selection started in, after
+    /// that element's id.
+    selection_contain: Option<(u32, u32, usize, usize)>,
     /// Set to `true` immediately after `insert_br` so that:
     /// (a) rendering prefers the start of the next line over the end of
     ///     the previous one when the caret sits at an exact line boundary,
@@ -1005,6 +1046,91 @@ pub struct Editor {
     ///     into the text node that follows the `<br>`.
     /// Cleared by any other caret movement or character insertion.
     pub caret_at_line_start: bool,
+    /// The previous primary press `(time, point, count)`, for the platform
+    /// multi-click convention: a second press within 500 ms and 4 px selects
+    /// a word, a third a paragraph (not specified by CSS or HTML).
+    click_streak: Option<(Instant, (f32, f32), u8)>,
+    /// The granularity a mouse selection extends by while dragging, with the
+    /// `(owner, start, end)` unit the press selected.
+    drag_unit: Option<(SelectionUnit, u32, usize, usize)>,
+    /// The document's `Selection` in DOM boundary points (`selection_api`).
+    pub(crate) dom_selection: selection_api::DomSelection,
+}
+
+/// The unit a multi-click selects and its drag extends by.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SelectionUnit {
+    Word,
+    Paragraph,
+}
+
+impl SelectionUnit {
+    fn for_clicks(count: u8) -> Option<Self> {
+        match count {
+            0 | 1 => None,
+            2 => Some(Self::Word),
+            _ => Some(Self::Paragraph),
+        }
+    }
+
+    /// The unit's `[start, end)` byte range in `text` around `offset`.
+    /// A word is a Unicode word-boundary segment (UAX #29), so a press on a
+    /// space selects that run of spaces. A paragraph ends at preserved line
+    /// feeds and at the zero-width `breaks` of `<br>` elements; an offset on
+    /// a `<br>` belongs to the paragraph after it when `after_break`. Words
+    /// also end at `breaks`.
+    fn range(self, text: &str, offset: usize, breaks: &[usize], after_break: bool)
+        -> (usize, usize) {
+        use unicode_segmentation::UnicodeSegmentation;
+        let offset = offset.min(text.len());
+        match self {
+            Self::Word => {
+                // A press past a line's end (on its line feed or the text's
+                // end) selects the word before it, as browsers do.
+                let mut previous = (offset, offset);
+                for (start, word) in text.split_word_bound_indices() {
+                    let end = start + word.len();
+                    if offset < end {
+                        if word.starts_with(['\n', '\r']) && start > 0 {
+                            return previous;
+                        }
+                        // A `<br>` is a word boundary: text either side of it
+                        // never joins into one word.
+                        let (mut lo, mut hi) = (start, end);
+                        for &at in breaks {
+                            if at > lo && at < hi {
+                                if offset < at || (offset == at && !after_break) {
+                                    hi = at;
+                                } else {
+                                    lo = at;
+                                }
+                            }
+                        }
+                        return (lo, hi);
+                    }
+                    previous = (start, end);
+                }
+                previous
+            }
+            Self::Paragraph => {
+                // (end of a paragraph, start of the next) at each break.
+                let mut bounds: Vec<(usize, usize)> = breaks.iter().map(|&at| (at, at))
+                    .chain(text.match_indices('\n').map(|(at, _)| (at, at + 1)))
+                    .collect();
+                bounds.sort_unstable();
+                let (mut start, mut end) = (0, text.len());
+                for (stop, next) in bounds {
+                    if next < offset || (next == offset && (after_break || stop < next)) {
+                        start = next;
+                    } else if stop >= offset {
+                        end = stop;
+                        break;
+                    }
+                }
+                (start, end.max(start))
+            }
+        }
+    }
 }
 
 impl Default for Editor {
@@ -1021,8 +1147,13 @@ impl Default for Editor {
             mouse_down: false,
             has_focus: false,
             read_only: true,
+            design_mode: false,
             selection_only: false,
+            dom_selection: Default::default(),
+            selection_contain: None,
             caret_at_line_start: false,
+            click_streak: None,
+            drag_unit: None,
         }
     }
 }
@@ -1030,6 +1161,10 @@ impl Default for Editor {
 impl Editor {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    fn is_editable(&self, root: &WebCore, id: u32) -> bool {
+        editable_in_document_tree(root, id, self.design_mode)
     }
 
     pub fn has_selection(&self) -> bool {
@@ -1056,7 +1191,10 @@ impl Editor {
             only: Option<u32>,
             boxes: &mut Vec<(u32, usize, Vec<(usize, usize)>)>,
         ) {
-            if node.style.display == crate::types::Display::None {
+            // An outside `::marker` box lays out its own lines, but marker
+            // text is never selected or copied (css-lists-3 §3.1; Chrome 157
+            // copies none).
+            if node.style.box_.display == crate::types::Display::None || node.tag == "::marker" {
                 return;
             }
             let used = used_user_select(root, node, parent);
@@ -1209,7 +1347,83 @@ impl Editor {
         self.caret_at_line_start = false;
     }
 
+    /// The multi-click `unit` around `offset` in `owner`'s flat text, kept
+    /// inside a started-in `user-select: contain` range. `None` when the unit
+    /// is empty.
+    fn unit_range(&self, root: &WebCore, unit: SelectionUnit, owner: u32, offset: usize,
+        doc_y: Option<f32>) -> Option<(usize, usize)> {
+        fn find(node: &WebCore, id: u32) -> Option<&WebCore> {
+            if node.node_id == id { return Some(node); }
+            node.children.iter().find_map(|child| find(child, id))
+        }
+        fn brs<'a>(node: &'a WebCore, out: &mut Vec<&'a WebCore>) {
+            for child in &node.children {
+                if child.tag == "br" { out.push(child); } else { brs(child, out); }
+            }
+        }
+        let owner_node = find(root, owner)?;
+        let text = crate::layout::inline_layout::collect_flat_text(owner_node);
+        let mut breaks = Vec::new();
+        {
+            let mut nodes = Vec::new();
+            brs(owner_node, &mut nodes);
+            breaks.extend(nodes.into_iter().take(1024).filter_map(|br|
+                crate::layout::inline_layout::flat_text_child_range(owner_node, br)
+                    .map(|(start, _)| start)));
+        }
+        // A press on a line that starts at a `<br>` offset is after it.
+        let after_break = doc_y.is_some_and(|y| owner_node.layout.line_cache.iter().any(|line|
+            line.text_start == offset && y >= line.y && y < line.y + line.height));
+        let (mut start, mut end) = unit.range(&text, offset, &breaks, after_break);
+        if let Some((_, contain_owner, lo, hi)) = self.selection_contain
+            && contain_owner == owner
+        {
+            start = start.clamp(lo, hi);
+            end = end.clamp(lo, hi);
+        }
+        (start < end).then_some((start, end))
+    }
+
+    /// Forget the previous press, so the next one counts as a first click.
+    pub fn click_streak_reset(&mut self) {
+        self.click_streak = None;
+    }
+
     fn select_entire_node(&mut self, root: &WebCore, node: &WebCore) {
+        let (owner, start, end) = node_selection_range(root, node);
+        self.selection_only = false;
+        self.caret_box = Some(owner);
+        self.selection_anchor_box = Some(owner);
+        self.caret_local = end;
+        self.sel_anchor = start;
+        self.sel_start = start;
+        self.sel_end = end;
+        self.caret_visible = true;
+        self.last_blink = Instant::now();
+        self.caret_at_line_start = false;
+    }
+
+    /// Clamp a drag point to the started-in `contain` element's text range.
+    /// A point in another box clamps to the edge it lies beyond.
+    fn contain_drag_point(&self, root: &WebCore, hit_node: u32, offset: usize,
+        doc_pt: (f32, f32)) -> Option<(u32, usize)> {
+        fn find(node: &WebCore, id: u32) -> Option<&WebCore> {
+            if node.node_id == id { return Some(node); }
+            node.children.iter().find_map(|child| find(child, id))
+        }
+        let (contain, owner, start, end) = self.selection_contain?;
+        if hit_node == owner {
+            return Some((owner, offset.clamp(start, end)));
+        }
+        let rect = find(root, contain).map(|node| node.layout.border_rect)?;
+        let before = doc_pt.1 < rect.y || doc_pt.1 <= rect.y + rect.h && doc_pt.0 < rect.x + rect.w * 0.5;
+        Some((owner, if before { start } else { end }))
+    }
+}
+
+/// The `(owner, start, end)` text range selecting all of `node`: its range in
+/// the inline formatting context owning it, or its own flat text.
+fn node_selection_range(root: &WebCore, node: &WebCore) -> (u32, usize, usize) {
         fn inline_range(
             owner: &WebCore,
             target: u32,
@@ -1252,8 +1466,7 @@ impl Editor {
                 inline_range(child, target, (owner_id, child_base))
             })
         }
-        self.selection_only = false;
-        let (owner, start, end) = if node.style.display == crate::types::Display::Inline {
+        if node.style.box_.display == crate::types::Display::Inline {
             inline_range(root, node.node_id, (0, 0))
         } else {
             None
@@ -1264,17 +1477,10 @@ impl Editor {
                 0,
                 crate::layout::inline_layout::collect_flat_text(node).len(),
             )
-        });
-        self.caret_box = Some(owner);
-        self.selection_anchor_box = Some(owner);
-        self.caret_local = end;
-        self.sel_anchor = start;
-        self.sel_start = start;
-        self.sel_end = end;
-        self.caret_visible = true;
-        self.last_blink = Instant::now();
-        self.caret_at_line_start = false;
-    }
+        })
+}
+
+impl Editor {
 
     pub fn blink_update(&mut self) -> bool {
         if self.last_blink.elapsed() >= Duration::from_millis(CARET_BLINK_MS) {
@@ -1328,17 +1534,38 @@ impl Editor {
             HtmlEventType::MouseDown => {
                 self.mouse_down = true;
                 self.has_focus = true;
+                self.drag_unit = None;
+                let now = Instant::now();
+                let clicks = match self.click_streak {
+                    Some((at, point, count))
+                        if !shift
+                            && now.duration_since(at) <= Duration::from_millis(500)
+                            && (point.0 - doc_pt.0).abs() <= 4.0
+                            && (point.1 - doc_pt.1).abs() <= 4.0 =>
+                    {
+                        count.saturating_add(1).min(3)
+                    }
+                    _ => 1,
+                };
+                self.click_streak = Some((now, doc_pt, clicks));
                 if let Some(hit) =
                     crate::layout::hit_test::point_to_hit_scrolled(root, doc_pt, scroll, button)
                 {
-                    let (used, all_node) = user_select_context(root, hit.node_id, hit.local_offset)
-                        .unwrap_or((UserSelect::Text, None));
+                    let (used, all_node, contain) = user_select_context(root, hit.node_id, hit.local_offset)
+                        .unwrap_or((UserSelect::Text, None, None));
                     if used == UserSelect::None {
                         self.mouse_down = false;
                         return false;
                     }
-                    let selection_only =
-                        self.read_only && !is_in_contenteditable_by_id(root, hit.node_id);
+                    if !shift {
+                        // Selections are single-box, so only a `contain` range in the
+                        // hit's own text can bound the drag.
+                        self.selection_contain = contain.and_then(|node| {
+                            let (owner, start, end) = node_selection_range(root, node);
+                            (owner == hit.node_id).then_some((node.node_id, owner, start, end))
+                        });
+                    }
+                    let selection_only = self.read_only && !self.is_editable(root, hit.node_id);
                     if let Some(all_node) = all_node {
                         self.select_entire_node(root, all_node);
                         self.selection_only = selection_only;
@@ -1349,6 +1576,15 @@ impl Editor {
                         self.caret_local = hit.local_offset;
                         self.sel_start = self.sel_anchor.min(hit.local_offset);
                         self.sel_end = self.sel_anchor.max(hit.local_offset);
+                    } else if let Some((unit, (start, end))) = SelectionUnit::for_clicks(clicks)
+                        .and_then(|unit| {
+                            self.unit_range(root, unit, hit.node_id, hit.local_offset, Some(doc_pt.1))
+                                .map(|range| (unit, range))
+                        })
+                    {
+                        self.set_caret_from_hit(hit.node_id, start, false);
+                        self.set_caret_from_hit(hit.node_id, end, true);
+                        self.drag_unit = Some((unit, hit.node_id, start, end));
                     } else {
                         self.set_caret_from_hit(hit.node_id, hit.local_offset, false);
                     }
@@ -1358,18 +1594,57 @@ impl Editor {
             }
             HtmlEventType::MouseMove => {
                 if self.mouse_down {
+                    // A press that turned into a drag is not a click.
+                    if self.click_streak.is_some_and(|(_, point, _)|
+                        (point.0 - doc_pt.0).abs() > 4.0 || (point.1 - doc_pt.1).abs() > 4.0)
+                    {
+                        self.click_streak = None;
+                    }
                     if let Some(hit) =
                         crate::layout::hit_test::point_to_hit_scrolled(root, doc_pt, scroll, button)
                     {
-                        let (used, all_node) =
+                        if let Some((owner, offset)) =
+                            self.contain_drag_point(root, hit.node_id, hit.local_offset, doc_pt)
+                        {
+                            self.caret_box = Some(owner);
+                            self.caret_local = offset;
+                            self.sel_start = self.sel_anchor.min(offset);
+                            self.sel_end = self.sel_anchor.max(offset);
+                            self.caret_visible = true;
+                            return true;
+                        }
+                        let (used, all_node, _) =
                             user_select_context(root, hit.node_id, hit.local_offset)
-                                .unwrap_or((UserSelect::Text, None));
+                                .unwrap_or((UserSelect::Text, None, None));
                         if used == UserSelect::None {
                             return false;
                         }
                         if let Some(all_node) = all_node {
                             self.select_entire_node(root, all_node);
                             return true;
+                        }
+                        if let Some((unit, owner, start, end)) = self.drag_unit
+                            .filter(|unit| unit.1 == hit.node_id)
+                        {
+                            // A multi-click drag grows by whole units from the
+                            // unit first selected, in the drag's direction.
+                            if let Some((lo, hi)) =
+                                self.unit_range(root, unit, owner, hit.local_offset, Some(doc_pt.1))
+                            {
+                                let (anchor, focus) = if lo < start {
+                                    (end, lo)
+                                } else {
+                                    (start, hi.max(end))
+                                };
+                                self.selection_anchor_box = Some(owner);
+                                self.caret_box = Some(owner);
+                                self.sel_anchor = anchor;
+                                self.caret_local = focus;
+                                self.sel_start = anchor.min(focus);
+                                self.sel_end = anchor.max(focus);
+                                self.caret_visible = true;
+                                return true;
+                            }
                         }
                         if self.caret_box.is_some() {
                             self.caret_box = Some(hit.node_id);
@@ -1425,12 +1700,10 @@ impl Editor {
             return false;
         }
         if self.read_only {
-            // Allow editing inside contenteditable="true" elements even when the document is read-only.
-            // The caret_box may be a child text node, so we walk the tree from root to check ancestry.
+            // A caret in a descendant inherits its editing permission.
             let is_editable = self
                 .caret_box
-                .map(|id| is_in_contenteditable_by_id(root, id))
-                .unwrap_or(false);
+                .is_some_and(|id| self.is_editable(root, id));
             if !is_editable && !selecting_with_keyboard {
                 return false;
             }
@@ -1792,7 +2065,7 @@ impl Editor {
             None => return,
         };
         if let Some(b) = find_box_mut(root, caret_nid) {
-            let current = match b.style.margin_left {
+            let current = match b.style.spacing.margin_left {
                 CssLength::Px(v) => v,
                 _ => 0.0,
             };
@@ -1814,7 +2087,7 @@ impl Editor {
             None => return,
         };
         if let Some(b) = find_box_mut(root, caret_nid) {
-            let current = match b.style.margin_left {
+            let current = match b.style.spacing.margin_left {
                 CssLength::Px(v) => v,
                 _ => 0.0,
             };
@@ -1997,7 +2270,7 @@ fn find_node_offset_mut(
             return Err(offset - node.text.len());
         }
     }
-    if matches!(node.style.display, Display::None) {
+    if matches!(node.style.box_.display, Display::None) {
         return Err(offset);
     }
     if node.tag == "br" {
@@ -2013,7 +2286,7 @@ fn find_node_offset_mut(
     }
 
     for child in &mut node.children {
-        if matches!(child.style.position, Position::Absolute | Position::Fixed) {
+        if matches!(child.style.box_.position, Position::Absolute | Position::Fixed) {
             continue;
         }
         match find_node_offset_mut(child, offset) {
@@ -2027,6 +2300,10 @@ fn find_node_offset_mut(
 /// `contenteditable="true"`.  Used to allow key events inside contenteditable
 /// elements when the document-level editor is otherwise read-only.
 pub fn is_in_contenteditable_by_id(node: &WebCore, target_id: u32) -> bool {
+    editable_in_document_tree(node, target_id, false)
+}
+
+fn editable_in_document_tree(node: &WebCore, target_id: u32, document_default: bool) -> bool {
     fn walk(node: &WebCore, target: u32, inherited: bool) -> Option<bool> {
         let editable = crate::html::forms::content_editable_override(&node.attributes).unwrap_or(inherited);
         if node.node_id == target {
@@ -2039,7 +2316,7 @@ pub fn is_in_contenteditable_by_id(node: &WebCore, target_id: u32) -> bool {
         }
         None
     }
-    walk(node, target_id, false).unwrap_or(false)
+    walk(node, target_id, document_default).unwrap_or(false)
 }
 
 /// Like `find_node_offset_mut` but uses strict `<` for text nodes so that a
@@ -2060,7 +2337,7 @@ fn find_node_offset_after_br(
             return Err(offset - node.text.len());
         }
     }
-    if matches!(node.style.display, Display::None) {
+    if matches!(node.style.box_.display, Display::None) {
         return Err(offset);
     }
     if node.tag == "br" {
@@ -2076,7 +2353,7 @@ fn find_node_offset_after_br(
     }
 
     for child in &mut node.children {
-        if matches!(child.style.position, Position::Absolute | Position::Fixed) {
+        if matches!(child.style.box_.position, Position::Absolute | Position::Fixed) {
             continue;
         }
         match find_node_offset_after_br(child, offset) {
@@ -2116,7 +2393,7 @@ fn delete_flat_range(node: &mut WebCore, pos: &mut usize, start: usize, end: usi
         return;
     }
 
-    if matches!(node.style.display, Display::None) || node.tag == "br" {
+    if matches!(node.style.box_.display, Display::None) || node.tag == "br" {
         return;
     }
 
@@ -2137,7 +2414,7 @@ fn delete_flat_range(node: &mut WebCore, pos: &mut usize, start: usize, end: usi
         if *pos >= end {
             break;
         }
-        if matches!(child.style.position, Position::Absolute | Position::Fixed) {
+        if matches!(child.style.box_.position, Position::Absolute | Position::Fixed) {
             continue;
         }
         delete_flat_range(child, pos, start, end);

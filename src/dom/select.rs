@@ -119,7 +119,7 @@ impl Document {
             .ok()
             .filter(|i| *i < options.len())
             .map(|i| options[i]);
-        if let Some(sel) = self.find_webcore_mut(select) {
+        if let Some(sel) = self.find_webcore_for_layout_mut(select) {
             crate::html::forms::for_each_option_mut(sel, &mut |option, _| {
                 option.selectedness = Some(option.node_id) == chosen;
                 option.dirty_selectedness = true;
@@ -243,7 +243,7 @@ impl Document {
         let change = (!self.style_dirty && self.viewport_w > 0.0).then(||
             crate::css::capture_native_state_change_with_targets(
                 self, crate::css::NativeSelectorState::Value, &[id]));
-        if let Some(node) = self.find_webcore_mut(id) {
+        if let Some(node) = self.find_webcore_for_layout_mut(id) {
             node.value_state = Some(value.to_string());
             node.dirty_value = true;
             node.layout.layout_dirty = true;

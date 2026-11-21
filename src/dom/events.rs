@@ -10,6 +10,7 @@
 
 use crate::dom::arena::{DomArena, NodeId};
 use std::collections::HashMap;
+use std::sync::Arc;
 
 // ─── Event Phase ────────────────────────────────────────────────────────────
 
@@ -19,6 +20,17 @@ pub enum EventPhase {
     Capture,
     Target,
     Bubble,
+}
+
+/// One target-first path entry for an event in a closed SVG use shadow tree.
+#[derive(Clone, Debug)]
+pub(crate) struct SvgUseEventRouteEntry {
+    pub id: u32,
+    pub source: Option<u32>,
+    pub host: Option<u32>,
+    pub target: u32,
+    pub hidden: usize,
+    pub related: u32,
 }
 
 // ─── Event ──────────────────────────────────────────────────────────────────
@@ -67,6 +79,8 @@ pub struct DomEvent {
     /// `Event.composedPath()` — the propagation path, target-first. Filled by
     /// dispatch; empty before and after.
     pub composed_path: Vec<u32>,
+    pub(crate) svg_use_route: Option<Arc<[SvgUseEventRouteEntry]>>,
+    pub(crate) touch: Option<Arc<crate::types::input_touch::TouchEventData>>,
 
     /// `ToggleEvent.oldState` / `.newState` (HTML §6.12) — `"open"` or
     /// `"closed"`. Empty for every other event type, like the mouse and
@@ -74,6 +88,11 @@ pub struct DomEvent {
     /// them rather than splitting into one type per interface.
     pub old_state: String,
     pub new_state: String,
+    /// `MediaQueryListEvent.media` / `.matches` (cssom-view-1 §4.2).
+    pub media: String,
+    pub matches: bool,
+    /// `ContentVisibilityAutoStateChangeEvent.skipped` (css-contain-2 §4.1).
+    pub skipped: bool,
     /// HashChangeEvent URL payload.
     pub old_url: String,
     pub new_url: String,
@@ -92,6 +111,8 @@ pub struct DomEvent {
     ui_detail: i32,
     /// `MouseEvent.buttons` bitmask: 1 left, 2 right, 4 middle.
     buttons: u8,
+    /// Physical mouse identity supplied by the native pointer input route.
+    pub(crate) mouse_pointer_id: Option<std::num::NonZeroU32>,
     /// `MouseEvent.screenX/Y`.
     screen_x: f32,
     screen_y: f32,
@@ -142,10 +163,12 @@ pub fn event_defaults(event_type: &str) -> (bool, bool, bool) {
         | "pointerover" | "pointerout" | "keydown" | "keyup" | "keypress" | "beforeinput"
         | "compositionstart" | "compositionupdate" | "compositionend" | "cut" | "copy"
         | "paste" | "dragstart" | "drag" | "dragenter" | "dragover" | "dragleave" | "drop"
-        | "submit" | "reset" | "beforetoggle" => (true, true, true),
+        | "submit" | "reset" | "beforetoggle"
+        | "touchstart" | "touchmove" | "touchend" => (true, true, true),
         // Bubble, not cancelable.
         "input" | "change" | "select" | "focusin" | "focusout" | "dragend" | "scrollend"
-        | "pointercancel" | "formdata" | "slotchange" => (true, false, true),
+        | "pointercancel" | "gotpointercapture" | "lostpointercapture"
+        | "formdata" | "slotchange" | "touchcancel" => (true, false, true),
         // Fire on the target only, not cancelable.
         "load" | "unload" | "error" | "abort" | "focus" | "blur" | "mouseenter" | "mouseleave"
         | "pointerenter" | "pointerleave" | "scroll" | "resize" | "toggle"
@@ -173,6 +196,10 @@ pub fn event_defaults(event_type: &str) -> (bool, bool, bool) {
 }
 
 impl DomEvent {
+    pub(crate) fn touch_data(&self) -> Option<&crate::types::input_touch::TouchEventData> {
+        self.touch.as_deref()
+    }
+
     /// An event the USER AGENT fires: flags come from the per-type table and
     /// `isTrusted` is true. For a script-constructed event use
     /// [`DomEvent::new_script`] or [`DomEvent::new_with_flags`] — those default
@@ -204,8 +231,13 @@ impl DomEvent {
             is_trusted: true,
             time_stamp: time_origin_elapsed_ms(),
             composed_path: Vec::new(),
+            svg_use_route: None,
+            touch: None,
             old_state: String::new(),
             new_state: String::new(),
+            media: String::new(),
+            matches: false,
+            skipped: false,
             old_url: String::new(),
             new_url: String::new(),
             command: String::new(),
@@ -217,6 +249,7 @@ impl DomEvent {
             detail: String::new(),
             ui_detail: 0,
             buttons: 0,
+            mouse_pointer_id: None,
             screen_x: 0.0,
             screen_y: 0.0,
             scroll_x: 0.0,
@@ -415,6 +448,7 @@ struct ListenerEntry {
     /// after dispatch — a listener cannot be removed mid-dispatch without
     /// disturbing the iteration the spec defines over a SNAPSHOT.
     removed: std::cell::Cell<bool>,
+    invoked_svg_instances: std::cell::RefCell<Option<Box<std::collections::HashSet<u32>>>>,
 }
 
 // ─── Event Target Map ───────────────────────────────────────────────────────
@@ -516,6 +550,7 @@ impl EventTargetMap {
                 handler: std::cell::RefCell::new(handler),
                 options,
                 removed: std::cell::Cell::new(false),
+                invoked_svg_instances: Default::default(),
             });
         id
     }
@@ -587,6 +622,14 @@ impl EventTargetMap {
             .collect();
         v.sort();
         v
+    }
+
+    /// Whether a live SVG timing event can be observed by a listener.
+    pub(crate) fn has_svg_timing_listener(&self) -> bool {
+        self.listeners.values().flatten().any(|listener| {
+            !listener.removed.get()
+                && matches!(listener.event_type.as_str(), "beginEvent" | "repeatEvent" | "endEvent")
+        })
     }
 
     /// Check if any listeners are registered.
@@ -729,6 +772,28 @@ impl EventTargetMap {
         self.dispatch_with_path_retargeting(event, path, doc)
     }
 
+    pub(crate) fn dispatch_svg_use_route(
+        &self,
+        event: &mut DomEvent,
+        doc: &mut crate::types::Document,
+    ) -> bool {
+        let Some(route) = event.svg_use_route.clone() else { return false };
+        let Some(outer) = route.last() else { return false };
+        // Internal host mirroring includes events whose entire path is inside
+        // the closed shadow tree. It never adds a public path entry.
+        if let Some(observers) = self.listeners.get(&SVG_USE_SHADOW_EVENT_OBSERVER) {
+            for observer in observers.iter().filter(|observer| !observer.removed.get()) {
+                (observer.handler.borrow_mut())(event, doc);
+            }
+        }
+        let ids: Vec<_> = route.iter().rev().map(|entry| entry.id).collect();
+        let handled = self.dispatch_with_path(event, &ids, doc);
+        event.target = outer.target;
+        event.related_target = outer.related;
+        event.composed_path.clear();
+        handled
+    }
+
     /// Dispatch along a root-to-target path the caller already collected.
     pub fn dispatch_path(
         &self,
@@ -826,11 +891,16 @@ impl EventTargetMap {
         // Only if the event bubbles. `load`, `focus` and `mouseenter` do not,
         // and running this phase for them called listeners a browser never
         // would.
-        if event.bubbles {
+        if event.bubbles || event.svg_use_route.is_some() {
             event.phase = EventPhase::Bubble;
             let ancestor_count = path_root_to_target.len().saturating_sub(1);
             for i in (0..ancestor_count).rev() {
                 let node_id = path_root_to_target[i];
+                if !event.bubbles && !event.svg_use_route.as_ref().is_some_and(|route| {
+                    route.iter().any(|entry| entry.id == node_id && entry.target == node_id)
+                }) {
+                    continue;
+                }
                 event.current_target = node_id;
                 if self.fire_listeners(node_id, event, Some(false), doc, retarget) {
                     any_handled = true;
@@ -859,10 +929,27 @@ impl EventTargetMap {
         retarget: &std::collections::HashMap<u32, u32>,
     ) -> bool {
         // What this listener is allowed to see as `event.target`.
-        if let Some(seen) = retarget.get(&node_id) {
-            event.target = *seen;
-        }
-        let entries = match self.listeners.get(&node_id) {
+        let listener_node = if let Some(route) = &event.svg_use_route {
+            let Some(entry) = route.iter().find(|entry| entry.id == node_id) else { return false };
+            let Some(source) = entry.source else { return false };
+            if !self.listeners.contains_key(&source) { return false; }
+            event.target = entry.target;
+            event.related_target = entry.related;
+            event.phase = if node_id == entry.target { EventPhase::Target } else if capture_phase == Some(true) {
+                EventPhase::Capture
+            } else {
+                EventPhase::Bubble
+            };
+            event.composed_path.clear();
+            event.composed_path.extend(route[entry.hidden..].iter().map(|entry| entry.id));
+            source
+        } else {
+            if let Some(seen) = retarget.get(&node_id) {
+                event.target = *seen;
+            }
+            node_id
+        };
+        let entries = match self.listeners.get(&listener_node) {
             Some(e) => e,
             None => return false,
         };
@@ -883,7 +970,11 @@ impl EventTargetMap {
             // same event type re-enters here, and the spec has already removed
             // the listener by then.
             if entry.options.once {
-                entry.removed.set(true);
+                if listener_node == node_id {
+                    entry.removed.set(true);
+                } else if !entry.invoked_svg_instances.borrow_mut().get_or_insert_with(Default::default).insert(node_id) {
+                    continue;
+                }
             }
             if entry.options.passive {
                 // A passive listener may not cancel the event. Rather than
@@ -959,6 +1050,52 @@ pub fn is_document_target(id: u32) -> bool {
 /// this. Without it those 18 handler names resolved and could be set, and
 /// nothing ever fired them.
 pub const WINDOW_TARGET: u32 = u32::MAX;
+
+/// `window.visualViewport` (cssom-view-1 §12), an EventTarget but not a node.
+/// Sits between the shadow-root ids and the `MediaQueryList` range.
+pub const VISUAL_VIEWPORT_TARGET: u32 = u32::MAX - 1_000_000;
+
+/// Is this the `VisualViewport` target rather than a node?
+pub fn is_visual_viewport_target(id: u32) -> bool {
+    id == VISUAL_VIEWPORT_TARGET
+}
+
+/// `MediaQueryList` objects are EventTargets but not nodes: each live list
+/// gets an id from this range, allocated downward below the shadow-root ids
+/// (`dom::arena::is_shadow_node_id`), while element ids count up.
+pub const MEDIA_QUERY_LIST_TARGET_FIRST: u32 = u32::MAX - 1_000_001;
+pub const MEDIA_QUERY_LIST_TARGET_LAST: u32 = MEDIA_QUERY_LIST_TARGET_FIRST - (1 << 20);
+
+/// Is this a `MediaQueryList` target rather than a node?
+pub fn is_media_query_list_target(id: u32) -> bool {
+    (MEDIA_QUERY_LIST_TARGET_LAST..=MEDIA_QUERY_LIST_TARGET_FIRST).contains(&id)
+}
+
+/// View transition pseudo-elements (css-view-transitions-1 §3.2) are not
+/// nodes, but the animations on them are engine animation states keyed by
+/// a target id: each pseudo-element of the active transition gets one from
+/// this range, allocated downward below the `MediaQueryList` range
+/// (`css::view_transition::pseudo_id`).
+pub const VIEW_TRANSITION_PSEUDO_FIRST: u32 = MEDIA_QUERY_LIST_TARGET_LAST - 1;
+pub const VIEW_TRANSITION_PSEUDO_LAST: u32 = VIEW_TRANSITION_PSEUDO_FIRST - (1 << 20);
+
+pub(crate) const SVG_USE_SHADOW_EVENT_OBSERVER: u32 = VIEW_TRANSITION_PSEUDO_LAST - 1;
+
+pub(crate) const SCOPED_VIEW_TRANSITION_PSEUDO_FIRST: u32 = VIEW_TRANSITION_PSEUDO_LAST - 2;
+pub(crate) const SCOPED_VIEW_TRANSITION_PSEUDO_LAST: u32 = SCOPED_VIEW_TRANSITION_PSEUDO_FIRST - (1 << 24) + 1;
+
+pub(crate) fn is_document_view_transition_pseudo(id: u32) -> bool {
+    (VIEW_TRANSITION_PSEUDO_LAST..=VIEW_TRANSITION_PSEUDO_FIRST).contains(&id)
+}
+
+pub(crate) fn is_scoped_view_transition_pseudo(id: u32) -> bool {
+    (SCOPED_VIEW_TRANSITION_PSEUDO_LAST..=SCOPED_VIEW_TRANSITION_PSEUDO_FIRST).contains(&id)
+}
+
+/// Is this a view transition pseudo-element rather than a node?
+pub fn is_view_transition_pseudo(id: u32) -> bool {
+    is_document_view_transition_pseudo(id) || is_scoped_view_transition_pseudo(id)
+}
 
 /// Is this the `Window` target rather than a node?
 pub fn is_window_target(id: u32) -> bool {

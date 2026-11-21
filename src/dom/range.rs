@@ -137,7 +137,7 @@ impl Document {
     }
 
     /// The root of `id`'s tree — the topmost node reachable by parents.
-    fn tree_root(&self, id: u32) -> u32 {
+    pub(crate) fn tree_root(&self, id: u32) -> u32 {
         let mut cur = id;
         loop {
             let parent = self.parent_node(cur);
@@ -152,7 +152,7 @@ impl Document {
     ///
     /// `None` when the two are in different trees, which is the
     /// `WrongDocumentError` the comparing members throw.
-    fn compare_points(&self, a: u32, a_off: usize, b: u32, b_off: usize) -> Option<Ordering> {
+    pub(crate) fn compare_points(&self, a: u32, a_off: usize, b: u32, b_off: usize) -> Option<Ordering> {
         if a == b {
             return Some(a_off.cmp(&b_off));
         }
@@ -541,6 +541,28 @@ impl Document {
                     && self.is_contained(*n, s)
             })
             .collect()
+    }
+
+    /// Selected portions of the authored text nodes, in tree order.
+    pub(crate) fn range_text_parts(&self, range: &RangeState) -> Vec<(u32, std::ops::Range<usize>)> {
+        let first = range.start_container;
+        let last = range.end_container;
+        if first == last && self.node_type(first) == 3 {
+            let offsets = range.start_offset..range.end_offset;
+            return if offsets.is_empty() { Vec::new() } else { vec![(first, offsets)] };
+        }
+
+        let mut parts = Vec::new();
+        if self.node_type(first) == 3 {
+            parts.push((first, range.start_offset..self.character_data_length(first)));
+        }
+        parts.extend(self.contained_text_nodes(range).into_iter().map(|node|
+            (node, 0..self.character_data_length(node))));
+        if self.node_type(last) == 3 {
+            parts.push((last, 0..range.end_offset));
+        }
+        parts.retain(|(_, offsets)| !offsets.is_empty());
+        parts
     }
 
     /// Every node between the boundary points, in tree order.

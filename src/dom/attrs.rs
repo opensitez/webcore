@@ -22,7 +22,18 @@
 /// uses so existing call sites read unchanged.
 #[derive(Clone, Default)]
 pub struct AttrMap {
-    entries: Option<std::sync::Arc<Vec<(String, String)>>>,
+    entries: Option<std::sync::Arc<Entries>>,
+}
+
+/// The shared attribute list and what is derived from it; every write goes
+/// through `AttrMap::entries_mut`, which drops the derived part.
+#[derive(Clone, Default)]
+struct Entries {
+    list: Vec<(String, String)>,
+    class_atoms: std::sync::OnceLock<Box<[crate::css::atoms::Atom]>>,
+    /// Present only in a synchronous SVG class cascade. Preserve absence
+    /// separately from an authored empty class.
+    svg_authored_class: Option<Box<Option<String>>>,
 }
 
 impl PartialEq for AttrMap {
@@ -43,17 +54,57 @@ impl std::fmt::Debug for AttrMap {
 }
 
 impl AttrMap {
+    pub(crate) fn enter_svg_class(&mut self, sampled: &str) {
+        if self.get("class").is_some_and(|authored| authored == sampled) { return; }
+        let previous = self.insert("class", sampled);
+        let entries = std::sync::Arc::make_mut(self.entries.as_mut().unwrap());
+        debug_assert!(entries.svg_authored_class.is_none());
+        entries.svg_authored_class = Some(Box::new(previous));
+    }
+
+    pub(crate) fn leave_svg_class(&mut self) {
+        let Some(entries) = self.entries.as_mut().filter(|entries| entries.svg_authored_class.is_some()) else { return; };
+        let previous = std::sync::Arc::make_mut(entries).svg_authored_class.take().unwrap();
+        if let Some(previous) = *previous {
+            self.insert("class", previous);
+        } else {
+            self.remove("class");
+        }
+    }
+
+    pub(crate) fn clone_authored(&self) -> Self {
+        let mut authored = self.clone();
+        authored.leave_svg_class();
+        authored
+    }
+
+    pub(crate) fn authored_attribute(&self, name: &str) -> Option<&String> {
+        if name == "class" && let Some(before) = self.entries.as_deref().and_then(|entries| entries.svg_authored_class.as_ref()) {
+            return before.as_ref().as_ref();
+        }
+        self.get(name)
+    }
+
     pub fn new() -> Self {
         Self::default()
     }
 
     fn entries(&self) -> &[(String, String)] {
-        self.entries.as_deref().map_or(&[], Vec::as_slice)
+        self.entries.as_deref().map_or(&[], |entries| entries.list.as_slice())
     }
 
     fn entries_mut(&mut self) -> &mut Vec<(String, String)> {
-        std::sync::Arc::make_mut(self.entries.get_or_insert_with(||
-            std::sync::Arc::new(Vec::new())))
+        let entries = std::sync::Arc::make_mut(self.entries.get_or_insert_with(Default::default));
+        entries.class_atoms = Default::default();
+        &mut entries.list
+    }
+
+    /// The `class` attribute's tokens as atoms, derived once per attribute list.
+    pub(crate) fn class_atoms(&self) -> &[crate::css::atoms::Atom] {
+        let Some(entries) = self.entries.as_deref() else { return &[] };
+        entries.class_atoms.get_or_init(|| entries.list.iter().find(|(name, _)| name == "class")
+            .map(|(_, value)| value.split_ascii_whitespace().map(crate::css::atoms::intern).collect())
+            .unwrap_or_default())
     }
 
     #[inline]
@@ -192,7 +243,7 @@ impl From<std::collections::HashMap<String, String>> for AttrMap {
         // Only reachable from callers that never had an order to lose.
         let mut v: Vec<(String, String)> = m.into_iter().collect();
         v.sort_by(|a, b| a.0.cmp(&b.0));
-        AttrMap { entries: (!v.is_empty()).then(|| std::sync::Arc::new(v)) }
+        AttrMap { entries: (!v.is_empty()).then(|| std::sync::Arc::new(Entries { list: v, ..Default::default() })) }
     }
 }
 

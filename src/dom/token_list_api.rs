@@ -30,6 +30,10 @@ impl Document {
         }
     }
 
+    pub(crate) fn blocking_tokens_mut(&mut self, id: u32) -> TokenListMut<'_> {
+        TokenListMut { doc: self, id, attr: "blocking" }
+    }
+
     /// `relList` on `<a>`, `<area>`, `<link>` and `<form>`.
     pub fn rel_list(&self, id: u32) -> TokenList<'_> {
         TokenList {

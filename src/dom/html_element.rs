@@ -50,6 +50,11 @@ impl Document {
     /// The same shape as `is_actually_disabled`, and for the same reason: the
     /// attribute sits on an ancestor and the question is asked of the
     /// descendant.
+    fn starts_interactivity_inert(&self, id: u32) -> bool {
+        let inert = |id: u32| self.find_webcore(id).is_some_and(|node| node.style.text.interactivity_inert);
+        inert(id) && !inert(self.parent_node(id))
+    }
+
     pub fn is_inert(&self, id: u32) -> bool {
         if self
             .active_modal_dialog()
@@ -60,7 +65,10 @@ impl Document {
         let mut cur = id;
         // The document event target has no element attributes or modal boundary.
         while cur != 0 && !crate::dom::events::is_document_target(cur) {
-            if self.has_attribute(cur, "inert") {
+            // css-ui-4 §6.1: `interactivity: inert` makes the element and its
+            // descendants inert. Only where it starts counts: an inherited
+            // value must not reach past a modal dialog's boundary.
+            if self.has_attribute(cur, "inert") || self.starts_interactivity_inert(cur) {
                 return true;
             }
             // A modal escapes ancestor inertness, but not its own inert attribute.

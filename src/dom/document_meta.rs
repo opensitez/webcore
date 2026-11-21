@@ -80,13 +80,23 @@ impl Document {
         "complete"
     }
 
-    /// `document.visibilityState` and `document.hidden`. No page-visibility
-    /// machinery exists, and a document nobody has hidden is visible.
+    /// `document.visibilityState` and `document.hidden`.
     pub fn visibility_state(&self) -> &'static str {
-        "visible"
+        if self.document_hidden { "hidden" } else { "visible" }
     }
+
     pub fn document_hidden(&self) -> bool {
-        false
+        self.document_hidden
+    }
+
+    /// Update the document for a host visibility change and fire the DOM event
+    /// once for each actual state change. The host schedules the view transition
+    /// step after listeners have run.
+    pub fn set_document_visibility(&mut self, hidden: bool) {
+        if self.document_hidden == hidden { return; }
+        self.document_hidden = hidden;
+        let mut event = crate::dom::events::DomEvent::new("visibilitychange", self.document_node());
+        self.dispatch_dom_event(&mut event);
     }
 
     /// `document.referrer` — empty with no navigation history to draw on.

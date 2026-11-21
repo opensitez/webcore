@@ -4,6 +4,17 @@
 //! blocks. The state lives on `Document`; this is the behaviour over it.
 
 use crate::types::Document;
+use crate::svg::instance::SvgUseHit;
+
+/// A native input hit. The public DOM target hides any SVG use instance.
+pub(crate) struct PointerHit {
+    pub(crate) target: u32,
+    pub(crate) svg_use: Option<SvgUseHit>,
+}
+
+impl PointerHit {
+    pub(crate) fn element(target: u32) -> Self { Self { target, svg_use: None } }
+}
 
 #[cfg(test)]
 thread_local! {
@@ -31,6 +42,17 @@ pub(crate) fn pointer_hit_samples() -> usize {
 //
 // `beforetoggle` is CANCELABLE and honoured: `preventDefault()` in it stops the
 // popover opening (measured — `:popover-open` stays false afterwards).
+
+/// The list item whose `::marker` box is `id`.
+fn marker_owner(root: &crate::types::WebCore, id: u32) -> Option<u32> {
+    let mut stack = vec![root];
+    while let Some(node) = stack.pop() {
+        let children = node.effective_children();
+        if children.iter().any(|child| child.node_id == id && child.tag == "::marker") { return Some(node.node_id); }
+        stack.extend(children.iter());
+    }
+    None
+}
 
 impl Document {
     #[cfg(test)]
@@ -75,8 +97,28 @@ impl Document {
         point: (f32, f32),
         button: u8,
     ) -> Option<u32> {
+        self.resolve_pointer_hit(point, button, false).map(|hit| hit.target)
+    }
+
+    pub(crate) fn pointer_hit_with_instance(
+        &self,
+        point: (f32, f32),
+        button: u8,
+    ) -> Option<PointerHit> {
+        self.resolve_pointer_hit(point, button, true)
+    }
+
+    fn resolve_pointer_hit(
+        &self,
+        point: (f32, f32),
+        button: u8,
+        retain_svg_instance: bool,
+    ) -> Option<PointerHit> {
         #[cfg(test)]
         POINTER_HIT_SAMPLES.with(|count| count.set(count.get() + 1));
+        // css-view-transitions-1 §4.2 and §7.1.1: target the document element
+        // while rendering is suppressed or when the transition layer is hit.
+        if let Some(root) = self.view_transition_hit(point, button) { return Some(PointerHit::element(root)); }
         let _profile = crate::profile::span(crate::profile::Phase::InputHitTest);
         let context = {
             let _profile = crate::profile::span(crate::profile::Phase::InputHitContext);
@@ -92,8 +134,19 @@ impl Document {
                 Some(&context),
             )?
         };
+        // SVG content is one replaced box to layout; its shapes are the
+        // targets inside it (SVG 2 §8.1).
+        let hit = self.svg_descendant_at(target, (point.0 - self.scroll_x, point.1 - self.scroll_y),
+            retain_svg_instance).unwrap_or_else(|| PointerHit::element(target));
+        // A `::marker` box is no event target: a hit on it targets its list
+        // item, as in Chrome 157 (clicking an outside marker hits the `<li>`).
+        let hit = if crate::dom::arena::is_shadow_node_id(hit.target)
+            && let Some(owner) = marker_owner(&self.root, hit.target)
+        {
+            PointerHit::element(owner)
+        } else { hit };
         let _profile = crate::profile::span(crate::profile::Phase::InputInertFilter);
-        (!self.is_inert(target)).then_some(target)
+        (!self.is_inert(hit.target)).then_some(hit)
     }
 
     #[cfg(test)]
@@ -111,10 +164,16 @@ impl Document {
         }
         self.top_layer.retain(|n| *n != id);
         self.top_layer.push(id);
-        if let Some(node) = self.find_webcore_mut(id) {
+        if let Some(node) = self.find_webcore_for_layout_mut(id) {
             node.top_layer_kind = Some(kind);
             node.layout.layout_dirty = true;
             node.cascade_dirty = true;
+            // `:popover-open`/`:modal`/`:fullscreen` match from this state
+            // (`matching::subject_state_mask`), so the next update must
+            // restyle like an attribute change does (WPT css-contain
+            // `content-visibility-with-popover-top-layer-*` references:
+            // `showPopover()` with no attribute change).
+            self.style_dirty = true;
         }
     }
 
@@ -124,11 +183,99 @@ impl Document {
             return;
         }
         self.top_layer.retain(|n| *n != id);
-        if let Some(node) = self.find_webcore_mut(id) {
+        if let Some(node) = self.find_webcore_for_layout_mut(id) {
             node.top_layer_kind = None;
             node.layout.layout_dirty = true;
             node.cascade_dirty = true;
+            self.style_dirty = true;
         }
+    }
+
+    /// HTML "request an element to be removed from the top layer": the
+    /// element stays in the top layer, pending removal, with the UA's
+    /// `overlay: auto !important` withdrawn, so an `overlay … allow-discrete`
+    /// transition can keep it rendered there (css-position-4 §3.4).
+    /// `process_top_layer_removals` removes it once `overlay` is `none` or it
+    /// is not rendered.
+    ///
+    /// ⛔ Pending only when an `overlay` transition can exist: the element's
+    /// style selects `overlay` (`all` does not) with `allow-discrete` and a
+    /// positive combined duration, or — because a class added in the same
+    /// task is not restyled yet (WPT `overlay-transition-dialog`) — some
+    /// author rule or the `style` attribute names `overlay` in a
+    /// `transition` declaration. Without one `overlay` is `none` at the next
+    /// update anyway, and removing at once keeps every other caller (and
+    /// `top_layer_nodes()` right after the call) exactly as before.
+    pub(crate) fn request_top_layer_removal(&mut self, id: u32) {
+        let closing = match self.find_webcore(id).and_then(|node| node.top_layer_kind) {
+            Some(crate::types::TopLayerKind::ModalDialog) => crate::types::TopLayerKind::ClosingModalDialog,
+            Some(crate::types::TopLayerKind::Popover) => crate::types::TopLayerKind::ClosingPopover,
+            _ => return self.remove_from_top_layer(id),
+        };
+        let transitions_overlay = self.find_webcore(id).is_some_and(|node|
+            node.style.rare().transitions.iter().any(|tr| tr.allow_discrete
+                && tr.property != "all"
+                && crate::types::animation_helpers::transition_property_matches(&tr.property, "overlay")
+                && tr.duration_ms.max(0.0) + tr.delay_ms > 0.0));
+        let names_overlay = |name: &str, value: &str| name.starts_with("transition")
+            && value.to_ascii_lowercase().contains("overlay");
+        let transitions_overlay = transitions_overlay
+            || self.get_attribute(id, "style").is_some_and(|style| style.to_ascii_lowercase()
+                .split(';').any(|decl| decl.split_once(':').is_some_and(|(n, v)| names_overlay(n.trim(), v))))
+            || self.stylesheet.rules.iter().any(|rule| rule.declarations.iter()
+                .chain(rule.important_declarations.iter()).any(|(n, v)| names_overlay(n, v)));
+        if !transitions_overlay {
+            return self.remove_from_top_layer(id);
+        }
+        if let Some(node) = self.find_webcore_for_layout_mut(id) {
+            node.top_layer_kind = Some(closing);
+            node.layout.layout_dirty = true;
+            node.cascade_dirty = true;
+            self.style_dirty = true;
+        }
+    }
+
+    /// HTML "process top layer removals", run after each frame's animation
+    /// samples: a pending element leaves the top layer once its `overlay`
+    /// is `none` or it is not rendered. Also stamps every top-layer style
+    /// with its 1-based position (`EffectsGroup::top_layer_order`) for paint.
+    pub(crate) fn process_top_layer_removals(&mut self) {
+        let mut remove = Vec::new();
+        for &id in &self.top_layer {
+            let Some(node) = self.find_webcore(id) else { continue; };
+            if !node.top_layer_kind.is_some_and(|kind| kind.is_closing()) { continue; }
+            let samples = self.animation_overrides.get(&id);
+            let sample = |name: &str| samples.and_then(|samples|
+                samples.iter().rev().find(|(property, _)| property == name).map(|(_, value)| value.trim()));
+            let overlay_auto = sample("overlay").is_some_and(|value| value.eq_ignore_ascii_case("auto"));
+            let rendered = match sample("display") {
+                Some(display) => !display.eq_ignore_ascii_case("none"),
+                None => node.style.box_.display != crate::types::Display::None,
+            } && !self.ancestors_hide(id);
+            if !overlay_auto || !rendered { remove.push(id); }
+        }
+        for id in remove { self.remove_from_top_layer(id); }
+        let order: Vec<u32> = self.top_layer.clone();
+        for (index, id) in order.into_iter().enumerate() {
+            let stamp = u16::try_from(index + 1).unwrap_or(u16::MAX);
+            if let Some(node) = self.find_webcore_for_layout_mut(id)
+                && node.style.effects.top_layer_order != stamp
+            {
+                std::sync::Arc::make_mut(&mut node.style).effects.top_layer_order = stamp;
+            }
+        }
+    }
+
+    /// Whether an ancestor of `id` is `display: none`.
+    fn ancestors_hide(&self, id: u32) -> bool {
+        let mut current = self.parent_node(id);
+        while current != 0 {
+            if self.find_webcore(current).is_some_and(|node| node.style.box_.display == crate::types::Display::None) {
+                return true;
+            }
+            current = self.parent_node(current);
+        }
+        false
     }
 
     /// The top layer, bottom-first.
@@ -183,6 +330,9 @@ impl Document {
         if self.popover_open(id) {
             return true;
         }
+        // `showPopover()` has no invoker; `activate_popover_target` records
+        // its button after showing.
+        self.popover_invokers.remove(&id);
         // Cancelable, and honoured.
         if !self.fire_before_toggle(id, "closed", "open") {
             return false;
@@ -206,8 +356,49 @@ impl Document {
         if !self.fire_before_toggle(id, "open", "closed") {
             return false;
         }
-        self.remove_from_top_layer(id);
+        self.request_top_layer_removal(id);
         true
+    }
+
+    /// HTML §6.12.2 popover target attribute activation behavior: a button
+    /// (or a button-like `input`) naming a popover in `popovertarget`
+    /// toggles it, or with `popovertargetaction` shows or hides it. Showing
+    /// records the button as the popover's invoker, its implicit anchor
+    /// (css-anchor-position-1 §2.1; WPT `anchor-scroll-implicit-001/002`).
+    /// A submit button with a form owner submits instead. Returns whether
+    /// `source` is such a button.
+    pub(crate) fn activate_popover_target(&mut self, source: u32) -> bool {
+        let submit = match self.tag_name(source) {
+            Some("button") => self.button_type(source) == "submit",
+            Some("input") => match self.input_type(source).as_str() {
+                "submit" | "image" => true,
+                "button" | "reset" => false,
+                _ => return false,
+            },
+            _ => return false,
+        };
+        if self.is_actually_disabled(source) || self.is_inert(source)
+            || (submit && crate::types::form_owner_id(&self.root, source).is_some()) {
+            return false;
+        }
+        let Some(target) = self.get_attribute(source, "popovertarget")
+            .and_then(|target| self.get_element_by_id(&target)) else { return false };
+        if self.popover(target).is_none() { return false; }
+        let action = self.get_attribute(source, "popovertargetaction").unwrap_or_default().to_ascii_lowercase();
+        if self.popover_open(target) {
+            if action != "show" { self.hide_popover(target); }
+        } else if action != "hide" && self.show_popover(target) && self.popover_open(target) {
+            self.popover_invokers.insert(target, source);
+        }
+        true
+    }
+
+    /// The showing popovers' invokers, as (popover, invoker) pairs.
+    pub(crate) fn showing_popover_invokers(&self) -> Vec<(u32, u32)> {
+        let mut pairs: Vec<(u32, u32)> = self.popover_invokers.iter()
+            .filter(|(popover, _)| self.popover_open(**popover)).map(|(&popover, &invoker)| (popover, invoker)).collect();
+        pairs.sort_unstable();
+        pairs
     }
 
     /// `element.togglePopover(force)` — returns whether it ends up SHOWING.

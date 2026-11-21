@@ -28,29 +28,63 @@ struct ResolvedPropertyContext {
     reference_box: (f32, f32),
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PropertyValueStage { Computed, Resolved }
+
 /// Computed values only: percentages stay unresolved and no DOM/layout is read.
 pub(crate) fn computed_property_value(
     style: &crate::types::ComputedStyle,
     property: &str,
     context: ComputedPropertyContext<'_>,
 ) -> Option<String> {
-    Document::property_value_from_cascade(style, property, context, None)
+    Document::property_value_from_cascade(style, property, context, None, PropertyValueStage::Computed)
 }
 
 impl Document {
+    /// Whether `id` sits below a shadow-tree slot that shows assigned nodes
+    /// (its fallback is not rendered).
+    fn in_hidden_slot_fallback(&self, id: u32) -> bool {
+        let mut current = self.parent_node(id);
+        while current != 0 && !crate::dom::events::is_document_target(current) {
+            if let Some(node) = self.find_webcore(current)
+                && node.tag == "slot"
+                && crate::types::is_slot_showing_assigned_nodes(node)
+            {
+                return true;
+            }
+            current = self.parent_node(current);
+        }
+        false
+    }
+
     fn sampled_computed_style(
         &self,
         id: u32,
     ) -> Option<std::borrow::Cow<'_, crate::types::ComputedStyle>> {
-        let base = self.get_computed_style(id)?;
+        // A slotted node's computed style is its flat-tree style (it
+        // inherits from its slot, css-scoping-1 §3.1; WPT html
+        // `dir-shadow-06`: a `dir=auto` slot's direction reaches the slotted
+        // paragraph). The projected copy holds that style.
+        // An element in a slot's fallback while the slot shows assigned
+        // nodes is outside the flat tree and has no computed style (WPT html
+        // `dir-shadow-39`, Chrome: every property reads "").
+        if self.in_hidden_slot_fallback(id) { return None; }
+        let base = match self.projected_render_copy(id) {
+            Some(copy) => copy.style.as_ref(),
+            None => self.get_computed_style(id)?,
+        };
+        let try_option = base.rare().position_try_chosen.is_some();
         if self.animation_overrides.is_empty() {
-            return Some(std::borrow::Cow::Borrowed(base));
+            if !try_option { return Some(std::borrow::Cow::Borrowed(base)); }
+            let mut style = base.clone();
+            crate::layout::anchor_position::take_chosen_try_values(&mut style);
+            return Some(std::borrow::Cow::Owned(style));
         }
         let mut inherited = Vec::new();
         let mut blocked = base.local_inherited_properties;
         let mut parent = self.parent_element(id);
         while let Some(parent_id) = parent {
-            if let Some(samples) = self.animation_overrides.get(&parent_id) {
+            if let Some(samples) = self.animation_overrides_for(parent_id) {
                 for (property, value) in samples {
                     let mask = crate::css::property_defs::inherited_property_mask(
                         crate::css::properties::resolve(property),
@@ -66,11 +100,13 @@ impl Document {
             }
             parent = self.parent_element(parent_id);
         }
-        let samples = self.animation_overrides.get(&id);
-        if inherited.is_empty() && samples.is_none_or(Vec::is_empty) {
+        let samples = self.animation_overrides_for(id);
+        if inherited.is_empty() && samples.is_none() && !try_option {
             return Some(std::borrow::Cow::Borrowed(base));
         }
         let mut style = base.clone();
+        // The position-try origin sits below animations (css-anchor-position-1 §5.1).
+        crate::layout::anchor_position::take_chosen_try_values(&mut style);
         for (property, value) in inherited {
             crate::css::apply_property(&mut style, property, value);
         }
@@ -96,7 +132,7 @@ impl Document {
         self.sampled_computed_style(id)
             .map(|style| {
                 style
-                    .font_size
+                    .font.font_size
                     .resolve_vp(root, root, root, self.viewport_w, self.viewport_h)
             })
             .unwrap_or(root)
@@ -115,11 +151,15 @@ impl Document {
         self.computed_style_property_current(id, property)
     }
 
-    fn needs_computed_style_update(&self) -> bool {
+    pub(crate) fn needs_computed_style_update(&self) -> bool {
         self.layout_generation == 0
             || self.style_dirty
             || self.hover_changed
             || self.has_dirty_layout()
+            // A scroll moved an anchored box's anchor (§2.5): `layout`
+            // re-places it.
+            || (!self.anchor_scroll_deps.is_empty() && crate::css::anchor::any_live()
+                && !crate::layout::anchor_position::stale_scroll_queries(self, &self.anchor_scroll_deps).is_empty())
     }
 
     /// Flush a dirty document with its owner's font/resource-aware layout engine.
@@ -132,7 +172,7 @@ impl Document {
         }
     }
 
-    fn flush_standalone_computed_style(&mut self) {
+    pub(crate) fn flush_standalone_computed_style(&mut self) {
         if self.needs_computed_style_update() {
             let mut engine = crate::layout::LayoutEngine::new();
             self.update_computed_style(&mut engine);
@@ -148,6 +188,25 @@ impl Document {
         self.computed_style_property_with_style(id, property, &style)
     }
 
+    /// CSS Typed OM §3.1 reads computed values before layout resolves
+    /// percentages, intrinsic sizes, or positioning keywords.
+    pub(crate) fn typed_computed_property_current(&self, id: u32, property: &str) -> Option<String> {
+        let style = self.sampled_computed_style(id)?;
+        if property.starts_with("--") {
+            return style.custom_props.get(property).map(|value| value.trim().to_owned());
+        }
+        let root_font_px = self.root_font_px();
+        let context = ComputedPropertyContext {
+            font_px: style.font_size_px(root_font_px, root_font_px),
+            root_font_px,
+            viewport_w: self.viewport_w,
+            viewport_h: self.viewport_h,
+            base_url: Some(&self.base_url),
+        };
+        let value = computed_property_value(&style, property, context)?;
+        Some(crate::css::zoom::unzoom_serialized(property, value, crate::css::zoom::effective(&style)))
+    }
+
     /// Read a property batch from one immutable sampled style snapshot.
     pub fn computed_style_properties_current(&self, id: u32, properties: &[&str]) -> Vec<String> {
         let Some(style) = self.sampled_computed_style(id) else {
@@ -159,17 +218,92 @@ impl Document {
             .collect()
     }
 
-    fn computed_style_property_with_style(
+    /// The used `left`/`top`/`right`/`bottom` of an absolute or fixed box:
+    /// from its containing block's padding edge to its margin edge, in
+    /// layout coordinates. The block is the nearest positioned ancestor's
+    /// padding box (absolute), else the initial containing block / viewport.
+    fn out_of_flow_used_inset(&self, id: u32, property: &str, style: &crate::types::ComputedStyle) -> Option<String> {
+        let layout = &self.get_node(id)?.layout;
+        let viewport = crate::types::Rect::new(0.0, 0.0, self.viewport_w, self.viewport_h);
+        let mut cb = viewport;
+        if matches!(style.box_.position, crate::types::Position::Absolute) {
+            let mut current = self.parent_node(id);
+            while current != 0 {
+                if let Some(node) = self.get_node(current)
+                    .filter(|n| !matches!(n.style.box_.position, crate::types::Position::Static))
+                {
+                    // A scroll container's scrollport: its bars are outside
+                    // the containing block (`layout::positioned_scrollport_rect`).
+                    cb = if matches!(node.used_overflow(), (crate::types::Overflow::Visible | crate::types::Overflow::Clip,
+                        crate::types::Overflow::Visible | crate::types::Overflow::Clip)) || node.layout.is_document_element {
+                        node.layout.padding_rect
+                    } else { node.scrollport_rect() };
+                    break;
+                }
+                current = self.parent_node(current);
+            }
+        }
+        let r = layout.border_rect;
+        let used = match property {
+            "left" => r.x - cb.x - layout.resolved_margin_left,
+            "top" => r.y - cb.y - layout.resolved_margin_top,
+            "right" => cb.x + cb.w - (r.x + r.w) - layout.resolved_margin_right,
+            _ => cb.y + cb.h - (r.y + r.h) - layout.resolved_margin_bottom,
+        };
+        Some(format!("{used}px"))
+    }
+
+    /// css-viewport-1 §5: values read back unzoomed (`css::zoom`); this is the
+    /// one place getComputedStyle divides by the effective zoom.
+    pub(crate) fn computed_style_property_with_style(
         &self,
         id: u32,
         property: &str,
         style: &crate::types::ComputedStyle,
     ) -> String {
+        let value = self.computed_style_property_with_zoomed_style(id, property, style);
+        crate::css::zoom::unzoom_serialized(property, value, crate::css::zoom::effective(style))
+    }
+
+    fn computed_style_property_with_zoomed_style(
+        &self,
+        id: u32,
+        property: &str,
+        style: &crate::types::ComputedStyle,
+    ) -> String {
+        // css-variables-1 §2: a custom property's computed value is its
+        // specified value with substitution functions replaced; names are
+        // case-sensitive and an absent or guaranteed-invalid value is "".
+        if property.starts_with("--") {
+            return style.custom_props.get(property).map_or_else(String::new, |value| value.trim().to_string());
+        }
+        // css-position-4 §3.4: `overlay` is the running transition's sample,
+        // else the UA value (`auto` only while in the top layer and not
+        // pending removal); author declarations never apply.
+        if property.eq_ignore_ascii_case("overlay") {
+            if let Some((_, value)) = self.animation_overrides.get(&id)
+                .and_then(|samples| samples.iter().rev().find(|(name, _)| name == "overlay"))
+            {
+                return value.trim().to_ascii_lowercase();
+            }
+            let auto = self.find_webcore(id)
+                .and_then(|node| node.top_layer_kind).is_some_and(|kind| !kind.is_closing());
+            return if auto { "auto" } else { "none" }.to_string();
+        }
+        // HTML §15.3.1 maps `[inert]` to `interactivity: inert`, inherited.
+        // The attribute is honoured directly, so it is reported here.
+        if property.eq_ignore_ascii_case("interactivity") && !style.text.interactivity_inert {
+            let mut cur = id;
+            while cur != 0 && !crate::dom::events::is_document_target(cur) {
+                if self.has_attribute(cur, "inert") { return "inert".to_string(); }
+                cur = self.parent_node(cur);
+            }
+        }
         let rect = self.get_bounding_client_rect(id);
         let property = property.to_ascii_lowercase();
         let logical = crate::css::properties::resolve(&property);
-        let physical =
-            crate::css::properties::physical_longhand(logical, style.writing_mode, style.direction);
+        let (mode, direction) = style.logical_property_axes();
+        let physical = crate::css::properties::physical_longhand(logical, mode, direction);
         let property = if physical == logical {
             property.as_str()
         } else {
@@ -185,14 +319,14 @@ impl Document {
         // UA's 8px margin reported `8px` for a declared `1em` — and moving the
         // box changed a value the box never set.
         let inset = matches!(property, "left" | "top" | "right" | "bottom");
-        let positioned = !matches!(style.position, crate::types::Position::Static);
+        let positioned = !matches!(style.box_.position, crate::types::Position::Static);
         // ⛔ RELATIVE is its own case, not "positioned, so use the rect". A
         // relative box's inset is the OFFSET it was shifted by, which is 0
         // when unset — the rect path answers where the box sits on the page
         // instead (measured: Chrome says `0px`, this said `27.2px`). The two
         // edges also mirror: `bottom` is `-top` and `right` is `-left`
         // (CSS 2.1 §9.4.3), so `top: 10px` makes `bottom` answer `-10px`.
-        if inset && matches!(style.position, crate::types::Position::Relative) {
+        if inset && matches!(style.box_.position, crate::types::Position::Relative) {
             let font_px = style.font_size_px(self.root_font_px(), self.root_font_px());
             let Some(node) = self.get_node(id) else {
                 return String::new();
@@ -214,10 +348,10 @@ impl Document {
             };
             let width = Some(node.layout.last_containing_width);
             let height = node.layout.last_containing_height;
-            let top = resolve(&style.top, height);
-            let bottom = resolve(&style.bottom, height);
-            let left = resolve(&style.left, width);
-            let right = resolve(&style.right, width);
+            let top = resolve(&style.box_.top, height);
+            let bottom = resolve(&style.box_.bottom, height);
+            let left = resolve(&style.box_.left, width);
+            let right = resolve(&style.box_.right, width);
             // CSSOM preserves declared opposing offsets; only an auto edge
             // takes the negated value of its opposite edge.
             let (edge, opposite) = match property {
@@ -230,10 +364,10 @@ impl Document {
         }
         if inset && !positioned {
             let declared = match property {
-                "left" => style.left.clone(),
-                "top" => style.top.clone(),
-                "right" => style.right.clone(),
-                _ => style.bottom.clone(),
+                "left" => style.box_.left.clone(),
+                "top" => style.box_.top.clone(),
+                "right" => style.box_.right.clone(),
+                _ => style.box_.bottom.clone(),
             };
             let font_px = style.font_size_px(self.root_font_px(), self.root_font_px());
             // `auto` is the initial value and stays the word — it is not a
@@ -262,14 +396,32 @@ impl Document {
                 | "gap"
                 | "columns"
                 | "column-rule"
+                | "rule-color"
+                | "caret"
         ) || logical_shorthand_kind(logical).is_some()
         {
             return self.resolved_shorthand(id, &property, style);
+        }
+        // A `position-area` box's auto insets compute to 0 (css-anchor-position-1
+        // §3.1); Chrome reports `0px` whether or not an anchor applies.
+        if inset && !style.rare().position_area.is_none()
+            && matches!(style.box_.position, crate::types::Position::Absolute | crate::types::Position::Fixed)
+        {
+            let declared = match property {
+                "left" => &style.box_.left, "top" => &style.box_.top, "right" => &style.box_.right, _ => &style.box_.bottom,
+            };
+            if matches!(declared, crate::types::CssLength::Auto) { return "0px".to_owned(); }
         }
         let resolved = match (property, rect) {
             // A positioned box's inset IS its used value — the offset from the
             // containing block, not from the page. Same number whenever that
             // block is the initial one, which is why this went unnoticed.
+            // For an absolute/fixed box all four insets are used values
+            // (cssom-1 §9 resolved values): the distance from the containing
+            // block's PADDING edge to the box's MARGIN edge (CSS 2.1 §10.3.7).
+            (_, Some(_)) if inset && matches!(style.box_.position,
+                crate::types::Position::Absolute | crate::types::Position::Fixed) =>
+                self.out_of_flow_used_inset(id, property, style),
             ("left", Some(r)) => Some(format!("{}px", r.x - self.containing_origin(id).0)),
             ("top", Some(r)) => Some(format!("{}px", r.y - self.containing_origin(id).1)),
             // ⛔ A box only HAS a used width if it generates one. A
@@ -279,7 +431,7 @@ impl Document {
             // inline is the exception: `<img width=30>` is `"30px"`.
             ("width" | "height", _) if self.has_a_used_size(id, style) => {
                 self.get_node(id).map(|node| {
-                    let rect = if style.box_sizing == crate::types::BoxSizing::BorderBox {
+                    let rect = if style.box_.box_sizing == crate::types::BoxSizing::BorderBox {
                         node.layout.border_rect
                     } else {
                         node.layout.content_rect
@@ -287,18 +439,25 @@ impl Document {
                     px(if property == "width" { rect.w } else { rect.h })
                 })
             }
-            ("margin-top", _) => self.get_node(id).map(|n| px(n.layout.resolved_margin_top)),
-            ("margin-right", _) => self
-                .get_node(id)
-                .map(|n| px(n.layout.resolved_margin_right)),
-            ("margin-bottom", _) => self
-                .get_node(id)
-                .map(|n| px(n.layout.resolved_margin_bottom)),
-            ("margin-left", _) => self.get_node(id).map(|n| px(n.layout.resolved_margin_left)),
+            // A flex item's `auto` margins resolve to the space flex
+            // alignment gave them (css-flexbox-1 §8.1; WPT `auto-margins-001`).
+            ("margin-top" | "margin-right" | "margin-bottom" | "margin-left", _) => self.get_node(id).map(|n| {
+                let (side, resolved, auto) = match property {
+                    "margin-top" => (0, n.layout.resolved_margin_top, style.spacing.margin_top.is_auto()),
+                    "margin-right" => (1, n.layout.resolved_margin_right, style.spacing.margin_right.is_auto()),
+                    "margin-bottom" => (2, n.layout.resolved_margin_bottom, style.spacing.margin_bottom.is_auto()),
+                    _ => (3, n.layout.resolved_margin_left, style.spacing.margin_left.is_auto()),
+                };
+                let in_flex = self.get_node(self.parent_node(id)).is_some_and(|parent|
+                    matches!(parent.used_display(), crate::types::Display::Flex | crate::types::Display::InlineFlex));
+                px(n.layout.flex_auto_margins().filter(|_| auto && in_flex).map_or(resolved, |used| used[side]))
+            }),
             ("padding-top", _) => self.get_node(id).map(|n| px(n.layout.resolved_pad_top)),
             ("padding-right", _) => self.get_node(id).map(|n| px(n.layout.resolved_pad_right)),
             ("padding-bottom", _) => self.get_node(id).map(|n| px(n.layout.resolved_pad_bottom)),
             ("padding-left", _) => self.get_node(id).map(|n| px(n.layout.resolved_pad_left)),
+            ("grid-template-columns" | "grid-template-rows", _) => self.get_node(id)
+                .and_then(|node| resolved_grid_template(node, style, property == "grid-template-rows")),
             _ => None,
         };
         match resolved {
@@ -325,6 +484,25 @@ impl Document {
         property: &str,
     ) -> String {
         self.flush_standalone_computed_style();
+        // Backdrops are built for top-layer elements only; another element's
+        // `::backdrop` is computed by restyling with every backdrop built.
+        if pseudo.trim().trim_start_matches(':') == "backdrop" && !self.stylesheet.eager_backdrops
+            && self.find_webcore(id).is_some_and(|node| node.style.backdrop_style.is_none())
+        {
+            self.stylesheet.eager_backdrops = true;
+            self.style_dirty = true;
+            self.flush_standalone_computed_style();
+        }
+        // A shared `::selection` holds only its paint values exactly; the
+        // others are computed by restyling with every selection unshared.
+        if pseudo.trim().trim_start_matches(':') == "selection" && !self.stylesheet.unshared_selections
+            && self.find_webcore(id).and_then(|node| node.style.selection_style.as_ref())
+                .is_some_and(|selection| selection.rare().highlight_shared)
+        {
+            self.stylesheet.unshared_selections = true;
+            self.style_dirty = true;
+            self.flush_standalone_computed_style();
+        }
         self.computed_style_pseudo_property_current(id, pseudo, property)
     }
 
@@ -339,7 +517,7 @@ impl Document {
             return String::new();
         };
         let pseudo = pseudo.trim().trim_start_matches(':');
-        let property = property.to_ascii_lowercase();
+        let property = if property.starts_with("--") { property.to_owned() } else { property.to_ascii_lowercase() };
         if property != "content" && matches!(pseudo, "before" | "after") {
             let tag = if pseudo == "before" {
                 "::before"
@@ -350,8 +528,93 @@ impl Document {
                 return self.computed_style_property_current(generated.node_id, &property);
             }
         }
-        let empty_content = String::new();
-        let (style, content) = match pseudo {
+        self.with_computed_pseudo_style(id, node, pseudo, |style, content| {
+            if property.starts_with("--") {
+                return style.custom_props.get(&property).map_or_else(String::new, |value| value.trim().to_owned());
+            }
+            if let Some(value) = grid_placement_computed_css(style, &property) { return value; }
+            // css-viewport-1 §5: pseudo-element values read back unzoomed too.
+            let value = match property.as_str() {
+                "content" => {
+                    if content.is_empty() {
+                        "none".to_string()
+                    } else if content.starts_with('"') || content.starts_with('\'') {
+                        content.to_owned()
+                    } else {
+                        format!("\"{}\"", content.replace('"', "\\\""))
+                    }
+                }
+                "display" => crate::css::display_value::computed_display_text(style).into_owned(),
+                // A highlight that keeps the text colour (no `color`, or
+                // `currentcolor`) reads the originating element's (css-pseudo-4
+                // §3.6; WPT `highlight-currentcolor-root-implicit-default-001`).
+                "color" => serialize_color(if style.rare().highlight_keeps_text_color {
+                    node.style.text.color
+                } else {
+                    style.text.color
+                }),
+                "background-color" => serialize_color(style.background.background_color),
+                "font-size" => {
+                    let origin_font = self.computed_font_px(id);
+                    px(style.font.font_size.resolve_vp(
+                        origin_font,
+                        origin_font,
+                        self.root_font_px(),
+                        self.viewport_w,
+                        self.viewport_h,
+                    ))
+                }
+                "math-depth" => style.font.math_depth.to_string(),
+                "math-style" => match style.font.math_style {
+                    crate::types::MathStyle::Normal => "normal".into(),
+                    crate::types::MathStyle::Compact => "compact".into(),
+                },
+                "font-weight" => style.font.font_weight.value().to_string(),
+                "text-decoration-line" => serialize_text_decoration_line(style),
+                "text-decoration-color" => serialize_color(style.box_.text_decoration_color.unwrap_or(style.text.color)),
+                "text-decoration-style" => serialize_text_decoration_style(style.box_.text_decoration_style).to_string(),
+                "text-decoration-thickness" => if style.rare().text_decoration_from_font { "from-font".into() } else {
+                    serialize_computed_length(&style.box_.text_decoration_thickness, &|value|
+                        value.resolve_vp(self.computed_font_px(id), 0.0, self.root_font_px(), self.viewport_w, self.viewport_h)) },
+                "text-decoration" => decoration_computed_shorthand(style, serialize_computed_length(
+                    &style.box_.text_decoration_thickness, &|value| value.resolve_vp(
+                        self.computed_font_px(id), 0.0, self.root_font_px(), self.viewport_w, self.viewport_h))),
+                "font-width" | "font-stretch" => format!("{}%", style.font.font_stretch),
+                "font-style" => serialize_font_style(&style.font),
+                "font-family" => serialize_font_family_list(&style.font.font_family),
+                "font-feature-settings" => serialize_font_feature_settings(&style.rare().font_feature_settings),
+                "font-variation-settings" => serialize_font_variation_settings(&style.rare().font_variation_settings),
+                "font-size-adjust" | "font-optical-sizing" | "font-language-override" =>
+                    crate::css::font_adjust::computed_css(style, &property).unwrap_or_default(),
+                "quotes" => serialize_quotes(&style.rare().quotes),
+                // A pseudo without its own box (inline generated text, or not
+                // generated) has no used geometry: resolved values are the
+                // computed ones (`width: auto`), as for a non-replaced inline.
+                _ => self.resolved_from_cascade(id, &property, style).unwrap_or_default(),
+            };
+            crate::css::zoom::unzoom_serialized(&property, value, crate::css::zoom::effective(style))
+        }).unwrap_or_default()
+    }
+
+    fn with_computed_pseudo_style<R>(
+        &self,
+        id: u32,
+        node: &crate::types::WebCore,
+        pseudo: &str,
+        read: impl FnOnce(&crate::types::ComputedStyle, &str) -> R,
+    ) -> Option<R> {
+        // `::details-content` reads its cascaded style: the UA sheet's
+        // `details::details-content` rules give `display: block` and, while
+        // closed, `content-visibility: hidden` (HTML §15.3.8; Chrome 155).
+        let empty_content = "";
+        // A transition pseudo-element belongs to its active document or
+        // element origin (css-view-transitions-2 §5.2).
+        let vt_style: Option<std::sync::Arc<crate::types::ComputedStyle>>;
+        let (style, content): (Option<&crate::types::ComputedStyle>, &str) = match pseudo {
+            vt if vt.starts_with("view-transition") => {
+                vt_style = crate::css::view_transition::pseudo_style_for_origin(self, id, vt);
+                (vt_style.as_deref(), empty_content)
+            }
             "before" => (
                 node.style.before_style.as_deref(),
                 &node.style.before_content,
@@ -361,69 +624,54 @@ impl Document {
                 node.style.marker_style.as_deref(),
                 &node.style.marker_content,
             ),
-            "placeholder" => (node.style.placeholder_style.as_deref(), &empty_content),
-            "selection" => (node.style.selection_style.as_deref(), &empty_content),
-            "backdrop" => (node.style.backdrop_style.as_deref(), &empty_content),
+            "placeholder" => (node.style.placeholder_style.as_deref(), empty_content),
+            "selection" => (node.style.selection_style.as_deref(), empty_content),
+            "backdrop" => (node.style.backdrop_style.as_deref(), empty_content),
             "file-selector-button" => (
                 node.style.file_selector_button_style.as_deref(),
-                &empty_content,
+                empty_content,
             ),
-            "details-content" => (node.style.details_content_style.as_deref(), &empty_content),
-            "spelling-error" => (node.style.spelling_error_style.as_deref(), &empty_content),
-            "grammar-error" => (node.style.grammar_error_style.as_deref(), &empty_content),
-            "first-line" => (node.style.first_line_style.as_deref(), &empty_content),
-            "first-letter" => (node.style.first_letter_style.as_deref(), &empty_content),
-            _ => (None, &empty_content),
+            "details-content" => (node.style.details_content_style.as_deref(), empty_content),
+            "spelling-error" => (node.style.spelling_error_style.as_deref(), empty_content),
+            "grammar-error" => (node.style.grammar_error_style.as_deref(), empty_content),
+            "first-line" => (node.style.first_line_style.as_deref(), empty_content),
+            "first-letter" => (node.style.first_letter_style.as_deref(), empty_content),
+            // `::highlight(name)`: the element's custom highlight style.
+            other => (other.strip_prefix("highlight(").and_then(|rest| rest.strip_suffix(')'))
+                .and_then(|name| crate::css::cascade::highlight::lookup(name.trim()))
+                .and_then(|id| node.style.rare().highlight_styles.as_ref()
+                    .and_then(|styles| styles.iter().find(|(known, _)| *known == id).map(|(_, style)| &**style))),
+                empty_content),
         };
-        let Some(style) = style else {
-            return String::new();
+        // css-pseudo-4 §2 / CSSOM §9: a `::before`/`::after` that generates
+        // no box still has computed values; the cascade builds none, so they
+        // are computed for this read (`css::pseudo_on_demand`).
+        let on_demand;
+        let style = match style {
+            Some(style) => style,
+            None => {
+                on_demand = crate::css::pseudo_on_demand::style(self, id, pseudo);
+                on_demand.as_ref()?
+            }
         };
-        match property.as_str() {
-            "content" => {
-                if content.is_empty() {
-                    "none".to_string()
-                } else if content.starts_with('"') || content.starts_with('\'') {
-                    content.clone()
-                } else {
-                    format!("\"{}\"", content.replace('"', "\\\""))
-                }
-            }
-            "display" => serialize_display(style.display),
-            "color" => serialize_color(style.color),
-            "background-color" => serialize_color(style.background_color),
-            "font-size" => {
-                let origin_font = self.computed_font_px(id);
-                px(style.font_size.resolve_vp(
-                    origin_font,
-                    origin_font,
-                    self.root_font_px(),
-                    self.viewport_w,
-                    self.viewport_h,
-                ))
-            }
-            "font-weight" => style.font_weight.value().to_string(),
-            "text-decoration-line" => serialize_text_decoration_line(style),
-            "text-decoration-color" => serialize_color(style.text_decoration_color.unwrap_or(style.color)),
-            "text-decoration-style" => serialize_text_decoration_style(style.text_decoration_style).to_string(),
-            "text-decoration-thickness" => if style.rare().text_decoration_from_font { "from-font".into() } else {
-                serialize_computed_length(&style.text_decoration_thickness, &|value|
-                    value.resolve_vp(self.computed_font_px(id), 0.0, self.root_font_px(), self.viewport_w, self.viewport_h)) },
-            "text-decoration" => decoration_computed_shorthand(style, serialize_computed_length(
-                &style.text_decoration_thickness, &|value| value.resolve_vp(
-                    self.computed_font_px(id), 0.0, self.root_font_px(), self.viewport_w, self.viewport_h))),
-            "font-width" | "font-stretch" => format!("{}%", style.font_stretch),
-            "font-style" => match style.font_style {
-                crate::types::FontStyle::Normal => "normal",
-                crate::types::FontStyle::Italic => "italic",
-                crate::types::FontStyle::Oblique => "oblique",
-            }
-            .to_string(),
-            "font-family" => serialize_font_family_list(&style.font_family),
-            "font-feature-settings" => serialize_font_feature_settings(&style.rare().font_feature_settings),
-            "font-variation-settings" => serialize_font_variation_settings(&style.rare().font_variation_settings),
-            "quotes" => serialize_quotes(&style.rare().quotes),
-            _ => String::new(),
+        Some(read(style, content))
+    }
+
+    /// Custom names on an exposed computed declaration, or no declaration for
+    /// an element outside the flat tree or an unavailable pseudo-element.
+    pub(crate) fn computed_style_custom_names_current(&self, id: u32, pseudo: &str) -> Option<Vec<String>> {
+        if !self.is_connected(id) || self.in_hidden_slot_fallback(id) { return None; }
+        let names = |style: &crate::types::ComputedStyle| {
+            let mut names: Vec<_> = style.custom_props.keys().cloned().collect();
+            names.sort_unstable();
+            names
+        };
+        if pseudo.is_empty() {
+            return self.sampled_computed_style(id).map(|style| names(&style));
         }
+        let pseudo = pseudo.trim().trim_start_matches(':');
+        let node = self.get_node(id).or_else(|| self.find_webcore(id))?;
+        self.with_computed_pseudo_style(id, node, pseudo, |style, _| names(style))
     }
 
     /// Serialize a property from the CASCADED style, Chrome's way.
@@ -461,7 +709,7 @@ impl Document {
         };
         let is_flex_item = self.parent_element(id)
             .and_then(|parent| self.get_computed_style(parent))
-            .is_some_and(|parent| matches!(parent.display,
+            .is_some_and(|parent| matches!(parent.box_.display,
                 crate::types::Display::Flex | crate::types::Display::InlineFlex));
         let reference_box = if matches!(property, "transform" | "transform-origin" | "perspective-origin") {
             self.get_node(id).or_else(|| self.find_webcore(id))
@@ -471,7 +719,7 @@ impl Document {
             (0.0, 0.0)
         };
         Self::property_value_from_cascade(s, property, context,
-            Some(ResolvedPropertyContext { is_flex_item, reference_box }))
+            Some(ResolvedPropertyContext { is_flex_item, reference_box }), PropertyValueStage::Resolved)
     }
 
     fn property_value_from_cascade(
@@ -479,11 +727,12 @@ impl Document {
         property: &str,
         context: ComputedPropertyContext<'_>,
         resolved: Option<ResolvedPropertyContext>,
+        stage: PropertyValueStage,
     ) -> Option<String> {
         use crate::types::*;
         let logical = crate::css::properties::resolve(property);
-        let physical =
-            crate::css::properties::physical_longhand(logical, s.writing_mode, s.direction);
+        let (mode, direction) = s.logical_property_axes();
+        let physical = crate::css::properties::physical_longhand(logical, mode, direction);
         let property = if physical == logical {
             property
         } else {
@@ -492,6 +741,7 @@ impl Document {
         if let Some(value) = discrete_style_value(s, property) {
             return Some(value);
         }
+        if let Some(value) = grid_placement_computed_css(s, property) { return Some(value); }
         if let Some(value) = crate::css::box_alignment::computed_value(s, logical) {
             return Some(value);
         }
@@ -499,9 +749,16 @@ impl Document {
         let vw = context.viewport_w;
         let root_px = context.root_font_px;
         let base_url = context.base_url.unwrap_or("");
+        let box_color = |color, bit| {
+            if stage == PropertyValueStage::Computed && s.border.box_current_color_props & bit != 0 {
+                "currentcolor".to_string()
+            } else { serialize_color(color) }
+        };
         let known_lengths = std::cell::Cell::new(true);
         let len = |l: &CssLength| {
-            if resolved.is_none() && crate::css::length_needs_container_context(l) {
+            if resolved.is_none() && (crate::css::length_needs_container_context(l)
+                || l.has_font_relative() || l.has_logical_viewport())
+            {
                 known_lengths.set(false);
             }
             serialize_computed_length(l, &|value: &CssLength| {
@@ -521,7 +778,9 @@ impl Document {
             if resolved.is_some() { used_border(width, style) } else { width.clone() }
         };
         let sizing_len = |value: &CssLength| {
-            if resolved.is_none() && crate::css::length_needs_container_context(value) {
+            if resolved.is_none() && (crate::css::length_needs_container_context(value)
+                || value.has_font_relative() || value.has_logical_viewport())
+            {
                 known_lengths.set(false);
             }
             serialize_computed_nonnegative_size(value, &|value| {
@@ -529,13 +788,38 @@ impl Document {
             })
         };
         let border_image_len = |value: &CssLength| {
-            if value.has_percentage() || crate::css::length_needs_container_context(value) {
+            if value.has_percentage() || crate::css::length_needs_container_context(value)
+                || value.has_font_relative() || value.has_logical_viewport()
+            {
                 len(value)
             } else {
                 px(value.resolve_vp(font_px, 0.0, root_px, vw, context.viewport_h).max(0.0))
             }
         };
         if let Some(value) = crate::css::fill_stroke::computed_css(s, logical, &len, context.base_url) {
+            return known_lengths.get().then_some(value);
+        }
+        if let Some(value) = crate::css::corner_shape::computed_css(s, property, &len) {
+            return known_lengths.get().then_some(value);
+        }
+        if property == "path-length" {
+            let value = crate::css::svg_props::path_length(s).map_or_else(|| "none".to_owned(), &len);
+            return known_lengths.get().then_some(value);
+        }
+        if let Some(value) = crate::css::svg_props::serialize(s, property) {
+            return Some(value);
+        }
+        if property == "zoom" {
+            return Some(crate::css::zoom::serialize(s));
+        }
+        // SVG 2 geometry properties (`x` … `ry`): the computed value is the
+        // stored length made absolute, not the inline declaration fallback.
+        if let Some(slot) = crate::css::property_defs::SVG_GEOMETRY_NAMES.iter().position(|name| *name == property) {
+            let value = match s.rare().svg_geometry[slot].as_deref() {
+                None => if slot >= 5 { "auto".to_owned() } else { "0px".to_owned() },
+                Some(v) if v.eq_ignore_ascii_case("auto") => "auto".to_owned(),
+                Some(v) => len(&crate::css::parse_length(v)),
+            };
             return known_lengths.get().then_some(value);
         }
         if let Some(value) = grid_style_value(s, property, &len) {
@@ -546,33 +830,8 @@ impl Document {
             // uncovered ones to the inline fallback, so `<button>` — which
             // this crate lays out as a flex box — answered `""` rather than a
             // display at all.
-            "display" => match s.display {
-                Display::None => "none",
-                Display::Block => "block",
-                Display::Inline => "inline",
-                Display::InlineBlock => "inline-block",
-                Display::Flex => "flex",
-                Display::InlineFlex => "inline-flex",
-                Display::Grid => "grid",
-                Display::InlineGrid => "inline-grid",
-                Display::Table => "table",
-                Display::TableRow => "table-row",
-                Display::TableCell => "table-cell",
-                Display::TableHeaderCell => "table-cell",
-                Display::TableRowGroup => "table-row-group",
-                Display::TableHeaderGroup => "table-header-group",
-                Display::TableFooterGroup => "table-footer-group",
-                Display::TableColumnGroup => "table-column-group",
-                Display::TableColumn => "table-column",
-                Display::TableCaption => "table-caption",
-                Display::ListItem => "list-item",
-                Display::Ruby => "ruby",
-                Display::RubyText => "ruby-text",
-                Display::FlowRoot => "flow-root",
-                Display::Contents => "contents",
-            }
-            .to_string(),
-            "position" => match s.position {
+            "display" => crate::css::display_value::computed_display_text(s).into_owned(),
+            "position" => match s.box_.position {
                 Position::Static => "static",
                 Position::Relative => "relative",
                 Position::Absolute => "absolute",
@@ -580,12 +839,16 @@ impl Document {
                 Position::Sticky => "sticky",
             }
             .to_string(),
-            "color" => serialize_color(s.color),
+            "color" => serialize_color(s.text.color),
             "paint-order" => s.paint_order().to_css(),
-            "background-color" => serialize_color(s.background_color),
+            "background-color" => serialize_color(s.background.background_color),
             "flood-color" => serialize_color(s.rare().svg_flood_color),
             "flood-opacity" => s.rare().svg_flood_opacity.to_string(),
+            "stop-color" => serialize_color(s.rare().svg_stop_color),
+            "stop-opacity" => s.rare().svg_stop_opacity.to_string(),
+            "lighting-color" => serialize_color(s.rare().svg_lighting_color),
             "color-interpolation-filters" => s.rare().svg_filter_color_interpolation.as_css().to_string(),
+            "color-interpolation" => s.rare().svg_color_interpolation.as_css().to_string(),
             "fill" => s.rare().svg_fill_paint.clone().unwrap_or_else(|| {
                 s.svg_fill
                     .map(serialize_color)
@@ -610,138 +873,177 @@ impl Document {
             "font-size" => {
                 if resolved.is_some() {
                     px(font_px)
-                } else if s.font_size.has_percentage() {
+                } else if s.font.font_size.has_percentage() {
                     // This percentage needs the container's parent font size.
                     return None;
                 } else {
-                    len(&s.font_size)
+                    len(&s.font.font_size)
                 }
+            },
+            "math-depth" => s.font.math_depth.to_string(),
+            "math-style" => match s.font.math_style {
+                crate::types::MathStyle::Normal => "normal".into(),
+                crate::types::MathStyle::Compact => "compact".into(),
             },
             // ⛔ A NUMBER, not the keyword: `font-weight: bold` serializes as
             // `"700"` (measured).
-            "font-weight" => s.font_weight.value().to_string(),
+            "font-weight" => s.font.font_weight.value().to_string(),
             "text-decoration-line" => serialize_text_decoration_line(s),
-            "text-decoration-color" => serialize_color(s.text_decoration_color.unwrap_or(s.color)),
-            "text-decoration-style" => serialize_text_decoration_style(s.text_decoration_style).to_string(),
+            "text-decoration-color" => {
+                if stage == PropertyValueStage::Computed && (s.box_.text_decoration_color.is_none()
+                    || s.rare().text_decoration_current_color)
+                { "currentcolor".into() }
+                else { serialize_color(s.box_.text_decoration_color.unwrap_or(s.text.color)) }
+            },
+            "text-decoration-style" => serialize_text_decoration_style(s.box_.text_decoration_style).to_string(),
             "text-decoration-thickness" => if s.rare().text_decoration_from_font { "from-font".into() }
-                else { len(&s.text_decoration_thickness) },
-            "text-decoration" => decoration_computed_shorthand(s, len(&s.text_decoration_thickness)),
-            "font-width" | "font-stretch" => format!("{}%", s.font_stretch),
-            "font-style" => match s.font_style {
-                FontStyle::Normal => "normal",
-                FontStyle::Italic => "italic",
-                FontStyle::Oblique if resolved.is_none() => return None,
-                FontStyle::Oblique => "oblique",
-            }
-            .to_string(),
-            "font-family" => serialize_font_family_list(&s.font_family),
+                else { len(&s.box_.text_decoration_thickness) },
+            "text-decoration" => decoration_computed_shorthand(s, len(&s.box_.text_decoration_thickness)),
+            "font-width" | "font-stretch" => format!("{}%", s.font.font_stretch),
+            "font-style" => serialize_font_style(&s.font),
+            "font-family" => serialize_font_family_list(&s.font.font_family),
             "font-feature-settings" => serialize_font_feature_settings(&s.rare().font_feature_settings),
             "font-variation-settings" => serialize_font_variation_settings(&s.rare().font_variation_settings),
             "quotes" => serialize_quotes(&s.rare().quotes),
             "visibility" => {
-                if s.visibility {
+                // Chrome 155 reports a box hidden by `position-visibility`
+                // as visible.
+                if s.text.visibility || s.rare().position_visibility_hidden {
                     "visible".to_string()
+                } else if s.text.visibility_collapse {
+                    "collapse".to_string()
                 } else {
                     "hidden".to_string()
                 }
             }
             "line-height" => {
-                if s.line_height.is_auto() {
+                if s.font.line_height.is_auto() {
                     "normal".to_string()
                 } else if resolved.is_none() {
                     // ComputedStyle currently merges numbers and em lengths.
                     return None;
                 } else {
-                    len(&s.line_height)
+                    len(&s.font.line_height)
                 }
             }
-            "letter-spacing" => len(&s.letter_spacing),
-            "text-underline-offset" => len(&s.text_underline_offset),
-            "direction" => match s.direction {
+            // `normal` is stored as `auto`: it computes to `normal` for
+            // letter-spacing and to `0px` for word-spacing (css-text-3 §8).
+            "letter-spacing" => if s.font.letter_spacing.is_auto() { "normal".into() } else { len(&s.font.letter_spacing) },
+            "word-spacing" => if s.font.word_spacing.is_auto() { "0px".into() } else { len(&s.font.word_spacing) },
+            "text-indent" => {
+                let mut out = len(&s.text.text_indent);
+                if s.text.text_indent_flags & crate::css::property_defs::TEXT_INDENT_HANGING != 0 { out.push_str(" hanging"); }
+                if s.text.text_indent_flags & crate::css::property_defs::TEXT_INDENT_EACH_LINE != 0 { out.push_str(" each-line"); }
+                out
+            }
+            "text-underline-offset" => len(&s.text.text_underline_offset),
+            "direction" => match crate::css::root_writing::own_writing(s).1 {
                 Direction::LTR => "ltr",
                 Direction::RTL => "rtl",
             }
             .to_string(),
-            "text-orientation" => match s.text_orientation {
+            "text-orientation" => match s.text.text_orientation {
                 TextOrientation::Mixed => "mixed",
                 TextOrientation::Upright => "upright",
                 TextOrientation::Sideways => "sideways",
             }
             .to_string(),
-            "text-combine-upright" => s.text_combine_upright.clone(),
-            "cursor" => serialize_cursor(s.cursor),
-            "margin-top" => len(&s.margin_top),
-            "margin-right" => len(&s.margin_right),
-            "margin-bottom" => len(&s.margin_bottom),
-            "margin-left" => len(&s.margin_left),
-            "padding-top" => len(&s.padding_top),
-            "padding-right" => len(&s.padding_right),
-            "padding-bottom" => len(&s.padding_bottom),
-            "padding-left" => len(&s.padding_left),
+            "text-combine-upright" => s.text.text_combine_upright.clone(),
+            "cursor" => serialize_cursor(s.text.cursor),
+            "margin-top" => len(&s.spacing.margin_top),
+            "margin-right" => len(&s.spacing.margin_right),
+            "margin-bottom" => len(&s.spacing.margin_bottom),
+            "margin-left" => len(&s.spacing.margin_left),
+            "padding-top" => len(&s.spacing.padding_top),
+            "padding-right" => len(&s.spacing.padding_right),
+            "padding-bottom" => len(&s.spacing.padding_bottom),
+            "padding-left" => len(&s.spacing.padding_left),
             // ⛔ The USED width, which is 0 whenever the matching style is
             // `none` — CSSOM resolves border-width to the used value, and the
             // initial COMPUTED width is `medium` (3px), not 0. Answering the
             // computed value here reported 3px for every element that had
             // never mentioned a border. Measured in Chrome: a bare `<div>` is
             // `0px`/`none`, a `<div style="border-style:solid">` is `3px`.
-            "border-top-width" => len(&border_width(&s.border_top_width, s.border_top_style)),
-            "border-right-width" => len(&border_width(&s.border_right_width, s.border_right_style)),
+            "border-width" => shorthand_box_values([
+                len(&border_width(&s.border.border_top_width, s.border.border_top_style)),
+                len(&border_width(&s.border.border_right_width, s.border.border_right_style)),
+                len(&border_width(&s.border.border_bottom_width, s.border.border_bottom_style)),
+                len(&border_width(&s.border.border_left_width, s.border.border_left_style)),
+            ]),
+            "border-top-width" => len(&border_width(&s.border.border_top_width, s.border.border_top_style)),
+            "border-right-width" => len(&border_width(&s.border.border_right_width, s.border.border_right_style)),
             "border-bottom-width" => {
-                len(&border_width(&s.border_bottom_width, s.border_bottom_style))
+                len(&border_width(&s.border.border_bottom_width, s.border.border_bottom_style))
             }
-            "border-left-width" => len(&border_width(&s.border_left_width, s.border_left_style)),
-            "border-top-color" => serialize_color(s.border_top_color),
-            "border-right-color" => serialize_color(s.border_right_color),
-            "border-bottom-color" => serialize_color(s.border_bottom_color),
-            "border-left-color" => serialize_color(s.border_left_color),
+            "border-left-width" => len(&border_width(&s.border.border_left_width, s.border.border_left_style)),
+            "border-top-color" => box_color(s.border.border_top_color, CURRENT_COLOR_BORDER_TOP),
+            "border-right-color" => box_color(s.border.border_right_color, CURRENT_COLOR_BORDER_RIGHT),
+            "border-bottom-color" => box_color(s.border.border_bottom_color, CURRENT_COLOR_BORDER_BOTTOM),
+            "border-left-color" => box_color(s.border.border_left_color, CURRENT_COLOR_BORDER_LEFT),
+            "border-radius" => {
+                let x = shorthand_box_values([
+                    len(&s.border.border_top_left_radius), len(&s.border.border_top_right_radius),
+                    len(&s.border.border_bottom_right_radius), len(&s.border.border_bottom_left_radius),
+                ]);
+                let y = shorthand_box_values([
+                    len(&s.border.border_top_left_radius_y), len(&s.border.border_top_right_radius_y),
+                    len(&s.border.border_bottom_right_radius_y), len(&s.border.border_bottom_left_radius_y),
+                ]);
+                if x == y { x } else { format!("{x} / {y}") }
+            }
             "border-top-left-radius" => {
-                radius_pair(&len, &s.border_top_left_radius, &s.border_top_left_radius_y)
+                radius_pair(&len, &s.border.border_top_left_radius, &s.border.border_top_left_radius_y)
             }
             "border-top-right-radius" => radius_pair(
                 &len,
-                &s.border_top_right_radius,
-                &s.border_top_right_radius_y,
+                &s.border.border_top_right_radius,
+                &s.border.border_top_right_radius_y,
             ),
             "border-bottom-right-radius" => radius_pair(
                 &len,
-                &s.border_bottom_right_radius,
-                &s.border_bottom_right_radius_y,
+                &s.border.border_bottom_right_radius,
+                &s.border.border_bottom_right_radius_y,
             ),
             "border-bottom-left-radius" => radius_pair(
                 &len,
-                &s.border_bottom_left_radius,
-                &s.border_bottom_left_radius_y,
+                &s.border.border_bottom_left_radius,
+                &s.border.border_bottom_left_radius_y,
             ),
             "border-image-source" => serialize_border_image_source(s, &len, context.base_url),
-            "border-image-slice" => serialize_border_image_slice(&s.border_image_slice),
+            "border-image-slice" => serialize_border_image_slice(&s.border.border_image_slice),
             "border-image-width" | "border-image-outset" => serialize_border_image_sides(
-                if property == "border-image-width" { &s.border_image_width } else { &s.border_image_outset },
+                if property == "border-image-width" { &s.border.border_image_width } else { &s.border.border_image_outset },
                 property == "border-image-width",
                 &border_image_len,
             ),
-            "border-image-repeat" => s.border_image_repeat.clone(),
+            "border-image-repeat" => s.border.border_image_repeat.clone(),
             "border-image" => format!(
                 "{} {} / {} / {} {}",
                 serialize_border_image_source(s, &len, context.base_url),
-                serialize_border_image_slice(&s.border_image_slice),
-                serialize_border_image_sides(&s.border_image_width, true, &border_image_len),
-                serialize_border_image_sides(&s.border_image_outset, false, &border_image_len),
-                s.border_image_repeat
+                serialize_border_image_slice(&s.border.border_image_slice),
+                serialize_border_image_sides(&s.border.border_image_width, true, &border_image_len),
+                serialize_border_image_sides(&s.border.border_image_outset, false, &border_image_len),
+                s.border.border_image_repeat
             ),
-            "outline-width" => if s.outline_style == crate::types::BorderStyle::None {
+            "outline-width" => if s.border.outline_style == crate::types::BorderStyle::None {
                 "0px".into()
-            } else { sizing_len(&s.outline_width) },
-            "outline-style" => serialize_border_style(s.outline_style),
-            "outline-color" => serialize_color(s.outline_color),
-            "outline-offset" => len(&s.outline_offset),
-            "box-shadow" => serialize_box_shadows(&s.box_shadow),
+            } else { sizing_len(&s.border.outline_width) },
+            "outline-style" => if s.border.outline_auto { "auto".into() }
+                else { serialize_border_style(s.border.outline_style) },
+            "outline-color" => serialize_color(s.border.outline_color),
+            "outline-offset" => if s.border.outline_offset_inset { "inset".into() }
+                else { len(&s.border.outline_offset) },
+            "box-shadow" => serialize_box_shadows(&s.effects.box_shadow),
             "text-shadow" => serialize_text_shadows(&s.text_shadow),
-            "box-sizing" => match s.box_sizing {
+            "box-sizing" => match s.box_.box_sizing {
                 BoxSizing::ContentBox => "content-box",
                 BoxSizing::BorderBox => "border-box",
             }
             .to_string(),
-            "clear" => match s.clear {
+            "clear" => match match (s.box_.clear, s.box_.specified_clear) {
+                (Clear::Left | Clear::Right, specified @ (Clear::InlineStart | Clear::InlineEnd)) => specified,
+                (used, _) => used,
+            } {
                 Clear::None => "none",
                 Clear::Left => "left",
                 Clear::Right => "right",
@@ -750,41 +1052,78 @@ impl Document {
                 Clear::InlineEnd => "inline-end",
             }
             .to_string(),
-            "width" => sizing_len(&s.width),
-            "height" => sizing_len(&s.height),
+            "width" => sizing_len(&s.box_.width),
+            "height" => sizing_len(&s.box_.height),
             "aspect-ratio" => {
                 match s.rare().aspect_ratio_components
-                    .or_else(|| s.aspect_ratio.map(|ratio| (ratio, 1.0)))
+                    .or_else(|| s.box_.aspect_ratio.map(|ratio| (ratio, 1.0)))
                 {
                     Some((numerator, denominator)) => {
                         let numerator = if numerator == 0.0 { 0.0 } else { numerator };
                         let denominator = if denominator == 0.0 { 0.0 } else { denominator };
                         format!("{}{numerator} / {denominator}",
-                            if s.aspect_ratio_auto { "auto " } else { "" })
+                            if s.box_.aspect_ratio_auto { "auto " } else { "" })
                     }
                     None => "auto".to_string(),
                 }
             }
-            "top" => len(&s.top),
-            "right" => len(&s.right),
-            "bottom" => len(&s.bottom),
-            "left" => len(&s.left),
+            "top" => len(&s.box_.top),
+            "right" => len(&s.box_.right),
+            "bottom" => len(&s.box_.bottom),
+            "left" => len(&s.box_.left),
+            "inset" => shorthand_box_values([
+                len(&s.box_.top), len(&s.box_.right), len(&s.box_.bottom), len(&s.box_.left),
+            ]),
             "min-width" => match &resolved {
-                Some(resolved) => serialize_min(&s.min_width, resolved.is_flex_item, &sizing_len),
-                None => sizing_len(&s.min_width),
+                Some(resolved) => serialize_min(&s.box_.min_width, resolved.is_flex_item, &sizing_len),
+                None => sizing_len(&s.box_.min_width),
             },
             "min-height" => match &resolved {
-                Some(resolved) => serialize_min(&s.min_height, resolved.is_flex_item, &sizing_len),
-                None => sizing_len(&s.min_height),
+                Some(resolved) => serialize_min(&s.box_.min_height, resolved.is_flex_item, &sizing_len),
+                None => sizing_len(&s.box_.min_height),
             },
             // `max-*` has `none` where the others have `auto`.
-            "max-width" => sizing_len(&s.max_width),
-            "max-height" => sizing_len(&s.max_height),
-            "line-clamp" | "-webkit-line-clamp" => s
-                .line_clamp
+            "max-width" => sizing_len(&s.box_.max_width),
+            "max-height" => sizing_len(&s.box_.max_height),
+            "-webkit-box-orient" => if s.box_.webkit_box_orient_vertical { "vertical" } else { "horizontal" }.to_owned(),
+            "-webkit-box-align" => match s.box_.webkit_box_align {
+                crate::types::AlignItems::FlexStart => "start", crate::types::AlignItems::FlexEnd => "end",
+                crate::types::AlignItems::Center => "center", crate::types::AlignItems::Baseline => "baseline",
+                _ => "stretch",
+            }.to_owned(),
+            "-webkit-box-pack" => match s.box_.webkit_box_pack {
+                crate::types::JustifyContent::FlexEnd => "end", crate::types::JustifyContent::Center => "center",
+                crate::types::JustifyContent::SpaceBetween => "justify", _ => "start",
+            }.to_owned(),
+            "-webkit-box-direction" => if s.box_.webkit_box_reverse { "reverse" } else { "normal" }.to_owned(),
+            "-webkit-box-flex" => trim_f32(s.box_.webkit_box_flex),
+            "-webkit-line-clamp" | "max-lines" => s
+                .box_.line_clamp
                 .map(|lines| lines.to_string())
                 .unwrap_or_else(|| "none".to_string()),
-            "opacity" => format!("{}", s.opacity),
+            "block-ellipsis" => match &s.rare().block_ellipsis {
+                crate::types::BlockEllipsis::Auto => "ellipsis".to_owned(),
+                other => serialize_block_ellipsis(other),
+            },
+            "continue" => s.rare().overflow_continue.as_css_str().to_owned(),
+            "line-clamp" => {
+                use crate::types::{BlockEllipsis, OverflowContinue};
+                let rare = s.rare();
+                match (s.box_.line_clamp, &rare.block_ellipsis, rare.overflow_continue) {
+                    (None, BlockEllipsis::NoEllipsis, OverflowContinue::Auto) => "none".to_owned(),
+                    (lines, ellipsis, continuation @ (OverflowContinue::Collapse | OverflowContinue::WebkitLegacy))
+                        if lines.is_some() || *ellipsis != BlockEllipsis::NoEllipsis => {
+                        let mut parts = Vec::new();
+                        if let Some(lines) = lines { parts.push(lines.to_string()); }
+                        if *ellipsis != BlockEllipsis::Auto || lines.is_none() { parts.push(serialize_block_ellipsis(ellipsis)); }
+                        if continuation == OverflowContinue::WebkitLegacy { parts.push("-webkit-legacy".to_owned()); }
+                        parts.join(" ")
+                    }
+                    // Not expressible by the shorthand.
+                    _ => String::new(),
+                }
+            }
+            "opacity" => format!("{}", s.effects.opacity),
             "filter" | "backdrop-filter" => {
                 let value = if property == "filter" {
                     &s.rare().filter
@@ -803,7 +1142,7 @@ impl Document {
             // element. This returned the empty string for everything, so a
             // page could not read back a transform it had set.
             "transform" => {
-                if s.transform.is_empty() {
+                if s.effects.transform.is_empty() {
                     "none".to_string()
                 } else {
                     // ⛔ The RAW matrix — CSSOM serializes M itself, with no
@@ -818,17 +1157,54 @@ impl Document {
                     // bounding client rect: the latter is the box AFTER the
                     // transform, which would make the percentage depend on its
                     // own result.
-                    let (rw, rh) = resolved.as_ref()?.reference_box;
+                    // Without a box (the Computed stage) the computed value
+                    // is the function list, absolute lengths, percentages
+                    // kept (css-transforms-2 §6), which implicit keyframes
+                    // interpolate from (web-animations-1 §5.3.4). Returning
+                    // nothing here froze every animation whose `to` is the
+                    // underlying transform at its `from`.
+                    let Some(resolved) = resolved.as_ref() else {
+                        let absolute = |l: &CssLength| if l.has_percentage() { l.clone() } else {
+                            CssLength::Px(l.resolve_vp(font_px, 0.0, root_px, vw, context.viewport_h))
+                        };
+                        let mut list = s.effects.css_transform.clone();
+                        for op in &mut list.ops {
+                            use crate::types::TransformOp as Op;
+                            match op {
+                                Op::Translate(x, y) => { *x = absolute(x); *y = absolute(y); }
+                                Op::TranslateX(l) | Op::TranslateY(l) | Op::TranslateZ(l) | Op::Perspective(l) =>
+                                    *l = absolute(l),
+                                _ => {}
+                            }
+                        }
+                        return Some(list.computed_source());
+                    };
+                    let (rw, rh) = resolved.reference_box;
+                    let transform_ctx = crate::types::TransformCtx {
+                        font_px,
+                        root_font_px: root_px,
+                        viewport_w: vw,
+                        viewport_h: context.viewport_h,
+                    };
+                    // CSSOM: a 3D matrix serializes as matrix3d(), column-major;
+                    // one that is still 2D (`translateZ(0)`, `rotateX(0deg)`)
+                    // serializes as matrix(), as in Chrome 154.
+                    if crate::renderer::transform_3d::has_depth_ops(&s) {
+                        let m = crate::renderer::display_list_builder::transform_matrix4(&s, rw, rh, &transform_ctx);
+                        let planar = [2, 3, 6, 7, 8, 9, 11, 14].iter().all(|&index| m[index] == 0.0)
+                            && m[10] == 1.0 && m[15] == 1.0;
+                        return Some(if planar {
+                            format!("matrix({})", [m[0], m[1], m[4], m[5], m[12], m[13]].iter()
+                                .map(|&value| trim_f32(value)).collect::<Vec<_>>().join(", "))
+                        } else {
+                            format!("matrix3d({})", m.iter().map(|&value| trim_f32(value)).collect::<Vec<_>>().join(", "))
+                        });
+                    }
                     let m = crate::renderer::display_list_builder::compute_transform_matrix_raw(
                         &s,
                         rw,
                         rh,
-                        &crate::types::TransformCtx {
-                            font_px,
-                            root_font_px: root_px,
-                            viewport_w: vw,
-                            viewport_h: context.viewport_h,
-                        },
+                        &transform_ctx,
                     );
                     format!(
                         "matrix({}, {}, {}, {}, {}, {})",
@@ -852,9 +1228,33 @@ impl Document {
                 if z == 0.0 { format!("{x} {y}") }
                 else { format!("{x} {y} {}px", trim_f32(z)) }
             }
-            "transform-box" => s.transform_box.clone(),
+            // css-transforms-2 §6: computed values, trailing identity
+            // components omitted.
+            "translate" => match s.effects.css_translate.ops.as_slice() {
+                [crate::types::TransformOp::Translate(x, y), crate::types::TransformOp::TranslateZ(z)] =>
+                    format!("{} {} {}", len(x), len(y), len(z)),
+                [crate::types::TransformOp::Translate(x, y), ..] => {
+                    let (x, y) = (len(x), len(y));
+                    if y == "0px" { x } else { format!("{x} {y}") }
+                }
+                _ => "none".to_string(),
+            },
+            "rotate" => match s.effects.css_rotate.ops.first() {
+                Some(crate::types::TransformOp::Rotate(angle)) => format!("{}deg", trim_f32(*angle)),
+                Some(crate::types::TransformOp::Rotate3d(x, y, z, angle)) =>
+                    crate::css::transform_parse::serialize_rotate_axis(*x, *y, *z, &format!("{}deg", trim_f32(*angle))),
+                _ => "none".to_string(),
+            },
+            "scale" => match s.effects.css_scale.ops.as_slice() {
+                [crate::types::TransformOp::Scale(x, y), crate::types::TransformOp::Matrix3d(m)] =>
+                    format!("{} {} {}", trim_f32(*x), trim_f32(*y), trim_f32(m[10])),
+                [crate::types::TransformOp::Scale(x, y), ..] if x == y => trim_f32(*x),
+                [crate::types::TransformOp::Scale(x, y), ..] => format!("{} {}", trim_f32(*x), trim_f32(*y)),
+                _ => "none".to_string(),
+            },
+            "transform-box" => s.effects.transform_box.clone(),
             "transform-style" => s.transform_style_3d.clone(),
-            "perspective" => s.perspective.clone(),
+            "perspective" => s.effects.perspective.clone(),
             "perspective-origin" => {
                 let half = CssLength::Percent(50.0);
                 let (x, y) = s.rare().perspective_origin.as_ref()
@@ -863,58 +1263,114 @@ impl Document {
                 let (x, y) = origin_xy(x, y);
                 format!("{x} {y}")
             }
-            "backface-visibility" => s.backface_visibility.clone(),
+            "backface-visibility" => s.effects.backface_visibility.clone(),
             "z-index" => {
-                if s.z_index_is_auto {
+                if s.box_.z_index_is_auto {
                     "auto".to_string()
                 } else {
-                    s.z_index.to_string()
+                    s.box_.z_index.to_string()
                 }
             }
             "font-variant" => serialize_font_variant(s),
-            "font-variant-alternates" => s.font_variant_alternates.clone(),
-            "font-variant-caps" => s.font_variant_caps.clone(),
-            "font-variant-east-asian" => s.font_variant_east_asian.clone(),
-            "font-variant-emoji" => s.font_variant_emoji.clone(),
-            "font-variant-ligatures" => s.font_variant_ligatures.clone(),
-            "font-kerning" => s.font_kerning.as_str().to_owned(),
-            "font-variant-numeric" => s.font_variant_numeric.clone(),
-            "font-variant-position" => s.font_variant_position.clone(),
+            "font-variant-alternates" => s.font.font_variant_alternates.clone(),
+            "font-variant-caps" => s.font.font_variant_caps.clone(),
+            "font-variant-east-asian" => s.font.font_variant_east_asian.clone(),
+            "font-variant-emoji" => s.font.font_variant_emoji.clone(),
+            "font-palette" => s.font.font_palette.clone(),
+            "font-variant-ligatures" => s.font.font_variant_ligatures.clone(),
+            "font-kerning" => s.font.font_kerning.as_str().to_owned(),
+            "font-size-adjust" | "font-optical-sizing" | "font-language-override" =>
+                crate::css::font_adjust::computed_css(s, property)?,
+            "font-variant-numeric" => s.font.font_variant_numeric.clone(),
+            "font-variant-position" => s.font.font_variant_position.clone(),
             "font-synthesis" => serialize_font_synthesis(s),
-            "font-synthesis-weight" => serialize_font_synthesis_longhand(s.font_synthesis_weight),
-            "font-synthesis-style" => serialize_font_synthesis_style(s.font_synthesis_style),
+            "font-synthesis-weight" => serialize_font_synthesis_longhand(s.font.font_synthesis_weight),
+            "font-synthesis-style" => serialize_font_synthesis_style(s.font.font_synthesis_style),
             "font-synthesis-small-caps" => {
-                serialize_font_synthesis_longhand(s.font_synthesis_small_caps)
+                serialize_font_synthesis_longhand(s.font.font_synthesis_small_caps)
             }
             "font-synthesis-position" => {
-                serialize_font_synthesis_longhand(s.font_synthesis_position)
+                serialize_font_synthesis_longhand(s.font.font_synthesis_position)
             }
-            "text-decoration-skip-ink" => s.text_decoration_skip_ink.clone(),
-            "text-overflow" => serialize_text_overflow(&s.text_overflow),
+            "text-decoration-skip-ink" => s.text.text_decoration_skip_ink.clone(),
+            "text-decoration-fill" => decoration_paint_css(&s.rare().text_decoration_fill),
+            "text-decoration-stroke" => decoration_paint_css(&s.rare().text_decoration_stroke),
+            "text-decoration-skip-spaces" => match s.rare().text_decoration_skip_spaces {
+                0 => "none".to_string(),
+                crate::types::SKIP_SPACES_ALL => "all".to_string(),
+                crate::types::SKIP_SPACES_START => "start".to_string(),
+                crate::types::SKIP_SPACES_END => "end".to_string(),
+                _ => "start end".to_string(),
+            },
+            "text-group-align" => s.rare().text_group_align.as_str().to_string(),
+            "text-box-trim" => crate::css::text_box::trim_css(s.rare().text_box_trim).to_string(),
+            "text-box-edge" => s.rare().text_box_edge.as_css(),
+            "text-box" => crate::css::text_box::shorthand_css_from(s.rare().text_box_trim, s.rare().text_box_edge),
+            "text-decoration-inset" => match s.rare().text_decoration_inset.as_deref() {
+                None => "0px".to_string(),
+                Some(crate::types::TextDecorationInset::Auto) => "auto".to_string(),
+                Some(crate::types::TextDecorationInset::Lengths(start, end)) => {
+                    let (start, end) = (len(start), len(end));
+                    if start == end { start } else { format!("{start} {end}") }
+                }
+            },
+            "text-overflow" => serialize_text_overflow(&s.box_.text_overflow),
+            // css-writing-modes-4 §2.2 (WPT html `slot-no-isolate-001`).
+            "unicode-bidi" => match s.box_.unicode_bidi {
+                crate::types::UnicodeBidi::Normal => "normal",
+                crate::types::UnicodeBidi::Embed => "embed",
+                crate::types::UnicodeBidi::Override => "bidi-override",
+                crate::types::UnicodeBidi::Isolate => "isolate",
+                crate::types::UnicodeBidi::IsolateOverride => "isolate-override",
+                crate::types::UnicodeBidi::Plaintext => "plaintext",
+            }.to_string(),
             "-webkit-text-stroke-width" => px(s.rare().text_stroke_width
                 .resolve_vp(font_px, 0.0, root_px, vw, context.viewport_h).max(0.0)),
-            "-webkit-text-stroke-color" => serialize_color(s.rare().text_stroke_color.unwrap_or(s.color)),
-            "-webkit-text-fill-color" => serialize_color(s.rare().text_fill_color.unwrap_or(s.color)),
+            "-webkit-text-stroke-color" => serialize_color(s.rare().text_stroke_color.unwrap_or(s.text.color)),
+            "-webkit-text-fill-color" => serialize_color(s.rare().text_fill_color.unwrap_or(s.text.color)),
             "-webkit-text-stroke" => format!("{} {}",
                 px(s.rare().text_stroke_width.resolve_vp(font_px, 0.0, root_px, vw, context.viewport_h).max(0.0)),
-                serialize_color(s.rare().text_stroke_color.unwrap_or(s.color))),
-            "text-emphasis-style" => s.text_emphasis_style.clone(),
+                serialize_color(s.rare().text_stroke_color.unwrap_or(s.text.color))),
+            "text-emphasis-style" => serialize_text_emphasis_style(s),
             "text-emphasis-color" => s
-                .text_emphasis_color
+                .text.text_emphasis_color
                 .map(serialize_color)
                 .unwrap_or_else(|| "currentcolor".to_string()),
-            "text-emphasis-position" => s.text_emphasis_position.clone(),
+            "text-emphasis-position" => s.text.text_emphasis_position.clone(),
+            "ruby-position" => s.text.ruby_position.clone(),
+            "ruby-align" => s.text.ruby_align.clone(),
+            "ruby-overhang" => s.text.ruby_overhang.clone(),
+            "text-justify" => s.text.text_justify.clone(),
+            "line-break" => s.text.line_break.as_css_str().to_owned(),
+            "text-rendering" => s.text.text_rendering.as_css_str().to_owned(),
+            "touch-action" => s.rare().touch_action.to_css(),
+            "text-autospace" => s.text.text_autospace.clone(),
+            "text-spacing-trim" => s.text.text_spacing_trim.clone(),
+            "hanging-punctuation" => crate::css::text_spacing::serialize_hanging_punctuation(s.text.hanging_punctuation),
+            "word-space-transform" => crate::css::text_spacing::serialize_word_space_transform(s.text.word_space_transform),
+            "text-fit" => crate::css::text_spacing::serialize_text_fit(s.rare().text_fit, true),
+            "hyphenate-limit-chars" => {
+                let values = s.rare().hyphenate_limit_chars;
+                let mut keep = if values[2] != values[1] { 3 } else { 2 };
+                if keep == 2 && values[1] == 0 { keep = 1; }
+                values[..keep].iter().map(|&value| if value == 0 { "auto".to_owned() } else { value.to_string() })
+                    .collect::<Vec<_>>().join(" ")
+            }
+            "hyphenate-character" => match &s.text.hyphenate_character {
+                None => "auto".to_owned(),
+                // A quoted string, as every other string value (Chrome 156).
+                Some(text) => format!("\"{}\"", serialize_css_string(text)),
+            },
             "text-emphasis" => {
                 let color = s
-                    .text_emphasis_color
+                    .text.text_emphasis_color
                     .map(serialize_color)
                     .unwrap_or_else(|| "currentcolor".to_string());
-                format!("{} {}", s.text_emphasis_style, color)
+                format!("{} {}", serialize_text_emphasis_style(s), color)
             }
-            "text-wrap" => s.text_wrap.clone(),
             "list-style-type" => serialize_list_style_type(s),
-            "list-style-position" => serialize_list_style_position(s.list_style_position),
-            "list-style-image" => serialize_list_style_image(&s.list_style_image),
+            "list-style-position" => serialize_list_style_position(s.text.list_style_position),
+            "list-style-image" => serialize_list_style_image(&s.text.list_style_image),
             "counter-reset" => {
                 if s.counter_reset.is_empty() {
                     "none".to_owned()
@@ -940,6 +1396,7 @@ impl Document {
             "counter-increment" => serialize_counters(&s.counter_increment),
             "counter-set" => serialize_counters(&s.counter_set),
             "break-before" => s.break_before.as_css_str().into(),
+            "page" => s.rare().page_name.clone().unwrap_or_else(|| "auto".into()),
             "break-after" => s.break_after.as_css_str().into(),
             "break-inside" => s.break_inside.as_css_str().into(),
             "page-break-before" => s.break_before.as_legacy_css_str().into(),
@@ -954,30 +1411,34 @@ impl Document {
             "mask-origin" => rare_or(&s.rare().mask_origin, "border-box"),
             "mask-composite" => rare_or(&s.rare().mask_composite, "add"),
             "mask" => serialize_mask(s, context.base_url, &len),
-            "vertical-align" => serialize_vertical_align(&s.vertical_align, &len),
-            "float" => serialize_float(s.float),
-            "justify-content" => serialize_justify_content(s.justify_content),
-            "align-items" => serialize_align_items(s.align_items),
-            "align-content" => serialize_align_content(s.align_content),
-            "align-self" => serialize_align_self(s.align_self),
-            "justify-items" => serialize_align_items(s.justify_items),
-            "justify-self" => serialize_align_self(s.justify_self),
-            "row-gap" => if s.row_gap.is_auto() { "normal".into() } else { len(&s.row_gap) },
-            "column-gap" => if s.column_gap.is_auto() { "normal".into() } else { len(&s.column_gap) },
-            "flex-grow" => if resolved.is_none() { s.flex_grow.to_string() } else { trim_f32(s.flex_grow) },
-            "flex-shrink" => if resolved.is_none() { s.flex_shrink.to_string() } else { trim_f32(s.flex_shrink) },
+            "vertical-align" => serialize_vertical_align(&s.box_.vertical_align, &len),
+            // The logical keyword survives side resolution; a physical or
+            // unresolved used value (e.g. set directly by an animation
+            // sample) is its own computed value.
+            "float" => serialize_float(match (s.box_.float, s.box_.specified_float) {
+                (crate::types::Float::Left | crate::types::Float::Right,
+                    specified @ (crate::types::Float::InlineStart | crate::types::Float::InlineEnd)) => specified,
+                (used, _) => used,
+            }),
+            "justify-content" => serialize_justify_content(s.layout.justify_content),
+            "align-items" => serialize_align_items(s.layout.align_items),
+            "align-content" => serialize_align_content(s.layout.align_content),
+            "align-self" => serialize_align_self(s.layout.align_self),
+            "justify-items" => serialize_align_items(s.layout.justify_items),
+            "justify-self" => serialize_align_self(s.layout.justify_self),
+            "row-gap" => if s.layout.row_gap.is_auto() { "normal".into() } else { len(&s.layout.row_gap) },
+            "column-gap" => if s.layout.column_gap.is_auto() { "normal".into() } else { len(&s.layout.column_gap) },
+            "flex-grow" => if resolved.is_none() { s.layout.flex_grow.to_string() } else { trim_f32(s.layout.flex_grow) },
+            "flex-shrink" => if resolved.is_none() { s.layout.flex_shrink.to_string() } else { trim_f32(s.layout.flex_shrink) },
             "flex-basis" => {
-                if resolved.is_none() && crate::css::length_needs_container_context(&s.flex_basis) {
+                if resolved.is_none() && crate::css::length_needs_container_context(&s.layout.flex_basis) {
                     return None;
                 }
-                sizing_len(&s.flex_basis)
+                sizing_len(&s.layout.flex_basis)
             },
-            "flex-wrap" => match s.flex_wrap {
-                FlexWrap::Nowrap => "nowrap",
-                FlexWrap::Wrap => "wrap",
-                FlexWrap::WrapReverse => "wrap-reverse",
-            }.into(),
-            "order" => s.order.to_string(),
+            "flex-wrap" => s.layout.flex_wrap.as_css().into(),
+            "flex-line-count" => s.layout.flex_line_count.to_string(),
+            "order" => s.layout.order.to_string(),
             "contain" => {
                 if s.rare().contain.is_empty() {
                     "none".to_string()
@@ -985,7 +1446,7 @@ impl Document {
                     s.rare().contain.clone()
                 }
             }
-            "content-visibility" => match s.content_visibility {
+            "content-visibility" => match s.box_.content_visibility {
                 ContentVisibility::Visible => "visible",
                 ContentVisibility::Auto => "auto",
                 ContentVisibility::Hidden => "hidden",
@@ -998,11 +1459,11 @@ impl Document {
                 };
                 shorthand_pair_values(
                     axis(
-                        &s.contain_intrinsic_width,
+                        &s.box_.contain_intrinsic_width,
                         s.rare().contain_intrinsic_width_auto,
                     ),
                     axis(
-                        &s.contain_intrinsic_height,
+                        &s.box_.contain_intrinsic_height,
                         s.rare().contain_intrinsic_height_auto,
                     ),
                 )
@@ -1017,26 +1478,50 @@ impl Document {
                 let value = len(length);
                 if auto { format!("auto {value}") } else { value }
             }
-            "color-scheme" => s.color_scheme.clone(),
-            "forced-color-adjust" => s.forced_color_adjust.clone(),
+            "color-scheme" => s.text.color_scheme.clone(),
+            "isolation" => if s.effects.isolation { "isolate" } else { "auto" }.into(),
+            "mix-blend-mode" => {
+                use crate::types::MixBlendMode::*;
+                match s.effects.mix_blend_mode {
+                    Normal => "normal",
+                    Multiply => "multiply",
+                    Screen => "screen",
+                    Overlay => "overlay",
+                    Darken => "darken",
+                    Lighten => "lighten",
+                    ColorDodge => "color-dodge",
+                    ColorBurn => "color-burn",
+                    HardLight => "hard-light",
+                    SoftLight => "soft-light",
+                    Difference => "difference",
+                    Exclusion => "exclusion",
+                    Hue => "hue",
+                    Saturation => "saturation",
+                    Color => "color",
+                    Luminosity => "luminosity",
+                    PlusLighter => "plus-lighter",
+                }.into()
+            },
+            "forced-color-adjust" => s.text.forced_color_adjust.clone(),
             "background-image" => serialize_background_image(s, &len, base_url),
+            "content" => serialize_element_content(&s.rare().content, &len, base_url),
             "background-position" => format!(
                 "{} {}",
-                len(&s.background_position_x),
-                len(&s.background_position_y)
+                len(&s.background.background_position_x),
+                len(&s.background.background_position_y)
             ),
-            "background-position-x" if s.rare().additional_background_layers.is_empty() => len(&s.background_position_x),
-            "background-position-y" if s.rare().additional_background_layers.is_empty() => len(&s.background_position_y),
+            "background-position-x" if s.rare().additional_background_layers.is_empty() => len(&s.background.background_position_x),
+            "background-position-y" if s.rare().additional_background_layers.is_empty() => len(&s.background.background_position_y),
             "background-size" => serialize_background_size(s, &len),
-            "background-repeat" => serialize_background_repeat(s.background_repeat),
-            "background-attachment" => serialize_background_attachment(s.background_attachment),
-            "background-origin" => serialize_background_clip(s.background_origin),
-            "background-clip" => serialize_background_clip(s.background_clip),
-            "background-blend-mode" => s.background_blend_mode.clone(),
+            "background-repeat" => serialize_background_repeat(s.background.background_repeat),
+            "background-attachment" => serialize_background_attachment(s.background.background_attachment),
+            "background-origin" => serialize_background_clip(s.background.background_origin),
+            "background-clip" => serialize_background_clip(s.background.background_clip),
+            "background-blend-mode" => s.background.background_blend_mode.clone(),
             "transition" => serialize_transition_shorthand(s),
             "will-change" => {
                 let mut names = Vec::new();
-                if crate::css::property_defs::for_each_will_change_name(&s.will_change, |name| {
+                if crate::css::property_defs::for_each_will_change_name(&s.effects.will_change, |name| {
                     names.push(serialize_identifier(name));
                 })
                 .is_some()
@@ -1062,59 +1547,115 @@ impl Document {
             "animation-play-state" => serialize_animation_play_state(s),
             "animation-composition" => serialize_animation_composition(s),
             "overflow-anchor" => s.overflow_anchor.clone(),
-            "overflow-clip-margin" => {
-                if let Some((edge, offset)) =
-                    crate::css::parse_overflow_clip_margin(&s.overflow_clip_margin)
-                {
-                    let value = len(&offset);
-                    match edge {
-                        crate::css::OverflowClipBox::Padding => value,
-                        crate::css::OverflowClipBox::Content
-                        | crate::css::OverflowClipBox::Border => {
-                            let box_name = if edge == crate::css::OverflowClipBox::Content {
-                                "content-box"
-                            } else {
-                                "border-box"
-                            };
-                            if value == "0px" {
-                                box_name.to_string()
-                            } else {
-                                format!("{box_name} {value}")
-                            }
-                        }
-                    }
-                } else {
-                    s.overflow_clip_margin.clone()
-                }
+            "overflow-clip-margin" | "overflow-clip-margin-inline" | "overflow-clip-margin-block"
+            | "overflow-clip-margin-top" | "overflow-clip-margin-right" | "overflow-clip-margin-bottom"
+            | "overflow-clip-margin-left" | "overflow-clip-margin-block-start"
+            | "overflow-clip-margin-block-end" | "overflow-clip-margin-inline-start"
+            | "overflow-clip-margin-inline-end" => {
+                // css-overflow-4 §3.2: a shorthand serializes only when its
+                // sides agree (by computed value).
+                let id = crate::css::properties::resolve(property);
+                let ids = crate::css::clip_margin_shorthand_sides(id).unwrap_or(std::slice::from_ref(&id));
+                let mut serialized = ids.iter().map(|&side| {
+                    let source = crate::css::clip_margin_longhand_value(s, side)
+                        .unwrap_or(s.overflow_clip_margin.as_str());
+                    serialize_clip_margin(source, &len)
+                });
+                let first = serialized.next().unwrap_or_default();
+                if serialized.all(|other| other == first) { first } else { String::new() }
+            }
+            "container-type" => crate::css::scroll_state::serialize_container_type(
+                s.container_type, s.rare().container_scroll_state, s.rare().container_anchored),
+            "container-name" => if s.container_name.trim().is_empty() { "none".to_owned() }
+                else { s.container_name.trim().to_owned() },
+            "container" => {
+                let name = if s.container_name.trim().is_empty() { "none" } else { s.container_name.trim() };
+                let kind = crate::css::scroll_state::serialize_container_type(
+                    s.container_type, s.rare().container_scroll_state, s.rare().container_anchored);
+                if kind == "normal" { name.to_owned() } else { format!("{name} / {kind}") }
             }
             "anchor-name" => s.anchor_name.clone(),
+            "anchor-scope" => s.rare().anchor_scope.as_str().to_owned(),
             "position-anchor" => s.position_anchor.clone(),
+            "position-area" => s.rare().position_area.as_str().to_owned(),
+            "position-try-fallbacks" => s.rare().position_try_fallbacks.as_str().to_owned(),
+            "position-try-order" => s.rare().position_try_order.as_css_str().to_owned(),
+            "position-visibility" => if s.rare().position_visibility.is_none() { "anchors-visible".to_owned() }
+                else { s.rare().position_visibility.as_str().to_owned() },
             "view-transition-name" => s.view_transition_name.clone(),
+            "view-transition-class" => s.rare().view_transition_class()
+                .map_or_else(|| "none".to_owned(), |classes| classes.0.join(" ")),
+            "view-transition-scope" => if s.rare().view_transition_scope_all() { "all" } else { "none" }.to_owned(),
+            "view-transition-group" => s.rare().view_transition_group().css_text(),
             "animation-timeline" => s.animation_timeline.clone(),
             "scroll-timeline" => s.scroll_timeline.clone(),
+            "scroll-timeline-name" => crate::css::property_defs::serialize_scroll_timeline_part(s, false),
+            "scroll-timeline-axis" => crate::css::property_defs::serialize_scroll_timeline_part(s, true),
+            "animation-range" => match s.rare().animation_range.as_deref() {
+                None => "normal".to_owned(),
+                Some((starts, ends)) => match (crate::types::TimelineRangeEdge::parse_list(starts),
+                    crate::types::TimelineRangeEdge::parse_list(ends)) {
+                    (Some(starts), Some(ends)) if starts.len() == ends.len() =>
+                        crate::types::serialize_animation_range(&starts, &ends),
+                    _ => String::new(),
+                },
+            },
+            "animation-range-start" => s.rare().animation_range.as_deref().map_or("normal".to_owned(), |range| range.0.clone()),
+            "animation-range-end" => s.rare().animation_range.as_deref().map_or("normal".to_owned(), |range| range.1.clone()),
+            "view-timeline" => s.rare().view_timeline.as_deref().unwrap_or("none").to_owned(),
+            "view-timeline-name" => crate::types::serialize_view_timeline_part(&crate::css::property_defs::view_timeline_entries(s), "name"),
+            "view-timeline-axis" => crate::types::serialize_view_timeline_part(&crate::css::property_defs::view_timeline_entries(s), "axis"),
+            "view-timeline-inset" => crate::types::serialize_view_timeline_part(&crate::css::property_defs::view_timeline_entries(s), "inset"),
+            "timeline-scope" => s.rare().timeline_scope.as_deref().unwrap_or("none").to_owned(),
             "offset-path" => s.offset_path.clone(),
+            "offset-distance" => crate::types::motion::serialize_offset_distance(s),
+            "offset-rotate" => crate::types::motion::serialize_offset_rotate(s),
+            "offset-anchor" => crate::types::motion::serialize_offset_anchor(s),
+            "offset-position" => crate::types::motion::serialize_offset_position(s),
             "shape-outside" => s.shape_outside.clone(),
+            "clip-path" => crate::css::clip_path_value::computed_css(s, crate::css::clip_path_value::Lengths {
+                font_px, root_font_px: root_px, viewport: Some((vw, context.viewport_h)) }),
             "shape-margin" => len(&s.shape_margin),
+            "shape-image-threshold" => format!("{}", s.shape_image_threshold),
+            "object-position" => format!("{} {}",
+                len(&s.box_.object_position_x), len(&s.box_.object_position_y)),
             "scrollbar-width" => s.scrollbar_width.clone(),
             "scrollbar-gutter" => s.scrollbar_gutter.clone(),
             "scrollbar-color" => serialize_scrollbar_color(s),
-            "caret-color" => s
-                .caret_color
-                .map(serialize_color)
-                .unwrap_or_else(|| "auto".to_string()),
+            // CSSOM resolved value: the used colour, so `auto` and
+            // `currentcolor` read back as this element's `color` (WPT
+            // css-ui/parsing/caret-color-computed.html, Chrome 155).
+            // Computed values keep `auto` and `currentcolor` for style queries.
+            // The optional second component (the colour of the character
+            // under a block caret) is omitted when `auto`.
+            "caret-color" => {
+                let component = |color: Option<crate::types::Color>, current: bool| match (stage, color) {
+                    (PropertyValueStage::Computed, None) => "auto".to_string(),
+                    (PropertyValueStage::Computed, Some(_)) if current => "currentcolor".to_string(),
+                    (_, color) => serialize_color(color.unwrap_or(s.text.color)),
+                };
+                let first = component(s.text.caret_color, s.text.caret_current_color);
+                match s.text.caret_text_color {
+                    Some(_) => format!("{first} {}", component(s.text.caret_text_color, s.text.caret_text_current_color)),
+                    None => first,
+                }
+            }
+            "caret-shape" => s.text.caret_shape.as_css_str().to_string(),
+            "caret-animation" => if s.text.caret_animation_manual { "manual" } else { "auto" }.to_string(),
             "accent-color" => s
                 .rare()
                 .accent_color
                 .map(serialize_color)
                 .unwrap_or_else(|| "auto".to_string()),
-            "pointer-events" => serialize_pointer_events(s.pointer_events),
+            "pointer-events" => serialize_pointer_events(s.text.pointer_events),
             "image-rendering" => s.rare().image_rendering.as_css_str().to_owned(),
             "mask-type" => s.rare().svg_mask_type.as_css_str().to_owned(),
+            "vector-effect" => if s.rare().svg_non_scaling_stroke { "non-scaling-stroke" } else { "none" }.to_owned(),
             "box-decoration-break" | "-webkit-box-decoration-break" =>
                 s.rare().box_decoration_break.as_css_str().to_owned(),
             "user-select" => serialize_user_select(s.user_select),
             "resize" => serialize_resize(s.resize),
-            "tab-size" => match &s.rare().tab_size {
+            "tab-size" => match &s.text.tab_size {
                 TabSize::Number(number) => number.to_string(),
                 TabSize::Length(length) => px(length
                     .resolve_vp(font_px, 0.0, root_px, vw, context.viewport_h)
@@ -1142,12 +1683,42 @@ impl Document {
             "appearance" => s.appearance.clone(),
             "slider-orientation" => s.rare().slider_orientation.as_str().to_string(),
             "field-sizing" => s.field_sizing.clone(),
-            "interpolate-size" => s.interpolate_size.clone(),
+            // css-grid-3 §4.2: a negative `calc()` clamps to 0 (WPT
+            // `grid-lanes/tentative/parsing/flow-tolerance-computed.html`).
+            "flow-tolerance" | "fit-tolerance" => match &s.rare().flow_tolerance {
+                crate::types::FlowTolerance::Normal => "normal".into(),
+                crate::types::FlowTolerance::Infinite => "infinite".into(),
+                crate::types::FlowTolerance::Length(length) => {
+                    let out = len(length);
+                    if out.starts_with('-') && out.ends_with("px") { "0px".into() } else { out }
+                }
+            },
+            "grid-lanes-direction" => s.rare().grid_lanes_direction.css(),
+            "grid-lanes-pack" => if s.rare().grid_lanes_pack_dense { "dense" } else { "normal" }.into(),
+            // css-rhythm-1 §2.1: an absolute length; a negative `calc()`
+            // clamps to 0 (WPT css-rhythm `parsing/block-step-size-computed`).
+            "block-step-size" | "block-step" => {
+                let size = s.rare().block_step_size.as_ref().map(|length| {
+                    let out = len(length);
+                    if out.starts_with('-') && out.ends_with("px") { "0px".into() } else { out }
+                });
+                let keywords = s.rare().block_step;
+                if property == "block-step" { crate::css::rhythm::shorthand_css_from(size, keywords) }
+                else { size.unwrap_or_else(|| "none".into()) }
+            }
+            "block-step-insert" => crate::css::rhythm::insert_css(s.rare().block_step.insert()).into(),
+            "block-step-align" => crate::css::rhythm::align_css(s.rare().block_step.align()).into(),
+            "block-step-round" => crate::css::rhythm::round_css(s.rare().block_step.round()).into(),
+            "interpolate-size" => s.text.interpolate_size.clone(),
+            "interactivity" => if s.text.interactivity_inert { "inert" } else { "auto" }.to_string(),
             "margin-trim" => s.margin_trim.clone(),
             "border-spacing" => shorthand_pair_values(
                 len(&s.border_spacing_h), len(&s.border_spacing_v)),
-            "caption-side" => s.caption_side.as_css_str().to_string(),
-            "text-underline-position" => match s.text_underline_position {
+            "caption-side" => s.text.caption_side.as_css_str().to_string(),
+            "border-collapse" => if s.text.border_collapse { "collapse" } else { "separate" }.to_string(),
+            "empty-cells" => if s.text.empty_cells_hide { "hide" } else { "show" }.to_string(),
+            "table-layout" => if s.table_layout_fixed { "fixed" } else { "auto" }.to_string(),
+            "text-underline-position" => match s.text.text_underline_position {
                 TextUnderlinePosition::Auto => "auto",
                 TextUnderlinePosition::FromFont => "from-font",
                 TextUnderlinePosition::Under => "under",
@@ -1160,22 +1731,46 @@ impl Document {
             }
             .to_string(),
             "column-count" => s
-                .column_count
+                .layout.column_count
                 .map(|count| count.to_string())
                 .unwrap_or_else(|| "auto".to_string()),
             "column-width" => {
-                if resolved.is_none() && crate::css::length_needs_container_context(&s.column_width) {
+                if resolved.is_none() && (crate::css::length_needs_container_context(&s.layout.column_width)
+                    || s.layout.column_width.has_font_relative() || s.layout.column_width.has_logical_viewport())
+                {
                     return None;
                 }
-                serialize_computed_length(&s.column_width, &|value| {
+                serialize_computed_length(&s.layout.column_width, &|value| {
                     value.resolve_vp(font_px, 0.0, root_px, vw, context.viewport_h).max(0.0)
                 })
             },
-            "column-rule-width" => len(&s.column_rule_width),
-            "column-rule-style" => serialize_border_style(s.column_rule_style),
-            "column-rule-color" => serialize_color(s.column_rule_color),
-            "column-fill" => { if s.column_fill { "balance" } else { "auto" } }.to_string(),
-            "column-span" => { if s.column_span_all { "all" } else { "none" } }.to_string(),
+            "column-height" => {
+                if resolved.is_none() && (crate::css::length_needs_container_context(&s.layout.column_height)
+                    || s.layout.column_height.has_font_relative() || s.layout.column_height.has_logical_viewport())
+                {
+                    return None;
+                }
+                serialize_computed_length(&s.layout.column_height, &|value| {
+                    value.resolve_vp(font_px, 0.0, root_px, vw, context.viewport_h).max(0.0)
+                })
+            },
+            "column-rule-width" => len(&s.layout.column_rule_width),
+            "column-rule-style" => serialize_border_style(s.layout.column_rule_style),
+            "column-rule-color" => s.layout.gap_rule_colors[0].as_deref()
+                .map_or_else(|| box_color(s.layout.column_rule_color, CURRENT_COLOR_COLUMN_RULE),
+                    |list| list.css_text()),
+            "row-rule-width" => len(&s.layout.row_rule_width),
+            "row-rule-style" => serialize_border_style(s.layout.row_rule_style),
+            "row-rule-color" => {
+                if let Some(list) = s.layout.gap_rule_colors[1].as_deref() {
+                    list.css_text()
+                } else if stage == PropertyValueStage::Computed && s.layout.row_rule_color.is_none()
+                    && s.layout.row_rule_color_function.is_none()
+                {
+                    "currentcolor".into()
+                } else { serialize_color(s.layout.resolved_row_rule_color(s.text.color)) }
+            },
+            "column-span" => { if s.layout.column_span_all { "all" } else { "none" } }.to_string(),
             _ => return None,
         };
         known_lengths.get().then_some(value)
@@ -1185,6 +1780,51 @@ impl Document {
 /// Zero with the sign stripped. Negating `0.0` yields `-0.0`, which formats
 /// as `"-0"` — and a relative box with no offsets answered `"-0px"` for its
 /// mirrored edge.
+/// `[<visual-box>] [<length>]`, omitting `padding-box` and a zero offset
+/// beside a box (Chrome 154 agrees for the shorthand).
+fn serialize_clip_margin(source: &str, len: &impl Fn(&crate::types::CssLength) -> String) -> String {
+    let Some((edge, offset)) = crate::css::parse_overflow_clip_margin(source) else {
+        return source.to_owned();
+    };
+    let value = len(&offset);
+    let box_name = match edge {
+        crate::css::OverflowClipBox::Padding => return value,
+        crate::css::OverflowClipBox::Content => "content-box",
+        crate::css::OverflowClipBox::Border => "border-box",
+    };
+    if value == "0px" { box_name.to_owned() } else { format!("{box_name} {value}") }
+}
+
+/// css-grid-1 §7.2.6, css-grid-2 §7.2.6: the resolved value of a grid
+/// container's `grid-template-columns`/`-rows` is its used track list: every
+/// track in px (implicit and collapsed ones included, no `repeat()`), with
+/// each line's names, or `none` without tracks. A subgridded axis lists
+/// `subgrid` and the names of each line of its span. Other boxes keep the
+/// computed value (`None`).
+fn resolved_grid_template(node: &crate::types::WebCore, style: &crate::types::ComputedStyle, rows: bool)
+    -> Option<String> {
+    use crate::types::Display;
+    if !matches!(style.box_.display, Display::Grid | Display::InlineGrid) { return None; }
+    let axis = &node.layout.rare_geometry.as_ref()?.grid_tracks.as_ref()?[rows as usize];
+    let names = |line: &Vec<String>| format!("[{}]", line.iter().map(|name| serialize_identifier(name))
+        .collect::<Vec<_>>().join(" "));
+    if axis.subgrid {
+        let mut parts = vec!["subgrid".to_owned()];
+        parts.extend(axis.names.iter().map(names));
+        return Some(parts.join(" "));
+    }
+    if axis.sizes.is_empty() { return Some("none".to_owned()); }
+    let mut parts = Vec::new();
+    for (line, size) in axis.sizes.iter().enumerate() {
+        if let Some(line) = axis.names.get(line).filter(|line| !line.is_empty()) { parts.push(names(line)); }
+        parts.push(px(*size));
+    }
+    if let Some(line) = axis.names.last().filter(|line| !line.is_empty() && axis.names.len() > axis.sizes.len()) {
+        parts.push(names(line));
+    }
+    Some(parts.join(" "))
+}
+
 fn px(v: f32) -> String {
     format!("{}px", if v == 0.0 { 0.0 } else { v })
 }
@@ -1205,7 +1845,14 @@ pub(crate) const GRID_LONGHANDS: &[&str] = &[
     "grid-auto-rows", "grid-auto-columns", "grid-auto-flow",
 ];
 
+fn grid_placement_computed_css(style: &crate::types::ComputedStyle, property: &str) -> Option<String> {
+    let indices = crate::css::grid_parse::placement_indices(crate::css::properties::resolve(property))?;
+    Some(indices.iter().map(|index| crate::css::grid_parse::computed_grid_line(style, *index).css())
+        .collect::<Vec<_>>().join(" / "))
+}
+
 pub(crate) fn grid_shorthand_longhands(property: &str) -> Option<&'static [&'static str]> {
+    if let Some(names) = crate::css::grid_parse::placement_shorthand_longhands(property) { return Some(names); }
     match property {
         "grid" => Some(GRID_LONGHANDS),
         "grid-template" => Some(&GRID_LONGHANDS[..3]),
@@ -1243,12 +1890,41 @@ fn grid_line_names_css(names: &std::collections::HashMap<String, Vec<usize>>, po
     (!names.is_empty()).then(|| format!("[{}]", names.join(" ")))
 }
 
+/// The auto-repeat pattern a subgrid axis serializes: `Subgrid` placeholders
+/// for its `repeat(auto-fill, <line-names>+)`.
+fn subgrid_fill_or(repeat: &[crate::types::GridTrackSize], fill: Option<(usize, usize, usize)>, subgrid: bool)
+    -> std::borrow::Cow<'_, [crate::types::GridTrackSize]> {
+    match fill.filter(|_| subgrid) {
+        Some((at, count, fixed)) => std::borrow::Cow::Owned(vec![crate::types::GridTrackSize {
+            value: at as f32, min_value: fixed as f32, ..crate::types::GridTrackSize::subgrid() }; count]),
+        None => std::borrow::Cow::Borrowed(repeat),
+    }
+}
+
 fn grid_tracks_css(tracks: &[crate::types::GridTrackSize],
     names: &std::collections::HashMap<String, Vec<usize>>, repeat: &[crate::types::GridTrackSize],
+    repeat_names: Option<&std::collections::HashMap<String, Vec<usize>>>,
     auto_fit: bool, subgrid: bool, length: &impl Fn(&crate::types::CssLength) -> String) -> String {
     if subgrid {
         let mut parts = vec!["subgrid".to_owned()];
-        for position in 0..=names.values().flatten().copied().max().unwrap_or(0) {
+        // A `Subgrid` placeholder pattern is `repeat(auto-fill, ...)` at the
+        // line its `value` names.
+        let auto_fill = repeat.first().filter(|track| track.is_subgrid()).map(|track| track.value as usize);
+        let last = names.values().flatten().copied().max();
+        let lines = match (last, auto_fill) {
+            (Some(last), Some(at)) => (last + 1).max(at),
+            (Some(last), None) => last + 1,
+            (None, Some(at)) => at,
+            (None, None) => 0,
+        };
+        for position in 0..=lines {
+            if auto_fill == Some(position) {
+                let pattern = (0..repeat.len()).map(|index| repeat_names
+                    .and_then(|names| grid_line_names_css(names, index)).unwrap_or_else(|| "[]".into()))
+                    .collect::<Vec<_>>();
+                parts.push(format!("repeat(auto-fill, {})", pattern.join(" ")));
+            }
+            if position == lines { break; }
             if let Some(names) = grid_line_names_css(names, position) { parts.push(names); }
             else if !names.is_empty() { parts.push("[]".into()); }
         }
@@ -1259,8 +1935,15 @@ fn grid_tracks_css(tracks: &[crate::types::GridTrackSize],
     for (index, track) in tracks.iter().enumerate() {
         if let Some(names) = grid_line_names_css(names, index) { parts.push(names); }
         if track.kind == crate::types::GridTrackKind::Auto && track.value == -1.0 && !repeat.is_empty() {
+            let mut pattern = Vec::new();
+            let pattern_names = |position| repeat_names.and_then(|names| grid_line_names_css(names, position));
+            for (position, track) in repeat.iter().enumerate() {
+                pattern.extend(pattern_names(position));
+                pattern.push(grid_track_css(track, length));
+            }
+            pattern.extend(pattern_names(repeat.len()));
             parts.push(format!("repeat({}, {})", if auto_fit { "auto-fit" } else { "auto-fill" },
-                repeat.iter().map(|track| grid_track_css(track, length)).collect::<Vec<_>>().join(" ")));
+                pattern.join(" ")));
         } else { parts.push(grid_track_css(track, length)); }
     }
     if let Some(names) = grid_line_names_css(names, tracks.len()) { parts.push(names); }
@@ -1277,12 +1960,15 @@ fn grid_areas_css(areas: &[Vec<String>]) -> String {
 pub(crate) fn parsed_grid_tracks_css(list: &crate::css::grid_parse::ParsedTrackList) -> String {
     let subgrid = list.tracks.first().is_some_and(|track| track.is_subgrid());
     let tracks = if subgrid { &[][..] } else { list.tracks.as_slice() };
-    grid_tracks_css(tracks, &list.line_names, &list.auto_repeat, list.auto_fit, subgrid,
+    grid_tracks_css(tracks, &list.line_names, &list.auto_repeat, Some(&list.auto_repeat_names), list.auto_fit, subgrid,
         &crate::html::serializer::serialize_length)
 }
 
 /// Shared checked expansion for CSSOM and cached keyframe preparation.
 pub(crate) fn expand_grid_shorthand(property: &str, source: &str) -> Option<Vec<(&'static str, String)>> {
+    if crate::css::grid_parse::placement_shorthand_longhands(property).is_some() {
+        return crate::css::grid_parse::placement_inline_expansion(property, source);
+    }
     let names = grid_shorthand_longhands(property)?;
     if let Some(keyword) = crate::css::css_wide_keyword(source) {
         return Some(names.iter().map(|name| (*name, keyword.to_owned())).collect());
@@ -1313,6 +1999,9 @@ fn grid_flow_css(flow: crate::types::GridAutoFlow) -> &'static str {
 }
 
 pub(crate) fn grid_shorthand_css(property: &str, values: &[String]) -> String {
+    if crate::css::grid_parse::placement_shorthand_longhands(property).is_some() {
+        return crate::css::grid_parse::placement_shorthand_css(property, values);
+    }
     let Some(names) = grid_shorthand_longhands(property) else { return String::new(); };
     if values.len() != names.len() || values.iter().any(String::is_empty) { return String::new(); }
     if let Some(keyword) = crate::css::css_wide_keyword(&values[0]) {
@@ -1361,14 +2050,16 @@ pub(crate) fn grid_style_value(style: &crate::types::ComputedStyle, property: &s
     let auto = |first, rest: &[crate::types::GridTrackSize]| std::iter::once(first).chain(rest)
         .map(|track| grid_track_css(track, length)).collect::<Vec<_>>().join(" ");
     Some(match property {
-        "grid-template-rows" => grid_tracks_css(&rare.grid_template_rows, &style.grid_row_line_names,
-            &[], false, style.subgrid_rows, length),
-        "grid-template-columns" => grid_tracks_css(&rare.grid_template_columns, &style.grid_col_line_names,
-            &rare.auto_repeat_columns, rare.auto_fit_columns, style.subgrid_columns, length),
+        "grid-template-rows" => grid_tracks_css(&rare.grid_template_rows, &style.layout.grid_row_line_names,
+            &subgrid_fill_or(&rare.auto_repeat_rows, rare.subgrid_auto_fill[1], style.layout.subgrid_rows), rare.auto_repeat_line_names.as_ref().map(|names| &names[1]),
+            rare.auto_fit_rows, style.layout.subgrid_rows, length),
+        "grid-template-columns" => grid_tracks_css(&rare.grid_template_columns, &style.layout.grid_col_line_names,
+            &subgrid_fill_or(&rare.auto_repeat_columns, rare.subgrid_auto_fill[0], style.layout.subgrid_columns), rare.auto_repeat_line_names.as_ref().map(|names| &names[0]),
+            rare.auto_fit_columns, style.layout.subgrid_columns, length),
         "grid-template-areas" => grid_areas_css(&rare.grid_template_areas),
-        "grid-auto-rows" => auto(&style.grid_auto_rows, &rare.grid_auto_rows_tail),
-        "grid-auto-columns" => auto(&style.grid_auto_columns, &rare.grid_auto_columns_tail),
-        "grid-auto-flow" => grid_flow_css(style.grid_auto_flow).into(),
+        "grid-auto-rows" => auto(&style.layout.grid_auto_rows, &rare.grid_auto_rows_tail),
+        "grid-auto-columns" => auto(&style.layout.grid_auto_columns, &rare.grid_auto_columns_tail),
+        "grid-auto-flow" => grid_flow_css(style.layout.grid_auto_flow).into(),
         "grid" | "grid-template" => grid_shorthand_css(property,
             &grid_shorthand_longhands(property)?.iter().map(|name| grid_style_value(style, name, length).unwrap())
                 .collect::<Vec<_>>()),
@@ -1397,12 +2088,12 @@ mod grid_computed_integration_tests {
             let serialized = grid_style_value(&style, "grid", &crate::html::serializer::serialize_length).unwrap();
             assert!(!serialized.is_empty(), "{source}");
             assert_eq!(expand_grid_shorthand("grid", &serialized), Some(expanded));
-            assert_eq!(style.gap, crate::types::CssLength::Px(9.0));
-            let auto_rows = style.grid_auto_rows.clone();
-            let flow = style.grid_auto_flow;
+            assert_eq!(style.layout.gap, crate::types::CssLength::Px(9.0));
+            let auto_rows = style.layout.grid_auto_rows.clone();
+            let flow = style.layout.grid_auto_flow;
             crate::css::apply_property(&mut style, "grid-template", "none");
-            assert_eq!(style.grid_auto_rows, auto_rows);
-            assert_eq!(style.grid_auto_flow, flow);
+            assert_eq!(style.layout.grid_auto_rows, auto_rows);
+            assert_eq!(style.layout.grid_auto_flow, flow);
         }
     }
 
@@ -1432,6 +2123,24 @@ fn serialize_quotes(quotes: &crate::types::CssQuotes) -> String {
     }
 }
 
+/// css-text-decor-4 §3.1: a bare `filled`/`open` computes to `circle` in a
+/// horizontal typographic mode and `sesame` in a vertical one; a string is
+/// re-quoted like every other string value (Chrome 156, WPT
+/// `text-emphasis-style-computed`).
+fn serialize_text_emphasis_style(s: &crate::types::ComputedStyle) -> String {
+    let value = s.text.text_emphasis_style.trim();
+    if value.len() >= 2 && value.starts_with('"') && value.ends_with('"') {
+        return format!("\"{}\"", serialize_css_string(&value[1..value.len() - 1]));
+    }
+    // The same test paint applies (`text_emphasis_mark`).
+    let vertical = s.text.writing_mode != crate::types::WritingMode::HorizontalTB;
+    match value {
+        "filled" => if vertical { "sesame".to_owned() } else { "circle".to_owned() },
+        "open" => if vertical { "open sesame".to_owned() } else { "open circle".to_owned() },
+        other => other.to_owned(),
+    }
+}
+
 fn serialize_text_overflow(value: &crate::types::TextOverflow) -> String {
     use crate::types::TextOverflow;
     match value {
@@ -1443,6 +2152,14 @@ fn serialize_text_overflow(value: &crate::types::TextOverflow) -> String {
             serialize_text_overflow(&edges[0]),
             serialize_text_overflow(&edges[1])
         ),
+    }
+}
+
+fn serialize_block_ellipsis(value: &crate::types::BlockEllipsis) -> String {
+    match value {
+        crate::types::BlockEllipsis::NoEllipsis => "no-ellipsis".to_owned(),
+        crate::types::BlockEllipsis::Auto => "auto".to_owned(),
+        crate::types::BlockEllipsis::String(text) => format!("\"{}\"", serialize_css_string(text)),
     }
 }
 
@@ -1479,10 +2196,12 @@ where
 /// `"rgba(0, 0, 0, 0)"`, never the keyword `transparent` (measured).
 fn serialize_text_decoration_line(style: &crate::types::ComputedStyle) -> String {
     let mut lines = Vec::with_capacity(3);
-    if style.text_decoration.underline { lines.push("underline"); }
-    if style.text_decoration.overline { lines.push("overline"); }
-    if style.text_decoration.strikethrough { lines.push("line-through"); }
-    if style.text_decoration.blink { lines.push("blink"); }
+    if style.box_.text_decoration.underline { lines.push("underline"); }
+    if style.box_.text_decoration.overline { lines.push("overline"); }
+    if style.box_.text_decoration.strikethrough { lines.push("line-through"); }
+    if style.box_.text_decoration.blink { lines.push("blink"); }
+    if style.box_.text_decoration.spelling_error { lines.push("spelling-error"); }
+    if style.box_.text_decoration.grammar_error { lines.push("grammar-error"); }
     if lines.is_empty() { "none".to_string() } else { lines.join(" ") }
 }
 
@@ -1490,10 +2209,10 @@ fn decoration_computed_shorthand(style: &crate::types::ComputedStyle, thickness:
     let thickness = if style.rare().text_decoration_from_font { "from-font".into() } else { thickness };
     crate::css::value_parse::decoration_shorthand_css(&[
         serialize_text_decoration_line(style),
-        serialize_text_decoration_style(style.text_decoration_style).into(),
+        serialize_text_decoration_style(style.box_.text_decoration_style).into(),
         if style.rare().text_decoration_current_color
-            && style.text_decoration_color.unwrap_or(style.color) == style.color { "currentcolor".into() }
-            else { serialize_color(style.text_decoration_color.unwrap_or(style.color)) }, thickness,
+            && style.box_.text_decoration_color.unwrap_or(style.text.color) == style.text.color { "currentcolor".into() }
+            else { serialize_color(style.box_.text_decoration_color.unwrap_or(style.text.color)) }, thickness,
     ])
 }
 
@@ -1502,7 +2221,31 @@ fn serialize_text_decoration_style(style: crate::types::TextDecorationStyle) -> 
     match style { Solid => "solid", Double => "double", Dotted => "dotted", Dashed => "dashed", Wavy => "wavy" }
 }
 
-fn serialize_color(c: crate::types::Color) -> String {
+/// fill-stroke-3 `text-decoration-fill`/`-stroke`: as specified, with the
+/// colour in its computed form (WPT `text-decoration-fill-computed`).
+fn decoration_paint_css(paint: &crate::types::DecorationPaint) -> String {
+    use crate::types::DecorationPaint as P;
+    match paint {
+        P::MatchText => "match-text".to_string(),
+        P::None => "none".to_string(),
+        P::ContextFill => "context-fill".to_string(),
+        P::ContextStroke => "context-stroke".to_string(),
+        P::CurrentColor => "currentcolor".to_string(),
+        P::Color(color) => serialize_color(*color),
+        P::Url(url, fallback) => {
+            let escaped: String = url.chars().flat_map(|c| match c {
+                '"' | '\\' => vec!['\\', c],
+                c => vec![c],
+            }).collect();
+            match fallback {
+                None => format!("url(\"{escaped}\")"),
+                Some(fallback) => format!("url(\"{escaped}\") {}", decoration_paint_css(fallback)),
+            }
+        }
+    }
+}
+
+pub(crate) fn serialize_color(c: crate::types::Color) -> String {
     if c.a == 255 {
         format!("rgb({}, {}, {})", c.r, c.g, c.b)
     } else {
@@ -1563,6 +2306,7 @@ fn serialize_scrollbar_color(s: &crate::types::ComputedStyle) -> String {
 struct BackgroundImageReadback<'a> {
     url: &'a str,
     image_set: Option<&'a str>,
+    solid_source: Option<&'a str>,
     kind: crate::types::GradientType,
     direction: crate::types::GradientDirection,
     shape: crate::types::GradientRadialShape,
@@ -1576,14 +2320,16 @@ struct BackgroundImageReadback<'a> {
 impl<'a> From<&'a crate::types::ComputedStyle> for BackgroundImageReadback<'a> {
     fn from(s: &'a crate::types::ComputedStyle) -> Self {
         Self {
-            url: &s.background_image_url,
-            image_set: s.rare().background_image_set_source.as_deref(),
-            kind: s.gradient_type,
-            direction: s.gradient_direction,
-            shape: s.gradient_radial_shape,
-            size: s.gradient_radial_size,
-            radii: [&s.gradient_radial_radius_x, &s.gradient_radial_radius_y],
-            position: [&s.gradient_radial_position_x, &s.gradient_radial_position_y],
+            url: &s.background.background_image_url,
+            image_set: s.rare().background_image_set_source.as_deref()
+                .or(s.rare().gradient_filter.as_deref()),
+            solid_source: s.rare().background_image_source.as_deref(),
+            kind: s.background.gradient_type,
+            direction: s.background.gradient_direction,
+            shape: s.background.gradient_radial_shape,
+            size: s.background.gradient_radial_size,
+            radii: [&s.background.gradient_radial_radius_x, &s.background.gradient_radial_radius_y],
+            position: [&s.background.gradient_radial_position_x, &s.background.gradient_radial_position_y],
             stops: &s.rare().gradient_stops,
             interpolation: s.rare().gradient_interpolation,
         }
@@ -1594,7 +2340,8 @@ impl<'a> From<&'a crate::types::BackgroundLayer> for BackgroundImageReadback<'a>
     fn from(s: &'a crate::types::BackgroundLayer) -> Self {
         Self {
             url: &s.image_url,
-            image_set: s.image_set_source.as_deref(),
+            image_set: s.image_set_source.as_deref().or(s.gradient_filter.as_deref()),
+            solid_source: s.image_source.as_deref(),
             kind: s.gradient_type,
             direction: s.gradient_direction,
             shape: s.gradient_radial_shape,
@@ -1621,8 +2368,32 @@ impl BackgroundImageReadback<'_> {
         if let Some(source) = self.image_set {
             return serialize_image_set(source, base_url);
         }
+        // css-paint-api-1 §5: `paint()` computes as specified.
+        if let Some(source) = self.solid_source
+            && crate::css::paint_function::is_paint_source(Some(source))
+        {
+            return source.to_owned();
+        }
+        // css-images-5 §2.1: `image(<src>, <color>)` reads back whole, its
+        // URL absolute.
+        if !self.url.is_empty() && self.kind != GradientType::None
+            && crate::css::property_defs::is_image_fallback_source(self.solid_source)
+            && let Some(source) = self.solid_source
+            && let Some((_, end)) = crate::css::apply::parse_url_function(&source["image(".len()..])
+        {
+            let color = source["image(".len() + end..].trim_start_matches([',', ' ']);
+            let color = color.strip_suffix(')').unwrap_or(color);
+            return format!("image({}, {color})", serialize_image_url(self.url, base_url));
+        }
         if !self.url.is_empty() {
             return serialize_image_url(self.url, base_url);
+        }
+        // css-images-4: `image(<color>)` / colour `cross-fade()` keep their own
+        // form; the gradient is only how they paint. A forced-colours `none`
+        // (gradient type cleared) still reads `none`.
+        if let Some(source) = self.solid_source && self.kind != GradientType::None {
+            if !source.is_empty() { return source.to_owned(); }
+            if let Some(stop) = self.stops.first() { return format!("image({})", color(stop)); }
         }
         let function = match self.kind {
             GradientType::Linear => "linear-gradient",
@@ -1729,6 +2500,49 @@ impl BackgroundImageReadback<'_> {
     }
 }
 
+/// css-content-3 computed `content` of an element, as Blink serializes it:
+/// `normal`/`none`, strings double-quoted, URLs absolute, image functions in
+/// their computed form, quote keywords and counter/attr functions kept, and
+/// alternative text after ` / `.
+fn serialize_element_content(
+    content: &str,
+    len: &impl Fn(&crate::types::CssLength) -> String,
+    base_url: &str,
+) -> String {
+    let content = content.trim();
+    if content.is_empty() || content.eq_ignore_ascii_case("normal") { return "normal".into(); }
+    if content.eq_ignore_ascii_case("none") { return "none".into(); }
+    let quote = |text: &str| {
+        let mut out = String::from("\"");
+        for ch in text.chars() {
+            match ch {
+                '"' | '\\' => { out.push('\\'); out.push(ch); }
+                ch if ch.is_control() => out.push_str(&format!("\\{:x} ", ch as u32)),
+                ch => out.push(ch),
+            }
+        }
+        out.push('"');
+        out
+    };
+    let mut parts = Vec::new();
+    for token in crate::css::syntax::split_component_tokens(content) {
+        if token == "/" { parts.push("/".to_string()); continue; }
+        if let Some(text) = crate::css::content_string_token(token) { parts.push(quote(&text)); continue; }
+        let lower = token.to_ascii_lowercase();
+        let image = lower.starts_with("url(") || lower.contains("gradient(") || lower.starts_with("image-set(")
+            || lower.starts_with("-webkit-image-set(");
+        if image {
+            let mut style = crate::types::ComputedStyle::default();
+            crate::css::apply_property(&mut style, "background-image", token);
+            let serialized = serialize_background_image(&style, len, base_url);
+            parts.push(if serialized == "none" { token.to_string() } else { serialized });
+        } else {
+            parts.push(token.to_string());
+        }
+    }
+    parts.join(" ")
+}
+
 fn serialize_background_image(
     s: &crate::types::ComputedStyle,
     len: &impl Fn(&crate::types::CssLength) -> String,
@@ -1742,7 +2556,9 @@ pub(super) fn serialize_specified_background_image(s: &crate::types::ComputedSty
         s,
         &crate::html::serializer::serialize_length,
         &|stop| {
-            if stop.current_color {
+            if let Some(source) = &stop.current_source {
+                source.to_string()
+            } else if stop.current_color {
                 "currentColor".into()
             } else {
                 serialize_color(stop.color)
@@ -1777,18 +2593,19 @@ fn serialize_background_images(
 fn serialize_border_image_source(s: &crate::types::ComputedStyle,
     len: &impl Fn(&crate::types::CssLength) -> String, base_url: Option<&str>) -> String
 {
-    if let Some(gradient) = crate::css::property_defs::border_image_gradient(s) {
-        return BackgroundImageReadback::from(&gradient.image).serialize(len, &|stop| {
-            serialize_color(if stop.current_color { s.color } else { stop.color })
+    if let Some(gradient) = crate::css::property_defs::border_image_gradient(s)
+        && let Some(image) = gradient.gradient() {
+        return BackgroundImageReadback::from(image).serialize(len, &|stop| {
+            serialize_color(if stop.current_color { stop.current_color_value(s.text.color) } else { stop.color })
         }, base_url);
     }
-    if let Some(url) = crate::css::extract_url(&s.border_image_source) {
+    if let Some(url) = crate::css::extract_url(&s.border.border_image_source) {
         return serialize_image_url(&url, base_url);
     }
-    if s.border_image_source.eq_ignore_ascii_case("none") {
+    if s.border.border_image_source.eq_ignore_ascii_case("none") {
         "none".into()
     } else {
-        serialize_image_set(&s.border_image_source, base_url)
+        serialize_image_set(&s.border.border_image_source, base_url)
     }
 }
 
@@ -1848,18 +2665,23 @@ fn serialize_computed_length(
         CssLength::FitContentArg(arg) => {
             format!("fit-content({})", serialize_computed_length(arg, resolve))
         }
+        CssLength::CalcSize(size) => crate::css::calc::serialize_calc_size(size,
+            &|leaf| serialize_computed_length(leaf, resolve)),
         CssLength::Percent(p) => format!("{p}%"),
         CssLength::Calc(terms) if terms[0] != 0.0 => {
             let absolute = resolve(value);
             let sign = if absolute < 0.0 { "-" } else { "+" };
             format!("calc({}% {sign} {})", terms[0], px(absolute.abs()))
         }
-        CssLength::CalcExpr(node) if value.has_percentage() => format!(
-            "calc({})",
-            crate::css::serialize_calculation(node, &|value| serialize_computed_length(
-                value, resolve
-            ))
-        ),
+        CssLength::CalcExpr(node) if value.has_percentage() => {
+            // Axis binding can make a formerly noncompact logical-unit tree
+            // linear. Serialize it like an equivalent compact computed value.
+            if let Some(linear) = crate::css::calc::linear_length(node) {
+                return serialize_computed_length(&linear, resolve);
+            }
+            format!("calc({})", crate::css::serialize_calculation(node,
+                &|value| serialize_computed_length(value, resolve)))
+        },
         CssLength::Min(args) | CssLength::Max(args) if value.has_percentage() => {
             let name = if matches!(value, CssLength::Min(_)) {
                 "min"
@@ -1903,7 +2725,7 @@ fn serialize_computed_nonnegative_size(
             format!("fit-content({})", serialize_computed_nonnegative_size(argument, resolve))
         }
         CssLength::Auto | CssLength::None | CssLength::Content | CssLength::MinContent
-        | CssLength::MaxContent | CssLength::FitContent | CssLength::Stretch => {
+        | CssLength::MaxContent | CssLength::FitContent | CssLength::Stretch | CssLength::CalcSize(_) => {
             serialize_computed_length(value, resolve)
         }
         value if value.has_percentage() => serialize_computed_length(value, resolve),
@@ -1918,9 +2740,9 @@ fn serialize_background_size(
     len: &impl Fn(&crate::types::CssLength) -> String,
 ) -> String {
     serialize_image_size(
-        s.background_size,
-        &s.background_size_w,
-        &s.background_size_h,
+        s.background.background_size,
+        &s.background.background_size_w,
+        &s.background.background_size_h,
         len,
     )
 }
@@ -1974,6 +2796,8 @@ fn serialize_background_clip(clip: crate::types::BackgroundClip) -> String {
         crate::types::BackgroundClip::PaddingBox => "padding-box",
         crate::types::BackgroundClip::ContentBox => "content-box",
         crate::types::BackgroundClip::Text => "text",
+        crate::types::BackgroundClip::BorderArea => "border-area",
+        crate::types::BackgroundClip::BorderAreaText => "border-area text",
     }
     .to_string()
 }
@@ -1983,34 +2807,6 @@ fn serialize_background_attachment(attachment: crate::types::BackgroundAttachmen
         crate::types::BackgroundAttachment::Scroll => "scroll",
         crate::types::BackgroundAttachment::Fixed => "fixed",
         crate::types::BackgroundAttachment::Local => "local",
-    }
-    .to_string()
-}
-
-fn serialize_display(display: crate::types::Display) -> String {
-    match display {
-        crate::types::Display::None => "none",
-        crate::types::Display::Block => "block",
-        crate::types::Display::Inline => "inline",
-        crate::types::Display::InlineBlock => "inline-block",
-        crate::types::Display::Flex => "flex",
-        crate::types::Display::InlineFlex => "inline-flex",
-        crate::types::Display::Grid => "grid",
-        crate::types::Display::InlineGrid => "inline-grid",
-        crate::types::Display::Table => "table",
-        crate::types::Display::TableRow => "table-row",
-        crate::types::Display::TableCell | crate::types::Display::TableHeaderCell => "table-cell",
-        crate::types::Display::TableRowGroup => "table-row-group",
-        crate::types::Display::TableHeaderGroup => "table-header-group",
-        crate::types::Display::TableFooterGroup => "table-footer-group",
-        crate::types::Display::TableColumnGroup => "table-column-group",
-        crate::types::Display::TableColumn => "table-column",
-        crate::types::Display::TableCaption => "table-caption",
-        crate::types::Display::ListItem => "list-item",
-        crate::types::Display::Ruby => "ruby",
-        crate::types::Display::RubyText => "ruby-text",
-        crate::types::Display::FlowRoot => "flow-root",
-        crate::types::Display::Contents => "contents",
     }
     .to_string()
 }
@@ -2032,8 +2828,19 @@ fn serialize_border_style(v: crate::types::BorderStyle) -> String {
     .to_string()
 }
 
+/// css-fonts-4 §2.4: `oblique` keeps its authored angle, if any.
+pub(crate) fn serialize_font_style(font: &crate::types::FontGroup) -> String {
+    match (font.font_style, font.font_style_oblique_angle) {
+        (crate::types::FontStyle::Normal, _) => "normal".into(),
+        (crate::types::FontStyle::Italic, _) => "italic".into(),
+        (crate::types::FontStyle::Oblique, None) => "oblique".into(),
+        (crate::types::FontStyle::Oblique, Some(angle)) =>
+            format!("oblique {}", crate::css::calc::serialize_math_literal(angle, "deg")),
+    }
+}
+
 pub(crate) fn serialize_font_family_list(value: &str) -> String {
-    crate::css::font::font_families_for_render(value)
+    crate::css::font::font_families_for_render(crate::types::CjkLocale::split_family(value).1)
         .iter()
         .map(|family| if family.quoted {
             format!("\"{}\"", serialize_css_string(&family.name))
@@ -2045,10 +2852,10 @@ pub(crate) fn serialize_font_family_list(value: &str) -> String {
 }
 
 pub(crate) fn serialize_font_variant(style: &crate::types::ComputedStyle) -> String {
-    let values = [&style.font_variant_ligatures, &style.font_variant_caps,
-        &style.font_variant_alternates, &style.font_variant_numeric,
-        &style.font_variant_east_asian, &style.font_variant_position, &style.font_variant_emoji];
-    if style.font_variant_ligatures == "none" {
+    let values = [&style.font.font_variant_ligatures, &style.font.font_variant_caps,
+        &style.font.font_variant_alternates, &style.font.font_variant_numeric,
+        &style.font.font_variant_east_asian, &style.font.font_variant_position, &style.font.font_variant_emoji];
+    if style.font.font_variant_ligatures == "none" {
         return if values[1..].iter().all(|value| value.as_str() == "normal") {
             "none".into()
         } else { String::new() };
@@ -2083,33 +2890,28 @@ fn serialize_font_family_name(name: &str) -> String {
 
 fn serialize_font_synthesis(s: &crate::types::ComputedStyle) -> String {
     use webcanvas::fonts::FontSynthesisStyle;
-    // No shorthand token combination can express oblique-only losslessly.
-    if s.font_synthesis_style == FontSynthesisStyle::ObliqueOnly { return String::new(); }
-    if s.font_synthesis_weight
-        && s.font_synthesis_style == FontSynthesisStyle::Auto
-        && s.font_synthesis_small_caps
-        && s.font_synthesis_position
-    {
-        return "auto".to_string();
-    }
-    if !s.font_synthesis_weight
-        && s.font_synthesis_style == FontSynthesisStyle::None
-        && !s.font_synthesis_small_caps
-        && !s.font_synthesis_position
+    // `auto` is not a shorthand value; every enabled longhand is listed
+    // (WPT `font-synthesis-computed`).
+    if !s.font.font_synthesis_weight
+        && s.font.font_synthesis_style == FontSynthesisStyle::None
+        && !s.font.font_synthesis_small_caps
+        && !s.font.font_synthesis_position
     {
         return "none".to_string();
     }
     let mut parts = Vec::new();
-    if s.font_synthesis_weight {
+    if s.font.font_synthesis_weight {
         parts.push("weight");
     }
-    if s.font_synthesis_style == FontSynthesisStyle::Auto {
-        parts.push("style");
+    match s.font.font_synthesis_style {
+        FontSynthesisStyle::Auto => parts.push("style"),
+        FontSynthesisStyle::ObliqueOnly => parts.push("oblique-only"),
+        FontSynthesisStyle::None => {}
     }
-    if s.font_synthesis_small_caps {
+    if s.font.font_synthesis_small_caps {
         parts.push("small-caps");
     }
-    if s.font_synthesis_position {
+    if s.font.font_synthesis_position {
         parts.push("position");
     }
     parts.join(" ")
@@ -2246,13 +3048,17 @@ fn serialize_mask_images_with_base(
         )
     }))
     .map(|(url, image_set, gradient)| {
-        if let Some(gradient) = gradient {
+        // A `paint()` layer serializes as its canonical text.
+        if let Some(gradient) = gradient.filter(|gradient| gradient.is_paint()) {
+            return gradient.source.clone();
+        }
+        if let Some((generated, gradient)) = gradient.and_then(|generated| Some((generated, generated.gradient()?))) {
             return if base_url.is_some() {
-                BackgroundImageReadback::from(&gradient.image).serialize(
+                BackgroundImageReadback::from(gradient).serialize(
                     len,
                     &|stop| {
                         serialize_color(if stop.current_color {
-                            s.color
+                            stop.current_color_value(s.text.color)
                         } else {
                             stop.color
                         })
@@ -2260,7 +3066,7 @@ fn serialize_mask_images_with_base(
                     base_url,
                 )
             } else {
-                gradient.source.clone()
+                generated.source.clone()
             };
         }
         image_set
@@ -2321,29 +3127,35 @@ fn serialize_transition_property(s: &crate::types::ComputedStyle) -> String {
 
 fn serialize_transition_shorthand(s: &crate::types::ComputedStyle) -> String {
     if s.rare().transitions.is_empty() {
-        return format!("{} {} {} {} {}", serialize_transition_property(s),
-            serialize_transition_duration(s), serialize_transition_timing_function(s),
-            serialize_transition_delay(s), serialize_transition_behavior(s));
+        let parts = [serialize_transition_property(s), serialize_transition_duration(s),
+            serialize_transition_timing_function(s), serialize_transition_delay(s), serialize_transition_behavior(s)];
+        if parts.iter().any(|part| part.contains(',')) {
+            return parts.join(" ");
+        }
+        let [property, duration, easing, delay, behavior] = parts;
+        return shortest_transition_item(&property, &duration, &easing, &delay, &behavior);
     }
     s.rare()
         .transitions
         .iter()
-        .map(|tr| {
-            format!(
-                "{} {} {} {} {}",
-                tr.property,
-                serialize_time_ms(tr.duration_ms),
-                serialize_easing(&tr.timing_fn),
-                serialize_time_ms(tr.delay_ms),
-                if tr.allow_discrete {
-                    "allow-discrete"
-                } else {
-                    "normal"
-                }
-            )
-        })
+        .map(|tr| shortest_transition_item(&tr.property, &serialize_time_ms(tr.duration_ms),
+            &serialize_easing(&tr.timing_fn), &serialize_time_ms(tr.delay_ms),
+            if tr.allow_discrete { "allow-discrete" } else { "normal" }))
         .collect::<Vec<_>>()
         .join(", ")
+}
+
+/// One `<single-transition>` in Chrome 155's shortest form: initial
+/// components are dropped, except a `0s` duration that a delay follows;
+/// an all-initial item is `all` (`opacity 1s`, `width linear`, `1s`).
+fn shortest_transition_item(property: &str, duration: &str, easing: &str, delay: &str, behavior: &str) -> String {
+    let mut parts = Vec::with_capacity(5);
+    if property != "all" { parts.push(property); }
+    if duration != "0s" || delay != "0s" { parts.push(duration); }
+    if easing != "ease" { parts.push(easing); }
+    if delay != "0s" { parts.push(delay); }
+    if behavior != "normal" { parts.push(behavior); }
+    if parts.is_empty() { "all".to_string() } else { parts.join(" ") }
 }
 
 fn serialize_transition_duration(s: &crate::types::ComputedStyle) -> String {
@@ -2453,9 +3265,9 @@ fn serialize_animation_shorthand(s: &crate::types::ComputedStyle) -> String {
             format!(
                 "{} {} {} {} {} {} {} {}",
                 serialize_animation_shorthand_identifier(&anim.name),
-                serialize_time_ms(anim.duration_ms),
+                serialize_animation_time(anim.duration_ms),
                 serialize_easing(&anim.timing_fn),
-                serialize_time_ms(anim.delay_ms),
+                serialize_animation_time(anim.delay_ms),
                 if anim.iteration_count.is_infinite() {
                     "infinite".to_string()
                 } else {
@@ -2485,7 +3297,7 @@ fn serialize_animation_shorthand(s: &crate::types::ComputedStyle) -> String {
 }
 
 fn serialize_animation_duration(s: &crate::types::ComputedStyle) -> String {
-    join_animation_values(s, crate::types::AnimationLonghand::Duration, |anim| serialize_time_ms(anim.duration_ms), "0s")
+    join_animation_values(s, crate::types::AnimationLonghand::Duration, |anim| serialize_animation_time(anim.duration_ms), "0s")
 }
 
 fn serialize_animation_timing_function(s: &crate::types::ComputedStyle) -> String {
@@ -2493,7 +3305,7 @@ fn serialize_animation_timing_function(s: &crate::types::ComputedStyle) -> Strin
 }
 
 fn serialize_animation_delay(s: &crate::types::ComputedStyle) -> String {
-    join_animation_values(s, crate::types::AnimationLonghand::Delay, |anim| serialize_time_ms(anim.delay_ms), "0s")
+    join_animation_values(s, crate::types::AnimationLonghand::Delay, |anim| serialize_animation_time(anim.delay_ms), "0s")
 }
 
 fn serialize_animation_iteration_count(s: &crate::types::ComputedStyle) -> String {
@@ -2598,6 +3410,12 @@ fn serialize_time_ms(ms: f32) -> String {
     }
 }
 
+fn serialize_animation_time(ms: f32) -> String {
+    // Computed animation times serialize in seconds (CSS Values 4 §7.2).
+    let seconds = ms / 1000.0;
+    format!("{}s", if seconds == 0.0 { 0.0 } else { seconds })
+}
+
 pub(crate) fn serialize_easing(easing: &crate::types::EasingFn) -> String {
     match easing {
         crate::types::EasingFn::Linear => "linear".to_string(),
@@ -2667,6 +3485,8 @@ fn is_css_family_identifier(name: &str) -> bool {
 
 /// Keyword properties shared by CSSOM and discrete animation snapshots.
 pub(crate) const DISCRETE_STYLE_PROPERTIES: &[&str] = &[
+    "column-fill",
+    "column-wrap",
     "align-content", "justify-content", "align-items", "justify-items", "align-self", "justify-self",
     "border-top-style",
     "border-right-style",
@@ -2678,7 +3498,13 @@ pub(crate) const DISCRETE_STYLE_PROPERTIES: &[&str] = &[
     "text-align-last",
     "text-transform",
     "white-space",
+    "white-space-collapse",
+    "text-wrap-mode",
+    "text-wrap-style",
+    "text-wrap",
     "hyphens",
+    "word-break",
+    "overflow-wrap",
     "flex-direction",
     "grid-auto-flow",
     "object-fit",
@@ -2695,9 +3521,11 @@ pub(crate) fn discrete_style_value(
         return crate::css::box_alignment::computed_value(style, crate::css::properties::resolve(property));
     }
     Some(match property {
+        "column-fill" => style.layout.column_fill.as_css_str().to_string(),
+        "column-wrap" => style.layout.column_wrap.as_css_str().to_string(),
         "writing-mode" => {
             use crate::types::WritingMode;
-            match style.writing_mode {
+            match crate::css::root_writing::own_writing(style).0 {
                 WritingMode::HorizontalTB => "horizontal-tb",
                 WritingMode::VerticalRL => "vertical-rl",
                 WritingMode::VerticalLR => "vertical-lr",
@@ -2706,21 +3534,30 @@ pub(crate) fn discrete_style_value(
             }
             .to_string()
         }
-        "border-top-style" => serialize_border_style(style.border_top_style),
-        "border-right-style" => serialize_border_style(style.border_right_style),
-        "border-bottom-style" => serialize_border_style(style.border_bottom_style),
-        "border-left-style" => serialize_border_style(style.border_left_style),
-        "overflow-x" => serialize_overflow(style.overflow_x),
-        "overflow-y" => serialize_overflow(style.overflow_y),
-        "text-align" => serialize_text_align(style.text_align),
+        "border-top-style" => serialize_border_style(style.border.border_top_style),
+        "border-right-style" => serialize_border_style(style.border.border_right_style),
+        "border-bottom-style" => serialize_border_style(style.border.border_bottom_style),
+        "border-left-style" => serialize_border_style(style.border.border_left_style),
+        "overflow-x" => serialize_overflow(style.box_.overflow_x),
+        "overflow-y" => serialize_overflow(style.box_.overflow_y),
+        // Chrome serializes the legacy keywords as written (`-webkit-center`).
+        "text-align" if style.text.text_align_legacy => format!("-webkit-{}", serialize_text_align(style.text.text_align)),
+        "text-align" => serialize_text_align(style.text.text_align),
         "text-align-last" => style.rare().text_align_last.map(serialize_text_align).unwrap_or_else(|| "auto".into()),
-        "text-transform" => serialize_text_transform(style.text_transform),
-        "white-space" => serialize_white_space(style.white_space),
-        "hyphens" => serialize_hyphens(style.hyphens),
-        "flex-direction" => serialize_flex_direction(style.flex_direction),
+        "text-transform" => crate::css::case_mapping::serialize_text_transform(style.text.text_transform,
+            style.text.text_transform_extra),
+        "white-space" => serialize_white_space(style.text.white_space),
+        "white-space-collapse" => serialize_white_space_collapse(style.text.white_space.collapse).into(),
+        "text-wrap-mode" => serialize_text_wrap_mode(style.text.white_space.wrap_mode).into(),
+        "text-wrap-style" => serialize_text_wrap_style(style.text.text_wrap_style).into(),
+        "text-wrap" => serialize_text_wrap(style),
+        "hyphens" => serialize_hyphens(style.text.hyphens),
+        "word-break" => serialize_word_break(style.text.word_break),
+        "overflow-wrap" | "word-wrap" => serialize_overflow_wrap(style.text.overflow_wrap),
+        "flex-direction" => serialize_flex_direction(style.layout.flex_direction),
         "grid-auto-flow" => {
             use crate::types::GridAutoFlow;
-            match style.grid_auto_flow {
+            match style.layout.grid_auto_flow {
                 GridAutoFlow::Row => "row",
                 GridAutoFlow::Column => "column",
                 GridAutoFlow::RowDense => "dense",
@@ -2729,7 +3566,7 @@ pub(crate) fn discrete_style_value(
         }
         "object-fit" => {
             use crate::types::ObjectFit;
-            match style.object_fit {
+            match style.box_.object_fit {
                 ObjectFit::Fill => "fill",
                 ObjectFit::Contain => "contain",
                 ObjectFit::Cover => "cover",
@@ -2739,6 +3576,10 @@ pub(crate) fn discrete_style_value(
             .to_string()
         }
         "image-rendering" => style.rare().image_rendering.as_css_str().to_owned(),
+        "link-parameters" => style.rare().link_parameters.as_ref().map_or_else(|| "none".to_owned(),
+            |params| params.serialize()),
+        "object-view-box" => style.rare().object_view_box.as_ref().map_or_else(|| "none".to_owned(),
+            |view_box| view_box.text.to_string()),
         "box-decoration-break" => style.rare().box_decoration_break.as_css_str().to_owned(),
         "mask-type" => style.rare().svg_mask_type.as_css_str().to_owned(),
         _ => return None,
@@ -2758,34 +3599,65 @@ fn serialize_text_align(v: crate::types::TextAlign) -> String {
     .to_string()
 }
 
-fn serialize_text_transform(v: crate::types::TextTransform) -> String {
-    use crate::types::TextTransform as T;
-    match v {
-        T::None => "none",
-        T::Uppercase => "uppercase",
-        T::Lowercase => "lowercase",
-        T::Capitalize => "capitalize",
-        T::FullWidth => "full-width",
-        T::FullSizeKana => "full-size-kana",
-        T::MathAuto => "math-auto",
+pub(crate) fn serialize_white_space(v: crate::types::WhiteSpace) -> String {
+    use crate::types::{TextWrapMode as M, WhiteSpaceCollapse as C};
+    match (v.collapse, v.wrap_mode) {
+        (C::Collapse, M::Wrap) => "normal",
+        (C::Collapse, M::Nowrap) => "nowrap",
+        (C::Preserve, M::Nowrap) => "pre",
+        (C::Preserve, M::Wrap) => "pre-wrap",
+        (C::BreakSpaces, M::Wrap) => "break-spaces",
+        (C::PreserveBreaks, M::Wrap) => "pre-line",
+        (C::PreserveBreaks, M::Nowrap) => "preserve-breaks nowrap",
+        (C::PreserveSpaces, M::Wrap) => "preserve-spaces",
+        (C::PreserveSpaces, M::Nowrap) => "preserve-spaces nowrap",
+        (C::BreakSpaces, M::Nowrap) => "break-spaces nowrap",
     }
     .to_string()
 }
 
-fn serialize_white_space(v: crate::types::WhiteSpace) -> String {
-    use crate::types::WhiteSpace as W;
+pub(crate) fn serialize_white_space_collapse(v: crate::types::WhiteSpaceCollapse) -> &'static str {
+    use crate::types::WhiteSpaceCollapse as C;
     match v {
-        W::Normal => "normal",
-        W::Nowrap => "nowrap",
-        W::Pre => "pre",
-        W::PreWrap => "pre-wrap",
-        W::BreakSpaces => "break-spaces",
-        W::PreLine => "pre-line",
+        C::Collapse => "collapse",
+        C::Preserve => "preserve",
+        C::PreserveBreaks => "preserve-breaks",
+        C::PreserveSpaces => "preserve-spaces",
+        C::BreakSpaces => "break-spaces",
     }
-    .to_string()
 }
 
-fn serialize_vertical_align(
+pub(crate) fn serialize_text_wrap_mode(v: crate::types::TextWrapMode) -> &'static str {
+    match v {
+        crate::types::TextWrapMode::Wrap => "wrap",
+        crate::types::TextWrapMode::Nowrap => "nowrap",
+    }
+}
+
+pub(crate) fn serialize_text_wrap_style(v: crate::types::TextWrapStyle) -> &'static str {
+    use crate::types::TextWrapStyle as S;
+    match v {
+        S::Auto => "auto",
+        S::Balance => "balance",
+        S::Stable => "stable",
+        S::Pretty => "pretty",
+    }
+}
+
+pub(crate) fn serialize_text_wrap(style: &crate::types::ComputedStyle) -> String {
+    use crate::types::{TextWrapMode, TextWrapStyle};
+    let mode = serialize_text_wrap_mode(style.text.white_space.wrap_mode);
+    let strategy = serialize_text_wrap_style(style.text.text_wrap_style);
+    if style.text.text_wrap_style == TextWrapStyle::Auto {
+        mode.into()
+    } else if style.text.white_space.wrap_mode == TextWrapMode::Wrap {
+        strategy.into()
+    } else {
+        format!("{mode} {strategy}")
+    }
+}
+
+pub(crate) fn serialize_vertical_align(
     v: &crate::types::VerticalAlign,
     len: &impl Fn(&crate::types::CssLength) -> String,
 ) -> String {
@@ -2817,11 +3689,11 @@ fn serialize_float(v: crate::types::Float) -> String {
 
 pub(crate) fn serialize_list_style_type(style: &crate::types::ComputedStyle) -> String {
     use crate::types::ListStyleType as L;
-    if style.list_style_type != L::String && !style.custom_list_style_type.is_empty() {
-        return style.custom_list_style_type.clone();
+    if style.text.list_style_type != L::String && !style.text.custom_list_style_type.is_empty() {
+        return style.text.custom_list_style_type.clone();
     }
-    style.list_style_type.css_keyword().map(str::to_string)
-        .unwrap_or_else(|| format!("\"{}\"", serialize_css_string(&style.custom_list_style_type)))
+    style.text.list_style_type.css_keyword().map(str::to_string)
+        .unwrap_or_else(|| format!("\"{}\"", serialize_css_string(&style.text.custom_list_style_type)))
 }
 
 fn serialize_list_style_position(v: crate::types::ListStylePosition) -> String {
@@ -2833,7 +3705,10 @@ fn serialize_list_style_position(v: crate::types::ListStylePosition) -> String {
 }
 
 fn serialize_list_style_image(url: &str) -> String {
-    if url.is_empty() {
+    if crate::css::value_parse::is_gradient_image_source(url)
+        || crate::css::value_parse::is_image_set_source(url) {
+        url.to_string()
+    } else if url.is_empty() {
         "none".to_string()
     } else {
         format!(
@@ -2912,20 +3787,7 @@ fn serialize_align_content(v: crate::types::AlignContent) -> String {
 }
 
 fn serialize_pointer_events(v: crate::types::PointerEvents) -> String {
-    use crate::types::PointerEvents as P;
-    match v {
-        P::Auto => "auto",
-        P::None => "none",
-        P::VisiblePainted => "visiblePainted",
-        P::VisibleFill => "visibleFill",
-        P::VisibleStroke => "visibleStroke",
-        P::Visible => "visible",
-        P::Painted => "painted",
-        P::Fill => "fill",
-        P::Stroke => "stroke",
-        P::All => "all",
-    }
-    .to_string()
+    v.css_keyword().to_owned()
 }
 
 fn serialize_user_select(v: crate::types::UserSelect) -> String {
@@ -2961,6 +3823,27 @@ fn serialize_hyphens(v: crate::types::Hyphens) -> String {
         H::Auto => "auto",
     }
     .to_string()
+}
+
+fn serialize_word_break(value: crate::types::WordBreak) -> String {
+    use crate::types::WordBreak;
+    match value {
+        WordBreak::Normal => "normal",
+        WordBreak::BreakAll => "break-all",
+        WordBreak::KeepAll => "keep-all",
+        WordBreak::BreakWord => "break-word",
+        WordBreak::Manual => "manual",
+        WordBreak::AutoPhrase => "auto-phrase",
+    }.to_owned()
+}
+
+fn serialize_overflow_wrap(value: crate::types::OverflowWrap) -> String {
+    use crate::types::OverflowWrap;
+    match value {
+        OverflowWrap::Normal => "normal",
+        OverflowWrap::BreakWord => "break-word",
+        OverflowWrap::Anywhere => "anywhere",
+    }.to_owned()
 }
 
 fn serialize_cursor(v: crate::types::CSSCursor) -> String {
@@ -3039,7 +3922,7 @@ impl Document {
             "img", "video", "canvas", "iframe", "embed", "object", "input", "select", "textarea",
             "button", "svg",
         ];
-        match style.display {
+        match style.box_.display {
             crate::types::Display::None => false,
             crate::types::Display::Inline => {
                 self.tag_name(id).is_some_and(|t| REPLACED.contains(&t))
@@ -3102,6 +3985,10 @@ impl Document {
             ]),
             "overflow" => shorthand_pair_values(read("overflow-x"), read("overflow-y")),
             "gap" => shorthand_pair_values(read("row-gap"), read("column-gap")),
+            "rule-color" => {
+                let column = read("column-rule-color");
+                if column == read("row-rule-color") { column } else { String::new() }
+            }
             "inset" => {
                 shorthand_box_values([read("top"), read("right"), read("bottom"), read("left")])
             }
@@ -3136,7 +4023,15 @@ impl Document {
                 read("outline-style"),
                 read("outline-color")
             ),
-            "columns" => shorthand_pair_values(read("column-width"), read("column-count")),
+            "columns" => {
+                let head = shorthand_pair_values(read("column-width"), read("column-count"));
+                match read("column-height") {
+                    height if height == "auto" || height.is_empty() => head,
+                    height => format!("{head} / {height}"),
+                }
+            }
+            "caret" => crate::css::caret::shorthand_css(
+                &[read("caret-color"), read("caret-animation"), read("caret-shape")]),
             "column-rule" => format!(
                 "{} {} {}",
                 read("column-rule-width"),
@@ -3217,6 +4112,123 @@ fn trim_f32(v: f32) -> String {
 #[cfg(test)]
 mod computed_property_context_tests {
     use super::*;
+
+    #[test]
+    fn computed_cssom_serializes_time_and_mix_blend_mode() {
+        let mut doc = crate::html::parse_html(
+            "<div id=target style='animation-duration:200ms, 1.5s; animation-delay:-125ms, 0s;
+                transition:opacity 250ms; mix-blend-mode:color-dodge; isolation:isolate'></div><div id=control></div>");
+        let target = doc.get_element_by_id("target").unwrap();
+        let control = doc.get_element_by_id("control").unwrap();
+        assert_eq!(doc.computed_style_property(target, "animation-duration"), "0.2s, 1.5s");
+        assert_eq!(doc.computed_style_property(target, "animation-delay"), "-0.125s, 0s");
+        assert_eq!(doc.computed_style_property(target, "transition-duration"), "250ms");
+        assert_eq!(doc.computed_style_property(target, "mix-blend-mode"), "color-dodge");
+        assert_eq!(doc.computed_style_property(control, "mix-blend-mode"), "normal");
+        assert_eq!(doc.computed_style_property(target, "isolation"), "isolate");
+        assert_eq!(doc.computed_style_property(control, "isolation"), "auto");
+    }
+
+    #[test]
+    fn logical_borders_use_upright_direction_for_cascade_and_cssom() {
+        let mut renderer = crate::Renderer::new();
+        let mut doc = renderer.load_html_vp(r#"<!doctype html><style>
+            #upright, #sideways, #track {
+                direction: rtl;
+                text-orientation: upright;
+                border: 2px solid;
+                border-inline-start-color: red;
+                border-inline-end-color: blue;
+            }
+            #upright, #track { writing-mode: vertical-rl; }
+            #sideways { writing-mode: sideways-rl; }
+            #child {
+                writing-mode: horizontal-tb;
+                border: 2px solid;
+                border-inline-start-color: inherit;
+            }
+            </style><div id=upright><span id=child>Child</span></div>
+            <div id=sideways>Sideways</div><table><tr id=track><td>Track</td></tr></table>
+            "#, 400.0, 300.0);
+        let red = "rgb(255, 0, 0)";
+        let blue = "rgb(0, 0, 255)";
+        for (id, top, bottom) in [("upright", red, blue), ("sideways", blue, red), ("track", blue, red)] {
+            let node = doc.get_element_by_id(id).unwrap();
+            for (property, expected) in [
+                ("direction", "rtl"),
+                ("border-top-color", top),
+                ("border-bottom-color", bottom),
+                ("border-inline-start-color", red),
+                ("border-inline-end-color", blue),
+            ] {
+                assert_eq!(doc.computed_style_property(node, property), expected, "{id}/{property}");
+            }
+        }
+        let child = doc.get_element_by_id("child").unwrap();
+        assert_eq!(doc.computed_style_property(child, "border-right-color"), red);
+    }
+
+    #[test]
+    fn computed_color_keywords_do_not_replace_resolved_cssom_colors() {
+        let mut renderer = crate::Renderer::new();
+        let mut doc = renderer.load_html_vp(r#"<!doctype html><style>
+            #parent{color:red;border:3px solid;column-rule:3px solid currentcolor}
+            #child{color:blue;border:3px solid;border-color:inherit;column-rule-color:inherit}
+            </style><div id=parent><div id=child>Child</div></div>"#, 400.0, 300.0);
+        let context = ComputedPropertyContext { font_px:16.0, root_font_px:16.0,
+            viewport_w:400.0, viewport_h:300.0, base_url:None };
+        for (id, rgb) in [("parent", "rgb(255, 0, 0)"), ("child", "rgb(0, 0, 255)")] {
+            let node = doc.get_element_by_id(id).unwrap();
+            for property in ["border-top-color", "column-rule-color"] {
+                assert_eq!(computed_property_value(doc.get_computed_style(node).unwrap(), property, context).as_deref(),
+                    Some("currentcolor"), "{id}/{property}");
+                assert_eq!(doc.computed_style_property(node, property), rgb, "resolved {id}/{property}");
+            }
+        }
+    }
+
+    #[test]
+    fn computed_only_reader_does_not_guess_measured_font_units() {
+        let context = ComputedPropertyContext { font_px:24.0, root_font_px:20.0,
+            viewport_w:800.0, viewport_h:400.0, base_url:None };
+        for property in ["width", "padding-left", "border-top-left-radius",
+            "outline-offset", "border-image-width", "grid-template-columns", "column-width"]
+        {
+            for unit in ["ch", "ex", "ic", "cap", "rch", "rex", "ric", "rcap"] {
+                let mut style = crate::types::ComputedStyle::default();
+                let source = format!("calc(2px + 1{unit})");
+                crate::css::apply_property(&mut style, property, &source);
+                assert_eq!(computed_property_value(&style, property, context), None,
+                    "{property}:{source}");
+            }
+            let mut style = crate::types::ComputedStyle::default();
+            crate::css::apply_property(&mut style, property, "calc(1em + 1rem)");
+            assert!(computed_property_value(&style, property, context).is_some(),
+                "known font-size bases still resolve {property}");
+        }
+    }
+
+    #[test]
+    fn computed_logical_percentage_math_uses_canonical_linear_serialization() {
+        for mode in [crate::types::WritingMode::HorizontalTB, crate::types::WritingMode::VerticalRL] {
+            for property in ["margin-left", "border-top-left-radius"] {
+                let mut style = crate::types::ComputedStyle::default();
+                style.text.writing_mode = mode;
+                let mut length = crate::css::parse_length_checked("calc(5% + 2vi)").unwrap();
+                length.bind_viewport_axes(mode.into());
+                crate::css::apply_css_value(&mut style, crate::css::properties::resolve(property),
+                    &crate::types::CssValue::Length(length));
+                let context = ComputedPropertyContext { font_px:16.0, root_font_px:16.0,
+                    viewport_w:1000.0, viewport_h:800.0, base_url:None };
+                let absolute = if mode == crate::types::WritingMode::HorizontalTB { 20 } else { 16 };
+                assert_eq!(computed_property_value(&style, property, context),
+                    Some(format!("calc(5% + {absolute}px)")), "{mode:?}/{property}");
+                let resized = ComputedPropertyContext { viewport_w:500.0, viewport_h:400.0, ..context };
+                assert_eq!(computed_property_value(&style, property, resized),
+                    Some(format!("calc(5% + {}px)", absolute / 2)), "resize {mode:?}/{property}");
+            }
+        }
+    }
 
     #[test]
     fn aspect_ratio_cssom_preserves_computed_components_and_auto() {
@@ -3314,7 +4326,7 @@ mod computed_property_context_tests {
         };
         crate::css::apply_property(&mut style, "border-image-source", "none");
         assert!(style.rare.is_none(), "default source must not allocate rare style");
-        style.color = Color::rgb(0, 128, 0);
+        style.text.color = Color::rgb(0, 128, 0);
         crate::css::apply_property(&mut style, "border-image",
             "linear-gradient(currentColor 1em, red 80%) 20 / 2");
         let retained = style.rare().border_image_gradient.clone().unwrap();
@@ -3330,7 +4342,7 @@ mod computed_property_context_tests {
         assert!(std::sync::Arc::ptr_eq(&retained,
             style.rare().border_image_gradient.as_ref().unwrap()));
         // Direct field mutation must not reuse stale parsed geometry.
-        style.border_image_source = "linear-gradient(blue)".into();
+        style.border.border_image_source = "linear-gradient(blue)".into();
         assert_eq!(computed_property_value(&style, "border-image-source", context).as_deref(),
             Some("linear-gradient(rgb(0, 0, 255))"));
         crate::css::apply_property(&mut style, "border-image-source", "url(../frame.png)");
@@ -3344,17 +4356,17 @@ mod computed_property_context_tests {
         use crate::css::properties::PropertyId;
         use crate::types::{ComputedStyle, ContainerType, CssLength, CssValue};
         let mut style = ComputedStyle::default();
-        style.font_size = CssLength::Px(24.0);
-        style.flex_basis = CssLength::Px(40.0);
+        style.font.font_size = CssLength::Px(24.0);
+        style.layout.flex_basis = CssLength::Px(40.0);
         for invalid in ["-1px", "-1%", "-1", "none", "banana", "fit-content(-1px)", "auto auto"] {
             let parsed = crate::css::pre_parse_value(PropertyId::FlexBasis, invalid);
             assert!(matches!(parsed, CssValue::Raw(_)), "{invalid} must not compile as a length");
             crate::css::apply_css_value(&mut style, PropertyId::FlexBasis, &parsed);
-            assert_eq!(style.flex_basis, CssLength::Px(40.0), "{invalid}");
+            assert_eq!(style.layout.flex_basis, CssLength::Px(40.0), "{invalid}");
             crate::css::apply_property(&mut style, "flex-basis", invalid);
-            assert_eq!(style.flex_basis, CssLength::Px(40.0), "{invalid}");
+            assert_eq!(style.layout.flex_basis, CssLength::Px(40.0), "{invalid}");
         }
-        style.flex_basis = CssLength::Zero;
+        style.layout.flex_basis = CssLength::Zero;
         let matches = |condition| crate::css::evaluate_container_with_context(
             condition, 100.0, 80.0, ContainerType::Normal, Some(&style), 800.0, 400.0, Some(20.0));
         assert!(!matches("style(flex-basis: -1px)"));
@@ -3381,7 +4393,7 @@ mod computed_property_context_tests {
             assert_eq!(doc.computed_style_property_current(doc.get_element_by_id(id).unwrap(), "flex-basis"), expected);
         }
         for id in ["#positive-target", "#zero-target"] {
-            assert_eq!(crate::dom::query_selector(&doc.root, id).unwrap().style.color,
+            assert_eq!(crate::dom::query_selector(&doc.root, id).unwrap().style.text.color,
                 crate::Color::rgb(0, 128, 0), "{id}");
         }
     }
@@ -3426,7 +4438,7 @@ mod computed_property_context_tests {
         let percent = doc.get_element_by_id("percent").unwrap();
         assert_eq!(doc.computed_style_property_current(panel, "flex-basis"), "0px");
         assert_eq!(doc.computed_style_property_current(percent, "flex-basis"), "calc(50% - 10px)");
-        assert_eq!(crate::dom::query_selector(&doc.root, "#target").unwrap().style.color,
+        assert_eq!(crate::dom::query_selector(&doc.root, "#target").unwrap().style.text.color,
             crate::Color::rgb(0, 128, 0));
     }
 
@@ -3450,7 +4462,7 @@ mod computed_property_context_tests {
         assert_eq!(computed_property_value(style, "min-width", context).as_deref(), Some("auto"));
         assert_eq!(doc.computed_style_property_current(id, "min-width"), "0px");
         let mut unresolved = style.clone();
-        unresolved.margin_left = crate::types::CssLength::Cqw(1.0);
+        unresolved.spacing.margin_left = crate::types::CssLength::Cqw(1.0);
         assert!(computed_property_value(&unresolved, "margin-left", context).is_none());
     }
 }

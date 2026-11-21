@@ -3,6 +3,8 @@
 use crate::html::validity::ValidityState;
 use crate::types::Document;
 
+pub(crate) const SUBMISSION_USER_VALIDITY: &str = "form-submission-user-validity";
+
 #[derive(Clone, Debug)]
 pub(crate) struct ValidationReport {
     pub node_id: u32,
@@ -272,6 +274,32 @@ impl Document {
         self.validate_controls(id, false).0
     }
 
+    /// An attempted submission makes the associated fields eligible for the
+    /// user-validity selectors even if the user has never edited those fields.
+    pub(crate) fn validate_user_form_submission(&mut self, form: u32, submitter: u32) -> bool {
+        let controls: Vec<_> = self.form_elements(form).into_iter().filter(|&id| {
+            self.get_box_by_id(id).is_some_and(|control| {
+                matches!(control.tag.as_str(), "input" | "select" | "textarea")
+                    && !control.data.contains_key(SUBMISSION_USER_VALIDITY)
+            })
+        }).collect();
+        self.mark_submission_user_validity(&controls);
+        let skip = self.has_attribute(form, "novalidate") || self.has_attribute(submitter, "formnovalidate");
+        skip || self.report_validity(form)
+    }
+
+    pub(crate) fn mark_submission_user_validity(&mut self, controls: &[u32]) {
+        if controls.is_empty() { return; }
+        let change = crate::css::capture_native_state_change_with_targets(
+            self, crate::css::NativeSelectorState::Value, controls);
+        for &id in controls {
+            if let Some(control) = self.find_webcore_mut(id) {
+                control.data.insert(SUBMISSION_USER_VALIDITY.into(), String::new());
+            }
+        }
+        crate::css::finish_native_state_change(self, change);
+    }
+
     fn validate_controls(&mut self, id: u32, interactive: bool) -> (bool, Option<u32>) {
         let controls = if self.tag_name(id) == Some("form") { self.form_elements(id) } else { vec![id] };
         let mut valid = true;
@@ -335,6 +363,17 @@ impl Document {
             && self.value_is_dirty(report.node_id) == report.value_dirty
             && self.validation_message(report.node_id) == report.message)
             .then_some(report)
+    }
+
+    #[cfg(any(test, feature = "replay"))]
+    pub(crate) fn restore_validation_report(&mut self, id: u32, report: &ValidationReport) -> bool {
+        self.validation_report = Some(ValidationReport { node_id: id, ..report.clone() });
+        if self.validation_report().is_none() {
+            self.validation_report = None;
+            return false;
+        }
+        self.validation_report_changed();
+        true
     }
 
     pub(crate) fn take_validation_report_update(&mut self) -> bool {

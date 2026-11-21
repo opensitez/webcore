@@ -10,7 +10,11 @@ impl Document {
         definition: impl CustomElement + 'static,
     ) -> Result<(), CustomElementError> {
         self.custom_elements.insert(name.to_string(), Arc::new(definition))?;
-        for id in self.query_selector_all(name) {
+        // HTML §4.13.4 define() step 17: the upgrade candidates are the
+        // document's shadow-including descendants with this local name, in
+        // shadow-including tree order (an element inside a shadow tree a
+        // constructor made is upgraded too).
+        for id in self.shadow_including_elements_named(name) {
             self.upgrade_custom_element(id);
         }
         let pending = self.pending_nodes.keys().copied().collect::<Vec<_>>();
@@ -20,6 +24,26 @@ impl Document {
             }
         }
         Ok(())
+    }
+
+    /// Elements named `name` among the document's shadow-including
+    /// descendants (DOM §4.2.2), in shadow-including tree order: an element,
+    /// then its shadow tree, then its children.
+    fn shadow_including_elements_named(&self, name: &str) -> Vec<u32> {
+        let mut found = Vec::new();
+        let mut stack: Vec<u32> = self.document_element().into_iter().collect();
+        while let Some(id) = stack.pop() {
+            if self.tag_name(id) == Some(name) {
+                found.push(id);
+            }
+            let mut next = Vec::new();
+            if let Some(root) = self.attached_shadow_root(id) {
+                next.extend(self.child_nodes(root));
+            }
+            next.extend(self.child_nodes(id));
+            stack.extend(next.into_iter().rev());
+        }
+        found
     }
 
     /// Upgrade one element, including its existing observed attributes.
@@ -33,21 +57,33 @@ impl Document {
         let Some(definition) = self.custom_elements.get(&name) else {
             return;
         };
+        let script_upgrade = definition.requires_upgrade_completion();
+        if script_upgrade && self.namespace_uri(id).as_deref() != Some("http://www.w3.org/1999/xhtml") {
+            return;
+        }
         if !self.custom_elements.mark_upgraded(id) {
             return;
         }
         definition.construct(self, id);
-        if let Some(node) = self.find_webcore_mut(id) {
-            node.custom_element_upgraded = true;
+        if !script_upgrade {
+            self.complete_custom_element_upgrade(id);
         }
-        self.style_dirty = true;
-        for &attribute in definition.observed_attributes() {
+        for attribute in definition.observed_attribute_names() {
             if let Some(value) = self.get_attribute(id, attribute) {
                 definition.attribute_changed_callback(self, id, attribute, None, Some(&value));
             }
         }
         if self.is_connected(id) {
             definition.connected_callback(self, id);
+        }
+    }
+
+    pub(crate) fn complete_custom_element_upgrade(&mut self, id: u32) {
+        if self.custom_elements.is_upgraded(id) {
+            if let Some(node) = self.find_webcore_mut(id) {
+                node.custom_element_upgraded = true;
+            }
+            self.style_dirty = true;
         }
     }
 
@@ -116,7 +152,7 @@ impl Document {
             .tag_name(id)
             .and_then(|tag| self.custom_elements.get(tag));
         if let Some(definition) = definition {
-            if definition.observed_attributes().contains(&name) {
+            if definition.observes_attribute(name) {
                 definition.attribute_changed_callback(self, id, name, old_value, new_value);
             }
         }
@@ -162,7 +198,7 @@ mod tests {
         let sheet = doc.stylesheet.clone();
         crate::css::apply_cascade_vp(&mut doc.root, &sheet, None, 16.0, 320.0, 160.0, 0, false);
         assert!(doc.find_webcore(custom).unwrap().style.rare().animations.is_empty());
-        assert_eq!(doc.find_webcore(custom).unwrap().style.color, crate::types::Color::rgb(255, 0, 0));
+        assert_eq!(doc.find_webcore(custom).unwrap().style.text.color, crate::types::Color::rgb(255, 0, 0));
         assert!(!doc.find_webcore(ordinary).unwrap().attributes.contains_key("custom_element_upgraded"));
     }
 

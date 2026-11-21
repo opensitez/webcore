@@ -114,8 +114,12 @@ impl Document {
             .is_some_and(crate::types::is_text_input);
         let previous_value = native.then(|| self.value(target));
         let changed = if native {
-            self.find_webcore_mut(target)
-                .is_some_and(|node| crate::types::replace_form_input_selection(node, text))
+            let changed = self.find_webcore_mut(target)
+                .is_some_and(|node| crate::types::replace_form_input_selection(node, text));
+            if self.find_webcore(target).is_some_and(|node| node.layout.layout_dirty) {
+                self.propagate_dirty_layout(target);
+            }
+            changed
         } else {
             let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
             let mut editor = std::mem::take(&mut self.editor);

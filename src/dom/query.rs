@@ -27,31 +27,58 @@ impl Document {
 
     /// Query for the first element matching a CSS selector.
     pub fn query_selector(&self, selector: &str) -> Option<u32> {
-        self.run_query(selector, true).first().copied()
+        self.run_query(&parse_comma_selectors(selector), true).first().copied()
     }
 
     /// Query for all elements matching a CSS selector.
     pub fn query_selector_all(&self, selector: &str) -> Vec<u32> {
-        self.run_query(selector, false)
+        self.run_query(&parse_comma_selectors(selector), false)
+    }
+
+    /// A script query distinguishes a failed parse from an empty match list.
+    pub(crate) fn query_selector_checked(
+        &self,
+        root: Option<u32>,
+        selector: &str,
+        first_only: bool,
+    ) -> Option<Vec<u32>> {
+        let selectors = parse_comma_selectors(selector);
+        if selectors.is_empty() {
+            return None;
+        }
+        Some(match root {
+            Some(root) => self.query_selector_all_within_parsed(root, selector, &selectors),
+            None => self.run_query(&selectors, first_only),
+        })
     }
 
     /// Element-scoped query. Attached elements retain document-level selector
     /// matching (including ancestors outside the element); detached subtrees
     /// and `:scope` match with the element as their selector root.
     pub fn query_selector_all_within(&self, root: u32, selector: &str) -> Vec<u32> {
+        self.query_selector_all_within_parsed(root, selector, &parse_comma_selectors(selector))
+    }
+
+    fn query_selector_all_within_parsed(
+        &self,
+        root: u32,
+        selector: &str,
+        selectors: &[crate::css::CssSelector],
+    ) -> Vec<u32> {
         let Some(node) = self.find_webcore(root) else {
-            return Vec::new();
+            return self.shadow_root_host(root)
+                .map_or_else(Vec::new, |host| self.shadow_query_selector_all(host, selector));
         };
         if self.contains(self.root.node_id, root) && !selector.contains(":scope") {
             return self
-                .query_selector_all(selector)
+                .run_query(selectors, false)
                 .into_iter()
                 .filter(|candidate| *candidate != root && self.contains(root, *candidate))
                 .collect();
         }
         matching_ids_from_with_interaction(
             node,
-            selector,
+            selectors,
             false,
             self.fragment_target_id(),
             &self.base_url,
@@ -59,10 +86,115 @@ impl Document {
             self.keyboard_focus,
             self.hovered_box,
             self.active_box,
+            &self.active_view_transition_selector_state(),
         )
         .into_iter()
         .filter(|candidate| *candidate != root)
         .collect()
+    }
+
+    /// `element.matches(selectors)` for an element inside a shadow tree, or
+    /// `None` when `id` is not in one. The document query never enters
+    /// shadow trees, so such an element matched nothing (`:dir()` on a
+    /// shadow paragraph answered neither ltr nor rtl, WPT html
+    /// `dir-shadow-*`). The element's ancestors run up through its host,
+    /// marked as the shadow host: combinators stop there and the host is
+    /// featureless (css-scoping-1 §3.1, selectors-4 §3.6.1), while
+    /// `:dir()` and `:host-context()` still see the shadow-including
+    /// ancestors (HTML "directionality": a shadow root's child takes its
+    /// host's).
+    pub(crate) fn matches_in_shadow_tree(&self, id: u32, selector: &str) -> Option<bool> {
+        // `path` holds the element's shadow-including ancestors (anonymous
+        // boxes skipped); `rows[i]` is the logical row path[i] sits in.
+        struct Found<'a> { path: Vec<&'a WebCore>, rows: Vec<Vec<&'a WebCore>>, host: Option<usize> }
+        fn row_of<'a>(children: &'a [WebCore], out: &mut Vec<&'a WebCore>) {
+            for child in children {
+                if child.node_id == 0 { row_of(&child.children, out); }
+                else if child.is_element() { out.push(child); }
+            }
+        }
+        // `parked`: the tree's hidden slot fallbacks (`slot_own_children`),
+        // still the slot's DOM children.
+        fn search<'a>(children: &'a [WebCore], parked: &'a [(u32, Vec<WebCore>)], id: u32,
+            found: &mut Found<'a>) -> bool
+        {
+            let mut row = Vec::new();
+            row_of(children, &mut row);
+            for child in row.iter().copied() {
+                if crate::types::is_projected_slot_subtree(child) { continue; }
+                found.path.push(child);
+                found.rows.push(row.clone());
+                if child.node_id == id { return true; }
+                let own = (child.tag == "slot").then(|| parked.iter()
+                    .find(|(slot, _)| *slot == child.node_id)).flatten();
+                if search(own.map_or(&child.children[..], |(_, own)| &own[..]), parked, id, found) {
+                    return true;
+                }
+                if let Some(shadow) = child.shadow_root.as_deref() {
+                    let outer = found.host.replace(found.path.len() - 1);
+                    if search(&shadow.children, &shadow.slot_own_children, id, found) { return true; }
+                    found.host = outer;
+                }
+                found.path.pop();
+                found.rows.pop();
+            }
+            false
+        }
+        let mut found = Found { path: Vec::new(), rows: Vec::new(), host: None };
+        if !search(std::slice::from_ref(&self.root), &[], id, &mut found) { return None; }
+        let host = found.host?;
+        let target = *found.path.last()?;
+        let ancestors_nodes = &found.path[..found.path.len() - 1];
+        let mut ancestors = Vec::with_capacity(ancestors_nodes.len());
+        for (i, node) in ancestors_nodes.iter().copied().enumerate() {
+            let row = &found.rows[i];
+            let pos = child_positions(row);
+            let at = row.iter().position(|n| std::ptr::eq(*n, node)).unwrap_or(0);
+            let mut entry = build_ancestor_entry(node, pos.elem_index[at], pos.elem_count,
+                pos.type_index[at], pos.type_count[at]);
+            entry.shadow_host = i == host;
+            entry.siblings = std::sync::Arc::new(row.iter().copied()
+                .map(crate::css::SiblingInfo::from_node).collect());
+            ancestors.push(entry);
+        }
+        let row = found.rows.last()?;
+        let pos = child_positions(row);
+        let at = row.iter().position(|n| std::ptr::eq(*n, target)).unwrap_or(0);
+        let siblings: Vec<crate::css::SiblingInfo> = row.iter().copied()
+            .map(crate::css::SiblingInfo::from_node).collect();
+        let selectors = parse_comma_selectors(selector);
+        let chain = |wanted: bool, target: u32|
+            crate::css::build_hover_chain(&self.root, if wanted { target } else { 0 });
+        let hover_chain = chain(selectors.iter().any(|s| s.has_hover), self.hovered_box);
+        let focus_chain = chain(selectors.iter()
+            .any(|s| crate::css::selector_has_state(s, "focus-within")), self.focused_box);
+        let active_chain = chain(selectors.iter().any(|s| s.has_active), self.active_box);
+        let target_id = self.fragment_target_id();
+        let ctx = crate::css::MatchContext {
+            focused_box: self.focused_box,
+            keyboard_focus: self.keyboard_focus,
+            type_child_index: pos.type_index[at],
+            type_sibling_count: pos.type_count[at],
+            html_box: Some(target),
+            namespaces: Some(&target.namespaces),
+            ancestor_nodes: ancestors_nodes,
+            hover_chain: &hover_chain,
+            focus_within_chain: &focus_chain,
+            active_chain: &active_chain,
+            element_id: target.node_id,
+            scope_root_id: target.node_id,
+            anonymous_scope_anchor: None,
+            target_id,
+            document_url: &self.base_url,
+            prev_siblings: &siblings[..pos.elem_index[at]],
+            siblings: &siblings,
+            next_siblings: &siblings[pos.elem_index[at].saturating_add(1)..],
+            next_sibling_nodes: &row[at + 1..],
+        };
+        Some(selectors.iter().any(|sel| crate::css::matching::matches_selector_with_view_transition(
+            &sel.parts, &target.tag, &target.attributes, pos.elem_index[at], pos.elem_count,
+            &ancestors, &ctx, crate::css::matching::SelectorTreeView::Raw,
+            &self.active_view_transition_selector_state())))
     }
 
     pub fn query_selector_within(&self, root: u32, selector: &str) -> Option<u32> {
@@ -77,10 +209,10 @@ impl Document {
     /// used to treat it as neither — it started at the root's children with an
     /// empty ancestor chain, so `querySelector("html")` found nothing and
     /// `querySelector("html body")` had no `html` to match against.
-    fn run_query(&self, selector: &str, first_only: bool) -> Vec<u32> {
+    fn run_query(&self, selectors: &[crate::css::CssSelector], first_only: bool) -> Vec<u32> {
         matching_ids_from_with_interaction(
             &self.root,
-            selector,
+            selectors,
             first_only,
             self.fragment_target_id(),
             &self.base_url,
@@ -88,12 +220,80 @@ impl Document {
             self.keyboard_focus,
             self.hovered_box,
             self.active_box,
+            &self.active_view_transition_selector_state(),
         )
     }
 }
 
 #[cfg(test)]
 mod scoped_query_tests {
+    #[test]
+    fn active_view_transition_queries_follow_the_overlapping_document_lifecycle() {
+        let markup = "<!doctype html><div id='subject'></div>";
+        let mut document = crate::html::parse_html(markup);
+        let other = crate::html::parse_html(markup);
+        let root = document.document_element().unwrap();
+        let child = document.get_element_by_id("subject").unwrap();
+        assert!(document.matches(root, ":not(:active-view-transition)"));
+        assert_eq!(document.query_selector(":active-view-transition"), None);
+
+        let (id, _) = document.start_view_transition(Vec::new());
+        assert_eq!(document.query_selector(":active-view-transition"), Some(root));
+        assert!(document.matches(root, ":active-view-transition"));
+        assert!(!document.matches(root, ":not(:active-view-transition)"));
+        assert!(!document.matches(child, ":active-view-transition"));
+        assert_eq!(document.closest(child, ":active-view-transition"), Some(root));
+        assert_eq!(document.closest(root, "html:not(:active-view-transition)"), None);
+        assert_eq!(document.query_selector("html:active-view-transition #subject"), Some(child));
+        assert_eq!(other.query_selector(":active-view-transition"), None);
+
+        let (successor, skipped) = document.start_view_transition(Vec::new());
+        assert_eq!(skipped, Some(crate::dom::view_transition::VtEnd::Skipped(id, "AbortError")));
+        assert_ne!(id, successor);
+        assert!(document.matches(root, ":active-view-transition"));
+        document.skip_view_transition("AbortError");
+        assert!(document.matches(root, ":not(:active-view-transition)"));
+        assert_eq!(document.closest(child, ":active-view-transition"), None);
+    }
+
+    #[test]
+    fn active_view_transition_type_queries_follow_live_case_sensitive_set() {
+        let mut doc = crate::html::parse_html("<!doctype html><main id=subject></main>");
+        let root = doc.document_element().unwrap();
+        let child = doc.get_element_by_id("subject").unwrap();
+        doc.start_view_transition(vec!["Foo".into(), "comma,type".into(), "NoNe".into(), "-UA-test".into()]);
+        assert_eq!(doc.closest(child, ":active-view-transition-type(foo, Foo)"), Some(root));
+        assert!(doc.matches(root, r":active-view-transition-type(comma\,type)"));
+        assert!(!doc.matches(root, ":active-view-transition-type(foo)"));
+        assert!(!doc.matches(root, ":active-view-transition-type(NoNe, -UA-test)"));
+        assert!(!doc.matches(root, ":not(:active-view-transition-type(NoNe))"));
+        assert_eq!(doc.query_selector("html, :active-view-transition-type(-UA-test)"), None);
+        assert!(doc.matches(root, ":is(:active-view-transition-type(-UA-test), html)"));
+        assert!(!doc.matches(child, ":active-view-transition-type(Foo)"));
+        doc.view_transition.as_mut().unwrap().types = vec!["bar".into()];
+        assert!(!doc.matches(root, ":active-view-transition-type(Foo)"));
+        assert!(doc.matches(root, ":active-view-transition-type(bar)"));
+        doc.clear_view_transition();
+        assert!(doc.query_selector(":active-view-transition-type(bar)").is_none());
+    }
+
+    #[test]
+    fn sibling_type_positions_use_uri_and_local_name() {
+        use crate::types::{Namespace, NamespaceMetadata, WebCore};
+        let mut nodes: Vec<_> = ["Rect", "rect", "s:Rect", "other:Rect", "rect", "Rect"]
+            .into_iter().map(WebCore::new).collect();
+        for index in [2, 3, 4] {
+            nodes[index].namespaces = NamespaceMetadata::for_qualified_name(Namespace::Svg, &nodes[index].tag);
+        }
+        nodes[5].namespaces = NamespaceMetadata::shared(Namespace::None);
+        let refs: Vec<_> = nodes.iter().collect();
+        let positions = super::child_positions(&refs);
+        assert_eq!(positions.type_index, [0, 1, 0, 1, 0, 0]);
+        assert_eq!(positions.type_count, [2, 2, 2, 2, 1, 1]);
+        let ancestor = super::build_ancestor_entry(&nodes[2], 0, 1, 0, 1);
+        assert!(std::sync::Arc::ptr_eq(&nodes[2].namespaces, &ancestor.namespaces));
+    }
+
     #[test]
     fn detached_element_queries_only_its_descendants() {
         let mut doc =
@@ -133,7 +333,7 @@ pub fn matching_ids_from_with_state(
 ) -> Vec<u32> {
     matching_ids_from_with_interaction(
         root,
-        selector,
+        &parse_comma_selectors(selector),
         first_only,
         target_id,
         document_url,
@@ -141,12 +341,24 @@ pub fn matching_ids_from_with_state(
         false,
         0,
         0,
+        &crate::css::view_transition::INACTIVE_SELECTOR_STATE,
     )
+}
+
+/// The raw query path used after DOM-link traversal, with the document's
+/// View Transition selector state.
+pub(crate) fn matching_ids_from_with_view_transition(
+    root: &WebCore,
+    selector: &str,
+    view_transition_state: &crate::css::view_transition::ViewTransitionSelectorState,
+) -> Vec<u32> {
+    matching_ids_from_with_interaction(root, &parse_comma_selectors(selector), false,
+        0, "", 0, false, 0, 0, view_transition_state)
 }
 
 fn matching_ids_from_with_interaction(
     root: &WebCore,
-    selector: &str,
+    selectors: &[crate::css::CssSelector],
     first_only: bool,
     target_id: u32,
     document_url: &str,
@@ -154,9 +366,9 @@ fn matching_ids_from_with_interaction(
     keyboard_focus: bool,
     hovered_box: u32,
     active_box: u32,
+    view_transition_state: &crate::css::view_transition::ViewTransitionSelectorState,
 ) -> Vec<u32> {
     {
-        let selectors = parse_comma_selectors(selector);
         let hover_chain = crate::css::build_hover_chain(
             root,
             if selectors.iter().any(|selector| selector.has_hover) {
@@ -191,6 +403,7 @@ fn matching_ids_from_with_interaction(
             type_child_index: 0,
             type_sibling_count: 1,
             html_box: Some(root),
+            namespaces: Some(&root.namespaces),
             ancestor_nodes: &[],
             hover_chain: &hover_chain,
             focus_within_chain: &focus_chain,
@@ -206,8 +419,8 @@ fn matching_ids_from_with_interaction(
             next_sibling_nodes: &[],
         };
         if root.is_element() && root.node_id != 0 {
-            for sel in &selectors {
-                if crate::css::matches_selector_with_ancestors(
+            for sel in selectors {
+                if crate::css::matching::matches_selector_with_view_transition(
                     &sel.parts,
                     &root.tag,
                     &root.attributes,
@@ -215,6 +428,8 @@ fn matching_ids_from_with_interaction(
                     1,
                     &[],
                     &ctx,
+                    crate::css::matching::SelectorTreeView::Raw,
+                    view_transition_state,
                 ) {
                     results.push(root.node_id);
                     if first_only {
@@ -229,11 +444,12 @@ fn matching_ids_from_with_interaction(
             root,
             &root_chain,
             &[root],
-            &selectors,
+            selectors,
             &ctx,
             root.node_id,
             target_id,
             document_url,
+            view_transition_state,
             first_only,
             &mut results,
         );
@@ -241,12 +457,16 @@ fn matching_ids_from_with_interaction(
     }
 }
 
-/// Split comma-separated selectors and parse each one.
+/// Parse the complete selector list before a DOM scope match (DOM §1.3).
 fn parse_comma_selectors(selector: &str) -> Vec<crate::css::CssSelector> {
-    crate::css::value_parse::split_top_level_commas(selector)
+    let selectors: Vec<_> = crate::css::value_parse::split_top_level_commas(selector)
         .into_iter()
         .map(|s| crate::css::parse_selector(s.trim()))
-        .collect()
+        .collect();
+    if selectors.iter().any(|selector| !selector.valid) {
+        return Vec::new();
+    }
+    selectors
 }
 
 /// Per-child positional facts a selector can ask about.
@@ -265,21 +485,8 @@ struct ChildPositions {
 }
 
 fn child_positions(children: &[&WebCore]) -> ChildPositions {
-    let mut running: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
-    let tags: Vec<&str> = children
-        .iter()
-        .map(|c| c.tag.as_str())
-        .collect();
-    let type_index: Vec<usize> = tags
-        .iter()
-        .map(|t| {
-            let slot = running.entry(*t).or_insert(0);
-            let i = *slot;
-            *slot += 1;
-            i
-        })
-        .collect();
-    let type_count: Vec<usize> = tags.iter().map(|t| *running.get(t).unwrap_or(&0)).collect();
+    let (type_index, type_count) = crate::css::matching::expanded_name_positions(
+        children.iter().copied()).into_iter().unzip();
     let mut pos = 0usize;
     let elem_index: Vec<usize> = children
         .iter()
@@ -332,8 +539,9 @@ fn build_ancestor_entry(
     type_child_index: usize,
     type_sibling_count: usize,
 ) -> crate::css::AncestorInfo {
-    crate::css::AncestorInfo {
+    crate::css::AncestorInfo { shadow_host: false, focus_host: false,
         tag: node.tag.clone(),
+        namespaces: node.namespaces.clone(),
         attributes: node.attributes.clone().into(),
         auto_direction: crate::css::matching::auto_direction(node),
         child_index,
@@ -362,6 +570,7 @@ fn query_walk(
     scope_root_id: u32,
     target_id: u32,
     document_url: &str,
+    view_transition_state: &crate::css::view_transition::ViewTransitionSelectorState,
     first_only: bool,
     results: &mut Vec<u32>,
 ) -> bool {
@@ -381,6 +590,7 @@ fn query_walk(
             type_child_index: pos.type_index[i],
             type_sibling_count: pos.type_count[i],
             html_box: Some(child),
+            namespaces: Some(&child.namespaces),
             ancestor_nodes: parent_nodes,
             hover_chain: interaction.hover_chain,
             focus_within_chain: interaction.focus_within_chain,
@@ -397,7 +607,7 @@ fn query_walk(
         };
 
         for sel in selectors {
-            if crate::css::matches_selector_with_ancestors(
+            if crate::css::matching::matches_selector_with_view_transition(
                 &sel.parts,
                 &child.tag,
                 &child.attributes,
@@ -405,6 +615,8 @@ fn query_walk(
                 pos.elem_count,
                 parent_ancestors,
                 &ctx,
+                crate::css::matching::SelectorTreeView::Raw,
+                view_transition_state,
             ) {
                 results.push(child.node_id);
                 if first_only {
@@ -434,6 +646,7 @@ fn query_walk(
             scope_root_id,
             target_id,
             document_url,
+            view_transition_state,
             first_only,
             results,
         ) {

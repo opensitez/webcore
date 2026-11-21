@@ -93,7 +93,9 @@ impl Document {
         // Leaving the top layer is the whole of it: the `position` override a
         // modal used to carry was an inline style, and the UA sheet's
         // `dialog:modal` rule stops applying by itself.
-        self.remove_from_top_layer(id);
+        // HTML "close the dialog": request removal, so an `overlay`
+        // transition can keep a closing modal in the top layer.
+        self.request_top_layer_removal(id);
         let previous = self
             .dialog_states
             .get(&id)
@@ -210,6 +212,22 @@ impl Document {
             _ => unreachable!(),
         }
         true
+    }
+
+    /// css-position-4 §3.2: a hit on the active modal's `::backdrop` targets
+    /// the dialog itself (the "click outside to close" pattern).
+    pub(crate) fn backdrop_hit_target(&self, doc_pt: (f32, f32)) -> Option<u32> {
+        let modal = self.active_modal_dialog()?;
+        let style = self.find_webcore(modal)?.style.backdrop_style.clone()?;
+        if style.box_.display == crate::types::Display::None || !style.text.visibility
+            || style.text.pointer_events == crate::types::PointerEvents::None {
+            return None;
+        }
+        let rect = crate::renderer::display_list_builder::backdrop_rect(&style,
+            (self.viewport_w, self.viewport_h), self.root_font_px());
+        let client = (doc_pt.0 - self.scroll_x, doc_pt.1 - self.scroll_y);
+        (client.0 >= rect.x && client.0 < rect.right() && client.1 >= rect.y && client.1 < rect.bottom())
+            .then_some(modal)
     }
 
     pub(crate) fn active_modal_dialog(&self) -> Option<u32> {

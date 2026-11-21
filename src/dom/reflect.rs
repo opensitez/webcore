@@ -96,6 +96,12 @@ const REFERRER_POLICY: &[&str] = &[
     "unsafe-url",
 ];
 const CROSS_ORIGIN: &[&str] = &["anonymous", "use-credentials"];
+/// HTML §4.10.5 `input` `type` keywords; absent and invalid are `text`.
+const INPUT_TYPES: &[&str] = &[
+    "hidden", "text", "search", "tel", "url", "email", "password", "date", "month", "week", "time",
+    "datetime-local", "number", "range", "color", "checkbox", "radio", "file", "submit", "image",
+    "reset", "button",
+];
 
 /// `(tag, IDL name, content attribute, kind)`.
 ///
@@ -155,6 +161,8 @@ pub const REFLECTED: &[(&str, &str, &str, Kind)] = &[
         "referrerpolicy",
         Kind::Enum(REFERRER_POLICY, "", ""),
     ),
+    // ── HTMLStyleElement ──
+    ("style", "media", "media", Kind::Str),
     // ── HTMLLinkElement ──
     ("link", "href", "href", Kind::Url),
     ("link", "rel", "rel", Kind::Str),
@@ -303,6 +311,17 @@ pub const REFLECTED: &[(&str, &str, &str, Kind)] = &[
     ("select", "autocomplete", "autocomplete", Kind::Str),
     ("button", "formTarget", "formtarget", Kind::Str),
     ("button", "formNoValidate", "formnovalidate", Kind::Bool),
+    // Measured against Chrome (`agent-tools/replayr1/refl.html`): `type`
+    // answers the lowercased keyword or `text` (the attribute keeps what was
+    // written); `poster` resolves like `img.src`.
+    ("input", "type", "type", Kind::Enum(INPUT_TYPES, "text", "text")),
+    // ── HTMLVideoElement / HTMLSlotElement / HTMLIFrameElement (obsolete) ──
+    ("video", "poster", "poster", Kind::Url),
+    ("slot", "name", "name", Kind::Str),
+    // ── HTMLDetailsElement / HTMLDialogElement ──
+    ("details", "open", "open", Kind::Bool),
+    ("dialog", "open", "open", Kind::Bool),
+    ("iframe", "scrolling", "scrolling", Kind::Str),
 ];
 
 /// The table row for `(tag, idl)`, if there is one.

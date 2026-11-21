@@ -63,6 +63,8 @@ impl crate::types::Document {
             self.focused_box,
             self.mousedown_target,
             self.pointer_snapshot.map_or(0, |snapshot| snapshot.target),
+            self.pointer_snapshot.map_or(0, |snapshot| snapshot.capture.pending),
+            self.pointer_snapshot.map_or(0, |snapshot| snapshot.capture.current),
             self.pointer_activation_target.unwrap_or(0),
             self.keyboard_activation_target.unwrap_or(0),
             self.keyboard_space_target,
@@ -75,12 +77,19 @@ impl crate::types::Document {
         ] {
             out.insert(id);
         }
+        if let Some(contacts) = self.touch_contacts.as_deref() {
+            out.extend(contacts.targets());
+        }
         out.extend(self.hover_sensitive_nodes.iter().copied());
         out.extend(self.top_layer.iter().copied());
         out.extend(self.custom_validity.keys().copied());
         out.extend(self.event_targets.node_ids());
         out.extend(self.pending_scroll_events.iter().copied());
         out.extend(self.active_scroll_events.iter().copied());
+        out.extend(self.pending_scrollend_events.iter().copied());
+        out.extend(self.user_scroll_end_deadlines.iter().map(|&(id, _)| id));
+        out.extend(self.content_visibility_auto_ids.iter().copied());
+        out.extend(self.content_visibility_events.iter().map(|&(id, _, _)| id));
         out.extend(self.traversals.node_ids());
         out.extend(self.ranges.node_ids());
         out.extend(self.active_animations.iter().map(|a| a.element_id));
@@ -91,6 +100,10 @@ impl crate::types::Document {
         // everything under it — `remove_child` hands the node back and the
         // caller may put it anywhere.
         for node in self.pending_nodes.values() {
+            walk(node, &mut out);
+        }
+        // A template's content (HTML §4.12.3) is owned by the template.
+        for node in self.template_contents.values() {
             walk(node, &mut out);
         }
 

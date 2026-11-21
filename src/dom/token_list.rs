@@ -66,6 +66,7 @@ pub fn serialize_ordered_set(tokens: &[String]) -> String {
 /// not a `false`. `classList` is the `None` case, and Chrome throws for it.
 fn supported_tokens(attr: &str) -> Option<&'static [&'static str]> {
     match attr {
+        "blocking" => Some(&["render"]),
         // HTML §4.6.7 link types, the subset that is not author-defined.
         "rel" => Some(&[
             "alternate",
@@ -260,20 +261,24 @@ impl TokenListMut<'_> {
     /// `replace(token, newToken)` — false, and no write at all, when `token`
     /// is not in the list.
     pub fn replace(&mut self, token: &str, new_token: &str) -> Result<bool, TokenError> {
+        if token.is_empty() || new_token.is_empty() {
+            return Err(TokenError::Syntax);
+        }
         validate_token(token)?;
         validate_token(new_token)?;
         let mut set = self.view().values();
-        let Some(i) = set.iter().position(|s| s == token) else {
+        let Some(old_index) = set.iter().position(|s| s == token) else {
             return Ok(false);
         };
-        match set.iter().position(|s| s == new_token) {
-            // Already present elsewhere: the old token is dropped rather than
-            // duplicating the new one.
-            Some(j) if j != i => {
-                set.remove(i);
-            }
-            _ => set[i] = new_token.to_string(),
-        }
+        let first = if let Some(new_index) = set.iter().position(|s| s == new_token)
+            && old_index != new_index
+        {
+            set.remove(old_index.max(new_index));
+            old_index.min(new_index)
+        } else {
+            old_index
+        };
+        set[first] = new_token.to_string();
         self.write(&set);
         Ok(true)
     }
