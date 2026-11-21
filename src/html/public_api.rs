@@ -71,8 +71,8 @@ where
 /// `on_script` is called for every `<script>` and `<noscript>` tag with
 /// `(tag_name, attrs, raw_content)`.  Return `true` if your host handled it
 /// (e.g. executed the script).  Return `false` to let the engine apply the
-/// default: `<noscript>` fallback content is parsed as HTML and shown,
-/// `<script>` is discarded.
+/// default: `<noscript>` fallback content is parsed as HTML. `<script>`
+/// elements and their source text stay in the document regardless.
 ///
 /// ```ignore
 /// let doc = parse_html_with_scripts(html, base_url,
@@ -169,24 +169,19 @@ fn parse_html_full(
             }
             Some(Token::Text(t)) => {
                 parser.pos += 1;
-                let collapsed = collapse_whitespace(&t);
-                if !collapsed.trim().is_empty() {
-                    // Non-blank text is content, so it closes the head too.
-                    // Blank text does NOT — whitespace is ignored in "before
-                    // head", which is why this sits inside the guard.
-                    parser.head_closed = true;
-                    let mut node = parser.new_box("#text");
-                    node.text = collapsed;
-                    let had_pending = !parser.pending_format.is_empty();
-                    let from = body_children.len();
-                    body_children.push(node);
-                    parser.reconstruct_into(&mut body_children, from, had_pending);
-                }
+                insert_document_level_text(&mut parser, t, &mut body_children);
             }
             Some(Token::CloseTag { tag }) => {
                 parser.pos += 1;
                 if tag == "html" || tag == "body" {
-                    break;
+                    if parser.on_script.is_none() {
+                        break;
+                    }
+                    // The callback path still needs tokens after the document
+                    // end tags. HTML's after-body modes reprocess later script
+                    // tags in the body, including after an implied body.
+                    parser.head_closed = true;
+                    continue;
                 }
                 // `</p>` with nothing open inserts an empty paragraph — the
                 // same rule as inside an element, and documents hit it at top
@@ -325,70 +320,177 @@ fn parse_html_full(
         html_box.children = vec![head_box, body_box];
     }
 
+    finish_parsed_document(parser, html_box, base_url, initial_cascade, crate::types::DocumentKind::Html)
+}
+
+/// The HTML fragment parsing algorithm (HTML §13.4) for an HTML `context`
+/// element (local name), as the `innerHTML` setter runs it. The nodes come
+/// back as the children of the result's `<body>` (its `<head>` is empty),
+/// the shape `Document::set_inner_html` reads.
+///
+/// The context decides the tokenizer's initial state (step 4): a raw text,
+/// RCDATA or PLAINTEXT context (`style`, `script`, `textarea`, `title`, …;
+/// `tokenizer::html_content_model`) makes the whole markup one Text node
+/// (references decoded for RCDATA; no end tag is "appropriate" with no
+/// start tag seen). Otherwise the markup is parsed "in body" with no
+/// element open: text is kept as written (no head, so leading white space
+/// is content), and a `pre` context does not drop a leading LF (that rule
+/// belongs to a `<pre>` start tag the parser itself sees, §13.2.6.4.7).
+/// Head elements: see below.
+/// Not modelled (htmlgaps.md): table/select/template contexts' insertion
+/// modes, foreign (SVG/MathML) contexts, the context's form owner.
+pub(crate) fn parse_html_fragment(html: &str, context: &str) -> Document {
+    let mut parser = HtmlParser::new(Vec::new());
+    parser.head_closed = true;
+    let mut body_children: Vec<WebCore> = Vec::new();
+    match html_content_model(context) {
+        Some(model) => {
+            let source = normalize_newlines(html);
+            let text = if matches!(model, ContentModel::RcData) {
+                decode_entities(&source)
+            } else {
+                source.into_owned()
+            };
+            if !text.is_empty() {
+                let mut node = parser.new_box("#text");
+                node.text = text;
+                body_children.push(node);
+            }
+        }
+        None => {
+            parser.tokens = tokenize(html);
+            // In body, `<meta>`/`<link>`/`<base>`/`<style>`/`<title>` are
+            // inserted in place. The element-level parser drops a body
+            // `<meta>`/`<link>`/`<base>` and moves a `<title>` to the head
+            // (htmlgaps.md), so the leading run of them (with the white
+            // space between) goes through the head rules into
+            // `head_children`, in source order; `set_inner_html` puts the
+            // head's children first.
+            loop {
+                match parser.tokens.get(parser.pos).cloned() {
+                    Some(Token::OpenTag { tag, attrs, self_closing }) if is_head_content_tag(&tag) => {
+                        parser.pos += 1;
+                        handle_head_tag(&mut parser, &tag, attrs, self_closing);
+                    }
+                    Some(Token::Text(text)) if text.bytes().all(|b| matches!(b, b'\t' | b'\n' | b'\x0c' | b'\r' | b' ')) => {
+                        parser.pos += 1;
+                        let mut node = parser.new_box("#text");
+                        node.text = text;
+                        parser.head_children.push(node);
+                    }
+                    _ => break,
+                }
+            }
+            let mut ol_counter = 0i32;
+            parser.parse_children_into("", &mut body_children, &mut ol_counter);
+        }
+    }
+    let mut html_box = parser.new_box("html");
+    apply_property(std::sync::Arc::make_mut(&mut html_box.style), "display", "block");
+    let mut head_box = parser.new_box("head");
+    apply_property(std::sync::Arc::make_mut(&mut head_box.style), "display", default_display("head"));
+    head_box.children = std::mem::take(&mut parser.head_children);
+    let mut body_box = parser.new_box("body");
+    apply_property(std::sync::Arc::make_mut(&mut body_box.style), "display", "block");
+    body_box.children = body_children;
+    html_box.children = vec![head_box, body_box];
+    finish_parsed_document(parser, html_box, "", true, crate::types::DocumentKind::Html)
+}
+
+/// Parse a standalone SVG document (an `image/svg+xml` resource): the whole
+/// markup in XML mode (`HtmlParser::standalone_svg_root`), its outermost
+/// `<svg>` the document element. No `<head>`, no `<body>`, no doctype node,
+/// no-quirks. XML well-formedness errors are not reported: a resource that
+/// fails to parse gives an empty root `<svg>`.
+pub(crate) fn parse_svg_document_with_resource_hooks_defer_cascade<F>(
+    markup: &str,
+    base_url: &str,
+    resource_base: std::rc::Rc<std::cell::RefCell<String>>,
+    hook: F,
+) -> Document
+where
+    F: FnMut(&str, &crate::dom::attrs::AttrMap) + 'static,
+{
+    let markup = markup.trim_start_matches('\u{feff}');
+    let mut parser = HtmlParser::new(Vec::new());
+    parser.base_url = base_url.to_string();
+    parser.base_url_observer = Some(resource_base);
+    parser.on_open_tag = Some(Box::new(hook));
+    let root = parser.standalone_svg_root(markup);
+    finish_parsed_document(parser, root, base_url, false, crate::types::DocumentKind::Xml)
+}
+
+/// The document over a finished tree: the passes that need the whole tree,
+/// the arena wiring, the stylesheet, and the `Document` itself. `root` is
+/// the document element (`<html>`, or an SVG document's `<svg>`).
+fn finish_parsed_document(
+    mut parser: HtmlParser,
+    mut html_box: WebCore,
+    document_url: &str,
+    initial_cascade: bool,
+    kind: crate::types::DocumentKind,
+) -> Document {
+    let xml = matches!(kind, crate::types::DocumentKind::Xml);
+    // Blink's parser depth cap (see `depth_cap`): first, so that every pass
+    // below sees a tree at most 513 deep.
+    {
+        let arena = &mut parser.arena;
+        super::depth_cap::cap_parser_tree_depth(&mut html_box, 1, &mut |id| arena.free(crate::dom::arena::NodeId(id)));
+    }
+
     // §13.2.6.4.9 — table structure. Runs on the finished tree rather than
     // inside the element stack because both halves need a table's PARENT:
     // foster parenting moves a node out to become the table's sibling, and it
     // has to happen before the rows are grouped or the stray content would be
     // sealed inside the `<tbody>` that grouping creates.
-    normalize_tables(&mut html_box);
-    unwrap_misplaced_table_parts(&mut html_box);
+    // (HTML tree construction only: an XML document's tree is as written.)
+    if !xml {
+        normalize_tables(&mut html_box);
+        unwrap_misplaced_table_parts(&mut html_box);
+    }
+
+    // Namespaces in XML §3: the `xml` prefix is bound to the XML namespace
+    // in every XML document, so `xml:lang` declares the language there
+    // (HTML §3.2.6.2). An XML tree built by the HTML parser (the probe's
+    // XHTML mode, `xml_tree`) records that binding here.
+    if xml_tree() {
+        bind_xml_prefixed_attributes(&mut html_box);
+    }
 
     // Wire arena parent-child relationships to mirror the WebCore tree.
     wire_arena_children(&mut parser.arena, &mut html_box);
-
-    // Build combined stylesheet (UA + document defaults + author)
-    let mut stylesheet = crate::css::ua_sheet::ua_stylesheet_for_mode(
-        crate::html::doctype::quirks_mode(parser.doctype.as_ref()),
-    );
-    if let Some(meta_color_scheme) = parser.meta_color_scheme.as_deref() {
-        stylesheet.parse_and_add(&format!("html {{ color-scheme: {meta_color_scheme}; }}"));
-    }
-    // Author rules must always win over UA rules regardless of selector
-    // specificity — see `css::AUTHOR_ORIGIN_BOOST`.
-    stylesheet.push_author_rules(parser.stylesheet.rules);
-    for (k, v) in parser.stylesheet.variables {
-        stylesheet.variables.insert(k, v);
-    }
-    stylesheet.source_count += parser.stylesheet.source_count;
-    stylesheet.keyframes.extend(parser.stylesheet.keyframes);
-    stylesheet
-        .keyframe_rules
-        .extend(
-            parser
-                .stylesheet
-                .keyframe_rules
-                .into_iter()
-                .map(|mut rule| {
-                    rule.author_origin = true;
-                    rule
-                }),
-        );
-    // ⛔ At-rules travel with the rest. This merge carried rules, variables,
-    // sources and keyframes and used to drop stylesheet-side metadata, so a web
-    // font or counter style declared in an inline `<style>` was parsed, stored
-    // on the parser's sheet, and then thrown away.
-    stylesheet.font_faces.extend(parser.stylesheet.font_faces);
-    stylesheet.page_rules.extend(parser.stylesheet.page_rules);
-    stylesheet
-        .counter_styles
-        .extend(parser.stylesheet.counter_styles);
-    stylesheet.property_registrations.extend(parser.stylesheet.property_registrations);
-    stylesheet
-        .layer_declarations
-        .extend(parser.stylesheet.layer_declarations);
-    for name in parser.stylesheet.layer_order {
-        if !stylesheet.layer_order.iter().any(|n| *n == name) {
-            stylesheet.layer_order.push(name);
+    // Template contents (HTML §4.12.3), built beside the tree: wire each
+    // fragment's subtree under its fragment node. A fragment whose template
+    // was dropped (the depth cap above) went with it.
+    let mut template_contents = std::collections::HashMap::new();
+    for mut content in std::mem::take(&mut parser.template_contents) {
+        if parser.arena.is_alive(crate::dom::arena::NodeId(content.node_id)) {
+            wire_arena_children(&mut parser.arena, &mut content);
+            template_contents.insert(content.node_id, content);
         }
     }
-    stylesheet.resolve_keyframes();
+    if let Some(language) = parser.pragma_default_language.as_deref() {
+        html_box.namespaces = crate::types::NamespaceMetadata::with_document_language(&html_box.namespaces, language);
+    }
+    if let Some(scheme) = parser.meta_color_scheme.as_deref() {
+        html_box.namespaces = crate::types::NamespaceMetadata::with_page_color_scheme(&html_box.namespaces, scheme);
+    }
+    parser.arena.get_mut(crate::dom::arena::NodeId(html_box.node_id)).namespaces = html_box.namespaces.clone();
+
+    // Build combined stylesheet (UA + document defaults + author)
+    // An XML document is never in quirks mode (HTML §13.2 sets it only for
+    // HTML documents), doctype or not.
+    let quirks = if xml { crate::html::doctype::QuirksMode::NoQuirks }
+        else { crate::html::doctype::quirks_mode(parser.doctype.as_ref()) };
+    let mut stylesheet = crate::css::ua_sheet::ua_stylesheet_for_mode(quirks);
+    // Every at-rule travels with the rules (`Stylesheet::absorb_parsed_author`).
+    stylesheet.absorb_parsed_author(std::mem::take(&mut parser.stylesheet));
 
     let title = parser.title.clone();
     let linked_stylesheets = parser.linked_stylesheets.clone();
 
     // The doctype becomes a real node so it has an id from the same space as
     // everything else, and `document.childNodes` can put it before `<html>`.
-    let quirks = crate::html::doctype::quirks_mode(parser.doctype.as_ref());
     let doctype_id = match &parser.doctype {
         Some(dt) => {
             parser
@@ -404,31 +506,44 @@ fn parse_html_full(
         stylesheet,
         title,
         base_url: parser.base_url.clone(),
-        navigation_url: parser.base_href_seen.then(|| base_url.to_string()),
+        navigation_url: parser.base_href_seen.then(|| document_url.to_string()),
+        document_hidden: false,
         arena: parser.arena,
         doctype: doctype_id,
         quirks,
         character_set: "UTF-8".to_string(),
         traversals: crate::dom::traversal::TraversalStore::new(),
         ranges: crate::dom::range::RangeStore::new(),
+        highlights: Default::default(),
         top_layer: Vec::new(),
+        view_transition: None,
+        scoped_view_transitions: None,
+        worklets: None,
         dialog_states: std::collections::HashMap::new(),
         listbox_anchors: std::collections::HashMap::new(),
         listbox_active_options: std::collections::HashMap::new(),
         suppress_range_updates: false,
         next_node_id: parser.next_node_id,
         node_index: std::collections::HashMap::new(),
-        // This function IS the HTML parser, so whatever it produces is an HTML
-        // document by construction.
-        kind: crate::types::DocumentKind::Html,
+        // The HTML parser's documents are HTML; an `image/svg+xml` one is XML.
+        kind,
         layout_store: crate::layout::layout_box::LayoutStore::new(),
         pending_nodes: std::collections::HashMap::new(),
+        template_contents,
         linked_stylesheets,
         document_stylesheets: parser.document_stylesheets,
         inline_stylesheet_cache: std::collections::HashMap::new(),
         async_inline_stylesheet_slots: std::collections::HashSet::new(),
         async_inline_stylesheet_requests: std::collections::HashMap::new(),
         dynamic_style_slots: std::collections::HashMap::new(),
+        parser_style_slots: parser.inline_style_owners.iter().copied().collect(),
+        disabled_style_slots: std::collections::HashSet::new(),
+        resize_observers: None,
+        disabled_shadow_style_owners: std::collections::HashMap::new(),
+        constructed_sheets: Default::default(),
+        style_slots_out_of_order: false,
+        inline_declaration_blocks: Default::default(),
+        media_query_lists: Default::default(),
         loaded_linked_stylesheets: std::collections::HashMap::new(),
         loaded_stylesheet_slots: std::collections::HashMap::new(),
         preserve_stylesheet_document_order: true,
@@ -440,6 +555,9 @@ fn parse_html_full(
         scroll_x: 0.0,
         scroll_y: 0.0,
         scroll_action_serial: std::collections::HashMap::new(),
+        anchor_scroll_deps: Vec::new(),
+        popover_invokers: std::collections::HashMap::new(),
+        timeline_scrolls: Vec::new(),
         scrollbar_drag: None,
         resize_drag: None,
         hovered_box: 0,
@@ -450,6 +568,7 @@ fn parse_html_full(
         pointer_activation_target: None,
         pointer_snapshot: None,
         pointer_buttons: 0,
+        touch_contacts: None,
         keyboard_activation_target: None,
         keyboard_space_target: 0,
         last_click_target: 0,
@@ -479,33 +598,55 @@ fn parse_html_full(
         range_drag_origin: String::new(),
         active_animations: Vec::new(),
         animation_sample_time: None,
+        style_change_pending: (false, 0),
         finished_animations: Vec::new(),
         transition_states: std::collections::HashMap::new(),
         prev_styles: std::collections::HashMap::new(),
         transition_style_refs: std::collections::HashMap::new(),
+        pseudo_effect_owners: std::collections::HashMap::new(),
+        starting_style_rendered: Default::default(),
         animation_overrides: std::collections::HashMap::new(),
+        custom_property_samples: Default::default(),
+        custom_property_bases: std::collections::HashMap::new(),
+        custom_property_cascaded: std::collections::HashMap::new(),
         animation_geometry_cache: Default::default(),
         animation_underlying_cache: Default::default(),
+        use_instance_cache: Default::default(),
+        use_instance_samples: Default::default(),
         needs_animation_frame: false,
         smooth_scrolls: Vec::new(),
         pending_scroll_events: Vec::new(),
         active_scroll_events: Vec::new(),
         running_scroll_steps: false,
+        pending_scrollend_events: Vec::new(),
+        tasks: std::collections::VecDeque::new(),
+        user_scroll_end_deadlines: Vec::new(),
+        scroll_state: Default::default(),
+        scrollbar_drag_scrolled: false,
+        content_visibility_auto_ids: Vec::new(),
+        content_visibility_key: None,
+        content_visibility_forced: 0,
+        content_visibility_forced_nearest: false,
+        content_visibility_smooth_target: 0,
+        content_visibility_events: Vec::new(),
         hover_changed: false,
         hover_sensitive_nodes: std::collections::HashSet::new(),
         style_dirty: !initial_cascade,
         native_state_dirty: false,
         native_state_geometry_reusable: false,
+        svg_structure_dirty: Vec::new(),
         prev_hovered_box: 0,
         pending_announcements: Vec::new(),
         live_region_snapshots: std::collections::HashMap::new(),
         live_regions_initialized: false,
         layout_generation: 0,
+        document_serial: crate::types::document::next_document_serial(),
         font_usage_generation: 0,
         font_usage_wide_generation: 0,
         font_usage_changed_nodes: std::collections::HashMap::new(),
         scroll_height_cache: std::cell::Cell::new(None),
         scroll_width_cache: std::cell::Cell::new(None),
+        paged_layout: None,
         pending_images: None,
         image_load_errors: Vec::new(),
         images_in_flight: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
@@ -519,6 +660,14 @@ fn parse_html_full(
         on_visibility_change: None,
     };
 
+    // The parser's aggregate sheet shares parsed sheets by text; a
+    // prelude-less `@scope` needs its owner's copy (css-cascade-6 §2.2.1,
+    // `Document::scope_inline_slot_sheet`), so such a document assembles its
+    // author sheet from the slots.
+    if doc.stylesheet.has_implicit_scopes() {
+        doc.rebuild_author_stylesheet_from_document_order();
+    }
+
     // NOTE: External CSS fetching, cascade, layout, and image loading are
     // handled by the caller (lib.rs load_html_with_registry) which does
     // parallel CSS fetching and batch image loading. We only do a minimal
@@ -526,7 +675,14 @@ fn parse_html_full(
     //
     // Fetch local-only linked stylesheets (file:// paths).
     // Remote stylesheets are handled by lib.rs in parallel.
-    for (href, media) in &doc.linked_stylesheets.clone() {
+    // Each sheet is also kept as its slot's source, so an aggregate rebuild
+    // (a media flip, a CSSOM edit) does not drop it.
+    let linked_slots: Vec<(usize, String, String)> = doc.document_stylesheets.iter().enumerate()
+        .filter_map(|(slot, sheet)| match sheet {
+            crate::types::DocumentStylesheet::Linked { href, media } => Some((slot, href.clone(), media.clone())),
+            crate::types::DocumentStylesheet::Inline { .. } => None,
+        }).collect();
+    for (slot, href, media) in &linked_slots {
         if !crate::css::media_query::evaluate_media_for_device_pixel_ratio(
             media, doc.viewport_w, doc.viewport_h, doc.device_pixel_ratio,
         ) {
@@ -536,7 +692,10 @@ fn parse_html_full(
         if !url.starts_with("http://") && !url.starts_with("https://") && !url.is_empty() {
             if let Ok(css_text) = std::fs::read_to_string(&url) {
                 // A local `<link>` is still an AUTHOR sheet.
-                doc.stylesheet.parse_and_add_with_base(&css_text, &url);
+                let mut sheet = crate::css::Stylesheet::default();
+                sheet.parse_and_add_with_base(&css_text, &url);
+                doc.stylesheet.append_fragment(sheet.clone());
+                doc.loaded_stylesheet_slots.insert(*slot, sheet);
             }
         }
     }
@@ -565,7 +724,32 @@ fn parse_html_full(
     }
 
     number_lists(&mut doc.root);
+    for details in parser.authored_open_details {
+        if doc.is_connected(details) {
+            doc.queue_details_toggle(details, true);
+        }
+    }
     doc.initialize_media_elements();
+    doc.register_parser_style_owners();
 
     doc
+}
+
+/// Records each null-namespace `xml:`-prefixed attribute of an XML tree in
+/// the XML namespace (see the caller). Iterative: the tree may be deep.
+fn bind_xml_prefixed_attributes(root: &mut WebCore) {
+    let mut stack: Vec<&mut WebCore> = vec![root];
+    while let Some(node) = stack.pop() {
+        let prefixed: Vec<(String, String)> = node.attributes.iter()
+            .filter(|(name, _)| name.starts_with("xml:") && name.len() > 4)
+            .filter(|(name, _)| node.namespaces.attribute_value(&node.attributes, None, name).is_some())
+            .map(|(name, value)| (name.to_string(), value.to_string()))
+            .collect();
+        for (name, value) in prefixed {
+            node.attributes.remove(&name);
+            std::sync::Arc::make_mut(&mut node.namespaces).set_attribute(&mut node.attributes,
+                crate::types::Namespace::Xml, &name, &value);
+        }
+        stack.extend(node.children.iter_mut());
+    }
 }

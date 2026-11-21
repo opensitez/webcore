@@ -1017,6 +1017,9 @@ pub(crate) fn sanitize_input_value(input: &WebCore, raw: &str) -> Option<String>
         return raw.contains(['\r', '\n']).then(||
             raw.chars().filter(|character| !matches!(character, '\r' | '\n')).collect());
     }
+    if input_type == "number" {
+        return (!raw.is_empty() && !is_valid_floating_point(raw)).then(String::new);
+    }
     if input_type.eq_ignore_ascii_case("range") {
         Some(best_representation(sanitize_range_value(input, raw)))
     } else {
@@ -1175,7 +1178,7 @@ mod tests {
     fn el(tag: &str, attrs: &[(&str, &str)]) -> WebCore {
         let mut n = WebCore::new(tag);
         for (k, v) in attrs {
-            n.attributes.insert((*k), (*v));
+            n.attributes.insert(*k, *v);
         }
         n
     }

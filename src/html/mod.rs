@@ -11,6 +11,8 @@ use crate::types::Document;
 pub mod arena_wiring;
 pub mod charset;
 pub mod default_display;
+pub(crate) mod depth_cap;
+pub(crate) use depth_cap::MAX_PARSER_DOM_DEPTH;
 pub mod doctype;
 pub mod entities;
 pub mod entity_decode;
@@ -33,6 +35,9 @@ pub mod validity;
 #[path = "../tests/test_head_noscript.rs"]
 mod head_noscript_tests;
 
+#[cfg(test)]
+mod document_end_tests;
+
 pub use arena_wiring::*;
 pub use charset::*;
 pub use default_display::*;
@@ -52,3 +57,13 @@ pub use streaming::*;
 pub(crate) use table_normalize::*;
 pub(crate) use tokenizer::*;
 pub use validity::*;
+
+/// HTML §4.2.5.3 "Content language state": the first whitespace-delimited
+/// token of a `<meta http-equiv=content-language>` content value, or `None`
+/// when the value contains a comma or no token.
+pub(crate) fn content_language_pragma(content: &str) -> Option<String> {
+    if content.contains(',') { return None; }
+    let candidate = content.trim_start_matches(|ch: char| ch.is_ascii_whitespace())
+        .split(|ch: char| ch.is_ascii_whitespace()).next().unwrap_or("");
+    (!candidate.is_empty()).then(|| candidate.to_string())
+}

@@ -7,6 +7,38 @@ use crate::types::*;
 
 // ─── html-level children parser ──────────────────────────────────────────────
 
+/// A text token met outside any element (the implied body's level), kept
+/// exactly as written: the DOM holds the source text (HTML §13.2.6), and
+/// white space collapses in layout per `white-space` (CSS Text §4).
+///
+/// Before the body starts ("before head", "in head", "after head",
+/// §13.2.6.4.2–.6) white space is not body content: it is ignored or goes
+/// to `<head>`/`<html>`, which this tree does not hold, so it is dropped,
+/// both as a whole blank token and as the leading run of the token that
+/// starts the body. `</head>\n<body>` must not give the body a leading text
+/// child (WPT css-highlight-api `highlight-fallback-not-tinted` ranges over
+/// `body` child 0). Once the body has content, white space is "in body"
+/// text and is kept.
+pub(crate) fn insert_document_level_text(parser: &mut HtmlParser, text: String, body_children: &mut Vec<WebCore>) {
+    let is_space = |c: char| matches!(c, '\t' | '\n' | '\u{c}' | '\r' | ' ');
+    let body_started = !body_children.is_empty();
+    let content = text.trim_start_matches(is_space);
+    if !content.is_empty() {
+        // Non-blank text is content, so it closes the head too.
+        parser.head_closed = true;
+        let mut node = parser.new_box("#text");
+        node.text = if body_started || content.len() == text.len() { text } else { content.to_string() };
+        let had_pending = !parser.pending_format.is_empty();
+        let from = body_children.len();
+        body_children.push(node);
+        parser.reconstruct_into(body_children, from, had_pending);
+    } else if parser.head_closed && body_started && !text.is_empty() {
+        let mut node = parser.new_box("#text");
+        node.text = text;
+        body_children.push(node);
+    }
+}
+
 pub(crate) fn parse_html_children(
     parser: &mut HtmlParser,
     html_box: &mut WebCore,
@@ -38,19 +70,7 @@ pub(crate) fn parse_html_children(
             }
             Some(Token::Text(t)) => {
                 parser.pos += 1;
-                let collapsed = collapse_whitespace(&t);
-                if !collapsed.trim().is_empty() {
-                    // Non-blank text is content, so it closes the head too.
-                    // Blank text does NOT — whitespace is ignored in "before
-                    // head", which is why this sits inside the guard.
-                    parser.head_closed = true;
-                    let mut node = parser.new_box("#text");
-                    node.text = collapsed;
-                    let had_pending = !parser.pending_format.is_empty();
-                    let from = body_children.len();
-                    body_children.push(node);
-                    parser.reconstruct_into(body_children, from, had_pending);
-                }
+                insert_document_level_text(parser, t, body_children);
             }
             Some(Token::OpenTag {
                 tag,

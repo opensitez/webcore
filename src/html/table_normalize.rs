@@ -7,6 +7,38 @@ use crate::types::*;
 
 // ─── Table structure (HTML §13.2.6.4.9 "in table") ─────────────────────────
 
+#[cfg(any(test, feature = "replay"))]
+thread_local! {
+    static XML_TREE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Whether the markup being parsed is an XML document the test probe feeds
+/// through the HTML parser (`probe_wpt_reftests` with `WC_REFTEST_XML`).
+/// An XML parser builds the tree as written: no foster parenting and no
+/// dropped table parts, so `<table>text</table>` keeps its text (an
+/// anonymous cell, CSS 2.1 §17.2.1) and `<div><td/></div>` keeps its cell.
+/// Always false outside tests: the engine has no XML parser.
+pub(crate) fn xml_tree() -> bool {
+    #[cfg(any(test, feature = "replay"))]
+    { XML_TREE.with(std::cell::Cell::get) }
+    #[cfg(not(any(test, feature = "replay")))]
+    { false }
+}
+
+/// Parses as XML while alive (see `xml_tree`).
+#[cfg(any(test, feature = "replay"))]
+pub(crate) struct XmlTreeScope(bool);
+
+#[cfg(any(test, feature = "replay"))]
+impl XmlTreeScope {
+    pub(crate) fn enter() -> Self { Self(XML_TREE.with(|flag| flag.replace(true))) }
+}
+
+#[cfg(any(test, feature = "replay"))]
+impl Drop for XmlTreeScope {
+    fn drop(&mut self) { XML_TREE.with(|flag| flag.set(self.0)); }
+}
+
 pub(super) fn implied_table_parent(parent: &str, incoming: &str) -> Option<&'static str> {
     match (parent, incoming) {
         ("table", "tr" | "td" | "th") => Some("tbody"),
@@ -186,7 +218,9 @@ fn table_part_parents(tag: &str) -> Option<&'static [&'static str]> {
 /// table-cell` box in the middle of a block flow and made `querySelector("td")`
 /// answer on a document with no table in it.
 pub(crate) fn unwrap_misplaced_table_parts(node: &mut WebCore) {
-    if node.tag == "template" {
+    // A `<template>` has no children to visit: its content is a separate
+    // fragment the table rules never reach (HTML §4.12.3).
+    if xml_tree() {
         return;
     }
     for child in &mut node.children {
@@ -273,7 +307,7 @@ fn normalize_child_tables(node: &mut WebCore) {
         let mut fostered: Vec<WebCore> = Vec::new();
         let mut k = 0;
         while k < node.children[i].children.len() {
-            if allowed_in_table(&node.children[i].children[k]) {
+            if xml_tree() || allowed_in_table(&node.children[i].children[k]) {
                 k += 1;
             } else {
                 fostered.push(node.children[i].children.remove(k));

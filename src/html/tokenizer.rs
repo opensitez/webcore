@@ -46,18 +46,51 @@ thread_local! {
     static COMMENT_SEARCH_BYTES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
+/// The comment states of HTML §13.2.5.43–.52, for the text after `<!--`:
+/// where the comment ends, as `(data_end, token_end)` within `rest`, or
+/// `None` while it is unterminated. `<!-->` and `<!--->` end at once
+/// (abrupt closing of an empty comment, §13.2.5.43/.44); otherwise the
+/// first `-->` or `--!>` (comment end bang, §13.2.5.52: an incorrectly
+/// closed comment) ends it. A `--!` followed by anything else, extra
+/// dashes before `-->`, and `<!--` inside are data: the state machine
+/// appends them, so the data is everything before the closing sequence.
+/// `from` resumes a search that found no end in `rest[..from + 3]`.
+pub(crate) fn comment_close(rest: &str, from: usize) -> Option<(usize, usize)> {
+    if rest.starts_with('>') { return Some((0, 1)); }
+    if rest.starts_with("->") { return Some((0, 2)); }
+    let mut from = from.min(rest.len());
+    while !rest.is_char_boundary(from) { from -= 1; }
+    let tail = &rest[from..];
+    let plain = tail.find("-->").map(|at| (from + at, from + at + 3));
+    let bang = tail.find("--!>").map(|at| (from + at, from + at + 4));
+    match (plain, bang) {
+        (Some(plain), Some(bang)) => Some(if bang.0 < plain.0 { bang } else { plain }),
+        (plain, bang) => plain.or(bang),
+    }
+}
+
+/// An unterminated comment's data at end of file (§13.2.5.43–.52: the
+/// comment start dash, end dash, end and end bang states emit the comment
+/// without the `-`, `--` or `--!` they have not appended yet).
+pub(crate) fn comment_eof_data(rest: &str) -> &str {
+    rest.strip_suffix("--!").or_else(|| rest.strip_suffix("--"))
+        .or_else(|| rest.strip_suffix('-')).unwrap_or(rest)
+}
+
 impl TokenScan {
-    fn comment_end(&mut self, html: &str) -> Option<usize> {
-        let mut start = self.comment_cursor.max(4).min(html.len());
-        while !html.is_char_boundary(start) { start -= 1; }
-        let suffix = &html[start..];
+    /// The streaming form of [`comment_close`] over `html` (starting with
+    /// `<!--`): `(data_end, token_end)`, resuming where the last feed's
+    /// search stopped so a long comment is scanned once.
+    fn comment_end(&mut self, html: &str) -> Option<(usize, usize)> {
+        let from = self.comment_cursor.max(4).min(html.len()) - 4;
         #[cfg(test)]
-        COMMENT_SEARCH_BYTES.with(|count| count.set(count.get() + suffix.len()));
-        if let Some(end) = suffix.find("-->") {
-            return Some(start + end + 3);
+        COMMENT_SEARCH_BYTES.with(|count| count.set(count.get() + html.len().saturating_sub(4 + from)));
+        if let Some((data_end, end)) = comment_close(&html[4..], from) {
+            return Some((4 + data_end, 4 + end));
         }
-        // Only the final two bytes can begin a delimiter completed next feed.
-        self.comment_cursor = html.len().saturating_sub(2).max(4);
+        // Only the final three bytes can begin a delimiter (`--!>`)
+        // completed by the next feed.
+        self.comment_cursor = html.len().saturating_sub(3).max(4);
         while !html.is_char_boundary(self.comment_cursor) { self.comment_cursor -= 1; }
         None
     }
@@ -100,6 +133,15 @@ impl TokenScan {
 /// end of the string, so `end - 1` lands BEFORE the start of the name and the
 /// slice panicked. A browser meets a document cut off mid-tag constantly and
 /// must simply stop tokenizing there.
+/// An end tag's name: HTML §13.2.5.8 ends it at whitespace or `/`; any
+/// attributes after it are a parse error and ignored (`</div class="x">`
+/// closes a `div`, as in WPT `grid-self-baseline-horiz-001-ref`).
+fn end_tag_name(inner: &str) -> String {
+    let inner = inner.trim_start();
+    inner[..inner.find(|c: char| c.is_ascii_whitespace() || c == '/').unwrap_or(inner.len())]
+        .to_ascii_lowercase()
+}
+
 fn tag_slice(html: &str, start: usize, end: usize) -> &str {
     let start = start.min(html.len());
     let end = end.max(start).min(html.len());
@@ -126,7 +168,64 @@ pub(crate) enum NoscriptTokenization {
     LegacyRawCallback,
 }
 
+/// The tokenizer state an HTML element's start tag switches to (HTML
+/// §13.2.6.4.7 "in body" / §13.2.6.4.4 "in head": the generic raw text and
+/// RCDATA element parsing algorithms, and `plaintext`). One table for the
+/// buffered tokenizer and `StreamingParser`.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum ContentModel {
+    /// Text up to the matching end tag, character references left alone
+    /// (`script` uses the script data state, which ends the same way here).
+    RawText,
+    /// Text up to the matching end tag, character references decoded.
+    RcData,
+    /// Everything up to the end of the input is text.
+    PlainText,
+}
+
+/// The content model of an HTML-namespace element; `None` for markup. The
+/// engine runs with scripting disabled, so `noscript` stays markup.
+pub(crate) fn html_content_model(tag: &str) -> Option<ContentModel> {
+    match tag {
+        "style" | "script" | "xmp" | "iframe" | "noembed" | "noframes" => Some(ContentModel::RawText),
+        "title" | "textarea" => Some(ContentModel::RcData),
+        "plaintext" => Some(ContentModel::PlainText),
+        _ => None,
+    }
+}
+
+/// HTML §13.2.6.4.4 "generic raw text / RCDATA element parsing": the
+/// content of a raw text or RCDATA element (`html_content_model`), or of a
+/// `noscript` parsed as raw text, is ONE Text child in the DOM. The parser
+/// collects it as a string; this moves `node.text` into that child (made
+/// by `text_box`, sharing the element's never-rendered style) when the
+/// element has none yet, so `textContent`, `firstChild` and `innerHTML`
+/// see it and the text child is the only copy of the source.
+pub(crate) fn raw_text_into_child(node: &mut crate::types::WebCore,
+    text_box: impl FnOnce() -> crate::types::WebCore) {
+    if node.text.is_empty() || !node.children.is_empty()
+        || !(html_content_model(&node.tag).is_some() || node.tag == "noscript")
+    {
+        return;
+    }
+    let mut child = text_box();
+    child.text = std::mem::take(&mut node.text);
+    child.style = node.style.clone();
+    node.children.push(child);
+}
+
+/// HTML §13.2.3.5 (preprocessing the input stream): every CR LF pair and
+/// every lone CR become one LF before tokenization.
+pub(crate) fn normalize_newlines(html: &str) -> std::borrow::Cow<'_, str> {
+    if !html.contains('\r') { return std::borrow::Cow::Borrowed(html); }
+    std::borrow::Cow::Owned(html.replace("\r\n", "\n").replace('\r', "\n"))
+}
+
 pub(crate) fn tokenize_with_noscript_policy(html: &str, noscript: NoscriptTokenization) -> Vec<Token> {
+    tokenize_preprocessed(&normalize_newlines(html), noscript)
+}
+
+fn tokenize_preprocessed(html: &str, noscript: NoscriptTokenization) -> Vec<Token> {
     let mut tokens = Vec::new();
     let mut i = 0;
     let bytes = html.as_bytes();
@@ -146,16 +245,9 @@ pub(crate) fn tokenize_with_noscript_policy(html: &str, noscript: NoscriptTokeni
                 // the comment on a `>` met in the comment-start states rather
                 // than treating it as data.
                 let rest = &html[i + 4..];
-                let (data, end) = if let Some(r) = rest.strip_prefix('>') {
-                    let _ = r;
-                    (String::new(), i + 5)
-                } else if rest.starts_with("->") {
-                    (String::new(), i + 6)
-                } else {
-                    match rest.find("-->") {
-                        Some(e) => (rest[..e].to_string(), i + 4 + e + 3),
-                        None => (rest.to_string(), html.len()),
-                    }
+                let (data, end) = match comment_close(rest, 0) {
+                    Some((data_end, end)) => (rest[..data_end].to_string(), i + 4 + end),
+                    None => (comment_eof_data(rest).to_string(), html.len()),
                 };
                 tokens.push(Token::Comment(data));
                 i = end;
@@ -191,7 +283,7 @@ pub(crate) fn tokenize_with_noscript_policy(html: &str, noscript: NoscriptTokeni
             if i + 1 < bytes.len() && bytes[i + 1] == b'/' {
                 let end = html[i..].find('>').map(|e| i + e + 1).unwrap_or(html.len());
                 let inner = tag_slice(html, i + 2, end.saturating_sub(1));
-                let tag = inner.trim().to_ascii_lowercase();
+                let tag = end_tag_name(inner);
                 // `</br>` is a `<br>` (HTML §13.2.6.4.7 spells this out: the end
                 // tag is a parse error and is HANDLED as the start tag). Pages
                 // in the wild write it, and dropping it lost the line break.
@@ -240,23 +332,31 @@ pub(crate) fn tokenize_with_noscript_policy(html: &str, noscript: NoscriptTokeni
             // has no `<b>` element in it, and `<textarea><p>x</p>` holds the
             // literal markup as its value — parsing them as HTML built elements
             // no browser has and lost the characters that made up the tags.
-            if (matches!(
-                tag.as_str(),
-                "style" | "script" | "noframes" | "svg" | "title" | "textarea"
-            ) || tag == "noscript" && matches!(noscript, NoscriptTokenization::LegacyRawCallback)
+            let model = html_content_model(&tag);
+            if (model.is_some() || tag == "svg"
+                || tag == "noscript" && matches!(noscript, NoscriptTokenization::LegacyRawCallback)
             ) && !(self_closing || is_void)
             {
                 let close_pat = format!("</{}", tag);
-                let raw_end = crate::css::find_case_insensitive(&html[i..], &close_pat)
-                    .map(|e| i + e)
-                    .unwrap_or(html.len());
+                let (raw_end, breakout) = if tag == "svg" { foreign_svg_raw_end(html, i) }
+                    else if model == Some(ContentModel::PlainText) { (html.len(), false) } else {
+                    (crate::css::find_case_insensitive(&html[i..], &close_pat)
+                        .map(|e| i + e)
+                        .unwrap_or(html.len()), false)
+                };
                 let raw_text = &html[i..raw_end];
                 if !raw_text.is_empty() {
-                    tokens.push(Token::Text(raw_text.to_string()));
+                    tokens.push(Token::Text(if model == Some(ContentModel::RcData) {
+                        decode_entities(raw_text)
+                    } else { raw_text.to_string() }));
                 }
                 // Consume the close tag too
                 i = raw_end;
-                if i < html.len() {
+                if breakout {
+                    // HTML §13.2.6.5: a tag that breaks out of foreign
+                    // content closes the `<svg>` and is reprocessed as HTML.
+                    tokens.push(Token::CloseTag { tag: tag.clone() });
+                } else if i < html.len() {
                     let close_end = html[i..].find('>').map(|e| i + e + 1).unwrap_or(html.len());
                     let close_inner = &html[i + 2..close_end.saturating_sub(1)];
                     let close_tag = close_inner.trim().to_ascii_lowercase();
@@ -335,7 +435,7 @@ fn scan_complete_token(html: &str, scan: &mut TokenScan) -> Option<CompleteToken
     if html.len() > 1 && bytes[1] == b'/' {
         let end = html.find('>')? + 1;
         let inner = tag_slice(html, 2, end.saturating_sub(1));
-        let tag = inner.trim().to_ascii_lowercase();
+        let tag = end_tag_name(inner);
         if tag == "br" {
             return Some(CompleteToken {
                 token: Token::OpenTag {
@@ -432,26 +532,11 @@ fn split_incremental_self_closing_syntax(source: &str) -> (&str, bool) {
 }
 
 fn complete_comment_token(html: &str, scan: &mut TokenScan) -> Option<CompleteToken> {
-    let rest = &html[4..];
-    if rest.starts_with('>') {
-        Some(CompleteToken {
-            token: Token::Comment(String::new()),
-            end: 5,
-            self_closing_syntax: false,
-        })
-    } else if rest.starts_with("->") {
-        Some(CompleteToken {
-            token: Token::Comment(String::new()),
-            end: 6,
-            self_closing_syntax: false,
-        })
-    } else {
-        scan.comment_end(html).map(|end| CompleteToken {
-            token: Token::Comment(html[4..end - 3].to_string()),
-            end,
-            self_closing_syntax: false,
-        })
-    }
+    scan.comment_end(html).map(|(data_end, end)| CompleteToken {
+        token: Token::Comment(html[4..data_end].to_string()),
+        end,
+        self_closing_syntax: false,
+    })
 }
 
 fn find_tag_end_streaming(html: &str, start: usize) -> Option<usize> {
@@ -760,8 +845,10 @@ pub(crate) fn should_auto_close(current: &str, new_tag: &str) -> bool {
         "option" => matches!(new_tag, "option" | "optgroup"),
         // <optgroup> closes on <optgroup>
         "optgroup" => new_tag == "optgroup",
-        // <rt>/<rp> close on <rt>/<rp>
-        "rt" | "rp" => matches!(new_tag, "rt" | "rp"),
+        // HTML §13.2.6.4.7: <rb>/<rtc> generate all implied end tags and
+        // <rt>/<rp> all but <rtc>, so a base closes on any ruby part.
+        "rb" | "rt" | "rp" => matches!(new_tag, "rb" | "rt" | "rp" | "rtc"),
+        "rtc" => matches!(new_tag, "rb" | "rtc"),
         // <colgroup> closes on non-col content
         "colgroup" => new_tag != "col",
         // <head> closes when <body> opens
@@ -779,15 +866,46 @@ pub(crate) fn is_non_visual(tag: &str) -> bool {
 mod incremental_self_closing_tests {
     use super::*;
 
+    /// HTML §13.2.5.43–.52 run character by character: the comment's data
+    /// and the token's end, or `None` while unterminated.
     fn original_comment_token(html: &str) -> Option<(String, usize)> {
+        #[derive(Clone, Copy)]
+        enum S { Start, StartDash, Comment, Lt, LtBang, LtBangDash, LtBangDashDash, EndDash, End, EndBang }
         let rest = html.strip_prefix("<!--")?;
-        if rest.starts_with('>') {
-            Some((String::new(), 5))
-        } else if rest.starts_with("->") {
-            Some((String::new(), 6))
-        } else {
-            rest.find("-->").map(|end| (rest[..end].to_string(), end + 7))
+        let (mut state, mut data) = (S::Start, String::new());
+        let mut chars = rest.char_indices().peekable();
+        while let Some(&(at, c)) = chars.peek() {
+            let close = Some((data.clone(), 4 + at + c.len_utf8()));
+            let mut consume = true;
+            state = match (state, c) {
+                (S::Start, '-') => S::StartDash,
+                (S::Start, '>') | (S::StartDash, '>') => return close,
+                (S::Start, _) => { consume = false; S::Comment }
+                (S::StartDash, '-') => S::End,
+                (S::StartDash, _) => { data.push('-'); consume = false; S::Comment }
+                (S::Comment, '<') => { data.push('<'); S::Lt }
+                (S::Comment, '-') => S::EndDash,
+                (S::Comment, c) => { data.push(c); S::Comment }
+                (S::Lt, '!') => { data.push('!'); S::LtBang }
+                (S::Lt, '<') => { data.push('<'); S::Lt }
+                (S::Lt, _) => { consume = false; S::Comment }
+                (S::LtBang, '-') => S::LtBangDash,
+                (S::LtBang, _) => { consume = false; S::Comment }
+                (S::LtBangDash, '-') => S::LtBangDashDash,
+                (S::LtBangDash, _) => { consume = false; S::EndDash }
+                (S::LtBangDashDash, _) => { consume = false; S::End }
+                (S::EndDash, '-') => S::End,
+                (S::EndDash, _) => { data.push('-'); consume = false; S::Comment }
+                (S::End, '>') | (S::EndBang, '>') => return close,
+                (S::End, '!') => S::EndBang,
+                (S::End, '-') => { data.push('-'); S::End }
+                (S::End, _) => { data.push_str("--"); consume = false; S::Comment }
+                (S::EndBang, '-') => { data.push_str("--!"); S::EndDash }
+                (S::EndBang, _) => { data.push_str("--!"); consume = false; S::Comment }
+            };
+            if consume { chars.next(); }
         }
+        None
     }
 
     fn assert_comment_token(actual: Option<CompleteToken>, expected: Option<(String, usize)>) {
@@ -803,12 +921,87 @@ mod incremental_self_closing_tests {
         }
     }
 
+    /// A `</svg>` inside a quoted attribute value (an SVG `data:` URL) does
+    /// not end the `<svg>` raw text (WPT filter-effects `svg-feimage-003`).
+    #[test]
+    fn svg_raw_text_skips_close_tags_in_quoted_attribute_values() {
+        let tokens = tokenize("<svg><image href=\"data:image/svg+xml,<svg></svg>\"/><rect/></svg><p>x</p>");
+        let Some(Token::Text(raw)) = tokens.get(1) else { panic!("{tokens:?}") };
+        assert_eq!(raw, "<image href=\"data:image/svg+xml,<svg></svg>\"/><rect/>");
+        assert!(matches!(&tokens[2], Token::CloseTag { tag } if tag == "svg"));
+        // An unterminated quote falls back to the first `</svg`.
+        let tokens = tokenize("<svg><rect fill='x/></svg><p>x</p>");
+        assert!(matches!(&tokens[2], Token::CloseTag { tag } if tag == "svg"), "{tokens:?}");
+    }
+
+    /// `</svg>` inside a comment, a CDATA section or a `<script>`/`<style>`
+    /// in the SVG ends nothing; nor does `<svg` there open anything.
+    #[test]
+    fn svg_raw_text_ignores_svg_tags_in_comments_cdata_and_script() {
+        for inner in ["<!-- </svg> <svg> -->", "<![CDATA[ </svg> <svg> ]]>",
+            "<script>if (a</svg>b) {}</script>", "<style>/* </svg> */</style>", "<rect title='<svg>'/>"] {
+            let html = format!("<svg>{inner}<rect/></svg><p>x</p>");
+            let tokens = tokenize(&html);
+            let Some(Token::Text(raw)) = tokens.get(1) else { panic!("{inner}: {tokens:?}") };
+            assert_eq!(raw, &format!("{inner}<rect/>"), "{inner}");
+            assert!(matches!(&tokens[2], Token::CloseTag { tag } if tag == "svg"), "{inner}: {tokens:?}");
+        }
+    }
+
+    /// A nested `<svg>` closes with its own `</svg>`: the outer root's raw
+    /// text runs to the end tag at depth 0 (WPT svg `paint-order-002`:
+    /// `<defs><svg id=poly>…</svg></defs><use href=#poly/>`). A
+    /// self-closing `<svg/>` and `<svgx>` open nothing.
+    #[test]
+    fn svg_raw_text_ends_at_the_outer_close_tag_past_nested_svgs() {
+        let tokens = tokenize("<svg><defs><svg id=a><svg/><svgx></svgx><rect/></svg></defs><use href=#a /></svg><p>x</p>");
+        let Some(Token::Text(raw)) = tokens.get(1) else { panic!("{tokens:?}") };
+        assert_eq!(raw, "<defs><svg id=a><svg/><svgx></svgx><rect/></svg></defs><use href=#a />");
+        assert!(matches!(&tokens[2], Token::CloseTag { tag } if tag == "svg"));
+    }
+
+    /// HTML §13.2.6.5: an HTML-only start tag (or `</p>`, `</br>`) in SVG
+    /// content ends the `<svg>` (a synthetic `</svg>`) and is read as HTML;
+    /// inside an HTML integration point (`foreignObject`, `desc`, `title`)
+    /// it breaks nothing out, and `font` breaks out only with
+    /// `color`/`face`/`size`.
+    #[test]
+    fn html_tags_break_out_of_svg_raw_text() {
+        let tokens = tokenize("<svg><g><b>x</b></g></svg>");
+        assert!(matches!(&tokens[1], Token::Text(raw) if raw == "<g>"), "{tokens:?}");
+        assert!(matches!(&tokens[2], Token::CloseTag { tag } if tag == "svg"), "{tokens:?}");
+        assert!(matches!(&tokens[3], Token::OpenTag { tag, .. } if tag == "b"), "{tokens:?}");
+        for (html, kept) in [("<svg><font color=red>x</font></svg>", ""), ("<svg><g></p></g></svg>", "<g>"),
+            ("<svg><FONT SIZE=2>x</svg>", "")] {
+            let tokens = tokenize(html);
+            let raw = match &tokens[1] { Token::Text(raw) => raw.as_str(), _ => "" };
+            assert_eq!(raw, kept, "{html}: {tokens:?}");
+            assert!(tokens.iter().any(|t| matches!(t, Token::CloseTag { tag } if tag == "svg")), "{html}");
+        }
+        for inner in ["<foreignObject><div><b>x</b></div></foreignObject><rect/>", "<desc><p>d</p></desc>",
+            "<title><i>t</i></title><g/>", "<font>x</font>", "<text>a<tspan>b</tspan></text>"] {
+            let tokens = tokenize(&format!("<svg>{inner}</svg><p>x</p>"));
+            let Some(Token::Text(raw)) = tokens.get(1) else { panic!("{inner}: {tokens:?}") };
+            assert_eq!(raw, inner, "{inner}");
+        }
+    }
+
+    /// HTML §13.2.5.8: an end tag's name stops at whitespace; attributes
+    /// on it are ignored, so `</div class="item">` still closes the div.
+    #[test]
+    fn end_tag_with_attributes_keeps_its_name() {
+        let tokens = tokenize("<div>a</div class=\"item\"><p>b</P >");
+        assert!(matches!(&tokens[2], Token::CloseTag { tag } if tag == "div"), "{tokens:?}");
+        assert!(matches!(tokens.last(), Some(Token::CloseTag { tag }) if tag == "p"), "{tokens:?}");
+    }
+
     #[test]
     fn resumed_comment_scan_preserves_every_split_and_malformed_prefix() {
         for html in [
             "<!-->", "<!--->", "<!---->", "<!--x-->", "<!--x---->",
             "<!--a>b<!--nested-->tail", "<!--a--!>b-->after", "<!--\u{130}\u{1f600}\u{fffd}-->",
             "<!--", "<!---", "<!--x--", "<!--x--!>", "<!--unterminated\u{1f600}",
+            "<!--x--!y-->", "<!--x--!-->", "<!--x---->", "<!--a<!-->", "<!--a<!--b-->", "<!----!>",
         ] {
             for split in (0..=html.len()).filter(|&split| html.is_char_boundary(split)) {
                 let mut scan = TokenScan::default();
@@ -837,9 +1030,42 @@ mod incremental_self_closing_tests {
         }
     }
 
+    /// HTML §13.2.5.43–.52, one case per state: the comment's data and
+    /// what follows it, through the whole-document tokenizer.
+    #[test]
+    fn comment_states_follow_the_tokenizer_spec() {
+        for (html, data, after) in [
+            ("<!-->x", "", "x"),                  // .43 abrupt closing of empty comment
+            ("<!--->x", "", "x"),                 // .44 comment start dash
+            ("<!--a<b-->x", "a<b", "x"),          // .45/.46 comment, less-than sign
+            ("<!--a<!--b-->x", "a<!--b", "x"),    // .47-.49 `<!--` inside is data
+            ("<!--a<!-->x", "a<!", "x"),          // .50 bang dash dash then `>`
+            ("<!--a-b-->x", "a-b", "x"),          // .50 comment end dash
+            ("<!--a---->x", "a--", "x"),          // .51 comment end, extra dashes
+            ("<!--a--b-->x", "a--b", "x"),        // .51 `--` then data
+            ("<!--a--!>x", "a", "x"),             // .52 incorrectly closed comment
+            ("<!--a--!b-->x", "a--!b", "x"),      // .52 `--!` then data
+            ("<!--a--!-->x", "a--!", "x"),        // .52 `--!-` to comment end dash
+        ] {
+            let tokens = tokenize(html);
+            assert!(matches!(&tokens[0], Token::Comment(d) if d == data), "{html}: {tokens:?}");
+            assert!(matches!(tokens.get(1), Some(Token::Text(t)) if t == after), "{html}: {tokens:?}");
+            assert_eq!(original_comment_token(html).map(|(d, _)| d).as_deref(), Some(data), "{html}");
+        }
+        // End of file in each state emits what was appended (§13.2.5.43-.52).
+        for (html, data) in [("<!--", ""), ("<!---", ""), ("<!--a-", "a"), ("<!--a--", "a"),
+            ("<!--a--!", "a"), ("<!--a---", "a-")] {
+            let tokens = tokenize(html);
+            assert!(matches!(&tokens[0], Token::Comment(d) if d == data), "{html}: {tokens:?}");
+        }
+    }
+
     #[test]
     fn resumed_comment_scan_keeps_full_tokenizer_data_and_streaming_eof_behavior() {
-        for body in ["x<y &amp; -- z", "\u{130}\u{1f600}\u{fffd}", "", "x--!>"] {
+        // `x--!y` stays data, `--!` included (§13.2.5.52); `x--!>` would
+        // close the comment (an incorrectly closed comment), see
+        // `comment_states_follow_the_tokenizer_spec`.
+        for body in ["x<y &amp; -- z", "\u{130}\u{1f600}\u{fffd}", "", "x--!y", "a<!--b"] {
             for closed in [false, true] {
                 let comment = format!("<!--{body}{}", if closed { "-->" } else { "" });
                 let tokens = tokenize(&comment);
@@ -847,7 +1073,9 @@ mod incremental_self_closing_tests {
                 let html = format!("<p>before{comment}{}", if closed { "after</p>" } else { "" });
                 let visible = |mutations: Vec<crate::DomMutation>| -> String {
                     mutations.into_iter().filter_map(|mutation| match mutation {
-                        crate::DomMutation::AppendText { text, .. } => Some(text), _ => None,
+                        crate::DomMutation::AppendText { text, .. }
+                        | crate::DomMutation::AppendTextContinuation { text, .. } => Some(text),
+                        _ => None,
                     }).collect()
                 };
                 let mut reference = crate::StreamingParser::new("about:comment-oracle");
@@ -1119,5 +1347,128 @@ mod incremental_self_closing_tests {
             let Token::OpenTag { attrs, .. } = complete.token else { panic!("expected start tag") };
             assert_eq!(attrs.get("data-v").map(String::as_str), Some(expected_value), "{markup}");
         }
+    }
+}
+
+/// Where the raw text of an `<svg>` starting at `start` ends: the first
+/// `</svg` outside the quoted attribute values of the tags inside it. A
+/// `data:` URL in an `feImage`/`image` `href` may hold a whole SVG document,
+/// `</svg>` included (WPT filter-effects `svg-feimage-003`); the HTML
+/// tokenizer reads attribute values whole, so that text closes nothing.
+///
+/// This tokenizer takes an inline `<svg>` as one raw-text run, which the
+/// SVG parser (`parse_inline_svg_document`) reads, unlike the HTML spec
+/// (§13.2.6.5, "in foreign content"), which tokenizes foreign content as
+/// ordinary tags. So the scan below has to honour what those tags would:
+/// nested `<svg>` elements, comments, CDATA sections, quoted attribute
+/// values and the text of `<script>`/`<style>` inside the SVG.
+///
+/// It also ends where HTML §13.2.6.5 breaks out of foreign content
+/// (`breaks_out_of_foreign_content`; the end tags `</br>` and `</p>`): the
+/// second value is then true and the run ends at that tag, which the
+/// tokenizer reads as HTML after a synthetic `</svg>`. Inside an HTML
+/// integration point (`foreignObject`, `desc`, `title`) tags are HTML and
+/// break nothing out.
+fn foreign_svg_raw_end(html: &str, start: usize) -> (usize, bool) {
+    let bytes = html.as_bytes();
+    let mut i = start;
+    // A nested `<svg>` (SVG 2 §5.1.2, an inner viewport) closes with its
+    // own `</svg>`, so only the end tag at depth 0 ends the outer root.
+    let mut depth = 0usize;
+    // Open HTML integration points (HTML §13.2.6.5).
+    let mut integration = 0usize;
+    let tag_end = |at: usize| bytes.get(at).is_none_or(|b| b.is_ascii_whitespace() || *b == b'/' || *b == b'>');
+    let name_at = |at: usize| {
+        let end = bytes[at..].iter().position(|b| b.is_ascii_whitespace() || *b == b'/' || *b == b'>')
+            .map_or(bytes.len(), |e| at + e);
+        html[at..end].to_ascii_lowercase()
+    };
+    while i < bytes.len() {
+        if bytes[i] != b'<' { i += 1; continue; }
+        let rest = &bytes[i..];
+        if rest.len() >= 5 && rest[..5].eq_ignore_ascii_case(b"</svg") && tag_end(i + 5) {
+            if depth == 0 { return (i, false); }
+            depth -= 1;
+            i += 5;
+            continue;
+        }
+        if rest.len() > 2 && rest[1] == b'/' && rest[2].is_ascii_alphabetic() {
+            let name = name_at(i + 2);
+            if matches!(name.as_str(), "foreignobject" | "desc" | "title") {
+                integration = integration.saturating_sub(1);
+            } else if integration == 0 && matches!(name.as_str(), "br" | "p") {
+                return (i, true);
+            }
+            i += 2;
+            continue;
+        }
+        if rest.starts_with(b"<!--") {
+            i = comment_close(&html[i + 4..], 0).map_or(bytes.len(), |(_, end)| i + 4 + end);
+            continue;
+        }
+        if rest.starts_with(b"<![CDATA[") {
+            i = html[i + 9..].find("]]>").map_or(bytes.len(), |e| i + 9 + e + 3);
+            continue;
+        }
+        if !rest.get(1).is_some_and(u8::is_ascii_alphabetic) { i += 1; continue; }
+        let nested_svg = rest.len() >= 4 && rest[..4].eq_ignore_ascii_case(b"<svg") && tag_end(i + 4);
+        let raw_text_end = [&b"script"[..], &b"style"[..]].into_iter().find(|name|
+            rest.len() > name.len() && rest[1..=name.len()].eq_ignore_ascii_case(name) && tag_end(i + 1 + name.len()));
+        let name = name_at(i + 1);
+        let integration_point = matches!(name.as_str(), "foreignobject" | "desc" | "title");
+        if integration == 0 && !integration_point {
+            // Only `font` reads its attributes.
+            let attrs = (name == "font").then(|| {
+                let end = find_tag_end(html, i);
+                parse_tag_attrs(tag_slice(html, i + 1, end.saturating_sub(1)).trim()).1
+            });
+            if breaks_out_of_foreign_content(&name, |attr| attrs.as_ref().is_some_and(|attrs| attrs.contains_key(attr))) {
+                return (i, true);
+            }
+        }
+        // A start tag: skip to its `>`, reading quoted values whole.
+        i += 1;
+        let mut quote = None;
+        while i < bytes.len() {
+            let b = bytes[i];
+            match quote {
+                Some(q) if b == q => quote = None,
+                Some(_) => {}
+                None if b == b'"' || b == b'\'' => quote = Some(b),
+                None if b == b'>' => {
+                    let self_closing = bytes[i - 1] == b'/';
+                    if nested_svg && !self_closing { depth += 1; }
+                    if integration_point && !self_closing { integration += 1; }
+                    i += 1;
+                    // `<script>`/`<style>` text runs to its own end tag.
+                    if let Some(name) = raw_text_end.filter(|_| !self_closing) {
+                        let close = format!("</{}", std::str::from_utf8(name).unwrap_or("script"));
+                        i = crate::css::find_case_insensitive(&html[i..], &close).map_or(bytes.len(), |e| i + e);
+                    }
+                    break;
+                }
+                None => {}
+            }
+            i += 1;
+        }
+        // An unterminated quote: fall back to the plain search.
+        if quote.is_some() {
+            return (crate::css::find_case_insensitive(&html[start..], "</svg").map_or(bytes.len(), |e| start + e), false);
+        }
+    }
+    (bytes.len(), false)
+}
+
+/// HTML §13.2.6.5 ("parsing tokens in foreign content"): a start tag that
+/// pops the foreign elements and is reprocessed as HTML. `tag` is the
+/// lowercased name; `has_attribute` answers for `font`'s attributes.
+pub(crate) fn breaks_out_of_foreign_content(tag: &str, has_attribute: impl Fn(&str) -> bool) -> bool {
+    match tag {
+        "b" | "big" | "blockquote" | "body" | "br" | "center" | "code" | "dd" | "div" | "dl" | "dt"
+        | "em" | "embed" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6" | "head" | "hr" | "i" | "img"
+        | "li" | "listing" | "menu" | "meta" | "nobr" | "ol" | "p" | "pre" | "ruby" | "s" | "small"
+        | "span" | "strong" | "strike" | "sub" | "sup" | "table" | "tt" | "u" | "ul" | "var" => true,
+        "font" => ["color", "face", "size"].into_iter().any(has_attribute),
+        _ => false,
     }
 }

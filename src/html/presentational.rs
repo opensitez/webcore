@@ -70,8 +70,8 @@ struct ReplacedDimensionHints {
 
 impl ReplacedDimensionHints {
     fn apply(self, style: &mut ComputedStyle) {
-        if let Some(width) = self.width { style.width = width; }
-        if let Some(height) = self.height { style.height = height; }
+        if let Some(width) = self.width { style.box_.width = width; }
+        if let Some(height) = self.height { style.box_.height = height; }
         if let Some(ratio) = self.ratio {
             crate::css::property_defs::set_aspect_ratio(style, true, Some(ratio));
         }
@@ -112,6 +112,32 @@ pub(crate) fn apply_replaced_dimension_hints(style: &mut ComputedStyle, node: &W
     replaced_dimension_hints(node).apply(style);
 }
 
+/// HTML rendering §15.3.3 (The page): the body element's margins. Each
+/// side takes the first present source: `marginheight` (top and bottom) or
+/// `marginwidth` (left and right), then `topmargin`/`bottommargin`/
+/// `leftmargin`/`rightmargin`, then the container frame's `marginheight`/
+/// `marginwidth` (`frame`, `[width, height]`), each mapped to pixels by the
+/// rules for parsing non-negative integers.
+pub(crate) fn apply_body_margin_hints(style: &mut ComputedStyle, body: &WebCore, frame: Option<[Option<u32>; 2]>) {
+    for (property, shared, own, axis) in [("margin-top", "marginheight", "topmargin", 1),
+        ("margin-right", "marginwidth", "rightmargin", 0), ("margin-bottom", "marginheight", "bottommargin", 1),
+        ("margin-left", "marginwidth", "leftmargin", 0)] {
+        let value = match body.attributes.get(shared).or_else(|| body.attributes.get(own)) {
+            Some(value) => crate::html::forms::parse_non_negative_integer(value),
+            None => frame.and_then(|frame| frame[axis]),
+        };
+        if let Some(pixels) = value { apply_property(style, property, &format!("{pixels}px")); }
+    }
+}
+
+/// A frame element's `[marginwidth, marginheight]` for its child document
+/// ([`apply_body_margin_hints`]); `None` when it has neither.
+pub(crate) fn container_frame_margins(frame: &WebCore) -> Option<[Option<u32>; 2]> {
+    let parse = |name| frame.attributes.get(name).and_then(|value| crate::html::forms::parse_non_negative_integer(value));
+    (frame.attributes.contains_key("marginwidth") || frame.attributes.contains_key("marginheight"))
+        .then(|| [parse("marginwidth"), parse("marginheight")])
+}
+
 pub(crate) fn apply_replaced_dimension_attributes(node: &mut WebCore) {
     let hints = replaced_dimension_hints(node);
     if hints.width.is_some() || hints.height.is_some() || hints.ratio.is_some() {
@@ -119,14 +145,44 @@ pub(crate) fn apply_replaced_dimension_attributes(node: &mut WebCore) {
     }
 }
 
+/// SVG 2 §8.2/§6.6: an `<svg>`'s `width`/`height` attributes are presentation
+/// attributes for the CSS properties, so any non-negative CSS
+/// `<length-percentage>` applies (`1em`, `5vw`, `calc(1em + 4px)`), a bare
+/// number as px. The HTML integer rules read `1em` as 1 (or nothing), and
+/// the em-sized icons of react.dev filled the whole line (Chrome 157: 16px).
+/// Validated by the `width` property's own parser (`parse_sizing_length`):
+/// `auto`, sizing keywords, negatives and garbage give `None`, and the
+/// attribute is ignored, as in Chrome. Only the `<svg>` element reaches
+/// here, whose box is a CSS box (an `svg` in HTML / the outer `svg`); inner
+/// SVG geometry stays with the SVG renderer.
+pub(crate) fn svg_dimension_hint(tag: &str, clean: &str) -> Option<String> {
+    if !tag.eq_ignore_ascii_case("svg") { return None; }
+    svg_dimension_value(clean)
+}
+
+pub(crate) fn svg_dimension_value(clean: &str) -> Option<String> {
+    use crate::types::CssLength as L;
+    let number = clean.strip_suffix("px").unwrap_or(clean).trim();
+    let value = match number.parse::<f32>() {
+        Ok(n) if n.is_finite() => format!("{n}px"),
+        _ => clean.to_owned(),
+    };
+    match crate::css::value_parse::parse_sizing_length(crate::css::properties::PropertyId::Width, &value)? {
+        L::Auto | L::None | L::Content | L::MinContent | L::MaxContent | L::FitContent | L::Stretch
+            | L::FitContentArg(_) | L::Anchor(_) | L::CalcSize(_) => None,
+        _ => Some(value),
+    }
+}
+
+/// HTML §15.4.3: canvas `width`/`height` set its natural size and ratio
+/// (above), not the dimension properties.
 pub(crate) fn supports_dimension_presentational_hint(tag: &str, attr: &str) -> bool {
     let tag = tag.to_ascii_lowercase();
     let attr = attr.to_ascii_lowercase();
     match attr.as_str() {
         "width" => matches!(
             tag.as_str(),
-            "canvas"
-                | "embed"
+            "embed"
                 | "iframe"
                 | "img"
                 | "object"
@@ -140,8 +196,7 @@ pub(crate) fn supports_dimension_presentational_hint(tag: &str, attr: &str) -> b
         ),
         "height" => matches!(
             tag.as_str(),
-            "canvas"
-                | "embed"
+            "embed"
                 | "iframe"
                 | "img"
                 | "object"
@@ -174,11 +229,30 @@ pub(crate) fn presentational_align_property(node: &WebCore, value: &str) -> Opti
             _ => None,
         };
     }
-    match value.as_str() {
-        "left" => Some(("text-align", "left")),
-        "right" => Some(("text-align", "right")),
-        "center" => Some(("text-align", "center")),
-        "justify" => Some(("text-align", "justify")),
+    if node.tag == "table" {
+        // HTML rendering §15.3.3: a table's `align` places the box rather
+        // than aligning its text (Chrome 154 agrees).
+        return match value.as_str() {
+            "left" => Some(("float", "left")),
+            "right" => Some(("float", "right")),
+            "center" => Some(("margin-inline", "auto")),
+            _ => None,
+        };
+    }
+    // HTML §15.3.3: on div, caption, thead/tbody/tfoot, tr, td and th the
+    // attribute also aligns block-level descendants ("align descendants"),
+    // expressed as the legacy `-webkit-*` keywords that layout::block reads
+    // (Chrome maps them the same way); elsewhere it only aligns text.
+    let descendants = matches!(node.tag.as_str(),
+        "div" | "caption" | "thead" | "tbody" | "tfoot" | "tr" | "td" | "th");
+    match (value.as_str(), descendants) {
+        ("left", true) => Some(("text-align", "-webkit-left")),
+        ("right", true) => Some(("text-align", "-webkit-right")),
+        ("center" | "middle", true) => Some(("text-align", "-webkit-center")),
+        ("left", false) => Some(("text-align", "left")),
+        ("right", false) => Some(("text-align", "right")),
+        ("center", false) => Some(("text-align", "center")),
+        ("justify", _) => Some(("text-align", "justify")),
         _ => None,
     }
 }
@@ -247,7 +321,9 @@ pub(crate) fn apply_presentational_attrs(node: &mut WebCore) {
             }
             "width" if supports_dimension_presentational_hint(&tag, "width") && !uses_replaced_dimension_hints(node) => {
                 let clean = val.trim().trim_end_matches(';').trim();
-                if clean.ends_with('%') {
+                if let Some(value) = svg_dimension_hint(&tag, clean) {
+                    apply_property(std::sync::Arc::make_mut(&mut node.style), "width", &value);
+                } else if clean.ends_with('%') {
                     apply_property(std::sync::Arc::make_mut(&mut node.style), "width", clean);
                 } else {
                     let num = clean.strip_suffix("px").unwrap_or(clean).trim();
@@ -262,7 +338,9 @@ pub(crate) fn apply_presentational_attrs(node: &mut WebCore) {
             }
             "height" if supports_dimension_presentational_hint(&tag, "height") && !uses_replaced_dimension_hints(node) => {
                 let clean = val.trim().trim_end_matches(';').trim();
-                if clean.ends_with('%') {
+                if let Some(value) = svg_dimension_hint(&tag, clean) {
+                    apply_property(std::sync::Arc::make_mut(&mut node.style), "height", &value);
+                } else if clean.ends_with('%') {
                     apply_property(std::sync::Arc::make_mut(&mut node.style), "height", clean);
                 } else {
                     let num = clean.strip_suffix("px").unwrap_or(clean).trim();
@@ -287,7 +365,7 @@ pub(crate) fn apply_presentational_attrs(node: &mut WebCore) {
                         apply_property(
                             std::sync::Arc::make_mut(&mut node.style),
                             "border",
-                            &format!("{}px solid black", n),
+                            &format!("{}px outset", n),
                         );
                     }
                 }

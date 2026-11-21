@@ -1,5 +1,5 @@
-//! Passes over a parsed subtree: whitespace collapsing, `<picture>`
-//! resolution and list numbering.
+//! Passes over a parsed subtree: `<picture>` resolution and list
+//! numbering.
 
 #![allow(unused_imports)]
 use super::*;
@@ -11,32 +11,6 @@ use crate::images::supports_image_mime_type as supported_image_type;
 #[path = "post_process_change_tests.rs"]
 mod post_process_change_tests;
 
-pub(crate) fn collapse_whitespace(s: &str) -> String {
-    // Collapse any run of ASCII whitespace (including newlines) to a single space.
-    // This is correct for normal (non-pre) HTML content. Whitespace-only text
-    // nodes that need to act as line-breaks in `white-space: pre` parents are
-    // handled by the call sites, not here.
-    let mut out = String::with_capacity(s.len());
-    let mut in_ws = false;
-    for ch in s.chars() {
-        if ch.is_ascii_whitespace() {
-            if !in_ws {
-                in_ws = true;
-            }
-        } else {
-            if in_ws {
-                out.push(' ');
-                in_ws = false;
-            }
-            out.push(ch);
-        }
-    }
-    if in_ws {
-        out.push(' ');
-    }
-    out
-}
-
 pub(crate) fn parse_srcset_url_for(
     srcset: &str,
     sizes: Option<&str>,
@@ -44,6 +18,19 @@ pub(crate) fn parse_srcset_url_for(
     viewport_h: f32,
     device_pixel_ratio: f32,
 ) -> Option<String> {
+    parse_srcset_candidate_for(srcset, sizes, viewport_w, viewport_h, device_pixel_ratio)
+        .map(|(url, _)| url)
+}
+
+/// The selected `srcset` candidate and its pixel density (a width
+/// descriptor's density is its width over the source size).
+pub(crate) fn parse_srcset_candidate_for(
+    srcset: &str,
+    sizes: Option<&str>,
+    viewport_w: f32,
+    viewport_h: f32,
+    device_pixel_ratio: f32,
+) -> Option<(String, f32)> {
     let mut candidates = parse_srcset_candidates(srcset);
     if candidates.is_empty() {
         return None;
@@ -75,7 +62,7 @@ pub(crate) fn parse_srcset_url_for(
                 (false, false) => bd.partial_cmp(&ad).unwrap_or(std::cmp::Ordering::Equal),
             }
         })
-        .map(|c| c.url.clone())
+        .map(|c| (c.url.clone(), c.density.unwrap_or(1.0)))
 }
 
 pub(crate) fn responsive_image_preload_source(
@@ -134,6 +121,13 @@ pub(crate) fn image_fallback_source_attrs(attributes: &crate::dom::attrs::AttrMa
 }
 
 pub(crate) fn image_fallback_source(node: &WebCore) -> Option<&str> {
+    match node.tag.as_str() {
+        // A video's image is its poster frame.
+        "video" => return node.attributes.get("poster").map(String::as_str)
+            .filter(|value| !value.trim().is_empty()),
+        "object" | "embed" => return node.embedded_image_source(),
+        _ => {}
+    }
     image_source_attr_with(
         |name| node.attributes.get(name),
         IMAGE_FALLBACK_SOURCE_ATTRS,
@@ -330,7 +324,7 @@ fn select_picture_source(
     // Find the first matching <source>. In a <picture> context only `srcset`
     // participates in image candidate selection; `source[src]` is for media
     // elements and must not replace the fallback <img>.
-    let mut best_url: Option<String> = None;
+    let mut best_url: Option<(String, f32)> = None;
     let mut dimensions = None;
     for child in &picture.children {
         if child.tag != "source" {
@@ -368,8 +362,10 @@ fn select_picture_source(
                         .and_then(|img| img.attributes.get("sizes"))
                         .map(|s| s.as_str())
                 });
-            if let Some(url) = parse_srcset_url_for(srcset, sizes, vw, vh, device_pixel_ratio) {
-                best_url = Some(url);
+            if let Some((url, density)) = parse_srcset_candidate_for(srcset, sizes, vw, vh, device_pixel_ratio) {
+                // The chosen `<source>` candidate's density is the image's
+                // current pixel density, as for `<img srcset>`.
+                best_url = Some((url, if density.is_finite() && density > 0.0 { density } else { 1.0 }));
                 if child.attributes.contains_key("width") || child.attributes.contains_key("height") {
                     let dimension = |name| child.attributes.get(name)
                         .and_then(|value| parse_html_dimension(value)).map(HtmlDimension::css_length);
@@ -382,7 +378,7 @@ fn select_picture_source(
         }
     }
 
-    if let Some(url) = best_url {
+    if let Some((url, density)) = best_url {
         // Find the child <img> and set its src + dimensions from the source
         for child in &mut picture.children {
             if child.tag == "img" {
@@ -391,7 +387,9 @@ fn select_picture_source(
                 // `img.src` still reads back what the markup said, and the
                 // chosen candidate is what `currentSrc` reports. Overwriting
                 // the attribute made `<picture>` mutate the document.
-                let changed = apply_resolved_image_source(child, &url, base_url, dimensions);
+                let density_changed = child.image_source_density != density;
+                child.image_source_density = density;
+                let changed = apply_resolved_image_source(child, &url, base_url, dimensions) | density_changed;
                 return (true, changed.then_some(child.node_id));
             }
         }
@@ -458,7 +456,7 @@ pub(crate) fn reselect_image_sources_for_device_pixel_ratio(
             changed.push(node.node_id);
         }
     } else if node.is_image_element() {
-        if let Some(src) = node.attributes.get("src").cloned() {
+        if let Some(src) = image_fallback_source(node).map(str::to_string) {
             apply_resolved_image_source(node, &src, base_url, None);
         }
     }
@@ -503,14 +501,24 @@ pub(crate) fn resolve_img_source_for_device_pixel_ratio(
     }
     if let Some(srcset) = image_srcset_source(node) {
         let sizes = node.attributes.get("sizes").map(|s| s.as_str());
-        if let Some(best) = parse_srcset_url_for(srcset, sizes, vw, vh, device_pixel_ratio) {
-            return apply_resolved_image_source(node, &best, base_url, None);
+        if let Some((best, density)) = parse_srcset_candidate_for(srcset, sizes, vw, vh, device_pixel_ratio) {
+            // HTML "current pixel density": the selected candidate's density
+            // divides the image's natural size (a 0.5x image lays out at
+            // twice its bitmap size; WPT css-images `image-set-resolution-*`
+            // references use `<img srcset="... 0.5x">`).
+            let density = if density.is_finite() && density > 0.0 { density } else { 1.0 };
+            let density_changed = node.image_source_density != density;
+            node.image_source_density = density;
+            return apply_resolved_image_source(node, &best, base_url, None) | density_changed;
         }
     }
+    // A generated image (a list marker from `image-set()`) carries the
+    // resolution its generator chose; an authored `src` is 1x.
+    if !node.generated_content_image { node.image_source_density = 1.0; }
     if let Some(src) = image_fallback_source(node) {
         let src = src.to_string();
         return apply_resolved_image_source(node, &src, base_url, None);
-    } else if node.tag == "img" && !node.resolved_src.is_empty() {
+    } else if node.owns_native_image_request() || node.tag == "img" && !node.resolved_src.is_empty() {
         return apply_resolved_image_source(node, "", base_url, None);
     }
     false
@@ -523,7 +531,7 @@ fn apply_resolved_image_source(
     dimensions: Option<ImageDimensionHints>,
 ) -> bool {
     let mut preserve_current = false;
-    let changed = if raw_url == node.resolved_src {
+    let mut changed = if raw_url == node.resolved_src {
         false
     } else {
         let resolved = if raw_url.is_empty() { String::new() } else { resolve_url(raw_url, base_url) };
@@ -534,6 +542,13 @@ fn apply_resolved_image_source(
         }
         changed
     };
+    // HTML's null selected source is terminal, including the initial empty
+    // selection. It aborts current/pending requests without fetching the page URL.
+    let empty_request = raw_url.is_empty() && node.owns_native_image_request();
+    if empty_request && !node.image_load_failed {
+        if !changed { node.begin_native_image_request(""); }
+        changed = true;
+    }
 
     let dimensions_changed = node.selected_source_dimensions.as_deref() != dimensions.as_ref();
     if dimensions_changed {
@@ -545,7 +560,7 @@ fn apply_resolved_image_source(
     }
 
     if changed {
-        node.image_load_failed = false;
+        node.image_load_failed = empty_request;
         node.layout.layout_dirty = true;
         node.layout.intrinsic_dirty = true;
         node.layout.paint_dirty = true;
@@ -583,6 +598,42 @@ pub(crate) fn number_lists_with_changes(node: &mut WebCore) -> bool {
 
 /// Finalize the same light-tree nodes as the streaming EOF pass, reporting
 /// real changes without clearing dirtiness established by earlier mutations.
+/// Whether `node` is an HTML `<template>` whose `shadowrootmode` is `open`
+/// or `closed` (any other value is the "none" state, HTML §4.12.3).
+pub(crate) fn has_valid_shadowrootmode(node: &WebCore) -> bool {
+    crate::dom::template::is_html_template(node)
+        && node.attributes.get("shadowrootmode")
+            .is_some_and(|mode| mode.eq_ignore_ascii_case("open") || mode.eq_ignore_ascii_case("closed"))
+}
+
+/// DOM §4.2.14 "valid shadow host name": the HTML elements `attachShadow()`
+/// accepts, and autonomous custom elements.
+pub(crate) fn is_valid_shadow_host(tag: &str, namespace: &crate::types::Namespace) -> bool {
+    namespace == &crate::types::Namespace::Html
+        && (matches!(tag, "article" | "aside" | "blockquote" | "body" | "div" | "footer" | "h1" | "h2"
+            | "h3" | "h4" | "h5" | "h6" | "header" | "main" | "nav" | "p" | "section" | "span")
+            || crate::types::custom_elements::valid_custom_element_name(tag))
+}
+
+/// HTML §13.2.6.4.4, a `template` start tag with a `shadowrootmode`: whether
+/// `template`, inserted into an element named `parent_tag` after `siblings`,
+/// becomes that element's declarative shadow root rather than an ordinary
+/// template. The first such template on a valid host does; a later one, or
+/// one on a host that cannot take a shadow root, is an ordinary template
+/// (Chrome and the spec agree: `attachShadow` fails and the template is
+/// inserted normally). The parser keeps the chosen template's children on it
+/// until `post_process_node` turns them into the shadow tree.
+pub(crate) fn declarative_shadow_template(
+    template: &WebCore,
+    parent_tag: &str,
+    parent_namespace: &crate::types::Namespace,
+    siblings: &[WebCore],
+) -> bool {
+    has_valid_shadowrootmode(template)
+        && is_valid_shadow_host(parent_tag, parent_namespace)
+        && !siblings.iter().any(has_valid_shadowrootmode)
+}
+
 pub(crate) fn finalize_streamed_tree(node: &mut WebCore, base_url: &str) -> bool {
     fn post_process(node: &mut WebCore, base_url: &str) -> bool {
         let mut changed = false;
@@ -596,6 +647,47 @@ pub(crate) fn finalize_streamed_tree(node: &mut WebCore, base_url: &str) -> bool
 }
 
 impl crate::html::parser::HtmlParser {
+    /// Finish an element the tree builder has closed, before it joins its
+    /// parent (`parent`: the parent's tag, namespace and children so far).
+    ///
+    /// A `<template>`'s children were built on it, out of every tree, while
+    /// it was open; they are its CONTENT (parsing §13.2.6.1, "appropriate
+    /// place for inserting a node": "if the adjusted insertion location is
+    /// inside a template element, let it instead be inside the template
+    /// element's template contents"), so they move into its content fragment
+    /// here and the element joins the tree empty. The one exception is the
+    /// template that becomes its parent's declarative shadow root
+    /// (`declarative_shadow_template`), whose children `post_process_node`
+    /// turns into the shadow tree when the parent finishes.
+    pub(crate) fn finish_element(
+        &mut self,
+        node: &mut WebCore,
+        parent: Option<(&str, &Namespace, &[WebCore])>,
+    ) {
+        if crate::dom::template::is_html_template(node)
+            && !parent.is_some_and(|(tag, namespace, siblings)| {
+                declarative_shadow_template(node, tag, namespace, siblings)
+            })
+        {
+            self.stage_template_content(node);
+        }
+        Self::post_process_node(node, &self.base_url);
+    }
+
+    /// Move `template`'s children into a new content fragment (see
+    /// `finish_element`); `public_api` hands the fragments to the document.
+    #[inline(never)]
+    pub(crate) fn stage_template_content(&mut self, template: &mut WebCore) {
+        let fragment = self.arena.create_document_fragment();
+        self.arena.set_template_content(crate::dom::arena::NodeId(template.node_id), fragment);
+        self.next_node_id = self.next_node_id.max(fragment.0 + 1);
+        let mut content = WebCore::new("#document-fragment");
+        content.node_id = fragment.0;
+        apply_property(std::sync::Arc::make_mut(&mut content.style), "display", "none");
+        content.children = std::mem::take(&mut template.children);
+        self.template_contents.push(content);
+    }
+
     /// Post-processing applied to a node after its children have been parsed.
     pub(crate) fn post_process_node(node: &mut WebCore, base_url: &str) {
         Self::post_process_node_with_changes(node, base_url);
@@ -605,90 +697,98 @@ impl crate::html::parser::HtmlParser {
         let mut changed = false;
         // Declarative Shadow DOM: <template shadowrootmode="open|closed">
         // Convert the template's children into a shadow root on the parent.
-        let has_shadow_template = node
-            .children
-            .iter()
-            .any(|c| c.tag == "template" && c.attributes.contains_key("shadowrootmode"));
-        if has_shadow_template {
+        //
+        // Only the template the tree builder kept as a declarative shadow
+        // root (`declarative_shadow_template`): the first one with a valid
+        // mode on a host that can take a shadow root. Any other template has
+        // its children in its content, like every template.
+        let shadow_template = (node.shadow_root.is_none()
+            && is_valid_shadow_host(&node.tag, node.namespaces.namespace()))
+            .then(|| node.children.iter().position(has_valid_shadowrootmode))
+            .flatten();
+        if let Some(shadow_template) = shadow_template {
             changed = true;
             let mut shadow_children = Vec::new();
             let mut shadow_stylesheets = Vec::new();
             let mut shadow_mode = crate::types::ShadowMode::Open;
             // Extract the template with shadowrootmode
+            let mut index = 0;
             node.children.retain(|c| {
-                if c.tag == "template" {
+                index += 1;
+                if index - 1 == shadow_template {
                     if let Some(mode) = c.attributes.get("shadowrootmode") {
                         shadow_mode = if mode == "closed" {
                             crate::types::ShadowMode::Closed
                         } else {
                             crate::types::ShadowMode::Open
                         };
-                        // Collect template children as shadow tree
+                        // Collect template children as shadow tree. A
+                        // `<style>`/`<link>` both feeds the scoped sheet and
+                        // stays a child: it is a sibling for `:nth-child()`
+                        // and the tree-structural pseudo-classes (WPT
+                        // `invalidation/nth-last-child-in-shadow-root`).
                         for child in &c.children {
-                            if child.tag == "style" {
-                                // Extract style text for scoped stylesheet
-                                let css = if child.text.is_empty() {
-                                    child.text_content()
-                                } else {
-                                    child.text.clone()
-                                };
-                                let media =
-                                    child.attributes.get("media").cloned().unwrap_or_default();
-                                shadow_stylesheets.push(crate::types::DocumentStylesheet::Inline {
-                                    css: css.into(),
-                                    media,
-                                });
-                            } else if child.tag == "link"
-                                && child
-                                    .attributes
-                                    .get("rel")
-                                    .is_some_and(|rel| rel.eq_ignore_ascii_case("stylesheet"))
-                                && !child.attributes.contains_key("disabled")
-                            {
-                                if let Some(href) = child.attributes.get("href") {
-                                    if !href.is_empty() {
-                                        let media = child
-                                            .attributes
-                                            .get("media")
-                                            .cloned()
-                                            .unwrap_or_default();
-                                        shadow_stylesheets.push(
-                                            crate::types::DocumentStylesheet::Linked {
-                                                href: href.clone(),
-                                                media,
-                                            },
-                                        );
-                                    }
-                                }
-                            } else {
-                                shadow_children.push(child.clone());
-                            }
+                            shadow_children.push(child.clone());
                         }
                         return false; // remove the template from light DOM
                     }
                 }
                 true
             });
+            // Every `<style>`/`<link rel=stylesheet>` of the shadow tree, in
+            // tree order, at any depth (a nested host's light children are
+            // this tree's too; a `<template>`'s are inert content), with the
+            // element a prelude-less `@scope` in it scopes to: its parent,
+            // or the host for one directly in the root (css-cascade-6
+            // §2.2.1; WPT css-cascade `scope-part`). The same walk as
+            // `Document::resync_shadow_style_sources`.
+            fn collect_shadow_sheets(nodes: &[WebCore], parent: u32,
+                sheets: &mut Vec<crate::types::DocumentStylesheet>, roots: &mut Vec<u32>) {
+                for child in nodes {
+                    let attr = |name: &str| child.attributes.get(name).cloned().unwrap_or_default();
+                    match child.tag.as_str() {
+                        "template" => {}
+                        "style" => {
+                            let css = if child.text.is_empty() { child.text_content() } else { child.text.clone() };
+                            sheets.push(crate::types::DocumentStylesheet::Inline { css: css.into(), media: attr("media") });
+                            roots.push(parent);
+                        }
+                        "link" if attr("rel").split_ascii_whitespace().any(|rel| rel.eq_ignore_ascii_case("stylesheet"))
+                            && !child.attributes.contains_key("disabled") => {
+                            if !attr("href").is_empty() {
+                                sheets.push(crate::types::DocumentStylesheet::Linked { href: attr("href"), media: attr("media") });
+                                roots.push(parent);
+                            }
+                        }
+                        _ => collect_shadow_sheets(&child.children, child.node_id, sheets, roots),
+                    }
+                }
+            }
+            let mut style_scope_roots = Vec::new();
+            collect_shadow_sheets(&shadow_children, node.node_id, &mut shadow_stylesheets, &mut style_scope_roots);
             if !shadow_children.is_empty() || !shadow_stylesheets.is_empty() {
                 for child in &mut shadow_children {
                     post_process_shadow_subtree(child, base_url);
                 }
                 // Start with UA stylesheet so shadow tree gets default styles
                 let mut stylesheet = crate::css::ua_stylesheet();
-                for sheet in &shadow_stylesheets {
+                for (sheet, root) in shadow_stylesheets.iter().zip(&style_scope_roots) {
                     if let crate::types::DocumentStylesheet::Inline { css, media } = sheet {
                         if !crate::css::evaluate_media(media, 0.0, 0.0) {
                             continue;
                         }
                         // Author origin: a shadow root's own `<style>` outranks the
                         // UA sheet it is layered on, the same as a document's.
+                        let first = stylesheet.rules.len();
                         stylesheet.parse_and_add_author(css);
+                        stylesheet.scope_implicit_roots_from(first, *root);
                     }
                 }
                 node.shadow_root = Some(Box::new(crate::types::ShadowRoot {
                     children: shadow_children,
                     stylesheet,
                     document_stylesheets: shadow_stylesheets,
+                    style_scope_roots,
                     mode: shadow_mode,
                     node_id: crate::dom::arena::next_shadow_node_id(),
                     delegates_focus: false,
@@ -696,6 +796,8 @@ impl crate::html::parser::HtmlParser {
                     clonable: false,
                     serializable: false,
                     adopted_stylesheets: Vec::new(),
+                    slot_own_children: Vec::new(),
+                    manual_slots: Vec::new(),
                 }));
             }
         }
@@ -704,8 +806,8 @@ impl crate::html::parser::HtmlParser {
         // so it doesn't break table row structure.
         if matches!(node.tag.as_str(), "table" | "thead" | "tbody" | "tfoot") {
             for child in &mut node.children {
-                if child.tag == "form" && child.style.display != Display::Contents {
-                    std::sync::Arc::make_mut(&mut child.style).display = Display::Contents;
+                if child.tag == "form" && child.style.box_.display != Display::Contents {
+                    std::sync::Arc::make_mut(&mut child.style).box_.display = Display::Contents;
                     changed = true;
                 }
             }
@@ -747,7 +849,7 @@ impl crate::html::parser::HtmlParser {
                 let mut changed = false;
                 for child in &mut node.children {
                     if matches!(child.tag.as_str(), "option" | "optgroup") {
-                        if child.style.display != Display::None {
+                        if child.style.box_.display != Display::None {
                             apply_property(
                                 std::sync::Arc::make_mut(&mut child.style),
                                 "display",
@@ -773,7 +875,7 @@ impl crate::html::parser::HtmlParser {
             // is also the only reading that tracks a selection the user has
             // changed since parse.
             // Set overflow hidden so options don't leak
-            if node.style.overflow_x != Overflow::Hidden || node.style.overflow_y != Overflow::Hidden {
+            if node.style.box_.overflow_x != Overflow::Hidden || node.style.box_.overflow_y != Overflow::Hidden {
                 apply_property(
                     std::sync::Arc::make_mut(&mut node.style),
                     "overflow",

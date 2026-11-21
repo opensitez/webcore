@@ -53,18 +53,29 @@ pub(crate) struct HtmlParser {
     pub(crate) base_url_observer: Option<std::rc::Rc<std::cell::RefCell<String>>>,
     pub(crate) linked_stylesheets: Vec<(String, String)>, // (href, media)
     pub(crate) document_stylesheets: Vec<DocumentStylesheet>,
+    /// Each parser-created `<style>`'s inline slot and element id
+    /// (`Document::parser_style_slots`).
+    pub(crate) inline_style_owners: Vec<(usize, u32)>,
+    pub(crate) authored_open_details: Vec<u32>,
     pub(crate) meta_color_scheme: Option<String>,
+    /// The last `<meta http-equiv=content-language>` pragma (HTML §4.2.5.3).
+    pub(crate) pragma_default_language: Option<String>,
     /// Monotonically increasing counter for assigning stable node_ids.
     pub(crate) next_node_id: u32,
     /// Arena-based DOM being built in parallel with the WebCore tree.
     pub(crate) arena: crate::dom::arena::DomArena,
+    /// Template contents built so far (HTML §4.12.3): one `#document-fragment`
+    /// box per template, whose id is the fragment's arena node and which the
+    /// arena maps the template to. They join the document's detached roots
+    /// when the parse finishes (`public_api`).
+    pub(crate) template_contents: Vec<WebCore>,
     /// Optional host-registered hook, fired for every open tag as it is parsed.
     /// Receives the tag name and its attribute map.
     pub(crate) on_open_tag: Option<Box<dyn FnMut(&str, &crate::dom::attrs::AttrMap) + 'static>>,
     /// Optional host callback for `<script>` and `<noscript>` tags.
     /// Receives (tag, attrs, raw_content) and returns true if the host handled it.
-    /// If None or returns false: `<noscript>` content is parsed as HTML (shown to
-    /// the user as fallback), `<script>` is discarded.
+    /// If absent or false, `<noscript>` content is parsed as HTML fallback.
+    /// A `<script>` element and its source stay in the tree either way.
     pub(crate) on_script:
         Option<Box<dyn FnMut(&str, &crate::dom::attrs::AttrMap, &str) -> bool + 'static>>,
     pub(crate) legacy_raw_noscript: bool,
@@ -102,6 +113,9 @@ pub(crate) struct HtmlParser {
     /// The document's `<!DOCTYPE>`, if it had one. `None` is quirks mode —
     /// the commonest way a real page ends up there.
     pub(crate) doctype: Option<crate::html::doctype::Doctype>,
+    /// Projecting a standalone SVG document (XML: every element is kept),
+    /// not an `<svg>` met in HTML.
+    pub(crate) projecting_standalone_svg: bool,
 }
 
 fn svg_dom_tag_name(node: &crate::svg::SvgNode) -> String {
@@ -169,6 +183,48 @@ fn svg_dom_tag_name(node: &crate::svg::SvgNode) -> String {
     }
 }
 
+fn svg_namespace_bindings(node: &crate::svg::SvgNode,
+    inherited: &std::collections::HashMap<String, String>) -> std::collections::HashMap<String, String> {
+    let mut bindings = inherited.clone();
+    bindings.entry("xml".to_owned()).or_insert_with(|| "http://www.w3.org/XML/1998/namespace".to_owned());
+    bindings.entry("xlink".to_owned()).or_insert_with(|| "http://www.w3.org/1999/xlink".to_owned());
+    for attr in &node.attributes {
+        if attr.namespace.as_deref() == Some("xmlns") {
+            bindings.insert(attr.name.clone(), attr.value.clone());
+        }
+    }
+    bindings
+}
+
+/// A projected SVG element's presentational hints, once its children are
+/// projected; it is not a CSS box (`display: none`).
+#[inline(never)]
+fn finish_projected_svg_element(node: &mut WebCore) {
+    apply_presentational_attrs(node);
+    apply_property(std::sync::Arc::make_mut(&mut node.style), "display", "none");
+}
+
+fn project_svg_attribute(node: &mut WebCore, name: &str, value: &str,
+    bindings: &std::collections::HashMap<String, String>) {
+    use crate::types::Namespace;
+    let name = if node.namespaces.namespace() == &Namespace::Svg {
+        crate::svg::source::html_svg_attribute_name(name)
+    } else { name };
+    let namespace = if name == "xmlns" || name.starts_with("xmlns:") {
+        Namespace::Xmlns
+    } else {
+        name.split_once(':').and_then(|(prefix, _)| bindings.get(prefix))
+            .map_or(Namespace::None, |uri| Namespace::from_uri(uri))
+    };
+    if namespace == Namespace::None {
+        node.attributes.insert(name, value);
+    } else {
+        // The flat map is a projection, not a second null-namespace attribute.
+        std::sync::Arc::make_mut(&mut node.namespaces)
+            .set_attribute(&mut node.attributes, namespace, name, value);
+    }
+}
+
 impl HtmlParser {
     pub(crate) fn add_inline_stylesheet(&mut self, css: &str) {
         #[cfg(test)]
@@ -191,9 +247,13 @@ impl HtmlParser {
             base_url_observer: None,
             linked_stylesheets: Vec::new(),
             document_stylesheets: Vec::new(),
+            inline_style_owners: Vec::new(),
+            authored_open_details: Vec::new(),
             meta_color_scheme: None,
+            pragma_default_language: None,
             next_node_id: 1, // 0 = NodeId::NONE (reserved)
             arena: crate::dom::arena::DomArena::new(),
+            template_contents: Vec::new(),
             on_open_tag: None,
             on_script: None,
             legacy_raw_noscript: false,
@@ -202,6 +262,7 @@ impl HtmlParser {
             head_children: Vec::new(),
             pending_format: Vec::new(),
             doctype: None,
+            projecting_standalone_svg: false,
         }
     }
 
@@ -268,9 +329,25 @@ impl HtmlParser {
     ) {
         let mut node = self.new_box(tag);
         node.attributes = attrs;
-        node.text = text;
+        // A raw-text element's content is a TEXT CHILD in the DOM (HTML
+        // §13.2.6.4.4 "generic raw text element parsing"), as the body path
+        // builds it; with only `node.text`, `textContent`, `firstChild` and
+        // `replaceData` of a head `<style>` saw nothing. The text node is the
+        // only copy of the source: a large inline sheet is not kept twice.
+        // The child shares the element's (display: none) style: it is never
+        // rendered, so it needs no style of its own.
         apply_property(std::sync::Arc::make_mut(&mut node.style), "display", "none");
+        node.text = text;
+        super::tokenizer::raw_text_into_child(&mut node, || self.new_box("#text"));
         self.head_children.push(node);
+    }
+
+    fn note_authored_details(&mut self, node: &WebCore) {
+        if node.tag == "details" && node.namespaces.namespace() == &crate::types::Namespace::Html
+            && node.attributes.contains_key("open")
+        {
+            self.authored_open_details.push(node.node_id);
+        }
     }
 
     /// Create an WebCore with a fresh sequential node_id.
@@ -290,60 +367,213 @@ impl HtmlParser {
         };
         // The arena assigns NodeId sequentially starting from 1, matching our counter.
         b.node_id = arena_id.0;
+        b.namespaces = self.arena.get(arena_id).namespaces.clone();
+        if tag == "math" {
+            b.namespaces = crate::types::NamespaceMetadata::shared(crate::types::Namespace::MathMl);
+            self.arena.get_mut(arena_id).namespaces = b.namespaces.clone();
+        }
         // Keep next_node_id in sync (for non-parser code that may need to allocate)
         self.next_node_id = self.next_node_id.max(arena_id.0 + 1);
         b
     }
 
+    /// An `<svg>` element met in HTML: its foreign-content source (the raw
+    /// text up to the matching `</svg>`) parsed leniently, as HTML does.
+    fn inline_svg_element(&mut self, attrs: crate::dom::attrs::AttrMap, body: &str) -> WebCore {
+        let source = crate::svg::build_inline_svg_source(&attrs, body);
+        let svg_document = crate::svg::parse_inline_svg_document(&source.markup).ok().map(Box::new);
+        self.build_svg_element(attrs, &source, svg_document)
+    }
+
+    /// The document element of a standalone SVG document (`image/svg+xml`):
+    /// the whole resource parsed in XML mode (`svg::parse_svg_document`:
+    /// case-sensitive names, no HTML parsing rules — an `<svg><b>x</b></svg>`
+    /// keeps `<b>` inside). XML well-formedness errors are NOT reported (no
+    /// error page): a resource that fails to parse, or whose root is not
+    /// `<svg>`, gives an empty root `<svg>`.
+    pub(crate) fn standalone_svg_root(&mut self, markup: &str) -> WebCore {
+        let svg_document = crate::svg::parse_svg_document(markup).ok()
+            .filter(|doc| matches!(doc.root.kind, crate::svg::SvgElementKind::Svg));
+        let mut attrs = crate::dom::attrs::AttrMap::new();
+        for attr in svg_document.iter().flat_map(|doc| &doc.root.attributes) {
+            let name = match attr.namespace.as_deref() {
+                Some(ns) if !ns.is_empty() => format!("{}:{}", ns, attr.name),
+                _ => attr.name.clone(),
+            };
+            attrs.insert(name, attr.value.clone());
+        }
+        let source = crate::svg::build_inline_svg_source(&attrs, "");
+        let standalone = std::mem::replace(&mut self.projecting_standalone_svg, true);
+        let mut node = self.build_svg_element(attrs, &source, svg_document.map(Box::new));
+        self.projecting_standalone_svg = standalone;
+        node.namespaces = crate::types::NamespaceMetadata::with_standalone_svg_root(&node.namespaces);
+        self.arena.get_mut(crate::dom::arena::NodeId(node.node_id)).namespaces = node.namespaces.clone();
+        self.register_xml_stylesheet_links(&node);
+        node
+    }
+
+    /// An XML document's HTML `<link rel=stylesheet>` elements (`<h:link>`
+    /// in an SVG document, WPT css-masking `mask-text-001.svg`) link sheets
+    /// like the HTML parser's `<link>` path: the open-tag hook fetches them
+    /// and the document lists them. (`<?xml-stylesheet?>` processing
+    /// instructions are not supported: `data/wcdoc/cssgaps.md` row 57.)
+    fn register_xml_stylesheet_links(&mut self, node: &WebCore) {
+        let mut stack = vec![node];
+        while let Some(node) = stack.pop() {
+            stack.extend(node.children.iter().rev());
+            if node.tag != "link" || node.namespaces.namespace() != &crate::types::Namespace::Html { continue; }
+            let attrs = &node.attributes;
+            let href = attrs.get("href").cloned().unwrap_or_default();
+            if !attrs.get("rel").is_some_and(|rel| rel.split_ascii_whitespace().any(|r| r.eq_ignore_ascii_case("stylesheet")))
+                || attrs.contains_key("disabled") || href.is_empty()
+                || self.linked_stylesheets.iter().any(|(h, _)| *h == href)
+            {
+                continue;
+            }
+            let media = attrs.get("media").cloned().unwrap_or_default();
+            self.fire_hook("link", attrs);
+            self.linked_stylesheets.push((href.clone(), media.clone()));
+            self.document_stylesheets.push(DocumentStylesheet::Linked { href, media });
+        }
+    }
+
+    /// The one builder of an `<svg>` element over its parsed native tree,
+    /// inline in HTML or the root of an SVG document: the native tree, its
+    /// viewBox, the DOM children projected from it, and the definite
+    /// `width`/`height` attributes baked into the style (the cascade
+    /// overrides them; with none, layout uses the viewBox).
+    fn build_svg_element(&mut self, attrs: crate::dom::attrs::AttrMap, source: &crate::svg::source::InlineSvgSource,
+        svg_document: Option<Box<crate::svg::SvgDocument>>) -> WebCore {
+        let mut node = self.new_box("svg");
+        node.attributes = attrs;
+        apply_property(std::sync::Arc::make_mut(&mut node.style), "display", "inline-block");
+        if let Some(ref doc) = svg_document {
+            self.process_svg_script_hooks(&doc.root);
+        }
+        node.svg_document = svg_document;
+        node.svg_viewbox_w = source.viewbox_w;
+        node.svg_viewbox_h = source.viewbox_h;
+        self.project_inline_svg_children(&mut node);
+        if let Some(w) = source.explicit_w {
+            apply_property(std::sync::Arc::make_mut(&mut node.style), "width", &format!("{}px", w));
+        }
+        if let Some(h) = source.explicit_h {
+            apply_property(std::sync::Arc::make_mut(&mut node.style), "height", &format!("{}px", h));
+        }
+        apply_presentational_attrs(&mut node);
+        node
+    }
+
     fn project_inline_svg_children(&mut self, node: &mut WebCore) {
+        node.namespaces = crate::types::NamespaceMetadata::shared(crate::types::Namespace::Svg);
         let Some(doc) = node.svg_document.clone() else {
             return;
         };
+        let bindings = svg_namespace_bindings(&doc.root, &std::collections::HashMap::new());
+        let attributes = std::mem::take(&mut node.attributes);
+        for (name, value) in &attributes {
+            project_svg_attribute(node, name, value, &bindings);
+        }
         node.svg_tree_path = Some(Vec::new());
         for content in doc.root.content() {
             match content {
-                crate::svg::tree::SvgContent::Text(value) => {
-                    let mut text = self.new_box("#text");
-                    text.text = value.to_string();
-                    apply_property(std::sync::Arc::make_mut(&mut text.style), "display", "none");
-                    node.children.push(text);
-                }
-                crate::svg::tree::SvgContent::Element(index, child) => {
-                    node.children
-                        .push(self.project_svg_node(child, vec![index]));
-                }
+                crate::svg::tree::SvgContent::Text(value) => self.push_projected_svg_text(&mut node.children, value),
+                crate::svg::tree::SvgContent::Element(index, child) => self.project_svg_node_into(
+                    &mut node.children, child, vec![index], crate::types::Namespace::Svg, &bindings),
             }
         }
     }
 
-    fn project_svg_node(&mut self, svg: &crate::svg::SvgNode, path: Vec<usize>) -> WebCore {
-        let mut node = self.new_box(&svg_dom_tag_name(svg));
-        node.svg_tree_path = Some(path.clone());
+    /// The projected DOM node of `svg` and its subtree, appended to `out`.
+    /// The recursion holds only the path and namespace bindings; each
+    /// element's `WebCore` is built in place by out-of-line helpers, so a
+    /// deep `<g>` nesting costs little stack per level.
+    fn project_svg_node_into(&mut self, out: &mut Vec<WebCore>, svg: &crate::svg::SvgNode, path: Vec<usize>,
+        inherited_namespace: crate::types::Namespace, inherited_bindings: &std::collections::HashMap<String, String>) {
+        // HTML §13.2.6.5: in an HTML integration point (`foreignObject`)
+        // tokens follow the "in body" rules, where an `html`, `head` or
+        // `body` start tag is a parse error that creates no element; its
+        // content joins the parent (WPT svg/extensibility/foreignObject
+        // `foreign-object-with-position-under-clip-path` wraps its divs in
+        // `<html><body>`, which must not add a UA body margin).
+        if inherited_namespace == crate::types::Namespace::Html && !self.projecting_standalone_svg
+            && let crate::svg::SvgElementKind::Unknown(name) = &svg.kind
+            && ["html", "head", "body"].iter().any(|tag| name.eq_ignore_ascii_case(tag))
+        {
+            for content in svg.content() {
+                match content {
+                    crate::svg::tree::SvgContent::Text(value) => self.push_projected_svg_text(out, value),
+                    crate::svg::tree::SvgContent::Element(index, child) => {
+                        let mut child_path = path.clone();
+                        child_path.push(index);
+                        self.project_svg_node_into(out, child, child_path, inherited_namespace.clone(), inherited_bindings);
+                    }
+                }
+            }
+            return;
+        }
+        let (child_namespace, bindings) = self.push_projected_svg_element(out, svg, &path, inherited_namespace,
+            inherited_bindings);
+        let node = out.last_mut().expect("projected element pushed");
+        for content in svg.content() {
+            match content {
+                crate::svg::tree::SvgContent::Text(value) => self.push_projected_svg_text(&mut node.children, value),
+                crate::svg::tree::SvgContent::Element(index, child) => {
+                    let mut child_path = path.clone();
+                    child_path.push(index);
+                    self.project_svg_node_into(&mut node.children, child, child_path, child_namespace.clone(), &bindings);
+                }
+            }
+        }
+        finish_projected_svg_element(node);
+    }
+
+    #[inline(never)]
+    fn push_projected_svg_text(&mut self, out: &mut Vec<WebCore>, value: &str) {
+        let mut text = self.new_box("#text");
+        text.text = value.to_string();
+        apply_property(std::sync::Arc::make_mut(&mut text.style), "display", "none");
+        out.push(text);
+    }
+
+    /// Pushes `svg`'s projected element (no children yet) onto `out`;
+    /// returns its children's namespace and namespace bindings.
+    #[inline(never)]
+    fn push_projected_svg_element(&mut self, out: &mut Vec<WebCore>, svg: &crate::svg::SvgNode, path: &[usize],
+        inherited_namespace: crate::types::Namespace, inherited_bindings: &std::collections::HashMap<String, String>)
+        -> (crate::types::Namespace, std::collections::HashMap<String, String>)
+    {
+        use crate::types::{Namespace, NamespaceMetadata};
+        let canonical_name = svg_dom_tag_name(svg);
+        let bindings = svg_namespace_bindings(svg, inherited_bindings);
+        let namespace = match canonical_name.as_str() {
+            "svg" => Namespace::Svg,
+            "math" if inherited_namespace == Namespace::Html => Namespace::MathMl,
+            _ => inherited_namespace,
+        };
+        let local_name = if namespace == Namespace::Html {
+            let local = canonical_name.split_once(':').and_then(|(prefix, local)| {
+                (bindings.get(prefix).is_some_and(|uri| uri == "http://www.w3.org/1999/xhtml"))
+                    .then_some(local)
+            }).unwrap_or(&canonical_name);
+            local.to_ascii_lowercase()
+        } else { canonical_name };
+        let mut node = self.new_box(&local_name);
+        node.namespaces = NamespaceMetadata::with_local_name(namespace.clone(), &local_name, &node.tag);
+        node.svg_tree_path = Some(path.to_vec());
         for attr in &svg.attributes {
             let name = match attr.namespace.as_deref() {
                 Some(ns) if !ns.is_empty() => format!("{}:{}", ns, attr.name),
                 _ => attr.name.clone(),
             };
-            node.attributes.insert(name, attr.value.clone());
+            project_svg_attribute(&mut node, &name, &attr.value, &bindings);
         }
-        for content in svg.content() {
-            match content {
-                crate::svg::tree::SvgContent::Text(value) => {
-                    let mut text = self.new_box("#text");
-                    text.text = value.to_string();
-                    apply_property(std::sync::Arc::make_mut(&mut text.style), "display", "none");
-                    node.children.push(text);
-                }
-                crate::svg::tree::SvgContent::Element(index, child) => {
-                    let mut child_path = path.clone();
-                    child_path.push(index);
-                    node.children.push(self.project_svg_node(child, child_path));
-                }
-            }
-        }
-        apply_presentational_attrs(&mut node);
-        apply_property(std::sync::Arc::make_mut(&mut node.style), "display", "none");
-        node
+        let child_namespace = if namespace == Namespace::Svg
+            && matches!(local_name.as_str(), "foreignObject" | "desc" | "title") {
+            Namespace::Html
+        } else { namespace };
+        out.push(node);
+        (child_namespace, bindings)
     }
 
     fn process_svg_script_hooks(&mut self, node: &crate::svg::SvgNode) {
@@ -411,6 +641,9 @@ impl HtmlParser {
         // Bottom frame collects the top-level children that will be returned.
         let mut stack: Vec<Frame> = Vec::new();
         let mut root = WebCore::new("__root__");
+        if parent_tag == "math" {
+            root.namespaces = crate::types::NamespaceMetadata::shared(crate::types::Namespace::MathMl);
+        }
         // A late body token merges into the implicit body. Preserve content
         // already reprocessed out of head; fragment parsing keeps its contract.
         if parent_tag == "body" && self.document_attributes.is_some() {
@@ -433,6 +666,14 @@ impl HtmlParser {
                 None => break, // EOF
 
                 Some(Token::CloseTag { tag }) => {
+                    if self.document_attributes.is_some()
+                        && matches!(tag.as_str(), "body" | "html")
+                        && stack.last().unwrap().node.namespaces.namespace()
+                            == &crate::types::Namespace::Html
+                    {
+                        self.pos += 1;
+                        continue;
+                    }
                     // Find matching frame in the stack (like a browser's
                     // "adoption agency" — pop implicit close tags up to
                     // the matching ancestor, or ignore if truly stray).
@@ -471,7 +712,7 @@ impl HtmlParser {
                                 self.pending_format.insert(0, fresh);
                             }
                             let mut node = frame.node;
-                            Self::post_process_node(&mut node, &self.base_url);
+                            self.finish_element(&mut node, stack.last().map(|f| (f.parent_tag.as_str(), f.node.namespaces.namespace(), f.node.children.as_slice())));
                             stack.last_mut().unwrap().node.children.push(node);
                         }
                         self.pos += 1;
@@ -491,7 +732,7 @@ impl HtmlParser {
                         while stack.len() > idx {
                             let frame = stack.pop().unwrap();
                             let mut node = frame.node;
-                            Self::post_process_node(&mut node, &self.base_url);
+                            self.finish_element(&mut node, stack.last().map(|f| (f.parent_tag.as_str(), f.node.namespaces.namespace(), f.node.children.as_slice())));
                             if stack.is_empty() {
                                 // The formatting element was the bottom frame —
                                 // nothing to reparent into, so fall back to the
@@ -523,7 +764,7 @@ impl HtmlParser {
                                 self.pending_format.insert(0, fresh);
                             }
                             let mut node = frame.node;
-                            Self::post_process_node(&mut node, &self.base_url);
+                            self.finish_element(&mut node, stack.last().map(|f| (f.parent_tag.as_str(), f.node.namespaces.namespace(), f.node.children.as_slice())));
                             stack.last_mut().unwrap().node.children.push(node);
                         }
                         // Now pop the matching frame itself.
@@ -535,7 +776,7 @@ impl HtmlParser {
                             return;
                         }
                         let mut node = frame.node;
-                        Self::post_process_node(&mut node, &self.base_url);
+                        self.finish_element(&mut node, stack.last().map(|f| (f.parent_tag.as_str(), f.node.namespaces.namespace(), f.node.children.as_slice())));
                         stack.last_mut().unwrap().node.children.push(node);
                     } else if tag == "p" {
                         // `</p>` with no open `<p>` is not ignored: the spec
@@ -578,11 +819,20 @@ impl HtmlParser {
 
                 Some(Token::Text(t)) => {
                     self.pos += 1;
-                    let text_val = if preserve_ws {
-                        if t.starts_with('\n') {
-                            t[1..].to_string()
-                        } else {
-                            t
+                    // HTML §13.2.6.4.7: a line feed is ignored only as the
+                    // very next token after a `pre`, `listing` or `textarea`
+                    // start tag; a later text token keeps its leading LF
+                    // (`<pre>\n<span>a</span>\n<span>b</span>`: the second
+                    // LF is a forced break, WPT css-text
+                    // `white-space-zero-fontsize-001`).
+                    let after_start_tag = self.pos >= 2 && matches!(self.tokens.get(self.pos - 2),
+                        Some(Token::OpenTag { tag, .. }) if matches!(tag.as_str(), "pre" | "listing" | "textarea"));
+                    // CR LF and lone CRs are already one LF (§13.2.3.5,
+                    // `tokenizer::normalize_newlines`).
+                    let text_val = if preserve_ws && after_start_tag {
+                        match t.strip_prefix('\n') {
+                            Some(rest) => rest.to_string(),
+                            None => t,
                         }
                     } else {
                         t
@@ -623,10 +873,13 @@ impl HtmlParser {
                     self.pos += 1;
 
                     if self.merge_document_attributes(&tag, &attrs) { continue; }
+                    if self.document_attributes.is_some() && self.head_closed && tag == "head"
+                        && stack.last().unwrap().node.namespaces.namespace()
+                            == &crate::types::Namespace::Html
+                    { continue; }
 
-                    // Script/noscript: give the host first chance to handle it.
-                    // If the host doesn't handle it: noscript content is shown
-                    // as fallback HTML, script is discarded.
+                    // Script/noscript: the host can execute script and can
+                    // consume noscript instead of parsing its fallback HTML.
                     if tag == "script" || tag == "noscript" && self.legacy_raw_noscript {
                         let content = if !self_closing {
                             self.collect_raw_text_until(&tag)
@@ -646,12 +899,13 @@ impl HtmlParser {
                             stack.last_mut().unwrap().ol_counter = ol_counter;
                         } else {
                             node.text = content;
-                            node.parser_suppressed = true;
+                            node.parser_suppressed = tag == "noscript";
                             apply_property(
                                 std::sync::Arc::make_mut(&mut node.style),
                                 "display",
                                 "none",
                             );
+                            super::tokenizer::raw_text_into_child(&mut node, || self.new_box("#text"));
                         }
                         stack.last_mut().unwrap().node.children.push(node);
                         continue;
@@ -665,44 +919,8 @@ impl HtmlParser {
                         } else {
                             String::new()
                         };
-                        let source = crate::svg::build_inline_svg_source(&attrs, &svg_body);
-
-                        let mut node = self.new_box("svg");
-                        node.attributes = attrs;
-                        apply_property(
-                            std::sync::Arc::make_mut(&mut node.style),
-                            "display",
-                            "inline-block",
-                        );
-                        let svg_document = crate::svg::parse_svg_document(&source.markup).ok();
-                        if let Some(ref doc) = svg_document {
-                            self.process_svg_script_hooks(&doc.root);
-                        }
-                        node.svg_document = svg_document;
-                        node.svg_viewbox_w = source.viewbox_w;
-                        node.svg_viewbox_h = source.viewbox_h;
-                        self.project_inline_svg_children(&mut node);
-
-                        // Only bake explicit HTML-attribute dimensions into the style.
-                        // CSS cascade will override these. If no explicit dimensions,
-                        // the layout engine uses svg_viewbox_w/h.
-                        if let Some(w) = source.explicit_w {
-                            apply_property(
-                                std::sync::Arc::make_mut(&mut node.style),
-                                "width",
-                                &format!("{}px", w),
-                            );
-                        }
-                        if let Some(h) = source.explicit_h {
-                            apply_property(
-                                std::sync::Arc::make_mut(&mut node.style),
-                                "height",
-                                &format!("{}px", h),
-                            );
-                        }
-                        apply_presentational_attrs(&mut node);
-
                         // Don't rasterize here — deferred to render time at the correct display size.
+                        let node = self.inline_svg_element(attrs, &svg_body);
                         stack.last_mut().unwrap().node.children.push(node);
                         continue;
                     }
@@ -724,11 +942,10 @@ impl HtmlParser {
                             && !href.is_empty()
                         {
                             let media = attrs.get("media").cloned().unwrap_or_default();
-                            let cur_parent = stack
-                                .last()
-                                .map(|f| f.parent_tag.as_str())
-                                .unwrap_or(parent_tag);
-                            if cur_parent != "template" {
+                            // Inside template contents (any open template, not only the
+                            // direct parent): inert, so no document sheet.
+                            let in_template = stack.iter().any(|f| f.parent_tag == "template");
+                            if !in_template {
                                 if !self.linked_stylesheets.iter().any(|(h, _)| *h == href) {
                                     self.linked_stylesheets.push((href.clone(), media.clone()));
                                     self.document_stylesheets
@@ -740,11 +957,10 @@ impl HtmlParser {
 
                     // Skip non-visual tags entirely
                     if is_non_visual(&tag) {
-                        let cur_parent = stack
-                            .last()
-                            .map(|f| f.parent_tag.as_str())
-                            .unwrap_or(parent_tag);
-                        if tag == "link" && cur_parent == "template" {
+                        // Inside template contents (any open template, not only the
+                            // direct parent): inert, so no document sheet.
+                            let in_template = stack.iter().any(|f| f.parent_tag == "template");
+                        if tag == "link" && in_template {
                             let mut link_node = self.new_box("link");
                             link_node.attributes = attrs;
                             apply_property(
@@ -782,11 +998,11 @@ impl HtmlParser {
                         // own stylesheet.
                         let css = self.collect_raw_text_until("style");
                         let media = attrs.get("media").cloned().unwrap_or_default();
-                        let cur_parent = stack
-                            .last()
-                            .map(|f| f.parent_tag.as_str())
-                            .unwrap_or(parent_tag);
-                        if cur_parent != "template" {
+                        // Inside template contents (any open template, not only the
+                            // direct parent): inert, so no document sheet.
+                            let in_template = stack.iter().any(|f| f.parent_tag == "template");
+                        let slot = (!in_template).then_some(self.document_stylesheets.len());
+                        if !in_template {
                             if crate::css::evaluate_media(&media, 0.0, 0.0) {
                                 self.add_inline_stylesheet(&css);
                             }
@@ -795,17 +1011,21 @@ impl HtmlParser {
                                 media,
                             });
                         }
+                        // The text child is the only copy of the CSS
+                        // (serializing both wrote it twice), sharing the
+                        // element's never-rendered style.
                         let mut style_node = self.new_box("style");
+                        if let Some(slot) = slot {
+                            self.inline_style_owners.push((slot, style_node.node_id));
+                        }
                         style_node.attributes = attrs;
-                        style_node.text = css.clone();
-                        let mut text = self.new_box("#text");
-                        text.text = css;
-                        style_node.children.push(text);
                         apply_property(
                             std::sync::Arc::make_mut(&mut style_node.style),
                             "display",
                             "none",
                         );
+                        style_node.text = css;
+                        super::tokenizer::raw_text_into_child(&mut style_node, || self.new_box("#text"));
                         stack.last_mut().unwrap().node.children.push(style_node);
                         continue;
                     }
@@ -816,14 +1036,21 @@ impl HtmlParser {
                     if tag == "title" {
                         let text = self.collect_raw_text_until("title");
                         self.title = text.trim().to_string();
-                        let title = self.title.clone();
-                        self.push_head_node("title", attrs, title);
+                        self.push_head_node("title", attrs, text);
                         continue;
                     }
 
                     // Build the node
                     let mut node = self.new_box(&tag);
                     node.attributes = attrs;
+                    if tag != "math" {
+                        let parent = &stack.last().unwrap().node;
+                        if parent.namespaces.namespace() == &crate::types::Namespace::MathMl
+                            && !matches!(stack.last().unwrap().parent_tag.as_str(), "mi" | "mo" | "mn" | "ms" | "mtext") {
+                            node.namespaces = crate::types::NamespaceMetadata::shared(crate::types::Namespace::MathMl);
+                        }
+                    }
+                    self.note_authored_details(&node);
                     apply_property(
                         std::sync::Arc::make_mut(&mut node.style),
                         "display",
@@ -874,7 +1101,7 @@ impl HtmlParser {
                         // token was consumed, above.
                         let frame = stack.pop().unwrap();
                         let mut closed = frame.node;
-                        Self::post_process_node(&mut closed, &self.base_url);
+                        self.finish_element(&mut closed, stack.last().map(|f| (f.parent_tag.as_str(), f.node.namespaces.namespace(), f.node.children.as_slice())));
                         stack.last_mut().unwrap().node.children.push(closed);
                     }
 
@@ -918,9 +1145,39 @@ impl HtmlParser {
                                         self.pending_format.insert(0, fresh);
                                     }
                                     let mut closed = frame.node;
-                                    Self::post_process_node(&mut closed, &self.base_url);
+                                    self.finish_element(&mut closed, stack.last().map(|f| (f.parent_tag.as_str(), f.node.namespaces.namespace(), f.node.children.as_slice())));
                                     stack.last_mut().unwrap().node.children.push(closed);
                                 }
+                            }
+                        }
+                    }
+
+                    // Table structure closes every element up to the scope it
+                    // belongs to (HTML §13.2.6.4.13-15), even through formatting
+                    // elements left open inside a cell, as the streaming parser does.
+                    if matches!(tag.as_str(), "tr" | "td" | "th" | "thead" | "tbody" | "tfoot" | "caption" | "colgroup") {
+                        if let Some(table) = stack.iter().rposition(|f| f.parent_tag == "table") {
+                            let close_from = match tag.as_str() {
+                                "td" | "th" => stack[table + 1..].iter()
+                                    .position(|f| matches!(f.parent_tag.as_str(), "td" | "th")),
+                                "tr" => stack[table + 1..].iter()
+                                    .position(|f| matches!(f.parent_tag.as_str(), "tr" | "caption" | "colgroup")),
+                                _ => (stack.len() > table + 1).then_some(0),
+                            }.map(|index| table + 1 + index);
+                            if let Some(index) = close_from {
+                                while stack.len() > index {
+                                    let frame = stack.pop().unwrap();
+                                    let mut closed = frame.node;
+                                    self.finish_element(&mut closed, stack.last().map(|f| (f.parent_tag.as_str(), f.node.namespaces.namespace(), f.node.children.as_slice())));
+                                    stack.last_mut().unwrap().node.children.push(closed);
+                                }
+                            }
+                            // `tbody > td` gets its implied row, `table > tr` its body.
+                            while let Some(parent) = stack.last()
+                                .and_then(|f| super::table_normalize::implied_table_parent(&f.parent_tag, &tag))
+                            {
+                                let node = self.new_box(parent);
+                                stack.push(Frame { parent_tag: parent.to_string(), node, ol_counter: 0 });
                             }
                         }
                     }
@@ -935,7 +1192,7 @@ impl HtmlParser {
                         if should_auto_close(cur, &tag) {
                             let frame = stack.pop().unwrap();
                             let mut closed = frame.node;
-                            Self::post_process_node(&mut closed, &self.base_url);
+                            self.finish_element(&mut closed, stack.last().map(|f| (f.parent_tag.as_str(), f.node.namespaces.namespace(), f.node.children.as_slice())));
                             stack.last_mut().unwrap().node.children.push(closed);
                         } else {
                             break;
@@ -949,7 +1206,7 @@ impl HtmlParser {
 
                     if self_closing {
                         // Void element — post-process then push to current frame.
-                        Self::post_process_node(&mut node, &self.base_url);
+                        self.finish_element(&mut node, stack.last().map(|f| (f.parent_tag.as_str(), f.node.namespaces.namespace(), f.node.children.as_slice())));
                         stack.last_mut().unwrap().node.children.push(node);
                     } else {
                         // Non-void — push a new frame; children will be collected
@@ -971,7 +1228,7 @@ impl HtmlParser {
                 *ol_counter = frame.ol_counter;
             } else {
                 let mut node = frame.node;
-                Self::post_process_node(&mut node, &self.base_url);
+                self.finish_element(&mut node, stack.last().map(|f| (f.parent_tag.as_str(), f.node.namespaces.namespace(), f.node.children.as_slice())));
                 stack.last_mut().unwrap().node.children.push(node);
             }
         }
@@ -1016,9 +1273,21 @@ impl HtmlParser {
                     node.text = content;
                     node.parser_suppressed = true;
                     apply_property(std::sync::Arc::make_mut(&mut node.style), "display", "none");
+                    super::tokenizer::raw_text_into_child(&mut node, || self.new_box("#text"));
                 } else {
                     node.children = self.parse_noscript_children(&content, ol_counter);
                 }
+                children.push(node);
+            } else {
+                // A script is an element of the tree wherever it sits (HTML
+                // §13.2.6.4.4): a body child kept as `parse_children_into`
+                // keeps a nested one, so `document.scripts` and selectors
+                // see it. The UA stylesheet supplies its default display.
+                let mut node = self.new_box("script");
+                node.attributes = attrs;
+                node.text = content;
+                apply_property(std::sync::Arc::make_mut(&mut node.style), "display", "none");
+                super::tokenizer::raw_text_into_child(&mut node, || self.new_box("#text"));
                 children.push(node);
             }
             return;
@@ -1072,6 +1341,7 @@ impl HtmlParser {
             if crate::css::evaluate_media(&media, 0.0, 0.0) {
                 self.add_inline_stylesheet(&css);
             }
+            let slot = self.document_stylesheets.len();
             self.document_stylesheets.push(DocumentStylesheet::Inline {
                 css: css.clone().into(),
                 media,
@@ -1079,24 +1349,22 @@ impl HtmlParser {
             // The element stays in the tree — see the sibling arm in
             // `parse_children_into`.
             let mut style_node = self.new_box("style");
+            self.inline_style_owners.push((slot, style_node.node_id));
             style_node.attributes = attrs;
-            style_node.text = css.clone();
-            let mut text = self.new_box("#text");
-            text.text = css;
-            style_node.children.push(text);
             apply_property(
                 std::sync::Arc::make_mut(&mut style_node.style),
                 "display",
                 "none",
             );
+            style_node.text = css;
+            super::tokenizer::raw_text_into_child(&mut style_node, || self.new_box("#text"));
             children.push(style_node);
             return;
         }
         if tag == "title" {
             let text = self.collect_raw_text_until("title");
             self.title = text.trim().to_string();
-            let title = self.title.clone();
-            self.push_head_node("title", attrs, title);
+            self.push_head_node("title", attrs, text);
             return;
         }
 
@@ -1108,37 +1376,7 @@ impl HtmlParser {
             } else {
                 String::new()
             };
-            let source = crate::svg::build_inline_svg_source(&attrs, &svg_body);
-            let mut node = self.new_box("svg");
-            node.attributes = attrs;
-            apply_property(
-                std::sync::Arc::make_mut(&mut node.style),
-                "display",
-                "inline-block",
-            );
-            let svg_document = crate::svg::parse_svg_document(&source.markup).ok();
-            if let Some(ref doc) = svg_document {
-                self.process_svg_script_hooks(&doc.root);
-            }
-            node.svg_document = svg_document;
-            node.svg_viewbox_w = source.viewbox_w;
-            node.svg_viewbox_h = source.viewbox_h;
-            self.project_inline_svg_children(&mut node);
-            if let Some(w) = source.explicit_w {
-                apply_property(
-                    std::sync::Arc::make_mut(&mut node.style),
-                    "width",
-                    &format!("{}px", w),
-                );
-            }
-            if let Some(h) = source.explicit_h {
-                apply_property(
-                    std::sync::Arc::make_mut(&mut node.style),
-                    "height",
-                    &format!("{}px", h),
-                );
-            }
-            apply_presentational_attrs(&mut node);
+            let node = self.inline_svg_element(attrs, &svg_body);
             children.push(node);
             return;
         }
@@ -1146,6 +1384,7 @@ impl HtmlParser {
         self.fire_hook(&tag, &attrs);
         let mut node = self.new_box(&tag);
         node.attributes = attrs;
+        self.note_authored_details(&node);
         apply_property(
             std::sync::Arc::make_mut(&mut node.style),
             "display",
@@ -1183,12 +1422,12 @@ impl HtmlParser {
                 .get("height")
                 .and_then(|s| s.parse::<u32>().ok())
                 .unwrap_or(default_h);
-            if node.style.width.is_auto() {
-                std::sync::Arc::make_mut(&mut node.style).width =
+            if node.style.box_.width.is_auto() {
+                std::sync::Arc::make_mut(&mut node.style).box_.width =
                     crate::types::CssLength::Px(w as f32);
             }
-            if node.style.height.is_auto() {
-                std::sync::Arc::make_mut(&mut node.style).height =
+            if node.style.box_.height.is_auto() {
+                std::sync::Arc::make_mut(&mut node.style).box_.height =
                     crate::types::CssLength::Px(h as f32);
             }
             if tag == "canvas" {
@@ -1211,7 +1450,10 @@ impl HtmlParser {
             let mut inner_ol = 0i32;
             self.parse_children_into(&tag, &mut node.children, &mut inner_ol);
         }
-        Self::post_process_node(&mut node, &self.base_url);
+        // The parent is the body, whose box is never finished by
+        // `post_process_node`, so nothing would turn a declarative shadow
+        // root here into a shadow tree: a top-level template is ordinary.
+        self.finish_element(&mut node, None);
 
         children.push(node);
     }

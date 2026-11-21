@@ -2,7 +2,7 @@ use crate::css::{Combinator, CssRule, CssSelector, SelectorPart};
 use crate::types::{
     AlignItems, BorderStyle, Color, ComputedStyle, CssLength, Display, Document, FlexDirection,
     FlexWrap, Float, FontStyle, FontWeight, JustifyContent, Position, TextAlign, TextTransform,
-    WebCore, WhiteSpace,
+    WebCore,
 };
 
 // ─── Utility ──────────────────────────────────────────────────────────────────
@@ -46,6 +46,11 @@ pub fn serialize_length(len: &CssLength) -> String {
         CssLength::FitContent => "fit-content".to_string(),
         CssLength::Stretch => "stretch".to_string(),
         CssLength::FitContentArg(a) => format!("fit-content({})", serialize_length(a)),
+        CssLength::CalcSize(value) => crate::css::calc::serialize_calc_size(value, &|leaf| match leaf {
+            CssLength::Zero => "0px".to_string(),
+            leaf => serialize_length(leaf),
+        }),
+        CssLength::Anchor(anchor) => anchor.source().to_owned(),
         CssLength::None => String::new(),
         CssLength::Zero => String::new(),
         CssLength::Px(v) => crate::css::serialize_math_literal(*v, "px"),
@@ -196,7 +201,7 @@ pub fn serialize_style_to_css(style: &ComputedStyle, _tag: &str) -> String {
     let mut parts: Vec<(String, String)> = Vec::new();
 
     // ── Position ──────────────────────────────────────────────────────────────
-    let pos_str = match style.position {
+    let pos_str = match style.box_.position {
         Position::Static => "",
         Position::Relative => "relative",
         Position::Absolute => "absolute",
@@ -208,7 +213,7 @@ pub fn serialize_style_to_css(style: &ComputedStyle, _tag: &str) -> String {
     }
 
     // ── Float ─────────────────────────────────────────────────────────────────
-    let float_str = match style.float {
+    let float_str = match style.box_.float {
         Float::None => "",
         Float::Left => "left",
         Float::Right => "right",
@@ -220,14 +225,14 @@ pub fn serialize_style_to_css(style: &ComputedStyle, _tag: &str) -> String {
     }
 
     // ── Dimensions ────────────────────────────────────────────────────────────
-    if !style.width.is_auto() {
-        let s = serialize_length(&style.width);
+    if !style.box_.width.is_auto() {
+        let s = serialize_length(&style.box_.width);
         if !s.is_empty() {
             parts.push(("width".into(), s));
         }
     }
-    if !style.height.is_auto() {
-        let s = serialize_length(&style.height);
+    if !style.box_.height.is_auto() {
+        let s = serialize_length(&style.box_.height);
         if !s.is_empty() {
             parts.push(("height".into(), s));
         }
@@ -236,43 +241,43 @@ pub fn serialize_style_to_css(style: &ComputedStyle, _tag: &str) -> String {
     // ── Margin ────────────────────────────────────────────────────────────────
     serialize_edge(
         "margin",
-        &style.margin_top,
-        &style.margin_right,
-        &style.margin_bottom,
-        &style.margin_left,
+        &style.spacing.margin_top,
+        &style.spacing.margin_right,
+        &style.spacing.margin_bottom,
+        &style.spacing.margin_left,
         &mut parts,
     );
 
     // ── Padding ───────────────────────────────────────────────────────────────
     serialize_edge(
         "padding",
-        &style.padding_top,
-        &style.padding_right,
-        &style.padding_bottom,
-        &style.padding_left,
+        &style.spacing.padding_top,
+        &style.spacing.padding_right,
+        &style.spacing.padding_bottom,
+        &style.spacing.padding_left,
         &mut parts,
     );
 
     // ── Border ────────────────────────────────────────────────────────────────
     let bt = serialize_border_side(
-        &style.border_top_width,
-        style.border_top_style,
-        style.border_top_color,
+        &style.border.border_top_width,
+        style.border.border_top_style,
+        style.border.border_top_color,
     );
     let br = serialize_border_side(
-        &style.border_right_width,
-        style.border_right_style,
-        style.border_right_color,
+        &style.border.border_right_width,
+        style.border.border_right_style,
+        style.border.border_right_color,
     );
     let bb = serialize_border_side(
-        &style.border_bottom_width,
-        style.border_bottom_style,
-        style.border_bottom_color,
+        &style.border.border_bottom_width,
+        style.border.border_bottom_style,
+        style.border.border_bottom_color,
     );
     let bl = serialize_border_side(
-        &style.border_left_width,
-        style.border_left_style,
-        style.border_left_color,
+        &style.border.border_left_width,
+        style.border.border_left_style,
+        style.border.border_left_color,
     );
 
     if !bt.is_empty() && bt == br && br == bb && bb == bl {
@@ -293,19 +298,19 @@ pub fn serialize_style_to_css(style: &ComputedStyle, _tag: &str) -> String {
     }
 
     // ── Background color ──────────────────────────────────────────────────────
-    if style.background_color.a > 0 {
+    if style.background.background_color.a > 0 {
         parts.push((
             "background-color".into(),
-            color_to_css(style.background_color),
+            color_to_css(style.background.background_color),
         ));
     }
 
     // ── Text color ────────────────────────────────────────────────────────────
     // Always emit color (simple approach, matches C++ behaviour).
-    parts.push(("color".into(), color_to_css(style.color)));
+    parts.push(("color".into(), color_to_css(style.text.color)));
 
     // ── Text alignment ────────────────────────────────────────────────────────
-    let align_str = match style.text_align {
+    let align_str = match style.text.text_align {
         TextAlign::Left => "",
         TextAlign::Right => "right",
         TextAlign::Center => "center",
@@ -318,70 +323,74 @@ pub fn serialize_style_to_css(style: &ComputedStyle, _tag: &str) -> String {
     }
 
     // ── Font weight ───────────────────────────────────────────────────────────
-    match style.font_weight {
+    match style.font.font_weight {
         FontWeight::Bold => parts.push(("font-weight".into(), "bold".into())),
         FontWeight::Value(v) if v != 400 => parts.push(("font-weight".into(), v.to_string())),
         _ => {}
     }
 
     // ── Font style ────────────────────────────────────────────────────────────
-    if style.font_style == FontStyle::Italic {
+    if style.font.font_style == FontStyle::Italic {
         parts.push(("font-style".into(), "italic".into()));
-    } else if style.font_style == FontStyle::Oblique {
-        parts.push(("font-style".into(), "oblique".into()));
+    } else if style.font.font_style == FontStyle::Oblique {
+        let value = style.font.font_style_oblique_angle.map_or_else(|| "oblique".into(),
+            |angle| format!("oblique {}", crate::css::calc::serialize_math_literal(angle, "deg")));
+        parts.push(("font-style".into(), value));
     }
 
     // ── Text decoration ───────────────────────────────────────────────────────
-    if style.text_decoration.underline
-        || style.text_decoration.overline
-        || style.text_decoration.strikethrough
+    if style.box_.text_decoration.underline
+        || style.box_.text_decoration.overline
+        || style.box_.text_decoration.strikethrough
     {
         let mut decorations = Vec::new();
-        if style.text_decoration.underline {
+        if style.box_.text_decoration.underline {
             decorations.push("underline");
         }
-        if style.text_decoration.overline {
+        if style.box_.text_decoration.overline {
             decorations.push("overline");
         }
-        if style.text_decoration.strikethrough {
+        if style.box_.text_decoration.strikethrough {
             decorations.push("line-through");
         }
         parts.push(("text-decoration".into(), decorations.join(" ")));
     }
 
     // ── Text transform ────────────────────────────────────────────────────────
-    let tt_str = match style.text_transform {
-        TextTransform::None => "",
-        TextTransform::Uppercase => "uppercase",
-        TextTransform::Lowercase => "lowercase",
-        TextTransform::Capitalize => "capitalize",
-        TextTransform::FullWidth => "full-width",
-        TextTransform::FullSizeKana => "full-size-kana",
-        TextTransform::MathAuto => "math-auto",
-    };
-    if !tt_str.is_empty() {
-        parts.push(("text-transform".into(), tt_str.into()));
+    if style.text.text_transform != TextTransform::None {
+        let tt_str = crate::css::case_mapping::serialize_text_transform(style.text.text_transform,
+            style.text.text_transform_extra);
+        parts.push(("text-transform".into(), tt_str));
     }
 
     // ── White space ───────────────────────────────────────────────────────────
-    let ws_str = match style.white_space {
-        WhiteSpace::Normal => "",
-        WhiteSpace::Nowrap => "nowrap",
-        WhiteSpace::Pre => "pre",
-        WhiteSpace::PreWrap => "pre-wrap",
-        WhiteSpace::BreakSpaces => "break-spaces",
-        WhiteSpace::PreLine => "pre-line",
-    };
-    if !ws_str.is_empty() {
-        parts.push(("white-space".into(), ws_str.into()));
+    // Initial inherited values only need a declaration when this node owns
+    // the leaf, otherwise they should continue to inherit from its parent.
+    use crate::css::{properties::PropertyId, property_defs::inherited_property_mask};
+    use crate::types::{TextWrapMode, TextWrapStyle, WhiteSpaceCollapse};
+    for (id, property, noninitial, value) in [
+        (PropertyId::WhiteSpaceCollapse, "white-space-collapse",
+            style.text.white_space.collapse != WhiteSpaceCollapse::Collapse,
+            style.text.white_space.collapse.as_str()),
+        (PropertyId::TextWrapMode, "text-wrap-mode",
+            style.text.white_space.wrap_mode != TextWrapMode::Wrap,
+            style.text.white_space.wrap_mode.as_str()),
+        (PropertyId::TextWrapStyle, "text-wrap-style",
+            style.text.text_wrap_style != TextWrapStyle::Auto,
+            style.text.text_wrap_style.as_str()),
+    ] {
+        if noninitial || style.local_inherited_properties & inherited_property_mask(id) != 0 {
+            parts.push((property.into(), value.into()));
+        }
     }
 
     // ── Display (flex / grid / inline-* variants) ─────────────────────────────
-    let display_str = match style.display {
+    let display_str = match style.box_.display {
         Display::Flex => "flex",
         Display::InlineFlex => "inline-flex",
         Display::Grid => "grid",
         Display::InlineGrid => "inline-grid",
+        Display::InlineTable => "inline-table",
         Display::InlineBlock => "inline-block",
         Display::None => "none",
         _ => "",
@@ -391,8 +400,8 @@ pub fn serialize_style_to_css(style: &ComputedStyle, _tag: &str) -> String {
     }
 
     // ── Flex container properties ─────────────────────────────────────────────
-    if matches!(style.display, Display::Flex | Display::InlineFlex) {
-        let dir_str = match style.flex_direction {
+    if matches!(style.box_.display, Display::Flex | Display::InlineFlex) {
+        let dir_str = match style.layout.flex_direction {
             FlexDirection::Row => "",
             FlexDirection::RowReverse => "row-reverse",
             FlexDirection::Column => "column",
@@ -402,13 +411,11 @@ pub fn serialize_style_to_css(style: &ComputedStyle, _tag: &str) -> String {
             parts.push(("flex-direction".into(), dir_str.into()));
         }
 
-        if style.flex_wrap == FlexWrap::Wrap {
-            parts.push(("flex-wrap".into(), "wrap".into()));
-        } else if style.flex_wrap == FlexWrap::WrapReverse {
-            parts.push(("flex-wrap".into(), "wrap-reverse".into()));
+        if style.layout.flex_wrap != FlexWrap::Nowrap {
+            parts.push(("flex-wrap".into(), style.layout.flex_wrap.as_css().into()));
         }
 
-        let jc_str = match style.justify_content {
+        let jc_str = match style.layout.justify_content {
             JustifyContent::Normal => "",
             JustifyContent::FlexStart => "flex-start",
             JustifyContent::FlexEnd => "flex-end",
@@ -423,7 +430,7 @@ pub fn serialize_style_to_css(style: &ComputedStyle, _tag: &str) -> String {
             parts.push(("justify-content".into(), jc_str.into()));
         }
 
-        let ai_str = match style.align_items {
+        let ai_str = match style.layout.align_items {
             AlignItems::Stretch => "",
             AlignItems::FlexStart => "flex-start",
             AlignItems::FlexEnd => "flex-end",
@@ -437,19 +444,19 @@ pub fn serialize_style_to_css(style: &ComputedStyle, _tag: &str) -> String {
     }
 
     // ── Flex item properties ──────────────────────────────────────────────────
-    if style.flex_grow != 0.0 {
-        parts.push(("flex-grow".into(), style.flex_grow.to_string()));
+    if style.layout.flex_grow != 0.0 {
+        parts.push(("flex-grow".into(), style.layout.flex_grow.to_string()));
     }
-    if style.flex_shrink != 1.0 {
-        parts.push(("flex-shrink".into(), style.flex_shrink.to_string()));
+    if style.layout.flex_shrink != 1.0 {
+        parts.push(("flex-shrink".into(), style.layout.flex_shrink.to_string()));
     }
 
     // ── Positioned offsets ────────────────────────────────────────────────────
-    if style.position != Position::Static {
-        let top_s = serialize_length(&style.top);
-        let right_s = serialize_length(&style.right);
-        let bottom_s = serialize_length(&style.bottom);
-        let left_s = serialize_length(&style.left);
+    if style.box_.position != Position::Static {
+        let top_s = serialize_length(&style.box_.top);
+        let right_s = serialize_length(&style.box_.right);
+        let bottom_s = serialize_length(&style.box_.bottom);
+        let left_s = serialize_length(&style.box_.left);
         if !top_s.is_empty() {
             parts.push(("top".into(), top_s));
         }
@@ -465,13 +472,13 @@ pub fn serialize_style_to_css(style: &ComputedStyle, _tag: &str) -> String {
     }
 
     // ── z-index ───────────────────────────────────────────────────────────────
-    if !style.z_index_is_auto {
-        parts.push(("z-index".into(), style.z_index.to_string()));
+    if !style.box_.z_index_is_auto {
+        parts.push(("z-index".into(), style.box_.z_index.to_string()));
     }
 
     // ── Opacity ───────────────────────────────────────────────────────────────
-    if style.opacity < 1.0 {
-        parts.push(("opacity".into(), format!("{:.3}", style.opacity)));
+    if style.effects.opacity < 1.0 {
+        parts.push(("opacity".into(), format!("{:.3}", style.effects.opacity)));
     }
 
     // ── Assemble ──────────────────────────────────────────────────────────────
@@ -491,9 +498,29 @@ pub fn serialize_style(style: &ComputedStyle) -> String {
 
 /// CSSOM serialization of a selector — `CSSStyleRule.selectorText`.
 pub fn serialize_selector(sel: &CssSelector) -> String {
+    use crate::css::NamespaceConstraint;
+    fn needs_bindings(sel: &CssSelector) -> bool {
+        sel.parts.iter().any(|part| match part {
+            SelectorPart::Namespace(NamespaceConstraint::Uri(_))
+            | SelectorPart::Attribute { namespace: NamespaceConstraint::Uri(_), .. } => true,
+            SelectorPart::Not(inner) => needs_bindings(inner),
+            SelectorPart::Is(list) | SelectorPart::Where(list) | SelectorPart::Has(list)
+            | SelectorPart::NthFiltered { selectors: list, .. } => list.iter().any(needs_bindings),
+            _ => false,
+        })
+    }
+    // Compiled URIs do not retain stylesheet-local prefix spellings. Authored
+    // rules use original_selector below; never broaden reconstructed selectors
+    // by silently discarding an unrepresentable namespace constraint.
+    if needs_bindings(sel) { return String::new(); }
     let mut out = String::new();
     for part in &sel.parts {
         match part {
+            SelectorPart::Namespace(namespace) => match namespace {
+                NamespaceConstraint::Any => out.push_str("*|"),
+                NamespaceConstraint::None => out.push('|'),
+                NamespaceConstraint::Uri(_) => unreachable!(),
+            },
             SelectorPart::Tag(t) => out.push_str(t),
             SelectorPart::Id(id) => {
                 out.push('#');
@@ -534,6 +561,7 @@ pub fn serialize_selector(sel: &CssSelector) -> String {
                 out.push_str(pe);
             }
             SelectorPart::Attribute {
+                namespace,
                 name,
                 op,
                 value,
@@ -541,6 +569,7 @@ pub fn serialize_selector(sel: &CssSelector) -> String {
             } => {
                 use crate::css::AttrOp;
                 out.push('[');
+                if matches!(namespace, NamespaceConstraint::Any) { out.push_str("*|"); }
                 out.push_str(name);
                 match op {
                     AttrOp::Exists => {}
@@ -629,12 +658,51 @@ pub fn serialize_selector(sel: &CssSelector) -> String {
     out
 }
 
+#[cfg(test)]
+mod namespace_serialization_tests {
+    use super::*;
+    use crate::css::{NamespaceConstraint, parse_selector};
+
+    #[test]
+    fn namespace_selector_serialization_keeps_representable_constraints() {
+        for source in ["*|a", "|a", "[*|href]", "[|href]", "a[href]"] {
+            let parsed = parse_selector(source);
+            assert!(parsed.valid, "{source}");
+            let serialized = serialize_selector(&parsed);
+            let reparsed = parse_selector(&serialized);
+            assert!(reparsed.valid, "{source}: {serialized}");
+            assert_eq!(parsed.parts, reparsed.parts, "{source}: {serialized}");
+        }
+    }
+
+    #[test]
+    fn namespace_selector_serialization_never_discards_unbound_uri() {
+        let bound = CssSelector::new(vec![
+            SelectorPart::Namespace(NamespaceConstraint::Uri("urn:example".into())),
+            SelectorPart::Tag("a".into()),
+        ]);
+        assert!(serialize_selector(&bound).is_empty());
+        let negated = CssSelector::new(vec![SelectorPart::Not(Box::new(bound.clone()))]);
+        assert!(serialize_selector(&negated).is_empty());
+        let mut rule = crate::css::parse_stylesheet("a { color: red }").unwrap().remove(0);
+        rule.original_selector = "example|a".into();
+        rule.selectors = vec![bound];
+        assert!(serialize_rule(&rule).starts_with("example|a"));
+    }
+}
+
 /// CSSOM serialization of one rule — `CSSRule.cssText`.
 ///
 /// Not used by document serialization any more: a document's `<style>`
 /// elements carry their author's source and are emitted as elements, so there
 /// is nothing to rebuild. This stays because it IS the CSSOM text form, which
 /// `document.styleSheets` will need.
+/// Whether `serialize_rule` gives `rule` a selector, i.e. a `cssText`.
+pub(crate) fn rule_has_selector_text(rule: &CssRule) -> bool {
+    !rule.original_selector.is_empty()
+        || rule.selectors.iter().any(|selector| !serialize_selector(selector).is_empty())
+}
+
 pub fn serialize_rule(rule: &CssRule) -> String {
     // Prefer the verbatim original selector for a faithful roundtrip (preserves
     // vendor pseudo-elements, whitespace, unknown syntax, etc.).  Fall back to
@@ -708,20 +776,64 @@ pub fn serialize_stylesheet(doc: &Document) -> String {
 /// twice. Emitting the elements where they actually are is both simpler and
 /// what a browser does, so the reconstruction and the variant are gone.
 pub fn serialize_box(node: &WebCore, out: &mut String) {
-    serialize_box_inner(node, out)
+    serialize_box_inner(node, out, None)
 }
 
-fn serialize_box_inner(node: &WebCore, out: &mut String) {
+/// [`serialize_box`] for a node of `doc`: a `<template>` writes its content
+/// between its tags (HTML §13.3 "serializing HTML fragments": "If current
+/// node is a template element, then let current node instead be the template
+/// element's template contents").
+pub fn serialize_node(doc: &Document, node: &WebCore, out: &mut String) {
+    serialize_box_inner(node, out, Some(doc))
+}
+
+/// The fresh replay oracle carries direct HTML root Text separately, because
+/// parsing normally routes that markup into the Body.
+pub(crate) fn serialize_html_root_without_text(doc: &Document) -> String {
+    let root = &doc.root;
+    let mut output = String::new();
+    if serialize_open(root, &mut output) {
+        // Layout can wrap direct root Text in synthetic anonymous boxes.
+        // Serialize the root's actual DOM children rather than those wrappers.
+        for id in doc.child_nodes(root.node_id) {
+            if doc.node_type(id) != 3 && let Some(child) = doc.find_webcore(id) {
+                serialize_node(doc, child, &mut output);
+            }
+        }
+        output.push_str("</html>");
+    }
+    output
+}
+
+/// The children written between `node`'s tags.
+fn serialized_children<'a>(node: &'a WebCore, doc: Option<&'a Document>) -> &'a [WebCore] {
+    match doc {
+        Some(doc) if crate::dom::template::is_html_template(node) => {
+            doc.template_content_box(node.node_id).map_or(&[], |content| content.children.as_slice())
+        }
+        _ => &node.children,
+    }
+}
+
+/// HTML "serializing HTML fragments": a Text child of these elements is
+/// written verbatim, not escaped.
+pub(crate) fn text_serializes_verbatim(parent_tag: &str) -> bool {
+    matches!(parent_tag, "style" | "script" | "xmp" | "iframe" | "noembed" | "noframes" | "plaintext")
+}
+
+/// Writes a node's markup up to its children; true when its children and
+/// close tag follow.
+fn serialize_open(node: &WebCore, out: &mut String) -> bool {
     // Generated content is not markup. `::before`/`::after` are boxes the
     // cascade adds so layout can measure them; writing them out produced
     // `<::after>!</::after>`, which is not a tag and does not parse back.
     if node.is_pseudo_element() {
-        return;
+        return false;
     }
     // Text nodes
     if node.tag == "#text" {
         out.push_str(&escape_html(&node.text));
-        return;
+        return false;
     }
     // Comment nodes. Data is written VERBATIM — the fragment-serialising steps
     // escape text and attribute values, never comment data.
@@ -729,7 +841,7 @@ fn serialize_box_inner(node: &WebCore, out: &mut String) {
         out.push_str("<!--");
         out.push_str(&node.text);
         out.push_str("-->");
-        return;
+        return false;
     }
 
     let tag = if node.tag.is_empty() {
@@ -762,7 +874,7 @@ fn serialize_box_inner(node: &WebCore, out: &mut String) {
     // Void elements: self-close, no children.
     if node.is_void() {
         out.push('>');
-        return;
+        return false;
     }
 
     out.push('>');
@@ -809,10 +921,10 @@ fn serialize_box_inner(node: &WebCore, out: &mut String) {
             continue;
         }
 
-        let has_bold = run.style.font_weight.is_bold();
-        let has_italic = run.style.font_style == FontStyle::Italic;
-        let has_underline = run.style.text_decoration.underline;
-        let has_strike = run.style.text_decoration.strikethrough;
+        let has_bold = run.style.font.font_weight.is_bold();
+        let has_italic = run.style.font.font_style == FontStyle::Italic;
+        let has_underline = run.style.box_.text_decoration.underline;
+        let has_strike = run.style.box_.text_decoration.strikethrough;
         let has_link = node
             .attributes
             .get("href")
@@ -858,15 +970,47 @@ fn serialize_box_inner(node: &WebCore, out: &mut String) {
         }
     }
 
-    // Children (depth-first).
-    for child in &node.children {
-        serialize_box_inner(child, out);
-    }
+    true
+}
 
-    // Close tag.
-    out.push_str("</");
-    out.push_str(tag);
-    out.push('>');
+/// The tag name a node serializes as.
+fn serialized_tag(node: &WebCore) -> &str {
+    if node.tag.is_empty() { "div" } else { node.tag.as_str() }
+}
+
+/// Depth-first, with an explicit stack: a DOM nested deeper than the thread
+/// stack (built through DOM APIs) serializes without overflowing it.
+fn serialize_box_inner(root: &WebCore, out: &mut String, doc: Option<&Document>) {
+    // The render tree inserts anonymous formatting boxes without a DOM
+    // identity. Serialize through them for DOM consumers such as outerHTML.
+    let anonymous = |node: &WebCore| doc.is_some() && crate::layout::preparation::anonymous(node);
+    let mut stack: Vec<(&WebCore, usize)> = Vec::new();
+    if anonymous(root) || serialize_open(root, out) {
+        stack.push((root, 0));
+    }
+    while let Some((node, index)) = stack.last_mut() {
+        let node: &WebCore = *node;
+        if let Some(child) = serialized_children(node, doc).get(*index) {
+            *index += 1;
+            // A text child of a raw text element is written verbatim (HTML
+            // "serializing HTML fragments" step 2: `style`, `script`, …):
+            // a `<style>` sheet built as a text node must parse back as the
+            // same sheet, so its quotes and `>` stay unescaped, as above
+            // for text stored on the element itself.
+            if child.tag == "#text" && text_serializes_verbatim(&node.tag) {
+                out.push_str(&child.text);
+            } else if anonymous(child) || serialize_open(child, out) {
+                stack.push((child, 0));
+            }
+        } else {
+            stack.pop();
+            if !anonymous(node) {
+                out.push_str("</");
+                out.push_str(serialized_tag(node));
+                out.push('>');
+            }
+        }
+    }
 }
 
 // ─── Document serialization ───────────────────────────────────────────────────
@@ -901,7 +1045,10 @@ pub fn serialize_html(doc: &Document) -> String {
             html.push_str(&escape_attr(value));
             html.push('"');
         }
-        html.push_str(">\n<head>\n");
+        // HTML serialization adds no whitespace of its own: formatting
+        // newlines here would parse back as text nodes (in head, between head
+        // and body, after body) and change the document.
+        html.push_str("><head>");
         // The document's OWN head elements — title, meta, link. They belong in
         // the head being written here; walking them again with the rest of
         // `root.children` below emitted a second `<head>` inside the `<body>`.
@@ -916,11 +1063,10 @@ pub fn serialize_html(doc: &Document) -> String {
         // were inlined into a document that never had them.
         if let Some(head) = root.children.iter().find(|c| c.tag == "head") {
             for child in &head.children {
-                serialize_box(child, &mut html);
-                html.push('\n');
+                serialize_node(doc, child, &mut html);
             }
         }
-        html.push_str("</head>\n<body>");
+        html.push_str("</head><body>");
 
         // When emitting an html/head/body wrapper, skip the body tag in the DOM
         // tree to avoid double-nesting (<body><body>…</body></body>).
@@ -929,16 +1075,16 @@ pub fn serialize_html(doc: &Document) -> String {
                 continue; // written into the head above
             } else if child.tag == "body" {
                 for grandchild in &child.children {
-                    serialize_box(grandchild, &mut html);
+                    serialize_node(doc, grandchild, &mut html);
                 }
             } else {
-                serialize_box(child, &mut html);
+                serialize_node(doc, child, &mut html);
             }
         }
 
-        html.push_str("</body>\n</html>");
+        html.push_str("</body></html>");
     } else {
-        serialize_box(root, &mut html);
+        serialize_node(doc, root, &mut html);
     }
 
     html

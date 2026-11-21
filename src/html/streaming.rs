@@ -101,6 +101,8 @@ pub struct StreamingParser {
     mode_determined: bool,
     /// Accumulated buffer of unparsed HTML (incomplete tags carry over).
     buffer: String,
+    /// Consumed prefix retained while the caller handles a script checkpoint.
+    buffer_start: usize,
     /// Reuse delimiter state when an attribute-bearing tag spans chunks.
     token_scan: crate::html::tokenizer::TokenScan,
     /// Base URL for resolving relative links.
@@ -141,8 +143,38 @@ pub struct StreamingParser {
     style_document_node: bool,
     /// Whether we're inside a <script> raw-text element.
     in_script: bool,
-    in_noframes: bool,
-    noframes_buffer: String,
+    /// Inside a RAWTEXT, RCDATA or PLAINTEXT element other than script,
+    /// style and title (`tokenizer::html_content_model`): its text gathers
+    /// in `raw_buffer` and is emitted at the end tag (RCDATA decoded), never
+    /// parsed as markup.
+    raw_element: Option<(&'static str, super::tokenizer::ContentModel)>,
+    raw_buffer: String,
+    /// HTML §13.2.6.4.7 ("in body", start tag `pre`/`listing`, and
+    /// `textarea`): a U+000A LINE FEED that is the very next token is
+    /// ignored. Carried across `feed` calls so a chunk boundary right after
+    /// the start tag cannot hide the line feed.
+    leading_line_feed: LeadingLineFeed,
+    /// The last chunk ended in a CR, already fed as an LF: an LF opening the
+    /// next chunk is the rest of that CR LF pair (HTML §13.2.3.5).
+    pending_carriage_return: bool,
+}
+
+/// Progress of the one-shot leading line feed drop after a `pre`, `listing`
+/// or `textarea` start tag.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum LeadingLineFeed {
+    None,
+    /// The previous token was the start tag: a leading LF goes.
+    AfterStartTag,
+}
+
+/// Drops the line feed the tree builder ignores after a `pre`, `listing` or
+/// `textarea` start tag. CR LF and lone CRs are already one LF (`feed`).
+fn strip_leading_line_feed(state: LeadingLineFeed, text: &str) -> &str {
+    match state {
+        LeadingLineFeed::None => text,
+        LeadingLineFeed::AfterStartTag => text.strip_prefix('\n').unwrap_or(text),
+    }
 }
 
 impl StreamingParser {
@@ -151,6 +183,7 @@ impl StreamingParser {
         Self {
             mode_determined: false,
             buffer: String::new(),
+            buffer_start: 0,
             token_scan: crate::html::tokenizer::TokenScan::default(),
             base_url: base_url.to_string(),
             base_href_seen: false,
@@ -172,8 +205,10 @@ impl StreamingParser {
             style_node_path: None,
             style_document_node: false,
             in_script: false,
-            in_noframes: false,
-            noframes_buffer: String::new(),
+            raw_element: None,
+            raw_buffer: String::new(),
+            leading_line_feed: LeadingLineFeed::None,
+            pending_carriage_return: false,
         }
     }
 
@@ -229,13 +264,22 @@ impl StreamingParser {
         self.head_closed = true;
     }
 
-    fn prepare_head_token(&mut self, token: &mut super::tokenizer::Token,
-        mutations: &mut Vec<DomMutation>) -> bool
-    {
+    fn prepare_head_token(
+        &mut self,
+        token: &mut super::tokenizer::Token,
+        mutations: &mut Vec<DomMutation>,
+        include_implied_head: bool,
+    ) -> bool {
         use super::head::{HeadAction, HeadMode, head_action, html_space_prefix};
         use super::tokenizer::Token;
         if !self.head_closed && self.in_document_or_html()
-            && matches!(token, Token::OpenTag { tag, .. } if tag == "noscript")
+            && (matches!(token, Token::OpenTag { tag, .. } if tag == "noscript")
+                || include_implied_head && match token {
+                    Token::OpenTag { tag, .. } => !matches!(tag.as_str(), "html" | "head"),
+                    Token::CloseTag { tag } => matches!(tag.as_str(), "head" | "body" | "html" | "br"),
+                    Token::Text(text) => html_space_prefix(text) != text.len(),
+                    Token::Comment(_) | Token::Doctype(_) => false,
+                })
         {
             let parent_path = self.current_parent_path();
             let mut path = parent_path.clone(); path.push(self.next_child_index());
@@ -280,13 +324,17 @@ impl StreamingParser {
 
     fn emit_text_mutation(&mut self, mutations: &mut Vec<DomMutation>, text: String) {
         if text.is_empty() { return; }
-        let parent_path = self.current_parent_path();
+        // Text goes into the CURRENT node even past the depth cap: Blink
+        // reparents only what `AttachLater` inserts (see `attach_index`).
+        let parent_path = self.text_parent_path();
         if self.stack.last().is_some_and(|open| open.last_child_is_text) {
             mutations.push(DomMutation::AppendTextContinuation { parent_path, text });
         } else {
             mutations.push(DomMutation::AppendText { parent_path, text });
-            self.bump_child_count();
-            if let Some(open) = self.stack.last_mut() { open.last_child_is_text = true; }
+            match self.stack.last_mut() {
+                Some(open) => { open.child_count += 1; open.last_child_is_text = true; }
+                None => self.root_child_count += 1,
+            }
         }
     }
 
@@ -306,17 +354,35 @@ impl StreamingParser {
     /// Feed a chunk of HTML bytes. Returns DOM mutations to apply.
     pub fn feed(&mut self, chunk: &[u8]) -> Vec<DomMutation> {
         let text = String::from_utf8_lossy(chunk);
+        let text = self.preprocess_chunk(&text);
         self.buffer.push_str(&text);
         self.process_buffer()
     }
 
     /// Feed a string chunk.
     pub fn feed_str(&mut self, chunk: &str) -> Vec<DomMutation> {
-        self.buffer.push_str(chunk);
+        let chunk = self.preprocess_chunk(chunk);
+        self.buffer.push_str(&chunk);
         self.process_buffer()
     }
 
+    /// Return after closing the next HTML script. The caller applies the whole
+    /// batch before handling the returned path, then feeds an empty chunk to
+    /// continue through any buffered suffix.
+    pub(crate) fn feed_until_html_script(
+        &mut self,
+        chunk: &str,
+    ) -> (Vec<DomMutation>, Option<Vec<usize>>) {
+        let chunk = self.preprocess_chunk(chunk);
+        self.buffer.push_str(&chunk);
+        self.process_buffer_until_script(true)
+    }
+
     pub(crate) fn feed_owned(&mut self, chunk: String) -> Vec<DomMutation> {
+        let chunk = match self.preprocess_chunk(&chunk) {
+            std::borrow::Cow::Borrowed(_) => chunk,
+            std::borrow::Cow::Owned(normalized) => normalized,
+        };
         if self.buffer.is_empty() {
             self.buffer = chunk;
         } else {
@@ -325,27 +391,65 @@ impl StreamingParser {
         self.process_buffer()
     }
 
+    /// HTML §13.2.3.5 across chunk boundaries: CR LF and lone CR become one
+    /// LF; a CR ending this chunk pairs with an LF opening the next.
+    fn preprocess_chunk<'a>(&mut self, chunk: &'a str) -> std::borrow::Cow<'a, str> {
+        if chunk.is_empty() { return std::borrow::Cow::Borrowed(chunk); }
+        let chunk = if std::mem::take(&mut self.pending_carriage_return) {
+            chunk.strip_prefix('\n').unwrap_or(chunk)
+        } else { chunk };
+        self.pending_carriage_return = chunk.ends_with('\r');
+        super::tokenizer::normalize_newlines(chunk)
+    }
+
+    /// A raw element's text: RCDATA decodes character references; the LF
+    /// right after a `textarea` start tag goes (HTML §13.2.6.4.7).
+    fn raw_element_text(&mut self, model: super::tokenizer::ContentModel, raw: String) -> String {
+        let state = std::mem::replace(&mut self.leading_line_feed, LeadingLineFeed::None);
+        let text = if model == super::tokenizer::ContentModel::RcData {
+            crate::html::decode_entities(&raw)
+        } else { raw };
+        strip_leading_line_feed(state, &text).to_owned()
+    }
+
     /// Signal that all data has been received. Returns final mutations.
     pub fn finish(&mut self) -> Vec<DomMutation> {
         self.finished = true;
         let mut mutations = self.process_buffer();
         let text = std::mem::take(&mut self.buffer);
-        if self.in_script {
+        if self.in_script && self.raw_element.is_none() {
             self.in_script = false;
-        } else if self.in_noframes {
-            self.noframes_buffer.push_str(&text);
-            mutations.push(DomMutation::AppendText { parent_path: self.current_parent_path(),
-                text: std::mem::take(&mut self.noframes_buffer) });
-            self.in_noframes = false;
+        } else if let Some((tag, model)) = self.raw_element.take() {
+            self.in_script = false;
+            self.raw_buffer.push_str(&text);
+            let text = std::mem::take(&mut self.raw_buffer);
+            let text = self.raw_element_text(model, text);
+            if !text.is_empty() {
+                mutations.push(DomMutation::AppendText { parent_path: self.text_parent_path(), text });
+            }
+            if self.stack.last().is_some_and(|open| open.tag == tag) {
+                self.stack.pop();
+                mutations.push(DomMutation::CloseElement);
+            }
         } else if self.in_style {
             self.style_buffer.push_str(&text);
             self.publish_style(&mut mutations);
             self.in_style = false;
         } else if self.in_title {
             self.title.push_str(&crate::html::decode_entities(&text));
+        } else if text.starts_with("<!") || text.starts_with("<?") {
+            // EOF inside a comment or bogus comment emits the comment token
+            // (HTML §13.2.5.41/.45-.50), exactly as the whole-input tokenizer does.
+            if let Some(super::tokenizer::Token::Comment(data)) =
+                super::tokenizer::tokenize(&text).into_iter().next()
+                && !self.in_document_or_html()
+            {
+                mutations.push(DomMutation::AppendComment { parent_path: self.current_parent_path(), text: data });
+                self.bump_child_count();
+            }
         } else if !text.is_empty() {
             let mut token = super::tokenizer::Token::Text(crate::html::decode_entities(&text));
-            if self.prepare_head_token(&mut token, &mut mutations)
+            if self.prepare_head_token(&mut token, &mut mutations, false)
                 && let super::tokenizer::Token::Text(text) = token
             { self.push_text_mutation(&mut mutations, text); }
         }
@@ -355,7 +459,7 @@ impl StreamingParser {
             });
             self.in_title = false;
         }
-        if self.stack.last().is_some_and(|open| matches!(open.tag.as_str(), "script" | "style" | "noframes")) {
+        if self.stack.last().is_some_and(|open| matches!(open.tag.as_str(), "script" | "style")) {
             self.stack.pop();
             mutations.push(DomMutation::CloseElement);
         }
@@ -398,10 +502,19 @@ impl StreamingParser {
 
     /// Process the buffer — extract complete tags and text nodes.
     fn process_buffer(&mut self) -> Vec<DomMutation> {
+        self.process_buffer_until_script(false).0
+    }
+
+    fn process_buffer_until_script(
+        &mut self,
+        stop_at_html_script: bool,
+    ) -> (Vec<DomMutation>, Option<Vec<usize>>) {
         let mut mutations = Vec::new();
-        // Walk one owned chunk; compact the unconsumed suffix only once per feed.
+        let mut script_path = None;
+        // Walk one owned chunk, retaining the consumed prefix across script
+        // stops so a run with many scripts does not repeatedly move its suffix.
         let mut buffer = std::mem::take(&mut self.buffer);
-        let mut buf = buffer.as_str();
+        let mut buf = &buffer[self.buffer_start..];
 
         loop {
             if buf.is_empty() {
@@ -433,30 +546,43 @@ impl StreamingParser {
                 }
             }
 
-            if self.in_script || self.in_noframes {
-                let (tag, close) = if self.in_script { ("script", "</script>") }
-                    else { ("noframes", "</noframes>") };
+            if let Some((_, super::tokenizer::ContentModel::PlainText)) = self.raw_element {
+                // HTML §13.2.5.5: PLAINTEXT never ends; the text is emitted at EOF.
+                self.raw_buffer.push_str(buf);
+                buf = "";
+                break;
+            }
+            if self.in_script || self.raw_element.is_some() {
+                let close_owned;
+                let (tag, close) = match self.raw_element {
+                    Some((tag, _)) => { close_owned = format!("</{tag}>"); (tag, close_owned.as_str()) }
+                    None => ("script", "</script>"),
+                };
                 if let Some(end) = crate::css::find_case_insensitive(buf, close) {
-                    if self.in_noframes {
-                        self.noframes_buffer.push_str(&buf[..end]);
-                        mutations.push(DomMutation::AppendText { parent_path: self.current_parent_path(),
-                            text: std::mem::take(&mut self.noframes_buffer) });
+                    if let Some((_, model)) = self.raw_element.take() {
+                        self.raw_buffer.push_str(&buf[..end]);
+                        let text = std::mem::take(&mut self.raw_buffer);
+                        let text = self.raw_element_text(model, text);
+                        if !text.is_empty() {
+                            mutations.push(DomMutation::AppendText { parent_path: self.text_parent_path(), text });
+                        }
                     }
                     self.in_script = false;
-                    self.in_noframes = false;
-                    if self
-                        .stack
-                        .last()
-                        .is_some_and(|open| open.tag == tag)
-                    {
-                        self.stack.pop();
+                    if self.stack.last().is_some_and(|open| open.tag == tag) {
+                        let closed = self.stack.pop().unwrap();
+                        if stop_at_html_script && tag == "script" && !closed.in_svg {
+                            script_path = Some(closed.path);
+                        }
                     }
                     mutations.push(DomMutation::CloseElement);
                     buf = &buf[end + close.len()..];
+                    if script_path.is_some() {
+                        break;
+                    }
                     continue;
                 } else {
                     let (ready, pending) = split_raw_text_pending_close(buf, close);
-                    if self.in_noframes { self.noframes_buffer.push_str(ready); }
+                    if self.raw_element.is_some() { self.raw_buffer.push_str(ready); }
                     buf = pending;
                     break;
                 }
@@ -499,6 +625,8 @@ impl StreamingParser {
             };
             buf = &buf[complete.end..];
             let self_closing_syntax = complete.self_closing_syntax;
+            // Any token ends the one-shot leading line feed window.
+            let leading_line_feed = std::mem::replace(&mut self.leading_line_feed, LeadingLineFeed::None);
             if !self.mode_determined {
                 let doctype = match &complete.token {
                     crate::html::tokenizer::Token::Comment(_) => None,
@@ -518,9 +646,11 @@ impl StreamingParser {
                 }
             }
             let mut token = complete.token;
-            if !self.prepare_head_token(&mut token, &mut mutations) { continue; }
+            if !self.prepare_head_token(&mut token, &mut mutations, stop_at_html_script) { continue; }
             match token {
                 crate::html::tokenizer::Token::Text(text) => {
+                    let kept = strip_leading_line_feed(leading_line_feed, &text);
+                    let text = if kept.len() == text.len() { text } else { kept.to_owned() };
                     self.push_text_mutation(&mut mutations, text);
                 }
                 crate::html::tokenizer::Token::Comment(text) => {
@@ -531,6 +661,15 @@ impl StreamingParser {
                 }
                 crate::html::tokenizer::Token::Doctype(_) => {}
                 crate::html::tokenizer::Token::CloseTag { tag } => {
+                    // HTML §13.2.6.5: `</br>` and `</p>` in foreign content
+                    // pop the foreign elements and are reprocessed as HTML.
+                    if matches!(tag.as_str(), "br" | "p") { self.break_out_of_foreign_content(&mut mutations); }
+                    // In-body document end tags switch insertion modes, not
+                    // the open-element stack. Later body tokens resume at the
+                    // same insertion point (HTML 13.2.6.4.7/.17/.20).
+                    if self.body_started && !self.in_svg_foreign_content()
+                        && matches!(tag.as_str(), "body" | "html")
+                    { continue; }
                     if tag == "head" {
                         self.head_closed = true;
                     }
@@ -546,9 +685,18 @@ impl StreamingParser {
                     attrs,
                     self_closing,
                 } => {
+                    // HTML §13.2.6.5: an HTML-only start tag in foreign
+                    // content pops the foreign elements and is reprocessed
+                    // as HTML (`<svg><b>` puts the `b` beside the svg).
+                    if self.in_svg_foreign_content() && super::tokenizer::breaks_out_of_foreign_content(
+                        &tag.to_ascii_lowercase(), |attr| attrs.contains_key(attr))
+                    {
+                        self.break_out_of_foreign_content(&mut mutations);
+                    }
                     let in_svg = tag == "svg" || self.in_svg_foreign_content();
                     // The HTML image alias does not apply to SVG foreign content.
                     let tag = if !in_svg && tag == "image" { "img".to_owned() } else { tag };
+                    if !in_svg && self.body_started && tag == "head" { continue; }
                     // HTML foreign-content insertion acknowledges the slash only in SVG.
                     let self_closing = if in_svg {
                         self_closing_syntax
@@ -557,12 +705,13 @@ impl StreamingParser {
                     };
                     if tag == "style" && !self_closing {
                         self.style_media = attrs.get("media").cloned().unwrap_or_default();
-                        if self
-                            .stack
-                            .last()
-                            .is_some_and(|open| matches!(open.tag.as_str(), "template" | "noscript"))
-                        {
-                            self.style_document_node = self.stack.last().is_some_and(|open| open.tag == "noscript");
+                        // Parser scripts can observe both the Style node
+                        // and the sheet with that owner before parsing resumes.
+                        let in_noscript = self.stack.last().is_some_and(|open| open.tag == "noscript");
+                        let in_template = self.stack.iter().any(|open| !open.in_svg && open.tag == "template");
+                        let retain_owner = stop_at_html_script && !in_svg && !in_template;
+                        if retain_owner || in_noscript || in_template {
+                            self.style_document_node = retain_owner || in_noscript;
                             let parent_path = self.current_parent_path();
                             let child_index = self.next_child_index();
                             let mut element_path = parent_path.clone();
@@ -620,7 +769,11 @@ impl StreamingParser {
                         continue;
                     }
 
-                    self.discover_resources(&tag, &attrs, &mut mutations);
+                    // Template contents are inert (HTML §4.12.3): nothing in
+                    // them loads, applies or sets the document base.
+                    if !self.stack.iter().any(|open| !open.in_svg && open.tag == "template") {
+                        self.discover_resources(&tag, &attrs, &mut mutations);
+                    }
 
                     if tag.eq_ignore_ascii_case("body") {
                         if self.body_started {
@@ -674,6 +827,9 @@ impl StreamingParser {
                     self.bump_child_count();
 
                     let is_void = self_closing || (!in_svg && is_html_void_element(&tag));
+                    if !is_void && !in_svg && matches!(tag.as_str(), "pre" | "listing" | "textarea") {
+                        self.leading_line_feed = LeadingLineFeed::AfterStartTag;
+                    }
                     if !is_void {
                         self.stack.push(OpenElement {
                             tag: tag.clone(),
@@ -683,10 +839,19 @@ impl StreamingParser {
                             last_child_is_text: false,
                         });
                         if tag == "script" {
+                            // Raw text whose content is the element's Text
+                            // child (HTML §13.2.6.4.4), as for the others.
                             self.in_script = true;
-                        } else if tag == "noframes" {
-                            self.in_noframes = true;
-                            self.noframes_buffer.clear();
+                            self.raw_element = Some(("script", super::tokenizer::ContentModel::RawText));
+                            self.raw_buffer.clear();
+                        } else if !in_svg && let Some(model) = super::tokenizer::html_content_model(&tag) {
+                            // style and title are handled above.
+                            let name = match tag.as_str() {
+                                "textarea" => "textarea", "xmp" => "xmp", "iframe" => "iframe",
+                                "noembed" => "noembed", "noframes" => "noframes", _ => "plaintext",
+                            };
+                            self.raw_element = Some((name, model));
+                            self.raw_buffer.clear();
                         }
                     }
                 }
@@ -694,9 +859,22 @@ impl StreamingParser {
         }
 
         let consumed = buffer.len() - buf.len();
-        buffer.drain(..consumed);
+        self.buffer_start = if script_path.is_some() {
+            consumed
+        } else {
+            buffer.drain(..consumed);
+            0
+        };
         self.buffer = buffer;
-        mutations
+        (mutations, script_path)
+    }
+
+    /// Pops the open foreign (SVG) elements down to an HTML element or an
+    /// HTML integration point (HTML §13.2.6.5, "in foreign content").
+    fn break_out_of_foreign_content(&mut self, mutations: &mut Vec<DomMutation>) {
+        if !self.in_svg_foreign_content() { return; }
+        while self.in_svg_foreign_content() { self.stack.pop(); }
+        mutations.push(DomMutation::CloseElement);
     }
 
     fn in_svg_foreign_content(&self) -> bool {
@@ -751,13 +929,22 @@ impl StreamingParser {
             return;
         }
 
-        if text.trim().is_empty() && self.is_structural_whitespace_context() {
+        if text.trim_matches(['\t', '\n', '\u{c}', '\r', ' ']).is_empty() && self.is_structural_whitespace_context() {
             return;
         }
 
-        if self.in_document_or_html() {
+        // Text kept as written (HTML §13.2.6), except that before the body
+        // exists its leading white space is not body content: "before
+        // head" / "after head" ignore it or give it to `<html>`.
+        let text = if self.in_document_or_html() {
             self.ensure_body_open(mutations);
-        }
+            match text.trim_start_matches(['\t', '\n', '\u{c}', '\r', ' ']) {
+                content if content.len() == text.len() => text,
+                content => content.to_string(),
+            }
+        } else {
+            text
+        };
 
         self.emit_text_mutation(mutations, text);
     }
@@ -790,26 +977,56 @@ impl StreamingParser {
 
     fn html_table_context(&self) -> Option<usize> {
         let table = self.stack.iter().rposition(|open| open.tag == "table" && !open.in_svg)?;
+        // Kept: a `template` on the stack of open elements is a table-scope
+        // boundary (parsing §13.2.4.2), a parser rule, not a content one.
         (!self.stack[table + 1..].iter().any(|open| open.in_svg || open.tag == "template"))
             .then_some(table)
     }
 
+    /// The open element that new elements and comments attach to: the current
+    /// node, or, past Blink's parser depth cap, the element at depth 512.
+    ///
+    /// Chrome interop, beyond the HTML spec: Blink's `HTMLConstructionSite::
+    /// AttachLater` checks `open_elements_.StackDepth() >
+    /// kMaximumHTMLParserDOMTreeDepth` (512) and, when it is exceeded, inserts
+    /// the node into the current node's PARENT instead. Every node opened that
+    /// deep therefore lands in the depth-512 element as a sibling of the one
+    /// before it, so the DOM never gets deeper than 513 and nothing is lost;
+    /// the stack of open elements is unchanged, so end tags match as usual.
+    /// Text is not reparented (it is not inserted through `AttachLater`).
+    /// `<html>` is depth 1, and it is always the root (path `[]`) even when
+    /// the source never opened it, so it may be missing from `stack`.
+    fn attach_index(&self) -> Option<usize> {
+        let html_open = self.stack.first().is_some_and(|open| open.tag.eq_ignore_ascii_case("html"));
+        let depth = self.stack.len() + usize::from(!html_open);
+        if depth > crate::html::MAX_PARSER_DOM_DEPTH {
+            // Stack index of the element at depth 512.
+            Some(crate::html::MAX_PARSER_DOM_DEPTH - 1 - usize::from(!html_open))
+        } else {
+            self.stack.len().checked_sub(1)
+        }
+    }
+
+    /// Text always goes into the current node, whatever the depth.
+    fn text_parent_path(&self) -> Vec<usize> {
+        self.stack.last().map(|open| open.path.clone()).unwrap_or_default()
+    }
+
     fn current_parent_path(&self) -> Vec<usize> {
-        self.stack
-            .last()
-            .map(|open| open.path.clone())
+        self.attach_index()
+            .map(|at| self.stack[at].path.clone())
             .unwrap_or_default()
     }
 
     fn next_child_index(&self) -> usize {
-        self.stack
-            .last()
-            .map(|open| open.child_count)
+        self.attach_index()
+            .map(|at| self.stack[at].child_count)
             .unwrap_or(self.root_child_count)
     }
 
     fn bump_child_count(&mut self) {
-        if let Some(open) = self.stack.last_mut() {
+        if let Some(at) = self.attach_index() {
+            let open = &mut self.stack[at];
             open.child_count += 1;
             open.last_child_is_text = false;
         } else {
@@ -821,7 +1038,7 @@ impl StreamingParser {
     fn discover_resources(&mut self, tag: &str, attrs: &AttrMap, mutations: &mut Vec<DomMutation>) {
         match tag {
             "base" if !self.base_href_seen
-                && !self.stack.iter().any(|open| open.in_svg || open.tag == "template") => {
+                && !self.stack.iter().any(|open| open.in_svg) => {
                 if let Some(href) = attrs.get("href") {
                     self.base_href_seen = true;
                     self.base_url = crate::html::head::resolve_document_base(href, &self.base_url);
@@ -1585,6 +1802,22 @@ mod tests {
         assert_eq!(child.1, parent.2, "wrong parent for {}", child.0);
     }
 
+    /// HTML §13.2.6.5: `<b>` in SVG content pops the svg elements and
+    /// lands beside the `<svg>`; inside `foreignObject` it stays, and a
+    /// `font` without `color`/`face`/`size` stays an SVG child.
+    #[test]
+    fn streaming_html_tags_break_out_of_svg() {
+        let html = "<div id='d'><svg id='s'><g id='g'><foreignObject id='fo'><span id='in'>i</span></foreignObject>\
+            <font id='f'>f</font><b id='b'>x</b><rect id='r'/></g></svg></div>";
+        let mut parser = StreamingParser::new("");
+        let mut mutations = parser.feed_str(html);
+        mutations.extend(parser.finish());
+        let elements = self_closing_element_paths(&mutations);
+        assert_self_closing_parent(&elements, "in", "fo");
+        assert_self_closing_parent(&elements, "f", "g");
+        assert_self_closing_parent(&elements, "b", "d");
+    }
+
     #[test]
     fn streaming_svg_self_closing_siblings_survive_every_chunk_boundary() {
         let html = "<svg id='s'><rect id='a'/><rect id='b'/><path id='p'/><text id='t'>T</text><g id='g'><animate id='anim'/><circle id='c'/><circle id='container'><animate id='child'/></circle></g></svg><p id='after'>after</p>";
@@ -2044,13 +2277,21 @@ mod tests {
                 .any(|m| matches!(m, DomMutation::InsertElement { tag, .. } if tag == "main")),
             "content after a script raw-text block should continue parsing normally"
         );
+        // The source is the script's Text child (HTML §13.2.6.4.4), never
+        // text of a rendered parent.
+        let script = mutations.iter().find_map(|m| match m {
+            DomMutation::InsertElement { tag, path, .. } if tag == "script" => Some(path.clone()),
+            _ => None,
+        }).expect("the script element");
         assert!(
-            !mutations.iter().any(|m| matches!(
+            mutations.iter().all(|m| !matches!(
                 m,
-                DomMutation::AppendText { text, .. } if text.contains("document.write")
+                DomMutation::AppendText { text, parent_path } if text.contains("document.write") && parent_path != &script
             )),
             "script raw text must not be emitted as visible DOM text"
         );
+        assert!(mutations.iter().any(|m| matches!(m, DomMutation::AppendText { text, parent_path }
+            if parent_path == &script && text == r#"if (x < y) { document.write("<body>bad</body>"); }"#)));
     }
 
     #[test]
@@ -2072,15 +2313,113 @@ mod tests {
     }
 
     #[test]
+    fn streaming_script_checkpoints_preserve_source_and_buffer_order() {
+        let mut parser = StreamingParser::new("");
+        let (early, checkpoint) = parser.feed_until_html_script(
+            "<!doctype html><script id=early>early = '<textarea>';</s",
+        );
+        assert!(checkpoint.is_none());
+        let early_script = early.iter().find_map(|mutation| match mutation {
+            DomMutation::InsertElement { tag, path, .. } if tag == "script" => Some(path),
+            _ => None,
+        }).unwrap();
+
+        let (closed, checkpoint) = parser.feed_until_html_script(
+            concat!(
+                "cript><main id=later>Later</main><svg><script>foreign</script></svg>",
+                "<script id=second>second();</script><script>unclosed",
+            ),
+        );
+        assert_eq!(checkpoint.as_ref(), Some(early_script));
+        assert!(matches!(
+            closed.as_slice(),
+            [DomMutation::AppendText { parent_path, text }, DomMutation::CloseElement]
+                if parent_path == early_script && text == "early = '<textarea>';"
+        ));
+        assert!(!parser.body_started);
+        assert!(parser.buffer_start > 0);
+
+        let (body, checkpoint) = parser.feed_until_html_script("");
+        let second = body.iter().find_map(|mutation| match mutation {
+            DomMutation::InsertElement { path, attributes, .. }
+                if attributes.get("id").is_some_and(|id| id == "second") => Some(path),
+            _ => None,
+        }).unwrap();
+        assert_eq!(checkpoint.as_ref(), Some(second));
+        assert!(body.iter().any(|mutation| matches!(
+            mutation, DomMutation::InsertElement { tag, .. } if tag == "body"
+        )));
+        assert!(body.iter().any(|mutation| matches!(
+            mutation, DomMutation::InsertElement { tag, .. } if tag == "main"
+        )));
+        assert!(matches!(body.last(), Some(DomMutation::CloseElement)));
+
+        let (unclosed, checkpoint) = parser.feed_until_html_script("");
+        assert!(checkpoint.is_none());
+        assert_eq!(parser.buffer_start, 0);
+        let unclosed = unclosed.iter().find_map(|mutation| match mutation {
+            DomMutation::InsertElement { tag, path, .. } if tag == "script" => Some(path),
+            _ => None,
+        }).unwrap();
+        assert!(parser.finish().iter().any(|mutation| matches!(
+            mutation, DomMutation::AppendText { parent_path, text }
+                if parent_path == unclosed && text == "unclosed"
+        )));
+    }
+
+    #[test]
+    fn streaming_script_checkpoint_implies_head_then_body_at_eof() {
+        let source = "<html>
+<meta charset=utf-8><style>body{color:green}</style><script>run();</script>";
+        let mut parser = StreamingParser::new("");
+        let (early, script) = parser.feed_until_html_script(source);
+        let script = script.unwrap();
+        let head = early.iter().find_map(|mutation| match mutation {
+            DomMutation::InsertElement { tag, path, .. } if tag == "head" => Some(path),
+            _ => None,
+        }).unwrap();
+        assert!(early.iter().any(|mutation| matches!(
+            mutation, DomMutation::InsertElement { tag, parent_path, path, .. }
+                if tag == "script" && parent_path == head && path == &script
+        )));
+        assert!(early.iter().any(|mutation| matches!(
+            mutation, DomMutation::AddStylesheet { css, .. } if css == "body{color:green}"
+        )));
+        assert!(!early.iter().any(|mutation| matches!(
+            mutation, DomMutation::InsertElement { tag, .. } if tag == "body"
+        )));
+
+        let (pending, checkpoint) = parser.feed_until_html_script("");
+        assert!(pending.is_empty());
+        assert!(checkpoint.is_none());
+        let eof = parser.finish();
+        assert!(eof.iter().any(|mutation| matches!(
+            mutation, DomMutation::InsertElement { tag, parent_path, .. }
+                if tag == "body" && parent_path.is_empty()
+        )));
+
+        let mut ordinary = StreamingParser::new("");
+        assert!(!ordinary.feed_str(source).iter().any(|mutation| matches!(
+            mutation, DomMutation::InsertElement { tag, .. } if tag == "head"
+        )));
+    }
+
+    #[test]
     fn streaming_script_body_can_be_split_without_leaking_visible_text() {
         let mut parser = StreamingParser::new("");
         let first = parser.feed_str(r#"<body><script>window.__INITIAL_DATA__ = {"title":"#);
         let second = parser.feed_str(r#"Hello"}</script><main>Visible</main>"#);
-
+        let script = first.iter().find_map(|m| match m {
+            DomMutation::InsertElement { tag, path, .. } if tag == "script" => Some(path.clone()),
+            _ => None,
+        }).expect("the script element");
+        // Only the script's own Text child carries the source, whole.
+        assert!(second.iter().any(|m| matches!(m, DomMutation::AppendText { text, parent_path }
+            if parent_path == &script && text == r#"window.__INITIAL_DATA__ = {"title":Hello"}"#)));
         assert!(
             first.iter().chain(second.iter()).all(|m| !matches!(
                 m,
-                DomMutation::AppendText { text, .. } if text.contains("__INITIAL_DATA__")
+                DomMutation::AppendText { text, parent_path } if text.contains("__INITIAL_DATA__") && parent_path != &script
             )),
             "streamed script chunks must stay non-rendering"
         );
@@ -2199,11 +2538,125 @@ mod tests {
         );
     }
 
+    /// Text the streamed `chunks` put inside the first `tag` element.
+    fn streamed_element_text(chunks: &[&str], tag: &str) -> String {
+        let mut parser = StreamingParser::new("");
+        let mut mutations = Vec::new();
+        for chunk in chunks { mutations.extend(parser.feed_str(chunk)); }
+        mutations.extend(parser.finish());
+        let path = mutations.iter().find_map(|mutation| match mutation {
+            DomMutation::InsertElement { tag: inserted, path, .. } if inserted == tag => Some(path.clone()),
+            _ => None,
+        }).expect("element inserted");
+        mutations.iter().filter_map(|mutation| match mutation {
+            DomMutation::AppendText { parent_path, text }
+                | DomMutation::AppendTextContinuation { parent_path, text } if *parent_path == path => Some(text.as_str()),
+            _ => None,
+        }).collect()
+    }
+
+    /// HTML §13.2.6.4.7: the line feed right after a `pre`, `listing` or
+    /// `textarea` start tag is ignored, once, as the buffered parser does;
+    /// CR LF and a lone CR stand for that LF (input preprocessing).
+    #[test]
+    fn streaming_drops_the_line_feed_after_pre_listing_and_textarea() {
+        for tag in ["pre", "listing", "textarea"] {
+            for (newline, kept) in [("\n", "a\nb"), ("\r\n", "a\nb"), ("\r", "a\nb")] {
+                let html = format!("<body><{tag}>{newline}a\nb</{tag}>");
+                assert_eq!(streamed_element_text(&[&html], tag), kept, "{tag} {newline:?}");
+            }
+            // Only one LF goes; a second one is content.
+            assert_eq!(streamed_element_text(&[&format!("<{tag}>\n\nx</{tag}>")], tag), "\nx", "{tag}");
+            // Not after other content.
+            assert_eq!(streamed_element_text(&[&format!("<{tag}>x\ny</{tag}>")], tag), "x\ny", "{tag}");
+        }
+        assert_eq!(streamed_element_text(&["<pre><b>x</b>\ny</pre>"], "pre"), "\ny");
+        assert_eq!(streamed_element_text(&["<div>\nx</div>"], "div"), "\nx");
+    }
+
+    /// Text reaches the tree as written (HTML §13.2.6); only the white space
+    /// before the body starts is not body content.
+    #[test]
+    fn streaming_keeps_body_text_as_written() {
+        let html = "<!doctype html>\n  lead\n  text<b>x</b>\n  <i>y</i>\t\n";
+        assert_eq!(streamed_element_text(&[html], "body"), "lead\n  text\n  \t\n");
+        assert_eq!(streamed_element_text(&["<!doctype html>\n ", " \n lead<b>x</b>"], "body"), "lead");
+        assert_eq!(streamed_element_text(&["<b>x</b>\u{a0}<i>y</i>"], "body"), "\u{a0}");
+    }
+
+    /// The LF arriving in the next chunk (or split from its CR) is still the
+    /// token right after the start tag.
+    #[test]
+    fn streaming_drops_the_pre_line_feed_across_chunk_boundaries() {
+        for chunks in [&["<body><pre>", "\nab</pre>"][..], &["<body><pre>\n", "ab</pre>"],
+            &["<body><pre>\r", "\nab</pre>"], &["<body><pre>", "\r\nab</pre>"],
+            &["<body><pre>", "\n", "ab</pre>"], &["<body><pre", ">\nab</pre>"]] {
+            assert_eq!(streamed_element_text(chunks, "pre"), "ab", "{chunks:?}");
+        }
+        // A CR LF split across chunks is one newline, not two.
+        assert_eq!(streamed_element_text(&["<pre>\r", "\n\nab</pre>"], "pre"), "\nab");
+        // After a split pair the window is closed.
+        assert_eq!(streamed_element_text(&["<pre>a", "\nb</pre>"], "pre"), "a\nb");
+        assert_eq!(streamed_element_text(&["<textarea>", "\nv</textarea>"], "textarea"), "v");
+    }
+
+    /// HTML §13.2.3.5: CR LF and lone CR reach the tree as one LF, in text
+    /// and attribute values, also when a CR LF pair is split across chunks.
+    #[test]
+    fn streaming_normalizes_newlines_across_chunks() {
+        assert_eq!(streamed_element_text(&["<div>a\r\nb\rc</div>"], "div"), "a\nb\nc");
+        assert_eq!(streamed_element_text(&["<div>a\r", "\nb</div>"], "div"), "a\nb");
+        assert_eq!(streamed_element_text(&["<div>a\r", "", "\nb</div>"], "div"), "a\nb");
+        assert_eq!(streamed_element_text(&["<div>a\r", "\n\nb</div>"], "div"), "a\n\nb");
+        assert_eq!(streamed_element_text(&["<div>a\r", "b</div>"], "div"), "a\nb");
+        let mut parser = StreamingParser::new("");
+        let mutations = parser.feed_owned("<p title='x\r\ny'>".into());
+        assert!(mutations.iter().any(|mutation| matches!(mutation,
+            DomMutation::InsertElement { attributes, .. } if attributes.get("title").map(String::as_str) == Some("x\ny"))));
+    }
+
+    /// HTML §13.2.5.2: `<textarea>` content is RCDATA: markup inside is
+    /// text, character references decode, and the end tag may be split
+    /// across chunks; the leading LF still goes.
+    #[test]
+    fn streaming_textarea_is_rcdata() {
+        assert_eq!(streamed_element_text(&["<textarea><b>x</b> &amp; y</textarea>"], "textarea"), "<b>x</b> & y");
+        assert_eq!(streamed_element_text(&["<textarea>\n<p>a", "</p></text", "area><p>after"], "textarea"), "<p>a</p>");
+        assert_eq!(streamed_element_text(&["<textarea>", "\nv"], "textarea"), "v", "unclosed at EOF");
+        let mut parser = StreamingParser::new("");
+        let mut mutations = parser.feed_str("<textarea><i>t</i></textarea><i>after</i>");
+        mutations.extend(parser.finish());
+        let italics = mutations.iter().filter(|mutation|
+            matches!(mutation, DomMutation::InsertElement { tag, .. } if tag == "i")).count();
+        assert_eq!(italics, 1, "only the <i> after the textarea is an element");
+    }
+
+    /// HTML §13.2.6.4.7: `xmp`, `iframe`, `noembed` and `noframes` hold
+    /// RAWTEXT (no markup, no character references); `plaintext` turns
+    /// everything to the end of the input into text. Same table as the
+    /// buffered tokenizer (`tokenizer::html_content_model`).
+    #[test]
+    fn streaming_raw_text_and_plaintext_content_models() {
+        for tag in ["xmp", "iframe", "noembed", "noframes"] {
+            assert_eq!(streamed_element_text(&[&format!("<body><{tag}><b>x</b>&amp;</{tag}>")], tag), "<b>x</b>&amp;", "{tag}");
+            assert_eq!(streamed_element_text(&[&format!("<body><{tag}><i>a"), &format!("</i></{tag}")[..5], &format!("</i></{tag}>")[5..]], tag),
+                "<i>a</i>", "{tag} split close");
+        }
+        assert_eq!(streamed_element_text(&["<body><xmp>\nx</xmp>"], "xmp"), "\nx", "no LF drop for xmp");
+        assert_eq!(streamed_element_text(&["<body><plaintext><b>x", "</plaintext>&amp;</body>"], "plaintext"),
+            "<b>x</plaintext>&amp;</body>");
+        let mut parser = StreamingParser::new("");
+        let mut mutations = parser.feed_str("<body><xmp><i>t</i></xmp><i>after</i>");
+        mutations.extend(parser.finish());
+        assert_eq!(mutations.iter().filter(|mutation|
+            matches!(mutation, DomMutation::InsertElement { tag, .. } if tag == "i")).count(), 1);
+    }
+
     #[test]
     fn streaming_finish() {
         let mut parser = StreamingParser::new("");
         parser.feed_str("<p>Partial");
-        let final_m = parser.finish();
+        parser.finish();
         assert!(parser.is_finished());
     }
 }

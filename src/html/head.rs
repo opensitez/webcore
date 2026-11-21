@@ -101,6 +101,7 @@ fn parse_head_noscript(parser: &mut HtmlParser, attrs: crate::dom::attrs::AttrMa
             node.text = content;
             node.parser_suppressed = true;
             apply_property(std::sync::Arc::make_mut(&mut node.style), "display", "none");
+            super::tokenizer::raw_text_into_child(&mut node, || parser.new_box("#text"));
             parser.head_children.push(node);
             return;
         }
@@ -176,6 +177,9 @@ pub(crate) fn handle_head_tag(
             if let Some(callback) = parser.on_script.as_mut() {
                 callback(tag, &attrs, &content);
             }
+            // The script element stays in the head (HTML §13.2.6.4.4).
+            // Its default display comes from the UA stylesheet.
+            parser.push_head_node(tag, attrs, content);
         }
         "basefont" | "bgsound" => parser.push_head_node(tag, attrs, String::new()),
         "noframes" => {
@@ -201,8 +205,7 @@ pub(crate) fn handle_head_tag(
             parser.fire_hook(tag, &attrs);
             let text = parser.collect_raw_text_until("title");
             parser.title = text.trim().to_string();
-            let title = parser.title.clone();
-            parser.push_head_node("title", attrs, title);
+            parser.push_head_node("title", attrs, text);
         }
         "link" => {
             let rel = attrs.get("rel").map(|s| s.as_str()).unwrap_or("");
@@ -237,6 +240,12 @@ pub(crate) fn handle_head_tag(
         }
         "meta" => {
             parser.fire_hook(tag, &attrs);
+            if let (Some(equiv), Some(content)) = (attrs.get("http-equiv"), attrs.get("content"))
+                && equiv.eq_ignore_ascii_case("content-language")
+                && let Some(language) = crate::html::content_language_pragma(content)
+            {
+                parser.pragma_default_language = Some(language);
+            }
             if parser.meta_color_scheme.is_none() {
                 if let (Some(name), Some(content)) = (attrs.get("name"), attrs.get("content")) {
                     if name.trim().eq_ignore_ascii_case("color-scheme") {
@@ -272,6 +281,11 @@ pub(crate) fn handle_head_tag(
                 parser.parse_children_into("template", &mut children, &mut ol);
                 node.children = children;
             }
+            // `<head>` cannot host a shadow root, so this is always an
+            // ordinary template: its children are its content.
+            let siblings = std::mem::take(&mut parser.head_children);
+            parser.finish_element(&mut node, Some(("head", &crate::types::Namespace::Html, &siblings)));
+            parser.head_children = siblings;
             parser.head_children.push(node);
         }
         _ => return false,
@@ -295,7 +309,7 @@ pub(crate) fn resolve_document_base(href: &str, fallback: &str) -> String {
     fallback.to_string()
 }
 
-fn parse_meta_color_scheme(content: &str) -> Option<String> {
+pub(crate) fn parse_meta_color_scheme(content: &str) -> Option<String> {
     let tokens: Vec<String> = content
         .split_ascii_whitespace()
         .map(|token| token.to_ascii_lowercase())

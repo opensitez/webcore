@@ -10,6 +10,89 @@ fn element(tag: &str, attrs: &[(&str, &str)]) -> WebCore {
 }
 
 #[test]
+fn empty_image_selection_is_terminal_idempotent_and_allocation_free() {
+    for attrs in [vec![],vec![("src","")],vec![("src",""),("srcset","")],
+        vec![("srcset","invalid.png 0x")]] {
+        let mut image = element("img",&attrs);
+        assert!(resolve_img_source_for_device_pixel_ratio(&mut image,"https://example.test/page",800.0,600.0,1.0));
+        assert!(image.image_load_failed);
+        assert!(image.resolved_src.is_empty());
+        assert!(!image.native_image_needs_request());
+        assert!(image.native_image_complete());
+        assert_eq!(image.native_image_current_state(),crate::types::ImageRequestAvailability::Broken);
+        assert!(image.native_image_requests.is_none());
+        image.layout.layout_dirty = false;
+        image.layout.intrinsic_dirty = false;
+        image.layout.paint_dirty = false;
+        let style = image.style.clone();
+        assert!(!resolve_img_source_for_device_pixel_ratio(&mut image,"https://example.test/page",800.0,600.0,1.0));
+        assert!(!image.layout.layout_dirty && !image.layout.intrinsic_dirty && !image.layout.paint_dirty);
+        assert!(Arc::ptr_eq(&style,&image.style));
+    }
+}
+
+#[test]
+fn empty_image_selection_discards_current_request_and_recovers_for_a_new_source() {
+    let mut image = element("img",&[("src","old.png")]);
+    resolve_img_source_for_device_pixel_ratio(&mut image,"https://example.test/",800.0,600.0,1.0);
+    let pixels = Arc::new(vec![255;16]);
+    crate::images::set_decoded_image_on_node(&mut image,
+        DecodedImage::Raster(pixels.clone(),2,2));
+    assert!(image.begin_native_image_request("https://example.test/pending.png"));
+    image.attributes.insert("src","");
+    assert!(resolve_img_source_for_device_pixel_ratio(&mut image,"https://example.test/",800.0,600.0,1.0));
+    assert!(image.image_load_failed && image.image_data.is_none());
+    assert_eq!((image.image_width,image.image_height),(0,0));
+    assert_eq!(Arc::strong_count(&pixels),1);
+    assert!(image.native_image_requests.is_none());
+    image.attributes.insert("src","new.png");
+    assert!(resolve_img_source_for_device_pixel_ratio(&mut image,"https://example.test/",800.0,600.0,1.0));
+    assert!(!image.image_load_failed && image.native_image_needs_request());
+    assert_eq!(image.resolved_src,"https://example.test/new.png");
+}
+
+#[test]
+fn empty_image_fallback_does_not_override_srcset_or_picture_selection() {
+    let mut image = element("img",&[("src",""),("srcset","selected.png 1x")]);
+    assert!(resolve_img_source_for_device_pixel_ratio(&mut image,"https://example.test/",800.0,600.0,1.0));
+    assert_eq!(image.resolved_src,"https://example.test/selected.png");
+    assert!(!image.image_load_failed);
+    let mut picture = element("picture",&[]);
+    picture.children = vec![element("source",&[("srcset","picture.png 1x")]),
+        element("img",&[("src","")])];
+    reselect_image_sources_for_device_pixel_ratio(&mut picture,"https://example.test/",800.0,600.0,1.0);
+    assert_eq!(picture.children[1].resolved_src,"https://example.test/picture.png");
+    assert!(!picture.children[1].image_load_failed);
+}
+
+#[test]
+fn empty_image_selection_rejects_late_dimensions_and_pixels_for_aborted_request() {
+    let mut doc = crate::parse_html("<!doctype html><img id=image src=old.png alt=Alternative>");
+    let id = doc.get_element_by_id("image").unwrap();
+    let image = doc.find_webcore_mut(id).unwrap();
+    resolve_img_source_for_device_pixel_ratio(image,"https://example.test/",800.0,600.0,1.0);
+    image.attributes.insert("src","");
+    resolve_img_source_for_device_pixel_ratio(image,"https://example.test/",800.0,600.0,1.0);
+    let (tx,rx) = std::sync::mpsc::channel();
+    doc.pending_images = Some(rx);
+    tx.send(PendingImageResult::Dimensions {
+        node_id:id,path:Vec::new(),target:PendingImageTarget::Element,
+        url:"https://example.test/old.png".into(),width:2,height:2,
+    }).unwrap();
+    tx.send(PendingImageResult::Loaded {
+        node_id:id,path:Vec::new(),target:PendingImageTarget::Element,
+        url:"https://example.test/old.png".into(),
+        decoded:DecodedImage::Raster(Arc::new(vec![255;16]),2,2),
+    }).unwrap();
+    drop(tx);
+    assert!(!doc.poll_pending_images_detailed().loaded_any);
+    let image = doc.find_webcore(id).unwrap();
+    assert!(image.image_load_failed && image.image_data.is_none());
+    assert_eq!((image.image_width,image.image_height),(0,0));
+    assert!(image.resolved_src.is_empty() && image.native_image_complete());
+}
+
+#[test]
 fn eof_post_processing_nonrendering_script_tail_keeps_committed_tree() {
     let mut frame = crate::frame::EngineFrame::empty(320.0, 240.0);
     frame.start_streaming("https://example.test/");
@@ -53,8 +136,8 @@ fn eof_post_processing_controls_are_idempotent_but_report_real_changes() {
     assert!(finalize_streamed_tree(&mut root, ""));
     assert!(root.children[0].children[0].selectedness);
     assert!(!root.children[0].children[1].selectedness);
-    assert_eq!(root.children[0].children[0].style.display, Display::None);
-    assert_eq!(root.children[0].style.overflow_x, Overflow::Hidden);
+    assert_eq!(root.children[0].children[0].style.box_.display, Display::None);
+    assert_eq!(root.children[0].style.box_.overflow_x, Overflow::Hidden);
     assert_eq!(root.children[1].children[0].text, "Send");
     assert_eq!(crate::types::input_value(&root.children[2]), "60");
     let select_style = root.children[0].style.clone();
@@ -77,7 +160,7 @@ fn eof_post_processing_table_shadow_and_image_changes_are_not_lost() {
     let mut table = element("table", &[]);
     table.children.push(element("form", &[]));
     assert!(finalize_streamed_tree(&mut table, ""));
-    assert_eq!(table.children[0].style.display, Display::Contents);
+    assert_eq!(table.children[0].style.box_.display, Display::Contents);
     assert!(!finalize_streamed_tree(&mut table, ""));
 
     let mut host = element("div", &[]);
@@ -89,7 +172,9 @@ fn eof_post_processing_table_shadow_and_image_changes_are_not_lost() {
     assert!(finalize_streamed_tree(&mut host, ""));
     assert!(host.children.is_empty());
     let shadow = host.shadow_root.as_ref().unwrap();
-    assert_eq!(shadow.children.len(), 1);
+    // The `<style>` feeds the scoped sheet and stays a child (it is a
+    // sibling for `:nth-child()`), before the span.
+    assert_eq!(shadow.children.iter().map(|child| child.tag.as_str()).collect::<Vec<_>>(), ["style", "span"]);
     assert_eq!(shadow.document_stylesheets.len(), 1);
     let shadow_id = shadow.node_id;
     assert!(!finalize_streamed_tree(&mut host, ""));
