@@ -14,6 +14,10 @@ pub(crate) struct BackgroundGeometryInput {
     pub own_scroll: (f32, f32),
     /// Content overflow dimensions, excluding padding and border.
     pub content_overflow: (f32, f32),
+    /// Physical axes whose scroll origin is the right or bottom edge
+    /// (`WebCore::scroll_origin_reversed`): overflow there grows toward the
+    /// left or top, so a local background's overflow area does too.
+    pub reversed: (bool, bool),
     /// Hidden/auto/scroll owners, not overflow:visible or overflow:clip.
     pub scroll_container: bool,
     pub viewport: Rect,
@@ -48,7 +52,8 @@ fn area(boxes: (Rect, Rect, Rect), edge: BackgroundClip) -> Rect {
     match edge {
         BackgroundClip::ContentBox => boxes.0,
         BackgroundClip::PaddingBox => boxes.1,
-        BackgroundClip::BorderBox | BackgroundClip::Text => boxes.2,
+        BackgroundClip::BorderBox | BackgroundClip::Text | BackgroundClip::BorderArea
+            | BackgroundClip::BorderAreaText => boxes.2,
     }
 }
 
@@ -66,10 +71,14 @@ fn overflow_boxes(input: &BackgroundGeometryInput) -> (Rect, Rect, Rect) {
         + (border.right() - padding.right()).max(0.0);
     let border_height = (padding.y - border.y).max(0.0)
         + (border.bottom() - padding.bottom()).max(0.0);
+    // A reversed scroll origin overflows toward the left or top (WPT
+    // `local-attachment-rtl-scroll`): the far edge stays put instead.
+    let grow_x = if input.reversed.0 { width - content.w } else { 0.0 };
+    let grow_y = if input.reversed.1 { height - content.h } else { 0.0 };
     (
-        Rect::new(content.x, content.y, width, height),
-        Rect::new(padding.x, padding.y, width + padding_width, height + padding_height),
-        Rect::new(border.x, border.y, width + padding_width + border_width,
+        Rect::new(content.x - grow_x, content.y - grow_y, width, height),
+        Rect::new(padding.x - grow_x, padding.y - grow_y, width + padding_width, height + padding_height),
+        Rect::new(border.x - grow_x, border.y - grow_y, width + padding_width + border_width,
             height + padding_height + border_height),
     )
 }
@@ -122,6 +131,7 @@ mod tests {
             ancestor_offset: (7.0, 11.0),
             own_scroll: (9.0, 13.0),
             content_overflow: (300.0, 160.0),
+            reversed: (false, false),
             scroll_container: true,
             viewport: Rect::new(0.0, 0.0, 640.0, 480.0),
             attachment: BackgroundAttachment::Scroll,
@@ -264,5 +274,22 @@ mod tests {
         assert_eq!(actual.origin, Rect::new(99.625, 198.75, 330.0, 200.0));
         assert_eq!(actual.stationary_scrollport, Some(Rect::new(99.75, 199.5, 130.0, 90.0)));
         assert_eq!(resolve_background_geometry(source), actual);
+    }
+
+    /// An RTL scroller's overflow lies left of its content box and its
+    /// `scrollLeft` runs over [-overflow, 0]: at 0 the local background shows
+    /// its right end, at the minimum its left end.
+    #[test]
+    fn reversed_scroll_origin_grows_the_local_overflow_area_backwards() {
+        let source = BackgroundGeometryInput {
+            attachment: BackgroundAttachment::Local, reversed: (true, false),
+            own_scroll: (0.0, 0.0), ancestor_offset: (0.0, 0.0), ..input()
+        };
+        let at_origin = resolve_background_geometry(source);
+        // Padding box 130 wide, overflow 300 + 30 padding: 200 extra to the left.
+        assert_eq!(at_origin.origin, Rect::new(-100.0, 200.0, 330.0, 90.0 + 110.0));
+        let scrolled = resolve_background_geometry(BackgroundGeometryInput { own_scroll: (-200.0, 0.0), ..source });
+        assert_eq!(scrolled.origin.x, 100.0);
+        assert_eq!(scrolled.origin.right(), 430.0);
     }
 }

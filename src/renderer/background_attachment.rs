@@ -353,7 +353,7 @@ mod tests {
             angle: 90.0, direction: GradientDirection::Angle(90.0),
             radial_center_x: 0.0, radial_center_y: 0.0,
             radial_radius_x: 0.0, radial_radius_y: 0.0,
-            stops: vec![(Color::rgb(255, 0, 0), 0.0), (Color::rgb(0, 0, 255), 1.0)],
+            stops: vec![(Color::rgb(255, 0, 0), 0.0), (Color::rgb(0, 0, 255), 1.0)], layers: None,
         };
         let anchor = Positions::capture(&command);
         for (x, y) in [(3.25, 7.5), (11.125, 31.75), (3.25, 7.5), (0.0, 0.0)] {
@@ -583,7 +583,7 @@ mod tests {
             angle: 90.0, direction: GradientDirection::Angle(90.0),
             radial_center_x: 0.0, radial_center_y: 0.0,
             radial_radius_x: 0.0, radial_radius_y: 0.0,
-            stops: vec![(Color::rgb(255, 0, 0), 0.0), (Color::rgb(0, 0, 255), 1.0)],
+            stops: vec![(Color::rgb(255, 0, 0), 0.0), (Color::rgb(0, 0, 255), 1.0)], layers: None,
         }, text, PaintCmd::PopTextGradient];
         let mut renderer = renderer(&doc, list);
         let scale = 1.5;

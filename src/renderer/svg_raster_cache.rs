@@ -16,6 +16,8 @@ thread_local! {
     static SVG_RASTER_HASH_VISITS: std::cell::Cell<[usize; 2]> = const { std::cell::Cell::new([0; 2]) };
     // [hit promotions, compactions, compaction entries examined, queue growths].
     static SVG_RASTER_LRU_WORK: std::cell::Cell<[usize; 4]> = const { std::cell::Cell::new([0; 4]) };
+    // Inline roots painted (cache misses) by `rasterize_inline_overflowing`.
+    static SVG_INLINE_RASTERS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 #[derive(Clone, Hash, PartialEq, Eq)]
@@ -29,17 +31,19 @@ struct RasterKey {
     width: u32,
     height: u32,
     intrinsic: [u32; 2],
-    root_font_size: Option<u32>,
+    root_font_size: Option<[u32; 2]>,
     colors: [Option<[u8; 4]>; 3],
 }
 
 #[derive(Default)]
 struct RasterCache {
-    entries: HashMap<RasterKey, (Arc<Vec<u8>>, usize, u64, Option<MaskRasterGeometry>)>,
+    entries: HashMap<RasterKey, (Arc<Vec<u8>>, usize, u64, Option<MaskRasterGeometry>, SvgBlendRuns)>,
     order: VecDeque<(RasterKey, u64)>,
     bytes: usize,
     generation: u64,
 }
+
+pub(super) type SvgBlendRuns = Option<Arc<[crate::svg::paint::SvgBlendRun]>>;
 
 #[derive(Clone, Copy)]
 struct MaskRasterGeometry {
@@ -54,12 +58,17 @@ impl RasterCache {
     }
 
     fn get_with_rect(&mut self, key: &RasterKey) -> Option<(Arc<Vec<u8>>, Option<MaskRasterGeometry>)> {
-        let (image, _, entry_generation, rect) = self.entries.get_mut(key)?;
+        self.get_with_runs(key).map(|(image, rect, _)| (image, rect))
+    }
+
+    fn get_with_runs(&mut self, key: &RasterKey)
+        -> Option<(Arc<Vec<u8>>, Option<MaskRasterGeometry>, SvgBlendRuns)> {
+        let (image, _, entry_generation, rect, runs) = self.entries.get_mut(key)?;
         // A consecutive hit is already most recent. Authenticate the live
         // tail generation so stale queue records cannot bypass a promotion.
         if self.order.back().is_some_and(|(recent, generation)|
             recent == key && *generation == *entry_generation) {
-            return Some((Arc::clone(image), *rect));
+            return Some((Arc::clone(image), *rect, runs.clone()));
         }
         self.generation = self.generation.wrapping_add(1).max(1);
         *entry_generation = self.generation;
@@ -72,8 +81,9 @@ impl RasterCache {
         });
         let image = Arc::clone(image);
         let rect = *rect;
+        let runs = runs.clone();
         self.compact();
-        Some((image, rect))
+        Some((image, rect, runs))
     }
 
     fn insert(&mut self, key: RasterKey, image: Arc<Vec<u8>>) {
@@ -81,11 +91,17 @@ impl RasterCache {
     }
 
     fn insert_with_rect(&mut self, key: RasterKey, image: Arc<Vec<u8>>, rect: Option<MaskRasterGeometry>) {
-        let bytes = image.len();
+        self.insert_with_runs(key, image, rect, None);
+    }
+
+    fn insert_with_runs(&mut self, key: RasterKey, image: Arc<Vec<u8>>, rect: Option<MaskRasterGeometry>,
+        runs: SvgBlendRuns) {
+        let bytes = runs.iter().flat_map(|runs| runs.iter())
+            .fold(image.len(), |bytes, run| bytes.saturating_add(run.pixels.len()));
         if bytes > MAX_BYTES {
             return;
         }
-        if let Some((_, old_bytes, _, _)) = self.entries.remove(&key) {
+        if let Some((_, old_bytes, _, _, _)) = self.entries.remove(&key) {
             self.bytes = self.bytes.saturating_sub(old_bytes);
         }
         while self.bytes.saturating_add(bytes) > MAX_BYTES {
@@ -96,7 +112,7 @@ impl RasterCache {
                 .entries
                 .get(&old_key)
                 .is_some_and(|entry| entry.2 == generation)
-                && let Some((_, old_bytes, _, _)) = self.entries.remove(&old_key)
+                && let Some((_, old_bytes, _, _, _)) = self.entries.remove(&old_key)
             {
                 self.bytes = self.bytes.saturating_sub(old_bytes);
             }
@@ -104,7 +120,7 @@ impl RasterCache {
         self.generation = self.generation.wrapping_add(1).max(1);
         self.bytes += bytes;
         self.order.push_back((key.clone(), self.generation));
-        self.entries.insert(key, (image, bytes, self.generation, rect));
+        self.entries.insert(key, (image, bytes, self.generation, rect, runs));
         self.compact();
     }
 
@@ -130,6 +146,12 @@ fn color_bytes(color: Option<Color>) -> Option<[u8; 4]> {
 }
 
 fn hash_svg_node(node: &SvgNode, hash: &mut impl Hasher) -> bool {
+    hash_svg_node_facts(node, hash, &mut false)
+}
+
+/// [`hash_svg_node`], also noting whether an attribute uses a viewport unit
+/// (`transform_uses_viewport_units`), from the same walk the key already takes.
+fn hash_svg_node_facts(node: &SvgNode, hash: &mut impl Hasher, viewport_units: &mut bool) -> bool {
     #[cfg(test)]
     SVG_RASTER_HASH_VISITS.with(|visits| { let mut n = visits.get(); n[1] += 1; visits.set(n); });
     std::mem::discriminant(&node.kind).hash(hash);
@@ -144,6 +166,7 @@ fn hash_svg_node(node: &SvgNode, hash: &mut impl Hasher) -> bool {
         attr.namespace.hash(hash);
         attr.name.hash(hash);
         attr.value.hash(hash);
+        *viewport_units = *viewport_units || mentions_viewport_unit(&attr.value);
     }
     let mut static_content = node.animation.is_none();
     if node.text.contains("animation:") || node.text.contains("transition:") {
@@ -155,7 +178,7 @@ fn hash_svg_node(node: &SvgNode, hash: &mut impl Hasher) -> bool {
         }
     }
     for child in &node.children {
-        static_content &= hash_svg_node(child, hash);
+        static_content &= hash_svg_node_facts(child, hash, viewport_units);
     }
     static_content
 }
@@ -203,7 +226,7 @@ fn hash_length(length: &crate::types::CssLength, hash: &mut impl Hasher) {
             }
         }
         CssLength::FitContentArg(value) => hash_length(value, hash),
-        CssLength::CalcExpr(_) => {
+        CssLength::CalcExpr(_) | CssLength::Anchor(_) | CssLength::CalcSize(_) => {
             write!(&mut HashWriter(hash), "{length:?}").expect("hashing SVG length cannot fail");
         }
         CssLength::Auto
@@ -278,7 +301,9 @@ impl<T> ArcDigestCache<T> {
 #[derive(Default)]
 struct SvgDigestCache {
     styles: ArcDigestCache<ComputedStyle>,
-    props: ArcDigestCache<HashMap<String, String>>,
+    props: ArcDigestCache<crate::types::var_map::VarMap>,
+    /// 1 when the style's `transform`/`translate` uses a viewport unit.
+    viewport_transforms: ArcDigestCache<ComputedStyle>,
 }
 
 impl SvgDigestCache {
@@ -346,17 +371,25 @@ fn style_fingerprint(style: &ComputedStyle, props_hash: u64) -> u64 {
     let rare = style.rare();
     let mut hash = DefaultHasher::new();
     hash_typed_svg_paint(style, &mut hash);
-    style.visibility.hash(&mut hash);
-    color_bytes(Some(style.color)).hash(&mut hash);
+    style.text.visibility.hash(&mut hash);
+    // The outer `<svg>`'s zoom scales its user space (`svg::paint`).
+    crate::css::zoom::effective(style).to_bits().hash(&mut hash);
+    color_bytes(Some(style.text.color)).hash(&mut hash);
     color_bytes(style.svg_fill).hash(&mut hash);
-    style.rare().image_rendering.as_css_str().hash(&mut hash);
+    rare.image_rendering.as_css_str().hash(&mut hash);
+    rare.image_orientation_none.hash(&mut hash);
     rare.svg_fill_paint.hash(&mut hash);
     color_bytes(style.svg_stroke).hash(&mut hash);
     rare.svg_stroke_paint.hash(&mut hash);
     color_bytes(Some(rare.svg_flood_color)).hash(&mut hash);
     rare.svg_flood_opacity.to_bits().hash(&mut hash);
+    color_bytes(Some(rare.svg_stop_color)).hash(&mut hash);
+    rare.svg_stop_opacity.to_bits().hash(&mut hash);
     rare.svg_filter_color_interpolation.as_css().hash(&mut hash);
+    rare.svg_color_interpolation.as_css().hash(&mut hash);
     rare.svg_mask_type.as_css_str().hash(&mut hash);
+    // Cascaded `filter` on projected content (its `currentcolor` resolved).
+    rare.filter.hash(&mut hash);
     rare.specified_svg_paint_props.hash(&mut hash);
     rare.svg_stroke_width.is_some().hash(&mut hash);
     if let Some(width) = &rare.svg_stroke_width {
@@ -373,44 +406,142 @@ fn style_fingerprint(style: &ComputedStyle, props_hash: u64) -> u64 {
     if let Some(offset) = &rare.svg_stroke_dashoffset {
         hash_length(offset, &mut hash);
     }
-    style.font_family.hash(&mut hash);
+    style.font.font_family.hash(&mut hash);
     style.font_synthesis().hash(&mut hash);
-    hash_length(&style.font_size, &mut hash);
+    crate::fonts::variant_feature_key(style).hash(&mut hash);
+    rare.font_feature_settings.hash(&mut hash);
+    hash_length(&style.font.font_size, &mut hash);
     std::mem::discriminant(&style.used_font_weight()).hash(&mut hash);
     style.used_font_weight().value().hash(&mut hash);
-    std::mem::discriminant(&style.font_style).hash(&mut hash);
-    hash_length(&style.letter_spacing, &mut hash);
-    hash_length(&style.word_spacing, &mut hash);
-    std::mem::discriminant(&style.text_align).hash(&mut hash);
-    std::mem::discriminant(&style.direction).hash(&mut hash);
-    style.opacity.to_bits().hash(&mut hash);
-    std::mem::discriminant(&style.overflow_x).hash(&mut hash);
-    std::mem::discriminant(&style.overflow_y).hash(&mut hash);
+    std::mem::discriminant(&style.font.font_style).hash(&mut hash);
+    hash_length(&style.font.letter_spacing, &mut hash);
+    hash_length(&style.font.word_spacing, &mut hash);
+    style.text.white_space.collapse.hash(&mut hash);
+    let whitespace_mask = crate::css::property_defs::inherited_property_mask(
+        crate::css::properties::PropertyId::WhiteSpaceCollapse);
+    (style.local_inherited_properties & whitespace_mask).hash(&mut hash);
+    // The typed stroke geometry and `fill-rule` the painter reads
+    // (`apply_dom_computed_style`).
+    for id in [crate::css::properties::PropertyId::StrokeLinejoin, crate::css::properties::PropertyId::StrokeLinecap,
+        crate::css::properties::PropertyId::StrokeMiterlimit, crate::css::properties::PropertyId::FillRule]
+    {
+        let value = crate::css::fill_stroke::value(style, id);
+        write!(&mut HashWriter(&mut hash), "{value:?}").expect("hashing SVG stroke geometry cannot fail");
+    }
+    // CSS mask layers on projected elements (`css_mask_layers_for_node`).
+    write!(&mut HashWriter(&mut hash), "{:?}{:?}{:?}{:?}{:?}{:?}{:?}{:?}{:?}{:?}", rare.mask_image_url,
+        rare.mask_gradient, rare.additional_mask_images, rare.mask_origin, rare.mask_clip, rare.mask_size,
+        rare.mask_position, rare.mask_repeat, rare.mask_mode, rare.mask_composite)
+        .expect("hashing mask layers cannot fail");
+    // The rest of `svg::paint::DOM_PAINT_PROPERTIES` (the completeness test
+    // below enumerates them): the `css::svg_props` values, display, bidi,
+    // text transform, tab size, color scheme, lighting color, `clip-path`
+    // and the SVG geometry properties.
+    write!(&mut HashWriter(&mut hash), "{:?}{:?}", (rare.svg_clip_evenodd, &rare.paint_order, rare.svg_text_anchor,
+        rare.svg_dominant_baseline, &rare.svg_path, style.box_.display, style.box_.unicode_bidi,
+        style.text.text_transform), (style.text.text_transform_extra, &style.text.tab_size, &style.text.color_scheme,
+        color_bytes(Some(rare.svg_lighting_color)), &style.effects.clip_path, &style.box_.width, &style.box_.height,
+        &rare.svg_geometry)).expect("hashing SVG paint properties cannot fail");
+    // A `<use>`'s per-instance animation samples and styled shadow tree
+    // (`svg::paint`, `svg::instance`).
+    if let Some(instance) = rare.use_instance.as_deref() {
+        write!(&mut HashWriter(&mut hash), "{instance:?}").expect("hashing instance samples cannot fail");
+    }
+    // `text-shadow` on SVG text (`svg::paint`, css-text-decor-3 §4).
+    write!(&mut HashWriter(&mut hash), "{:?}", style.text_shadow).expect("hashing text shadows cannot fail");
+    // The `::first-letter` paint and used font properties of projected SVG text.
+    if let Some(letter) = style.first_letter_style.as_deref() {
+        (color_bytes(letter.svg_fill), color_bytes(letter.svg_stroke), letter.rare().specified_svg_paint_props)
+            .hash(&mut hash);
+        write!(&mut HashWriter(&mut hash), "{:?}", letter.rare().svg_stroke_width)
+            .expect("hashing first-letter paint cannot fail");
+        if crate::svg::paint::svg_first_letter_declares_font_size(letter) {
+            hash_length(&letter.font.font_size, &mut hash);
+        }
+        if crate::svg::paint::svg_first_letter_declares_font_family(letter) {
+            letter.font.font_family.hash(&mut hash);
+        }
+    }
+    // Vertical SVG text (`svg::paint::vertical_text_turn`).
+    std::mem::discriminant(&style.text.writing_mode).hash(&mut hash);
+    // css-ui-4 `outline` on SVG graphics elements (`svg::paint::paint_svg_outline`).
+    write!(&mut HashWriter(&mut hash), "{:?}{:?}{:?}{:?}{}{}", style.border.outline_style, style.border.outline_width,
+        style.border.outline_offset, color_bytes(Some(style.border.outline_color)), style.border.outline_auto,
+        style.border.outline_offset_inset).expect("hashing outlines cannot fail");
+    // compositing-1 blending and isolation of SVG elements.
+    crate::renderer::display_list_builder::blend_mode_to_u8(style.effects.mix_blend_mode).hash(&mut hash);
+    style.effects.isolation.hash(&mut hash);
+    std::mem::discriminant(&style.text.text_align).hash(&mut hash);
+    std::mem::discriminant(&style.text.direction).hash(&mut hash);
+    style.effects.opacity.to_bits().hash(&mut hash);
+    // CSS transforms on SVG children reach native rasterization.
+    for transform in [&style.effects.css_translate, &style.effects.css_rotate,
+        &style.effects.css_scale, &style.effects.css_transform] {
+        transform.ops.len().hash(&mut hash);
+        if !transform.ops.is_empty() { transform.computed_source().hash(&mut hash); }
+    }
+    style.effects.transform_box.hash(&mut hash);
+    style.effects.transform_none.hash(&mut hash);
+    rare.svg_non_scaling_stroke.hash(&mut hash);
+    if let Some(origin) = &rare.transform_origin {
+        write!(&mut HashWriter(&mut hash), "{origin:?}").expect("hashing a transform origin cannot fail");
+    }
+    std::mem::discriminant(&style.box_.overflow_x).hash(&mut hash);
+    std::mem::discriminant(&style.box_.overflow_y).hash(&mut hash);
     props_hash.hash(&mut hash);
     hash.finish()
 }
 
-fn dom_fingerprint(root: Option<&WebCore>) -> u64 {
-    DIGEST_CACHE.with(|cache| dom_fingerprint_with_digests(root, &mut cache.borrow_mut()))
+/// The DOM part of the key, and whether a CSS transform in the subtree uses
+/// a viewport unit (`transform_uses_viewport_units`), from one walk.
+fn dom_fingerprint_and_viewport_units(root: Option<&WebCore>) -> (u64, bool) {
+    DIGEST_CACHE.with(|cache| {
+        let cache = &mut *cache.borrow_mut();
+        let mut viewport_units = false;
+        let fingerprint = dom_fingerprint_facts(root, cache, &mut viewport_units);
+        (fingerprint, viewport_units)
+    })
 }
 
+fn dom_fingerprint(root: Option<&WebCore>) -> u64 {
+    dom_fingerprint_and_viewport_units(root).0
+}
+
+#[cfg(test)]
 fn dom_fingerprint_with_digests(root: Option<&WebCore>, cache: &mut SvgDigestCache) -> u64 {
+    dom_fingerprint_facts(root, cache, &mut false)
+}
+
+fn dom_fingerprint_facts(root: Option<&WebCore>, cache: &mut SvgDigestCache,
+    viewport_units: &mut bool) -> u64 {
     let mut hash = DefaultHasher::new();
     if let Some(root) = root {
         let mut stack = vec![root];
         let mut style_hashes = HashMap::new();
+        // Inside a `<use>` instance the painter reads which inherited
+        // properties an element declares (`svg::instance::instance_owns`); elsewhere only values
+        // count, so equal values keep equal keys without a `<use>`.
+        let mut ownership = DefaultHasher::new();
+        let mut has_use = false;
         while let Some(node) = stack.pop() {
+            has_use |= node.tag == "use";
+            // A decoded CSS mask image arriving changes the paint.
+            node.mask_images.is_some().hash(&mut hash);
+            node.style.local_inherited_properties.hash(&mut ownership);
             node.tag.hash(&mut hash);
             node.text.hash(&mut hash);
             // Keep per-traversal reuse even when a large SVG exceeds the cache cap.
             let style_ptr = Arc::as_ptr(&node.style) as usize;
             let style_hash = *style_hashes.entry(style_ptr).or_insert_with(|| {
+                *viewport_units = *viewport_units
+                    || cache.viewport_transforms.digest(&node.style, |style| u64::from(transform_uses_viewport_units(style))) != 0;
                 cache.style_digest(&node.style)
             });
             style_hash.hash(&mut hash);
             hash.write_u8(0xff);
             stack.extend(node.children.iter());
         }
+        if has_use { ownership.finish().hash(&mut hash); }
     }
     hash.finish()
 }
@@ -436,21 +567,22 @@ fn legacy_dom_fingerprint(root: Option<&WebCore>) -> u64 {
             let style = node.style.as_ref();
             let rare = style.rare();
             rare.image_rendering.as_css_str().hash(&mut hash);
+            rare.image_orientation_none.hash(&mut hash);
             rare.svg_mask_type.as_css_str().hash(&mut hash);
             write!(
                 &mut HashWriter(&mut hash),
                 "{:?}",
                 (
-                    style.visibility,
-                    style.color,
+                    style.text.visibility,
+                    style.text.color,
                     style.svg_fill,
                     &rare.svg_fill_paint,
                     style.svg_stroke,
                     &rare.svg_stroke_paint,
                     rare.specified_svg_paint_props,
                     &rare.svg_stroke_width,
-                    &style.font_family,
-                    &style.font_size,
+                    &style.font.font_family,
+                    &style.font.font_size,
                 )
             )
             .expect("hashing SVG paint style cannot fail");
@@ -459,14 +591,14 @@ fn legacy_dom_fingerprint(root: Option<&WebCore>) -> u64 {
                 "{:?}",
                 (
                     &style.used_font_weight(),
-                    &style.font_style,
-                    &style.letter_spacing,
-                    &style.word_spacing,
-                    &style.text_align,
-                    &style.direction,
-                    style.opacity,
-                    &style.overflow_x,
-                    &style.overflow_y,
+                    &style.font.font_style,
+                    &style.font.letter_spacing,
+                    &style.font.word_spacing,
+                    &style.text.text_align,
+                    &style.text.direction,
+                    style.effects.opacity,
+                    &style.box_.overflow_x,
+                    &style.box_.overflow_y,
                 )
             )
             .expect("hashing SVG paint style cannot fail");
@@ -493,7 +625,7 @@ pub(super) fn document_ids_fingerprint(ids: &HashMap<String, &SvgNode>) -> u64 {
     hash.finish()
 }
 
-fn props_fingerprint(props: &HashMap<String, String>) -> u64 {
+fn props_fingerprint(props: &crate::types::var_map::VarMap) -> u64 {
     let mut hash = DefaultHasher::new();
     let mut sorted: Vec<_> = props.iter().collect();
     sorted.sort_unstable_by(|a, b| a.0.cmp(b.0));
@@ -505,10 +637,26 @@ fn props_fingerprint(props: &HashMap<String, String>) -> u64 {
 }
 
 fn hash_svg_document(doc: &SvgDocument, hash: &mut impl Hasher) -> bool {
+    hash_svg_document_facts(doc, hash, &mut false)
+}
+
+fn hash_svg_document_facts(doc: &SvgDocument, hash: &mut impl Hasher, viewport_units: &mut bool) -> bool {
     #[cfg(test)]
     SVG_RASTER_HASH_VISITS.with(|visits| { let mut n = visits.get(); n[0] += 1; visits.set(n); });
     doc.image_document.hash(hash);
-    let mut static_tree = hash_svg_node(&doc.root, hash);
+    doc.image_fonts.is_some().hash(hash);
+    doc.quirks.hash(hash);
+    // The fragment selects `:target` rules and `<view>` boxes, so sprites of
+    // one document must not share a raster.
+    doc.target_id.hash(hash);
+    doc.current_view.map(|(x, y, s)| [x.to_bits(), y.to_bits(), s.to_bits()]).hash(hash);
+    // Wrapped `<text>` lines come from layout (fonts included), not the tree.
+    if !doc.text_lines.is_empty() {
+        let mut lines: Vec<_> = doc.text_lines.iter().collect();
+        lines.sort_unstable_by_key(|(id, _)| **id);
+        lines.hash(hash);
+    }
+    let mut static_tree = hash_svg_node_facts(&doc.root, hash, viewport_units);
     let mut images: Vec<_> = doc.external_images.iter().collect();
     images.sort_unstable_by(|a, b| a.0.cmp(b.0));
     for (source, resource) in images {
@@ -521,11 +669,19 @@ fn hash_svg_document(doc: &SvgDocument, hash: &mut impl Hasher) -> bool {
         source.hash(hash);
         static_tree &= hash_svg_document(external, hash);
     }
+    if let Some(documents) = doc.cors_gradient_documents.as_ref() {
+        let mut gradients: Vec<_> = documents.iter().collect();
+        gradients.sort_unstable_by(|a, b| a.0.cmp(b.0));
+        for (source, gradient) in gradients {
+            source.hash(hash);
+            static_tree &= hash_svg_document(gradient, hash);
+        }
+    }
     static_tree
 }
 
 fn props_fingerprint_with_provenance(
-    props: &HashMap<String, String>,
+    props: &crate::types::var_map::VarMap,
     dom_root: Option<&WebCore>,
 ) -> u64 {
     if let Some(root) = dom_root
@@ -539,35 +695,13 @@ fn props_fingerprint_with_provenance(
 }
 
 pub(super) fn font_fingerprint(fonts: Option<&cosmic_text::FontSystem>) -> u64 {
-    let Some(fonts) = fonts else { return 0 };
-    let mut hash = DefaultHasher::new();
-    (fonts.db() as *const fontdb::Database as usize).hash(&mut hash);
-    // Include face metadata and immutable source identity, not only face count:
-    // @font-face aliases and equal-sized databases must not retain fallback rasters.
-    for face in fonts.db().faces() {
-        face.id.hash(&mut hash);
-        face.index.hash(&mut hash);
-        for (name, language) in &face.families {
-            name.hash(&mut hash);
-            (*language as u16).hash(&mut hash);
-        }
-        face.post_script_name.hash(&mut hash);
-        face.weight.0.hash(&mut hash);
-        face.style.hash(&mut hash);
-        face.stretch.hash(&mut hash);
-        face.monospaced.hash(&mut hash);
-        match &face.source {
-            fontdb::Source::Binary(data) => {
-                (Arc::as_ptr(data) as *const () as usize).hash(&mut hash);
-            }
-            fontdb::Source::File(path) => path.hash(&mut hash),
-            fontdb::Source::SharedFile(path, data) => {
-                path.hash(&mut hash);
-                (Arc::as_ptr(data) as *const () as usize).hash(&mut hash);
-            }
-        }
-    }
-    hash.finish()
+    // Face metadata and immutable source identity, not only face count:
+    // @font-face aliases and equal-sized databases must not retain fallback
+    // rasters. The shared signature covers both and is memoized per database.
+    // Text hidden by a font-display block period must re-raster when the
+    // period ends even if no face has loaded.
+    fonts.map_or(0, |fonts| webcanvas::fonts::font_resource_signature(fonts)
+        ^ crate::fonts::font_display::blocking_signature(fonts as *const _ as usize))
 }
 
 #[cfg(test)]
@@ -582,7 +716,7 @@ pub(super) fn rasterize(
     current_color: Color,
     fill: Option<Color>,
     stroke: Option<Color>,
-    props: &HashMap<String, String>,
+    props: &crate::types::var_map::VarMap,
     dom_root: Option<&WebCore>,
     document_ids: Option<&HashMap<String, &SvgNode>>,
     ids_fingerprint: u64,
@@ -608,6 +742,74 @@ pub(super) fn rasterize(
     )
 }
 
+/// Inputs that produced an animated inline SVG raster, other than the SVG
+/// document and its live animation sample, which are read from the node.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct AnimatedRasterInputs {
+    pub node_id: u32,
+    pub paint_context: Option<(f32, f32, f32, f32)>,
+    pub width: u32,
+    pub height: u32,
+    pub intrinsic: (f32, f32),
+    pub current_color: Color,
+    pub fill: Option<Color>,
+    pub stroke: Option<Color>,
+    pub root_font_size: Option<SvgRootFont>,
+    pub page_viewport: Option<(f32, f32)>,
+}
+
+/// The root element's font size (`rem`) and metrics (`rex`, `rch`, ...)
+/// an inline SVG's length attributes resolve against.
+pub(super) type SvgRootFont = (
+    crate::svg::paint::SvgRootFontSize, Option<crate::svg::paint::SvgRootFontMetrics>,
+);
+
+const MAX_ANIMATED_PROVENANCE: usize = 256;
+
+thread_local! {
+    /// Provenance of animated rasters recorded on this thread, keyed by payload
+    /// identity. A payload that left every display list is pruned.
+    static ANIMATED_PROVENANCE: RefCell<Vec<(std::sync::Weak<Vec<u8>>, AnimatedRasterInputs)>> =
+        const { RefCell::new(Vec::new()) };
+}
+
+pub(super) fn record_animated_raster(pixels: &Arc<Vec<u8>>, inputs: AnimatedRasterInputs) {
+    ANIMATED_PROVENANCE.with(|entries| {
+        let mut entries = entries.borrow_mut();
+        entries.retain(|(payload, _)| payload.strong_count() > 0);
+        if entries.len() >= MAX_ANIMATED_PROVENANCE { entries.remove(0); }
+        entries.push((Arc::downgrade(pixels), inputs));
+    });
+}
+
+pub(super) fn animated_raster_inputs(pixels: &Arc<Vec<u8>>) -> Option<AnimatedRasterInputs> {
+    let key = Arc::downgrade(pixels);
+    ANIMATED_PROVENANCE.with(|entries| entries.borrow().iter()
+        .find(|(payload, _)| payload.ptr_eq(&key)).map(|(_, inputs)| *inputs))
+}
+
+/// The `foreignObject` backdrop filters a raster holds, keyed by payload
+/// identity so a cache hit on any thread finds them; a payload that left the
+/// cache and every display list is pruned.
+static FOREIGN_OBJECT_BACKDROPS: Mutex<Vec<(std::sync::Weak<Vec<u8>>,
+    Arc<[crate::svg::paint::ForeignObjectBackdrop]>)>> = Mutex::new(Vec::new());
+
+fn record_foreign_object_backdrops(pixels: &Arc<Vec<u8>>, backdrops: Vec<crate::svg::paint::ForeignObjectBackdrop>) {
+    if let Ok(mut entries) = FOREIGN_OBJECT_BACKDROPS.lock() {
+        entries.retain(|(payload, _)| payload.strong_count() > 0);
+        if entries.len() >= MAX_ANIMATED_PROVENANCE { entries.remove(0); }
+        entries.push((Arc::downgrade(pixels), backdrops.into()));
+    }
+}
+
+/// The `foreignObject` backdrop filters recorded for `pixels`, in paint order.
+pub(super) fn foreign_object_backdrops(pixels: &Arc<Vec<u8>>)
+    -> Option<Arc<[crate::svg::paint::ForeignObjectBackdrop]>> {
+    let key = Arc::downgrade(pixels);
+    FOREIGN_OBJECT_BACKDROPS.lock().ok()?.iter()
+        .find(|(payload, _)| payload.ptr_eq(&key)).map(|(_, backdrops)| Arc::clone(backdrops))
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn rasterize_with_fonts(
     node_id: u32,
@@ -619,7 +821,7 @@ pub(super) fn rasterize_with_fonts(
     current_color: Color,
     fill: Option<Color>,
     stroke: Option<Color>,
-    props: &HashMap<String, String>,
+    props: &crate::types::var_map::VarMap,
     dom_root: Option<&WebCore>,
     document_ids: Option<&HashMap<String, &SvgNode>>,
     ids_fingerprint: u64,
@@ -627,12 +829,129 @@ pub(super) fn rasterize_with_fonts(
     fonts: Option<(u64, &mut cosmic_text::FontSystem)>,
     root_font_size: Option<f32>,
 ) -> Option<Arc<Vec<u8>>> {
+    rasterize_with_fonts_vp(node_id, paint_context, doc, width, height, intrinsic, current_color,
+        fill, stroke, props, dom_root, document_ids, ids_fingerprint, animated, fonts,
+        root_font_size.map(|size| (crate::svg::paint::SvgRootFontSize::new(size, 1.0), None)), None)
+}
+
+/// css-values-4 §6.1.2: viewport units resolve against the initial
+/// containing block, inside inline SVG too. The page viewport reaches the
+/// painter and the key only when the subtree uses one (a `transform` or a
+/// length attribute), so a resize does not re-rasterize other SVGs.
+fn transform_uses_viewport_units(style: &ComputedStyle) -> bool {
+    let effects = &style.effects;
+    [&effects.css_transform, &effects.css_translate].into_iter().any(|transform| {
+        !transform.ops.is_empty() && {
+            // Those lengths stay unresolved in the computed style.
+            let source = transform.computed_source().to_ascii_lowercase();
+            ["vw", "vh", "vi", "vb", "vmin", "vmax"].iter().any(|unit| source.contains(unit))
+        }
+    })
+}
+
+/// Both facts by a walk of their own, for a raster that takes no key.
+fn inline_svg_uses_viewport_units(doc: &SvgDocument, root: &WebCore) -> bool {
+    let mut viewport_units = false;
+    hash_svg_document_facts(doc, &mut DefaultHasher::new(), &mut viewport_units);
+    let mut stack = vec![root];
+    while !viewport_units && let Some(node) = stack.pop() {
+        viewport_units = transform_uses_viewport_units(&node.style);
+        stack.extend(node.children.iter());
+    }
+    viewport_units
+}
+
+/// A number followed by a viewport-percentage unit (`1vw`, `.5vmin`).
+fn mentions_viewport_unit(value: &str) -> bool {
+    let bytes = value.as_bytes();
+    ["vw", "vh", "vi", "vb", "vmin", "vmax"].iter().any(|unit| {
+        value.match_indices(unit).any(|(at, _)| {
+            let end = at + unit.len();
+            at > 0 && (bytes[at - 1].is_ascii_digit() || bytes[at - 1] == b'.')
+                && bytes.get(end).is_none_or(|next| !next.is_ascii_alphanumeric())
+        })
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn rasterize_with_fonts_vp(
+    node_id: u32,
+    paint_context: Option<(f32, f32, f32, f32)>,
+    doc: &SvgDocument,
+    width: u32,
+    height: u32,
+    intrinsic: (f32, f32),
+    current_color: Color,
+    fill: Option<Color>,
+    stroke: Option<Color>,
+    props: &crate::types::var_map::VarMap,
+    dom_root: Option<&WebCore>,
+    document_ids: Option<&HashMap<String, &SvgNode>>,
+    ids_fingerprint: u64,
+    animated: bool,
+    fonts: Option<(u64, &mut cosmic_text::FontSystem)>,
+    root_font_size: Option<SvgRootFont>,
+    page_viewport: Option<(f32, f32)>,
+) -> Option<Arc<Vec<u8>>> {
+    rasterize_inline_overflowing(node_id, paint_context, doc, width, height, intrinsic, current_color,
+        fill, stroke, props, dom_root, document_ids, ids_fingerprint, animated, fonts, root_font_size,
+        page_viewport, None, 1.0, false, None).map(|(image, _, _)| image)
+}
+
+/// [`rasterize_with_fonts_vp`] for an inline `<svg>` root whose content may
+/// paint outside its viewport (`max_pads`: top, right, bottom, left device
+/// px; `crate::svg::paint::rasterize_inline_svg_overflowing`). Returns the
+/// raster and the pads it grew by on each side.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn rasterize_inline_overflowing(
+    node_id: u32,
+    paint_context: Option<(f32, f32, f32, f32)>,
+    doc: &SvgDocument,
+    width: u32,
+    height: u32,
+    intrinsic: (f32, f32),
+    current_color: Color,
+    fill: Option<Color>,
+    stroke: Option<Color>,
+    props: &crate::types::var_map::VarMap,
+    dom_root: Option<&WebCore>,
+    document_ids: Option<&HashMap<String, &SvgNode>>,
+    ids_fingerprint: u64,
+    animated: bool,
+    fonts: Option<(u64, &mut cosmic_text::FontSystem)>,
+    root_font: Option<SvgRootFont>,
+    page_viewport: Option<(f32, f32)>,
+    max_pads: Option<[f32; 4]>,
+    // Device pixels per CSS pixel (`width`/`height` are device pixels); a
+    // root with `max_pads` rasters at 1.
+    device_scale: f32,
+    collect_blends: bool,
+    visited_color: Option<Color>,
+) -> Option<(Arc<Vec<u8>>, [u32; 4], SvgBlendRuns)> {
+    let device_scale = if max_pads.is_none() && device_scale.is_finite() && device_scale > 0.0 {
+        device_scale
+    } else { 1.0 };
+    let (root_font_size, root_metrics) = (root_font.map(|(size, _)| size), root_font.and_then(|(_, metrics)| metrics));
+    let max_pads = max_pads.filter(|pads| pads.iter().any(|pad| *pad >= 1.0));
     let _profile_key = crate::profile::span(crate::profile::Phase::SvgRasterKey);
+    let visited_fill = dom_root.zip(visited_color)
+        .and_then(|(root, color)| crate::svg::paint::SvgVisitedFill::new(root, color));
     let mut hash = DefaultHasher::new();
+    let mut viewport_units = false;
     let static_content = !animated && {
         let _profile_tree = crate::profile::span(crate::profile::Phase::SvgRasterTreeKey);
-        hash_svg_document(doc, &mut hash)
+        hash_svg_document_facts(doc, &mut hash, &mut viewport_units)
     };
+    // `page_viewport` is the page's (inline roots only); it counts only when
+    // the subtree uses a viewport unit.
+    let dom_key = static_content.then(|| {
+        let _profile_dom = crate::profile::span(crate::profile::Phase::SvgRasterDomKey);
+        dom_fingerprint_and_viewport_units(dom_root)
+    });
+    let page_viewport = page_viewport.filter(|_| dom_root.is_some()).filter(|_| match dom_key {
+        Some((_, transforms)) => viewport_units || transforms,
+        None => dom_root.is_some_and(|root| inline_svg_uses_viewport_units(doc, root)),
+    });
     if !static_content {
         crate::profile::record(
             crate::profile::Phase::SvgRasterBypass,
@@ -640,12 +959,56 @@ pub(super) fn rasterize_with_fonts(
         );
     }
     let key = static_content.then(|| RasterKey {
-        kind: 0,
+        kind: match (collect_blends, max_pads.is_some()) {
+            (true, true) => 7,
+            (true, false) => 6,
+            (false, true) => 4,
+            (false, false) => 0,
+        },
         fonts: fonts.as_ref().map_or(0, |(identity, _)| *identity),
         svg: hash.finish(),
         dom: {
-            let _profile_dom = crate::profile::span(crate::profile::Phase::SvgRasterDomKey);
-            dom_fingerprint(dom_root)
+            let mut fingerprint = dom_key.map_or(0, |(fingerprint, _)| fingerprint);
+            if let Some(metrics) = root_metrics {
+                let mut root = DefaultHasher::new();
+                (fingerprint, format!("{metrics:?}")).hash(&mut root);
+                fingerprint = root.finish();
+            }
+            if let Some((w, h)) = page_viewport {
+                let mut viewport = DefaultHasher::new();
+                (fingerprint, w.to_bits(), h.to_bits()).hash(&mut viewport);
+                fingerprint = viewport.finish();
+            }
+            // The installed foreignObject lists' digests (style identities,
+            // text, images, rects of their subtrees: `foreign_object_lists`).
+            if let Some(lists) = super::foreign_object_lists::installed_digest() {
+                let mut foreign = DefaultHasher::new();
+                (fingerprint, lists).hash(&mut foreign);
+                fingerprint = foreign.finish();
+            }
+            if let Some(fill) = &visited_fill {
+                let mut visited = DefaultHasher::new();
+                fingerprint.hash(&mut visited);
+                fill.hash_colors(&mut visited);
+                fingerprint = visited.finish();
+            }
+            let selected_text = crate::svg::paint::selected_svg_text_fingerprint();
+            if selected_text != 0 {
+                let mut selection = DefaultHasher::new();
+                (fingerprint, selected_text).hash(&mut selection);
+                fingerprint = selection.finish();
+            }
+            if let Some(pads) = max_pads {
+                let mut overflow = DefaultHasher::new();
+                (fingerprint, pads.map(f32::to_bits)).hash(&mut overflow);
+                fingerprint = overflow.finish();
+            }
+            if device_scale != 1.0 {
+                let mut scaled = DefaultHasher::new();
+                (fingerprint, device_scale.to_bits()).hash(&mut scaled);
+                fingerprint = scaled.finish();
+            }
+            fingerprint
         },
         ids: if document_ids.is_some() {
             ids_fingerprint
@@ -656,7 +1019,7 @@ pub(super) fn rasterize_with_fonts(
         width,
         height,
         intrinsic: [intrinsic.0.to_bits(), intrinsic.1.to_bits()],
-        root_font_size: root_font_size.map(f32::to_bits),
+        root_font_size: root_font_size.map(|size| [size.unzoomed.to_bits(), size.computed.to_bits()]),
         colors: [
             color_bytes(Some(current_color)),
             color_bytes(fill),
@@ -665,32 +1028,59 @@ pub(super) fn rasterize_with_fonts(
     });
     if let Some(key) = key.as_ref()
         && let Ok(mut cache) = CACHE.lock()
-        && let Some(image) = cache.get(key)
+        && let Some((image, geometry, runs)) = cache.get_with_runs(key)
     {
         crate::profile::record(
             crate::profile::Phase::SvgRasterHit,
             std::time::Duration::ZERO,
         );
-        return Some(image);
+        return Some((image, geometry.map_or([0; 4], overflow_pads), runs));
     }
     drop(_profile_key);
+    #[cfg(test)]
+    SVG_INLINE_RASTERS.with(|count| count.set(count.get() + 1));
     let _profile_paint = crate::profile::span(crate::profile::Phase::SvgRasterPaint);
     let sample = crate::profile::is_enabled()
         .then(|| (crate::profile::epoch(), std::time::Instant::now()));
-    let image = Arc::new(crate::svg::rasterize_svg_document_to_rgba_with_fonts(
-        doc,
-        width,
-        height,
-        intrinsic,
-        current_color,
-        fill,
-        stroke,
-        props,
-        dom_root,
-        document_ids,
-        fonts.map(|(_, fonts)| fonts),
-        root_font_size,
-    )?);
+    // A nested rasterization (a `foreignObject`'s own SVG) takes its records
+    // first; the painter's records of this document follow those taken here.
+    let outer_backdrops = crate::svg::paint::take_foreign_object_backdrops();
+    let blend_capture = collect_blends.then(|| crate::svg::paint::SvgBlendCapture::enter(doc));
+    let _visited = crate::svg::paint::SvgVisitedFillScope::enter(visited_fill);
+    let (pixels, pads) = match max_pads {
+        Some(max_pads) => crate::svg::paint::rasterize_inline_svg_overflowing(doc, width, height,
+            intrinsic, current_color, fill, stroke, props, dom_root, document_ids,
+            fonts.map(|(_, fonts)| fonts), root_font_size, root_metrics, page_viewport, max_pads)
+            .map_or((None, [0; 4]), |(pixels, pads)| (Some(pixels), pads)),
+        None if device_scale != 1.0 => (crate::svg::paint::rasterize_inline_svg_at_scale(doc, width, height,
+            intrinsic, current_color, fill, stroke, props, dom_root, document_ids,
+            fonts.map(|(_, fonts)| fonts), root_font_size, root_metrics, page_viewport, device_scale), [0; 4]),
+        None => (crate::svg::rasterize_svg_document_to_rgba_with_fonts_vp(
+            doc,
+            width,
+            height,
+            intrinsic,
+            current_color,
+            fill,
+            stroke,
+            props,
+            dom_root,
+            document_ids,
+            fonts.map(|(_, fonts)| fonts),
+            root_font_size,
+            root_metrics,
+            page_viewport,
+        ), [0; 4]),
+    };
+    let backdrops = crate::svg::paint::take_foreign_object_backdrops();
+    crate::svg::paint::restore_foreign_object_backdrops(outer_backdrops);
+    let blends = blend_capture.as_ref().map(|capture| capture.take_runs()).unwrap_or_default();
+    drop(blend_capture);
+    let blends: SvgBlendRuns = (!blends.is_empty()).then(|| blends.into());
+    let image = Arc::new(pixels?);
+    if !backdrops.is_empty() {
+        record_foreign_object_backdrops(&image, backdrops);
+    }
     if let Some((epoch, started)) = sample {
         let location =
             paint_context.map_or_else(String::new, |(border_y, content_y, top, bottom)| {
@@ -714,9 +1104,66 @@ pub(super) fn rasterize_with_fonts(
     if let Some(key) = key
         && let Ok(mut cache) = CACHE.lock()
     {
-        cache.insert(key, Arc::clone(&image));
+        let geometry = (pads != [0; 4]).then(|| MaskRasterGeometry {
+            css_rect: crate::types::Rect::new(pads[3] as f32, pads[0] as f32, pads[1] as f32, pads[2] as f32),
+            pixel_width: width + pads[1] + pads[3],
+            pixel_height: height + pads[0] + pads[2],
+        });
+        cache.insert_with_runs(key, Arc::clone(&image), geometry, blends.clone());
     }
-    Some(image)
+    Some((image, pads, blends))
+}
+
+/// Device pixels an overflowing inline SVG raster may hold in all: 16 MiB
+/// of RGBA, a quarter of the raster cache, so a grown raster stays cached.
+const MAX_OVERFLOW_PIXELS: f32 = 2048.0 * 2048.0;
+
+/// How far an inline `<svg>` root's raster may grow past its content box on
+/// each side (top, right, bottom, left), or `None` when its content is
+/// clipped to the content box (the UA's `overflow: hidden;
+/// overflow-clip-margin: content-box`). css-overflow-3: a `visible` axis
+/// paints its overflow (bounded here by the paint clip); a clipping axis
+/// clips at its overflow clip edge, which `overflow-clip-margin` may move
+/// outside the content box. Every side is bounded by the paint clip, and
+/// the whole raster by [`MAX_OVERFLOW_PIXELS`].
+pub(super) fn inline_svg_overflow_pads(node: &WebCore, scroll: (f32, f32),
+    paint_clip: crate::types::Rect, font_px: f32, root_font_px: f32) -> Option<[f32; 4]> {
+    use crate::types::Overflow;
+    // The document element of an SVG document always clips to its viewport:
+    // its `overflow` propagated to the viewport (css-overflow-3 §3.3), so
+    // its own value is not the box's (Blink `LayoutSVGRoot::
+    // ShouldApplyViewportClip`; WPT svg/path/distance/pathlength-*-mutating).
+    if node.is_document_element() { return None; }
+    let (ox, oy) = node.used_overflow();
+    let contained = node.has_paint_containment();
+    let visible_x = ox == Overflow::Visible && !contained;
+    let visible_y = oy == Overflow::Visible && !contained;
+    let cr = node.layout.content_rect;
+    let content = crate::types::Rect::new(cr.x - scroll.0, cr.y - scroll.1, cr.w, cr.h);
+    let clip = crate::css::overflow_clip_rect_for_node(node, scroll.0, scroll.1, font_px, root_font_px);
+    let (left, right) = if visible_x { (f32::NEG_INFINITY, f32::INFINITY) } else { (clip.x, clip.right()) };
+    let (top, bottom) = if visible_y { (f32::NEG_INFINITY, f32::INFINITY) } else { (clip.y, clip.bottom()) };
+    let left = left.max(paint_clip.x);
+    let right = right.min(paint_clip.right());
+    let top = top.max(paint_clip.y);
+    let bottom = bottom.min(paint_clip.bottom());
+    let finite = |pad: f32| if pad.is_finite() { pad.clamp(0.0, 4096.0).floor() } else { 0.0 };
+    let mut pads = [finite(content.y - top), finite(right - content.right()),
+        finite(bottom - content.bottom()), finite(content.x - left)];
+    if pads.iter().all(|pad| *pad < 1.0) { return None; }
+    let area = (cr.w + pads[1] + pads[3]) * (cr.h + pads[0] + pads[2]);
+    if area > MAX_OVERFLOW_PIXELS {
+        let keep = (MAX_OVERFLOW_PIXELS / area).sqrt();
+        for pad in &mut pads { *pad = (*pad * keep).floor(); }
+    }
+    pads.iter().any(|pad| *pad >= 1.0).then_some(pads)
+}
+
+/// The (top, right, bottom, left) pads an overflowing inline raster stored
+/// in its cache geometry (`css_rect` = left, top, right, bottom).
+fn overflow_pads(geometry: MaskRasterGeometry) -> [u32; 4] {
+    let rect = geometry.css_rect;
+    [rect.y as u32, rect.w as u32, rect.h as u32, rect.x as u32]
 }
 
 pub(super) fn background_image_rgba(
@@ -752,6 +1199,87 @@ pub(super) fn background_image_rgba(
         cache.insert(key, image.clone());
     }
     Some((image, width, height))
+}
+
+/// A replaced SVG image (`<img>`, `content: url()`) rastered at its device
+/// size: `pixels` device pixels for its `viewport` (its own CSS pixels), or
+/// only the `window` of it that is visible. Keyed by the device size and
+/// window, so a zoom or device-scale change re-rasters. An animated sample
+/// (`animated`) is not cached.
+pub(super) fn replaced_image_rgba(
+    document: &SvgDocument,
+    viewport: crate::svg::geometry::SvgImageViewport,
+    (width, height): (u32, u32),
+    window: Option<crate::svg::paint::SvgRasterWindow>,
+    animated: bool,
+) -> Option<Arc<Vec<u8>>> {
+    if width == 0 || height == 0 || width > 1 << 15 || height > 1 << 15
+        || u64::from(width) * u64::from(height) > 1 << 26 { return None; }
+    let mut hash = DefaultHasher::new();
+    let static_content = !animated && hash_svg_document(document, &mut hash);
+    if let Some(window) = window {
+        for value in [window.offset_x, window.offset_y, window.scale] { value.to_bits().hash(&mut hash); }
+    }
+    let key = static_content.then(|| RasterKey {
+        kind: 5,
+        fonts: 0,
+        svg: hash.finish(), dom: 0, ids: 0, props: 0,
+        width, height,
+        intrinsic: [viewport.width.to_bits(), viewport.height.to_bits()],
+        root_font_size: None,
+        colors: [None; 3],
+    });
+    if let Some(key) = key.as_ref() && let Ok(mut cache) = CACHE.lock()
+        && let Some(image) = cache.get(key)
+    { return Some(image); }
+    let pixels = match window {
+        Some(window) => crate::svg::paint::rasterize_svg_image_window(document, width, height, viewport, window, None),
+        None => crate::svg::paint::rasterize_svg_image_in_viewport(document, width, height, viewport, None),
+    };
+    let image = Arc::new(pixels?);
+    if let Some(key) = key && let Ok(mut cache) = CACHE.lock() {
+        cache.insert(key, image.clone());
+    }
+    Some(image)
+}
+
+/// A `width`x`height` device-pixel window of an SVG background image whose
+/// full raster would be too large (an extreme `viewBox` under `cover`).
+pub(super) fn background_window_rgba(
+    source: &crate::types::SvgBackgroundSource,
+    viewport: crate::svg::geometry::SvgImageViewport,
+    window: crate::svg::paint::SvgRasterWindow,
+    (width, height): (u32, u32),
+    fonts: Option<(u64, &mut cosmic_text::FontSystem)>,
+) -> Option<Arc<Vec<u8>>> {
+    if width == 0 || height == 0 || width > 1 << 15 || height > 1 << 15 { return None; }
+    let document = if source.overrides.is_empty() {
+        std::borrow::Cow::Borrowed(source.document.as_ref())
+    } else {
+        std::borrow::Cow::Owned(crate::svg::svg_document_with_animation_overrides(
+            &source.document, &source.overrides))
+    };
+    let mut hash = DefaultHasher::new();
+    let static_content = hash_svg_document(&document, &mut hash);
+    for value in [window.offset_x, window.offset_y, window.scale] { value.to_bits().hash(&mut hash); }
+    let key = static_content.then(|| RasterKey {
+        kind: 3,
+        fonts: fonts.as_ref().map_or(0, |(identity, _)| *identity),
+        svg: hash.finish(), dom: 0, ids: 0, props: 0,
+        width, height,
+        intrinsic: [viewport.width.to_bits(), viewport.height.to_bits()],
+        root_font_size: None,
+        colors: [None; 3],
+    });
+    if let Some(key) = key.as_ref() && let Ok(mut cache) = CACHE.lock()
+        && let Some(image) = cache.get(key)
+    { return Some(image); }
+    let image = Arc::new(crate::svg::paint::rasterize_svg_image_window(
+        &document, width, height, viewport, window, fonts.map(|(_, fonts)| fonts))?);
+    if let Some(key) = key && let Ok(mut cache) = CACHE.lock() {
+        cache.insert(key, image.clone());
+    }
+    Some(image)
 }
 
 fn background_raster_dimensions(viewport: crate::svg::geometry::SvgImageViewport,
@@ -803,7 +1331,7 @@ pub(super) fn css_mask_rgba(
         props: 0,
         width: 0, height: 0,
         intrinsic: [size.0.to_bits(), size.1.to_bits()],
-        root_font_size: Some(context.root_font_px.to_bits()),
+        root_font_size: Some([context.root_font_px.to_bits(); 2]),
         colors: [None; 3],
     });
     if let Some(key) = key.as_ref()
@@ -825,6 +1353,39 @@ pub(super) fn css_mask_rgba(
 
 #[cfg(test)]
 mod tests {
+    /// An inline `<svg>` under an animated ancestor scale rasters at its
+    /// device size in quantized steps (`inline_svg_raster_scale`): 30
+    /// frames of scale 1 → 3 raster a bounded number of times, not 30.
+    #[test]
+    fn inline_svg_under_an_animated_scale_rasters_a_bounded_number_of_times() {
+        let mut steps = Vec::new();
+        for frame in 0..30 {
+            let scale = 1.0 + 2.0 * frame as f32 / 29.0;
+            let step = crate::renderer::display_list_builder::inline_svg_raster_scale(
+                crate::types::Rect::new(0.0, 0.0, 40.0, 40.0), scale);
+            assert!(step >= scale - 1.0e-3, "frame {frame}: {step} < {scale}");
+            if !steps.contains(&step.to_bits()) { steps.push(step.to_bits()); }
+        }
+        assert!(steps.len() <= 8, "{} distinct raster scales", steps.len());
+        // A huge root stays within the per-image pixel cap.
+        let big = crate::renderer::display_list_builder::inline_svg_raster_scale(
+            crate::types::Rect::new(0.0, 0.0, 3000.0, 3000.0), 3.0);
+        assert_eq!(big, 1.0);
+
+        let before = super::SVG_INLINE_RASTERS.with(std::cell::Cell::get);
+        let mut renderer = crate::renderer::Renderer::new();
+        for frame in 0..30 {
+            let scale = 1.0 + 2.0 * frame as f32 / 29.0;
+            // A distinctive colour keeps other tests' cache entries apart.
+            let html = format!("<style>body{{margin:0}}#a{{width:40px;height:40px;transform:scale({scale});                transform-origin:0 0}}</style><div id=a><svg width=40 height=40 style='display:block'>                <circle cx=20 cy=20 r=15 fill='rgb(1,2,203)'/></svg></div>");
+            let mut doc = renderer.load_html(&html, 160.0);
+            let mut pixmap = tiny_skia::Pixmap::new(160, 160).unwrap();
+            renderer.render(&mut doc, &mut pixmap, 1.0);
+        }
+        let rasters = super::SVG_INLINE_RASTERS.with(std::cell::Cell::get) - before;
+        assert!(rasters <= steps.len(), "{rasters} rasters for {} scale steps", steps.len());
+    }
+
     fn raster_lru_test_key(id: u64) -> super::RasterKey {
         super::RasterKey { kind: 0, fonts: 0, svg: id, dom: 0, ids: 0, props: 0,
             width: 2, height: 2, intrinsic: [2.0_f32.to_bits(); 2], root_font_size: None,
@@ -834,7 +1395,7 @@ mod tests {
     fn legacy_raster_get(cache: &mut super::RasterCache, key: &super::RasterKey)
         -> Option<(std::sync::Arc<Vec<u8>>, Option<super::MaskRasterGeometry>)> {
         use super::*;
-        let (image, _, entry_generation, rect) = cache.entries.get_mut(key)?;
+        let (image, _, entry_generation, rect, _) = cache.entries.get_mut(key)?;
         cache.generation = cache.generation.wrapping_add(1).max(1);
         *entry_generation = cache.generation;
         let capacity = cache.order.capacity();
@@ -934,6 +1495,38 @@ mod tests {
     }
 
     #[test]
+    fn cached_svg_rasters_keep_approved_gradients_scoped_to_their_owner() {
+        use super::*;
+        let remote = "https://gradient.test/resource.svg";
+        let markup = format!(
+            "<svg width='20' height='20'><rect width='20' height='20' fill='url({remote}#g) red'/></svg>"
+        );
+        let mut left = crate::svg::parse_svg_document(&markup).unwrap();
+        let mut right = crate::svg::parse_svg_document(&markup).unwrap();
+        let props = crate::types::var_map::VarMap::new();
+        let color = |document: &SvgDocument| {
+            let pixels = rasterize_with_fonts(0, None, document, 20, 20, (20.0, 20.0),
+                Color::BLACK, Some(Color::BLACK), None, &props, None, None, 0, false, None, None).unwrap();
+            <[u8; 4]>::try_from(&pixels[(10 * 20 + 10) * 4..][..4]).unwrap()
+        };
+        let mut headers = reqwest::header::HeaderMap::new();
+        headers.insert(reqwest::header::ACCESS_CONTROL_ALLOW_ORIGIN, "https://owner-a.test".parse().unwrap());
+        let green = "<svg><linearGradient id='g'><stop stop-color='lime'/><stop offset='1' stop-color='lime'/></linearGradient></svg>";
+        assert!(left.attach_cors_gradient_response(remote, "https://owner-a.test/main.svg",
+            "https://owner-a.test", reqwest::StatusCode::OK, &headers, green));
+        assert_eq!(color(&left), [0, 255, 0, 255]);
+        assert!(!right.attach_cors_gradient_response(remote, "https://owner-b.test/main.svg",
+            "https://owner-b.test", reqwest::StatusCode::OK, &headers, green));
+        assert_eq!(color(&right), [255, 0, 0, 255]);
+        headers.insert(reqwest::header::ACCESS_CONTROL_ALLOW_ORIGIN, "https://owner-b.test".parse().unwrap());
+        let blue = "<svg><linearGradient id='g'><stop stop-color='blue'/><stop offset='1' stop-color='blue'/></linearGradient></svg>";
+        assert!(right.attach_cors_gradient_response(remote, "https://owner-b.test/main.svg",
+            "https://owner-b.test", reqwest::StatusCode::OK, &headers, blue));
+        assert_eq!(color(&right), [0, 0, 255, 255]);
+        assert_eq!(color(&left), [0, 255, 0, 255]);
+    }
+
+    #[test]
     fn animated_svg_bypass_skips_exact_tree_hash_work_with_canonical_pixels() {
         use super::*;
         for nested in [false, true] {
@@ -950,7 +1543,7 @@ mod tests {
             let documents = Arc::make_mut(&mut source.external_documents);
             documents.insert("unused-a.svg".into(), external.clone());
             documents.insert("unused-b.svg".into(), external);
-            let props = HashMap::new();
+            let props = crate::types::var_map::VarMap::new();
             let mut previous: Option<Arc<Vec<u8>>> = None;
             for time in [0.0, 1.25, 2.5] {
                 let overrides = crate::svg::animation::sample_svg_animation_overrides(&source, time, &mut false);
@@ -994,7 +1587,7 @@ mod tests {
             for _ in 0..2 {
                 SVG_RASTER_HASH_VISITS.with(|visits| visits.set([0; 2]));
                 let actual = rasterize_with_fonts(0, None, &doc, 19, 17, (19.0, 17.0),
-                    Color::BLACK, None, None, &HashMap::new(), None, None, 0, false, None, None).unwrap();
+                    Color::BLACK, None, None, &crate::types::var_map::VarMap::new(), None, None, 0, false, None, None).unwrap();
                 assert_eq!(SVG_RASTER_HASH_VISITS.with(std::cell::Cell::get), expected_visits);
                 if let Some(previous) = &previous {
                     assert_eq!(Arc::ptr_eq(previous, &actual), !animated_source);
@@ -1146,13 +1739,41 @@ mod tests {
         for option in 0..5 {
             let mut changed = style.clone();
             match option {
-                0 => changed.font_synthesis_weight = !changed.font_synthesis_weight,
-                1 => changed.font_synthesis_style = webcanvas::fonts::FontSynthesisStyle::None,
-                2 => changed.font_synthesis_style = webcanvas::fonts::FontSynthesisStyle::ObliqueOnly,
-                3 => changed.font_synthesis_small_caps = !changed.font_synthesis_small_caps,
-                _ => changed.font_synthesis_position = !changed.font_synthesis_position,
+                0 => changed.font.font_synthesis_weight = !changed.font.font_synthesis_weight,
+                1 => changed.font.font_synthesis_style = webcanvas::fonts::FontSynthesisStyle::None,
+                2 => changed.font.font_synthesis_style = webcanvas::fonts::FontSynthesisStyle::ObliqueOnly,
+                3 => changed.font.font_synthesis_small_caps = !changed.font.font_synthesis_small_caps,
+                _ => changed.font.font_synthesis_position = !changed.font.font_synthesis_position,
             }
             assert_ne!(baseline, super::style_fingerprint(&changed, 0), "permission {option}");
+        }
+    }
+
+    #[test]
+    fn svg_style_fingerprint_tracks_consumed_font_features() {
+        let baseline_style = ComputedStyle::default();
+        let baseline = style_fingerprint(&baseline_style, 0);
+        for (property, value) in [
+            ("font-kerning", "none"),
+            ("font-kerning", "normal"),
+            ("font-feature-settings", "\"liga\" 0"),
+            ("font-feature-settings", "\"ss01\" 2"),
+            ("font-variant-ligatures", "no-common-ligatures"),
+            ("font-variant-numeric", "tabular-nums"),
+            ("font-variant-caps", "small-caps"),
+            ("font-variant-position", "super"),
+            ("font-variant-east-asian", "full-width"),
+        ] {
+            let mut style = baseline_style.clone();
+            crate::css::apply_property(&mut style, property, value);
+            let changed = style_fingerprint(&style, 0);
+            assert_ne!(baseline, changed, "{property}: {value}");
+            let clone = style.clone();
+            assert_eq!(changed, style_fingerprint(&clone, 0),
+                "equal feature values must not depend on allocation identity");
+            crate::css::apply_property(&mut style, property,
+                if property == "font-kerning" { "auto" } else { "normal" });
+            assert_eq!(baseline, style_fingerprint(&style, 0), "restored {property}");
         }
     }
     #[test]
@@ -1160,7 +1781,7 @@ mod tests {
         let doc = crate::svg::parse_svg_document(
             "<svg width='100' height='60' font-size='10'><rect width='2rem' height='1rem' fill='green'/></svg>"
         ).unwrap();
-        let props = HashMap::new();
+        let props = crate::types::var_map::VarMap::new();
         let render = |root| rasterize_with_fonts(0, None, &doc, 100, 60, (100.0, 60.0),
             Color::BLACK, Some(Color::BLACK), None, &props, None, None, 0, false,
             None, Some(root)).unwrap();
@@ -1178,7 +1799,7 @@ mod tests {
     fn svg_raster_updates_when_image_preview_is_replaced() {
         let mut doc = crate::svg::parse_svg_document("<svg width='4' height='4'><image href='https://example.test/photo.png' width='4' height='4'/></svg>").unwrap();
         let render = |doc: &SvgDocument| rasterize(0, None, doc, 4, 4, (4.0, 4.0),
-            Color::BLACK, None, None, &HashMap::new(), None, None, 0, false).unwrap();
+            Color::BLACK, None, None, &crate::types::var_map::VarMap::new(), None, None, 0, false).unwrap();
         let pending = render(&doc);
         assert!(pending.chunks_exact(4).all(|pixel| pixel[3] == 0));
         for color in [[255, 0, 0, 255], [0, 0, 255, 255]] {
@@ -1195,7 +1816,7 @@ mod tests {
     fn svg_immutable_arc_digests_reuse_warm_keys_and_reject_cow_changes() {
         let mut cache = SvgDigestCache::default();
         let mut root = WebCore::new("svg");
-        Arc::make_mut(&mut root.style).custom_props = Arc::new(HashMap::from([
+        Arc::make_mut(&mut root.style).custom_props = Arc::new(crate::types::var_map::VarMap::from([
             ("--paint".into(), "red".into()),
         ]));
         let old_style = Arc::clone(&root.style);
@@ -1207,7 +1828,7 @@ mod tests {
         assert_eq!(cache.style_digest(&old_style),
             style_fingerprint(&old_style, props_fingerprint(&old_props)));
 
-        Arc::make_mut(&mut root.style).opacity = 0.375;
+        Arc::make_mut(&mut root.style).effects.opacity = 0.375;
         assert!(!Arc::ptr_eq(&old_style, &root.style));
         let faded = dom_fingerprint_with_digests(Some(&root), &mut cache);
         assert_ne!(first, faded);
@@ -1240,7 +1861,7 @@ mod tests {
         assert!(weak.upgrade().is_some(), "cache must retain identity provenance");
         for index in 0..MAX_DIGEST_ENTRIES + 1 {
             let mut style = ComputedStyle::default();
-            style.custom_props = Arc::new(HashMap::from([
+            style.custom_props = Arc::new(crate::types::var_map::VarMap::from([
                 ("--paint".into(), index.to_string()),
             ]));
             let style = Arc::new(style);
@@ -1262,10 +1883,10 @@ mod tests {
     #[test]
     fn svg_immutable_arc_props_require_actual_dom_provenance() {
         let mut root = WebCore::new("svg");
-        Arc::make_mut(&mut root.style).custom_props = Arc::new(HashMap::from([
+        Arc::make_mut(&mut root.style).custom_props = Arc::new(crate::types::var_map::VarMap::from([
             ("--paint".into(), "red".into()),
         ]));
-        let external = HashMap::from([("--paint".into(), "blue".into())]);
+        let external = crate::types::var_map::VarMap::from([("--paint".into(), "blue".into())]);
         assert_eq!(props_fingerprint_with_provenance(&external, Some(&root)),
             props_fingerprint(&external));
         assert_ne!(props_fingerprint_with_provenance(&external, Some(&root)),
@@ -1284,24 +1905,24 @@ mod tests {
         let baseline = dom_fingerprint(Some(&root));
         let legacy = legacy_dom_fingerprint(Some(&root));
         let edits: Vec<Box<dyn Fn(&mut crate::types::ComputedStyle)>> = vec![
-            Box::new(|s| s.visibility = false),
-            Box::new(|s| s.color = Color::rgb(1, 2, 3)),
+            Box::new(|s| s.text.visibility = false),
+            Box::new(|s| s.text.color = Color::rgb(1, 2, 3)),
             Box::new(|s| s.svg_fill = Some(Color::rgb(4, 5, 6))),
             Box::new(|s| s.svg_stroke = Some(Color::rgb(7, 8, 9))),
-            Box::new(|s| s.font_family = "OtherFace".into()),
-            Box::new(|s| s.font_size = CssLength::Em(1.25)),
-            Box::new(|s| s.font_weight = FontWeight::Value(550)),
+            Box::new(|s| s.font.font_family = "OtherFace".into()),
+            Box::new(|s| s.font.font_size = CssLength::Em(1.25)),
+            Box::new(|s| s.font.font_weight = FontWeight::Value(550)),
             Box::new(|s| s.rare_mut().font_variation_settings = vec![(String::from("wght"), 650.0)]),
-            Box::new(|s| s.font_style = FontStyle::Italic),
-            Box::new(|s| s.letter_spacing = CssLength::Px(0.3)),
-            Box::new(|s| s.word_spacing = CssLength::Calc(Box::new([0., 1., 0., 0., 0., 0.]))),
-            Box::new(|s| s.text_align = TextAlign::Center),
-            Box::new(|s| s.direction = Direction::RTL),
-            Box::new(|s| s.opacity = 0.5),
-            Box::new(|s| s.overflow_x = Overflow::Hidden),
-            Box::new(|s| s.overflow_y = Overflow::Scroll),
+            Box::new(|s| s.font.font_style = FontStyle::Italic),
+            Box::new(|s| s.font.letter_spacing = CssLength::Px(0.3)),
+            Box::new(|s| s.font.word_spacing = CssLength::Calc(Box::new([0., 1., 0., 0., 0., 0.]))),
+            Box::new(|s| s.text.text_align = TextAlign::Center),
+            Box::new(|s| s.text.direction = Direction::RTL),
+            Box::new(|s| s.effects.opacity = 0.5),
+            Box::new(|s| s.box_.overflow_x = Overflow::Hidden),
+            Box::new(|s| s.box_.overflow_y = Overflow::Scroll),
             Box::new(|s| {
-                s.custom_props = Arc::new(HashMap::from([("--paint".into(), "red".into())]))
+                s.custom_props = Arc::new(crate::types::var_map::VarMap::from([("--paint".into(), "red".into())]))
             }),
             Box::new(|s| s.rare_mut().svg_fill_paint = Some("url(#paint)".into())),
             Box::new(|s| s.rare_mut().svg_stroke_paint = Some("url(#stroke)".into())),
@@ -1387,7 +2008,7 @@ mod tests {
     #[test]
     fn loaded_font_invalidates_cached_svg_fallback() {
         let doc = crate::svg::parse_svg_document("<svg viewBox='0 0 96 48' font-family='CachedSvgFace,monospace' font-size='32'><text x='4' y='36'>&#xf101;</text></svg>").unwrap();
-        let props = HashMap::new();
+        let props = crate::types::var_map::VarMap::new();
         let mut fonts = cosmic_text::FontSystem::new();
         let render = |fonts: &mut cosmic_text::FontSystem| {
             rasterize_with_fonts(
@@ -1466,7 +2087,7 @@ mod tests {
                 Color::BLACK,
                 Some(Color::BLACK),
                 None,
-                &HashMap::new(),
+                &crate::types::var_map::VarMap::new(),
                 None,
                 None,
                 0,
@@ -1484,19 +2105,19 @@ mod tests {
     #[test]
     fn svg_dom_hash_tracks_paint_properties() {
         let mut root = WebCore::new("svg");
-        Arc::make_mut(&mut root.style).color = Color::rgb(12, 34, 56);
+        Arc::make_mut(&mut root.style).text.color = Color::rgb(12, 34, 56);
         let mut child = WebCore::new("path");
-        Arc::make_mut(&mut child.style).color = Color::rgb(78, 90, 123);
+        Arc::make_mut(&mut child.style).text.color = Color::rgb(78, 90, 123);
         root.children.push(child);
         let original = dom_fingerprint(Some(&root));
-        Arc::make_mut(&mut root.children[0].style).color = Color::rgb(1, 2, 3);
+        Arc::make_mut(&mut root.children[0].style).text.color = Color::rgb(1, 2, 3);
         assert_ne!(dom_fingerprint(Some(&root)), original);
         let recolored = dom_fingerprint(Some(&root));
-        Arc::make_mut(&mut root.children[0].style).opacity = 0.5;
+        Arc::make_mut(&mut root.children[0].style).effects.opacity = 0.5;
         assert_ne!(dom_fingerprint(Some(&root)), recolored);
         let faded = dom_fingerprint(Some(&root));
         Arc::make_mut(&mut root.children[0].style).custom_props =
-            Arc::new(HashMap::from([("--accent".into(), "red".into())]));
+            Arc::new(crate::types::var_map::VarMap::from([("--accent".into(), "red".into())]));
         assert_ne!(dom_fingerprint(Some(&root)), faded);
         let variables = dom_fingerprint(Some(&root));
         Arc::make_mut(&mut root.children[0].style).rare_mut().svg_flood_color = Color::rgb(0,255,0);
@@ -1514,13 +2135,121 @@ mod tests {
         assert_ne!(dom_fingerprint(Some(&root)), dashed);
     }
 
+    /// Completeness: each property the SVG painter reads from a projected
+    /// element (`svg::paint::DOM_PAINT_PROPERTIES`) changes the DOM key,
+    /// so a page that changes only that property never reuses a stale raster.
+    /// Wrapped `<text>` lines come from layout (they change with fonts and
+    /// relayout, not with the tree), so they are part of the raster key.
+    #[test]
+    fn svg_raster_key_covers_wrapped_text_lines() {
+        use crate::svg::tree::{SvgTextLine, SvgTextLines};
+        let key = |doc: &SvgDocument| { let mut hash = DefaultHasher::new(); hash_svg_document(doc, &mut hash); hash.finish() };
+        let mut doc = crate::svg::parse_svg_document("<svg><text x='0' y='20'>aa bb</text></svg>").unwrap();
+        let plain = key(&doc);
+        let lines = |split: &str| Arc::new(SvgTextLines { lines: split.split('|').enumerate()
+            .map(|(index, text)| SvgTextLine { baseline: (index as f32 * 20.0).to_bits(),
+                segments: vec![(7, text.into())], first_letter_segment: None })
+            .collect(), initial_span_path: None });
+        doc.text_lines = Arc::new(HashMap::from([(7, lines("aa bb"))]));
+        let one_line = key(&doc);
+        doc.text_lines = Arc::new(HashMap::from([(7, lines("aa|bb"))]));
+        let two_lines = key(&doc);
+        assert!(plain != one_line && one_line != two_lines && plain != two_lines);
+    }
+
+    #[test]
+    fn svg_dom_key_covers_every_property_the_painter_reads() {
+        let tree = |property: Option<(&str, &str)>| {
+            let mut root = WebCore::new("svg");
+            let mut child = WebCore::new("path");
+            if let Some((name, value)) = property {
+                crate::css::apply_property(Arc::make_mut(&mut child.style), name, value);
+            }
+            root.children.push(child);
+            root
+        };
+        let baseline = dom_fingerprint(Some(&tree(None)));
+        let missing: Vec<&str> = crate::svg::paint::DOM_PAINT_PROPERTIES.iter()
+            .filter(|(name, value)| dom_fingerprint(Some(&tree(Some((name, value))))) == baseline)
+            .map(|(name, _)| *name).collect();
+        assert!(missing.is_empty(), "the SVG raster key ignores {missing:?}");
+    }
+
+    #[test]
+    fn svg_dom_hash_tracks_whitespace_policy_and_cow_restoration() {
+        use crate::types::{TextWrapMode, WhiteSpaceCollapse};
+        let mut root = WebCore::new("svg");
+        let mut text = WebCore::new("text");
+        text.text = " A  B ".into();
+        root.children.push(text);
+        let original = Arc::clone(&root.children[0].style);
+        let baseline = dom_fingerprint(Some(&root));
+        let mut keys = vec![baseline];
+        for collapse in [WhiteSpaceCollapse::Preserve, WhiteSpaceCollapse::PreserveBreaks,
+            WhiteSpaceCollapse::PreserveSpaces, WhiteSpaceCollapse::BreakSpaces] {
+            Arc::make_mut(&mut root.children[0].style).text.white_space.collapse = collapse;
+            let key = dom_fingerprint(Some(&root));
+            assert!(!keys.contains(&key), "{collapse:?} must invalidate retained SVG text");
+            assert_eq!(key, dom_fingerprint(Some(&root)));
+            keys.push(key);
+        }
+        assert_eq!(original.text.white_space.collapse, WhiteSpaceCollapse::Collapse);
+        root.children[0].style = original;
+        assert_eq!(dom_fingerprint(Some(&root)), baseline);
+        // Wrapping is not consumed by the current unbounded SVG text painter.
+        Arc::make_mut(&mut root.children[0].style).text.white_space.wrap_mode = TextWrapMode::Nowrap;
+        assert_eq!(dom_fingerprint(Some(&root)), baseline);
+    }
+
+    #[test]
+    fn svg_whitespace_cache_key_keeps_explicit_normal_ownership() {
+        let inherited = ComputedStyle::default();
+        let baseline = style_fingerprint(&inherited, 0);
+        let mut explicit = inherited.clone();
+        crate::css::apply_property(&mut explicit, "white-space", "normal");
+        assert_eq!(explicit.text.white_space, inherited.text.white_space);
+        assert_ne!(style_fingerprint(&explicit, 0), baseline,
+            "explicit normal overrides legacy XML preservation despite equal CSS values");
+        crate::css::apply_property(&mut explicit, "white-space", "inherit");
+        assert_eq!(style_fingerprint(&explicit, 0), baseline);
+    }
+
+    #[test]
+    fn svg_whitespace_mutation_repaints_and_restores_retained_pixels() {
+        let document = crate::svg::parse_svg_document(
+            "<svg width='160' height='40'><text x='8' y='28'> A   B </text></svg>").unwrap();
+        let mut root = WebCore::new("svg");
+        let mut text = WebCore::new("text");
+        text.text = " A   B ".into();
+        root.children.push(text);
+        let props = crate::types::var_map::VarMap::new();
+        let render = |dom: &WebCore| rasterize(0, None, &document, 160, 40,
+            (160.0, 40.0), Color::BLACK, Some(Color::BLACK), None, &props,
+            Some(dom), None, 0, false).unwrap();
+        let normal_style = Arc::clone(&root.children[0].style);
+        let normal = render(&root);
+        assert!(normal.chunks_exact(4).any(|pixel| pixel[3] != 0));
+        assert!(Arc::ptr_eq(&normal, &render(&root)));
+        crate::css::apply_property(Arc::make_mut(&mut root.children[0].style),
+            "white-space", "pre");
+        let preserved = render(&root);
+        assert!(!Arc::ptr_eq(&normal, &preserved));
+        assert_ne!(normal.as_slice(), preserved.as_slice(),
+            "a new key must also produce different character positions");
+        assert!(Arc::ptr_eq(&preserved, &render(&root)));
+        root.children[0].style = normal_style;
+        assert!(Arc::ptr_eq(&normal, &render(&root)));
+        assert_eq!(document.root.children[0].text, " A   B ",
+            "normalization must not rewrite authored SVG text");
+    }
+
     #[test]
     fn static_svg_raster_reuses_pixels_but_color_changes_key() {
         let doc = crate::svg::parse_svg_document(
             r#"<svg width="8" height="8"><rect width="8" height="8" fill="currentColor"/></svg>"#,
         )
         .unwrap();
-        let props = HashMap::new();
+        let props = crate::types::var_map::VarMap::new();
         let render = |color| {
             rasterize(
                 0,
@@ -1621,7 +2350,7 @@ mod tests {
                 Color::BLACK,
                 Some(Color::BLACK),
                 None,
-                &HashMap::new(),
+                &crate::types::var_map::VarMap::new(),
                 None,
                 None,
                 0,
@@ -1649,7 +2378,7 @@ mod tests {
                 Color::BLACK,
                 Some(Color::BLACK),
                 None,
-                &HashMap::new(),
+                &crate::types::var_map::VarMap::new(),
                 None,
                 None,
                 0,

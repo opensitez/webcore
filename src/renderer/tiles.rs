@@ -231,17 +231,26 @@ impl TileManager {
     /// Update viewport position (called on scroll).
     /// Returns the set of tile coordinates that need rasterization.
     pub fn update_viewport(&mut self, viewport: Rect, scale: f32) -> Vec<(i32, i32)> {
+        self.update_viewport_with_document_left(viewport, scale, 0.0)
+    }
+
+    pub(super) fn update_viewport_with_document_left(
+        &mut self,
+        viewport: Rect,
+        scale: f32,
+        document_left: f32,
+    ) -> Vec<(i32, i32)> {
         if self.scale != scale {
             self.invalidate_all();
         }
         self.viewport = viewport;
         self.scale = scale;
-        self.needed_tiles()
+        self.needed_tiles(document_left)
     }
 
     /// Get tiles intersecting the viewport. Offscreen work must not hold up a
     /// visible frame; prefetch can be scheduled separately when idle.
-    fn needed_tiles(&self) -> Vec<(i32, i32)> {
+    fn needed_tiles(&self, document_left: f32) -> Vec<(i32, i32)> {
         if self.viewport.w <= 0.0 || self.viewport.h <= 0.0 {
             return Vec::new();
         }
@@ -251,12 +260,14 @@ impl TileManager {
         let max_ty = ((self.viewport.y + self.viewport.h - 0.001) / TILE_SIZE).floor() as i32;
 
         // Clamp to document bounds
-        let doc_max_tx = ((self.doc_width - 0.001).max(0.0) / TILE_SIZE).floor() as i32;
+        let doc_min_tx = (document_left / TILE_SIZE).floor() as i32;
+        let doc_right = document_left + self.doc_width;
+        let doc_max_tx = ((doc_right - 0.001).max(document_left) / TILE_SIZE).floor() as i32;
         let doc_max_ty = ((self.doc_height - 0.001).max(0.0) / TILE_SIZE).floor() as i32;
 
         let mut needed = Vec::new();
         for ty in min_ty.max(0)..=max_ty.min(doc_max_ty) {
-            for tx in min_tx.max(0)..=max_tx.min(doc_max_tx) {
+            for tx in min_tx.max(doc_min_tx)..=max_tx.min(doc_max_tx) {
                 needed.push((tx, ty));
             }
         }
@@ -393,6 +404,15 @@ impl TileManager {
                 tile.bitmap_damage = Some(proof.damage);
             }
         }
+    }
+
+    /// List replacement may reuse only clean pixels from the previous list.
+    /// Keep the bitmap allocation/scale/generation authentication unchanged.
+    pub(crate) fn invalidate_proven_list_damage(&mut self, rects: &[Rect], regional: bool) {
+        let mut captured = if regional { self.capture_bitmap_damage(rects) } else { HashMap::new() };
+        captured.retain(|key, _| self.tiles.get(key).is_some_and(|tile| !tile.dirty));
+        for rect in rects { self.invalidate_rect(rect); }
+        self.publish_bitmap_damage(captured);
     }
 
     pub(crate) fn discard_bitmap_damage(&mut self) {

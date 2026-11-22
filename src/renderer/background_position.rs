@@ -39,13 +39,13 @@ pub(super) fn recordable_gradient(node: &WebCore) -> bool {
     let style = &node.style;
     node.node_id != 0
         && !matches!(node.tag.as_str(), "html" | "body")
-        && style.gradient_type == GradientType::Linear
-        && style.background_attachment == crate::types::BackgroundAttachment::Scroll
+        && style.background.gradient_type == GradientType::Linear
+        && style.background.background_attachment == crate::types::BackgroundAttachment::Scroll
         && style.rare().additional_background_layers.is_empty()
-        && style.background_image_url.is_empty()
-        && matches!(style.background_blend_mode.as_str(), "" | "normal")
-        && style.opacity == 1.0
-        && !(node.transform_applies() && (style.has_transform() || style.will_change_transform))
+        && style.background.background_image_url.is_empty()
+        && matches!(style.background.background_blend_mode.as_str(), "" | "normal")
+        && style.effects.opacity == 1.0
+        && !(node.transform_applies() && (style.has_transform() || style.effects.will_change_transform))
         && matches!(style.rare().filter.as_str(), "" | "none")
         && matches!(style.rare().backdrop_filter.as_str(), "" | "none")
         && style.rare().mask_image_url.is_empty()
@@ -283,11 +283,11 @@ impl BackgroundPositionCommands {
                     for (property, value) in properties { crate::css::apply_property(&mut old_style, property, value); }
                 }
                 let PaintCmd::PushOpacity { alpha } = &mut command else { return false; };
-                if *alpha != old_style.opacity || !alpha.is_finite()
+                if *alpha != old_style.effects.opacity || !alpha.is_finite()
                     || *alpha <= 0.0 || *alpha >= 1.0
-                    || !style.opacity.is_finite() || style.opacity <= 0.0 || style.opacity >= 1.0
+                    || !style.effects.opacity.is_finite() || style.effects.opacity <= 0.0 || style.effects.opacity >= 1.0
                 { return false; }
-                *alpha = style.opacity;
+                *alpha = style.effects.opacity;
                 replacements.push((id, command));
                 continue;
             }
@@ -298,14 +298,14 @@ impl BackgroundPositionCommands {
                 return false;
             };
             let replacement = display_list_builder::background_gradient_rect(
-                style.background_size,
-                &style.background_size_w,
-                &style.background_size_h,
-                &style.background_position_x,
-                &style.background_position_y,
+                style.background.background_size,
+                &style.background.background_size_w,
+                &style.background.background_size_h,
+                &style.background.background_position_x,
+                &style.background.background_position_y,
                 slot.recorded.lengths,
                 *container,
-                style.background_repeat,
+                style.background.background_repeat,
             );
             if replacement.w != rect.w
                 || replacement.h != rect.h
@@ -523,7 +523,7 @@ mod tests {
                 4 => { renderer.background_position_commands.slots.get_mut(&inner).unwrap().recorded.command = usize::MAX; }
                 5 => {
                     let node = doc.find_webcore_mut(inner).unwrap();
-                    std::sync::Arc::make_mut(&mut node.style).background_color = Color::rgb(200, 50, 80);
+                    std::sync::Arc::make_mut(&mut node.style).background.background_color = Color::rgb(200, 50, 80);
                 }
                 6 => { doc.find_webcore_mut(inner).unwrap().layout.border_rect.x += 0.25; }
                 7 => { doc.layout_generation += 1; }
@@ -532,7 +532,7 @@ mod tests {
                     doc.animation_overrides.insert(inner,
                         renderer.cached_display_list_animation_sample[&inner].clone());
                     let node = doc.find_webcore_mut(inner).unwrap();
-                    std::sync::Arc::make_mut(&mut node.style).background_color = Color::rgb(100, 150, 200);
+                    std::sync::Arc::make_mut(&mut node.style).background.background_color = Color::rgb(100, 150, 200);
                 }
             }
             let before = renderer.cached_display_list.as_ref().unwrap().commands.clone();
@@ -574,7 +574,7 @@ mod tests {
                     3 => { doc.animation_overrides.remove(&owner); }
                     4 => {
                         let node = doc.find_webcore_mut(owner).unwrap();
-                        std::sync::Arc::make_mut(&mut node.style).background_color = Color::rgb(200, 50, 80);
+                        std::sync::Arc::make_mut(&mut node.style).background.background_color = Color::rgb(200, 50, 80);
                     }
                     5 => { renderer.font_system.db_mut().set_sans_serif_family("Changed opacity font environment"); }
                     6 => {
@@ -584,7 +584,7 @@ mod tests {
                     }
                     _ => {
                         doc.viewport_w = 220.0;
-                        let mut engine = renderer.layout_engine();
+                        let engine = renderer.layout_engine();
                         engine.viewport_h = 160.0;
                         engine.layout_no_cascade(&mut doc, 220.0);
                     }
@@ -813,7 +813,7 @@ mod tests {
                     2 => {
                         let id = doc.get_element_by_id("owner").unwrap();
                         let node = doc.find_webcore_mut(id).unwrap();
-                        std::sync::Arc::make_mut(&mut node.style).font_size = CssLength::Px(20.0);
+                        std::sync::Arc::make_mut(&mut node.style).font.font_size = CssLength::Px(20.0);
                     }
                     3 => {
                         doc.layout_generation += 1;

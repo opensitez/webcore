@@ -37,9 +37,9 @@ impl Renderer {
         let bounds = popup_rect(anchor, viewport, 42.0)?;
         let scale = self.scale;
         let mut buffer = Buffer::new(&mut self.font_system, Metrics::new(14.0 * scale, 18.0 * scale));
-        buffer.set_size(&mut self.font_system, Some((bounds.w - 24.0) * scale), None);
-        buffer.set_wrap(&mut self.font_system, cosmic_text::Wrap::WordOrGlyph);
-        buffer.set_text(&mut self.font_system, &report.message,
+        buffer.set_size(Some((bounds.w - 24.0) * scale), None);
+        buffer.set_wrap(cosmic_text::Wrap::WordOrGlyph);
+        buffer.set_text(&report.message,
             &Attrs::new().family(cosmic_text::Family::SansSerif), Shaping::Advanced, None);
         buffer.shape_until_scroll(&mut self.font_system, false);
         let text_height = buffer.layout_runs().map(|run| run.line_top + run.line_height)

@@ -1,3 +1,4 @@
+use crate::renderer::raster_guard::CheckedInvert;
 use super::display_list::ImageRef;
 use crate::types::{ImageRendering, Rect};
 use tiny_skia::{FilterQuality, Mask, Pixmap, PixmapPaint, PixmapRef, Point, Transform};
@@ -53,7 +54,7 @@ pub(crate) fn draw_image_region(
         }
         return;
     }
-    let Some(inverse) = mapping.invert() else { return };
+    let Some(inverse) = mapping.checked_invert() else { return };
     let scale_x = mapping.sx.hypot(mapping.ky);
     let scale_y = mapping.kx.hypot(mapping.sy);
     let factors = (scale_x.round().max(1.0), scale_y.round().max(1.0));

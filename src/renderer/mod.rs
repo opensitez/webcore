@@ -7,15 +7,206 @@ mod background_attachment;
 pub(crate) mod background_geometry;
 mod retained_scroll;
 pub(crate) mod image_sampling;
+pub(crate) mod transform_3d;
+pub(crate) mod plane_split;
 mod svg_raster_cache;
 mod glyph_paint_cache;
 mod validation_overlay;
+pub(crate) mod view_transition;
+pub(crate) mod caret_shape;
+pub(crate) mod corner_paint;
+pub(crate) mod raster_guard;
+pub(crate) mod foreign_object_lists;
+pub(crate) mod fragment_transform;
 pub(crate) type RetainedScrollLayer = (
     accelerate::CroppedLayerFrame,
     Option<accelerate::RgbaSurface>,
 );
 pub mod tiles;
+#[cfg(test)]
+mod list_damage_region_tests;
 
+#[cfg(test)]
+mod touch_input_lifecycle_tests {
+    use super::*;
+    use crate::dom::events::{ListenerOptions, WINDOW_TARGET};
+    use std::sync::{Arc, Mutex};
+    use winit::dpi::PhysicalPosition;
+    use winit::event::{DeviceId, Touch};
+
+    fn platform_touch(id: u64, phase: TouchPhase, x: f64, y: f64) -> WindowEvent {
+        WindowEvent::Touch(Touch {
+            device_id: DeviceId::dummy(),
+            phase,
+            location: PhysicalPosition::new(x, y),
+            force: None,
+            id,
+        })
+    }
+
+    #[test]
+    fn native_touch_keeps_the_start_target_across_the_view_transition_hold() {
+        let html = "<!doctype html><style>html{view-transition-name:none}body{margin:0}            #owner{width:80px;height:60px}#animated{view-transition-name:change;width:40px;height:40px}            </style><div id=owner></div><div id=animated></div>";
+        let mut renderer = Renderer::new();
+        let mut doc = renderer.load_html_vp(html, 190.0, 120.0);
+        let root = doc.root_element_id().unwrap();
+        let owner = doc.get_element_by_id("owner").unwrap();
+        let samples = Arc::new(Mutex::new(Vec::new()));
+        for kind in ["touchstart", "touchmove", "touchend", "touchcancel"] {
+            let samples = samples.clone();
+            doc.add_event_listener(WINDOW_TARGET, kind, Box::new(move |event, _| {
+                let touch = event.touch_data().expect("native touch contact");
+                assert!(event.is_trusted);
+                samples.lock().unwrap().push((
+                    event.event_type.clone(),
+                    event.target,
+                    touch.changed.target,
+                    touch.changed.identifier,
+                    touch.changed.client.0,
+                    touch.active.len(),
+                ));
+            }), ListenerOptions::capture(true));
+        }
+
+        renderer.handle_window_event(&platform_touch(17, TouchPhase::Started, 12.0, 10.0), Some(&mut doc));
+        let (transition, _) = doc.start_view_transition(Vec::new());
+        assert_eq!(renderer.capture_view_transition_old(&mut doc), None);
+        assert!(doc.rendering_suppressed_for_view_transition());
+        assert_eq!(doc.element_from_point(112.0, 12.0), Some(root));
+        renderer.handle_window_event(&platform_touch(17, TouchPhase::Moved, 112.0, 12.0), Some(&mut doc));
+        renderer.handle_window_event(&platform_touch(17, TouchPhase::Ended, 112.0, 12.0), Some(&mut doc));
+        renderer.handle_window_event(&platform_touch(43, TouchPhase::Started, 12.0, 10.0), Some(&mut doc));
+        renderer.handle_window_event(&platform_touch(43, TouchPhase::Cancelled, 12.0, 10.0), Some(&mut doc));
+        assert!(renderer.touches.is_empty());
+        assert_eq!(renderer.pinch_dist, None);
+        assert_eq!(renderer.touch_centroid, None);
+        renderer.handle_window_event(&platform_touch(43, TouchPhase::Ended, 12.0, 10.0), Some(&mut doc));
+        assert_eq!(doc.active_view_transition().unwrap().id, transition);
+        doc.skip_view_transition("AbortError");
+
+        let samples = samples.lock().unwrap();
+        assert_eq!(samples.len(), 5);
+        let first = samples[0].3;
+        let second = samples[3].3;
+        assert_ne!(first, second);
+        assert_eq!(samples.as_slice(), [
+            ("touchstart".to_owned(), owner, owner, first, 12.0, 1),
+            ("touchmove".to_owned(), owner, owner, first, 112.0, 1),
+            ("touchend".to_owned(), owner, owner, first, 112.0, 0),
+            ("touchstart".to_owned(), root, root, second, 12.0, 1),
+            ("touchcancel".to_owned(), root, root, second, 12.0, 0),
+        ]);
+    }
+
+    #[test]
+    fn platform_touch_cannot_reuse_an_owner_id_in_a_replacement_document() {
+        let html = "<!doctype html><style>body{margin:0}#owner{width:80px;height:50px}</style><div id=owner></div>";
+        let mut renderer = Renderer::new();
+        let mut old = renderer.load_html_vp(html, 190.0, 120.0);
+        let owner = old.get_element_by_id("owner").unwrap();
+        let old_cancel = Arc::new(Mutex::new(Vec::new()));
+        let observed_cancel = old_cancel.clone();
+        old.add_event_listener(WINDOW_TARGET, "touchcancel", Box::new(move |event, _| {
+            observed_cancel.lock().unwrap().push(event.target);
+        }), ListenerOptions::capture(true));
+        renderer.handle_window_event(&platform_touch(17, TouchPhase::Started, 12.0, 10.0), Some(&mut old));
+
+        let mut replacement = renderer.load_html_vp(html, 190.0, 120.0);
+        assert_eq!(replacement.get_element_by_id("owner"), Some(owner));
+        let replacement_ends = Arc::new(Mutex::new(Vec::new()));
+        let observed_ends = replacement_ends.clone();
+        replacement.add_event_listener(WINDOW_TARGET, "touchend", Box::new(move |event, _| {
+            observed_ends.lock().unwrap().push(event.target);
+        }), ListenerOptions::capture(true));
+        renderer.handle_window_event(&platform_touch(17, TouchPhase::Ended, 12.0, 10.0), Some(&mut replacement));
+        assert!(replacement_ends.lock().unwrap().is_empty());
+        assert!(replacement.touch_contacts.is_none());
+        assert!(renderer.touches.is_empty(), "the terminal platform event also clears raw gesture state");
+
+        renderer.handle_window_event(&platform_touch(17, TouchPhase::Started, 12.0, 10.0), Some(&mut replacement));
+        renderer.handle_window_event(&platform_touch(17, TouchPhase::Ended, 12.0, 10.0), Some(&mut replacement));
+        assert_eq!(*replacement_ends.lock().unwrap(), [owner]);
+        assert!(old.cancel_pending_input());
+        assert_eq!(*old_cancel.lock().unwrap(), [owner]);
+    }
+
+    #[test]
+    fn renderer_document_replacement_drops_an_old_raw_pinch_contact() {
+        let html = "<!doctype html><style>body{margin:0;height:500px}</style>";
+        let mut renderer = Renderer::new();
+        let mut old = renderer.load_html_vp(html, 320.0, 260.0);
+        renderer.handle_window_event(&platform_touch(1, TouchPhase::Started, 100.0, 80.0), Some(&mut old));
+        renderer.handle_window_event(&platform_touch(2, TouchPhase::Started, 100.0, 180.0), Some(&mut old));
+        assert!(renderer.handle_window_event(&platform_touch(2, TouchPhase::Moved, 100.0, 200.0), Some(&mut old)));
+        assert_eq!(renderer.pinch_dist, Some(120.0));
+
+        let mut replacement = renderer.load_html_vp(html, 320.0, 260.0);
+        assert!(renderer.touches.is_empty());
+        assert_eq!(renderer.pinch_dist, None);
+        assert_eq!(renderer.touch_centroid, None);
+        assert!(!renderer.handle_window_event(&platform_touch(2, TouchPhase::Moved, 100.0, 224.0), Some(&mut replacement)));
+        renderer.handle_window_event(&platform_touch(3, TouchPhase::Started, 112.0, 180.0), Some(&mut replacement));
+        assert!(!renderer.handle_window_event(&platform_touch(3, TouchPhase::Moved, 124.0, 204.0), Some(&mut replacement)));
+        assert_eq!(renderer.touches.len(), 1);
+        assert_eq!(renderer.pinch_dist, None);
+        assert_eq!(renderer.zoom, 1.0);
+    }
+
+    #[test]
+    fn platform_touch_coordinates_account_for_the_content_offset() {
+        let mut renderer = Renderer::new();
+        let mut doc = renderer.load_html_vp(
+            "<!doctype html><style>body{margin:0}#owner{width:80px;height:55px}</style><div id=owner></div>",
+            190.0, 120.0,
+        );
+        renderer.set_scale(2.0);
+        renderer.content_offset_y = 20.0;
+        let owner = doc.get_element_by_id("owner").unwrap();
+        let samples = Arc::new(Mutex::new(Vec::new()));
+        let observed = samples.clone();
+        doc.add_event_listener(WINDOW_TARGET, "touchstart", Box::new(move |event, _| {
+            let point = event.touch_data().unwrap().changed;
+            observed.lock().unwrap().push((event.target, point.client));
+        }), ListenerOptions::capture(true));
+
+        renderer.handle_window_event(&platform_touch(1, TouchPhase::Started, 24.0, 20.0), Some(&mut doc));
+        assert!(samples.lock().unwrap().is_empty(), "above content");
+        renderer.handle_window_event(&platform_touch(1, TouchPhase::Ended, 24.0, 20.0), Some(&mut doc));
+        renderer.handle_window_event(&platform_touch(2, TouchPhase::Started, 24.0, 60.0), Some(&mut doc));
+        assert_eq!(*samples.lock().unwrap(), [(owner, (12.0, 10.0))]);
+    }
+
+    #[test]
+    fn platform_touch_keeps_two_finger_pinch_and_contact_reset() {
+        let mut renderer = Renderer::new();
+        let mut doc = renderer.load_html_vp(
+            "<!doctype html><style>body{margin:0;height:600px}</style>",
+            320.0, 260.0,
+        );
+        doc.scroll_y = 50.0;
+        renderer.handle_window_event(&platform_touch(1, TouchPhase::Started, 100.0, 80.0), Some(&mut doc));
+        renderer.handle_window_event(&platform_touch(2, TouchPhase::Started, 100.0, 180.0), Some(&mut doc));
+        assert!(renderer.handle_window_event(&platform_touch(2, TouchPhase::Moved, 100.0, 200.0), Some(&mut doc)));
+        assert_eq!(renderer.pinch_dist, Some(120.0));
+        assert_eq!(renderer.zoom, 1.0);
+        assert_eq!(doc.scroll_y, 50.0);
+        assert!(renderer.handle_window_event(&platform_touch(2, TouchPhase::Moved, 100.0, 224.0), Some(&mut doc)));
+        assert_eq!(renderer.pinch_dist, Some(144.0));
+        assert!((renderer.zoom - 1.2).abs() < 0.0001);
+        assert!((doc.scroll_y - 40.0).abs() < 0.0001);
+
+        renderer.handle_window_event(&platform_touch(2, TouchPhase::Ended, 100.0, 224.0), Some(&mut doc));
+        assert_eq!(renderer.pinch_dist, None);
+        assert_eq!(renderer.touch_centroid, None);
+        assert_eq!(renderer.touches.len(), 1);
+        renderer.handle_window_event(&WindowEvent::Focused(false), Some(&mut doc));
+        assert!(renderer.touches.is_empty());
+        assert_eq!(doc.touch_contacts.as_deref().unwrap().targets().count(), 0);
+    }
+}
+
+use crate::renderer::raster_guard::CheckedInvert;
+use crate::renderer::raster_guard::{GuardedDraw, GuardedMaskDraw};
 use crate::layout::inline_layout::collect_flat_text;
 use crate::layout::inline_layout::{resolve_css_family, stretch_from_percent, weight_from_style};
 use crate::types::*;
@@ -116,11 +307,17 @@ pub(crate) struct VisibleCheckpointPaint {
     pixels: (u32, u32),
     clear_color: tiny_skia::Color,
     canvas_background: tiny_skia::Color,
+    /// Candidate root style and published scroll extent for the root
+    /// viewport scrollbar the full render paints after its display list.
+    root_scrollbar: Option<(std::sync::Arc<crate::types::ComputedStyle>, [bool; 2])>,
+    scroll_height: f32,
+    scroll_width: f32,
 }
 
 impl VisibleCheckpointPaint {
     pub(crate) fn input_generation(&self) -> u64 { self.generation }
     pub(crate) fn visible_band(&self) -> Rect { self.band }
+    pub(crate) fn scroll_height(&self) -> f32 { self.scroll_height }
 }
 
 #[cfg(test)]
@@ -140,9 +337,9 @@ mod visible_checkpoint_tests {
             node.node_id = id;
             node.cascade_dirty = false;
             let mut style = ComputedStyle::default();
-            style.display = Display::Block;
-            style.height = height;
-            style.background_color = color;
+            style.box_.display = Display::Block;
+            style.box_.height = height;
+            style.background.background_color = color;
             node.style = Arc::new(style);
             node
         }
@@ -152,7 +349,7 @@ mod visible_checkpoint_tests {
         body.children = vec![node("div", 3, CssLength::Px(30.0), Color::rgba(220, 30, 40, 255)),
             node("div", 4, CssLength::Px(100.0), Color::rgba(25, 150, 210, 255)),
             node("div", 5, CssLength::Px(200.0), Color::rgba(30, 180, 70, 255))];
-        for child in &mut body.children[..2] { Arc::make_mut(&mut child.style).width = CssLength::Px(60.0); }
+        for child in &mut body.children[..2] { Arc::make_mut(&mut child.style).box_.width = CssLength::Px(60.0); }
         doc.root.children.push(body);
         doc.viewport_w = width; doc.viewport_h = height;
         doc.scroll_y = scroll_y;
@@ -169,12 +366,28 @@ mod visible_checkpoint_tests {
             completed: doc.root.children[0].children[..2].iter().enumerate().map(|(index, node)|
                 VisibleCompletedSubtree { path: vec![0, index], node: node.clone() }).collect(),
             visible_band: Rect::new(0.0, scroll_y, width, height), input_generation: doc.layout_generation,
+            // As admitted against a live owner holding this full geometry.
+            scroll_height: doc.cached_scroll_height(),
+            scroll_width: doc.cached_scroll_width(),
         };
         (doc, snapshot)
     }
 
     fn canvas() -> VisibleCheckpointCanvas {
         VisibleCheckpointCanvas { root_is_html: true, body_node_id: Some(2) }
+    }
+
+    /// The root viewport scrollbar `Renderer::render` paints after the list
+    /// for this full document; checkpoint frames must paint it identically.
+    fn full_root_scrollbar(doc: &Document, target: &mut Pixmap, scale: f32, band: Rect) {
+        let vertical = doc.cached_scroll_height() > band.h && !doc.viewport_y_scroll_locked();
+        let (min_x, _) = doc.viewport_scroll_x_range(band.w);
+        paint_root_viewport_horizontal_scrollbar(target, scale, target.width() as f32 / scale,
+            target.height() as f32 / scale, band.w, doc.cached_scroll_width(), band.x - min_x,
+            &doc.root.style, doc.viewport_x_scroll_locked(), vertical);
+        paint_root_viewport_scrollbar(target, scale, target.width() as f32 / scale,
+            target.height() as f32 / scale, band.h, doc.cached_scroll_height(), band.y,
+            &doc.root.style, doc.viewport_y_scroll_locked());
     }
 
     fn assert_pixel_parity(doc: &Document, snapshot: &VisibleGeometrySnapshot, scale: f32) {
@@ -189,6 +402,7 @@ mod visible_checkpoint_tests {
         expected.fill(renderer.canvas_background);
         display_list_replay::replay_with_scroll(&full, &mut expected, scale,
             &mut renderer.font_system, &mut renderer.swash_cache, band.x, band.y);
+        full_root_scrollbar(doc, &mut expected, scale, band);
         let mut actual = Pixmap::new(expected.width(), expected.height()).unwrap();
         assert!(renderer.render_visible_checkpoint(&paint, &mut actual, scale));
         let mismatch = actual.pixels().iter().zip(expected.pixels()).enumerate()
@@ -214,10 +428,10 @@ mod visible_checkpoint_tests {
 
         let mut preceding = doc.root.children[0].children[2].clone();
         preceding.node_id = 6;
-        Arc::make_mut(&mut preceding.style).height = CssLength::Px(10.0);
+        Arc::make_mut(&mut preceding.style).box_.height = CssLength::Px(10.0);
         let mut overflowing = preceding.clone();
         overflowing.node_id = 7;
-        Arc::make_mut(&mut overflowing.style).height = CssLength::Px(30.0);
+        Arc::make_mut(&mut overflowing.style).box_.height = CssLength::Px(30.0);
         preceding.children.push(overflowing);
         doc.root.children.insert(0, preceding);
         engine.layout_no_cascade(&mut doc, 100.0);
@@ -266,11 +480,24 @@ mod visible_checkpoint_tests {
                 expected.fill(renderer.canvas_background);
                 display_list_replay::replay_with_scroll(&full, &mut expected, 1.0,
                     &mut renderer.font_system, &mut renderer.swash_cache, 0.0, scroll);
+                full_root_scrollbar(&doc, &mut expected, 1.0, snapshot.visible_band);
                 let mut actual = Pixmap::new(100, 60).unwrap();
                 assert!(renderer.render_visible_checkpoint(&paint, &mut actual, 1.0));
                 assert_eq!(actual.data(), expected.data());
             }
         }
+    }
+
+    #[test]
+    fn visible_checkpoint_horizontal_viewport_bar_matches_full_pixels() {
+        let (mut doc, mut snapshot) = fixture(Color::TRANSPARENT, Color::TRANSPARENT, 20.0);
+        doc.root.layout.scroll_width = 240.0;
+        doc.layout_generation = doc.layout_generation.wrapping_add(1);
+        snapshot.input_generation = doc.layout_generation;
+        snapshot.scroll_width = doc.cached_scroll_width();
+        assert!(snapshot.scroll_width > snapshot.visible_band.w);
+        assert_pixel_parity(&doc, &snapshot, 1.0);
+        assert_pixel_parity(&doc, &snapshot, 1.5);
     }
 
     #[test]
@@ -322,7 +549,7 @@ mod visible_checkpoint_tests {
         for scale in [1.0, 1.25, 1.5, 2.0] {
             let (mut doc, mut snapshot) = fixture_viewport(Color::rgba(50, 70, 90, 255),
                 Color::rgba(240, 230, 220, 255), 0.0, 100.25, 60.25);
-            Arc::make_mut(&mut doc.root.children[0].style).height = CssLength::Px(60.25);
+            Arc::make_mut(&mut doc.root.children[0].style).box_.height = CssLength::Px(60.25);
             crate::css::cascade::mark_layout_subtree_dirty(&mut doc.root);
             let mut engine = crate::layout::LayoutEngine::new();
             engine.viewport_w = 100.25;
@@ -344,7 +571,7 @@ mod visible_checkpoint_tests {
             let mut identity = canvas();
             match change {
                 0 => snapshot.completed[0].path = vec![0, 1],
-                1 => Arc::make_mut(&mut snapshot.scaffolds[1].style).transform = "translateY(10px)".into(),
+                1 => Arc::make_mut(&mut snapshot.scaffolds[1].style).effects.transform = "translateY(10px)".into(),
                 2 => snapshot.completed[0].node.layout.layout_dirty = true,
                 3 => snapshot.scaffolds[1].content_y += 1.0,
                 _ => identity.body_node_id = Some(999),
@@ -503,6 +730,7 @@ fn isolated_picture_descendants_are_static(
                 node.tag.as_str(),
                 "video" | "canvas" | "iframe" | "frame" | "input" | "textarea" | "select"
             )
+            || node.shows_nested_document()
             || (node.node_id != root.node_id && overrides.contains_key(&node.node_id))
         {
             return false;
@@ -545,6 +773,7 @@ fn text_ink_at_retained_origins(
     scale: f32, origin: (f32, f32), retained: Option<&tiles::TileManager>,
 ) -> Option<Rect> {
     if retained.is_some_and(|tiles| tiles.tiles.len() > 64) { return None; }
+    let _shaping_pass = crate::layout::inline_layout::ensure_inline_shaping_pass(fonts);
     let mut ink = display_list_replay::text_command_ink_bounds(command, fonts, glyphs, scale, origin)?;
     if let Some(tiles) = retained {
         for &(tx, ty) in tiles.tiles.keys() {
@@ -584,15 +813,20 @@ fn retain_segment_rasters_with_text_ink_using(
     }
     let mut attempted = false;
     let mut fresh_before = *generation;
+    // One shaping pass covers the batch; the generation check after it
+    // discards the batch if fonts changed while measuring.
+    let mut shaping_pass = None;
     let retained = next.retain_rasters_with_text_ink(previous, *generation, |command, scale, tiles| {
         if !attempted {
             fresh_before = isolated_picture_font_generation_from_signature(fonts,
                 webcanvas::fonts::font_resource_signature(fonts));
+            shaping_pass = Some(crate::layout::inline_layout::ensure_inline_shaping_pass(fonts));
             attempted = true;
         }
         if fresh_before != *generation { return None; }
         measure(command, scale, tiles, fonts, glyphs)
     });
+    drop(shaping_pass);
     if attempted {
         let fresh_after = render_font_generation_snapshot(fonts, glyphs, &mut None);
         if fresh_before != *generation || fresh_after != *generation {
@@ -874,7 +1108,7 @@ mod segment_text_ink_retention_tests {
 
     #[test]
     fn segment_text_ink_retention_unsupported_commands_keep_canonical_fallback() {
-        for kind in ["transform", "filter", "selection", "decoration", "malformed", "control"] {
+        for kind in ["transform", "filter", "selection", "decoration", "malformed"] {
             let mut before = text_list();
             match kind {
                 "transform" | "filter" => {
@@ -891,20 +1125,12 @@ mod segment_text_ink_retention_tests {
                         if kind == "selection" {
                             *selection = Some(display_list::NormalTextSelection {
                                 rects: vec![Rect::new(0.0, 0.0, 10.0, 10.0)].into(),
-                                background: crate::types::Color::BLACK, foreground: crate::types::Color::WHITE });
+                                background: crate::types::Color::BLACK, foreground: crate::types::Color::WHITE,
+                                phase: Default::default() });
                         } else { decoration.underline = true; }
                     }
                 }
                 "malformed" => { before.commands.remove(4); }
-                "control" => {
-                    let mut renderer = Box::new(Renderer::from_font_system(
-                        crate::layout::inline_layout::cache_test_font_system(false)));
-                    let mut doc = renderer.load_html_vp("<input type=checkbox checked>", 100.0, 60.0);
-                    let mut pixels = Pixmap::new(100, 60).unwrap();
-                    renderer.render(&mut doc, &mut pixels, 1.0);
-                    before.commands = vec![renderer.cached_display_list.as_ref().unwrap().commands.iter()
-                        .find(|command| matches!(command, PaintCmd::FormElement { .. })).unwrap().clone()];
-                }
                 _ => unreachable!(),
             }
             let mut after = before.clone();
@@ -932,6 +1158,151 @@ mod segment_text_ink_retention_tests {
     }
 
     #[test]
+    fn segment_text_ink_retention_bounds_native_control_state_changes() {
+        let mut renderer = Box::new(Renderer::from_font_system(
+            crate::layout::inline_layout::cache_test_font_system(false)));
+        let mut doc = renderer.load_html_vp("<input type=checkbox checked style=\"margin:4px\">", 100.0, 60.0);
+        let mut pixels = Pixmap::new(100, 60).unwrap();
+        renderer.render(&mut doc, &mut pixels, 1.0);
+        let control = renderer.cached_display_list.as_ref().unwrap().commands.iter()
+            .find(|command| matches!(command, PaintCmd::FormElement { .. })).unwrap().clone();
+        let mut before = text_list();
+        before.commands.push(control);
+        let mut after = before.clone();
+        if let Some(PaintCmd::FormElement { checked, .. }) = after.commands.last_mut() { *checked = !*checked; }
+        let damage = compositor::simple_paint_damage(&before, &after, 1.0)
+            .expect("a native control state change is bounded by its box");
+        assert!(!damage.is_empty() && damage.iter().all(|rect| rect.right() < 512.0 && rect.bottom() < 512.0),
+            "{damage:?}");
+        let mut fonts = crate::layout::inline_layout::cache_test_font_system(false);
+        let mut glyphs = SwashCache::new();
+        let mut generation = isolated_picture_font_generation(&fonts);
+        let mut old = segment(before, false);
+        for tx in [0, 2] {
+            old.tiles.ensure_tile(tx, 0);
+            old.tiles.mark_clean(tx, 0);
+        }
+        let mut next = compositor::PaintSegments { segments: vec![segment(after, false)] };
+        assert_eq!(retain_segment_rasters_with_text_ink(&mut next,
+            compositor::PaintSegments { segments: vec![old] },
+            Some(generation), &mut generation, &mut fonts, &mut glyphs), 1);
+        assert!(next.segments[0].tiles.tiles[&(0, 0)].dirty);
+        assert!(!next.segments[0].tiles.tiles[&(2, 0)].dirty, "distant tile survives a control toggle");
+    }
+
+    fn report_hover_list_diff(label: &str, old: &[PaintCmd], new: &[PaintCmd]) {
+        let prefix = old.iter().zip(new).take_while(|(a, b)| a == b).count();
+        let suffix = old[prefix..].iter().rev().zip(new[prefix..].iter().rev())
+            .take_while(|(a, b)| a == b).count();
+        let mut kinds: std::collections::BTreeMap<&'static str, usize> = Default::default();
+        for command in old[prefix..old.len() - suffix].iter().chain(&new[prefix..new.len() - suffix]) {
+            *kinds.entry(compositor::damage_command_name(Some(command))).or_default() += 1;
+        }
+        eprintln!("[hover-probe] {label}: old={} new={} prefix={prefix} suffix={suffix} window_kinds={kinds:?}",
+            old.len(), new.len());
+    }
+
+    /// WC_HOVER_PROBE=<html path> with WC_HOVER_SELECTOR=<css> or WC_HOVER_XY=x,y
+    /// (optional WC_HOVER_SIZE=1280x740, WC_HOVER_SCALE=2): loads the page
+    /// through BrowserView, paints, hovers, paints again and prints the paint
+    /// timings, the display-list diff and the damage proofs. Set
+    /// WEBCORE_TRACE_PAINT_DAMAGE=1 for the retention trace.
+    #[test]
+    #[ignore]
+    fn probe_hover_paint_damage() {
+        let path = std::env::var("WC_HOVER_PROBE").expect("set WC_HOVER_PROBE");
+        let size = std::env::var("WC_HOVER_SIZE").unwrap_or_else(|_| "1280x740".into());
+        let (w, h) = size.split_once('x')
+            .map(|(w, h)| (w.parse::<f32>().unwrap(), h.parse::<f32>().unwrap())).unwrap();
+        let scale: f32 = std::env::var("WC_HOVER_SCALE").ok().and_then(|v| v.parse().ok()).unwrap_or(2.0);
+        crate::profile::enable();
+        let mut view = crate::BrowserView::new(w, h, crate::PageLoadOptions {
+            load_images: std::env::var_os("WC_HOVER_IMAGES").is_some(), ..Default::default() });
+        let started = std::time::Instant::now();
+        let ready = view.load_until_ready(format!("file://{path}"), std::time::Duration::from_secs(180));
+        eprintln!("[hover-probe] ready={ready} loaded in {:?}", started.elapsed());
+        let mut pixmap = Pixmap::new((w * scale) as u32, (h * scale) as u32).unwrap();
+        for label in ["cold", "warm"] {
+            let started = std::time::Instant::now();
+            view.paint_into(&mut pixmap, 0, 0, scale);
+            eprintln!("[hover-probe] {label} paint {:?}", started.elapsed());
+        }
+        // Script-built pages (a saved Gmail GUI) replace their loading screen
+        // after load, and the saved Gmail GUI only appears after the first
+        // mouse event: pump timers, prime with an idle move and paint until
+        // the list is stable so the hover target and the damage diff
+        // describe the real page.
+        fn settle(view: &mut crate::BrowserView, pixmap: &mut Pixmap, scale: f32,
+            budget: std::time::Duration) -> usize {
+            let started = std::time::Instant::now();
+            let (mut stable, mut last_len) = (0, 0usize);
+            while started.elapsed() < budget && stable < 3 {
+                view.poll();
+                view.paint_into(pixmap, 0, 0, scale);
+                let len = view.document_and_renderer_current_mut()
+                    .and_then(|(_, renderer)| renderer.cached_display_list.as_ref()
+                        .map(|list| list.commands.len()))
+                    .unwrap_or(0);
+                if len == last_len { stable += 1; } else { stable = 0; last_len = len; }
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+            last_len
+        }
+        let budget = std::time::Duration::from_millis(std::env::var("WC_HOVER_SETTLE_MS").ok()
+            .and_then(|v| v.parse().ok()).unwrap_or(3000));
+        let started = std::time::Instant::now();
+        let mut settled = settle(&mut view, &mut pixmap, scale, budget);
+        for _ in 0..3 {
+            view.handle_mouse_move(1.0, h - 1.0);
+            let primed = settle(&mut view, &mut pixmap, scale, budget);
+            let changed = primed != settled;
+            settled = primed;
+            if !changed { break; }
+        }
+        eprintln!("[hover-probe] settled in {:?} with {settled} commands", started.elapsed());
+        let (x, y) = if let Ok(selector) = std::env::var("WC_HOVER_SELECTOR") {
+            let document = view.document();
+            let doc = document.as_deref().expect("document");
+            let id = doc.query_selector(&selector).expect("selector matches");
+            let rect = doc.get_bounding_client_rect(id).expect("element rect");
+            eprintln!("[hover-probe] target {selector} at {:?}", [rect.x, rect.y, rect.w, rect.h]);
+            (rect.x + rect.w / 2.0, rect.y + rect.h / 2.0)
+        } else {
+            let xy = std::env::var("WC_HOVER_XY").expect("set WC_HOVER_SELECTOR or WC_HOVER_XY");
+            let (x, y) = xy.split_once(',').unwrap();
+            (x.parse().unwrap(), y.parse().unwrap())
+        };
+        let mut previous = view.document_and_renderer_current_mut()
+            .and_then(|(_, renderer)| renderer.cached_display_list.clone()).expect("cached list");
+        for (label, (px, py)) in [("hover", (x, y)), ("leave", (1.0, h - 1.0)), ("hover-again", (x, y))] {
+            let started = std::time::Instant::now();
+            let changed = view.handle_mouse_move(px, py);
+            let moved = started.elapsed();
+            let started = std::time::Instant::now();
+            view.paint_into(&mut pixmap, 0, 0, scale);
+            let painted = started.elapsed();
+            let (_, renderer) = view.document_and_renderer_current_mut().expect("renderer");
+            let current = renderer.cached_display_list.clone().expect("list");
+            eprintln!("[hover-probe] {label} at ({px:.1},{py:.1}) changed={changed} move={moved:?} paint={painted:?} tiles={} segments={:?}",
+                renderer.tile_manager.tiles.len(),
+                renderer.paint_segments.as_ref().map(|segments| segments.segments.iter()
+                    .map(|segment| (segment.fixed, segment.backdrop_dependent, segment.tiles.tiles.len()))
+                    .collect::<Vec<_>>()));
+            report_hover_list_diff(label, &previous.commands, &current.commands);
+            let plain = compositor::simple_paint_damage(&previous, &current, scale);
+            let started = std::time::Instant::now();
+            let ink = compositor::simple_paint_damage_with_text_ink(&previous, &current, scale, |command| {
+                text_ink_at_retained_origins(command, &mut renderer.font_system, &mut renderer.swash_cache,
+                    scale, (0.0, 0.0), None)
+            });
+            eprintln!("[hover-probe] {label}: plain_damage={:?} text_ink_damage={:?} ({:?}) rects={:?}",
+                plain.as_ref().map(Vec::len), ink.as_ref().map(Vec::len), started.elapsed(),
+                ink.as_ref().map(|rects| rects.iter().take(12).map(|r| [r.x, r.y, r.w, r.h]).collect::<Vec<_>>()));
+            previous = current;
+        }
+    }
+
+    #[test]
     fn global_text_ink_retention_sticky_scroll_matches_cold_pixels() {
         let html = "<style>html,body{margin:0;background:white;font:18px/24px sans-serif}\
             #sticky{position:sticky;top:3.25px;width:180px;height:44px;opacity:.65;background:#edf}\
@@ -947,7 +1318,7 @@ mod segment_text_ink_retention_tests {
             let mut actual = Pixmap::new((1200.0 * scale) as u32, (180.0 * scale) as u32).unwrap();
             renderer.render(&mut doc, &mut actual, scale);
             assert!(renderer.paint_segments.is_none(), "exercise global tiles, not fixed segments");
-            assert!(renderer.cached_display_list.as_ref().unwrap().has_scroll_dependent_sticky);
+            assert!(!renderer.cached_display_list.as_ref().unwrap().sticky_patches.is_empty());
             for scroll in [24.375, 70.5, 0.0] {
                 doc.scroll_y = scroll;
                 let before = renderer.bitmap_region_test_work[2];
@@ -964,6 +1335,104 @@ mod segment_text_ink_retention_tests {
                 assert!(retained_pixels < cold_pixels,
                     "unchanged distant tiles must survive: {retained_pixels} vs {cold_pixels}");
             }
+        }
+    }
+
+    #[test]
+    fn viewport_sticky_scroll_patches_translation_without_rerecording() {
+        let html = format!("<style>html,body{{margin:0;background:white;font:16px/20px sans-serif}}\
+            #lead{{height:60px;background:#9cf}}\
+            #bar{{position:sticky;top:0;height:30px;background:#c33;color:white}}\
+            .row{{height:40px;border-bottom:1px solid #345}}</style>\
+            <div id=lead>lead</div><div id=bar>Sticky bar text</div>{}",
+            "<div class=row>row text</div>".repeat(80));
+        for scale in [1.0, 2.0] {
+            let mut renderer = Box::new(Renderer::from_font_system(
+                crate::layout::inline_layout::cache_test_font_system(false)));
+            renderer.use_tiles = true;
+            renderer.retained_pictures_native = false;
+            renderer.retained_pictures_software = false;
+            let mut doc = renderer.load_html_vp(&html, 320.0, 200.0);
+            let mut actual = Pixmap::new((320.0 * scale) as u32, (200.0 * scale) as u32).unwrap();
+            renderer.render(&mut doc, &mut actual, scale);
+            let list = renderer.cached_display_list.as_ref().unwrap();
+            assert!(!list.has_scroll_dependent_sticky);
+            assert_eq!(list.sticky_patches.len(), 1);
+            let mut recorded = list.sticky_patches[0].recorded;
+            for (scroll, patched) in [(10.0, true), (61.0, true), (140.0, true), (400.0, true),
+                (30.0, true), (24.375, false), (0.0, true)]
+            {
+                doc.scroll_y = scroll;
+                renderer.render(&mut doc, &mut actual, scale);
+                let current = renderer.cached_display_list.as_ref().unwrap().sticky_patches[0].recorded;
+                if patched {
+                    assert_eq!(current, recorded, "scroll={scroll} DPR={scale}: patched, not re-recorded");
+                }
+                renderer.paint_segments = None;
+                renderer.cached_content_surface = None;
+                renderer.tile_manager.invalidate_all();
+                renderer.invalidate_display_list();
+                let mut cold = Pixmap::new(actual.width(), actual.height()).unwrap();
+                renderer.render(&mut doc, &mut cold, scale);
+                pixels_equal(&actual, &cold, &format!("sticky scroll={scroll} DPR={scale}"));
+                recorded = renderer.cached_display_list.as_ref().unwrap().sticky_patches[0].recorded;
+            }
+        }
+    }
+
+    #[test]
+    fn viewport_sticky_scroll_patches_boxes_and_native_controls_exactly() {
+        // The subtree is recorded box-relative, so a patched list equals its
+        // fresh recording and native controls patch exactly (rounded corners at
+        // fractional positions included). A fixed sibling exercises segments.
+        for (content, patches) in [
+            ("<span style='border:1px solid #c0c0c0;padding:1px'>boxed</span>", true),
+            ("<span style='border:1px solid #c0c0c0;border-radius:3px;background:#eee;padding:1px'>round</span>", true),
+            ("<span style='display:inline-block;border:2px inset;padding:1px 2px'>inset</span>", true),
+            ("<span style='display:inline-block;font:15px/1.37 sans-serif;padding:.37em;margin-top:.33em;border:1px solid #888'>metrics</span>", true),
+            ("<input value='query text'>", true),
+            ("<input type=checkbox checked>", true),
+            ("<select><option>Pick</option></select>", true),
+        ] {
+        for fixed in ["", "<div style='position:fixed;right:0;bottom:0;width:20px;height:20px;background:#0a0'></div>"] {
+            let html = format!("<style>html,body{{margin:0;background:white;font:16px/20px sans-serif}}\
+                #lead{{height:60px;background:#9cf}}\
+                #bar{{position:sticky;top:-1px;z-index:26;height:40px;background:#c33;color:white}}\
+                .row{{height:40px;border-bottom:1px solid #345}}</style>\
+                {fixed}<div id=lead>lead</div><div id=bar>Search {content}</div>{}",
+                "<div class=row>row text</div>".repeat(80));
+            for scale in [1.0, 2.0] {
+                let mut renderer = Box::new(Renderer::from_font_system(
+                    crate::layout::inline_layout::cache_test_font_system(false)));
+                renderer.use_tiles = true;
+                renderer.retained_pictures_native = false;
+                renderer.retained_pictures_software = false;
+                let mut doc = renderer.load_html_vp(&html, 320.0, 200.0);
+                let mut actual = Pixmap::new((320.0 * scale) as u32, (200.0 * scale) as u32).unwrap();
+                renderer.render(&mut doc, &mut actual, scale);
+                let list = renderer.cached_display_list.as_ref().unwrap();
+                assert!(!list.has_scroll_dependent_sticky);
+                assert_eq!(list.sticky_patches.len(), 1);
+                assert_eq!(renderer.paint_segments.is_some(), !fixed.is_empty(), "{content}");
+                let mut recorded = list.sticky_patches[0].recorded;
+                for scroll in [10.0, 61.0, 140.0, 400.0, 30.0, 0.0] {
+                    doc.scroll_y = scroll;
+                    renderer.render(&mut doc, &mut actual, scale);
+                    let current = renderer.cached_display_list.as_ref().unwrap().sticky_patches[0].recorded;
+                    if patches {
+                        assert_eq!(current, recorded, "{content} scroll={scroll} DPR={scale}: patched, not re-recorded");
+                    }
+                    renderer.paint_segments = None;
+                    renderer.cached_content_surface = None;
+                    renderer.tile_manager.invalidate_all();
+                    renderer.invalidate_display_list();
+                    let mut cold = Pixmap::new(actual.width(), actual.height()).unwrap();
+                    renderer.render(&mut doc, &mut cold, scale);
+                    pixels_equal(&actual, &cold, &format!("sticky {content}{fixed} scroll={scroll} DPR={scale}"));
+                    recorded = renderer.cached_display_list.as_ref().unwrap().sticky_patches[0].recorded;
+                }
+            }
+        }
         }
     }
 
@@ -1048,7 +1517,7 @@ fn render_binds_glyph_cache_to_same_count_font_source_replacements() {
         "fixture must visibly paint text");
     let mut probe = cosmic_text::Buffer::new(&mut renderer.font_system,
         cosmic_text::Metrics::new(18.0, 24.0));
-    probe.set_text(&mut renderer.font_system, "F",
+    probe.set_text("F",
         &cosmic_text::Attrs::new().family(cosmic_text::Family::Name("Rune Cache Fixture")),
         cosmic_text::Shaping::Advanced, None);
     probe.shape_until_scroll(&mut renderer.font_system, false);
@@ -1105,6 +1574,171 @@ fn retained_picture_clear_of_root_scrollbar(
     let right = plan.viewport_right(scroll_x, scale * zoom) * zoom;
     right.is_finite()
         && right <= retained_picture_root_clip_width(scale, width, vertical, scrollbar)
+}
+
+fn has_vertical_control_layout(node: &WebCore) -> bool {
+    node.style.text.writing_mode != WritingMode::HorizontalTB
+        && (node.tag == "textarea" || is_vertical_single_line_text_input(node))
+}
+
+fn native_control_value_for_geometry(node: &WebCore) -> (String, bool, usize) {
+    let raw = crate::types::input_value(node);
+    let count = raw.chars().count();
+    let password = node.tag == "input" && node.attributes.get("type")
+        .is_some_and(|value| value.eq_ignore_ascii_case("password"));
+    // Store only the displayed mask for passwords in the geometry cache.
+    let source = if password { "\u{2022}".repeat(count) } else { raw };
+    (source, password, count)
+}
+
+pub(crate) fn is_horizontal_text_input(node: &WebCore) -> bool {
+    node.tag == "input"
+        && node.style.text.writing_mode == WritingMode::HorizontalTB
+        && crate::types::input_uses_minimum_normal_line_height(
+            node.attributes.get("type").map_or("", String::as_str),
+        )
+}
+
+pub(crate) fn is_horizontal_rtl_text_input(node: &WebCore) -> bool {
+    is_horizontal_text_input(node) && node.style.text.direction == Direction::RTL
+}
+
+// Use one physical origin for the shaped run. The indentation reduces or
+// expands the RTL alignment band at its right edge. Overfull text aligns
+// to that edge and extends towards negative x.
+#[allow(clippy::too_many_arguments)]
+fn horizontal_rtl_input_origin(
+    fonts: &mut FontSystem,
+    text: &str,
+    typography: &display_list::PlaceholderTypography,
+    line_height: f32,
+    scale: f32,
+    viewport_width: f32,
+    align: TextAlign,
+    indent: f32,
+) -> f32 {
+    let width = display_list_replay::painted_control_extent(fonts, text, typography, line_height, scale).0;
+    let available = viewport_width - indent - width;
+    if available < 0.0 {
+        return available;
+    }
+    match align {
+        TextAlign::Right | TextAlign::Start => available,
+        TextAlign::Center => available * 0.5,
+        _ => 0.0,
+    }
+}
+
+pub(crate) fn horizontal_input_scroll_width(
+    fonts: &mut FontSystem,
+    node: &WebCore,
+    width: f32,
+    root_font_px: f32,
+    metrics: &crate::types::FontRelativeMetrics,
+) -> f32 {
+    let (value, password, _) = native_control_value_for_geometry(node);
+    if value.is_empty() {
+        return width;
+    }
+    let typography = display_list_builder::native_control_typography(
+        node, &node.style, root_font_px, root_font_px, width, metrics,
+    );
+    let text = if password { value }
+        else { display_list_builder::apply_text_transform(&value, typography.text_transform) };
+    let line_height = typography.used_line_height(fonts, true);
+    let indent = display_list_builder::native_control_text_indent(
+        node, typography.font_size, root_font_px, width, metrics,
+    );
+    if node.style.text.direction == Direction::RTL {
+        let origin = horizontal_rtl_input_origin(fonts, &text, &typography, line_height, 1.0,
+            width, node.style.text.text_align, indent);
+        width - origin.min(0.0)
+    } else {
+        horizontal_ltr_input_scroll_width(fonts, &text, &typography, line_height, 1.0,
+            width, node.style.text.text_align, indent)
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn horizontal_ltr_input_scroll_width(
+    fonts: &mut FontSystem,
+    text: &str,
+    typography: &display_list::PlaceholderTypography,
+    line_height: f32,
+    scale: f32,
+    width: f32,
+    align: TextAlign,
+    indent: f32,
+) -> f32 {
+    if text.is_empty() { return width; }
+    let text_width = display_list_replay::painted_control_extent(fonts, text, typography, line_height, scale).0;
+    let free = (width - text_width).max(0.0);
+    let offset = match align {
+        TextAlign::Center => free * 0.5,
+        TextAlign::Right | TextAlign::End => free,
+        _ => 0.0,
+    };
+    width.max(text_width + offset + indent)
+}
+
+pub(crate) fn is_vertical_single_line_text_input(node: &WebCore) -> bool {
+    node.tag == "input" && node.style.text.writing_mode != WritingMode::HorizontalTB
+        && crate::types::input_uses_minimum_normal_line_height(
+            node.attributes.get("type").map_or("", String::as_str),
+        )
+}
+
+// The single-line editor clips in the content box's inline axis and uses
+// the padding box across the line. Pointer hit and caret paint use this rect.
+pub(crate) fn native_control_paint_content_rect(node: &WebCore) -> Rect {
+    if is_vertical_single_line_text_input(node) {
+        let content = node.layout.content_rect;
+        let padding = node.layout.padding_rect;
+        return Rect::new(padding.x, content.y, padding.w, content.h);
+    }
+    let mut rect = native_control_content_rect(node);
+    if node.tag == "textarea" && has_vertical_control_layout(node) {
+        rect.y += node.vertical_mode_inline_gutters().0;
+        rect.h = node.scrollport_content_height();
+    }
+    rect
+}
+
+pub(crate) fn vertical_text_control_extent(
+    fonts: &mut FontSystem,
+    node: &WebCore,
+    value: &str,
+    size: (f32, f32),
+    root_font_px: f32,
+    metrics: &crate::types::FontRelativeMetrics,
+) -> (f32, f32) {
+    let style = &node.style;
+    let typography = display_list_builder::native_control_typography(
+        node, style, root_font_px, root_font_px, size.1, metrics,
+    );
+    let single_line = node.tag == "input";
+    let input_layout;
+    let layout = if single_line {
+        let indent = display_list_builder::native_control_text_indent(
+            node, typography.font_size, root_font_px, size.1, metrics,
+        );
+        input_layout = display_list_builder::vertical_input_text_layout(node, size.1, indent);
+        &input_layout
+    } else {
+        let Some(layout) = typography.layout.as_deref() else { return size };
+        layout
+    };
+    let password = single_line && node.attributes.get("type")
+        .is_some_and(|type_name| type_name.eq_ignore_ascii_case("password"));
+    let text = if password {
+        "\u{2022}".repeat(value.chars().count())
+    } else {
+        display_list_builder::apply_text_transform(value, typography.text_transform)
+    };
+    let body = display_list_replay::textarea_lines::layout_vertical_value(
+        fonts, &text, style, style, &typography, layout, size, single_line, style.text.color,
+    );
+    (body.layout.scroll_width, body.layout.scroll_height)
 }
 
 fn native_control_content_rect(node: &WebCore) -> Rect {
@@ -2121,7 +2755,7 @@ fn renderer_idle_explicit_style_layout_consumes_ready_font_batch() {
         (true, true)
     );
     assert!(renderer.font_system.db().len() > faces);
-    assert_eq!(doc.get_node(id).unwrap().style.color, Color::rgb(0, 0, 255));
+    assert_eq!(doc.get_node(id).unwrap().style.text.color, Color::rgb(0, 0, 255));
     assert!(!renderer.pending_resource_relayout);
     assert!(!doc.style_dirty);
     let generation = doc.layout_generation;
@@ -2564,6 +3198,37 @@ fn native_control_text_rect(node: &WebCore) -> Rect {
     }
 }
 
+struct VerticalControlLayoutKey {
+    document_serial: u64,
+    node_id: u32,
+    size: (f32, f32),
+    length_context: Option<crate::types::ControlLengthContext>,
+    style: std::sync::Arc<ComputedStyle>,
+    root_style: std::sync::Arc<ComputedStyle>,
+    font_signature: u64,
+    password: bool,
+    source: String,
+}
+
+impl VerticalControlLayoutKey {
+    fn matches(&self, other: &Self) -> bool {
+        self.document_serial == other.document_serial
+            && self.node_id == other.node_id
+            && self.size == other.size
+            && self.length_context == other.length_context
+            && std::sync::Arc::ptr_eq(&self.style, &other.style)
+            && std::sync::Arc::ptr_eq(&self.root_style, &other.root_style)
+            && self.font_signature == other.font_signature
+            && self.password == other.password
+            && self.source == other.source
+    }
+}
+
+struct VerticalControlLayout {
+    key: VerticalControlLayoutKey,
+    geometry: display_list_replay::textarea_lines::VerticalControlGeometry,
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct NativeControlPaintState {
     node_id: u32,
@@ -2584,24 +3249,25 @@ pub(crate) fn ordinary_hover_context_supported(node: &WebCore) -> bool {
     let style = &node.style;
     let rare = style.rare();
     node.shadow_root.is_none()
-        && matches!(style.position, Position::Static | Position::Relative)
-        && style.float == Float::None
-        && style.visibility && style.opacity == 1.0
-        && !style.has_transform() && !style.will_change_transform
-        && (style.perspective.is_empty() || style.perspective == "none")
+        && matches!(style.box_.position, Position::Static | Position::Relative)
+        && style.box_.float == Float::None
+        && style.text.visibility && style.effects.opacity == 1.0
+        && !style.has_transform() && !style.effects.will_change_transform
+        && (style.effects.perspective.is_empty() || style.effects.perspective == "none")
         && (style.transform_style_3d.is_empty() || style.transform_style_3d == "flat")
-        && style.css_filter.ops.is_empty() && rare.filter.is_empty() && rare.backdrop_filter.is_empty()
-        && style.mix_blend_mode == MixBlendMode::Normal
+        && style.effects.css_filter.ops.is_empty() && rare.filter.is_empty() && rare.backdrop_filter.is_empty()
+        && style.effects.mix_blend_mode == MixBlendMode::Normal
         && rare.mask_image_url.is_empty() && rare.mask_gradient.is_none()
         && rare.mask_image_set_source.is_none() && rare.additional_mask_images.is_empty()
-        && style.clip_path.kind == ClipPathKind::None && style.clip_rect.is_none()
-        && style.overflow_x == Overflow::Visible && style.overflow_y == Overflow::Visible
+        && !style.effects.clip_path.is_set() && style.box_.clip_rect.is_none()
+        && style.box_.overflow_x == Overflow::Visible && style.box_.overflow_y == Overflow::Visible
         && node.layout.scroll_left == 0.0 && node.layout.scroll_top == 0.0
         && !node.has_layout_containment() && !node.has_paint_containment()
-        && style.column_count.is_none() && style.column_width == CssLength::Auto
-        && style.box_shadow.is_empty() && style.text_shadow.is_empty()
-        && style.background_clip != BackgroundClip::Text
-        && style.background_image_url.is_empty() && rare.additional_background_layers.is_empty()
+        && style.layout.column_count.is_none() && style.layout.column_width == CssLength::Auto
+        && style.layout.column_height.is_auto()
+        && style.effects.box_shadow.is_empty() && style.text_shadow.is_empty()
+        && !matches!(style.background.background_clip, BackgroundClip::Text | BackgroundClip::BorderAreaText)
+        && style.background.background_image_url.is_empty() && rare.additional_background_layers.is_empty()
         && style.before_content.is_empty() && style.after_content.is_empty()
         && style.before_style.is_none() && style.after_style.is_none()
         && !matches!(node.tag.as_str(), "svg" | "math" | "canvas" | "iframe" | "img"
@@ -2611,8 +3277,8 @@ pub(crate) fn ordinary_hover_context_supported(node: &WebCore) -> bool {
 pub(crate) fn ordinary_hover_range_owner_supported(node: &WebCore) -> bool {
     node.node_id != 0 && !matches!(node.tag.as_str(), "html" | "body")
         && matches!(node.used_display(), Display::Block | Display::FlowRoot)
-        && (node.style.isolation
-            || (node.style.position == Position::Relative && !node.style.z_index_is_auto))
+        && (node.style.effects.isolation
+            || (node.style.box_.position == Position::Relative && !node.style.box_.z_index_is_auto))
 }
 
 #[derive(Default)]
@@ -2646,7 +3312,7 @@ impl NativeProgressTransformContext {
         }
         if ![to_document.sx, to_document.ky, to_document.kx, to_document.sy,
             to_document.tx, to_document.ty].iter().all(|value| value.is_finite())
-            || to_document.invert().is_none()
+            || to_document.checked_invert().is_none()
         { return None; }
         Some(Self { to_document, commands: commands.to_vec() })
     }
@@ -2941,9 +3607,12 @@ fn native_progress_affine_mixed_batch_matches_fresh_pixels_without_recording() {
                 let mut renderer = Box::new(Renderer::from_font_system(
                     crate::layout::inline_layout::cache_test_font_system(false)));
                 renderer.use_tiles = tiled;
+                // No author border: it would devolve the bars to primitive
+                // appearance (css-ui-4 §7.2), and these must stay native. The
+                // 5px padding keeps the old 3px padding + 2px border geometry.
                 let mut doc = renderer.load_html_vp(&format!(
                     "<style>html,body{{margin:0;background:white}}progress{{display:block;\
-                    width:100px;height:20px;margin:0;padding:3px;border:2px solid #999;accent-color:red}}\
+                    width:100px;height:20px;margin:0;padding:5px;accent-color:red}}\
                     #plain{{position:absolute;left:20px;top:20px}}\
                     #edge{{position:absolute;left:490px;top:200px;transform:scale(1.4,.8)}}\
                     #owner{{position:absolute;left:420.25px;top:70.5px;width:180px;height:90px;\
@@ -4453,6 +5122,9 @@ pub struct Renderer {
     background_attachments: background_attachment::BackgroundAttachments,
     // Samples baked into published commands, independent of presented pixels.
     cached_display_list_animation_sample: std::collections::HashMap<u32, Vec<(String, String)>>,
+    /// The `<use>` instance samples the display list was recorded with
+    /// (`Document::use_instance_samples`); a change re-records it.
+    cached_use_instance_samples: std::collections::HashMap<u32, std::sync::Arc<Vec<(u32, Vec<(String, String)>)>>>,
     background_position_commands: background_position::BackgroundPositionCommands,
     #[cfg(test)]
     animation_command_test_work: [u64; 4],
@@ -4462,14 +5134,23 @@ pub struct Renderer {
     cached_display_list_scroll: (f32, f32),
     cached_animation_nested_scroll: Vec<(u32, u32, u32)>,
     cached_text_selection: Vec<(u32, usize, usize)>,
+    /// Custom highlight stretches the cached display list was built with.
+    cached_highlight_segments: Vec<crate::dom::highlight_registry::HighlightSegment>,
+    cached_replaced_targets: Vec<(Option<u32>, usize, u32)>,
     cached_tile_paint_key: Option<(u64, f32, f32, f32, tiny_skia::Color)>,
     cached_scroll_x: f32,
     cached_scroll_y: f32,
     cached_paint_top: f32,
     cached_paint_bottom: f32,
     cached_hovered_id: u32,
+    cached_svg_use_hover_id: u32,
     display_list_dirty: bool,
     cached_layout_generation: u64,
+    /// The `Document::document_serial` the cached commands and pixels were
+    /// recorded from: another document can reach the same layout generation.
+    cached_document_serial: u64,
+    /// Scoped transitions whose held images were recorded for this document.
+    cached_scoped_frame_ids: Vec<(u32, bool)>,
     cached_content_surface: Option<Pixmap>,
     painted_validation_overlay: Option<Rect>,
     cached_surface_animation_rects: Vec<Rect>,
@@ -4497,6 +5178,7 @@ pub struct Renderer {
     #[cfg(test)]
     native_control_cache_copy_work: [u64; 3], // ROI bytes, full bytes, surface allocations
     native_vertical_goal: Option<(u32, usize, u64, Option<f32>)>,
+    vertical_control_layout_cache: Option<Box<VerticalControlLayout>>,
     paint_only_display_list_dirty: bool,
     paint_only_animation_update: bool,
     dynamic_bitmap_paint_pending: bool,
@@ -4578,6 +5260,67 @@ fn copy_surface_shifted_y(src: &[u8], dst: &mut [u8], width: u32, height: u32, d
     }
 }
 
+/// Root viewport scrollbar paint, shared by the full render and visible
+/// checkpoints so a first (checkpoint) frame never flickers its scrollbar in.
+/// `width`/`height` are the target's logical size (pixels / `scale`).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn paint_root_viewport_scrollbar(
+    pixmap: &mut Pixmap, scale: f32, width: f32, height: f32,
+    view_h: f32, doc_h: f32, scroll_y: f32,
+    root_style: &crate::types::ComputedStyle, scroll_locked: bool,
+) {
+    let scrollbar_w = root_style.scrollbar_width_px();
+    if !(doc_h > view_h && scrollbar_w > 0.0 && !scroll_locked) { return; }
+    let (default_thumb, default_track) = crate::types::scrollbar_hit::default_scrollbar_colors();
+    let thumb_col = root_style.scrollbar_thumb_color.unwrap_or(default_thumb);
+    let track_col = root_style.scrollbar_track_color.unwrap_or(default_track);
+    let track_h = height;
+    let (thumb_h, thumb_y, _) =
+        crate::types::scrollbar_hit::viewport_scrollbar_thumb(track_h, view_h, doc_h, scroll_y);
+    let track_x = width - scrollbar_w;
+    let ts = Transform::from_scale(scale, scale);
+    let mut paint = Paint::default();
+    paint.set_color(track_col.to_tiny_skia());
+    if let Some(r) = SkRect::from_xywh(track_x, 0.0, scrollbar_w, track_h) {
+        pixmap.guarded_fill_rect(r, &paint, ts, None);
+    }
+    paint.set_color(thumb_col.to_tiny_skia());
+    if let Some(path) = rounded_rect_path(
+        track_x + 1.0, thumb_y + 1.0, (scrollbar_w - 2.0).max(1.0), thumb_h - 2.0, 3.0,
+    ) {
+        pixmap.guarded_fill_path(&path, &paint, FillRule::Winding, ts, None);
+    }
+}
+
+/// A bottom viewport track receives the scroll distance from the left edge.
+/// The established right-hand track owns the corner when both bars appear.
+#[allow(clippy::too_many_arguments)]
+fn paint_root_viewport_horizontal_scrollbar(
+    pixmap: &mut Pixmap, scale: f32, width: f32, height: f32,
+    view_w: f32, doc_w: f32, scroll_from_left: f32,
+    root_style: &crate::types::ComputedStyle, scroll_locked: bool, vertical_track: bool,
+) {
+    let scrollbar_h = root_style.scrollbar_width_px();
+    if !(doc_w > view_w && scrollbar_h > 0.0 && !scroll_locked) { return; }
+    let track_w = (width - if vertical_track { scrollbar_h } else { 0.0 }).max(0.0);
+    let track_y = (height - scrollbar_h).max(0.0);
+    let (thumb_w, thumb_x, _) = crate::types::scrollbar_hit::viewport_scrollbar_thumb(
+        track_w, view_w, doc_w, scroll_from_left);
+    let (default_thumb, default_track) = crate::types::scrollbar_hit::default_scrollbar_colors();
+    let transform = Transform::from_scale(scale, scale);
+    let mut paint = Paint::default();
+    paint.set_color(root_style.scrollbar_track_color.unwrap_or(default_track).to_tiny_skia());
+    if let Some(track) = SkRect::from_xywh(0.0, track_y, track_w, scrollbar_h) {
+        pixmap.guarded_fill_rect(track, &paint, transform, None);
+    }
+    paint.set_color(root_style.scrollbar_thumb_color.unwrap_or(default_thumb).to_tiny_skia());
+    if let Some(thumb) = rounded_rect_path(thumb_x + 1.0, track_y + 1.0,
+        thumb_w - 2.0, (scrollbar_h - 2.0).max(1.0), 3.0)
+    {
+        pixmap.guarded_fill_path(&thumb, &paint, FillRule::Winding, transform, None);
+    }
+}
+
 fn bitmap_region_replay_supported(list: &display_list::DisplayList) -> bool {
     use display_list::PaintCmd;
     list.fixed_commands.is_empty() && !list.commands.iter().any(|command| matches!(command,
@@ -4593,6 +5336,16 @@ fn retained_tile_replay_phase(regional: bool, native_control: bool) -> crate::pr
     } else {
         crate::profile::Phase::TileRaster
     }
+}
+
+fn list_damage_region_key_matches(
+    previous: Option<(u64, f32, f32, f32, tiny_skia::Color)>,
+    current: (u64, f32, f32, f32, tiny_skia::Color),
+    tile_scale: f32,
+    has_transform_overrides: bool,
+) -> bool {
+    !has_transform_overrides && previous == Some(current)
+        && tile_scale.is_finite() && tile_scale > 0.0 && tile_scale == current.1
 }
 
 #[cfg(test)]
@@ -5097,7 +5850,7 @@ fn fill_physical_rect(
     let mut paint = Paint::default();
     paint.set_color(color);
     if let Some(rect) = SkRect::from_xywh(x as f32, y as f32, w as f32, h as f32) {
-        pixmap.fill_rect(rect, &paint, Transform::identity(), None);
+        pixmap.guarded_fill_rect(rect, &paint, Transform::identity(), None);
     }
 }
 
@@ -5708,6 +6461,10 @@ pub(crate) struct AnimationGeometryCache {
 struct AnimationPaintGeometry {
     bounds: Vec<(u32, Rect)>,
     transforms: std::collections::HashMap<u32, [f32; 6]>,
+    /// Sampled transforms whose element is drawn from a 3D plane (a parent's
+    /// `perspective`, a `preserve-3d` context or depth functions). Replay's
+    /// 2D slot cannot express their projection, so the list is re-recorded.
+    projected: Vec<u32>,
     nested_scroll_epoch: Vec<(u32, u32, u32)>,
     retained_path: Option<AnimationTransformPath>,
     valid_paths: bool,
@@ -5797,7 +6554,7 @@ fn animation_override_rects_projected(
     #[cfg(test)]
     if path.is_none() { ANIMATION_FULL_WALKS.with(|count| count.set(count.get() + 1)); }
     struct PaintOwner<'a> {
-        properties: u128,
+        properties: crate::types::InheritedPropertyMask,
         node_id: u32,
         parent: Option<&'a PaintOwner<'a>>,
     }
@@ -5830,7 +6587,7 @@ fn animation_override_rects_projected(
         overrides: &std::collections::HashMap<u32, Vec<(String, String)>>,
         out: &mut Vec<(u32, Rect)>,
         ctx: &crate::types::TransformCtx,
-        inherited_paint: u128,
+        inherited_paint: crate::types::InheritedPropertyMask,
         owners: Option<&PaintOwner<'_>>,
         opacity_owners: Option<&OpacityOwner<'_>>,
         mut geometry: Geometry,
@@ -5839,6 +6596,8 @@ fn animation_override_rects_projected(
         collect_transforms: bool,
         path: Option<&AnimationTransformPath>,
         build_path: bool,
+        parent_3d: bool,
+        projected: &mut Vec<u32>,
     ) -> Result<Option<AnimationTransformPath>, ()> {
         #[cfg(test)]
         ANIMATION_BOUNDS_NODE_VISITS.with(|count| count.set(count.get() + 1));
@@ -5875,6 +6634,12 @@ fn animation_override_rects_projected(
                 style
             });
         let style = sampled_style.as_ref().unwrap_or(&node.style);
+        // css-transforms-2 §6: such an element's recorded matrix is its
+        // plane's homography (or a projection layer), not the 2D matrix.
+        let renders_3d = sampled_style.is_some() && node.transform_applies() && (parent_3d
+            || transform_3d::used_preserve_3d(node)
+            || transform_3d::has_depth_ops(style) || transform_3d::has_depth_ops(&node.style));
+        if renders_3d { projected.push(node.node_id); }
         let mut child_geometry = geometry;
         if node.transform_applies() && style.has_transform() {
             let mut reference = crate::types::transform_reference_rect_for_style(node, style);
@@ -5884,21 +6649,21 @@ fn animation_override_rects_projected(
                 font_px: style.font_size_px(ctx.root_font_px, ctx.root_font_px),
                 ..*ctx
             };
-            let [a, b, c, d, e, f] = display_list_builder::compute_transform_matrix(
-                style, &reference, &local_ctx);
-            if collect_transforms && sampled_style.is_some() {
+            let [a, b, c, d, e, f] = display_list_builder::node_transform_matrix(
+                node, style, &reference, &local_ctx);
+            if collect_transforms && sampled_style.is_some() && !renders_3d {
                 transforms.insert(node.node_id, [a, b, c, d, e, f]);
             }
             child_geometry.transform = geometry.transform.pre_concat(
                 tiny_skia::Transform::from_row(a, b, c, d, e, f));
-        } else if collect_transforms && sampled_style.is_some() && node.transform_applies() {
+        } else if collect_transforms && sampled_style.is_some() && node.transform_applies() && !renders_3d {
             // A sampled `none` must replace an existing recorded transform.
             transforms.insert(node.node_id, [1.0, 0.0, 0.0, 1.0, 0.0, 0.0]);
         }
         child_geometry.offset.0 -= node.layout.scroll_left;
         child_geometry.offset.1 -= node.layout.scroll_top;
         let inherited_paint = inherited_paint & !node.style.local_inherited_properties;
-        let own_paint = props.into_iter().flatten().fold(0, |mask, (property, _)| {
+        let own_paint = props.into_iter().flatten().fold(crate::types::InheritedPropertyMask::EMPTY, |mask, (property, _)| {
             if crate::types::animation_runtime::animation_property_affects_layout(property) {
                 mask
             } else {
@@ -5913,7 +6678,7 @@ fn animation_override_rects_projected(
             node_id: node.node_id,
             parent: owners,
         };
-        let child_owners = if own_paint == 0 { owners } else { Some(&owner) };
+        let child_owners = if own_paint.is_empty() { owners } else { Some(&owner) };
         // Opacity composites a whole subtree, unlike an inherited color.
         // Accumulate its descendants into the existing owner's damage entry
         // during this traversal, including relative/absolute visible overflow.
@@ -5933,7 +6698,7 @@ fn animation_override_rects_projected(
         } else {
             opacity_owners
         };
-        if props.is_some() || inherited_paint != 0 || opacity_owners.is_some() {
+        if props.is_some() || !inherited_paint.is_empty() || opacity_owners.is_some() {
             let mut rect = node.layout.border_rect;
             if rect.w <= 0.0 || rect.h <= 0.0 {
                 rect = node.layout.margin_rect;
@@ -6003,6 +6768,11 @@ fn animation_override_rects_projected(
             if props.is_some() && opacity_index.is_none() {
                 out.push((node.node_id, rect));
             }
+            if renders_3d {
+                // A projected plane can land anywhere in the viewport.
+                out.push((node.node_id, Rect::new(geometry.document_scroll.0, geometry.document_scroll.1,
+                    ctx.viewport_w, ctx.viewport_h)));
+            }
             // Keep damage attached to its sampled owner, not to a descendant
             // with no override (which would be mistaken for a finished animation).
             let mut pending = inherited_paint & !own_paint;
@@ -6012,13 +6782,15 @@ fn animation_override_rects_projected(
                     out.push((owner.node_id, rect));
                     pending &= !owner.properties;
                 }
-                if pending == 0 {
+                if pending.is_empty() {
                     break;
                 }
                 inherited_owner = owner.parent;
             }
             }
         }
+        let child_3d = node.transform_applies() && (transform_3d::used_preserve_3d(node)
+            || !matches!(node.style.effects.perspective.trim(), "" | "none"));
         let mut retained = AnimationTransformPath {
             node_id: node.node_id,
             owners: usize::from(props.is_some()),
@@ -6029,13 +6801,13 @@ fn animation_override_rects_projected(
                 let child = node.children.get(*index).ok_or(())?;
                 walk(child, overrides, out, ctx, propagated_paint, child_owners, child_opacity_owners,
                     child_geometry, transforms, nested_scroll_epoch, collect_transforms,
-                    Some(child_path), false)?;
+                    Some(child_path), false, child_3d, projected)?;
             }
         } else {
             for (index, child) in node.children.iter().enumerate() {
                 if let Some(child_path) = walk(child, overrides, out, ctx, propagated_paint, child_owners,
                     child_opacity_owners, child_geometry, transforms, nested_scroll_epoch,
-                    collect_transforms, None, build_path)?
+                    collect_transforms, None, build_path, child_3d, projected)?
                 {
                     retained.owners += child_path.owners;
                     retained.children.push((index, child_path));
@@ -6051,6 +6823,7 @@ fn animation_override_rects_projected(
     let mut out = Vec::new();
     let mut transforms = std::collections::HashMap::new();
     let mut nested_scroll_epoch = Vec::new();
+    let mut projected = Vec::new();
     let initial = ComputedStyle::INITIAL_FONT_SIZE_PX;
     let root_font_px = root.style.font_size_px(initial, initial);
     let retained = walk(
@@ -6063,7 +6836,7 @@ fn animation_override_rects_projected(
             viewport_w,
             viewport_h,
         },
-        0,
+        crate::types::InheritedPropertyMask::EMPTY,
         None,
         None,
         Geometry {
@@ -6078,10 +6851,12 @@ fn animation_override_rects_projected(
         collect_transforms,
         path,
         build_path,
+        false,
+        &mut projected,
     );
     let valid_paths = retained.is_ok();
     AnimationPaintGeometry {
-        bounds: out, transforms, nested_scroll_epoch,
+        bounds: out, transforms, nested_scroll_epoch, projected,
         retained_path: retained.ok().flatten(), valid_paths,
     }
 }
@@ -6132,7 +6907,8 @@ pub(crate) fn animation_transform_matrix(
         font_px: style.font_size_px(context.root_font_px, context.root_font_px),
         ..*context
     };
-    Some(display_list_builder::compute_transform_matrix(
+    Some(display_list_builder::node_transform_matrix(
+        node,
         &style,
         &crate::types::transform_reference_rect_for_style(node, &style),
         &context,
@@ -6877,7 +7653,7 @@ impl Renderer {
     }
 
     /// Initialize from caller-supplied real fonts without system discovery.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "replay"))]
     pub(crate) fn from_font_system(fonts: FontSystem) -> Self {
         let font_system = {
             let _setup = crate::profile::span(crate::profile::Phase::FontSystemSetup);
@@ -6911,6 +7687,13 @@ impl Renderer {
         self.system_fonts_pending = false;
         if changed {
             configure_generic_font_families(&mut self.font_system);
+            // The merge rebuilds the system with cosmic-text's own fallback lists.
+            #[cfg(target_os = "macos")]
+            {
+                let merged = std::mem::replace(&mut self.font_system,
+                    FontSystem::new_with_locale_and_db(String::new(), fontdb::Database::new()));
+                self.font_system = configure_macos_fallback(merged);
+            }
             crate::layout::inline_layout::reset_font_family_caches();
             self.shape_buf = None;
             self.system_font_reflow_pending = true;
@@ -6926,6 +7709,8 @@ impl Renderer {
 
     fn configure_complete_font_system(mut fonts: FontSystem) -> FontSystem {
         configure_generic_font_families(&mut fonts);
+        #[cfg(target_os = "macos")]
+        let fonts = configure_macos_fallback(fonts);
         crate::layout::inline_layout::reset_font_family_caches();
         fonts
     }
@@ -6957,6 +7742,7 @@ impl Renderer {
             cached_display_list: None,
             background_attachments: Default::default(),
             cached_display_list_animation_sample: Default::default(),
+            cached_use_instance_samples: Default::default(),
             background_position_commands: Default::default(),
             #[cfg(test)]
             animation_command_test_work: [0; 4],
@@ -6966,14 +7752,19 @@ impl Renderer {
             cached_display_list_scroll: (f32::NAN, f32::NAN),
             cached_animation_nested_scroll: Vec::new(),
             cached_text_selection: Vec::new(),
+            cached_highlight_segments: Vec::new(),
+            cached_replaced_targets: Vec::new(),
             cached_tile_paint_key: None,
             cached_scroll_x: 0.0,
             cached_scroll_y: 0.0,
             cached_paint_top: 0.0,
             cached_paint_bottom: 0.0,
             cached_hovered_id: 0,
+            cached_svg_use_hover_id: 0,
             display_list_dirty: true,
             cached_layout_generation: 0,
+            cached_document_serial: 0,
+            cached_scoped_frame_ids: Vec::new(),
             cached_content_surface: None,
             painted_validation_overlay: None,
             cached_surface_animation_rects: Vec::new(),
@@ -7001,6 +7792,7 @@ impl Renderer {
             #[cfg(test)]
             native_control_cache_copy_work: [0; 3],
             native_vertical_goal: None,
+            vertical_control_layout_cache: None,
             paint_only_display_list_dirty: false,
             paint_only_animation_update: false,
             dynamic_bitmap_paint_pending: false,
@@ -7034,13 +7826,14 @@ impl Renderer {
         }
     }
 
-    pub(crate) fn set_canvas_background(&mut self, color: tiny_skia::Color) {
-        if self.canvas_background != color {
-            self.canvas_background = color;
-            self.invalidate_display_list();
-            self.tile_manager.invalidate_all();
-            self.paint_segments = None;
-        }
+    /// Returns whether the colour changed.
+    pub(crate) fn set_canvas_background(&mut self, color: tiny_skia::Color) -> bool {
+        if self.canvas_background == color { return false; }
+        self.canvas_background = color;
+        self.invalidate_display_list();
+        self.tile_manager.invalidate_all();
+        self.paint_segments = None;
+        true
     }
 
     pub(crate) fn document_canvas_color(&self, doc: &Document) -> tiny_skia::Color {
@@ -7051,6 +7844,28 @@ impl Renderer {
 
     pub(crate) fn canvas_background_color(root: &WebCore) -> Option<Color> {
         display_list_builder::canvas_background_color(root)
+    }
+
+    /// The root, or the body whose background propagates to the canvas.
+    pub(crate) fn canvas_background_source(root: &WebCore) -> Option<&WebCore> {
+        display_list_builder::canvas_background_source(root)
+    }
+
+    /// A renderer reused for another document drops everything recorded
+    /// from the previous one: two documents of the same shape reach the same
+    /// `layout_generation`, which alone would replay the old commands (a
+    /// second page differing only in `font-style: oblique <angle>` painted at
+    /// the first page's angle).
+    fn adopt_document(&mut self, doc: &Document) {
+        if self.cached_document_serial == doc.document_serial { return; }
+        self.cached_document_serial = doc.document_serial;
+        self.vertical_control_layout_cache = None;
+        self.cached_scoped_frame_ids.clear();
+        self.invalidate_display_list();
+        self.cached_display_list = None;
+        self.tile_manager.invalidate_all();
+        self.paint_segments = None;
+        self.cached_layout_generation = doc.layout_generation.wrapping_add(1);
     }
 
     pub fn invalidate_display_list(&mut self) {
@@ -7097,6 +7912,9 @@ impl Renderer {
         &self, doc: &Document, scale: f32, width: f32, height: f32,
     ) -> Option<&'static str> {
         if self.display_list_dirty { return Some("display_list_dirty"); }
+        if self.svg_use_hover_paint_changed(doc) { return Some("svg_use_hover"); }
+        if self.has_unpainted_horizontal_input_scroll(doc) { return Some("horizontal_input_scroll"); }
+        if !self.scoped_view_transition_frames_current(doc) { return Some("scoped_view_transition_frame"); }
         if self.paint_only_display_list_dirty { return Some("paint_only_display_list_dirty"); }
         if self.system_font_reflow_pending { return Some("system_font_reflow_pending"); }
         if self.pending_resource_relayout { return Some("pending_resource_relayout"); }
@@ -7126,6 +7944,7 @@ impl Renderer {
             return Some("surface_animation_sample_mismatch");
         }
         if self.cached_layout_generation != doc.layout_generation { return Some("layout_generation"); }
+        if self.cached_document_serial != doc.document_serial { return Some("document"); }
         if self.cached_display_list.is_none() { return Some("no_display_list"); }
         if self.scale != scale { return Some("scale"); }
         if self.cached_display_list_viewport !=
@@ -7135,14 +7954,23 @@ impl Renderer {
         None
     }
 
+    fn svg_use_hover_paint_changed(&self, doc: &Document) -> bool {
+        self.cached_svg_use_hover_id != doc.svg_use_hover_path().last().map_or(0, |leaf| leaf.id)
+            && doc.stylesheet.has_hover_selectors()
+    }
+
     fn committed_pixels_compatible(&self, doc: &Document, scale: f32, width: f32, height: f32) -> bool {
         let zoom = self.zoom.clamp(0.1, 8.0);
         !self.display_list_dirty && !self.paint_only_display_list_dirty
+            && !self.svg_use_hover_paint_changed(doc)
+            && !self.has_unpainted_horizontal_input_scroll(doc)
+            && self.scoped_view_transition_frames_current(doc)
             && !self.system_font_reflow_pending
             && self.pending_native_controls.is_empty()
             && self.cached_surface_animation_sample.is_empty()
             && doc.animation_overrides.is_empty()
             && self.cached_layout_generation == doc.layout_generation
+            && self.cached_document_serial == doc.document_serial
             && self.cached_surface_layout_generation == doc.layout_generation
             && self.cached_surface_hovered_id == doc.hovered_box
             && self.cached_surface_active_id == doc.active_box
@@ -7363,6 +8191,46 @@ impl Renderer {
         true
     }
 
+    /// Re-rasterizes each animated inline SVG payload in the cached list from
+    /// its recorded inputs and the node's current sample, then swaps payloads
+    /// instead of re-recording. `None` when any damage is not covered by such a
+    /// payload or the bitmap patch is refused; `Some(false)` when no pixel changed.
+    pub(crate) fn patch_animated_svg_pixels(&mut self, doc: &Document, damage: &[Rect],
+        width: f32, height: f32) -> Option<bool> {
+        use display_list::PaintCmd;
+        let list = self.cached_display_list.as_ref()?;
+        let (ids, _) = crate::svg::paint::document_svg_resources(&doc.root);
+        let ids_fingerprint = svg_raster_cache::document_ids_fingerprint(&ids);
+        let font_fingerprint = svg_raster_cache::font_fingerprint(Some(&self.font_system));
+        let mut covered = Vec::new();
+        let mut updates = Vec::new();
+        for command in &list.commands {
+            let PaintCmd::Image { data, .. } = command else { continue; };
+            let Some((pixels, _, _)) = data.shared_parts() else { continue; };
+            let Some(inputs) = svg_raster_cache::animated_raster_inputs(pixels) else { continue; };
+            let node = doc.find_webcore(inputs.node_id)?;
+            let svg = node.svg_document.as_deref()?;
+            if node.svg_animation_overrides.is_empty() { return None; }
+            let animated = crate::svg::svg_document_with_animation_overrides(
+                svg, &node.svg_animation_overrides);
+            let next = svg_raster_cache::rasterize_with_fonts_vp(
+                node.node_id, inputs.paint_context, &animated, inputs.width, inputs.height,
+                inputs.intrinsic, inputs.current_color, inputs.fill, inputs.stroke,
+                &node.style.custom_props, Some(node), Some(&ids), ids_fingerprint, true,
+                Some((font_fingerprint, &mut self.font_system)), inputs.root_font_size,
+                inputs.page_viewport)?;
+            covered.push(node.layout.border_rect);
+            if next.as_slice() == pixels.as_slice() { continue; }
+            svg_raster_cache::record_animated_raster(&next, inputs);
+            updates.push(CommittedPixelUpdate {
+                old: pixels.clone(), new: next, width: inputs.width, height: inputs.height,
+            });
+        }
+        if !damage.iter().all(|rect| covered.contains(rect)) { return None; }
+        if updates.is_empty() { return Some(false); }
+        self.patch_dynamic_bitmap_pixels(doc, &updates, self.scale, width, height).then_some(true)
+    }
+
     /// Visibility was already computed by the admitted bitmap publication's
     /// canonical damage clipping. Reading it must not register that batch twice.
     pub(crate) fn dynamic_bitmap_paint_visible(&self) -> bool {
@@ -7445,10 +8313,27 @@ impl Renderer {
         // Recording can lazily promote font sources, so capture after recording.
         let font_generation = render_font_generation_snapshot(&self.font_system, &mut self.swash_cache, &mut None);
         let clear_color = self.canvas_background;
+        // The root is always an ancestor scaffold (its tail is pending). The
+        // viewport scroll lock follows the html and body overflow, as in
+        // `Document::viewport_y_scroll_locked`.
+        let root_scrollbar = snapshot.scaffolds.iter().find(|scaffold| scaffold.path.is_empty())
+            .filter(|_| canvas.root_is_html).map(|root| {
+                let locks = |overflow| matches!(overflow,
+                    crate::types::Overflow::Hidden | crate::types::Overflow::Clip);
+                let body = snapshot.scaffolds.iter().find(|scaffold| Some(scaffold.node_id) == canvas.body_node_id)
+                    .map(|scaffold| scaffold.style.as_ref())
+                    .or_else(|| snapshot.completed.iter().find(|subtree| Some(subtree.node.node_id) == canvas.body_node_id)
+                        .map(|subtree| subtree.node.style.as_ref()));
+                (root.style.clone(), [
+                    locks(root.style.box_.overflow_x) || body.is_some_and(|style| locks(style.box_.overflow_x)),
+                    locks(root.style.box_.overflow_y) || body.is_some_and(|style| locks(style.box_.overflow_y)),
+                ])
+            });
         Some(VisibleCheckpointPaint {
             list, band: snapshot.visible_band, generation: snapshot.input_generation,
             font_generation, scale, zoom, pixels: (w.ceil() as u32, h.ceil() as u32),
             clear_color, canvas_background: self.canvas_background,
+            root_scrollbar, scroll_height: snapshot.scroll_height, scroll_width: snapshot.scroll_width,
         })
     }
 
@@ -7465,6 +8350,20 @@ impl Renderer {
         target.fill(paint.clear_color);
         display_list_replay::replay_with_scroll(&paint.list, target, paint.scale * paint.zoom,
             &mut self.font_system, &mut self.swash_cache, paint.band.x, paint.band.y);
+        if let Some((root_style, [x_locked, y_locked])) = &paint.root_scrollbar {
+            let width = target.width() as f32 / paint.scale;
+            let height = target.height() as f32 / paint.scale;
+            let vertical = paint.scroll_height > paint.band.h && !*y_locked;
+            let scroll_from_left = if Document::viewport_style_scrolls_left(root_style) {
+                paint.band.x + (paint.scroll_width - paint.band.w).max(0.0)
+            } else {
+                paint.band.x
+            };
+            paint_root_viewport_horizontal_scrollbar(target, paint.scale, width, height,
+                paint.band.w, paint.scroll_width, scroll_from_left, root_style, *x_locked, vertical);
+            paint_root_viewport_scrollbar(target, paint.scale, width, height,
+                paint.band.h, paint.scroll_height, paint.band.y, root_style, *y_locked);
+        }
         true
     }
 
@@ -7494,6 +8393,36 @@ impl Renderer {
         // The retained key checks content/style/layout changes independently;
         // changing only a scroll offset does not invalidate its source pixels.
         self.retained_scroll = retained;
+    }
+
+    fn recorded_horizontal_input_scroll_matches(&self, id: u32, node: &WebCore) -> bool {
+        let recorded = self.native_control_commands.controls.get(&id).and_then(|location| {
+            self.cached_display_list.as_ref()?.commands.get(location.command)
+        });
+        matches!(recorded, Some(display_list::PaintCmd::FormElement { node_id, content_scroll, .. })
+            if *node_id == id && *content_scroll == (node.layout.scroll_left, node.layout.scroll_top))
+    }
+
+    fn has_unpainted_horizontal_input_scroll(&self, doc: &Document) -> bool {
+        doc.pending_horizontal_input_scrolls().any(|id| doc.find_webcore(id)
+            .is_some_and(|node| !self.recorded_horizontal_input_scroll_matches(id, node)))
+    }
+
+    pub(crate) fn invalidate_horizontal_input_scrolls(&mut self, doc: &Document,
+        ids: impl IntoIterator<Item = u32>,
+    ) -> bool {
+        let mut changed = false;
+        for id in ids {
+            let Some(node) = doc.find_webcore(id).filter(|node| is_horizontal_text_input(node)) else { continue; };
+            if self.recorded_horizontal_input_scroll_matches(id, node) { continue; }
+            if self.native_control_commands.controls.get(&id).is_some_and(|location| location.eligible) {
+                self.invalidate_native_control(id, node.layout.border_rect);
+            } else {
+                self.invalidate_display_list();
+            }
+            changed = true;
+        }
+        changed
     }
 
     pub(crate) fn invalidate_native_control(&mut self, node_id: u32, rect: Rect) {
@@ -7649,7 +8578,7 @@ impl Renderer {
         while let Some(child) = pending.pop() {
             if !ordinary_hover_context_supported(child)
                 || !matches!(child.used_display(), Display::Block | Display::FlowRoot | Display::Inline)
-                || (child.node_id != node.node_id && child.style.position != Position::Static)
+                || (child.node_id != node.node_id && child.style.box_.position != Position::Static)
             { return false; }
             pending.extend(child.children.iter());
         }
@@ -7701,13 +8630,19 @@ impl Renderer {
             return false;
         }
         let font_system = Some(&mut self.font_system as *mut cosmic_text::FontSystem);
+        // The rebuild diffs against the retained list, so it records at
+        // that list's raster scale.
+        let raster_scale = if self.cached_display_list_raster_scale.is_finite() {
+            self.cached_display_list_raster_scale } else { 1.0 };
         let build = |node: &WebCore| display_list_builder::build_display_list_subtree_with_font_system(
             node, &doc.root, doc.viewport_w, doc.viewport_h, doc.scroll_x, doc.scroll_y,
-            doc.hovered_box, doc.active_box, &doc.visited_urls, &doc.base_url, font_system);
+            doc.hovered_box, doc.active_box, &doc.visited_urls, &doc.base_url, font_system, raster_scale,
+            doc.paint_images());
         let before = build(&before_node);
         let replacement = build(node);
         if !before.fixed_commands.is_empty() || !replacement.fixed_commands.is_empty()
             || before.has_scroll_dependent_sticky || replacement.has_scroll_dependent_sticky
+            || !list.sticky_patches.is_empty()
             || before.commands.as_slice() != &list.commands[range.clone()]
             || !matches!(replacement.commands.first(), Some(PaintCmd::BeginStackingContext { node_id, .. })
                 if *node_id == node.node_id)
@@ -7815,14 +8750,14 @@ impl Renderer {
             };
             if !location.eligible
                 || !matches!(node.tag.as_str(), "input" | "textarea" | "select")
-                || node.style.position == Position::Fixed
-                || change.before.position == Position::Fixed
+                || node.style.box_.position == Position::Fixed
+                || change.before.box_.position == Position::Fixed
                 || node.layout.border_rect != change.border_rect
                 || node.layout.content_rect != change.content_rect
                 || !node.style.reuses_geometry_from_with_paint_color(&change.before)
                 || node.shadow_root.is_some()
-                || !node.style.box_shadow.is_empty()
-                || !change.before.box_shadow.is_empty()
+                || !node.style.effects.box_shadow.is_empty()
+                || !change.before.effects.box_shadow.is_empty()
                 || !node.style.text_shadow.is_empty()
                 || !change.before.text_shadow.is_empty()
             {
@@ -7830,6 +8765,10 @@ impl Renderer {
             }
             let mut old = node.clone();
             old.style = change.before.clone();
+            // At the retained list's raster scale, which this rebuild is
+            // diffed against.
+            let raster_scale = if self.cached_display_list_raster_scale.is_finite() {
+                self.cached_display_list_raster_scale } else { 1.0 };
             let build = |node: &WebCore| {
                 display_list_builder::build_display_list_subtree_with_font_system(
                     node,
@@ -7843,6 +8782,8 @@ impl Renderer {
                     &doc.visited_urls,
                     &doc.base_url,
                     font_system,
+                    raster_scale,
+                    doc.paint_images(),
                 )
             };
             let before = build(&old);
@@ -7914,7 +8855,7 @@ impl Renderer {
             // Erase old ink as well as painting the new outline; neither
             // extent participates in layout or scrollable overflow.
             for style in [node.style.as_ref(), change.before.as_ref()] {
-                if style.outline_style != BorderStyle::None {
+                if style.border.outline_style != BorderStyle::None {
                     let initial = ComputedStyle::INITIAL_FONT_SIZE_PX;
                     let root_font = doc.root.style.font_size_px(initial, initial);
                     let outline = style.outline_geometry(node.layout.border_rect, crate::types::TransformCtx {
@@ -8035,6 +8976,8 @@ impl Renderer {
                     if id == node_id && *rect == location.rect
                         && (progress_geometry.is_none() || tag == "progress"))
             };
+            // Damage below is document-space; a sticky frame would offset it.
+            if list.sticky_offset_at(location.command).is_some() { return false; }
             if !valid(list.commands.get(location.command)) {
                 return false;
             }
@@ -8063,7 +9006,7 @@ impl Renderer {
                 return false;
             }
             if progress_geometry.is_some() && node.tag != "progress" { return false; }
-            let cr = native_control_content_rect(node);
+            let cr = native_control_paint_content_rect(node);
             if cr.w != location.rect.w || cr.h != location.rect.h {
                 return false;
             }
@@ -8165,6 +9108,61 @@ impl Renderer {
     #[cfg(test)]
     pub(crate) fn display_list_dirty_for_test(&self) -> bool {
         self.display_list_dirty
+    }
+
+    /// Move viewport-sticky subtrees to the current scroll by replacing their
+    /// recorded translations. False means the list must be re-recorded.
+    fn patch_sticky_scroll(&mut self, doc: &Document, scale: f32, view_w: f32, doc_h: f32,
+        font_generation: u64) -> bool {
+        let Some(list) = self.cached_display_list.as_ref() else { return false; };
+        let mut next = list.clone();
+        // The subtree is recorded at zero displacement, so writing the same
+        // displacement a recording would compute reproduces that recording.
+        for patch in &next.sticky_patches {
+            let Some(end) = patch.end else { return false; };
+            let Some(node) = doc.find_webcore(patch.node_id) else { return false; };
+            let (dx, dy) = display_list_builder::sticky_patch_translation(
+                patch, node, (doc.scroll_x, doc.scroll_y));
+            if !dx.is_finite() || !dy.is_finite() || end > next.commands.len() { return false; }
+            match next.commands.get_mut(patch.command) {
+                Some(display_list::PaintCmd::PushTransform { node_id: 0, transform }) => {
+                    transform[4] = dx;
+                    transform[5] = dy;
+                }
+                _ => return false,
+            }
+        }
+        let origin = if self.use_tiles { (0.0, 0.0) } else { (doc.scroll_x, doc.scroll_y) };
+        let retained_tiles = self.use_tiles.then_some(&self.tile_manager);
+        let font_system = &mut self.font_system;
+        let swash_cache = &mut self.swash_cache;
+        // An unbounded subtree (a native control) widens damage to the document.
+        let damage = compositor::simple_paint_damage_with_text_ink(list, &next, scale, |command| {
+            text_ink_at_retained_origins(command, font_system, swash_cache, scale, origin, retained_tiles)
+        }).unwrap_or_else(|| {
+            let (min_x, _) = doc.viewport_scroll_x_range(view_w);
+            vec![Rect::new(min_x, 0.0,
+                doc.cached_scroll_width().max(view_w), doc.cached_scroll_height().max(doc_h))]
+        });
+        // Measurement can promote a lazily loaded face; retained ink is then unproven.
+        if isolated_picture_font_generation_from_signature(&self.font_system,
+            webcanvas::fonts::font_resource_signature(&self.font_system)) != font_generation
+        { return false; }
+        if let Some(previous) = self.paint_segments.take() {
+            let Some(mut segments) = compositor::PaintSegments::from_display_list(&next, view_w, doc_h)
+            else { return false; };
+            segments.retain_unchanged_rasters_with_fonts(previous,
+                self.cached_tile_paint_key.map(|key| key.0), font_generation);
+            self.paint_segments = Some(segments);
+        } else {
+            for rect in &damage {
+                self.tile_manager.invalidate_rect(&inflate_rect(*rect, 8.0));
+            }
+        }
+        self.invalidate_paint_rects(damage);
+        self.cached_display_list = Some(next);
+        self.cached_display_list_scroll = (doc.scroll_x, doc.scroll_y);
+        true
     }
 
     pub fn invalidate_paint_rects<I>(&mut self, rects: I) -> bool
@@ -8415,20 +9413,42 @@ impl Renderer {
         viewport_w: f32,
         viewport_h: f32,
     ) -> bool {
+        let mut flow = ControlFlow::Wait;
+        let changed = self.collect_document_idle_flow(&mut flow, doc, viewport_w, viewport_h);
+        event_loop.set_control_flow(flow);
+        changed
+    }
+
+    // Collection must not touch the native timer; every path replaces the output.
+    pub(crate) fn collect_document_idle_flow(
+        &mut self,
+        flow: &mut ControlFlow,
+        doc: Option<&mut Document>,
+        viewport_w: f32,
+        viewport_h: f32,
+    ) -> bool {
         let Some(doc) = doc else {
-            event_loop.set_control_flow(ControlFlow::Wait);
+            *flow = ControlFlow::Wait;
             return false;
         };
 
         let scroll_update = doc.tick_smooth_scrolls(std::time::Instant::now());
+        // HTML §8.1.7.3: queued tasks run before the rendering steps.
+        doc.run_queued_tasks();
+        let input_scrolls: Vec<_> = doc.pending_horizontal_input_scrolls().collect();
         doc.run_scroll_steps();
         if scroll_update.element_changed {
             self.invalidate_scroll_display_list();
         }
+        let input_scroll_changed = self.invalidate_horizontal_input_scrolls(doc,
+            input_scrolls.into_iter().chain(doc.pending_horizontal_input_scrolls()));
+        // Toggled content-visibility:auto boxes are dirty; the redraw lays them out.
+        let content_visibility_changed = doc.refresh_content_visibility_relevance();
 
         let trace_idle = std::env::var_os("WEBCORE_TRACE_IDLE").is_some();
         let mut trace_reasons: Vec<&'static str> = Vec::new();
         let mut needs_redraw = scroll_update.element_changed || scroll_update.viewport_changed
+            || input_scroll_changed || content_visibility_changed
             || doc.validation_report_update_pending();
         let mut needs_relayout = false;
         let now = std::time::Instant::now();
@@ -8439,7 +9459,7 @@ impl Renderer {
         let editor_overlay_active =
             doc.editor.has_focus && (doc.editor.caret_box.is_some() || doc.editor.has_selection());
 
-        if editor_overlay_active && doc.editor.blink_update() {
+        if editor_overlay_active && doc.caret_blink_update() {
             needs_redraw = true;
             if trace_idle {
                 trace_reasons.push("editor-blink");
@@ -8524,11 +9544,16 @@ impl Renderer {
             let animation_damage = sampled_animation_paint_damage(
                 doc, previous_rects, &sample, viewport_w, viewport_h);
             let css_animations_running = doc.needs_animation_frame;
-            let (svg_animations_running, svg_damage) =
-                crate::svg::animation::tick_svg_animations_with_damage(&mut doc.root, now);
-            if !svg_damage.is_empty() && self.invalidate_paint_rects(svg_damage) {
-                self.invalidate_paint_only_display_list();
-                needs_redraw = true;
+            let (svg_animations_running, _, svg_damage) =
+                crate::svg::animation::tick_svg_document_animations_in_band(doc, now, None);
+            if !svg_damage.is_empty() {
+                match self.patch_animated_svg_pixels(doc, &svg_damage, viewport_w, viewport_h) {
+                    Some(patched) => needs_redraw |= patched && self.dynamic_bitmap_paint_visible(),
+                    None => if self.invalidate_paint_rects(svg_damage) {
+                        self.invalidate_paint_only_display_list();
+                        needs_redraw = true;
+                    },
+                }
             }
             let (media_running, media_visible) = self.tick_idle_media(doc, now, viewport_w, viewport_h);
             if svg_animations_running {
@@ -8569,7 +9594,7 @@ impl Renderer {
             }
         }
         if !scroll_changed && doc.hover_changed {
-            let hover_needs_style = crate::css::hover_change_requires_style(
+            let hover_needs_style = self.has_effective_svg_classes() || crate::css::hover_change_requires_style(
                 &doc.root,
                 &doc.stylesheet,
                 doc.prev_hovered_box,
@@ -8643,6 +9668,8 @@ impl Renderer {
         let has_timed_work = editor_overlay_active
             || next_native_progress_deadline.is_some()
             || doc.has_pending_scroll_events()
+            || doc.has_pending_tasks()
+            || doc.has_user_scroll_end_deadline()
             || doc.needs_animation_frame
             || has_visible_animated_images
             || doc.pending_images.is_some()
@@ -8651,14 +9678,16 @@ impl Renderer {
             || self.pending_resource_relayout;
 
         if has_timed_work {
-            if doc.needs_animation_frame || doc.has_pending_scroll_events() {
+            if doc.needs_animation_frame || doc.has_pending_scroll_events()
+                || doc.has_pending_tasks() || doc.has_user_scroll_end_deadline()
+            {
                 // CSS/SVG animations need a browser frame clock while active,
                 // not an unbounded spin loop. Schedule the next sample at
                 // roughly 60Hz; the host only wakes us, webcore owns the timer.
-                event_loop.set_control_flow(ControlFlow::WaitUntil(
+                *flow = ControlFlow::WaitUntil(
                     self.next_idle_animation_sample.filter(|deadline| *deadline > now)
                         .unwrap_or(now + crate::scheduling::ANIMATION_FRAME_INTERVAL),
-                ));
+                );
             } else {
                 let resource_work_pending = doc.pending_images.is_some()
                     || doc.pending_stylesheets.is_some()
@@ -8678,13 +9707,13 @@ impl Renderer {
                 if self.pending_resource_relayout {
                     deadline = deadline.min(now + std::time::Duration::from_millis(50));
                 }
-                if editor_overlay_active {
+                if editor_overlay_active && doc.caret_blinks() {
                     deadline = deadline.min(doc.editor.next_blink_deadline());
                 }
-                event_loop.set_control_flow(ControlFlow::WaitUntil(deadline));
+                *flow = ControlFlow::WaitUntil(deadline);
             }
         } else {
-            event_loop.set_control_flow(ControlFlow::Wait);
+            *flow = ControlFlow::Wait;
         }
 
         if trace_idle && (!trace_reasons.is_empty() || has_timed_work) {
@@ -8820,7 +9849,7 @@ impl Renderer {
             WindowEvent::PanGesture { delta, .. } => {
                 if let Some(doc) = doc {
                     let zoom = self.zoom;
-                    doc.scroll_x = (doc.scroll_x - delta.x / zoom).max(0.0);
+                    doc.scroll_x = doc.clamp_viewport_x_to_origin(doc.scroll_x - delta.x / zoom);
                     doc.scroll_y = (doc.scroll_y - delta.y / zoom).max(0.0);
                 }
                 true
@@ -8829,54 +9858,80 @@ impl Renderer {
                 phase,
                 location,
                 id,
+                force,
                 ..
-            }) => match phase {
-                TouchPhase::Started => {
-                    self.touches.insert(*id, (location.x, location.y));
-                    if self.touches.len() < 2 {
-                        self.pinch_dist = None;
-                        self.touch_centroid = None;
-                    }
-                    false
-                }
-                TouchPhase::Moved => {
-                    self.touches.insert(*id, (location.x, location.y));
-                    if self.touches.len() == 2 {
-                        let pts: Vec<(f64, f64)> = self.touches.values().copied().collect();
-                        let cx = ((pts[0].0 + pts[1].0) / 2.0) as f32;
-                        let cy = ((pts[0].1 + pts[1].1) / 2.0) as f32;
-                        let dx = pts[0].0 - pts[1].0;
-                        let dy = pts[0].1 - pts[1].1;
-                        let new_dist = ((dx * dx + dy * dy) as f32).sqrt();
-                        if let Some(prev_dist) = self.pinch_dist {
-                            if prev_dist > 1.0 {
-                                self.zoom = (self.zoom * new_dist / prev_dist).clamp(0.1, 8.0);
-                            }
+            }) => {
+                use crate::types::input_touch::{TouchInputPhase, TouchSource};
+
+                let kind = match phase {
+                    TouchPhase::Started => TouchInputPhase::Start,
+                    TouchPhase::Moved => TouchInputPhase::Move,
+                    TouchPhase::Ended => TouchInputPhase::End,
+                    TouchPhase::Cancelled => TouchInputPhase::Cancel,
+                };
+                let scale = self.scale.max(1.0);
+                let client = (
+                    (location.x as f32 / scale) / self.zoom,
+                    (location.y as f32 / scale - self.content_offset_y) / self.zoom,
+                );
+                let force = force.map_or(0.0, |force| force.normalized() as f32);
+                let delivery = doc.as_deref_mut().map_or_else(Default::default, |doc| {
+                    doc.dispatch_touch_input(TouchSource::Platform(*id), kind, client, force)
+                });
+                let allow_gesture = !delivery.prevented
+                    && doc.as_deref().is_none_or(|doc| !doc.touch_blocks_platform_gesture());
+                let changed_gesture = match phase {
+                    TouchPhase::Started => {
+                        self.touches.insert(*id, (location.x, location.y));
+                        if self.touches.len() < 2 {
+                            self.pinch_dist = None;
+                            self.touch_centroid = None;
                         }
-                        if let (Some((px, py)), Some(doc)) =
-                            (self.touch_centroid, doc.as_deref_mut())
-                        {
-                            let sc = self.scale.max(1.0);
-                            let zoom = self.zoom;
-                            doc.scroll_x = (doc.scroll_x - (cx - px) / sc / zoom).max(0.0);
-                            doc.scroll_y -= (cy - py) / sc / zoom;
-                        }
-                        self.pinch_dist = Some(new_dist);
-                        self.touch_centroid = Some((cx, cy));
-                        true
-                    } else {
                         false
                     }
-                }
-                TouchPhase::Ended | TouchPhase::Cancelled => {
-                    self.touches.remove(id);
-                    if self.touches.len() < 2 {
-                        self.pinch_dist = None;
-                        self.touch_centroid = None;
+                    TouchPhase::Moved => {
+                        let Some(position) = self.touches.get_mut(id) else { return delivery.handled };
+                        *position = (location.x, location.y);
+                        if self.touches.len() == 2 {
+                            let pts: Vec<(f64, f64)> = self.touches.values().copied().collect();
+                            let cx = ((pts[0].0 + pts[1].0) / 2.0) as f32;
+                            let cy = ((pts[0].1 + pts[1].1) / 2.0) as f32;
+                            let dx = pts[0].0 - pts[1].0;
+                            let dy = pts[0].1 - pts[1].1;
+                            let new_dist = ((dx * dx + dy * dy) as f32).sqrt();
+                            if allow_gesture {
+                                if let Some(prev_dist) = self.pinch_dist {
+                                    if prev_dist > 1.0 {
+                                        self.zoom = (self.zoom * new_dist / prev_dist).clamp(0.1, 8.0);
+                                    }
+                                }
+                                if let (Some((px, py)), Some(doc)) =
+                                    (self.touch_centroid, doc.as_deref_mut())
+                                {
+                                    let sc = self.scale.max(1.0);
+                                    let zoom = self.zoom;
+                                    doc.scroll_x = doc.clamp_viewport_x_to_origin(doc.scroll_x - (cx - px) / sc / zoom);
+                                    doc.scroll_y -= (cy - py) / sc / zoom;
+                                }
+                            }
+                            self.pinch_dist = Some(new_dist);
+                            self.touch_centroid = Some((cx, cy));
+                            allow_gesture
+                        } else {
+                            false
+                        }
                     }
-                    false
-                }
-            },
+                    TouchPhase::Ended | TouchPhase::Cancelled => {
+                        self.touches.remove(id);
+                        if self.touches.len() < 2 {
+                            self.pinch_dist = None;
+                            self.touch_centroid = None;
+                        }
+                        false
+                    }
+                };
+                changed_gesture | delivery.handled
+            }
             WindowEvent::MouseWheel { delta, .. } if self.ctrl_held => {
                 let dy = match delta {
                     winit::event::MouseScrollDelta::LineDelta(_, y) => *y,
@@ -9060,9 +10115,136 @@ impl Renderer {
     pub(crate) fn reset_input_state(&mut self) {
         self.ctrl_held = false;
         self.shift_held = false;
+        self.reset_platform_touch_gesture();
+    }
+
+    pub(crate) fn reset_platform_touch_gesture(&mut self) {
         self.touches.clear();
         self.pinch_dist = None;
         self.touch_centroid = None;
+    }
+
+    #[inline(never)]
+    fn draw_vertical_control_caret(
+        &mut self,
+        doc: &Document,
+        node: &WebCore,
+        pixmap: &mut Pixmap,
+        scale: f32,
+    ) {
+        let rect = native_control_paint_content_rect(node);
+        let clip = Rect::new(rect.x - doc.scroll_x, rect.y - doc.scroll_y, rect.w, rect.h);
+        let Some(clip) = SkRect::from_xywh(clip.x, clip.y, clip.w, clip.h) else { return };
+        let paint = crate::css::caret::caret_paint(&node.style);
+        if paint.color.a == 0 { return; }
+
+        let root_font = doc.root_font_px();
+        let font_px = node.style.font_size_px(root_font, root_font);
+        let fallback = matches!(paint.shape,
+            crate::css::caret::CaretShape::Block | crate::css::caret::CaretShape::Underscore)
+            .then(|| {
+                let ch = self.layout_engine().res_len_for_style(&node.style,
+                    &CssLength::FontRelative(1.0, FontRelativeUnit::Ch), font_px, 0.0, root_font);
+                if node.style.text.direction == Direction::RTL { -ch } else { ch }
+            });
+        let (source, password, _) = native_control_value_for_geometry(node);
+        let Some(caret) = self.vertical_control_layout(doc, node, rect, source, password)
+            .and_then(|layout| layout.caret(node.input_cursor, fallback))
+        else { return };
+        // Match the local editor surface origin and its scroll during replay.
+        let to_viewport = |(x, y)| {
+            let align_origin = |offset: f32| (offset * scale).round() / scale;
+            (x + align_origin(rect.x - doc.scroll_x) - node.layout.scroll_left,
+                y + align_origin(rect.y - doc.scroll_y) - node.layout.scroll_top)
+        };
+        let span = self.caret_content_span(&node.style, Some(caret.ascent), caret.extent, font_px);
+        let [start, end] = Self::caret_span_segment(caret.segment, span).map(to_viewport);
+        if let Some(next) = caret.next {
+            let original = to_viewport(caret.segment[0]);
+            let next = to_viewport(next);
+            let geometry = caret_shape::CaretGeometry {
+                top: start,
+                bottom: end,
+                advance: (next.0 - original.0, next.1 - original.1),
+            };
+            self.scale = scale;
+            caret_shape::paint_shaped_caret_clipped(pixmap, paint, node.style.text.color,
+                geometry, NATIVE_CONTROL_CARET_WIDTH_PX, scale, Some(clip),
+                &mut |region| self.caret_textless_region(region, doc.scroll_x, doc.scroll_y));
+            return;
+        }
+
+        let bottom_limit = (clip.bottom() - NATIVE_CONTROL_CARET_WIDTH_PX).max(clip.top());
+        let line = (start.1 * scale).floor() / scale;
+        let y = line.clamp(clip.top(), bottom_limit);
+        let x0 = start.0.min(end.0).max(clip.left());
+        let x1 = start.0.max(end.0).min(clip.right());
+        if let Some(bar) = SkRect::from_ltrb(x0, y, x1,
+            (y + NATIVE_CONTROL_CARET_WIDTH_PX).min(clip.bottom()))
+        {
+            let mut fill = Paint::default();
+            fill.set_color(paint.color.to_tiny_skia());
+            pixmap.fill_rect(bar, &fill, Transform::from_scale(scale, scale), None);
+        }
+    }
+
+    fn vertical_control_layout(
+        &mut self,
+        doc: &Document,
+        node: &WebCore,
+        rect: Rect,
+        source: String,
+        password: bool,
+    ) -> Option<&display_list_replay::textarea_lines::VerticalControlGeometry> {
+        use display_list_replay::textarea_lines::{self, VerticalControlGeometry};
+
+        let key = VerticalControlLayoutKey {
+            document_serial: doc.document_serial,
+            node_id: node.node_id,
+            size: (rect.w, rect.h),
+            length_context: node.layout.control_length_context.as_deref().copied(),
+            style: node.style.clone(),
+            root_style: doc.root.style.clone(),
+            font_signature: webcanvas::fonts::font_resource_signature(&self.font_system),
+            password,
+            source,
+        };
+        if !self.vertical_control_layout_cache.as_ref().is_some_and(|entry| entry.key.matches(&key)) {
+            let initial = ComputedStyle::INITIAL_FONT_SIZE_PX;
+            let root_font = doc.root.style.font_size_px(initial, initial);
+            let metrics = display_list_builder::control_font_metrics(
+                &node.style, &doc.root.style, Some(&mut self.font_system),
+            );
+            let mut typography = display_list_builder::native_control_typography(
+                node, &node.style, root_font, root_font, rect.h, &metrics,
+            );
+            let single_line = node.tag == "input";
+            if single_line {
+                let indent = display_list_builder::native_control_text_indent(
+                    node, typography.font_size, root_font, rect.h, &metrics,
+                );
+                typography.layout = Some(Box::new(display_list_builder::vertical_input_text_layout(
+                    node, rect.h, indent,
+                )));
+            }
+            let spec = if password {
+                TextTransform::None
+            } else {
+                typography.text_transform
+            };
+            let (displayed, boundaries) = VerticalControlGeometry::display_value(
+                &key.source, spec.into(),
+            );
+            let body = textarea_lines::layout_vertical_value(
+                &mut self.font_system, &displayed, &node.style, &node.style, &typography,
+                typography.layout.as_deref()?, key.size, single_line, node.style.text.color,
+            );
+            self.vertical_control_layout_cache = Some(Box::new(VerticalControlLayout {
+                key,
+                geometry: VerticalControlGeometry::new(body.layout, displayed, boundaries),
+            }));
+        }
+        self.vertical_control_layout_cache.as_ref().map(|entry| &entry.geometry)
     }
 
     pub(crate) fn place_native_control_caret(
@@ -9081,6 +10263,26 @@ impl Renderer {
         {
             return false;
         }
+        if has_vertical_control_layout(node) {
+            let rect = native_control_paint_content_rect(node);
+            let point = (point.0 + doc.scroll_x, point.1 + doc.scroll_y);
+            if anchor.is_none() && !rect.contains(point.0, point.1) {
+                return false;
+            }
+            let local = (point.0 - rect.x + node.layout.scroll_left,
+                point.1 - rect.y + node.layout.scroll_top);
+            let (source, password, count) = native_control_value_for_geometry(node);
+            let cursor = if source.is_empty() {
+                self.vertical_control_layout_cache = None;
+                0
+            } else {
+                let Some(layout) = self.vertical_control_layout(doc, node, rect, source, password)
+                else { return false };
+                layout.hit(local.0, local.1)
+            };
+            return Self::update_native_control_selection(doc, id, cursor, anchor, count);
+        }
+        self.vertical_control_layout_cache = None;
         let rect = native_control_text_rect(node);
         let point = (point.0 + doc.scroll_x, point.1 + doc.scroll_y);
         if anchor.is_none() && !rect.contains(point.0, point.1) {
@@ -9111,7 +10313,8 @@ impl Renderer {
         };
         let text = display(&raw);
         let scale = self.scale.max(f32::EPSILON);
-        let width = if typography.layout.is_some() {
+        let signed = is_horizontal_rtl_text_input(node);
+        let width = if signed || typography.layout.is_some() {
             0.0
         } else {
             crate::layout::inline_layout::measure_text_width_fs_attrs_features(
@@ -9127,12 +10330,12 @@ impl Renderer {
                 scale,
                 &typography.font_family,
                 crate::layout::inline_layout::stretch_from_percent(typography.font_stretch),
-                typography.font_features.as_deref(),
+                typography.font_features.as_deref(), typography.font_synthesis.size_adjust,
             ) + typography.letter_spacing * text.chars().count().saturating_sub(1) as f32
                 + typography.word_spacing * text.chars().filter(|ch| *ch == ' ').count() as f32
         };
-        let rtl = node.style.direction == Direction::RTL;
-        let alignment = match node.style.text_align {
+        let rtl = node.style.text.direction == Direction::RTL;
+        let alignment = match node.style.text.text_align {
             TextAlign::Center => 0.5,
             TextAlign::Right => 1.0,
             TextAlign::Start if rtl => 1.0,
@@ -9141,13 +10344,6 @@ impl Renderer {
         };
         let indent = display_list_builder::native_control_text_indent(node, typography.font_size,
             root_font, rect.w, &control_metrics);
-        let origin_x = rect.x
-            + if typography.layout.is_some() {
-                0.0
-            } else {
-                (rect.w - width).max(0.0) * alignment
-            }
-            + indent * if rtl { -1.0 } else { 1.0 };
         let line_height = typography.used_line_height(
             &mut self.font_system,
             node.tag == "input"
@@ -9155,6 +10351,14 @@ impl Renderer {
                     node.attributes.get("type").map_or("text", String::as_str),
                 ),
         );
+        let origin_x = if signed {
+            rect.x + horizontal_rtl_input_origin(&mut self.font_system, &text, &typography,
+                line_height, scale, rect.w, node.style.text.text_align, indent)
+        } else {
+            rect.x
+                + if typography.layout.is_some() { 0.0 } else { (rect.w - width).max(0.0) * alignment }
+                + indent * if rtl { -1.0 } else { 1.0 }
+        };
         let origin_y = rect.y
             + if node.tag == "textarea" {
                 0.0
@@ -9185,11 +10389,17 @@ impl Renderer {
                 .partition_point(|&at| display(&raw[..at]).chars().count() < display_index)
                 .min(boundaries.len().saturating_sub(1))
         };
+        Self::update_native_control_selection(doc, id, cursor, anchor, raw.chars().count())
+    }
+
+    fn update_native_control_selection(
+        doc: &mut Document, id: u32, cursor: usize, anchor: Option<usize>, count: usize,
+    ) -> bool {
         let Some(node) = doc.get_box_by_id_mut(id) else {
             return false;
         };
         node.input_cursor = cursor;
-        node.input_sel_anchor = anchor.unwrap_or(cursor).min(raw.chars().count());
+        node.input_sel_anchor = anchor.unwrap_or(cursor).min(count);
         node.input_sel_direction = if node.input_cursor < node.input_sel_anchor {
             SelectionDirection::Backward
         } else if node.input_cursor > node.input_sel_anchor {
@@ -9270,6 +10480,51 @@ impl Renderer {
         self.native_vertical_goal = None;
     }
 
+    fn reveal_vertical_control_caret(&mut self, doc: &mut Document, id: u32) -> bool {
+        let Some(node) = doc.get_node(id) else { return false };
+        let rect = native_control_paint_content_rect(node);
+        let (source, password, _) = native_control_value_for_geometry(node);
+        let Some(caret) = self.vertical_control_layout(doc, node, rect, source, password)
+            .and_then(|layout| layout.caret(node.input_cursor, None))
+        else { return false };
+
+        let reveal = |old, start, end, viewport, range: (f32, f32)| {
+            let next = if start < old { start }
+                else if end > old + viewport { end - viewport }
+                else { old };
+            f32::clamp(next, range.0, range.1)
+        };
+        let old = (node.layout.scroll_left, node.layout.scroll_top);
+        let [first, last] = caret.segment;
+        let input = node.tag == "input";
+        let x = if input {
+            old.0
+        } else {
+            reveal(old.0, first.0.min(last.0), first.0.max(last.0), rect.w,
+                node.scroll_range_x(rect.w))
+        };
+        let y_range = if input && !node.scroll_origin_reversed().1 {
+            (0.0, f32::INFINITY)
+        } else {
+            node.scroll_range_y(rect.h)
+        };
+        let y = reveal(old.1, first.1, first.1 + NATIVE_CONTROL_CARET_WIDTH_PX, rect.h, y_range);
+        if (x, y) == old { return false; }
+        let node = doc.get_box_by_id_mut(id).unwrap();
+        (node.layout.scroll_left, node.layout.scroll_top) = (x, y);
+        let scrollbar_damage = (!input && node.style.scrollbar_width_px() > 0.0
+            && (matches!(node.style.box_.overflow_x, Overflow::Auto | Overflow::Scroll)
+                || matches!(node.style.box_.overflow_y, Overflow::Auto | Overflow::Scroll)))
+            .then_some(node.layout.border_rect);
+        doc.note_scroll_action(id);
+        doc.queue_completed_scroll(id);
+        if let Some(rect) = scrollbar_damage {
+            self.invalidate_paint_only_display_list();
+            self.invalidate_paint_rects([rect]);
+        }
+        true
+    }
+
     pub(crate) fn reveal_native_control_caret(&mut self, doc: &mut Document) -> bool {
         let id = doc.focused_box;
         self.refresh_native_textarea_metrics(doc, id);
@@ -9279,15 +10534,19 @@ impl Renderer {
         if !crate::types::is_text_input(node) || doc.is_actually_disabled(id) {
             return false;
         }
+        if has_vertical_control_layout(node) {
+            return self.reveal_vertical_control_caret(doc, id);
+        }
         let initial = ComputedStyle::INITIAL_FONT_SIZE_PX;
         let root_font = doc.root.style.font_size_px(initial, initial);
+        let metrics = self.layout_engine().control_font_metrics(&node.style);
         let typography = display_list_builder::native_control_typography(
             node,
             &node.style,
             root_font,
             root_font,
             native_control_text_rect(node).w,
-            &self.layout_engine().control_font_metrics(&node.style),
+            &metrics,
         );
         let value = crate::types::input_value(node);
         let password = node.tag == "input"
@@ -9328,6 +10587,18 @@ impl Renderer {
         };
         if node.tag == "input" {
             let width = native_control_text_rect(node).w;
+            let horizontal = is_horizontal_text_input(node);
+            let signed = horizontal && node.style.text.direction == Direction::RTL;
+            let indent = if horizontal {
+                display_list_builder::native_control_text_indent(
+                    node, typography.font_size, root_font, width, &metrics,
+                )
+            } else { 0.0 };
+            let origin = if signed {
+                horizontal_rtl_input_origin(&mut self.font_system, &text, &typography, line_height,
+                    scale, width, node.style.text.text_align, indent)
+            } else { 0.0 };
+            let x = x + origin;
             let old = node.layout.scroll_left;
             // Reveal the entire painted caret, not just its insertion coordinate.
             let caret_width = NATIVE_CONTROL_CARET_WIDTH_PX;
@@ -9337,17 +10608,32 @@ impl Renderer {
                 x + caret_width - width
             } else {
                 old
+            };
+            let min_left = if text.is_empty() { 0.0 } else { origin.min(0.0) };
+            let next = if signed { next.clamp(min_left, 0.0) } else { next.max(0.0) };
+            let extent = if signed {
+                Some(width - min_left)
+            } else if horizontal {
+                Some(horizontal_ltr_input_scroll_width(&mut self.font_system, &text, &typography,
+                    line_height, scale, width, node.style.text.text_align, indent))
+            } else { None };
+            if horizontal {
+                crate::types::abort_smooth_scroll_for(&mut doc.smooth_scrolls, id);
             }
-            .max(0.0);
+            let node = doc.get_box_by_id_mut(id).unwrap();
+            if let Some(extent) = extent {
+                node.layout.scroll_width = extent;
+            }
             if (next - old).abs() < f32::EPSILON {
                 return false;
             }
-            doc.get_box_by_id_mut(id).unwrap().layout.scroll_left = next;
+            node.layout.scroll_left = next;
             doc.note_scroll_action(id);
-            doc.queue_scroll_event(id);
+            doc.queue_completed_scroll(id);
             return true;
         }
         let width = native_control_text_rect(node).w;
+        let (min_left, max_left) = node.scroll_range_x(width);
         let old_left = node.layout.scroll_left;
         let next_left = if x < old_left {
             x
@@ -9356,7 +10642,7 @@ impl Renderer {
         } else {
             old_left
         }
-        .clamp(0.0, (node.layout.scroll_width - width).max(0.0));
+        .clamp(min_left, max_left);
         let height = node.layout.content_rect.h;
         let old = node.layout.scroll_top;
         let next = if y < old {
@@ -9374,11 +10660,11 @@ impl Renderer {
         node.layout.scroll_top = next;
         node.layout.scroll_left = next_left;
         let scrollbar_damage = (node.style.scrollbar_width_px() > 0.0
-            && (matches!(node.style.overflow_x, Overflow::Auto | Overflow::Scroll)
-                || matches!(node.style.overflow_y, Overflow::Auto | Overflow::Scroll)))
+            && (matches!(node.style.box_.overflow_x, Overflow::Auto | Overflow::Scroll)
+                || matches!(node.style.box_.overflow_y, Overflow::Auto | Overflow::Scroll)))
         .then_some(node.layout.border_rect);
         doc.note_scroll_action(id);
-        doc.queue_scroll_event(id);
+        doc.queue_completed_scroll(id);
         if let Some(rect) = scrollbar_damage {
             self.invalidate_paint_only_display_list();
             self.invalidate_paint_rects([rect]);
@@ -9395,7 +10681,7 @@ impl Renderer {
         };
         if node.tag != "textarea"
             || node.style.field_sizing.eq_ignore_ascii_case("content")
-            || node.style.writing_mode != WritingMode::HorizontalTB
+            || node.style.text.writing_mode != WritingMode::HorizontalTB
         {
             return;
         }
@@ -9419,11 +10705,11 @@ impl Renderer {
         let border = node.layout.border_rect;
         let has_scrollbars = |node: &WebCore| {
             node.style.scrollbar_width_px() > 0.0
-                && (node.style.overflow_y == Overflow::Scroll
-                    || (node.style.overflow_y == Overflow::Auto
+                && (node.style.box_.overflow_y == Overflow::Scroll
+                    || (node.style.box_.overflow_y == Overflow::Auto
                         && node.layout.scroll_height > node.layout.content_rect.h)
-                    || node.style.overflow_x == Overflow::Scroll
-                    || (node.style.overflow_x == Overflow::Auto
+                    || node.style.box_.overflow_x == Overflow::Scroll
+                    || (node.style.box_.overflow_x == Overflow::Auto
                         && node.layout.scroll_width > node.scrollport_content_width()))
         };
         let old_bars = has_scrollbars(node);
@@ -9458,10 +10744,8 @@ impl Renderer {
             }
         }
         let node = doc.get_box_by_id_mut(id).unwrap();
-        node.layout.scroll_left = node.layout.scroll_left.clamp(
-            0.0,
-            (node.layout.scroll_width - node.scrollport_content_width()).max(0.0),
-        );
+        let (min_left, max_left) = node.scroll_range_x(node.scrollport_content_width());
+        node.layout.scroll_left = node.layout.scroll_left.clamp(min_left, max_left);
         node.layout.scroll_top = node.layout.scroll_top.clamp(
             0.0,
             (node.layout.scroll_height - node.layout.content_rect.h).max(0.0),
@@ -9490,8 +10774,8 @@ impl Renderer {
             Some(n) => n,
             None => return CSSCursor::Default,
         };
-        if node.style.cursor != CSSCursor::Auto {
-            return node.style.cursor;
+        if node.style.text.cursor != CSSCursor::Auto {
+            return node.style.text.cursor;
         }
         fn is_link_or_button(n: &crate::types::WebCore) -> bool {
             match n.tag.as_str() {
@@ -9542,6 +10826,10 @@ impl Renderer {
         &mut self.layout_engine_inner
     }
 
+    pub(crate) fn has_effective_svg_classes(&self) -> bool {
+        self.layout_engine_inner.has_effective_svg_classes()
+    }
+
     pub fn load_html(&mut self, html: &str, viewport_width: f32) -> crate::Document {
         self.load_html_vp(html, viewport_width, 700.0)
     }
@@ -9553,6 +10841,13 @@ impl Renderer {
     ) -> crate::Document {
         self.load_html_with_base(html, "", viewport_width, viewport_height)
     }
+    pub(crate) fn prepare_html_load(&mut self, viewport_height: f32) {
+        self.reset_native_progress();
+        self.reset_platform_touch_gesture();
+        self.viewport_h = viewport_height;
+        self.layout_engine().reset_document_font_requests();
+    }
+
     pub fn load_html_with_base(
         &mut self,
         html: &str,
@@ -9560,9 +10855,7 @@ impl Renderer {
         viewport_width: f32,
         viewport_height: f32,
     ) -> crate::Document {
-        self.reset_native_progress();
-        self.viewport_h = viewport_height;
-        self.layout_engine().reset_document_font_requests();
+        self.prepare_html_load(viewport_height);
         // Pass our component registry so the initial layout uses the same
         // intrinsic measurements as subsequent relayouts.
         // ⛔ `self`, not a fresh `Renderer`. This called `load_html_with_registry`,
@@ -9583,6 +10876,35 @@ impl Renderer {
         doc
     }
 
+    /// Load a standalone SVG document (`image/svg+xml`): its outermost
+    /// `<svg>` is the document element (`crate::load_svg_reusing`).
+    pub fn load_svg_document_with_base(
+        &mut self,
+        markup: &str,
+        base_url: &str,
+        viewport_width: f32,
+        viewport_height: f32,
+    ) -> crate::Document {
+        self.load_svg_document_from_navigation(markup, base_url, viewport_width, viewport_height, None)
+    }
+
+    pub(crate) fn load_svg_document_from_navigation(
+        &mut self,
+        markup: &str,
+        base_url: &str,
+        viewport_width: f32,
+        viewport_height: f32,
+        paint: Option<crate::svg::paint_fetch::SvgPaintNavigation>,
+    ) -> crate::Document {
+        self.prepare_html_load(viewport_height);
+        let registry = self.component_registry.clone();
+        let doc = crate::load_svg_reusing_from_navigation(
+            markup, base_url, viewport_width, viewport_height, registry, Some(self), paint,
+        );
+        self.layout_engine().viewport_h = viewport_height;
+        doc
+    }
+
     pub fn load_html_with_base_and_stylesheet_loader(
         &mut self,
         html: &str,
@@ -9593,9 +10915,7 @@ impl Renderer {
             dyn Fn(&str) -> Result<String, String> + Send + Sync + 'static,
         >,
     ) -> crate::Document {
-        self.reset_native_progress();
-        self.viewport_h = viewport_height;
-        self.layout_engine().reset_document_font_requests();
+        self.prepare_html_load(viewport_height);
         let registry = self.component_registry.clone();
         let doc = crate::load_html_reusing_with_stylesheet_loader(
             html,
@@ -9622,9 +10942,7 @@ impl Renderer {
         >,
         css_wait: std::time::Duration,
     ) -> crate::Document {
-        self.reset_native_progress();
-        self.viewport_h = viewport_height;
-        self.layout_engine().reset_document_font_requests();
+        self.prepare_html_load(viewport_height);
         let registry = self.component_registry.clone();
         let doc = crate::load_html_reusing_with_stylesheet_loader_and_wait(
             html,
@@ -9659,9 +10977,7 @@ impl Renderer {
         load_images: bool,
         css_wait: std::time::Duration,
     ) -> crate::Document {
-        self.reset_native_progress();
-        self.viewport_h = viewport_height;
-        self.layout_engine().reset_document_font_requests();
+        self.prepare_html_load(viewport_height);
         let registry = self.component_registry.clone();
         let doc = crate::load_html_reusing_with_resource_loaders_and_wait(
             html,
@@ -9685,6 +11001,126 @@ impl Renderer {
         self.render_in_viewport(doc, pixmap, scale, None);
     }
 
+    /// Paints each page of a paged layout (`LayoutEngine::paged`,
+    /// `Document::paged_layout`) into its own page-box pixmap. The
+    /// document's display list is recorded once, in document coordinates
+    /// over the whole page flow, and replayed per page scrolled to the
+    /// page's flow top into its page area at the page margins. Fixed boxes
+    /// replay in viewport (page area) coordinates (`BeginFixedPosition`),
+    /// so they repeat on every page, as css-page-3 §3 and Chrome print them.
+    /// Returns no pages for a document without a paged layout.
+    pub fn render_pages(&mut self, doc: &mut Document, scale: f32) -> Vec<Pixmap> {
+        let Some(paged) = doc.paged_layout.as_deref() else { return Vec::new(); };
+        let (area_w, area_h) = paged.area;
+        let px = |length: f32| ((length * scale).ceil() as u32).max(1);
+        // One ordinary frame settles the document for paint (adoption,
+        // pending fonts and native state) at the page-area viewport.
+        let mut first = Pixmap::new(px(area_w), px(area_h)).unwrap();
+        self.render(doc, &mut first, scale);
+        let Some(paged) = doc.paged_layout.as_deref().cloned() else { return Vec::new(); };
+        // Pages may differ in height (`paged::PageAreas`): the flow ends
+        // with the last page's own area.
+        let flow_bottom = paged.pages.last().map_or(area_h, |page| page.flow_top
+            + (page.size.1 - page.margin[0] - page.margin[2] - page.edges[0] - page.edges[2]).max(area_h));
+        let selection = doc.editor.selection_segments(&doc.root);
+        // As wide as the widest page area (`paged::page_width_deltas`).
+        let list_w = paged.pages.iter().map(|page| page.size.0 - page.margin[1] - page.margin[3]
+            - page.edges[1] - page.edges[3]).fold(area_w, f32::max);
+        let list = display_list_builder::build_paged_display_list(doc, &paged.pages,
+            (list_w, area_h), flow_bottom, scale, &mut self.font_system, &selection);
+        let count = paged.pages.len();
+        let root_axes = (doc.root.style.text.writing_mode, doc.root.style.text.direction);
+        let decorated = crate::layout::paged::root_generates_box(doc);
+        paged.pages.iter().map(|page| {
+            // The page box (its background over the whole sheet, margins
+            // included, then its border), then the page area's content over
+            // it: the document canvas paints within the page area only
+            // (css-page-3 §3.3), so the area starts transparent.
+            let mut sheet = Pixmap::new(px(page.size.0), px(page.size.1)).unwrap();
+            sheet.fill(tiny_skia::Color::WHITE);
+            if decorated {
+                let decorations = crate::layout::paged::page_box_tree(self.layout_engine(), page, &doc.base_url);
+                let decorations = display_list_builder::build_display_list(&decorations, page.size.0, page.size.1);
+                display_list_replay::replay_with_scroll(&decorations, &mut sheet, scale,
+                    &mut self.font_system, &mut self.swash_cache, 0.0, 0.0);
+                // Margin boxes with a negative `z-index`, under the content.
+                if let Some(boxes) = crate::layout::paged::margin_box_tree(self.layout_engine(), page,
+                    count, &doc.stylesheet, &doc.base_url, root_axes, true) {
+                    let boxes = display_list_builder::build_display_list(&boxes, page.size.0, page.size.1);
+                    display_list_replay::replay_with_scroll(&boxes, &mut sheet, scale,
+                        &mut self.font_system, &mut self.swash_cache, 0.0, 0.0);
+                }
+                // The canvas color also fills the page box's padding, around
+                // the page area (WPT css-page `page-box-007-print`, with
+                // Chrome; css-page-3 §3.3 names only the page area, so its
+                // image layers stay there).
+                let (x, y, w, h) = crate::layout::paged::page_padding_box(page);
+                let padded = (page.edges.iter().sum::<f32>() > 0.0).then_some(())
+                    .and_then(|_| Self::canvas_background_color(&doc.root));
+                if let Some(color) = padded && let Some(rect) = SkRect::from_xywh(x * scale, y * scale, w * scale, h * scale) {
+                    let mut paint = Paint::default();
+                    paint.set_color_rgba8(color.r, color.g, color.b, color.a);
+                    sheet.fill_rect(rect, &paint, Transform::identity(), None);
+                }
+            }
+            let own_w = (page.size.0 - page.margin[1] - page.margin[3] - page.edges[1] - page.edges[3]).max(0.0);
+            let own_h = (page.size.1 - page.margin[0] - page.margin[2] - page.edges[0] - page.edges[2]).max(0.0);
+            // The page area's origin need not fall on a device pixel
+            // (`margin: 1cm`): its content paints from the nearest pixel,
+            // as box edges snap (WPT css-page `layers-003`, whose reference
+            // pads a block by 2cm), and is clipped at the area's exact
+            // edges, so the next page's first line does not show in a
+            // partial last row (`page-name-margin-001`,
+            // `pseudo-first-margin-*`).
+            let origin = ((page.margin[3] + page.edges[3]) * scale, (page.margin[0] + page.edges[0]) * scale);
+            let (whole_x, whole_y) = (origin.0.round(), origin.1.round());
+            let (frac_x, frac_y) = (origin.0 - whole_x, origin.1 - whole_y);
+            // Each page's flow is its own area (`paged::PageAreas`).
+            let (clip_w, clip_h) = (own_w * scale, own_h * scale);
+            // Just the device pixels the area touches: content overflowing
+            // it must not show in an extra row or column (WPT css-position
+            // `position-fixed-overflow-print`).
+            let mut area = Pixmap::new((((origin.0 + clip_w).ceil() - whole_x) as u32).max(1),
+                (((origin.1 + clip_h).ceil() - whole_y) as u32).max(1)).unwrap();
+            display_list_replay::replay_with_scroll(&list, &mut area, scale,
+                &mut self.font_system, &mut self.swash_cache, 0.0, page.flow_top);
+            let exact = frac_x == 0.0 && frac_y == 0.0 && clip_w.fract() == 0.0 && clip_h.fract() == 0.0;
+            // A draw mask is in the destination's (the sheet's) pixels.
+            let mask = (!exact).then(|| {
+                let mut mask = Mask::new(sheet.width(), sheet.height())?;
+                let rect = SkRect::from_xywh(origin.0, origin.1, clip_w.max(0.0), clip_h.max(0.0))?;
+                mask.fill_path(&PathBuilder::from_rect(rect), FillRule::Winding, true, Transform::identity());
+                Some(mask)
+            }).flatten();
+            sheet.draw_pixmap(whole_x as i32, whole_y as i32,
+                area.as_ref(), &tiny_skia::PixmapPaint::default(), Transform::identity(), mask.as_ref());
+            // The page-margin boxes (css-page-3 §4), over the page.
+            if decorated && let Some(boxes) = crate::layout::paged::margin_box_tree(self.layout_engine(), page,
+                count, &doc.stylesheet, &doc.base_url, root_axes, false) {
+                let boxes = display_list_builder::build_display_list(&boxes, page.size.0, page.size.1);
+                display_list_replay::replay_with_scroll(&boxes, &mut sheet, scale,
+                    &mut self.font_system, &mut self.swash_cache, 0.0, 0.0);
+            }
+            // CSS Page 3 §7.1.2 rotates the composed output, including
+            // its margin boxes and repeated fixed content, after layout.
+            use crate::css::page::PageOrientation;
+            let orientation = page.declarations.iter()
+                .find(|(name, _)| name == "page-orientation")
+                .and_then(|(_, value)| crate::css::page::parse_page_orientation(value))
+                .unwrap_or_default();
+            let width = sheet.width();
+            let height = sheet.height();
+            let transform = match orientation {
+                PageOrientation::Upright => return sheet,
+                PageOrientation::RotateLeft => Transform::from_row(0.0, -1.0, 1.0, 0.0, 0.0, width as f32),
+                PageOrientation::RotateRight => Transform::from_row(0.0, 1.0, -1.0, 0.0, height as f32, 0.0),
+            };
+            let mut rotated = Pixmap::new(height, width).unwrap();
+            rotated.draw_pixmap(0, 0, sheet.as_ref(), &tiny_skia::PixmapPaint::default(), transform, None);
+            rotated
+        }).collect()
+    }
+
     #[cfg(test)]
     pub(crate) fn animation_command_work_for_test(&self) -> [u64; 4] {
         // Render entries, command publications, painted frames, tile rasters.
@@ -9701,14 +11137,42 @@ impl Renderer {
         #[cfg(test)]
         { self.animation_command_test_work[0] += 1; }
         self.committed_pixel_list = None;
+        self.adopt_document(doc);
+        self.invalidate_horizontal_input_scrolls(doc, doc.pending_horizontal_input_scrolls());
+        let svg_use_hover_id = doc.svg_use_hover_path().last().map_or(0, |leaf| leaf.id);
+        if self.cached_svg_use_hover_id != svg_use_hover_id {
+            self.cached_svg_use_hover_id = svg_use_hover_id;
+            if doc.stylesheet.has_hover_selectors() {
+                self.invalidate_display_list();
+            }
+        }
         let validation_overlay_changed = doc.take_validation_report_update();
+        // css-view-transitions-1 §4.2: captured elements skip painting.
+        let _view_transition = self.view_transition_frame_scope(doc);
         let _profile_render = crate::profile::span(crate::profile::Phase::Render);
         let _group_raster_scope = compositor::GroupRasterScope::enter(self.retained_group_rasters.clone());
         let text_selection = doc.editor.selection_segments(&doc.root);
+        // Selected inline SVG text repaints inside its SVG raster; the set
+        // is scoped to this document's paint.
+        let (_svg_text_selection, svg_text_selection_changed) = crate::svg::paint::enter_selected_svg_text(
+            self as *const Self as usize, crate::svg::paint::selected_svg_text_elements(doc));
+        if svg_text_selection_changed {
+            self.invalidate_display_list();
+        }
         if self.cached_text_selection != text_selection {
             self.cached_text_selection.clone_from(&text_selection);
             self.invalidate_display_list();
         }
+        let highlight_segments = doc.highlight_paint_segments();
+        let replaced_targets = doc.highlight_replaced_targets();
+        if self.cached_highlight_segments != highlight_segments || self.cached_replaced_targets != replaced_targets {
+            self.invalidate_display_list();
+        }
+        let _highlights = display_list_builder::HighlightPaintScope::enter(highlight_segments.clone());
+        let _washes = display_list_builder::ReplacedWashScope::enter(
+            display_list_builder::replaced_highlight_washes(doc, &replaced_targets));
+        self.cached_highlight_segments = highlight_segments;
+        self.cached_replaced_targets = replaced_targets;
         if self.system_font_reflow_pending {
             let zoom = self.zoom.clamp(0.1, 8.0);
             self.commit_idle_layout_and_fonts(
@@ -9736,6 +11200,10 @@ impl Renderer {
         // commands through the normal recorder, including removed overrides.
         // Use the last render scroll, not a surface that may be absent or older.
         // Stationary visible animation frames keep their partial-paint path.
+        if doc.use_instance_samples != self.cached_use_instance_samples {
+            self.cached_use_instance_samples.clone_from(&doc.use_instance_samples);
+            self.display_list_dirty = true;
+        }
         let scroll_animation_commands_stale = self.cached_display_list.is_some()
             && (self.cached_scroll_x != doc.scroll_x || self.cached_scroll_y != doc.scroll_y)
             && self.cached_display_list_animation_sample != doc.animation_overrides;
@@ -9776,7 +11244,8 @@ impl Renderer {
         let doc_h = doc.cached_scroll_height();
         let doc_w = doc.cached_scroll_width();
         doc.scroll_y = doc.scroll_y.max(0.0).min((doc_h - view_h).max(0.0));
-        doc.scroll_x = doc.scroll_x.max(0.0).min((doc_w - view_w).max(0.0));
+        let (min_scroll_x, max_scroll_x) = doc.viewport_scroll_x_range(view_w);
+        doc.scroll_x = doc.scroll_x.max(min_scroll_x).min(max_scroll_x);
         let surface_hover_changed = self.cached_surface_hovered_id != doc.hovered_box
             && (doc.hover_sensitive_nodes.contains(&doc.hovered_box)
                 || doc
@@ -9791,9 +11260,17 @@ impl Renderer {
             bounds: render_animation_rects,
             transforms: animation_transform_overrides,
             nested_scroll_epoch: animation_nested_scroll,
+            projected: animation_projected,
             ..
         } = animation_paint_geometry_for_document(
             doc, &doc.animation_overrides, view_w, view_h, true);
+        // Projected transform samples re-record their planes (and the planes
+        // of their 3D context) with the sampled style on every frame.
+        if !animation_projected.is_empty() {
+            self.invalidate_display_list();
+            self.paint_only_display_list_dirty = false;
+            self.tile_manager.invalidate_all();
+        }
         self.update_background_attachments_with_transforms(doc, viewport,
             (!animation_transform_overrides.is_empty()).then_some(&animation_transform_overrides));
         let animation_coordinate_epoch_changed = !animation_transform_overrides.is_empty()
@@ -9806,7 +11283,8 @@ impl Renderer {
             .filter(|(_, rect)| rect_intersects(*rect, viewport))
             .map(|(id, _)| *id)
             .collect::<std::collections::HashSet<_>>();
-        let visible_transform_only_animation = animation_overrides_are_transform_only_for_ids(
+        let visible_transform_only_animation = animation_projected.is_empty()
+            && animation_overrides_are_transform_only_for_ids(
             &doc.animation_overrides,
             &visible_animation_ids,
         );
@@ -10222,6 +11700,18 @@ impl Renderer {
             dirty_paint_only = false;
         }
 
+        // A viewport-sticky subtree moves by its recorded translation only:
+        // patch it in place and damage both footprints instead of re-recording.
+        if !sticky_scroll_changed && !self.display_list_dirty && !layout_changed && !hover_changed
+            && self.cached_display_list_scroll != (doc.scroll_x, doc.scroll_y)
+            && self.cached_display_list.as_ref().is_some_and(|list| !list.sticky_patches.is_empty())
+            && !self.patch_sticky_scroll(doc, scale * zoom, view_w, doc_h, font_generation)
+        {
+            self.display_list_dirty = true;
+            dirty_display_list_paint_only = false;
+            dirty_paint_only = false;
+        }
+
         // Only rebuild display list when layout/hover changed — NOT on scroll
         // and NOT for paint-only dirty rects. Paint-only invalidation reuses
         // the existing list and cached surface below; rebuilding here made
@@ -10243,12 +11733,23 @@ impl Renderer {
 
         if needs_rebuild {
             let build_start = (profile_render || trace_render).then(std::time::Instant::now);
-            let animation_restore = if doc.animation_overrides.is_empty() {
+            // SVG `<use>` shadow trees (`svg::instance`), attached with the
+            // scoped animation overrides.
+            let root_font_px = doc.root_font_px();
+            let hover = doc.svg_use_hover_path().to_vec();
+            let instance_trees = doc.use_instance_cache.trees.trees(&doc.root,
+                &crate::svg::instance::InstanceEnv { stylesheet: &doc.stylesheet,
+                    viewport: [doc.viewport_w, doc.viewport_h], root_font_px, base_url: &doc.base_url }, &hover);
+            let animation_restore = if doc.animation_overrides.is_empty() && instance_trees.is_empty() {
                 Vec::new()
             } else {
-                let root_font_px = doc.root_font_px();
-                crate::css::apply_animation_overrides_scoped_with_context(&mut doc.root,
-                    &doc.animation_overrides, Some(&mut self.font_system), [view_w, view_h], root_font_px)
+                let restore = crate::css::inherit::apply_paint_animation_overrides(&mut doc.root,
+                    &doc.animation_overrides, &doc.use_instance_samples, instance_trees, Some(&mut self.font_system),
+                    [view_w, view_h], root_font_px);
+                if !doc.animation_overrides.is_empty() {
+                    crate::css::inherit::republish_sampled_markers(&mut doc.root, &doc.stylesheet, &doc.animation_overrides);
+                }
+                restore
             };
             // Build only a generous viewport band, still in document
             // coordinates. Scrolling inside the band reuses the same list; when
@@ -10272,6 +11773,7 @@ impl Renderer {
                 &text_selection,
                 background_position::recording_samples(doc),
                 scale * zoom,
+                doc.paint_images(),
             );
             install_native_progress_samples(&mut list, &self.native_progress_samples);
             // Recording may lazily promote file fonts to shared source data.
@@ -10315,7 +11817,7 @@ impl Renderer {
                 view_h,
                 canvas_color,
             );
-            let global_damage = if self.use_tiles
+            let mut global_damage = if self.use_tiles
                 && self.paint_segments.is_none()
                 && paint_segments.is_none()
                 && self.cached_tile_paint_key == Some(tile_paint_key)
@@ -10420,6 +11922,23 @@ impl Renderer {
             self.background_attachments = background_attachment::BackgroundAttachments::capture_with_ink(doc, &list,
                 self.paint_segments.as_ref(), &mut self.font_system, &mut self.swash_cache,
                 self.scale * self.zoom.clamp(0.1, 8.0), &self.tile_manager);
+            // Attachment ink measurement can also promote lazy fonts after the
+            // list diff. Such pixels must be rebuilt, not regionally retained.
+            if global_damage.as_ref().is_some_and(|damage| !damage.is_empty()) {
+                let fresh = render_font_generation_snapshot(&self.font_system,
+                    &mut self.swash_cache, &mut None);
+                if fresh != tile_paint_key.0 {
+                    tile_paint_key.0 = fresh;
+                    render_font_generation = Some(fresh);
+                    global_damage = None;
+                }
+            }
+            let regional_list_damage = global_damage.as_ref().is_some_and(|damage| !damage.is_empty())
+                && list_damage_region_key_matches(
+                self.cached_tile_paint_key, tile_paint_key, self.tile_manager.scale,
+                !animation_transform_overrides.is_empty(),
+            ) && bitmap_region_replay_supported(&list)
+                && self.cached_display_list.as_ref().is_some_and(bitmap_region_replay_supported);
             self.cached_display_list = Some(list);
             self.background_position_commands = background_position_commands;
             self.cached_display_list_animation_sample.clone_from(&doc.animation_overrides);
@@ -10439,8 +11958,17 @@ impl Renderer {
                 if !damage.is_empty() {
                     global_tile_invalidation_reason = "list-damage";
                 }
-                for rect in damage {
-                    self.tile_manager.invalidate_rect(&rect);
+                self.tile_manager.invalidate_proven_list_damage(&damage, regional_list_damage);
+                if crate::profile::is_enabled() {
+                    let epoch = crate::profile::epoch();
+                    for ((tx, ty), tile) in self.tile_manager.tiles.iter()
+                        .filter(|(_, tile)| tile.bitmap_damage.is_some()).take(8) {
+                        let rect = tile.bitmap_damage.unwrap();
+                        crate::profile::record_resource_for(epoch, "list-damage-region",
+                            &format!("tile:{tx},{ty} rect:{},{},{},{} scale:{}",
+                                rect.x, rect.y, rect.w, rect.h, self.tile_manager.scale),
+                            "proved-list-damage", 0, std::time::Duration::ZERO);
+                    }
                 }
             } else {
                 global_tile_invalidation_reason = if scroll_outside_cached_band {
@@ -10514,12 +12042,23 @@ impl Renderer {
                     // in the cache, resurrecting them on the next tile replay.
                     let clip_top = self.cached_paint_top;
                     let clip_bottom = self.cached_paint_bottom;
-                    let animation_restore = if doc.animation_overrides.is_empty() {
+                    // SVG `<use>` shadow trees (`svg::instance`).
+                    let root_font_px = doc.root_font_px();
+                    let hover = doc.svg_use_hover_path().to_vec();
+                    let instance_trees = doc.use_instance_cache.trees.trees(&doc.root,
+                        &crate::svg::instance::InstanceEnv { stylesheet: &doc.stylesheet,
+                            viewport: [doc.viewport_w, doc.viewport_h], root_font_px, base_url: &doc.base_url }, &hover);
+                    let animation_restore = if doc.animation_overrides.is_empty() && instance_trees.is_empty() {
                         Vec::new()
                     } else {
-                        let root_font_px = doc.root_font_px();
-                        crate::css::apply_animation_overrides_scoped_with_context(&mut doc.root,
-                            &doc.animation_overrides, Some(&mut self.font_system), [view_w, view_h], root_font_px)
+                        let restore = crate::css::inherit::apply_paint_animation_overrides(&mut doc.root,
+                            &doc.animation_overrides, &doc.use_instance_samples, instance_trees,
+                            Some(&mut self.font_system), [view_w, view_h], root_font_px);
+                        if !doc.animation_overrides.is_empty() {
+                            crate::css::inherit::republish_sampled_markers(&mut doc.root, &doc.stylesheet,
+                                &doc.animation_overrides);
+                        }
+                        restore
                     };
                     let font_system = Some(&mut self.font_system as *mut _);
                     let record_start = profile_render.then(std::time::Instant::now);
@@ -10540,6 +12079,7 @@ impl Renderer {
                             &text_selection,
                             background_position::recording_samples(doc),
                             scale * zoom,
+                            doc.paint_images(),
                         );
                     install_native_progress_samples(&mut paint_list, &self.native_progress_samples);
                     // Mixed resource damage can empty the pending-control set.
@@ -11019,7 +12559,7 @@ impl Renderer {
                 && doc.focused_box == 0
                 && !doc.editor.has_selection()
                 && doc.editor.caret_info().is_none()
-                && doc.root.style.direction != Direction::RTL
+                && doc.root.style.text.direction != Direction::RTL
                 && doc_w <= view_w
                 && let Some(plan) = compositor::IsolatedPicturePlan::topmost_with_reason(
                     &list.commands,
@@ -11285,11 +12825,30 @@ impl Renderer {
                             }
                             continue;
                         }
+                        // A backdrop-filter or blend in a document segment
+                        // after a fixed one samples what earlier segments
+                        // composited (WPT `backdrop-filter-fixed-clip`): its
+                        // raster tiles would start transparent, so it replays
+                        // onto the real destination.
+                        if segment.backdrop_dependent && segment_index > opaque_base_segment.unwrap_or(0) {
+                            native_cache_all_regional = false;
+                            display_list_replay::replay_commands_with_scroll_and_transform_overrides(
+                                &segment.list.commands,
+                                pixmap,
+                                tile_scale,
+                                &mut self.font_system,
+                                &mut self.swash_cache,
+                                doc.scroll_x,
+                                doc.scroll_y,
+                                &animation_transform_overrides,
+                            );
+                            continue;
+                        }
                         segment.tiles.doc_width = doc_w.max(view_w);
                         segment.tiles.doc_height = doc_h.max(view_h);
-                        let needed = segment.tiles.update_viewport(
+                        let needed = segment.tiles.update_viewport_with_document_left(
                             Rect::new(doc.scroll_x, doc.scroll_y, view_w, view_h),
-                            tile_scale,
+                            tile_scale, min_scroll_x,
                         );
                         for (tx, ty) in needed {
                             let tile_sample = crate::profile::is_enabled().then(|| {
@@ -11385,9 +12944,9 @@ impl Renderer {
                     self.tile_manager.doc_width = doc_w.max(view_w);
                     self.tile_manager.doc_height = doc_h.max(view_h);
                     let tile_scale = scale * zoom;
-                    let needed_tiles = self.tile_manager.update_viewport(
+                    let needed_tiles = self.tile_manager.update_viewport_with_document_left(
                         Rect::new(doc.scroll_x, doc.scroll_y, view_w, view_h),
-                        tile_scale,
+                        tile_scale, min_scroll_x,
                     );
                     for (tx, ty) in needed_tiles {
                         let tile_sample = crate::profile::is_enabled().then(|| {
@@ -11464,6 +13023,7 @@ impl Renderer {
                                             list.commands.len(), doc.scroll_x, doc.scroll_y,
                                         ),
                                         if regional_replay && native_only_regional_replay { "native-control-region" }
+                                        else if regional_replay && global_tile_invalidation_reason == "list-damage" { "list-damage-region" }
                                         else if regional_replay { "bitmap-region" } else { reason },
                                         (physical_size as usize)
                                             .saturating_mul(physical_size as usize)
@@ -11657,6 +13217,10 @@ impl Renderer {
                 crate::profile::record(crate::profile::Phase::FixedReplay, started.elapsed());
             }
         }
+        // The view transition layer paints after all other content
+        // (css-view-transitions-1 §4.2), with no skipped boxes of its own.
+        drop(_view_transition);
+        self.paint_view_transition(doc, pixmap, scale * zoom);
         // Paint custom components on top of the display list
         if !self.component_registry.map.is_empty() || !self.component_registry.components.is_empty()
         {
@@ -11710,13 +13274,15 @@ impl Renderer {
                 }
             }
         }
-        if let Some(node) = doc.get_node(doc.focused_box)
-            && doc.editor.caret_visible
-            && node.input_cursor == node.input_sel_anchor
-            && (node.tag == "textarea"
-                || (node.tag == "input" && crate::types::is_text_input(node)))
-            && !doc.is_actually_disabled(doc.focused_box)
-        {
+        let native_caret = doc.get_node(doc.focused_box).filter(|node| {
+            doc.editor.caret_visible
+                && node.input_cursor == node.input_sel_anchor
+                && crate::types::is_text_input(node)
+                && !doc.is_actually_disabled(doc.focused_box)
+        });
+        if let Some(node) = native_caret.filter(|node| has_vertical_control_layout(node)) {
+            self.draw_vertical_control_caret(doc, node, pixmap, scale * zoom);
+        } else if let Some(node) = native_caret {
             let initial_font_px = ComputedStyle::INITIAL_FONT_SIZE_PX;
             let root_font_px = doc
                 .root
@@ -11760,7 +13326,7 @@ impl Renderer {
                     scale * zoom,
                     &typography.font_family,
                     crate::layout::inline_layout::stretch_from_percent(typography.font_stretch),
-                    typography.font_features.as_deref(),
+                    typography.font_features.as_deref(), typography.font_synthesis.size_adjust,
                 ) + typography.letter_spacing * text.chars().count().saturating_sub(1) as f32
                     + typography.word_spacing * text.chars().filter(|ch| *ch == ' ').count() as f32
             };
@@ -11769,14 +13335,27 @@ impl Renderer {
             } else {
                 measure(&prefix)
             };
-            let value_width = if typography.layout.is_some() || prefix == value {
+            let signed = is_horizontal_rtl_text_input(node);
+            let value_width = if signed || typography.layout.is_some() || prefix == value {
                 advance
             } else {
                 measure(&value)
             };
+            let caret_paint = crate::css::caret::caret_paint(&node.style);
+            let shaped = matches!(caret_paint.shape,
+                crate::css::caret::CaretShape::Block | crate::css::caret::CaretShape::Underscore);
+            // css-ui-4 §6.2.3: with no next character the block/underscore
+            // takes the advance of "0" (Chrome 155 does the same).
+            let cursor_index = prefix.chars().count();
+            let next_index = if shaped {
+                crate::css::caret::next_grapheme_char_index(&value, cursor_index)
+            } else { None };
+            let zero_width = if shaped { measure("0") } else { 0.0 };
+            let next_prefix_width = next_index.filter(|_| typography.layout.is_none())
+                .map(|next| measure(&value.chars().take(next).collect::<String>()));
             let rect = native_control_text_rect(node);
-            let rtl = node.style.direction == crate::types::Direction::RTL;
-            let alignment = match node.style.text_align {
+            let rtl = node.style.text.direction == crate::types::Direction::RTL;
+            let alignment = match node.style.text.text_align {
                 crate::types::TextAlign::Center => 0.5,
                 crate::types::TextAlign::Right => 1.0,
                 crate::types::TextAlign::Start if rtl => 1.0,
@@ -11785,13 +13364,6 @@ impl Renderer {
             };
             let indent = display_list_builder::native_control_text_indent(node, font_px,
                 root_font_px, rect.w, &control_metrics);
-            let text_x = rect.x
-                + if typography.layout.is_some() {
-                    0.0
-                } else {
-                    (rect.w - value_width).max(0.0) * alignment
-                }
-                + indent * if rtl { -1.0 } else { 1.0 };
             let line_height = typography.used_line_height(
                 &mut self.font_system,
                 node.tag == "input"
@@ -11799,6 +13371,14 @@ impl Renderer {
                         node.attributes.get("type").map_or("text", String::as_str),
                     ),
             );
+            let text_x = if signed {
+                rect.x + horizontal_rtl_input_origin(&mut self.font_system, &value, &typography,
+                    line_height, scale * zoom, rect.w, node.style.text.text_align, indent)
+            } else {
+                rect.x
+                    + if typography.layout.is_some() { 0.0 } else { (rect.w - value_width).max(0.0) * alignment }
+                    + indent * if rtl { -1.0 } else { 1.0 }
+            };
             let (cursor_x, cursor_y) = display_list_replay::painted_control_cursor(
                 &mut self.font_system,
                 &value,
@@ -11821,12 +13401,50 @@ impl Renderer {
             let clipped_top = caret_top.max(rect.y);
             let caret_h = ((caret_top + line_height).min(rect.bottom()) - clipped_top).max(0.0);
             let caret_y = clipped_top - doc.scroll_y;
-            let color = node.style.caret_color.unwrap_or(node.style.color);
+            let color = caret_paint.color;
             let mut paint = Paint::default();
             paint.set_color(color.to_tiny_skia());
-            if let Some(caret) =
-                SkRect::from_xywh(caret_x, caret_y, NATIVE_CONTROL_CARET_WIDTH_PX, caret_h)
-            {
+            let shaped_advance = shaped.then(|| {
+                let next_x = next_index.and_then(|next| display_list_replay::painted_control_cursor(
+                    &mut self.font_system, &value, next, &typography, line_height, scale * zoom,
+                ).or_else(|| next_prefix_width.map(|width| (width, cursor_y))))
+                    .filter(|&(x, y)| (y - cursor_y).abs() < 0.5 && (x - cursor_x).abs() > 0.25);
+                next_x.map_or(if rtl { -zero_width } else { zero_width }, |(x, _)| x - cursor_x)
+            });
+            // Every caret shape spans the font's content area, centred in the
+            // line by half-leading, as Chrome 155 draws them (20px font with
+            // `line-height:50px`: a 23px bar 13px below the line top).
+            let (ascent, descent, _) = crate::layout::inline_layout::font_metrics_for_attrs(
+                Some(&mut self.font_system), &typography.font_family, font_px,
+                cosmic_text::Weight(typography.font_weight),
+                match typography.font_style {
+                    1 => cosmic_text::Style::Italic,
+                    2 => cosmic_text::Style::Oblique,
+                    _ => cosmic_text::Style::Normal,
+                },
+                crate::layout::inline_layout::stretch_from_percent(typography.font_stretch),
+            );
+            let content_h = (ascent + descent).min(line_height).max(0.0);
+            let content_top = caret_top + (line_height - content_h) / 2.0 - doc.scroll_y;
+            if let Some(advance_x) = shaped_advance {
+                let geometry = caret_shape::CaretGeometry {
+                    top: (caret_x, content_top),
+                    bottom: (caret_x, content_top + content_h),
+                    advance: (advance_x, 0.0),
+                };
+                self.scale = scale * zoom;
+                caret_shape::paint_shaped_caret(pixmap, caret_paint, node.style.text.color, geometry,
+                    NATIVE_CONTROL_CARET_WIDTH_PX, scale * zoom,
+                    &mut |region| self.caret_textless_region(region, doc.scroll_x, doc.scroll_y));
+            } else if let Some(caret) = {
+                let top = content_top.max(caret_y);
+                let bottom = (content_top + content_h).min(caret_y + caret_h);
+                // The bar starts on a whole device pixel, as Chrome draws it
+                // (a fractional x leaves no pixel in the caret colour).
+                let device = scale * zoom;
+                let snapped_x = (caret_x * device).floor() / device;
+                SkRect::from_xywh(snapped_x, top, NATIVE_CONTROL_CARET_WIDTH_PX, bottom - top)
+            } {
                 pixmap.fill_rect(
                     caret,
                     &paint,
@@ -11836,44 +13454,12 @@ impl Renderer {
             }
         }
         self.scale = scale;
-        let scrollbar_w = doc.root.style.scrollbar_width_px();
-        if doc_h > view_h && scrollbar_w > 0.0 && !doc.viewport_y_scroll_locked() {
-        let (default_thumb, default_track) = crate::types::scrollbar_hit::default_scrollbar_colors();
-        let thumb_col = doc
-                .root
-                .style
-                .scrollbar_thumb_color
-                .unwrap_or(default_thumb);
-            let track_col = doc
-                .root
-                .style
-                .scrollbar_track_color
-                .unwrap_or(default_track);
-            let track_h = h;
-            let (thumb_h, thumb_y, _) = crate::types::scrollbar_hit::viewport_scrollbar_thumb(
-                track_h,
-                view_h,
-                doc_h,
-                doc.scroll_y,
-            );
-            let track_x = w - scrollbar_w;
-            let ts = Transform::from_scale(self.scale, self.scale);
-            let mut paint = Paint::default();
-            paint.set_color(track_col.to_tiny_skia());
-            if let Some(r) = SkRect::from_xywh(track_x, 0.0, scrollbar_w, track_h) {
-                pixmap.fill_rect(r, &paint, ts, None);
-            }
-            paint.set_color(thumb_col.to_tiny_skia());
-            if let Some(path) = rounded_rect_path(
-                track_x + 1.0,
-                thumb_y + 1.0,
-                (scrollbar_w - 2.0).max(1.0),
-                thumb_h - 2.0,
-                3.0,
-            ) {
-                pixmap.fill_path(&path, &paint, FillRule::Winding, ts, None);
-            }
-        }
+        let y_locked = doc.viewport_y_scroll_locked();
+        paint_root_viewport_horizontal_scrollbar(pixmap, self.scale, w, h, view_w, doc_w,
+            doc.scroll_x - min_scroll_x, &doc.root.style, doc.viewport_x_scroll_locked(),
+            doc_h > view_h && !y_locked);
+        paint_root_viewport_scrollbar(pixmap, self.scale, w, h, view_h, doc_h, doc.scroll_y,
+            &doc.root.style, y_locked);
         if let Some(started) = render_start {
             let commands = self
                 .cached_display_list
@@ -11995,9 +13581,9 @@ impl Renderer {
             self.shape_buf = Some(Buffer::new(&mut self.font_system, metrics));
         }
         let mut buf = self.shape_buf.take().unwrap();
-        buf.set_metrics(&mut self.font_system, metrics);
-        buf.set_size(&mut self.font_system, None, Some((phys_lh + 4.0).max(1.0)));
-        buf.set_text(&mut self.font_system, text, &attrs, Shaping::Advanced, None);
+        buf.set_metrics(metrics);
+        buf.set_size(None, Some((phys_lh + 4.0).max(1.0)));
+        buf.set_text(text, &attrs, Shaping::Advanced, None);
         buf.shape_until_scroll(&mut self.font_system, false);
         let mut phys_advance = 0.0f32;
         for run in buf.layout_runs() {
@@ -12138,6 +13724,77 @@ impl Renderer {
 
     pub(crate) const TEXT_CARET_STROKE_WIDTH: f32 = 1.5;
 
+    /// The font's content area along a caret of `extent`, as fractions of
+    /// it: around the line's baseline (`line_ascent`), or centred by
+    /// half-leading on an empty line. Every caret shape spans it, as in
+    /// Chrome 155 (20px font, `line-height:50px`: a 23px bar 13px down).
+    pub(crate) fn caret_content_span(
+        &mut self, style: &crate::types::ComputedStyle, line_ascent: Option<f32>, extent: f32, font_px: f32,
+    ) -> Option<(f32, f32)> {
+        if extent <= 0.0 {
+            return None;
+        }
+        let (ascent, descent, _) = crate::layout::inline_layout::font_metrics_for_style(
+            Some(&mut self.font_system), style, font_px);
+        Some(match line_ascent {
+            Some(baseline) => (((baseline - ascent) / extent).clamp(0.0, 1.0),
+                ((baseline + descent) / extent).clamp(0.0, 1.0)),
+            None => {
+                let content = (ascent + descent).min(extent).max(0.0);
+                let top = (extent - content) / 2.0 / extent;
+                (top, top + content / extent)
+            }
+        })
+    }
+
+    /// `segment` restricted to `span` (see `caret_content_span`).
+    pub(crate) fn caret_span_segment(segment: [(f32, f32); 2], span: Option<(f32, f32)>) -> [(f32, f32); 2] {
+        let (t0, t1) = span.unwrap_or((0.0, 1.0));
+        let [(x1, y1), (x2, y2)] = segment;
+        let at = |t: f32| (x1 + (x2 - x1) * t, y1 + (y2 - y1) * t);
+        [at(t0), at(t1)]
+    }
+
+    /// A vertical bar caret with its left edge on a whole device pixel, as
+    /// Chrome draws it: at a fractional x the anti-aliased stroke covers no
+    /// pixel fully and the caret colour never shows (textarea carets since
+    /// text r11). Rounding the edge, not flooring the centre, leaves a bar
+    /// that is already pixel-aligned where it is. Horizontal bars (vertical
+    /// writing modes) are left as they are.
+    pub(crate) fn snap_caret_bar(segment: [(f32, f32); 2], scale: f32) -> [(f32, f32); 2] {
+        let [(x1, y1), (x2, y2)] = segment;
+        if (x1 - x2).abs() >= 0.01 { return segment; }
+        let half = 0.5 * Self::TEXT_CARET_STROKE_WIDTH * scale;
+        let x = (((x1 * scale) - half).round() + half) / scale;
+        [(x, y1), (x, y2)]
+    }
+
+    /// The page under a block caret without its text, for exact glyph
+    /// coverage (`caret_shape`): the cached display list replayed over
+    /// `[x0, y0, x1, y1]` (device px of the viewport) with text runs dropped
+    /// and native controls' text blocked.
+    fn caret_textless_region(&mut self, [x0, y0, x1, y1]: [i32; 4], scroll_x: f32, scroll_y: f32) -> Option<Pixmap> {
+        use display_list::PaintCmd;
+        let list = self.cached_display_list.as_ref()?;
+        let mut region = Pixmap::new((x1 - x0).max(0) as u32, (y1 - y0).max(0) as u32)?;
+        region.fill(self.canvas_background);
+        let commands: Vec<PaintCmd> = list.commands.iter()
+            .filter(|command| !matches!(command, PaintCmd::Text { .. }))
+            .cloned()
+            .map(|mut command| {
+                if let PaintCmd::FormElement { text_blocked, .. } = &mut command {
+                    *text_blocked = true;
+                }
+                command
+            })
+            .collect();
+        let scale = self.scale;
+        display_list_replay::replay_commands_with_scroll(&commands, &mut region, scale,
+            &mut self.font_system, &mut self.swash_cache,
+            scroll_x + x0 as f32 / scale, scroll_y + y0 as f32 / scale);
+        Some(region)
+    }
+
     fn draw_caret(
         &mut self,
         root: &WebCore,
@@ -12167,13 +13824,38 @@ impl Renderer {
                 && caret_local <= run.text_offset.saturating_add(run.length)
         }).max_by_key(|run| run.text_offset).and_then(|run| run.metrics)
             .map_or_else(|| node.style.font_size_px(root_font_px, root_font_px), |metrics| metrics.font_size);
+        let caret_paint = crate::css::caret::caret_paint(&node.style);
+        let shaped = matches!(caret_paint.shape,
+            crate::css::caret::CaretShape::Block | crate::css::caret::CaretShape::Underscore);
+        // The physical segment at the next grapheme on the same line, for a
+        // block or underscore caret; `None` falls back to the "0" advance.
+        let mut next_segment = None;
+        let mut zero_advance_segment = None;
+        let mut content_span: Option<(f32, f32)> = None;
+        let rtl = node.style.text.direction == Direction::RTL;
+        let zero_width = if shaped {
+            self.layout_engine().res_len_for_style(&node.style,
+                &CssLength::FontRelative(1.0, FontRelativeUnit::Ch), font_px, 0.0, root_font_px)
+        } else { 0.0 };
         let segment = if let Some(line) = crate::layout::hit_test::caret_line_for_offset(
             &node.layout.line_cache, caret_local,
         ) {
             let cx = crate::layout::hit_test::get_caret_x(
                 &flat, &node.layout.inline_runs, line, caret_local,
             );
-            node.layout.caret_segment(line, cx, line.height.max(font_px))
+            let extent = line.height.max(font_px);
+            content_span = self.caret_content_span(&node.style, Some(line.ascent), extent, font_px);
+            if shaped {
+                let line_end = line.text_start + line.text_length;
+                next_segment = crate::css::caret::next_grapheme_end(&flat, caret_local)
+                    .filter(|&next| next <= line_end && !flat[caret_local..next].contains('\n'))
+                    .map(|next| crate::layout::hit_test::get_caret_x(&flat, &node.layout.inline_runs, line, next))
+                    .filter(|next_x| (next_x - cx).abs() > 0.25)
+                    .map(|next_x| node.layout.caret_segment(line, next_x, extent));
+                zero_advance_segment = Some(node.layout.caret_segment(line,
+                    cx + if rtl { -zero_width } else { zero_width }, extent));
+            }
+            node.layout.caret_segment(line, cx, extent)
         } else {
             let extent = crate::layout::inline_layout::strut_line_height(
                 self.layout_engine(), node, font_px, root_font_px, 0.0,
@@ -12181,13 +13863,35 @@ impl Renderer {
             let rect = node.layout.inline_flow_geometry().map_or(node.layout.content_rect,
                 |geometry| geometry.logical_content);
             let line = LayoutLine {
-                x: if node.style.direction == Direction::RTL { rect.right() } else { rect.x },
+                x: if node.style.text.direction == Direction::RTL { rect.right() } else { rect.x },
                 y: rect.y, height: extent, ..Default::default()
             };
+            // An empty box: the strut's content area (Chrome 155: 14..36 in
+            // a 50px line, 20px font).
+            content_span = self.caret_content_span(&node.style, None, extent, font_px);
+            if shaped {
+                zero_advance_segment = Some(node.layout.caret_segment(&line,
+                    line.x + if rtl { -zero_width } else { zero_width }, extent));
+            }
             node.layout.caret_segment(&line, line.x, extent)
         };
         let [(x1, y1), (x2, y2)] = segment.map(|(x, y)| (x - sx, y - sy));
-        let col = node.style.caret_color.unwrap_or(node.style.color);
+        if let Some([(nx, ny), _]) = next_segment.or(zero_advance_segment) {
+            let (t0, t1) = content_span.unwrap_or((0.0, 1.0));
+            let at = |t: f32| (x1 + (x2 - x1) * t, y1 + (y2 - y1) * t);
+            let geometry = caret_shape::CaretGeometry {
+                top: at(t0),
+                bottom: at(t1),
+                advance: (nx - sx - x1, ny - sy - y1),
+            };
+            let scale = self.scale;
+            caret_shape::paint_shaped_caret(pixmap, caret_paint, node.style.text.color, geometry,
+                Self::TEXT_CARET_STROKE_WIDTH, scale, &mut |region| self.caret_textless_region(region, sx, sy));
+            return;
+        }
+        let [(x1, y1), (x2, y2)] = Self::caret_span_segment([(x1, y1), (x2, y2)], content_span);
+        let [(x1, y1), (x2, y2)] = Self::snap_caret_bar([(x1, y1), (x2, y2)], self.scale);
+        let col = caret_paint.color;
         let mut paint = Paint::default();
         paint.set_color(col.to_tiny_skia());
         let mut stroke = Stroke::default();
@@ -12574,8 +14278,8 @@ impl Renderer {
         };
         let transform = Transform::from_scale(self.scale, self.scale);
         let mut paint = Paint::default();
-        let background = if node.style.background_color.a > 0 {
-            node.style.background_color
+        let background = if node.style.background.background_color.a > 0 {
+            node.style.background.background_color
         } else {
             Color::WHITE
         };
@@ -12620,7 +14324,7 @@ impl Renderer {
             } else if is_hovered {
                 Color::rgba(229, 239, 255, 255)
             } else {
-                row.node.style.background_color
+                row.node.style.background.background_color
             };
             paint.set_color(row_color.to_tiny_skia());
             if let Some(row_rect) =
@@ -12640,7 +14344,7 @@ impl Renderer {
             let mut color = if is_selected {
                 Color::WHITE
             } else {
-                row.node.style.color
+                row.node.style.text.color
             };
             if row.disabled {
                 color.a = (color.a as f32 * 0.5) as u8;
@@ -12654,23 +14358,23 @@ impl Renderer {
                 rect.x + SELECT_POPUP_PADDING * 2.0,
                 y + (row.height - font_px * 1.2) / 2.0,
                 &text,
-                if row.node.style.font_family.is_empty() {
-                    &node.style.font_family
+                if row.node.style.font.font_family.is_empty() {
+                    &node.style.font.font_family
                 } else {
-                    &row.node.style.font_family
+                    &row.node.style.font.font_family
                 },
                 font_px,
                 if is_group {
                     FontWeight::Bold
                 } else {
-                    row.node.style.font_weight
+                    row.node.style.font.font_weight
                 }.value(),
-                match row.node.style.font_style {
+                match row.node.style.font.font_style {
                     FontStyle::Normal => 0,
                     FontStyle::Italic => 1,
                     FontStyle::Oblique => 2,
                 },
-                row.node.style.font_stretch,
+                row.node.style.font.font_stretch,
                 font_px * 1.2,
                 &color,
                 &display_list::TextDecoration::default(),
@@ -12685,6 +14389,245 @@ impl Renderer {
     }
 }
 
+/// CoreText's cascade, as Chrome uses it for Helvetica, Arial and most other
+/// primaries: Lucida Grande covers Hebrew and symbols such as U+25BC before
+/// the SF/Arial entries cosmic-text lists. Measured in Chrome: Hebrew "אבגד"
+/// 34.19px and "▼" 15.69px at 16px, both Lucida Grande's advances.
+#[cfg(target_os = "macos")]
+struct ChromeMacFallback {
+    /// Families the rasterizer cannot draw (`fonts::face_is_drawable`), such
+    /// as PingFang on macOS 26, whose outlines are only in Apple's `hvgl`
+    /// table: picked as fallback, their glyphs would shape and stay blank.
+    undrawable: Vec<&'static str>,
+    /// Identifies `undrawable` in the substituted-list cache.
+    undrawable_key: u64,
+    common: Vec<&'static str>,
+    forbidden: Vec<&'static str>,
+}
+
+/// CoreText's cascade lists its CJK face where an undrawable entry sits;
+/// Hiragino Sans has every CSS weight (cosmic-text's script fallback only
+/// takes an exact weight, which Hiragino Sans GB's W3/W6 alone would miss).
+#[cfg(target_os = "macos")]
+const UNDRAWABLE_CASCADE_SUBSTITUTES: &[&str] = &["Hiragino Sans", "Hiragino Sans GB"];
+
+#[cfg(target_os = "macos")]
+impl ChromeMacFallback {
+    fn new(db: &fontdb::Database) -> Self {
+        let undrawable = crate::fonts::undrawable_families(db);
+        let mut forbidden = cosmic_text::Fallback::forbidden_fallback(&cosmic_text::PlatformFallback).to_vec();
+        forbidden.extend(undrawable.iter().copied());
+        // CoreText's cascade reaches the CJK face before Arial Unicode MS, so
+        // common-script CJK punctuation (`。`, `「`) keeps its `vert` forms.
+        let common = substitute_undrawable(&["Lucida Grande", ".SF NS", "Menlo", "Apple Color Emoji",
+            "Geneva", "PingFang SC", "Arial Unicode MS"], &undrawable);
+        let undrawable_key = {
+            use std::hash::{Hash, Hasher};
+            let mut hasher = std::collections::hash_map::DefaultHasher::new();
+            undrawable.hash(&mut hasher);
+            hasher.finish()
+        };
+        Self { undrawable, undrawable_key, common, forbidden }
+    }
+
+    /// The script's fallback list behind CoreText's per-cluster answer
+    /// (`inline_layout::resolved_css_font_spans` asks
+    /// `coretext_cascade::family_for_cluster` first, as Chrome does): the
+    /// last resort for clusters CoreText's face does not resolve here.
+    fn script_list(&self, script: unicode_script::Script, locale: &str) -> &'static [&'static str] {
+        use unicode_script::Script as S;
+        let base: &'static [&'static str] = match script {
+            S::Hebrew => &["Lucida Grande", "Arial"],
+            _ => cosmic_text::Fallback::script_fallback(&cosmic_text::PlatformFallback, script, locale),
+        };
+        self.substituted(base)
+    }
+
+    /// `list`, or its form with undrawable families substituted, made once.
+    fn substituted(&self, list: &'static [&'static str]) -> &'static [&'static str] {
+        if !list.iter().any(|family| self.undrawable.contains(family)) { return list; }
+        type Key = (usize, usize, u64);
+        static SUBSTITUTED: std::sync::LazyLock<std::sync::Mutex<std::collections::HashMap<Key, &'static [&'static str]>>> =
+            std::sync::LazyLock::new(Default::default);
+        let key = (list.as_ptr() as usize, list.len(), self.undrawable_key);
+        let Ok(mut cache) = SUBSTITUTED.lock() else { return UNDRAWABLE_CASCADE_SUBSTITUTES; };
+        cache.entry(key).or_insert_with(||
+            Box::leak(substitute_undrawable(list, &self.undrawable).into_boxed_slice()))
+    }
+}
+
+/// The face CoreText's ordinary cascade substitutes for a string, the way
+/// Chrome's macOS font fallback asks it. Plain CoreFoundation/CoreText FFI
+/// (both frameworks ship with macOS; no crate needed).
+#[cfg(target_os = "macos")]
+pub(crate) mod coretext_cascade {
+    use std::ffi::{c_char, c_void, CStr};
+    type Ref = *const c_void;
+    #[repr(C)]
+    struct CFRange { location: isize, length: isize }
+    const UTF8: u32 = 0x0800_0100;
+    #[link(name = "CoreFoundation", kind = "framework")]
+    unsafe extern "C" {
+        fn CFStringCreateWithBytes(alloc: Ref, bytes: *const u8, len: isize, encoding: u32, external: u8) -> Ref;
+        fn CFStringGetLength(string: Ref) -> isize;
+        fn CFStringGetCString(string: Ref, buffer: *mut c_char, size: isize, encoding: u32) -> u8;
+        fn CFRelease(object: Ref);
+    }
+    #[link(name = "CoreText", kind = "framework")]
+    unsafe extern "C" {
+        fn CTFontCreateWithName(name: Ref, size: f64, matrix: *const c_void) -> Ref;
+        fn CTFontCreateForString(font: Ref, string: Ref, range: CFRange) -> Ref;
+        fn CTFontCopyFamilyName(font: Ref) -> Ref;
+    }
+
+    fn cf_string(text: &str) -> Ref {
+        // SAFETY: the bytes are valid UTF-8 of the given length; the result
+        // is owned (+1) and released by the caller.
+        unsafe { CFStringCreateWithBytes(std::ptr::null(), text.as_ptr(), text.len() as isize, UTF8, 0) }
+    }
+
+    /// The family CoreText's cascade from Helvetica gives `sample`.
+    pub(crate) fn family_for(sample: &str) -> Option<String> { family_from("Helvetica", sample) }
+
+    /// The family CoreText substitutes for `cluster` when shaped in `primary`
+    /// (`CTFontCreateForString` on the run's primary font, what Chrome's
+    /// macOS fallback asks for the text being shaped), cached per primary
+    /// family and the cluster's first code point: CoreText answers per
+    /// character, and a sample of a script's first code points misled it
+    /// (U+0620, absent from Geeza Pro, sent all Arabic to Noto Nastaliq).
+    pub(crate) fn family_for_cluster(primary: &str, cluster: &str) -> Option<String> {
+        type Cache = std::collections::HashMap<(String, u32), Option<String>>;
+        static CACHE: std::sync::LazyLock<std::sync::Mutex<Cache>> = std::sync::LazyLock::new(Default::default);
+        let first = cluster.chars().next()? as u32;
+        let key = (primary.to_owned(), first);
+        if let Ok(cache) = CACHE.lock() && let Some(hit) = cache.get(&key) { return hit.clone(); }
+        let family = family_from(primary, cluster);
+        // Past the cap new keys are answered uncached (correct, one FFI
+        // call each); the cache is never cleared, so it cannot thrash.
+        if let Ok(mut cache) = CACHE.lock() && cache.len() < 4096 {
+            cache.insert(key, family.clone());
+        }
+        family
+    }
+
+    /// The family CoreText's cascade from `base` gives `sample`; `base`
+    /// itself when it covers it.
+    fn family_from(base: &str, sample: &str) -> Option<String> {
+        // SAFETY: every Create/Copy result is checked for null and released
+        // once; the buffer outlives the GetCString call.
+        unsafe {
+            let name = cf_string(base);
+            if name.is_null() { return None; }
+            let base = CTFontCreateWithName(name, 16.0, std::ptr::null());
+            CFRelease(name);
+            if base.is_null() { return None; }
+            let text = cf_string(sample);
+            if text.is_null() { CFRelease(base); return None; }
+            let font = CTFontCreateForString(base, text, CFRange { location: 0, length: CFStringGetLength(text) });
+            CFRelease(text);
+            CFRelease(base);
+            if font.is_null() { return None; }
+            let family = CTFontCopyFamilyName(font);
+            CFRelease(font);
+            if family.is_null() { return None; }
+            let mut buffer = [0 as c_char; 256];
+            let ok = CFStringGetCString(family, buffer.as_mut_ptr(), buffer.len() as isize, UTF8) != 0;
+            CFRelease(family);
+            ok.then(|| CStr::from_ptr(buffer.as_ptr()).to_string_lossy().into_owned())
+        }
+    }
+
+    /// The first three base letters of `script` in code point order, as a
+    /// sample: alphabetic and starting a grapheme cluster of their own, so
+    /// combining and spacing marks (Sinhala's U+0D81…) are skipped.
+    #[cfg(test)]
+    pub(crate) fn sample(script: unicode_script::Script) -> Option<String> {
+        use unicode_script::UnicodeScript;
+        use unicode_segmentation::UnicodeSegmentation;
+        let mut pair = String::with_capacity(8);
+        let text: String = (0x80u32..0x3_0000).filter_map(char::from_u32)
+            .filter(|&ch| ch.is_alphabetic() && ch.script() == script && {
+                pair.clear();
+                pair.push('a');
+                pair.push(ch);
+                pair.graphemes(true).count() == 2
+            }).take(3).collect();
+        (!text.is_empty()).then_some(text)
+    }
+}
+
+/// `list` with each undrawable family replaced by the drawable substitutes.
+#[cfg(target_os = "macos")]
+fn substitute_undrawable(list: &[&'static str], undrawable: &[&'static str]) -> Vec<&'static str> {
+    let mut out: Vec<&'static str> = Vec::with_capacity(list.len() + 1);
+    for &family in list {
+        let replacement: &[&'static str] = if undrawable.contains(&family) { UNDRAWABLE_CASCADE_SUBSTITUTES }
+            else { std::slice::from_ref(&family) };
+        for &name in replacement {
+            if !undrawable.contains(&name) && !out.contains(&name) { out.push(name); }
+        }
+    }
+    out
+}
+
+#[cfg(target_os = "macos")]
+impl cosmic_text::Fallback for ChromeMacFallback {
+    fn common_fallback(&self) -> &[&'static str] { &self.common }
+
+    fn forbidden_fallback(&self) -> &[&'static str] { &self.forbidden }
+
+    fn script_fallback(&self, script: unicode_script::Script, locale: &str) -> &[&'static str] {
+        self.script_list(script, locale)
+    }
+}
+
+/// The installed PingFang SC face, when the rasterizer cannot draw it
+/// (`fonts::face_is_drawable`). This is a deliberate metrics-only use: Chrome's
+/// lines take PingFang's ascent and descent for Han even where another face
+/// draws the glyphs (`inline_layout` fallback line extents).
+pub(crate) fn metrics_only_pingfang(fonts: &mut FontSystem) -> Option<std::sync::Arc<cosmic_text::Font>> {
+    let id = fonts.db().faces()
+        .find(|face| face.families.iter().any(|(name, _)| name.eq_ignore_ascii_case("PingFang SC")))?.id;
+    if crate::fonts::face_is_drawable(fonts.db(), id) { return None; }
+    fonts.get_font(id, cosmic_text::Weight::NORMAL)
+}
+
+/// Chrome's CJK fallback is PingFang, which macOS keeps outside the public
+/// font directories. Its metrics (ascent 1.06em, descent 0.34em) are what grow
+/// Chrome's lines of Japanese inside Arial to 17/22/28/33/45px at 12–32px.
+#[cfg(target_os = "macos")]
+fn configure_macos_fallback(mut fonts: FontSystem) -> FontSystem {
+    // Caller-supplied font sets (fixtures, embedders) keep exactly their faces.
+    let system_set = fonts.db().faces().any(|face| matches!(&face.source,
+        fontdb::Source::File(path) | fontdb::Source::SharedFile(path, _)
+            if path.starts_with("/System/Library/Fonts")));
+    if !system_set {
+        return fonts;
+    }
+    const PINGFANG: &str =
+        "/System/Library/PrivateFrameworks/FontServices.framework/Versions/A/Resources/Reserved/PingFangUI.ttc";
+    let has_pingfang = fonts.db().faces()
+        .any(|face| face.families.iter().any(|(name, _)| name.eq_ignore_ascii_case("PingFang SC")));
+    if !has_pingfang && std::path::Path::new(PINGFANG).exists() {
+        let _ = fonts.db_mut().load_font_file(PINGFANG);
+    }
+    // Lucida Grande declares its regular face 500 and its bold 600. CoreText
+    // treats them as regular and bold; cosmic-text only falls back to faces
+    // whose weight matches the request exactly, so it would never use them.
+    let lucida: Vec<_> = fonts.db().faces()
+        .filter(|face| face.families.iter().any(|(name, _)| name == "Lucida Grande"))
+        .filter(|face| matches!(face.weight.0, 500 | 600))
+        .cloned().collect();
+    for mut face in lucida {
+        fonts.db_mut().remove_face(face.id);
+        face.weight = fontdb::Weight(if face.weight.0 == 500 { 400 } else { 700 });
+        fonts.db_mut().push_face_info(face);
+    }
+    let (locale, db) = fonts.into_locale_and_db();
+    let fallback = ChromeMacFallback::new(&db);
+    FontSystem::new_with_locale_and_db_and_fallback(locale, db, fallback)
+}
+
 fn configure_generic_font_families(font_system: &mut FontSystem) {
     fn installed_name(db: &fontdb::Database, candidates: &[&str]) -> Option<String> {
         candidates.iter().find_map(|candidate| {
@@ -12696,6 +14639,14 @@ fn configure_generic_font_families(font_system: &mut FontSystem) {
     }
 
     let db = font_system.db_mut();
+    // Chrome's macOS defaults: `serif` is Times and `sans-serif` Helvetica
+    // (measured: their normal line heights match Chrome's generics at every
+    // size, unlike Times New Roman and Arial).
+    #[cfg(target_os = "macos")]
+    {
+        if let Some(name) = installed_name(db, &["Times"]) { db.set_serif_family(name); }
+        if let Some(name) = installed_name(db, &["Helvetica"]) { db.set_sans_serif_family(name); }
+    }
     if db
         .query(&fontdb::Query {
             families: &[cosmic_text::Family::Serif],
@@ -12858,6 +14809,13 @@ pub fn draw_inspect_overlay(
     scroll_y: f32,
     scale: f32,
 ) {
+    draw_inspect_box_overlay([node.layout.margin_rect, node.layout.border_rect,
+        node.layout.padding_rect, node.layout.content_rect], pixmap, scroll_x, scroll_y, scale);
+}
+
+pub(crate) fn draw_inspect_box_overlay(
+    [m, b, p, c]: [Rect; 4], pixmap: &mut Pixmap, scroll_x: f32, scroll_y: f32, scale: f32,
+) {
     let fill_rect =
         |pm: &mut Pixmap, x: f32, y: f32, w: f32, h: f32, r: u8, g: u8, b: u8, a: u8| {
             if w <= 0.0 || h <= 0.0 {
@@ -12871,10 +14829,6 @@ pub fn draw_inspect_overlay(
                 pm.fill_rect(rect, &paint, Transform::identity(), None);
             }
         };
-    let m = node.layout.margin_rect;
-    let b = node.layout.border_rect;
-    let p = node.layout.padding_rect;
-    let c = node.layout.content_rect;
     let sx = scroll_x;
     let sy = scroll_y;
     fill_rect(pixmap, m.x - sx, m.y - sy, m.w, b.y - m.y, 255, 152, 0, 80);

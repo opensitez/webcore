@@ -14,6 +14,12 @@
 
 use crate::types::{Color, GradientDirection, Rect, TextTransform, TextUnderlinePosition};
 
+/// A zero-radius backdrop blur leaves the destination untouched. Keep the
+/// command (and its stacking semantics), but do not sample or composite pixels.
+pub(super) fn backdrop_filters_are_noop(filters: &[(u8, f32, f32, f32, Color)]) -> bool {
+    filters.iter().all(|&(kind, radius, _, _, _)| kind == 0 && radius == 0.0)
+}
+
 #[cfg(test)]
 #[path = "../tests/test_font_synthesis_transport.rs"]
 mod font_synthesis_transport_tests;
@@ -21,6 +27,42 @@ mod font_synthesis_transport_tests;
 #[cfg(test)]
 #[path = "../tests/test_control_text_paint_transport.rs"]
 mod control_text_paint_transport_tests;
+
+/// The resolved box of a file input's `::file-selector-button` (css-pseudo-4
+/// §3.6): its padding and border (top, right, bottom, left, in px), border
+/// colours, corner radius and inline-end margin. `native` keeps the platform
+/// button look: the button still has the UA background and border, which
+/// Chrome 155 likewise drops once an author restyles either.
+#[derive(Clone, Debug, PartialEq)]
+pub struct FileButtonBox {
+    pub padding: [f32; 4],
+    pub border: [f32; 4],
+    pub border_colors: [Color; 4],
+    /// Per-side border styles, encoded as for `PaintCmd::Border`.
+    pub border_styles: [u8; 4],
+    /// Per-corner `border-radius` (top-left, top-right, bottom-right,
+    /// bottom-left), horizontal and vertical.
+    pub radii: [f32; 4],
+    pub radii_y: [f32; 4],
+    pub margin_inline_end: f32,
+    pub native: bool,
+}
+
+impl Default for FileButtonBox {
+    /// The UA box: `padding: 1px 6px; border: 2px outset; margin-inline-end: 4px`.
+    fn default() -> Self {
+        Self {
+            padding: [1.0, 6.0, 1.0, 6.0],
+            border: [2.0; 4],
+            border_colors: [Color::BLACK; 4],
+            border_styles: [8; 4],
+            radii: [0.0; 4],
+            radii_y: [0.0; 4],
+            margin_inline_end: 4.0,
+            native: true,
+        }
+    }
+}
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct PlaceholderTypography {
@@ -45,14 +87,81 @@ pub struct PlaceholderTypography {
     pub glyph_paint: Option<std::sync::Arc<GlyphPaint>>,
     pub decoration: TextDecoration,
     pub shadow: std::sync::Arc<[crate::types::TextShadow]>,
-    pub layout: Option<ControlTextLayout>,
+    /// Boxed: kept out of `PaintCmd::FormElement`'s inline placeholder
+    /// typography (`PaintCmd` size pin, `test_paint_r1`).
+    pub layout: Option<Box<TextareaLayout>>,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct ControlTextLayout {
+/// The text properties a `textarea`'s value is laid out with
+/// (`renderer::textarea_lines`, inline engine), copied from the control's
+/// computed style at layout size. It rides in
+/// the control's boxed typography.
+#[derive(Clone, Debug, PartialEq)]
+pub struct TextareaLayout {
+    /// Content-box width the lines wrap in, in CSS px.
     pub width: f32,
-    pub wrap: cosmic_text::Wrap,
-    pub align: cosmic_text::Align,
+    /// Ordinary vertical inline text commands in the control's local content box.
+    pub vertical_ink: Option<std::sync::Arc<[PaintCmd]>>,
+    pub white_space: crate::types::WhiteSpace,
+    pub text_align: crate::types::TextAlign,
+    pub text_align_last: Option<crate::types::TextAlign>,
+    pub direction: crate::types::Direction,
+    pub word_break: crate::types::WordBreak,
+    pub overflow_wrap: crate::types::OverflowWrap,
+    pub line_break: crate::types::LineBreak,
+    pub hyphens: crate::types::Hyphens,
+    pub hanging_punctuation: u8,
+    pub text_wrap_style: crate::types::TextWrapStyle,
+    /// Resolved `text-indent` in px and its keyword flags.
+    pub text_indent: f32,
+    pub text_indent_flags: u8,
+    /// `tab-size` as a length in px, or else as a number of spaces.
+    pub tab_size_px: Option<f32>,
+    pub tab_size_spaces: f32,
+}
+
+impl Default for TextareaLayout {
+    fn default() -> Self {
+        Self {
+            width: 0.0,
+            vertical_ink: None,
+            white_space: crate::types::WhiteSpace::PreWrap,
+            text_align: crate::types::TextAlign::Start,
+            text_align_last: None,
+            direction: crate::types::Direction::LTR,
+            word_break: crate::types::WordBreak::Normal,
+            overflow_wrap: crate::types::OverflowWrap::Normal,
+            line_break: crate::types::LineBreak::Auto,
+            hyphens: crate::types::Hyphens::Manual,
+            hanging_punctuation: 0,
+            text_wrap_style: crate::types::TextWrapStyle::default(),
+            text_indent: 0.0,
+            text_indent_flags: 0,
+            tab_size_px: None,
+            tab_size_spaces: 8.0,
+        }
+    }
+}
+
+impl TextareaLayout {
+    pub(crate) fn hash_into(&self, hasher: &mut impl std::hash::Hasher) {
+        use std::hash::Hash;
+        use std::mem::discriminant;
+        for value in [self.width, self.text_indent, self.tab_size_px.unwrap_or(-1.0), self.tab_size_spaces] {
+            value.to_bits().hash(hasher);
+        }
+        self.white_space.hash(hasher);
+        discriminant(&self.text_align).hash(hasher);
+        self.text_align_last.map(|align| discriminant(&align)).hash(hasher);
+        discriminant(&self.direction).hash(hasher);
+        discriminant(&self.word_break).hash(hasher);
+        discriminant(&self.overflow_wrap).hash(hasher);
+        discriminant(&self.line_break).hash(hasher);
+        discriminant(&self.hyphens).hash(hasher);
+        self.hanging_punctuation.hash(hasher);
+        self.text_wrap_style.hash(hasher);
+        self.text_indent_flags.hash(hasher);
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -69,6 +178,24 @@ pub struct NormalTextSelection {
     pub rects: std::sync::Arc<[Rect]>,
     pub background: Color,
     pub foreground: Color,
+    /// Which side of the selection this command paints.
+    pub phase: SelectionPhase,
+}
+
+/// css-pseudo-4 §3.6: the selection overlay's own shadows and underlines
+/// paint above the originating text and below the selected glyphs. A text
+/// command under such layers paints in two phases around them: its
+/// unselected side (background, decorations, stroke and the glyph pixels
+/// outside the selection rectangles), then, after the layers, a copy
+/// painting only the glyph pixels inside them. Each glyph pixel is assigned
+/// to one side by its centre, so a cluster split by the selection boundary
+/// (a ligature) paints once. Text without such layers paints `Both` at once.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum SelectionPhase {
+    #[default]
+    Both,
+    Unselected,
+    Selected,
 }
 
 impl PlaceholderTypography {
@@ -124,6 +251,109 @@ pub struct GlyphPaint {
     pub order: crate::types::PaintOrder,
     pub pending_fill: bool,
     pub pending_stroke: bool,
+    /// UTF-8 source visibility, applied after shaping without changing context.
+    pub text_visibility: Option<std::sync::Arc<TextVisibility>>,
+}
+
+impl Default for GlyphPaint {
+    fn default() -> Self {
+        Self { fill: None, fill_opacity: 1.0, strokes: None, stroke_opacity: 1.0,
+            order: crate::types::PaintOrder::default(), pending_fill: false,
+            pending_stroke: false, text_visibility: None }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct TextVisibleRange {
+    pub range: std::ops::Range<usize>,
+    pub allow_partial_cluster: bool,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct TextVisibility {
+    pub(crate) ranges: Box<[TextVisibleRange]>,
+}
+
+impl TextVisibility {
+    pub fn ranges(&self) -> &[TextVisibleRange] { &self.ranges }
+    pub fn new(text: &str, mut ranges: Vec<TextVisibleRange>) -> Option<Self> {
+        if ranges.iter().any(|item| item.range.start > item.range.end
+            || !text.is_char_boundary(item.range.start) || !text.is_char_boundary(item.range.end)) {
+            return None;
+        }
+        ranges.retain(|item| !item.range.is_empty());
+        ranges.sort_unstable_by_key(|item| (item.range.start, item.range.end));
+        let mut count = 0;
+        for index in 0..ranges.len() {
+            if count != 0 && ranges[index].range.start < ranges[count - 1].range.end {
+                return None;
+            }
+            if count != 0 && ranges[index].range.start == ranges[count - 1].range.end
+                && ranges[index].allow_partial_cluster == ranges[count - 1].allow_partial_cluster {
+                ranges[count - 1].range.end = ranges[index].range.end;
+            } else {
+                ranges.swap(count, index);
+                count += 1;
+            }
+        }
+        ranges.truncate(count);
+        Some(Self { ranges: ranges.into_boxed_slice() })
+    }
+
+    pub fn includes(&self, start: usize, end: usize) -> bool {
+        if start >= end { return false; }
+        let first = self.ranges.partition_point(|item| item.range.end <= start);
+        self.ranges[first..].iter().take_while(|item| item.range.start < end).any(|item|
+            item.allow_partial_cluster || (item.range.start <= start && end <= item.range.end))
+    }
+
+    pub fn covers_text(&self, length: usize) -> bool {
+        let mut end = 0;
+        for item in &self.ranges {
+            if item.range.start != end { return false; }
+            end = item.range.end;
+        }
+        end == length
+    }
+
+    pub fn fragment(&self, text: &str, offset: usize) -> Option<Self> {
+        let end = offset.checked_add(text.len())?;
+        let first = self.ranges.partition_point(|item| item.range.end <= offset);
+        let ranges = self.ranges[first..].iter().take_while(|item| item.range.start < end)
+            .map(|item| TextVisibleRange {
+                range: item.range.start.max(offset) - offset..item.range.end.min(end) - offset,
+                allow_partial_cluster: item.allow_partial_cluster,
+            }).collect();
+        Self::new(text, ranges)
+    }
+}
+
+#[cfg(test)]
+mod text_visibility_tests {
+    use super::*;
+
+    #[test]
+    fn checked_visibility_masks_preserve_utf8_and_merge_only_equal_policies() {
+        let text = "\u{00e9}abcd";
+        let range = |range, allow_partial_cluster| TextVisibleRange { range, allow_partial_cluster };
+        assert!(TextVisibility::new(text, vec![range(0..1, false)]).is_none());
+        assert!(TextVisibility::new(text, vec![range(5..4, false)]).is_none());
+        assert!(TextVisibility::new(text, vec![range(0..4, false), range(2..6, false)]).is_none());
+        let full = TextVisibility::new(text, vec![range(4..6, false), range(0..2, false), range(2..4, false)]).unwrap();
+        assert_eq!(full.ranges().len(), 1);
+        assert!(full.covers_text(text.len()));
+        assert!(full.includes(0, text.len()));
+        let partial = TextVisibility::new(text, vec![range(0..2, true), range(2..4, false)]).unwrap();
+        assert_eq!(partial.ranges().len(), 2);
+        assert!(partial.includes(0, 5), "the first-item exception may retain its whole shaped cluster");
+        assert!(!partial.includes(2, 5), "later clusters cannot straddle elided source");
+        let fragment = partial.fragment("ab", 2).unwrap();
+        assert!(fragment.covers_text(2));
+        assert!(!fragment.ranges()[0].allow_partial_cluster);
+        let empty = TextVisibility::new(text, Vec::new()).unwrap();
+        assert!(!empty.includes(0, 2));
+        assert!(!empty.covers_text(text.len()));
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -261,6 +491,12 @@ pub enum PaintCmd {
         radial_radius_x: f32,
         radial_radius_y: f32,
         stops: Vec<(Color, f32)>,
+        /// css-backgrounds-4 `background-clip: text` with image layers or
+        /// blending: the element's whole background stack (text-clipped
+        /// layers painted to their box), in this command's coordinate space.
+        /// Replay rasterizes it once into an isolated surface and glyphs
+        /// sample that instead of the gradient fields (`gradient_type` 255).
+        layers: Option<std::sync::Arc<[PaintCmd]>>,
     },
     PopTextGradient,
 
@@ -327,6 +563,11 @@ pub enum PaintCmd {
 
     /// Filter the already-painted backdrop within the element's border box.
     BackdropFilter {
+        /// Offscreen layers the element itself opened before this command
+        /// (opacity, filter, mask). The backdrop is read beneath them, from the
+        /// element's backdrop root, and the result paints into the innermost
+        /// layer so the element's own effects still apply to it.
+        source_depth: u8,
         rect: Rect,
         radii: [f32; 4],
         radii_y: [f32; 4],
@@ -357,7 +598,8 @@ pub enum PaintCmd {
     /// Pop the current CSS mask layer.
     PopMask,
 
-    /// Push a blend mode layer — subsequent content is composited with this mode.
+    /// Push a blend mode layer — subsequent content is composited with this
+    /// mode (`BLEND_MODE_PLUS` for the additive `plus`).
     PushBlendMode {
         mode: u8,
     }, // 0=normal, 1=multiply, 2=screen, 3=overlay, etc.
@@ -371,6 +613,7 @@ pub enum PaintCmd {
         color: Color,
         offset_x: f32,
         offset_y: f32,
+        /// Gaussian standard deviation in CSS px: half the CSS blur radius.
         blur: f32,
         spread: f32,
         inset: bool,
@@ -477,6 +720,7 @@ pub enum PaintCmd {
         file_button_typography: Option<Box<PlaceholderTypography>>,
         file_button_color: Color,
         file_button_background: Color,
+        file_button_box: Option<Box<FileButtonBox>>,
         file_button_font_size: f32,
         file_button_font_weight: u16,
         file_button_font_family: String,
@@ -515,6 +759,10 @@ pub enum PaintCmd {
         selected_all: Vec<bool>,
         /// Native value content scrolls without moving the control's border or scrollbar.
         content_scroll: (f32, f32),
+        /// css-fonts-4 §4.9: the control's text uses a face in its
+        /// `font-display` block period, so replay draws none of it (the
+        /// control chrome and fallback measurements stay).
+        text_blocked: bool,
     },
 
     /// Draw a text shadow (separate from main text for layering).
@@ -599,21 +847,163 @@ pub struct TextDecoration {
     pub underline_offset: Option<f32>,
     pub underline_position: TextUnderlinePosition,
     pub skip_ink: bool,
+    /// `text-decoration-skip-ink: all`: ink skipping also covers East Asian
+    /// wide glyphs, which `auto` crosses (css-text-decor-4 §2.6).
+    pub skip_ink_all: bool,
+    /// css-text-decor-4 `spelling-error` / `grammar-error` lines, painted in
+    /// the UA's platform style regardless of the decoration's colour, style,
+    /// thickness, offset and skip-ink.
+    pub spelling_error: bool,
+    pub grammar_error: bool,
+    /// css-text-decor-4 §2.7: the run is in vertical typographic mode and is
+    /// painted on a line turned for vertical flow. Underlines and overlines
+    /// then sit just outside the em box (centred on the line's central
+    /// baseline) instead of being placed from the alphabetic baseline.
+    pub vertical_typographic: bool,
+    /// With `vertical_typographic`: the used `text-underline-position` side is
+    /// `right`, the line-over side in both `vertical-rl` and `vertical-lr`, so
+    /// the underline is drawn over the text and an overline switches to the
+    /// line-under side.
+    pub underline_over: bool,
+    /// css-text-decor-3 §2.1 with several decorating boxes: each box's lines
+    /// with its own colour, style and thickness, outermost first. When set,
+    /// these replace this value's own lines, colour, style and thickness;
+    /// the other fields (position, offset, skip-ink, vertical sides) apply
+    /// to every layer.
+    pub layers: Option<std::sync::Arc<[TextDecoration]>>,
+    /// How far below the text's baseline this layer's decorating box has
+    /// its baseline (css-text-decor-3 §2.1: a box outside a `vertical-align`
+    /// shift keeps its lines on its own baseline).
+    pub baseline_offset: f32,
+    /// css-text-decor-4 `text-decoration-inset`: how far this layer's lines
+    /// are cut back (positive) or extended (negative) at the left and right
+    /// ends of the run's measured text, in CSS px. The builder resolves the
+    /// decorating box's insets onto each of its runs (`resolve_decoration_insets`).
+    pub inset_trim: (f32, f32),
+    /// fill-stroke-3 §5 `text-decoration-stroke`: the colour and width (CSS
+    /// px) this layer's lines are outlined with, and whether `paint-order`
+    /// draws the outline below the fill (default: over it).
+    pub stroke: Option<(Color, f32, bool)>,
 }
 
 impl TextDecoration {
+    /// Whether the run draws any decoration line.
+    pub fn has_lines(&self) -> bool {
+        self.layers.as_deref().map_or_else(|| self.own_lines(),
+            |layers| layers.iter().any(Self::own_lines))
+    }
+
+    fn own_lines(&self) -> bool {
+        self.underline || self.overline || self.strikethrough || self.spelling_error || self.grammar_error
+    }
+
+    /// The decorations painted, outermost decorating box first.
+    pub(crate) fn painted_layers(&self) -> &[TextDecoration] {
+        self.layers.as_deref().unwrap_or(std::slice::from_ref(self))
+    }
+
+    /// Whether some layer draws an underline or overline (the lines
+    /// `text-decoration-skip-ink` interrupts).
+    pub(crate) fn has_skippable_lines(&self) -> bool {
+        self.painted_layers().iter().any(|layer| layer.underline || layer.overline)
+    }
+
+    /// The paint style code of a `text-decoration-style`.
+    pub(crate) fn style_code(style: crate::types::TextDecorationStyle) -> u8 {
+        use crate::types::TextDecorationStyle;
+        match style {
+            TextDecorationStyle::Double => 1,
+            TextDecorationStyle::Dotted => 2,
+            TextDecorationStyle::Dashed => 3,
+            TextDecorationStyle::Wavy => 4,
+            _ => 0,
+        }
+    }
+
+    /// Splits this decoration into one layer per decorating box when `style`
+    /// carries several (`RareStyle::decoration_origins`). `resolve` turns an
+    /// origin's thickness into pixels (0 for `auto`).
+    pub(crate) fn with_origins(mut self, style: &crate::types::ComputedStyle, font_px: f32, line_h: f32,
+        resolve: impl Fn(&crate::types::CssLength) -> f32) -> Self {
+        let Some(origins) = style.rare().decoration_origins.as_deref() else { return self };
+        let base = self.clone();
+        // How far the run's own `vertical-align` raised its baseline
+        // (`inline_layout::shifted_inline_metrics`).
+        let shift = crate::layout::inline_layout::vertical_align_shift(&style.box_.vertical_align, font_px, line_h);
+        let raise = if style.box_.vertical_align == crate::types::VerticalAlign::Sub { -shift } else { shift };
+        self.layers = Some(origins.iter().map(|origin| {
+            let thickness = resolve(&origin.thickness);
+            TextDecoration {
+                underline: origin.lines.underline,
+                overline: origin.lines.overline,
+                strikethrough: origin.lines.strikethrough,
+                spelling_error: origin.lines.spelling_error,
+                grammar_error: origin.lines.grammar_error,
+                color: origin.color,
+                style: Self::style_code(origin.style),
+                thickness: if thickness > 0.0 { thickness } else { (font_px / 12.0).max(1.0) },
+                thickness_source: if !origin.from_font { DecorationThicknessSource::Length }
+                    else if origin.thickness.is_auto() { DecorationThicknessSource::FirstAvailableFont }
+                    else { DecorationThicknessSource::OwnerFont },
+                layers: None,
+                baseline_offset: if origin.outside_shift { raise } else { 0.0 },
+                underline_offset: (!origin.underline_offset.is_auto()).then(|| resolve(&origin.underline_offset)),
+                stroke: origin.stroke,
+                ..base.clone()
+            }
+        }).collect());
+        self
+    }
+
     pub(crate) fn thickness_source(style: &crate::types::ComputedStyle) -> DecorationThicknessSource {
         if !style.rare().text_decoration_from_font { DecorationThicknessSource::Length }
-        else if style.text_decoration_thickness.is_auto() { DecorationThicknessSource::FirstAvailableFont }
+        else if style.box_.text_decoration_thickness.is_auto() { DecorationThicknessSource::FirstAvailableFont }
         else { DecorationThicknessSource::OwnerFont }
+    }
+    /// The `(vertical_typographic, underline_over)` pair for a run painted on a
+    /// line turned for vertical flow. `sideways-*` writing modes and
+    /// `text-orientation: sideways` use horizontal typographic mode, where
+    /// `left`/`right` have no effect (Chrome 154 agrees).
+    pub(crate) fn vertical_sides(style: &crate::types::ComputedStyle, turned_line: bool, text: &str) -> (bool, bool) {
+        use crate::types::{CjkLocale, TextOrientation, TextUnderlinePosition, WritingMode};
+        let vertical = turned_line
+            && matches!(style.text.writing_mode, WritingMode::VerticalRL | WritingMode::VerticalLR)
+            && style.text.text_orientation != TextOrientation::Sideways;
+        // css-text-decor-4 §2.3: `auto` follows the content language in a
+        // vertical typographic mode: Japanese underlines on the right (JIS
+        // X 4051; Chrome 156 and Firefox; WPT `text-underline-position-
+        // vertical-ja`), so do Korean and Mongolian (WPT
+        // `text-underline-position-auto-001`: `zh` left, `ja`/`ko`/`mn`
+        // right); other languages on the left. Mongolian has no locale here,
+        // so its script decides.
+        let right = matches!(style.text.text_underline_position, TextUnderlinePosition::Right
+            | TextUnderlinePosition::UnderRight | TextUnderlinePosition::FromFontRight)
+            || style.text.text_underline_position == TextUnderlinePosition::Auto
+                && (matches!(style.font.content_locale, CjkLocale::Japanese | CjkLocale::Korean)
+                    || text.chars().any(|ch| matches!(ch, '\u{1800}'..='\u{18af}' | '\u{11660}'..='\u{1167f}')));
+        (vertical, vertical && right)
     }
     pub(crate) fn resolve_underline_offset(
         value: &crate::types::CssLength,
         font_px: f32,
         context: crate::types::TransformCtx,
     ) -> Option<f32> {
-        (!value.is_auto()).then(|| value.resolve_vp(font_px, font_px, context.root_font_px,
-            context.viewport_w, context.viewport_h))
+        // Container units name the painted box's query container, not the
+        // viewport (css-conditional-5 §container-lengths).
+        Self::resolve_underline_offset_query(value, font_px, context,
+            crate::renderer::display_list_builder::paint_query_sizes())
+    }
+    /// `resolve_underline_offset` against the given query container sizes
+    /// (a highlight pseudo-element's are its originating element's own, WPT
+    /// `container-units-selection-pseudo`).
+    pub(crate) fn resolve_underline_offset_query(
+        value: &crate::types::CssLength,
+        font_px: f32,
+        context: crate::types::TransformCtx,
+        query: crate::types::length::QueryContainerSizes,
+    ) -> Option<f32> {
+        (!value.is_auto()).then(|| value.resolve_query_vp(font_px, font_px, context.root_font_px,
+            context.viewport_w, context.viewport_h, query))
     }
 }
 
@@ -624,15 +1014,23 @@ pub enum ImageRef {
     Owned(Vec<u8>, u32, u32), // (rgba_data, width, height)
     /// Shared reference via Arc (for large images).
     Shared(std::sync::Arc<Vec<u8>>, u32, u32),
+    /// A view transition snapshot samples its rotated image boundary with coverage.
+    ViewTransitionSnapshot(std::sync::Arc<Vec<u8>>, u32, u32),
     /// Sampling policy is retained with the payload across tiles and paint fragments.
     Sampling { image: Box<ImageRef>, rendering: crate::types::ImageRendering },
 }
+
+/// `PaintCmd::PushBlendMode` code for Porter-Duff `plus` (the layer is
+/// added to what is below it), which `cross-fade()` composites its inputs
+/// with. Codes 0..=15 are the CSS `<blend-mode>` keywords in spec order.
+pub const BLEND_MODE_PLUS: u8 = 16;
 
 impl ImageRef {
     pub fn parts(&self) -> (&[u8], u32, u32) {
         match self {
             Self::Owned(bytes, width, height) => (bytes, *width, *height),
-            Self::Shared(bytes, width, height) => (bytes, *width, *height),
+            Self::Shared(bytes, width, height) | Self::ViewTransitionSnapshot(bytes, width, height) =>
+                (bytes, *width, *height),
             Self::Sampling { image, .. } => image.parts(),
         }
     }
@@ -644,7 +1042,8 @@ impl ImageRef {
 
     pub(crate) fn shared_parts(&self) -> Option<(&std::sync::Arc<Vec<u8>>, u32, u32)> {
         match self {
-            Self::Shared(bytes, width, height) => Some((bytes, *width, *height)),
+            Self::Shared(bytes, width, height) | Self::ViewTransitionSnapshot(bytes, width, height) =>
+                Some((bytes, *width, *height)),
             Self::Owned(..) => None,
             Self::Sampling { image, .. } => image.shared_parts(),
         }
@@ -652,7 +1051,8 @@ impl ImageRef {
 
     pub(crate) fn shared_parts_mut(&mut self) -> Option<(&mut std::sync::Arc<Vec<u8>>, &mut u32, &mut u32)> {
         match self {
-            Self::Shared(bytes, width, height) => Some((bytes, width, height)),
+            Self::Shared(bytes, width, height) | Self::ViewTransitionSnapshot(bytes, width, height) =>
+                Some((bytes, width, height)),
             Self::Owned(..) => None,
             Self::Sampling { image, .. } => image.shared_parts_mut(),
         }
@@ -686,6 +1086,27 @@ pub struct DisplayList {
     /// `commands` at their stacking position, between Begin/EndFixedPosition.
     /// The replay switch keeps them anchored while the document scrolls.
     pub fixed_commands: Vec<PaintCmd>,
+    /// Viewport-scrolled sticky subtrees whose scroll dependence is a single
+    /// translation; a scroll replaces that translation instead of re-recording.
+    pub sticky_patches: Vec<StickyPatch>,
+}
+
+/// A viewport-scrolled sticky subtree recorded at zero displacement, wrapped in
+/// a `PushTransform { node_id: 0 }` at `command` whose translation is the
+/// displacement at the current scroll. Commands in `command..end` are in that
+/// box-relative frame; add `sticky_offset_at` to reach document coordinates.
+#[derive(Clone, Debug, PartialEq)]
+pub struct StickyPatch {
+    pub command: usize,
+    pub end: Option<usize>,
+    pub node_id: u32,
+    /// Sticky displacement when the subtree was recorded.
+    pub recorded: (f32, f32),
+    /// Inputs of the recording-time sticky position, reused for a new scroll.
+    pub paint_offset: (f32, f32),
+    pub containing_block: Option<Rect>,
+    pub root_font_px: f32,
+    pub viewport: (f32, f32),
 }
 
 impl DisplayList {
@@ -694,6 +1115,7 @@ impl DisplayList {
             commands: Vec::new(),
             has_scroll_dependent_sticky: false,
             fixed_commands: Vec::new(),
+            sticky_patches: Vec::new(),
         }
     }
 
@@ -701,9 +1123,28 @@ impl DisplayList {
         self.commands.push(cmd);
     }
 
+    /// `rect` of command `index` in document coordinates.
+    #[cfg(test)]
+    pub(crate) fn document_rect(&self, index: usize, rect: Rect) -> Rect {
+        let (x, y) = self.sticky_offset_at(index).unwrap_or((0.0, 0.0));
+        Rect::new(rect.x + x, rect.y + y, rect.w, rect.h)
+    }
+
+    /// The document offset of the box-relative frame that `index` is recorded
+    /// in, when it lies inside a sticky patch.
+    pub fn sticky_offset_at(&self, index: usize) -> Option<(f32, f32)> {
+        let patch = self.sticky_patches.iter()
+            .find(|patch| patch.command < index && patch.end.is_none_or(|end| index < end))?;
+        match self.commands.get(patch.command)? {
+            PaintCmd::PushTransform { transform, .. } => Some((transform[4], transform[5])),
+            _ => None,
+        }
+    }
+
     pub fn clear(&mut self) {
         self.commands.clear();
         self.has_scroll_dependent_sticky = false;
+        self.sticky_patches.clear();
     }
 
     pub fn is_empty(&self) -> bool {
@@ -901,18 +1342,15 @@ impl DisplayListMemoryEstimate {
                     self.heap_bytes = self
                         .heap_bytes
                         .saturating_add(std::mem::size_of::<PlaceholderTypography>());
-                    self.add_string(&typography.font_family);
-                    if let Some(paint) = &typography.glyph_paint { self.add_glyph_paint(paint, seen_shared_images); }
+                    self.add_control_typography(typography, seen_shared_images);
                 }
                 if let Some(typography) = placeholder_typography {
-                    self.add_string(&typography.font_family);
-                    if let Some(paint) = &typography.glyph_paint { self.add_glyph_paint(paint, seen_shared_images); }
+                    self.add_control_typography(typography, seen_shared_images);
                 }
                 if let Some(typography) = file_button_typography {
                     self.heap_bytes = self.heap_bytes
                         .saturating_add(std::mem::size_of::<PlaceholderTypography>());
-                    self.add_string(&typography.font_family);
-                    if let Some(paint) = &typography.glyph_paint { self.add_glyph_paint(paint, seen_shared_images); }
+                    self.add_control_typography(typography, seen_shared_images);
                 }
                 self.add_string(file_button_font_family);
                 self.add_string(value);
@@ -944,6 +1382,28 @@ impl DisplayListMemoryEstimate {
         }
     }
 
+    fn add_control_typography(
+        &mut self,
+        typography: &PlaceholderTypography,
+        seen_shared_images: &mut std::collections::HashSet<usize>,
+    ) {
+        self.add_string(&typography.font_family);
+        if let Some(paint) = &typography.glyph_paint {
+            self.add_glyph_paint(paint, seen_shared_images);
+        }
+        if let Some(layout) = typography.layout.as_deref() {
+            self.add_vec_bytes(std::mem::size_of::<TextareaLayout>());
+            if let Some(commands) = layout.vertical_ink.as_deref()
+                && seen_shared_images.insert(commands.as_ptr() as usize)
+            {
+                self.add_vec_bytes(std::mem::size_of_val(commands));
+                for command in commands {
+                    self.add_command(command, seen_shared_images);
+                }
+            }
+        }
+    }
+
     fn add_string(&mut self, value: &String) {
         self.text_bytes = self.text_bytes.saturating_add(value.capacity());
         self.heap_bytes = self.heap_bytes.saturating_add(value.capacity());
@@ -958,6 +1418,11 @@ impl DisplayListMemoryEstimate {
         seen: &mut std::collections::HashSet<usize>) {
         if !seen.insert(std::sync::Arc::as_ptr(paint) as usize) { return; }
         self.heap_bytes = self.heap_bytes.saturating_add(std::mem::size_of::<GlyphPaint>());
+        if let Some(visibility) = &paint.text_visibility
+            && seen.insert(std::sync::Arc::as_ptr(visibility) as usize) {
+            self.add_vec_bytes(std::mem::size_of::<TextVisibility>()
+                .saturating_add(std::mem::size_of_val(visibility.ranges.as_ref())));
+        }
         if let Some(layers) = &paint.strokes {
             if !seen.insert(layers.as_ptr() as usize) { return; }
             self.add_vec_bytes(std::mem::size_of_val(layers.as_ref()));
@@ -987,7 +1452,7 @@ impl DisplayListMemoryEstimate {
                 return;
             }
             ImageRef::Owned(data, _, _) => data.capacity(),
-            ImageRef::Shared(data, _, _) => {
+            ImageRef::Shared(data, _, _) | ImageRef::ViewTransitionSnapshot(data, _, _) => {
                 let ptr = std::sync::Arc::as_ptr(data) as usize;
                 if !seen_shared_images.insert(ptr) {
                     return;

@@ -4,7 +4,9 @@
 //! tiny_skia Pixmap, handling fills, borders, text, images, clips,
 //! opacity, and transforms.
 
-use super::display_list::{BorderImageSource, DisplayList, GradientPaint, ImageRef, PaintCmd};
+use crate::renderer::raster_guard::CheckedInvert;
+use crate::renderer::raster_guard::{GuardedDraw, GuardedMaskDraw};
+use super::display_list::{BorderImageSource, DisplayList, GradientPaint, ImageRef, PaintCmd, SelectionPhase, TextVisibility};
 use crate::types::{
     Color, GradientDirection, Rect, reduce_shape_box_radii as reduce_corner_radii_xy,
 };
@@ -407,14 +409,14 @@ fn paint_fill<const PROFILE: bool>(target: &mut Pixmap, rect: Rect, color: Color
             transform, clip, work)
         { return; }
         if let Some(path) = rounded_rect_path_corners_xy(rect.x, rect.y, rect.w, rect.h, radius, radius_y) {
-            target.fill_path(&path, &paint, FillRule::Winding, transform, clip.map(|clip| clip.mask.as_ref()));
+            target.guarded_fill_path(&path, &paint, FillRule::Winding, transform, clip.map(|clip| clip.mask.as_ref()));
             work.route::<PROFILE>(FillStat::GenericRounded);
         } else {
             work.reject::<PROFILE>(FillStat::RejectPath);
             return;
         }
     } else if let Some(r) = SkRect::from_xywh(rect.x, rect.y, rect.w, rect.h) {
-        target.fill_rect(r, &paint, transform, clip.map(|clip| clip.mask.as_ref()));
+        target.guarded_fill_rect(r, &paint, transform, clip.map(|clip| clip.mask.as_ref()));
         work.route::<PROFILE>(FillStat::GenericRect);
     } else {
         work.reject::<PROFILE>(FillStat::RejectPath);
@@ -527,7 +529,7 @@ fn fill_opaque_aligned_rect_impl<const PROFILE: bool>(
                 // tiny-skia, but raster only its proven nonzero support.
                 let mut paint = Paint::default();
                 paint.set_color(to_sk_color(&color));
-                target.fill_rect(SkRect::from_ltrb(x0 as f32, y0 as f32,
+                target.guarded_fill_rect(SkRect::from_ltrb(x0 as f32, y0 as f32,
                     x1 as f32, y1 as f32).unwrap(), &paint,
                     Transform::identity(), mask);
                 if PROFILE {
@@ -702,7 +704,7 @@ fn fill_opaque_rounded_rect_bands_impl<const PROFILE: bool>(
                 &mut target.data_mut()[start * tw * 4..end * tw * 4],
                 tw as u32, (end - start) as u32,
             ) {
-                band_target.fill_path(&path, &paint, FillRule::Winding, local, Some(&mask));
+                band_target.guarded_fill_path(&path, &paint, FillRule::Winding, local, Some(&mask));
                 if PROFILE {
                     work.count::<PROFILE>(FillStat::RasterPixels,
                         fill_area(rect, local, tw as u32, (end - start) as u32, None));
@@ -729,7 +731,7 @@ fn fill_opaque_rounded_rect_bands_impl<const PROFILE: bool>(
         };
         let mut local = transform;
         local.ty -= start as f32;
-        band_target.fill_path(&path, &paint, FillRule::Winding, local, None);
+        band_target.guarded_fill_path(&path, &paint, FillRule::Winding, local, None);
         if PROFILE {
             work.count::<PROFILE>(FillStat::RasterPixels,
                 fill_area(rect, local, tw as u32, (end - start) as u32, None));
@@ -1060,6 +1062,52 @@ mod clipped_fill_coverage_tests {
             assert_fill_pixels_equal(&pixels, &before, "unsupported transform");
         }
     }
+}
+
+/// A rotated snapshot needs coverage on the destination quad as well as
+/// bilinear filtering of its source pixels. draw_pixmap omits quad coverage.
+#[inline(never)]
+fn draw_antialiased_snapshot_edges(
+    target: &mut Pixmap,
+    image: tiny_skia::PixmapRef<'_>,
+    transform: Transform,
+    mask: Option<&tiny_skia::Mask>,
+) {
+    let Some(rect) = SkRect::from_xywh(0.0, 0.0, image.width() as f32, image.height() as f32) else {
+        return;
+    };
+    let paint = Paint {
+        shader: tiny_skia::Pattern::new(image, tiny_skia::SpreadMode::Pad,
+            tiny_skia::FilterQuality::Bilinear, 1.0, Transform::identity()),
+        anti_alias: true,
+        ..Paint::default()
+    };
+    target.guarded_fill_rect(rect, &paint, transform, mask);
+}
+
+#[test]
+fn rotated_view_transition_snapshot_antialiases_its_image_quad() {
+    let c = std::f32::consts::FRAC_1_SQRT_2;
+    let pixels = std::sync::Arc::new([0, 0, 255, 255].repeat(64));
+    let source = ImageRef::Shared(pixels.clone(), 8, 8);
+    let snapshot = ImageRef::ViewTransitionSnapshot(pixels, 8, 8);
+    let render = |data, transform| {
+        let commands = [
+            PaintCmd::PushTransform { node_id: 1, transform },
+            PaintCmd::Image { rect: Rect::new(0.0, 0.0, 8.0, 8.0), data },
+            PaintCmd::PopTransform,
+        ];
+        let mut target = Pixmap::new(24, 24).unwrap();
+        replay_commands_inner(&commands, &mut target, 1.0, None, 0.0, 0.0, None, None, None);
+        target
+    };
+    let diagonal = [c, c, -c, c, 12.0, 2.0];
+    let has_partial_coverage = |pixmap: &Pixmap| pixmap.data().chunks_exact(4)
+        .any(|pixel| pixel[3] > 0 && pixel[3] < 255);
+    assert!(has_partial_coverage(&render(snapshot.clone(), diagonal)));
+    assert!(!has_partial_coverage(&render(source.clone(), diagonal)));
+    let aligned = [1.0, 0.0, 0.0, 1.0, 4.0, 4.0];
+    assert_eq!(render(snapshot, aligned).data(), render(source, aligned).data());
 }
 
 fn blit_opaque_scaled_image(
@@ -2775,6 +2823,58 @@ fn shaped_text_key(
 struct CachedTextBuffer {
     buffer: Buffer,
     raster_options: HashMap<fontdb::ID, GlyphRasterOptions>,
+    paragraph_starts: Option<Box<[usize]>>,
+    /// Synthesized small caps that expanded a character (`ß` → `SS`): the
+    /// buffer's glyph offsets are in the expanded text; this maps them back.
+    caps_offsets: Option<Box<crate::fonts::SourceOffsets>>,
+    /// Glyphs and width of each layout run where `fonts::join_context`
+    /// reshaped a span with its joining context (cosmic keeps its shaped
+    /// lines private); paint reads runs through [`GlyphRuns`].
+    patched: Option<Box<[(Vec<cosmic_text::LayoutGlyph>, f32)]>>,
+}
+
+/// Laid-out runs to paint: a cosmic `Buffer` as it shaped them, or a cached
+/// buffer with its context-reshaped glyphs substituted.
+trait GlyphRuns {
+    fn layout_runs(&self) -> impl Iterator<Item = cosmic_text::LayoutRun<'_>>;
+}
+
+impl GlyphRuns for Buffer {
+    fn layout_runs(&self) -> impl Iterator<Item = cosmic_text::LayoutRun<'_>> { Buffer::layout_runs(self) }
+}
+
+impl GlyphRuns for CachedTextBuffer {
+    fn layout_runs(&self) -> impl Iterator<Item = cosmic_text::LayoutRun<'_>> {
+        let patched = self.patched.as_deref().unwrap_or(&[]);
+        self.buffer.layout_runs().enumerate().map(move |(index, run)| match patched.get(index) {
+            Some((glyphs, width)) => cosmic_text::LayoutRun { glyphs, line_w: *width, ..run },
+            None => run,
+        })
+    }
+}
+
+type ShapedTextScope = crate::layout::inline_layout::InlineShapingScope;
+type ScopedTextKey = (ShapedTextScope, u64);
+
+#[derive(Default)]
+struct ShapedTextCache {
+    entries: HashMap<ScopedTextKey, CachedTextBuffer>,
+}
+
+impl ShapedTextCache {
+    const MAX_ENTRIES: usize = 8192;
+
+    fn prepare(&mut self, scope: ShapedTextScope, key: u64) -> ScopedTextKey {
+        let key = (scope, key);
+        #[cfg(test)]
+        if SHAPED_ORIGINAL.with(|original| original.get()) {
+            self.entries.clear();
+        }
+        if !self.entries.contains_key(&key) && self.entries.len() >= Self::MAX_ENTRIES {
+            self.entries.clear();
+        }
+        key
+    }
 }
 
 impl std::ops::Deref for CachedTextBuffer {
@@ -2795,47 +2895,76 @@ fn shape_control_text(
     letter_spacing: f32,
     word_spacing: f32,
     scale: f32,
-    layout: Option<super::display_list::ControlTextLayout>,
     font_features: Option<&cosmic_text::FontFeatures>,
     synthesis: FontSynthesis,
 ) -> CachedTextBuffer {
+    #[cfg(test)]
+    SHAPED_WORK.with(|work| work.set(work.get() + 1));
+    #[cfg(test)]
+    if SHAPED_ORIGINAL.with(|original| original.get()) {
+        return shaped_multiowner_tests::original_cold_shape(font_system, text, metrics, attrs,
+            family, letter_spacing, word_spacing, scale, font_features, synthesis);
+    }
     let feature_attrs = font_features.map(|features| attrs.clone().font_features(features.clone()));
     let attrs = feature_attrs.as_ref().unwrap_or(attrs);
     let mut buffer = Buffer::new(font_system, metrics);
-    buffer.set_size(font_system, layout.map(|layout| layout.width * scale), None);
-    buffer.set_wrap(
-        font_system,
-        layout.map_or(cosmic_text::Wrap::None, |layout| layout.wrap),
-    );
+    buffer.set_size(None, None);
+    buffer.set_wrap(cosmic_text::Wrap::None);
     let mut pieces = Vec::new();
     let word_attrs = attrs
         .clone()
         .letter_spacing(((letter_spacing + word_spacing) * scale) / metrics.font_size);
     let mut rest = text;
     if word_spacing != 0.0 {
-        while let Some(at) = rest.find(' ') {
+        // css-text-3 §7.1: every word separator, U+00A0 included.
+        while let Some(at) = rest.find(crate::layout::text::is_word_separator) {
+            let end = at + rest[at..].chars().next().map_or(1, char::len_utf8);
             if at > 0 {
                 pieces.push((&rest[..at], attrs.clone()));
             }
-            pieces.push((&rest[at..at + 1], word_attrs.clone()));
-            rest = &rest[at + 1..];
+            pieces.push((&rest[at..end], word_attrs.clone()));
+            rest = &rest[end..];
         }
     }
     pieces.push((rest, attrs.clone()));
-    let spans: Vec<_> = pieces
+    // css-text-3 §7.2/§8.2: letter-spacing goes after each typographic
+    // character unit; cursive letters and format controls take none (as
+    // `inline_letter_tracking` measures them, through the same
+    // `letter_spacing_units`).
+    // ASCII text has one unit per character and none that skips, so it
+    // keeps its pieces and never reshapes.
+    let tracked = !text.is_ascii() && attrs.letter_spacing_opt.is_some_and(|spacing| spacing.0 != 0.0);
+    let unit_source = tracked.then(|| pieces.clone());
+    if tracked {
+        pieces = letter_spacing_unit_pieces(text, pieces, None);
+    }
+    let mut spans: Vec<_> = pieces
         .iter()
         .flat_map(|(s, a)| crate::layout::inline_layout::resolved_css_font_spans(font_system, s, family, a, synthesis))
         .collect();
     for span in &spans {
         crate::fonts::prepare_variable_weight(font_system, &span.attrs.as_attrs());
     }
-    buffer.set_rich_text(
-        font_system,
-        spans.iter().map(|span| (span.text, span.attrs.as_attrs())),
-        attrs,
-        Shaping::Advanced,
-        None,
-    );
+    let mut caps_text = None;
+    let mut caps_offsets = None;
+    // Joiners at cursive run boundaries (`fonts::cursive_span_joins`).
+    let plan = crate::fonts::caps_shaping(font_system, text, &spans, metrics, synthesis, family, scale);
+    let mut shaped_spans = None;
+    if let Some(caps) = crate::fonts::cursive_span_joins(text, plan, &spans) {
+        buffer.set_rich_text(caps.rich_text(), attrs, Shaping::Advanced, None);
+        if !caps.offsets.is_identity() {
+            caps_offsets = Some(Box::new(caps.offsets));
+            caps_text = Some(caps.text);
+            shaped_spans = Some(caps.spans);
+        }
+    } else {
+        buffer.set_rich_text(
+            spans.iter().map(|span| (span.text, span.attrs.as_attrs())),
+            attrs,
+            Shaping::Advanced,
+            None,
+        );
+    }
     // Rich-text paragraph splitting omits the editable empty line after Enter.
     if text.ends_with('\n') {
         buffer.lines.push(cosmic_text::BufferLine::new(
@@ -2845,19 +2974,372 @@ fn shape_control_text(
             Shaping::Advanced,
         ));
     }
-    if let Some(layout) = layout {
-        for line in &mut buffer.lines {
-            line.set_align(Some(layout.align));
+    buffer.shape_until_scroll(font_system, false);
+    // The shaper adds a span's letter-spacing after every glyph and reads
+    // it at the glyph's cluster start, so a unit shaped into n glyphs (a
+    // base and its mark glyph, a ZWJ merged into its letter, a Devanagari
+    // conjunct) took n×s. Such a unit takes s/n per glyph instead: s per
+    // unit, as layout counts. Residual: the unit's inner glyphs spread by
+    // s/n (exact placement needs glyph-level spacing in cosmic-text).
+    if let Some(unit_source) = unit_source.filter(|_| caps_offsets.is_none() && caps_text.is_none()
+        && buffer.lines.len() == 1)
+    {
+        let mut glyph_starts: Vec<usize> = buffer.lines[0].shape_opt().map(|shape| shape.spans.iter()
+            .flat_map(|span| span.words.iter()).flat_map(|word| word.glyphs.iter()).map(|glyph| glyph.start)
+            .collect()).unwrap_or_default();
+        glyph_starts.sort_unstable();
+        let multi_glyph_unit = crate::layout::text::letter_spacing_units(text).any(|(start, end, spaced)| spaced
+            && glyph_starts.partition_point(|&at| at < end) - glyph_starts.partition_point(|&at| at < start) > 1);
+        if multi_glyph_unit {
+            let pieces = letter_spacing_unit_pieces(text, unit_source, Some(&glyph_starts));
+            spans = pieces.iter()
+                .flat_map(|(s, a)| crate::layout::inline_layout::resolved_css_font_spans(font_system, s, family, a, synthesis))
+                .collect();
+            buffer.set_rich_text(spans.iter().map(|span| (span.text, span.attrs.as_attrs())), attrs, Shaping::Advanced, None);
+            buffer.shape_until_scroll(font_system, false);
         }
     }
-    buffer.shape_until_scroll(font_system, false);
+    // css-text-3 §7.3: the span after a joining font-run cut, shaped with
+    // its context (`fonts::join_context`), as layout measures it.
+    let mut patched = None;
+    if let (Some(shaped_spans), Some(shaped), 1) = (&shaped_spans, &caps_text, buffer.lines.len()) {
+        if let Some(run) = buffer.layout_runs().next() {
+            let (mut glyphs, mut width) = (run.glyphs.to_vec(), run.line_w);
+            if crate::fonts::join_context::reshape_join_context(font_system, shaped, shaped_spans, &mut glyphs, &mut width) {
+                patched = Some(vec![(glyphs, width)].into_boxed_slice());
+            }
+        }
+    }
     let mut raster_options = HashMap::new();
-    for glyph in buffer.layout_runs().flat_map(|run| run.glyphs.iter()) {
+    for glyph in buffer.layout_runs().flat_map(|run| run.glyphs.iter())
+        .chain(patched.iter().flat_map(|runs| runs.iter().flat_map(|run| run.0.iter()))) {
         raster_options.entry(glyph.font_id).or_insert_with(||
             crate::layout::inline_layout::resolve_shaped_glyph_synthesis(font_system,
                 glyph.physical((0.0, 0.0), 1.0).cache_key, &spans, attrs.weight, attrs.style, synthesis));
     }
-    CachedTextBuffer { buffer, raster_options }
+    // set_rich_text uses BidiParagraphs, not LineIter. In particular its ASCII
+    // and Unicode CRLF paths can publish different paragraph counts. Cache the
+    // same source offsets once, independently of visibility and paint passes.
+    // Expanded small caps: the paragraphs of the text the buffer holds.
+    let text = caps_text.as_deref().unwrap_or(text);
+    let paragraph_starts = (buffer.lines.len() > 1).then(|| {
+        let base = text.as_ptr() as usize;
+        let mut starts: Vec<_> = cosmic_text::BidiParagraphs::new(text)
+            .map(|paragraph| paragraph.as_ptr() as usize - base).collect();
+        starts.resize(buffer.lines.len(), text.len());
+        starts.into_boxed_slice()
+    });
+    CachedTextBuffer { buffer, raster_options, paragraph_starts, caps_offsets, patched }
+}
+
+/// `pieces` (slices of `text` with their attributes) split for
+/// letter-spacing by unit (`layout::text::letter_spacing_units`). Without
+/// `glyph_starts` (the first shaping), each character of a spaced unit
+/// takes the spacing except the zero-width format controls
+/// (`letter_spacing_skips_after`); an unspaced unit takes none. With the
+/// byte offsets in `text` where the shaped glyphs start (one per glyph,
+/// sorted), a spaced unit whose N glyphs took N×s gets s/N on every
+/// character, so the unit advances s whichever of its characters start
+/// clusters. Neighbouring characters with equal spacing stay one piece.
+fn letter_spacing_unit_pieces<'t, 'a>(text: &'t str, pieces: Vec<(&'t str, Attrs<'a>)>,
+    glyph_starts: Option<&[usize]>) -> Vec<(&'t str, Attrs<'a>)> {
+    let base = text.as_ptr() as usize;
+    let mut out = Vec::with_capacity(pieces.len());
+    for (piece, piece_attrs) in pieces {
+        let spacing = piece_attrs.letter_spacing_opt.map_or(0.0, |spacing| spacing.0);
+        if spacing == 0.0 || piece.is_empty() {
+            out.push((piece, piece_attrs));
+            continue;
+        }
+        let offset = (piece.as_ptr() as usize).wrapping_sub(base);
+        let mut parts: Vec<(usize, usize, f32)> = Vec::new();
+        let mut push = |from: usize, to: usize, amount: f32| match parts.last_mut() {
+            Some(last) if last.2 == amount && last.1 == from => last.1 = to,
+            _ => parts.push((from, to, amount)),
+        };
+        let mut previous = None;
+        for (start, end, spaced) in crate::layout::text::letter_spacing_units(piece) {
+            let glyphs = glyph_starts.map(|starts| {
+                let (from, to) = (offset + start, offset + end);
+                starts.partition_point(|&at| at < to) - starts.partition_point(|&at| at < from)
+            });
+            match glyphs {
+                Some(count) if spaced && count > 1 => push(start, end, spacing / count as f32),
+                _ => for (at, ch) in piece[start..end].char_indices() {
+                    let skip = !spaced || crate::layout::inline_layout::letter_spacing_skips_after(previous, ch);
+                    previous = Some(ch);
+                    push(start + at, start + at + ch.len_utf8(), if skip { 0.0 } else { spacing });
+                },
+            }
+            previous = piece[start..end].chars().next_back();
+        }
+        for (from, to, amount) in parts {
+            let part_attrs = if amount == spacing { piece_attrs.clone() } else { piece_attrs.clone().letter_spacing(amount) };
+            out.push((&piece[from..to], part_attrs));
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod shaped_multiowner_tests {
+    use super::*;
+
+    // Frozen pre-multiowner miss path. Never forwards to the production builder.
+    pub(super) fn original_cold_shape(
+        font_system: &mut FontSystem, text: &str, metrics: Metrics, attrs: &Attrs<'_>,
+        family: &str, letter_spacing: f32, word_spacing: f32, scale: f32,
+        font_features: Option<&cosmic_text::FontFeatures>, synthesis: FontSynthesis,
+    ) -> CachedTextBuffer {
+        let feature_attrs = font_features.map(|features| attrs.clone().font_features(features.clone()));
+        let attrs = feature_attrs.as_ref().unwrap_or(attrs);
+        let mut buffer = Buffer::new(font_system, metrics);
+        buffer.set_size(None, None);
+        buffer.set_wrap(cosmic_text::Wrap::None);
+        let mut pieces = Vec::new();
+        let word_attrs = attrs.clone()
+            .letter_spacing(((letter_spacing + word_spacing) * scale) / metrics.font_size);
+        let mut rest = text;
+        if word_spacing != 0.0 {
+            while let Some(at) = rest.find(crate::layout::text::is_word_separator) {
+                let end = at + rest[at..].chars().next().map_or(1, char::len_utf8);
+                if at > 0 { pieces.push((&rest[..at], attrs.clone())); }
+                pieces.push((&rest[at..end], word_attrs.clone()));
+                rest = &rest[end..];
+            }
+        }
+        pieces.push((rest, attrs.clone()));
+        let spans: Vec<_> = pieces.iter().flat_map(|(s, a)|
+            crate::layout::inline_layout::resolved_css_font_spans(font_system, s, family, a, synthesis))
+            .collect();
+        for span in &spans {
+            crate::fonts::prepare_variable_weight(font_system, &span.attrs.as_attrs());
+        }
+        buffer.set_rich_text(spans.iter().map(|span| (span.text, span.attrs.as_attrs())),
+            attrs, Shaping::Advanced, None);
+        if text.ends_with('\n') {
+            buffer.lines.push(cosmic_text::BufferLine::new("", cosmic_text::LineEnding::None,
+                cosmic_text::AttrsList::new(attrs), Shaping::Advanced));
+        }
+        buffer.shape_until_scroll(font_system, false);
+        let mut raster_options = HashMap::new();
+        for glyph in buffer.layout_runs().flat_map(|run| run.glyphs.iter()) {
+            raster_options.entry(glyph.font_id).or_insert_with(||
+                crate::layout::inline_layout::resolve_shaped_glyph_synthesis(font_system,
+                    glyph.physical((0.0, 0.0), 1.0).cache_key, &spans,
+                    attrs.weight, attrs.style, synthesis));
+        }
+        let paragraph_starts = (buffer.lines.len() > 1).then(|| {
+            let base = text.as_ptr() as usize;
+            let mut starts: Vec<_> = cosmic_text::BidiParagraphs::new(text)
+                .map(|paragraph| paragraph.as_ptr() as usize - base).collect();
+            starts.resize(buffer.lines.len(), text.len());
+            starts.into_boxed_slice()
+        });
+        CachedTextBuffer { buffer, raster_options, paragraph_starts, caps_offsets: None, patched: None }
+    }
+
+    struct OriginalGuard(bool);
+    impl OriginalGuard {
+        fn new() -> Self {
+            Self(SHAPED_ORIGINAL.with(|original| original.replace(true)))
+        }
+    }
+    impl Drop for OriginalGuard {
+        fn drop(&mut self) {
+            SHAPED_ORIGINAL.with(|original| original.set(self.0));
+            SHAPED.with(|cache| cache.borrow_mut().entries.clear());
+        }
+    }
+
+    fn typography() -> super::super::display_list::PlaceholderTypography {
+        let mut result = super::super::display_list_builder::control_typography(
+            &crate::ComputedStyle::default(), 20.0, 20.0);
+        result.font_family = "Rune Cache Fixture".into();
+        result.font_size = 20.0;
+        result
+    }
+
+    fn paint(fonts: &mut FontSystem, scale: f32) -> Pixmap {
+        let mut pixels = Pixmap::new((240.0 * scale) as u32, (80.0 * scale) as u32).unwrap();
+        draw_text_cmd(&mut pixels, fonts, &mut SwashCache::new(), scale, 4.0, 4.0,
+            "WWii 123", "Rune Cache Fixture", 20.0, 400, 0, 100.0, 30.0,
+            &Color::BLACK, &Default::default(), 0.0, 0.0, false, None);
+        pixels
+    }
+
+    fn signature(fonts: &FontSystem) -> String {
+        let scope = crate::layout::inline_layout::paint_shaping_scope(fonts);
+        SHAPED.with(|cache| {
+            let cache = cache.borrow();
+            let mut runs: Vec<_> = cache.entries.iter().filter(|(key, _)| key.0 == scope)
+                .map(|(_, buffer)| format!("{:?} {:?}", buffer.paragraph_starts,
+                    buffer.layout_runs().map(|run|
+                        (run.line_i, run.line_y, run.line_w, format!("{:?}", run.glyphs)))
+                        .collect::<Vec<_>>())).collect();
+            runs.sort();
+            format!("{runs:?}")
+        })
+    }
+
+    fn warmed_owners() -> (Box<FontSystem>, Box<FontSystem>) {
+        let mut a = Box::new(crate::layout::inline_layout::cache_test_font_system(false));
+        let mut b = Box::new(crate::layout::inline_layout::cache_test_font_system(true));
+        for _ in 0..3 { paint(&mut a, 1.0); paint(&mut b, 1.0); }
+        SHAPED.with(|cache| cache.borrow_mut().entries.clear());
+        (a, b)
+    }
+
+    #[test]
+    fn shaped_multiowner_aba_matches_frozen_cold_dpr_1_2() {
+        let (mut a, mut b) = warmed_owners();
+        assert_eq!(a.db().len(), b.db().len());
+        for scale in [1.0, 2.0] {
+            let (cold_a, glyphs_a, cold_b, glyphs_b) = {
+                let _original = OriginalGuard::new();
+                let a_pixels = paint(&mut a, scale);
+                let a_glyphs = signature(&a);
+                let b_pixels = paint(&mut b, scale);
+                (a_pixels, a_glyphs, b_pixels, signature(&b))
+            };
+            assert_ne!(cold_a.data(), cold_b.data(), "fixtures must select different faces");
+            let work = SHAPED_WORK.with(|work| work.get());
+            assert_eq!(paint(&mut a, scale).data(), cold_a.data());
+            assert_eq!(signature(&a), glyphs_a);
+            assert_eq!(paint(&mut b, scale).data(), cold_b.data());
+            assert_eq!(signature(&b), glyphs_b);
+            assert_eq!(paint(&mut a, scale).data(), cold_a.data());
+            assert_eq!(signature(&a), glyphs_a);
+            assert_eq!(SHAPED_WORK.with(|count| count.get()) - work, 2,
+                "A/B/A must shape exactly once per owner");
+        }
+    }
+
+    #[test]
+    fn shaped_multiowner_controls_share_authenticated_owner() {
+        let (mut a, mut b) = warmed_owners();
+        let typography = typography();
+        for scale in [1.0, 2.0] {
+            let work = SHAPED_WORK.with(|work| work.get());
+            let expected = painted_control_extent(&mut a, "WWii 123", &typography, 30.0, scale);
+            let other = painted_control_extent(&mut b, "WWii 123", &typography, 30.0, scale);
+            assert_ne!(expected.0, other.0);
+            let caret = painted_control_cursor(&mut a, "WWii 123", 8, &typography, 30.0, scale).unwrap();
+            assert_eq!(painted_control_hit(&mut a, "WWii 123", &typography, 30.0,
+                scale, (caret.0, caret.1 + 10.0)), Some(8));
+            assert!(!painted_control_selection(&mut a, "WWii 123", &(0..8),
+                &typography, 30.0, scale).is_empty());
+            let _ = painted_control_vertical_motion(&mut a, "WWii 123", 8,
+                &typography, 30.0, scale, true, None);
+            assert_eq!(painted_control_extent(&mut a, "WWii 123", &typography, 30.0, scale), expected);
+            assert_eq!(SHAPED_WORK.with(|count| count.get()) - work, 2);
+        }
+    }
+
+    #[test]
+    fn shaped_multiowner_rechecks_same_address_resources_and_revisions() {
+        let (mut a, mut b) = warmed_owners();
+        let typography = typography();
+        let extent = |fonts: &mut FontSystem| painted_control_extent(
+            fonts, "WWii 123", &typography, 30.0, 1.0);
+        let before = extent(&mut a);
+        let old = crate::layout::inline_layout::paint_shaping_scope(&a);
+        extent(&mut b);
+        let count = a.db().len();
+        *a = crate::layout::inline_layout::cache_test_font_system(true);
+        assert_eq!(a.db().len(), count);
+        assert_eq!(crate::layout::inline_layout::font_paint_cache_scope(&a), old.0,
+            "cheap scope alone cannot detect this same-address replacement");
+        let work = SHAPED_WORK.with(|work| work.get());
+        let after = extent(&mut a);
+        assert_ne!(before.0, after.0);
+        assert_eq!(SHAPED_WORK.with(|count| count.get()) - work, 1);
+        let (_, resources) = crate::layout::inline_layout::paint_shaping_scope(&a);
+        assert_ne!(resources, old.1);
+        for mutation in 0..3 {
+            extent(&mut a);
+            let previous = crate::layout::inline_layout::paint_shaping_scope(&a);
+            match mutation {
+                0 => crate::layout::inline_layout::clear_font_family_caches(),
+                1 => a.db_mut().set_monospace_family("different-generic-mapping"),
+                _ => { *a = crate::layout::inline_layout::cache_test_font_system(false); }
+            }
+            let work = SHAPED_WORK.with(|work| work.get());
+            let actual = extent(&mut a);
+            assert_ne!(crate::layout::inline_layout::paint_shaping_scope(&a), previous);
+            assert_eq!(SHAPED_WORK.with(|count| count.get()) - work, 1);
+            let _original = OriginalGuard::new();
+            assert_eq!(extent(&mut a), actual);
+        }
+    }
+
+    #[test]
+    fn shaped_multiowner_lookup_resets_retain_and_total_entries_are_bounded() {
+        let (mut a, b) = warmed_owners();
+        let expected = paint(&mut a, 1.0);
+        let work = SHAPED_WORK.with(|work| work.get());
+        crate::layout::inline_layout::reset_font_family_caches();
+        assert_eq!(paint(&mut a, 1.0).data(), expected.data());
+        assert_eq!(SHAPED_WORK.with(|count| count.get()), work);
+        let scopes = [crate::layout::inline_layout::paint_shaping_scope(&a),
+            crate::layout::inline_layout::paint_shaping_scope(&b)];
+        let mut cache = ShapedTextCache::default();
+        for i in 0..=ShapedTextCache::MAX_ENTRIES {
+            if i == ShapedTextCache::MAX_ENTRIES {
+                let resident = cache.prepare(scopes[0], 0);
+                assert!(cache.entries.contains_key(&resident), "full-cache hits must retain entries");
+                assert_eq!(cache.entries.len(), ShapedTextCache::MAX_ENTRIES);
+            }
+            let key = cache.prepare(scopes[i % 2], i as u64);
+            cache.entries.insert(key, CachedTextBuffer {
+                buffer: Buffer::new(&mut a, Metrics::new(20.0, 30.0)),
+                raster_options: HashMap::new(), paragraph_starts: None, caps_offsets: None, patched: None,
+            });
+            assert!(cache.entries.len() <= ShapedTextCache::MAX_ENTRIES);
+        }
+        assert_eq!(cache.entries.len(), 1, "cap is shared, not multiplied by owners");
+    }
+
+    #[test]
+    fn shaped_multiowner_metric_and_css_environment_gates() {
+        let (mut a, _) = warmed_owners();
+        let expected = paint(&mut a, 1.0);
+        let metrics = crate::layout::inline_layout::capture_font_metric_environment();
+        let css = crate::fonts::capture_css_face_environment(&mut a);
+        for css_gate in [false, true] {
+            let before = crate::layout::inline_layout::paint_shaping_scope(&a);
+            let _metrics = (!css_gate).then(|| metrics.install());
+            let _css = css_gate.then(|| css.install(&mut a).unwrap());
+            let work = SHAPED_WORK.with(|work| work.get());
+            assert_eq!(paint(&mut a, 1.0).data(), expected.data());
+            assert_ne!(crate::layout::inline_layout::paint_shaping_scope(&a), before);
+            assert_eq!(SHAPED_WORK.with(|count| count.get()) - work, 1);
+        }
+    }
+
+    #[test]
+    fn shaped_multiowner_replay_authenticates_once_per_phase() {
+        let (mut a, mut b) = warmed_owners();
+        let mut list = DisplayList::default();
+        for _ in 0..8 {
+            list.commands.push(PaintCmd::Text {
+                font_features: None, font_synthesis: FontSynthesis::default(), selection: None,
+                x: 4.0, y: 4.0, text: "WWii 123".into(), font_family: "Rune Cache Fixture".into(),
+                font_size: 20.0, font_weight: 400, font_style: 0, font_stretch: 100.0,
+                line_height: 30.0, color: Color::BLACK, decoration: Default::default(),
+                letter_spacing: 0.0, word_spacing: 0.0, small_caps: false,
+            });
+        }
+        let mut pixels = Pixmap::new(240, 80).unwrap();
+        let scans = crate::layout::inline_layout::inline_resource_scans_for_test();
+        let work = SHAPED_WORK.with(|work| work.get());
+        for owner in [0, 1, 0] {
+            let fonts = if owner == 0 { &mut *a } else { &mut *b };
+            replay_with_scroll(&list, &mut pixels, 1.0, fonts, &mut SwashCache::new(), 0.0, 0.0);
+        }
+        assert_eq!(crate::layout::inline_layout::inline_resource_scans_for_test() - scans, 3);
+        assert_eq!(SHAPED_WORK.with(|count| count.get()) - work, 2);
+    }
 }
 
 #[test]
@@ -2893,6 +3375,19 @@ fn control_feature_metadata_changes_retained_and_shaping_identity() {
     }
 }
 
+#[path = "textarea_lines.rs"]
+pub(crate) mod textarea_lines;
+
+/// Textareas, and controls with a zero font size, take their lines from the
+/// inline engine (`textarea_lines`).
+fn uses_textarea_lines(typography: &super::display_list::PlaceholderTypography) -> bool {
+    typography.layout.is_some() || typography.font_size <= 0.0
+}
+
+fn char_byte(text: &str, index: usize) -> usize {
+    text.char_indices().nth(index).map_or(text.len(), |(at, _)| at)
+}
+
 fn control_text_key(
     font_system: &FontSystem,
     text: &str,
@@ -2902,116 +3397,48 @@ fn control_text_key(
 ) -> u64 {
     let size_adjust =
         crate::layout::inline_layout::font_size_adjust_scale(font_system, &typography.font_family);
-    control_layout_key(
-        shaped_text_key(
-            text,
-            (typography.font_size * size_adjust * scale).max(0.0),
-            (line_height * scale).max(1.0),
-            typography.font_weight,
-            typography.font_style,
-            &typography.font_family,
-            typography.font_stretch,
-            typography.letter_spacing,
-            typography.word_spacing,
-            false,
-            typography.font_features.as_deref(),
-            typography.font_synthesis,
-        ),
-        typography.layout,
-        scale,
-    )
-}
-
-fn control_layout_key(
-    key: u64,
-    layout: Option<super::display_list::ControlTextLayout>,
-    scale: f32,
-) -> u64 {
-    use std::hash::{Hash, Hasher};
-    let Some(layout) = layout else { return key };
-    let mut hasher = std::collections::hash_map::DefaultHasher::new();
-    key.hash(&mut hasher);
-    (layout.width * scale).to_bits().hash(&mut hasher);
-    (layout.wrap as u8).hash(&mut hasher);
-    (layout.align as u8).hash(&mut hasher);
-    hasher.finish()
-}
-
-fn with_zero_control_layout<R>(
-    fonts: &mut FontSystem,
-    text: &str,
-    typography: &super::display_list::PlaceholderTypography,
-    line_height: f32,
-    scale: f32,
-    read: impl FnOnce(&crate::types::WebCore) -> R,
-) -> R {
-    thread_local! {
-        static ZERO: std::cell::RefCell<(Option<crate::layout::inline_layout::FontCacheScope>,
-            std::collections::HashMap<u64, crate::types::WebCore>)> = Default::default();
-    }
-    let key = control_text_key(fonts, text, typography, line_height, scale);
-    let scope = crate::layout::inline_layout::font_cache_scope(fonts);
-    ZERO.with(|cache| {
-        let mut cache = cache.borrow_mut();
-        if cache.0 != Some(scope) || cache.1.len() >= 128 {
-            cache.0 = Some(scope);
-            cache.1.clear();
+    let key = shaped_text_key(
+        text,
+        (typography.font_size * size_adjust * scale).max(0.0),
+        (line_height * scale).max(1.0),
+        typography.font_weight,
+        typography.font_style,
+        &typography.font_family,
+        typography.font_stretch,
+        typography.letter_spacing,
+        typography.word_spacing,
+        false,
+        typography.font_features.as_deref(),
+        typography.font_synthesis,
+    );
+    match typography.layout.as_deref() {
+        Some(layout) => {
+            use std::hash::{Hash, Hasher};
+            let mut hasher = std::collections::hash_map::DefaultHasher::new();
+            key.hash(&mut hasher);
+            layout.hash_into(&mut hasher);
+            hasher.finish()
         }
-        let node = cache.1.entry(key).or_insert_with(|| {
-            // Use the ordinary inline engine, including its zero-glyph spacing/caret path.
-            let mut node = crate::types::WebCore::new("div");
-            let style = std::sync::Arc::make_mut(&mut node.style);
-            style.display = crate::types::Display::Block;
-            style.font_size = crate::types::CssLength::Px(0.0);
-            style.line_height = crate::types::CssLength::Px(line_height);
-            style.font_family = typography.font_family.clone();
-            style.letter_spacing = crate::types::CssLength::Px(typography.letter_spacing);
-            style.word_spacing = crate::types::CssLength::Px(typography.word_spacing);
-            style.white_space = if typography.layout.is_some_and(|layout| layout.wrap != cosmic_text::Wrap::None) {
-                crate::types::WhiteSpace::PreWrap
-            } else { crate::types::WhiteSpace::Pre };
-            if let Some(layout) = typography.layout {
-                style.text_align = match layout.align {
-                    cosmic_text::Align::Right => crate::types::TextAlign::Right,
-                    cosmic_text::Align::Center => crate::types::TextAlign::Center,
-                    _ => crate::types::TextAlign::Left,
-                };
-                if layout.wrap == cosmic_text::Wrap::Glyph {
-                    style.word_break = crate::types::WordBreak::BreakAll;
-                }
-            }
-            let mut child = crate::types::WebCore::new("#text");
-            child.text = text.to_string();
-            child.style = node.style.clone();
-            std::sync::Arc::make_mut(&mut child.style).display = crate::types::Display::Inline;
-            node.children.push(child);
-            let mut engine = crate::layout::LayoutEngine::new();
-            engine.font_system = Some(fonts as *mut _);
-            engine.scale = scale;
-            let width = typography.layout.map_or(1_000_000.0, |layout| layout.width);
-            engine.layout_inline(&mut node, width, 0.0, 0.0, 0.0, 16.0);
-            node
-        });
-        read(node)
-    })
+        None => key,
+    }
 }
 
 #[test]
 fn zero_font_control_geometry_uses_shared_inline_spacing() {
     let mut fonts = webcanvas::fonts::bootstrap_font_system();
     let mut style = crate::types::ComputedStyle::default();
-    style.font_size = crate::types::CssLength::Px(0.0);
-    style.line_height = crate::types::CssLength::Px(24.0);
-    style.letter_spacing = crate::types::CssLength::Px(3.0);
-    style.word_spacing = crate::types::CssLength::Px(5.0);
+    style.font.font_size = crate::types::CssLength::Px(0.0);
+    style.font.line_height = crate::types::CssLength::Px(24.0);
+    style.font.letter_spacing = crate::types::CssLength::Px(3.0);
+    style.font.word_spacing = crate::types::CssLength::Px(5.0);
     let typography = super::display_list_builder::control_typography(&style, 0.0, 16.0);
     for scale in [1.0, 2.0] {
-        with_zero_control_layout(&mut fonts, "AB C", &typography, 24.0, scale, |node| {
-            assert_eq!(node.children[0].style.display, crate::types::Display::Inline);
-            assert_eq!(node.layout.line_cache.len(), 1);
-        });
-        assert_eq!(painted_control_cursor(&mut fonts, "AB C", 4, &typography, 24.0, scale), Some((17.0, 0.0)));
-        assert_eq!(painted_control_extent(&mut fonts, "AB C", &typography, 24.0, scale), (17.0, 24.0));
+        let lines = textarea_lines::textarea_lines(&mut fonts, "AB C", &typography, 24.0);
+        assert_eq!(lines.paragraphs.len(), 1);
+        assert_eq!(lines.paragraphs[0].layout.lines.len(), 1);
+        // css-text-3 §8.2: no letter-spacing after a line's last character (Chrome 157 keeps it): 4 x 3px + 5px less the last 3px.
+        assert_eq!(painted_control_cursor(&mut fonts, "AB C", 4, &typography, 24.0, scale), Some((14.0, 0.0)));
+        assert_eq!(painted_control_extent(&mut fonts, "AB C", &typography, 24.0, scale), (14.0, 24.0));
         assert_eq!(painted_control_hit(&mut fonts, "AB C", &typography, 24.0, scale, (13.9, 12.0)), Some(3));
     }
 }
@@ -3026,22 +3453,14 @@ pub(super) fn painted_control_cursor(
     scale: f32,
 ) -> Option<(f32, f32)> {
     use cosmic_text::Edit;
-    if typography.font_size <= 0.0 {
-        return with_zero_control_layout(font_system, text, typography, line_height, scale, |node| {
-            let offset = text.char_indices().nth(character_index).map_or(text.len(), |(at, _)| at);
-            let line = node.layout.line_cache.iter().find(|line| offset <= line.text_start + line.text_length)
-                .or_else(|| node.layout.line_cache.last())?;
-            Some((crate::layout::hit_test::get_caret_x(text, &node.layout.inline_runs, line, offset), line.y))
-        });
+    if uses_textarea_lines(typography) {
+        let lines = textarea_lines::textarea_lines(font_system, text, typography, line_height);
+        return Some(lines.caret(char_byte(text, character_index)));
     }
     if text.is_empty() {
-        let x = typography.layout.map_or(0.0, |layout| match layout.align {
-            cosmic_text::Align::Right => layout.width,
-            cosmic_text::Align::Center => layout.width / 2.0,
-            _ => 0.0,
-        });
-        return Some((x, 0.0));
+        return Some((0.0, 0.0));
     }
+    let _shaping_pass = crate::layout::inline_layout::ensure_inline_shaping_pass(font_system);
     let key = control_text_key(font_system, text, typography, line_height, scale);
     let size_adjust =
         crate::layout::inline_layout::font_size_adjust_scale(font_system, &typography.font_family);
@@ -3050,12 +3469,9 @@ pub(super) fn painted_control_cursor(
     let index = prefix.rsplit('\n').next().unwrap_or_default().len();
     SHAPED.with(|cell| {
         let mut cache = cell.borrow_mut();
-        let scope = crate::layout::inline_layout::font_cache_scope(font_system);
-        if cache.0 != Some(scope) || cache.1.len() > 8192 {
-            cache.1.clear();
-            cache.0 = Some(scope);
-        }
-        if !cache.1.contains_key(&key) {
+        let scope = crate::layout::inline_layout::paint_shaping_scope(font_system);
+        let key = cache.prepare(scope, key);
+        if !cache.entries.contains_key(&key) {
             let resolved = crate::layout::inline_layout::resolve_css_family(
                 font_system,
                 &typography.font_family,
@@ -3082,13 +3498,12 @@ pub(super) fn painted_control_cursor(
                 typography.letter_spacing,
                 typography.word_spacing,
                 scale,
-                typography.layout,
                 typography.font_features.as_deref(),
                 typography.font_synthesis,
             );
-            cache.1.insert(key, buffer);
+            cache.entries.insert(key, buffer);
         }
-        let buffer = cache.1.get_mut(&key)?;
+        let buffer = cache.entries.get_mut(&key)?;
         let mut editor = cosmic_text::Editor::new(&mut buffer.buffer);
         editor.set_cursor(cosmic_text::Cursor::new(line, index));
         editor
@@ -3108,20 +3523,19 @@ pub(super) fn painted_control_hit(
     if text.is_empty() {
         return Some(0);
     }
-    if typography.font_size <= 0.0 {
-        return with_zero_control_layout(font_system, text, typography, line_height, scale, |node| {
-            let line = node.layout.line_cache.iter().rev().find(|line| point.1 >= line.y)
-                .or_else(|| node.layout.line_cache.first())?;
-            let byte = crate::layout::hit_test::get_offset_from_x(text, &node.layout.inline_runs, line, point.0);
-            Some(text[..byte].chars().count())
-        });
+    if uses_textarea_lines(typography) {
+        let lines = textarea_lines::textarea_lines(font_system, text, typography, line_height);
+        let byte = lines.hit(point.0, point.1);
+        return Some(text[..byte].chars().count());
     }
+    let _shaping_pass = crate::layout::inline_layout::ensure_inline_shaping_pass(font_system);
     // Populate the same bounded shaping cache used by caret and value paint.
     painted_control_cursor(font_system, text, 0, typography, line_height, scale)?;
     let key = control_text_key(font_system, text, typography, line_height, scale);
+    let key = (crate::layout::inline_layout::paint_shaping_scope(font_system), key);
     let hit = SHAPED.with(|cell| {
         let cache = cell.borrow();
-        let buffer = cache.1.get(&key)?;
+        let buffer = cache.entries.get(&key)?;
         let cursor = buffer.hit(point.0 * scale, point.1 * scale)?;
         let mut offset = 0;
         for (index, line) in text.split('\n').enumerate() {
@@ -3170,18 +3584,16 @@ pub(crate) fn painted_control_extent(
     if text.is_empty() {
         return (0.0, line_height);
     }
-    if typography.font_size <= 0.0 {
-        return with_zero_control_layout(font_system, text, typography, line_height, scale, |node| {
-            node.layout.line_cache.iter().fold((0.0_f32, line_height), |(width, height), line| {
-                (width.max(line.width), height.max(line.y + line.height))
-            })
-        });
+    if uses_textarea_lines(typography) {
+        return textarea_lines::textarea_lines(font_system, text, typography, line_height).extent(line_height);
     }
+    let _shaping_pass = crate::layout::inline_layout::ensure_inline_shaping_pass(font_system);
     painted_control_cursor(font_system, text, 0, typography, line_height, scale);
     let key = control_text_key(font_system, text, typography, line_height, scale);
+    let key = (crate::layout::inline_layout::paint_shaping_scope(font_system), key);
     SHAPED.with(|cell| {
         let cache = cell.borrow();
-        cache.1.get(&key).map_or((0.0, line_height), |buffer| {
+        cache.entries.get(&key).map_or((0.0, line_height), |buffer| {
             buffer
                 .layout_runs()
                 .fold((0.0_f32, line_height), |(width, height), run| {
@@ -3204,6 +3616,17 @@ pub(super) fn painted_control_vertical_motion(
     down: bool,
     previous: Option<(usize, u64, Option<f32>)>,
 ) -> Option<(usize, u64, Option<f32>)> {
+    let key = control_text_key(font_system, text, typography, line_height, scale);
+    if uses_textarea_lines(typography) {
+        // The goal x (CSS px) survives a run of vertical moves.
+        let lines = textarea_lines::textarea_lines(font_system, text, typography, line_height);
+        let byte = char_byte(text, character_index);
+        let goal = previous.filter(|(index, old_key, _)| *index == character_index && *old_key == key)
+            .and_then(|(_, _, goal)| goal).unwrap_or_else(|| lines.caret(byte).0);
+        let next = lines.vertical(byte, goal, down)?;
+        return Some((text[..next].chars().count(), key, Some(goal)));
+    }
+    let _shaping_pass = crate::layout::inline_layout::ensure_inline_shaping_pass(font_system);
     let (x, y) = painted_control_cursor(
         font_system,
         text,
@@ -3212,18 +3635,6 @@ pub(super) fn painted_control_vertical_motion(
         line_height,
         scale,
     )?;
-    let key = control_text_key(font_system, text, typography, line_height, scale);
-    if typography.font_size <= 0.0 {
-        return with_zero_control_layout(font_system, text, typography, line_height, scale, |node| {
-            let index = node.layout.line_cache.iter().position(|line| (line.y - y).abs() < f32::EPSILON)?;
-            let next = if down { index.checked_add(1)? } else { index.checked_sub(1)? };
-            let line = node.layout.line_cache.get(next)?;
-            let goal = previous.filter(|(index, old_key, _)| *index == character_index && *old_key == key)
-                .and_then(|(_, _, goal)| goal).unwrap_or(x * scale);
-            let byte = crate::layout::hit_test::get_offset_from_x(text, &node.layout.inline_runs, line, goal / scale);
-            Some((text[..byte].chars().count(), key, Some(goal)))
-        });
-    }
     if text.is_empty() {
         return Some((0, key, None));
     }
@@ -3233,7 +3644,8 @@ pub(super) fn painted_control_vertical_motion(
         .unwrap_or(x * scale);
     SHAPED.with(|cell| {
         let cache = cell.borrow();
-        let buffer = cache.1.get(&key)?;
+        let scoped_key = (crate::layout::inline_layout::paint_shaping_scope(font_system), key);
+        let buffer = cache.entries.get(&scoped_key)?;
         let next_y = y * scale + buffer.metrics().line_height * if down { 1.5 } else { -0.5 };
         let next = buffer.hit(goal, next_y)?;
         let mut offset = 0;
@@ -3274,19 +3686,9 @@ fn painted_control_selection(
     if range.is_empty() {
         return Vec::new();
     }
-    if typography.font_size <= 0.0 {
-        return with_zero_control_layout(font_system, text, typography, line_height, scale, |node| {
-            let start = text.char_indices().nth(range.start).map_or(text.len(), |(at, _)| at);
-            let end = text.char_indices().nth(range.end).map_or(text.len(), |(at, _)| at);
-            node.layout.line_cache.iter().filter_map(|line| {
-                let first = start.max(line.text_start);
-                let last = end.min(line.text_start + line.text_length);
-                if first >= last { return None; }
-                let a = crate::layout::hit_test::get_caret_x(text, &node.layout.inline_runs, line, first);
-                let b = crate::layout::hit_test::get_caret_x(text, &node.layout.inline_runs, line, last);
-                ((b-a).abs() > 0.0).then(|| Rect::new(a.min(b), line.y, (b-a).abs(), line.height))
-            }).collect()
-        });
+    if uses_textarea_lines(typography) {
+        let lines = textarea_lines::textarea_lines(font_system, text, typography, line_height);
+        return lines.selection(char_byte(text, range.start)..char_byte(text, range.end));
     }
     let cursor = |offset: usize| {
         let prefix: String = text.chars().take(offset).collect();
@@ -3297,6 +3699,7 @@ fn painted_control_selection(
     };
     let start = cursor(range.start);
     let end = cursor(range.end);
+    let _shaping_pass = crate::layout::inline_layout::ensure_inline_shaping_pass(font_system);
     if painted_control_cursor(
         font_system,
         text,
@@ -3310,9 +3713,10 @@ fn painted_control_selection(
         return Vec::new();
     }
     let key = control_text_key(font_system, text, typography, line_height, scale);
+    let key = (crate::layout::inline_layout::paint_shaping_scope(font_system), key);
     SHAPED.with(|cell| {
         let cache = cell.borrow();
-        let Some(buffer) = cache.1.get(&key) else {
+        let Some(buffer) = cache.entries.get(&key) else {
             return Vec::new();
         };
         let mut rects: Vec<Rect> = Vec::new();
@@ -3375,10 +3779,28 @@ fn painted_control_selection(
 }
 
 #[derive(Clone, Copy)]
-struct TextPaintSelection<'a> {
+struct TextGlyphSelection<'a> {
     /// Physical-pixel bounds; glyph coverage is recolored in the existing blit pass.
     rects: &'a [Rect],
     foreground: Color,
+    visible_background: Option<Color>,
+    /// Which side of the rectangles paints ([`SelectionPhase`]).
+    phase: SelectionPhase,
+}
+
+#[cfg(test)]
+#[derive(Clone, Copy)]
+struct TextPaintSelection<'a> {
+    rects: &'a [Rect],
+    foreground: Color,
+}
+
+#[cfg(test)]
+impl<'a> From<TextPaintSelection<'a>> for TextGlyphSelection<'a> {
+    fn from(selection: TextPaintSelection<'a>) -> Self {
+        Self { rects: selection.rects, foreground: selection.foreground, visible_background: None,
+            phase: SelectionPhase::Both }
+    }
 }
 
 #[derive(Clone)]
@@ -4012,7 +4434,7 @@ fn empty_simple_opacity_proof_rejects_effects_malformed_stacks_and_unknown_ink()
         vec![PaintCmd::PushTransform { node_id: 1, transform: [1.0, 0.0, 0.0, 1.0, 0.0, 0.0] },
             PaintCmd::PopTransform, PaintCmd::PopOpacity],
         vec![PaintCmd::PushFilter { filters: Vec::new() }, PaintCmd::PopFilter, PaintCmd::PopOpacity],
-        vec![PaintCmd::BackdropFilter { rect: output, radii: [0.0; 4], radii_y: [0.0; 4],
+        vec![PaintCmd::BackdropFilter { source_depth: 0, rect: output, radii: [0.0; 4], radii_y: [0.0; 4],
             filters: Vec::new() }, PaintCmd::PopOpacity],
         vec![PaintCmd::PushBlendMode { mode: 1 }, PaintCmd::PopBlendMode, PaintCmd::PopOpacity],
         vec![PaintCmd::PushMaskGroup { layers: Vec::new() }, PaintCmd::PopMask, PaintCmd::PopOpacity],
@@ -5296,8 +5718,11 @@ thread_local! {
     /// (font-DB identity/revision, shaped buffers by text+attrs). See the note at the
     /// shaping site: this is the difference between re-shaping every visible
     /// text run on every frame and shaping each distinct one once.
-    static SHAPED: std::cell::RefCell<(Option<crate::layout::inline_layout::FontCacheScope>, std::collections::HashMap<u64, CachedTextBuffer>)> =
-        std::cell::RefCell::new((None, std::collections::HashMap::new()));
+    static SHAPED: std::cell::RefCell<ShapedTextCache> = Default::default();
+    #[cfg(test)]
+    static SHAPED_WORK: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    #[cfg(test)]
+    static SHAPED_ORIGINAL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static RESOLVED_GLYPHS: std::cell::RefCell<(Option<crate::layout::inline_layout::FontCacheScope>, GlyphRasterCache)> =
         Default::default();
 }
@@ -5376,9 +5801,17 @@ pub(super) fn cmd_bounds(cmd: &PaintCmd) -> Option<Rect> {
             line_height,
             letter_spacing,
             word_spacing,
+            decoration,
             ..
         } => {
-            let pad = font_size.max(*line_height) * 2.0;
+            // An underline offset past the line's own extent (WPT
+            // `text-underline-offset-vertical-001`: 5em beside a vertical
+            // line) would otherwise fall outside the command's tile.
+            let layers = decoration.layers.as_deref().unwrap_or(std::slice::from_ref(decoration));
+            let offset = layers.iter().filter(|layer| layer.underline)
+                .map(|layer| layer.underline_offset.map_or(0.0, f32::abs) + layer.thickness)
+                .fold(0.0, f32::max);
+            let pad = font_size.max(*line_height) * 2.0 + offset;
             let width = text.chars().count().max(1) as f32
                 * (*font_size * 0.8 + letter_spacing.max(0.0))
                 + text.matches(char::is_whitespace).count() as f32 * word_spacing.max(0.0);
@@ -5428,7 +5861,7 @@ fn background_sampling_transform(
 }
 
 fn background_sampling_clip(clip: Rect, geometry: Transform, sampling: Transform) -> Option<Rect> {
-    let inverse = sampling.invert()?;
+    let inverse = sampling.checked_invert()?;
     let device = crate::types::transformed_rect(clip, geometry);
     // The original geometry mask owns edge coverage. This sampling-space
     // enclosure must not apply the same fractional edge a second time.
@@ -5706,6 +6139,13 @@ fn gradient_shader_stops_bound_partial_alpha_interpolation_error() {
     }
 }
 
+/// css-images-3 §3.1.1: `to <corner>` points into that corner's quadrant,
+/// perpendicular to the line through the two neighbouring corners, so for a
+/// `w`×`h` box the gradient direction is `(x·h, y·w)` (radians, CSS angle).
+pub(crate) fn corner_gradient_angle(rect: Rect, x: i8, y: i8) -> f32 {
+    (x as f32 * rect.h).atan2(-(y as f32 * rect.w))
+}
+
 fn linear_gradient_geometry(
     rect: Rect,
     angle: f32,
@@ -5713,9 +6153,7 @@ fn linear_gradient_geometry(
 ) -> (f32, f32, f32) {
     let angle = match direction {
         GradientDirection::Angle(_) => angle,
-        GradientDirection::Corner { x, y } => {
-            (x as f32 * rect.w).atan2(-(y as f32 * rect.h)).to_degrees()
-        }
+        GradientDirection::Corner { x, y } => corner_gradient_angle(rect, x, y).to_degrees(),
     };
     let rad = angle.to_radians();
     let (dx, dy) = (rad.sin(), -rad.cos());
@@ -5755,11 +6193,21 @@ fn average_gradient_stops(stops: &[(Color, f32)]) -> Color {
     )
 }
 
+/// The solid colour a repeating gradient paints instead of its stops, if any.
+/// A zero period is drawn as its last stop's colour: WPT `normalization-{linear,
+/// radial,conic}-degenerate` and `normalization-radial-4`, which Chrome 158,
+/// Firefox 160 and Safari 27.2 all pass. The css-images-3 ED (2026-10-08, §3.3)
+/// still says to paint the average of the stops spread evenly; WPT and every
+/// engine agree against it, so WPT is followed (cssgaps row, csswg issue to file).
+/// A nonzero period below one device pixel paints the stops' average.
 fn repeating_gradient_average(stops: &[(Color, f32)], physical_line_length: f32) -> Option<Color> {
-    let span = stops.last()?.1 - stops.first()?.1;
+    let (first, last) = (stops.first()?, stops.last()?);
+    let span = last.1 - first.1;
     const MIN_RENDERABLE_PERIOD_PX: f32 = 1.0;
-    (span <= 0.0 || span * physical_line_length < MIN_RENDERABLE_PERIOD_PX)
-        .then(|| average_gradient_stops(stops))
+    if span <= 0.0 {
+        return Some(last.0);
+    }
+    (span * physical_line_length < MIN_RENDERABLE_PERIOD_PX).then(|| average_gradient_stops(stops))
 }
 
 fn transformed_vector_length(transform: Transform, x: f32, y: f32) -> f32 {
@@ -6051,8 +6499,9 @@ pub fn replay_tile_with_scroll_and_transform_overrides(
     viewport_y: f32,
     transform_overrides: Option<&HashMap<u32, [f32; 6]>>,
 ) {
+    let tile = Rect::new(tile_x, tile_y, pixmap.width() as f32 / scale, pixmap.height() as f32 / scale);
     if scale.is_finite() && scale > 0.0
-        && let Some((pad_x, pad_y)) = tile_filter_sampling_padding(&list.commands, scale)
+        && let Some((pad_x, pad_y)) = tile_filter_sampling_padding_for(&list.commands, scale, Some(tile), transform_overrides)
         && (pad_x > 0 || pad_y > 0)
         && let Some(width) = pad_x.checked_mul(2).and_then(|pad| pixmap.width().checked_add(pad))
         && let Some(height) = pad_y.checked_mul(2).and_then(|pad| pixmap.height().checked_add(pad))
@@ -6068,6 +6517,7 @@ pub fn replay_tile_with_scroll_and_transform_overrides(
         expanded.draw_pixmap(pad_x as i32, pad_y as i32, pixmap.as_ref(),
             &tiny_skia::PixmapPaint { blend_mode: tiny_skia::BlendMode::Source,
                 ..tiny_skia::PixmapPaint::default() }, Transform::identity(), None);
+        let _halo = FilterHaloScope::enter();
         replay_commands_inner(&list.commands, &mut expanded, scale,
             Some((font_system, swash_cache)), tile_x - pad_x as f32 / scale,
             tile_y - pad_y as f32 / scale, Some((viewport_x, viewport_y)), None,
@@ -6124,29 +6574,231 @@ pub(super) fn tile_filters_fit_budget(commands: &[PaintCmd], width: u32, height:
 }
 
 pub(super) fn tile_filter_sampling_padding(commands: &[PaintCmd], scale: f32) -> Option<(u32, u32)> {
-    let mut stack = Vec::new();
+    tile_filter_sampling_padding_for(commands, scale, None, None)
+}
+
+/// A filter's sampling halo in device pixels, with the document-space extent
+/// of the pixels it filters (`None` while it has drawn nothing). `unbounded`
+/// when that extent is unknown: transformed or fixed content, or a command
+/// without bounds.
+struct FilterHalo {
+    padding: (f64, f64),
+    extent: Option<Rect>,
+    unbounded: bool,
+}
+
+/// Commands that draw nothing themselves: stacks and scopes.
+pub(super) fn draws_nothing(command: &PaintCmd) -> bool {
+    matches!(command, PaintCmd::PushTextGradient { .. } | PaintCmd::PopTextGradient { .. }
+        | PaintCmd::PushTextStroke { .. } | PaintCmd::PopTextStroke { .. } | PaintCmd::PushGlyphPaint { .. }
+        | PaintCmd::PopGlyphPaint { .. } | PaintCmd::PushClip { .. } | PaintCmd::PushClipPath { .. }
+        | PaintCmd::PushClipSvgPath { .. } | PaintCmd::PopClip { .. } | PaintCmd::PushTransform { .. }
+        | PaintCmd::PopTransform { .. } | PaintCmd::PushOpacity { .. } | PaintCmd::PopOpacity { .. }
+        | PaintCmd::PushFilter { .. } | PaintCmd::PopFilter { .. } | PaintCmd::PushMask { .. }
+        | PaintCmd::PushMaskGroup { .. } | PaintCmd::PopMask { .. } | PaintCmd::PushBlendMode { .. }
+        | PaintCmd::PopBlendMode { .. } | PaintCmd::BeginStackingContext { .. }
+        | PaintCmd::EndStackingContext { .. } | PaintCmd::BeginFixedPosition { .. }
+        | PaintCmd::EndFixedPosition { .. })
+}
+
+/// The document-space box of `rect` drawn through the affine `m`
+/// (`[a, b, c, d, e, f]`), or `None` when it is not finite.
+pub(super) fn affine_bounds(m: &[f32; 6], rect: Rect) -> Option<Rect> {
+    let corners = [(rect.x, rect.y), (rect.x + rect.w, rect.y), (rect.x, rect.y + rect.h),
+        (rect.x + rect.w, rect.y + rect.h)].map(|(x, y)| (m[0] * x + m[2] * y + m[4], m[1] * x + m[3] * y + m[5]));
+    let (mut left, mut top, mut right, mut bottom) = (f32::INFINITY, f32::INFINITY, f32::NEG_INFINITY, f32::NEG_INFINITY);
+    for (x, y) in corners {
+        (left, top, right, bottom) = (left.min(x), top.min(y), right.max(x), bottom.max(y));
+    }
+    [left, top, right, bottom].iter().all(|value| value.is_finite())
+        .then(|| Rect::new(left, top, right - left, bottom - top))
+}
+
+/// Each filter's sampling padding and the document-space extent of what it
+/// filters. Transforms in the list are composed into that extent; a group is
+/// unbounded under fixed positioning, under a transform `overrides` replaces
+/// per frame, under a projection filter's layer frame, or around a command
+/// without bounds.
+fn filter_halos(commands: &[PaintCmd], scale: f32, overrides: Option<&HashMap<u32, [f32; 6]>>)
+    -> Option<Vec<FilterHalo>>
+{
+    fn grow(extent: &mut Option<Rect>, bounds: Rect) {
+        *extent = Some(match *extent {
+            None => bounds,
+            Some(extent) => {
+                let (left, top) = (extent.x.min(bounds.x), extent.y.min(bounds.y));
+                let right = (extent.x + extent.w).max(bounds.x + bounds.w);
+                let bottom = (extent.y + extent.h).max(bounds.y + bounds.h);
+                Rect::new(left, top, right - left, bottom - top)
+            }
+        });
+    }
+    const IDENTITY: [f32; 6] = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0];
+    let compose = |outer: &[f32; 6], inner: &[f32; 6]| [
+        outer[0] * inner[0] + outer[2] * inner[1], outer[1] * inner[0] + outer[3] * inner[1],
+        outer[0] * inner[2] + outer[2] * inner[3], outer[1] * inner[2] + outer[3] * inner[3],
+        outer[0] * inner[4] + outer[2] * inner[5] + outer[4], outer[1] * inner[4] + outer[3] * inner[5] + outer[5]];
+    let mut halos = Vec::new();
+    // Open filter groups: the padding before the group, its halo index, and
+    // whether it pushed a frame onto `frames`.
+    let mut open: Vec<((f64, f64), usize, bool)> = Vec::new();
     let mut current = (0.0_f64, 0.0_f64);
-    let mut maximum = current;
+    // The composed document-space transform; `None` when a frame is unknown.
+    let mut frames: Vec<Option<[f32; 6]>> = Vec::new();
+    let mut fixed = 0usize;
     for command in commands {
+        let frame = frames.last().copied().unwrap_or(Some(IDENTITY)).filter(|_| fixed == 0);
         match command {
+            PaintCmd::PushTransform { node_id, transform } => frames.push(frame.filter(|_|
+                overrides.is_none_or(|overrides| !overrides.contains_key(node_id)))
+                .map(|outer| compose(&outer, transform))),
+            PaintCmd::PopTransform => { frames.pop(); }
+            PaintCmd::BeginFixedPosition => fixed += 1,
+            PaintCmd::EndFixedPosition => fixed = fixed.saturating_sub(1),
             PaintCmd::PushFilter { filters } => {
                 let padding = filter_sampling_padding(filters, scale)?;
-                stack.push(current);
+                let projection = projection_from_filters(filters).is_some();
+                if projection { frames.push(None); }
+                open.push((current, halos.len(), projection));
                 current = (current.0 + padding.0, current.1 + padding.1);
+                halos.push(FilterHalo { padding: current, extent: None, unbounded: frame.is_none() });
+                continue;
             }
-            PaintCmd::PopFilter => current = stack.pop().unwrap_or((0.0, 0.0)),
-            PaintCmd::BackdropFilter { filters, .. } => {
+            PaintCmd::PopFilter => {
+                let (before, _, projection) = open.pop().unwrap_or(((0.0, 0.0), 0, false));
+                if projection { frames.pop(); }
+                current = before;
+                continue;
+            }
+            PaintCmd::BackdropFilter { filters, rect, .. } => {
                 let padding = filter_sampling_padding(filters, scale)?;
-                maximum.0 = maximum.0.max(current.0 + padding.0);
-                maximum.1 = maximum.1.max(current.1 + padding.1);
+                let extent = frame.and_then(|frame| affine_bounds(&frame, *rect));
+                halos.push(FilterHalo { padding: (current.0 + padding.0, current.1 + padding.1),
+                    extent, unbounded: extent.is_none() });
             }
             _ => {}
         }
-        maximum.0 = maximum.0.max(current.0);
-        maximum.1 = maximum.1.max(current.1);
+        if open.is_empty() || draws_nothing(command) { continue; }
+        let bounds = frame.zip(cmd_bounds(command)).and_then(|(frame, bounds)| affine_bounds(&frame, bounds));
+        for &(_, index, _) in &open {
+            match bounds {
+                Some(bounds) => grow(&mut halos[index].extent, bounds),
+                None => halos[index].unbounded = true,
+            }
+        }
+    }
+    Some(halos)
+}
+
+/// The sampling halo a tile needs: the largest padding of the filters whose
+/// extent, grown by that padding, reaches `tile` (document space). Without a
+/// tile, the largest padding anywhere in the list.
+pub(super) fn tile_filter_sampling_padding_for(commands: &[PaintCmd], scale: f32, tile: Option<Rect>,
+    overrides: Option<&HashMap<u32, [f32; 6]>>) -> Option<(u32, u32)>
+{
+    let mut maximum = (0.0_f64, 0.0_f64);
+    for halo in filter_halos(commands, scale, overrides)? {
+        let reaches = match (tile, halo.extent) {
+            _ if halo.unbounded => true,
+            (Some(_), None) => false,
+            (Some(tile), Some(extent)) => {
+                let (grow_x, grow_y) = (halo.padding.0 as f32 / scale, halo.padding.1 as f32 / scale);
+                extent.x - grow_x < tile.x + tile.w && tile.x < extent.x + extent.w + grow_x
+                    && extent.y - grow_y < tile.y + tile.h && tile.y < extent.y + extent.h + grow_y
+            }
+            (None, _) => true,
+        };
+        if reaches {
+            maximum.0 = maximum.0.max(halo.padding.0);
+            maximum.1 = maximum.1.max(halo.padding.1);
+        }
     }
     if maximum.0 > i32::MAX as f64 || maximum.1 > i32::MAX as f64 { return None; }
     Some((maximum.0.ceil() as u32, maximum.1.ceil() as u32))
+}
+
+thread_local! {
+    /// Set while the surface being replayed already carries the filter
+    /// sampling halo: a filter group's own offscreen, or a tile expanded by
+    /// `tile_filter_sampling_padding_for`.
+    static FILTER_HALO_PROVIDED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Restores [`FILTER_HALO_PROVIDED`] on every exit.
+struct FilterHaloScope(bool);
+
+impl FilterHaloScope {
+    fn enter() -> Self { Self(FILTER_HALO_PROVIDED.with(|active| active.replace(true))) }
+}
+
+impl Drop for FilterHaloScope {
+    fn drop(&mut self) { FILTER_HALO_PROVIDED.with(|active| active.set(self.0)); }
+}
+
+/// A filter group whose input reaches past the target surface
+/// (filter-effects-1 §5: a filter applies to the element's whole image,
+/// not to the part on screen). The ordinary filter layer is surface-sized,
+/// so samples the filter would move or spread onto the surface were lost:
+/// `drop-shadow(1000px 1000px)` of a box 1000px off-screen had nothing to
+/// move (WPT `filters-drop-shadow-003`), and a blur at the surface edge
+/// lost the off-surface half of its kernel. The input region that can
+/// reach the surface is the surface grown by the filter's sampling padding
+/// (`filter_sampling_padding`, the tile halo's math); when the group's
+/// content extent (`filter_halos`) meets that region outside the surface,
+/// the group, from `group[0]`'s `PushFilter` through its `PopFilter`,
+/// replays once through the same replay into an offscreen covering that
+/// part. Returns the filtered pixels, their device origin and the index of
+/// the `PopFilter` in `group`. `None` keeps the surface layer: content
+/// within the surface (one extent check), zero padding, an unknown or
+/// transformed extent, an offscreen over the tile filter budget, or a
+/// `url()` chain or projection, whose sampling padding has no model here
+/// (`filter_sampling_padding` is `None` for them, as for tile halos).
+#[inline(never)]
+fn replay_filter_group_beyond_surface(
+    group: &[PaintCmd], filters: &[(u8, f32, f32, f32, Color)], ts: Transform, scale: f32,
+    surface: (u32, u32), text_ctx: Option<(&mut FontSystem, &mut SwashCache)>,
+    overrides: Option<&HashMap<u32, [f32; 6]>>,
+) -> Option<(Pixmap, i32, i32, usize)> {
+    // Reentry: inside the offscreen the group's own `PushFilter` replays
+    // again, and its extent can still pass the offscreen (content beyond
+    // the region that reaches the surface), which would recurse. A tile
+    // expanded by its halo has the off-tile samples already; there an
+    // offscreen would only serve the discarded halo ring.
+    if ts.kx != 0.0 || ts.ky != 0.0 || ts.sx != scale || ts.sy != scale
+        || FILTER_HALO_PROVIDED.with(|active| active.get()) || projection_from_filters(filters).is_some() {
+        return None;
+    }
+    let (pad_x, pad_y) = filter_sampling_padding(filters, scale)?;
+    if pad_x <= 0.0 && pad_y <= 0.0 { return None; }
+    let mut depth = 0usize;
+    let end = group.iter().position(|command| match command {
+        PaintCmd::PushFilter { .. } => { depth += 1; false }
+        PaintCmd::PopFilter => { depth = depth.saturating_sub(1); depth == 0 }
+        _ => false,
+    })?;
+    let group = &group[..=end];
+    let halo = filter_halos(group, scale, overrides)?.into_iter().next()?;
+    if halo.unbounded { return None; }
+    let extent = halo.extent?;
+    let (pad_x, pad_y) = (pad_x as f32, pad_y as f32);
+    let (width, height) = (surface.0 as f32, surface.1 as f32);
+    // The content that can reach the surface, in device pixels.
+    let x0 = (extent.x * scale + ts.tx).max(-pad_x).floor();
+    let y0 = (extent.y * scale + ts.ty).max(-pad_y).floor();
+    let x1 = (extent.right() * scale + ts.tx).min(width + pad_x).ceil();
+    let y1 = (extent.bottom() * scale + ts.ty).min(height + pad_y).ceil();
+    if !(x1 > x0 && y1 > y0) || (x0 >= 0.0 && y0 >= 0.0 && x1 <= width && y1 <= height) { return None; }
+    // Room for that content's filtered output, within reach of the surface.
+    let (x0, y0) = ((x0 - pad_x).max(-pad_x).floor(), (y0 - pad_y).max(-pad_y).floor());
+    let (x1, y1) = ((x1 + pad_x).min(width + pad_x).ceil(), (y1 + pad_y).min(height + pad_y).ceil());
+    let (w, h) = ((x1 - x0) as u32, (y1 - y0) as u32);
+    if !tile_filter_allocation_fits(group, w, h) { return None; }
+    let mut offscreen = Pixmap::new(w, h)?;
+    // The offscreen's device origin is (x0, y0) of the target's.
+    let (scroll_x, scroll_y) = ((x0 - ts.tx) / scale, (y0 - ts.ty) / scale);
+    let _scope = FilterHaloScope::enter();
+    replay_commands_on_surface(group, &mut offscreen, scale, text_ctx, scroll_x, scroll_y, None, None, overrides);
+    Some((offscreen, x0 as i32, y0 as i32, end))
 }
 
 #[test]
@@ -6155,15 +6807,133 @@ fn tile_filter_halo_sums_nested_support_but_not_independent_siblings() {
     assert_eq!(tile_filter_sampling_padding(&[
         blur(20.0), blur(2.0), PaintCmd::PopFilter, PaintCmd::PopFilter,
         blur(20.0), PaintCmd::PopFilter,
-    ], 1.0), Some((63, 63)));
+    ], 1.0), Some((64, 64)), "nested support {} + {}",
+        webcanvas::canvas::blur_reduced_support(20.0).unwrap(), webcanvas::canvas::blur_reduced_support(2.0).unwrap());
+    assert_eq!(webcanvas::canvas::blur_reduced_support(20.0).unwrap()
+        + webcanvas::canvas::blur_reduced_support(2.0).unwrap(), 64);
     assert_eq!(tile_filter_sampling_padding(&[PaintCmd::PushFilter {
         filters: vec![(9, 2.0, -7.0, 4.0, Color::BLACK)],
     }, PaintCmd::PopFilter], 1.0), Some((13, 10)));
     assert_eq!(tile_filter_sampling_padding(&[PaintCmd::PushFilter {
         filters: vec![(1, 2.0, 0.0, 0.0, Color::BLACK)],
     }, PaintCmd::PopFilter], 1.0), Some((0, 0)));
-    for value in [f32::NAN, f32::INFINITY, f32::MAX] {
+    for value in [f32::NAN, f32::INFINITY] {
         assert_eq!(tile_filter_sampling_padding(&[blur(value)], 1.0), None);
+    }
+    // A finite but enormous blur draws with its sigma clamped to
+    // `MAX_BLUR_SIGMA`, so its halo is that clamp's support, not an overflow.
+    let clamped = webcanvas::canvas::blur_reduced_support(MAX_BLUR_SIGMA).unwrap();
+    assert_eq!(tile_filter_sampling_padding(&[blur(f32::MAX)], 1.0), Some((clamped, clamped)));
+}
+
+#[test]
+fn tile_filter_halo_reaches_only_tiles_near_the_filtered_pixels() {
+    let blur = || PaintCmd::PushFilter { filters: vec![(0, 20.0, 0.0, 0.0, Color::BLACK)] };
+    let fill = |y| PaintCmd::FillRect { rect: Rect::new(0.0, y, 100.0, 50.0), color: Color::BLACK,
+        radius: [0.0; 4], radius_y: [0.0; 4] };
+    let support = webcanvas::canvas::blur_reduced_support(20.0).unwrap();
+    let far = [fill(0.0), blur(), fill(3000.0), PaintCmd::PopFilter];
+    let tile = |y| Some(Rect::new(0.0, y, 512.0, 512.0));
+    assert_eq!(tile_filter_sampling_padding_for(&far, 1.0, tile(0.0), None), Some((0, 0)));
+    assert_eq!(tile_filter_sampling_padding_for(&far, 1.0, tile(2600.0), None), Some((support, support)),
+        "the halo reaches back {support}px from the filtered pixels");
+    assert_eq!(tile_filter_sampling_padding_for(&far, 1.0, tile(2400.0), None), Some((0, 0)));
+    assert_eq!(tile_filter_sampling_padding_for(&far, 1.0, None, None), Some((support, support)));
+    let backdrop = [PaintCmd::BackdropFilter { source_depth: 0, rect: Rect::new(0.0, 3000.0, 100.0, 40.0),
+        filters: vec![(0, 20.0, 0.0, 0.0, Color::BLACK)], radii: [0.0; 4], radii_y: [0.0; 4] }];
+    assert_eq!(tile_filter_sampling_padding_for(&backdrop, 2.0, tile(0.0), None), Some((0, 0)));
+    assert!(tile_filter_sampling_padding_for(&backdrop, 2.0, tile(2800.0), None).is_some_and(|pad| pad.0 > 0));
+    // A transform in the list moves the filtered pixels whether it wraps the
+    // filter or the filter wraps it: scaled by 0.5 and lifted 2900px, the
+    // fill at y=3000 lands at y=-1400..-1375; a further 1000px down, at
+    // y=-400; rotated a quarter turn and shifted 3100px, at x=50..100, y=0..100.
+    let transform = |transform| PaintCmd::PushTransform { node_id: 1, transform };
+    let lifted = [0.5, 0.0, 0.0, 0.5, 0.0, -2900.0];
+    let inside = [blur(), transform(lifted), fill(3000.0), PaintCmd::PopTransform, PaintCmd::PopFilter];
+    let outside = [transform(lifted), blur(), fill(3000.0), PaintCmd::PopFilter, PaintCmd::PopTransform];
+    let nested = [transform([1.0, 0.0, 0.0, 1.0, 0.0, 1000.0]), transform(lifted), blur(), fill(3000.0),
+        PaintCmd::PopFilter, PaintCmd::PopTransform, PaintCmd::PopTransform];
+    let rotated = [transform([0.0, 1.0, -1.0, 0.0, 3100.0, 0.0]), blur(), fill(3000.0), PaintCmd::PopFilter,
+        PaintCmd::PopTransform];
+    for (commands, reached, missed) in [(&inside[..], -1400.0, 2600.0), (&outside[..], -1400.0, 2600.0),
+        (&nested[..], -400.0, -1400.0), (&rotated[..], 0.0, 2600.0)]
+    {
+        assert_eq!(tile_filter_sampling_padding_for(commands, 1.0, tile(reached), None), Some((support, support)),
+            "the halo follows the transformed pixels to y={reached}");
+        assert_eq!(tile_filter_sampling_padding_for(commands, 1.0, tile(missed), None), Some((0, 0)),
+            "the untransformed position y={missed} holds no filtered pixels");
+    }
+    // A transform replaced per frame, and fixed positioning, may put the
+    // pixels in any tile.
+    let overrides = HashMap::from([(1, [1.0, 0.0, 0.0, 1.0, 0.0, 0.0])]);
+    assert_eq!(tile_filter_sampling_padding_for(&outside, 1.0, tile(2600.0), Some(&overrides)),
+        Some((support, support)), "an overridden transform may land anywhere");
+    let fixed = [PaintCmd::BeginFixedPosition, blur(), fill(3000.0), PaintCmd::PopFilter, PaintCmd::EndFixedPosition];
+    assert_eq!(tile_filter_sampling_padding_for(&fixed, 1.0, tile(0.0), None), Some((support, support)),
+        "fixed pixels may land in any tile");
+}
+
+/// allmodels.html: raster pixels its 512px tiles need under the page-wide
+/// filter halo and under each tile's own halo.
+#[test]
+#[ignore = "requires saved pages; diagnostic"]
+fn saved_page_tile_filter_halo_survey() {
+    for name in ["allmodels.html", "404media.html"] {
+        let Some(html) = crate::layout::viewport_first_survey::inline_site(name) else { continue; };
+        let mut renderer = crate::Renderer::new();
+        let mut doc = renderer.load_html(&html, 1280.0);
+        let mut pixmap = Pixmap::new(1280, 800).unwrap();
+        renderer.render(&mut doc, &mut pixmap, 1.0);
+        let Some(list) = renderer.cached_display_list.as_ref() else { continue; };
+        let bottom = list.commands.iter().filter_map(cmd_bounds).map(|rect| rect.y + rect.h)
+            .filter(|bottom| bottom.is_finite()).fold(0.0_f32, f32::max).min(50_000.0);
+        let tile = super::tiles::TILE_SIZE;
+        let global = tile_filter_sampling_padding(&list.commands, 1.0);
+        let (mut global_pixels, mut tile_pixels, mut padded_tiles, mut tiles) = (0u64, 0u64, 0, 0);
+        let side = |pad: Option<(u32, u32)>| pad.map_or((0, 0), |(x, y)| (u64::from(x) * 2, u64::from(y) * 2));
+        let mut y = 0.0;
+        while y < bottom {
+            for x in [0.0, tile, tile * 2.0] {
+                tiles += 1;
+                let (gx, gy) = side(global);
+                global_pixels += (tile as u64 + gx) * (tile as u64 + gy);
+                let own = tile_filter_sampling_padding_for(&list.commands, 1.0, Some(Rect::new(x, y, tile, tile)), None);
+                let (tx, ty) = side(own);
+                padded_tiles += usize::from(tx > 0 || ty > 0);
+                tile_pixels += (tile as u64 + tx) * (tile as u64 + ty);
+            }
+            y += tile;
+        }
+        println!("{name}: {tiles} tiles over {bottom:.0}px, page-wide halo {global:?} = {global_pixels} px, \
+            per-tile halo on {padded_tiles} tiles = {tile_pixels} px ({:.2}x fewer)",
+            global_pixels as f64 / tile_pixels.max(1) as f64);
+        let (mut transforms, mut fixed, mut halo_count) = (0usize, 0usize, 0usize);
+        let mut groups = Vec::<(usize, usize, usize, Option<String>, usize)>::new();
+        let mut open = Vec::new();
+        for (index, command) in list.commands.iter().enumerate() {
+            match command {
+                PaintCmd::PushTransform { .. } => transforms += 1,
+                PaintCmd::PopTransform => transforms = transforms.saturating_sub(1),
+                PaintCmd::BeginFixedPosition => fixed += 1,
+                PaintCmd::EndFixedPosition => fixed = fixed.saturating_sub(1),
+                PaintCmd::PushFilter { .. } => {
+                    open.push(groups.len()); groups.push((index, transforms, fixed, None, halo_count)); halo_count += 1; continue;
+                }
+                PaintCmd::BackdropFilter { .. } => halo_count += 1,
+                PaintCmd::PopFilter => { open.pop(); continue; }
+                _ => {}
+            }
+            if draws_nothing(command) || cmd_bounds(command).is_some() { continue; }
+            for &group in &open {
+                groups[group].3.get_or_insert_with(|| format!("{command:?}").chars().take(90).collect());
+            }
+        }
+        let halos = filter_halos(&list.commands, 1.0, None).unwrap_or_default();
+        for (index, transforms, fixed, unbounded_by, halo) in &groups {
+            let Some(halo) = halos.get(*halo) else { continue; };
+            println!("  filter at command {index}: padding {:?} extent {:?} unbounded {} (transforms {transforms}, fixed {fixed}, \
+                unbounded by {unbounded_by:?})", halo.padding, halo.extent, halo.unbounded);
+        }
     }
 }
 
@@ -6205,6 +6975,39 @@ fn css_spatial_filters_use_device_scale_without_scaling_color_operations() {
 }
 
 #[test]
+fn tile_filter_halo_preserves_shadow_from_source_outside_tile() {
+    let mut fonts = crate::layout::inline_layout::cache_test_font_system(false);
+    let mut swash = SwashCache::new();
+    for scale in [1.0, 2.0] {
+        for origin in [(0.0, 0.0), (256.0, 512.0)] {
+            let mut list = DisplayList::new();
+            list.commands = vec![
+                PaintCmd::PushFilter {
+                    filters: vec![(9, 0.0, 0.0, -30.0, Color::rgb(255, 0, 0))],
+                },
+                PaintCmd::FillRect {
+                    rect: Rect::new(origin.0 + 20.0, origin.1 + 100.0, 20.0, 20.0),
+                    color: Color::rgb(0, 0, 255), radius: [0.0; 4], radius_y: [0.0; 4],
+                },
+                PaintCmd::PopFilter,
+            ];
+            let mut actual = Pixmap::new((80.0 * scale) as u32, (90.0 * scale) as u32).unwrap();
+            replay_tile_with_scroll_and_transform_overrides(
+                &list, &mut actual, scale, &mut fonts, &mut swash,
+                origin.0, origin.1, 0.0, 0.0, None);
+            let mut expected = Pixmap::new(actual.width(), actual.height()).unwrap();
+            // Independent reference: only the upward shadow intersects this tile.
+            replay_commands_inner(&[PaintCmd::FillRect {
+                rect: Rect::new(20.0, 70.0, 20.0, 20.0),
+                color: Color::rgb(255, 0, 0), radius: [0.0; 4], radius_y: [0.0; 4],
+            }], &mut expected, scale, None, 0.0, 0.0, None, None, None);
+            assert!(expected.pixels().iter().any(|pixel| pixel.alpha() != 0));
+            assert_eq!(actual.data(), expected.data(), "DPR={scale}, origin={origin:?}");
+        }
+    }
+}
+
+#[test]
 fn tile_filter_halo_rejects_enormous_work_before_allocation() {
     let blur = |radius| vec![PaintCmd::PushFilter {
         filters: vec![(0, radius, 0.0, 0.0, Color::BLACK)],
@@ -6235,6 +7038,65 @@ fn include_paint_bounds(bounds: &mut Option<Rect>, rect: Rect) {
     });
 }
 
+/// The element's own filter, mask and opacity layers above its blend layer,
+/// applied innermost first to its filtered backdrop alone. `None` when a
+/// layer cannot be reproduced here (a projection filter, a nested blend);
+/// the caller then keeps the backdrop inside those layers.
+#[allow(clippy::too_many_arguments)]
+fn backdrop_through_own_effects<'a>(
+    backdrop: &Pixmap,
+    at: (i32, i32),
+    clip: Option<&tiny_skia::Mask>,
+    own_layers: &[Layer],
+    _blend: usize,
+    filters_at: impl Fn(usize) -> Option<&'a [(u8, f32, f32, f32, Color)]>,
+    masks_at: impl Fn(usize) -> Option<(&'a [MaskLayer], Transform)>,
+    filter_output_clip: impl Fn(usize) -> Option<Option<Arc<tiny_skia::Mask>>>,
+    filters_before: usize,
+    masks_before: usize,
+    scale: f32,
+    device_origin: (i32, i32),
+    (pw, ph): (u32, u32),
+) -> Option<(Pixmap, Option<Arc<tiny_skia::Mask>>)> {
+    let mut surface = Pixmap::new(pw, ph)?;
+    surface.draw_pixmap(at.0, at.1, backdrop.as_ref(), &tiny_skia::PixmapPaint::default(),
+        Transform::identity(), clip);
+    let filter_count = own_layers.iter().filter(|layer| layer.blend_mode == 254).count();
+    let mask_count = own_layers.iter().filter(|layer| layer.blend_mode == 253).count();
+    let (mut filter_index, mut mask_index) = (filters_before + filter_count, masks_before + mask_count);
+    let mut output_clip = None;
+    for layer in own_layers.iter().rev() {
+        match layer.blend_mode {
+            254 => {
+                filter_index -= 1;
+                let filters = filters_at(filter_index)?;
+                if projection_from_filters(filters).is_some()
+                    || filters.iter().any(|&(kind, ..)| kind >= 20) { return None; }
+                surface = apply_completed_layer_filters_at(surface, filters, scale, false, device_origin)
+                    .into_owned()?;
+                // The outermost filter's ancestor clip bounds the result.
+                output_clip = filter_output_clip(filter_index)?;
+            }
+            253 => {
+                mask_index -= 1;
+                let (masks, transform) = masks_at(mask_index)?;
+                let mut masked = Pixmap::new(pw, ph)?;
+                composite_masked_layers_with_transform(&mut masked, &surface, masks, transform, scale);
+                surface = masked;
+            }
+            0 => {
+                let mut faded = Pixmap::new(pw, ph)?;
+                faded.draw_pixmap(0, 0, surface.as_ref(),
+                    &tiny_skia::PixmapPaint { opacity: layer.alpha, ..Default::default() },
+                    Transform::identity(), None);
+                surface = faded;
+            }
+            _ => return None,
+        }
+    }
+    Some((surface, output_clip))
+}
+
 fn mark_layer_content(layers: &mut [Layer], bounds: Rect) {
     // Filter input extents do not describe the composited output. Propagate
     // through its enclosing layers only after cropping/filtering and clipping.
@@ -6244,6 +7106,26 @@ fn mark_layer_content(layers: &mut [Layer], bounds: Rect) {
     for layer in &mut layers[first..] {
         layer.has_content = true;
         include_paint_bounds(&mut layer.paint_bounds, bounds);
+    }
+}
+
+/// [`mark_layer_content`] for a draw inside a filter whose own extent
+/// (`inner`, in the filter's surface: the same device space) is known: the
+/// innermost filter layer still records the conservative `bounds` (its
+/// input extent does not bound its output), while the layers opened inside
+/// it (opacity groups) record `inner`, so popping one composites only what
+/// its content touched, not the whole surface (filter-effects
+/// `backdrop-filter-basic-blur-ref`: ~1000 opacity groups under one blur).
+fn mark_layer_content_inside_filter(layers: &mut [Layer], bounds: Rect, inner: Option<Rect>) {
+    let Some(inner) = inner else { return mark_layer_content(layers, bounds) };
+    #[cfg(test)]
+    if FULL_FILTER_PARENT_LAYER_BOUNDS.with(|full| full.get()) { return mark_layer_content(layers, bounds); }
+    let Some(first) = layers.iter().rposition(|layer| layer.blend_mode == 254) else {
+        return mark_layer_content(layers, bounds);
+    };
+    for (index, layer) in layers[first..].iter_mut().enumerate() {
+        layer.has_content = true;
+        include_paint_bounds(&mut layer.paint_bounds, if index == 0 { bounds } else { inner });
     }
 }
 
@@ -6406,24 +7288,227 @@ fn filter_region_for_alpha(
     }
 }
 
+/// The largest blur standard deviation a layer blur runs at, in device
+/// pixels: Skia's `kMaxSigma` (532), which Chrome's `blur()` and
+/// `drop-shadow()` clamp to. Wider blurs would cost reduced-resolution
+/// pixmaps of hundreds of millions of pixels (`blur(100000px)` hung the
+/// replay) for no visible difference past a few hundred pixels.
+const MAX_BLUR_SIGMA: f32 = 532.0;
+
 fn physical_filter_parameters(kind: u8, value: f32, dx: f32, dy: f32, scale: f32) -> (f32, f32, f32) {
     if kind == 0 || kind == 9 {
-        (value * scale, dx * scale, dy * scale)
+        ((value * scale).min(MAX_BLUR_SIGMA), dx * scale, dy * scale)
     } else {
         (value, dx, dy)
     }
 }
 
-fn filter_sampling_padding(filters: &[(u8, f32, f32, f32, Color)], scale: f32) -> Option<(f64, f64)> {
+/// Fills `pm` with the mean colour of its pixels inside `inner` (left, top,
+/// right, bottom), for a backdrop blur so wide that, with the mirrored
+/// backdrop as its input, it is uniform to within a level (WPT
+/// `backdrop-filter-blur-large-value`: `blur(100000px)` over red and green
+/// halves is `#808000`). Does nothing for an empty `inner`.
+fn fill_backdrop_with_inner_mean(pm: &mut Pixmap, inner: (i32, i32, i32, i32)) {
+    let (w, h) = (pm.width() as i32, pm.height() as i32);
+    let (x0, y0) = (inner.0.clamp(0, w), inner.1.clamp(0, h));
+    let (x1, y1) = (inner.2.clamp(0, w), inner.3.clamp(0, h));
+    if x1 <= x0 || y1 <= y0 { return; }
+    let pixels = pm.pixels_mut();
+    let mut sum = [0u64; 4];
+    for y in y0..y1 {
+        for x in x0..x1 {
+            let p = pixels[(y * w + x) as usize];
+            sum[0] += u64::from(p.red());
+            sum[1] += u64::from(p.green());
+            sum[2] += u64::from(p.blue());
+            sum[3] += u64::from(p.alpha());
+        }
+    }
+    let count = u64::from((x1 - x0) as u32) * u64::from((y1 - y0) as u32);
+    let mean = sum.map(|channel| ((channel + count / 2) / count) as u8);
+    let alpha = mean[3];
+    let Some(mean) = tiny_skia::PremultipliedColorU8::from_rgba(
+        mean[0].min(alpha), mean[1].min(alpha), mean[2].min(alpha), alpha) else { return; };
+    pixels.fill(mean);
+}
+
+/// Whether `filters` is one `blur()` whose device standard deviation is at
+/// least twice the element's larger bound, so three box passes over the
+/// mirrored backdrop (period twice the bound) attenuate any variation to
+/// under half a level: the result is the backdrop's mean colour.
+fn backdrop_blur_is_uniform(filters: &[(u8, f32, f32, f32, Color)], scale: f32, bounds: Rect) -> bool {
+    let [(0, sigma, _, _, _)] = filters else { return false; };
+    let sigma = sigma * scale;
+    let dim = bounds.w.max(bounds.h);
+    sigma.is_finite() && dim > 0.0 && sigma >= 2.0 * dim
+}
+
+/// The row-major homography of a projective-transform warp layer (filter
+/// kinds 10-12, one row each), as encoded by the display-list builder.
+/// The content bounds (kinds 13-14: left/top, right/bottom in the layer's
+/// own coordinates) are optional.
+fn projection_from_filters(filters: &[(u8, f32, f32, f32, Color)]) -> Option<([f32; 9], Option<Rect>)> {
+    let [(10, a, b, c, _), (11, d, e, f, _), (12, g, h, i, _), rest @ ..] = filters else { return None; };
+    let bounds = match rest {
+        [] => None,
+        [(13, left, top, _, _), (14, right, bottom, _, _)] =>
+            Some(Rect::new(*left, *top, right - left, bottom - top)),
+        _ => return None,
+    };
+    Some(([*a, *b, *c, *d, *e, *f, *g, *h, *i], bounds))
+}
+
+use super::transform_3d::{invert_3x3, multiply_3x3};
+
+/// css-transforms-2 §6: the projected plane's layer must hold the part of
+/// the element that can land on the surface, which need not be on the
+/// surface before projection. Returns the device-to-layer affine (scale,
+/// then offset) that fits that region (the surface's preimage, clipped to
+/// the content bounds) into a surface-sized layer, or `None` when the
+/// region already lies on the surface.
+fn projection_layer_frame(h: [f32; 9], bounds: Option<Rect>, ts: Transform, pw: u32, ph: u32) -> Option<Transform> {
+    let device = [ts.sx, ts.kx, ts.tx, ts.ky, ts.sy, ts.ty, 0.0, 0.0, 1.0];
+    let forward = multiply_3x3(&multiply_3x3(&device, &h), &invert_3x3(&device)?);
+    let inverse = invert_3x3(&forward)?;
+    let (width, height) = (pw as f32, ph as f32);
+    let preimage = super::transform_3d::map_rect_bounds(&inverse, Rect::new(0.0, 0.0, width, height));
+    // Only the part in front of the viewer has a preimage; an unbounded one
+    // (the horizon crosses the surface) needs the content bounds.
+    let bounded = [(0.0, 0.0), (width, 0.0), (width, height), (0.0, height)].iter()
+        .all(|&point| super::transform_3d::map_point(&inverse, point).is_some());
+    let content = bounds.map(|rect| crate::types::transformed_rect(rect, ts));
+    let needed = match (preimage.filter(|_| bounded), content) {
+        (Some(a), Some(b)) => {
+            let (left, top) = (a.x.max(b.x), a.y.max(b.y));
+            Rect::new(left, top, a.right().min(b.right()) - left, a.bottom().min(b.bottom()) - top)
+        }
+        (Some(a), None) => a,
+        (None, Some(b)) => b,
+        (None, None) => return None,
+    };
+    if !(needed.w > 0.0 && needed.h > 0.0) || ![needed.x, needed.y, needed.w, needed.h].iter().all(|v| v.is_finite()) {
+        return None;
+    }
+    if needed.x >= -0.5 && needed.y >= -0.5 && needed.right() <= width + 0.5 && needed.bottom() <= height + 0.5 {
+        return None;
+    }
+    // Downscale only as far as needed, and not below 1/16.
+    let scale = (width / needed.w).min(height / needed.h).clamp(1.0 / 16.0, 1.0);
+    let (left, top) = (needed.x.floor(), needed.y.floor());
+    Some(Transform::from_row(scale, 0.0, 0.0, scale, -left * scale, -top * scale))
+}
+
+/// Warps a device-space layer through a builder-space homography `h` under
+/// the device transform `ts` (css-transforms-2 §6 3D rendering of one plane):
+/// each output pixel centre maps back into the layer and samples it
+/// bilinearly in premultiplied space. Points at or behind the viewer's plane
+/// (w ≤ 0) stay empty. Returns the output and its device offset.
+fn warp_layer_projective(
+    source: &Pixmap,
+    content: tiny_skia::IntRect,
+    h: [f32; 9],
+    ts: Transform,
+    layer_frame: Option<Transform>,
+) -> Option<(Pixmap, i32, i32)> {
+    let device = [ts.sx, ts.kx, ts.tx, ts.ky, ts.sy, ts.ty, 0.0, 0.0, 1.0];
+    let device_inverse = invert_3x3(&device)?;
+    let mut forward = multiply_3x3(&multiply_3x3(&device, &h), &device_inverse);
+    // Layer pixels map back to device space before the projection.
+    if let Some(frame) = layer_frame {
+        let frame = [frame.sx, frame.kx, frame.tx, frame.ky, frame.sy, frame.ty, 0.0, 0.0, 1.0];
+        forward = multiply_3x3(&forward, &invert_3x3(&frame)?);
+    }
+    let inverse = invert_3x3(&forward)?;
+    let (width, height) = (source.width() as f32, source.height() as f32);
+    let corners = [
+        (content.left() as f32, content.top() as f32),
+        (content.right() as f32, content.top() as f32),
+        (content.right() as f32, content.bottom() as f32),
+        (content.left() as f32, content.bottom() as f32),
+    ];
+    let mut bounds = (f32::INFINITY, f32::INFINITY, f32::NEG_INFINITY, f32::NEG_INFINITY);
+    let mut bounded = true;
+    for (x, y) in corners {
+        let w = forward[6] * x + forward[7] * y + forward[8];
+        if w <= 1e-6 {
+            bounded = false;
+            break;
+        }
+        let px = (forward[0] * x + forward[1] * y + forward[2]) / w;
+        let py = (forward[3] * x + forward[4] * y + forward[5]) / w;
+        bounds = (bounds.0.min(px), bounds.1.min(py), bounds.2.max(px), bounds.3.max(py));
+    }
+    if !bounded {
+        bounds = (0.0, 0.0, width, height);
+    }
+    let left = bounds.0.floor().clamp(0.0, width) as i32;
+    let top = bounds.1.floor().clamp(0.0, height) as i32;
+    let right = bounds.2.ceil().clamp(0.0, width) as i32;
+    let bottom = bounds.3.ceil().clamp(0.0, height) as i32;
+    if right <= left || bottom <= top {
+        return None;
+    }
+    let mut output = Pixmap::new((right - left) as u32, (bottom - top) as u32)?;
+    let stride = source.width() as usize;
+    let data = source.data();
+    let (src_w, src_h) = (source.width() as i32, source.height() as i32);
+    let texel = |x: i32, y: i32| -> [f32; 4] {
+        if x < 0 || y < 0 || x >= src_w || y >= src_h {
+            return [0.0; 4];
+        }
+        let index = (y as usize * stride + x as usize) * 4;
+        [data[index] as f32, data[index + 1] as f32, data[index + 2] as f32, data[index + 3] as f32]
+    };
+    let out_width = output.width() as usize;
+    let out = output.data_mut();
+    for y in top..bottom {
+        for x in left..right {
+            let (px, py) = (x as f32 + 0.5, y as f32 + 0.5);
+            let w = inverse[6] * px + inverse[7] * py + inverse[8];
+            if w <= 1e-6 {
+                continue;
+            }
+            let sx = (inverse[0] * px + inverse[1] * py + inverse[2]) / w - 0.5;
+            let sy = (inverse[3] * px + inverse[4] * py + inverse[5]) / w - 0.5;
+            if !(sx > -1.0 && sy > -1.0 && sx < width && sy < height) {
+                continue;
+            }
+            let (x0, y0) = (sx.floor() as i32, sy.floor() as i32);
+            let (fx, fy) = (sx - x0 as f32, sy - y0 as f32);
+            let (p00, p10, p01, p11) = (texel(x0, y0), texel(x0 + 1, y0), texel(x0, y0 + 1),
+                texel(x0 + 1, y0 + 1));
+            let index = ((y - top) as usize * out_width + (x - left) as usize) * 4;
+            for channel in 0..4 {
+                let top_mix = p00[channel] + (p10[channel] - p00[channel]) * fx;
+                let bottom_mix = p01[channel] + (p11[channel] - p01[channel]) * fx;
+                out[index + channel] = (top_mix + (bottom_mix - top_mix) * fy).round()
+                    .clamp(0.0, 255.0) as u8;
+            }
+            // Keep the premultiplied invariant after rounding.
+            for channel in 0..3 {
+                out[index + channel] = out[index + channel].min(out[index + 3]);
+            }
+        }
+    }
+    Some((output, left, top))
+}
+
+pub(super) fn filter_sampling_padding(filters: &[(u8, f32, f32, f32, Color)], scale: f32) -> Option<(f64, f64)> {
     if !scale.is_finite() || scale <= 0.0 { return None; }
     let (mut pad_x, mut pad_y) = (0.0_f64, 0.0_f64);
     for &(kind, value, dx, dy, _) in filters {
+        // Before the sigma clamp: `NaN.min(MAX_BLUR_SIGMA)` would pass as finite.
+        if !value.is_finite() || !dx.is_finite() || !dy.is_finite() { return None; }
         let (value, dx, dy) = physical_filter_parameters(kind, value, dx, dy, scale);
         if kind > 9 || !value.is_finite() || !dx.is_finite() || !dy.is_finite() {
             return None;
         }
         if kind == 0 || kind == 9 {
-            let spread = f64::from(webcanvas::canvas::blur_support(value)?);
+            let spread = f64::from(if kind == 0 {
+                webcanvas::canvas::blur_reduced_support(value)?
+            } else {
+                webcanvas::canvas::blur_support(value)?
+            });
             pad_x += spread;
             pad_y += spread;
             if kind == 9 {
@@ -6435,11 +7520,115 @@ fn filter_sampling_padding(filters: &[(u8, f32, f32, f32, Color)], scale: f32) -
     Some((pad_x, pad_y))
 }
 
-fn apply_layer_filters(pm: &mut Pixmap, filters: &[(u8, f32, f32, f32, Color)], scale: f32) {
+/// Fills the pixels of `pm` outside `inner` (left, top, right, bottom in
+/// `pm`'s pixels) by mirroring the pixels inside it, as a mirror tile mode
+/// does (the edge pixel repeats once at the fold). An empty or full `inner`
+/// leaves `pm` unchanged.
+fn mirror_backdrop_outside(pm: &mut Pixmap, inner: (i32, i32, i32, i32)) {
+    let (w, h) = (pm.width() as i32, pm.height() as i32);
+    let (x0, y0) = (inner.0.clamp(0, w), inner.1.clamp(0, h));
+    let (x1, y1) = (inner.2.clamp(0, w), inner.3.clamp(0, h));
+    if x1 <= x0 || y1 <= y0 || (x0 == 0 && y0 == 0 && x1 == w && y1 == h) { return; }
+    let mirror = |v: i32, start: i32, end: i32| {
+        let size = end - start;
+        let t = (v - start).rem_euclid(2 * size);
+        start + if t < size { t } else { 2 * size - 1 - t }
+    };
+    let pixels = pm.pixels_mut();
+    for y in 0..h {
+        let sy = mirror(y, y0, y1);
+        for x in 0..w {
+            if (x0..x1).contains(&x) && (y0..y1).contains(&y) { continue; }
+            let sx = mirror(x, x0, x1);
+            pixels[(y * w + x) as usize] = pixels[(sy * w + sx) as usize];
+        }
+    }
+}
+
+/// filter-effects-2 §2.1 for a rotated or skewed box: the mirror edge is the
+/// element's transformed border box, so the backdrop is resampled into the
+/// element's own space (one pixel per device pixel along each axis), where
+/// that edge is the axis-aligned rectangle `mirror_backdrop_outside` takes,
+/// filtered there (an isotropic blur commutes with a rotation) and mapped
+/// back. `backdrop` is the device region at `offset`; the result has its
+/// size and position. A box too large for a local raster filters in place.
+fn filter_rotated_backdrop(
+    backdrop: Pixmap, ts: Transform, rect: Rect, filters: &[(u8, f32, f32, f32, Color)], scale: f32,
+    margin: f32, offset: (i32, i32), origin: (i32, i32),
+) -> Pixmap {
+    const MAX_LOCAL_PIXELS: f32 = 4096.0 * 4096.0;
+    let in_place = |backdrop: Pixmap| match apply_completed_layer_filters_at(backdrop, filters, scale, true, origin) {
+        CompletedFilterOutput::Owned(pm) => pm,
+        CompletedFilterOutput::Shared(pm) => (*pm).clone(),
+    };
+    let (sx_len, sy_len) = (ts.sx.hypot(ts.ky), ts.kx.hypot(ts.sy));
+    let (lw, lh) = ((rect.w * sx_len).ceil().max(1.0), (rect.h * sy_len).ceil().max(1.0));
+    let m = margin.max(0.0).ceil().min(4096.0);
+    let (full_w, full_h) = (lw + 2.0 * m, lh + 2.0 * m);
+    if !(full_w * full_h).is_finite() || full_w * full_h > MAX_LOCAL_PIXELS {
+        return in_place(backdrop);
+    }
+    let Some(mut local) = Pixmap::new(full_w as u32, full_h as u32) else { return in_place(backdrop); };
+    // Local pixel -> device pixel; its inverse samples the backdrop.
+    let to_device = ts.pre_translate(rect.x, rect.y).pre_scale(rect.w / lw, rect.h / lh).pre_translate(-m, -m);
+    let Some(to_local) = to_device.checked_invert() else { return in_place(backdrop); };
+    let mut paint = tiny_skia::PixmapPaint::default();
+    paint.quality = tiny_skia::FilterQuality::Bilinear;
+    local.draw_pixmap(0, 0, backdrop.as_ref(), &paint,
+        to_local.pre_translate(offset.0 as f32, offset.1 as f32), None);
+    let inner = (m as i32, m as i32, (m + lw) as i32, (m + lh) as i32);
+    mirror_backdrop_outside(&mut local, inner);
+    let filtered = if backdrop_blur_is_uniform(filters, scale, Rect::new(0.0, 0.0, lw, lh)) {
+        fill_backdrop_with_inner_mean(&mut local, inner);
+        CompletedFilterOutput::Owned(local)
+    } else {
+        apply_completed_layer_filters_at(local, filters, scale, true, origin)
+    };
+    let Some(mut output) = Pixmap::new(backdrop.width(), backdrop.height()) else { return in_place(backdrop); };
+    output.draw_pixmap(0, 0, filtered.pixmap().as_ref(), &paint,
+        to_device.post_translate(-(offset.0 as f32), -(offset.1 as f32)), None);
+    output
+}
+
+pub(crate) fn apply_layer_filters(pm: &mut Pixmap, filters: &[(u8, f32, f32, f32, Color)], scale: f32) {
+    apply_layer_filters_at(pm, filters, scale, (0, 0));
+}
+
+/// `origin` is the device position of `pm`'s first pixel; wide blurs
+/// downsample on that global grid.
+/// A filter chain with `url()` references (kind 20, an id registered by
+/// `svg::paint::register_css_filter_reference`), applied in order over the
+/// whole layer. Kinds 21/22 carry the element's border box in the
+/// coordinates `ts` maps to the layer; CSS filter functions run as usual.
+pub(crate) fn apply_reference_filter_chain(
+    pm: &mut Pixmap, filters: &[(u8, f32, f32, f32, Color)], ts: Transform, scale: f32, origin: (i32, i32),
+) {
+    let mut border_box = Rect::new(0.0, 0.0, 0.0, 0.0);
+    let mut own_size = None;
+    let mut tainted = false;
+    for filter in filters {
+        match filter.0 {
+            21 => { border_box.x = filter.1; border_box.y = filter.2; }
+            22 => { border_box.w = filter.1; border_box.h = filter.2; }
+            24 => own_size = Some((filter.1, filter.2)),
+            // A `currentcolor` drop-shadow taints everything after it.
+            23 => tainted = true,
+            20 => {
+                crate::svg::paint::apply_css_filter_reference(pm, filter.1 as u32, border_box, own_size, ts, tainted);
+            }
+            0..=9 => apply_layer_filters_at(pm, std::slice::from_ref(filter), scale, origin),
+            _ => {}
+        }
+    }
+}
+
+fn apply_layer_filters_at(pm: &mut Pixmap, filters: &[(u8, f32, f32, f32, Color)], scale: f32, origin: (i32, i32)) {
     for &(kind, value, dx, dy, color) in filters {
         let (value, dx, dy) = physical_filter_parameters(kind, value, dx, dy, scale);
         if kind == 9 {
             crate::canvas::effects::drop_shadow(pm, dx, dy, value, color);
+        } else if kind == 0 {
+            crate::canvas::blur_pixmap_reduced(pm, value, origin);
         } else {
             apply_pixel_filter(pm, kind, value);
         }
@@ -6451,6 +7640,7 @@ struct CompletedFilterEntry {
     output: Arc<Pixmap>,
     filters: Vec<(u8, f32, f32, f32, Color)>,
     scale: f32,
+    phase: (i32, i32),
     bytes: usize,
 }
 
@@ -6461,17 +7651,19 @@ struct CompletedFilterCache {
 }
 
 impl CompletedFilterCache {
-    const MAX_BYTES: usize = 8 * 1024 * 1024;
-    const MAX_ENTRIES: usize = 2;
+    // A page's wide blurs (several filtered layers per frame, a few MiB each
+    // at the reduced blur's padding) stay resident across frames.
+    const MAX_BYTES: usize = 64 * 1024 * 1024;
+    const MAX_ENTRIES: usize = 16;
 
     fn entry_bytes(input_bytes: usize, operations: usize) -> Option<usize> {
         input_bytes.checked_mul(2)?.checked_add(operations.checked_mul(
             std::mem::size_of::<(u8, f32, f32, f32, Color)>())?)
     }
 
-    fn get(&mut self, input: &Pixmap, filters: &[(u8, f32, f32, f32, Color)], scale: f32) -> Option<Arc<Pixmap>> {
+    fn get(&mut self, input: &Pixmap, filters: &[(u8, f32, f32, f32, Color)], scale: f32, phase: (i32, i32)) -> Option<Arc<Pixmap>> {
         let index = self.entries.iter().position(|entry|
-            entry.scale.to_bits() == scale.to_bits() && entry.filters.len() == filters.len()
+            entry.scale.to_bits() == scale.to_bits() && entry.phase == phase && entry.filters.len() == filters.len()
                 && entry.filters.iter().zip(filters).all(|(a, b)| a.0 == b.0
                     && a.1.to_bits() == b.1.to_bits() && a.2.to_bits() == b.2.to_bits()
                     && a.3.to_bits() == b.3.to_bits() && a.4 == b.4)
@@ -6483,7 +7675,7 @@ impl CompletedFilterCache {
         Some(output)
     }
 
-    fn insert(&mut self, input: Vec<u8>, output: Arc<Pixmap>, filters: &[(u8, f32, f32, f32, Color)], scale: f32) {
+    fn insert(&mut self, input: Vec<u8>, output: Arc<Pixmap>, filters: &[(u8, f32, f32, f32, Color)], scale: f32, phase: (i32, i32)) {
         let Some(bytes) = Self::entry_bytes(input.len(), filters.len()) else { return; };
         if bytes > Self::MAX_BYTES { return; }
         while self.entries.len() >= Self::MAX_ENTRIES || self.bytes > Self::MAX_BYTES - bytes {
@@ -6491,7 +7683,7 @@ impl CompletedFilterCache {
             self.bytes -= old.bytes;
         }
         self.bytes += bytes;
-        self.entries.push(CompletedFilterEntry { input, output, filters: filters.to_vec(), scale, bytes });
+        self.entries.push(CompletedFilterEntry { input, output, filters: filters.to_vec(), scale, phase, bytes });
     }
 }
 
@@ -6526,13 +7718,33 @@ impl CompletedFilterOutput {
 
 // Input has already been rasterized and canonically cropped. Ancestor clips
 // and damage remain output-only and are applied by the existing compositor.
-fn apply_completed_layer_filters(mut pm: Pixmap, filters: &[(u8, f32, f32, f32, Color)], scale: f32, cropped: bool) -> CompletedFilterOutput {
+/// Filter-chain executions and exact-input cache hits on this thread.
+#[cfg(test)]
+pub(crate) fn completed_filter_work() -> [u64; 2] {
+    COMPLETED_FILTER_WORK.with(|work| work.get())
+}
+
+#[cfg(test)]
+fn apply_completed_layer_filters(pm: Pixmap, filters: &[(u8, f32, f32, f32, Color)], scale: f32, cropped: bool) -> CompletedFilterOutput {
+    apply_completed_layer_filters_at(pm, filters, scale, cropped, (0, 0))
+}
+
+fn apply_completed_layer_filters_at(
+    mut pm: Pixmap, filters: &[(u8, f32, f32, f32, Color)], scale: f32, cropped: bool, origin: (i32, i32),
+) -> CompletedFilterOutput {
+    // Wide blurs depend on the origin's position within the coarsest (16 px)
+    // downsampling grid; every other filter is translation invariant.
+    let phase = if filters.iter().any(|&(kind, value, ..)| kind == 0 && value * scale >= 16.0) {
+        (origin.0.rem_euclid(16), origin.1.rem_euclid(16))
+    } else {
+        (0, 0)
+    };
     let admitted = cropped && !filters.is_empty() && scale.is_finite() && scale > 0.0
         && CompletedFilterCache::entry_bytes(pm.data().len(), filters.len())
             .is_some_and(|bytes| bytes <= CompletedFilterCache::MAX_BYTES);
     #[cfg(test)]
     let admitted = admitted && !DISABLE_COMPLETED_FILTER_CACHE.with(|disabled| disabled.get());
-    if admitted && let Some(output) = COMPLETED_FILTER_CACHE.with(|cache| cache.borrow_mut().get(&pm, filters, scale)) {
+    if admitted && let Some(output) = COMPLETED_FILTER_CACHE.with(|cache| cache.borrow_mut().get(&pm, filters, scale, phase)) {
         #[cfg(test)]
         COMPLETED_FILTER_WORK.with(|work| { let mut counts = work.get(); counts[1] += 1; work.set(counts); });
         return CompletedFilterOutput::Shared(output);
@@ -6540,7 +7752,7 @@ fn apply_completed_layer_filters(mut pm: Pixmap, filters: &[(u8, f32, f32, f32, 
     let input = admitted.then(|| pm.data().to_vec());
     #[cfg(test)]
     COMPLETED_FILTER_WORK.with(|work| { let mut counts = work.get(); counts[0] += 1; work.set(counts); });
-    apply_layer_filters(&mut pm, filters, scale);
+    apply_layer_filters_at(&mut pm, filters, scale, origin);
     if let Some(input) = input {
         #[cfg(test)]
         COMPLETED_FILTER_BYTES.with(|work| {
@@ -6550,7 +7762,7 @@ fn apply_completed_layer_filters(mut pm: Pixmap, filters: &[(u8, f32, f32, f32, 
             work.set(counts);
         });
         let output = Arc::new(pm);
-        COMPLETED_FILTER_CACHE.with(|cache| cache.borrow_mut().insert(input, output.clone(), filters, scale));
+        COMPLETED_FILTER_CACHE.with(|cache| cache.borrow_mut().insert(input, output.clone(), filters, scale, phase));
         return CompletedFilterOutput::Shared(output);
     }
     CompletedFilterOutput::Owned(pm)
@@ -6649,34 +7861,35 @@ fn completed_filter_cache_eviction_budget_dimensions_and_oversize() {
     let mut cache = CompletedFilterCache::default();
     let small = Pixmap::new(8, 8).unwrap();
     let other_dimensions = Pixmap::new(16, 4).unwrap();
-    cache.insert(small.data().to_vec(), Arc::new(small.clone()), &filters, 1.0);
-    assert!(cache.get(&other_dimensions, &filters, 1.0).is_none());
-    cache.insert(small.data().to_vec(), Arc::new(small.clone()), &filters, 2.0);
-    assert!(cache.get(&small, &filters, 1.0).is_some());
-    cache.insert(small.data().to_vec(), Arc::new(small.clone()), &filters, 3.0);
-    assert!(cache.get(&small, &filters, 2.0).is_none());
-    assert_eq!(cache.entries.len(), 2);
+    let insert = |cache: &mut CompletedFilterCache, pixmap: &Pixmap, scale: f32|
+        cache.insert(pixmap.data().to_vec(), Arc::new(pixmap.clone()), &filters, scale, (0, 0));
+    insert(&mut cache, &small, 1.0);
+    assert!(cache.get(&other_dimensions, &filters, 1.0, (0, 0)).is_none());
+    assert!(cache.get(&small, &filters, 1.0, (1, 0)).is_none(), "the grid phase is part of the key");
+    for index in 1..CompletedFilterCache::MAX_ENTRIES {
+        insert(&mut cache, &small, 1.0 + index as f32);
+    }
+    assert!(cache.get(&small, &filters, 1.0, (0, 0)).is_some(), "a hit refreshes the oldest entry");
+    insert(&mut cache, &small, 100.0);
+    assert_eq!(cache.entries.len(), CompletedFilterCache::MAX_ENTRIES);
+    assert!(cache.get(&small, &filters, 2.0, (0, 0)).is_none(), "entry-limit eviction removes the least recent");
+    assert!(cache.get(&small, &filters, 1.0, (0, 0)).is_some());
     assert_eq!(cache.bytes, cache.entries.iter().map(|entry| entry.bytes).sum::<usize>());
-    let large = Pixmap::new(1024, 768).unwrap();
-    let small_bytes = CompletedFilterCache::entry_bytes(small.data().len(), filters.len()).unwrap();
+    // Two large entries exceed the byte budget; one fits beside the small ones.
+    let large_rows = CompletedFilterCache::MAX_BYTES * 3 / 8 / (1024 * 4);
+    let large = Pixmap::new(1024, large_rows as u32).unwrap();
     let large_bytes = CompletedFilterCache::entry_bytes(large.data().len(), filters.len()).unwrap();
-    cache.insert(large.data().to_vec(), Arc::new(large.clone()), &filters, 1.0);
-    assert_eq!(cache.entries.len(), 2, "one large and the newer tiny entry fit");
-    assert!(cache.get(&small, &filters, 1.0).is_none(), "entry-limit eviction removes the oldest tiny entry");
-    assert_eq!(cache.entries[0].scale, 3.0);
-    assert_eq!(cache.entries[0].output.width(), small.width());
-    assert_eq!(cache.bytes, small_bytes + large_bytes);
-    assert!(cache.bytes <= CompletedFilterCache::MAX_BYTES);
     assert!(large_bytes * 2 > CompletedFilterCache::MAX_BYTES);
-    cache.insert(large.data().to_vec(), Arc::new(large.clone()), &filters, 2.0);
-    assert_eq!(cache.entries.len(), 1, "two large entries exceed the byte budget");
-    assert!(cache.get(&small, &filters, 3.0).is_none());
-    assert!(cache.get(&large, &filters, 1.0).is_none());
-    assert!(cache.get(&large, &filters, 2.0).is_some());
-    assert_eq!(cache.bytes, large_bytes);
+    insert(&mut cache, &large, 1.0);
+    assert!(cache.get(&large, &filters, 1.0, (0, 0)).is_some());
+    assert!(cache.bytes <= CompletedFilterCache::MAX_BYTES);
+    insert(&mut cache, &large, 2.0);
+    assert!(cache.get(&large, &filters, 1.0, (0, 0)).is_none(), "the byte budget evicts the older large entry");
+    assert!(cache.get(&large, &filters, 2.0, (0, 0)).is_some());
     assert_eq!(cache.bytes, cache.entries.iter().map(|entry| entry.bytes).sum::<usize>());
     assert!(cache.bytes <= CompletedFilterCache::MAX_BYTES);
-    let oversized = Pixmap::new(1024, 1024).unwrap();
+    let oversized_rows = CompletedFilterCache::MAX_BYTES / 2 / (1024 * 4) + 1;
+    let oversized = Pixmap::new(1024, oversized_rows as u32).unwrap();
     COMPLETED_FILTER_CACHE.with(|cache| *cache.borrow_mut() = CompletedFilterCache::default());
     COMPLETED_FILTER_WORK.with(|work| work.set([0, 0]));
     assert!(matches!(apply_completed_layer_filters(oversized, &filters, 1.0, true), CompletedFilterOutput::Owned(_)));
@@ -6741,6 +7954,7 @@ fn completed_filter_cache_scroll_phase_and_backdrop_remain_canonical() {
         assert_eq!(COMPLETED_FILTER_WORK.with(|work| work.get()), [4, 2]);
     }
     let backdrop = [PaintCmd::BackdropFilter {
+        source_depth: 0,
         rect: Rect::new(8.0, 7.0, 30.0, 26.0), radii: [3.0; 4], radii_y: [3.0; 4],
         filters: vec![(0, 2.0, 0.0, 0.0, Color::BLACK)],
     }];
@@ -6851,6 +8065,7 @@ fn benchmark_completed_filter_cache_alternating_workloads() {
 #[test]
 fn completed_filter_cache_backdrop_same_size_pixel_changes_miss() {
     let commands = [PaintCmd::BackdropFilter {
+        source_depth: 0,
         rect: Rect::new(8.0, 7.0, 30.0, 26.0), radii: [3.0; 4], radii_y: [3.0; 4],
         filters: vec![(0, 2.0, 0.0, 0.0, Color::BLACK), (1, 0.8, 0.0, 0.0, Color::BLACK)],
     }];
@@ -6891,7 +8106,7 @@ fn completed_filter_cache_backdrop_phase_dpr_nested_layers_and_output_clip_parit
                         commands.extend([
                             PaintCmd::FillRect { rect: Rect::new(0.0, 0.0, 68.0, 56.0), color: Color::rgb(80, 120, 190), radius: [0.0; 4], radius_y: [0.0; 4] },
                             PaintCmd::FillRect { rect: Rect::new(17.25, 16.5, 18.0, 11.0), color: Color::rgba(180, 50, 90, 190), radius: [2.0; 4], radius_y: [2.0; 4] },
-                            PaintCmd::BackdropFilter { rect: Rect::new(9.25, 7.5, 37.0, 31.0),
+                            PaintCmd::BackdropFilter { source_depth: 0, rect: Rect::new(9.25, 7.5, 37.0, 31.0),
                                 radii: [if rounded { 5.0 } else { 0.0 }; 4],
                                 radii_y: [if rounded { 3.0 } else { 0.0 }; 4],
                                 filters: vec![(0, 2.0, 0.0, 0.0, Color::BLACK), (2, 1.1, 0.0, 0.0, Color::BLACK)] },
@@ -6967,7 +8182,7 @@ fn composite_opacity_pixels(
         anti_alias: false,
         ..Paint::default()
     };
-    target.fill_rect(region.to_rect(), &paint, Transform::identity(), None);
+    target.guarded_fill_rect(region.to_rect(), &paint, Transform::identity(), None);
 }
 
 // A hit may skip only a closed interval with no destination-dependent effects.
@@ -7495,7 +8710,7 @@ mod retained_opacity_raster_tests {
                 draw.clone(), PaintCmd::PopFilter],
             vec![PaintCmd::PushBlendMode { mode: 1 }, draw.clone(), PaintCmd::PopBlendMode],
             vec![PaintCmd::PushMaskGroup { layers: Vec::new() }, draw.clone(), PaintCmd::PopMask],
-            vec![draw.clone(), PaintCmd::BackdropFilter { rect: Rect::new(8.0, 8.0, 20.0, 20.0),
+            vec![draw.clone(), PaintCmd::BackdropFilter { source_depth: 0, rect: Rect::new(8.0, 8.0, 20.0, 20.0),
                 radii: [0.0; 4], radii_y: [0.0; 4],
                 filters: vec![(0, 1.0, 0.0, 0.0, Color::BLACK)] }],
         ];
@@ -7576,7 +8791,7 @@ fn composite_filter_damage(
         anti_alias: false,
         ..Paint::default()
     };
-    target.fill_rect(region.to_rect(), &paint, Transform::identity(), clip);
+    target.guarded_fill_rect(region.to_rect(), &paint, Transform::identity(), clip);
 }
 
 #[test]
@@ -7665,6 +8880,43 @@ fn filter_parent_bounds_remove_full_opacity_composites_and_pool_clears() {
     assert_eq!(actual.data(), reference.data());
     assert_eq!((actual_pixels, actual_clears), (96, 48));
     assert_eq!((reference_pixels, reference_clears), (6144, 3072));
+}
+
+/// Opacity groups nested inside a filter composite only what their content
+/// touched, not the whole surface: filter-effects
+/// `backdrop-filter-basic-blur-ref` holds ~1000 of them (mirrored, clipped
+/// copies) under one `blur()`, and each used to composite the full 674×674
+/// tile (minutes per frame in a debug build). The pixels match the
+/// full-surface reference.
+#[test]
+fn opacity_groups_inside_a_filter_composite_only_their_content() {
+    let mut commands = vec![PaintCmd::PushFilter { filters: vec![(0, 2.0, 0.0, 0.0, Color::BLACK)] }];
+    for index in 0..40 {
+        let (x, y) = (4.0 + (index % 8) as f32 * 30.0, 4.0 + (index / 8) as f32 * 30.0);
+        commands.extend([
+            PaintCmd::PushTransform { node_id: 0, transform: [-1.0, 0.0, 0.0, 1.0, 2.0 * x + 20.0, 0.0] },
+            PaintCmd::PushClip { rect: Rect::new(x, y, 20.0, 20.0), radius: [0.0; 4], radius_y: [0.0; 4] },
+            PaintCmd::PushOpacity { alpha: 0.6 },
+            PaintCmd::FillRect { rect: Rect::new(x, y, 20.0, 12.0),
+                color: Color::rgba(20, 40, 220, 255), radius: [0.0; 4], radius_y: [0.0; 4] },
+            PaintCmd::PopOpacity, PaintCmd::PopClip, PaintCmd::PopTransform,
+        ]);
+    }
+    commands.push(PaintCmd::PopFilter);
+    let render = |full| {
+        let _reference = FilterParentBoundsReference::new(full);
+        OPACITY_COMPOSITE_PIXELS.with(|count| count.set(0));
+        let mut pixels = Pixmap::new(256, 192).unwrap();
+        pixels.fill(tiny_skia::Color::WHITE);
+        replay_commands_inner(&commands, &mut pixels, 1.0, None, 0.0, 0.0, None, None, None);
+        (pixels, OPACITY_COMPOSITE_PIXELS.with(|count| count.get()))
+    };
+    let (reference, reference_pixels) = render(true);
+    let (actual, actual_pixels) = render(false);
+    assert_eq!(actual.data(), reference.data());
+    assert_eq!(reference_pixels, 40 * 256 * 192);
+    // Each group composites at most its clipped box plus a 1px margin.
+    assert!(actual_pixels <= 40 * 22 * 22, "{actual_pixels} composited pixels");
 }
 
 #[test]
@@ -8530,6 +9782,38 @@ fn damage_surface_matches_viewport_replay_with_opacity_and_fixed_content() {
     }
 }
 
+/// Paint the vertical text in the visible portion of the control only. The
+/// outer native clip still applies when the control is rotated or masked.
+#[inline(never)]
+fn paint_vertical_control_ink(
+    target: &mut Pixmap,
+    fonts: &mut FontSystem,
+    glyphs: &mut SwashCache,
+    commands: &[PaintCmd],
+    scale: f32,
+    rect: Rect,
+    content_scroll: (f32, f32),
+    opacity: f32,
+    clip: Option<&tiny_skia::Mask>,
+) {
+    let edge = |value: f32, limit: u32| (value * scale).round().clamp(0.0, limit as f32) as u32;
+    let left = edge(rect.x, target.width());
+    let right = edge(rect.right(), target.width());
+    let top = edge(rect.y, target.height());
+    let bottom = edge(rect.bottom(), target.height());
+    if opacity <= 0.0 || left >= right || top >= bottom { return; }
+    let Some(mut layer) = Pixmap::new(right - left, bottom - top) else { return; };
+    let origin_x = (rect.x * scale).round() / scale;
+    let origin_y = (rect.y * scale).round() / scale;
+    replay_commands_on_surface(commands, &mut layer, scale, Some((fonts, glyphs)),
+        left as f32 / scale - origin_x + content_scroll.0,
+        top as f32 / scale - origin_y + content_scroll.1,
+        None, None, None);
+    target.draw_pixmap(left as i32, top as i32, layer.as_ref(),
+        &tiny_skia::PixmapPaint { opacity, ..tiny_skia::PixmapPaint::default() },
+        Transform::identity(), clip);
+}
+
 pub(crate) fn replay_commands_on_surface(
     commands: &[PaintCmd],
     pixmap: &mut Pixmap,
@@ -8541,12 +9825,22 @@ pub(crate) fn replay_commands_on_surface(
     dirty_clip: Option<Rect>,
     transform_overrides: Option<&HashMap<u32, [f32; 6]>>,
 ) {
+    // No authored callbacks/font-resource replacement occurs in this exclusive
+    // replay phase. Direct text/control entry points authenticate independently.
+    let _shaping_pass = text_ctx.as_ref().map(|(fonts, _)|
+        crate::layout::inline_layout::begin_inline_shaping_pass(fonts));
     // Start with scale + scroll translation. Display list is in document
     // coordinates; the scroll offset maps to screen coordinates.
     let mut ts = Transform::from_scale(scale, scale).pre_translate(-scroll_x, -scroll_y);
+    // Device position of this surface's first pixel on the page.
+    let device_origin = ((scroll_x * scale).round() as i32, (scroll_y * scale).round() as i32);
     let mut fixed_stack: Vec<(Transform, f32, f32, i32)> = Vec::new();
     let (mut active_scroll_x, mut active_scroll_y) = (scroll_x, scroll_y);
     let mut transform_stack: Vec<Transform> = Vec::new();
+    // Document offset of the enclosing sticky patch frames, parallel to
+    // `transform_stack`; sampled animation matrices are in document space.
+    let mut sticky_frame_stack: Vec<(f32, f32)> = Vec::new();
+    let mut sticky_frame = (0.0f32, 0.0f32);
     // Commands outlive this stack; filter operations are never mutated on replay.
     #[cfg(not(test))]
     let mut filter_stack: Vec<&[(u8, f32, f32, f32, Color)]> = Vec::new();
@@ -8567,6 +9861,9 @@ pub(crate) fn replay_commands_on_surface(
         .into_iter()
         .collect();
     let mut filter_clip_depths = Vec::new();
+    // Parallel to `filter_stack`: a projection layer's saved device transform
+    // and device-to-layer frame.
+    let mut projection_frames: Vec<Option<(Transform, Transform)>> = Vec::new();
     let mut layer_stack: Vec<Layer> = Vec::new();
     let mut opacity_surface_pool: Vec<(Pixmap, Option<tiny_skia::IntRect>)> = Vec::new();
     let mut blend_surface_pool: Vec<(Pixmap, Option<tiny_skia::IntRect>)> = Vec::new();
@@ -8652,7 +9949,14 @@ pub(crate) fn replay_commands_on_surface(
     let reuse_command_bounds = true;
 
     let mut command_iter = commands.iter().enumerate();
+    // Retained pixels a crossing draw must put back. Restored at the top of
+    // the next iteration (and after the loop) so no `continue` can skip it;
+    // draws never push/pop layers, so the target is still the current top.
+    let mut pending_crossing_restore: Option<CrossingDamageRestore> = None;
     while let Some((command_index, cmd)) = command_iter.next() {
+        if let Some(saved) = pending_crossing_restore.take() {
+            saved.restore(layer_stack.last_mut().map(|l| &mut l.pixmap).unwrap_or(pixmap));
+        }
         match cmd {
             PaintCmd::BeginFixedPosition => {
                 fixed_stack.push((ts, active_scroll_x, active_scroll_y, transform_depth));
@@ -8773,7 +10077,7 @@ pub(crate) fn replay_commands_on_surface(
         // returning `None` from `cmd_y_range`, preserving layer/clip balance.
         let tight_text_bounds = filter_stack.is_empty() && text_stroke_stack.is_empty() && matches!(cmd,
             PaintCmd::Text { decoration, .. }
-                if !decoration.underline && !decoration.overline && !decoration.strikethrough);
+                if !decoration.has_lines());
         #[cfg(test)]
         let tight_text_bounds = tight_text_bounds && !FULL_TEXT_LAYER_BOUNDS.with(|full| full.get());
         let command_bounds = cmd_bounds(cmd).map(|bounds| {
@@ -8834,8 +10138,9 @@ pub(crate) fn replay_commands_on_surface(
                     && ts.kx == 0.0 && ts.ky == 0.0
                     && ts.sx == ts.sy && ts.sx > 0.0
                 {
-                    text_ctx.as_mut().and_then(|(fonts, glyphs)| text_command_ink_bounds(
-                        cmd, fonts, glyphs, ts.sx, (-ts.tx / ts.sx, -ts.ty / ts.sy)))
+                    text_ctx.as_mut().and_then(|(fonts, glyphs)| text_command_ink_bounds_with_visibility(
+                        cmd, fonts, glyphs, ts.sx, (-ts.tx / ts.sx, -ts.ty / ts.sy),
+                        glyph_paint_stack.iter().rev().find_map(|paint| paint.text_visibility.as_deref())))
                 } else { None };
                 if ink.is_some_and(outside) { continue; }
             }
@@ -8869,10 +10174,11 @@ pub(crate) fn replay_commands_on_surface(
         // A synthetic damage mask must not select a different AA/blend path
         // for a wholly contained draw that full tile replay paints unmasked.
         // CSS clips and layers retain their canonical masks.
-        let contained_numeric_damage = dirty_clip.is_some()
+        let top_level_ink = if dirty_clip.is_some()
             && clip_stack.is_empty() && clip_mask_stack.len() == 1
             && layer_stack.is_empty() && filter_stack.is_empty() && mask_stack.is_empty()
-            && match cmd {
+        {
+            match cmd {
                 PaintCmd::FillRect { rect, .. } => Some(*rect),
                 PaintCmd::FormElement { tag, rect, .. }
                     if tag == "progress" || tag == "meter" => {
@@ -8888,11 +10194,18 @@ pub(crate) fn replay_commands_on_surface(
                         && widths[1] + widths[3] < rect.w && widths[0] + widths[2] < rect.h => Some(*rect),
                 // Outline rect already includes width/offset and is the outer
                 // ink bound of the same inset solid-border painter below.
-                PaintCmd::Outline { rect, width, style: 1, .. }
+                // Dashed (2, butt caps) and dotted (3, round caps of radius
+                // width/2) stroke the same half-width-inset centerline in
+                // `paint_patterned_border_path`, so their ink stays inside too.
+                PaintCmd::Outline { rect, width, style: 1..=3, .. }
                     if width.is_finite() && *width > 0.0
                         && 2.0 * *width < rect.w && 2.0 * *width < rect.h => Some(*rect),
                 _ => None,
             }.and_then(|rect| transformed_bounds_to_viewport(ts, rect, scale))
+        } else {
+            None
+        };
+        let contained_numeric_damage = top_level_ink
                 .zip(dirty_clip).is_some_and(|(bounds, clip)| {
                     let fringe = 1.0 / scale;
                     scale.is_finite() && scale > 0.0
@@ -8906,7 +10219,55 @@ pub(crate) fn replay_commands_on_surface(
                         && (bounds.right() + fringe).min(pw as f32 / scale) <= clip.right()
                         && (bounds.bottom() + fringe).min(ph as f32 / scale) <= clip.bottom()
                 });
-        let paint_clip = if contained_numeric_damage { None } else { paint_clip };
+        // tiny-skia strength-reduces opaque solid SourceOver to Source only
+        // when no mask is supplied, so an opaque AA draw that *crosses* the
+        // damage edge would round its partial-coverage pixels differently
+        // under the synthetic damage mask than under full tile replay. Paint
+        // it unmasked (the full-replay pipeline, same absolute geometry) and
+        // restore the retained pixels outside the device-aligned damage.
+        // Applies inside opacity/blend layers too: their surfaces share the
+        // tile's device grid and are composited unmasked, so the layer's own
+        // pixels outside the damage are restored the same way.
+        pending_crossing_restore = if contained_numeric_damage || dirty_clip.is_none()
+            || !clip_stack.is_empty() || clip_mask_stack.len() != 1
+            || !filter_stack.is_empty() || !mask_stack.is_empty()
+        {
+            None
+        } else {
+            opaque_ink_support(cmd).and_then(|support| {
+                let bounds = transformed_bounds_to_viewport(ts, support.ink, scale)?;
+                let clip = dirty_clip?;
+                // Whole damage inside fully covered interior (every pixel is
+                // exactly `src` under both pipelines) or inside an untouched
+                // hollow: the canonical mask is already exact and cheaper.
+                let axis_aligned = ts.kx == 0.0 && ts.ky == 0.0;
+                let inside = |inner: Option<Rect>| inner.filter(|_| axis_aligned)
+                    .and_then(|inner| transformed_bounds_to_viewport(ts, inner, scale))
+                    .is_some_and(|inner| {
+                        let fringe = 1.0 / scale;
+                        inner.x + fringe <= clip.x && inner.y + fringe <= clip.y
+                            && inner.right() - fringe >= clip.right()
+                            && inner.bottom() - fringe >= clip.bottom()
+                    });
+                if inside(support.solid_interior) || inside(support.hollow) {
+                    return None;
+                }
+                let target = layer_stack.last().map(|l| &l.pixmap).unwrap_or(&*pixmap);
+                CrossingDamageRestore::save(target, bounds, clip, scale)
+            })
+        };
+        #[cfg(test)]
+        if let Some(saved) = &pending_crossing_restore {
+            CROSSING_DAMAGE_RESTORES.with(|count| {
+                let (restores, pixels) = count.get();
+                count.set((restores + 1, pixels + saved.pixels.len() as u64));
+            });
+        }
+        let paint_clip = if contained_numeric_damage || pending_crossing_restore.is_some() {
+            None
+        } else {
+            paint_clip
+        };
         let clip_mask = paint_clip.map(|m| m.mask.as_ref());
 
         // Stack commands are retained across viewport culling, but an opacity
@@ -8918,15 +10279,30 @@ pub(crate) fn replay_commands_on_surface(
         #[cfg(test)]
         let gauge_bounds = gauge_bounds && !FULL_GAUGE_LAYER_BOUNDS.with(|flag| flag.get());
         if let Some(bounds) = layer_command_bounds.filter(|_| !tight_text_bounds) {
-            let bounded = filter_stack.is_empty()
-                && (matches!(
+            let bounded_kind = matches!(
                     cmd,
                     PaintCmd::FillRect { .. }
                         | PaintCmd::Border { .. }
                         | PaintCmd::Image { .. }
                         | PaintCmd::BackgroundImage { .. }
                         | PaintCmd::Gradient { .. }
-                ) || gauge_bounds);
+                ) || gauge_bounds;
+            let bounded = filter_stack.is_empty() && bounded_kind;
+            // Inside a filter the draw's own extent still bounds the layers
+            // opened within that filter (`mark_layer_content_inside_filter`).
+            let inner = (!filter_stack.is_empty() && bounded_kind)
+                .then(|| transformed_bounds_to_viewport(ts, bounds, scale))
+                .flatten()
+                .map(|r| Rect::new(r.x * scale - 1.0, r.y * scale - 1.0, r.w * scale + 2.0, r.h * scale + 2.0))
+                // A clip opened inside the filter bounds it further (same surface).
+                .map(|r| match paint_clip.and_then(|clip| clip.coverage) {
+                    Some(region) => {
+                        let (x, y) = (r.x.max(region.x() as f32), r.y.max(region.y() as f32));
+                        let (right, bottom) = (r.right().min(region.right() as f32), r.bottom().min(region.bottom() as f32));
+                        if right > x && bottom > y { Rect::new(x, y, right - x, bottom - y) } else { r }
+                    }
+                    None => r,
+                });
             let mut bounds = if bounded {
                 transformed_bounds_to_viewport(ts, bounds, scale)
                     .map(|r| {
@@ -8959,7 +10335,7 @@ pub(crate) fn replay_commands_on_surface(
                 if right <= x || bottom <= y { continue; }
                 bounds = Rect::new(x, y, right - x, bottom - y);
             }
-            mark_layer_content(&mut layer_stack, bounds);
+            mark_layer_content_inside_filter(&mut layer_stack, bounds, inner);
         } else if matches!(cmd, PaintCmd::FormElement { .. }) {
             // An unbounded control is still a drawing command. Its glyph
             // stroke has no proven extent, so an opacity layer must retain it.
@@ -8997,13 +10373,21 @@ pub(crate) fn replay_commands_on_surface(
         };
 
         match cmd {
-            PaintCmd::PushTextGradient { space, .. } => {
+            PaintCmd::PushTextGradient { space, layers, clip, .. } => {
                 let sampling = background_sampling_transform(*space, ts, scale,
                     (scroll_x, scroll_y), fixed_viewport_scroll.unwrap_or((scroll_x, scroll_y)));
+                if let Some(layers) = layers {
+                    let damage = dirty_clip.and_then(|clip| tiny_skia::IntRect::from_ltrb(
+                        (clip.x * scale).floor() as i32, (clip.y * scale).floor() as i32,
+                        (clip.right() * scale).ceil() as i32, (clip.bottom() * scale).ceil() as i32));
+                    push_text_fill_raster(layers, *clip, sampling, (pw, ph), damage);
+                }
                 text_gradient_stack.push((cmd, sampling, ts));
             }
             PaintCmd::PopTextGradient => {
-                text_gradient_stack.pop();
+                if let Some((PaintCmd::PushTextGradient { layers: Some(layers), .. }, _, _)) = text_gradient_stack.pop() {
+                    pop_text_fill_raster(layers);
+                }
             }
             PaintCmd::PushTextStroke { width, color, stroke_first } => {
                 text_stroke_stack.push(TextStrokePaint::compatibility(*width, *color, *stroke_first));
@@ -9126,6 +10510,12 @@ pub(crate) fn replay_commands_on_surface(
                     ) {
                         continue;
                     }
+                    if matches!(data, ImageRef::ViewTransitionSnapshot(..))
+                        && ((img_ts.sx != 0.0 && img_ts.ky != 0.0) || (img_ts.sy != 0.0 && img_ts.kx != 0.0))
+                    {
+                        draw_antialiased_snapshot_edges(target, img_pixmap, img_ts, clip_mask);
+                        continue;
+                    }
                     let paint = tiny_skia::PixmapPaint {
                         quality: tiny_skia::FilterQuality::Bilinear,
                         ..tiny_skia::PixmapPaint::default()
@@ -9155,6 +10545,8 @@ pub(crate) fn replay_commands_on_surface(
             } => {
                 let fill_override = glyph_paint_stack.last().map(|paint|
                     apply_opacity(&paint.fill.unwrap_or(*color), paint.fill_opacity));
+                let visibility = glyph_paint_stack.iter().rev().find_map(|paint| paint.text_visibility.as_deref());
+                if visibility.is_some_and(|visibility| visibility.ranges.is_empty()) { continue; }
                 let color = fill_override.as_ref().unwrap_or(color);
                 let text_gradient = text_gradient_stack
                     .last()
@@ -9171,22 +10563,32 @@ pub(crate) fn replay_commands_on_surface(
                             transformed_bounds_to_viewport(ts, *rect, 1.0)
                         }).collect()
                     }).unwrap_or_default();
-                    if let Some(selection) = selection {
+                    // The selected phase paints glyphs only: the background,
+                    // stroke and lines went with the unselected one.
+                    let selected_phase = selection.as_ref()
+                        .is_some_and(|selection| selection.phase == SelectionPhase::Selected);
+                    let stroke = text_stroke_stack.last().copied().filter(|_| !selected_phase);
+                    if let Some(selection) = selection.as_ref().filter(|_| !selected_phase &&
+                        visibility.is_none_or(|visibility| visibility.covers_text(text.len()))) {
                         let mut paint = Paint::default();
                         paint.set_color(selection.background.to_tiny_skia());
                         for rect in selection.rects.iter() {
                             if let Some(rect) = SkRect::from_xywh(rect.x, rect.y, rect.w, rect.h) {
-                                target.fill_rect(rect, &paint, ts, clip_mask);
+                                target.guarded_fill_rect(rect, &paint, ts, clip_mask);
                             }
                         }
                     }
-                    let selected_glyphs = selection.as_ref().map(|selection| TextPaintSelection {
+                    let selected_glyphs = selection.as_ref().map(|selection| TextGlyphSelection {
                         rects: &selection_rects,
                         foreground: selection.foreground,
+                        visible_background: visibility.filter(|visibility| !visibility.covers_text(text.len()))
+                            .filter(|_| !selected_phase)
+                            .map(|_| selection.background),
+                        phase: selection.phase,
                     });
                     let ink_bounds = if transform_stack.is_empty() {
                         let (text_scale, text_x, text_y) = transformed_text_origin(&ts, *x, *y);
-                        draw_text_cmd_with_gradient(
+                        draw_text_cmd_with_visibility(
                             target,
                             *fs,
                             *sc,
@@ -9208,10 +10610,10 @@ pub(crate) fn replay_commands_on_surface(
                             clip_mask,
                             text_gradient.as_ref(),
                             selected_glyphs,
-                            None,
                             font_features.as_deref(),
                             *font_synthesis,
-                            text_stroke_stack.last().copied(),
+                            stroke,
+                            visibility,
                         )
                     } else {
                         draw_transformed_text_cmd(
@@ -9239,7 +10641,8 @@ pub(crate) fn replay_commands_on_surface(
                             selection.as_ref(),
                             font_features.as_deref(),
                             *font_synthesis,
-                            text_stroke_stack.last().copied(),
+                            stroke,
+                            visibility,
                         )
                     };
                     if tight_text_bounds {
@@ -9406,7 +10809,7 @@ pub(crate) fn replay_commands_on_surface(
                 let mut mask = tiny_skia::Mask::new(pw, ph);
                 if let Some(mask) = &mut mask {
                     let transform = ts.pre_translate(origin.0, origin.1);
-                    mask.fill_path(path.as_ref(), *fill_rule, true, transform);
+                    mask.guarded_fill_path(path.as_ref(), *fill_rule, true, transform);
                     if let Some(parent) = clip_mask_stack.last().and_then(|entry| entry.as_ref()) {
                         for (dst, src) in mask.data_mut().iter_mut().zip(parent.mask.data()) {
                             *dst = (*dst as u16 * *src as u16 / 255) as u8;
@@ -9616,26 +11019,71 @@ pub(crate) fn replay_commands_on_surface(
                 // Apply CSS transform by modifying the global transform matrix.
                 // The transform matrix m = [a,b,c,d,e,f] is a 2D affine transform
                 // that already includes translate-to-origin and translate-back.
-                let m = transform_overrides
-                    .and_then(|overrides| overrides.get(node_id))
-                    .unwrap_or(m);
+                // Document-space M becomes T(-o)·M·T(o) in a frame offset by o.
+                let (ox, oy) = sticky_frame;
+                let sampled = transform_overrides.and_then(|overrides| overrides.get(node_id))
+                    .map(|m| if (ox, oy) == (0.0, 0.0) { *m } else {
+                        [m[0], m[1], m[2], m[3], m[0] * ox + m[2] * oy + m[4] - ox,
+                            m[1] * ox + m[3] * oy + m[5] - oy]
+                    });
+                let m = sampled.as_ref().unwrap_or(m);
                 let css_t = Transform::from_row(m[0], m[1], m[2], m[3], m[4], m[5]);
                 let new_ts = ts.pre_concat(css_t);
                 // Push old ts onto a stack so we can restore it
                 transform_stack.push(ts);
+                sticky_frame_stack.push(sticky_frame);
+                if *node_id == 0 && m[..4] == [1.0, 0.0, 0.0, 1.0] {
+                    sticky_frame = (sticky_frame.0 + m[4], sticky_frame.1 + m[5]);
+                }
                 ts = new_ts;
             }
             PaintCmd::PopTransform => {
                 if let Some(old_ts) = transform_stack.pop() {
                     ts = old_ts;
+                    sticky_frame = sticky_frame_stack.pop().unwrap_or_default();
                 }
             }
 
             PaintCmd::PushFilter { filters } => {
+                // Text paint scopes opened outside the group (glyph paint,
+                // text stroke, text gradient) would not reach a separate
+                // replay of it, so such a group keeps the surface layer.
+                if glyph_paint_stack.is_empty() && text_stroke_stack.is_empty() && text_gradient_stack.is_empty()
+                    && let Some((output, x, y, end)) = replay_filter_group_beyond_surface(
+                    &commands[command_index..], filters, ts, scale, (pw, ph),
+                    text_ctx.as_mut().map(|(fonts, glyphs)| (&mut **fonts, &mut **glyphs)), transform_overrides)
+                {
+                    let output_clip = clip_mask_stack.last().and_then(|mask| mask.as_ref()).cloned();
+                    let damage = (defer_filter_damage && filter_stack.is_empty())
+                        .then_some(dirty_clip).flatten().map(|dirty| (dirty, scale));
+                    if let Some(bounds) = filter_composite_bounds(&output, x, y, (pw, ph), output_clip.as_ref(), damage) {
+                        mark_layer_content(&mut layer_stack, bounds);
+                    }
+                    let target = layer_stack.last_mut().map(|l| &mut l.pixmap).unwrap_or(pixmap);
+                    let clip = output_clip.as_ref().map(|mask| mask.mask.as_ref());
+                    if defer_filter_damage && filter_stack.is_empty() {
+                        if let Some(dirty) = dirty_clip {
+                            composite_filter_damage(target, &output, x, y, dirty, scale, clip);
+                        }
+                    } else {
+                        target.draw_pixmap(x, y, output.as_ref(), &tiny_skia::PixmapPaint::default(),
+                            Transform::identity(), clip);
+                    }
+                    if end > 0 { command_iter.nth(end - 1); }
+                    continue;
+                }
                 if let Some(layer_pixmap) = filter_input_pool
                     .take(pw, ph)
                     .or_else(|| Pixmap::new(pw, ph))
                 {
+                    // A projection's layer may need its own frame (see
+                    // `projection_layer_frame`); its content draws through it.
+                    let frame = projection_from_filters(filters)
+                        .and_then(|(h, bounds)| projection_layer_frame(h, bounds, ts, pw, ph));
+                    projection_frames.push(frame.map(|frame| (ts, frame)));
+                    if let Some(frame) = frame {
+                        ts = ts.post_concat(frame);
+                    }
                     #[cfg(not(test))]
                     filter_stack.push(filters.as_slice());
                     #[cfg(test)]
@@ -9671,11 +11119,42 @@ pub(crate) fn replay_commands_on_surface(
             }
             PaintCmd::PopFilter => {
                 let filters = filter_stack.pop().unwrap_or_default();
+                let projection_frame = projection_frames.pop().flatten();
+                if let Some((saved, _)) = projection_frame {
+                    ts = saved;
+                }
                 if let Some(depth) = filter_clip_depths.pop() {
                     clip_mask_stack.truncate(depth);
                 }
                 let output_clip = clip_mask_stack.last().and_then(|mask| mask.as_ref()).cloned();
                 if let Some(layer) = layer_stack.pop() {
+                    // `filter: url(#svg-filter)`: the referenced primitives run
+                    // over the whole layer. They can paint without any input
+                    // (`feFlood`), so an empty layer still filters.
+                    if filters.iter().any(|&(kind, ..)| kind == 20) {
+                        let mut output = layer.pixmap;
+                        apply_reference_filter_chain(&mut output, &filters, ts, scale, device_origin);
+                        let damage = (defer_filter_damage && filter_stack.is_empty())
+                            .then_some(dirty_clip).flatten().map(|dirty| (dirty, scale));
+                        if let Some(bounds) = filter_composite_bounds(
+                            &output, 0, 0, (pw, ph), output_clip.as_ref(), damage,
+                        ) {
+                            mark_layer_content(&mut layer_stack, bounds);
+                        }
+                        let target = layer_stack.last_mut().map(|l| &mut l.pixmap).unwrap_or(pixmap);
+                        let clip = output_clip.as_ref().map(|mask| mask.mask.as_ref());
+                        if defer_filter_damage && filter_stack.is_empty() {
+                            if let Some(dirty) = dirty_clip {
+                                composite_filter_damage(target, &output, 0, 0, dirty, scale, clip);
+                            }
+                        } else {
+                            target.draw_pixmap(0, 0, output.as_ref(),
+                                &tiny_skia::PixmapPaint::default(), Transform::identity(), clip);
+                        }
+                        let full = tiny_skia::IntRect::from_xywh(0, 0, output.width(), output.height());
+                        filter_input_pool.put(output, full);
+                        continue;
+                    }
                     if !layer.has_content {
                         filter_input_pool.put(layer.pixmap, None);
                         continue;
@@ -9685,6 +11164,33 @@ pub(crate) fn replay_commands_on_surface(
                         filter_input_pool.put(pm, None);
                         continue;
                     };
+                    // A projective transform: warp the untransformed layer.
+                    if let Some((h, _)) = projection_from_filters(&filters) {
+                        if let Some((output, x, y)) = warp_layer_projective(&pm, alpha_region, h, ts,
+                            projection_frame.map(|(_, frame)| frame))
+                        {
+                            let damage = (defer_filter_damage && filter_stack.is_empty())
+                                .then_some(dirty_clip).flatten().map(|dirty| (dirty, scale));
+                            if let Some(bounds) = filter_composite_bounds(
+                                &output, x, y, (pw, ph), output_clip.as_ref(), damage,
+                            ) {
+                                mark_layer_content(&mut layer_stack, bounds);
+                            }
+                            let target = layer_stack.last_mut().map(|l| &mut l.pixmap)
+                                .unwrap_or(pixmap);
+                            let clip = output_clip.as_ref().map(|mask| mask.mask.as_ref());
+                            if defer_filter_damage && filter_stack.is_empty() {
+                                if let Some(dirty) = dirty_clip {
+                                    composite_filter_damage(target, &output, x, y, dirty, scale, clip);
+                                }
+                            } else {
+                                target.draw_pixmap(x, y, output.as_ref(),
+                                    &tiny_skia::PixmapPaint::default(), Transform::identity(), clip);
+                            }
+                        }
+                        filter_input_pool.put(pm, Some(alpha_region));
+                        continue;
+                    }
                     let Some(region) =
                         filter_region_for_alpha(pm.width(), pm.height(), &filters, alpha_region, scale)
                     else {
@@ -9704,7 +11210,8 @@ pub(crate) fn replay_commands_on_surface(
                         x = region.x();
                         y = region.y();
                     }
-                    let filtered = apply_completed_layer_filters(pm, &filters, scale, cropped_input);
+                    let filtered = apply_completed_layer_filters_at(pm, &filters, scale, cropped_input,
+                        (device_origin.0 + x, device_origin.1 + y));
                     let output = filtered.pixmap();
                     let damage = (defer_filter_damage && filter_stack.is_empty())
                         .then_some(dirty_clip).flatten().map(|dirty| (dirty, scale));
@@ -9743,32 +11250,120 @@ pub(crate) fn replay_commands_on_surface(
                 }
             }
             PaintCmd::BackdropFilter {
+                source_depth,
                 rect,
                 radii,
                 radii_y,
                 filters,
             } => {
-                let target = layer_stack
-                    .last_mut()
-                    .map(|l| &mut l.pixmap)
-                    .unwrap_or(pixmap);
+                if super::display_list::backdrop_filters_are_noop(filters) {
+                    continue;
+                }
+                // Read beneath the element's own still-empty layers (its
+                // backdrop root's image); paint into the innermost one.
+                let own_layers = (*source_depth as usize).min(layer_stack.len());
+                let source_index = layer_stack.len() - own_layers;
                 let margin = filter_sampling_padding(filters, scale)
                     .map_or(pw.max(ph) as f32, |(x, y)| x.max(y) as f32);
                 let Some(bounds) = transformed_bounds_to_viewport(ts, *rect, 1.0) else {
                     continue;
                 };
-                let left = (bounds.x - margin).floor().clamp(0.0, pw as f32) as i32;
-                let top = (bounds.y - margin).floor().clamp(0.0, ph as f32) as i32;
-                let right = (bounds.right() + margin).ceil().clamp(0.0, pw as f32) as i32;
-                let bottom = (bounds.bottom() + margin).ceil().clamp(0.0, ph as f32) as i32;
+                let axis_aligned = ts.kx == 0.0 && ts.ky == 0.0;
+                // A rotated box's reach along its own axes spans up to
+                // `sqrt(2)` of the margin in the device's.
+                let reach = if axis_aligned { margin } else { margin * 1.5 };
+                let left = (bounds.x - reach).floor().clamp(0.0, pw as f32) as i32;
+                let top = (bounds.y - reach).floor().clamp(0.0, ph as f32) as i32;
+                let right = (bounds.right() + reach).ceil().clamp(0.0, pw as f32) as i32;
+                let bottom = (bounds.bottom() + reach).ceil().clamp(0.0, ph as f32) as i32;
                 let Some(region) = tiny_skia::IntRect::from_ltrb(left, top, right, bottom) else {
                     continue;
                 };
-                let Some(backdrop) = target.clone_rect(region) else {
+                let source = if source_index == 0 {
+                    &*pixmap
+                } else {
+                    &layer_stack[source_index - 1].pixmap
+                };
+                let Some(mut backdrop) = source.clone_rect(region) else {
                     continue;
                 };
-                let backdrop = apply_completed_layer_filters(backdrop, filters, scale, true);
+                // filter-effects-2 §BackdropFilterProperty: the filter input
+                // is the backdrop within the element's bounds, and pixels the
+                // filter samples beyond them mirror back in (WPT
+                // `backdrop-filter-edge-clipping`, `-edge-mirror`), so content
+                // just outside the box does not bleed into it.
+                let inner = (bounds.x.floor() as i32 - left, bounds.y.floor() as i32 - top,
+                    bounds.right().ceil() as i32 - left, bounds.bottom().ceil() as i32 - top);
+                if axis_aligned {
+                    // Partly covered edge pixels stay as painted.
+                    mirror_backdrop_outside(&mut backdrop, inner);
+                }
+                if axis_aligned && backdrop_blur_is_uniform(filters, scale, bounds) {
+                    fill_backdrop_with_inner_mean(&mut backdrop, inner);
+                }
+                let filters: &[(u8, f32, f32, f32, Color)] =
+                    if axis_aligned && backdrop_blur_is_uniform(filters, scale, bounds) { &[] } else { filters };
+                // Like Chrome, the element's own mix-blend-mode does not blend
+                // its filtered backdrop: that lands beneath the blend layer,
+                // which then blends the element's content over it. Its own
+                // filter/mask layers sit inside the blend layer and must still
+                // apply, so with those the backdrop stays in the innermost one.
+                // So does its own opacity, whose layer sits inside the blend
+                // layer too (compositing-1 §5.1: the group blends last).
+                let blend_index = layer_stack[source_index..]
+                    .iter()
+                    .position(|layer| !matches!(layer.blend_mode, 0 | 253 | 254))
+                    .map(|i| source_index + i);
+                let effects_inside_blend = blend_index.is_some_and(|blend| layer_stack[blend + 1..]
+                    .iter().any(|layer| matches!(layer.blend_mode, 253 | 254)
+                        || (layer.blend_mode == 0 && layer.alpha < 1.0)));
+                let backdrop = if filters.iter().any(|&(kind, ..)| kind == 20) {
+                    // A `url()` reference: the SVG filter graph over the
+                    // cropped backdrop, whose origin is the crop's corner.
+                    let mut output = backdrop;
+                    apply_reference_filter_chain(&mut output, filters,
+                        ts.post_translate(-(left as f32), -(top as f32)), scale,
+                        (device_origin.0 + left, device_origin.1 + top));
+                    CompletedFilterOutput::Owned(output)
+                } else if !axis_aligned {
+                    // A rotated or skewed box: filter in its own space, where
+                    // the mirror edge is its border-box rectangle.
+                    CompletedFilterOutput::Owned(filter_rotated_backdrop(backdrop, ts, *rect, filters,
+                        scale, margin, (left, top), (device_origin.0 + left, device_origin.1 + top)))
+                } else {
+                    apply_completed_layer_filters_at(backdrop, filters, scale, true,
+                        (device_origin.0 + left, device_origin.1 + top))
+                };
                 let mask = clip_cache.rect(rect, radii, radii_y, pw, ph, ts, paint_clip);
+                // With own filter/mask layers inside the blend layer (Chrome
+                // 154; filter-effects-2 §2.1 steps 6-7 likewise apply the
+                // element's effects to T' and composite it source-over), the
+                // filtered backdrop runs through those effects on its own
+                // and lands unblended beneath the blend layer.
+                if let Some(blend) = blend_index.filter(|_| effects_inside_blend)
+                    && let Some((effected, output_clip)) = backdrop_through_own_effects(
+                        backdrop.pixmap(), (left, top), mask.as_ref().map(|mask| mask.mask.as_ref()),
+                        &layer_stack[blend + 1..], blend,
+                        |k| filter_stack.get(k).map(|filters| &**filters),
+                        |k| mask_stack.get(k).map(|(masks, transform)| (masks.as_slice(), *transform)),
+                        |k| filter_clip_depths.get(k).map(|&depth| clip_mask_stack[..depth.min(clip_mask_stack.len())]
+                            .last().and_then(|clip| clip.as_ref()).map(|clip| clip.mask.clone())),
+                        layer_stack[..blend].iter().filter(|layer| layer.blend_mode == 254).count(),
+                        layer_stack[..blend].iter().filter(|layer| layer.blend_mode == 253).count(),
+                        scale, device_origin, (pw, ph))
+                {
+                    let target = if blend == 0 { &mut *pixmap } else { &mut layer_stack[blend - 1].pixmap };
+                    target.draw_pixmap(0, 0, effected.as_ref(), &tiny_skia::PixmapPaint::default(),
+                        Transform::identity(), output_clip.as_deref());
+                    mark_layer_content(&mut layer_stack[..blend], Rect::new(0.0, 0.0, pw as f32, ph as f32));
+                    continue;
+                }
+                let target_index = blend_index.filter(|_| !effects_inside_blend).unwrap_or(layer_stack.len());
+                let target = if target_index == 0 {
+                    &mut *pixmap
+                } else {
+                    &mut layer_stack[target_index - 1].pixmap
+                };
                 target.draw_pixmap(
                     left,
                     top,
@@ -10061,7 +11656,7 @@ pub(crate) fn replay_commands_on_surface(
                                             expanded_radii,
                                             expanded_radii_y,
                                         ) {
-                                            layer.fill_path(
+                                            layer.guarded_fill_path(
                                                 &path,
                                                 &paint,
                                                 FillRule::Winding,
@@ -10072,7 +11667,7 @@ pub(crate) fn replay_commands_on_surface(
                                     } else if let Some(r) =
                                         SkRect::from_xywh(sr.x, sr.y, sr.w, sr.h)
                                     {
-                                        layer.fill_rect(r, &paint, local_ts, None);
+                                        layer.guarded_fill_rect(r, &paint, local_ts, None);
                                     }
                                     crate::canvas::blur_pixmap(&mut layer, *blur * scale);
                                     clear_outer_shadow_interior(
@@ -10111,7 +11706,7 @@ pub(crate) fn replay_commands_on_surface(
                                     expanded_radii,
                                     expanded_radii_y,
                                 ) {
-                                    layer.fill_path(
+                                    layer.guarded_fill_path(
                                         &path,
                                         &paint,
                                         FillRule::Winding,
@@ -10120,7 +11715,7 @@ pub(crate) fn replay_commands_on_surface(
                                     );
                                 }
                             } else if let Some(r) = SkRect::from_xywh(sr.x, sr.y, sr.w, sr.h) {
-                                layer.fill_rect(r, &paint, ts, clip_mask);
+                                layer.guarded_fill_rect(r, &paint, ts, clip_mask);
                             }
                             crate::canvas::blur_pixmap(&mut layer, *blur * scale);
                             clear_outer_shadow_interior(&mut layer, *rect, *radii, *radii_y, ts);
@@ -10240,14 +11835,14 @@ pub(crate) fn replay_commands_on_surface(
                         + f64::from(ts.sy) * ys.first + f64::from(ts.ty)) as f32;
                     const MAX_PATTERN_TILE_PIXELS: f32 = 1024.0 * 1024.0;
                     if tile_w.is_finite() && tile_h.is_finite() && tile_transform.is_finite()
-                        && pattern_transform.invert().is_some()
+                        && pattern_transform.checked_invert().is_some()
                         && tile_w * tile_h <= MAX_PATTERN_TILE_PIXELS
                         && let Some(mut tile) = Pixmap::new(tile_w as u32, tile_h as u32)
                         && let Some(shader) = prepared.shader_at(0.0, 0.0, average)
                         && let Some(tile_rect) = SkRect::from_xywh(0.0, 0.0, rect.w, rect.h)
                         && let Some(fill_rect) = SkRect::from_xywh(fill.x, fill.y, fill.w, fill.h)
                     {
-                        tile.fill_rect(tile_rect, &Paint { shader, anti_alias: xs.step > f64::from(xs.tile)
+                        tile.guarded_fill_rect(tile_rect, &Paint { shader, anti_alias: xs.step > f64::from(xs.tile)
                             || ys.step > f64::from(ys.tile),
                             ..Paint::default() }, tile_transform, None);
                         let paint = Paint {
@@ -10265,10 +11860,10 @@ pub(crate) fn replay_commands_on_surface(
                             .unwrap_or(pixmap);
                         if xs.step > 0.0 && ys.step > 0.0 {
                             if let Some(device_rect) = SkRect::from_xywh(0.0,0.0,mask_w as f32,mask_h as f32) {
-                                target.fill_rect(device_rect, &paint, Transform::identity(), mask);
+                                target.guarded_fill_rect(device_rect, &paint, Transform::identity(), mask);
                             }
                         } else if let Some(path) = PathBuilder::from_rect(fill_rect).transform(ts) {
-                            target.fill_path(&path, &paint, FillRule::Winding, Transform::identity(), mask);
+                            target.guarded_fill_path(&path, &paint, FillRule::Winding, Transform::identity(), mask);
                         }
                         if let Some(layer) = blend_layer {
                             let target = layer_stack.last_mut().map(|layer| &mut layer.pixmap).unwrap_or(pixmap);
@@ -10330,10 +11925,10 @@ pub(crate) fn replay_commands_on_surface(
                                         fx, fy, fw, fh, *r_tl, *r_tr, *r_br, *r_bl, radii_y[0],
                                         radii_y[1], radii_y[2], radii_y[3],
                                     ) {
-                                        target.fill_path(&path, &paint, FillRule::Winding, ts, clip_mask);
+                                        target.guarded_fill_path(&path, &paint, FillRule::Winding, ts, clip_mask);
                                     }
                                 } else if let Some(r) = SkRect::from_xywh(fx, fy, fw, fh) {
-                                    target.fill_rect(r, &paint, ts, tile_mask_ref);
+                                    target.guarded_fill_rect(r, &paint, ts, tile_mask_ref);
                                 }
                             }
                         }
@@ -10354,10 +11949,8 @@ pub(crate) fn replay_commands_on_surface(
                 radii,
                 radii_y,
             } => {
-                let (rx, ry) = reduce_corner_radii_xy(rect.w, rect.h, *radii, *radii_y);
                 let target = layer_stack.last_mut().map(|l| &mut l.pixmap).unwrap_or(pixmap);
-                paint_border(target, rect, &[*width; 4], &[*color; 4], &[*style; 4],
-                    &rx, &ry, 1.0, ts, clip_mask);
+                paint_outline(target, rect, *width, *color, *style, (*radii, *radii_y), ts, clip_mask);
             }
 
             PaintCmd::ResizeGrip { rect, color, mode, from_left } => {
@@ -10390,7 +11983,7 @@ pub(crate) fn replay_commands_on_surface(
                         }
                     }
                     if let Some(path) = pb.finish() {
-                        target.stroke_path(&path, &paint, &stroke, ts, clip_mask);
+                        target.guarded_stroke_path(&path, &paint, &stroke, ts, clip_mask);
                     }
                 }
             }
@@ -10408,7 +12001,7 @@ pub(crate) fn replay_commands_on_surface(
                         .last_mut()
                         .map(|l| &mut l.pixmap)
                         .unwrap_or(pixmap);
-                    target.stroke_path(&path, &paint, &stroke, ts, clip_mask);
+                    target.guarded_stroke_path(&path, &paint, &stroke, ts, clip_mask);
                 }
             }
 
@@ -10443,7 +12036,7 @@ pub(crate) fn replay_commands_on_surface(
                         let mut pb = PathBuilder::new();
                         pb.push_circle(*x, *y, *size);
                         if let Some(path) = pb.finish() {
-                            target.fill_path(&path, &paint, FillRule::Winding, ts, clip_mask);
+                            target.guarded_fill_path(&path, &paint, FillRule::Winding, ts, clip_mask);
                         }
                     }
                     1 => {
@@ -10455,7 +12048,7 @@ pub(crate) fn replay_commands_on_surface(
                         if let Some(path) = pb.finish() {
                             let mut stroke = tiny_skia::Stroke::default();
                             stroke.width = 1.0;
-                            target.stroke_path(&path, &paint, &stroke, ts, clip_mask);
+                            target.guarded_stroke_path(&path, &paint, &stroke, ts, clip_mask);
                         }
                     }
                     2 => {
@@ -10464,7 +12057,7 @@ pub(crate) fn replay_commands_on_surface(
                         paint.set_color(to_sk_color(&c));
                         let half = size / 2.0;
                         if let Some(r) = SkRect::from_xywh(x - half, y - half, *size, *size) {
-                            target.fill_rect(r, &paint, ts, clip_mask);
+                            target.guarded_fill_rect(r, &paint, ts, clip_mask);
                         }
                     }
                     3 => {
@@ -10474,7 +12067,7 @@ pub(crate) fn replay_commands_on_surface(
                         if let Some((ref mut fs, ref mut sc)) = text_ctx {
                             let marker_x = list_marker_text_x(fs, *x, *text_align, text,
                                 font_family, *font_size, *font_weight, *font_style,
-                                font_features.as_deref());
+                                font_features.as_deref(), font_synthesis.size_adjust);
                             draw_transformed_text_cmd(
                                 target,
                                 *fs,
@@ -10501,6 +12094,7 @@ pub(crate) fn replay_commands_on_surface(
                                 font_features.as_deref(),
                                 *font_synthesis,
                                 text_stroke_stack.last().copied(),
+                                glyph_paint_stack.iter().rev().find_map(|paint| paint.text_visibility.as_deref()),
                             );
                         }
                     }
@@ -10530,7 +12124,7 @@ pub(crate) fn replay_commands_on_surface(
                             let mut paint = Paint::default();
                             paint.set_color(to_sk_color(&c));
                             if let Some(r) = SkRect::from_xywh(*x, *y, side, side) {
-                                target.fill_rect(r, &paint, ts, clip_mask);
+                                target.guarded_fill_rect(r, &paint, ts, clip_mask);
                             }
                         }
                     }
@@ -10559,6 +12153,7 @@ pub(crate) fn replay_commands_on_surface(
                 placeholder_typography,
                 file_button_color,
                 file_button_background,
+                file_button_box,
                 file_button_font_size,
                 file_button_font_weight,
                 file_button_font_synthesis,
@@ -10577,7 +12172,17 @@ pub(crate) fn replay_commands_on_surface(
                 selected,
                 selected_all,
                 content_scroll,
+                text_blocked,
             } => {
+                // css-fonts-4 §4.9: blocked control text draws nothing, but
+                // measurements that size control chrome keep the real font.
+                let mut blocked_measure = None;
+                let mut text_ctx = if *text_blocked {
+                    blocked_measure = text_ctx.as_mut().map(|(fs, _)| &mut **fs);
+                    None
+                } else {
+                    text_ctx.as_mut().map(|(fs, sc)| (&mut **fs, &mut **sc))
+                };
                 // CSS background/border/padding are drawn by the normal pipeline.
                 // FormElement only draws the CONTENT: value text, check marks, radio dots, etc.
                 let a2 = 1.0;
@@ -10586,12 +12191,34 @@ pub(crate) fn replay_commands_on_surface(
                     |style| style.font_stretch,
                 );
                 let local_rect = *rect;
+                // A rotated, skewed, flipped or unevenly scaled control has no
+                // device-space rect: its content paints upright into a local
+                // surface that is then composited through the full transform
+                // (gauges take the transform themselves).
+                let (outer_ts, outer_clip) = (ts, clip_mask);
+                let off_axis = ts.kx.abs() > 1e-5 || ts.ky.abs() > 1e-5 || ts.sx <= 0.0 || ts.sy <= 0.0
+                    || (ts.sx - ts.sy).abs() > 1e-4;
+                let mut form_layer: Option<(Pixmap, f32, f32, f32)> = None;
+                if off_axis && tag != "progress" && tag != "meter" {
+                    let layer_scale = (ts.sx * ts.sx + ts.ky * ts.ky).sqrt()
+                        .max((ts.kx * ts.kx + ts.sy * ts.sy).sqrt()).max(0.01);
+                    let pad = 4.0;
+                    let (ox, oy) = (local_rect.x - pad, local_rect.y - pad);
+                    let w = ((local_rect.w + 2.0 * pad) * layer_scale).ceil().clamp(1.0, 4096.0) as u32;
+                    let h = ((local_rect.h + 2.0 * pad) * layer_scale).ceil().clamp(1.0, 4096.0) as u32;
+                    form_layer = Pixmap::new(w, h).map(|layer| (layer, layer_scale, ox, oy));
+                }
+                let (ts, clip_mask) = match &form_layer {
+                    Some((_, layer_scale, ox, oy)) =>
+                        (Transform::from_scale(*layer_scale, *layer_scale).pre_translate(-ox, -oy), None),
+                    None => (ts, clip_mask),
+                };
                 let (form_scale, rect) = transformed_axis_aligned_rect(&ts, local_rect);
                 let scale = form_scale;
-                let target = layer_stack
-                    .last_mut()
-                    .map(|l| &mut l.pixmap)
-                    .unwrap_or(pixmap);
+                let target: &mut Pixmap = match form_layer.as_mut() {
+                    Some((layer, ..)) => layer,
+                    None => layer_stack.last_mut().map(|l| &mut l.pixmap).unwrap_or(pixmap),
+                };
                 let _ = (
                     node_id,
                     attributes,
@@ -10601,10 +12228,11 @@ pub(crate) fn replay_commands_on_surface(
                     &selected_all,
                 ); // suppress warnings
 
+                'form: {
                 match (tag.as_str(), input_type.as_str()) {
                     ("input", "checkbox") => {
                         if *appearance_none {
-                            continue;
+                            break 'form;
                         }
                         // Use Checkbox widget
                         let sz = rect.w.min(rect.h);
@@ -10614,7 +12242,11 @@ pub(crate) fn replay_commands_on_surface(
                         cb.checked = *checked;
                         cb.size = sz;
                         if *checked && let Some(accent) = accent_color {
-                            let rgba = (accent.r, accent.g, accent.b, accent.a);
+                            // Chrome 155 composites the accent over white (a
+                            // transparent accent is a white box on any page)
+                            // and inks the check #3B3B3B under 3:1 with white.
+                            let fill = crate::widgets::accent_over_white(*accent);
+                            let rgba = (fill.r, fill.g, fill.b, 255);
                             cb.colors.background = rgba;
                             cb.colors.border = rgba;
                             cb.colors.foreground = crate::widgets::accent_contrast(*accent);
@@ -10623,7 +12255,7 @@ pub(crate) fn replay_commands_on_surface(
                     }
                     ("input", "radio") => {
                         if *appearance_none {
-                            continue;
+                            break 'form;
                         }
                         // Use Radio widget
                         let sz = rect.w.min(rect.h);
@@ -10635,6 +12267,22 @@ pub(crate) fn replay_commands_on_surface(
                         if *checked && let Some(accent) = accent_color {
                             rb.colors.foreground = (accent.r, accent.g, accent.b, accent.a);
                             rb.colors.border = rb.colors.foreground;
+                            // Chrome 155: a light or translucent accent (under 3:1
+                            // against white) keeps the checked radio
+                            // visible with a dark (#3B3B3B) ring and dot over an
+                            // accent fill; `transparent` no longer hides the radio.
+                            // Observed in Chrome 155 for transparent, 50% red and
+                            // yellow (outlined) and red / rgb(225,80,80) at 3.8:1
+                            // (not outlined); the exact 3:1 cut-off is inferred.
+                            if crate::widgets::accent_needs_dark_outline(*accent) {
+                                // Chrome keeps the interior opaque: a transparent
+                                // accent on a black page still shows white, so the
+                                // fill is the accent composited over white.
+                                let fill = crate::widgets::accent_over_white(*accent);
+                                rb.colors.background = (fill.r, fill.g, fill.b, 255);
+                                rb.colors.border = crate::widgets::LIGHT_ACCENT_INK;
+                                rb.colors.foreground = crate::widgets::LIGHT_ACCENT_INK;
+                            }
                         }
                         rb.paint_with_mask(target, bx, by, scale, clip_mask);
                     }
@@ -10657,7 +12305,7 @@ pub(crate) fn replay_commands_on_surface(
                     // is why the widget gallery showed `0.6` where a bar goes.
                     ("progress", _) | ("meter", _) => {
                         if *appearance_none {
-                            continue;
+                            break 'form;
                         }
                         let attr = |name: &str| {
                             attributes
@@ -10753,7 +12401,7 @@ pub(crate) fn replay_commands_on_surface(
                                     (rect.w - 2.0).max(0.0),
                                     line_h,
                                 ) {
-                                    target.fill_rect(r, &bar, ts, clip_mask);
+                                    target.guarded_fill_rect(r, &bar, ts, clip_mask);
                                 }
                                 text_color = crate::types::Color::rgba(255, 255, 255, 255);
                             }
@@ -10834,7 +12482,7 @@ pub(crate) fn replay_commands_on_surface(
                             pb.line_to(arrow_x, arrow_y + 2.0);
                             pb.line_to(arrow_x + 4.0, arrow_y - 2.0);
                             if let Some(path) = pb.finish() {
-                                target.stroke_path(&path, &paint, &stroke, ts, clip_mask);
+                                target.guarded_stroke_path(&path, &paint, &stroke, ts, clip_mask);
                             }
                         }
                         // Draw selected value text
@@ -10855,7 +12503,7 @@ pub(crate) fn replay_commands_on_surface(
                                             scale,
                                             font_family,
                                             cosmic_text::Stretch::Normal,
-                                            value_typography.as_deref().and_then(|style| style.font_features.as_deref()),
+                                            value_typography.as_deref().and_then(|style| style.font_features.as_deref()), value_typography.as_deref().and_then(|style| style.font_synthesis.size_adjust),
                                         );
                                     label_rect.right() - width
                                 } else {
@@ -10948,33 +12596,57 @@ pub(crate) fn replay_commands_on_surface(
                     // drew the value as bare text, which for an empty control
                     // is nothing at all.
                     ("input", "file") => {
+                        // css-pseudo-4 §3.6: the button is the input's
+                        // `::file-selector-button` box, sized from its label
+                        // plus its own padding and border, then its
+                        // inline-end margin before the file name (Chrome 155:
+                        // "No file chosen" at x≈91 for 13.33px Arial).
+                        let ua_box = super::display_list::FileButtonBox::default();
+                        let button_box = file_button_box.as_deref().unwrap_or(&ua_box);
+                        let [pad_t, pad_r, pad_b, pad_l] = button_box.padding;
+                        let [bor_t, bor_r, bor_b, bor_l] = button_box.border;
                         let button_line_h = *file_button_font_size * 1.2;
-                        let button_text_y = rect.y + (rect.h - button_line_h).max(0.0) / 2.0;
-                        // Measured from the label so the chrome cannot clip its
-                        // own word in a large font.
-                        let label_w = crate::widgets::CHOOSE.chars().count() as f32
-                            * *file_button_font_size
-                            * 0.55;
-                        let button_w = crate::widgets::FileButton::width_for(label_w).min(rect.w);
+                        let label_w = match text_ctx.as_mut().map(|(fs, _)| &mut **fs).or(blocked_measure.take()) {
+                            Some(fs) => crate::layout::inline_layout::measure_text_width_fs_attrs_features(
+                                fs,
+                                crate::widgets::CHOOSE,
+                                *file_button_font_size,
+                                cosmic_text::Weight(*file_button_font_weight),
+                                CTextStyle::Normal,
+                                scale,
+                                file_button_font_family,
+                                crate::layout::inline_layout::stretch_from_percent(100.0),
+                                file_button_font_features.as_deref(), file_button_font_synthesis.size_adjust,
+                            ),
+                            None => crate::widgets::CHOOSE.chars().count() as f32 * *file_button_font_size * 0.55,
+                        };
+                        let button_w = (bor_l + pad_l + label_w + pad_r + bor_r).min(rect.w);
+                        let inner_h = (rect.h - bor_t - pad_t - pad_b - bor_b).max(0.0);
+                        let button_text_y = rect.y + bor_t + pad_t + (inner_h - button_line_h) / 2.0;
                         if !*appearance_none {
-                            if file_button_background.a > 0 {
-                                let bg = apply_opacity(file_button_background, a2);
-                                let mut paint = Paint::default();
-                                paint.anti_alias = true;
-                                paint.set_color_rgba8(bg.r, bg.g, bg.b, bg.a);
-                                if let Some(r) = SkRect::from_xywh(rect.x, rect.y, button_w, rect.h)
-                                {
-                                    target.fill_rect(
-                                        r,
-                                        &paint,
-                                        Transform::from_scale(scale, scale),
-                                        clip_mask,
-                                    );
-                                }
-                            } else {
+                            if button_box.native {
                                 let mut button = crate::widgets::FileButton::new(button_w, rect.h);
                                 button.disabled = attributes.iter().any(|(k, _)| k == "disabled");
                                 button.paint(target, rect.x, rect.y, scale);
+                            } else {
+                                let ts = Transform::from_scale(scale, scale);
+                                let mut paint = Paint::default();
+                                paint.anti_alias = true;
+                                let bg = apply_opacity(file_button_background, a2);
+                                if bg.a > 0 {
+                                    paint.set_color_rgba8(bg.r, bg.g, bg.b, bg.a);
+                                    if let Some(path) = rounded_rect_path_corners_xy(rect.x, rect.y, button_w, rect.h,
+                                        button_box.radii, button_box.radii_y)
+                                    {
+                                        target.guarded_fill_path(&path, &paint, tiny_skia::FillRule::Winding, ts, clip_mask);
+                                    }
+                                }
+                                // The button's border is an ordinary CSS
+                                // border: every style (outset, inset, dashed,
+                                // double) and per-corner radii.
+                                paint_border(target, &Rect::new(rect.x, rect.y, button_w, rect.h),
+                                    &button_box.border, &button_box.border_colors, &button_box.border_styles,
+                                    &button_box.radii, &button_box.radii_y, a2, ts, clip_mask);
                             }
                         }
                         if let Some((ref mut fs, ref mut sc)) = text_ctx {
@@ -10984,7 +12656,7 @@ pub(crate) fn replay_commands_on_surface(
                                 *fs,
                                 *sc,
                                 scale,
-                                rect.x + 8.0,
+                                rect.x + bor_l + pad_l,
                                 button_text_y,
                                 crate::widgets::CHOOSE,
                                 file_button_font_family,
@@ -11020,7 +12692,7 @@ pub(crate) fn replay_commands_on_surface(
                                 *fs,
                                 *sc,
                                 scale,
-                                rect.x + button_w + 8.0,
+                                rect.x + button_w + button_box.margin_inline_end,
                                 text_y,
                                 name,
                                 font_family,
@@ -11123,7 +12795,14 @@ pub(crate) fn replay_commands_on_surface(
                         } else {
                             1.0
                         };
-                        if !display_text.is_empty() && placeholder_alpha > 0.0 {
+                        let vertical_ink = typography.and_then(|style| style.layout.as_deref())
+                            .and_then(|layout| layout.vertical_ink.as_deref());
+                        if let Some(commands) = vertical_ink {
+                            if let Some((ref mut fs, ref mut sc)) = text_ctx {
+                                paint_vertical_control_ink(target, *fs, *sc, commands, scale, rect,
+                                    *content_scroll, a2 * placeholder_alpha, clip_mask);
+                            }
+                        } else if !display_text.is_empty() && placeholder_alpha > 0.0 {
                             if let Some((ref mut fs, ref mut sc)) = text_ctx {
                                 let text_font_size =
                                     typography.map_or(*font_size, |style| style.font_size);
@@ -11142,7 +12821,15 @@ pub(crate) fn replay_commands_on_surface(
                                 let word_spacing =
                                     typography.map_or(0.0, |style| style.word_spacing);
                                 let current = if value.is_empty() { *placeholder_color } else { *color };
-                                let paint_opacity = a2 * placeholder_alpha;
+                                // css-pseudo-4 / Chrome 155: `::placeholder` opacity is a group
+                                // effect, so a glyph covers its own shadow before both
+                                // fade. Shadowed translucent placeholders paint into a
+                                // control-sized layer composited once at that opacity.
+                                let group_alpha = if placeholder_alpha < 1.0
+                                    && typography.is_some_and(|style| !style.shadow.is_empty())
+                                { placeholder_alpha } else { 1.0 };
+                                let inner_alpha = placeholder_alpha / group_alpha;
+                                let paint_opacity = a2 * inner_alpha;
                                 let (c, text_stroke) = control_text_paint(typography, current, paint_opacity);
                                 // Vertically center the text in the element
                                 let line_h = match typography {
@@ -11174,7 +12861,15 @@ pub(crate) fn replay_commands_on_surface(
                                 } else {
                                     rect.y + (rect.h - line_h) / 2.0
                                 };
-                                let text_w = if typography
+                                let rtl = *direction == crate::types::Direction::RTL;
+                                let signed_origin = if rtl && !*vertical && tag == "input"
+                                    && crate::types::input_uses_minimum_normal_line_height(input_type)
+                                    && let Some(style) = typography
+                                {
+                                    Some(super::horizontal_rtl_input_origin(fs, display_text, style, line_h,
+                                        scale, rect.w, *text_align, *text_indent))
+                                } else { None };
+                                let text_w = if signed_origin.is_some() || typography
                                     .is_some_and(|style| style.layout.is_some())
                                 {
                                     0.0
@@ -11194,14 +12889,13 @@ pub(crate) fn replay_commands_on_surface(
                                         crate::layout::inline_layout::stretch_from_percent(
                                             text_font_stretch,
                                         ),
-                                        typography.and_then(|style| style.font_features.as_deref()),
+                                        typography.and_then(|style| style.font_features.as_deref()), typography.and_then(|style| style.font_synthesis.size_adjust),
                                     ) + letter_spacing
                                         * display_text.chars().count().saturating_sub(1) as f32
                                         + word_spacing
-                                            * display_text.chars().filter(|ch| *ch == ' ').count()
+                                            * display_text.chars().filter(|&ch| crate::layout::text::is_word_separator(ch)).count()
                                                 as f32
                                 };
-                                let rtl = *direction == crate::types::Direction::RTL;
                                 let alignment = match text_align {
                                     crate::types::TextAlign::Center => 0.5,
                                     crate::types::TextAlign::Right => 1.0,
@@ -11209,17 +12903,34 @@ pub(crate) fn replay_commands_on_surface(
                                     crate::types::TextAlign::End if !rtl => 1.0,
                                     _ => 0.0,
                                 };
-                                let text_x = rect.x
-                                    + if typography.is_some_and(|style| style.layout.is_some()) {
-                                        0.0
-                                    } else {
-                                        (rect.w - text_w).max(0.0) * alignment
-                                    }
-                                    + text_indent * if rtl { -1.0 } else { 1.0 }
-                                    - content_scroll.0;
+                                let origin = signed_origin.map_or_else(|| {
+                                    rect.x
+                                        + if typography.is_some_and(|style| style.layout.is_some()) {
+                                            0.0
+                                        } else {
+                                            (rect.w - text_w).max(0.0) * alignment
+                                        }
+                                        + text_indent * if rtl { -1.0 } else { 1.0 }
+                                }, |offset| rect.x + offset);
+                                let text_x = origin - content_scroll.0;
                                 let text_y = text_y - content_scroll.1;
+                                // A textarea's lines start on a device pixel, as body
+                                // text runs do (WPT `trailing-space-and-text-alignment-*`
+                                // compare its glyph edges with a div's).
+                                let (text_x, text_y) = if typography.is_some_and(|style| style.layout.is_some()) {
+                                    ((text_x * scale).round() / scale, (text_y * scale).round() / scale)
+                                } else { (text_x, text_y) };
+                                // Its overflow clip snaps to device pixels as a
+                                // block's does (`PushClip` from the builder), so a
+                                // box at a fractional x does not fade its first
+                                // glyph column (WPT `trailing-space-and-text-alignment-*`).
+                                let clip_rect = if typography.is_some_and(|style| style.layout.is_some()) {
+                                    let snap = |v: f32| (v * scale).round() / scale;
+                                    let (left, top) = (snap(rect.x), snap(rect.y));
+                                    Rect::new(left, top, snap(rect.x + rect.w) - left, snap(rect.y + rect.h) - top)
+                                } else { Rect::new(rect.x, rect.y, rect.w, rect.h) };
                                 let control_clip = clip_cache.rect(
-                                    &rect,
+                                    &clip_rect,
                                     &[0.0; 4],
                                     &[0.0; 4],
                                     pw,
@@ -11231,6 +12942,10 @@ pub(crate) fn replay_commands_on_surface(
                                     .as_ref()
                                     .map(|mask| mask.mask.as_ref())
                                     .or(clip_mask);
+                                let visibility = typography.and_then(|style| style.glyph_paint.as_deref())
+                                    .and_then(|paint| paint.text_visibility.as_deref())
+                                    .or_else(|| glyph_paint_stack.iter().rev()
+                                        .find_map(|paint| paint.text_visibility.as_deref()));
                                 let selection_rects: Vec<_> = match (text_selection, typography) {
                                     (Some(selection), Some(typography)) if !value.is_empty() => {
                                         painted_control_selection(
@@ -11254,14 +12969,15 @@ pub(crate) fn replay_commands_on_surface(
                                     }
                                     _ => Vec::new(),
                                 };
-                                if let Some(selection) = text_selection {
+                                if let Some(selection) = text_selection.as_ref().filter(|_|
+                                    visibility.is_none_or(|visibility| visibility.covers_text(display_text.len()))) {
                                     let mut paint = Paint::default();
                                     paint.set_color(selection.background.to_tiny_skia());
                                     for area in &selection_rects {
                                         if let Some(area) =
                                             SkRect::from_xywh(area.x, area.y, area.w, area.h)
                                         {
-                                            target.fill_rect(
+                                            target.guarded_fill_rect(
                                                 area,
                                                 &paint,
                                                 Transform::identity(),
@@ -11270,22 +12986,61 @@ pub(crate) fn replay_commands_on_surface(
                                         }
                                     }
                                 }
+                                let group_origin = (group_alpha < 1.0)
+                                    .then(|| ((rect.x * scale).floor(), (rect.y * scale).floor()));
+                                let mut group_layer = group_origin.and_then(|_| Pixmap::new(
+                                    ((rect.w * scale).ceil() as u32 + 2).max(1),
+                                    ((rect.h * scale).ceil() as u32 + 2).max(1)));
+                                let (paint_x, paint_y, paint_clip) = match (&group_layer, group_origin) {
+                                    (Some(_), Some((ox, oy))) => (text_x - ox / scale, text_y - oy / scale, None),
+                                    _ => (text_x, text_y, value_clip),
+                                };
+                                let shadow_clip = if group_layer.is_some() { None } else { clip_mask };
+                                let layer_target: &mut Pixmap = match group_layer.as_mut() {
+                                    Some(layer) => layer,
+                                    None => &mut *target,
+                                };
+                                // A textarea paints the lines the inline engine laid out
+                                // (`textarea_lines`), one piece per line, bidi segment
+                                // or placed word; other controls paint one line.
+                                let pieces: Vec<(std::ops::Range<usize>, f32, f32)> =
+                                    match typography.filter(|style| style.layout.is_some()) {
+                                        Some(style) => textarea_lines::textarea_lines(*fs, display_text, style, line_h)
+                                            .paint_pieces(!style.layout.as_ref().is_some_and(|layout| layout.white_space.preserves_spaces()), {
+                                                // Only lines that can reach the box paint;
+                                                // shadows widen the band.
+                                                let reach = line_h * 2.0 + style.shadow.iter()
+                                                    .map(|shadow| shadow.offset_y.abs() + shadow.blur * 3.0)
+                                                    .fold(0.0f32, f32::max);
+                                                let (top, bottom) = (rect.y, rect.y + rect.h);
+                                                Some((top - text_y - reach, bottom - text_y + reach))
+                                            }),
+                                        None => vec![(0..display_text.len(), 0.0, 0.0)],
+                                    };
+                                let whole = pieces.len() == 1 && pieces[0].0 == (0..display_text.len());
+                                let piece_visibility: Vec<Option<super::display_list::TextVisibility>> = pieces.iter()
+                                    .map(|(range, _, _)| if whole { None } else {
+                                        visibility.and_then(|visibility| visibility.fragment(&display_text[range.clone()], range.start))
+                                    }).collect();
+                                let piece_visibility_of = |index: usize| if whole { visibility } else { piece_visibility[index].as_ref() };
                                 for shadow in typography
                                     .map_or(&[][..], |style| style.shadow.as_ref())
                                     .iter()
                                     .rev()
                                 {
+                                    for (index, (range, piece_x, piece_y)) in pieces.iter().enumerate() {
                                     paint_text_shadow(
-                                        target,
+                                        layer_target,
                                         *fs,
                                         *sc,
                                         scale,
-                                        text_x + shadow.offset_x,
-                                        text_y + shadow.offset_y,
+                                        paint_x + piece_x + shadow.offset_x,
+                                        paint_y + piece_y + shadow.offset_y,
                                         &ShadowText {
+                                            visibility: piece_visibility_of(index),
                                             font_features: typography.and_then(|style| style.font_features.as_deref()),
                                             font_synthesis: typography.map_or(*font_synthesis, |style| style.font_synthesis),
-                                            text: display_text,
+                                            text: &display_text[range.clone()],
                                             font_family: text_font_family,
                                             font_size: text_font_size,
                                             font_weight: text_font_weight,
@@ -11294,43 +13049,49 @@ pub(crate) fn replay_commands_on_surface(
                                             line_height: line_h,
                                             color: apply_opacity(
                                                 &shadow.color,
-                                                a2 * placeholder_alpha,
+                                                a2 * inner_alpha,
                                             ),
                                             blur: shadow.blur,
                                             letter_spacing,
                                             word_spacing,
                                             small_caps: false,
-                                            layout: typography.and_then(|style| style.layout),
                                             stroke: control_text_paint(typography, current, 1.0).1,
                                         },
-                                        clip_mask,
+                                        shadow_clip,
                                         transform_depth == 0,
                                     );
+                                    }
                                 }
                                 let default_decoration =
                                     super::display_list::TextDecoration::default();
                                 let decoration = typography
                                     .map_or(&default_decoration, |style| &style.decoration);
                                 let faded_decoration;
-                                let decoration = if placeholder_alpha < 1.0 {
+                                let decoration = if inner_alpha < 1.0 {
                                     faded_decoration = {
                                         let mut decoration = decoration.clone();
                                         decoration.color =
-                                            apply_opacity(&decoration.color, placeholder_alpha);
+                                            apply_opacity(&decoration.color, inner_alpha);
+                                        if let Some((stroke, _, _)) = decoration.stroke.as_mut() {
+                                            *stroke = apply_opacity(stroke, inner_alpha);
+                                        }
                                         decoration
                                     };
                                     &faded_decoration
                                 } else {
                                     decoration
                                 };
-                                draw_text_cmd_with_gradient(
-                                    target,
+                                for (index, (range, piece_x, piece_y)) in pieces.iter().enumerate() {
+                                let piece_text = &display_text[range.clone()];
+                                let visibility = piece_visibility_of(index);
+                                draw_text_cmd_with_visibility(
+                                    layer_target,
                                     *fs,
                                     *sc,
                                     scale,
-                                    text_x,
-                                    text_y,
-                                    display_text,
+                                    paint_x + piece_x,
+                                    paint_y + piece_y,
+                                    piece_text,
                                     text_font_family,
                                     text_font_size,
                                     text_font_weight,
@@ -11342,17 +13103,26 @@ pub(crate) fn replay_commands_on_surface(
                                     letter_spacing,
                                     word_spacing,
                                     false,
-                                    value_clip,
+                                    paint_clip,
                                     None,
-                                    text_selection.as_ref().map(|selection| TextPaintSelection {
+                                    text_selection.as_ref().map(|selection| TextGlyphSelection {
                                         rects: &selection_rects,
                                         foreground: selection.foreground,
+                                        visible_background: visibility.filter(|visibility| !visibility.covers_text(piece_text.len()))
+                                            .map(|_| selection.background),
+                                        phase: SelectionPhase::Both,
                                     }),
-                                    typography.and_then(|style| style.layout),
                                     typography.and_then(|style| style.font_features.as_deref()),
                                     typography.map_or(*font_synthesis, |style| style.font_synthesis),
                                     text_stroke,
+                                    visibility,
                                 );
+                                }
+                                if let (Some(layer), Some((ox, oy))) = (group_layer.as_ref(), group_origin) {
+                                    target.draw_pixmap(ox as i32, oy as i32, layer.as_ref(),
+                                        &tiny_skia::PixmapPaint { opacity: group_alpha, ..tiny_skia::PixmapPaint::default() },
+                                        Transform::identity(), value_clip);
+                                }
                             }
                         }
                         // **The spinner, drawn after the field's own text.**
@@ -11370,7 +13140,7 @@ pub(crate) fn replay_commands_on_surface(
                     }
                     ("input", "range") => {
                         if *appearance_none {
-                            continue;
+                            break 'form;
                         }
                         // Use Slider widget
                         // ⛔ The SPEC's number parser, the same one the click
@@ -11403,9 +13173,19 @@ pub(crate) fn replay_commands_on_surface(
                         slider.width = rect.w;
                         slider.height = rect.h;
                         (slider.vertical, slider.reversed) = slider_orientation.axes(*vertical, *direction);
-                        if let Some(accent) = accent_color {
-                            slider.colors.accent = (accent.r, accent.g, accent.b, accent.a);
-                            slider.colors.background = slider.colors.accent;
+                        // The filled track and thumb take the accent (Chrome
+                        // 155's default is #0075FF), opaque over white; a
+                        // light accent (under 3:1 against the #EFEFEF track)
+                        // gets a dark #3B3B3B unfilled track, and both track
+                        // parts a #858585 border.
+                        let accent = accent_color.unwrap_or(crate::types::Color::rgb(0, 117, 255));
+                        let fill = crate::widgets::accent_over_white(accent);
+                        slider.colors.accent = (fill.r, fill.g, fill.b, 255);
+                        slider.colors.background = slider.colors.accent;
+                        if crate::widgets::accent_needs_dark_track(accent) {
+                            slider.track_color = crate::widgets::LIGHT_ACCENT_INK;
+                            slider.track_border = (133, 133, 133, 255);
+                            slider.fill_border = Some((133, 133, 133, 255));
                         }
                         slider.paint(target, rect.x, rect.y, scale);
                     }
@@ -11440,14 +13220,14 @@ pub(crate) fn replay_commands_on_surface(
                                         scale,
                                         font_family,
                                         crate::layout::inline_layout::stretch_from_percent(100.0),
-                                        value_typography.as_deref().and_then(|style| style.font_features.as_deref()),
+                                        value_typography.as_deref().and_then(|style| style.font_features.as_deref()), value_typography.as_deref().and_then(|style| style.font_synthesis.size_adjust),
                                     );
                                 let line_h = *font_size * 1.2;
                                 let c = apply_opacity(color, a2);
                                 let label_x =
                                     rect.x + (rect.w - text_w).max(0.0) / 2.0 + text_indent * scale;
                                 if label_x + text_w <= rect.x || label_x >= rect.x + rect.w {
-                                    continue;
+                                    break 'form;
                                 }
                                 draw_control_text_features(
                                     target,
@@ -11513,6 +13293,14 @@ pub(crate) fn replay_commands_on_surface(
                         }
                     }
                 }
+                }
+                if let Some((layer, layer_scale, ox, oy)) = form_layer {
+                    let device = layer_stack.last_mut().map(|l| &mut l.pixmap).unwrap_or(pixmap);
+                    device.draw_pixmap(0, 0, layer.as_ref(), &tiny_skia::PixmapPaint {
+                        quality: tiny_skia::FilterQuality::Bilinear,
+                        ..tiny_skia::PixmapPaint::default()
+                    }, outer_ts.pre_translate(ox, oy).pre_scale(1.0 / layer_scale, 1.0 / layer_scale), outer_clip);
+                }
             }
 
             PaintCmd::TextShadow {
@@ -11534,39 +13322,39 @@ pub(crate) fn replay_commands_on_surface(
                 small_caps,
             } => {
                 if let Some((ref mut fs, ref mut sc)) = text_ctx {
-                    let (text_scale, text_x, text_y) = transformed_text_origin(&ts, *x, *y);
                     let target = layer_stack
                         .last_mut()
                         .map(|layer| &mut layer.pixmap)
                         .unwrap_or(pixmap);
-                    paint_text_shadow(
-                        target,
-                        *fs,
-                        *sc,
-                        text_scale,
-                        text_x,
-                        text_y,
-                        &ShadowText {
-                            font_features: font_features.as_deref(),
-                            font_synthesis: *font_synthesis,
-                            text,
-                            font_family,
-                            font_size: *font_size,
-                            font_weight: *font_weight,
-                            font_style: *font_style,
-                            font_stretch: *font_stretch,
-                            line_height: *line_height,
-                            color: apply_opacity(color, 1.0),
-                            blur: *blur,
-                            letter_spacing: *letter_spacing,
-                            word_spacing: *word_spacing,
-                            small_caps: *small_caps,
-                            layout: None,
-                            stroke: text_stroke_stack.last().copied(),
-                        },
-                        clip_mask,
-                        transform_depth == 0,
-                    );
+                    let shadow = ShadowText {
+                        visibility: glyph_paint_stack.iter().rev().find_map(|paint| paint.text_visibility.as_deref()),
+                        font_features: font_features.as_deref(),
+                        font_synthesis: *font_synthesis,
+                        text,
+                        font_family,
+                        font_size: *font_size,
+                        font_weight: *font_weight,
+                        font_style: *font_style,
+                        font_stretch: *font_stretch,
+                        line_height: *line_height,
+                        color: apply_opacity(color, 1.0),
+                        blur: *blur,
+                        letter_spacing: *letter_spacing,
+                        word_spacing: *word_spacing,
+                        small_caps: *small_caps,
+                        stroke: text_stroke_stack.last().copied(),
+                    };
+                    // A rotating, skewing or anisotropic transform (a
+                    // vertical line's `PushTransform`) turns the shadow with
+                    // its glyphs, as `draw_transformed_text_cmd` does.
+                    let axis_aligned = ts.kx == 0.0 && ts.ky == 0.0 && ts.sx == ts.sy && ts.sx > 0.0;
+                    if transform_stack.is_empty() || axis_aligned {
+                        let (text_scale, text_x, text_y) = transformed_text_origin(&ts, *x, *y);
+                        paint_text_shadow(target, *fs, *sc, text_scale, text_x, text_y, &shadow,
+                            clip_mask, transform_depth == 0);
+                    } else {
+                        draw_transformed_text_shadow(target, *fs, *sc, ts, *x, *y, &shadow, clip_mask);
+                    }
                 }
             }
 
@@ -11633,7 +13421,7 @@ pub(crate) fn replay_commands_on_surface(
                         let mut fill = Paint::default();
                         fill.set_color(SkColor::from_rgba8(rgba[0], rgba[1], rgba[2], 255));
                         if let Some(rect) = SkRect::from_xywh(clip.x, clip.y, clip.w, clip.h) {
-                            target.fill_rect(rect, &fill, ts, bg_clip_ref);
+                            target.guarded_fill_rect(rect, &fill, ts, bg_clip_ref);
                         }
                     } else if *repeat_x_mode == 1 && *repeat_y_mode == 1
                         && data.rendering() == crate::types::ImageRendering::Auto
@@ -11650,7 +13438,7 @@ pub(crate) fn replay_commands_on_surface(
                             ..Paint::default()
                         };
                         if let Some(rect) = SkRect::from_xywh(clip.x, clip.y, clip.w, clip.h) {
-                            target.fill_rect(rect, &fill, ts, bg_clip_ref);
+                            target.guarded_fill_rect(rect, &fill, ts, bg_clip_ref);
                         }
                     } else if *repeat_x_mode != 0 || *repeat_y_mode != 0 {
                         let visible = visible_background_area(*clip, target.width(), target.height(), ts);
@@ -11715,6 +13503,144 @@ pub(crate) fn replay_commands_on_surface(
             }
         }
     }
+    if let Some(saved) = pending_crossing_restore.take() {
+        saved.restore(layer_stack.last_mut().map(|l| &mut l.pixmap).unwrap_or(pixmap));
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// (restores, saved pixels) — saved pixels bound the extra copy work.
+    static CROSSING_DAMAGE_RESTORES: std::cell::Cell<(u64, u64)> = const { std::cell::Cell::new((0, 0)) };
+}
+
+#[cfg(test)]
+pub(crate) fn crossing_damage_restores_for_test() -> (u64, u64) {
+    CROSSING_DAMAGE_RESTORES.with(std::cell::Cell::get)
+}
+
+/// Conservative geometry of a draw tiny-skia may rasterize through its
+/// strength-reduced (Source) pipeline: an opaque shader under SourceOver
+/// takes that path only when no mask is supplied (blitter.rs). Translucent
+/// ink blends identically under a full-coverage damage mask and keeps the
+/// cheaper masked path.
+struct OpaqueInkSupport {
+    /// Superset of every pixel the draw may touch (CSS px, pre-transform).
+    ink: Rect,
+    /// Region every pixel of which receives full coverage.
+    solid_interior: Option<Rect>,
+    /// Region no pixel of which receives any ink.
+    hollow: Option<Rect>,
+}
+
+fn inset_rect(rect: Rect, inset: f32) -> Option<Rect> {
+    (inset.is_finite() && 2.0 * inset < rect.w && 2.0 * inset < rect.h)
+        .then(|| Rect::new(rect.x + inset, rect.y + inset, rect.w - 2.0 * inset, rect.h - 2.0 * inset))
+}
+
+fn opaque_ink_support(cmd: &PaintCmd) -> Option<OpaqueInkSupport> {
+    let max = |values: &[f32]| values.iter().copied().fold(0.0_f32, f32::max);
+    match cmd {
+        PaintCmd::FillRect { rect, color, radius, radius_y }
+        | PaintCmd::BackgroundColor { rect, color, radius, radius_y, .. } if color.a == 255 => {
+            Some(OpaqueInkSupport { ink: *rect, hollow: None,
+                solid_interior: inset_rect(*rect, max(radius).max(max(radius_y))) })
+        }
+        PaintCmd::Border { rect, widths, colors, radii, radii_y, opacity, .. }
+            if *opacity >= 1.0 && colors.iter().any(|c| c.a == 255) => {
+            Some(OpaqueInkSupport { ink: *rect, solid_interior: None,
+                hollow: inset_rect(*rect, max(widths) + max(radii).max(max(radii_y))) })
+        }
+        // `rect` is the outer ink box (width and offset already folded in by
+        // the builder); every outline style strokes inside it.
+        PaintCmd::Outline { rect, width, color, radii, radii_y, .. } if color.a == 255 => {
+            Some(OpaqueInkSupport { ink: *rect, solid_interior: None,
+                hollow: inset_rect(*rect, *width + max(radii).max(max(radii_y))) })
+        }
+        PaintCmd::ResizeGrip { rect, color, .. } if color.a == 255 => {
+            Some(OpaqueInkSupport { ink: *rect, solid_interior: None, hollow: None })
+        }
+        PaintCmd::HorizontalRule { x1, y1, x2 } => {
+            let (left, right) = (x1.min(*x2), x1.max(*x2));
+            Some(OpaqueInkSupport { ink: Rect::new(left - 2.0, y1 - 2.0, right - left + 4.0, 4.0),
+                solid_interior: None, hollow: None })
+        }
+        // Linear gradients with all-opaque stops are opaque shaders.
+        PaintCmd::Gradient { clip, gradient_type: 1 | 3, stops, space, .. }
+            if *space != super::display_list::BackgroundPaintSpace::Viewport
+                && stops.iter().all(|(c, _)| c.a == 255) => {
+            Some(OpaqueInkSupport { ink: *clip, solid_interior: None, hollow: None })
+        }
+        _ => None,
+    }
+}
+
+/// Retained pixels of a crossing draw's conservative device ink box that lie
+/// outside the device-pixel-aligned damage region.
+struct CrossingDamageRestore {
+    ink: (u32, u32, u32, u32),
+    damage: (u32, u32, u32, u32),
+    pixels: Vec<tiny_skia::PremultipliedColorU8>,
+}
+
+impl CrossingDamageRestore {
+    /// `bounds`/`clip` are viewport CSS px. Refuses (keeping the masked path)
+    /// unless the damage maps exactly onto whole device pixels, so restored
+    /// pixels are precisely those the damage mask would have left untouched.
+    fn save(pixmap: &Pixmap, bounds: Rect, clip: Rect, scale: f32) -> Option<Self> {
+        if !scale.is_finite() || scale <= 0.0 {
+            return None;
+        }
+        let device = |value: f32| -> Option<f32> {
+            let value = value * scale;
+            (value.is_finite() && value == value.round()).then_some(value)
+        };
+        let (pw, ph) = (pixmap.width() as f32, pixmap.height() as f32);
+        let damage = [device(clip.x)?, device(clip.y)?, device(clip.right())?, device(clip.bottom())?];
+        let damage = (damage[0].clamp(0.0, pw) as u32, damage[1].clamp(0.0, ph) as u32,
+            damage[2].clamp(0.0, pw) as u32, damage[3].clamp(0.0, ph) as u32);
+        // Two device pixels beyond the outer ink box cover AA support.
+        let fringe = 2.0;
+        let ink = [
+            (bounds.x * scale).floor() - fringe, (bounds.y * scale).floor() - fringe,
+            (bounds.right() * scale).ceil() + fringe, (bounds.bottom() * scale).ceil() + fringe,
+        ];
+        if !ink.iter().all(|value| value.is_finite()) {
+            return None;
+        }
+        let ink = (ink[0].clamp(0.0, pw) as u32, ink[1].clamp(0.0, ph) as u32,
+            ink[2].clamp(0.0, pw) as u32, ink[3].clamp(0.0, ph) as u32);
+        if ink.2 <= ink.0 || ink.3 <= ink.1 || damage.2 <= damage.0 || damage.3 <= damage.1 {
+            return None;
+        }
+        let stride = pixmap.width() as usize;
+        let mut pixels = Vec::with_capacity(((ink.2 - ink.0) * (ink.3 - ink.1)) as usize);
+        for row in pixmap.pixels().chunks_exact(stride).skip(ink.1 as usize).take((ink.3 - ink.1) as usize) {
+            pixels.extend_from_slice(&row[ink.0 as usize..ink.2 as usize]);
+        }
+        Some(Self { ink, damage, pixels })
+    }
+
+    fn restore(self, pixmap: &mut Pixmap) {
+        let Self { ink, damage, pixels } = self;
+        let stride = pixmap.width() as usize;
+        let width = (ink.2 - ink.0) as usize;
+        for (offset, row) in pixmap.pixels_mut().chunks_exact_mut(stride)
+            .skip(ink.1 as usize).take((ink.3 - ink.1) as usize).enumerate()
+        {
+            let y = ink.1 + offset as u32;
+            let saved = &pixels[offset * width..(offset + 1) * width];
+            let row = &mut row[ink.0 as usize..ink.2 as usize];
+            if y < damage.1 || y >= damage.3 {
+                row.copy_from_slice(saved);
+                continue;
+            }
+            let inside_left = damage.0.clamp(ink.0, ink.2) - ink.0;
+            let inside_right = damage.2.clamp(ink.0, ink.2) - ink.0;
+            row[..inside_left as usize].copy_from_slice(&saved[..inside_left as usize]);
+            row[inside_right as usize..].copy_from_slice(&saved[inside_right as usize..]);
+        }
+    }
 }
 
 // ── Helpers ──────────────────────────────────────────────────────────────────
@@ -11767,7 +13693,7 @@ fn composite_masked_layers_with_transform(target: &mut Pixmap, layer: &Pixmap,
             -transform.tx / transform.sx, -transform.ty / transform.sy);
         return;
     }
-    let Some(inverse) = transform.invert() else { return; };
+    let Some(inverse) = transform.checked_invert() else { return; };
     if !inverse.is_finite() { return; }
     let viewport = crate::types::transformed_rect(
         Rect::new(0.0, 0.0, layer.width() as f32, layer.height() as f32), inverse);
@@ -12344,7 +14270,7 @@ fn affine_bitmap_masks_match_inverse_coordinate_reference() {
             Transform::from_row(1.0,0.25,0.5,1.0,5.0,-3.0),
             Transform::from_row(-1.0,0.0,0.0,1.0,44.0,-4.0)] {
             let transform = Transform::from_scale(scale, scale).pre_translate(-2.0,-3.0).pre_concat(css);
-            let inverse = transform.invert().unwrap();
+            let inverse = transform.checked_invert().unwrap();
             for no_clip in [false, true] {
                 for luminance in [false, true] {
                     let mask = MaskLayer { clip: rect, no_clip, origin: rect, tile: rect,
@@ -12471,6 +14397,18 @@ fn cropped_mask_composite_matches_full_surface_reference() {
 }
 
 fn border_side_path(rect: Rect, widths: [f32; 4], side: usize) -> Option<tiny_skia::Path> {
+    border_side_path_with_hard_corners(rect, widths, side, [false; 2])
+}
+
+/// A square border side's miter trapezoid. A `hard` start/end corner instead
+/// extends the side over that whole corner square, for a later neighbor to
+/// antialias its own mitered half on top.
+fn border_side_path_with_hard_corners(
+    rect: Rect,
+    widths: [f32; 4],
+    side: usize,
+    hard: [bool; 2],
+) -> Option<tiny_skia::Path> {
     let (x0, y0) = (rect.x, rect.y);
     let (x1, y1) = (rect.x + rect.w, rect.y + rect.h);
     let [top, right, bottom, left] = widths;
@@ -12501,6 +14439,20 @@ fn border_side_path(rect: Rect, widths: [f32; 4], side: usize) -> Option<tiny_sk
         ],
         _ => return None,
     };
+    let mut points = points;
+    // Inner start/end vertices slide to the adjacent outer edge.
+    let (hard_start, hard_end) = match side {
+        0 => ((x0, y0 + top), (x1, y0 + top)),
+        1 => ((x1 - right, y0), (x1 - right, y1)),
+        2 => ((x1, y1 - bottom), (x0, y1 - bottom)),
+        _ => ((x0 + left, y1), (x0 + left, y0)),
+    };
+    if hard[0] {
+        points[3] = hard_start;
+    }
+    if hard[1] {
+        points[2] = hard_end;
+    }
     let mut path = PathBuilder::new();
     path.move_to(points[0].0, points[0].1);
     for point in points.iter().skip(1) {
@@ -12508,6 +14460,221 @@ fn border_side_path(rect: Rect, widths: [f32; 4], side: usize) -> Option<tiny_sk
     }
     path.close();
     path.finish()
+}
+
+/// Differently colored sides that share one translucent alpha paint as an
+/// opacity group, as Blink does: opaque sides in a bounded layer (so the
+/// corner joins stay seam-free), composited once at the shared alpha.
+/// Returns false when the border does not qualify.
+fn paint_translucent_border_as_group(
+    target: &mut Pixmap,
+    rect: &Rect,
+    widths: &[f32; 4],
+    colors: &[Color; 4],
+    styles: &[u8; 4],
+    radii: &[f32; 4],
+    radii_y: &[f32; 4],
+    opacity: f32,
+    ts: Transform,
+    clip_mask: Option<&tiny_skia::Mask>,
+) -> bool {
+    let visible: Vec<usize> = (0..4).filter(|&side| widths[side] > 0.0 && styles[side] != 0
+        && colors[side].a != 0).collect();
+    let Some(&first) = visible.first() else { return false; };
+    let shared = apply_opacity(&colors[first], opacity).a;
+    let alpha_of = |side: usize| apply_opacity(&colors[side], opacity).a;
+    // Sides with different alphas, at least one translucent, partition the
+    // corner diagonals: each side paints alone and the layers add, so an
+    // antialiased join pixel is the coverage-weighted mix (Chrome 154 gives
+    // 152 between 126 and 178 grey), not a lighter double-composited seam.
+    let mixed_alpha = visible.len() >= 2
+        && visible.iter().any(|&side| alpha_of(side) != shared)
+        && visible.iter().any(|&side| alpha_of(side) < 255);
+    if !mixed_alpha && (visible.len() < 2 || shared == 255 || shared == 0
+        || visible.iter().all(|&side| (colors[side].r, colors[side].g, colors[side].b)
+            == (colors[first].r, colors[first].g, colors[first].b)))
+    {
+        return false;
+    }
+    let Some(bounds) = transformed_bounds_to_viewport(ts, *rect, 1.0) else { return false; };
+    let left = (bounds.x - 1.0).floor().clamp(0.0, target.width() as f32) as i32;
+    let top = (bounds.y - 1.0).floor().clamp(0.0, target.height() as f32) as i32;
+    let right = (bounds.right() + 1.0).ceil().clamp(0.0, target.width() as f32) as i32;
+    let bottom = (bounds.bottom() + 1.0).ceil().clamp(0.0, target.height() as f32) as i32;
+    if right <= left || bottom <= top {
+        return true;
+    }
+    let Some(mut layer) = Pixmap::new((right - left) as u32, (bottom - top) as u32) else {
+        return false;
+    };
+    let layer_ts = ts.post_translate(-left as f32, -top as f32);
+    if mixed_alpha {
+        // Side k's coverage is the growth of the exact union of sides 0..=k,
+        // each union painted as one opaque path, so joins sum to full cover.
+        let Some(mut union) = Pixmap::new(layer.width(), layer.height()) else { return false; };
+        let mut previous = vec![0u8; (layer.width() * layer.height()) as usize];
+        let mut included = [Color::rgba(0, 0, 0, 0); 4];
+        for &side in &visible {
+            included[side] = Color::rgba(0, 0, 0, 255);
+            union.fill(tiny_skia::Color::TRANSPARENT);
+            paint_border(&mut union, rect, widths, &included, styles, radii, radii_y, 1.0,
+                layer_ts, None);
+            let color = apply_opacity(&colors[side], opacity);
+            let premultiplied = [color.r, color.g, color.b].map(|c| c as f32 * color.a as f32 / 255.0);
+            let alpha = color.a as f32;
+            let coverage = union.data().chunks_exact(4).map(|pixel| pixel[3]);
+            for ((out, cover), before) in layer.data_mut().chunks_exact_mut(4).zip(coverage)
+                .zip(previous.iter_mut())
+            {
+                let grown = cover.saturating_sub(*before) as f32 / 255.0;
+                *before = cover.max(*before);
+                if grown <= 0.0 {
+                    continue;
+                }
+                for channel in 0..3 {
+                    out[channel] = (out[channel] as f32 + premultiplied[channel] * grown).round()
+                        .min(255.0) as u8;
+                }
+                out[3] = (out[3] as f32 + alpha * grown).round().min(255.0) as u8;
+                for channel in 0..3 {
+                    out[channel] = out[channel].min(out[3]);
+                }
+            }
+        }
+        target.draw_pixmap(left, top, layer.as_ref(), &tiny_skia::PixmapPaint::default(),
+            Transform::identity(), clip_mask);
+        return true;
+    }
+    let mut opaque = *colors;
+    for &side in &visible {
+        opaque[side].a = 255;
+    }
+    paint_border(&mut layer, rect, widths, &opaque, styles, radii, radii_y, 1.0,
+        ts.post_translate(-left as f32, -top as f32), None);
+    let paint = tiny_skia::PixmapPaint { opacity: shared as f32 / 255.0, ..Default::default() };
+    target.draw_pixmap(left, top, layer.as_ref(), &paint, Transform::identity(), clip_mask);
+    true
+}
+
+fn snap_single_border_side(rect: &Rect, widths: &[f32; 4], styles: &[u8; 4], radii: &[f32; 4],
+    ts: Transform) -> Option<(Rect, [f32; 4])> {
+    let sides: Vec<usize> = (0..4).filter(|&side| widths[side] > 0.0 && styles[side] != 0).collect();
+    let [side] = sides.as_slice() else { return None };
+    if radii.iter().any(|radius| *radius != 0.0) || ts.kx != 0.0 || ts.ky != 0.0
+        || ts.sx <= 0.0 || ts.sy <= 0.0 {
+        return None;
+    }
+    let width = widths[*side];
+    // Only a band-shaped rect (a straight segment whose cross extent is its
+    // width): ordinary one-sided borders on a box keep the box geometry.
+    let cross = if side % 2 == 0 { rect.h } else { rect.w };
+    if (cross - width).abs() > 1e-3 {
+        return None;
+    }
+    let (x0, y0, x1, y1) = match side {
+        0 => (rect.x, rect.y, rect.right(), rect.y + width),
+        1 => (rect.right() - width, rect.y, rect.right(), rect.bottom()),
+        2 => (rect.x, rect.bottom() - width, rect.right(), rect.bottom()),
+        _ => (rect.x, rect.y, rect.x + width, rect.bottom()),
+    };
+    let snap = |value: f32, scale: f32, offset: f32| ((value * scale + offset + 0.5).floor() - offset) / scale;
+    let (x0, x1) = (snap(x0, ts.sx, ts.tx), snap(x1, ts.sx, ts.tx));
+    let (y0, y1) = (snap(y0, ts.sy, ts.ty), snap(y1, ts.sy, ts.ty));
+    let band = if side % 2 == 0 { y1 - y0 } else { x1 - x0 };
+    if band <= 0.0 || x1 <= x0 || y1 <= y0 {
+        return None;
+    }
+    let mut snapped = [0.0; 4];
+    snapped[*side] = band;
+    Some((Rect::new(x0, y0, x1 - x0, y1 - y0), snapped))
+}
+
+/// Border/outline geometry this far from the origin (local px, or device
+/// px once transformed) is clipped to the surface before it is painted.
+/// The rasterizer guard (`raster_guard`) keeps tiny-skia safe on its own;
+/// this bounds the border painter's own work, which is per device pixel
+/// along a side (`pixel_dot_runs` walks every dot of a 1e12px dotted side;
+/// WPT css-ui `outline-with-001-crash`: `outline: solid
+/// 100000000000000000px`; css/printing `huge-font-crash-print`).
+const HUGE_BORDER_COORD: f32 = 1.0e5;
+
+/// A border box (outer `rect`, inward `widths` top/right/bottom/left) with
+/// huge coordinates, clipped to `target`'s area (plus a margin) in local
+/// space: each band keeps the part inside, so the visible pixels are the
+/// same. `Ok(None)`: ordinary geometry, paint as is. `Err`: nothing visible
+/// (or not finite / not invertible), paint nothing.
+fn clip_huge_border(target: &Pixmap, rect: &Rect, widths: &[f32; 4], ts: Transform)
+    -> Result<Option<(Rect, [f32; 4])>, ()> {
+    let values = [rect.x, rect.y, rect.w, rect.h, widths[0], widths[1], widths[2], widths[3]];
+    if values.iter().any(|value| !value.is_finite()) { return Err(()); }
+    let mut device = [tiny_skia::Point::from_xy(rect.x, rect.y), tiny_skia::Point::from_xy(rect.x + rect.w, rect.y),
+        tiny_skia::Point::from_xy(rect.x + rect.w, rect.y + rect.h), tiny_skia::Point::from_xy(rect.x, rect.y + rect.h)];
+    ts.map_points(&mut device);
+    if values.iter().all(|value| value.abs() <= HUGE_BORDER_COORD)
+        && device.iter().all(|point| point.x.abs() <= HUGE_BORDER_COORD && point.y.abs() <= HUGE_BORDER_COORD) {
+        return Ok(None);
+    }
+    let inverse = ts.checked_invert().ok_or(())?;
+    let margin = 64.0;
+    let (w, h) = (target.width() as f32 + margin, target.height() as f32 + margin);
+    let mut corners = [tiny_skia::Point::from_xy(-margin, -margin), tiny_skia::Point::from_xy(w, -margin),
+        tiny_skia::Point::from_xy(w, h), tiny_skia::Point::from_xy(-margin, h)];
+    inverse.map_points(&mut corners);
+    let (mut left, mut top, mut right, mut bottom) = (f32::INFINITY, f32::INFINITY, f32::NEG_INFINITY, f32::NEG_INFINITY);
+    for corner in corners {
+        left = left.min(corner.x); top = top.min(corner.y);
+        right = right.max(corner.x); bottom = bottom.max(corner.y);
+    }
+    let (x0, y0, x1, y1) = (rect.x.max(left), rect.y.max(top),
+        (rect.x + rect.w).min(right), (rect.y + rect.h).min(bottom));
+    if !(x0 < x1 && y0 < y1) { return Err(()); }
+    // Each band's inner edge stays where it was; only its outer part moves.
+    let band = |outer: f32, clipped: f32, width: f32, sign: f32, extent: f32|
+        ((outer + sign * width - clipped) * sign).clamp(0.0, extent);
+    let clipped = [
+        band(rect.y, y0, widths[0], 1.0, y1 - y0),
+        band(rect.x + rect.w, x1, widths[1], -1.0, x1 - x0),
+        band(rect.y + rect.h, y1, widths[2], -1.0, y1 - y0),
+        band(rect.x, x0, widths[3], 1.0, x1 - x0),
+    ];
+    Ok(Some((Rect::new(x0, y0, x1 - x0, y1 - y0), clipped)))
+}
+
+/// An outline ring: `rect` is its outer edge (`ComputedStyle::outline_geometry`),
+/// drawn as a uniform border of `width`. The one outline painter, for HTML
+/// boxes (`PaintCmd::Outline`) and SVG elements (`svg::paint`).
+#[allow(clippy::too_many_arguments)]
+/// The ring of a uniform `width` rounded border on `rect`: its outer
+/// contour and the contour `width` inside it, both from
+/// `types::corner_geometry::contour` (round corners), for an even-odd fill.
+pub(crate) fn rounded_ring_path(rect: Rect, radii: [f32; 4], radii_y: [f32; 4], width: f32) -> Option<tiny_skia::Path> {
+    let frame = (rect.x, rect.y, rect.w, rect.h);
+    let outer = crate::types::corner_geometry::contour(frame, radii, radii_y, [1.0; 4], [0.0; 4]);
+    let inner = crate::types::corner_geometry::contour(frame, radii, radii_y, [1.0; 4], [width; 4]);
+    let mut builder = PathBuilder::new();
+    for polygon in [&outer, &inner] {
+        let Some((&(x, y), rest)) = polygon.split_first() else { continue };
+        builder.move_to(x, y);
+        for &(x, y) in rest {
+            builder.line_to(x, y);
+        }
+        builder.close();
+    }
+    builder.finish()
+}
+
+pub(crate) fn paint_outline(
+    target: &mut Pixmap,
+    rect: &Rect,
+    width: f32,
+    color: Color,
+    style: u8,
+    (radii, radii_y): ([f32; 4], [f32; 4]),
+    ts: Transform,
+    clip_mask: Option<&tiny_skia::Mask>,
+) {
+    let (rx, ry) = reduce_corner_radii_xy(rect.w, rect.h, radii, radii_y);
+    paint_border(target, rect, &[width; 4], &[color; 4], &[style; 4], &rx, &ry, 1.0, ts, clip_mask);
 }
 
 fn paint_border(
@@ -12524,6 +14691,30 @@ fn paint_border(
 ) {
     let alpha = opacity;
     if styles.iter().all(|style| *style == 0) || alpha <= 0.0 {
+        return;
+    }
+    let huge;
+    let (rect, widths, radii, radii_y) = match clip_huge_border(target, rect, widths, ts) {
+        Err(()) => return,
+        Ok(None) => (rect, widths, radii, radii_y),
+        // The corners of such a box lie far outside the surface.
+        Ok(Some(clipped)) => { huge = clipped; (&huge.0, &huge.1, &[0.0; 4], &[0.0; 4]) }
+    };
+    // A lone straight segment (collapsed table edges, column rules) covers
+    // whole device pixels in Chrome 154: its band edges round to the pixel
+    // grid instead of antialiasing a 3px collapsed edge centred on a half
+    // pixel.
+    let snapped_side;
+    let (rect, widths) = match snap_single_border_side(rect, widths, styles, radii, ts) {
+        Some(snapped) => {
+            snapped_side = snapped;
+            (&snapped_side.0, &snapped_side.1)
+        }
+        None => (rect, widths),
+    };
+    if paint_translucent_border_as_group(target, rect, widths, colors, styles, radii, radii_y,
+        alpha, ts, clip_mask)
+    {
         return;
     }
     let pw = target.width();
@@ -12578,10 +14769,11 @@ fn paint_border(
         && uniform_color
         && uniform_style
         && styles[0] == 4
-        && widths[0] >= 3.0
+        && (widths[0] * border_device_scale(ts, 0)).round() >= 3.0
         && colors[0].a != 0
     {
-        let stripe = widths[0] / 3.0;
+        let stripe =
+            widths[0] * snapped_border_fraction(widths[0] * border_device_scale(ts, 0), 1.0, 3.0);
         let mut paint = Paint::default();
         paint.set_color(to_sk_color(&apply_opacity(&colors[0], alpha)));
         paint.anti_alias = true;
@@ -12597,10 +14789,11 @@ fn paint_border(
                 radii.map(|radius| (radius - inset).max(0.0)),
                 radii_y.map(|radius| (radius - inset).max(0.0)),
             ) {
-                target.stroke_path(&path, &paint, &stroke, ts, clip_mask);
+                target.guarded_stroke_path(&path, &paint, &stroke, ts, clip_mask);
             }
         }
     } else if uniform_centerline_fits
+        && max_r > 0.5
         && uniform_width
         && uniform_color
         && uniform_style
@@ -12609,17 +14802,21 @@ fn paint_border(
         && colors[0].a != 0
     {
         let half = widths[0] / 2.0;
+        let (center_w, center_h) = (rect.w - widths[0], rect.h - widths[0]);
+        let center_rx = radii.map(|radius| (radius - half).max(0.0));
+        let center_ry = radii_y.map(|radius| (radius - half).max(0.0));
         if let Some(path) = rounded_rect_path_corners_xy(
             rect.x + half,
             rect.y + half,
-            rect.w - widths[0],
-            rect.h - widths[0],
-            radii.map(|radius| (radius - half).max(0.0)),
-            radii_y.map(|radius| (radius - half).max(0.0)),
+            center_w,
+            center_h,
+            center_rx,
+            center_ry,
         ) {
-            paint_patterned_border_path(
+            paint_closed_patterned_border_path(
                 target,
                 &path,
+                rounded_rect_perimeter(center_w, center_h, center_rx, center_ry),
                 widths[0],
                 styles[0],
                 apply_opacity(&colors[0], alpha),
@@ -12636,7 +14833,7 @@ fn paint_border(
             ),
             tiny_skia::Mask::new(pw, ph),
         ) {
-            mask.fill_path(&path, FillRule::Winding, true, ts);
+            mask.guarded_fill_path(&path, FillRule::Winding, true, ts);
             if let Some(clip) = clip_mask {
                 for (pixel, clip) in mask.data_mut().iter_mut().zip(clip.data()) {
                     *pixel = ((*pixel as u16 * *clip as u16 + 127) / 255) as u8;
@@ -12654,7 +14851,7 @@ fn paint_border(
                 if let Some(path) = border_side_path(*rect, *widths, side) {
                     let mut paint = Paint::default();
                     paint.set_color(to_sk_color(&apply_opacity(&colors[side], alpha)));
-                    target.fill_path(&path, &paint, FillRule::Winding, ts, Some(&mask));
+                    target.guarded_fill_path(&path, &paint, FillRule::Winding, ts, Some(&mask));
                 }
             }
         }
@@ -12668,6 +14865,77 @@ fn paint_border(
     {
         let bw = widths[0];
         let half = bw / 2.0;
+        // An axis-aligned square ring fills as outer-minus-inner rectangles:
+        // a stroked closed rectangle left its starting corner pixel 75%
+        // covered. Quarter turns (exact since `quarter_turn_sin_cos`) keep
+        // rectangles axis-aligned and fill the same way. Other rotated/skewed
+        // rings keep the stroke, which the native progress regional repaint
+        // reproduces bit-exactly
+        // (`native_progress_affine_mixed_batch_matches_fresh_pixels_without_recording`).
+        let rect_preserving = (ts.kx == 0.0 && ts.ky == 0.0) || (ts.sx == 0.0 && ts.sy == 0.0);
+        if rect_preserving && radii.iter().chain(radii_y).all(|radius| *radius <= 0.0) {
+            let mut ring = PathBuilder::new();
+            if let (Some(outer), Some(inner)) = (
+                tiny_skia::Rect::from_xywh(rect.x, rect.y, rect.w, rect.h),
+                tiny_skia::Rect::from_xywh(rect.x + bw, rect.y + bw, rect.w - 2.0 * bw, rect.h - 2.0 * bw),
+            ) {
+                ring.push_rect(outer);
+                ring.push_rect(inner);
+                if let Some(path) = ring.finish() {
+                    let mut paint = Paint::default();
+                    paint.set_color(to_sk_color(&apply_opacity(&colors[0], alpha)));
+                    paint.anti_alias = true;
+                    target.guarded_fill_path(&path, &paint, FillRule::EvenOdd, ts, clip_mask);
+                    return;
+                }
+            }
+        }
+        // css-backgrounds-3 §5.2: the padding edge's radii are the outer
+        // radii minus the border width, and are not reduced to fit the
+        // padding box. When they overflow it (WPT
+        // `background-clip-content-box-with-border-radius-002`: a 100% corner
+        // on a 100px box with 25px borders leaves a 75px curve on a 50px
+        // box), a stroked centreline is clamped to its own box and the
+        // ring's inner curve lands inside the background's clip, leaving a
+        // gap. Fill outer minus the unreduced inner shape instead.
+        let inner = Rect::new(rect.x + bw, rect.y + bw, rect.w - 2.0 * bw, rect.h - 2.0 * bw);
+        let inner_rx = radii.map(|radius| (radius - bw).max(0.0));
+        let inner_ry = radii_y.map(|radius| (radius - bw).max(0.0));
+        if super::display_list_builder::inner_radii_overflow(inner, inner_rx, inner_ry)
+            && let (Some(outer_path), Some(inner_path)) = (
+                rounded_rect_path_corners_xy(rect.x, rect.y, rect.w, rect.h, *radii, *radii_y),
+                super::display_list_builder::inner_radii_clip_path(inner, inner_rx, inner_ry))
+        {
+            let mut ring = PathBuilder::new();
+            ring.push_path(&outer_path);
+            ring.push_path(&inner_path);
+            if let Some(path) = ring.finish() {
+                let mut paint = Paint::default();
+                paint.set_color(to_sk_color(&apply_opacity(&colors[0], alpha)));
+                paint.anti_alias = true;
+                target.guarded_fill_path(&path, &paint, FillRule::EvenOdd, ts, clip_mask);
+                return;
+            }
+        }
+        // A stroked centre line is the ring only where every corner is a
+        // circle at least half the width: an elliptical corner's offset
+        // curve is not the outer ellipse (WPT css-borders
+        // `border-shape-outline-with-border-ellipse-ref`: a 120px outline on
+        // a 50% ellipse bulged 2px past it), and a smaller radius loses its
+        // outer curve. Those fill outer minus inner contour from the shared
+        // corner geometry (css-backgrounds-3 §5.2: inner radii are the
+        // outer ones minus the width, at least 0), as Chrome's DRRect does.
+        let stroke_is_exact = radii.iter().zip(radii_y.iter())
+            .all(|(x, y)| *x <= 0.0 && *y <= 0.0 || (x - y).abs() < 0.01 && *x >= half);
+        if !stroke_is_exact
+            && let Some(path) = rounded_ring_path(*rect, *radii, *radii_y, bw)
+        {
+            let mut paint = Paint::default();
+            paint.set_color(to_sk_color(&apply_opacity(&colors[0], alpha)));
+            paint.anti_alias = true;
+            target.guarded_fill_path(&path, &paint, FillRule::EvenOdd, ts, clip_mask);
+            return;
+        }
         // Inset the path by half the border width so the stroke straddles the edge
         if let Some(path) = rounded_rect_path_corners(
             rect.x + half,
@@ -12688,7 +14956,7 @@ fn paint_border(
             paint.anti_alias = true;
             let mut stroke = tiny_skia::Stroke::default();
             stroke.width = bw;
-            target.stroke_path(&path, &paint, &stroke, ts, clip_mask);
+            target.guarded_stroke_path(&path, &paint, &stroke, ts, clip_mask);
         }
     } else if max_r > 0.5 && widths.iter().any(|w| *w > 0.0) {
         for side in 0..4 {
@@ -12724,15 +14992,8 @@ fn paint_border(
                 *widths,
             ) {
                 if matches!(styles[side], 2 | 3) {
-                    paint_patterned_border_path(
-                        target,
-                        &path,
-                        bw,
-                        styles[side],
-                        apply_opacity(&color, alpha),
-                        ts,
-                        clip_mask,
-                    );
+                    paint_rounded_patterned_border_side(target, rect, widths, radii, radii_y,
+                        side, styles[side], apply_opacity(&color, alpha), ts, clip_mask);
                     continue;
                 }
                 let mut paint = Paint::default();
@@ -12740,98 +15001,537 @@ fn paint_border(
                 paint.anti_alias = true;
                 let mut stroke = tiny_skia::Stroke::default();
                 stroke.width = bw;
-                target.stroke_path(&path, &paint, &stroke, ts, clip_mask);
+                target.guarded_stroke_path(&path, &paint, &stroke, ts, clip_mask);
             }
         }
     } else {
+        let mut solid_groups: Vec<(Color, PathBuilder)> = Vec::new();
+        let mut solid_sides = [false; 4];
+        // `inset`/`outset` paint as one solid band in a shaded colour, as in
+        // Blink, so they join the solid sides' hard-corner miters; two
+        // antialiased band diagonals left a seam of background at the corner
+        // (WPT css-writing-modes `table-cell-valign-001`..`004`).
+        let band_style = |side: usize| matches!(styles[side], 4..=6);
+        let solid_color = |side: usize| {
+            let color = apply_opacity(&colors[side], alpha);
+            match styles[side] {
+                7 | 8 => shade_border_color(color, (styles[side] == 8) == matches!(side, 0 | 3)),
+                _ => color,
+            }
+        };
+        let band_side = |side: usize| widths[side] > 0.0 && colors[side].a != 0
+            && band_style(side);
         for side in 0..4 {
             if widths[side] <= 0.0 || colors[side].a == 0 {
                 continue;
             }
-            if matches!(styles[side], 4..=8) && !collapsed_inner {
-                paint_square_border_bands(
-                    target,
-                    *rect,
-                    *widths,
-                    side,
-                    styles[side],
-                    apply_opacity(&colors[side], alpha),
-                    ts,
-                    clip_mask,
-                );
+            // Bands paint after the solid sides (below).
+            if band_style(side) {
                 continue;
             }
-            if matches!(styles[side], 2 | 3) && !collapsed_inner {
-                let half = widths[side] / 2.0;
-                if let Some(path) = rounded_rect_side_path(
-                    side,
-                    rect.x + half,
-                    rect.y + half,
-                    rect.w - widths[side],
-                    rect.h - widths[side],
-                    [0.0; 4],
-                    [0.0; 4],
-                    *widths,
-                ) {
-                    paint_patterned_border_path(
-                        target,
-                        &path,
-                        widths[side],
-                        styles[side],
-                        apply_opacity(&colors[side], alpha),
-                        ts,
-                        clip_mask,
-                    );
+            if matches!(styles[side], 2 | 3) {
+                let color = apply_opacity(&colors[side], alpha);
+                let adjacent = if side % 2 == 0 { [3, 1] } else { [0, 2] };
+                // Same-colored opaque solid/patterned neighbors overlap at the
+                // corner; any other neighbor keeps the miter split.
+                let clip = adjacent.map(|other| widths[other] > 0.0
+                    && !(color.a == 255 && colors[other] == colors[side]
+                        && matches!(styles[other], 1..=3)));
+                paint_square_patterned_border_side(target, *rect, *widths, side,
+                    styles[side], color, clip, ts, clip_mask);
+                continue;
+            }
+            let color = solid_color(side);
+            if !solid_groups.iter().any(|(group, _)| *group == color) {
+                solid_groups.push((color, PathBuilder::new()));
+            }
+            solid_sides[side] = true;
+        }
+        // Same-colored solid sides fill as one path, so their shared miter
+        // diagonal gets full coverage instead of an antialiased seam where two
+        // partial fills overlap. Between different opaque colors, the side
+        // painted first takes the whole corner square (a hard miter) and the
+        // later side antialiases its diagonal over it, as Blink does; this
+        // keeps the join fully opaque.
+        let group_of = |side: usize| {
+            let color = solid_color(side);
+            solid_groups.iter().position(|(group, _)| *group == color)
+        };
+        let side_groups: [Option<usize>; 4] = std::array::from_fn(|side|
+            if solid_sides[side] { group_of(side) } else { None });
+        for side in (0..4).filter(|&side| solid_sides[side]) {
+            let own = side_groups[side].unwrap_or(0);
+            let hard = [(side + 3) % 4, (side + 1) % 4].map(|other| {
+                side_groups[other].is_some_and(|group| group > own
+                    && solid_groups[own].0.a == 255 && solid_groups[group].0.a == 255)
+            });
+            if let Some(path) = border_side_path_with_hard_corners(*rect, *widths, side, hard) {
+                solid_groups[own].1.push_path(&path);
+            }
+        }
+        // Where a solid side meets a double/groove/ridge/inset/outset band,
+        // Chrome 154 clips the solid side's miter without antialiasing and
+        // antialiases only the band painted over it, so the diagonal pixels
+        // blend band over solid instead of leaving a light seam of
+        // background. The solid side's own corner triangle therefore also
+        // fills aliased (pixel centres on the diagonal included), and the
+        // bands follow.
+        let mut hard_triangles: Vec<(Color, PathBuilder)> = Vec::new();
+        for side in (0..4).filter(|&side| solid_sides[side]) {
+            for (end, other) in [(false, (side + 3) % 4), (true, (side + 1) % 4)] {
+                if !band_side(other) {
+                    continue;
                 }
-                continue;
+                if let Some(path) = border_side_own_corner_triangle(*rect, *widths, side, end) {
+                    let color = solid_color(side);
+                    match hard_triangles.iter_mut().find(|(group, _)| *group == color) {
+                        Some((_, builder)) => builder.push_path(&path),
+                        None => {
+                            let mut builder = PathBuilder::new();
+                            builder.push_path(&path);
+                            hard_triangles.push((color, builder));
+                        }
+                    }
+                }
             }
-            if let Some(path) = border_side_path(*rect, *widths, side) {
+        }
+        for (color, builder) in solid_groups {
+            if let Some(path) = builder.finish() {
                 let mut paint = Paint::default();
-                paint.set_color(to_sk_color(&apply_opacity(&colors[side], alpha)));
+                paint.set_color(to_sk_color(&color));
                 paint.anti_alias = true;
-                target.fill_path(&path, &paint, FillRule::Winding, ts, clip_mask);
+                target.guarded_fill_path(&path, &paint, FillRule::Winding, ts, clip_mask);
             }
+        }
+        for (color, builder) in hard_triangles {
+            if let Some(path) = builder.finish() {
+                let mut paint = Paint::default();
+                paint.set_color(to_sk_color(&color));
+                paint.anti_alias = false;
+                target.guarded_fill_path(&path, &paint, FillRule::Winding, ts, clip_mask);
+            }
+        }
+        // Collapsed interiors keep concentric proportional bands, as in
+        // Chrome; the innermost band's polygon simply meets at a point.
+        // Where two bands meet, both antialias their diagonal; Blink paints
+        // top and bottom before right and left (`kSidePriority`), so the
+        // vertical side's band lies over the horizontal one's.
+        for side in [0, 2, 1, 3].into_iter().filter(|&side| band_side(side)) {
+            paint_square_border_bands(
+                target,
+                *rect,
+                *widths,
+                side,
+                styles[side],
+                apply_opacity(&colors[side], alpha),
+                ts,
+                clip_mask,
+            );
         }
     }
 }
 
+/// The half of a corner square that belongs to `side` (bounded by the outer
+/// corner, the inner corner and `side`'s inner edge), at its start corner or,
+/// with `end`, its end corner, in the winding order of `border_side_path`.
+fn border_side_own_corner_triangle(
+    rect: Rect,
+    widths: [f32; 4],
+    side: usize,
+    end: bool,
+) -> Option<tiny_skia::Path> {
+    let (x0, y0) = (rect.x, rect.y);
+    let (x1, y1) = (rect.x + rect.w, rect.y + rect.h);
+    let [top, right, bottom, left] = widths;
+    let (outer, inner, third) = match (side, end) {
+        (0, false) => ((x0, y0), (x0 + left, y0 + top), (x0 + left, y0)),
+        (0, true) => ((x1, y0), (x1 - right, y0 + top), (x1 - right, y0)),
+        (1, false) => ((x1, y0), (x1 - right, y0 + top), (x1, y0 + top)),
+        (1, true) => ((x1, y1), (x1 - right, y1 - bottom), (x1, y1 - bottom)),
+        (2, false) => ((x1, y1), (x1 - right, y1 - bottom), (x1 - right, y1)),
+        (2, true) => ((x0, y1), (x0 + left, y1 - bottom), (x0 + left, y1)),
+        (3, false) => ((x0, y1), (x0 + left, y1 - bottom), (x0, y1 - bottom)),
+        (3, true) => ((x0, y0), (x0 + left, y0 + top), (x0, y0 + top)),
+        _ => return None,
+    };
+    let mut path = PathBuilder::new();
+    path.move_to(outer.0, outer.1);
+    path.line_to(third.0, third.1);
+    path.line_to(inner.0, inner.1);
+    path.close();
+    path.finish()
+}
 
-fn paint_patterned_border_path(
+
+/// One dashed/dotted side of a non-uniform rounded border, as Blink paints
+/// it: the whole closed centerline (inset by each side's half width) carries
+/// this side's closed pattern, clipped to the side's region between the
+/// corner miters. Equal widths therefore keep the uniform pattern whatever
+/// the side colors.
+fn paint_rounded_patterned_border_side(
+    target: &mut Pixmap,
+    rect: &Rect,
+    widths: &[f32; 4],
+    radii: &[f32; 4],
+    radii_y: &[f32; 4],
+    side: usize,
+    style: u8,
+    color: Color,
+    ts: Transform,
+    clip_mask: Option<&tiny_skia::Mask>,
+) {
+    let [top, right, bottom, left] = widths.map(|width| width * 0.5);
+    let (center_w, center_h) = (rect.w - left - right, rect.h - top - bottom);
+    if center_w <= 0.0 || center_h <= 0.0 {
+        return;
+    }
+    let center_rx = [radii[0] - left, radii[1] - right, radii[2] - right, radii[3] - left]
+        .map(|radius| radius.max(0.0));
+    let center_ry = [radii_y[0] - top, radii_y[1] - top, radii_y[2] - bottom, radii_y[3] - bottom]
+        .map(|radius| radius.max(0.0));
+    let Some(centerline) = rounded_rect_path_corners_xy(rect.x + left, rect.y + top,
+        center_w, center_h, center_rx, center_ry) else { return; };
+    let (pw, ph) = (target.width(), target.height());
+    let Some(mut region) = tiny_skia::Mask::new(pw, ph) else { return; };
+    // Each corner's miter runs from the outer corner along (side widths),
+    // far enough to pass the corner curve; a zero-width neighbor leaves the
+    // whole corner to this side.
+    let (x0, y0, x1, y1) = (rect.x, rect.y, rect.right(), rect.bottom());
+    let corner = |index: usize| {
+        let (ox, oy, wx, wy, sx, sy) = match index {
+            0 => (x0, y0, widths[3], widths[0], 1.0, 1.0),
+            1 => (x1, y0, widths[1], widths[0], -1.0, 1.0),
+            2 => (x1, y1, widths[1], widths[2], -1.0, -1.0),
+            _ => (x0, y1, widths[3], widths[2], 1.0, -1.0),
+        };
+        let (rx, ry) = (radii[index].max(0.0), radii_y[index].max(0.0));
+        let (half_w, half_h) = (rect.w * 0.5, rect.h * 0.5);
+        let (dx, dy) = if wx <= 0.0 {
+            (0.0, ry.max(wy).min(half_h))
+        } else if wy <= 0.0 {
+            (rx.max(wx).min(half_w), 0.0)
+        } else {
+            let reach = (rx / wx).max(ry / wy).max(1.0)
+                .min(half_w / wx).min(half_h / wy);
+            (wx * reach, wy * reach)
+        };
+        (ox + sx * dx, oy + sy * dy)
+    };
+    let outer = [(x0, y0), (x1, y0), (x1, y1), (x0, y1)];
+    let (a, b) = (side, (side + 1) % 4);
+    let mut builder = PathBuilder::new();
+    builder.move_to(outer[a].0, outer[a].1);
+    builder.line_to(outer[b].0, outer[b].1);
+    let (bx, by) = corner(b);
+    builder.line_to(bx, by);
+    let (ax, ay) = corner(a);
+    builder.line_to(ax, ay);
+    builder.close();
+    let Some(region_path) = builder.finish() else { return; };
+    region.guarded_fill_path(&region_path, FillRule::Winding, true, ts);
+    if let Some(clip) = clip_mask {
+        for (pixel, clip) in region.data_mut().iter_mut().zip(clip.data()) {
+            *pixel = ((*pixel as u16 * *clip as u16 + 127) / 255) as u8;
+        }
+    }
+    paint_closed_patterned_border_path(target, &centerline,
+        rounded_rect_perimeter(center_w, center_h, center_rx, center_ry),
+        widths[side], style, color, ts, Some(&region));
+}
+
+/// Length of a rounded rectangle's outline, with each quarter-ellipse corner
+/// measured by Ramanujan's approximation (radii reduced as for painting).
+fn rounded_rect_perimeter(w: f32, h: f32, radii_x: [f32; 4], radii_y: [f32; 4]) -> f32 {
+    let (rx, ry) = reduce_corner_radii_xy(w, h, radii_x, radii_y);
+    let arcs: f32 = (0..4).map(|corner| {
+        let (a, b) = (rx[corner], ry[corner]);
+        std::f32::consts::PI * (3.0 * (a + b) - ((3.0 * a + b) * (a + 3.0 * b)).sqrt()) / 4.0
+    }).sum();
+    (w - rx[0] - rx[1]) + (h - ry[1] - ry[2]) + (w - rx[2] - rx[3]) + (h - ry[3] - ry[0]) + arcs
+}
+
+/// A uniform rounded dashed/dotted border, laid out like Chrome: one closed
+/// centerline pattern starting where the top edge leaves the top-left
+/// corner, with the dash count whose stretched gap is closest to nominal.
+/// Dashes are 2x/1x the width (3x/2x below 3px); dots above 3px are round,
+/// one per two widths, centred on each period start.
+fn paint_closed_patterned_border_path(
     target: &mut Pixmap,
     path: &tiny_skia::Path,
+    length: f32,
     width: f32,
     style: u8,
     color: Color,
     transform: Transform,
     clip_mask: Option<&tiny_skia::Mask>,
 ) {
-    if width <= 0.0 || !width.is_finite() || color.a == 0 {
+    if width <= 0.0 || !width.is_finite() || !length.is_finite() || length <= 0.0
+        || color.a == 0
+    {
         return;
     }
-    // CSS Backgrounds 3: dotted uses round dots; dashed uses square-ended dashes.
-    const DASH_LENGTH_IN_WIDTHS: f32 = 3.0;
-    const DASH_GAP_IN_WIDTHS: f32 = 1.0;
-    const DOT_SPACING_IN_WIDTHS: f32 = 2.0;
-    let mut stroke = tiny_skia::Stroke::default();
-    stroke.width = width;
-    stroke.dash = match style {
-        2 => tiny_skia::StrokeDash::new(
-            vec![width * DASH_LENGTH_IN_WIDTHS, width * DASH_GAP_IN_WIDTHS],
-            0.0,
-        ),
-        3 => {
-            stroke.line_cap = tiny_skia::LineCap::Round;
-            tiny_skia::StrokeDash::new(vec![0.0, width * DOT_SPACING_IN_WIDTHS], 0.0)
-        }
+    let (dash, gap) = match style {
+        2 if width >= 3.0 => (width * 2.0, width),
+        2 => (width * 3.0, width * 2.0),
+        3 => (width, width),
         _ => return,
     };
-    if stroke.dash.is_none() {
-        return;
-    }
+    let min_dashes = (length / (dash + gap)).floor().max(1.0);
+    let min_gap = (length - min_dashes * dash) / min_dashes;
+    let max_gap = (length - (min_dashes + 1.0) * dash) / (min_dashes + 1.0);
+    let gap = if max_gap <= 0.0 || (min_gap - gap).abs() < (max_gap - gap).abs() {
+        min_gap
+    } else {
+        max_gap
+    };
+    let mut stroke = tiny_skia::Stroke::default();
+    stroke.width = width;
+    stroke.dash = if style == 3 && width > 3.0 {
+        stroke.line_cap = tiny_skia::LineCap::Round;
+        tiny_skia::StrokeDash::new(vec![0.0, dash + gap.max(0.0)], 0.0)
+    } else if gap <= 0.0 {
+        None
+    } else {
+        tiny_skia::StrokeDash::new(vec![dash, gap], 0.0)
+    };
     let mut paint = Paint::default();
     paint.set_color(to_sk_color(&color));
     paint.anti_alias = true;
-    target.stroke_path(path, &paint, &stroke, transform, clip_mask);
+    target.guarded_stroke_path(path, &paint, &stroke, transform, clip_mask);
+}
+
+/// Blink's dash spacing for an open border side: dashes sit at both ends and
+/// the dash count is the one whose stretched gap is closest to the nominal gap.
+fn select_border_dash_gap(length: f32, dash: f32, gap: f32) -> f32 {
+    let min_dashes = ((length + gap) / (dash + gap)).floor();
+    let max_dashes = min_dashes + 1.0;
+    let min_gap = (length - min_dashes * dash) / (min_dashes - 1.0);
+    let max_gap = (length - max_dashes * dash) / (max_dashes - 1.0);
+    if max_gap <= 0.0 || (min_gap - gap).abs() < (max_gap - gap).abs() {
+        min_gap
+    } else {
+        max_gap
+    }
+}
+
+/// Square dots `dot` (1–3) device pixels wide along a side, laid out like
+/// Chrome 154 in whole device pixels: a dot at each end, then as many interior
+/// dots one dot-width apart as leave the closest-to-nominal end gaps, the odd
+/// slack pixel going to the start gap (fitted to 116 Chrome-sampled sides of
+/// 1–3px; the tied 3px cases are special-cased below). Returns CSS-pixel runs.
+fn pixel_dot_runs(start: f32, length: f32, dot: f32, scale: f32, offset: f32) -> Vec<(f32, f32)> {
+    let origin = (start * scale + offset).round();
+    let total = (length * scale).round() as i64;
+    let dot_px = dot as i64;
+    let to_css = |device: i64| (origin + device as f32 - offset) / scale;
+    let mut runs = vec![(0, dot_px), (total - dot_px, total)];
+    let interior = total - 2 * dot_px;
+    // Ties keep the larger count.
+    let mut best: Option<(i64, i64)> = None;
+    for count in 0..=(interior / dot_px + 1).max(0) {
+        let slack = interior - 2 * dot_px * count - dot_px;
+        if best.is_none_or(|(_, best_slack)| slack.abs() <= best_slack.abs()) {
+            best = Some((count, slack));
+        }
+    }
+    // Chrome 154's 3px dots: a one-pixel end gap closes into a solid side,
+    // and when two counts tie (slack -3 or +3) it keeps the smaller count and
+    // spends the three spare pixels on 4px end dots and a 4px last gap.
+    if dot_px == 3 && total == 2 * dot_px + 1 {
+        runs = vec![(0, total)];
+        best = None;
+    } else if dot_px == 3 && let Some((count, -3)) = best && count > 0 {
+        runs = vec![(0, 4), (total - 4, total)];
+        let mut x = 7;
+        for _ in 0..count - 1 {
+            runs.push((x, x + 3));
+            x += 6;
+        }
+        best = None;
+    }
+    if let Some((count, slack)) = best {
+        let right = slack / 2;
+        let mut x = 2 * dot_px + slack - right;
+        for _ in 0..count {
+            runs.push((x, x + dot_px));
+            x += 2 * dot_px;
+        }
+    }
+    runs.into_iter()
+        .map(|(a, b)| (a.clamp(0, total), b.clamp(0, total)))
+        .filter(|(a, b)| b > a)
+        .map(|(a, b)| (to_css(a), to_css(b)))
+        .collect()
+}
+
+/// Keep the part of a convex polygon on `keep`'s side of the line `p`-`q`.
+fn clip_polygon_to_half_plane(points: &[Point], p: Point, q: Point, keep: Point) -> Vec<Point> {
+    let side = |pt: Point| (q.x - p.x) * (pt.y - p.y) - (q.y - p.y) * (pt.x - p.x);
+    let sign = side(keep).signum();
+    if sign == 0.0 || points.is_empty() {
+        return points.to_vec();
+    }
+    let mut out = Vec::with_capacity(points.len() + 2);
+    for (index, &a) in points.iter().enumerate() {
+        let b = points[(index + 1) % points.len()];
+        let (da, db) = (side(a) * sign, side(b) * sign);
+        if da >= 0.0 {
+            out.push(a);
+        }
+        if (da >= 0.0) != (db >= 0.0) {
+            let t = da / (da - db);
+            out.push(Point::from_xy(a.x + (b.x - a.x) * t, a.y + (b.y - a.y) * t));
+        }
+    }
+    out
+}
+
+/// One dashed/dotted side of a square border, laid out like Chrome: the
+/// pattern spans the full outer side length with a dash (or dot) at each end,
+/// dashes are 2x/1x the width (3x/2x below 3px), dots are width-sized with a
+/// width-sized gap and round only above 3px, and a side too short for two
+/// dashes paints solid. `clip` names the start/end corners whose miter must
+/// cut the pattern (a neighbor of a different color, style or alpha);
+/// matching opaque neighbors simply overlap at the corner.
+fn paint_square_patterned_border_side(
+    target: &mut Pixmap,
+    rect: Rect,
+    widths: [f32; 4],
+    side: usize,
+    style: u8,
+    color: Color,
+    clip: [bool; 2],
+    transform: Transform,
+    clip_mask: Option<&tiny_skia::Mask>,
+) {
+    let width = widths[side];
+    if width <= 0.0 || !width.is_finite() || color.a == 0 || !matches!(style, 2 | 3) {
+        return;
+    }
+    let horizontal = matches!(side, 0 | 2);
+    let (start, length) = if horizontal { (rect.x, rect.w) } else { (rect.y, rect.h) };
+    let cross = match side {
+        0 => rect.y,
+        1 => rect.right() - width,
+        2 => rect.bottom() - width,
+        _ => rect.x,
+    };
+    // Chrome 154 picks the dash ratio and dot shape from the side's width in
+    // device pixels: a 1.5px dashed side at 2x has 2w/1w dashes and a 2px
+    // dotted side at 2x round dots.
+    let (along_scale, along_offset, across_scale) = if horizontal {
+        (transform.sx, transform.tx, transform.sy)
+    } else {
+        (transform.sy, transform.ty, transform.sx)
+    };
+    let device_width = width * across_scale.abs();
+    let (dash, gap) = match style {
+        2 if device_width >= 3.0 - 0.01 => (width * 2.0, width),
+        2 => (width * 3.0, width * 2.0),
+        _ => (width, width),
+    };
+    let round = style == 3 && device_width > 3.0 + 0.01;
+    let (dash, period, count) = if length <= dash * 2.0 {
+        (length, length, 1)
+    } else {
+        let gap = select_border_dash_gap(length, dash, gap);
+        (dash, dash + gap, ((length + gap) / (dash + gap)).round() as usize)
+    };
+    let (x0, y0, x1, y1) = (rect.x, rect.y, rect.right(), rect.bottom());
+    let [top, right, bottom, left] = widths;
+    // Miter lines from each outer corner to its inner corner; the opposite
+    // outer corner of this side identifies the side's half-plane.
+    let miters = match side {
+        0 => [((x0, y0), (x0 + left, y0 + top), (x1, y0)),
+              ((x1, y0), (x1 - right, y0 + top), (x0, y0))],
+        1 => [((x1, y0), (x1 - right, y0 + top), (x1, y1)),
+              ((x1, y1), (x1 - right, y1 - bottom), (x1, y0))],
+        2 => [((x0, y1), (x0 + left, y1 - bottom), (x1, y1)),
+              ((x1, y1), (x1 - right, y1 - bottom), (x0, y1))],
+        _ => [((x0, y0), (x0 + left, y0 + top), (x0, y1)),
+              ((x0, y1), (x0 + left, y1 - bottom), (x0, y0))],
+    }
+    .map(|(p, q, keep)| (Point::from_xy(p.0, p.1), Point::from_xy(q.0, q.1),
+        Point::from_xy(keep.0, keep.1)));
+    let reach = [if horizontal { left } else { top }, if horizontal { right } else { bottom }];
+    let point = |along: f32, across: f32| if horizontal {
+        Point::from_xy(along, across)
+    } else {
+        Point::from_xy(across, along)
+    };
+    // Square dots of one to three whole device pixels: Chrome 154 paints
+    // each unantialiased from the device pixel holding its start (11 dots
+    // over 20px land on x = 0,1,3,..,19 at 1x; 2px dots at 0,3,7,11 at 2x),
+    // not as fractional grey squares.
+    let pixel_dots = style == 3 && !round && count > 1 && transform.kx == 0.0 && transform.ky == 0.0
+        && (width * along_scale - device_width).abs() < 0.01
+        && (device_width - device_width.round()).abs() < 0.01 && device_width.round() >= 1.0;
+    let segments: Vec<(f32, f32)> = if pixel_dots {
+        pixel_dot_runs(start, length, device_width.round(), along_scale, along_offset)
+    } else {
+        (0..count).map(|index| {
+            let a = start + index as f32 * period;
+            (a, (a + dash).min(start + length))
+        }).collect()
+    };
+    // Uncut square dashes under an axis-aligned transform fill as device
+    // rectangles: the rect scan converter gives exact fractional edge
+    // coverage, as Chrome's 1px dashes at fractional positions show, where
+    // the path rasterizer quantizes it to quarters.
+    let axis_aligned = transform.kx == 0.0 && transform.ky == 0.0 && transform.sx > 0.0
+        && transform.sy > 0.0;
+    let mut device_rects = Vec::new();
+    let mut path = PathBuilder::new();
+    for (a, b) in segments {
+        let cuts = [clip[0] && a < start + reach[0], clip[1] && b > start + length - reach[1]];
+        let center = (a + b) * 0.5;
+        if !round && !pixel_dots && axis_aligned && !cuts.iter().any(|cut| *cut) {
+            let (p, q) = (point(a, cross), point(b, cross + width));
+            if let Some(rect) = tiny_skia::Rect::from_ltrb(
+                p.x * transform.sx + transform.tx, p.y * transform.sy + transform.ty,
+                q.x * transform.sx + transform.tx, q.y * transform.sy + transform.ty)
+            {
+                device_rects.push(rect);
+            }
+            continue;
+        }
+        if round && !cuts.iter().any(|cut| *cut) {
+            let c = point(center, cross + width * 0.5);
+            path.push_circle(c.x, c.y, width * 0.5);
+            continue;
+        }
+        let mut polygon: Vec<Point> = if round {
+            (0..24).map(|step| {
+                let angle = step as f32 * std::f32::consts::TAU / 24.0;
+                point(center + angle.cos() * width * 0.5,
+                    cross + width * 0.5 + angle.sin() * width * 0.5)
+            }).collect()
+        } else {
+            vec![point(a, cross), point(b, cross), point(b, cross + width), point(a, cross + width)]
+        };
+        for (miter, cut) in miters.iter().zip(cuts) {
+            if cut {
+                polygon = clip_polygon_to_half_plane(&polygon, miter.0, miter.1, miter.2);
+            }
+        }
+        if polygon.len() < 3 {
+            continue;
+        }
+        path.move_to(polygon[0].x, polygon[0].y);
+        for p in &polygon[1..] {
+            path.line_to(p.x, p.y);
+        }
+        path.close();
+    }
+    let mut paint = Paint::default();
+    paint.set_color(to_sk_color(&color));
+    paint.anti_alias = !pixel_dots;
+    for rect in device_rects {
+        target.guarded_fill_rect(rect, &paint, Transform::identity(), clip_mask);
+    }
+    if let Some(path) = path.finish() {
+        target.guarded_fill_path(&path, &paint, FillRule::Winding, transform, clip_mask);
+    }
 }
 
 fn paint_square_border_bands(
@@ -12859,28 +15559,75 @@ fn paint_square_border_bands(
             let mut paint = Paint::default();
             paint.set_color(to_sk_color(&color));
             paint.anti_alias = true;
-            target.fill_path(&path, &paint, FillRule::Winding, transform, clip_mask);
+            target.guarded_fill_path(&path, &paint, FillRule::Winding, transform, clip_mask);
         }
     };
-    for_each_border_band(widths[side], side, style, color, &mut fill_band);
+    for_each_border_band(widths[side] * border_device_scale(transform, side), side, style,
+        color, true, &mut fill_band);
 }
 
+/// Device-pixel scale of a side's thickness under `transform`.
+fn border_device_scale(transform: Transform, side: usize) -> f32 {
+    let scale = if side % 2 == 0 {
+        transform.kx.hypot(transform.sy)
+    } else {
+        transform.sx.hypot(transform.ky)
+    };
+    if scale.is_finite() && scale > 0.0 { scale } else { 1.0 }
+}
+
+/// Fraction `numerator / denominator` of a border width, snapped like Chrome
+/// to whole device pixels with `(width * numerator + 1) / denominator`
+/// integer rounding (a 4px double paints 1/2/1, a 5px groove 3/2). Widths
+/// that are not whole device pixels keep the exact fraction.
+fn snapped_border_fraction(device_width: f32, numerator: f32, denominator: f32) -> f32 {
+    let device = device_width.round();
+    if device < 2.0 || (device_width - device).abs() > 0.05 {
+        return numerator / denominator;
+    }
+    ((device * numerator + 1.0) / denominator).floor() / device
+}
+
+/// Where a groove/ridge side splits, as a fraction of its width. Chrome 154
+/// rounds the shared middle line in absolute device pixels: on a square
+/// border the top/left outer half is `ceil(D/2)` and the bottom/right outer
+/// half `floor(D/2)` (5px ridge: 3/2 on top, 2/3 on the bottom); on a rounded
+/// ring every side's outer half is `floor(D/2)`.
+fn groove_split(device_width: f32, outer_rounds_up: bool) -> f32 {
+    let device = device_width.round();
+    if device < 2.0 || (device_width - device).abs() > 0.05 {
+        return 0.5;
+    }
+    ((device + if outer_rounds_up { 1.0 } else { 0.0 }) / 2.0).floor() / device
+}
+
+/// `device_width` is the side's width in device pixels; it decides the
+/// double-border threshold and, with `snap`, the pixel-snapped band
+/// boundaries. Rounded rings pass `snap = false`: their shared contours need
+/// one fraction around the whole ring.
 fn for_each_border_band(
-    width: f32,
+    device_width: f32,
     side: usize,
     style: u8,
     color: Color,
+    snap: bool,
     mut fill_band: impl FnMut(f32, f32, Color),
 ) {
+    let snapped = |numerator: f32, denominator: f32| if snap {
+        snapped_border_fraction(device_width, numerator, denominator)
+    } else {
+        numerator / denominator
+    };
     match style {
-        4 if width >= 3.0 => {
-            fill_band(0.0, 1.0 / 3.0, color);
-            fill_band(2.0 / 3.0, 1.0, color);
+        4 if device_width.round() >= 3.0 => {
+            fill_band(0.0, snapped(1.0, 3.0), color);
+            fill_band(snapped(2.0, 3.0), 1.0, color);
         }
         5 | 6 => {
             let outer_is_light = (style == 6) == matches!(side, 0 | 3);
-            fill_band(0.0, 0.5, shade_border_color(color, outer_is_light));
-            fill_band(0.5, 1.0, shade_border_color(color, !outer_is_light));
+            let middle = if snap { groove_split(device_width, matches!(side, 0 | 3)) } else { 0.5 };
+            fill_band(0.0, middle, shade_border_color(color, outer_is_light));
+            fill_band(middle, 1.0, shade_border_color(color, !outer_is_light));
         }
         7 | 8 => {
             let is_light = (style == 8) == matches!(side, 0 | 3);
@@ -12927,12 +15674,18 @@ fn paint_rounded_border_band_sides(
         return;
     }
     let (radii, radii_y) = border_corner_radii(rect.w, rect.h, *radii, *radii_y);
+    // Bands share contours by their logical fraction (1/3, 1/2, 2/3); each
+    // contour then insets every side by that side's own device-pixel-snapped
+    // fraction, so a nonuniform 4px double ring paints 1/2/1 on its 4px side
+    // like Chrome 154 rather than exact thirds.
     let mut bands: Vec<(f32, f32, Color, [bool; 4])> = Vec::new();
     for side in 0..4 {
         if widths[side] <= 0.0 || styles[side] == 0 || colors[side].a == 0 {
             continue;
         }
-        for_each_border_band(widths[side], side, styles[side], colors[side], |start, end, color| {
+        let device_width = widths[side] * border_device_scale(transform, side);
+        for_each_border_band(device_width, side, styles[side], colors[side], false,
+            |start, end, color| {
             if let Some(band) = bands.iter_mut().find(|band|
                 band.0 == start && band.1 == end && band.2 == color)
             {
@@ -12949,12 +15702,31 @@ fn paint_rounded_border_band_sides(
     let mut contours: [Option<(f32, BorderContour)>; 5] = [None; 5];
     let mut contour_count = 0;
     let mut curve_collapse = None;
+    let snapped_widths = |fraction: f32| {
+        let ratio = [(1.0, 3.0), (1.0, 2.0), (2.0, 3.0)].into_iter()
+            .find(|(numerator, denominator)| (fraction - numerator / denominator).abs() < 1e-4);
+        ratio.map(|(numerator, denominator)| std::array::from_fn::<f32, 4, _>(|side| {
+            let device_width = widths[side] * border_device_scale(transform, side);
+            let snapped = if denominator == 2.0 {
+                groove_split(device_width, false)
+            } else {
+                snapped_border_fraction(device_width, numerator, denominator)
+            };
+            widths[side] * snapped / fraction
+        }))
+    };
     for &(start, end, _, _) in &bands {
         for fraction in [start, end] {
             if !contours.iter().flatten().any(|entry| entry.0 == fraction) {
-                contours[contour_count] = Some((fraction,
-                    rounded_border_band_contour(*rect, *widths, radii, radii_y,
-                        fraction, &mut curve_collapse)));
+                let contour = match snapped_widths(fraction) {
+                    // A snapped contour keeps its own collapse state: its
+                    // per-side insets no longer scale one width set.
+                    Some(snapped) if snapped != *widths => rounded_border_band_contour(*rect,
+                        snapped, radii, radii_y, fraction, &mut None),
+                    _ => rounded_border_band_contour(*rect, *widths, radii, radii_y,
+                        fraction, &mut curve_collapse),
+                };
+                contours[contour_count] = Some((fraction, contour));
                 contour_count += 1;
             }
         }
@@ -13002,7 +15774,7 @@ fn paint_rounded_border_band_sides(
             let mut paint = Paint::default();
             paint.set_color(to_sk_color(&color));
             paint.anti_alias = true;
-            target.fill_path(&path, &paint, FillRule::Winding, transform, clip_mask);
+            target.guarded_fill_path(&path, &paint, FillRule::Winding, transform, clip_mask);
         }
     }
 }
@@ -13585,7 +16357,7 @@ mod rounded_band_tests {
                             let pixel = actual.pixel(((point.x + 3.25) * scale) as u32,
                                 ((point.y + 5.5) * scale) as u32).unwrap().demultiply();
                             let mut expected_color = apply_opacity(&color, 0.5);
-                            for_each_border_band(WIDTHS[0], 0, styles[0], expected_color,
+                            for_each_border_band(WIDTHS[0] * scale, 0, styles[0], expected_color, false,
                                 |start, end, shade| {
                                     if fraction > start && fraction < end {
                                         expected_color = shade;
@@ -13651,7 +16423,8 @@ mod rounded_band_tests {
                                 continue;
                             }
                             let mut expected = colors[side];
-                            for_each_border_band(WIDTHS[side], side, style, colors[side],
+                            for_each_border_band(WIDTHS[side] * scale as f32, side, style,
+                                colors[side], false,
                                 |start, end, color| {
                                     if fraction > start && fraction < end { expected = color; }
                                 });
@@ -13948,77 +16721,90 @@ fn paint_straight_border_segment(
         if let Some(subrect) = subrect {
             let mut paint = Paint::default();
             paint.set_color(to_sk_color(&color));
-            target.fill_rect(subrect, &paint, transform, clip_mask);
+            target.guarded_fill_rect(subrect, &paint, transform, clip_mask);
         }
     };
 
     match style {
-        2 => {
-            const DASH_LENGTH: f32 = 3.0;
-            const DASH_GAP: f32 = 1.0;
-            let dash = (thickness * DASH_LENGTH).max(1.0);
-            let step = dash + (thickness * DASH_GAP).max(1.0);
-            let mut start = 0.0;
-            while start < length {
-                fill(start, (start + dash).min(length), 0.0, thickness, color);
-                start += step;
-            }
+        2 | 3 => {
+            let side = if horizontal { 0 } else { 3 };
+            let mut widths = [0.0; 4];
+            widths[side] = thickness;
+            paint_square_patterned_border_side(target, rect, widths, side, style, color,
+                [false; 2], transform, clip_mask);
         }
-        3 => {
-            let radius = thickness / 2.0;
-            let mut center = radius;
-            while center < length {
-                let (cx, cy) = if horizontal {
-                    (rect.x + center, rect.y + radius)
-                } else {
-                    (rect.x + radius, rect.y + center)
-                };
-                let mut path = PathBuilder::new();
-                path.push_circle(cx, cy, radius);
-                if let Some(path) = path.finish() {
-                    let mut paint = Paint::default();
-                    paint.set_color(to_sk_color(&color));
-                    target.fill_path(&path, &paint, FillRule::Winding, transform, clip_mask);
-                }
-                center += thickness * 2.0;
-            }
+        _ => {
+            let side = if horizontal { 0 } else { 3 };
+            let device_width = thickness * border_device_scale(transform, side);
+            for_each_border_band(device_width, side, style, color, true, |start, end, color| {
+                fill(0.0, length, thickness * start, thickness * end, color);
+            });
         }
-        4 if thickness >= 3.0 => {
-            let stripe = thickness / 3.0;
-            fill(0.0, length, 0.0, stripe, color);
-            fill(0.0, length, thickness - stripe, thickness, color);
-        }
-        5 | 6 => {
-            let middle = thickness / 2.0;
-            let dark = shade_border_color(color, false);
-            let light = shade_border_color(color, true);
-            let (near, far) = if style == 5 {
-                (dark, light)
-            } else {
-                (light, dark)
-            };
-            fill(0.0, length, 0.0, middle, near);
-            fill(0.0, length, middle, thickness, far);
-        }
-        7 | 8 => {
-            let shaded = shade_border_color(color, style == 8);
-            fill(0.0, length, 0.0, thickness, shaded);
-        }
-        _ => fill(0.0, length, 0.0, thickness, color),
     }
 }
 
+/// Light or dark edge color for groove/ridge/inset/outset. CSS Backgrounds 3
+/// leaves the exact shades UA-defined; this matches Chrome's measured
+/// output: the dark edge moves the largest channel 0.33 down, the light edge
+/// 0.33 up (scaling the others proportionally, truncating like Blink's
+/// `Color::Dark()`/`Light()`). Colors at or below the luminance of
+/// rgb(32,32,32) have no visible darker shade, so both edges shift one step
+/// lighter instead (black paints #545454 / #a8a8a8).
 fn shade_border_color(color: Color, lighter: bool) -> Color {
-    const SHADE_AMOUNT: f32 = 0.4;
-    let shade = |component: u8| {
-        let value = component as f32;
-        if lighter {
-            (value + (255.0 - value) * SHADE_AMOUNT).round() as u8
-        } else {
-            (value * (1.0 - SHADE_AMOUNT)).round() as u8
+    const SHIFT: f32 = 0.33;
+    // Just above sRGB rgb(32,32,32)'s relative luminance (0.0144438).
+    const DARK_COLOR_LUMINANCE: f32 = 0.01445;
+    // Largest float below 256 maps 1.0 to 255 when truncated.
+    const SCALE: f32 = 255.999_98;
+    let shift = |rgb: [f32; 4], up: bool| -> [f32; 4] {
+        let v = rgb[0].max(rgb[1]).max(rgb[2]);
+        if v == 0.0 {
+            return if up { [84.0 / 255.0, 84.0 / 255.0, 84.0 / 255.0, rgb[3]] } else { rgb };
         }
+        let multiplier = if up { (v + SHIFT).min(1.0) / v } else { ((v - SHIFT) / v).max(0.0) };
+        [rgb[0] * multiplier, rgb[1] * multiplier, rgb[2] * multiplier, rgb[3]]
     };
-    Color::rgba(shade(color.r), shade(color.g), shade(color.b), color.a)
+    let quantize = |rgb: [f32; 4]| rgb.map(|c| ((c * SCALE) as u32).min(255) as f32 / 255.0);
+    let rgb = [color.r, color.g, color.b, color.a].map(|c| c as f32 / 255.0);
+    let linear = |c: f32| if c <= 0.04045 { c / 12.92 } else { ((c + 0.055) / 1.055).powf(2.4) };
+    let luminance = 0.2126 * linear(rgb[0]) + 0.7152 * linear(rgb[1]) + 0.0722 * linear(rgb[2]);
+    let shaded = if luminance < DARK_COLOR_LUMINANCE {
+        let base = quantize(shift(rgb, true));
+        if lighter { quantize(shift(base, true)) } else { base }
+    } else {
+        quantize(shift(rgb, lighter))
+    };
+    let channel = |c: f32| (c * 255.0).round() as u8;
+    Color::rgba(channel(shaded[0]), channel(shaded[1]), channel(shaded[2]), color.a)
+}
+
+#[test]
+fn border_shades_match_chrome_dark_and_light_edges() {
+    // (color, dark edge, light edge) sampled from Chrome 154 inset borders.
+    let cases = [
+        ((0, 0, 0), (84, 84, 84), (168, 168, 168)),
+        ((255, 255, 255), (171, 171, 171), (255, 255, 255)),
+        ((255, 0, 0), (171, 0, 0), (255, 0, 0)),
+        ((0, 128, 0), (0, 44, 0), (0, 212, 0)),
+        ((100, 150, 200), (58, 87, 116), (127, 191, 255)),
+        ((100, 100, 100), (15, 15, 15), (184, 184, 184)),
+        ((60, 60, 60), (0, 0, 0), (144, 144, 144)),
+        ((32, 32, 32), (116, 116, 116), (200, 200, 200)),
+        ((33, 33, 33), (0, 0, 0), (117, 117, 117)),
+        ((73, 0, 0), (157, 0, 0), (242, 0, 0)),
+        ((74, 0, 0), (0, 0, 0), (158, 0, 0)),
+        ((0, 0, 122), (0, 0, 206), (0, 0, 255)),
+        ((0, 0, 124), (0, 0, 40), (0, 0, 208)),
+        ((10, 30, 20), (38, 114, 76), (66, 198, 132)),
+        ((30, 10, 60), (72, 24, 144), (114, 38, 229)),
+    ];
+    for ((r, g, b), dark, light) in cases {
+        let color = Color::rgba(r, g, b, 128);
+        let rgb = |c: Color| (c.r, c.g, c.b);
+        assert_eq!(rgb(shade_border_color(color, false)), dark, "dark of {r},{g},{b}");
+        assert_eq!(rgb(shade_border_color(color, true)), light, "light of {r},{g},{b}");
+        assert_eq!(shade_border_color(color, true).a, 128);
+    }
 }
 
 struct PreparedGradientShader<'a> {
@@ -14044,6 +16830,16 @@ impl<'a> PreparedGradientShader<'a> {
             let extent = stops.last().map_or(0.0, |stop| stop.1) - origin;
             (raster_gradient_stop_range(stops, opacity, origin,
                 extent.max(f32::MIN_POSITIVE), false), extent)
+        } else if kind == 5 {
+            // A conic gradient shows exactly one turn, so stops past it are
+            // cut at the turn's end and the sweep spans 0..360°. (tiny-skia
+            // 0.12 skips its scale stage when the sweep starts at 0°, so a
+            // longer sweep would stretch the stops: WPT out-of-range-color-stop-conic.)
+            let mut turn: Vec<(Color, f32)> = stops.iter().copied().filter(|stop| stop.1 <= 1.0).collect();
+            if stops.last().is_some_and(|stop| stop.1 > 1.0) {
+                turn.push((sample_gradient_stops(stops, 1.0), 1.0));
+            }
+            (raster_gradient_stop_range(&turn, opacity, 0.0, 1.0, true), 1.0)
         } else { raster_gradient_stops(stops, opacity) };
         Self { rect, kind, angle, line: linear_gradient_geometry(rect, angle, direction),
             center, radii, authored_stops: stops, stops: prepared, origin, extent, opacity }
@@ -14083,6 +16879,10 @@ impl<'a> PreparedGradientShader<'a> {
                     self.stops.clone(), spread, Transform::identity())
             }
             2 | 4 => {
+                if self.kind == 2
+                    && let Some(shader) = self.far_radial_as_linear(x, y) {
+                    return Some(shader);
+                }
                 // Preserve CSS ellipse geometry in the canonical unit-circle shader.
                 let center = Point::from_xy(0.0, 0.0);
                 let start = if repeating { self.origin.rem_euclid(self.extent) / self.extent } else { 0.0 };
@@ -14103,15 +16903,104 @@ impl<'a> PreparedGradientShader<'a> {
     }
 }
 
+impl PreparedGradientShader<'_> {
+    /// A radial gradient whose centre or radius is so far away (css-values-4
+    /// §10.12 clamps `calc(infinity * 1px)` to 2^25 px) that f32 shader maths
+    /// loses whole pixels (the ulp at 2^25 is 4 px) is painted as the linear
+    /// gradient tangent to it over the tile. The tile's distance along the
+    /// gradient is taken in f64 from the tile centre, and only the stops near
+    /// the tile are kept, so hard stops land within 1/64 px of their exact
+    /// place (WPT `gradient-infinity-003`). It is used only when the curve's
+    /// deviation from its tangent over the tile is also under 1/64 px; nearer
+    /// gradients keep the exact radial shader.
+    fn far_radial_as_linear(&self, x: f32, y: f32) -> Option<tiny_skia::Shader<'static>> {
+        far_radial_as_linear(self.rect, (x, y), self.center, self.radii, self.authored_stops, self.opacity)
+    }
+}
+
+/// See [`PreparedGradientShader::far_radial_as_linear`].
+fn far_radial_as_linear(rect: Rect, (x, y): (f32, f32), center: (f32, f32), radii: (f32, f32),
+    stops: &[(Color, f32)], opacity: f32) -> Option<tiny_skia::Shader<'static>> {
+    const FAR_PX: f64 = 65_536.0;
+    let (rx, ry) = (f64::from(radii.0), f64::from(radii.1));
+    let (cx, cy) = (f64::from(center.0), f64::from(center.1));
+    if !(rx > 0.0 && ry > 0.0) || rx.max(ry).max(cx.abs()).max(cy.abs()) < FAR_PX
+        || !(rx.is_finite() && ry.is_finite() && cx.is_finite() && cy.is_finite()) {
+        return None;
+    }
+    let (w, h) = (f64::from(rect.w), f64::from(rect.h));
+    let half_diag = 0.5 * w.hypot(h);
+    if half_diag <= 0.0 { return None; }
+    // Tile centre relative to the gradient centre, in f64.
+    let (dx, dy) = (0.5 * w - cx, 0.5 * h - cy);
+    let t0 = ((dx / rx).powi(2) + (dy / ry).powi(2)).sqrt();
+    let (min_r, max_r) = (rx.min(ry), rx.max(ry));
+    let near = t0 * min_r - half_diag;
+    if near <= 0.0 { return None; }
+    let curvature_px = (2.0 * half_diag).powi(2) / (2.0 * near) * (max_r / min_r).powi(2);
+    if curvature_px >= 1.0 / 64.0 { return None; }
+    // ∇t at the tile centre; the gradient runs along it.
+    let (gx, gy) = (dx / (rx * rx * t0), dy / (ry * ry * t0));
+    let g = gx.hypot(gy);
+    if !(g > 0.0) { return None; }
+    let (ux, uy) = (gx / g, gy / g);
+    let span = 2.0 * half_diag;
+    let at = |s: f64| ((s + half_diag) / span) as f32;
+    let sample = |s: f64| sample_gradient_stops(stops, (t0 + g * s) as f32);
+    let mut window = vec![(sample(-half_diag), 0.0_f32)];
+    for &(color, t) in stops {
+        let s = (f64::from(t) - t0) / g;
+        if s > -half_diag && s < half_diag { window.push((color, at(s))); }
+    }
+    window.push((sample(half_diag), 1.0));
+    let prepared = raster_gradient_stop_range(&window, opacity, 0.0, 1.0, false);
+    let (mx, my) = (f64::from(x) + 0.5 * w, f64::from(y) + 0.5 * h);
+    tiny_skia::LinearGradient::new(
+        tiny_skia::Point::from_xy((mx - ux * half_diag) as f32, (my - uy * half_diag) as f32),
+        tiny_skia::Point::from_xy((mx + ux * half_diag) as f32, (my + uy * half_diag) as f32),
+        prepared, tiny_skia::SpreadMode::Pad, Transform::identity())
+}
+
 enum BorderImagePatchSource<'a> {
     Raster(&'a ImageRef),
+    Slice(RasterSlice<'a>),
     Gradient(&'a PreparedGradientShader<'a>),
+}
+
+/// Round a nine-slice patch or tile to whole device pixels under an
+/// axis-aligned transform, cropping the source proportionally. Abutting
+/// patches then share one pixel edge instead of each antialiasing a
+/// fractional edge into a lighter seam (Chrome 154 paints fractional
+/// `border-width: 7.5px 10.3px` border images without seams). Returns `None`
+/// for a patch that rounds away.
+fn snap_border_image_patch(src: Rect, dst: Rect, transform: Transform) -> Option<(Rect, Rect)> {
+    if transform.kx != 0.0 || transform.ky != 0.0 || transform.sx <= 0.0 || transform.sy <= 0.0 {
+        return Some((src, dst));
+    }
+    let snap = |value: f32, scale: f32, offset: f32| ((value * scale + offset + 0.5).floor() - offset) / scale;
+    let (x0, x1) = (snap(dst.x, transform.sx, transform.tx), snap(dst.right(), transform.sx, transform.tx));
+    let (y0, y1) = (snap(dst.y, transform.sy, transform.ty), snap(dst.bottom(), transform.sy, transform.ty));
+    if x1 <= x0 || y1 <= y0 {
+        return None;
+    }
+    // Outward rounding stretches the patch by under a device pixel rather
+    // than sampling outside its own slice.
+    let (kx, ky) = (src.w / dst.w, src.h / dst.h);
+    let sx0 = (src.x + (x0 - dst.x) * kx).max(src.x);
+    let sx1 = (src.x + (x1 - dst.x) * kx).min(src.right());
+    let sy0 = (src.y + (y0 - dst.y) * ky).max(src.y);
+    let sy1 = (src.y + (y1 - dst.y) * ky).min(src.bottom());
+    if sx1 <= sx0 || sy1 <= sy0 {
+        return None;
+    }
+    Some((Rect::new(sx0, sy0, sx1 - sx0, sy1 - sy0), Rect::new(x0, y0, x1 - x0, y1 - y0)))
 }
 
 impl BorderImagePatchSource<'_> {
     fn draw_patch(&self, target: &mut Pixmap, src: Rect, dst: Rect, transform: Transform,
         clip: Option<&tiny_skia::Mask>) {
         if src.w <= 0.0 || src.h <= 0.0 || dst.w <= 0.0 || dst.h <= 0.0 { return; }
+        let Some((src, dst)) = snap_border_image_patch(src, dst, transform) else { return; };
         match self {
             Self::Raster(image) => {
                 if image.rendering() == crate::types::ImageRendering::Auto {
@@ -14122,13 +17011,14 @@ impl BorderImagePatchSource<'_> {
                         tiny_skia::PixmapPaint::default());
                 }
             }
+            Self::Slice(slice) => draw_raster_slice_patch(target, slice, src, dst, transform, clip),
             Self::Gradient(gradient) => {
                 let mapping = transform.pre_translate(dst.x, dst.y)
                     .pre_scale(dst.w / src.w, dst.h / src.h).pre_translate(-src.x, -src.y);
                 if let Some(shader) = gradient.shader_at(0.0, 0.0, gradient.average_for(mapping))
                     && let Some(rect) = SkRect::from_xywh(src.x, src.y, src.w, src.h) {
                     let paint = Paint { shader, anti_alias: true, ..Paint::default() };
-                    target.fill_rect(rect, &paint, mapping, clip);
+                    target.guarded_fill_rect(rect, &paint, mapping, clip);
                 }
             }
         }
@@ -14173,8 +17063,12 @@ fn draw_border_image_stretch(
     let db = widths[2];
     let dl = widths[3];
 
-    let sx = [0.0, sl, (sw - sr).max(sl), sw];
-    let sy = [0.0, st, (sh - sb).max(st), sh];
+    // css-backgrounds-3 §4.2: each corner takes its own slice even when
+    // opposite slices overlap; the edges and middle are then empty (WPT
+    // `border-image-006`: a 1×1 image with 100% slices paints all four
+    // corners).
+    let source_x = [(0.0, sl), (sl, sw - sr), (sw - sr, sw)];
+    let source_y = [(0.0, st), (st, sh - sb), (sh - sb, sh)];
     let dx = [
         rect.x,
         rect.x + dl,
@@ -14193,12 +17087,35 @@ fn draw_border_image_stretch(
             if row == 1 && col == 1 && !fill_center {
                 continue;
             }
-            let src = Rect::new(
-                sx[col],
-                sy[row],
-                sx[col + 1] - sx[col],
-                sy[row + 1] - sy[row],
-            );
+            let ((x0, x1), (y0, y1)) = (source_x[col], source_y[row]);
+            if x1 <= x0 || y1 <= y0 {
+                continue;
+            }
+            let src = Rect::new(x0, y0, x1 - x0, y1 - y0);
+            let (crop, slice_source);
+            let patch_source = match &patch_source {
+                BorderImagePatchSource::Raster(image)
+                    if image.rendering() == crate::types::ImageRendering::Auto =>
+                {
+                    let (rgba, iw, ih) = image.parts();
+                    match crop_raster_slice(rgba, iw, ih, src) {
+                        Some((pixmap, origin)) => {
+                            crop = pixmap;
+                            let texels = match &crop {
+                                Some(pixmap) => pixmap.as_ref(),
+                                None => match tiny_skia::PixmapRef::from_bytes(rgba, iw, ih) {
+                                    Some(texels) => texels,
+                                    None => continue,
+                                },
+                            };
+                            slice_source = BorderImagePatchSource::Slice(RasterSlice { texels, origin });
+                            &slice_source
+                        }
+                        None => &patch_source,
+                    }
+                }
+                _ => &patch_source,
+            };
             let dst = Rect::new(
                 dx[col],
                 dy[row],
@@ -14222,7 +17139,7 @@ fn draw_border_image_stretch(
                 };
                 draw_border_image_center(
                     target,
-                    &patch_source,
+                    patch_source,
                     src,
                     dst,
                     src.w * scale_x,
@@ -14243,7 +17160,7 @@ fn draw_border_image_stretch(
             let horizontal = row != 1;
             draw_border_image_patch(
                 target,
-                &patch_source,
+                patch_source,
                 src,
                 dst,
                 repeat_mode,
@@ -14257,7 +17174,7 @@ fn draw_border_image_stretch(
 }
 
 fn paint_visible_rect(width: u32, height: u32, transform: Transform) -> Option<Rect> {
-    let inverse = transform.invert()?;
+    let inverse = transform.checked_invert()?;
     let w = width as f32;
     let h = height as f32;
     let mut corners = [
@@ -14472,9 +17389,11 @@ fn border_image_axis_tiles_visible(
     }
     let (first, step, tile_size, count) = match mode {
         1 => (start + (len - tile) / 2.0, tile, tile, None),
-        2 if tile >= len => (start + (len - tile) / 2.0, tile, tile, Some(1)),
+        // css-backgrounds-3 §6.4.4: `space` draws only whole tiles, so a tile
+        // larger than the area paints nothing (as in Chrome 154).
+        2 if tile > len * (1.0 + 1e-4) => return Vec::new(),
         2 => {
-            let count = (len / tile).floor().max(1.0) as i64;
+            let count = (len / tile * (1.0 + 1e-4)).floor().max(1.0) as i64;
             if count <= 1 {
                 (start + (len - tile) / 2.0, tile, tile, Some(1))
             } else {
@@ -14515,6 +17434,12 @@ mod border_image_tiling_tests {
             border_image_axis_tiles(2, 0.0, 10.0, 3.0),
             vec![(0.25, 3.0), (3.5, 3.0), (6.75, 3.0)],
         );
+    }
+
+    #[test]
+    fn space_paints_nothing_when_no_whole_tile_fits() {
+        assert!(border_image_axis_tiles(2, 0.0, 10.0, 12.0).is_empty());
+        assert_eq!(border_image_axis_tiles(2, 0.0, 10.0, 10.0), vec![(0.0, 10.0)]);
     }
 
     #[test]
@@ -14617,7 +17542,47 @@ fn draw_rgba_patch(
     };
     let mapping = ts.pre_translate(dst.x, dst.y)
         .pre_scale(dst.w / src.w, dst.h / src.h).pre_translate(-src.x, -src.y);
-    target.fill_rect(region, &paint, mapping, clip_mask);
+    target.guarded_fill_rect(region, &paint, mapping, clip_mask);
+}
+
+/// One nine-slice region of a raster border image, sampled bilinearly as
+/// image-rendering `auto` asks (WPT `border-image-repeat-002`: 27px diamonds
+/// stretched to 34×40 match a smoothly scaled background). The filter must
+/// not reach a neighbouring slice's texels, so a partial slice is copied
+/// once per draw (at most nine copies, not one per tile) and sampled with
+/// edge clamping; `origin` places its texels in image space.
+struct RasterSlice<'a> {
+    texels: tiny_skia::PixmapRef<'a>,
+    origin: (f32, f32),
+}
+
+fn crop_raster_slice(rgba: &[u8], iw: u32, ih: u32, src: Rect) -> Option<(Option<Pixmap>, (f32, f32))> {
+    let (x0, y0) = (src.x.floor().max(0.0), src.y.floor().max(0.0));
+    let (x1, y1) = (src.right().ceil().min(iw as f32), src.bottom().ceil().min(ih as f32));
+    if !(x1 > x0 && y1 > y0) { return None; }
+    if x0 == 0.0 && y0 == 0.0 && x1 == iw as f32 && y1 == ih as f32 { return Some((None, (0.0, 0.0))); }
+    let (cw, ch) = ((x1 - x0) as u32, (y1 - y0) as u32);
+    let mut pixmap = Pixmap::new(cw, ch)?;
+    let row = cw as usize * 4;
+    for y in 0..ch as usize {
+        let from = ((y0 as usize + y) * iw as usize + x0 as usize) * 4;
+        pixmap.data_mut()[y * row..(y + 1) * row].copy_from_slice(rgba.get(from..from + row)?);
+    }
+    Some((Some(pixmap), (x0, y0)))
+}
+
+fn draw_raster_slice_patch(target: &mut Pixmap, slice: &RasterSlice<'_>, src: Rect, dst: Rect,
+    ts: Transform, clip_mask: Option<&tiny_skia::Mask>) {
+    let Some(region) = SkRect::from_xywh(src.x, src.y, src.w, src.h) else { return; };
+    let paint = Paint {
+        shader: tiny_skia::Pattern::new(slice.texels, tiny_skia::SpreadMode::Pad,
+            tiny_skia::FilterQuality::Bilinear, 1.0, Transform::from_translate(slice.origin.0, slice.origin.1)),
+        anti_alias: false,
+        ..Paint::default()
+    };
+    let mapping = ts.pre_translate(dst.x, dst.y)
+        .pre_scale(dst.w / src.w, dst.h / src.h).pre_translate(-src.x, -src.y);
+    target.guarded_fill_rect(region, &paint, mapping, clip_mask);
 }
 
 fn visible_background_area(clip: Rect, width: u32, height: u32, transform: Transform) -> Rect {
@@ -14709,7 +17674,7 @@ fn paint_periodic_background(target: &mut Pixmap, data: &ImageRef,
     xs: &BackgroundAxisTiles, ys: &BackgroundAxisTiles, clip: Rect,
     transform: Transform, mask: Option<&tiny_skia::Mask>) {
     if xs.len() == 0 || ys.len() == 0 { return; }
-    let Some(inverse) = transform.invert() else { return; };
+    let Some(inverse) = transform.checked_invert() else { return; };
     let bounds = crate::types::transformed_rect(clip, transform);
     let left = bounds.x.floor().clamp(0.0, target.width() as f32) as u32;
     let top = bounds.y.floor().clamp(0.0, target.height() as f32) as u32;
@@ -14779,7 +17744,7 @@ fn paint_periodic_background(target: &mut Pixmap, data: &ImageRef,
 fn paint_dense_gradient(target: &mut Pixmap, prepared: &PreparedGradientShader<'_>,
     xs: &BackgroundAxisTiles, ys: &BackgroundAxisTiles, clip: Rect, transform: Transform,
     mask: Option<&tiny_skia::Mask>, blend_mode: u8) {
-    let Some(inverse) = transform.invert() else { return; };
+    let Some(inverse) = transform.checked_invert() else { return; };
     let bounds = crate::types::transformed_rect(clip, transform);
     let left = bounds.x.floor().clamp(0.0, target.width() as f32) as i32;
     let top = bounds.y.floor().clamp(0.0, target.height() as f32) as i32;
@@ -14788,6 +17753,7 @@ fn paint_dense_gradient(target: &mut Pixmap, prepared: &PreparedGradientShader<'
     let Some(region) = tiny_skia::IntRect::from_ltrb(left, top, right, bottom) else { return; };
     let Some(mut source) = Pixmap::new(region.width(), region.height()) else { return; };
     let sampler = TextGradientSampler {
+        raster: None,
         rect: Rect::new(0.0, 0.0, prepared.rect.w, prepared.rect.h),
         clip: None,
         background_color: Color::TRANSPARENT, gradient_type: prepared.kind,
@@ -15581,8 +18547,121 @@ fn apply_opacity(c: &Color, alpha: f32) -> Color {
     Color::rgba(c.r, c.g, c.b, (c.a as f32 * alpha) as u8)
 }
 
+/// css-backgrounds-4 `background-clip: text` over a whole background stack
+/// (`PushTextGradient::layers`): the stack rasterized once into an isolated
+/// transparent surface, so every layer's image, gradient and blend mode
+/// composes as it does in the box, and glyphs (and decoration lines) take
+/// these pixels as their fill.
+pub(crate) struct TextFillRaster {
+    pixels: Pixmap,
+    /// Document space to `pixels`, as the stack was painted.
+    to_pixels: Transform,
+}
+
+impl TextFillRaster {
+    fn sample(&self, mut point: tiny_skia::Point) -> Color {
+        self.to_pixels.map_point(&mut point);
+        let (x, y) = (point.x.floor(), point.y.floor());
+        if !(x >= 0.0 && y >= 0.0 && x < self.pixels.width() as f32 && y < self.pixels.height() as f32) {
+            return Color::TRANSPARENT;
+        }
+        self.pixels.pixel(x as u32, y as u32).map_or(Color::TRANSPARENT, |pixel| {
+            let color = pixel.demultiply();
+            Color::rgba(color.red(), color.green(), color.blue(), color.alpha())
+        })
+    }
+}
+
+/// `gradient_type` of a text fill painted from `layers`.
+pub(crate) const TEXT_FILL_LAYERS_KIND: u8 = 255;
+
+/// Largest text-fill raster, in pixels. It is already bounded by the target
+/// surface and damage; this only refuses absurd surfaces.
+const MAX_TEXT_FILL_RASTER_PIXELS: u64 = 64 * 1024 * 1024;
+
+thread_local! {
+    /// Rasters of the open `PushTextGradient { layers }` scopes on this
+    /// thread, keyed by the layers' allocation (copies of a command share it).
+    static TEXT_FILL_RASTERS: std::cell::RefCell<Vec<(usize, Option<Arc<TextFillRaster>>)>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// The last raster painted, by layers, transform, surface and damage: each
+/// text run of an owner opens its own scope over the same stack.
+type TextFillRasterMemo = (Arc<[PaintCmd]>, [u32; 6], (u32, u32), Option<tiny_skia::IntRect>, Option<Arc<TextFillRaster>>);
+
+thread_local! {
+    static TEXT_FILL_RASTER_MEMO: std::cell::RefCell<Option<TextFillRasterMemo>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+fn text_fill_layers_key(layers: &Arc<[PaintCmd]>) -> usize {
+    Arc::as_ptr(layers) as *const PaintCmd as usize
+}
+
+fn open_text_fill_raster(layers: &Arc<[PaintCmd]>) -> Option<Arc<TextFillRaster>> {
+    let key = text_fill_layers_key(layers);
+    TEXT_FILL_RASTERS.with(|rasters| rasters.borrow().iter().rev()
+        .find(|(owner, _)| *owner == key).and_then(|(_, raster)| raster.clone()))
+}
+
+/// Paints `layers` with the document-to-surface transform `ts` into a surface
+/// covering `clip` within the target (`surface` pixels) and the damage, and
+/// opens it for the scope's glyphs.
+fn push_text_fill_raster(layers: &Arc<[PaintCmd]>, clip: Rect, ts: Transform,
+    surface: (u32, u32), damage: Option<tiny_skia::IntRect>)
+{
+    let transform = [ts.sx, ts.ky, ts.kx, ts.sy, ts.tx, ts.ty].map(f32::to_bits);
+    let memo = TEXT_FILL_RASTER_MEMO.with(|memo| memo.borrow().as_ref()
+        .filter(|(owner, key, size, area, _)| Arc::ptr_eq(owner, layers) && *key == transform
+            && *size == surface && *area == damage)
+        .map(|(.., raster)| raster.clone()));
+    let raster = if let Some(raster) = memo { raster } else {
+        let raster = (|| {
+        let device = crate::types::transformed_rect(clip, ts);
+        let (mut left, mut top) = (device.x.floor().max(0.0), device.y.floor().max(0.0));
+        let mut right = device.right().ceil().min(surface.0 as f32);
+        let mut bottom = device.bottom().ceil().min(surface.1 as f32);
+        if let Some(damage) = damage {
+            left = left.max(damage.x() as f32);
+            top = top.max(damage.y() as f32);
+            right = right.min(damage.right() as f32);
+            bottom = bottom.min(damage.bottom() as f32);
+        }
+        if !(right - left >= 1.0 && bottom - top >= 1.0) { return None; }
+        let (width, height) = ((right - left) as u32, (bottom - top) as u32);
+        if u64::from(width) * u64::from(height) > MAX_TEXT_FILL_RASTER_PIXELS { return None; }
+        let mut pixels = Pixmap::new(width, height)?;
+        let to_pixels = ts.post_translate(-left, -top);
+        let mut commands = Vec::with_capacity(layers.len() + 2);
+        commands.push(PaintCmd::PushTransform { node_id: u32::MAX, transform: [to_pixels.sx, to_pixels.ky,
+            to_pixels.kx, to_pixels.sy, to_pixels.tx, to_pixels.ty] });
+        commands.extend(layers.iter().cloned());
+        commands.push(PaintCmd::PopTransform);
+        replay_commands_on_surface(&commands, &mut pixels, 1.0, None, 0.0, 0.0, None, None, None);
+        Some(Arc::new(TextFillRaster { pixels, to_pixels }))
+        })();
+        TEXT_FILL_RASTER_MEMO.with(|memo| *memo.borrow_mut() =
+            Some((layers.clone(), transform, surface, damage, raster.clone())));
+        raster
+    };
+    TEXT_FILL_RASTERS.with(|rasters| rasters.borrow_mut().push((text_fill_layers_key(layers), raster)));
+}
+
+fn pop_text_fill_raster(layers: &Arc<[PaintCmd]>) {
+    let key = text_fill_layers_key(layers);
+    TEXT_FILL_RASTERS.with(|rasters| {
+        let mut rasters = rasters.borrow_mut();
+        if let Some(index) = rasters.iter().rposition(|(owner, _)| *owner == key) {
+            rasters.remove(index);
+        }
+    });
+}
+
 /// Samples an element's background in document coordinates at each glyph pixel.
 struct TextGradientSampler<'a> {
+    /// The rasterized background stack of a `layers` fill.
+    raster: Option<Arc<TextFillRaster>>,
     rect: Rect,
     // No extra inverse when coverage and sampling share the owner's space.
     clip: Option<(Rect, Option<Transform>)>,
@@ -15611,6 +18690,7 @@ impl<'a> TextGradientSampler<'a> {
             transform,
         );
         Self {
+            raster: None,
             rect: gradient.rect,
             clip: None,
             background_color: Color::TRANSPARENT,
@@ -15649,6 +18729,7 @@ impl<'a> TextGradientSampler<'a> {
             radial_radius_x,
             radial_radius_y,
             stops,
+            layers,
         } = command
         else {
             return None;
@@ -15662,9 +18743,10 @@ impl<'a> TextGradientSampler<'a> {
             transform,
         );
         Some(Self {
+            raster: layers.as_ref().and_then(open_text_fill_raster),
             rect: *rect,
             clip: Some((*clip, if clip_transform == transform { None }
-                else { Some(clip_transform.invert()?) })),
+                else { Some(clip_transform.checked_invert()?) })),
             background_color: *background_color,
             gradient_type: *gradient_type,
             angle: *angle,
@@ -15677,7 +18759,7 @@ impl<'a> TextGradientSampler<'a> {
             radial_radius_x: *radial_radius_x,
             radial_radius_y: *radial_radius_y,
             stops,
-            inverse: transform.invert()?,
+            inverse: transform.checked_invert()?,
         })
     }
 
@@ -15699,6 +18781,8 @@ impl<'a> TextGradientSampler<'a> {
     }
 
     fn sample_point(&self, point: tiny_skia::Point) -> Color {
+        if let Some(raster) = &self.raster { return raster.sample(point); }
+        if self.gradient_type == TEXT_FILL_LAYERS_KIND { return Color::TRANSPARENT; }
         let rect = self.rect;
         if point.x < rect.x
             || point.x >= rect.right()
@@ -15793,7 +18877,7 @@ fn repeating_text_gradient_wraps_and_averages_like_background_paint() {
             radial_center_y: 30.5,
             radial_radius_x: 100.0,
             radial_radius_y: 100.0,
-            stops: vec![(Color::rgb(255, 0, 0), 0.1), (Color::rgb(0, 0, 255), 0.3)],
+            stops: vec![(Color::rgb(255, 0, 0), 0.1), (Color::rgb(0, 0, 255), 0.3)], layers: None,
         };
         let sampler = TextGradientSampler::new(&command, Transform::identity()).unwrap();
         assert_eq!(sampler.sample(13.0, 30.0), sampler.sample(33.0, 30.0));
@@ -15802,7 +18886,8 @@ fn repeating_text_gradient_wraps_and_averages_like_background_paint() {
             stops[1].1 = stops[0].1;
         }
         let sampler = TextGradientSampler::new(&command, Transform::identity()).unwrap();
-        assert_eq!(sampler.sample(3.0, 30.0), Color::rgb(128, 0, 128));
+        // A zero period paints its last stop (WPT normalization-*-degenerate).
+        assert_eq!(sampler.sample(3.0, 30.0), Color::rgb(0, 0, 255));
     }
 }
 
@@ -15842,10 +18927,569 @@ fn sample_gradient_stops(stops: &[(Color, f32)], position: f32) -> Color {
     stops.last().map(|(color, _)| *color).unwrap_or(first)
 }
 
+// Glyph offsets are paragraph-local and can refer to icon replacement text.
+// Keep this projection separate from the immutable, visibility-agnostic cache.
+struct ShapedTextVisibility<'a> {
+    visibility: &'a TextVisibility,
+    line_starts: Option<&'a [usize]>,
+    source_bytes: Option<Vec<usize>>,
+    /// Expanded small caps (`ß` → `SS`): buffer offsets to `shaped` ones.
+    caps_offsets: Option<&'a crate::fonts::SourceOffsets>,
+}
+
+impl<'a> ShapedTextVisibility<'a> {
+    fn new(visibility: &'a TextVisibility, source: &str, shaped: &str,
+        line_starts: Option<&'a [usize]>, caps_offsets: Option<&'a crate::fonts::SourceOffsets>) -> Self {
+        let source_bytes = (source != shaped).then(|| {
+            let mut bytes = vec![usize::MAX; shaped.len() + 1];
+            for ((from, source_char), (to, shaped_char)) in source.char_indices().zip(shaped.char_indices()) {
+                bytes[to] = from;
+                bytes[to + shaped_char.len_utf8()] = from + source_char.len_utf8();
+            }
+            bytes
+        });
+        Self { visibility, line_starts, source_bytes, caps_offsets }
+    }
+
+    fn includes(&self, line: usize, start: usize, end: usize) -> bool {
+        let base = if let Some(starts) = self.line_starts {
+            let Some(&base) = starts.get(line) else { return false; };
+            base
+        } else if line == 0 { 0 } else { return false; };
+        let (start, end) = (base + start, base + end);
+        let (start, end) = match self.caps_offsets {
+            Some(offsets) => (offsets.to_source(start, false), offsets.to_source(end, true)),
+            None => (start, end),
+        };
+        let (start, end) = if let Some(bytes) = &self.source_bytes {
+            let (Some(&start), Some(&end)) = (bytes.get(start), bytes.get(end)) else { return false; };
+            if start == usize::MAX || end == usize::MAX { return false; }
+            (start, end)
+        } else { (start, end) };
+        self.visibility.includes(start, end)
+    }
+}
+
+fn glyph_is_visible(visibility: Option<&ShapedTextVisibility<'_>>, line: usize,
+    glyph: &cosmic_text::LayoutGlyph) -> bool {
+    visibility.is_none_or(|visibility| visibility.includes(line, glyph.start, glyph.end))
+}
+
+// Maximal visible advance intervals preserve gaps in discontiguous bidi source
+// ranges. Multiple glyphs of one cluster (including marks) share one interval.
+fn visible_run_intervals(run: &cosmic_text::LayoutRun<'_>, visibility: &ShapedTextVisibility<'_>)
+    -> Vec<(f32, f32, usize, usize)> {
+    let mut intervals: Vec<_> = run.glyphs.iter()
+        .filter(|glyph| glyph_is_visible(Some(visibility), run.line_i, glyph))
+        .map(|glyph| (glyph.x.min(glyph.x + glyph.w), glyph.x.max(glyph.x + glyph.w),
+            glyph.start, glyph.end)).collect();
+    intervals.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let mut merged: Vec<(f32, f32, usize, usize)> = Vec::with_capacity(intervals.len());
+    for (left, right, start, end) in intervals {
+        if let Some(last) = merged.last_mut().filter(|last| left <= last.1) {
+            last.1 = last.1.max(right);
+            last.2 = last.2.min(start);
+            last.3 = last.3.max(end);
+        } else { merged.push((left, right, start, end)); }
+    }
+    merged
+}
+
+fn paint_visible_selection_background(target: &mut Pixmap, buf: &impl GlyphRuns,
+    visibility: &ShapedTextVisibility<'_>, selection: TextGlyphSelection<'_>,
+    x: f32, y: f32, clip: Option<&tiny_skia::Mask>) {
+    let Some(background) = selection.visible_background else { return; };
+    let mut paint = Paint::default();
+    paint.set_color(background.to_tiny_skia());
+    for run in buf.layout_runs() {
+        for (left, right, _, _) in visible_run_intervals(&run, visibility) {
+            let (left, right) = (x + left, x + right);
+            let top = y + run.line_top;
+            let bottom = top + run.line_height;
+            for rect in selection.rects {
+                let (x, y) = (left.max(rect.x), top.max(rect.y));
+                let (w, h) = (right.min(rect.right()) - x, bottom.min(rect.bottom()) - y);
+                if let Some(rect) = SkRect::from_xywh(x, y, w, h) {
+                    target.guarded_fill_rect(rect, &paint, Transform::identity(), clip);
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod text_visibility_replay_tests {
+    use super::*;
+    use super::super::display_list::{GlyphPaint, NormalTextSelection, TextVisibleRange};
+
+    fn visibility(text: &str, ranges: &[std::ops::Range<usize>]) -> TextVisibility {
+        TextVisibility::new(text, ranges.iter().cloned().map(|range|
+            TextVisibleRange { range, allow_partial_cluster: false }).collect()).unwrap()
+    }
+
+    fn command(text: &str, family: &str) -> PaintCmd {
+        PaintCmd::Text {
+            font_synthesis: FontSynthesis::default(), font_features: None, selection: None,
+            x: 12.25, y: 14.5, text: text.into(), font_family: family.into(),
+            font_size: 32.0, font_weight: 400, font_style: 0, font_stretch: 100.0,
+            line_height: 40.0, color: Color::rgb(16, 48, 80),
+            decoration: Default::default(), letter_spacing: 0.0, word_spacing: 0.0, small_caps: false,
+        }
+    }
+
+    fn list(command: PaintCmd, visibility: Option<&TextVisibility>, angle: f32,
+        stroke: bool, effects: bool) -> DisplayList {
+        let mut list = DisplayList::new();
+        if angle != 0.0 {
+            list.commands.push(PaintCmd::PushTransform { node_id: 1,
+                transform: [angle.cos(), angle.sin(), -angle.sin(), angle.cos(), 24.0, 8.0] });
+        }
+        list.commands.push(PaintCmd::PushGlyphPaint { paint: Arc::new(GlyphPaint {
+            text_visibility: visibility.cloned().map(Arc::new), ..Default::default()
+        }) });
+        if stroke {
+            list.commands.push(PaintCmd::PushTextStroke { width: 1.5,
+                color: Color::rgb(180, 20, 60), stroke_first: true });
+        }
+        if effects {
+            list.commands.push(PaintCmd::PushOpacity { alpha: 0.7 });
+            list.commands.push(PaintCmd::PushFilter { filters: vec![(0, 1.25, 0.0, 0.0, Color::BLACK)] });
+            list.commands.push(PaintCmd::PushTextGradient {
+                space: Default::default(), rect: Rect::new(0.0, 0.0, 240.0, 140.0),
+                clip: Rect::new(0.0, 0.0, 240.0, 140.0), background_color: Color::TRANSPARENT,
+                gradient_type: 0, angle: 90.0, direction: GradientDirection::Angle(90.0),
+                radial_center_x: 0.0, radial_center_y: 0.0, radial_radius_x: 0.0, radial_radius_y: 0.0,
+                stops: vec![(Color::rgb(240, 60, 20), 0.0), (Color::rgb(20, 80, 220), 1.0)], layers: None,
+            });
+        }
+        list.commands.push(command);
+        if effects {
+            list.commands.extend([PaintCmd::PopTextGradient, PaintCmd::PopFilter, PaintCmd::PopOpacity]);
+        }
+        if stroke { list.commands.push(PaintCmd::PopTextStroke); }
+        list.commands.push(PaintCmd::PopGlyphPaint);
+        if angle != 0.0 { list.commands.push(PaintCmd::PopTransform); }
+        list
+    }
+
+    fn render(fonts: &mut FontSystem, list: &DisplayList, scale: f32) -> Pixmap {
+        let mut pixels = Pixmap::new((300.0 * scale) as u32, (180.0 * scale) as u32).unwrap();
+        replay_with_scroll(list, &mut pixels, scale, fonts, &mut SwashCache::new(), 0.0, 0.0);
+        pixels
+    }
+
+    fn cache_signature() -> Vec<(u64, usize, String)> {
+        SHAPED.with(|cache| {
+            let cache = cache.borrow();
+            let mut signature: Vec<_> = cache.entries.iter().map(|(key, cached)| {
+                let glyphs: Vec<_> = cached.buffer.layout_runs().map(|run|
+                    (run.line_i, run.line_y, run.line_w, format!("{:?}", run.glyphs))).collect();
+                (key.1, &cached.buffer as *const Buffer as usize,
+                    format!("{:?} {glyphs:?}", cached.paragraph_starts))
+            }).collect();
+            signature.sort_by_key(|entry| entry.0);
+            signature
+        })
+    }
+
+    #[test]
+    fn arabic_visible_glyphs_keep_joining_and_cached_full_context() {
+        // Require a real Arabic font: missing-glyph squares cannot prove joining.
+        let text = "\u{628}\u{628}\u{628}\u{628}";
+        let mut fonts = FontSystem::new();
+        SHAPED.with(|cache| cache.borrow_mut().entries.clear());
+        for scale in [1.0, 2.0] {
+            let full = visibility(text, &[0..text.len()]);
+            let painted = render(&mut fonts, &list(command(text, "sans-serif"), Some(&full), 0.0, false, false), scale);
+            assert!(painted.pixels().iter().any(|pixel| pixel.alpha() != 0));
+            let (glyphs, options, initial_scope) = SHAPED.with(|cache| {
+                let cache = cache.borrow();
+                let (key, cached) = cache.entries.iter().find(|(_, cached)|
+                    cached.buffer.lines.first().is_some_and(|line| line.text() == text)
+                    && cached.buffer.metrics().font_size == 32.0 * scale).unwrap();
+                (cached.buffer.layout_runs().flat_map(|run|
+                    run.glyphs.iter().cloned().map(move |glyph| (run.line_y, glyph))).collect::<Vec<_>>(),
+                    cached.raster_options.clone(), key.0)
+            });
+            assert!(glyphs.iter().all(|(_, glyph)| glyph.glyph_id != 0), "Arabic font required");
+            let isolated = shape_control_text(&mut fonts, "\u{628}",
+                Metrics::new(32.0 * scale, 40.0 * scale), &Attrs::new(), "sans-serif",
+                0.0, 0.0, scale, None, FontSynthesis::default());
+            let isolated = isolated.layout_runs().next().unwrap().glyphs[0].clone();
+            let middle = glyphs.iter().find(|(_, glyph)| glyph.start == 2 && glyph.end == 4).unwrap();
+            assert_eq!(middle.1.font_id, isolated.font_id, "compare joining within one face");
+            assert_ne!(middle.1.glyph_id, isolated.glyph_id, "retained glyph must be medial, not isolated");
+            // File-backed fonts can promote their resource representation during
+            // the first full replay. Reauthenticate before testing range-only reuse.
+            let stable_scope = crate::layout::inline_layout::paint_shaping_scope(&fonts);
+            if initial_scope != stable_scope {
+                assert_eq!(initial_scope.0, stable_scope.0, "only resource promotion may change here");
+                assert_ne!(initial_scope.1, stable_scope.1);
+            }
+            let stable = render(&mut fonts,
+                &list(command(text, "sans-serif"), Some(&full), 0.0, false, false), scale);
+            assert_eq!(stable.data(), painted.data(), "resource reauthentication preserves pixels");
+            assert_eq!(crate::layout::inline_layout::paint_shaping_scope(&fonts), stable_scope);
+            let before = cache_signature();
+            let before_work = SHAPED_WORK.with(|work| work.get());
+            for range in [2..4, 4..6, 0..2] {
+                let visible = visibility(text, &[range.clone()]);
+                let actual = render(&mut fonts, &list(command(text, "sans-serif"), Some(&visible), 0.0, false, false), scale);
+                let mut expected = Pixmap::new(actual.width(), actual.height()).unwrap();
+                let (asc, desc, _) = crate::layout::inline_layout::font_metrics_for_attrs(
+                    Some(&mut fonts), "sans-serif", 32.0, CTextWeight(400), CTextStyle::Normal,
+                    crate::layout::inline_layout::stretch_from_percent(100.0));
+                let baseline = crate::layout::inline_layout::half_leading(asc, desc, 40.0).0 * scale;
+                let shift = baseline - glyphs[0].0;
+                let mut raster = GlyphRasterCache::new();
+                for (line_y, glyph) in &glyphs {
+                    if glyph.start < range.start || glyph.end > range.end { continue; }
+                    // Paint places each glyph on a whole pixel column
+                    // (`whole_pixel_glyph_offset`); the expected mask must too.
+                    let physical = glyph.physical(
+                        whole_pixel_glyph_offset(glyph, (12.25 * scale, 14.5 * scale + shift + line_y)), 1.0);
+                    let image = raster.image(&mut fonts, physical.cache_key,
+                        options.get(&glyph.font_id).copied().unwrap_or_default()).as_ref().unwrap();
+                    assert_eq!(image.content, cosmic_text::SwashContent::Mask);
+                    assert!(crate::gpu::fonts::blit_mask(&mut expected, &image.data,
+                        image.placement.width, image.placement.height,
+                        i64::from(physical.x) + i64::from(image.placement.left),
+                        i64::from(physical.y) - i64::from(image.placement.top),
+                        [16, 48, 80, 255], None, crate::gpu::fonts::BlendRounding::Separate));
+                }
+                assert!(expected.pixels().iter().any(|pixel| pixel.alpha() != 0));
+                assert_eq!(actual.data(), expected.data(), "DPR={scale}, source={range:?}");
+                assert_eq!(crate::layout::inline_layout::paint_shaping_scope(&fonts), stable_scope);
+                assert_eq!(SHAPED_WORK.with(|work| work.get()), before_work,
+                    "visibility-only changes must perform zero shaping");
+                assert_eq!(cache_signature(), before, "range changes must not reshape or mutate cached glyphs");
+            }
+        }
+    }
+
+    #[test]
+    fn empty_visibility_suppresses_fill_outline_gradient_selection_decoration_and_effects() {
+        let mut fonts = crate::layout::inline_layout::cache_test_font_system(false);
+        let text = "  ABCDEF";
+        let empty = visibility(text, &[]);
+        let some = visibility(text, &[2..3, 7..8]);
+        for scale in [1.0, 2.0] {
+            for angle in [0.0, 0.19] {
+                for effects in [false, true] {
+                    let mut cmd = command(text, "Rune Cache Fixture");
+                    if let PaintCmd::Text { decoration, selection, .. } = &mut cmd {
+                        decoration.underline = true;
+                        decoration.overline = true;
+                        decoration.strikethrough = true;
+                        decoration.color = Color::BLACK;
+                        decoration.thickness = 2.0;
+                        *selection = Some(NormalTextSelection {
+                            rects: Arc::from([Rect::new(0.0, 10.0, 240.0, 48.0)]),
+                            background: Color::rgb(200, 180, 20), foreground: Color::WHITE, phase: Default::default(),
+                        });
+                    }
+                    let positive = render(&mut fonts, &list(cmd.clone(), Some(&some), angle, true, effects), scale);
+                    assert!(positive.pixels().iter().any(|pixel| pixel.alpha() != 0));
+                    let before = cache_signature();
+                    let blank = render(&mut fonts, &list(cmd, Some(&empty), angle, true, effects), scale);
+                    assert!(blank.pixels().iter().all(|pixel| pixel.alpha() == 0),
+                        "empty visibility leaked paint: DPR={scale}, angle={angle}, effects={effects}");
+                    assert_eq!(cache_signature(), before);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn full_visibility_matches_legacy_fill_and_stroke_across_transforms() {
+        let mut fonts = crate::layout::inline_layout::cache_test_font_system(false);
+        let text = "office ABC";
+        let full = visibility(text, &[0..text.len()]);
+        for scale in [1.0, 2.0] {
+            for angle in [0.0, 0.23] {
+                for stroke in [false, true] {
+                    let mut cmd = command(text, "Rune Cache Fixture");
+                    if let PaintCmd::Text { selection, .. } = &mut cmd {
+                        *selection = Some(NormalTextSelection {
+                            rects: Arc::from([Rect::new(0.0, 10.0, 260.0, 48.0)]),
+                            background: Color::rgb(180, 200, 220), foreground: Color::WHITE, phase: Default::default(),
+                        });
+                    }
+                    let expected = render(&mut fonts, &list(cmd.clone(), None, angle, stroke, false), scale);
+                    let before = cache_signature();
+                    let actual = render(&mut fonts, &list(cmd, Some(&full), angle, stroke, false), scale);
+                    assert_eq!(actual.data(), expected.data(), "DPR={scale}, angle={angle}, stroke={stroke}");
+                    assert_eq!(cache_signature(), before);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn nested_fill_only_scope_inherits_visibility_but_explicit_empty_overrides_and_pop_restores() {
+        let mut fonts = crate::layout::inline_layout::cache_test_font_system(false);
+        let text = "ABCDEF";
+        let some = visibility(text, &[0..1, 5..6]);
+        let empty = visibility(text, &[]);
+        for scale in [1.0, 2.0] {
+            for angle in [0.0, 0.17] {
+                let cmd = command(text, "Rune Cache Fixture");
+                let reference = list(cmd.clone(), Some(&some), angle, false, false);
+                let expected = render(&mut fonts, &reference, scale);
+                let mut nested = reference.clone();
+                let index = nested.commands.iter().position(|cmd| matches!(cmd, PaintCmd::Text { .. })).unwrap();
+                nested.commands.insert(index, PaintCmd::PushGlyphPaint { paint: Arc::new(GlyphPaint {
+                    fill: Some(Color::rgb(16, 48, 80)), ..Default::default()
+                }) });
+                nested.commands.insert(index + 2, PaintCmd::PopGlyphPaint);
+                let inherited = render(&mut fonts, &nested, scale);
+                assert_eq!(inherited.data(), expected.data(), "inner None must inherit the source policy");
+                nested.commands[index] = PaintCmd::PushGlyphPaint { paint: Arc::new(GlyphPaint {
+                    text_visibility: Some(Arc::new(empty.clone())), ..Default::default()
+                }) };
+                let blank = render(&mut fonts, &nested, scale);
+                assert!(blank.pixels().iter().all(|pixel| pixel.alpha() == 0));
+                nested.commands.insert(index + 3, cmd);
+                let restored = render(&mut fonts, &nested, scale);
+                assert_eq!(restored.data(), expected.data(), "popping the empty policy restores outer visibility");
+            }
+        }
+    }
+
+    #[test]
+    fn disjoint_source_ranges_union_exactly_with_transformed_outlines_at_dpr_1_2() {
+        let mut fonts = crate::layout::inline_layout::cache_test_font_system(false);
+        let text = "ABCDEF";
+        let first = visibility(text, &[0..1]);
+        let last = visibility(text, &[5..6]);
+        let both = visibility(text, &[0..1, 5..6]);
+        for scale in [1.0, 2.0] {
+            for angle in [0.0, 0.21] {
+                let cmd = command(text, "Rune Cache Fixture");
+                let mut expected = render(&mut fonts, &list(cmd.clone(), Some(&first), angle, true, false), scale);
+                let right = render(&mut fonts, &list(cmd.clone(), Some(&last), angle, true, false), scale);
+                assert!(expected.pixels().iter().any(|pixel| pixel.alpha() != 0));
+                assert!(right.pixels().iter().any(|pixel| pixel.alpha() != 0));
+                expected.draw_pixmap(0, 0, right.as_ref(), &Default::default(), Transform::identity(), None);
+                let before = cache_signature();
+                let actual = render(&mut fonts, &list(cmd, Some(&both), angle, true, false), scale);
+                assert_eq!(actual.data(), expected.data(), "DPR={scale}, angle={angle}");
+                assert_eq!(cache_signature(), before);
+            }
+        }
+    }
+
+    #[test]
+    fn multiline_visibility_keeps_command_byte_offsets_and_leading_spaces() {
+        let mut fonts = crate::layout::inline_layout::cache_test_font_system(false);
+        let text = "  AB\r\nCD";
+        let full = visibility(text, &[0..text.len()]);
+        let second = visibility(text, &[text.find('C').unwrap()..text.len()]);
+        for scale in [1.0, 2.0] {
+            let cmd = command(text, "Rune Cache Fixture");
+            let mut expected = render(&mut fonts, &list(cmd.clone(), Some(&full), 0.0, false, false), scale);
+            let stride = expected.width() as usize * 4;
+            expected.data_mut()[..(54.5 * scale) as usize * stride].fill(0);
+            let actual = render(&mut fonts, &list(cmd, Some(&second), 0.0, false, false), scale);
+            assert!(actual.pixels().iter().any(|pixel| pixel.alpha() != 0));
+            assert_eq!(actual.data(), expected.data(), "CRLF global source indices: DPR={scale}");
+        }
+        let source = " \u{f0000}A\r\nBC";
+        let shaped = " \u{25a1}A\r\nBC";
+        let paragraphs: Vec<_> = cosmic_text::BidiParagraphs::new(shaped).collect();
+        let starts: Vec<_> = paragraphs.iter().map(|paragraph|
+            paragraph.as_ptr() as usize - shaped.as_ptr() as usize).collect();
+        for ch in ['A', 'B', 'C'] {
+            let start = source.find(ch).unwrap();
+            let visible = visibility(source, &[start..start + 1]);
+            let projection = ShapedTextVisibility::new(&visible, source, shaped, Some(&starts), None);
+            for (line, text) in paragraphs.iter().enumerate() {
+                for (offset, candidate) in text.char_indices() {
+                    assert_eq!(projection.includes(line, offset, offset + candidate.len_utf8()), candidate == ch);
+                }
+            }
+            let expected_start = shaped.find(ch).unwrap();
+            let expected_visibility = visibility(shaped, &[expected_start..expected_start + 1]);
+            let expected = render(&mut fonts, &list(command(shaped, "Missing Visibility Icons, sans-serif"),
+                Some(&expected_visibility), 0.0, false, false), 1.0);
+            assert!(expected.pixels().iter().any(|pixel| pixel.alpha() != 0),
+                "replacement control must paint {ch}");
+            let before = cache_signature();
+            let actual = render(&mut fonts, &list(command(source, "Missing Visibility Icons, sans-serif"),
+                Some(&visible), 0.0, false, false), 1.0);
+            assert!(actual.pixels().iter().any(|pixel| pixel.alpha() != 0),
+                "original source must paint {ch} through non-BMP replacement and CRLF");
+            assert_eq!(actual.data(), expected.data(), "non-BMP replacement before {ch}");
+            assert_eq!(cache_signature(), before, "replacement projection must reuse the identical shaped string");
+        }
+    }
+
+    #[test]
+    fn empty_visibility_suppresses_local_and_full_shadow_silhouettes() {
+        let mut fonts = crate::layout::inline_layout::cache_test_font_system(false);
+        let empty = visibility("Shadow", &[]);
+        let visible = visibility("Shadow", &[0..1]);
+        for scale in [1.0, 2.0] {
+            for blur in [0.0, 3.0] {
+                for local in [false, true] {
+                    let mut pixels = Pixmap::new((240.0 * scale) as u32, (120.0 * scale) as u32).unwrap();
+                    let mut shadow = ShadowText {
+                        visibility: Some(&visible), font_features: None, font_synthesis: FontSynthesis::default(),
+                        text: "Shadow", font_family: "Rune Cache Fixture", font_size: 32.0,
+                        font_weight: 400, font_style: 0, font_stretch: 100.0, line_height: 40.0,
+                        color: Color::BLACK, blur, letter_spacing: 0.0, word_spacing: 0.0,
+                        small_caps: false,
+                        stroke: Some(TextStrokePaint::compatibility(1.5, Color::BLACK, false)),
+                    };
+                    paint_text_shadow(&mut pixels, &mut fonts, &mut SwashCache::new(), scale,
+                        12.25, 14.5, &shadow, None, local);
+                    assert!(pixels.pixels().iter().any(|pixel| pixel.alpha() != 0));
+                    pixels.fill(SkColor::TRANSPARENT);
+                    shadow.visibility = Some(&empty);
+                    paint_text_shadow(&mut pixels, &mut fonts, &mut SwashCache::new(), scale,
+                        12.25, 14.5, &shadow, None, local);
+                    assert!(pixels.pixels().iter().all(|pixel| pixel.alpha() == 0));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn decorations_do_not_bridge_hidden_source_intervals() {
+        let mut fonts = crate::layout::inline_layout::cache_test_font_system(false);
+        let visible = visibility("ABCDEF", &[0..1, 5..6]);
+        for scale in [1.0, 2.0] {
+            let mut cmd = command("ABCDEF", "Rune Cache Fixture");
+            if let PaintCmd::Text { color, decoration, .. } = &mut cmd {
+                *color = Color::TRANSPARENT;
+                decoration.underline = true;
+                decoration.overline = true;
+                decoration.strikethrough = true;
+                decoration.color = Color::BLACK;
+                decoration.thickness = 2.0;
+                decoration.skip_ink = false;
+            }
+            let pixels = render(&mut fonts, &list(cmd, Some(&visible), 0.0, false, false), scale);
+            let (left, right) = SHAPED.with(|cache| {
+                let cache = cache.borrow();
+                let cached = cache.entries.values().find(|cached|
+                    cached.buffer.lines[0].text() == "ABCDEF"
+                    && cached.buffer.metrics().font_size == 32.0 * scale).unwrap();
+                let run = cached.buffer.layout_runs().next().unwrap();
+                let a = run.glyphs.iter().find(|glyph| glyph.start == 0).unwrap();
+                let f = run.glyphs.iter().find(|glyph| glyph.start == 5).unwrap();
+                ((12.25 * scale + a.x + a.w + 2.0).ceil() as usize,
+                    (12.25 * scale + f.x - 2.0).floor() as usize)
+            });
+            assert!(right > left);
+            assert!(pixels.pixels().iter().any(|pixel| pixel.alpha() != 0));
+            for row in pixels.data().chunks_exact(pixels.width() as usize * 4) {
+                assert!(row[left * 4..right * 4].iter().all(|byte| *byte == 0),
+                    "hidden B..E must not carry a decoration, DPR={scale}");
+            }
+        }
+    }
+
+    #[test]
+    fn visible_ink_bounds_cover_pixels_without_resolving_hidden_glyphs() {
+        let mut fonts = crate::layout::inline_layout::cache_test_font_system(false);
+        let cmd = command("ABCDEF", "Rune Cache Fixture");
+        let visible = visibility("ABCDEF", &[0..1]);
+        let empty = visibility("ABCDEF", &[]);
+        for scale in [1.0, 2.0] {
+            RESOLVED_GLYPHS.with(|cache| cache.borrow_mut().1.clear());
+            let bounds = text_command_ink_bounds_with_visibility(&cmd, &mut fonts,
+                &mut SwashCache::new(), scale, (0.0, 0.0), Some(&visible)).unwrap();
+            assert_eq!(RESOLVED_GLYPHS.with(|cache| cache.borrow().1.image_count()), 1,
+                "only A may be resolved/rasterized for visible ink bounds");
+            let pixels = render(&mut fonts, &list(cmd.clone(), Some(&visible), 0.0, false, false), scale);
+            for (index, pixel) in pixels.pixels().iter().enumerate() {
+                if pixel.alpha() == 0 { continue; }
+                assert!(bounds.contains((index % pixels.width() as usize) as f32 / scale,
+                    (index / pixels.width() as usize) as f32 / scale));
+            }
+            let before = cache_signature();
+            assert_eq!(text_command_ink_bounds_with_visibility(&cmd, &mut fonts,
+                &mut SwashCache::new(), scale, (0.0, 0.0), Some(&empty)), Some(Rect::default()));
+            assert_eq!(cache_signature(), before);
+        }
+    }
+
+    #[test]
+    fn partial_first_ligature_uses_original_cluster_under_clip() {
+        let mut fonts = FontSystem::new();
+        let text = "office";
+        let mut features = cosmic_text::FontFeatures::new();
+        features.enable(cosmic_text::FeatureTag::STANDARD_LIGATURES);
+        let features = Arc::new(features);
+        let families: Vec<_> = ["Hoefler Text", "Baskerville", "Palatino", "Georgia",
+            "Times New Roman", "DejaVu Serif", "Liberation Serif", "Noto Serif"]
+            .into_iter().filter(|name| fonts.db().faces().any(|face|
+                face.families.iter().any(|(family, _)| family.eq_ignore_ascii_case(name))))
+            .map(str::to_owned).collect();
+        let mut chosen = None;
+        for family in &families {
+            let attrs = Attrs::new().family(cosmic_text::Family::Name(family));
+            let probe = shape_control_text(&mut fonts, text, Metrics::new(32.0, 40.0),
+                &attrs, family, 0.0, 0.0, 1.0, Some(features.as_ref()), FontSynthesis::default());
+            let ligature = probe.layout_runs().flat_map(|run| run.glyphs.iter()).find(|glyph|
+                glyph.glyph_id != 0 && glyph.end - glyph.start > 1
+                && fonts.db().face(glyph.font_id).is_some_and(|face|
+                    face.families.iter().any(|(name, _)| name.eq_ignore_ascii_case(family))));
+            if let Some(glyph) = ligature {
+                chosen = Some((family.clone(), glyph.clone()));
+                break;
+            }
+        }
+        let (family, probe) = chosen.unwrap_or_else(||
+            panic!("a named installed face with a non-notdef office ligature is required; tried {families:?}"));
+        eprintln!("visibility ligature face={family:?} font={:?} gid={} source={}..{}",
+            probe.font_id, probe.glyph_id, probe.start, probe.end);
+        let mut cmd = command(text, &family);
+        if let PaintCmd::Text { font_features, .. } = &mut cmd {
+            *font_features = Some(features);
+        }
+        let full = visibility(text, &[0..text.len()]);
+        render(&mut fonts, &list(cmd.clone(), Some(&full), 0.0, false, false), 1.0);
+        let (start, end, left) = SHAPED.with(|cache| {
+            let cache = cache.borrow();
+            let cached = cache.entries.values().find(|cached| cached.buffer.lines[0].text() == text).unwrap();
+            let run = cached.buffer.layout_runs().next().unwrap();
+            let glyph = run.glyphs.iter().find(|glyph|
+                glyph.start == probe.start && glyph.end == probe.end && glyph.glyph_id != 0)
+                .expect("replay must preserve the explicitly probed ligature");
+            assert_eq!((glyph.font_id, glyph.glyph_id), (probe.font_id, probe.glyph_id));
+            (glyph.start, glyph.end, glyph.x)
+        });
+        let whole = visibility(text, &[start..end]);
+        let rejected = visibility(text, &[start..start + 1]);
+        let partial = TextVisibility::new(text, vec![TextVisibleRange {
+            range: start..start + 1, allow_partial_cluster: true,
+        }]).unwrap();
+        let clipped = |visibility: &TextVisibility| {
+            let mut list = list(cmd.clone(), Some(visibility), 0.0, false, false);
+            list.commands.insert(0, PaintCmd::PushClip {
+                rect: Rect::new(12.25 + left, 0.0, 2.0, 140.0), radius: [0.0; 4], radius_y: [0.0; 4],
+            });
+            list.commands.push(PaintCmd::PopClip);
+            list
+        };
+        let expected = render(&mut fonts, &clipped(&whole), 1.0);
+        let before = cache_signature();
+        let actual = render(&mut fonts, &clipped(&partial), 1.0);
+        assert_eq!(actual.data(), expected.data(), "partial exception retains the whole shaped ligature");
+        assert!(actual.pixels().iter().any(|pixel| pixel.alpha() != 0), "clipped ligature must paint");
+        let hidden = render(&mut fonts, &clipped(&rejected), 1.0);
+        assert!(hidden.pixels().iter().all(|pixel| pixel.alpha() == 0));
+        assert_eq!(cache_signature(), before);
+    }
+}
+
 fn trace_text_glyphs(
-    fonts: &mut FontSystem, cache: &mut GlyphRasterCache, buffer: &Buffer,
+    fonts: &mut FontSystem, cache: &mut GlyphRasterCache, buffer: &impl GlyphRuns,
     text: &str, family: &str, shape_identity: u64,
     options: &HashMap<fontdb::ID, GlyphRasterOptions>,
+    visibility: Option<&ShapedTextVisibility<'_>>,
 ) {
     static TARGET: std::sync::LazyLock<Option<String>> = std::sync::LazyLock::new(|| {
         std::env::var("WEBCORE_PROFILE_TEXT_GLYPHS").ok().filter(|value| !value.is_empty())
@@ -15865,6 +19509,7 @@ fn trace_text_glyphs(
     for run in buffer.layout_runs() {
         eprintln!("[text-glyphs] family={family:?} text={text:?} width={} baseline={}", run.line_w, run.line_y);
         for glyph in run.glyphs.iter().take(32) {
+            if !glyph_is_visible(visibility, run.line_i, glyph) { continue; }
             let physical = glyph.physical((0.0, run.line_y), 1.0);
             let resolved = options.get(&glyph.font_id).copied().unwrap_or_default();
             let expected = fresh.image(fonts, physical.cache_key, resolved);
@@ -15872,7 +19517,7 @@ fn trace_text_glyphs(
             let bounds = |image: &Option<cosmic_text::SwashImage>| image.as_ref()
                 .map(|image| (image.placement.left, image.placement.top, image.placement.width, image.placement.height));
             eprintln!("[text-glyph] cluster={:?} face={:?} selected={:?} weight={} synthesis={resolved:?} gid={} x={} advance={} raster_size={} cached={:?} fresh={:?} equal={}",
-                text.get(glyph.start..glyph.end), glyph.font_id,
+                run.text.get(glyph.start..glyph.end), glyph.font_id,
                 fonts.db().face(glyph.font_id).map(|face| (face.families.first(), &face.post_script_name)),
                 glyph.font_weight.0, glyph.glyph_id, glyph.x, glyph.w,
                 f32::from_bits(physical.cache_key.font_size_bits), bounds(actual), bounds(expected),
@@ -15887,7 +19532,7 @@ fn blit_shaped_buffer_with_gradient(
     pixmap: &mut Pixmap,
     font_system: &mut FontSystem,
     swash_cache: &mut SwashCache,
-    buf: &mut Buffer,
+    buf: &Buffer,
     _text: &str,
     phys_x: f32,
     phys_y: f32,
@@ -15897,19 +19542,47 @@ fn blit_shaped_buffer_with_gradient(
     color: CTextColor,
     clip_mask: Option<&tiny_skia::Mask>,
     text_gradient: Option<&TextGradientSampler<'_>>,
-    text_selection: Option<TextPaintSelection<'_>>,
+    text_selection: Option<TextGlyphSelection<'_>>,
 ) -> Option<Rect> {
     shaped_buffer_ink::<true>(Some(pixmap), font_system, swash_cache, buf,
         _text, phys_x, phys_y, surface_origin, _letter_spacing, _word_spacing,
-        color, clip_mask, text_gradient, text_selection, None)
+        color, clip_mask, text_gradient, text_selection, None, None)
 }
 
 #[allow(clippy::too_many_arguments)]
+/// Largest glyph em size, in device pixels, that is rasterized to a bitmap.
+/// A glyph's coverage mask is about em² bytes: at 32768em the rasterizer's
+/// size arithmetic overflows (zeno `mask.rs`) and a sane size is long past.
+/// Larger glyphs cover far more than any viewport and are skipped.
+pub(crate) const MAX_GLYPH_RASTER_PX: f32 = 4096.0;
+
+/// Whether `key`'s glyph is small enough to rasterize (see `MAX_GLYPH_RASTER_PX`).
+pub(crate) fn glyph_rasterizable(key: cosmic_text::CacheKey) -> bool {
+    let size = f32::from_bits(key.font_size_bits);
+    size.is_finite() && size <= MAX_GLYPH_RASTER_PX
+}
+
+/// Farthest device-pixel position a glyph is placed at. cosmic-text's
+/// subpixel binning truncates the position to `i32` and subtracts one, which
+/// overflows at `i32::MIN` (WPT css-position
+/// `position-absolute-large-negative-inset`: `left:-99999999999px`); the
+/// renderer adds `i32` offsets after that. No surface is anywhere near this
+/// size, so glyphs beyond it are skipped.
+pub(crate) const MAX_GLYPH_POSITION_PX: f32 = 1.0e8;
+
+/// Whether `glyph` placed at `offset` (device px) is within
+/// `MAX_GLYPH_POSITION_PX`, so `LayoutGlyph::physical` is safe to call.
+pub(crate) fn glyph_position_in_range(glyph: &cosmic_text::LayoutGlyph, offset: (f32, f32)) -> bool {
+    let x = glyph.x + glyph.font_size * glyph.x_offset + offset.0;
+    let y = glyph.y - glyph.font_size * glyph.y_offset + offset.1;
+    x.is_finite() && y.is_finite() && x.abs() < MAX_GLYPH_POSITION_PX && y.abs() < MAX_GLYPH_POSITION_PX
+}
+
 fn shaped_buffer_ink<const DRAW_PIXELS: bool>(
     pixmap: Option<&mut Pixmap>,
     font_system: &mut FontSystem,
     swash_cache: &mut SwashCache,
-    buf: &mut Buffer,
+    buf: &impl GlyphRuns,
     _text: &str,
     phys_x: f32,
     phys_y: f32,
@@ -15919,8 +19592,9 @@ fn shaped_buffer_ink<const DRAW_PIXELS: bool>(
     color: CTextColor,
     clip_mask: Option<&tiny_skia::Mask>,
     text_gradient: Option<&TextGradientSampler<'_>>,
-    text_selection: Option<TextPaintSelection<'_>>,
+    text_selection: Option<TextGlyphSelection<'_>>,
     resolved: Option<(&mut GlyphRasterCache, &HashMap<fontdb::ID, GlyphRasterOptions>)>,
+    visibility: Option<&ShapedTextVisibility<'_>>,
 ) -> Option<Rect> {
     struct PixmapTextRenderer<'a, const DRAW_PIXELS: bool> {
         pixmap: Option<&'a mut Pixmap>,
@@ -15932,7 +19606,7 @@ fn shaped_buffer_ink<const DRAW_PIXELS: bool>(
         color_alpha: u32,
         clip_mask: Option<&'a tiny_skia::Mask>,
         text_gradient: Option<&'a TextGradientSampler<'a>>,
-        text_selection: Option<TextPaintSelection<'a>>,
+        text_selection: Option<TextGlyphSelection<'a>>,
         ink_bounds: Option<Rect>,
     }
 
@@ -15956,6 +19630,7 @@ fn shaped_buffer_ink<const DRAW_PIXELS: bool>(
 
         fn glyph(&mut self, physical_glyph: cosmic_text::PhysicalGlyph, color: CTextColor) {
             // Populate all paths, including gradients/selection, with isolated scaler state.
+            if !glyph_rasterizable(physical_glyph.cache_key) { return; }
             let image = if let Some((cache, options)) = self.resolved.as_mut() {
                 cache.image(self.font_system, physical_glyph.cache_key,
                     options.get(&physical_glyph.cache_key.font_id).copied().unwrap_or_default())
@@ -16004,6 +19679,10 @@ fn shaped_buffer_ink<const DRAW_PIXELS: bool>(
             // Color glyphs carry their own RGB; selection foreground colors
             // apply to coverage masks, not intrinsic bitmap colors.
             let selection = self.text_selection.filter(|_| image.content != cosmic_text::SwashContent::Color);
+            // A phased selection paints only its own side of the rectangles,
+            // colour glyphs included (not recoloured).
+            let phase = self.text_selection.map_or(SelectionPhase::Both, |selection| selection.phase);
+            let rects = self.text_selection.map_or(&[][..], |selection| selection.rects);
             let stride = match image.content {
                 cosmic_text::SwashContent::Mask => 1,
                 cosmic_text::SwashContent::Color => 4,
@@ -16021,12 +19700,14 @@ fn shaped_buffer_ink<const DRAW_PIXELS: bool>(
                     };
                     let px = origin_x + physical_glyph.x + x;
                     let py = origin_y + physical_glyph.y + y;
-                    let selected = selection.filter(|selection| {
-                        selection
-                            .rects
-                            .iter()
-                            .any(|rect| rect.contains(px as f32 + 0.5, py as f32 + 0.5))
-                    });
+                    let inside = (selection.is_some() || phase != SelectionPhase::Both)
+                        && rects.iter().any(|rect| rect.contains(px as f32 + 0.5, py as f32 + 0.5));
+                    match phase {
+                        SelectionPhase::Unselected if inside => continue,
+                        SelectionPhase::Selected if !inside => continue,
+                        _ => {}
+                    }
+                    let selected = selection.filter(|_| inside);
                     let (pixel_color, color_alpha) =
                         selected.map_or((pixel_color, color_alpha), |selection| {
                             let color = selection.foreground;
@@ -16067,13 +19748,29 @@ fn shaped_buffer_ink<const DRAW_PIXELS: bool>(
     // Rounding the origin and shaped baseline separately loses a pixel at
     // fractional line/inline positions and gives the cache the wrong phase.
     for run in buf.layout_runs() {
-        for glyph in run.glyphs {
+        for glyph in crate::layout::inline_layout::bidi_visual_glyphs(run.glyphs).iter() {
+            if !glyph_is_visible(visibility, run.line_i, glyph) { continue; }
+            if !glyph_position_in_range(glyph, (phys_x, phys_y + run.line_y)) { continue; }
             cosmic_text::Renderer::glyph(&mut renderer,
-                glyph.physical((phys_x, phys_y + run.line_y), 1.0),
+                glyph.physical(whole_pixel_glyph_offset(glyph, (phys_x, phys_y + run.line_y)), 1.0),
                 glyph.color_opt.unwrap_or(color));
         }
     }
     renderer.ink_bounds
+}
+
+/// `offset` moved so the glyph's device x is a whole pixel (round half up,
+/// like `pixel_snapped_decoration_rect`): glyph rasters are placed without
+/// horizontal subpixel positioning, as Chrome's reference renderer places
+/// them, so text in a box at a fractional x starts on the pixel column the
+/// box's pixel-snapped background fills (WPT css-variables
+/// `vars-font-shorthand-001`: an Ahem glyph in an inline-block after a
+/// 4.4px space). Y keeps cosmic-text's own truncation
+/// (`LayoutGlyph::physical`). Fill, stroke and ink rows share it.
+pub(crate) fn whole_pixel_glyph_offset(glyph: &cosmic_text::LayoutGlyph, offset: (f32, f32)) -> (f32, f32) {
+    let x = glyph.x + glyph.font_size * glyph.x_offset + offset.0;
+    let snapped = (x + 0.5).floor();
+    if snapped.is_finite() { (offset.0 + (snapped - x), offset.1) } else { offset }
 }
 
 #[test]
@@ -16357,7 +20054,7 @@ fn text_clipped_background_composites_before_foreground_with_independent_coverag
         direction: GradientDirection::Angle(0.0),
         radial_center_x: 0.0, radial_center_y: 0.0,
         radial_radius_x: 0.0, radial_radius_y: 0.0,
-        stops: Vec::new(),
+        stops: Vec::new(), layers: None,
     };
     let gradient = TextGradientSampler::new(&command, Transform::identity()).unwrap();
     for foreground_alpha in [0, 1, 64, 128, 254, 255] {
@@ -16396,7 +20093,7 @@ fn text_background_clip_keeps_foreground_and_owner_coordinates_independent() {
         background_color: Color::rgb(255, 0, 0), gradient_type: 0,
         angle: 0.0, direction: GradientDirection::Angle(0.0),
         radial_center_x: 0.0, radial_center_y: 0.0,
-        radial_radius_x: 0.0, radial_radius_y: 0.0, stops: Vec::new(),
+        radial_radius_x: 0.0, radial_radius_y: 0.0, stops: Vec::new(), layers: None,
     };
     for scale in [1.0, 2.0] {
         for owner in [Transform::from_scale(scale, scale),
@@ -16409,7 +20106,7 @@ fn text_background_clip_keeps_foreground_and_owner_coordinates_independent() {
             let mut pixels = Pixmap::new(40, 32).unwrap();
             blit_text_pixel_rect(&mut pixels, 0, 0, 40, 32,
                 CTextColor::rgb(0, 0, 255), 128, None, Some(&sampler));
-            let inverse = owner.invert().unwrap();
+            let inverse = owner.checked_invert().unwrap();
             let mut inside = 0;
             let mut outside = 0;
             for y in 0..32 {
@@ -16539,6 +20236,7 @@ fn glyph_stroke_override<'a>(base: Option<TextStrokePaint<'a>>,
 mod text_paint_order_tests;
 
 struct ShadowText<'a> {
+    visibility: Option<&'a TextVisibility>,
     font_features: Option<&'a cosmic_text::FontFeatures>,
     font_synthesis: FontSynthesis,
     text: &'a str,
@@ -16553,7 +20251,6 @@ struct ShadowText<'a> {
     letter_spacing: f32,
     word_spacing: f32,
     small_caps: bool,
-    layout: Option<super::display_list::ControlTextLayout>,
     stroke: Option<TextStrokePaint<'a>>,
 }
 
@@ -16565,12 +20262,13 @@ fn text_stroke_shadow_colors_the_union_once() {
         for stroke_alpha in [64, 128, 255] {
             for blur in [0.0, 3.0] {
                 let shadow = ShadowText {
+                    visibility: None,
                     font_features: None, font_synthesis: FontSynthesis::default(),
                     text: "OUR", font_family: "sans-serif", font_size: 40.0,
                     font_weight: 700, font_style: 0, font_stretch: 100.0,
                     line_height: 60.0, color: Color::rgba(240, 80, 20, 128),
                     blur, letter_spacing: 0.0, word_spacing: 0.0, small_caps: false,
-                    layout: None, stroke: Some(TextStrokePaint::compatibility(
+                    stroke: Some(TextStrokePaint::compatibility(
                         4.0, Color::rgba(255, 255, 255, stroke_alpha), false)),
                 };
                 let mut pixels = Pixmap::new((240.0 * scale) as u32, (120.0 * scale) as u32).unwrap();
@@ -16599,15 +20297,14 @@ fn clipped_local_text_shadows_match_full_viewport_blurs() {
                 true,
                 Transform::from_scale(scale, scale),
             );
-            for (text, style, blur, wrap_width, stroke_width) in [
-                ("Video overlay", 0, 12.0, None, None),
-                ("Italic shadow", 1, 3.0, None, None),
-                ("alpha beta gamma delta epsilon", 0, 3.0, Some(100.0), None),
-                ("First\nSecond\nThird", 0, 3.0, None, None),
-                ("Stroked shadow", 0, 3.0, None, Some(4.0)),
-                ("Stroked\nmultiline", 0, 3.0, Some(100.0), Some(4.0)),
+            for (text, style, blur, stroke_width) in [
+                ("Video overlay", 0, 12.0, None),
+                ("Italic shadow", 1, 3.0, None),
+                ("First\nSecond\nThird", 0, 3.0, None),
+                ("Stroked shadow", 0, 3.0, Some(4.0)),
             ] {
                 let shadow = ShadowText {
+                    visibility: None,
                     font_features: None,
                     font_synthesis: FontSynthesis::default(),
                     text,
@@ -16622,11 +20319,6 @@ fn clipped_local_text_shadows_match_full_viewport_blurs() {
                     letter_spacing: 0.5,
                     word_spacing: 1.0,
                     small_caps: false,
-                    layout: wrap_width.map(|width| super::display_list::ControlTextLayout {
-                        width,
-                        wrap: cosmic_text::Wrap::WordOrGlyph,
-                        align: cosmic_text::Align::Left,
-                    }),
                     stroke: stroke_width.map(|width| TextStrokePaint::compatibility(width, Color::WHITE, false)),
                 };
                 let mut expected = Pixmap::new(width, height).unwrap();
@@ -16675,6 +20367,7 @@ fn benchmark_clipped_text_shadow_fallback() {
     let mut mask = tiny_skia::Mask::new(2560, 1800).unwrap();
     mask.data_mut().fill(255);
     let shadow = ShadowText {
+        visibility: None,
         font_features: None,
         font_synthesis: FontSynthesis::default(),
         text: "VP9 video playback",
@@ -16689,7 +20382,6 @@ fn benchmark_clipped_text_shadow_fallback() {
         letter_spacing: 0.0,
         word_spacing: 0.0,
         small_caps: false,
-        layout: None,
         stroke: None,
     };
     for local in [false, true] {
@@ -16737,7 +20429,8 @@ fn paint_text_shadow(
     clip_mask: Option<&tiny_skia::Mask>,
     local_shadow: bool,
 ) {
-    if !scale.is_finite() || scale <= 0.0 {
+    if !scale.is_finite() || scale <= 0.0
+        || shadow.visibility.is_some_and(|visibility| visibility.ranges.is_empty()) {
         return;
     }
     let stroke = shadow.stroke.filter(|stroke| stroke.width > 0.0 && stroke.opacity > 0.0);
@@ -16757,7 +20450,7 @@ fn paint_text_shadow(
                 surface_origin: (i32, i32),
                 font_system: &mut FontSystem,
                 swash_cache: &mut SwashCache| {
-        draw_text_cmd_on_surface(
+        draw_text_cmd_on_surface_visible(
             pixmap,
             font_system,
             swash_cache,
@@ -16779,15 +20472,15 @@ fn paint_text_shadow(
             None,
             None,
             None,
-            shadow.layout,
             surface_origin,
             shadow.font_features,
             shadow.font_synthesis,
             silhouette_stroke,
+            shadow.visibility,
         );
     };
     if shadow.blur <= 0.0 && stroke.is_none() {
-        draw_text_cmd_with_gradient(
+        draw_text_cmd_with_visibility(
             target,
             font_system,
             swash_cache,
@@ -16809,10 +20502,10 @@ fn paint_text_shadow(
             clip_mask,
             None,
             None,
-            shadow.layout,
             shadow.font_features,
             shadow.font_synthesis,
             None,
+            shadow.visibility,
         );
         return;
     }
@@ -16821,37 +20514,7 @@ fn paint_text_shadow(
     // generating it. A clip must not turn a small glyph shadow into a
     // viewport-sized blur on every video frame.
     let (left, top, width, height) = if local_shadow {
-        let (text_width, text_height) = if shadow.layout.is_some() {
-            let typography = super::display_list::PlaceholderTypography {
-                text_fill_color: None, text_stroke_width: 0.0, text_stroke_color: None,
-                paint_order: Default::default(),
-                glyph_paint: None,
-                font_features: shadow.font_features.map(|features| std::sync::Arc::new(features.clone())),
-                font_synthesis: shadow.font_synthesis,
-                opacity: 1.0,
-                font_size: shadow.font_size,
-                font_weight: shadow.font_weight,
-                font_style: shadow.font_style,
-                font_family: shadow.font_family.into(),
-                font_stretch: shadow.font_stretch,
-                normal_line_height: false,
-                line_height: shadow.line_height,
-                letter_spacing: shadow.letter_spacing,
-                word_spacing: shadow.word_spacing,
-                text_transform: crate::types::TextTransform::None,
-                decoration: Default::default(),
-                shadow: std::sync::Arc::from([]),
-                layout: shadow.layout,
-            };
-            let (width, height) = painted_control_extent(
-                font_system,
-                shadow.text,
-                &typography,
-                shadow.line_height,
-                scale,
-            );
-            (shadow.layout.unwrap().width.max(width), height)
-        } else {
+        let (text_width, text_height) = {
             let text_width = crate::layout::inline_layout::measure_text_width_fs_attrs_features(
                 font_system,
                 shadow.text,
@@ -16865,7 +20528,7 @@ fn paint_text_shadow(
                 scale,
                 shadow.font_family,
                 crate::layout::inline_layout::stretch_from_percent(shadow.font_stretch),
-                shadow.font_features,
+                shadow.font_features, shadow.font_synthesis.size_adjust,
             ) + shadow.letter_spacing * shadow.text.chars().count() as f32
                 + shadow.word_spacing
                     * shadow.text.chars().filter(|c| c.is_whitespace()).count() as f32;
@@ -16876,7 +20539,9 @@ fn paint_text_shadow(
             )
         };
         let stroke_pad = stroke.map_or(0.0, TextStrokePaint::outset);
-        let pad = (shadow.blur * 4.0 + stroke_pad * scale + 4.0).ceil();
+        // css-text-decor-3 §4: the blur radius is twice the Gaussian σ.
+        let sigma = shadow.blur * 0.5 * scale;
+        let pad = (sigma * 4.0 + stroke_pad * scale + 4.0).ceil();
         let left = (x * scale - pad).floor().max(0.0) as u32;
         let top = (y * scale - pad).floor().max(0.0) as u32;
         let right = ((x + text_width.max(1.0)) * scale + pad)
@@ -16919,7 +20584,7 @@ fn paint_text_shadow(
             pixel[3] = alpha as u8;
         }
     }
-    crate::canvas::blur_pixmap(&mut layer, shadow.blur);
+    crate::canvas::blur_pixmap(&mut layer, shadow.blur * 0.5 * scale);
     target.draw_pixmap(
         left as i32,
         top as i32,
@@ -17044,10 +20709,12 @@ fn draw_control_text_features(
     synthesis: FontSynthesis, typography: Option<&super::display_list::PlaceholderTypography>,
 ) -> Option<Rect> {
     let (fill, stroke) = control_text_paint(typography, *color, 1.0);
-    draw_text_cmd_with_gradient(pixmap, font_system, swash_cache, scale, x, y,
+    draw_text_cmd_with_visibility(pixmap, font_system, swash_cache, scale, x, y,
         text, font_family, font_size, font_weight, font_style, font_stretch,
         line_height, &fill, decoration, letter_spacing, word_spacing, small_caps,
-        clip_mask, None, None, None, font_features, synthesis, stroke)
+        clip_mask, None, None, font_features, synthesis, stroke,
+        typography.and_then(|style| style.glyph_paint.as_deref())
+            .and_then(|paint| paint.text_visibility.as_deref()))
 }
 
 pub(super) fn draw_text_cmd_features(
@@ -17073,7 +20740,7 @@ pub(super) fn draw_text_cmd_features(
     font_features: Option<&cosmic_text::FontFeatures>,
     synthesis: FontSynthesis,
 ) -> Option<Rect> {
-    draw_text_cmd_with_gradient(
+    draw_text_cmd_with_visibility(
         pixmap,
         font_system,
         swash_cache,
@@ -17095,9 +20762,9 @@ pub(super) fn draw_text_cmd_features(
         clip_mask,
         None,
         None,
-        None,
         font_features,
         synthesis,
+        None,
         None,
     )
 }
@@ -17145,7 +20812,7 @@ fn fallback_script_paint_uses_the_css_line_baseline() {
         let family = crate::layout::inline_layout::resolve_css_family(&fonts, "sans-serif");
         let attrs = Attrs::new().family(family.as_family());
         let buffer = shape_control_text(&mut fonts, text,
-            Metrics::new(16.0 * scale, 26.0 * scale), &attrs, "sans-serif", 0.0, 0.0, scale, None, None, FontSynthesis::default());
+            Metrics::new(16.0 * scale, 26.0 * scale), &attrs, "sans-serif", 0.0, 0.0, scale, None, FontSynthesis::default());
         let (asc, desc, _) = crate::layout::inline_layout::font_metrics(Some(&mut fonts), "sans-serif", 16.0);
         let baseline = (asc + (26.0 - asc - desc) / 2.0) * scale;
         let mut expected_top = f32::INFINITY;
@@ -17166,41 +20833,26 @@ fn fallback_script_paint_uses_the_css_line_baseline() {
 }
 
 #[allow(clippy::too_many_arguments)]
+#[cfg(test)]
 fn draw_text_cmd_with_gradient(
-    pixmap: &mut Pixmap,
-    font_system: &mut FontSystem,
-    swash_cache: &mut SwashCache,
-    scale: f32,
-    x: f32,
-    y: f32,
-    text: &str,
-    font_family: &str,
-    font_size: f32,
-    font_weight: u16,
-    font_style: u8,
-    font_stretch: f32,
-    line_height: f32,
-    color: &Color,
-    decoration: &super::display_list::TextDecoration,
-    _letter_spacing: f32,
-    word_spacing: f32,
-    _small_caps: bool,
-    clip_mask: Option<&tiny_skia::Mask>,
-    text_gradient: Option<&TextGradientSampler<'_>>,
+    pixmap: &mut Pixmap, font_system: &mut FontSystem, swash_cache: &mut SwashCache,
+    scale: f32, x: f32, y: f32, text: &str, font_family: &str,
+    font_size: f32, font_weight: u16, font_style: u8, font_stretch: f32,
+    line_height: f32, color: &Color, decoration: &super::display_list::TextDecoration,
+    letter_spacing: f32, word_spacing: f32, small_caps: bool,
+    clip_mask: Option<&tiny_skia::Mask>, text_gradient: Option<&TextGradientSampler<'_>>,
     text_selection: Option<TextPaintSelection<'_>>,
-    control_layout: Option<super::display_list::ControlTextLayout>,
-    font_features: Option<&cosmic_text::FontFeatures>,
-    synthesis: FontSynthesis,
+    font_features: Option<&cosmic_text::FontFeatures>, synthesis: FontSynthesis,
     stroke: Option<TextStrokePaint>,
 ) -> Option<Rect> {
-    draw_text_cmd_on_surface(pixmap, font_system, swash_cache, scale, x, y,
-        text, font_family, font_size, font_weight, font_style, font_stretch,
-        line_height, color, decoration, _letter_spacing, word_spacing, _small_caps,
-        clip_mask, text_gradient, text_selection, control_layout, (0, 0), font_features, synthesis, stroke)
+    draw_text_cmd_with_visibility(pixmap, font_system, swash_cache, scale, x, y, text,
+        font_family, font_size, font_weight, font_style, font_stretch, line_height,
+        color, decoration, letter_spacing, word_spacing, small_caps, clip_mask,
+        text_gradient, text_selection.map(Into::into), font_features, synthesis, stroke, None)
 }
 
 #[allow(clippy::too_many_arguments)]
-fn draw_text_cmd_on_surface(
+fn draw_text_cmd_with_visibility(
     pixmap: &mut Pixmap,
     font_system: &mut FontSystem,
     swash_cache: &mut SwashCache,
@@ -17221,17 +20873,72 @@ fn draw_text_cmd_on_surface(
     _small_caps: bool,
     clip_mask: Option<&tiny_skia::Mask>,
     text_gradient: Option<&TextGradientSampler<'_>>,
+    text_selection: Option<TextGlyphSelection<'_>>,
+    font_features: Option<&cosmic_text::FontFeatures>,
+    synthesis: FontSynthesis,
+    stroke: Option<TextStrokePaint>,
+    visibility: Option<&TextVisibility>,
+) -> Option<Rect> {
+    draw_text_cmd_on_surface_visible(pixmap, font_system, swash_cache, scale, x, y,
+        text, font_family, font_size, font_weight, font_style, font_stretch,
+        line_height, color, decoration, _letter_spacing, word_spacing, _small_caps,
+        clip_mask, text_gradient, text_selection, (0, 0), font_features, synthesis, stroke, visibility)
+}
+
+#[allow(clippy::too_many_arguments)]
+#[cfg(test)]
+fn draw_text_cmd_on_surface(
+    pixmap: &mut Pixmap, font_system: &mut FontSystem, swash_cache: &mut SwashCache,
+    scale: f32, x: f32, y: f32, text: &str, font_family: &str,
+    font_size: f32, font_weight: u16, font_style: u8, font_stretch: f32,
+    line_height: f32, color: &Color, decoration: &super::display_list::TextDecoration,
+    letter_spacing: f32, word_spacing: f32, small_caps: bool,
+    clip_mask: Option<&tiny_skia::Mask>, text_gradient: Option<&TextGradientSampler<'_>>,
     text_selection: Option<TextPaintSelection<'_>>,
-    control_layout: Option<super::display_list::ControlTextLayout>,
+    surface_origin: (i32, i32),
+    font_features: Option<&cosmic_text::FontFeatures>, synthesis: FontSynthesis,
+    stroke: Option<TextStrokePaint>,
+) -> Option<Rect> {
+    draw_text_cmd_on_surface_visible(pixmap, font_system, swash_cache, scale, x, y,
+        text, font_family, font_size, font_weight, font_style, font_stretch, line_height,
+        color, decoration, letter_spacing, word_spacing, small_caps, clip_mask,
+        text_gradient, text_selection.map(Into::into), surface_origin,
+        font_features, synthesis, stroke, None)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_text_cmd_on_surface_visible(
+    pixmap: &mut Pixmap,
+    font_system: &mut FontSystem,
+    swash_cache: &mut SwashCache,
+    scale: f32,
+    x: f32,
+    y: f32,
+    text: &str,
+    font_family: &str,
+    font_size: f32,
+    font_weight: u16,
+    font_style: u8,
+    font_stretch: f32,
+    line_height: f32,
+    color: &Color,
+    decoration: &super::display_list::TextDecoration,
+    _letter_spacing: f32,
+    word_spacing: f32,
+    _small_caps: bool,
+    clip_mask: Option<&tiny_skia::Mask>,
+    text_gradient: Option<&TextGradientSampler<'_>>,
+    text_selection: Option<TextGlyphSelection<'_>>,
     surface_origin: (i32, i32),
     font_features: Option<&cosmic_text::FontFeatures>,
     synthesis: FontSynthesis,
     stroke: Option<TextStrokePaint>,
+    visibility: Option<&TextVisibility>,
 ) -> Option<Rect> {
     text_cmd_ink::<true>(Some(pixmap), font_system, swash_cache, scale, x, y,
         text, font_family, font_size, font_weight, font_style, font_stretch,
         line_height, color, decoration, _letter_spacing, word_spacing, _small_caps,
-        clip_mask, text_gradient, text_selection, control_layout, surface_origin, font_features, synthesis, stroke)
+        clip_mask, text_gradient, text_selection, surface_origin, font_features, synthesis, stroke, visibility)
 }
 
 // Use the same shaping, baseline and physical glyph placement as replay, but
@@ -17240,13 +20947,13 @@ fn draw_text_cmd_on_surface(
 fn list_marker_text_x(
     fonts: &mut FontSystem, x: f32, align: crate::types::TextAlign, text: &str,
     family: &str, size: f32, weight: u16, style: u8,
-    features: Option<&cosmic_text::FontFeatures>,
+    features: Option<&cosmic_text::FontFeatures>, size_adjust: Option<webcanvas::fonts::SizeAdjustMetric>,
 ) -> f32 {
     if align != crate::types::TextAlign::Right { return x; }
     x - crate::layout::inline_layout::measure_text_width_fs_attrs_features(
         fonts, text, size, cosmic_text::Weight(weight), match style {
             1 => CTextStyle::Italic, 2 => CTextStyle::Oblique, _ => CTextStyle::Normal,
-        }, 1.0, family, crate::layout::inline_layout::stretch_from_percent(100.0), features)
+        }, 1.0, family, crate::layout::inline_layout::stretch_from_percent(100.0), features, size_adjust)
 }
 
 fn list_marker_ink_bounds(
@@ -17269,7 +20976,7 @@ fn list_marker_ink_bounds(
         3 => {
             if *font_size <= 0.0 || *line_height <= 0.0 { return None; }
             let marker_x = list_marker_text_x(fonts, *x, *text_align, text,
-                font_family, *font_size, *font_weight, *font_style, font_features.as_deref());
+                font_family, *font_size, *font_weight, *font_style, font_features.as_deref(), font_synthesis.size_adjust);
             if !marker_x.is_finite() || !((marker_x - origin.0) * scale).is_finite() {
                 return None;
             }
@@ -17277,7 +20984,7 @@ fn list_marker_ink_bounds(
                 marker_x - origin.0, *y - origin.1, text, font_family, *font_size,
                 *font_weight, *font_style, 100.0, *line_height, color,
                 &super::display_list::TextDecoration::default(), 0.0, 0.0, false,
-                None, None, None, None, (0, 0), font_features.as_deref(), *font_synthesis, None);
+                None, None, None, (0, 0), font_features.as_deref(), *font_synthesis, None, None);
             return Some(ink.map_or_else(Rect::default, |ink| Rect::new(
                 (ink.x - 2.0) / scale + origin.0, (ink.y - 2.0) / scale + origin.1,
                 (ink.w + 4.0) / scale, (ink.h + 4.0) / scale)));
@@ -17307,6 +21014,13 @@ pub(super) fn text_command_ink_bounds(
     scale: f32,
     origin: (f32, f32),
 ) -> Option<Rect> {
+    text_command_ink_bounds_with_visibility(command, font_system, swash_cache, scale, origin, None)
+}
+
+fn text_command_ink_bounds_with_visibility(
+    command: &PaintCmd, font_system: &mut FontSystem, swash_cache: &mut SwashCache,
+    scale: f32, origin: (f32, f32), visibility: Option<&TextVisibility>,
+) -> Option<Rect> {
     if matches!(command, PaintCmd::ListMarker { .. }) {
         return list_marker_ink_bounds(command, font_system, swash_cache, scale, origin);
     }
@@ -17314,7 +21028,7 @@ pub(super) fn text_command_ink_bounds(
         font_features, font_synthesis, selection: None, x, y, text, font_family, font_size,
         font_weight, font_style, font_stretch, line_height, color, decoration,
         letter_spacing, word_spacing, small_caps } = command else { return None; };
-    if decoration.underline || decoration.overline || decoration.strikethrough
+    if decoration.has_lines()
         || ![scale, origin.0, origin.1, *x, *y, *font_size, *font_stretch,
             *line_height, *letter_spacing, *word_spacing, (*x - origin.0) * scale,
             (*y - origin.1) * scale].iter().all(|v| v.is_finite())
@@ -17324,8 +21038,8 @@ pub(super) fn text_command_ink_bounds(
     let ink = text_cmd_ink::<false>(None, font_system, swash_cache, scale,
         *x - origin.0, *y - origin.1, text, font_family, *font_size,
         *font_weight, *font_style, *font_stretch, *line_height, color, decoration,
-        *letter_spacing, *word_spacing, *small_caps, None, None, None, None,
-        (0, 0), font_features.as_deref(), *font_synthesis, None);
+        *letter_spacing, *word_spacing, *small_caps, None, None, None,
+        (0, 0), font_features.as_deref(), *font_synthesis, None, visibility);
     Some(ink.map_or_else(Rect::default, |ink| Rect::new(
         (ink.x - 2.0) / scale + origin.0, (ink.y - 2.0) / scale + origin.1,
         (ink.w + 4.0) / scale, (ink.h + 4.0) / scale)))
@@ -17447,6 +21161,49 @@ fn text_command_ink_bounds_cover_canonical_fractional_scroll_rtl_and_fallback() 
     }
 }
 
+
+/// The filled geometry of one decoration line, as `draw_deco_shape` paints
+/// it (solid and double as rectangles; dotted, dashed and wavy as the
+/// outline of their stroked centre line), for `text-decoration-stroke`.
+pub(crate) fn deco_outline_path(x: f32, w: f32, y: f32, style: u8, thickness: f32) -> Option<tiny_skia::Path> {
+    let (sx, sw) = (x.round(), (x + w).round() - x.round());
+    let rect = |top: f32, height: f32| SkRect::from_xywh(sx, top, sw, height);
+    match style {
+        1 => {
+            let line = 1.0f32.max(thickness * 0.4);
+            let mut pb = PathBuilder::new();
+            pb.push_rect(rect(y, line)?);
+            pb.push_rect(rect(y + thickness * 1.5, line)?);
+            pb.finish()
+        }
+        2 | 3 | 4 => {
+            let mut pb = PathBuilder::new();
+            if style == 4 {
+                let (wave_h, wave_len) = (thickness * 1.5, thickness * 4.0);
+                let mut cx = x;
+                pb.move_to(cx, y);
+                while cx < x + w && wave_len > 0.0 {
+                    pb.quad_to(cx + wave_len * 0.25, y - wave_h, cx + wave_len * 0.5, y);
+                    pb.quad_to(cx + wave_len * 0.75, y + wave_h, cx + wave_len, y);
+                    cx += wave_len;
+                }
+            } else {
+                pb.move_to(x, y + thickness / 2.0);
+                pb.line_to(x + w, y + thickness / 2.0);
+            }
+            let mut path = pb.finish()?;
+            if style != 4 {
+                let (on, off, period) = if style == 2 { (1.5, 2.0, 3.5) } else { (4.0, 3.0, 7.0) };
+                let dash = tiny_skia::StrokeDash::new(vec![thickness * on, thickness * off],
+                    x.rem_euclid(thickness * period))?;
+                path = path.dash(&dash, 1.0)?;
+            }
+            path.stroke(&tiny_skia::Stroke { width: thickness, ..Default::default() }, 1.0)
+        }
+        _ => Some(PathBuilder::from_rect(rect(y, thickness)?)),
+    }
+}
+
 #[test]
 fn text_command_ink_bounds_reject_decorations_and_preserve_empty_support() {
     let mut fonts = crate::layout::inline_layout::cache_test_font_system(false);
@@ -17476,10 +21233,11 @@ fn text_command_ink_bounds_reject_decorations_and_preserve_empty_support() {
 
 fn stroke_shaped_buffer<const DRAW_PIXELS: bool>(
     pixmap: Option<&mut Pixmap>, fonts: &mut FontSystem, cache: &mut GlyphRasterCache,
-    buffer: &Buffer, options: &HashMap<fontdb::ID, GlyphRasterOptions>,
+    buffer: &impl GlyphRuns, options: &HashMap<fontdb::ID, GlyphRasterOptions>,
     x: f32, y: f32, origin: (i32, i32), paint: TextStrokePaint<'_>, raster_scale: f32,
     clip: Option<&tiny_skia::Mask>,
-    selection: Option<TextPaintSelection<'_>>,
+    selection: Option<TextGlyphSelection<'_>>,
+    visibility: Option<&ShapedTextVisibility<'_>>,
 ) -> Option<Rect> {
     use swash::zeno::Command;
     let width = paint.width * raster_scale;
@@ -17487,8 +21245,10 @@ fn stroke_shaped_buffer<const DRAW_PIXELS: bool>(
     if !width.is_finite() || width <= 0.0 { return None; }
     let mut path = tiny_skia::PathBuilder::new();
     for run in buffer.layout_runs() {
-        for glyph in run.glyphs {
-            let physical = glyph.physical((x, y + run.line_y), 1.0);
+        for glyph in crate::layout::inline_layout::bidi_visual_glyphs(run.glyphs).iter() {
+            if !glyph_is_visible(visibility, run.line_i, glyph) { continue; }
+            if !glyph_position_in_range(glyph, (x, y + run.line_y)) { continue; }
+            let physical = glyph.physical(whole_pixel_glyph_offset(glyph, (x, y + run.line_y)), 1.0);
             let key = physical.cache_key;
             let Some(commands) = cache.outline(fonts, key,
                 options.get(&key.font_id).copied().unwrap_or_default()) else { continue; };
@@ -17548,7 +21308,7 @@ fn stroke_shaped_buffer<const DRAW_PIXELS: bool>(
 fn paint_glyph_stroke_chunks(
     target: &mut Pixmap, outlines: &[(tiny_skia::Path, Color)], opacity: f32,
     origin: (i32, i32), clip: Option<&tiny_skia::Mask>,
-    selection: Option<TextPaintSelection<'_>>,
+    selection: Option<TextGlyphSelection<'_>>,
 ) {
     // Keep scan conversion independent of the viewport, local layer and damage
     // clip. Each chunk has a stable canonical extent and bounded allocation.
@@ -17585,7 +21345,7 @@ fn paint_glyph_stroke_chunks(
                 height + ANTIALIAS_SUPPORT * 2) else { return; };
             for (outline, color) in outlines {
                 paint.set_color(color.to_tiny_skia());
-                pixels.fill_path(outline, &paint, tiny_skia::FillRule::Winding,
+                pixels.guarded_fill_path(outline, &paint, tiny_skia::FillRule::Winding,
                     Transform::from_translate(ANTIALIAS_SUPPORT as f32 - chunk_x as f32,
                         ANTIALIAS_SUPPORT as f32 - chunk_y as f32), None);
             }
@@ -17621,6 +21381,44 @@ fn paint_glyph_stroke_chunks(
 }
 
 #[allow(clippy::too_many_arguments)]
+/// Source-over of a text fill's samples through an alpha `coverage` bitmap
+/// placed at `origin` in `pixmap` (decoration lines under
+/// `background-clip: text`).
+fn blend_text_fill_coverage(pixmap: &mut Pixmap, coverage: &Pixmap, origin: (i32, i32),
+    gradient: &TextGradientSampler<'_>, clip_mask: Option<&tiny_skia::Mask>)
+{
+    let (pix_w, pix_h) = (pixmap.width() as i32, pixmap.height() as i32);
+    let stride = pix_w as usize;
+    let mask = clip_mask.map(|mask| mask.data());
+    let cov_w = coverage.width() as usize;
+    let cov = coverage.pixels();
+    let pixels = pixmap.pixels_mut();
+    for dy in 0..coverage.height() as i32 {
+        let py = origin.1 + dy;
+        if py < 0 || py >= pix_h { continue; }
+        for dx in 0..cov_w as i32 {
+            let px = origin.0 + dx;
+            if px < 0 || px >= pix_w { continue; }
+            let alpha = u32::from(cov[dy as usize * cov_w + dx as usize].alpha());
+            if alpha == 0 { continue; }
+            let idx = py as usize * stride + px as usize;
+            let alpha = alpha * mask.map_or(255, |mask| u32::from(mask.get(idx).copied().unwrap_or(0))) / 255;
+            let sample = gradient.sample(px as f32, py as f32);
+            let alpha = alpha * u32::from(sample.a) / 255;
+            if alpha == 0 { continue; }
+            let dst = &mut pixels[idx];
+            let inverse = 255 - alpha;
+            let channel = |src: u8, dst: u8| (u32::from(src) * alpha / 255 + u32::from(dst) * inverse / 255) as u8;
+            let a = (alpha + u32::from(dst.alpha()) * inverse / 255) as u8;
+            if let Some(pixel) = tiny_skia::PremultipliedColorU8::from_rgba(
+                channel(sample.r, dst.red()), channel(sample.g, dst.green()), channel(sample.b, dst.blue()), a)
+            {
+                *dst = pixel;
+            }
+        }
+    }
+}
+
 fn text_cmd_ink<const DRAW_PIXELS: bool>(
     mut pixmap: Option<&mut Pixmap>,
     font_system: &mut FontSystem,
@@ -17642,74 +21440,31 @@ fn text_cmd_ink<const DRAW_PIXELS: bool>(
     _small_caps: bool,
     clip_mask: Option<&tiny_skia::Mask>,
     text_gradient: Option<&TextGradientSampler<'_>>,
-    text_selection: Option<TextPaintSelection<'_>>,
-    control_layout: Option<super::display_list::ControlTextLayout>,
+    text_selection: Option<TextGlyphSelection<'_>>,
     surface_origin: (i32, i32),
     font_features: Option<&cosmic_text::FontFeatures>,
     synthesis: FontSynthesis,
     stroke: Option<TextStrokePaint>,
+    visibility: Option<&TextVisibility>,
 ) -> Option<Rect> {
-    if text.is_empty() || font_size <= 0.0 || scale <= 0.0 {
+    if text.is_empty() || font_size <= 0.0 || scale <= 0.0
+        || visibility.is_some_and(|visibility| visibility.ranges.is_empty()) {
         return None;
     }
-    if control_layout.is_none()
-        && word_spacing == 0.0
-        && !text.contains('\n')
-        && text.starts_with(char::is_whitespace)
+    // Hidden controls draw as layout measured them (`visible_control_text`).
+    // Selection and visibility ranges index the original bytes, so text
+    // that carries them keeps its controls.
+    let shown_controls;
+    let phase = text_selection.map_or(SelectionPhase::Both, |selection| selection.phase);
+    let text = if text_selection.is_none() && visibility.is_none()
+        && text.chars().any(crate::layout::inline_layout::needs_visible_substitute)
     {
-        let visible_start = text
-            .char_indices()
-            .find_map(|(idx, ch)| (!ch.is_whitespace()).then_some(idx));
-        let Some(visible_start) = visible_start else {
-            return None;
-        };
-        let leading = &text[..visible_start];
-        let visible = &text[visible_start..];
-        let rtl = crate::layout::text::detect_paragraph_direction(visible) == crate::types::Direction::RTL;
-        let leading_advance = crate::layout::inline_layout::measure_text_width_fs_attrs_features(
-            font_system,
-            leading,
-            font_size,
-            cosmic_text::Weight(font_weight),
-            match font_style {
-                1 => CTextStyle::Italic,
-                2 => CTextStyle::Oblique,
-                _ => CTextStyle::Normal,
-            },
-            scale,
-            font_family,
-            crate::layout::inline_layout::stretch_from_percent(font_stretch),
-            font_features,
-        ) + _letter_spacing * leading.chars().count() as f32;
-        return text_cmd_ink::<DRAW_PIXELS>(
-            pixmap,
-            font_system,
-            swash_cache,
-            scale,
-            x + if rtl { 0.0 } else { leading_advance },
-            y,
-            visible,
-            font_family,
-            font_size,
-            font_weight,
-            font_style,
-            font_stretch,
-            line_height,
-            color,
-            decoration,
-            _letter_spacing,
-            word_spacing,
-            _small_caps,
-            clip_mask,
-            text_gradient,
-            text_selection,
-            control_layout,
-            surface_origin,
-            font_features,
-            synthesis,
-            stroke,
-        );
-    }
+        shown_controls = crate::layout::inline_layout::visible_control_text(text).into_owned();
+        shown_controls.as_str()
+    } else { text };
+    let _shaping_pass = crate::layout::inline_layout::ensure_inline_shaping_pass(font_system);
+    // Shape preserved spaces with the run. Only the selected glyph determines
+    // whether a whitespace character contributes ink.
     let sc = scale;
     let size_adjust =
         crate::layout::inline_layout::font_size_adjust_scale(font_system, font_family);
@@ -17731,14 +21486,13 @@ fn text_cmd_ink<const DRAW_PIXELS: bool>(
         _ => CTextStyle::Normal,
     };
     let ct_stretch = crate::layout::inline_layout::stretch_from_percent(font_stretch);
-    let css_baseline = if control_layout.is_none() {
-        let (asc, desc, _) = crate::layout::inline_layout::font_metrics_for_attrs(
-            Some(font_system), font_family, font_size * size_adjust, ct_w, ct_s, ct_stretch,
-        );
-        Some(crate::layout::inline_layout::half_leading(asc, desc, line_height).0 * sc)
-    } else {
-        None
-    };
+    // The metric ratios already carry the matched face's `size-adjust`
+    // (`font_metric_ratios`), so they take the CSS size, as layout does.
+    let content_metrics = Some(crate::layout::inline_layout::font_metrics_for_attrs(
+        Some(font_system), font_family, font_size, ct_w, ct_s, ct_stretch,
+    ));
+    let css_baseline = content_metrics.map(|(asc, desc, _)|
+        crate::layout::inline_layout::half_leading(asc, desc, line_height).0 * sc);
     let mut attrs = Attrs::new()
         .weight(ct_w)
         .style(ct_s)
@@ -17755,11 +21509,11 @@ fn text_cmd_ink<const DRAW_PIXELS: bool>(
     // Private-use code points have no portable meaning outside their icon font.
     // If that named face failed to load, a generic fallback may map the same
     // code point to an unrelated icon; show a missing-glyph square instead.
-    let missing_icon_font = crate::layout::inline_layout::with_first_css_family(
-        font_family, |family| matches!(family, cosmic_text::Family::Name(_)),
-    ) && matches!(
+    let missing_icon_font = crate::layout::inline_layout::first_css_family_is_specific(font_family)
+        && matches!(
         resolved,
         crate::layout::inline_layout::ResolvedFamily::Generic(_)
+            | crate::layout::inline_layout::ResolvedFamily::Monospace(_)
     );
     let fallback_text = if missing_icon_font && text.chars().any(is_private_use_character) {
         Some(
@@ -17789,40 +21543,379 @@ fn text_cmd_ink<const DRAW_PIXELS: bool>(
     //
     // The shaped buffer depends only on the string and the font attributes, so
     // it is cached on those. Position and colour are applied at blit time.
-    let key = control_layout_key(
-        shaped_text_key(
-            text_for_shape,
-            phys_px,
-            phys_lh,
-            font_weight,
-            font_style,
-            font_family,
-            font_stretch,
-            _letter_spacing,
-            word_spacing,
-            _small_caps,
-            font_features,
-            synthesis,
-        ),
-        control_layout,
-        scale,
+    let key = shaped_text_key(
+        text_for_shape,
+        phys_px,
+        phys_lh,
+        font_weight,
+        font_style,
+        font_family,
+        font_stretch,
+        _letter_spacing,
+        word_spacing,
+        _small_caps,
+        font_features,
+        synthesis,
     );
 
-    let mut ink_bounds = None;
-    let decoration_lines = SHAPED.with(|cell| {
-        let mut map = cell.borrow_mut();
-        // Equal-sized databases can select different glyphs and advances.
-        let scope = crate::layout::inline_layout::font_cache_scope(font_system);
-        if map.0 != Some(scope) {
-            map.1.clear();
-            map.0 = Some(scope);
-        }
-        // Bounded: a long session on many pages should not grow for ever.
-        if map.1.len() > 8192 {
-            map.1.clear();
-        }
+    // css-text-decor-3 §2 / CSS 2 Appendix E: each decorating box's
+    // underlines, then its overlines, are painted below the glyphs (outermost
+    // box first, so the deepest is on top); line-throughs are painted over
+    // them, in the same order. Diagnostic markers sit below the glyphs too,
+    // as Chrome paints them.
+    const DECORATION_UNDERLINE: u8 = 0;
+    const DECORATION_OVERLINE: u8 = 1;
+    const DECORATION_LINE_THROUGH: u8 = 2;
+    const DECORATION_DIAGNOSTIC: u8 = 3;
+    let paint_decoration_kind = |pixmap: &mut Pixmap, font_system: &mut FontSystem,
+        decoration_lines: &[(f32, f32, f32)], skip_ink_rows: &[GlyphInkRows],
+        layer: &super::display_list::TextDecoration, kind: u8| {
+        // A decorating box outside the run's baseline shift keeps its lines
+        // on its own baseline. Its line does not skip the shifted glyphs:
+        // they are not the text it was drawn for at that offset (WPT
+        // `text-decoration-decorating-box-001`). Chrome 156 draws no
+        // ancestor line under a `vertical-align`-shifted span at all.
+        let phys_y = phys_y + layer.baseline_offset * sc;
+        let skip_ink_rows: &[GlyphInkRows] = if layer.baseline_offset != 0.0 { &[] } else { skip_ink_rows };
+        let from_font = !decoration.vertical_typographic && matches!(
+            decoration.underline_position,
+            crate::types::TextUnderlinePosition::FromFont
+                | crate::types::TextUnderlinePosition::FromFontLeft
+                | crate::types::TextUnderlinePosition::FromFontRight
+        );
+        // Use the resolved first available family and cached variation-aware metrics.
+        // OpenType `post` offsets are y-up coordinates of the underline's top edge.
+        // A variable font's MVAR `undo`/`unds` deltas apply at the run's axes.
+        // Without baked axes an `auto`/`from-font` thickness comes from the
+        // cached `font_underline_thickness_ratio` (which applies a `wght`-only
+        // MVAR), so ordinary underlines do no extra face lookup here.
+        let variable_underline = (kind == DECORATION_UNDERLINE && (from_font
+            || (layer.thickness_source == super::display_list::DecorationThicknessSource::FirstAvailableFont
+                && (crate::fonts::face_variants::has_baked_variations(font_features)
+                    || crate::fonts::face_variants::any_css_face()))))
+            .then(|| crate::fonts::face_variants::variable_underline_metrics(font_system, &attrs, font_features,
+                font_size * size_adjust))
+            .flatten();
+        let font_underline_offset = if let Some((offset, _)) = variable_underline.filter(|_| from_font) {
+            Some(-offset * phys_px)
+        } else if kind == DECORATION_UNDERLINE && from_font {
+            font_system.db().query(&cosmic_text::fontdb::Query {
+                families: &[attrs.family], weight: attrs.weight,
+                stretch: attrs.stretch, style: attrs.style,
+            })
+                .and_then(|id| font_system.get_font(id, attrs.weight))
+                .and_then(|font| {
+                    let metrics = font.metrics();
+                    let underline = metrics.underline?;
+                    (metrics.units_per_em != 0 && underline.offset.is_finite())
+                        .then(|| -underline.offset * phys_px / f32::from(metrics.units_per_em))
+                })
+        } else {
+            None
+        };
 
-        if !map.1.contains_key(&key) {
+        // Draw text decorations (underline, overline, strikethrough)
+        use super::display_list::DecorationThicknessSource;
+        let font_thickness = (layer.thickness_source == DecorationThicknessSource::FirstAvailableFont).then(||
+            variable_underline.map(|(_, thickness)| thickness).filter(|thickness| *thickness > 0.0)
+                .or_else(|| crate::layout::inline_layout::font_underline_thickness_ratio(font_system, font_family,
+                    attrs.weight, attrs.style, attrs.stretch))).flatten();
+        let thickness = font_thickness.map(|ratio| ratio * phys_px).unwrap_or(layer.thickness * sc);
+        // css-text-decor-4 §2.4: the thickness is rounded to whole device
+        // pixels, at least one (Chrome 156 rounds 2.67px to 3 and 1.4px to
+        // 1; WPT `text-decoration-thickness-length-rounding-*`).
+        let thickness = thickness.round().max(1.0);
+        let mut paint = Paint::default();
+        paint.set_color(to_sk_color(&Color::rgba(
+            layer.color.r,
+            layer.color.g,
+            layer.color.b,
+            layer.color.a,
+        )));
+        paint.anti_alias = true;
+
+        let draw_deco_shape = |pixmap: &mut Pixmap, paint: &Paint, clip_mask: Option<&tiny_skia::Mask>,
+            x: f32, w: f32, y: f32, style: u8| {
+            // A solid or double line's ends snap to the device-pixel grid,
+            // as glyphs do, so the lines of runs that abut (bidi runs, nested
+            // boxes) join without an antialiased seam and the line's edges
+            // match the glyph edges a reference draws (WPT
+            // `text-decoration-inset-008`, `-thickness-percent-001`).
+            let (sx, sw) = (x.round(), (x + w).round() - x.round());
+            match style {
+                0 => {
+                    // solid
+                    if let Some(r) = SkRect::from_xywh(sx, y, sw, thickness) {
+                        pixmap.guarded_fill_rect(r, &paint, Transform::identity(), clip_mask);
+                    }
+                }
+                1 => {
+                    // double
+                    if let Some(r) = SkRect::from_xywh(sx, y, sw, 1.0f32.max(thickness * 0.4)) {
+                        pixmap.guarded_fill_rect(r, &paint, Transform::identity(), clip_mask);
+                    }
+                    if let Some(r) =
+                        SkRect::from_xywh(sx, y + thickness * 1.5, sw, 1.0f32.max(thickness * 0.4))
+                    {
+                        pixmap.guarded_fill_rect(r, &paint, Transform::identity(), clip_mask);
+                    }
+                }
+                2 => {
+                    // dotted
+                    let mut stroke = tiny_skia::Stroke::default();
+                    stroke.width = thickness;
+                    // The pattern keeps its phase on the surface's grid, so
+                    // runs split by bidi or elements continue it seamlessly
+                    // (WPT `text-decoration-dotted-001/002`).
+                    stroke.dash = tiny_skia::StrokeDash::new(vec![thickness * 1.5, thickness * 2.0],
+                        x.rem_euclid(thickness * 3.5));
+                    let mut pb = PathBuilder::new();
+                    pb.move_to(x, y + thickness / 2.0);
+                    pb.line_to(x + w, y + thickness / 2.0);
+                    if let Some(path) = pb.finish() {
+                        pixmap.guarded_stroke_path(&path, &paint, &stroke, Transform::identity(), clip_mask);
+                    }
+                }
+                3 => {
+                    // dashed
+                    let mut stroke = tiny_skia::Stroke::default();
+                    stroke.width = thickness;
+                    stroke.dash = tiny_skia::StrokeDash::new(vec![thickness * 4.0, thickness * 3.0],
+                        x.rem_euclid(thickness * 7.0));
+                    let mut pb = PathBuilder::new();
+                    pb.move_to(x, y + thickness / 2.0);
+                    pb.line_to(x + w, y + thickness / 2.0);
+                    if let Some(path) = pb.finish() {
+                        pixmap.guarded_stroke_path(&path, &paint, &stroke, Transform::identity(), clip_mask);
+                    }
+                }
+                4 => {
+                    // wavy
+                    let wave_h = thickness * 1.5;
+                    let wave_len = thickness * 4.0;
+                    let mut pb = PathBuilder::new();
+                    let mut cx = x;
+                    pb.move_to(cx, y);
+                    while cx < x + w {
+                        pb.quad_to(cx + wave_len * 0.25, y - wave_h, cx + wave_len * 0.5, y);
+                        pb.quad_to(cx + wave_len * 0.75, y + wave_h, cx + wave_len, y);
+                        cx += wave_len;
+                    }
+                    let mut stroke = tiny_skia::Stroke::default();
+                    stroke.width = thickness;
+                    if let Some(path) = pb.finish() {
+                        pixmap.guarded_stroke_path(&path, &paint, &stroke, Transform::identity(), clip_mask);
+                    }
+                }
+                _ => {
+                    // fallback to solid
+                    if let Some(r) = SkRect::from_xywh(x, y, w, thickness) {
+                        pixmap.guarded_fill_rect(r, &paint, Transform::identity(), clip_mask);
+                    }
+                }
+            }
+        };
+        // css-backgrounds-4 `background-clip: text`: decorations are part of the
+        // text the background is clipped to (WPT `clip-text-text-decorations`).
+        // Under a text fill, each line's coverage takes the sampled fill first,
+        // as glyphs do (`blit_glyph_coverage`), then its own colour.
+        let mut coverage_paint = Paint::default();
+        coverage_paint.set_color(tiny_skia::Color::WHITE);
+        coverage_paint.anti_alias = true;
+        let draw_deco_line = |pixmap: &mut Pixmap, x: f32, w: f32, y: f32, style: u8| {
+            if let Some(gradient) = text_gradient {
+                // The coverage bitmap covers only the line's extent inside the
+                // target surface, so its size is bounded by the surface's.
+                let pad = thickness * 3.0 + 2.0;
+                let (left, top) = ((x - pad).floor().max(0.0), (y - pad).floor().max(0.0));
+                let right = ((x + w + pad).ceil() + 2.0).min(pixmap.width() as f32);
+                let bottom = ((y + thickness + pad).ceil() + 2.0).min(pixmap.height() as f32);
+                let (ox, oy) = (left, top);
+                let (cw, ch) = (right - left, bottom - top);
+                if cw.is_finite() && ch.is_finite() && cw >= 1.0 && ch >= 1.0
+                    && let Some(mut coverage) = Pixmap::new(cw as u32, ch as u32)
+                {
+                    draw_deco_shape(&mut coverage, &coverage_paint, None, x - ox, w, y - oy, style);
+                    blend_text_fill_coverage(pixmap, &coverage, (ox as i32, oy as i32), gradient, clip_mask);
+                }
+            }
+            // fill-stroke-3 §5 `text-decoration-stroke`: the line's outline,
+            // over its fill unless `paint-order` puts the stroke first (§4).
+            let draw_stroke = |pixmap: &mut Pixmap| {
+                if let Some((stroke_color, stroke_width, _)) = layer.stroke
+                    && let Some(outline) = deco_outline_path(x, w, y, style, thickness)
+                {
+                    let mut stroke_paint = Paint::default();
+                    stroke_paint.set_color(to_sk_color(&stroke_color));
+                    stroke_paint.anti_alias = true;
+                    let stroke = tiny_skia::Stroke { width: stroke_width * sc, ..Default::default() };
+                    pixmap.guarded_stroke_path(&outline, &stroke_paint, &stroke, Transform::identity(), clip_mask);
+                }
+            };
+            let stroke_first = layer.stroke.is_some_and(|(_, _, first)| first);
+            if stroke_first { draw_stroke(pixmap); }
+            draw_deco_shape(pixmap, &paint, clip_mask, x, w, y, style);
+            if !stroke_first { draw_stroke(pixmap); }
+        };
+
+        // css-text-decor-4 §2.7, vertical typographic mode: the underline is
+        // aligned as for `under`, outside the em box, which is centred on the
+        // central baseline (the content area's middle, as `stand_glyphs_upright`
+        // places it). `left` (and `auto`, `under`, `from-font`) is the line-under
+        // edge; `right` is the line-over edge, and an overline then switches to
+        // the line-under edge. Chrome 154 starts the line-under side at the em
+        // box and the line-over side at the content area's ascent when that lies
+        // further out; `text-underline-offset` pushes away from the text.
+        // css-text-decor-4 §2.6: `text-decoration-skip-ink` interrupts
+        // underlines and overlines (not line-throughs) where glyph ink crosses
+        // them; Chrome 155 skips overlines over stacked accents too.
+        let draw_skippable_line = |pixmap: &mut Pixmap, x: f32, w: f32, y: f32| {
+            if decoration.skip_ink {
+                for (start, width) in underline_skip_ink_segments(&skip_ink_rows, x, w, y, thickness) {
+                    draw_deco_line(pixmap, start, width, y, layer.style);
+                }
+            } else {
+                draw_deco_line(pixmap, x, w, y, layer.style);
+            }
+        };
+        // css-text-decor-4 §2.1 `spelling-error` / `grammar-error`: the UA's
+        // platform marker, ignoring the decoration's colour, style, thickness,
+        // offset and skip-ink. Chrome 156 on macOS draws 2px dots every 4px from
+        // the line start, one pixel below the baseline, at every font size, in
+        // rgba(255, 59, 48, 0.75) for spelling and rgba(25, 175, 50, 0.75) for
+        // grammar (round dots at higher device scales).
+        let draw_diagnostic_lines = |pixmap: &mut Pixmap, x: f32, w: f32, y: f32| {
+            for (on, color) in [(layer.spelling_error, Color::rgba(255, 59, 48, 191)),
+                (layer.grammar_error, Color::rgba(25, 175, 50, 191))] {
+                if !on || w <= 0.0 { continue; }
+                let mut paint = Paint::default();
+                paint.set_color(to_sk_color(&color));
+                paint.anti_alias = true;
+                let (size, period) = ((2.0 * sc).round().max(1.0), 4.0 * sc);
+                let count = ((w - size) / period).floor() as i64 + 1;
+                for index in 0..count.clamp(0, 100_000) {
+                    let left = x + index as f32 * period;
+                    if sc <= 1.0 {
+                        if let Some(rect) = SkRect::from_xywh(left, y, size, size) {
+                            pixmap.guarded_fill_rect(rect, &paint, Transform::identity(), clip_mask);
+                        }
+                    } else if let Some(path) = PathBuilder::from_circle(left + size / 2.0, y + size / 2.0, size / 2.0) {
+                        pixmap.guarded_fill_path(&path, &paint, tiny_skia::FillRule::Winding, Transform::identity(), clip_mask);
+                    }
+                }
+            }
+        };
+        let vertical_em = decoration.vertical_typographic.then(|| {
+            let (asc, desc, _) = content_metrics.unwrap_or((font_size * 0.8, font_size * 0.2, 0.0));
+            ((asc - desc) / 2.0 * sc, phys_px / 2.0, asc * sc)
+        });
+        for &(line_w, run_line_y, line_x) in decoration_lines {
+            // css-text-decor-4 `text-decoration-inset`, resolved per run.
+            let (line_x, line_w) = (line_x + layer.inset_trim.0 * sc,
+                line_w - (layer.inset_trim.0 + layer.inset_trim.1) * sc);
+            if line_w <= 0.0 { continue; }
+            let line_x = phys_x + line_x;
+            let baseline_y = phys_y + run_line_y;
+
+            if let Some((center_above_baseline, half_em, ascent)) = vertical_em {
+                let center = baseline_y - center_above_baseline;
+                let under_edge = |gap: f32| (center + half_em + gap).round();
+                let over_edge = |gap: f32| ((center - half_em).min(baseline_y - ascent) - gap - thickness).round();
+                if kind == DECORATION_UNDERLINE && layer.underline {
+                    let gap = layer.underline_offset.map_or(0.0, |value| value * sc);
+                    let uy = if decoration.underline_over { over_edge(gap) } else { under_edge(gap) };
+                    if decoration.skip_ink {
+                        for (start, width) in underline_skip_ink_segments(&skip_ink_rows, line_x, line_w, uy, thickness) {
+                            draw_deco_line(pixmap, start, width, uy, layer.style);
+                        }
+                    } else {
+                        draw_deco_line(pixmap, line_x, line_w, uy, layer.style);
+                    }
+                }
+                if kind == DECORATION_OVERLINE && layer.overline {
+                    let oy = if decoration.underline_over { under_edge(0.0) } else { over_edge(0.0) };
+                    draw_skippable_line(pixmap, line_x, line_w, oy);
+                }
+                if kind == DECORATION_LINE_THROUGH && layer.strikethrough {
+                    draw_deco_line(pixmap, line_x, line_w, (center - thickness / 2.0).round(), layer.style);
+                }
+                if kind == DECORATION_DIAGNOSTIC { draw_diagnostic_lines(pixmap, line_x, line_w, under_edge(sc)); }
+                continue;
+            }
+            if kind == DECORATION_UNDERLINE && layer.underline {
+                // Position underline below the baseline by default. `under` is lower,
+                // on the under side of the em box, matching the authored intent for
+                // scripts where baseline underlines cut through glyphs.
+                // `auto` (Blink `ComputeUnderlineOffsetAuto`): a gap of at least one
+                // CSS pixel, or half the thickness rounded up, below the baseline.
+                let offset = layer.underline_offset
+                    .map_or_else(|| if font_underline_offset.is_some() { 0.0 }
+                        else { (thickness / sc / 2.0).ceil().max(1.0) * sc },
+                        |value| value * sc);
+                let uy = if matches!(
+                    decoration.underline_position,
+                    crate::types::TextUnderlinePosition::Under
+                        | crate::types::TextUnderlinePosition::UnderLeft
+                        | crate::types::TextUnderlinePosition::UnderRight
+                ) {
+                    // Blink `ComputeUnderlineOffsetForUnder`: the em box's
+                    // bottom (the primary font's OS/2 typo descent, normalised
+                    // so typo ascent + descent span the font size), floored,
+                    // plus a one-pixel gap. `auto` offset adds nothing here.
+                    let ratio = font_em_descent_ratio(font_system, &attrs).unwrap_or(0.2);
+                    let offset = layer.underline_offset.map_or(0.0, |value| value * sc);
+                    baseline_y + (ratio * phys_px + offset).floor() + 1.0
+                } else {
+                    baseline_y + font_underline_offset.unwrap_or(0.0) + offset
+                };
+                // Decoration lines are drawn crisp on the device-pixel grid.
+                let uy = uy.round();
+                if decoration.skip_ink {
+                    for (start, width) in underline_skip_ink_segments(&skip_ink_rows, line_x, line_w, uy, thickness) {
+                        draw_deco_line(pixmap, start, width, uy, layer.style);
+                    }
+                } else {
+                    draw_deco_line(pixmap, line_x, line_w, uy, layer.style);
+                }
+            }
+            if kind == DECORATION_OVERLINE && layer.overline {
+                let oy = phys_y + run_line_y - phys_px - thickness;
+                draw_skippable_line(pixmap, line_x, line_w, oy);
+            }
+            if kind == DECORATION_LINE_THROUGH && layer.strikethrough {
+                // A thick line-through grows about its middle (Chrome 156:
+                // 1px at 0.3em above the baseline, thicker lines centred on
+                // that pixel's middle; WPT `text-decoration-thickness-linethrough-001`).
+                let sy = (phys_y + run_line_y - phys_px * 0.3 + (sc - thickness) / 2.0).round();
+                draw_deco_line(pixmap, line_x, line_w, sy, layer.style);
+            }
+            if kind == DECORATION_DIAGNOSTIC { draw_diagnostic_lines(pixmap, line_x, line_w, (baseline_y + sc).round()); }
+        }
+    };
+    let paint_decorations = |pixmap: &mut Pixmap, font_system: &mut FontSystem,
+        decoration_lines: &[(f32, f32, f32)], skip_ink_rows: &[GlyphInkRows], below_text: bool| {
+        let kinds: &[u8] = if below_text { &[DECORATION_UNDERLINE, DECORATION_OVERLINE, DECORATION_DIAGNOSTIC] }
+            else { &[DECORATION_LINE_THROUGH] };
+        for &kind in kinds {
+            for layer in decoration.painted_layers() {
+                let drawn = match kind {
+                    DECORATION_UNDERLINE => layer.underline,
+                    DECORATION_OVERLINE => layer.overline,
+                    DECORATION_LINE_THROUGH => layer.strikethrough,
+                    _ => layer.spelling_error || layer.grammar_error,
+                };
+                if drawn { paint_decoration_kind(pixmap, font_system, decoration_lines, skip_ink_rows, layer, kind); }
+            }
+        }
+    };
+    let mut ink_bounds = None;
+    let mut skip_ink_rows = Vec::new();
+    let mut decoration_lines = Vec::new();
+    SHAPED.with(|cell| {
+        let mut map = cell.borrow_mut();
+        let scope = crate::layout::inline_layout::paint_shaping_scope(font_system);
+        let scoped_key = map.prepare(scope, key);
+        if !map.entries.contains_key(&scoped_key) {
             let buf = shape_control_text(
                 font_system,
                 text_for_shape,
@@ -17832,19 +21925,51 @@ fn text_cmd_ink<const DRAW_PIXELS: bool>(
                 _letter_spacing,
                 word_spacing,
                 sc,
-                control_layout,
                 font_features,
                 synthesis,
             );
-            map.1.insert(key, buf);
+            map.entries.insert(scoped_key, buf);
         }
-        let cached = map.1.get_mut(&key).expect("just inserted");
-        let buf = &mut cached.buffer;
+        let cached = map.entries.get(&scoped_key).expect("just inserted");
+        let buf = cached;
+        let visibility = visibility.map(|visibility|
+            ShapedTextVisibility::new(visibility, text, text_for_shape, cached.paragraph_starts.as_deref(),
+                cached.caps_offsets.as_deref()));
+        let visibility = visibility.as_ref();
         // Fallback scripts must share the CSS baseline, not restart the line
         // at the shaper's independently centered fallback-font baseline.
         let baseline_shift = css_baseline.and_then(|baseline| {
             buf.layout_runs().next().map(|run| baseline - run.line_y)
         }).unwrap_or(0.0);
+        if decoration.has_lines() && phase != SelectionPhase::Selected {
+            decoration_lines = if let Some(visibility) = visibility {
+            buf.layout_runs().flat_map(|run| {
+                visible_run_intervals(&run, visibility).into_iter().map(move |(left, right, _, _)| {
+                    (right - left, run.line_y + baseline_shift, left)
+                })
+            }).collect()
+        } else {
+        buf.layout_runs()
+            .map(|run| {
+                let left = run
+                    .glyphs
+                    .iter()
+                    .map(|glyph| glyph.x)
+                    .fold(f32::INFINITY, f32::min);
+                (
+                    run.line_w,
+                    run.line_y + baseline_shift,
+                    if left.is_finite() { left } else { 0.0 },
+                )
+            })
+            .collect::<Vec<_>>()
+        }
+        }
+        if DRAW_PIXELS && let (Some(visibility), Some(selection)) = (visibility, text_selection) {
+            paint_visible_selection_background(pixmap.as_deref_mut().expect("drawing requires pixels"),
+                buf, visibility, selection, x * sc - surface_origin.0 as f32,
+                y * sc + baseline_shift - surface_origin.1 as f32, clip_mask);
+        }
         ink_bounds = RESOLVED_GLYPHS.with(|cell| {
             const MAX_RESOLVED_GLYPH_BYTES: usize = 32 * 1024 * 1024;
             let mut cache = cell.borrow_mut();
@@ -17854,15 +21979,23 @@ fn text_cmd_ink<const DRAW_PIXELS: bool>(
                 cache.0 = Some(scope);
             }
             trace_text_glyphs(font_system, &mut cache.1, buf, text_for_shape,
-                font_family, key, &cached.raster_options);
+                font_family, key, &cached.raster_options, visibility);
             let stroke = stroke.filter(|stroke| stroke.width > 0.0
                 && stroke.width.is_finite() && stroke.color.a != 0 && stroke.opacity > 0.0);
             let mut stroke_bounds = None;
+            if DRAW_PIXELS && !decoration_lines.is_empty() {
+                if decoration.has_skippable_lines() && decoration.skip_ink {
+                    skip_ink_rows = glyph_ink_rows(font_system, &mut cache.1, &cached.raster_options, buf,
+                        x * sc, y * sc + baseline_shift, surface_origin, visibility, decoration.skip_ink_all);
+                }
+                paint_decorations(pixmap.as_deref_mut().expect("drawing requires pixels"), font_system,
+                    &decoration_lines, &skip_ink_rows, true);
+            }
             if let Some(stroke) = stroke.filter(|stroke| stroke.stroke_first) {
                 stroke_bounds = stroke_shaped_buffer::<DRAW_PIXELS>(
                     pixmap.as_deref_mut(), font_system, &mut cache.1, buf,
                     &cached.raster_options, x * sc, y * sc + baseline_shift,
-                    surface_origin, stroke, sc, clip_mask, text_selection);
+                    surface_origin, stroke, sc, clip_mask, text_selection, visibility);
             }
             let mut bounds = shaped_buffer_ink::<DRAW_PIXELS>(
             pixmap.as_deref_mut(),
@@ -17880,210 +22013,48 @@ fn text_cmd_ink<const DRAW_PIXELS: bool>(
             text_gradient,
             text_selection,
             Some((&mut cache.1, &cached.raster_options)),
+            visibility,
             );
             if let Some(stroke) = stroke.filter(|stroke| !stroke.stroke_first) {
                 stroke_bounds = stroke_shaped_buffer::<DRAW_PIXELS>(
                     pixmap.as_deref_mut(), font_system, &mut cache.1, buf,
                     &cached.raster_options, x * sc, y * sc + baseline_shift,
-                    surface_origin, stroke, sc, clip_mask, text_selection);
+                    surface_origin, stroke, sc, clip_mask, text_selection, visibility);
             }
             if let Some(rect) = stroke_bounds { include_paint_bounds(&mut bounds, rect); }
             bounds
         });
-        if !decoration.underline && !decoration.overline && !decoration.strikethrough {
-            return Vec::new();
-        }
-        buf.layout_runs()
-            .map(|run| {
-                let left = run
-                    .glyphs
-                    .iter()
-                    .map(|glyph| glyph.x)
-                    .fold(f32::INFINITY, f32::min);
-                let source = if decoration.underline && decoration.skip_ink {
-                    let start = run
-                        .glyphs
-                        .iter()
-                        .map(|glyph| glyph.start)
-                        .min()
-                        .unwrap_or(0);
-                    let end = run
-                        .glyphs
-                        .iter()
-                        .map(|glyph| glyph.end)
-                        .max()
-                        .unwrap_or(start);
-                    run.text.get(start..end).unwrap_or("").to_string()
-                } else {
-                    String::new()
-                };
-                (
-                    run.line_w,
-                    run.line_y + baseline_shift,
-                    if left.is_finite() { left } else { 0.0 },
-                    source,
-                )
-            })
-            .collect::<Vec<_>>()
     });
 
     if !DRAW_PIXELS || decoration_lines.is_empty() {
         return ink_bounds;
     }
     let pixmap = pixmap.expect("drawing requires pixels");
-    let from_font = matches!(
-        decoration.underline_position,
-        crate::types::TextUnderlinePosition::FromFont
-            | crate::types::TextUnderlinePosition::FromFontLeft
-            | crate::types::TextUnderlinePosition::FromFontRight
-    );
-    // Use the resolved first available family and cached variation-aware metrics.
-    // OpenType `post` offsets are y-up coordinates of the underline's top edge.
-    let font_underline_offset = if decoration.underline && from_font {
-        font_system.db().query(&cosmic_text::fontdb::Query {
-            families: &[attrs.family], weight: attrs.weight,
-            stretch: attrs.stretch, style: attrs.style,
-        })
-            .and_then(|id| font_system.get_font(id, attrs.weight))
-            .and_then(|font| {
-                let metrics = font.metrics();
-                let underline = metrics.underline?;
-                (metrics.units_per_em != 0 && underline.offset.is_finite())
-                    .then(|| -underline.offset * phys_px / f32::from(metrics.units_per_em))
-            })
-    } else {
-        None
-    };
-
-    // Draw text decorations (underline, overline, strikethrough)
-    use super::display_list::DecorationThicknessSource;
-    let font_thickness = (decoration.thickness_source == DecorationThicknessSource::FirstAvailableFont).then(||
-        crate::layout::inline_layout::font_underline_thickness_ratio(font_system, font_family,
-            attrs.weight, attrs.style, attrs.stretch)).flatten();
-    let thickness = font_thickness.map(|ratio| ratio * phys_px).unwrap_or(decoration.thickness * sc);
-    let thickness = if font_thickness.is_some() || decoration.thickness_source == DecorationThicknessSource::OwnerFont {
-        thickness.round().max(1.0)
-    } else { thickness.max(1.0) };
-    let mut paint = Paint::default();
-    paint.set_color(to_sk_color(&Color::rgba(
-        decoration.color.r,
-        decoration.color.g,
-        decoration.color.b,
-        decoration.color.a,
-    )));
-    paint.anti_alias = true;
-
-    let draw_deco_line = |pixmap: &mut Pixmap, x: f32, w: f32, y: f32, style: u8| {
-        match style {
-            0 => {
-                // solid
-                if let Some(r) = SkRect::from_xywh(x, y, w, thickness) {
-                    pixmap.fill_rect(r, &paint, Transform::identity(), clip_mask);
-                }
-            }
-            1 => {
-                // double
-                if let Some(r) = SkRect::from_xywh(x, y, w, 1.0f32.max(thickness * 0.4)) {
-                    pixmap.fill_rect(r, &paint, Transform::identity(), clip_mask);
-                }
-                if let Some(r) =
-                    SkRect::from_xywh(x, y + thickness * 1.5, w, 1.0f32.max(thickness * 0.4))
-                {
-                    pixmap.fill_rect(r, &paint, Transform::identity(), clip_mask);
-                }
-            }
-            2 => {
-                // dotted
-                let mut stroke = tiny_skia::Stroke::default();
-                stroke.width = thickness;
-                stroke.dash =
-                    tiny_skia::StrokeDash::new(vec![thickness * 1.5, thickness * 2.0], 0.0);
-                let mut pb = PathBuilder::new();
-                pb.move_to(x, y + thickness / 2.0);
-                pb.line_to(x + w, y + thickness / 2.0);
-                if let Some(path) = pb.finish() {
-                    pixmap.stroke_path(&path, &paint, &stroke, Transform::identity(), clip_mask);
-                }
-            }
-            3 => {
-                // dashed
-                let mut stroke = tiny_skia::Stroke::default();
-                stroke.width = thickness;
-                stroke.dash =
-                    tiny_skia::StrokeDash::new(vec![thickness * 4.0, thickness * 3.0], 0.0);
-                let mut pb = PathBuilder::new();
-                pb.move_to(x, y + thickness / 2.0);
-                pb.line_to(x + w, y + thickness / 2.0);
-                if let Some(path) = pb.finish() {
-                    pixmap.stroke_path(&path, &paint, &stroke, Transform::identity(), clip_mask);
-                }
-            }
-            4 => {
-                // wavy
-                let wave_h = thickness * 1.5;
-                let wave_len = thickness * 4.0;
-                let mut pb = PathBuilder::new();
-                let mut cx = x;
-                pb.move_to(cx, y);
-                while cx < x + w {
-                    pb.quad_to(cx + wave_len * 0.25, y - wave_h, cx + wave_len * 0.5, y);
-                    pb.quad_to(cx + wave_len * 0.75, y + wave_h, cx + wave_len, y);
-                    cx += wave_len;
-                }
-                let mut stroke = tiny_skia::Stroke::default();
-                stroke.width = thickness;
-                if let Some(path) = pb.finish() {
-                    pixmap.stroke_path(&path, &paint, &stroke, Transform::identity(), clip_mask);
-                }
-            }
-            _ => {
-                // fallback to solid
-                if let Some(r) = SkRect::from_xywh(x, y, w, thickness) {
-                    pixmap.fill_rect(r, &paint, Transform::identity(), clip_mask);
-                }
-            }
-        }
-    };
-
-    for (line_w, run_line_y, line_x, line_text) in decoration_lines {
-        let line_x = phys_x + line_x;
-        let baseline_y = phys_y + run_line_y;
-
-        if decoration.underline {
-            // Position underline below the baseline by default. `under` is lower,
-            // on the under side of the em box, matching the authored intent for
-            // scripts where baseline underlines cut through glyphs.
-            let offset = decoration.underline_offset
-                .map_or_else(|| if font_underline_offset.is_some() { 0.0 } else { thickness * 1.5 },
-                    |value| value * sc);
-            let uy = if matches!(
-                decoration.underline_position,
-                crate::types::TextUnderlinePosition::Under
-                    | crate::types::TextUnderlinePosition::UnderLeft
-                    | crate::types::TextUnderlinePosition::UnderRight
-            ) {
-                baseline_y + phys_px * 0.18 + offset
-            } else {
-                baseline_y + font_underline_offset.unwrap_or(0.0) + offset
-            };
-            if decoration.skip_ink {
-                for (start, width) in underline_skip_ink_segments(&line_text, line_x, line_w) {
-                    draw_deco_line(pixmap, start, width, uy, decoration.style);
-                }
-            } else {
-                draw_deco_line(pixmap, line_x, line_w, uy, decoration.style);
-            }
-        }
-        if decoration.overline {
-            let oy = phys_y + run_line_y - phys_px - thickness;
-            draw_deco_line(pixmap, line_x, line_w, oy, decoration.style);
-        }
-        if decoration.strikethrough {
-            let sy = phys_y + run_line_y - phys_px * 0.3;
-            draw_deco_line(pixmap, line_x, line_w, sy, decoration.style);
-        }
-    }
+    paint_decorations(pixmap, font_system, &decoration_lines, &skip_ink_rows, false);
     ink_bounds
+}
+
+/// The em box's share below the baseline, Blink's
+/// `SimpleFontData::ComputeEmHeightMetrics`: OS/2 `sTypoDescender` over
+/// `sTypoAscender + sTypoDescender`, else the ascent/descent metrics.
+/// Chrome 154 places `text-underline-position: under` at
+/// `floor(size * ratio) + 1` below the baseline for Helvetica, Times, Arial,
+/// Georgia, Menlo and Hiragino Sans at 12–48px.
+fn font_em_descent_ratio(font_system: &mut FontSystem, attrs: &Attrs) -> Option<f32> {
+    use cosmic_text::skrifa::raw::{FontRef, TableProvider};
+    let id = font_system.db().query(&cosmic_text::fontdb::Query {
+        families: &[attrs.family], weight: attrs.weight,
+        stretch: attrs.stretch, style: attrs.style,
+    })?;
+    let index = font_system.db().face(id)?.index;
+    let font = font_system.get_font(id, attrs.weight)?;
+    let typo = FontRef::from_index(font.data(), index).ok()
+        .and_then(|face| face.os2().ok())
+        .map(|os2| (f32::from(os2.s_typo_ascender()), -f32::from(os2.s_typo_descender())))
+        .filter(|&(ascent, descent)| ascent > 0.0 && descent > 0.0);
+    let (ascent, descent) = typo.or_else(|| crate::fonts::em_line_metrics(font.metrics())
+        .map(|(ascent, descent, _)| (ascent, descent)))?;
+    (ascent + descent > 0.0 && descent >= 0.0).then(|| descent / (ascent + descent))
 }
 
 fn is_private_use_character(ch: char) -> bool {
@@ -18104,7 +22075,7 @@ fn transformed_text_background_keeps_sampling_origin_and_transparent_foreground(
         direction: GradientDirection::Angle(90.0),
         radial_center_x: 0.0, radial_center_y: 0.0,
         radial_radius_x: 0.0, radial_radius_y: 0.0,
-        stops: Vec::new(),
+        stops: Vec::new(), layers: None,
     };
     for scale in [1.0, 2.0] {
         for transform in [
@@ -18118,7 +22089,7 @@ fn transformed_text_background_keeps_sampling_origin_and_transparent_foreground(
                     transform, 16.0, 18.0, "Layered", "Rune Cache Fixture", 28.0,
                     400, 0, 100.0, 36.0, &color,
                     &super::display_list::TextDecoration::default(), 0.0, 0.0, false,
-                    None, background.map(|background| (background, transform, transform)), None, None, FontSynthesis::default(), None);
+                    None, background.map(|background| (background, transform, transform)), None, None, FontSynthesis::default(), None, None);
                 pixels
             };
             let plain = draw(Color::rgb(0, 0, 255), None);
@@ -18175,8 +22146,10 @@ fn draw_transformed_text_cmd(
     font_features: Option<&cosmic_text::FontFeatures>,
     synthesis: FontSynthesis,
     stroke: Option<TextStrokePaint>,
+    visibility: Option<&TextVisibility>,
 ) -> Option<Rect> {
-    if text.is_empty() || font_size <= 0.0 || scale <= 0.0 {
+    if text.is_empty() || font_size <= 0.0 || scale <= 0.0
+        || visibility.is_some_and(|visibility| visibility.ranges.is_empty()) {
         return None;
     }
 
@@ -18192,7 +22165,7 @@ fn draw_transformed_text_cmd(
             .unwrap_or_default();
         let gradient = text_background.and_then(|(background, sampling, coverage)|
             TextGradientSampler::with_clip_transform(background, sampling, coverage));
-        return draw_text_cmd_with_gradient(
+        return draw_text_cmd_with_visibility(
             pixmap,
             font_system,
             swash_cache,
@@ -18213,11 +22186,14 @@ fn draw_transformed_text_cmd(
             small_caps,
             clip_mask,
             gradient.as_ref(),
-            selection.map(|selection| TextPaintSelection { rects: &rects, foreground: selection.foreground }),
-            None,
+            selection.map(|selection| TextGlyphSelection { rects: &rects, foreground: selection.foreground,
+                visible_background: visibility.filter(|visibility| !visibility.covers_text(text.len()))
+                    .filter(|_| selection.phase != SelectionPhase::Selected)
+                    .map(|_| selection.background), phase: selection.phase }),
             font_features,
             synthesis,
             stroke,
+            visibility,
         );
     }
 
@@ -18235,15 +22211,23 @@ fn draw_transformed_text_cmd(
         1.0,
         font_family,
         crate::layout::inline_layout::stretch_from_percent(font_stretch),
-        font_features,
+        font_features, synthesis.size_adjust,
     );
     let spacing = letter_spacing * text.chars().count() as f32
         + word_spacing * text.chars().filter(|c| c.is_whitespace()).count() as f32;
     let line_h = line_height.max(font_size * 1.2).max(1.0);
     let stroke_pad = stroke.map_or(0.0, TextStrokePaint::outset);
-    let pad = line_h.max(font_size).max(1.0) * 2.0 + 8.0 + stroke_pad;
+    // An underline offset pushes the line beyond the run's own extent (WPT
+    // `text-underline-offset-vertical-001`: 5em beside a vertical line), so
+    // the layer grows by it, as the damage tile does.
+    let decoration_pad = decoration.layers.as_deref().unwrap_or(std::slice::from_ref(decoration)).iter()
+        .filter(|layer| layer.underline)
+        .map(|layer| layer.underline_offset.map_or(0.0, f32::abs) + layer.thickness)
+        .fold(0.0, f32::max);
+    let pad = line_h.max(font_size).max(1.0) * 2.0 + 8.0 + stroke_pad + decoration_pad;
     let logical_w = (measured + spacing + pad * 2.0).max(1.0);
-    let logical_h = (line_h + pad * 2.0).max(1.0);
+    let logical_h = (line_h * cosmic_text::LineIter::new(text).count().max(1) as f32
+        + pad * 2.0).max(1.0);
     // Rasterize for the largest stretch of the full CSS-to-device transform,
     // then resample only the residual rotation/skew/anisotropic compression.
     // Limiting resolution, rather than clipping dimensions, preserves the run.
@@ -18254,31 +22238,33 @@ fn draw_transformed_text_cmd(
     if !raster_scale.is_finite() || raster_scale <= 0.0 {
         return None;
     }
-    let pix_w = (logical_w * raster_scale).ceil().max(1.0) as u32;
-    let pix_h = (logical_h * raster_scale).ceil().max(1.0) as u32;
+    let quarter_turn = quarter_turn_layer_pads(transform, raster_scale, pad, x);
+    let (pad_x, pad_y) = quarter_turn.unwrap_or((pad, pad));
+    let pix_w = ((logical_w + pad_x - pad) * raster_scale).ceil().max(1.0) as u32 + 1;
+    let pix_h = ((logical_h + pad_y - pad) * raster_scale).ceil().max(1.0) as u32 + 1;
     let Some(mut layer) = Pixmap::new(pix_w, pix_h) else {
         return None;
     };
     layer.fill(tiny_skia::Color::TRANSPARENT);
 
     let selection_rects: Vec<Rect> = selection.map(|selection| selection.rects.iter().map(|rect| {
-        Rect::new((rect.x - x + pad) * raster_scale, (rect.y - y + pad) * raster_scale,
+        Rect::new((rect.x - x + pad_x) * raster_scale, (rect.y - y + pad_y) * raster_scale,
             rect.w * raster_scale, rect.h * raster_scale)
     }).collect()).unwrap_or_default();
     let gradient = text_background.and_then(|(background, sampling, coverage)| {
         let layer_transform = Transform::from_scale(raster_scale, raster_scale)
-            .pre_translate(pad - x, pad - y);
-        let to_layer = transform.invert()?.post_concat(layer_transform);
+            .pre_translate(pad_x - x, pad_y - y);
+        let to_layer = transform.checked_invert()?.post_concat(layer_transform);
         TextGradientSampler::with_clip_transform(background, sampling.post_concat(to_layer),
             coverage.post_concat(to_layer))
     });
-    draw_text_cmd_with_gradient(
+    draw_text_cmd_with_visibility(
         &mut layer,
         font_system,
         swash_cache,
         raster_scale,
-        pad,
-        pad,
+        pad_x,
+        pad_y,
         text,
         font_family,
         font_size,
@@ -18293,18 +22279,24 @@ fn draw_transformed_text_cmd(
         small_caps,
         None,
         gradient.as_ref(),
-        selection.map(|selection| TextPaintSelection { rects: &selection_rects, foreground: selection.foreground }),
-        None,
+        // Each phase resamples its own layer, so a rotated selection
+        // boundary may blend one device pixel from both sides.
+        selection.map(|selection| TextGlyphSelection { rects: &selection_rects, foreground: selection.foreground,
+            visible_background: visibility.filter(|visibility| !visibility.covers_text(text.len()))
+                .filter(|_| selection.phase != SelectionPhase::Selected)
+                .map(|_| selection.background), phase: selection.phase }),
         font_features,
         synthesis,
         stroke,
+        visibility,
     );
 
-    let origin_x = x - pad;
-    let origin_y = y - pad;
-    let image_transform = transform
+    let origin_x = x - pad_x;
+    let origin_y = y - pad_y;
+    let mut image_transform = transform
         .pre_translate(origin_x, origin_y)
         .pre_scale(1.0 / raster_scale, 1.0 / raster_scale);
+    if quarter_turn.is_some() { snap_quarter_turn_layer(&mut image_transform); }
     pixmap.draw_pixmap(
         0,
         0,
@@ -18318,6 +22310,119 @@ fn draw_transformed_text_cmd(
     );
     transformed_bounds_to_viewport(image_transform,
         Rect::new(-1.0, -1.0, pix_w as f32 + 2.0, pix_h as f32 + 2.0), 1.0)
+}
+
+/// A text shadow under a rotating, skewing or anisotropic transform (a
+/// vertical line's `PushTransform`; WPT css-pseudo `highlight-painting-002`,
+/// `highlight-painting-shadows-vertical`): rasterised in the text's own
+/// space, blur included, and resampled through the transform, as
+/// `draw_transformed_text_cmd` does for the glyphs.
+#[allow(clippy::too_many_arguments)]
+fn draw_transformed_text_shadow(
+    pixmap: &mut Pixmap,
+    font_system: &mut FontSystem,
+    swash_cache: &mut SwashCache,
+    transform: Transform,
+    x: f32,
+    y: f32,
+    shadow: &ShadowText<'_>,
+    clip_mask: Option<&tiny_skia::Mask>,
+) -> Option<Rect> {
+    if shadow.text.is_empty() || shadow.font_size <= 0.0
+        || shadow.visibility.is_some_and(|visibility| visibility.ranges.is_empty()) {
+        return None;
+    }
+    let ct_style = match shadow.font_style {
+        1 => CTextStyle::Italic,
+        2 => CTextStyle::Oblique,
+        _ => CTextStyle::Normal,
+    };
+    let measured = crate::layout::inline_layout::measure_text_width_fs_attrs_features(
+        font_system,
+        shadow.text,
+        shadow.font_size,
+        cosmic_text::Weight(shadow.font_weight),
+        ct_style,
+        1.0,
+        shadow.font_family,
+        crate::layout::inline_layout::stretch_from_percent(shadow.font_stretch),
+        shadow.font_features, shadow.font_synthesis.size_adjust,
+    );
+    let spacing = shadow.letter_spacing * shadow.text.chars().count() as f32
+        + shadow.word_spacing * shadow.text.chars().filter(|c| c.is_whitespace()).count() as f32;
+    let line_h = shadow.line_height.max(shadow.font_size * 1.2).max(1.0);
+    let stroke_pad = shadow.stroke.map_or(0.0, TextStrokePaint::outset);
+    // css-text-decor-3 §4: the blur radius is twice the Gaussian σ; four σ
+    // of spread stay inside the layer.
+    let pad = line_h.max(shadow.font_size).max(1.0) * 2.0 + 8.0 + stroke_pad + shadow.blur.max(0.0) * 2.0;
+    let logical_w = (measured + spacing + pad * 2.0).max(1.0);
+    let logical_h = (line_h * cosmic_text::LineIter::new(shadow.text).count().max(1) as f32
+        + pad * 2.0).max(1.0);
+    const MAX_TEXT_LAYER_SIDE: f32 = 16384.0;
+    let raster_scale = text_transform_raster_scale(transform)
+        .min(MAX_TEXT_LAYER_SIDE / logical_w)
+        .min(MAX_TEXT_LAYER_SIDE / logical_h);
+    if !raster_scale.is_finite() || raster_scale <= 0.0 {
+        return None;
+    }
+    // Snapped with the glyphs it shadows (`draw_transformed_text_cmd`).
+    let quarter_turn = quarter_turn_layer_pads(transform, raster_scale, pad, x);
+    let (pad_x, pad_y) = quarter_turn.unwrap_or((pad, pad));
+    let pix_w = ((logical_w + pad_x - pad) * raster_scale).ceil().max(1.0) as u32 + 1;
+    let pix_h = ((logical_h + pad_y - pad) * raster_scale).ceil().max(1.0) as u32 + 1;
+    let mut layer = Pixmap::new(pix_w, pix_h)?;
+    layer.fill(tiny_skia::Color::TRANSPARENT);
+    paint_text_shadow(&mut layer, font_system, swash_cache, raster_scale, pad_x, pad_y, shadow, None, true);
+    let mut image_transform = transform
+        .pre_translate(x - pad_x, y - pad_y)
+        .pre_scale(1.0 / raster_scale, 1.0 / raster_scale);
+    if quarter_turn.is_some() { snap_quarter_turn_layer(&mut image_transform); }
+    pixmap.draw_pixmap(
+        0,
+        0,
+        layer.as_ref(),
+        &tiny_skia::PixmapPaint {
+            quality: tiny_skia::FilterQuality::Bilinear,
+            ..Default::default()
+        },
+        image_transform,
+        clip_mask,
+    );
+    transformed_bounds_to_viewport(image_transform,
+        Rect::new(-1.0, -1.0, pix_w as f32 + 2.0, pix_h as f32 + 2.0), 1.0)
+}
+
+/// The layer origin of a text run under a quarter-turn transform (a
+/// vertical flow's line, `InlineFlowGeometry::line_paint_transform`), as
+/// (inline, block) pads in logical units: the layer's pixel grid maps onto
+/// the device grid, so the layer is placed on whole device pixels
+/// (`snap_quarter_turn_layer`) and the run origin's fractional device
+/// offset along the inline axis (device y) is drawn inside the layer,
+/// where `whole_pixel_glyph_offset` rounds every glyph's x. Device glyph x
+/// is then round(origin + glyph x) for one run and for a line split into
+/// runs alike (WPT css-writing-modes `line-box-height-vlr-003`: runs at
+/// 34.0/69.6/105.2 of one line against a single-run reference), and the
+/// glyph cells snap along the block axis like a box background (css-grid
+/// `grid-baseline-align-cycles-001`: an Ahem glyph at x=40.4 fills columns
+/// 40..60 as the reference's block does). `None` for any other transform.
+fn quarter_turn_layer_pads(transform: Transform, raster_scale: f32, pad: f32, x: f32) -> Option<(f32, f32)> {
+    let quarter_turn = raster_scale > 0.0 && transform.sx.abs() < 1e-4 && transform.sy.abs() < 1e-4
+        && (transform.kx.abs() - raster_scale).abs() < 1e-4 && (transform.ky.abs() - raster_scale).abs() < 1e-4;
+    if !quarter_turn { return None; }
+    // Layer x advances along device y, by `ky.signum()` per pixel.
+    let device_y = transform.ky * x + transform.ty;
+    let whole = if transform.ky > 0.0 { device_y.floor() } else { device_y.ceil() };
+    let pad_px = (pad * raster_scale).ceil();
+    let pads = ((pad_px + (device_y - whole).abs()) / raster_scale, pad_px / raster_scale);
+    (pads.0.is_finite() && pads.1.is_finite()).then_some(pads)
+}
+
+/// Places a quarter-turn text layer on whole device pixels (round half up,
+/// like `pixel_snapped_decoration_rect`): its inline-axis translation is
+/// whole already (`quarter_turn_layer_pads`), its block-axis one snaps.
+fn snap_quarter_turn_layer(image_transform: &mut Transform) {
+    image_transform.tx = (image_transform.tx + 0.5).floor();
+    image_transform.ty = (image_transform.ty + 0.5).floor();
 }
 
 fn text_transform_raster_scale(transform: Transform) -> f32 {
@@ -18334,32 +22439,123 @@ fn text_transform_raster_scale(transform: Transform) -> f32 {
     ((xx + yy + (xx - yy).hypot(2.0 * xy)) / 2.0).sqrt() as f32
 }
 
-fn underline_skip_ink_segments(text: &str, x: f32, width: f32) -> Vec<(f32, f32)> {
-    let count = text.chars().count();
-    if count == 0 || width <= 0.0 {
-        return Vec::new();
+/// One painted glyph's ink: for each pixel row from `top`, the inclusive
+/// horizontal extent of covered pixels in surface space (`None` when empty).
+struct GlyphInkRows {
+    top: i32,
+    rows: Vec<Option<(i32, i32)>>,
+}
+
+/// The ink rows of every visible glyph, rasterized exactly as text paint
+/// places them (same cache, options and physical positions).
+fn glyph_ink_rows(
+    font_system: &mut FontSystem,
+    cache: &mut GlyphRasterCache,
+    options: &HashMap<fontdb::ID, GlyphRasterOptions>,
+    buf: &impl GlyphRuns,
+    phys_x: f32,
+    phys_y: f32,
+    surface_origin: (i32, i32),
+    visibility: Option<&ShapedTextVisibility<'_>>,
+    include_east_asian_wide: bool,
+) -> Vec<GlyphInkRows> {
+    let mut glyphs = Vec::new();
+    for run in buf.layout_runs() {
+        for glyph in crate::layout::inline_layout::bidi_visual_glyphs(run.glyphs).iter() {
+            if !glyph_is_visible(visibility, run.line_i, glyph) { continue; }
+            if !include_east_asian_wide && run.text.get(glyph.start..).and_then(|text| text.chars().next())
+                .is_some_and(skip_ink_auto_crosses) { continue; }
+            if !glyph_position_in_range(glyph, (phys_x, phys_y + run.line_y)) { continue; }
+            let physical = glyph.physical(whole_pixel_glyph_offset(glyph, (phys_x, phys_y + run.line_y)), 1.0);
+            if !glyph_rasterizable(physical.cache_key) { continue; }
+            let Some(image) = cache.image(font_system, physical.cache_key,
+                options.get(&physical.cache_key.font_id).copied().unwrap_or_default()) else { continue; };
+            let (stride, alpha) = match image.content {
+                cosmic_text::SwashContent::Mask => (1, 0),
+                cosmic_text::SwashContent::Color => (4, 3),
+                cosmic_text::SwashContent::SubpixelMask => continue,
+            };
+            let width = image.placement.width as usize;
+            if width == 0 { continue; }
+            let left = physical.x + image.placement.left - surface_origin.0;
+            let rows = image.data.chunks_exact(width * stride).map(|row| {
+                let mut covered = row.chunks_exact(stride).enumerate().filter(|(_, pixel)| pixel[alpha] > 0).map(|(x, _)| x as i32);
+                let first = covered.next()?;
+                let last = covered.last().unwrap_or(first);
+                Some((left + first, left + last))
+            }).collect();
+            glyphs.push(GlyphInkRows { top: physical.y - image.placement.top - surface_origin.1, rows });
+        }
     }
-    let advance = width / count as f32;
+    glyphs
+}
+
+/// css-text-decor-4 §2.6: `text-decoration-skip-ink: auto` does not skip
+/// ink for ideographic scripts; only `all` does (WPT
+/// `text-decoration-skip-ink-005`). Chrome 155 crosses every East Asian
+/// wide or fullwidth glyph under `auto` — ideographs, kana, Hangul, CJK
+/// punctuation and fullwidth Latin — while skipping Latin descenders in the
+/// same run, so the test is per glyph by UAX #11 width.
+fn skip_ink_auto_crosses(ch: char) -> bool {
+    matches!(ch,
+        '\u{1100}'..='\u{115F}' | '\u{2E80}'..='\u{303E}' | '\u{3041}'..='\u{33FF}'
+        | '\u{3400}'..='\u{4DBF}' | '\u{4E00}'..='\u{9FFF}' | '\u{A000}'..='\u{A4CF}'
+        | '\u{A960}'..='\u{A97F}' | '\u{AC00}'..='\u{D7A3}' | '\u{F900}'..='\u{FAFF}'
+        | '\u{FE10}'..='\u{FE19}' | '\u{FE30}'..='\u{FE6F}' | '\u{FF00}'..='\u{FF60}'
+        | '\u{FFE0}'..='\u{FFE6}' | '\u{20000}'..='\u{2FFFD}' | '\u{30000}'..='\u{3FFFD}')
+}
+
+/// css-text-decor-4 `text-decoration-skip-ink: auto`: the underline from `x`
+/// to `x + width` at `y`, interrupted wherever glyph ink crosses the
+/// underline band, each crossing widened by the stroke thickness, at most
+/// 13px (Blink's `kDecorationClipMaxDilation`; WPT
+/// `text-decoration-thickness-ink-skip-dilation`: a 13px and a 25px line
+/// leave the same gap; the spec leaves the gap's size to the UA).
+fn underline_skip_ink_segments(glyphs: &[GlyphInkRows], x: f32, width: f32, y: f32, thickness: f32)
+    -> Vec<(f32, f32)>
+{
+    if width <= 0.0 { return Vec::new(); }
+    let dilation = thickness.min(13.0);
+    let (band_top, band_bottom) = (y.floor() as i32, (y + thickness).ceil() as i32);
+    let mut gaps = glyphs.iter().filter_map(|glyph| {
+        let mut extent: Option<(i32, i32)> = None;
+        for (index, row) in glyph.rows.iter().enumerate() {
+            let row_y = glyph.top + index as i32;
+            if row_y < band_top || row_y >= band_bottom { continue; }
+            if let Some((left, right)) = *row {
+                extent = Some(extent.map_or((left, right), |(l, r)| (l.min(left), r.max(right))));
+            }
+        }
+        extent.map(|(left, right)| (left as f32 - dilation, right as f32 + 1.0 + dilation))
+    }).collect::<Vec<_>>();
+    gaps.sort_by(|a, b| a.0.total_cmp(&b.0));
     let mut out = Vec::new();
     let mut start = x;
-    let mut cursor = x;
-    for ch in text.chars() {
-        let next = cursor + advance;
-        if matches!(
-            ch,
-            'g' | 'j' | 'p' | 'q' | 'y' | 'G' | 'J' | 'Q' | ',' | ';'
-        ) {
-            if cursor > start {
-                out.push((start, cursor - start));
-            }
-            start = next;
-        }
-        cursor = next;
+    let end = x + width;
+    for (gap_start, gap_end) in gaps {
+        if gap_end <= start { continue; }
+        if gap_start >= end { break; }
+        if gap_start > start { out.push((start, gap_start - start)); }
+        start = start.max(gap_end);
     }
-    if cursor > start {
-        out.push((start, cursor - start));
-    }
+    if end > start { out.push((start, end - start)); }
     out
+}
+
+#[cfg(test)]
+mod skip_ink_dilation_tests {
+    /// A glyph inking columns 50..=59 across the band: a 13px and a 25px
+    /// underline leave the same gap, 13px either side.
+    #[test]
+    fn skip_ink_gaps_dilate_by_at_most_13px() {
+        let glyph = super::GlyphInkRows { top: 0, rows: vec![Some((50, 59)); 40] };
+        let thin = super::underline_skip_ink_segments(std::slice::from_ref(&glyph), 0.0, 200.0, 5.0, 13.0);
+        let thick = super::underline_skip_ink_segments(std::slice::from_ref(&glyph), 0.0, 200.0, 5.0, 25.0);
+        assert_eq!(thin, vec![(0.0, 37.0), (73.0, 127.0)]);
+        assert_eq!(thin, thick);
+        let hair = super::underline_skip_ink_segments(std::slice::from_ref(&glyph), 0.0, 200.0, 5.0, 2.0);
+        assert_eq!(hair, vec![(0.0, 48.0), (62.0, 138.0)]);
+    }
 }
 
 fn outer_shadow_has_no_pixels_in_surface(
@@ -18405,19 +22601,32 @@ fn clear_outer_shadow_interior(
 ) {
     // Outer shadows are clipped outside the border box even when its
     // background is transparent. Cut out after blur, not before it.
-    let mut paint = Paint::default();
-    paint.set_color(tiny_skia::Color::BLACK);
-    paint.blend_mode = tiny_skia::BlendMode::DestinationOut;
-    if let Some(path) = rounded_rect_path_corners_xy(
+    // Only pixels the box covers completely are cleared: Chrome 154 keeps
+    // the whole shadow under the box's antialiased edge pixels, so the box
+    // composites over it there instead of over a half-cleared hole (which
+    // let the page background bleed through rounded corners).
+    let Some(path) = rounded_rect_path_corners_xy(
         border_rect.x,
         border_rect.y,
         border_rect.w,
         border_rect.h,
         radii,
         radii_y,
-    ) {
-        layer.fill_path(&path, &paint, FillRule::Winding, transform, None);
+    ) else {
+        return;
+    };
+    let Some(mut mask) = tiny_skia::Mask::new(layer.width(), layer.height()) else {
+        return;
+    };
+    mask.guarded_fill_path(&path, FillRule::Winding, true, transform);
+    for coverage in mask.data_mut() {
+        *coverage = shadow_keep_coverage(*coverage);
     }
+    layer.apply_mask(&mask);
+}
+
+fn shadow_keep_coverage(box_coverage: u8) -> u8 {
+    if box_coverage == 255 { 0 } else { 255 }
 }
 
 fn outer_shadow_radii(
@@ -18489,7 +22698,7 @@ fn clear_outer_shadow_interior_in_legacy_frame(
     for (y, row) in keep.data_mut().chunks_exact_mut(stride).enumerate() {
         let start = (y + guard as usize) * width as usize + guard as usize;
         for (out, coverage) in row.iter_mut().zip(&full.data()[start..start + stride]) {
-            *out = 255 - *coverage;
+            *out = shadow_keep_coverage(*coverage);
         }
     }
     drop(full);
@@ -18567,7 +22776,7 @@ fn draw_cached_shadow(
         if let Some(region) = tiny_skia::IntRect::from_ltrb(left.max(0), top.max(0),
             right.min(target.width() as i32), bottom.min(target.height() as i32))
         {
-            target.fill_rect(region.to_rect(), &paint, Transform::identity(), clip);
+            target.guarded_fill_rect(region.to_rect(), &paint, Transform::identity(), clip);
         }
     }
 }
@@ -18592,7 +22801,7 @@ fn paint_cached_outer_shadow(
         || scale <= 0.0
         || !transform.is_finite()
         || transform
-            .invert()
+            .checked_invert()
             .is_none_or(|inverse| !inverse.is_finite())
         || !stretch.is_finite()
         || stretch > scale * (1.0 + 4.0 * f32::EPSILON)
@@ -18766,12 +22975,12 @@ fn paint_cached_outer_shadow(
                     expanded_radii,
                     expanded_radii_y,
                 ) {
-                    layer.fill_path(&path, &paint, FillRule::Winding, local_ts, None);
+                    layer.guarded_fill_path(&path, &paint, FillRule::Winding, local_ts, None);
                 }
             } else if let Some(r) =
                 SkRect::from_xywh(local_sr.x, local_sr.y, local_sr.w, local_sr.h)
             {
-                layer.fill_rect(r, &paint, local_ts, None);
+                layer.guarded_fill_rect(r, &paint, local_ts, None);
             }
             crate::canvas::blur_pixmap(&mut layer, blur * scale);
             #[cfg(test)]
@@ -18816,6 +23025,74 @@ fn paint_cached_outer_shadow(
     true
 }
 
+/// Fills a rounded outer shadow minus the box, clearing only pixels the box
+/// covers completely (see `clear_outer_shadow_interior`): Chrome 154 keeps
+/// the full shadow under the box's antialiased rounded edge, so an evenodd
+/// ring would let the page show through those pixels. Works in a mask the
+/// size of the shadow's device bounds; returns false when it cannot.
+fn fill_shadow_ring_keeping_edge_pixels(
+    target: &mut Pixmap,
+    outer: &tiny_skia::Path,
+    inner: &tiny_skia::Path,
+    paint: &Paint,
+    transform: Transform,
+    clip_mask: Option<&tiny_skia::Mask>,
+) -> bool {
+    if clip_mask.is_some_and(|clip| clip.width() != target.width() || clip.height() != target.height()) {
+        return false;
+    }
+    let Some(bounds) = outer.clone().transform(transform).map(|path| path.bounds()) else {
+        return false;
+    };
+    let left = (bounds.left().floor() - 1.0).max(0.0);
+    let top = (bounds.top().floor() - 1.0).max(0.0);
+    let right = (bounds.right().ceil() + 1.0).min(target.width() as f32);
+    let bottom = (bounds.bottom().ceil() + 1.0).min(target.height() as f32);
+    if right <= left || bottom <= top {
+        return true;
+    }
+    let (x0, y0) = (left as u32, top as u32);
+    let (w, h) = ((right - left) as u32, (bottom - top) as u32);
+    let local = transform.post_translate(-left, -top);
+    let (Some(mut shape), Some(mut hole), Some(mut layer)) = (
+        tiny_skia::Mask::new(w, h),
+        tiny_skia::Mask::new(w, h),
+        Pixmap::new(w, h),
+    ) else {
+        return false;
+    };
+    shape.guarded_fill_path(outer, FillRule::Winding, true, local);
+    hole.guarded_fill_path(inner, FillRule::Winding, true, local);
+    for (coverage, inside) in shape.data_mut().iter_mut().zip(hole.data()) {
+        if shadow_keep_coverage(*inside) == 0 {
+            *coverage = 0;
+        }
+    }
+    if let Some(clip) = clip_mask {
+        let stride = clip.width() as usize;
+        for (row, line) in shape.data_mut().chunks_exact_mut(w as usize).enumerate() {
+            let start = (y0 as usize + row) * stride + x0 as usize;
+            for (coverage, clip) in line.iter_mut().zip(&clip.data()[start..start + w as usize]) {
+                *coverage = ((*coverage as u16 * *clip as u16 + 127) / 255) as u8;
+            }
+        }
+    }
+    let mut solid = paint.clone();
+    solid.anti_alias = false;
+    if let Some(rect) = SkRect::from_xywh(0.0, 0.0, w as f32, h as f32) {
+        layer.guarded_fill_rect(rect, &solid, Transform::identity(), Some(&shape));
+    }
+    target.draw_pixmap(
+        x0 as i32,
+        y0 as i32,
+        layer.as_ref(),
+        &tiny_skia::PixmapPaint { blend_mode: paint.blend_mode, ..Default::default() },
+        Transform::identity(),
+        None,
+    );
+    true
+}
+
 fn fill_outer_box_shadow_shape(
     target: &mut Pixmap,
     shadow_rect: Rect,
@@ -18847,11 +23124,13 @@ fn fill_outer_box_shadow_shape(
                 radii_y,
             ),
         ) {
-            let mut ring = PathBuilder::new();
-            ring.push_path(&outer);
-            ring.push_path(&inner);
-            if let Some(path) = ring.finish() {
-                target.fill_path(&path, paint, FillRule::EvenOdd, transform, clip_mask);
+            if !fill_shadow_ring_keeping_edge_pixels(target, &outer, &inner, paint, transform, clip_mask) {
+                let mut ring = PathBuilder::new();
+                ring.push_path(&outer);
+                ring.push_path(&inner);
+                if let Some(path) = ring.finish() {
+                    target.guarded_fill_path(&path, paint, FillRule::EvenOdd, transform, clip_mask);
+                }
             }
         }
         return;
@@ -18870,7 +23149,7 @@ fn fill_outer_box_shadow_shape(
             return;
         }
         if let Some(rect) = SkRect::from_xywh(x, y, w, h) {
-            target.fill_rect(rect, paint, transform, clip_mask);
+            target.guarded_fill_rect(rect, paint, transform, clip_mask);
         }
     }
 
@@ -19073,7 +23352,7 @@ fn raster_blurred_inset_box_shadow(
     local_transform: Transform,
 ) {
     if let Some(full) = SkRect::from_xywh(0.0, 0.0, layer.width() as f32, layer.height() as f32) {
-        layer.fill_rect(full, paint, Transform::identity(), None);
+        layer.guarded_fill_rect(full, paint, Transform::identity(), None);
     }
     let inner = Rect::new(
         rect.x + offset_x + spread,
@@ -19082,8 +23361,9 @@ fn raster_blurred_inset_box_shadow(
         rect.h - spread * 2.0,
     );
     if inner.w > 0.0 && inner.h > 0.0 {
-        let inner_radii = radii.map(|r| (r - spread).max(0.0));
-        let inner_radii_y = radii_y.map(|r| (r - spread).max(0.0));
+        // css-backgrounds-3 §6.1.1: the hole's radii follow the spread
+        // rule with the spread negated; a square corner stays square.
+        let (inner_radii, inner_radii_y) = outer_shadow_radii(rect, radii, radii_y, -spread);
         if let Some(path) = rounded_rect_path_corners_xy(
             inner.x,
             inner.y,
@@ -19094,13 +23374,13 @@ fn raster_blurred_inset_box_shadow(
         ) {
             let mut clear = Paint::default();
             clear.blend_mode = tiny_skia::BlendMode::Clear;
-            layer.fill_path(&path, &clear, FillRule::Winding, local_transform, None);
+            layer.guarded_fill_path(&path, &clear, FillRule::Winding, local_transform, None);
         }
     }
     crate::canvas::blur_pixmap(layer, blur * scale);
     if let Some(path) = rounded_rect_path_corners_xy(rect.x, rect.y, rect.w, rect.h, radii, radii_y)
     {
-        mask.fill_path(&path, FillRule::Winding, true, local_transform);
+        mask.guarded_fill_path(&path, FillRule::Winding, true, local_transform);
         layer.apply_mask(mask);
     }
 }
@@ -19132,7 +23412,7 @@ fn fill_inset_box_shadow_shape(
             return;
         }
         if let Some(rect) = SkRect::from_xywh(x, y, w, h) {
-            target.fill_rect(rect, paint, transform, clip_mask);
+            target.guarded_fill_rect(rect, paint, transform, clip_mask);
         }
     }
 
@@ -19155,18 +23435,11 @@ fn fill_inset_box_shadow_shape(
             let inner_w = rect.w - left - right;
             let inner_h = rect.h - top - bottom;
             if inner_w > 0.0 && inner_h > 0.0 {
-                let inner_radii = [
-                    (radii[0] - spread).max(0.0),
-                    (radii[1] - spread).max(0.0),
-                    (radii[2] - spread).max(0.0),
-                    (radii[3] - spread).max(0.0),
-                ];
-                let inner_radii_y = [
-                    (radii_y[0] - spread).max(0.0),
-                    (radii_y[1] - spread).max(0.0),
-                    (radii_y[2] - spread).max(0.0),
-                    (radii_y[3] - spread).max(0.0),
-                ];
+                // css-backgrounds-3 §6.1.1: the hole's radii follow the
+                // spread rule with the spread negated, so a square corner
+                // stays square under a negative spread (WPT
+                // `box-shadow-radius-001`).
+                let (inner_radii, inner_radii_y) = outer_shadow_radii(rect, radii, radii_y, -spread);
                 if let Some(inner) = rounded_rect_path_corners_xy(
                     rect.x + left,
                     rect.y + top,
@@ -19179,7 +23452,7 @@ fn fill_inset_box_shadow_shape(
                 }
             }
             if let Some(path) = ring.finish() {
-                target.fill_path(&path, paint, FillRule::EvenOdd, transform, clip_mask);
+                target.guarded_fill_path(&path, paint, FillRule::EvenOdd, transform, clip_mask);
                 return;
             }
         }
@@ -19216,7 +23489,7 @@ fn fill_inset_box_shadow_shape(
 }
 
 /// Composite a layer onto the destination pixmap with a blend mode.
-fn blend_composite(dst: &mut Pixmap, src: &Pixmap, mode: u8) {
+pub(crate) fn blend_composite(dst: &mut Pixmap, src: &Pixmap, mode: u8) {
     if mode == 1 {
         blend_common_multiply(dst, src);
         return;
@@ -19251,6 +23524,7 @@ fn layer_blend_mode(mode: u8) -> tiny_skia::BlendMode {
         13 => BlendMode::Saturation,
         14 => BlendMode::Color,
         15 => BlendMode::Luminosity,
+        super::display_list::BLEND_MODE_PLUS => BlendMode::Plus,
         _ => BlendMode::SourceOver,
     }
 }
@@ -19276,7 +23550,7 @@ fn blend_composite_region(dst: &mut Pixmap, src: &Pixmap, mode: u8, region: tiny
         anti_alias: false,
         ..Paint::default()
     };
-    dst.fill_rect(region.to_rect(), &paint, Transform::identity(), None);
+    dst.guarded_fill_rect(region.to_rect(), &paint, Transform::identity(), None);
 }
 
 fn blend_common_multiply(dst: &mut Pixmap, src: &Pixmap) {
@@ -19346,13 +23620,15 @@ fn blend_common_multiply_region(dst: &mut Pixmap, src: &Pixmap, region: tiny_ski
         } else {
             let sa = source.alpha() as u32;
             let da = pixel.alpha() as u32;
+            let alpha = (sa + da * (255 - sa) / 255).min(255);
             let blend = |s: u8, d: u8| {
                 let s = s as u32;
                 let d = d as u32;
                 // Premultiplied source-over with multiply:
-                // Cs*(1-Ab) + Cb*(1-As) + Cs*Cb.
+                // Cs*(1-Ab) + Cb*(1-As) + Cs*Cb. A premultiplied channel
+                // never exceeds its alpha, so rounding is capped there.
                 if da != 255 {
-                    return ((s * (255 - da) + d * (255 - sa) + s * d + 127) / 255).min(255) as u8;
+                    return ((s * (255 - da) + d * (255 - sa) + s * d + 127) / 255).min(alpha) as u8;
                 }
                 let straight_source = s * 255 / sa;
                 let straight_dest = d.min(255);
@@ -19363,7 +23639,7 @@ fn blend_common_multiply_region(dst: &mut Pixmap, src: &Pixmap, region: tiny_ski
                 blend(source.red(), pixel.red()),
                 blend(source.green(), pixel.green()),
                 blend(source.blue(), pixel.blue()),
-                (sa + da * (255 - sa) / 255).min(255) as u8,
+                alpha as u8,
             )
             .unwrap();
         }
@@ -21392,6 +25668,59 @@ fn bounded_pop_filter_empty_and_invalid_regions() {
 
 #[cfg(test)]
 #[test]
+fn zero_blur_backdrop_preserves_translucent_pixels_and_clipped_edges() {
+    for scale in [1.0, 2.0] {
+        let mut original = Pixmap::new((48.0 * scale) as u32, (36.0 * scale) as u32).unwrap();
+        for (index, pixel) in original.pixels_mut().iter_mut().enumerate() {
+            let alpha = (index % 255) as u8;
+            *pixel = tiny_skia::PremultipliedColorU8::from_rgba(
+                alpha / 2, alpha / 3, alpha / 4, alpha).unwrap();
+        }
+        for filters in [vec![], vec![(0, 0.0, 0.0, 0.0, Color::BLACK)],
+            vec![(0, -0.0, 0.0, 0.0, Color::BLACK); 2]] {
+            let mut actual = original.clone();
+            replay_commands_inner(&[PaintCmd::BackdropFilter {
+                source_depth: 0,
+                rect: Rect::new(3.25, 4.5, 27.5, 20.25),
+                radii: [7.0; 4], radii_y: [5.0; 4], filters,
+            }], &mut actual, scale, None, 0.0, 0.0, None, None, None);
+            assert_eq!(actual.data(), original.data(), "DPR={scale}");
+        }
+    }
+}
+
+/// `backdrop-filter: blur(100000px)` over red and green halves is the
+/// uniform mean `#808000` (WPT `backdrop-filter-blur-large-value`, fuzzy
+/// 1), and finishes: the blur used to run over a reduced pixmap padded by
+/// the blur's full support.
+#[cfg(test)]
+#[test]
+fn a_huge_backdrop_blur_is_the_mirrored_backdrops_mean() {
+    for scale in [1.0, 2.0] {
+        let (w, h) = ((40.0 * scale) as u32, (20.0 * scale) as u32);
+        let mut pm = Pixmap::new(w, h).unwrap();
+        for (index, pixel) in pm.pixels_mut().iter_mut().enumerate() {
+            let left = (index % w as usize) < (w / 2) as usize;
+            *pixel = tiny_skia::PremultipliedColorU8::from_rgba(
+                if left { 255 } else { 0 }, if left { 0 } else { 255 }, 0, 255).unwrap();
+        }
+        let started = std::time::Instant::now();
+        replay_commands_inner(&[PaintCmd::BackdropFilter {
+            source_depth: 0,
+            rect: Rect::new(0.0, 0.0, 40.0, 20.0),
+            radii: [0.0; 4], radii_y: [0.0; 4],
+            filters: vec![(0, 100000.0, 0.0, 0.0, Color::BLACK)],
+        }], &mut pm, scale, None, 0.0, 0.0, None, None, None);
+        assert!(started.elapsed() < std::time::Duration::from_secs(5), "DPR={scale}: bounded work");
+        for pixel in pm.pixels() {
+            assert!((i32::from(pixel.red()) - 128).abs() <= 1 && (i32::from(pixel.green()) - 128).abs() <= 1
+                && pixel.blue() == 0 && pixel.alpha() == 255, "DPR={scale}: {pixel:?}");
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
 fn bounded_backdrop_filter_matches_full_surface() {
     for scale in [1.0, 2.0] {
     let width = (96.0 * scale) as u32;
@@ -21413,6 +25742,10 @@ fn bounded_backdrop_filter_matches_full_surface() {
         let mut bounded = original.clone();
         let mut expected = original.clone();
         let mut full_backdrop = expected.clone();
+        // The backdrop mirrors at the element's (device-pixel) bounds.
+        mirror_backdrop_outside(&mut full_backdrop, ((rect.x * scale).floor() as i32,
+            (rect.y * scale).floor() as i32, (rect.right() * scale).ceil() as i32,
+            (rect.bottom() * scale).ceil() as i32));
         apply_pixel_filter(&mut full_backdrop, kind, if kind == 0 { value * scale } else { value });
         let mask = build_clip_mask(&rect, &[0.0; 4], &[0.0; 4], width, height, scale, 0.0, 0.0);
         expected.draw_pixmap(
@@ -21425,6 +25758,7 @@ fn bounded_backdrop_filter_matches_full_surface() {
         );
         replay_commands_inner(
             &[PaintCmd::BackdropFilter {
+                source_depth: 0,
                 rect,
                 radii: [0.0; 4],
                 radii_y: [0.0; 4],
@@ -21521,6 +25855,26 @@ fn multiply_preserves_source_over_on_transparent_and_translucent_backdrops() {
             (i32::from(*actual) - i32::from(*expected)).abs() <= 2,
             "byte {i}: {actual} vs {expected}"
         );
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn multiply_of_translucent_white_stays_a_valid_premultiplied_pixel() {
+    // Fully saturated channels are where rounding can pass the alpha.
+    let mut destination = Pixmap::new(256, 256).unwrap();
+    let mut source = Pixmap::new(256, 256).unwrap();
+    for da in 0..256usize {
+        for sa in 0..256usize {
+            destination.pixels_mut()[da * 256 + sa] =
+                tiny_skia::ColorU8::from_rgba(255, 255, 255, da as u8).premultiply();
+            source.pixels_mut()[da * 256 + sa] =
+                tiny_skia::ColorU8::from_rgba(255, 255, 255, sa as u8).premultiply();
+        }
+    }
+    blend_common_multiply(&mut destination, &source);
+    for pixel in destination.pixels() {
+        assert!(pixel.red() <= pixel.alpha() && pixel.green() <= pixel.alpha() && pixel.blue() <= pixel.alpha());
     }
 }
 
@@ -21698,8 +26052,11 @@ fn gauge_css_affine_content_matches_vector_oracle_dpr1_dpr2() {
                 let mut renderer = crate::Renderer::from_font_system(
                     crate::layout::inline_layout::cache_test_font_system(false));
                 renderer.use_tiles = tiled;
+                // No author `border`: it is appearance-disabling (css-ui-4 §7.2,
+                // WPT compute-kind-widget-fallback-progress) and would devolve the
+                // native gauge this test compares. The UA progress has no border.
                 let html = format!("<style>html,body{{margin:0;background:white}}progress{{\
-                    display:block;position:absolute;left:0;top:0;margin:0;padding:0;border:0;\
+                    display:block;position:absolute;left:0;top:0;margin:0;padding:0;\
                     width:80px;height:20px;accent-color:red;transform-origin:0 0;\
                     transform:matrix({a},{b},{c},{d},{x},{y})}}</style><progress value=.25></progress>");
                 let mut doc = renderer.load_html_vp(&html, 240.0, 160.0);
@@ -21739,10 +26096,12 @@ fn gauge_layer_bounds_match_full_reference_and_limit_opacity_composite_work() {
             "filter:blur(2px)"] {
             let mut renderer = crate::Renderer::from_font_system(
                 crate::layout::inline_layout::cache_test_font_system(false));
+            // No author `border` on the progress: it would devolve the native
+            // gauge (css-ui-4 §7.2), and the UA progress has none anyway.
             let doc = renderer.load_html_vp(&format!(
                 "<style>html,body{{margin:0;background:white}}#owner{{position:absolute;\
                 left:20.25px;top:20.5px;opacity:.6;{extra}}}progress{{display:block;\
-                margin:0;padding:0;border:0;width:80px;height:20px;accent-color:red}}</style>\
+                margin:0;padding:0;width:80px;height:20px;accent-color:red}}</style>\
                 <div id=owner><progress value=.6></progress></div>"), 512.0, 384.0);
             let list = super::display_list_builder::build_display_list(&doc.root, 512.0, 384.0);
             let mut paint = |full, damage| {
@@ -21819,7 +26178,7 @@ fn build_clip_mask_with_transform(
         if let Some(path) =
             rounded_rect_path_corners_xy(0.0, 0.0, rect.w, rect.h, *radius, *radius_y)
         {
-            mask.fill_path(&path, FillRule::Winding, true, ts);
+            mask.guarded_fill_path(&path, FillRule::Winding, true, ts);
         }
     } else {
         // Simple rect clip
@@ -21830,7 +26189,7 @@ fn build_clip_mask_with_transform(
             }
             pb.finish()
         } {
-            mask.fill_path(&path, FillRule::Winding, true, ts);
+            mask.guarded_fill_path(&path, FillRule::Winding, true, ts);
         }
     }
     Some(mask)
@@ -22036,7 +26395,7 @@ fn build_polygon_clip_mask_with_transform(
         } else {
             FillRule::Winding
         };
-        mask.fill_path(&path, fill_rule, true, ts);
+        mask.guarded_fill_path(&path, fill_rule, true, ts);
     }
     Some(mask)
 }
@@ -22228,7 +26587,7 @@ fn border_side_curves(
     (first, last)
 }
 
-fn rounded_rect_path_corners_xy(
+pub(crate) fn rounded_rect_path_corners_xy(
     x: f32,
     y: f32,
     w: f32,
@@ -22371,8 +26730,8 @@ mod control_cursor_tests {
         let text = "WWii 123";
         let expected = painted_control_extent(&mut fonts, text, &typography, 30.0, 1.0);
         SHAPED.with(|cache| {
-            for buffer in cache.borrow_mut().1.values_mut() {
-                buffer.set_text(&mut fonts, "", &Attrs::new(), Shaping::Advanced, None);
+            for buffer in cache.borrow_mut().entries.values_mut() {
+                buffer.set_text("", &Attrs::new(), Shaping::Advanced, None);
                 buffer.shape_until_scroll(&mut fonts, false);
             }
         });
@@ -22395,15 +26754,12 @@ mod control_cursor_tests {
         typography.font_size = 20.0;
         typography.normal_line_height = false;
         typography.line_height = 30.0;
-        typography.layout = Some(super::super::display_list::ControlTextLayout {
+        typography.layout = Some(Box::new(super::super::display_list::TextareaLayout {
             width,
-            wrap: cosmic_text::Wrap::WordOrGlyph,
-            align: if rtl {
-                cosmic_text::Align::Right
-            } else {
-                cosmic_text::Align::Left
-            },
-        });
+            overflow_wrap: crate::types::OverflowWrap::BreakWord,
+            direction: if rtl { crate::types::Direction::RTL } else { crate::types::Direction::LTR },
+            ..Default::default()
+        }));
         typography
     }
 
@@ -22439,11 +26795,9 @@ mod control_cursor_tests {
                     extent.0 <= 96.0 && extent.1 >= y + 29.0,
                     "extent={extent:?}"
                 );
-                let key = control_text_key(&fonts, text, &typography, 30.0, scale);
-                let cache_count = SHAPED.with(|cache| cache.borrow().1.len());
                 let mut target =
                     Pixmap::new((140.0 * scale) as u32, (360.0 * scale) as u32).unwrap();
-                draw_text_cmd_with_gradient(
+                draw_text_cmd_with_visibility(
                     &mut target,
                     &mut fonts,
                     &mut SwashCache::new(),
@@ -22465,20 +26819,11 @@ mod control_cursor_tests {
                     None,
                     None,
                     None,
-                    typography.layout,
                     typography.font_features.as_deref(),
                     typography.font_synthesis,
                     None,
+                    None,
                 );
-                SHAPED.with(|cache| {
-                    let cache = cache.borrow();
-                    assert!(cache.1.contains_key(&key));
-                    assert_eq!(
-                        cache.1.len(),
-                        cache_count,
-                        "paint must reuse the caret layout"
-                    );
-                });
                 assert!(target.data().chunks_exact(4).any(|pixel| pixel[3] != 0));
             }
         }
@@ -22512,7 +26857,7 @@ mod control_cursor_tests {
         .unwrap();
         assert_eq!(up, 0);
         let mut off = narrow.clone();
-        off.layout.as_mut().unwrap().wrap = cosmic_text::Wrap::None;
+        off.layout.as_mut().unwrap().white_space = crate::types::WhiteSpace::Pre;
         let extent = painted_control_extent(&mut fonts, text, &off, 30.0, 1.0);
         assert!(extent.0 > 95.0 && (extent.1 - 30.0).abs() < 1.0);
         let rtl = wrapped_typography(95.0, true);
@@ -22538,7 +26883,6 @@ mod control_cursor_tests {
                 0.0,
                 0.0,
                 1.0,
-                None,
                 None,
                 FontSynthesis::default(),
             );
@@ -22576,9 +26920,11 @@ mod control_cursor_tests {
                 CTextColor::rgb(0, 0, 0),
                 None,
                 None,
-                Some(TextPaintSelection {
+                Some(TextGlyphSelection {
                     rects: &rects,
                     foreground: Color::rgb(255, 0, 0),
+                    visible_background: None,
+                    phase: SelectionPhase::Both,
                 }),
             );
             let expected = if content == cosmic_text::SwashContent::Color {
@@ -22675,7 +27021,7 @@ mod control_cursor_tests {
             for scale in [1.0, 2.0] {
                 for text in ["abc\n", "مرحبا\n", "abc\ndef"] {
                     let cursor = text.chars().position(|c| c == '\n').unwrap() + 1;
-                    SHAPED.with(|cache| cache.borrow_mut().1.clear());
+                    SHAPED.with(|cache| cache.borrow_mut().entries.clear());
                     let (_, y) =
                         painted_control_cursor(&mut fonts, text, cursor, &typography, 30.0, scale)
                             .expect("caret must not require a paint cache entry");

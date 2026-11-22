@@ -23,7 +23,7 @@ impl Key {
         Self {
             source: style.rare().fill_stroke.as_ref().map_or(0, |paint| Arc::as_ptr(paint) as usize),
             selected: [style.uses_unprefixed_fill(), style.uses_unprefixed_stroke()],
-            color: [style.color.r, style.color.g, style.color.b, style.color.a],
+            color: [style.text.color.r, style.text.color.g, style.text.color.b, style.text.color.a],
             order: [phases[0] as u8, phases[1] as u8, phases[2] as u8, order.specified_phases().len() as u8],
             font: [font.to_bits(), root_font.to_bits()],
             viewport: viewport.map(|viewport| viewport.map(f32::to_bits)),

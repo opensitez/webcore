@@ -9,6 +9,7 @@
 //! This means scrolling is always instant — we just move pre-rasterized
 //! tiles around. Only content changes trigger rasterization.
 
+use crate::renderer::raster_guard::CheckedInvert;
 use super::display_list::{DisplayList, PaintCmd};
 use super::tiles::TileManager;
 use crate::types::{Rect, WebCore};
@@ -594,7 +595,7 @@ impl IsolatedPicturePlan {
 fn supported_picture_transform(matrix: [f32; 6]) -> bool {
     let [a, b, c, d, e, f] = matrix;
     let transform = tiny_skia::Transform::from_row(a, b, c, d, e, f);
-    if !transform.is_finite() || transform.invert().is_none() { return false; }
+    if !transform.is_finite() || transform.checked_invert().is_none() { return false; }
     // Cache at the original DPR rather than rerasterizing every animation sample.
     // Bound magnification/minification and reject skew/reflection in this pass.
     let x_scale = a.hypot(b);
@@ -754,7 +755,7 @@ impl RetainedIsolatedPicture {
             matrix.tx -= scroll.0;
             matrix.ty -= scroll.1;
         }
-        if !matrix.is_finite() || matrix.invert().is_none()
+        if !matrix.is_finite() || matrix.checked_invert().is_none()
             || [(0.0, 0.0), (w as f32, 0.0), (0.0, h as f32), (w as f32, h as f32)]
                 .iter().any(|&(x, y)| {
                     !((matrix.sx * x + matrix.kx * y + matrix.tx) * scale).is_finite()
@@ -1474,10 +1475,12 @@ impl PaintSegments {
         });
         for segment in &mut segments {
             segment.backdrop_dependent = segment.list.commands.iter().any(|cmd| {
-                matches!(
-                    cmd,
-                    PaintCmd::BackdropFilter { .. } | PaintCmd::PushBlendMode { .. }
-                )
+                match cmd {
+                    PaintCmd::BackdropFilter { filters, .. } =>
+                        !super::display_list::backdrop_filters_are_noop(filters),
+                    PaintCmd::PushBlendMode { .. } => true,
+                    _ => false,
+                }
             });
         }
         Some(Self { segments })
@@ -1689,7 +1692,7 @@ struct ScopedDamageFailure {
     reason: &'static str,
 }
 
-fn damage_command_name(command: Option<&PaintCmd>) -> &'static str {
+pub(super) fn damage_command_name(command: Option<&PaintCmd>) -> &'static str {
     let Some(command) = command else { return "Empty"; };
     match command {
         PaintCmd::FillRect { .. } => "FillRect", PaintCmd::BackgroundColor { .. } => "BackgroundColor",
@@ -1873,9 +1876,6 @@ fn fixed_scroll_damage_impl(
     let mut fixed_start = None;
     let mut damage = Vec::new();
     for (index, command) in list.commands.iter().enumerate() {
-        *rejection = ("backdrop-filter", index);
-        // Sampling earlier destination pixels can spread a fixed group's change.
-        if matches!(command, PaintCmd::BackdropFilter { .. }) { return None; }
         match paint_command_scope(command) {
             Some(PaintCommandScope::Push { kind, complex }) => {
                 let spatial = complex && !identity_paint_transform(command);
@@ -1937,6 +1937,15 @@ fn fixed_scroll_damage_impl(
     }
     *rejection = ("unbalanced-scopes", list.commands.len());
     if !stack.is_empty() || fixed_start.is_some() { return None; }
+    // Fixed ink moving under a document backdrop refilters that box. Fixed
+    // backdrops move with the viewport: both footprints are already damage.
+    *rejection = ("backdrop-sampling", list.commands.len());
+    let filtered = backdrop_output_damage([&list.commands, &[]], &damage, scale, FixedBackdrops::Skip)?;
+    for rect in filtered {
+        if coalesce { coalesce_fixed_damage(&mut damage, rect); } else { damage.push(rect); }
+    }
+    *rejection = ("damage-limit", list.commands.len());
+    if damage.len() > 128 { return None; }
     *rejection = ("eligible", 0);
     Some(damage)
 }
@@ -1971,17 +1980,19 @@ fn paint_damage_in_coordinate_space(old: &DisplayList, new: &DisplayList, scale:
     let before = paint_damage_units(&old.commands)?;
     let after = paint_damage_units(&new.commands)?;
     if old.commands == new.commands { return Some(Vec::new()); }
-    // Backdrop sampling can propagate earlier damage beyond its original bounds.
-    if old.commands.iter().chain(&new.commands)
-        .any(|cmd| matches!(cmd, PaintCmd::BackdropFilter { .. })) { return None; }
-    bounded_unit_damage(&before, &after, scale)
+    let mut damage = bounded_unit_damage(&before, &after, scale)
         .or_else(|| clipped_text_unit_damage(&before, &after, scale, fixed_viewport))
         .or_else(|| {
             let before = paint_damage_units_with_opacity(&old.commands, true)?;
             let after = paint_damage_units_with_opacity(&new.commands, true)?;
             bounded_unit_damage(&before, &after, scale)
         })
-        .or_else(|| scoped_paint_damage(&old.commands, &new.commands, scale))
+        .or_else(|| scoped_paint_damage(&old.commands, &new.commands, scale))?;
+    // Damage within a backdrop filter's sampling reach changes its filtered box.
+    let fixed = if fixed_viewport { FixedBackdrops::SameSpace } else { FixedBackdrops::Reject };
+    let filtered = backdrop_output_damage([&old.commands, &new.commands], &damage, scale, fixed)?;
+    damage.extend(filtered);
+    Some(damage)
 }
 
 fn fixed_region_damage(old: &DisplayList, new: &DisplayList, scale: f32) -> Option<Rect> {
@@ -2246,14 +2257,13 @@ fn text_ink_paint_damage(
     if !scale.is_finite() || scale <= 0.0 {
         return text_ink_reject::<true, _>("invalid_scale", None, 0);
     }
-    if let Some(command) = before.commands.iter().chain(&after.commands)
-        .find(|cmd| matches!(cmd, PaintCmd::BackdropFilter { .. }))
-    {
-        return text_ink_reject::<true, _>("backdrop_filter", Some(command), 0);
-    }
     let mut damage = Vec::new();
     scoped_damage_inner::<true>(&before.commands, &after.commands, scale,
         None, 0, &mut damage, text_ink)?;
+    let filtered = backdrop_output_damage([&before.commands, &after.commands], &damage, scale,
+        FixedBackdrops::Reject)
+        .or_else(|| text_ink_reject::<true, _>("backdrop_sampling_space", None, 0))?;
+    damage.extend(filtered);
     Some(damage)
 }
 
@@ -2347,8 +2357,15 @@ fn scoped_damage_inner<const TEXT_INK: bool>(
         {
             let child_clip = damage_scope_clip(&a[0], clip).or_else(||
                 text_ink_reject::<TEXT_INK, _>("paired_scope_coordinate_space", a.first(), depth))?;
-            return scoped_damage_inner::<TEXT_INK>(&a[1..a.len() - 1], &b[1..b.len() - 1],
-                scale, child_clip, depth + 1, damage, text_ink);
+            let Some((tx, ty)) = sticky_patch_offset(&a[0]) else {
+                return scoped_damage_inner::<TEXT_INK>(&a[1..a.len() - 1], &b[1..b.len() - 1],
+                    scale, child_clip, depth + 1, damage, text_ink);
+            };
+            let mut inner = Vec::new();
+            scoped_damage_inner::<TEXT_INK>(&a[1..a.len() - 1], &b[1..b.len() - 1],
+                scale, child_clip, depth + 1, &mut inner, text_ink)?;
+            damage.extend(inner.into_iter().map(|rect| Rect::new(rect.x + tx, rect.y + ty, rect.w, rect.h)));
+            return Some(());
         }
         for unit in a.into_iter().chain(b) {
             damage.push(scoped_unit_bounds_with_text::<false, TEXT_INK>(
@@ -2361,6 +2378,9 @@ fn scoped_damage_inner<const TEXT_INK: bool>(
 // Only these scopes preserve document-space ink. Spatial effects and fixed
 // coordinates are kept atomic and continue to require the existing fallback.
 fn damage_scope_clip(command: &PaintCmd, clip: Option<Rect>) -> Option<Option<Rect>> {
+    if let Some((tx, ty)) = sticky_patch_offset(command) {
+        return Some(clip.map(|clip| Rect::new(clip.x - tx, clip.y - ty, clip.w, clip.h)));
+    }
     match command {
         PaintCmd::BeginStackingContext { .. } => Some(clip),
         PaintCmd::PushOpacity { alpha } if alpha.is_finite() => Some(clip),
@@ -2374,6 +2394,19 @@ fn damage_scope_clip(command: &PaintCmd, clip: Option<Rect>) -> Option<Option<Re
                     (outer.bottom().min(rect.bottom()) - y).max(0.0))
             })))
         }
+        _ => None,
+    }
+}
+
+/// Translation of a sticky patch scope (`PushTransform { node_id: 0 }`): its
+/// subtree's ink moves by exactly this offset. Node transforms are excluded
+/// because replay may substitute their sampled animation values.
+fn sticky_patch_offset(command: &PaintCmd) -> Option<(f32, f32)> {
+    match command {
+        PaintCmd::PushTransform { node_id: 0, transform }
+            if transform[..4] == [1.0, 0.0, 0.0, 1.0]
+                && transform[4].is_finite() && transform[5].is_finite() =>
+            Some((transform[4], transform[5])),
         _ => None,
     }
 }
@@ -2401,8 +2434,7 @@ fn scoped_unit_bounds_with_text<const IDENTITY_TRANSFORMS: bool, const TEXT_INK:
         }).damage(scale) { return Some(bounds); }
         if TEXT_INK && matches!(&unit[0], PaintCmd::Text { .. } | PaintCmd::ListMarker { .. }) {
             if let PaintCmd::Text { selection, decoration, .. } = &unit[0]
-                && (selection.is_some() || decoration.underline
-                    || decoration.overline || decoration.strikethrough)
+                && (selection.is_some() || decoration.has_lines())
             { return text_ink_reject::<TEXT_INK, _>("text_selection_or_decoration", unit.first(), depth); }
             // The original clipped-text path was already tried. New unbounded
             // text and marker support requires the resolver's canonical ink proof.
@@ -2425,6 +2457,7 @@ fn scoped_unit_bounds_with_text<const IDENTITY_TRANSFORMS: bool, const TEXT_INK:
         return ClippedTextDamageUnit { commands: unit, context: 0, clip }.damage(scale)
             .or_else(|| text_ink_reject::<TEXT_INK, _>("unsupported_bounded_command", unit.first(), depth));
     }
+    let offset = sticky_patch_offset(unit.first()?);
     let child_clip = if IDENTITY_TRANSFORMS && identity_paint_transform(unit.first()?) {
         if !matches!(unit.last(), Some(PaintCmd::PopTransform)) { return None; }
         clip
@@ -2444,7 +2477,10 @@ fn scoped_unit_bounds_with_text<const IDENTITY_TRANSFORMS: bool, const TEXT_INK:
             Rect::new(x, y, old.right().max(rect.right()) - x, old.bottom().max(rect.bottom()) - y)
         }));
     }
-    Some(bounds.unwrap_or_default())
+    Some(match (bounds, offset) {
+        (Some(bounds), Some((tx, ty))) => Rect::new(bounds.x + tx, bounds.y + ty, bounds.w, bounds.h),
+        (bounds, _) => bounds.unwrap_or_default(),
+    })
 }
 
 fn bounded_paint_unit_damage(unit: &[PaintCmd], scale: f32) -> Option<Rect> {
@@ -2714,6 +2750,16 @@ fn bounded_command_damage(cmd: &PaintCmd, scale: f32) -> Option<Rect> {
         | PaintCmd::Image { rect, .. }
         | PaintCmd::ResizeGrip { rect, .. } => (*rect, 2.0),
         PaintCmd::Gradient { clip, .. } | PaintCmd::BackgroundImage { clip, .. } => (*clip, 2.0),
+        // Filtered output stays inside the box; the sampling reach only decides
+        // when other damage propagates into it (`backdrop_output_damage`).
+        PaintCmd::BackdropFilter { rect, filters, .. } => {
+            backdrop_sampling_region(*rect, filters, scale)?;
+            (*rect, 2.0)
+        }
+        PaintCmd::HorizontalRule { .. } => (super::display_list_replay::cmd_bounds(cmd)?, 2.0),
+        // Regional tile replay already relies on native control paint staying
+        // within these bounds plus its 64px dirty cull margin.
+        PaintCmd::FormElement { .. } => (super::display_list_replay::cmd_bounds(cmd)?, 64.0),
         // Outline rect already contains its offset and full used thickness.
         PaintCmd::Outline { rect, .. } => (*rect, 2.0),
         PaintCmd::BoxShadow {
@@ -2763,6 +2809,106 @@ fn box_shadow_damage_rect(
     let right = rect.right().max(rect.right() + offset_x) + reach;
     let bottom = rect.bottom().max(rect.bottom() + offset_y) + reach;
     Rect::new(left, top, right - left, bottom - top)
+}
+
+/// Document-space pixels a backdrop filter reads: its box plus the blur and
+/// drop-shadow support replay samples around it (never less than replay's
+/// `filter_sampling_padding`). `None` for filter kinds whose sampling extent
+/// is unknown (projective warps, `url()` graphs) or non-finite parameters.
+fn backdrop_sampling_region(
+    rect: Rect, filters: &[(u8, f32, f32, f32, crate::types::Color)], scale: f32,
+) -> Option<Rect> {
+    if !scale.is_finite() || scale <= 0.0 || rect.w < 0.0 || rect.h < 0.0 { return None; }
+    let (mut pad_x, mut pad_y) = (0.0f64, 0.0f64);
+    for &(kind, value, dx, dy, _) in filters {
+        if kind > 9 || !value.is_finite() || !dx.is_finite() || !dy.is_finite() { return None; }
+        if kind == 0 || kind == 9 {
+            // Unclamped full support never undercounts replay's reduced support.
+            let support = f64::from(webcanvas::canvas::blur_support(value * scale)?);
+            pad_x += support;
+            pad_y += support;
+            if kind == 9 {
+                pad_x += f64::from((dx * scale).round().abs());
+                pad_y += f64::from((dy * scale).round().abs());
+            }
+        }
+    }
+    let pad_x = (pad_x / f64::from(scale)) as f32 + 2.0;
+    let pad_y = (pad_y / f64::from(scale)) as f32 + 2.0;
+    let region = Rect::new(rect.x - pad_x, rect.y - pad_y, rect.w + 2.0 * pad_x, rect.h + 2.0 * pad_y);
+    [region.x, region.y, region.w, region.h, region.right(), region.bottom()]
+        .iter().all(|value| value.is_finite()).then_some(region)
+}
+
+/// How backdrop filters inside a fixed scope relate to the damage space.
+#[derive(Clone, Copy, PartialEq)]
+enum FixedBackdrops {
+    /// The whole list is in one coordinate space (a fixed viewport layer).
+    SameSpace,
+    /// Fixed backdrops move with the viewport and are damaged separately.
+    Skip,
+    /// Viewport-space boxes cannot be compared with document damage.
+    Reject,
+}
+
+/// Boxes of backdrop filters whose sampling region touches `damage`, iterated
+/// to a fixpoint so a refiltered box that feeds a later backdrop propagates
+/// too. `None` when a backdrop's document position is unknown (node
+/// transforms, which replay may re-sample) or its reach is unbounded.
+fn backdrop_output_damage(
+    lists: [&[PaintCmd]; 2], damage: &[Rect], scale: f32, fixed: FixedBackdrops,
+) -> Option<Vec<Rect>> {
+    let mut backdrops: Vec<(Rect, Rect)> = Vec::new();
+    for commands in lists {
+        let mut offsets: Vec<Option<(f32, f32)>> = Vec::new();
+        let mut fixed_depth = 0usize;
+        for command in commands {
+            match command {
+                PaintCmd::PushTransform { .. } => offsets.push(sticky_patch_offset(command)),
+                PaintCmd::PopTransform => { offsets.pop(); }
+                PaintCmd::BeginFixedPosition => fixed_depth += 1,
+                PaintCmd::EndFixedPosition => fixed_depth = fixed_depth.saturating_sub(1),
+                PaintCmd::BackdropFilter { rect, filters, .. } => {
+                    if super::display_list::backdrop_filters_are_noop(filters) { continue; }
+                    match fixed {
+                        FixedBackdrops::Skip if fixed_depth > 0 => continue,
+                        FixedBackdrops::Reject if fixed_depth > 0 => return None,
+                        _ => {}
+                    }
+                    let (mut tx, mut ty) = (0.0, 0.0);
+                    for offset in &offsets {
+                        let (dx, dy) = (*offset)?;
+                        tx += dx;
+                        ty += dy;
+                    }
+                    let moved = Rect::new(rect.x + tx, rect.y + ty, rect.w, rect.h);
+                    let input = backdrop_sampling_region(moved, filters, scale)?;
+                    let output = Rect::new(moved.x - 2.0, moved.y - 2.0, moved.w + 4.0, moved.h + 4.0);
+                    backdrops.push((input, output));
+                }
+                _ => {}
+            }
+        }
+    }
+    let mut added = Vec::new();
+    let mut pending = vec![true; backdrops.len()];
+    loop {
+        let mut progressed = false;
+        for (index, (input, output)) in backdrops.iter().enumerate() {
+            if !pending[index] { continue; }
+            if damage.iter().chain(&added).any(|rect| rects_overlap(rect, input)) {
+                added.push(*output);
+                pending[index] = false;
+                progressed = true;
+            }
+        }
+        if !progressed { return Some(added); }
+    }
+}
+
+fn rects_overlap(a: &Rect, b: &Rect) -> bool {
+    a.w > 0.0 && a.h > 0.0 && b.w > 0.0 && b.h > 0.0
+        && a.x < b.right() && b.x < a.right() && a.y < b.bottom() && b.y < a.bottom()
 }
 
 fn paint_segment_structure(cmd: &PaintCmd) -> bool {
@@ -2942,12 +3088,12 @@ impl Compositor {
 
             // Set layer properties from node style
             if let Some(l) = self.get_mut(layer) {
-                l.opacity = node.style.opacity;
+                l.opacity = node.style.effects.opacity;
                 l.clips = matches!(
-                    node.style.overflow_x,
+                    node.style.box_.overflow_x,
                     Overflow::Hidden | Overflow::Clip | Overflow::Scroll | Overflow::Auto
                 ) || matches!(
-                    node.style.overflow_y,
+                    node.style.box_.overflow_y,
                     Overflow::Hidden | Overflow::Clip | Overflow::Scroll | Overflow::Auto
                 );
 
@@ -2957,11 +3103,11 @@ impl Compositor {
                 }
 
                 // Parse transform
-                if !node.style.transform.is_empty() {
+                if !node.style.effects.transform.is_empty() {
                     // Basic transform support — extract translate/scale
                     // Full matrix parsing would go here
                     l.transform = parse_transform_basic(
-                        &node.style.transform,
+                        &node.style.effects.transform,
                         node.layout.border_rect.w,
                         node.layout.border_rect.h,
                     );
@@ -2988,24 +3134,24 @@ impl Compositor {
         use crate::types::*;
 
         // position:fixed — always gets own layer
-        if node.style.position == Position::Fixed {
+        if node.style.box_.position == Position::Fixed {
             return Some(LayerReason::Fixed);
         }
 
         // overflow:scroll/auto — scroll container
-        if matches!(node.style.overflow_x, Overflow::Scroll | Overflow::Auto)
-            || matches!(node.style.overflow_y, Overflow::Scroll | Overflow::Auto)
+        if matches!(node.style.box_.overflow_x, Overflow::Scroll | Overflow::Auto)
+            || matches!(node.style.box_.overflow_y, Overflow::Scroll | Overflow::Auto)
         {
             return Some(LayerReason::ScrollContainer);
         }
 
         // CSS transform
-        if !node.style.transform.is_empty() {
+        if !node.style.effects.transform.is_empty() {
             return Some(LayerReason::Transform);
         }
 
         // opacity < 1.0
-        if node.style.opacity < 0.999 {
+        if node.style.effects.opacity < 0.999 {
             return Some(LayerReason::Opacity);
         }
 
@@ -3251,7 +3397,8 @@ mod sticky_contents_ink_probe_tests {
         let mut pixels = tiny_skia::Pixmap::new((1280.0 * scale) as u32, (816.0 * scale) as u32).unwrap();
         renderer.render(&mut doc, &mut pixels, scale);
         assert!(renderer.paint_segments.is_none(), "fixture must exercise the GLOBAL tile path");
-        assert!(renderer.cached_display_list.as_ref().unwrap().has_scroll_dependent_sticky);
+        let list = renderer.cached_display_list.as_ref().unwrap();
+        assert!(list.has_scroll_dependent_sticky || !list.sticky_patches.is_empty());
         let sidebar_id = doc.get_element_by_id("sidebar").unwrap();
         assert!(doc.get_node(sidebar_id).unwrap().layout.border_rect.h > 0.0);
         for scroll in [80.0, 160.0] {
@@ -3277,7 +3424,7 @@ mod sticky_contents_ink_probe_tests {
             }).collect::<Vec<_>>();
             assert!(!normal_link_text.is_empty(), "must paint actual normal anchors, not only plain div text");
             assert!(normal_link_text.iter().all(|(decoration, selection)| selection.is_none()
-                && !decoration.underline && !decoration.overline && !decoration.strikethrough));
+                && !decoration.has_lines()));
             let mut measured = 0;
             let damage = {
                 let Renderer { font_system, swash_cache, tile_manager, .. } = &mut *renderer;
@@ -3297,7 +3444,12 @@ mod sticky_contents_ink_probe_tests {
             match case {
                 Case::Anchors => assert!(damage.is_some(),
                     "normal anchors plus stacking/finite clips must not be blamed without a rejecting command"),
-                Case::RotatedDisclosure | Case::NativeDisclosure => {
+                // Native controls are bounded by their box plus replay's dirty
+                // cull margin (`bounded_command_damage`), so the disclosure
+                // button no longer rejects the sticky sidebar's glyph damage.
+                Case::NativeDisclosure => assert!(damage.is_some(),
+                    "a native disclosure button must take bounded FormElement damage"),
+                Case::RotatedDisclosure => {
                     assert!(damage.is_none(), "fixture must reproduce actual unsupported damage admission");
                     assert_eq!(measured, 0,
                         "failure must precede glyph-only differences; otherwise legacy failure tracing is not an exact oracle");
@@ -3308,17 +3460,8 @@ mod sticky_contents_ink_probe_tests {
                     let failure = scoped_damage_failure(&before.commands, &after.commands,
                         scale, None, 0, &[], 0, 0).expect("first scoped failure");
                     assert!(failure.clip.is_some(), "failure must survive the realistic inherited finite clip");
-                    match case {
-                        Case::RotatedDisclosure => {
-                            assert_eq!(failure.command, "PushTransform", "{failure:?}");
-                            assert_eq!(failure.reason, "unsupported-or-nonfinite-scope", "{failure:?}");
-                        }
-                        Case::NativeDisclosure => {
-                            assert_eq!(failure.command, "FormElement", "{failure:?}");
-                            assert_eq!(failure.reason, "unsupported-or-nonfinite-ink", "{failure:?}");
-                        }
-                        Case::Anchors => unreachable!(),
-                    }
+                    assert_eq!(failure.command, "PushTransform", "{failure:?}");
+                    assert_eq!(failure.reason, "unsupported-or-nonfinite-scope", "{failure:?}");
                     assert!(!failure.path.is_empty());
                     eprintln!("sticky_contents_ink_probe case={case:?} DPR={scale} scroll={scroll} first={failure:?}");
                 }
@@ -3331,9 +3474,9 @@ mod sticky_contents_ink_probe_tests {
             renderer.render(&mut doc, &mut cold, scale);
             let cold_pixels = renderer.bitmap_region_test_work[2] - work;
             exact_pixels(&pixels, &cold, &format!("{case:?} DPR={scale} scroll={scroll}"));
-            if matches!(case, Case::Anchors) {
+            if matches!(case, Case::Anchors | Case::NativeDisclosure) {
                 assert!(retained_pixels < cold_pixels,
-                    "plain-anchor control must retain unchanged body tiles: {retained_pixels} vs {cold_pixels}");
+                    "{case:?} must retain unchanged body tiles: {retained_pixels} vs {cold_pixels}");
             }
         }
     }
@@ -3349,7 +3492,7 @@ mod sticky_contents_ink_probe_tests {
     }
 
     #[test]
-    fn sticky_contents_ink_probe_native_disclosure_exact_rejection_and_cold_pixels() {
+    fn sticky_contents_ink_probe_native_disclosure_bounded_control_damage_and_cold_pixels() {
         for scale in [1.0, 2.0] { run(Case::NativeDisclosure, scale); }
     }
 }
@@ -3416,7 +3559,7 @@ mod tests {
                 if kind == "topology" { new.segments.push(retention_trace_segment(after.clone(), false)); }
                 if kind == "backdrop" {
                     let mut backdrop = DisplayList::new();
-                    backdrop.push(PaintCmd::BackdropFilter { rect: Rect::new(0.0, 0.0, 10.0, 10.0),
+                    backdrop.push(PaintCmd::BackdropFilter { source_depth: 0, rect: Rect::new(0.0, 0.0, 10.0, 10.0),
                         radii: [0.0; 4], radii_y: [0.0; 4], filters: Vec::new() });
                     old.segments.push(retention_trace_segment(backdrop.clone(), true));
                     new.segments.push(retention_trace_segment(backdrop, true));
@@ -4206,8 +4349,8 @@ mod tests {
             node.attributes.insert("type", "file");
             node.layout.content_rect = Rect::new(20.25, 20.5, 400.0, 70.0);
             let style = std::sync::Arc::make_mut(&mut node.style);
-            style.font_size = CssLength::Px(48.0);
-            style.font_family = "Rune Cache Fixture".into();
+            style.font.font_size = CssLength::Px(48.0);
+            style.font.font_family = "Rune Cache Fixture".into();
             style.rare_mut().text_fill_color = Some(Color::rgb(0, 0, 255));
             style.rare_mut().text_stroke_color = Some(Color::rgb(255, 0, 0));
             style.rare_mut().text_stroke_width = CssLength::Px(6.0);
@@ -4741,12 +4884,14 @@ mod tests {
         after.commands.insert(1, fill.clone());
         assert!(simple_paint_damage(&before, &after, 1.0).is_none());
 
+        // A `url()` filter graph has no known sampling reach.
         before.commands.clear();
         before.push(PaintCmd::BackdropFilter {
+            source_depth: 0,
             rect: Rect::new(0.0, 0.0, 100.0, 100.0),
             radii: [0.0; 4],
             radii_y: [0.0; 4],
-            filters: Vec::new(),
+            filters: vec![(20, 0.0, 0.0, 0.0, Color::BLACK)],
         });
         after.commands = before.commands.clone();
         after.push(fill);
@@ -5172,10 +5317,13 @@ mod tests {
         }
         let mut backdrop = list.clone();
         backdrop.push(PaintCmd::BackdropFilter {
+            source_depth: 0,
             rect: Rect::new(0.0, 0.0, 100.0, 100.0),
-            radii: [0.0; 4], radii_y: [0.0; 4], filters: Vec::new(),
+            radii: [0.0; 4], radii_y: [0.0; 4],
+            filters: vec![(20, 0.0, 0.0, 0.0, crate::types::Color::BLACK)],
         });
-        assert!(fixed_scroll_damage(&backdrop, (0.0, 0.0), (0.0, 40.0), 1.0).is_none());
+        assert!(fixed_scroll_damage(&backdrop, (0.0, 0.0), (0.0, 40.0), 1.0).is_none(),
+            "a url() backdrop graph has no known sampling reach");
         let mut unbounded = list.clone();
         unbounded.commands.remove(3);
         unbounded.commands.remove(5);
@@ -5445,7 +5593,7 @@ mod tests {
             assert_clipped_text_pixels(&actual, &expected, &format!("empty effects DPR={scale}"));
         }
         let mut backdrop = vec![PaintCmd::PushOpacity { alpha: 0.5 },
-            PaintCmd::BackdropFilter { rect, radii: [3.0; 4], radii_y: [2.0; 4],
+            PaintCmd::BackdropFilter { source_depth: 0, rect, radii: [3.0; 4], radii_y: [2.0; 4],
                 filters: vec![(1, 0.75, 0.0, 0.0, crate::types::Color::BLACK)] },
             PaintCmd::PopOpacity];
         let original = backdrop.clone();
@@ -5659,7 +5807,7 @@ mod tests {
                 font_features: None, x: 10.0, y: 20.0, text: "shadow".into(), font_family: "sans-serif".into(),
                 font_size: 18.0, font_weight: 400, font_style: 0, font_stretch: 100.0, line_height: 24.0,
                 color: crate::types::Color::BLACK, blur: 5.0, letter_spacing: 0.0, word_spacing: 0.0, small_caps: false },
-            PaintCmd::BackdropFilter { rect: Rect::new(0.0, 0.0, 100.0, 40.0), radii: [0.0; 4], radii_y: [0.0; 4],
+            PaintCmd::BackdropFilter { source_depth: 0, rect: Rect::new(0.0, 0.0, 100.0, 40.0), radii: [0.0; 4], radii_y: [0.0; 4],
                 filters: vec![(0, 2.0, 0.0, 0.0, crate::types::Color::BLACK)] },
         ] {
             let mut old = before.clone(); let mut new = after.clone();
@@ -6139,11 +6287,18 @@ mod tests {
         let mut old = before.clone();
         let mut new = changed.clone();
         for list in [&mut old, &mut new] {
-            list.push(PaintCmd::BackdropFilter { rect: Rect::new(0.0, 0.0, 64.0, 48.0),
+            list.push(PaintCmd::BackdropFilter { source_depth: 0, rect: Rect::new(0.0, 0.0, 64.0, 48.0),
                 radii: [0.0; 4], radii_y: [0.0; 4],
                 filters: vec![(0, 2.0, 0.0, 0.0, crate::types::Color::BLACK)] });
         }
-        assert!(simple_paint_damage(&old, &new, 1.0).is_none());
+        // The clipped text change lies inside the backdrop's sampling reach:
+        // its filtered box is refiltered instead of invalidating the list.
+        let damage = simple_paint_damage(&old, &new, 1.0)
+            .expect("a backdrop filter beside clipped text takes sampling-reach damage");
+        assert!(damage.iter().any(|rect| rect.x <= -2.0 && rect.y <= -2.0
+            && rect.right() >= 66.0 && rect.bottom() >= 50.0), "{damage:?}");
+        assert!(damage.iter().all(|rect| rect.right() < 512.0), "{damage:?}");
+        assert_scoped_damage_pixels(&old, &new, &damage, 1.0);
         let mut unbounded_old = DisplayList::new();
         let mut unbounded_new = DisplayList::new();
         unbounded_old.push(before.commands[text].clone());
@@ -6266,11 +6421,55 @@ mod tests {
     }
 
     #[test]
+    fn zero_blur_backdrop_keeps_commands_without_destination_dependency() {
+        use crate::types::Color;
+        for filters in [vec![], vec![(0, 0.0, 0.0, 0.0, Color::BLACK)],
+            vec![(0, -0.0, 0.0, 0.0, Color::BLACK); 2]] {
+            let mut list = two_layer_paint_list(Color::WHITE, Color::rgb(0, 0, 255));
+            list.commands.insert(list.commands.len() - 1, PaintCmd::BackdropFilter {
+                source_depth: 0,
+                rect: Rect::new(0.0, 0.0, 100.0, 100.0),
+                radii: [0.0; 4], radii_y: [0.0; 4], filters,
+            });
+            let mut segments = PaintSegments::from_display_list(&list, 200.0, 100.0).unwrap();
+            let segment = segments.segments.iter_mut().find(|segment| segment.fixed).unwrap();
+            assert!(!segment.backdrop_dependent);
+            assert!(segment.list.commands.iter().any(|command|
+                matches!(command, PaintCmd::BackdropFilter { .. })));
+            segment.fixed_surface = Some(FixedSurface::from_viewport(
+                tiny_skia::Pixmap::new(200, 100).unwrap(), 1.0));
+            let address = segment.fixed_surface.as_ref().unwrap().image.data().as_ptr();
+            if let PaintCmd::FillRect { color, .. } = &mut list.commands[0] {
+                *color = Color::rgb(255, 0, 0);
+            }
+            let mut next = PaintSegments::from_display_list(&list, 200.0, 100.0).unwrap();
+            next.retain_unchanged_rasters_with_fonts(segments, Some(7), 7);
+            let surface = next.segments.iter().find(|segment| segment.fixed)
+                .unwrap().fixed_surface.as_ref().expect("unchanged zero-blur fixed surface");
+            assert_eq!(surface.image.data().as_ptr(), address);
+            let backdrop_index = list.commands.len() - 2;
+            if let PaintCmd::BackdropFilter { filters, .. } = &mut list.commands[backdrop_index] {
+                *filters = vec![(0, 1.0, 0.0, 0.0, Color::BLACK)];
+            }
+            let mut blurred = PaintSegments::from_display_list(&list, 200.0, 100.0).unwrap();
+            blurred.retain_unchanged_rasters_with_fonts(next, Some(7), 7);
+            let segment = blurred.segments.iter().find(|segment| segment.fixed).unwrap();
+            assert!(segment.backdrop_dependent);
+            assert!(segment.fixed_surface.is_none(), "nonzero blur cannot reuse independent pixels");
+        }
+        for (kind, value) in [(0, f32::NAN), (0, 0.01), (1, 0.0), (255, 0.0)] {
+            assert!(!super::super::display_list::backdrop_filters_are_noop(
+                &[(kind, value, 0.0, 0.0, Color::BLACK)]));
+        }
+    }
+
+    #[test]
     fn changed_backdrop_invalidates_an_unchanged_dependent_segment() {
         use crate::types::Color;
 
         let mut list = two_layer_paint_list(Color::WHITE, Color::rgb(0, 0, 255));
         list.push(PaintCmd::BackdropFilter {
+            source_depth: 0,
             rect: Rect::new(0.0, 0.0, 100.0, 100.0),
             radii: [0.0; 4],
             radii_y: [0.0; 4],
@@ -6291,6 +6490,253 @@ mod tests {
         let mut rebuilt = PaintSegments::from_display_list(&list, 200.0, 100.0).unwrap();
         rebuilt.retain_unchanged_rasters(previous);
         assert!(rebuilt.segments.last().unwrap().tiles.tiles.is_empty());
+    }
+
+    fn backdrop_blur_box(rect: Rect) -> PaintCmd {
+        PaintCmd::BackdropFilter { source_depth: 0, rect, radii: [0.0; 4], radii_y: [0.0; 4],
+            filters: vec![(0, 4.0, 0.0, 0.0, crate::types::Color::BLACK)] }
+    }
+
+    fn plain_fill(rect: Rect, color: crate::types::Color) -> PaintCmd {
+        PaintCmd::FillRect { rect, color, radius: [0.0; 4], radius_y: [0.0; 4] }
+    }
+
+    fn covers(damage: &[Rect], rect: Rect) -> bool {
+        damage.iter().any(|d| d.x <= rect.x && d.right() >= rect.right()
+            && d.y <= rect.y && d.bottom() >= rect.bottom())
+    }
+
+    #[test]
+    fn changed_paint_under_backdrop_filter_dirties_its_box_by_sampling_reach() {
+        use crate::types::Color;
+        let backdrop = Rect::new(500.0, 0.0, 100.0, 60.0);
+        for (x, propagates) in [(100.0, false), (470.0, true), (490.0, true)] {
+            let mut before = DisplayList::new();
+            before.commands = vec![
+                plain_fill(Rect::new(0.0, 0.0, 1024.0, 60.0), Color::WHITE),
+                plain_fill(Rect::new(x, 10.0, 20.0, 20.0), Color::BLACK),
+                backdrop_blur_box(backdrop),
+                plain_fill(Rect::new(900.0, 10.0, 20.0, 20.0), Color::rgb(0, 0, 255)),
+            ];
+            let mut after = before.clone();
+            after.commands[1] = plain_fill(Rect::new(x, 10.0, 20.0, 20.0), Color::rgb(255, 0, 0));
+            for scale in [1.0, 2.0] {
+                let damage = simple_paint_damage(&before, &after, scale)
+                    .expect("bounded paint beside a backdrop filter");
+                assert_eq!(covers(&damage, backdrop), propagates, "x={x} DPR={scale} {damage:?}");
+                assert!(damage.iter().all(|rect| rect.right() < 880.0), "distant paint stays retained");
+                assert_scoped_damage_pixels(&before, &after, &damage, scale);
+                if x == 490.0 {
+                    // The blur spreads the change across the box, beyond the
+                    // changed fill's own bounds: the extension is required.
+                    let mut fonts = webcanvas::fonts::bootstrap_font_system();
+                    let mut glyphs = cosmic_text::SwashCache::new();
+                    let mut old = tiny_skia::Pixmap::new((1024.0 * scale) as u32, (60.0 * scale) as u32).unwrap();
+                    let mut new = old.clone();
+                    for (list, pixels) in [(&before, &mut old), (&after, &mut new)] {
+                        super::super::display_list_replay::replay_with_scroll(
+                            list, pixels, scale, &mut fonts, &mut glyphs, 0.0, 0.0);
+                    }
+                    let (px, py) = ((516.0 * scale) as u32, (20.0 * scale) as u32);
+                    assert_ne!(old.pixel(px, py), new.pixel(px, py), "DPR={scale}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn hover_under_document_backdrop_filter_retains_distant_tiles() {
+        use crate::types::Color;
+        let backdrop = Rect::new(500.0, 0.0, 100.0, 60.0);
+        for (x, dirty) in [(100.0, [true, false, false]), (490.0, [true, true, false])] {
+            let mut list = DisplayList::new();
+            list.commands = vec![
+                plain_fill(Rect::new(0.0, 0.0, 1600.0, 100.0), Color::WHITE),
+                plain_fill(Rect::new(x, 10.0, 20.0, 20.0), Color::BLACK),
+                backdrop_blur_box(backdrop),
+                plain_fill(Rect::new(1200.0, 10.0, 20.0, 20.0), Color::rgb(0, 0, 255)),
+                PaintCmd::BeginFixedPosition,
+                plain_fill(Rect::new(0.0, 0.0, 1.0, 1.0), Color::BLACK),
+                PaintCmd::EndFixedPosition,
+            ];
+            let mut previous = PaintSegments::from_display_list(&list, 1600.0, 100.0).unwrap();
+            let document = previous.segments.iter_mut().find(|segment| !segment.fixed).unwrap();
+            assert!(document.backdrop_dependent);
+            document.tiles.update_viewport(Rect::new(0.0, 0.0, 1600.0, 100.0), 1.0);
+            for tx in 0..3 {
+                document.tiles.ensure_tile(tx, 0);
+                document.tiles.mark_clean(tx, 0);
+            }
+            list.commands[1] = plain_fill(Rect::new(x, 10.0, 20.0, 20.0), Color::rgb(255, 0, 0));
+            let mut rebuilt = PaintSegments::from_display_list(&list, 1600.0, 100.0).unwrap();
+            assert_eq!(rebuilt.retain_unchanged_rasters(previous), 2);
+            let document = rebuilt.segments.iter().find(|segment| !segment.fixed).unwrap();
+            for (tx, expected) in dirty.into_iter().enumerate() {
+                assert_eq!(document.tiles.tiles[&(tx as i32, 0)].dirty, expected, "x={x} tile {tx}");
+            }
+        }
+    }
+
+    #[test]
+    fn backdrop_damage_rejects_unknown_reach_and_node_transforms_but_follows_sticky_offsets() {
+        use crate::types::Color;
+        let changed = |color| plain_fill(Rect::new(490.0, 10.0, 20.0, 20.0), color);
+        let base = |backdrop: PaintCmd, wrap: Option<(PaintCmd, PaintCmd)>| {
+            let mut list = DisplayList::new();
+            list.commands = vec![plain_fill(Rect::new(0.0, 0.0, 1024.0, 60.0), Color::WHITE),
+                changed(Color::BLACK)];
+            match wrap {
+                Some((push, pop)) => list.commands.extend([push, backdrop, pop]),
+                None => list.push(backdrop),
+            }
+            list
+        };
+        let hover = |before: &DisplayList| {
+            let mut after = before.clone();
+            after.commands[1] = changed(Color::rgb(255, 0, 0));
+            after
+        };
+        let mut reference = backdrop_blur_box(Rect::new(500.0, 0.0, 100.0, 60.0));
+        if let PaintCmd::BackdropFilter { filters, .. } = &mut reference {
+            *filters = vec![(20, 0.0, 0.0, 0.0, Color::BLACK)];
+        }
+        let before = base(reference, None);
+        assert!(simple_paint_damage(&before, &hover(&before), 1.0).is_none(),
+            "url() filter graphs have no known sampling reach");
+        let node = (PaintCmd::PushTransform { node_id: 7, transform: [1.0, 0.0, 0.0, 1.0, 20.0, 0.0] },
+            PaintCmd::PopTransform);
+        let before = base(backdrop_blur_box(Rect::new(480.0, 0.0, 100.0, 60.0)), Some(node));
+        assert!(simple_paint_damage(&before, &hover(&before), 1.0).is_none(),
+            "node transforms may be re-sampled by replay");
+        let sticky = (PaintCmd::PushTransform { node_id: 0, transform: [1.0, 0.0, 0.0, 1.0, 0.0, 30.0] },
+            PaintCmd::PopTransform);
+        let before = base(backdrop_blur_box(Rect::new(500.0, -30.0, 100.0, 60.0)), Some(sticky));
+        let damage = simple_paint_damage(&before, &hover(&before), 1.0).expect("sticky patch offset");
+        assert!(covers(&damage, Rect::new(500.0, 0.0, 100.0, 60.0)), "{damage:?}");
+        assert!(!covers(&damage, Rect::new(500.0, -30.0, 100.0, 30.0)), "{damage:?}");
+        let mut untouched = before.clone();
+        untouched.commands[1] = plain_fill(Rect::new(100.0, 10.0, 20.0, 20.0), Color::BLACK);
+        let mut after = untouched.clone();
+        after.commands[1] = plain_fill(Rect::new(100.0, 10.0, 20.0, 20.0), Color::rgb(255, 0, 0));
+        let damage = simple_paint_damage(&untouched, &after, 1.0).unwrap();
+        assert!(damage.iter().all(|rect| rect.right() < 200.0), "{damage:?}");
+    }
+
+    #[test]
+    fn chained_backdrop_filters_propagate_damage_in_painter_order() {
+        use crate::types::Color;
+        let first = Rect::new(300.0, 0.0, 100.0, 60.0);
+        let second = Rect::new(404.0, 0.0, 100.0, 60.0);
+        let far = Rect::new(700.0, 0.0, 100.0, 60.0);
+        let mut before = DisplayList::new();
+        before.commands = vec![
+            plain_fill(Rect::new(0.0, 0.0, 1024.0, 60.0), Color::WHITE),
+            plain_fill(Rect::new(350.0, 10.0, 20.0, 20.0), Color::BLACK),
+            backdrop_blur_box(first), backdrop_blur_box(second), backdrop_blur_box(far),
+        ];
+        let mut after = before.clone();
+        after.commands[1] = plain_fill(Rect::new(350.0, 10.0, 20.0, 20.0), Color::rgb(255, 0, 0));
+        for scale in [1.0, 2.0] {
+            let damage = simple_paint_damage(&before, &after, scale).expect("chained backdrops");
+            assert!(covers(&damage, first) && covers(&damage, second), "DPR={scale} {damage:?}");
+            assert!(!covers(&damage, far), "DPR={scale} {damage:?}");
+            assert_scoped_damage_pixels(&before, &after, &damage, scale);
+        }
+    }
+
+    #[test]
+    fn fixed_scroll_damage_refilters_document_backdrops_over_moving_fixed_ink() {
+        let (list, _, _) = fixed_regional_fixture();
+        let plain = fixed_scroll_damage(&list, (0.0, 0.0), (0.0, 40.0), 1.0).unwrap();
+        for (rect, included) in [(Rect::new(100.0, 150.0, 100.0, 50.0), true),
+            (Rect::new(100.0, 300.0, 100.0, 50.0), false)] {
+            let mut with_backdrop = list.clone();
+            with_backdrop.push(backdrop_blur_box(rect));
+            let damage = fixed_scroll_damage(&with_backdrop, (0.0, 0.0), (0.0, 40.0), 1.0)
+                .expect("document backdrop with known reach");
+            assert_eq!(covers(&damage, rect), included, "{rect:?} {damage:?}");
+        }
+        let mut noop = list.clone();
+        noop.push(PaintCmd::BackdropFilter { source_depth: 0, rect: Rect::new(100.0, 150.0, 100.0, 50.0),
+            radii: [0.0; 4], radii_y: [0.0; 4], filters: Vec::new() });
+        assert_eq!(fixed_scroll_damage(&noop, (0.0, 0.0), (0.0, 40.0), 1.0).unwrap(), plain);
+        // A fixed backdrop moves with the viewport: both footprints are damage.
+        let mut fixed_backdrop = list.clone();
+        let inner = fixed_backdrop.commands.len() - 2;
+        fixed_backdrop.commands.insert(inner, backdrop_blur_box(Rect::new(0.0, 0.0, 50.0, 200.0)));
+        let damage = fixed_scroll_damage(&fixed_backdrop, (0.0, 0.0), (0.0, 40.0), 1.0)
+            .expect("fixed backdrop is bounded by its box");
+        assert!(covers(&damage, Rect::new(0.0, 0.0, 50.0, 200.0)) && covers(&damage, Rect::new(0.0, 40.0, 50.0, 200.0)),
+            "{damage:?}");
+    }
+
+    #[test]
+    fn hover_text_and_bounded_paint_inside_unchanged_scopes_dirty_only_intersecting_tiles() {
+        use super::super::display_list_replay;
+        use crate::types::Color;
+        let text = |color| PaintCmd::Text {
+            font_synthesis: Default::default(), font_features: None, selection: None,
+            x: 20.0, y: 30.0, text: "Inbox subject line".into(), font_family: "sans-serif".into(),
+            font_size: 16.0, font_weight: 400, font_style: 0, font_stretch: 100.0, line_height: 20.0,
+            color, decoration: Default::default(), letter_spacing: 0.0, word_spacing: 0.0, small_caps: false,
+        };
+        let mut before = DisplayList::new();
+        before.commands = vec![
+            plain_fill(Rect::new(0.0, 0.0, 1600.0, 100.0), Color::WHITE),
+            PaintCmd::BeginStackingContext { node_id: 7, z_index: 0 },
+            PaintCmd::PushOpacity { alpha: 0.9 },
+            text(Color::BLACK),
+            plain_fill(Rect::new(300.0, 10.0, 20.0, 20.0), Color::rgb(200, 200, 200)),
+            PaintCmd::PopOpacity,
+            PaintCmd::EndStackingContext,
+            plain_fill(Rect::new(1200.0, 10.0, 20.0, 20.0), Color::rgb(0, 0, 255)),
+            PaintCmd::BeginFixedPosition,
+            plain_fill(Rect::new(0.0, 0.0, 1.0, 1.0), Color::BLACK),
+            PaintCmd::EndFixedPosition,
+        ];
+        let mut after = before.clone();
+        after.commands[3] = text(Color::rgb(180, 20, 70));
+        after.commands[4] = plain_fill(Rect::new(300.0, 10.0, 20.0, 20.0), Color::rgb(30, 90, 150));
+        after.commands.insert(5, PaintCmd::Border { rect: Rect::new(298.0, 8.0, 24.0, 24.0),
+            widths: [1.0; 4], colors: [Color::BLACK; 4], styles: [1; 4], radii: [0.0; 4],
+            radii_y: [0.0; 4], opacity: 1.0 });
+        for scale in [1.0, 2.0] {
+            assert!(simple_paint_damage(&before, &after, scale).is_none(), "text needs the glyph ink proof");
+            let mut fonts = crate::layout::inline_layout::cache_test_font_system(false);
+            let mut glyphs = cosmic_text::SwashCache::new();
+            let damage = simple_paint_damage_with_text_ink(&before, &after, scale, |command|
+                display_list_replay::text_command_ink_bounds(command, &mut fonts, &mut glyphs, scale, (0.0, 0.0)))
+                .expect("text and bounded commands inside unchanged scopes");
+            assert!(damage.iter().all(|rect| rect.right() < 512.0), "{damage:?}");
+            let mut old = tiny_skia::Pixmap::new((1600.0 * scale) as u32, (100.0 * scale) as u32).unwrap();
+            let mut new = old.clone();
+            for (list, pixels) in [(&before, &mut old), (&after, &mut new)] {
+                display_list_replay::replay_with_scroll(list, pixels, scale, &mut fonts, &mut glyphs, 0.0, 0.0);
+            }
+            assert_ne!(old.data(), new.data());
+            for y in 0..old.height() {
+                for x in 0..old.width() {
+                    if !damage.iter().any(|rect| rect.contains(x as f32 / scale, y as f32 / scale)) {
+                        assert_eq!(old.pixel(x, y), new.pixel(x, y), "DPR={scale} ({x},{y})");
+                    }
+                }
+            }
+            let mut previous = PaintSegments::from_display_list(&before, 1600.0, 100.0).unwrap();
+            let document = previous.segments.iter_mut().find(|segment| !segment.fixed).unwrap();
+            document.tiles.update_viewport(Rect::new(0.0, 0.0, 1600.0, 100.0), scale);
+            for tx in 0..3 {
+                document.tiles.ensure_tile(tx, 0);
+                document.tiles.mark_clean(tx, 0);
+            }
+            let mut rebuilt = PaintSegments::from_display_list(&after, 1600.0, 100.0).unwrap();
+            assert_eq!(rebuilt.retain_rasters_with_text_ink(previous, 1, |command, scale, _| {
+                display_list_replay::text_command_ink_bounds(command, &mut fonts, &mut glyphs, scale, (0.0, 0.0))
+            }), 2);
+            let document = rebuilt.segments.iter().find(|segment| !segment.fixed).unwrap();
+            assert!(document.tiles.tiles[&(0, 0)].dirty, "DPR={scale}");
+            assert!(!document.tiles.tiles[&(1, 0)].dirty, "DPR={scale}");
+            assert!(!document.tiles.tiles[&(2, 0)].dirty, "DPR={scale}");
+        }
     }
 
     #[test]
