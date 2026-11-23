@@ -51,7 +51,7 @@ pub(crate) fn extract_transitionable(node: &WebCore) -> HashMap<String, String> 
             .rare()
             .transitions
             .iter()
-            .any(|definition| transition_property_matches(&definition.property, property))
+            .any(|definition| transition_property_matches_for(&definition.property, property, &node.style))
     })
 }
 
@@ -92,6 +92,117 @@ const FILL_STROKE_ANIMATION_LONGHANDS: &[&str] = &[
     "stroke-break", "stroke-dasharray", "stroke-dashoffset", "stroke-dash-corner", "stroke-dash-justify",
 ];
 
+/// Keyword longhands whose animation type is discrete: each runs an
+/// `allow-discrete` transition in Chrome 154 (`$S/animations/discrete.html`).
+/// `direction`, `unicode-bidi`, `writing-mode`, `text-orientation` and
+/// `contain` are not animatable and stay out.
+pub(crate) const DISCRETE_KEYWORD_LONGHANDS: &[&str] = &[
+    "position", "float", "clear", "box-sizing", "flex-wrap",
+    "list-style-position", "list-style-type", "list-style-image", "caption-side",
+    "backface-visibility", "transform-style", "transform-box",
+    "font-family", "font-feature-settings", "font-kerning", "font-variant-caps",
+    "font-variant-ligatures", "font-variant-numeric", "font-variant-east-asian",
+    "font-variant-position", "font-variant-alternates", "font-variant-emoji", "font-palette",
+    "font-synthesis-weight", "font-synthesis-style", "font-synthesis-small-caps",
+    "font-synthesis-position", "text-decoration-line", "text-decoration-skip-ink",
+    "text-underline-position", "text-emphasis-style", "text-emphasis-position",
+    "ruby-position", "ruby-align", "ruby-overhang", "text-justify", "line-break", "text-rendering", "touch-action", "text-autospace", "text-spacing-trim", "hanging-punctuation", "word-space-transform", "text-fit", "text-overflow", "overflow-anchor",
+    "scroll-snap-stop", "background-repeat", "background-attachment", "background-clip",
+    "background-origin", "appearance", "border-collapse", "empty-cells", "table-layout",
+    "isolation", "mix-blend-mode", "scroll-behavior",
+    // css-scroll-snap-1 §5/§6, css-overscroll-1 §2: animation type discrete.
+    "scroll-snap-type", "scroll-snap-align", "overscroll-behavior-x", "overscroll-behavior-y",
+    // css-ui-4 §6.2: animation type discrete.
+    "caret-shape", "caret-animation",
+    // css-rhythm-1 §2.2-2.4: animation type discrete.
+    "block-step-insert", "block-step-align", "block-step-round",
+];
+
+/// The computed keyword value, through the shared CSSOM serializer. No
+/// keyword here depends on font or viewport metrics.
+fn discrete_keyword_value(style: &ComputedStyle, property: &str) -> Option<String> {
+    let keyword = |on: bool, yes: &str, no: &str| Some(if on { yes } else { no }.to_owned());
+    match property {
+        "border-collapse" => return keyword(style.text.border_collapse, "collapse", "separate"),
+        "block-step-insert" => return Some(crate::css::rhythm::insert_css(style.rare().block_step.insert()).into()),
+        "block-step-align" => return Some(crate::css::rhythm::align_css(style.rare().block_step.align()).into()),
+        "block-step-round" => return Some(crate::css::rhythm::round_css(style.rare().block_step.round()).into()),
+        "empty-cells" => return keyword(style.text.empty_cells_hide, "hide", "show"),
+        "table-layout" => return keyword(style.table_layout_fixed, "fixed", "auto"),
+        "isolation" => return keyword(style.effects.isolation, "isolate", "auto"),
+        "scroll-behavior" => return keyword(style.scroll_behavior == crate::types::ScrollBehavior::Smooth,
+            "smooth", "auto"),
+        "scroll-snap-type" => {
+            use crate::types::ScrollSnapAxis as Axis;
+            let snap = style.scroll_snap_type;
+            let axis = match snap.axis { Axis::None => return Some("none".into()), Axis::X => "x",
+                Axis::Y => "y", Axis::Both => "both", Axis::Block => "block", Axis::Inline => "inline" };
+            return Some(if snap.mandatory { format!("{axis} mandatory") } else { axis.into() });
+        }
+        "scroll-snap-align" => {
+            use crate::types::ScrollSnapAlignValue as Align;
+            let word = |value| match value { Align::None => "none", Align::Start => "start",
+                Align::End => "end", Align::Center => "center" };
+            let (block, inline) = (style.scroll_snap_align.block(), style.scroll_snap_align.inline());
+            return Some(if block == inline { word(block).into() }
+                else { format!("{} {}", word(block), word(inline)) });
+        }
+        "overscroll-behavior-x" | "overscroll-behavior-y" => {
+            use crate::types::OverscrollBehavior as Overscroll;
+            let value = if property.ends_with('x') { style.overscroll_behavior_x } else { style.overscroll_behavior_y };
+            return Some(match value { Overscroll::Auto => "auto", Overscroll::Contain => "contain",
+                Overscroll::None => "none" }.into());
+        }
+        // `ColorDodge` -> `color-dodge`.
+        "mix-blend-mode" => return Some(format!("{:?}", style.effects.mix_blend_mode).chars()
+            .enumerate().fold(String::new(), |mut out, (index, c)| {
+                if c.is_ascii_uppercase() && index > 0 { out.push('-'); }
+                out.push(c.to_ascii_lowercase());
+                out
+            })),
+        _ => {}
+    }
+    crate::dom::computed_style::computed_property_value(style, property,
+        crate::dom::computed_style::ComputedPropertyContext {
+            font_px: 16.0, root_font_px: 16.0, viewport_w: 0.0, viewport_h: 0.0, base_url: None,
+        })
+}
+
+/// One background list longhand as a comma list of its authored layers
+/// (`slots` index `background_list_lengths`); `None` is the first layer.
+fn background_layer_list(s: &ComputedStyle, slots: &[usize],
+    layer: impl Fn(Option<&crate::types::BackgroundLayer>) -> String) -> String
+{
+    let rare = s.rare();
+    let count = slots.iter().map(|&slot| usize::from(rare.background_list_lengths[slot])).max().unwrap_or(1)
+        .clamp(1, rare.additional_background_layers.len() + 1);
+    std::iter::once(layer(None))
+        .chain(rare.additional_background_layers[..count - 1].iter().map(|extra| layer(Some(extra))))
+        .collect::<Vec<_>>().join(", ")
+}
+
+/// The background longhands whose animation type is "repeatable list".
+const BACKGROUND_LIST_PROPERTIES: &[&str] =
+    &["background-position", "background-position-x", "background-position-y", "background-size"];
+
+/// css-values-4 §3 "repeatable list": both lists repeat to their least
+/// common multiple length and each pair combines; `None` when a list has
+/// one item on each side.
+fn repeatable_list_pairs<'a>(from: &'a str, to: &'a str) -> Option<Vec<(&'a str, &'a str)>> {
+    let a = crate::css::value_parse::split_top_level_commas(from);
+    let b = crate::css::value_parse::split_top_level_commas(to);
+    if a.len() <= 1 && b.len() <= 1 { return None; }
+    fn gcd(a: usize, b: usize) -> usize { if b == 0 { a } else { gcd(b, a % b) } }
+    let lcm = a.len() / gcd(a.len(), b.len()) * b.len();
+    Some((0..lcm.min(1024)).map(|index| (a[index % a.len()].trim(), b[index % b.len()].trim())).collect())
+}
+
+/// The before-change value of one longhand, for a property newly selected by
+/// `transition-property` and therefore absent from the old snapshot.
+pub(crate) fn transition_before_change_value(style: &ComputedStyle, property: &str) -> Option<String> {
+    extract_style_properties::<false, false>(style, |candidate| candidate == property).remove(property)
+}
+
 #[cfg(test)]
 #[path = "../tests/test_fill_stroke_animation_values.rs"]
 mod fill_stroke_animation_values_tests;
@@ -119,40 +230,37 @@ fn extract_style_properties<const INCLUDE_COMMON: bool, const SYMBOLIC_PAINT: bo
             }
         };
     }
-    insert!("opacity", format!("{}", s.opacity));
+    insert!("opacity", format!("{}", s.effects.opacity));
     insert!("visibility",
-        format!("{:?}", s.visibility).to_ascii_lowercase(),
+        format!("{:?}", s.text.visibility).to_ascii_lowercase(),
     );
     insert!("pointer-events",
-        transition_pointer_events(s.pointer_events),
+        transition_pointer_events(s.text.pointer_events),
     );
-    insert!("cursor", transition_cursor(s.cursor));
+    insert!("cursor", transition_cursor(s.text.cursor));
     insert!("user-select", transition_user_select(s.user_select));
     insert!("resize", transition_resize(s.resize));
-    insert!("display", transition_display(s.display));
+    insert!("display", crate::css::display_value::computed_display_keyword(&s.box_).to_string());
     insert!("content-visibility",
-        match s.content_visibility {
+        match s.box_.content_visibility {
             ContentVisibility::Visible => "visible",
             ContentVisibility::Auto => "auto",
             ContentVisibility::Hidden => "hidden",
         }
         .to_string(),
     );
-    insert!("color", color_to_rgba(s.color));
-    insert!("background-color", color_to_rgba(s.background_color));
-    insert!("background-position",
-        format!(
-            "{} {}",
-            transition_length(&s.background_position_x),
-            transition_length(&s.background_position_y)
-        ),
-    );
-    insert!("background-position-x",
-        transition_length(&s.background_position_x),
-    );
-    insert!("background-position-y",
-        transition_length(&s.background_position_y),
-    );
+    insert!("color", color_to_rgba(s.text.color));
+    insert!("background-color", color_to_rgba(s.background.background_color));
+    // css-backgrounds-3: each layer of these repeatable lists animates.
+    insert!("background-position", background_layer_list(s, &[1, 2], |layer| match layer {
+        Some(layer) => format!("{} {}", transition_length(&layer.position_x), transition_length(&layer.position_y)),
+        None => format!("{} {}", transition_length(&s.background.background_position_x),
+            transition_length(&s.background.background_position_y)),
+    }));
+    insert!("background-position-x", background_layer_list(s, &[1], |layer|
+        transition_length(layer.map_or(&s.background.background_position_x, |layer| &layer.position_x))));
+    insert!("background-position-y", background_layer_list(s, &[2], |layer|
+        transition_length(layer.map_or(&s.background.background_position_y, |layer| &layer.position_y))));
     if let Some(fill) = s.svg_fill {
         insert!("fill", color_to_rgba(fill));
     }
@@ -161,28 +269,36 @@ fn extract_style_properties<const INCLUDE_COMMON: bool, const SYMBOLIC_PAINT: bo
     }
     insert!("flood-color", color_to_rgba(s.rare().svg_flood_color));
     insert!("flood-opacity", s.rare().svg_flood_opacity.to_string());
-    insert!("border-top-color", color_to_rgba(s.border_top_color));
+    insert!("stop-color", color_to_rgba(s.rare().svg_stop_color));
+    insert!("stop-opacity", s.rare().svg_stop_opacity.to_string());
+    insert!("lighting-color", color_to_rgba(s.rare().svg_lighting_color));
+    insert!("border-top-color", color_to_rgba(s.border.border_top_color));
     insert!("border-right-color",
-        color_to_rgba(s.border_right_color),
+        color_to_rgba(s.border.border_right_color),
     );
     insert!("border-bottom-color",
-        color_to_rgba(s.border_bottom_color),
+        color_to_rgba(s.border.border_bottom_color),
     );
     insert!("border-left-color",
-        color_to_rgba(s.border_left_color),
+        color_to_rgba(s.border.border_left_color),
     );
-    insert!("border-color", color_to_rgba(s.border_top_color));
+    insert!("border-color", color_to_rgba(s.border.border_top_color));
     insert!("-webkit-text-stroke-width", transition_length(&s.rare().text_stroke_width));
     insert!("-webkit-text-stroke-color", match s.rare().text_stroke_color {
         None if SYMBOLIC_PAINT => "currentcolor".to_owned(),
-        color => color_to_rgba(color.unwrap_or(s.color)),
+        color => color_to_rgba(color.unwrap_or(s.text.color)),
     });
     insert!("-webkit-text-fill-color", match s.rare().text_fill_color {
         None if SYMBOLIC_PAINT => "currentcolor".to_owned(),
-        color => color_to_rgba(color.unwrap_or(s.color)),
+        color => color_to_rgba(color.unwrap_or(s.text.color)),
     });
     insert!("paint-order", s.paint_order().to_css());
-    insert!("transform", s.transform.clone());
+    insert!("transform", s.effects.transform.clone());
+    for (property, transform) in [("translate", &s.effects.css_translate),
+        ("rotate", &s.effects.css_rotate), ("scale", &s.effects.css_scale)]
+    {
+        insert!(property, individual_transform_value(transform));
+    }
     if requested("transform-origin") {
         let half = CssLength::Percent(50.0);
         let zero = CssLength::Zero;
@@ -201,82 +317,97 @@ fn extract_style_properties<const INCLUDE_COMMON: bool, const SYMBOLIC_PAINT: bo
     }
     insert!("filter", s.rare().filter.clone());
     insert!("backdrop-filter", s.rare().backdrop_filter.clone());
-    insert!("box-shadow", transition_box_shadow(&s.box_shadow));
+    insert!("box-shadow", transition_box_shadow(&s.effects.box_shadow));
+    // The clip path serializes from its declared source, in unzoomed CSS
+    // pixels; animation values live in the zoomed space the other lengths
+    // here are in (WPT css-masking `clip-path-shape-transition-with-zoom`).
+    insert!("clip-path", {
+        let zoom = crate::css::zoom::effective(s);
+        let css = crate::css::clip_path_value::computed_css(s, crate::css::clip_path_value::Lengths {
+            font_px: s.font_size_px(16.0, 16.0) / zoom, root_font_px: 16.0, viewport: None });
+        crate::css::zoom::zoom_declared_value("clip-path", &css, zoom, zoom).unwrap_or(css)
+    });
     insert!("text-shadow", transition_text_shadow(&s.text_shadow));
     insert!("font-size",
         format!("{}px", s.font_size_px(16.0, 16.0)),
     );
-    insert!("font-weight", s.font_weight.value().to_string());
-    insert!("width", transition_length(&s.width));
-    insert!("height", transition_length(&s.height));
-    insert!("min-width", transition_length(&s.min_width));
-    insert!("min-height", transition_length(&s.min_height));
-    insert!("max-width", transition_length(&s.max_width));
-    insert!("max-height", transition_length(&s.max_height));
-    insert!("margin-top", transition_length(&s.margin_top));
-    insert!("margin-right", transition_length(&s.margin_right));
-    insert!("margin-bottom", transition_length(&s.margin_bottom));
-    insert!("margin-left", transition_length(&s.margin_left));
-    insert!("padding-top", transition_length(&s.padding_top));
-    insert!("padding-right", transition_length(&s.padding_right));
+    insert!("font-weight", s.font.font_weight.value().to_string());
+    insert!("font-style", crate::dom::computed_style::serialize_font_style(&s.font));
+    insert!("width", transition_length(&s.box_.width));
+    insert!("height", transition_length(&s.box_.height));
+    insert!("min-width", transition_length(&s.box_.min_width));
+    insert!("min-height", transition_length(&s.box_.min_height));
+    insert!("max-width", transition_length(&s.box_.max_width));
+    insert!("max-height", transition_length(&s.box_.max_height));
+    insert!("margin-top", transition_length(&s.spacing.margin_top));
+    insert!("margin-right", transition_length(&s.spacing.margin_right));
+    insert!("margin-bottom", transition_length(&s.spacing.margin_bottom));
+    insert!("margin-left", transition_length(&s.spacing.margin_left));
+    insert!("padding-top", transition_length(&s.spacing.padding_top));
+    insert!("padding-right", transition_length(&s.spacing.padding_right));
     insert!("padding-bottom",
-        transition_length(&s.padding_bottom),
+        transition_length(&s.spacing.padding_bottom),
     );
-    insert!("padding-left", transition_length(&s.padding_left));
-    insert!("top", transition_length(&s.top));
-    insert!("right", transition_length(&s.right));
-    insert!("bottom", transition_length(&s.bottom));
-    insert!("left", transition_length(&s.left));
+    insert!("padding-left", transition_length(&s.spacing.padding_left));
+    insert!("top", transition_length(&s.box_.top));
+    insert!("right", transition_length(&s.box_.right));
+    insert!("bottom", transition_length(&s.box_.bottom));
+    insert!("left", transition_length(&s.box_.left));
     insert!("border-top-width",
-        transition_length(&s.border_top_width),
+        transition_length(&s.border.border_top_width),
     );
     insert!("border-right-width",
-        transition_length(&s.border_right_width),
+        transition_length(&s.border.border_right_width),
     );
     insert!("border-bottom-width",
-        transition_length(&s.border_bottom_width),
+        transition_length(&s.border.border_bottom_width),
     );
     insert!("border-left-width",
-        transition_length(&s.border_left_width),
+        transition_length(&s.border.border_left_width),
     );
-    insert!("border-radius", transition_length(&s.border_radius));
+    insert!("border-radius", transition_length(&s.border.border_radius));
     insert!("border-top-left-radius",
-        transition_radius_pair(&s.border_top_left_radius, &s.border_top_left_radius_y),
+        transition_radius_pair(&s.border.border_top_left_radius, &s.border.border_top_left_radius_y),
     );
     insert!("border-top-right-radius",
-        transition_radius_pair(&s.border_top_right_radius, &s.border_top_right_radius_y),
+        transition_radius_pair(&s.border.border_top_right_radius, &s.border.border_top_right_radius_y),
     );
     insert!("border-bottom-right-radius",
         transition_radius_pair(
-            &s.border_bottom_right_radius,
-            &s.border_bottom_right_radius_y,
+            &s.border.border_bottom_right_radius,
+            &s.border.border_bottom_right_radius_y,
         ),
     );
     insert!("border-bottom-left-radius",
-        transition_radius_pair(&s.border_bottom_left_radius, &s.border_bottom_left_radius_y),
+        transition_radius_pair(&s.border.border_bottom_left_radius, &s.border.border_bottom_left_radius_y),
     );
     insert!("outline-width",
-        transition_length(&s.outline_width),
+        transition_length(&s.border.outline_width),
     );
     insert!("outline-offset",
-        transition_length(&s.outline_offset),
+        transition_length(&s.border.outline_offset),
     );
     insert!("outline-style",
-        transition_border_style(s.outline_style),
+        if s.border.outline_auto { "auto".to_string() } else { transition_border_style(s.border.outline_style) },
     );
-    insert!("outline-color", color_to_rgba(s.outline_color));
+    insert!("outline-color", color_to_rgba(s.border.outline_color));
     insert!("text-decoration-style",
-        transition_text_decoration_style(s.text_decoration_style),
+        transition_text_decoration_style(s.box_.text_decoration_style),
     );
-    if let Some(color) = s.text_decoration_color {
+    if let Some(color) = s.box_.text_decoration_color {
         insert!("text-decoration-color", color_to_rgba(color));
     }
     insert!("text-decoration-thickness",
         if s.rare().text_decoration_from_font { "from-font".into() }
-        else { transition_length(&s.text_decoration_thickness) },
+        else { transition_length(&s.box_.text_decoration_thickness) },
     );
-    if let Some(color) = s.caret_color {
-        insert!("caret-color", color_to_rgba(color));
+    // A two-value `caret-color` (css-ui-4 §6.2.1) snapshots both
+    // components, so it animates discretely rather than losing the second.
+    match (s.text.caret_color, s.text.caret_text_color) {
+        (first, Some(second)) => insert!("caret-color",
+            format!("{} {}", first.map_or_else(|| "auto".into(), color_to_rgba), color_to_rgba(second))),
+        (Some(color), None) => insert!("caret-color", color_to_rgba(color)),
+        (None, None) => {}
     }
     insert!("accent-color",
         s.rare()
@@ -285,23 +416,71 @@ fn extract_style_properties<const INCLUDE_COMMON: bool, const SYMBOLIC_PAINT: bo
             .unwrap_or_else(|| "auto".into()),
     );
     insert!("column-rule-width",
-        transition_length(&s.column_rule_width),
+        transition_length(&s.layout.column_rule_width),
     );
     insert!("column-rule-style",
-        transition_border_style(s.column_rule_style),
+        transition_border_style(s.layout.column_rule_style),
     );
     insert!("column-rule-color",
-        color_to_rgba(s.column_rule_color),
+        color_to_rgba(s.layout.column_rule_color),
     );
     insert!("letter-spacing",
-        transition_length(&s.letter_spacing),
+        transition_length(&s.font.letter_spacing),
     );
-    insert!("word-spacing", transition_length(&s.word_spacing));
-    insert!("text-indent", transition_length(&s.text_indent));
-    insert!("gap", transition_length(&s.gap));
-    insert!("row-gap", transition_length(&s.row_gap));
-    insert!("column-gap", transition_length(&s.column_gap));
-    insert!("flex-basis", transition_length(&s.flex_basis));
+    insert!("word-spacing", transition_length(&s.font.word_spacing));
+    insert!("line-height", transition_line_height(&s.font.line_height, s.font_size_px(16.0, 16.0)));
+    insert!("text-indent", transition_length(&s.text.text_indent));
+    insert!("gap", transition_length(&s.layout.gap));
+    insert!("row-gap", transition_length(&s.layout.row_gap));
+    insert!("column-gap", transition_length(&s.layout.column_gap));
+    insert!("flex-basis", transition_length(&s.layout.flex_basis));
+    // Integer, number and length-or-keyword longhands serialize only on
+    // request, so `transition: all` snapshots stay as cheap as before.
+    let mut on_request = |property: &str, value: &dyn Fn() -> String| {
+        if requested(property) { insert_requested!(property, value()); }
+    };
+    on_request("z-index", &|| if s.box_.z_index_is_auto { "auto".into() } else { s.box_.z_index.to_string() });
+    on_request("order", &|| s.layout.order.to_string());
+    on_request("flex-grow", &|| format_css_number(s.layout.flex_grow));
+    on_request("flex-shrink", &|| format_css_number(s.layout.flex_shrink));
+    on_request("column-count", &|| s.layout.column_count.map_or_else(|| "auto".into(), |count| count.to_string()));
+    on_request("column-width", &|| transition_length(&s.layout.column_width));
+    on_request("column-height", &|| transition_length(&s.layout.column_height));
+    on_request("font-stretch", &|| format!("{}%", format_css_number(s.font.font_stretch)));
+    on_request("text-underline-offset", &|| transition_length(&s.text.text_underline_offset));
+    on_request("text-emphasis-color", &|| match s.text.text_emphasis_color {
+        None if SYMBOLIC_PAINT => "currentcolor".to_owned(),
+        color => color_to_rgba(color.unwrap_or(s.text.color)),
+    });
+    on_request("shape-margin", &|| transition_length(&s.shape_margin));
+    // css-rhythm-1 §2.1: by computed value type (`none` flips discretely).
+    on_request("block-step-size", &|| s.rare().block_step_size.as_ref()
+        .map_or_else(|| "none".into(), |length| transition_length(length)));
+    on_request("tab-size", &|| match &s.text.tab_size {
+        crate::types::TabSize::Number(number) => format_css_number(*number),
+        crate::types::TabSize::Length(length) => transition_length(length),
+    });
+    on_request("vertical-align", &|| {
+        crate::dom::computed_style::serialize_vertical_align(&s.box_.vertical_align, &transition_length)
+    });
+    on_request("object-position", &|| format!("{} {}",
+        transition_length(&s.box_.object_position_x), transition_length(&s.box_.object_position_y)));
+    on_request("background-size", &|| background_layer_list(s, &[0], |layer| {
+        let (size, w, h) = match layer {
+            Some(layer) => (layer.size, &layer.size_w, &layer.size_h),
+            None => (s.background.background_size, &s.background.background_size_w, &s.background.background_size_h),
+        };
+        match size {
+            crate::types::BackgroundSize::Auto => "auto auto".into(),
+            crate::types::BackgroundSize::Cover => "cover".into(),
+            crate::types::BackgroundSize::Contain => "contain".into(),
+            crate::types::BackgroundSize::Explicit => format!("{} {}", transition_length(w), transition_length(h)),
+        }
+    }));
+    on_request("scrollbar-color", &|| match (s.scrollbar_thumb_color, s.scrollbar_track_color) {
+        (Some(thumb), Some(track)) => format!("{} {}", color_to_rgba(thumb), color_to_rgba(track)),
+        _ => "auto".into(),
+    });
     if requested("border-spacing") {
         insert_requested!("border-spacing", format!("{} {}",
             transition_length(&s.border_spacing_h), transition_length(&s.border_spacing_v)));
@@ -328,6 +507,12 @@ fn extract_style_properties<const INCLUDE_COMMON: bool, const SYMBOLIC_PAINT: bo
             insert_requested!(property, value);
         }
     }
+    for &property in DISCRETE_KEYWORD_LONGHANDS {
+        if !requested(property) { continue; }
+        if let Some(value) = discrete_keyword_value(s, property) {
+            insert_requested!(property, value);
+        }
+    }
     // Unlike common snapshots, paint payloads/defaults are serialized only on
     // demand. Reading a computed initial value never selects its paint source.
     for &property in FILL_STROKE_ANIMATION_LONGHANDS {
@@ -335,7 +520,7 @@ fn extract_style_properties<const INCLUDE_COMMON: bool, const SYMBOLIC_PAINT: bo
         let id = crate::css::properties::resolve(property);
         if let Some(value) = crate::css::fill_stroke::value(s, id) {
             insert_requested!(property, crate::css::fill_stroke::serialize(value.as_ref(),
-                if SYMBOLIC_PAINT { None } else { Some(s.color) }, &transition_length, None));
+                if SYMBOLIC_PAINT { None } else { Some(s.text.color) }, &transition_length, None));
         }
     }
     m
@@ -344,6 +529,32 @@ fn extract_style_properties<const INCLUDE_COMMON: bool, const SYMBOLIC_PAINT: bo
 #[cfg(test)]
 mod animation_style_extraction_tests {
     use super::*;
+
+    #[test]
+    fn whitespace_snapshots_keep_all_three_independent_axes() {
+        let mut style = ComputedStyle::default();
+        apply_property(&mut style, "white-space", "break-spaces nowrap");
+        apply_property(&mut style, "text-wrap-style", "balance");
+        let requested = |property: &str| matches!(property,
+            "white-space-collapse" | "text-wrap-mode" | "text-wrap-style");
+        let expected: HashMap<String, String> = [
+            ("white-space-collapse", "break-spaces"),
+            ("text-wrap-mode", "nowrap"), ("text-wrap-style", "balance"),
+        ].into_iter().map(|(k, v)| (k.into(), v.into())).collect();
+        assert_eq!(extract_animation_style_for(&style, requested), expected);
+        let transition = extract_transitionable_style_for(&style, requested);
+        for (property, value) in &expected {
+            assert_eq!(transition.get(property), Some(value));
+            assert!(transition_values_are_discrete(property, value, "auto"));
+        }
+        assert!(!transition.contains_key("white-space"));
+        assert!(!transition.contains_key("text-wrap"));
+        apply_property(&mut style, "text-wrap-mode", "wrap");
+        let next = extract_keyframe_style_for(&style, requested);
+        assert_eq!(next["white-space-collapse"], "break-spaces");
+        assert_eq!(next["text-wrap-mode"], "wrap");
+        assert_eq!(next["text-wrap-style"], "balance");
+    }
 
     #[test]
     fn decoration_animation_keeps_font_keyword_identity_and_discrete_endpoints() {
@@ -388,14 +599,15 @@ mod animation_style_extraction_tests {
         ] { apply_property(&mut style, property, value); }
         style.svg_fill = Some(Color::rgb(10, 20, 30));
         style.svg_stroke = Some(Color::rgb(40, 50, 60));
-        style.caret_color = Some(Color::rgb(70, 80, 90));
-        style.text_decoration_color = Some(Color::rgb(100, 110, 120));
-        style.box_shadow = vec![BoxShadow {
+        style.text.caret_color = Some(Color::rgb(70, 80, 90));
+        style.box_.text_decoration_color = Some(Color::rgb(100, 110, 120));
+        style.effects.box_shadow = vec![BoxShadow {
             offset_x: -1.25, offset_y: 2.5, blur: 3.75, spread: -0.5,
-            color: Color::rgb(130, 140, 150), inset: true,
+            color: Color::rgb(130, 140, 150), inset: true, current_color: false,
         }];
         style.text_shadow = std::sync::Arc::from([TextShadow {
             offset_x: -2.25, offset_y: 1.5, blur: 4.0, color: Color::rgb(160, 170, 180),
+            current_color: false,
         }]);
         style
     }
@@ -411,14 +623,14 @@ mod animation_style_extraction_tests {
     #[test]
     fn animation_style_extraction_filtered_matches_full_values_and_mutations() {
         let mut mutated = complex_style();
-        mutated.opacity = 0.8;
-        mutated.width = CssLength::Cqw(9.0);
-        mutated.background_position_x = CssLength::Vw(3.0);
+        mutated.effects.opacity = 0.8;
+        mutated.box_.width = CssLength::Cqw(9.0);
+        mutated.background.background_position_x = CssLength::Vw(3.0);
         mutated.svg_fill = None;
         mutated.svg_stroke = None;
-        mutated.caret_color = None;
-        mutated.text_decoration_color = None;
-        mutated.box_shadow.clear();
+        mutated.text.caret_color = None;
+        mutated.box_.text_decoration_color = None;
+        mutated.effects.box_shadow.clear();
         mutated.text_shadow = std::sync::Arc::from([]);
         mutated.rare_mut().transform_origin = None;
         mutated.rare_mut().perspective_origin = None;
@@ -453,6 +665,10 @@ mod animation_style_extraction_tests {
             property == "white-space"
         });
         let mut keywords = vec!["transform-origin", "perspective-origin"];
+        keywords.extend_from_slice(&["z-index", "order", "flex-grow", "flex-shrink", "column-count",
+            "column-width", "column-height", "font-stretch", "text-underline-offset", "text-emphasis-color",
+            "shape-margin", "block-step-size", "tab-size", "vertical-align", "object-position", "background-size",
+            "scrollbar-color"]);
         keywords.push("border-spacing");
         keywords.extend_from_slice(crate::css::scroll_spacing::ANIMATION_LONGHANDS);
         keywords.extend_from_slice(&[
@@ -460,6 +676,7 @@ mod animation_style_extraction_tests {
             "grid-auto-rows", "grid-auto-columns",
         ]);
         keywords.extend_from_slice(crate::dom::computed_style::DISCRETE_STYLE_PROPERTIES);
+        keywords.extend_from_slice(DISCRETE_KEYWORD_LONGHANDS);
         keywords.extend_from_slice(FILL_STROKE_ANIMATION_LONGHANDS);
         assert_eq!(*calls.borrow(), keywords.iter().map(|p| p.to_string()).collect::<Vec<_>>());
         let expected = full.into_iter().filter(|(property, _)|
@@ -506,7 +723,7 @@ mod text_stroke_animation_tests {
         assert!(extract_animation_style_for(&style, |_| false).is_empty());
         assert_eq!(STYLE_PROPERTIES_SERIALIZED.with(std::cell::Cell::get), 0);
         assert!(style.rare.is_none());
-        style.color = Color::rgb(255, 0, 0);
+        style.text.color = Color::rgb(255, 0, 0);
         style.svg_fill = Some(Color::rgb(0, 128, 0));
         style.rare_mut().text_stroke_width = CssLength::Px(2.0);
         style.rare_mut().text_stroke_color = Some(Color::rgb(0, 0, 255));
@@ -516,7 +733,7 @@ mod text_stroke_animation_tests {
         assert_eq!(STYLE_PROPERTIES_SERIALIZED.with(std::cell::Cell::get), 3);
         assert_eq!(snapshot["-webkit-text-stroke-width"], "2px");
         assert_eq!(crate::css::parse_color(&snapshot["-webkit-text-stroke-color"]), Some(Color::rgb(0, 0, 255)));
-        assert_eq!(crate::css::parse_color(&snapshot["-webkit-text-fill-color"]), Some(style.color));
+        assert_eq!(crate::css::parse_color(&snapshot["-webkit-text-fill-color"]), Some(style.text.color));
         let snapshot = extract_animation_style_for(&style, |property| property == "fill" || property == "-webkit-text-fill-color");
         assert_ne!(snapshot["fill"], snapshot["-webkit-text-fill-color"]);
     }
@@ -547,48 +764,8 @@ mod text_stroke_animation_tests {
     }
 }
 
-fn transition_display(display: Display) -> String {
-    match display {
-        Display::None => "none",
-        Display::Block => "block",
-        Display::Inline => "inline",
-        Display::InlineBlock => "inline-block",
-        Display::Flex => "flex",
-        Display::InlineFlex => "inline-flex",
-        Display::Grid => "grid",
-        Display::InlineGrid => "inline-grid",
-        Display::Table => "table",
-        Display::TableRow => "table-row",
-        Display::TableCell | Display::TableHeaderCell => "table-cell",
-        Display::TableRowGroup => "table-row-group",
-        Display::TableHeaderGroup => "table-header-group",
-        Display::TableFooterGroup => "table-footer-group",
-        Display::TableColumnGroup => "table-column-group",
-        Display::TableColumn => "table-column",
-        Display::TableCaption => "table-caption",
-        Display::ListItem => "list-item",
-        Display::Ruby => "ruby",
-        Display::RubyText => "ruby-text",
-        Display::FlowRoot => "flow-root",
-        Display::Contents => "contents",
-    }
-    .to_string()
-}
-
 fn transition_pointer_events(pointer_events: PointerEvents) -> String {
-    match pointer_events {
-        PointerEvents::Auto => "auto",
-        PointerEvents::None => "none",
-        PointerEvents::VisiblePainted => "visiblePainted",
-        PointerEvents::VisibleFill => "visibleFill",
-        PointerEvents::VisibleStroke => "visibleStroke",
-        PointerEvents::Visible => "visible",
-        PointerEvents::Painted => "painted",
-        PointerEvents::Fill => "fill",
-        PointerEvents::Stroke => "stroke",
-        PointerEvents::All => "all",
-    }
-    .to_string()
+    pointer_events.css_keyword().to_owned()
 }
 
 fn transition_cursor(cursor: CSSCursor) -> String {
@@ -653,6 +830,19 @@ pub(crate) fn scroll_spacing_style_value(style: &ComputedStyle, property: &str) 
     crate::css::scroll_spacing::animation_value(style, property).map(transition_length)
 }
 
+/// `normal` is stored as `auto` and a number as `em`; a bare number
+/// re-applies to the same value and interpolates as a `<number>`. A length or
+/// percentage computes to an absolute length (CSS 2 §10.8.1), so `em`/`%`
+/// forms sample as px of the element's font size.
+fn transition_line_height(v: &CssLength, font_px: f32) -> String {
+    match v {
+        CssLength::Auto => "normal".to_string(),
+        CssLength::Em(n) => format!("{n}"),
+        other => other.inherited_line_height(font_px)
+            .map_or_else(|| transition_length(other), |absolute| transition_length(&absolute)),
+    }
+}
+
 fn transition_length(v: &CssLength) -> String {
     match v {
         CssLength::Px(n) => format!("{n}px"),
@@ -679,7 +869,9 @@ fn transition_length(v: &CssLength) -> String {
         CssLength::MaxContent => "max-content".to_string(),
         CssLength::FitContent => "fit-content".to_string(),
         CssLength::Stretch => "stretch".to_string(),
+        CssLength::Anchor(anchor) => anchor.source().to_owned(),
         CssLength::FitContentArg(_)
+        | CssLength::CalcSize(_)
         | CssLength::Calc(_)
         | CssLength::CalcExpr(_)
         | CssLength::Min(_)
@@ -794,6 +986,18 @@ pub(crate) fn interpolate_keyframe_stops_with_context(
     default_easing: &EasingFn,
     context: &TransformSampleContext,
 ) -> Vec<(String, String)> {
+    interpolate_keyframe_stops_by(stops, t, default_easing, &|property, from, to, eased|
+        interpolate_property_value_with_context(property, from, to, eased, context))
+}
+
+/// [`interpolate_keyframe_stops_with_context`] with the per-pair sampler
+/// supplied: `interpolate(property, from, to, eased progress)`.
+pub(crate) fn interpolate_keyframe_stops_by(
+    stops: &[KeyframeStop],
+    t: f32,
+    default_easing: &EasingFn,
+    interpolate: &dyn Fn(&str, &str, &str, f32) -> String,
+) -> Vec<(String, String)> {
     let mut properties = Vec::new();
     for stop in stops {
         for (name, _) in &stop.properties {
@@ -811,6 +1015,10 @@ pub(crate) fn interpolate_keyframe_stops_with_context(
                     .find(|(name, _)| name == property)
                     .map(|(_, value)| (stop, value))
             });
+            if !t.is_nan() && !(0.0..=1.0).contains(&t) {
+                return extrapolated_keyframe_value(property, track.collect(), t, default_easing, interpolate)
+                    .map(|value| (property.to_owned(), value));
+            }
             let mut from = track.next()?;
             if t < from.0.offset {
                 return Some((property.to_owned(), from.1.clone()));
@@ -823,18 +1031,92 @@ pub(crate) fn interpolate_keyframe_stops_with_context(
                         from.0.timing_fn.as_ref().unwrap_or(default_easing),
                         progress,
                     );
-                    return Some((
-                        property.to_owned(),
-                        interpolate_property_value_with_context(
-                            property, from.1, to.1, eased, context,
-                        ),
-                    ));
+                    return Some((property.to_owned(), interpolate(property, from.1, to.1, eased)));
                 }
                 from = to;
             }
             Some((property.to_owned(), from.1.clone()))
         })
         .collect()
+}
+
+/// Web Animations 1 §5.4.4 for an iteration progress outside [0, 1] (an
+/// overshooting effect easing): a property with several keyframes at the
+/// end it overshoots keeps that end's first (below 0) or last (above 1)
+/// value; otherwise the interval starts at the last keyframe whose offset is
+/// at most the progress and below 1 (the first keyframe below 0), and the
+/// value extrapolates through it and the next keyframe.
+fn extrapolated_keyframe_value(
+    property: &str,
+    track: Vec<(&KeyframeStop, &String)>,
+    t: f32,
+    default_easing: &EasingFn,
+    interpolate: &dyn Fn(&str, &str, &str, f32) -> String,
+) -> Option<String> {
+    let (first, last) = (*track.first()?, *track.last()?);
+    if t < 0.0 && track.iter().filter(|(stop, _)| stop.offset == 0.0).count() > 1 {
+        return Some(first.1.clone());
+    }
+    if t > 1.0 && track.iter().filter(|(stop, _)| stop.offset == 1.0).count() > 1 {
+        return Some(last.1.clone());
+    }
+    let start = track.iter().rposition(|(stop, _)| stop.offset <= t && stop.offset < 1.0).unwrap_or(0);
+    let (Some(from), Some(to)) = (track.get(start), track.get(start + 1)) else {
+        return Some(track[start].1.clone());
+    };
+    if to.0.offset <= from.0.offset {
+        return Some(if t < 0.0 { first.1.clone() } else { last.1.clone() });
+    }
+    let progress = (t - from.0.offset) / (to.0.offset - from.0.offset);
+    let eased = apply_easing(from.0.timing_fn.as_ref().unwrap_or(default_easing), progress);
+    Some(interpolate(property, from.1, to.1, eased))
+}
+
+#[cfg(test)]
+mod keyframe_extrapolation_tests {
+    use super::*;
+
+    fn stop(offset: f32, value: &str) -> KeyframeStop {
+        KeyframeStop { offset, properties: vec![("opacity".into(), value.into())], timing_fn: None, composition: None }
+    }
+
+    /// Web Animations 1 §5.4.4: a transformed progress outside [0, 1]
+    /// (an overshooting effect easing) extrapolates the first or last
+    /// interval; duplicated end keyframes hold that end's value.
+    #[test]
+    fn progress_outside_the_unit_interval_extrapolates_the_end_intervals() {
+        let sample = |stops: &[KeyframeStop], t: f32| interpolate_keyframe_stops(stops, t)[0].1.clone();
+        let stops = [stop(0.0, "0.2"), stop(0.5, "0.4"), stop(1.0, "0.6")];
+        assert_eq!(sample(&stops, 1.25), "0.7");
+        assert_eq!(sample(&stops, -0.25), "0.1");
+        assert_eq!(sample(&stops, 1.0), "0.6");
+        let doubled = [stop(0.0, "0.2"), stop(1.0, "0.6"), stop(1.0, "0.9")];
+        assert_eq!(sample(&doubled, 1.5), "0.9");
+        let mut eased = [stop(0.0, "0"), stop(1.0, "1")];
+        eased[0].timing_fn = Some(EasingFn::Ease);
+        assert_eq!(sample(&eased, 1.5), "1", "ease is flat past its end");
+    }
+}
+
+/// Snap sampled border, outline and column-rule widths to whole device
+/// pixels as computed line widths (css-values-4 §5.1.1). Only absolute `px`
+/// samples change; other units keep resolving in layout.
+pub(crate) fn snap_line_width_samples(properties: &mut [(String, String)], device_pixel_ratio: f32) {
+    for (name, value) in properties.iter_mut() {
+        let line_width = matches!(name.as_str(), "outline-width" | "column-rule-width" | "border-width")
+            || name.starts_with("border-") && name.ends_with("-width") && !name.starts_with("border-image");
+        if !line_width || !value.contains("px") { continue; }
+        let mut changed = false;
+        let snapped = crate::css::syntax::split_component_values(value).into_iter().map(|token| match crate::css::parse_length_checked(token) {
+            Some(CssLength::Px(px)) if px.is_finite() => {
+                let snapped = crate::css::apply::snap_as_line_width(px.max(0.0), device_pixel_ratio);
+                if snapped != px { changed = true; }
+                format!("{}px", format_css_number(snapped))
+            }
+            _ => token.to_owned(),
+        }).collect::<Vec<_>>().join(" ");
+        if changed { *value = snapped; }
+    }
 }
 
 /// Interpolate a named CSS property between two value strings.
@@ -1045,7 +1327,7 @@ mod origin_sample_tests {
             let sample = interpolate_property_value_with_context("transform",
                 "translateX(10vi)", "rotate(0deg)", 0.5, &ctx);
             let mut style = ComputedStyle::default();
-            style.css_transform = crate::css::parse_css_transform_checked(&sample).unwrap();
+            style.effects.css_transform = crate::css::parse_css_transform_checked(&sample).unwrap();
             let matrix = crate::renderer::display_list_builder::compute_transform_matrix_raw(
                 &style, ctx.reference_w, ctx.reference_h, &ctx.lengths);
             assert!((matrix[4] - x).abs() < 0.00001, "{sample}: {} != {x}", matrix[4]);
@@ -1063,6 +1345,51 @@ mod origin_sample_tests {
     }
 }
 
+/// css-ui-4 §6.2.1 two-value `caret-color` (`[auto | <color>]{1,2}`)
+/// animates by computed value: component-wise, with an omitted second
+/// component meaning `auto`. Colours interpolate as single `caret-color`
+/// values do; `auto` against a colour has no interpolation (WPT
+/// `caret-color-interpolation`: `auto` to `green` is discrete), which makes
+/// the whole value discrete. `None` leaves one-value pairs to the colour path.
+fn interpolate_two_value_caret_color(from: &str, to: &str, t: f32, context: &TransformSampleContext)
+    -> Option<String>
+{
+    let split = crate::css::property_defs::split_top_level_whitespace;
+    let (a, b) = (split(from.trim()), split(to.trim()));
+    if (a.len() < 2 && b.len() < 2) || a.len() > 2 || b.len() > 2 {
+        return None;
+    }
+    fn component<'a>(value: &[&'a str], index: usize) -> &'a str {
+        value.get(index).copied().unwrap_or("auto")
+    }
+    let mut sample = Vec::with_capacity(2);
+    for index in 0..2 {
+        let (x, y) = (component(&a, index), component(&b, index));
+        match (x.eq_ignore_ascii_case("auto"), y.eq_ignore_ascii_case("auto")) {
+            (true, true) => sample.push("auto".to_owned()),
+            (false, false) => sample.push(interpolate_property_value_with_context("caret-color", x, y, t, context)),
+            _ => return Some(discrete_transition_value("caret-color", from, to, t)),
+        }
+    }
+    // The computed value omits a second `auto`.
+    if sample[1] == "auto" {
+        sample.pop();
+    }
+    Some(sample.join(" "))
+}
+
+/// Whether a two-value `caret-color` pair pits `auto` against a colour in
+/// either component; `None` for one-value pairs.
+fn two_value_caret_color_is_discrete(from: &str, to: &str) -> Option<bool> {
+    let split = crate::css::property_defs::split_top_level_whitespace;
+    let (a, b) = (split(from.trim()), split(to.trim()));
+    if (a.len() < 2 && b.len() < 2) || a.len() > 2 || b.len() > 2 {
+        return None;
+    }
+    let auto = |value: &[&str], index: usize| value.get(index).is_none_or(|v| v.eq_ignore_ascii_case("auto"));
+    Some((0..2).any(|index| auto(&a, index) != auto(&b, index)))
+}
+
 pub(crate) fn interpolate_property_value_with_context(
     prop: &str,
     from: &str,
@@ -1070,7 +1397,32 @@ pub(crate) fn interpolate_property_value_with_context(
     t: f32,
     context: &TransformSampleContext,
 ) -> String {
+    if prop == "caret-color" && let Some(sample) = interpolate_two_value_caret_color(from, to, t, context) {
+        return sample;
+    }
+    if is_calc_size_pair(prop, from, to) {
+        return interpolate_calc_size_value(from, to, t).unwrap_or_else(|| discrete_transition_value(prop, from, to, t));
+    }
+    if BACKGROUND_LIST_PROPERTIES.contains(&prop) && let Some(pairs) = repeatable_list_pairs(from, to) {
+        if pairs.iter().any(|(a, b)| transition_values_are_discrete(prop, a, b)) {
+            return discrete_transition_value(prop, from, to, t);
+        }
+        return pairs.into_iter().map(|(a, b)| interpolate_property_value_with_context(prop, a, b, t, context))
+            .collect::<Vec<_>>().join(", ");
+    }
     if prop == "text-decoration-thickness" && transition_values_are_discrete(prop, from, to) {
+        return discrete_transition_value(prop, from, to, t);
+    }
+    if prop == "path-length" {
+        let from_length = crate::css::svg_props::parse_path_length(from).flatten();
+        let to_length = crate::css::svg_props::parse_path_length(to).flatten();
+        if let (Some(from_length), Some(to_length)) = (from_length, to_length) {
+            let resolve = |length: &CssLength| length.resolve_vp_in(context.lengths.font_px, 0.0,
+                context.lengths.root_font_px, context.lengths.viewport_w, context.lengths.viewport_h,
+                context.viewport_axes).max(0.0);
+            let value = lerp(resolve(&from_length), resolve(&to_length), t).max(0.0);
+            return format!("{}px", format_css_number(value));
+        }
         return discrete_transition_value(prop, from, to, t);
     }
     if prop == "border-spacing" {
@@ -1081,6 +1433,18 @@ pub(crate) fn interpolate_property_value_with_context(
         return interpolate_scroll_spacing_value(prop, from, to, t)
             .unwrap_or_else(|| discrete_transition_value(prop, from, to, t));
     }
+    if prop.starts_with("corner-") && prop.ends_with("-shape")
+        && let (Some(from), Some(to)) = (crate::css::corner_shape::parse_shape(from), crate::css::corner_shape::parse_shape(to))
+    {
+        return crate::css::corner_shape::serialize_shape(super::corner_geometry::interpolate_superellipse(from, to, t));
+    }
+    if let Some(sample) = interpolate_scalar_value(prop, from, to, t) {
+        return sample.unwrap_or_else(|| discrete_transition_value(prop, from, to, t));
+    }
+    // Digits inside `font-feature-settings` or a URL are not components.
+    if DISCRETE_KEYWORD_LONGHANDS.contains(&prop) {
+        return discrete_transition_value(prop, from, to, t);
+    }
     // Compatibility defines stroke width as discrete, unlike stroke/fill colors.
     if crate::css::box_alignment::is_property(crate::css::properties::resolve(prop)) {
         return discrete_transition_value(prop, from, to, t);
@@ -1089,10 +1453,10 @@ pub(crate) fn interpolate_property_value_with_context(
         return interpolate_grid_tracks(prop, from, to, t)
             .unwrap_or_else(|| discrete_transition_value(prop, from, to, t));
     }
-    if matches!(prop, "-webkit-text-stroke-width" | "paint-order") {
+    if matches!(prop, "column-fill" | "-webkit-text-stroke-width" | "paint-order") {
         return discrete_transition_value(prop, from, to, t);
     }
-    if matches!(prop, "-webkit-text-stroke-color" | "-webkit-text-fill-color") {
+    if matches!(prop, "-webkit-text-stroke-color" | "-webkit-text-fill-color" | "text-emphasis-color") {
         use crate::css::fill_stroke::PaintColor;
         let sample = || {
             let parse = |value| crate::css::text_stroke::parse_color(value)
@@ -1100,7 +1464,7 @@ pub(crate) fn interpolate_property_value_with_context(
             let color = paint_color_sample(parse(from)?, parse(to)?, t, context.current_color)?;
             Some(match color {
                 PaintColor::CurrentColor => "currentcolor".to_owned(),
-                PaintColor::Color(color) => color_to_rgba(color),
+                color => color_to_rgba(color.resolve(Color::BLACK)),
             })
         };
         return sample().unwrap_or_else(|| discrete_transition_value(prop, from, to, t));
@@ -1112,6 +1476,13 @@ pub(crate) fn interpolate_property_value_with_context(
         return interpolate_fill_stroke_value(prop, from, to, t, context.current_color)
             .unwrap_or_else(|| discrete_transition_value(prop, from, to, t));
     }
+    if prop == "font-style" {
+        if let (Some(from), Some(to)) = (font_style_oblique_degrees(from), font_style_oblique_degrees(to)) {
+            let angle = (lerp(from, to, t).clamp(-90.0, 90.0) * 1e4).round() / 1e4;
+            return if angle == 0.0 { "normal".into() } else { format!("oblique {}deg", format_css_number(angle)) };
+        }
+        return if t < 0.5 { from } else { to }.to_owned();
+    }
     if prop == "font-weight" {
         if let (Some(from), Some(to)) = (
             crate::css::font::parse_absolute_font_weight_number(from),
@@ -1122,13 +1493,50 @@ pub(crate) fn interpolate_property_value_with_context(
         }
         return if t < 0.5 { from } else { to }.to_owned();
     }
+    if prop == "font-size-adjust" {
+        return crate::css::font_adjust::interpolate_css(from, to, t)
+            .unwrap_or_else(|| if t < 0.5 { from } else { to }.to_owned());
+    }
     if matches!(prop, "transform-origin" | "perspective-origin") {
         return interpolate_origin_sample(prop, from, to, t, context)
             .unwrap_or_else(|| if t < 0.5 { from } else { to }.to_owned());
     }
+    if prop == "rotate" {
+        return interpolate_individual_rotation(from, to, t)
+            .unwrap_or_else(|| if t < 0.5 { from } else { to }.to_owned());
+    }
+    if matches!(prop, "translate" | "scale") {
+        // `none` is the identity value of the same shape (css-transforms-2 §6).
+        return match (individual_transform_sample(prop, from), individual_transform_sample(prop, to)) {
+            (Some(a), Some(b)) => {
+                // A zero component takes the other side's unit, so
+                // `50%` -> `none` stays a percentage.
+                let (a, b): (Vec<_>, Vec<_>) = a.split(' ').zip(b.split(' ')).map(|(x, y)| {
+                    let single = |v: &str| crate::css::numeric_components(v).into_iter().next()
+                        .filter(|n| n.range == (0..v.len())).map(|n| (n.value, n.unit.into_owned()));
+                    let zero = |v: &str| single(v).is_some_and(|(value, _)| value == 0.0);
+                    let unit = |v: &str| single(v).map(|(_, unit)| unit).unwrap_or_default();
+                    if zero(x) && !zero(y) { (format!("0{}", unit(y)), y.to_owned()) }
+                    else if zero(y) && !zero(x) { (x.to_owned(), format!("0{}", unit(x))) }
+                    else { (x.to_owned(), y.to_owned()) }
+                }).unzip();
+                interpolate_numeric(&a.join(" "), &b.join(" "), t)
+            }
+            _ => if t < 0.5 { from } else { to }.to_owned(),
+        };
+    }
     if prop == "transform" {
         return interpolate_transform_list(from, to, t, context)
             .unwrap_or_else(|| if t < 0.5 { from } else { to }.to_owned());
+    }
+    // css-shapes-1 §basic-shape-interpolation, shared by `shape-outside`.
+    if matches!(prop, "clip-path" | "shape-outside") {
+        let lengths = crate::css::clip_path_value::Lengths {
+            font_px: context.lengths.font_px, root_font_px: context.lengths.root_font_px,
+            viewport: Some((context.lengths.viewport_w, context.lengths.viewport_h)),
+        };
+        return crate::css::clip_path_value::interpolate(from, to, t, lengths)
+            .unwrap_or_else(|| discrete_transition_value(prop, from, to, t));
     }
     if matches!(prop, "box-shadow" | "text-shadow") {
         return crate::css::shadow::interpolate_shadow_css(from, to, prop == "box-shadow", t)
@@ -1161,7 +1569,145 @@ pub(crate) fn interpolate_property_value_with_context(
     interpolate_value(from, to, t)
 }
 
-fn transform_functions(value: &str) -> Option<Vec<(String, Vec<String>)>> {
+fn individual_transform_value(transform: &CssTransform) -> String {
+    match transform.ops.as_slice() {
+        [TransformOp::Translate(x, y), TransformOp::TranslateZ(z)] =>
+            format!("{} {} {}", transition_length(x), transition_length(y), transition_length(z)),
+        [TransformOp::Translate(x, y), ..] => format!("{} {}", transition_length(x), transition_length(y)),
+        [TransformOp::Rotate(angle), ..] => format!("{}deg", format_css_number(*angle)),
+        [TransformOp::Rotate3d(x, y, z, angle), ..] => format!("{} {} {} {}deg",
+            format_css_number(*x), format_css_number(*y), format_css_number(*z), format_css_number(*angle)),
+        [TransformOp::Scale(x, y), TransformOp::Matrix3d(m)] =>
+            format!("{} {} {}", format_css_number(*x), format_css_number(*y), format_css_number(m[10])),
+        [TransformOp::Scale(x, y), ..] => format!("{} {}", format_css_number(*x), format_css_number(*y)),
+        _ => "none".to_owned(),
+    }
+}
+
+/// An individual transform value with every component spelled out (`none`
+/// as the identity), so two samples share one component structure:
+/// `translate` as three lengths, `scale` as three factors (css-transforms-2
+/// §6: a missing z is `0px` or `1`). `rotate` goes through
+/// `individual_rotation` instead.
+pub(crate) fn individual_transform_sample(prop: &str, value: &str) -> Option<String> {
+    let parsed = match prop {
+        "translate" => crate::css::parse_individual_translate(value),
+        "rotate" => crate::css::parse_individual_rotate(value),
+        _ => crate::css::parse_individual_scale(value),
+    }?;
+    if parsed.ops.is_empty() {
+        return Some(match prop { "translate" => "0px 0px 0px", "rotate" => "0deg", _ => "1 1 1" }.to_owned());
+    }
+    if prop == "translate" {
+        // Keep authored units: percentages resolve against the reference box.
+        let parts = crate::css::syntax::split_component_values(value.trim());
+        return Some(format!("{} {} {}", parts[0], parts.get(1).copied().unwrap_or("0px"),
+            parts.get(2).copied().unwrap_or("0px")));
+    }
+    let value = individual_transform_value(&parsed);
+    if prop == "scale" && value.split(' ').count() == 2 {
+        return Some(format!("{value} 1"));
+    }
+    Some(value)
+}
+
+/// css-transforms-2 §6.2: a `rotate` value as a unit axis and an angle in
+/// degrees; `Some(None)` is `none`. A zero axis is a zero rotation.
+fn individual_rotation(value: &str) -> Option<Option<([f64; 3], f64)>> {
+    let parsed = crate::css::parse_individual_rotate(value)?;
+    Some(match parsed.ops.first() {
+        None => None,
+        Some(TransformOp::Rotate(angle)) => Some(([0.0, 0.0, 1.0], f64::from(*angle))),
+        Some(TransformOp::Rotate3d(x, y, z, angle)) => {
+            let [x, y, z] = [f64::from(*x), f64::from(*y), f64::from(*z)];
+            let length = (x * x + y * y + z * z).sqrt();
+            if length == 0.0 || !length.is_finite() { Some(([0.0, 0.0, 1.0], 0.0)) }
+            else { Some(([x / length, y / length, z / length], f64::from(*angle))) }
+        }
+        Some(_) => return None,
+    })
+}
+
+fn serialize_rotation(axis: [f64; 3], degrees: f64) -> String {
+    let angle = format_css_number(degrees as f32);
+    if axis[0].abs() < 1e-9 && axis[1].abs() < 1e-9 {
+        return if axis[2] < 0.0 { format!("{}deg", format_css_number(-degrees as f32)) } else { format!("{angle}deg") };
+    }
+    format!("{} {} {} {angle}deg", format_css_number(axis[0] as f32),
+        format_css_number(axis[1] as f32), format_css_number(axis[2] as f32))
+}
+
+fn rotation_quaternion(axis: [f64; 3], degrees: f64) -> [f64; 4] {
+    let (sin, cos) = (degrees.to_radians() / 2.0).sin_cos();
+    [axis[0] * sin, axis[1] * sin, axis[2] * sin, cos]
+}
+
+fn quaternion_rotation(q: [f64; 4]) -> String {
+    let w = q[3].clamp(-1.0, 1.0);
+    let sin = (1.0 - w * w).max(0.0).sqrt();
+    if sin < 1e-9 {
+        return "0deg".to_owned();
+    }
+    serialize_rotation([q[0] / sin, q[1] / sin, q[2] / sin], 2.0 * w.acos().to_degrees())
+}
+
+fn same_rotation_axis(a: [f64; 3], b: [f64; 3]) -> bool {
+    a.iter().zip(&b).all(|(x, y)| (x - y).abs() < 1e-6)
+}
+
+/// css-transforms-2 §6 "Interpolation of `rotate`": `none` takes the other
+/// side's axis; equal axes interpolate the angle; others slerp quaternions
+/// (§"Interpolation of Quaternions").
+fn interpolate_individual_rotation(from: &str, to: &str, t: f32) -> Option<String> {
+    let (a, b) = (individual_rotation(from)?, individual_rotation(to)?);
+    let t = f64::from(t);
+    let (a, b) = match (a, b) {
+        (None, None) => return Some("0deg".to_owned()),
+        (None, Some((axis, angle))) => ((axis, 0.0), (axis, angle)),
+        (Some((axis, angle)), None) => ((axis, angle), (axis, 0.0)),
+        (Some(a), Some(b)) => (a, b),
+    };
+    if same_rotation_axis(a.0, b.0) || (a.1 == 0.0 && b.1 == 0.0) {
+        return Some(serialize_rotation(a.0, a.1 + (b.1 - a.1) * t));
+    }
+    if a.1 == 0.0 { return Some(serialize_rotation(b.0, b.1 * t)); }
+    if b.1 == 0.0 { return Some(serialize_rotation(a.0, a.1 * (1.0 - t))); }
+    let (qa, qb) = (rotation_quaternion(a.0, a.1), rotation_quaternion(b.0, b.1));
+    let product = (0..4).map(|i| qa[i] * qb[i]).sum::<f64>().clamp(-1.0, 1.0);
+    let q = if product >= 1.0 - 1e-12 { qa } else {
+        let theta = product.acos();
+        let weight = (t * theta).sin() / (1.0 - product * product).sqrt();
+        std::array::from_fn(|i| qa[i] * ((t * theta).cos() - product * weight) + qb[i] * weight)
+    };
+    Some(quaternion_rotation(q))
+}
+
+/// css-transforms-2 §6 addition and accumulation of `rotate`: equal axes add
+/// their angles; others compose (base first) as quaternions.
+pub(crate) fn add_individual_rotation(base: &str, effect: &str) -> Option<String> {
+    let (a, b) = (individual_rotation(base)?, individual_rotation(effect)?);
+    let (a, b) = match (a, b) {
+        (None, None) => return Some("0deg".to_owned()),
+        (None, Some(b)) => return Some(serialize_rotation(b.0, b.1)),
+        (Some(a), None) => return Some(serialize_rotation(a.0, a.1)),
+        (Some(a), Some(b)) => (a, b),
+    };
+    if same_rotation_axis(a.0, b.0) || b.1 == 0.0 {
+        return Some(serialize_rotation(a.0, a.1 + b.1));
+    }
+    if a.1 == 0.0 { return Some(serialize_rotation(b.0, b.1)); }
+    let (p, q) = (rotation_quaternion(a.0, a.1), rotation_quaternion(b.0, b.1));
+    // Hamilton product p·q: q applies to a point first, as in R_base·R_effect.
+    let product = [
+        p[3] * q[0] + p[0] * q[3] + p[1] * q[2] - p[2] * q[1],
+        p[3] * q[1] - p[0] * q[2] + p[1] * q[3] + p[2] * q[0],
+        p[3] * q[2] + p[0] * q[1] - p[1] * q[0] + p[2] * q[3],
+        p[3] * q[3] - p[0] * q[0] - p[1] * q[1] - p[2] * q[2],
+    ];
+    Some(quaternion_rotation(product))
+}
+
+pub(crate) fn transform_functions(value: &str) -> Option<Vec<(String, Vec<String>)>> {
     // Computed initial transforms are also represented by an empty string.
     if value.trim().is_empty() {
         return Some(Vec::new());
@@ -1175,22 +1721,31 @@ fn transform_functions(value: &str) -> Option<Vec<(String, Vec<String>)>> {
     while !rest.is_empty() {
         let start = rest.find('(')?;
         let name = rest[..start].trim();
-        // The renderer projects 3D syntax to 2D. Do not present that projection
-        // as conforming 3D interpolation: retain the discrete fallback instead.
+        // css-transforms-2 §16 interpolates the 3D functions too (see
+        // `interpolate_transform_list`); unknown names stay discrete.
         if !matches!(
             name.to_ascii_lowercase().as_str(),
             "translate"
                 | "translatex"
                 | "translatey"
+                | "translatez"
+                | "translate3d"
                 | "scale"
                 | "scalex"
                 | "scaley"
+                | "scalez"
+                | "scale3d"
                 | "rotate"
+                | "rotatex"
+                | "rotatey"
                 | "rotatez"
+                | "rotate3d"
                 | "skew"
                 | "skewx"
                 | "skewy"
                 | "matrix"
+                | "matrix3d"
+                | "perspective"
         ) {
             return None;
         }
@@ -1216,7 +1771,7 @@ fn transform_functions(value: &str) -> Option<Vec<(String, Vec<String>)>> {
     Some(result)
 }
 
-fn canonical_transform(name: &str, args: &[String]) -> Option<(String, Vec<String>)> {
+pub(crate) fn canonical_transform(name: &str, args: &[String]) -> Option<(String, Vec<String>)> {
     crate::css::parse_css_transform_checked(&format!("{name}({})", args.join(", ")))?;
     let first = args.first()?.clone();
     let lower = name.to_ascii_lowercase();
@@ -1238,8 +1793,251 @@ fn canonical_transform(name: &str, args: &[String]) -> Option<(String, Vec<Strin
         "rotate" | "rotatez" => ("rotate".into(), args.to_vec()),
         "skew" => (lower, vec![first, args.get(1).cloned().unwrap_or(zero)]),
         "skewx" | "skewy" => (lower, args.to_vec()),
+        // css-transforms-2 §16: the 3D primitives.
+        "translatez" => ("translate3d".into(), vec!["0px".into(), "0px".into(), first]),
+        "translate3d" if args.len() == 3 => (lower, args.to_vec()),
+        "scalez" => ("scale3d".into(), vec![one.clone(), one, first]),
+        "scale3d" if args.len() == 3 => (lower, args.to_vec()),
+        "rotatex" => ("rotate3d".into(), vec![one, zero.clone(), zero, first]),
+        "rotatey" => ("rotate3d".into(), vec![zero.clone(), one, zero, first]),
+        "rotate3d" if args.len() == 4 => (lower, args.to_vec()),
+        "perspective" => (lower, vec![first]),
         _ => return None,
     })
+}
+
+/// css-transforms-2 §16: a 2D primitive meeting its 3D form converts to it.
+fn promote_transform_primitive(primitive: &(String, Vec<String>), other: &str) -> Option<(String, Vec<String>)> {
+    let args = &primitive.1;
+    Some(match (primitive.0.as_str(), other) {
+        ("translate", "translate3d") => (other.into(), vec![args[0].clone(), args[1].clone(), "0px".into()]),
+        ("scale", "scale3d") => (other.into(), vec![args[0].clone(), args[1].clone(), "1".into()]),
+        ("rotate", "rotate3d") => (other.into(), vec!["0".into(), "0".into(), "1".into(), args.first()?.clone()]),
+        _ => return None,
+    })
+}
+
+/// A `rotate3d()` primitive as its unit axis and angle in degrees.
+fn rotate3d_axis_angle(args: &[String]) -> Option<([f64; 3], f64)> {
+    let number = |value: &String| value.trim().parse::<f64>().ok().filter(|value| value.is_finite());
+    let [x, y, z] = [number(&args[0])?, number(&args[1])?, number(&args[2])?];
+    let angle = crate::css::calc::parse_math_angle_deg(&format!("calc({})", args[3]))
+        .or_else(|| (args[3].trim() == "0").then_some(0.0))?;
+    let length = (x * x + y * y + z * z).sqrt();
+    let axis = if length > 0.0 { [x / length, y / length, z / length] } else { [0.0, 0.0, 1.0] };
+    Some((axis, f64::from(angle)))
+}
+
+/// css-transforms-2 §16: `perspective()` interpolates its reciprocal depth
+/// (Chrome 154: 100px -> 400px gives 160px at 50%); `none` (and a zero
+/// identity) is an infinite depth.
+fn interpolate_perspective(a: &str, b: &str, t: f32) -> Option<String> {
+    let inverse = |value: &str| -> Option<f64> {
+        let value = value.trim();
+        if value.eq_ignore_ascii_case("none") { return Some(0.0); }
+        match crate::css::parse_length(value) {
+            CssLength::Px(depth) if depth >= 0.0 => Some(1.0 / f64::from(depth.max(1.0))),
+            CssLength::Zero => Some(1.0),
+            _ => None,
+        }
+    };
+    let inverse = inverse(a)? + (inverse(b)? - inverse(a)?) * f64::from(t);
+    Some(if inverse <= 0.0 { "perspective(none)".into() }
+        else { format!("perspective({}px)", format_css_number((1.0 / inverse) as f32)) })
+}
+
+/// css-transforms-2 §"Interpolation of 3D matrices": decompose into
+/// translation, scale, skew, perspective and a quaternion, interpolate each
+/// (the quaternion by spherical linear interpolation) and recompose.
+/// Column-major (`m[column * 4 + row]`), as `matrix3d()` lists it.
+pub(crate) fn interpolate_matrix4(a: &crate::types::Matrix4, b: &crate::types::Matrix4, t: f32)
+    -> Option<crate::types::Matrix4>
+{
+    let (from, to) = (decompose_matrix4(a)?, decompose_matrix4(b)?);
+    let t = f64::from(t);
+    let mix = |x: f64, y: f64| x + (y - x) * t;
+    let translate: [f64; 3] = std::array::from_fn(|i| mix(from.translate[i], to.translate[i]));
+    let scale: [f64; 3] = std::array::from_fn(|i| mix(from.scale[i], to.scale[i]));
+    let skew: [f64; 3] = std::array::from_fn(|i| mix(from.skew[i], to.skew[i]));
+    let perspective: [f64; 4] = std::array::from_fn(|i| mix(from.perspective[i], to.perspective[i]));
+    let (qa, qb) = (from.quaternion, to.quaternion);
+    let product = (0..4).map(|i| qa[i] * qb[i]).sum::<f64>().clamp(-1.0, 1.0);
+    let quaternion: [f64; 4] = if product.abs() >= 1.0 - 1e-12 { qa } else {
+        let theta = product.acos();
+        let weight = (t * theta).sin() / (1.0 - product * product).sqrt();
+        std::array::from_fn(|i| qa[i] * ((t * theta).cos() - product * weight) + qb[i] * weight)
+    };
+    recompose_matrix4(&Decomposed4 { translate, scale, skew, perspective, quaternion })
+}
+
+/// css-transforms-2 §"Recomposing to a 3D matrix".
+pub(crate) fn recompose_matrix4(d: &Decomposed4) -> Option<crate::types::Matrix4> {
+    let Decomposed4 { translate, scale, skew, perspective, quaternion } = d;
+    let identity: [f64; 16] = std::array::from_fn(|index| if index % 5 == 0 { 1.0 } else { 0.0 });
+    let mut m = identity;
+    for i in 0..4 { m[i * 4 + 3] = perspective[i]; }
+    for i in 0..3 {
+        for j in 0..4 { m[12 + j] += translate[i] * m[i * 4 + j]; }
+    }
+    let [x, y, z, w] = *quaternion;
+    let mut rotation = identity;
+    rotation[0] = 1.0 - 2.0 * (y * y + z * z);
+    rotation[1] = 2.0 * (x * y + z * w);
+    rotation[2] = 2.0 * (x * z - y * w);
+    rotation[4] = 2.0 * (x * y - z * w);
+    rotation[5] = 1.0 - 2.0 * (x * x + z * z);
+    rotation[6] = 2.0 * (y * z + x * w);
+    rotation[8] = 2.0 * (x * z + y * w);
+    rotation[9] = 2.0 * (y * z - x * w);
+    rotation[10] = 1.0 - 2.0 * (x * x + y * y);
+    m = multiply_matrix4_f64(&m, &rotation);
+    for (index, value) in [(9, skew[2]), (8, skew[1]), (4, skew[0])] {
+        if value != 0.0 {
+            let mut shear = identity;
+            shear[index] = value;
+            m = multiply_matrix4_f64(&m, &shear);
+        }
+    }
+    for i in 0..3 {
+        for j in 0..4 { m[i * 4 + j] *= scale[i]; }
+    }
+    let out: crate::types::Matrix4 = std::array::from_fn(|index| m[index] as f32);
+    out.iter().all(|value| value.is_finite()).then_some(out)
+}
+
+/// A 4x4 matrix decomposed per css-transforms-2 §"Decomposing a 3D matrix".
+pub(crate) struct Decomposed4 {
+    pub translate: [f64; 3], pub scale: [f64; 3], pub skew: [f64; 3],
+    pub perspective: [f64; 4], pub quaternion: [f64; 4],
+}
+fn invert_matrix4_f64(m: &[f64; 16]) -> Option<[f64; 16]> {
+    // Gauss-Jordan on rows `A[r][c] = m[c * 4 + r]`.
+    let mut rows = [[0.0f64; 8]; 4];
+    for (r, row) in rows.iter_mut().enumerate() {
+        for c in 0..4 { row[c] = m[c * 4 + r]; }
+        row[4 + r] = 1.0;
+    }
+    for column in 0..4 {
+        let pivot = (column..4).max_by(|&x, &y| rows[x][column].abs().total_cmp(&rows[y][column].abs()))?;
+        if rows[pivot][column].abs() < 1e-12 { return None; }
+        rows.swap(column, pivot);
+        let divisor = rows[column][column];
+        for value in &mut rows[column] { *value /= divisor; }
+        for r in 0..4 {
+            if r != column {
+                let factor = rows[r][column];
+                let source = rows[column];
+                for (value, source) in rows[r].iter_mut().zip(source) { *value -= factor * source; }
+            }
+        }
+    }
+    let mut out = [0.0; 16];
+    for c in 0..4 { for r in 0..4 { out[c * 4 + r] = rows[r][4 + c]; } }
+    Some(out)
+}
+pub(crate) fn decompose_matrix4(m: &crate::types::Matrix4) -> Option<Decomposed4> {
+    let mut m: [f64; 16] = std::array::from_fn(|index| f64::from(m[index]));
+    if m[15] == 0.0 || m.iter().any(|value| !value.is_finite()) { return None; }
+    let w = m[15];
+    for value in &mut m { *value /= w; }
+    let mut perspective_matrix = m;
+    perspective_matrix[3] = 0.0;
+    perspective_matrix[7] = 0.0;
+    perspective_matrix[11] = 0.0;
+    perspective_matrix[15] = 1.0;
+    let inverse = invert_matrix4_f64(&perspective_matrix)?;
+    let perspective = if m[3] != 0.0 || m[7] != 0.0 || m[11] != 0.0 {
+        let rhs = [m[3], m[7], m[11], m[15]];
+        // rhs · (P⁻¹)ᵀ, the spec's multVecMatrix with the transposed inverse.
+        std::array::from_fn(|i| (0..4).map(|j| rhs[j] * inverse[i * 4 + j]).sum())
+    } else { [0.0, 0.0, 0.0, 1.0] };
+    let translate = [m[12], m[13], m[14]];
+    let mut row: [[f64; 3]; 3] = std::array::from_fn(|i| std::array::from_fn(|j| m[i * 4 + j]));
+    let length = |v: &[f64; 3]| (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
+    let dot = |a: &[f64; 3], b: &[f64; 3]| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+    let combine = |a: &[f64; 3], b: &[f64; 3], scale: f64| -> [f64; 3] { std::array::from_fn(|i| a[i] + scale * b[i]) };
+    let normalize = |v: &[f64; 3]| -> Option<[f64; 3]> {
+        let l = length(v);
+        (l > 0.0).then(|| std::array::from_fn(|i| v[i] / l))
+    };
+    let mut scale = [0.0; 3];
+    let mut skew = [0.0; 3];
+    scale[0] = length(&row[0]);
+    row[0] = normalize(&row[0])?;
+    skew[0] = dot(&row[0], &row[1]);
+    row[1] = combine(&row[1], &row[0], -skew[0]);
+    scale[1] = length(&row[1]);
+    row[1] = normalize(&row[1])?;
+    skew[0] /= scale[1];
+    skew[1] = dot(&row[0], &row[2]);
+    row[2] = combine(&row[2], &row[0], -skew[1]);
+    skew[2] = dot(&row[1], &row[2]);
+    row[2] = combine(&row[2], &row[1], -skew[2]);
+    scale[2] = length(&row[2]);
+    row[2] = normalize(&row[2])?;
+    skew[1] /= scale[2];
+    skew[2] /= scale[2];
+    let cross = [row[1][1] * row[2][2] - row[1][2] * row[2][1],
+        row[1][2] * row[2][0] - row[1][0] * row[2][2],
+        row[1][0] * row[2][1] - row[1][1] * row[2][0]];
+    if dot(&row[0], &cross) < 0.0 {
+        for i in 0..3 {
+            scale[i] = -scale[i];
+            for value in &mut row[i] { *value = -*value; }
+        }
+    }
+    let quaternion = quaternion_from_rotation(row);
+    Some(Decomposed4 { translate, scale, skew, perspective, quaternion })
+}
+
+fn quaternion_from_rotation(matrix: [[f64; 3]; 3]) -> [f64; 4] {
+    // Use a substantial component as the divisor. A half-turn has a zero
+    // scalar component, so its spatial signs come from the symmetric products.
+    let diagonal = [matrix[0][0], matrix[1][1], matrix[2][2]];
+    let trace = diagonal.iter().sum::<f64>();
+    let skew = [
+        matrix[1][2] - matrix[2][1],
+        matrix[2][0] - matrix[0][2],
+        matrix[0][1] - matrix[1][0],
+    ];
+    let mut quaternion = [0.0; 4];
+    if trace > 0.0 {
+        quaternion[3] = 0.5 * (1.0 + trace).sqrt();
+        let divisor = 4.0 * quaternion[3];
+        for (value, component) in quaternion[..3].iter_mut().zip(skew) {
+            *value = component / divisor;
+        }
+    } else {
+        let axis = (1..3).fold(0, |best, index| {
+            if diagonal[index] > diagonal[best] { index } else { best }
+        });
+        let next = (axis + 1) % 3;
+        let last = (axis + 2) % 3;
+        quaternion[axis] = 0.5 * (1.0 + diagonal[axis] - diagonal[next] - diagonal[last]).sqrt();
+        let divisor = 4.0 * quaternion[axis];
+        quaternion[next] = (matrix[axis][next] + matrix[next][axis]) / divisor;
+        quaternion[last] = (matrix[axis][last] + matrix[last][axis]) / divisor;
+        quaternion[3] = skew[axis] / divisor;
+    }
+    // The matrix is supplied in f32. Rounding at an exact half-turn can
+    // introduce a tiny scalar of either sign. Keep the dominant axis sign
+    // in that case and use the positive scalar convention elsewhere.
+    if quaternion[3].abs() <= f64::from(f32::EPSILON) {
+        quaternion[3] = 0.0;
+    } else if quaternion[3] < 0.0 {
+        quaternion = quaternion.map(|value| -value);
+    }
+    let length = quaternion.iter().map(|value| value * value).sum::<f64>().sqrt();
+    quaternion.map(|value| value / length)
+}
+fn multiply_matrix4_f64(a: &[f64; 16], b: &[f64; 16]) -> [f64; 16] {
+    std::array::from_fn(|index| {
+        let (column, row) = (index / 4, index % 4);
+        (0..4).map(|k| a[k * 4 + row] * b[column * 4 + k]).sum()
+    })
+}
+fn serialize_matrix3d(m: &crate::types::Matrix4) -> String {
+    format!("matrix3d({})", m.iter().map(|value| format_css_number(*value)).collect::<Vec<_>>().join(", "))
 }
 
 fn interpolate_transform_list(
@@ -1257,6 +2055,8 @@ fn interpolate_transform_list(
         let (name, args) = &b[a.len()];
         let identity = if name.eq_ignore_ascii_case("matrix") {
             "matrix(1, 0, 0, 1, 0, 0)".into()
+        } else if name.eq_ignore_ascii_case("matrix3d") {
+            "matrix3d(1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1)".into()
         } else {
             transform_identity(&format!("{name}({})", args.join(", ")))
         };
@@ -1266,6 +2066,8 @@ fn interpolate_transform_list(
         let (name, args) = &a[b.len()];
         let identity = if name.eq_ignore_ascii_case("matrix") {
             "matrix(1, 0, 0, 1, 0, 0)".into()
+        } else if name.eq_ignore_ascii_case("matrix3d") {
+            "matrix3d(1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1)".into()
         } else {
             transform_identity(&format!("{name}({})", args.join(", ")))
         };
@@ -1273,9 +2075,55 @@ fn interpolate_transform_list(
     }
     let serialize = |(name, args): &(String, Vec<String>)| format!("{name}({})", args.join(", "));
     let mut result = Vec::new();
+    let matrix4 = |ops: &[(String, Vec<String>)]| -> Option<(crate::types::Matrix4, bool)> {
+        let value = ops.iter().map(&serialize).collect::<Vec<_>>().join(" ");
+        let mut style = ComputedStyle::default();
+        style.text.writing_mode = if context.viewport_axes == ViewportAxes::Vertical {
+            WritingMode::VerticalRL
+        } else { WritingMode::HorizontalTB };
+        style.effects.css_transform = crate::css::parse_css_transform_checked(&value)?;
+        Some((crate::renderer::display_list_builder::transform_matrix4(
+            &style, context.reference_w, context.reference_h, &context.lengths),
+            crate::renderer::transform_3d::has_depth_ops(&style)))
+    };
     for i in 0..a.len() {
-        let ca = canonical_transform(&a[i].0, &a[i].1);
-        let cb = canonical_transform(&b[i].0, &b[i].1);
+        let mut ca = canonical_transform(&a[i].0, &a[i].1);
+        let mut cb = canonical_transform(&b[i].0, &b[i].1);
+        let promoted = match (&ca, &cb) {
+            (Some(x), Some(y)) if x.0 != y.0 =>
+                (promote_transform_primitive(x, &y.0), promote_transform_primitive(y, &x.0)),
+            _ => (None, None),
+        };
+        match promoted {
+            (Some(promoted), _) => ca = Some(promoted),
+            (None, Some(promoted)) => cb = Some(promoted),
+            (None, None) => {}
+        }
+        if let (Some(ca), Some(cb)) = (&ca, &cb) && ca.0 == cb.0 && ca.0 == "perspective" {
+            result.push(interpolate_perspective(&ca.1[0], &cb.1[0], t)?);
+            continue;
+        }
+        if let (Some(ca), Some(cb)) = (&ca, &cb) && ca.0 == cb.0 && ca.0 == "rotate3d" {
+            let ((axis_a, angle_a), (axis_b, angle_b)) = (rotate3d_axis_angle(&ca.1)?, rotate3d_axis_angle(&cb.1)?);
+            let same_axis = axis_a.iter().zip(&axis_b).all(|(x, y)| (x - y).abs() < 1e-6);
+            if same_axis || angle_a == 0.0 || angle_b == 0.0 {
+                let axis = if same_axis || angle_b == 0.0 { axis_a } else { axis_b };
+                let axis = if angle_a == 0.0 && !same_axis { axis_b } else { axis };
+                let angle = format!("{}deg", format_css_number((angle_a + (angle_b - angle_a) * f64::from(t)) as f32));
+                let name = a[i].0.to_ascii_lowercase();
+                result.push(if name == b[i].0.to_ascii_lowercase() && matches!(name.as_str(), "rotatex" | "rotatey") {
+                    format!("{}({angle})", a[i].0)
+                } else {
+                    format!("rotate3d({}, {angle})", axis.map(|value| format_css_number(value as f32)).join(", "))
+                });
+            } else {
+                // Different axes: this pair interpolates through its matrices.
+                let (ma, _) = matrix4(&a[i..=i])?;
+                let (mb, _) = matrix4(&b[i..=i])?;
+                result.push(serialize_matrix3d(&interpolate_matrix4(&ma, &mb, t)?));
+            }
+            continue;
+        }
         if let (Some(ca), Some(cb)) = (ca, cb) {
             if ca.0 == cb.0 {
                 // Preserve the original spelling when no primitive conversion is needed.
@@ -1320,10 +2168,10 @@ fn interpolate_transform_list(
         let matrix = |ops: &[(String, Vec<String>)]| {
             let value = ops.iter().map(&serialize).collect::<Vec<_>>().join(" ");
             let mut style = ComputedStyle::default();
-            style.writing_mode = if context.viewport_axes == ViewportAxes::Vertical {
+            style.text.writing_mode = if context.viewport_axes == ViewportAxes::Vertical {
                 WritingMode::VerticalRL
             } else { WritingMode::HorizontalTB };
-            style.css_transform = crate::css::parse_css_transform_checked(&value)?;
+            style.effects.css_transform = crate::css::parse_css_transform_checked(&value)?;
             Some(
                 crate::renderer::display_list_builder::compute_transform_matrix_raw(
                     &style,
@@ -1333,15 +2181,28 @@ fn interpolate_transform_list(
                 ),
             )
         };
-        let m = interpolate_transform_matrices(matrix(&a[i..])?, matrix(&b[i..])?, t)?;
-        result.push(format!(
-            "matrix({})",
-            m.into_iter()
-                .map(format_css_number)
-                .collect::<Vec<_>>()
-                .join(",")
-        ));
-        break;
+        // Equal matrix primitives decompose only this pair. A mismatched
+        // function still collapses the rest of both lists (CSS Transforms §9).
+        let matching_matrices = a[i].0.eq_ignore_ascii_case(&b[i].0)
+            && (a[i].0.eq_ignore_ascii_case("matrix") || a[i].0.eq_ignore_ascii_case("matrix3d"));
+        let end = if matching_matrices { i + 1 } else { a.len() };
+        let from = &a[i..end];
+        let to = &b[i..end];
+        let (from4, from_3d) = matrix4(from)?;
+        let (to4, to_3d) = matrix4(to)?;
+        if from_3d || to_3d {
+            result.push(serialize_matrix3d(&interpolate_matrix4(&from4, &to4, t)?));
+        } else {
+            let m = interpolate_transform_matrices(matrix(from)?, matrix(to)?, t)?;
+            result.push(format!(
+                "matrix({})",
+                m.into_iter()
+                    .map(format_css_number)
+                    .collect::<Vec<_>>()
+                    .join(",")
+            ));
+        }
+        if !matching_matrices { break; }
     }
     Some(result.join(" "))
 }
@@ -1856,11 +2717,140 @@ fn interpolate_grid_tracks(property: &str, from: &str, to: &str, t: f32) -> Opti
     } else { None }
 }
 
+/// Length properties whose computed value may also be a keyword.
+const LENGTH_KEYWORD_PROPERTIES: &[&str] = &[
+    "width", "height", "min-width", "min-height", "max-width", "max-height",
+    "margin-top", "margin-right", "margin-bottom", "margin-left",
+    "top", "right", "bottom", "left", "flex-basis",
+    // `auto` and the `vertical-align` keywords likewise only flip discretely.
+    "column-width", "column-height", "text-underline-offset", "vertical-align", "shape-margin",
+    "block-step-size",
+];
+
+/// `<integer>` and `<number>`-typed longhands (css-values-4 §3.1): `None`
+/// when `prop` is not one of them, `Some(None)` when a keyword (`auto`) or a
+/// `<number>`/`<length>` mix makes the pair discrete. Integers interpolate
+/// as reals and round to the nearest integer, halfway toward +∞; each value
+/// is clamped to its property's range under overshooting easings.
+fn interpolate_scalar_value(prop: &str, from: &str, to: &str, t: f32) -> Option<Option<String>> {
+    let number = |value: &str| value.trim().parse::<f32>().ok().filter(|value| value.is_finite());
+    let numbers = || number(from).zip(number(to)).map(|(a, b)| lerp(a, b, t));
+    let integer = |min: f32| numbers().map(|value| format!("{}", ((value + 0.5).floor().max(min)) as i64));
+    Some(match prop {
+        "z-index" | "order" => integer(f32::MIN),
+        "column-count" => integer(1.0),
+        "flex-grow" | "flex-shrink" => numbers().map(|value| format_css_number(value.max(0.0))),
+        // WPT's property list and Chrome interpolate it as a number (4 -> 14
+        // gives 7 at 30%), although the 2017 fill-stroke-3 draft says "no";
+        // values stay at or above the minimum of 1.
+        "stroke-miterlimit" => numbers().map(|value| format_css_number(value.max(1.0))),
+        "font-stretch" => {
+            let percent = |value: &str| value.trim().strip_suffix('%').and_then(number);
+            percent(from).zip(percent(to))
+                .map(|(a, b)| format!("{}%", format_css_number(lerp(a, b, t).max(0.0))))
+        }
+        // A `<number>` of spaces and a `<length>` share no type.
+        "tab-size" => match (number(from), number(to)) {
+            (Some(_), Some(_)) => numbers().map(|value| format_css_number(value.max(0.0))),
+            (None, None) if is_length_percentage_sample(from) && is_length_percentage_sample(to) =>
+                Some(interpolate_numeric(from, to, t)),
+            _ => None,
+        },
+        // Each `<bg-size>` axis interpolates as a length-percentage; `auto`
+        // only matches `auto`, and `cover`/`contain` are discrete.
+        "background-size" => {
+            let axes = |value: &str| -> Option<Vec<String>> {
+                let parts: Vec<_> = crate::css::syntax::split_component_values(value);
+                (parts.len() == 2).then(|| parts.into_iter().map(str::to_owned).collect())
+            };
+            axes(from).zip(axes(to)).and_then(|(a, b)| a.iter().zip(&b).map(|(a, b)| match (a.as_str(), b.as_str()) {
+                ("auto", "auto") => Some("auto".to_owned()),
+                (a, b) if is_length_percentage_sample(a) && is_length_percentage_sample(b) =>
+                    Some(interpolate_numeric(a, b, t)),
+                _ => None,
+            }).collect::<Option<Vec<_>>>()).map(|axes| axes.join(" "))
+        }
+        // Thumb and track colors interpolate independently; `auto` is discrete.
+        "scrollbar-color" => {
+            fn colors(value: &str) -> Option<(&str, &str)> {
+                value.split_once(' ').filter(|_| value != "auto")
+            }
+            colors(from).zip(colors(to)).and_then(|((thumb_a, track_a), (thumb_b, track_b))|
+                Some(format!("{} {}", interpolate_color(thumb_a, thumb_b, t)?, interpolate_color(track_a, track_b, t)?)))
+        }
+        _ => return None,
+    })
+}
+
+/// The sizing properties whose values may be `calc-size()` (css-values-5 §6.2).
+const CALC_SIZE_PROPERTIES: &[&str] = &["width", "height", "min-width", "min-height", "max-width", "max-height"];
+
+/// Whether a pair of `prop` values interpolates as `calc-size()`: one side
+/// is a `calc-size()`. A string test first, so pages without it pay nothing.
+fn is_calc_size_pair(prop: &str, from: &str, to: &str) -> bool {
+    CALC_SIZE_PROPERTIES.contains(&prop) && (from.contains("calc-size(") || to.contains("calc-size("))
+}
+
+/// css-values-5 §6.3: `calc-size()` interpolation. Each side becomes a
+/// canonical `calc-size()`: a sizing keyword `K` is `calc-size(K, size)`, a
+/// `<length-percentage>` is `calc-size(any, L)`. Two values interpolate when
+/// their bases match or one is `any` (the result takes the other basis), as
+/// `calc-size(B, A * (1 - t) + B * t)`, which layout resolves against the
+/// content at each sample, so content that changes mid-transition is followed.
+/// A keyword does not pair with a written length basis (WPT
+/// `calc-size-width-interpolation`: `auto` to `calc-size(50px, size)` is
+/// discrete, to `calc-size(any, 50px)` smooth). Pairs without a `calc-size()`
+/// (keyword and length under `interpolate-size: allow-keywords`) are the
+/// caller's: it substitutes `calc-size(K, size)` for the keyword.
+pub(crate) fn interpolate_calc_size_value(from: &str, to: &str, t: f32) -> Option<String> {
+    use crate::types::{CalcNode, CalcSize, CalcSizeBasis, CalcSizeSpecifiedBasis};
+    #[derive(PartialEq)]
+    enum Side { Keyword, Length, Calc { length_basis: bool } }
+    let side = |value: &str| -> Option<(CalcSize, Side)> {
+        let value = value.trim();
+        if value.get(..10).is_some_and(|head| head.eq_ignore_ascii_case("calc-size(")) {
+            let size = crate::css::value_parse::parse_calc_size(value)?;
+            let length_basis = size.specified.as_deref()
+                .is_some_and(|written| matches!(written.basis, CalcSizeSpecifiedBasis::Length(_)));
+            return Some((size, Side::Calc { length_basis }));
+        }
+        if matches!(value, "auto" | "min-content" | "max-content" | "fit-content" | "stretch") {
+            return Some((crate::css::value_parse::parse_calc_size(&format!("calc-size({value}, size)"))?, Side::Keyword));
+        }
+        is_length_percentage_sample(value).then(|| crate::css::value_parse::parse_calc_size(
+            &format!("calc-size(any, {value})"))).flatten().map(|size| (size, Side::Length))
+    };
+    let ((a, side_a), (b, side_b)) = (side(from)?, side(to)?);
+    if !matches!(side_a, Side::Calc { .. }) && !matches!(side_b, Side::Calc { .. }) { return None; }
+    if matches!((&side_a, &side_b), (Side::Keyword, Side::Calc { length_basis: true })
+        | (Side::Calc { length_basis: true }, Side::Keyword)) { return None; }
+    let basis = match (a.basis, b.basis) {
+        (x, y) if x == y => x,
+        (CalcSizeBasis::Any, y) => y,
+        (x, CalcSizeBasis::Any) => x,
+        _ => return None,
+    };
+    let calculation = CalcNode::Add(Box::new(CalcNode::Mul(Box::new(a.calculation), 1.0 - t)),
+        Box::new(CalcNode::Mul(Box::new(b.calculation), t)));
+    Some(crate::html::serializer::serialize_length(&CssLength::CalcSize(Box::new(
+        CalcSize { basis, calculation, specified: None }))))
+}
+
+pub(crate) fn is_length_percentage_sample(value: &str) -> bool {
+    let value = value.trim();
+    value.starts_with(|c: char| c.is_ascii_digit() || matches!(c, '-' | '+' | '.'))
+        || ["calc(", "min(", "max(", "clamp("].into_iter().any(|function| value.starts_with(function))
+}
+
 pub(crate) fn is_discrete_transition_property(prop: &str) -> bool {
     crate::dom::computed_style::DISCRETE_STYLE_PROPERTIES.contains(&prop)
+        || DISCRETE_KEYWORD_LONGHANDS.contains(&prop)
         || matches!(
             prop,
-            "display"
+            // `overlay`: Chrome 155 starts no transition without
+            // `allow-discrete` (css-position-4's prose reads visibility-like;
+            // every WPT overlay test sets `allow-discrete`).
+            "display" | "overlay"
                 | "content-visibility"
                 | "pointer-events"
                 | "cursor"
@@ -1874,14 +2864,52 @@ pub(crate) fn is_discrete_transition_property(prop: &str) -> bool {
                 | "grid-template-areas"
                 | "fill-origin" | "stroke-origin" | "fill-repeat" | "stroke-repeat"
                 | "fill-rule" | "fill-break" | "stroke-break" | "stroke-align"
-                | "stroke-linecap" | "stroke-linejoin" | "stroke-miterlimit"
+                | "stroke-linecap" | "stroke-linejoin"
                 | "stroke-dash-justify"
+                | "font-optical-sizing" | "font-language-override"
         )
+}
+
+/// css-fonts-4 §2.4: `font-style` interpolates as an oblique angle, with
+/// `normal` as `oblique 0deg` and a bare `oblique` as 14deg; `italic` has no
+/// angle and animates discretely.
+fn font_style_oblique_degrees(value: &str) -> Option<f32> {
+    match crate::css::font_face::parse_font_style(value)? {
+        (crate::types::FontStyle::Normal, _) => Some(0.0),
+        (crate::types::FontStyle::Oblique, angle) => Some(angle.unwrap_or(14.0)),
+        (crate::types::FontStyle::Italic, _) => None,
+    }
 }
 
 pub(crate) fn transition_values_are_discrete(prop: &str, from: &str, to: &str) -> bool {
     if is_discrete_transition_property(prop) {
         return true;
+    }
+    if BACKGROUND_LIST_PROPERTIES.contains(&prop) && let Some(pairs) = repeatable_list_pairs(from, to) {
+        return pairs.into_iter().any(|(a, b)| transition_values_are_discrete(prop, a, b));
+    }
+    if prop == "font-style" {
+        return font_style_oblique_degrees(from).zip(font_style_oblique_degrees(to)).is_none();
+    }
+    if prop == "caret-color" && let Some(discrete) = two_value_caret_color_is_discrete(from, to) {
+        return discrete;
+    }
+    if is_calc_size_pair(prop, from, to) {
+        return interpolate_calc_size_value(from, to, 0.5).is_none();
+    }
+    // Without `interpolate-size: allow-keywords`, a keyword size (and `none`)
+    // has no interpolation with a length-percentage.
+    if LENGTH_KEYWORD_PROPERTIES.contains(&prop) && from != to
+        && [from, to].into_iter().any(|value| !is_length_percentage_sample(value))
+    {
+        return true;
+    }
+    // `normal`, `<number>` and `<length-percentage>` only interpolate with
+    // their own type.
+    if prop == "line-height" {
+        let number = |value: &str| value.trim().parse::<f32>().is_ok();
+        let length = |value: &str| !number(value) && is_length_percentage_sample(value);
+        return from != to && !((number(from) && number(to)) || (length(from) && length(to)));
     }
     if prop == "text-decoration-thickness" {
         return [from, to].into_iter().any(|value|
@@ -1893,6 +2921,9 @@ pub(crate) fn transition_values_are_discrete(prop: &str, from: &str, to: &str) -
     }
     if crate::css::scroll_spacing::longhand_is_padding(prop).is_some() {
         return interpolate_scroll_spacing_value(prop, from, to, 0.5).is_none();
+    }
+    if let Some(sample) = interpolate_scalar_value(prop, from, to, 0.5) {
+        return sample.is_none();
     }
     if crate::dom::computed_style::GRID_LONGHANDS.contains(&prop) {
         return interpolate_grid_tracks(prop, from, to, 0.5).is_none();
@@ -1906,6 +2937,10 @@ pub(crate) fn transition_values_are_discrete(prop: &str, from: &str, to: &str) -
             };
         }
         return interpolate_fill_stroke_value(prop, from, to, 0.5, None).is_none();
+    }
+    if matches!(prop, "clip-path" | "shape-outside") {
+        let lengths = crate::css::clip_path_value::Lengths { font_px: 16.0, root_font_px: 16.0, viewport: None };
+        return from != to && crate::css::clip_path_value::interpolate(from, to, 0.5, lengths).is_none();
     }
     if matches!(prop, "box-shadow" | "text-shadow") {
         return !crate::css::shadow::shadow_lists_interpolate(from, to, prop == "box-shadow");
@@ -1923,6 +2958,14 @@ pub(crate) fn transition_values_are_discrete(prop: &str, from: &str, to: &str) -
 }
 
 pub(crate) fn transition_property_matches(request: &str, longhand: &str) -> bool {
+    // css-position-4 §3.4 / WPT `overlay-interpolation`: `transition: all`
+    // does not select the UA-controlled `overlay`; only its own name does.
+    if longhand == "overlay" { return request == "overlay"; }
+    // A custom property is selected only by its own (case-sensitive) name.
+    // `all` leaves custom properties out, as Chrome does for registered and
+    // unregistered ones (`agent-tools/cv5/chrome/tall.html`); whether `all`
+    // covers registered ones is open (csswg-drafts#8456).
+    if longhand.starts_with("--") { return request == longhand; }
     request == "all"
         || request == longhand
         || crate::css::properties::includes_longhand(
@@ -1931,8 +2974,34 @@ pub(crate) fn transition_property_matches(request: &str, longhand: &str) -> bool
         )
 }
 
+/// css-logical-1 §4: a logical `transition-property` (or a shorthand over
+/// logical longhands) selects the physical longhand it maps to under the
+/// element's writing mode and direction, as in Chrome 154
+/// (`$S/animations/logical.html`).
+pub(crate) fn transition_property_matches_for(request: &str, longhand: &str, style: &ComputedStyle) -> bool {
+    use crate::css::properties::{PropertyId, physical_longhand, resolve};
+    fn maps(id: PropertyId, candidate: PropertyId, style: &ComputedStyle) -> bool {
+        let longhands = crate::css::property_defs::get(id).longhands;
+        if longhands.is_empty() {
+            let (mode, direction) = style.logical_property_axes();
+            return physical_longhand(id, mode, direction) == candidate;
+        }
+        longhands.iter().any(|&longhand| maps(longhand, candidate, style))
+    }
+    if transition_property_matches(request, longhand) { return true; }
+    let (request, candidate) = (resolve(request), resolve(longhand));
+    request != PropertyId::Unknown && candidate != PropertyId::Unknown && maps(request, candidate, style)
+}
+
 pub(crate) fn discrete_transition_value(prop: &str, from: &str, to: &str, t: f32) -> String {
     match prop {
+        // css-position-4 §3.4: `auto` is a discrete step whose intermediate
+        // values (0 < p < 1) map to `auto`; p ≤ 0 and p ≥ 1 take the closer
+        // endpoint (WPT `overlay-interpolation`: none→auto is `none` at 0).
+        "overlay" => {
+            if t <= 0.0 { from } else if t >= 1.0 { to }
+            else if from == "auto" || to == "auto" { "auto" } else if t < 0.5 { from } else { to }
+        }.to_string(),
         "display" => {
             if from == "none" && to != "none" {
                 to.to_string()
@@ -2015,6 +3084,11 @@ fn transform_identity(transform: &str) -> String {
         }
         let Some(close) = close else { break };
         let inner = &rest[open + 1..close];
+        if func.eq_ignore_ascii_case("perspective") {
+            out.push("perspective(none)".to_owned());
+            rest = rest[close + 1..].trim_start();
+            continue;
+        }
         let identity_val = if func.starts_with("scale") { "1" } else { "0" };
         let args: Vec<String> = split_transform_args(inner)
             .into_iter()
@@ -2383,11 +3457,30 @@ impl Document {
         if event.is_dispatching() {
             return false;
         }
+        if event.svg_use_route.is_some() {
+            let map = std::mem::take(&mut self.event_targets);
+            let handled = map.dispatch_svg_use_route(event, self);
+            let added = std::mem::replace(&mut self.event_targets, map);
+            self.event_targets.merge_from(added);
+            self.event_targets.sweep_removed();
+            return handled;
+        }
         // `Window` is an EventTarget but not a node, so it has no tree path —
         // the event fires on it directly.
         if crate::dom::events::is_window_target(event.target) {
             let map = std::mem::take(&mut self.event_targets);
             let handled = map.dispatch_path(event, &[crate::dom::events::WINDOW_TARGET], self);
+            let added = std::mem::replace(&mut self.event_targets, map);
+            self.event_targets.merge_from(added);
+            self.event_targets.sweep_removed();
+            return handled;
+        }
+        // A `MediaQueryList` or the `VisualViewport` fires on itself only.
+        if crate::dom::events::is_media_query_list_target(event.target)
+            || crate::dom::events::is_visual_viewport_target(event.target)
+        {
+            let map = std::mem::take(&mut self.event_targets);
+            let handled = map.dispatch_path(event, &[event.target], self);
             let added = std::mem::replace(&mut self.event_targets, map);
             self.event_targets.merge_from(added);
             self.event_targets.sweep_removed();
@@ -2424,6 +3517,20 @@ impl Document {
         crate::dom::events::WINDOW_TARGET
     }
 
+    /// The `window.visualViewport` event target, for its `resize` listeners.
+    pub fn visual_viewport_target(&self) -> u32 {
+        crate::dom::events::VISUAL_VIEWPORT_TARGET
+    }
+
+    /// cssom-view-1 "run the resize steps", visual-viewport half: the visual
+    /// viewport's size changed, with the layout viewport or the pinch zoom.
+    pub fn fire_visual_viewport_resize(&mut self) {
+        let mut event = crate::dom::events::DomEvent::new("resize", crate::dom::events::VISUAL_VIEWPORT_TARGET);
+        event.bubbles = false;
+        event.cancelable = false;
+        self.dispatch_dom_event(&mut event);
+    }
+
     /// Fire a window-level event: `load`, `resize`, `scroll`, `popstate`,
     /// `hashchange`, `beforeunload` and the rest of `WindowEventHandlers`.
     ///
@@ -2451,7 +3558,16 @@ impl Document {
     /// event cancels the default action too.
     pub fn dispatch_input_event(
         &mut self,
+        evt: crate::dom::HtmlEvent,
+    ) -> (bool, crate::dom::HtmlEvent) {
+        self.dispatch_input_event_with_svg_use(evt, None, None)
+    }
+
+    pub(crate) fn dispatch_input_event_with_svg_use(
+        &mut self,
         mut evt: crate::dom::HtmlEvent,
+        svg_path: Option<&[crate::svg::instance::SvgUseEventHandle]>,
+        related_path: Option<&[crate::svg::instance::SvgUseEventHandle]>,
     ) -> (bool, crate::dom::HtmlEvent) {
         let handled = false;
         if evt.target == 0 {
@@ -2462,6 +3578,14 @@ impl Document {
         dom.client_y = evt.client_pos.1;
         dom.button = evt.button;
         dom.set_buttons(self.pointer_buttons);
+        use crate::dom::HtmlEventType;
+        if matches!(evt.event_type,
+            HtmlEventType::PointerDown | HtmlEventType::PointerUp | HtmlEventType::PointerMove
+                | HtmlEventType::PointerCancel | HtmlEventType::PointerEnter | HtmlEventType::PointerLeave
+                | HtmlEventType::PointerOver | HtmlEventType::PointerOut)
+        {
+            dom.mouse_pointer_id = std::num::NonZeroU32::new(crate::types::input_mouse::MOUSE_POINTER_ID);
+        }
         dom.key_code = evt.key_code;
         dom.char_code = evt.char_code;
         dom.ctrl_key = evt.ctrl_key;
@@ -2476,10 +3600,54 @@ impl Document {
             None => crate::dom::events::key_name_for_code(evt.key_code).to_string(),
         };
         dom.set_scroll_offset(self.scroll_x, self.scroll_y);
+        if let Some(svg_path) = svg_path.filter(|path| path.last().is_some_and(|leaf|
+            self.svg_use_event_handle(leaf.id).is_some()))
+        {
+            let route = self.svg_use_input_event_route(&dom, svg_path, related_path);
+            let Some(first) = route.first() else { return (false, evt) };
+            dom.target = first.id;
+            dom.svg_use_route = Some(route.into());
+        }
         let dom_handled = self.dispatch_dom_event(&mut dom);
         if dom.default_prevented() {
             evt.default_prevented = true;
         }
         (handled || dom_handled, evt)
+    }
+
+    fn svg_use_input_event_route(
+        &self,
+        event: &crate::dom::events::DomEvent,
+        instances: &[crate::svg::instance::SvgUseEventHandle],
+        related_instances: Option<&[crate::svg::instance::SvgUseEventHandle]>,
+    ) -> Vec<crate::dom::events::SvgUseEventRouteEntry> {
+        use crate::dom::events::SvgUseEventRouteEntry;
+
+        let Some(leaf) = instances.last() else { return Vec::new() };
+        let mut target = leaf.id;
+        let mut hidden = 0;
+        let mut scope = leaf.scope_host;
+        let mut route = Vec::with_capacity(instances.len());
+        let local_path = instances.iter().rev().map(|entry| {
+            (entry.id, entry.corresponding, Some(entry.outer_host), entry.scope_host)
+        });
+        let outer_path = if event.composed { self.input_propagation_path(event.target) } else { Vec::new() };
+        let outer_path = outer_path.into_iter().rev().map(|(id, host)| (id, Some(id), None, host));
+        for (id, source, host, own_scope) in local_path.chain(outer_path) {
+            if id == scope {
+                if !event.composed { break; }
+                target = id;
+                hidden = route.len();
+                scope = own_scope;
+            }
+            let related = related_instances.and_then(|path| {
+                path.iter().rev()
+                    .find(|related| related.scope_host == own_scope && related.corresponding.is_some())
+                    .map(|related| related.id)
+            }).unwrap_or(event.related_target);
+            if related == target { break; }
+            route.push(SvgUseEventRouteEntry { id, source, host, target, hidden, related });
+        }
+        route
     }
 }

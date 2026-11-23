@@ -1,11 +1,15 @@
 //! Mouse input: hit-testing a point and dispatching the events it implies.
 
 #![allow(unused_imports)]
+use crate::renderer::raster_guard::CheckedInvert;
 use super::*;
 use crate::css::*;
 use crate::dom::*;
 use crate::html::*;
 use std::collections::{HashMap, HashSet};
+
+/// Stable active-pointer identity of the native mouse input stream.
+pub(crate) const MOUSE_POINTER_ID: u32 = 1;
 
 #[derive(Clone, Copy)]
 pub(crate) struct PointerSnapshot {
@@ -13,6 +17,305 @@ pub(crate) struct PointerSnapshot {
     doc_pos: (f32, f32),
     client_pos: (f32, f32),
     button: u8,
+    pub(crate) capture: PointerCaptureTargets,
+    captured_up_pending: bool,
+}
+
+#[derive(Clone, Copy)]
+enum MouseEventTarget {
+    Sample,
+    Hit(u32),
+    SampledMotion(u32),
+    CapturedRelease(u32),
+}
+
+#[derive(Clone, Copy, Default)]
+pub(crate) struct PointerCaptureTargets {
+    pub(crate) current: u32,
+    pub(crate) pending: u32,
+}
+
+impl Document {
+    pub(crate) fn has_pointer_capture(&self, target: u32, pointer: u32) -> bool {
+        pointer == MOUSE_POINTER_ID && self.pointer_snapshot.is_some_and(|snapshot| {
+            target != 0 && snapshot.capture.pending == target
+        })
+    }
+
+    pub(crate) fn set_pointer_capture(
+        &mut self, target: u32, pointer: u32,
+    ) -> Result<(), &'static str> {
+        if pointer != MOUSE_POINTER_ID || self.pointer_snapshot.is_none() {
+            return Err("NotFoundError");
+        }
+        if !self.is_connected(target) {
+            return Err("InvalidStateError");
+        }
+        if self.pointer_buttons != 0 {
+            if let Some(snapshot) = self.pointer_snapshot.as_mut() {
+                snapshot.capture.pending = target;
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn release_pointer_capture(
+        &mut self, target: u32, pointer: u32,
+    ) -> Result<(), &'static str> {
+        let Some(snapshot) = self.pointer_snapshot.as_mut().filter(|_| pointer == MOUSE_POINTER_ID) else {
+            return Err("NotFoundError");
+        };
+        if snapshot.capture.pending == target {
+            snapshot.capture.pending = 0;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn capture_target_disconnected(&mut self, subtree: u32) {
+        use crate::dom::events::DOCUMENT_TARGET;
+
+        let Some(snapshot) = self.pointer_snapshot else { return };
+        let capture = snapshot.capture;
+        let removes = |target| target != 0 && target != DOCUMENT_TARGET
+            && self.input_propagation_path(target).into_iter().any(|(id, _)| id == subtree);
+        let current_removed = removes(capture.current);
+        let pending_removed = removes(capture.pending);
+        let capture = &mut self.pointer_snapshot.as_mut().unwrap().capture;
+        if current_removed {
+            capture.current = DOCUMENT_TARGET;
+        }
+        if pending_removed {
+            capture.pending = 0;
+        }
+    }
+
+    fn emit_mouse_capture_event(&mut self, kind: &str, target: u32, source: &HtmlEvent) -> bool {
+        let mut event = crate::dom::events::DomEvent::new(kind, target);
+        event.client_x = source.client_pos.0;
+        event.client_y = source.client_pos.1;
+        event.button = source.button;
+        event.set_buttons(self.pointer_buttons);
+        event.ctrl_key = source.ctrl_key;
+        event.shift_key = source.shift_key;
+        event.alt_key = source.alt_key;
+        event.meta_key = source.meta_key;
+        event.mouse_pointer_id = std::num::NonZeroU32::new(MOUSE_POINTER_ID);
+        event.set_scroll_offset(self.scroll_x, self.scroll_y);
+        self.dispatch_dom_event(&mut event)
+    }
+
+    fn process_pending_mouse_capture(&mut self, event: &HtmlEvent) -> bool {
+        use crate::dom::events::DOCUMENT_TARGET;
+
+        let Some(snapshot) = self.pointer_snapshot else { return false };
+        let mut capture = snapshot.capture;
+        if capture.current == 0 && capture.pending == 0 {
+            return false;
+        }
+        if capture.pending != 0 && !self.is_connected(capture.pending) {
+            capture.pending = 0;
+        }
+        // The removed owner's loss still belongs to its Document. Publish
+        // the pending change for native listeners querying hasPointerCapture.
+        self.pointer_snapshot.as_mut().unwrap().capture.pending = capture.pending;
+        if capture.current == capture.pending {
+            return false;
+        }
+        let mut handled = false;
+        if capture.current != 0 {
+            let previous = if self.is_connected(capture.current) {
+                capture.current
+            } else {
+                DOCUMENT_TARGET
+            };
+            handled |= self.emit_mouse_capture_event("lostpointercapture", previous, event);
+        }
+
+        let Some(snapshot) = self.pointer_snapshot.as_mut() else { return handled };
+        let pending = snapshot.capture.pending;
+        // Only the actual input route observes current. HasPointerCapture
+        // reads pending, which a native listener can replace during got.
+        // Publishing current also lets synchronous removal retarget its loss
+        // to the Document and leave a new pending owner intact.
+        snapshot.capture.current = pending;
+        if pending != 0 && pending != capture.current {
+            handled |= self.emit_mouse_capture_event("gotpointercapture", pending, event);
+
+            // A native got handler can remove the new owner. Reconcile that
+            // removal before the same physical sample fires a boundary or
+            // motion event. Preserve any separately requested pending owner.
+            let acquired_was_removed = self.pointer_snapshot.is_some_and(|snapshot| {
+                snapshot.capture.current == DOCUMENT_TARGET
+                    || (snapshot.capture.current == pending && !self.is_connected(pending))
+            });
+            if acquired_was_removed {
+                let capture = &mut self.pointer_snapshot.as_mut().unwrap().capture;
+                capture.current = 0;
+                if capture.pending == pending {
+                    capture.pending = 0;
+                }
+                handled |= self.emit_mouse_capture_event("lostpointercapture", DOCUMENT_TARGET, event);
+            }
+        }
+        handled
+    }
+
+    fn mouse_capture_target(&self) -> Option<u32> {
+        let target = self.pointer_snapshot?.capture.current;
+        self.is_connected(target).then_some(target)
+    }
+
+    fn mouse_motion_event(&self, doc_point: (f32, f32)) -> HtmlEvent {
+        let mut event = HtmlEvent::new(HtmlEventType::PointerMove);
+        event.doc_pos = doc_point;
+        event.client_pos = (doc_point.0 - self.scroll_x, doc_point.1 - self.scroll_y);
+        event
+    }
+
+    pub(crate) fn prepare_replay_capture_motion(&mut self, client: (f32, f32)) -> bool {
+        if !self.pointer_snapshot.is_some_and(|snapshot| {
+            snapshot.capture.current != snapshot.capture.pending
+        }) {
+            return false;
+        }
+        let point = (client.0 + self.scroll_x, client.1 + self.scroll_y);
+        let event = self.mouse_motion_event(point);
+        self.process_pending_mouse_capture(&event);
+        true
+    }
+
+    /// Returns true when another notification must be delivered before motion.
+    pub(crate) fn resume_replay_capture_motion(&mut self, client: (f32, f32)) -> bool {
+        use crate::dom::events::DOCUMENT_TARGET;
+
+        let Some(snapshot) = self.pointer_snapshot else {
+            return false;
+        };
+        let point = (client.0 + self.scroll_x, client.1 + self.scroll_y);
+        if snapshot.capture.current == DOCUMENT_TARGET {
+            self.pointer_snapshot.as_mut().unwrap().capture.current = 0;
+            let event = self.mouse_motion_event(point);
+            self.emit_mouse_capture_event("lostpointercapture", DOCUMENT_TARGET, &event);
+            return true;
+        }
+        self.process_pointer_motion_sample(point, None, true);
+        false
+    }
+}
+
+#[cfg(test)]
+mod native_pointer_capture_tests {
+    use super::*;
+
+    #[test]
+    fn native_mouse_capture_retargets_motion_and_releases_after_up_or_cancel() {
+        use crate::dom::{
+            events::{ListenerOptions, WINDOW_TARGET},
+            HtmlEventType,
+        };
+        use std::sync::{Arc, Mutex};
+
+        for terminal in [HtmlEventType::PointerUp, HtmlEventType::PointerCancel] {
+            let mut doc = crate::parse_html(
+                "<style>body{margin:0}div{position:absolute;top:0;width:80px;height:50px}             #owner{left:0}#peer{left:100px}</style><div id=owner></div><div id=peer></div>",
+            );
+            let mut layout = crate::layout::LayoutEngine::new();
+            layout.viewport_h = 100.0;
+            layout.layout(&mut doc, 200.0);
+            let owner = doc.get_element_by_id("owner").unwrap();
+            let peer = doc.get_element_by_id("peer").unwrap();
+            let pointer = MOUSE_POINTER_ID;
+            let trace = Arc::new(Mutex::new(Vec::new()));
+
+            doc.add_event_listener(owner, "pointerdown", Box::new(move |event, doc| {
+                assert_eq!(event.mouse_pointer_id.map(std::num::NonZeroU32::get), Some(pointer));
+                assert_eq!(doc.set_pointer_capture(owner, pointer), Ok(()));
+                assert!(doc.has_pointer_capture(owner, pointer));
+            }), ListenerOptions::default());
+
+            for kind in ["gotpointercapture", "pointermove", terminal.as_str(), "lostpointercapture"] {
+                let trace = trace.clone();
+                doc.add_event_listener(WINDOW_TARGET, kind, Box::new(move |event, doc| {
+                    assert!(event.is_trusted);
+                    assert_eq!(event.mouse_pointer_id.map(std::num::NonZeroU32::get), Some(pointer));
+                    trace.lock().unwrap().push((
+                        event.event_type.clone(),
+                        event.target,
+                        event.buttons(),
+                        doc.has_pointer_capture(owner, pointer),
+                    ));
+                }), ListenerOptions::capture(true));
+            }
+
+            doc.process_mouse_event(HtmlEventType::PointerDown, (12.0, 9.0), 0);
+            assert!(doc.has_pointer_capture(owner, pointer));
+            doc.process_pointer_motion((112.0, 11.0));
+            assert_eq!(doc.element_from_point(112.0, 11.0), Some(peer));
+            doc.process_mouse_event(terminal, (112.0, 11.0), 0);
+            assert!(!doc.has_pointer_capture(owner, pointer));
+            assert_eq!(*trace.lock().unwrap(), vec![
+                ("gotpointercapture".to_owned(), owner, 1, true),
+                ("pointermove".to_owned(), owner, 1, true),
+                (terminal.as_str().to_owned(), owner, 0, true),
+                ("lostpointercapture".to_owned(), owner, 0, false),
+            ]);
+        }
+    }
+
+    #[test]
+    fn native_mouse_capture_revalidates_owner_after_got_notification() {
+        use crate::dom::{
+            events::{DOCUMENT_TARGET, ListenerOptions, WINDOW_TARGET},
+            HtmlEventType,
+        };
+        use std::sync::{Arc, Mutex};
+
+        let mut doc = crate::parse_html(
+            concat!(
+                "<style>body{margin:0}div{position:absolute;top:0;width:80px;height:50px}",
+                "#owner{left:0}#peer,#cover{left:100px}</style>",
+                "<div id=owner></div><div id=peer></div><div id=cover></div>",
+            ),
+        );
+        let mut layout = crate::layout::LayoutEngine::new();
+        layout.viewport_h = 100.0;
+        layout.layout(&mut doc, 200.0);
+        let owner = doc.get_element_by_id("owner").unwrap();
+        let peer = doc.get_element_by_id("peer").unwrap();
+        let cover = doc.get_element_by_id("cover").unwrap();
+        let body = doc.body().unwrap();
+        doc.process_pointer_motion((12.0, 9.0));
+
+        let trace = Arc::new(Mutex::new(Vec::new()));
+        for kind in ["gotpointercapture", "lostpointercapture", "pointerout", "pointermove"] {
+            let trace = trace.clone();
+            doc.add_event_listener(WINDOW_TARGET, kind, Box::new(move |event, _| {
+                trace.lock().unwrap().push((event.event_type.clone(), event.target));
+            }), ListenerOptions::capture(true));
+        }
+        doc.add_event_listener(owner, "pointerdown", Box::new(move |_, doc| {
+            assert_eq!(doc.set_pointer_capture(owner, MOUSE_POINTER_ID), Ok(()));
+        }), ListenerOptions::default());
+        let observed = trace.clone();
+        doc.add_event_listener(owner, "gotpointercapture", Box::new(move |_, doc| {
+            doc.remove_child(owner);
+            doc.remove_child(cover);
+            doc.append_child(body, owner);
+            assert!(!doc.has_pointer_capture(owner, MOUSE_POINTER_ID));
+            assert_eq!(*observed.lock().unwrap(), vec![("gotpointercapture".to_owned(), owner)]);
+        }), ListenerOptions::default());
+
+        doc.process_mouse_event(HtmlEventType::PointerDown, (12.0, 9.0), 0);
+        let cached_hit = doc.element_from_point(112.0, 11.0);
+        assert_eq!(cached_hit, Some(cover));
+        doc.process_pointer_motion_with_hit((112.0, 11.0), cached_hit);
+        assert_eq!(*trace.lock().unwrap(), vec![
+            ("gotpointercapture".to_owned(), owner),
+            ("lostpointercapture".to_owned(), DOCUMENT_TARGET),
+            ("pointerout".to_owned(), owner),
+            ("pointermove".to_owned(), peer),
+        ]);
+    }
 }
 
 #[cfg(test)]
@@ -275,6 +578,7 @@ impl Document {
             changed |= self.set_active_target(0);
         }
         self.mousedown_target = 0;
+        self.set_svg_use_press_path(None);
         self.pointer_activation_target = None;
         self.pointer_snapshot = None;
         self.pointer_buttons = 0;
@@ -288,10 +592,17 @@ impl Document {
     }
 
     pub(crate) fn cancel_pending_input(&mut self) -> bool {
+        let touch_canceled = self.cancel_touch_contacts();
         let armed = self.keyboard_space_target != 0 || self.keyboard_activation_target.is_some();
         self.keyboard_space_target = 0;
         self.keyboard_activation_target = None;
-        self.cancel_pointer_input() || armed
+        if let Some(snapshot) = self.pointer_snapshot.filter(|snapshot|
+            snapshot.capture.current != 0 || snapshot.capture.pending != 0
+        ) {
+            return self.process_mouse_event(crate::dom::HtmlEventType::PointerCancel, snapshot.doc_pos, snapshot.button)
+                || armed || touch_canceled;
+        }
+        self.cancel_pointer_input() || armed || touch_canceled
     }
 
     /// A pointer event with no modifier keys held.
@@ -341,31 +652,46 @@ impl Document {
     pub(crate) fn process_pointer_motion_with_hit(
         &mut self, doc_pt: (f32, f32), sampled_hit: Option<u32>,
     ) -> bool {
+        self.process_pointer_motion_sample(doc_pt, sampled_hit, false)
+    }
+
+    fn process_pointer_motion_sample(
+        &mut self, doc_pt: (f32, f32), sampled_hit: Option<u32>, capture_prepared: bool,
+    ) -> bool {
         use crate::dom::HtmlEventType;
         if self.open_picker != 0 || self.select_popup().is_some_and(|popup| popup.contains(doc_pt)) {
             let mut changed = self.process_mouse_event(HtmlEventType::MouseMove, doc_pt, 0);
             changed |= self.process_mouse_event(HtmlEventType::PointerMove, doc_pt, 0);
             return changed;
         }
-        let mut target = self.normalize_pointer_target(
-            sampled_hit.unwrap_or_else(|| self.pointer_hit(doc_pt, 0).unwrap_or(0)));
-        if self.is_inert(target) { target = 0; }
+        let event = self.mouse_motion_event(doc_pt);
+        // The earlier BrowserView hit cannot survive author mutations from
+        // notifying a capture change.
+        let can_reuse_hit = self.pointer_snapshot.is_none_or(|snapshot| {
+            snapshot.capture.current == 0 && snapshot.capture.pending == 0
+        });
+        let sampled_hit = sampled_hit.filter(|_| can_reuse_hit);
+        let mut changed = !capture_prepared && self.process_pending_mouse_capture(&event);
+        let (target, svg_path) = if let Some(target) = self.mouse_capture_target() {
+            (target, None)
+        } else {
+            self.sample_pointer_event_target(doc_pt, 0, sampled_hit)
+        };
         let path = self.input_propagation_path(target);
-        let mut changed = self.dispatch_pointer_boundary(doc_pt, target);
+        changed |= self.dispatch_pointer_boundary(doc_pt, target, svg_path.as_deref());
         changed |= self.update_pointer_hover(target);
         let surviving_target = |doc: &Document| {
             if doc.is_connected(target) { target } else {
                 path.iter().rev().find_map(|(id, _)| doc.is_connected(*id).then_some(*id)).unwrap_or(0)
             }
         };
-        changed |= self.process_mouse_event_at_target(
-            HtmlEventType::PointerMove, doc_pt, 0, false, false, false, false,
-            Some(surviving_target(self)),
-        );
-        changed |= self.process_mouse_event_at_target(
-            HtmlEventType::MouseMove, doc_pt, 0, false, false, false, false,
-            Some(surviving_target(self)),
-        );
+        for event in [HtmlEventType::PointerMove, HtmlEventType::MouseMove] {
+            let surviving = surviving_target(self);
+            let svg_path = svg_path.as_deref().filter(|_| surviving == target);
+            changed |= self.process_mouse_event_with_result(
+                event, doc_pt, 0, false, false, false, false, MouseEventTarget::SampledMotion(surviving), None, svg_path,
+            );
+        }
         changed
     }
 
@@ -378,8 +704,20 @@ impl Document {
     }
 
     pub(crate) fn track_pointer_hover(&mut self, doc_pt: (f32, f32)) -> bool {
-        let target = self.normalize_pointer_target(self.pointer_hit(doc_pt, 0).unwrap_or(0));
-        self.update_pointer_hover(target)
+        let hit = self.pointer_hit_with_instance(doc_pt, 0);
+        let target = self.normalize_pointer_target(hit.as_ref().map_or(0, |hit| hit.target));
+        let hover = hit.filter(|hit| hit.target == target).and_then(|hit| hit.svg_use)
+            .and_then(|hit| self.resolve_svg_use_event_path(&hit));
+        let old_leaf = self.svg_use_hover_path().last().map(|leaf| leaf.id);
+        let new_leaf = hover.as_deref().and_then(<[_]>::last).map(|leaf| leaf.id);
+        let instance_changed = old_leaf != new_leaf && self.stylesheet.has_hover_selectors();
+        self.set_svg_use_hover_path(hover);
+        let changed = self.update_pointer_hover(target);
+        if instance_changed && !self.hover_changed {
+            self.prev_hovered_box = self.hovered_box;
+            self.hover_changed = true;
+        }
+        changed || instance_changed
     }
 
     fn process_mouse_event_at_target(
@@ -389,9 +727,88 @@ impl Document {
         button: u8,
         ctrl: bool,
         shift: bool,
-        _alt: bool,
+        alt: bool,
         meta: bool,
         target: Option<u32>,
+    ) -> bool {
+        self.process_mouse_event_with_result(etype, doc_pt, button, ctrl, shift, alt, meta,
+            target.map_or(MouseEventTarget::Sample, MouseEventTarget::Hit), None, None)
+    }
+
+    /// Dispatch the pointer half first when a mouse release can affect capture.
+    /// Replay completes the compatibility half after the native pointerup listener.
+    pub(crate) fn begin_captured_pointer_up(
+        &mut self, point: (f32, f32), button: u8, ctrl: bool, shift: bool, alt: bool, meta: bool,
+    ) -> Option<bool> {
+        let snapshot = self.pointer_snapshot.as_mut()?;
+        if snapshot.capture.current == 0 && snapshot.capture.pending == 0 {
+            return None;
+        }
+        snapshot.captured_up_pending = true;
+        let mut changed = self.process_mouse_event_with_modifiers(
+            crate::dom::HtmlEventType::PointerUp, point, button, ctrl, shift, alt, meta);
+        if self.pointer_snapshot.is_some_and(|snapshot|
+            snapshot.captured_up_pending && !self.is_connected(snapshot.target))
+        {
+            // A pointerup with no connected target cannot reach the Replay
+            // window observer. Finish the paired release at this entry point.
+            changed |= self.complete_captured_pointer_up(ctrl, shift, alt, meta);
+        }
+        Some(changed)
+    }
+
+    pub(crate) fn complete_captured_pointer_up(
+        &mut self, ctrl: bool, shift: bool, alt: bool, meta: bool,
+    ) -> bool {
+        use crate::dom::{HtmlEvent, HtmlEventType};
+        let Some(snapshot) = self.pointer_snapshot.filter(|snapshot| snapshot.captured_up_pending) else {
+            return false;
+        };
+        self.pointer_snapshot.as_mut().unwrap().captured_up_pending = false;
+        let override_target = (snapshot.capture.current != 0 && self.is_connected(snapshot.target))
+            .then_some(snapshot.target);
+        let mut changed = false;
+        if self.pointer_buttons == 0 {
+            let mut event = HtmlEvent::new(HtmlEventType::PointerUp);
+            event.target = snapshot.target;
+            event.doc_pos = snapshot.doc_pos;
+            event.client_pos = snapshot.client_pos;
+            event.button = snapshot.button;
+            event.ctrl_key = ctrl;
+            event.shift_key = shift;
+            event.alt_key = alt;
+            event.meta_key = meta;
+            changed |= self.finish_mouse_capture(&event);
+        }
+        changed | self.process_mouse_event_with_result(
+            HtmlEventType::MouseUp, snapshot.doc_pos, snapshot.button, ctrl, shift, alt, meta,
+            override_target.map_or(MouseEventTarget::Sample, MouseEventTarget::CapturedRelease), None, None,
+        )
+    }
+
+    pub(crate) fn process_context_menu(
+        &mut self, doc_pt: (f32, f32), ctrl: bool, shift: bool, alt: bool, meta: bool,
+    ) -> (bool, crate::dom::HtmlEvent) {
+        let mut event = crate::dom::HtmlEvent::new(crate::dom::HtmlEventType::ContextMenu);
+        let changed = self.process_mouse_event_with_result(
+            crate::dom::HtmlEventType::ContextMenu, doc_pt, 2, ctrl, shift, alt, meta,
+            MouseEventTarget::Sample, Some(&mut event), None,
+        );
+        (changed, event)
+    }
+
+    fn process_mouse_event_with_result(
+        &mut self,
+        etype: crate::dom::HtmlEventType,
+        doc_pt: (f32, f32),
+        button: u8,
+        ctrl: bool,
+        shift: bool,
+        _alt: bool,
+        meta: bool,
+        target: MouseEventTarget,
+        result: Option<&mut crate::dom::HtmlEvent>,
+        sampled_svg_path: Option<&[crate::svg::instance::SvgUseEventHandle]>,
     ) -> bool {
         // Ctrl on the platforms that use it, ⌘ on the one that does not — the
         // same pair every other modified gesture answers to.
@@ -415,6 +832,21 @@ impl Document {
         // last event's target/coordinates instead of hit-testing a new point.
         if etype == HtmlEventType::PointerCancel {
             let snapshot = self.pointer_snapshot;
+            if let Some(snapshot) = snapshot.filter(|snapshot|
+                snapshot.capture.current != 0 || snapshot.capture.pending != 0
+            ) {
+                let mut event = HtmlEvent::new(etype);
+                event.doc_pos = snapshot.doc_pos;
+                event.client_pos = snapshot.client_pos;
+                event.button = snapshot.button;
+                let mut changed = self.process_pending_mouse_capture(&event);
+                event.target = self.mouse_capture_target().unwrap_or(snapshot.target);
+                changed |= self.svg_trigger_event(event.target, etype.as_str());
+                let (handled, event) = self.dispatch_input_event(event);
+                changed |= handled | self.finish_mouse_capture(&event);
+                changed |= self.cancel_pointer_input();
+                return changed;
+            }
             let target = snapshot.map_or(0, |snapshot| snapshot.target);
             let mut event = HtmlEvent::new(etype);
             event.target = target;
@@ -452,33 +884,45 @@ impl Document {
         evt.doc_pos = doc_pt;
         evt.client_pos = client_pos;
         evt.button = button;
-        let mut hit_node_id = target.unwrap_or_else(|| self.pointer_hit(doc_pt, button).unwrap_or(0));
-        hit_node_id = self.normalize_pointer_target(hit_node_id);
-        if self.is_inert(hit_node_id) {
-            hit_node_id = 0;
-        }
+        evt.ctrl_key = ctrl;
+        evt.shift_key = shift;
+        evt.alt_key = _alt;
+        evt.meta_key = meta;
+        let pointer_event = matches!(etype,
+            HtmlEventType::PointerDown | HtmlEventType::PointerMove | HtmlEventType::PointerUp);
+        let mouse_event = matches!(etype,
+            HtmlEventType::MouseDown | HtmlEventType::MouseMove | HtmlEventType::MouseUp);
+        let mut redraw = pointer_event && !matches!(target, MouseEventTarget::SampledMotion(_))
+            && self.process_pending_mouse_capture(&evt);
+        let captured_release = match target {
+            MouseEventTarget::CapturedRelease(target) => Some(target),
+            _ => None,
+        };
+        let capture_target = captured_release.or_else(|| {
+            if pointer_event || mouse_event { self.mouse_capture_target() } else { None }
+        });
+        let (hit_node_id, svg_path) = if let Some(captured) = capture_target {
+            (captured, None)
+        } else if let MouseEventTarget::Hit(target) | MouseEventTarget::SampledMotion(target) = target {
+            (self.pointer_event_target(doc_pt, target), None)
+        } else {
+            self.sample_pointer_event_target(doc_pt, button, None)
+        };
+        let svg_path = if capture_target.is_none() { svg_path.as_deref().or(sampled_svg_path) } else { None };
         evt.target = hit_node_id;
-        if matches!(
-            etype,
-            HtmlEventType::MouseDown
-                | HtmlEventType::MouseMove
-                | HtmlEventType::MouseUp
-                | HtmlEventType::PointerDown
-                | HtmlEventType::PointerMove
-                | HtmlEventType::PointerUp
-        ) {
+        if pointer_event || mouse_event {
             self.pointer_snapshot = Some(PointerSnapshot {
                 target: hit_node_id,
                 doc_pos: evt.doc_pos,
                 client_pos: evt.client_pos,
                 button,
+                capture: self.pointer_snapshot.map_or_else(PointerCaptureTargets::default, |snapshot| snapshot.capture),
+                captured_up_pending: self.pointer_snapshot.is_some_and(|snapshot| snapshot.captured_up_pending),
             });
         }
-
-        let mut redraw = false;
         match etype {
             HtmlEventType::MouseMove => {
-                redraw |= self.dispatch_pointer_boundary(doc_pt, hit_node_id);
+                redraw |= self.dispatch_pointer_boundary(doc_pt, hit_node_id, svg_path);
                 if hit_node_id != 0 && self.svg_trigger_event(hit_node_id, etype.as_str()) {
                     redraw = true;
                 }
@@ -531,11 +975,10 @@ impl Document {
                 if button == 0 {
                     redraw |= self.set_active_target(hit_node_id);
                 }
-                if etype == HtmlEventType::MouseDown {
-                    if button == 0 {
-                        self.keyboard_space_target = 0;
-                    }
+                if etype == HtmlEventType::MouseDown && button == 0 {
+                    self.keyboard_space_target = 0;
                     self.mousedown_target = hit_node_id;
+                    self.set_svg_use_press_path(svg_path.map(<[_]>::to_vec));
                     // Arm drag state machine.
                     self.drag_source = hit_node_id;
                     self.drag_start_doc_pt = doc_pt;
@@ -544,7 +987,7 @@ impl Document {
                 // Focus change on click.
                 // Only interactive (focusable) elements receive focus on click.
                 // Clicking a non-focusable element blurs the current focus.
-                if etype == HtmlEventType::MouseDown {
+                if etype == HtmlEventType::MouseDown && button == 0 {
                     // Walk up from hit target to find the nearest focusable ancestor
                     let focus_target_id = if hit_node_id != 0 {
                         if let Some(hit) = self.get_node(hit_node_id) {
@@ -583,7 +1026,7 @@ impl Document {
                 // there, which is what makes the first `input` fire before any
                 // movement at all.
                 let range_id = find_form_parent_id(&self.root, hit_node_id);
-                if self.is_range_input(range_id) && !self.is_actually_disabled(range_id) {
+                if button == 0 && self.is_range_input(range_id) && !self.is_actually_disabled(range_id) {
                     self.range_drag_origin = self
                         .find_webcore(range_id)
                         .map(input_value)
@@ -602,7 +1045,7 @@ impl Document {
                 // pointer reached is the value that gets committed — and
                 // before any of the click routing below, which must not see a
                 // range at all.
-                if self.dragging_range != 0 {
+                if button == 0 && self.dragging_range != 0 {
                     let range_id = self.dragging_range;
                     if self.drag_range_to(range_id, doc_pt) {
                         redraw = true;
@@ -613,6 +1056,7 @@ impl Document {
                     redraw |= self.set_active_target(0);
                 }
                 if etype == HtmlEventType::MouseUp {
+                    let pressed_svg_path = self.take_svg_use_press_path();
                     // DragEnd if drag was active; save flag before resetting.
                     let was_dragging = self.drag_active;
                     if was_dragging {
@@ -732,7 +1176,8 @@ impl Document {
                     // Descendant boundaries within one control/link do not
                     // cancel a click. Resolve its current common ancestor;
                     // MouseUp itself retains the independently sampled target.
-                    let click_target = self.common_pointer_click_target(self.mousedown_target, hit_node_id);
+                    let click_target = captured_release.or_else(||
+                        self.common_pointer_click_target(self.mousedown_target, hit_node_id));
                     //
                     // ⚠ An OPEN DROPDOWN relaxes the first half, for the reason
                     // the picker above is handled before this gate at all: the
@@ -754,7 +1199,17 @@ impl Document {
                         click.doc_pos = doc_pt;
                         click.client_pos = client_pos;
                         click.button = button;
-                        let (click_handled, click) = self.dispatch_input_event(click);
+                        let click_svg_path = if hit_node_id == evt.target && self.mousedown_target == hit_node_id {
+                            pressed_svg_path.as_deref().zip(svg_path).and_then(|(pressed, released)| {
+                                let end = pressed.iter().zip(released).take_while(|(a, b)| a.id == b.id)
+                                    .enumerate().filter_map(|(index, (a, _))| a.corresponding.is_some().then_some(index)).last()?;
+                                Some(&released[..=end])
+                            })
+                        } else {
+                            None
+                        };
+                        let (click_handled, click) =
+                            self.dispatch_input_event_with_svg_use(click, click_svg_path, None);
                         if click_handled {
                             redraw = true;
                         }
@@ -798,28 +1253,6 @@ impl Document {
                                     redraw = true;
                                 }
                             }
-                            // **Activating a `<summary>` toggles its `<details>`**
-                            // (HTML §4.11.1). The summary already draws a pointer
-                            // cursor and a disclosure marker, so the control looked
-                            // interactive and did nothing — the cursor promised an
-                            // interaction that was never wired.
-                            if hit_node_id != 0 && button == 0 {
-                                if let Some(details_id) = self.summary_details(hit_node_id) {
-                                    let open = self
-                                        .find_webcore(details_id)
-                                        .map(|n| n.attributes.contains_key("open"))
-                                        .unwrap_or(false);
-                                    if open {
-                                        self.remove_attribute(details_id, "open");
-                                    } else {
-                                        self.set_attribute(details_id, "open", "");
-                                    }
-                                    // Attribute APIs own selector invalidation,
-                                    // including ancestor/sibling dependencies.
-                                    redraw = true;
-                                }
-                            }
-
                             {
                                 // Check if clicking a select to open it
                                 let effective_id = find_form_parent_id(&self.root, hit_node_id);
@@ -882,7 +1315,7 @@ impl Document {
                                     // The painted well follows ancestor scrolling and transforms.
                                     let local_point = self
                                         .client_rect_transform(effective_id)
-                                        .and_then(|transform| transform.invert())
+                                        .and_then(|transform| transform.checked_invert())
                                         .map(|inverse| {
                                             let mut point = tiny_skia::Point::from_xy(
                                                 client_pos.0,
@@ -934,12 +1367,14 @@ impl Document {
                         }
 
                         // DblClick: same target within 400 ms.
+                        let click_identity = click_svg_path.and_then(|path| path.last())
+                            .map_or(hit_node_id, |leaf| leaf.id);
                         if self.get_node(hit_node_id).is_none() {
                             self.last_click_target = 0;
                             self.last_click_time = None;
                         } else {
                         let now = std::time::Instant::now();
-                        let is_dbl = self.last_click_target == hit_node_id
+                        let is_dbl = self.last_click_target == click_identity
                             && self
                                 .last_click_time
                                 .map(|t| t.elapsed().as_millis() < 400)
@@ -950,14 +1385,14 @@ impl Document {
                             dbl.doc_pos = doc_pt;
                             dbl.client_pos = client_pos;
                             dbl.button = button;
-                            if self.dispatch_input_event(dbl).0 {
+                            if self.dispatch_input_event_with_svg_use(dbl, click_svg_path, None).0 {
                                 redraw = true;
                             }
                             // Reset so triple-click doesn't re-trigger.
                             self.last_click_target = 0;
                             self.last_click_time = None;
                         } else {
-                            self.last_click_target = hit_node_id;
+                            self.last_click_target = click_identity;
                             self.last_click_time = Some(now);
                         }
                         }
@@ -987,7 +1422,7 @@ impl Document {
             _ => {}
         }
 
-        let (handled, evt) = self.dispatch_input_event(evt);
+        let (handled, evt) = self.dispatch_input_event_with_svg_use(evt, svg_path, None);
         if handled {
             redraw = true;
         }
@@ -1006,21 +1441,39 @@ impl Document {
             }
         }
 
+        if etype == HtmlEventType::PointerUp && self.pointer_buttons == 0
+            && !self.pointer_snapshot.is_some_and(|snapshot| snapshot.captured_up_pending)
+        {
+            redraw |= self.finish_mouse_capture(&evt);
+        }
+        if let Some(result) = result { *result = evt; }
         redraw
+    }
+
+    fn finish_mouse_capture(&mut self, event: &HtmlEvent) -> bool {
+        let Some(snapshot) = self.pointer_snapshot.as_mut() else { return false };
+        if snapshot.capture.pending == 0 && snapshot.capture.current == 0 {
+            return false;
+        }
+        snapshot.capture.pending = 0;
+        let mut changed = self.process_pending_mouse_capture(event);
+        let point = event.doc_pos;
+        let (target, svg_path) = self.sample_pointer_event_target(point, event.button, None);
+        changed |= self.dispatch_pointer_boundary(point, target, svg_path.as_deref());
+        changed | self.update_pointer_hover(target)
     }
 
     /// Dispatch `MouseOver` on the new hover target and `MouseOut` on the previous one.
     /// Called from the renderer on every `CursorMoved` event.
     /// Returns `true` if listeners were fired (caller should redraw).
     pub fn dispatch_over_out(&mut self, doc_pt: (f32, f32)) -> bool {
-        let raw_new_id = self.pointer_hit(doc_pt, 0).unwrap_or(0);
-        let new_id = self.normalize_pointer_target(raw_new_id);
-        self.dispatch_pointer_boundary(doc_pt, new_id)
+        let (new_id, svg_path) = self.sample_pointer_event_target(doc_pt, 0, None);
+        self.dispatch_pointer_boundary(doc_pt, new_id, svg_path.as_deref())
     }
 
     pub(crate) fn leave_pointer(&mut self) -> bool {
         let changed = self.hovered_box != 0;
-        let redraw = self.dispatch_pointer_boundary((-1.0, -1.0), 0);
+        let redraw = self.dispatch_pointer_boundary((-1.0, -1.0), 0, None);
         if changed {
             if !self.hover_changed {
                 self.prev_hovered_box = self.hovered_box;
@@ -1031,13 +1484,27 @@ impl Document {
         redraw || changed
     }
 
-    fn dispatch_pointer_boundary(&mut self, doc_pt: (f32, f32), new_id: u32) -> bool {
+    fn dispatch_pointer_boundary(
+        &mut self,
+        doc_pt: (f32, f32),
+        new_id: u32,
+        new_svg_path: Option<&[crate::svg::instance::SvgUseEventHandle]>,
+    ) -> bool {
         use crate::dom::{HtmlEvent, HtmlEventType};
         let client_pos = (doc_pt.0 - self.scroll_x, doc_pt.1 - self.scroll_y);
         let old_id = self.hovered_box;
-        if new_id == old_id {
+        let stored_svg_path = self.take_svg_use_hover_path();
+        let old_svg_path = stored_svg_path.as_deref().filter(|path| {
+            path.last().is_some_and(|leaf| leaf.outer_host == old_id)
+        });
+        let leaf_id = |path: Option<&[crate::svg::instance::SvgUseEventHandle]>| {
+            path.and_then(|path| path.last().map(|leaf| leaf.id))
+        };
+        if new_id == old_id && leaf_id(new_svg_path) == leaf_id(old_svg_path) {
+            self.set_svg_use_hover_path(stored_svg_path);
             return false;
         }
+        self.set_svg_use_hover_path(new_svg_path.map(<[_]>::to_vec));
 
         // Snapshot both paths before listeners can mutate the tree. Only the
         // differing suffixes cross a boundary; shared ancestors stay hovered.
@@ -1054,8 +1521,13 @@ impl Document {
                 })
                 .collect::<Vec<_>>()
         };
-        let old_path = path(old_id);
-        let new_path = path(new_id);
+        let mut old_path = path(old_id);
+        let mut new_path = path(new_id);
+        for (path, instances) in [(&mut old_path, old_svg_path), (&mut new_path, new_svg_path)] {
+            if let Some(instances) = instances {
+                path.extend(instances.iter().filter(|entry| entry.corresponding.is_some()).map(|entry| entry.id));
+            }
+        }
         let shared = old_path
             .iter()
             .zip(&new_path)
@@ -1064,34 +1536,44 @@ impl Document {
         let leaving = &old_path[shared..];
         let entering = &new_path[shared..];
 
-        let mut redraw = false;
+        let mut redraw = leaf_id(new_svg_path) != leaf_id(old_svg_path)
+            && self.stylesheet.has_hover_selectors();
         macro_rules! ev {
-            ($t:expr_2021, $tgt:expr_2021, $rel:expr_2021) => {{
+            ($t:expr_2021, $tgt:expr_2021, $rel:expr_2021, $path:expr_2021, $related:expr_2021) => {{
                 let mut e = HtmlEvent::new($t);
-                e.target = $tgt;
+                let svg_target = $path.and_then(|path| {
+                    path.iter().position(|entry| entry.id == $tgt).map(|end| &path[..=end])
+                });
+                e.target = svg_target.map_or($tgt, |path| path[0].outer_host);
                 e.related_target = $rel;
                 e.doc_pos = doc_pt;
                 e.client_pos = client_pos;
                 // Event type controls bubbling; capture still uses the common
                 // propagation helper for each ancestor-targeted enter/leave.
-                self.dispatch_input_event(e).0
+                self.dispatch_input_event_with_svg_use(e, svg_target, $related).0
             }};
         }
-        if old_id != 0 {
-            redraw |= ev!(HtmlEventType::PointerOut, old_id, new_id);
-            redraw |= ev!(HtmlEventType::MouseOut, old_id, new_id);
-        }
-        for &id in leaving.iter().rev() {
-            redraw |= ev!(HtmlEventType::PointerLeave, id, new_id);
-            redraw |= ev!(HtmlEventType::MouseLeave, id, new_id);
-        }
-        if new_id != 0 {
-            redraw |= ev!(HtmlEventType::PointerOver, new_id, old_id);
-            redraw |= ev!(HtmlEventType::MouseOver, new_id, old_id);
-        }
-        for &id in entering {
-            redraw |= ev!(HtmlEventType::PointerEnter, id, old_id);
-            redraw |= ev!(HtmlEventType::MouseEnter, id, old_id);
+        // Pointer Events §"Mapping for devices that support hover": the whole
+        // pointer boundary sequence (out, leave*, over, enter*) precedes the
+        // compatibility mouse boundary sequence, as in Blink's two dispatchers.
+        for [out, leave, over, enter] in [
+            [HtmlEventType::PointerOut, HtmlEventType::PointerLeave,
+                HtmlEventType::PointerOver, HtmlEventType::PointerEnter],
+            [HtmlEventType::MouseOut, HtmlEventType::MouseLeave,
+                HtmlEventType::MouseOver, HtmlEventType::MouseEnter],
+        ] {
+            if old_id != 0 {
+                redraw |= ev!(out, leaf_id(old_svg_path).unwrap_or(old_id), new_id, old_svg_path, new_svg_path);
+            }
+            for &id in leaving.iter().rev() {
+                redraw |= ev!(leave, id, new_id, old_svg_path, new_svg_path);
+            }
+            if new_id != 0 {
+                redraw |= ev!(over, leaf_id(new_svg_path).unwrap_or(new_id), old_id, new_svg_path, old_svg_path);
+            }
+            for &id in entering {
+                redraw |= ev!(enter, id, old_id, new_svg_path, old_svg_path);
+            }
         }
 
         // Also dispatch through NodeId-based event system
@@ -1124,6 +1606,33 @@ impl Document {
 }
 
 impl Document {
+    pub(crate) fn sample_touch_start_target(&mut self, client: (f32, f32)) -> Option<u32> {
+        let (width, height) = self.viewport();
+        if !(0.0..=width).contains(&client.0) || !(0.0..=height).contains(&client.1) {
+            return None;
+        }
+        let point = (client.0 + self.scroll_x, client.1 + self.scroll_y);
+        let (target, _) = self.sample_pointer_event_target(point, 0, None);
+        self.is_element(target).then_some(target)
+    }
+
+    fn sample_pointer_event_target(
+        &mut self,
+        point: (f32, f32),
+        button: u8,
+        sampled_hit: Option<u32>,
+    ) -> (u32, Option<Vec<crate::svg::instance::SvgUseEventHandle>>) {
+        if let Some(id) = sampled_hit.filter(|&id| self.tag_name(id) != Some("use")) {
+            return (self.pointer_event_target(point, id), None);
+        }
+        let hit = self.pointer_hit_with_instance(point, button);
+        let id = sampled_hit.or_else(|| hit.as_ref().map(|hit| hit.target)).unwrap_or(0);
+        let target = self.pointer_event_target(point, id);
+        let path = hit.filter(|hit| hit.target == target).and_then(|hit| hit.svg_use)
+            .and_then(|hit| self.resolve_svg_use_event_path(&hit));
+        (target, path)
+    }
+
     fn common_pointer_click_target(&self, pressed: u32, released: u32) -> Option<u32> {
         if pressed == 0 || released == 0 { return None; }
         // get_node authenticates membership in the live tree, including shadow
@@ -1139,6 +1648,17 @@ impl Document {
             .filter_map(|(entry, _)| self.get_node(entry.0)
                 .filter(|node| node.is_element()).map(|node| node.node_id))
             .last()
+    }
+
+    fn pointer_event_target(&self, point: (f32, f32), hit: u32) -> u32 {
+        let target = self.normalize_pointer_target(hit);
+        // Preserve the required root target during rendering suppression,
+        // including when an open modal would make that root inert.
+        if self.is_inert(target) && self.render_suppressed_pointer_target() != Some(target) {
+            self.backdrop_hit_target(point).unwrap_or(0)
+        } else {
+            target
+        }
     }
 
     fn normalize_pointer_target(&self, target_id: u32) -> u32 {

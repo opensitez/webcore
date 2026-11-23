@@ -25,6 +25,7 @@ pub enum CssValue {
     PreparedPaint(std::sync::Arc<crate::css::PreparedPaint>),
     /// Checked grid/template/area declarations, shared across cascade targets.
     PreparedGridTemplate(std::sync::Arc<crate::css::grid_parse::PreparedGridTemplate>),
+    PreparedGridPlacement(std::sync::Arc<crate::css::grid_parse::PreparedGridPlacement>),
     PaintOrder(crate::types::PaintOrder),
     BoxAlignment(crate::css::box_alignment::AlignmentDeclaration),
     TextDecoration(std::sync::Arc<crate::css::value_parse::PreparedTextDecoration>),
@@ -57,6 +58,10 @@ pub enum CssValue {
     TextAlign(TextAlign),
     TextTransform(TextTransform),
     WhiteSpace(WhiteSpace),
+    WhiteSpaceCollapse(WhiteSpaceCollapse),
+    TextWrapMode(TextWrapMode),
+    TextWrapStyle(TextWrapStyle),
+    TextWrap(TextWrapMode, TextWrapStyle),
     FontWeight(FontWeight),
     FontStyle(FontStyle),
     FlexDirection(FlexDirection),
@@ -68,6 +73,8 @@ pub enum CssValue {
     ListStyleType(ListStyleType),
     ListStylePosition(ListStylePosition),
     WordBreak(WordBreak),
+    OverflowWrap(OverflowWrap),
+    Hyphens(Hyphens),
     BorderStyle(BorderStyleValue),
     VerticalAlign(VerticalAlign),
     CaptionSide(CaptionSide),
@@ -77,6 +84,8 @@ pub enum CssValue {
     Unset,
     Revert,
     RevertLayer,
+    /// css-cascade-6 `revert-rule`: the declaration acts as absent.
+    RevertRule,
     /// Unparsed string — fallback for complex values, var() references,
     /// and properties that haven't been converted to typed form yet.
     Raw(String),

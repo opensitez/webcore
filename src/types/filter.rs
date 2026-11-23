@@ -12,6 +12,10 @@ use std::collections::{HashMap, HashSet};
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct CssFilters {
     pub ops: Vec<FilterOp>,
+    /// Bit `i` set: `ops[i]` is a `drop-shadow()` whose color is (or derives
+    /// from) `currentcolor`. Filter Effects 1 §tainted-filter-primitives:
+    /// such a shadow taints the input of the `url()` filters after it.
+    pub current_color_shadows: u32,
 }
 
 impl CssFilters {
@@ -49,7 +53,24 @@ impl CssFilters {
             };
             ops.push(from.interpolate(to, progress)?);
         }
-        Some(Self { ops })
+        // An interpolated color is a mix that includes `currentcolor`.
+        Some(Self { ops, current_color_shadows: self.current_color_shadows | other.current_color_shadows })
+    }
+
+    /// Filter Effects 1 §15.4: matching functions accumulate pairwise (the
+    /// shorter list padded with initial values) as `a + b - initial`.
+    pub(crate) fn accumulate(&self, other: &Self) -> Option<Self> {
+        if !self.can_interpolate(other) {
+            return None;
+        }
+        let ops = (0..self.ops.len().max(other.ops.len())).map(|index| {
+            match (self.ops.get(index), other.ops.get(index)) {
+                (Some(a), Some(b)) => a.accumulate(b),
+                (Some(op), None) | (None, Some(op)) => Some(op.clone()),
+                (None, None) => None,
+            }
+        }).collect::<Option<Vec<_>>>()?;
+        Some(Self { ops, current_color_shadows: self.current_color_shadows | other.current_color_shadows })
     }
 
     /// Resolved filter lengths serialize in pixels, so explicit inheritance
@@ -89,6 +110,7 @@ impl CssFilters {
                     };
                     format!("drop-shadow({color} {dx}px {dy}px {blur}px)")
                 }
+                FilterOp::Url(url) => format!("url(\"{}\")", url.replace('\\', "\\\\").replace('"', "\\\"")),
             })
             .collect::<Vec<_>>()
             .join(" ")
@@ -112,6 +134,10 @@ pub enum FilterOp {
         blur: f32,
         color: Color,
     },
+    /// Filter Effects 1 `<url>`: a reference to an SVG `<filter>` element,
+    /// resolved at paint time. A reference that names no `<filter>` makes the
+    /// whole chain a no-op.
+    Url(String),
 }
 
 impl FilterOp {
@@ -133,7 +159,41 @@ impl FilterOp {
                 blur: 0.0,
                 color: Color::TRANSPARENT,
             },
+            Self::Url(url) => Self::Url(url.clone()),
         }
+    }
+
+    fn accumulate(&self, other: &Self) -> Option<Self> {
+        if let (Self::DropShadow { dx: ax, dy: ay, blur: ab, color: ac },
+            Self::DropShadow { dx: bx, dy: by, blur: bb, color: bc }) = (self, other)
+        {
+            return Some(Self::DropShadow { dx: ax + bx, dy: ay + by, blur: (ab + bb).max(0.0),
+                color: crate::types::animation_composition::add_srgb_colors(*ac, *bc) });
+        }
+        if std::mem::discriminant(self) != std::mem::discriminant(other) {
+            return None;
+        }
+        let value = |op: &Self| match op {
+            Self::Blur(v) | Self::Brightness(v) | Self::Contrast(v) | Self::Grayscale(v)
+            | Self::HueRotate(v) | Self::Invert(v) | Self::Opacity(v) | Self::Saturate(v)
+            | Self::Sepia(v) => *v,
+            Self::DropShadow { .. } | Self::Url(_) => 0.0,
+        };
+        let sum = value(self) + value(other) - value(&self.interpolation_identity());
+        let target = match self {
+            Self::Blur(_) => Self::Blur(sum),
+            Self::Brightness(_) => Self::Brightness(sum),
+            Self::Contrast(_) => Self::Contrast(sum),
+            Self::Grayscale(_) => Self::Grayscale(sum),
+            Self::HueRotate(_) => Self::HueRotate(sum),
+            Self::Invert(_) => Self::Invert(sum),
+            Self::Opacity(_) => Self::Opacity(sum),
+            Self::Saturate(_) => Self::Saturate(sum),
+            Self::Sepia(_) => Self::Sepia(sum),
+            Self::DropShadow { .. } | Self::Url(_) => return None,
+        };
+        // A zero-length interpolation applies each function's range clamp.
+        target.interpolate(&target, 1.0)
     }
 
     fn interpolate(&self, other: &Self, progress: f32) -> Option<Self> {

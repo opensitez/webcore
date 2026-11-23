@@ -74,6 +74,7 @@ struct Colors<'a> {
     now: std::time::Instant,
     effects: HashMap<u32, Vec<&'a AnimState>>,
     sampled: HashMap<u32, Color>,
+    keyframes: crate::css::tree_scope::Keyframes<'a>,
 }
 
 impl Colors<'_> {
@@ -82,43 +83,45 @@ impl Colors<'_> {
         let document = self.document;
         let node = indexed_keyframe_sample_node(&document.root, &document.node_index, id)?;
         let inherited = parent_node(&document.root, node, &document.node_index)
-            .and_then(|parent| self.color(parent.node_id)).unwrap_or(node.style.color);
+            .and_then(|parent| self.color(parent.node_id)).unwrap_or(node.style.text.color);
         let owns_color = !node.tag.starts_with('#') && node.style.local_inherited_properties
             & crate::css::property_defs::inherited_property_mask(crate::css::properties::PropertyId::Color) != 0;
-        let mut color = if owns_color { node.style.color } else { inherited };
+        let mut color = if owns_color { node.style.text.color } else { inherited };
         let context = node_transform_sample_context(node, self.document.root_font_px(),
             self.document.viewport_w, self.document.viewport_h);
         if let Some(effects) = self.effects.get(&id) {
             for state in effects {
                 let Some(position) = effect_position(state, self.now) else { continue; };
-                let source = &self.document.stylesheet.keyframes[&state.animation.name];
+                let Some(source) = state.effect_keyframes(&self.keyframes) else { continue; };
                 let underlying = HashMap::from([("color".to_owned(), color_to_rgba(color))]);
                 let stops: Vec<_> = source.iter().filter_map(|stop| {
                     let (_, value) = stop.properties.iter().find(|(name, _)| name == "color")?;
                     let value = resolve_var_references_for_color_scheme(value, &node.style.custom_props,
-                        &node.style.color_scheme);
-                    let _scheme = crate::css::enter_color_scheme(&node.style.color_scheme, false);
+                        &node.style.text.color_scheme);
+                    let _scheme = crate::css::enter_color_scheme(&node.style.text.color_scheme, false);
                     let value = if crate::css::syntax::keyword_eq(&value, "currentcolor")
                         || matches!(crate::css::rule::css_wide_keyword(&value), Some("inherit" | "unset"))
                     { Some(inherited) }
                     else if crate::css::syntax::keyword_eq(&value, "initial") { crate::css::parse_color("CanvasText") }
                     else if crate::css::syntax::keyword_eq(&value, "revert-layer") { Some(color) }
                     else { crate::css::parse_color(&value) }?;
-                    Some(KeyframeStop { offset: stop.offset, timing_fn: stop.timing_fn.clone(),
+                    Some(KeyframeStop { offset: stop.offset, timing_fn: stop.timing_fn.clone(), composition: stop.composition.clone(),
                         properties: vec![("color".into(), color_to_rgba(value))] })
                 }).collect();
                 if stops.is_empty() { continue; }
-                let stops = keyframes_with_synthesized_endpoints(&stops, &underlying);
+                let mut stops = keyframes_with_synthesized_endpoints(&stops, &underlying);
+                compose_keyframe_stops(&mut stops, &underlying, &state.animation.composition, &context);
                 let properties = match position {
                     EffectPosition::Before(reverse) => {
-                        if reverse { stops.last() } else { stops.first() }
+                        let offset = if reverse { 1.0 } else { 0.0 };
+                        stops.iter().rev().find(|stop| stop.offset == offset)
                             .map(|stop| stop.properties.clone()).unwrap_or_default()
                     }
-                    EffectPosition::At(t) => interpolate_keyframe_stops_with_context(&stops, t,
-                        &state.animation.timing_fn, &context),
+                    EffectPosition::At(t) => {
+                        let (t, easing) = super::web_effect_easing(state, t);
+                        interpolate_keyframe_stops_with_context(&stops, t, easing, &context)
+                    }
                 };
-                let properties = compose_animation_properties(properties, &underlying,
-                    &state.animation.composition);
                 if let Some(sample) = properties.iter().find(|(name, _)| name == "color")
                     .and_then(|(_, value)| crate::css::parse_color(value)) { color = sample; }
             }
@@ -135,8 +138,10 @@ impl Colors<'_> {
 }
 
 pub(super) fn frame_colors(document: &Document, now: std::time::Instant) -> HashMap<u32, Color> {
-    let paint_effect = document.active_animations.iter().chain(&document.finished_animations).any(|state|
-        document.stylesheet.keyframes.get(&state.animation.name).is_some_and(|stops|
+    let keyframes = crate::css::tree_scope::Keyframes::new(&document.stylesheet.keyframes, &document.root);
+    let paint_effect = document.active_animations.iter().chain(&document.finished_animations)
+        .filter(|state| !state.is_idle()).any(|state|
+        state.effect_keyframes(&keyframes).is_some_and(|stops|
             stops.iter().any(|stop| stop.properties.iter().any(|(name, _)| dependent_paint(name)))))
         || document.transition_states.values().any(|states|
             states.iter().any(|state| dependent_paint(&state.property)));
@@ -144,7 +149,8 @@ pub(super) fn frame_colors(document: &Document, now: std::time::Instant) -> Hash
     let mut targets = HashSet::new();
     let mut effects: HashMap<u32, Vec<&AnimState>> = HashMap::new();
     for state in document.active_animations.iter().chain(&document.finished_animations) {
-        let Some(stops) = document.stylesheet.keyframes.get(&state.animation.name) else { continue; };
+        if state.is_idle() { continue; }
+        let Some(stops) = state.effect_keyframes(&keyframes) else { continue; };
         let has = |predicate: fn(&str) -> bool| stops.iter().any(|stop|
             stop.properties.iter().any(|(name, _)| predicate(name)));
         if has(|name| name == "color") { effects.entry(state.element_id).or_default().push(state); }
@@ -158,7 +164,7 @@ pub(super) fn frame_colors(document: &Document, now: std::time::Instant) -> Hash
     }
     if targets.is_empty() { return HashMap::new(); }
     for states in effects.values_mut() { states.sort_by_key(|state| state.list_order); }
-    let mut colors = Colors { document, now, effects, sampled: HashMap::new() };
+    let mut colors = Colors { document, now, effects, sampled: HashMap::new(), keyframes };
     for id in targets { colors.color(id); }
     colors.sampled
 }

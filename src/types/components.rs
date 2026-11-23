@@ -143,4 +143,11 @@ impl ComponentRegistry {
     pub fn get_component(&self, tag: &str) -> Option<&Arc<dyn Component>> {
         self.components.get(tag)
     }
+
+    /// Whether `tag` names a registered component of either kind. Layout
+    /// treats one as a replaced element with host-measured dimensions.
+    pub fn is_registered(&self, tag: &str) -> bool {
+        (!self.components.is_empty() && self.components.contains_key(tag))
+            || (!self.map.is_empty() && self.map.contains_key(tag))
+    }
 }

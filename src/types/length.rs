@@ -9,6 +9,23 @@ use std::collections::{HashMap, HashSet};
 
 // ─── CSS Length ──────────────────────────────────────────────────────────────
 
+thread_local! {
+    static VIEWPORT_READ: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+fn note_viewport_read() { VIEWPORT_READ.with(|read| read.set(true)); }
+
+/// Records a viewport read made by layout itself rather than by a length
+/// (e.g. the ICB height fallback of an orthogonal flow).
+pub(crate) fn note_layout_viewport_read() { note_viewport_read(); }
+
+/// Starts recording viewport reads for one box; returns the enclosing box's
+/// record, which `finish_viewport_reads` restores.
+pub(crate) fn begin_viewport_reads() -> bool { VIEWPORT_READ.with(|read| read.replace(false)) }
+
+/// Ends a box's record and returns whether its lengths read the viewport.
+pub(crate) fn finish_viewport_reads(enclosing: bool) -> bool { VIEWPORT_READ.with(|read| read.replace(enclosing)) }
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum CssLength {
     Px(f32),
@@ -79,12 +96,185 @@ pub enum CssLength {
     /// variant; like the keywords it is not a length, and a consumer that
     /// cannot measure content falls back to `auto`.
     FitContentArg(Box<CssLength>),
+    /// A value containing `anchor()` or `anchor-size()` (css-anchor-position-1
+    /// §3–4), kept as source text. The functions resolve against laid-out
+    /// anchor boxes, so the value is substituted when its positioned box is
+    /// placed (`layout::anchor`). Until then, and when no acceptable anchor
+    /// exists and there is no fallback, it behaves as `auto`.
+    Anchor(Box<AnchorLength>),
+    /// css-values-5 §6.2 `calc-size(<basis>, <calculation>)`. Like the
+    /// sizing keywords it is not a length unless its basis is `any`; a
+    /// consumer that cannot size from the basis treats it as `auto`.
+    CalcSize(Box<CalcSize>),
     None,
+}
+
+/// The basis of a `calc-size()` in canonical form (css-values-5 §6.2.1): a
+/// nested `calc-size()` or a length basis is substituted into the
+/// calculation, which leaves a sizing keyword or `any`. The specified form
+/// is kept beside it for serialization (`CalcSize::specified`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// `Content` is `flex-basis` only (css-values-5 §6.2: a basis keyword is
+/// valid where the property accepts it).
+pub enum CalcSizeBasis { Any, Auto, MinContent, MaxContent, FitContent, Stretch, Content }
+
+impl CalcSizeBasis {
+    pub fn as_css_str(self) -> &'static str {
+        match self {
+            Self::Any => "any", Self::Auto => "auto", Self::MinContent => "min-content",
+            Self::MaxContent => "max-content", Self::FitContent => "fit-content", Self::Stretch => "stretch",
+            Self::Content => "content",
+        }
+    }
+    /// The sizing keyword the basis names (`None` for `any`).
+    pub fn keyword(self) -> Option<CssLength> {
+        Some(match self {
+            Self::Any => return None,
+            Self::Auto => CssLength::Auto,
+            Self::MinContent => CssLength::MinContent,
+            Self::MaxContent => CssLength::MaxContent,
+            Self::FitContent => CssLength::FitContent,
+            Self::Stretch => CssLength::Stretch,
+            Self::Content => CssLength::Content,
+        })
+    }
+}
+
+/// `calc-size()` (css-values-5 §6.2): `size` in the calculation is
+/// `CalcNode::Scalar(k, CalcScalarUnit::Size)`, k times the basis' size.
+#[derive(Clone, Debug, PartialEq)]
+pub struct CalcSize {
+    pub basis: CalcSizeBasis,
+    pub calculation: CalcNode,
+    /// The value as specified when its basis is a length or a nested
+    /// `calc-size()`, which serializes as written (Chrome 155 keeps both in
+    /// the specified and the computed value; WPT `calc-size-parsing`).
+    /// `basis`/`calculation` hold the canonical form layout and
+    /// interpolation use. `None` for a keyword or `any` basis.
+    pub specified: Option<Box<CalcSizeSpecified>>,
+}
+
+/// A `calc-size()` as written: its basis and its own calculation.
+#[derive(Clone, Debug, PartialEq)]
+pub struct CalcSizeSpecified {
+    pub basis: CalcSizeSpecifiedBasis,
+    pub calculation: CalcNode,
+}
+
+/// A non-keyword `calc-size()` basis as written.
+#[derive(Clone, Debug, PartialEq)]
+pub enum CalcSizeSpecifiedBasis {
+    Length(CalcNode),
+    Nested(CalcSize),
+}
+
+impl CalcSize {
+    /// The value with `size` replaced by the basis' used size in pixels,
+    /// resolved like any calculation (percentages against the containing
+    /// block).
+    pub fn with_size(&self, size: f32) -> CssLength {
+        CssLength::CalcExpr(Box::new(self.calculation.substitute_size(&CalcNode::Value(CssLength::Px(size)))))
+    }
+    /// The basis when it is an intrinsic sizing keyword.
+    pub fn intrinsic_basis(&self) -> Option<CssLength> {
+        matches!(self.basis, CalcSizeBasis::MinContent | CalcSizeBasis::MaxContent | CalcSizeBasis::FitContent)
+            .then(|| self.basis.keyword()).flatten()
+    }
+}
+
+/// The source of an anchor-dependent value, and whether it acts as `auto`
+/// until resolved: insets and sizes do, margins (initial value 0) do not.
+///
+/// Live values are counted so layout can skip the anchor walks whenever no
+/// stylesheet or style in the process holds one (`anchor_lengths_live`).
+#[derive(Debug, PartialEq)]
+pub struct AnchorLength {
+    source: String,
+    auto: bool,
+    /// The tree scope of the declaration that set the value, for its
+    /// tree-scoped references (css-scoping-1 §3.5): `css::tree_scope`'s raw
+    /// encoding, 0 until the cascade stamps it (read as the document). Part
+    /// of equality, so equal sources from two trees never compare equal.
+    scope: u32,
+}
+
+static LIVE_ANCHOR_LENGTHS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+pub(crate) fn anchor_lengths_live() -> bool {
+    LIVE_ANCHOR_LENGTHS.load(std::sync::atomic::Ordering::Relaxed) != 0
+}
+
+impl AnchorLength {
+    pub fn new(source: String, auto: bool) -> Self {
+        LIVE_ANCHOR_LENGTHS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Self { source, auto, scope: 0 }
+    }
+    pub fn source(&self) -> &str { &self.source }
+    pub fn auto(&self) -> bool { self.auto }
+    /// The declaring tree scope (0 = the document).
+    pub(crate) fn tree_scope(&self) -> u32 { crate::css::tree_scope::decode(self.scope) }
+    pub(crate) fn raw_scope(&self) -> u32 { self.scope }
+    pub(crate) fn set_raw_scope(&mut self, raw: u32) { self.scope = raw; }
+}
+
+impl Clone for AnchorLength {
+    fn clone(&self) -> Self {
+        let mut copy = Self::new(self.source.clone(), self.auto);
+        copy.scope = self.scope;
+        copy
+    }
+}
+
+impl Drop for AnchorLength {
+    fn drop(&mut self) {
+        LIVE_ANCHOR_LENGTHS.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// A computed anchor-positioning keyword value (`position-area`,
+/// `position-try-fallbacks`) in canonical serialization, counted with the
+/// anchor lengths because it too needs the anchor placement walk.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct AnchorText(Option<Box<AnchorLength>>);
+
+/// `position-try-order` (css-anchor-position-1 §5.2).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum PositionTryOrder { #[default] Normal, MostWidth, MostHeight, MostBlockSize, MostInlineSize }
+
+impl PositionTryOrder {
+    pub fn parse(value: &str) -> Option<Self> {
+        let keyword = crate::css::syntax::keyword_token(value)?;
+        [Self::Normal, Self::MostWidth, Self::MostHeight, Self::MostBlockSize, Self::MostInlineSize]
+            .into_iter().find(|order| keyword.eq_ignore_ascii_case(order.as_css_str()))
+    }
+    pub fn as_css_str(self) -> &'static str {
+        match self {
+            Self::Normal => "normal", Self::MostWidth => "most-width", Self::MostHeight => "most-height",
+            Self::MostBlockSize => "most-block-size", Self::MostInlineSize => "most-inline-size",
+        }
+    }
+}
+
+impl AnchorText {
+    pub const NONE: Self = Self(None);
+    pub fn new(serialized: String) -> Self {
+        Self(Some(Box::new(AnchorLength::new(serialized, true))))
+    }
+    pub fn is_none(&self) -> bool { self.0.is_none() }
+    /// The computed value; `none` when unset.
+    pub fn as_str(&self) -> &str { self.0.as_ref().map_or("none", |value| value.source()) }
+    /// The declaring tree scope (0 = the document), see `AnchorLength`.
+    pub(crate) fn tree_scope(&self) -> u32 { self.0.as_ref().map_or(0, |value| value.tree_scope()) }
+    pub(crate) fn value_mut(&mut self) -> Option<&mut AnchorLength> { self.0.as_deref_mut() }
+    pub(crate) fn value(&self) -> Option<&AnchorLength> { self.0.as_deref() }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum FontRelativeUnit {
     Ex, Ch, Ic, Cap, Rex, Rch, Ric, Rcap,
+    /// `lh`/`rlh` (css-values-4 §6.1.1): the element's (root's) computed
+    /// `line-height`, with `normal` taken from the first available font.
+    Lh, Rlh,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -124,6 +314,7 @@ impl FontRelativeUnit {
         match self {
             Self::Ex => "ex", Self::Ch => "ch", Self::Ic => "ic", Self::Cap => "cap",
             Self::Rex => "rex", Self::Rch => "rch", Self::Ric => "ric", Self::Rcap => "rcap",
+            Self::Lh => "lh", Self::Rlh => "rlh",
         }
     }
 }
@@ -141,6 +332,37 @@ pub struct FontRelativeRatios {
 pub struct FontRelativeMetrics {
     pub current: FontRelativeRatios,
     pub root: FontRelativeRatios,
+    /// The element's computed `line-height` for `lh`; `None` uses the
+    /// fontless `normal` fallback.
+    pub line_height: Option<LineHeightBasis>,
+    /// The root element's computed `line-height` for `rlh`.
+    pub root_line_height: Option<LineHeightBasis>,
+}
+
+/// A computed `line-height` as `per_em × font-size + px`: numbers, `em`,
+/// percentages and `normal` scale with the font size, absolute lengths do not.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct LineHeightBasis {
+    pub per_em: f32,
+    pub px: f32,
+}
+
+impl LineHeightBasis {
+    /// The basis of a computed `line-height` that needs no font metrics.
+    /// `lh` inside `line-height` (and anything context-dependent) has none.
+    pub fn of_computed(line_height: &CssLength) -> Option<Self> {
+        match line_height {
+            CssLength::Em(n) => Some(Self { per_em: *n, px: 0.0 }),
+            CssLength::Percent(p) => Some(Self { per_em: p / 100.0, px: 0.0 }),
+            CssLength::Px(px) => Some(Self { per_em: 0.0, px: *px }),
+            CssLength::Zero => Some(Self::default()),
+            CssLength::Calc(terms) if terms[3] == 0.0 && terms[4] == 0.0 && terms[5] == 0.0 =>
+                Some(Self { per_em: terms[0] / 100.0 + terms[2], px: terms[1] }),
+            _ => None,
+        }
+    }
+
+    fn resolve(self, em: f32) -> f32 { self.per_em * em + self.px }
 }
 
 impl FontRelativeMetrics {
@@ -150,11 +372,18 @@ impl FontRelativeMetrics {
     const FALLBACK_IDEOGRAPH_ADVANCE: f32 = 1.0;
     // Fontless compatibility callers have no ascent metric either.
     const FONTLESS_CAP_HEIGHT: f32 = 1.0;
+    // `line-height: normal` without a measured font (CSS 2 §10.8.1 suggests
+    // 1.0–1.2).
+    const FONTLESS_NORMAL_LINE_HEIGHT: f32 = 1.2;
 
     fn resolve(&self, unit: FontRelativeUnit, font_px: f32, root_px: f32) -> f32 {
         use FontRelativeUnit::*;
         let (ratios, em) = match unit {
             Rex | Rch | Ric | Rcap => (&self.root, root_px),
+            Lh => return self.line_height.map_or(Self::FONTLESS_NORMAL_LINE_HEIGHT * font_px,
+                |basis| basis.resolve(font_px)),
+            Rlh => return self.root_line_height.map_or(Self::FONTLESS_NORMAL_LINE_HEIGHT * root_px,
+                |basis| basis.resolve(root_px)),
             _ => (&self.current, font_px),
         };
         let ratio = match unit {
@@ -162,18 +391,38 @@ impl FontRelativeMetrics {
             Ch | Rch => ratios.ch.unwrap_or(Self::FALLBACK_ZERO_ADVANCE),
             Ic | Ric => ratios.ic.unwrap_or(Self::FALLBACK_IDEOGRAPH_ADVANCE),
             Cap | Rcap => ratios.cap.unwrap_or(Self::FONTLESS_CAP_HEIGHT),
+            Lh | Rlh => unreachable!("line-height units return above"),
         };
         ratio * em
     }
 }
 
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct QueryContainerSizes {
     pub width: Option<f32>,
     pub height: Option<f32>,
     pub inline: Option<f32>,
     pub block: Option<f32>,
     pub fallback_vertical: bool,
+}
+
+impl QueryContainerSizes {
+    /// `cqi`'s basis. css-conditional-5: container units use the axes of the
+    /// element they are used on (WPT `container-units-selection.html`), so a
+    /// vertical element's `cqi` is the nearest height-accepting container's
+    /// height. `width`/`height` are only recorded by containers that accept
+    /// queries on that physical axis; `inline` is a fallback for contexts that
+    /// supply only logical sizes.
+    pub(crate) fn element_inline(&self, viewport_w: f32, viewport_h: f32) -> f32 {
+        if self.fallback_vertical { self.height.or(self.inline).unwrap_or(viewport_h) }
+        else { self.width.or(self.inline).unwrap_or(viewport_w) }
+    }
+
+    /// `cqb`'s basis: the physical axis across the element's inline axis.
+    pub(crate) fn element_block(&self, viewport_w: f32, viewport_h: f32) -> f32 {
+        if self.fallback_vertical { self.width.or(self.block).unwrap_or(viewport_w) }
+        else { self.height.or(self.block).unwrap_or(viewport_h) }
+    }
 }
 
 /// Expression node for calc() with nested min/max/clamp.
@@ -200,6 +449,9 @@ pub enum CalcScalarUnit {
     Hertz,
     Dppx,
     Percent,
+    /// `size` in a `calc-size()` calculation, a length (css-values-5 §6.2);
+    /// `Scalar(k, Size)` is k times the basis' size.
+    Size,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -273,19 +525,11 @@ impl<'a> CalculationContext<'a> {
     }
 
     fn inline(&self) -> f64 {
-        self.query.inline.map(f64::from).unwrap_or(if self.query.fallback_vertical {
-            self.viewport_h
-        } else {
-            self.viewport_w
-        })
+        f64::from(self.query.element_inline(self.viewport_w as f32, self.viewport_h as f32))
     }
 
     fn block(&self) -> f64 {
-        self.query.block.map(f64::from).unwrap_or(if self.query.fallback_vertical {
-            self.viewport_w
-        } else {
-            self.viewport_h
-        })
+        f64::from(self.query.element_block(self.viewport_w as f32, self.viewport_h as f32))
     }
 }
 
@@ -646,6 +890,34 @@ mod math_edge_tests {
 }
 
 impl CalcNode {
+    /// This calculation with every `calc-size()` `size` leaf replaced by
+    /// `size` (css-values-5 §6.2).
+    pub fn substitute_size(&self, size: &CalcNode) -> CalcNode {
+        let child = |node: &CalcNode| Box::new(node.substitute_size(size));
+        match self {
+            Self::Scalar(k, CalcScalarUnit::Size) => if *k == 1.0 { size.clone() } else { Self::Mul(Box::new(size.clone()), *k) },
+            Self::Scalar(_, _) | Self::Value(_) => self.clone(),
+            Self::Add(a, b) => Self::Add(child(a), child(b)),
+            Self::Sub(a, b) => Self::Sub(child(a), child(b)),
+            Self::Product(a, b) => Self::Product(child(a), child(b)),
+            Self::Quotient(a, b) => Self::Quotient(child(a), child(b)),
+            Self::Mul(a, k) => Self::Mul(child(a), *k),
+            Self::Div(a, k) => Self::Div(child(a), *k),
+            Self::Function(function, args) => Self::Function(*function, args.iter().map(|arg| arg.substitute_size(size)).collect()),
+        }
+    }
+
+    /// Whether the calculation refers to `calc-size()`'s `size`.
+    pub fn has_size(&self) -> bool {
+        match self {
+            Self::Scalar(_, unit) => *unit == CalcScalarUnit::Size,
+            Self::Value(_) => false,
+            Self::Add(a, b) | Self::Sub(a, b) | Self::Product(a, b) | Self::Quotient(a, b) => a.has_size() || b.has_size(),
+            Self::Mul(a, _) | Self::Div(a, _) => a.has_size(),
+            Self::Function(_, args) => args.iter().any(Self::has_size),
+        }
+    }
+
     pub(crate) fn bind_viewport_axes(&mut self, axes: ViewportAxes) {
         match self {
             Self::Value(value) => value.bind_viewport_axes(axes),
@@ -655,6 +927,19 @@ impl CalcNode {
             },
             Self::Mul(value, _) | Self::Div(value, _) => value.bind_viewport_axes(axes),
             Self::Function(_, args) => for arg in args { arg.bind_viewport_axes(axes); },
+        }
+    }
+
+    /// See [`CssLength::bind_font_metrics`].
+    pub(crate) fn bind_font_metrics(&mut self, font_px: f32, root_px: f32, metrics: &FontRelativeMetrics) {
+        match self {
+            Self::Value(value) => value.bind_font_metrics(font_px, root_px, metrics),
+            Self::Scalar(_, _) => {},
+            Self::Add(a, b) | Self::Sub(a, b) | Self::Product(a, b) | Self::Quotient(a, b) => {
+                a.bind_font_metrics(font_px, root_px, metrics); b.bind_font_metrics(font_px, root_px, metrics);
+            },
+            Self::Mul(value, _) | Self::Div(value, _) => value.bind_font_metrics(font_px, root_px, metrics),
+            Self::Function(_, args) => for arg in args { arg.bind_font_metrics(font_px, root_px, metrics); },
         }
     }
 
@@ -760,6 +1045,31 @@ impl CalcNode {
         }
     }
 
+    /// Whether any leaf is in `unit`.
+    pub fn has_font_relative_unit(&self, unit: FontRelativeUnit) -> bool {
+        match self {
+            Self::Value(value) => value.has_font_relative_unit(unit),
+            Self::Add(a, b) | Self::Sub(a, b) | Self::Product(a, b) | Self::Quotient(a, b) =>
+                a.has_font_relative_unit(unit) || b.has_font_relative_unit(unit),
+            Self::Mul(value, _) | Self::Div(value, _) => value.has_font_relative_unit(unit),
+            Self::Function(_, args) => args.iter().any(|arg| arg.has_font_relative_unit(unit)),
+            Self::Scalar(_, _) => false,
+        }
+    }
+
+    /// Whether a leaf needs measured font metrics (`ex`, `ch`, `ic`, `cap`
+    /// and their root forms); `lh`/`rlh` read computed line heights instead.
+    pub fn has_font_metric_relative(&self) -> bool {
+        match self {
+            Self::Value(value) => value.has_font_metric_relative(),
+            Self::Add(a, b) | Self::Sub(a, b) | Self::Product(a, b) | Self::Quotient(a, b) =>
+                a.has_font_metric_relative() || b.has_font_metric_relative(),
+            Self::Mul(value, _) | Self::Div(value, _) => value.has_font_metric_relative(),
+            Self::Function(_, args) => args.iter().any(Self::has_font_metric_relative),
+            Self::Scalar(_, _) => false,
+        }
+    }
+
     pub fn has_root_font_relative(&self) -> bool {
         match self {
             Self::Value(value) => value.has_root_font_relative(),
@@ -778,7 +1088,37 @@ impl Default for CssLength {
     }
 }
 
+/// The largest used length magnitude, in px: Chrome's layout-unit limit
+/// (2^25 − 1/64, nearest f32), above the css-values-4 recommended 2^23 − 1.
+pub(crate) const MAX_LENGTH_PX: f32 = 33_554_432.0;
+
 impl CssLength {
+    /// The value a child inherits for this computed `line-height`, when it
+    /// differs from a plain copy. CSS 2 §10.8.1: a length or percentage
+    /// computes to an absolute length, so only numbers (stored as `Em`)
+    /// inherit as factors; `em`/`%` parts fold against the owner's computed
+    /// `font_px`. Root/viewport terms of linear calc stay symbolic (they mean
+    /// the same in the child); other math folds only when it needs neither.
+    /// `lh`/`ex`/`ch`-style terms are left to cascade finalization/layout.
+    pub fn inherited_line_height(&self, font_px: f32) -> Option<CssLength> {
+        match self {
+            Self::Percent(percent) => Some(Self::Px(percent * font_px / 100.0)),
+            Self::Calc(terms) if terms[0] != 0.0 || terms[2] != 0.0 => {
+                let px = terms[1] + terms[0] * font_px / 100.0 + terms[2] * font_px;
+                Some(if terms[3] == 0.0 && terms[4] == 0.0 && terms[5] == 0.0 { Self::Px(px) }
+                    else { Self::Calc(Box::new([0.0, px, 0.0, terms[3], terms[4], terms[5]])) })
+            }
+            Self::CalcExpr(_) | Self::Min(_) | Self::Max(_) | Self::Clamp(_) if !self.has_font_relative() => {
+                // Fold only context-free math: the same result under two
+                // unrelated root sizes and viewports.
+                let a = self.resolve_vp(font_px, font_px, 16.0, 800.0, 600.0);
+                let b = self.resolve_vp(font_px, font_px, 23.0, 1311.0, 977.0);
+                (a.is_finite() && a == b).then(|| Self::Px(a.max(0.0)))
+            }
+            _ => None,
+        }
+    }
+
     pub(crate) fn has_logical_viewport(&self) -> bool {
         fn node(value: &CalcNode) -> bool {
             match value {
@@ -796,6 +1136,7 @@ impl CssLength {
             Self::Min(values) | Self::Max(values) => values.iter().any(Self::has_logical_viewport),
             Self::Clamp(values) => values.iter().any(Self::has_logical_viewport),
             Self::FitContentArg(value) => value.has_logical_viewport(),
+            Self::CalcSize(value) => node(&value.calculation),
             _ => false,
         }
     }
@@ -811,6 +1152,22 @@ impl CssLength {
             Self::Min(args) | Self::Max(args) => for arg in args.iter_mut() { arg.bind_viewport_axes(axes); },
             Self::Clamp(args) => for arg in args.iter_mut() { arg.bind_viewport_axes(axes); },
             Self::FitContentArg(arg) => arg.bind_viewport_axes(axes),
+            Self::CalcSize(value) => value.calculation.bind_viewport_axes(axes),
+            _ => {},
+        }
+    }
+
+    /// Replaces `ex`/`ch`/`ic`/`cap`/`lh` leaves (and their root forms) with
+    /// pixels measured from `metrics`, for consumers that resolve lengths
+    /// without font metrics (background positions and sizes at paint).
+    pub(crate) fn bind_font_metrics(&mut self, font_px: f32, root_px: f32, metrics: &FontRelativeMetrics) {
+        match self {
+            Self::FontRelative(value, unit) => *self = Self::Px(*value * metrics.resolve(*unit, font_px, root_px)),
+            Self::CalcExpr(node) => node.bind_font_metrics(font_px, root_px, metrics),
+            Self::Min(args) | Self::Max(args) => for arg in args.iter_mut() { arg.bind_font_metrics(font_px, root_px, metrics); },
+            Self::Clamp(args) => for arg in args.iter_mut() { arg.bind_font_metrics(font_px, root_px, metrics); },
+            Self::FitContentArg(arg) => arg.bind_font_metrics(font_px, root_px, metrics),
+            Self::CalcSize(value) => value.calculation.bind_font_metrics(font_px, root_px, metrics),
             _ => {},
         }
     }
@@ -879,13 +1236,21 @@ impl CssLength {
         viewport_w: f32, viewport_h: f32, query: QueryContainerSizes,
         fonts: &FontRelativeMetrics, axes: ViewportAxes,
     ) -> f32 {
+        if self.reads_viewport(query) { note_viewport_read(); }
         match self {
             CssLength::Calc(_) | CssLength::CalcExpr(_) | CssLength::Min(_)
-            | CssLength::Max(_) | CssLength::Clamp(_) => {
+            | CssLength::Max(_) | CssLength::Clamp(_) | CssLength::CalcSize(_) => {
                 let mut context = CalculationContext::new(parent_font_px, containing_px, root_font_px,
                     viewport_w, viewport_h, query, fonts);
                 context.viewport_axes = axes;
-                self.evaluate_math(&context) as f32
+                // css-values-4 §10.12: a top-level calculation whose used value
+                // is infinite (`calc(infinity * 1%)`, which stays a tree until
+                // its basis is known) clamps to the largest supported length,
+                // as absolute ones already do when parsed. Only the infinite
+                // case clamps here: a finite dynamic result keeps its value
+                // (`widened_math_compact_coefficients_and_cancellation_keep_dynamic_units`).
+                let value = self.evaluate_math(&context) as f32;
+                if value.is_infinite() { value.signum() * MAX_LENGTH_PX } else { value }
             },
             CssLength::Px(v) => *v,
             CssLength::Em(v) => v * parent_font_px,
@@ -900,48 +1265,12 @@ impl CssLength {
             CssLength::Vmax(v) => v / 100.0 * viewport_w.max(viewport_h),
             CssLength::Cqw(v) => v / 100.0 * query.width.unwrap_or(viewport_w),
             CssLength::Cqh(v) => v / 100.0 * query.height.unwrap_or(viewport_h),
-            CssLength::Cqi(v) => {
-                v / 100.0
-                    * query.inline.unwrap_or(if query.fallback_vertical {
-                        viewport_h
-                    } else {
-                        viewport_w
-                    })
-            }
-            CssLength::Cqb(v) => {
-                v / 100.0
-                    * query.block.unwrap_or(if query.fallback_vertical {
-                        viewport_w
-                    } else {
-                        viewport_h
-                    })
-            }
-            CssLength::Cqmin(v) => {
-                let inline = query.inline.unwrap_or(if query.fallback_vertical {
-                    viewport_h
-                } else {
-                    viewport_w
-                });
-                let block = query.block.unwrap_or(if query.fallback_vertical {
-                    viewport_w
-                } else {
-                    viewport_h
-                });
-                v / 100.0 * inline.min(block)
-            }
-            CssLength::Cqmax(v) => {
-                let inline = query.inline.unwrap_or(if query.fallback_vertical {
-                    viewport_h
-                } else {
-                    viewport_w
-                });
-                let block = query.block.unwrap_or(if query.fallback_vertical {
-                    viewport_w
-                } else {
-                    viewport_h
-                });
-                v / 100.0 * inline.max(block)
-            }
+            CssLength::Cqi(v) => v / 100.0 * query.element_inline(viewport_w, viewport_h),
+            CssLength::Cqb(v) => v / 100.0 * query.element_block(viewport_w, viewport_h),
+            CssLength::Cqmin(v) => v / 100.0
+                * query.element_inline(viewport_w, viewport_h).min(query.element_block(viewport_w, viewport_h)),
+            CssLength::Cqmax(v) => v / 100.0
+                * query.element_inline(viewport_w, viewport_h).max(query.element_block(viewport_w, viewport_h)),
             CssLength::Auto => 0.0,
             // Not lengths. The flex algorithm reads these before it ever asks
             // for a resolved value.
@@ -950,18 +1279,36 @@ impl CssLength {
             | CssLength::MaxContent
             | CssLength::FitContent
             | CssLength::Stretch
-            | CssLength::FitContentArg(_) => 0.0,
+            | CssLength::FitContentArg(_)
+            | CssLength::Anchor(_) => 0.0,
             CssLength::Zero => 0.0,
             CssLength::None => 0.0,
         }
     }
 
+    /// Whether resolving this leaf reads the viewport size, including
+    /// container units that fall back to it.
+    fn reads_viewport(&self, query: QueryContainerSizes) -> bool {
+        match self {
+            Self::Vw(_) | Self::Vh(_) | Self::LogicalViewport(_, _) | Self::Vmin(_) | Self::Vmax(_) => true,
+            Self::Calc(c) => c[4] != 0.0 || c[5] != 0.0,
+            Self::Cqw(_) => query.width.is_none(),
+            Self::Cqh(_) => query.height.is_none(),
+            Self::Cqi(_) | Self::Cqb(_) | Self::Cqmin(_) | Self::Cqmax(_) =>
+                query.width.is_none() || query.height.is_none(),
+            _ => false,
+        }
+    }
+
     fn evaluate_math(&self, context: &CalculationContext<'_>) -> f64 {
         let resolve = |value: &CssLength| value.evaluate_math(context);
+        if self.reads_viewport(context.query) { note_viewport_read(); }
         match self {
             Self::Px(v) => f64::from(*v),
             Self::Em(v) => f64::from(*v) * context.font,
             Self::Rem(v) => f64::from(*v) * context.root_font,
+            Self::FontRelative(v, unit @ (FontRelativeUnit::Lh | FontRelativeUnit::Rlh)) => f64::from(*v)
+                * f64::from(context.fonts.resolve(*unit, context.font as f32, context.root_font as f32)),
             Self::FontRelative(v, unit) => {
                 let font = if matches!(unit, FontRelativeUnit::Rex | FontRelativeUnit::Rch
                     | FontRelativeUnit::Ric | FontRelativeUnit::Rcap) {
@@ -1000,9 +1347,12 @@ impl CssLength {
             Self::Clamp(parts) => CssMathFunction::Clamp.evaluate(&[
                 resolve(&parts[0]), resolve(&parts[1]), resolve(&parts[2]),
             ]),
+            // A `calc-size(any, …)` is its calculation; any other basis
+            // needs layout to size it (`CalcSize::with_size`).
+            Self::CalcSize(value) if value.basis == CalcSizeBasis::Any => value.calculation.evaluate(context),
             Self::Auto | Self::Content | Self::MinContent | Self::MaxContent
-            | Self::FitContent | Self::Stretch | Self::FitContentArg(_)
-            | Self::Zero | Self::None => 0.0,
+            | Self::FitContent | Self::Stretch | Self::FitContentArg(_) | Self::Anchor(_)
+            | Self::CalcSize(_) | Self::Zero | Self::None => 0.0,
         }
     }
 
@@ -1019,7 +1369,8 @@ impl CssLength {
                 | CssLength::MaxContent
                 | CssLength::FitContent
                 | CssLength::FitContentArg(_)
-        )
+        ) || matches!(self, CssLength::Anchor(anchor) if anchor.auto())
+            || matches!(self, CssLength::CalcSize(value) if value.basis != CalcSizeBasis::Any)
     }
     /// The intrinsic sizing keyword this length names, if it is one.
     pub fn intrinsic(&self) -> Option<CssLength> {
@@ -1028,6 +1379,7 @@ impl CssLength {
             | CssLength::MaxContent
             | CssLength::FitContent
             | CssLength::FitContentArg(_) => Some(self.clone()),
+            CssLength::CalcSize(value) if value.intrinsic_basis().is_some() => Some(self.clone()),
             _ => None,
         }
     }
@@ -1045,6 +1397,7 @@ impl CssLength {
             CssLength::Min(vals) | CssLength::Max(vals) => vals.iter().any(|v| v.has_percentage()),
             CssLength::Clamp(parts) => parts.iter().any(|v| v.has_percentage()),
             CssLength::FitContentArg(arg) => arg.has_percentage(),
+            CssLength::CalcSize(value) => value.basis == CalcSizeBasis::Stretch || value.calculation.has_percentage(),
             _ => false,
         }
     }
@@ -1056,6 +1409,33 @@ impl CssLength {
             Self::Min(values) | Self::Max(values) => values.iter().any(Self::has_font_relative),
             Self::Clamp(values) => values.iter().any(Self::has_font_relative),
             Self::FitContentArg(value) => value.has_font_relative(),
+            Self::CalcSize(value) => value.calculation.has_font_relative(),
+            _ => false,
+        }
+    }
+
+    /// Whether any part of the length is in `unit` (e.g. `lh` or `rlh`).
+    pub fn has_font_relative_unit(&self, unit: FontRelativeUnit) -> bool {
+        match self {
+            Self::FontRelative(_, leaf) => *leaf == unit,
+            Self::CalcExpr(node) => node.has_font_relative_unit(unit),
+            Self::Min(values) | Self::Max(values) => values.iter().any(|value| value.has_font_relative_unit(unit)),
+            Self::Clamp(values) => values.iter().any(|value| value.has_font_relative_unit(unit)),
+            Self::FitContentArg(value) => value.has_font_relative_unit(unit),
+            Self::CalcSize(value) => value.calculation.has_font_relative_unit(unit),
+            _ => false,
+        }
+    }
+
+    /// See [`CalcNode::has_font_metric_relative`].
+    pub fn has_font_metric_relative(&self) -> bool {
+        match self {
+            Self::FontRelative(_, unit) => !matches!(unit, FontRelativeUnit::Lh | FontRelativeUnit::Rlh),
+            Self::CalcExpr(node) => node.has_font_metric_relative(),
+            Self::Min(values) | Self::Max(values) => values.iter().any(Self::has_font_metric_relative),
+            Self::Clamp(values) => values.iter().any(Self::has_font_metric_relative),
+            Self::FitContentArg(value) => value.has_font_metric_relative(),
+            Self::CalcSize(value) => value.calculation.has_font_metric_relative(),
             _ => false,
         }
     }
@@ -1063,12 +1443,13 @@ impl CssLength {
     pub fn has_root_font_relative(&self) -> bool {
         match self {
             Self::Rem(_) | Self::FontRelative(_, FontRelativeUnit::Rex | FontRelativeUnit::Rch
-                | FontRelativeUnit::Ric | FontRelativeUnit::Rcap) => true,
+                | FontRelativeUnit::Ric | FontRelativeUnit::Rcap | FontRelativeUnit::Rlh) => true,
             Self::Calc(values) => values[3] != 0.0,
             Self::CalcExpr(node) => node.has_root_font_relative(),
             Self::Min(values) | Self::Max(values) => values.iter().any(Self::has_root_font_relative),
             Self::Clamp(values) => values.iter().any(Self::has_root_font_relative),
             Self::FitContentArg(value) => value.has_root_font_relative(),
+            Self::CalcSize(value) => value.calculation.has_root_font_relative(),
             _ => false,
         }
     }

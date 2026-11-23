@@ -15,6 +15,20 @@ pub trait CustomElement: Send + Sync {
         &[]
     }
 
+    fn observed_attribute_names(&self) -> Vec<&str> {
+        self.observed_attributes().to_vec()
+    }
+
+    fn observes_attribute(&self, name: &str) -> bool {
+        self.observed_attributes().contains(&name)
+    }
+
+    /// A script host can queue construction and confirm its successful return
+    /// after releasing the document borrow.
+    fn requires_upgrade_completion(&self) -> bool {
+        false
+    }
+
     fn construct(&self, _document: &mut Document, _element: u32) {}
     fn connected_callback(&self, _document: &mut Document, _element: u32) {}
     fn disconnected_callback(&self, _document: &mut Document, _element: u32) {}

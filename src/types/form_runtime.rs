@@ -47,7 +47,21 @@ impl Document {
                 self.dispatch_dom_event(&mut event);
             }
         }
-        self.activate_dialog_command(find_form_parent_id(&self.root, target)) || changed
+        let source = find_form_parent_id(&self.root, target);
+        self.activate_dialog_command(source)
+            || self.activate_popover_target(source)
+            || self.activate_summary(target)
+            || changed
+    }
+
+    fn activate_summary(&mut self, target: u32) -> bool {
+        let Some(details) = self.summary_details(target) else { return false };
+        if self.has_attribute(details, "open") {
+            self.remove_attribute(details, "open");
+        } else {
+            self.set_attribute(details, "open", "");
+        }
+        true
     }
 }
 
@@ -306,6 +320,18 @@ fn is_direct_form_control(node: &WebCore) -> bool {
     matches!(node.tag.as_str(), "input" | "select" | "textarea" | "button")
 }
 
+pub(super) fn is_interactive_click_descendant(node: &WebCore) -> bool {
+    match node.tag.as_str() {
+        "button" | "details" | "embed" | "iframe" | "label" | "select" | "textarea" => true,
+        "a" => node.attributes.contains_key("href"),
+        "audio" | "video" => node.attributes.contains_key("controls"),
+        "img" | "object" => node.attributes.contains_key("usemap"),
+        "input" => normalize_input_type(node.attributes.get("type")
+            .map(String::as_str).unwrap_or("text")) != "hidden",
+        _ => false,
+    }
+}
+
 #[cfg(test)]
 thread_local! {
     static LABEL_ANCESTRY_SEARCHES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
@@ -323,17 +349,6 @@ fn form_click_effective_target(root: &WebCore, target: u32) -> Option<u32> {
         Label(u32),
         Interactive,
     }
-    fn interactive(node: &WebCore) -> bool {
-        match node.tag.as_str() {
-            "button" | "details" | "embed" | "iframe" | "label" | "select" | "textarea" => true,
-            "a" => node.attributes.contains_key("href"),
-            "audio" | "video" => node.attributes.contains_key("controls"),
-            "img" | "object" => node.attributes.contains_key("usemap"),
-            "input" => normalize_input_type(node.attributes.get("type")
-                .map(String::as_str).unwrap_or("text")) != "hidden",
-            _ => false,
-        }
-    }
     // Resolve the nearest label while unwinding the target's ancestry. Links
     // and other interactive descendants stop label forwarding, including text
     // and spans inside those descendants.
@@ -347,7 +362,7 @@ fn form_click_effective_target(root: &WebCore, target: u32) -> Option<u32> {
         };
         if matches!(found, Search::Pending) {
             if node.tag == "label" { Search::Label(node.node_id) }
-            else if interactive(node) { Search::Interactive }
+            else if is_interactive_click_descendant(node) { Search::Interactive }
             else { Search::Pending }
         } else { found }
     }
@@ -957,6 +972,7 @@ fn form_control_ids(root: &WebCore, form_id: u32) -> Vec<u32> {
 /// and let the content attribute speak again. Nothing is copied anywhere,
 /// because the default was never overwritten in the first place.
 fn reset_control(node: &mut WebCore) {
+    node.data.remove(crate::dom::validation_api::SUBMISSION_USER_VALIDITY);
     match node.tag.as_str() {
         "input" => {
             let input_type = node
@@ -1172,7 +1188,7 @@ mod label_activation_tests {
                 assert!(doc.get_node(toggle).unwrap().checkedness);
                 engine.layout(&mut doc, 400.0);
                 assert_eq!(doc.query_selector_all("input:checked"), vec![toggle]);
-                assert_eq!(doc.get_node(toggle).unwrap().style.color, crate::css::parse_color("red").unwrap());
+                assert_eq!(doc.get_node(toggle).unwrap().style.text.color, crate::css::parse_color("red").unwrap());
                 assert!(doc.activate_control_click(target));
                 assert!(!doc.get_node(toggle).unwrap().checkedness);
                 assert!(doc.get_node(toggle).unwrap().dirty_checked);

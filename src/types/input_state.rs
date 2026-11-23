@@ -17,6 +17,67 @@ fn adjacent_grapheme_offset(value: &str, cursor: usize, forward: bool) -> usize 
     value[..boundary].chars().count()
 }
 
+/// The caret after a word move (Ctrl+Left/Right), in chars: back to the
+/// start of the word before the caret, forward to the end of the word after
+/// it; spaces and punctuation between words are passed over (UAX #29 word
+/// boundaries).
+fn adjacent_word_offset(value: &str, cursor: usize, forward: bool) -> usize {
+    use unicode_segmentation::UnicodeSegmentation;
+    let byte = value.char_indices().nth(cursor).map_or(value.len(), |(at, _)| at);
+    let is_word = |segment: &str| segment.chars().any(char::is_alphanumeric);
+    let target = if forward {
+        value.split_word_bound_indices()
+            .find(|(at, segment)| at + segment.len() > byte && is_word(segment))
+            .map_or(value.len(), |(at, segment)| at + segment.len())
+    } else {
+        value.split_word_bound_indices().rev()
+            .find(|(at, segment)| *at < byte && is_word(segment))
+            .map_or(0, |(at, _)| at)
+    };
+    value[..target].chars().count()
+}
+
+/// Which platform's text-editing key convention a text control follows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CaretKeyPlatform {
+    /// The macOS text system: Cmd+Left/Right = line start/end, Cmd+Up/Down =
+    /// document start/end, Option+Left/Right = word.
+    Mac,
+    /// Windows/Linux: Ctrl+Left/Right = word, Ctrl+Home/End = document,
+    /// Home/End = line.
+    Other,
+}
+
+impl CaretKeyPlatform {
+    pub const fn current() -> Self {
+        if cfg!(target_os = "macos") { Self::Mac } else { Self::Other }
+    }
+}
+
+/// Maps a key with its modifiers, under `platform`'s convention, to the
+/// portable `(key_code, ctrl)` pair that [`process_form_input_key`] reads:
+/// with `ctrl`, Left/Right move by word, Home/End go to the document edges,
+/// and characters are shortcuts rather than text. On macOS Cmd is the
+/// shortcut modifier (Cmd+A selects all, Cmd+char inserts nothing).
+pub fn platform_caret_key(
+    platform: CaretKeyPlatform,
+    key_code: u32,
+    ctrl: bool,
+    alt: bool,
+    meta: bool,
+) -> (u32, bool) {
+    match (platform, key_code) {
+        (CaretKeyPlatform::Mac, 37) if meta => (36, false),
+        (CaretKeyPlatform::Mac, 39) if meta => (35, false),
+        (CaretKeyPlatform::Mac, 38) if meta => (36, true),
+        (CaretKeyPlatform::Mac, 40) if meta => (35, true),
+        (CaretKeyPlatform::Mac, 37 | 39) => (key_code, alt && !ctrl),
+        (CaretKeyPlatform::Mac, 35 | 36) => (key_code, meta),
+        (CaretKeyPlatform::Other, 35..=39) => (key_code, ctrl),
+        _ => (key_code, ctrl || meta),
+    }
+}
+
 /// Returns true if this element is a text-editable form input.
 /// What put this element in the **top layer** (CSS Position §6, HTML §4.11.4
 /// and §6.12).
@@ -32,6 +93,26 @@ pub enum TopLayerKind {
     ModalDialog,
     /// A showing popover. Matches `:popover-open`.
     Popover,
+    /// An element made fullscreen by `requestFullscreen()`. Matches
+    /// `:fullscreen` (`dom/fullscreen.rs`).
+    Fullscreen,
+    /// A modal dialog that `close()` asked to leave the top layer while an
+    /// `overlay` transition runs (HTML "request an element to be removed
+    /// from the top layer", css-position-4 §3.4). Still in the top layer,
+    /// but `:modal` no longer matches; `overlay` is no longer UA-forced to
+    /// `auto`. `Document::process_top_layer_removals` finishes the removal.
+    ClosingModalDialog,
+    /// A popover that `hidePopover()` asked to leave the top layer, as above.
+    /// `:popover-open` no longer matches.
+    ClosingPopover,
+}
+
+impl TopLayerKind {
+    /// Pending removal: in the top layer, but the UA no longer forces
+    /// `overlay: auto` on it.
+    pub fn is_closing(self) -> bool {
+        matches!(self, TopLayerKind::ClosingModalDialog | TopLayerKind::ClosingPopover)
+    }
 }
 
 /// `selectionDirection` — the third state that the cursor/anchor pair cannot
@@ -120,9 +201,9 @@ pub fn is_text_input(node: &WebCore) -> bool {
 }
 
 pub(crate) fn input_uses_minimum_normal_line_height(input_type: &str) -> bool {
-    ["text", "search", "password", "email", "url", "tel"]
-        .iter()
-        .any(|kind| input_type.eq_ignore_ascii_case(kind))
+    // Invalid and missing values are the Text state (HTML §4.10.5).
+    matches!(crate::html::forms::normalized_input_type(input_type),
+        "text" | "search" | "password" | "email" | "url" | "tel" | "number")
 }
 
 /// A form control's **value** (HTML §4.10.18.1).
@@ -209,11 +290,17 @@ pub(crate) fn replace_form_input_selection(node: &mut WebCore, replacement: &str
     node.input_sel_direction = SelectionDirection::None;
     node.value_state = Some(value);
     node.dirty_value = true;
-    if (node.tag == "textarea" && node.style.writing_mode != WritingMode::HorizontalTB)
+    if vertical_text_control_extent_changes_with_value(node)
         || node.style.field_sizing.eq_ignore_ascii_case("content") {
         node.layout.layout_dirty = true;
     }
     true
+}
+
+pub(crate) fn vertical_text_control_extent_changes_with_value(node: &WebCore) -> bool {
+    node.style.text.writing_mode != WritingMode::HorizontalTB
+        && (node.tag == "textarea" || crate::renderer::is_vertical_single_line_text_input(node)
+            && node.scroll_origin_reversed().1)
 }
 
 pub fn process_form_input_key(
@@ -351,7 +438,8 @@ pub fn process_form_input_key(
             if has_selection && !shift {
                 new_cursor = sel_start;
             } else if cursor > 0 {
-                new_cursor = adjacent_grapheme_offset(&value, cursor, false);
+                new_cursor = if ctrl { adjacent_word_offset(&value, cursor, false) }
+                    else { adjacent_grapheme_offset(&value, cursor, false) };
             }
         }
         39 => {
@@ -359,7 +447,8 @@ pub fn process_form_input_key(
             if has_selection && !shift {
                 new_cursor = sel_end;
             } else if cursor < len {
-                new_cursor = adjacent_grapheme_offset(&value, cursor, true);
+                new_cursor = if ctrl { adjacent_word_offset(&value, cursor, true) }
+                    else { adjacent_grapheme_offset(&value, cursor, true) };
             }
         }
         36 => {
@@ -450,7 +539,7 @@ pub fn process_form_input_key(
         // what a form reset restores and what the serializer round-trips.
         node.value_state = Some(value);
         node.dirty_value = true;
-        if (is_textarea && node.style.writing_mode != WritingMode::HorizontalTB)
+        if vertical_text_control_extent_changes_with_value(node)
             || node.style.field_sizing.eq_ignore_ascii_case("content") {
             node.layout.layout_dirty = true;
         }

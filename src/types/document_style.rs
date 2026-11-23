@@ -13,10 +13,14 @@ impl Document {
     /// Call this after mutating class attributes (e.g. toggling dark mode) so
     /// that `ComputedStyle` on every box is updated before the next layout pass.
     pub fn recascade(&mut self) {
+        self.flush_slot_assignments();
         self.stylesheet.rebuild_index();
+        crate::css::scroll_state::activate(self);
         let target_id = self.fragment_target_id();
+        let view_transition_state = self.active_view_transition_selector_state();
         let hover_chain = crate::css::build_hover_chain(&self.root, self.hovered_box);
-        crate::css::apply_cascade_vp_hover_target_url_with_active(
+        let custom_samples = self.enter_custom_property_samples();
+        crate::css::cascade::apply_cascade_with_document_state(
             &mut self.root,
             &self.stylesheet,
             None,
@@ -29,7 +33,9 @@ impl Document {
             target_id,
             &self.base_url,
             self.active_box,
+            &view_transition_state,
         );
+        self.finish_custom_property_samples(custom_samples);
     }
 
     /// Re-apply cascade with an explicit focused element node_id.

@@ -7,10 +7,67 @@ use crate::dom::*;
 use crate::html::*;
 use std::collections::{HashMap, HashSet};
 
-static EMPTY_CUSTOM_PROPS: std::sync::LazyLock<std::sync::Arc<HashMap<String, String>>> =
-    std::sync::LazyLock::new(|| std::sync::Arc::new(HashMap::new()));
+static EMPTY_CUSTOM_PROPS: std::sync::LazyLock<std::sync::Arc<crate::types::var_map::VarMap>> =
+    std::sync::LazyLock::new(|| std::sync::Arc::new(crate::types::var_map::VarMap::new()));
 
 // ─── New CSS types ────────────────────────────────────────────────────────────
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ColumnFill {
+    Auto,
+    #[default]
+    Balance,
+    BalanceAll,
+}
+
+impl ColumnFill {
+    pub(crate) fn parse(value: &str) -> Option<Self> {
+        match crate::css::syntax::keyword_token(value)?.to_ascii_lowercase().as_str() {
+            "auto" => Some(Self::Auto),
+            "balance" => Some(Self::Balance),
+            "balance-all" => Some(Self::BalanceAll),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn as_css_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Balance => "balance",
+            Self::BalanceAll => "balance-all",
+        }
+    }
+}
+
+/// `column-wrap` (css-multicol-2 §4.2): whether overflow columns continue
+/// in a new row of columns below (`wrap`) or beside the last (`nowrap`).
+/// `auto` wraps exactly when `column-height` is not `auto`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ColumnWrap {
+    #[default]
+    Auto,
+    Nowrap,
+    Wrap,
+}
+
+impl ColumnWrap {
+    pub(crate) fn parse(value: &str) -> Option<Self> {
+        match crate::css::syntax::keyword_token(value)?.to_ascii_lowercase().as_str() {
+            "auto" => Some(Self::Auto),
+            "nowrap" => Some(Self::Nowrap),
+            "wrap" => Some(Self::Wrap),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn as_css_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Nowrap => "nowrap",
+            Self::Wrap => "wrap",
+        }
+    }
+}
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub enum CssQuotes {
@@ -23,7 +80,20 @@ pub enum CssQuotes {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CssContentImage {
+    /// The URL, or the gradient's source text when `gradient` is set.
     pub url: std::sync::Arc<str>,
+    pub gradient: bool,
+    /// The chosen `image-set()` option's resolution in dppx, as `f32` bits
+    /// (1.0 for a plain URL): css-images-4 §5.1 divides the image's natural
+    /// dimensions by it.
+    pub resolution_bits: u32,
+}
+
+impl CssContentImage {
+    pub fn resolution(&self) -> f32 {
+        let resolution = f32::from_bits(self.resolution_bits);
+        if resolution.is_finite() && resolution > 0.0 { resolution } else { 1.0 }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -116,9 +186,13 @@ pub enum Resize {
     Inline,
 }
 impl Resize {
-    pub(crate) fn grip_rect(self, rect: Rect, direction: Direction) -> Rect {
+    /// The grip square in the bottom corner beside the block-axis
+    /// scrollbar: bottom-left only for a horizontal `rtl` box
+    /// (`ComputedStyle::vertical_scrollbar_on_left`); Chrome 155 keeps it
+    /// bottom-right in every vertical writing mode, either direction.
+    pub(crate) fn grip_rect(self, rect: Rect, on_left: bool) -> Rect {
         let size = CSS_RESIZE_GRIP_PX.min(rect.w).min(rect.h).max(0.0);
-        let x = if direction == Direction::RTL {
+        let x = if on_left {
             rect.x
         } else {
             rect.x + rect.w - size
@@ -150,6 +224,12 @@ pub enum BackgroundClip {
     PaddingBox,
     ContentBox,
     Text,
+    /// css-backgrounds-4 `background-clip: border-area`: the area the
+    /// border paints (the border box minus the padding box).
+    BorderArea,
+    /// `border-area text` (css-backgrounds-4 `[border-area || text]`): the
+    /// union of the border area and the text.
+    BorderAreaText,
 }
 impl Default for BackgroundClip {
     fn default() -> Self {
@@ -309,6 +389,9 @@ pub enum MixBlendMode {
     Saturation,
     Color,
     Luminosity,
+    /// compositing-2 `plus-lighter`: premultiplied add, clamped at 1
+    /// (Porter-Duff `plus`).
+    PlusLighter,
 }
 impl Default for MixBlendMode {
     fn default() -> Self {
@@ -368,6 +451,15 @@ impl Default for CSSCursor {
     }
 }
 
+/// The kind of fragmentation context a flow breaks into (css-break-3 §2):
+/// multicol columns, or pages of paged media.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum FragmentKind {
+    #[default]
+    Column,
+    Page,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 /// `break-before`/`break-after` — css-break-3 §3.
 ///
@@ -394,6 +486,41 @@ pub enum BreakValue {
 impl BreakValue {
     pub(crate) fn forces_column(self) -> bool {
         matches!(self, Self::Column | Self::Always | Self::All)
+    }
+
+    /// `avoid` and `avoid-column` (css-break-3 §3.1) inside a multicol.
+    pub(crate) fn avoids_column(self) -> bool {
+        matches!(self, Self::Avoid | Self::AvoidColumn)
+    }
+
+    /// Whether this value forces a break in a fragmentation context of
+    /// `kind` (css-break-3 §3.1): `always` and `all` break any innermost
+    /// context; `page`, `left`, `right`, `recto` and `verso` break pages.
+    pub(crate) fn forces(self, kind: FragmentKind) -> bool {
+        match kind {
+            FragmentKind::Column => self.forces_column(),
+            FragmentKind::Page => matches!(self, Self::Always | Self::All | Self::Page | Self::Left
+                | Self::Right | Self::Recto | Self::Verso),
+        }
+    }
+
+    /// Physical side requested by a forced page break (CSS Break 3 §3.1).
+    pub(crate) fn required_page_left(self, right_to_left: bool) -> Option<bool> {
+        match self {
+            Self::Left => Some(true),
+            Self::Right => Some(false),
+            Self::Recto => Some(right_to_left),
+            Self::Verso => Some(!right_to_left),
+            _ => None,
+        }
+    }
+
+    /// Whether this value avoids a break in a context of `kind`.
+    pub(crate) fn avoids(self, kind: FragmentKind) -> bool {
+        match kind {
+            FragmentKind::Column => self.avoids_column(),
+            FragmentKind::Page => matches!(self, Self::Avoid | Self::AvoidPage),
+        }
     }
 
     pub(crate) fn as_css_str(self) -> &'static str {
@@ -432,6 +559,14 @@ pub enum BreakInside {
 impl BreakInside {
     pub(crate) fn avoids_column(self) -> bool {
         matches!(self, Self::Avoid | Self::AvoidColumn)
+    }
+
+    /// Whether this value avoids breaks inside the box in a context of `kind`.
+    pub(crate) fn avoids(self, kind: FragmentKind) -> bool {
+        match kind {
+            FragmentKind::Column => self.avoids_column(),
+            FragmentKind::Page => matches!(self, Self::Avoid | Self::AvoidPage),
+        }
     }
 
     pub(crate) fn as_css_str(self) -> &'static str {
@@ -481,24 +616,12 @@ impl Default for TextOrientation {
 pub enum CaptionSide {
     Top,
     Bottom,
-    Left,
-    Right,
-    BlockStart,
-    BlockEnd,
-    InlineStart,
-    InlineEnd,
 }
 impl CaptionSide {
     pub(crate) fn as_css_str(self) -> &'static str {
         match self {
             Self::Top => "top",
             Self::Bottom => "bottom",
-            Self::Left => "left",
-            Self::Right => "right",
-            Self::BlockStart => "block-start",
-            Self::BlockEnd => "block-end",
-            Self::InlineStart => "inline-start",
-            Self::InlineEnd => "inline-end",
         }
     }
 }
@@ -532,7 +655,33 @@ pub enum PointerEvents {
     Fill,
     Stroke,
     All,
+    BoundingBox,
 }
+impl PointerEvents {
+    pub(crate) fn parse(value: &str) -> Option<Self> {
+        let keyword = crate::css::syntax::keyword_token(value)?;
+        [Self::Auto, Self::None, Self::VisiblePainted, Self::VisibleFill, Self::VisibleStroke,
+            Self::Visible, Self::Painted, Self::Fill, Self::Stroke, Self::All, Self::BoundingBox]
+            .into_iter().find(|value| keyword.eq_ignore_ascii_case(value.css_keyword()))
+    }
+
+    pub(crate) fn css_keyword(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::None => "none",
+            Self::VisiblePainted => "visiblepainted",
+            Self::VisibleFill => "visiblefill",
+            Self::VisibleStroke => "visiblestroke",
+            Self::Visible => "visible",
+            Self::Painted => "painted",
+            Self::Fill => "fill",
+            Self::Stroke => "stroke",
+            Self::All => "all",
+            Self::BoundingBox => "bounding-box",
+        }
+    }
+}
+
 impl Default for PointerEvents {
     fn default() -> Self {
         Self::Auto
@@ -570,6 +719,51 @@ pub struct ClipPath {
     pub points: Vec<(CssLength, CssLength)>,
     pub polygon_even_odd: bool,
     pub polygon_round: Option<CssLength>,
+    /// css-shapes-2 `shape()` commands, starting with the `from` move. A
+    /// non-empty list replaces `points`; the outline flattens it per box.
+    pub shape: Vec<ShapeCommand>,
+    /// The authored declaration, which the paint geometry cannot round-trip
+    /// (omitted `at`, geometry-box keyword, `path()` letters); serialized by
+    /// `css::clip_path_value`. `None` for `none`.
+    pub source: Option<std::sync::Arc<str>>,
+}
+
+/// What a `shape()` relative control point is measured from.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum ShapeAnchor {
+    Start,
+    End,
+    Origin,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct ShapeControl {
+    pub x: CssLength,
+    pub y: CssLength,
+    pub anchor: ShapeAnchor,
+}
+
+/// One css-shapes-2 `<shape-command>`; `by` marks an end point relative to
+/// the current point instead of the reference box origin.
+#[derive(Clone, Debug, PartialEq)]
+pub enum ShapeCommand {
+    Move { by: bool, x: CssLength, y: CssLength },
+    Line { by: bool, x: CssLength, y: CssLength },
+    HLine { by: bool, x: CssLength },
+    VLine { by: bool, y: CssLength },
+    Curve { by: bool, x: CssLength, y: CssLength, c1: ShapeControl, c2: Option<ShapeControl> },
+    Smooth { by: bool, x: CssLength, y: CssLength, c: Option<ShapeControl> },
+    Arc {
+        by: bool,
+        x: CssLength,
+        y: CssLength,
+        rx: CssLength,
+        ry: Option<CssLength>,
+        cw: bool,
+        large: bool,
+        rotate_deg: f32,
+    },
+    Close,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -591,34 +785,324 @@ pub enum ClipPathBox {
     Content,
 }
 
+/// Flattens css-shapes-2 `shape()` commands into one polygon. Later subpaths
+/// close and bridge out of and back to the first subpath's start, so the
+/// bridge edges cancel under both fill rules.
+thread_local! {
+    static SHAPE_VIEWPORT: std::cell::Cell<(f32, f32)> = const { std::cell::Cell::new((0.0, 0.0)) };
+    static SHAPE_FONTS: std::cell::Cell<FontRelativeMetrics> = std::cell::Cell::new(FontRelativeMetrics::default());
+}
+
+/// The viewport that `vw`/`vh` in basic shapes (`clip-path`) resolve
+/// against; painters set it before resolving shapes (WPT `clip-path-polygon-013`).
+pub(crate) fn set_shape_viewport(width: f32, height: f32) {
+    SHAPE_VIEWPORT.with(|viewport| viewport.set((width, height)));
+}
+
+/// The font metrics `ex`/`ch`/`cap`/`ic`/`lh` in the next shapes resolve
+/// against (the clipped element's first available font).
+pub(crate) fn set_shape_fonts(metrics: FontRelativeMetrics) {
+    SHAPE_FONTS.with(|fonts| fonts.set(metrics));
+}
+
+fn shape_viewport() -> (f32, f32) { SHAPE_VIEWPORT.with(std::cell::Cell::get) }
+
+/// A shape length resolved with the painter's viewport and font metrics.
+fn shape_length(length: &CssLength, font_px: f32, basis: f32, root_font_px: f32) -> f32 {
+    let (width, height) = shape_viewport();
+    let fonts = SHAPE_FONTS.with(std::cell::Cell::get);
+    length.resolve_font_query_vp(font_px, basis, root_font_px, width, height,
+        QueryContainerSizes::default(), &fonts)
+}
+
+/// One resolved `shape()` segment, in px relative to the reference box.
+#[derive(Clone, Copy)]
+enum ShapeSegment {
+    Move((f32, f32)),
+    Line((f32, f32)),
+    Quad((f32, f32), (f32, f32)),
+    Cubic((f32, f32), (f32, f32), (f32, f32)),
+    /// An SVG-style arc from the current point: radii, x-axis rotation in
+    /// degrees, large-arc and clockwise (positive-angle) flags, end point.
+    Arc { rx: f32, ry: f32, rotate_deg: f32, large: bool, cw: bool, end: (f32, f32) },
+    Close,
+}
+
+/// Resolves css-shapes-2 `shape()` commands (end points, anchored control
+/// points, `smooth` reflections, arc radii) into segments for `emit`. The
+/// polygon ([`shape_outline`]) and the curve path ([`shape_path`]) both read
+/// this walk, so they cannot disagree on where a command goes.
+fn walk_shape(
+    commands: &[ShapeCommand],
+    reference: Rect,
+    font_px: f32,
+    root_font_px: f32,
+    emit: &mut dyn FnMut(ShapeSegment),
+) {
+    let (w, h) = (reference.w, reference.h);
+    let x_of = |length: &CssLength| shape_length(&length, font_px, w, root_font_px);
+    let y_of = |length: &CssLength| shape_length(&length, font_px, h, root_font_px);
+    let end_point = |by: bool, x: &CssLength, y: &CssLength, current: (f32, f32)| {
+        let point = (x_of(x), y_of(y));
+        if by { (current.0 + point.0, current.1 + point.1) } else { point }
+    };
+    let control = |c: &ShapeControl, start: (f32, f32), end: (f32, f32)| {
+        let base = match c.anchor {
+            ShapeAnchor::Start => start,
+            ShapeAnchor::End => end,
+            ShapeAnchor::Origin => (0.0, 0.0),
+        };
+        (base.0 + x_of(&c.x), base.1 + y_of(&c.y))
+    };
+    let mut current = (0.0f32, 0.0f32);
+    let mut subpath_start = current;
+    let mut last_control: Option<(f32, f32)> = None;
+    for command in commands {
+        let mut next_control = None;
+        match command {
+            ShapeCommand::Move { by, x, y } => {
+                current = end_point(*by, x, y, current);
+                subpath_start = current;
+                emit(ShapeSegment::Move(current));
+            }
+            ShapeCommand::Line { by, x, y } => {
+                current = end_point(*by, x, y, current);
+                emit(ShapeSegment::Line(current));
+            }
+            ShapeCommand::HLine { by, x } => {
+                current.0 = if *by { current.0 + x_of(x) } else { x_of(x) };
+                emit(ShapeSegment::Line(current));
+            }
+            ShapeCommand::VLine { by, y } => {
+                current.1 = if *by { current.1 + y_of(y) } else { y_of(y) };
+                emit(ShapeSegment::Line(current));
+            }
+            ShapeCommand::Curve { by, x, y, c2, .. } | ShapeCommand::Smooth { by, x, y, c: c2 } => {
+                let end = end_point(*by, x, y, current);
+                // Smooth reflects the previous curve's last control point.
+                let first = match command {
+                    ShapeCommand::Curve { c1, .. } => control(c1, current, end),
+                    _ => last_control
+                        .map_or(current, |c| (2.0 * current.0 - c.0, 2.0 * current.1 - c.1)),
+                };
+                let second = c2.as_ref().map(|c| control(c, current, end));
+                emit(match second {
+                    Some(second) => ShapeSegment::Cubic(first, second, end),
+                    None => ShapeSegment::Quad(first, end),
+                });
+                next_control = Some(second.unwrap_or(first));
+                current = end;
+            }
+            ShapeCommand::Arc { by, x, y, rx, ry, cw, large, rotate_deg } => {
+                let end = end_point(*by, x, y, current);
+                // One radius resolves against the normalized diagonal.
+                let (rx, ry) = match ry {
+                    Some(ry) => (x_of(rx).abs(), y_of(ry).abs()),
+                    None => {
+                        let r = shape_length(&rx, font_px, ((w * w + h * h) * 0.5).sqrt(), root_font_px).abs();
+                        (r, r)
+                    }
+                };
+                let start = current;
+                current = end;
+                if rx <= f32::EPSILON || ry <= f32::EPSILON || start == end
+                    || !rx.is_finite() || !ry.is_finite() {
+                    emit(ShapeSegment::Line(end));
+                } else {
+                    emit(ShapeSegment::Arc { rx, ry, rotate_deg: *rotate_deg, large: *large, cw: *cw, end });
+                }
+            }
+            ShapeCommand::Close => {
+                current = subpath_start;
+                emit(ShapeSegment::Close);
+            }
+        }
+        last_control = next_control;
+    }
+}
+
+fn shape_outline(
+    commands: &[ShapeCommand],
+    reference: Rect,
+    font_px: f32,
+    root_font_px: f32,
+) -> Vec<(f32, f32)> {
+    // Chords cut inside curves; a quarter pixel visibly thinned antialiased
+    // edges against the same curve drawn as a path (WPT `clip-path-shape-00x`).
+    const MAX_CHORD_ERROR_PX: f32 = 0.05;
+    let curve_steps = |points: &[(f32, f32)]| {
+        let length: f32 = points.windows(2).map(|p| (p[1].0 - p[0].0).hypot(p[1].1 - p[0].1)).sum();
+        (length / (8.0 * MAX_CHORD_ERROR_PX)).sqrt().ceil().clamp(1.0, 256.0) as usize
+    };
+    let mut out = Vec::new();
+    let mut current = (0.0f32, 0.0f32);
+    let mut subpath_start = current;
+    let mut first_start = None;
+    let mut subpaths = 0usize;
+    walk_shape(commands, reference, font_px, root_font_px, &mut |segment| match segment {
+        ShapeSegment::Move(point) => {
+            if let Some(first) = first_start {
+                out.push(subpath_start);
+                if subpath_start != first {
+                    out.push(first);
+                }
+            }
+            out.push(point);
+            first_start.get_or_insert(point);
+            subpaths += 1;
+            subpath_start = point;
+            current = point;
+        }
+        ShapeSegment::Line(point) => {
+            current = point;
+            out.push(point);
+        }
+        ShapeSegment::Quad(first, end) | ShapeSegment::Cubic(first, _, end) => {
+            let second = match segment { ShapeSegment::Cubic(_, second, _) => Some(second), _ => None };
+            let points: Vec<_> = match second {
+                Some(second) => vec![current, first, second, end],
+                None => vec![current, first, end],
+            };
+            let steps = curve_steps(&points);
+            for step in 1..=steps {
+                let t = step as f32 / steps as f32;
+                let u = 1.0 - t;
+                out.push(if step == steps {
+                    end
+                } else if let Some(second) = second {
+                    let (a, b, c, d) = (u * u * u, 3.0 * u * u * t, 3.0 * u * t * t, t * t * t);
+                    (a * current.0 + b * first.0 + c * second.0 + d * end.0,
+                        a * current.1 + b * first.1 + c * second.1 + d * end.1)
+                } else {
+                    let (a, b, c) = (u * u, 2.0 * u * t, t * t);
+                    (a * current.0 + b * first.0 + c * end.0, a * current.1 + b * first.1 + c * end.1)
+                });
+            }
+            current = end;
+        }
+        ShapeSegment::Arc { rx, ry, rotate_deg, large, cw, end } => {
+            let (mut rx, mut ry) = (rx, ry);
+            let start = current;
+            current = end;
+            // SVG 2 Appendix B.2.4 endpoint-to-center conversion.
+            let (sin, cos) = rotate_deg.to_radians().sin_cos();
+            let (dx, dy) = ((start.0 - end.0) * 0.5, (start.1 - end.1) * 0.5);
+            let x1 = cos * dx + sin * dy;
+            let y1 = -sin * dx + cos * dy;
+            let lambda = (x1 * x1) / (rx * rx) + (y1 * y1) / (ry * ry);
+            if lambda > 1.0 {
+                rx *= lambda.sqrt();
+                ry *= lambda.sqrt();
+            }
+            let numerator = (rx * rx * ry * ry - rx * rx * y1 * y1 - ry * ry * x1 * x1).max(0.0);
+            let denominator = rx * rx * y1 * y1 + ry * ry * x1 * x1;
+            let sign = if large == cw { -1.0 } else { 1.0 };
+            let coefficient = sign * (numerator / denominator).sqrt();
+            let (cxp, cyp) = (coefficient * rx * y1 / ry, -coefficient * ry * x1 / rx);
+            let cx = cos * cxp - sin * cyp + (start.0 + end.0) * 0.5;
+            let cy = sin * cxp + cos * cyp + (start.1 + end.1) * 0.5;
+            let angle = |ux: f32, uy: f32, vx: f32, vy: f32| (ux * vy - uy * vx).atan2(ux * vx + uy * vy);
+            let (ux, uy) = ((x1 - cxp) / rx, (y1 - cyp) / ry);
+            let theta = angle(1.0, 0.0, ux, uy);
+            let mut delta = angle(ux, uy, (-x1 - cxp) / rx, (-y1 - cyp) / ry);
+            if !cw && delta > 0.0 {
+                delta -= std::f32::consts::TAU;
+            } else if cw && delta < 0.0 {
+                delta += std::f32::consts::TAU;
+            }
+            let radius = rx.max(ry);
+            let step = 2.0 * (1.0 - (MAX_CHORD_ERROR_PX / radius).min(1.0)).acos();
+            let steps = (delta.abs() / step.max(1e-3)).ceil().clamp(1.0, 256.0) as usize;
+            for index in 1..=steps {
+                if index == steps {
+                    out.push(end);
+                    break;
+                }
+                let (st, ct) = (theta + delta * index as f32 / steps as f32).sin_cos();
+                out.push((cx + rx * cos * ct - ry * sin * st, cy + rx * sin * ct + ry * cos * st));
+            }
+        }
+        ShapeSegment::Close => {
+            current = subpath_start;
+            out.push(current);
+        }
+    });
+    if subpaths > 1 {
+        out.push(subpath_start);
+    }
+    out.into_iter().map(|(x, y)| (reference.x + x, reference.y + y)).collect()
+}
+
+/// `shape()` as a path that keeps its curves: quadratic and cubic segments
+/// as they are and arcs through the SVG path parser's arc conversion (the
+/// one an SVG `<path>` with the same `A` command uses), so a stroke along it
+/// joins where true curves meet rather than where chords do
+/// (css-borders-4 `border-shape`; WPT `border-shape-shape-arc-miter-limit`).
+pub(crate) fn shape_path(
+    commands: &[ShapeCommand],
+    reference: Rect,
+    font_px: f32,
+    root_font_px: f32,
+) -> Option<tiny_skia::Path> {
+    use std::fmt::Write;
+    let (ox, oy) = (reference.x, reference.y);
+    let mut data = String::new();
+    walk_shape(commands, reference, font_px, root_font_px, &mut |segment| {
+        let _ = match segment {
+            ShapeSegment::Move(p) => write!(data, "M{} {} ", p.0 + ox, p.1 + oy),
+            ShapeSegment::Line(p) => write!(data, "L{} {} ", p.0 + ox, p.1 + oy),
+            ShapeSegment::Quad(c, p) => write!(data, "Q{} {} {} {} ", c.0 + ox, c.1 + oy, p.0 + ox, p.1 + oy),
+            ShapeSegment::Cubic(a, b, p) => write!(data, "C{} {} {} {} {} {} ", a.0 + ox, a.1 + oy,
+                b.0 + ox, b.1 + oy, p.0 + ox, p.1 + oy),
+            ShapeSegment::Arc { rx, ry, rotate_deg, large, cw, end } => write!(data, "A{rx} {ry} {rotate_deg} {} {} {} {} ",
+                u8::from(large), u8::from(cw), end.0 + ox, end.1 + oy),
+            ShapeSegment::Close => write!(data, "Z "),
+        };
+    });
+    crate::svg::path::parse_path_data(data.trim_end())
+}
+
 impl ClipPath {
+    /// Any `clip-path` other than `none`. A `url()` reference keeps `kind`
+    /// at `None` and only its `source`, so testing `kind` alone misses it
+    /// (css-masking-1 §5.1: every value but `none` makes a stacking context).
+    pub fn is_set(&self) -> bool {
+        self.kind != ClipPathKind::None || self.source.is_some()
+    }
+
     pub fn polygon_outline(
         &self,
         reference: Rect,
         font_px: f32,
         root_font_px: f32,
     ) -> Vec<(f32, f32)> {
+        if !self.shape.is_empty() {
+            return shape_outline(&self.shape, reference, font_px, root_font_px);
+        }
         let vertices: Vec<_> = self
             .points
             .iter()
             .map(|(x, y)| {
                 (
-                    reference.x + x.resolve(font_px, reference.w, root_font_px),
-                    reference.y + y.resolve(font_px, reference.h, root_font_px),
+                    reference.x + shape_length(&x, font_px, reference.w, root_font_px),
+                    reference.y + shape_length(&y, font_px, reference.h, root_font_px),
                 )
             })
             .collect();
         let Some(radius) = self.polygon_round.as_ref() else {
             return vertices;
         };
-        let radius = radius.resolve(font_px, reference.w, root_font_px);
+        let radius = shape_length(&radius, font_px, reference.w, root_font_px);
         if vertices.len() < 3 || !radius.is_finite() || radius <= 0.0 {
             return vertices;
         }
 
         // A bounded chord error keeps the same contour in paint and hit testing.
-        const MAX_CHORD_ERROR_PX: f32 = 0.25;
-        const MAX_ARC_STEPS: usize = 64;
+        // The chords sit inside the arc; at 0.25px edge pixels lost a quarter
+        // of their coverage against a `border-radius` curve (WPT
+        // `clip-path-polygon-014`), so the bound is a twentieth of a pixel.
+        const MAX_CHORD_ERROR_PX: f32 = 0.05;
+        const MAX_ARC_STEPS: usize = 128;
         let mut outline = Vec::with_capacity(vertices.len() * 8);
         for index in 0..vertices.len() {
             let previous = vertices[(index + vertices.len() - 1) % vertices.len()];
@@ -678,8 +1162,8 @@ impl ClipPath {
     }
 
     pub fn circle_rect(&self, reference: Rect, font_px: f32, root_font_px: f32) -> Rect {
-        let cx = self.center_x.resolve(font_px, reference.w, root_font_px);
-        let cy = self.center_y.resolve(font_px, reference.h, root_font_px);
+        let cx = shape_length(&self.center_x, font_px, reference.w, root_font_px);
+        let cy = shape_length(&self.center_y, font_px, reference.h, root_font_px);
         let near_x = cx.abs().min((reference.w - cx).abs());
         let far_x = cx.abs().max((reference.w - cx).abs());
         let near_y = cy.abs().min((reference.h - cy).abs());
@@ -689,19 +1173,15 @@ impl ClipPath {
             ShapeRadius::FarthestSide => far_x.max(far_y),
             ShapeRadius::ClosestCorner => near_x.hypot(near_y),
             ShapeRadius::FarthestCorner => far_x.hypot(far_y),
-            ShapeRadius::Length(length) => length.resolve(
-                font_px,
-                reference.w.hypot(reference.h) / std::f32::consts::SQRT_2,
-                root_font_px,
-            ),
+            ShapeRadius::Length(length) => shape_length(&length, font_px, reference.w.hypot(reference.h) / std::f32::consts::SQRT_2, root_font_px),
         }
         .max(0.0);
         Rect::new(reference.x + cx - r, reference.y + cy - r, 2.0 * r, 2.0 * r)
     }
 
     pub fn ellipse_rect(&self, reference: Rect, font_px: f32, root_font_px: f32) -> Rect {
-        let cx = self.center_x.resolve(font_px, reference.w, root_font_px);
-        let cy = self.center_y.resolve(font_px, reference.h, root_font_px);
+        let cx = shape_length(&self.center_x, font_px, reference.w, root_font_px);
+        let cy = shape_length(&self.center_y, font_px, reference.h, root_font_px);
         let near_x = cx.abs().min((reference.w - cx).abs());
         let far_x = cx.abs().max((reference.w - cx).abs());
         let near_y = cy.abs().min((reference.h - cy).abs());
@@ -709,26 +1189,25 @@ impl ClipPath {
         let (rx, ry) = match (&self.ellipse_rx, &self.ellipse_ry) {
             (ShapeRadius::ClosestSide, ShapeRadius::ClosestSide) => (near_x, near_y),
             (ShapeRadius::FarthestSide, ShapeRadius::FarthestSide) => (far_x, far_y),
-            (ShapeRadius::ClosestCorner, ShapeRadius::ClosestCorner)
-            | (ShapeRadius::FarthestCorner, ShapeRadius::FarthestCorner) => {
-                let farthest = matches!(self.ellipse_rx, ShapeRadius::FarthestCorner);
-                let (side_x, side_y) = if farthest {
-                    (far_x, far_y)
-                } else {
-                    (near_x, near_y)
+            // Each axis resolves on its own, so `ellipse(10px farthest-side)`
+            // mixes a length and a side. A corner keyword on an axis is the
+            // Euclidean distance to that corner (csswg#14010; WPT
+            // `clip-path-ellipse-closest-farthest-corner`,
+            // `border-shape-ellipse-corner-keywords`).
+            (rx, ry) => {
+                let closest_corner = near_x.hypot(near_y);
+                let farthest_corner = far_x.hypot(far_y);
+                let axis = |radius: &ShapeRadius, near: f32, far: f32, basis: f32| match radius {
+                    ShapeRadius::ClosestSide => near,
+                    ShapeRadius::FarthestSide => far,
+                    ShapeRadius::ClosestCorner => closest_corner,
+                    ShapeRadius::FarthestCorner => farthest_corner,
+                    ShapeRadius::Length(length) => {
+                        shape_length(&length, font_px, basis, root_font_px).max(0.0)
+                    }
                 };
-                let scale = match (side_x > 0.0, side_y > 0.0) {
-                    (true, true) => std::f32::consts::SQRT_2,
-                    (false, false) => 0.0,
-                    _ => 1.0,
-                };
-                (side_x * scale, side_y * scale)
+                (axis(rx, near_x, far_x, reference.w), axis(ry, near_y, far_y, reference.h))
             }
-            (ShapeRadius::Length(rx), ShapeRadius::Length(ry)) => (
-                rx.resolve(font_px, reference.w, root_font_px).max(0.0),
-                ry.resolve(font_px, reference.h, root_font_px).max(0.0),
-            ),
-            _ => (0.0, 0.0),
         };
         Rect::new(
             reference.x + cx - rx,
@@ -739,12 +1218,10 @@ impl ClipPath {
     }
 
     pub fn inset_rect(&self, reference: Rect, font_px: f32, root_font_px: f32) -> Rect {
-        let mut top = self.inset_top.resolve(font_px, reference.h, root_font_px);
-        let mut right = self.inset_right.resolve(font_px, reference.w, root_font_px);
-        let mut bottom = self
-            .inset_bottom
-            .resolve(font_px, reference.h, root_font_px);
-        let mut left = self.inset_left.resolve(font_px, reference.w, root_font_px);
+        let mut top = shape_length(&self.inset_top, font_px, reference.h, root_font_px);
+        let mut right = shape_length(&self.inset_right, font_px, reference.w, root_font_px);
+        let mut bottom = shape_length(&self.inset_bottom, font_px, reference.h, root_font_px);
+        let mut left = shape_length(&self.inset_left, font_px, reference.w, root_font_px);
         if top + bottom > reference.h && top + bottom > 0.0 {
             let scale = reference.h.max(0.0) / (top + bottom);
             top *= scale;
@@ -767,6 +1244,7 @@ impl ClipPath {
         &self,
         style: &ComputedStyle,
         rect: Rect,
+        reference: Rect,
         font_px: f32,
         root_font_px: f32,
     ) -> ([f32; 4], [f32; 4]) {
@@ -777,15 +1255,18 @@ impl ClipPath {
         else {
             return ([0.0; 4], [0.0; 4]);
         };
+        // css-shapes-1 §inset(): radius percentages resolve against the
+        // reference box (like `border-radius` on it); the overlap reduction
+        // uses the inset rectangle.
         reduce_shape_box_radii(
             rect.w,
             rect.h,
             horizontal
                 .clone()
-                .map(|length| length.resolve(font_px, rect.w, root_font_px)),
+                .map(|length| shape_length(&length, font_px, reference.w, root_font_px)),
             vertical
                 .clone()
-                .map(|length| length.resolve(font_px, rect.h, root_font_px)),
+                .map(|length| shape_length(&length, font_px, reference.h, root_font_px)),
         )
     }
 
@@ -806,6 +1287,44 @@ impl ClipPath {
     ) -> ([f32; 4], [f32; 4]) {
         shape_box_radii(style, layout, self.reference_rect(layout), root_font_px)
     }
+
+    /// `node`'s reference box. A non-atomic inline split over several line
+    /// boxes uses its first box fragment's boxes, so the shape clips the
+    /// later fragments away: WPT css-masking `clip-path-inline-001..003`
+    /// and `clip-path-reference-box-004` expect this, and Chrome 156 paints
+    /// it (a full-size `polygon()` shows only the first line). Documented
+    /// difference: css-masking-1 §5.1 has `box-decoration-break: slice`
+    /// (the initial value) slice the reference box together with the
+    /// decorations, a box stitched from every fragment, which would keep the
+    /// later lines; WPT and Chrome agree on the first fragment, so it is
+    /// followed (agent rule: WPT over spec where WPT agrees with Chrome).
+    pub fn node_reference_rect(&self, node: &crate::types::WebCore) -> Rect {
+        match first_fragment_boxes(node) {
+            Some([margin, border, padding, content]) => match self.reference_box {
+                ClipPathBox::Margin => margin,
+                ClipPathBox::Border => border,
+                ClipPathBox::Padding => padding,
+                ClipPathBox::Content => content,
+            },
+            None => self.reference_rect(&node.layout),
+        }
+    }
+
+    /// [`Self::reference_box_radii`] for [`Self::node_reference_rect`].
+    pub fn node_reference_box_radii(&self, node: &crate::types::WebCore, root_font_px: f32) -> ([f32; 4], [f32; 4]) {
+        shape_box_radii(&node.style, &node.layout, self.node_reference_rect(node), root_font_px)
+    }
+}
+
+/// The first box fragment's [margin, border, padding, content] boxes of a
+/// non-atomic inline split over several line boxes.
+fn first_fragment_boxes(node: &crate::types::WebCore) -> Option<[Rect; 4]> {
+    if node.layout.box_fragments.len() < 2 || node.used_display() != crate::types::Display::Inline
+        || node.is_atomic_inline_replaced() || node.is_text_node()
+    {
+        return None;
+    }
+    node.layout.first_inline_fragment_boxes(node.style.text.direction == crate::types::Direction::RTL)
 }
 
 pub(crate) fn shape_box_radii(
@@ -818,30 +1337,30 @@ pub(crate) fn shape_box_radii(
     let font_px = style.font_size_px(root_font_px, root_font_px);
     let mut rx = [
         style
-            .border_top_left_radius
+            .border.border_top_left_radius
             .resolve(font_px, border.w, root_font_px),
         style
-            .border_top_right_radius
+            .border.border_top_right_radius
             .resolve(font_px, border.w, root_font_px),
         style
-            .border_bottom_right_radius
+            .border.border_bottom_right_radius
             .resolve(font_px, border.w, root_font_px),
         style
-            .border_bottom_left_radius
+            .border.border_bottom_left_radius
             .resolve(font_px, border.w, root_font_px),
     ];
     let mut ry = [
         style
-            .border_top_left_radius_y
+            .border.border_top_left_radius_y
             .resolve(font_px, border.h, root_font_px),
         style
-            .border_top_right_radius_y
+            .border.border_top_right_radius_y
             .resolve(font_px, border.h, root_font_px),
         style
-            .border_bottom_right_radius_y
+            .border.border_bottom_right_radius_y
             .resolve(font_px, border.h, root_font_px),
         style
-            .border_bottom_left_radius_y
+            .border.border_bottom_left_radius_y
             .resolve(font_px, border.h, root_font_px),
     ];
     (rx, ry) = reduce_shape_box_radii(border.w, border.h, rx, ry);
@@ -858,6 +1377,51 @@ pub(crate) fn shape_box_radii(
         let coverage = 2.0 * (rx[corner] / border.w.max(1.0)).min(ry[corner] / border.h.max(1.0));
         rx[corner] = adjusted_shape_box_radius(rx[corner], dx, coverage);
         ry[corner] = adjusted_shape_box_radius(ry[corner], dy, coverage);
+    }
+    reduce_shape_box_radii(target.w, target.h, rx, ry)
+}
+
+/// The radii of an overflow clip edge at `target` (css-overflow-4
+/// `overflow-clip-margin`): the padding edge's inner radii (border radii less
+/// the border widths), then moved out to `target` by the box-shadow spread
+/// rule with its coverage refinement over the padding box, or shrunk inward. This is how WPT
+/// `overflow-clip-margin-010`, `-border-radius-002` and
+/// `-visual-box-and-value-with-border-radius` shape the edge (a `15px`
+/// corner over a `10px` border, clipped `border-box 5px`, is 15.55px; a
+/// 25px corner of a 50px box moved out 100px is 125px, like the same box's
+/// spread shadow in `overflow-clip-margin-border-radius`).
+pub(crate) fn overflow_clip_box_radii(
+    style: &ComputedStyle,
+    layout: &LayoutBox,
+    target: Rect,
+    root_font_px: f32,
+) -> ([f32; 4], [f32; 4]) {
+    let border = layout.border_rect;
+    let padding = layout.padding_rect;
+    let font_px = style.font_size_px(root_font_px, root_font_px);
+    let b = &style.border;
+    let rx = [&b.border_top_left_radius, &b.border_top_right_radius,
+        &b.border_bottom_right_radius, &b.border_bottom_left_radius]
+        .map(|radius| radius.resolve(font_px, border.w, root_font_px));
+    let ry = [&b.border_top_left_radius_y, &b.border_top_right_radius_y,
+        &b.border_bottom_right_radius_y, &b.border_bottom_left_radius_y]
+        .map(|radius| radius.resolve(font_px, border.h, root_font_px));
+    let (mut rx, mut ry) = reduce_shape_box_radii(border.w, border.h, rx, ry);
+    let widths = (padding.x - border.x, border.right() - padding.right(),
+        padding.y - border.y, border.bottom() - padding.bottom());
+    let outsets = (padding.x - target.x, target.right() - padding.right(),
+        padding.y - target.y, target.bottom() - padding.bottom());
+    for (corner, (wx, ox), (wy, oy)) in [
+        (0, (widths.0, outsets.0), (widths.2, outsets.2)),
+        (1, (widths.1, outsets.1), (widths.2, outsets.2)),
+        (2, (widths.1, outsets.1), (widths.3, outsets.3)),
+        (3, (widths.0, outsets.0), (widths.3, outsets.3)),
+    ] {
+        let (inner_x, inner_y) = ((rx[corner] - wx).max(0.0), (ry[corner] - wy).max(0.0));
+        // css-backgrounds-4 spread coverage, measured on the padding box.
+        let coverage = 2.0 * (inner_x / padding.w.max(1.0)).min(inner_y / padding.h.max(1.0));
+        rx[corner] = adjusted_shape_box_radius(inner_x, ox, coverage);
+        ry[corner] = adjusted_shape_box_radius(inner_y, oy, coverage);
     }
     reduce_shape_box_radii(target.w, target.h, rx, ry)
 }
@@ -912,13 +1476,13 @@ pub enum ClipPathKind {
 
 impl ComputedStyle {
     pub(crate) fn has_containment(&self) -> bool {
-        self.contain_layout || self.contain_paint || self.contain_size
-            || self.contain_inline_size || self.contain_style
+        self.box_.contain_layout || self.box_.contain_paint || self.box_.contain_size
+            || self.box_.contain_inline_size || self.box_.contain_style
     }
 
     pub(crate) fn has_resize_grip(&self) -> bool {
         self.resize != Resize::None
-            && [self.overflow_x, self.overflow_y]
+            && [self.box_.overflow_x, self.box_.overflow_y]
                 .into_iter()
                 .any(|overflow| {
                     matches!(overflow, Overflow::Auto | Overflow::Scroll | Overflow::Hidden)
@@ -935,39 +1499,19 @@ impl Default for ComputedStyle {
     fn default() -> Self {
         Self {
             rare: None,
-            local_inherited_properties: 0,
-            display: Display::Inline,
-            normal_flow_display: None,
-            position: Position::Static,
-            float: Float::None,
-            clear: Clear::None,
-            z_index: 0,
-            z_index_is_auto: true,
+            local_inherited_properties: crate::types::InheritedPropertyMask::EMPTY,
+            box_: BoxGroup::initial(),
+            box_parent_writing_mode: WritingMode::HorizontalTB,
+            border: BorderGroup::initial(),
             is_flex_or_grid_item: false,
-            overflow_x: Overflow::Visible,
-            overflow_y: Overflow::Visible,
+            appearance_devolved: false,
 
-            box_sizing: BoxSizing::ContentBox,
-            width: CssLength::Auto,
-            height: CssLength::Auto,
             // `auto`, which is the CSS initial value. It computes to 0 in
             // normal flow, but on a flex item it means the content-based
             // minimum (Flexbox §4.5) — defaulting to `Zero` made that branch
             // dead, so a flex item would shrink to nothing.
-            min_width: CssLength::Auto,
-            max_width: CssLength::None,
-            min_height: CssLength::Auto,
-            max_height: CssLength::None,
 
-            margin_top: CssLength::Zero,
-            margin_right: CssLength::Zero,
-            margin_bottom: CssLength::Zero,
-            margin_left: CssLength::Zero,
-
-            padding_top: CssLength::Zero,
-            padding_right: CssLength::Zero,
-            padding_bottom: CssLength::Zero,
-            padding_left: CssLength::Zero,
+            spacing: SpacingStyle::initial(),
 
             // ⛔ `medium`, which CSS Backgrounds 3 §4.3 pins at exactly 3px —
             // not 0. Safe because the USED width is zeroed whenever the
@@ -977,135 +1521,37 @@ impl Default for ComputedStyle {
             //
             // It matters for `border-style: solid` with no width given, and
             // for anything that resets a width to its initial value.
-            border_top_width: CssLength::Px(Self::INITIAL_BORDER_WIDTH_PX),
-            border_right_width: CssLength::Px(Self::INITIAL_BORDER_WIDTH_PX),
-            border_bottom_width: CssLength::Px(Self::INITIAL_BORDER_WIDTH_PX),
-            border_left_width: CssLength::Px(Self::INITIAL_BORDER_WIDTH_PX),
 
-            border_top_style: BorderStyle::None,
-            border_right_style: BorderStyle::None,
-            border_bottom_style: BorderStyle::None,
-            border_left_style: BorderStyle::None,
 
-            border_top_color: Color::BLACK,
-            border_right_color: Color::BLACK,
-            border_bottom_color: Color::BLACK,
-            border_left_color: Color::BLACK,
 
-            border_radius: CssLength::Zero,
 
-            top: CssLength::Auto,
-            right: CssLength::Auto,
-            bottom: CssLength::Auto,
-            left: CssLength::Auto,
 
-            color: Color::BLACK,
-            background_color: Color::TRANSPARENT,
+            text: TextGroup::initial(),
+            background: BackgroundGroup::initial(),
             svg_fill: Some(Color::BLACK),
             svg_stroke: None,
-            font_family: String::from("sans-serif"),
-            font_size: CssLength::Px(Self::INITIAL_FONT_SIZE_PX),
-            font_weight: FontWeight::Normal,
+            font: FontGroup::initial(),
             relative_font_weight_base: None,
-            font_style: FontStyle::Normal,
-            line_height: CssLength::Auto,
-            letter_spacing: CssLength::Zero,
-            word_spacing: CssLength::Zero,
-            text_align: TextAlign::Start,
-            vertical_align: VerticalAlign::Baseline,
-            text_decoration: TextDecoration::default(),
-            text_indent: CssLength::Zero,
-            white_space: WhiteSpace::Normal,
-            text_transform: TextTransform::None,
-            word_break: WordBreak::Normal,
-            overflow_wrap: OverflowWrap::Normal,
-            direction: Direction::LTR,
 
-            list_style_type: ListStyleType::None,
-            custom_list_style_type: String::new(),
-            list_style_position: ListStylePosition::Outside,
             list_index: 0,
 
-            flex_direction: FlexDirection::Row,
-            flex_wrap: FlexWrap::Nowrap,
-            justify_content: JustifyContent::Normal,
-            align_items: AlignItems::Stretch,
-            align_self: AlignSelf::Auto,
-            align_content: AlignContent::Stretch,
-            align_safety: 0,
-            flex_grow: 0.0,
-            flex_shrink: 1.0,
-            flex_basis: CssLength::Auto,
-            order: 0,
-            gap: CssLength::Zero,
+            layout: LayoutGroup::initial(),
             // `normal` uses the parent gutter in a row subgrid, zero elsewhere.
-            row_gap: CssLength::Auto,
             // ⛔ `normal`, not zero. `column-gap`'s initial value is `normal`,
             // which in a MULTI-COLUMN container computes to 1em
             // (css-multicol-1 §4.2); in flex and grid it resolves to 0, which
             // is what `res_len` gives for `Auto`. Storing `Zero` made an unset
             // gap indistinguishable from an author's `column-gap: 0`, so every
             // multicol block rendered with its columns touching.
-            column_gap: CssLength::Auto,
 
-            grid_auto_columns: GridTrackSize::default(),
-            grid_auto_rows: GridTrackSize::default(),
-            grid_col_line_names: std::collections::HashMap::new(),
-            grid_row_line_names: std::collections::HashMap::new(),
-            subgrid_columns: false,
-            subgrid_rows: false,
-            grid_column_start: 0,
-            grid_column_end: 0,
-            grid_row_start: 0,
-            grid_row_end: 0,
-            grid_column_start_name: String::new(),
-            grid_column_end_name: String::new(),
-            grid_row_start_name: String::new(),
-            grid_row_end_name: String::new(),
-            grid_area: String::new(),
-            grid_auto_flow: GridAutoFlow::Row,
-            justify_items: AlignItems::Stretch,
-            justify_self: AlignSelf::Auto,
 
-            opacity: 1.0,
-            visibility: true,
-            box_shadow: Vec::new(),
+            effects: EffectsGroup::initial(),
 
-            gradient_type: GradientType::None,
-            gradient_angle: 180.0,
-            gradient_direction: GradientDirection::Angle(180.0),
-            gradient_radial_shape: GradientRadialShape::Ellipse,
-            gradient_radial_size: GradientRadialSize::FarthestCorner,
-            gradient_radial_radius_x: CssLength::Auto,
-            gradient_radial_radius_y: CssLength::Auto,
-            gradient_radial_position_x: CssLength::Percent(50.0),
-            gradient_radial_position_y: CssLength::Percent(50.0),
 
-            background_size: BackgroundSize::Auto,
-            background_size_w: CssLength::Auto,
-            background_size_h: CssLength::Auto,
-            background_position_x: CssLength::Zero,
-            background_position_y: CssLength::Zero,
-            background_repeat: BackgroundRepeat::Repeat,
 
-            outline_width: crate::css::apply::initial_border_width(),
-            outline_style: BorderStyle::None,
-            outline_color: Color::BLACK,
-            outline_offset: CssLength::Zero,
 
-            text_overflow: TextOverflow::Clip,
             text_shadow: empty_text_shadows(),
-            small_caps: false,
-            font_variant_alternates: String::from("normal"),
-            font_variant_caps: String::from("normal"),
-            font_variant_east_asian: String::from("normal"),
-            font_variant_emoji: String::from("normal"),
-            font_variant_ligatures: String::from("normal"),
-            font_kerning: webcanvas::canvas::FontKerning::Auto,
-            font_variant_numeric: String::from("normal"),
-            font_variant_position: String::from("normal"),
 
-            object_fit: ObjectFit::Fill,
 
             before_content: String::new(),
             after_content: String::new(),
@@ -1123,53 +1569,24 @@ impl Default for ComputedStyle {
             first_line_style: None,
             first_letter_style: None,
 
-            caret_color: None,
             scrollbar_thumb_color: None,
             scrollbar_track_color: None,
 
-            border_collapse: false,
             border_spacing_h: CssLength::Zero,
             border_spacing_v: CssLength::Zero,
-            border_image_source: String::from("none"),
-            border_image_slice: String::from("100%"),
-            border_image_width: String::from("1"),
-            border_image_outset: String::from("0"),
-            border_image_repeat: String::from("stretch"),
-            caption_side: CaptionSide::Top,
-            empty_cells_hide: false,
             table_layout_fixed: false,
             cell_padding: CssLength::Auto,
 
-            border_top_left_radius: CssLength::Zero,
-            border_top_right_radius: CssLength::Zero,
-            border_bottom_left_radius: CssLength::Zero,
-            border_bottom_right_radius: CssLength::Zero,
-            border_top_left_radius_y: CssLength::Zero,
-            border_top_right_radius_y: CssLength::Zero,
-            border_bottom_right_radius_y: CssLength::Zero,
-            border_bottom_left_radius_y: CssLength::Zero,
 
-            background_image_url: String::new(),
 
-            unicode_bidi: UnicodeBidi::Normal,
-            writing_mode: WritingMode::HorizontalTB,
-            text_orientation: TextOrientation::Mixed,
-            text_combine_upright: String::from("none"),
 
-            cursor: CSSCursor::Auto,
 
             break_before: BreakValue::Auto,
             break_after: BreakValue::Auto,
             break_inside: BreakInside::Auto,
 
-            hyphens: Hyphens::Manual,
-            widows: 2,
-            orphans: 2,
 
-            clip_path: ClipPath::default(),
-            clip_rect: None,
 
-            pointer_events: PointerEvents::Auto,
 
             container_name: String::new(),
             container_type: ContainerType::Normal,
@@ -1178,28 +1595,13 @@ impl Default for ComputedStyle {
             active_style: None,
             visited_style: None,
 
-            list_style_image: String::new(),
 
-            object_position_x: CssLength::Percent(50.0),
-            object_position_y: CssLength::Percent(50.0),
 
-            aspect_ratio: None,
-            aspect_ratio_auto: false,
 
-            text_decoration_color: None,
-            text_decoration_style: TextDecorationStyle::Solid,
-            text_decoration_thickness: CssLength::Auto,
-            text_decoration_skip_ink: String::from("auto"),
-            text_emphasis_style: String::from("none"),
-            text_emphasis_color: None,
-            text_emphasis_position: String::from("over right"),
-            text_underline_position: TextUnderlinePosition::Auto,
-            text_wrap: String::from("wrap"),
-            background_blend_mode: String::from("normal"),
             overflow_anchor: String::from("auto"),
             overflow_clip_margin: String::from(Self::INITIAL_OVERFLOW_CLIP_MARGIN),
             anchor_name: String::from("none"),
-            position_anchor: String::from("auto"),
+            position_anchor: String::from("normal"),
             view_transition_name: String::from("none"),
             animation_timeline: String::from("auto"),
             scroll_timeline: String::from("none"),
@@ -1208,9 +1610,7 @@ impl Default for ComputedStyle {
             scrollbar_gutter: String::from("auto"),
             appearance: String::from("none"),
             field_sizing: String::from("fixed"),
-            interpolate_size: String::from("numeric-only"),
             margin_trim: String::from("none"),
-            forced_color_adjust: String::from("auto"),
 
             scroll_snap_type: ScrollSnapType::none(),
             scroll_snap_align: ScrollSnapAlign::None,
@@ -1218,16 +1618,7 @@ impl Default for ComputedStyle {
             overscroll_behavior_x: OverscrollBehavior::Auto,
             overscroll_behavior_y: OverscrollBehavior::Auto,
 
-            contain_layout: false,
-            contain_paint: false,
-            contain_size: false,
-            contain_inline_size: false,
-            contain_style: false,
-            content_visibility: ContentVisibility::Visible,
-            contain_intrinsic_width: CssLength::None,
-            contain_intrinsic_height: CssLength::None,
 
-            will_change_transform: false,
 
             scroll_padding_top: CssLength::Auto,
             scroll_padding_right: CssLength::Auto,
@@ -1243,50 +1634,21 @@ impl Default for ComputedStyle {
 
             shape_outside: String::from("none"),
             shape_margin: CssLength::Zero,
+            shape_image_threshold: 0.0,
 
-            background_clip: BackgroundClip::BorderBox,
-            background_origin: BackgroundClip::PaddingBox,
-            background_attachment: BackgroundAttachment::Scroll,
 
-            column_count: None,
-            column_width: CssLength::Auto,
-            column_rule_width: CssLength::Px(0.0),
-            column_rule_style: BorderStyle::None,
-            column_rule_color: Color::BLACK,
-            column_fill: true,
-            column_span_all: false,
-            line_clamp: None,
 
-            transform: String::new(),
 
-            css_translate: CssTransform::default(),
-            css_rotate: CssTransform::default(),
-            css_scale: CssTransform::default(),
-            css_transform: CssTransform::default(),
-            transform_box: String::from("border-box"),
             transform_style_3d: String::from("flat"),
-            perspective: String::from("none"),
-            backface_visibility: String::from("visible"),
-            css_filter: CssFilters::default(),
 
-            text_underline_offset: CssLength::Auto,
 
-            will_change: String::new(),
 
             scroll_behavior: ScrollBehavior::Auto,
-            isolation: false,
-            mix_blend_mode: MixBlendMode::Normal,
-            color_scheme: "normal".to_string(),
 
             counter_reset: Vec::new(),
             counter_increment: Vec::new(),
             counter_set: Vec::new(),
 
-            font_stretch: Self::INITIAL_FONT_STRETCH_PERCENT,
-            font_synthesis_weight: true,
-            font_synthesis_style: webcanvas::fonts::FontSynthesisStyle::Auto,
-            font_synthesis_small_caps: true,
-            font_synthesis_position: true,
 
             custom_props: EMPTY_CUSTOM_PROPS.clone(),
 
@@ -1299,19 +1661,100 @@ impl ComputedStyle {
     /// Inherit inheritable properties from a parent style.
     /// Copy inherited properties from parent using the property table.
     pub fn inherit_from(&mut self, parent: &ComputedStyle) {
-        self.local_inherited_properties = 0;
-        for &id in crate::css::property_defs::INHERITED_IDS {
+        self.local_inherited_properties = crate::types::InheritedPropertyMask::EMPTY;
+        if self.rare.as_deref().is_some_and(|rare| rare.system_color_keywords.iter().any(|&keyword| keyword != 0))
+            || parent.rare.as_deref().is_some_and(|rare| rare.system_color_keywords.iter().any(|&keyword| keyword != 0))
+        {
+            crate::css::forced_colors::inherit_system_colors(self, parent);
+        }
+        self.box_parent_writing_mode = parent.child_box_writing_mode();
+        self.font = parent.font.clone();
+        // A length/percentage line-height inherits as its absolute value.
+        if let CssLength::Px(font_px) = parent.font.font_size
+            && let Some(line_height) = parent.font.line_height.inherited_line_height(font_px)
+        {
+            self.font.line_height = line_height;
+        }
+        self.text = parent.text.clone();
+        // css-anchor-position-1 §6: `position-visibility` hides a box at used
+        // time, so a descendant restyled meanwhile inherits its cascaded
+        // `visibility`, not the hidden used value.
+        if parent.rare().position_visibility_hidden && !self.text.visibility {
+            self.text.visibility = true;
+        }
+        // css-writing-modes-4 §8: the root's style holds the body's writing
+        // mode as used values; descendants inherit its computed ones.
+        if let Some((mode, direction)) = parent.rare().root_own_writing {
+            self.text.writing_mode = mode;
+            self.text.direction = direction;
+        }
+        for &id in crate::css::property_defs::inherited_ids_outside_groups() {
             let def = crate::css::property_defs::get(id);
             (def.copy)(self, parent);
+        }
+        // `cursor` inherits with the text group; its images live in rare.
+        if self.rare().cursor_images != parent.rare().cursor_images {
+            self.rare_mut().cursor_images = parent.rare().cursor_images.clone();
+        }
+        // css-text-4 §6.5 `hyphenate-limit-chars` inherits; it lives in rare.
+        if self.rare().hyphenate_limit_chars != parent.rare().hyphenate_limit_chars {
+            self.rare_mut().hyphenate_limit_chars = parent.rare().hyphenate_limit_chars;
         }
         if self.rare().compiled_variant_features.is_some() || parent.rare().compiled_variant_features.is_some() {
             self.rare_mut().compiled_variant_features = parent.rare().compiled_variant_features.clone();
         }
+        // Highlight pseudo styles reach text nodes and anonymous boxes laid
+        // out as their own boxes (a bare flex/grid item, a table's anonymous
+        // cell), whose lines paint the highlights; the element cascade
+        // recomputes them for elements (WPT css-highlight-api
+        // `custom-highlight-painting-display-types`).
+        if self.rare().highlight_styles.is_some() || parent.rare().highlight_styles.is_some() {
+            self.rare_mut().highlight_styles = parent.rare().highlight_styles.clone();
+        }
+        if self.selection_style.is_some() || parent.selection_style.is_some() {
+            self.selection_style = parent.selection_style.clone();
+        }
+    }
+
+    pub(crate) fn child_box_writing_mode(&self) -> WritingMode {
+        if self.box_.display == Display::Contents { self.box_parent_writing_mode }
+        else { self.text.writing_mode }
+    }
+
+    /// Whether the box is a list item (css-lists-3 §2): `display: list-item`
+    /// or a `list-item` keyword on an inline or `flow-root` principal box.
+    pub(crate) fn is_list_item(&self) -> bool {
+        self.box_.display == Display::ListItem
+            || (self.box_.list_item
+                && matches!(self.box_.display, Display::Inline | Display::InlineBlock | Display::FlowRoot | Display::Block))
+    }
+
+    /// The marker position used for layout: css-lists-3 §3.5 makes
+    /// `outside` equivalent to `inside` when the list item is an inline box.
+    pub(crate) fn used_list_style_position(&self) -> crate::types::ListStylePosition {
+        if self.box_.list_item && self.box_.display == Display::Inline {
+            crate::types::ListStylePosition::Inside
+        } else {
+            self.text.list_style_position
+        }
+    }
+
+    /// Whether this is a `display: block ruby` box, which pairs its contents
+    /// as a ruby container does.
+    pub(crate) fn is_block_ruby(&self) -> bool {
+        self.box_.block_ruby && self.box_.display == Display::Block
+    }
+
+    /// The internal ruby box type of an inline box (`display: ruby-base`,
+    /// `ruby-base-container` or `ruby-text-container`); blockified or
+    /// otherwise retyped boxes have none.
+    pub(crate) fn ruby_part(&self) -> crate::types::RubyPart {
+        if self.box_.display == Display::Inline { self.box_.ruby_part } else { crate::types::RubyPart::None }
     }
 
     pub fn is_block_level(&self) -> bool {
         matches!(
-            self.display,
+            self.box_.display,
             Display::Block
                 | Display::Flex
                 | Display::Grid
@@ -1323,47 +1766,30 @@ impl ComputedStyle {
 
     pub fn is_inline_level(&self) -> bool {
         matches!(
-            self.display,
+            self.box_.display,
             Display::Inline
                 | Display::InlineBlock
                 | Display::InlineFlex
                 | Display::InlineGrid
+                | Display::InlineTable
                 | Display::Ruby
                 | Display::RubyText
         )
     }
 
     pub fn is_positioned(&self) -> bool {
-        !matches!(self.position, Position::Static)
+        !matches!(self.box_.position, Position::Static)
     }
 
     pub fn establishes_bfc(&self) -> bool {
-        self.is_positioned()
-            || !matches!(self.float, Float::None)
-            || matches!(
-                self.overflow_x,
-                Overflow::Hidden | Overflow::Clip | Overflow::Scroll | Overflow::Auto
-            )
-            || matches!(
-                self.overflow_y,
-                Overflow::Hidden | Overflow::Clip | Overflow::Scroll | Overflow::Auto
-            )
-            || matches!(
-                self.display,
-                Display::Flex
-                    | Display::Grid
-                    | Display::InlineFlex
-                    | Display::InlineGrid
-                    | Display::InlineBlock
-                    | Display::Table
-            )
+        crate::layout::block::establishes_bfc(self)
     }
 
     /// Resolved font size in px (needs parent px for em/%, root px for rem).
     pub fn font_size_px(&self, parent_px: f32, root_px: f32) -> f32 {
         // For font-size, `%` is relative to the parent font size, not the containing block width.
         // Pass parent_px as both the em base and the percentage base.
-        self.font_size
+        self.font.font_size
             .resolve(parent_px, parent_px, root_px)
             .max(0.0)
     }

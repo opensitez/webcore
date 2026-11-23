@@ -10,10 +10,113 @@ use crate::layout::LayoutEngine;
 use std::collections::{HashMap, HashSet};
 
 #[cfg(test)]
+#[path = "inline_request_admission_tests.rs"]
+mod inline_request_admission_tests;
+
+#[cfg(test)]
 thread_local! {
     static RESIZE_AUTHOR_AGGREGATE_WORK: std::cell::Cell<[usize; 2]> = const {
         std::cell::Cell::new([0; 2])
     };
+    static SLOT_ELIGIBILITY_ORIGINAL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static SLOT_ELIGIBILITY_WORK: std::cell::Cell<Option<[usize; 3]>> = const { std::cell::Cell::new(None) };
+    static LINKED_REPLACEMENT_ORIGINAL_TOPOLOGY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static LINKED_REPLACEMENT_TOPOLOGY_WORK: std::cell::Cell<Option<[usize; 2]>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+fn record_linked_replacement_topology(index: usize) {
+    LINKED_REPLACEMENT_TOPOLOGY_WORK.with(|work| {
+        if let Some(mut counts) = work.get() {
+            counts[index] += 1;
+            work.set(Some(counts));
+        }
+    });
+}
+
+#[cfg(test)]
+fn record_slot_eligibility_work(index: usize) {
+    SLOT_ELIGIBILITY_WORK.with(|work| {
+        if let Some(mut counts) = work.get() {
+            counts[index] += 1;
+            work.set(Some(counts));
+        }
+    });
+}
+
+#[derive(Default)]
+struct SlotEligibilityFacts {
+    active: Option<bool>,
+    url: Option<String>,
+}
+
+// Valid only inside one ordered installation loop. Only empty media is memoized:
+// nonempty queries can read the process-wide color preference at any time.
+// Installed stores and inline source authentication remain live predicate reads.
+#[derive(Default)]
+struct SlotEligibilityCache {
+    slots: Vec<SlotEligibilityFacts>,
+}
+
+trait SlotEligibilityLookup {
+    fn active(&mut self, doc: &Document, slot: usize, media: &str) -> bool;
+    fn url<'a>(&'a mut self, doc: &Document, slot: usize, href: &str) -> std::borrow::Cow<'a, str>;
+}
+
+struct DirectSlotEligibility;
+
+impl SlotEligibilityLookup for DirectSlotEligibility {
+    #[inline]
+    fn active(&mut self, doc: &Document, slot: usize, media: &str) -> bool {
+        !doc.disabled_style_slots.contains(&slot) && eligibility_media(doc, media)
+    }
+
+    #[inline]
+    fn url<'a>(&'a mut self, doc: &Document, _slot: usize, href: &str) -> std::borrow::Cow<'a, str> {
+        std::borrow::Cow::Owned(eligibility_url(doc, href))
+    }
+}
+
+impl SlotEligibilityCache {
+    fn slot(&mut self, doc: &Document, slot: usize) -> &mut SlotEligibilityFacts {
+        if self.slots.is_empty() {
+            self.slots.resize_with(doc.document_stylesheets.len(), SlotEligibilityFacts::default);
+            #[cfg(test)]
+            record_slot_eligibility_work(0);
+        }
+        &mut self.slots[slot]
+    }
+}
+
+impl SlotEligibilityLookup for SlotEligibilityCache {
+    fn active(&mut self, doc: &Document, slot: usize, media: &str) -> bool {
+        if doc.disabled_style_slots.contains(&slot) {
+            return false;
+        }
+        if !media.trim().is_empty() {
+            return eligibility_media(doc, media);
+        }
+        *self.slot(doc, slot).active.get_or_insert_with(|| eligibility_media(doc, media))
+    }
+
+    fn url<'a>(&'a mut self, doc: &Document, slot: usize, href: &str) -> std::borrow::Cow<'a, str> {
+        std::borrow::Cow::Borrowed(self.slot(doc, slot).url
+            .get_or_insert_with(|| eligibility_url(doc, href)).as_str())
+    }
+}
+
+#[inline]
+fn eligibility_media(doc: &Document, media: &str) -> bool {
+    #[cfg(test)]
+    record_slot_eligibility_work(1);
+    doc.stylesheet_media_matches(media)
+}
+
+#[inline]
+fn eligibility_url(doc: &Document, href: &str) -> String {
+    #[cfg(test)]
+    record_slot_eligibility_work(2);
+    crate::html::resolve_url(href, &doc.base_url)
 }
 
 fn track_added_rule_range(range: &mut Option<std::ops::Range<usize>>, at: usize, count: usize) {
@@ -228,8 +331,8 @@ mod image_completion_preparation_tests {
         hero.node_id = 1025;
         hero.resolved_src = "memory:hero".into();
         hero.attributes.insert("src", "memory:hero");
-        Arc::make_mut(&mut hero.style).width = CssLength::Px(20.0);
-        Arc::make_mut(&mut hero.style).height = CssLength::Px(10.0);
+        Arc::make_mut(&mut hero.style).box_.width = CssLength::Px(20.0);
+        Arc::make_mut(&mut hero.style).box_.height = CssLength::Px(10.0);
         hero.image_width = 20;
         hero.image_height = 10;
         hero.layout.border_rect = Rect::new(0.0, 0.0, 20.0, 10.0);
@@ -609,8 +712,11 @@ fn element_image_result_is_current(
     base_url: &str,
     fallback: bool,
 ) -> bool {
+    // A generated `content` image has only its `src` (no `resolved_src`), so
+    // both collectors request it as the element's fallback source. Counter
+    // symbol images (also generated) take only their primary request.
     if node.generated_content_image {
-        return !fallback && node.attributes.get("src").is_some_and(|source|
+        return (!fallback || !node.counter_symbol_image) && node.attributes.get("src").is_some_and(|source|
             !source.is_empty()
                 && (source == url || crate::html::resolve_url(source, base_url) == url));
     }
@@ -622,13 +728,15 @@ fn element_image_result_is_current(
 }
 
 fn element_image_intrinsic_size_controls_layout(node: &WebCore) -> bool {
-    node.style.width.is_auto()
-        || node.style.height.is_auto()
+    node.style.box_.width.is_auto()
+        || node.style.box_.height.is_auto()
         // Percentages can have a definite final layout basis while ancestor
         // intrinsic measurement still depends on this image's natural size.
-        || node.style.width.has_percentage()
-        || node.style.height.has_percentage()
+        || node.style.box_.width.has_percentage()
+        || node.style.box_.height.has_percentage()
 }
+
+
 
 fn union_rect(a: Rect, b: Rect) -> Rect {
     if a.w <= 0.0 || a.h <= 0.0 {
@@ -948,8 +1056,8 @@ fn mark_image_layout_path_dirty(
         {
             changed |= refresh_marker_path(child, rest);
         }
-        if node.style.display == Display::ListItem
-            && !node.style.list_style_image.is_empty()
+        if node.style.is_list_item()
+            && !node.style.text.list_style_image.is_empty()
         {
             changed |= crate::css::cascade::sync_inside_text_marker(node);
         }
@@ -1060,13 +1168,13 @@ mod image_dirty_path_tests {
         for id in 100..1124 { doc.root.children.push(node("div", id)); }
         let mut item = node("li", 2);
         let style = std::sync::Arc::make_mut(&mut item.style);
-        style.display = Display::ListItem;
-        style.list_style_position = ListStylePosition::Inside;
-        style.list_style_image = "memory:marker".into();
+        style.box_.display = Display::ListItem;
+        style.text.list_style_position = ListStylePosition::Inside;
+        style.text.list_style_image = "memory:marker".into();
         style.marker_content = "fresh".into();
         let mut marker_style = ComputedStyle::default();
         marker_style.rare_mut().content = "'fresh'".into();
-        style.marker_style = Some(Box::new(marker_style));
+        style.marker_style = Some(std::sync::Arc::new(marker_style));
         let mut wrapper = node("div", 0); wrapper.children.push(node("img", 42));
         let mut marker = node("::marker", 3); marker.text = "old".into();
         item.children = vec![wrapper, marker];
@@ -1152,19 +1260,19 @@ mod participation_marker_lifetime_tests {
     fn fixture(settled_marker: bool) -> Document {
         let mut doc = Document::new(); doc.root.node_id = 1;
         let style = std::sync::Arc::make_mut(&mut doc.root.style);
-        style.display = Display::ListItem;
-        style.list_style_position = ListStylePosition::Inside;
-        style.list_style_image = "memory:list-marker".into();
+        style.box_.display = Display::ListItem;
+        style.text.list_style_position = ListStylePosition::Inside;
+        style.text.list_style_image = "memory:list-marker".into();
         style.marker_content = "fresh".into();
-        let mut marker_style = ComputedStyle::default(); marker_style.visibility = false;
+        let mut marker_style = ComputedStyle::default(); marker_style.text.visibility = false;
         marker_style.rare_mut().content = "'fresh'".into();
-        style.marker_style = Some(Box::new(marker_style));
+        style.marker_style = Some(std::sync::Arc::new(marker_style));
         let image = |id, source: &str| {
             let mut node = WebCore::new("img"); node.node_id = id;
             node.resolved_src = source.into(); node.attributes.insert("src", source); node
         };
         let mut marker = WebCore::new("::marker"); marker.node_id = 3; marker.text = "old".into();
-        std::sync::Arc::make_mut(&mut marker.style).visibility = false;
+        std::sync::Arc::make_mut(&mut marker.style).text.visibility = false;
         doc.root.children = vec![image(42, "memory:first"), image(43, "memory:second"), marker];
         if settled_marker { assert!(crate::css::cascade::sync_inside_text_marker(&mut doc.root)); }
         doc.rebuild_node_index(); clean(&mut doc.root); doc
@@ -1298,14 +1406,24 @@ impl Document {
             kind: DocumentKind::Html,
             layout_store: crate::layout::layout_box::LayoutStore::new(),
             pending_nodes: HashMap::new(),
+            template_contents: HashMap::new(),
             base_url: String::new(),
             navigation_url: None,
+            document_hidden: false,
             linked_stylesheets: Vec::new(),
             document_stylesheets: Vec::new(),
             inline_stylesheet_cache: HashMap::new(),
             async_inline_stylesheet_slots: HashSet::new(),
             async_inline_stylesheet_requests: HashMap::new(),
             dynamic_style_slots: HashMap::new(),
+            parser_style_slots: HashMap::new(),
+            disabled_style_slots: HashSet::new(),
+            resize_observers: None,
+            disabled_shadow_style_owners: HashMap::new(),
+            constructed_sheets: Default::default(),
+            style_slots_out_of_order: false,
+            inline_declaration_blocks: HashMap::new(),
+            media_query_lists: Vec::new(),
             loaded_linked_stylesheets: HashMap::new(),
             loaded_stylesheet_slots: HashMap::new(),
             preserve_stylesheet_document_order: true,
@@ -1316,6 +1434,9 @@ impl Document {
             scroll_x: 0.0,
             scroll_y: 0.0,
             scroll_action_serial: HashMap::new(),
+            anchor_scroll_deps: Vec::new(),
+            popover_invokers: HashMap::new(),
+            timeline_scrolls: Vec::new(),
             scrollbar_drag: None,
             resize_drag: None,
             hovered_box: 0,
@@ -1326,6 +1447,7 @@ impl Document {
             pointer_activation_target: None,
             pointer_snapshot: None,
             pointer_buttons: 0,
+            touch_contacts: None,
             keyboard_activation_target: None,
             keyboard_space_target: 0,
             last_click_target: 0,
@@ -1343,7 +1465,11 @@ impl Document {
             character_set: "UTF-8".to_string(),
             traversals: crate::dom::traversal::TraversalStore::new(),
             ranges: crate::dom::range::RangeStore::new(),
+            highlights: Default::default(),
             top_layer: Vec::new(),
+            view_transition: None,
+            scoped_view_transitions: None,
+            worklets: None,
             dialog_states: HashMap::new(),
             listbox_anchors: HashMap::new(),
             listbox_active_options: HashMap::new(),
@@ -1370,18 +1496,37 @@ impl Document {
             on_visibility_change: None,
             active_animations: Vec::new(),
             animation_underlying_cache: Default::default(),
+            use_instance_cache: Default::default(),
+            use_instance_samples: Default::default(),
             animation_sample_time: None,
+            style_change_pending: (false, 0),
             finished_animations: Vec::new(),
             transition_states: HashMap::new(),
             prev_styles: HashMap::new(),
             transition_style_refs: HashMap::new(),
+            pseudo_effect_owners: HashMap::new(),
+            starting_style_rendered: Default::default(),
             animation_overrides: HashMap::new(),
+            custom_property_samples: Default::default(),
+            custom_property_bases: HashMap::new(),
+            custom_property_cascaded: HashMap::new(),
             animation_geometry_cache: Default::default(),
             needs_animation_frame: false,
             smooth_scrolls: Vec::new(),
             pending_scroll_events: Vec::new(),
             active_scroll_events: Vec::new(),
             running_scroll_steps: false,
+            pending_scrollend_events: Vec::new(),
+            tasks: std::collections::VecDeque::new(),
+            user_scroll_end_deadlines: Vec::new(),
+            scroll_state: Default::default(),
+            scrollbar_drag_scrolled: false,
+            content_visibility_auto_ids: Vec::new(),
+            content_visibility_key: None,
+            content_visibility_forced: 0,
+            content_visibility_forced_nearest: false,
+            content_visibility_smooth_target: 0,
+            content_visibility_events: Vec::new(),
             hover_changed: false,
             hover_sensitive_nodes: HashSet::new(),
             // A new document has never had the author/UA cascade applied.
@@ -1391,16 +1536,19 @@ impl Document {
             style_dirty: true,
             native_state_dirty: false,
             native_state_geometry_reusable: false,
+            svg_structure_dirty: Vec::new(),
             prev_hovered_box: 0,
             pending_announcements: Vec::new(),
             live_region_snapshots: HashMap::new(),
             live_regions_initialized: false,
             layout_generation: 0,
+            document_serial: crate::types::document::next_document_serial(),
             font_usage_generation: 0,
             font_usage_wide_generation: 0,
             font_usage_changed_nodes: HashMap::new(),
             scroll_height_cache: std::cell::Cell::new(None),
             scroll_width_cache: std::cell::Cell::new(None),
+            paged_layout: None,
             pending_images: None,
             image_load_errors: Vec::new(),
             images_in_flight: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
@@ -1410,22 +1558,88 @@ impl Document {
         }
     }
 
-    pub(crate) fn has_dirty_layout(&self) -> bool {
-        fn walk(node: &WebCore) -> bool {
-            node.layout.layout_dirty
-                || node.has_dirty_layout_descendant
-                || node.children.iter().any(walk)
-                || node
-                    .shadow_root
-                    .as_ref()
-                    .is_some_and(|shadow| shadow.children.iter().any(walk))
+    /// Marks every ancestor of `id`, through shadow hosts, with
+    /// `has_dirty_layout_descendant`. Every producer that sets a node's
+    /// `layout_dirty` outside a layout pass calls this so `has_dirty_layout`
+    /// can answer from the root.
+    pub(crate) fn propagate_dirty_layout(&mut self, id: u32) {
+        if let Some(path) = self.node_index.get(&id) {
+            let mut node = &self.root;
+            let valid = path.iter().all(|step| node.children.get(*step as usize)
+                .map(|child| node = child).is_some()) && node.node_id == id;
+            if valid {
+                let mut node = &mut self.root;
+                for step in path {
+                    node.has_dirty_layout_descendant = true;
+                    node = &mut node.children[*step as usize];
+                }
+                return;
+            }
         }
+        fn walk(node: &mut WebCore, id: u32) -> bool {
+            if node.node_id == id { return true; }
+            let found = node.shadow_root.as_mut()
+                .is_some_and(|shadow| shadow.children.iter_mut().any(|child| walk(child, id)))
+                || node.children.iter_mut().any(|child| walk(child, id));
+            if found { node.has_dirty_layout_descendant = true; }
+            found
+        }
+        walk(&mut self.root, id);
+    }
 
-        walk(&self.root)
+    /// O(1): every dirty node's ancestors, through shadow hosts, carry
+    /// `has_dirty_layout_descendant`, so the root summarises the tree.
+    pub(crate) fn has_dirty_layout(&self) -> bool {
+        let summary = self.root.layout.layout_dirty || self.root.has_dirty_layout_descendant;
+        #[cfg(test)]
+        {
+            fn walk(node: &WebCore) -> bool {
+                node.layout.layout_dirty
+                    || node.has_dirty_layout_descendant
+                    || node.children.iter().any(walk)
+                    || node
+                        .shadow_root
+                        .as_ref()
+                        .is_some_and(|shadow| shadow.children.iter().any(walk))
+            }
+            /// Ancestor chain (tag, layout_dirty, descendant bit) to the first dirty node.
+            fn first_dirty(node: &WebCore, chain: &mut Vec<String>) -> bool {
+                chain.push(format!("{}#{}({},{})", node.tag, node.node_id,
+                    node.layout.layout_dirty, node.has_dirty_layout_descendant));
+                let found = (chain.len() > 1 && (node.layout.layout_dirty || node.has_dirty_layout_descendant))
+                    || node.children.iter().any(|child| first_dirty(child, chain))
+                    || node.shadow_root.as_ref().is_some_and(|shadow| {
+                        chain.push("#shadow".into());
+                        let found = shadow.children.iter().any(|child| first_dirty(child, chain));
+                        if !found { chain.pop(); }
+                        found
+                    });
+                if !found { chain.pop(); }
+                found
+            }
+            let tree = walk(&self.root);
+            if summary != tree {
+                let mut chain = Vec::new();
+                first_dirty(&self.root, &mut chain);
+                panic!("dirty layout summary {summary} disagrees with the tree {tree}: {}", chain.join(" > "));
+            }
+        }
+        summary
     }
 
     pub fn animation_overrides_for(&self, element_id: u32) -> Option<&[(String, String)]> {
-        self.animation_overrides.get(&element_id).map(Vec::as_slice)
+        let samples = self.animation_overrides.get(&element_id)?;
+        if super::animation_runtime::samples_have_delayed_transform_hint(samples) {
+            let values = &samples[..samples.len() - 1];
+            return (!values.is_empty()).then_some(values);
+        }
+        Some(samples)
+    }
+
+    pub(crate) fn has_delayed_transform_hint(&self, element_id: u32) -> bool {
+        self.animation_overrides.get(&element_id).is_some_and(|samples| {
+            super::animation_runtime::samples_have_delayed_transform_hint(samples)
+        })
     }
 
     /// Poll for linked stylesheets that arrived from background fetch threads.
@@ -1434,10 +1648,52 @@ impl Document {
         self.poll_pending_stylesheets_budgeted(usize::MAX, std::time::Duration::from_secs(60))
     }
 
-    fn stylesheet_media_matches(&self, media: &str) -> bool {
-        crate::css::evaluate_media_for_device_pixel_ratio(
-            media, self.viewport_w, self.viewport_h, self.device_pixel_ratio,
-        )
+    pub(crate) fn stylesheet_media_matches(&self, media: &str) -> bool {
+        let (width, height) = self.stylesheet.media_dimensions(self.viewport_w, self.viewport_h);
+        crate::css::evaluate_media_for_device_pixel_ratio(media, width, height, self.device_pixel_ratio)
+    }
+
+    /// Whether author sheet `slot` (whose owner's media text is `media`)
+    /// contributes to the cascade: its disabled flag is unset (cssom-1
+    /// §6.1) and its media matches. The one activeness test for author
+    /// slots; `media` alone decides only for sheets with no CSSOM object.
+    pub(crate) fn author_slot_applies(&self, slot: usize, media: &str) -> bool {
+        Self::sheet_applies(self.disabled_style_slots.contains(&slot), || self.stylesheet_media_matches(media))
+    }
+
+    /// The one activeness rule of an author sheet, document or shadow
+    /// (cssom-1 §6.1, §4.2): its disabled flag unset and its media
+    /// matching. `media_matches` runs only for an enabled sheet.
+    pub(crate) fn sheet_applies(disabled: bool, media_matches: impl FnOnce() -> bool) -> bool {
+        !disabled && media_matches()
+    }
+
+    /// The element owning inline author slot `slot`: a parser-created or a
+    /// DOM-created (also streamed) `<style>`.
+    fn inline_slot_owner(&self, slot: usize) -> Option<u32> {
+        self.parser_style_slots.get(&slot).copied().or_else(|| self.dynamic_style_slots.iter()
+            .find_map(|(owner, owned)| (*owned == Some(slot)).then_some(*owner)))
+    }
+
+    /// Inline slot `slot`'s sheet as its owner applies it: a prelude-less
+    /// `@scope` scopes to the owning `<style>`'s parent element, or to the
+    /// shadow host for one directly in a shadow root (css-cascade-6
+    /// §2.2.1; WPT css-cascade `scope-implicit-*`, `scope-shadow-sharing`).
+    /// Parsed sheets are shared by text between owners, so a sheet with such
+    /// a block gets its own copy; any other sheet is returned as it is.
+    pub(crate) fn scope_inline_slot_sheet(&self, slot: usize, sheet: std::sync::Arc<crate::css::Stylesheet>)
+        -> std::sync::Arc<crate::css::Stylesheet>
+    {
+        if !sheet.has_implicit_scopes() {
+            return sheet;
+        }
+        let root = self.inline_slot_owner(slot).map_or(0, |owner| self.parent_node(owner));
+        if root == 0 || crate::dom::events::is_document_target(root) {
+            return sheet;
+        }
+        let mut scoped = (*sheet).clone();
+        scoped.scope_implicit_roots_from(0, root);
+        std::sync::Arc::new(scoped)
     }
 
     pub(crate) fn add_streamed_inline_stylesheet(&mut self, css: String, media: String) -> bool {
@@ -1446,13 +1702,13 @@ impl Document {
         }
         let source: std::sync::Arc<str> = css.into();
         let slot = self.document_stylesheets.len();
-        let active = self.stylesheet_media_matches(&media);
+        let active = self.author_slot_applies(slot, &media);
         self.document_stylesheets.push(DocumentStylesheet::Inline {
             css: source.clone(),
             media,
         });
         if active {
-            let sheet = crate::parsed_inline_stylesheet(&source, &self.base_url);
+            let sheet = self.scope_inline_slot_sheet(slot, crate::parsed_inline_stylesheet(&source, &self.base_url));
             self.stylesheet.append_fragment((*sheet).clone());
             self.inline_stylesheet_cache.insert(
                 slot,
@@ -1462,6 +1718,10 @@ impl Document {
                     sheet,
                 },
             );
+            // The append went after the adopted tail: re-place it.
+            if self.constructed_sheets.has_document_tail() {
+                self.rebuild_author_aggregate_from_sources();
+            }
         }
         active
     }
@@ -1478,7 +1738,7 @@ impl Document {
             let Some(DocumentStylesheet::Inline { css, media }) = self.document_stylesheets.get(*slot) else {
                 return false;
             };
-            self.stylesheet_media_matches(media)
+            self.author_slot_applies(*slot, media)
                 && !self.inline_stylesheet_cache.get(slot).is_some_and(|cached| {
                     cached.base_url == self.base_url
                         && (std::sync::Arc::ptr_eq(&cached.source, css) || cached.source.as_ref() == css.as_ref())
@@ -1487,15 +1747,13 @@ impl Document {
     }
 
     pub(crate) fn take_inline_stylesheet_requests(&mut self) -> Vec<(usize, std::sync::Arc<str>, String, String)> {
-        let mut slots: Vec<_> = self.async_inline_stylesheet_slots.iter().copied().collect();
-        slots.sort_unstable();
         let mut requests = Vec::new();
-        for slot in slots {
+        for &slot in &self.async_inline_stylesheet_slots {
             let Some(DocumentStylesheet::Inline { css, media }) = self.document_stylesheets.get(slot) else {
                 self.async_inline_stylesheet_requests.remove(&slot);
                 continue;
             };
-            if !self.stylesheet_media_matches(media) {
+            if !self.author_slot_applies(slot, media) {
                 continue;
             }
             let matches = |source: &std::sync::Arc<str>, base: &str| {
@@ -1510,6 +1768,11 @@ impl Document {
             self.async_inline_stylesheet_requests.insert(slot, (css.clone(), self.base_url.clone()));
             requests.push((slot, css.clone(), self.base_url.clone(), media.clone()));
         }
+        // Most polls find only installed or in-flight sources. Preserve document
+        // request order without copying and sorting all of those slots again.
+        requests.sort_unstable_by_key(|request| request.0);
+        #[cfg(test)]
+        inline_request_admission_tests::record_sorted(requests.len());
         requests
     }
 
@@ -1518,8 +1781,31 @@ impl Document {
     pub(crate) fn sync_dynamic_style_sheets(&mut self) {
         let ids: Vec<u32> = self.dynamic_style_slots.keys().copied().collect();
         let mut changed = false;
+        let mut created = false;
         for id in ids {
-            let connected = self.is_connected(id);
+            if self.dynamic_style_slots[&id].is_none() && self.tag_name(id) == Some("link") { continue; }
+            if let Some(slot) = self.dynamic_style_slots[&id]
+                && matches!(self.document_stylesheets[slot], DocumentStylesheet::Linked { .. })
+            {
+                if self.connected_stylesheet_link_url(id).is_none() {
+                    self.dynamic_style_slots.insert(id, None);
+                    self.retire_dynamic_link_slot(slot);
+                    changed = true;
+                } else {
+                    let media = self.get_attribute_ns(id, "", "media").unwrap_or_default();
+                    if let DocumentStylesheet::Linked { media: old, .. } = &mut self.document_stylesheets[slot]
+                        && *old != media
+                    {
+                        *old = media;
+                        changed = true;
+                    }
+                }
+                continue;
+            }
+            // A `<style>` in a shadow tree styles that tree
+            // (`Document::resync_shadow_style_sources`), never the document.
+            let connected = self.is_connected(id)
+                && self.arena.shadow_host_of(crate::dom::arena::NodeId(id)).is_none();
             let css = if connected {
                 self.text_content(id)
             } else {
@@ -1530,6 +1816,14 @@ impl Document {
             } else {
                 String::new()
             };
+            if let Some(slot) = self.dynamic_style_slots[&id] {
+                let text_matches = matches!(&self.document_stylesheets[slot],
+                    DocumentStylesheet::Inline { css: old, .. } if old.as_ref() == css);
+                if (!connected || !text_matches) && self.detach_author_style_handle(slot) {
+                    self.dynamic_style_slots.insert(id, None);
+                    changed = true;
+                }
+            }
             let slot = match self.dynamic_style_slots[&id] {
                 Some(slot) => slot,
                 None if connected => {
@@ -1539,6 +1833,7 @@ impl Document {
                         css: std::sync::Arc::from(""),
                         media: String::new(),
                     });
+                    created = true;
                     slot
                 }
                 None => continue,
@@ -1549,11 +1844,22 @@ impl Document {
             {
                 continue;
             }
+            // HTML "update a style block": new text is a new CSSStyleSheet,
+            // whose disabled flag starts unset (a media change keeps the sheet).
+            if !matches!(current, DocumentStylesheet::Inline { css: old_css, .. } if old_css.as_ref() == css) {
+                self.disabled_style_slots.remove(&slot);
+            }
             self.document_stylesheets[slot] = DocumentStylesheet::Inline {
                 css: css.into(),
                 media,
             };
             changed = true;
+        }
+        // cssom-1 §6.2: sheets cascade in tree order of their owners; a new
+        // slot is appended, so check whether its owner sits before others.
+        if created && !self.style_slots_out_of_order {
+            self.style_slots_out_of_order = self.compute_author_slot_order().iter().enumerate()
+                .any(|(position, slot)| position != *slot);
         }
         if changed {
             self.rebuild_author_stylesheet_from_document_order();
@@ -1676,6 +1982,13 @@ impl Document {
                 position += 1;
                 keep
             });
+            let cache_slots = results.len() > 1;
+            #[cfg(test)]
+            let cache_slots = cache_slots && !SLOT_ELIGIBILITY_ORIGINAL.get();
+            let mut eligibility = cache_slots.then(SlotEligibilityCache::default);
+            // Installation changes sheet stores, not topology. Shadow refresh
+            // occurs after this loop; source/media/store checks remain live.
+            let mut replacement_topology = None;
             for update in results {
                 let _profile_merge = crate::profile::span(crate::profile::Phase::CssHandoffMerge);
                 let crate::types::PendingStylesheetResult {
@@ -1698,7 +2011,7 @@ impl Document {
                     {
                         continue;
                     }
-                    let active = self.stylesheet_media_matches(media);
+                    let active = self.author_slot_applies(idx, media);
                     let previous = self.inline_stylesheet_cache.get(&idx);
                     let already_installed = previous.is_some_and(|cached| {
                         cached.base_url == base_url
@@ -1707,12 +2020,20 @@ impl Document {
                     });
                     let old_variables = previous.is_some_and(|cached| cached.sheet.may_change_root_variables());
                     let append_in_order = active && !rebuild_needed && previous.is_none()
-                        && self.can_append_inline_stylesheet_slot(idx);
+                        && match eligibility.as_mut() {
+                            Some(cache) => self.can_append_inline_stylesheet_slot_with_facts(idx, cache),
+                            None => self.can_append_inline_stylesheet_slot(idx),
+                        };
                     self.async_inline_stylesheet_requests.remove(&idx);
                     if already_installed {
                         continue;
                     }
-                    self.inline_stylesheet_cache.insert(idx, CachedInlineStylesheet { source, base_url, sheet: parsed });
+                    // The owner's own copy for a prelude-less `@scope`
+                    // (`scope_inline_slot_sheet`); the installed check above
+                    // compares the shared parse.
+                    let scoped = self.scope_inline_slot_sheet(idx, parsed.clone());
+                    let sheet = if std::sync::Arc::ptr_eq(&scoped, &parsed) { sheet } else { (*scoped).clone() };
+                    self.inline_stylesheet_cache.insert(idx, CachedInlineStylesheet { source, base_url, sheet: scoped });
                     if active {
                         inline_changed = true;
                         variables_changed |= old_variables || sheet.may_change_root_variables();
@@ -1733,7 +2054,7 @@ impl Document {
                     continue;
                 }
                 if kind == crate::types::StylesheetUpdateKind::Replace
-                    && self.identical_linked_replacement(idx, &css_url, &media, &sheet)
+                    && self.identical_linked_replacement(idx, &css_url, &media, &sheet, &mut replacement_topology)
                     && prepared.as_ref().is_none_or(|(author, slot)| {
                         crate::css::cascade_preparation::same_sheet_source(author, &sheet)
                             && crate::css::cascade_preparation::same_sheet_source(slot, &sheet)
@@ -1775,7 +2096,10 @@ impl Document {
                     }
                     let append_in_order = !replace
                         && !rebuild_needed
-                        && self.can_append_linked_stylesheet_fragment(idx, &css_url);
+                        && match eligibility.as_mut() {
+                            Some(cache) => self.can_append_linked_stylesheet_fragment_with_facts(idx, &css_url, cache),
+                            None => self.can_append_linked_stylesheet_fragment(idx, &css_url),
+                        };
                     if append_in_order {
                         let plain = sheet.is_plain_rules_fragment()
                             && !sheet.may_change_root_variables();
@@ -1787,7 +2111,10 @@ impl Document {
                         );
                     } else if !replace
                         && !rebuild_needed
-                        && let Some(at) = self.plain_fragment_insert_index(idx, &css_url, &sheet)
+                        && let Some(at) = match eligibility.as_mut() {
+                            Some(cache) => self.plain_fragment_insert_index_with_facts(idx, &css_url, &sheet, cache),
+                            None => self.plain_fragment_insert_index(idx, &css_url, &sheet),
+                        }
                     {
                         append_only = false;
                         track_added_rule_range(&mut added_range, at, sheet.rules.len());
@@ -1801,7 +2128,7 @@ impl Document {
                     }
                     if rebuild_needed && self.document_stylesheets.get(idx).is_some_and(|entry| {
                         matches!(entry, DocumentStylesheet::Linked { media, .. }
-                            if self.stylesheet_media_matches(media))
+                            if self.author_slot_applies(idx, media))
                     }) {
                         let author = author_copy.take().unwrap_or_else(|| sheet.clone());
                         if replace {
@@ -1921,10 +2248,14 @@ impl Document {
         }
         let _profile_merge = crate::profile::span(crate::profile::Phase::CssHandoffMerge);
         if rebuild_from_document_order && rebuild_needed {
+            let _profile_aggregate = crate::profile::span(crate::profile::Phase::CssHandoffAggregate);
             self.rebuild_author_stylesheet_with_copies(author_copies);
         } else if rebuild_needed {
             if let Some(base) = &self.pending_stylesheet_base {
+                let _profile_aggregate = crate::profile::span(crate::profile::Phase::CssHandoffAggregate);
+                let print_media_size = self.stylesheet.print_media_size();
                 self.stylesheet = base.clone();
+                self.stylesheet.set_print_media_size(print_media_size);
                 let mut slots: Vec<_> = self.loaded_stylesheet_slots.iter().collect();
                 slots.sort_by_key(|(idx, _)| **idx);
                 for (_, sheet) in slots {
@@ -1932,8 +2263,16 @@ impl Document {
                 }
             }
         }
+        // Appends and inserts above place author sheets as if they were the
+        // aggregate's tail; with `document.adoptedStyleSheets` present the
+        // adopted sheets are the tail (CSSOM §6.1), so rebuild in order.
+        if self.constructed_sheets.has_document_tail() {
+            self.rebuild_author_stylesheet_from_document_order();
+            rebuild_needed = true;
+        }
         self.stylesheet.set_media_environment(self.viewport_w, self.viewport_h, self.device_pixel_ratio);
         if rebuild_needed || variables_changed || inline_changed {
+            let _profile_variables = crate::profile::span(crate::profile::Phase::CssHandoffVariables);
             self.stylesheet
                 .resolve_variables_for_viewport(self.viewport_w, self.viewport_h);
         } else {
@@ -1941,6 +2280,7 @@ impl Document {
             self.stylesheet.rebuild_index();
         }
         if !changed_urls.is_empty() {
+            let _profile_shadow = crate::profile::span(crate::profile::Phase::CssHandoffShadow);
             self.refresh_shadow_linked_stylesheets_for(&changed_urls);
         }
         if append_only && !rebuild_needed && !variables_changed
@@ -1956,7 +2296,7 @@ impl Document {
     }
 
     fn identical_linked_replacement(&self, idx: usize, url: &str, media: &str,
-        sheet: &crate::css::Stylesheet,
+        sheet: &crate::css::Stylesheet, topology: &mut Option<bool>,
     ) -> bool {
         // Reuse the ordered aggregate's existing clean-source contract. A dirty
         // document, changed environment or incomplete aggregate takes the old path.
@@ -1966,7 +2306,7 @@ impl Document {
         let Some(DocumentStylesheet::Linked { href, media: installed_media }) =
             self.document_stylesheets.get(idx)
         else { return false; };
-        if installed_media != media || !self.stylesheet_media_matches(installed_media)
+        if installed_media != media || !self.author_slot_applies(idx, installed_media)
             || crate::html::resolve_url(href, &self.base_url) != url
         { return false; }
         // Shared URL stores can serve other slots and shadow roots. Keep their
@@ -1982,12 +2322,21 @@ impl Document {
                 && crate::css::cascade_preparation::same_sheet_source(installed, sheet)
         };
         if !same(slot) || !same(shared) { return false; }
-        let mut shadow_or_projection = false;
-        Self::walk_all(&self.root, &mut |node| {
-            shadow_or_projection |= node.shadow_root.is_some()
-                || crate::types::is_projected_slot_subtree(node);
-        });
-        !shadow_or_projection
+        let scan = || {
+            #[cfg(test)]
+            record_linked_replacement_topology(0);
+            let mut shadow_or_projection = false;
+            Self::walk_all(&self.root, &mut |node| {
+                #[cfg(test)]
+                record_linked_replacement_topology(1);
+                shadow_or_projection |= node.shadow_root.is_some()
+                    || crate::types::is_projected_slot_subtree(node);
+            });
+            shadow_or_projection
+        };
+        #[cfg(test)]
+        if LINKED_REPLACEMENT_ORIGINAL_TOPOLOGY.get() { return !scan(); }
+        !*topology.get_or_insert_with(scan)
     }
 
     fn linked_publication_has_only_inactive_consumers(
@@ -1995,16 +2344,16 @@ impl Document {
     ) -> bool {
         let Some(DocumentStylesheet::Linked { href, media }) = self.document_stylesheets.get(idx)
         else { return false; };
-        if self.stylesheet_media_matches(media)
+        if self.author_slot_applies(idx, media)
             || crate::html::resolve_url(href, &self.base_url) != url
         { return false; }
         // URL storage is shared with shadow sheets. Capture active consumers
         // lazily once per batch, not once per inactive source or fragment.
         let active_urls = active_urls.get_or_insert_with(|| {
             let mut urls = HashSet::new();
-            for entry in &self.document_stylesheets {
+            for (slot, entry) in self.document_stylesheets.iter().enumerate() {
                 if let DocumentStylesheet::Linked { href, media } = entry
-                    && self.stylesheet_media_matches(media)
+                    && self.author_slot_applies(slot, media)
                 {
                     urls.insert(crate::html::resolve_url(href, &self.base_url));
                 }
@@ -2026,12 +2375,15 @@ impl Document {
         !active_urls.contains(url)
     }
 
-    fn can_append_inline_stylesheet_slot(&self, idx: usize) -> bool {
+    #[cfg(test)]
+    fn can_append_inline_stylesheet_slot_original(&self, idx: usize) -> bool {
+        let media_matches = |slot: usize, media: &str| !self.disabled_style_slots.contains(&slot) && eligibility_media(self, media);
+        let resolve = |href: &str| eligibility_url(self, href);
         let mut active_rules = crate::css::ua_sheet::ua_rule_count(self.quirks);
         for (slot, entry) in self.document_stylesheets.iter().enumerate() {
             let sheet = match entry {
                 DocumentStylesheet::Inline { css, media }
-                    if self.stylesheet_media_matches(media) =>
+                    if media_matches(slot, media) =>
                 {
                     let Some(cached) = self.inline_stylesheet_cache.get(&slot) else {
                         if self.async_inline_stylesheet_slots.contains(&slot) {
@@ -2048,9 +2400,9 @@ impl Document {
                     Some(cached.sheet.as_ref())
                 }
                 DocumentStylesheet::Linked { href, media }
-                    if self.stylesheet_media_matches(media) =>
+                    if media_matches(slot, media) =>
                 {
-                    let url = crate::html::resolve_url(href, &self.base_url);
+                    let url = resolve(href);
                     self.loaded_stylesheet_slots.get(&slot)
                         .or_else(|| self.loaded_linked_stylesheets.get(&url))
                 }
@@ -2066,19 +2418,22 @@ impl Document {
         active_rules == self.stylesheet.rules.len()
     }
 
-    fn can_append_linked_stylesheet_fragment(&self, idx: usize, css_url: &str) -> bool {
+    #[cfg(test)]
+    fn can_append_linked_stylesheet_fragment_original(&self, idx: usize, css_url: &str) -> bool {
+        let media_matches = |slot: usize, media: &str| !self.disabled_style_slots.contains(&slot) && eligibility_media(self, media);
+        let resolve = |href: &str| eligibility_url(self, href);
         let Some(DocumentStylesheet::Linked { href, media }) = self.document_stylesheets.get(idx)
         else {
             return false;
         };
-        if !self.stylesheet_media_matches(media)
-            || crate::html::resolve_url(href, &self.base_url) != css_url
+        if !media_matches(idx, media)
+            || resolve(href) != css_url
         {
             return false;
         }
         for (later_idx, later) in self.document_stylesheets.iter().enumerate() {
             if let DocumentStylesheet::Linked { href, .. } = later {
-                if later_idx != idx && crate::html::resolve_url(href, &self.base_url) == css_url {
+                if later_idx != idx && resolve(href) == css_url {
                     return false;
                 }
             }
@@ -2087,18 +2442,18 @@ impl Document {
             }
             match later {
                 DocumentStylesheet::Inline { media, .. }
-                    if self.stylesheet_media_matches(media)
+                    if media_matches(later_idx, media)
                         && (!self.async_inline_stylesheet_slots.contains(&later_idx)
                             || self.inline_stylesheet_cache.contains_key(&later_idx)) =>
                 {
                     return false;
                 }
                 DocumentStylesheet::Linked { href, media }
-                    if self.stylesheet_media_matches(media)
+                    if media_matches(later_idx, media)
                         && (self.loaded_stylesheet_slots.contains_key(&later_idx)
                             || self
                                 .loaded_linked_stylesheets
-                                .contains_key(&crate::html::resolve_url(href, &self.base_url))) =>
+                                .contains_key(&resolve(href))) =>
                 {
                     return false;
                 }
@@ -2108,12 +2463,15 @@ impl Document {
         true
     }
 
-    fn plain_fragment_insert_index(
+    #[cfg(test)]
+    fn plain_fragment_insert_index_original(
         &self,
         idx: usize,
         css_url: &str,
         fragment: &crate::css::Stylesheet,
     ) -> Option<usize> {
+        let media_matches = |slot: usize, media: &str| !self.disabled_style_slots.contains(&slot) && eligibility_media(self, media);
+        let resolve = |href: &str| eligibility_url(self, href);
         if !fragment.is_plain_rules_fragment() {
             return None;
         }
@@ -2121,8 +2479,8 @@ impl Document {
         else {
             return None;
         };
-        if !self.stylesheet_media_matches(media)
-            || crate::html::resolve_url(href, &self.base_url) != css_url
+        if !media_matches(idx, media)
+            || resolve(href) != css_url
         {
             return None;
         }
@@ -2132,7 +2490,7 @@ impl Document {
         for (slot, entry) in self.document_stylesheets.iter().enumerate() {
             let sheet = match entry {
                 DocumentStylesheet::Inline { css, media }
-                    if self.stylesheet_media_matches(media) =>
+                    if media_matches(slot, media) =>
                 {
                     let Some(cached) = self.inline_stylesheet_cache.get(&slot) else {
                         if self.async_inline_stylesheet_slots.contains(&slot) {
@@ -2149,9 +2507,9 @@ impl Document {
                     Some(cached.sheet.as_ref())
                 }
                 DocumentStylesheet::Linked { href, media }
-                    if self.stylesheet_media_matches(media) =>
+                    if media_matches(slot, media) =>
                 {
-                    let url = crate::html::resolve_url(href, &self.base_url);
+                    let url = resolve(href);
                     if slot != idx && url == css_url {
                         return None;
                     }
@@ -2172,6 +2530,127 @@ impl Document {
             .then_some(self.stylesheet.rules.len() - later_rules)
     }
 
+    fn can_append_inline_stylesheet_slot(&self, idx: usize) -> bool {
+        #[cfg(test)]
+        if SLOT_ELIGIBILITY_ORIGINAL.get() { return self.can_append_inline_stylesheet_slot_original(idx); }
+        self.can_append_inline_stylesheet_slot_with_facts(idx, &mut DirectSlotEligibility)
+    }
+
+    fn can_append_linked_stylesheet_fragment(&self, idx: usize, css_url: &str) -> bool {
+        #[cfg(test)]
+        if SLOT_ELIGIBILITY_ORIGINAL.get() { return self.can_append_linked_stylesheet_fragment_original(idx, css_url); }
+        self.can_append_linked_stylesheet_fragment_with_facts(idx, css_url, &mut DirectSlotEligibility)
+    }
+
+    fn plain_fragment_insert_index(&self, idx: usize, css_url: &str,
+        fragment: &crate::css::Stylesheet,
+    ) -> Option<usize> {
+        #[cfg(test)]
+        if SLOT_ELIGIBILITY_ORIGINAL.get() { return self.plain_fragment_insert_index_original(idx, css_url, fragment); }
+        self.plain_fragment_insert_index_with_facts(idx, css_url, fragment, &mut DirectSlotEligibility)
+    }
+
+    fn can_append_inline_stylesheet_slot_with_facts<F: SlotEligibilityLookup>(&self, idx: usize, cache: &mut F) -> bool {
+        // Slot offsets below assume slot order is cascade order.
+        if self.style_slots_out_of_order { return false; }
+        let mut active_rules = crate::css::ua_sheet::ua_rule_count(self.quirks);
+        for (slot, entry) in self.document_stylesheets.iter().enumerate() {
+            let sheet = match entry {
+                DocumentStylesheet::Inline { css, media } if cache.active(self, slot, media) => {
+                    let Some(cached) = self.inline_stylesheet_cache.get(&slot) else {
+                        if self.async_inline_stylesheet_slots.contains(&slot) { continue; }
+                        return false;
+                    };
+                    if cached.base_url != self.base_url
+                        || !(std::sync::Arc::ptr_eq(&cached.source, css) || cached.source.as_ref() == css.as_ref())
+                    { return false; }
+                    Some(cached.sheet.as_ref())
+                }
+                DocumentStylesheet::Linked { href, media } if cache.active(self, slot, media) => {
+                    let url = cache.url(self, slot, href);
+                    self.loaded_stylesheet_slots.get(&slot)
+                        .or_else(|| self.loaded_linked_stylesheets.get(url.as_ref()))
+                }
+                _ => None,
+            };
+            if let Some(sheet) = sheet {
+                if slot > idx { return false; }
+                active_rules += sheet.rules.len();
+            }
+        }
+        active_rules == self.stylesheet.rules.len()
+    }
+
+    fn can_append_linked_stylesheet_fragment_with_facts<F: SlotEligibilityLookup>(&self, idx: usize, css_url: &str,
+        cache: &mut F,
+    ) -> bool {
+        if self.style_slots_out_of_order { return false; }
+        let Some(DocumentStylesheet::Linked { href, media }) = self.document_stylesheets.get(idx)
+            else { return false; };
+        if !cache.active(self, idx, media) || cache.url(self, idx, href) != css_url { return false; }
+        for (later_idx, later) in self.document_stylesheets.iter().enumerate() {
+            if let DocumentStylesheet::Linked { href, .. } = later {
+                // Duplicate linked URLs disqualify append even for inactive slots.
+                if later_idx != idx && cache.url(self, later_idx, href) == css_url { return false; }
+            }
+            if later_idx <= idx { continue; }
+            match later {
+                DocumentStylesheet::Inline { media, .. }
+                    if cache.active(self, later_idx, media)
+                        && (!self.async_inline_stylesheet_slots.contains(&later_idx)
+                            || self.inline_stylesheet_cache.contains_key(&later_idx)) =>
+                { return false; }
+                DocumentStylesheet::Linked { href, media }
+                    if cache.active(self, later_idx, media)
+                        && (self.loaded_stylesheet_slots.contains_key(&later_idx)
+                            || self.loaded_linked_stylesheets.contains_key(cache.url(self, later_idx, href).as_ref())) =>
+                { return false; }
+                _ => {}
+            }
+        }
+        true
+    }
+
+    fn plain_fragment_insert_index_with_facts<F: SlotEligibilityLookup>(&self, idx: usize, css_url: &str,
+        fragment: &crate::css::Stylesheet, cache: &mut F,
+    ) -> Option<usize> {
+        if !fragment.is_plain_rules_fragment() || self.style_slots_out_of_order { return None; }
+        let Some(DocumentStylesheet::Linked { href, media }) = self.document_stylesheets.get(idx)
+            else { return None; };
+        if !cache.active(self, idx, media) || cache.url(self, idx, href) != css_url { return None; }
+        let mut active_rules = crate::css::ua_sheet::ua_rule_count(self.quirks);
+        let mut later_rules = 0usize;
+        for (slot, entry) in self.document_stylesheets.iter().enumerate() {
+            let sheet = match entry {
+                DocumentStylesheet::Inline { css, media } if cache.active(self, slot, media) => {
+                    let Some(cached) = self.inline_stylesheet_cache.get(&slot) else {
+                        if self.async_inline_stylesheet_slots.contains(&slot) { continue; }
+                        return None;
+                    };
+                    if cached.base_url != self.base_url
+                        || !(std::sync::Arc::ptr_eq(&cached.source, css) || cached.source.as_ref() == css.as_ref())
+                    { return None; }
+                    Some(cached.sheet.as_ref())
+                }
+                DocumentStylesheet::Linked { href, media } if cache.active(self, slot, media) => {
+                    let url = cache.url(self, slot, href);
+                    if slot != idx && url == css_url { return None; }
+                    self.loaded_stylesheet_slots.get(&slot)
+                        .or_else(|| self.loaded_linked_stylesheets.get(url.as_ref()))
+                }
+                _ => None,
+            };
+            if let Some(sheet) = sheet {
+                active_rules += sheet.rules.len();
+                if slot > idx { later_rules += sheet.rules.len(); }
+            }
+        }
+        // The document's adopted sheets are the aggregate's tail.
+        let adopted = self.document_adopted_rule_count();
+        (active_rules + adopted == self.stylesheet.rules.len())
+            .then_some(self.stylesheet.rules.len() - later_rules - adopted)
+    }
+
     pub(crate) fn apply_streamed_doctype(
         &mut self,
         doctype: Option<&crate::html::doctype::Doctype>,
@@ -2190,7 +2669,7 @@ impl Document {
         }
     }
 
-    fn rebuild_author_stylesheet_from_document_order(&mut self) {
+    pub(crate) fn rebuild_author_stylesheet_from_document_order(&mut self) {
         self.rebuild_author_stylesheet_with_copies(HashMap::new());
     }
 
@@ -2199,12 +2678,20 @@ impl Document {
         RESIZE_AUTHOR_AGGREGATE_WORK.with(|work| {
             let mut counts = work.get(); counts[0] += 1; work.set(counts);
         });
+        let (inspect_mode, eager_backdrops, unshared_selections) = (self.stylesheet.inspect_mode,
+            self.stylesheet.eager_backdrops, self.stylesheet.unshared_selections);
+        let print_media_size = self.stylesheet.print_media_size();
         self.stylesheet = crate::css::ua_sheet::ua_stylesheet_for_mode(self.quirks);
+        self.stylesheet.set_print_media_size(print_media_size);
+        self.stylesheet.inspect_mode = inspect_mode;
+        self.stylesheet.eager_backdrops = eager_backdrops;
+        self.stylesheet.unshared_selections = unshared_selections;
         self.stylesheet.set_media_environment(self.viewport_w, self.viewport_h, self.device_pixel_ratio);
-        for (idx, ds) in self.document_stylesheets.iter().enumerate() {
+        for idx in self.author_slot_cascade_order() {
+            let ds = &self.document_stylesheets[idx];
             match ds {
                 DocumentStylesheet::Inline { css, media } => {
-                    if !self.stylesheet_media_matches(media) {
+                    if !self.author_slot_applies(idx, media) {
                         continue;
                     }
                     let cached = self
@@ -2220,7 +2707,7 @@ impl Document {
                         if self.async_inline_stylesheet_slots.contains(&idx) {
                             continue;
                         }
-                        let sheet = crate::parsed_inline_stylesheet(css, &self.base_url);
+                        let sheet = self.scope_inline_slot_sheet(idx, crate::parsed_inline_stylesheet(css, &self.base_url));
                         self.inline_stylesheet_cache.insert(
                             idx,
                             CachedInlineStylesheet {
@@ -2240,7 +2727,7 @@ impl Document {
                         }));
                 }
                 DocumentStylesheet::Linked { href, media } => {
-                    if !self.stylesheet_media_matches(media) {
+                    if !self.author_slot_applies(idx, media) {
                         continue;
                     }
                     let abs = crate::html::resolve_url(href, &self.base_url);
@@ -2260,6 +2747,27 @@ impl Document {
                 }
             }
         }
+        // `document.adoptedStyleSheets` follow the document's own sheets
+        // (CSSOM §6.1 "document or shadow root CSS style sheets"); a
+        // disabled one does not apply. Empty unless a script adopted one.
+        for sheet in self.constructed_sheets.document_tail() {
+            self.stylesheet.append_fragment(sheet.clone());
+        }
+    }
+
+    /// A new device pixel ratio: stores it and re-evaluates media queries,
+    /// reporting `matchMedia` changes. The one step both owners take
+    /// (`EngineFrame::set_device_pixel_ratio`, and
+    /// `set_document_device_pixel_ratio` for non-streaming documents);
+    /// each then reschedules its own images. False when unchanged or invalid.
+    pub(crate) fn apply_device_pixel_ratio(&mut self, ratio: f32, viewport_w: f32, viewport_h: f32) -> bool {
+        if !ratio.is_finite() || ratio <= 0.0 || self.device_pixel_ratio == ratio {
+            return false;
+        }
+        self.device_pixel_ratio = ratio;
+        self.reevaluate_stylesheet_media(viewport_w, viewport_h);
+        self.report_media_query_changes();
+        true
     }
 
     pub(crate) fn reevaluate_stylesheet_media(&mut self, viewport_w: f32, viewport_h: f32) {
@@ -2310,9 +2818,12 @@ impl Document {
                 DocumentStylesheet::Inline { media, .. }
                 | DocumentStylesheet::Linked { media, .. } => media,
             };
-            let was_active = self.stylesheet_media_matches(media);
+            // A disabled sheet is out of the aggregate at both sizes.
+            if self.disabled_style_slots.contains(&slot) { continue; }
+            let was_active = self.author_slot_applies(slot, media);
+            let (query_width, query_height) = self.stylesheet.media_dimensions(viewport_w, viewport_h);
             let active = crate::css::evaluate_media_for_device_pixel_ratio(
-                media, viewport_w, viewport_h, self.device_pixel_ratio);
+                media, query_width, query_height, self.device_pixel_ratio);
             if active != was_active { return false; }
             if !active { continue; }
             match entry {
@@ -2334,7 +2845,7 @@ impl Document {
         }
         // Catch missing/new source slots without comparing or copying every rule.
         // Same-sized linked replacements still require normal source dirtiness.
-        rules == self.stylesheet.rules.len()
+        rules + self.document_adopted_rule_count() == self.stylesheet.rules.len()
     }
 
     fn reevaluate_stylesheet_media_with_rebuild(&mut self, viewport_w: f32, viewport_h: f32,
@@ -2382,6 +2893,7 @@ impl Document {
             viewport_h: f32,
             device_pixel_ratio: f32,
             changed_urls: Option<&HashSet<String>>,
+            constructed: &[crate::dom::cssom_sheets::ConstructedSheet],
         ) -> bool {
             let mut changed = false;
             if let Some(sr) = node.shadow_root.as_mut() {
@@ -2397,13 +2909,25 @@ impl Document {
                     let before = signature(&sr.stylesheet);
                     let mut stylesheet = crate::css::ua_stylesheet();
                     stylesheet.set_media_environment(viewport_w, viewport_h, device_pixel_ratio);
-                    for ds in &sr.document_stylesheets {
+                    stylesheet.tree_scope = node.node_id;
+                    for (source, ds) in sr.document_stylesheets.iter().enumerate() {
                         match ds {
                             DocumentStylesheet::Inline { css, media } => {
                                 if !crate::css::evaluate_media_for_device_pixel_ratio(media, viewport_w, viewport_h, device_pixel_ratio) {
                                     continue;
                                 }
-                                stylesheet.parse_and_add_author(css);
+                                let first = stylesheet.rules.len();
+                                // An `@import` prefix loads in place (WPT
+                                // css-shadow `shadow-at-import`).
+                                match crate::shadow_inline_sheet_with_imports(css, base_url) {
+                                    Some(sheet) => stylesheet.append_fragment(sheet),
+                                    None => stylesheet.parse_and_add_author(css),
+                                }
+                                // A prelude-less `@scope` scopes to its
+                                // `<style>`'s parent, or the host.
+                                if let Some(root) = sr.style_scope_roots.get(source) {
+                                    stylesheet.scope_implicit_roots_from(first, *root);
+                                }
                             }
                             DocumentStylesheet::Linked { href, media } => {
                                 if !crate::css::evaluate_media_for_device_pixel_ratio(media, viewport_w, viewport_h, device_pixel_ratio) {
@@ -2418,8 +2942,13 @@ impl Document {
                             }
                         }
                     }
-                    for css in &sr.adopted_stylesheets {
-                        stylesheet.parse_and_add_author(css);
+                    // Adopted constructed sheets follow the tree's own
+                    // sheets (CSSOM §6.1 "document or shadow root CSS style
+                    // sheets"); a disabled one does not apply.
+                    for id in &sr.adopted_stylesheets {
+                        if let Some(sheet) = constructed.get(*id as usize).filter(|sheet| !sheet.disabled) {
+                            stylesheet.append_fragment(sheet.sheet.clone());
+                        }
                     }
                     stylesheet.resolve_variables_for_viewport(viewport_w, viewport_h);
                     stylesheet.rebuild_index();
@@ -2436,6 +2965,7 @@ impl Document {
 
         let base_url = self.base_url.clone();
         let loaded_linked = &self.loaded_linked_stylesheets;
+        let constructed = self.constructed_sheets.sheets();
         let mut changed = false;
         Self::walk_all_mut(&mut self.root, &mut |node| {
             changed |= refresh_node(
@@ -2446,6 +2976,7 @@ impl Document {
                 self.viewport_h,
                 self.device_pixel_ratio,
                 changed_urls,
+                constructed,
             );
         });
         changed
@@ -2547,6 +3078,24 @@ impl Document {
             let mut marker_changed = false;
             let is_preview = matches!(&result, PendingImageResult::Preview { .. });
             let (node_id, path, target, url, decoded) = match result {
+                PendingImageResult::SvgPaint { owner, gradient } => {
+                    let root = &mut self.root;
+                    if owner == root.node_id
+                        && let Some(svg) = root.svg_document.as_deref_mut()
+                        && svg.publish_authorized_gradient(&self.base_url, *gradient)
+                    {
+                        root.layout.paint_dirty = true;
+                        poll.loaded_any = true;
+                        poll.paint_rects.push(root.layout.border_rect);
+                    }
+                    processed += 1;
+                    if let Some(stop) = image_poll_budget_stop(processed, max_images, time_limited,
+                        || image_poll_expired(start, max_time)) {
+                        if let Some(e) = evidence.as_mut() { e.stop = stop; }
+                        break;
+                    }
+                    continue;
+                }
                 PendingImageResult::Dimensions {
                     node_id,
                     path,
@@ -2560,8 +3109,20 @@ impl Document {
                         let sample = participation.get_or_insert_with(|| RenderedResourceParticipation::collect(&self.root));
                         let mut needs_relayout = false;
                         let base_url = &self.base_url;
+                        // A flex or grid item's automatic minimum size comes
+                        // from its natural ratio even with both `width` and
+                        // `height` given (css-flexbox-1 §4.5; css-grid-2 §6.6).
+                        let ratio_sets_minimum = path.split_last().and_then(|(_, parent)| {
+                            let mut node = &self.root;
+                            for &index in parent { node = node.children.get(index)?; }
+                            Some(matches!(node.used_display(),
+                                Display::Flex | Display::InlineFlex | Display::Grid | Display::InlineGrid))
+                        }).unwrap_or(false);
                         let mut update = |node: &mut WebCore| {
                             let can_paint = sample.contains(node, target == PendingImageTarget::Element);
+                            let size_controls_layout = element_image_intrinsic_size_controls_layout(node)
+                                || (ratio_sets_minimum
+                                    && (node.style.box_.min_width.is_auto() || node.style.box_.min_height.is_auto()));
                             if target == PendingImageTarget::ContentImage {
                                 if !content_image_result_is_current(node, &url, base_url) { return; }
                                 let controls_layout = can_paint && element_image_intrinsic_size_controls_layout(node);
@@ -2584,8 +3145,8 @@ impl Document {
                                 if let Some(e) = evidence.as_mut() { e.natural_changed_copies += 1; }
                                 node.image_width = width;
                                 node.image_height = height;
-                                needs_relayout |= can_paint && element_image_intrinsic_size_controls_layout(node);
-                                if can_paint && element_image_intrinsic_size_controls_layout(node) {
+                                needs_relayout |= can_paint && size_controls_layout;
+                                if can_paint && size_controls_layout {
                                     crate::css::cascade::mark_layout_subtree_dirty(node);
                                 }
                             }
@@ -2684,9 +3245,20 @@ impl Document {
                             if node.image_data.is_some() || node.svg_document.is_some() { return; }
                             node.image_load_failed = true;
                             node.layout.paint_dirty |= can_paint;
+                            // A failed `<object>` image falls back to its children.
+                            if node.tag == "object" {
+                                needs_relayout = true;
+                                crate::css::cascade::mark_layout_subtree_dirty(node);
+                            }
                             needs_relayout |= can_paint && (node.terminal_empty_image() || node.terminal_invalid_content_image() || node.counter_symbol_image
                                 || node.image_width == 0 || node.image_height == 0)
-                                && (node.style.width.is_auto() || node.style.height.is_auto());
+                                // A percentage may be indefinite, which behaves as auto.
+                                && (node.style.box_.width.is_auto() || node.style.box_.height.is_auto()
+                                    || node.style.box_.width.has_percentage() || node.style.box_.height.has_percentage());
+                            // A broken inline image moves its baseline to the content-box
+                            // bottom, which differs only with bottom edges.
+                            needs_relayout |= can_paint && node.style.is_inline_level()
+                                && node.layout.margin_rect.bottom() != node.layout.content_rect.bottom();
                             if can_paint && needs_relayout { crate::css::cascade::mark_layout_subtree_dirty(node); }
                             if can_paint { rect = Some(match rect {
                                 Some(existing) => union_rect(existing, node.layout.border_rect),
@@ -2708,6 +3280,13 @@ impl Document {
                                 if root_updated { marker_changed = mark_image_layout_path_dirty(&mut self.root, &self.node_index, sample, node_id, &path); }
                                 poll.needs_relayout = true;
                             } else if let Some(rect) = rect { poll.paint_rects.push(rect); }
+                        }
+                    } else if target == PendingImageTarget::ShapeOutside {
+                        // css-shapes-1 §6: a refused CORS fetch leaves the
+                        // float its margin box; its lines relayout without
+                        // the shape its own pixels may have given it.
+                        if crate::dom::propagate_dirty_to_root(&mut self.root, node_id) {
+                            poll.needs_relayout = true;
                         }
                     } else if let Some(e) = evidence.as_mut() {
                         e.participation_free_failure_messages += 1;
@@ -2740,7 +3319,20 @@ impl Document {
             let loaded_target_kind = target;
             let base_url = self.base_url.clone();
             let device_pixel_ratio = self.device_pixel_ratio;
+            // As for dimension messages above: a flex or grid item's automatic
+            // minimum follows its natural ratio whatever its specified size.
+            let ratio_sets_minimum = path.split_last().and_then(|(_, parent)| {
+                let mut node = &self.root;
+                for &index in parent { node = node.children.get(index)?; }
+                Some(matches!(node.used_display(),
+                    Display::Flex | Display::InlineFlex | Display::Grid | Display::InlineGrid))
+            }).unwrap_or(false);
             let mut apply_to_node = |node: &mut WebCore| {
+                // css-images-3 §5.3 `image-orientation: none`: content images
+                // use the pixels as stored, without their EXIF rotation.
+                let unoriented = if matches!(target, PendingImageTarget::SvgReference) { None }
+                    else { crate::images::unoriented_for_style(node, &decoded, &url, &base_url) };
+                let decoded = unoriented.as_ref().unwrap_or(&decoded);
                 let native = matches!(target, PendingImageTarget::Element | PendingImageTarget::ElementFallback)
                     || (target == PendingImageTarget::SvgReference && node.current_content_image().is_none());
                 let can_paint = sample.contains(node, native);
@@ -2784,7 +3376,7 @@ impl Document {
                             loaded_target |= std::sync::Arc::make_mut(owner)
                                 .attach_external_resource(&url, &base_url, decoded.clone());
                         }
-                        if node.content_image.is_none() && let Some(owner) = node.svg_document.as_mut()
+                        if node.content_image.is_none() && let Some(owner) = node.svg_document.as_deref_mut()
                         {
                             loaded_target = owner.attach_external_resource(&url, &base_url, decoded.clone());
                         }
@@ -2806,8 +3398,10 @@ impl Document {
                         }
                         if is_preview && node.stage_native_image_preview(&url, &decoded) { return; }
                         let old_size = (node.image_width, node.image_height);
-                        let intrinsic_size_controls_layout =
-                            can_paint && element_image_intrinsic_size_controls_layout(node);
+                        let intrinsic_size_controls_layout = can_paint
+                            && (element_image_intrinsic_size_controls_layout(node)
+                                || (ratio_sets_minimum && (node.style.box_.min_width.is_auto()
+                                    || node.style.box_.min_height.is_auto())));
                         let identical_raster = match &decoded {
                             DecodedImage::Raster(data, width, height) => {
                                 *width > 0 && *height > 0
@@ -2823,6 +3417,7 @@ impl Document {
                             }
                             _ => false,
                         };
+                        let had_svg = node.svg_document.is_some();
                         crate::images::set_decoded_image_payload_on_node(node, decoded.clone());
                         if let Some(e) = evidence.as_mut() {
                             e.natural_changed_copies += usize::from(old_size != (node.image_width, node.image_height));
@@ -2831,9 +3426,19 @@ impl Document {
                             matches!(target, PendingImageTarget::ElementFallback));
                         node.image_is_fallback =
                             matches!(target, PendingImageTarget::ElementFallback);
-                        target_needs_relayout |= intrinsic_size_controls_layout
-                            && old_size != (node.image_width, node.image_height);
-                        if intrinsic_size_controls_layout && old_size != (node.image_width, node.image_height) {
+                        // A sizeless SVG keeps 0×0 but gains the default
+                        // object size, so arriving as SVG changes layout too.
+                        // An SVG with a natural size swapped for a raster of
+                        // that size changes nothing.
+                        let new_size = (node.image_width, node.image_height);
+                        let natural_changed = old_size != new_size
+                            || had_svg != node.svg_document.is_some() && (old_size == (0, 0) || new_size == (0, 0));
+                        target_needs_relayout |= intrinsic_size_controls_layout && natural_changed;
+                        // css-shapes-1 §6: a float shaped by its own image
+                        // wraps lines around its pixels, so they relayout
+                        // even when its size holds (WPT `shape-image-024`).
+                        target_needs_relayout |= floats_with_url_shape(node);
+                        if intrinsic_size_controls_layout && natural_changed {
                             crate::css::cascade::mark_layout_subtree_dirty(node);
                         }
                         loaded_target = true;
@@ -2860,6 +3465,7 @@ impl Document {
                             &base_url,
                         ) {
                             loaded_target = true;
+                            target_needs_relayout |= floats_with_url_shape(node);
                         }
                     }
                     PendingImageTarget::BackgroundLayer(layer_index) => {
@@ -2967,10 +3573,34 @@ impl Document {
                             loaded_target = true;
                         }
                     }
+                    // Float layout reads the pixels from the decoded-image
+                    // cache (`layout::image_float_shape`); the float's
+                    // exclusion changes, so its lines relayout.
+                    // First-line paint reads the decoded-image cache.
+                    PendingImageTarget::FirstLine => {
+                        loaded_target = node.style.first_line_style.is_some()
+                            || node.layout.propagated_first_line().is_some();
+                    }
+                    // Only the pointer reads a cursor image: nothing repaints.
+                    PendingImageTarget::Cursor => {}
+                    // Paint reads the input from the decoded-image cache
+                    // (`lib::push_paint_inputs`): repaint the node. A box
+                    // replaced by a cross-fade takes its natural size from
+                    // the inputs (css-images-4 §2.6.1): relayout it.
+                    PendingImageTarget::PaintInput => {
+                        loaded_target = true;
+                        target_needs_relayout = crate::images::content_cross_fade(node).is_some();
+                    }
+                    PendingImageTarget::ShapeOutside => {
+                        if crate::layout::shape_outside_url(&node.style.shape_outside).is_some() {
+                            loaded_target = true;
+                            target_needs_relayout = true;
+                        }
+                    }
                 }
                 visible_loaded |= loaded_target && can_paint;
                 if loaded_target && can_paint && (node.has_svg_background_animations()
-                    || (!node.has_css_replacement_image() && node.svg_document.as_ref().is_some_and(crate::svg::animation::document_has_svg_animations)))
+                    || (!node.has_css_replacement_image() && node.svg_document.as_deref().is_some_and(crate::svg::animation::document_has_svg_animations)))
                 {
                     loaded_svg_animation = true;
                 }
@@ -3222,6 +3852,10 @@ impl Document {
             }
         }
 
+        // Every tick, expansion and collapse needs a live animated image.
+        if !crate::images::animated_images_live() {
+            return (AnimatedImageTick::default(), Vec::new(), true);
+        }
         let clip_top = scroll_y;
         let clip_bottom = scroll_y + viewport_h;
         let mut tick = AnimatedImageTick::default();
@@ -3244,11 +3878,12 @@ impl Document {
     }
 
     pub fn has_animated_images(&self) -> bool {
-        has_animated_images(&self.root)
+        crate::images::animated_images_live() && has_animated_images(&self.root)
     }
 
     pub fn has_visible_animated_images(&self, scroll_y: f32, viewport_h: f32) -> bool {
-        has_visible_animated_images(&self.root, scroll_y, viewport_h)
+        crate::images::animated_images_live()
+            && has_visible_animated_images(&self.root, scroll_y, viewport_h)
     }
 
     pub fn next_visible_animated_image_deadline(
@@ -3257,6 +3892,7 @@ impl Document {
         scroll_y: f32,
         viewport_h: f32,
     ) -> Option<std::time::Instant> {
+        if !crate::images::animated_images_live() { return None; }
         next_visible_animated_image_deadline(&self.root, now, scroll_y, viewport_h)
     }
 
@@ -3384,7 +4020,23 @@ impl Document {
             }
         }
         // Shadow children are not indexed; mutations can also stale a path.
-        crate::dom::events::EventTargetMap::propagation_path(&self.root, target)
+        let mut path = crate::dom::events::EventTargetMap::propagation_path(&self.root, target);
+        if !path.is_empty() {
+            return path;
+        }
+        // Detached nodes have no window in their path. Their arena parent
+        // links still provide the actual target and any detached ancestors.
+        let mut current = crate::dom::arena::NodeId(target);
+        while let Some(node) = self.arena.try_get(current) {
+            path.push((current.0, 0));
+            current = node.parent;
+        }
+        if path.last().is_some_and(|(id, _)| *id == self.root.node_id) {
+            path.push((crate::dom::events::DOCUMENT_TARGET, 0));
+            path.push((crate::dom::events::WINDOW_TARGET, 0));
+        }
+        path.reverse();
+        path
     }
 
     /// O(1) mutable node lookup via tree walk (arena stores clones, not references).
@@ -3454,16 +4106,16 @@ impl Document {
                 .iter()
                 .find(|child| child.tag == "html")?
         };
-        if html.style.overflow_x != Overflow::Visible || html.style.overflow_y != Overflow::Visible
+        if html.style.box_.overflow_x != Overflow::Visible || html.style.box_.overflow_y != Overflow::Visible
             || html.used_display() == Display::None
         {
             return None;
         }
-        if html.style.has_containment() { return None; }
+        if html.has_containment() { return None; }
         html.effective_children()
             .iter()
             .find(|child| child.tag == "body" && child.used_display() != Display::None)
-            .filter(|body| !body.style.has_containment())
+            .filter(|body| !body.has_containment())
             .map(|body| body.node_id)
     }
 
@@ -3472,7 +4124,11 @@ impl Document {
         // Use layout's retained overflow, not a viewport floor or canvas height.
         // A short CSS root can have distant positioned descendants, and a
         // formerly tall page must shrink when those descendants disappear.
-        (root.layout.content_rect.y + root.layout.scroll_height).max(0.0)
+        // The root's own margin box belongs to the viewport's scrollable
+        // overflow too, end padding included, as `scroll_width` counts it
+        // (WPT css-writing-modes `sizing-orthog-vlr-in-htb-004-ref`: a
+        // `height: 100%` root with 100px vertical padding scrolls 800px).
+        (root.layout.content_rect.y + root.layout.scroll_height).max(root.layout.margin_rect.bottom()).max(0.0)
     }
 
     pub fn cached_scroll_height(&self) -> f32 {
@@ -3501,6 +4157,44 @@ impl Document {
         root.layout.margin_rect.w.max(root.layout.content_rect.x + root.layout.scroll_width)
     }
 
+    /// The viewport's horizontal origin follows the principal writing mode.
+    /// The SVG document host retains its own viewport handling.
+    pub(crate) fn viewport_scrolls_left(root: &WebCore) -> bool {
+        root.tag == "html" && Self::viewport_style_scrolls_left(&root.style)
+    }
+
+    pub(crate) fn viewport_style_scrolls_left(style: &ComputedStyle) -> bool {
+        matches!(style.text.writing_mode, WritingMode::VerticalRL | WritingMode::SidewaysRL)
+            || (style.text.writing_mode == WritingMode::HorizontalTB
+                && style.text.direction == Direction::RTL)
+    }
+
+    pub(crate) fn viewport_content_rect(root: &WebCore, viewport_w: f32, viewport_h: f32) -> Rect {
+        let (left, right) = Self::viewport_content_x_bounds(root, viewport_w);
+        Rect::new(left, 0.0, right - left, Self::scroll_height(root).max(viewport_h))
+    }
+
+    fn viewport_content_x_bounds(root: &WebCore, viewport_w: f32) -> (f32, f32) {
+        if Self::viewport_scrolls_left(root) {
+            let layout = &root.layout;
+            let left = layout.margin_rect.x.min(layout.border_rect.x)
+                .min(layout.content_rect.right() - layout.scroll_width).min(0.0);
+            (left, viewport_w)
+        } else {
+            (0.0, Self::scroll_width(root).max(viewport_w))
+        }
+    }
+
+    pub(crate) fn viewport_scroll_x_range(&self, viewport_w: f32) -> (f32, f32) {
+        let span = (self.cached_scroll_width() - viewport_w).max(0.0);
+        if Self::viewport_scrolls_left(&self.root) { (0.0 - span, 0.0) } else { (0.0, span) }
+    }
+
+    /// The direct host input path defers clamping the far edge until paint.
+    pub(crate) fn clamp_viewport_x_to_origin(&self, x: f32) -> f32 {
+        if Self::viewport_scrolls_left(&self.root) { x.min(0.0) } else { x.max(0.0) }
+    }
+
     pub fn cached_scroll_width(&self) -> f32 {
         if !self.style_dirty
             && !self.root.layout.layout_dirty
@@ -3510,7 +4204,12 @@ impl Document {
         {
             return width;
         }
-        let width = Self::scroll_width(&self.root);
+        let width = if Self::viewport_scrolls_left(&self.root) {
+            let (left, right) = Self::viewport_content_x_bounds(&self.root, self.viewport_w);
+            right - left
+        } else {
+            Self::scroll_width(&self.root)
+        };
         if !self.style_dirty
             && !self.root.layout.layout_dirty
             && !self.root.has_dirty_layout_descendant
@@ -3523,7 +4222,7 @@ impl Document {
 
     pub fn viewport_y_scroll_locked(&self) -> bool {
         fn locks(style: &ComputedStyle) -> bool {
-            matches!(style.overflow_y, Overflow::Hidden | Overflow::Clip)
+            matches!(style.box_.overflow_y, Overflow::Hidden | Overflow::Clip)
         }
         if locks(&self.root.style) {
             return true;
@@ -3791,8 +4490,8 @@ fn next_visible_animated_image_deadline(
 
 fn animated_image_hidden_by_style(node: &WebCore) -> bool {
     matches!(node.used_display(), Display::None)
-        || !node.style.visibility
-        || node.style.opacity <= 0.0
+        || !node.style.text.visibility
+        || node.style.effects.opacity <= 0.0
 }
 
 fn animated_image_intersects_clip(
@@ -3820,7 +4519,7 @@ fn animated_child_clip(
     clip_bottom: f32,
 ) -> (f32, f32) {
     if matches!(
-        node.style.overflow_y,
+        node.style.box_.overflow_y,
         Overflow::Hidden | Overflow::Clip | Overflow::Scroll | Overflow::Auto
     ) {
         let content = node.layout.content_rect;
@@ -3881,7 +4580,10 @@ mod tests {
         node.attributes.insert("src", "generated.svg");
         let expected = "https://example.test/generated.svg";
         assert!(super::element_image_result_is_current(&node, expected, base, false));
+        assert!(super::element_image_result_is_current(&node, expected, base, true));
+        node.counter_symbol_image = true;
         assert!(!super::element_image_result_is_current(&node, expected, base, true));
+        node.counter_symbol_image = false;
         assert!(!super::element_image_result_is_current(&node, "https://example.test/old.svg", base, false));
         node.attributes.insert("src", "");
         assert!(!super::element_image_result_is_current(&node, expected, base, false));
@@ -4181,6 +4883,39 @@ mod tests {
     }
 
     #[test]
+    fn removing_exposed_inline_sheet_rejects_its_pending_parse_result() {
+        let mut doc = crate::parse_html("<!doctype html><style id=sheet>.deferred { color: red }</style>");
+        let owner = doc.get_element_by_id("sheet").unwrap();
+        let slot = doc.style_sheet_list()[0].slot;
+        doc.inline_stylesheet_cache.remove(&slot);
+        doc.async_inline_stylesheet_slots.insert(slot);
+        let pending = inline_worker_result(doc.take_inline_stylesheet_requests().remove(0));
+        doc.constructed_sheets.retain_author_handle(slot);
+
+        doc.remove_child(owner);
+        assert!(doc.style_sheet_list().is_empty());
+        assert!(!doc.has_pending_async_inline_stylesheets());
+        assert!(doc.async_inline_stylesheet_requests.is_empty());
+        let detached = doc.with_author_style_sheet(slot, |sheet| sheet.grouped_css_rules(&[]))
+            .flatten().unwrap();
+        assert_eq!(detached.len(), 1);
+        assert!(detached[0].contains(".deferred"));
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        doc.pending_stylesheets = Some(rx);
+        tx.send(pending).unwrap();
+        doc.poll_pending_stylesheets_budgeted(1, std::time::Duration::ZERO);
+        assert!(!doc.inline_stylesheet_cache.contains_key(&slot));
+        assert!(!doc.stylesheet.rules.iter().any(|rule| rule.original_selector == ".deferred"));
+        assert_eq!(doc.with_author_style_sheet(slot, |sheet| sheet.grouped_css_rules(&[]))
+            .flatten(), Some(detached));
+
+        doc.append_child(doc.head().unwrap(), owner);
+        assert_ne!(doc.style_sheet_list()[0].slot, slot);
+        assert!(doc.stylesheet.rules.iter().any(|rule| rule.original_selector == ".deferred"));
+    }
+
+    #[test]
     fn async_inline_reservation_rebuilds_never_parse_pending_sources() {
         let mut doc = crate::parse_html("<!doctype html><body>");
         doc.base_url = "https://pending-inline.test/old/page".into();
@@ -4320,6 +5055,306 @@ mod tests {
     }
 
     use super::*;
+
+    fn slot_eligibility_mode<R>(original: bool, run: impl FnOnce() -> R) -> (R, [usize; 3]) {
+        struct Restore(bool, Option<[usize; 3]>);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                SLOT_ELIGIBILITY_ORIGINAL.set(self.0);
+                SLOT_ELIGIBILITY_WORK.set(self.1);
+            }
+        }
+        let _restore = Restore(SLOT_ELIGIBILITY_ORIGINAL.replace(original),
+            SLOT_ELIGIBILITY_WORK.replace(Some([0; 3])));
+        let result = run();
+        (result, SLOT_ELIGIBILITY_WORK.get().unwrap())
+    }
+
+    fn slot_eligibility_fixture() -> Document {
+        let mut doc = Document::new();
+        doc.stylesheet = crate::css::ua_sheet::ua_stylesheet_for_mode(doc.quirks);
+        doc.base_url = "https://slot-cache.test/path/index.html".into();
+        doc.viewport_w = 800.0;
+        doc.viewport_h = 400.0;
+        doc.preserve_stylesheet_document_order = true;
+        for href in ["first.css", "middle.css", "last.css"] {
+            doc.document_stylesheets.push(DocumentStylesheet::Linked {
+                href: href.into(), media: String::new(),
+            });
+        }
+        doc
+    }
+
+    fn assert_slot_eligibility_helpers(doc: &Document, cache: &mut SlotEligibilityCache) {
+        let plain = stylesheet_with_rule(".plain");
+        let mut metadata = crate::css::Stylesheet::default();
+        metadata.parse_and_add_author("@layer theme{.metadata{color:red}}");
+        for idx in 0..=doc.document_stylesheets.len() {
+            assert_eq!(doc.can_append_inline_stylesheet_slot_with_facts(idx, cache),
+                doc.can_append_inline_stylesheet_slot_original(idx), "inline slot={idx}");
+            assert_eq!(doc.can_append_inline_stylesheet_slot(idx),
+                doc.can_append_inline_stylesheet_slot_original(idx), "direct inline slot={idx}");
+            let url = match doc.document_stylesheets.get(idx) {
+                Some(DocumentStylesheet::Linked { href, .. }) => crate::html::resolve_url(href, &doc.base_url),
+                _ => "https://slot-cache.test/missing.css".into(),
+            };
+            for url in [url.as_str(), "https://slot-cache.test/wrong.css"] {
+                assert_eq!(doc.can_append_linked_stylesheet_fragment_with_facts(idx, url, cache),
+                    doc.can_append_linked_stylesheet_fragment_original(idx, url), "linked slot={idx} url={url}");
+                assert_eq!(doc.can_append_linked_stylesheet_fragment(idx, url),
+                    doc.can_append_linked_stylesheet_fragment_original(idx, url), "direct linked slot={idx} url={url}");
+                for fragment in [&plain, &metadata] {
+                    assert_eq!(doc.plain_fragment_insert_index_with_facts(idx, url, fragment, cache),
+                        doc.plain_fragment_insert_index_original(idx, url, fragment), "insert slot={idx} url={url}");
+                    assert_eq!(doc.plain_fragment_insert_index(idx, url, fragment),
+                        doc.plain_fragment_insert_index_original(idx, url, fragment), "direct insert slot={idx} url={url}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn slot_eligibility_cache_exact_work_and_lazy_early_exits() {
+        let doc = slot_eligibility_fixture();
+        let url = "https://slot-cache.test/path/last.css";
+        let plain = stylesheet_with_rule(".plain");
+        let (_, original) = slot_eligibility_mode(true, || {
+            for _ in 0..4 {
+                assert!(doc.can_append_linked_stylesheet_fragment(2, url));
+                assert!(doc.can_append_inline_stylesheet_slot(2));
+                assert_eq!(doc.plain_fragment_insert_index(2, url, &plain), Some(doc.stylesheet.rules.len()));
+            }
+        });
+        let (_, cached) = slot_eligibility_mode(false, || {
+            let mut cache = SlotEligibilityCache::default();
+            for _ in 0..4 {
+                assert!(doc.can_append_linked_stylesheet_fragment_with_facts(2, url, &mut cache));
+                assert!(doc.can_append_inline_stylesheet_slot_with_facts(2, &mut cache));
+                assert_eq!(doc.plain_fragment_insert_index_with_facts(2, url, &plain, &mut cache),
+                    Some(doc.stylesheet.rules.len()));
+            }
+        });
+        // This fixture uses empty media only: evaluations 32 -> 3, URLs 40 -> 3.
+        assert_eq!(original, [0, 32, 40]);
+        assert_eq!(cached, [1, 3, 3]);
+        let (_, direct) = slot_eligibility_mode(false, || {
+            for _ in 0..4 {
+                assert!(doc.can_append_linked_stylesheet_fragment(2, url));
+                assert!(doc.can_append_inline_stylesheet_slot(2));
+                assert_eq!(doc.plain_fragment_insert_index(2, url, &plain), Some(doc.stylesheet.rules.len()));
+            }
+        });
+        assert_eq!(direct, original, "direct lookup retains original short-circuit work without cache allocation");
+        let (_, untouched) = slot_eligibility_mode(false, || {
+            let mut cache = SlotEligibilityCache::default();
+            assert!(!doc.can_append_linked_stylesheet_fragment_with_facts(99, url, &mut cache));
+            let mut metadata = crate::css::Stylesheet::default();
+            metadata.parse_and_add_author("@layer theme{.metadata{color:red}}");
+            assert_eq!(doc.plain_fragment_insert_index_with_facts(2, url, &metadata, &mut cache), None);
+            assert!(cache.slots.is_empty());
+        });
+        assert_eq!(untouched, [0; 3]);
+        let (_, nonempty) = slot_eligibility_mode(false, || {
+            let mut cache = SlotEligibilityCache::default();
+            for _ in 0..4 {
+                assert!(cache.active(&doc, 2, "(min-width:600px)"));
+            }
+            assert!(cache.slots.is_empty(), "nonempty media alone must not allocate a cache");
+        });
+        assert_eq!(nonempty, [0, 4, 0], "all nonempty media remains live, even without a preference feature");
+    }
+
+    #[test]
+    #[ignore = "mutates process-global color preference: run alone with --ignored --test-threads=1"]
+    fn slot_eligibility_cache_color_scheme_changes_keep_live_media() {
+        use crate::css::{ColorSchemePreference, color_scheme_preference, set_color_scheme_preference};
+        struct Restore(ColorSchemePreference);
+        impl Drop for Restore {
+            fn drop(&mut self) { set_color_scheme_preference(self.0); }
+        }
+        let _restore = Restore(color_scheme_preference());
+        let queries = [
+            "(prefers-color-scheme:light)",
+            "(prefers-color-scheme:dark)",
+            "(min-width:600px) and (prefers-color-scheme:dark)",
+            "not all and (prefers-color-scheme:dark)",
+            "(prefers-color-scheme:dark), (max-width:100px)",
+            "(min-width:600px)",
+        ];
+        let mut doc = slot_eligibility_fixture();
+        doc.document_stylesheets = queries.iter().enumerate().map(|(slot, media)| {
+            DocumentStylesheet::Linked { href: format!("sheet-{slot}.css"), media: (*media).into() }
+        }).collect();
+        doc.reserve_streamed_inline_stylesheet(".inline{color:green}".into(),
+            "(prefers-color-scheme:dark)".into());
+        let mut cache = SlotEligibilityCache::default();
+        std::thread::scope(|scope| {
+            let (change, changes) = std::sync::mpsc::channel();
+            let (ack, acknowledgements) = std::sync::mpsc::channel();
+            scope.spawn(move || {
+                while let Ok(preference) = changes.recv() {
+                    set_color_scheme_preference(preference);
+                    if ack.send(()).is_err() { break; }
+                }
+            });
+            for (round, preference) in [ColorSchemePreference::Light,
+                ColorSchemePreference::Dark, ColorSchemePreference::Light].into_iter().enumerate()
+            {
+                change.send(preference).unwrap();
+                acknowledgements.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
+                // The worker waits for the next command while both lookup modes
+                // and the independent original predicates observe this preference.
+                for repeat in 0..2 {
+                    let (_, work) = slot_eligibility_mode(false, || {
+                        for (slot, entry) in doc.document_stylesheets.iter().enumerate() {
+                            let media = match entry {
+                                DocumentStylesheet::Linked { media, .. }
+                                | DocumentStylesheet::Inline { media, .. } => media,
+                            };
+                            let active = cache.active(&doc, slot, media);
+                            assert_eq!(active, doc.stylesheet_media_matches(media));
+                            if slot == 0 { assert_eq!(active, preference == ColorSchemePreference::Light); }
+                            if slot == 1 { assert_eq!(active, preference == ColorSchemePreference::Dark); }
+                            if let DocumentStylesheet::Linked { href, .. } = entry {
+                                assert_eq!(cache.url(&doc, slot, href), crate::html::resolve_url(href, &doc.base_url));
+                            }
+                        }
+                    });
+                    assert_eq!(work, if round == 0 && repeat == 0 {
+                        [1, queries.len() + 1, queries.len()]
+                    } else {
+                        [0, queries.len() + 1, 0]
+                    });
+                    assert!(cache.slots.iter().all(|facts| facts.active.is_none()),
+                        "nonempty media must never retain an active result");
+                }
+                assert_slot_eligibility_helpers(&doc, &mut cache);
+            }
+            drop(change);
+        });
+    }
+
+    #[test]
+    fn slot_eligibility_cache_helpers_keep_live_stores_sources_and_counts() {
+        let mut doc = slot_eligibility_fixture();
+        doc.reserve_streamed_inline_stylesheet(".inline{color:green}".into(), String::new());
+        let request = doc.take_inline_stylesheet_requests().remove(0);
+        let (slot, source, base, _) = request;
+        let parsed = crate::parsed_inline_stylesheet(&source, &base);
+        let mut cache = SlotEligibilityCache::default();
+        assert_slot_eligibility_helpers(&doc, &mut cache);
+        let url = "https://slot-cache.test/path/last.css";
+        assert!(doc.can_append_linked_stylesheet_fragment_with_facts(0,
+            "https://slot-cache.test/path/first.css", &mut cache));
+        let linked = stylesheet_with_rule(".last");
+        doc.loaded_linked_stylesheets.insert(url.into(), linked.clone());
+        doc.rebuild_author_stylesheet_from_document_order();
+        assert_slot_eligibility_helpers(&doc, &mut cache);
+        assert!(!doc.can_append_linked_stylesheet_fragment_with_facts(0,
+            "https://slot-cache.test/path/first.css", &mut cache));
+        doc.loaded_stylesheet_slots.insert(2, linked);
+        doc.inline_stylesheet_cache.insert(slot, CachedInlineStylesheet {
+            source, base_url: base.clone(), sheet: parsed,
+        });
+        doc.rebuild_author_stylesheet_from_document_order();
+        assert_slot_eligibility_helpers(&doc, &mut cache);
+        doc.stylesheet.rules.pop();
+        assert_slot_eligibility_helpers(&doc, &mut cache);
+        let cached = doc.inline_stylesheet_cache.get_mut(&slot).unwrap();
+        cached.base_url = "https://stale.test/".into();
+        assert_slot_eligibility_helpers(&doc, &mut cache);
+        let cached = doc.inline_stylesheet_cache.get_mut(&slot).unwrap();
+        cached.base_url = base;
+        cached.source = ".stale{color:red}".into();
+        assert_slot_eligibility_helpers(&doc, &mut cache);
+    }
+
+    #[test]
+    fn slot_eligibility_cache_inactive_duplicates_and_new_poll_environment() {
+        let mut doc = slot_eligibility_fixture();
+        doc.document_stylesheets[2] = DocumentStylesheet::Linked {
+            href: "./first.css".into(), media: "(min-width:99999px)".into(),
+        };
+        let url = "https://slot-cache.test/path/first.css";
+        let mut cache = SlotEligibilityCache::default();
+        assert_slot_eligibility_helpers(&doc, &mut cache);
+        assert!(!doc.can_append_linked_stylesheet_fragment_with_facts(0, url, &mut cache));
+        doc.document_stylesheets[2] = DocumentStylesheet::Linked {
+            href: "last.css".into(), media: "(min-resolution:2dppx) and (min-width:600px)".into(),
+        };
+        for (width, dpr, base, active) in [
+            (800.0, 1.0, "https://slot-cache.test/path/", false),
+            (800.0, 2.0, "https://other.test/new/", true),
+            (320.0, 2.0, "https://slot-cache.test/path/", false),
+        ] {
+            doc.viewport_w = width;
+            doc.device_pixel_ratio = dpr;
+            doc.base_url = base.into();
+            let mut cache = SlotEligibilityCache::default();
+            assert_slot_eligibility_helpers(&doc, &mut cache);
+            let DocumentStylesheet::Linked { href, media } = &doc.document_stylesheets[2] else { unreachable!() };
+            assert_eq!(cache.active(&doc, 2, media), active);
+            assert_eq!(cache.url(&doc, 2, href), format!("{base}last.css"));
+        }
+    }
+
+    #[test]
+    fn slot_eligibility_cache_poll_matches_original_and_aggregate_oracle() {
+        fn run(original: bool, batch: usize) -> (Document, Vec<(bool, Option<std::ops::Range<usize>>, Option<std::ops::Range<usize>>, bool)>, [usize; 3]) {
+            let mut doc = slot_eligibility_fixture();
+            doc.reserve_streamed_inline_stylesheet(".inline{color:green}:root{--tone:green}".into(), String::new());
+            let inline = inline_worker_result(doc.take_inline_stylesheet_requests().remove(0));
+            let (tx, rx) = std::sync::mpsc::channel();
+            doc.pending_stylesheets = Some(rx);
+            let url = "https://slot-cache.test/path/first.css";
+            let last = "https://slot-cache.test/path/last.css";
+            tx.send(PendingStylesheetResult::fragment(2, last.into(), stylesheet_with_rule(".last"), String::new())).unwrap();
+            // Install a later slot first so the multi-result poll must insert
+            // earlier fragments rather than merely exercise tail append.
+            assert!(doc.poll_pending_stylesheets_budgeted(1, std::time::Duration::ZERO));
+            assert_author_matches_uncopied_rebuild(&doc);
+            tx.send(PendingStylesheetResult::fragment(0, url.into(), stylesheet_with_rule(".first"), String::new())).unwrap();
+            tx.send(PendingStylesheetResult::fragment(0, url.into(), stylesheet_with_rule(".second"), String::new())).unwrap();
+            tx.send(inline).unwrap();
+            drop(tx);
+            let ((doc, statuses), work) = slot_eligibility_mode(original, || {
+                let mut statuses = Vec::new();
+                while doc.pending_stylesheets.is_some() {
+                    let (mut appended, mut added, mut drained) = (None, None, false);
+                    let changed = doc.poll_pending_stylesheets_with_status(batch, std::time::Duration::ZERO,
+                        &mut appended, &mut added, &mut drained);
+                    statuses.push((changed, appended, added, drained));
+                    assert_author_matches_uncopied_rebuild(&doc);
+                }
+                (doc, statuses)
+            });
+            (doc, statuses, work)
+        }
+        for batch in [1, 2, 8] {
+            let (actual, status, work) = run(false, batch);
+            let (expected, expected_status, original_work) = run(true, batch);
+            assert_eq!(status, expected_status);
+            assert!(crate::css::cascade_preparation::same_sheet_source(&actual.stylesheet, &expected.stylesheet));
+            assert_eq!(actual.stylesheet.source_count, expected.stylesheet.source_count);
+            assert_eq!(actual.stylesheet.variables, expected.stylesheet.variables);
+            assert_eq!(actual.style_dirty, expected.style_dirty);
+            assert_eq!(actual.loaded_stylesheet_slots.len(), expected.loaded_stylesheet_slots.len());
+            for (slot, sheet) in &actual.loaded_stylesheet_slots {
+                assert_eq!(sheet.source_count, expected.loaded_stylesheet_slots[slot].source_count);
+                assert!(crate::css::cascade_preparation::same_sheet_source(sheet, &expected.loaded_stylesheet_slots[slot]));
+            }
+            if batch == 1 { assert_eq!(work, original_work); assert_eq!(work[0], 0); }
+            else { assert!(work[0] > 0); }
+        }
+        let (_, work) = slot_eligibility_mode(false, || {
+            let mut doc = slot_eligibility_fixture();
+            let (_tx, rx) = std::sync::mpsc::channel();
+            doc.pending_stylesheets = Some(rx);
+            assert!(!doc.poll_pending_stylesheets_budgeted(8, std::time::Duration::ZERO));
+            assert!(!doc.poll_pending_stylesheets_budgeted(0, std::time::Duration::ZERO));
+        });
+        assert_eq!(work, [0; 3]);
+    }
 
     #[test]
     fn dom_created_style_element_updates_and_detaches_author_rules() {
@@ -4917,23 +5952,30 @@ mod tests {
             doc.rebuild_author_stylesheet_from_document_order();
             doc
         };
-        let first = make_doc();
-        let second = make_doc();
-        assert!(std::sync::Arc::ptr_eq(
-            &first.inline_stylesheet_cache[&0].sheet,
-            &second.inline_stylesheet_cache[&0].sheet,
-        ));
+        // The process-wide cache neither waits for nor fills a contended lock,
+        // and concurrent tests contend it; a lost share retries the pair.
+        let shared = (0..50).any(|_| {
+            let (first, second) = (make_doc(), make_doc());
+            std::sync::Arc::ptr_eq(
+                &first.inline_stylesheet_cache[&0].sheet,
+                &second.inline_stylesheet_cache[&0].sheet,
+            )
+        });
+        assert!(shared, "two documents share one parse of the same inline sheet");
     }
 
     #[test]
     fn initial_load_reuses_parsed_inline_stylesheet_across_documents() {
         let html = "<style>.shared { color: red }</style><div class='shared'>hello</div>";
-        let first = crate::load_html_with_base(html, "https://example.test/page", 800.0, 600.0);
-        let second = crate::load_html_with_base(html, "https://example.test/page", 800.0, 600.0);
-        assert!(std::sync::Arc::ptr_eq(
-            &first.inline_stylesheet_cache[&0].sheet,
-            &second.inline_stylesheet_cache[&0].sheet,
-        ));
+        // A contended process-wide cache loses the share; retry the pair.
+        let load = || crate::load_html_with_base(html, "https://example.test/page", 800.0, 600.0);
+        let second = (0..50).find_map(|_| {
+            let (first, second) = (load(), load());
+            std::sync::Arc::ptr_eq(
+                &first.inline_stylesheet_cache[&0].sheet,
+                &second.inline_stylesheet_cache[&0].sheet,
+            ).then_some(second)
+        }).expect("two loads share one parse of the same inline sheet");
         assert!(
             second
                 .stylesheet
@@ -5344,6 +6386,205 @@ mod tests {
                 &actual.1[offset..offset + 4], &expected.1[offset..offset + 4]);
         }
         assert_eq!(actual.1.len(), expected.1.len());
+    }
+
+    mod linked_replacement_topology_tests {
+        use super::*;
+
+        fn measured<R>(original: bool, run: impl FnOnce() -> R) -> (R, [usize; 2]) {
+            struct Restore(bool, Option<[usize; 2]>);
+            impl Drop for Restore {
+                fn drop(&mut self) {
+                    LINKED_REPLACEMENT_ORIGINAL_TOPOLOGY.set(self.0);
+                    LINKED_REPLACEMENT_TOPOLOGY_WORK.set(self.1);
+                }
+            }
+            let _restore = Restore(LINKED_REPLACEMENT_ORIGINAL_TOPOLOGY.replace(original),
+                LINKED_REPLACEMENT_TOPOLOGY_WORK.replace(Some([0; 2])));
+            let result = run();
+            (result, LINKED_REPLACEMENT_TOPOLOGY_WORK.get().unwrap())
+        }
+
+        fn fixture() -> Document {
+            let mut doc = linked_replace_fixture();
+            for slot in 2..4 {
+                let href = format!("distinct-{slot}.css");
+                let sheet = stylesheet_with_rule(&format!(".distinct-{slot}"));
+                doc.document_stylesheets.push(DocumentStylesheet::Linked {
+                    href: href.clone(), media: String::new(),
+                });
+                doc.loaded_stylesheet_slots.insert(slot, sheet.clone());
+                doc.loaded_linked_stylesheets.insert(format!("{}{href}", doc.base_url), sheet);
+            }
+            doc.rebuild_author_stylesheet_from_document_order();
+            doc.stylesheet.set_media_environment(doc.viewport_w, doc.viewport_h, doc.device_pixel_ratio);
+            doc.stylesheet.resolve_variables_for_viewport(doc.viewport_w, doc.viewport_h);
+            doc.style_dirty = false;
+            assert_eq!(doc.loaded_linked_stylesheets.len(), 4, "four distinct qualifying sources, not repeated fragments");
+            doc
+        }
+
+        fn nodes(doc: &Document) -> usize {
+            let mut count = 0;
+            Document::walk_all(&doc.root, &mut |_| count += 1);
+            count
+        }
+
+        fn poll(doc: &mut Document, original: bool, changed_slot: Option<usize>)
+            -> ((bool, Option<std::ops::Range<usize>>, Option<std::ops::Range<usize>>, bool), [usize; 2])
+        {
+            let (tx, rx) = std::sync::mpsc::channel();
+            doc.pending_stylesheets = Some(rx);
+            for (slot, entry) in doc.document_stylesheets.iter().enumerate() {
+                let DocumentStylesheet::Linked { href, media } = entry else { unreachable!() };
+                let mut sheet = doc.loaded_stylesheet_slots[&slot].clone();
+                if changed_slot == Some(slot) {
+                    sheet.rules[0].declarations.insert("color".into(), "purple".into());
+                }
+                let mut update = PendingStylesheetResult::replace(slot,
+                    crate::html::resolve_url(href, &doc.base_url), sheet, media.clone());
+                update.prepare_owned_copies();
+                tx.send(update).unwrap();
+            }
+            drop(tx);
+            measured(original, || {
+                let (mut appended, mut added, mut drained) = (None, None, false);
+                let changed = doc.poll_pending_stylesheets_with_status(8, std::time::Duration::ZERO,
+                    &mut appended, &mut added, &mut drained);
+                (changed, appended, added, drained)
+            })
+        }
+
+        fn assert_equivalent(actual: &Document, expected: &Document) {
+            assert_eq!(actual.loaded_stylesheet_slots.len(), expected.loaded_stylesheet_slots.len());
+            assert_eq!(actual.loaded_linked_stylesheets.len(), expected.loaded_linked_stylesheets.len());
+            assert!(crate::css::cascade_preparation::same_sheet_source(&actual.stylesheet, &expected.stylesheet));
+            assert_eq!(actual.stylesheet.source_count, expected.stylesheet.source_count);
+            assert_eq!(actual.stylesheet.variables, expected.stylesheet.variables);
+            assert_eq!(actual.style_dirty, expected.style_dirty);
+            assert_eq!(actual.pending_stylesheets.is_some(), expected.pending_stylesheets.is_some());
+            for (slot, sheet) in &actual.loaded_stylesheet_slots {
+                let expected = &expected.loaded_stylesheet_slots[slot];
+                assert_eq!(sheet.source_count, expected.source_count);
+                assert!(crate::css::cascade_preparation::same_sheet_source(sheet, expected));
+            }
+            for (url, sheet) in &actual.loaded_linked_stylesheets {
+                let expected = &expected.loaded_linked_stylesheets[url];
+                assert_eq!(sheet.source_count, expected.source_count);
+                assert!(crate::css::cascade_preparation::same_sheet_source(sheet, expected));
+            }
+            let shadows = |doc: &Document| {
+                let mut sheets = Vec::new();
+                Document::walk_all(&doc.root, &mut |node| {
+                    if let Some(shadow) = &node.shadow_root {
+                        sheets.push((node.node_id, shadow.stylesheet.clone()));
+                    }
+                });
+                sheets
+            };
+            let actual_shadows = shadows(actual);
+            let expected_shadows = shadows(expected);
+            assert_eq!(actual_shadows.len(), expected_shadows.len());
+            for ((id, sheet), (expected_id, expected_sheet)) in actual_shadows.iter().zip(&expected_shadows) {
+                assert_eq!(id, expected_id);
+                assert_eq!(sheet.source_count, expected_sheet.source_count);
+                assert!(crate::css::cascade_preparation::same_sheet_source(sheet, expected_sheet));
+            }
+            assert_author_matches_uncopied_rebuild(actual);
+        }
+
+        #[test]
+        fn distinct_replacements_share_one_lazy_walk_and_preserve_output() {
+            let mut actual = fixture();
+            let mut expected = actual.clone();
+            let count = nodes(&actual);
+            let rules = actual.stylesheet.rules.as_ptr();
+            let (status, work) = poll(&mut actual, false, None);
+            let (old_status, old_work) = poll(&mut expected, true, None);
+            assert_eq!(status, (false, None, None, true));
+            assert_eq!(status, old_status);
+            assert_eq!(work, [1, count]);
+            assert_eq!(old_work, [4, 4 * count]);
+            assert_eq!(actual.stylesheet.rules.as_ptr(), rules);
+            assert_equivalent(&actual, &expected);
+            for scale in [1.0, 2.0] { assert_linked_replace_pixels(&actual, &expected, scale); }
+        }
+
+        #[test]
+        fn shadow_and_projection_reject_noop_and_topology_is_rechecked_next_poll() {
+            for projection in [false, true] {
+                let mut actual = fixture();
+                assert!(!poll(&mut actual, false, None).0.0);
+                if projection {
+                    actual.root.data.insert(crate::types::PROJECTED_SLOT_MARKER.into(), "1".into());
+                } else {
+                    actual.root.attach_shadow(crate::types::ShadowMode::Open,
+                        "<link rel=stylesheet href='https://identical-replace.test/first.css'><span>Shadow</span>");
+                }
+                let mut expected = actual.clone();
+                let count = nodes(&actual);
+                let (status, work) = poll(&mut actual, false, None);
+                let (old_status, old_work) = poll(&mut expected, true, None);
+                assert!(status.0, "topology added after a previous poll must reject the noop");
+                assert_eq!(status, old_status);
+                assert_eq!(work, [1, count]);
+                assert_eq!(old_work, [4, 4 * count]);
+                assert_equivalent(&actual, &expected);
+            }
+        }
+
+        #[test]
+        fn mixed_changed_sources_keep_live_authentication_and_batch_results() {
+            for changed_slot in [0, 1, 3] {
+                let mut actual = fixture();
+                let mut expected = actual.clone();
+                let count = nodes(&actual);
+                let (status, work) = poll(&mut actual, false, Some(changed_slot));
+                let (old_status, old_work) = poll(&mut expected, true, Some(changed_slot));
+                assert!(status.0);
+                assert_eq!(status, old_status);
+                assert_eq!(work, [1, count]);
+                assert_eq!(old_work, [3, 3 * count]);
+                assert_equivalent(&actual, &expected);
+                for scale in [1.0, 2.0] { assert_linked_replace_pixels(&actual, &expected, scale); }
+            }
+        }
+
+        #[test]
+        fn early_source_and_media_rejections_do_not_construct_topology_fact() {
+            let mut doc = fixture();
+            let sheet = doc.loaded_stylesheet_slots[&0].clone();
+            let (_, work) = measured(false, || {
+                let mut topology = None;
+                assert!(!doc.identical_linked_replacement(0, "https://wrong.test/", "", &sheet, &mut topology));
+                assert!(!doc.identical_linked_replacement(0, "https://identical-replace.test/first.css",
+                    "(min-width:1px)", &sheet, &mut topology));
+                let mut changed = sheet.clone();
+                changed.source_count += 1;
+                assert!(!doc.identical_linked_replacement(0, "https://identical-replace.test/first.css",
+                    "", &changed, &mut topology));
+                assert!(topology.is_none());
+                doc.style_dirty = true;
+                assert!(!doc.identical_linked_replacement(0, "https://identical-replace.test/first.css",
+                    "", &sheet, &mut topology));
+                assert!(topology.is_none());
+            });
+            assert_eq!(work, [0; 2]);
+            doc.style_dirty = false;
+            let (_, work) = measured(false, || {
+                let mut topology = None;
+                let url = "https://identical-replace.test/first.css";
+                assert!(doc.identical_linked_replacement(0, url, "", &sheet, &mut topology));
+                assert_eq!(topology, Some(false));
+                assert!(!doc.identical_linked_replacement(0, url, "print", &sheet, &mut topology));
+                let mut changed = sheet.clone();
+                changed.source_count += 1;
+                assert!(!doc.identical_linked_replacement(0, url, "", &changed, &mut topology));
+                doc.style_dirty = true;
+                assert!(!doc.identical_linked_replacement(0, url, "", &sheet, &mut topology));
+            });
+            assert_eq!(work, [1, nodes(&doc)], "a cached topology fact cannot bypass later live checks");
+        }
     }
 
     #[test]
@@ -5943,9 +7184,9 @@ mod tests {
         let mut doc = Document::new();
         doc.base_url = "https://example.test/page".into();
         let mut icon = WebCore::new("svg");
-        icon.svg_document = Some(crate::svg::parse_svg_document(
+        icon.svg_document = Some(Box::new(crate::svg::parse_svg_document(
             r##"<svg viewBox="0 0 24 24"><use href="/icons.svg#earth"/></svg>"##,
-        ).unwrap());
+        ).unwrap()));
         icon.layout.border_rect = Rect { x: 10.0, y: 20.0, w: 24.0, h: 24.0 };
         doc.root.children.push(icon);
         let mut sprite = crate::svg::parse_svg_document(
@@ -5966,7 +7207,7 @@ mod tests {
         assert!(poll.loaded_any);
         assert!(!poll.needs_relayout);
         assert_eq!(poll.paint_rects, vec![doc.root.children[0].layout.border_rect]);
-        let owner = doc.root.children[0].svg_document.as_ref().unwrap();
+        let owner = doc.root.children[0].svg_document.as_deref().unwrap();
         assert!(std::sync::Arc::ptr_eq(&owner.external_documents["/icons.svg"], &sprite));
         assert_eq!(owner.external_documents["/icons.svg"].resource_base.as_deref(),
             Some("https://example.test/icons.svg"));
@@ -6171,8 +7412,8 @@ mod tests {
                 2 => node.image_data_height = 1,
                 3 => node.image_load_failed = true,
                 4 => node.image_is_fallback = true,
-                5 => node.svg_document = Some(crate::svg::parse_svg_document(
-                    "<svg width='2' height='2'/>").unwrap()),
+                5 => node.svg_document = Some(Box::new(crate::svg::parse_svg_document(
+                    "<svg width='2' height='2'/>").unwrap())),
                 6 => node.animated_image_frame = 1,
                 7 => node.animated_image_last_tick = Some(std::time::Instant::now()),
                 _ => {}
@@ -6549,4 +7790,11 @@ mod tests {
             (1, 1)
         );
     }
+}
+
+/// A float whose `shape-outside` names an image: its decoded pixels shape
+/// the lines beside it.
+fn floats_with_url_shape(node: &WebCore) -> bool {
+    node.style.box_.float != crate::types::Float::None
+        && crate::layout::shape_outside_url(&node.style.shape_outside).is_some()
 }

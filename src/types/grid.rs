@@ -49,6 +49,57 @@ impl Default for GridAutoFlow {
     }
 }
 
+/// css-grid-3 §4.2 `flow-tolerance` (the draft's `fit-tolerance`):
+/// `normal | <length-percentage [0,∞]> | infinite`.
+#[derive(Clone, Debug, PartialEq, Default)]
+pub enum FlowTolerance {
+    #[default]
+    Normal,
+    Infinite,
+    Length(CssLength),
+}
+
+/// `grid-lanes-direction: normal | [ row | column ] [ fill-reverse || track-reverse ]?`
+/// (WPT `css-grid/grid-lanes/tentative/parsing`). `axis`: 0 `normal`, 1
+/// `row` (row lanes, items stack in the inline axis), 2 `column`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub struct GridLanesDirection {
+    pub axis: u8,
+    pub fill_reverse: bool,
+    pub track_reverse: bool,
+}
+
+impl GridLanesDirection {
+    pub(crate) fn parse(value: &str) -> Option<Self> {
+        let mut words = value.split_ascii_whitespace().map(str::to_ascii_lowercase);
+        let first = words.next()?;
+        let axis = match first.as_str() {
+            "normal" => return words.next().is_none().then_some(Self::default()),
+            "row" => 1,
+            "column" => 2,
+            _ => return None,
+        };
+        let mut direction = Self { axis, ..Self::default() };
+        for word in words {
+            let flag = match word.as_str() {
+                "fill-reverse" => &mut direction.fill_reverse,
+                "track-reverse" => &mut direction.track_reverse,
+                _ => return None,
+            };
+            if *flag { return None; }
+            *flag = true;
+        }
+        Some(direction)
+    }
+
+    pub(crate) fn css(self) -> String {
+        let mut out = String::from(match self.axis { 1 => "row", 2 => "column", _ => return "normal".into() });
+        if self.fill_reverse { out.push_str(" fill-reverse"); }
+        if self.track_reverse { out.push_str(" track-reverse"); }
+        out
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum GridTrackKind {
     Fixed,

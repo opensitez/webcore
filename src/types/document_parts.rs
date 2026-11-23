@@ -39,6 +39,12 @@ pub struct ResizeDrag {
     pub start_size: (f32, f32),
     pub from_left: bool,
     pub pointer_to_local: tiny_skia::Transform,
+    /// The press point's offset from the resize corner in the box's local
+    /// coordinates (mirrored for a bottom-left grip), as Blink's
+    /// `OffsetFromResizeCorner`. Each move keeps the pointer that far from
+    /// the corner, measured through the box's current transform and border
+    /// box, so a transform or position that changes mid-drag is followed.
+    pub grab_offset: (f32, f32),
 }
 
 /// Which scrollbar is being dragged.
@@ -46,6 +52,8 @@ pub struct ResizeDrag {
 pub enum ScrollbarDragKind {
     /// The viewport (document-level) vertical scrollbar.
     Viewport,
+    /// The viewport (document-level) horizontal scrollbar.
+    ViewportHorizontal,
     /// A per-element vertical scrollbar; the element is identified by its stable node_id.
     ElementVertical(u32),
     /// A per-element horizontal scrollbar; the element is identified by its stable node_id.

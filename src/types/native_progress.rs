@@ -195,14 +195,14 @@ fn visible_progress<'a>(doc: &'a Document, candidate: &Candidate, width: f32, he
         node = if candidate.physical_path { node.children.get(index)? }
             else { node.effective_children().get(index)? };
     }
-    if node.node_id != candidate.id || node.tag != "progress" || !node.style.visibility
+    if node.node_id != candidate.id || node.tag != "progress" || !node.style.text.visibility
         || matches!(node.used_display(), Display::None | Display::Contents)
-        || node.style.appearance == "none" || node.has_css_replacement_image() || node.skips_contents()
+        || node.style.primitive_appearance() || node.has_css_replacement_image() || node.skips_contents()
     { return None; }
     for ancestor in ancestors.iter().copied().chain(std::iter::once(node)) {
         let opacity = doc.animation_overrides.get(&ancestor.node_id).and_then(|values|
             values.iter().rev().find(|(name, _)| name == "opacity"))
-            .and_then(|(_, value)| value.parse::<f32>().ok()).unwrap_or(ancestor.style.opacity);
+            .and_then(|(_, value)| value.parse::<f32>().ok()).unwrap_or(ancestor.style.effects.opacity);
         if opacity <= 0.0 { return None; }
     }
     // Native controls have one border box: no CSSOM fragment enumeration or
@@ -212,8 +212,8 @@ fn visible_progress<'a>(doc: &'a Document, candidate: &Candidate, width: f32, he
     let mut top = rect.y.max(0.0);
     let mut right = rect.right().min(width);
     let mut bottom = rect.bottom().min(height);
-    let mut out_of_flow = match node.style.position {
-        super::Position::Fixed | super::Position::Absolute => Some(node.style.position),
+    let mut out_of_flow = match node.style.box_.position {
+        super::Position::Fixed | super::Position::Absolute => Some(node.style.box_.position),
         _ => None,
     };
     for ancestor in ancestors.into_iter().rev() {
@@ -233,8 +233,8 @@ fn visible_progress<'a>(doc: &'a Document, candidate: &Candidate, width: f32, he
             if clips(x) { left = left.max(clip.x); right = right.min(clip.right()); }
             if clips(y) { top = top.max(clip.y); bottom = bottom.min(clip.bottom()); }
         }
-        if out_of_flow.is_none() && matches!(ancestor.style.position, super::Position::Fixed | super::Position::Absolute) {
-            out_of_flow = Some(ancestor.style.position);
+        if out_of_flow.is_none() && matches!(ancestor.style.box_.position, super::Position::Fixed | super::Position::Absolute) {
+            out_of_flow = Some(ancestor.style.box_.position);
         }
     }
     (right > left && bottom > top).then_some((node, Rect::new(left, top, right - left, bottom - top)))

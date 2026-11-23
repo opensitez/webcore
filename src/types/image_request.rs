@@ -26,6 +26,28 @@ mod tests {
     }
 
     #[test]
+    fn native_image_response_tracks_the_current_payload() {
+        let mut image = ready_image();
+        let original = image.resolved_src.clone();
+        let final_url = "https://sub.example.test/a.png";
+        image.record_native_image_response(&original, Arc::from(final_url), false);
+        assert_eq!(image.native_image_response_url(), Some(final_url));
+        assert_eq!(image.native_image_response_origin_clean(), Some(false));
+        let next = "https://example.test/b.png";
+        assert!(image.begin_native_image_request(next));
+        image.resolved_src = next.into();
+        image.record_native_image_response(next, Arc::from(next), true);
+        assert_eq!(image.native_image_response_url(), Some(final_url));
+        assert_eq!(image.native_image_response_origin_clean(), Some(false));
+        crate::images::set_decoded_image_on_node(&mut image,
+            DecodedImage::Raster(Arc::new(vec![0; 16]), 2, 2));
+        assert_eq!(image.native_image_response_url(), None);
+        image.record_native_image_response(next, Arc::from(next), true);
+        assert_eq!(image.native_image_response_url(), Some(next));
+        assert_eq!(image.native_image_response_origin_clean(), Some(true));
+    }
+
+    #[test]
     fn native_request_retains_current_until_replacement_completes() {
         let mut image = ready_image();
         let pixels = image.image_data.clone().unwrap();
@@ -148,6 +170,13 @@ impl PendingNativeImageRequest {
 pub(crate) struct NativeImageRequests {
     pub current: ImageRequestMetadata,
     pub pending: Option<PendingNativeImageRequest>,
+    response: Option<ImageResponseProvenance>,
+}
+
+#[derive(Clone, Debug)]
+struct ImageResponseProvenance {
+    url: Arc<str>,
+    origin_clean: bool,
 }
 
 impl WebCore {
@@ -169,7 +198,7 @@ impl WebCore {
             self.native_image_requests = Some(Box::new(NativeImageRequests {
                 current: ImageRequestMetadata {
                     url: Arc::from(source), state: self.inferred_image_availability(),
-                }, pending: None,
+                }, pending: None, response: None,
             }));
         }
     }
@@ -189,6 +218,7 @@ impl WebCore {
                 else { Some(PendingNativeImageRequest::new(source)) };
             true
         } else {
+            requests.response = None;
             requests.current = ImageRequestMetadata {
                 url: Arc::from(source), state: ImageRequestAvailability::Unavailable,
             };
@@ -198,9 +228,22 @@ impl WebCore {
     }
 
     pub(crate) fn native_image_needs_request(&self) -> bool {
-        self.native_image_requests.as_ref().map_or(self.image_data.is_none(), |requests|
+        self.native_image_requests.as_ref().map_or(
+            !self.image_load_failed && self.image_data.is_none() && self.svg_document.is_none(), |requests|
             requests.pending.as_ref().is_some_and(|pending| pending.metadata.state != ImageRequestAvailability::Broken)
                 || requests.current.state == ImageRequestAvailability::Unavailable)
+    }
+
+    /// Whether the request for `source`, current or pending, has its pixels.
+    pub(crate) fn native_image_request_is_complete(&self, source: &str) -> bool {
+        match &self.native_image_requests {
+            Some(requests) => requests.pending.as_ref().map(|pending| &pending.metadata)
+                .filter(|metadata| metadata.url.as_ref() == source)
+                .or_else(|| (requests.current.url.as_ref() == source).then_some(&requests.current))
+                .is_some_and(|metadata| metadata.state == ImageRequestAvailability::Complete),
+            None => self.resolved_src == source
+                && (self.image_data.is_some() || self.svg_document.is_some()),
+        }
     }
 
     /// A displayed fallback and the selected request can have different states.
@@ -265,6 +308,7 @@ impl WebCore {
             requests.pending.take().unwrap().metadata.url
         } else if requests.current.url.as_ref() == source { requests.current.url.clone() }
         else { Arc::from(source) };
+        requests.response = None;
         requests.current = ImageRequestMetadata { url,
             state: if preview { ImageRequestAvailability::Partial } else { ImageRequestAvailability::Complete } };
         if fallback && source != self.resolved_src && !self.resolved_src.is_empty() {
@@ -295,12 +339,14 @@ impl WebCore {
             requests.pending.take()
         } else { None };
         if let Some(pending) = pending {
+            requests.response = None;
             requests.current = ImageRequestMetadata {
                 url: pending.metadata.url, state: ImageRequestAvailability::Broken,
             };
             self.clear_native_image_payload();
         } else if requests.current.url.as_ref() == source && self.image_data.is_none() && self.svg_document.is_none() {
             requests.current.state = ImageRequestAvailability::Broken;
+            requests.response = None;
             self.image_width = 0;
             self.image_height = 0;
         }
@@ -323,8 +369,30 @@ impl WebCore {
         self.svg_animation_controls.clear();
     }
 
+    pub(crate) fn record_native_image_response(&mut self, source: &str, final_url: Arc<str>, origin_clean: bool) {
+        if let Some(requests) = self.native_image_requests.as_mut()
+            && requests.current.url.as_ref() == source
+            && requests.current.state == ImageRequestAvailability::Complete
+        {
+            requests.response = Some(ImageResponseProvenance { url: final_url, origin_clean });
+        }
+    }
+
+    pub(crate) fn native_image_response_url(&self) -> Option<&str> {
+        Some(self.native_image_requests.as_ref()?.response.as_ref()?.url.as_ref())
+    }
+
+    pub(crate) fn native_image_response_origin_clean(&self) -> Option<bool> {
+        Some(self.native_image_requests.as_ref()?.response.as_ref()?.origin_clean)
+    }
+
     pub(crate) fn native_image_current_source(&self) -> &str {
         self.native_image_requests.as_ref().map_or(self.resolved_src.as_str(), |requests| requests.current.url.as_ref())
+    }
+
+    pub(crate) fn native_image_current_state(&self) -> ImageRequestAvailability {
+        self.native_image_requests.as_ref().map_or_else(
+            || self.inferred_image_availability(), |requests| requests.current.state)
     }
 
     pub(crate) fn native_image_complete(&self) -> bool {

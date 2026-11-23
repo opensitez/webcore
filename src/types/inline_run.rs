@@ -40,8 +40,9 @@ impl InlineRun {
     pub(crate) fn used_spacings(&self, parent_font_px: f32, root_font_px: f32) -> (f32, f32) {
         self.metrics.map_or_else(|| {
             let size = self.style.font_size_px(parent_font_px, root_font_px);
-            (self.style.letter_spacing.resolve(size, 0.0, root_font_px),
-                self.style.word_spacing.resolve(size, 0.0, root_font_px))
+            // Percentages are of the font size (css-text-4 §8.2/§8.3).
+            (self.style.font.letter_spacing.resolve(size, size, root_font_px),
+                self.style.font.word_spacing.resolve(size, size, root_font_px))
         }, |metrics| (metrics.letter_spacing, metrics.word_spacing))
     }
 }

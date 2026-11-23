@@ -428,7 +428,9 @@ impl Document {
                         {
                             navigate(input, key_code, shift)
                         } else {
-                            process_form_input_key(input, key_code, ch, ctrl || meta, shift)
+                            let (key_code, ctrl) = platform_caret_key(
+                                CaretKeyPlatform::current(), key_code, ctrl, alt, meta);
+                            process_form_input_key(input, key_code, ch, ctrl, shift)
                         };
                         let value_changed = old_value != input_value(input);
                         let event = (value_changed && notify).then(|| FormEvent {
@@ -440,6 +442,9 @@ impl Document {
                         });
                         (changed, value_changed, event)
                     });
+                    if self.find_webcore(fid).is_some_and(|input| input.layout.layout_dirty) {
+                        self.propagate_dirty_layout(fid);
+                    }
                     if let Some((changed, value_changed, event)) = result {
                         form_value_changed = value_changed;
                         // Reset caret blink so it stays visible while typing
@@ -520,10 +525,32 @@ impl Document {
                 }
             } {
                 redraw = true;
+            } else if etype == HtmlEventType::KeyDown
+                && !ctrl
+                && !meta
+                && !alt
+                && !editor_fallback_may_edit(&self.root, &self.editor, self.focused_box)
+                && !self.focused_box_consumes_scroll_keys()
+                && self.keyboard_scroll(key_code, shift)
+            {
+                redraw = true;
             }
         }
 
         redraw
+    }
+
+    /// Whether the focused element keeps the scrolling keys for itself: text
+    /// fields, controls with their own key handling, media and editable
+    /// content.
+    fn focused_box_consumes_scroll_keys(&self) -> bool {
+        let id = self.focused_box;
+        if id == 0 {
+            return false;
+        }
+        let Some(node) = self.get_node(id) else { return false; };
+        matches!(node.tag.as_str(), "input" | "textarea" | "select" | "audio" | "video")
+            || crate::dom::is_in_contenteditable_by_id(&self.root, id)
     }
 
     pub(crate) fn adjust_range_key(&mut self, id: u32, key: u32) -> bool {
@@ -537,7 +564,7 @@ impl Document {
         let step = crate::html::forms::allowed_value_step(input)
             .unwrap_or_else(|| max / 100.0 - min / 100.0);
         let (vertical, reversed) = input.style.rare().slider_orientation.axes(
-            input.style.writing_mode != WritingMode::HorizontalTB, input.style.direction);
+            input.style.text.writing_mode != WritingMode::HorizontalTB, input.style.text.direction);
         let increasing = match key {
             37 | 39 if !vertical => (key == 39) != reversed,
             38 | 40 if vertical => (key == 40) != reversed,
@@ -623,7 +650,9 @@ impl Document {
                 let value = crate::html::forms::best_representation(next);
                 input.value_state = Some(value.clone());
                 input.dirty_value = true;
-                if input.style.field_sizing.eq_ignore_ascii_case("content") {
+                if vertical_text_control_extent_changes_with_value(input)
+                    || input.style.field_sizing.eq_ignore_ascii_case("content")
+                {
                     input.layout.layout_dirty = true;
                 }
                 Some((
@@ -633,6 +662,9 @@ impl Document {
                 ))
             }
         };
+        if changed.is_some() && self.find_webcore(id).is_some_and(|input| input.layout.layout_dirty) {
+            self.propagate_dirty_layout(id);
+        }
         if let Some((field_id, name, value)) = changed {
             if let Some(callback) = &mut self.on_form_event {
                 callback(&FormEvent {
@@ -662,6 +694,7 @@ fn native_value_selector_state(node: &WebCore) -> u8 {
         type_child_index: 0,
         type_sibling_count: 1,
         html_box: Some(node),
+        namespaces: Some(&node.namespaces),
         ancestor_nodes: &[],
         hover_chain: &empty,
         focus_within_chain: &empty,

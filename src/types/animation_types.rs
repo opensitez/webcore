@@ -18,6 +18,9 @@ pub struct KeyframeStop {
     pub properties: Vec<(String, String)>,
     /// Easing for intervals starting at this stop; omission uses the animation's easing.
     pub timing_fn: Option<EasingFn>,
+    /// A keyframe's own `animation-composition`; omission uses the animation's.
+    /// Synthesized neutral endpoints replace with the underlying value.
+    pub composition: Option<AnimationComposition>,
 }
 
 /// A canonical linear easing point with its specified-value serialization state.
@@ -106,6 +109,14 @@ pub struct ParsedAnimation {
     pub fill_mode: FillMode,
     pub play_state_paused: bool,
     pub composition: AnimationComposition,
+    /// From `animation-timeline`, matched by list index when animations sync.
+    pub timeline: AnimationTimeline,
+    /// From `animation-range-start`/`-end`, matched by list index.
+    pub range: (TimelineRangeEdge, TimelineRangeEdge),
+    /// The tree scope of the `animation-name` declaration (css-scoping-1
+    /// §3.5; 0 = the document), set on the running copy when animations
+    /// sync. Styles keep it in `RareStyle::tree_scopes`.
+    pub(crate) name_scope: u32,
 }
 
 impl Default for ParsedAnimation {
@@ -115,6 +126,9 @@ impl Default for ParsedAnimation {
             timing_fn: EasingFn::Ease, iteration_count: 1.0,
             direction: AnimDirection::Normal, fill_mode: FillMode::None,
             play_state_paused: false, composition: AnimationComposition::Replace,
+            timeline: AnimationTimeline::Document,
+            range: Default::default(),
+            name_scope: 0,
         }
     }
 }
@@ -269,9 +283,19 @@ impl TransitionLonghands {
 /// The phase observed at the previous animation sample.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum AnimationPhase {
+    Idle,
     Before,
     Active,
     After,
+}
+
+/// Script can replace or remove a running animation's associated effect.
+#[derive(Clone, Debug, Default)]
+pub(crate) enum EffectOverride {
+    #[default]
+    Authored,
+    Detached,
+    Keyframes(std::sync::Arc<Vec<KeyframeStop>>),
 }
 
 /// Playback identity and the last sampled event phase of a CSS animation.
@@ -287,6 +311,109 @@ pub struct AnimState {
     pub(crate) list_order: usize,
     pub(crate) end_event_fired: bool,
     pub(crate) phase: AnimationPhase,
+    /// Set by `Animation.pause()` (`Some(true)`) or `play()` (`Some(false)`):
+    /// css-animations-2 §4.4, once script controls the play state,
+    /// `animation-play-state` no longer changes it.
+    pub(crate) script_play_state: Option<bool>,
+    /// Created by `element.animate()` (Web Animations 1 §6.4), not by
+    /// `animation-name`: style changes neither restart nor cancel it, it
+    /// sorts after CSS animations, and it fires no CSS animation events.
+    pub(crate) web_animation: bool,
+    /// A persisted scripted effect can outlive its current transition pseudo.
+    pub(crate) persist_view_transition_target: bool,
+    /// Script set this effect's duration with `updateTiming()`. Future
+    /// CSS animation-duration changes no longer control that field.
+    pub(crate) script_timing: bool,
+    pub(crate) effect_override: EffectOverride,
+    /// The animation's playback rate (Web Animations 1 §4.4.15); 1 unless
+    /// script set `playbackRate`, `updatePlaybackRate()` or `reverse()`.
+    pub(crate) playback_rate: f32,
+}
+
+impl AnimState {
+    pub(crate) fn is_idle(&self) -> bool { self.phase == AnimationPhase::Idle }
+
+    pub(crate) fn release_transition_target(&mut self) -> bool {
+        if !self.persist_view_transition_target { return false; }
+        self.element_id = crate::dom::arena::NodeId::NONE.0;
+        true
+    }
+
+    pub(crate) fn has_effect(&self) -> bool {
+        !matches!(self.effect_override, EffectOverride::Detached)
+    }
+
+    pub(crate) fn has_effect_override(&self) -> bool {
+        !matches!(self.effect_override, EffectOverride::Authored)
+    }
+
+    pub(crate) fn script_effect_easing(&self) -> bool {
+        self.web_animation || matches!(self.effect_override, EffectOverride::Keyframes(_))
+    }
+
+    pub(crate) fn effect_keyframes<'a>(&'a self, keyframes: &crate::css::tree_scope::Keyframes<'a>)
+        -> Option<&'a std::sync::Arc<Vec<KeyframeStop>>>
+    {
+        match &self.effect_override {
+            EffectOverride::Authored => keyframes.get(self.animation.name_scope, &self.animation.name),
+            EffectOverride::Detached => None,
+            EffectOverride::Keyframes(stops) => Some(stops),
+        }
+    }
+
+    pub(crate) fn replace_effect(&mut self, replacement: Option<(ParsedAnimation, std::sync::Arc<Vec<KeyframeStop>>)>) {
+        let (mut animation, selection) = match replacement {
+            Some((animation, stops)) => (animation, EffectOverride::Keyframes(stops)),
+            None => (ParsedAnimation::default(), EffectOverride::Detached),
+        };
+        animation.name = std::mem::take(&mut self.animation.name);
+        animation.name_scope = self.animation.name_scope;
+        animation.timeline = self.animation.timeline.clone();
+        animation.range = self.animation.range.clone();
+        animation.play_state_paused = self.animation.play_state_paused;
+        self.animation = animation;
+        self.effect_override = selection;
+        self.script_timing = false;
+    }
+
+    /// The current time in ms of a time-based animation (Web Animations 1
+    /// §4.4.4): (timeline time − start time) × playback rate, signed. While
+    /// `paused_at` is set the time is held there (the hold time): a paused
+    /// animation, a zero rate (§4.4.15), and a reversed animation that
+    /// finished at zero ([`Self::update_finished_state`]).
+    pub(crate) fn current_time_ms(&self, now: std::time::Instant) -> f32 {
+        self.current_time(now) as f32
+    }
+
+    /// [`Self::current_time_ms`] at full precision.
+    pub(crate) fn current_time(&self, now: std::time::Instant) -> f64 {
+        let rate = f64::from(self.playback_rate);
+        let at = self.paused_at.unwrap_or(now);
+        let since = match at.checked_duration_since(self.start_time) {
+            Some(d) => d.as_secs_f64() * 1000.0,
+            None => -(self.start_time.duration_since(at).as_secs_f64() * 1000.0),
+        };
+        if rate == 0.0 { since } else { since * rate }
+    }
+
+    /// "Update an animation's finished state" (Web Animations 1 §4.4.13)
+    /// for a reversed, unpaused, time-based animation without a seek: once
+    /// its current time reaches zero it holds there (hold time = min(previous
+    /// current time, 0) = 0). Forward playback past the end is not held (the
+    /// effect samples the same after its end, so the engine has no need).
+    pub(crate) fn update_finished_state(&mut self, now: std::time::Instant) {
+        if self.backwards() && self.paused_at.is_none() && !self.animation.play_state_paused
+            && self.current_time(now) <= 0.0
+        {
+            self.paused_at = Some(now);
+            self.start_time = now;
+        }
+    }
+
+    /// Plays backwards (Web Animations 1 §4.4.15 "animation direction").
+    pub(crate) fn backwards(&self) -> bool {
+        self.playback_rate < 0.0
+    }
 }
 
 /// Runtime state for one active CSS transition on one property of one element.
@@ -303,4 +430,26 @@ pub struct TransitionState {
     pub timing_fn: EasingFn,
     pub allow_discrete: bool,
     pub start_event_fired: bool,
+    /// The used size a sizing keyword `to_value` interpolates toward under
+    /// `interpolate-size: allow-keywords` (css-values-5 §6.1), e.g. `50px`
+    /// for `to_value: "auto"`; `None` samples `to_value` itself.
+    pub sampled_to_value: Option<String>,
+    /// A custom property's transition (`property` starts with `--`): its
+    /// registration and endpoint taint. `None` for every other property.
+    pub custom: Option<std::sync::Arc<CustomTransition>>,
+}
+
+/// What a custom-property transition samples by (css-properties-values-api-1
+/// §2.5): an unregistered or universal-syntax property is discrete, a
+/// registered one interpolates by its syntax. Each endpoint's
+/// `attr()` taint (css-values-5 §7.7) carries to the samples taken from it.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct CustomTransition {
+    pub registration: Option<crate::css::PropertyRegistration>,
+    /// The endpoints; `None` is the guaranteed-invalid value (unset), which
+    /// `from_value`/`to_value` show as an empty string.
+    pub from: Option<String>,
+    pub to: Option<String>,
+    pub from_tainted: bool,
+    pub to_tainted: bool,
 }

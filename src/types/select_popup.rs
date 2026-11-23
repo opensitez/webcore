@@ -158,7 +158,7 @@ impl Document {
         if (next - old).abs() > f32::EPSILON {
             self.get_box_by_id_mut(select_id).unwrap().layout.scroll_top = next;
             self.note_scroll_action(select_id);
-            self.queue_scroll_event(select_id);
+            self.queue_completed_scroll(select_id);
         }
     }
 
@@ -252,7 +252,7 @@ impl Document {
             HtmlEventType::MouseUp => {
                 let id = self.open_select;
                 if let Some((_, option)) = hit
-                    && let Some(select) = self.find_webcore_mut(id)
+                    && let Some(select) = self.find_webcore_for_layout_mut(id)
                 {
                     let changed = crate::html::forms::pick_option(select, option);
                     if changed {

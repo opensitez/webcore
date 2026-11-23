@@ -3,6 +3,22 @@
 
 use super::*;
 
+impl ComputedStyle {
+    /// CSS Logical 1 §§1 and 4 map properties using the computed writing
+    /// mode and used direction. Root propagation and table-track layout
+    /// can already have replaced the computed axes in `text`.
+    pub(crate) fn logical_property_axes(&self) -> (WritingMode, Direction) {
+        let (mode, direction) = self.rare().root_own_writing
+            .unwrap_or((self.text.writing_mode, self.text.direction));
+        let upright = self.text.text_orientation == TextOrientation::Upright
+            && matches!(mode, WritingMode::VerticalRL | WritingMode::VerticalLR)
+            && !matches!(self.box_.display, Display::TableRow | Display::TableRowGroup
+                | Display::TableHeaderGroup | Display::TableFooterGroup
+                | Display::TableColumn | Display::TableColumnGroup);
+        (mode, if upright { Direction::LTR } else { direction })
+    }
+}
+
 /// A flow-relative box property, as declared.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LogicalSlot {
@@ -111,7 +127,11 @@ pub enum LogicalDeclaration {
     Length(LogicalSlot, CssLength),
     Border(LogicalBorderValue),
     Corner(LogicalCornerSlot, CssLength, CssLength),
+    /// css-borders-4 `corner-*-shape` superellipse parameter (`css::corner_shape`).
+    CornerShape(LogicalCornerSlot, f32),
     ContainIntrinsicSize(LogicalSizeAxis, CssLength, bool),
+    /// One `overflow-clip-margin-*` side and its checked source value.
+    OverflowClipMargin(LogicalBorderSlot, String),
 }
 
 /// A physical side of the box.

@@ -1,26 +1,111 @@
 //! Scrollbar dragging and wheel scrolling.
 
 #![allow(unused_imports)]
+use crate::renderer::raster_guard::CheckedInvert;
 use super::*;
 use crate::css::*;
 use crate::dom::*;
 use crate::html::*;
 
+/// How long a wheel or trackpad scroll target must stay quiet before its
+/// scroll is complete and `scrollend` fires.
+pub(crate) const USER_SCROLL_END_QUIET_PERIOD: std::time::Duration =
+    std::time::Duration::from_millis(120);
+
 impl Document {
     pub(crate) fn queue_scroll_event(&mut self, id: u32) {
+        // css-conditional-5: a scroll that changes any scroll-state
+        // container's snapshot (its own scrollable/scrolled state, or a
+        // descendant's stuck/snapped state) re-evaluates `scroll-state()`.
+        if crate::css::scroll_state::refresh(self) {
+            self.style_dirty = true;
+        }
         if !self.pending_scroll_events.contains(&id) {
             self.pending_scroll_events.push(id);
         }
     }
 
+    pub(crate) fn pending_horizontal_input_scrolls(&self) -> impl Iterator<Item = u32> + '_ {
+        self.pending_scroll_events.iter().copied().filter(move |&id| {
+            id != 0 && self.find_webcore(id).is_some_and(crate::renderer::is_horizontal_text_input)
+        })
+    }
+
     pub(crate) fn has_pending_scroll_events(&self) -> bool {
-        !self.pending_scroll_events.is_empty()
+        !self.pending_scroll_events.is_empty() || !self.pending_scrollend_events.is_empty()
+            || self.has_pending_content_visibility_events()
+    }
+
+    /// CSSOM View "scroll completed": append the target to the pending
+    /// scrollend targets. Callers only report scrolls that changed offsets,
+    /// because a scroll that moves nothing fires no scrollend.
+    pub(crate) fn queue_scrollend_event(&mut self, id: u32) {
+        self.user_scroll_end_deadlines.retain(|&(target, _)| target != id);
+        if !self.pending_scrollend_events.contains(&id) {
+            self.pending_scrollend_events.push(id);
+        }
+    }
+
+    /// An instant scroll that changed offsets completes immediately: its
+    /// scroll and scrollend events fire in the same scroll steps.
+    pub(crate) fn queue_completed_scroll(&mut self, id: u32) {
+        self.queue_scroll_event(id);
+        self.queue_scrollend_event(id);
+    }
+
+    /// A user scroll (wheel or trackpad) has no explicit end signal; it is
+    /// complete once its target receives no further user scroll for a quiet
+    /// period, like the gesture quiet period used for snapping.
+    pub(crate) fn note_user_scroll(&mut self, id: u32, now: std::time::Instant) {
+        let deadline = now + USER_SCROLL_END_QUIET_PERIOD;
+        if let Some(entry) = self.user_scroll_end_deadlines.iter_mut().find(|(target, _)| *target == id) {
+            entry.1 = deadline;
+        } else {
+            self.user_scroll_end_deadlines.push((id, deadline));
+        }
+    }
+
+    /// A user scroll is waiting for its quiet period; hosts keep their frame
+    /// clock running without reporting an animation (which would hold back
+    /// prepared geometry admission).
+    pub(crate) fn has_user_scroll_end_deadline(&self) -> bool {
+        !self.user_scroll_end_deadlines.is_empty()
+    }
+
+    /// Completes quiet user scrolls. A target still animating (snap settle or
+    /// smooth motion) completes when that motion finishes instead.
+    pub(crate) fn settle_user_scroll_ends(&mut self, now: std::time::Instant) {
+        if self.user_scroll_end_deadlines.is_empty() {
+            return;
+        }
+        let mut deadlines = std::mem::take(&mut self.user_scroll_end_deadlines);
+        deadlines.retain(|&(id, deadline)| {
+            if now < deadline {
+                return true;
+            }
+            if !self.smooth_scrolls.iter().any(|state| state.element_id == id)
+                && !self.pending_scrollend_events.contains(&id)
+            {
+                self.pending_scrollend_events.push(id);
+            }
+            false
+        });
+        // A motion completing above may already have queued an entry.
+        deadlines.append(&mut self.user_scroll_end_deadlines);
+        self.user_scroll_end_deadlines = deadlines;
     }
 
     /// CSSOM View scroll steps. New events queued by handlers wait for the next
     /// update; offsets themselves are never delayed by this notification queue.
+    /// Every pending scroll event fires before any pending scrollend event.
+    /// Returns the number of scroll events dispatched.
     pub fn run_scroll_steps(&mut self) -> usize {
-        if self.running_scroll_steps || self.pending_scroll_events.is_empty() {
+        if !self.running_scroll_steps && self.has_pending_content_visibility_events() {
+            self.dispatch_content_visibility_events();
+        }
+        if self.running_scroll_steps
+            || (self.pending_scroll_events.is_empty() && self.pending_scrollend_events.is_empty())
+        {
             return 0;
         }
         self.running_scroll_steps = true;
@@ -28,19 +113,14 @@ impl Document {
             &mut self.pending_scroll_events,
             &mut self.active_scroll_events,
         );
+        let scrollends = std::mem::take(&mut self.pending_scrollend_events);
         let count = self.active_scroll_events.len();
         for index in 0..count {
             let id = self.active_scroll_events[index];
-            let mut event = crate::dom::events::DomEvent::new(
-                "scroll",
-                if id == 0 {
-                    crate::dom::events::DOCUMENT_TARGET
-                } else {
-                    id
-                },
-            );
-            event.bubbles = id == 0;
-            self.dispatch_dom_event(&mut event);
+            self.dispatch_scroll_step_event("scroll", id);
+        }
+        for &id in &scrollends {
+            self.dispatch_scroll_step_event("scrollend", id);
         }
         self.running_scroll_steps = false;
         self.active_scroll_events.clear();
@@ -51,6 +131,19 @@ impl Document {
             );
         }
         count
+    }
+
+    fn dispatch_scroll_step_event(&mut self, name: &str, id: u32) {
+        let mut event = crate::dom::events::DomEvent::new(
+            name,
+            if id == 0 {
+                crate::dom::events::DOCUMENT_TARGET
+            } else {
+                id
+            },
+        );
+        event.bubbles = id == 0;
+        self.dispatch_dom_event(&mut event);
     }
 
     pub(crate) fn resize_grip_at(&self, screen_x: f32, screen_y: f32) -> Option<ResizeDrag> {
@@ -67,27 +160,33 @@ impl Document {
         while node_id != 0 {
             let node = self.get_node(node_id)?;
             let rect = node.layout.border_rect;
-            let grip = node.style.resize.grip_rect(rect, node.style.direction);
-            if node.style.has_resize_grip() {
-                let pointer_to_local = self.client_rect_transform(node_id)?.invert()?;
+            let grip = node.style.resize.grip_rect(rect, node.style.vertical_scrollbar_on_left());
+            if node.style.has_resize_grip() && !node.is_pseudo_element() {
+                let pointer_to_local = self.client_rect_transform(node_id)?.checked_invert()?;
                 let mut point = tiny_skia::Point::from_xy(screen_x, screen_y);
                 pointer_to_local.map_point(&mut point);
                 if !grip.contains(point.x, point.y) {
                     node_id = self.parent_node(node_id);
                     continue;
                 }
-                let size = if node.style.box_sizing == BoxSizing::BorderBox {
+                let size = if node.style.box_.box_sizing == BoxSizing::BorderBox {
                     (rect.w, rect.h)
                 } else {
                     (node.layout.content_rect.w, node.layout.content_rect.h)
                 };
+                let from_left = node.style.vertical_scrollbar_on_left();
+                let grab_offset = (
+                    if from_left { rect.x - point.x } else { point.x - (rect.x + rect.w) },
+                    point.y - (rect.y + rect.h),
+                );
                 return Some(ResizeDrag {
                     node_id,
-                    axes: node.style.resize.axes(node.style.writing_mode),
+                    axes: node.style.resize.axes(node.style.text.writing_mode),
                     start_mouse: (screen_x, screen_y),
                     start_size: size,
-                    from_left: node.style.direction == Direction::RTL,
+                    from_left,
                     pointer_to_local,
+                    grab_offset,
                 });
             }
             node_id = self.parent_node(node_id);
@@ -118,22 +217,40 @@ impl Document {
             return false;
         }
         let sbw = self.root.style.scrollbar_width_px();
+        // Pointer coordinates and tracks are window-logical. The document
+        // viewport supplies the visible CSS extent after page zoom.
+        let view_w = if self.viewport_w > 0.0 { self.viewport_w } else { viewport_w };
+        let view_h = if self.viewport_h > 0.0 { self.viewport_h } else { viewport_h };
 
         if let Some(drag) = self.resize_drag.clone() {
             match etype {
                 MouseMove | MouseUp => {
-                    let mut start = tiny_skia::Point::from_xy(drag.start_mouse.0, drag.start_mouse.1);
+                    // Blink's `PaintLayerScrollableArea::Resize`: map the
+                    // pointer through the box's current transform and size
+                    // the box so its corner keeps the press's grab offset.
+                    let Some(node) = self.get_node(drag.node_id) else {
+                        self.resize_drag = None;
+                        return true;
+                    };
+                    let rect = node.layout.border_rect;
+                    let border_box = node.style.box_.box_sizing == BoxSizing::BorderBox;
+                    let extras = if border_box { (0.0, 0.0) } else {
+                        (rect.w - node.layout.content_rect.w, rect.h - node.layout.content_rect.h)
+                    };
+                    let pointer_to_local = self.client_rect_transform(drag.node_id)
+                        .and_then(|transform| transform.checked_invert())
+                        .unwrap_or(drag.pointer_to_local);
                     let mut current = tiny_skia::Point::from_xy(screen_x, screen_y);
-                    drag.pointer_to_local.map_point(&mut start);
-                    drag.pointer_to_local.map_point(&mut current);
-                    let delta_x = if drag.from_left { start.x - current.x } else { current.x - start.x };
-                    let delta_y = current.y - start.y;
+                    pointer_to_local.map_point(&mut current);
+                    let border_w = if drag.from_left { rect.x + rect.w - current.x } else { current.x - rect.x }
+                        - drag.grab_offset.0;
+                    let border_h = current.y - rect.y - drag.grab_offset.1;
                     if drag.axes.0 {
-                        let width = (drag.start_size.0 + delta_x).max(0.0);
+                        let width = (border_w - extras.0).max(0.0);
                         self.set_style_property(drag.node_id, "width", &format!("{width}px"));
                     }
                     if drag.axes.1 {
-                        let height = (drag.start_size.1 + delta_y).max(0.0);
+                        let height = (border_h - extras.1).max(0.0);
                         self.set_style_property(drag.node_id, "height", &format!("{height}px"));
                     }
                     if etype == MouseUp {
@@ -157,7 +274,7 @@ impl Document {
             MouseMove => {
                 if let Some(drag) = self.scrollbar_drag.clone() {
                     let id = match drag.kind {
-                        ScrollbarDragKind::Viewport => 0,
+                        ScrollbarDragKind::Viewport | ScrollbarDragKind::ViewportHorizontal => 0,
                         ScrollbarDragKind::ElementVertical(id)
                         | ScrollbarDragKind::ElementHorizontal(id) => id,
                     };
@@ -165,25 +282,29 @@ impl Document {
                     let dy = screen_y - drag.start_mouse_y;
                     let mut scrolled_element = None;
                     match drag.kind {
-                        ScrollbarDragKind::Viewport => {
-                            let old_y = self.scroll_y;
-                            let new_scroll = (drag.start_scroll + dy * drag.scroll_per_px).max(0.0);
-                            let doc_h = self.cached_scroll_height();
-                            let max_s = (doc_h - viewport_h).max(0.0);
-                            self.scroll_y = new_scroll.min(max_s);
-                            if (self.scroll_y - old_y).abs() > 0.01 {
+                        ScrollbarDragKind::Viewport | ScrollbarDragKind::ViewportHorizontal => {
+                            let horizontal = matches!(drag.kind, ScrollbarDragKind::ViewportHorizontal);
+                            let (delta, range, scroll) = if horizontal {
+                                let range = self.viewport_scroll_x_range(view_w);
+                                (screen_x - drag.start_mouse_x, range, &mut self.scroll_x)
+                            } else {
+                                let range = (0.0, (self.cached_scroll_height() - view_h).max(0.0));
+                                (dy, range, &mut self.scroll_y)
+                            };
+                            let before = *scroll;
+                            *scroll = (drag.start_scroll + delta * drag.scroll_per_px).clamp(range.0, range.1);
+                            if (*scroll - before).abs() > 0.01 {
+                                self.scrollbar_drag_scrolled = true;
                                 self.note_scroll_action(0);
                                 self.queue_scroll_event(0);
                             }
                         }
                         ScrollbarDragKind::ElementVertical(nid) => {
-                            let new_scroll = (drag.start_scroll + dy * drag.scroll_per_px).max(0.0);
+                            let new_scroll = drag.start_scroll + dy * drag.scroll_per_px;
                             if let Some(node) = self.get_box_by_id_mut(nid) {
                                 let old_y = node.layout.scroll_top;
-                                let max_s = (node.layout.scroll_height
-                                    - node.layout.content_rect.h)
-                                    .max(0.0);
-                                node.layout.scroll_top = new_scroll.min(max_s);
+                                let (min_s, max_s) = node.scroll_range_y(node.scrollport_content_height());
+                                node.layout.scroll_top = new_scroll.clamp(min_s, max_s);
                                 if (node.layout.scroll_top - old_y).abs() > 0.01 {
                                     scrolled_element = Some(nid);
                                 }
@@ -191,13 +312,12 @@ impl Document {
                         }
                         ScrollbarDragKind::ElementHorizontal(nid) => {
                             let dx = screen_x - drag.start_mouse_x;
-                            let new_scroll = (drag.start_scroll + dx * drag.scroll_per_px).max(0.0);
+                            let new_scroll = drag.start_scroll + dx * drag.scroll_per_px;
                             if let Some(node) = self.get_box_by_id_mut(nid) {
                                 let old_x = node.layout.scroll_left;
-                                let max_s = (node.layout.scroll_width
-                                    - node.scrollport_content_width())
-                                .max(0.0);
-                                node.layout.scroll_left = new_scroll.min(max_s);
+                                let (min_s, max_s) =
+                                    node.scroll_range_x(node.scrollport_content_width());
+                                node.layout.scroll_left = new_scroll.clamp(min_s, max_s);
                                 if (node.layout.scroll_left - old_x).abs() > 0.01 {
                                     scrolled_element = Some(nid);
                                 }
@@ -205,6 +325,7 @@ impl Document {
                         }
                     }
                     if let Some(nid) = scrolled_element {
+                        self.scrollbar_drag_scrolled = true;
                         self.note_scroll_action(nid);
                         self.queue_scroll_event(nid);
                     }
@@ -254,52 +375,87 @@ impl Document {
                         }
                         None
                     }
+                    ScrollbarDragKind::ViewportHorizontal => {
+                        let before = self.scroll_x;
+                        let range = self.viewport_scroll_x_range(context.viewport_w);
+                        self.scroll_x = snapped_viewport_scroll_x(
+                            &self.root, before, before, range, self.scroll_y, context);
+                        if (self.scroll_x - before).abs() > 0.01 {
+                            self.queue_scroll_event(0);
+                        }
+                        None
+                    }
                 };
                 if let Some(nid) = snapped_element {
                     self.note_scroll_action(nid);
                     self.queue_scroll_event(nid);
+                }
+                // The press, drag and release snap form one scroll: it is
+                // complete on release if any part of it moved the target.
+                let drag_id = match drag.kind {
+                    ScrollbarDragKind::Viewport | ScrollbarDragKind::ViewportHorizontal => 0,
+                    ScrollbarDragKind::ElementVertical(id)
+                    | ScrollbarDragKind::ElementHorizontal(id) => id,
+                };
+                if std::mem::take(&mut self.scrollbar_drag_scrolled)
+                    || self.pending_scroll_events.contains(&drag_id)
+                {
+                    self.queue_scrollend_event(drag_id);
                 }
                 true
             }
 
             // ── MouseDown: hit-test scrollbars, start drag ────────────────────
             MouseDown => {
-                // Viewport scrollbar — right edge of window.
+                // The right track keeps ownership of the corner when both
+                // viewport bars are visible.
                 let doc_h = self.cached_scroll_height();
-                if doc_h > viewport_h
-                    && sbw > 0.0
-                    && screen_x >= viewport_w - sbw
-                    && screen_x < viewport_w
-                    && screen_y >= 0.0
-                    && screen_y < viewport_h
+                let vertical_bar = doc_h > view_h && sbw > 0.0 && !self.viewport_y_scroll_locked();
+                let root_track = if vertical_bar
+                    && screen_x >= viewport_w - sbw && screen_x < viewport_w
+                    && screen_y >= 0.0 && screen_y < viewport_h
                 {
+                    Some((ScrollbarDragKind::Viewport, screen_y, viewport_h, view_h, doc_h))
+                } else if sbw > 0.0 && screen_y >= (viewport_h - sbw).max(0.0) && screen_y < viewport_h {
+                    let doc_w = self.cached_scroll_width();
+                    let track_w = (viewport_w - if vertical_bar { sbw } else { 0.0 }).max(0.0);
+                    (doc_w > view_w && !self.viewport_x_scroll_locked() && screen_x >= 0.0 && screen_x < track_w)
+                        .then_some((ScrollbarDragKind::ViewportHorizontal, screen_x, track_w, view_w, doc_w))
+                } else {
+                    None
+                };
+                if let Some((kind, pointer, track, viewport, extent)) = root_track {
                     abort_smooth_scroll_for(&mut self.smooth_scrolls, 0);
-                    let track_h = viewport_h;
-                    let (thumb_h, thumb_y, scale) = super::scrollbar_hit::viewport_scrollbar_thumb(
-                        track_h,
-                        viewport_h,
-                        doc_h,
-                        self.scroll_y,
-                    );
-                    let max_s = (doc_h - viewport_h).max(0.0);
-
-                    // Click in track but outside thumb → jump to that position.
-                    if !(screen_y >= thumb_y && screen_y < thumb_y + thumb_h) {
-                        let before = self.scroll_y;
-                        let new_thumb_y =
-                            (screen_y - thumb_h * 0.5).clamp(0.0, (track_h - thumb_h).max(0.0));
-                        self.scroll_y = (new_thumb_y * scale).min(max_s).max(0.0);
-                        if (self.scroll_y - before).abs() > 0.01 {
-                            self.note_scroll_action(0);
-                            self.queue_scroll_event(0);
+                    let horizontal = matches!(kind, ScrollbarDragKind::ViewportHorizontal);
+                    let before = if horizontal { self.scroll_x } else { self.scroll_y };
+                    let range = if horizontal {
+                        self.viewport_scroll_x_range(viewport)
+                    } else {
+                        (0.0, (extent - viewport).max(0.0))
+                    };
+                    let (thumb, thumb_start, scale) = super::scrollbar_hit::viewport_scrollbar_thumb(
+                        track, viewport, extent, before - range.0);
+                    let start_scroll = if pointer >= thumb_start && pointer < thumb_start + thumb {
+                        before
+                    } else {
+                        let thumb_start = (pointer - thumb * 0.5).clamp(0.0, (track - thumb).max(0.0));
+                        (range.0 + thumb_start * scale).clamp(range.0, range.1)
+                    };
+                    if horizontal { self.scroll_x = start_scroll; } else { self.scroll_y = start_scroll; }
+                    let delta = start_scroll - before;
+                    self.scrollbar_drag_scrolled = delta.abs() > 0.01;
+                    if self.scrollbar_drag_scrolled {
+                        // A track click is a relative scroll (css-conditional-5 `scrolled`).
+                        if let Some(html) = crate::css::scroll_state::viewport_container(self) {
+                            let (dx, dy) = if horizontal { (delta, 0.0) } else { (0.0, delta) };
+                            crate::css::scroll_state::note_relative_scroll(self, html, dx, dy);
                         }
+                        self.note_scroll_action(0);
+                        self.queue_scroll_event(0);
                     }
                     self.scrollbar_drag = Some(ScrollbarDrag {
-                        kind: ScrollbarDragKind::Viewport,
-                        start_mouse_x: screen_x,
-                        start_mouse_y: screen_y,
-                        start_scroll: self.scroll_y,
-                        scroll_per_px: scale,
+                        kind, start_mouse_x: screen_x, start_mouse_y: screen_y,
+                        start_scroll, scroll_per_px: scale,
                     });
                     return true;
                 }
@@ -313,14 +469,18 @@ impl Document {
                 if let Some(hit) =
                     scrollbar_hit_test(&mut self.root, screen_x, screen_y, sx, sy, &sticky_offsets)
                 {
-                    let id = match hit.drag.kind {
-                        ScrollbarDragKind::Viewport => 0,
+                    // A press in the two-bar scroll corner: consumed, no drag.
+                    let Some(drag) = hit.drag else { return true };
+                    let id = match drag.kind {
+                        ScrollbarDragKind::Viewport | ScrollbarDragKind::ViewportHorizontal => 0,
                         ScrollbarDragKind::ElementVertical(id)
                         | ScrollbarDragKind::ElementHorizontal(id) => id,
                     };
                     abort_smooth_scroll_for(&mut self.smooth_scrolls, id);
-                    self.scrollbar_drag = Some(hit.drag);
+                    self.scrollbar_drag = Some(drag);
+                    self.scrollbar_drag_scrolled = hit.scrolled;
                     if hit.scrolled {
+                        crate::css::scroll_state::note_relative_scroll(self, id, hit.moved.0, hit.moved.1);
                         self.note_scroll_action(id);
                         self.queue_scroll_event(id);
                     }
@@ -411,7 +571,17 @@ impl Document {
         };
         match result {
             WheelScrollResult::Scrolled(node_id, before) => {
-                self.queue_wheel_scroll_snap(node_id, before, std::time::Instant::now());
+                let now = std::time::Instant::now();
+                // A wheel scroll is a relative scroll (css-scroll-snap-1 §5.2).
+                let moved = if node_id == 0 { Some((self.scroll_x - before.0, self.scroll_y - before.1)) }
+                    else { self.find_webcore(node_id).map(|node|
+                        (node.layout.scroll_left - before.0, node.layout.scroll_top - before.1)) };
+                let scroller = if node_id == 0 { crate::css::scroll_state::viewport_container(self) } else { Some(node_id) };
+                if let (Some((dx, dy)), Some(scroller)) = (moved, scroller) {
+                    crate::css::scroll_state::note_relative_scroll(self, scroller, dx, dy);
+                }
+                self.queue_wheel_scroll_snap(node_id, before, now);
+                self.note_user_scroll(node_id, now);
                 self.note_scroll_action(node_id);
                 if node_id != 0 {
                     self.queue_scroll_event(node_id);
@@ -444,12 +614,12 @@ impl Document {
             root_font_px: self.root_font_px(),
         };
         let next_x = if dx.abs() > 0.01 && allow_x {
-            let doc_w = self.cached_scroll_width();
-            let candidate = (old_x + dx).clamp(0.0, (doc_w - viewport_w).max(0.0));
+            let range = self.viewport_scroll_x_range(viewport_w);
+            let candidate = (old_x + dx).clamp(range.0, range.1);
             if (candidate - old_x).abs() > 0.01 {
                 user_scroll_snap_position(&self.root, (old_x, old_y), (candidate, old_y),
                     Rect::new(0.0, 0.0, viewport_w, viewport_h),
-                    (doc_w - viewport_w).max(0.0), 0.0, context, false).0
+                    range, (0.0, 0.0), context, false).0
             } else {
                 old_x
             }
@@ -462,7 +632,7 @@ impl Document {
             if (candidate - old_y).abs() > 0.01 {
                 user_scroll_snap_position(&self.root, (next_x, old_y), (next_x, candidate),
                     Rect::new(0.0, 0.0, viewport_w, viewport_h),
-                    0.0, (doc_h - viewport_h).max(0.0), context, false).1
+                    (0.0, 0.0), (0.0, (doc_h - viewport_h).max(0.0)), context, false).1
             } else {
                 old_y
             }
@@ -473,7 +643,12 @@ impl Document {
         self.scroll_y = next_y;
         let changed = self.scroll_x != old_x || self.scroll_y != old_y;
         if changed {
-            self.queue_wheel_scroll_snap(0, (old_x, old_y), std::time::Instant::now());
+            if let Some(html) = crate::css::scroll_state::viewport_container(self) {
+                crate::css::scroll_state::note_relative_scroll(self, html, next_x - old_x, next_y - old_y);
+            }
+            let now = std::time::Instant::now();
+            self.queue_wheel_scroll_snap(0, (old_x, old_y), now);
+            self.note_user_scroll(0, now);
             self.note_scroll_action(0);
             self.queue_scroll_event(0);
         }
@@ -486,8 +661,8 @@ impl Document {
         let snap = node.style.scroll_snap_type;
         let current = if id == 0 { (self.scroll_x, self.scroll_y) }
             else { (node.layout.scroll_left, node.layout.scroll_top) };
-        if !(snap.snaps_x(node.style.writing_mode) && current.0 != before.0
-            || snap.snaps_y(node.style.writing_mode) && current.1 != before.1) { return; }
+        if !(snap.snaps_x(node.style.text.writing_mode) && current.0 != before.0
+            || snap.snaps_y(node.style.text.writing_mode) && current.1 != before.1) { return; }
         if let Some(state) = self.smooth_scrolls.iter_mut().find(|state| state.element_id == id
             && matches!(state.phase, ScrollMotionPhase::WheelGesture { .. }))
         {
@@ -511,9 +686,9 @@ impl Document {
         self.needs_animation_frame = true;
     }
 
-    fn viewport_x_scroll_locked(&self) -> bool {
+    pub(crate) fn viewport_x_scroll_locked(&self) -> bool {
         let locks = |node: &WebCore| {
-            matches!(node.style.overflow_x, Overflow::Hidden | Overflow::Clip)
+            matches!(node.style.box_.overflow_x, Overflow::Hidden | Overflow::Clip)
         };
         if locks(&self.root) {
             return true;

@@ -49,8 +49,12 @@ impl ContentImageState {
     pub fn has_pixels(&self) -> bool { self.image_data.is_some() || self.svg_document.is_some() }
 
     pub fn natural_dimensions(&self) -> (f32, f32) {
-        if self.svg_document.is_some() { (self.svg_viewbox_w, self.svg_viewbox_h) }
-        else { (self.image_width as f32, self.image_height as f32) }
+        let (width, height) = if self.svg_document.is_some() { (self.svg_viewbox_w, self.svg_viewbox_h) }
+            else { (self.image_width as f32, self.image_height as f32) };
+        // css-images-4 §5.1: an `image-set()` option's resolution divides
+        // its natural dimensions (a 0.5x image is drawn at twice its size).
+        let resolution = self.descriptor.image.as_ref().map_or(1.0, |image| image.resolution());
+        if resolution == 1.0 { (width, height) } else { (width / resolution, height / resolution) }
     }
 
     pub(crate) fn input_key(&self) -> ContentImageInput {
@@ -125,8 +129,19 @@ impl ContentImageState {
 
 pub(crate) fn checked_content_image(node: &WebCore) -> Option<Arc<CssContentValue>> {
     if node.node_id == 0 || node.generated_content_image || node.counter_symbol_image
-        || node.tag.starts_with("::") || node.tag.starts_with('#') {
+        || node.tag.starts_with('#') {
         return None;
+    }
+    if node.tag.starts_with("::") {
+        // `::before`/`::after` whose content is one gradient are replaced by
+        // it, sized by the pseudo's box (Chrome 154: `display:block;
+        // width:50px;height:20px` paints 50×20). Their content lives in the
+        // template; URL images stay generated children.
+        if !matches!(node.tag.as_str(), "::before" | "::after") { return None; }
+        let [crate::types::GeneratedContentPart::Gradient(source)] = node.style.rare().content_template.as_slice()
+            else { return None; };
+        return crate::css::content_value_for_source(source)
+            .filter(|value| value.image.as_ref().is_some_and(|image| image.gradient));
     }
     crate::css::content_image_value_for_style(&node.style)
 }
@@ -153,7 +168,7 @@ impl RenderedResourceParticipation {
             if node.node_id != 0 { result.duplicate_ids.push(node.node_id); }
             let rendered = ancestors_rendered && node.used_display() != super::Display::None;
             let css_replaced = rendered && node.has_css_replacement_image();
-            if rendered && node.style.visibility {
+            if rendered && node.style.text.visibility {
                 let identity = node as *const WebCore as usize;
                 result.flags.push((identity, if css_replaced { 1 } else { 3 }));
                 #[cfg(test)]
@@ -226,7 +241,7 @@ mod participation_flags_tests {
                 }
                 let rendered = ancestors_rendered && node.used_display() != crate::types::Display::None;
                 let css_replaced = rendered && node.has_css_replacement_image();
-                if rendered && node.style.visibility {
+                if rendered && node.style.text.visibility {
                     let identity = node as *const WebCore as usize;
                     result.rendered.insert(identity); result.work[1] += 1;
                     if !css_replaced { result.native.insert(identity); result.work[1] += 1; }
@@ -259,7 +274,7 @@ mod participation_flags_tests {
                 }
                 let rendered = ancestors_rendered && node.used_display() != crate::types::Display::None;
                 let css_replaced = rendered && node.has_css_replacement_image();
-                if rendered && node.style.visibility {
+                if rendered && node.style.text.visibility {
                     result.flags.push((node as *const WebCore as usize, if css_replaced { 1 } else { 3 }));
                     result.work[1] += 1;
                 }
@@ -319,7 +334,7 @@ mod participation_flags_tests {
                 if dense || index % 37 == 0 { "<img src='memory:article'><video poster='memory:poster'></video>" } else { "" });
             let mut branch = crate::parse_html(&html).root;
             // Parser instances allocate overlapping IDs; assign fresh IDs below.
-            if index % 13 == 0 { Arc::make_mut(&mut branch.style).display = crate::types::Display::None; }
+            if index % 13 == 0 { Arc::make_mut(&mut branch.style).box_.display = crate::types::Display::None; }
             root.children.push(branch);
         }
         fn ids(node: &mut WebCore, next: &mut u32) {
@@ -349,7 +364,7 @@ mod participation_flags_tests {
                 let mut child = WebCore::new("img"); child.node_id = id;
                 root.children.push(child);
             }
-            if hidden { Arc::make_mut(&mut root.style).display = crate::types::Display::None; }
+            if hidden { Arc::make_mut(&mut root.style).box_.display = crate::types::Display::None; }
             assert_exact(&root);
             let sample = RenderedResourceParticipation::collect(&root);
             assert_eq!(sample.duplicate_ids, [8, u32::MAX]);
@@ -385,9 +400,9 @@ mod participation_flags_tests {
         replacement.children.push(WebCore::new("img")); // zero-ID anonymous physical copy
         root.children.push(replacement);
         let mut hidden = WebCore::new("div"); hidden.node_id = 916;
-        Arc::make_mut(&mut hidden.style).visibility = false;
+        Arc::make_mut(&mut hidden.style).text.visibility = false;
         let mut visible_child = WebCore::new("img"); visible_child.node_id = 914;
-        Arc::make_mut(&mut visible_child.style).visibility = true;
+        Arc::make_mut(&mut visible_child.style).text.visibility = true;
         hidden.children.push(visible_child); root.children.push(hidden);
         assert_exact(&root);
         let participation = RenderedResourceParticipation::collect(&root);
@@ -396,7 +411,7 @@ mod participation_flags_tests {
         assert!(participation.contains(replacement, false));
         assert!(!participation.contains(replacement, true));
         assert!(!participation.contains(&replacement.children[0], false));
-        Arc::make_mut(&mut root.children.last_mut().unwrap().style).display = crate::types::Display::None;
+        Arc::make_mut(&mut root.children.last_mut().unwrap().style).box_.display = crate::types::Display::None;
         assert_exact(&root); // fresh decision after topology/style mutation, no retained cache
     }
 
@@ -423,7 +438,7 @@ mod participation_flags_tests {
                     crate::css::apply_property(Arc::make_mut(&mut node.style), "mask-image", "url(memory:first),url(memory:second)");
                 }
                 Target::SvgReference => {
-                    node.svg_document = Some(crate::svg::parse_svg_document("<svg xmlns='http://www.w3.org/2000/svg'><image href='memory:external'/></svg>").unwrap());
+                    node.svg_document = Some(Box::new(crate::svg::parse_svg_document("<svg xmlns='http://www.w3.org/2000/svg'><image href='memory:external'/></svg>").unwrap()));
                 }
                 _ => {}
             }
@@ -439,7 +454,7 @@ mod participation_flags_tests {
         for node in &mut root.children {
             node.resolved_src = "memory:changed".into();
             node.attributes.insert("src", "memory:changed-fallback");
-            Arc::make_mut(&mut node.style).visibility = false;
+            Arc::make_mut(&mut node.style).text.visibility = false;
         }
         assert_exact(&root);
     }
@@ -529,22 +544,49 @@ mod participation_flags_tests {
 }
 
 pub(crate) fn rendered_native_resource_rect(root: &WebCore, id: u32, band: super::Rect) -> Option<super::Rect> {
+    let mut extent = None;
     find_rendered_native_resource(root, id, |node| {
-        let rect = node.layout.border_rect;
-        rect.w > 0.0 && rect.h > 0.0 && rect.x < band.right() && rect.right() > band.x
-            && rect.y < band.bottom() && rect.bottom() > band.y
-    }).map(|node| node.layout.border_rect)
+        let rect = native_resource_paint_rect(root, node);
+        let in_band = rect.w > 0.0 && rect.h > 0.0 && rect.x < band.right() && rect.right() > band.x
+            && rect.y < band.bottom() && rect.bottom() > band.y;
+        extent = in_band.then_some(rect);
+        in_band
+    })?;
+    extent
+}
+
+fn native_resource_paint_rect(root: &WebCore, node: &WebCore) -> super::Rect {
+    let border = node.layout.border_rect;
+    if node.tag != "video" || node.external_video_overlay || node.skips_contents() {
+        return border;
+    }
+    let visible_x = node.style.box_.overflow_x == super::Overflow::Visible;
+    let visible_y = node.style.box_.overflow_y == super::Overflow::Visible;
+    if !visible_x && !visible_y { return border; }
+    let root_font_px = crate::renderer::display_list_builder::root_font_size_px(root);
+    let Some(picture) = crate::video::video_picture_rect(node, root_font_px) else { return border; };
+    let (left, right) = if visible_x {
+        (border.x.min(picture.x), border.right().max(picture.right()))
+    } else {
+        (border.x, border.right())
+    };
+    let (top, bottom) = if visible_y {
+        (border.y.min(picture.y), border.bottom().max(picture.bottom()))
+    } else {
+        (border.y, border.bottom())
+    };
+    super::Rect::new(left, top, right - left, bottom - top)
 }
 
 pub(crate) fn native_resource_is_rendered(root: &WebCore, id: u32) -> bool {
     find_rendered_native_resource(root, id, |_| true).is_some()
 }
 
-fn find_rendered_native_resource(root: &WebCore, id: u32, accepts: impl Fn(&WebCore) -> bool) -> Option<&WebCore> {
+fn find_rendered_native_resource(root: &WebCore, id: u32, mut accepts: impl FnMut(&WebCore) -> bool) -> Option<&WebCore> {
     let mut pending = vec![root];
     while let Some(node) = pending.pop() {
         if node.used_display() == super::Display::None { continue; }
-        if node.node_id == id && node.style.visibility && !node.has_css_replacement_image()
+        if node.node_id == id && node.style.text.visibility && !node.has_css_replacement_image()
             && accepts(node) { return Some(node); }
         pending.extend(node.rendered_children());
     }
@@ -553,13 +595,16 @@ fn find_rendered_native_resource(root: &WebCore, id: u32, accepts: impl Fn(&WebC
 
 pub(crate) fn content_image_result_is_current(node: &WebCore, url: &str, base_url: &str) -> bool {
     let Some(descriptor) = checked_content_image(node) else { return false; };
-    let raw = descriptor.image.as_ref().unwrap().url.as_ref();
-    !raw.is_empty() && node.content_image.as_ref().is_some_and(|state|
+    let image = descriptor.image.as_ref().unwrap();
+    let raw = image.url.as_ref();
+    !raw.is_empty() && !image.gradient && node.content_image.as_ref().is_some_and(|state|
         state.source.as_ref() == url && crate::html::resolve_url(raw, base_url) == url)
 }
 
 pub(crate) fn reconcile_content_image(node: &mut WebCore, base_url: &str) -> bool {
     let descriptor = checked_content_image(node);
+    // A gradient is painted from the descriptor; there is nothing to fetch.
+    let descriptor = descriptor.filter(|descriptor| !descriptor.image.as_ref().unwrap().gradient);
     let changed = if let Some(descriptor) = descriptor {
         let raw = descriptor.image.as_ref().unwrap().url.as_ref();
         let source: Arc<str> = if raw.is_empty() { "".into() } else { crate::html::resolve_url(raw, base_url).into() };
@@ -603,7 +648,7 @@ mod tests {
     fn content_image_lane_source_changes_preserve_native_svg_and_authored_content() {
         let mut node = WebCore::new("svg");
         let native = crate::svg::parse_svg_document("<svg xmlns='http://www.w3.org/2000/svg' width='7' height='9'><rect width='7' height='9'/></svg>").unwrap();
-        node.svg_document = Some(native.clone()); node.resolved_src = "native.svg".into();
+        node.svg_document = Some(Box::new(native.clone())); node.resolved_src = "native.svg".into();
         node.text = "authored".into(); node.children.push(WebCore::new("path"));
         let pixels = Arc::new(vec![255; 8]); node.image_data = Some(pixels.clone());
         content(&mut node, "url(first.svg)");
@@ -618,7 +663,7 @@ mod tests {
         assert_eq!(node.content_image.as_ref().unwrap().status, ContentImageStatus::Pending);
         assert!(!node.content_image.as_ref().unwrap().has_pixels());
         content(&mut node, "normal"); assert!(reconcile_content_image(&mut node, "https://example.test/assets/"));
-        assert!(node.content_image.is_none()); assert_eq!(node.svg_document.as_ref(), Some(&native));
+        assert!(node.content_image.is_none()); assert_eq!(node.svg_document.as_deref(), Some(&native));
         assert!(Arc::ptr_eq(node.image_data.as_ref().unwrap(), &pixels));
         assert_eq!(node.resolved_src, "native.svg"); assert_eq!(node.text, "authored"); assert_eq!(node.children[0].tag, "path");
     }
@@ -710,7 +755,7 @@ mod tests {
             intrinsic_width: 1, intrinsic_height: 1, width: 1, height: 1,
             frames: vec![crate::html::AnimatedImageFrame { pixels: first, duration_ms: 20 },
                 crate::html::AnimatedImageFrame { pixels: second.clone(), duration_ms: 20 }],
-            source_bytes: None, fully_decoded: true, pending_decode: None,
+            source_bytes: None, fully_decoded: true, pending_decode: None, _live: Default::default(),
         }));
         let now = Instant::now();
         node.content_image.as_mut().unwrap().animated_image_last_tick = Some(now);
@@ -733,7 +778,7 @@ mod tests {
         for tag in ["img", "svg", "div"] {
             let mut node = WebCore::new(tag);
             let native = crate::svg::parse_svg_document("<svg xmlns='http://www.w3.org/2000/svg' width='7' height='9'/>").unwrap();
-            node.svg_document = Some(native.clone()); node.resolved_src = "native.svg".into();
+            node.svg_document = Some(Box::new(native.clone())); node.resolved_src = "native.svg".into();
             let now = Instant::now(); let native_start = now - std::time::Duration::from_secs(2);
             node.svg_animation_start_time = Some(native_start);
             node.svg_animation_overrides = vec![(Vec::new(), "fill".into(), "red".into())];
@@ -757,7 +802,7 @@ mod tests {
                 &mut node, now + std::time::Duration::from_millis(750),
                 Some(crate::types::Rect::new(100.0, 100.0, 10.0, 10.0)));
             assert!(running && !visible && damage.is_empty());
-            assert_eq!(node.svg_document.as_ref(), Some(&native));
+            assert_eq!(node.svg_document.as_deref(), Some(&native));
             assert_eq!(node.svg_animation_start_time, Some(native_start));
             assert_eq!(node.svg_animation_overrides, native_overrides);
             assert_eq!(node.resolved_src, "native.svg");

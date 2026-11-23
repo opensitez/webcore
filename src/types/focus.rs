@@ -20,7 +20,8 @@ impl Document {
         // Elements with tabindex=-1 are excluded (focusable by script, not keyboard).
         let mut positive: Vec<(u32, i32)> = Vec::new();
         let mut normal: Vec<u32> = Vec::new();
-        collect_focusable_ordered(&self.root, &mut positive, &mut normal);
+        let viewport = self.viewport_scrolling_boxes();
+        collect_focusable_ordered(&self.root, &viewport, &mut positive, &mut normal);
         positive.sort_by_key(|&(_, idx)| idx);
         let focusable: Vec<u32> = positive
             .into_iter()
@@ -52,6 +53,25 @@ impl Document {
         };
         let new_focus = focusable[next];
         self.set_focus_target(new_focus, true)
+    }
+
+    /// The boxes whose scrolling is the viewport's: the root and a body
+    /// whose overflow propagates to it. They are not scrollable regions.
+    pub(crate) fn viewport_scrolling_boxes(&self) -> Vec<u32> {
+        let mut boxes = vec![self.root.node_id];
+        boxes.extend(Self::viewport_overflow_body(&self.root));
+        if let Some(html) = self.root.effective_children().iter().find(|child| child.tag == "html") {
+            boxes.push(html.node_id);
+        }
+        boxes
+    }
+
+    /// Whether `focus()` can reach `id` as a scrollable region (HTML focusable
+    /// areas; Chrome 130+ accepts any user-scrollable box, with or without
+    /// focusable descendants).
+    pub(crate) fn is_focusable_scroll_region(&self, id: u32) -> bool {
+        !self.viewport_scrolling_boxes().contains(&id)
+            && self.find_webcore(id).is_some_and(super::focus_nodes::is_user_scrollable_region)
     }
 
     /// Focus state/events are immediate; style work is coalesced by the owner.

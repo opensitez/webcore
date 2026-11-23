@@ -26,12 +26,19 @@ pub(crate) struct ScrollSnapContext {
 #[derive(Clone, Copy, PartialEq)]
 enum SnapIntent {
     Absolute,
+    /// A relative programmatic scroll (`scrollBy`, keyboard steps, track
+    /// clicks): css-scroll-snap-1 §6.1 directional snapping prefers snap
+    /// positions past the start in the scroll direction (as Chrome's
+    /// direction strategy does), falling back to the nearest one behind.
+    Directional,
     WheelActive,
     WheelEnd,
 }
 
 #[derive(Clone, Copy)]
 struct SnapPoint {
+    /// The snap area's node.
+    id: u32,
     position: f32,
     area: Rect,
     stop_always: bool,
@@ -128,16 +135,16 @@ pub(crate) fn scroll_box_at(
 
     // Check whether *this* node is scrollable.
     let overflow = node.used_overflow();
-    let can_v = node.style.visibility
+    let can_v = node.style.text.visibility
         && delta_y.abs() > 0.1
         && matches!(overflow.1, Overflow::Scroll | Overflow::Auto)
-        && node.layout.scroll_height > node.layout.content_rect.h;
-    let can_h = node.style.visibility
+        && node.layout.scroll_height > node.scrollport_content_height();
+    let can_h = node.style.text.visibility
         && delta_x.abs() > 0.1
         && matches!(overflow.0, Overflow::Scroll | Overflow::Auto)
         && node.layout.scroll_width > node.scrollport_content_width();
 
-    if node.style.visibility
+    if node.style.text.visibility
         && ((delta_y.abs() > 0.1
             && matches!(overflow.1, Overflow::Scroll | Overflow::Auto))
             || (delta_x.abs() > 0.1
@@ -152,17 +159,17 @@ pub(crate) fn scroll_box_at(
     let before = (node.layout.scroll_left, node.layout.scroll_top);
 
     if can_v {
-        let max_scroll = (node.layout.scroll_height - node.layout.content_rect.h).max(0.0);
+        let (min_scroll, max_scroll) = node.scroll_range_y(node.scrollport_content_height());
         let before = node.layout.scroll_top;
-        node.layout.scroll_top = (node.layout.scroll_top - delta_y).clamp(0.0, max_scroll);
+        node.layout.scroll_top = (node.layout.scroll_top - delta_y).clamp(min_scroll, max_scroll);
         if (node.layout.scroll_top - before).abs() > 1e-3 {
             scrolled |= (node.layout.scroll_top - before).abs() > 1e-3;
         }
     }
     if can_h {
-        let max_scroll = (node.layout.scroll_width - node.scrollport_content_width()).max(0.0);
+        let (min_scroll, max_scroll) = node.scroll_range_x(node.scrollport_content_width());
         let before = node.layout.scroll_left;
-        node.layout.scroll_left = (node.layout.scroll_left - delta_x).clamp(0.0, max_scroll);
+        node.layout.scroll_left = (node.layout.scroll_left - delta_x).clamp(min_scroll, max_scroll);
         if (node.layout.scroll_left - before).abs() > 1e-3 {
             scrolled |= (node.layout.scroll_left - before).abs() > 1e-3;
         }
@@ -170,9 +177,9 @@ pub(crate) fn scroll_box_at(
 
     if scrolled {
         let current = (node.layout.scroll_left, node.layout.scroll_top);
-        let snapped = user_scroll_snap_position(node, before, current, node.layout.padding_rect,
-            (node.layout.scroll_width - node.scrollport_content_width()).max(0.0),
-            (node.layout.scroll_height - node.layout.content_rect.h).max(0.0), context, false);
+        let snapped = user_scroll_snap_position(node, before, current, node.scrollport_rect(),
+            node.scroll_range_x(node.scrollport_content_width()),
+            node.scroll_range_y(node.scrollport_content_height()), context, false);
         node.layout.scroll_left = snapped.0;
         node.layout.scroll_top = snapped.1;
         return WheelScrollResult::Scrolled(node.node_id, before);
@@ -182,14 +189,14 @@ pub(crate) fn scroll_box_at(
     // scroll (already at boundary), check whether it should swallow the event anyway.
     let is_v_container = matches!(overflow.1, Overflow::Scroll | Overflow::Auto);
     let is_h_container = matches!(overflow.0, Overflow::Scroll | Overflow::Auto);
-    if node.style.visibility
+    if node.style.text.visibility
         && delta_y.abs() > 0.1
         && is_v_container
         && node.style.overscroll_behavior_y != OverscrollBehavior::Auto
     {
         return WheelScrollResult::Blocked; // Contain/None: don't chain to parent.
     }
-    if node.style.visibility
+    if node.style.text.visibility
         && delta_x.abs() > 0.1
         && is_h_container
         && node.style.overscroll_behavior_x != OverscrollBehavior::Auto
@@ -212,17 +219,47 @@ pub(crate) fn snapped_scroll_y(
     current: f32,
     context: ScrollSnapContext,
 ) -> f32 {
-    let max_scroll = (node.layout.scroll_height - node.layout.content_rect.h).max(0.0);
+    let range = node.scroll_range_y(node.scrollport_content_height());
     snapped_scroll_y_in_port(
         node,
         before,
         current,
-        node.layout.padding_rect,
-        max_scroll,
+        node.scrollport_rect(),
+        range,
         node.layout.scroll_left,
         context,
-        SnapIntent::Absolute,
+        programmatic_intent(before, current),
     )
+}
+
+/// css-scroll-snap-1 §6.2 re-snapping after layout. Each axis snaps with
+/// the other's new offset; when neither axis finds an area visible at the
+/// other's current offset (a target off-screen on both axes, WPT
+/// `scroll-snap-initial-layout-000`), the x position is chosen without the
+/// cross-axis check and kept only if both axes then agree on it.
+pub(crate) fn resnapped_scroll_position(node: &WebCore, context: ScrollSnapContext) -> (f32, f32) {
+    let (x, y) = (node.layout.scroll_left, node.layout.scroll_top);
+    let (min_x, max_x) = node.scroll_range_x(node.scrollport_content_width());
+    let (min_y, max_y) = node.scroll_range_y(node.scrollport_content_height());
+    let overflow = node.used_overflow();
+    let (scroll_x, scroll_y) = (overflow.0.allows_programmatic_scroll(), overflow.1.allows_programmatic_scroll());
+    let port = node.scrollport_rect();
+    let snap_x = |cross: f32| snapped_scroll_x_in_port(node, x, x, port, (min_x, max_x), cross, context,
+        SnapIntent::Absolute).clamp(min_x, max_x);
+    let snap_y = |cross: f32| snapped_scroll_y_in_port(node, y, y, port, (min_y, max_y), cross, context,
+        SnapIntent::Absolute).clamp(min_y, max_y);
+    let new_x = if scroll_x { snap_x(y) } else { x };
+    let new_y = if scroll_y { snap_y(new_x) } else { y };
+    let writing_mode = node.style.text.writing_mode;
+    let both = node.style.scroll_snap_type.snaps_x(writing_mode) && node.style.scroll_snap_type.snaps_y(writing_mode);
+    if both && scroll_x && scroll_y && new_x == x && new_y == y {
+        let relaxed_x = snap_x(f32::NAN);
+        let joint_y = snap_y(relaxed_x);
+        if snap_x(joint_y) == relaxed_x {
+            return (relaxed_x, joint_y);
+        }
+    }
+    (new_x, new_y)
 }
 
 pub(crate) fn snapped_viewport_scroll_y(
@@ -240,10 +277,10 @@ pub(crate) fn snapped_viewport_scroll_y(
         before,
         current,
         scrollport,
-        max_scroll,
+        (0.0, max_scroll),
         cross_offset,
         context,
-        SnapIntent::Absolute,
+        programmatic_intent(before, current),
     )
 }
 
@@ -252,24 +289,25 @@ fn snapped_scroll_y_in_port(
     before: f32,
     current: f32,
     scrollport: Rect,
-    max_scroll: f32,
+    (min_scroll, max_scroll): (f32, f32),
     cross_offset: f32,
     context: ScrollSnapContext,
     intent: SnapIntent,
 ) -> f32 {
-    if !node.style.scroll_snap_type.snaps_y(node.style.writing_mode) {
+    if !node.style.scroll_snap_type.snaps_y(node.style.text.writing_mode) {
         return current;
     }
     let snapport = snapport_rect(node, scrollport, context);
     let mut selection = SnapSelection::new(before, current);
     for_each_snap_point(node, scrollport, snapport, context, false, |point| {
-        let target = point.position.clamp(0.0, max_scroll);
-        let visible = overlaps(
+        let target = point.position.clamp(min_scroll, max_scroll);
+        // A NaN cross offset skips the cross-axis check (`resnap_after_layout`).
+        let visible = (cross_offset.is_nan() || overlaps(
             point.area.x - cross_offset,
             point.area.right() - cross_offset,
             snapport.x,
             snapport.right(),
-        ) && overlaps(
+        )) && overlaps(
             point.area.y - target,
             point.area.bottom() - target,
             snapport.y,
@@ -280,11 +318,37 @@ fn snapped_scroll_y_in_port(
                 && point.area.y - current <= snapport.y
                 && point.area.bottom() - current >= snapport.bottom();
             selection.consider_for_intent(point, intent);
+            if point.area.h > snapport.h {
+                consider_covering_position(&mut selection, point,
+                    (point.area.y - snapport.y, point.area.bottom() - snapport.bottom()),
+                    current, (min_scroll, max_scroll), intent);
+            }
         }
     });
-    if selection.nearest.is_none() { return current; }
+    if !selection.has_candidate() { return current; }
     selection.finish_for_intent(snapport.h, node.style.scroll_snap_type.mandatory, intent)
-    .clamp(0.0, max_scroll)
+    .clamp(min_scroll, max_scroll)
+}
+
+/// css-scroll-snap-1 §6.3: an area larger than the snapport also makes
+/// every position where it covers the snapport valid. From outside that
+/// range the nearest such position is a candidate (WPT
+/// `scroll-snap-writing-mode-000`: an oversized area aligned by its own
+/// writing mode settles at its near edge, as in Chrome 155); inside it the
+/// `covers_snapport` panning rule applies.
+fn consider_covering_position(selection: &mut SnapSelection, point: SnapPoint, (low, high): (f32, f32),
+    current: f32, (min_scroll, max_scroll): (f32, f32), intent: SnapIntent)
+{
+    if !(low <= high) { return; }
+    let covering = current.clamp(low, high);
+    if covering != current {
+        selection.consider_for_intent(SnapPoint { position: covering.clamp(min_scroll, max_scroll), ..point }, intent);
+    }
+}
+
+/// Programmatic snapping: a request that moved from `before` is directional.
+fn programmatic_intent(before: f32, current: f32) -> SnapIntent {
+    if before == current { SnapIntent::Absolute } else { SnapIntent::Directional }
 }
 
 /// Snap the horizontal scroll position of `node`.
@@ -298,16 +362,16 @@ pub(crate) fn snapped_scroll_x(
     current: f32,
     context: ScrollSnapContext,
 ) -> f32 {
-    let max_scroll = (node.layout.scroll_width - node.scrollport_content_width()).max(0.0);
+    let range = node.scroll_range_x(node.scrollport_content_width());
     snapped_scroll_x_in_port(
         node,
         before,
         current,
-        node.layout.padding_rect,
-        max_scroll,
+        node.scrollport_rect(),
+        range,
         node.layout.scroll_top,
         context,
-        SnapIntent::Absolute,
+        programmatic_intent(before, current),
     )
 }
 
@@ -315,21 +379,20 @@ pub(crate) fn snapped_viewport_scroll_x(
     root: &WebCore,
     before: f32,
     current: f32,
-    document_width: f32,
+    range: (f32, f32),
     cross_offset: f32,
     context: ScrollSnapContext,
 ) -> f32 {
     let scrollport = Rect::new(0.0, 0.0, context.viewport_w, context.viewport_h);
-    let max_scroll = (document_width - context.viewport_w).max(0.0);
     snapped_scroll_x_in_port(
         root,
         before,
         current,
         scrollport,
-        max_scroll,
+        range,
         cross_offset,
         context,
-        SnapIntent::Absolute,
+        programmatic_intent(before, current),
     )
 }
 
@@ -338,39 +401,44 @@ fn snapped_scroll_x_in_port(
     before: f32,
     current: f32,
     scrollport: Rect,
-    max_scroll: f32,
+    (min_scroll, max_scroll): (f32, f32),
     cross_offset: f32,
     context: ScrollSnapContext,
     intent: SnapIntent,
 ) -> f32 {
-    if !node.style.scroll_snap_type.snaps_x(node.style.writing_mode) {
+    if !node.style.scroll_snap_type.snaps_x(node.style.text.writing_mode) {
         return current;
     }
     let snapport = snapport_rect(node, scrollport, context);
     let mut selection = SnapSelection::new(before, current);
     for_each_snap_point(node, scrollport, snapport, context, true, |point| {
-        let target = point.position.clamp(0.0, max_scroll);
+        let target = point.position.clamp(min_scroll, max_scroll);
         let visible = overlaps(
             point.area.x - target,
             point.area.right() - target,
             snapport.x,
             snapport.right(),
-        ) && overlaps(
+        ) && (cross_offset.is_nan() || overlaps(
             point.area.y - cross_offset,
             point.area.bottom() - cross_offset,
             snapport.y,
             snapport.bottom(),
-        );
+        ));
         if visible {
             selection.covers_snapport |= point.area.w > snapport.w
                 && point.area.x - current <= snapport.x
                 && point.area.right() - current >= snapport.right();
             selection.consider_for_intent(point, intent);
+            if point.area.w > snapport.w {
+                consider_covering_position(&mut selection, point,
+                    (point.area.x - snapport.x, point.area.right() - snapport.right()),
+                    current, (min_scroll, max_scroll), intent);
+            }
         }
     });
-    if selection.nearest.is_none() { return current; }
+    if !selection.has_candidate() { return current; }
     selection.finish_for_intent(snapport.w, node.style.scroll_snap_type.mandatory, intent)
-    .clamp(0.0, max_scroll)
+    .clamp(min_scroll, max_scroll)
 }
 
 pub(crate) fn user_scroll_snap_position(
@@ -378,17 +446,17 @@ pub(crate) fn user_scroll_snap_position(
     before: (f32, f32),
     current: (f32, f32),
     port: Rect,
-    max_x: f32,
-    max_y: f32,
+    range_x: (f32, f32),
+    range_y: (f32, f32),
     context: ScrollSnapContext,
     settled: bool,
 ) -> (f32, f32) {
     let intent = if settled { SnapIntent::WheelEnd } else { SnapIntent::WheelActive };
     let x = if before.0 == current.0 { current.0 } else {
-        snapped_scroll_x_in_port(node, before.0, current.0, port, max_x, current.1, context, intent)
+        snapped_scroll_x_in_port(node, before.0, current.0, port, range_x, current.1, context, intent)
     };
     let y = if before.1 == current.1 { current.1 } else {
-        snapped_scroll_y_in_port(node, before.1, current.1, port, max_y, x, context, intent)
+        snapped_scroll_y_in_port(node, before.1, current.1, port, range_y, x, context, intent)
     };
     (x, y)
 }
@@ -439,15 +507,56 @@ fn for_each_snap_area(
             inherited
         };
         visit(child, transform);
-        let scrolls_x = child.layout.scroll_width > child.scrollport_content_width();
-        let scrolls_y = child.layout.scroll_height > child.layout.content_rect.h;
-        let overflow = child.used_overflow();
-        let owns_scrollport = matches!(overflow.0, Overflow::Scroll | Overflow::Hidden)
-            || matches!(overflow.1, Overflow::Scroll | Overflow::Hidden)
-            || overflow.0 == Overflow::Auto && scrolls_x
-            || overflow.1 == Overflow::Auto && scrolls_y;
-        if !owns_scrollport {
+        if !owns_snap_scrollport(child) {
             pending.extend(child.children.iter().map(|child| (child, transform)));
+        }
+    }
+}
+
+/// Whether `node`'s descendants snap in its own scrollport rather than in
+/// an ancestor's.
+pub(crate) fn owns_snap_scrollport(node: &WebCore) -> bool {
+    let scrolls_x = node.layout.scroll_width > node.scrollport_content_width();
+    let scrolls_y = node.layout.scroll_height > node.scrollport_content_height();
+    let overflow = node.used_overflow();
+    matches!(overflow.0, Overflow::Scroll | Overflow::Hidden)
+        || matches!(overflow.1, Overflow::Scroll | Overflow::Hidden)
+        || overflow.0 == Overflow::Auto && scrolls_x
+        || overflow.1 == Overflow::Auto && scrolls_y
+}
+
+/// css-conditional-5 `snapped`: per snapping axis of `owner`, the snap area
+/// whose snap position the current offset rests on (the nearest unclamped
+/// position wins when several clamp to the same offset), recorded into
+/// `out` as `SNAP_X`/`SNAP_Y` bits.
+pub(crate) fn current_snap_targets(
+    owner: &WebCore,
+    scrollport: Rect,
+    offset: (f32, f32),
+    range_x: (f32, f32),
+    range_y: (f32, f32),
+    context: ScrollSnapContext,
+    out: &mut HashMap<u32, u8>,
+) {
+    use crate::css::scroll_state::{SNAP_X, SNAP_Y};
+    let mode = owner.style.text.writing_mode;
+    let snap = owner.style.scroll_snap_type;
+    let snapport = snapport_rect(owner, scrollport, context);
+    for (horizontal, bit) in [(true, SNAP_X), (false, SNAP_Y)] {
+        if !(if horizontal { snap.snaps_x(mode) } else { snap.snaps_y(mode) }) { continue; }
+        let ((min, max), current) = if horizontal { (range_x, offset.0) } else { (range_y, offset.1) };
+        let mut best: Option<(f32, u32)> = None;
+        for_each_snap_point(owner, scrollport, snapport, context, horizontal, |point| {
+            if !point.position.is_finite() || (point.position.clamp(min, max) - current).abs() > 0.5 { return; }
+            let visible = overlaps(point.area.x - offset.0, point.area.right() - offset.0, snapport.x, snapport.right())
+                && overlaps(point.area.y - offset.1, point.area.bottom() - offset.1, snapport.y, snapport.bottom());
+            let distance = (point.position - current).abs();
+            if visible && best.is_none_or(|(nearest, _)| distance < nearest) {
+                best = Some((distance, point.id));
+            }
+        });
+        if let Some((_, id)) = best {
+            *out.entry(id).or_insert(0) |= bit;
         }
     }
 }
@@ -459,7 +568,7 @@ fn snap_align_for_axis(
     snap_area_size: f32,
     snapport_size: f32,
 ) -> ScrollSnapAlignValue {
-    let container_vertical = !matches!(container.writing_mode, WritingMode::HorizontalTB);
+    let container_vertical = !matches!(container.text.writing_mode, WritingMode::HorizontalTB);
     let align = if horizontal == container_vertical {
         child.scroll_snap_align.block()
     } else {
@@ -471,14 +580,14 @@ fn snap_align_for_axis(
         container
     };
     let start_is_high = if horizontal {
-        match reference.writing_mode {
-            WritingMode::HorizontalTB => reference.direction == Direction::RTL,
+        match reference.text.writing_mode {
+            WritingMode::HorizontalTB => reference.text.direction == Direction::RTL,
             WritingMode::VerticalRL | WritingMode::SidewaysRL => true,
             WritingMode::VerticalLR | WritingMode::SidewaysLR => false,
         }
     } else {
-        !matches!(reference.writing_mode, WritingMode::HorizontalTB)
-            && reference.direction == Direction::RTL
+        !matches!(reference.text.writing_mode, WritingMode::HorizontalTB)
+            && reference.text.direction == Direction::RTL
     };
     if start_is_high {
         match align {
@@ -553,6 +662,7 @@ fn for_each_snap_point(
             ScrollSnapAlignValue::None => return,
         };
         visit(SnapPoint {
+            id: child.node_id,
             position,
             area,
             stop_always: child.style.scroll_snap_stop.eq_ignore_ascii_case("always"),
@@ -585,12 +695,14 @@ struct SnapSelection {
     previous: Option<f32>,
     subsequent: Option<f32>,
     covers_snapport: bool,
+    /// Directional intent: the nearest position at or behind the start.
+    behind: Option<f32>,
 }
 
 impl SnapSelection {
     fn new(before: f32, current: f32) -> Self {
         Self { before, current, nearest: None, first_trap: None,
-            previous: None, subsequent: None, covers_snapport: false }
+            previous: None, subsequent: None, covers_snapport: false, behind: None }
     }
 
     fn consider(&mut self, point: SnapPoint) {
@@ -617,7 +729,24 @@ impl SnapSelection {
             if point.position.is_finite() { self.record_neighbor(point.position); }
             return;
         }
+        if intent == SnapIntent::Directional
+            && ((self.current > self.before && point.position <= self.before + 0.5)
+                || (self.current < self.before && point.position >= self.before - 0.5))
+        {
+            let position = point.position;
+            if position.is_finite() {
+                self.record_neighbor(position);
+                if self.behind.is_none_or(|behind| (position - self.current).abs() < (behind - self.current).abs()) {
+                    self.behind = Some(position);
+                }
+            }
+            return;
+        }
         self.consider(point);
+    }
+
+    fn has_candidate(&self) -> bool {
+        self.nearest.is_some() || self.behind.is_some()
     }
 
     fn record_neighbor(&mut self, position: f32) {
@@ -633,7 +762,9 @@ impl SnapSelection {
         if intent == SnapIntent::WheelActive {
             return self.first_trap.unwrap_or(self.current);
         }
-        self.finish(viewport_size, mandatory)
+        let mut selection = self;
+        if selection.nearest.is_none() { selection.nearest = selection.behind; }
+        selection.finish(viewport_size, mandatory)
     }
 
     fn finish(self, viewport_size: f32, mandatory: bool) -> f32 {
@@ -665,9 +796,30 @@ mod tests {
         ] {
             let mut selection = SnapSelection::new(before, current);
             for (position, stop_always) in candidates {
-                selection.consider(SnapPoint { position, stop_always, area: Rect::default() });
+                selection.consider(SnapPoint { id: 0, position, stop_always, area: Rect::default() });
             }
             assert_eq!(selection.finish(100.0, mandatory), expected);
+        }
+    }
+
+    #[test]
+    fn directional_selection_prefers_positions_past_the_start() {
+        for (before, current, candidates, expected) in [
+            (-150.0, -190.0, vec![0.0, -150.0, -300.0], -300.0),
+            (150.0, 190.0, vec![0.0, 150.0, 300.0], 300.0),
+            (0.0, 100.0, vec![0.0, 150.0], 150.0),
+            // Nothing ahead: fall back to the nearest behind.
+            (300.0, 340.0, vec![0.0, 150.0, 300.0], 300.0),
+        ] {
+            let mut selection = SnapSelection::new(before, current);
+            for position in candidates {
+                selection.consider_for_intent(
+                    SnapPoint { id: 0, position, stop_always: false, area: Rect::default() },
+                    SnapIntent::Directional,
+                );
+            }
+            assert!(selection.has_candidate());
+            assert_eq!(selection.finish_for_intent(100.0, true, SnapIntent::Directional), expected);
         }
     }
 
@@ -680,14 +832,14 @@ mod tests {
         };
         let port = Rect::new(0.0, 0.0, 200.0, 100.0);
         let mut container = WebCore::new("div");
-        std::sync::Arc::make_mut(&mut container.style).display = Display::Block;
+        std::sync::Arc::make_mut(&mut container.style).box_.display = Display::Block;
         crate::css::apply_property(
             std::sync::Arc::make_mut(&mut container.style),
             "transform",
             "translateY(500px)",
         );
         let mut wrapper = WebCore::new("div");
-        std::sync::Arc::make_mut(&mut wrapper.style).display = Display::Block;
+        std::sync::Arc::make_mut(&mut wrapper.style).box_.display = Display::Block;
         wrapper.layout.border_rect = Rect::new(20.0, 30.0, 80.0, 40.0);
         crate::css::apply_property(
             std::sync::Arc::make_mut(&mut wrapper.style),
@@ -695,7 +847,7 @@ mod tests {
             "rotate(45deg)",
         );
         let mut target = WebCore::new("div");
-        std::sync::Arc::make_mut(&mut target.style).display = Display::Block;
+        std::sync::Arc::make_mut(&mut target.style).box_.display = Display::Block;
         target.layout.border_rect = wrapper.layout.border_rect;
         for (property, value) in [
             ("transform", "rotate(-45deg)"),
@@ -745,8 +897,8 @@ mod tests {
         // Non-replaced inlines do not establish transform boxes, even when a
         // transform is declared. Direct nodes have no UA stylesheet applied.
         let wrapper = &mut container.children[0];
-        std::sync::Arc::make_mut(&mut wrapper.style).display = Display::Inline;
-        std::sync::Arc::make_mut(&mut wrapper.children[0].style).display = Display::Inline;
+        std::sync::Arc::make_mut(&mut wrapper.style).box_.display = Display::Inline;
+        std::sync::Arc::make_mut(&mut wrapper.children[0].style).box_.display = Display::Inline;
         let points = collect_snap_points_y(&container, port, port, context);
         assert!((points[0].area.y - 97.0).abs() < 0.01);
         assert!((points[0].area.h - 50.0).abs() < 0.01);
@@ -774,7 +926,7 @@ mod tests {
     #[test]
     fn rtl_inline_start_and_end_reverse_horizontal_alignment() {
         let mut container = ComputedStyle::default();
-        container.direction = Direction::RTL;
+        container.text.direction = Direction::RTL;
         let mut child = ComputedStyle::default();
         child.scroll_snap_align =
             ScrollSnapAlign::two(ScrollSnapAlignValue::None, ScrollSnapAlignValue::Start);
@@ -794,7 +946,7 @@ mod tests {
     fn oversized_snap_area_uses_its_own_direction() {
         let container = ComputedStyle::default();
         let mut child = ComputedStyle::default();
-        child.direction = Direction::RTL;
+        child.text.direction = Direction::RTL;
         child.scroll_snap_align = ScrollSnapAlign::Start;
         assert_eq!(
             snap_align_for_axis(&container, &child, true, 101.0, 100.0),
@@ -809,8 +961,8 @@ mod tests {
     #[test]
     fn vertical_writing_mode_uses_block_direction_for_x_and_inline_direction_for_y() {
         let mut container = ComputedStyle::default();
-        container.writing_mode = WritingMode::VerticalRL;
-        container.direction = Direction::RTL;
+        container.text.writing_mode = WritingMode::VerticalRL;
+        container.text.direction = Direction::RTL;
         let mut child = ComputedStyle::default();
         child.scroll_snap_align =
             ScrollSnapAlign::two(ScrollSnapAlignValue::Start, ScrollSnapAlignValue::End);
