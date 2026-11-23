@@ -142,6 +142,8 @@ thread_local! {
     static NAME_TABLE_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     #[cfg(test)]
     static NAME_CACHE_WORK: RefCell<[usize; 3]> = const { RefCell::new([0; 3]) };
+    #[cfg(test)]
+    static NAME_RECORD_WORK: std::cell::Cell<[usize; 2]> = const { std::cell::Cell::new([0; 2]) };
 }
 
 fn full_name(bytes: &[u8], index: u32) -> Option<String> {
@@ -150,14 +152,20 @@ fn full_name(bytes: &[u8], index: u32) -> Option<String> {
     let mut first = None;
     for record in names.name_record() {
         if record.name_id() != NameId::FULL_NAME { continue; }
+        let preferred = (record.platform_id() == 3 && record.language_id() == 0x0409)
+            || (record.platform_id() == 1 && record.language_id() == 0);
+        // Later fallback localizations cannot replace the first usable one.
+        if first.is_some() && !preferred { continue; }
+        #[cfg(test)]
+        NAME_RECORD_WORK.with(|work| { let mut counts = work.get(); counts[0] += 1; work.set(counts); });
         let Ok(value) = record.string(names.string_data()) else { continue; };
+        #[cfg(test)]
+        NAME_RECORD_WORK.with(|work| { let mut counts = work.get(); counts[1] += 1; work.set(counts); });
         let value = value.to_string();
         if value.is_empty() { continue; }
         // CSS Fonts uses US English, or the first localization when absent,
         // independently of the host's current locale.
-        if (record.platform_id() == 3 && record.language_id() == 0x0409)
-            || (record.platform_id() == 1 && record.language_id() == 0)
-        {
+        if preferred {
             return Some(value.to_lowercase());
         }
         if first.is_none() { first = Some(value.to_lowercase()); }
@@ -603,6 +611,62 @@ mod tests {
             (1, 0, "Mac English")]), 0).as_deref(), Some("mac english"));
         assert!(full_name(&[0; 12], 0).is_none());
         assert!(full_name(&name_fixture(&[(3, 0x0409, "Valid")]), 1).is_none());
+    }
+
+    #[test]
+    fn local_full_name_skips_discarded_localizations_with_original_selection() {
+        fn reference(bytes: &[u8]) -> (Option<String>, [usize; 2]) {
+            let font = FontRef::from_index(bytes, 0).unwrap();
+            let names = font.name().unwrap();
+            let mut first = None;
+            let mut work = [0; 2];
+            for record in names.name_record() {
+                if record.name_id() != NameId::FULL_NAME { continue; }
+                work[0] += 1;
+                let Ok(value) = record.string(names.string_data()) else { continue; };
+                work[1] += 1;
+                let value = value.to_string();
+                if value.is_empty() { continue; }
+                if (record.platform_id() == 3 && record.language_id() == 0x0409)
+                    || (record.platform_id() == 1 && record.language_id() == 0)
+                {
+                    return (Some(value.to_lowercase()), work);
+                }
+                if first.is_none() { first = Some(value.to_lowercase()); }
+            }
+            (first, work)
+        }
+        fn check(bytes: &[u8], expected: Option<&str>) -> [usize; 2] {
+            let (old, _) = reference(bytes);
+            NAME_RECORD_WORK.with(|work| work.set([0; 2]));
+            let actual = full_name(bytes, 0);
+            assert_eq!(actual, old);
+            assert_eq!(actual.as_deref(), expected);
+            NAME_RECORD_WORK.with(|work| work.get())
+        }
+        let many = name_fixture(&vec![(3, 0x040c, "Fallback"); 64]);
+        assert_eq!(reference(&many).1, [64, 64]);
+        assert_eq!(check(&many, Some("fallback")), [1, 1]);
+        for (records, expected) in [
+            (vec![(3, 0x040c, "First"), (3, 0x0809, "Second"), (3, 0x0409, "US")], Some("us")),
+            (vec![(3, 0x040c, "First"), (1, 0, "Mac"), (3, 0x0409, "US")], Some("mac")),
+            (vec![(3, 0x040c, "First"), (3, 0x0409, ""), (1, 0, "Mac")], Some("mac")),
+            (vec![(3, 0x040c, ""), (3, 0x0809, "First"), (3, 0x040c, "Second")], Some("first")),
+            (vec![(3, 0x040c, ""), (3, 0x0409, "")], None),
+            (vec![(3, 0x040c, "  MiXeD  ")], Some("  mixed  ")),
+        ] {
+            check(&name_fixture(&records), expected);
+        }
+        // Corrupt a preferred record's string offset, without changing record order.
+        let mut invalid_preferred = name_fixture(&[(3, 0x040c, "First"),
+            (3, 0x0409, "Invalid"), (3, 0x0809, "Discarded"), (1, 0, "Mac")]);
+        let offset = 28 + 6 + 12 + 10;
+        invalid_preferred[offset..offset + 2].copy_from_slice(&u16::MAX.to_be_bytes());
+        check(&invalid_preferred, Some("mac"));
+        let mut invalid_first = name_fixture(&[(3, 0x040c, "Invalid"), (3, 0x0809, "First")]);
+        let offset = 28 + 6 + 10;
+        invalid_first[offset..offset + 2].copy_from_slice(&u16::MAX.to_be_bytes());
+        check(&invalid_first, Some("first"));
     }
 
     #[test]
