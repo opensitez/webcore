@@ -12,12 +12,17 @@ const MAX_ENTRIES: usize = 8192;
 pub(super) enum IntrinsicKind {
     Minimum,
     Maximum,
+    #[cfg(test)]
+    ContentHeight,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(super) enum PairedKind {
     Grid,
-    Inline,
+    /// An inline formatting context's (or flow's) content measured for
+    /// one kind: atomic, float and block contributions are of that kind.
+    InlineMinimum,
+    InlineMaximum,
 }
 
 /// Paired queries use the same input key without a scalar contribution kind.
@@ -181,7 +186,7 @@ impl IntrinsicMeasurementMemo {
             return self.collect_eligible_reference(engine, root);
         }
         let excluded = |node: &WebCore| {
-            node.style.subgrid_columns || node.style.subgrid_rows
+            node.style.layout.subgrid_columns || node.style.layout.subgrid_rows
                 || engine.component_registry.get_component(&node.tag).is_some()
                 || engine.component_registry.map.contains_key(&node.tag)
         };
@@ -230,7 +235,7 @@ impl IntrinsicMeasurementMemo {
                 continue;
             }
             self.admission_nodes.set(self.admission_nodes.get() + 1);
-            if !node.style.subgrid_columns && !node.style.subgrid_rows
+            if !node.style.layout.subgrid_columns && !node.style.layout.subgrid_rows
                 && engine.component_registry.get_component(&node.tag).is_none()
                 && !engine.component_registry.map.contains_key(&node.tag)
                 && children.into_iter().all(|child| {
@@ -356,6 +361,249 @@ impl IntrinsicMeasurementMemo {
     }
 }
 
+/// Min-/max-content widths reused for one document layout pass.
+///
+/// `IntrinsicMeasurementMemo` above lives only while one query holds its root
+/// immutably (the borrow proves the subtree cannot change), and the query
+/// ends before the box's mutable layout. So every float, inline-block, table
+/// cell or grid item that measures its subtree during its own layout started
+/// from nothing: level k recomputed every level below it, O(depth^2)
+/// computations (59k at 140 nested floats).
+///
+/// This layer keeps the scalars for the whole `layout_geometry` pass, keyed by
+/// `node_id` (addresses are not stable across the pass: probes clone and drop
+/// subtrees) plus every input `IntrinsicKey` carries: both fonts, the
+/// percentage width basis, the containing and forced (stretched) content
+/// heights, the viewport and scale, the query-container sizes and
+/// `honor_width`, per min/max kind. The rest of a width's inputs is the
+/// subtree's style and content, which a pass changes only as follows.
+/// - Temporary style overrides (flex items' display and margins, grid items'
+///   forced sizes, a grid's expanded tracks, `automatic_block_size`'s
+///   heights, position-try candidates, measuring copies with forced widths):
+///   the box doing the override measures itself or the overridden children,
+///   never an ancestor. So an entry records the style `Arc`s of the node and
+///   its children and answers only while they are the same allocations. The
+///   entry's own references make any `Arc::make_mut` on those styles copy, so
+///   an override (or a field-by-field restore) always shows as a new
+///   pointer, and a pointer restore returns the original one. Anonymous
+///   wrappers rebuilt mid-pass change the children and miss as well.
+/// - Permanent changes after an ancestor measured the box: `empty-cells:
+///   hide` drops an empty cell's borders after the table measured it (that
+///   cell and its ancestors are not admitted), and container-query
+///   resolution restyles a whole subtree (`invalidate` drops everything).
+/// - Vertical writing modes transpose styles deeper than one level and
+///   measure copies. The layer excludes vertical subtrees and their ancestors,
+///   and does not answer during a vertical logical-axis pass.
+/// - Hidden inputs that are not in the key (spanner skipping, a grid's
+///   percentage repeat basis, a used-border override): the engine does not
+///   consult the layer while one is set (`LayoutEngine::intrinsic_pass_key`).
+/// - A computation cut short by the depth limit is never stored.
+/// The layer is dropped at the end of the pass and nothing survives into the
+/// next one, so it needs no dirty-bit bookkeeping (node ids are reused after
+/// removal). LayoutBox and WebCore are unchanged.
+#[derive(Default)]
+pub(super) struct IntrinsicPassMemo {
+    state: RefCell<Option<PassState>>,
+}
+
+struct PassEntry {
+    value: f32,
+    /// The node's style, then its light and shadow children's.
+    styles: Box<[std::sync::Arc<crate::types::ComputedStyle>]>,
+}
+
+struct PassState {
+    eligible: HashSet<u32, super::fast_hash::FastBuildHasher>,
+    scalar: HashMap<(IntrinsicKey, IntrinsicKind), PassEntry, super::fast_hash::FastBuildHasher>,
+}
+
+/// Ends the pass layer when dropped.
+pub(super) struct IntrinsicPassScope<'a>(&'a IntrinsicPassMemo);
+
+impl Drop for IntrinsicPassScope<'_> {
+    fn drop(&mut self) {
+        *self.0.state.borrow_mut() = None;
+        #[cfg(test)]
+        PASS_STATS.with(|stats| { let mut v = stats.get(); v.entries = 0; v.arcs = 0; stats.set(v) });
+    }
+}
+
+fn style_sources(node: &WebCore) -> impl Iterator<Item = &std::sync::Arc<crate::types::ComputedStyle>> {
+    std::iter::once(&node.style).chain(node.children.iter()
+        .chain(node.shadow_root.iter().flat_map(|shadow| shadow.children.iter()))
+        .map(|child| &child.style))
+}
+
+impl IntrinsicPassMemo {
+    pub(super) fn begin_document_pass<'a>(&'a self, engine: &LayoutEngine, root: &WebCore)
+        -> IntrinsicPassScope<'a>
+    {
+        *self.state.borrow_mut() = if pass_disabled() { None } else { Some(Self::admit(engine, root)) };
+        IntrinsicPassScope(self)
+    }
+
+    fn admit(engine: &LayoutEngine, root: &WebCore) -> PassState {
+        use crate::types::{Display, WritingMode};
+        // Excludes the node and every ancestor (their widths read it).
+        let excluded = |node: &WebCore| {
+            node.style.layout.subgrid_columns || node.style.layout.subgrid_rows
+                || engine.component_registry.get_component(&node.tag).is_some()
+                || engine.component_registry.map.contains_key(&node.tag)
+                || (node.style.text.empty_cells_hide
+                    && matches!(node.used_display(), Display::TableCell | Display::TableHeaderCell))
+        };
+        let mut eligible = HashSet::default();
+        let mut vertical_ids = HashSet::<_, super::fast_hash::FastBuildHasher>::default();
+        let in_vertical = |node: &WebCore| node.style.text.writing_mode != WritingMode::HorizontalTB;
+        let mut pending = vec![(root, 0usize, excluded(root), in_vertical(root))];
+        while let Some((node, next, _, vertical)) = pending.last_mut() {
+            let node = *node;
+            let child = if *next < node.children.len() {
+                node.children.get(*next)
+            } else {
+                node.shadow_root.as_ref().and_then(|shadow| shadow.children.get(*next - node.children.len()))
+            };
+            if let Some(child) = child {
+                let vertical = *vertical || in_vertical(child);
+                *next += 1;
+                pending.push((child, 0, excluded(child), vertical));
+                continue;
+            }
+            let (node, _, excluded, vertical) = pending.pop().unwrap();
+            if node.node_id != 0 {
+                if vertical {
+                    vertical_ids.insert(node.node_id);
+                } else if !excluded {
+                    eligible.insert(node.node_id);
+                }
+            }
+            if let Some((_, _, parent_excluded, _)) = pending.last_mut() {
+                *parent_excluded |= excluded || vertical;
+            }
+        }
+        // Projected nodes can retain their DOM id in another branch.
+        for id in vertical_ids { eligible.remove(&id); }
+        PassState { eligible, scalar: HashMap::default() }
+    }
+
+    /// Styles under a container changed mid-pass: nothing measured so far holds.
+    pub(crate) fn invalidate(&self) {
+        if let Some(state) = self.state.borrow_mut().as_mut() { state.scalar.clear(); }
+    }
+
+    /// Whether `node_id` may be looked up or stored now.
+    #[inline]
+    pub(super) fn admits(&self, node_id: u32) -> bool {
+        node_id != 0 && !pass_disabled()
+            && self.state.borrow().as_ref().is_some_and(|state| state.eligible.contains(&node_id))
+    }
+
+    pub(super) fn get(&self, key: IntrinsicKey, kind: IntrinsicKind, node: &WebCore) -> Option<f32> {
+        let state = self.state.borrow();
+        let entry = state.as_ref()?.scalar.get(&(key, kind))?;
+        let mut current = style_sources(node);
+        let same = entry.styles.iter().all(|held| current.next()
+            .is_some_and(|style| std::sync::Arc::ptr_eq(held, style)))
+            && current.next().is_none();
+        #[cfg(test)]
+        PASS_STATS.with(|stats| { let mut v = stats.get(); if same { v.hits += 1 } else { v.stale += 1 }; stats.set(v) });
+        same.then_some(entry.value)
+    }
+
+    pub(super) fn insert(&self, key: IntrinsicKey, kind: IntrinsicKind, node: &WebCore, value: f32) {
+        if !value.is_finite() { return; }
+        if let Some(state) = self.state.borrow_mut().as_mut() {
+            #[cfg(test)]
+            let fresh: usize = style_sources(node).filter(|style| std::sync::Arc::strong_count(style) == 1).count();
+            let styles: Box<[_]> = style_sources(node).cloned().collect();
+            #[cfg(test)]
+            let held = styles.len();
+            let replaced = state.scalar.insert((key, kind), PassEntry { value, styles });
+            #[cfg(test)]
+            PASS_STATS.with(|stats| {
+                let mut v = stats.get();
+                v.entries = state.scalar.len();
+                v.arcs = v.arcs + held - replaced.map_or(0, |old| old.styles.len());
+                v.peak_entries = v.peak_entries.max(v.entries);
+                v.peak_arcs = v.peak_arcs.max(v.arcs);
+                v.newly_shared += fresh;
+                stats.set(v);
+            });
+        }
+    }
+}
+
+impl IntrinsicKey {
+    /// The pass layer's key: the node by id, not by address.
+    pub(super) fn for_pass(mut self, node: &WebCore) -> Self {
+        self.engine = 0;
+        self.node = node.node_id as usize;
+        self
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    static PASS_DISABLED: Cell<bool> = const { Cell::new(false) };
+    static PASS_STATS: Cell<PassStats> = const { Cell::new(PassStats {
+        hits: 0, stale: 0, entries: 0, arcs: 0, peak_entries: 0, peak_arcs: 0, newly_shared: 0 }) };
+}
+
+/// Pass-layer counters on this thread (tests): `stale` lookups found an entry
+/// whose styles had changed; `newly_shared` styles had no other owner when an
+/// entry took a reference (an upper bound on the extra copies a later
+/// `Arc::make_mut` of them makes); peaks of live entries and held `Arc`s.
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct PassStats {
+    pub hits: usize, pub stale: usize, pub entries: usize, pub arcs: usize,
+    pub peak_entries: usize, pub peak_arcs: usize, pub newly_shared: usize,
+}
+
+#[cfg(test)]
+impl PassStats {
+    /// Approximate peak bytes: map slots plus the held `Arc` pointers.
+    pub(crate) fn peak_bytes(&self) -> usize {
+        self.peak_entries * (std::mem::size_of::<((IntrinsicKey, IntrinsicKind), PassEntry)>() + 8)
+            + self.peak_arcs * std::mem::size_of::<usize>()
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn pass_stats() -> PassStats { PASS_STATS.with(Cell::get) }
+#[cfg(test)]
+pub(crate) fn reset_pass_stats() { PASS_STATS.with(|stats| stats.set(PassStats::default())); }
+
+/// Off under `DisableIntrinsicPassMemo`, or for a whole test process with
+/// `WC_INTRINSIC_PASS_MEMO_OFF=1` (before/after probes on one binary).
+#[inline]
+fn pass_disabled() -> bool {
+    #[cfg(test)]
+    {
+        static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        PASS_DISABLED.with(Cell::get)
+            || *OFF.get_or_init(|| std::env::var_os("WC_INTRINSIC_PASS_MEMO_OFF").is_some_and(|v| v == "1"))
+    }
+    #[cfg(not(test))]
+    { false }
+}
+
+/// Test switch: measure every intrinsic size without the pass layer.
+#[cfg(test)]
+pub(crate) struct DisableIntrinsicPassMemo(bool);
+#[cfg(test)]
+impl DisableIntrinsicPassMemo {
+    pub(crate) fn new(disabled: bool) -> Self { Self(PASS_DISABLED.with(|flag| flag.replace(disabled))) }
+}
+#[cfg(test)]
+impl Drop for DisableIntrinsicPassMemo {
+    fn drop(&mut self) { PASS_DISABLED.with(|flag| flag.set(self.0)); }
+}
+
+/// Pass-layer hits on this thread so far.
+#[cfg(test)]
+pub(crate) fn pass_hits() -> usize { PASS_STATS.with(Cell::get).hits }
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -414,7 +662,7 @@ mod tests {
     fn intrinsic_child_box_reuse_rejects_subgrid_admission() {
         let engine = LayoutEngine::new();
         let mut root = WebCore::new("div");
-        std::sync::Arc::make_mut(&mut root.style).subgrid_columns = true;
+        std::sync::Arc::make_mut(&mut root.style).layout.subgrid_columns = true;
         let memo = IntrinsicMeasurementMemo::default();
         let _scope = memo.begin(&engine, &root);
         let base = key(&engine, &root);
@@ -449,10 +697,12 @@ mod tests {
         root.shadow_root = Some(Box::new(crate::types::ShadowRoot {
             children: (0..8).map(|_| WebCore::new("span")).collect(),
             stylesheet: crate::css::Stylesheet::default(),
-            document_stylesheets: Vec::new(), mode: crate::types::ShadowMode::Open,
+            document_stylesheets: Vec::new(), style_scope_roots: Vec::new(), mode: crate::types::ShadowMode::Open,
             node_id: 0, delegates_focus: false,
             slot_assignment: crate::types::SlotAssignment::Named,
             clonable: false, serializable: false, adopted_stylesheets: Vec::new(),
+            slot_own_children: Vec::new(),
+            manual_slots: Vec::new(),
         }));
         let actual = IntrinsicMeasurementMemo::default();
         let reference = IntrinsicMeasurementMemo::default();
@@ -475,15 +725,15 @@ mod tests {
         // Each fresh scope must observe exclusions acquired after the old one.
         // An excluded host must still admit its independent light/shadow siblings.
         root.children[0].children[0].tag = "widget".into();
-        std::sync::Arc::make_mut(&mut root.children[1].style).subgrid_rows = true;
+        std::sync::Arc::make_mut(&mut root.children[1].style).layout.subgrid_rows = true;
         std::sync::Arc::make_mut(
-            &mut root.shadow_root.as_mut().unwrap().children[0].style).subgrid_columns = true;
+            &mut root.shadow_root.as_mut().unwrap().children[0].style).layout.subgrid_columns = true;
         for excluded in [true, false] {
             if !excluded {
                 root.children[0].children[0].tag = "span".into();
-                std::sync::Arc::make_mut(&mut root.children[1].style).subgrid_rows = false;
+                std::sync::Arc::make_mut(&mut root.children[1].style).layout.subgrid_rows = false;
                 std::sync::Arc::make_mut(
-                    &mut root.shadow_root.as_mut().unwrap().children[0].style).subgrid_columns = false;
+                    &mut root.shadow_root.as_mut().unwrap().children[0].style).layout.subgrid_columns = false;
             }
             let _a = actual.begin(&engine, &root);
             let _b = reference.begin(&engine, &root);
@@ -656,7 +906,7 @@ mod tests {
             );
         }
         assert!(memo.state.borrow().is_none());
-        std::sync::Arc::make_mut(&mut root.style).width = CssLength::Px(50.0);
+        std::sync::Arc::make_mut(&mut root.style).box_.width = CssLength::Px(50.0);
         let _next = memo.begin(&engine, &root);
         assert_eq!(
             memo.get_scalar(key(&engine, &root), IntrinsicKind::Minimum),
@@ -742,7 +992,7 @@ mod tests {
         root.children.push(branch);
         root.children.push(WebCore::new("span"));
         let mut subgrid = WebCore::new("div");
-        std::sync::Arc::make_mut(&mut subgrid.style).subgrid_rows = true;
+        std::sync::Arc::make_mut(&mut subgrid.style).layout.subgrid_rows = true;
         root.children.push(subgrid);
         let foreign = WebCore::new("div");
         let memo = IntrinsicMeasurementMemo::default();
@@ -783,17 +1033,17 @@ mod tests {
         let _scope = memo.begin(&engine, &root);
         memo.insert_pair(base, PairedKind::Grid, None);
         assert!(matches!(memo.get_pair(base, PairedKind::Grid), Some(None)));
-        assert!(memo.get_pair(base, PairedKind::Inline).is_none());
+        assert!(memo.get_pair(base, PairedKind::InlineMaximum).is_none());
         memo.insert_pair(
             base,
-            PairedKind::Inline,
+            PairedKind::InlineMaximum,
             Some(IntrinsicSizes {
                 min_content: 1.0,
                 max_content: 4.0,
             }),
         );
         assert_eq!(
-            memo.get_pair(base, PairedKind::Inline)
+            memo.get_pair(base, PairedKind::InlineMaximum)
                 .unwrap()
                 .unwrap()
                 .max_content,
@@ -804,7 +1054,7 @@ mod tests {
         assert!(memo.get_pair(base, PairedKind::Grid).is_none());
         memo.set_disabled(false);
         assert!(memo.get_pair(base, PairedKind::Grid).is_none());
-        assert!(memo.get_pair(base, PairedKind::Inline).is_none());
+        assert!(memo.get_pair(base, PairedKind::InlineMaximum).is_none());
         memo.insert_pair(
             base,
             PairedKind::Grid,
@@ -864,23 +1114,23 @@ mod tests {
         root.attach_shadow(crate::types::ShadowMode::Open, "");
         let shadow = root.shadow_root.as_mut().unwrap();
         let mut excluded = WebCore::new("div");
-        std::sync::Arc::make_mut(&mut excluded.style).subgrid_columns = true;
+        std::sync::Arc::make_mut(&mut excluded.style).layout.subgrid_columns = true;
         shadow.children.push(excluded);
         shadow.children.push(WebCore::new("span"));
         let memo = IntrinsicMeasurementMemo::default();
         let _scope = memo.begin(&engine, &root);
         let shadow = root.shadow_root.as_ref().unwrap();
         for node in [&root, &shadow.children[0]] {
-            memo.insert_pair(key(&engine, node), PairedKind::Inline, None);
+            memo.insert_pair(key(&engine, node), PairedKind::InlineMaximum, None);
             assert!(
-                memo.get_pair(key(&engine, node), PairedKind::Inline)
+                memo.get_pair(key(&engine, node), PairedKind::InlineMaximum)
                     .is_none()
             );
         }
         let sibling = key(&engine, &shadow.children[1]);
-        memo.insert_pair(sibling, PairedKind::Inline, None);
+        memo.insert_pair(sibling, PairedKind::InlineMaximum, None);
         assert!(matches!(
-            memo.get_pair(sibling, PairedKind::Inline),
+            memo.get_pair(sibling, PairedKind::InlineMaximum),
             Some(None)
         ));
     }
@@ -896,7 +1146,7 @@ mod tests {
             .get_scalar(query, IntrinsicKind::Minimum)
             .unwrap_or_else(|| {
                 let _nested = memo.begin(&engine, &root);
-                memo.insert_pair(query, PairedKind::Inline, None);
+                memo.insert_pair(query, PairedKind::InlineMaximum, None);
                 8.0
             });
         memo.insert_scalar(query, IntrinsicKind::Minimum, value);
@@ -912,5 +1162,29 @@ mod tests {
         );
         assert!(memo.get_scalar(query, IntrinsicKind::Maximum).is_none());
         assert!(memo.get_pair(query, PairedKind::Grid).is_none());
+    }
+
+    #[test]
+    fn pass_memo_keeps_independent_horizontal_branches_eligible() {
+        let engine = LayoutEngine::new();
+        let mut root = WebCore::new("div");
+        root.node_id = 1;
+        let mut vertical = WebCore::new("section");
+        vertical.node_id = 2;
+        std::sync::Arc::make_mut(&mut vertical.style).text.writing_mode =
+            crate::types::WritingMode::VerticalRL;
+        let mut orthogonal = WebCore::new("div");
+        orthogonal.node_id = 3;
+        vertical.children.push(orthogonal);
+        let mut horizontal = WebCore::new("section");
+        horizontal.node_id = 4;
+        root.children.extend([vertical, horizontal]);
+
+        let memo = IntrinsicPassMemo::default();
+        let _pass = memo.begin_document_pass(&engine, &root);
+        assert!(!memo.admits(1));
+        assert!(!memo.admits(2));
+        assert!(!memo.admits(3));
+        assert!(memo.admits(4));
     }
 }

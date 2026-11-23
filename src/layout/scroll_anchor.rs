@@ -1,6 +1,54 @@
 use std::sync::Arc;
 
-use crate::types::{ComputedStyle, Display, Document, Overflow, Position, WebCore};
+use crate::types::{ComputedStyle, Display, Document, Overflow, Position, Rect, WebCore};
+
+/// A text node's anchoring box (css-scroll-anchoring-1 §2.1: text nodes are
+/// candidates; Chrome measures a `LayoutText` by its line fragments): the
+/// union of the physical line boxes of `owner` (an inline formatting
+/// context) that hold its text, or `None` when it has none.
+fn text_rect_in_ifc(owner: &WebCore, text_id: u32) -> Option<Rect> {
+    let lines = &owner.layout.line_cache;
+    if lines.is_empty() {
+        return None;
+    }
+    let mut union: Option<Rect> = None;
+    for run in &owner.layout.inline_runs {
+        let mut node = owner;
+        for &index in &run.path {
+            let Some(child) = node.children.get(index) else { break; };
+            node = child;
+        }
+        if node.node_id != text_id || run.length == 0 {
+            continue;
+        }
+        let (start, end) = (run.text_offset, run.text_offset + run.length);
+        for line in lines {
+            let (line_start, line_end) = (line.text_start, line.text_start + line.text_length);
+            if line_start < end && start < line_end {
+                let rect = owner.layout.physical_line_rect(line);
+                union = Some(union.map_or(rect, |union| {
+                    let (right, bottom) = (union.right().max(rect.right()), union.bottom().max(rect.bottom()));
+                    let (x, y) = (union.x.min(rect.x), union.y.min(rect.y));
+                    Rect::new(x, y, right - x, bottom - y)
+                }));
+            }
+        }
+    }
+    union
+}
+
+/// `text_rect_in_ifc` for whichever inline formatting context in `scope`
+/// lays out text node `text_id`.
+fn text_rect_in(scope: &WebCore, text_id: u32) -> Option<Rect> {
+    let mut pending = vec![scope];
+    while let Some(node) = pending.pop() {
+        if let Some(rect) = text_rect_in_ifc(node, text_id) {
+            return Some(rect);
+        }
+        pending.extend(node.children.iter().filter(|child| !child.is_text_node()));
+    }
+    None
+}
 
 fn is_scroll_container(node: &WebCore) -> bool {
     matches!(
@@ -38,20 +86,49 @@ fn optimal_region(
 struct Candidate<'a> {
     node: &'a WebCore,
     parent: Option<usize>,
+    /// The anchoring box: the border box, or a text node's line boxes.
+    rect: Rect,
+    /// The nearest inline formatting context at or above `node`.
+    ifc: Option<&'a WebCore>,
     clip_left: f32,
     clip_right: f32,
     clip_top: f32,
     clip_bottom: f32,
 }
 
-impl Candidate<'_> {
+impl<'a> Candidate<'a> {
+    fn new(node: &'a WebCore, parent: Option<(usize, &Candidate<'a>)>,
+        (clip_left, clip_right, clip_top, clip_bottom): (f32, f32, f32, f32)) -> Self {
+        let inherited = parent.and_then(|(_, parent)| parent.ifc);
+        let ifc = if node.layout.line_cache.is_empty() { inherited } else { Some(node) };
+        // A text node is measured when examined (`measure_text`), so the
+        // siblings after the anchor never are.
+        let rect = if node.is_text_node() { Rect::default() } else { node.layout.border_rect };
+        Self { node, parent: parent.map(|(index, _)| index), rect, ifc,
+            clip_left, clip_right, clip_top, clip_bottom }
+    }
+
+    /// Measure a text node from its inline formatting context's lines.
+    fn measure_text(&mut self) {
+        if self.node.is_text_node() {
+            self.rect = self.ifc.and_then(|owner| text_rect_in_ifc(owner, self.node.node_id))
+                .unwrap_or_default();
+        }
+    }
+
+    /// Whether this candidate can be the anchor itself: an element box or a
+    /// text node with line boxes (anonymous boxes cannot).
+    fn can_anchor(self) -> bool {
+        self.node.node_id != 0 && (!self.node.is_text_node() || self.rect.w > 0.0 || self.rect.h > 0.0)
+    }
+
     fn is_viable(self, exclude_position: bool, ignore_geometry: bool) -> bool {
         let node = self.node;
         if node.used_display() == Display::None
             || node.style.overflow_anchor == "none"
             || (exclude_position
                 && matches!(
-                    node.style.position,
+                    node.style.box_.position,
                     Position::Fixed | Position::Sticky | Position::Absolute
                 ))
             || self.clip_left >= self.clip_right
@@ -65,7 +142,7 @@ impl Candidate<'_> {
         if node.used_display() == Display::Contents {
             return true;
         }
-        let rect = node.layout.border_rect;
+        let rect = self.rect;
         rect.w > 0.0
             && rect.h > 0.0
             && rect.x < self.clip_right
@@ -75,16 +152,27 @@ impl Candidate<'_> {
     }
 
     fn is_fully_visible(self) -> bool {
-        let rect = self.node.layout.border_rect;
+        let rect = self.rect;
         rect.x >= self.clip_left
             && rect.x + rect.w <= self.clip_right
             && rect.y >= self.clip_top
             && rect.y + rect.h <= self.clip_bottom
     }
 
+    /// The clip a nested scroll container gives its children, in their
+    /// own (unscrolled) layout coordinates: the parent clip met with the
+    /// scrollport (its padding box), moved by the scroll offset, since a
+    /// child at layout `y` shows at `y - scroll_top`.
+    fn scroller_child_clip(self) -> (f32, f32, f32, f32) {
+        let port = self.node.layout.padding_rect;
+        let (dx, dy) = (self.node.layout.scroll_left, self.node.layout.scroll_top);
+        (self.clip_left.max(port.x) + dx, self.clip_right.min(port.x + port.w) + dx,
+            self.clip_top.max(port.y) + dy, self.clip_bottom.min(port.y + port.h) + dy)
+    }
+
     fn child_clip(self) -> (f32, f32, f32, f32) {
         let node = self.node;
-        let (left, right) = if node.style.overflow_x == Overflow::Clip {
+        let (left, right) = if node.style.box_.overflow_x == Overflow::Clip {
             (
                 self.clip_left.max(node.layout.content_rect.x),
                 self.clip_right
@@ -93,7 +181,7 @@ impl Candidate<'_> {
         } else {
             (self.clip_left, self.clip_right)
         };
-        let (top, bottom) = if node.style.overflow_y == Overflow::Clip {
+        let (top, bottom) = if node.style.box_.overflow_y == Overflow::Clip {
             (
                 self.clip_top.max(node.layout.content_rect.y),
                 self.clip_bottom
@@ -106,16 +194,59 @@ impl Candidate<'_> {
     }
 }
 
+/// The scroller's block-start edge, whose movement anchoring compensates
+/// (css-scroll-anchoring-1 §2.2: adjustments are on the block axis only).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BlockEdge {
+    Top,
+    Left,
+    Right,
+}
+
+impl BlockEdge {
+    fn of_writing_mode(mode: crate::types::WritingMode) -> Self {
+        use crate::types::WritingMode;
+        match mode {
+            WritingMode::HorizontalTB => Self::Top,
+            WritingMode::VerticalLR | WritingMode::SidewaysLR => Self::Left,
+            WritingMode::VerticalRL | WritingMode::SidewaysRL => Self::Right,
+        }
+    }
+
+    fn of(self, rect: crate::types::Rect) -> f32 {
+        match self {
+            Self::Top => rect.y,
+            Self::Left => rect.x,
+            Self::Right => rect.x + rect.w,
+        }
+    }
+}
+
 pub(super) struct ViewportAnchor {
     node_id: u32,
+    /// The anchor's block-start edge coordinate on the scroller's block axis
+    /// (its top in horizontal writing modes).
     old_y: f32,
+    /// The scroller's offset on that axis.
     old_scroll_y: f32,
+    edge: BlockEdge,
+    /// For a text anchor, the nearest element above it, whose subtree holds
+    /// the inline formatting context that measures it.
+    text_scope: Option<u32>,
+    /// A smooth scroll or wheel snap was moving the scroller at capture. Its
+    /// frame tick inside the layout moves the offset; that motion is not an
+    /// explicit scroll, so the adjustment applies on top of it.
+    in_motion: bool,
     path: Vec<(u32, Arc<ComputedStyle>)>,
 }
 
 impl ViewportAnchor {
     pub(super) fn capture(doc: &Document, viewport_w: f32, viewport_h: f32) -> Option<Self> {
-        if doc.scroll_y <= 0.0
+        // The viewport's block axis follows the principal writing mode: in a
+        // vertical one it is horizontal and anchoring adjusts `scrollX`.
+        let edge = BlockEdge::of_writing_mode(principal_writing_mode(doc));
+        let block_offset = if edge == BlockEdge::Top { doc.scroll_y } else { doc.scroll_x };
+        if block_offset == 0.0
             || viewport_h <= 0.0
             || (doc.viewport_w - viewport_w).abs() > 0.5
             || (doc.viewport_h - viewport_h).abs() > 0.5
@@ -137,14 +268,21 @@ impl ViewportAnchor {
             viewport_w,
             viewport_h,
         );
-        if let Some(focused) = editable_focus(doc) {
-            if let Some(anchor) =
-                Self::capture_priority(&doc.root, focused, left, right, top, bottom, doc.scroll_y)
-            {
-                return Some(anchor);
-            }
+        let anchor = editable_focus(doc)
+            .and_then(|focused| Self::capture_priority(&doc.root, focused, left, right, top, bottom, doc.scroll_y))
+            .or_else(|| Self::capture_in(&doc.root, left, right, top, bottom, true, doc.scroll_y))?;
+        let mut anchor = anchor.with_motion(doc, 0);
+        if edge != BlockEdge::Top {
+            anchor.old_y = edge.of(anchor.current_rect(doc)?);
+            anchor.old_scroll_y = doc.scroll_x;
+            anchor.edge = edge;
         }
-        Self::capture_in(&doc.root, left, right, top, bottom, true, doc.scroll_y)
+        Some(anchor)
+    }
+
+    fn with_motion(mut self, doc: &Document, scroller: u32) -> Self {
+        self.in_motion = doc.smooth_scrolls.iter().any(|motion| motion.element_id == scroller);
+        self
     }
 
     fn capture_priority(
@@ -159,14 +297,7 @@ impl ViewportAnchor {
         if root.node_id == focused {
             return None;
         }
-        let mut candidates = vec![Candidate {
-            node: root,
-            parent: None,
-            clip_left: left,
-            clip_right: right,
-            clip_top: top,
-            clip_bottom: bottom,
-        }];
+        let mut candidates = vec![Candidate::new(root, None, (left, right, top, bottom))];
         let mut pending = vec![0usize];
         while let Some(index) = pending.pop() {
             let candidate = candidates[index];
@@ -196,20 +327,18 @@ impl ViewportAnchor {
                 anchor.path = path;
                 return Some(anchor);
             }
-            if index != 0 && is_scroll_container(node) {
-                continue;
-            }
-            let (clip_left, clip_right, clip_top, clip_bottom) = candidate.child_clip();
+            // css-scroll-anchoring-1 §2.2: a partially visible candidate's
+            // DOM children are examined even when it is a scroll container
+            // itself (WPT `nested-overflow-subtree-layout`), in its scrolled
+            // frame.
+            let clip = if index != 0 && is_scroll_container(node) {
+                candidate.scroller_child_clip()
+            } else {
+                candidate.child_clip()
+            };
             for child in node.children.iter().rev() {
                 let child_index = candidates.len();
-                candidates.push(Candidate {
-                    node: child,
-                    parent: Some(index),
-                    clip_left,
-                    clip_right,
-                    clip_top,
-                    clip_bottom,
-                });
+                candidates.push(Candidate::new(child, Some((index, &candidate)), clip));
                 pending.push(child_index);
             }
         }
@@ -225,55 +354,54 @@ impl ViewportAnchor {
         include_root: bool,
         scroll_y: f32,
     ) -> Option<Self> {
-        let mut candidates = vec![Candidate {
-            node: root,
-            parent: None,
-            clip_left: left,
-            clip_right: right,
-            clip_top: top,
-            clip_bottom: bottom,
-        }];
+        let mut candidates = vec![Candidate::new(root, None, (left, right, top, bottom))];
         let mut pending = vec![(0usize, false)];
         while let Some((index, fallback)) = pending.pop() {
+            if !fallback {
+                candidates[index].measure_text();
+            }
             let candidate = candidates[index];
             let node = candidate.node;
             if fallback {
-                if node.node_id != 0 && !node.is_text_node() {
+                if candidate.can_anchor() {
                     return Some(Self::from_candidate(&candidates, index, scroll_y));
                 }
                 continue;
             }
             // A scrollport's children use scrolled content coordinates. Its own
             // border box need not intersect that viewing region.
-            if !candidate.is_viable(include_root || index != 0, index == 0 && !include_root) {
+            // The viewport's root box need not intersect the viewport either
+            // (a vertical root's inline size can be zero while its content
+            // overflows it).
+            if !candidate.is_viable(include_root || index != 0, index == 0) {
                 continue;
             }
             let contents = node.used_display() == Display::Contents;
             if !contents
                 && candidate.is_fully_visible()
                 && (include_root || index != 0)
-                && node.node_id != 0
-                && !node.is_text_node()
+                && candidate.can_anchor()
             {
                 return Some(Self::from_candidate(&candidates, index, scroll_y));
             }
             if !contents && (include_root || index != 0) {
                 pending.push((index, true));
             }
-            if index != 0 && is_scroll_container(node) {
+            if node.is_text_node() {
                 continue;
             }
-            let (clip_left, clip_right, clip_top, clip_bottom) = candidate.child_clip();
+            // css-scroll-anchoring-1 §2.2: a partially visible candidate's
+            // DOM children are examined even when it is a scroll container
+            // itself (WPT `nested-overflow-subtree-layout`), in its scrolled
+            // frame.
+            let clip = if index != 0 && is_scroll_container(node) {
+                candidate.scroller_child_clip()
+            } else {
+                candidate.child_clip()
+            };
             for child in node.children.iter().rev() {
                 let child_index = candidates.len();
-                candidates.push(Candidate {
-                    node: child,
-                    parent: Some(index),
-                    clip_left,
-                    clip_right,
-                    clip_top,
-                    clip_bottom,
-                });
+                candidates.push(Candidate::new(child, Some((index, &candidate)), clip));
                 pending.push((child_index, false));
             }
         }
@@ -282,6 +410,16 @@ impl ViewportAnchor {
 
     fn from_candidate(candidates: &[Candidate<'_>], index: usize, scroll_y: f32) -> Self {
         let node = candidates[index].node;
+        let text_scope = node.is_text_node().then(|| {
+            let mut parent = candidates[index].parent;
+            while let Some(index) = parent {
+                if candidates[index].node.node_id != 0 {
+                    return Some(candidates[index].node.node_id);
+                }
+                parent = candidates[index].parent;
+            }
+            None
+        }).flatten();
         let mut path = Vec::new();
         let mut current = Some(index);
         while let Some(index) = current {
@@ -290,16 +428,31 @@ impl ViewportAnchor {
             current = candidate.parent;
         }
         path.reverse();
+        // The anchor's position in the selecting scroller's frame: nested
+        // scroll containers between them move it by their scroll offsets.
+        let mut nested_y = 0.0;
+        let mut ancestor = candidates[index].parent;
+        while let Some(ancestor_index) = ancestor.filter(|&ancestor_index| ancestor_index != 0) {
+            let scroller = candidates[ancestor_index].node;
+            if is_scroll_container(scroller) { nested_y += scroller.layout.scroll_top; }
+            ancestor = candidates[ancestor_index].parent;
+        }
         Self {
             node_id: node.node_id,
-            old_y: node.layout.border_rect.y,
+            old_y: candidates[index].rect.y - nested_y,
             old_scroll_y: scroll_y,
+            edge: BlockEdge::Top,
+            text_scope,
+            in_motion: false,
             path,
         }
     }
 
     pub(super) fn adjust(self, doc: &mut Document, viewport_h: f32) {
-        if (doc.scroll_y - self.old_scroll_y).abs() > 0.01
+        if self.edge != BlockEdge::Top {
+            return self.adjust_horizontal(doc);
+        }
+        if ((doc.scroll_y - self.old_scroll_y).abs() > 0.01 && !self.in_motion)
             || doc.scroll_y <= 0.0
             || !self.path_is_valid(doc)
         {
@@ -311,7 +464,30 @@ impl ViewportAnchor {
         let max_scroll = (Document::scroll_height(&doc.root) - viewport_h).max(0.0);
         let next = (doc.scroll_y + delta).clamp(0.0, max_scroll);
         if (next - doc.scroll_y).abs() >= 0.01 {
+            shift_scroll_motion(doc, 0, next - doc.scroll_y);
             doc.scroll_y = next;
+            doc.queue_scroll_event(0);
+        }
+    }
+
+    /// `adjust` for a vertical principal writing mode: the block-start edge
+    /// is the anchor's left (`-lr`) or right (`-rl`) side and `scrollX`
+    /// compensates its movement.
+    fn adjust_horizontal(self, doc: &mut Document) {
+        if ((doc.scroll_x - self.old_scroll_y).abs() > 0.01 && !self.in_motion)
+            || doc.scroll_x == 0.0
+            || !self.path_is_valid(doc)
+        {
+            return;
+        }
+        let Some(delta) = self.movement(doc) else {
+            return;
+        };
+        let bounds = Document::viewport_content_rect(&doc.root, doc.viewport_w, doc.viewport_h);
+        let next = (doc.scroll_x + delta).clamp(bounds.x, (bounds.right() - doc.viewport_w).max(0.0));
+        if (next - doc.scroll_x).abs() >= 0.01 {
+            shift_scroll_motion_x(doc, 0, next - doc.scroll_x);
+            doc.scroll_x = next;
             doc.queue_scroll_event(0);
         }
     }
@@ -335,9 +511,33 @@ impl ViewportAnchor {
         true
     }
 
-    fn movement(&self, doc: &Document) -> Option<f32> {
+    /// The anchor's current anchoring box, in the selecting scroller's
+    /// frame: moved by the current offsets of the scroll containers on the
+    /// path between them (not the scroller itself, nor the anchor).
+    fn current_rect(&self, doc: &Document) -> Option<Rect> {
         let anchor = doc.get_box_by_id(self.node_id)?;
-        let delta = anchor.layout.border_rect.y - self.old_y;
+        let rect = if !anchor.is_text_node() {
+            anchor.layout.border_rect
+        } else {
+            let scope = match self.text_scope {
+                Some(id) => doc.get_box_by_id(id)?,
+                None => &doc.root,
+            };
+            text_rect_in(scope, self.node_id)?
+        };
+        let (mut dx, mut dy) = (0.0, 0.0);
+        let inner = self.path.len().saturating_sub(1);
+        for (id, _) in self.path.iter().take(inner).skip(1).filter(|(id, _)| *id != 0) {
+            if let Some(scroller) = doc.get_box_by_id(*id).filter(|node| is_scroll_container(node)) {
+                dx += scroller.layout.scroll_left;
+                dy += scroller.layout.scroll_top;
+            }
+        }
+        Some(Rect { x: rect.x - dx, y: rect.y - dy, ..rect })
+    }
+
+    fn movement(&self, doc: &Document) -> Option<f32> {
+        let delta = self.edge.of(self.current_rect(doc)?) - self.old_y;
         if !delta.is_finite() || delta.abs() < 0.01 {
             return None;
         }
@@ -402,9 +602,17 @@ impl ElementAnchors {
                 continue;
             }
             let font_px = node.style.font_size_px(parent_font_px, root_font_px);
+            // A vertical writing mode's block axis is horizontal; its scroll
+            // origin is at the left (`-lr`) or right (`-rl`, negative offsets).
+            let edge = BlockEdge::of_writing_mode(node.style.text.writing_mode);
+            let block_offset = if edge == BlockEdge::Top {
+                node.layout.scroll_top
+            } else {
+                node.layout.scroll_left.abs()
+            };
             if is_scroll_container(node)
                 && node.style.overflow_anchor != "none"
-                && node.layout.scroll_top > 0.0
+                && block_offset > 0.0
                 && node.layout.content_rect.h > 0.0
             {
                 let (left, right, top, bottom) = optimal_region(
@@ -446,10 +654,23 @@ impl ElementAnchors {
                             node.layout.scroll_top,
                         )
                     });
+                let anchor = anchor.and_then(|mut anchor| {
+                    if edge != BlockEdge::Top {
+                        let rect = anchor.current_rect(doc)?;
+                        anchor.edge = edge;
+                        anchor.old_y = edge.of(rect);
+                        anchor.old_scroll_y = node.layout.scroll_left;
+                    }
+                    Some(anchor.with_motion(doc, node.node_id))
+                });
                 if let Some(anchor) = anchor {
                     anchors.push(ElementAnchor {
                         scroller_id: node.node_id,
-                        old_content_y: node.layout.content_rect.y,
+                        old_content_y: if edge == BlockEdge::Top {
+                            node.layout.content_rect.y
+                        } else {
+                            node.layout.content_rect.x
+                        },
                         scroll_action_serial: serial,
                         anchor,
                     });
@@ -459,7 +680,13 @@ impl ElementAnchors {
         Self(anchors)
     }
 
-    pub(super) fn adjust(self, doc: &mut Document) {
+    /// Deeper scrollers adjust first, so an outer scroller whose anchor
+    /// lies inside a nested one sees the nested offset already compensated.
+    pub(super) fn adjust(mut self, doc: &mut Document) {
+        if self.0.len() > 1 {
+            self.0.sort_by_key(|entry| std::cmp::Reverse(
+                doc.node_index.get(&entry.scroller_id).map_or(0, |path| path.len())));
+        }
         for entry in self.0 {
             if doc
                 .scroll_action_serial
@@ -467,6 +694,7 @@ impl ElementAnchors {
                 .copied()
                 .unwrap_or(0)
                 != entry.scroll_action_serial
+                && !entry.anchor.in_motion
             {
                 continue;
             }
@@ -479,28 +707,88 @@ impl ElementAnchors {
             if !is_scroll_container(scroller) || scroller.style.overflow_anchor == "none" {
                 continue;
             }
-            let current_content_y = scroller.layout.content_rect.y;
-            let max_scroll =
-                (scroller.layout.scroll_height - scroller.layout.content_rect.h).max(0.0);
-            let Some(anchor) = doc.get_box_by_id(entry.anchor.node_id) else {
+            let edge = entry.anchor.edge;
+            let horizontal = edge != BlockEdge::Top;
+            let base = if !entry.anchor.in_motion {
+                entry.anchor.old_scroll_y
+            } else if horizontal {
+                scroller.layout.scroll_left
+            } else {
+                scroller.layout.scroll_top
+            };
+            let (current_content_y, (min_scroll, max_scroll)) = if horizontal {
+                (scroller.layout.content_rect.x,
+                    scroller.scroll_range_x(scroller.scrollport_content_width()))
+            } else {
+                (scroller.layout.content_rect.y,
+                    (0.0, (scroller.layout.scroll_height - scroller.layout.content_rect.h).max(0.0)))
+            };
+            let Some(anchor_rect) = entry.anchor.current_rect(doc) else {
                 continue;
             };
             let old_relative_y = entry.anchor.old_y - entry.old_content_y;
-            let new_relative_y = anchor.layout.border_rect.y - current_content_y;
+            let new_relative_y = edge.of(anchor_rect) - current_content_y;
             let delta = new_relative_y - old_relative_y;
             if !delta.is_finite() || delta.abs() < 0.01 {
                 continue;
             }
-            let next = (entry.anchor.old_scroll_y + delta).clamp(0.0, max_scroll);
+            let next = (base + delta).clamp(min_scroll, max_scroll);
             let Some(scroller) = doc.get_box_by_id_mut(entry.scroller_id) else {
                 continue;
             };
-            if (next - scroller.layout.scroll_top).abs() >= 0.01 {
-                scroller.layout.scroll_top = next;
+            let offset = if horizontal {
+                &mut scroller.layout.scroll_left
+            } else {
+                &mut scroller.layout.scroll_top
+            };
+            if (next - *offset).abs() >= 0.01 {
+                let shift = next - *offset;
+                *offset = next;
+                if horizontal {
+                    shift_scroll_motion_x(doc, entry.scroller_id, shift);
+                } else {
+                    shift_scroll_motion(doc, entry.scroller_id, shift);
+                }
                 doc.queue_scroll_event(entry.scroller_id);
             }
         }
     }
+}
+
+/// Carry an anchoring adjustment of `id`'s vertical offset into its running
+/// smooth scroll or pending wheel snap, so the next frame continues from the
+/// adjusted offset instead of interpolating back to the content it left
+/// (Chrome likewise adjusts the running scroll animation).
+fn shift_scroll_motion(doc: &mut Document, id: u32, dy: f32) {
+    for motion in doc.smooth_scrolls.iter_mut().filter(|motion| motion.element_id == id) {
+        motion.start_y += dy;
+        motion.target_y += dy;
+        if let crate::types::ScrollMotionPhase::WheelGesture { origin_y, .. } = &mut motion.phase {
+            *origin_y += dy;
+        }
+    }
+}
+
+/// `shift_scroll_motion` for a horizontal block axis.
+fn shift_scroll_motion_x(doc: &mut Document, id: u32, dx: f32) {
+    for motion in doc.smooth_scrolls.iter_mut().filter(|motion| motion.element_id == id) {
+        motion.start_x += dx;
+        motion.target_x += dx;
+        if let crate::types::ScrollMotionPhase::WheelGesture { origin_x, .. } = &mut motion.phase {
+            *origin_x += dx;
+        }
+    }
+}
+
+/// The root element's writing mode, which the viewport takes
+/// (css-writing-modes-4 §8, principal writing mode).
+fn principal_writing_mode(doc: &Document) -> crate::types::WritingMode {
+    let html = if doc.root.tag == "html" {
+        Some(&doc.root)
+    } else {
+        doc.root.effective_children().iter().find(|child| child.tag == "html")
+    };
+    html.unwrap_or(&doc.root).style.text.writing_mode
 }
 
 fn editable_focus(doc: &Document) -> Option<u32> {
@@ -523,26 +811,30 @@ fn editable_focus(doc: &Document) -> Option<u32> {
 }
 
 fn anchoring_suppressed_by_style(old: &ComputedStyle, new: &ComputedStyle) -> bool {
-    old.position != new.position
-        || old.top != new.top
-        || old.right != new.right
-        || old.bottom != new.bottom
-        || old.left != new.left
-        || old.margin_top != new.margin_top
-        || old.margin_right != new.margin_right
-        || old.margin_bottom != new.margin_bottom
-        || old.margin_left != new.margin_left
-        || old.padding_top != new.padding_top
-        || old.padding_right != new.padding_right
-        || old.padding_bottom != new.padding_bottom
-        || old.padding_left != new.padding_left
-        || old.width != new.width
-        || old.height != new.height
-        || old.min_width != new.min_width
-        || old.max_width != new.max_width
-        || old.min_height != new.min_height
-        || old.max_height != new.max_height
-        || old.transform != new.transform
+    old.box_.position != new.box_.position
+        || old.box_.top != new.box_.top
+        || old.box_.right != new.box_.right
+        || old.box_.bottom != new.box_.bottom
+        || old.box_.left != new.box_.left
+        || old.spacing.margin_top != new.spacing.margin_top
+        || old.spacing.margin_right != new.spacing.margin_right
+        || old.spacing.margin_bottom != new.spacing.margin_bottom
+        || old.spacing.margin_left != new.spacing.margin_left
+        || old.spacing.padding_top != new.spacing.padding_top
+        || old.spacing.padding_right != new.spacing.padding_right
+        || old.spacing.padding_bottom != new.spacing.padding_bottom
+        || old.spacing.padding_left != new.spacing.padding_left
+        || old.box_.width != new.box_.width
+        || old.box_.height != new.box_.height
+        || old.box_.min_width != new.box_.min_width
+        || old.box_.max_width != new.box_.max_width
+        || old.box_.min_height != new.box_.min_height
+        || old.box_.max_height != new.box_.max_height
+        || old.effects.transform != new.effects.transform
+        // `translate`, `rotate` and `scale` change the transform as surely.
+        || old.effects.css_translate != new.effects.css_translate
+        || old.effects.css_rotate != new.effects.css_rotate
+        || old.effects.css_scale != new.effects.css_scale
 }
 
 #[cfg(test)]
@@ -575,6 +867,150 @@ mod tests {
         let new_view_y = doc.get_box_by_id(anchor).unwrap().layout.border_rect.y - doc.scroll_y;
         assert!((new_view_y - old_view_y).abs() < 0.5);
         assert!((doc.scroll_y - 180.0).abs() < 0.5);
+    }
+
+    #[test]
+    fn anchoring_shifts_a_running_smooth_scroll() {
+        let (mut engine, mut doc, before, anchor) = page("");
+        doc.scroll_y = 120.0;
+        // A smooth scroll already under way: the layout's own frame tick
+        // moves the offset before anchoring compensates on top of it.
+        let start = std::time::Instant::now() - std::time::Duration::from_millis(50);
+        doc.smooth_scrolls.push(crate::types::SmoothScrollState {
+            element_id: 0, start_x: 0.0, start_y: 120.0, target_x: 0.0, target_y: 300.0,
+            start_time: start, duration: std::time::Duration::from_secs(60),
+            phase: crate::types::ScrollMotionPhase::Animation,
+        });
+        doc.set_style_property(before, "height", "160px");
+        engine.layout(&mut doc, 400.0);
+        assert!(doc.scroll_y >= 180.0 - 0.5 && doc.scroll_y < 190.0, "{}", doc.scroll_y);
+        let motion = doc.smooth_scrolls.iter().find(|m| m.element_id == 0).unwrap();
+        assert!((motion.start_y - 180.0).abs() < 0.5 && (motion.target_y - 360.0).abs() < 0.5);
+        // Later frames continue from the adjusted motion rather than jumping
+        // back 60px, and the scroll still ends 60px further on.
+        let y = doc.scroll_y;
+        doc.tick_smooth_scrolls(std::time::Instant::now());
+        assert!(doc.scroll_y >= y - 0.01, "{y} -> {}", doc.scroll_y);
+        doc.tick_smooth_scrolls(start + std::time::Duration::from_secs(61));
+        assert!((doc.scroll_y - 360.0).abs() < 0.5, "{}", doc.scroll_y);
+        let _ = anchor;
+    }
+
+    #[test]
+    fn vertical_rl_scroller_anchors_on_the_horizontal_block_axis() {
+        // WPT css-scroll-anchoring/text-anchor-in-vertical-rl and
+        // start-edge-in-block-layout-direction, with block anchors.
+        let mut doc = crate::html::parse_html(
+            "<style>body{margin:0}#s{writing-mode:vertical-rl;overflow:auto;width:300px;height:300px}\
+             #before{width:100px}#anchor{width:100px}#after{width:1000px}</style>\
+             <div id='s'><div id='before'></div><div id='anchor'></div><div id='after'></div></div>",
+        );
+        let scroller = doc.query_selector("#s").unwrap();
+        let before = doc.query_selector("#before").unwrap();
+        let anchor = doc.query_selector("#anchor").unwrap();
+        let mut engine = LayoutEngine::new();
+        engine.viewport_h = 600.0;
+        engine.layout(&mut doc, 800.0);
+        doc.element_scroll_to(scroller, -120.0, 0.0);
+        assert_eq!(doc.element_scroll_left(scroller), -120.0);
+        let visual = |doc: &Document| doc.get_box_by_id(anchor).unwrap().layout.border_rect.x
+            - doc.get_box_by_id(scroller).unwrap().layout.scroll_left;
+        let old = visual(&doc);
+        doc.set_style_property(before, "width", "160px");
+        engine.layout(&mut doc, 800.0);
+        assert!((doc.element_scroll_left(scroller) + 180.0).abs() < 0.5,
+            "{}", doc.element_scroll_left(scroller));
+        assert!((visual(&doc) - old).abs() < 0.5);
+        assert_eq!(doc.element_scroll_top(scroller), 0.0, "no inline-axis adjustment");
+    }
+
+    /// WPT css-scroll-anchoring/text-anchor-in-vertical-rl: the anchor is
+    /// the text node on the line at the scrollport's edge, not the 400px
+    /// block holding it, so lines inserted before it in the same block move
+    /// the scroll offset by their 100px.
+    #[test]
+    fn text_line_anchor_in_a_vertical_rl_scroller() {
+        let mut doc = crate::html::parse_html(
+            "<div id=container style='writing-mode:vertical-rl; overflow:auto; width:300px; height:300px;'>\
+             <div style='width:300px; background:red;'></div>\
+             <div style='width:400px; font-size:16px; line-height:25px;'>\
+             <span id=displayMe style='color:red; display:none;'>FAIL<br>FAIL<br>FAIL<br>FAIL<br></span>\
+             line<br></div>\
+             <div id=displayMeToo style='display:none; width:300px; background:red;'></div></div>",
+        );
+        let container = doc.query_selector("#container").unwrap();
+        let display_me = doc.query_selector("#displayMe").unwrap();
+        let display_me_too = doc.query_selector("#displayMeToo").unwrap();
+        let mut engine = LayoutEngine::new();
+        engine.viewport_h = 600.0;
+        engine.layout(&mut doc, 800.0);
+        doc.element_scroll_to(container, -300.0, 0.0);
+        assert_eq!(doc.element_scroll_left(container), -300.0);
+        doc.set_style_property(display_me, "display", "inline");
+        doc.set_style_property(display_me_too, "display", "block");
+        engine.layout(&mut doc, 800.0);
+        assert_eq!(doc.element_scroll_left(container), -400.0);
+    }
+
+    /// A paragraph straddling the viewport's top edge anchors on its text,
+    /// so a line inserted above the visible one keeps the visible line put.
+    #[test]
+    fn text_node_anchor_follows_its_line_in_horizontal_flow() {
+        let mut doc = crate::html::parse_html(
+            "<style>html,body{margin:0}p{margin:0;font:16px/20px sans-serif;width:300px}</style>\
+             <p id=p><span id=x style='display:none'>new<br></span>one<br>two<br>three<br>four</p>\
+             <div style='height:2000px'></div>",
+        );
+        let p = doc.query_selector("#p").unwrap();
+        let x = doc.query_selector("#x").unwrap();
+        let mut engine = LayoutEngine::new();
+        engine.viewport_h = 200.0;
+        engine.layout(&mut doc, 400.0);
+        doc.scroll_y = 30.0;
+        let selected = ViewportAnchor::capture(&doc, 400.0, 200.0).unwrap();
+        assert_ne!(selected.node_id, p, "the partially visible paragraph descends to its text");
+        assert!(doc.get_box_by_id(selected.node_id).unwrap().is_text_node());
+        doc.set_style_property(x, "display", "inline");
+        engine.layout(&mut doc, 400.0);
+        assert!((doc.scroll_y - 50.0).abs() < 0.5, "{}", doc.scroll_y);
+    }
+
+    /// A vertical principal writing mode puts the viewport's block axis on x:
+    /// anchoring adjusts `scrollX` by the anchor's block-start (left) edge.
+    #[test]
+    fn vertical_lr_viewport_anchors_on_scroll_x() {
+        let mut doc = crate::html::parse_html(
+            "<style>html{writing-mode:vertical-lr}html,body{margin:0}\
+             div{height:100px}#before{width:100px}#anchor{width:100px}#after{width:2000px}</style>\
+             <div id='before'></div><div id='anchor'></div><div id='after'></div>",
+        );
+        let before = doc.query_selector("#before").unwrap();
+        let anchor = doc.query_selector("#anchor").unwrap();
+        let mut engine = LayoutEngine::new();
+        engine.viewport_h = 200.0;
+        doc.viewport_w = 400.0;
+        doc.viewport_h = 200.0;
+        engine.layout(&mut doc, 400.0);
+        assert_eq!(doc.get_box_by_id(anchor).unwrap().layout.border_rect.x, 100.0);
+        doc.scroll_x = 120.0;
+        let captured = ViewportAnchor::capture(&doc, 400.0, 200.0).unwrap();
+        assert_eq!((captured.node_id, captured.edge), (anchor, BlockEdge::Left));
+        doc.set_style_property(before, "width", "160px");
+        engine.layout(&mut doc, 400.0);
+        assert!((doc.scroll_x - 180.0).abs() < 0.5, "{}", doc.scroll_x);
+        assert_eq!(doc.scroll_y, 0.0, "no inline-axis adjustment");
+    }
+
+    #[test]
+    fn individual_transform_changes_suppress_adjustment() {
+        for (property, value) in [("translate", "10px"), ("rotate", "5deg"), ("scale", "1.1")] {
+            let (mut engine, mut doc, before, anchor) = page("");
+            doc.scroll_y = 120.0;
+            doc.set_style_property(before, "height", "160px");
+            doc.set_style_property(anchor, property, value);
+            engine.layout(&mut doc, 400.0);
+            assert!((doc.scroll_y - 120.0).abs() < 0.5, "{property}: {}", doc.scroll_y);
+        }
     }
 
     #[test]
@@ -746,6 +1182,53 @@ mod tests {
         doc.set_style_property(before, "height", "160px");
         engine.layout(&mut doc, 400.0);
         assert!((doc.element_scroll_top(scroller) - 180.0).abs() < 0.5);
+    }
+
+    fn nested_scrollers_page() -> (LayoutEngine, Document, u32, u32, u32) {
+        let mut doc = crate::html::parse_html(
+            "<style>html,body{margin:0}#outer{overflow:hidden;width:300px;height:300px}\
+             #inner{overflow:auto;width:300px;height:1200px}#before{height:0}\
+             #anchor{height:100px}#after{height:2000px}</style>\
+             <div id='outer'><div id='inner'><div id='before'></div>\
+             <div id='anchor'></div><div id='after'></div></div></div>",
+        );
+        let outer = doc.query_selector("#outer").unwrap();
+        let inner = doc.query_selector("#inner").unwrap();
+        let before = doc.query_selector("#before").unwrap();
+        let mut engine = LayoutEngine::new();
+        engine.viewport_h = 400.0;
+        engine.layout(&mut doc, 400.0);
+        (engine, doc, outer, inner, before)
+    }
+
+    /// css-scroll-anchoring-1 §2.2 (WPT `nested-overflow-subtree-layout`):
+    /// a partially visible nested scroller is descended into, so the outer
+    /// scroller anchors on content inside an unscrolled inner one.
+    #[test]
+    fn outer_scroller_anchors_inside_an_unscrolled_nested_scroller() {
+        let (mut engine, mut doc, outer, inner, before) = nested_scrollers_page();
+        doc.element_scroll_to(outer, 0.0, 70.0);
+        doc.set_style_property(before, "height", "90px");
+        engine.layout(&mut doc, 400.0);
+        assert!((doc.element_scroll_top(outer) - 160.0).abs() < 0.5,
+            "outer {}", doc.element_scroll_top(outer));
+        assert_eq!(doc.element_scroll_top(inner), 0.0);
+    }
+
+    /// When the inner scroller compensates the growth itself, the outer one
+    /// sees no movement: inner offsets count in the outer's frame and deeper
+    /// scrollers adjust first.
+    #[test]
+    fn nested_scroller_compensation_is_not_applied_twice() {
+        let (mut engine, mut doc, outer, inner, before) = nested_scrollers_page();
+        doc.element_scroll_to(inner, 0.0, 40.0);
+        doc.element_scroll_to(outer, 0.0, 70.0);
+        doc.set_style_property(before, "height", "90px");
+        engine.layout(&mut doc, 400.0);
+        assert!((doc.element_scroll_top(inner) - 130.0).abs() < 0.5,
+            "inner {}", doc.element_scroll_top(inner));
+        assert!((doc.element_scroll_top(outer) - 70.0).abs() < 0.5,
+            "outer {}", doc.element_scroll_top(outer));
     }
 
     #[test]

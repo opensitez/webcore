@@ -6,6 +6,10 @@ use crate::renderer::display_list_builder::{is_explicit_z_positioned, is_stackin
 use crate::types::*;
 use unicode_segmentation::UnicodeSegmentation;
 
+#[path = "cssom_hit_test.rs"]
+mod cssom_hit_test;
+pub(crate) use cssom_hit_test::ordered_boxes_at;
+
 const COMPLETED_LAZY_BOUNDS_LIMIT: usize = 4096;
 const HIT_GEOMETRY_LIMIT: usize = 4096;
 
@@ -42,6 +46,17 @@ impl HitPreparationCounts {
     }
 }
 
+type SvgResources<'a> = (
+    std::collections::HashMap<String, &'a crate::svg::SvgNode>,
+    std::collections::HashMap<String, crate::svg::paint::SvgMaskDefinition<'a>>,
+);
+
+#[derive(Default)]
+struct ScopedHitOverlays {
+    owners: std::collections::HashSet<u32>,
+    ancestors: std::collections::HashSet<u32>,
+}
+
 pub(crate) struct HitTestContext<'a> {
     transforms: std::collections::HashMap<u32, [f32; 6]>,
     deferred_subtrees: std::collections::HashSet<*const WebCore>,
@@ -49,10 +64,15 @@ pub(crate) struct HitTestContext<'a> {
     pointer_vertical_bounds: std::cell::RefCell<std::collections::HashMap<*const WebCore, Option<(f32, f32)>>>,
     lazy_vertical_bounds: bool,
     document: &'a Document,
+    scoped_captured_nodes: Vec<u32>,
+    scoped_overlays: Option<Box<ScopedHitOverlays>>,
     viewport_overflow_body: Option<u32>,
     sticky_offsets: std::cell::RefCell<std::collections::HashMap<u32, (f32, f32)>>,
     hit_memo: std::cell::RefCell<std::collections::HashMap<HitMemoKey, Option<HitResult>>>,
     geometry: std::cell::RefCell<std::collections::HashMap<*const WebCore, HitGeometry>>,
+    /// The document's SVG id index and `<clipPath>` hosts, built on the first
+    /// `url()` clip-path the walk meets (`point_inside_url_clip_path`).
+    svg_resources: std::cell::OnceCell<SvgResources<'a>>,
     #[cfg(test)]
     hit_memo_disabled: std::cell::Cell<bool>,
     #[cfg(test)]
@@ -73,15 +93,19 @@ pub(crate) struct HitTestContext<'a> {
 
 impl<'a> HitTestContext<'a> {
     pub(crate) fn for_document(doc: &'a Document) -> Self {
-        Self::prepare(doc, false, true)
+        Self::prepare(doc, &doc.root, false, true)
+    }
+
+    pub(crate) fn for_transition_layer(doc: &'a Document, layer: &'a WebCore) -> Self {
+        Self::prepare(doc, layer, false, false)
     }
 
     #[cfg(test)]
     fn with_vertical_bounds(doc: &'a Document, prepare_bounds: bool) -> Self {
-        Self::prepare(doc, prepare_bounds, false)
+        Self::prepare(doc, &doc.root, prepare_bounds, false)
     }
 
-    fn prepare(doc: &'a Document, prepare_bounds: bool, lazy_vertical_bounds: bool) -> Self {
+    fn prepare(doc: &'a Document, root: &'a WebCore, prepare_bounds: bool, lazy_vertical_bounds: bool) -> Self {
         // Identity is valid for this immutable sample only, including anonymous
         // boxes that share node id zero. No pointer is dereferenced or retained
         // beyond the sample.
@@ -94,12 +118,39 @@ impl<'a> HitTestContext<'a> {
         let display_resolutions = std::cell::Cell::new(0usize);
         #[cfg(test)]
         let legacy_display = entry_display_tests::legacy_enabled();
-        let transforms = crate::renderer::animation_transform_matrices(
-            &doc.root, &doc.animation_overrides, doc.viewport_w, doc.viewport_h,
-        );
+        let document_root = std::ptr::eq(root, &doc.root);
+        let mut scoped_captured_nodes = Vec::new();
+        let mut scoped_overlays: Option<Box<ScopedHitOverlays>> = None;
+        if document_root {
+            for (owner, state, _) in doc.scoped_view_transition_layers() {
+                scoped_captured_nodes.extend(state.named.iter().filter(|capture| capture.new_image.is_some())
+                    .filter_map(|capture| capture.new_element));
+                let overlays = scoped_overlays.get_or_insert_with(Box::default);
+                overlays.owners.insert(owner);
+                let mut ancestor = owner;
+                while ancestor != 0 && !crate::dom::events::is_document_target(ancestor)
+                    && overlays.ancestors.insert(ancestor)
+                {
+                    ancestor = doc.scroll_into_view_parent_id(ancestor);
+                }
+            }
+            scoped_captured_nodes.sort_unstable();
+            scoped_captured_nodes.dedup();
+        }
+        // The transition layer already has the sampled pseudo styles.
+        let transforms = if document_root {
+            crate::renderer::animation_transform_matrices(
+                root, &doc.animation_overrides, doc.viewport_w, doc.viewport_h,
+            )
+        } else {
+            Default::default()
+        };
+        // Shape clip-paths resolve `vw`/`vh` as paint does.
+        crate::types::css_types_extra::set_shape_viewport(doc.viewport_w, doc.viewport_h);
         let deferred = |node: &WebCore| is_stacking_order_candidate(node)
-            || (node.transform_applies() && transforms.contains_key(&node.node_id))
-            || !matches!(node.style.float, Float::None);
+            || (node.transform_applies() && (transforms.contains_key(&node.node_id)
+                || (document_root && doc.has_delayed_transform_hint(node.node_id))))
+            || !matches!(node.style.box_.float, Float::None);
         let bounds_for = |node: &WebCore| {
             #[cfg(test)]
             HitPreparationCounts::record(&preparation, |count| count.nodes += 1);
@@ -119,8 +170,8 @@ impl<'a> HitTestContext<'a> {
         };
         // Propagate the subtree flag on exit rather than rescanning children
         // with hash lookups. The iterative stack also handles deeply nested DOM.
-        let mut pending = vec![(&doc.root, doc.root.rendered_children().iter(), deferred(&doc.root), false, bounds_for(&doc.root))];
-        if !visible_at_entry(&doc.root) { pending.clear(); }
+        let mut pending = vec![(root, root.rendered_children().iter(), deferred(root), false, bounds_for(root))];
+        if !visible_at_entry(root) { pending.clear(); }
         while let Some((node, children, has_deferred, has_inline_overflow, bounds)) = pending.last_mut() {
             #[cfg(test)]
             if legacy_display && !visible(node) {
@@ -159,7 +210,13 @@ impl<'a> HitTestContext<'a> {
                     _ => None,
                 };
                 let bounds = parent.layout.border_rect;
-                *parent_overflow |= has_inline_overflow || node.layout.box_fragments.iter().any(|rect| {
+                // An outside `::marker` box sits beside its item, outside its
+                // border box, and is hit in flow, as it paints
+                // (`display_list_builder::positioned_stacking_style`). There is
+                // no ink-overflow rect for the walk to read: this flag is built
+                // from inline `box_fragments` only, and the marker's absolute
+                // placement leaves those empty, so the marker is named here.
+                *parent_overflow |= has_inline_overflow || node.tag == "::marker" || node.layout.box_fragments.iter().any(|rect| {
                     rect.x < bounds.x || rect.right() > bounds.right()
                         || rect.y < bounds.y || rect.bottom() > bounds.bottom()
                 });
@@ -172,10 +229,13 @@ impl<'a> HitTestContext<'a> {
             lazy_vertical_bounds,
             transforms,
             document: doc,
-            viewport_overflow_body: Document::viewport_overflow_body(&doc.root),
+            scoped_captured_nodes,
+            scoped_overlays,
+            viewport_overflow_body: Document::viewport_overflow_body(root),
             sticky_offsets: std::cell::RefCell::new(std::collections::HashMap::new()),
             hit_memo: std::cell::RefCell::new(std::collections::HashMap::new()),
             geometry: std::cell::RefCell::new(std::collections::HashMap::new()),
+            svg_resources: std::cell::OnceCell::new(),
             #[cfg(test)]
             hit_memo_disabled: std::cell::Cell::new(false),
             #[cfg(test)]
@@ -251,7 +311,7 @@ impl<'a> HitTestContext<'a> {
     ) -> Option<(f32, f32)> {
         #[cfg(test)]
         HitPreparationCounts::record(counts, |count| count.bounds += 1);
-        if matches!(node.style.position, Position::Fixed | Position::Sticky)
+        if matches!(node.style.box_.position, Position::Fixed | Position::Sticky)
             || (node.transform_applies() && node.style.has_transform())
             || doc.animation_overrides.contains_key(&node.node_id)
             || node.layout.scroll_top != 0.0
@@ -259,7 +319,7 @@ impl<'a> HitTestContext<'a> {
             return None;
         }
         let mut bounds = (f32::INFINITY, f32::NEG_INFINITY);
-        let rtl = node.style.direction == Direction::RTL;
+        let rtl = node.style.text.direction == Direction::RTL;
         let rectangles = [node.layout.border_rect, node.layout.margin_rect, node.layout.content_rect];
         for rect in rectangles.into_iter().chain(node.layout.box_fragments.iter().enumerate()
             .map(|(i, rect)| node.layout.inline_fragment_border_rect(*rect, i, rtl)))
@@ -289,7 +349,18 @@ impl<'a> HitTestContext<'a> {
         self.inline_overflow_subtrees.contains(&(node as *const WebCore))
     }
 
+    fn has_scoped_overlay(&self, node: &WebCore) -> bool {
+        node.has_scoped_layout_containment() && self.scoped_overlays.as_deref()
+            .is_some_and(|overlays| overlays.owners.contains(&node.node_id))
+    }
+
     fn pointer_outside_vertical_bounds(&self, node: &WebCore, y: f32) -> bool {
+        // The scoped overlay can extend beyond its owner's live box.
+        if self.scoped_overlays.as_deref().is_some_and(|overlays|
+            node.node_id == 0 || overlays.ancestors.contains(&node.node_id))
+        {
+            return false;
+        }
         let key = node as *const WebCore;
         if let Some(bounds) = self.pointer_vertical_bounds.borrow().get(&key) {
             return bounds.is_some_and(|(top, bottom)| y < top || y >= bottom);
@@ -605,12 +676,33 @@ fn measure_run_range(
 /// Returns the X pixel position of the caret at `offset` within `line`.
 /// `text` is the flat text of the containing box.
 pub fn get_caret_x(text: &str, runs: &[InlineRun], line: &LayoutLine, offset: usize) -> f32 {
+    get_caret_x_leaning(text, runs, line, offset, None)
+}
+
+/// `get_caret_x` for the edge of a text range: a boundary between two bidi
+/// segments has a caret in each (the end of a right-to-left run is at its
+/// left, where the next left-to-right run starts), and `forward` picks the
+/// segment holding the character after the offset (`Some(true)`, a range's
+/// start) or before it (`Some(false)`, its end) (WPT `text-decoration-inset-007`).
+pub fn get_caret_x_leaning(text: &str, runs: &[InlineRun], line: &LayoutLine, offset: usize,
+    forward: Option<bool>) -> f32 {
     let line_end = line.text_start + line.text_length;
     let offset = offset.min(line_end);
 
     // Fast path: use pre-computed char_x positions (shaped at the same physical
     // pixel size as the renderer, giving pixel-accurate caret placement).
     if !line.char_x.is_empty() {
+        // At a bidi boundary the leaning side's segment edge is the caret.
+        if let Some(forward) = forward {
+            let edge = line.visual_segments.iter().find(|vs| {
+                let (start, end) = (vs.logical_start, (vs.logical_start + vs.length).min(line_end));
+                start < end && if forward { offset == start } else { offset == end }
+            }).map(|vs| {
+                let rtl = (vs.level & 1) != 0;
+                line.x + vs.x + if rtl == forward { vs.width } else { 0.0 }
+            });
+            if let Some(x) = edge { return x; }
+        }
         let idx = offset
             .saturating_sub(line.text_start)
             .min(line.char_x.len() - 1);
@@ -629,7 +721,12 @@ pub fn get_caret_x(text: &str, runs: &[InlineRun], line: &LayoutLine, offset: us
             let is_rtl = (vs.level & 1) != 0;
             let seg_w =
                 measure_run_range(text, runs, seg_start, seg_end, line.extra_space_per_word);
-            if offset >= seg_start && offset <= seg_end {
+            let holds = match forward {
+                Some(true) => offset >= seg_start && offset < seg_end,
+                Some(false) => offset > seg_start && offset <= seg_end,
+                None => offset >= seg_start && offset <= seg_end,
+            };
+            if holds {
                 return if is_rtl {
                     x + measure_run_range(text, runs, offset, seg_end, line.extra_space_per_word)
                 } else {
@@ -638,6 +735,7 @@ pub fn get_caret_x(text: &str, runs: &[InlineRun], line: &LayoutLine, offset: us
             }
             x += seg_w;
         }
+        if forward.is_some() { return get_caret_x_leaning(text, runs, line, offset, None); }
         return x;
     }
 
@@ -932,14 +1030,118 @@ fn resolve_anonymous_hit(parent: &WebCore, child: &WebCore, mut hit: HitResult, 
 /// layout engine that has one is not on this path. Percentages — the reference
 /// box — and `px`/`em` are exact. Recorded in `cssgaps.md`.
 pub(crate) fn to_local(node: &WebCore, pt: (f32, f32)) -> (f32, f32) {
+    to_local_in(node, None, pt)
+}
+
+fn to_local_in(node: &WebCore, parent: Option<&WebCore>, pt: (f32, f32)) -> (f32, f32) {
+    if let Some(local) = plane_local_point(node, parent, pt) {
+        return local;
+    }
     if !node.transform_applies() || !node.style.has_transform() {
         return pt;
+    }
+    if let Some(local) = fragment_local_point(node, pt) {
+        return local;
     }
     point_from_authored_transform(authored_transform_matrix(node), pt)
 }
 
+/// A box whose transform applies per fragment (css-break-3 §5,
+/// `renderer::fragment_transform`): the point through the matrix of the
+/// fragment whose part of the plane holds it.
+fn fragment_local_point(node: &WebCore, pt: (f32, f32)) -> Option<(f32, f32)> {
+    if !crate::renderer::fragment_transform::applies(node) { return None; }
+    let ctx = TransformCtx { font_px: node.style.font_size_px(16.0, 16.0), root_font_px: 16.0,
+        viewport_w: 0.0, viewport_h: 0.0 };
+    crate::renderer::fragment_transform::local_point(node, pt, |rect|
+        crate::renderer::display_list_builder::node_transform_matrix(node, &node.style, rect, &ctx))
+}
+
+thread_local! {
+    /// The accumulated 3D matrices (css-transforms-2 §6) of the
+    /// `preserve-3d` boxes the walk has mapped points into, so their children
+    /// can extend the context. Refreshed every time a box is entered.
+    static HIT_CONTEXTS_3D: std::cell::RefCell<std::collections::HashMap<usize, Matrix4>> =
+        std::cell::RefCell::new(std::collections::HashMap::new());
+}
+
+/// The point in `parent`'s plane mapped into `node`'s when 3D rendering
+/// applies: the inverse of the homography the painter warps the element's
+/// plane with, including the parent's `perspective` and an enclosing
+/// `preserve-3d` context. Points behind the viewer cannot hit (NaN).
+/// `None` when the 2D path applies.
+fn plane_local_point(node: &WebCore, parent: Option<&WebCore>, pt: (f32, f32)) -> Option<(f32, f32)> {
+    plane_local_point_for(node, &node.style, parent, pt)
+}
+
+/// `plane_local_point` with `style` (a sampled transform animation) in
+/// place of the box's own.
+fn plane_local_point_for(node: &WebCore, style: &crate::types::ComputedStyle, parent: Option<&WebCore>,
+    pt: (f32, f32)) -> Option<(f32, f32)>
+{
+    use crate::renderer::transform_3d as t3d;
+    let transformed = node.transform_applies() && style.has_transform();
+    let preserve = t3d::used_preserve_3d(node);
+    let parent_context = parent.filter(|parent| t3d::used_preserve_3d(parent)).and_then(|parent|
+        HIT_CONTEXTS_3D.with(|contexts| contexts.borrow().get(&(parent as *const WebCore as usize)).copied()));
+    if !transformed && !preserve && parent_context.is_none() {
+        return None;
+    }
+    let ctx = TransformCtx {
+        font_px: style.font_size_px(16.0, 16.0),
+        root_font_px: 16.0,
+        viewport_w: 0.0,
+        viewport_h: 0.0,
+    };
+    // Child coordinates include the parent's scroll; its perspective origin
+    // stays on its border box.
+    let perspective = parent.and_then(|parent| t3d::perspective_matrix4(parent,
+        (parent.layout.scroll_left, parent.layout.scroll_top), &ctx));
+    if parent_context.is_none() && !preserve && perspective.is_none() && !t3d::has_depth_ops(style) {
+        return None;
+    }
+    let m = t3d::plane_matrix4(node, style, &crate::types::transform_reference_rect_for_style(node, style),
+        &ctx, perspective.as_ref(),
+        parent_context.as_ref());
+    if preserve {
+        HIT_CONTEXTS_3D.with(|contexts| {
+            let mut contexts = contexts.borrow_mut();
+            if contexts.len() > 4096 {
+                contexts.clear();
+            }
+            contexts.insert(node as *const WebCore as usize, m);
+        });
+    }
+    const MISS: (f32, f32) = (f32::NAN, f32::NAN);
+    // css-transforms-1 §transform-rendering: a non-invertible 3D matrix is
+    // not rendered, so it cannot be hit either (`scale3d(2, 2, 0)`).
+    if transformed && crate::renderer::display_list_builder::transform_is_singular_3d(style, &ctx) {
+        return Some(MISS);
+    }
+    let h = t3d::plane_homography(&m);
+    if parent_context.is_none() && !transformed {
+        return Some(pt);
+    }
+    if parent_context.is_none() && let Some(affine) = t3d::homography_affine(&h) {
+        return Some(point_from_authored_transform(affine, pt));
+    }
+    // A point of the parent's plane, first in the context's frame.
+    let frame_pt = match parent_context {
+        Some(acc) => match t3d::map_point(&t3d::plane_homography(&acc), pt) {
+            Some(point) => point,
+            None => return Some(MISS),
+        },
+        None => pt,
+    };
+    let Some(inverse) = t3d::invert_3x3(&h) else {
+        return Some(MISS);
+    };
+    Some(t3d::map_point(&inverse, frame_pt).unwrap_or(MISS))
+}
+
 fn authored_transform_matrix(node: &WebCore) -> [f32; 6] {
-    crate::renderer::display_list_builder::compute_transform_matrix(
+    crate::renderer::display_list_builder::node_transform_matrix(
+        node,
         &node.style,
         &crate::types::transform_reference_rect(node),
         &crate::types::TransformCtx {
@@ -952,14 +1154,18 @@ fn authored_transform_matrix(node: &WebCore) -> [f32; 6] {
 }
 
 fn point_from_authored_transform(m: [f32; 6], pt: (f32, f32)) -> (f32, f32) {
-    let det = m[0] * m[3] - m[1] * m[2];
     // A singular matrix (`scale(0)`) collapses the box to nothing; there is no
-    // point to map back, and the box cannot be hit.
-    if det.abs() < 1e-6 {
-        return pt;
+    // point to map back, and the box cannot be hit: a NaN point lies in no
+    // rectangle (it used to come back unmapped, so the box was hit).
+    use crate::renderer::raster_guard::CheckedInvert;
+    match tiny_skia::Transform::from_row(m[0], m[1], m[2], m[3], m[4], m[5]).checked_invert() {
+        Some(inverse) => {
+            let mut point = tiny_skia::Point::from_xy(pt.0, pt.1);
+            inverse.map_point(&mut point);
+            (point.x, point.y)
+        }
+        None => (f32::NAN, f32::NAN),
     }
-    let (x, y) = (pt.0 - m[4], pt.1 - m[5]);
-    ((m[3] * x - m[2] * y) / det, (-m[1] * x + m[0] * y) / det)
 }
 
 fn to_local_with_context(
@@ -967,22 +1173,64 @@ fn to_local_with_context(
     pt: (f32, f32),
     context: Option<&HitTestContext>,
 ) -> (f32, f32) {
-    let pt = if node.style.position == Position::Sticky {
+    to_local_with_parent(node, None, pt, context)
+}
+
+fn to_local_with_parent(
+    node: &WebCore,
+    parent: Option<&WebCore>,
+    pt: (f32, f32),
+    context: Option<&HitTestContext>,
+) -> (f32, f32) {
+    let pt = if node.style.box_.position == Position::Sticky {
         let offset = context.map_or((0.0, 0.0), |context| context.sticky_offset(node.node_id));
         (pt.0 - offset.0, pt.1 - offset.1)
     } else {
         pt
     };
-    if !node.transform_applies() {
+    // A foreignObject's own transform is part of the svg CTM the point
+    // was mapped through (`Document::foreign_object_hit`).
+    if !node.transform_applies() || crate::layout::foreign_object::is_foreign_object(node) {
         return pt;
     }
-    let Some(m) = context.and_then(|context| context.transforms.get(&node.node_id)) else {
+    let sampled = context.and_then(|context| context.transforms.get(&node.node_id));
+    if sampled.is_none()
+        && let Some(local) = plane_local_point(node, parent, pt)
+    {
+        return local;
+    }
+    // A sampled transform on a box drawn from a 3D plane maps through the
+    // sampled plane, as paint does (css-transforms-2 §6).
+    if sampled.is_some()
+        && let Some(context) = context
+        && let Some(samples) = context.document.animation_overrides.get(&node.node_id)
+        && crate::types::animation_runtime::transform_samples_may_render_3d(node, parent, samples)
+    {
+        let affects = crate::types::animation_runtime::animation_property_is_transform;
+        let mut style = node.style.as_ref().clone();
+        for (property, value) in samples {
+            if affects(property) || property == "font-size" {
+                crate::css::apply_property(&mut style, property, value);
+            }
+        }
+        if let Some(local) = plane_local_point_for(node, &style, parent, pt) {
+            return local;
+        }
+    }
+    if sampled.is_some() {
+        // A sampled 2D transform ends any 3D context this box extended.
+        HIT_CONTEXTS_3D.with(|contexts| contexts.borrow_mut().remove(&(node as *const WebCore as usize)));
+    }
+    let Some(m) = sampled else {
+        if let Some(local) = fragment_local_point(node, pt) {
+            return local;
+        }
         if node.style.has_transform()
             && let Some(context) = context
         {
             return point_from_authored_transform(context.authored_transform(node), pt);
         }
-        return to_local(node, pt);
+        return to_local_in(node, parent, pt);
     };
     let det = m[0] * m[3] - m[1] * m[2];
     if !det.is_finite() || det.abs() < 1e-6 {
@@ -994,12 +1242,14 @@ fn to_local_with_context(
 
 fn child_hit_point(
     child: &WebCore,
+    parent: &WebCore,
     parent_pt: (f32, f32),
     viewport_pt: (f32, f32),
     context: Option<&HitTestContext>,
 ) -> (f32, f32) {
-    to_local_with_context(
+    to_local_with_parent(
         child,
+        Some(parent),
         if child.is_viewport_fixed() {
             viewport_pt
         } else {
@@ -1051,6 +1301,9 @@ fn hit_test_impl_uncached(
     context: Option<&HitTestContext>,
     purpose: HitPurpose,
 ) -> Option<HitResult> {
+    // Hit-testing stops at the depth every pass shares
+    // (`stack_guard::MAX_TREE_DEPTH`), as layout and paint do.
+    let Some(_level) = crate::layout::stack_guard::enter(crate::layout::stack_guard::Pass::HitTest) else { return None };
     if purpose == HitPurpose::Pointer
         && context.is_some_and(|context| context.pointer_outside_vertical_bounds(node, doc_pt.1))
     {
@@ -1061,17 +1314,28 @@ fn hit_test_impl_uncached(
         let (hits, deferred) = context.traversal_visits.get();
         context.traversal_visits.set((hits + 1, deferred));
     }
-    if !doc_pt.0.is_finite() || !doc_pt.1.is_finite() || !subtree_visible_for_hit(node) {
+    if !doc_pt.0.is_finite() || !doc_pt.1.is_finite() {
+        return None;
+    }
+    if purpose == HitPurpose::Pointer && scoped_overlay_hit(node, viewport_pt, _button, context) {
+        return Some(HitResult { node_id: node.node_id, local_offset: 0 });
+    }
+    if !subtree_visible_for_hit(node, context) {
+        return None;
+    }
+    // Content after a line-clamp clamp point is laid out but not rendered
+    // (css-overflow-4 §5.4.1 invisible boxes), so it is not hit either.
+    if node.layout.clamp_hidden {
         return None;
     }
     // `inert` blocks pointer interaction for the whole subtree (HTML §6.7).
     // Returning here rather than checking ancestors IS the inherited rule:
     // the walk is top-down, so a subtree it never enters is one no descendant
     // of can be hit.
-    if node.attributes.contains_key("inert") {
+    if inert_box(node) {
         return None;
     }
-    if !point_inside_clip_path(node, doc_pt.0, doc_pt.1) {
+    if !point_inside_clip_path(node, doc_pt.0, doc_pt.1, context) {
         return None;
     }
 
@@ -1091,7 +1355,7 @@ fn hit_test_impl_uncached(
             if context.is_some_and(|context| !context.has_deferred_subtree(child)) {
                 continue;
             }
-            let child_pt = child_hit_point(child, (px, py), viewport_pt, context);
+            let child_pt = child_hit_point(child, node, (px, py), viewport_pt, context);
             collect_deferred_z_descendants_for_hit(
                 child,
                 child_pt,
@@ -1101,11 +1365,15 @@ fn hit_test_impl_uncached(
             );
         }
         z_descendants.retain(|(child, _)| {
-            is_hit_renderable(child) && stacking_order_level(child) >= 0
+            is_hit_renderable(child, context) && stacking_order_level(child) >= 0
         });
         z_descendants.sort_by_key(|(child, _)| z_order_key(child));
+        sort_3d_participants_by_depth(node, &mut z_descendants);
         for (child, child_pt) in z_descendants.into_iter().rev() {
-            if is_non_atomic_inline_box(child) {
+            if purpose == HitPurpose::Pointer && is_non_atomic_inline_box(child) {
+                continue;
+            }
+            if hidden_behind_parent_plane(node, doc_pt, child, child_pt) {
                 continue;
             }
             let b = &child.layout.border_rect;
@@ -1117,9 +1385,11 @@ fn hit_test_impl_uncached(
                 return Some(resolve_anonymous_hit(node, child, r, purpose));
             }
             if in_border
+                && !capture_suppresses_hit(child, context)
                 && accepts_pointer_events(child)
-                && point_inside_clip_path(child, child_pt.0, child_pt.1)
+                && point_inside_clip_path(child, child_pt.0, child_pt.1, context)
                 && (purpose == HitPurpose::Pointer || !inline_text_owned_by_parent(child))
+                && (purpose == HitPurpose::Pointer || !is_non_atomic_inline_box(child))
             {
                 return Some(HitResult {
                     node_id: child.node_id,
@@ -1135,23 +1405,29 @@ fn hit_test_impl_uncached(
             // ⛔ Skipped HERE, not by the recursive call: each of these loops falls
             // back to `return Some(child.node_id)` when the recursion finds nothing
             // deeper, so a child that refused the hit would be returned anyway.
-            if child.attributes.contains_key("inert") {
+            if inert_box(child) {
                 continue;
             }
-            if is_hit_stacking_order_candidate(child, context) || !subtree_visible_for_hit(child) {
+            // An outside `::marker` is hit after its item's inline content,
+            // which paints over it (see the marker pass below).
+            if is_hit_stacking_order_candidate(child, context) || !subtree_visible_for_hit(child, context)
+                || child.tag == "::marker"
+            {
                 continue;
             }
-            if is_non_atomic_inline_box(child) {
-                continue;
-            }
-            if purpose == HitPurpose::Text && inline_text_owned_by_parent(child) {
-                // A split inline's text belongs to this paragraph, but real
+            if purpose == HitPurpose::Text
+                && (inline_text_owned_by_parent(child) || is_non_atomic_inline_box(child))
+            {
+                // An inline wrapper's text belongs to this paragraph, but real
                 // block/control descendants still take precedence. Their
                 // boxes may lie outside the inline continuation's font box.
-                let child_pt = child_hit_point(child, (px, py), viewport_pt, context);
+                let child_pt = child_hit_point(child, node, (px, py), viewport_pt, context);
                 if let Some(hit) = hit_test_impl(child, child_pt, viewport_pt, _button, context, purpose) {
                     return Some(resolve_anonymous_hit(node, child, hit, purpose));
                 }
+                continue;
+            }
+            if is_non_atomic_inline_box(child) {
                 continue;
             }
             // display:contents elements are transparent — recurse into their children directly
@@ -1164,7 +1440,7 @@ fn hit_test_impl_uncached(
             // Skip elements with 0 height and overflow:hidden — they're collapsed (e.g. hidden dropdowns)
             if child.layout.border_rect.h <= 0.0
                 && matches!(
-                    child.style.overflow_y,
+                    child.style.box_.overflow_y,
                     crate::types::Overflow::Hidden | crate::types::Overflow::Clip
                 )
             {
@@ -1174,18 +1450,26 @@ fn hit_test_impl_uncached(
             if child.tag == "::before" || child.tag == "::after" {
                 continue;
             }
-            let (cx, cy) = child_hit_point(child, (px, py), viewport_pt, context);
+            let (cx, cy) = child_hit_point(child, node, (px, py), viewport_pt, context);
             let b = &child.layout.border_rect;
-            let in_border = cx >= b.x && cx < b.x + b.w && cy >= b.y && cy < b.y + b.h;
+            let in_border = (cx >= b.x && cx < b.x + b.w && cy >= b.y && cy < b.y + b.h)
+                || in_split_block_fragment(child, cx, cy);
             let inline_overflow = purpose == HitPurpose::Pointer
                 && context.is_none_or(|context| context.has_inline_overflow_subtree(child));
-            if in_border || point_in_children_clip_area(child, cx, cy, context) || inline_overflow {
+            // An intermediate block need not contain its descendant's visible
+            // columns. Follow text overflow through unclipped ancestors, but
+            // only actual physical line rectangles can claim an outside hit.
+            let text_overflow = purpose == HitPurpose::Text && !in_border
+                && !children_clipped_at(child, cx, cy, context);
+            if in_border || point_in_children_clip_area(child, cx, cy, context)
+                || inline_overflow || text_overflow
+            {
                 if let Some(r) = hit_test_impl(child, (cx, cy), viewport_pt, _button, context, purpose) {
                     return Some(resolve_anonymous_hit(node, child, r, purpose));
                 }
                 if in_border
                     && accepts_pointer_events(child)
-                    && point_inside_clip_path(child, cx, cy)
+                    && point_inside_clip_path(child, cx, cy, context)
                 {
                     return Some(HitResult {
                         node_id: child.node_id,
@@ -1200,16 +1484,20 @@ fn hit_test_impl_uncached(
             // ⛔ Skipped HERE, not by the recursive call: each of these loops falls
             // back to `return Some(child.node_id)` when the recursion finds nothing
             // deeper, so a child that refused the hit would be returned anyway.
-            if child.attributes.contains_key("inert") {
+            if inert_box(child) {
                 continue;
             }
-            if is_hit_stacking_order_candidate(child, context) || !subtree_visible_for_hit(child) {
+            // An outside `::marker` is hit after its item's inline content,
+            // which paints over it (see the marker pass below).
+            if is_hit_stacking_order_candidate(child, context) || !subtree_visible_for_hit(child, context)
+                || child.tag == "::marker"
+            {
                 continue;
             }
             if is_non_atomic_inline_box(child) {
                 continue;
             }
-            let (cx, cy) = child_hit_point(child, (px, py), viewport_pt, context);
+            let (cx, cy) = child_hit_point(child, node, (px, py), viewport_pt, context);
             let b = &child.layout.border_rect;
             let in_border = cx >= b.x && cx < b.x + b.w && cy >= b.y && cy < b.y + b.h;
             if in_border {
@@ -1228,16 +1516,20 @@ fn hit_test_impl_uncached(
             // ⛔ Skipped HERE, not by the recursive call: each of these loops falls
             // back to `return Some(child.node_id)` when the recursion finds nothing
             // deeper, so a child that refused the hit would be returned anyway.
-            if child.attributes.contains_key("inert") {
+            if inert_box(child) {
                 continue;
             }
-            if is_hit_stacking_order_candidate(child, context) || !subtree_visible_for_hit(child) {
+            // An outside `::marker` is hit after its item's inline content,
+            // which paints over it (see the marker pass below).
+            if is_hit_stacking_order_candidate(child, context) || !subtree_visible_for_hit(child, context)
+                || child.tag == "::marker"
+            {
                 continue;
             }
             if is_non_atomic_inline_box(child) {
                 continue;
             }
-            let (cx, cy) = child_hit_point(child, (px, py), viewport_pt, context);
+            let (cx, cy) = child_hit_point(child, node, (px, py), viewport_pt, context);
             let m = &child.layout.margin_rect;
             let in_margin = cx >= m.x && cx < m.x + m.w && cy >= m.y && cy < m.y + m.h;
             if in_margin {
@@ -1261,16 +1553,39 @@ fn hit_test_impl_uncached(
         return Some(HitResult { node_id: target, local_offset: 0 });
     }
 
+    // An outside `::marker` box paints before its item's lines and in-flow
+    // children (`display_list_builder` step (i″)), so it is hit after them
+    // and before the item's own box. It is never a text target.
+    if purpose == HitPurpose::Pointer && !children_are_clipped {
+        for child in node.rendered_children().iter().filter(|child| child.tag == "::marker") {
+            if inert_box(child) || is_hit_stacking_order_candidate(child, context) || !subtree_visible_for_hit(child, context) {
+                continue;
+            }
+            let (cx, cy) = child_hit_point(child, node, (px, py), viewport_pt, context);
+            if child.layout.border_rect.contains(cx, cy) {
+                if let Some(r) = hit_test_impl(child, (cx, cy), viewport_pt, _button, context, purpose) {
+                    return Some(resolve_anonymous_hit(node, child, r, purpose));
+                }
+                if accepts_pointer_events(child) {
+                    return Some(HitResult { node_id: child.node_id, local_offset: 0 });
+                }
+            }
+        }
+    }
+
     // Fallback: If no children hit, but this node contains the point
-    if purpose == HitPurpose::Text && inline_text_owned_by_parent(node) {
+    if purpose == HitPurpose::Text
+        && (inline_text_owned_by_parent(node) || is_non_atomic_inline_box(node)
+            || (children_are_clipped && !node.layout.line_cache.is_empty()))
+    {
         return None;
     }
     let b = &node.layout.border_rect;
+    let in_border = b.contains(doc_pt.0, doc_pt.1) || in_split_block_fragment(node, doc_pt.0, doc_pt.1);
+    let text_overflow = purpose == HitPurpose::Text && !in_border && !children_are_clipped
+        && point_in_multicol_text_line(node, px, py);
     if accepts_pointer_events(node)
-        && doc_pt.0 >= b.x
-        && doc_pt.0 < b.x + b.w
-        && doc_pt.1 >= b.y
-        && doc_pt.1 < b.y + b.h
+        && (in_border || text_overflow)
     {
         if purpose == HitPurpose::Pointer {
             return Some(HitResult { node_id: node.node_id, local_offset: 0 });
@@ -1289,7 +1604,7 @@ fn hit_test_impl_uncached(
                 }).expect("nonempty line cache");
                 let rect = Rect::new(line.x, line.y, line.width, line.height);
                 (line, mapping.logical_point_in_line(node.layout.content_rect, rect, px, py).0)
-            } else { (snap_to_line(&node.layout.line_cache, py), px) };
+            } else { (snap_to_physical_text_line(node, px, py), px) };
             let off = get_offset_from_x(&flat, &node.layout.inline_runs, line, inline_x);
             return Some(HitResult {
                 node_id: node.node_id,
@@ -1305,13 +1620,32 @@ fn hit_test_impl_uncached(
     None
 }
 
-fn subtree_visible_for_hit(node: &WebCore) -> bool {
-    !matches!(node.used_display(), Display::None)
-        && node.style.visibility
+fn scoped_overlay_hit(node: &WebCore, point: (f32, f32), button: u8, context: Option<&HitTestContext>) -> bool {
+    context.is_some_and(|context| context.has_scoped_overlay(node)
+        && !node.layout.clamp_hidden && !inert_box(node)
+        && crate::renderer::view_transition::hits_scoped_pseudo_layer(context.document, node.node_id, point, button))
+}
+
+fn capture_suppresses_hit(node: &WebCore, context: Option<&HitTestContext>) -> bool {
+    // View Transitions 1 §4.2. The captured element and its contents
+    // respond only through the transition pseudos. Raw tree utilities
+    // have no document context and still inspect the laid-out boxes.
+    context.is_some_and(|context| node.captured_in_view_transition()
+        || context.scoped_captured_nodes.binary_search(&node.node_id).is_ok())
+}
+
+fn subtree_visible_for_hit(node: &WebCore, context: Option<&HitTestContext>) -> bool {
+    !capture_suppresses_hit(node, context)
+        && !matches!(node.used_display(), Display::None)
+        && node.style.text.visibility
+        // Content after a line-clamp clamp point is laid out but not
+        // rendered (css-overflow-4 §5.4.1): every fallback that would hand
+        // out the child itself skips it too.
+        && !node.layout.clamp_hidden
 }
 
 fn accepts_pointer_events(node: &WebCore) -> bool {
-    !matches!(node.style.pointer_events, PointerEvents::None)
+    !matches!(node.style.text.pointer_events, PointerEvents::None)
 }
 
 fn inline_text_owned_by_parent(node: &WebCore) -> bool {
@@ -1327,7 +1661,7 @@ fn is_non_atomic_inline_box(node: &WebCore) -> bool {
     }
     if matches!(
         node.tag.as_str(),
-        "br" | "img" | "input" | "select" | "textarea" | "video" | "canvas" | "iframe"
+        "br" | "img" | "input" | "select" | "textarea" | "video" | "canvas" | "iframe" | "svg"
     ) {
         return false;
     }
@@ -1346,18 +1680,32 @@ fn inline_hit_target(
 ) -> Option<u32> {
     // Only this inline formatting context: block/atomic children use the
     // normal box walk. Fragment boxes are already positioned and shaped.
+    let trimmed_text_overflow = !node.layout.border_rect.contains(point.0, point.1)
+        && (node.style.rare().text_box_trim != 0
+            || node.layout.rare_geometry.as_ref().is_some_and(|geometry| geometry.lines_trimmed));
     for child in node.children.iter().rev() {
-        if child.attributes.contains_key("inert")
-            || child.is_text_node()
+        if inert_box(child)
+            || capture_suppresses_hit(child, context)
             || child.tag.starts_with("::")
         {
+            continue;
+        }
+        if child.is_text_node() {
+            // Keep the published font fragments of a trimmed line available
+            // for hits beyond its block. The text belongs to the line owner.
+            if trimmed_text_overflow && subtree_visible_for_hit(child, context)
+                && accepts_pointer_events(child)
+                && child.layout.box_fragments.iter().any(|rect| rect.contains(point.0, point.1))
+            {
+                return Some(node.node_id);
+            }
             continue;
         }
         if !(is_non_atomic_inline_box(child) || child.used_display() == Display::Contents) {
             // Atomic inlines can paint beyond an ancestor inline's font box.
             // Use their normal geometry/transform/clip hit path, not that box.
             if child.style.is_inline_level() && !is_explicit_z_positioned(child) {
-                let child_pt = child_hit_point(child, point, viewport_pt, context);
+                let child_pt = child_hit_point(child, node, point, viewport_pt, context);
                 if let Some(hit) = hit_test_impl(child, child_pt, viewport_pt, button, context, HitPurpose::Pointer) {
                     return Some(hit.node_id);
                 }
@@ -1367,10 +1715,10 @@ fn inline_hit_target(
         if let Some(target) = inline_hit_target(child, point, viewport_pt, button, context) {
             return Some(target);
         }
-        if child.node_id == 0 || !child.style.visibility || !accepts_pointer_events(child) {
+        if child.node_id == 0 || !child.style.text.visibility || !accepts_pointer_events(child) {
             continue;
         }
-        let rtl = child.style.direction == Direction::RTL;
+        let rtl = child.style.text.direction == Direction::RTL;
         for (index, fragment) in child.layout.box_fragments.iter().enumerate() {
             let rect = child.layout.inline_fragment_border_rect(*fragment, index, rtl);
             if point.0 >= rect.x && point.0 < rect.x + rect.w && point.1 >= rect.y && point.1 < rect.y + rect.h {
@@ -1381,13 +1729,86 @@ fn inline_hit_target(
     None
 }
 
-fn is_hit_renderable(node: &WebCore) -> bool {
-    subtree_visible_for_hit(node)
-        && !node.attributes.contains_key("inert")
+fn is_hit_renderable(node: &WebCore, context: Option<&HitTestContext>) -> bool {
+    let scoped_overlay = context.is_some_and(|context| context.has_scoped_overlay(node));
+    (scoped_overlay || subtree_visible_for_hit(node, context))
+        && !inert_box(node)
         && node.tag != "::before"
         && node.tag != "::after"
-        && !(node.layout.border_rect.h <= 0.0
-            && matches!(node.style.overflow_y, Overflow::Hidden | Overflow::Clip))
+        && (scoped_overlay || !(node.layout.border_rect.h <= 0.0
+            && matches!(node.style.box_.overflow_y, Overflow::Hidden | Overflow::Clip)))
+}
+
+/// css-transforms-2 §6: the children of a used `preserve-3d` box that are
+/// drawn from their own planes in its context hit in depth order, nearest
+/// first, matching the painter's back-to-front sort of their reference box
+/// centers (`display_list_builder::sort_3d_context_participants_by_depth`).
+/// Where the hit point maps into a participant's plane, its depth there
+/// orders it instead, which is exact for intersecting planes (WPT
+/// `transform3d-sorting-006`).
+fn sort_3d_participants_by_depth(parent: &WebCore, entries: &mut [(&WebCore, (f32, f32))]) {
+    if !crate::renderer::transform_3d::used_preserve_3d(parent) { return; }
+    let slots: Vec<(usize, f32)> = entries.iter().enumerate()
+        .filter_map(|(index, (node, pt))| participant_depth(parent, node, *pt).map(|z| (index, z))).collect();
+    let indices: Vec<usize> = slots.iter().map(|(index, _)| *index).collect();
+    let mut depths: Vec<f32> = slots.iter().map(|(_, z)| *z).collect();
+    for i in 1..indices.len() {
+        let mut j = i;
+        while j > 0 && depths[j - 1] > depths[j] {
+            entries.swap(indices[j - 1], indices[j]);
+            depths.swap(j - 1, j);
+            j -= 1;
+        }
+    }
+}
+
+/// The projected depth (z/w in `parent`'s 3D context) of the box child
+/// `node` of a used `preserve-3d` `parent` at its local point `pt`, or at
+/// its reference box centre where `pt` does not project.
+fn participant_depth(parent: &WebCore, node: &WebCore, pt: (f32, f32)) -> Option<f32> {
+    use crate::renderer::transform_3d as t3d;
+    let context = HIT_CONTEXTS_3D.with(|contexts|
+        contexts.borrow().get(&(parent as *const WebCore as usize)).copied())?;
+    if stacking_order_level(node) != 0
+        || !parent.rendered_children().iter().any(|child| std::ptr::eq(child, node)) { return None; }
+    let ctx = TransformCtx { font_px: node.style.font_size_px(16.0, 16.0), root_font_px: 16.0,
+        viewport_w: 0.0, viewport_h: 0.0 };
+    let perspective = t3d::perspective_matrix4(parent,
+        (parent.layout.scroll_left, parent.layout.scroll_top), &ctx);
+    let rect = crate::types::transform_reference_rect_for_style(node, &node.style);
+    let m = t3d::plane_matrix4(node, &node.style, &rect, &ctx, perspective.as_ref(), Some(&context));
+    projected_depth(&m, pt).or_else(|| {
+        let (x, y) = (rect.x + rect.w / 2.0, rect.y + rect.h / 2.0);
+        let z = m[2] * x + m[6] * y + m[14];
+        z.is_finite().then_some(z)
+    })
+}
+
+fn projected_depth(m: &crate::types::Matrix4, pt: (f32, f32)) -> Option<f32> {
+    if !pt.0.is_finite() || !pt.1.is_finite() { return None; }
+    let (z, w) = (m[2] * pt.0 + m[6] * pt.1 + m[14], m[3] * pt.0 + m[7] * pt.1 + m[15]);
+    (w > 1e-6 && (z / w).is_finite()).then_some(z / w)
+}
+
+/// css-transforms-2 §6: a participant's hit at a point where its plane lies
+/// behind the plane of its `preserve-3d` parent, whose own decoration covers
+/// that point, belongs to the parent, as paint draws it over the child (WPT
+/// `css-transform-3d-transform-style` geometry).
+fn hidden_behind_parent_plane(parent: &WebCore, parent_pt: (f32, f32), child: &WebCore, child_pt: (f32, f32)) -> bool {
+    if !crate::renderer::transform_3d::used_preserve_3d(parent)
+        || !crate::renderer::display_list_builder::paints_block_decoration(parent) {
+        return false;
+    }
+    let b = parent.layout.border_rect;
+    if !(parent_pt.0 >= b.x && parent_pt.0 < b.right() && parent_pt.1 >= b.y && parent_pt.1 < b.bottom()) {
+        return false;
+    }
+    let Some(own) = HIT_CONTEXTS_3D.with(|contexts|
+        contexts.borrow().get(&(parent as *const WebCore as usize)).copied()) else { return false; };
+    match (projected_depth(&own, parent_pt), participant_depth(parent, child, child_pt)) {
+        (Some(own), Some(child)) => child < own - 0.01,
+        _ => false,
+    }
 }
 
 fn z_order_key(node: &WebCore) -> i32 {
@@ -1396,25 +1817,25 @@ fn z_order_key(node: &WebCore) -> i32 {
 
 fn is_hit_stacking_order_candidate(node: &WebCore, context: Option<&HitTestContext>) -> bool {
     is_stacking_order_candidate(node)
-        || (node.transform_applies()
-            && context.is_some_and(|context| context.transforms.contains_key(&node.node_id)))
+        || has_sampled_hit_stacking_transform(node, context)
 }
 
 fn creates_hit_stacking_context(node: &WebCore, context: Option<&HitTestContext>) -> bool {
-    let style = &node.style;
-    (is_explicit_z_positioned(node) && !style.z_index_is_auto)
-        || style.opacity < 1.0
-        || (node.transform_applies() && style.has_transform())
-        || node.will_change_creates_stacking_context(style)
-        || (node.transform_applies()
-            && context.is_some_and(|context| context.transforms.contains_key(&node.node_id)))
-        || !style.css_filter.ops.is_empty()
-        || !style.rare().backdrop_filter.is_empty()
-        || style.isolation
-        || style.mix_blend_mode != MixBlendMode::Normal
-        || matches!(style.position, Position::Fixed | Position::Sticky)
-        || node.has_layout_containment()
-        || node.has_paint_containment()
+    // Paint's own predicate (z-index, opacity, transform, filter, clip-path
+    // and mask, isolation, blend, fixed/sticky, containment, 3D grouping), so
+    // hit testing walks the stacking order paint draws. A transform the hit
+    // context gives the box (an animation not yet in the style) and a 3D
+    // containing block group it too.
+    crate::renderer::display_list_builder::creates_stacking_context(node)
+        || has_sampled_hit_stacking_transform(node, context)
+        || crate::layout::three_d_establishes_containing_block(node)
+}
+
+fn has_sampled_hit_stacking_transform(node: &WebCore, context: Option<&HitTestContext>) -> bool {
+    node.transform_applies() && context.is_some_and(|context| {
+        context.transforms.contains_key(&node.node_id)
+            || context.document.has_delayed_transform_hint(node.node_id)
+    })
 }
 
 fn collect_deferred_z_descendants_for_hit<'a>(
@@ -1432,11 +1853,14 @@ fn collect_deferred_z_descendants_for_hit<'a>(
         let (hits, deferred) = context.traversal_visits.get();
         context.traversal_visits.set((hits, deferred + 1));
     }
-    if !pt.0.is_finite()
-        || !pt.1.is_finite()
-        || !is_hit_renderable(node)
-        || !point_inside_clip_path(node, pt.0, pt.1)
-    {
+    if !pt.0.is_finite() || !pt.1.is_finite() || !is_hit_renderable(node, context) {
+        return;
+    }
+    if context.is_some_and(|context| context.has_scoped_overlay(node)) {
+        out.push((node, pt));
+        return;
+    }
+    if !point_inside_clip_path(node, pt.0, pt.1, context) {
         return;
     }
     if is_hit_stacking_order_candidate(node, context) {
@@ -1451,7 +1875,7 @@ fn collect_deferred_z_descendants_for_hit<'a>(
     // in the same stacking context. Without deferring them, a following block
     // whose border box overlaps the float's visual position can steal pointer
     // events from visible controls inside the float.
-    if !matches!(node.style.float, Float::None) {
+    if !matches!(node.style.box_.float, Float::None) {
         out.push((node, pt));
         return;
     }
@@ -1467,13 +1891,18 @@ fn collect_deferred_z_descendants_for_hit<'a>(
         if context.is_some_and(|context| !context.has_deferred_subtree(child)) {
             continue;
         }
-        let child_pt = child_hit_point(child, (px, py), viewport_pt, context);
+        let child_pt = child_hit_point(child, node, (px, py), viewport_pt, context);
         collect_deferred_z_descendants_for_hit(child, child_pt, viewport_pt, out, context);
     }
 }
 
 fn children_clipped_at(node: &WebCore, px: f32, py: f32, context: Option<&HitTestContext>) -> bool {
-    if node.skips_contents() || node.has_css_replacement_image() {
+    // An inline `<svg>` is one replaced box: its foreignObjects' boxes lie
+    // in their own user space and are hit through the svg CTM
+    // (`Document::svg_descendant_at`), never by this document-space walk.
+    if node.skips_contents() || node.has_css_replacement_image()
+        || crate::layout::foreign_object::svg_root_has_foreign_object(node)
+    {
         return true;
     }
     let Some(bounds) = children_clip_bounds(node, context) else {
@@ -1500,24 +1929,30 @@ fn point_in_children_clip_bounds(
     }
     if !node.has_paint_containment()
         && (!matches!(
-            node.style.overflow_x,
+            node.style.box_.overflow_x,
             Overflow::Hidden | Overflow::Clip | Overflow::Scroll | Overflow::Auto
         ) || !matches!(
-            node.style.overflow_y,
+            node.style.box_.overflow_y,
             Overflow::Hidden | Overflow::Clip | Overflow::Scroll | Overflow::Auto
         ))
     {
         return true;
     }
+    // css-borders-4 §3.9: a shaped box clips to its corner contour.
+    if let Some(contour) = crate::types::corner_geometry::style_contour(&node.style, &node.layout,
+        Rect::new(left, top, right - left, bottom - top), crate::types::ComputedStyle::INITIAL_FONT_SIZE_PX)
+    {
+        return crate::types::corner_geometry::contains(&contour, (px, py));
+    }
     if [
-        &node.style.border_top_left_radius,
-        &node.style.border_top_right_radius,
-        &node.style.border_bottom_right_radius,
-        &node.style.border_bottom_left_radius,
-        &node.style.border_top_left_radius_y,
-        &node.style.border_top_right_radius_y,
-        &node.style.border_bottom_right_radius_y,
-        &node.style.border_bottom_left_radius_y,
+        &node.style.border.border_top_left_radius,
+        &node.style.border.border_top_right_radius,
+        &node.style.border.border_bottom_right_radius,
+        &node.style.border.border_bottom_left_radius,
+        &node.style.border.border_top_left_radius_y,
+        &node.style.border.border_top_right_radius_y,
+        &node.style.border.border_bottom_right_radius_y,
+        &node.style.border.border_bottom_left_radius_y,
     ]
     .iter()
     .all(|radius| matches!(radius, CssLength::Zero))
@@ -1552,12 +1987,12 @@ fn children_clip_bounds(node: &WebCore, context: Option<&HitTestContext>) -> Opt
     }
     let clip_x = node.has_paint_containment()
         || matches!(
-            node.style.overflow_x,
+            node.style.box_.overflow_x,
             Overflow::Hidden | Overflow::Clip | Overflow::Scroll | Overflow::Auto
         );
     let clip_y = node.has_paint_containment()
         || matches!(
-            node.style.overflow_y,
+            node.style.box_.overflow_y,
             Overflow::Hidden | Overflow::Clip | Overflow::Scroll | Overflow::Auto
         );
     if !clip_x && !clip_y {
@@ -1576,34 +2011,176 @@ fn children_clip_bounds(node: &WebCore, context: Option<&HitTestContext>) -> Opt
     Some(context.map_or_else(resolve, |context| context.overflow_bounds(node, resolve)))
 }
 
-fn point_inside_clip_path(node: &WebCore, x: f32, y: f32) -> bool {
+/// css-masking-1 §5: outside a `url()` clip-path's clipping region a box
+/// does not hit. The region is the `<clipPath>` paint rasterizes
+/// (`svg::paint::rasterize_css_clip_path`, as `clip_path_url_mask` calls
+/// it), sampled at the point's pixel. A reference that resolves to nothing
+/// clips nothing, as in paint; without a document context nothing is clipped.
+#[inline(never)]
+fn point_inside_url_clip_path(node: &WebCore, x: f32, y: f32, context: Option<&HitTestContext>) -> bool {
+    let (Some(source), Some(context)) = (node.style.effects.clip_path.source.as_ref(), context) else {
+        return true;
+    };
+    url_clip_path_sample(node, source, x, y, context).unwrap_or(true)
+}
+
+/// A rasterized tile of a box's `url()` clip: (coverage RGBA, width,
+/// height, rect in border-box coordinates), or `None` when the reference
+/// does not resolve (nothing is clipped).
+type UrlClipTile = Option<std::sync::Arc<(Vec<u8>, u32, u32, crate::types::Rect)>>;
+
+/// Which tile of which box's clip, for which layout: a pointer moving over a
+/// clipped box samples the cached tile instead of rasterizing the clipPath
+/// on every move. Any layout pass bumps `layout_generation` (an SVG
+/// structure change relayouts its root, `Document::flush_svg_structure`).
+#[derive(Clone, PartialEq)]
+struct UrlClipTileKey {
+    document: u64,
+    generation: u64,
+    node: u32,
+    size: (u32, u32),
+    source: std::sync::Arc<str>,
+    tile: (i32, i32),
+}
+
+/// Side of a cached hit-test clip tile, in CSS pixels.
+const URL_CLIP_TILE: f32 = 256.0;
+
+thread_local! {
+    static URL_CLIP_TILES: std::cell::RefCell<std::collections::VecDeque<(UrlClipTileKey, UrlClipTile)>> =
+        const { std::cell::RefCell::new(std::collections::VecDeque::new()) };
+}
+#[cfg(test)]
+thread_local! {
+    pub(crate) static URL_CLIP_RASTERS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+fn url_clip_path_sample(node: &WebCore, source: &std::sync::Arc<str>, x: f32, y: f32, context: &HitTestContext)
+    -> Option<bool> {
+    let border = node.layout.border_rect;
+    let (local_x, local_y) = (x - border.x, y - border.y);
+    let key = UrlClipTileKey {
+        document: context.document.document_serial,
+        generation: context.document.layout_generation,
+        node: node.node_id,
+        size: (border.w.to_bits(), border.h.to_bits()),
+        source: source.clone(),
+        tile: ((local_x / URL_CLIP_TILE).floor() as i32, (local_y / URL_CLIP_TILE).floor() as i32),
+    };
+    let cached = URL_CLIP_TILES.with(|tiles| tiles.borrow().iter()
+        .find(|(entry, _)| *entry == key).map(|(_, tile)| tile.clone()));
+    let tile = match cached {
+        Some(tile) => tile,
+        None => {
+            let mut external_missed = false;
+            let tile = url_clip_path_tile(node, source, key.tile, context, &mut external_missed)
+                .map(std::sync::Arc::new);
+            // External misses are not cached: completion repaints without
+            // changing layout. A running request contributes empty coverage.
+            if external_missed {
+                let (url, _) = crate::svg::tree::paint_url_token(source)?;
+                return crate::renderer::display_list_builder::external_clip_path_is_loading(
+                    url, &context.document.base_url).then_some(false);
+            }
+            URL_CLIP_TILES.with(|tiles| {
+                let mut tiles = tiles.borrow_mut();
+                if tiles.len() >= 16 { tiles.pop_front(); }
+                tiles.push_back((key, tile.clone()));
+            });
+            tile
+        }
+    };
+    let (pixels, width, height, rect) = &*tile?;
+    let column = (local_x - rect.x).floor();
+    let row = (local_y - rect.y).floor();
+    if column < 0.0 || row < 0.0 || column >= *width as f32 || row >= *height as f32 { return Some(false); }
+    let index = (row as usize * *width as usize + column as usize) * 4 + 3;
+    Some(pixels.get(index).is_some_and(|alpha| *alpha >= 128))
+}
+
+/// Rasterizes one `URL_CLIP_TILE` square of `node`'s `url()` clip at
+/// 1x, as paint does (`display_list_builder::clip_path_url_mask`).
+#[inline(never)]
+fn url_clip_path_tile(node: &WebCore, source: &str, tile: (i32, i32), context: &HitTestContext,
+    external_missed: &mut bool) -> Option<(Vec<u8>, u32, u32, crate::types::Rect)> {
+    #[cfg(test)]
+    URL_CLIP_RASTERS.with(|count| count.set(count.get() + 1));
+    let source = source.trim();
+    let inner = source.get(..4).filter(|name| name.eq_ignore_ascii_case("url("))
+        .and(source.strip_suffix(')')).map(|value| value[4..].trim())?;
+    let url = inner.trim_matches(|c| c == '"' || c == '\'');
+    let document = context.document;
+    let base_url = document.base_url.as_str();
+    let external;
+    let (svg, fragment, dom_root, ids) = match crate::images::same_document_mask_fragment(url, base_url) {
+        Some(fragment) => {
+            let (ids, masks) = context.svg_resources
+                .get_or_init(|| crate::svg::paint::document_svg_resources(&document.root));
+            let definition = masks.get(fragment.as_ref())?;
+            (definition.document, fragment.into_owned(), definition.dom_root, Some(ids))
+        }
+        None => {
+            let loaded = crate::renderer::display_list_builder::external_filter_document(url, base_url);
+            *external_missed = loaded.is_none();
+            external = loaded?;
+            (external.0.as_ref(), external.1.clone(), None, None)
+        }
+    };
+    let border = node.layout.border_rect;
+    let transform = crate::types::TransformCtx {
+        font_px: node.style.font_size_px(16.0, 16.0),
+        root_font_px: 16.0,
+        viewport_w: document.viewport_w,
+        viewport_h: document.viewport_h,
+    };
+    let window = crate::types::Rect::new(tile.0 as f32 * URL_CLIP_TILE, tile.1 as f32 * URL_CLIP_TILE,
+        URL_CLIP_TILE, URL_CLIP_TILE);
+    crate::svg::paint::rasterize_css_clip_path(svg, &fragment, dom_root, ids, (border.w, border.h), transform,
+        crate::svg::paint::CssMaskRasterContext { scale: 1.0, sample_window: window, origin: (0.0, 0.0) }, None)
+}
+
+/// Whether `(x, y)` is inside `path` filled with `rule`: the pixel-centre
+/// sample of a 1x1 aliased mask placed on the point, the rasterizer paint
+/// clips with.
+fn point_inside_path(path: &tiny_skia::Path, rule: tiny_skia::FillRule, x: f32, y: f32) -> bool {
+    use crate::renderer::raster_guard::GuardedMaskDraw;
+    let bounds = path.bounds();
+    if x < bounds.x() || x > bounds.right() || y < bounds.y() || y > bounds.bottom() {
+        return false;
+    }
+    let Some(mut mask) = tiny_skia::Mask::new(1, 1) else { return false };
+    mask.guarded_fill_path(path, rule, false, tiny_skia::Transform::from_translate(0.5 - x, 0.5 - y));
+    mask.data()[0] != 0
+}
+
+fn point_inside_clip_path(node: &WebCore, x: f32, y: f32, context: Option<&HitTestContext>) -> bool {
+    // A foreignObject's own `clip-path` is an SVG clip in its user space,
+    // applied by the svg walk (`Document::svg_clip_admits`).
+    if crate::layout::foreign_object::is_foreign_object(node) { return true; }
     if crate::css::legacy_clip_rect(node, 0.0, 0.0).is_some_and(|rect| {
         x < rect.x || x >= rect.x + rect.w || y < rect.y || y >= rect.y + rect.h
     }) {
         return false;
     }
-    let reference = node.style.clip_path.reference_rect(&node.layout);
+    let reference = node.style.effects.clip_path.node_reference_rect(node);
     let b = &reference;
     let font_px = node.style.font_size_px(16.0, 16.0);
-    match node.style.clip_path.kind {
-        ClipPathKind::None => true,
+    match node.style.effects.clip_path.kind {
+        ClipPathKind::None => point_inside_url_clip_path(node, x, y, context),
         ClipPathKind::Box => {
-            let (rx, ry) =
-                node.style
-                    .clip_path
-                    .reference_box_radii(&node.style, &node.layout, 16.0);
+            let (rx, ry) = node.style.effects.clip_path.node_reference_box_radii(node, 16.0);
             point_inside_rounded_clip_box(*b, rx, ry, x, y)
         }
         ClipPathKind::Inset => {
-            let rect = node.style.clip_path.inset_rect(*b, font_px, 16.0);
+            let rect = node.style.effects.clip_path.inset_rect(*b, font_px, 16.0);
             let (rx, ry) = node
                 .style
-                .clip_path
-                .inset_round_radii(&node.style, rect, font_px, 16.0);
+                .effects.clip_path
+                .inset_round_radii(&node.style, rect, *b, font_px, 16.0);
             point_inside_rounded_clip_box(rect, rx, ry, x, y)
         }
         ClipPathKind::Circle => {
-            let rect = node.style.clip_path.circle_rect(*b, font_px, 16.0);
+            let rect = node.style.effects.clip_path.circle_rect(*b, font_px, 16.0);
             let r = rect.w * 0.5;
             let cx = rect.x + r;
             let cy = rect.y + r;
@@ -1612,7 +2189,7 @@ fn point_inside_clip_path(node: &WebCore, x: f32, y: f32) -> bool {
             dx * dx + dy * dy <= r * r
         }
         ClipPathKind::Ellipse => {
-            let rect = node.style.clip_path.ellipse_rect(*b, font_px, 16.0);
+            let rect = node.style.effects.clip_path.ellipse_rect(*b, font_px, 16.0);
             let rx = rect.w * 0.5;
             let ry = rect.h * 0.5;
             if rx <= 0.0 || ry <= 0.0 {
@@ -1623,6 +2200,16 @@ fn point_inside_clip_path(node: &WebCore, x: f32, y: f32) -> bool {
             let nx = (x - cx) / rx;
             let ny = (y - cy) / ry;
             nx * nx + ny * ny <= 1.0
+        }
+        // css-shapes-2 `shape()`: the curved path paint clips with
+        // (`display_list_builder::clip_path_svg`), not its flattened outline.
+        ClipPathKind::Polygon if !node.style.effects.clip_path.shape.is_empty() => {
+            let clip = &node.style.effects.clip_path;
+            let Some(path) = crate::types::css_types_extra::shape_path(&clip.shape, *b, font_px, 16.0) else {
+                return false;
+            };
+            let rule = if clip.polygon_even_odd { tiny_skia::FillRule::EvenOdd } else { tiny_skia::FillRule::Winding };
+            point_inside_path(&path, rule, x, y)
         }
         ClipPathKind::Polygon => point_inside_clip_polygon(node, x, y, font_px),
         ClipPathKind::Path => {
@@ -1644,16 +2231,7 @@ fn point_inside_clip_path(node: &WebCore, x: f32, y: f32) -> bool {
             {
                 return false;
             }
-            let Some(mut mask) = tiny_skia::Mask::new(1, 1) else {
-                return false;
-            };
-            mask.fill_path(
-                path.as_ref(),
-                *rule,
-                false,
-                tiny_skia::Transform::from_translate(0.5 - local_x, 0.5 - local_y),
-            );
-            mask.data()[0] != 0
+            point_inside_path(path, *rule, local_x, local_y)
         }
     }
 }
@@ -1684,19 +2262,21 @@ fn point_inside_rounded_clip_box(b: Rect, rx: [f32; 4], ry: [f32; 4], x: f32, y:
 }
 
 fn point_inside_clip_polygon(node: &WebCore, x: f32, y: f32, font_px: f32) -> bool {
-    let b = node.style.clip_path.reference_rect(&node.layout);
-    let points = &node.style.clip_path.points;
-    if points.len() < 3 {
+    let b = node.style.effects.clip_path.node_reference_rect(node);
+    let clip = &node.style.effects.clip_path;
+    let points = &clip.points;
+    if points.len() < 3 && clip.shape.is_empty() {
         return false;
     }
 
     let root_font_px = crate::types::ComputedStyle::INITIAL_FONT_SIZE_PX;
-    let rounded = node.style.clip_path.polygon_round.as_ref().map(|_| {
-        node.style
-            .clip_path
-            .polygon_outline(b, font_px, root_font_px)
-    });
+    // Rounded polygons and `shape()` hit-test their flattened outline.
+    let rounded = (clip.polygon_round.is_some() || !clip.shape.is_empty())
+        .then(|| clip.polygon_outline(b, font_px, root_font_px));
     let count = rounded.as_ref().map_or(points.len(), Vec::len);
+    if count < 3 {
+        return false;
+    }
     let coordinate = |index: usize| {
         if let Some(outline) = rounded.as_ref() {
             (outline[index].0 - b.x, outline[index].1 - b.y)
@@ -1723,11 +2303,58 @@ fn point_inside_clip_polygon(node: &WebCore, x: f32, y: f32, font_px: f32) -> bo
         }
         prev = i;
     }
-    if node.style.clip_path.polygon_even_odd {
+    if node.style.effects.clip_path.polygon_even_odd {
         winding % 2 != 0
     } else {
         winding != 0
     }
+}
+
+/// A block split between columns keeps its first fragment as its border box
+/// and also owns its later fragments (`layout::block::layout_columns`).
+fn in_split_block_fragment(node: &WebCore, x: f32, y: f32) -> bool {
+    crate::layout::block::fragmentable_display(node)
+        && node.layout.box_fragments.len() > 1
+        && node.layout.box_fragments.iter().any(|fragment| fragment.contains(x, y))
+}
+
+fn point_in_multicol_text_line(owner: &WebCore, x: f32, y: f32) -> bool {
+    if owner.layout.line_cache.is_empty() || owner.layout.inline_flow_geometry().is_some()
+        || !owner.layout.multicol.as_deref().is_some_and(|geometry|
+            geometry.rows.iter().any(|row| row.line_ranges.is_some()))
+    {
+        return false;
+    }
+    owner.layout.physical_line_rect(snap_to_physical_text_line(owner, x, y)).contains(x, y)
+}
+
+fn snap_to_physical_text_line(owner: &WebCore, x: f32, y: f32) -> &LayoutLine {
+    let lines = &owner.layout.line_cache;
+    if let Some(geometry) = owner.layout.multicol.as_deref() {
+        let origin = owner.layout.content_rect;
+        let mut nearest: Option<(f32, std::ops::Range<usize>)> = None;
+        for row in &geometry.rows {
+            let Some(ranges) = row.line_ranges.as_deref() else { continue; };
+            for (column, range) in ranges.iter().enumerate() {
+                if range.is_empty() || lines.get(range.clone()).is_none() { continue; }
+                let Some(rect) = row.column_rect(column) else { continue; };
+                let dx = (origin.x + rect.x - x).max(0.0).max(x - origin.x - rect.right());
+                let dy = (origin.y + rect.y - y).max(0.0).max(y - origin.y - rect.bottom());
+                let distance = dx + dy;
+                if nearest.as_ref().is_none_or(|(best, logical)| {
+                    distance < *best || (distance == *best && range.start < logical.start)
+                }) {
+                    nearest = Some((distance, range.clone()));
+                }
+            }
+        }
+        if let Some((_, range)) = nearest {
+            // Only each column's slice is Y-monotonic; retain logical cache order
+            // for caret offsets and break physical-distance ties in that order.
+            return snap_to_line(&lines[range], y);
+        }
+    }
+    snap_to_line(lines, y)
 }
 
 fn snap_to_line(lines: &[LayoutLine], y: f32) -> &LayoutLine {
@@ -1864,11 +2491,11 @@ fn inline_offset_of_by_id(
     acc: &mut usize,
     root: bool,
 ) -> Option<usize> {
-    if !root && !node.is_text_node() && (matches!(node.used_display(), Display::InlineBlock | Display::InlineFlex | Display::InlineGrid)
+    if !root && !node.is_text_node() && (matches!(node.used_display(), Display::InlineBlock | Display::InlineFlex | Display::InlineGrid | Display::InlineTable)
         || node.is_atomic_inline_replaced()
-        || node.style.is_block_level() && node.tag != "anonymous-block"
-        || node.style.float != Float::None
-        || matches!(node.style.position, Position::Absolute | Position::Fixed)) {
+        || node.style.is_block_level() && !node.is_layout_wrapper()
+        || node.style.box_.float != Float::None
+        || matches!(node.style.box_.position, Position::Absolute | Position::Fixed)) {
         return None;
     }
     if matches!(node.used_display(), Display::None) {
@@ -1960,13 +2587,16 @@ fn deepest_box_at(
     _button: u8,
     context: Option<&HitTestContext>,
 ) -> Option<u32> {
-    if !pt.0.is_finite() || !pt.1.is_finite() || !subtree_visible_for_hit(node) {
+    if !pt.0.is_finite() || !pt.1.is_finite() {
         return None;
     }
-    if node.attributes.contains_key("inert") {
+    if scoped_overlay_hit(node, viewport_pt, _button, context) {
+        return Some(node.node_id);
+    }
+    if !subtree_visible_for_hit(node, context) || inert_box(node) {
         return None;
     }
-    if !point_inside_clip_path(node, pt.0, pt.1) {
+    if !point_inside_clip_path(node, pt.0, pt.1, context) {
         return None;
     }
     // ⛔ The SECOND tree walker — `hit_test_impl` above is not the only road
@@ -1986,7 +2616,7 @@ fn deepest_box_at(
         if context.is_some_and(|context| !context.has_deferred_subtree(child)) {
             continue;
         }
-        let child_pt = child_hit_point(child, (px, py), viewport_pt, context);
+        let child_pt = child_hit_point(child, node, (px, py), viewport_pt, context);
         collect_deferred_z_descendants_for_hit(
             child,
             child_pt,
@@ -1996,24 +2626,32 @@ fn deepest_box_at(
         );
     }
     z_descendants.retain(|(child, _)| {
-        is_hit_renderable(child) && stacking_order_level(child) >= 0
+        is_hit_renderable(child, context) && stacking_order_level(child) >= 0
     });
     z_descendants.sort_by_key(|(child, _)| z_order_key(child));
+    sort_3d_participants_by_depth(node, &mut z_descendants);
     for (child, child_pt) in z_descendants.into_iter().rev() {
         if is_non_atomic_inline_box(child) {
             continue;
         }
+        if hidden_behind_parent_plane(node, pt, child, child_pt) {
+            continue;
+        }
         let b = &child.layout.border_rect;
+        // A positioned box split over columns is hit in any of its
+        // fragments (css-break-3 §2), not only its first.
         let in_border = child_pt.0 >= b.x
             && child_pt.0 < b.x + b.w
             && child_pt.1 >= b.y
-            && child_pt.1 < b.y + b.h;
+            && child_pt.1 < b.y + b.h
+            || in_split_block_fragment(child, child_pt.0, child_pt.1);
         if let Some(r) = deepest_box_at(child, child_pt, viewport_pt, _button, context) {
             return Some(r);
         }
         if in_border
+            && !capture_suppresses_hit(child, context)
             && accepts_pointer_events(child)
-            && point_inside_clip_path(child, child_pt.0, child_pt.1)
+            && point_inside_clip_path(child, child_pt.0, child_pt.1, context)
         {
             return Some(child.node_id);
         }
@@ -2022,26 +2660,27 @@ fn deepest_box_at(
         // ⛔ Skipped HERE, not by the recursive call: each of these loops falls
         // back to `return Some(child.node_id)` when the recursion finds nothing
         // deeper, so a child that refused the hit would be returned anyway.
-        if child.attributes.contains_key("inert") {
+        if inert_box(child) {
             continue;
         }
-        if is_hit_stacking_order_candidate(child, context) || !subtree_visible_for_hit(child) {
+        if is_hit_stacking_order_candidate(child, context) || !subtree_visible_for_hit(child, context) {
             continue;
         }
         if is_non_atomic_inline_box(child) {
             continue;
         }
         // The second walker needs the same mapping — see `to_local`.
-        let (cx, cy) = child_hit_point(child, (px, py), viewport_pt, context);
+        let (cx, cy) = child_hit_point(child, node, (px, py), viewport_pt, context);
         let m = &child.layout.margin_rect;
-        let in_margin = cx >= m.x && cx < m.x + m.w && cy >= m.y && cy < m.y + m.h;
+        let in_margin = (cx >= m.x && cx < m.x + m.w && cy >= m.y && cy < m.y + m.h)
+            || in_split_block_fragment(child, cx, cy);
         if in_margin || point_in_children_clip_area(child, cx, cy, context)
             || context.is_none_or(|context| context.has_inline_overflow_subtree(child))
         {
             if let Some(r) = deepest_box_at(child, (cx, cy), viewport_pt, _button, context) {
                 return Some(r);
             }
-            if in_margin && accepts_pointer_events(child) && point_inside_clip_path(child, cx, cy) {
+            if in_margin && accepts_pointer_events(child) && point_inside_clip_path(child, cx, cy, context) {
                 return Some(child.node_id);
             }
         }
@@ -2099,6 +2738,230 @@ pub(crate) fn link_for_pointer_target(root: &WebCore, target_id: u32) -> Option<
     }
     if target_id == 0 { return None; }
     walk(root, target_id, None).flatten().map(str::to_owned)
+}
+
+#[cfg(test)]
+mod multicol_text_hit_tests {
+    use super::*;
+
+    fn document(direction: &str) -> Document {
+        layout_source(&format!(
+            "<style>body{{margin:13px}}#columns{{width:320px;height:40px;padding:7px;\
+             border:3px solid black;column-count:3;column-gap:10px;column-fill:auto;\
+             font:16px 'Rune Cache Fixture';line-height:20px;direction:{direction}}}</style>\
+             <div id=columns>a&#233;<br>a&#233;<br>a&#233;<br>a&#233;<br>\
+             a&#233;<br>a&#233;<br>a&#233;<br>a&#233;</div>"
+        ))
+    }
+
+    fn layout_source(source: &str) -> Document {
+        let mut doc = crate::parse_html(source);
+        let mut fonts = crate::layout::inline_layout::cache_test_font_system(false);
+        fonts.db_mut().set_sans_serif_family("Rune Cache Fixture");
+        let mut engine = crate::layout::LayoutEngine::new();
+        engine.font_system = Some(&mut fonts);
+        engine.viewport_h = 240.0;
+        engine.layout(&mut doc, 900.0);
+        doc
+    }
+
+    fn owner(doc: &Document) -> &WebCore {
+        doc.get_node(doc.get_element_by_id("columns").unwrap()).unwrap()
+    }
+
+    fn row(owner: &WebCore) -> &MulticolRow {
+        owner.layout.multicol.as_deref().unwrap().rows.iter()
+            .find(|row| row.line_ranges.is_some()).expect("inline column ranges")
+    }
+
+    #[test]
+    fn multicol_text_hits_same_y_use_physical_columns_ltr_and_rtl() {
+        for direction in ["ltr", "rtl"] {
+            let doc = document(direction);
+            let owner = owner(&doc);
+            let row = row(owner);
+            let ranges = row.line_ranges.as_deref().unwrap();
+            assert!(ranges.len() >= 4, "fixture must generate an overflow column");
+            assert_eq!(owner.layout.line_cache.len(), 8);
+            assert!(owner.layout.line_cache.windows(2)
+                .all(|pair| pair[0].text_start < pair[1].text_start));
+            let flat = collect_flat_text(owner);
+            let y = owner.layout.line_cache[ranges[0].start].y + 5.0;
+            for (column, range) in ranges.iter().enumerate() {
+                let rect = row.column_rect(column).unwrap();
+                let expected = &owner.layout.line_cache[range.start];
+                let x = if column < 3 {
+                    owner.layout.content_rect.x + rect.x + rect.w / 2.0
+                } else { expected.x + expected.width / 2.0 };
+                assert_eq!(expected.y + 5.0, y);
+                assert!(std::ptr::eq(snap_to_physical_text_line(owner, x, y), expected),
+                    "{direction}/column={column}");
+                let hit = point_to_hit(&doc.root, (x, y), 0).unwrap();
+                assert_eq!(hit.node_id, owner.node_id);
+                assert_eq!(hit.local_offset,
+                    get_offset_from_x(&flat, &owner.layout.inline_runs, expected, x));
+            }
+        }
+    }
+
+    #[test]
+    fn multicol_text_hits_gaps_and_overflow_keep_logical_ties() {
+        for direction in ["ltr", "rtl"] {
+            let doc = document(direction);
+            let owner = owner(&doc);
+            let row = row(owner);
+            let ranges = row.line_ranges.as_deref().unwrap();
+            for column in 0..ranges.len() - 1 {
+                let a = row.column_rect(column).unwrap();
+                let b = row.column_rect(column + 1).unwrap();
+                let (left, right) = if a.x < b.x { (a, b) } else { (b, a) };
+                let x = owner.layout.content_rect.x + (left.right() + right.x) / 2.0;
+                let y = owner.layout.line_cache[ranges[column].start].y + 5.0;
+                assert!(std::ptr::eq(snap_to_physical_text_line(owner, x, y),
+                    &owner.layout.line_cache[ranges[column].start]), "{direction}/gap={column}");
+                for (delta, selected) in if direction == "ltr" {
+                    [(-1.0, column), (1.0, column + 1)]
+                } else { [(-1.0, column + 1), (1.0, column)] } {
+                    assert!(std::ptr::eq(snap_to_physical_text_line(owner, x + delta, y),
+                        &owner.layout.line_cache[ranges[selected].start]));
+                }
+            }
+            for (column, range) in ranges.iter().enumerate() {
+                let rect = row.column_rect(column).unwrap();
+                let x = owner.layout.content_rect.x + rect.x + rect.w / 2.0;
+                for (y, index) in [(-100.0, range.start), (1000.0, range.end - 1)] {
+                    assert!(std::ptr::eq(snap_to_physical_text_line(owner, x, y),
+                        &owner.layout.line_cache[index]), "{direction}/column={column}/y={y}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn multicol_text_hits_preserve_logical_utf8_caret_boundaries() {
+        for direction in ["ltr", "rtl"] {
+            let doc = document(direction);
+            let owner = owner(&doc);
+            let flat = collect_flat_text(owner);
+            for line in &owner.layout.line_cache {
+                assert!(flat[line.text_start..].starts_with("a\u{e9}"));
+                for boundary in [0, 1, 3] {
+                    let x = line.x + line.char_x[boundary];
+                    let y = line.y + line.height / 2.0;
+                    let selected = snap_to_physical_text_line(owner, x, y);
+                    assert!(std::ptr::eq(selected, line));
+                    let offset = get_offset_from_x(&flat, &owner.layout.inline_runs, selected, x);
+                    assert_eq!(offset, line.text_start + boundary, "{direction}/x={x}/y={y}");
+                    assert!(flat.is_char_boundary(offset));
+                    if owner.layout.border_rect.contains(x, y) {
+                        let hit = point_to_hit(&doc.root, (x, y), 0).unwrap();
+                        assert_eq!((hit.node_id, hit.local_offset), (owner.node_id, offset));
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn multicol_published_overflow_text_and_links_respect_ancestor_rounded_clip() {
+        for overflow in ["visible", "hidden", "clip"] {
+            let doc = layout_source(&format!(
+                "<style>body{{margin:0}}#clip{{margin-left:100px;width:160px;height:60px;\
+                 overflow:{overflow};border-radius:30px}}#columns{{width:120px;height:40px;\
+                 columns:2;column-gap:20px;column-fill:auto;font:16px 'Rune Cache Fixture';\
+                 line-height:20px}}</style><div id=clip><div><div id=columns>\
+                 <a id=link href='/columns'>aa<br>bb<br>cc<br>dd<br>ee<br>ff<br>gg<br>hh</a>\
+                 </div></div></div>"
+            ));
+            let owner = owner(&doc);
+            let link = doc.get_element_by_id("link").unwrap();
+            let ranges = row(owner).line_ranges.as_deref().unwrap();
+            assert_eq!(ranges.len(), 4);
+            let context = HitTestContext::for_document(&doc);
+            // Column 2 is outside the multicol owner but partly inside the
+            // ancestor's clip; column 3 is wholly beyond the clip's right edge.
+            for (line_index, rounded_corner, beyond_clip) in [
+                (ranges[2].start, true, false),
+                (ranges[2].end - 1, false, false),
+                (ranges[3].start, false, true),
+            ] {
+                let line = &owner.layout.line_cache[line_index];
+                let point = (line.x + 1.0, line.y + if rounded_corner { 1.0 } else { 10.0 });
+                assert!(!owner.layout.border_rect.contains(point.0, point.1));
+                let visible = overflow == "visible" || (!rounded_corner && !beyond_clip);
+                for sample in [None, Some(&context)] {
+                    let text = point_to_hit_scrolled_with_context(
+                        &doc.root, point, (0.0, 0.0), 0, sample);
+                    let pointer = pointer_target_scrolled_with_context(
+                        &doc.root, point, (0.0, 0.0), 0, sample);
+                    if visible {
+                        let text = text.unwrap();
+                        assert_eq!((text.node_id, text.local_offset), (owner.node_id,
+                            get_offset_from_x(&collect_flat_text(owner), &owner.layout.inline_runs,
+                                line, point.0)), "{overflow}/{line_index}");
+                        assert_eq!(pointer, Some(link), "{overflow}/{line_index}");
+                    } else {
+                        assert_ne!(text.map(|hit| hit.node_id), Some(owner.node_id),
+                            "{overflow}/{line_index}");
+                        assert_ne!(pointer, Some(link), "{overflow}/{line_index}");
+                    }
+                }
+            }
+            // Empty overflow-column space is not a new owner pointer/text box.
+            let line = &owner.layout.line_cache[ranges[3].start];
+            let empty = (line.x + 50.0, line.y + 10.0);
+            assert_ne!(point_to_hit(&doc.root, empty, 0).map(|hit| hit.node_id), Some(owner.node_id));
+            assert_ne!(pointer_target_scrolled_with_context(
+                &doc.root, empty, (0.0, 0.0), 0, None), Some(owner.node_id));
+        }
+    }
+
+    #[test]
+    fn multicol_published_nested_atoms_precede_parent_owned_text() {
+        for direction in ["ltr", "rtl"] {
+            let doc = layout_source(&format!(
+                "<style>body{{margin:100px}}#columns{{width:220px;columns:2;column-gap:20px;\
+                 direction:{direction};font:16px 'Rune Cache Fixture';line-height:20px}}\
+                 #atom{{display:inline-block;width:24px;height:12px;padding:0;border:0;\
+                 vertical-align:top}}</style><div id=columns><span id=wrapper>aa<br>bb<br>\
+                 <span><button id=atom>Go</button></span>cc<br>dd</span></div>"
+            ));
+            let owner = owner(&doc);
+            let atom = doc.get_node(doc.get_element_by_id("atom").unwrap()).unwrap();
+            let rect = atom.layout.border_rect;
+            let point = (rect.x + rect.w / 2.0, rect.y + rect.h / 2.0);
+            let context = HitTestContext::for_document(&doc);
+            for sample in [None, Some(&context)] {
+                let hit = point_to_hit_scrolled_with_context(
+                    &doc.root, point, (0.0, 0.0), 0, sample).unwrap();
+                assert_eq!(hit.node_id, atom.node_id, "{direction}");
+                assert_eq!(pointer_target_scrolled_with_context(
+                    &doc.root, point, (0.0, 0.0), 0, sample), Some(atom.node_id));
+                // The wrapper's own text must still resolve in its paragraph.
+                let line = &owner.layout.line_cache[3];
+                let text_point = (line.x + line.width / 2.0, line.y + line.height / 2.0);
+                let text = point_to_hit_scrolled_with_context(
+                    &doc.root, text_point, (0.0, 0.0), 0, sample).unwrap();
+                assert_eq!(text.node_id, owner.node_id, "{direction}");
+                assert_eq!(text.local_offset, get_offset_from_x(&collect_flat_text(owner),
+                    &owner.layout.inline_runs, line, text_point.0));
+            }
+        }
+    }
+
+    #[test]
+    fn multicol_owner_rounded_clip_blocks_text_but_preserves_box_pointer_fallback() {
+        let doc = layout_source(
+            "<style>body{margin:0}#columns{width:120px;height:40px;columns:2;column-gap:20px;\
+             overflow:hidden;border-radius:20px;font:16px 'Rune Cache Fixture';line-height:20px}\
+             </style><div id=columns>aa<br>bb<br>cc<br>dd</div>"
+        );
+        let owner = owner(&doc);
+        let point = (owner.layout.border_rect.x + 1.0, owner.layout.border_rect.y + 1.0);
+        assert!(point_to_hit(owner, point, 0).is_none());
+        assert_eq!(pointer_target_scrolled_with_context(
+            owner, point, (0.0, 0.0), 0, None), Some(owner.node_id));
+    }
 }
 
 #[cfg(test)]
@@ -2191,7 +3054,7 @@ mod sampled_transform_tests {
         let mut doc = preparation_benchmark_document(&html);
         for unknown in [false, true] {
             if unknown {
-                std::sync::Arc::make_mut(&mut doc.root.style).position = Position::Fixed;
+                std::sync::Arc::make_mut(&mut doc.root.style).box_.position = Position::Fixed;
             }
             let eager = HitTestContext::with_vertical_bounds(&doc, true);
             let lazy = HitTestContext::for_document(&doc);
@@ -2424,7 +3287,7 @@ mod sampled_transform_tests {
             let mut node = WebCore::new("div");
             node.node_id = 0;
             let style = std::sync::Arc::make_mut(&mut node.style);
-            style.display = Display::Block;
+            style.box_.display = Display::Block;
             crate::css::apply_property(style, "transform", &format!("translateX({index}px)"));
             node.layout.border_rect = Rect::new(0.0, 0.0, 20.0, 20.0);
             node
@@ -2450,12 +3313,12 @@ mod sampled_transform_tests {
     fn overflowing_bounds_chain(depth: usize) -> Document {
         let mut node = WebCore::new("button");
         node.node_id = depth as u32 + 2;
-        std::sync::Arc::make_mut(&mut node.style).display = Display::Block;
+        std::sync::Arc::make_mut(&mut node.style).box_.display = Display::Block;
         node.layout.border_rect = Rect::new(0.0, 100.0, 20.0, 20.0);
         for id in (1..=depth).rev() {
             let mut parent = WebCore::new("div");
             parent.node_id = id as u32;
-            std::sync::Arc::make_mut(&mut parent.style).display = Display::Block;
+            std::sync::Arc::make_mut(&mut parent.style).box_.display = Display::Block;
             parent.layout.border_rect = Rect::new(0.0, 0.0, 20.0, 1.0);
             parent.children.push(node);
             node = parent;
@@ -2511,8 +3374,8 @@ mod sampled_transform_tests {
         for exclusion in ["fixed", "sticky", "transform", "animation", "scroll"] {
             let mut doc = overflowing_bounds_chain(8);
             match exclusion {
-                "fixed" => std::sync::Arc::make_mut(&mut doc.root.style).position = Position::Fixed,
-                "sticky" => std::sync::Arc::make_mut(&mut doc.root.style).position = Position::Sticky,
+                "fixed" => std::sync::Arc::make_mut(&mut doc.root.style).box_.position = Position::Fixed,
+                "sticky" => std::sync::Arc::make_mut(&mut doc.root.style).box_.position = Position::Sticky,
                 "transform" => crate::css::apply_property(std::sync::Arc::make_mut(&mut doc.root.style),
                     "transform", "translateY(20px)"),
                 "animation" => {
@@ -2651,10 +3514,10 @@ mod sampled_transform_tests {
         }
         fn prepare(node: &mut WebCore, position: Position) {
             let style = std::sync::Arc::make_mut(&mut node.style);
-            style.display = Display::Block;
-            style.position = position;
-            style.z_index_is_auto = true;
-            style.pointer_events = PointerEvents::None;
+            style.box_.display = Display::Block;
+            style.box_.position = position;
+            style.box_.z_index_is_auto = true;
+            style.text.pointer_events = PointerEvents::None;
             node.layout.border_rect = Rect::new(0.0, 0.0, 100.0, 10.0);
             node.layout.margin_rect = Rect::new(0.0, 0.0, 100.0, 60.0);
             node.layout.box_fragments = vec![Rect::new(0.0, 40.0, 100.0, 20.0)];
@@ -2713,14 +3576,14 @@ mod sampled_transform_tests {
         let mut doc = crate::parse_html("<body></body>");
         let mut hidden = WebCore::new("anonymous-block");
         hidden.node_id = 0;
-        std::sync::Arc::make_mut(&mut hidden.style).display = Display::None;
+        std::sync::Arc::make_mut(&mut hidden.style).box_.display = Display::None;
         let mut hidden_candidate = WebCore::new("a");
-        std::sync::Arc::make_mut(&mut hidden_candidate.style).position = Position::Absolute;
+        std::sync::Arc::make_mut(&mut hidden_candidate.style).box_.position = Position::Absolute;
         hidden.children.push(hidden_candidate);
         let mut visible = WebCore::new("anonymous-block");
         visible.node_id = 0;
         let mut visible_candidate = WebCore::new("a");
-        std::sync::Arc::make_mut(&mut visible_candidate.style).float = Float::Left;
+        std::sync::Arc::make_mut(&mut visible_candidate.style).box_.float = Float::Left;
         visible.children.push(visible_candidate);
         doc.root.children = vec![hidden, visible];
         let context = HitTestContext::for_document(&doc);
@@ -2736,15 +3599,22 @@ mod sampled_transform_tests {
         let mut doc = crate::parse_html("<body></body>");
         let mut sticky = WebCore::new("div");
         sticky.node_id = 42;
-        std::sync::Arc::make_mut(&mut sticky.style).position = Position::Sticky;
-        std::sync::Arc::make_mut(&mut sticky.style).display = Display::None;
+        std::sync::Arc::make_mut(&mut sticky.style).box_.position = Position::Sticky;
+        std::sync::Arc::make_mut(&mut sticky.style).box_.display = Display::None;
         let mut candidate = WebCore::new("a");
-        std::sync::Arc::make_mut(&mut candidate.style).position = Position::Absolute;
+        std::sync::Arc::make_mut(&mut candidate.style).box_.position = Position::Absolute;
         doc.root.children = vec![sticky, candidate];
         let context = HitTestContext::for_document(&doc);
         let mut candidates = Vec::new();
-        collect_deferred_z_descendants_for_hit(&doc.root, (0.0, 0.0), (0.0, 0.0),
-            &mut candidates, Some(&context));
+        // Walk the root's children as the hit walkers do: the root itself is
+        // a stacking context (the UA `:root { view-transition-name: root }`,
+        // css-view-transitions-1, which paint's predicate counts), so
+        // collecting from it would return just the root.
+        for child in doc.root.rendered_children() {
+            if !context.has_deferred_subtree(child) { continue; }
+            collect_deferred_z_descendants_for_hit(child, (0.0, 0.0), (0.0, 0.0),
+                &mut candidates, Some(&context));
+        }
         assert_eq!(candidates.len(), 1);
         assert!(std::ptr::eq(candidates[0].0, &doc.root.children[1]));
         assert!(context.sticky_offsets.borrow().is_empty());
@@ -2783,8 +3653,8 @@ mod sampled_transform_tests {
             for column in 0..8 {
                 let mut child = WebCore::new("div");
                 let style = std::sync::Arc::make_mut(&mut child.style);
-                if (row + column) % 11 == 0 { style.float = Float::Left; }
-                if (row + column) % 17 == 0 { style.position = Position::Absolute; }
+                if (row + column) % 11 == 0 { style.box_.float = Float::Left; }
+                if (row + column) % 17 == 0 { style.box_.position = Position::Absolute; }
                 wrapper.children.push(child);
             }
             doc.root.children.push(wrapper);
@@ -2792,7 +3662,7 @@ mod sampled_transform_tests {
         doc.root.children.push(WebCore::new("aside"));
         for changed in [false, true, false] {
             std::sync::Arc::make_mut(&mut doc.root.children.last_mut().unwrap().style)
-                .float = if changed { Float::Right } else { Float::None };
+                .box_.float = if changed { Float::Right } else { Float::None };
             let mut expected = std::collections::HashSet::new();
             let mut pending = vec![(&doc.root, false)];
             while let Some((node, ready)) = pending.pop() {
@@ -2800,7 +3670,7 @@ mod sampled_transform_tests {
                     pending.push((node, true));
                     pending.extend(node.effective_children().iter().map(|child| (child, false)));
                 } else if is_explicit_z_positioned(node)
-                    || !matches!(node.style.float, Float::None)
+                    || !matches!(node.style.box_.float, Float::None)
                     || node.effective_children().iter()
                         .any(|child| expected.contains(&(child as *const WebCore)))
                 {
@@ -2821,7 +3691,7 @@ mod sampled_transform_tests {
             for id in (1..=depth + 1).rev() {
                 let mut parent = WebCore::new("div");
                 parent.node_id = id as u32;
-                std::sync::Arc::make_mut(&mut parent.style).display = Display::Block;
+                std::sync::Arc::make_mut(&mut parent.style).box_.display = Display::Block;
                 let rect = Rect::new(0.0, 0.0, 100.0, 1.0);
                 parent.layout.border_rect = rect;
                 parent.layout.padding_rect = rect;
@@ -2859,13 +3729,13 @@ mod sampled_transform_tests {
             candidate.layout.content_rect = candidate.layout.border_rect;
             candidate.layout.padding_rect = candidate.layout.border_rect;
             let style = std::sync::Arc::make_mut(&mut candidate.style);
-            style.display = Display::Block;
-            if floated { style.float = Float::Left; } else { style.position = Position::Absolute; }
+            style.box_.display = Display::Block;
+            if floated { style.box_.float = Float::Left; } else { style.box_.position = Position::Absolute; }
             wrapper.children.push(candidate);
             let mut static_sibling = WebCore::new("anonymous-block");
-            std::sync::Arc::make_mut(&mut static_sibling.style).display = Display::Block;
-            std::sync::Arc::make_mut(&mut wrapper.style).display = Display::Block;
-            std::sync::Arc::make_mut(&mut root.style).display = Display::Block;
+            std::sync::Arc::make_mut(&mut static_sibling.style).box_.display = Display::Block;
+            std::sync::Arc::make_mut(&mut wrapper.style).box_.display = Display::Block;
+            std::sync::Arc::make_mut(&mut root.style).box_.display = Display::Block;
             root.children = vec![wrapper, static_sibling];
             let mut doc = crate::parse_html("<body></body>");
             doc.root = root;
@@ -2896,6 +3766,29 @@ mod sampled_transform_tests {
 
     fn target(doc: &Document, point: (f32, f32)) -> Option<u32> {
         doc.pointer_hit(point, 0)
+    }
+
+    #[test]
+    fn trimmed_text_overflow_uses_published_font_fragments_and_clipping() {
+        for overflow in ["visible", "clip"] {
+            let doc = document(&format!(
+                "<body style='margin:0'><div style='height:100px'></div>\
+                 <div id=trimmed style='font:64px/2 sans-serif;text-box:trim-both ex alphabetic;overflow:{overflow}'>X</div>"
+            ));
+            let trimmed = doc.get_element_by_id("trimmed").unwrap();
+            let owner = doc.get_node(trimmed).unwrap();
+            let text = owner.children.iter().find(|child| child.is_text_node()).unwrap();
+            let [fragment] = text.layout.box_fragments.as_slice() else {
+                panic!("expected one positioned text fragment: {:?}", text.layout.box_fragments);
+            };
+            let border = owner.layout.border_rect;
+            assert!(fragment.y < border.y && fragment.bottom() > border.bottom());
+            let x = fragment.x + fragment.w / 2.0;
+            let y = (fragment.y + border.y) / 2.0;
+            assert_eq!(doc.element_from_point(x, y) == Some(trimmed), overflow == "visible");
+            assert_eq!(doc.element_from_point(x, border.y + border.h / 2.0), Some(trimmed));
+            assert_ne!(doc.element_from_point(x, fragment.y - 1.0), Some(trimmed));
+        }
     }
 
     #[test]
@@ -2946,7 +3839,7 @@ mod sampled_transform_tests {
             id
         );
         assert_eq!(
-            doc.get_node(id).unwrap().style.transform,
+            doc.get_node(id).unwrap().style.effects.transform,
             "translateX(130px)"
         );
     }
@@ -3045,8 +3938,6 @@ mod sampled_transform_tests {
 
 #[cfg(test)]
 mod sticky_pointer_tests {
-    use super::*;
-
     #[test]
     fn sticky_header_absolute_link_tracks_scroll_for_hover_and_activation() {
         let mut doc = crate::parse_html(
@@ -3163,11 +4054,11 @@ mod overflow_clip_tests {
         node.layout.padding_rect = Rect::new(10.0, 10.0, 120.0, 120.0);
         node.layout.content_rect = Rect::new(20.0, 20.0, 100.0, 100.0);
         let style = std::sync::Arc::make_mut(&mut node.style);
-        style.overflow_x = Overflow::Clip;
-        style.overflow_y = Overflow::Clip;
+        style.box_.overflow_x = Overflow::Clip;
+        style.box_.overflow_y = Overflow::Clip;
         style.overflow_clip_margin = "content-box 5px".into();
-        style.border_top_left_radius = CssLength::Px(20.0);
-        style.border_top_left_radius_y = CssLength::Px(20.0);
+        style.border.border_top_left_radius = CssLength::Px(20.0);
+        style.border.border_top_left_radius_y = CssLength::Px(20.0);
 
         assert!(children_clipped_at(&node, 15.1, 15.1, None));
         assert!(!children_clipped_at(&node, 20.0, 16.0, None));
@@ -3189,7 +4080,7 @@ mod entry_display_tests {
         struct Restore(bool);
         impl Drop for Restore { fn drop(&mut self) { LEGACY.with(|flag| flag.set(self.0)); } }
         let _restore = Restore(LEGACY.with(|flag| flag.replace(true)));
-        HitTestContext::prepare(doc, bounds, lazy)
+        HitTestContext::prepare(doc, &doc.root, bounds, lazy)
     }
 
     fn layout(html: &str, scale: f32) -> Document {
@@ -3214,7 +4105,7 @@ mod entry_display_tests {
     }
 
     fn pair(doc: &Document, bounds: bool, lazy: bool) -> (HitTestContext<'_>, HitTestContext<'_>) {
-        let actual = HitTestContext::prepare(doc, bounds, lazy);
+        let actual = HitTestContext::prepare(doc, &doc.root, bounds, lazy);
         let original = legacy_context(doc, bounds, lazy);
         let entries = entered_nodes(doc);
         assert_eq!(actual.preparation_display_resolutions, entries, "one gate resolution per entry");
@@ -3240,7 +4131,7 @@ mod entry_display_tests {
                 "<i></i>".repeat(width), "<b></b>".repeat(128));
             let mut doc = layout(&html, 1.0);
             for hidden_root in [false, true] {
-                if hidden_root { std::sync::Arc::make_mut(&mut doc.root.style).display = Display::None; }
+                if hidden_root { std::sync::Arc::make_mut(&mut doc.root.style).box_.display = Display::None; }
                 for (bounds, lazy) in [(false, true), (false, false), (true, false)] {
                     let (actual, original) = pair(&doc, bounds, lazy);
                     if hidden_root {
@@ -3322,4 +4213,10 @@ mod entry_display_tests {
             }
         }
     }
+}
+
+/// css-ui-4 §6.1: an inert box and its subtree take no part in hit testing,
+/// whether from the `inert` attribute or `interactivity: inert`.
+fn inert_box(node: &WebCore) -> bool {
+    node.style.text.interactivity_inert || node.attributes.contains_key("inert")
 }

@@ -63,21 +63,26 @@ pub fn first_strong_direction(text: &str) -> Option<Direction> {
 
 /// HTML `dir=auto` uses the first strong character outside independently
 /// directed descendants. Stop as soon as that character is found.
-pub fn first_strong_direction_in_subtree(root: &WebCore) -> Option<Direction> {
-    let mut pending = vec![root];
-    while let Some(node) = pending.pop() {
-        if matches!(node.tag.as_str(), "script" | "style" | "#comment")
-            || (!std::ptr::eq(node, root) && matches!(node.tag.as_str(), "bdi" | "textarea"))
-        {
-            continue;
-        }
-        if !std::ptr::eq(node, root)
-            && node.attributes.get("dir").is_some_and(|dir| {
+/// HTML "contained text auto directionality": whether the walk skips
+/// `node` (and its subtree). `script`/`style`/comments never count; below
+/// the root, `bdi`, `textarea`, an element with a valid `dir`, and a
+/// shadow-tree slot showing assigned nodes are skipped. The one rule both
+/// walkers use (this one and `SelectorTreeView::auto_direction`).
+pub(crate) fn auto_direction_skips(node: &WebCore, is_root: bool) -> bool {
+    matches!(node.tag.as_str(), "script" | "style" | "#comment")
+        || !is_root && (matches!(node.tag.as_str(), "bdi" | "textarea")
+            || crate::types::is_slot_showing_assigned_nodes(node)
+            || node.attributes.get("dir").is_some_and(|dir| {
                 dir.eq_ignore_ascii_case("ltr")
                     || dir.eq_ignore_ascii_case("rtl")
                     || dir.eq_ignore_ascii_case("auto")
-            })
-        {
+            }))
+}
+
+pub fn first_strong_direction_in_subtree(root: &WebCore) -> Option<Direction> {
+    let mut pending = vec![root];
+    while let Some(node) = pending.pop() {
+        if auto_direction_skips(node, std::ptr::eq(node, root)) {
             continue;
         }
         if let Some(direction) = first_strong_direction(&node.text) {
@@ -88,7 +93,52 @@ pub fn first_strong_direction_in_subtree(root: &WebCore) -> Option<Direction> {
     None
 }
 
+/// The direction a `dir=auto` shadow-tree slot takes from its assigned
+/// nodes, kept on the slot by `Document::update_slot_auto_directions`
+/// ("rtl"/"ltr"; absent while the slot shows its fallback).
+pub(crate) const SLOT_AUTO_DIRECTION_KEY: &str = "__webcore_slot_auto_direction";
+
+thread_local! {
+    /// The slot directions of one `Document::matches` query
+    /// (`SlotDirectionScope`); they win over the stored answers.
+    static SLOT_DIRECTIONS: std::cell::RefCell<Option<Vec<(u32, Option<Direction>)>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Keeps current slot directions in force for one selector query.
+pub(crate) struct SlotDirectionScope(Option<Vec<(u32, Option<Direction>)>>);
+
+impl SlotDirectionScope {
+    pub(crate) fn enter(entries: Vec<(u32, Option<Direction>)>) -> Self {
+        SlotDirectionScope(SLOT_DIRECTIONS.with(|scope| scope.replace(Some(entries))))
+    }
+}
+
+impl Drop for SlotDirectionScope {
+    fn drop(&mut self) {
+        let previous = self.0.take();
+        SLOT_DIRECTIONS.with(|scope| *scope.borrow_mut() = previous);
+    }
+}
+
+/// `node`'s auto direction from its assigned nodes when it is a slot that
+/// has some (HTML §3.2.6.4), else `None`.
+pub(crate) fn slot_assigned_direction(node: &WebCore) -> Option<Direction> {
+    if node.tag != "slot" { return None; }
+    // Scope active and naming this slot: its current answer wins.
+    if let Some(Some(found)) = SLOT_DIRECTIONS.with(|scope| scope.borrow().as_ref()
+        .map(|entries| entries.iter().find(|(id, _)| *id == node.node_id).map(|(_, direction)| *direction)))
+    {
+        return found;
+    }
+    match node.data.get(SLOT_AUTO_DIRECTION_KEY)?.as_str() {
+        "rtl" => Some(Direction::RTL),
+        _ => Some(Direction::LTR),
+    }
+}
+
 pub fn html_auto_direction(node: &WebCore) -> Direction {
+    if let Some(direction) = slot_assigned_direction(node) { return direction; }
     if node.tag == "input" {
         let input_type = node.attributes.get("type").map(String::as_str).unwrap_or("text");
         if ![
@@ -122,7 +172,7 @@ pub fn detect_direction_in_range(text: &str, start: usize, length: usize) -> Dir
 /// Populate `line.visual_segments` with BiDi-reordered runs.
 /// If the line is pure LTR, `visual_segments` is cleared (renderer uses logical order).
 /// Mirrors LayoutEngine::ResolveBidiLine in C++.
-/// Uses bidi.levels directly (NOT reorder_line which returns Cow<str>).
+/// Preserves source byte ranges and applies UAX #9 L1 before visual ordering.
 pub fn resolve_bidi_line(
     text: &str,
     line: &mut LayoutLine,
@@ -190,102 +240,203 @@ pub fn resolve_bidi_line(
         Direction::LTR => Level::ltr(),
         Direction::RTL => Level::rtl(),
     });
+    // UAX #9 resolves neutrals over the paragraph (rules W1-N2), not the
+    // line: no-break spaces ending a wrapped line between two Latin words
+    // stay left-to-right in a right-to-left paragraph (WPT
+    // css-writing-modes `block-flow-direction-002-ref`, which wraps
+    // `S&nbsp;&nbsp;&nbsp;` lines). Neutrals at either end of the line are
+    // resolved with the text beyond it up to the nearest strong character;
+    // the line itself is then reordered (L1, L2).
+    let (before, after) = if unicode_bidi == UnicodeBidi::Plaintext {
+        ("", "")
+    } else {
+        bidi_line_context(text, byte_start, byte_end)
+    };
+    let context_owned: String;
+    let (analysed, offset) = if before.is_empty() && after.is_empty() {
+        (line_text, 0)
+    } else {
+        context_owned = [before, line_text, after].concat()
+            .chars().map(|c| if matches!(c, '\n' | '\r') { ' ' } else { c }).collect();
+        (context_owned.as_str(), before.len())
+    };
     #[cfg(test)]
     { ascii_bidi_work::record(2, 1); ascii_bidi_work::record(3, line_text.len()); }
-    let bidi = BidiInfo::new(line_text, para_level);
+    let bidi = BidiInfo::new(analysed, para_level);
     if bidi.paragraphs.is_empty() {
         line.visual_segments.clear();
         return;
     }
+    let line_range = offset..offset + line_text.len();
     // Fast path: no RTL and paragraph is LTR
-    let has_rtl = bidi.levels.iter().any(|l| l.is_rtl());
+    let has_rtl = bidi.levels[line_range.clone()].iter().any(|l| l.is_rtl());
     if !has_rtl && para_dir == Direction::LTR {
         line.visual_segments.clear();
         return;
     }
 
-    // char→byte table
-    let char_bytes: Vec<usize> = line_text.char_indices().map(|(b, _)| b).collect();
-    let char_count = char_bytes.len();
-
-    // Build level runs: group consecutive chars by embedding level
-    #[derive(Clone)]
-    struct LevelRun {
-        start: usize,
-        end: usize,
-        level: u8,
-    }
-    let mut runs: Vec<LevelRun> = Vec::new();
-    if char_count > 0 && !bidi.levels.is_empty() {
-        let mut run_start = 0usize;
-        let mut cur_lv = bidi.levels[0].number();
-        for ci in 1..=char_count {
-            // unicode-bidi levels are indexed by UTF-8 byte, not character.
-            let next_lv = if ci < char_count {
-                bidi.levels[char_bytes[ci]].number()
-            } else {
-                cur_lv
-            };
-            if ci == char_count || next_lv != cur_lv {
-                runs.push(LevelRun {
-                    start: run_start,
-                    end: ci,
-                    level: cur_lv,
-                });
-                run_start = ci;
-                cur_lv = next_lv;
-            }
-        }
-    }
-
-    // UAX#9 L2: reverse runs from max level down to min odd level
-    if !runs.is_empty() {
-        let max_lv = runs.iter().map(|r| r.level).max().unwrap_or(0);
-        let min_odd = runs
-            .iter()
-            .map(|r| r.level)
-            .filter(|&n| n & 1 == 1)
-            .min()
-            .unwrap_or(max_lv | 1);
-        for threshold in (min_odd..=max_lv).rev() {
-            let mut i = 0;
-            while i < runs.len() {
-                if runs[i].level >= threshold {
-                    let mut j = i + 1;
-                    while j < runs.len() && runs[j].level >= threshold {
-                        j += 1;
-                    }
-                    runs[i..j].reverse();
-                    i = j;
-                } else {
-                    i += 1;
-                }
-            }
-        }
-    }
-
+    // CSS Text 3 white-space phase II points separators and trailing white
+    // space to UAX #9 L1. Raw levels precede that reset; visual_runs applies
+    // L1 and L2 while retaining byte ranges and each run's internal direction.
     line.visual_segments.clear();
-    for run in &runs {
-        let seg_byte_start = if run.start < char_count {
-            char_bytes[run.start]
-        } else {
-            line_text.len()
-        };
-        let seg_byte_end = if run.end < char_count {
-            char_bytes[run.end]
-        } else {
-            line_text.len()
-        };
-        if seg_byte_end <= seg_byte_start {
-            continue;
+    for paragraph in &bidi.paragraphs {
+        let start = paragraph.range.start.max(line_range.start);
+        let end = paragraph.range.end.min(line_range.end);
+        if start >= end { continue; }
+        let (levels, runs) = bidi.visual_runs(paragraph, start..end);
+        for run in runs {
+            line.visual_segments.push(VisualSegment {
+                logical_start: byte_start + run.start - offset,
+                length: run.end - run.start,
+                level: levels[run.start].number(),
+                x: 0.0,
+                width: 0.0,
+            });
         }
-        line.visual_segments.push(VisualSegment {
-            logical_start: byte_start + seg_byte_start,
-            length: seg_byte_end - seg_byte_start,
-            level: run.level,
-            x: 0.0,
-            width: 0.0,
-        });
+    }
+}
+
+thread_local! {
+    /// Whether the line being resolved starts after, and ends at, a forced
+    /// break that has no flat text (`<br>`).
+    static FORCED_BREAK_EDGES: std::cell::Cell<(bool, bool)> = const { std::cell::Cell::new((false, false)) };
+}
+
+/// HTML renders `<br>` as a line feed, a UAX #9 paragraph separator (class
+/// B), but it has no flat text here: while this guard lives, a line that
+/// starts after one or ends at one takes no neutral-resolution context from
+/// beyond it (WPT css-text `text-justify-and-trailing-spaces-003-ref`:
+/// `XX&nbsp;&nbsp;&nbsp;XX&nbsp;<br>XXX` in a right-to-left block keeps its
+/// last no-break space at the paragraph's level, on the left).
+pub(crate) struct ForcedBreakEdges((bool, bool));
+
+impl ForcedBreakEdges {
+    pub(crate) fn enter(before: bool, after: bool) -> Self {
+        Self(FORCED_BREAK_EDGES.with(|edges| edges.replace((before, after))))
+    }
+}
+
+impl Drop for ForcedBreakEdges {
+    fn drop(&mut self) {
+        FORCED_BREAK_EDGES.with(|edges| edges.set(self.0));
+    }
+}
+
+/// The text just outside `start..end` that UAX #9 needs to resolve neutral
+/// characters at the line's ends: from the nearest strong (or number)
+/// character before a neutral first character, and up to the nearest one
+/// after a neutral last character. Bounded, and empty at paragraph
+/// separators or explicit formatting characters.
+fn bidi_line_context(text: &str, start: usize, end: usize) -> (&str, &str) {
+    const LIMIT: usize = 256;
+    let (break_before, break_after) = FORCED_BREAK_EDGES.with(|edges| edges.get());
+    fn neutral(ch: char) -> Option<bool> {
+        use BidiClass::*;
+        match unicode_bidi::bidi_class(ch) {
+            L | R | AL | EN | AN => Some(false),
+            B | LRE | RLE | LRO | RLO | PDF | LRI | RLI | FSI | PDI => None,
+            _ => Some(true),
+        }
+    }
+    let line = &text[start..end];
+    let mut from = start;
+    if !break_before && line.chars().next().and_then(neutral) == Some(true) {
+        for (index, ch) in text[..start].char_indices().rev() {
+            if start - index > LIMIT { break; }
+            match neutral(ch) {
+                None => break,
+                Some(true) => {}
+                Some(false) => { from = index; break; }
+            }
+        }
+    }
+    let mut to = end;
+    if !break_after && line.chars().next_back().and_then(neutral) == Some(true) {
+        for (index, ch) in text[end..].char_indices() {
+            if index > LIMIT { break; }
+            match neutral(ch) {
+                None => break,
+                Some(true) => {}
+                Some(false) => { to = end + index + ch.len_utf8(); break; }
+            }
+        }
+    }
+    // Context without a strong character changes nothing.
+    let before = if from < start { &text[from..start] } else { "" };
+    let after = if to > end { &text[end..to] } else { "" };
+    (before, after)
+}
+
+/// `resolve_bidi_line` with UAX #9 controls inserted at source byte offsets,
+/// as CSS Writing Modes 4 §2.4.2 maps nested inline `unicode-bidi` values.
+/// Segments map back to source bytes; the controls own no segment.
+pub fn resolve_bidi_line_with_controls(
+    text: &str,
+    line: &mut LayoutLine,
+    para_dir: Direction,
+    unicode_bidi: UnicodeBidi,
+    controls: &[(usize, &'static str)],
+) {
+    let byte_start = line.text_start;
+    let byte_end = byte_start + line.text_length;
+    if controls.is_empty() || byte_end > text.len() || line.text_length == 0
+        || !text.is_char_boundary(byte_start) || !text.is_char_boundary(byte_end)
+        || matches!(unicode_bidi, UnicodeBidi::Override | UnicodeBidi::IsolateOverride)
+    {
+        resolve_bidi_line(text, line, para_dir, unicode_bidi);
+        return;
+    }
+    let mut augmented = String::with_capacity(line.text_length + controls.len() * 6);
+    // Source offset (relative to the line) of each augmented byte; None for controls.
+    let mut source = Vec::with_capacity(augmented.capacity());
+    let mut cursor = byte_start;
+    let mut copy_to = |augmented: &mut String, source: &mut Vec<Option<usize>>, cursor: &mut usize, to: usize| {
+        let to = to.clamp(*cursor, byte_end);
+        for (offset, ch) in text[*cursor..to].char_indices() {
+            let ch = if matches!(ch, '\n' | '\r') { ' ' } else { ch };
+            augmented.push(ch);
+            source.extend((0..ch.len_utf8()).map(|k| Some(*cursor - byte_start + offset + k)));
+        }
+        *cursor = to;
+    };
+    for &(offset, control) in controls {
+        if !text.is_char_boundary(offset.clamp(byte_start, byte_end)) { continue; }
+        copy_to(&mut augmented, &mut source, &mut cursor, offset);
+        augmented.push_str(control);
+        source.extend((0..control.len()).map(|_| None));
+    }
+    copy_to(&mut augmented, &mut source, &mut cursor, byte_end);
+    let para_dir = if unicode_bidi == UnicodeBidi::Plaintext {
+        detect_paragraph_direction(&text[byte_start..byte_end])
+    } else {
+        para_dir
+    };
+    let bidi = BidiInfo::new(&augmented, Some(match para_dir {
+        Direction::LTR => Level::ltr(),
+        Direction::RTL => Level::rtl(),
+    }));
+    line.visual_segments.clear();
+    if !bidi.levels.iter().zip(&source).any(|(level, source)| source.is_some() && level.is_rtl())
+        && para_dir == Direction::LTR
+    {
+        return;
+    }
+    for paragraph in &bidi.paragraphs {
+        let (levels, runs) = bidi.visual_runs(paragraph, paragraph.range.clone());
+        for run in runs {
+            // Controls only sit between source characters, so a run's source
+            // bytes are contiguous.
+            let Some(first) = (run.start..run.end).find(|&i| source[i].is_some()) else { continue; };
+            let last = (run.start..run.end).rev().find(|&i| source[i].is_some()).unwrap();
+            let (start, end) = (source[first].unwrap(), source[last].unwrap() + 1);
+            line.visual_segments.push(VisualSegment {
+                logical_start: byte_start + start,
+                length: end - start,
+                level: levels[first].number(),
+                x: 0.0,
+                width: 0.0,
+            });
+        }
     }
 }
 
@@ -650,6 +801,7 @@ mod ascii_ltr_bidi_tests {
                 a.extra_space_per_word, a.text_x_offset].map(f32::to_bits),
                 [b.x, b.y, b.width, b.height, b.ascent, b.descent,
                 b.extra_space_per_word, b.text_x_offset].map(f32::to_bits));
+            assert_eq!(a.word_justify_from, b.word_justify_from);
             assert_eq!(a.char_x.iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
                 b.char_x.iter().map(|x| x.to_bits()).collect::<Vec<_>>());
             assert_eq!(format!("{:?}", a.visual_segments), format!("{:?}", b.visual_segments));
@@ -696,4 +848,304 @@ mod ascii_ltr_bidi_tests {
             }
         }
     }
+}
+
+/// Unicode joining types (ArabicShaping.txt) of the Arabic, Syriac and
+/// N'Ko letters; anything else is `None` (non-joining). One table for
+/// layout's joined advances (`inline_layout::join_cursive_across_texts`)
+/// and carets, and paint's join context (`join_context_text`).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Joining { Dual, Right, Causing, Transparent, None }
+
+pub(crate) fn joining_type(ch: char) -> Joining {
+    let code = ch as u32;
+    match code {
+        0x200d | 0x0640 | 0x07fa | 0x180a => Joining::Causing,
+        // Mongolian and Adlam (ArabicShaping.txt; WPT css-text `shaping-023`..`-025`).
+        0x180b..=0x180d | 0x180f | 0x1885 | 0x1886 | 0x18a9 | 0x1e944..=0x1e94b => Joining::Transparent,
+        0x1807 | 0x1820..=0x1878 | 0x1887..=0x18a8 | 0x18aa | 0x1e900..=0x1e943 => Joining::Dual,
+        0x0610..=0x061a | 0x064b..=0x065f | 0x0670 | 0x06d6..=0x06dc | 0x06df..=0x06e4 | 0x06e7 | 0x06e8
+        | 0x06ea..=0x06ed | 0x0711 | 0x0730..=0x074a | 0x07eb..=0x07f3 | 0x08ca..=0x08e1 | 0x08e3..=0x08ff
+        | 0x200b | 0x034f | 0xfe00..=0xfe0f | 0x00ad => Joining::Transparent,
+        0x0622..=0x0625 | 0x0627 | 0x0629 | 0x062f..=0x0632 | 0x0648 | 0x0671..=0x0673 | 0x0675..=0x0677
+        | 0x0688..=0x0699 | 0x06c0 | 0x06c3..=0x06cb | 0x06cd | 0x06cf | 0x06d2 | 0x06d3 | 0x06d5
+        | 0x06ee | 0x06ef | 0x0759..=0x075b | 0x076b | 0x076c | 0x0771 | 0x0773 | 0x0774 | 0x0778 | 0x0779
+        | 0x08aa..=0x08ac | 0x08ae | 0x08b1 | 0x08b2 | 0x08b9 | 0x0710 | 0x0715..=0x0719 | 0x071e | 0x0728
+        | 0x072a | 0x072c | 0x072f | 0x074d => Joining::Right,
+        0x0620 | 0x0626 | 0x0628 | 0x062a..=0x062e | 0x0633..=0x063f | 0x0641..=0x0647 | 0x0649 | 0x064a
+        | 0x066e | 0x066f | 0x0678..=0x0687 | 0x069a..=0x06bf | 0x06c1 | 0x06c2 | 0x06cc | 0x06ce | 0x06d0
+        | 0x06d1 | 0x06fa..=0x06fc | 0x06ff | 0x0750..=0x077f | 0x08a0..=0x08c8 | 0x0712..=0x072f
+        | 0x074e | 0x074f | 0x07ca..=0x07ea => Joining::Dual,
+        _ => Joining::None,
+    }
+}
+
+/// css-text-3 §7.1: the word-separator characters, which take `word-spacing`
+/// and are inter-word justification opportunities (§6.4): the space, the
+/// no-break space, the Ethiopic word space, the Aegean word separators, the
+/// Ugaritic word divider and the Phoenician word separator. The one
+/// predicate for layout (items, carets, intrinsic sizes) and paint
+/// (advances, replay), so their counts cannot drift apart.
+pub(crate) fn is_word_separator(ch: char) -> bool {
+    matches!(ch, ' ' | '\u{a0}' | '\u{1361}' | '\u{10100}' | '\u{10101}' | '\u{1039f}' | '\u{1091f}')
+}
+
+/// css-text-3 §8.2: letter-spacing goes after each typographic character
+/// unit, an extended grapheme cluster, not after each character or glyph.
+/// The units of `text` as (start, end, spaced): a unit takes spacing unless
+/// its first character is one `letter_spacing_skips_after` exempts
+/// (cursive letters, zero-width format controls). Layout counts the spaced
+/// units (`inline_letter_tracking`); paint gives each unit its own span
+/// (`display_list_replay::shape_control_text`), so both agree on `s` per
+/// unit, a `e` + U+0301 or a Devanagari conjunct included.
+pub(crate) fn letter_spacing_units(text: &str) -> impl Iterator<Item = (usize, usize, bool)> + '_ {
+    use unicode_segmentation::UnicodeSegmentation;
+    let mut previous = None;
+    // ASCII has no extending characters and nothing letter-spacing skips:
+    // each byte but a CR before LF is its own spaced unit.
+    let ascii = text.is_ascii().then(|| text.bytes().enumerate()
+        .filter(move |&(at, byte)| !(byte == b'\r' && text.as_bytes().get(at + 1) == Some(&b'\n')))
+        .map(move |(at, byte)| (at - usize::from(byte == b'\n' && at > 0 && text.as_bytes()[at - 1] == b'\r'), at + 1)));
+    let ascii_units = ascii.into_iter().flatten().map(|(start, end)| (start, end, true));
+    let graphemes = (!text.is_ascii()).then(|| text.grapheme_indices(true)).into_iter().flatten();
+    ascii_units.chain(graphemes.map(move |(start, unit)| {
+        let first = unit.chars().next().unwrap_or(' ');
+        let spaced = !crate::layout::inline_layout::letter_spacing_skips_after(previous, first);
+        previous = unit.chars().next_back();
+        (start, start + unit.len(), spaced)
+    }))
+}
+
+/// css-text-3 §7.3: whether shaping breaks at `node`'s `left` (else right)
+/// edge: inline-axis margin, border or padding on that side, or bidi
+/// isolation (`unicode-bidi: isolate`/`isolate-override`/`plaintext`, or a
+/// `dir` attribute, which HTML's UA sheet isolates). The joining scripts
+/// run right to left, so text leaves an element by its left edge and
+/// enters one by its right edge, whatever its `direction` (WPT
+/// `boundary-shaping-009`). One predicate for layout's joined advances
+/// (`inline_layout::ShapingBoundary`) and paint's join context
+/// (`shaping_broken_between`), and layout's carets (`fill_char_x_for_line_impl`).
+pub(crate) fn element_breaks_shaping(node: &WebCore, left: bool) -> bool {
+    if node.is_text_node() { return false; }
+    let style = &node.style;
+    let zero = |length: &CssLength| matches!(length, CssLength::Zero | CssLength::Px(0.0)) || length.is_auto();
+    let (margin, padding, border) = if left {
+        (&style.spacing.margin_left, &style.spacing.padding_left, style.border.border_left_style)
+    } else {
+        (&style.spacing.margin_right, &style.spacing.padding_right, style.border.border_right_style)
+    };
+    !zero(margin) || !zero(padding) || border != BorderStyle::None
+        || matches!(style.box_.unicode_bidi, UnicodeBidi::Isolate | UnicodeBidi::IsolateOverride | UnicodeBidi::Plaintext)
+        || node.attributes.get("dir").is_some()
+        // css-text-3 §7.3: a `vertical-align` other than `baseline` breaks
+        // shaping too (WPT `boundary-shaping-006`).
+        || !matches!(style.box_.vertical_align, VerticalAlign::Baseline)
+}
+
+/// Step 1 of grouping text across element boundaries (OG-text design):
+/// only a boundary after a non-ASCII character groups, which keeps Latin
+/// text on its per-element path until the cost is measured.
+pub(crate) const GROUP_NEEDS_NON_ASCII: bool = true;
+
+/// Whether `node`, entered or left between two texts, changes anything
+/// paint draws per text run, so the texts cannot be drawn as one shaped
+/// run: a locally set inherited property (font, color, spacing …), its own
+/// background, text decoration, opacity, filter, a non-static position, an
+/// outline, a box shadow, or anything that breaks shaping on either edge.
+pub(crate) fn element_breaks_grouping(node: &WebCore) -> bool {
+    if node.is_text_node() { return false; }
+    // Inline-axis margin, border or padding on either edge: the far-side
+    // rule of `element_breaks_shaping` holds for right-to-left cursive
+    // joining only, and paint draws the gap between the runs.
+    if element_breaks_shaping(node, true) || element_breaks_shaping(node, false) { return true; }
+    let style = &node.style;
+    let background = &style.background;
+    style.local_inherited_properties != 0
+        || background.background_color.a > 0 || !background.background_image_url.is_empty()
+        || !matches!(background.gradient_type, GradientType::None)
+        || style.box_.text_decoration.has_lines()
+        || style.effects.opacity < 1.0 || !style.effects.css_filter.ops.is_empty()
+        || style.box_.position != Position::Static
+        // Box decorations drawn from the element's own fragments keep the
+        // per-element path (WPT `shaping-016`, an outlined span).
+        || style.border.outline_style != BorderStyle::None || !style.effects.box_shadow.is_empty()
+}
+
+/// [`shaping_broken_between`], or an element entered or left between the
+/// texts at paths `a` and `b` breaks grouping ([`element_breaks_grouping`]).
+pub(crate) fn grouping_broken_between(root: &WebCore, a: &[usize], b: &[usize]) -> bool {
+    if shaping_broken_between(root, a, b) { return true; }
+    let common = a.iter().zip(b).take_while(|(x, y)| x == y).count();
+    let breaks = |path: &[usize]| {
+        let mut current = root;
+        for (depth, &step) in path.iter().enumerate() {
+            let Some(child) = current.effective_children().get(step) else { return true };
+            current = child;
+            if depth >= common && element_breaks_grouping(current) { return true; }
+        }
+        false
+    };
+    // An element between the two texts (an empty padded span, a `<wbr>`):
+    // layout's `ShapingBoundary` sees it, so paint must too.
+    fn subtree_breaks(node: &WebCore) -> bool {
+        element_breaks_grouping(node) || node.effective_children().iter().any(subtree_breaks)
+    }
+    let mut parent = root;
+    for &step in &a[..common] {
+        let Some(child) = parent.effective_children().get(step) else { return true };
+        parent = child;
+    }
+    let between = match (a.get(common), b.get(common)) {
+        (Some(&x), Some(&y)) if x < y => x + 1..y,
+        (Some(&x), Some(&y)) => y + 1..x,
+        _ => 0..0,
+    };
+    breaks(a) || breaks(b) || parent.effective_children().get(between).is_some_and(|nodes| nodes.iter().any(subtree_breaks))
+}
+
+/// Whether texts ending in `before` and starting with `after` may share a
+/// shaping group. Not across white space, nor (step 1 of the grouping
+/// design) after ASCII; nor next to East Asian ideographs, kana, wide
+/// letters or CJK punctuation: text-spacing-trim and text-autospace space
+/// those per character across element edges, which one shaped run would
+/// lose (WPT `text-spacing-trim-span-001`, `国）<span>（国</span>`).
+pub(crate) fn group_boundary_chars(before: char, after: char) -> bool {
+    use crate::css::text_spacing::{east_asian_wide_or_fullwidth_letter, punctuation_class, spacing_class,
+        PunctuationClass, SpacingClass};
+    let east_asian = |ch: char| spacing_class(ch) == SpacingClass::Ideograph
+        || punctuation_class(ch) != PunctuationClass::Other
+        || east_asian_wide_or_fullwidth_letter(ch as u32);
+    // A zero-width break opportunity ends a group like white space (WPT
+    // `word-space-transform-008`, `h&#x200B;<wbr>i`).
+    // A combining mark shapes with its base: it is inside the base's
+    // grapheme cluster whatever element holds it, so the boundary groups
+    // after ASCII too (css-text-3 §5.1 typographic character units; WPT
+    // `text-autospace-elements-007`: `a<span>&#x301;&#x302;</span>永`).
+    if !after.is_whitespace() && !matches!(after, '\u{200c}' | '\u{200d}') && !before.is_whitespace()
+        && spacing_class(after) == SpacingClass::Transparent
+    {
+        return true;
+    }
+    let ends_group = |ch: char| ch.is_whitespace() || matches!(ch, '\u{200b}' | '\u{2060}' | '\u{feff}');
+    !ends_group(before) && !ends_group(after) && !(GROUP_NEEDS_NON_ASCII && before.is_ascii())
+        && !east_asian(before) && !east_asian(after)
+}
+
+/// Whether the boundary at byte `at` of `flat` (between two inline runs)
+/// is inside one shaping group, so both sides shape and draw as one run
+/// (css-text-3 §7.3: shaping is not broken across inline box boundaries
+/// with no formatting change; WPT `boundary-shaping-*`, `shaping_lig-000`).
+/// See [`group_boundary_chars`] for the characters that end a group.
+pub(crate) fn groups_across(root: &WebCore, runs: &[InlineRun], flat: &str, at: usize) -> bool {
+    let (Some(before), Some(after)) = (flat.get(..at).and_then(|text| text.chars().next_back()),
+        flat.get(at..).and_then(|text| text.chars().next())) else { return false };
+    if !group_boundary_chars(before, after) { return false; }
+    let run_at = |offset: usize| runs.iter().find(|run| run.text_offset <= offset
+        && offset < run.text_offset + run.length);
+    match (run_at(at - before.len_utf8()), run_at(at)) {
+        // A `::first-letter` run has no element edge: compare what it may change.
+        (Some(a), Some(b)) => !std::ptr::eq(a, b) && a.style.font == b.style.font && a.style.text.color == b.style.text.color
+            && a.style.text.text_transform == b.style.text.text_transform
+            && !grouping_broken_between(root, &a.path, &b.path),
+        _ => false,
+    }
+}
+
+
+/// Whether an element entered or left between the texts at `a` and `b`
+/// (paths from `root`) has inline-axis margin, border or padding, or
+/// isolates its content for bidi: css-text-3 §7.3 lets shaping break there.
+pub(crate) fn shaping_broken_between(root: &WebCore, a: &[usize], b: &[usize]) -> bool {
+    let common = a.iter().zip(b).take_while(|(x, y)| x == y).count();
+    // The joining scripts here run right to left, so text leaves an
+    // element by its left edge and enters one by its right edge, whatever
+    // the element's `direction` (WPT `boundary-shaping-009`).
+    let breaks = |path: &[usize], end: bool| {
+        let mut current = root;
+        for (depth, &step) in path.iter().enumerate() {
+            let Some(child) = current.effective_children().get(step) else { return false };
+            current = child;
+            if depth < common || current.is_text_node() { continue; }
+            if crate::layout::text::element_breaks_shaping(current, end) { return true; }
+        }
+        false
+    };
+    breaks(a, true) || breaks(b, false) || atomic_inline_between(root, a, b, common)
+}
+
+/// Whether an in-flow atomic inline lies between the runs at paths `a` and
+/// `b` (tree order, `common` leading steps shared). Blink's text content
+/// holds such a box as U+FFFC, which is non-joining, so cursive text on
+/// either side shapes apart (WPT `boundary-shaping-009` reference:
+/// `السلام<span style=display:inline-block>&nbsp;</span>عليكم` keeps an
+/// unjoined final م).
+fn atomic_inline_between(root: &WebCore, a: &[usize], b: &[usize], common: usize) -> bool {
+    fn holds_atomic(node: &WebCore) -> bool {
+        if node.is_text_node() || node.used_display() == crate::types::Display::None
+            || matches!(node.style.box_.position, crate::types::Position::Absolute | crate::types::Position::Fixed)
+            || node.style.box_.float != crate::types::Float::None { return false; }
+        matches!(node.used_display(), crate::types::Display::InlineBlock | crate::types::Display::InlineFlex | crate::types::Display::InlineGrid
+            | crate::types::Display::InlineTable) || node.is_atomic_inline_replaced()
+            || (node.used_display() == crate::types::Display::Inline && node.effective_children().iter().any(holds_atomic))
+    }
+    let node_at = |path: &[usize]| path.iter().try_fold(root, |node, &step| node.effective_children().get(step));
+    if common >= a.len() || common >= b.len() { return false; }
+    let Some(parent) = node_at(&a[..common]) else { return false };
+    let siblings = parent.effective_children();
+    if a[common] < b[common] && siblings.get(a[common] + 1..b[common]).is_some_and(|between| between.iter().any(holds_atomic)) {
+        return true;
+    }
+    // Inside the box `a` leaves and the box `b` enters: the siblings after
+    // `a`'s step and before `b`'s at each deeper level.
+    let after_a = (common + 1..a.len()).any(|depth| node_at(&a[..depth]).is_some_and(|node|
+        node.effective_children().get(a[depth] + 1..).is_some_and(|rest| rest.iter().any(holds_atomic))));
+    let before_b = (common + 1..b.len()).any(|depth| node_at(&b[..depth]).is_some_and(|node|
+        node.effective_children().get(..b[depth]).is_some_and(|rest| rest.iter().any(holds_atomic))));
+    after_a || before_b
+}
+
+/// `text` with a U+200D before it when the logical text `before` it ends
+/// with a character that joins to its left and `text` starts with one
+/// joining to its right, and after it in the mirror case. Marks between
+/// are transparent.
+pub(crate) fn join_context_text(text: String, before: &str, after: &str) -> String {
+    match cursive_join_sides(&text, before, after) {
+        (false, false) => text,
+        (true, false) => format!("\u{200d}{text}"),
+        (false, true) => format!("{text}\u{200d}"),
+        (true, true) => format!("\u{200d}{text}\u{200d}"),
+    }
+}
+
+/// css-text-3 §7.3: whether the piece `text` drawn for `flat[s..e]` joins
+/// the text before it (lead) and after it (trail): the facing letters join
+/// (`cursive_join_sides`) and no element edge between their runs breaks
+/// shaping (`shaping_broken_between`). The one predicate for layout's
+/// carets (`fill_char_x_for_line_impl`) and paint's pieces.
+pub(crate) fn cursive_join_context(root: &WebCore, runs: &[InlineRun], flat: &str, s: usize, e: usize,
+    text: &str) -> (bool, bool) {
+    if text.is_ascii() || s > e || e > flat.len() { return (false, false); }
+    let (lead, trail) = cursive_join_sides(text, &flat[..s], &flat[e..]);
+    if !lead && !trail { return (false, false); }
+    let path_at = |offset: usize| runs.iter().find(|run| run.text_offset <= offset
+        && offset < run.text_offset + run.length).map(|run| run.path.as_slice());
+    let joins = |a: usize, b: usize| match (path_at(a), path_at(b)) {
+        (Some(a), Some(b)) => !shaping_broken_between(root, a, b),
+        _ => true,
+    };
+    (lead && s > 0 && joins(s - 1, s), trail && e < flat.len() && e > 0 && joins(e - 1, e))
+}
+
+/// Whether `text` joins the logical text `before` it (lead) and `after`
+/// it (trail): the facing letters join toward each other, with marks
+/// between them transparent. ASCII text never joins.
+pub(crate) fn cursive_join_sides(text: &str, before: &str, after: &str) -> (bool, bool) {
+    let significant = |ch: &char| joining_type(*ch) != Joining::Transparent;
+    let joins_after = |ch: Option<char>| ch.is_some_and(|ch| matches!(joining_type(ch), Joining::Dual | Joining::Causing));
+    let joins_before = |ch: Option<char>| ch.is_some_and(|ch| matches!(joining_type(ch), Joining::Dual | Joining::Right
+        | Joining::Causing));
+    if text.is_ascii() { return (false, false); }
+    let lead = joins_after(before.chars().rev().find(significant)) && joins_before(text.chars().find(significant));
+    let trail = joins_after(text.chars().rev().find(significant)) && joins_before(after.chars().find(significant));
+    (lead, trail)
 }

@@ -62,6 +62,7 @@ fn outline(node: &mut WebCore, rect: Rect, color: Color, inset: f32) {
                 color,
                 style: BorderStyle::Solid,
                 axis,
+                pattern: None,
             });
     }
 }
@@ -179,7 +180,7 @@ fn layout_surface(
     parent_border: Option<FrameBorder>,
     depth: usize,
 ) -> f32 {
-    if node.used_display() == Display::None || depth >= super::MAX_LAYOUT_DEPTH {
+    if node.used_display() == Display::None || depth >= super::stack_guard::max_tree_depth() {
         clear_surface(node);
         return 0.0;
     }
@@ -205,7 +206,7 @@ fn layout_surface(
     node.layout.inline_runs.clear();
     node.layout.collapsed_border_segments.clear();
     let border = frame_border(node, parent_border.unwrap_or_default());
-    let visible = node.style.visibility;
+    let visible = node.style.text.visibility;
     if parent_border.is_some() && border.enabled && visible {
         outline(
             node,

@@ -1,7 +1,11 @@
 use super::Constraints;
-use crate::layout::block::apply_relative_offset;
+use crate::stack_frames::own_frame;
+use crate::layout::block::{apply_relative_offset, apply_relative_offset_in};
 use crate::layout::{LayoutEngine, ResolvedBox, layout_positioned, shift_rects};
 use crate::types::*;
+
+#[path = "vertical_table.rs"]
+mod vertical_table;
 
 #[cfg(test)]
 #[path = "../tests/test_table_span_conformance.rs"]
@@ -17,8 +21,8 @@ mod cellpadding_phase_tests {
 
     fn padding(doc: &Document, selector: &str) -> [CssLength; 4] {
         let style = &crate::dom::query_selector(&doc.root, selector).unwrap().style;
-        [style.padding_top.clone(), style.padding_right.clone(),
-            style.padding_bottom.clone(), style.padding_left.clone()]
+        [style.spacing.padding_top.clone(), style.spacing.padding_right.clone(),
+            style.spacing.padding_bottom.clone(), style.spacing.padding_left.clone()]
     }
 
     #[test]
@@ -106,6 +110,17 @@ thread_local! {
     static TABLE_ORPHAN_CLASSIFICATION_WORK: std::cell::Cell<[usize; 4]> = const { std::cell::Cell::new([0; 4]) };
 }
 
+/// css-tables-3 §table-layout-property: a table is laid out in fixed mode
+/// only when `table-layout` is `fixed` and its specified width is a
+/// `<length-percentage>`, `min-content` or `fit-content`; with `auto` or
+/// `max-content` it takes the auto algorithm (Chrome too: WPT
+/// `css-backgrounds/border-image-006`'s reference sizes an auto-width
+/// `table-layout: fixed` table by its cells' borders).
+fn fixed_table_layout(style: &ComputedStyle) -> bool {
+    style.table_layout_fixed && !style.box_.width.is_auto()
+        && !matches!(style.box_.width.intrinsic(), Some(CssLength::MaxContent))
+}
+
 fn resolve_cell_box(
     engine: &LayoutEngine, cell: &WebCore, font_px: f32, containing_w: f32, root_font_px: f32,
 ) -> ResolvedBox {
@@ -173,6 +188,11 @@ struct TableCellSlot {
     owner_col: usize,
     colspan: usize,
     rowspan: usize,
+    /// A spanning cell whose other columns were merged away (css-tables-3
+    /// track merging): it now covers one column but still contributes as a
+    /// spanning cell, so its width does not constrain that column (WPT
+    /// `column-track-merging`: `td_auto_width` gives the merged column 270px).
+    merged_span: bool,
 }
 
 impl TableCellSlot {
@@ -318,7 +338,8 @@ mod origin_walk_tests {
         for dense in [false, true] {
             let cells = if dense { "<td>cell words</td>".repeat(64) }
                 else { "<td colspan=64>cell words</td>".to_owned() };
-            let source = format!("<style>body{{margin:0}}td{{padding:2px;border:1px solid}}</style><table>{}</table>",
+            // Fixed layout keeps the 63 spanned-only tracks unmerged.
+            let source = format!("<style>body{{margin:0}}table{{table-layout:fixed;width:400px}}td{{padding:2px;border:1px solid}}</style><table>{}</table>",
                 format!("<tr>{cells}</tr>").repeat(24));
             let run = |legacy| positioning_reference(legacy, || {
                 let doc = crate::tests::harness::parse_and_layout(&source, 500.0);
@@ -385,7 +406,7 @@ mod origin_walk_tests {
     #[test]
     fn table_origin_walk_sparse_work_and_dense_allocation_contract() {
         let sparse: Vec<_> = (0..128).map(|r| vec![TableCellSlot {
-            box_path: Some((r, 0)), owner_col: 0, colspan: 128, rowspan: 1,
+            box_path: Some((r, 0)), owner_col: 0, colspan: 128, rowspan: 1, merged_span: false,
         }; 128]).collect();
         let run = |legacy| reference(legacy, || {
             let origins = TableOriginRows::new(&sparse, 128);
@@ -400,7 +421,7 @@ mod origin_walk_tests {
         assert_eq!(actual.1.buffers, 2);
         assert_eq!(actual.1.index_bytes, 257 * std::mem::size_of::<usize>());
         let dense: Vec<_> = (0..8).map(|r| (0..8).map(|c| TableCellSlot {
-            box_path: Some((r, c)), owner_col: c, colspan: 1, rowspan: 1,
+            box_path: Some((r, c)), owner_col: c, colspan: 1, rowspan: 1, merged_span: false,
         }).collect()).collect();
         let actual = reference(false, || {
             let origins = TableOriginRows::new(&dense, 64);
@@ -445,7 +466,7 @@ mod origin_walk_tests {
     #[test]
     fn table_origin_walk_cold_spanning_geometry_reduces_slot_work() {
         let rows = "<tr><td colspan=64>spanning words</td></tr>".repeat(24);
-        let source = format!("<style>body{{margin:0}}td{{padding:2px;border:1px solid}}</style><table>{rows}</table>");
+        let source = format!("<style>body{{margin:0}}table{{table-layout:fixed;width:400px}}td{{padding:2px;border:1px solid}}</style><table>{rows}</table>");
         let run = |legacy| reference(legacy, || {
             let doc = crate::tests::harness::parse_and_layout(&source, 500.0);
             let mut out = Vec::new();
@@ -491,15 +512,36 @@ mod origin_walk_tests {
     }
 }
 
+/// A table's exported first or last baseline in document y: its first or
+/// last row's (css-align-3 §9.1, CSS 2.1 §17.5.3: a row without
+/// baseline-aligned cells takes the lowest cell's content-box bottom), set
+/// by its layout; captions do not count (WPT `grid-align-baseline-table-001`,
+/// Chrome 154). `None` for other boxes and for a table without rows.
+pub(crate) fn table_container_baseline(node: &WebCore, last: bool) -> Option<f32> {
+    if !matches!(node.used_display(), Display::Table | Display::InlineTable)
+        || node.skips_contents() || node.has_layout_containment() { return None; }
+    let baselines = node.layout.rare_geometry.as_ref()?.grid_baselines?;
+    baselines[last as usize].map(|y| node.layout.border_rect.y + y)
+}
+
 // Tables 3 table-cell-baseline: a first in-flow line or table row, even in
 // clipped/scrolling content. Generic block baselines deliberately use the last
 // line and suppress overflow baselines, so they cannot supply this value.
 fn first_table_cell_baseline(node: &WebCore) -> Option<f32> {
-    if node.skips_contents() { return None; }
+    // A layout-contained cell (or descendant) exports no baseline
+    // (css-contain-2 §3.2; WPT `contain-layout-baseline-004`).
+    if node.skips_contents() || node.has_layout_containment() { return None; }
+    // A `layout()` box's baseline is its callback's (css-layout-api-1 §6.2.2).
+    if crate::layout::custom::layout_name(node) != 0
+        && let Some(baseline) = crate::layout::custom::callback_baseline(node)
+    {
+        return baseline.map(|offset| offset + node.layout.margin_rect.y);
+    }
+    if let Some(y) = crate::layout::grid::grid_container_baseline(node, false) { return y; }
     if node.used_display() == Display::TableRow {
         return Some(node.layout.baseline);
     }
-    if node.used_display() == Display::Table {
+    if matches!(node.used_display(), Display::Table | Display::InlineTable) {
         // The exported first row follows header/footer reordering, not source
         // child order, and already includes caption/grid placement.
         let has_rows = node.effective_children().iter().any(|child|
@@ -528,22 +570,22 @@ enum TableBaselinePrefix {
 fn first_table_baseline_prefix(node: &WebCore) -> Option<TableBaselinePrefix> {
     for child in node.effective_children() {
         if child.used_display() == Display::None
-            || matches!(child.style.position, Position::Absolute | Position::Fixed)
-            || child.style.float != Float::None
+            || matches!(child.style.box_.position, Position::Absolute | Position::Fixed)
+            || child.style.box_.float != Float::None
             || child.used_display() == Display::TableCaption
         { continue; }
         if child.is_text_node() {
-            let significant = match child.style.white_space {
-                WhiteSpace::Pre | WhiteSpace::PreWrap | WhiteSpace::BreakSpaces => !child.text.is_empty(),
-                WhiteSpace::PreLine => child.text.chars().any(|ch| !matches!(ch, ' ' | '\t' | '\x0c')),
-                WhiteSpace::Normal | WhiteSpace::Nowrap => child.text.chars()
-                    .any(|ch| !matches!(ch, ' ' | '\t' | '\n' | '\r' | '\x0c')),
-            };
+            let significant = if child.style.text.white_space.preserves_spaces() { !child.text.is_empty() }
+                else if child.style.text.white_space.preserves_breaks() {
+                    child.text.chars().any(|ch| !matches!(ch, ' ' | '\t' | '\r' | '\x0c'))
+                } else {
+                    child.text.chars().any(|ch| !matches!(ch, ' ' | '\t' | '\n' | '\r' | '\x0c'))
+                };
             if significant { return Some(TableBaselinePrefix::Inline); }
             continue;
         }
         if child.tag == "br" || matches!(child.used_display(), Display::InlineBlock
-            | Display::InlineFlex | Display::InlineGrid) || child.is_atomic_inline_replaced()
+            | Display::InlineFlex | Display::InlineGrid | Display::InlineTable) || child.is_atomic_inline_replaced()
         {
             return Some(TableBaselinePrefix::Inline);
         }
@@ -571,6 +613,11 @@ fn table_cell_aligns_baseline(align: &VerticalAlign) -> bool {
 struct TableRowBaseline {
     ascent: Option<f32>,
     descent: Option<f32>,
+    /// The same extents from baseline-aligned cells with no baseline of
+    /// their own (no in-flow line box or row): used only when no cell of
+    /// the row has one.
+    fallback_ascent: Option<f32>,
+    fallback_descent: Option<f32>,
 }
 
 // CSS Tables 3 base/reference interpolation, followed by extra-height allocation.
@@ -580,22 +627,25 @@ fn distribute_table_row_height(
     rows: &[RowRef],
     grid: &[Vec<TableCellSlot>],
     heights: &mut [f32],
+    constrained: &[bool],
+    (rowless, rowless_heights): (&[RowlessSection], &mut [f32]),
     content_height: f32,
     spacing: f32,
     font_px: f32,
     root_font_px: f32,
 ) {
-    if heights.is_empty() { return; }
+    if heights.is_empty() && rowless.is_empty() { return; }
+    let content_height = content_height - rowless_heights.iter().sum::<f32>();
     let base_sum: f32 = heights.iter().sum();
     let target = (content_height - spacing * (heights.len() + 1) as f32).max(base_sum);
     if target <= base_sum { return; }
     let mut references: Vec<(f32, bool)> = heights.iter().map(|height| (*height, true)).collect();
     for (r, rr) in rows.iter().enumerate() {
         let row = row_ref(table, rr);
-        if !row.style.height.is_auto() {
+        if !row.style.box_.height.is_auto() {
             let row_font = row.style.font_size_px(font_px, root_font_px);
             references[r].0 = references[r].0.max(engine.res_len(
-                &row.style.height, row_font, content_height, root_font_px));
+                &row.style.box_.height, row_font, content_height, root_font_px));
             references[r].1 = false;
         }
     }
@@ -604,12 +654,12 @@ fn distribute_table_row_height(
             if !slot.is_origin(r, c) { continue; }
             let Some((owner, ci)) = slot.box_path else { continue; };
             let cell = &row_ref(table, &rows[owner]).children[ci];
-            if cell.style.height.is_auto() { continue; }
+            if cell.style.box_.height.is_auto() { continue; }
             let cell_font = cell.style.font_size_px(font_px, root_font_px);
             let edges = cell.layout.resolved_pad_top + cell.layout.resolved_pad_bottom
                 + cell.layout.resolved_border_top + cell.layout.resolved_border_bottom;
-            let specified = engine.res_len(&cell.style.height, cell_font, content_height, root_font_px);
-            let outer = if cell.style.box_sizing == BoxSizing::BorderBox {
+            let specified = engine.res_len(&cell.style.box_.height, cell_font, content_height, root_font_px);
+            let outer = if cell.style.box_.box_sizing == BoxSizing::BorderBox {
                 specified.max(edges)
             } else { specified + edges };
             let span = &mut references[r..r + slot.rowspan];
@@ -629,11 +679,267 @@ fn distribute_table_row_height(
             *base += (reference.0 - *base) * weight;
         }
     } else {
-        let auto_count = references.iter().filter(|item| item.1).count();
-        let recipients = if auto_count == 0 { heights.len() } else { auto_count };
-        let increment = (target - reference_sum) / recipients as f32;
-        for (height, reference) in heights.iter_mut().zip(references) {
-            *height = reference.0 + if reference.1 || auto_count == 0 { increment } else { 0.0 };
+        for (height, reference) in heights.iter_mut().zip(&references) { *height = reference.0; }
+        let mut sections = table_sections(engine, table, rows, font_px, root_font_px);
+        // Row-less groups join in visual order.
+        for (i, group) in rowless.iter().enumerate().rev() {
+            let at = sections.iter().position(|s| s.rows.start >= group.before_row && s.rowless.is_none())
+                .unwrap_or(sections.len());
+            sections.insert(at, TableSection { rows: group.before_row..group.before_row,
+                is_tbody: group.is_tbody, height: group.height, rowless: Some(i) });
+        }
+        let percents = row_percentages(table, rows, grid);
+        // A row whose height mixes a percentage into calc() keeps its
+        // reference size, like a fixed one.
+        let constrained: Vec<bool> = (0..heights.len())
+            .map(|r| constrained[r] || (!references[r].1 && percents[r].is_none())).collect();
+        let constrained = constrained.as_slice();
+        let rowless_total: f32 = rowless_heights.iter().sum();
+        distribute_table_height_to_sections(&sections, heights, rowless_heights, constrained, &percents,
+            target + rowless_total);
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum SectionHeight { Auto, Fixed(f32), Percent(f32) }
+
+/// A row's percentage height: its own, or the largest of its single-row
+/// cells' (TablesNG: a `height:25%` cell makes its row a 25% row).
+fn row_percentages(table: &WebCore, rows: &[RowRef], grid: &[Vec<TableCellSlot>]) -> Vec<Option<f32>> {
+    let mut percents: Vec<Option<f32>> = rows.iter().map(|rr| match row_ref(table, rr).style.box_.height {
+        CssLength::Percent(p) => Some(p),
+        _ => None,
+    }).collect();
+    for (r, row) in grid.iter().enumerate() {
+        for (c, slot) in row.iter().enumerate() {
+            if slot.rowspan != 1 || !slot.is_origin(r, c) { continue; }
+            let Some((owner, ci)) = slot.box_path else { continue; };
+            if let CssLength::Percent(p) = row_ref(table, &rows[owner]).children[ci].style.box_.height
+                && let Some(percent) = percents.get_mut(r)
+            {
+                *percent = Some(percent.map_or(p, |q: f32| q.max(p)));
+            }
+        }
+    }
+    percents
+}
+
+/// A row group's rows in the visual row order. Rows outside any group form an
+/// anonymous body section (css-tables-3 §fixup).
+#[derive(Clone, Debug)]
+struct TableSection {
+    rows: std::ops::Range<usize>,
+    is_tbody: bool,
+    height: SectionHeight,
+    /// A row group without rows: its index in the row-less heights.
+    rowless: Option<usize>,
+}
+
+/// A row group with no rows still takes its own height in the grid, without
+/// border spacing, and can receive the table's extra height (Chrome 154; WPT
+/// css-tables/tentative/`tbody-height-redistribution` "Empty section height
+/// is not ignored", `table-height-redistribution` "single empty tbody").
+#[derive(Clone, Debug)]
+struct RowlessSection {
+    child_idx: usize,
+    /// It sits before this row (the row count when after every row).
+    before_row: usize,
+    is_tbody: bool,
+    height: SectionHeight,
+}
+
+fn section_height(engine: &LayoutEngine, group: &WebCore, font_px: f32, root_font_px: f32) -> SectionHeight {
+    let length = &group.style.box_.height;
+    match length {
+        _ if length.is_auto() => SectionHeight::Auto,
+        CssLength::Percent(p) => SectionHeight::Percent(*p),
+        // A calc() mixing a percentage has no resolution size while
+        // sections are sized.
+        _ if length.has_percentage() => SectionHeight::Auto,
+        _ => SectionHeight::Fixed(engine.res_len(length,
+            group.style.font_size_px(font_px, root_font_px), 0.0, root_font_px)),
+    }
+}
+
+fn rowless_sections(engine: &LayoutEngine, table: &WebCore, rows: &[RowRef], font_px: f32,
+    root_font_px: f32) -> Vec<RowlessSection>
+{
+    table.children.iter().enumerate().filter(|(_, child)| matches!(child.used_display(),
+            Display::TableRowGroup | Display::TableHeaderGroup | Display::TableFooterGroup)
+            && !matches!(child.style.box_.position, Position::Absolute | Position::Fixed)
+            && !child.children.iter().any(|row| row.style.box_.display == Display::TableRow))
+        .map(|(i, child)| RowlessSection {
+            child_idx: i,
+            before_row: rows.iter().position(|row| row.child_idx > i).unwrap_or(rows.len()),
+            is_tbody: child.used_display() == Display::TableRowGroup,
+            height: section_height(engine, child, font_px, root_font_px),
+        }).collect()
+}
+
+fn table_sections(engine: &LayoutEngine, table: &WebCore, rows: &[RowRef], font_px: f32,
+    root_font_px: f32) -> Vec<TableSection>
+{
+    let group_of = |row: &RowRef| {
+        let child = &table.children[row.child_idx];
+        (row.grandchild_idx.is_some() && matches!(child.used_display(), Display::TableRowGroup
+            | Display::TableHeaderGroup | Display::TableFooterGroup)).then_some(row.child_idx)
+    };
+    let mut sections: Vec<TableSection> = Vec::new();
+    let mut previous: Option<Option<usize>> = None;
+    for (r, row) in rows.iter().enumerate() {
+        let group = group_of(row);
+        if previous == Some(group) && let Some(last) = sections.last_mut() {
+            last.rows.end = r + 1;
+            continue;
+        }
+        previous = Some(group);
+        let (is_tbody, height) = match group {
+            None => (true, SectionHeight::Auto),
+            Some(i) => {
+                let child = &table.children[i];
+                (child.used_display() == Display::TableRowGroup,
+                    section_height(engine, child, font_px, root_font_px))
+            }
+        };
+        sections.push(TableSection { rows: r..r + 1, is_tbody, height, rowless: None });
+    }
+    sections
+}
+
+/// A section's fixed height is a minimum for its rows (TablesNG; WPT
+/// css-tables/tentative/`tbody-height-redistribution`): the excess over its
+/// rows and their inner spacing goes to its rows.
+#[allow(clippy::too_many_arguments)]
+fn grow_rows_to_section_heights(engine: &LayoutEngine, table: &WebCore, rows: &[RowRef],
+    grid: &[Vec<TableCellSlot>], heights: &mut [f32], constrained: &[bool], spacing: f32, font_px: f32,
+    root_font_px: f32)
+{
+    let sections = table_sections(engine, table, rows, font_px, root_font_px);
+    if !sections.iter().any(|section| matches!(section.height, SectionHeight::Fixed(_))) { return; }
+    let percents = row_percentages(table, rows, grid);
+    for section in sections {
+        let SectionHeight::Fixed(fixed) = section.height else { continue; };
+        let inner = fixed - spacing * section.rows.len().saturating_sub(1) as f32;
+        distribute_section_height_to_rows(section.rows.clone(), heights, constrained, &percents, inner);
+    }
+}
+
+/// Grows `rows` (a section's rows) to `target` (their heights' sum, spacing
+/// excluded), as TablesNG `DistributeExcessBlockSizeToRows`: percentage rows
+/// first, up to their percentage of the section; then unconstrained rows with
+/// content, in proportion to their height; then empty unconstrained rows,
+/// evenly; then the rows with content, in proportion; finally every row.
+fn distribute_section_height_to_rows(range: std::ops::Range<usize>, heights: &mut [f32],
+    constrained: &[bool], percents: &[Option<f32>], target: f32)
+{
+    let current: f32 = heights[range.clone()].iter().sum();
+    let mut remaining = target - current;
+    if remaining <= 0.0 || range.is_empty() { return; }
+    for r in range.clone() {
+        if remaining <= 0.0 { break; }
+        if let Some(p) = percents[r] {
+            let grow = (p / 100.0 * target - heights[r]).clamp(0.0, remaining);
+            heights[r] += grow;
+            remaining -= grow;
+        }
+    }
+    if remaining <= 0.0 { return; }
+    let percent_row = |r: usize| percents[r].is_some();
+    let unconstrained_filled: Vec<usize> = range.clone()
+        .filter(|&r| !constrained[r] && !percent_row(r) && heights[r] > 0.0).collect();
+    let unconstrained_empty: Vec<usize> = range.clone()
+        .filter(|&r| !constrained[r] && !percent_row(r) && heights[r] <= 0.0).collect();
+    let filled: Vec<usize> = range.clone().filter(|&r| heights[r] > 0.0).collect();
+    let all: Vec<usize> = range.collect();
+    if !unconstrained_filled.is_empty() {
+        grow_proportionally(heights, &unconstrained_filled, remaining);
+    } else if !unconstrained_empty.is_empty() {
+        let share = remaining / unconstrained_empty.len() as f32;
+        for &r in &unconstrained_empty { heights[r] += share; }
+    } else if !filled.is_empty() {
+        grow_proportionally(heights, &filled, remaining);
+    } else {
+        let share = remaining / all.len() as f32;
+        for &r in &all { heights[r] += share; }
+    }
+}
+
+fn grow_proportionally(heights: &mut [f32], rows: &[usize], extra: f32) {
+    let sum: f32 = rows.iter().map(|&r| heights[r]).sum();
+    for &r in rows {
+        heights[r] += if sum > 0.0 { extra * heights[r] / sum } else { extra / rows.len() as f32 };
+    }
+}
+
+/// The table's extra height goes to its sections, then to their rows
+/// (TablesNG `DistributeTableBlockSizeToSections`). Percentage sections grow
+/// first toward their percentage of the grid. The rest goes to `<tbody>`-like
+/// sections before header and footer groups, preferring auto, then fixed,
+/// then percentage sections, in proportion to their height (evenly when all
+/// are empty).
+///
+/// Deliberate difference from Chrome 154: auto sections holding an
+/// unconstrained row with content all share the rest whatever their kind, as
+/// css-tables-3 §row layout distributes to such rows without regard to their
+/// group (WPT `height-distribution/extra-height-given-to-all-row-groups-004`
+/// expects a `<thead>` and a `<tbody>` with one 10px row each to get 50/50;
+/// Chrome gives 10/90).
+fn distribute_table_height_to_sections(sections: &[TableSection], heights: &mut [f32],
+    rowless_heights: &mut [f32], constrained: &[bool], percents: &[Option<f32>], target: f32)
+{
+    if sections.is_empty() { return; }
+    let mut sizes: Vec<f32> = sections.iter().map(|s| match s.rowless {
+        Some(i) => rowless_heights[i],
+        None => heights[s.rows.clone()].iter().sum(),
+    }).collect();
+    let mut grown = vec![false; sections.len()];
+    let minimum: f32 = sizes.iter().sum();
+    if target <= minimum { return; }
+    let percent_size = |i: usize| match sections[i].height {
+        SectionHeight::Percent(p) => sizes[i].max(p / 100.0 * target),
+        _ => sizes[i],
+    };
+    let percent_guess: f32 = (0..sections.len()).map(percent_size).sum();
+    let mut used = minimum;
+    let percent_sections: Vec<usize> = (0..sections.len())
+        .filter(|&i| matches!(sections[i].height, SectionHeight::Percent(_))).collect();
+    if !percent_sections.is_empty() && percent_guess > minimum {
+        let distributable = percent_guess.min(target) - minimum;
+        let difference = percent_guess - minimum;
+        let deltas: Vec<f32> = percent_sections.iter()
+            .map(|&i| distributable * (percent_size(i) - sizes[i]) / difference).collect();
+        for (&i, delta) in percent_sections.iter().zip(deltas) {
+            sizes[i] += delta;
+            grown[i] = true;
+            used += delta;
+        }
+    }
+    let has_content_row = |i: usize| sections[i].rows.clone()
+        .any(|r| !constrained[r] && heights[r] > 0.0 && percents[r].is_none());
+    let pick = |filter: &dyn Fn(usize) -> bool| -> Vec<usize> {
+        (0..sections.len()).filter(|&i| filter(i)).collect()
+    };
+    let is_auto = |i: usize| sections[i].height == SectionHeight::Auto;
+    let is_fixed = |i: usize| matches!(sections[i].height, SectionHeight::Fixed(_));
+    let has_tbody = sections.iter().any(|s| s.is_tbody);
+    let body = |i: usize| !has_tbody || sections[i].is_tbody;
+    let mut to_grow = pick(&|i| is_auto(i) && has_content_row(i));
+    if to_grow.is_empty() { to_grow = pick(&|i| body(i) && is_auto(i)); }
+    if to_grow.is_empty() { to_grow = pick(&|i| body(i) && is_fixed(i)); }
+    if to_grow.is_empty() { to_grow = pick(&|i| body(i)); }
+    let extra = target - used;
+    if extra > 0.0 && !to_grow.is_empty() {
+        let sum: f32 = to_grow.iter().map(|&i| sizes[i]).sum();
+        for &i in &to_grow {
+            sizes[i] += if sum > 0.0 { extra * sizes[i] / sum } else { extra / to_grow.len() as f32 };
+            grown[i] = true;
+        }
+    }
+    for (i, section) in sections.iter().enumerate() {
+        if !grown[i] { continue; }
+        match section.rowless {
+            Some(index) => rowless_heights[index] = sizes[i],
+            None => distribute_section_height_to_rows(section.rows.clone(), heights, constrained, percents, sizes[i]),
         }
     }
 }
@@ -675,6 +981,19 @@ mod table_height_tests {
     }
 
     #[test]
+    fn relative_captions_shift_after_placement_without_moving_the_grid() {
+        let html = "<style>body{margin:0}table{width:200px;border-spacing:0}td{padding:0;height:20px}caption{height:24px}</style><table id=t><caption id=top style='position:relative;left:15px;top:8px'></caption><tr><td id=cell></td></tr><caption id=bottom style='caption-side:bottom;position:relative;right:9px;top:-6px'></caption></table>";
+        let mut renderer = crate::Renderer::new();
+        let doc = renderer.load_html(html, 500.0);
+        let top = by_id(&doc.root, "top").layout.border_rect;
+        let bottom = by_id(&doc.root, "bottom").layout.border_rect;
+        assert_eq!((top.x, top.y), (15.0, 8.0));
+        assert_eq!((bottom.x, bottom.y), (-9.0, 38.0));
+        assert_eq!(by_id(&doc.root, "cell").layout.border_rect.y, 24.0);
+        assert_eq!(by_id(&doc.root, "t").layout.border_rect.h, 68.0);
+    }
+
+    #[test]
     fn table_height_is_a_grid_minimum_not_a_clip_to_content_or_caption() {
         for (table_height, cell_height, expected) in [("height:20px", 80, 80.0),
             ("min-height:100px", 20, 100.0)] {
@@ -690,7 +1009,8 @@ mod table_height_tests {
     fn table_height_distribution_uses_base_reference_and_auto_rows() {
         for (first, second, expected) in [
             ("height:20px", "", [20.0,80.0]),
-            ("height:20px", "height:30px", [45.0,55.0]),
+            // Constrained rows grow in proportion (TablesNG; Chrome 154).
+            ("height:20px", "height:30px", [40.0,60.0]),
             ("height:25%", "", [25.0,75.0]),
             ("height:75%", "height:75%", [50.0,50.0]),
             ("height:calc(25% + 5px)", "", [30.0,70.0]),
@@ -842,22 +1162,95 @@ mod table_height_tests {
 #[path = "table_natural_height_demand_tests.rs"]
 mod natural_height_demand_tests;
 
+#[cfg(test)]
+#[path = "table_caption_sizing_tests.rs"]
+mod caption_sizing_tests;
+
+/// The content height a cell's fixed (non-percentage) `height` requests.
+fn cell_fixed_content_height(cell: &WebCore, resolved: Option<f32>) -> Option<f32> {
+    let height = &cell.style.box_.height;
+    if height.is_auto() || height.has_percentage() || height.intrinsic().is_some() { return None; }
+    resolved.filter(|h| h.is_finite() && *h >= 0.0)
+}
+
+/// Percentage-height bases for a cell's children that differ from the height
+/// the cell hands on (Chrome 154):
+/// - a replaced child of a cell with a fixed `height` resolves against that
+///   height in both passes, not the row's (WPT `percent-height-replaced-in-percent-cell-*`);
+/// - a scrollable (`overflow: auto | scroll`) child is compressible: while the
+///   cell is measured it resolves against zero when the table or the cell has
+///   a specified height (css-sizing-3 §5.2.2; WPT `percentage-sizing-of-table-cell-007`).
+/// Children are found directly or through inline and anonymous wrappers,
+/// which pass the cell's height on. The scope restores the enclosing cell's
+/// entries afterwards, so nested cells never see an outer cell's.
+struct CellPercentBasisScope<'a> {
+    engine: &'a LayoutEngine,
+    saved: Vec<(u32, f32)>,
+}
+
+impl<'a> CellPercentBasisScope<'a> {
+    fn enter(engine: &'a LayoutEngine, cell: &WebCore, fixed: Option<f32>,
+        measuring: bool, table_height_specified: bool) -> Self {
+        let compress = measuring && (fixed.is_some() || table_height_specified);
+        let mut entries = Vec::new();
+        if fixed.is_some() || compress {
+            collect_cell_percent_bases(engine, cell, fixed, compress, &mut entries);
+        }
+        let saved = engine.cell_child_percent_basis.replace(entries);
+        Self { engine, saved }
+    }
+}
+
+impl Drop for CellPercentBasisScope<'_> {
+    fn drop(&mut self) {
+        *self.engine.cell_child_percent_basis.borrow_mut() = std::mem::take(&mut self.saved);
+    }
+}
+
+fn collect_cell_percent_bases(engine: &LayoutEngine, node: &WebCore, fixed: Option<f32>,
+    compress: bool, entries: &mut Vec<(u32, f32)>) {
+    super::any_generated_box_child(node, &mut |child| {
+        if child.used_display() == Display::Inline || child.tag == "anonymous-block" {
+            collect_cell_percent_bases(engine, child, fixed, compress, entries);
+            return false;
+        }
+        let style = &child.style.box_;
+        if matches!(style.position, Position::Absolute | Position::Fixed)
+            || !(style.height.has_percentage() || style.min_height.has_percentage()
+                || style.max_height.has_percentage())
+        { return false; }
+        if let Some(basis) = fixed && engine.intrinsic_dimensions(child).is_some() {
+            entries.push((child.node_id, basis));
+        } else if compress && matches!(child.style.box_.overflow_y, Overflow::Auto | Overflow::Scroll) {
+            entries.push((child.node_id, 0.0));
+        }
+        false
+    });
+}
+
 fn cell_content_has_percentage_height(cell: &WebCore) -> bool {
     super::any_generated_box_child(cell, &mut |child| {
         #[cfg(test)]
         TABLE_PERCENTAGE_HEIGHT_VISITS.with(|visits| visits.set(visits.get() + 1));
-        child.style.height.has_percentage()
-            || child.style.min_height.has_percentage()
-            || child.style.max_height.has_percentage()
+        child.style.box_.height.has_percentage()
+            || child.style.box_.min_height.has_percentage()
+            || child.style.box_.max_height.has_percentage()
             // Inline flow and anonymous blocks retain the cell's height base.
             || ((child.used_display() == Display::Inline || child.tag == "anonymous-block")
                 && cell_content_has_percentage_height(child))
     })
 }
 
-fn cell_needs_allocated_height(table: &WebCore, cell: &WebCore) -> bool {
-    let explicit_cell_height = !table.style.height.is_auto()
-        || !cell.style.height.is_auto() && !cell.style.height.has_percentage();
+/// `stretched`: the table has a specified height and the cell's allocated
+/// height exceeds its measured one. Chrome 154 lays a cell out again (so
+/// percentage heights resolve against its final height) only then, or when
+/// the cell has a fixed height; a table height that doesn't stretch the cell
+/// keeps the measured layout, where percentages behaved as `auto` (WPT
+/// `percent-height-table-cell-child`), and so does any cell of an auto-height
+/// table.
+fn cell_needs_allocated_height(stretched: bool, cell: &WebCore) -> bool {
+    let explicit_cell_height = stretched
+        || !cell.style.box_.height.is_auto() && !cell.style.box_.height.has_percentage();
     #[cfg(test)]
     if TABLE_SCAN_INELIGIBLE_HEIGHTS.with(|flag| flag.get()) {
         let percentage_children = cell_content_has_percentage_height(cell);
@@ -1278,10 +1671,10 @@ mod table_whitespace_retention_tests {
                 let mut child = WebCore::new("div");
                 let style = std::sync::Arc::make_mut(&mut child.style);
                 match index % 4 {
-                    0 => style.display = Display::Block,
-                    1 => style.display = Display::None,
-                    2 => { style.display = Display::TableCell; style.position = Position::Absolute; }
-                    _ => { style.display = Display::TableRow; style.position = Position::Fixed; }
+                    0 => style.box_.display = Display::Block,
+                    1 => style.box_.display = Display::None,
+                    2 => { style.box_.display = Display::TableCell; style.box_.position = Position::Absolute; }
+                    _ => { style.box_.display = Display::TableRow; style.box_.position = Position::Fixed; }
                 }
                 parent.children.push(child);
             }
@@ -1300,7 +1693,7 @@ mod table_whitespace_retention_tests {
             assert_eq!(work[0] + work[1] + work[2], count);
             assert_eq!(old_work[0] + old_work[1] + old_work[2], 2 * count);
 
-            std::sync::Arc::make_mut(&mut parent.style).display = Display::Table;
+            std::sync::Arc::make_mut(&mut parent.style).box_.display = Display::Table;
             let (actual, work) = run(false, &parent);
             let (expected, old_work) = run(true, &parent);
             assert_eq!(actual, expected);
@@ -1314,9 +1707,9 @@ mod table_whitespace_retention_tests {
         for depth in [1, 3] {
             for table_parent in [false, true] {
                 let mut parent = WebCore::new("section");
-                if table_parent { std::sync::Arc::make_mut(&mut parent.style).display = Display::Table; }
+                if table_parent { std::sync::Arc::make_mut(&mut parent.style).box_.display = Display::Table; }
                 let mut cell = WebCore::new("span");
-                std::sync::Arc::make_mut(&mut cell.style).display = Display::TableCell;
+                std::sync::Arc::make_mut(&mut cell.style).box_.display = Display::TableCell;
                 let mut inner = cell;
                 for level in 0..depth {
                     let mut wrapper = if level % 2 == 0 { anonymous_table_row(&parent) }
@@ -1454,13 +1847,13 @@ fn display_contents_has_only_table_rows(node: &WebCore) -> bool {
         && node.children.iter().all(|child| {
             is_ignorable_table_whitespace(child)
                 || matches!(child.used_display(), Display::None)
-                || matches!(child.style.position, Position::Absolute | Position::Fixed)
+                || matches!(child.style.box_.position, Position::Absolute | Position::Fixed)
                 || matches!(child.used_display(), Display::TableRow)
                 || (is_table_row_group_display(child.used_display())
                     && child.children.iter().all(|row| {
                         is_ignorable_table_whitespace(row)
                             || matches!(row.used_display(), Display::None)
-                            || matches!(row.style.position, Position::Absolute | Position::Fixed)
+                            || matches!(row.style.box_.position, Position::Absolute | Position::Fixed)
                             || matches!(row.used_display(), Display::TableRow)
                     }))
         })
@@ -1471,39 +1864,21 @@ fn display_contents_has_only_table_cells(node: &WebCore) -> bool {
         && node.children.iter().all(|child| {
             is_ignorable_table_whitespace(child)
                 || matches!(child.used_display(), Display::None)
-                || matches!(child.style.position, Position::Absolute | Position::Fixed)
+                || matches!(child.style.box_.position, Position::Absolute | Position::Fixed)
                 || is_table_cell_display(child.used_display())
         })
 }
 
 fn anonymous_table_box(parent: &WebCore, tag: &str, display: Display) -> WebCore {
     let mut anon = WebCore::new(tag);
-    let mut style = (*parent.style).clone();
-    style.local_inherited_properties = 0;
-    style.display = display;
-    style.margin_top = CssLength::Px(0.0);
-    style.margin_right = CssLength::Px(0.0);
-    style.margin_bottom = CssLength::Px(0.0);
-    style.margin_left = CssLength::Px(0.0);
-    style.padding_top = CssLength::Px(0.0);
-    style.padding_right = CssLength::Px(0.0);
-    style.padding_bottom = CssLength::Px(0.0);
-    style.padding_left = CssLength::Px(0.0);
-    style.border_top_width = CssLength::Px(0.0);
-    style.border_right_width = CssLength::Px(0.0);
-    style.border_bottom_width = CssLength::Px(0.0);
-    style.border_left_width = CssLength::Px(0.0);
-    style.background_color = Color::TRANSPARENT;
-    style.box_shadow = Vec::new();
-    style.position = Position::Static;
-    style.float = Float::None;
-    style.clear = Clear::None;
-    style.width = CssLength::Auto;
-    style.height = CssLength::Auto;
-    style.min_width = CssLength::Auto;
-    style.min_height = CssLength::Auto;
-    style.max_width = CssLength::None;
-    style.max_height = CssLength::None;
+    // CSS 2.1 §17.2.1: anonymous table boxes inherit inheritable properties
+    // only; everything else takes its initial value. Cloning the parent's
+    // whole style copied its transform, opacity, filter, clip-path, mask,
+    // backgrounds and borders onto every wrapper, so a `display:table` div
+    // with a transform applied it three times (table, row and cell).
+    let mut style = ComputedStyle::default();
+    style.inherit_from(&parent.style);
+    style.box_.display = display;
     anon.style = std::sync::Arc::new(style);
     anon.node_id = 0;
     anon.layout.layout_dirty = true;
@@ -1543,7 +1918,7 @@ fn unwrap_anonymous_outer_tables(node: &mut WebCore, classify_orphans: bool) -> 
                     let mut counts = work.get(); counts[3] += 1; work.set(counts);
                 });
                 has_orphans = !matches!(child.used_display(), Display::None)
-                    && !matches!(child.style.position, Position::Absolute | Position::Fixed)
+                    && !matches!(child.style.box_.position, Position::Absolute | Position::Fixed)
                     && is_orphan_table_internal_display(child.used_display());
             }
             false
@@ -1566,6 +1941,12 @@ fn unwrap_anonymous_outer_table_children(node: &mut WebCore) {
     }
 }
 
+/// Undoes this row's own anonymous cells before the row is re-wrapped. Only
+/// the row's children (and `display: contents` children, whose children are
+/// the row's) are this row's: a nested table inside one of its cells keeps
+/// its own anonymous cells, which its ancestors' intrinsic measurement reads
+/// before that table is laid out (zh.wikipedia `figure` tables in a cell
+/// measured 0 wide).
 fn unwrap_anonymous_table_row_cells(row: &mut WebCore) {
     let mut work = vec![row];
     while let Some(node) = work.pop() {
@@ -1583,21 +1964,21 @@ fn unwrap_anonymous_table_row_cells(row: &mut WebCore) {
                 }
             }
         }
-        work.extend(node.children.iter_mut());
+        work.extend(node.children.iter_mut().filter(|child| child.used_display() == Display::Contents));
     }
 }
 
 fn row_repair_boundary(child: &WebCore) -> bool {
     matches!(child.used_display(), Display::None)
-        || matches!(child.style.position, Position::Absolute | Position::Fixed)
+        || matches!(child.style.box_.position, Position::Absolute | Position::Fixed)
         || is_table_cell_display(child.used_display())
         || display_contents_has_only_table_cells(child)
 }
 
 fn row_repair_in_flow_block(child: &WebCore) -> bool {
     child.style.is_block_level()
-        && child.style.position == Position::Static
-        && child.style.float == Float::None
+        && child.style.box_.position == Position::Static
+        && child.style.box_.float == Float::None
 }
 
 fn wrap_row_children_in_anonymous_cells(row: &mut WebCore) {
@@ -1616,14 +1997,14 @@ fn wrap_row_children_in_anonymous_cells(row: &mut WebCore) {
     let mut children = old_children.into_iter();
     // A whitespace run uses one lookahead, without allocating a pending buffer.
     #[derive(Clone, Copy)]
-    enum WhitespacePlacement { Boundary, BetweenBlocks, Drop }
+    enum WhitespacePlacement { Boundary, BetweenBlocks, InCell }
     let mut whitespace_placement = None;
     while let Some(child) = children.next() {
         if is_ignorable_table_whitespace(&child) {
-            if !matches!(row.style.white_space, WhiteSpace::Normal | WhiteSpace::Nowrap)
-                || !matches!(child.style.white_space, WhiteSpace::Normal | WhiteSpace::Nowrap)
+            if row.style.text.white_space.preserves_spaces() || row.style.text.white_space.preserves_breaks()
+                || child.style.text.white_space.preserves_spaces() || child.style.text.white_space.preserves_breaks()
                 || child.used_display() != Display::Inline
-                || child.style.position != Position::Static || child.style.float != Float::None
+                || child.style.box_.position != Position::Static || child.style.box_.float != Float::None
             { continue; }
             let placement = *whitespace_placement.get_or_insert_with(|| {
                 let next = children.as_slice().iter()
@@ -1636,7 +2017,7 @@ fn wrap_row_children_in_anonymous_cells(row: &mut WebCore) {
                     && next.is_some_and(row_repair_in_flow_block)
                 {
                     WhitespacePlacement::BetweenBlocks
-                } else { WhitespacePlacement::Drop }
+                } else { WhitespacePlacement::InCell }
             });
             match placement {
                 WhitespacePlacement::Boundary => {
@@ -1652,7 +2033,11 @@ fn wrap_row_children_in_anonymous_cells(row: &mut WebCore) {
                         current_cell.as_mut().unwrap().children.push(child);
                     }
                 }
-                WhitespacePlacement::Drop => {}
+                // White space between two inline children of one anonymous
+                // cell is that cell's content, not an irrelevant table box
+                // (css-tables-3 §fixup step 1 drops only white space next to
+                // proper table children; WPT `anonymous-table-ws-001`).
+                WhitespacePlacement::InCell => current_cell.as_mut().unwrap().children.push(child),
             }
             continue;
         }
@@ -1677,7 +2062,7 @@ fn wrap_children_in_anonymous_rows(container: &mut WebCore) {
     if container.children.iter().all(|child| {
         is_ignorable_table_whitespace(child)
             || matches!(child.used_display(), Display::None)
-            || matches!(child.style.position, Position::Absolute | Position::Fixed)
+            || matches!(child.style.box_.position, Position::Absolute | Position::Fixed)
             || matches!(child.used_display(), Display::TableRow)
             || display_contents_has_only_table_rows(child)
     }) {
@@ -1696,7 +2081,7 @@ fn wrap_children_in_anonymous_rows(container: &mut WebCore) {
             continue;
         }
         if matches!(child.used_display(), Display::None)
-            || matches!(child.style.position, Position::Absolute | Position::Fixed)
+            || matches!(child.style.box_.position, Position::Absolute | Position::Fixed)
             || matches!(child.used_display(), Display::TableRow)
             || display_contents_has_only_table_rows(&child)
         {
@@ -1746,7 +2131,7 @@ fn wrap_table_children_in_anonymous_rows(table: &mut WebCore) {
     if table.children.iter().all(|child| {
         is_ignorable_table_whitespace(child)
             || matches!(child.used_display(), Display::None)
-            || matches!(child.style.position, Position::Absolute | Position::Fixed)
+            || matches!(child.style.box_.position, Position::Absolute | Position::Fixed)
             || is_valid_table_child(child.used_display())
             || display_contents_has_only_table_rows(child)
     }) {
@@ -1765,7 +2150,7 @@ fn wrap_table_children_in_anonymous_rows(table: &mut WebCore) {
             continue;
         }
         if matches!(child.used_display(), Display::None)
-            || matches!(child.style.position, Position::Absolute | Position::Fixed)
+            || matches!(child.style.box_.position, Position::Absolute | Position::Fixed)
             || is_valid_table_child(child.used_display())
             || display_contents_has_only_table_rows(&child)
         {
@@ -1791,7 +2176,7 @@ fn wrap_table_children_in_anonymous_rows(table: &mut WebCore) {
 }
 
 pub fn wrap_orphan_table_boxes_in_anonymous_tables(node: &mut WebCore) {
-    if matches!(node.used_display(), Display::Table) {
+    if matches!(node.used_display(), Display::Table | Display::InlineTable) {
         unwrap_anonymous_outer_tables(node, false);
         return;
     }
@@ -1808,7 +2193,7 @@ pub fn wrap_orphan_table_boxes_in_anonymous_tables(node: &mut WebCore) {
                 let mut counts = work.get(); counts[1] += 1; counts[3] += 1; work.set(counts);
             });
             matches!(child.used_display(), Display::None)
-                || matches!(child.style.position, Position::Absolute | Position::Fixed)
+                || matches!(child.style.box_.position, Position::Absolute | Position::Fixed)
                 || !is_orphan_table_internal_display(child.used_display())
         })
     };
@@ -1832,7 +2217,7 @@ fn repair_orphan_table_boxes(node: &mut WebCore) {
             continue;
         }
         if matches!(child.used_display(), Display::None)
-            || matches!(child.style.position, Position::Absolute | Position::Fixed)
+            || matches!(child.style.box_.position, Position::Absolute | Position::Fixed)
             || !is_orphan_table_internal_display(child.used_display())
         {
             if let Some(row) = current_row.take() {
@@ -1847,7 +2232,12 @@ fn repair_orphan_table_boxes(node: &mut WebCore) {
             continue;
         }
 
-        let table = current_table.get_or_insert_with(|| anonymous_table(node));
+        // CSS 2.1 §17.2.1 rule 3: the wrapper is an inline table when the
+        // parent is an inline box, so it stays on the line instead of
+        // splitting it as a block in an inline.
+        let table = current_table.get_or_insert_with(|| if node.used_display() == Display::Inline {
+            anonymous_table_box(node, "anonymous-table", Display::InlineTable)
+        } else { anonymous_table(node) });
         if is_table_cell_display(child.used_display()) {
             let row = current_row.get_or_insert_with(|| anonymous_table_row(table));
             row.children.push(child);
@@ -1875,10 +2265,37 @@ pub(super) fn prepare_anonymous_tables(node: &mut WebCore) {
     }
     if !matches!(node.used_display(),
         Display::Flex | Display::InlineFlex | Display::Grid | Display::InlineGrid | Display::Table
-            | Display::TableRow | Display::TableRowGroup | Display::TableHeaderGroup
+            | Display::InlineTable | Display::TableRow | Display::TableRowGroup | Display::TableHeaderGroup
             | Display::TableFooterGroup | Display::TableColumn | Display::TableColumnGroup
     ) {
         wrap_orphan_table_boxes_in_anonymous_tables(node);
+        // The wrappers are new: fix them up too (a row group inside a cell
+        // or a block becomes a measured anonymous table).
+        prepare_new_anonymous_tables(node);
+    }
+    // Fix up the table's own rows and cells before any ancestor measures it:
+    // an enclosing table sizes its columns from this table's grid before
+    // laying it out (WPT `table-row-group-nested-anonymous-001`). Anonymous
+    // tables the fixup creates (a row group inside a row group) are prepared
+    // in turn.
+    if matches!(node.used_display(), Display::Table | Display::InlineTable) {
+        fixup_table_subtree(node);
+        prepare_new_anonymous_tables(node);
+    }
+}
+
+fn prepare_new_anonymous_tables(node: &mut WebCore) {
+    for child in &mut node.children {
+        // A new anonymous cell may hold a misparented row group (a row group
+        // inside a row group): wrap and prepare its table too.
+        if child.tag == "anonymous-table" || child.tag == "anonymous-table-cell" {
+            prepare_anonymous_tables(child);
+        } else if child.tag.starts_with("anonymous-table-")
+            || matches!(child.used_display(), Display::TableRow | Display::TableRowGroup
+                | Display::TableHeaderGroup | Display::TableFooterGroup) {
+            // Authored rows and row groups can hold new anonymous cells.
+            prepare_new_anonymous_tables(child);
+        }
     }
 }
 
@@ -1891,12 +2308,16 @@ fn collect_rows(
     let mut thead: Vec<RowRef> = Vec::new();
     let mut tbody: Vec<RowRef> = Vec::new();
     let mut tfoot: Vec<RowRef> = Vec::new();
+    // CSS 2 §17.2: only the first header and the first footer group move;
+    // later ones stay in place as row groups (WPT css-tables `row-group-order`).
+    let mut header_child = None;
+    let mut footer_child = None;
 
     for (i, child) in table.children.iter().enumerate() {
         if matches!(child.used_display(), Display::None) {
             continue;
         }
-        if matches!(child.style.position, Position::Absolute | Position::Fixed) {
+        if matches!(child.style.box_.position, Position::Absolute | Position::Fixed) {
             abs_children.push(i);
             continue;
         }
@@ -1911,19 +2332,20 @@ fn collect_rows(
                 caption_indices.push(i);
             }
             Display::TableRowGroup | Display::TableHeaderGroup | Display::TableFooterGroup => {
-                let target = if child.tag == "thead"
-                    || matches!(child.used_display(), Display::TableHeaderGroup)
-                {
+                let header = child.tag == "thead" || matches!(child.used_display(), Display::TableHeaderGroup);
+                let footer = !header && (child.tag == "tfoot"
+                    || matches!(child.used_display(), Display::TableFooterGroup));
+                if header && header_child.is_none() { header_child = Some(i); }
+                if footer && footer_child.is_none() { footer_child = Some(i); }
+                let target = if header && header_child == Some(i) {
                     &mut thead
-                } else if child.tag == "tfoot"
-                    || matches!(child.used_display(), Display::TableFooterGroup)
-                {
+                } else if footer && footer_child == Some(i) {
                     &mut tfoot
                 } else {
                     &mut tbody
                 };
                 for (j, gc) in child.children.iter().enumerate() {
-                    if matches!(gc.style.display, Display::TableRow) {
+                    if matches!(gc.style.box_.display, Display::TableRow) {
                         target.push(RowRef {
                             child_idx: i,
                             grandchild_idx: Some(j),
@@ -1937,7 +2359,7 @@ fn collect_rows(
                     if matches!(gc.used_display(), Display::None) {
                         continue;
                     }
-                    match gc.style.display {
+                    match gc.style.box_.display {
                         Display::TableRow => {
                             tbody.push(RowRef {
                                 child_idx: i,
@@ -1946,7 +2368,7 @@ fn collect_rows(
                         }
                         Display::TableHeaderGroup => {
                             for (_k, ggc) in gc.children.iter().enumerate() {
-                                if matches!(ggc.style.display, Display::TableRow) {
+                                if matches!(ggc.style.box_.display, Display::TableRow) {
                                     thead.push(RowRef {
                                         child_idx: i,
                                         grandchild_idx: Some(j),
@@ -1965,7 +2387,7 @@ fn collect_rows(
                 // Collect col children, or treat group itself as implicit col
                 let mut has_cols = false;
                 for (j, gc) in child.children.iter().enumerate() {
-                    if matches!(gc.style.display, Display::TableColumn) {
+                    if matches!(gc.style.box_.display, Display::TableColumn) {
                         col_indices.push((i, Some(j)));
                         has_cols = true;
                     }
@@ -2004,7 +2426,7 @@ fn build_cell_grid(table: &WebCore, rows: &[RowRef], columns: &[(usize, Option<u
 
 fn build_cell_grid_counted(table: &WebCore, rows: &[RowRef], columns: &[(usize, Option<usize>)]) -> (Vec<Vec<TableCellSlot>>, usize) {
     let group = |rr: &RowRef| (rr.grandchild_idx.is_some()
-        && is_table_row_group_display(table.children[rr.child_idx].style.display))
+        && is_table_row_group_display(table.children[rr.child_idx].style.box_.display))
         .then_some(rr.child_idx);
     let mut group_ends = vec![0; rows.len()];
     let mut start = 0;
@@ -2021,7 +2443,7 @@ fn build_cell_grid_counted(table: &WebCore, rows: &[RowRef], columns: &[(usize, 
     for (r, rr) in rows.iter().enumerate() {
         let mut col = 0;
         for (ci, cell) in row_ref(table, rr).children.iter().enumerate() {
-            if !is_table_cell_display(cell.style.display) { continue; }
+            if !is_table_cell_display(cell.style.box_.display) { continue; }
             while grid[r].get(col).is_some_and(|slot| slot.box_path.is_some()) { col += 1; }
             origin_count += 1;
             let colspan = get_colspan(cell);
@@ -2036,7 +2458,8 @@ fn build_cell_grid_counted(table: &WebCore, rows: &[RowRef], columns: &[(usize, 
                 for slot in &mut row[col..end] {
                     // Keep earlier ownership when malformed spans overlap.
                     if slot.box_path.is_none() {
-                        *slot = TableCellSlot { box_path: Some((r, ci)), owner_col: col, colspan, rowspan };
+                        *slot = TableCellSlot { box_path: Some((r, ci)), owner_col: col, colspan, rowspan,
+                            merged_span: false };
                     }
                 }
             }
@@ -2049,7 +2472,80 @@ fn build_cell_grid_counted(table: &WebCore, rows: &[RowRef], columns: &[(usize, 
     }).sum();
     let num_cols = grid.iter().map(Vec::len).max().unwrap_or(0).max(declared_columns);
     for row in &mut grid { row.resize(num_cols, TableCellSlot::default()); }
+    // A dense grid (every slot an origin) has nothing to merge.
+    if !fixed_table_layout(&table.style) && origin_count != grid.len() * num_cols {
+        merge_empty_column_tracks(table, columns, &mut grid, num_cols);
+    }
     (grid, origin_count)
+}
+
+/// css-tables-3 §3.8 "track merging" in an auto-layout table: a column in
+/// which no cell originates is merged away (no width, no border spacing)
+/// unless a `<col>` gives it a non-zero width. WPT `column-track-merging`:
+/// `<td colspan=10>` and `<col span=10>` over two real columns both give the
+/// two-column 180px table; `table-layout:fixed` keeps every track.
+///
+/// Columns are matched to `<col>` elements by position, so a column a `<col>`
+/// covers is merged only when every later column is merged too; columns past
+/// the last `<col>` can always go.
+fn merge_empty_column_tracks(
+    table: &WebCore, columns: &[(usize, Option<usize>)], grid: &mut [Vec<TableCellSlot>], num_cols: usize,
+) {
+    if num_cols == 0 { return; }
+    let mut originates = vec![false; num_cols];
+    for row in grid.iter() {
+        for (c, slot) in row.iter().enumerate() {
+            if slot.box_path.is_some() && slot.owner_col == c { originates[c] = true; }
+        }
+    }
+    if originates.iter().all(|&o| o) || !originates.iter().any(|&o| o) { return; }
+    // A calc() mixing a length and a percentage counts as `auto` here too
+    // (Chrome 154 merges `<col style="width:calc(100px + 1%)">` tracks; WPT
+    // `col-definite-size-001`).
+    let zero_or_auto = |length: &CssLength| length.is_auto()
+        || matches!(length, CssLength::Zero) || matches!(length, CssLength::Px(v) if *v == 0.0)
+        || (length.has_percentage() && !matches!(length, CssLength::Percent(_)));
+    // Some(mergeable) for columns a `<col>`/`<colgroup>` covers.
+    let mut covered = vec![None::<bool>; num_cols];
+    let mut c = 0;
+    for &(i, j) in columns {
+        let group = &table.children[i];
+        let column = j.map_or(group, |j| &group.children[j]);
+        let end = (c + column_span_attribute(column, "span")).min(num_cols);
+        let mergeable = zero_or_auto(&column.style.box_.width)
+            && (j.is_none() || zero_or_auto(&group.style.box_.width));
+        covered[c..end].fill(Some(mergeable));
+        c = end;
+    }
+    let mut keep = vec![true; num_cols];
+    let mut trailing = true;
+    for c in (0..num_cols).rev() {
+        let merge = !originates[c] && match covered[c] {
+            None => true,
+            Some(mergeable) => mergeable && trailing,
+        };
+        if merge { keep[c] = false; } else { trailing = false; }
+    }
+    let mut new_index = vec![0usize; num_cols];
+    let mut kept = 0;
+    for c in 0..num_cols {
+        new_index[c] = kept;
+        if keep[c] { kept += 1; }
+    }
+    for row in grid.iter_mut() {
+        let old = std::mem::take(row);
+        *row = old.iter().enumerate().filter(|(c, _)| keep[*c]).map(|(_, slot)| {
+            let mut slot = slot.clone();
+            if slot.box_path.is_some() {
+                let end = (slot.owner_col + slot.colspan).min(num_cols);
+                let colspan = (slot.owner_col..end).filter(|&k| keep[k]).count().max(1);
+                slot.merged_span |= slot.colspan > 1 && colspan == 1;
+                slot.colspan = colspan;
+                slot.owner_col = new_index[slot.owner_col];
+            }
+            slot
+        }).collect();
+    }
 }
 
 #[derive(Clone, Copy, Default)]
@@ -2084,19 +2580,29 @@ fn fixed_percentage_coefficient(value: &CssLength) -> Option<f32> {
 fn fixed_column_width(
     engine: &LayoutEngine, style: &ComputedStyle, font: f32, area: f32, root: f32,
 ) -> FixedColumnWidth {
-    if style.width.is_auto() { return FixedColumnWidth::default(); }
-    let (mut length, mut percent) = match fixed_percentage_coefficient(&style.width) {
+    if style.box_.width.is_auto() { return FixedColumnWidth::default(); }
+    // csswg-drafts#94: a width mixing a percentage and a length in calc() is
+    // treated as `auto`, in fixed layout too (WPT
+    // `fixed-layout-calc-width-001`; Chrome 154: `<col style="width:calc(20% +
+    // 80px)">` leaves both columns of a 200px table 100px wide).
+    if style.box_.width.has_percentage() && !matches!(style.box_.width, CssLength::Percent(_))
+        && fixed_percentage_coefficient(&style.box_.width).is_some()
+        && engine.res_len_for_style(style, &style.box_.width, font, 0.0, root).abs() > f32::EPSILON
+    {
+        return FixedColumnWidth::default();
+    }
+    let (mut length, mut percent) = match fixed_percentage_coefficient(&style.box_.width) {
         Some(percent) if percent >= 0.0 => (
-            engine.res_len_for_style(style, &style.width, font, 0.0, root), percent),
-        _ => (engine.res_len_for_style(style, &style.width, font, area, root), 0.0),
+            engine.res_len_for_style(style, &style.box_.width, font, 0.0, root), percent),
+        _ => (engine.res_len_for_style(style, &style.box_.width, font, area, root), 0.0),
     };
-    if matches!(style.width, CssLength::Percent(_)) {
+    if matches!(style.box_.width, CssLength::Percent(_)) {
         percent = percentage_contribution(style);
-    } else if !style.width.has_percentage() {
+    } else if !style.box_.width.has_percentage() {
         // A specified length is also the fixed track's min-content floor;
         // max-width cannot lower it. Percentage minima contribute zero.
         length = length.max(engine.res_len_for_style(
-            style, &style.min_width, font, 0.0, root));
+            style, &style.box_.min_width, font, 0.0, root));
     }
     FixedColumnWidth { length: length.max(0.0), percent, specified: true }
 }
@@ -2133,11 +2639,11 @@ struct ColumnDistribution {
 }
 
 fn percentage_contribution(style: &ComputedStyle) -> f32 {
-    let width = match style.width {
+    let width = match style.box_.width {
         CssLength::Percent(percent) => percent.max(0.0),
         _ => 0.0,
     };
-    let maximum = match style.max_width {
+    let maximum = match style.box_.max_width {
         CssLength::Percent(percent) => percent.max(0.0),
         _ => f32::INFINITY,
     };
@@ -2156,9 +2662,9 @@ fn column_distribution(
         for _ in 0..column_span_attribute(column, "span") {
             if c >= tracks.len() { break; }
             for source in [group, column] {
-                tracks[c].constrained |= !source.style.width.is_auto()
-                    && !source.style.width.has_percentage()
-                    && source.style.width.intrinsic().is_none();
+                tracks[c].constrained |= !source.style.box_.width.is_auto()
+                    && !source.style.box_.width.has_percentage()
+                    && source.style.box_.width.intrinsic().is_none();
                 tracks[c].percent = tracks[c].percent.max(percentage_contribution(&source.style));
             }
             c += 1;
@@ -2168,12 +2674,12 @@ fn column_distribution(
         for c in origins.columns(grid, r) {
             let slot = &grid[r][c];
             tracks[c].originating = true;
-            if slot.colspan != 1 { continue; }
+            if slot.colspan != 1 || slot.merged_span { continue; }
             let (_, ci) = slot.box_path.unwrap();
             let cell = &row_ref(table, &rows[r]).children[ci];
-            tracks[c].constrained |= !cell.style.width.is_auto()
-                && !cell.style.width.has_percentage()
-                && cell.style.width.intrinsic().is_none();
+            tracks[c].constrained |= !cell.style.box_.width.is_auto()
+                && !cell.style.box_.width.has_percentage()
+                && cell.style.box_.width.intrinsic().is_none();
             tracks[c].percent = tracks[c].percent.max(percentage_contribution(&cell.style));
         }
     }
@@ -2194,15 +2700,15 @@ fn seed_column_lengths(
                 let source_font = source.style.font_size_px(font, root_font);
                 // Minimum-size percentages resolve against zero for intrinsic
                 // contributions; a calc() length term must not be discarded.
-                if !source.style.min_width.is_auto() && !source.style.min_width.is_none()
-                    && source.style.min_width.intrinsic().is_none() {
+                if !source.style.box_.min_width.is_auto() && !source.style.box_.min_width.is_none()
+                    && source.style.box_.min_width.intrinsic().is_none() {
                     widths[c] = widths[c].max(engine.res_len_for_style(&source.style,
-                        &source.style.min_width, source_font, 0.0, root_font));
+                        &source.style.box_.min_width, source_font, 0.0, root_font));
                 }
-                if !source.style.width.is_auto() && !source.style.width.has_percentage()
-                    && source.style.width.intrinsic().is_none() {
+                if !source.style.box_.width.is_auto() && !source.style.box_.width.has_percentage()
+                    && source.style.box_.width.intrinsic().is_none() {
                     widths[c] = widths[c].max(engine.res_len_for_style(&source.style,
-                        &source.style.width, source_font, containing, root_font));
+                        &source.style.box_.width, source_font, containing, root_font));
                 }
             }
             c += 1;
@@ -2262,8 +2768,27 @@ fn distribute_column_spans(
             weights.clear();
             weights.extend(max_content[c..last].iter().zip(&baseline[c..last])
                 .map(|(&maximum, &width)| maximum.max(width)));
-            distribute_column_excess(&mut candidate, &weights, &tracks[c..last],
-                required - occupied);
+            let mut excess = distribute_spanned_percent_minimums(&mut candidate, &tracks[c..last],
+                required, required - occupied);
+            // A constrained (fixed-width) column's min-content stays its
+            // content (auto layout), but a spanning minimum first grows it
+            // toward its specified width before anything else gets excess
+            // (css-tables-3 min-content distribution, Chrome): a 300px span
+            // over a `width:100px` column and an auto 20px one gives 100/200.
+            if excess > 0.0 {
+                let room: f32 = (0..candidate.len()).filter(|&i| tracks[c + i].constrained)
+                    .map(|i| (weights[i] - candidate[i]).max(0.0)).sum();
+                if room > 0.0 {
+                    let share = (excess / room).min(1.0);
+                    for i in 0..candidate.len() {
+                        if tracks[c + i].constrained {
+                            candidate[i] += (weights[i] - candidate[i]).max(0.0) * share;
+                        }
+                    }
+                    excess -= room.min(excess);
+                }
+            }
+            distribute_column_excess(&mut candidate, &weights, &tracks[c..last], excess);
             for (target, &value) in planned[c..last].iter_mut().zip(&candidate) {
                 *target = target.max(value);
             }
@@ -2271,6 +2796,30 @@ fn distribute_column_spans(
         widths.copy_from_slice(&planned);
         first = end;
     }
+}
+
+/// A spanning cell's minimum first raises its percentage columns to their
+/// share of it (`required × percent`), as Chrome does: a 300px cell over a 20%
+/// column and an auto column gives 60/240, and over 20% and 30% columns
+/// 160/240. The rest goes to the non-percentage columns, or in proportion to
+/// the percentages when every spanned column has one. Returns what the
+/// ordinary distribution still has to place.
+fn distribute_spanned_percent_minimums(
+    widths: &mut [f32], tracks: &[ColumnDistribution], required: f32, excess: f32,
+) -> f32 {
+    if excess <= 0.0 || !tracks.iter().any(|track| track.percent > 0.0) { return excess; }
+    let mut remaining = excess;
+    for (width, track) in widths.iter_mut().zip(tracks).filter(|(_, track)| track.percent > 0.0) {
+        let grow = (required * track.percent / 100.0 - *width).max(0.0).min(remaining);
+        *width += grow;
+        remaining -= grow;
+    }
+    if remaining > 0.0 && tracks.iter().all(|track| track.percent > 0.0) {
+        let total: f32 = tracks.iter().map(|track| track.percent).sum();
+        for (width, track) in widths.iter_mut().zip(tracks) { *width += remaining * track.percent / total; }
+        return 0.0;
+    }
+    remaining
 }
 
 // CSS Tables 3 width-distribution-algorithm: interpolate consecutive guesses,
@@ -2399,14 +2948,14 @@ mod span_width_distribution_tests {
     #[test]
     fn table_percentage_contribution_uses_width_and_maximum_not_minimum() {
         let mut style = ComputedStyle::default();
-        style.min_width = CssLength::Percent(90.0);
-        style.max_width = CssLength::Percent(40.0);
+        style.box_.min_width = CssLength::Percent(90.0);
+        style.box_.max_width = CssLength::Percent(40.0);
         assert_eq!(percentage_contribution(&style), 0.0);
-        style.width = CssLength::Percent(80.0);
+        style.box_.width = CssLength::Percent(80.0);
         assert_eq!(percentage_contribution(&style), 40.0);
-        style.max_width = CssLength::Percent(0.0);
+        style.box_.max_width = CssLength::Percent(0.0);
         assert_eq!(percentage_contribution(&style), 0.0);
-        style.max_width = CssLength::Auto;
+        style.box_.max_width = CssLength::Auto;
         assert_eq!(percentage_contribution(&style), 80.0);
     }
 
@@ -2738,7 +3287,7 @@ mod span_width_distribution_tests {
 fn overlapping_table_spans_keep_one_origin_across_disjoint_owned_slots() {
     for collapse in ["separate", "collapse"] {
         for layout in ["auto", "fixed"] {
-            let html = format!("<style>table{{width:300px;table-layout:{layout};border-collapse:{collapse}}}td{{border:3px solid black}}</style><table id=t><tr><td>A</td><td rowspan=3>B</td></tr><tr><td colspan=3 rowspan=2>C</td><td>D</td></tr><tr><td>E</td></tr></table>");
+            let html = format!("<style>table{{width:300px;table-layout:{layout};border-collapse:{collapse}}}td{{border:3px solid black}}</style><table id=t><tr><td>A</td><td rowspan=3>B</td><td>X</td></tr><tr><td colspan=3 rowspan=2>C</td><td>D</td></tr><tr><td>E</td></tr></table>");
             let mut renderer = crate::Renderer::new();
             let doc = renderer.load_html(&html, 500.0);
             let table = crate::dom::query_selector(&doc.root, "#t").unwrap();
@@ -2774,22 +3323,45 @@ fn cell_min_content_bound(
     engine: &LayoutEngine, cell: &WebCore, rb: &ResolvedBox,
     parent_font: f32, root_font: f32, content: f32,
 ) -> f32 {
-    let min = &cell.style.min_width;
+    let min = &cell.style.box_.min_width;
     let minimum = if !min.is_auto() && !min.is_none() && min.intrinsic().is_none() {
         let font = cell.style.font_size_px(parent_font, root_font);
-        let edges = if cell.style.box_sizing == BoxSizing::BorderBox { rb.inner_h_space() } else { 0.0 };
+        let edges = if cell.style.box_.box_sizing == BoxSizing::BorderBox { rb.inner_h_space() } else { 0.0 };
         (engine.res_len_for_style(&cell.style, min, font, 0.0, root_font) - edges).max(0.0)
     } else { 0.0 };
+    // A fixed `max-width` caps the min-content contribution too (Chrome 154
+    // gives `<td style="max-width:0">x</td>` its padding and border only; WPT
+    // `baseline-empty-cell-001`'s reference relies on it). css-tables-3 only
+    // caps the max-content width; WPT agrees with Chrome here.
+    let max = &cell.style.box_.max_width;
+    let content = if !max.is_auto() && !max.is_none() && !max.has_percentage() && max.intrinsic().is_none() {
+        let font = cell.style.font_size_px(parent_font, root_font);
+        let edges = if cell.style.box_.box_sizing == BoxSizing::BorderBox { rb.inner_h_space() } else { 0.0 };
+        content.min((engine.res_len_for_style(&cell.style, max, font, 0.0, root_font) - edges).max(0.0))
+    } else { content };
     content.max(minimum) + rb.h_space()
+}
+
+/// A cell's finite, non-percentage `max-width` in px (its own font), which
+/// limits its specified `width`. CSS 2.1 §10.4 leaves `max-width` on table
+/// cells undefined; this follows WPT CSS2 `max-width-applies-to-007` and
+/// Chrome 157 (a `width:3in; max-width:1in` cell is 1in wide). Every
+/// column-width path caps through it.
+fn cell_specified_max_width(
+    engine: &LayoutEngine, cell: &WebCore, cell_font: f32, root_font: f32,
+) -> Option<f32> {
+    let max = &cell.style.box_.max_width;
+    (!max.is_auto() && !max.is_none() && !max.has_percentage() && max.intrinsic().is_none())
+        .then(|| engine.res_len_for_style(&cell.style, max, cell_font, 0.0, root_font))
 }
 
 fn cell_max_content_bound(
     engine: &LayoutEngine, cell: &WebCore, rb: &ResolvedBox,
     parent_font: f32, root_font: f32, maximum: f32, minimum: Option<f32>,
 ) -> f32 {
-    let max = &cell.style.max_width;
+    let max = &cell.style.box_.max_width;
     let font = cell.style.font_size_px(parent_font, root_font);
-    let edges = if cell.style.box_sizing == BoxSizing::BorderBox { rb.inner_h_space() } else { 0.0 };
+    let edges = if cell.style.box_.box_sizing == BoxSizing::BorderBox { rb.inner_h_space() } else { 0.0 };
     let finite_max = !max.is_auto() && !max.is_none() && !max.has_percentage()
         && max.intrinsic().is_none();
     let mut width = maximum;
@@ -2803,10 +3375,16 @@ fn cell_max_content_bound(
     }
     width = width.max(minimum.unwrap_or_else(||
         cell_min_content_bound(engine, cell, rb, parent_font, root_font, 0.0)));
-    if !cell.style.width.is_auto() && !cell.style.width.has_percentage()
-        && cell.style.width.intrinsic().is_none() {
-        let specified = (engine.res_len_for_style(&cell.style, &cell.style.width,
+    if !cell.style.box_.width.is_auto() && !cell.style.box_.width.has_percentage()
+        && cell.style.box_.width.intrinsic().is_none() {
+        let specified = (engine.res_len_for_style(&cell.style, &cell.style.box_.width,
             font, 0.0, root_font) - edges).max(0.0) + rb.h_space();
+        // `max-width` limits the specified width too
+        // (`cell_specified_max_width`).
+        let specified = match cell_specified_max_width(engine, cell, font, root_font) {
+            Some(cap) => specified.min((cap - edges).max(0.0) + rb.h_space()),
+            None => specified,
+        };
         width = width.max(specified);
     }
     width
@@ -2856,16 +3434,6 @@ fn cell_max_content_outer_width_and_box(
     (maximum, Some(rb))
 }
 
-fn cell_min_content_outer_width(
-    engine: &LayoutEngine,
-    cell: &WebCore,
-    font_px: f32,
-    containing_w: f32,
-    root_font_px: f32,
-) -> f32 {
-    cell_min_content_outer_width_and_box(engine, cell, font_px, containing_w, root_font_px).0
-}
-
 fn cell_min_content_outer_width_and_box(
     engine: &LayoutEngine,
     cell: &WebCore,
@@ -2879,29 +3447,25 @@ fn cell_min_content_outer_width_and_box(
     (cell_min_content_bound(engine, cell, &rb, font_px, root_font_px, min_content), rb)
 }
 
-// CSS Logical 1 #caption-side maps even top/bottom through the table
-// wrapper's block axis. Caption text may have a different writing mode.
+// CSS Tables 3 #caption-side: top/bottom map through the table wrapper's
+// block axis (only these two keywords parse). Caption text may have a different writing mode.
 fn caption_physical_side(side: CaptionSide, wrapper: &ComputedStyle) -> PhysicalSide {
     match side {
-        CaptionSide::Left => inline_start_side(wrapper.writing_mode, Direction::LTR),
-        CaptionSide::Right => opposite(inline_start_side(wrapper.writing_mode, Direction::LTR)),
-        CaptionSide::Top | CaptionSide::BlockStart => block_start_side(wrapper.writing_mode),
-        CaptionSide::Bottom | CaptionSide::BlockEnd => opposite(block_start_side(wrapper.writing_mode)),
-        CaptionSide::InlineStart => inline_start_side(wrapper.writing_mode, wrapper.direction),
-        CaptionSide::InlineEnd => opposite(inline_start_side(wrapper.writing_mode, wrapper.direction)),
+        CaptionSide::Top => block_start_side(wrapper.text.writing_mode),
+        CaptionSide::Bottom => opposite(block_start_side(wrapper.text.writing_mode)),
     }
 }
 
 fn align_caption_inline(caption: &mut WebCore, wrapper: &ComputedStyle, available: Rect) {
-    let horizontal = inline_axis_is_horizontal(wrapper.writing_mode);
-    let start = inline_start_side(wrapper.writing_mode, wrapper.direction);
+    let horizontal = inline_axis_is_horizontal(wrapper.text.writing_mode);
+    let start = inline_start_side(wrapper.text.writing_mode, wrapper.text.direction);
     let border = caption.layout.border_rect;
     let (low, extent, size, mut before, mut after, auto_before, auto_after) = if horizontal {
         (available.x, available.w, border.w, caption.layout.resolved_margin_left,
-            caption.layout.resolved_margin_right, caption.style.margin_left.is_auto(), caption.style.margin_right.is_auto())
+            caption.layout.resolved_margin_right, caption.style.spacing.margin_left.is_auto(), caption.style.spacing.margin_right.is_auto())
     } else {
         (available.y, available.h, border.h, caption.layout.resolved_margin_top,
-            caption.layout.resolved_margin_bottom, caption.style.margin_top.is_auto(), caption.style.margin_bottom.is_auto())
+            caption.layout.resolved_margin_bottom, caption.style.spacing.margin_top.is_auto(), caption.style.spacing.margin_bottom.is_auto())
     };
     // Re-distribute only auto margins against the final grid, without changing
     // the caption's measured border size or its min/max constraints.
@@ -2932,14 +3496,8 @@ fn align_caption_inline(caption: &mut WebCore, wrapper: &ComputedStyle, availabl
     }
 }
 
-fn caption_margin_adjustment(caption: &WebCore, previous_bottom: &mut Option<f32>) -> f32 {
-    let top = caption.layout.resolved_margin_top;
-    let adjustment = previous_bottom.map_or(0.0, |bottom|
-        crate::layout::block::collapse_two(bottom, top) - bottom - top);
-    *previous_bottom = Some(caption.layout.resolved_margin_bottom);
-    adjustment
-}
-
+// Chrome stacks adjoining captions without collapsing their margins: each
+// caption's margin box simply follows the previous one.
 fn caption_margin_box_height(caption: &WebCore) -> f32 {
     caption.layout.border_rect.h
         + caption.layout.resolved_margin_top
@@ -2952,16 +3510,6 @@ fn caption_margin_box_width(caption: &WebCore) -> f32 {
         + caption.layout.resolved_margin_right
 }
 
-fn caption_x_margin_adjustment(caption: &WebCore, previous: &mut Option<f32>, start: PhysicalSide) -> f32 {
-    let (before, after) = if start == PhysicalSide::Left {
-        (caption.layout.resolved_margin_left, caption.layout.resolved_margin_right)
-    } else { (caption.layout.resolved_margin_right, caption.layout.resolved_margin_left) };
-    let adjustment = previous.map_or(0.0, |previous|
-        crate::layout::block::collapse_two(previous, before) - previous - before);
-    *previous = Some(after);
-    adjustment
-}
-
 fn caption_min_content_contribution(
     engine: &LayoutEngine,
     caption: &WebCore,
@@ -2970,7 +3518,7 @@ fn caption_min_content_contribution(
 ) -> f32 {
     let font_px = caption.style.font_size_px(parent_font_px, root_font_px);
     let rb = engine.res_box(&caption.style, font_px, 0.0, root_font_px);
-    let edges = if caption.style.box_sizing == BoxSizing::BorderBox { rb.inner_h_space() } else { 0.0 };
+    let edges = if caption.style.box_.box_sizing == BoxSizing::BorderBox { rb.inner_h_space() } else { 0.0 };
     // Multiple keyword bounds share the same raw metric. Definite preferred
     // widths need neither content query; cyclic bounds never use a guessed CB.
     let minimum_cache = std::cell::OnceCell::new();
@@ -2994,9 +3542,9 @@ fn caption_min_content_contribution(
                 font_px, 0.0, root_font_px) - edges).max(0.0)),
         }
     };
-    let preferred = resolve(&caption.style.width, true).unwrap_or_else(minimum);
-    let min = resolve(&caption.style.min_width, false).unwrap_or(0.0);
-    let max = resolve(&caption.style.max_width, true).unwrap_or(f32::INFINITY);
+    let preferred = resolve(&caption.style.box_.width, true).unwrap_or_else(minimum);
+    let min = resolve(&caption.style.box_.min_width, false).unwrap_or(0.0);
+    let max = resolve(&caption.style.box_.max_width, true).unwrap_or(f32::INFINITY);
     preferred.max(min).min(max.max(min)) + rb.h_space()
 }
 
@@ -3006,16 +3554,30 @@ fn caption_grid_content_floor(caption_outer: f32, table_offsets: f32) -> f32 {
     (caption_outer - table_offsets).max(0.0)
 }
 
+#[cfg(test)]
 pub(super) fn intrinsic_min_content_width(
     engine: &LayoutEngine,
     table: &WebCore,
     font_px: f32,
     root_font_px: f32,
 ) -> f32 {
+    intrinsic_min_content_width_at_height(engine, table, font_px, root_font_px, None)
+}
+
+pub(super) fn intrinsic_min_content_width_at_height(
+    engine: &LayoutEngine,
+    table: &WebCore,
+    font_px: f32,
+    root_font_px: f32,
+    forced_height: Option<f32>,
+) -> f32 {
     #[cfg(test)]
     intrinsic_max_query_tests::record_min_query();
-    intrinsic_content_width(engine, table, font_px, root_font_px, false)
+    intrinsic_content_width(engine, table, font_px, root_font_px, false, forced_height)
 }
+
+/// Chrome's cap on a table's intrinsic inline size (`kTableMaxWidth`).
+const TABLE_MAX_WIDTH: f32 = 1_000_000.0;
 
 pub(super) fn intrinsic_max_content_width(
     engine: &LayoutEngine,
@@ -3023,7 +3585,7 @@ pub(super) fn intrinsic_max_content_width(
     font_px: f32,
     root_font_px: f32,
 ) -> f32 {
-    intrinsic_content_width(engine, table, font_px, root_font_px, true)
+    intrinsic_content_width(engine, table, font_px, root_font_px, true, None)
 }
 
 fn intrinsic_content_width(
@@ -3032,6 +3594,7 @@ fn intrinsic_content_width(
     font_px: f32,
     root_font_px: f32,
     max_content: bool,
+    forced_height: Option<f32>,
 ) -> f32 {
     #[cfg(test)]
     crate::frame::inset_animation_work_tests::table_trace("table-intrinsic-evaluation", table, None,
@@ -3040,15 +3603,28 @@ fn intrinsic_content_width(
     let mut caption_indices = Vec::new();
     let mut col_indices = Vec::new();
     let rows = collect_rows(table, &mut abs_children, &mut caption_indices, &mut col_indices);
+    if vertical_table::supported(table, &rows, &caption_indices) {
+        // A vertical grid's width is its block size, which does not wrap.
+        return vertical_table::intrinsic_width(engine, table, font_px, root_font_px,
+            max_content, forced_height);
+    }
+    // A fixed-layout table with a percentage width has an infinite
+    // max-content width (Chrome's `kTableMaxWidth`, Gecko alike; Chrome 154:
+    // an inline-block holding a `width:100%` fixed table fills the line, a
+    // non-fixed one does not). WPT css-flexbox
+    // `fixed-table-layout-with-percentage-width-in-flex-item`.
+    if max_content && fixed_table_layout(&table.style) && table.style.box_.width.has_percentage() {
+        return TABLE_MAX_WIDTH;
+    }
     let grid = build_cell_grid(table, &rows, &col_indices);
     let num_cols = grid.first().map_or(0, Vec::len);
 
-    let spacing = if table.style.border_collapse {
+    let spacing = if table.style.text.border_collapse {
         0.0
     } else {
         crate::css::table_spacing::used_pair_for_layout(&table.style, engine, font_px, root_font_px)[0]
     };
-    let collapsed = (table.style.border_collapse && num_cols > 0).then(|| CollapsedBorderModel::new(
+    let collapsed = (table.style.text.border_collapse && num_cols > 0).then(|| CollapsedBorderModel::new(
         engine, table, &rows, &grid, &col_indices, font_px, root_font_px, 0.0,
     ));
     let mut columns = vec![0.0f32; num_cols];
@@ -3085,7 +3661,7 @@ fn intrinsic_content_width(
             if owner != r || (col > 0 && row[col - 1].box_path == slot.box_path) { continue; }
             let cell = &row_ref(table, &rows[owner]).children[ci];
             let span = slot.colspan;
-            if span > 1 && matches!(cell.style.width, CssLength::Percent(_)) {
+            if span > 1 && matches!(cell.style.box_.width, CssLength::Percent(_)) {
                 percent_spans.push((col, span, percentage_contribution(&cell.style)));
             }
             let _border_scope = collapsed.as_ref().map(|model|
@@ -3106,10 +3682,10 @@ fn intrinsic_content_width(
                     engine, cell, font_px, 0.0, root_font_px);
                 (minimum, Some(rb))
             };
-            if (max_content || span == 1)
-                && !cell.style.width.is_auto() && !cell.style.width.has_percentage()
-                && cell.style.width.intrinsic().is_none() {
-                let width = engine.res_len(&cell.style.width, cell_font, 0.0, root_font_px);
+            if (max_content || (span == 1 && !slot.merged_span))
+                && !cell.style.box_.width.is_auto() && !cell.style.box_.width.has_percentage()
+                && cell.style.box_.width.intrinsic().is_none() {
+                let width = engine.res_len(&cell.style.box_.width, cell_font, 0.0, root_font_px);
                 let resolve = || {
                     #[cfg(test)]
                     if max_content { max_cell_box_retention_tests::record_resolution(); }
@@ -3119,7 +3695,11 @@ fn intrinsic_content_width(
                     Some(rb) => retained_cell_box(rb, resolve),
                     None => resolve(),
                 };
-                let width = if cell.style.box_sizing != BoxSizing::BorderBox {
+                // `max-width` limits the specified width
+                // (`cell_specified_max_width`).
+                let width = cell_specified_max_width(engine, cell, cell_font, root_font_px)
+                    .map_or(width, |cap| width.min(cap));
+                let width = if cell.style.box_.box_sizing != BoxSizing::BorderBox {
                     width + rb.inner_h_space()
                 } else { width };
                 contribution = contribution.max(width);
@@ -3149,14 +3729,17 @@ fn intrinsic_content_width(
     let caption_offsets = if caption_indices.is_empty() { 0.0 }
         else if let Some(model) = &collapsed {
             model.used_table_borders[1] + model.used_table_borders[3]
+        } else if table.style.text.border_collapse && num_cols == 0 {
+            // A collapsed table without columns has no borders (see layout).
+            0.0
         } else {
             let mut rb = engine.res_box(&table.style, font_px, 0.0, root_font_px);
-            if table.style.border_collapse { rb.padding_left = 0.0; rb.padding_right = 0.0; }
+            if table.style.text.border_collapse { rb.padding_left = 0.0; rb.padding_right = 0.0; }
             rb.inner_h_space()
         };
     for ci in caption_indices {
         let caption = &table.children[ci];
-        let side_caption = matches!(caption_physical_side(caption.style.caption_side, &table.style),
+        let side_caption = matches!(caption_physical_side(caption.style.text.caption_side, &table.style),
             PhysicalSide::Left | PhysicalSide::Right);
         let contribution = if side_caption && max_content {
             engine.max_content_width(caption, font_px, root_font_px)
@@ -3433,13 +4016,15 @@ mod fixed_track_floor_tests {
                 assert_eq!(width(&doc, "t").to_bits(), expected.to_bits());
             }
         }
-        // This correction deliberately does not change the existing indefinite
-        // fixed/auto-width mode or automatic table layout.
+        // css-tables-3 §table-layout-property: `fixed` with an `auto` width is
+        // auto layout, so both modes take the automatic algorithm.
         for mode in ["fixed", "auto"] {
             let source = format!("<style>table{{table-layout:{mode};width:auto;border-spacing:0}}td{{padding:0}}</style><table id=t><tr><td> </td></tr><tr><td style='width:900px'></td></tr></table>");
             let mut renderer = crate::Renderer::new();
             let doc = renderer.load_html(&source, 800.0);
-            assert!(width(&doc, "t") >= 900.0, "{mode}: preserve indefinite cell sizing");
+            // Auto layout: a cell's `width` is only its max-content guess, so
+            // the table shrinks to the 784px available (Chrome 154).
+            assert!((width(&doc, "t") - 784.0).abs() < 0.5, "{mode}: {}", width(&doc, "t"));
         }
     }
 
@@ -3699,6 +4284,60 @@ mod fixed_prepass_bypass_tests {
 }
 
 /// Get a reference to a row box given a RowRef.
+/// Lays out the absolutely positioned children of a row group or row, with
+/// their static position at the part's content start.
+fn layout_table_part_abs_children(engine: &LayoutEngine, part: &mut WebCore, containing_rect: Rect,
+    font_px: f32, root_font_px: f32, rtl: bool)
+{
+    let origin = part.layout.content_rect;
+    for child in part.children.iter_mut() {
+        if !matches!(child.style.box_.position, Position::Absolute | Position::Fixed)
+            || child.used_display() == Display::None
+        {
+            continue;
+        }
+        child.layout.abs_static_x = Some(if rtl { origin.x + origin.w } else { origin.x });
+        child.layout.abs_static_x_is_right_edge = rtl;
+        child.layout.abs_static_y = Some(origin.y);
+        crate::layout::layout_positioned_static(engine, child, containing_rect, font_px, root_font_px,
+            (!rtl).then_some(origin.x), Some(origin.y));
+    }
+}
+
+/// css-transforms-1 §transform-rendering: a transformed (or filtered,
+/// contained) row or row group is the containing block of its fixed and
+/// absolute descendants inside its cells. Cells are laid out before the
+/// part's own box is final, so those descendants are placed again against
+/// its padding box (WPT css-transforms
+/// `transform-transformed-{tr,tbody,thead,tfoot}-contains-fixed-position`).
+fn relayout_table_part_captured_descendants(engine: &LayoutEngine, part: &mut WebCore,
+    font_px: f32, root_font_px: f32)
+{
+    // A relatively positioned part is the containing block of the absolute
+    // descendants in its cells too, at its offset position (WPT css-position
+    // `position-relative-table-tfoot-top-absolute-child`).
+    if crate::layout::establishes_fixed_positioned_containing_block(part)
+        || crate::layout::establishes_positioned_containing_block(part)
+    {
+        let padding = part.layout.padding_rect;
+        crate::layout::relayout_positioned_descendants_against_final_cb(engine, part, padding,
+            font_px, root_font_px, false);
+    }
+}
+
+/// The definite height a table part's `height` specifies (not a percentage),
+/// the basis of its children's percentage `top`/`bottom` (Chrome 154 and
+/// WPT `css-position/position-relative-011`/`-013`: a row offset resolves
+/// against its row group's specified height, a cell's against its row's).
+fn specified_height_basis(engine: &LayoutEngine, part: &WebCore, font_px: f32, root_font_px: f32) -> Option<f32> {
+    let height = &part.style.box_.height;
+    if height.is_auto() || height.has_percentage() {
+        return None;
+    }
+    let part_font = part.style.font_size_px(font_px, root_font_px);
+    Some(engine.res_len(height, part_font, 0.0, root_font_px))
+}
+
 fn row_ref<'a>(table: &'a WebCore, rr: &RowRef) -> &'a WebCore {
     match rr.grandchild_idx {
         None => &table.children[rr.child_idx],
@@ -3744,7 +4383,7 @@ mod no_colspan_minimum_tests {
 
     fn query(engine: &LayoutEngine, table: &WebCore, old: bool, maximum: bool) -> (u32, [usize; 4]) {
         let _scope = Scope::enter(old);
-        let width = intrinsic_content_width(engine, table, 18.0, 16.0, maximum);
+        let width = intrinsic_content_width(engine, table, 18.0, 16.0, maximum, None);
         (width.to_bits(), WORK.with(|work| work.get()))
     }
 
@@ -3796,7 +4435,7 @@ mod no_colspan_minimum_tests {
             let mut table = source.clone();
             let cell = crate::dom::query_selector_mut(&mut table, "#cell").unwrap();
             cell.attributes.insert("colspan", span);
-            if hidden { std::sync::Arc::make_mut(&mut cell.style).display = Display::None; }
+            if hidden { std::sync::Arc::make_mut(&mut cell.style).box_.display = Display::None; }
             let mut rows = Vec::new();
             let refs = collect_rows(&table, &mut Vec::new(), &mut Vec::new(), &mut rows);
             let grid = build_cell_grid(&table, &refs, &rows);
@@ -3831,14 +4470,14 @@ mod no_colspan_minimum_tests {
     #[test]
     fn table_no_colspan_minimum_preserves_both_callback_registries_and_query_order() {
         let mut table = WebCore::new("table");
-        std::sync::Arc::make_mut(&mut table.style).display = Display::Table;
+        std::sync::Arc::make_mut(&mut table.style).box_.display = Display::Table;
         let mut row = WebCore::new("tr");
-        std::sync::Arc::make_mut(&mut row.style).display = Display::TableRow;
+        std::sync::Arc::make_mut(&mut row.style).box_.display = Display::TableRow;
         let mut cell = WebCore::new("td");
-        std::sync::Arc::make_mut(&mut cell.style).display = Display::TableCell;
+        std::sync::Arc::make_mut(&mut cell.style).box_.display = Display::TableCell;
         let mut probe = WebCore::new("neutral-probe");
         probe.node_id = 123;
-        std::sync::Arc::make_mut(&mut probe.style).display = Display::Block;
+        std::sync::Arc::make_mut(&mut probe.style).box_.display = Display::Block;
         cell.children.push(probe);
         row.children.push(cell);
         table.children.push(row);
@@ -3890,7 +4529,7 @@ mod no_colspan_minimum_tests {
                     <colgroup><col style='width:8px'><col></colgroup>\
                     <thead><tr><td>heading words</td><td>second heading</td></tr></thead>\
                     <tbody><tr><td rowspan=2 style='min-width:1em;padding:3%'>row span words</td>\
-                    <td><table><caption style='caption-side:inline-start'>side words</caption>\
+                    <td><table><caption style='caption-side:bottom'>side words</caption>\
                     <tr><td>nested text</td><td>other words</td></tr></table></td></tr>\
                     <tr><td>tail אבג words</td></tr></tbody></table>");
                 for scale in [1.0, 2.0] {
@@ -4003,7 +4642,7 @@ mod column_measurement_reuse_tests {
                 let cell = crate::dom::query_selector(&doc.root, "#cell").unwrap();
                 let run = |reference| height_scan_reference(reference, || {
                     TABLE_PERCENTAGE_HEIGHT_VISITS.with(|visits| visits.set(0));
-                    (cell_needs_allocated_height(table, cell),
+                    (cell_needs_allocated_height(!table.style.box_.height.is_auto(), cell),
                         TABLE_PERCENTAGE_HEIGHT_VISITS.with(|visits| visits.get()))
                 });
                 let actual = run(false);
@@ -4186,6 +4825,29 @@ mod column_measurement_reuse_tests {
         assert_eq!(actual, expected);
     }
 
+    /// The anonymous-table pre-pass fixes up a nested table before the outer
+    /// table's row repair, which must leave the nested table's own anonymous
+    /// cell in place: the outer column measurement reads it before the inner
+    /// table is laid out (zh.wikipedia sister-project `figure` tables in a
+    /// cell measured 0 wide; Chrome 155: 45).
+    #[test]
+    fn outer_row_repair_keeps_nested_table_anonymous_cells() {
+        let mut doc = crate::html::parse_html(
+            "<!doctype html><style>body{margin:0} table{width:300px;border-spacing:0} td{padding:4px}\
+             img{width:37px;height:35px;display:inline-block}</style>\
+             <table><tr><td id=c><div style='display:table'><img></div></td><td style='width:100%'>t</td></tr></table>");
+        prepare_anonymous_tables(&mut doc.root);
+        let cell = crate::dom::query_selector(&doc.root, "#c").unwrap();
+        let inner = cell.children.iter().find(|child| child.is_element()).unwrap();
+        let tree: Vec<_> = inner.children.iter().map(|row| (row.tag.as_str(),
+            row.children.iter().map(|cell| cell.tag.as_str()).collect::<Vec<_>>())).collect();
+        assert_eq!(tree, [("anonymous-table-row", vec!["anonymous-table-cell"])]);
+        let engine = LayoutEngine::new();
+        assert_eq!(cell_intrinsic_outer_width(&engine, cell, 16.0, 300.0, 16.0), (45.0, 45.0));
+        assert_eq!(intrinsic_min_content_width(&engine, inner, 16.0, 16.0), 37.0);
+        assert_eq!(intrinsic_max_content_width(&engine, inner, 16.0, 16.0), 37.0);
+    }
+
     fn geometry(node: &WebCore, out: &mut Vec<(Rect, Rect, Rect, f32, Vec<(f32, f32, f32, f32)>)>) {
         out.push((node.layout.border_rect, node.layout.content_rect, node.layout.margin_rect,
             node.layout.baseline, node.layout.line_cache.iter().map(|line|
@@ -4195,6 +4857,9 @@ mod column_measurement_reuse_tests {
 
     #[test]
     fn table_column_reuse_preserves_cold_resize_mutation_and_collapsed_geometry() {
+        // Counts the scoped column reuse alone; the per-pass intrinsic layer
+        // would share the reference run's repeats too.
+        let _pass = crate::layout::intrinsic_measurement::DisableIntrinsicPassMemo::new(true);
         for collapse in ["separate", "collapse"] {
             let source = format!("<style>body{{margin:0}}table{{border-collapse:{collapse};border-spacing:3px}}\
                 td{{padding:2%;border:3px solid black}}caption{{caption-side:bottom}}\
@@ -4305,7 +4970,18 @@ mod intrinsic_max_query_tests {
                         assert_eq!(optimized.0, legacy.0, "geometry: {case}");
                         assert_eq!(optimized.1, legacy.1, "minimum: {case}");
                         assert_eq!(optimized.2, legacy.2, "maximum: {case}");
-                        assert!(legacy.3 > 0, "legacy must measure nested minima: {case}");
+                        // Vertical tables, separated or collapsed, auto or
+                        // fixed, size their own grid (`vertical_table::supported`)
+                        // without these horizontal walks.
+                        let vertical_grid = writing_mode != "horizontal-tb";
+                        // A fixed table with a percentage width has an
+                        // infinite maximum (`TABLE_MAX_WIDTH`) and walks
+                        // nothing in either mode.
+                        let infinite_maximum = legacy.2 == super::TABLE_MAX_WIDTH;
+                        assert_eq!(infinite_maximum, layout == "fixed" && width == "60%" && !vertical_grid,
+                            "infinite maximum: {case}");
+                        assert!(legacy.3 > 0 || vertical_grid || infinite_maximum,
+                            "legacy must measure nested minima: {case}");
                         assert_eq!(optimized.3, 0, "maximum-only nested walk: {case}");
                     }
                 }
@@ -4420,10 +5096,11 @@ mod caption_intrinsic_width_tests {
     }
 
     #[test]
-    fn adjoining_caption_margins_use_signed_block_margin_collapsing() {
+    fn adjoining_caption_margins_add_without_collapsing() {
+        // Chrome: 60/20/44px tables for 12+8, -12-8 and 12-8 margins.
         for side in ["top", "bottom"] {
             for (bottom_margin, top_margin, collapsed) in [
-                (12, 8, 12.0), (-12, -8, -12.0), (12, -8, 4.0),
+                (12, 8, 20.0), (-12, -8, -20.0), (12, -8, 4.0),
             ] {
                 let doc = crate::Renderer::new().load_html(&format!(
                     "<style>body{{margin:0}}#t{{display:table;border-spacing:0}}\
@@ -4437,7 +5114,19 @@ mod caption_intrinsic_width_tests {
                 assert_eq!(second.layout.border_rect.y - first.layout.border_rect.bottom(), collapsed,
                     "{side}/{bottom_margin}/{top_margin}");
                 assert_eq!(table.layout.border_rect.h, 40.0 + collapsed);
+                let client = doc.get_bounding_client_rect(table.node_id).unwrap();
+                assert_eq!(client.h, 40.0 + collapsed, "the wrapper rect spans caption margin boxes");
             }
+        }
+        // Outer caption margins belong to the wrapper; negative ones shrink it.
+        for (margins, expected) in [("margin-top:10px;margin-bottom:5px", (0.0, 100.0, 35.0)),
+            ("margin-top:-10px", (0.0, 100.0, 10.0)), ("margin-left:30px;margin-right:10px", (0.0, 140.0, 20.0))] {
+            let doc = crate::Renderer::new().load_html(&format!(
+                "<style>body{{margin:0}}#t{{display:table;border-spacing:0;margin-top:20px}}\
+                .cap{{display:table-caption;width:100px;height:20px;{margins}}}</style>\
+                <div id=t><div class=cap>A</div></div>"), 500.0);
+            let rect = doc.get_bounding_client_rect(doc.get_element_by_id("t").unwrap()).unwrap();
+            assert_eq!((rect.y - 20.0, rect.w, rect.h), expected, "{margins}");
         }
     }
 
@@ -4525,6 +5214,10 @@ pub(crate) fn has_table_grid_cells(table: &WebCore) -> bool {
     table.children.iter().any(contains_cell)
 }
 
+fn table_cell_grid_x(grid_x: f32, width: f32, column_x: f32, cell_w: f32, rtl: bool) -> f32 {
+    grid_x + if rtl { width - column_x - cell_w } else { column_x }
+}
+
 /// CSS table layout after anonymous-box normalization.
 pub fn layout_table(
     engine: &LayoutEngine,
@@ -4539,10 +5232,10 @@ pub fn layout_table(
     let y = c.y;
     let font_px = c.parent_font_px;
     let root_font_px = c.root_font_px;
-    let [spacing_h, spacing_v] = if node.style.border_collapse { [0.0; 2] } else {
+    let [spacing_h, spacing_v] = if node.style.text.border_collapse { [0.0; 2] } else {
         crate::css::table_spacing::used_pair_for_layout(&node.style, engine, font_px, root_font_px)
     };
-    let collapse = node.style.border_collapse;
+    let collapse = node.style.text.border_collapse;
 
     let content_w = match rbox.content_width {
         Some(w) => w,
@@ -4550,8 +5243,8 @@ pub fn layout_table(
     };
     // Apply max-width constraint
     let mut table_width = content_w;
-    if !node.style.max_width.is_none() && !node.style.max_width.is_auto() {
-        let max_w = engine.res_len(&node.style.max_width, font_px, containing_w, root_font_px);
+    if !node.style.box_.max_width.is_none() && !node.style.box_.max_width.is_auto() {
+        let max_w = engine.res_len(&node.style.box_.max_width, font_px, containing_w, root_font_px);
         if max_w > 0.0 && table_width > max_w {
             table_width = max_w;
         }
@@ -4582,14 +5275,33 @@ pub fn layout_table(
     let (grid, origin_count) = build_cell_grid_counted(node, &row_refs, &col_indices);
     let origins = TableOriginRows::new(&grid, origin_count);
     let num_cols = grid.first().map_or(0, Vec::len);
+    // Rows without columns take no spacing and span the table's inner width,
+    // but a definite table height still keeps the block-axis spacing around
+    // and between them out of their heights (csswg-drafts#10132; Chrome 154;
+    // WPT css-tables/tentative/`table-rows-with-zero-columns`,
+    // `table-height-redistribution` "border spacing").
+    let columnless_spacing_v = if num_cols > 0 { 0.0 } else { spacing_v };
     let spacing_v = if num_cols > 0 { spacing_v } else { 0.0 };
+    let spacing_h = if num_cols > 0 { spacing_h } else { 0.0 };
+    // Vertical writing modes lay the grid out in logical axes.
+    if vertical_table::supported(node, &row_refs, &caption_indices) {
+        return vertical_table::layout(engine, node, rbox, c, &row_refs, &grid, &origins,
+            &col_indices, &caption_indices, &abs_children);
+    }
 
-    let collapsed_borders = (collapse && num_cols > 0).then(|| CollapsedBorderModel::new_with_origin_rows(
+    // Boxed: the model is large and lives across the cell layouts, which
+    // recurse (`crate::stack_frames`).
+    let collapsed_borders = (collapse && num_cols > 0).then(|| CollapsedBorderModel::boxed_with_origin_rows(
         engine, node, &row_refs, &grid, &col_indices, font_px, root_font_px, content_w, Some(&origins),
     ));
     let mut used_rbox = *rbox;
-    if let Some(model) = &collapsed_borders {
-        used_rbox.use_border_widths(model.used_table_borders, node.style.box_sizing == BoxSizing::BorderBox);
+    // A collapsed table without columns has no cell edges to collapse with,
+    // so no borders and no padding (Chrome 154 sizes it 0×0; WPT css-tables/
+    // tentative/`tbody-height-redistribution` "Empty row group's size is 0
+    // with collapsed borders").
+    let no_column_borders = (collapse && num_cols == 0).then_some([0.0f32; 4]);
+    if let Some(widths) = collapsed_borders.as_ref().map(|model| model.used_table_borders).or(no_column_borders) {
+        used_rbox.use_border_widths(widths, node.style.box_.box_sizing == BoxSizing::BorderBox);
         used_rbox.padding_top = 0.0;
         used_rbox.padding_right = 0.0;
         used_rbox.padding_bottom = 0.0;
@@ -4599,19 +5311,22 @@ pub fn layout_table(
     let content_w = rbox.content_width.unwrap_or((containing_w - rbox.h_space()).max(0.0));
     let content_x = x + rbox.margin_left + rbox.border_left + rbox.padding_left;
     let content_y = y + rbox.margin_top + rbox.border_top + rbox.padding_top;
-    if collapse && !node.style.width.is_auto() {
+    if collapse && !node.style.box_.width.is_auto() {
         table_width = rbox.content_width.unwrap_or(table_width);
     }
 
+    // Column widths, in a frame of their own: only the measurements
+    // recurse (`crate::stack_frames`).
+    let (col_widths, collapsed_cols, any_collapsed_col, col_x) = own_frame(|| {
     // ── Measure the minimum table width before distributing columns ──────────
     // Keep descendant measurements memoized until the single origin sizing
     // walk has finished; caption/cell layout will then mutate geometry.
-    let column_measurements = (num_cols > 0 && !node.style.table_layout_fixed)
+    let column_measurements = (num_cols > 0 && !fixed_table_layout(&node.style))
         .then(|| engine.intrinsic_measurement_memo.begin(engine, node));
-    let fixed_track_floor = node.style.table_layout_fixed
+    let fixed_track_floor = fixed_table_layout(&node.style)
         && rbox.content_width.is_some()
-        && !node.style.width.is_auto()
-        && !matches!(node.style.width.intrinsic(), Some(CssLength::MaxContent));
+        && !node.style.box_.width.is_auto()
+        && !matches!(node.style.box_.width.intrinsic(), Some(CssLength::MaxContent));
     // Only selected fixed requests survive into width distribution. Keep host
     // measurements on the canonical path, including unrelated registrations.
     let bypass_fixed_prepass = fixed_track_floor
@@ -4621,11 +5336,11 @@ pub fn layout_table(
     let bypass_fixed_prepass = bypass_fixed_prepass && !fixed_prepass_bypass_tests::reference_enabled();
     let mut distribution = if bypass_fixed_prepass { Vec::new() } else {
         #[cfg(test)]
-        fixed_prepass_bypass_tests::record_buffers(num_cols, node.style.table_layout_fixed);
+        fixed_prepass_bypass_tests::record_buffers(num_cols, fixed_table_layout(&node.style));
         column_distribution(node, &row_refs, &grid, &col_indices, &origins)
     };
     let mut auto_columns = None;
-    let mut fixed_cell_boxes = if node.style.table_layout_fixed && !bypass_fixed_prepass {
+    let mut fixed_cell_boxes = if fixed_table_layout(&node.style) && !bypass_fixed_prepass {
         vec![None; num_cols]
     } else { Vec::new() };
     let total_spacing = if num_cols > 0 { spacing_h * (num_cols + 1) as f32 } else { 0.0 };
@@ -4637,11 +5352,11 @@ pub fn layout_table(
         (total_spacing, total_spacing)
     } else {
         // Retain both measures for shrink-to-fit and all four used-width guesses.
-        let auto_width = node.style.width.is_auto() && c.forced_width.is_none();
+        let auto_width = node.style.box_.width.is_auto() && c.forced_width.is_none();
         // Cell padding depends on the width being computed, even when the
         // table has a definite width. Resolve cyclic percentages against zero
         // for intrinsic track contributions, then against cell_w at layout.
-        let intrinsic_basis = if node.style.table_layout_fixed { content_w } else { 0.0 };
+        let intrinsic_basis = if fixed_table_layout(&node.style) { content_w } else { 0.0 };
         let mut col_min_content: Vec<f32> = vec![0.0; num_cols];
         let mut col_max_content: Vec<f32> = vec![0.0; num_cols];
         let mut min_spans = Vec::new();
@@ -4660,15 +5375,17 @@ pub fn layout_table(
                     let _border_scope = collapsed_borders.as_ref().map(|model|
                         engine.enter_used_borders(cell, model.used_cell_borders[&(row_idx, ci)]));
                     let cell_font = cell.style.font_size_px(font_px, root_font_px);
-                    if slot.colspan > 1 && matches!(cell.style.width, CssLength::Percent(_)) {
+                    if slot.colspan > 1 && matches!(cell.style.box_.width, CssLength::Percent(_)) {
                         percent_spans.push((c, slot.colspan, percentage_contribution(&cell.style)));
                     }
-                    let (mn, cw) = if !cell.style.width.is_auto()
-                        && !cell.style.width.has_percentage()
-                        && cell.style.width.intrinsic().is_none()
+                    let (mn, cw) = if !cell.style.box_.width.is_auto()
+                        && !cell.style.box_.width.has_percentage()
+                        && cell.style.box_.width.intrinsic().is_none()
                     {
                         let w =
-                            engine.res_len(&cell.style.width, cell_font, containing_w, root_font_px);
+                            engine.res_len(&cell.style.box_.width, cell_font, containing_w, root_font_px);
+                        let w = cell_specified_max_width(engine, cell, cell_font, root_font_px)
+                            .map_or(w, |cap| w.min(cap));
                         let (min_outer, rb) = cell_min_content_outer_width_and_box(
                             engine,
                             cell,
@@ -4678,18 +5395,22 @@ pub fn layout_table(
                         );
                         let rb = retained_cell_box(rb, ||
                             resolve_cell_box(engine, cell, cell_font, intrinsic_basis, root_font_px));
-                        if node.style.table_layout_fixed && r == 0 {
+                        if fixed_table_layout(&node.style) && r == 0 {
                             fixed_cell_boxes[c] = Some(rb);
                         }
-                        let outer_w = if (collapse || !node.style.table_layout_fixed)
-                            && cell.style.box_sizing != BoxSizing::BorderBox {
+                        let outer_w = if (collapse || !fixed_table_layout(&node.style))
+                            && cell.style.box_.box_sizing != BoxSizing::BorderBox {
                             w + rb.inner_h_space()
                         } else { w };
                         let constrained = outer_w.max(min_outer);
-                        (if slot.colspan == 1 || node.style.table_layout_fixed {
-                            constrained
-                        } else { min_outer }, constrained)
-                    } else if auto_width || !node.style.table_layout_fixed {
+                        // css-tables-3 §outer min-content: a cell's 'width'
+                        // is not part of its min-content contribution in
+                        // auto layout; it raises only the max-content one
+                        // (the specified guess). WPT `table-width-
+                        // redistribution`: `width:100px` cells with 50px
+                        // content in a `width:50px` table are 50px wide.
+                        (if fixed_table_layout(&node.style) { constrained } else { min_outer }, constrained)
+                    } else if auto_width || !fixed_table_layout(&node.style) {
                         cell_intrinsic_outer_width(engine, cell, font_px, intrinsic_basis, root_font_px)
                     } else {
                         let (minimum, rb) = cell_min_content_outer_width_and_box(
@@ -4717,7 +5438,7 @@ pub fn layout_table(
         } else {
             col_max_content.clone()
         };
-        if !node.style.table_layout_fixed {
+        if !fixed_table_layout(&node.style) {
             distribute_spanned_percentages(&mut distribution, &weights, &mut percent_spans);
             clamp_column_percentages(&mut distribution);
         }
@@ -4730,16 +5451,16 @@ pub fn layout_table(
         let preferred_min_w: f32 = if fixed_track_floor { total_spacing }
             else { col_min_content.iter().sum::<f32>() + total_spacing };
         let intrinsic_w: f32 = col_max_content.iter().sum::<f32>() + total_spacing;
-        if !node.style.table_layout_fixed {
+        if !fixed_table_layout(&node.style) {
             auto_columns = Some((col_min_content, col_max_content));
         }
         (preferred_min_w, intrinsic_w)
     };
     {
-        let auto_width = node.style.width.is_auto() && c.forced_width.is_none();
+        let auto_width = node.style.box_.width.is_auto() && c.forced_width.is_none();
         for &ci in &caption_indices {
             let caption = &node.children[ci];
-            if matches!(caption_physical_side(caption.style.caption_side, &node.style),
+            if matches!(caption_physical_side(caption.style.text.caption_side, &node.style),
                 PhysicalSide::Top | PhysicalSide::Bottom) {
                 let cap_min = caption_min_content_contribution(
                     engine, caption, font_px, root_font_px);
@@ -4751,6 +5472,13 @@ pub fn layout_table(
         if auto_width {
             let available_w = content_w.max(0.0);
             table_width = preferred_min_w.max(available_w).min(intrinsic_w).max(0.0);
+            // css-values-5 §6.2: that shrink-to-fit width is a `calc-size()`
+            // basis' size; the table stays at least its minimum below
+            // (Chrome 155: `calc-size(auto, size + 50px)` over a 40px cell is 90px).
+            if let CssLength::CalcSize(_) = &node.style.box_.width {
+                table_width = super::calc_size_through(engine, &node.style.box_.width, &node.style, table_width,
+                    rbox.inner_h_space(), containing_w, font_px, root_font_px);
+            }
         }
         table_width = engine.clamp_intrinsic_content_width(
             node, rbox, font_px, root_font_px, Some(containing_w), table_width,
@@ -4761,13 +5489,13 @@ pub fn layout_table(
     let mut cell_area = (table_width - total_spacing).max(0.0);
 
     let mut col_widths: Vec<f32> = vec![0.0; num_cols];
-    let mut fixed_columns = if node.style.table_layout_fixed {
+    let mut fixed_columns = if fixed_table_layout(&node.style) {
         vec![FixedColumnWidth::default(); num_cols]
     } else { Vec::new() };
 
     // Fixed layout has a separate first-row assignment; auto layout uses the
     // retained column measures, including column-group lengths.
-    if node.style.table_layout_fixed {
+    if fixed_table_layout(&node.style) {
         let mut ci = 0usize;
         for &(col_idx, child_idx) in &col_indices {
             if ci >= num_cols {
@@ -4785,7 +5513,7 @@ pub fn layout_table(
                 if ci >= num_cols {
                     break;
                 }
-                if !col_box.style.width.is_auto() {
+                if !col_box.style.box_.width.is_auto() {
                     fixed_columns[ci] = request;
                 }
                 ci += 1;
@@ -4793,7 +5521,7 @@ pub fn layout_table(
         }
     }
 
-    if num_cols > 0 && node.style.table_layout_fixed {
+    if num_cols > 0 && fixed_table_layout(&node.style) {
         // Fixed layout: first row / col element widths only
         for c in 0..num_cols {
             let slot = &grid[0][c];
@@ -4808,14 +5536,16 @@ pub fn layout_table(
                     let cell = &row_ref(node, &row_refs[0]).children[ci];
                     let _border_scope = collapsed_borders.as_ref().map(|model|
                         engine.enter_used_borders(cell, model.used_cell_borders[&(0, ci)]));
-                    if !cell.style.width.is_auto() {
+                    if !cell.style.box_.width.is_auto() {
                         let cell_font = cell.style.font_size_px(font_px, root_font_px);
                         let mut request = fixed_column_width(
                             engine, &cell.style, cell_font, cell_area, root_font_px);
+                        // A width that counts as `auto` leaves the tracks unspecified.
+                        if !request.specified { continue; }
                         // Tables 3 cell intrinsic offsets apply in both border
                         // models; fixed percentage cells alone ignore them.
-                        if !cell.style.width.has_percentage()
-                            && cell.style.box_sizing != BoxSizing::BorderBox {
+                        if !cell.style.box_.width.has_percentage()
+                            && cell.style.box_.box_sizing != BoxSizing::BorderBox {
                             let rb = fixed_cell_boxes.get(c).copied().flatten().unwrap_or_else(|| {
                                 // The omitted prepass resolved this box before
                                 // captions/clamps changed the assignable area.
@@ -4840,8 +5570,8 @@ pub fn layout_table(
                 }
             }
         }
-        if rbox.content_width.is_some() && !node.style.width.is_auto()
-            && !matches!(node.style.width.intrinsic(), Some(CssLength::MaxContent))
+        if rbox.content_width.is_some() && !node.style.box_.width.is_auto()
+            && !matches!(node.style.box_.width.intrinsic(), Some(CssLength::MaxContent))
         {
             // Percentage virtual tracks normalize within the assignable area;
             // only selected length tracks impose an unconditional width floor.
@@ -4863,7 +5593,7 @@ pub fn layout_table(
     }
     #[cfg(test)]
     if column_measurement_reuse_tests::repeat_column_measurements()
-        && num_cols > 0 && !node.style.table_layout_fixed {
+        && num_cols > 0 && !fixed_table_layout(&node.style) {
         // Reference the former second measurement walk without feeding its
         // results into sizing. With the memo disabled these are real subtree
         // evaluations, measured by MAX_CONTENT_EVALUATIONS in the parity test.
@@ -4878,27 +5608,53 @@ pub fn layout_table(
         }
     }
     drop(column_measurements);
+    // CSS 2.1 §17.5.5: collapsed columns are sized as if visible, then
+    // removed with their spacing; the table narrows by the same amount.
+    let collapsed_cols = collapsed_column_tracks(node, &col_indices, num_cols);
+    let any_collapsed_col = collapsed_cols.contains(&true);
+    if any_collapsed_col {
+        table_width -= (0..num_cols).filter(|&c| collapsed_cols[c])
+            .map(|c| col_widths[c] + spacing_h).sum::<f32>();
+    }
     // Column X positions
     let col_x: Vec<f32> = {
         let mut xs = Vec::with_capacity(num_cols);
         let mut cx = spacing_h;
+        let mut visible_before = false;
         for c in 0..num_cols {
+            if collapsed_cols[c] {
+                // Zero-width at the preceding column's end, like Chrome.
+                xs.push(if visible_before { cx - spacing_h } else { cx });
+                continue;
+            }
             xs.push(cx);
+            visible_before = true;
             cx += col_widths[c] + spacing_h;
         }
         xs
+    };
+    (col_widths, collapsed_cols, any_collapsed_col, col_x)
+    });
+
+    // css-tables-3 (WPT `tentative/padding-percentage`, Blink and Gecko): a
+    // cell's percentage padding resolves against zero while columns are
+    // sized, then against the table's final width less the leading and
+    // trailing border spacing.
+    let cell_percent_basis = (table_width - 2.0 * spacing_h).max(0.0);
+    let cell_padding_basis = |cell: &WebCore, cell_w: f32| {
+        let s = &cell.style.spacing;
+        if [&s.padding_left, &s.padding_right, &s.padding_top, &s.padding_bottom]
+            .iter().any(|p| p.has_percentage()) { cell_percent_basis } else { cell_w }
     };
 
     // ── Layout caption ────────────────────────────────────────────────────────
     let mut caption_top_h = 0.0f32;
     let mut side_caption_left_w = 0.0f32;
     let mut side_caption_right_w = 0.0f32;
-    let mut previous_top_margin = None;
-    let vertical_wrapper = !inline_axis_is_horizontal(node.style.writing_mode);
-    let wrapper_block_start = block_start_side(node.style.writing_mode);
-    let mut previous_side_margins = [None; 2];
-    for &ci in &caption_indices {
-        let physical_side = caption_physical_side(node.children[ci].style.caption_side, &node.style);
+    let vertical_wrapper = !inline_axis_is_horizontal(node.style.text.writing_mode);
+    let wrapper_block_start = block_start_side(node.style.text.writing_mode);
+    for &ci in &caption_indices { own_frame(|| {
+        let physical_side = caption_physical_side(node.children[ci].style.text.caption_side, &node.style);
         let side_caption = matches!(physical_side, PhysicalSide::Left | PhysicalSide::Right);
         let (caption_width, caption_x, caption_y) = if side_caption {
             (table_width, content_x, content_y)
@@ -4907,27 +5663,34 @@ pub fn layout_table(
                 content_x - rbox.padding_left - rbox.border_left,
                 content_y - rbox.padding_top - rbox.border_top)
         };
-        engine.layout_box(
-            &mut node.children[ci],
-            &Constraints::new(caption_width, caption_x, caption_y, font_px, root_font_px),
-        );
+        let mut caption_constraints = Constraints::new(caption_width, caption_x, caption_y, font_px, root_font_px);
+        // A vertical caption of a horizontal table stretches to the table's
+        // width, its block size (Chrome 154: a vertical-rl "cap" caption over
+        // a 100px table is 100x36.13).
+        if !side_caption && !vertical_wrapper
+            && !inline_axis_is_horizontal(node.children[ci].style.text.writing_mode)
+            && node.children[ci].style.box_.width.is_auto()
+        {
+            let caption = &node.children[ci];
+            let rb = engine.res_box_for_node(caption, caption.style.font_size_px(font_px, root_font_px),
+                caption_width, root_font_px);
+            caption_constraints.forced_width = Some((caption_width - rb.h_space()).max(0.0));
+        }
+        engine.layout_box(&mut node.children[ci], &caption_constraints);
         let caption = &mut node.children[ci];
         match physical_side {
             PhysicalSide::Bottom => {}
             PhysicalSide::Left => {
                 if vertical_wrapper {
-                    side_caption_left_w += caption_x_margin_adjustment(caption,
-                        &mut previous_side_margins[0], wrapper_block_start) + caption_margin_box_width(caption);
+                    side_caption_left_w += caption_margin_box_width(caption);
                 } else { side_caption_left_w = side_caption_left_w.max(caption.layout.margin_rect.w); }
             }
             PhysicalSide::Right => {
                 if vertical_wrapper {
-                    side_caption_right_w += caption_x_margin_adjustment(caption,
-                        &mut previous_side_margins[1], wrapper_block_start) + caption_margin_box_width(caption);
+                    side_caption_right_w += caption_margin_box_width(caption);
                 } else { side_caption_right_w = side_caption_right_w.max(caption.layout.margin_rect.w); }
             }
             PhysicalSide::Top => {
-                caption_top_h += caption_margin_adjustment(caption, &mut previous_top_margin);
                 let dx = caption_x - caption.layout.margin_rect.x;
                 let dy = caption_y + caption_top_h - caption.layout.margin_rect.y;
                 let height = caption_margin_box_height(caption);
@@ -4935,10 +5698,19 @@ pub fn layout_table(
                 caption_top_h += height;
             }
         }
-    }
+    }) }
+
+    let grid_content_x = content_x + side_caption_left_w;
+    let table_rtl = node.style.text.direction == Direction::RTL;
+    let first_row_y = content_y + caption_top_h + spacing_v;
+    // A first row owned by table child zero cannot be preceded by an
+    // empty row group. Its position is known before ROWMIN.
+    let first_row_has_used_origin = !any_collapsed_col
+        && row_refs.first().is_some_and(|row| row.child_idx == 0);
 
     // ── Layout cells, compute row heights ─────────────────────────────────────
     let mut row_heights: Vec<f32> = vec![0.0; num_rows];
+    let mut constrained_rows = vec![false; num_rows];
     let mut row_baselines = vec![TableRowBaseline::default(); num_rows];
     let mut cell_baselines = Vec::with_capacity(origin_count);
     let mut rowspan_minimums = Vec::new();
@@ -4957,15 +5729,16 @@ pub fn layout_table(
                 // The column algorithm has resolved the cell's used border-box
                 // width. Re-resolving a percentage width against cell_w would
                 // apply the percentage twice and squeeze its descendants.
-                let requested_content_height = {
+                let requested_content_height = own_frame(|| {
                     let cell = &row_ref(node, &row_refs[row_idx]).children[ci];
                     let _border_scope = collapsed_borders.as_ref().map(|model|
                         engine.enter_used_borders(cell, model.used_cell_borders[&(row_idx, ci)]));
                     let cell_font = cell.style.font_size_px(font_px, root_font_px);
+                    let padding_basis = cell_padding_basis(cell, cell_w);
                     let mut cell_box = super::resolve_box_vp_query(
                         &cell.style,
                         cell_font,
-                        cell_w,
+                        padding_basis,
                         root_font_px,
                         engine.viewport_w,
                         engine.viewport_h,
@@ -4982,31 +5755,51 @@ pub fn layout_table(
                         &row_ref(node, &row_refs[row_idx]).children[ci], None,
                         || serde_json::json!({"cell_width": cell_w, "content_width": content_w}));
                     row_ref_mut(node, &row_refs[row_idx]).children[ci].layout.layout_dirty = true;
+                    let (measure_x, measure_y) = if r == 0 && first_row_has_used_origin {
+                        (table_cell_grid_x(grid_content_x, table_width, col_x[c], cell_w, table_rtl), first_row_y)
+                    } else {
+                        (content_x, content_y)
+                    };
                     let mut cell_constraints = Constraints::with_forced(
-                        cell_w, content_x, content_y, font_px, root_font_px,
+                        padding_basis, measure_x, measure_y, font_px, root_font_px,
                         Some(content_w), None,
                     );
                     // ROWMIN measures content with auto cell height. Keep the
                     // resolved authored request separate from that measurement.
                     cell_constraints.table_cell_measurement = true;
+                    let fixed_height = cell_fixed_content_height(
+                        &row_ref(node, &row_refs[row_idx]).children[ci], cell_box.content_height);
+                    let _percent_scope = CellPercentBasisScope::enter(engine,
+                        &row_ref(node, &row_refs[row_idx]).children[ci], fixed_height, true,
+                        !node.style.box_.height.is_auto());
                     engine.layout_box(
                         &mut row_ref_mut(node, &row_refs[row_idx]).children[ci],
                         &cell_constraints,
                     );
                     cell_box.content_height.unwrap_or(0.0).max(0.0)
-                };
-                let (content_h, pad_top, pad_bottom, border_top, border_bottom, baseline, aligns_baseline) = {
+                });
+                let (content_h, pad_top, pad_bottom, border_top, border_bottom, baseline, aligns_baseline,
+                    has_baseline) = {
                     let row = row_ref(node, &row_refs[row_idx]);
                     let cell = &row.children[ci];
+                    let own_baseline = first_table_cell_baseline(cell);
                     (
                         cell.layout.content_rect.h,
                         cell.layout.resolved_pad_top,
                         cell.layout.resolved_pad_bottom,
                         cell.layout.resolved_border_top,
                         cell.layout.resolved_border_bottom,
-                        first_table_cell_baseline(cell).unwrap_or(cell.layout.content_rect.bottom())
+                        // CSS 2.1 §17.5.3: without line boxes, the bottom of the
+                        // content box, which a measured cell takes at its
+                        // requested height at least.
+                        own_baseline.unwrap_or(cell.layout.content_rect.y
+                            + cell.layout.content_rect.h.max(requested_content_height))
                             - cell.layout.border_rect.y,
-                        table_cell_aligns_baseline(&cell.style.vertical_align),
+                        table_cell_aligns_baseline(&cell.style.box_.vertical_align),
+                        // A layout-contained cell's synthesized baseline
+                        // (its content-box bottom) does align (css-contain-2
+                        // §3.3; WPT `contain-layout-baseline-004`).
+                        own_baseline.is_some() || cell.has_layout_containment(),
                     )
                 };
                 let total_h = content_h.max(requested_content_height)
@@ -5016,67 +5809,164 @@ pub fn layout_table(
                 cell_baselines.push(baseline);
                 if aligns_baseline {
                     let row = &mut row_baselines[r];
-                    row.ascent = Some(row.ascent.map_or(baseline, |old| old.max(baseline)));
                     // A spanning cell has zero hypothetical height in ROWMIN,
                     // but retains its baseline. Descents may be negative when
                     // a baseline lies below the cell's bottom border.
                     let descent = if rs == 1 { total_h - baseline } else { -baseline };
-                    row.descent = Some(row.descent.map_or(descent, |old| old.max(descent)));
+                    // A cell with no line box or row has no baseline to
+                    // align: its content-bottom stand-in (CSS 2.1 §17.5.3)
+                    // sets the row baseline only when no other cell has one
+                    // (WPT css-tables `baseline-empty-cell-001`, CSS2
+                    // `width-applies-to-006`; Chrome 157).
+                    let (ascent, descent_slot) = if has_baseline {
+                        (&mut row.ascent, &mut row.descent)
+                    } else {
+                        (&mut row.fallback_ascent, &mut row.fallback_descent)
+                    };
+                    *ascent = Some(ascent.map_or(baseline, |old| old.max(baseline)));
+                    *descent_slot = Some(descent_slot.map_or(descent, |old| old.max(descent)));
                 }
                 if rs == 1 {
                     if total_h > row_heights[r] {
                         row_heights[r] = total_h;
                     }
+                    // A percentage has no resolution size while rows are
+                    // measured, so it does not constrain the row (TablesNG;
+                    // WPT `rowspan-height-redistribution`, percent rows).
+                    let height = &row_ref(node, &row_refs[row_idx]).children[ci].style.box_.height;
+                    if !height.is_auto() && !height.has_percentage() {
+                        constrained_rows[r] = true;
+                    }
                 } else {
-                    rowspan_minimums.push((r, rs, total_h, aligns_baseline.then_some(baseline)));
+                    rowspan_minimums.push((r, rs, total_h, (aligns_baseline && has_baseline).then_some(baseline)));
                 }
             }
         }
     }
 
-    for r in 0..num_rows {
-        if let Some(ascent) = row_baselines[r].ascent {
-            row_heights[r] = row_heights[r].max(ascent + row_baselines[r].descent.unwrap_or(0.0));
-        }
-        let row = row_ref(node, &row_refs[r]);
-        if !row.style.height.is_auto() {
-            let row_font = row.style.font_size_px(font_px, root_font_px);
-            let row_h = engine.res_len(&row.style.height, row_font, 0.0, root_font_px);
-            if row_h > row_heights[r] {
-                row_heights[r] = row_h;
+    // Row heights from the measured cells, in a frame of their own: none of
+    // this recurses into the cells (row 55: about 2.3 KB a table level in
+    // debug builds).
+    struct TableRowHeights {
+        rowless: Vec<RowlessSection>,
+        rowless_heights: Vec<f32>,
+        collapsed_rows: Vec<bool>,
+        any_collapsed_row: bool,
+        grid_content_height: f32,
+    }
+    let TableRowHeights { rowless, rowless_heights, collapsed_rows, any_collapsed_row, grid_content_height }
+        = own_frame(|| {
+        for row in &mut row_baselines {
+            if row.ascent.is_none() {
+                row.ascent = row.fallback_ascent;
+                row.descent = row.fallback_descent;
             }
         }
-    }
-
-    // Handle rowspan: distribute spanned cell heights
-    for (r, rs, total_h, baseline) in rowspan_minimums {
-        let total_h = total_h + baseline.map_or(0.0, |baseline|
-            (row_baselines[r].ascent.unwrap_or(baseline) - baseline).max(0.0));
-        let current_total: f32 = (r..r + rs)
-            .map(|rr| row_heights[rr] + spacing_v)
-            .sum::<f32>() - spacing_v;
-        if total_h > current_total {
-            let extra = total_h - current_total;
-            let per_row = extra / rs as f32;
-            for rr in r..r + rs {
-                row_heights[rr] += per_row;
+        for r in 0..num_rows {
+            if let Some(ascent) = row_baselines[r].ascent {
+                row_heights[r] = row_heights[r].max(ascent + row_baselines[r].descent.unwrap_or(0.0));
+            }
+            let row = row_ref(node, &row_refs[r]);
+            if !row.style.box_.height.is_auto() {
+                constrained_rows[r] |= !row.style.box_.height.has_percentage();
+                let row_font = row.style.font_size_px(font_px, root_font_px);
+                let row_h = engine.res_len(&row.style.box_.height, row_font, 0.0, root_font_px);
+                if row_h > row_heights[r] {
+                    row_heights[r] = row_h;
+                }
             }
         }
-    }
 
-    let natural_grid_height = row_heights.iter().sum::<f32>()
-        + if num_rows > 0 { spacing_v * (num_rows + 1) as f32 } else { 0.0 };
-    let (minimum_height, maximum_height) = engine.resolved_content_height_limits(
-        &node.style, rbox, c.available_height, font_px, root_font_px);
-    let requested_grid_height = rbox.content_height.unwrap_or(0.0)
-        .max(minimum_height).min(maximum_height);
-    let grid_content_height = natural_grid_height.max(requested_grid_height);
-    distribute_table_row_height(engine, node, &row_refs, &grid, &mut row_heights,
-        grid_content_height, spacing_v, font_px, root_font_px);
+        // Handle rowspan, as Chrome's TablesNG (WPT css-tables/tentative/
+        // `rowspan-height-redistribution`). Order: an enclosed span before its
+        // encloser, otherwise the span ending first; equal spans taller first.
+        // A cell's excess goes to, in order of preference:
+        //   1. the spanned rows after its own start that originate another
+        //      rowspan>1 cell, evenly;
+        //   2. unconstrained rows with a height, in proportion to it;
+        //   3. the last spanned row, when every spanned row is empty;
+        //   4. the spanned rows with a height, in proportion to it.
+        // A percentage row or cell height counts as unconstrained here.
+        let mut originates_rowspan = vec![false; num_rows];
+        for &(r, _, _, _) in &rowspan_minimums { originates_rowspan[r] = true; }
+        rowspan_minimums.sort_by(|a, b| {
+            let end = |cell: &(usize, usize, f32, Option<f32>)| (cell.0 + cell.1).min(num_rows);
+            end(a).cmp(&end(b)).then(b.0.cmp(&a.0)).then(b.2.total_cmp(&a.2))
+        });
+        for (r, rs, total_h, baseline) in rowspan_minimums {
+            let total_h = total_h + baseline.map_or(0.0, |baseline|
+                (row_baselines[r].ascent.unwrap_or(baseline) - baseline).max(0.0));
+            let current_total: f32 = (r..r + rs)
+                .map(|rr| row_heights[rr] + spacing_v)
+                .sum::<f32>() - spacing_v;
+            if total_h > current_total {
+                let extra = total_h - current_total;
+                let span = r..(r + rs).min(num_rows);
+                let originating: Vec<usize> = span.clone().skip(1).filter(|&row| originates_rowspan[row]).collect();
+                let unconstrained: Vec<usize> = span.clone()
+                    .filter(|&row| !constrained_rows[row] && row_heights[row] > 0.0).collect();
+                let non_empty: Vec<usize> = span.clone().filter(|&row| row_heights[row] > 0.0).collect();
+                if !originating.is_empty() {
+                    let share = extra / originating.len() as f32;
+                    for &row in &originating { row_heights[row] += share; }
+                } else if !unconstrained.is_empty() || !non_empty.is_empty() {
+                    let recipients = if unconstrained.is_empty() { non_empty } else { unconstrained };
+                    let weight_sum: f32 = recipients.iter().map(|&row| row_heights[row]).sum();
+                    for &row in &recipients {
+                        row_heights[row] += extra * row_heights[row] / weight_sum;
+                    }
+                } else if let Some(last) = span.last() {
+                    row_heights[last] += extra;
+                }
+            }
+        }
+
+        grow_rows_to_section_heights(engine, node, &row_refs, &grid, &mut row_heights, &constrained_rows,
+            spacing_v, font_px, root_font_px);
+        let rowless = rowless_sections(engine, node, &row_refs, font_px, root_font_px);
+        let mut rowless_heights: Vec<f32> = rowless.iter().map(|group| match group.height {
+            SectionHeight::Fixed(height) => height.max(0.0),
+            _ => 0.0,
+        }).collect();
+        let natural_grid_height = row_heights.iter().sum::<f32>() + rowless_heights.iter().sum::<f32>()
+            + if num_rows > 0 { spacing_v * (num_rows + 1) as f32 } else { 0.0 };
+        let (minimum_height, maximum_height) = engine.resolved_content_height_limits(
+            &node.style, rbox, c.available_height, font_px, root_font_px);
+        // A height forced by a flex or grid container sizes the table wrapper box,
+        // the item (css-tables-3 §3.1, css-flexbox-1 §4): top and bottom captions
+        // come out of it before the grid gets the rest (WPT css-flexbox
+        // `table-as-item-flex-cross-size`, `-stretch-cross-size`).
+        let forced_caption_h = if c.forced_height.is_some() {
+            caption_top_h + caption_indices.iter().map(|&ci| &node.children[ci])
+                .filter(|caption| caption_physical_side(caption.style.text.caption_side, &node.style)
+                    == PhysicalSide::Bottom)
+                .map(caption_margin_box_height).sum::<f32>()
+        } else { 0.0 };
+        let requested_grid_height = (rbox.content_height.unwrap_or(0.0) - forced_caption_h)
+            .max(minimum_height).min(maximum_height);
+        let grid_content_height = natural_grid_height.max(requested_grid_height);
+        distribute_table_row_height(engine, node, &row_refs, &grid, &mut row_heights,
+            &constrained_rows, (&rowless, &mut rowless_heights),
+            grid_content_height - (num_rows.max(1) + 1) as f32 * columnless_spacing_v, spacing_v, font_px, root_font_px);
+        // Collapsed rows likewise keep their measured heights for the cells laid
+        // out above, then give up their height and spacing (CSS 2.1 §17.5.5).
+        let collapsed_rows: Vec<bool> = row_refs.iter().map(|rr| row_is_collapsed(node, rr)).collect();
+        let any_collapsed_row = collapsed_rows.contains(&true);
+        let grid_content_height = grid_content_height - (0..num_rows).filter(|&r| collapsed_rows[r])
+            .map(|r| row_heights[r] + spacing_v).sum::<f32>();
+        TableRowHeights { rowless, rowless_heights, collapsed_rows, any_collapsed_row, grid_content_height }
+    });
+    // Placement scratch is only needed after natural cell measurement.
+    // Keep it out of the table frame that is live during nested measurement.
+    own_frame(|| { // own_frame
+    let used_col_widths: Vec<f32> = if any_collapsed_col {
+        col_widths.iter().zip(&collapsed_cols).map(|(&w, &gone)| if gone { 0.0 } else { w }).collect()
+    } else { Vec::new() };
+    let used_col_widths: &[f32] = if any_collapsed_col { &used_col_widths } else { &col_widths };
+    let mut visible_row_before = false;
 
     // ── Position cells ────────────────────────────────────────────────────────
-    let grid_content_x = content_x + side_caption_left_w;
-    let mut y_cursor = content_y + caption_top_h + spacing_v;
+    let mut y_cursor = first_row_y;
     let position_origins = &origins;
     let mut cell_baselines = cell_baselines.into_iter();
     #[cfg(test)]
@@ -5086,8 +5976,24 @@ pub fn layout_table(
     #[cfg(test)]
     let _position_sample = origin_walk_tests::position_sample();
 
+    let mut rowless_rects: Vec<(usize, Rect)> = Vec::with_capacity(rowless.len());
+    let mut place_rowless = |before_row: usize, y_cursor: &mut f32| {
+        for (group, &height) in rowless.iter().zip(&rowless_heights) {
+            if group.before_row != before_row { continue; }
+            // It takes no spacing: the spacing before the next row follows it.
+            let top = *y_cursor - if before_row > 0 && num_rows > 0 { spacing_v } else { 0.0 };
+            rowless_rects.push((group.child_idx, Rect::new(grid_content_x + spacing_h, top.max(content_y + caption_top_h),
+                (table_width - 2.0 * spacing_h).max(0.0), height)));
+            *y_cursor += height;
+        }
+    };
     for r in 0..num_rows {
-        let row_h = row_heights[r];
+        place_rowless(r, &mut y_cursor);
+        let row_collapsed = collapsed_rows[r];
+        let row_h = if row_collapsed { 0.0 } else { row_heights[r] };
+        // A collapsed row sits at the preceding row's end and takes no spacing.
+        let collapsed_shift = if row_collapsed && visible_row_before { spacing_v } else { 0.0 };
+        y_cursor -= collapsed_shift;
         let mut fallback_baseline = y_cursor;
 
         for c in position_origins.columns(&grid, r) {
@@ -5101,25 +6007,52 @@ pub fn layout_table(
             let cs = slot.colspan;
             let rs = slot.rowspan;
 
-            let cell_w: f32 = (0..cs)
+            // Content is laid out in the visible-track size; the box takes
+            // only the uncollapsed tracks it spans.
+            let layout_w: f32 = (0..cs)
                 .map(|cc| col_widths[slot.owner_col + cc] + if cc > 0 { spacing_h } else { 0.0 })
                 .sum();
-            let cell_h: f32 = (0..rs)
+            let layout_h: f32 = (0..rs)
                 .map(|rr| row_heights[r + rr] + if rr > 0 { spacing_v } else { 0.0 })
                 .sum();
+            let cell_w = if any_collapsed_col {
+                spanned_track_extent(&col_widths, &collapsed_cols, slot.owner_col, cs, spacing_h)
+            } else { layout_w };
+            let cell_h = if any_collapsed_row {
+                spanned_track_extent(&row_heights, &collapsed_rows, r, rs, spacing_v)
+            } else { layout_h };
 
             let cell = &row_ref(node, &row_refs[row_idx]).children[ci];
-            if cell_needs_allocated_height(node, cell) {
-                let content_w = (cell_w - cell.layout.resolved_pad_left - cell.layout.resolved_pad_right
+            let stretched = !node.style.box_.height.is_auto()
+                && layout_h - cell.layout.resolved_pad_top - cell.layout.resolved_pad_bottom
+                - cell.layout.resolved_border_top - cell.layout.resolved_border_bottom
+                > cell.layout.content_rect.h + 0.5;
+            // A vertical (orthogonal) cell's inline size is its row's height:
+            // its lines are laid out again at that size, so `text-align`
+            // aligns them within it (WPT css-writing-modes
+            // `table-cell-align-005/006`).
+            let orthogonal_resized = !inline_axis_is_horizontal(cell.style.text.writing_mode)
+                && (layout_h - cell.layout.resolved_pad_top - cell.layout.resolved_pad_bottom
+                    - cell.layout.resolved_border_top - cell.layout.resolved_border_bottom
+                    - cell.layout.content_rect.h).abs() > 0.01;
+            if orthogonal_resized || cell_needs_allocated_height(stretched, cell) {
+                let content_w = (layout_w - cell.layout.resolved_pad_left - cell.layout.resolved_pad_right
                     - cell.layout.resolved_border_left - cell.layout.resolved_border_right).max(0.0);
-                let content_h = (cell_h - cell.layout.resolved_pad_top - cell.layout.resolved_pad_bottom
+                let content_h = (layout_h - cell.layout.resolved_pad_top - cell.layout.resolved_pad_bottom
                     - cell.layout.resolved_border_top - cell.layout.resolved_border_bottom).max(0.0);
                 let _border_scope = collapsed_borders.as_ref().map(|model|
                     engine.enter_used_borders(cell, model.used_cell_borders[&(row_idx, ci)]));
+                own_frame(|| {
                 let cell = &mut row_ref_mut(node, &row_refs[row_idx]).children[ci];
                 cell.layout.layout_dirty = true;
-                engine.layout_box(cell, &Constraints::with_forced(cell_w, content_x, content_y,
+                let cell_font = cell.style.font_size_px(font_px, root_font_px);
+                let fixed_height = cell_fixed_content_height(cell,
+                    engine.res_box_for_node(cell, cell_font, layout_w, root_font_px).content_height);
+                let _percent_scope = CellPercentBasisScope::enter(engine, cell, fixed_height, false, false);
+                let padding_basis = cell_padding_basis(cell, layout_w);
+                engine.layout_box(cell, &Constraints::with_forced(padding_basis, content_x, content_y,
                     font_px, root_font_px, Some(content_w), Some(content_h)));
+                });
             }
 
             let (
@@ -5133,13 +6066,13 @@ pub fn layout_table(
                 pad_bottom,
                 border_top,
                 border_bottom,
-            ) = {
+            ) = own_frame(|| {
                 let row = row_ref(node, &row_refs[row_idx]);
                 let cell = &row.children[ci];
 
                 // Only middle/bottom alignment consumes natural content height.
                 let cell_content_y = cell.layout.content_rect.y;
-                let needs_natural_height = matches!(cell.style.vertical_align,
+                let needs_natural_height = matches!(cell.style.box_.vertical_align,
                     VerticalAlign::Middle | VerticalAlign::Bottom);
                 #[cfg(test)]
                 let needs_natural_height = needs_natural_height
@@ -5148,6 +6081,7 @@ pub fn layout_table(
                     #[cfg(test)]
                     natural_height_demand_tests::record_scan();
                     let mut nh = 0.0f32;
+                    let mut skipped_out_of_flow = false;
                     if let Some(last) = cell.layout.line_cache.last() {
                         let bottom = last.y - cell_content_y + last.height;
                         if bottom > nh {
@@ -5167,12 +6101,41 @@ pub fn layout_table(
                         {
                             continue;
                         }
-                        let cb = ch.layout.margin_rect.y + ch.layout.margin_rect.h - cell_content_y;
+                        // Out-of-flow boxes take no space, and a relative
+                        // offset moves a box without changing the cell's
+                        // content height (CSS 2.1 §9.4.3; WPT css-position
+                        // `position-relative-011..013`).
+                        if matches!(ch.style.box_.position, Position::Absolute | Position::Fixed) {
+                            skipped_out_of_flow = true;
+                            continue;
+                        }
+                        let relative_dy = if ch.style.box_.position == Position::Relative {
+                            let ch_font = ch.style.font_size_px(font_px, root_font_px);
+                            crate::layout::block::relative_offset_in(engine, ch, ch_font,
+                                cell.layout.content_rect.w, Some(cell.layout.content_rect.h),
+                                false, root_font_px).1
+                        } else { 0.0 };
+                        // CSS 2.1 §10.6.7: the cell is a BFC root, so its
+                        // content ends at the last in-flow child's collapsed
+                        // bottom margin, which includes the margins of that
+                        // child's own last children when they collapse
+                        // through its bottom (WPT CSS2 `margin-collapse-116`).
+                        let collapses_bottom = matches!(ch.used_display(), Display::Block | Display::ListItem)
+                            && ch.style.box_.float == Float::None;
+                        let bottom = if collapses_bottom {
+                            ch.layout.border_rect.y + ch.layout.border_rect.h + ch.layout.collapsed_margin_bottom
+                        } else {
+                            ch.layout.margin_rect.y + ch.layout.margin_rect.h
+                        };
+                        let cb = bottom - relative_dy - cell_content_y;
                         if cb > nh {
                             nh = cb;
                         }
                     }
-                    if nh <= 0.0 {
+                    // A cell holding only out-of-flow boxes has no content
+                    // height (WPT css-position
+                    // `position-absolute-dynamic-static-position-table-cell`).
+                    if nh <= 0.0 && !skipped_out_of_flow {
                         nh = cell.layout.content_rect.h;
                     }
                     nh
@@ -5182,9 +6145,9 @@ pub fn layout_table(
 
                 (
                     nat,
-                    cell.style.vertical_align.clone(),
-                    cell.style.empty_cells_hide && is_empty,
-                    cell.style.position,
+                    cell.style.box_.vertical_align.clone(),
+                    cell.style.text.empty_cells_hide && is_empty,
+                    cell.style.box_.position,
                     cell.layout.border_rect.x,
                     cell.layout.border_rect.y,
                     cell.layout.resolved_pad_top,
@@ -5192,27 +6155,26 @@ pub fn layout_table(
                     cell.layout.resolved_border_top,
                     cell.layout.resolved_border_bottom,
                 )
-            };
+            });
 
-            // Vertical alignment offset
+            // Vertical alignment offset. A vertical (orthogonal) cell aligns
+            // along its own block axis, the physical x axis, below.
+            let orthogonal = !inline_axis_is_horizontal(
+                row_ref(node, &row_refs[row_idx]).children[ci].style.text.writing_mode);
             let avail_h = cell_h - pad_top - pad_bottom - border_top - border_bottom;
-            let v_offset = match v_align {
+            let v_offset = if orthogonal { 0.0 } else { match &v_align {
                 VerticalAlign::Middle => ((avail_h - nat_h) / 2.0).max(0.0),
                 VerticalAlign::Bottom => (avail_h - nat_h).max(0.0),
                 VerticalAlign::Top => 0.0,
                 _ => (row_baselines[r].ascent.unwrap_or(cell_baseline) - cell_baseline).max(0.0),
-            };
+            } };
 
-            let cell_x = grid_content_x
-                + if node.style.direction == Direction::RTL {
-                    table_width - col_x[c] - cell_w
-                } else {
-                    col_x[c]
-                };
+            let cell_x = table_cell_grid_x(grid_content_x, table_width, col_x[c], cell_w, table_rtl);
 
             // Position cell: shift entire subtree from layout position to final grid position
-            {
+            own_frame(|| {
                 let row = row_ref_mut(node, &row_refs[row_idx]);
+                let rel_height_basis = specified_height_basis(engine, row, font_px, root_font_px);
                 let cell = &mut row.children[ci];
 
                 let positioned_cb_resized = cell.layout.border_rect.w != cell_w
@@ -5223,6 +6185,7 @@ pub fn layout_table(
                     shift_rects(cell, dx, dy);
                 }
 
+                cell.layout.set_collapsed_track_clip(cell_w < layout_w - 0.01 || cell_h < layout_h - 0.01);
                 // Expand border/margin/padding rects to the allocated cell size
                 cell.layout.border_rect.w = cell_w;
                 cell.layout.border_rect.h = cell_h;
@@ -5253,24 +6216,29 @@ pub fn layout_table(
                     }
                 }
                 cell.layout.baseline = y_cursor + cell_baseline + v_offset;
+                if orthogonal {
+                    align_orthogonal_cell_content(cell, &v_align);
+                }
 
                 // empty-cells: hide in separate border mode
                 if !collapse && empty_cells_hide {
-                    std::sync::Arc::make_mut(&mut cell.style).border_top_style = BorderStyle::None;
-                    std::sync::Arc::make_mut(&mut cell.style).border_right_style =
+                    std::sync::Arc::make_mut(&mut cell.style).border.border_top_style = BorderStyle::None;
+                    std::sync::Arc::make_mut(&mut cell.style).border.border_right_style =
                         BorderStyle::None;
-                    std::sync::Arc::make_mut(&mut cell.style).border_bottom_style =
+                    std::sync::Arc::make_mut(&mut cell.style).border.border_bottom_style =
                         BorderStyle::None;
-                    std::sync::Arc::make_mut(&mut cell.style).border_left_style = BorderStyle::None;
-                    std::sync::Arc::make_mut(&mut cell.style).background_color = Color::TRANSPARENT;
+                    std::sync::Arc::make_mut(&mut cell.style).border.border_left_style = BorderStyle::None;
+                    std::sync::Arc::make_mut(&mut cell.style).background.background_color = Color::TRANSPARENT;
                 }
 
                 if matches!(pos, Position::Relative | Position::Sticky) {
-                    apply_relative_offset(
+                    apply_relative_offset_in(
                         engine,
                         cell,
                         cell.style.font_size_px(font_px, root_font_px),
                         table_width,
+                        rel_height_basis,
+                        table_rtl,
                         root_font_px,
                     );
                 }
@@ -5282,11 +6250,13 @@ pub fn layout_table(
                     super::relayout_positioned_descendants_against_final_cb(
                         engine, cell, containing_rect, cell_font, root_font_px, true);
                 }
-            }
+            });
         }
 
         // Position row box
         {
+            let group_basis = row_refs[r].grandchild_idx.and_then(|_|
+                specified_height_basis(engine, &node.children[row_refs[r].child_idx], font_px, root_font_px));
             let row = row_ref_mut(node, &row_refs[r]);
             row.layout.content_rect = Rect::new(grid_content_x + spacing_h, y_cursor,
                 (table_width - 2.0 * spacing_h).max(0.0), row_h);
@@ -5295,28 +6265,49 @@ pub fn layout_table(
             row.layout.margin_rect = row.layout.content_rect;
             row.layout.baseline = row_baselines[r].ascent
                 .map_or(fallback_baseline, |ascent| y_cursor + ascent);
-            if matches!(row.style.position, Position::Relative | Position::Sticky) {
-                apply_relative_offset(
+            if matches!(row.style.box_.position, Position::Relative | Position::Sticky) {
+                apply_relative_offset_in(
                     engine,
                     row,
                     row.style.font_size_px(font_px, root_font_px),
                     table_width,
+                    group_basis,
+                    table_rtl,
                     root_font_px,
                 );
             }
             publish_table_scroll_extents(engine, row);
         }
 
-        y_cursor += row_h + spacing_v;
+        if row_collapsed {
+            y_cursor += collapsed_shift;
+        } else {
+            y_cursor += row_h + spacing_v;
+            visible_row_before = true;
+        }
     }
 
     #[cfg(test)]
     drop(_position_sample);
 
+    place_rowless(num_rows, &mut y_cursor);
     y_cursor = y_cursor.max(content_y + caption_top_h + grid_content_height);
 
+    // The rest, in a frame of its own (`crate::stack_frames`).
+    own_frame(|| {
     // ── Position row groups ───────────────────────────────────────────────────
-    for child in node.children.iter_mut() {
+    // A row group's percentage `top` resolves against the table's specified
+    // height (Chrome 154; WPT css-position `position-relative-012`).
+    let table_height_basis = specified_height_basis(engine, node, font_px, root_font_px);
+    for (i, child) in node.children.iter_mut().enumerate() {
+        if let Some(&(_, rect)) = rowless_rects.iter().find(|(index, _)| *index == i) {
+            child.layout.content_rect = rect;
+            child.layout.padding_rect = rect;
+            child.layout.border_rect = rect;
+            child.layout.margin_rect = rect;
+            publish_table_scroll_extents(engine, child);
+            continue;
+        }
         if matches!(
             child.used_display(),
             Display::TableRowGroup | Display::TableHeaderGroup | Display::TableFooterGroup
@@ -5324,7 +6315,7 @@ pub fn layout_table(
             let mut min_y = f32::MAX;
             let mut max_bottom = 0.0f32;
             for gc in &child.children {
-                if matches!(gc.style.display, Display::TableRow) {
+                if matches!(gc.style.box_.display, Display::TableRow) {
                     if gc.layout.content_rect.y < min_y {
                         min_y = gc.layout.content_rect.y;
                     }
@@ -5342,6 +6333,20 @@ pub fn layout_table(
             child.layout.padding_rect = child.layout.content_rect;
             child.layout.border_rect = child.layout.content_rect;
             child.layout.margin_rect = child.layout.content_rect;
+            // A relatively positioned row group moves with its rows and
+            // cells (css-position-3 §3.1: `position: relative` applies to
+            // table row groups).
+            if matches!(child.style.box_.position, Position::Relative | Position::Sticky) {
+                apply_relative_offset_in(
+                    engine,
+                    child,
+                    child.style.font_size_px(font_px, root_font_px),
+                    table_width,
+                    table_height_basis,
+                    table_rtl,
+                    root_font_px,
+                );
+            }
             publish_table_scroll_extents(engine, child);
         }
     }
@@ -5349,8 +6354,11 @@ pub fn layout_table(
     // Internal track boxes span only tracks and intervening spacing, not the
     // grid's outer spacing or its captions (CSS Tables 3 bounding-box-assignment).
     let column_top = content_y + caption_top_h + spacing_v;
-    let column_height = row_heights.iter().sum::<f32>()
-        + spacing_v * num_rows.saturating_sub(1) as f32;
+    let column_height = if any_collapsed_row {
+        spanned_track_extent(&row_heights, &collapsed_rows, 0, num_rows, spacing_v)
+    } else {
+        row_heights.iter().sum::<f32>() + spacing_v * num_rows.saturating_sub(1) as f32
+    };
     let mut c = 0;
     let mut active_group = None;
     let mut group_start = 0;
@@ -5363,9 +6371,12 @@ pub fn layout_table(
         }
         let column = j.map_or(&node.children[i], |j| &node.children[i].children[j]);
         let end = (c + column_span_attribute(column, "span")).min(num_cols);
-        let width = col_widths[c..end].iter().sum::<f32>()
-            + spacing_h * (end - c).saturating_sub(1) as f32;
-        let x = grid_content_x + if node.style.direction == Direction::RTL {
+        let width = if any_collapsed_col {
+            spanned_track_extent(&col_widths, &collapsed_cols, c, end - c, spacing_h)
+        } else {
+            col_widths[c..end].iter().sum::<f32>() + spacing_h * (end - c).saturating_sub(1) as f32
+        };
+        let x = grid_content_x + if node.style.text.direction == Direction::RTL {
             table_width - col_x.get(c).copied().unwrap_or(spacing_h) - width
         } else {
             col_x.get(c).copied().unwrap_or(spacing_h)
@@ -5373,9 +6384,11 @@ pub fn layout_table(
         let rect = Rect::new(x, column_top, width, column_height);
         if let Some(j) = j {
             assign_track_box(&mut node.children[i].children[j], rect);
-            group_width += width + if c > group_start && end > c { spacing_h } else { 0.0 };
+            let visible = (c..end).any(|t| !collapsed_cols[t]);
+            group_width += width + if c > group_start && end > c && visible
+                && (group_start..c).any(|t| !collapsed_cols[t]) { spacing_h } else { 0.0 };
             let group_offset = col_x.get(group_start).copied().unwrap_or(spacing_h);
-            let group_x = grid_content_x + if node.style.direction == Direction::RTL {
+            let group_x = grid_content_x + if node.style.text.direction == Direction::RTL {
                 table_width - group_offset - group_width
             } else { group_offset };
             assign_track_box(&mut node.children[i],
@@ -5386,9 +6399,11 @@ pub fn layout_table(
         c = end;
     }
 
+    assign_table_background_cells(node, &row_refs, &grid, &col_indices, num_cols);
+
     // ── Border-collapse: resolve conflicts ────────────────────────────────────
     if let Some(model) = &collapsed_borders && num_rows > 0 && num_cols > 0 {
-        resolve_collapsed_borders(node, &row_refs, &col_widths, &col_x, model);
+        resolve_collapsed_borders(node, &row_refs, used_col_widths, &col_x, model);
     }
 
     // Save the actual grid before bottom/side captions enlarge the wrapper.
@@ -5400,18 +6415,15 @@ pub fn layout_table(
     );
 
     // ── Position caption ──────────────────────────────────────────────────────
-    let mut previous_bottom_margin = None;
     let mut side_caption_left_h: f32 = 0.0;
     let mut side_caption_right_h: f32 = 0.0;
     let mut side_widths_used = [0.0; 2];
-    let mut previous_side_margins = [None; 2];
     for &ci in &caption_indices {
-        let physical_side = caption_physical_side(node.children[ci].style.caption_side, &node.style);
+        let physical_side = caption_physical_side(node.children[ci].style.text.caption_side, &node.style);
         let caption = &mut node.children[ci];
         let height = caption_margin_box_height(caption);
         match physical_side {
             PhysicalSide::Bottom => {
-                y_cursor += caption_margin_adjustment(caption, &mut previous_bottom_margin);
                 let dx = content_x - rbox.padding_left - rbox.border_left - caption.layout.margin_rect.x;
                 let dy = y_cursor + rbox.padding_bottom + rbox.border_bottom - caption.layout.margin_rect.y;
                 shift_rects(caption, dx, dy);
@@ -5423,8 +6435,6 @@ pub fn layout_table(
                 let side_h = if end { &mut side_caption_right_h } else { &mut side_caption_left_h };
                 if vertical_wrapper {
                     let index = usize::from(end);
-                    side_widths_used[index] += caption_x_margin_adjustment(caption,
-                        &mut previous_side_margins[index], wrapper_block_start);
                     let width = caption_margin_box_width(caption);
                     let before = physical_side == wrapper_block_start;
                     let target_x = match (end, before) {
@@ -5452,6 +6462,18 @@ pub fn layout_table(
                 if !vertical_wrapper { align_caption_inline(caption, &node.style, grid_border_rect); }
             }
         }
+        // Relative offsets move the placed caption without changing the stack.
+        let offset = if matches!(caption.style.box_.position, Position::Relative | Position::Sticky) {
+            let caption_font = caption.style.font_size_px(font_px, root_font_px);
+            // The caption's containing block is the table wrapper, whose
+            // height depends on the caption itself: a percentage `top` or
+            // `bottom` against it computes to `auto` (CSS 2.1 §9.3.2).
+            let (dx, dy) = crate::layout::block::relative_offset_in(engine, caption, caption_font,
+                grid_border_rect.w, None, node.style.text.direction == Direction::RTL, root_font_px);
+            if dx != 0.0 || dy != 0.0 { shift_rects(caption, dx, dy); }
+            (dx, dy)
+        } else { (0.0, 0.0) };
+        caption.layout.set_caption_relative_offset(offset);
     }
     y_cursor = y_cursor.max(content_y + side_caption_left_h.max(side_caption_right_h));
 
@@ -5473,6 +6495,15 @@ pub fn layout_table(
     if let Some(first) = row_refs.first() {
         node.layout.baseline = row_ref(node, first).layout.baseline;
     }
+    // Both baselines, for `table_container_baseline`: the first and last
+    // rows' (css-align-3 §9.1; CSS 2.1 §17.5.3), captions aside.
+    let baselines = row_refs.first().zip(row_refs.last()).map(|(first, last)| {
+        let top = node.layout.border_rect.y;
+        [Some(row_ref(node, first).layout.baseline - top), Some(row_ref(node, last).layout.baseline - top)]
+    });
+    if baselines.is_some() || node.layout.rare_geometry.is_some() {
+        node.layout.rare_geometry.get_or_insert_with(Default::default).grid_baselines = baselines;
+    }
     if !caption_indices.is_empty() {
         node.layout.box_fragments.reserve_exact(1);
         node.layout.box_fragments.push(grid_border_rect);
@@ -5484,14 +6515,60 @@ pub fn layout_table(
     } else {
         engine.pos_cb.get()
     };
+    // CSS 2.1 §10.3.7/§10.6.4: an abspos child's static position is the
+    // table's content edge (the start of its first line), not the
+    // containing block's origin (WPT CSS2 `positioning/*-applies-to-*`).
+    let static_x = (node.style.text.direction != Direction::RTL).then_some(grid_content_x);
     for &i in &abs_children {
-        layout_positioned(
+        let child = &mut node.children[i];
+        child.layout.abs_static_x = Some(if static_x.is_some() { grid_content_x } else { grid_content_x + table_width });
+        child.layout.abs_static_x_is_right_edge = static_x.is_none();
+        child.layout.abs_static_y = Some(content_y);
+        crate::layout::layout_positioned_static(
             engine,
-            &mut node.children[i],
+            child,
             containing_rect,
             font_px,
             root_font_px,
+            static_x,
+            Some(content_y),
         );
+    }
+    // Abspos children of row groups and rows were left unlaid (0x0 at the
+    // origin). Their static position is their parent's content start; a
+    // positioned row group or row is their containing block (WPT CSS2
+    // `*-applies-to-007`, `css-position/position-relative-table-*-absolute-child`;
+    // Chrome 154 puts such a cell at the row's top-left).
+    let rtl = node.style.text.direction == Direction::RTL;
+    for group in node.children.iter_mut() {
+        if matches!(group.style.box_.position, Position::Absolute | Position::Fixed)
+            || !matches!(group.used_display(), Display::TableRow | Display::TableRowGroup
+                | Display::TableHeaderGroup | Display::TableFooterGroup)
+        {
+            continue;
+        }
+        let group_cb = if crate::layout::establishes_positioned_containing_block(group) {
+            group.layout.padding_rect
+        } else {
+            containing_rect
+        };
+        let group_font = group.style.font_size_px(font_px, root_font_px);
+        layout_table_part_abs_children(engine, group, group_cb, group_font, root_font_px, rtl);
+        relayout_table_part_captured_descendants(engine, group, group_font, root_font_px);
+        if group.used_display() != Display::TableRow {
+            for row in group.children.iter_mut().filter(|row| row.used_display() == Display::TableRow
+                && !matches!(row.style.box_.position, Position::Absolute | Position::Fixed))
+            {
+                let row_cb = if crate::layout::establishes_positioned_containing_block(row) {
+                    row.layout.padding_rect
+                } else {
+                    group_cb
+                };
+                let row_font = row.style.font_size_px(group_font, root_font_px);
+                layout_table_part_abs_children(engine, row, row_cb, row_font, root_font_px, rtl);
+                relayout_table_part_captured_descendants(engine, row, row_font, root_font_px);
+            }
+        }
     }
 
     // Descendant margins do not escape a table, but the wrapper's own margins
@@ -5501,6 +6578,8 @@ pub fn layout_table(
     node.layout.layout_dirty = false;
 
     result
+    })
+    }) // own_frame
 }
 
 // ─── Border-collapse conflict resolution ─────────────────────────────────────
@@ -5665,7 +6744,8 @@ mod collapsed_origin_tests {
 
     #[test]
     fn table_grid_span_parsing_is_bounded_and_keeps_declared_columns() {
-        let doc = crate::parse_html("<table id=t><colgroup span=' 3 columns'><tr><td id=c colspan=' 2 columns' rowspan='0'>A</td></tr></table>");
+        // Fixed layout keeps tracks without originating cells (no merging).
+        let doc = crate::parse_html("<table id=t style='table-layout:fixed;width:100px'><colgroup span=' 3 columns'><tr><td id=c colspan=' 2 columns' rowspan='0'>A</td></tr></table>");
         let table = by_id(&doc.root, "t");
         let mut columns = Vec::new();
         let rows = collect_rows(table, &mut Vec::new(), &mut Vec::new(), &mut columns);
@@ -5716,7 +6796,7 @@ mod collapsed_origin_tests {
         assert_eq!(cell.layout.content_rect.h, 40.0);
         assert_eq!(cell.layout.resolved_border_left, 2.5);
         assert_eq!(cell.layout.resolved_border_top, 2.5);
-        assert_eq!(cell.style.border_left_style, BorderStyle::None);
+        assert_eq!(cell.style.border.border_left_style, BorderStyle::None);
         let before = (table.layout.border_rect, cell.layout.content_rect);
         let table_id = frame.doc.get_element_by_id("t").unwrap();
         frame.doc.get_box_by_id_mut(table_id).unwrap().layout.layout_dirty = true;
@@ -5994,7 +7074,7 @@ mod collapsed_work_tests {
                     for (width, mutate) in [(480.0, false), (260.0, false), (480.0, true)] {
                         if mutate {
                             let table = crate::dom::query_selector_mut(&mut doc.root, "#t").unwrap();
-                            std::sync::Arc::make_mut(&mut table.style).border_top_width = CssLength::Px(11.0);
+                            std::sync::Arc::make_mut(&mut table.style).border.border_top_width = CssLength::Px(11.0);
                             let span = doc.get_element_by_id("span").unwrap();
                             doc.set_attribute(span, "colspan", "2");
                         }
@@ -6146,30 +7226,58 @@ struct BorderCandidate {
 fn border_candidates(
     engine: &LayoutEngine, node: &WebCore, parent_font_px: f32,
     root_font_px: f32, containing_w: f32, path: Option<(usize, usize)>,
-    origin: BorderOrigin, position: (usize, usize),
+    origin: BorderOrigin, position: (usize, usize), sides: [usize; 4],
 ) -> [BorderCandidate; 4] {
     let font_px = node.style.font_size_px(parent_font_px, root_font_px);
     let rb = engine.res_box(&node.style, font_px, containing_w, root_font_px);
     let widths = [rb.border_top, rb.border_right, rb.border_bottom, rb.border_left];
-    let styles = [node.style.border_top_style, node.style.border_right_style,
-        node.style.border_bottom_style, node.style.border_left_style];
-    let colors = [node.style.border_top_color, node.style.border_right_color,
-        node.style.border_bottom_color, node.style.border_left_color];
-    std::array::from_fn(|side| BorderCandidate {
-        path, width: widths[side], style: styles[side], color: colors[side], origin, position,
+    let styles = [node.style.border.border_top_style, node.style.border.border_right_style,
+        node.style.border.border_bottom_style, node.style.border.border_left_style];
+    let colors = [node.style.border.border_top_color, node.style.border.border_right_color,
+        node.style.border.border_bottom_color, node.style.border.border_left_color];
+    // `sides[slot]` is the physical side that the model's slot reads.
+    std::array::from_fn(|slot| {
+        let side = sides[slot];
+        BorderCandidate { path, width: widths[side], style: styles[side], color: colors[side], origin, position }
     })
 }
 
+/// A vertical table's used `direction`: `text-orientation: upright` makes it
+/// ltr (css-writing-modes-4 §5.1; WPT `table-progression-vrl-003/004`, which
+/// expect an rtl upright table to order cells and columns top to bottom).
+fn vertical_table_direction(style: &ComputedStyle) -> Direction {
+    let upright = style.text.text_orientation == TextOrientation::Upright
+        && matches!(style.text.writing_mode, WritingMode::VerticalRL | WritingMode::VerticalLR);
+    if upright { Direction::LTR } else { style.text.direction }
+}
+
+/// The physical side (0 top, 1 right, 2 bottom, 3 left) behind each slot of
+/// the collapsed-border model. A horizontal table uses physical slots and
+/// handles `direction` itself; a vertical one maps slot 0/2 to block-start/end
+/// and slot 3/1 to inline-start/end, so the model runs in logical axes.
+fn collapsed_model_sides(style: &ComputedStyle) -> [usize; 4] {
+    let mode = style.text.writing_mode;
+    if inline_axis_is_horizontal(mode) { return [0, 1, 2, 3]; }
+    let index = |side: PhysicalSide| match side {
+        PhysicalSide::Top => 0, PhysicalSide::Right => 1, PhysicalSide::Bottom => 2, PhysicalSide::Left => 3,
+    };
+    let block_start = index(block_start_side(mode));
+    let inline_start = index(inline_start_side(mode, vertical_table_direction(style)));
+    [block_start, (inline_start + 2) % 4, (block_start + 2) % 4, inline_start]
+}
+
 fn winning_border(a: BorderCandidate, b: BorderCandidate) -> BorderCandidate {
+    if border_beats(a, b) { a } else { b }
+}
+
+/// Whether `a` wins the conflict with `b` (ties go to the more specific
+/// origin, then the earlier position).
+fn border_beats(a: BorderCandidate, b: BorderCandidate) -> bool {
     let a_wins = border_wins(a.width, a.style, b.width, b.style);
     let b_wins = border_wins(b.width, b.style, a.width, a.style);
-    if if a_wins && b_wins {
+    if a_wins && b_wins {
         a.origin > b.origin || (a.origin == b.origin && a.position <= b.position)
-    } else { a_wins } {
-        a
-    } else {
-        b
-    }
+    } else { a_wins }
 }
 
 
@@ -6184,6 +7292,8 @@ struct CollapsedBorderModel {
     num_rows: usize,
     num_cols: usize,
     rtl: bool,
+    /// Physical side behind each slot (`collapsed_model_sides`).
+    sides: [usize; 4],
     horizontal_edges: Vec<Vec<Option<BorderCandidate>>>,
     vertical_edges: Vec<Vec<Option<BorderCandidate>>>,
     used_cell_borders: std::collections::HashMap<(usize, usize), [f32; 4]>,
@@ -6237,9 +7347,30 @@ impl CollapsedBorderModel {
             font_px, root_font_px, containing_w, None)
     }
 
+    /// `new_with_origin_rows` on the heap, built in a frame of its own.
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn boxed_with_origin_rows(engine: &LayoutEngine, node: &WebCore, row_refs: &[RowRef],
+        grid: &[Vec<TableCellSlot>], col_indices: &[(usize, Option<usize>)],
+        font_px: f32, root_font_px: f32, containing_w: f32, rows: Option<&TableOriginRows>) -> Box<Self> {
+        Box::new(Self::new_with_origin_rows(engine, node, row_refs, grid, col_indices,
+            font_px, root_font_px, containing_w, rows))
+    }
+
     fn new_with_origin_rows(engine: &LayoutEngine, node: &WebCore, row_refs: &[RowRef],
         grid: &[Vec<TableCellSlot>], col_indices: &[(usize, Option<usize>)],
         font_px: f32, root_font_px: f32, containing_w: f32, rows: Option<&TableOriginRows>) -> Self {
+        Self::new_with_sides(engine, node, row_refs, grid, col_indices, font_px, root_font_px,
+            containing_w, rows, [0, 1, 2, 3])
+    }
+
+    /// The model with `sides` naming the physical side behind each slot;
+    /// `collapsed_model_sides` gives the logical mapping a vertical grid uses.
+    #[allow(clippy::too_many_arguments)]
+    fn new_with_sides(engine: &LayoutEngine, node: &WebCore, row_refs: &[RowRef],
+        grid: &[Vec<TableCellSlot>], col_indices: &[(usize, Option<usize>)],
+        font_px: f32, root_font_px: f32, containing_w: f32, rows: Option<&TableOriginRows>,
+        sides: [usize; 4]) -> Self {
         #[cfg(test)]
         let rows = if collapsed_work_tests::origin_rows_reference() { None } else { rows };
         let num_rows = grid.len();
@@ -6251,14 +7382,14 @@ impl CollapsedBorderModel {
             let row_font_px = row.style.font_size_px(font_px, root_font_px);
             (path, border_candidates(engine, &row.children[path.1], row_font_px,
                 root_font_px, containing_w, Some(path), BorderOrigin::Cell,
-                position))
+                position, sides))
         }).collect();
         let table_candidates = border_candidates(engine, node, font_px,
-            root_font_px, containing_w, None, BorderOrigin::Table, (0, 0));
+            root_font_px, containing_w, None, BorderOrigin::Table, (0, 0), sides);
         let rows: Vec<_> = row_refs.iter().enumerate().map(|(r, rr)| {
             let row = row_ref(node, rr);
             border_candidates(engine, row, font_px, root_font_px, containing_w,
-                None, BorderOrigin::Row, (r, 0))
+                None, BorderOrigin::Row, (r, 0), sides)
         }).collect();
         let mut group_bounds = std::collections::HashMap::new();
         for (r, rr) in row_refs.iter().enumerate() {
@@ -6267,11 +7398,11 @@ impl CollapsedBorderModel {
         let mut group_cache = std::collections::HashMap::new();
         let groups: Vec<_> = row_refs.iter().map(|rr| {
             let group = &node.children[rr.child_idx];
-            (rr.grandchild_idx.is_some() && is_table_row_group_display(group.style.display)).then(|| {
+            (rr.grandchild_idx.is_some() && is_table_row_group_display(group.style.box_.display)).then(|| {
                 *group_cache.entry(rr.child_idx).or_insert_with(|| {
                     let (start, end) = group_bounds[&rr.child_idx];
                     (start, end, border_candidates(engine, group, font_px, root_font_px,
-                        containing_w, None, BorderOrigin::RowGroup, (start, 0)))
+                        containing_w, None, BorderOrigin::RowGroup, (start, 0), sides))
                 })
             })
         }).collect();
@@ -6285,19 +7416,19 @@ impl CollapsedBorderModel {
             let column = j.map(|j| &group.children[j]).unwrap_or(group);
             let span = column_span_attribute(column, "span").min(num_cols - c);
             let end = c + span - 1;
-            if column.style.display == Display::TableColumn {
+            if column.style.box_.display == Display::TableColumn {
                 let borders = border_candidates(engine, column, font_px, root_font_px,
-                    containing_w, None, BorderOrigin::Column, (0, c));
+                    containing_w, None, BorderOrigin::Column, (0, c), sides);
                 for (track, entry) in columns.iter_mut().enumerate().take(end + 1).skip(c) {
                     let mut borders = borders;
                     for border in &mut borders { border.position.1 = track; }
                     *entry = Some((track, track, borders));
                 }
             }
-            if group.style.display == Display::TableColumnGroup {
+            if group.style.box_.display == Display::TableColumnGroup {
                 let range = column_group_ranges.entry(i).or_insert_with(|| (c, end,
                     border_candidates(engine, group, font_px, root_font_px,
-                        containing_w, None, BorderOrigin::ColumnGroup, (0, c))));
+                        containing_w, None, BorderOrigin::ColumnGroup, (0, c), sides)));
                 range.1 = end;
                 column_groups[c..=end].fill(Some(i));
             }
@@ -6305,10 +7436,10 @@ impl CollapsedBorderModel {
         }
         let column_groups: Vec<_> = column_groups.into_iter()
             .map(|group| group.map(|i| column_group_ranges[&i])).collect();
-        let rtl = node.style.direction == Direction::RTL;
+        let rtl = sides == [0, 1, 2, 3] && node.style.text.direction == Direction::RTL;
 
         let mut model = Self { paths, candidates, table_candidates, rows, groups, columns, column_groups,
-            num_rows, num_cols, rtl, horizontal_edges: Vec::new(), vertical_edges: Vec::new(),
+            num_rows, num_cols, rtl, sides, horizontal_edges: Vec::new(), vertical_edges: Vec::new(),
             used_cell_borders: std::collections::HashMap::new(), used_table_borders: [0.0; 4] };
         if num_rows == 0 || num_cols == 0 { return model; }
         model.horizontal_edges = (0..=num_rows).map(|r| (0..num_cols).map(|c| {
@@ -6336,6 +7467,14 @@ impl CollapsedBorderModel {
             model.used_table_borders[2] = model.used_table_borders[2].max(half_width(model.edge_candidate(num_rows - 1, c, 2)));
         }
         model
+    }
+
+    /// Slot-ordered widths (`used_cell_borders`, `used_table_borders`) in
+    /// physical top/right/bottom/left order.
+    fn physical(&self, slots: [f32; 4]) -> [f32; 4] {
+        let mut out = [0.0; 4];
+        for (slot, width) in slots.into_iter().enumerate() { out[self.sides[slot]] = width; }
+        out
     }
 
     fn collect_used_cell_borders(&self, grid: &[Vec<TableCellSlot>],
@@ -6406,6 +7545,79 @@ impl CollapsedBorderModel {
         winner
     }
 
+    /// How far a collapsed edge reaches past grid-line junction (`row_line`,
+    /// `column_line`; column lines in logical order). The strongest visible
+    /// edge meeting there covers the joint, reaching half the widest
+    /// perpendicular edge past the line; every other edge stops where that
+    /// joint begins (negative). Chrome 154 paints table corners and crossings
+    /// this way instead of leaving notches where track-length segments meet.
+    fn junction_reach(&self, row_line: usize, column_line: usize, horizontal: bool,
+        edge: BorderCandidate) -> f32 {
+        let visible = |candidate: &Option<BorderCandidate>| candidate.filter(|border| border.width > 0.0
+            && !matches!(border.style, BorderStyle::None | BorderStyle::Hidden));
+        let at = |edges: &Vec<Vec<Option<BorderCandidate>>>, r: Option<usize>, c: Option<usize>|
+            r.zip(c).and_then(|(r, c)| edges.get(r)?.get(c).copied().flatten())
+                .and_then(|border| visible(&Some(border)));
+        let above = row_line.checked_sub(1);
+        let left = column_line.checked_sub(1);
+        let verticals = [at(&self.vertical_edges, above, Some(column_line)),
+            at(&self.vertical_edges, Some(row_line), Some(column_line))];
+        let horizontals = [at(&self.horizontal_edges, Some(row_line), left),
+            at(&self.horizontal_edges, Some(row_line), Some(column_line))];
+        let (perpendicular, parallel) = if horizontal { (verticals, horizontals) } else { (horizontals, verticals) };
+        let reach = perpendicular.iter().flatten().map(|border| border.width).fold(0.0f32, f32::max) / 2.0;
+        if reach <= 0.0 {
+            return 0.0;
+        }
+        // The edge itself is one of `parallel`; it must beat every other edge.
+        // An exact tie with a crossing edge (two sides of one cell) goes to the
+        // horizontal edge, as in Chrome.
+        let beats_crossing = |other: BorderCandidate| match (border_beats(edge, other), border_beats(other, edge)) {
+            (true, true) => horizontal,
+            (wins, _) => wins,
+        };
+        let mut skipped_self = false;
+        let wins = perpendicular.iter().flatten().all(|other| beats_crossing(*other))
+            && parallel.iter().flatten().all(|other| {
+                if !skipped_self && other.position == edge.position && other.origin == edge.origin
+                    && other.width == edge.width && other.style == edge.style && other.color == edge.color {
+                    skipped_self = true;
+                    return true;
+                }
+                border_beats(edge, *other)
+            });
+        if wins { reach } else { -reach }
+    }
+
+    /// How far a dashed/dotted edge's pattern reaches past junction
+    /// (`row_line`, `column_line`): half the widest crossing edge, outward when
+    /// the edge beats its collinear neighbor there (or has none), inward
+    /// otherwise. Chrome 155 lays dashes over that span whatever the crossing
+    /// edges (`tables2/d/d1.html`: an interior 4px dashed edge runs 8/2/8/2
+    /// from the table's outer edge through the junction it shares with the
+    /// next row's edge, which starts after it).
+    fn pattern_reach(&self, row_line: usize, column_line: usize, horizontal: bool,
+        edge: BorderCandidate, start: bool) -> f32 {
+        let visible = |candidate: Option<BorderCandidate>| candidate.filter(|border| border.width > 0.0
+            && !matches!(border.style, BorderStyle::None | BorderStyle::Hidden));
+        let at = |edges: &Vec<Vec<Option<BorderCandidate>>>, r: Option<usize>, c: Option<usize>|
+            visible(r.zip(c).and_then(|(r, c)| edges.get(r)?.get(c).copied().flatten()));
+        let (above, left) = (row_line.checked_sub(1), column_line.checked_sub(1));
+        let perpendicular = if horizontal {
+            [at(&self.vertical_edges, above, Some(column_line)), at(&self.vertical_edges, Some(row_line), Some(column_line))]
+        } else {
+            [at(&self.horizontal_edges, Some(row_line), left), at(&self.horizontal_edges, Some(row_line), Some(column_line))]
+        };
+        let reach = perpendicular.iter().flatten().map(|border| border.width).fold(0.0f32, f32::max) / 2.0;
+        let neighbor = match (horizontal, start) {
+            (true, true) => at(&self.horizontal_edges, Some(row_line), left),
+            (true, false) => at(&self.horizontal_edges, Some(row_line), Some(column_line)),
+            (false, true) => at(&self.vertical_edges, above, Some(column_line)),
+            (false, false) => at(&self.vertical_edges, Some(row_line), Some(column_line)),
+        };
+        if neighbor.is_none_or(|other| border_beats(edge, other)) { reach } else { -reach }
+    }
+
     fn edge_candidate(&self, r: usize, c: usize, side: usize) -> Option<BorderCandidate> {
         match side {
             0 => self.horizontal_edges[r][c],
@@ -6453,6 +7665,21 @@ fn resolve_collapsed_borders(
     col_x: &[f32],
     model: &CollapsedBorderModel,
 ) {
+    let row_rects: Vec<_> = row_refs.iter().map(|rr| row_ref(node, rr).layout.border_rect).collect();
+    emit_collapsed_border_segments(node, row_refs, &row_rects, col_widths, col_x, model);
+}
+
+/// Collapsed-edge segments for rows at `row_rects` (x along the rows, y across
+/// them) and columns at `col_x` from each row's start. A vertical grid passes
+/// logical rectangles and maps the segments afterwards.
+fn emit_collapsed_border_segments(
+    node: &mut WebCore,
+    row_refs: &[RowRef],
+    row_rects: &[Rect],
+    col_widths: &[f32],
+    col_x: &[f32],
+    model: &CollapsedBorderModel,
+) {
     let (num_rows, num_cols) = (model.num_rows, model.num_cols);
     let rtl = model.rtl;
     let inline_start = if rtl { 1 } else { 3 };
@@ -6464,6 +7691,7 @@ fn resolve_collapsed_borders(
         winner: BorderCandidate,
         rect: Rect,
         axis: u8,
+        pattern: (f32, f32),
     ) {
         if winner.width <= 0.0 || matches!(winner.style, BorderStyle::None | BorderStyle::Hidden) {
             return;
@@ -6478,6 +7706,12 @@ fn resolve_collapsed_borders(
                 style => style,
             },
             axis,
+            pattern: {
+                let (start, length) = if axis == 0 { (rect.x, rect.w) } else { (rect.y, rect.h) };
+                (matches!(winner.style, BorderStyle::Dashed | BorderStyle::Dotted)
+                    && ((pattern.0 - start).abs() > 0.001 || (pattern.1 - start - length).abs() > 0.001))
+                    .then_some(pattern)
+            },
         };
         if let Some((ri, ci)) = winner.path {
             row_ref_mut(node, &row_refs[ri]).children[ci]
@@ -6490,7 +7724,6 @@ fn resolve_collapsed_borders(
     }
 
     let paths = &model.paths;
-    let row_rects: Vec<_> = row_refs.iter().map(|rr| row_ref(node, rr).layout.border_rect).collect();
     let track_rect = |r: usize, c: usize| {
         let row = row_rects[r];
         Rect::new(row.x + if rtl { row.w - col_x[c] - col_widths[c] } else { col_x[c] },
@@ -6516,12 +7749,15 @@ fn resolve_collapsed_borders(
                 continue;
             }
             let y = top_rect.y + top_rect.h - winner.width / 2.0;
+            let pattern = horizontal_pattern(model, r + 1, c, winner, x1, x2);
+            let (x1, x2) = horizontal_reach(model, r + 1, c, winner, x1, x2);
             add_segment(
                 node,
                 row_refs,
                 winner,
                 Rect::new(x1, y, x2 - x1, winner.width),
                 0,
+                pattern,
             );
         }
     }
@@ -6538,12 +7774,17 @@ fn resolve_collapsed_borders(
                 continue;
             }
             let x = if rtl { left_rect.x } else { left_rect.x + left_rect.w } - winner.width / 2.0;
+            let pattern = (y1 - model.pattern_reach(r, c + 1, false, winner, true),
+                y2 + model.pattern_reach(r + 1, c + 1, false, winner, false));
+            let y1 = y1 - model.junction_reach(r, c + 1, false, winner);
+            let y2 = y2 + model.junction_reach(r + 1, c + 1, false, winner);
             add_segment(
                 node,
                 row_refs,
                 winner,
                 Rect::new(x, y1, winner.width, y2 - y1),
                 1,
+                pattern,
             );
         }
     }
@@ -6552,12 +7793,15 @@ fn resolve_collapsed_borders(
     for c in 0..num_cols {
         if let Some(winner) = model.edge_candidate(0, c, 0) {
             let rect = track_rect(0, c);
+            let pattern = horizontal_pattern(model, 0, c, winner, rect.x, rect.x + rect.w);
+            let (x1, x2) = horizontal_reach(model, 0, c, winner, rect.x, rect.x + rect.w);
             add_segment(
                 node,
                 row_refs,
                 winner,
-                Rect::new(rect.x, rect.y - winner.width / 2.0, rect.w, winner.width),
+                Rect::new(x1, rect.y - winner.width / 2.0, x2 - x1, winner.width),
                 0,
+                pattern,
             );
         }
     }
@@ -6565,17 +7809,20 @@ fn resolve_collapsed_borders(
     for c in 0..num_cols {
         if let Some(winner) = model.edge_candidate(num_rows - 1, c, 2) {
             let rect = track_rect(num_rows - 1, c);
+            let pattern = horizontal_pattern(model, num_rows, c, winner, rect.x, rect.x + rect.w);
+            let (x1, x2) = horizontal_reach(model, num_rows, c, winner, rect.x, rect.x + rect.w);
             add_segment(
                 node,
                 row_refs,
                 winner,
                 Rect::new(
-                    rect.x,
+                    x1,
                     rect.y + rect.h - winner.width / 2.0,
-                    rect.w,
+                    x2 - x1,
                     winner.width,
                 ),
                 0,
+                pattern,
             );
         }
     }
@@ -6583,13 +7830,18 @@ fn resolve_collapsed_borders(
     for r in 0..num_rows {
         if let Some(winner) = model.edge_candidate(r, 0, inline_start) {
             let rect = track_rect(r, 0);
+            let pattern = (rect.y - model.pattern_reach(r, 0, false, winner, true),
+                rect.y + rect.h + model.pattern_reach(r + 1, 0, false, winner, false));
+            let y1 = rect.y - model.junction_reach(r, 0, false, winner);
+            let y2 = rect.y + rect.h + model.junction_reach(r + 1, 0, false, winner);
             add_segment(
                 node,
                 row_refs,
                 winner,
                 Rect::new(if rtl { rect.x + rect.w } else { rect.x } - winner.width / 2.0,
-                    rect.y, winner.width, rect.h),
+                    y1, winner.width, y2 - y1),
                 1,
+                pattern,
             );
         }
     }
@@ -6597,27 +7849,106 @@ fn resolve_collapsed_borders(
     for r in 0..num_rows {
         if let Some(winner) = model.edge_candidate(r, num_cols - 1, inline_end) {
             let rect = track_rect(r, num_cols - 1);
+            let pattern = (rect.y - model.pattern_reach(r, num_cols, false, winner, true),
+                rect.y + rect.h + model.pattern_reach(r + 1, num_cols, false, winner, false));
+            let y1 = rect.y - model.junction_reach(r, num_cols, false, winner);
+            let y2 = rect.y + rect.h + model.junction_reach(r + 1, num_cols, false, winner);
             add_segment(
                 node,
                 row_refs,
                 winner,
                 Rect::new(
                     if rtl { rect.x } else { rect.x + rect.w } - winner.width / 2.0,
-                    rect.y,
+                    y1,
                     winner.width,
-                    rect.h,
+                    y2 - y1,
                 ),
                 1,
+                pattern,
             );
         }
     }
 
 }
 
+/// Physical x span of a dashed/dotted horizontal edge's pattern
+/// (`CollapsedBorderModel::pattern_reach`).
+fn horizontal_pattern(model: &CollapsedBorderModel, row_line: usize, c: usize,
+    edge: BorderCandidate, x1: f32, x2: f32) -> (f32, f32) {
+    let start = model.pattern_reach(row_line, c, true, edge, true);
+    let end = model.pattern_reach(row_line, c + 1, true, edge, false);
+    if model.rtl { (x1 - end, x2 + start) } else { (x1 - start, x2 + end) }
+}
+
+/// Physical x range of horizontal edge (`row_line`, column `c`) after its
+/// junction reaches; the inline-start junction is on the right in RTL.
+fn horizontal_reach(model: &CollapsedBorderModel, row_line: usize, c: usize,
+    edge: BorderCandidate, x1: f32, x2: f32) -> (f32, f32) {
+    let start = model.junction_reach(row_line, c, true, edge);
+    let end = model.junction_reach(row_line, c + 1, true, edge);
+    if model.rtl { (x1 - end, x2 + start) } else { (x1 - start, x2 + end) }
+}
+
 // ─── Helpers ─────────────────────────────────────────────────────────────────
+
+/// `vertical-align` in a vertical cell of a horizontal table aligns its
+/// content along the cell's own block axis, the physical x axis: `top` is
+/// block-start (css-writing-modes-4 §7.4 line-relative mappings; WPT
+/// css-writing-modes `table-cell-valign-003/004`). Its lines map against the
+/// content box, so the content box narrows to the aligned content's side
+/// and in-flow children move with it.
+fn align_orthogonal_cell_content(cell: &mut WebCore, align: &VerticalAlign) {
+    let mode = cell.style.text.writing_mode;
+    let content = cell.layout.content_rect;
+    let rl = matches!(mode, WritingMode::VerticalRL | WritingMode::SidewaysRL);
+    // The natural block extent: lines (logical block offsets) and in-flow
+    // children measured from the block-start content edge.
+    let mut extent = 0.0f32;
+    if let Some(geometry) = cell.layout.inline_flow_geometry() {
+        for line in &cell.layout.line_cache {
+            extent = extent.max(line.y - geometry.logical_content.y + line.height);
+        }
+    }
+    for child in &cell.children {
+        if child.used_display() == Display::None
+            || matches!(child.style.box_.position, Position::Absolute | Position::Fixed)
+            // Text and inline boxes are on the lines measured above.
+            || child.is_text_node() || child.used_display() == Display::Inline
+        {
+            continue;
+        }
+        let rect = child.layout.margin_rect;
+        extent = extent.max(if rl { content.right() - rect.x } else { rect.right() - content.x });
+    }
+    let free = (content.w - extent).max(0.0);
+    let offset = match align {
+        VerticalAlign::Middle => free / 2.0,
+        VerticalAlign::Bottom => free,
+        _ => 0.0,
+    };
+    if offset <= 0.01 { return; }
+    let dx = if rl { -offset } else { offset };
+    if !rl { cell.layout.content_rect.x += offset; }
+    cell.layout.content_rect.w -= offset;
+    for child in cell.children.iter_mut() {
+        if matches!(child.style.box_.position, Position::Absolute | Position::Fixed)
+            && !(child.style.box_.left.is_auto() && child.style.box_.right.is_auto())
+        {
+            continue;
+        }
+        shift_rects(child, dx, 0.0);
+    }
+}
 
 fn shift_children_y(children: &mut Vec<WebCore>, dy: f32) {
     for child in children.iter_mut() {
+        // An out-of-flow box placed by `top`/`bottom` keeps its place; only
+        // a static position moves with the cell's content.
+        if matches!(child.style.box_.position, Position::Absolute | Position::Fixed)
+            && !(child.style.box_.top.is_auto() && child.style.box_.bottom.is_auto())
+        {
+            continue;
+        }
         shift_rects(child, 0.0, dy);
     }
 }
@@ -6636,14 +7967,151 @@ fn publish_table_scroll_extents(engine: &LayoutEngine, node: &mut WebCore) {
     node.layout.line_cache.clear();
     node.layout.inline_runs.clear();
     node.layout.inline_input_key = 0;
+    // The shared settle step also takes a shown horizontal scrollbar out of
+    // the scrollport height before clamping the offsets.
     let rect = node.layout.content_rect;
-    let (width, height) = super::scroll_extents_from_children(
-        engine, node, rect.x, rect.y, rect.w, rect.h,
-    );
-    node.layout.scroll_width = width;
-    node.layout.scroll_height = height;
     let scrollport_width = node.scrollport_content_width();
-    super::clamp_scroll_offsets(node, scrollport_width, rect.h);
+    super::settle_scroll_extents(engine, node, (rect.x, rect.y), (scrollport_width, rect.h),
+        rect.w, rect.h);
+}
+
+/// Columns whose own computed `visibility` is `collapse` (Chrome ignores a
+/// collapsed column group over a visible `<col>`).
+fn collapsed_column_tracks(table: &WebCore, col_indices: &[(usize, Option<usize>)], num_cols: usize)
+    -> Vec<bool>
+{
+    let mut collapsed = vec![false; num_cols];
+    let mut c = 0;
+    for &(i, j) in col_indices {
+        let column = j.map_or(&table.children[i], |j| &table.children[i].children[j]);
+        let end = (c + column_span_attribute(column, "span")).min(num_cols);
+        if column.style.text.visibility_collapse {
+            collapsed[c..end].fill(true);
+        }
+        c = end;
+    }
+    collapsed
+}
+
+/// A row collapses with its own value or its row group's.
+fn row_is_collapsed(table: &WebCore, rr: &RowRef) -> bool {
+    row_ref(table, rr).style.text.visibility_collapse
+        || rr.grandchild_idx.is_some() && table.children[rr.child_idx].style.text.visibility_collapse
+}
+
+/// Extent of `span` tracks from `start`, skipping collapsed tracks and their
+/// spacing. Matches the plain spanned sum when nothing is collapsed.
+fn spanned_track_extent(sizes: &[f32], collapsed: &[bool], start: usize, span: usize, spacing: f32) -> f32 {
+    let mut visible_before = false;
+    (start..(start + span).min(sizes.len()))
+        .filter(|&t| !collapsed[t])
+        .map(|t| {
+            let gap = if visible_before { spacing } else { 0.0 };
+            visible_before = true;
+            sizes[t] + gap
+        })
+        .sum()
+}
+
+fn has_painted_background(style: &crate::types::ComputedStyle) -> bool {
+    let bg = &style.background;
+    bg.background_color.a > 0 || bg.gradient_type != GradientType::None
+        || !bg.background_image_url.is_empty()
+        || !style.rare().additional_background_layers.is_empty()
+}
+
+/// A shaped cell's border-shape, margin, padding and content boxes and font size.
+type CellShapeInput = (std::sync::Arc<crate::css::border_shape::BorderShape>, Rect, Rect, Rect, f32);
+
+/// css-tables-3 §drawing-backgrounds: the background of a row, row group,
+/// column or column group shows only in the cells it contains (a cell
+/// originating in the row, or starting in the column), never in the border
+/// spacing between them; it is still positioned in the part's own box (WPT
+/// `tentative/paint/background-image-*`). Records each part's cells.
+fn assign_table_background_cells(table: &mut WebCore, row_refs: &[RowRef],
+    grid: &[Vec<TableCellSlot>], col_indices: &[(usize, Option<usize>)], num_cols: usize) {
+    // (row index, start column, absolute border box) of every cell.
+    let mut cells = Vec::new();
+    for (r, row) in grid.iter().enumerate() {
+        for (c, slot) in row.iter().enumerate() {
+            let Some((row_idx, ci)) = slot.box_path else { continue };
+            if !slot.is_origin(r, c) { continue; }
+            let cell = &row_ref(table, &row_refs[row_idx]).children[ci];
+            if matches!(cell.used_display(), Display::None) { continue; }
+            // A `border-shape` cell clips the parts' backgrounds to its own
+            // background area (css-borders-4 §7.5), resolved at paint.
+            let shape = cell.style.rare.as_ref().and_then(|rare| rare.border_shape.clone()).map(|shape| {
+                let root_font_px = crate::types::ComputedStyle::INITIAL_FONT_SIZE_PX;
+                (shape, cell.layout.margin_rect, cell.layout.padding_rect, cell.layout.content_rect,
+                    cell.style.font_size_px(root_font_px, root_font_px))
+            });
+            cells.push((row_idx, c, cell.layout.border_rect, shape));
+        }
+    }
+    // A part without cells paints nothing: one empty rect clips it all away.
+    let relative = |origin: Rect, cells: &mut dyn Iterator<Item = &(usize, usize, Rect, Option<CellShapeInput>)>|
+        -> Vec<crate::types::layout_box::TableBackgroundCell>
+    {
+        let moved = |rect: Rect| Rect::new(rect.x - origin.x, rect.y - origin.y, rect.w, rect.h);
+        let cells: Vec<_> = cells.map(|cell| crate::types::layout_box::TableBackgroundCell {
+            rect: moved(cell.2),
+            shape: cell.3.as_ref().map(|(shape, margin, padding, content, font_px)|
+                Box::new(crate::types::layout_box::TableCellShape { shape: shape.clone(), margin: moved(*margin),
+                    padding: moved(*padding), content: moved(*content), font_px: *font_px })),
+        }).collect();
+        if cells.is_empty() { vec![Default::default()] } else { cells }
+    };
+    for (r, rr) in row_refs.iter().enumerate() {
+        let row = row_ref(table, rr);
+        if !has_painted_background(&row.style) && row.layout.table_background_cells().is_empty() { continue; }
+        let origin = row.layout.border_rect;
+        let rects = if has_painted_background(&row.style) {
+            relative(origin, &mut cells.iter().filter(|cell| cell.0 == r))
+        } else { Vec::new() };
+        row_ref_mut(table, rr).layout.set_table_background_cells(rects);
+    }
+    for i in 0..table.children.len() {
+        let group = &table.children[i];
+        if !matches!(group.used_display(), Display::TableRowGroup | Display::TableHeaderGroup
+            | Display::TableFooterGroup) { continue; }
+        if !has_painted_background(&group.style) && group.layout.table_background_cells().is_empty() { continue; }
+        let origin = group.layout.border_rect;
+        let rects = if has_painted_background(&group.style) {
+            relative(origin, &mut cells.iter()
+                .filter(|cell| row_refs[cell.0].child_idx == i && row_refs[cell.0].grandchild_idx.is_some()))
+        } else { Vec::new() };
+        table.children[i].layout.set_table_background_cells(rects);
+    }
+    let mut c = 0;
+    let mut group_ranges: Vec<(usize, usize, usize)> = Vec::new();
+    for &(i, j) in col_indices {
+        let column = j.map_or(&table.children[i], |j| &table.children[i].children[j]);
+        let end = (c + column_span_attribute(column, "span")).min(num_cols);
+        match group_ranges.last_mut() {
+            Some(range) if range.0 == i => range.2 = end,
+            _ => group_ranges.push((i, c, end)),
+        }
+        if let Some(j) = j {
+            let column = &table.children[i].children[j];
+            if has_painted_background(&column.style) || !column.layout.table_background_cells().is_empty() {
+                let rects = if has_painted_background(&column.style) {
+                    relative(column.layout.border_rect, &mut cells.iter()
+                        .filter(|cell| (c..end).contains(&cell.1)))
+                } else { Vec::new() };
+                table.children[i].children[j].layout.set_table_background_cells(rects);
+            }
+        }
+        c = end;
+    }
+    for (i, start, end) in group_ranges {
+        let group = &table.children[i];
+        if !has_painted_background(&group.style) && group.layout.table_background_cells().is_empty() { continue; }
+        let rects = if has_painted_background(&group.style) {
+            relative(group.layout.border_rect, &mut cells.iter()
+                .filter(|cell| (start..end).contains(&cell.1)))
+        } else { Vec::new() };
+        table.children[i].layout.set_table_background_cells(rects);
+    }
 }
 
 fn assign_track_box(node: &mut WebCore, rect: Rect) {

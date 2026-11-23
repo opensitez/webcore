@@ -13,6 +13,18 @@ pub(crate) enum PreparationPoll {
     Unsupported,
 }
 
+/// Why a settled cascade result cannot continue into private geometry: the
+/// same admission joint geometry applies, read on the prepared styles against
+/// the live document's runtime history. `None` admits.
+pub(crate) fn joint_cascade_rejection(candidate: &Document, history: &Document,
+    engine: &LayoutEngine, width: f32, height: f32,
+) -> Option<String> {
+    GeometryPreparation::joint_eligibility_with_history(candidate, history, None, engine,
+        width, height, has_container_rules(candidate))
+        .err()
+        .map(|rejection| format!("{:?}#{}", rejection.reason, rejection.node_id.unwrap_or(0)))
+}
+
 /// First failure in canonical initial admission order; no diagnostic tree scan.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum InitialGeometryRejectionReason {
@@ -27,6 +39,7 @@ pub(crate) enum InitialGeometryRejectionReason {
     ContainerFontUnits,
     ContainerStyleQueries,
     ContainerRules,
+    ViewTransitionContainerSettlement,
     DepthLimit,
     ShadowRoot,
     ProjectedSlot,
@@ -69,6 +82,7 @@ pub(crate) struct GeometryPreparation {
     finished: bool,
     visible_prefix_admitted: bool,
     running: Arc<AtomicBool>,
+    installed_fonts: bool,
     #[cfg(test)]
     geometry_passes: Arc<std::sync::atomic::AtomicUsize>,
 }
@@ -191,6 +205,13 @@ pub(crate) struct VisibleGeometrySnapshot {
     pub completed: Vec<VisibleCompletedSubtree>,
     pub visible_band: crate::types::Rect,
     pub input_generation: u64,
+    /// Root scroll extent the checkpoint paints its viewport scrollbar for.
+    /// The worker publishes only the proven prefix bottom (the tail extent is
+    /// unknown); admission raises it to the live committed extent, which is
+    /// what scroll input keeps clamping against while the checkpoint shows.
+    pub scroll_height: f32,
+    /// Horizontal extent represented by the same admitted viewport snapshot.
+    pub scroll_width: f32,
 }
 
 fn flow_length(length: &crate::types::CssLength) -> bool {
@@ -201,39 +222,45 @@ fn flow_length(length: &crate::types::CssLength) -> bool {
 // unlisted effect, including positioning, collapse-changing margins, columns,
 // clipping, transforms, generated content and height-dependent decorations.
 fn checkpoint_style(node: &WebCore) -> bool {
-    let s = node.style.as_ref();
-    if !matches!(s.display, Display::Block | Display::Flex | Display::Inline)
-        || !flow_length(&s.width) || !flow_length(&s.height)
-        || !matches!(s.font_size, crate::types::CssLength::Px(v) if v.is_finite() && v > 0.0)
+    checkpoint_style_of(node.style.as_ref(), node.attributes.get("href").is_some())
+}
+
+/// The style half of `checkpoint_style`, shared with the checkpoint builder,
+/// which holds only a scaffold's style. `href_attribute` is the node's own link.
+pub(crate) fn checkpoint_style_of(s: &ComputedStyle, href_attribute: bool) -> bool {
+    if !matches!(s.box_.display, Display::Block | Display::Flex | Display::Inline)
+        || !flow_length(&s.box_.width) || !flow_length(&s.box_.height)
+        || !matches!(s.font.font_size, crate::types::CssLength::Px(v) if v.is_finite() && v > 0.0)
     { return false; }
     let mut plain = ComputedStyle::default();
     plain.local_inherited_properties = s.local_inherited_properties;
     plain.is_flex_or_grid_item = s.is_flex_or_grid_item;
-    plain.display = s.display;
-    plain.width = s.width.clone();
-    plain.height = s.height.clone();
-    plain.color = s.color;
-    plain.background_color = s.background_color;
-    plain.font_family = s.font_family.clone();
-    plain.font_size = s.font_size.clone();
-    plain.font_weight = s.font_weight;
-    plain.font_style = s.font_style;
+    plain.box_.display = s.box_.display;
+    plain.box_.width = s.box_.width.clone();
+    plain.box_.height = s.box_.height.clone();
+    plain.text.color = s.text.color;
+    plain.background.background_color = s.background.background_color;
+    plain.font.font_family = s.font.font_family.clone();
+    plain.font.font_size = s.font.font_size.clone();
+    plain.font.font_weight = s.font.font_weight;
+    plain.font.font_style = s.font.font_style;
     if s == &plain { return true; }
     plain.relative_font_weight_base = s.relative_font_weight_base;
-    if [s.border_top_style, s.border_right_style, s.border_bottom_style, s.border_left_style]
+    if [s.border.border_top_style, s.border.border_right_style, s.border.border_bottom_style, s.border.border_left_style]
         .into_iter().any(|border| border != crate::types::BorderStyle::None)
     { return false; }
-    plain.border_top_width = s.border_top_width.clone();
-    plain.border_right_width = s.border_right_width.clone();
-    plain.border_bottom_width = s.border_bottom_width.clone();
-    plain.border_left_width = s.border_left_width.clone();
-    plain.border_top_color = s.border_top_color;
-    plain.border_right_color = s.border_right_color;
-    plain.border_bottom_color = s.border_bottom_color;
-    plain.border_left_color = s.border_left_color;
-    // Root/body cannot select a visited-link paint branch without a link target.
-    if matches!(node.tag.as_str(), "html" | "body") && s.href.is_empty()
-        && node.attributes.get("href").is_none()
+    plain.border.border_top_width = s.border.border_top_width.clone();
+    plain.border.border_right_width = s.border.border_right_width.clone();
+    plain.border.border_bottom_width = s.border.border_bottom_width.clone();
+    plain.border.border_left_width = s.border.border_left_width.clone();
+    plain.border.border_top_color = s.border.border_top_color;
+    plain.border.border_right_color = s.border.border_right_color;
+    plain.border.border_bottom_color = s.border.border_bottom_color;
+    plain.border.border_left_color = s.border.border_left_color;
+    // Paint selects the visited branch only through a link target, and the
+    // universal UA `:visited` rule gives every element one; without a target
+    // it cannot affect pixels.
+    if s.href.is_empty() && !href_attribute
     { plain.visited_style = s.visited_style.clone(); }
     if s.rare.is_some() {
         let rare = s.rare();
@@ -242,18 +269,18 @@ fn checkpoint_style(node: &WebCore) -> bool {
         expected.background_image_count = rare.background_image_count;
         expected.background_list_lengths = rare.background_list_lengths;
     }
-    if ![&s.margin_top, &s.margin_right, &s.margin_bottom, &s.margin_left,
-        &s.padding_top, &s.padding_right, &s.padding_bottom, &s.padding_left]
+    if ![&s.spacing.margin_top, &s.spacing.margin_right, &s.spacing.margin_bottom, &s.spacing.margin_left,
+        &s.spacing.padding_top, &s.spacing.padding_right, &s.spacing.padding_bottom, &s.spacing.padding_left]
         .into_iter().all(zero_edge)
     { return false; }
-    plain.margin_top = s.margin_top.clone();
-    plain.margin_right = s.margin_right.clone();
-    plain.margin_bottom = s.margin_bottom.clone();
-    plain.margin_left = s.margin_left.clone();
-    plain.padding_top = s.padding_top.clone();
-    plain.padding_right = s.padding_right.clone();
-    plain.padding_bottom = s.padding_bottom.clone();
-    plain.padding_left = s.padding_left.clone();
+    plain.spacing.margin_top = s.spacing.margin_top.clone();
+    plain.spacing.margin_right = s.spacing.margin_right.clone();
+    plain.spacing.margin_bottom = s.spacing.margin_bottom.clone();
+    plain.spacing.margin_left = s.spacing.margin_left.clone();
+    plain.spacing.padding_top = s.spacing.padding_top.clone();
+    plain.spacing.padding_right = s.spacing.padding_right.clone();
+    plain.spacing.padding_bottom = s.spacing.padding_bottom.clone();
+    plain.spacing.padding_left = s.spacing.padding_left.clone();
     s == &plain
 }
 
@@ -276,9 +303,9 @@ fn checkpoint_structure(node: &WebCore, depth: usize, ids: &mut std::collections
 fn completed_paint_closed(node: &WebCore) -> bool {
     let s = node.style.as_ref();
     (node.node_id != 0 || anonymous(node)) && node.shadow_root.is_none()
-        && !matches!(s.position, crate::types::Position::Absolute
+        && !matches!(s.box_.position, crate::types::Position::Absolute
             | crate::types::Position::Fixed | crate::types::Position::Sticky)
-        && s.z_index_is_auto && s.mix_blend_mode == crate::types::MixBlendMode::Normal
+        && s.box_.z_index_is_auto && s.effects.mix_blend_mode == crate::types::MixBlendMode::Normal
         && s.rare().backdrop_filter.is_empty()
         && node.svg_document.is_none() && node.mask_images.is_none()
         && s.rare().mask_image_url.is_empty() && s.rare().additional_mask_images.is_empty()
@@ -287,8 +314,8 @@ fn completed_paint_closed(node: &WebCore) -> bool {
 }
 
 pub(crate) fn completed_placement_closed(node: &WebCore) -> bool {
-    node.style.position == crate::types::Position::Static
-        && node.style.float == crate::types::Float::None
+    node.style.box_.position == crate::types::Position::Static
+        && node.style.box_.float == crate::types::Float::None
         && node.layout.resolved_margin_top == 0.0
         && node.layout.resolved_margin_bottom == 0.0
         && node.layout.collapsed_margin_groups_are_empty()
@@ -307,13 +334,13 @@ fn zero_edge(value: &crate::types::CssLength) -> bool {
 
 fn clipped_descendants_closed(node: &WebCore) -> bool {
     let s = node.style.as_ref();
-    !matches!(s.position, crate::types::Position::Absolute
+    !matches!(s.box_.position, crate::types::Position::Absolute
         | crate::types::Position::Fixed | crate::types::Position::Sticky)
-        && !s.has_transform() && s.transform.is_empty() && s.css_filter.ops.is_empty()
-        && s.perspective == "none" && s.offset_path == "none"
+        && !s.has_transform() && s.effects.transform.is_empty() && s.effects.css_filter.ops.is_empty()
+        && s.effects.perspective == "none" && s.offset_path == "none"
         && s.rare().filter.is_empty()
         && s.rare().backdrop_filter.is_empty()
-        && s.mix_blend_mode == crate::types::MixBlendMode::Normal
+        && s.effects.mix_blend_mode == crate::types::MixBlendMode::Normal
         && node.shadow_root.is_none()
         && !matches!(node.tag.as_str(), "svg" | "use" | "iframe" | "video" | "canvas")
         && node.children.iter().all(clipped_descendants_closed)
@@ -326,30 +353,30 @@ fn tail_paint_certificate(node: &WebCore, width: f32, root_font_px: f32) -> Opti
         return Some(TailPaintCertificate { top: 0.0, advance: 0.0 });
     }
     let s = node.style.as_ref();
-    let height = fixed_extent(&s.height)?;
-    let content_width = if s.width.is_auto() { width } else { fixed_extent(&s.width)? };
-    let font_px = match s.font_size {
+    let height = fixed_extent(&s.box_.height)?;
+    let content_width = if s.box_.width.is_auto() { width } else { fixed_extent(&s.box_.width)? };
+    let font_px = match s.font.font_size {
         crate::types::CssLength::Px(px) if px.is_finite() && px > 0.0 => px,
         _ => return None,
     };
     let two_axes = node.has_paint_containment()
-        || matches!(s.overflow_x, crate::types::Overflow::Hidden | crate::types::Overflow::Clip)
-            && matches!(s.overflow_y, crate::types::Overflow::Hidden | crate::types::Overflow::Clip);
-    if !two_axes || !super::block::establishes_bfc(s)
+        || matches!(s.box_.overflow_x, crate::types::Overflow::Hidden | crate::types::Overflow::Clip)
+            && matches!(s.box_.overflow_y, crate::types::Overflow::Hidden | crate::types::Overflow::Clip);
+    if !two_axes || !super::block::node_establishes_bfc(node)
         || node.is_atomic_inline_replaced()
-        || !matches!(s.display, Display::Block | Display::FlowRoot)
-        || s.position != crate::types::Position::Static || s.float != crate::types::Float::None
-        || ![&s.margin_top, &s.margin_right, &s.margin_bottom, &s.margin_left,
-            &s.padding_top, &s.padding_right, &s.padding_bottom, &s.padding_left].into_iter().all(zero_edge)
-        || ![s.border_top_style, s.border_right_style, s.border_bottom_style, s.border_left_style]
+        || !matches!(s.box_.display, Display::Block | Display::FlowRoot)
+        || s.box_.position != crate::types::Position::Static || s.box_.float != crate::types::Float::None
+        || ![&s.spacing.margin_top, &s.spacing.margin_right, &s.spacing.margin_bottom, &s.spacing.margin_left,
+            &s.spacing.padding_top, &s.spacing.padding_right, &s.spacing.padding_bottom, &s.spacing.padding_left].into_iter().all(zero_edge)
+        || ![s.border.border_top_style, s.border.border_right_style, s.border.border_bottom_style, s.border.border_left_style]
             .into_iter().all(|edge| edge == crate::types::BorderStyle::None)
-        || !s.min_width.is_auto() || !s.max_width.is_none()
-        || !s.min_height.is_auto() || !s.max_height.is_none() || s.aspect_ratio.is_some()
-        || s.writing_mode != crate::types::WritingMode::HorizontalTB
+        || !s.box_.min_width.is_auto() || !s.box_.max_width.is_none()
+        || !s.box_.min_height.is_auto() || !s.box_.max_height.is_none() || s.box_.aspect_ratio.is_some()
+        || s.text.writing_mode != crate::types::WritingMode::HorizontalTB
         || s.before_style.is_some() || s.after_style.is_some()
-        || !s.box_shadow.is_empty() || s.rare().box_shadow_values.is_some()
-        || s.outline_style != crate::types::BorderStyle::None
-        || s.border_image_source != "none"
+        || !s.effects.box_shadow.is_empty() || s.rare().box_shadow_values.is_some()
+        || s.border.outline_style != crate::types::BorderStyle::None
+        || s.border.border_image_source != "none"
         || !clipped_descendants_closed(node)
         || !content_width.is_finite() || content_width <= 0.0
     { return None; }
@@ -363,6 +390,7 @@ fn tail_paint_certificate(node: &WebCore, width: f32, root_font_px: f32) -> Opti
     shell.layout.padding_rect = rect;
     shell.layout.border_rect = rect;
     shell.layout.margin_rect = rect;
+    if s.rare().overflow_clip_margin_sides.is_some() { return None; }
     let (_, margin) = crate::css::parse_overflow_clip_margin(&s.overflow_clip_margin)?;
     // Context-dependent lengths require the worker's query/viewport context;
     // no source-only certificate may silently resolve them in a different one.
@@ -383,10 +411,10 @@ fn tail_certificates_closed(certificates: &[Option<TailPaintCertificate>], mut o
 }
 
 fn scaffold_style(node: &WebCore) -> bool {
-    checkpoint_style(node) && node.style.display == Display::Block && node.text.is_empty()
+    checkpoint_style(node) && node.style.box_.display == Display::Block && node.text.is_empty()
         && (matches!(node.tag.as_str(), "html" | "body")
-            || node.style.background_color == crate::types::Color::TRANSPARENT)
-        && node.children.iter().all(|child| child.style.display != Display::Inline)
+            || node.style.background.background_color == crate::types::Color::TRANSPARENT)
+        && node.children.iter().all(|child| child.style.box_.display != Display::Inline)
 }
 
 // Unshaped glyph ink can escape line boxes. Until the worker supplies a font
@@ -394,12 +422,19 @@ fn scaffold_style(node: &WebCore) -> bool {
 // its flow origin. Completed text is a separate, already measured subtree.
 fn future_paint_closed(node: &WebCore) -> bool {
     node.text.chars().all(char::is_whitespace)
-        && node.style.display != Display::Inline
+        && node.style.box_.display != Display::Inline
         && node.children.iter().all(future_paint_closed)
 }
 
 pub(crate) fn checkpoint_complete(node: &WebCore) -> bool {
-    fn complete(node: &WebCore, paragraph: Option<&WebCore>, path: &[usize]) -> bool {
+    checkpoint_complete_scratch::<false>(node)
+}
+
+fn checkpoint_complete_scratch<const COUNT: bool>(node: &WebCore) -> bool {
+    fn complete<const COUNT: bool>(node: &WebCore, paragraph: Option<&WebCore>,
+        path: &mut Vec<usize>, paragraph_start: usize) -> bool {
+        #[cfg(test)]
+        if COUNT { checkpoint_path_tests::record_visit(node, &path[paragraph_start..]); }
         // Hidden descendants need no box layout and cannot contribute paint.
         // Their source/style identity remains fenced by checkpoint validation.
         if node.used_display() == Display::None {
@@ -413,11 +448,11 @@ pub(crate) fn checkpoint_complete(node: &WebCore) -> bool {
         let fragment_owned = paragraph.is_some_and(|owner|
             node.used_display() == Display::Inline && node.layout.line_cache.is_empty()
                 && node.layout.inline_input_key == 0
-                && node.style.position == crate::types::Position::Static
-                && node.style.float == crate::types::Float::None
+                && node.style.box_.position == crate::types::Position::Static
+                && node.style.box_.float == crate::types::Float::None
                 && !node.is_atomic_inline_replaced()
                 && ((!node.layout.box_fragments.is_empty()
-                    && owner.layout.inline_runs.iter().any(|run| run.path.starts_with(path)))
+                    && owner.layout.inline_runs.iter().any(|run| run.path.starts_with(&path[paragraph_start..])))
                     || (node.is_text_node() && !node.layout.layout_dirty
                         && node.layout.content_rect.w == 0.0 && node.layout.content_rect.h == 0.0
                         && node.text.chars().all(char::is_whitespace))));
@@ -429,12 +464,296 @@ pub(crate) fn checkpoint_complete(node: &WebCore) -> bool {
         { return false; }
         let owner = if node.layout.line_cache.is_empty() { paragraph } else { Some(node) };
         node.children.iter().enumerate().all(|(index, child)| {
-            let mut child_path = if node.layout.line_cache.is_empty() { path.to_vec() } else { Vec::new() };
-            child_path.push(index);
-            complete(child, owner, &child_path)
+            // A paragraph resets the logical path without discarding shared scratch.
+            let child_start = if node.layout.line_cache.is_empty() { paragraph_start } else { path.len() };
+            #[cfg(test)]
+            let capacity = if COUNT { path.capacity() } else { 0 };
+            path.push(index);
+            #[cfg(test)]
+            if COUNT { checkpoint_path_tests::record_edge(0, usize::from(path.capacity() != capacity)); }
+            let complete = complete::<COUNT>(child, owner, path, child_start);
+            path.pop();
+            complete
         })
     }
-    complete(node, None, &[])
+    complete::<COUNT>(node, None, &mut Vec::new(), 0)
+}
+
+#[cfg(test)]
+mod checkpoint_path_tests {
+    use super::*;
+    use std::cell::RefCell;
+    use std::time::{Duration, Instant};
+
+    #[derive(Default, Debug, PartialEq, Eq)]
+    struct Work {
+        visits: Vec<(u32, Vec<usize>)>,
+        edges: usize,
+        copied_indices: usize,
+        capacity_growths: usize,
+    }
+    thread_local! {
+        static WORK: RefCell<Work> = RefCell::new(Work::default());
+    }
+    pub(super) fn record_visit(node: &WebCore, path: &[usize]) {
+        WORK.with(|work| work.borrow_mut().visits.push((node.node_id, path.to_vec())));
+    }
+    pub(super) fn record_edge(copied: usize, capacity_growths: usize) {
+        WORK.with(|work| {
+            let mut work = work.borrow_mut();
+            work.edges += 1;
+            work.copied_indices += copied;
+            work.capacity_growths += capacity_growths;
+        });
+    }
+    fn measured(run: impl FnOnce() -> bool) -> (bool, Work) {
+        struct Restore(Option<Work>);
+        impl Drop for Restore {
+            fn drop(&mut self) { WORK.with(|work| { work.replace(self.0.take().unwrap()); }); }
+        }
+        let _restore = Restore(Some(WORK.with(|work| work.replace(Work::default()))));
+        let result = run();
+        (result, WORK.with(|work| work.replace(Work::default())))
+    }
+
+    // Frozen allocation-per-edge implementation; only COUNT instrumentation differs.
+    fn original<const COUNT: bool>(node: &WebCore) -> bool {
+        fn complete<const COUNT: bool>(node: &WebCore, paragraph: Option<&WebCore>, path: &[usize]) -> bool {
+            if COUNT { record_visit(node, path); }
+            // Hidden descendants need no box layout and cannot contribute paint.
+            // Their source/style identity remains fenced by checkpoint validation.
+            if node.used_display() == Display::None {
+                return [node.layout.content_rect, node.layout.padding_rect,
+                    node.layout.border_rect, node.layout.margin_rect].into_iter().all(|rect|
+                        rect.x.is_finite() && rect.y.is_finite() && rect.w == 0.0 && rect.h == 0.0);
+            }
+            // Fragment-only inline descendants are laid out by the paragraph, not
+            // layout_box. Their independent box dirty flags are not a completion
+            // signal; current paragraph runs and fragments prove their ownership.
+            let fragment_owned = paragraph.is_some_and(|owner|
+                node.used_display() == Display::Inline && node.layout.line_cache.is_empty()
+                    && node.layout.inline_input_key == 0
+                    && node.style.box_.position == crate::types::Position::Static
+                    && node.style.box_.float == crate::types::Float::None
+                    && !node.is_atomic_inline_replaced()
+                    && ((!node.layout.box_fragments.is_empty()
+                        && owner.layout.inline_runs.iter().any(|run| run.path.starts_with(path)))
+                        || (node.is_text_node() && !node.layout.layout_dirty
+                            && node.layout.content_rect.w == 0.0 && node.layout.content_rect.h == 0.0
+                            && node.text.chars().all(char::is_whitespace))));
+            if (!fragment_owned && (node.layout.layout_dirty || node.layout.intrinsic_dirty
+                || node.has_dirty_layout_descendant))
+                || ![node.layout.content_rect, node.layout.padding_rect,
+                    node.layout.border_rect, node.layout.margin_rect].into_iter().all(|r|
+                        [r.x, r.y, r.w, r.h].into_iter().all(f32::is_finite) && r.w >= 0.0 && r.h >= 0.0)
+            { return false; }
+            let owner = if node.layout.line_cache.is_empty() { paragraph } else { Some(node) };
+            node.children.iter().enumerate().all(|(index, child)| {
+                let mut child_path = if node.layout.line_cache.is_empty() { path.to_vec() } else { Vec::new() };
+                let capacity = if COUNT { child_path.capacity() } else { 0 };
+                let copied = if COUNT { child_path.len() } else { 0 };
+                child_path.push(index);
+                if COUNT { record_edge(copied, usize::from(capacity != 0) + usize::from(child_path.capacity() != capacity)); }
+                complete::<COUNT>(child, owner, &child_path)
+            })
+        }
+        complete::<COUNT>(node, None, &[])
+    }
+
+    fn clean(tag: &str, id: u32) -> WebCore {
+        let mut node = WebCore::new(tag);
+        node.node_id = id;
+        Arc::make_mut(&mut node.style).box_.display = if tag == "span" || tag == "#text" {
+            Display::Inline
+        } else { Display::Block };
+        node.layout.layout_dirty = false;
+        node.layout.intrinsic_dirty = false;
+        node.has_dirty_layout_descendant = false;
+        node.layout.inline_input_key = 0;
+        node
+    }
+    fn chain(edges: usize) -> WebCore {
+        let mut root = clean("div", edges as u32 + 1);
+        for id in (1..=edges as u32).rev() {
+            let mut parent = clean("div", id);
+            parent.children.push(root);
+            root = parent;
+        }
+        root
+    }
+    fn flat(children: usize) -> WebCore {
+        let mut root = clean("div", 1);
+        root.children = (0..children).map(|index| clean("div", index as u32 + 2)).collect();
+        root
+    }
+    fn run(owner: &mut WebCore, path: Vec<usize>) {
+        owner.layout.line_cache.push(crate::types::LayoutLine::default());
+        owner.layout.inline_runs.push(crate::types::InlineRun {
+            text_offset: 0, length: 1, path, style: owner.style.as_ref().clone(), metrics: None,
+        });
+    }
+    fn fragment(id: u32) -> WebCore {
+        let mut node = clean("span", id);
+        node.text = "x".into();
+        node.layout.layout_dirty = true;
+        node.layout.intrinsic_dirty = true;
+        node.layout.box_fragments.push(crate::types::Rect::new(0.0, 0.0, 1.0, 1.0));
+        node
+    }
+    fn paragraphs() -> WebCore {
+        let mut root = clean("div", 1);
+        root.children.push(clean("div", 2));
+        let mut owner = clean("div", 10);
+        run(&mut owner, vec![0, 0]);
+        let mut wrapper = fragment(20);
+        wrapper.children.push(fragment(21));
+        owner.children.push(wrapper);
+        let mut nested = clean("div", 30);
+        run(&mut nested, vec![0]);
+        nested.children.push(fragment(31));
+        owner.children.push(nested);
+        root.children.push(owner);
+        root.children.push(clean("div", 40));
+        root
+    }
+    fn parity(node: &WebCore) -> Work {
+        let (old, old_work) = measured(|| original::<true>(node));
+        let (new, new_work) = measured(|| checkpoint_complete_scratch::<true>(node));
+        assert_eq!(new, old);
+        assert_eq!(checkpoint_complete(node), original::<false>(node));
+        assert_eq!(new_work.visits, old_work.visits, "predicate order and paragraph-relative paths");
+        assert_eq!(new_work.edges, old_work.edges, "short-circuit work must be unchanged");
+        assert_eq!(new_work.copied_indices, 0);
+        new_work
+    }
+
+    #[test]
+    fn checkpoint_path_scratch_matches_original_paragraph_resets_and_short_circuits() {
+        let source = paragraphs();
+        assert!(original::<false>(&source));
+        let work = parity(&source);
+        assert_eq!(work.visits, vec![
+            (1, vec![]), (2, vec![0]), (10, vec![1]), (20, vec![0]),
+            (21, vec![0, 0]), (30, vec![1]), (31, vec![0]), (40, vec![2]),
+        ]);
+        for mutation in 0..12 {
+            let mut root = source.clone();
+            match mutation {
+                0 => root.children[1].children[0].layout.box_fragments.clear(),
+                1 => root.children[1].layout.inline_runs[0].path = vec![9],
+                2 => root.children[1].children[1].layout.inline_runs[0].path = vec![1],
+                3 => root.children[2].layout.content_rect.x = f32::NAN,
+                4 => Arc::make_mut(&mut root.children[1].children[0].style).box_.position = crate::types::Position::Absolute,
+                5 => Arc::make_mut(&mut root.children[1].children[0].style).box_.float = crate::types::Float::Left,
+                6 => root.children[1].children[0].layout.inline_input_key = 1,
+                7 => root.children[1].children[0].layout.padding_rect.w = -1.0,
+                8 => {
+                    let wrapper = &mut root.children[1].children[0];
+                    Arc::make_mut(&mut wrapper.style).box_.display = Display::None;
+                    wrapper.children[0].layout.content_rect.x = f32::NAN;
+                }
+                9 => {
+                    let wrapper = &mut root.children[1].children[0];
+                    Arc::make_mut(&mut wrapper.style).box_.display = Display::None;
+                    wrapper.layout.border_rect.w = 1.0;
+                }
+                10 => root.children[0].has_dirty_layout_descendant = true,
+                _ => {
+                    let leaf = &mut root.children[1].children[1].children[0];
+                    leaf.tag = "#text".into();
+                    leaf.text = " \t\n".into();
+                    leaf.layout.layout_dirty = false;
+                    leaf.layout.box_fragments.clear();
+                }
+            }
+            parity(&root);
+        }
+    }
+
+    #[test]
+    fn checkpoint_path_scratch_exact_deep_and_flat_work_without_predicate_elision() {
+        let root = chain(128);
+        let (old, old_work) = measured(|| original::<true>(&root));
+        assert!(old);
+        let new_work = parity(&root);
+        assert_eq!(old_work.edges, 128);
+        assert_eq!(old_work.copied_indices, 128 * 127 / 2);
+        assert_eq!(new_work.edges, 128);
+        assert_eq!(new_work.visits.len(), 129);
+        assert!(new_work.capacity_growths < old_work.capacity_growths);
+
+        let root = flat(64);
+        let (_, old_work) = measured(|| original::<true>(&root));
+        let new_work = parity(&root);
+        assert_eq!(old_work.capacity_growths, 64, "one initial path buffer per old edge");
+        assert_eq!(new_work.capacity_growths, 1, "one reusable scratch buffer");
+        assert_eq!(new_work.edges, 64);
+    }
+
+    #[test]
+    fn checkpoint_path_scratch_leaf_hidden_and_rejected_root_allocate_no_path() {
+        let mut roots = vec![clean("div", 1), clean("span", 2)];
+        let mut hidden = clean("div", 3);
+        Arc::make_mut(&mut hidden.style).box_.display = Display::None;
+        hidden.children.push(chain(16));
+        roots.push(hidden);
+        let mut rejected = clean("div", 4);
+        rejected.layout.intrinsic_dirty = true;
+        rejected.children.push(chain(16));
+        roots.push(rejected);
+        for root in roots {
+            let work = parity(&root);
+            assert_eq!(work.edges, 0);
+            assert_eq!(work.capacity_growths, 0);
+            assert_eq!(work.visits.len(), 1);
+        }
+    }
+
+    #[test]
+    #[ignore = "manual paired release benchmark of complete checkpoint validation, including scratch allocation/drop"]
+    fn checkpoint_path_scratch_complete_operation_release_benchmark() {
+        assert!(!cfg!(debug_assertions), "run this ignored benchmark with an optimized test binary");
+        fn sample(check: fn(&WebCore) -> bool, root: &WebCore, rounds: usize) -> Duration {
+            let started = Instant::now();
+            for _ in 0..rounds {
+                std::hint::black_box(check(std::hint::black_box(root)));
+            }
+            started.elapsed()
+        }
+        let mut late_failure = flat(64);
+        late_failure.children[63].layout.intrinsic_dirty = true;
+        for (name, root, rounds) in [
+            ("leaf", clean("div", 1), 200_000),
+            ("flat1", flat(1), 100_000),
+            ("flat4", flat(4), 30_000),
+            ("flat64", flat(64), 3_000),
+            ("deep16", chain(16), 10_000),
+            ("deep128", chain(128), 1_000),
+            ("paragraph-resets", paragraphs(), 20_000),
+            ("flat64-late-failure", late_failure, 3_000),
+        ] {
+            assert_eq!(checkpoint_complete(&root), original::<false>(&root));
+            let mut old_times = Vec::new();
+            let mut new_times = Vec::new();
+            let mut ratios = Vec::new();
+            for pair in 0..15 {
+                let (old, new) = if pair % 2 == 0 {
+                    (sample(original::<false>, &root, rounds), sample(checkpoint_complete, &root, rounds))
+                } else {
+                    let new = sample(checkpoint_complete, &root, rounds);
+                    (sample(original::<false>, &root, rounds), new)
+                };
+                old_times.push(old.as_secs_f64() * 1e9 / rounds as f64);
+                new_times.push(new.as_secs_f64() * 1e9 / rounds as f64);
+                ratios.push(new.as_secs_f64() / old.as_secs_f64());
+            }
+            old_times.sort_by(f64::total_cmp);
+            new_times.sort_by(f64::total_cmp);
+            ratios.sort_by(f64::total_cmp);
+            eprintln!("checkpoint_path_scratch case={name} rounds={rounds} pairs=15 original_ns={:.1} scratch_ns={:.1} paired_ratio={:.3}",
+                old_times[7], new_times[7], ratios[7]);
+        }
+    }
 }
 
 pub(crate) fn checkpoint_subtree_ids(node: &WebCore, ids: &mut std::collections::HashSet<u32>) -> bool {
@@ -494,21 +813,47 @@ fn checkpoint_pixels_match(live: &WebCore, prepared: &WebCore) -> bool {
         .all(|(a, b)| checkpoint_pixels_match(a, b))
 }
 
-fn checkpoint_source_mapping(live: &WebCore, prepared: &WebCore, seen: &mut std::collections::HashSet<u32>) -> bool {
+#[cfg(test)]
+#[path = "checkpoint_source_fusion_tests.rs"]
+mod checkpoint_source_fusion_tests;
+
+fn checkpoint_source_and_pixels(
+    live: &WebCore, prepared: &WebCore, seen: &mut std::collections::HashSet<u32>,
+) -> Result<(), VisiblePrefixRejection> {
+    #[cfg(test)]
+    if checkpoint_source_fusion_tests::original_enabled() {
+        return checkpoint_source_fusion_tests::original_validation(live, prepared, seen);
+    }
+    let mut pixels_match = true;
+    if !checkpoint_source_mapping(live, prepared, seen, &mut pixels_match) {
+        return Err(VisiblePrefixRejection::Mapping);
+    }
+    if !pixels_match { return Err(VisiblePrefixRejection::Stale); }
+    Ok(())
+}
+
+fn checkpoint_source_mapping(
+    live: &WebCore, prepared: &WebCore, seen: &mut std::collections::HashSet<u32>,
+    pixels_match: &mut bool,
+) -> bool {
     if !mappable_node(live, prepared) || !seen.insert(prepared.node_id)
         || live.resolved_src != prepared.resolved_src
         || content_image_input(live) != content_image_input(prepared)
         || [live.image_width, live.image_height, live.image_data_width, live.image_data_height]
             != [prepared.image_width, prepared.image_height, prepared.image_data_width, prepared.image_data_height]
     { return false; }
+    // Pixel checks are read-only. Retain their first failure, but finish the
+    // canonical mapping walk so Mapping still takes precedence over Stale.
+    if *pixels_match { *pixels_match = checkpoint_node_pixels_match(live, prepared); }
     if !live.children.iter().any(anonymous) && !prepared.children.iter().any(anonymous) {
         return live.children.len() == prepared.children.len()
-            && live.children.iter().zip(&prepared.children).all(|(a, b)| checkpoint_source_mapping(a, b, seen));
+            && live.children.iter().zip(&prepared.children)
+                .all(|(a, b)| checkpoint_source_mapping(a, b, seen, pixels_match));
     }
     let source = authored_children(live);
     let candidate = authored_children(prepared);
     source.len() == candidate.len() && source.into_iter().zip(candidate)
-        .all(|(a, b)| checkpoint_source_mapping(a, b, seen))
+        .all(|(a, b)| checkpoint_source_mapping(a, b, seen, pixels_match))
 }
 
 struct ObservedBlock {
@@ -556,7 +901,7 @@ impl VisibleGeometryObserver {
         let mut mapping = std::collections::HashMap::new();
         let mut addresses = std::collections::HashMap::new();
         if !paths(root, &mut Vec::new(), &mut mapping, &mut addresses) { return None; }
-        let root_font_px = match root.style.font_size {
+        let root_font_px = match root.style.font.font_size {
             crate::types::CssLength::Px(px) if px.is_finite() && px > 0.0 => px,
             _ => return None,
         };
@@ -576,8 +921,8 @@ impl VisibleGeometryObserver {
                     && y == parent.bottom && width <= parent.scaffold.content_width
             }
         };
-        let extent_closed = path.is_empty() || node.style.height.is_auto()
-            || fixed_extent(&node.style.height).is_some_and(|height| y + height >= self.band.bottom());
+        let extent_closed = path.is_empty() || node.style.box_.height.is_auto()
+            || fixed_extent(&node.style.box_.height).is_some_and(|height| y + height >= self.band.bottom());
         self.stack.push(ObservedBlock {
             scaffold: VisibleAncestorScaffold { path, node_id: node.node_id, style: node.style.clone(),
                 content_x: x, content_y: y, content_width: width, completed_children: 0 },
@@ -630,6 +975,9 @@ impl VisibleGeometryObserver {
             scaffolds: self.stack.iter().map(|f| f.scaffold.clone()).collect(),
             completed: self.stack.iter_mut().flat_map(|f| std::mem::take(&mut f.completed)).collect(),
             visible_band: self.band, input_generation: self.generation,
+            scroll_height: self.stack.iter().map(|f| f.bottom).fold(0.0, f32::max),
+            scroll_width: self.stack.iter().map(|f| f.scaffold.content_x + f.scaffold.content_width)
+                .fold(self.band.right(), f32::max),
         };
         // A bounded, one-shot side channel never suspends the layout callstack.
         self.emitted = true;
@@ -703,15 +1051,15 @@ fn prefix_dependencies_admitted(node: &WebCore, depth: usize) -> bool {
     if depth >= 256 || node.shadow_root.is_some() || node.node_id == 0
         || !matches!(node.tag.as_str(), "html" | "body" | "main" | "section" | "div" | "img")
         || !node.text.is_empty() || node.cascade_dirty
-        || style.display != Display::Block
-        || fixed_extent(&style.width).is_none() || fixed_extent(&style.height).is_none()
+        || style.box_.display != Display::Block
+        || fixed_extent(&style.box_.width).is_none() || fixed_extent(&style.box_.height).is_none()
     { return false; }
     let mut plain = ComputedStyle::default();
-    plain.display = Display::Block;
-    plain.width = style.width.clone();
-    plain.height = style.height.clone();
-    plain.color = style.color;
-    plain.background_color = style.background_color;
+    plain.box_.display = Display::Block;
+    plain.box_.width = style.box_.width.clone();
+    plain.box_.height = style.box_.height.clone();
+    plain.text.color = style.text.color;
+    plain.background.background_color = style.background.background_color;
     style == &plain && node.children.iter().all(|child| prefix_dependencies_admitted(child, depth + 1))
 }
 
@@ -725,14 +1073,15 @@ fn finite_geometry(node: &WebCore) -> bool {
 fn completed_prefix_subtree(node: &WebCore) -> bool {
     finite_geometry(node) && !node.layout.layout_dirty && !node.layout.intrinsic_dirty
         && !node.has_dirty_descendant && !node.has_dirty_layout_descendant
-        && node.layout.content_rect.w == fixed_extent(&node.style.width).unwrap_or(f32::NAN)
-        && node.layout.content_rect.h == fixed_extent(&node.style.height).unwrap_or(f32::NAN)
+        && node.layout.content_rect.w == fixed_extent(&node.style.box_.width).unwrap_or(f32::NAN)
+        && node.layout.content_rect.h == fixed_extent(&node.style.box_.height).unwrap_or(f32::NAN)
         && node.children.iter().all(completed_prefix_subtree)
 }
 
 fn prefix_source_mapping(live: &WebCore, candidate: &WebCore, seen: &mut std::collections::HashSet<u32>) -> bool {
     seen.insert(candidate.node_id) && live.node_id == candidate.node_id && live.tag == candidate.tag
         && live.text == candidate.text && live.attributes == candidate.attributes
+        && live.namespaces == candidate.namespaces
         && live.style == candidate.style && live.children.len() == candidate.children.len()
         && live.resolved_src == candidate.resolved_src
         && content_image_input(live) == content_image_input(candidate)
@@ -761,6 +1110,8 @@ impl Drop for Completion {
 
 struct Inputs {
     initial: bool,
+    // A joint publication starts paint-only transitions after its geometry.
+    joint_transition_starts: bool,
     settlement: Option<SettlementSource>,
     resize_source: Option<SettlementSource>,
     nodes: Vec<NodeInput>,
@@ -802,8 +1153,7 @@ impl SettlementSource {
 }
 
 fn has_container_rules(doc: &Document) -> bool {
-    doc.stylesheet.rules.iter().any(|rule|
-        !rule.container_condition.is_empty() || !rule.nested_container_conditions.is_empty())
+    crate::css::container_rules_can_match(doc)
 }
 
 #[derive(PartialEq)]
@@ -812,6 +1162,7 @@ struct NodeInput {
     tag: String,
     text: String,
     attrs: crate::dom::attrs::AttrMap,
+    namespaces: Arc<crate::types::NamespaceMetadata>,
     style: Arc<ComputedStyle>,
     children: usize,
     source: String,
@@ -882,12 +1233,12 @@ impl AsRef<ComputedStyle> for RunStyleInput {
 fn capture_run_style(style: &ComputedStyle, node_style: &Arc<ComputedStyle>) -> RunStyleInput {
     // Inline runs own mutable style values; sharing is safe only after exact
     // equality, and validation must still compare the live run's full value.
-    if style.display == node_style.display
-        && style.color == node_style.color
-        && style.font_weight == node_style.font_weight
-        && style.font_style == node_style.font_style
-        && style.font_size == node_style.font_size
-        && style.font_family == node_style.font_family
+    if style.box_.display == node_style.box_.display
+        && style.text.color == node_style.text.color
+        && style.font.font_weight == node_style.font.font_weight
+        && style.font.font_style == node_style.font.font_style
+        && style.font.font_size == node_style.font.font_size
+        && style.font.font_family == node_style.font.font_family
         && style == node_style.as_ref()
     {
         RunStyleInput::Shared(node_style.clone())
@@ -921,6 +1272,7 @@ impl NodeInput {
             tag: node.tag.clone(),
             text: node.text.clone(),
             attrs: node.attributes.clone(),
+            namespaces: node.namespaces.clone(),
             style: node.style.clone(),
             children: node.children.len(),
             source: node.resolved_src.clone(),
@@ -956,8 +1308,10 @@ impl NodeInput {
     fn matches(&self, node: &WebCore) -> bool {
         let l = &node.layout;
         Arc::ptr_eq(&self.style, &node.style)
+            && !crate::svg::animation::has_svg_class_timeline(node)
             && self.id == node.node_id && self.tag == node.tag && self.text == node.text
             && self.attrs == node.attributes && self.children == node.children.len()
+            && self.namespaces == node.namespaces
             && self.source == node.resolved_src
             && self.content_image == content_image_input(node)
             && self.image == [node.image_width, node.image_height]
@@ -996,11 +1350,576 @@ fn visit(node: &WebCore, f: &mut impl FnMut(&WebCore)) {
     for child in &node.children { visit(child, f); }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum InlineVariantRejection {
+    UnsupportedTree,
+    InvalidConstraints,
+    ContextChanged,
+    ResourcesChanged,
+    SourceChanged,
+    MappingChanged,
+    WrongSource,
+    AlreadyCommitted,
+    InvalidGeometry,
+}
+
+#[derive(PartialEq)]
+struct InlineVariantContext {
+    stage: JointStage,
+    font_system: Option<usize>,
+    query: [Option<u32>; 4],
+    query_vertical: bool,
+    containing: [[u32; 4]; 2],
+    fixed_owner: Option<u32>,
+    length_style: Option<Arc<ComputedStyle>>,
+    root_length: Option<(Arc<ComputedStyle>, u32, Option<super::inline_layout::FontCacheScope>)>,
+    borders: Option<(usize, [u32; 4])>,
+    viewport_scroll_nodes: (Option<u32>, Option<u32>),
+    quirks_fill_nodes: (Option<u32>, Option<u32>),
+    line_height_quirks: bool,
+    svg_quirks: bool,
+    quirks_body_height: Option<u32>,
+    quirks_body_spanner: bool,
+    clip_margin_viewport: [u32; 2],
+}
+
+impl InlineVariantContext {
+    fn capture(engine: &LayoutEngine) -> Self {
+        let query = engine.query_container_sizes.get();
+        let rect_bits = |r: crate::types::Rect| [r.x, r.y, r.w, r.h].map(f32::to_bits);
+        Self {
+            stage: JointStage::capture(engine),
+            font_system: engine.font_system.map(|pointer| pointer as usize),
+            query: [query.width, query.height, query.inline, query.block].map(|v| v.map(f32::to_bits)),
+            query_vertical: query.fallback_vertical,
+            containing: [rect_bits(engine.pos_cb.get()), rect_bits(engine.fixed_cb.get())],
+            fixed_owner: engine.fixed_cb_owner.get(),
+            length_style: engine.length_style.borrow().clone(),
+            root_length: engine.root_length_basis.borrow().as_ref()
+                .map(|root| (root.style.clone(), root.size.to_bits(), root.fonts)),
+            borders: engine.used_border_widths.get().map(|(owner, widths)| (owner, widths.map(f32::to_bits))),
+            viewport_scroll_nodes: engine.viewport_scroll_nodes.get(),
+            quirks_fill_nodes: engine.quirks_fill_nodes.get(),
+            line_height_quirks: engine.line_height_quirks.get(),
+            svg_quirks: engine.svg_quirks.get(),
+            quirks_body_height: engine.quirks_body_height_basis.get().map(f32::to_bits),
+            quirks_body_spanner: engine.quirks_body_is_spanner.get(),
+            clip_margin_viewport: {
+                let (width, height) = engine.clip_margin_viewport.get();
+                [width.to_bits(), height.to_bits()]
+            },
+        }
+    }
+}
+
+#[derive(PartialEq)]
+struct InlineVariantResources {
+    signature: Option<u64>,
+    fonts: Option<super::inline_layout::FontCacheScope>,
+    css_revision: u64,
+    metrics: super::inline_layout::FontMetricEnvironment,
+}
+
+impl InlineVariantResources {
+    fn capture(engine: &LayoutEngine) -> Self {
+        Self {
+            signature: font_signature(engine),
+            fonts: engine.font_system.map(|pointer| unsafe {
+                super::inline_layout::font_cache_scope(&*pointer)
+            }),
+            css_revision: crate::fonts::css_face_revision(),
+            metrics: super::inline_layout::capture_font_metric_environment(),
+        }
+    }
+}
+
+struct InlineVariantEntry {
+    width: u32,
+    geometry: Option<WebCore>,
+    components: Vec<(usize, [f32; 2])>,
+    metrics: [f32; 4],
+}
+
+/// Pass-local immutable source; every width starts from this same subtree.
+pub(super) struct InlineVariantSource<'engine> {
+    engine: &'engine LayoutEngine,
+    source: WebCore,
+    inputs: Vec<NodeInput>,
+    context: InlineVariantContext,
+    resources: InlineVariantResources,
+    fonts: Option<[u32; 2]>,
+    identity: Arc<()>,
+    variants: std::cell::RefCell<Vec<InlineVariantEntry>>,
+    failures: Vec<(u32, InlineVariantRejection)>,
+}
+
+/// A numeric handle, not another copy of the measured subtree.
+#[derive(Clone, Debug)]
+pub(super) struct MeasuredInlineVariant {
+    source: Arc<()>,
+    index: usize,
+    metrics: [f32; 4],
+}
+
+impl MeasuredInlineVariant {
+    pub(super) fn advance(&self) -> f32 { self.metrics[0] }
+    pub(super) fn height(&self) -> f32 { self.metrics[1] }
+    pub(super) fn ascent(&self) -> f32 { self.metrics[2] }
+    pub(super) fn descent(&self) -> f32 { self.metrics[3] }
+}
+
+// Fresh memos cannot admit live node IDs/addresses. Pin the immutable source
+// in an outer intrinsic scope so nested queries cannot admit mutable variants.
+struct InlineVariantLayoutGuard<'a> {
+    engine: &'a LayoutEngine,
+    observer: Option<VisibleGeometryObserver>,
+    pos: crate::types::Rect,
+    fixed: crate::types::Rect,
+    fixed_owner: Option<u32>,
+    depth: usize,
+    _intrinsic: super::intrinsic_measurement::IntrinsicMeasurementScope<'a>,
+}
+
+impl<'a> InlineVariantLayoutGuard<'a> {
+    fn new(engine: &'a LayoutEngine, source: &'a WebCore) -> Self {
+        Self {
+            engine,
+            observer: engine.visible_geometry_observer.borrow_mut().take(),
+            pos: engine.pos_cb.get(), fixed: engine.fixed_cb.get(),
+            fixed_owner: engine.fixed_cb_owner.get(), depth: engine.layout_depth.get(),
+            _intrinsic: engine.intrinsic_measurement_memo.begin(engine, source),
+        }
+    }
+}
+
+impl Drop for InlineVariantLayoutGuard<'_> {
+    fn drop(&mut self) {
+        self.engine.pos_cb.set(self.pos);
+        self.engine.fixed_cb.set(self.fixed);
+        self.engine.fixed_cb_owner.set(self.fixed_owner);
+        self.engine.layout_depth.set(self.depth);
+        *self.engine.visible_geometry_observer.borrow_mut() = self.observer.take();
+    }
+}
+
+impl<'engine> InlineVariantSource<'engine> {
+    pub(super) fn capture(engine: &'engine LayoutEngine, live: &WebCore)
+        -> Result<Self, InlineVariantRejection> {
+        fn supported(node: &WebCore, depth: usize) -> bool {
+            depth < 256 && node.shadow_root.is_none()
+                && !crate::types::is_projected_slot_subtree(node)
+                && node.children.iter().all(|child| supported(child, depth + 1))
+        }
+        engine.check_geometry_cancellation();
+        if !supported(live, 0) { return Err(InlineVariantRejection::UnsupportedTree); }
+        let mut inputs = Vec::new();
+        visit(live, &mut |node| inputs.push(NodeInput::new(node)));
+        Ok(Self {
+            engine, source: live.clone(), inputs,
+            context: InlineVariantContext::capture(engine),
+            resources: InlineVariantResources::capture(engine), fonts: None,
+            identity: Arc::new(()), variants: std::cell::RefCell::new(Vec::new()), failures: Vec::new(),
+        })
+    }
+
+    fn validate_environment(&self, engine: &LayoutEngine) -> Result<(), InlineVariantRejection> {
+        engine.check_geometry_cancellation();
+        if !std::ptr::eq(engine, self.engine)
+            || InlineVariantContext::capture(engine) != self.context {
+            return Err(InlineVariantRejection::ContextChanged);
+        }
+        if InlineVariantResources::capture(engine) != self.resources {
+            return Err(InlineVariantRejection::ResourcesChanged);
+        }
+        Ok(())
+    }
+
+    fn private_engine(&self) -> LayoutEngine {
+        let owner = self.engine;
+        let mut private = LayoutEngine::new();
+        self.context.stage.install(&mut private);
+        private.font_system = owner.font_system;
+        private.component_registry = owner.component_registry.clone();
+        private.geometry_cancellation = owner.geometry_cancellation.clone();
+        private.query_container_sizes.set(owner.query_container_sizes.get());
+        private.pos_cb.set(owner.pos_cb.get());
+        private.fixed_cb.set(owner.fixed_cb.get());
+        private.fixed_cb_owner.set(owner.fixed_cb_owner.get());
+        private.length_style.replace(self.context.length_style.clone());
+        private.root_length_basis.replace(self.context.root_length.as_ref().map(|(style, size, fonts)|
+            super::RootFontLengthBasis { style: style.clone(), size: f32::from_bits(*size), fonts: *fonts }));
+        private.document_base.replace(owner.document_base.borrow().clone());
+        private.viewport_scroll_nodes.set(owner.viewport_scroll_nodes.get());
+        private.quirks_fill_nodes.set(owner.quirks_fill_nodes.get());
+        private.line_height_quirks.set(owner.line_height_quirks.get());
+        private.svg_quirks.set(owner.svg_quirks.get());
+        private.quirks_body_height_basis.set(owner.quirks_body_height_basis.get());
+        private.quirks_body_is_spanner.set(owner.quirks_body_is_spanner.get());
+        private.clip_margin_viewport.set(owner.clip_margin_viewport.get());
+        // The containing owner's pointer-keyed border override is not a private
+        // node override. Private descendants resolve their own widths normally.
+        private.used_border_widths.set(None);
+        private.progressive_cutoff.set(0.0);
+        private.defer_geometry_node_index = true;
+        private
+    }
+
+    pub(super) fn measure(&mut self, engine: &LayoutEngine, available: f32, font: f32, root: f32)
+        -> Result<MeasuredInlineVariant, InlineVariantRejection> {
+        use InlineVariantRejection as Reject;
+        self.validate_environment(engine)?;
+        if !available.is_finite() || available < 0.0
+            || !font.is_finite() || font < 0.0 || !root.is_finite() || root < 0.0 {
+            return Err(Reject::InvalidConstraints);
+        }
+        let fonts = [font.to_bits(), root.to_bits()];
+        if self.fonts.is_some_and(|fixed| fixed != fonts) { return Err(Reject::ContextChanged); }
+        self.fonts = Some(fonts);
+        let width = if available == 0.0 { 0.0f32 } else { available }.to_bits();
+        if let Some((_, error)) = self.failures.iter().find(|(failed, _)| *failed == width) {
+            return Err(*error);
+        }
+        {
+            let variants = self.variants.borrow();
+            if let Some(index) = variants.iter().position(|entry| entry.width == width) {
+                let entry = &variants[index];
+                if entry.geometry.is_none() { return Err(Reject::AlreadyCommitted); }
+                return Ok(MeasuredInlineVariant { source: self.identity.clone(), index, metrics: entry.metrics });
+            }
+        }
+        let measured = self.measure_uncached(engine, available, font, root, width);
+        let entry = match measured {
+            Ok(entry) => entry,
+            Err(error) => {
+                self.failures.push((width, error));
+                return Err(error);
+            }
+        };
+        let mut variants = self.variants.borrow_mut();
+        let index = variants.len();
+        let metrics = entry.metrics;
+        variants.push(entry);
+        Ok(MeasuredInlineVariant { source: self.identity.clone(), index, metrics })
+    }
+
+    fn measure_uncached(&self, engine: &LayoutEngine, available: f32, font: f32, root: f32, width: u32)
+        -> Result<InlineVariantEntry, InlineVariantRejection> {
+        use InlineVariantRejection as Reject;
+        let mut geometry = self.source.clone();
+        let private = self.private_engine();
+        {
+            let _guard = InlineVariantLayoutGuard::new(&private, &self.source);
+            private.layout_box(&mut geometry, &super::Constraints::new(available, 0.0, 0.0, font, root));
+        }
+        self.validate_environment(engine)?;
+        if !authored_mappable(&self.source, &geometry) { return Err(Reject::MappingChanged); }
+        let height = geometry.layout.margin_rect.h;
+        let metrics = [geometry.layout.border_rect.w + geometry.layout.resolved_margin_left
+            + geometry.layout.resolved_margin_right, height, height, 0.0];
+        let mut components = Vec::new();
+        let mut ordinal = 0;
+        let mut valid = metrics.iter().all(|v| v.is_finite()) && height >= 0.0;
+        visit(&geometry, &mut |node| {
+            valid &= [node.layout.content_rect, node.layout.padding_rect,
+                node.layout.border_rect, node.layout.margin_rect].iter().all(|rect|
+                [rect.x, rect.y, rect.w, rect.h].iter().all(|v| v.is_finite()));
+            if !anonymous(node) {
+                if engine.component_registry.map.contains_key(&node.tag)
+                    || engine.component_registry.get_component(&node.tag).is_some() {
+                    let sizes = [node.component_width, node.component_height];
+                    valid &= sizes.iter().all(|v| v.is_finite() && *v >= 0.0);
+                    components.push((ordinal, sizes));
+                }
+                ordinal += 1;
+            }
+        });
+        if !valid { return Err(Reject::InvalidGeometry); }
+        Ok(InlineVariantEntry { width, geometry: Some(geometry), components, metrics })
+    }
+
+    pub(super) fn validate(&self, live: &WebCore, variant: &MeasuredInlineVariant)
+        -> Result<(), InlineVariantRejection> {
+        use InlineVariantRejection as Reject;
+        if !Arc::ptr_eq(&variant.source, &self.identity) { return Err(Reject::WrongSource); }
+        self.validate_environment(self.engine)?;
+        let variants = self.variants.borrow();
+        let geometry = variants.get(variant.index).and_then(|entry| entry.geometry.as_ref())
+            .ok_or(Reject::AlreadyCommitted)?;
+        let mut index = 0;
+        let mut unchanged = true;
+        visit(live, &mut |node| {
+            unchanged &= self.inputs.get(index).is_some_and(|input| input.matches(node));
+            index += 1;
+        });
+        if !unchanged || index != self.inputs.len() { return Err(Reject::SourceChanged); }
+        if !checkpoint_pixels_match(live, &self.source) { return Err(Reject::ResourcesChanged); }
+        if !authored_mappable(live, geometry) { return Err(Reject::MappingChanged); }
+        Ok(())
+    }
+
+    /// Validate all selected sources before calling this on any of them. The
+    /// returned bool means authored topology was rebuilt, not commit success.
+    pub(super) fn commit(&self, live: &mut WebCore, variant: &mut MeasuredInlineVariant)
+        -> Result<bool, InlineVariantRejection> {
+        self.validate(live, variant)?;
+        let mut variants = self.variants.borrow_mut();
+        let entry = &mut variants[variant.index];
+        let mut geometry = entry.geometry.take().ok_or(InlineVariantRejection::AlreadyCommitted)?;
+        fn components(node: &mut WebCore, ordinal: &mut usize, journal: &mut std::iter::Peekable<
+            std::slice::Iter<'_, (usize, [f32; 2])>>) {
+            if !anonymous(node) {
+                if journal.peek().is_some_and(|entry| entry.0 == *ordinal) {
+                    let (_, sizes) = journal.next().unwrap();
+                    [node.component_width, node.component_height] = *sizes;
+                }
+                *ordinal += 1;
+            }
+            for child in &mut node.children { components(child, ordinal, journal); }
+        }
+        components(live, &mut 0, &mut entry.components.iter().peekable());
+        Ok(commit_authored(live, &mut geometry))
+    }
+}
+
+#[cfg(test)]
+mod inline_variant_tests {
+    use super::*;
+    use crate::types::{CssLength, Rect};
+
+    fn source() -> WebCore {
+        let mut owner = WebCore::new("span");
+        owner.node_id = 1;
+        owner.cascade_dirty = false;
+        Arc::make_mut(&mut owner.style).box_.display = Display::Inline;
+        let mut child = WebCore::new("div");
+        child.node_id = 2;
+        child.cascade_dirty = false;
+        let style = Arc::make_mut(&mut child.style);
+        style.box_.display = Display::Block;
+        style.box_.height = CssLength::Px(20.0);
+        owner.children.push(child);
+        owner
+    }
+
+    #[test]
+    fn inline_variant_width_cache_measures_initial_component_once_and_moves_geometry() {
+        let calls = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let record = calls.clone();
+        let mut engine = LayoutEngine::new();
+        engine.component_registry.register("variant-probe", Arc::new(move |_, width| {
+            record.lock().unwrap().push(width);
+            (width * 0.5, 17.0)
+        }), Arc::new(|_, _, _, _, _, _, _| {}));
+        let mut live = WebCore::new("variant-probe");
+        live.node_id = 1;
+        live.image_data = Some(Arc::new(vec![1, 2, 3, 4]));
+        let pixels = live.image_data.clone().unwrap();
+        let mut source = InlineVariantSource::capture(&engine, &live).unwrap();
+        let first = source.measure(&engine, 80.0, 16.0, 16.0).unwrap();
+        let duplicate = source.measure(&engine, 80.0, 16.0, 16.0).unwrap();
+        let mut selected = source.measure(&engine, 160.0, 16.0, 16.0).unwrap();
+        assert_eq!(*calls.lock().unwrap(), vec![80.0, 160.0]);
+        assert_eq!((first.advance(), duplicate.advance()), (40.0, 40.0));
+        assert_eq!((selected.advance(), selected.height(), selected.ascent(), selected.descent()),
+            (80.0, 17.0, 17.0, 0.0));
+        assert_eq!((live.component_width, live.component_height), (0.0, 0.0));
+        assert_eq!(live.layout.border_rect.w, 0.0, "private measurements cannot publish geometry");
+
+        // Runtime/paint/scroll state remains live-owned and is not a geometry
+        // witness. A selected buffer must move rather than be deep-cloned.
+        live.media_current_time = 42.0;
+        live.layout.scroll_left = 3.0;
+        live.layout.scroll_top = 5.0;
+        live.layout.paint_dirty = true;
+        let buffer = {
+            let mut variants = source.variants.borrow_mut();
+            let geometry = variants[selected.index].geometry.as_mut().unwrap();
+            geometry.layout.box_fragments.push(Rect::new(0.0, 0.0, 80.0, 17.0));
+            geometry.layout.box_fragments.as_ptr()
+        };
+        source.validate(&live, &selected).unwrap();
+        assert!(!source.commit(&mut live, &mut selected).unwrap());
+        assert_eq!((live.component_width, live.component_height), (80.0, 17.0));
+        assert_eq!(live.layout.box_fragments.as_ptr(), buffer);
+        assert_eq!((live.layout.scroll_left, live.layout.scroll_top), (3.0, 5.0));
+        assert!(live.layout.paint_dirty);
+        assert_eq!(live.media_current_time, 42.0);
+        assert!(Arc::ptr_eq(live.image_data.as_ref().unwrap(), &pixels));
+        assert!(source.variants.borrow()[selected.index].geometry.is_none());
+        assert_eq!(source.commit(&mut live, &mut selected), Err(InlineVariantRejection::AlreadyCommitted));
+    }
+
+    #[test]
+    fn inline_variant_rejects_changed_source_resources_and_wrong_handles_before_publication() {
+        let engine = LayoutEngine::new();
+        let mut live = source();
+        live.image_data = Some(Arc::new(vec![1, 2, 3, 4]));
+        let mut source = InlineVariantSource::capture(&engine, &live).unwrap();
+        let mut selected = source.measure(&engine, 80.0, 16.0, 16.0).unwrap();
+        assert_eq!((selected.advance(), selected.height()), (80.0, 20.0));
+        let before = format!("{:?}", live.layout);
+        live.children[0].text = "changed".into();
+        assert_eq!(source.commit(&mut live, &mut selected), Err(InlineVariantRejection::SourceChanged));
+        assert_eq!(format!("{:?}", live.layout), before);
+        assert!(source.variants.borrow()[selected.index].geometry.is_some());
+        live.children[0].text.clear();
+        live.image_data = Some(Arc::new(vec![5, 6, 7, 8]));
+        assert_eq!(source.validate(&live, &selected), Err(InlineVariantRejection::ResourcesChanged));
+        live.image_data = source.source.image_data.clone();
+        source.validate(&live, &selected).unwrap();
+        let other = InlineVariantSource::capture(&engine, &live).unwrap();
+        assert_eq!(other.validate(&live, &selected), Err(InlineVariantRejection::WrongSource));
+        let pos = engine.pos_cb.get();
+        engine.pos_cb.set(Rect::new(5.0, 6.0, 90.0, 100.0));
+        assert_eq!(source.validate(&live, &selected), Err(InlineVariantRejection::ContextChanged));
+        engine.pos_cb.set(pos);
+        source.validate(&live, &selected).unwrap();
+    }
+
+    #[test]
+    fn inline_variant_fresh_widths_do_not_reuse_previous_geometry() {
+        let engine = LayoutEngine::new();
+        let mut live = source();
+        let mut source = InlineVariantSource::capture(&engine, &live).unwrap();
+        let first = source.measure(&engine, 80.0, 16.0, 16.0).unwrap();
+        let wide = source.measure(&engine, 160.0, 16.0, 16.0).unwrap();
+        let mut repeated = source.measure(&engine, 80.0, 16.0, 16.0).unwrap();
+        assert_eq!((first.advance(), wide.advance(), repeated.advance()), (80.0, 160.0, 80.0));
+        assert_eq!(source.variants.borrow().len(), 2);
+        assert_eq!(source.measure(&engine, f32::NAN, 16.0, 16.0).unwrap_err(),
+            InlineVariantRejection::InvalidConstraints);
+        assert_eq!(source.measure(&engine, 40.0, 20.0, 16.0).unwrap_err(),
+            InlineVariantRejection::ContextChanged);
+        source.commit(&mut live, &mut repeated).unwrap();
+        assert_eq!(live.layout.border_rect.w, 80.0);
+        assert_eq!(live.children[0].layout.border_rect.w, 80.0);
+    }
+
+    #[test]
+    fn inline_variant_preparation_does_not_publish_to_owner_observer() {
+        let engine = LayoutEngine::new();
+        let live = source();
+        let (sender, receiver) = mpsc::sync_channel(1);
+        let mut observer = VisibleGeometryObserver::new(&live, Rect::new(0.0, 0.0, 200.0, 100.0),
+            1, sender, None).unwrap();
+        observer.enter(&live, 0.0, 0.0, 200.0);
+        *engine.visible_geometry_observer.borrow_mut() = Some(observer);
+        let mut source = InlineVariantSource::capture(&engine, &live).unwrap();
+        source.measure(&engine, 80.0, 16.0, 16.0).unwrap();
+        let observer = engine.visible_geometry_observer.borrow();
+        assert_eq!(observer.as_ref().unwrap().stack.len(), 1);
+        assert!(!observer.as_ref().unwrap().emitted);
+        assert!(matches!(receiver.try_recv(), Err(mpsc::TryRecvError::Empty)));
+        assert!(!engine.intrinsic_measurement_memo.is_active());
+        assert_eq!(live.layout.border_rect.w, 0.0);
+    }
+
+    #[test]
+    fn inline_variant_scope_excludes_mutable_clone_from_intrinsic_admission() {
+        use super::super::intrinsic_measurement::{IntrinsicKey, IntrinsicKind};
+        let engine = LayoutEngine::new();
+        let original = source();
+        let mut candidate = original.clone();
+        let pos = Rect::new(3.0, 4.0, 200.0, 100.0);
+        engine.pos_cb.set(pos);
+        engine.fixed_cb.set(pos);
+        engine.layout_depth.set(2);
+        {
+            let _scope = InlineVariantLayoutGuard::new(&engine, &original);
+            let key = IntrinsicKey::new(&engine, &candidate, 16.0, 16.0, true, None,
+                super::super::IntrinsicHeightBasis::default());
+            engine.intrinsic_measurement_memo.insert_scalar(key, IntrinsicKind::Maximum, 777.0);
+            assert!(engine.intrinsic_measurement_memo.get_scalar(key, IntrinsicKind::Maximum).is_none());
+            engine.layout_box(&mut candidate, &super::super::Constraints::new(80.0, 0.0, 0.0, 16.0, 16.0));
+            engine.pos_cb.set(Rect::default());
+            engine.fixed_cb.set(Rect::default());
+            engine.layout_depth.set(99);
+        }
+        assert_eq!(engine.pos_cb.get(), pos);
+        assert_eq!(engine.fixed_cb.get(), pos);
+        assert_eq!(engine.layout_depth.get(), 2);
+        assert!(!engine.intrinsic_measurement_memo.is_active());
+        assert_eq!(candidate.layout.border_rect.w, 80.0);
+    }
+
+    #[test]
+    fn inline_variant_font_resource_change_invalidates_cached_measurement() {
+        let mut fonts = super::super::inline_layout::cache_test_font_system(false);
+        let mut engine = LayoutEngine::new();
+        engine.font_system = Some(&mut fonts);
+        let live = source();
+        let mut source = InlineVariantSource::capture(&engine, &live).unwrap();
+        let selected = source.measure(&engine, 80.0, 16.0, 16.0).unwrap();
+        let mut face = fonts.db().faces().next().unwrap().clone();
+        face.id = cosmic_text::fontdb::ID::dummy();
+        fonts.db_mut().push_face_info(face);
+        assert_eq!(source.validate(&live, &selected), Err(InlineVariantRejection::ResourcesChanged));
+        assert_eq!(source.measure(&engine, 80.0, 16.0, 16.0).unwrap_err(),
+            InlineVariantRejection::ResourcesChanged);
+    }
+
+    #[test]
+    fn inline_variant_invalid_component_result_is_cached_without_repeated_callbacks() {
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let record = calls.clone();
+        let mut engine = LayoutEngine::new();
+        engine.component_registry.register("variant-probe", Arc::new(move |_, width| {
+            record.fetch_add(1, Ordering::Relaxed);
+            (width, f32::NAN)
+        }), Arc::new(|_, _, _, _, _, _, _| {}));
+        let live = WebCore::new("variant-probe");
+        let mut source = InlineVariantSource::capture(&engine, &live).unwrap();
+        for _ in 0..2 {
+            assert_eq!(source.measure(&engine, 80.0, 16.0, 16.0).unwrap_err(),
+                InlineVariantRejection::InvalidGeometry);
+        }
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+        assert!(source.variants.borrow().is_empty());
+        assert_eq!(live.component_height, 0.0);
+    }
+
+    #[test]
+    fn inline_variant_depth_rejection_is_explicit_and_does_not_change_live_source() {
+        let engine = LayoutEngine::new();
+        let mut live = WebCore::new("span");
+        for _ in 0..256 {
+            let mut parent = WebCore::new("span");
+            parent.children.push(live);
+            live = parent;
+        }
+        assert!(matches!(InlineVariantSource::capture(&engine, &live),
+            Err(InlineVariantRejection::UnsupportedTree)));
+        assert_eq!(live.children.len(), 1);
+        assert_eq!(live.layout.border_rect.w, 0.0);
+    }
+
+    #[cfg(panic = "unwind")]
+    #[test]
+    fn inline_variant_callback_cancellation_never_caches_or_publishes_candidate() {
+        let cancellation = Arc::new(GeometryCancellation::default());
+        let cancel = cancellation.clone();
+        let mut engine = LayoutEngine::new();
+        engine.geometry_cancellation = Some(cancellation);
+        engine.component_registry.register("variant-probe", Arc::new(move |_, width| {
+            cancel.cancel();
+            (width, 17.0)
+        }), Arc::new(|_, _, _, _, _, _, _| {}));
+        let live = WebCore::new("variant-probe");
+        let before = engine.pos_cb.get();
+        let mut source = InlineVariantSource::capture(&engine, &live).unwrap();
+        assert!(!run_geometry_task(|| { let _ = source.measure(&engine, 80.0, 16.0, 16.0); }));
+        assert!(source.variants.borrow().is_empty());
+        assert_eq!(live.layout.border_rect.w, 0.0);
+        assert_eq!(engine.pos_cb.get(), before);
+    }
+}
+
 fn supported_tree(node: &WebCore, engine: &LayoutEngine, depth: usize,
     admitted: &mut impl FnMut(&WebCore)) -> bool {
     #[cfg(test)]
     PREPARATION_TREE_VISITS.with(|count| count.set(count.get() + 1));
     depth < 256 && node.shadow_root.is_none() && !node.cascade_dirty
+        && !crate::svg::animation::has_svg_class_timeline(node)
         && !crate::types::is_projected_slot_subtree(node)
         && !engine.component_registry.map.contains_key(&node.tag)
         && engine.component_registry.get_component(&node.tag).is_none()
@@ -1066,7 +1985,7 @@ impl GeometryPreparation {
         let mut inert = true;
         visit(&doc.root, &mut |node| {
             inert &= !matches!(node.tag.as_str(), "video" | "audio")
-                && !node.content_image.as_ref().and_then(|image| image.svg_document.as_ref())
+                && !node.content_image.as_ref().and_then(|image| image.svg_document.as_deref())
                     .is_some_and(|svg| crate::svg::animation::document_has_svg_animations(svg));
         });
         inert
@@ -1126,6 +2045,9 @@ impl GeometryPreparation {
         self.visible_receiver.is_some()
     }
 
+    /// Fonts installed into the owner environment while this job was staged.
+    pub(crate) fn installed_fonts(&self) -> bool { self.installed_fonts }
+
     /// Call only after the owner has validated and installed a full cascade.
     /// Admission precedes staging; rejection leaves the synchronous path intact.
     /// A successful start performs no owner geometry and does not invent a generation.
@@ -1157,9 +2079,11 @@ impl GeometryPreparation {
             return None;
         }
         let restore = engine.stage_initial_geometry(doc, width, height);
+        let installed_fonts = engine.install_delivered_fonts_before_geometry(doc);
         let mut job = Self::start_mode(doc, engine, width, height, wake, visible, true, true)
             .expect("admitted geometry task retains its synchronous spawn fallback");
         job.animation_restore = restore;
+        job.installed_fonts = installed_fonts;
         Some(job)
     }
 
@@ -1193,10 +2117,29 @@ impl GeometryPreparation {
         engine: &LayoutEngine, width: f32, height: f32,
         settlement: bool, admitted: &mut impl FnMut(&WebCore),
     ) -> Result<(), InitialGeometryRejection> {
+        Self::eligibility_with_history(doc, history, identities, engine, width, height,
+            settlement, false, admitted)
+    }
+
+    /// Admission for a joint cascade+geometry publication, whose sync starts
+    /// paint-only transitions after installing the geometry.
+    fn joint_eligibility_with_history(
+        doc: &Document, history: &Document, identities: Option<&std::collections::HashMap<u32, u32>>,
+        engine: &LayoutEngine, width: f32, height: f32, settlement: bool,
+    ) -> Result<(), InitialGeometryRejection> {
+        Self::eligibility_with_history(doc, history, identities, engine, width, height,
+            settlement, true, &mut |_| {})
+    }
+
+    fn eligibility_with_history(
+        doc: &Document, history: &Document, identities: Option<&std::collections::HashMap<u32, u32>>,
+        engine: &LayoutEngine, width: f32, height: f32,
+        settlement: bool, joint_starts: bool, admitted: &mut impl FnMut(&WebCore),
+    ) -> Result<(), InitialGeometryRejection> {
         use InitialGeometryRejectionReason as Reason;
         fn tree(node: &WebCore, doc: &Document, history: &Document,
             identities: Option<&std::collections::HashMap<u32, u32>>,
-            engine: &LayoutEngine, depth: usize, ancestor_hidden: bool,
+            engine: &LayoutEngine, depth: usize, ancestor_hidden: bool, joint_starts: bool,
             admitted: &mut impl FnMut(&WebCore))
             -> Result<(), InitialGeometryRejection>
         {
@@ -1204,7 +2147,7 @@ impl GeometryPreparation {
             INITIAL_ELIGIBILITY_VISITS.with(|count| count.set(count.get() + 1));
             #[cfg(test)]
             PREPARATION_TREE_VISITS.with(|count| count.set(count.get() + 1));
-            let animation_hidden = ancestor_hidden || node.style.display == Display::None;
+            let animation_hidden = ancestor_hidden || node.style.box_.display == Display::None;
             let history_id = identities.and_then(|ids| ids.get(&node.node_id)).copied().unwrap_or(node.node_id);
             let reason = if depth >= 256 { Some(Reason::DepthLimit) }
                 else if node.shadow_root.is_some() { Some(Reason::ShadowRoot) }
@@ -1213,25 +2156,34 @@ impl GeometryPreparation {
                     || engine.component_registry.get_component(&node.tag).is_some() { Some(Reason::Component) }
                 // Canonical CSS animation collection prunes display:none
                 // subtrees, but structural admission must still visit them.
+                // The tree-scoped lookup every animation uses (css-scoping-1
+                // §3.5); a host rejects above, so this only meets the document.
                 else if !animation_hidden && node.style.rare().animations.iter().any(|animation|
-                    !animation.name.is_empty() && doc.stylesheet.keyframes.contains_key(&animation.name))
+                    !animation.name.is_empty() && crate::css::tree_scope::Keyframes::new(&doc.stylesheet.keyframes, &doc.root)
+                        .get(crate::css::tree_scope::of(&node.style, crate::css::tree_scope::ANIMATION_NAME), &animation.name).is_some())
                     { Some(Reason::AnimationDeclaration) }
                 // First-style sync records values but cannot start a transition.
                 // Retained identical Arcs are skipped by canonical sync. Changed
                 // historical targets require continuation unless every timing
-                // is inert or their canonical target values are unchanged. Unlike CSS
-                // animations, transition collection does not prune hidden nodes.
-                else if !(node.style.rare().transitions.is_empty()
+                // is inert or no selected property would start a transition;
+                // publication's sync then only refreshes the history. A joint
+                // publication admits every start: its private document lays
+                // out the starts' first sample, which publication's sync
+                // reproduces. Transition collection also prunes hidden
+                // nodes, dropping their history (so they are admitted next
+                // time); a node hidden since the last sync still rejects here.
+                else if !joint_starts && !(node.style.rare().transitions.is_empty()
                     || (!history.prev_styles.contains_key(&history_id)
                         && !history.transition_style_refs.contains_key(&history_id))
                     || history.transition_style_refs.get(&history_id)
-                        .is_some_and(|style| Arc::ptr_eq(style, &node.style))
+                        .is_some_and(|style| Arc::ptr_eq(style, &node.style)
+                            && !crate::types::animation_runtime::transition_style_reads_viewport(style))
                     || node.style.rare().transitions.iter().all(|transition|
                         transition.duration_ms.max(0.0) + transition.delay_ms <= 0.0)
-                    || crate::types::animation_runtime::transition_target_matches_history(
+                    || crate::types::animation_runtime::transition_target_starts_nothing(
                         node, doc, history, history_id)) { Some(Reason::TransitionTarget) }
                 else if node.has_svg_background_animations()
-                    || node.svg_document.as_ref().is_some_and(|svg|
+                    || node.svg_document.as_deref().is_some_and(|svg|
                     crate::svg::animation::document_has_svg_animations(svg)) { Some(Reason::SvgAnimation) }
                 else { None };
             if let Some(reason) = reason {
@@ -1239,7 +2191,8 @@ impl GeometryPreparation {
             }
             admitted(node);
             for child in &node.children {
-                tree(child, doc, history, identities, engine, depth + 1, animation_hidden, admitted)?;
+                tree(child, doc, history, identities, engine, depth + 1, animation_hidden,
+                    joint_starts, admitted)?;
             }
             Ok(())
         }
@@ -1248,6 +2201,10 @@ impl GeometryPreparation {
             else if !engine.scale.is_finite() || engine.scale <= 0.0 { Some(Reason::InvalidScale) }
             else if doc.viewport_w != width || doc.viewport_h != height { Some(Reason::ViewportMismatch) }
             else if doc.stylesheet.device_pixel_ratio() != doc.device_pixel_ratio { Some(Reason::DevicePixelRatioMismatch) }
+            // Private geometry documents discard live transition state.
+            // The owner settles container rules that consume the active root.
+            else if settlement && history.active_view_transition_root_id() != 0
+                { Some(Reason::ViewTransitionContainerSettlement) }
             else if history.has_active_animations() { Some(Reason::ActiveAnimationState) }
             else if !history.finished_animations.is_empty() { Some(Reason::FinishedAnimations) }
             else if !history.animation_overrides.is_empty() { Some(Reason::AnimationOverrides) }
@@ -1258,14 +2215,12 @@ impl GeometryPreparation {
         if let Some(reason) = reason {
             return Err(InitialGeometryRejection { reason, node_id: None, rule_index: None });
         }
-        if let Some(index) = doc.stylesheet.rules.iter().position(|rule|
-            !rule.container_condition.is_empty() || !rule.nested_container_conditions.is_empty())
-        {
-            if !settlement { return Err(InitialGeometryRejection {
-                reason: Reason::ContainerRules, node_id: None, rule_index: Some(index),
-            }); }
+        if !settlement && has_container_rules(doc) {
+            return Err(InitialGeometryRejection { reason: Reason::ContainerRules, node_id: None,
+                rule_index: doc.stylesheet.rules.iter().position(|rule|
+                    !rule.container_condition.is_empty() || !rule.nested_container_conditions.is_empty()) });
         }
-        tree(&doc.root, doc, history, identities, engine, 0, false, admitted)
+        tree(&doc.root, doc, history, identities, engine, 0, false, joint_starts, admitted)
     }
 
     /// Revalidate immediately before recording/replaying an admitted checkpoint.
@@ -1276,21 +2231,47 @@ impl GeometryPreparation {
         &self, live: &Document, engine: &LayoutEngine,
         snapshot: &VisibleGeometrySnapshot, width: f32, height: f32,
     ) -> Result<(), VisiblePrefixRejection> {
+        self.validate_visible_checkpoint_in_context(live, engine, snapshot, width, height,
+            Inputs::engine_state(engine), crate::types::Rect::new(live.scroll_x, live.scroll_y, width, height))
+    }
+
+    fn validate_visible_checkpoint_in_context(
+        &self, source: &Document, engine: &LayoutEngine, snapshot: &VisibleGeometrySnapshot,
+        width: f32, height: f32, engine_state: [u32; 5], band: crate::types::Rect,
+    ) -> Result<(), VisiblePrefixRejection> {
         use VisiblePrefixRejection as Reject;
         if self.finished { return Err(Reject::Finished); }
         if !self.visible_prefix_admitted { return Err(Reject::NotAdmitted); }
-        self.validate_visible_inputs(live, engine, snapshot, width, height)
+        self.validate_visible_inputs_in_context(source, engine, snapshot, width, height, engine_state, band)
     }
 
     fn validate_visible_inputs(
         &self, live: &Document, engine: &LayoutEngine,
         snapshot: &VisibleGeometrySnapshot, width: f32, height: f32,
     ) -> Result<(), VisiblePrefixRejection> {
-        if !self.inputs.matches(live, engine, width, height)
+        self.validate_visible_inputs_in_context(live, engine, snapshot, width, height,
+            Inputs::engine_state(engine), crate::types::Rect::new(live.scroll_x, live.scroll_y, width, height))
+    }
+
+    fn validate_visible_inputs_in_context(
+        &self, source: &Document, engine: &LayoutEngine, snapshot: &VisibleGeometrySnapshot,
+        width: f32, height: f32, engine_state: [u32; 5], band: crate::types::Rect,
+    ) -> Result<(), VisiblePrefixRejection> {
+        if self.inputs.mismatch_with_engine_state(source, engine, width, height, engine_state).is_some()
             || snapshot.input_generation != self.inputs.generation
-            || snapshot.visible_band != crate::types::Rect::new(live.scroll_x, live.scroll_y, width, height)
+            || snapshot.visible_band != band
         { return Err(VisiblePrefixRejection::Stale); }
-        validate_scaffold_snapshot(&live.root, snapshot)
+        validate_scaffold_snapshot(&source.root, snapshot)
+    }
+
+    fn take_visible_snapshot(&self) -> Result<Option<VisibleGeometrySnapshot>, VisiblePrefixRejection> {
+        if self.finished { return Err(VisiblePrefixRejection::Finished); }
+        if self.visible_prefix_admitted { return Ok(None); }
+        let Some(receiver) = &self.visible_receiver else { return Ok(None); };
+        match receiver.try_recv() {
+            Ok(snapshot) => Ok(Some(snapshot)),
+            Err(mpsc::TryRecvError::Empty | mpsc::TryRecvError::Disconnected) => Ok(None),
+        }
     }
 
     /// Drain the independent checkpoint channel without consuming the full
@@ -1298,14 +2279,7 @@ impl GeometryPreparation {
     pub(crate) fn poll_visible(
         &mut self, live: &Document, engine: &LayoutEngine, width: f32, height: f32,
     ) -> Result<Option<VisibleGeometrySnapshot>, VisiblePrefixRejection> {
-        use VisiblePrefixRejection as Reject;
-        if self.finished { return Err(Reject::Finished); }
-        if self.visible_prefix_admitted { return Ok(None); }
-        let Some(receiver) = &self.visible_receiver else { return Ok(None); };
-        let snapshot = match receiver.try_recv() {
-            Ok(snapshot) => snapshot,
-            Err(mpsc::TryRecvError::Empty | mpsc::TryRecvError::Disconnected) => return Ok(None),
-        };
+        let Some(snapshot) = self.take_visible_snapshot()? else { return Ok(None); };
         self.validate_visible_inputs(live, engine, &snapshot, width, height)?;
         self.visible_prefix_admitted = true;
         Ok(Some(snapshot))
@@ -1328,9 +2302,7 @@ impl GeometryPreparation {
             && !crate::css::has_container_style_queries(&doc.stylesheet)
             && !doc.stylesheet.media_outcomes_changed(
                 (engine.last_cascade_vw, engine.last_cascade_vh), (width, height))
-            && doc.stylesheet.rules.iter().all(|rule| {
-                rule.container_condition.is_empty() && rule.nested_container_conditions.is_empty()
-            })
+            && !crate::css::doc_has_container_rules(doc)
             && supported_tree(&doc.root, engine, 0, admitted)
     }
 
@@ -1374,7 +2346,7 @@ impl GeometryPreparation {
         // Fingerprint the resulting resources, not the environment before resolution.
         let css_faces = css_face_environment(engine).map(Arc::new);
         let inputs = Inputs {
-            initial, settlement, resize_source: None, nodes, width, height,
+            initial, joint_transition_starts: false, settlement, resize_source: None, nodes, width, height,
             viewport: [doc.viewport_w, doc.viewport_h, doc.device_pixel_ratio].map(f32::to_bits),
             engine: [engine.root_font_px, engine.scale, engine.last_cascade_vw, engine.last_cascade_vh,
                 engine.last_geometry_viewport_h].map(f32::to_bits),
@@ -1395,7 +2367,7 @@ impl GeometryPreparation {
         let mut working = doc.clone_for_geometry();
         let settlement = inputs.settlement.as_ref().map(|source| source.sheet.clone());
         if let Some(sheet) = &settlement { working.stylesheet = sheet.as_ref().clone(); }
-        let root_font = match doc.root.style.font_size {
+        let root_font = match doc.root.style.font.font_size {
             crate::types::CssLength::Px(value) if value >= 0.0 => value,
             _ => engine.root_font_px,
         };
@@ -1475,7 +2447,7 @@ impl GeometryPreparation {
             worker.last_geometry_viewport_h = previous_height;
             worker.initial_layout_done = initial_layout_done;
             worker.cached_has_container_q = settlement.is_some();
-            worker.progressive_cutoff = 0.0;
+            worker.progressive_cutoff.set(0.0);
             worker.font_system = fonts.as_mut().map(|fonts| fonts as *mut _);
             if let Some(visible_sender) = visible_sender {
                 *worker.visible_geometry_observer.borrow_mut() = VisibleGeometryObserver::new(
@@ -1491,7 +2463,9 @@ impl GeometryPreparation {
             if inline_work_observer.is_some() {
                 let _ = super::inline_layout::take_inline_shape_work_for_test();
             }
+            if settlement.is_some() { worker.arm_container_resolution(&mut working, root_font, initial, &mut Vec::new()); }
             worker.layout_geometry_with_rule_count(&mut working, width, root_font, rule_count);
+            worker.settle_content_visibility(&mut working, width, root_font, rule_count);
             #[cfg(test)]
             if let Some(observer) = &inline_work_observer {
                 let [shapes, hits, scans] = super::inline_layout::take_inline_shape_work_for_test();
@@ -1516,6 +2490,7 @@ impl GeometryPreparation {
         })));
         let worker_task = task.clone();
         let spawned = std::thread::Builder::new().name("webcore-geometry".into()).spawn(move || {
+            crate::scheduling::mark_user_waiting_thread();
             let task = worker_task.lock().unwrap().take().expect("geometry task runs once");
             run_geometry_task(task);
         });
@@ -1529,7 +2504,7 @@ impl GeometryPreparation {
         Some(Self { cancellation, animation_restore: Vec::new(), initial_stage_pending: initial,
             prepared_resize: None,
             inputs, receiver, visible_receiver,
-            finished: false, visible_prefix_admitted: false, running,
+            finished: false, visible_prefix_admitted: false, running, installed_fonts: false,
             #[cfg(test)]
             geometry_passes })
     }
@@ -1555,8 +2530,8 @@ impl GeometryPreparation {
             return Err(Reject::Mapping);
         }
         if !finite_geometry(root) || root.layout.layout_dirty || root.layout.intrinsic_dirty
-            || root.layout.content_rect.w != fixed_extent(&root.style.width).unwrap()
-            || root.layout.content_rect.h != fixed_extent(&root.style.height).unwrap()
+            || root.layout.content_rect.w != fixed_extent(&root.style.box_.width).unwrap()
+            || root.layout.content_rect.h != fixed_extent(&root.style.box_.height).unwrap()
             || !root.children[..end_child].iter().all(completed_prefix_subtree)
         { return Err(Reject::Incomplete); }
         if !live.root.children[end_child..].iter().zip(&root.children[end_child..])
@@ -1634,6 +2609,10 @@ impl GeometryPreparation {
         }
         let scroll_anchor = super::scroll_anchor::ViewportAnchor::capture(doc, width, height);
         let element_anchors = super::scroll_anchor::ElementAnchors::capture(doc);
+        if self.inputs.settlement.is_some() {
+            engine.arm_container_resolution(doc, engine.root_font_px, self.inputs.initial,
+                &mut self.animation_restore);
+        }
         engine.layout_geometry(doc, width, engine.root_font_px);
         if self.inputs.settlement.is_some() {
             engine.settle_container_geometry(doc, width, engine.root_font_px, &mut self.animation_restore,
@@ -1727,6 +2706,10 @@ impl GeometryPreparation {
         crate::css::restore_animation_overrides(&mut doc.root,
             std::mem::take(&mut self.animation_restore));
         self.initial_stage_pending = false;
+        // The worker settled content-visibility on its copy; only the tree came
+        // back, so register the live auto boxes and queue their events here.
+        // A toggle (normally none) leaves dirty boxes for the next update.
+        doc.determine_content_visibility_relevance();
         engine.complete_geometry(doc, scroll_anchor, element_anchors);
         // Topology and node addresses did not change: the live index stays valid.
         PreparationPoll::Applied
@@ -1746,7 +2729,7 @@ impl JointStage {
         Self {
             floats: [engine.viewport_w, engine.viewport_h, engine.root_font_px, engine.scale,
                 engine.last_cascade_vw, engine.last_cascade_vh, engine.last_geometry_viewport_h,
-                engine.progressive_cutoff].map(f32::to_bits),
+                engine.progressive_cutoff.get()].map(f32::to_bits),
             flags: [engine.cached_has_container_q,
                 engine.last_layout_was_hover_noop, engine.initial_layout_done],
         }
@@ -1761,16 +2744,18 @@ impl JointStage {
         engine.last_cascade_vw = cascade;
         engine.last_cascade_vh = cascade_height;
         engine.last_geometry_viewport_h = geometry;
-        engine.progressive_cutoff = cutoff;
+        engine.progressive_cutoff.set(cutoff);
         [engine.cached_has_container_q,
             engine.last_layout_was_hover_noop, engine.initial_layout_done] = self.flags;
     }
 }
 
-/// Geometry runs against unpublished CSS. No visible checkpoints are exposed:
-/// callers retain their previous presentation until the joint proof succeeds.
+/// Geometry runs against unpublished CSS. Subscribed owners may paint an
+/// authenticated immutable checkpoint without committing CSS or live geometry.
 pub(crate) struct JointGeometryPreparation {
     private: Document,
+    history: JointTransitionHistory,
+    sampled: Option<SampledTransitionStarts>,
     job: GeometryPreparation,
     live_nodes: Vec<NodeInput>,
     before: JointStage,
@@ -1780,32 +2765,200 @@ pub(crate) struct JointGeometryPreparation {
     ready_generation: Option<u64>,
 }
 
+/// The live transition history the joint cascade was admitted and sampled
+/// against. Admission accepts every start, so publication requires the live
+/// history unchanged: its sync then starts exactly the sampled transitions.
+struct JointTransitionHistory {
+    values: std::collections::HashMap<u32, std::collections::HashMap<String, String>>,
+    styles: std::collections::HashMap<u32, Arc<ComputedStyle>>,
+}
+
+impl JointTransitionHistory {
+    fn capture(doc: &Document) -> Self {
+        Self { values: doc.prev_styles.clone(), styles: doc.transition_style_refs.clone() }
+    }
+
+    fn matches(&self, doc: &Document) -> bool {
+        doc.prev_styles == self.values && doc.transition_style_refs.len() == self.styles.len()
+            && self.styles.iter().all(|(id, style)| doc.transition_style_refs.get(id)
+                .is_some_and(|live| Arc::ptr_eq(live, style)))
+    }
+}
+
+/// Transitions the joint cascade starts, laid out at their first sample. The
+/// private document carries the sampled values until publication restores
+/// its after-change styles.
+struct SampledTransitionStarts {
+    restore: crate::css::AnimationStyleRestore,
+    layout: std::collections::HashMap<u32, Vec<(String, String)>>,
+}
+
+impl SampledTransitionStarts {
+    /// Start `private`'s transitions against its own history and apply their
+    /// first sample, as the owner's runtime sampling does before geometry. The
+    /// private runtime and history are left as admission captured them.
+    fn sample(private: &mut Document, engine: &LayoutEngine, width: f32, height: f32) -> Option<Self> {
+        if !private.transition_states.is_empty() || !private.animation_overrides.is_empty() { return None; }
+        let history = (private.prev_styles.clone(), private.transition_style_refs.clone(),
+            private.animation_sample_time, std::mem::take(&mut private.animation_underlying_cache),
+            private.needs_animation_frame);
+        let now = std::time::Instant::now();
+        private.sync_transitions(now);
+        let sampled = (!private.transition_states.is_empty()).then(|| {
+            private.tick_animations(now);
+            let layout = crate::types::animation_runtime::layout_animation_values(
+                &private.animation_overrides, private);
+            let root_font_px = private.root_font_px();
+            let restore = crate::css::apply_animation_overrides_scoped_with_context(&mut private.root,
+                &private.animation_overrides, engine.font_system.map(|fonts| unsafe { &mut *fonts }),
+                [width, height], root_font_px);
+            Self { restore, layout }
+        });
+        private.transition_states.clear();
+        private.animation_overrides.clear();
+        (private.prev_styles, private.transition_style_refs, private.animation_sample_time,
+            private.animation_underlying_cache, private.needs_animation_frame) = history;
+        sampled
+    }
+}
+
 pub(crate) struct JointScrollAnchors {
     viewport: Option<super::scroll_anchor::ViewportAnchor>,
     elements: super::scroll_anchor::ElementAnchors,
 }
 
 impl JointGeometryPreparation {
-    pub(crate) fn start(live: &Document, mut private: Document, engine: &mut LayoutEngine,
+    pub(crate) fn start(live: &Document, private: Document, engine: &mut LayoutEngine,
         width: f32, height: f32, wake: Option<Arc<dyn Fn() + Send + Sync>>,
     ) -> Option<Self> {
-        GeometryPreparation::initial_eligibility_mode(&private, engine, width, height,
-            has_container_rules(&private), &mut |_| {}).ok()?;
+        Self::start_mode(live, private, engine, width, height, wake, false)
+    }
+
+    pub(crate) fn start_with_visible(live: &Document, private: Document, engine: &mut LayoutEngine,
+        width: f32, height: f32, wake: Option<Arc<dyn Fn() + Send + Sync>>,
+    ) -> Option<Self> {
+        Self::start_mode(live, private, engine, width, height, wake, true)
+    }
+
+    fn start_mode(live: &Document, mut private: Document, engine: &mut LayoutEngine,
+        width: f32, height: f32, wake: Option<Arc<dyn Fn() + Send + Sync>>, visible: bool,
+    ) -> Option<Self> {
+        if let Err(rejection) = GeometryPreparation::joint_eligibility_with_history(&private, &private,
+            None, engine, width, height, has_container_rules(&private))
+        {
+            if crate::profile::is_enabled() {
+                crate::profile::record_rejection("joint-geometry",
+                    format!("{:?}#{}", rejection.reason, rejection.node_id.unwrap_or(0)));
+            }
+            return None;
+        }
         let before = JointStage::capture(engine);
         let hover_changed = engine.stage_full_cascade_inputs(&mut private, width, height);
-        engine.prepare_geometry_fonts(&private, true, hover_changed, false);
+        engine.prepare_geometry_fonts(&mut private, true, hover_changed, false);
         let staged = JointStage::capture(engine);
+        let history = JointTransitionHistory::capture(&private);
+        let sampled = SampledTransitionStarts::sample(&mut private, engine, width, height);
         let source = SettlementSource::capture(&private);
-        let job = GeometryPreparation::start_mode(&private, engine, width, height, wake,
-            false, true, false);
+        let mut job = GeometryPreparation::start_mode(&private, engine, width, height, wake,
+            visible, true, false);
+        if let Some(job) = &mut job { job.inputs.joint_transition_starts = true; }
         before.install(engine);
         let mut live_nodes = Vec::new();
         visit(&live.root, &mut |node| live_nodes.push(NodeInput::new(node)));
-        Some(Self { private, job: job?, live_nodes, before, staged, ready: false,
+        Some(Self { private, history, sampled, job: job?, live_nodes, before, staged, ready: false,
             source, ready_generation: None })
     }
 
     pub(crate) fn running(&self) -> bool { self.job.running() }
+
+    pub(crate) fn identity(&self) -> GeometryJobIdentity { self.job.identity() }
+
+    pub(crate) fn matches_identity(&self, identity: &GeometryJobIdentity) -> bool {
+        self.job.matches_identity(identity)
+    }
+
+    pub(crate) fn produces_visible_checkpoints(&self) -> bool { self.job.produces_visible_checkpoints() }
+
+    pub(crate) fn checkpoint_finished(&self) -> bool {
+        self.job.finished || self.job.cancellation.cancelled.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn take_visible_snapshot(&self) -> Result<Option<VisibleGeometrySnapshot>, VisiblePrefixRejection> {
+        self.job.take_visible_snapshot()
+    }
+
+    fn visible_engine_state(&self) -> [u32; 5] {
+        let values = self.staged.floats;
+        [values[2], values[3], values[4], values[5], values[6]]
+    }
+
+    fn validate_visible_source(
+        &self, live: &Document, engine: &LayoutEngine, width: f32, height: f32,
+        identities: &std::collections::HashMap<u32, u32>,
+    ) -> Result<(), VisiblePrefixRejection> {
+        use VisiblePrefixRejection as Reject;
+        if self.job.finished { return Err(Reject::Finished); }
+        if self.job.inputs.settlement.is_some() { return Err(Reject::Dependencies); }
+        // Only the captured presentation values are projected. Registry/font
+        // reads remain current; never install staged state in the live engine.
+        if !self.live_matches(live, engine) || !self.source.matches(&self.private)
+            || self.staged.floats[3] != engine.scale.to_bits()
+        { return Err(Reject::Stale); }
+        if GeometryPreparation::initial_eligibility_with_history(&self.private, live,
+            Some(identities), engine, width, height, false, &mut |_| {}).is_err()
+        { return Err(Reject::Dependencies); }
+        Ok(())
+    }
+
+    fn validate_visible_live_pixels(
+        &self, live: &Document, snapshot: &VisibleGeometrySnapshot,
+        identities: &std::collections::HashMap<u32, u32>,
+    ) -> Result<(), VisiblePrefixRejection> {
+        use VisiblePrefixRejection as Reject;
+        let check = |node: &WebCore| -> Result<(), VisiblePrefixRejection> {
+            let id = identities.get(&node.node_id).ok_or(Reject::Mapping)?;
+            let current = live.get_node(*id).filter(|node| node.node_id == *id).ok_or(Reject::Mapping)?;
+            if !checkpoint_node_pixels_match(current, node) { return Err(Reject::Stale); }
+            Ok(())
+        };
+        fn completed(node: &WebCore, check: &impl Fn(&WebCore) -> Result<(), VisiblePrefixRejection>)
+            -> Result<(), VisiblePrefixRejection> {
+            if !anonymous(node) { check(node)?; }
+            for child in &node.children { completed(child, check)?; }
+            Ok(())
+        }
+        for scaffold in &snapshot.scaffolds {
+            check(node_at(&self.private.root, &scaffold.path).ok_or(Reject::Mapping)?)?;
+        }
+        for subtree in &snapshot.completed { completed(&subtree.node, &check)?; }
+        Ok(())
+    }
+
+    pub(crate) fn admit_visible_snapshot(
+        &mut self, live: &Document, engine: &LayoutEngine, snapshot: VisibleGeometrySnapshot,
+        width: f32, height: f32,
+        identities: &std::collections::HashMap<u32, u32>,
+    ) -> Result<VisibleGeometrySnapshot, VisiblePrefixRejection> {
+        self.validate_visible_source(live, engine, width, height, identities)?;
+        self.job.validate_visible_inputs_in_context(&self.private, engine, &snapshot, width, height,
+            self.visible_engine_state(), crate::types::Rect::new(live.scroll_x, live.scroll_y, width, height))?;
+        self.validate_visible_live_pixels(live, &snapshot, identities)?;
+        self.job.visible_prefix_admitted = true;
+        let mut snapshot = snapshot;
+        snapshot.scroll_height = snapshot.scroll_height.max(live.cached_scroll_height());
+        snapshot.scroll_width = snapshot.scroll_width.max(live.cached_scroll_width());
+        Ok(snapshot)
+    }
+
+    pub(crate) fn validate_visible_checkpoint(
+        &self, live: &Document, engine: &LayoutEngine, snapshot: &VisibleGeometrySnapshot,
+        width: f32, height: f32, identities: &std::collections::HashMap<u32, u32>,
+    ) -> Result<(), VisiblePrefixRejection> {
+        self.validate_visible_source(live, engine, width, height, identities)?;
+        self.job.validate_visible_checkpoint_in_context(&self.private, engine, snapshot, width, height,
+            self.visible_engine_state(), crate::types::Rect::new(live.scroll_x, live.scroll_y, width, height))?;
+        self.validate_visible_live_pixels(live, snapshot, identities)
+    }
 
     pub(crate) fn retire(&mut self) { self.job.retire(); self.ready = false; }
 
@@ -1859,12 +3012,12 @@ impl JointGeometryPreparation {
         identities: &std::collections::HashMap<u32, u32>,
     ) -> bool {
         if !self.ready || self.ready_generation != Some(self.private.layout_generation)
-            || !self.source.matches(&self.private)
+            || !self.source.matches(&self.private) || !self.history.matches(live)
             || [self.private.viewport_w, self.private.viewport_h, self.private.device_pixel_ratio]
                 .map(f32::to_bits) != self.job.inputs.viewport
-            || GeometryPreparation::initial_eligibility_with_history(&self.private, live,
+            || GeometryPreparation::joint_eligibility_with_history(&self.private, live,
                 Some(identities), engine, self.job.inputs.width, self.job.inputs.height,
-                has_container_rules(&self.private), &mut |_| {}).is_err() { return false; }
+                has_container_rules(&self.private)).is_err() { return false; }
         true
     }
 
@@ -1879,7 +3032,10 @@ impl JointGeometryPreparation {
         width: f32, height: f32, anchors: JointScrollAnchors,
         publish_fields: fn(&mut WebCore, WebCore),
     ) {
-        let private = self.private;
+        let mut private = self.private;
+        if let Some(sampled) = &self.sampled {
+            crate::css::restore_animation_overrides(&mut private.root, sampled.restore.clone());
+        }
         publish_fields(&mut live.root, private.root);
         live.stylesheet = private.stylesheet;
         live.layout_generation = private.layout_generation;
@@ -1889,11 +3045,21 @@ impl JointGeometryPreparation {
         engine.geometry_root_font(live, engine.root_font_px);
         engine.complete_full_cascade_bookkeeping(live, width);
         LayoutEngine::take_style_changes(live);
-        // Final admission proved these synchronizations cannot start a runtime
-        // effect. Keep historical targets current without ticking live media.
+        // Final admission proved these synchronizations start no animation.
+        // Transitions start here from the same history the private document
+        // sampled; their first sample must equal the one the geometry used.
         let now = std::time::Instant::now();
         live.sync_animations(now);
         live.sync_transitions(now);
+        if let Some(sampled) = self.sampled {
+            live.tick_animations(now);
+            if crate::types::animation_runtime::layout_animation_values(&live.animation_overrides, live)
+                != sampled.layout
+            {
+                crate::profile::record_rejection("joint-transition-sample", "first sample differs");
+                crate::css::cascade::mark_resize_layout_subtree_dirty(&mut live.root);
+            }
+        }
         engine.complete_geometry(live, anchors.viewport, anchors.elements);
         live.rebuild_node_index();
     }
@@ -1923,8 +3089,8 @@ fn validate_scaffold_snapshot(live: &WebCore, snapshot: &VisibleGeometrySnapshot
             || scaffold.completed_children > source.children.len()
         { return Err(Reject::Mapping); }
         if !scaffold_style(source) { return Err(Reject::Dependencies); }
-        if level > 0 && !source.style.height.is_auto()
-            && !fixed_extent(&source.style.height).is_some_and(|height|
+        if level > 0 && !source.style.box_.height.is_auto()
+            && !fixed_extent(&source.style.box_.height).is_some_and(|height|
                 scaffold.content_y + height >= band.bottom())
         { return Err(Reject::Dependencies); }
         let tail_start = scaffold.completed_children + usize::from(level + 1 < snapshot.scaffolds.len());
@@ -1949,10 +3115,10 @@ fn validate_scaffold_snapshot(live: &WebCore, snapshot: &VisibleGeometrySnapshot
             let mut path = scaffold.path.clone();
             path.push(index);
             let source_child = &source.children[index];
-            if subtree.path != path || !checkpoint_source_mapping(source_child, &subtree.node, &mut seen) {
+            if subtree.path != path {
                 return Err(Reject::Mapping);
             }
-            if !checkpoint_pixels_match(source_child, &subtree.node) { return Err(Reject::Stale); }
+            checkpoint_source_and_pixels(source_child, &subtree.node, &mut seen)?;
             if !checkpoint_complete(&subtree.node) { return Err(Reject::Incomplete); }
             if !checkpoint_subtree_ids(&subtree.node, &mut std::collections::HashSet::new()) {
                 return Err(Reject::Mapping);
@@ -1977,6 +3143,11 @@ fn validate_scaffold_snapshot(live: &WebCore, snapshot: &VisibleGeometrySnapshot
 }
 
 impl Inputs {
+    fn engine_state(engine: &LayoutEngine) -> [u32; 5] {
+        [engine.root_font_px, engine.scale, engine.last_cascade_vw, engine.last_cascade_vh,
+            engine.last_geometry_viewport_h].map(f32::to_bits)
+    }
+
     fn shared_font_environments(&self) -> (
         Option<Arc<crate::fonts::CssFaceEnvironment>>,
         Arc<super::inline_layout::FontMetricEnvironment>,
@@ -1989,6 +3160,12 @@ impl Inputs {
     }
 
     fn mismatch(&self, doc: &Document, engine: &LayoutEngine, width: f32, height: f32) -> Option<crate::profile::Phase> {
+        self.mismatch_with_engine_state(doc, engine, width, height, Self::engine_state(engine))
+    }
+
+    fn mismatch_with_engine_state(&self, doc: &Document, engine: &LayoutEngine,
+        width: f32, height: f32, engine_state: [u32; 5],
+    ) -> Option<crate::profile::Phase> {
         use crate::profile::Phase::*;
         let mut index = 0;
         let mut matches = true;
@@ -2003,8 +3180,7 @@ impl Inputs {
         if [doc.viewport_w, doc.viewport_h, doc.device_pixel_ratio].map(f32::to_bits) != self.viewport {
             return Some(GeometryPrepareStaleViewport);
         }
-        if [engine.root_font_px, engine.scale, engine.last_cascade_vw, engine.last_cascade_vh,
-            engine.last_geometry_viewport_h].map(f32::to_bits) != self.engine {
+        if engine_state != self.engine {
             return Some(GeometryPrepareStaleEngine);
         }
         if self.settlement.as_ref().is_some_and(|source| !source.matches(doc)) {
@@ -2016,8 +3192,8 @@ impl Inputs {
         }
         if !(if self.initial {
                 !doc.style_dirty && !doc.hover_changed && !doc.native_state_dirty
-                    && GeometryPreparation::initial_eligibility_mode(doc, engine, width, height,
-                        self.settlement.is_some(), &mut admitted).is_ok()
+                    && GeometryPreparation::eligibility_with_history(doc, doc, None, engine, width, height,
+                        self.settlement.is_some(), self.joint_transition_starts, &mut admitted).is_ok()
             } else { GeometryPreparation::eligible_with(doc, engine, width, height, &mut admitted) }) {
             return Some(GeometryPrepareStaleEligibility);
         }
@@ -2075,6 +3251,7 @@ fn mapping_node_failure(live: &WebCore, prepared: &WebCore, settlement: bool) ->
     else if live.tag != prepared.tag { "tag" }
     else if live.text != prepared.text { "text" }
     else if live.attributes != prepared.attributes { "attributes" }
+    else if live.namespaces != prepared.namespaces { "namespaces" }
     else if prepared.shadow_root.is_some() { "shadow_root" }
     else if settlement && crate::types::is_projected_slot_subtree(prepared) { "projected_slot" }
     else if settlement { "settlement_state" }
@@ -2110,12 +3287,13 @@ fn report_geometry_unsupported_with(enabled: bool, doc: &Document, reason: &'sta
 fn mappable_node(live: &WebCore, prepared: &WebCore) -> bool {
     if live.node_id != prepared.node_id || live.tag != prepared.tag
         || live.text != prepared.text || live.attributes != prepared.attributes
+        || live.namespaces != prepared.namespaces
         || prepared.shadow_root.is_some()
     { return false; }
     if !Arc::ptr_eq(&live.style, &prepared.style) && live.style != prepared.style {
         let mut style = prepared.style.as_ref().clone();
-        style.display = live.style.display;
-        if style != *live.style || !matches!(prepared.style.display,
+        style.box_.display = live.style.box_.display;
+        if style != *live.style || !matches!(prepared.style.box_.display,
             Display::Block | Display::Flex | Display::Grid | Display::Table)
         { return false; }
     }
@@ -2304,6 +3482,7 @@ fn authored_mappable_allocating_trace<const TRACE: bool>(live: &WebCore, prepare
 fn settlement_mappable_node(live: &WebCore, prepared: &WebCore) -> bool {
     live.node_id == prepared.node_id && live.tag == prepared.tag
         && live.text == prepared.text && live.attributes == prepared.attributes
+        && live.namespaces == prepared.namespaces
         && prepared.shadow_root.is_none()
         && !crate::types::is_projected_slot_subtree(prepared)
         && SettlementNodeState::capture(live) == SettlementNodeState::capture(prepared)
@@ -2499,7 +3678,7 @@ pub(crate) mod tests {
                 1 => prepared.children[0].children[0].text.clear(),
                 2 => { prepared.children[0].children[0].attributes.insert("class", "changed"); },
                 3 => { prepared.children[0].children.pop(); },
-                4 => Arc::make_mut(&mut prepared.children[0].style).width = crate::types::CssLength::Px(99.0),
+                4 => Arc::make_mut(&mut prepared.children[0].style).box_.width = crate::types::CssLength::Px(99.0),
                 _ => {
                     let child = prepared.children[0].children.remove(0);
                     prepared.children.push(child);
@@ -2532,13 +3711,13 @@ pub(crate) mod tests {
     #[test]
     fn geometry_unsupported_mapping_style_exception_and_settlement_reason_unchanged() {
         let mut live = unsupported_mapping_fixture();
-        Arc::make_mut(&mut live.children[0].style).display = Display::InlineBlock;
+        Arc::make_mut(&mut live.children[0].style).box_.display = Display::InlineBlock;
         let mut prepared = live.clone();
-        Arc::make_mut(&mut prepared.children[0].style).display = Display::Block;
+        Arc::make_mut(&mut prepared.children[0].style).box_.display = Display::Block;
         let mut diagnostic = MappingDiagnostics::default();
         assert!(mapping_walk::<true, true>(&live, &prepared, mappable_node, None, &mut diagnostic));
         assert!(diagnostic.failure.is_none());
-        Arc::make_mut(&mut prepared.children[0].style).width = crate::types::CssLength::Px(99.0);
+        Arc::make_mut(&mut prepared.children[0].style).box_.width = crate::types::CssLength::Px(99.0);
         assert!(!mapping_walk::<true, true>(&live, &prepared, mappable_node, None, &mut diagnostic));
         assert_eq!(diagnostic.failure.unwrap().field, "style");
         let mut prepared = live.clone();
@@ -2621,7 +3800,7 @@ pub(crate) mod tests {
     fn initial_container_settlement_mapping_keeps_geometry_only_style_proof_strict() {
         let (live, _) = fixture();
         let mut prepared = live.clone_for_geometry();
-        Arc::make_mut(&mut prepared.root.style).width = crate::types::CssLength::Px(37.0);
+        Arc::make_mut(&mut prepared.root.style).box_.width = crate::types::CssLength::Px(37.0);
         assert!(!authored_mappable(&live.root, &prepared.root));
         assert!(authored_mappable_with(&live.root, &prepared.root, settlement_mappable_node));
         prepared.root.text.push_str("changed source");
@@ -2648,10 +3827,10 @@ pub(crate) mod tests {
     fn checkpoint_canvas_metadata_keeps_real_effects_and_link_targets_rejected() {
         let mut node = WebCore::new("html");
         let style = Arc::make_mut(&mut node.style);
-        style.display = Display::Block;
-        style.font_size = crate::types::CssLength::Px(16.0);
+        style.box_.display = Display::Block;
+        style.font.font_size = crate::types::CssLength::Px(16.0);
         style.relative_font_weight_base = Some(crate::types::FontWeight::Normal);
-        style.border_top_width = crate::types::CssLength::Px(3.0);
+        style.border.border_top_width = crate::types::CssLength::Px(3.0);
         style.visited_style = Some(Box::new(ComputedStyle::default()));
         style.rare_mut().background_image_count = 1;
         style.rare_mut().background_list_lengths = [1, 1, 1, 1, 1, 1, 1, 0];
@@ -2659,9 +3838,9 @@ pub(crate) mod tests {
         Arc::make_mut(&mut node.style).href = "https://example.test/".into();
         assert!(!checkpoint_style(&node));
         Arc::make_mut(&mut node.style).href.clear();
-        Arc::make_mut(&mut node.style).border_top_style = crate::types::BorderStyle::Solid;
+        Arc::make_mut(&mut node.style).border.border_top_style = crate::types::BorderStyle::Solid;
         assert!(!checkpoint_style(&node));
-        Arc::make_mut(&mut node.style).border_top_style = crate::types::BorderStyle::None;
+        Arc::make_mut(&mut node.style).border.border_top_style = crate::types::BorderStyle::None;
         Arc::make_mut(&mut node.style).rare_mut().background_image_count = 2;
         assert!(!checkpoint_style(&node));
     }
@@ -2673,7 +3852,14 @@ pub(crate) mod tests {
                 node.tag, node.node_id, node.used_display(), scaffold_style(node),
                 checkpoint_complete(node), completed_placement_closed(node), node.layout.margin_rect);
             if matches!(node.tag.as_str(), "html" | "body") && !scaffold_style(node) {
-                let _ = writeln!(trace, "rejected style: {:?}", node.style);
+                // Only the fields that differ from the initial style.
+                let actual = format!("{:?}", node.style);
+                let initial = format!("{:?}", crate::types::ComputedStyle::default());
+                let fields = |text: &str| text.split(", ").map(str::to_owned).collect::<Vec<_>>();
+                let initial = fields(&initial);
+                let differing: Vec<String> = fields(&actual).into_iter()
+                    .filter(|field| !initial.contains(field)).collect();
+                let _ = writeln!(trace, "rejected style, non-initial fields: {differing:?}");
             }
         });
         trace
@@ -2682,21 +3868,21 @@ pub(crate) mod tests {
     fn checkpoint_authored_zero_edges_are_admitted_but_nonzero_edges_are_not() {
         let mut node = WebCore::new("body");
         let style = Arc::make_mut(&mut node.style);
-        style.display = Display::Block;
-        style.font_size = crate::types::CssLength::Px(16.0);
+        style.box_.display = Display::Block;
+        style.font.font_size = crate::types::CssLength::Px(16.0);
         crate::css::apply_property(style, "margin", "0");
         crate::css::apply_property(style, "padding", "0px");
         assert!(checkpoint_style(&node));
-        Arc::make_mut(&mut node.style).margin_top = crate::types::CssLength::Px(1.0);
+        Arc::make_mut(&mut node.style).spacing.margin_top = crate::types::CssLength::Px(1.0);
         assert!(!checkpoint_style(&node));
-        Arc::make_mut(&mut node.style).margin_top = crate::types::CssLength::Zero;
-        Arc::make_mut(&mut node.style).padding_left = crate::types::CssLength::Px(1.0);
+        Arc::make_mut(&mut node.style).spacing.margin_top = crate::types::CssLength::Zero;
+        Arc::make_mut(&mut node.style).spacing.padding_left = crate::types::CssLength::Px(1.0);
         assert!(!checkpoint_style(&node));
     }
     #[test]
     fn checkpoint_hidden_subtree_requires_zero_finite_boxes_not_descendant_layout() {
         let mut hidden = WebCore::new("head");
-        Arc::make_mut(&mut hidden.style).display = Display::None;
+        Arc::make_mut(&mut hidden.style).box_.display = Display::None;
         let mut child = WebCore::new("style");
         child.text = "body { color: red }".into();
         child.layout.layout_dirty = true;
@@ -2710,7 +3896,7 @@ pub(crate) mod tests {
         hidden.layout.margin_rect.x = f32::NAN;
         assert!(!checkpoint_complete(&hidden));
         hidden.layout.margin_rect.x = 0.0;
-        Arc::make_mut(&mut hidden.style).display = Display::Block;
+        Arc::make_mut(&mut hidden.style).box_.display = Display::Block;
         assert!(!checkpoint_complete(&hidden), "visible descendants still need completion");
     }
     use super::*;
@@ -3070,9 +4256,9 @@ pub(crate) mod tests {
             let mut node = WebCore::new("div");
             node.node_id = id;
             let mut style = ComputedStyle::default();
-            style.display = Display::Block;
-            style.width = crate::types::CssLength::Px(100.0);
-            style.height = crate::types::CssLength::Px(height);
+            style.box_.display = Display::Block;
+            style.box_.width = crate::types::CssLength::Px(100.0);
+            style.box_.height = crate::types::CssLength::Px(height);
             node.style = Arc::new(style);
             node.cascade_dirty = false;
             node
@@ -3095,6 +4281,7 @@ pub(crate) mod tests {
         visit(&live.root, &mut |node| nodes.push(NodeInput::new(node)));
         let inputs = Inputs {
             initial: false,
+            joint_transition_starts: false,
             settlement: None,
             resize_source: None,
             nodes, width: 100.0, height: 50.0,
@@ -3113,6 +4300,7 @@ pub(crate) mod tests {
             initial_stage_pending: false,
             inputs, receiver, visible_receiver: Some(mpsc::channel().1), finished: false, visible_prefix_admitted: false,
             running: Arc::new(AtomicBool::new(false)),
+            installed_fonts: false,
             geometry_passes: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
         };
         let mut candidate = live.clone_for_geometry();
@@ -3166,10 +4354,10 @@ pub(crate) mod tests {
             let (live, engine, mut job, mut candidate, _) = visible_prefix_fixture();
             let style = Arc::make_mut(&mut candidate.root.style);
             match change {
-                0 => style.height = crate::types::CssLength::Auto,
-                1 => style.display = Display::Flex,
-                2 => style.margin_bottom = crate::types::CssLength::Px(-10.0),
-                _ => style.transform = "translateY(-100px)".into(),
+                0 => style.box_.height = crate::types::CssLength::Auto,
+                1 => style.box_.display = Display::Flex,
+                2 => style.spacing.margin_bottom = crate::types::CssLength::Px(-10.0),
+                _ => style.effects.transform = "translateY(-100px)".into(),
             }
             assert_eq!(job.validate_visible_prefix(&live, &engine, &candidate, 1),
                 Err(VisiblePrefixRejection::Dependencies));
@@ -3196,13 +4384,13 @@ pub(crate) mod tests {
     fn auto_scaffold_fixture() -> (Document, LayoutEngine) {
         let (mut live, engine, _, _, _) = visible_prefix_fixture();
         live.root.tag = "html".into();
-        Arc::make_mut(&mut live.root.style).width = crate::types::CssLength::Auto;
-        Arc::make_mut(&mut live.root.style).height = crate::types::CssLength::Auto;
+        Arc::make_mut(&mut live.root.style).box_.width = crate::types::CssLength::Auto;
+        Arc::make_mut(&mut live.root.style).box_.height = crate::types::CssLength::Auto;
         let mut body = WebCore::new("body");
         body.node_id = 5;
         body.cascade_dirty = false;
         let mut style = ComputedStyle::default();
-        style.display = Display::Block;
+        style.box_.display = Display::Block;
         body.style = Arc::new(style);
         body.children = std::mem::take(&mut live.root.children);
         live.root.children.push(body);
@@ -3230,42 +4418,42 @@ pub(crate) mod tests {
         let first = &mut live.root.children[0].children[0];
         first.tag = "p".into();
         let style = Arc::make_mut(&mut first.style);
-        style.display = display;
-        style.width = crate::types::CssLength::Auto;
+        style.box_.display = display;
+        style.box_.width = crate::types::CssLength::Auto;
         crate::css::apply_property(style, "padding", "4px");
         crate::css::apply_property(style, "border", "1px solid #237853");
         crate::css::apply_property(style, "background-color", "#e1f1e7");
-        style.font_family = "Rune Cache Fixture".into();
+        style.font.font_family = "Rune Cache Fixture".into();
         let mut text = WebCore::new(if display == Display::Block { "#text" } else { "div" });
         text.node_id = 6;
         text.cascade_dirty = false;
         text.text = "office ffi e\u{301} text".into();
         let style = Arc::make_mut(&mut text.style);
-        style.display = if display == Display::Block { Display::Inline } else { Display::Block };
+        style.box_.display = if display == Display::Block { Display::Inline } else { Display::Block };
         style.is_flex_or_grid_item = display != Display::Block;
-        style.font_family = "Rune Cache Fixture".into();
-        style.font_size = crate::types::CssLength::Px(13.0);
+        style.font.font_family = "Rune Cache Fixture".into();
+        style.font.font_size = crate::types::CssLength::Px(13.0);
         let mut link = WebCore::new("a");
         link.node_id = 7;
         link.cascade_dirty = false;
         link.text = " linked text".into();
         let style = Arc::make_mut(&mut link.style);
-        style.display = if display == Display::Block { Display::Inline } else { Display::Block };
+        style.box_.display = if display == Display::Block { Display::Inline } else { Display::Block };
         style.is_flex_or_grid_item = display != Display::Block;
-        style.font_family = "Rune Cache Fixture".into();
-        style.font_size = crate::types::CssLength::Px(13.0);
+        style.font.font_family = "Rune Cache Fixture".into();
+        style.font.font_size = crate::types::CssLength::Px(13.0);
         crate::css::apply_property(style, "color", "#204cb0");
         crate::css::apply_property(style, "text-decoration", "underline");
         first.children = vec![text, link];
         let tail = &mut live.root.children[0].children[1];
         tail.text = "Unfinished office e\u{301}\u{301}\u{301} suffix".repeat(32);
         let style = Arc::make_mut(&mut tail.style);
-        style.font_family = "Rune Cache Fixture".into();
-        style.font_size = crate::types::CssLength::Px(80.0);
+        style.font.font_family = "Rune Cache Fixture".into();
+        style.font.font_size = crate::types::CssLength::Px(80.0);
         match clip {
-            0 => { style.overflow_x = crate::types::Overflow::Hidden; style.overflow_y = crate::types::Overflow::Hidden; }
-            1 => { style.display = Display::FlowRoot; style.overflow_x = crate::types::Overflow::Clip; style.overflow_y = crate::types::Overflow::Clip; }
-            _ => { style.contain_paint = true; }
+            0 => { style.box_.overflow_x = crate::types::Overflow::Hidden; style.box_.overflow_y = crate::types::Overflow::Hidden; }
+            1 => { style.box_.display = Display::FlowRoot; style.box_.overflow_x = crate::types::Overflow::Clip; style.box_.overflow_y = crate::types::Overflow::Clip; }
+            _ => { style.box_.contain_paint = true; }
         }
         (live, engine)
     }
@@ -3342,30 +4530,30 @@ pub(crate) mod tests {
             // to finish and publish it as part of a larger completed prefix.
             body.children[2].text = "Uncontained unfinished final glyph ink".into();
             match change {
-                0 => { let s = Arc::make_mut(&mut body.children[1].style); s.overflow_x = crate::types::Overflow::Visible; s.overflow_y = crate::types::Overflow::Visible; }
-                1 => { let s = Arc::make_mut(&mut body.children[1].style); s.overflow_x = crate::types::Overflow::Visible; s.overflow_y = crate::types::Overflow::Clip; }
-                2 => Arc::make_mut(&mut body.children[1].style).margin_top = crate::types::CssLength::Px(-100.0),
+                0 => { let s = Arc::make_mut(&mut body.children[1].style); s.box_.overflow_x = crate::types::Overflow::Visible; s.box_.overflow_y = crate::types::Overflow::Visible; }
+                1 => { let s = Arc::make_mut(&mut body.children[1].style); s.box_.overflow_x = crate::types::Overflow::Visible; s.box_.overflow_y = crate::types::Overflow::Clip; }
+                2 => Arc::make_mut(&mut body.children[1].style).spacing.margin_top = crate::types::CssLength::Px(-100.0),
                 3 => crate::css::apply_property(Arc::make_mut(&mut body.children[1].style), "box-shadow", "0 -200px 20px red"),
                 4 => crate::css::apply_property(Arc::make_mut(&mut body.children[1].style), "outline", "200px solid red"),
                 5 => crate::css::apply_property(Arc::make_mut(&mut body.children[1].style), "filter", "blur(100px)"),
                 6 => {
                     let s = Arc::make_mut(&mut body.children[1].style);
-                    s.display = Display::FlowRoot;
-                    s.overflow_x = crate::types::Overflow::Clip;
-                    s.overflow_y = crate::types::Overflow::Clip;
+                    s.box_.display = Display::FlowRoot;
+                    s.box_.overflow_x = crate::types::Overflow::Clip;
+                    s.box_.overflow_y = crate::types::Overflow::Clip;
                     s.overflow_clip_margin = "200px".into();
                 }
-                7 => Arc::make_mut(&mut body.children[1].style).transform = "translateY(-200px)".into(),
+                7 => Arc::make_mut(&mut body.children[1].style).effects.transform = "translateY(-200px)".into(),
                 8 => {
                     let mut child = WebCore::new("div"); child.node_id = 8; child.cascade_dirty = false;
-                    Arc::make_mut(&mut child.style).position = crate::types::Position::Fixed;
+                    Arc::make_mut(&mut child.style).box_.position = crate::types::Position::Fixed;
                     body.children[1].children.push(child);
                 }
-                9 => Arc::make_mut(&mut body.style).margin_top = crate::types::CssLength::Px(8.0),
-                10 => Arc::make_mut(&mut body.style).align_content = crate::types::AlignContent::Center,
-                11 => Arc::make_mut(&mut body.style).overflow_y = crate::types::Overflow::Auto,
-                12 => Arc::make_mut(&mut body.children[0].style).margin_bottom = crate::types::CssLength::Px(-20.0),
-                _ => Arc::make_mut(&mut body.children[0].children[1].style).position = crate::types::Position::Fixed,
+                9 => Arc::make_mut(&mut body.style).spacing.margin_top = crate::types::CssLength::Px(8.0),
+                10 => Arc::make_mut(&mut body.style).layout.align_content = crate::types::AlignContent::Center,
+                11 => Arc::make_mut(&mut body.style).box_.overflow_y = crate::types::Overflow::Auto,
+                12 => Arc::make_mut(&mut body.children[0].style).spacing.margin_bottom = crate::types::CssLength::Px(-20.0),
+                _ => Arc::make_mut(&mut body.children[0].children[1].style).box_.position = crate::types::Position::Fixed,
             }
             let (full, snapshot) = observe_geometry(&live, &engine);
             let first = node_at(&full.root, &[0, 0]).unwrap();
@@ -3443,7 +4631,7 @@ pub(crate) mod tests {
                             block.node_id = 8;
                             block.cascade_dirty = false;
                             block.text = "Canonical block after inline text".into();
-                            Arc::make_mut(&mut block.style).display = Display::Block;
+                            Arc::make_mut(&mut block.style).box_.display = Display::Block;
                             live.root.children[0].children[0].children.push(block);
                         }
                         live.scroll_y = scroll_y;
@@ -3468,6 +4656,13 @@ pub(crate) mod tests {
                         expected.fill(tiny_skia::Color::WHITE);
                         display_list_replay::replay_with_scroll(&full_list, &mut expected, scale,
                             &mut renderer.font_system, &mut renderer.swash_cache, band.x, band.y);
+                        // Unadmitted, the checkpoint publishes only its proven
+                        // prefix extent: a lower bound of the full extent.
+                        assert!(snapshot.scroll_height >= band.bottom()
+                            && snapshot.scroll_height <= full.cached_scroll_height());
+                        crate::renderer::paint_root_viewport_scrollbar(&mut expected, scale,
+                            band.w, band.h, band.h, snapshot.scroll_height, band.y, &full.root.style,
+                            full.viewport_y_scroll_locked());
                         let mut actual = tiny_skia::Pixmap::new(expected.width(), expected.height()).unwrap();
                         for _ in 0..2 {
                             assert!(renderer.render_visible_checkpoint(&paint, &mut actual, scale));
@@ -3495,6 +4690,8 @@ pub(crate) mod tests {
             let mut snapshot = VisibleGeometrySnapshot {
                 scaffolds: original.scaffolds.clone(), completed: original.completed.clone(),
                 visible_band: original.visible_band, input_generation: original.input_generation,
+                scroll_height: original.scroll_height,
+                scroll_width: original.scroll_width,
             };
             let root = &mut snapshot.completed[0].node;
             match change {
@@ -3505,13 +4702,13 @@ pub(crate) mod tests {
                 4 => {
                     let mut child = WebCore::new("anonymous-block");
                     child.node_id = 0;
-                    Arc::make_mut(&mut child.style).display = Display::Block;
+                    Arc::make_mut(&mut child.style).box_.display = Display::Block;
                     child.layout.layout_dirty = true;
                     root.children.push(child);
                 }
                 5 => root.children[0].layout.content_rect.x = f32::NAN,
                 6 => root.children[0].layout.padding_rect.w = -1.0,
-                _ => Arc::make_mut(&mut root.children[0].style).position = crate::types::Position::Fixed,
+                _ => Arc::make_mut(&mut root.children[0].style).box_.position = crate::types::Position::Fixed,
             }
             assert!(renderer.prepare_visible_checkpoint(&snapshot, canvas, 1.0,
                 0, 0, &std::collections::HashSet::new(), "").is_none(), "guard mutation {change}");
@@ -3542,18 +4739,18 @@ pub(crate) mod tests {
     fn auto_height_scaffold_accepts_completed_flex_without_observing_flex_passes() {
         let (mut live, engine) = auto_scaffold_fixture();
         let first = &mut live.root.children[0].children[0];
-        Arc::make_mut(&mut first.style).display = Display::Flex;
+        Arc::make_mut(&mut first.style).box_.display = Display::Flex;
         let mut child = first.clone();
         child.node_id = 6;
-        Arc::make_mut(&mut child.style).display = Display::Block;
-        Arc::make_mut(&mut child.style).width = crate::types::CssLength::Px(40.0);
-        Arc::make_mut(&mut child.style).height = crate::types::CssLength::Px(20.0);
+        Arc::make_mut(&mut child.style).box_.display = Display::Block;
+        Arc::make_mut(&mut child.style).box_.width = crate::types::CssLength::Px(40.0);
+        Arc::make_mut(&mut child.style).box_.height = crate::types::CssLength::Px(20.0);
         first.children.push(child);
         let (full, snapshot) = observe_geometry(&live, &engine);
         let snapshot = snapshot.unwrap();
         validate_scaffold_snapshot(&live.root, &snapshot).unwrap();
         assert_eq!(snapshot.scaffolds.len(), 2);
-        assert_eq!(snapshot.completed[0].node.style.display, Display::Flex);
+        assert_eq!(snapshot.completed[0].node.style.box_.display, Display::Flex);
         assert_eq!(snapshot.completed[0].node.children[0].layout.border_rect,
             full.root.children[0].children[0].children[0].layout.border_rect);
     }
@@ -3652,11 +4849,11 @@ pub(crate) mod tests {
         for change in 0..5 {
             let (mut live, engine) = auto_scaffold_fixture();
             match change {
-                0 => Arc::make_mut(&mut live.root.children[0].style).margin_top = crate::types::CssLength::Px(8.0),
-                1 => Arc::make_mut(&mut live.root.children[0].style).align_content = crate::types::AlignContent::Center,
-                2 => Arc::make_mut(&mut live.root.children[0].style).transform = "translateY(10px)".into(),
-                3 => Arc::make_mut(&mut live.root.children[0].children[2].style).position = crate::types::Position::Fixed,
-                _ => Arc::make_mut(&mut live.root.children[0].style).height = crate::types::CssLength::Px(20.0),
+                0 => Arc::make_mut(&mut live.root.children[0].style).spacing.margin_top = crate::types::CssLength::Px(8.0),
+                1 => Arc::make_mut(&mut live.root.children[0].style).layout.align_content = crate::types::AlignContent::Center,
+                2 => Arc::make_mut(&mut live.root.children[0].style).effects.transform = "translateY(10px)".into(),
+                3 => Arc::make_mut(&mut live.root.children[0].children[2].style).box_.position = crate::types::Position::Fixed,
+                _ => Arc::make_mut(&mut live.root.children[0].style).box_.height = crate::types::CssLength::Px(20.0),
             }
             assert!(observe_geometry(&live, &engine).1.is_none());
         }
@@ -3781,6 +4978,7 @@ pub(crate) mod tests {
         visit(&live.root, &mut |node| nodes.push(NodeInput::new(node)));
         let inputs = Inputs {
             initial: false,
+            joint_transition_starts: false,
             settlement: None,
             resize_source: None,
             nodes, width: 100.0, height: 50.0,
@@ -3801,6 +4999,7 @@ pub(crate) mod tests {
             initial_stage_pending: false,
             inputs, receiver, visible_receiver: Some(visible_receiver), finished: false, visible_prefix_admitted: false,
             running: Arc::new(AtomicBool::new(false)),
+            installed_fonts: false,
             geometry_passes: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
         };
         sender.send(snapshot.unwrap()).unwrap();
@@ -3816,7 +5015,7 @@ pub(crate) mod tests {
             match change {
                 0 => live.root.children[0].children[2].text = "changed offscreen".into(),
                 1 => live.root.children[0].children[0].resolved_src = "replacement.png".into(),
-                2 => Arc::make_mut(&mut live.root.children[0].children[0].style).color = crate::types::Color::TRANSPARENT,
+                2 => Arc::make_mut(&mut live.root.children[0].children[0].style).text.color = crate::types::Color::TRANSPARENT,
                 3 => live.layout_generation += 1,
                 4 => {
                     let node = &mut live.root.children[0].children[2];
@@ -3969,15 +5168,15 @@ pub(crate) mod tests {
         // Replacing an owned run value with an equal value retains exact parity.
         node.layout.inline_runs[0].style = node.layout.inline_runs[0].style.clone();
         assert!(saved.matches(&node));
-        node.layout.inline_runs[0].style.color = crate::types::Color::TRANSPARENT;
+        node.layout.inline_runs[0].style.text.color = crate::types::Color::TRANSPARENT;
         assert!(!saved.matches(&node), "shared snapshot must not hide live run mutation");
-        assert_eq!(saved.runs[0].style.as_ref().color, node.style.color);
+        assert_eq!(saved.runs[0].style.as_ref().text.color, node.style.text.color);
     }
 
     #[test]
     fn geometry_run_style_capture_replaced_equal_unequal_and_owned_fallback_are_exact() {
         let mut node = validation_node();
-        node.layout.inline_runs[0].style.display = if node.style.display == Display::Block {
+        node.layout.inline_runs[0].style.box_.display = if node.style.box_.display == Display::Block {
             Display::Inline
         } else { Display::Block };
         RUN_STYLE_DEEP_CLONES.with(|count| count.set(0));
@@ -3987,7 +5186,7 @@ pub(crate) mod tests {
         assert!(saved.matches(&node));
         node.layout.inline_runs[0].style = node.layout.inline_runs[0].style.clone();
         assert!(saved.matches(&node));
-        node.layout.inline_runs[0].style.color = crate::types::Color::TRANSPARENT;
+        node.layout.inline_runs[0].style.text.color = crate::types::Color::TRANSPARENT;
         assert!(!saved.matches(&node));
 
         let node = validation_node();
@@ -3996,7 +5195,7 @@ pub(crate) mod tests {
             let mut changed = node.clone();
             changed.style = Arc::new(changed.style.as_ref().clone());
             if unequal {
-                Arc::make_mut(&mut changed.style).width = CssLength::Px(19.0);
+                Arc::make_mut(&mut changed.style).box_.width = CssLength::Px(19.0);
             }
             assert!(!Arc::ptr_eq(&saved.style, &changed.style));
             assert!(!saved.matches(&changed), "node style identity guard remains strict: unequal={unequal}");
@@ -4014,12 +5213,12 @@ pub(crate) mod tests {
         let mut node = validation_node();
         crate::css::apply_property(Arc::make_mut(&mut node.style), "box-shadow", "1px 2px 3px red");
         let changes: &[(&str, fn(&mut ComputedStyle))] = &[
-            ("display", |s| s.display = if s.display == Display::Block { Display::Inline } else { Display::Block }),
-            ("color", |s| s.color = crate::types::Color::TRANSPARENT),
+            ("display", |s| s.box_.display = if s.box_.display == Display::Block { Display::Inline } else { Display::Block }),
+            ("color", |s| s.text.color = crate::types::Color::TRANSPARENT),
             ("weight", |s| { crate::css::apply_property(s, "font-weight", "900"); }),
             ("font style", |s| { crate::css::apply_property(s, "font-style", "italic"); }),
-            ("size", |s| s.font_size = CssLength::Px(19.0)),
-            ("family", |s| s.font_family.push('X')),
+            ("size", |s| s.font.font_size = CssLength::Px(19.0)),
+            ("family", |s| s.font.font_family.push('X')),
             ("full equality rare guard", |s| { crate::css::apply_property(s, "box-shadow", "1px 2px 3px blue"); }),
         ];
         for (label, change) in changes {
@@ -4045,18 +5244,22 @@ pub(crate) mod tests {
         alternate.runs[0].style = RunStyleInput::Shared(Arc::new(node.layout.inline_runs[0].style.clone()));
         assert!(saved == alternate, "equal replacement Arcs retain run value equality");
         let mut different = node.layout.inline_runs[0].style.clone();
-        different.color = crate::types::Color::TRANSPARENT;
+        different.text.color = crate::types::Color::TRANSPARENT;
         alternate.runs[0].style = RunStyleInput::Owned(different);
         assert!(saved != alternate);
         assert!(!alternate.matches(&node));
 
+        // Shared group storage is equal to itself; NaN keeps separately
+        // stored values unequal whatever the storage variant.
         let mut nan = node.layout.inline_runs[0].style.clone();
-        nan.width = CssLength::Px(f32::NAN);
-        let nan = Arc::new(nan);
-        let shared = RunStyleInput::Shared(nan.clone());
-        assert!(shared != RunStyleInput::Shared(nan.clone()),
-            "pointer identity must not bypass legacy NaN value equality");
-        assert!(shared != RunStyleInput::Owned(nan.as_ref().clone()));
+        nan.box_.width = CssLength::Px(f32::NAN);
+        let mut other_nan = nan.clone();
+        other_nan.box_.width = CssLength::Px(f32::NAN);
+        assert!(!nan.box_.ptr_eq(&other_nan.box_), "the second NaN has its own box group");
+        let shared = RunStyleInput::Shared(Arc::new(nan));
+        assert!(shared != RunStyleInput::Shared(Arc::new(other_nan.clone())),
+            "NaN in separate storage stays unequal");
+        assert!(shared != RunStyleInput::Owned(other_nan));
     }
 
     fn assert_validation_parity(saved: &NodeInput, node: &WebCore, expected: bool, label: &str) {
@@ -4111,7 +5314,7 @@ pub(crate) mod tests {
             ("run offset", |n| n.layout.inline_runs[0].text_offset += 1),
             ("run length", |n| n.layout.inline_runs[0].length += 1),
             ("run path", |n| n.layout.inline_runs[0].path.push(1)),
-            ("run style", |n| n.layout.inline_runs[0].style.font_weight = crate::types::FontWeight::Bold),
+            ("run style", |n| n.layout.inline_runs[0].style.font.font_weight = crate::types::FontWeight::Bold),
             ("run metrics presence", |n| n.layout.inline_runs[0].metrics = None),
             ("run font", |n| n.layout.inline_runs[0].metrics.as_mut().unwrap().font_size += 1.0),
             ("run ascent", |n| n.layout.inline_runs[0].metrics.as_mut().unwrap().ascent += 1.0),
@@ -4430,7 +5633,7 @@ pub(crate) mod tests {
                     crate::images::AnimatedImageFrame { pixels: first.clone(), duration_ms: 10 },
                     crate::images::AnimatedImageFrame { pixels: second.clone(), duration_ms: 10 },
                 ],
-                source_bytes: None, fully_decoded: true, pending_decode: None,
+                source_bytes: None, fully_decoded: true, pending_decode: None, _live: Default::default(),
             };
             let start = Instant::now();
             let base_url = doc.base_url.clone();
@@ -5070,18 +6273,18 @@ pub(crate) mod tests {
         let node_style = node.style;
         let equal = node_style.as_ref().clone();
         let mut unequal_display = equal.clone();
-        unequal_display.display = if equal.display == Display::Block {
+        unequal_display.box_.display = if equal.box_.display == Display::Block {
             Display::Inline
         } else { Display::Block };
         let mut unequal_value = equal.clone();
         // Equal-length family mismatch exercises the new cheap field guard;
         // the rare mismatch below still requires the final full comparison.
-        unequal_value.font_family.pop();
-        unequal_value.font_family.push('X');
+        unequal_value.font.font_family.pop();
+        unequal_value.font.font_family.push('X');
         let mut unequal_color = equal.clone();
-        unequal_color.color = crate::types::Color::TRANSPARENT;
+        unequal_color.text.color = crate::types::Color::TRANSPARENT;
         let mut unequal_size = equal.clone();
-        unequal_size.font_size = CssLength::Px(19.0);
+        unequal_size.font.font_size = CssLength::Px(19.0);
         let mut unequal_rare = equal.clone();
         crate::css::apply_property(&mut unequal_rare, "box-shadow", "1px 2px 3px blue");
         for (scenario, style, expected_shared) in [
@@ -5139,7 +6342,7 @@ pub(crate) mod tests {
                     capture[0], capture[1], disposal[0], disposal[1],
                     styles.len() * std::mem::size_of::<ComputedStyle>(),
                     styles.len() * std::mem::size_of::<RunStyleInput>(),
-                    operations * styles[0].font_family.len(), deep_clones * styles[0].font_family.len());
+                    operations * styles[0].font.font_family.len(), deep_clones * styles[0].font.font_family.len());
             }
         }
     }
@@ -5399,7 +6602,7 @@ pub(crate) mod tests {
                 assert_eq!(synchronous.2 as u64, synchronous.0.layout_generation);
                 assert_eq!(actual.0.layout_generation, baseline.0.layout_generation);
                 assert_eq!(actual.0.layout_generation, synchronous.0.layout_generation);
-                if case == 1 { assert_eq!(actual.0.layout_generation, 5, "four CQ passes unchanged"); }
+                if case == 1 { assert_eq!(actual.0.layout_generation, 1, "container chain resolves during one layout"); }
                 for reference in [&baseline, &synchronous] {
                     assert_geometry_payload_equal(&actual.0.root, &reference.0.root);
                     assert_eq!(actual.0.prev_styles, reference.0.prev_styles);
@@ -5464,6 +6667,69 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn initial_geometry_installs_delivered_fonts_before_capture_and_matches_canonical_geometry() {
+        let html = "<style>body{margin:0}p{margin:0;font:20px/24px 'Initial Completed Font','Rune Cache Fixture'}</style><p id=probe>WWii 123 WWii wrapping words</p>";
+        let face = || crate::css::FontFaceDecl { family: "Initial Completed Font".into(), ..Default::default() };
+        let bytes = include_bytes!("../tests/fixtures/fonts/roboto-v20-latin-regular.eot").to_vec();
+        let layout = |install: bool| {
+            let mut fonts = super::super::inline_layout::cache_test_font_system(true);
+            let (mut doc, _) = initial_fixture(html, 320.0);
+            let mut engine = LayoutEngine::new();
+            engine.viewport_h = 200.0;
+            engine.font_system = Some(&mut fonts);
+            if install {
+                engine.queue_ready_font_for_test(face(), bytes.clone());
+                assert!(engine.poll_ready_fonts_budgeted(32, std::time::Duration::from_secs(1)));
+            }
+            engine.layout_after_full_cascade(&mut doc, 320.0);
+            doc
+        };
+        let mut fonts = super::super::inline_layout::cache_test_font_system(true);
+        let (mut doc, mut engine) = initial_fixture(html, 320.0);
+        engine.font_system = Some(&mut fonts);
+        engine.queue_ready_font_for_test(face(), bytes.clone());
+        let mut job = GeometryPreparation::start_initial_after_full_cascade(
+            &mut doc, &mut engine, 320.0, 200.0, None).unwrap();
+        assert!(job.installed_fonts());
+        assert!(!engine.has_font_result_receivers());
+        assert_eq!(finish(&mut job, &mut doc, &mut engine, 320.0, 200.0), PreparationPoll::Applied);
+        let installed = layout(true);
+        assert_geometry_payload_equal(&doc.root, &installed.root);
+        let probe = |doc: &Document| doc.find_webcore(doc.get_element_by_id("probe").unwrap()).unwrap()
+            .layout.line_cache.iter().map(|line| line.width.to_bits()).collect::<Vec<_>>();
+        assert_ne!(probe(&doc), probe(&layout(false)), "the delivered face must change geometry");
+    }
+
+    #[test]
+    fn initial_container_rules_without_size_containers_skip_settlement_and_match_canonical_geometry() {
+        let inert = [
+            "<style>body{margin:0;font:16px/20px 'Rune Cache Fixture'}.leaf{width:40px;height:24px}@container(min-width:100px){.leaf{width:180px}}</style><div class=leaf>Text</div>",
+            "<style>body{margin:0;font:16px/20px 'Rune Cache Fixture'}.leaf{width:40px;height:24px}@container card (inline-size > 10px), (min-height:5px){.leaf{width:180px;container-type:size}}</style><div class=leaf>Text</div>",
+        ];
+        let live = [
+            "<style>body{margin:0;font:16px/20px 'Rune Cache Fixture'}#panel{container-type:inline-size;width:240px}.leaf{width:40px;height:24px}@container(min-width:100px){.leaf{width:180px}}</style><div id=panel><div class=leaf>Text</div></div>",
+            "<style>body{margin:0;font:16px/20px 'Rune Cache Fixture'}#panel{container-name:card}.leaf{width:40px;height:24px}@container card{.leaf{width:180px}}</style><div id=panel><div class=leaf>Text</div></div>",
+        ];
+        for (settles, source) in inert.iter().map(|s| (false, s)).chain(live.iter().map(|s| (true, s))) {
+            let mut fonts = super::super::inline_layout::cache_test_font_system(false);
+            let (mut doc, mut engine) = initial_fixture(source, 320.0);
+            engine.font_system = Some(&mut fonts);
+            let mut reference = doc.clone();
+            let mut job = GeometryPreparation::start_initial_after_full_cascade_with_visible(
+                &mut doc, &mut engine, 320.0, 200.0, None).unwrap();
+            assert_eq!(job.inputs.settlement.is_some(), settles, "{source}");
+            assert_eq!(job.produces_visible_checkpoints(), !settles, "{source}");
+            assert_eq!(finish(&mut job, &mut doc, &mut engine, 320.0, 200.0), PreparationPoll::Applied);
+            let mut reference_engine = LayoutEngine::new();
+            reference_engine.viewport_h = 200.0;
+            reference_engine.font_system = Some(&mut fonts);
+            reference_engine.layout_after_full_cascade(&mut reference, 320.0);
+            assert_geometry_payload_equal(&doc.root, &reference.root);
+            assert_eq!(doc.layout_generation, reference.layout_generation, "{source}");
+        }
+    }
+
+    #[test]
     fn initial_container_settlement_worker_matches_canonical_styles_geometry_pixels_and_generations() {
         let sources = [
             "<style>body{margin:0;background:white;font:16px/20px 'Rune Cache Fixture'}#panel{container-type:inline-size;width:80%}.leaf{width:40px;height:24px;background:blue}@container(min-width:400px){.leaf{width:180px;color:white;background:red}}</style><div id=panel><div class=leaf>Text</div></div>",
@@ -5501,14 +6767,17 @@ pub(crate) mod tests {
                 let history = RuntimeHistoryWitness::capture(&doc);
                 assert!(!history.values.is_empty());
                 assert_eq!(finish(&mut job, &mut doc, &mut engine, width, 200.0), PreparationPoll::Applied);
-                history.assert_unchanged(&doc);
+                // The style change event of a document with `@container`
+                // rules ends after settlement (`finish_style_change_event`):
+                // the transition history then holds the container-applied
+                // styles, exactly as the canonical layout's (asserted below).
                 assert_eq!(engine.layout_call_count(), 0, "owner must not redo container geometry");
                 reference_engine.layout_after_full_cascade(&mut reference, width);
                 assert_geometry_payload_equal(&doc.root, &reference.root);
                 assert_eq!(doc.layout_generation, reference.layout_generation);
                 assert_eq!(doc.prev_styles, reference.prev_styles);
                 assert_eq!(doc.transition_style_refs, reference.transition_style_refs);
-                if case == 2 { assert_eq!(doc.layout_generation, 5); }
+                if case == 2 { assert_eq!(doc.layout_generation, 1); }
                 let pixel_width = (width * scale) as u32;
                 let pixel_height = (200.0 * scale) as u32;
                 let mut actual = tiny_skia::Pixmap::new(pixel_width, pixel_height).unwrap();
@@ -5548,7 +6817,7 @@ pub(crate) mod tests {
                 }
                 4 => doc.find_webcore_mut(id).unwrap().autofilled = true,
                 5 => doc.find_webcore_mut(id).unwrap().text.push_str("new text"),
-                6 => Arc::make_mut(&mut doc.find_webcore_mut(id).unwrap().style).width = crate::types::CssLength::Px(99.0),
+                6 => Arc::make_mut(&mut doc.find_webcore_mut(id).unwrap().style).box_.width = crate::types::CssLength::Px(99.0),
                 _ => doc.find_webcore_mut(id).unwrap().image_width = 99,
             }
             assert_eq!(finish(&mut job, &mut doc, &mut engine, 320.0, 200.0), PreparationPoll::Stale,
@@ -5652,7 +6921,7 @@ pub(crate) mod tests {
             for mutation in 0..10 {
                 match mutation {
                     0 => doc.root.children[0].text.push_str("changed"),
-                    1 => Arc::make_mut(&mut doc.root.children[0].style).width = crate::types::CssLength::Px(13.0),
+                    1 => Arc::make_mut(&mut doc.root.children[0].style).box_.width = crate::types::CssLength::Px(13.0),
                     2 => doc.root.children.swap(0, 1),
                     3 => { doc.root.children.pop(); },
                     4 => doc.root.children.push(leaf.clone()),
@@ -5726,7 +6995,7 @@ pub(crate) mod tests {
     #[test]
     fn initial_rejection_diagnostic_reports_container_rule_without_node_scan() {
         let (doc, engine) = initial_fixture(
-            "<style>div{color:red}@container (min-width:1px){div{width:20px}}</style><div>Text</div>", 320.0);
+            "<style>section{container-type:inline-size}div{color:red}@container (min-width:1px){div{width:20px}}</style><section><div>Text</div></section>", 320.0);
         let index = doc.stylesheet.rules.iter().position(|rule|
             !rule.container_condition.is_empty() || !rule.nested_container_conditions.is_empty()).unwrap();
         INITIAL_ELIGIBILITY_VISITS.with(|count| count.set(0));
@@ -5783,15 +7052,15 @@ pub(crate) mod tests {
         let (mut doc, engine) = initial_fixture(html, 320.0);
         let overlay = doc.get_element_by_id("overlay").unwrap();
         let loader = doc.get_element_by_id("loader").unwrap();
-        Arc::make_mut(&mut doc.find_webcore_mut(overlay).unwrap().style).display = Display::Block;
+        Arc::make_mut(&mut doc.find_webcore_mut(overlay).unwrap().style).box_.display = Display::Block;
         assert_eq!(GeometryPreparation::initial_eligibility(&doc, &engine, 320.0, 200.0).unwrap_err().reason,
             InitialGeometryRejectionReason::AnimationDeclaration);
-        Arc::make_mut(&mut doc.find_webcore_mut(loader).unwrap().style).visibility = false;
+        Arc::make_mut(&mut doc.find_webcore_mut(loader).unwrap().style).text.visibility = false;
         assert_eq!(GeometryPreparation::initial_eligibility(&doc, &engine, 320.0, 200.0).unwrap_err().reason,
             InitialGeometryRejectionReason::AnimationDeclaration);
         doc.sync_animations(Instant::now());
         assert!(!doc.active_animations.is_empty(), "visibility:hidden still participates");
-        Arc::make_mut(&mut doc.find_webcore_mut(overlay).unwrap().style).display = Display::None;
+        Arc::make_mut(&mut doc.find_webcore_mut(overlay).unwrap().style).box_.display = Display::None;
         assert_eq!(GeometryPreparation::initial_eligibility(&doc, &engine, 320.0, 200.0).unwrap_err().reason,
             InitialGeometryRejectionReason::ActiveAnimationState);
     }
@@ -5805,7 +7074,7 @@ pub(crate) mod tests {
         let generation = doc.layout_generation;
         let mut job = GeometryPreparation::start_initial_after_full_cascade(
             &mut doc, &mut engine, 320.0, 200.0, None).unwrap();
-        Arc::make_mut(&mut doc.find_webcore_mut(overlay).unwrap().style).display = Display::Block;
+        Arc::make_mut(&mut doc.find_webcore_mut(overlay).unwrap().style).box_.display = Display::Block;
         assert_eq!(finish(&mut job, &mut doc, &mut engine, 320.0, 200.0), PreparationPoll::Stale);
         assert_eq!(doc.layout_generation, generation);
         assert_eq!(engine.layout_calls.get(), 0);
@@ -5849,7 +7118,10 @@ pub(crate) mod tests {
             let history = RuntimeHistoryWitness::capture(&doc);
             let expected = work(&doc);
             assert_eq!(expected[0], count);
-            assert_eq!(expected[3], count);
+            // The sheet declares a transition, so every rendered element
+            // keeps its before-change style (css-transitions-1 §3): the
+            // buttons plus the `html` and `body` elements.
+            assert!(expected[3] >= count && expected[3] <= count + 3, "{expected:?}");
             if count > 0 { assert!(expected[1] > 0 && expected[2] > 0); }
             let full = doc.clone();
             let lean = doc.clone_for_geometry();
@@ -5950,7 +7222,7 @@ pub(crate) mod tests {
                 assert_eq!(reference_events.load(Ordering::Relaxed), 0);
                 // Owner history still starts a real later change, with canonical events.
                 for document in [&mut doc, &mut reference] {
-                    Arc::make_mut(&mut document.find_webcore_mut(button).unwrap().style).width = crate::types::CssLength::Px(160.0);
+                    Arc::make_mut(&mut document.find_webcore_mut(button).unwrap().style).box_.width = crate::types::CssLength::Px(160.0);
                 }
                 let now = Instant::now(); doc.sync_transitions(now); reference.sync_transitions(now);
                 assert_eq!(format!("{:?}", doc.transition_states[&button]), format!("{:?}", reference.transition_states[&button]));
@@ -5981,7 +7253,7 @@ pub(crate) mod tests {
         // font-relative origins instead change with their sampled font context.
         assert!(crate::types::animation_runtime::transition_target_matches_history(
             private.find_webcore(80000).unwrap(), &private, &doc, button));
-        Arc::make_mut(&mut private.find_webcore_mut(80000).unwrap().style).font_size =
+        Arc::make_mut(&mut private.find_webcore_mut(80000).unwrap().style).font.font_size =
             crate::types::CssLength::Px(32.0);
         assert_eq!(GeometryPreparation::initial_eligibility_with_history(&private, &doc,
             Some(&identities), &engine, 320.0, 200.0, false, &mut |_| {}).unwrap_err().reason,
@@ -5989,7 +7261,7 @@ pub(crate) mod tests {
         let node = doc.find_webcore_mut(button).unwrap();
         node.style = Arc::new((*node.style).clone());
         node.layout.border_rect.w = 200.0;
-        Arc::make_mut(&mut node.style).font_size = crate::types::CssLength::Px(32.0);
+        Arc::make_mut(&mut node.style).font.font_size = crate::types::CssLength::Px(32.0);
         assert_eq!(GeometryPreparation::initial_eligibility(&doc, &engine, 320.0, 200.0).unwrap_err().reason,
             InitialGeometryRejectionReason::TransitionTarget);
         doc.sync_transitions(Instant::now());
@@ -6021,9 +7293,9 @@ pub(crate) mod tests {
                 let history = doc.prev_styles.clone();
                 let old_ref = doc.transition_style_refs[&button].clone();
                 let style = Arc::make_mut(&mut doc.find_webcore_mut(button).unwrap().style);
-                style.width = crate::types::CssLength::Px(160.0);
-                style.margin_left = crate::types::CssLength::Px(10.0);
-                style.opacity = 0.5;
+                style.box_.width = crate::types::CssLength::Px(160.0);
+                style.spacing.margin_left = crate::types::CssLength::Px(10.0);
+                style.effects.opacity = 0.5;
                 assert!(!Arc::ptr_eq(&old_ref, &doc.find_webcore(button).unwrap().style));
                 let mut reference = doc.clone();
                 let events = event_counter(&mut doc, button);
@@ -6066,9 +7338,9 @@ pub(crate) mod tests {
             let button = doc.get_element_by_id("button").unwrap();
             doc.sync_transitions(Instant::now());
             let style = Arc::make_mut(&mut doc.find_webcore_mut(button).unwrap().style);
-            style.width = crate::types::CssLength::Px(160.0);
-            style.margin_left = crate::types::CssLength::Px(10.0);
-            style.display = Display::None;
+            style.box_.width = crate::types::CssLength::Px(160.0);
+            style.spacing.margin_left = crate::types::CssLength::Px(10.0);
+            style.box_.display = Display::None;
             let history = doc.prev_styles.clone();
             assert_eq!(GeometryPreparation::initial_eligibility(&doc, &engine, 320.0, 200.0).unwrap_err().reason,
                 InitialGeometryRejectionReason::TransitionTarget);
@@ -6078,7 +7350,10 @@ pub(crate) mod tests {
             assert_eq!(engine.layout_calls.get(), 0);
             let mut reference = doc.clone();
             reference.sync_transitions(Instant::now());
-            assert!(!reference.transition_states.is_empty(), "hidden transitions are not pruned: {declarations}");
+            // css-transitions-1 §3: a `display: none` element starts no
+            // transition and keeps no before-change history.
+            assert!(reference.transition_states.is_empty() && !reference.prev_styles.contains_key(&button),
+                "hidden targets start nothing: {declarations}");
         }
     }
 
@@ -6089,7 +7364,7 @@ pub(crate) mod tests {
                 "<style>button{width:120px;transition:width 1s}</style><button id=button>Search</button>", 320.0);
             doc.sync_transitions(Instant::now());
             let button = doc.get_element_by_id("button").unwrap();
-            Arc::make_mut(&mut doc.find_webcore_mut(button).unwrap().style).width =
+            Arc::make_mut(&mut doc.find_webcore_mut(button).unwrap().style).box_.width =
                 crate::types::CssLength::Px(160.0);
             if active {
                 doc.sync_transitions(Instant::now());
@@ -6394,7 +7669,7 @@ pub(crate) mod tests {
             let node = doc.find_webcore_mut(id).unwrap();
             match change {
                 0 => node.text.push_str("changed"),
-                1 => { Arc::make_mut(&mut node.style).width = crate::types::CssLength::Px(150.0); }
+                1 => { Arc::make_mut(&mut node.style).box_.width = crate::types::CssLength::Px(150.0); }
                 2 => node.image_width = 99,
                 _ => {}
             }
@@ -6508,7 +7783,7 @@ pub(crate) mod tests {
             live.root.children[0].children = (0..256).map(|index| {
                 let mut node = template.clone();
                 node.node_id = 100 + index;
-                Arc::make_mut(&mut node.style).width = crate::types::CssLength::Auto;
+                Arc::make_mut(&mut node.style).box_.width = crate::types::CssLength::Auto;
                 node.text = "Private intrinsic measurement".into();
                 node
             }).collect();
@@ -6672,7 +7947,10 @@ pub(crate) mod tests {
             let mut fonts = cache_test_font_system(false);
             let base = fonts.db().faces().next().unwrap().clone();
             let mut ids = Vec::new();
-            let declarations = ["U+41-5A", "U+41-7A"].map(|range| crate::css::FontFaceDecl {
+            // Both ranges include U+0020: css-fonts-4 §5.1 skips a family that
+            // cannot render a space when picking the first available font, and
+            // this test transfers that font's metric overrides.
+            let declarations = ["U+20-5A", "U+20-7A"].map(|range| crate::css::FontFaceDecl {
                 family: "Geometry Transfer".into(), unicode_range: Some(range.into()),
                 weight: Some("400".into()),
                 size_adjust: adjusted.then(|| "125%".into()),

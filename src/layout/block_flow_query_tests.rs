@@ -5,7 +5,7 @@ use super::super::inline_layout::{block_flow_query_probe::Scope, block_flow_wrap
 fn bare(id: u32, display: Display) -> WebCore {
     let mut node = WebCore::new("span");
     node.node_id = id;
-    std::sync::Arc::make_mut(&mut node.style).display = display;
+    std::sync::Arc::make_mut(&mut node.style).box_.display = display;
     node
 }
 
@@ -58,7 +58,7 @@ fn block_flow_pair_parent_predicate_runs_in_original_order_even_when_only_is_fal
     let mut parent = bare(1, Display::Inline);
     let mut child = bare(2, Display::Inline);
     child.text = "not block-only".into();
-    std::sync::Arc::make_mut(&mut child.style).position = Position::Absolute;
+    std::sync::Arc::make_mut(&mut child.style).box_.position = Position::Absolute;
     parent.children.push(child);
     parent.children.push(bare(3, Display::Block));
     // The parent ignores the positioned child and proves true. Its retention
@@ -224,7 +224,7 @@ fn block_flow_pair_actual_block_loop_reduces_visits_without_normalization_prewal
         // Include the real loop and its independent normalization queries;
         // no precomputed summary is supplied to either path.
         layout_block_pass(&engine, &mut node, &rb,
-            &Constraints::new(300.0, 0.0, 0.0, 16.0, 16.0), None, false);
+            &Constraints::new(300.0, 0.0, 0.0, 16.0, 16.0), None, false, false);
         (node, scope.visits())
     };
     let (actual, actual_visits) = run(false);

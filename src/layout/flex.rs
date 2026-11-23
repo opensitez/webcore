@@ -7,6 +7,7 @@ use crate::types::*;
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Weak};
+use crate::stack_frames::own_frame;
 
 const MAX_CONTENT_HEIGHT_MEMO_ENTRIES: usize = 2048;
 const MAX_CONTENT_HEIGHT_CONTEXTS: usize = 4;
@@ -14,8 +15,14 @@ const MAX_CONTENT_HEIGHT_INPUT_BYTES: usize = 16_384;
 const MAX_CONTENT_HEIGHT_CAPTURE_NODES: usize = 16_384;
 
 #[cfg(test)]
+#[path = "flex_unused_stretch_box_tests.rs"]
+mod unused_stretch_box_tests;
+
+#[cfg(test)]
 thread_local! {
     static FLEX_MULTI_COLUMN_REUSE_DISABLED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// `layout_flex_pass` runs, for the auto-scrollbar re-pass bound test.
+    static FLEX_PASSES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static FLEX_MULTI_COLUMN_REUSES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static FLEX_COLD_REJECTION_COUNTS: std::cell::Cell<[usize; 16]> = const { std::cell::Cell::new([0; 16]) };
     static CONTENT_MIN_WIDTH_REUSE_DISABLED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
@@ -95,6 +102,122 @@ impl FlexResolveScratch {
         self.min_violators.clear();
         self.max_violators.clear();
     }
+}
+
+/// Prefix sums for the balancing runs: `sum[i]` is the size of the first `i`
+/// items and `shown[i]` how many of them are visible (gaps sit between
+/// visible items only).
+struct BalanceRuns {
+    sum: Vec<f64>,
+    shown: Vec<usize>,
+    gap: f64,
+}
+
+impl BalanceRuns {
+    fn new(sizes: &[f32], visible: &[bool], gap: f32) -> Self {
+        let mut sum = Vec::with_capacity(sizes.len() + 1);
+        let mut shown = Vec::with_capacity(sizes.len() + 1);
+        sum.push(0.0);
+        shown.push(0);
+        for (i, size) in sizes.iter().enumerate() {
+            sum.push(sum[i] + size.max(0.0) as f64);
+            shown.push(shown[i] + usize::from(visible.get(i).copied().unwrap_or(true)));
+        }
+        Self { sum, shown, gap: gap.max(0.0) as f64 }
+    }
+
+    /// The line size of items `a..b`.
+    fn run(&self, a: usize, b: usize) -> f64 {
+        self.sum[b] - self.sum[a] + self.gap * (self.shown[b] - self.shown[a]).saturating_sub(1) as f64
+    }
+}
+
+/// Item count and line count above which balancing falls back to greedy
+/// collection (the dynamic programme is quadratic in the item count).
+const BALANCE_ITEM_LIMIT: usize = 4000;
+const BALANCE_TABLE_LIMIT: usize = 4_000_000;
+
+/// The smallest possible longest line when `sizes` are divided into exactly
+/// `lines` contiguous non-empty lines. This is the main size a balanced flex
+/// container with an indefinite main size takes, and its max-content size
+/// (css-flexbox-2 §6.1: WPT `balance-line-count-intrinsic-*`).
+pub(crate) fn balanced_longest_line(sizes: &[f32], visible: &[bool], gap: f32, lines: usize) -> Option<f32> {
+    let n = sizes.len();
+    if n == 0 || n > BALANCE_ITEM_LIMIT { return None; }
+    let lines = lines.clamp(1, n);
+    if lines.saturating_mul(n + 1) > BALANCE_TABLE_LIMIT { return None; }
+    let runs = BalanceRuns::new(sizes, visible, gap);
+    // best[i]: the smallest longest line for items i.. in the current number
+    // of lines.
+    let mut best: Vec<f64> = (0..=n).map(|i| if i < n { runs.run(i, n) } else { f64::INFINITY }).collect();
+    for k in 2..=lines {
+        let mut next = vec![f64::INFINITY; n + 1];
+        for i in 0..=n.saturating_sub(k) {
+            let mut value = f64::INFINITY;
+            for e in i + 1..=n + 1 - k {
+                let candidate = runs.run(i, e).max(best[e]);
+                value = value.min(candidate);
+            }
+            next[i] = value;
+        }
+        best = next;
+    }
+    best[0].is_finite().then_some(best[0] as f32)
+}
+
+/// Divide flex items into exactly `lines` lines (css-flexbox-2 §9.7): every
+/// line holds at least one item and fits `inner` unless it is a single item,
+/// the sum of squared differences between each line size and `inner` is
+/// minimised, and among equal minima the earliest lines take the most items.
+/// `sizes` are outer hypothetical main sizes, floored at zero here. An
+/// infinite `inner` balances against the smallest possible longest line.
+/// Returns the item count of each line, or `None` past the size limits.
+pub(crate) fn balance_flex_lines(sizes: &[f32], visible: &[bool], gap: f32, inner: f32, lines: usize)
+    -> Option<Vec<usize>>
+{
+    let n = sizes.len();
+    if n == 0 || n > BALANCE_ITEM_LIMIT { return None; }
+    let lines = lines.clamp(1, n);
+    if lines.saturating_mul(n + 1) > BALANCE_TABLE_LIMIT { return None; }
+    let inner = if inner.is_finite() { inner } else { balanced_longest_line(sizes, visible, gap, lines)? };
+    let runs = BalanceRuns::new(sizes, visible, gap);
+    let inner = inner as f64;
+    let fits = |a: usize, b: usize| b - a == 1 || runs.run(a, b) <= inner + 1e-3;
+    let cost = |a: usize, b: usize| { let error = inner - runs.run(a, b); error * error };
+    // table[k][i]: the least error for items i.. in exactly k lines.
+    let mut table: Vec<Vec<f64>> = Vec::with_capacity(lines + 1);
+    table.push((0..=n).map(|i| if i == n { 0.0 } else { f64::INFINITY }).collect());
+    for k in 1..=lines {
+        let previous = &table[k - 1];
+        let mut row = vec![f64::INFINITY; n + 1];
+        for i in 0..=n.saturating_sub(k) {
+            let mut value = f64::INFINITY;
+            for e in i + 1..=n + 1 - k {
+                if !fits(i, e) { break; }
+                if previous[e].is_finite() { value = value.min(cost(i, e) + previous[e]); }
+            }
+            row[i] = value;
+        }
+        table.push(row);
+    }
+    if !table[lines][0].is_finite() { return None; }
+    let mut counts = Vec::with_capacity(lines);
+    let mut i = 0;
+    for k in (1..=lines).rev() {
+        let target = table[k][i];
+        let tolerance = 1e-3 + target.abs() * 1e-9;
+        let mut chosen = None;
+        for e in i + 1..=n + 1 - k {
+            if !fits(i, e) { break; }
+            if table[k - 1][e].is_finite() && cost(i, e) + table[k - 1][e] <= target + tolerance {
+                chosen = Some(e);
+            }
+        }
+        let e = chosen?;
+        counts.push(e - i);
+        i = e;
+    }
+    Some(counts)
 }
 
 fn unfrozen_factor_sums(
@@ -303,6 +426,28 @@ fn measure_flex_max_width(
     }
 }
 
+/// An image's max-content width for its flex base size: the natural width,
+/// before its own `min-width`/`max-width`, which clamp the hypothetical size
+/// and not the base size (Flexbox §9.2 step 3E). The flex algorithm then
+/// distributes free space from the unclamped base (WPT
+/// `flex-aspect-ratio-img-row-007`: a 1px image with `min-width:100px;
+/// flex:1 0 auto` beside a `flex:1 0 1px` item ends 100px wide, not 149.5).
+/// Only taken when a width limit is set, the height is free and the ratio
+/// is natural, where it is the only difference from `max_content_width`.
+fn unclamped_image_max_content_width(engine: &LayoutEngine, child: &WebCore) -> Option<f32> {
+    let box_ = &child.style.box_;
+    let limited = |len: &CssLength| !len.is_auto() && !len.is_none();
+    if !child.is_image_element() || !box_.width.is_auto() || !box_.height.is_auto()
+        || box_.aspect_ratio.is_some_and(|_| !box_.aspect_ratio_auto)
+        || !(limited(&box_.min_width) || limited(&box_.max_width))
+        || limited(&box_.min_height) || limited(&box_.max_height)
+    {
+        return None;
+    }
+    let (width, height) = engine.intrinsic_dimensions(child)?;
+    (width > 0.0 && height > 0.0).then_some(width)
+}
+
 fn measure_flex_width_limit(
     engine: &LayoutEngine, child: &WebCore, length: &CssLength,
     content_w: f32, child_font: f32, root_font_px: f32,
@@ -314,6 +459,16 @@ fn measure_flex_width_limit(
         FLEX_WIDTH_LIMIT_EVALUATIONS.with(|count| count.set(count.get() + 1));
     }
     engine.res_len_sizing(length, child, content_w, child_font, content_w, root_font_px)
+}
+
+/// A descendant (to `depth` levels) with a percentage `height`, `min-height`
+/// or `max-height`, whose intrinsic width can depend on a height basis.
+fn has_percentage_height_descendant(node: &WebCore, depth: usize) -> bool {
+    depth > 0 && node.effective_children().iter().any(|child| {
+        let box_ = &child.style.box_;
+        box_.height.has_percentage() || box_.max_height.has_percentage() || box_.min_height.has_percentage()
+            || has_percentage_height_descendant(child, depth - 1)
+    })
 }
 
 fn column_fit_content_width(
@@ -328,16 +483,17 @@ fn column_fit_content_width(
     // no admission prewalk or scope is introduced when the maximum fits.
     let reuse_pair = matches!(child.used_display(), Display::Grid | Display::InlineGrid)
         && matches!(child.tag.as_str(), "div" | "span" | "section" | "article" | "ul" | "ol")
-        && style.width.is_auto() && style.aspect_ratio.is_none()
+        && style.box_.width.is_auto() && style.box_.aspect_ratio.is_none()
         && !child.has_width_containment() && !child.skips_contents()
-        && style.grid_auto_flow == GridAutoFlow::Row
-        && !style.subgrid_columns && !style.subgrid_rows
+        && style.layout.grid_auto_flow == GridAutoFlow::Row
+        && !style.layout.subgrid_columns && !style.layout.subgrid_rows
         && style.rare().auto_repeat_columns.is_empty()
+        && style.rare().auto_repeat_rows.is_empty()
         && style.rare().grid_template_areas.is_empty()
-        && !style.column_gap.has_percentage()
+        && !style.layout.column_gap.has_percentage()
         && tracks.iter().any(|track| track.kind == GridTrackKind::Fixed && track.value > available_content)
         && tracks.iter().all(|track| matches!(track.kind, GridTrackKind::Fixed | GridTrackKind::Auto))
-        && engine.res_len(&style.column_gap, child_font, 0.0, root_font_px) >= 0.0
+        && engine.res_len(&style.layout.column_gap, child_font, 0.0, root_font_px) >= 0.0
         && engine.flex_content_height_memo.0.borrow().as_ref()
             .is_some_and(|memo| memo.eligible.contains(&child.node_id));
     #[cfg(test)]
@@ -345,12 +501,12 @@ fn column_fit_content_width(
         && !FLEX_COLUMN_GRID_PAIR_REUSE_DISABLED.with(|disabled| disabled.get());
     let reuse_pair = reuse_pair && child.effective_children().iter().all(|item| {
         item.used_display() != Display::Contents
-            && !item.style.min_width.has_percentage()
-            && item.style.grid_column_start == 0 && item.style.grid_column_end == 0
-            && item.style.grid_row_start == 0 && item.style.grid_row_end == 0
-            && item.style.grid_column_start_name.is_empty() && item.style.grid_column_end_name.is_empty()
-            && item.style.grid_row_start_name.is_empty() && item.style.grid_row_end_name.is_empty()
-            && item.style.grid_area.is_empty()
+            && !item.style.box_.min_width.has_percentage()
+            && item.style.layout.grid_column_start == 0 && item.style.layout.grid_column_end == 0
+            && item.style.layout.grid_row_start == 0 && item.style.layout.grid_row_end == 0
+            && item.style.layout.grid_column_start_name.is_empty() && item.style.layout.grid_column_end_name.is_empty()
+            && item.style.layout.grid_row_start_name.is_empty() && item.style.layout.grid_row_end_name.is_empty()
+            && item.style.layout.grid_area.is_empty()
     });
     if reuse_pair {
         engine.check_geometry_cancellation();
@@ -392,35 +548,35 @@ fn certified_row_fit_content_overflow(
     let style = &child.style;
     if !available.is_finite() || available < 0.0
         || !matches!(child.used_display(), Display::Flex | Display::InlineFlex)
-        || !matches!(style.flex_direction, FlexDirection::Row | FlexDirection::RowReverse)
-        || style.flex_wrap != FlexWrap::Nowrap
+        || !matches!(style.layout.flex_direction, FlexDirection::Row | FlexDirection::RowReverse)
+        || style.layout.flex_wrap != FlexWrap::Nowrap
         || !matches!(child.tag.as_str(), "div" | "span" | "section" | "article" | "ul" | "ol")
-        || !style.width.is_auto() || style.aspect_ratio.is_some()
+        || !style.box_.width.is_auto() || style.box_.aspect_ratio.is_some()
         || child.has_width_containment() || child.skips_contents()
         || !child.text.is_empty() || !style.before_content.is_empty() || !style.after_content.is_empty()
         || !engine.flex_content_height_memo.is_eligible(child.node_id)
     { return false; }
     let nonnegative = |length: &CssLength| matches!(length, CssLength::Zero)
         || matches!(length, CssLength::Px(value) if value.is_finite() && *value >= 0.0);
-    if !nonnegative(&style.column_gap) { return false; }
+    if !nonnegative(&style.layout.column_gap) { return false; }
     // The scalar maximum sums these definite bases, nonnegative outer edges
     // and gaps. One oversized basis proves both scalar queries are consumed.
     let mut oversized = false;
     for item in child.effective_children() {
         engine.check_geometry_cancellation();
         if item.used_display() == Display::None
-            || matches!(item.style.position, Position::Absolute | Position::Fixed)
+            || matches!(item.style.box_.position, Position::Absolute | Position::Fixed)
             || item.is_text_node() && item.text.chars().all(|c| c.is_ascii_whitespace())
         { continue; }
         if !matches!(item.tag.as_str(), "div" | "span" | "section" | "article" | "li") {
             return false;
         }
-        let CssLength::Px(basis) = item.style.flex_basis else { return false; };
-        if !basis.is_finite() || basis < 0.0 || !item.style.flex_grow.is_finite()
-            || item.style.flex_grow < 0.0
-            || ![&item.style.margin_left, &item.style.margin_right,
-                &item.style.padding_left, &item.style.padding_right,
-                &item.style.border_left_width, &item.style.border_right_width]
+        let CssLength::Px(basis) = item.style.layout.flex_basis else { return false; };
+        if !basis.is_finite() || basis < 0.0 || !item.style.layout.flex_grow.is_finite()
+            || item.style.layout.flex_grow < 0.0
+            || ![&item.style.spacing.margin_left, &item.style.spacing.margin_right,
+                &item.style.spacing.padding_left, &item.style.spacing.padding_right,
+                &item.style.border.border_left_width, &item.style.border.border_right_width]
                 .into_iter().all(nonnegative)
         { return false; }
         oversized |= basis > available;
@@ -574,12 +730,12 @@ mod column_row_pair_tests {
         for mutation in 0..7 {
             let mut row = original.clone();
             match mutation {
-                0 => std::sync::Arc::make_mut(&mut row.style).flex_wrap = FlexWrap::Wrap,
-                1 => std::sync::Arc::make_mut(&mut row.style).column_gap = CssLength::Px(-1.0),
-                2 => std::sync::Arc::make_mut(&mut row.children[0].style).margin_left = CssLength::Percent(10.0),
-                3 => std::sync::Arc::make_mut(&mut row.children[0].style).flex_basis = CssLength::Percent(100.0),
-                4 => std::sync::Arc::make_mut(&mut row.children[0].style).flex_basis = CssLength::Px(f32::NAN),
-                5 => std::sync::Arc::make_mut(&mut row.children[0].style).subgrid_columns = true,
+                0 => std::sync::Arc::make_mut(&mut row.style).layout.flex_wrap = FlexWrap::Wrap,
+                1 => std::sync::Arc::make_mut(&mut row.style).layout.column_gap = CssLength::Px(-1.0),
+                2 => std::sync::Arc::make_mut(&mut row.children[0].style).spacing.margin_left = CssLength::Percent(10.0),
+                3 => std::sync::Arc::make_mut(&mut row.children[0].style).layout.flex_basis = CssLength::Percent(100.0),
+                4 => std::sync::Arc::make_mut(&mut row.children[0].style).layout.flex_basis = CssLength::Px(f32::NAN),
+                5 => std::sync::Arc::make_mut(&mut row.children[0].style).layout.subgrid_columns = true,
                 _ => row.children[0].tag = "widget".into(),
             }
             engine.component_registry.register("widget", std::sync::Arc::new(|_, _| (80.0, 20.0)),
@@ -631,6 +787,64 @@ struct RowItemSizing {
     basis_is_content: bool,
     transferred_main: Option<f32>,
     height_constrained_image_width: Option<f32>,
+    /// An image's content size suggestion from a definite height when its
+    /// own `width` or `flex-basis` kept `height_constrained_image_width` out.
+    image_min_suggestion: Option<f32>,
+    /// Content height of an item stretched in a definite single-line row,
+    /// which is definite (Flexbox §9.8 item 1), so percentage heights in its
+    /// content resolve while its max-content flex base size is measured.
+    stretched_height: Option<f32>,
+    /// Compat: items of a legacy `-webkit-box` have no automatic minimum
+    /// size (WPT compat `webkit-box-item-shrink-001`).
+    no_auto_minimum: bool,
+}
+
+/// Whether `flex-basis` names the item's own main size: `auto`, or a
+/// `calc-size(auto, …)` (css-values-5 §6.2), whose basis is that `auto`.
+fn flex_basis_defers_to_size(basis: &CssLength) -> bool {
+    match basis {
+        CssLength::CalcSize(value) => value.basis == crate::types::CalcSizeBasis::Auto,
+        CssLength::Auto | CssLength::Anchor(_) => basis.is_auto(),
+        _ => false,
+    }
+}
+
+/// The sizing keyword an intrinsic `calc-size()` basis names; other
+/// intrinsic keywords unchanged.
+fn calc_size_basis_keyword(kind: CssLength) -> CssLength {
+    match kind {
+        CssLength::CalcSize(value) => value.intrinsic_basis().unwrap_or(CssLength::FitContent),
+        kind => kind,
+    }
+}
+
+/// css-values-5 §6.2: the flex base size `base`, sized for the basis
+/// keyword, through a `calc-size()` on `flex-basis` (WPT
+/// `calc-size-flex-basis-on-row/column`). With `own_size`, the item's own
+/// intrinsic-basis `calc-size()` main size, which the base was sized as the
+/// keyword of, passes it through first (a row's measurement does not apply
+/// it; a column's layout measurement already has). A `stretch` basis is the
+/// item's stretch-fit size, `stretch_size`. Content-box px throughout.
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn calc_size_flex_base(engine: &LayoutEngine, child: &WebCore, is_row: bool, own_size: bool, base: f32,
+    stretch_size: Option<f32>, irb: &ResolvedBox, container_main: f32, child_font: f32, root_font_px: f32) -> f32 {
+    let (main, inner) = if is_row { (&child.style.box_.width, irb.inner_h_space()) }
+        else { (&child.style.box_.height, irb.inner_v_space()) };
+    let basis = &child.style.layout.flex_basis;
+    let mut size = base;
+    if own_size && flex_basis_defers_to_size(basis) && main.intrinsic().is_some() {
+        size = super::calc_size_through(engine, main, &child.style, size, inner, container_main, child_font,
+            root_font_px);
+    }
+    if let CssLength::CalcSize(value) = basis {
+        if value.basis == crate::types::CalcSizeBasis::Stretch && let Some(stretch) = stretch_size {
+            size = stretch;
+        }
+        size = super::calc_size_through(engine, basis, &child.style, size, inner, container_main, child_font,
+            root_font_px);
+    }
+    size
 }
 
 // The immutable item borrow ends with this function, before any item layout.
@@ -638,7 +852,8 @@ fn measure_row_item_main_sizes(
     engine: &LayoutEngine, child: &WebCore, irb: &ResolvedBox, input: RowItemSizing,
 ) -> (f32, f32, f32) {
     let RowItemSizing { content_w, font_px, root_font_px, child_font,
-        intrinsic_basis, basis_is_content, transferred_main, height_constrained_image_width } = input;
+        intrinsic_basis, basis_is_content, transferred_main, height_constrained_image_width,
+        image_min_suggestion, stretched_height, no_auto_minimum } = input;
     let eligible = engine.flex_content_height_memo.0.borrow().as_ref()
         .is_some_and(|memo| memo.eligible.contains(&child.node_id));
     let reuse_content_min_width = eligible && intrinsic_basis.as_ref()
@@ -646,44 +861,46 @@ fn measure_row_item_main_sizes(
     #[cfg(test)]
     let reuse_content_min_width = reuse_content_min_width
         && !CONTENT_MIN_WIDTH_REUSE_DISABLED.with(|disabled| disabled.get());
-    let reuse_max_width = eligible && child.style.min_width == child.style.max_width;
+    let reuse_max_width = eligible && child.style.box_.min_width == child.style.box_.max_width;
     #[cfg(test)]
     let reuse_max_width = reuse_max_width
         && !FLEX_WIDTH_LIMIT_REUSE_DISABLED.with(|disabled| disabled.get());
 
-    let bb_main = if child.style.box_sizing == BoxSizing::BorderBox {
+    let bb_main = if child.style.box_.box_sizing == BoxSizing::BorderBox {
         irb.padding_left + irb.padding_right + irb.border_left + irb.border_right
     } else { 0.0 };
-    let specified_minimum_cap = (child.style.min_width.is_auto()
-        && !child.style.width.is_auto()
-        && child.style.width.intrinsic().is_none()).then(|| {
-            (engine.res_len(&child.style.width, child_font, content_w, root_font_px) - bb_main).max(0.0)
+    let specified_minimum_cap = (child.style.box_.min_width.is_auto()
+        && !child.style.box_.width.is_auto()
+        && child.style.box_.width.intrinsic().is_none()).then(|| {
+            (engine.res_len(&child.style.box_.width, child_font, content_w, root_font_px) - bb_main).max(0.0)
         });
-    let definite_maximum = (!child.style.max_width.is_auto() && !child.style.max_width.is_none()
-        && child.style.max_width.intrinsic().is_none()).then(|| {
-            (engine.res_len(&child.style.max_width, child_font, content_w, root_font_px) - bb_main).max(0.0)
+    let definite_maximum = (!child.style.box_.max_width.is_auto() && !child.style.box_.max_width.is_none()
+        && child.style.box_.max_width.intrinsic().is_none()).then(|| {
+            (engine.res_len(&child.style.box_.max_width, child_font, content_w, root_font_px) - bb_main).max(0.0)
         });
     // Resolve only scalar inputs, once. A zero cap annihilates both content and
     // ratio suggestions, even for shrinkable items. Excluding that request
     // before memo admission also avoids a now-unused subtree prewalk.
-    let zero_auto_minimum = eligible
-        && (specified_minimum_cap == Some(0.0) || definite_maximum == Some(0.0));
+    let zero_auto_minimum = no_auto_minimum || (eligible
+        && (specified_minimum_cap == Some(0.0) || definite_maximum == Some(0.0)));
     #[cfg(test)]
     let zero_auto_minimum = zero_auto_minimum
         && !FLEX_ZERO_MINIMUM_ELISION_DISABLED.with(|disabled| disabled.get());
 
     let basis_queries = if let Some(kind) = &intrinsic_basis {
         if matches!(kind, CssLength::MinContent | CssLength::MaxContent) { 1 } else { 2 }
+    } else if height_constrained_image_width.is_some() {
+        0
     } else if basis_is_content {
         1
-    } else if height_constrained_image_width.is_some() || !child.style.flex_basis.is_auto()
-        || !child.style.width.is_auto() || transferred_main.is_some()
+    } else if !child.style.layout.flex_basis.is_auto()
+        || !child.style.box_.width.is_auto() || transferred_main.is_some()
     { 0 } else { 1 };
-    let max_query = child.style.max_width.intrinsic().is_some();
-    let min_query = if child.style.min_width.intrinsic().is_some() {
+    let max_query = child.style.box_.max_width.intrinsic().is_some();
+    let min_query = if child.style.box_.min_width.intrinsic().is_some() {
         !(max_query && reuse_max_width)
     } else {
-        child.style.min_width.is_auto() && matches!(child.style.overflow_x, Overflow::Visible | Overflow::Clip)
+        child.style.box_.min_width.is_auto() && matches!(child.style.box_.overflow_x, Overflow::Visible | Overflow::Clip)
             && height_constrained_image_width.is_none() && !reuse_content_min_width
             && !zero_auto_minimum
     };
@@ -703,7 +920,7 @@ fn measure_row_item_main_sizes(
 
     let basis_needs_max = intrinsic_basis.as_ref()
         .map_or(basis_queries > 0, |kind| !matches!(kind, CssLength::MinContent));
-    if use_memo && basis_needs_max && min_query && child.style.flex_shrink != 0.0 {
+    if use_memo && basis_needs_max && min_query && child.style.layout.flex_shrink != 0.0 {
         if let Some(sizes) = engine.nowrap_flex_intrinsic_sizes(child, font_px, root_font_px,
             false, None, super::IntrinsicHeightBasis::default()) {
             // Admission requires an automatic preferred width, so honoring it
@@ -715,6 +932,15 @@ fn measure_row_item_main_sizes(
         }
     }
 
+    // Both the max-content base size and the content size suggestion see the
+    // stretched height (WPT `flex-item-percentage-height-img-001`: a canvas
+    // with `height:100%` in a `flex-basis:0` item is 200px wide, not its
+    // natural 400px). Measured once, on first use.
+    let stretched = std::cell::OnceCell::new();
+    let stretched_sizes = || stretched_height.map(|height| *stretched.get_or_init(|| {
+        let _profile = crate::profile::span(crate::profile::Phase::LayoutIntrinsic);
+        engine.intrinsic_sizes_with_stretched_height(child, font_px, root_font_px, None, height)
+    }));
     let mut measured_content_min_width = None;
     let basis_main = if let Some(kind) = intrinsic_basis {
         match kind {
@@ -723,7 +949,26 @@ fn measure_row_item_main_sizes(
                 measured_content_min_width = reuse_content_min_width.then_some(width);
                 width
             }
-            CssLength::MaxContent => measure_flex_max_width(engine, child, font_px, root_font_px, true),
+            CssLength::MaxContent if !inline_axis_is_horizontal(child.style.text.writing_mode)
+                && !flex_basis_defers_to_size(&child.style.layout.flex_basis)
+                && stretched_height.is_some() =>
+            {
+                // An explicit basis replaces the item's preferred width.
+                engine.max_content_width_inner(child, font_px, root_font_px, false, None,
+                    super::IntrinsicHeightBasis { containing: None, forced_content: stretched_height })
+            }
+            CssLength::MaxContent => stretched_sizes().map(|sizes| sizes.max_content)
+                .unwrap_or_else(|| measure_flex_max_width(engine, child, font_px, root_font_px, true)),
+            // The cross size determines the orthogonal item's wrap and
+            // both physical width contributions. Keep that same basis
+            // when fitting the item between its min and max widths.
+            CssLength::FitContent if !inline_axis_is_horizontal(child.style.text.writing_mode)
+                && stretched_height.is_some() =>
+            {
+                let sizes = stretched_sizes().unwrap();
+                measured_content_min_width = reuse_content_min_width.then_some(sizes.min_content);
+                sizes.max_content.min((content_w - irb.h_space()).max(0.0)).max(sizes.min_content)
+            }
             _ => {
                 let mn = measure_content_min_width(engine, child, font_px, root_font_px);
                 measured_content_min_width = reuse_content_min_width.then_some(mn);
@@ -731,37 +976,48 @@ fn measure_row_item_main_sizes(
                 mx.min((content_w - irb.h_space()).max(0.0)).max(mn)
             }
         }
+    } else if let Some(width) = height_constrained_image_width {
+        // A stretched canvas under `flex-basis: content` sizes from the
+        // transferred height too (Chrome 154; WPT `flexbox-flex-basis-content-001a`).
+        width
     } else if basis_is_content {
         measure_flex_max_width(engine, child, font_px, root_font_px, true)
-    } else if let Some(width) = height_constrained_image_width {
-        width
-    } else if !child.style.flex_basis.is_auto() {
-        let raw = engine.res_len(&child.style.flex_basis, child_font, content_w, root_font_px);
-        if child.style.box_sizing == BoxSizing::BorderBox {
+    } else if !child.style.layout.flex_basis.is_auto() {
+        let raw = engine.res_len(&child.style.layout.flex_basis, child_font, content_w, root_font_px);
+        if child.style.box_.box_sizing == BoxSizing::BorderBox {
             (raw - irb.border_left - irb.border_right - irb.padding_left - irb.padding_right).max(0.0)
         } else { raw.max(0.0) }
-    } else if !child.style.width.is_auto() {
-        let raw = engine.res_len(&child.style.width, child_font, content_w, root_font_px);
-        if child.style.box_sizing == BoxSizing::BorderBox {
+    } else if !child.style.box_.width.is_auto() {
+        let raw = engine.res_len(&child.style.box_.width, child_font, content_w, root_font_px);
+        if child.style.box_.box_sizing == BoxSizing::BorderBox {
             (raw - irb.border_left - irb.border_right - irb.padding_left - irb.padding_right).max(0.0)
         } else { raw.max(0.0) }
     } else if let Some(transferred) = transferred_main {
         transferred
+    } else if let Some(sizes) = stretched_sizes() {
+        sizes.max_content
+    } else if let Some(natural) = unclamped_image_max_content_width(engine, child) {
+        natural
     } else {
         let _profile = crate::profile::span(crate::profile::Phase::LayoutIntrinsic);
         measure_flex_max_width(engine, child, font_px, root_font_px, false)
     };
+    let basis_main = if matches!(child.style.layout.flex_basis, CssLength::CalcSize(_))
+        || matches!(child.style.box_.width, CssLength::CalcSize(_)) {
+        calc_size_flex_base(engine, child, true, true, basis_main, Some((content_w - irb.h_space()).max(0.0)),
+            irb, content_w, child_font, root_font_px)
+    } else { basis_main };
     let mut measured_max_width = None;
     let max_main = if let Some(maximum) = definite_maximum {
         maximum
-    } else if child.style.max_width.intrinsic().is_some()
-        || (!child.style.max_width.is_none() && !child.style.max_width.is_auto())
+    } else if child.style.box_.max_width.intrinsic().is_some()
+        || (!child.style.box_.max_width.is_none() && !child.style.box_.max_width.is_auto())
     {
         measured_max_width = measure_flex_width_limit(
-            engine, child, &child.style.max_width, content_w, child_font, root_font_px,
+            engine, child, &child.style.box_.max_width, content_w, child_font, root_font_px,
         );
         measured_max_width.unwrap_or_else(|| {
-            (engine.res_len(&child.style.max_width, child_font, content_w, root_font_px) - bb_main).max(0.0)
+            (engine.res_len(&child.style.box_.max_width, child_font, content_w, root_font_px) - bb_main).max(0.0)
         })
     } else { f32::MAX };
     let automatic_minimum_cap = specified_minimum_cap.unwrap_or(f32::MAX).min(max_main);
@@ -769,37 +1025,58 @@ fn measure_row_item_main_sizes(
     // hypothetical size, wrapping, freezing, or the final size. Keep basis and
     // maximum queries intact; only the otherwise-unused content suggestion is
     // elided. Pass eligibility retains callback/subgrid evaluation semantics.
-    let inert_auto_minimum = eligible && child.style.flex_shrink == 0.0
-        && child.style.flex_grow >= 0.0 && basis_main.is_finite()
+    // A `calc-size()` minimum can exceed the base, so it is never inert.
+    let inert_auto_minimum = eligible && child.style.layout.flex_shrink == 0.0
+        && !matches!(child.style.box_.min_width, CssLength::CalcSize(_))
+        && child.style.layout.flex_grow >= 0.0 && basis_main.is_finite()
         && automatic_minimum_cap.is_finite() && automatic_minimum_cap <= basis_main;
     #[cfg(test)]
     let inert_auto_minimum = inert_auto_minimum
         && !FLEX_INERT_ROW_MINIMUM_ELISION_DISABLED.with(|disabled| disabled.get());
-    let min_main = if child.style.min_width.intrinsic().is_some() || !child.style.min_width.is_auto() {
+    let min_main = if child.style.box_.min_width.intrinsic().is_some() || !child.style.box_.min_width.is_auto() {
         // Only the limits share child_font/available width; the basis can differ.
         measured_max_width.filter(|_| reuse_max_width)
             .or_else(|| measure_flex_width_limit(
-                engine, child, &child.style.min_width, content_w, child_font, root_font_px,
+                engine, child, &child.style.box_.min_width, content_w, child_font, root_font_px,
             )).unwrap_or_else(|| {
-                (engine.res_len(&child.style.min_width, child_font, content_w, root_font_px) - bb_main).max(0.0)
+                (engine.res_len(&child.style.box_.min_width, child_font, content_w, root_font_px) - bb_main).max(0.0)
             })
-    } else if !matches!(child.style.overflow_x, Overflow::Visible | Overflow::Clip) {
-        0.0
-    } else if zero_auto_minimum || inert_auto_minimum {
-        0.0
     } else {
-        let mut minimum = height_constrained_image_width.unwrap_or_else(|| {
-            measured_content_min_width.unwrap_or_else(|| {
-                measure_content_min_width(engine, child, font_px, root_font_px)
-            })
-        });
-        if let Some(transferred) = transferred_main {
-            minimum = if child.is_image_element() { minimum.min(transferred) } else { minimum.max(transferred) };
-        }
-        if let Some(specified) = specified_minimum_cap {
-            minimum = minimum.min(specified);
-        }
-        minimum.min(max_main).max(0.0)
+        let automatic = if !matches!(child.style.box_.overflow_x, Overflow::Visible | Overflow::Clip) {
+            0.0
+        } else if zero_auto_minimum || inert_auto_minimum {
+            0.0
+        } else {
+            let mut minimum = height_constrained_image_width.or(image_min_suggestion).unwrap_or_else(|| {
+                measured_content_min_width.unwrap_or_else(|| {
+                    if let Some(height) = stretched_height
+                        && matches!(child.used_display(), Display::Table | Display::InlineTable)
+                        && !inline_axis_is_horizontal(child.style.text.writing_mode)
+                    {
+                        // Measure the vertical table's content at the row's
+                        // inline size. Its preferred width caps this minimum below.
+                        engine.min_content_width_inner(child, font_px, root_font_px, false, None,
+                            super::IntrinsicHeightBasis { containing: None, forced_content: Some(height) })
+                    } else {
+                        stretched_sizes().map(|sizes| sizes.min_content)
+                            .unwrap_or_else(|| measure_content_min_width(engine, child, font_px, root_font_px))
+                    }
+                })
+            });
+            if let Some(transferred) = transferred_main {
+                minimum = if child.is_image_element() { minimum.min(transferred) } else { minimum.max(transferred) };
+            }
+            if let Some(specified) = specified_minimum_cap {
+                minimum = minimum.min(specified);
+            }
+            minimum.min(max_main).max(0.0)
+        };
+        // css-values-5 §6.2: `min-width: calc-size(auto, …)` passes the
+        // automatic minimum through (WPT `calc-size-flex-001…003`, `-009`).
+        if let CssLength::CalcSize(_) = &child.style.box_.min_width {
+            super::calc_size_through(engine, &child.style.box_.min_width, &child.style, automatic,
+                irb.inner_h_space(), content_w, child_font, root_font_px)
+        } else { automatic }
     };
     (basis_main, min_main, max_main)
 }
@@ -826,10 +1103,10 @@ struct ContentHeightCapture {
 impl ContentHeightCapture {
     fn new(node: &WebCore, parent: Option<(u32, bool, usize)>) -> Self {
         Self {
-            display: node.used_display(), position: node.style.position,
+            display: node.used_display(), position: node.style.box_.position,
             positioned_cb: super::establishes_positioned_containing_block(node),
             fixed_cb: super::establishes_fixed_positioned_containing_block(node),
-            visibility: node.style.content_visibility, parent,
+            visibility: node.style.box_.content_visibility, parent,
             children: node.children.len(),
             shadow_children: node.shadow_root.as_ref().map_or(0, |shadow| shadow.children.len()),
         }
@@ -957,8 +1234,8 @@ impl ContentHeightMemo {
             if consumer_scope { capture(node, state, parent); }
             let mut excluded = engine.component_registry.get_component(&node.tag).is_some()
                 || engine.component_registry.map.contains_key(&node.tag)
-                || node.style.subgrid_columns || node.style.subgrid_rows;
-            let mut positioned = matches!(node.style.position,
+                || node.style.layout.subgrid_columns || node.style.layout.subgrid_rows;
+            let mut positioned = matches!(node.style.box_.position,
                 Position::Absolute | Position::Fixed | Position::Sticky);
             for (index, child) in node.children.iter().enumerate() {
                 let (child_excluded, child_positioned, child_flex) = collect(engine, child, state,
@@ -1010,7 +1287,7 @@ impl ContentHeightMemo {
         let query = engine.query_container_sizes.get();
         ContentHeightContext {
             lengths: [width, x, y, font, root_font, engine.viewport_w, engine.viewport_h,
-                engine.scale, engine.progressive_cutoff, pos.x, pos.y, pos.w, pos.h,
+                engine.scale, engine.progressive_cutoff.get(), pos.x, pos.y, pos.w, pos.h,
                 fixed.x, fixed.y, fixed.w, fixed.h].map(f32::to_bits),
             query: [query.width, query.height, query.inline, query.block]
                 .map(|value| value.map(f32::to_bits)),
@@ -1028,9 +1305,9 @@ impl ContentHeightMemo {
             || engine.used_border_widths.get().is_some()
             || node.layout.layout_dirty || node.has_dirty_layout_descendant
             || node.has_dirty_descendant
-            || matches!(node.style.position, Position::Absolute | Position::Fixed | Position::Sticky)
-            || node.style.content_visibility != ContentVisibility::Visible
-            || node.style.subgrid_columns || node.style.subgrid_rows
+            || matches!(node.style.box_.position, Position::Absolute | Position::Fixed | Position::Sticky)
+            || node.style.box_.content_visibility != ContentVisibility::Visible
+            || node.style.layout.subgrid_columns || node.style.layout.subgrid_rows
             || !state.captures.contains_key(&node.node_id) { return false; }
         fn visit(engine: &LayoutEngine, state: &ContentHeightMemoState, node: &WebCore,
             parent: Option<(u32, bool, usize)>, positioned: bool, fixed: bool,
@@ -1041,9 +1318,9 @@ impl ContentHeightMemo {
             if *capture != ContentHeightCapture::new(node, parent)
                 || engine.component_registry.get_component(&node.tag).is_some()
                 || engine.component_registry.map.contains_key(&node.tag)
-                || node.style.subgrid_columns || node.style.subgrid_rows
-                || node.style.content_visibility != ContentVisibility::Visible
-                || node.style.position == Position::Sticky { return false; }
+                || node.style.layout.subgrid_columns || node.style.layout.subgrid_rows
+                || node.style.box_.content_visibility != ContentVisibility::Visible
+                || node.style.box_.position == Position::Sticky { return false; }
             let hidden = hidden || capture.display == Display::None;
             if !hidden && (node.layout.layout_dirty || node.has_dirty_layout_descendant
                 || node.has_dirty_descendant) { return false; }
@@ -1071,7 +1348,7 @@ impl ContentHeightMemo {
         #[cfg(test)]
         if self.2.get() { return key; }
         if state.positioning_independent.contains(&node.node_id)
-            && !matches!(node.style.position, Position::Absolute | Position::Fixed | Position::Sticky)
+            && !matches!(node.style.box_.position, Position::Absolute | Position::Fixed | Position::Sticky)
         {
             // Only positioned layout reads these inherited rectangles. Keep
             // the actual content origin and every sizing/font/query input.
@@ -1298,23 +1575,23 @@ mod positioned_path_reuse_tests {
         for (count, positioned) in [(0, false), (0, true), (128, false), (128, true)] {
             let mut seed = WebCore::new("div");
             let style = Arc::make_mut(&mut seed.style);
-            style.display = Display::Flex; style.width = CssLength::Px(320.0);
-            style.height = CssLength::Px(80.0); style.position = Position::Relative;
+            style.box_.display = Display::Flex; style.box_.width = CssLength::Px(320.0);
+            style.box_.height = CssLength::Px(80.0); style.box_.position = Position::Relative;
             for _ in 0..count {
                 let mut child = WebCore::new("div");
                 let style = Arc::make_mut(&mut child.style);
-                style.width = CssLength::Px(2.0); style.height = CssLength::Px(5.0);
-                style.flex_shrink = 0.0; style.min_width = CssLength::Px(0.0);
+                style.box_.width = CssLength::Px(2.0); style.box_.height = CssLength::Px(5.0);
+                style.layout.flex_shrink = 0.0; style.box_.min_width = CssLength::Px(0.0);
                 seed.children.push(child);
             }
             let mut contents = WebCore::new("span");
-            Arc::make_mut(&mut contents.style).display = Display::Contents;
+            Arc::make_mut(&mut contents.style).box_.display = Display::Contents;
             for (position, display) in [(Position::Absolute, Display::Block),
                 (Position::Fixed, Display::Block), (Position::Absolute, Display::None)] {
                 let mut child = WebCore::new("div");
                 let style = Arc::make_mut(&mut child.style);
-                style.position = position; style.display = display;
-                style.width = CssLength::Px(10.0); style.height = CssLength::Px(8.0);
+                style.box_.position = position; style.box_.display = display;
+                style.box_.width = CssLength::Px(10.0); style.box_.height = CssLength::Px(8.0);
                 contents.children.push(child);
             }
             if positioned { seed.children.push(contents); }
@@ -1467,7 +1744,7 @@ fn collect_flex_children_filtered(node: &WebCore, positioned_only: bool) -> Vec<
             collect_inner(child, &mut path, &mut result, positioned_only);
             path.pop();
         } else if !positioned_only
-            || matches!(child.style.position, Position::Absolute | Position::Fixed) {
+            || matches!(child.style.box_.position, Position::Absolute | Position::Fixed) {
             result.push(FlexChildPath::new(&[idx]));
         }
     }
@@ -1483,7 +1760,7 @@ fn collect_inner(node: &WebCore, path: &mut Vec<usize>, result: &mut Vec<FlexChi
         if matches!(child.used_display(), Display::Contents) {
             collect_inner(child, path, result, positioned_only);
         } else if !positioned_only
-            || matches!(child.style.position, Position::Absolute | Position::Fixed) {
+            || matches!(child.style.box_.position, Position::Absolute | Position::Fixed) {
             result.push(FlexChildPath::new(path));
         }
         path.pop();
@@ -1494,6 +1771,32 @@ fn collect_inner(node: &WebCore, path: &mut Vec<usize>, result: &mut Vec<FlexChi
 // through a percentage-height replaced descendant's intrinsic ratio. Intrinsic
 // widths measured without a height basis would otherwise use the natural image
 // width even though layout displays it at a much smaller height.
+/// An image's width at its own definite `height` (resolved against
+/// `height_basis`), sent through its ratio, whatever its `width` says.
+fn image_width_at_specified_height(
+    engine: &LayoutEngine,
+    node: &WebCore,
+    height_basis: f32,
+    font_px: f32,
+    root_font_px: f32,
+) -> Option<f32> {
+    let (natural_w, natural_h) = engine.intrinsic_dimensions(node)?;
+    // A border-box height loses the padding and border, and min/max
+    // clamp it, before it transfers (css-ui-3 §5.1, CSS 2.1 §10.7; WPT
+    // `image-as-flexitem-size-007`: `height:30px` with 4px of vertical
+    // padding is a 26px content box, so 26px wide).
+    let rb = engine.res_box(&node.style, font_px, 0.0, root_font_px);
+    let edges = if node.style.box_.box_sizing == BoxSizing::BorderBox { rb.inner_v_space() } else { 0.0 };
+    let (minimum, maximum) = engine.resolved_content_height_limits(
+        &node.style, &rb, Some(height_basis), font_px, root_font_px);
+    let used_h = (engine.res_len(&node.style.box_.height, font_px, height_basis, root_font_px) - edges)
+        .max(0.0).min(maximum).max(minimum);
+    let ratio = node.style.box_.aspect_ratio
+        .filter(|ratio| *ratio > 0.0 && !node.style.box_.aspect_ratio_auto)
+        .or_else(|| (natural_h > 0.0).then_some(natural_w / natural_h))?;
+    Some(used_h * ratio)
+}
+
 fn single_replaced_width_at_height(
     engine: &LayoutEngine,
     node: &WebCore,
@@ -1502,17 +1805,12 @@ fn single_replaced_width_at_height(
     root_font_px: f32,
 ) -> Option<f32> {
     let child = if node.is_image_element() {
-        if !node.style.width.is_auto() || node.style.height.is_auto() {
+        if !node.style.box_.width.is_auto() || node.style.box_.height.is_auto() {
             return None;
         }
-        let (natural_w, natural_h) = engine.intrinsic_dimensions(node)?;
-        let used_h = engine.res_len(&node.style.height, font_px, height, root_font_px);
-        let ratio = node.style.aspect_ratio
-            .filter(|ratio| *ratio > 0.0 && !node.style.aspect_ratio_auto)
-            .or_else(|| (natural_h > 0.0).then_some(natural_w / natural_h))?;
-        return Some(used_h * ratio);
+        return image_width_at_specified_height(engine, node, height, font_px, root_font_px);
     } else {
-        if !node.style.width.is_auto() {
+        if !node.style.box_.width.is_auto() {
             return None;
         }
         let mut visible = node.effective_children().iter().filter(|child| {
@@ -1578,68 +1876,436 @@ fn measure_content_height_with_geometry(
     font_px: f32,
     root_font_px: f32,
 ) -> (f32, bool) {
-    let context = ContentHeightMemo::context(engine, content_w, content_x, content_y, font_px, root_font_px);
-    if let Some(height) = engine.flex_content_height_memo.get(engine, child, &context) {
+    measure_content_height_core(engine, child, content_w, content_x, content_y, font_px, root_font_px, false)
+}
+
+/// A column item's content-based flex base size: its content height before
+/// its own `min-height` clamps it. The flex base size is the max-content
+/// size and the hypothetical main size applies the minimum (§9.2 step 3E,
+/// 3; Chrome 154: a `min-height:80px; flex:1 0 auto` item with 1px of
+/// content in a 200px column next to a `flex:1 0 1px` sibling is 100px;
+/// WPT `flex-aspect-ratio-img-column-012`, `table-as-item-min-height-1`).
+/// Zero and intrinsic minimums keep the style untouched; otherwise the
+/// original style `Arc` is put back and no geometry ticket is issued.
+#[inline]
+fn measure_column_content_basis(
+    engine: &LayoutEngine,
+    child: &mut WebCore,
+    content_w: f32,
+    content_x: f32,
+    content_y: f32,
+    font_px: f32,
+    root_font_px: f32,
+) -> (f32, bool) {
+    let min = &child.style.box_.min_height;
+    let reset_min = !(matches!(min, CssLength::Auto | CssLength::Zero | CssLength::Px(0.0)) || min.intrinsic().is_some());
+    measure_content_height_core(engine, child, content_w, content_x, content_y, font_px, root_font_px, reset_min)
+}
+
+/// A horizontal column whose item is orthogonal sizes its flex basis in
+/// the item's inline axis. Measure that minimum on a copy: the real item's
+/// subsequent natural and final layouts need its actual style and ticket.
+#[inline(never)]
+fn measure_orthogonal_column_basis_minimum(engine: &LayoutEngine, child: &WebCore,
+    content_w: f32, font_px: f32, root_font_px: f32) -> f32
+{
+    let mut minimum = child.clone();
+    std::sync::Arc::make_mut(&mut minimum.style).box_.height = CssLength::MinContent;
+    minimum.layout.layout_dirty = true;
+    minimum.layout.intrinsic_dirty = true;
+    engine.layout_box(&mut minimum, &Constraints::new(content_w, 0.0, 0.0, font_px, root_font_px));
+    minimum.layout.content_rect.h
+}
+
+/// The content height of `child` laid out at `content_w`, through the
+/// per-pass numeric memo. With `reset_min`, measured without its
+/// `min-height` (the original style `Arc` is put back and no geometry
+/// ticket is issued). On the recursive path of nested columns, so the memo
+/// work and the style save and restore stay in frames of their own
+/// (`crate::stack_frames`).
+#[allow(clippy::too_many_arguments)]
+fn measure_content_height_core(
+    engine: &LayoutEngine,
+    child: &mut WebCore,
+    content_w: f32,
+    content_x: f32,
+    content_y: f32,
+    font_px: f32,
+    root_font_px: f32,
+    reset_min: bool,
+) -> (f32, bool) {
+    let original = if reset_min { reset_min_height(child) } else { None };
+    let measure = match begin_content_height_measure(engine, child, content_w, content_x, content_y,
+        font_px, root_font_px) {
+        Ok(height) => {
+            if let Some(original) = original { restore_min_height(child, original); }
+            return (height, false);
+        }
+        Err(measure) => measure,
+    };
+    engine.layout_box(
+        child,
+        &Constraints::new(content_w, content_x, content_y, font_px, root_font_px)
+            .with_independent_formatting_context(),
+    );
+    let (height, retains_geometry) = finish_content_height_measure(engine, child, measure);
+    match original {
+        Some(original) => {
+            restore_min_height(child, original);
+            (height, false)
+        }
+        None => (height, retains_geometry),
+    }
+}
+
+#[inline(never)]
+fn reset_min_height(child: &mut WebCore) -> Option<Arc<ComputedStyle>> {
+    let original = child.style.clone();
+    Arc::make_mut(&mut child.style).box_.min_height = CssLength::Auto;
+    child.layout.layout_dirty = true;
+    Some(original)
+}
+
+#[inline(never)]
+fn restore_min_height(child: &mut WebCore, original: Arc<ComputedStyle>) {
+    child.style = original;
+    child.layout.layout_dirty = true;
+}
+
+/// A memo hit, or `None` after counting the miss (tests).
+#[inline(never)]
+fn content_height_memo_hit(engine: &LayoutEngine, child: &WebCore, context: &ContentHeightContext)
+    -> Option<f32> {
+    if let Some(height) = engine.flex_content_height_memo.get(engine, child, context) {
         let _hot = crate::layout::perf::node_span("flex-height-memo-hit", child.node_id);
         #[cfg(test)]
         FLEX_CONTENT_HEIGHT_REQUESTS.with(|count| {
             let (hits, misses) = count.get();
             count.set((hits + 1, misses));
         });
-        return (height, false);
+        return Some(height);
     }
-    let _hot = crate::layout::perf::node_span("flex-height-measure", child.node_id);
     #[cfg(test)]
     FLEX_CONTENT_HEIGHT_REQUESTS.with(|count| {
         let (hits, misses) = count.get();
         count.set((hits, misses + 1));
     });
-    let saved = if child.style.height.is_auto() {
-        None
-    } else {
-        let h = child.style.height.clone();
-        std::sync::Arc::make_mut(&mut child.style).height = CssLength::Auto;
-        Some(h)
-    };
-    if saved.is_some() {
-        child.layout.layout_dirty = true;
-    }
-    engine.layout_box(
-        child,
-        &Constraints::new(content_w, content_x, content_y, font_px, root_font_px)
-            .with_independent_formatting_context(),
-    );
+    None
+}
+
+/// A measurement in progress: the memo key and the saved `height` wait on
+/// the heap, out of the recursive frame, while the item lays out.
+struct HeightMeasure {
+    context: ContentHeightContext,
+    saved: Option<CssLength>,
+    _hot: crate::layout::perf::LayoutNodeSpan,
+}
+
+/// The memo hit, or the measurement to make (its `height` set to `auto`).
+#[allow(clippy::too_many_arguments)]
+#[inline(never)]
+fn begin_content_height_measure(engine: &LayoutEngine, child: &mut WebCore, content_w: f32,
+    content_x: f32, content_y: f32, font_px: f32, root_font_px: f32) -> Result<f32, Box<HeightMeasure>> {
+    let context = ContentHeightMemo::context(engine, content_w, content_x, content_y, font_px, root_font_px);
+    if let Some(height) = content_height_memo_hit(engine, child, &context) { return Ok(height); }
+    let _hot = crate::layout::perf::node_span("flex-height-measure", child.node_id);
+    let saved = take_fixed_height(child);
+    Err(Box::new(HeightMeasure { context, saved, _hot }))
+}
+
+/// Measures with a fixed `height` set to `auto`; returns the saved length.
+#[inline(never)]
+fn take_fixed_height(child: &mut WebCore) -> Option<CssLength> {
+    if child.style.box_.height.is_auto() { return None; }
+    let saved = std::mem::replace(&mut Arc::make_mut(&mut child.style).box_.height, CssLength::Auto);
+    child.layout.layout_dirty = true;
+    Some(saved)
+}
+
+#[inline(never)]
+fn finish_content_height_measure(engine: &LayoutEngine, child: &mut WebCore,
+    measure: Box<HeightMeasure>) -> (f32, bool) {
+    let HeightMeasure { context, saved, _hot } = *measure;
     let h = child.layout.content_rect.h;
     let retains_geometry = saved.is_none();
     if let Some(sh) = saved {
-        std::sync::Arc::make_mut(&mut child.style).height = sh;
+        Arc::make_mut(&mut child.style).box_.height = sh;
         child.layout.layout_dirty = true;
     }
     engine.flex_content_height_memo.insert(engine, child, context, h);
     (h, retains_geometry)
 }
 
+/// Flexbox §4.5, the automatic (content-based) minimum size of a column
+/// item, from three content-box suggestions:
+///   * the SPECIFIED size suggestion — the item's own definite `height`. It
+///     CAPS the result, so an item that declares a size is never forced
+///     taller than it asked for (`flex: 0 1 200px; width: 30px` stops at 30
+///     in a row, not at its min-content).
+///   * the TRANSFERRED size suggestion — a definite cross size sent through
+///     `aspect-ratio`.
+///   * the CONTENT size suggestion — the content height, measured ignoring
+///     the item's own size, or the cap above is a no-op.
+/// A non-replaced item takes the LARGER of the content and transferred
+/// suggestions; a replaced one the smaller. The result is then clamped by
+/// a definite maximum main size.
+fn flex_auto_min_main(content_sugg: f32, transferred_main: Option<f32>, replaced_item: bool,
+    specified_sugg: Option<f32>, max_main: f32) -> f32 {
+    let mut m = content_sugg;
+    if let Some(t) = transferred_main {
+        m = if replaced_item { m.min(t) } else { m.max(t) };
+    }
+    if let Some(sp) = specified_sugg {
+        m = m.min(sp);
+    }
+    m.min(max_main).max(0.0)
+}
+
+/// Main-size limits of a table flex item. The item is the table wrapper box
+/// (css-flexbox-1 §4; css-tables-3 §3.1), and a table is never smaller than
+/// its content: in a row its min-content width floors the main size; in a
+/// column its block size laid out without `min-height` (its `height` acts
+/// as a minimum of the grid, captions add to it) is the flex base size when
+/// `flex-basis` is `auto` and floors the main size. Chrome 154 and WPT
+/// `table-as-item-fixed-min-width-3`, `-min-height-1` (`min-height` is not
+/// part of the base size), `-min-content-height-1/2`, `-stretch-cross-size-5`.
+#[allow(clippy::too_many_arguments)]
+fn table_item_main_sizes(
+    engine: &LayoutEngine,
+    child: &mut WebCore,
+    is_row: bool,
+    (basis_main, min_main, max_main): (f32, f32, f32),
+    irb: &super::ResolvedBox,
+    (measure_w, x, y): (f32, f32, f32),
+    font_px: f32,
+    root_font_px: f32,
+) -> (f32, f32, f32) {
+    if child.style.text.visibility_collapse {
+        return (basis_main, min_main, max_main);
+    }
+    if is_row {
+        let floor = measure_content_min_width(engine, child, font_px, root_font_px);
+        let min_main = min_main.max(floor);
+        return (basis_main, min_main, max_main.max(min_main));
+    }
+    // Laid out with `min-height` (and, for the floor, `height`) reset.
+    let measure = |child: &mut WebCore, keep_height: bool| {
+        let saved_min = (!child.style.box_.min_height.is_auto())
+            .then(|| std::mem::replace(&mut Arc::make_mut(&mut child.style).box_.min_height, CssLength::Auto));
+        let saved_h = (!keep_height && !child.style.box_.height.is_auto())
+            .then(|| std::mem::replace(&mut Arc::make_mut(&mut child.style).box_.height, CssLength::Auto));
+        child.layout.layout_dirty = true;
+        engine.layout_box(child, &Constraints::new(measure_w, x, y, font_px, root_font_px)
+            .with_independent_formatting_context());
+        let natural = (child.layout.border_rect.h - irb.inner_v_space()).max(0.0);
+        let captions: f32 = child.children.iter()
+            .filter(|caption| caption.used_display() == Display::TableCaption)
+            .map(|caption| caption.layout.border_rect.h + caption.layout.resolved_margin_top
+                + caption.layout.resolved_margin_bottom)
+            .sum();
+        if let Some(min_height) = saved_min {
+            Arc::make_mut(&mut child.style).box_.min_height = min_height;
+        }
+        if let Some(height) = saved_h {
+            Arc::make_mut(&mut child.style).box_.height = height;
+        }
+        child.layout.layout_dirty = true;
+        (natural, captions)
+    };
+    let (content, captions) = measure(child, false);
+    // Captions sit outside the table box that `flex-basis`, `min-height`
+    // and `max-height` size, so they add to the item's main size (WPT
+    // `table-as-item-inflexible-in-column-2`); a specified `height` is not
+    // an extra minimum (`table-as-item-specified-height`).
+    let basis_main = if child.style.layout.flex_basis.is_auto() {
+        if child.style.box_.height.is_auto() { content } else { measure(child, true).0.max(content) }
+    } else {
+        basis_main + captions
+    };
+    let min_main = (min_main + captions).max(content);
+    let max_main = if max_main.is_finite() { max_main + captions } else { max_main };
+    (basis_main, min_main, max_main.max(min_main))
+}
+
 /// Flexbox layout (CSS Flexible Box).
 /// Faithful port of C++ LayoutFlex.
+///
+/// An `overflow-y: auto` scroller whose first pass overflows vertically is
+/// laid out again with its items narrowed by the now-visible bar, as block
+/// containers do (`block::layout_block`).
 pub fn layout_flex(
     engine: &LayoutEngine,
     node: &mut WebCore,
     rbox: &ResolvedBox,
     c: &Constraints,
 ) -> f32 {
+    let first = layout_flex_pass(engine, node, rbox, c, FlexAutoBars::default());
+    if !matches!(node.used_overflow(), (Overflow::Auto, _) | (_, Overflow::Auto)) {
+        return first;
+    }
+    settle_flex_auto_bars(engine, node, rbox, c, first)
+}
+
+/// The `overflow: auto` scrollbars a flex scroller's layout found shown; the
+/// next pass lays its items out beside them (`flex_scrollbar_space`).
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct FlexAutoBars {
+    vertical: bool,
+    horizontal: bool,
+}
+
+/// Lay a flex scroller out again while its `auto` bars appear, as block
+/// containers do (CSS 2.1 §11.1.1: a bar takes its space from the content
+/// box; Chrome 157 with 10px bars puts a 200px item of a 100px
+/// `column-reverse` scroller at -110, above the bar, and the same in
+/// vertical-rl). Bars only turn on, so this ends after at most two more
+/// passes, and a pass runs only when the bar state changed; a nested
+/// scroller re-lays out only when its own available size changed.
+#[inline(never)]
+fn settle_flex_auto_bars(engine: &LayoutEngine, node: &mut WebCore, rbox: &ResolvedBox,
+    c: &Constraints, first: f32) -> f32 {
+    let mut bars = FlexAutoBars::default();
+    let mut result = first;
+    for _ in 0..2 {
+        let horizontal = bars.horizontal || (node.used_overflow().0 == Overflow::Auto
+            && node.style.scrollbar_width_px() > 0.0
+            && node.reserves_horizontal_scrollbar() && !engine.uses_viewport_scrollbar(node)
+            && {
+                let (left, right) = crate::layout::vertical_scrollbar_gutters(engine, node, bars.vertical);
+                node.layout.scroll_width > node.layout.content_rect.w - left - right + 0.5
+            });
+        let vertical = bars.vertical || (super::needs_auto_scrollbar_measurement(engine, node)
+            && node.layout.scroll_height > node.vertical_overflow_threshold() + 0.5);
+        // The horizontal bar is judged against the port this pass laid its
+        // items out in: a vertical bar found in the same pass narrows the
+        // items too, so its gutter does not count until the next pass (WPT
+        // css-flexbox `flexbox-overflow-horiz-001`: items narrowed beside an
+        // auto vertical bar fit and bring no horizontal bar). Both turning
+        // on at once, the vertical one waits a pass (`settle_auto_bars`).
+        let (horizontal, vertical) = crate::layout::settle_auto_bars((bars.horizontal, bars.vertical),
+            (horizontal, vertical), true);
+        let shown = FlexAutoBars { vertical, horizontal };
+        if shown == bars { break; }
+        bars = shown;
+        result = layout_flex_pass(engine, node, rbox, c, bars);
+    }
+    result
+}
+
+#[cfg(test)]
+pub(crate) fn flex_passes_for_test() -> usize { FLEX_PASSES.with(std::cell::Cell::get) }
+
+/// css-flexbox-1 §4: each contiguous sequence of child text runs is one
+/// anonymous flex item. Text nodes, `<br>`s (text-like in Chrome) and boxless
+/// children (`display: none`, comments) between them join one anonymous
+/// block, so `two <span hidden></span>words` keeps its space and
+/// `two<br>lines` breaks inside one item (WPT `anonymous-flex-item-001..003`,
+/// the `flexbox-align-self-baseline-horiz-006` reference). A single text
+/// node normally stays bare, but upright vertical flex text needs the
+/// wrapper to enter vertical line layout. An out-of-flow child splits runs
+/// (`anonymous-flex-item-004..006`). Unwrapped again by the next pass.
+/// A multi-line column flex container, whose max-content width depends on
+/// the height its lines break against.
+fn is_column_wrap_flex(node: &WebCore) -> bool {
+    matches!(node.used_display(), Display::Flex | Display::InlineFlex)
+        && matches!(node.style.layout.flex_direction, FlexDirection::Column | FlexDirection::ColumnReverse)
+        && node.style.layout.flex_wrap != FlexWrap::Nowrap
+}
+
+#[inline(never)] // stack: its anonymous wrapper (a whole WebCore) stays out of the recursive frame
+pub(crate) fn wrap_contiguous_text_runs(node: &mut WebCore) {
+    fn boxless(child: &WebCore) -> bool {
+        child.tag == "#comment" || (!child.is_text_node() && child.used_display() == Display::None)
+    }
+    fn texty(child: &WebCore) -> bool {
+        child.is_text_node() || (child.tag == "br" && child.used_display() != Display::None
+            && child.style.box_.float == Float::None
+            && matches!(child.style.box_.position, Position::Static | Position::Relative))
+    }
+    let upright_flex = matches!(node.used_display(), Display::Flex | Display::InlineFlex)
+        && super::inline_layout::is_all_upright(&node.style);
+    let qualifies = |run: &[WebCore]| {
+        let multiple = run.iter().filter(|child| texty(child)).take(2).count() == 2;
+        (multiple || upright_flex) && run.iter().any(|child| {
+            multiple && child.tag == "br"
+                || child.is_text_node() && !child.text.chars().all(|c| c.is_ascii_whitespace())
+        })
+    };
+    // Maximal runs of text-like and boxless children, as index ranges.
+    let mut runs = Vec::new();
+    let children = node.effective_children();
+    let mut start = None;
+    for (index, child) in children.iter().enumerate() {
+        if texty(child) || boxless(child) {
+            start.get_or_insert(index);
+        } else if let Some(begin) = start.take() {
+            if qualifies(&children[begin..index]) { runs.push(begin..index); }
+        }
+    }
+    if let Some(begin) = start && qualifies(&children[begin..]) { runs.push(begin..children.len()); }
+    if runs.is_empty() { return; }
+    let wrapper = crate::layout::block::make_anonymous_block(node);
+    let old = std::mem::take(node.effective_children_mut());
+    let mut out = Vec::with_capacity(old.len());
+    let mut runs = runs.into_iter().peekable();
+    let mut current: Option<WebCore> = None;
+    for (index, child) in old.into_iter().enumerate() {
+        while runs.peek().is_some_and(|run| index >= run.end) {
+            runs.next();
+            if let Some(done) = current.take() { out.push(done); }
+        }
+        if runs.peek().is_some_and(|run| run.contains(&index)) {
+            // The run's text and `<br>`s were blockified as flex items
+            // (css-display-3 §2.7); inside the anonymous item they are inline
+            // content again, so the words share one line.
+            let mut child = child;
+            if texty(&child) && child.style.box_.display != Display::Inline {
+                std::sync::Arc::make_mut(&mut child.style).box_.display = Display::Inline;
+            }
+            current.get_or_insert_with(|| wrapper.clone()).children.push(child);
+        } else {
+            out.push(child);
+        }
+    }
+    if let Some(done) = current.take() { out.push(done); }
+    *node.effective_children_mut() = out;
+}
+
+fn layout_flex_pass(
+    engine: &LayoutEngine,
+    node: &mut WebCore,
+    rbox: &ResolvedBox,
+    c: &Constraints,
+    auto_gutter: FlexAutoBars,
+) -> f32 {
+    #[cfg(test)]
+    FLEX_PASSES.with(|passes| passes.set(passes.get() + 1));
     let _profile = crate::profile::span(crate::profile::Phase::LayoutFlex);
     let _hot = crate::layout::perf::node_span("layout-flex", node.node_id);
+    // Compat: a legacy `-webkit-box` laid out as a flexbox gives its items no
+    // automatic minimum size (WPT compat `webkit-box-item-shrink-001/002`),
+    // except a `fieldset`, which no engine compresses: HTML §15.3.13 gives it
+    // `min-inline-size: min-content`, which our UA sheet lacks.
+    let legacy_webkit_box = node.style.box_.webkit_box && !node.style.box_.webkit_legacy_clamp;
     unwrap_anonymous_children(node);
+    wrap_contiguous_text_runs(node);
     // Flex items replace any lines measured by a previous block layout.
     node.layout.line_cache.clear();
     node.layout.inline_runs.clear();
     node.layout.inline_input_key = 0;
+    if let Some(rare) = node.layout.rare_geometry.as_mut() {
+        rare.gap_rules = None;
+    }
+    if engine.paged.is_some() {
+        node.layout.set_page_flex_rows(Vec::new());
+    }
 
     let containing_w = c.available_width;
     let x = c.x;
     let y = c.y;
     let font_px = c.parent_font_px;
     let root_font_px = c.root_font_px;
+    let rule_widths = engine.used_gap_rule_widths(&node.style, font_px, root_font_px);
     let mut content_w = match rbox.content_width {
         Some(w) => w,
         None => (containing_w - rbox.h_space()).max(0.0),
@@ -1650,12 +2316,31 @@ pub fn layout_flex(
     // filled its containing block.
     if let Some(kind) = node
         .style
-        .width
+        .box_.width
         .intrinsic()
         .filter(|_| rbox.content_width.is_none())
     {
         content_w =
             engine.intrinsic_width(&kind, node, content_w, font_px, root_font_px, containing_w);
+    }
+    // A vertical container's width is its block size, and an automatic block
+    // size is the content's (css-writing-modes-4 §7.3; css-flexbox-1 §9.2):
+    // a vertical row is as wide as its widest line, a vertical column as its
+    // items' sum. Filling the available width made a vertical-rl `display:
+    // flex` box as wide as its horizontal parent (WPT css-flexbox
+    // `css-flexbox-row*`).
+    if rbox.content_width.is_none() && c.forced_width.is_none()
+        && !inline_axis_is_horizontal(node.style.text.writing_mode)
+        && node.style.box_.width.is_auto()
+    {
+        content_w = engine.max_content_width_of_content(node, font_px, root_font_px);
+    }
+    // css-values-5 §6.2: an `auto`/`stretch` basis is the width above (an
+    // intrinsic basis resolved through `intrinsic_width`).
+    if rbox.content_width.is_none() && c.forced_width.is_none()
+        && let CssLength::CalcSize(value) = &node.style.box_.width && value.intrinsic_basis().is_none() {
+        content_w = super::calc_size_through(engine, &node.style.box_.width, &node.style, content_w,
+            rbox.inner_h_space(), containing_w, font_px, root_font_px);
     }
 
     // ⛔ A flex container is a block-level box, and `min-width` / `max-width`
@@ -1663,15 +2348,15 @@ pub fn layout_flex(
     // stopped, so `max-width: 150px` on a flex container did nothing at all —
     // it filled its containing block and flexed its items across the full
     // width. Mirrors the clamp in `block.rs`, border-box conversion included.
-    {
-        let bb_extra = if node.style.box_sizing == BoxSizing::BorderBox {
+    let (clamp_min_w, clamp_max_w) = {
+        let bb_extra = if node.style.box_.box_sizing == BoxSizing::BorderBox {
             rbox.padding_left + rbox.padding_right + rbox.border_left + rbox.border_right
         } else {
             0.0
         };
         let avail_w = (containing_w - rbox.h_space()).max(0.0);
         let min_w = match engine.res_len_sizing(
-            &node.style.min_width,
+            &node.style.box_.min_width,
             node,
             avail_w,
             font_px,
@@ -1680,12 +2365,12 @@ pub fn layout_flex(
         ) {
             Some(v) => v,
             None => {
-                let v = engine.res_len(&node.style.min_width, font_px, containing_w, root_font_px);
+                let v = engine.res_len(&node.style.box_.min_width, font_px, containing_w, root_font_px);
                 (v - bb_extra).max(0.0)
             }
         };
         let max_w = match engine.res_len_sizing(
-            &node.style.max_width,
+            &node.style.box_.max_width,
             node,
             avail_w,
             font_px,
@@ -1693,14 +2378,15 @@ pub fn layout_flex(
             root_font_px,
         ) {
             Some(v) => v,
-            None if node.style.max_width.is_none() || node.style.max_width.is_auto() => f32::MAX,
+            None if node.style.box_.max_width.is_none() || node.style.box_.max_width.is_auto() => f32::MAX,
             None => {
-                let v = engine.res_len(&node.style.max_width, font_px, containing_w, root_font_px);
+                let v = engine.res_len(&node.style.box_.max_width, font_px, containing_w, root_font_px);
                 (v - bb_extra).max(0.0)
             }
         };
         content_w = content_w.min(max_w).max(min_w);
-    }
+        (min_w, max_w)
+    };
     let height_limits = engine.resolved_content_height_limits(
         &node.style, rbox, c.available_height, font_px, root_font_px,
     );
@@ -1719,28 +2405,28 @@ pub fn layout_flex(
     // An auto-width inline-flex still needs its items to determine that input.
     let mut ratio_auto_minimum = false;
     if resolved_box.content_height.is_none()
-        && (node.style.height.is_auto()
-            || (node.style.height.has_percentage() && c.available_height.is_none()))
+        && (node.style.box_.height.is_auto()
+            || (node.style.box_.height.has_percentage() && c.available_height.is_none()))
         && !(node.used_display() == Display::InlineFlex && rbox.content_width.is_none())
     {
-        if let Some(ratio) = node.style.aspect_ratio.filter(|ratio| *ratio > 0.0) {
-            let height = if node.style.box_sizing == BoxSizing::BorderBox {
+        if let Some(ratio) = node.style.box_.aspect_ratio.filter(|ratio| *ratio > 0.0) {
+            let height = if node.style.box_.box_sizing == BoxSizing::BorderBox {
                 ((content_w + rbox.inner_h_space()) / ratio - rbox.inner_v_space()).max(0.0)
             } else {
                 content_w / ratio
             };
             resolved_box.content_height = Some(height.clamp(height_limits.0, height_limits.1));
-            ratio_auto_minimum = node.style.min_height.is_auto()
-                && matches!(node.style.overflow_y, Overflow::Visible | Overflow::Clip);
+            ratio_auto_minimum = node.style.box_.min_height.is_auto()
+                && matches!(node.style.box_.overflow_y, Overflow::Visible | Overflow::Clip);
         }
     }
     if node.used_display() == Display::Flex
-        && matches!(node.style.float, Float::None)
+        && matches!(node.style.box_.float, Float::None)
         && !c.force_independent_formatting_context
         && c.forced_width.is_none()
     {
-        let left_auto = node.style.margin_left.is_auto();
-        let right_auto = node.style.margin_right.is_auto();
+        let left_auto = node.style.spacing.margin_left.is_auto();
+        let right_auto = node.style.spacing.margin_right.is_auto();
         if left_auto || right_auto {
             let border_w = content_w
                 + rbox.padding_left
@@ -1762,37 +2448,55 @@ pub fn layout_flex(
             }
         }
     }
+    // Always-present scrollbars come out of the box the items are laid out
+    // in (CSS 2.1 §11.1.1; css-overflow-4 §scrollbar-gutter): a vertical
+    // `overflow-y: scroll` bar or stable gutter narrows it, and an
+    // `overflow-x: scroll` bar shortens a definite height and the max/min
+    // height limits, and grows an auto one (WPT css-flexbox
+    // `content-height-with-scrollbars`). `finish_flex` adds them back.
+    let (gutter_left, gutter_right, flex_hbar) = flex_scrollbar_space(engine, node, auto_gutter);
+    content_w = (content_w - gutter_left - gutter_right).max(0.0);
+    let height_limits = if flex_hbar > 0.0 {
+        resolved_box.content_height = resolved_box.content_height.map(|h| (h - flex_hbar).max(0.0));
+        ((height_limits.0 - flex_hbar).max(0.0), (height_limits.1 - flex_hbar).max(0.0))
+    } else {
+        height_limits
+    };
     let rbox = &resolved_box;
-    let shrink_to_fit = node.used_display() == Display::InlineFlex && rbox.content_width.is_none();
-    let content_x = x + rbox.margin_left + rbox.border_left + rbox.padding_left;
+    // An intrinsic `width` keyword already sized `content_w` above; summing
+    // the items' max-content sizes again made `width:min-content` max-content.
+    let shrink_to_fit = node.used_display() == Display::InlineFlex && rbox.content_width.is_none()
+        && node.style.box_.width.intrinsic().is_none();
+    let content_x = x + rbox.margin_left + rbox.border_left + rbox.padding_left + gutter_left;
     let content_y = y + rbox.margin_top + rbox.border_top + rbox.padding_top;
 
     let flex_direction_is_row = matches!(
-        node.style.flex_direction,
+        node.style.layout.flex_direction,
         FlexDirection::Row | FlexDirection::RowReverse
     );
     let is_row = if flex_direction_is_row {
-        inline_axis_is_horizontal(node.style.writing_mode)
+        inline_axis_is_horizontal(node.style.text.writing_mode)
     } else {
-        !inline_axis_is_horizontal(node.style.writing_mode)
+        !inline_axis_is_horizontal(node.style.text.writing_mode)
     };
     let main_start = if flex_direction_is_row {
-        inline_start_side(node.style.writing_mode, node.style.direction)
+        flex_inline_start(&node.style)
     } else {
-        block_start_side(node.style.writing_mode)
+        block_start_side(node.style.text.writing_mode)
     };
     let cross_start = if flex_direction_is_row {
-        block_start_side(node.style.writing_mode)
+        block_start_side(node.style.text.writing_mode)
     } else {
-        inline_start_side(node.style.writing_mode, node.style.direction)
+        flex_inline_start(&node.style)
     };
     let cross_from_far_edge = matches!(cross_start, PhysicalSide::Right | PhysicalSide::Bottom);
+    let inline_horizontal = inline_axis_is_horizontal(node.style.text.writing_mode);
     let is_reversed = matches!(
-        node.style.flex_direction,
+        node.style.layout.flex_direction,
         FlexDirection::RowReverse | FlexDirection::ColumnReverse
     ) ^ matches!(main_start, PhysicalSide::Right | PhysicalSide::Bottom);
-    let can_wrap = node.style.flex_wrap != FlexWrap::Nowrap;
-    let wrap_reverse = node.style.flex_wrap == FlexWrap::WrapReverse;
+    let can_wrap = node.style.layout.flex_wrap != FlexWrap::Nowrap;
+    let wrap_reverse = node.style.layout.flex_wrap.is_reverse();
 
     // Main axis size of container. `None` means INDEFINITE: a column whose
     // `height` is `auto` has no main size until its content is measured
@@ -1805,6 +2509,14 @@ pub fn layout_flex(
     } else {
         rbox.content_height
     };
+    // A height fixed by an outer flex layout without being definite
+    // (`Constraints::forced_height_indefinite`) still sizes this container,
+    // but is no percentage basis and does not make the items' post-flexing
+    // column main sizes definite (css-flexbox-1 §9.8).
+    // `c` here is the formatter's copy, which keeps the flag but not the
+    // forced height itself (that is already in `rbox`).
+    let own_height_indefinite = c.forced_height_indefinite && rbox.content_height.is_some();
+    let column_main_definite = !is_row && rbox.content_height.is_some() && !own_height_indefinite;
     // The column main-axis clamps, applied to the content-derived size when
     // the container's own main size is indefinite. This is what keeps the
     // "holy grail" `min-height` column filling its viewport.
@@ -1816,27 +2528,53 @@ pub fn layout_flex(
 
     // CSS Gaps: column/row gutters and their percentage bases follow the
     // container's inline/block axes, not physical width/height.
-    let content_h_basis = rbox.content_height.unwrap_or(0.0);
-    let (inline_basis, block_basis) = if inline_axis_is_horizontal(node.style.writing_mode) {
+    // A height forced without being definite is no percentage basis for
+    // the gaps either (WPT `gap-percentage-wrap`: a `gap:1%` column
+    // flexed by an indefinite-height column does not wrap).
+    // css-sizing-3 §5.2.1, css-writing-modes-4 §7.3: in a vertical parent a
+    // vertical container's auto inline size (its height) is stretch-fit to
+    // the inline space the parent hands down (`available_height`, resolved
+    // when the parent lays it out again at its own auto inline size), so it
+    // is the definite basis of the items' percentage margins and padding
+    // from their base sizes on (WPT css-flexbox `percentage-padding-004`: a
+    // column-wrap container's horizontal item with `padding-right: 10%` in
+    // a vertical-rl block; its base size used to count the padding against
+    // the physical width). An orthogonal container's inline size is
+    // content-sized instead, and no basis until known.
+    let stretch_inline_h = (!inline_horizontal && node.style.box_parent_writing_mode != WritingMode::HorizontalTB
+        && rbox.content_height.is_none() && node.style.box_.height.is_auto())
+        .then(|| c.available_height.map(|height| (height - rbox.v_space()).max(0.0))).flatten();
+    let content_h_basis = rbox.content_height.filter(|_| !own_height_indefinite).or(stretch_inline_h).unwrap_or(0.0);
+    // A vertical container's auto width is its block size, which its
+    // content determines (css-writing-modes-4 §7.3, css-flexbox-1 §9.2):
+    // the pre-measured max-content width above is only a start, the lines'
+    // cross sizes decide it, and as an indefinite size it is no percentage
+    // basis for the block-axis gap (css-align-3 §8.3; WPT css-flexbox
+    // `flexbox-column-row-gap-004`: `row-gap: 20%` in a vertical-lr row
+    // wrap is `normal`, `percentage-padding-003`: an item's `padding-right:
+    // 10%` widens the container).
+    let auto_block_width = rbox.content_width.is_none() && c.forced_width.is_none()
+        && !inline_horizontal && node.style.box_.width.is_auto();
+    let (inline_basis, block_basis) = if inline_horizontal {
         (content_w, content_h_basis)
     } else {
-        (content_h_basis, content_w)
+        (content_h_basis, if auto_block_width { 0.0 } else { content_w })
     };
-    let column_gap = node.style.column_gap.resolve_vp(
+    let column_gap = node.style.layout.column_gap.resolve_vp(
         font_px,
         inline_basis,
         root_font_px,
         engine.viewport_w,
         engine.viewport_h,
     );
-    let row_gap = node.style.row_gap.resolve_vp(
+    let row_gap = node.style.layout.row_gap.resolve_vp(
         font_px,
         block_basis,
         root_font_px,
         engine.viewport_w,
         engine.viewport_h,
     );
-    let gap_main = if flex_direction_is_row { column_gap } else { row_gap };
+    let mut gap_main = if flex_direction_is_row { column_gap } else { row_gap };
     let gap_cross = if flex_direction_is_row { row_gap } else { column_gap };
     let _query_container_scope =
         engine.enter_query_container(node, content_w, rbox.content_height, font_px, root_font_px);
@@ -1857,10 +2595,6 @@ pub fn layout_flex(
         max_main: f32,
         /// Padding + border + margin on main axis
         outer_extra: f32,
-        /// Main-end margin, used for line packing tolerance. Many nav/chip rows
-        /// put spacing on every item; when the only overflow is the final
-        /// item's non-painting end margin, browsers keep the visible row intact.
-        main_end_margin: f32,
         /// Final content-box main size after grow/shrink
         main_used: f32,
         /// Final margin-box cross size
@@ -1868,8 +2602,24 @@ pub fn layout_flex(
         /// Distance from the margin-box cross-start edge to the item's first
         /// baseline, when it has one (`align-items: baseline`)
         baseline_off: Option<f32>,
+        /// The item's baseline faces the line's cross-END edge (a vertical-rl
+        /// item in a left-to-right horizontal column): it joins the far
+        /// baseline-sharing group, `baseline_off` is measured from that edge
+        /// and the group packs against it (css-align-3 §9.3).
+        baseline_far: bool,
+        /// `baseline_far` already says which edge a `last baseline` group
+        /// packs against (a vertical item's last baseline faces its
+        /// block-end side), so `last baseline` does not move it to the other.
+        last_baseline_side_resolved: bool,
+        /// A collapsed item's baseline from its strut layout: it still
+        /// counts towards its line's cross size (Flexbox §4.4: the strut is
+        /// the line's cross size with the item in it), not its alignment.
+        strut_baseline: Option<f32>,
         /// Exact cross constraint already supplied by the final-item pass.
         early_stretch_height: Option<f32>,
+        /// The natural cross size `two_pass_memo` kept when the final pass
+        /// went straight to the remembered stretch.
+        memo_cross_size: Option<f32>,
         /// Geometry produced by a fresh auto-height query in this invocation,
         /// never by a numeric memo hit or an earlier sibling's invocation.
         cold_layout_height: Option<f32>,
@@ -1881,6 +2631,9 @@ pub fn layout_flex(
         /// neutralises them on the item's own style. Order: main-start,
         /// main-end, cross-start, cross-end.
         auto_margins: [bool; 4],
+        /// Used sizes of the `auto` margins, in `auto_margins` order, for
+        /// `getComputedStyle` (CSSOM: a margin's resolved value is used).
+        used_auto_margins: [f32; 4],
         /// The four margins as written, restored after positioning when
         /// flexbox had to neutralise an `auto` one.
         saved_margins: Option<[CssLength; 4]>,
@@ -1889,8 +2642,66 @@ pub fn layout_flex(
         saved_height: CssLength,
         saved_display: Display,
         style_source: Option<FlexStyleSource>,
+        /// Viewport-first cutoff in the coordinates the item is laid out in.
+        progressive_cutoff: Option<f32>,
+        /// `visibility: collapse` (Flexbox §4.4): the item takes no main
+        /// space and no gaps, and holds its line's cross size open as a
+        /// strut measured at `strut_main`, its hypothetical main size.
+        collapsed: bool,
+        strut_main: f32,
+        /// A column item whose post-flexing height stays indefinite: the
+        /// column's height is indefinite and so is the item's flex basis
+        /// (css-flexbox-1 §9.8; Blink's `IsItemMainSizeDefinite`).
+        main_indefinite: bool,
     }
 
+    /// One item's inputs from its collection stage, kept across the
+    /// measuring layouts (`crate::stack_frames`).
+    struct ItemPrep<'e> {
+        path: FlexChildPath,
+        saved_display: Display,
+        progressive_cutoff: Option<f32>,
+        _progressive_scope: Option<super::ProgressiveCutoffScope<'e>>,
+        auto_margins: [bool; 4],
+        saved_margins: Option<[CssLength; 4]>,
+        style_source: Option<FlexStyleSource>,
+        child_font: f32,
+        irb: ResolvedBox,
+        outer_extra: f32,
+        transferred_main: Option<f32>,
+        basis_is_percent_auto: bool,
+        basis_is_content: bool,
+        intrinsic_basis: Option<CssLength>,
+        height_constrained_image_width: Option<f32>,
+        image_min_suggestion: Option<f32>,
+        basis_content_keyword: bool,
+        column_stretched_main: Option<f32>,
+        stretched_height: Option<f32>,
+    }
+
+    // css-flexbox-2 §6.1: `flex-line-count: N` leaves each line of a
+    // multi-line column 1/N of the cross space after N-1 gaps; auto-width
+    // items are measured and fit-content sized against it, while their
+    // percentages still resolve against the container (WPT
+    // `balance-available-size-001`, `balance-percentage-size-001`).
+    let line_count_cross = (!is_row && can_wrap && inline_horizontal && node.style.layout.flex_line_count > 1)
+        .then(|| {
+            let n = node.style.layout.flex_line_count as f32;
+            ((content_w - gap_cross * (n - 1.0)) / n).max(0.0)
+        });
+    // The same for a multi-line row with a definite height: an orthogonal
+    // (vertical) item with an auto height measures and lays out its inline
+    // content against 1/N of that height (WPT `balance-available-size-002`).
+    let row_line_count_cross = (is_row && can_wrap && inline_horizontal && node.style.layout.flex_line_count > 1)
+        .then_some(rbox.content_height).flatten()
+        .filter(|_| !own_height_indefinite)
+        .map(|height| {
+            let n = node.style.layout.flex_line_count as f32;
+            ((height - gap_cross * (n - 1.0)) / n).max(0.0)
+        });
+    let orthogonal_line_cross = |child: &WebCore| row_line_count_cross.filter(|_|
+        !inline_axis_is_horizontal(child.style.text.writing_mode)
+            && child.style.box_.height.is_auto() && child.style.box_.height.intrinsic().is_none());
     let child_paths = collect_flex_children(node);
     let mut items: Vec<FlexItem> = Vec::with_capacity(child_paths.len());
     // In-flow layout cannot change sibling paths without a host callback.
@@ -1900,438 +2711,758 @@ pub fn layout_flex(
     let reuse_positioned_paths = reuse_positioned_paths
         && !positioned_path_reuse_tests::baseline_enabled();
     let mut positioned_paths = reuse_positioned_paths.then(Vec::new);
+    // Viewport-first: column items stack in order at the content top while
+    // measured and laid out, then move to their final offsets. An item that
+    // starts below the cutoff waits for a later pass; earlier items lay out
+    // their own content against the cutoff moved into their coordinates.
+    let column_cutoff = (!is_row && engine.progressive_cutoff.get() > 0.0
+        && engine.progressive_eligible.borrow().contains(&node.node_id))
+        .then(|| engine.progressive_cutoff.get());
+    let mut column_offset = 0.0f32;
+    let container_align = flex_align_items(&node.style);
 
+    // Items size against a fixed-but-indefinite container height as against
+    // an indefinite one: percentages in their bases and sizes behave as
+    // `auto` (WPT `percentage-heights-008`).
+    let item_rbox = ResolvedBox {
+        content_height: rbox.content_height.filter(|_| !own_height_indefinite),
+        ..*rbox
+    };
+    // One item's collection-stage results at a time, reused by every item.
+    let mut prep_box: Box<Option<ItemPrep<'_>>> = Box::new(None);
     for path in child_paths {
-        let child = child_mut(node, &path);
-        if matches!(child.used_display(), Display::None) {
-            clear_layout_subtree(child);
-            if let Some(paths) = positioned_paths.as_mut()
-                && matches!(child.style.position, Position::Absolute | Position::Fixed)
-            {
-                paths.push(path);
+        // One item's collection, measurement and record, each in a frame of
+        // its own (`crate::stack_frames`). Stage 1 is called from here, so
+        // its many captures cost nothing on the measuring path.
+        let prep_slot = &mut *prep_box;
+        own_frame(|| {
+            let rbox = &item_rbox;
+            let child = child_mut(node, &path);
+            if matches!(child.used_display(), Display::None) {
+                clear_layout_subtree(child);
+                if let Some(paths) = positioned_paths.as_mut()
+                    && matches!(child.style.box_.position, Position::Absolute | Position::Fixed)
+                {
+                    paths.push(path);
+                }
+                return;
             }
-            continue;
-        }
-        if matches!(child.style.position, Position::Absolute | Position::Fixed) {
-            if let Some(paths) = positioned_paths.as_mut() { paths.push(path); }
-            continue;
-        }
-        // CSS Flexbox §4.1: whitespace-only anonymous flex items are not rendered
-        if child.tag == "#text" && child.text.chars().all(|c| c.is_ascii_whitespace()) {
-            // Streaming styles can replace a previous paragraph formatter.
-            // Its skipped text fragments must not survive as overflow or hits.
-            clear_layout_subtree(child);
-            continue;
-        }
-        // CSS Flexbox §4: blockify inline-level flex items (temporary — restored after layout)
-        let saved_display = child.used_display();
-        let normalizes_style = (child.tag != "#text" && saved_display == Display::Inline)
-            || child.style.margin_top.is_auto() || child.style.margin_right.is_auto()
-            || child.style.margin_bottom.is_auto() || child.style.margin_left.is_auto();
-        // Retain only an already-shared source: keeping a unique Arc would
-        // introduce a copy in the normalization pass solely to save it later.
-        // Explicit column heights are deliberately mutated during measurement;
-        // a weak guard there would add an allocation only to reject reuse.
-        let original_style = (normalizes_style && Arc::strong_count(&child.style) > 1
-            && (is_row || child.style.height.is_auto())
-            && engine.flex_content_height_memo.0.borrow().as_ref()
-                .is_some_and(|memo| memo.eligible.contains(&child.node_id)))
-            .then(|| child.style.clone());
-        if child.tag != "#text" && matches!(child.used_display(), Display::Inline) {
-            std::sync::Arc::make_mut(&mut child.style).display = Display::Block;
-        }
+            if matches!(child.style.box_.position, Position::Absolute | Position::Fixed) {
+                if let Some(paths) = positioned_paths.as_mut() { paths.push(path); }
+                return;
+            }
+            // CSS Flexbox §4.1: whitespace-only anonymous flex items are not rendered
+            if child.tag == "#text" && child.text.chars().all(|c| c.is_ascii_whitespace()) {
+                // Streaming styles can replace a previous paragraph formatter.
+                // Its skipped text fragments must not survive as overflow or hits.
+                clear_layout_subtree(child);
+                return;
+            }
+            if let Some(cutoff) = column_cutoff && content_y + column_offset > cutoff {
+                engine.defer_progressive_child(child, content_x, content_y + column_offset, content_w);
+                return;
+            }
+            let progressive_cutoff = column_cutoff.map(|cutoff| cutoff - column_offset);
+            let _progressive_scope = progressive_cutoff.map(|cutoff| engine.scope_progressive_cutoff(cutoff));
+            // CSS Flexbox §4: blockify inline-level flex items (temporary — restored after layout)
+            let saved_display = child.used_display();
+            let normalizes_style = (child.tag != "#text" && saved_display == Display::Inline)
+                || child.style.spacing.margin_top.is_auto() || child.style.spacing.margin_right.is_auto()
+                || child.style.spacing.margin_bottom.is_auto() || child.style.spacing.margin_left.is_auto();
+            // Retain only an already-shared source: keeping a unique Arc would
+            // introduce a copy in the normalization pass solely to save it later.
+            // Explicit column heights are deliberately mutated during measurement;
+            // a weak guard there would add an allocation only to reject reuse.
+            let original_style = (normalizes_style && Arc::strong_count(&child.style) > 1
+                && (is_row || child.style.box_.height.is_auto())
+                && engine.flex_content_height_memo.0.borrow().as_ref()
+                    .is_some_and(|memo| memo.eligible.contains(&child.node_id)))
+                .then(|| child.style.clone());
+            if child.tag != "#text" && matches!(child.used_display(), Display::Inline) {
+                std::sync::Arc::make_mut(&mut child.style).box_.display = Display::Block;
+            }
 
-        // Flexbox §8.1: an `auto` margin on a flex item absorbs the line's free
-        // space — it is NOT the block-level "centre me in my containing block"
-        // margin. The item's own layout would resolve it that way and then
-        // flexbox would add its share on top, so the item is laid out with the
-        // `auto` sides at zero and flexbox does the distribution itself.
-        let mut auto_margins = if is_row {
-            [
-                child.style.margin_left.is_auto(),
-                child.style.margin_right.is_auto(),
-                child.style.margin_top.is_auto(),
-                child.style.margin_bottom.is_auto(),
-            ]
-        } else {
-            [
-                child.style.margin_top.is_auto(),
-                child.style.margin_bottom.is_auto(),
-                child.style.margin_left.is_auto(),
-                child.style.margin_right.is_auto(),
-            ]
-        };
-        if cross_from_far_edge {
-            auto_margins.swap(2, 3);
-        }
-        let saved_margins = if auto_margins.iter().any(|&a| a) {
-            let st = std::sync::Arc::make_mut(&mut child.style);
-            let saved = [
-                st.margin_top.clone(),
-                st.margin_right.clone(),
-                st.margin_bottom.clone(),
-                st.margin_left.clone(),
-            ];
-            if st.margin_top.is_auto() {
-                st.margin_top = CssLength::Zero;
-            }
-            if st.margin_right.is_auto() {
-                st.margin_right = CssLength::Zero;
-            }
-            if st.margin_bottom.is_auto() {
-                st.margin_bottom = CssLength::Zero;
-            }
-            if st.margin_left.is_auto() {
-                st.margin_left = CssLength::Zero;
-            }
-            Some(saved)
-        } else {
-            None
-        };
-
-        // A weak reference makes any Arc::make_mut write change identity,
-        // including writes to fields outside flex's temporary overrides.
-        let style_source = original_style.map(|original| FlexStyleSource {
-            original, temporary: Arc::downgrade(&child.style),
-        });
-
-        let child_font = child.style.font_size_px(font_px, root_font_px);
-        let irb = engine.res_box(&child.style, child_font, content_w, root_font_px);
-
-        // Outer extra = padding + border + margin on main axis
-        let outer_extra = if is_row {
-            irb.padding_left
-                + irb.padding_right
-                + irb.border_left
-                + irb.border_right
-                + irb.margin_left
-                + irb.margin_right
-        } else {
-            irb.padding_top
-                + irb.padding_bottom
-                + irb.border_top
-                + irb.border_bottom
-                + irb.margin_top
-                + irb.margin_bottom
-        };
-        let main_end_margin = if is_row {
-            if is_reversed {
-                irb.margin_left
+            // Flexbox §8.1: an `auto` margin on a flex item absorbs the line's free
+            // space — it is NOT the block-level "centre me in my containing block"
+            // margin. The item's own layout would resolve it that way and then
+            // flexbox would add its share on top, so the item is laid out with the
+            // `auto` sides at zero and flexbox does the distribution itself.
+            let mut auto_margins = if is_row {
+                [
+                    child.style.spacing.margin_left.is_auto(),
+                    child.style.spacing.margin_right.is_auto(),
+                    child.style.spacing.margin_top.is_auto(),
+                    child.style.spacing.margin_bottom.is_auto(),
+                ]
             } else {
-                irb.margin_right
+                [
+                    child.style.spacing.margin_top.is_auto(),
+                    child.style.spacing.margin_bottom.is_auto(),
+                    child.style.spacing.margin_left.is_auto(),
+                    child.style.spacing.margin_right.is_auto(),
+                ]
+            };
+            if cross_from_far_edge {
+                auto_margins.swap(2, 3);
             }
-        } else if is_reversed {
-            irb.margin_top
-        } else {
-            irb.margin_bottom
-        };
+            let saved_margins = if auto_margins.iter().any(|&a| a) {
+                let st = std::sync::Arc::make_mut(&mut child.style);
+                let saved = [
+                    st.spacing.margin_top.clone(),
+                    st.spacing.margin_right.clone(),
+                    st.spacing.margin_bottom.clone(),
+                    st.spacing.margin_left.clone(),
+                ];
+                if st.spacing.margin_top.is_auto() {
+                    st.spacing.margin_top = CssLength::Zero;
+                }
+                if st.spacing.margin_right.is_auto() {
+                    st.spacing.margin_right = CssLength::Zero;
+                }
+                if st.spacing.margin_bottom.is_auto() {
+                    st.spacing.margin_bottom = CssLength::Zero;
+                }
+                if st.spacing.margin_left.is_auto() {
+                    st.spacing.margin_left = CssLength::Zero;
+                }
+                Some(saved)
+            } else {
+                None
+            };
 
-        // Resolve flex-basis → basis_main (content-box size)
-        // CSS §9.2.3: A percentage flex-basis resolves against the flex container's
-        // inner main size. If that size is indefinite (auto), the percentage is
-        // treated as 'auto' (content-based sizing).
-        // CSS Sizing §5.1: a definite CROSS size plus an `aspect-ratio` gives a
-        // transferred MAIN size, which is what the item uses as its flex base
-        // size when neither `flex-basis` nor the main-axis size is set.
-        let transferred_main: Option<f32> = match child.style.aspect_ratio {
-            Some(ratio) if ratio > 0.0 => {
-                if is_row {
-                    if child.style.height.is_auto() {
+            // A weak reference makes any Arc::make_mut write change identity,
+            // including writes to fields outside flex's temporary overrides.
+            let style_source = original_style.map(|original| FlexStyleSource {
+                original, temporary: Arc::downgrade(&child.style),
+            });
+
+            let child_font = child.style.font_size_px(font_px, root_font_px);
+            let mut irb = engine.res_box(&child.style, child_font, content_w, root_font_px);
+            // css-box-4 §3, §4: an item's percentage margins and padding refer to
+            // the container's inline size, its height when it is vertical, not
+            // its physical width (Chrome 157: `padding-top: 10%` on an item of a
+            // 100px-tall vertical-rl row is 10px).
+            if !inline_horizontal {
+                engine.resolve_percentage_edges_against(child, &mut irb, child_font, root_font_px, inline_basis);
+            }
+
+            // Outer extra = padding + border + margin on main axis
+            let outer_extra = if is_row {
+                irb.padding_left
+                    + irb.padding_right
+                    + irb.border_left
+                    + irb.border_right
+                    + irb.margin_left
+                    + irb.margin_right
+            } else {
+                irb.padding_top
+                    + irb.padding_bottom
+                    + irb.border_top
+                    + irb.border_bottom
+                    + irb.margin_top
+                    + irb.margin_bottom
+            };
+
+            // Resolve flex-basis → basis_main (content-box size)
+            // CSS §9.2.3: A percentage flex-basis resolves against the flex container's
+            // inner main size. If that size is indefinite (auto), the percentage is
+            // treated as 'auto' (content-based sizing).
+            // CSS Sizing §5.1: a definite CROSS size plus an `aspect-ratio` gives a
+            // transferred MAIN size, which is what the item uses as its flex base
+            // size when neither `flex-basis` nor the main-axis size is set.
+            let transferred_main: Option<f32> = match child.style.box_.aspect_ratio {
+                Some(ratio) if ratio > 0.0 => {
+                    if is_row {
+                        if child.style.box_.height.is_auto() {
+                            None
+                        } else {
+                            let raw = engine.res_len(
+                                &child.style.box_.height,
+                                child_font,
+                                rbox.content_height.unwrap_or(0.0),
+                                root_font_px,
+                            );
+                            let cb = if child.style.box_.box_sizing == BoxSizing::BorderBox {
+                                (raw - irb.border_top
+                                    - irb.border_bottom
+                                    - irb.padding_top
+                                    - irb.padding_bottom)
+                                    .max(0.0)
+                            } else {
+                                raw.max(0.0)
+                            };
+                            Some(cb * ratio)
+                        }
+                    } else if child.style.box_.width.is_auto() {
                         None
                     } else {
-                        let raw = engine.res_len(
-                            &child.style.height,
-                            child_font,
-                            rbox.content_height.unwrap_or(0.0),
-                            root_font_px,
-                        );
-                        let cb = if child.style.box_sizing == BoxSizing::BorderBox {
-                            (raw - irb.border_top
-                                - irb.border_bottom
-                                - irb.padding_top
-                                - irb.padding_bottom)
+                        let raw =
+                            engine.res_len(&child.style.box_.width, child_font, content_w, root_font_px);
+                        let cb = if child.style.box_.box_sizing == BoxSizing::BorderBox {
+                            (raw - irb.border_left
+                                - irb.border_right
+                                - irb.padding_left
+                                - irb.padding_right)
                                 .max(0.0)
                         } else {
                             raw.max(0.0)
                         };
-                        Some(cb * ratio)
+                        Some(cb / ratio)
                     }
-                } else if child.style.width.is_auto() {
-                    None
+                }
+                _ => None,
+            };
+
+            let basis_is_percent_auto =
+                !is_row && child.style.layout.flex_basis.has_percentage() && rbox.content_height.is_none();
+            // `flex-basis: content` sizes from the content and IGNORES the item's
+            // own `width`/`height` (Flexbox §7.2.3), so it skips straight to the
+            // content-based branch rather than falling back to the specified size.
+            // A percentage basis that has nothing definite to resolve against is
+            // treated the same way (§9.2.3 step B): it becomes a CONTENT size, not
+            // the item's own `height`, so `flex-basis: 50%` in an auto-height
+            // column sizes from the content instead of reading `height`.
+            // css-values-5 §6.2: a `calc-size()` basis is sized as its basis
+            // keyword here, and the flex base size then passes through its
+            // calculation (`calc_size_flex_base`).
+            let basis_is_content = matches!(child.style.layout.flex_basis, CssLength::Content)
+                || matches!(&child.style.layout.flex_basis,
+                    CssLength::CalcSize(value) if value.basis == crate::types::CalcSizeBasis::Content)
+                || basis_is_percent_auto;
+            // An intrinsic keyword on `flex-basis`, or on the item's own size when
+            // the basis is `auto` (Sizing §5). Both read as `auto` everywhere else,
+            // so the flex algorithm is the one place that can honour them.
+            let intrinsic_basis = child.style.layout.flex_basis.intrinsic().or_else(|| {
+                // The item's own size is only the basis when `flex-basis` is
+                // `auto`. Reading it unconditionally let `width: min-content`
+                // override an explicit `flex-basis: 50px`.
+                if flex_basis_defers_to_size(&child.style.layout.flex_basis) {
+                    if is_row {
+                        child.style.box_.width.intrinsic()
+                    } else {
+                        child.style.box_.height.intrinsic()
+                    }
                 } else {
-                    let raw =
-                        engine.res_len(&child.style.width, child_font, content_w, root_font_px);
-                    let cb = if child.style.box_sizing == BoxSizing::BorderBox {
-                        (raw - irb.border_left
-                            - irb.border_right
-                            - irb.padding_left
-                            - irb.padding_right)
+                    None
+                }
+            }).map(calc_size_basis_keyword);
+
+            let height_constrained_image_width = (is_row
+                && child.style.layout.flex_basis.is_auto()
+                && child.style.box_.width.is_auto()
+                && !child.style.box_.height.is_auto()
+                && (!child.style.box_.height.has_percentage() || rbox.content_height.is_some()))
+            .then(|| {
+                let reference_height = if child.is_image_element() {
+                    rbox.content_height.unwrap_or(0.0)
+                } else {
+                    engine.res_len(&child.style.box_.height, child_font,
+                        rbox.content_height.unwrap_or(0.0), root_font_px)
+                };
+                single_replaced_width_at_height(
+                    engine,
+                    child,
+                    reference_height,
+                    child_font,
+                    root_font_px,
+                )
+            })
+            .flatten();
+
+            // A stretched image in a definite single-line row: its cross size is
+            // definite (Flexbox §9.8) and transfers through the ratio, so both the
+            // max-content base size and the transferred size suggestion come from
+            // the stretched height, minus margins and edges and clamped by
+            // `min/max-height` (WPT `flex-aspect-ratio-img-row-013`).
+            let height_constrained_image_width = height_constrained_image_width.or_else(|| {
+                // A canvas has a natural ratio too (WPT `relayout-intrinsic-block-size`:
+                // a 200x200 canvas in a 100px row is 100px wide).
+                // Chrome 154 transfers a canvas's stretched height under
+                // `flex-basis: content` too (WPT `flexbox-flex-basis-content-001a`).
+                // `flex-basis: content` ignores the item's own `width`.
+                let canvas = child.tag == "canvas";
+                let content_basis = canvas && matches!(child.style.layout.flex_basis, CssLength::Content);
+                if !(is_row && !can_wrap && (child.is_image_element() || canvas)
+                    && (child.style.layout.flex_basis.is_auto() || content_basis)
+                    && (content_basis || child.style.box_.width.is_auto() && child.style.box_.width.intrinsic().is_none())
+                    && child.style.box_.height.is_auto() && child.style.box_.height.intrinsic().is_none()
+                    && !auto_margins[2] && !auto_margins[3]
+                    && effective_align_self(child, container_align, wrap_reverse) == AlignItems::Stretch)
+                { return None; }
+                let container_h = rbox.content_height?;
+                let (natural_w, natural_h) = engine.intrinsic_dimensions(child)?;
+                let ratio = child.style.box_.aspect_ratio
+                    .filter(|ratio| *ratio > 0.0 && !child.style.box_.aspect_ratio_auto)
+                    .or_else(|| (natural_w > 0.0 && natural_h > 0.0).then(|| natural_w / natural_h))?;
+                let (minimum, maximum) = engine.resolved_content_height_limits(
+                    &child.style, &irb, Some(container_h), child_font, root_font_px);
+                Some((container_h - irb.v_space()).max(0.0).min(maximum).max(minimum) * ratio)
+            }).or_else(|| {
+                // An unstretched auto-sized image whose natural height a
+                // `min/max-height` clamps: its max-content width is the clamped
+                // height through the ratio (CSS 2.1 §10.4 constraint table,
+                // css-sizing-3 §5.2.2; WPT `percentage-max-height-003`, Chrome 154:
+                // a 400x400 image under `max-height: 100%` of 100px is 100x100).
+                if !(is_row && child.is_image_element() && child.style.layout.flex_basis.is_auto()
+                    && child.style.box_.width.is_auto() && child.style.box_.width.intrinsic().is_none()
+                    && child.style.box_.height.is_auto() && child.style.box_.height.intrinsic().is_none()
+                    && (!child.style.box_.max_height.is_none() || !child.style.box_.min_height.is_auto()))
+                { return None; }
+                let (natural_w, natural_h) = engine.intrinsic_dimensions(child)?;
+                if !(natural_w > 0.0 && natural_h > 0.0) { return None; }
+                let ratio = child.style.box_.aspect_ratio
+                    .filter(|ratio| *ratio > 0.0 && !child.style.box_.aspect_ratio_auto)
+                    .unwrap_or(natural_w / natural_h);
+                let (minimum, maximum) = engine.resolved_content_height_limits(
+                    &child.style, &irb, rbox.content_height, child_font, root_font_px);
+                let clamped = natural_h.min(maximum).max(minimum);
+                ((clamped - natural_h).abs() > 0.01).then_some(clamped * ratio)
+            });
+
+            // Flexbox §4.5: a replaced item's content size suggestion is its
+            // min-content size, which a definite height (specified, or stretched
+            // in a definite single-line row) sends through the ratio whatever the
+            // item's own `width` or `flex-basis` (WPT `flexbox-min-width-auto-002a`,
+            // `flex-minimum-width-flex-items-013`).
+            let image_min_suggestion = (is_row && child.is_image_element()
+                && height_constrained_image_width.is_none()).then(|| {
+                let height = &child.style.box_.height;
+                if !height.is_auto() && height.intrinsic().is_none() {
+                    if height.has_percentage() && rbox.content_height.is_none() { return None; }
+                    return image_width_at_specified_height(engine, child,
+                        rbox.content_height.unwrap_or(0.0), child_font, root_font_px);
+                }
+                // A percentage width makes the image compressible, which zeroes
+                // only its min-content CONTRIBUTION; its min-content size, the
+                // content size suggestion, is still the natural width (WPT
+                // `flex-aspect-ratio-img-row-017`: `width:100%; flex:0 0 10px`
+                // keeps its 100px minimum).
+                let natural_for_percentage = || (child.style.box_.width.has_percentage()
+                    && height.is_auto() && height.intrinsic().is_none())
+                    .then(|| engine.intrinsic_dimensions(child)).flatten()
+                    .filter(|(w, h)| *w > 0.0 && *h > 0.0).map(|(w, _)| w);
+                if !(height.is_auto() && height.intrinsic().is_none() && !can_wrap
+                    && !auto_margins[2] && !auto_margins[3]
+                    && effective_align_self(child, container_align, wrap_reverse) == AlignItems::Stretch)
+                { return natural_for_percentage(); }
+                let Some(container_h) = rbox.content_height else { return natural_for_percentage() };
+                let (natural_w, natural_h) = engine.intrinsic_dimensions(child)?;
+                let ratio = child.style.box_.aspect_ratio
+                    .filter(|ratio| *ratio > 0.0 && !child.style.box_.aspect_ratio_auto)
+                    .or_else(|| (natural_w > 0.0 && natural_h > 0.0).then(|| natural_w / natural_h))?;
+                let (minimum, maximum) = engine.resolved_content_height_limits(
+                    &child.style, &irb, Some(container_h), child_font, root_font_px);
+                Some((container_h - irb.v_space()).max(0.0).min(maximum).max(minimum) * ratio)
+            }).flatten();
+
+            // The same in a single-line column: a stretched replaced item with a
+            // natural ratio has a definite cross size (Flexbox §9.8), so its
+            // flex base size is that width, clamped by `min/max-width`, sent
+            // through the ratio (§9.2 step 3B; WPT `image-as-flexitem-size-004`:
+            // a 16x16 image stretched to 40px is 40px tall).
+            // `flex-basis: content` takes the same path whatever the item's
+            // `height` (§9.2 step 3B names a used basis of `content`; WPT
+            // `flexbox-flex-basis-content-002a`: a stretched 300x20 canvas is
+            // 46px wide and 3.07px tall).
+            let basis_content_keyword = matches!(child.style.layout.flex_basis, CssLength::Content);
+            let column_stretched_main = (!is_row && !can_wrap
+                && (basis_content_keyword || child.style.layout.flex_basis.is_auto()
+                    && child.style.box_.height.is_auto() && child.style.box_.height.intrinsic().is_none())
+                && child.style.box_.width.is_auto() && child.style.box_.width.intrinsic().is_none()
+                && child.style.box_.aspect_ratio.is_none()
+                && !auto_margins[2] && !auto_margins[3]
+                && !LayoutEngine::replaced_lacks_intrinsic_ratio(child)
+                && effective_align_self(child, container_align, wrap_reverse) == AlignItems::Stretch)
+                .then(|| engine.intrinsic_dimensions(child)).flatten()
+                .filter(|(natural_w, natural_h)| *natural_w > 0.0 && *natural_h > 0.0)
+                .map(|(natural_w, natural_h)| {
+                    let edges = if child.style.box_.box_sizing == BoxSizing::BorderBox {
+                        irb.inner_h_space()
+                    } else { 0.0 };
+                    let limit = |len: &CssLength| (!len.is_auto() && !len.is_none() && len.intrinsic().is_none())
+                        .then(|| (engine.res_len(len, child_font, content_w, root_font_px) - edges).max(0.0));
+                    let minimum = limit(&child.style.box_.min_width).unwrap_or(0.0);
+                    let maximum = limit(&child.style.box_.max_width).unwrap_or(f32::INFINITY).max(minimum);
+                    (content_w - irb.h_space()).max(0.0).min(maximum).max(minimum) * natural_h / natural_w
+                });
+            // Only content with a percentage height can see the difference.
+            let stretched_height = (is_row && !can_wrap && child.style.box_.height.is_auto()
+                && child.style.box_.height.intrinsic().is_none()
+                && !auto_margins[2] && !auto_margins[3]
+                && effective_align_self(child, container_align, wrap_reverse) == AlignItems::Stretch
+                && (child.effective_children().iter().any(|grandchild| grandchild.style.box_.height.has_percentage())
+                    || is_column_wrap_flex(child)))
+                .then_some(rbox.content_height).flatten()
+                .map(|height| (height - irb.padding_top - irb.padding_bottom - irb.border_top - irb.border_bottom
+                    - irb.margin_top - irb.margin_bottom).max(0.0));
+            // A percentage height against the row's definite content height is
+            // definite too, and percentage-height content inside it sizes from it
+            // (WPT `percentage-heights-014`: a `height:100%` canvas in a
+            // `height:50%` item of a 200px row makes it 100px wide, Chrome 154).
+            let stretched_height = stretched_height.or_else(|| (is_row
+                && child.style.box_.height.has_percentage() && child.style.box_.height.intrinsic().is_none()
+                && !child.is_text_node() && !child.is_atomic_inline_replaced()
+                && child.effective_children().iter().any(|grandchild| grandchild.style.box_.height.has_percentage()))
+                .then_some(rbox.content_height).flatten()
+                .map(|height| {
+                    let resolved = engine.res_len(&child.style.box_.height, child_font, height, root_font_px);
+                    let edges = irb.padding_top + irb.padding_bottom + irb.border_top + irb.border_bottom;
+                    if child.style.box_.box_sizing == BoxSizing::BorderBox { (resolved - edges).max(0.0) }
+                    else { resolved.max(0.0) }
+                }));
+            let stretched_height = stretched_height.or_else(|| orthogonal_line_cross(child).map(|height|
+                (height - irb.padding_top - irb.padding_bottom - irb.border_top - irb.border_bottom
+                    - irb.margin_top - irb.margin_bottom).max(0.0)));
+            // css-flexbox-1 §9.2 step 3: the available space in a row's cross
+            // axis is its definite height, which is an orthogonal (vertical)
+            // item's available inline size; its flex base size (its block size)
+            // is measured with its lines wrapped at it, as its final layout
+            // wraps them (WPT css-grid `row-explicit-placement-008` through its
+            // flex reference: "This is some text" in `vertical-rl` with a 10px
+            // margin in a 100px-tall row is 36px wide, two lines in 90px; Chrome
+            // 157).
+            // The same measurement is needed when a vertical column gives
+            // a vertical item a definite stretched inline size (§9.8).
+            let stretched_height = stretched_height.or_else(|| (is_row
+                && !inline_axis_is_horizontal(child.style.text.writing_mode)
+                && child.style.box_.height.is_auto() && child.style.box_.height.intrinsic().is_none()
+                && (inline_horizontal || (!can_wrap && !auto_margins[2] && !auto_margins[3]
+                    && effective_align_self(child, container_align, wrap_reverse) == AlignItems::Stretch)))
+                .then_some(rbox.content_height).flatten().filter(|_| !own_height_indefinite)
+                .map(|height| {
+                    let available = (height - irb.padding_top - irb.padding_bottom - irb.border_top
+                        - irb.border_bottom - irb.margin_top - irb.margin_bottom).max(0.0);
+                    if inline_horizontal { return available; }
+                    let (minimum, maximum) = engine.resolved_content_height_limits(
+                        &child.style, &irb, Some(height), child_font, root_font_px);
+                    available.min(maximum).max(minimum)
+                }));
+            *prep_slot = Some(ItemPrep {
+                path, saved_display, progressive_cutoff, _progressive_scope, auto_margins, saved_margins,
+                style_source, child_font, irb, outer_extra, transferred_main, basis_is_percent_auto,
+                basis_is_content, intrinsic_basis, height_constrained_image_width, image_min_suggestion,
+                basis_content_keyword, column_stretched_main, stretched_height,
+            });
+        });
+        if prep_box.is_none() { continue; }
+        own_frame(|| {
+        let prep_slot = &mut *prep_box;
+        // Used in place, on the heap: a copy in this frame would sit on the recursion.
+        let Some(prep) = prep_slot.as_mut() else { return };
+        // Stage 2, here: the measuring layouts (the recursion). Only `prep` and
+        // the sizes live across them; the work around them has its own frames.
+        let mut cold_layout_height = None;
+        let (basis_main, min_main, max_main) = if is_row {
+            let child = child_mut(node, &prep.path);
+            let no_auto_minimum = legacy_webkit_box && child.tag != "fieldset";
+            measure_row_item_main_sizes(engine, child, &prep.irb, RowItemSizing {
+                content_w, font_px, root_font_px, child_font: prep.child_font,
+                intrinsic_basis: prep.intrinsic_basis.take(), basis_is_content: prep.basis_is_content,
+                transferred_main: prep.transferred_main,
+                height_constrained_image_width: prep.height_constrained_image_width,
+                image_min_suggestion: prep.image_min_suggestion, stretched_height: prep.stretched_height,
+                no_auto_minimum,
+            })
+        } else {
+            let mut measured_content_height = None;
+            // The flex base size, or `None` when it is the measured content height.
+            let (measure_w, basis) = own_frame(|| {
+                let rbox = &item_rbox;
+                let child = child_ref(node, &prep.path);
+                let irb = &prep.irb;
+                let child_font = prep.child_font;
+                let measure_w = line_count_cross.filter(|_| child.style.box_.width.is_auto()).unwrap_or(content_w);
+                // Anonymous text is a block container (Flexbox section 4): intrinsic
+                // sizing handles whitespace, with no extra spaces between flex items.
+                let basis = if let Some(t) = prep.column_stretched_main.filter(|_| prep.basis_content_keyword) {
+                    Some(t)
+                } else if prep.intrinsic_basis.is_some() || prep.basis_is_content {
+                    None
+                } else if !child.style.layout.flex_basis.is_auto() && !prep.basis_is_percent_auto {
+                    let raw = engine.res_len(
+                        &child.style.layout.flex_basis,
+                        child_font,
+                        rbox.content_height.unwrap_or(0.0),
+                        root_font_px,
+                    );
+                    Some(if child.style.box_.box_sizing == BoxSizing::BorderBox {
+                        (raw - irb.border_top - irb.border_bottom - irb.padding_top - irb.padding_bottom)
                             .max(0.0)
                     } else {
                         raw.max(0.0)
-                    };
-                    Some(cb / ratio)
-                }
-            }
-            _ => None,
-        };
-
-        let basis_is_percent_auto =
-            !is_row && child.style.flex_basis.has_percentage() && rbox.content_height.is_none();
-        // `flex-basis: content` sizes from the content and IGNORES the item's
-        // own `width`/`height` (Flexbox §7.2.3), so it skips straight to the
-        // content-based branch rather than falling back to the specified size.
-        // A percentage basis that has nothing definite to resolve against is
-        // treated the same way (§9.2.3 step B): it becomes a CONTENT size, not
-        // the item's own `height`, so `flex-basis: 50%` in an auto-height
-        // column sizes from the content instead of reading `height`.
-        let basis_is_content =
-            matches!(child.style.flex_basis, CssLength::Content) || basis_is_percent_auto;
-        // An intrinsic keyword on `flex-basis`, or on the item's own size when
-        // the basis is `auto` (Sizing §5). Both read as `auto` everywhere else,
-        // so the flex algorithm is the one place that can honour them.
-        let intrinsic_basis = child.style.flex_basis.intrinsic().or_else(|| {
-            // The item's own size is only the basis when `flex-basis` is
-            // `auto`. Reading it unconditionally let `width: min-content`
-            // override an explicit `flex-basis: 50px`.
-            if child.style.flex_basis.is_auto() {
-                if is_row {
-                    child.style.width.intrinsic()
+                    })
+                } else if !child.style.box_.height.is_auto()
+                    && !(child.style.box_.height.has_percentage() && rbox.content_height.is_none()) {
+                    // An indefinite percentage height falls through to content sizing;
+                    // a definite (including grid-forced) height is the percentage basis.
+                    let main_ref = rbox.content_height.unwrap_or(0.0);
+                    let raw = engine.res_len(&child.style.box_.height, child_font, main_ref, root_font_px);
+                    Some(if child.style.box_.box_sizing == BoxSizing::BorderBox {
+                        (raw - irb.border_top - irb.border_bottom - irb.padding_top - irb.padding_bottom)
+                            .max(0.0)
+                    } else {
+                        raw.max(0.0)
+                    })
                 } else {
-                    child.style.height.intrinsic()
+                    // Otherwise content-based: a column needs the actual height,
+                    // so a full layout measures it.
+                    prep.transferred_main.or(prep.column_stretched_main)
+                };
+                (measure_w, basis)
+            });
+            let basis_main = basis.unwrap_or_else(|| {
+                let child = child_ref(node, &prep.path);
+                let minimum = (inline_horizontal && !inline_axis_is_horizontal(child.style.text.writing_mode)
+                    && matches!(prep.intrinsic_basis, Some(CssLength::MinContent | CssLength::FitContent))
+                    && matches!(child.used_display(), Display::Block | Display::FlowRoot)
+                    && !child.is_atomic_inline_replaced())
+                    .then(|| measure_orthogonal_column_basis_minimum(engine, child, measure_w, font_px, root_font_px));
+                if matches!(prep.intrinsic_basis, Some(CssLength::MinContent))
+                    && let Some(minimum) = minimum
+                {
+                    return minimum;
                 }
-            } else {
-                None
-            }
-        });
-
-        let height_constrained_image_width = (is_row
-            && child.style.flex_basis.is_auto()
-            && child.style.width.is_auto()
-            && !child.style.height.is_auto()
-            && (!child.style.height.has_percentage() || rbox.content_height.is_some()))
-        .then(|| {
-            let reference_height = if child.is_image_element() {
-                rbox.content_height.unwrap_or(0.0)
-            } else {
-                engine.res_len(&child.style.height, child_font,
-                    rbox.content_height.unwrap_or(0.0), root_font_px)
-            };
-            single_replaced_width_at_height(
-                engine,
-                child,
-                reference_height,
-                child_font,
-                root_font_px,
-            )
-        })
-        .flatten();
-
-        let mut cold_layout_height = None;
-        let (basis_main, min_main, max_main) = if is_row {
-            measure_row_item_main_sizes(engine, child, &irb, RowItemSizing {
-                content_w, font_px, root_font_px, child_font, intrinsic_basis,
-                basis_is_content, transferred_main, height_constrained_image_width,
-            })
-        } else {
-        let mut measured_content_height = None;
-        // Anonymous text is a block container (Flexbox section 4): intrinsic
-        // sizing handles whitespace, with no extra spaces between flex items.
-        let basis_main: f32 = if intrinsic_basis.is_some() || basis_is_content {
-                let (height, retains_geometry) = measure_content_height_with_geometry(
-                    engine,
-                    child,
-                    content_w,
-                    content_x,
-                    content_y,
-                    font_px,
-                    root_font_px,
-                );
+                let (height, retains_geometry) = measure_column_content_basis(
+                    engine, child_mut(node, &prep.path), measure_w, content_x, content_y, font_px, root_font_px);
                 measured_content_height = Some(height);
                 cold_layout_height = retains_geometry.then_some(height);
+                let available = item_rbox.content_height
+                    .map_or(height, |height| (height - prep.irb.v_space()).max(0.0));
+                minimum.map_or(height, |minimum| height.min(available).max(minimum))
+            });
+            let basis_main = if let CssLength::CalcSize(_) = &child_ref(node, &prep.path).style.layout.flex_basis {
+                calc_size_flex_base(engine, child_ref(node, &prep.path), false, false, basis_main,
+                    item_rbox.content_height.map(|height| (height - prep.irb.v_space()).max(0.0)), &prep.irb,
+                    item_rbox.content_height.unwrap_or(0.0), prep.child_font, root_font_px)
+            } else { basis_main };
+            let (intrinsic_limit, stretched_image_height) = own_frame(|| {
+                let child = child_ref(node, &prep.path);
+                let irb = &prep.irb;
+                let auto_margins = prep.auto_margins;
+                // css-sizing-3 §3.1: in the block axis every intrinsic keyword is the
+                // item's content height, so `min-height`/`max-height: min-content`
+                // clamp the flexed size to it rather than reading as auto/none.
+                let intrinsic_limit = child.style.box_.min_height.intrinsic().is_some()
+                    || child.style.box_.max_height.intrinsic().is_some();
+                // A stretched image in a single-line column has a definite width
+                // (Flexbox §9.8), so its content height is that width through its
+                // ratio, not its natural height (WPT `flex-minimum-height-flex-items-023`:
+                // a 300x150 image in a 100px column under `min-height: min-content`
+                // is 50px tall; Chrome 154).
+                let stretched_image_height = (intrinsic_limit && !can_wrap && child.is_image_element()
+                    && child.style.box_.width.is_auto() && child.style.box_.width.intrinsic().is_none()
+                    && !auto_margins[2] && !auto_margins[3]
+                    && effective_align_self(child, container_align, wrap_reverse) == AlignItems::Stretch)
+                    .then(|| engine.intrinsic_dimensions(child)).flatten()
+                    .filter(|&(w, h)| w > 0.0 && h > 0.0)
+                    .map(|(w, h)| (content_w - irb.h_space()).max(0.0) * h / w);
+                (intrinsic_limit, stretched_image_height)
+            });
+            let intrinsic_content = intrinsic_limit.then(|| stretched_image_height.unwrap_or_else(||
+                *measured_content_height.get_or_insert_with(|| {
+                let (height, fresh) = measure_content_height_with_geometry(
+                    engine, child_mut(node, &prep.path), content_w, content_x, content_y, font_px, root_font_px);
+                cold_layout_height = fresh.then_some(height);
                 height
-        } else if !child.style.flex_basis.is_auto() && !basis_is_percent_auto {
-            let raw = engine.res_len(
-                &child.style.flex_basis,
-                child_font,
-                rbox.content_height.unwrap_or(0.0),
-                root_font_px,
-            );
-            if child.style.box_sizing == BoxSizing::BorderBox {
-                    (raw - irb.border_top
-                        - irb.border_bottom
-                        - irb.padding_top
-                        - irb.padding_bottom)
-                        .max(0.0)
-            } else {
-                raw.max(0.0)
-            }
-        } else if !child.style.height.is_auto()
-            && !(child.style.height.has_percentage() && rbox.content_height.is_none()) {
-            // An indefinite percentage height falls through to content sizing;
-            // a definite (including grid-forced) height is the percentage basis.
-            let main_ref = rbox.content_height.unwrap_or(0.0);
-            let raw = engine.res_len(&child.style.height, child_font, main_ref, root_font_px);
-            if child.style.box_sizing == BoxSizing::BorderBox {
-                (raw - irb.border_top - irb.border_bottom - irb.padding_top - irb.padding_bottom)
-                    .max(0.0)
-            } else {
-                raw.max(0.0)
-            }
-        } else if let Some(t) = transferred_main {
-            t
-        } else {
-            // Content-based: compute max-content size on the main axis.
-                // Column direction needs actual height — must do full layout.
-                let (height, retains_geometry) = measure_content_height_with_geometry(
-                    engine,
-                    child,
-                    content_w,
-                    content_x,
-                    content_y,
-                    font_px,
-                    root_font_px,
-                );
-                measured_content_height = Some(height);
-                cold_layout_height = retains_geometry.then_some(height);
-                height
-        };
-
-        // Apply min/max constraints on main axis.
-        // For border-box items, min/max refer to the border box; convert to content-box.
-        let bb_main = if child.style.box_sizing == BoxSizing::BorderBox {
-            irb.padding_top + irb.padding_bottom + irb.border_top + irb.border_bottom
-        } else {
-            0.0
-        };
-        let max_main: f32 = if !child.style.max_height.is_none() && !child.style.max_height.is_auto() {
-                let v = engine.res_len(&child.style.max_height, child_font, 0.0, root_font_px);
-                (v - bb_main).max(0.0)
-            } else {
-                f32::MAX
-        };
-
-        // Flexbox §4.5, the CONTENT-BASED MINIMUM SIZE. It is built from three
-        // suggestions, all content-box:
-        //   * the SPECIFIED size suggestion — the item's own `width`/`height`
-        //     when it is definite. It CAPS the result, so an item that declares
-        //     a size is never forced wider than it asked for. Reading the flex
-        //     base size here instead was wrong whenever `flex-basis` and the
-        //     size property disagree: `flex: 0 1 200px; width: 30px` refused to
-        //     shrink below its 90px min-content instead of stopping at 30.
-        //   * the TRANSFERRED size suggestion — a definite cross size sent
-        //     through `aspect-ratio`.
-        //   * the CONTENT size suggestion — the min-content size, which must
-        //     ignore the item's own size or the cap above is a no-op.
-        // A non-replaced item takes the LARGER of the content and transferred
-        // suggestions; a replaced one the smaller. In both cases the result is
-        // then clamped by a definite maximum main size.
-        let specified_sugg: Option<f32> = {
-            let len = &child.style.height;
-            // A percentage against an indefinite container main size is not
-            // definite, so it is no suggestion at all.
-            let definite = !len.is_auto()
-                && len.intrinsic().is_none()
-                && !(len.has_percentage() && rbox.content_height.is_none());
-            if definite {
-                let basis = rbox.content_height.unwrap_or(0.0);
-                let v = engine.res_len(len, child_font, basis, root_font_px);
-                Some((v - bb_main).max(0.0))
-            } else {
-                None
-            }
-        };
-        let replaced_item = child.is_image_element();
-        let auto_min_main = move |content_sugg: f32| -> f32 {
-            let mut m = content_sugg;
-            if let Some(t) = transferred_main {
-                m = if replaced_item { m.min(t) } else { m.max(t) };
-            }
-            if let Some(sp) = specified_sugg {
-                m = m.min(sp);
-            }
-            m.min(max_main).max(0.0)
-        };
-
-        let min_main: f32 = if !child.style.min_height.is_auto() {
-                let v = engine.res_len(&child.style.min_height, child_font, 0.0, root_font_px);
-                (v - bb_main).max(0.0)
-            } else if !matches!(child.style.overflow_y, Overflow::Visible | Overflow::Clip) {
-                // overflow: hidden/scroll/auto → automatic minimum is 0
-                0.0
-            } else {
-                // In a column the content size suggestion is the item's content
-                // HEIGHT, which only a layout can report. Measuring it here puts
-                // the minimum into `min_main`, where §9.7's min-violation loop
-                // enforces it — the old deferred pass read the height back AFTER
-                // the item had already been forced to its flexed size, so it
-                // always saw that size and the minimum never applied.
-                // Either cap annihilates the content and transferred suggestions.
-                // Inspect only already-resolved values, without a subtree proof.
-                let zero_cap = max_main == 0.0 || specified_sugg == Some(0.0);
-                #[cfg(test)]
-                let zero_cap = zero_cap
-                    && !FLEX_ZERO_MINIMUM_ELISION_DISABLED.with(|disabled| disabled.get());
-                // As in a row, a nonshrinking item's automatic minimum cannot
-                // affect wrapping or resolution when its cap is no larger than
-                // the base. Avoid the entire mutable height measurement, while
-                // retaining it for content-based bases and callback subtrees.
-                let minimum_cap = specified_sugg.unwrap_or(f32::MAX).min(max_main);
-                let inert_minimum = child.style.flex_shrink == 0.0
-                    && child.style.flex_grow >= 0.0 && child.style.flex_grow.is_finite()
-                    && basis_main.is_finite()
-                    && minimum_cap.is_finite() && minimum_cap <= basis_main
-                    && engine.flex_content_height_memo.0.borrow().as_ref()
-                        .is_some_and(|memo| memo.eligible.contains(&child.node_id));
-                #[cfg(test)]
-                let inert_minimum = inert_minimum
-                    && !FLEX_INERT_COLUMN_MINIMUM_ELISION_DISABLED.with(|disabled| disabled.get());
-                if zero_cap || inert_minimum { 0.0 } else {
-                    auto_min_main(measured_content_height.unwrap_or_else(|| {
+            })));
+            // The limits, and the minimum unless it is the automatic one measured
+            // from the content.
+            let (max_main, min_main) = own_frame(|| {
+                let rbox = &item_rbox;
+                let child = child_ref(node, &prep.path);
+                let irb = &prep.irb;
+                let child_font = prep.child_font;
+                // For border-box items, min/max refer to the border box; convert to content-box.
+                let bb_main = if child.style.box_.box_sizing == BoxSizing::BorderBox {
+                    irb.padding_top + irb.padding_bottom + irb.border_top + irb.border_bottom
+                } else {
+                    0.0
+                };
+                let max_main: f32 = if let (Some(content), true) =
+                    (intrinsic_content, child.style.box_.max_height.intrinsic().is_some()) {
+                        content
+                    } else if !child.style.box_.max_height.is_none() && !child.style.box_.max_height.is_auto()
+                        // A percentage against an indefinite container height is
+                        // `none`; against a definite one it resolves (WPT
+                        // `percentage-max-height-001`: `max-height:100%` on an image
+                        // in a 100px column was resolved against zero).
+                        && !(child.style.box_.max_height.has_percentage() && rbox.content_height.is_none()) {
+                        let v = engine.res_len(&child.style.box_.max_height, child_font,
+                            rbox.content_height.unwrap_or(0.0), root_font_px);
+                        (v - bb_main).max(0.0)
+                    } else {
+                        f32::MAX
+                };
+                // Flexbox §4.5, the CONTENT-BASED MINIMUM SIZE: see `flex_auto_min_main`.
+                // The SPECIFIED size suggestion: a percentage against an indefinite
+                // container main size is not definite, so it is no suggestion at all.
+                let specified_sugg: Option<f32> = {
+                    let len = &child.style.box_.height;
+                    let definite = !len.is_auto()
+                        && len.intrinsic().is_none()
+                        && !(len.has_percentage() && rbox.content_height.is_none());
+                    if definite {
+                        let basis = rbox.content_height.unwrap_or(0.0);
+                        let v = engine.res_len(len, child_font, basis, root_font_px);
+                        Some((v - bb_main).max(0.0))
+                    } else {
+                        None
+                    }
+                };
+                let min_main: Result<f32, (Option<f32>, bool)> = if let (Some(content), true) =
+                    (intrinsic_content, child.style.box_.min_height.intrinsic().is_some()) {
+                        Ok(content)
+                    } else if !child.style.box_.min_height.is_auto() {
+                        let v = engine.res_len(&child.style.box_.min_height, child_font,
+                            rbox.content_height.unwrap_or(0.0), root_font_px);
+                        Ok((v - bb_main).max(0.0))
+                    } else if !matches!(child.style.box_.overflow_y, Overflow::Visible | Overflow::Clip) {
+                        // overflow: hidden/scroll/auto → automatic minimum is 0
+                        Ok(0.0)
+                    } else {
+                        // In a column the content size suggestion is the item's content
+                        // HEIGHT, which only a layout can report. Measuring it here puts
+                        // the minimum into `min_main`, where §9.7's min-violation loop
+                        // enforces it — the old deferred pass read the height back AFTER
+                        // the item had already been forced to its flexed size, so it
+                        // always saw that size and the minimum never applied.
+                        // Either cap annihilates the content and transferred suggestions.
+                        // Inspect only already-resolved values, without a subtree proof.
+                        let zero_cap = max_main == 0.0 || specified_sugg == Some(0.0)
+                            || (legacy_webkit_box && child.tag != "fieldset");
+                        #[cfg(test)]
+                        let zero_cap = zero_cap
+                            && !FLEX_ZERO_MINIMUM_ELISION_DISABLED.with(|disabled| disabled.get());
+                        // As in a row, a nonshrinking item's automatic minimum cannot
+                        // affect wrapping or resolution when its cap is no larger than
+                        // the base. Avoid the entire mutable height measurement, while
+                        // retaining it for content-based bases and callback subtrees.
+                        let minimum_cap = specified_sugg.unwrap_or(f32::MAX).min(max_main);
+                        // A `calc-size()` minimum can exceed the base, so it is never inert.
+                        let inert_minimum = child.style.layout.flex_shrink == 0.0
+                            && !matches!(child.style.box_.min_height, CssLength::CalcSize(_))
+                            && child.style.layout.flex_grow >= 0.0 && child.style.layout.flex_grow.is_finite()
+                            && basis_main.is_finite()
+                            && minimum_cap.is_finite() && minimum_cap <= basis_main
+                            && engine.flex_content_height_memo.0.borrow().as_ref()
+                                .is_some_and(|memo| memo.eligible.contains(&child.node_id));
+                        #[cfg(test)]
+                        let inert_minimum = inert_minimum
+                            && !FLEX_INERT_COLUMN_MINIMUM_ELISION_DISABLED.with(|disabled| disabled.get());
+                        if zero_cap || inert_minimum { Ok(0.0) } else { Err((specified_sugg, child.is_image_element())) }
+                };
+                (max_main, min_main)
+            });
+            let min_main = match min_main {
+                Ok(min_main) => min_main,
+                Err((specified_sugg, replaced_item)) => flex_auto_min_main(
+                    measured_content_height.unwrap_or_else(|| {
                         let (height, fresh) = measure_content_height_with_geometry(
-                            engine,
-                            child,
-                            content_w,
-                            content_x,
-                            content_y,
-                            font_px,
-                            root_font_px,
-                        );
+                            engine, child_mut(node, &prep.path), content_w, content_x, content_y, font_px, root_font_px);
                         #[cfg(test)]
                         let fresh = fresh && !FLEX_MINIMUM_MEASUREMENT_TICKET_DISABLED.with(|flag| flag.get());
                         cold_layout_height = fresh.then_some(height);
                         height
-                    }))
-                }
+                    }),
+                    prep.transferred_main, replaced_item, specified_sugg, max_main),
+            };
+            // css-values-5 §6.2: a `calc-size()` minimum (or intrinsic-basis
+            // maximum) passes its basis' size, the automatic minimum or the
+            // content height, through its calculation (WPT `calc-size-flex-004…006`).
+            let child = child_ref(node, &prep.path);
+            let min_main = if let CssLength::CalcSize(_) = &child.style.box_.min_height {
+                super::calc_size_through(engine, &child.style.box_.min_height, &child.style, min_main,
+                    prep.irb.inner_v_space(), item_rbox.content_height.unwrap_or(0.0), prep.child_font, root_font_px)
+            } else { min_main };
+            let max_main = if let CssLength::CalcSize(value) = &child.style.box_.max_height
+                && value.intrinsic_basis().is_some() {
+                super::calc_size_through(engine, &child.style.box_.max_height, &child.style, max_main,
+                    prep.irb.inner_v_space(), item_rbox.content_height.unwrap_or(0.0), prep.child_font, root_font_px)
+            } else { max_main };
+            (basis_main, min_main, max_main)
         };
-        (basis_main, min_main, max_main)
-        };
-        let hyp = basis_main.max(min_main).min(max_main);
+        let (basis_main, min_main, max_main) = if child_ref(node, &prep.path).used_display() == Display::Table {
+            let child = child_mut(node, &prep.path);
+            let measure_w = line_count_cross.filter(|_| child.style.box_.width.is_auto()).unwrap_or(content_w);
+            table_item_main_sizes(engine, child, is_row, (basis_main, min_main, max_main),
+                &prep.irb, (measure_w, content_x, content_y), font_px, root_font_px)
+        } else { (basis_main, min_main, max_main) };
+        // Stage 3, in a frame of its own: the item's record. The progressive
+        // cutoff scope in `prep` ends with it, as it covered the measuring.
+        own_frame(|| {
+            let Some(ItemPrep { path, saved_display, progressive_cutoff, _progressive_scope, auto_margins,
+                saved_margins, style_source, child_font, irb, outer_extra, stretched_height, .. }) = prep_slot.take()
+                else { return };
+            let child = child_mut(node, &path);
+            // An inline `<svg>` with only a viewBox ratio has no natural width;
+            // its max-content base size in a row is the stretch-fit width
+            // (css-sizing-3 §5.1, CSS 2.1 §10.3.2), with a definite `max-height`
+            // or `min-height` transferred through the ratio. A definite stretched
+            // cross size is transferred by the image path instead (Chrome 154;
+            // WPT `flex-aspect-ratio-img-row-015`, `svg-root-as-flex-item-002`).
+            let basis_main = if is_row && stretched_height.is_none() && child.tag == "svg"
+                && child.style.layout.flex_basis.is_auto() && child.style.box_.width.is_auto()
+                && child.style.box_.height.is_auto()
+                && LayoutEngine::is_ratio_only_svg(child)
+            {
+                let ratio = child.svg_viewbox_w / child.svg_viewbox_h;
+                let limit = |len: &CssLength| (!len.is_auto() && !len.is_none() && !len.has_percentage()
+                    && len.intrinsic().is_none())
+                    .then(|| engine.res_len(len, child_font, 0.0, root_font_px).max(0.0) * ratio);
+                let mut basis = (content_w - irb.h_space()).max(0.0);
+                if let Some(max) = limit(&child.style.box_.max_height) { basis = basis.min(max); }
+                if let Some(min) = limit(&child.style.box_.min_height) { basis = basis.max(min); }
+                basis
+            } else { basis_main };
+            let hyp = basis_main.max(min_main).min(max_main);
+            // A collapsed item is a zero-size strut on the main axis (§4.4).
+            let collapsed = child.style.text.visibility_collapse;
+            let strut_main = hyp;
+            let (basis_main, hyp, min_main, max_main, outer_extra) = if collapsed {
+                (0.0, 0.0, 0.0, 0.0, 0.0)
+            } else {
+                (basis_main, hyp, min_main, max_main, outer_extra)
+            };
+            let auto_margins = if collapsed { [false, false, auto_margins[2], auto_margins[3]] } else { auto_margins };
 
-        items.push(FlexItem {
-            path,
-            order: child.style.order,
-            flex_grow: child.style.flex_grow,
-            flex_shrink: child.style.flex_shrink,
-            base_main: basis_main,
-            hyp,
-            min_main,
-            max_main,
-            outer_extra,
-            main_end_margin,
-            main_used: hyp,
-            cross_size: 0.0,
-            baseline_off: None,
-            early_stretch_height: None,
-            cold_layout_height,
-            main_pos: 0.0,
-            cross_pos: 0.0,
-            saved_width: child.style.width.clone(),
-            saved_height: child.style.height.clone(),
-            saved_display,
-            style_source,
-            auto_margins,
-            saved_margins,
+            items.push(FlexItem {
+                path,
+                order: child.style.layout.order,
+                flex_grow: if collapsed { 0.0 } else { child.style.layout.flex_grow },
+                flex_shrink: if collapsed { 0.0 } else { child.style.layout.flex_shrink },
+                base_main: basis_main,
+                hyp,
+                min_main,
+                max_main,
+                outer_extra,
+                main_used: hyp,
+                cross_size: 0.0,
+                baseline_off: None,
+                baseline_far: false,
+                last_baseline_side_resolved: false,
+                strut_baseline: None,
+                early_stretch_height: None,
+                memo_cross_size: None,
+                cold_layout_height,
+                main_pos: 0.0,
+                cross_pos: 0.0,
+                saved_width: child.style.box_.width.clone(),
+                saved_height: child.style.box_.height.clone(),
+                saved_display,
+                style_source,
+                auto_margins,
+                used_auto_margins: [0.0; 4],
+                saved_margins,
+                progressive_cutoff,
+                collapsed,
+                strut_main,
+                main_indefinite: !is_row && !column_main_definite
+                    && !column_flex_basis_is_definite(child),
+            });
+            // Eligible columns have no free space or growth: items keep their
+            // hypothetical sizes.
+            column_offset += hyp + outer_extra + gap_main;
+        });
         });
     }
 
@@ -2344,12 +3475,12 @@ pub fn layout_flex(
     // constraint pass; do not feed their ratio-resolved values into this floor.
     let mut auto_min_box = *rbox;
     if ratio_auto_minimum && !is_row && !can_wrap
-        && !node.style.row_gap.has_percentage()
+        && !node.style.layout.row_gap.has_percentage()
         && items.iter().all(|item| {
             let child = child_ref(node, &item.path);
-            !item.saved_height.has_percentage() && child.style.flex_basis.is_auto()
-                && !child.style.min_height.has_percentage()
-                && !child.style.max_height.has_percentage()
+            !item.saved_height.has_percentage() && child.style.layout.flex_basis.is_auto()
+                && !child.style.box_.min_height.has_percentage()
+                && !child.style.box_.max_height.has_percentage()
         })
     {
         let minimum = items.iter().map(|item| item.hyp + item.outer_extra).sum::<f32>()
@@ -2361,21 +3492,196 @@ pub fn layout_flex(
     }
     let rbox = &auto_min_box;
 
+    struct FlexLine {
+        start: usize, // index into items
+        count: usize,
+        main_used: f32,
+        cross_size: f32,
+        cross_offset: f32,
+    }
+
+    /// Use the final flex placements. Each item gap ends at the midpoint
+    /// of the adjoining line gap, which also carries the crossing rule.
+    #[inline(never)]
+    fn flex_gap_rules(
+        items: &[FlexItem], lines: &[FlexLine], widths: [f32; 2],
+        physical_row: bool, logical_row: bool, main_reversed: bool,
+        wrap_reversed: bool, cross_reversed: bool, container_cross: f32,
+        content: Rect,
+    ) -> GapRuleGeometry {
+        let main = usize::from(!logical_row);
+        let cross = 1 - main;
+        let main_extent = if physical_row { content.w } else { content.h };
+        let mut rects = [Vec::new(), Vec::new()];
+        let rect = |main, cross, main_size, cross_size| {
+            let cross = if cross_reversed { container_cross - cross - cross_size } else { cross };
+            if physical_row {
+                Rect::new(content.x + main, content.y + cross, main_size, cross_size)
+            } else {
+                Rect::new(content.x + cross, content.y + main, cross_size, main_size)
+            }
+        };
+        let line_at = |index| &lines[if wrap_reversed { lines.len() - 1 - index } else { index }];
+        let mut counts = [0; 2];
+        // Iterate in placement order, even when the committed line stack
+        // and item coordinates run in the opposite physical direction.
+        for (line_index, line) in lines.iter().enumerate() {
+            let i = if wrap_reversed { lines.len() - 1 - line_index } else { line_index };
+            let cross_start = line.cross_offset;
+            let cross_end = cross_start + line.cross_size;
+            let band_start = if i == 0 { cross_start } else {
+                let preceding = line_at(i - 1);
+                (preceding.cross_offset + preceding.cross_size + cross_start) * 0.5
+            };
+            let band_end = if i + 1 == lines.len() { cross_end }
+                else { (cross_end + line_at(i + 1).cross_offset) * 0.5 };
+            if line_index > 0 && widths[cross] > 0.0 && main_extent > 0.0 {
+                let center = if wrap_reversed { band_end } else { band_start };
+                rects[cross].push(GapRuleSegment {
+                    rect: rect(0.0, center - widths[cross] * 0.5, main_extent, widths[cross]),
+                    index: counts[cross],
+                });
+                counts[cross] += 1;
+            }
+
+            if widths[main] <= 0.0 { continue; }
+            let line_items = &items[line.start..line.start + line.count];
+            let mut preceding = None;
+            for item in line_items.iter().filter(|item| !item.collapsed) {
+                let start = item.main_pos - item.used_auto_margins[0];
+                let end = item.main_pos + item.main_used + item.outer_extra + item.used_auto_margins[1];
+                if let Some((previous_start, previous_end)) = preceding {
+                    if band_end > band_start {
+                        let center = if main_reversed { (previous_start + end) * 0.5 }
+                            else { (previous_end + start) * 0.5 };
+                        rects[main].push(GapRuleSegment {
+                            rect: rect(center - widths[main] * 0.5, band_start, widths[main], band_end - band_start),
+                            index: counts[main],
+                        });
+                    }
+                    counts[main] += 1;
+                }
+                preceding = Some((start, end));
+            }
+        }
+        GapRuleGeometry { rects, counts, widths, columns_horizontal: physical_row != logical_row }
+    }
+    // Main sizes and flex lines, in a frame of their own (`crate::stack_frames`).
+    let (flex_min_h, flex_max_h, orthogonal_inline_h, vertical_inline_h, inline_basis, mut lines, break_limit, effective_main_size) = match own_frame(|| {
     // Shrink-to-fit for inline-flex with auto width: content_w = sum of item intrinsic sizes
-    if shrink_to_fit && is_row && !items.is_empty() {
-        let total: f32 = items.iter().map(|i| i.hyp + i.outer_extra).sum::<f32>()
-            + gap_main * items.len().saturating_sub(1) as f32;
-        let max_w = (containing_w - rbox.h_space()).max(0.0);
-        content_w = total.min(max_w);
+    // A vertical container's auto width is its block size, here the main
+    // size: the items' hypothetical sizes in one line, with their
+    // percentage margins and padding resolved against the inline size
+    // (css-flexbox-1 §9.9.1, css-sizing-3 §5.2.1; WPT css-flexbox
+    // `percentage-padding-004`: a column-wrap container in a 100px-tall
+    // vertical-rl block is 115px wide with its item's `padding-right: 10%`
+    // and its own 5%, Chrome 157 too). The pre-measured max-content width
+    // counted those percentages as zero, so the item overflowed.
+    let auto_block_main = auto_block_width && is_row;
+    if (shrink_to_fit || auto_block_main) && is_row && !items.is_empty() {
+        let visible = items.iter().filter(|item| !item.collapsed).count();
+        let gaps = gap_main * visible.saturating_sub(1) as f32;
+        let mut total: f32 = items.iter().map(|i| i.hyp + i.outer_extra).sum::<f32>() + gaps;
+        // A balanced row with a minimum line count wider than one line is
+        // only as wide as its longest balanced line (css-flexbox-2 §6.1).
+        let min_lines = (node.style.layout.flex_line_count.max(1) as usize).min(items.len());
+        if node.style.layout.flex_wrap.is_balance() && min_lines > 1 {
+            let sizes: Vec<f32> = items.iter().map(|item| (item.hyp + item.outer_extra).max(0.0)).collect();
+            let visible: Vec<bool> = items.iter().map(|item| !item.collapsed).collect();
+            if let Some(longest) = balanced_longest_line(&sizes, &visible, gap_main, min_lines) {
+                total = total.min(longest);
+            }
+        }
+        // Flexbox §9.9.1: each item's min-content contribution is its
+        // min-content size clamped by its min/max main size (and floored at its
+        // base size when it cannot shrink); a single line needs their sum, a
+        // wrapping container their largest.
+        let contributions = items.iter().filter(|item| !item.collapsed).map(|item| {
+            let child = child_ref(node, &item.path);
+            let child_font = child.style.font_size_px(font_px, root_font_px);
+            let margins = [&child.style.spacing.margin_left, &child.style.spacing.margin_right].into_iter()
+                .filter(|margin| !margin.is_auto())
+                .map(|margin| engine.res_len(margin, child_font, containing_w, root_font_px))
+                .sum::<f32>();
+            let edges = (item.outer_extra - margins).max(0.0);
+            let content = (engine.min_content_width(child, font_px, root_font_px) - edges).max(0.0);
+            let mut size = content.max(item.min_main).min(item.max_main);
+            if item.flex_shrink == 0.0 { size = size.max(item.hyp); }
+            size + item.outer_extra
+        });
+        let min_content = if can_wrap { contributions.fold(0.0, f32::max) }
+            else { contributions.sum::<f32>() + gaps };
+        let max_w = (containing_w - rbox.h_space() - gutter_left - gutter_right).max(0.0);
+        content_w = if auto_block_main && !shrink_to_fit {
+            // The vertical bar gutters sit inside the content box, so
+            // `min-width`/`max-width` limit the items and the bars together
+            // (Chrome 157: a vertical-rl `column` scroller of 120px items
+            // with `max-width: 100px` is 104px wide with 10px bars).
+            let gutters = gutter_left + gutter_right;
+            ((total + gutters).min(clamp_max_w).max(clamp_min_w) - gutters).max(0.0)
+        } else {
+            total.min(max_w.max(min_content))
+        };
         definite_main = Some(content_w);
     }
 
     let (flex_min_h, flex_max_h) = height_limits;
 
+    // css-writing-modes-4 §7.3.1: a vertical container's auto height is its
+    // inline size, fit-content against the available inline space (the
+    // containing block's definite height, else the limit its parent derived
+    // from the ICB): its items' hypothetical main sizes in one line, floored
+    // at the largest one when it wraps. That size is definite for the main
+    // axis, and the inline-axis gap resolves against it (WPT css-flexbox
+    // `flexbox-column-row-gap-004`: a vertical-lr row wrap of two 50px items
+    // with `column-gap: 10%` is 100px tall and wraps, Chrome 157 too).
+    let mut orthogonal_inline_h = None;
+    if !is_row && !inline_horizontal && rbox.content_height.is_none() && !own_height_indefinite
+        && node.style.box_.height.is_auto() && node.style.box_.height.intrinsic().is_none()
+        && !items.is_empty()
+    {
+        let available = (c.available_height.or(c.orthogonal_inline_limit).unwrap_or_else(|| {
+            crate::types::length::note_layout_viewport_read();
+            engine.viewport_h
+        }) - rbox.v_space()).max(0.0);
+        let visible = items.iter().filter(|item| !item.collapsed).count();
+        let sizes = items.iter().filter(|item| !item.collapsed).map(|item| item.hyp + item.outer_extra);
+        let total = sizes.clone().sum::<f32>() + gap_main * visible.saturating_sub(1) as f32;
+        let min_content = if can_wrap { sizes.fold(0.0, f32::max) } else { total };
+        let height = total.min(available.max(min_content)).max(flex_min_h).min(flex_max_h).max(0.0);
+        orthogonal_inline_h = Some(height);
+        definite_main = Some(height);
+        if flex_direction_is_row && node.style.layout.column_gap.has_percentage() {
+            gap_main = node.style.layout.column_gap.resolve_vp(font_px, height, root_font_px,
+                engine.viewport_w, engine.viewport_h);
+        }
+    }
+    // css-sizing-3 §5.2.1: that inline size, once resolved, is the basis of
+    // the items' percentage margins and padding in their layout (their
+    // intrinsic contributions above treated them as zero); a definite height
+    // stays the basis (test `a_vertical_flex_containers_auto_width_grows_
+    // with_its_items_percentage_padding`: `padding-right: 10%` on a
+    // horizontal item of a 100px-tall vertical-rl row is 10px).
+    let vertical_inline_h = if inline_horizontal { None } else {
+        rbox.content_height.filter(|_| !own_height_indefinite).or(orthogonal_inline_h).or(stretch_inline_h)
+    };
+    let inline_basis = vertical_inline_h.unwrap_or(inline_basis);
+
     if items.is_empty() {
+        // An empty editing host still has a line (as `block.rs` gives its
+        // empty editing hosts): one strut line of block size, its width in
+        // a vertical mode (WPT `flex-container-line-if-empty-vertical-
+        // writing-mode`; Chrome 157 gives the horizontal one 20px too).
+        let editing_line = crate::layout::inline_layout::is_empty_editing_host(node).then(||
+            crate::layout::inline_layout::strut_line_height(engine, node, font_px, root_font_px, 0.0));
+        if let Some(line) = editing_line.filter(|_| !inline_horizontal && rbox.content_width.is_none()) {
+            content_w = content_w.max(line);
+        }
         let ch = if let Some(h) = rbox.content_height {
             h
-        } else if let Some(ratio) = node.style.aspect_ratio {
+        } else if let Some(line) = editing_line.filter(|_| inline_horizontal) {
+            line
+        } else if let Some(ratio) = node.style.box_.aspect_ratio {
             if ratio > 0.0 {
                 (content_w / ratio).max(0.0)
             } else {
@@ -2385,24 +3691,67 @@ pub fn layout_flex(
             0.0
         };
         let ch = ch.max(flex_min_h).min(flex_max_h).max(0.0);
-        finish_flex(node, rbox, content_x, content_y, content_w, ch);
+        finish_flex(node, rbox, content_x - gutter_left, content_y,
+            content_w + gutter_left + gutter_right, ch + flex_hbar);
         node.layout.set_collapsed_margins(rbox.margin_top, rbox.margin_bottom);
-        layout_abs_children(engine, node, font_px, root_font_px, positioned_paths);
-        return node.layout.margin_rect.h;
+        layout_abs_children(engine, node, font_px, root_font_px, positioned_paths.take(), auto_gutter);
+        return Err(node.layout.margin_rect.h);
     }
 
     // ── Wrap into flex lines ──────────────────────────────────────────────────
 
-    struct FlexLine {
-        start: usize, // index into items
-        count: usize,
-        main_used: f32,
-        cross_size: f32,
-        cross_offset: f32,
-    }
 
     let mut lines: Vec<FlexLine> = Vec::new();
-    {
+    // The available main size lines break against. An INDEFINITE main size
+    // never forces a break: the line has infinite room, so every item stays
+    // on it (Flexbox §9.2). A multi-line column whose height is indefinite
+    // breaks against its `max-height` instead (Chrome 154 and WPT
+    // `flexbox-flex-wrap-flexing-002`; `min-height` still never forces a
+    // break, see `definite_main`).
+    let break_limit = definite_main.unwrap_or(if !is_row && col_max_main < f32::MAX {
+        col_max_main.max(col_min_main)
+    } else {
+        f32::INFINITY
+    });
+    // css-flexbox-2 §9.3 step 5: a balanced container takes as many lines as
+    // greedy collection would with sizes floored at zero, at least its
+    // minimum flex line count, then balances the items across them (§9.7).
+    if node.style.layout.flex_wrap.is_balance() && items.len() > 1 {
+        let sizes: Vec<f32> = items.iter().map(|item| (item.hyp + item.outer_extra).max(0.0)).collect();
+        let visible: Vec<bool> = items.iter().map(|item| !item.collapsed).collect();
+        let mut greedy = 0usize;
+        let (mut used, mut shown, mut count) = (0.0f32, 0usize, 0usize);
+        for (size, &vis) in sizes.iter().zip(&visible) {
+            let gap = if shown > 0 && vis { gap_main } else { 0.0 };
+            if count > 0 && used + gap + size > break_limit {
+                greedy += 1;
+                (used, shown, count) = (0.0, 0, 0);
+            }
+            let gap = if shown > 0 && vis { gap_main } else { 0.0 };
+            used += gap + size;
+            if vis { shown += 1; }
+            count += 1;
+        }
+        if count > 0 { greedy += 1; }
+        let line_count = greedy.max((node.style.layout.flex_line_count.max(1) as usize).min(items.len()));
+        if line_count > 1
+            && let Some(counts) = balance_flex_lines(&sizes, &visible, gap_main, break_limit, line_count)
+        {
+            let mut start = 0usize;
+            for count in counts {
+                let mut main_used = 0.0f32;
+                let mut shown = 0usize;
+                for item in &items[start..start + count] {
+                    let gap = if shown > 0 && !item.collapsed { gap_main } else { 0.0 };
+                    main_used += gap + item.hyp + item.outer_extra;
+                    if !item.collapsed { shown += 1; }
+                }
+                lines.push(FlexLine { start, count, main_used, cross_size: 0.0, cross_offset: 0.0 });
+                start += count;
+            }
+        }
+    }
+    if lines.is_empty() {
         let mut i = 0;
         while i < items.len() {
             let mut line = FlexLine {
@@ -2413,23 +3762,23 @@ pub fn layout_flex(
                 cross_offset: 0.0,
             };
             let mut count = 0usize;
+            // Gaps sit between uncollapsed items only (WPT `gap-collapse`).
+            let mut visible = 0usize;
             while i < items.len() {
                 let item_outer = items[i].hyp + items[i].outer_extra;
-                let total_with_gap =
-                    line.main_used + (if count > 0 { gap_main } else { 0.0 }) + item_outer;
-                // An INDEFINITE main size never forces a break: the line has
-                // infinite room, so every item stays on it (Flexbox §9.2).
-                let definite = definite_main.unwrap_or(f32::INFINITY);
-                let only_overflows_by_end_margin = total_with_gap > definite
-                    && total_with_gap - items[i].main_end_margin <= definite + 0.5;
+                let item_gap = if visible > 0 && !items[i].collapsed { gap_main } else { 0.0 };
+                let total_with_gap = line.main_used + item_gap + item_outer;
+                let definite = break_limit;
+                // Flexbox 9.3 packs outer hypothetical sizes, including the
+                // complete margin box; flex shrinking happens after wrapping.
                 if can_wrap
                     && count > 0
                     && total_with_gap > definite
-                    && !only_overflows_by_end_margin
                 {
                     break;
                 }
-                line.main_used += (if count > 0 { gap_main } else { 0.0 }) + item_outer;
+                line.main_used += item_gap + item_outer;
+                if !items[i].collapsed { visible += 1; }
                 count += 1;
                 i += 1;
             }
@@ -2449,10 +3798,24 @@ pub fn layout_flex(
             for line in &lines {
                 ms = ms.max(line.main_used);
             }
+            // css-values-5 §6.2: a column's `height: calc-size(…)` takes the
+            // lines' size for `size` once they are collected against the
+            // indefinite main size (WPT `calc-size-flex-008`: one line).
+            let ms = if !is_row && let CssLength::CalcSize(_) = &node.style.box_.height {
+                super::calc_size_through(engine, &node.style.box_.height, &node.style, ms, rbox.inner_v_space(),
+                    c.available_height.unwrap_or(0.0), font_px, root_font_px)
+            } else { ms };
             ms.max(col_min_main).min(col_max_main)
         }
     };
 
+    Ok((flex_min_h, flex_max_h, orthogonal_inline_h, vertical_inline_h, inline_basis, lines, break_limit, effective_main_size))
+    }) {
+        Ok(lines) => lines,
+        Err(height) => return height,
+    };
+    // Flexible lengths, in a frame of their own (`crate::stack_frames`).
+    let (aspect_cross_size, item_available_height) = own_frame(|| {
     // ── Resolve flexible lengths per line ─────────────────────────────────────
 
     let mut resolve_scratch = FlexResolveScratch::default();
@@ -2487,7 +3850,8 @@ pub fn layout_flex(
         // has flexed, and kept for the whole loop. Step 5b needs it to cap the
         // distribution when the flex factors sum to less than one.
         let initial_free = {
-            let mut used = gap_main * line.count.saturating_sub(1) as f32;
+            let visible = items[range.clone()].iter().filter(|item| !item.collapsed).count();
+            let mut used = gap_main * visible.saturating_sub(1) as f32;
             for (j, idx) in range.clone().enumerate() {
                 used += items[idx].outer_extra
                     + if resolve_scratch.frozen[j] {
@@ -2514,7 +3878,8 @@ pub fn layout_flex(
                         items[idx].base_main
                     };
             }
-            used += gap_main * line.count.saturating_sub(1) as f32;
+            let visible = items[range.clone()].iter().filter(|item| !item.collapsed).count();
+            used += gap_main * visible.saturating_sub(1) as f32;
             let mut free = effective_main_size - used;
 
             let (total, factor_sum) = unfrozen_factor_sums(
@@ -2546,7 +3911,10 @@ pub fn layout_flex(
                 let unclamped = if total <= 0.0 {
                     items[idx].base_main
                 } else if growing {
-                    items[idx].base_main + free * items[idx].flex_grow / total
+                    // The ratio first: `flex-grow: calc(infinity)` is the
+                    // largest finite value, and `free * factor` overflowed
+                    // to infinity (WPT `flex-grow-009`).
+                    items[idx].base_main + free * (items[idx].flex_grow / total)
                 } else {
                     items[idx].base_main
                         + free * (items[idx].flex_shrink * items[idx].base_main) / total
@@ -2581,7 +3949,7 @@ pub fn layout_flex(
         }
     }
 
-    let aspect_cross_size = node.style.aspect_ratio.and_then(|ratio| {
+    let aspect_cross_size = node.style.box_.aspect_ratio.and_then(|ratio| {
         if ratio <= 0.0 {
             None
         } else if is_row {
@@ -2590,20 +3958,41 @@ pub fn layout_flex(
             rbox.content_height.map(|h| (h * ratio).max(0.0))
         }
     });
-    let item_available_height = if is_row {
-        rbox.content_height.or(aspect_cross_size)
+    let item_available_height = if own_height_indefinite {
+        None
+    } else if is_row {
+        rbox.content_height.or(aspect_cross_size).or(vertical_inline_h)
     } else {
-        rbox.content_height
+        rbox.content_height.or(vertical_inline_h)
     };
 
+    (aspect_cross_size, item_available_height)
+    });
     // ── Layout each item at its resolved main size, compute cross sizes ────────
     // Mirror C++: set item.box->style.width/height = {cssW/cssH, Px} before LayoutBox
 
-    let parent_align = node.style.align_items;
+    let parent_align = node.style.layout.align_items;
+    let container_text = (node.style.text.writing_mode, node.style.text.text_orientation);
+    let container_align_items = flex_align_items(&node.style);
     let parent_measurement_is_pure = engine.flex_content_height_memo.0.borrow().as_ref()
         .is_some_and(|memo| memo.eligible.contains(&node.node_id));
     for item in &mut items {
+        let _progressive_scope = item.progressive_cutoff.map(|cutoff| engine.scope_progressive_cutoff(cutoff));
+        // The per-item work around the layout call in frames of its own;
+        // only the item layout recurses from this frame (`crate::stack_frames`).
+        let (strut, constraints, rejection, reuse_measured_flex) = own_frame(|| {
         let child = child_mut(node, &item.path);
+
+        // §4.4: a collapsed item's strut is the cross size it has at its
+        // hypothetical main size; it is then laid out at zero main size.
+        let strut = item.collapsed.then(|| {
+            let (forced_w, forced_h) = if is_row { (Some(item.strut_main), None) } else { (None, Some(item.strut_main)) };
+            let constraints = item_constraints(item_available_height, content_w, content_x, content_y,
+                font_px, root_font_px, forced_w, forced_h);
+            let constraints = canonical_flex_item_constraints(child, &constraints, engine);
+            layout_flex_item_canonical(child, &constraints, engine, "flex-collapsed-strut");
+            outer_cross_size(child, is_row)
+        });
 
         // Pass resolved flex size via Constraints.forced_width/height.
         // No style mutation — forced dimensions override rbox.content_width/height.
@@ -2627,9 +4016,9 @@ pub fn layout_flex(
         // predict content-sized lines or callback results. Item min/max clamps
         // are handled by the same layout call that alignment would perform.
         let early_stretch = is_row && !can_wrap
-            && child.style.height.is_auto() && child.style.height.intrinsic().is_none()
+            && child.style.box_.height.is_auto() && child.style.box_.height.intrinsic().is_none()
             && !item.auto_margins[2] && !item.auto_margins[3]
-            && effective_align_self(child, parent_align, wrap_reverse) == AlignItems::Stretch
+            && effective_align_self(child, container_align_items, wrap_reverse) == AlignItems::Stretch
             && engine.flex_content_height_memo.0.borrow().as_ref()
                 .is_some_and(|memo| memo.eligible.contains(&child.node_id));
         #[cfg(test)]
@@ -2638,7 +4027,10 @@ pub fn layout_flex(
         if early_stretch {
             if let Some(line_height) = rbox.content_height {
                 let child_font = child.style.font_size_px(font_px, root_font_px);
-                let irb = engine.res_box(&child.style, child_font, content_w, root_font_px);
+                let mut irb = engine.res_box(&child.style, child_font, content_w, root_font_px);
+                if !inline_horizontal {
+                    engine.resolve_percentage_edges_against(child, &mut irb, child_font, root_font_px, inline_basis);
+                }
                 let extra = irb.padding_top + irb.padding_bottom
                     + irb.border_top + irb.border_bottom + irb.margin_top + irb.margin_bottom;
                 forced_h = Some((line_height - extra).max(0.0));
@@ -2646,8 +4038,8 @@ pub fn layout_flex(
             }
         }
 
-        let constraints = item_constraints(
-                item_available_height,
+        let mut constraints = item_constraints(
+                orthogonal_line_cross(child).or(item_available_height),
                 item_containing,
                 content_x,
                 content_y,
@@ -2656,6 +4048,7 @@ pub fn layout_flex(
                 forced_w,
                 forced_h,
             );
+        constraints.forced_height_indefinite = item.main_indefinite;
         #[cfg(test)]
         let original_constraints = constraints;
         let constraints = canonical_flex_item_constraints(child, &constraints, engine);
@@ -2676,11 +4069,14 @@ pub fn layout_flex(
             cold_flex_height_geometry_rejection(engine, child, ticket_constraints)
         };
         let reuse_measured_flex = rejection.is_none();
+        (strut, constraints, rejection, reuse_measured_flex)
+        });
+        let child = child_mut(node, &item.path);
         if reuse_measured_flex {
             engine.check_geometry_cancellation();
             super::remember_box_constraints(child, &constraints);
             #[cfg(test)]
-            if child.style.flex_direction == FlexDirection::Column {
+            if child.style.layout.flex_direction == FlexDirection::Column {
                 FLEX_COLD_COLUMN_GEOMETRY_REUSES.with(|count| count.set(count.get() + 1));
             } else {
                 FLEX_COLD_ROW_GEOMETRY_REUSES.with(|count| count.set(count.get() + 1));
@@ -2694,11 +4090,64 @@ pub fn layout_flex(
             }
             let _rejection_span = crate::profile::is_enabled().then(||
                 crate::layout::perf::node_span(rejection.unwrap().profile_kind(), child.node_id));
-            layout_flex_item_canonical(child, &constraints, engine, "flex-item-final");
+            // A clean row item meeting the same final constraints again: lay
+            // it out straight at the stretch that followed them last time
+            // (a geometry-cache hit), keeping the natural cross size that
+            // pass measured for the line.
+            if let Some((stretched, cross)) = is_row.then(|| engine.two_pass_memo.recall(
+                super::two_pass_memo::TwoPassKind::FlexStretch, child, &constraints)).flatten()
+            {
+                layout_flex_item_canonical(child, &stretched, engine, "flex-item-final");
+                item.memo_cross_size = Some(cross);
+            } else {
+                layout_flex_item_canonical(child, &constraints, engine, "flex-item-final");
+                if is_row {
+                    engine.two_pass_memo.remember(super::two_pass_memo::TwoPassKind::FlexStretch,
+                        child, &constraints, &constraints, outer_cross_size(child, is_row));
+                }
+            }
         }
 
-        item.cross_size = outer_cross_size(child, is_row);
-        let wants_baseline = match child.style.align_self {
+        own_frame(|| {
+        item.cross_size = item.memo_cross_size.take().unwrap_or_else(|| outer_cross_size(child, is_row));
+        // Flexbox §9.4 step 7: the hypothetical cross size treats an `auto`
+        // width as fit-content. Only a multi-line column sizes its lines from
+        // it (a single line takes the container's width), and there the
+        // block layout above filled the available width instead (WPT
+        // `align-content-wrap-002`: 150px content in a 100px wrapping column
+        // makes a 170px line and stretches the item to 150, not 80).
+        // In a vertical container too (its cross axis is the horizontal
+        // one): a horizontal item's auto width filled the container's
+        // pre-measured width, whereas its hypothetical cross size is its
+        // fit-content width, unlimited while the container's own block size
+        // is still content-based (WPT `percentage-padding-003`: the item's
+        // `padding-right: 10%` of the 100px inline size makes it 110 wide
+        // and the container with it). Its percentage edges resolve against
+        // the container's inline size (css-box-4 §3).
+        if !is_row && (can_wrap && inline_horizontal || !inline_horizontal && (can_wrap || auto_block_width))
+            && inline_axis_is_horizontal(child.style.text.writing_mode)
+            && child.style.box_.width.is_auto() && child.style.box_.width.intrinsic().is_none()
+            && !child.is_atomic_inline_replaced()
+        {
+            let child_font = child.style.font_size_px(font_px, root_font_px);
+            let mut child_box = engine.res_box(&child.style, child_font, content_w, root_font_px);
+            if !inline_horizontal {
+                engine.resolve_percentage_edges_against(child, &mut child_box, child_font, root_font_px, inline_basis);
+            }
+            let limit = if !inline_horizontal && auto_block_width { f32::INFINITY }
+                else { line_count_cross.unwrap_or(content_w) };
+            let available = (limit - child_box.h_space()).max(0.0);
+            let fit = column_fit_content_width(engine, child, available, font_px, root_font_px);
+            // The hypothetical cross size is clamped by the item's own
+            // `min/max-width` (§9.4 step 7): an unclamped fit-content width
+            // made a `max-width: 50%` item's line twice too wide, so
+            // `align-self: center` moved it off the line start (WPT
+            // `flex-wrap-005`).
+            let fit = engine.clamp_intrinsic_content_width(
+                child, &child_box, child_font, root_font_px, Some(content_w), fit);
+            item.cross_size = fit + child_box.h_space();
+        }
+        let wants_baseline = match child.style.layout.align_self {
             AlignSelf::Baseline | AlignSelf::LastBaseline => true,
             AlignSelf::Auto => matches!(
                 parent_align,
@@ -2706,33 +4155,175 @@ pub fn layout_flex(
             ),
             _ => false,
         };
-        item.baseline_off = if is_row && wants_baseline {
-            first_baseline_offset(child)
+        item.baseline_off = if wants_baseline && !inline_horizontal {
+            // An rtl vertical column's cross-start edge is the bottom, but its
+            // items' baselines (horizontal items' alphabetic ones, synthesized
+            // central ones) align from the top: the group's fallback is
+            // `self-start`, a horizontal item's block-start (css-align-3 §9.3;
+            // Chrome 154 keeps the group at the top), so it is measured from
+            // the cross-end edge.
+            // A vertical row's `last baseline` group is the far one: it
+            // aligns the items' last lines and packs against the cross-end
+            // edge (css-align-3 §9.1; WPT `flexbox-align-self-baseline-horiz-008`:
+            // a one-line sideways-rl item aligns with a two-line one's left,
+            // last, line).
+            // A vertical column's `last baseline` group is the far one too:
+            // its items' last baselines are measured from their cross-end
+            // (self-end) margin edges and the group packs there (WPT
+            // `flex-align-baseline-006`/`-007`; Chrome 154).
+            let last = child.style.layout.align_self == AlignSelf::LastBaseline
+                || child.style.layout.align_self == AlignSelf::Auto && parent_align == AlignItems::LastBaseline;
+            item.baseline_far = if flex_direction_is_row { last } else { cross_from_far_edge != last };
+            item.last_baseline_side_resolved = last;
+            vertical_flex_baseline_offset(child, container_text, flex_direction_is_row, cross_from_far_edge, last)
+        } else if is_row && wants_baseline && (child.style.layout.align_self == AlignSelf::LastBaseline
+            || child.style.layout.align_self == AlignSelf::Auto && parent_align == AlignItems::LastBaseline)
+        {
+            // `last baseline` (css-align-3 §9.1): the item's last baseline,
+            // measured from its cross-end margin edge, forms the far
+            // baseline-sharing group, packed against the cross-end edge.
+            // Without one it is synthesized from the border-box bottom
+            // (WPT `flexbox-align-self-baseline-horiz-001a/007`, Chrome 154).
+            item.baseline_far = true;
+            let last = inline_axis_is_horizontal(child.style.text.writing_mode)
+                .then(|| crate::layout::block::find_last_in_flow_baseline(child)).flatten()
+                .unwrap_or(child.layout.border_rect.bottom());
+            Some((child.layout.margin_rect.bottom() - last).max(0.0))
+        } else if is_row && wants_baseline {
+            // Flexbox §8.5: an item without a baseline parallel to the line
+            // (none at all, or an orthogonal writing mode) synthesizes one
+            // from its border-box bottom (Chrome 154: an empty 50px block,
+            // an image and a vertical-rl box all put a text sibling's
+            // baseline at their bottom edge).
+            inline_axis_is_horizontal(child.style.text.writing_mode)
+                .then(|| first_baseline_offset(child)).flatten()
+                .or_else(|| Some(child.layout.border_rect.bottom() - child.layout.margin_rect.y))
+        } else if wants_baseline {
+            // A horizontal column: the cross axis is horizontal, so the item
+            // needs a vertical baseline. A horizontal-tb item has none and
+            // synthesizes it from its border-box left edge, in either
+            // direction (WPT `align-self-baseline-with-flex-wrap`, Chrome 154).
+            // A vertical item's first baseline faces its block-start side;
+            // one facing away from the cross-start edge (vertical-rl when
+            // that edge is the left) aligns from the cross-end edge with the
+            // others that do (WPT `align-items-baseline-column-horz`).
+            // Its last baseline faces its block-end side instead, and the
+            // group packs against the edge it faces: a vertical-rl `last
+            // baseline` item in a left-to-right column aligns its last
+            // (leftmost) line at the start (css-align-3 §9.1, §9.3; WPT
+            // css-grid-lanes `column-fill-reverse-justify-items-indefinite-
+            // size-002-ref`, Chrome 154).
+            let (margin, border) = (child.layout.margin_rect, child.layout.border_rect);
+            let mode = child.style.text.writing_mode;
+            let vertical = !inline_axis_is_horizontal(mode);
+            let last = child.style.layout.align_self == AlignSelf::LastBaseline
+                || child.style.layout.align_self == AlignSelf::Auto && parent_align == AlignItems::LastBaseline;
+            let rtl_auto_width_baseline = if !is_row && !vertical && cross_from_far_edge
+                && child.style.box_.width.is_auto() && child.style.box_.width.intrinsic().is_none()
+                && !child.is_atomic_inline_replaced()
+            {
+                let child_font = child.style.font_size_px(font_px, root_font_px);
+                let mut child_box = engine.res_box(&child.style, child_font, content_w, root_font_px);
+                engine.resolve_percentage_edges_against(child, &mut child_box, child_font, root_font_px,
+                    inline_basis);
+                let available = (content_w - child_box.h_space()).max(0.0);
+                let fit = column_fit_content_width(engine, child, available, font_px, root_font_px);
+                let fit = engine.clamp_intrinsic_content_width(
+                    child, &child_box, child_font, root_font_px, Some(content_w), fit);
+                Some(fit + child_box.h_space() - child.layout.resolved_margin_left)
+            } else { None };
+            let x = vertical.then(|| if last { super::inline_layout::vertical_last_line_baseline_x(child) }
+                else { vertical_first_baseline_x(child) }).flatten().unwrap_or(border.x);
+            let block_start_right = vertical && (block_start_side(mode) == PhysicalSide::Right) != last;
+            item.last_baseline_side_resolved = vertical && last;
+            item.baseline_far = block_start_right != cross_from_far_edge && vertical;
+            let from_right = cross_from_far_edge != item.baseline_far;
+            Some(rtl_auto_width_baseline.unwrap_or_else(|| if from_right { margin.right() - x }
+                else { x - margin.x }))
         } else {
             None
         };
+        if let Some(strut) = strut {
+            item.cross_size = strut;
+            item.strut_baseline = item.baseline_off.take();
+        }
+        // An item with an `auto` cross-axis margin does not take part in
+        // baseline alignment; its margins absorb the free space instead
+        // (Flexbox §8.3, §8.1; WPT `flexbox-align-self-baseline-horiz-002`).
+        if item.auto_margins[2] || item.auto_margins[3] {
+            item.baseline_off = None;
+        }
+        });
     }
 
+    own_frame(|| {
+    // §4.4/§9.4: a collapsed item's strut is the cross size of the line it
+    // was in when laid out as visible, then layout restarts. Lines are
+    // collected again with each collapsed item at its hypothetical main
+    // size (the other items' cross sizes stand in for their first-pass
+    // ones), so a collapsed item that moves to another line carries its
+    // first line's cross size (WPT `flexbox-collapsed-item-horiz-002/003`).
+    // `align-content: stretch` grows those lines first (the test 003 case).
+    if can_wrap && !lines.is_empty() && items.iter().any(|item| item.collapsed) {
+        let mut virtual_lines = Vec::new();
+        let mut start = 0;
+        while start < items.len() {
+            let (mut used, mut end) = (0.0f32, start);
+            while end < items.len() {
+                let item = &items[end];
+                let outer = if item.collapsed { item.strut_main } else { item.hyp + item.outer_extra };
+                let gap = if end > start { gap_main } else { 0.0 };
+                if end > start && used + gap + outer > break_limit { break; }
+                used += gap + outer;
+                end += 1;
+            }
+            let cross = items[start..end].iter().map(|item| item.cross_size).fold(0.0f32, f32::max);
+            virtual_lines.push((start..end, cross));
+            start = end;
+        }
+        let definite_cross = if is_row { rbox.content_height } else { Some(content_w) };
+        let stretch = definite_cross.filter(|_| node.style.layout.align_content == AlignContent::Stretch)
+            .map_or(0.0, |cross| {
+                let used: f32 = virtual_lines.iter().map(|(_, line)| line).sum::<f32>()
+                    + gap_cross * virtual_lines.len().saturating_sub(1) as f32;
+                ((cross - used) / virtual_lines.len() as f32).max(0.0)
+            });
+        for (range, cross) in virtual_lines {
+            for item in &mut items[range] {
+                if item.collapsed { item.cross_size = item.cross_size.max(cross + stretch); }
+            }
+        }
+    }
+
+    });
+    // Line cross sizes and align-content, in a frame of their own.
+    let (container_cross, align_content_offset, extra_cross_gap) = own_frame(|| {
     // ── Compute line cross sizes ──────────────────────────────────────────────
 
     for line in &mut lines {
         // Baseline-aligned items are stacked so their baselines coincide, so
         // the line has to be tall enough for the deepest part above any
         // baseline plus the deepest part below any baseline (Flexbox §8.3).
-        let mut above = 0.0f32;
-        let mut below = 0.0f32;
+        // A baseline below an item's cross-end edge makes that item's
+        // cross-end distance negative, which shrinks the line (§9.4 step 8;
+        // WPT `baseline-outside-flex-item`).
+        let mut above = [f32::NEG_INFINITY; 2];
+        let mut below = [f32::NEG_INFINITY; 2];
         for j in 0..line.count {
             let cs = items[line.start + j].cross_size;
             if cs > line.cross_size {
                 line.cross_size = cs;
             }
-            if let Some(b) = items[line.start + j].baseline_off {
-                above = above.max(b);
-                below = below.max(cs - b);
+            if let Some(b) = items[line.start + j].baseline_off.or(items[line.start + j].strut_baseline) {
+                let group = usize::from(items[line.start + j].baseline_far);
+                above[group] = above[group].max(b);
+                below[group] = below[group].max(cs - b);
             }
         }
-        if above + below > line.cross_size {
-            line.cross_size = above + below;
+        for group in 0..2 {
+            if above[group] + below[group] > line.cross_size {
+                line.cross_size = above[group] + below[group];
+            }
         }
     }
 
@@ -2745,7 +4336,7 @@ pub fn layout_flex(
         let definite_cross = if is_row {
             rbox.content_height
         } else {
-            Some(content_w)
+            (!auto_block_width).then_some(content_w)
         };
         if let Some(cs) = definite_cross {
             lines[0].cross_size = cs;
@@ -2761,11 +4352,18 @@ pub fn layout_flex(
 
     let total_cross: f32 = lines.iter().map(|l| l.cross_size).sum::<f32>()
         + gap_cross * (lines.len().saturating_sub(1)) as f32;
+    // A vertical row's auto width is its lines' total cross size (clamped by
+    // `min-width`/`max-width`), as a horizontal row's auto height is.
+    if auto_block_width && !is_row {
+        // The bar gutters count against the limits, as for a column above.
+        let gutters = gutter_left + gutter_right;
+        content_w = ((total_cross + gutters).min(clamp_max_w).max(clamp_min_w) - gutters).max(0.0);
+    }
 
     let container_cross = if is_row {
         if let Some(h) = rbox.content_height {
             h
-        } else if let Some(ratio) = node.style.aspect_ratio {
+        } else if let Some(ratio) = node.style.box_.aspect_ratio {
             if ratio > 0.0 {
                 (content_w / ratio).max(total_cross)
             } else {
@@ -2786,11 +4384,11 @@ pub fn layout_flex(
     // clamped the free space to zero instead, so `align-content: center` and
     // `flex-end` did nothing at all once the lines overflowed, when they should
     // move the lines up past the container's cross-start edge.
-    let ac_safe = node.style.align_safety & crate::css::property_defs::SAFETY_ALIGN_CONTENT != 0;
+    let ac_safe = node.style.layout.align_safety & crate::css::property_defs::SAFETY_ALIGN_CONTENT != 0;
     let ac = if free_cross < 0.0 && ac_safe {
         AlignContent::FlexStart
     } else if free_cross < 0.0 {
-        match node.style.align_content {
+        match node.style.layout.align_content {
             AlignContent::SpaceBetween
             | AlignContent::SpaceAround
             | AlignContent::SpaceEvenly
@@ -2798,13 +4396,25 @@ pub fn layout_flex(
             other => other,
         }
     } else {
-        node.style.align_content
+        node.style.layout.align_content
     };
     // `wrap-reverse` flips the cross-START edge (Flexbox §5.2), so the line
     // stack packs against the opposite side: `flex-start` puts it at the bottom
     // of a row container and `flex-end` at the top. Only the line ORDER was
     // being reversed, so both values packed the stack at the same edge.
-    let ac = if wrap_reverse {
+    // `start`/`end` follow the writing mode, not the flipped cross-start
+    // (css-align-3 §5.1; WPT `align-content-wrap-005`).
+    // css-align-3 §4.3: `space-between` falls back to `flex-start` with a
+    // single line, which `wrap-reverse` then flips (WPT
+    // `align-content-horiz-002`: the lone line sits at the bottom).
+    let ac = if ac == AlignContent::SpaceBetween && lines.len() == 1 { AlignContent::FlexStart } else { ac };
+    let ac_edge = ac == node.style.layout.align_content && crate::css::box_alignment::writing_mode_edge(
+        &node.style, crate::css::box_alignment::AlignmentProperty::AlignContent);
+    // An overflowing `safe` stack aligns to the writing-mode start edge,
+    // which `wrap-reverse` does not move (css-align-3 §4.4; WPT
+    // `flexbox-safe-overflow-position-002`).
+    let ac_safe_start = free_cross < 0.0 && ac_safe;
+    let ac = if wrap_reverse && !ac_edge && !ac_safe_start {
         match ac {
             AlignContent::FlexStart => AlignContent::FlexEnd,
             AlignContent::FlexEnd => AlignContent::FlexStart,
@@ -2845,6 +4455,8 @@ pub fn layout_flex(
         (0.0, 0.0)
     };
 
+    (container_cross, align_content_offset, extra_cross_gap)
+    });
     // ── Position items ────────────────────────────────────────────────────────
 
     let mut cross_offset = align_content_offset;
@@ -2855,23 +4467,27 @@ pub fn layout_flex(
     #[cfg(test)]
     let reuse_line_baseline = reuse_line_baseline
         && !FLEX_LINE_BASELINE_REUSE_DISABLED.with(|disabled| disabled.get());
+    // (baseline, depth) of the near and the far baseline-sharing groups.
     let baseline_group = |line_items: &[FlexItem]| {
-        let mut above = 0.0f32;
-        let mut below = 0.0f32;
-        let mut any = false;
+        let mut above = [f32::NEG_INFINITY; 2];
+        let mut below = [f32::NEG_INFINITY; 2];
+        let mut any = [false; 2];
         for item in line_items {
             #[cfg(test)]
             FLEX_LINE_BASELINE_VISITS.with(|count| count.set(count.get() + 1));
             if let Some(b) = item.baseline_off {
-                above = above.max(b);
-                below = below.max(item.cross_size - b);
-                any = true;
+                let group = usize::from(item.baseline_far);
+                above[group] = above[group].max(b);
+                below[group] = below[group].max(item.cross_size - b);
+                any[group] = true;
             }
         }
-        if any { (Some(above), above + below) } else { (None, 0.0) }
+        let group = |g: usize| if any[g] { (Some(above[g]), above[g] + below[g]) } else { (None, 0.0) };
+        [group(0), group(1)]
     };
 
     for li in 0..lines.len() {
+        let (line_idx, has_main_auto, main_extra_gap, mut main_pos, line_range, cached_baseline) = own_frame(|| {
         let line_idx = if wrap_reverse {
             lines.len() - 1 - li
         } else {
@@ -2885,7 +4501,9 @@ pub fn layout_flex(
             .iter()
             .map(|i| i.main_used + i.outer_extra)
             .sum();
-        let total_gaps = gap_main * lines[line_idx].count.saturating_sub(1) as f32;
+        let line_visible = items[lines[line_idx].start..lines[line_idx].start + lines[line_idx].count]
+            .iter().filter(|item| !item.collapsed).count();
+        let total_gaps = gap_main * line_visible.saturating_sub(1) as f32;
         let free_main = effective_main_size - total_items_main - total_gaps;
 
         // Check for explicit auto margins on main axis
@@ -2920,6 +4538,9 @@ pub fn layout_flex(
                 } else {
                     lines[line_idx].start + ii
                 };
+                let am = items[idx].auto_margins;
+                items[idx].used_auto_margins[0] = if am[0] { auto_margin_size } else { 0.0 };
+                items[idx].used_auto_margins[1] = if am[1] { auto_margin_size } else { 0.0 };
                 if items[idx].auto_margins[0] {
                     auto_pos += auto_margin_size;
                 }
@@ -2928,17 +4549,34 @@ pub fn layout_flex(
                 if items[idx].auto_margins[1] {
                     auto_pos += auto_margin_size;
                 }
-                auto_pos += gap_main;
+                if !items[idx].collapsed { auto_pos += gap_main; }
             }
             (0.0, gap_main) // signal that main_pos was already set
         } else {
+            // css-align-3 §6.1: `left`/`right` behave as `start` when the main
+            // axis is not horizontal (a column in horizontal-tb packs `right`
+            // at the top; WPT `flexbox-justify-content-vert-001a`), and stay
+            // physical when it is (a `sideways-lr` column packs `right` on
+            // the right; WPT `justify-content-sideways-001`). The physical
+            // values are never flipped, so `start` maps to the one on the
+            // writing-mode start edge. Vertical-writing-mode rows keep their
+            // existing handling.
+            let start_far = matches!(main_start, PhysicalSide::Right | PhysicalSide::Bottom);
+            let main_vertical = matches!(main_start, PhysicalSide::Top | PhysicalSide::Bottom);
+            let justify = match flex_justify_content(&node.style, matches!(node.style.layout.flex_direction,
+                FlexDirection::RowReverse | FlexDirection::ColumnReverse)) {
+                JustifyContent::Left | JustifyContent::Right if !flex_direction_is_row && main_vertical =>
+                    if start_far { JustifyContent::Right } else { JustifyContent::Left },
+                other => other,
+            };
             justify_spacing(
-                node.style.justify_content,
+                justify,
                 free_main,
-                lines[line_idx].count,
+                line_visible,
                 gap_main,
                 is_reversed,
-                node.style.align_safety & crate::css::property_defs::SAFETY_JUSTIFY_CONTENT != 0,
+                node.style.layout.align_safety & crate::css::property_defs::SAFETY_JUSTIFY_CONTENT != 0,
+                matches!(main_start, PhysicalSide::Right | PhysicalSide::Bottom),
             )
         };
 
@@ -2946,23 +4584,40 @@ pub fn layout_flex(
         let line_range = lines[line_idx].start..lines[line_idx].start + lines[line_idx].count;
         let cached_baseline = reuse_line_baseline.then(|| baseline_group(&items[line_range.clone()]));
 
+        (line_idx, has_main_auto, main_extra_gap, main_pos, line_range, cached_baseline)
+        });
         for ii in 0..lines[line_idx].count {
+            // One item's cross placement, stretch relayouts included, in a
+            // frame of its own (`crate::stack_frames`).
+            own_frame(|| {
             let item_idx = if is_reversed {
                 lines[line_idx].start + lines[line_idx].count - 1 - ii
             } else {
                 lines[line_idx].start + ii
             };
+            let _progressive_scope = items[item_idx].progressive_cutoff
+                .map(|cutoff| engine.scope_progressive_cutoff(cutoff));
 
             let lc = lines[line_idx].cross_size;
             // The line's deepest baseline, and how tall the baseline-sharing
             // group is once every item hangs from it.
+            let baseline_far = items[item_idx].baseline_far;
             let (line_baseline, line_baseline_group_depth) = cached_baseline
-                .unwrap_or_else(|| baseline_group(&items[line_range.clone()]));
+                .unwrap_or_else(|| baseline_group(&items[line_range.clone()]))[usize::from(baseline_far)];
             let eff_align = effective_align_self(
                 child_ref(node, &items[item_idx].path),
-                node.style.align_items,
+                container_align_items,
                 wrap_reverse,
             );
+            // css-align-3 §5.1: `self-start`/`self-end` take the item's own
+            // cross-axis start side (WPT `flexbox-align-self-vert-002`).
+            let eff_align = if self_edge_flips(node, child_ref(node, &items[item_idx].path), cross_start, !is_row) {
+                match eff_align {
+                    AlignItems::FlexStart => AlignItems::FlexEnd,
+                    AlignItems::FlexEnd => AlignItems::FlexStart,
+                    other => other,
+                }
+            } else { eff_align };
 
             // Cross-axis: check auto margins (overrides align-items/align-self)
             let cross_start_auto = items[item_idx].auto_margins[2];
@@ -2970,19 +4625,45 @@ pub fn layout_flex(
 
             // Cross-axis alignment
             let cross_extra = items[item_idx].cross_size;
-            let item_baseline = items[item_idx].baseline_off;
+            // In a horizontal column a horizontal-tb item synthesizes its
+            // baseline from its cross-start edge, so the group sits at the
+            // start; such an item with an `auto` width is still sized
+            // fit-content, not stretched (Flexbox §9.4; WPT
+            // `flexbox-align-self-vert-001`).
+            let synthesized_start_baseline = !is_row && !wrap_reverse && !baseline_far && {
+                let child = child_ref(node, &items[item_idx].path);
+                inline_axis_is_horizontal(child.style.text.writing_mode)
+                    && child.style.box_.width.is_auto() && child.style.box_.width.intrinsic().is_none()
+            };
+            let item_baseline = items[item_idx].baseline_off.filter(|_| !synthesized_start_baseline);
             let cross_pos = if let (Some(lb), Some(ib)) = (line_baseline, item_baseline) {
                 // Shift the item down so its own baseline sits on the line's.
                 let pos = (lb - ib).max(0.0);
                 // `last baseline` aligns the same way, then packs the whole
                 // baseline-sharing group against the line's cross-END edge
                 // (Box Alignment §4.1) instead of leaving it at the start.
-                if eff_align == AlignItems::LastBaseline {
+                // Under `wrap-reverse` the cross-start edge is the far one, and
+                // a first-baseline group packs against it (WPT
+                // `align-self-baseline-with-flex-wrap`).
+                let packs_opposite = eff_align == AlignItems::LastBaseline
+                    && !items[item_idx].last_baseline_side_resolved;
+                if baseline_far {
+                    // Measured from the cross-end edge: mirror into the line.
+                    // A horizontal row's far group is its `last baseline`
+                    // group: it already hangs from the cross-end edge, and
+                    // `wrap-reverse` moves that edge to the top.
+                    let pack_start = if is_row && inline_horizontal { wrap_reverse }
+                        else { packs_opposite != wrap_reverse };
+                    let from_end = if pack_start {
+                        pos + (lc - line_baseline_group_depth).max(0.0)
+                    } else { pos };
+                    lc - from_end - cross_extra
+                } else if packs_opposite != wrap_reverse {
                     pos + (lc - line_baseline_group_depth).max(0.0)
                 } else {
                     pos
                 }
-            } else if cross_start_auto || cross_end_auto {
+            } else if (cross_start_auto || cross_end_auto) && is_row {
                 // Auto margins on cross axis absorb extra space
                 let extra = lc - cross_extra;
                 if extra > 0.0 {
@@ -2996,85 +4677,123 @@ pub fn layout_flex(
                 } else {
                     0.0
                 }
-            } else if eff_align == AlignItems::Stretch {
+            } else if eff_align == AlignItems::Stretch && !(cross_start_auto || cross_end_auto) {
                 // Stretch: re-layout with explicit cross-axis size, mirrors C++
-                let child = child_mut(node, &items[item_idx].path);
-                let child_font = child.style.font_size_px(font_px, root_font_px);
-                let irb = engine.res_box(&child.style, child_font, content_w, root_font_px);
-                let item_containing = content_w;
-                if is_row {
-                    // Stretch cross-axis (height) via forced_height (content-box)
-                    let cross_extra = irb.padding_top
-                        + irb.padding_bottom
-                        + irb.border_top
-                        + irb.border_bottom
-                        + irb.margin_top
-                        + irb.margin_bottom;
-                    let target_h = (lc - cross_extra).max(0.0);
-                    // ⛔ `stretch` applies ONLY when the item's cross size is
-                    // `auto` (Flexbox §5.2 / §9.4). This stretched regardless,
-                    // so `<i style="height:20px">` in a 60px-tall flex row came
-                    // out 60 tall — the declared height was simply discarded.
-                    // An indefinite percentage can have an automatic used
-                    // height, but its computed value is not `auto`, so it
-                    // does not qualify for stretch.
-                    let cross_is_auto =
-                        child.style.height.is_auto() && child.style.height.intrinsic().is_none();
-                    // Equal used sizes can still differ in definiteness: the
-                    // stretched size is a percentage basis for descendants.
-                    if cross_is_auto
-                        && items[item_idx].early_stretch_height != Some(target_h)
-                        && ((target_h - child.layout.content_rect.h).abs() > 0.5
-                            || child.layout.last_forced_height != Some(target_h))
-                    {
-                        child.layout.layout_dirty = true;
-                        // ⛔ Keep the flex-resolved MAIN size. This passed
-                        // `None` for the forced width, so the re-layout fell
-                        // back to the item's own `width`, undoing grow and
-                        // shrink. A `display:flex` row with a definite HEIGHT
-                        // — which is what makes stretch re-lay at all — did not
-                        // shrink its items: a 400px item in a 300px row stayed
-                        // 400 instead of becoming 250.
-                        layout_flex_item(
-                            child,
-                            &item_constraints(
-                                item_available_height,
-                                item_containing,
-                                content_x,
-                                content_y,
-                                font_px,
-                                root_font_px,
-                                Some(items[item_idx].main_used),
-                                Some(target_h),
-                            ),
-                            engine,
-                            "flex-row-stretch",
-                        );
-                        items[item_idx].cross_size = outer_cross_size(child, is_row);
+                let child = child_ref(node, &items[item_idx].path);
+                let cross_size = if is_row { &child.style.box_.height } else { &child.style.box_.width };
+                let cross_is_auto = cross_size.is_auto() && cross_size.intrinsic().is_none();
+                #[cfg(test)]
+                unused_stretch_box_tests::candidate(cross_is_auto);
+                let needs_box = cross_is_auto;
+                #[cfg(test)]
+                let needs_box = needs_box || unused_stretch_box_tests::original_enabled();
+                // Definite/intrinsic cross sizes use only the positioning below.
+                if needs_box {
+                    #[cfg(test)]
+                    unused_stretch_box_tests::resolved();
+                    let child = child_mut(node, &items[item_idx].path);
+                    let child_font = child.style.font_size_px(font_px, root_font_px);
+                    let mut irb = engine.res_box(&child.style, child_font, content_w, root_font_px);
+                    if !inline_horizontal {
+                        engine.resolve_percentage_edges_against(child, &mut irb, child_font, root_font_px, inline_basis);
                     }
-                } else if !is_row {
-                    // Stretch cross-axis (width) via forced_width (content-box)
-                    let cross_extra = irb.padding_left
-                        + irb.padding_right
-                        + irb.border_left
-                        + irb.border_right
-                        + irb.margin_left
-                        + irb.margin_right;
-                    let stretch_w = (lc - cross_extra).max(0.0);
-                    // The same, mirrored: in a column the cross axis is width.
-                    let cross_is_auto =
-                        child.style.width.is_auto() && child.style.width.intrinsic().is_none();
-                    if cross_is_auto
-                        && stretch_w > 0.0
-                        && (stretch_w - child.layout.content_rect.w).abs() > 0.5
-                    {
-                        child.layout.layout_dirty = true;
-                        // The same, mirrored: in a COLUMN the main axis is the
-                        // height, and passing `None` for it discarded the
-                        // resolved main size.
-                        layout_flex_item(
-                            child,
-                            &item_constraints(
+                    let item_containing = content_w;
+                    if is_row {
+                        // Stretch cross-axis (height) via forced_height (content-box)
+                        let cross_extra = irb.padding_top
+                            + irb.padding_bottom
+                            + irb.border_top
+                            + irb.border_bottom
+                            + irb.margin_top
+                            + irb.margin_bottom;
+                        let target_h = (lc - cross_extra).max(0.0);
+                        // §9.4 step 11: the stretched size is clamped by the
+                        // item's min/max cross size. Replaced items apply no
+                        // height clamp of their own under a forced height
+                        // (WPT `flex-aspect-ratio-img-row-013`: `min-height:100px`
+                        // in a 50px row stays 100).
+                        let target_h = if child.is_image_element() {
+                            let (minimum, maximum) = engine.resolved_content_height_limits(
+                                &child.style, &irb, rbox.content_height, child_font, root_font_px);
+                            target_h.min(maximum).max(minimum)
+                        } else { target_h };
+                        // ⛔ `stretch` applies ONLY when the item's cross size is
+                        // `auto` (Flexbox §5.2 / §9.4). This stretched regardless,
+                        // so `<i style="height:20px">` in a 60px-tall flex row came
+                        // out 60 tall — the declared height was simply discarded.
+                        // An indefinite percentage can have an automatic used
+                        // height, but its computed value is not `auto`, so it
+                        // does not qualify for stretch.
+                        // Equal used sizes can still differ in definiteness: the
+                        // stretched size is a percentage basis for descendants.
+                        if cross_is_auto
+                            && items[item_idx].early_stretch_height != Some(target_h)
+                            && ((target_h - child.layout.content_rect.h).abs() > 0.5
+                                || child.layout.last_forced_height != Some(target_h))
+                        {
+                            child.layout.layout_dirty = true;
+                            // ⛔ Keep the flex-resolved MAIN size. This passed
+                            // `None` for the forced width, so the re-layout fell
+                            // back to the item's own `width`, undoing grow and
+                            // shrink. A `display:flex` row with a definite HEIGHT
+                            // — which is what makes stretch re-lay at all — did not
+                            // shrink its items: a 400px item in a 300px row stayed
+                            // 400 instead of becoming 250.
+                            let stretched = canonical_flex_item_constraints(child, &item_constraints(
+                                    item_available_height,
+                                    item_containing,
+                                    content_x,
+                                    content_y,
+                                    font_px,
+                                    root_font_px,
+                                    Some(items[item_idx].main_used),
+                                    Some(target_h),
+                                ), engine);
+                            // §9.8 rule 1 does not apply in a row of
+                            // indefinite height; §9.4 step 11 still makes the
+                            // stretched size definite, and a `layout()` item
+                            // reports it as `fixedBlockSize` (Chrome 157: 50
+                            // beside a 50px sibling). By that reading a lone
+                            // item's unchanged size is definite too, but WPT
+                            // css-layout-api `fixed-block-size-flex-none`
+                            // expects null and Chrome agrees: Chrome does not
+                            // redo a layout that stretching leaves the same
+                            // size, so the hypothetical pass's null stands.
+                            // We follow WPT/Chrome; the equal-size rule
+                            // emulates that skipped relayout, which this
+                            // engine still runs for percentage children
+                            // (`custom::layout_custom`). Known difference:
+                            // a `layout()` box in a lone stretched flex item
+                            // that is itself in such a row reports the forced
+                            // size where Chrome reports null.
+                            let unchanged = item_available_height.is_none()
+                                && (target_h - child.layout.content_rect.h).abs() <= 0.5;
+                            let _stretch = engine.indefinite_stretch_scope(unchanged.then_some(child.node_id));
+                            layout_flex_item_canonical(child, &stretched, engine, "flex-row-stretch");
+                            drop(_stretch);
+                            engine.two_pass_memo.complete(super::two_pass_memo::TwoPassKind::FlexStretch,
+                                child, &stretched);
+                            items[item_idx].cross_size = outer_cross_size(child, is_row);
+                        }
+                    } else if !is_row {
+                        // Stretch cross-axis (width) via forced_width (content-box)
+                        let cross_extra = irb.padding_left
+                            + irb.padding_right
+                            + irb.border_left
+                            + irb.border_right
+                            + irb.margin_left
+                            + irb.margin_right;
+                        let stretch_w = (lc - cross_extra).max(0.0);
+                        // The same, mirrored: in a column the cross axis is width.
+                        if cross_is_auto
+                            && stretch_w > 0.0
+                            && (stretch_w - child.layout.content_rect.w).abs() > 0.5
+                        {
+                            child.layout.layout_dirty = true;
+                            // The same, mirrored: in a COLUMN the main axis is the
+                            // height, and passing `None` for it discarded the
+                            // resolved main size.
+                            let mut stretch_constraints = item_constraints(
                                 item_available_height,
                                 stretch_w + cross_extra - irb.margin_left - irb.margin_right,
                                 content_x,
@@ -3083,11 +4802,11 @@ pub fn layout_flex(
                                 root_font_px,
                                 Some(stretch_w),
                                 Some(items[item_idx].main_used),
-                            ),
-                            engine,
-                            "flex-column-stretch",
-                        );
-                        items[item_idx].cross_size = outer_cross_size(child, is_row);
+                            );
+                            stretch_constraints.forced_height_indefinite = items[item_idx].main_indefinite;
+                            layout_flex_item(child, &stretch_constraints, engine, "flex-column-stretch");
+                            items[item_idx].cross_size = outer_cross_size(child, is_row);
+                        }
                     }
                 }
                 // ⛔ The stretch branch's own position. It returned a hardcoded
@@ -3105,21 +4824,45 @@ pub fn layout_flex(
                 // Column auto cross sizes use fit-content (Flexbox 9.4).
                 if !is_row {
                     let child_width_is_auto = {
-                        let width = &child_ref(node, &items[item_idx].path).style.width;
+                        let width = &child_ref(node, &items[item_idx].path).style.box_.width;
                         width.is_auto() && width.intrinsic().is_none()
                     };
                     if child_width_is_auto {
                         let child = child_mut(node, &items[item_idx].path);
                         let child_font = child.style.font_size_px(font_px, root_font_px);
-                        let child_box = engine.res_box(&child.style, child_font, content_w, root_font_px);
-                        let available_content = (content_w - child_box.h_space()).max(0.0);
+                        let mut child_box = engine.res_box(&child.style, child_font, content_w, root_font_px);
+                        if !inline_horizontal {
+                            engine.resolve_percentage_edges_against(child, &mut child_box, child_font, root_font_px, inline_basis);
+                        }
+                        // A multi-line column shrink-to-fits its items into
+                        // their line's final cross size, which may exceed the
+                        // container's (css-flexbox-1 §9.4 step 11, csswg
+                        // issue 11784; WPT `align-self-016`).
+                        let line_cross = if can_wrap { lc } else { content_w };
+                        let available_content = (line_cross - child_box.h_space()).max(0.0);
                         // A replaced box with a definite main size already has
                         // its ratio-derived cross size. An intrinsic query has
                         // no percentage-height basis and can incorrectly return zero.
-                        let definite_replaced_main = !child.style.height.is_auto()
-                            && (!child.style.height.has_percentage() || item_available_height.is_some())
+                        let definite_replaced_main = !child.style.box_.height.is_auto()
+                            && (!child.style.box_.height.has_percentage() || item_available_height.is_some())
                             && engine.intrinsic_dimensions(child).is_some();
-                        let intrinsic_w = if definite_replaced_main {
+                        let natural_ratio_main = child.style.box_.aspect_ratio.is_none()
+                            && !LayoutEngine::replaced_lacks_intrinsic_ratio(child)
+                            && engine.intrinsic_dimensions(child)
+                                .is_some_and(|(w, h)| w > 0.0 && h > 0.0);
+                        let intrinsic_w = if natural_ratio_main {
+                            // The flexed main size is definite (Flexbox §9.8)
+                            // and a natural ratio transfers it to the cross
+                            // size, clamped by `min/max-width`, whether the
+                            // main size was given or not (WPT
+                            // `image-as-flexitem-size-002/006`: `flex: 1` or
+                            // `flex-basis: 30px` on a 16x16 image, and
+                            // `height:30px` grown to 40px).
+                            engine.intrinsic_sizes_with_stretched_height(
+                                child, font_px, root_font_px, None,
+                                items[item_idx].main_used,
+                            ).max_content
+                        } else if definite_replaced_main {
                             child.layout.content_rect.w
                         } else if LayoutEngine::is_ratio_only_svg(child) {
                             // No natural width exists, but the flex-resolved
@@ -3128,6 +4871,18 @@ pub fn layout_flex(
                                 child, font_px, root_font_px, None,
                                 items[item_idx].main_used,
                             ).max_content.min(available_content)
+                        } else if let Some(main) = (column_main_definite && !items[item_idx].main_indefinite)
+                            .then_some(items[item_idx].main_used)
+                            .filter(|_| has_percentage_height_descendant(child, 4))
+                        {
+                            // The item's definite flexed height reaches the
+                            // percentage heights inside it while its width is
+                            // measured (WPT `percentage-max-height-003`: a
+                            // 400px image under `max-height:100%` in a
+                            // 100px-tall stretched row is 100px wide).
+                            let sizes = engine.intrinsic_sizes_with_stretched_height(
+                                child, font_px, root_font_px, None, main);
+                            sizes.max_content.min(available_content.max(sizes.min_content))
                         } else {
                             column_fit_content_width(engine, child, available_content, font_px, root_font_px)
                         };
@@ -3139,23 +4894,25 @@ pub fn layout_flex(
                             // measured wide, then `align-items:center`
                             // shrink-wrapped it narrow enough to need another
                             // line while the old 43px height was still forced.
-                            let keep_resolved_main = !child.style.height.is_auto()
-                                || (items[item_idx].main_used - items[item_idx].hyp).abs() > 0.5;
-                            layout_flex_item(
-                                child,
-                                &item_constraints(
-                                    item_available_height,
-                                    content_w,
-                                    content_x,
-                                    content_y,
-                                    font_px,
-                                    root_font_px,
-                                    Some(intrinsic_w),
-                                    keep_resolved_main.then_some(items[item_idx].main_used),
-                                ),
-                                engine,
-                                "flex-column-shrink-wrap",
+                            // A line wider than the container widens the
+                            // item after flexing; its main size stays.
+                            let keep_resolved_main = !child.style.box_.height.is_auto()
+                                || (items[item_idx].main_used - items[item_idx].hyp).abs() > 0.5
+                                || (can_wrap && line_cross > content_w
+                                    && intrinsic_w > child.layout.content_rect.w);
+                            let mut wrap_constraints = item_constraints(
+                                item_available_height,
+                                content_w,
+                                content_x,
+                                content_y,
+                                font_px,
+                                root_font_px,
+                                Some(intrinsic_w),
+                                keep_resolved_main.then_some(items[item_idx].main_used),
                             );
+                            wrap_constraints.forced_height_indefinite =
+                                keep_resolved_main && items[item_idx].main_indefinite;
+                            layout_flex_item(child, &wrap_constraints, engine, "flex-column-shrink-wrap");
                             items[item_idx].cross_size = outer_cross_size(child, is_row);
                             if !keep_resolved_main
                                 && child.layout.content_rect.h > items[item_idx].main_used
@@ -3171,20 +4928,41 @@ pub fn layout_flex(
                 // the cross-start edge rather than overflowing it.
                 let safe = {
                     let ci = child_ref(node, &items[item_idx].path);
-                    let bit = if matches!(ci.style.align_self, AlignSelf::Auto) {
+                    let bit = if matches!(ci.style.layout.align_self, AlignSelf::Auto) {
                         crate::css::property_defs::SAFETY_ALIGN_ITEMS
                     } else {
                         crate::css::property_defs::SAFETY_ALIGN_SELF
                     };
-                    let style = if matches!(ci.style.align_self, AlignSelf::Auto) {
+                    let style = if matches!(ci.style.layout.align_self, AlignSelf::Auto) {
                         &node.style
                     } else {
                         &ci.style
                     };
-                    style.align_safety & bit != 0
+                    style.layout.align_safety & bit != 0
                 };
-                if safe && cross_extra > lc {
-                    return_cross_start(wrap_reverse, lc, cross_extra)
+                // An overflowing `safe` item aligns to `start`, the
+                // writing-mode cross-start edge, which `wrap-reverse` does
+                // not move (css-align-3 §4.4).
+                if cross_start_auto || cross_end_auto {
+                    // A column item's auto cross margins absorb the space
+                    // left after its fit-content width above (§8.1; WPT
+                    // `align-self-015`: `margin: 0 auto` centres the item
+                    // in its line instead of filling it).
+                    let extra = lc - cross_extra;
+                    if extra <= 0.0 { 0.0 }
+                    else if cross_start_auto && cross_end_auto { extra / 2.0 }
+                    else if cross_end_auto { 0.0 } else { extra }
+                } else if safe && cross_extra > lc {
+                    0.0
+                } else if synthesized_start_baseline && inline_horizontal && !can_wrap
+                    && cross_from_far_edge && eff_align == AlignItems::Baseline
+                    && !child_ref(node, &items[item_idx].path).is_atomic_inline_replaced()
+                    && let (Some(line), Some(item)) = (line_baseline, items[item_idx].baseline_off)
+                {
+                    // The column's auto-width item has now been fit-content
+                    // sized. Align its physical left baseline with the
+                    // group's without shifting the provisional full width.
+                    (line - item).max(0.0)
                 } else {
                     match eff_align {
                         AlignItems::FlexEnd => lc - cross_extra,
@@ -3209,22 +4987,36 @@ pub fn layout_flex(
                 items[item_idx].main_pos = main_pos;
             }
             items[item_idx].cross_pos = cross_offset + cross_pos;
+            if cross_start_auto || cross_end_auto {
+                let rest = (lc - items[item_idx].cross_size - cross_pos).max(0.0);
+                items[item_idx].used_auto_margins[2] = if cross_start_auto { cross_pos.max(0.0) } else { 0.0 };
+                items[item_idx].used_auto_margins[3] = if cross_end_auto { rest } else { 0.0 };
+            }
 
             if !has_main_auto {
-                main_pos +=
-                    items[item_idx].main_used + items[item_idx].outer_extra + main_extra_gap;
+                main_pos += items[item_idx].main_used + items[item_idx].outer_extra
+                    + if items[item_idx].collapsed { 0.0 } else { main_extra_gap };
             }
+            });
         }
 
         cross_offset += lines[line_idx].cross_size + gap_cross + extra_cross_gap;
     }
 
+    // The final positions, restore, content height and baselines in a frame
+    // of their own; abspos children lay out from here (`crate::stack_frames`).
+    own_frame(|| {
     // ── Set final child positions ─────────────────────────────────────────────
 
     let fused_restore = true;
     #[cfg(test)]
     let fused_restore = fused_restore
         && !FLEX_FUSED_RESTORE_DISABLED.with(|disabled| disabled.get());
+    // Relative offsets resolve percentage `top`/`bottom` against the
+    // container's definite content height, or act as `auto` without one
+    // (CSS 2.1 §9.3.2); `right` wins over `left` in an rtl container.
+    let relative_cb_height = rbox.content_height;
+    let relative_cb_rtl = node.style.text.direction == Direction::RTL;
     for item in &items {
         let child = child_mut(node, &item.path);
         let cross_pos = if cross_from_far_edge {
@@ -3246,11 +5038,19 @@ pub fn layout_flex(
         let dx = target_x - child.layout.margin_rect.x;
         let dy = target_y - child.layout.margin_rect.y;
         shift_rects(child, dx, dy);
+        let used_auto = item.auto_margins.iter().any(|&auto| auto).then(|| {
+            let m = item.used_auto_margins;
+            let (cross_a, cross_b) = if cross_from_far_edge { (m[3], m[2]) } else { (m[2], m[3]) };
+            // (top, right, bottom, left)
+            if is_row { [cross_a, m[1], cross_b, m[0]] } else { [m[0], cross_b, m[1], cross_a] }
+        });
+        child.layout.set_flex_auto_margins(used_auto);
 
         // Apply relative offset if position:relative
-        if matches!(child.style.position, Position::Relative | Position::Sticky) {
+        if matches!(child.style.box_.position, Position::Relative | Position::Sticky) {
             let child_font = child.style.font_size_px(font_px, root_font_px);
-            crate::layout::block::apply_relative_offset(engine, child, child_font, content_w, root_font_px);
+            crate::layout::block::apply_relative_offset_in(engine, child, child_font, content_w,
+                relative_cb_height, relative_cb_rtl, root_font_px);
         }
 
         // No subsequent sibling positioning reads this item's temporary style.
@@ -3274,13 +5074,15 @@ pub fn layout_flex(
 
     let content_h = if let Some(h) = rbox.content_height {
         h
-    } else if let Some(ratio) = node.style.aspect_ratio {
+    } else if let Some(ratio) = node.style.box_.aspect_ratio {
         // Derive height from width via aspect-ratio when no explicit height is set
         if ratio > 0.0 {
             (content_w / ratio).max(0.0)
         } else {
             0.0
         }
+    } else if let Some(h) = orthogonal_inline_h {
+        h
     } else if is_row {
         // Cross axis = height, which is cross_offset minus trailing gap
         let used = cross_offset - if lines.is_empty() { 0.0 } else { gap_cross };
@@ -3297,32 +5099,167 @@ pub fn layout_flex(
         max_main.max(0.0)
     };
 
+    // css-values-5 §6.2: `height: calc-size(…)`: a column's main size is
+    // the calculated one its items were flexed in; otherwise the auto
+    // height above (cross size, ratio or inline size) is `size`.
+    let content_h = if rbox.content_height.is_none() && let CssLength::CalcSize(_) = &node.style.box_.height {
+        if !is_row && node.style.box_.aspect_ratio.is_none() && orthogonal_inline_h.is_none() {
+            effective_main_size
+        } else {
+            super::calc_size_through(engine, &node.style.box_.height, &node.style, content_h, rbox.inner_v_space(),
+                c.available_height.unwrap_or(0.0), font_px, root_font_px)
+        }
+    } else { content_h };
     let content_h = if rbox.content_height.is_none() && node.has_height_containment() {
         engine.contained_intrinsic_height_for_node(node, font_px, root_font_px)
     } else {
         content_h
     };
     let content_h = content_h.max(flex_min_h).min(flex_max_h).max(0.0);
-    finish_flex(node, rbox, content_x, content_y, content_w, content_h);
-    if is_row && let Some(line) = lines.first() {
-        let first_line = &items[line.start..line.start + line.count];
-        if let Some(item) = first_line.iter().find(|item| item.baseline_off.is_some())
-            .or_else(|| first_line.first())
-        {
-            let child = child_ref(node, &item.path);
-            // Flexbox 8.5 exports the first line's sharing group, or its first
-            // item's baseline (synthesized from the border edge if absent).
-            node.layout.baseline = first_baseline_offset(child)
-                .map_or(child.layout.border_rect.y + child.layout.border_rect.h,
-                    |offset| child.layout.margin_rect.y + offset);
+    finish_flex(node, rbox, content_x - gutter_left, content_y,
+        content_w + gutter_left + gutter_right, content_h + flex_hbar);
+    if rule_widths != [0.0; 2] {
+        let rules = flex_gap_rules(&items, &lines, rule_widths, is_row, flex_direction_is_row,
+            is_reversed, wrap_reverse, cross_from_far_edge, container_cross,
+            Rect::new(gutter_left, 0.0, content_w, content_h));
+        if rules.rects.iter().any(|rects| !rects.is_empty()) {
+            node.layout.rare_geometry.get_or_insert_with(Default::default).gap_rules =
+                Some(Box::new(rules));
         }
+    }
+    if is_row && inline_horizontal && engine.paged.is_some()
+        && items.iter().all(|item| item.path.as_slice().len() == 1 && !item.collapsed)
+        && items.iter().any(|item| child_ref(node, &item.path).layout.resolved_margin_top > 0.5)
+    {
+        let mut rows = vec![None; node.effective_children().len()];
+        for (index, line) in lines.iter().enumerate() {
+            let row = PageFlexRow { index, top: line.cross_offset, bottom: line.cross_offset + line.cross_size };
+            for item in &items[line.start..line.start + line.count] {
+                rows[item.path.as_slice()[0]] = Some(row);
+            }
+        }
+        node.layout.set_page_flex_rows(rows);
+    }
+    #[cfg(test)]
+    if is_row && inline_horizontal && engine.paged.is_some()
+        && std::env::var_os("WC_TRACE_PAGE_FLEX_LINES").is_some()
+    {
+        for (index, line) in lines.iter().enumerate() {
+            let members = items[line.start..line.start + line.count].iter().map(|item| {
+                let child = child_ref(node, &item.path);
+                (item.path.as_slice(), child.layout.border_rect, child.layout.resolved_margin_top,
+                    child.layout.resolved_margin_bottom)
+            }).collect::<Vec<_>>();
+            eprintln!("PAGE-FLEX container={:?} line={index} start={} size={} members={members:?}",
+                node.layout.border_rect, content_y + line.cross_offset, line.cross_size);
+        }
+    }
+    // css-flexbox-1 §8.5 for a horizontal-tb container, in y: its first
+    // (last) baseline comes from the visually first (last) flex line, the
+    // last (first) one under `wrap-reverse` (Chrome 154; WPT
+    // `flexbox-baseline-multi-line-horiz-002`, `flex-order-wrap-reverse-
+    // baseline`). On that line, a row's baseline-sharing group gives it,
+    // the group of the same kind first (WPT `grid-align-baseline-flex-003`:
+    // a lone `last baseline` item on the first line); otherwise the
+    // startmost (endmost) item in the container's writing mode: the
+    // leftmost (rightmost) item of an ltr row, whichever its `order` or
+    // `row-reverse` put there, the top (bottom) item of a column (WPT
+    // `grid-align-baseline-flex-001`). An item without a baseline there
+    // (none at all, or orthogonal) synthesizes it from its border-box
+    // bottom, which the container does export (WPT
+    // `flexbox-baseline-single-item-001b`). Both are kept in
+    // `rare_geometry.grid_baselines` for `flex_container_baseline`.
+    if inline_horizontal && !lines.is_empty() {
+        let rtl = node.style.text.direction == Direction::RTL;
+        let (first_line, last_line) = if wrap_reverse { (lines.last(), lines.first()) }
+            else { (lines.first(), lines.last()) };
+        let baseline_of = |line: &FlexLine, last: bool| -> Option<f32> {
+            let line = &items[line.start..line.start + line.count];
+            let measure = |item: &FlexItem, last: bool| {
+                let child = child_ref(node, &item.path);
+                let own = if !inline_axis_is_horizontal(child.style.text.writing_mode) { None }
+                    else if last { crate::layout::block::find_last_in_flow_baseline(child) }
+                    else { first_baseline_offset(child).map(|offset| offset + child.layout.margin_rect.y) };
+                own.unwrap_or(child.layout.border_rect.bottom())
+            };
+            if is_row {
+                let participant = |far: bool| line.iter()
+                    .find(|item| item.baseline_off.is_some() && item.baseline_far == far);
+                if let Some(item) = participant(last) { return Some(measure(item, last)); }
+                if let Some(item) = participant(!last) { return Some(measure(item, !last)); }
+            }
+            let margin = |item: &FlexItem| child_ref(node, &item.path).layout.margin_rect;
+            let pick = if last {
+                let end = |item: &FlexItem| { let r = margin(item); if !is_row { r.bottom() } else if rtl { -r.x } else { r.right() } };
+                line.iter().max_by(|a, b| end(a).total_cmp(&end(b)))
+            } else {
+                let start = |item: &FlexItem| { let r = margin(item); if !is_row { r.y } else if rtl { -r.right() } else { r.x } };
+                line.iter().min_by(|a, b| start(a).total_cmp(&start(b)))
+            }?;
+            Some(measure(pick, last))
+        };
+        let first = first_line.and_then(|line| baseline_of(line, false));
+        let last = last_line.and_then(|line| baseline_of(line, true));
+        if let Some(y) = first { node.layout.baseline = y; }
+        let top = node.layout.border_rect.y;
+        node.layout.rare_geometry.get_or_insert_with(Default::default).grid_baselines =
+            Some([first.map(|y| y - top), last.map(|y| y - top)]);
+    } else if !inline_horizontal && !lines.is_empty() {
+        // The same for a vertical container, in x: the visually first (last)
+        // line's baseline-sharing group of the same kind, then of the other,
+        // else its startmost (endmost) item in the container's writing
+        // mode: the top (bottom) item of a row, or the bottom (top) one when
+        // its inline axis runs upward; the block-start (block-end) item of a
+        // column, the right (left) one in vertical-rl (WPT
+        // `grid-align-baseline-flex-002`, `-004`). Offsets from the
+        // border-box left, for `flex_container_baseline_x`.
+        let parent_align = node.style.layout.align_items;
+        let upward = flex_inline_start(&node.style) == PhysicalSide::Bottom;
+        let block_start_right = block_start_side(node.style.text.writing_mode) == PhysicalSide::Right;
+        let (first_line, last_line) = if wrap_reverse { (lines.last(), lines.first()) }
+            else { (lines.first(), lines.last()) };
+        let baseline_of = |line: &FlexLine, last: bool| -> Option<f32> {
+            let line = &items[line.start..line.start + line.count];
+            let measure = |item: &FlexItem, last: bool| {
+                let child = child_ref(node, &item.path);
+                crate::layout::grid::vertical_baseline_x(child, last).unwrap_or(child.layout.border_rect.x)
+            };
+            if flex_direction_is_row {
+                let participant = |last: bool| line.iter().find(|item| item.baseline_off.is_some()
+                    && effective_align_self_inner(child_ref(node, &item.path), parent_align)
+                        == if last { AlignItems::LastBaseline } else { AlignItems::Baseline });
+                if let Some(item) = participant(last) { return Some(measure(item, last)); }
+                if let Some(item) = participant(!last) { return Some(measure(item, !last)); }
+            }
+            let margin = |item: &FlexItem| child_ref(node, &item.path).layout.margin_rect;
+            let pick = if last {
+                let end = |item: &FlexItem| { let r = margin(item);
+                    if flex_direction_is_row { if upward { -r.y } else { r.bottom() } }
+                    else if block_start_right { -r.x } else { r.right() } };
+                line.iter().max_by(|a, b| end(a).total_cmp(&end(b)))
+            } else {
+                let start = |item: &FlexItem| { let r = margin(item);
+                    if flex_direction_is_row { if upward { -r.bottom() } else { r.y } }
+                    else if block_start_right { -r.right() } else { r.x } };
+                line.iter().min_by(|a, b| start(a).total_cmp(&start(b)))
+            }?;
+            Some(measure(pick, last))
+        };
+        let first = first_line.and_then(|line| baseline_of(line, false));
+        let last = last_line.and_then(|line| baseline_of(line, true));
+        let left = node.layout.border_rect.x;
+        node.layout.rare_geometry.get_or_insert_with(Default::default).grid_baselines =
+            Some([first.map(|x| x - left), last.map(|x| x - left)]);
+    } else if let Some(rare) = node.layout.rare_geometry.as_mut() {
+        rare.grid_baselines = None;
     }
 
     node.layout.set_collapsed_margins(rbox.margin_top, rbox.margin_bottom);
     node.layout.layout_dirty = false;
 
-    layout_abs_children(engine, node, font_px, root_font_px, positioned_paths);
+    layout_abs_children(engine, node, font_px, root_font_px, positioned_paths, auto_gutter);
     node.layout.margin_rect.h
+    })
 }
 
 // ─── justify-content spacing ─────────────────────────────────────────────────
@@ -3346,9 +5283,18 @@ fn justify_spacing(
     base_gap: f32,
     reversed: bool,
     safe: bool,
+    start_far: bool,
 ) -> (f32, f32) {
     if n == 0 {
         return (0.0, base_gap);
+    }
+    // css-align-3 §4.4: an overflowing `safe` subject aligns as `start`, the
+    // writing-mode edge, not `flex-start`: a `row-reverse` or
+    // `column-reverse` line overflows its end, not its start (WPT
+    // `flexbox-safe-overflow-position-003/004`). `start_far` says that edge
+    // is the right or bottom one.
+    if safe && free < 0.0 {
+        return (if start_far { free } else { 0.0 }, base_gap);
     }
     let jc = if jc == JustifyContent::Normal {
         JustifyContent::FlexStart
@@ -3442,9 +5388,9 @@ fn restore_flex_item_style(
     display: Display, margins: Option<&[CssLength; 4]>,
 ) {
     let style = &child.style;
-    let changed = &style.width != width || &style.height != height || style.display != display
-        || margins.is_some_and(|m| style.margin_top != m[0] || style.margin_right != m[1]
-            || style.margin_bottom != m[2] || style.margin_left != m[3]);
+    let changed = &style.box_.width != width || &style.box_.height != height || style.box_.display != display
+        || margins.is_some_and(|m| style.spacing.margin_top != m[0] || style.spacing.margin_right != m[1]
+            || style.spacing.margin_bottom != m[2] || style.spacing.margin_left != m[3]);
     #[cfg(test)]
     let changed = changed || STYLE_RESTORE_ELISION_DISABLED.with(|disabled| disabled.get());
     if !changed { return; }
@@ -3453,14 +5399,14 @@ fn restore_flex_item_style(
         FLEX_STYLE_RESTORE_COW_COPIES.with(|count| count.set(count.get() + 1));
     }
     let style = Arc::make_mut(&mut child.style);
-    if &style.width != width { style.width = width.clone(); }
-    if &style.height != height { style.height = height.clone(); }
-    if style.display != display { style.display = display; }
+    if &style.box_.width != width { style.box_.width = width.clone(); }
+    if &style.box_.height != height { style.box_.height = height.clone(); }
+    if style.box_.display != display { style.box_.display = display; }
     if let Some(m) = margins {
-        if style.margin_top != m[0] { style.margin_top = m[0].clone(); }
-        if style.margin_right != m[1] { style.margin_right = m[1].clone(); }
-        if style.margin_bottom != m[2] { style.margin_bottom = m[2].clone(); }
-        if style.margin_left != m[3] { style.margin_left = m[3].clone(); }
+        if style.spacing.margin_top != m[0] { style.spacing.margin_top = m[0].clone(); }
+        if style.spacing.margin_right != m[1] { style.spacing.margin_right = m[1].clone(); }
+        if style.spacing.margin_bottom != m[2] { style.spacing.margin_bottom = m[2].clone(); }
+        if style.spacing.margin_left != m[3] { style.spacing.margin_left = m[3].clone(); }
     }
 }
 
@@ -3534,14 +5480,14 @@ fn forced_height_basis_is_inert(
     if !forced.is_finite() || !available.is_finite() || forced < 0.0 || available < 0.0
         || child.used_display() != Display::Flex
         || !matches!(child.tag.as_str(), "div" | "section" | "article" | "main")
-        || style.writing_mode != WritingMode::HorizontalTB
-        || !matches!(style.flex_direction, FlexDirection::Column | FlexDirection::ColumnReverse)
-        || style.flex_wrap != FlexWrap::Nowrap || !style.height.is_auto()
-        || style.aspect_ratio.is_some()
-        || !(style.min_height.has_percentage() || style.max_height.has_percentage())
+        || style.text.writing_mode != WritingMode::HorizontalTB
+        || !matches!(style.layout.flex_direction, FlexDirection::Column | FlexDirection::ColumnReverse)
+        || style.layout.flex_wrap != FlexWrap::Nowrap || !style.box_.height.is_auto()
+        || style.box_.aspect_ratio.is_some()
+        || !(style.box_.min_height.has_percentage() || style.box_.max_height.has_percentage())
         || style.container_type != ContainerType::Normal
         || child.has_height_containment() || child.has_width_containment() || child.skips_contents()
-        || style.position != Position::Static
+        || style.box_.position != Position::Static
         || super::establishes_positioned_containing_block(child)
         || super::establishes_fixed_positioned_containing_block(child)
         || engine.used_borders_for(child).is_some()
@@ -3572,10 +5518,22 @@ fn unused_item_height_basis(child: &WebCore, engine: &LayoutEngine) -> bool {
         | Display::InlineFlex | Display::Grid | Display::InlineGrid)
         && matches!(child.tag.as_str(), "div" | "span" | "p" | "a" | "ul" | "ol" | "li"
             | "section" | "article" | "footer" | "header" | "nav" | "main" | "aside")
-        && child.style.writing_mode == WritingMode::HorizontalTB
-        && !child.style.height.has_percentage()
-        && !child.style.min_height.has_percentage()
-        && !child.style.max_height.has_percentage()
+        && child.style.text.writing_mode == WritingMode::HorizontalTB
+        && !child.style.box_.height.has_percentage()
+        && !child.style.box_.min_height.has_percentage()
+        && !child.style.box_.max_height.has_percentage()
+        // In a vertical container the height basis is the inline size the
+        // item's percentage margins and padding resolve against
+        // (`prepare_box_for_layout`; test `a_vertical_flex_containers_auto_
+        // width_grows_with_its_items_percentage_padding`).
+        && (child.style.box_parent_writing_mode == WritingMode::HorizontalTB || {
+            let spacing = &child.style.spacing;
+            ![&spacing.margin_top, &spacing.margin_right, &spacing.margin_bottom, &spacing.margin_left,
+                &spacing.padding_top, &spacing.padding_right, &spacing.padding_bottom, &spacing.padding_left]
+                .iter().any(|length| length.has_percentage())
+        })
+        // Quirks percentage heights see through an auto-height block to this basis.
+        && !engine.skips_for_quirks_percentage_height(child)
         && engine.flex_content_height_memo.0.borrow().as_ref()
             .is_some_and(|memo| memo.eligible.contains(&child.node_id))
 }
@@ -3628,7 +5586,7 @@ fn cold_flex_height_geometry_rejection(
     engine: &LayoutEngine, child: &WebCore, constraints: &Constraints,
 ) -> Option<ColdFlexRejection> {
     let style = &child.style;
-    let is_row = matches!(style.flex_direction, FlexDirection::Row | FlexDirection::RowReverse);
+    let is_row = matches!(style.layout.flex_direction, FlexDirection::Row | FlexDirection::RowReverse);
     #[cfg(test)]
     {
         let disabled = if is_row { FLEX_COLD_ROW_GEOMETRY_REUSE_DISABLED.with(|flag| flag.get()) }
@@ -3636,18 +5594,18 @@ fn cold_flex_height_geometry_rejection(
         if disabled { return Some(ColdFlexRejection::Disabled); }
     }
     if child.used_display() != Display::Flex
-        || style.writing_mode != WritingMode::HorizontalTB
-        || !(is_row || (style.flex_direction == FlexDirection::Column
-            && style.flex_wrap == FlexWrap::Nowrap
-            && matches!(style.justify_content, JustifyContent::Normal | JustifyContent::FlexStart)))
+        || style.text.writing_mode != WritingMode::HorizontalTB
+        || !(is_row || (style.layout.flex_direction == FlexDirection::Column
+            && style.layout.flex_wrap == FlexWrap::Nowrap
+            && matches!(style.layout.justify_content, JustifyContent::Normal | JustifyContent::FlexStart)))
     { return Some(ColdFlexRejection::Formatter); }
-    if !style.height.is_auto() || style.aspect_ratio.is_some()
-        || !(style.min_height.is_auto() || style.min_height == CssLength::Zero
-            || style.min_height == CssLength::Px(0.0))
-        || !(style.max_height.is_none() || style.max_height.is_auto())
-        || style.row_gap.has_percentage()
+    if !style.box_.height.is_auto() || style.box_.aspect_ratio.is_some()
+        || !(style.box_.min_height.is_auto() || style.box_.min_height == CssLength::Zero
+            || style.box_.min_height == CssLength::Px(0.0))
+        || !(style.box_.max_height.is_none() || style.box_.max_height.is_auto())
+        || style.layout.row_gap.has_percentage()
     { return Some(ColdFlexRejection::RootSizing); }
-    if style.position != Position::Static
+    if style.box_.position != Position::Static
         || super::establishes_positioned_containing_block(child)
         || super::establishes_fixed_positioned_containing_block(child)
         || child.has_height_containment() || child.has_width_containment()
@@ -3672,7 +5630,7 @@ fn cold_flex_height_geometry_rejection(
     {
         return Some(ColdFlexRejection::Excluded);
     }
-    let wrap_reverse = style.flex_wrap == FlexWrap::WrapReverse;
+    let wrap_reverse = style.layout.flex_wrap.is_reverse();
     let mut participating = 0;
     let inert_items = child.effective_children().iter().all(|item| {
         if item.used_display() == Display::None
@@ -3684,11 +5642,16 @@ fn cold_flex_height_geometry_rejection(
         }
         unused_item_height_basis(item, engine)
             && if is_row {
-                !item.style.height.is_auto()
-                    || effective_align_self(item, style.align_items, wrap_reverse) != AlignItems::Stretch
+                !item.style.box_.height.is_auto()
+                    || effective_align_self(item, flex_align_items(style), wrap_reverse) != AlignItems::Stretch
             } else {
-                !item.style.flex_basis.has_percentage() && item.style.flex_grow == 0.0
-                    && !item.style.margin_top.is_auto() && !item.style.margin_bottom.is_auto()
+                !item.style.layout.flex_basis.has_percentage() && item.style.layout.flex_grow == 0.0
+                    && !item.style.spacing.margin_top.is_auto() && !item.style.spacing.margin_bottom.is_auto()
+                    // Measured under an indefinite flexed height (css-flexbox §9.8),
+                    // percentage heights below resolved as `auto`; the final
+                    // definite pass must resolve them again.
+                    && !(item.layout.last_forced_height_indefinite
+                        && has_percentage_height_descendant(item, 64))
             }
     });
     if !inert_items { return Some(ColdFlexRejection::ItemDependency); }
@@ -3720,13 +5683,13 @@ fn multi_column_cold_constraints_rejection(
         // Both signs of residual free space freeze these items at the same
         // hypothetical size. Absolute preferred dimensions prevent the new
         // definite parent height from changing either basis or cross sizing.
-        if style.flex_grow != 0.0 || style.flex_shrink != 0.0
-            || !style.flex_basis.is_auto() || style.aspect_ratio.is_some()
-            || !matches!(style.height, CssLength::Px(value) if value.is_finite() && value >= 0.0)
-            || !matches!(style.width, CssLength::Px(value) if value.is_finite() && value >= 0.0)
-            || !(style.min_height == CssLength::Zero || style.min_height == CssLength::Px(0.0))
-            || !(style.max_height.is_none() || style.max_height.is_auto())
-            || style.position != Position::Static || item.layout.layout_dirty
+        if style.layout.flex_grow != 0.0 || style.layout.flex_shrink != 0.0
+            || !style.layout.flex_basis.is_auto() || style.box_.aspect_ratio.is_some()
+            || !matches!(style.box_.height, CssLength::Px(value) if value.is_finite() && value >= 0.0)
+            || !matches!(style.box_.width, CssLength::Px(value) if value.is_finite() && value >= 0.0)
+            || !(style.box_.min_height == CssLength::Zero || style.box_.min_height == CssLength::Px(0.0))
+            || !(style.box_.max_height.is_none() || style.box_.max_height.is_auto())
+            || style.box_.position != Position::Static || item.layout.layout_dirty
             || item.layout.intrinsic_dirty || item.has_dirty_descendant || item.has_dirty_layout_descendant
         { return Some(ColdFlexRejection::ItemAllocation); }
         let item_font = style.font_size_px(font, root_font);
@@ -3746,6 +5709,7 @@ fn multi_column_cold_constraints_rejection(
             || item.layout.last_containing_height != expected.available_height
             || item.layout.last_forced_width != expected.forced_width
             || item.layout.last_forced_height.map(f32::to_bits) != expected.forced_height.map(f32::to_bits)
+            || item.layout.last_forced_height_indefinite
             || item.layout.last_independent_formatting_context != expected.force_independent_formatting_context
             || !item.layout.last_independent_formatting_context
             || item.layout.content_rect.h.to_bits() != main.to_bits()
@@ -3754,6 +5718,22 @@ fn multi_column_cold_constraints_rejection(
     #[cfg(test)]
     FLEX_MULTI_COLUMN_REUSES.with(|count| count.set(count.get() + 1));
     None
+}
+
+/// Whether a column item's flex basis is definite while its column's height
+/// is not: a length `flex-basis`, or an `auto` basis over a length `height`
+/// or a ratio-derived one. Percentages have nothing to resolve against, and
+/// `content` or an automatic height measures content.
+fn column_flex_basis_is_definite(child: &WebCore) -> bool {
+    let basis = &child.style.layout.flex_basis;
+    let size = if matches!(basis, CssLength::Auto) { &child.style.box_.height } else { basis };
+    if matches!(size, CssLength::Content | CssLength::Stretch) || size.has_percentage() {
+        return false;
+    }
+    if size.is_auto() {
+        return size.intrinsic().is_none() && child.style.box_.aspect_ratio.is_some();
+    }
+    !size.is_none()
 }
 
 fn item_constraints(
@@ -3780,27 +5760,187 @@ fn item_constraints(
     c
 }
 
-/// The line's cross-START edge for an item, which `wrap-reverse` moves to the
-/// far side (Flexbox §5.2).
-fn return_cross_start(wrap_reverse: bool, lc: f32, cross_extra: f32) -> f32 {
-    if wrap_reverse { lc - cross_extra } else { 0.0 }
-}
-
-fn first_baseline_offset(node: &WebCore) -> Option<f32> {
+pub(crate) fn first_baseline_offset(node: &WebCore) -> Option<f32> {
+    #[cfg(test)]
+    crate::frame::inset_animation_work_tests::record("first-baseline-visit", node.node_id);
+    // css-contain-2 §3.2: a layout-contained box exports no baseline; flex
+    // and grid alignment synthesize one (WPT `contain-layout-baseline-00x`).
+    if node.has_layout_containment() {
+        return None;
+    }
+    // css-layout-api-1 §6.2.2: a `layout()` box's callback gives its baseline.
+    if crate::layout::custom::layout_name(node) != 0
+        && let Some(baseline) = crate::layout::custom::callback_baseline(node)
+    {
+        return baseline;
+    }
+    // A horizontal form control's own baseline, which its layout stored
+    // (`inline_layout::control_baseline_y`); a vertical one synthesizes it.
+    if node.style.text.writing_mode == WritingMode::HorizontalTB
+        && crate::layout::inline_layout::has_control_baseline(node)
+    {
+        return Some(node.layout.baseline - node.layout.margin_rect.y);
+    }
+    // A grid container's first baseline follows grid order, not document
+    // order (css-grid-1 §10.10).
+    if let Some(y) = crate::layout::grid::grid_container_baseline(node, false) {
+        return y.map(|y| y - node.layout.margin_rect.y);
+    }
+    // A flex container's follows its first line (css-flexbox-1 §8.5).
+    if let Some(y) = flex_container_baseline(node, false) {
+        return Some(y - node.layout.margin_rect.y);
+    }
+    // A table's is its first row's, not its caption's (css-align-3 §9.1).
+    if let Some(y) = crate::layout::table::table_container_baseline(node, false) {
+        return Some(y - node.layout.margin_rect.y);
+    }
+    // A multicol container's comes from its highest first line over all
+    // columns (`block::multicol_baseline`; WPT css-multicol `baseline-002`).
+    if let Some(y) = crate::layout::block::multicol_baseline(node, false) {
+        return y.map(|y| y - node.layout.margin_rect.y);
+    }
     if let Some(line) = node.layout.line_cache.first() {
         if line.height > 0.0 {
             return Some(line.y + line.ascent - node.layout.margin_rect.y);
         }
     }
-    for ch in &node.children {
-        if ch.style.position == Position::Absolute || ch.style.position == Position::Fixed {
+    // A fieldset's rendered legend sits in its border, outside the content
+    // whose first line gives the baseline (HTML §15.3.13; Chrome 154, WPT
+    // `fieldset-baseline-alignment`).
+    let rendered_legend = (node.tag == "fieldset").then(|| node.children.iter()
+        .position(|ch| ch.tag == "legend" && ch.style.box_.float == Float::None
+            && !matches!(ch.style.box_.position, Position::Absolute | Position::Fixed))).flatten();
+    for (index, ch) in node.children.iter().enumerate() {
+        if ch.style.box_.position == Position::Absolute || ch.style.box_.position == Position::Fixed
+            || Some(index) == rendered_legend
+        {
             continue;
         }
         if let Some(off) = first_baseline_offset(ch) {
+            // A horizontal flex container exports its own baseline (§8.5:
+            // the first line's baseline-sharing group, not its first child
+            // in document order), which its layout left in `baseline`
+            // (WPT `flexbox-baseline-multi-line-horiz-003/004` references:
+            // a column of rows whose second item is baseline-aligned).
+            if matches!(node.used_display(), Display::Flex | Display::InlineFlex)
+                && inline_axis_is_horizontal(node.style.text.writing_mode)
+                && !node.has_layout_containment()
+            {
+                return Some(node.layout.baseline - node.layout.margin_rect.y);
+            }
             return Some(off + ch.layout.margin_rect.y - node.layout.margin_rect.y);
         }
     }
     None
+}
+
+/// A horizontal-tb flex container's exported first or last baseline in
+/// document y (css-flexbox-1 §8.5, set by its layout); `None` for other
+/// boxes, for a container without items, and under layout containment.
+pub(crate) fn flex_container_baseline(node: &WebCore, last: bool) -> Option<f32> {
+    if !matches!(node.used_display(), Display::Flex | Display::InlineFlex)
+        || !inline_axis_is_horizontal(node.style.text.writing_mode)
+        || node.has_layout_containment() { return None; }
+    let baselines = node.layout.rare_geometry.as_ref()?.grid_baselines?;
+    baselines[last as usize].map(|y| node.layout.border_rect.y + y)
+}
+
+/// A vertical flex container's exported first or last baseline in document
+/// x (css-flexbox-1 §8.5, set by its layout); `None` for other boxes.
+pub(crate) fn flex_container_baseline_x(node: &WebCore, last: bool) -> Option<f32> {
+    if !matches!(node.used_display(), Display::Flex | Display::InlineFlex)
+        || inline_axis_is_horizontal(node.style.text.writing_mode)
+        || node.has_layout_containment() { return None; }
+    let baselines = node.layout.rare_geometry.as_ref()?.grid_baselines?;
+    baselines[last as usize].map(|x| node.layout.border_rect.x + x)
+}
+
+/// The physical x of a vertical box's first baseline, from its first line in
+/// block order. CSS Inline 3 §4.1: vertical typographic mode (`mixed` or
+/// `upright` text) aligns central baselines, at the middle of the line box;
+/// sideways text aligns alphabetic ones, `ascent` from the line-over edge
+/// (Chrome: 20px and 40px items in a vertical-rl `align-items: baseline`
+/// row share their centres; in sideways-rl the 20px item sits off-centre).
+pub(crate) fn vertical_first_baseline_x(node: &WebCore) -> Option<f32> {
+    vertical_line_baseline_x(node, true)
+}
+
+/// The x of a vertical box's last line's baseline (its last in-flow
+/// descendant's, through the tree in reverse order).
+pub(crate) fn vertical_last_baseline_x(node: &WebCore) -> Option<f32> {
+    vertical_line_baseline_x(node, false)
+}
+
+fn vertical_line_baseline_x(node: &WebCore, first: bool) -> Option<f32> {
+    // A vertical multicol container's baseline is taken over all its
+    // columns (`vertical::multicol_baseline_x`).
+    if let Some(x) = super::inline_layout::vertical::multicol_baseline_x(node, first) { return x; }
+    // A vertical grid exported its baseline-sharing group's (css-grid-2
+    // §10.10), not its first item's line (WPT css-flexbox
+    // `flex-align-baseline-grid-002`/`-003`; grid's `vertical_baseline_x`
+    // reads it the same way).
+    if let Some(x) = crate::layout::grid::grid_container_baseline_x(node, !first) { return Some(x); }
+    // The last line is the clamped one when a `line-clamp` hides later lines
+    // (`block::last_visible_line`).
+    let line = if first { node.layout.line_cache.first() } else { super::block::last_visible_line(node) };
+    if let (Some(geometry), Some(line)) = (node.layout.inline_flow_geometry(), line)
+        && line.height > 0.0
+    {
+        let physical = geometry.physical_rect(node.layout.content_rect,
+            Rect::new(line.x, line.y, line.width, line.height));
+        return Some(match geometry.writing_mode {
+            WritingMode::SidewaysLR => physical.x + line.ascent,
+            WritingMode::SidewaysRL => physical.right() - line.ascent,
+            _ if node.style.text.text_orientation == TextOrientation::Sideways => physical.right() - line.ascent,
+            _ => physical.x + physical.w / 2.0,
+        });
+    }
+    let in_flow = |child: &&WebCore| !matches!(child.style.box_.position, Position::Absolute | Position::Fixed)
+        && !child.layout.clamp_hidden;
+    if first { node.children.iter().filter(in_flow).find_map(|child| vertical_line_baseline_x(child, true)) }
+    else { node.children.iter().rev().filter(in_flow).find_map(|child| vertical_line_baseline_x(child, false)) }
+}
+
+/// A flex item's baseline offset from its cross-start margin edge in a
+/// vertical container. Box Alignment 3 §9.1: an item without a baseline
+/// parallel to the cross axis synthesizes a central one from its border box
+/// (Chrome: an empty or horizontal 50x30 item centres on a vertical text
+/// item's central baseline; in a vertical-rl column, vertical items centre
+/// on the line and a horizontal one puts its alphabetic baseline there).
+///
+/// The synthesized baseline is the container's dominant one (css-align-3
+/// §9.1, css-inline-3 §4.1): central under `mixed`/`upright`, alphabetic
+/// under sideways text, at the line-under edge of the border box. That edge
+/// is the left one except in sideways-lr (WPT css-flexbox
+/// `baseline-synthesis-002`, `-vert-lr-line-under`).
+fn vertical_flex_baseline_offset(child: &WebCore, container: (WritingMode, TextOrientation), row: bool,
+    cross_from_far_edge: bool, last: bool) -> Option<f32>
+{
+    let (margin, border) = (child.layout.margin_rect, child.layout.border_rect);
+    if row {
+        let (mode, orientation) = container;
+        let alphabetic = matches!(mode, WritingMode::SidewaysRL | WritingMode::SidewaysLR)
+            || orientation == TextOrientation::Sideways;
+        let synthesized = if !alphabetic { border.x + border.w / 2.0 }
+            else if mode == WritingMode::SidewaysLR { border.right() }
+            else { border.x };
+        let x = (if last { vertical_last_baseline_x(child) } else { vertical_first_baseline_x(child) })
+            .unwrap_or(synthesized);
+        // A `last baseline` offset runs from the cross-end margin edge.
+        return Some(if cross_from_far_edge != last { margin.right() - x } else { x - margin.x });
+    }
+    // Column: first-baseline offsets run from the top margin edge, which is
+    // the cross-end edge in an rtl column (the caller marks those items
+    // `baseline_far`); `last baseline` ones from the bottom margin edge, to
+    // a horizontal item's last line or the synthesized central baseline.
+    let central = border.y + border.h / 2.0;
+    let horizontal = inline_axis_is_horizontal(child.style.text.writing_mode);
+    if last {
+        let y = horizontal.then(|| crate::layout::block::find_last_in_flow_baseline(child)).flatten()
+            .unwrap_or(central);
+        return Some(margin.bottom() - y);
+    }
+    Some(horizontal.then(|| first_baseline_offset(child)).flatten().unwrap_or(central - margin.y))
 }
 
 fn outer_cross_size(child: &WebCore, is_row: bool) -> f32 {
@@ -3817,13 +5957,77 @@ fn outer_cross_size(child: &WebCore, is_row: bool) -> f32 {
     }
 }
 
+/// `justify-content` with a writing-mode `start`/`end` (stored as
+/// `flex-start`/`flex-end`) resolved against a reversed main axis, where it
+/// packs at the opposite flex edge (css-align-3 §5.1; Chrome 154:
+/// `row-reverse; justify-content: start` packs at the left).
+fn flex_justify_content(style: &ComputedStyle, reversed: bool) -> JustifyContent {
+    let value = style.layout.justify_content;
+    if !reversed || !crate::css::box_alignment::writing_mode_edge(style,
+        crate::css::box_alignment::AlignmentProperty::JustifyContent) { return value; }
+    match value {
+        JustifyContent::FlexStart => JustifyContent::FlexEnd,
+        JustifyContent::FlexEnd => JustifyContent::FlexStart,
+        other => other,
+    }
+}
+
+/// A container's `align-items` and whether it is a writing-mode edge.
+fn flex_align_items(style: &ComputedStyle) -> (AlignItems, bool) {
+    (style.layout.align_items, crate::css::box_alignment::writing_mode_edge(style,
+        crate::css::box_alignment::AlignmentProperty::AlignItems))
+}
+
+/// CSS Writing Modes §5.1 makes the used direction LTR for upright text
+/// in vertical typographic modes, which sets the flex inline-start edge.
+fn flex_inline_start(style: &ComputedStyle) -> PhysicalSide {
+    let direction = if super::inline_layout::is_all_upright(style) {
+        Direction::LTR
+    } else {
+        style.text.direction
+    };
+    inline_start_side(style.text.writing_mode, direction)
+}
+
+/// css-align-3 §5.1: whether an item's `self-start`/`self-end` (its own
+/// `align-self`, or the container's `align-items` when that is `auto`)
+/// lies on the opposite side of the cross axis from the container's start:
+/// the item's own start side on that axis is the container's end. In a
+/// horizontal-tb column an `rtl` item's self-start is its right edge (WPT
+/// `flexbox-align-self-vert-002`; `layout_abs_children` does the same for
+/// static positions). `cross_horizontal` is the container's cross axis.
+fn self_edge_flips(container: &WebCore, child: &WebCore, cross_start: PhysicalSide, cross_horizontal: bool) -> bool {
+    use crate::css::box_alignment::{is_self_edge, AlignmentProperty};
+    let self_relative = if child.style.layout.align_self == AlignSelf::Auto {
+        is_self_edge(&container.style, AlignmentProperty::AlignItems)
+    } else {
+        is_self_edge(&child.style, AlignmentProperty::AlignSelf)
+    };
+    self_relative && {
+        let wm = child.style.text.writing_mode;
+        let side = if cross_horizontal == inline_axis_is_horizontal(wm) {
+            flex_inline_start(&child.style)
+        } else {
+            block_start_side(wm)
+        };
+        side != cross_start
+    }
+}
+
+/// `parent_align` is the container's `align-items`; `parent_edge` whether
+/// it is a writing-mode `start`/`end`, which `wrap-reverse` does not flip
+/// (css-align-3 §5.1; Chrome 154: `align-items: start` stays at the top).
 fn effective_align_self(
     child: &WebCore,
-    parent_align: AlignItems,
+    (parent_align, parent_edge): (AlignItems, bool),
     wrap_reverse: bool,
 ) -> AlignItems {
     let a = effective_align_self_inner(child, parent_align);
-    if wrap_reverse {
+    let edge = if child.style.layout.align_self == AlignSelf::Auto { parent_edge } else {
+        crate::css::box_alignment::writing_mode_edge(&child.style,
+            crate::css::box_alignment::AlignmentProperty::AlignSelf)
+    };
+    if wrap_reverse && !edge {
         match a {
             AlignItems::FlexStart => AlignItems::FlexEnd,
             AlignItems::FlexEnd => AlignItems::FlexStart,
@@ -3835,7 +6039,7 @@ fn effective_align_self(
 }
 
 fn effective_align_self_inner(child: &WebCore, parent_align: AlignItems) -> AlignItems {
-    match child.style.align_self {
+    match child.style.layout.align_self {
         AlignSelf::Auto => parent_align,
         AlignSelf::Stretch => AlignItems::Stretch,
         AlignSelf::FlexStart => AlignItems::FlexStart,
@@ -3892,63 +6096,185 @@ fn finish_flex(
     node.layout.resolved_content_width = content_w;
 }
 
+/// css-align-3 §abspos-sizing (csswg-drafts#4659): an abspos child of a flex
+/// container centred in its static-position rectangle along its inline axis
+/// has, as available space there, twice the distance from that rectangle's
+/// centre to the nearer containing-block edge (WPT css-position
+/// `position-absolute-center-001/002`).
+pub(crate) struct FlexStaticCentring {
+    static_rect: Rect,
+    main_horizontal: bool,
+    justify_content: JustifyContent,
+    align_items: AlignItems,
+    /// The cross-start edge is the right or bottom one.
+    cross_far: bool,
+}
+
+impl FlexStaticCentring {
+    /// For a flex container whose abspos children take their static
+    /// position from it (the final containing-block pass, `relayout_positioned_descendants_against_final_cb`).
+    pub(crate) fn of(node: &WebCore) -> Option<Self> {
+        if !matches!(node.used_display(), Display::Flex | Display::InlineFlex) { return None; }
+        let logical_row = matches!(node.style.layout.flex_direction, FlexDirection::Row | FlexDirection::RowReverse);
+        Some(Self {
+            static_rect: node.layout.content_rect,
+            main_horizontal: logical_row == inline_axis_is_horizontal(node.style.text.writing_mode),
+            justify_content: flex_justify_content(&node.style, matches!(
+                node.style.layout.flex_direction, FlexDirection::RowReverse | FlexDirection::ColumnReverse)),
+            align_items: flex_align_items(&node.style).0,
+            cross_far: matches!(if logical_row { block_start_side(node.style.text.writing_mode) }
+                else { flex_inline_start(&node.style) },
+                PhysicalSide::Right | PhysicalSide::Bottom),
+        })
+    }
+
+    /// The cross-axis margin-edge static position of an abspos child with
+    /// `align-self: safe center`, as `(axis is horizontal, position)`.
+    /// css-position-3 §3.5.1 resolves the auto insets of a centred box to an
+    /// inset-modified containing block placed symmetrically around the
+    /// static-position rectangle's centre (here the flex content box,
+    /// css-flexbox-1 §4.1), as wide as the containing block allows; the box
+    /// is centred in it, and css-align-3 §4.4 aligns it as `start` instead
+    /// when it overflows that rectangle. `start` is the flex container's
+    /// cross-start edge, the box being aligned as its sole flex item.
+    /// Chrome 157 agrees in horizontal-tb (WPT css-flexbox
+    /// `flex-abspos-align-self-safe-outer-cb-001/002`: `top: 0` in a row,
+    /// `left: 106px` in a column); its vertical-rl results do not follow this
+    /// (tracker row 59).
+    pub(crate) fn safe_cross_position(&self, child: &WebCore, containing_rect: Rect) -> Option<(bool, f32)> {
+        if !matches!(child.style.box_.position, Position::Absolute)
+            || child.style.layout.align_self == AlignSelf::Auto
+            || child.style.layout.align_safety & crate::css::property_defs::SAFETY_ALIGN_SELF == 0
+            || effective_align_self_inner(child, self.align_items) != AlignItems::Center
+        {
+            return None;
+        }
+        let horizontal = !self.main_horizontal;
+        let insets = &child.style.box_;
+        let (static_axis, rect_start, rect_len, cb_start, cb_len, size) = if horizontal {
+            (insets.left.is_auto() && insets.right.is_auto(), self.static_rect.x, self.static_rect.w,
+                containing_rect.x, containing_rect.w, child.layout.margin_rect.w)
+        } else {
+            (insets.top.is_auto() && insets.bottom.is_auto(), self.static_rect.y, self.static_rect.h,
+                containing_rect.y, containing_rect.h, child.layout.margin_rect.h)
+        };
+        if !static_axis { return None; }
+        let centre = rect_start + rect_len / 2.0;
+        let half = (centre - cb_start).min(cb_start + cb_len - centre).max(0.0);
+        let position = if size > 2.0 * half + 0.01 {
+            if self.cross_far { centre + half - size } else { centre - half }
+        } else {
+            centre - size / 2.0
+        };
+        Some((horizontal, position))
+    }
+
+    pub(crate) fn narrowed_containing_block(&self, child: &WebCore, containing_rect: Rect) -> Option<Rect> {
+        if !matches!(child.style.box_.position, Position::Absolute) { return None; }
+        let horizontal = inline_axis_is_horizontal(child.style.text.writing_mode);
+        let (static_axis, size_auto) = if horizontal {
+            (child.style.box_.left.is_auto() && child.style.box_.right.is_auto(), child.style.box_.width.is_auto())
+        } else {
+            (child.style.box_.top.is_auto() && child.style.box_.bottom.is_auto(), child.style.box_.height.is_auto())
+        };
+        let centred = if horizontal == self.main_horizontal {
+            matches!(self.justify_content, JustifyContent::Center | JustifyContent::SpaceAround | JustifyContent::SpaceEvenly)
+        } else {
+            effective_align_self_inner(child, self.align_items) == AlignItems::Center
+        };
+        if !(static_axis && size_auto && centred) { return None; }
+        let (rect_start, rect_len, cb_start, cb_len) = if horizontal {
+            (self.static_rect.x, self.static_rect.w, containing_rect.x, containing_rect.w)
+        } else {
+            (self.static_rect.y, self.static_rect.h, containing_rect.y, containing_rect.h)
+        };
+        let centre = rect_start + rect_len / 2.0;
+        let available = (2.0 * (centre - cb_start).min(cb_start + cb_len - centre)).max(0.0);
+        (available < cb_len - 0.01).then(|| if horizontal {
+            Rect { x: centre - available / 2.0, w: available, ..containing_rect }
+        } else {
+            Rect { y: centre - available / 2.0, h: available, ..containing_rect }
+        })
+    }
+}
+
 fn layout_abs_children(engine: &LayoutEngine, node: &mut WebCore, font_px: f32, root_font_px: f32,
-    positioned_paths: Option<Vec<FlexChildPath>>,
+    positioned_paths: Option<Vec<FlexChildPath>>, auto_gutter: FlexAutoBars,
 ) {
     // CSS spec: containing block for absolutely positioned children is the padding box
     // of the nearest positioned ancestor.
+    // The scrollbar gutters are outside the containing block and the
+    // static-position rectangle (WPT `scrollbar-gutter-abspos-001`).
+    let (gutter_left, gutter_right, flex_hbar) = flex_scrollbar_space(engine, node, auto_gutter);
     let containing_rect = if crate::layout::establishes_positioned_containing_block(node) {
-        node.layout.padding_rect
+        let rect = crate::layout::scrollport_padding_rect(node.layout.padding_rect, gutter_left, gutter_right);
+        Rect { h: (rect.h - flex_hbar).max(0.0), ..rect }
     } else {
         engine.pos_cb.get()
     };
-    let static_rect = node.layout.content_rect;
+    let full_content = node.layout.content_rect;
+    let scroll_rect = Rect::new(full_content.x + gutter_left, full_content.y,
+        (full_content.w - gutter_left - gutter_right).max(0.0), full_content.h);
+    let static_rect = Rect { h: (full_content.h - flex_hbar).max(0.0), ..scroll_rect };
     let logical_row = matches!(
-        node.style.flex_direction,
+        node.style.layout.flex_direction,
         FlexDirection::Row | FlexDirection::RowReverse
     );
-    let main_horizontal = logical_row == inline_axis_is_horizontal(node.style.writing_mode);
+    let main_horizontal = logical_row == inline_axis_is_horizontal(node.style.text.writing_mode);
     let main_start = if logical_row {
-        inline_start_side(node.style.writing_mode, node.style.direction)
+        flex_inline_start(&node.style)
     } else {
-        block_start_side(node.style.writing_mode)
+        block_start_side(node.style.text.writing_mode)
     };
     let cross_start = if logical_row {
-        block_start_side(node.style.writing_mode)
+        block_start_side(node.style.text.writing_mode)
     } else {
-        inline_start_side(node.style.writing_mode, node.style.direction)
+        flex_inline_start(&node.style)
     };
     let main_far = matches!(
-        node.style.flex_direction,
+        node.style.layout.flex_direction,
         FlexDirection::RowReverse | FlexDirection::ColumnReverse
     ) ^ matches!(main_start, PhysicalSide::Right | PhysicalSide::Bottom);
     let cross_far = matches!(cross_start, PhysicalSide::Right | PhysicalSide::Bottom);
-    let justify_content = node.style.justify_content;
+    let justify_content = flex_justify_content(&node.style, matches!(
+        node.style.layout.flex_direction, FlexDirection::RowReverse | FlexDirection::ColumnReverse));
     let safe_justify =
-        node.style.align_safety & crate::css::property_defs::SAFETY_JUSTIFY_CONTENT != 0;
-    let align_items = node.style.align_items;
+        node.style.layout.align_safety & crate::css::property_defs::SAFETY_JUSTIFY_CONTENT != 0;
+    let (align_items, align_items_edge) = flex_align_items(&node.style);
+    let wrap_reverse = node.style.layout.flex_wrap.is_reverse();
+    let sideways_lr = node.style.text.writing_mode == WritingMode::SidewaysLR;
+    // Whether the container's `align-items` is `self-start`/`self-end`.
+    let items_self_relative = node.style.rare().box_alignment.as_ref()
+        .and_then(|values| values[crate::css::box_alignment::AlignmentProperty::AlignItems.index()])
+        .is_some_and(|value| matches!(value.keyword,
+            crate::css::box_alignment::AlignmentKeyword::SelfStart
+            | crate::css::box_alignment::AlignmentKeyword::SelfEnd));
     let abs_paths = positioned_paths
         .unwrap_or_else(|| collect_flex_children_filtered(node, true));
     for path in abs_paths {
         let child = child_mut(node, &path);
         layout_positioned(engine, child, containing_rect, font_px, root_font_px);
+        let centring = FlexStaticCentring { static_rect, main_horizontal, justify_content, align_items, cross_far };
+        if let Some(narrowed) = centring.narrowed_containing_block(child, containing_rect) {
+            layout_positioned(engine, child, narrowed, font_px, root_font_px);
+        }
 
         // Flexbox 4.1: static alignment uses the flex content box, independently
         // of the containing block used to resolve explicit insets.
-        let static_x = child.style.left.is_auto() && child.style.right.is_auto();
-        let static_y = child.style.top.is_auto() && child.style.bottom.is_auto();
-        if (static_x || static_y) && matches!(child.style.position, Position::Absolute) {
+        let static_x = child.style.box_.left.is_auto() && child.style.box_.right.is_auto();
+        let static_y = child.style.box_.top.is_auto() && child.style.box_.bottom.is_auto();
+        if (static_x || static_y) && matches!(child.style.box_.position, Position::Absolute) {
             // Auto margins are zero when computing a flex child's static position.
-            if static_y && child.style.margin_top.is_auto() {
+            if static_y && child.style.spacing.margin_top.is_auto() {
                 child.layout.resolved_margin_top = 0.0;
             }
-            if static_x && child.style.margin_right.is_auto() {
+            if static_x && child.style.spacing.margin_right.is_auto() {
                 child.layout.resolved_margin_right = 0.0;
             }
-            if static_y && child.style.margin_bottom.is_auto() {
+            if static_y && child.style.spacing.margin_bottom.is_auto() {
                 child.layout.resolved_margin_bottom = 0.0;
             }
-            if static_x && child.style.margin_left.is_auto() {
+            if static_x && child.style.spacing.margin_left.is_auto() {
                 child.layout.resolved_margin_left = 0.0;
             }
             let border = child.layout.border_rect;
@@ -3970,9 +6296,21 @@ fn layout_abs_children(engine: &LayoutEngine, node: &mut WebCore, font_px: f32, 
                 )
             };
             let main_alignment = match justify_content {
+                // css-align-3 §4.2: in a vertical main axis `left`/`right` are
+                // the line-left/-right edges when it is the inline axis, and
+                // otherwise behave as `start` (the top), never `flex-start`
+                // (WPT `flex-abspos-staticpos-justify-content-007`, `-vertWM-001`).
                 JustifyContent::Left | JustifyContent::Right if !main_horizontal => {
-                    JustifyContent::FlexStart
+                    // Line-left is the top except in `sideways-lr`.
+                    let to_bottom = logical_row && ((justify_content == JustifyContent::Right)
+                        != sideways_lr);
+                    if to_bottom != main_far { JustifyContent::FlexEnd } else { JustifyContent::FlexStart }
                 }
+                // The box is aligned as the sole item of the container, so
+                // distributed space centres it even when it overflows (WPT
+                // `flex-abspos-staticpos-justify-content-*`: an 8px box in a
+                // 4px container sits at -2px for `space-around`/`-evenly`).
+                JustifyContent::SpaceAround | JustifyContent::SpaceEvenly => JustifyContent::Center,
                 other => other,
             };
             let (main_offset, _) = justify_spacing(
@@ -3982,36 +6320,64 @@ fn layout_abs_children(engine: &LayoutEngine, node: &mut WebCore, font_px: f32, 
                 0.0,
                 main_far,
                 safe_justify,
+                main_far,
             );
             // Overflow safety does not change the static-position rectangle.
             // Explicit safe self-alignment is applied to the positioned box below.
             let cross_alignment = effective_align_self_inner(child, align_items);
-            let cross_offset = match cross_alignment {
-                AlignItems::Center => cross_free / 2.0,
-                AlignItems::FlexEnd => {
-                    if cross_far { 0.0 } else { cross_free }
-                }
-                _ => {
-                    if cross_far { cross_free } else { 0.0 }
-                }
+            // css-flexbox-1 §4.1 (WPT `flex-abspos-staticpos-align-self-*`):
+            // `wrap-reverse` swaps the cross-start and cross-end of the
+            // static-position rectangle for the flex-relative values (`normal`
+            // and `stretch` act as `flex-start`), not for the writing-mode
+            // `start`/`end`; `baseline` falls back to start and `last baseline`
+            // to end without the swap.
+            let edge = if child.style.layout.align_self == AlignSelf::Auto { align_items_edge } else {
+                crate::css::box_alignment::writing_mode_edge(&child.style,
+                    crate::css::box_alignment::AlignmentProperty::AlignSelf)
+            };
+            // `self-start`/`self-end` take the box's own start side of the
+            // cross axis (WPT `flex-abspos-staticpos-align-self-rtl-004`: an
+            // `ltr` box in an `rtl` column container).
+            use crate::css::box_alignment::{AlignmentKeyword, AlignmentProperty};
+            let self_relative = if child.style.layout.align_self == AlignSelf::Auto {
+                items_self_relative
+            } else {
+                child.style.rare().box_alignment.as_ref()
+                    .and_then(|values| values[AlignmentProperty::AlignSelf.index()])
+                    .is_some_and(|value| matches!(value.keyword,
+                        AlignmentKeyword::SelfStart | AlignmentKeyword::SelfEnd))
+            };
+            let self_flip = self_relative && {
+                let wm = child.style.text.writing_mode;
+                let side = if !main_horizontal == inline_axis_is_horizontal(wm) {
+                    flex_inline_start(&child.style)
+                } else {
+                    block_start_side(wm)
+                };
+                side != cross_start
+            };
+            let flip = (wrap_reverse && !edge) != self_flip;
+            let at_cross_end = match cross_alignment {
+                AlignItems::Center => None,
+                AlignItems::Baseline => Some(false),
+                AlignItems::LastBaseline => Some(true),
+                AlignItems::FlexEnd => Some(!flip),
+                _ => Some(flip),
+            };
+            let cross_offset = match at_cross_end {
+                None => cross_free / 2.0,
+                Some(end) => if end != cross_far { cross_free } else { 0.0 },
             };
             let (mut target_x, mut target_y) = if main_horizontal {
                 (static_rect.x + main_offset, static_rect.y + cross_offset)
             } else {
                 (static_rect.x + cross_offset, static_rect.y + main_offset)
             };
-            let safe_self = child.style.align_self != AlignSelf::Auto
-                && child.style.align_safety & crate::css::property_defs::SAFETY_ALIGN_SELF != 0;
-            if safe_self && cross_alignment == AlignItems::Center {
-                let (start, size, child_size) = if main_horizontal {
-                    (containing_rect.y, containing_rect.h, child.layout.margin_rect.h)
-                } else {
-                    (containing_rect.x, containing_rect.w, child.layout.margin_rect.w)
-                };
-                if child_size > size {
-                    let safe_position = start + if cross_far { size - child_size } else { 0.0 };
-                    if main_horizontal { target_y = safe_position; } else { target_x = safe_position; }
-                }
+            // `safe center` against the inset-modified containing block
+            // (`FlexStaticCentring::safe_cross_position`); the final
+            // containing-block pass applies it again once that block is known.
+            if let Some((horizontal, position)) = centring.safe_cross_position(child, containing_rect) {
+                if horizontal { target_x = position; } else { target_y = position; }
             }
             let dx = if static_x { target_x - child.layout.margin_rect.x } else { 0.0 };
             let dy = if static_y { target_y - child.layout.margin_rect.y } else { 0.0 };
@@ -4028,11 +6394,33 @@ fn layout_abs_children(engine: &LayoutEngine, node: &mut WebCore, font_px: f32, 
     crate::layout::update_scroll_extents_from_children(
         engine,
         node,
-        static_rect.x,
-        static_rect.y,
-        static_rect.w,
-        static_rect.h,
+        scroll_rect.x,
+        scroll_rect.y,
+        scroll_rect.w,
+        scroll_rect.h,
     );
+}
+
+/// The left and right vertical-scrollbar gutters and the horizontal bar
+/// height of a flex scroller, in any writing mode (they are physical): an
+/// `overflow-y: scroll` bar or `scrollbar-gutter: stable`, and an
+/// `overflow-x: scroll` bar where the box reserves one
+/// (`WebCore::reserves_horizontal_scrollbar`); and the `auto` bars a
+/// previous pass found shown (`settle_flex_auto_bars`). Items are laid out
+/// beside them (CSS 2.1 §11.1.1).
+fn flex_scrollbar_space(engine: &LayoutEngine, node: &WebCore, auto: FlexAutoBars) -> (f32, f32, f32) {
+    let (left, right) = crate::layout::vertical_scrollbar_gutters(engine, node, auto.vertical);
+    let shown = match node.used_overflow().0 {
+        Overflow::Scroll => true,
+        Overflow::Auto => auto.horizontal,
+        _ => false,
+    };
+    let hbar = if shown && node.reserves_horizontal_scrollbar() && !engine.uses_viewport_scrollbar(node) {
+        node.style.scrollbar_width_px()
+    } else {
+        0.0
+    };
+    (left, right, hbar)
 }
 
 #[cfg(test)]
@@ -4080,7 +6468,7 @@ mod percentage_height_and_svg_tests {
             let island = doc.get_element_by_id("island").unwrap();
             let item = doc.get_element_by_id("item").unwrap();
             let leaf = doc.get_element_by_id("leaf").unwrap();
-            Arc::make_mut(&mut doc.get_box_by_id_mut(island).unwrap().style).display = Display::Flex;
+            Arc::make_mut(&mut doc.get_box_by_id_mut(island).unwrap().style).box_.display = Display::Flex;
             let mut engine = LayoutEngine::new();
             let mut reference_engine = LayoutEngine::new();
             match rejection {
@@ -4090,8 +6478,8 @@ mod percentage_height_and_svg_tests {
                         engine.component_registry.register("widget", Arc::new(|_, _| (30.0, 20.0)), Arc::new(|_, _, _, _, _, _, _| {}));
                     }
                 }
-                "subgrid" => Arc::make_mut(&mut doc.get_box_by_id_mut(leaf).unwrap().style).subgrid_rows = true,
-                "positioned" => Arc::make_mut(&mut doc.get_box_by_id_mut(leaf).unwrap().style).position = Position::Fixed,
+                "subgrid" => Arc::make_mut(&mut doc.get_box_by_id_mut(leaf).unwrap().style).layout.subgrid_rows = true,
+                "positioned" => Arc::make_mut(&mut doc.get_box_by_id_mut(leaf).unwrap().style).box_.position = Position::Fixed,
                 "anonymous" => doc.get_box_by_id_mut(leaf).unwrap().node_id = 0,
                 _ => {}
             }
@@ -4504,14 +6892,14 @@ mod percentage_height_and_svg_tests {
         assert!(empty.is_empty());
         assert_eq!(empty.capacity(), 0, "no positioned items need no result allocation");
         assert_eq!(FLEX_PATH_HEAP_COPIES.with(|count| count.get()), 0);
-        Arc::make_mut(&mut host.children[0].style).position = Position::Absolute;
-        Arc::make_mut(&mut host.children[1].children[1].children[0].style).position = Position::Fixed;
+        Arc::make_mut(&mut host.children[0].style).box_.position = Position::Absolute;
+        Arc::make_mut(&mut host.children[1].children[1].children[0].style).box_.position = Position::Fixed;
         FLEX_PATH_HEAP_COPIES.with(|count| count.set(0));
         let actual = collect_flex_children_filtered(&host, true);
         assert_eq!(FLEX_PATH_HEAP_COPIES.with(|count| count.get()), 1,
             "only the nested positioned item copies a path");
         let reference: Vec<_> = collect_flex_children(&host).into_iter().filter(|path|
-            matches!(child_ref(&host, path).style.position, Position::Absolute | Position::Fixed))
+            matches!(child_ref(&host, path).style.box_.position, Position::Absolute | Position::Fixed))
             .collect();
         assert_eq!(actual.iter().map(FlexChildPath::as_slice).collect::<Vec<_>>(),
             reference.iter().map(FlexChildPath::as_slice).collect::<Vec<_>>());
@@ -4587,7 +6975,7 @@ mod percentage_height_and_svg_tests {
             engine.flex_content_height_memo.insert(&engine, &item, context, 42.0);
         }
         let original = item.style.clone();
-        Arc::make_mut(&mut item.style).width = CssLength::Px(200.0);
+        Arc::make_mut(&mut item.style).box_.width = CssLength::Px(200.0);
         let query = ContentHeightMemo::context(&engine, 320.0, 99.0, 0.0, 16.0, 16.0);
         for (disabled, expected) in [(false, 1), (true, MAX_CONTENT_HEIGHT_CONTEXTS)] {
             CONTENT_HEIGHT_SOURCE_DEDUP_DISABLED.with(|flag| flag.set(disabled));
@@ -4809,7 +7197,7 @@ mod percentage_height_and_svg_tests {
                 let id = crate::dom::query_selector(&doc.root, "#leaf").unwrap().node_id;
                 let leaf = doc.find_webcore_mut(id).unwrap();
                 leaf.children[0].text.push_str(" updated");
-                Arc::make_mut(&mut leaf.style).font_size = CssLength::Px(font);
+                Arc::make_mut(&mut leaf.style).font.font_size = CssLength::Px(font);
                 crate::css::cascade::mark_layout_subtree_dirty(&mut doc.root);
             }
             engine.viewport_h = viewport_height;
@@ -4992,7 +7380,7 @@ mod percentage_height_and_svg_tests {
                 let id = crate::dom::query_selector(&doc.root, "#leaf").unwrap().node_id;
                 let leaf = doc.find_webcore_mut(id).unwrap();
                 leaf.children[0].text.push_str(" updated");
-                Arc::make_mut(&mut leaf.style).font_size = CssLength::Px(font);
+                Arc::make_mut(&mut leaf.style).font.font_size = CssLength::Px(font);
                 crate::css::cascade::mark_layout_subtree_dirty(&mut doc.root);
             }
             engine.viewport_h = height;
@@ -5097,7 +7485,7 @@ mod percentage_height_and_svg_tests {
                 let id = crate::dom::query_selector(&doc.root, "#leaf").unwrap().node_id;
                 let leaf = doc.find_webcore_mut(id).unwrap();
                 leaf.children[0].text.push_str(" updated");
-                Arc::make_mut(&mut leaf.style).font_size = CssLength::Px(font);
+                Arc::make_mut(&mut leaf.style).font.font_size = CssLength::Px(font);
                 crate::css::cascade::mark_layout_subtree_dirty(&mut doc.root);
             }
             engine.viewport_h = height;
@@ -5235,7 +7623,8 @@ mod percentage_height_and_svg_tests {
                 let sizes = measure_row_item_main_sizes(&engine, item, &irb, RowItemSizing {
                     content_w: 320.0, font_px: 16.0, root_font_px: 16.0, child_font: 16.0,
                     intrinsic_basis: None, basis_is_content: true, transferred_main: Some(80.0),
-                    height_constrained_image_width: None,
+                    height_constrained_image_width: None, image_min_suggestion: None, stretched_height: None,
+                    no_auto_minimum: false,
                 });
                 results.push((sizes, CONTENT_MIN_WIDTH_EVALUATIONS.with(|count| count.get()),
                     FLEX_ROW_SIZING_PREWALKS.with(|count| count.get())));
@@ -5271,7 +7660,7 @@ mod percentage_height_and_svg_tests {
                     let id = crate::dom::query_selector(&doc.root, "#leaf").unwrap().node_id;
                     let leaf = doc.find_webcore_mut(id).unwrap();
                     leaf.children[0].text.push_str(" updated");
-                    Arc::make_mut(&mut leaf.style).font_size = CssLength::Px(font);
+                    Arc::make_mut(&mut leaf.style).font.font_size = CssLength::Px(font);
                     crate::css::cascade::mark_layout_subtree_dirty(&mut doc.root);
                 }
                 FLEX_ZERO_MINIMUM_ELISION_DISABLED.with(|disabled| disabled.set(false));
@@ -5394,7 +7783,7 @@ mod percentage_height_and_svg_tests {
                     let id = crate::dom::query_selector(&doc.root, "#leaf").unwrap().node_id;
                     let leaf = doc.find_webcore_mut(id).unwrap();
                     leaf.children[0].children[0].text.push_str(" updated");
-                    Arc::make_mut(&mut leaf.style).font_size = CssLength::Px(font);
+                    Arc::make_mut(&mut leaf.style).font.font_size = CssLength::Px(font);
                     crate::css::cascade::mark_layout_subtree_dirty(&mut doc.root);
                 }
                 FLEX_COLUMN_GRID_PAIR_REUSE_DISABLED.with(|disabled| disabled.set(false));
@@ -5479,7 +7868,7 @@ mod percentage_height_and_svg_tests {
                             let id = crate::dom::query_selector(&doc.root, "#name0").unwrap().node_id;
                             let name = doc.find_webcore_mut(id).unwrap();
                             name.children[0].text.push_str(" updated");
-                            Arc::make_mut(&mut name.style).font_size = CssLength::Px(font);
+                            Arc::make_mut(&mut name.style).font.font_size = CssLength::Px(font);
                             crate::css::cascade::mark_layout_subtree_dirty(&mut doc.root);
                         }
                         engine.viewport_h = height;
@@ -6311,7 +8700,7 @@ mod percentage_height_and_svg_tests {
                 let id = crate::dom::query_selector(&doc.root, "#name").unwrap().node_id;
                 let name = doc.find_webcore_mut(id).unwrap();
                 name.children[0].text.push_str(" updated");
-                Arc::make_mut(&mut name.style).font_size = CssLength::Px(font);
+                Arc::make_mut(&mut name.style).font.font_size = CssLength::Px(font);
                 crate::css::cascade::mark_layout_subtree_dirty(&mut doc.root);
             }
             engine.viewport_h = viewport;
@@ -6447,7 +8836,7 @@ mod percentage_height_and_svg_tests {
         let mut actual = crate::dom::query_selector(&doc.root, "#host").unwrap().clone();
         // Exercise layout's temporary blockification, rather than the parser's
         // already-blockified computed flex-item display.
-        Arc::make_mut(&mut actual.children[0].style).display = Display::Inline;
+        Arc::make_mut(&mut actual.children[0].style).box_.display = Display::Inline;
         let mut reference = actual.clone();
         let original = actual.children[0].style.clone();
         let engine = LayoutEngine::new();
@@ -6460,9 +8849,9 @@ mod percentage_height_and_svg_tests {
         assert_height_context_geometry_parity(&actual, &reference);
         let item = &actual.children[0];
         assert_eq!(item.style.as_ref(), original.as_ref());
-        assert_eq!(item.style.display, Display::Inline);
-        assert!(item.style.margin_left.is_auto() && item.style.margin_top.is_auto()
-            && item.style.margin_bottom.is_auto());
+        assert_eq!(item.style.box_.display, Display::Inline);
+        assert!(item.style.spacing.margin_left.is_auto() && item.style.spacing.margin_top.is_auto()
+            && item.style.spacing.margin_bottom.is_auto());
         assert_eq!(item.layout.content_rect, Rect::new(230.0, 60.0, 80.0, 20.0));
     }
 
@@ -6470,36 +8859,36 @@ mod percentage_height_and_svg_tests {
     fn flex_restoration_restores_changed_fields_without_touching_other_style_or_geometry() {
         let mut item = WebCore::new("div");
         let style = Arc::make_mut(&mut item.style);
-        style.width = CssLength::Percent(60.0);
-        style.height = CssLength::Px(42.0);
-        style.display = Display::Inline;
-        style.margin_top = CssLength::Auto;
-        style.margin_right = CssLength::Px(3.0);
-        style.margin_bottom = CssLength::Percent(5.0);
-        style.margin_left = CssLength::Auto;
+        style.box_.width = CssLength::Percent(60.0);
+        style.box_.height = CssLength::Px(42.0);
+        style.box_.display = Display::Inline;
+        style.spacing.margin_top = CssLength::Auto;
+        style.spacing.margin_right = CssLength::Px(3.0);
+        style.spacing.margin_bottom = CssLength::Percent(5.0);
+        style.spacing.margin_left = CssLength::Auto;
         let original = item.style.clone();
-        let margins = [original.margin_top.clone(), original.margin_right.clone(),
-            original.margin_bottom.clone(), original.margin_left.clone()];
+        let margins = [original.spacing.margin_top.clone(), original.spacing.margin_right.clone(),
+            original.spacing.margin_bottom.clone(), original.spacing.margin_left.clone()];
         let style = Arc::make_mut(&mut item.style);
-        style.width = CssLength::Px(120.0);
-        style.height = CssLength::Px(90.0);
-        style.display = Display::Block;
-        style.margin_top = CssLength::Px(0.0);
-        style.margin_right = CssLength::Px(0.0);
-        style.margin_bottom = CssLength::Px(0.0);
-        style.margin_left = CssLength::Px(0.0);
-        style.color = Color::rgb(0, 128, 0);
+        style.box_.width = CssLength::Px(120.0);
+        style.box_.height = CssLength::Px(90.0);
+        style.box_.display = Display::Block;
+        style.spacing.margin_top = CssLength::Px(0.0);
+        style.spacing.margin_right = CssLength::Px(0.0);
+        style.spacing.margin_bottom = CssLength::Px(0.0);
+        style.spacing.margin_left = CssLength::Px(0.0);
+        style.text.color = Color::rgb(0, 128, 0);
         item.layout.content_rect = Rect::new(10.0, 20.0, 120.0, 90.0);
         let rect = item.layout.content_rect;
         let mut expected = original.as_ref().clone();
-        expected.color = Color::rgb(0, 128, 0);
-        restore_flex_item_style(&mut item, &original.width, &original.height,
-            original.display, Some(&margins));
+        expected.text.color = Color::rgb(0, 128, 0);
+        restore_flex_item_style(&mut item, &original.box_.width, &original.box_.height,
+            original.box_.display, Some(&margins));
         assert_eq!(item.style.as_ref(), &expected);
         assert_eq!(item.layout.content_rect, rect);
         let restored = item.style.clone();
-        restore_flex_item_style(&mut item, &original.width, &original.height,
-            original.display, Some(&margins));
+        restore_flex_item_style(&mut item, &original.box_.width, &original.box_.height,
+            original.box_.display, Some(&margins));
         assert!(Arc::ptr_eq(&restored, &item.style), "a repeated exact restoration is a no-op");
     }
 
@@ -6519,7 +8908,7 @@ mod percentage_height_and_svg_tests {
             <div class=nested><div class=nested><div id=leaf>cold content</div></div></div>\
             </span></div>");
         let mut actual = crate::dom::query_selector(&doc.root, "#host").unwrap().clone();
-        Arc::make_mut(&mut actual.children[0].style).display = Display::Inline;
+        Arc::make_mut(&mut actual.children[0].style).box_.display = Display::Inline;
         let mut reference = actual.clone();
         let original = actual.children[0].style.clone();
         let engine = LayoutEngine::new();
@@ -6546,23 +8935,23 @@ mod percentage_height_and_svg_tests {
     fn flex_style_source_guard_rejects_intervening_writes_and_style_replacement() {
         for replacement in [false, true] {
             let mut item = WebCore::new("div");
-            Arc::make_mut(&mut item.style).display = Display::Inline;
+            Arc::make_mut(&mut item.style).box_.display = Display::Inline;
             let original = item.style.clone();
-            Arc::make_mut(&mut item.style).display = Display::Block;
+            Arc::make_mut(&mut item.style).box_.display = Display::Block;
             let source = FlexStyleSource {
                 original: original.clone(), temporary: Arc::downgrade(&item.style),
             };
             if replacement {
                 item.style = Arc::new(item.style.as_ref().clone());
             }
-            Arc::make_mut(&mut item.style).color = Color::rgb(0, 128, 0);
+            Arc::make_mut(&mut item.style).text.color = Color::rgb(0, 128, 0);
             assert_ne!(source.temporary.as_ptr(), Arc::as_ptr(&item.style),
                 "the weak guard must also catch a write to an otherwise unique style");
             let before = item.layout.content_rect;
-            restore_flex_item_style_from_source(&mut item, &original.width, &original.height,
-                original.display, None, Some(&source));
-            assert_eq!(item.style.display, Display::Inline);
-            assert_eq!(item.style.color, Color::rgb(0, 128, 0));
+            restore_flex_item_style_from_source(&mut item, &original.box_.width, &original.box_.height,
+                original.box_.display, None, Some(&source));
+            assert_eq!(item.style.box_.display, Display::Inline);
+            assert_eq!(item.style.text.color, Color::rgb(0, 128, 0));
             assert_eq!(item.layout.content_rect, before);
             assert!(!Arc::ptr_eq(&original, &item.style));
         }
@@ -6601,7 +8990,8 @@ mod percentage_height_and_svg_tests {
         let result = measure_row_item_main_sizes(engine, item, &irb, RowItemSizing {
             content_w: 180.0, font_px: 16.0, root_font_px: 16.0, child_font: 16.0,
             intrinsic_basis: Some(basis), basis_is_content: false,
-            transferred_main: None, height_constrained_image_width: None,
+            transferred_main: None, height_constrained_image_width: None, image_min_suggestion: None, stretched_height: None,
+            no_auto_minimum: false,
         });
         assert!(!engine.intrinsic_measurement_memo.is_active(), "the item sizing scope must end before layout");
         (result, FLEX_ROW_SIZING_PREWALKS.with(|count| count.get()),
@@ -7027,11 +9417,11 @@ mod percentage_height_and_svg_tests {
             match reason {
                 "progressive" => context.lengths[8] = 200.0_f32.to_bits(),
                 "border" => engine.used_border_widths.set(Some((0, [1.0; 4]))),
-                "absolute" => Arc::make_mut(&mut item.style).position = Position::Absolute,
-                "fixed" => Arc::make_mut(&mut item.style).position = Position::Fixed,
-                "sticky" => Arc::make_mut(&mut item.style).position = Position::Sticky,
-                "hidden" => Arc::make_mut(&mut item.style).content_visibility = ContentVisibility::Hidden,
-                "subgrid" => Arc::make_mut(&mut item.style).subgrid_columns = true,
+                "absolute" => Arc::make_mut(&mut item.style).box_.position = Position::Absolute,
+                "fixed" => Arc::make_mut(&mut item.style).box_.position = Position::Fixed,
+                "sticky" => Arc::make_mut(&mut item.style).box_.position = Position::Sticky,
+                "hidden" => Arc::make_mut(&mut item.style).box_.content_visibility = ContentVisibility::Hidden,
+                "subgrid" => Arc::make_mut(&mut item.style).layout.subgrid_columns = true,
                 "missing" => engine.flex_content_height_memo.0.borrow_mut().as_mut().unwrap().captures.clear(),
                 _ => unreachable!(),
             }
@@ -7168,8 +9558,8 @@ mod percentage_height_and_svg_tests {
             match reason {
                 "root" => item.layout.layout_dirty = true,
                 "descendant" => item.children[0].layout.layout_dirty = true,
-                "capture" => Arc::make_mut(&mut item.children[0].style).position = Position::Absolute,
-                "hidden" => Arc::make_mut(&mut item.children[0].style).display = Display::None,
+                "capture" => Arc::make_mut(&mut item.children[0].style).box_.position = Position::Absolute,
+                "hidden" => Arc::make_mut(&mut item.children[0].style).box_.display = Display::None,
                 "progressive" => {},
                 "border" => engine.used_border_widths.set(Some((0, [1.0; 4]))),
                 _ => unreachable!(),
@@ -7243,7 +9633,7 @@ mod percentage_height_and_svg_tests {
                 "sizing/origin/font/viewport/scale/cutoff input {changed_index} must remain in the key");
         }
         item.has_dirty_layout_descendant = true;
-        Arc::make_mut(&mut item.children[0].style).position = Position::Absolute;
+        Arc::make_mut(&mut item.children[0].style).box_.position = Position::Absolute;
         assert!(engine.flex_content_height_memo.get(&engine, &item, &context).is_none());
         assert!(!engine.flex_content_height_memo.0.borrow().as_ref().unwrap()
             .positioning_independent.contains(&item.node_id), "dirty descendants revoke the pass classification");
@@ -7299,14 +9689,14 @@ mod percentage_height_and_svg_tests {
         measure(&engine, &mut item, 320.0);
         Document::walk_all_mut(&mut item, &mut |node| {
             if node.attributes.get("id").is_some_and(|id| id == "leaf") {
-                Arc::make_mut(&mut node.style).height = CssLength::Px(74.0);
+                Arc::make_mut(&mut node.style).box_.height = CssLength::Px(74.0);
                 node.layout.layout_dirty = true;
             } else { node.has_dirty_layout_descendant = true; }
         });
         engine.reset_layout_call_count();
         assert!((measure(&engine, &mut item, 320.0) - 74.0).abs() < 0.5);
         assert!(engine.layout_call_count() > 0);
-        Arc::make_mut(&mut item.style).min_height = CssLength::Px(100.0);
+        Arc::make_mut(&mut item.style).box_.min_height = CssLength::Px(100.0);
         item.layout.layout_dirty = true;
         engine.reset_layout_call_count();
         assert!((measure(&engine, &mut item, 320.0) - 100.0).abs() < 0.5);
@@ -7500,7 +9890,7 @@ mod percentage_height_and_svg_tests {
             let mut changed = item.clone();
             match input {
                 "tag" => changed.tag = "video".into(),
-                "style" => Arc::make_mut(&mut changed.style).min_height = CssLength::Px(10.0),
+                "style" => Arc::make_mut(&mut changed.style).box_.min_height = CssLength::Px(10.0),
                 "attributes" => { changed.attributes.insert("data-source", "changed"); },
                 "text" => changed.text.push('!'),
                 "value" => changed.value_state = Some("changed".into()),
@@ -7557,7 +9947,7 @@ mod percentage_height_and_svg_tests {
         let ordinary = crate::dom::query_selector(&doc.root, "#ordinary").unwrap().clone();
         let host = crate::dom::query_selector(&doc.root, "#host").unwrap();
         let mut subgrid = crate::dom::query_selector(&doc.root, "#subgrid").unwrap().clone();
-        Arc::make_mut(&mut subgrid.style).subgrid_rows = true;
+        Arc::make_mut(&mut subgrid.style).layout.subgrid_rows = true;
         let mut root = doc.root.clone();
         Document::walk_all_mut(&mut root, &mut |node| {
             if node.node_id == subgrid.node_id { node.style = subgrid.style.clone(); }
@@ -7715,7 +10105,7 @@ mod percentage_height_and_svg_tests {
         measure(&engine, &mut item, 320.0);
         Document::walk_all_mut(&mut item, &mut |node| {
             if node.attributes.get("id").is_some_and(|id| id == "leaf") {
-                std::sync::Arc::make_mut(&mut node.style).height = CssLength::Px(74.0);
+                std::sync::Arc::make_mut(&mut node.style).box_.height = CssLength::Px(74.0);
                 node.layout.layout_dirty = true;
             } else {
                 node.has_dirty_layout_descendant = true;
@@ -7735,7 +10125,7 @@ mod percentage_height_and_svg_tests {
         let engine = LayoutEngine::new();
         let mut explicit = measurement_item("150px");
         assert!((measure(&engine, &mut explicit, 320.0) - 42.0).abs() < 0.5);
-        assert_eq!(explicit.style.height, CssLength::Px(150.0));
+        assert_eq!(explicit.style.box_.height, CssLength::Px(150.0));
         assert!(explicit.layout.layout_dirty, "restored height must invalidate measurement");
         engine.layout_box(&mut explicit, &Constraints::new(320.0, 0.0, 0.0, 16.0, 16.0));
         assert!((explicit.layout.content_rect.h - 150.0).abs() < 0.5);
@@ -7848,5 +10238,54 @@ mod percentage_height_and_svg_tests {
         let svg = rect(&doc, "#svg");
         assert!((svg.w - 10.0).abs() < 0.5 && (svg.h - 5.0).abs() < 0.5);
         assert!((svg.x - icon.x - 22.5).abs() < 0.5);
+    }
+
+    #[test]
+    fn flex_wrapping_counts_fractional_outer_margins_on_both_axes() {
+        for axis in ["row", "row-reverse", "column", "column-reverse"] {
+            let row = axis.starts_with("row");
+            for direction in ["ltr", "rtl"] {
+                for wrap in ["wrap", "wrap-reverse"] {
+                    for margin in [-0.25, 0.0, 0.25, 15.0] {
+                        let margins = if row { format!("0 {margin}px") }
+                            else { format!("{margin}px 0") };
+                        let size = if row { "width:100px" } else { "height:100px" };
+                        let doc = layout(&format!(
+                            "<style>body{{margin:0}}#host{{display:flex;flex-direction:{axis};\
+                             flex-wrap:{wrap};direction:{direction};align-items:start;{size}}}\
+                             .item{{flex:0 0 50px;min-width:0;min-height:0;width:20px;height:20px}}\
+                             #second{{margin:{margins}}}</style>\
+                             <div id=host><div id=first class=item></div><div id=second class=item></div></div>"
+                        ));
+                        let first = rect(&doc, "#first");
+                        let second = rect(&doc, "#second");
+                        let same_line = if row { first.y == second.y } else { first.x == second.x };
+                        assert_eq!(same_line, margin <= 0.0,
+                            "{axis}/{direction}/{wrap}/{margin}: outer sizes determine line membership");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn flex_wrapping_uses_hypothetical_margin_boxes_before_shrinking() {
+        let doc = layout(
+            "<style>body{margin:0}#host{display:flex;flex-wrap:wrap;width:922px}\
+             #hero{flex:1 1 calc(66.66% - 15px);min-width:calc(66.66% - 15px);\
+             max-width:calc(66.66% - 15px);margin-right:30px;height:60px}\
+             .card{flex:1 1 calc(33.33% - 15px);min-width:calc(33.33% - 15px);\
+             margin-right:15px;height:20px}</style>\
+             <div id=host><div id=hero></div><div id=second class=card></div>\
+             <div id=third class=card></div><div id=fourth class=card></div></div>"
+        );
+        let hero = rect(&doc, "#hero");
+        let second = rect(&doc, "#second");
+        let third = rect(&doc, "#third");
+        let fourth = rect(&doc, "#fourth");
+        assert_eq!(second.x, hero.x);
+        assert_eq!(second.y, hero.bottom());
+        assert_eq!(third.y, second.y);
+        assert_eq!(fourth.y, second.y);
     }
 }

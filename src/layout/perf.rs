@@ -190,6 +190,38 @@ pub struct LayoutNodeSpan {
     self_token: Option<SelfSpanToken>,
 }
 
+impl LayoutNodeSpan {
+    pub fn child_span(&self, kind: &'static str, node_id: u32) -> Self {
+        self.child_span_with(kind, node_id, node_span)
+    }
+
+    fn child_span_with(&self, kind: &'static str, node_id: u32,
+        start: impl FnOnce(&'static str, u32) -> Self) -> Self {
+        if self.started.is_none() {
+            return Self { kind, node_id, started: None, self_token: None };
+        }
+        start(kind, node_id)
+    }
+
+    /// Record inclusive elapsed context only for an existing self-profiled span.
+    pub fn record_slow_context(&self, threshold: Duration, kind: &'static str,
+        context: impl FnOnce() -> String) {
+        self.record_slow_context_with(threshold, kind, context, |started| started.elapsed(),
+            |epoch, kind, context, elapsed| {
+                crate::profile::record_resource_for(epoch, kind, context, "slow-context", 0, elapsed);
+            });
+    }
+
+    fn record_slow_context_with(&self, threshold: Duration, kind: &'static str,
+        context: impl FnOnce() -> String, elapsed: impl FnOnce(Instant) -> Duration,
+        record: impl FnOnce(u64, &'static str, &str, Duration)) {
+        let (Some(started), Some(token)) = (self.started, self.self_token) else { return; };
+        let elapsed = elapsed(started);
+        if elapsed < threshold { return; }
+        record(token.epoch, kind, &context(), elapsed);
+    }
+}
+
 pub fn node_span(kind: &'static str, node_id: u32) -> LayoutNodeSpan {
     let started = crate::profile::is_enabled().then(Instant::now);
     let self_token = start_self_span_with(started.is_some() && layout_self_enabled(),
@@ -367,6 +399,12 @@ pub fn record_layout_call() {
     });
 }
 
+/// Record an uncached min-/max-content computation.
+pub fn record_intrinsic_call() {
+    if !is_enabled() { return; }
+    PERF.with(|p| p.borrow_mut().counters.intrinsic_calls += 1);
+}
+
 /// Record a layout_box skip (cache hit).
 pub fn record_layout_skip() {
     if !is_enabled() { return; }
@@ -412,6 +450,89 @@ mod tests {
     use super::*;
 
     fn milliseconds(value: u64) -> Duration { Duration::from_millis(value) }
+
+    #[test]
+    fn layout_span_inactive_child_skips_profiler_and_clock() {
+        let parent = LayoutNodeSpan {
+            kind: "parent", node_id: 1, started: None, self_token: None,
+        };
+        HOT_NODES.with(|hot| SELF_HOT_NODES.with(|self_hot| SELF_SPANS.with(|stack| {
+            let _hot = hot.borrow_mut();
+            let _self_hot = self_hot.borrow_mut();
+            let _stack = stack.borrow_mut();
+            let child = parent.child_span_with("child", 2, |_, _| {
+                panic!("inactive child must not enter node_span or read profiler/environment/clock")
+            });
+            assert!(child.started.is_none() && child.self_token.is_none());
+            assert_eq!((child.kind, child.node_id), ("child", 2));
+            let child = parent.child_span("public-child", 3);
+            let grandchild = child.child_span("grandchild", 4);
+            assert!(grandchild.started.is_none() && grandchild.self_token.is_none());
+            drop(grandchild);
+            drop(child);
+        })));
+    }
+
+    #[test]
+    fn layout_span_active_child_delegates_creation() {
+        let parent = std::mem::ManuallyDrop::new(LayoutNodeSpan {
+            kind: "parent", node_id: 1, started: Some(Instant::now()), self_token: None,
+        });
+        let calls = std::cell::Cell::new(0);
+        let child = parent.child_span_with("child", 2, |kind, node_id| {
+            calls.set(calls.get() + 1);
+            assert_eq!((kind, node_id), ("child", 2));
+            LayoutNodeSpan { kind, node_id, started: None, self_token: None }
+        });
+        assert_eq!(calls.get(), 1);
+        assert_eq!((child.kind, child.node_id), ("child", 2));
+    }
+
+    #[test]
+    fn layout_span_slow_context_requires_started_and_self_token_before_clock() {
+        let token = SelfSpanToken { epoch: 7, id: 1 };
+        for (started, self_token) in [(None, None), (None, Some(token)), (Some(Instant::now()), None)] {
+            // Synthetic guards must not execute Drop against the real span stack.
+            let span = std::mem::ManuallyDrop::new(LayoutNodeSpan {
+                kind: "probe", node_id: 1, started, self_token,
+            });
+            span.record_slow_context_with(Duration::ZERO, "context",
+                || panic!("inactive context must remain lazy"),
+                |_| panic!("missing start/token must not read the clock"),
+                |_, _, _, _| panic!("inactive context must not record"));
+            span.record_slow_context(Duration::ZERO, "context",
+                || panic!("public inactive context must remain lazy"));
+        }
+    }
+
+    #[test]
+    fn layout_span_slow_context_is_lazy_below_threshold_and_preserves_stack() {
+        let mut stack = SelfSpanStack::default();
+        let parent = stack.enter(7).unwrap();
+        let token = stack.enter(7).unwrap();
+        let span = std::mem::ManuallyDrop::new(LayoutNodeSpan {
+            kind: "probe", node_id: 1, started: Some(Instant::now()), self_token: Some(token),
+        });
+        span.record_slow_context_with(milliseconds(10), "context",
+            || panic!("below-threshold context must remain lazy"), |_| milliseconds(9),
+            |_, _, _, _| panic!("below-threshold context must not record"));
+        for elapsed in [milliseconds(10), milliseconds(11)] {
+            let calls = std::cell::Cell::new(0);
+            let records = std::cell::Cell::new(0);
+            span.record_slow_context_with(milliseconds(10), "context", || {
+                calls.set(calls.get() + 1);
+                "bounded-input".to_string()
+            }, |_| elapsed, |epoch, kind, context, duration| {
+                records.set(records.get() + 1);
+                assert_eq!((epoch, kind, context, duration), (7, "context", "bounded-input", elapsed));
+            });
+            assert_eq!((calls.get(), records.get()), (1, 1));
+        }
+        assert_eq!(stack.frames.len(), 2);
+        assert!(stack.frames.iter().all(|frame| frame.children == Duration::ZERO && frame.valid));
+        assert_eq!(stack.finish(token, milliseconds(20)), Some(milliseconds(20)));
+        assert_eq!(stack.finish(parent, milliseconds(30)), Some(milliseconds(10)));
+    }
 
     #[test]
     fn layout_self_probe_nested_siblings_subtract_immediate_children_once() {
