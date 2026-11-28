@@ -1,0 +1,12 @@
+<!DOCTYPE html>
+<title>replay fixture: an Intl constructor before a visual change</title>
+<link rel="match" href="blank-ref.html">
+<style>body { margin: 0 } .box { width: 100px; height: 100px; background: green }</style>
+<body>
+<script>
+  // A backend that declines the script keeps the blank page. The default
+  // backend constructs Intl and adds the green box.
+  var format = new Intl.NumberFormat("en-US");
+  document.body.appendChild(document.createElement("div")).className = "box";
+</script>
+</body>

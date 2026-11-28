@@ -1,0 +1,107 @@
+<!DOCTYPE html>
+<title>replay fixture: windows, navigation and messaging</title>
+<script src="/resources/testharness.js"></script>
+<script src="/resources/testharnessreport.js"></script>
+<script>
+const params = new URLSearchParams(location.search);
+const mode = params.get("mode") || "test";
+
+if (mode === "test") {
+  window.events = [];
+  window.visits = [];
+
+  promise_test(async t => {
+    assert_equals(location.search, "");
+    assert_equals(window.opener, null);
+    const event = await new Promise(resolve => {
+      window.did_reveal = e => { resolve(e); };
+      const popup = window.open("?mode=old");
+      t.add_cleanup(() => popup.close());
+    });
+    assert_equals(event.type, "pagereveal");
+    assert_equals(event.viewTransition, null);
+  }, "window.open, opener, location.replace and pagereveal");
+
+  promise_test(async t => {
+    const data = await new Promise(resolve => {
+      window.addEventListener("message", e => resolve(e), { once: true });
+      window.popup_ready = () => popup.postMessage({ n: 41, list: [1, 2] }, "*");
+      const popup = window.open("?mode=echo");
+      t.add_cleanup(() => popup.close());
+    });
+    assert_equals(data.data.n, 42);
+    assert_array_equals(data.data.list, [1, 2, "echo"]);
+    assert_true(data.data.fromParent);
+    assert_equals(data.origin, "null");
+  }, "postMessage between windows");
+
+  promise_test(async t => {
+    const channel = new BroadcastChannel("fixture");
+    t.add_cleanup(() => channel.close());
+    const message = await new Promise(resolve => {
+      channel.onmessage = e => resolve(e.data);
+      const popup = window.open("?mode=bc");
+      t.add_cleanup(() => popup.close());
+    });
+    assert_equals(message.from, "popup");
+    assert_equals(message.n, 7);
+  }, "BroadcastChannel across windows");
+
+  promise_test(async t => {
+    const log = await new Promise(resolve => {
+      window.hist_done = resolve;
+      const popup = window.open("?mode=hist");
+      t.add_cleanup(() => popup.close());
+    });
+    assert_array_equals(log, ['?mode=hist&step=1|2|{"a":1}', "?mode=hist&step=2|2", "pop:null|?mode=hist"]);
+  }, "history.pushState, replaceState and back");
+
+  promise_test(async t => {
+    await new Promise(resolve => {
+      window.visit = name => { visits.push(name); if (visits.length === 3) resolve(); return visits.length; };
+      const popup = window.open("?mode=nav1");
+      t.add_cleanup(() => popup.close());
+    });
+    assert_array_equals(visits, ["nav1", "nav2", "nav1"]);
+    assert_array_equals(events, ["pageswap:push", "pagehide:false"]);
+  }, "location.assign and history.back load documents into one window");
+
+  test(() => {
+    const popup = window.open("?mode=old");
+    assert_false(popup.closed);
+    popup.close();
+    assert_true(popup.closed);
+  }, "close");
+} else if (mode === "old") {
+  onload = () => requestAnimationFrame(() => requestAnimationFrame(() => { location.replace("?mode=new"); }));
+} else if (mode === "new") {
+  onpagereveal = e => window.opener.did_reveal(e);
+} else if (mode === "echo") {
+  onmessage = e => {
+    opener.postMessage({ n: e.data.n + 1, list: e.data.list.concat(["echo"]), fromParent: e.source === opener }, "*");
+  };
+  onload = () => opener.popup_ready();
+} else if (mode === "bc") {
+  const c = new BroadcastChannel("fixture");
+  c.postMessage({ from: "popup", n: 7 });
+} else if (mode === "hist") {
+  onload = () => {
+    const log = [];
+    history.pushState({ a: 1 }, "", "?mode=hist&step=1");
+    log.push(location.search + "|" + history.length + "|" + JSON.stringify(history.state));
+    history.replaceState({ a: 2 }, "", "?mode=hist&step=2");
+    log.push(location.search + "|" + history.state.a);
+    onpopstate = e => {
+      log.push("pop:" + (e.state === null ? "null" : e.state.a) + "|" + location.search);
+      opener.hist_done(log);
+    };
+    history.back();
+  };
+} else if (mode === "nav1") {
+  addEventListener("pagehide", e => opener.events.push("pagehide:" + e.persisted));
+  onpageswap = e => opener.events.push("pageswap:" + e.activation.navigationType);
+  onload = () => { if (opener.visit("nav1") === 1) location.assign("?mode=nav2"); };
+} else if (mode === "nav2") {
+  onload = () => { opener.visit("nav2"); history.back(); };
+}
+</script>

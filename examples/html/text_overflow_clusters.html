@@ -12,10 +12,29 @@ h1 { font-size: 24px; }
 #first { width: 1.5ch; overflow: hidden; text-overflow: clip '>'; }
 #single { width: 6.5ch; overflow: hidden; text-overflow: ellipsis; }
 .red { color: #b02035; }
+.atomic { width:100px; overflow:hidden; text-overflow:clip '>>>>'; }
+.atom { display:inline-block; width:20px; height:12px; background:#119955; }
+#atom-first .atom, #atom-only .atom:first-child { width:90px; }
+.single-atomic { width:100px; overflow:hidden; text-overflow:ellipsis; }
+#single-first .atom, #single-only .atom:first-child { width:99px; }
+#single-character { width:1.5ch; }
 </style>
 <h1>Text overflow clusters</h1>
 <div class="row"><div id="styled" class="pane"><span>abcde</span><span class="red">fghijklmnop</span></div></div>
 <div class="row"><div id="accent" class="pane">abcde&#x301;fghijklmnop</div></div>
 <div class="row"><div id="first" class="pane">abcdefgh</div></div>
 <div class="row"><div id="single" class="pane">abcdefghijklmnop</div></div>
+<div class="row"><div id="atom-fit" class="pane atomic">ab<span class="atom"></span>abcdefghijklmnop</div></div>
+<div class="row"><div id="atom-crossing" class="pane atomic">abcdefg<span class="atom"></span>abcdefghijklmnop</div></div>
+<div class="row"><div id="atom-first" class="pane atomic"><span class="atom"></span>abcdefghijklmnop</div></div>
+<div class="row"><div id="atom-only" class="pane atomic"><span class="atom"></span><span class="atom"></span></div></div>
+<div class="row"><div id="single-fit" class="pane single-atomic">ab<span class="atom"></span>abcdefghijklmnop</div></div>
+<div class="row"><div id="single-crossing" class="pane single-atomic">abcdefghi<span class="atom"></span>abcdefghijklmnop</div></div>
+<div class="row"><div id="single-first" class="pane single-atomic"><span class="atom"></span>abcdefghijklmnop</div></div>
+<div class="row"><div id="single-only" class="pane single-atomic"><span class="atom"></span><span class="atom"></span></div></div>
+<div class="row"><div id="single-styled" class="pane single-atomic">abcd<span style="color:red;font-size:24px;font-weight:bold">efghijklmnop</span></div></div>
+<div class="row"><div id="single-character" class="pane single-atomic">abcdefgh</div></div>
+<div class="row"><div id="strut-mixed" class="pane single-atomic">abcd<span style="font-size:40px">efghijklmnop</span></div></div>
+<div class="row"><div id="strut-nested" class="pane single-atomic"><span style="font-size:40px">abcdefghijklmnop</span></div></div>
+<div class="row"><div id="strut-atom" class="pane single-atomic">ab<span class="atom" style="height:60px"></span>abcdefghijklmnop</div></div>
 </html>

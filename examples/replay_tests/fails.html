@@ -1,0 +1,9 @@
+<!DOCTYPE html>
+<title>replay fixture: a reftest that fails on purpose</title>
+<link rel="match" href="script-box-ref.html">
+<style>body { margin: 0 } .box { width: 100px; height: 100px; background: red }</style>
+<body>
+<script>
+  document.body.appendChild(document.createElement("div")).className = "box";
+</script>
+</body>

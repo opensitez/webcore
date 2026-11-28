@@ -1,0 +1,32 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Container Style Viewport Axes</title>
+<style>
+body { margin:24px; font:16px/1.5 sans-serif; }
+.panel { container-name:panel; margin-block:16px; padding:12px;
+  width:320px; height:160px; border:1px solid #687778; }
+.horizontal { --inline:10vw; --block:10vh; --mixed:calc(10vw + 5vh); }
+.vertical { writing-mode:vertical-rl;
+  --inline:10vh; --block:10vw; --mixed:calc(10vh + 5vw); }
+.stack { writing-mode:horizontal-tb; width:280px; }
+.probe { writing-mode:horizontal-tb; width:240px; height:36px;
+  margin:4px; padding-inline:8px; color:white; background:#b92b38; }
+@container panel style(--inline = 10vi) { .inline { background:#13775a; } }
+@container panel style(--block = 10vb) { .block { background:#13775a; } }
+@container panel style(--mixed = calc(10svi + 5dvb)) { .mixed { background:#13775a; } }
+</style>
+<h1>Container Style Viewport Axes</h1>
+<div class="panel horizontal">
+ <div class="stack">
+  <div class="probe inline">Horizontal inline</div>
+  <div class="probe block">Horizontal block</div>
+  <div class="probe mixed">Horizontal mixed</div>
+ </div>
+</div>
+<div class="panel vertical">
+ <div class="stack">
+  <div class="probe inline">Vertical inline</div>
+  <div class="probe block">Vertical block</div>
+  <div class="probe mixed">Vertical mixed</div>
+ </div>
+</div>

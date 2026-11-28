@@ -1,0 +1,47 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Multicolumn Rules</title>
+<style>
+body { margin:24px; font:16px/24px sans-serif; color:#28485c; background:white; }
+h1 { font-size:24px; }
+h2 { font-size:18px; margin:16px 0 8px; }
+.columns { width:360px; max-width:100%; column-count:3; column-gap:24px;
+  column-rule:medium solid; border:1px solid #aaa; margin-bottom:16px; }
+.columns > div { height:24px; background:#e4eff4; }
+.columns > .span { column-span:all; height:32px; background:#f6dfcc; }
+.rtl { direction:rtl; }
+.double { column-rule:5px double #a23557; }
+.dashed { column-rule:3px dashed #346f91; }
+.dotted { column-rule:3px dotted #13775a; }
+.inset { column-rule:6px inset #678cac; }
+.outset { column-rule:6px outset #678cac; }
+.overflow { height:48px; column-fill:auto; overflow:auto; }
+.hover:hover { color:#a23557; column-rule-width:9px; }
+</style>
+<h1>Multicolumn Rules</h1>
+<h2>Initial medium width and retained currentColor</h2>
+<section id="solid" class="columns hover">
+ <div>One</div><div>Two</div><div>Three</div>
+ <div>Four</div><div>Five</div><div>Six</div>
+</section>
+<h2>Spanning row and double rules</h2>
+<section id="spanner" class="columns double">
+ <div>One</div><div>Two</div><div>Three</div>
+ <div class="span">Spanning row</div>
+ <div>Four</div><div>Five</div><div>Six</div>
+</section>
+<h2>RTL and dashed rules</h2>
+<section id="rtl" class="columns rtl dashed">
+ <div>One</div><div>Two</div><div>Three</div>
+ <div>Four</div><div>Five</div><div>Six</div>
+</section>
+<h2>Unused columns</h2>
+<section id="unused" class="columns dotted"><div>One</div></section>
+<h2>Overflow columns</h2>
+<section id="overflow" class="columns overflow dotted">
+ <div>One</div><div>Two</div><div>Three</div><div>Four</div>
+ <div>Five</div><div>Six</div><div>Seven</div><div>Eight</div>
+</section>
+<h2>Inset and outset interpretation</h2>
+<section id="inset" class="columns inset"><div>One</div><div>Two</div><div>Three</div></section>
+<section id="outset" class="columns outset"><div>One</div><div>Two</div><div>Three</div></section>

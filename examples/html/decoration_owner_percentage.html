@@ -1,0 +1,41 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Decoration Owner Percentage</title>
+<style>
+body { margin:24px; color:#18343a; background:white; font:16px/1.5 Arial,sans-serif; }
+h1 { font-size:22px; }
+.owner { font-size:20px; line-height:90px; text-decoration:underline 10% #b52b55; text-decoration-skip-ink:none; }
+.large { font-size:60px; }
+.override { text-decoration-thickness:9px; }
+.neutral { vertical-align:baseline; }
+.reference { text-decoration-thickness:2px; }
+.new-origin { text-decoration:underline; text-decoration-thickness:inherit; }
+.barrier { display:inline-block; }
+.flex { display:flex; }
+.grid { display:grid; }
+.mixed { text-decoration-thickness:calc(10% + 1em); }
+.inherited-length { font-size:20px; text-decoration-thickness:1em; }
+.inherited-mixed { font-size:20px; text-decoration-thickness:calc(10% + 1em); }
+.state-owner { font-size:20px; line-height:100px; text-decoration:underline calc(10% + 1em) #b52b55; }
+.state-owner:hover { text-decoration-thickness:calc(20% + 1em); }
+.state-owner:active { text-decoration-thickness:calc(30% + 1em); }
+#generated::before { content:'Before'; font-size:30px; text-decoration:underline calc(10% + 1em); }
+#generated::after { content:'After'; font-size:40px; text-decoration:underline calc(10% + 1em); }
+</style>
+<h1>Decoration Owner Percentage</h1>
+<div class=owner id=owner><span class=large id=large>Owner line</span></div>
+<div class="owner reference" id=reference><span class=large>Owner line</span></div>
+<div class=owner id=override-owner><span class="large override" id=override>Thickness only</span></div>
+<div class=owner id=nested-owner><span style="vertical-align:middle"><span class=large id=nested>Nested line</span></span></div>
+<div style="font-size:20px;text-decoration-thickness:10%" id=inherit-owner><span class="large new-origin" id=inherited>New origin</span></div>
+<div class="owner flex" id=flex-owner><span class=large id=flex-child>Flex line</span></div>
+<div class="owner grid" id=grid-owner><span class=large id=grid-child>Grid line</span></div>
+<div class=owner id=barrier-owner><span class="large barrier" id=barrier>Atomic barrier</span></div>
+<h2>Declaring Length Components</h2>
+<div class="owner flex mixed" id=mixed-flex><span class=large id=mixed-flex-child>Mixed receiving IFC</span></div>
+<div class="owner mixed" id=mixed-inline><span class=large id=mixed-inline-child>Mixed inline owner</span></div>
+<div class=inherited-length id=length-source><span class="large new-origin" id=inherited-length>Inherited absolute em</span></div>
+<div class=inherited-mixed id=mixed-source><span class="large new-origin" id=inherited-mixed>Inherited mixed value</span></div>
+<div style="font-size:20px;text-decoration-thickness:1rem" id=rem-source><span class="large new-origin" id=inherited-rem>Inherited root-relative length</span></div>
+<div class=state-owner id=state-owner><span class=large>State owner</span></div>
+<div id=generated></div>

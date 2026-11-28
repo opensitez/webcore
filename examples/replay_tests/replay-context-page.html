@@ -1,0 +1,30 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Replay context page execution</title>
+<script src="/resources/testharness.js"></script>
+<script src="/resources/testharnessreport.js"></script>
+<body onload="document.body.setAttribute('data-onload', document.readyState)">
+<p id="out"></p>
+<script>
+    function tag(parts, n) { return parts.raw[0] + n; }
+    function calculate() {
+        const answer = 42;
+        return eval('tag`value ${answer}`');
+    }
+    const node = document.getElementById('out');
+    node.expando = calculate();
+    queueMicrotask(() => { node.textContent = node.expando; });
+    let finishLoad;
+    const loaded = new Promise(resolve => { finishLoad = resolve; });
+    window.addEventListener('load', finishLoad, { once: true });
+    promise_test(async () => {
+        const event = await loaded;
+        assert_equals(event.type, 'load');
+        assert_equals(document.body.getAttribute('data-onload'), 'complete');
+        assert_equals(document.querySelector('#out'), node);
+        assert_equals(node.textContent, 'value 42');
+        assert_equals(String.raw`n ${42}`, 'n 42');
+    }, 'classic script, direct eval, tagged templates, DOM identity, microtasks and load');
+</script>
+<script type="module" src="replay-context-page-module.js"></script>
+</body>

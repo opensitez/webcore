@@ -1,4 +1,7 @@
-//! Decode a local WebM without network, playback pacing, or GUI painting.
+//! Decode local media without network, playback pacing, or GUI painting.
+
+#[path = "media_profile/mp4.rs"]
+mod mp4;
 
 use std::io::Read;
 use std::time::{Duration, Instant};
@@ -128,23 +131,34 @@ fn decode(path: &str, chunk_bytes: usize, frame_output: Option<&str>) -> Result<
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut args = std::env::args().skip(1);
-    let path = args.next().ok_or("usage: media_profile FILE [--iterations N] [--chunk-bytes N] [--frame-output PNG]")?;
+    let path = args.next().ok_or("usage: media_profile FILE [--container webm|mp4] [--iterations N] [--chunk-bytes N] [--frame-output PNG] [--max-video-packets N]")?;
     let mut iterations = DEFAULT_ITERATIONS;
     let mut chunk_bytes = DEFAULT_CHUNK_BYTES;
     let mut frame_output = None;
+    let mut container = String::from("webm");
+    let mut max_video_packets = None;
     while let Some(option) = args.next() {
         let value = args.next().ok_or("missing option value")?;
         match option.as_str() {
             "--iterations" => iterations = value.parse()?,
             "--chunk-bytes" => chunk_bytes = value.parse()?,
             "--frame-output" => frame_output = Some(value),
+            "--container" => container = value,
+            "--max-video-packets" => max_video_packets = Some(value.parse::<usize>()?),
             _ => return Err(format!("unknown option: {option}").into()),
         }
     }
     if iterations == 0 || chunk_bytes == 0 { return Err("iterations and chunk size must be positive".into()); }
-    let runs = (0..iterations).map(|index| decode(&path, chunk_bytes,
-        (index + 1 == iterations).then_some(frame_output.as_deref()).flatten()))
+    if !matches!(container.as_str(), "webm" | "mp4") { return Err("container must be webm or mp4".into()); }
+    if max_video_packets == Some(0) || (max_video_packets.is_some() && container != "mp4") {
+        return Err("max-video-packets must be positive and requires --container mp4".into());
+    }
+    let runs = (0..iterations).map(|index| {
+        let output = (index + 1 == iterations).then_some(frame_output.as_deref()).flatten();
+        if container == "mp4" { mp4::decode(&path, chunk_bytes, output, max_video_packets) }
+        else { decode(&path, chunk_bytes, output) }
+    })
         .collect::<Result<Vec<_>, _>>()?;
-    println!("{}", serde_json::to_string_pretty(&serde_json::json!({"file": path, "runs": runs}))?);
+    println!("{}", serde_json::to_string_pretty(&serde_json::json!({"file": path, "container": container, "runs": runs}))?);
     Ok(())
 }

@@ -1,0 +1,36 @@
+<!doctype html><meta charset="utf-8">
+<script src="/resources/testharness.js"></script>
+<div id="host"></div>
+<script>
+test(() => {
+    const host = document.getElementById("host");
+    const root = host.attachShadow({mode: "closed"});
+    const child = document.createElement("span");
+    const first = document.createElement("i");
+    assert_equals(root.appendChild(child), child);
+    assert_equals(root.insertBefore(first, child), first);
+    assert_equals(root.firstChild, first);
+    assert_equals(child.parentNode, root);
+
+    assert_throws_dom("HierarchyRequestError", () => root.appendChild(host));
+    assert_throws_dom("HierarchyRequestError", () => root.insertBefore(host, child));
+    assert_throws_dom("HierarchyRequestError", () => child.appendChild(host));
+    assert_throws_dom("HierarchyRequestError", () => root.appendChild(root));
+    assert_equals(host.parentNode, document.body);
+    assert_equals(root.firstChild, first);
+    assert_equals(child.parentNode, root);
+}, "valid shadow edits preserve identity and cycles throw before mutation");
+
+test(() => {
+    const host = document.createElement("div");
+    const root = host.attachShadow({mode: "open"});
+    const owner = document.implementation.createHTMLDocument("other");
+    const child = owner.createElement("span");
+    owner.body.appendChild(child);
+    assert_equals(child.ownerDocument, owner);
+    assert_throws_dom("NotFoundError", () => root.insertBefore(child, host));
+    assert_equals(child.parentNode, owner.body);
+    assert_equals(child.ownerDocument, owner);
+    assert_equals(root.firstChild, null);
+}, "an invalid reference does not adopt a child from another document");
+</script>

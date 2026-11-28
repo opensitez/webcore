@@ -1,0 +1,85 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Independent Whitespace Modes</title>
+<style>
+  * { box-sizing: border-box }
+  body { margin: 24px; color: #202829; background: #fff; font: 15px/1.5 sans-serif }
+  h1 { font-size: 26px; margin: 0 0 20px }
+  h2 { font-size: 19px; margin: 28px 0 12px }
+  .comparison { overflow-x: auto; max-width: 760px }
+  table { border-collapse: collapse; width: 760px; table-layout: fixed }
+  th, td { text-align: left; vertical-align: top; border-bottom: 1px solid #cbd3d0; padding: 12px 8px }
+  th { background: #eaf3ee; font-weight: 600 }
+  th:first-child { width: 26% }
+  .sample { width: 130px; max-width: 100%; font: 16px/24px monospace; border-left: 2px solid #37865e; background: #f0f6f2 }
+  .reference { margin-top: 8px; border-left-color: #566eb0; background: #f0f2f8 }
+  .collapse { white-space-collapse: collapse }
+  .preserve { white-space-collapse: preserve }
+  .breaks { white-space-collapse: preserve-breaks }
+  .preserve-spaces { white-space-collapse: preserve-spaces }
+  .spaces { white-space-collapse: break-spaces }
+  .wrap { text-wrap-mode: wrap }
+  .nowrap { text-wrap-mode: nowrap }
+  .separation { max-width: 760px; border-top: 1px solid #cbd3d0; padding: 12px 0 }
+  .separation .sample { width: 230px; margin-top: 8px }
+  @media (max-width: 520px) { body { margin: 12px } }
+</style>
+<h1>Independent Whitespace Modes</h1>
+<div class="comparison">
+<table>
+<thead><tr><th>Collapse</th><th>Wrap</th><th>Nowrap</th></tr></thead>
+<tbody>
+<tr><th>collapse</th><td><div id="collapse-wrap" class="sample collapse wrap">aa   bb cc
+dd ee ff   </div><div id="normal-reference" class="sample reference" style="white-space:normal">aa   bb cc
+dd ee ff   </div></td><td><div id="collapse-nowrap" class="sample collapse nowrap">aa   bb cc
+dd ee ff   </div><div id="nowrap-reference" class="sample reference" style="white-space:nowrap">aa   bb cc
+dd ee ff   </div></td></tr>
+<tr><th>preserve</th><td><div id="preserve-wrap" class="sample preserve wrap">aa   bb cc
+dd ee ff   </div><div id="pre-wrap-reference" class="sample reference" style="white-space:pre-wrap">aa   bb cc
+dd ee ff   </div></td><td><div id="preserve-nowrap" class="sample preserve nowrap">aa   bb cc
+dd ee ff   </div><div id="pre-reference" class="sample reference" style="white-space:pre">aa   bb cc
+dd ee ff   </div></td></tr>
+<tr><th>preserve-breaks</th><td><div id="preserve-breaks-wrap" class="sample breaks wrap">aa   bb cc
+dd ee ff   </div><div id="pre-line-reference" class="sample reference" style="white-space:pre-line">aa   bb cc
+dd ee ff   </div></td><td><div id="preserve-breaks-nowrap" class="sample breaks nowrap">aa   bb cc
+dd ee ff   </div><div id="preserve-breaks-nowrap-reference" class="sample reference" style="white-space:preserve-breaks nowrap">aa   bb cc
+dd ee ff   </div></td></tr>
+<tr><th>preserve-spaces</th><td><div id="preserve-spaces-wrap" class="sample preserve-spaces wrap">aa  	bb cc
+dd ee ff   </div><div id="preserve-spaces-wrap-reference" class="sample reference" style="white-space:pre-wrap">aa   bb cc dd ee ff   </div></td><td><div id="preserve-spaces-nowrap" class="sample preserve-spaces nowrap">aa  	bb cc
+dd ee ff   </div><div id="preserve-spaces-nowrap-reference" class="sample reference" style="white-space:pre">aa   bb cc dd ee ff   </div></td></tr>
+<tr><th>break-spaces</th><td><div id="break-spaces-wrap" class="sample spaces wrap">aa   bb cc
+dd ee ff   </div><div id="break-spaces-reference" class="sample reference" style="white-space:break-spaces">aa   bb cc
+dd ee ff   </div></td><td><div id="break-spaces-nowrap" class="sample spaces nowrap">aa   bb cc
+dd ee ff   </div><div id="break-spaces-nowrap-reference" class="sample reference" style="white-space:break-spaces nowrap">aa   bb cc
+dd ee ff   </div></td></tr>
+</tbody>
+</table>
+</div>
+<h2>Wrap Style Separation</h2>
+<section class="separation">balance + white-space: pre
+<div id="balance-then-pre" class="sample" style="text-wrap:balance;white-space:pre">aaaaaa aaaaaa aa aaaaaa aa</div></section>
+<section class="separation">white-space: pre + balance
+<div id="pre-then-balance" class="sample" style="white-space:pre;text-wrap:balance">aaaaaa aaaaaa aa aaaaaa aa</div></section>
+<section class="separation">nowrap balance
+<div id="nowrap-balance" class="sample" style="white-space-collapse:preserve-breaks;text-wrap:nowrap balance">aaaaaa aaaaaa aa
+aaaaaa aa</div></section>
+<section class="separation">stable + break-spaces
+<div id="stable-break-spaces" class="sample" style="text-wrap-style:stable;white-space:break-spaces">aaaaaa   aaaaaa aa   </div></section>
+<section class="separation">pretty + nowrap reset
+<div id="pretty-then-nowrap" class="sample" style="white-space:pre-wrap;text-wrap:pretty;text-wrap:nowrap">aaaaaa   aaaaaa aa   </div></section>
+<section class="separation">Wrapping parent with a nonwrapping inline
+<div id="nested-nowrap" class="sample"><span id="nested-nowrap-run" style="white-space-collapse:preserve-breaks;text-wrap-mode:nowrap">aa-bb-cc-dd-ee-ff-gg-hh-ii-jj-kk-ll</span></div>
+<div id="nested-nowrap-reference" class="sample reference"><span style="white-space:nowrap">aa-bb-cc-dd-ee-ff-gg-hh-ii-jj-kk-ll</span></div></section>
+<h2>Carriage Return Space Equivalence</h2>
+<section class="separation">pre
+<div id="cr-pre" class="sample" style="white-space:pre">aa  &#13;bb cc</div>
+<div id="cr-pre-reference" class="sample reference" style="white-space:pre">aa   bb cc</div></section>
+<section class="separation">pre-line
+<div id="cr-pre-line" class="sample" style="white-space:pre-line">aa  &#13;bb cc</div>
+<div id="cr-pre-line-reference" class="sample reference" style="white-space:pre-line">aa   bb cc</div></section>
+<section class="separation">preserve-spaces
+<div id="cr-preserve-spaces" class="sample" style="white-space:preserve-spaces">aa  &#13;bb cc</div>
+<div id="cr-preserve-spaces-reference" class="sample reference" style="white-space:pre-wrap">aa   bb cc</div></section>
+</html>

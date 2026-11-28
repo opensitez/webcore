@@ -1,0 +1,50 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>Font decoration thickness</title>
+  <style>
+    @font-face {
+      font-family: "Decoration Vera";
+      src: url("../../src/tests/fixtures/fonts/VeraMono.ttf") format("truetype");
+      font-weight: 400;
+      font-style: normal;
+    }
+    body { margin:24px; color:#18343a; background:white; font:16px/24px Arial,sans-serif; }
+    h1 { font-size:26px; line-height:34px; }
+    h2 { margin:24px 0 8px; font-size:18px; }
+    .sample { margin:0; font:32px/64px "Decoration Vera",monospace;
+      text-decoration:underline from-font #c44262; text-decoration-skip-ink:none; }
+    #subpixel { font-size:12px; line-height:32px; }
+    #nested span { font-size:48px; text-decoration-thickness:11px; }
+    #flex { display:flex; }
+    #flex span { font-size:20px; text-decoration-thickness:9px; }
+    #all-lines { text-decoration:underline overline line-through from-font #197c64; }
+    .controls { display:flex; flex-wrap:wrap; gap:16px; align-items:start; }
+    input,textarea,button { box-sizing:border-box; max-width:100%; width:250px; height:70px;
+      border:1px solid #83969c; background:white; color:#18343a; padding:8px;
+      font:24px/38px "Decoration Vera",monospace;
+      text-decoration:underline from-font #c44262; text-decoration-skip-ink:none; }
+    #late-face { font-family:monospace; }
+  </style>
+</head>
+<body>
+  <h1>Font decoration thickness</h1>
+  <h2>First available face</h2>
+  <p class="sample" id="ordinary">Ordinary underline</p>
+  <p class="sample" id="subpixel">Subpixel font metric at DPR 1 and 2</p>
+  <h2>Decorating owner</h2>
+  <p class="sample" id="nested">Owner <span id="large-child">larger child</span></p>
+  <div class="sample" id="flex"><span id="small-child">Smaller flex child</span></div>
+  <p class="sample" id="all-lines">Three originating lines</p>
+  <h2>Controls</h2>
+  <div class="controls">
+    <input id="input" value="Input underline" aria-label="Input underline">
+    <textarea id="textarea" aria-label="Textarea underline">Textarea</textarea>
+    <button id="button">Button</button>
+  </div>
+  <h2>Family change target</h2>
+  <p class="sample" id="late-face">Switch this owner to Decoration Vera</p>
+</body>
+</html>

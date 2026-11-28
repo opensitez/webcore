@@ -1,0 +1,35 @@
+<!doctype html>
+<title>Replay EventWatcher records CSS animation events</title>
+<script src="/resources/testharness.js"></script>
+<script src="/resources/testharnessreport.js"></script>
+<style>
+  @keyframes watched { from { opacity: 0; } to { opacity: 1; } }
+</style>
+<body>
+<script>
+  promise_test(async t => {
+    const target = document.createElement("div");
+    target.style.animation = "watched 100s 2 paused";
+    document.body.appendChild(target);
+    t.add_cleanup(() => target.remove());
+
+    const watcher = new EventWatcher(t, target, [
+      "animationstart", "animationiteration", "animationend"
+    ]);
+    const animation = target.getAnimations()[0];
+    const start = await watcher.wait_for("animationstart");
+    assert_equals(start.target, target);
+
+    const pending = watcher.wait_for(
+      ["animationiteration", "animationend"], {record: "all"}
+    );
+    animation.currentTime = 100000;
+    requestAnimationFrame(() => animation.finish());
+    const events = await pending;
+    assert_array_equals(events.map(event => event.type), [
+      "animationiteration", "animationend"
+    ]);
+    assert_equals(events[0].elapsedTime, 100);
+    assert_equals(events[1].elapsedTime, 200);
+  }, "Wait successively for individual and recorded CSS animation events");
+</script>

@@ -2,6 +2,268 @@
 
 ## Quick Start
 
+### Inline Multicolumn Fragmentation
+
+`examples/html/multicol_inline.html` exercises measured BR lines, nested inline
+fragments and atoms, RTL column progression, constrained overflow, mixed font
+metrics, positioned markers and empty/trailing breaks. Open it in a visible
+paired browser with `--cached --chrome`, then compare the same viewport:
+
+```sh
+python3 examples/debugclient.py compare 9890 --selector '#basic,#nested,#rtl,#overflow,#metrics,#positioned,#breaks' --sync-viewport --include-snapshots --out /tmp/inline-columns.json
+```
+
+Replace 9890 with the window's debug port. Check presented screenshots as well:
+computed rectangles alone do not establish rule paint, clipping or text parity.
+Repeat at narrow width and test text clicks in the second and overflow columns.
+Logical line order remains unchanged even when physical columns run RTL.
+
+`examples/html/multicol_inline_languages.html` retains the no-JavaScript
+Wikipedia language-list structure: inline-block items inside a centered
+`column-width` container. At a viewport wider than its 1040px owner, inspect
+`#langs` and its items. Distinct item X positions are not a column count, because
+centered inline items of different widths have different starting positions.
+After changing fixture with `navigate`, send `chrome-sync` before comparing.
+
+2026-10-20 status: 26 planner/inline integration tests, 50 hit-test tests,
+755 CSS tests, 357 display-list tests and 222 advanced-layout tests pass,
+including the language-list integration regression. Release Browser/Demo builds
+pass. Visible comparisons at 1000px/360px match all seven multicol owner boxes;
+presented screenshots confirm line/rule/marker placement. BR font-box rectangles
+and native scrollbar policy differ. The language owner matches at 1366px/360px,
+but fallback-script widths cause descendant differences and narrow wrapping.
+This is not a completed Chrome-parity claim. Reports are documented in cssgaps.md.
+
+### Line Breaking, RTL Tabs And Atomic Overflow
+
+Open `examples/html/text_break_grammar.html` in a visible paired window. Compare
+`.sample`, then explicitly read `hyphens,word-break,overflow-wrap,word-wrap`
+with `css`; the legacy word-wrap alias must return the overflow-wrap value.
+All samples should have matching line geometry; the feature-query sample is
+green. Invalid later declarations must not remove the earlier valid keywords.
+The initial/noninitial query samples beneath them should also be green in
+Webcore. Their boolean conditions test all three retained keyword properties
+and the word-wrap alias. The comparison Chrome currently leaves both samples
+red: verify these against css-conditional-5 initial-value semantics and native
+computed readback, not against Chrome's unsupported ordinary-property queries.
+The streaming regression changes the named container's keywords after an
+initial frame, verifies reset-to-initial query results, then restores them.
+
+The eight `rtl-*` rows in `examples/html/tab_stops.html` expose before/after spans
+for numeric, length and zero intervals, Latin neighbors, mixed scripts and
+normal/nowrap collapsed-tab controls.
+Use `lines` on the row, not only its spans: `char_x` is indexed by UTF-8 byte
+offset relative to `text_start`, and `visual` identifies embedding levels and
+run bounds. Shared bidi boundaries can have two affinities; merged same-level
+runs need not correspond one-to-one with spans. Compare presented glyphs and
+before/after rectangles as well as the resolved caret span across each tab.
+
+The 2026-10-21 final visible run matches all 43 inspected elements at 1000px
+and 360px. The font-backed paint matrix also checks glyph origins and measured
+extents, because the earlier matching CSSOM boxes hid escaped Hebrew glyphs.
+Preserved TABs must not appear as shaped Text paint commands: the painter skips
+them and uses retained visual-run/caret advances for the neighboring glyphs.
+Presented captures confirm the corrected glyph containment; this is not full
+pixel parity or vertical/bidi conformance.
+
+For marker baselines, inspect `#strut-mixed,#strut-nested,#strut-atom` in
+`text_overflow_clusters.html`. The line's `ascent`/`descent` include the tall
+inline items; `strut` holds the block's own used `ascent` and `height`. The
+marker's document-space origin uses `line.y + line.ascent - strut.ascent` and
+`strut.height`, not the line's aggregate height. Recorded commands subtract the
+active scroll offset. `strut:null` denotes an unmeasured seed;
+zero-height metrics are still present. Native and embedded debug paths expose
+the same retained strut data. The streaming regression changes the root font
+while a tall inline keeps line height/ascent unchanged, checking warm/cold paint.
+The verified 2026-10-21 run matches all six strut-case elements and all 19
+single-value elements at wide/narrow widths. Captures used matching 868px
+content heights and a 147px scroll offset; the native presented capture also
+includes browser chrome above the page. See cssgaps.md for reports and remaining
+conformance work.
+
+The four `atom-*` rows in `examples/html/text_overflow_clusters.html` exercise
+fitting, boundary-crossing, first-item and atom-only content. Two-edge/custom
+text-overflow is not supported by every comparison browser: inspect `@supports`
+and computed values before treating a Chrome difference as a native failure.
+Use `paint-dump` plus presented screenshots to verify that hidden atoms emit no
+fill, the first atom is clipped and marker-only lines retain their marker.
+The six `single-*` atomic/character rows use ordinary ellipsis. Compare
+`#single,.single-atomic`: all 13 elements match at 1000px and 360px in the
+2026-10-21 visible run. Presented screenshots are still necessary: an earlier
+matching-box run exposed incorrect first-atom clipping. Keep the first item's
+advance and place the marker after it, clipping the marker itself if needed.
+The narrow first-character row checks the same rule. A styled trailing run
+must not change the block-styled marker's font/color. Paint commands may carry
+text and marker separately; do not require concatenation to prove truncation.
+The current scoped tests do not establish full bidi/vertical, relative-position,
+multicol or transformed-effect clipping conformance. See cssgaps.md for reports,
+captures and the remaining baseline/metric limitations.
+
+### Bidi Overflow Visibility
+
+`examples/html/text_overflow_bidi.html` covers the CSS Overflow bidi examples,
+mixed runs, Arabic joining, styled graphemes, very narrow first items and
+physical marker edges. Open a visible cached GUI/Chrome pair and compare
+`.case` with `--sync-viewport`. Inspect presented pixels as well as rectangles:
+overflow affects paint, not layout or pointer dispatch.
+
+`paint-dump` exposes `text_visibility` on `push-glyph-paint` in both native and
+embedded inspection. `null` leaves the enclosing visibility policy unchanged;
+an empty array hides every glyph. Entries contain UTF-8 `start`/`end` offsets
+relative to the original Text command and `allow_partial_cluster`. The latter
+permits the first-item clipping exception to retain its complete shaped glyph
+under the container clip. A normal range only admits fully contained shaped
+clusters. Commands retain their original text and origin so Arabic joining and
+ligatures do not change when the visible range changes. Merely finding a
+character in a Text command does not prove that it is painted.
+
+Read `lines` for `visual` runs and byte-indexed `char_x`, then read both ordinary
+and `retained:true` paint dumps. For an inner-scroll check, send
+`{"cmd":"scroll-request","selector":"#plain-left","left":13,"behavior":"instant"}`
+and mirror that offset in Chrome with `chrome-eval`. The fixture has no script
+that initializes scrolling. Compare the start, an intermediate offset, the end
+and the return to the start; a matching fresh dump alone cannot prove retained
+pixels updated. Chrome may reject two-value text-overflow: check computed
+support before treating those rows as parity tests. Relative-positioned,
+vertical and multicol overflow remain separate implementation gaps.
+
+2026-10-21 verification: all 28 inspected elements match at 1000px/360px; the
+four inspected elements in the scrolled section and all 19 baseline-fixture
+elements also match. Presented captures show a single-value scrolling paint
+difference: Webcore keeps the permitted stable container-edge marker, while
+Chrome retains fewer trailing digits. Native end-of-scroll removes that marker.
+This is not full pixel parity. The source-visibility replay tests cover real
+Arabic joining, cache reuse, empty/nested masks, DPR 1/2, transforms, effects,
+decorations and replacement-text byte mapping. The BrowserView regression
+checks changed masks, no relayout and restored pixels after scrolling back.
+
+### Independent Whitespace Modes
+
+`examples/html/text_wrap_balance_floats.html` is the float-aware balancing
+regression fixture. Inspect `lines` on `#left-auto,#left-balance` and the right
+float/RTL pairs, then compare `.sample` with a synchronized Chrome viewport.
+The initial 2026-10-21 native run incorrectly had three balanced lines versus
+two auto lines. The retained planner now keeps two with 9/19 text bytes for
+left/right/RTL floats. Compare
+`#left-auto,#left-balance,#right-auto,#right-balance,#rtl-auto,#rtl-balance`:
+all 12 target elements match Chrome's computed properties/rectangles at 1000px
+and 360px. Inspect presented pixels too; this is not a general paint-parity test.
+The forced-break groups at the bottom separately track fixed
+grouping behavior: `lines` on `#groups` now reports 6/9/13 text bytes instead of
+13/2/13. `#atomic-groups` has eight 60px atoms before BR and six after it, with
+expected used widths 240/240 then 180/180px. Current Chrome leaves the second
+group at 300/60px. Use independently balanced groups as the regression oracle:
+Text 4 requires separate groups but leaves the exact algorithm UA-defined.
+The former propagated 60px Y difference from the three float pairs is gone. The demo
+launcher includes this fixture under Layout.
+
+Line trials use source-indexed immutable items, prepared float shapes and private,
+width-keyed atomic geometry. Accepted decisions publish once through the normal
+line path. The controller tests also cover clamp-first prefixes, physical versus
+trial widths, failed speculation retaining earlier work, live-width restoration,
+component constraints/baselines and retiring rejected geometry. Shadow/projected
+subtrees and deep private trees remain outside speculative admission and use
+ordinary owner preparation with the same line step. Taller-than-strut band
+fixed-point behavior and safe retained whole/tail decision reuse remain audited
+gaps; do not enable the old direct-return reuse guards as a shortcut.
+
+`examples/html/whitespace_modes.html` compares the ten supported combinations
+of `white-space-collapse` and `text-wrap-mode` against shorthand references.
+Open it in a visible cached GUI/Chrome pair and compare `.sample` with
+`--sync-viewport`. At narrow widths the comparison table has its own horizontal
+overflow; the document itself should not gain that table's scroll range.
+
+Read `white-space,white-space-collapse,text-wrap,text-wrap-mode,text-wrap-style`
+through `css` on each sample. `white-space:pre;text-wrap:balance` retains
+preserved spaces/breaks but enables wrapping; reversing those declarations
+sets nowrap while retaining balance style. `text-wrap:nowrap` resets wrap style
+to auto, without changing collapse. `white-space:initial` does not reset the
+independent wrap style. Nonlegacy pairs serialize as `preserve-breaks nowrap`
+and `break-spaces nowrap`, not as a lossy legacy keyword.
+
+Use `lines` on `#nested-nowrap` and inspect the presented text: hyphens inside
+the nonwrapping span must not create soft line breaks in its wrapping parent.
+The tokenizer regression additionally covers soft hyphens, CJK boundaries,
+tabs, forced breaks and emergency-wrap suppression. The streamed tests change
+parent/child axes and keep their distinct local inheritance ownership.
+Typed state participates in retained geometry keys and layout invalidation;
+new CSS must not leave the prior wrapping policy cached. Trim, discard,
+and avoid-short-last-line remain unsupported and must not be
+advertised by feature queries. Broader balance/pretty/stable line-choice
+conformance is separate from this state-model verification.
+
+`preserve-spaces` retains sequences but converts tabs, LF and CR to ordinary
+spaces. Compare its wrap/nowrap samples against the adjacent literal-space
+references, not Chrome's unsupported-keyword fallback. Check support explicitly
+with `CSS.supports('white-space-collapse','preserve-spaces')` through
+`chrome-eval`; Chrome in the 2026-10-21 run reports false. `preserves_tabs()` is
+separate from space preservation. The `cr-*` rows compare character-reference
+CR against literal spaces, including pre and pre-line.
+
+Use `setstyle` to change `#preserve-spaces-wrap` to normal and back, inspect
+`lines`, then wait for matching `page_reuse` publication stamps before presented
+captures. In the 2026-10-21 run the restored page pixels exactly matched the
+initial page crop (excluding the animated browser chrome). This checks live
+invalidation and restoration, not only cold-layout geometry.
+
+`examples/html/text_overflow_bidi.html` includes `first-space-*`, `first-tab-*`
+and `first-nbsp-*` narrow rows. Inspect both retained `lines` coordinates and
+glyph visibility in `paint-dump`: preserved whitespace owns the first-item
+clipping exception; collapsed source whitespace does not. Rectangle comparison
+alone cannot establish correct glyph origins or marker placement.
+
+2026-10-21 verification: debug and release comparisons match all 25 inspected
+elements at 1000px/360px, with all five property values matching on 23 samples.
+Check `page_reuse` current/published stamps after resizing before capturing
+presented pixels. An early debug capture showed stale-looking unwrapped ink;
+subsequent settled cold-navigation/resize cycles and release captures were
+correct, without reproducing a persistent cache failure. Do not treat a fresh
+offscreen screenshot or matching rectangles alone as proof of presented paint.
+Release reports and captures are listed in cssgaps.md. Test pairs were closed.
+
+### Page Context Menus
+
+The standalone browser opens a page context menu on right-button release, only
+after the bubbling, cancelable `contextmenu` event has run. Choose **Inspect**
+to select that element and open developer tools. Right-click alone must not
+enable inspection. The inspector's top-right close button restores the page
+viewport; F12 and Escape remain available.
+
+`BrowserOptions::default_context_menu` controls only that default menu (true
+for a standalone browser). Set it to false for application-owned right-click
+handling. Vybe's Webcore GUI launcher does this by default. `mousedown`,
+`mouseup`, and the bubbling `contextmenu` event still reach registered app
+listeners, including button 2 and pointer coordinates; disabling the menu does
+not cancel those events or open the inspector. This policy is independent of
+whether browser chrome is visible. With the default menu enabled, a page can
+still suppress it for a particular event using `prevent_default()`.
+
+Embedded `BrowserView` does not open menus or developer tools. An embedder can
+handle `contextmenu` using ordinary DOM listeners and `prevent_default()`, or
+consume `take_context_menu_request()` immediately after button delivery to show
+its own default menu. The request contains the target and view-local logical
+coordinates. Canceled events produce no default request. Embedded-frame
+requests bubble up to the embedding view using the containing frame as the
+host inspection target. Requests are consumed once and cleared by subsequent
+button input or navigation.
+
+Verification fixtures: `contextmenu_bubbles_and_prevent_default_suppresses_host_menu`,
+`right_mouse_button_dispatches_contextmenu_with_button_two`, and
+`context_menu_has_explicit_inspect_action_and_stays_in_viewport`.
+
+For a visible browser check, `{"cmd":"click","x":100,"y":100,"button":2}`
+uses page coordinates and dispatches the same page events/default-menu decision.
+Use `browser-ui` to choose the menu's Inspect command or click the inspector
+close button in window coordinates. Presented screenshots verify the popup
+and close control; this debug path does not simulate OS mouse delivery.
+
+2026-10-19 verification: the four context-menu/default-action tests and eleven
+existing mouse-routing tests pass. The release-browser probe confirms menu first,
+explicit Inspect, visible close control and restored content after close. An
+immediate post-close capture can still show an intermediate blank resize frame;
+the settled capture is correct. Resize continuity remains separate performance
+work, not a reason to bypass event cancellation or open inspection on right-click.
+
 ### Image Selection, Availability And Alternative Paint
 
 Use the visible cached pair on `http://localhost/websites/smashing.html`.
@@ -772,11 +1034,12 @@ The 20 supported top/bottom caption controls use a 180x60px cell and 40x40px
 caption across five writing modes and both directions, with caption direction
 opposite the wrapper. Top/bottom map to the wrapper's block-start/end; inline
 alignment follows its inline start, not the caption's own direction. Compare
-caption-to-cell offsets as well as wrapper rectangles. Logical/left/right
-samples are separate: this Chrome reports those keywords unsupported, so its
-fallback `top` geometry is not a conformance reference for them. Full vertical
-table-track flow, side-caption intrinsic sizing and font-recommended decoration
-thickness need their own verification; parsed storage alone does not close them.
+caption-to-cell offsets as well as wrapper rectangles. The `#start-*`/`#end-*`
+samples use `inline-start`/`inline-end`, which webcore (2026-10-29), like
+Chrome and WPT, rejects (`caption-side` is `top | bottom`), so both engines
+show the fallback `top` geometry there. Full vertical
+table-track flow and side-caption intrinsic sizing need their own verification;
+font-recommended decoration thickness has the separate paint verification below.
 
 Release comparison at 1000px and 500px matches all 106 selected rectangles
 and all six decoration shorthand/longhand readbacks. The comparison still
@@ -789,7 +1052,273 @@ a zero-difference full-tree or pixel-conformance result.
 Vertical top/bottom captions must consume 50px along the wrapper block axis,
 not a shared 30px strip with captions stacked along physical Y. Reference
 geometry has been captured in the visible Chrome pairing; implementation
-verification is pending. This fixture has no external assets or scripts.
+verification now passes all 120 selected rectangles at 1000px and 500px.
+Only the 40 caption alignment keyword spellings differ. Three focused tests
+cover the captured geometry, unchanged inline-side stacking and warm mutation/
+resize parity. This fixture has no external assets or scripts. Broader caption
+margin collapse, orthogonal content and full vertical table tracks remain open.
+
+`examples/html/from_font_decoration.html` uses the existing local Vera font to
+exercise `text-decoration-thickness:from-font`, differently sized descendants,
+all three decoration lines and native controls. Check `font-faces` and
+`font-info` for `#ordinary` before inspecting pixels. Change `#late-face`'s
+`font-family` to `"Decoration Vera",monospace` through `setstyle` (`prop`, not
+`property`) and the corresponding Chrome style API. Computed thickness must
+remain `from-font` while retained paint updates. All 12 selected rectangles
+match at 500px/1000px and after mutation. The compare report retains the
+`start`/`flex-start` spelling and input `visible`/`clip` overflow differences;
+this is not full native-control parity. Four `from_font_decoration_` regressions
+cover cache reuse/invalidation, late font arrival, owner provenance and control
+pixels at DPR1/2. Chrome screenshots return its actual physical viewport after
+comparison's temporary emulation ends; do not assume a narrow synchronized
+pixel capture from a prior `--sync-viewport` comparison.
+
+### Decoration Percentage Ownership
+
+`examples/html/decoration_owner_percentage.html` isolates decorating-box ownership.
+Query `font-size,text-decoration-thickness,text-decoration-line` on `#owner`,
+`#large`, `#override`, `#inherited`, `#flex-child` and `#grid-child`, then inspect
+presented pixels: the ordinary inline owner retains 2px through a 60px child,
+the explicit inherited new origin uses 6px, and flex/grid receiving contexts
+use 6px. A neutral vertical-align wrapper must not lose its carried line, and
+the atomic inline barrier has no ancestor underline. The four
+`decoration_owner_percentage_` tests additionally cover warm mutation and
+direct/tiled exact reference pixels at DPR1/2. The visible comparison still
+reports geometry/vertical-alignment differences; this is not full pixel parity.
+The expanded declaring-context section covers mixed em/rem lengths: on a 20px
+source, `calc(10% + 1em)` must compute to `calc(10% + 20px)`, so a 60px receiving
+context uses 26px, not 66px. `#inherited-length` computes to 20px, not 60px;
+`#inherited-mixed` retains the 20px component; `#inherited-rem` uses the root
+font. Inspect `#state-owner` before/during hover/active and `#generated`'s
+before/after computed styles in Chrome. Eight `decoration_owner_percentage_`
+regressions now cover those declaring contexts, root/source-font mutation,
+cached state changes, exact DPR1/2 paint and no-work default paths. Measured-font
+and query-container ownership are not established by these em/rem tests.
+
+Use `paint-dump` over the mixed section with and without `"retained":true`.
+The `decoration.thickness` fields must read 26px for "Mixed receiving IFC",
+22px for "Mixed inline owner", 20px for "Inherited absolute em", 26px for
+"Inherited mixed value", 16px for the default-root `rem` case and 33px/44px
+for Before/After. Values stay consistent after resizing to 500px, including
+wrapped text. The release GUI verifies those values and matching Chrome CSSOM
+readbacks; comparison still reports accumulated Y-position differences. The
+`paint_dump_decoration_reports_used_width_and_provenance` regression checks the
+structured metadata. Inspecting used widths does not establish full glyph or
+decoration-position pixel parity.
+
+### Decoration Measured And Container Owners
+
+`examples/html/decoration_owner_units.html` isolates measured lengths and nested
+query containers without network resources. Open it in a visible `--cached
+--chrome` pair. Query `font-size,text-decoration-thickness` on `#ch-source`,
+`#ch-inherited`, `#mixed-inherited`, `#container-source`, `#inner`,
+`#container-inherited` and `#container-mixed-inherited`. Check the same values
+with `chrome-eval`; the default comparison property set does not include
+decoration thickness.
+
+`#ch-inherited` must retain the source's measured `1ch`, not recompute it at
+the child's 40px font. The `#ch-probe` width provides an independent used-length
+reference in the source font. The mixed case keeps `10%` relative to the
+decorating child. `#container-inherited` must compute to 30px from the outer
+300px query container, despite the inner 100px container. The combined case
+keeps `10%` plus the source's measured ch and 30px container contribution.
+Changing `#outer` to `width:400px` must update the inherited container length
+to 40px; changing the inner width alone must not change that declaring basis.
+Use fresh and retained `paint-dump` to verify emitted used widths, not just
+CSSOM strings. Root `rch` metrics belong to the root font, not necessarily the
+body's monospace font. No full font/pixel parity follows from matching these
+computed values.
+
+### Container Style Viewport Axes
+
+Open `examples/html/container_style_viewport_axes.html` in a visible browser
+pair and compare `.panel,.stack,.probe` with `--sync-viewport`. All six probes
+must compute to `rgb(19, 119, 90)` at wide and narrow viewport sizes. Horizontal
+and vertical named containers intentionally contain horizontal-writing probes:
+`vi`/`vb` range operands must use the container's axes, not the target's.
+The mixed probes also exercise custom-property math and small/dynamic logical
+viewport units. The `container_style_logical_viewport_` tests cover all eight
+unit names, five writing modes, cache reuse, resize and axis mutation.
+
+The vertical panel's horizontal stack must measure 124px, with the first
+probe's 4px top margin contained inside it. The former 116px height and 4px
+offset were a separate writing-mode formatting-context bug, now covered by
+the fixture and the writing_mode_context tests. Matching query colors alone
+does not establish full vertical-layout parity.
+
+### Container Boolean Style Features
+
+Open examples/html/container_style_boolean.html in a visible browser pair.
+All five native .probe boxes must be green: noninitial display, initial static
+position under not, padding/margin shorthand initials, unsupported features
+under not/or, and an independent valid comma alternative. Compare .panel,.probe
+and the #paint,#inherit-parent,#inherit-child color samples at two widths.
+Plain ordinary-property style queries may not match in the comparison browser;
+record actual background differences separately from matching geometry.
+
+Read border-top-color and column-rule-color with css for the paint samples.
+Public CSSOM must report resolved RGB colors, including the inherited child's
+own color. Computed-only tests separately require currentcolor to stay a
+keyword and a concrete equal RGB value to remain distinct. The boolean tests
+also cover reset-only shorthand leaves, unavailable readers in either leaf
+order, currentColor, schemes, logical mapping and computed overflow axes.
+Unsupported features must not become matches through inner/outer not or a
+true or operand; comma conditions remain independently eligible. The repeated
+condition-cache test checks three evaluations for 100 repeated target queries.
+The root-display and lossy/unaudited reader limits remain in cssgaps.md; this
+fixture does not establish complete boolean property support.
+The 2026-10-20 wide/narrow checks show five native green probes and matching
+panel/probe geometry; Chrome differs on three ordinary-property query colors.
+CDP readback of text, border-top-color and column-rule-color matches all three
+paint/inheritance samples. Keep the full comparison too: the original #paint
+height was 92.4px versus Chrome's 54px. The subsequent inline fragmentation
+follow-up now measures 54px in both engines, with the rule and line placement
+visible. BR font-box and query-color differences remain separate concerns.
+
+### Multicolumn Rules
+
+Open `examples/html/multicol_rules.html` in a visible Webcore/Chrome pair with
+`--cached --chrome`. Compare `#solid,#spanner,#rtl,#unused,#overflow,#inset,#outset`
+using `debugclient.py compare` and `--sync-viewport`. Capture presented paint as
+well: matching CSSOM values does not prove that the separator was drawn.
+
+Rules belong in the middle of column gaps, above the container border and below
+its content. They stop at spanners, do not appear beside unused columns, and
+scroll/clip with overflow columns. Hovering `#solid` changes currentColor and
+rule width without changing child placement. Check wide/narrow windows and
+return from the hover state to expose stale retained paint. Inset/outset use
+ridge/groove interpretation; ordinary box borders retain their own shading.
+
+The rule declarations share checked line-width/style/color grammar with
+supports validation. Omitted shorthand channels reset to medium/none/currentColor.
+None/hidden suppress used rule width but do not replace the retained computed
+width. Focused `column_rule`, `column_fill` and `retained_multicol` tests cover
+declaration and retained geometry/paint behavior. The later inline-only
+fragmentation follow-up fixes the BR-separated `#paint` height/line placement;
+mixed block/inline flows and tall-block splitting remain open.
+
+The 2026-10-20 release GUI checks match all 41 selected elements at 1000px and
+360px, including a wide hover comparison. Presented paint shows the separators,
+spanner interruptions and hover change; explicit readback after hover exit
+returns 3px/currentColor in both engines. Native scrollbar paint differs from
+Chrome overlay behavior, so do not call these comparisons pixel-equivalent.
+
+### Container Style Logical Declarations
+
+Open examples/html/container_style_logical_values.html in a visible browser
+pair. Compare .panel,.stack,.probe at wide and narrow sizes. All six native
+probes should be green: padding-left, padding shorthand and percentage/length
+border-radius comparisons must use the queried panel's writing mode, even
+though every probe uses horizontal text. Inspect actual query support in the
+comparison browser before treating a red plain-property probe as a geometry
+mismatch; plain-property style queries are distinct from custom-property ranges.
+The container_style_logical_viewport tests cover all eight logical units and
+five writing modes, math/percentage preservation, nested filter/shadow lengths,
+shorthands and cache invalidation/reuse across axes and viewport changes.
+The document regression verifies unchanged descendant geometry and retained
+style/line-cache identity; the ordinary idle root cache check is not a reflow.
+The 2026-10-20 visible checks matched all ten selected rectangles at 1000px
+and 500px. Native longhand/shorthand/radius probes were green at both widths;
+Chrome left all six plain-property probes red. This is spec-based query
+coverage with matching geometry, not full color/pixel parity. The logically
+authored radius also checks canonical computed math after axis binding:
+an equivalent compact percentage expression must not compare unequal merely
+because the original declaration retained a calculation tree.
+
+### Writing-Mode Formatting Contexts
+
+Open examples/html/writing_mode_context.html in the visible browser pair.
+Compare .parent,.stack,.row with --sync-viewport. The vertical parent's
+horizontal stack must contain its children's margins (124px); a horizontal
+parent with a vertical display:contents wrapper must not gain a spurious
+boundary (116px). Hover #changing in both browsers, compare, then hover h1
+to exit and repeat. Use the reusable hover command for Webcore and
+debugclient.py chrome-hover PORT --selector '#changing' for Chrome.
+Read back #changing's writing-mode before comparing so an unsettled hover
+does not produce a false state mismatch. The stack changes 116px to 124px
+and returns on exit. The writing_mode_context_hover_text_pixels_match_fresh_geometry
+test separately checks retained text pixels against forced-fresh layout;
+the compare endpoint checks DOM values/rectangles, not pixel equality.
+
+After navigating through the debug API, call chrome-sync before comparing a
+different fixture; navigate alone does not navigate the comparison browser.
+
+### Pending Image Aspect Ratio
+
+`#attribute-ratio` in `replaced_empty_ratio.html` additionally checks an
+attribute-supplied `auto 400 / 200` ratio with `height:100%` inside an auto-height
+container. Its box must remain 250x125 after null-source failure, not collapse
+to zero. Definite containing heights and forced heights remain authoritative.
+The matching advanced-layout tests also cover fractional intrinsic queries,
+border/content-box sizing and min-width precedence over a forced flex width.
+`#fractional-ratio` exposes the 151.95x101.3 max-height case, and
+`#constrained-ratio` with `.brand` checks that both the image and its flex parent
+retain the 900px minimum width. The latter still differs in failed-image height
+(168.716px versus Chrome's 188.203px); matching widths is not full ratio parity.
+
+`examples/html/replaced_empty_ratio.html` tests geometry before image metadata
+is available. The no-alt `#missing` image must retain its 320x180 author-sized
+box; query `width,height,aspect-ratio` and compare its rectangle with Chrome.
+`pending_inline_image_uses_author_ratio_before_metadata` covers empty/pending
+sources, empty alt and `auto <ratio>` fallback, while the metadata-arrival test
+checks that a natural ratio replaces only the auto fallback. The fixture's
+nonempty-alt `#alternative` now enters failed-image text flow; Webcore measures
+105.828x17 versus Chrome's 121.828x24 including its optional icon reservation.
+The no-alt wrapper also retains a 6.5px line-box difference. Matching the image's
+320x180 box does not establish whole-fixture parity.
+
+### Fixed Backdrop Retention
+
+For a filter whose source lies outside a raster tile, run the
+`tile_filter_halo_preserves_shadow_from_source_outside_tile` regression: it
+checks actual upward drop-shadow pixels at DPR1/2 and nonzero tile origins,
+not just the padding calculation. This verifies the tile path only; direct
+viewport filter inputs and effects exceeding the tile-work budget remain
+separate cases tracked in `cssgaps.md`.
+
+For fixed-header paint cost, inspect `profile` with `--profile` enabled before
+and after scrolling or allowing an animation to run. A stored
+`backdrop-filter:blur(0)` remains a real computed filter and stacking context,
+but must not require a destination snapshot or fixed direct replay by itself.
+The `zero_blur_backdrop` tests cover translucent pixel preservation at DPR1/2
+and fixed-surface retention when the document behind it changes. Nonzero blur
+and blend modes still require the destination-dependent path. This optimization
+does not establish general backdrop-root or complex filter-chain conformance.
+
+### Grid-Line Integer Math
+
+Open `examples/html/grid_line_math.html` in the visible cached Chrome pairing;
+compare `.grid` using `--sync-viewport`. At 1000px/500px all 14 selected
+rectangles/styles match, including negative end lines, balanced division,
+numbered named references, invalid-declaration fallback and a variable endpoint.
+Query `grid-column-start,grid-column-end,grid-row-start,grid-row-end` explicitly
+with `css` or inspect `computed.grid_placement`. CSSOM now serializes calculated
+line numbers rather than an empty string. Authored placement shorthand
+expansion/reconstruction, priorities and pending variables have separate tests.
+
+Use `grid_line_grammar_` for the ten grammar/application/CSSOM/cache regressions.
+The range oracle is important: `span calc(-2)` and `span calc(0)` are accepted
+and compute to `span 1`, but raw `span -2`, `calc(0)` and `calc(.1)` line numbers
+are invalid.
+
+The expanded `.abc` section isolates named placement. Its 26 selected elements
+match the visible Chrome pairing at 1000px and 500px: forward/backward named
+spans, occurrence exhaustion, absent names, startward search excluding endward
+implicit lines, unanchored/two-span conflicts and both axes. Query grid longhands
+and parent-relative rectangles, not just computed numeric legacy projections.
+Tests under `grid_named` include warm mutation/resize DPR1/2 pixel checks with
+and without tiles, end-only placement in both auto flows, and inherited-track
+subgrid bounds. `grid_auto_spans_grow_past_individual_span_limits_without_overlap`
+and the named occupancy regression verify that multiple items can extend past
+one authored span's limit without truncated buffers, overlaps or failed searches.
+The broad `grid` filter passes 337 tests (three ignored). Broader subgrid
+auto-placement and implicit prefixes on its independent axis remain open.
+
+The exact `http://localhost/websites/virgingalactic.html` source exposed the
+negative-math defect: the heading computed columns `[2,0]` and width70.7px;
+it now computes `[2,-2]` and width778.7px at a 1000px viewport. A small heading
+height difference and many other full-page mismatches remain. Use the MP4
+profiling section below for its independent unsupported POC-type-2 video.
 
 ### Table Width Constraints
 
@@ -1102,6 +1631,29 @@ exactly; the SVG half-alpha reference differs by one channel value within the
 colored rectangle. Keep alpha quantization and projected geometry/casing/
 opacity readback differences separate from the transparent-backing fix.
 
+### SVG Whitespace And Retained Text
+
+`examples/html/svg_text_whitespace.html` (also in Demo) provides source/reference
+pairs for CSS collapse, cross-span collapse, XML preservation, CSS overriding
+XML, addressable position-list indices and textPath. Launch the normal visible
+browser with `--cached --chrome`, then use `compare` for computed geometry and
+`screenshot`/`chrome-screenshot` for actual character placement. Matching computed
+values alone cannot prove correct glyph advances or x-list consumption.
+
+The painter prepares one source-mapped text stream and child paint states per
+text subtree. Measurement, anchoring, textLength, position lists and textPath
+consume that stream. Raw DOM/SVG text remains unchanged. Empty, non-positioning
+spans do not interrupt shaping. The raster key tracks computed collapse policy,
+explicit inherited-property ownership, kerning and font-feature requests.
+The `svg_raster_cache` tests check warm pixel reuse and normal/pre/restoration;
+`text_whitespace` checks source mapping and font-backed source/reference pixels.
+
+This is not full SVG text conformance: multiline/inline-size layout, tab-size,
+language-dependent segment breaks and normative XML namespace UA rules remain
+open in `data/wcdoc/cssgaps.md`. Chrome currently rejects preserve-spaces in CSS
+feature queries, so the fixture uses pre for its simple two-space reference;
+do not mistake that for proof that the two policies are generally equivalent.
+
 ### Inline SVG Font Presentation
 
 `examples/html/svg_font_presentation.html` (also in Demo) compares presentation
@@ -1120,8 +1672,9 @@ Capture presented frames to verify retained-raster invalidation rather than
 relying on readbacks alone. Common cascade tests cover negative literal size
 rejection, unitless SVG lengths and HTML integration boundaries; a frame test
 checks fonts and later CSS overrides before document completion. Numeric
-font-weight readback is not proof of numeric raster-weight support: the current
-Canvas font API still supplies only normal/bold to the SVG painter.
+font-weight readback alone is not proof of matching raster weight. The native
+SVG painter now carries a numeric FontRequest; inspect resolved face/synthesis
+traces and rendered glyphs as well as computed values.
 
 ### SVG Text-Path Calibration
 
@@ -2009,8 +2562,8 @@ owned browser with `{"cmd":"quit"}` and poll its terminal session to exit.
 ## Library Ownership and In-Process Inspection
 
 The native window, toolbar, navigation, inspector, comparison client, and debug
-transport live in `webcore::browser`, not in `examples/browser.rs`. The example
-only parses options and opens the browser. Embedded `BrowserView` examples remain
+transport live in `webcore::browser`. The application in `crates/browser/src/main.rs`
+parses options and opens the browser. Embedded `BrowserView` examples remain
 supported and do not acquire a native toolbar.
 
 ```rust,no_run
@@ -2179,19 +2732,19 @@ For the launcher, use `--new-tab-url URL`. Ordinary navigation is unaffected.
 
 ```bash
 # GUI browser with debug port
-cargo run --release --example browser -- --debug-port 9222 https://example.com
+cargo run --release -p browser -- --debug-port 9222 https://example.com
 
 # Headless mode (no window, for CI/scripting)
-cargo run --release --example browser -- --headless https://example.com
+cargo run --release -p browser -- --headless https://example.com
 
 # With Chrome comparison (JavaScript disabled in the separate Chrome instance)
-cargo run --release --example browser -- --debug-port 9222 --chrome https://example.com
+cargo run --release -p browser -- --debug-port 9222 --chrome https://example.com
 
 # Opt-in loading and rendering profile in the GUI
-cargo run --release --example browser -- --cached --profile --debug-port 9222 https://example.com
+cargo run --release -p browser -- --cached --profile --debug-port 9222 https://example.com
 
 # Loading/rendering plus once-per-second audio/video delivery diagnostics
-cargo run --release --example browser -- --cached --media-profile --debug-port 9222 https://example.com
+cargo run --release -p browser -- --cached --media-profile --debug-port 9222 https://example.com
 ```
 
 `--media-profile` adds media-worker diagnostics to `--profile`: first decoded
@@ -2254,6 +2807,81 @@ Open `http://127.0.0.1:9222/` — visual dark-themed inspector with:
 
 ### 2. F12 Built-in Inspector (GUI mode only)
 Press F12 in the browser window:
+The top-level tools are **Elements**, **Console**, **Network**, and **Performance**.
+Elements preserves the DOM tree above the selected element's details below.
+The close button is at the top-right. DOM rows are virtualized; the tree and
+details own separate cached renderer/document surfaces. Wheel input stays in
+the pane under the pointer, and selection uses actual rendered control bounds.
+
+**Record** starts collection, **Refresh** reads a snapshot, and **Stop** retains
+the results. Performance uses the existing profiler. Network has an independent
+opt-in request log, so recording requests does not turn on phase profiling.
+Closing the inspector stops only recordings it started; an existing `--profile`
+session is left running. Merely opening the inspector or selecting a tool does
+not enable recording or add a timer.
+
+Network keeps up to 4,096 requests in start order, including pending/failed
+requests, final response status, MIME, URL, response bytes and header/completion
+timing. The waterfall separates header wait and completion time. Click a request for
+details. It paginates 100 rows per view; evictions are reported rather than
+silently retaining only slow requests. Captured strings are bounded. Current
+coverage is document HTTP/snapshot loads, linked CSS HTTP/cache loads, shared
+byte-resource fetches (including fonts), and streamed image HTTP/cache loads.
+Video/audio range fetches, redirect-hop details, raw header/body inspection and
+wire-compressed byte counts still need coverage. Completion includes streaming
+consumer work (including image decoding); it is not a wire-only download timer.
+Document sizes can be decoded/serialized bytes, not transfer sizes. Network recording is global
+to the process, not yet scoped to one tab. Inactive capture performs no log
+allocation, clock reads or recorder locking.
+
+Selecting an element paints a box-model overlay using CSSOM viewport bounds;
+the highlight is not a page style mutation. The toolbar's **Select element in
+page** button enables a pointer picker: hover previews the element, click selects
+it without delivering the selection click to the page, and Escape cancels.
+Collapsed ancestors are expanded when a newly selected element is revealed.
+**Scroll into view** uses the DOM
+scroll API. Click a matched declaration to edit an `element.style` override, or
+use **+ Style** / **+ Attribute**. The editor uses ordinary HTML input controls;
+Enter applies, Escape cancels, and Remove removes the override/attribute.
+CSS validation and mutations use the same CSSOM/DOM setters as applications.
+Invalid CSS leaves the existing declaration intact. Selection/edit state is
+cleared on navigation/tab changes. Editing an authored rule in place, stylesheet
+text editing and a page-mutation undo history are not implemented yet.
+
+Console displays document image-resource errors and an interactive **JSON
+command console** over the existing inspector protocol. It supports DOM/CSS
+queries and `setstyle`/`setattr`, command history with Up/Down, and Clear.
+Window/application commands such as `quit`, `navigate` and `browser-ui` are not
+accepted there. Commands/results and rendered history are bounded; markup in
+output is displayed as text. Typing uses retained HTML input state, not a page
+mutation or console-document reparse. Examples:
+
+```json
+{"cmd":"find","selector":"h1"}
+{"cmd":"setstyle","selector":"h1","prop":"color","value":"red"}
+```
+
+This is not a JavaScript REPL. JavaScript evaluation and general runtime-console
+forwarding are not connected yet. No evaluator or independent DOM machinery was
+added for these commands.
+
+Regression coverage: `inspector_panes_are_independent_cached_and_hit_tested`
+checks distinct rendered pane pixels, unchanged repaint cache reuse and control
+hit testing at 1x/2x; `inspector_large_tree_is_virtualized_and_scroll_survives_paint`
+checks 3,000 elements with viewport-bounded DOM rows; recording lifecycle and
+deferred open/resize tests cover opt-in collection and preserved matched rules.
+
+2026-10-19 release verification on `http://localhost/websites/gmailjs.html`:
+presented captures show separate DOM/Styles and DOM/Computed panes, visible
+top-right close, and the Console/Network/Performance tools. Debug-client control
+delivery verifies selection, switching, recording, stopping and closing;
+profiling remains disabled before Record and after Stop. These are native
+presented-frame plus in-process-control checks, not OS mouse automation or an
+input-to-present latency benchmark. Nine targeted inspector/context-menu tests
+pass. A stylesheet aggregate rebuild now preserves inspector rule-capture mode,
+including the resize caused by opening the docked panel.
+
+Elements detail tabs:
 - **Styles** — matched CSS rules with specificity, overridden properties struck through
 - **Computed** — all computed CSS values + children summary
 - **Box Model** — Chrome-style nested margin/border/padding/content
@@ -2348,7 +2976,7 @@ the mismatch explicit; this fixture must not be reported as a Chrome match.
 ## CLI Options
 
 ```
-cargo run --release --example browser -- [OPTIONS] [URL]
+cargo run --release -p browser -- [OPTIONS] [URL]
 
   --debug-port <n>   Enable debug server (default: 9222 in headless)
   --headless         No window — debug server only
@@ -2610,11 +3238,11 @@ editing path. On Windows/Linux use `ctrl:true` instead of `meta:true`.
 | `match-debug` | `{"cmd":"match-debug","selector":".box","limit":3}` — runs the real cascade matcher against live nodes and reports candidate/matched rule indices and selectors |
 | `node-id-stats` | `{"cmd":"node-id-stats"}` — counts duplicate `node_id` values in the current DOM/render tree |
 | `keyframes` | `{"cmd":"keyframes","query":"ticker","limit":10}` — inspect parsed `@keyframes` stops and properties for animation debugging |
-| `lines` | `{"cmd":"lines","selector":"p"}` — line-cache geometry for matched elements, including bidi visual segments (`x`, `w`, `level`) for RTL/LTR paint debugging |
-| `paint-dump` | `{"cmd":"paint-dump","x":0,"y":0,"w":400,"h":200,"limit":80}` — display-list commands intersecting a document-space rectangle (add the page scroll offset to viewport coordinates); text entries include font metrics and decoration flags, fill rectangles include color/radius, borders include per-side widths/colors/styles, image entries include intrinsic size, byte count, nontransparent pixel count, content bounds, and average RGB, and CSS mask entries include mask image dimensions. Gradient entries retain the `stops` count and add `resolved_stops`, an array of `{rgba:[r,g,b,a],position}` values; positions are fractions of the gradient line. These are recorded paint colors after variable/currentColor resolution, not authored strings. Add `"retained":true` to inspect the renderer's current retained commands without rerecording or copying them; this returns an error if no retained list exists. The default records from current layout with current hover, active, and visited state. Compare both modes and a presented screenshot to distinguish stale commands from stale pixels. The response identifies the selected mode with `retained`. |
+| `lines` | `{"cmd":"lines","selector":"p"}` — line-cache geometry including ascent/descent and nullable block `strut` metrics, source `text_start`/`text_length`, byte-indexed `char_x` caret advances and bidi visual segments (`s`, `len`, `x`, `w`, `level`) for RTL/LTR paint debugging |
+| `paint-dump` | `{"cmd":"paint-dump","x":0,"y":0,"w":400,"h":200,"limit":80}` — display-list commands intersecting a document-space rectangle (add page scroll to viewport coordinates). Text entries include font metrics and the existing decoration flags plus a structured `decoration` object: used CSS-pixel `thickness`, `thickness_source` (`Length`, `FirstAvailableFont` or `OwnerFont`), RGBA `color`, recorded `style` code, `underline_offset` (null for auto), `underline_position` and `skip_ink`. Values are recorded before device-pixel rounding, not authored strings. Fill rectangles include color/radius, borders include per-side widths/colors/styles, and images include intrinsic dimensions, byte count, nontransparent count, content bounds and average RGB. Masks include image dimensions. Gradients retain `stops` count and expose `resolved_stops` as `{rgba:[r,g,b,a],position}`; positions are gradient-line fractions. Add `"retained":true` to inspect current retained commands without rerecording/copying; no retained list returns an error. Commands inside a viewport sticky subtree are recorded relative to the sticky box, inside a translation by its current displacement; they are matched against the rectangle in that frame and report box-relative coordinates. Default recording uses current layout/hover/active/visited state. Compare both modes and presented pixels to distinguish stale commands from stale pixels; the response identifies `retained`. |
 | `display-list-stats` | `{"cmd":"display-list-stats"}` — command counts for the current viewport paint-band display list, including text, image, clip, transform, opacity/filter/blend layer, and mask commands plus `paint_top`/`paint_bottom` |
 | `resource-states` | `{"cmd":"resource-states"}` reports loading, layout-preparation activity, pending CSS/images, image-worker count, stylesheet slots, document height and read-only native-progress candidates/scheduling/phases. Resource completion alone does not prove the viewport has been painted. |
-| `page_reuse` | `{"cmd":"page_reuse"}` reads the current page-presentation proof without requesting a redraw. It reports owner blockers, committed viewport dimensions, renderer rejection reasons, embedded publication readiness and frame-private idle inputs. Use it alongside `resource-states`, `paint-dump` and a presented screenshot when layout exists but the page is blank or stale. A valid command list does not prove committed pixels exist. This is a custom diagnostic, not a CDP method. |
+| `page_reuse` | `{"cmd":"page_reuse"}` reads the current page-presentation proof without requesting a redraw. It reports owner blockers, committed viewport dimensions, renderer rejection reasons, embedded publication readiness and frame-private idle inputs. `frame.idle_inputs.settled_resize` lists the inputs that admit a resize into the background cascade/geometry lane (environment verdict, pending request, job state, listeners, focus, animations, stream completion); use it to find why a resize ran on the owner. Use it alongside `resource-states`, `paint-dump` and a presented screenshot when layout exists but the page is blank or stale. A valid command list does not prove committed pixels exist. This is a custom diagnostic, not a CDP method. |
 | `image-states` | `{"cmd":"image-states","limit":80}` — DOM image/background/mask state, including source URLs, `srcset`, node IDs, element/background/mask decoded state, natural sizes, byte counts, layout rects, pending-channel/in-flight status, and load errors. `element_fallback` identifies fallback pixels; `element_failed` records terminal current-source failure, not a pending request; `buffer_size` reports the actual raster dimensions separately from intrinsic dimensions. Ordinary CSS image replacements are included and expose their independent `content_image` state. |
 | `font-faces` | `{"cmd":"font-faces"}` — parsed `@font-face` families and sources, with exact-family availability in the renderer's font database |
 | `stylesheet-slots` | `{"cmd":"stylesheet-slots"}` — document stylesheet order, linked/inline slots, resolved stylesheet URLs, and per-slot loaded rule counts for debugging cascade/resource ordering |
@@ -2700,6 +3328,16 @@ non-native image owners; ordinary CSS `content` images retain their separate
 `Document::image_complete(id)` expose the native request readbacks in-process.
 Inspect these alongside presented screenshots when resizing rather than
 assuming a selected URL means its pixels have already replaced the current image.
+The current state also covers sparse owners with no allocated request metadata:
+an empty selected URL is terminal `broken`, with `complete:true` and no pending
+request. Use `replaced_empty_ratio.html` to check the no-alt CSS-sized box and
+the nonempty-alt text-flow transition separately. A selected srcset/picture
+candidate must not be marked broken merely because the fallback `src` is empty.
+Visible GUI verification also exercises `setattr` from an empty source to a
+valid SVG and back: natural dimensions and failure state must reset with the
+source, without stale pending work. See the dated entry in `cssgaps.md` for
+remaining icon/line-box differences and unimplemented error-event task delivery;
+these diagnostics do not establish complete image failure/event behavior.
 If a decoded fallback is retained after the preferred candidate fails, `pending`
 retains that candidate with `state: "broken"`. It is a terminal outcome, not an
 in-flight request: `complete` is true and discovery does not retry it. The
@@ -2844,6 +3482,34 @@ save the exact selected media URL locally and use the reusable decoder example:
 ```sh
 cargo run --release --example media_profile -- /path/to/video.webm --iterations 3
 ```
+
+For a local MP4, select the container explicitly (the profiler does not infer
+it from a possibly incorrect filename):
+
+```sh
+cargo run --release --example media_profile -- /path/to/video.mp4 --container mp4 --iterations 1
+cargo run --release --example media_profile -- /path/to/video.mp4 --container mp4 --iterations 1 --max-video-packets 24 --frame-output /tmp/last-frame.png
+```
+
+The MP4 mode uses the same incremental demuxer, AAC decoder and video packet
+decoder as playback, without network, device-clock pacing or bounded playback
+queues. It reports independent track decode times, packet counts, terminal
+error sample numbers, EOF completion and whether video output was actually
+observed. `--max-video-packets` stops at a positive video packet count and
+reports `complete_input:false`; it is not a full-file success result. A frame
+file is written only if a decoded frame exists (`frame_output_written`).
+The incremental demuxer's existing input bounds still apply; this tool does
+not reproduce the browser's seekable HTTP-range source implementation.
+
+A null terminal error is not proof of successful video decoding: recovery may
+skip unsupported reference pictures and all their dependants. Inspect frame
+counts and `video_output_absent_at_eof`; use the existing
+`WEBMEDIA_TRACE_RECOVERY=1` environment switch for the exact recovery reason.
+The saved Virgin Galactic MP4 consumes all 479 video and 862 audio packets in
+this tool, emits AAC PCM but zero video frames, and traces
+`Unsupported("CABAC IDR header shape")` at reference sample 0. Its H.264 Main
+SPS uses POC type 2, currently rejected by the CABAC header parser. These are
+decoder diagnostics, not a claim that playback or this codec gap is fixed.
 
 It uses webmedia's same incremental WebM demuxer and independent packet
 decoders as playback, consumes the complete file, and emits JSON with file-read
@@ -3032,13 +3698,13 @@ contribute to this phase. As with all profiling, it is disabled by default.
 Environment flags for frame diagnostics:
 
 ```bash
-WEBCORE_TRACE_IDLE=1 cargo run --release --example browser -- --cached https://example.com
-WEBCORE_TRACE_RENDER=1 cargo run --release --example browser -- --cached https://example.com
+WEBCORE_TRACE_IDLE=1 cargo run --release -p browser -- --cached https://example.com
+WEBCORE_TRACE_RENDER=1 cargo run --release -p browser -- --cached https://example.com
 ```
 
 `WEBCORE_TRACE_IDLE` reports why the engine requested work (`stylesheet`, `image-layout`, `image-paint`, `font`, `css-animation-paint`, `css-animation-layout`, `animated-image`, etc.) and whether more timed work is pending. `WEBCORE_TRACE_RENDER` splits each render into display-list build and replay time, reports whether the renderer-owned backing surface was reused, and counts paint segments retained across a display-list rebuild.
 
-`--profile` is disabled by default. It records timing across loader and rendering threads, prints a cumulative console summary every five seconds while the GUI draws, and enables the `profile` debug command:
+`--profile` is disabled by default. It enables the page-load timing lines on stderr, records timing across loader and rendering threads, prints a cumulative console summary every five seconds while the GUI draws, and enables the `profile` debug command:
 
 When the GUI demo starts with a URL, it now begins `BrowserView` navigation before
 creating the native window. Its webcore loader can fetch while the window and
@@ -3047,7 +3713,7 @@ the demo toolbar. This does not bypass the normal streaming loader or change
 navigation on an already open tab.
 
 ```bash
-cargo run --release --example browser -- --cached --profile --debug-port 9222 http://localhost/websites/foxnews.html
+cargo run --release -p browser -- --cached --profile --debug-port 9222 http://localhost/websites/foxnews.html
 python3 examples/debugclient.py send 9222 '{"cmd":"profile","limit":10}'
 python3 examples/debugclient.py send 9222 '{"cmd":"profile","reset":true}'
 ```
@@ -3084,9 +3750,33 @@ measures parser work; `html_apply` measures applying prepared mutations on the
 GUI thread. `full_cascade` times actual full-cascade work, rather than only
 counting layout decisions. `css_handoff_prepare` measures the worker-side
 stylesheet copies, while `css_handoff_merge` and `css_handoff_index` expose GUI
-installation and index rebuilding. These inclusive timers overlap. Slow
+installation and index rebuilding. `css_handoff_aggregate` separates actual
+ordered/unordered aggregate reconstruction, `css_handoff_variables` measures
+viewport variable finalization (including its index rebuild), and
+`css_handoff_shadow` measures refresh of changed linked sheets in shadow roots.
+These inclusive timers overlap; variable finalization is not pure custom-property
+resolution, and must not be added to its enclosing merge total. Slow
 `cascade-match` resource entries identify the document, node count, and rule
 count of parallel matching passes.
+
+With the existing `--profile` gate, stylesheet finalization also reports these
+coarse stages; none places a timer inside a rule/declaration loop:
+
+| Phase | Work included |
+|-------|---------------|
+| `css_finalize_definitions` | Registration and keyframe finalization at viewport variable-resolution entry. |
+| `css_index_authenticate` | Active layer-order calculation/comparison and complete indexed-prefix source/storage authentication. Runs on clean-index hits too. |
+| `css_index_rebuild` | Actual index reconstruction after the clean-index return: layer ranks, classifications, selector buckets, declaration compilation, source snapshots and aggregate flags. |
+| `css_root_variable_match` | Root-candidate media matching and existing preparation/output authentication. Includes preparation hits. |
+| `css_root_variable_capture` | On a preparation miss, bounded input capture, previous preparation retirement and variable-map clearing. |
+| `css_root_variable_resolve` | On a preparation miss, both cascade sorts, declaration collection, canonical resolution and bounded output capture. |
+
+The index phases cover every selector-index rebuild caller, and variable stages
+cover worker as well as owner calls. Their global totals are not an exclusive
+breakdown of one `css_handoff_variables` sample; compare counts and maxima and do
+not add overlapping owner/worker or enclosing totals as page wall time. Disabled
+profiling uses the existing `profile::span` path without clock reads.
+
 With profiling enabled, `WEBCORE_PROFILE_CASCADE_RULES=1` adds bounded
 `cascade-rule` resource entries for aggregate rule-match time and attempt count,
 including the document, rule index and original selector. Leave it unset for
@@ -3169,7 +3859,55 @@ are separately reported by `platform_upload` and `platform_image_create`.
 conversion and presentation. These distinguish startup stalls from repeated
 rasterization; they do not establish that a native context can move threads.
 
+### Software Presentation Comparison
+
+`examples/software_present_probe.py PORT OUTPUT.json` measures an already-open
+release browser at verified 1280x900 DPR1 and 3200x2000 DPR2 window sizes. It
+resets profiling only after resources settle, takes five-second samples, saves
+presented-frame captures and quits that diagnostic window. Use `--pages` and
+`--scales` to narrow a run. The active tab title and generated error heading are
+checked: a connection-error page must not count as a successful site sample.
+Run `python3 -m unittest discover -s examples -p test_software_present_probe.py`
+to verify this admission check.
+
+On macOS the software route presents through Core Animation by default. The
+framebuffer is split into 64-row strip layers and only strips whose bytes
+changed are replaced, so Core Animation colour-matches only changed rows instead
+of the whole window each frame. It retains authenticated unchanged page pixels
+under an opaque chrome picture, keeps page rasterization on the CPU and does not
+enable native video or scroll extraction. `WEBCORE_SOFTWARE_FRAMEBUFFER_PRESENT=0`
+selects the Softbuffer route for comparison; failures also fall back to it. Captures represent the application framebuffer,
+not an independent OS compositor readback. Blank-page idle measurements are not
+first-correct-page or input-latency results; animated browser chrome is real work.
+
 ### Font Selection Trace
+
+To identify a slow uncached inline shaping request, launch a release browser
+with `WEBCORE_PROFILE_LAYOUT_SELF=1` and `--profile`, then navigate from an
+already-open window. Request `{"cmd":"profile","limit":128}` and filter resource entries by
+`source == "slow-context"`. An `inline-shape-buffer-work` request taking at
+least 10ms records bounded JSON containing text, requested family/attributes,
+font scope and resolved spans. The context belongs to the originating profile
+epoch; navigation or a profile reset must not relabel old work as new work.
+With Cosmic 0.19, setters are lazy. `inline-shape-set-rich-text` includes the
+explicit shaping flush before retained glyphs/carets enter the cache; a fast
+setter alone is not proof that shaping was completed. Canvas paint also flushes
+pending layout before reading runs. The RTL incompatible-font-span ordering
+issue remains open in cssgaps.md; the dependency upgrade is not its fix.
+
+`inline-shape-prepare-weight` and `inline-shape-set-rich-text` separate the
+two stages. These are inclusive elapsed timings, not CPU attribution.
+
+Text, family, feature and span counts are capped; original lengths and
+truncation flags are retained. This is diagnostic input, not a complete replay
+fixture. It can include page text, so review it before sharing. Neither normal
+profiling without the self-profile flag nor disabled profiling formats these
+contexts. Disabled child spans also avoid profiler and clock calls. Keep this
+extra instrumentation off during ordinary performance comparisons.
+The shared slowest-128 resource reservoir can evict contexts, so a missing
+entry is not proof that no slow request occurred. The context's own duration
+is sampled before serialization; enclosing span totals also include the
+diagnostic serialization and recording overhead.
 
 Shared composite-face regressions run with
 `cargo test --lib fonts::selection_tests`. They use the existing licensed font
@@ -3589,9 +4327,22 @@ changes, while prefix, footer and following boxes stay in place. Hover `#inline`
 to check adjacent-sibling selector matching through its anonymous block.
 Hover `#size` to verify that an actual width change still updates geometry.
 The repeated enter/leave regression `paint_only_hover_reuses_geometry_but_size_hover_reflows`
-asserts zero box-layout calls for paint-only changes; size and text-run color
-changes still take the geometry path. The selector-context regression compares
+asserts zero box-layout calls for paint-only changes; size changes still take
+the geometry path. Text color changes can retain measured fragments when the
+live source styles supply their paint. An active decoration whose cached color
+changes still requires its runs to refresh; a dormant decoration color on
+text-decoration:none does not. The selector-context regression compares
 child/nth-child/adjacent-sibling results with a full cascade.
+The custom heading at #heading exercises inherited text color through an
+inline custom element and anonymous block fragments. Its hover must recolor
+the headline without moving the footer/tail or replacing measured runs.
+For opt-in cache diagnostics, launch the browser with
+WEBCORE_PROFILE_HOVER_REUSE=1 (also usable with focused cargo tests).
+The hover-reuse messages report admission and the first rejected node/style
+or structure; fragment-reuse messages explain anonymous-fragment rejection.
+When color-only reuse is allowed, the style diagnostic omits the permitted
+text-color/ownership change so a later rejection is visible. This diagnostic
+normalization never changes live styles or the cache-admission decision.
 The `hit` command and `document.elementFromPoint` now resolve pointer identity
 from the same cached inline fragment border boxes used by layout/paint, rather
 than choosing the nearest caret offset. On this fixture, page points (65,123)
@@ -3862,7 +4613,7 @@ geometry and styling differences. Keep the slider and section-offset gaps open;
 matching element geometry alone cannot establish painted-control parity.
 
 ```sh
-./target/release/examples/browser --cached --chrome --debug-port 9222 --chrome-port 9223 http://localhost/websites/telquel.html
+./target/release/browser --cached --chrome --debug-port 9222 --chrome-port 9223 http://localhost/websites/telquel.html
 python3 examples/debugclient.py compare 9222 --out /tmp/page-differences.json
 python3 examples/debugclient.py compare 9222 --selector '.article-important' --out /tmp/section-differences.json
 python3 examples/debugclient.py compare 9222 --only missing --limit 10 --out /tmp/missing-elements.json
@@ -4206,7 +4957,7 @@ effect ownership remain separate comparison targets.
 
 ### Debug a layout issue
 ```bash
-cargo run --release --example browser -- --headless --debug-port 9222 file:///path/to/page.html
+cargo run --release -p browser -- --headless --debug-port 9222 file:///path/to/page.html
 python3 examples/debugclient.py 9222
 ```
 ```
@@ -4221,7 +4972,7 @@ dbg> ss
 
 ### Compare with Chrome
 ```bash
-cargo run --release --example browser -- --headless --chrome https://example.com
+cargo run --release -p browser -- --headless --chrome https://example.com
 python3 examples/debugclient.py 9222
 ```
 ```

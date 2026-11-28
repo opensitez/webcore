@@ -1,0 +1,70 @@
+<!doctype html>
+<title>Replay popup commits a cross-document view transition</title>
+<script src="/resources/testharness.js"></script>
+<script src="/resources/testharnessreport.js"></script>
+<style>
+  @view-transition { navigation: auto; types: popup }
+  #named { view-transition-name: nested; width: 48px; height: 48px; background: blue }
+</style>
+<div id="named"></div>
+<script>
+  const mode = new URLSearchParams(location.search).get("mode");
+  if (mode === null) {
+    promise_test(async () => {
+      let entered;
+      window.readPopup = function (url, type, name) {
+        assert_equals(this, window);
+        assert_equals(new URL(url).searchParams.get("mode"), "new");
+        assert_equals(type, "popup");
+        assert_equals(name, "::view-transition-group(nested)");
+        return "callback result";
+      };
+      window.retainPopupEvent = function (event) {
+        assert_equals(this, window);
+        const captured = event.viewTransition;
+        assert_true(captured.types.has("popup"));
+        return captured.ready.then(() => {
+          assert_equals(event.viewTransition, captured);
+          return event;
+        });
+      };
+      const finished = new Promise(resolve => {
+        entered = resolve;
+      });
+      window.completePopup = entered;
+      const popup = window.open("?mode=old");
+      assert_false(popup.closed);
+      assert_equals(await finished, "callback result");
+      popup.close();
+      assert_true(popup.closed);
+    }, "Real popup navigation preserves its opener and resulting transition");
+    promise_test(async t => {
+      const result = new Promise(resolve => { window.completeReload = resolve; });
+      const popup = window.open("?mode=reload");
+      t.add_cleanup(() => popup.close());
+      assert_array_equals(await result, ["#committed", null]);
+    }, "Reload preserves the current fragment and has no ViewTransition");
+  } else if (mode === "reload") {
+    if (location.hash === "#committed") {
+      onpagereveal = event => window.opener.completeReload([location.hash, event.viewTransition]);
+    } else {
+      onload = () => requestAnimationFrame(() => {
+        location.hash = "committed";
+        location.reload();
+      });
+    }
+  } else if (mode === "old") {
+    onload = () => requestAnimationFrame(() => location.replace("?mode=new"));
+  } else {
+    onpagereveal = async event => {
+      assert_true(event instanceof PageRevealEvent);
+      await event.viewTransition.ready;
+      const effect = document.getAnimations().map(animation => animation.effect)
+        .find(effect => effect.pseudoElement === "::view-transition-group(nested)");
+      const echoed = await window.opener.retainPopupEvent(event);
+      assert_equals(echoed, event);
+      const result = window.opener.readPopup(location.href, [...event.viewTransition.types][0], effect.pseudoElement);
+      window.opener.completePopup(result);
+    };
+  }
+</script>

@@ -185,6 +185,31 @@ const DEMOS: &[DemoEntry] = &[
         category: "CSS",
     },
     DemoEntry {
+        file: "from_font_decoration.html",
+        title: "Font Decoration Thickness",
+        category: "CSS",
+    },
+    DemoEntry {
+        file: "decoration_owner_percentage.html",
+        title: "Decoration Owner Percentage",
+        category: "CSS",
+    },
+    DemoEntry {
+        file: "decoration_owner_units.html",
+        title: "Decoration Owner Units",
+        category: "CSS",
+    },
+    DemoEntry {
+        file: "replaced_empty_ratio.html",
+        title: "Empty Image Aspect Ratio",
+        category: "CSS",
+    },
+    DemoEntry {
+        file: "grid_line_math.html",
+        title: "Grid Line Integer Math",
+        category: "CSS",
+    },
+    DemoEntry {
         file: "table_multiple_caption_axes.html",
         title: "Multiple Caption Axes",
         category: "CSS",
@@ -395,6 +420,11 @@ const DEMOS: &[DemoEntry] = &[
         category: "CSS",
     },
     DemoEntry {
+        file: "svg_text_whitespace.html",
+        title: "SVG Text Whitespace",
+        category: "CSS",
+    },
+    DemoEntry {
         file: "svg_foreign_object_alpha.html",
         title: "SVG Foreign Object Alpha",
         category: "CSS",
@@ -465,6 +495,11 @@ const DEMOS: &[DemoEntry] = &[
         category: "CSS",
     },
     DemoEntry {
+        file: "text_overflow_bidi.html",
+        title: "Bidi Text Overflow",
+        category: "CSS",
+    },
+    DemoEntry {
         file: "page_break_cssom.html",
         title: "Page Break CSSOM",
         category: "CSS",
@@ -487,6 +522,11 @@ const DEMOS: &[DemoEntry] = &[
     DemoEntry {
         file: "font_shorthand_reset.html",
         title: "Font Shorthand Reset",
+        category: "CSS",
+    },
+    DemoEntry {
+        file: "font_size_adjust.html",
+        title: "Font Size Adjust",
         category: "CSS",
     },
     DemoEntry {
@@ -930,6 +970,16 @@ const DEMOS: &[DemoEntry] = &[
         category: "Layout",
     },
     DemoEntry {
+        file: "whitespace_modes.html",
+        title: "Independent Whitespace Modes",
+        category: "Layout",
+    },
+    DemoEntry {
+        file: "text_wrap_balance_floats.html",
+        title: "Balanced Wrapping With Floats",
+        category: "Layout",
+    },
+    DemoEntry {
         file: "tab_sizes.html",
         title: "Tab Sizes",
         category: "Layout",
@@ -1090,6 +1140,11 @@ const DEMOS: &[DemoEntry] = &[
         category: "CSS",
     },
     DemoEntry {
+        file: "text_break_grammar.html",
+        title: "Text Break Keyword Grammar",
+        category: "CSS",
+    },
+    DemoEntry {
         file: "whitespace_boundaries.html",
         title: "Whitespace Boundaries",
         category: "CSS",
@@ -1172,6 +1227,41 @@ const DEMOS: &[DemoEntry] = &[
     DemoEntry {
         file: "container_style_values.html",
         title: "Container Style Values",
+        category: "CSS",
+    },
+    DemoEntry {
+        file: "container_style_viewport_axes.html",
+        title: "Container Style Viewport Axes",
+        category: "CSS",
+    },
+    DemoEntry {
+        file: "container_style_logical_values.html",
+        title: "Container Style Logical Values",
+        category: "CSS",
+    },
+    DemoEntry {
+        file: "container_style_boolean.html",
+        title: "Container Style Boolean Features",
+        category: "CSS",
+    },
+    DemoEntry {
+        file: "multicol_rules.html",
+        title: "Multicolumn Rules",
+        category: "CSS",
+    },
+    DemoEntry {
+        file: "multicol_inline.html",
+        title: "Inline Column Fragments",
+        category: "CSS",
+    },
+    DemoEntry {
+        file: "multicol_inline_languages.html",
+        title: "Inline Language Columns",
+        category: "CSS",
+    },
+    DemoEntry {
+        file: "writing_mode_context.html",
+        title: "Writing Mode Contexts",
         category: "CSS",
     },
     DemoEntry {

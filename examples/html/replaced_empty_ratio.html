@@ -1,0 +1,22 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Empty Image Aspect Ratio</title>
+<style>
+* { box-sizing:border-box; }
+body { font:16px/1.5 sans-serif; }
+.wrap { width:320px; margin-bottom:24px; background:#e0f1ef; }
+img { width:100%; display:inline; }
+#missing, #alternative { aspect-ratio:16 / 9; }
+#attribute-ratio { display:inline-block; height:100%; }
+#fractional-ratio { display:block; width:auto; height:auto; max-height:101.3px; }
+.brand-row { display:flex; justify-content:center; width:100%; }
+.brand { display:flex; }
+.brand img { display:block; width:auto; height:auto; max-width:800px;
+  min-width:900px; padding:10px; border:2px solid; }
+</style>
+<h1>Empty Image Aspect Ratio</h1>
+<div class=wrap><a><img id=missing src=""></a></div>
+<div class=wrap><a><img id=alternative src="" alt="Alternative text"></a></div>
+<div class=wrap style="width:250px"><a><img id=attribute-ratio src="" width=400 height=200></a></div>
+<div class=wrap><img id=fractional-ratio src="" width=240 height=160></div>
+<div class=brand-row><div class=brand><img id=constrained-ratio src="" width=3334 height=625></div></div>

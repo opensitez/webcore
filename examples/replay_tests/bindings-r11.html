@@ -1,0 +1,56 @@
+<!DOCTYPE html>
+<title>replay fixture: r11 bindings</title>
+<script src="/resources/testharness.js"></script>
+<script src="/resources/testharnessreport.js"></script>
+<style>@container Name (width > 300px) { div { color: red } }</style>
+<canvas id="a" width="20" height="20"></canvas><canvas id="b" width="20" height="20"></canvas>
+<svg id="s" xmlns="http://www.w3.org/2000/svg"><image id="i" href="a" xlink:href="b"/></svg>
+<div id="target"></div>
+<script>
+  const SVG_NS = "http://www.w3.org/2000/svg";
+  test(() => {
+    const draw = (id, filter) => {
+      const ctx = document.getElementById(id).getContext("2d");
+      ctx.filter = filter;
+      ctx.fillStyle = "red";
+      ctx.fillRect(5, 5, 10, 10);
+      return document.getElementById(id).toDataURL();
+    };
+    assert_equals(draw("a", new CanvasFilter([{filter: "gaussianBlur", stdDeviation: 2}])), draw("b", "blur(2px)"));
+  }, "new CanvasFilter assigned to ctx.filter");
+
+  test(() => {
+    const rule = document.styleSheets[0].cssRules[0];
+    assert_equals(rule.containerName, "Name");
+    assert_equals(rule.containerQuery, "(width > 300px)");
+    assert_equals(rule.conditions[0].name, "Name");
+    const sheet = new CSSStyleSheet();
+    sheet.replaceSync("@container STYLE(--foo: bar) {}");
+    assert_equals(sheet.cssRules[0].containerQuery, "style(--foo: bar)");
+  }, "CSSContainerRule members, constructed sheets included");
+
+  test(() => {
+    const computed = getComputedStyle(document.getElementById("target"));
+    assert_true("font-size" in computed);
+    assert_false("not-a-property" in computed);
+  }, "in on a CSSStyleDeclaration");
+
+  test(() => {
+    const image = document.getElementById("i");
+    image.removeAttributeNS("http://www.w3.org/1999/xlink", "href");
+    assert_equals(image.getAttribute("href"), "a");
+    assert_false(image.hasAttribute("xlink:href"));
+    assert_equals(true.toString(), "true");
+  }, "removeAttributeNS and Boolean.toString");
+
+  test(() => {
+    const doc = document.implementation.createDocument(SVG_NS, "svg");
+    const image = doc.createElementNS(SVG_NS, "image");
+    doc.documentElement.appendChild(image);
+    document.getElementById("s").appendChild(document.adoptNode(image));
+    assert_equals(doc.documentElement.childNodes.length, 0);
+    const parsed = new DOMParser().parseFromString('<svg xmlns="http://www.w3.org/2000/svg"><rect id="r"/></svg>', "image/svg+xml");
+    document.getElementById("s").appendChild(parsed.documentElement);
+    assert_not_equals(document.getElementById("r"), null);
+  }, "createDocument, adoptNode and DOMParser");
+</script>

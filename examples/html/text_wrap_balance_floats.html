@@ -1,0 +1,34 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<title>Balanced wrapping with floats</title>
+<style>
+  body { margin: 24px; color: #18272a; background: white; font: 16px/24px sans-serif; }
+  h1 { font-size: 22px; }
+  h2 { margin: 24px 0 8px; font-size: 16px; }
+  .sample { display: flow-root; width: 20ch; margin-bottom: 12px;
+    outline: 1px solid #879a9e; font: 20px/20px monospace; }
+  .float { float: left; width: 10ch; height: 20px; background: #c9e9df; }
+  .right .float { float: right; }
+  .rtl { direction: rtl; }
+  .balance { text-wrap-style: balance; }
+  .groups { width: 15ch; }
+  .atomic-groups { width: 300px; }
+  .atom { display: inline-block; width: 60px; height: 20px;
+    vertical-align: top; background: #c9e9df; }
+</style>
+<h1>Balanced wrapping with floats</h1>
+<h2>Left float: auto, balance</h2>
+<div id="left-auto" class="sample"><i class="float"></i>aaaa aaaa aaaa aaaa aaaa aaaa</div>
+<div id="left-balance" class="sample balance"><i class="float"></i>aaaa aaaa aaaa aaaa aaaa aaaa</div>
+<h2>Right float: auto, balance</h2>
+<div id="right-auto" class="sample right"><i class="float"></i>aaaa aaaa aaaa aaaa aaaa aaaa</div>
+<div id="right-balance" class="sample right balance"><i class="float"></i>aaaa aaaa aaaa aaaa aaaa aaaa</div>
+<h2>RTL: auto, balance</h2>
+<div id="rtl-auto" class="sample rtl"><i class="float"></i>aaaa aaaa aaaa aaaa aaaa aaaa</div>
+<div id="rtl-balance" class="sample rtl balance"><i class="float"></i>aaaa aaaa aaaa aaaa aaaa aaaa</div>
+<h2>Independent forced-break groups</h2>
+<div id="groups" class="sample groups balance">aaaaaa aaaaaa aa<br>bbbbbb bbbbbb</div>
+<h2>Fixed-width items and independent forced breaks</h2>
+<div id="atomic-groups" class="sample atomic-groups balance"><span class="atom">A</span><span class="atom">A</span><span class="atom">A</span><span class="atom">A</span><span class="atom">A</span><span class="atom">A</span><span class="atom">A</span><span class="atom">A</span><br><span class="atom">B</span><span class="atom">B</span><span class="atom">B</span><span class="atom">B</span><span class="atom">B</span><span class="atom">B</span></div>
+</html>

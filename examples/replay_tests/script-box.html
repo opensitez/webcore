@@ -1,0 +1,15 @@
+<!DOCTYPE html>
+<title>replay fixture: a script builds the box (passes)</title>
+<link rel="match" href="script-box-ref.html">
+<style>body { margin: 0 } .box { width: 100px; height: 100px; background: green }</style>
+<body>
+<script>
+  // Built by script; the reference has it in markup.
+  var box = document.createElement("div");
+  box.className = "box";
+  document.body.appendChild(box);
+  requestAnimationFrame(function () {
+    box.style.marginLeft = "20px";
+  });
+</script>
+</body>

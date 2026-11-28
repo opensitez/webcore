@@ -1,0 +1,31 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Inline Column Fragments</title>
+<style>
+body { margin:24px; font:16px/24px sans-serif; color:#28485c; background:white; }
+h1 { font-size:24px; }
+h2 { font-size:18px; margin:16px 0 8px; }
+.columns { width:360px; max-width:100%; columns:2; column-gap:24px;
+  column-rule:2px solid #346f91; border:1px solid #aaa; margin-bottom:16px; }
+.atom { display:inline-block; vertical-align:top; width:24px; height:12px; background:#13775a; }
+.rtl { direction:rtl; }
+.overflow { height:48px; column-fill:auto; overflow:auto; }
+.positioned { position:relative; }
+.marker { position:absolute; width:6px; height:6px; background:#a23557; }
+.large { font-size:24px; line-height:32px; }
+</style>
+<h1>Inline Column Fragments</h1>
+<h2>Measured lines</h2>
+<section id="basic" class="columns">First column<br>Second line<br>Third line<br>Last column</section>
+<h2>Nested inline boxes</h2>
+<section id="nested" class="columns"><span id="owner">First column<br>Second line<br><span class="atom"></span>Third line<br>Last column</span></section>
+<h2>RTL progression</h2>
+<section id="rtl" class="columns rtl"><span>First column<br>Second line<br><span class="atom"></span>Third line<br>Last column</span></section>
+<h2>Overflow columns</h2>
+<section id="overflow" class="columns overflow">One<br>Two<br>Three<br>Four<br>Five<br>Six</section>
+<h2>Measured mixed metrics</h2>
+<section id="metrics" class="columns">One<br><span class="large">Two</span><br>Three<br>Four</section>
+<h2>Positioned marker</h2>
+<section id="positioned" class="columns positioned">One<br>Two<br><i class="marker"></i>Three<br>Four</section>
+<h2>Empty and trailing breaks</h2>
+<section id="breaks" class="columns">One<br><br>Three<br>Four<br></section>

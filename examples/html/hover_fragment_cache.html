@@ -9,6 +9,10 @@ body { margin: 24px; font: 16px Arial, sans-serif; }
 #size:hover { width: 320px; }
 #inline:hover { background: #fe8; }
 #inline:hover + span { background: #acf; }
+#heading-row { width: 250px; color: black; }
+#heading { margin: 0; }
+#heading:hover { color: #bd2020; }
+#heading a { color: inherit; text-decoration: none; }
 </style>
 Prefix text
 <div id="paint" class="row">Paint-only hover</div>
@@ -16,4 +20,8 @@ Prefix text
 <div id="size" class="row">Width-changing hover</div>
 Footer text
 <div id="end">End of document</div>
+<div id="heading-row">
+ <bsp-headline><h3 id="heading"><a>Inherited headline</a></h3></bsp-headline>
+ <div id="heading-footer">Block footer</div><span id="heading-tail">Untouched tail</span>
+</div>
 </html>

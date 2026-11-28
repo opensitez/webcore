@@ -1,0 +1,37 @@
+<!doctype html>
+<title>Scripted iframe navigation and window tasks</title>
+<script src="/resources/testharness.js"></script>
+<script src="/resources/testharnessreport.js"></script>
+<body>
+<script>
+promise_test(async t => {
+    const frame = document.createElement("iframe");
+    const nextLoad = () => new Promise(resolve => frame.addEventListener("load", resolve, {once: true}));
+    const messages = [];
+    let reply;
+    const received = new Promise(resolve => { reply = resolve; });
+    addEventListener("message", t.step_func(event => {
+        assert_equals(event.source, frame.contentWindow);
+        messages.push(event.data);
+        if (event.data === "pong") reply();
+    }));
+    const firstLoad = nextLoad();
+    frame.srcdoc = "<body><script>setTimeout(() => parent.postMessage('stale', '*'), 15)<\/script>";
+    // The srcdoc assignment is processed while the element is detached.
+    await new Promise(resolve => setTimeout(resolve, 1));
+    document.body.appendChild(frame);
+    const proxy = frame.contentWindow;
+    assert_true(proxy !== null);
+    await firstLoad;
+    const secondLoad = nextLoad();
+    frame.removeAttribute("srcdoc");
+    frame.src = "data:text/html," + encodeURIComponent("<body><script>onmessage = ({data}) => { if (data === 'ping') " +
+        "requestAnimationFrame(() => requestAnimationFrame(() => Promise.resolve().then(" +
+        "() => parent.postMessage('pong', '*')))); };<\/script>");
+    await secondLoad;
+    assert_equals(frame.contentWindow, proxy);
+    proxy.postMessage("ping", "*");
+    await received;
+    assert_array_equals(messages, ["pong"]);
+}, "Navigation preserves the WindowProxy, replaces the old timers, and drives the new realm");
+</script>

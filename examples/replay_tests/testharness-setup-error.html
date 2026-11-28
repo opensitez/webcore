@@ -1,0 +1,13 @@
+<!DOCTYPE html>
+<title>replay fixture: promise setup rejection</title>
+<script src="/resources/testharness.js"></script>
+<script src="/resources/testharnessreport.js"></script>
+<script>
+  promise_setup(function () {
+    return Promise.reject(new Error("setup rejected"));
+  }, { explicit_done: true });
+  promise_test(function () {
+    assert_unreached("A test cannot run after setup fails");
+    return Promise.resolve();
+  }, "test queued after rejected setup");
+</script>

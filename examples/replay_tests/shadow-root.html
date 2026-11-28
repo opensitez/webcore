@@ -1,0 +1,86 @@
+<!doctype html><meta charset="utf-8">
+<script src="/resources/testharness.js"></script>
+<div id="light"><p class="leaf">light</p></div>
+<div id="open-host"></div>
+<div id="closed-host"></div>
+<div id="declarative-host"><template shadowrootmode="open"><span id="declarative-leaf">declarative</span></template></div>
+<script>
+test(() => {
+    const host = document.getElementById("open-host");
+    assert_equals(host.shadowRoot, null);
+    const root = host.attachShadow({mode: "open"});
+    assert_true(root instanceof ShadowRoot);
+    assert_true(root instanceof DocumentFragment);
+    assert_true(root instanceof Node);
+    assert_equals(Object.prototype.toString.call(root), "[object ShadowRoot]");
+    assert_equals(root.host, host);
+    assert_equals(root.mode, "open");
+    assert_equals(host.shadowRoot, root);
+    assert_equals(root.parentNode, null);
+    assert_equals(root.nodeType, Node.DOCUMENT_FRAGMENT_NODE);
+    assert_equals(root.nodeName, "#document-fragment");
+    assert_true(root.isConnected);
+    assert_throws_js(TypeError, () => new ShadowRoot());
+}, "open root preserves native identity and inheritance");
+
+test(() => {
+    const host = document.getElementById("closed-host");
+    const root = host.attachShadow({mode: "closed", delegatesFocus: true, slotAssignment: "manual",
+        clonable: true, serializable: true});
+    assert_equals(host.shadowRoot, null);
+    assert_equals(root.mode, "closed");
+    assert_equals(root.host, host);
+    assert_true(root.delegatesFocus);
+    assert_true(root.clonable);
+    assert_true(root.serializable);
+    assert_equals(root.slotAssignment, "manual");
+    assert_throws_dom("NotSupportedError", () => host.attachShadow({mode: "open"}));
+    assert_equals(host.shadowRoot, null);
+    const leaf = document.createElement("div");
+    leaf.setAttribute("id", "closed-leaf");
+    assert_equals(root.appendChild(leaf), leaf);
+    assert_equals(root.querySelector("#closed-leaf"), leaf);
+    assert_equals(leaf.parentNode, root);
+    assert_equals(leaf.getRootNode(), root);
+    assert_equals(leaf.getRootNode({composed: true}), document);
+    assert_true(leaf.isConnected);
+    assert_equals(host.querySelector("#closed-leaf"), null);
+    assert_equals(document.getElementById("closed-leaf"), null);
+}, "closed root stays usable via its returned reference");
+
+test(() => {
+    const host = document.createElement("section");
+    const root = host.attachShadow({mode: {toString() { return "open"; }}});
+    assert_false(root.isConnected);
+    root.append("prefix", document.createElement("b"));
+    assert_equals(root.childNodes.length, 2);
+    assert_equals(root.textContent, "prefix");
+    assert_equals(root.querySelector("b"), root.children[0]);
+    root.innerHTML = '<p class="leaf">inside</p><p class="leaf">second</p>';
+    assert_equals(root.innerHTML, '<p class="leaf">inside</p><p class="leaf">second</p>');
+    assert_equals(root.querySelectorAll(".leaf").length, 2);
+    assert_equals(root.querySelector(".leaf").textContent, "inside");
+    assert_equals(host.shadowRoot, root);
+    document.body.appendChild(host);
+    assert_true(root.isConnected);
+    assert_equals(document.querySelectorAll(".leaf").length, 1);
+}, "detached root supports append, scoped queries, and markup replacement");
+
+test(() => {
+    const host = document.getElementById("declarative-host");
+    const root = host.shadowRoot;
+    assert_true(root instanceof ShadowRoot);
+    assert_equals(root.host, host);
+    assert_equals(root.querySelector("#declarative-leaf").textContent, "declarative");
+}, "existing declarative roots use the same wrappers");
+
+test(() => {
+    const element = document.createElement("div");
+    assert_throws_js(TypeError, () => element.attachShadow({}));
+    assert_throws_js(TypeError, () => element.attachShadow({mode: "open", slotAssignment: "OTHER"}));
+    assert_equals(element.shadowRoot, null);
+    assert_throws_js(TypeError, () => Element.prototype.attachShadow.call(document.createTextNode("t"), {mode: "open"}));
+    assert_throws_dom("NotSupportedError", () => document.createElement("a").attachShadow({mode: "open"}));
+    assert_throws_dom("NotSupportedError", () => document.createElementNS("http://www.w3.org/2000/svg", "div").attachShadow({mode: "open"}));
+}, "attachment validates dictionary conversion, receiver, and host eligibility");
+</script>

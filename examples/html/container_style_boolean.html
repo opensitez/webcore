@@ -1,0 +1,30 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Container Style Boolean Features</title>
+<style>
+body { margin:24px; font:16px/24px sans-serif; }
+.panel { container-name:panel; width:320px; padding:12px; color:#123456;
+  border:1px solid #687778; --on:ready; }
+.probe { height:36px; margin:4px; padding-inline:8px; color:white; background:#b92b38; }
+.unknown { background:#13775a; }
+#paint { color:#346f91; width:280px; margin-top:20px; border:3px solid;
+  column-count:2; column-rule:3px solid currentcolor; }
+#inherit-parent { color:#346f91; width:280px; margin-top:20px; border:3px solid; }
+#inherit-child { color:#a23557; height:36px; border:3px solid; border-color:inherit; }
+@container panel style(display) { .display { background:#13775a; } }
+@container panel style(not (position)) { .position { background:#13775a; } }
+@container panel style((padding) and (not (margin))) { .shorthand { background:#13775a; } }
+@container panel not style(future-property:red) { .unknown { background:#b92b38; } }
+@container panel style((--on:ready) or (future-property:red)) { .unknown { background:#b92b38; } }
+@container panel style(future-property:red), panel style(--on:ready) { .comma { background:#13775a; } }
+</style>
+<h1>Container Style Boolean Features</h1>
+<div class="panel">
+ <div class="probe display">Noninitial display</div>
+ <div class="probe position">Initial position</div>
+ <div class="probe shorthand">Shorthand initials</div>
+ <div class="probe unknown">Unsupported feature</div>
+ <div class="probe comma">Independent alternative</div>
+</div>
+<div id="paint">First column<br>Second line<br>Third line<br>Last column</div>
+<div id="inherit-parent"><div id="inherit-child">Inherited currentColor</div></div>

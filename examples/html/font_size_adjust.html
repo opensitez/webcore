@@ -1,0 +1,37 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<title>Font Size Adjust and Reset-Only Font Longhands</title>
+<style>
+body { margin:16px; color:#202124; background:white; font:14px/1.5 sans-serif }
+section { margin-bottom:16px; border-bottom:1px solid #bbb }
+h2 { font:14px/20px sans-serif; margin:0 }
+p { margin:4px 0; font-family:Arial; line-height:40px }
+/* Arial's x-height is 1062/2048 em: 0.77783 normalizes 20px text to a 30px used size. */
+#adjust { font-size:20px; font-size-adjust:0.77783 }
+.reference-30 { font-size:30px }
+#from-font { font-size:20px; font-size-adjust:from-font }
+.reference-20 { font-size:20px }
+#reset { font-size-adjust:0.77783; font-optical-sizing:none; font-language-override:"TRK"; font:20px Arial }
+#inherit { font-size:20px; font-size-adjust:0.77783 }
+#inherit span { font-size-adjust:inherit }
+#caption { font:italic 700 30px serif; font:caption }
+.system-reference { font:13px system-ui }
+#small { font:italic 700 30px serif; font:small-caption }
+.small-reference { font:11px system-ui }
+#status { font:italic 700 30px serif; font:status-bar }
+.status-reference { font:10px system-ui }
+</style>
+<section><h2>font-size-adjust scales the used size; em units keep the computed size</h2>
+<p id="adjust">Same glyph size xHx</p><p class="reference-30">Same glyph size xHx</p></section>
+<section><h2>from-font keeps the first available font's own aspect</h2>
+<p id="from-font">Same glyph size xHx</p><p class="reference-20">Same glyph size xHx</p></section>
+<section><h2>The font shorthand resets font-size-adjust, optical sizing and language override</h2>
+<p id="reset">Same glyph size xHx</p><p class="reference-20">Same glyph size xHx</p></section>
+<section><h2>font-size-adjust is inherited</h2>
+<p id="inherit"><span>Same glyph size xHx</span></p><p class="reference-30">Same glyph size xHx</p></section>
+<section><h2>System font keywords replace every prior subproperty</h2>
+<p id="caption">Caption system font</p><p class="system-reference">Caption system font</p>
+<p id="small">Small caption system font</p><p class="small-reference">Small caption system font</p>
+<p id="status">Status bar system font</p><p class="status-reference">Status bar system font</p></section>
+</html>

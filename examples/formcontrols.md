@@ -621,7 +621,7 @@ scheduler allocation, not the larger raster/presentation bottlenecks above.
 - Follow-up verification after constraint/selector integration: all 258 form,
   696 CSS and 55 selector tests pass. The preceding label-paint verification
   passes all 113 render and 47 BrowserView tests. The browser example passes
-  `cargo check --offline --example browser`; the release GUI used for label
+  `cargo check --offline -p browser`; the release GUI used for label
   inspection was built before the subsequent constraint/selector integration.
 
 - Textarea rows/cols now use the HTML positive-integer defaults (20 columns,

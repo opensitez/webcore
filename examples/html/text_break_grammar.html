@@ -1,0 +1,34 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Text Break Keyword Grammar</title>
+<style>
+body { margin:24px; font:16px/24px sans-serif; }
+h1 { font-size:24px; }
+.sample { width:140px; border:1px solid #628097; margin:12px 0;
+  hyphens:none; word-break:break-all; overflow-wrap:anywhere; }
+#invalid { hyphens:unknown; word-break:unknown; overflow-wrap:unknown; }
+#escaped { hyphens:N\4f NE; word-break:BREAK-\61 LL; word-wrap:ANY\77 HERE; }
+#variable { --h:NONE; --b:BREAK-ALL; --w:ANYWHERE;
+  hyphens:var(--h); word-break:var(--b); word-wrap:var(--w); }
+#feature { color:#b02035; }
+@supports (hyphens:N\4f NE) and (word-break:BREAK-\61 LL) and (word-wrap:ANY\77 HERE) {
+  #feature { color:#13775a; }
+}
+.query-scope { container-name:breaks; }
+#noninitial { hyphens:auto; word-break:keep-all; word-wrap:anywhere; }
+.query-result { color:#b02035; }
+@container breaks style((hyphens) and (word-break) and (word-wrap) and (overflow-wrap)) {
+  #changed-query { color:#13775a; }
+}
+@container breaks style(not ((hyphens) or (word-break) or (word-wrap) or (overflow-wrap))) {
+  #initial-query { color:#13775a; }
+}
+</style>
+<h1>Text Break Keyword Grammar</h1>
+<div id="reference" class="sample">abcdefghijklmno&#173;pqrstuvwxyz</div>
+<div id="invalid" class="sample">abcdefghijklmno&#173;pqrstuvwxyz</div>
+<div id="escaped" class="sample">abcdefghijklmno&#173;pqrstuvwxyz</div>
+<div id="variable" class="sample">abcdefghijklmno&#173;pqrstuvwxyz</div>
+<div id="feature" class="sample">abcdefghijklmno&#173;pqrstuvwxyz</div>
+<div id="noninitial" class="query-scope"><p id="changed-query" class="query-result">Noninitial text-break keywords</p></div>
+<div id="initial" class="query-scope"><p id="initial-query" class="query-result">Initial text-break keywords</p></div>

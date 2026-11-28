@@ -1,0 +1,46 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<title>SVG text whitespace</title>
+<style>
+body { margin: 20px; background: white; color: #18272a; font: 14px/20px sans-serif; }
+h1 { font-size: 22px; }
+h2 { margin: 18px 0 6px; font-size: 14px; }
+.pair { display: flex; flex-wrap: wrap; gap: 12px; }
+svg { display: block; width: 280px; height: 60px; background: #eef4f2; }
+text { font: 24px monospace; fill: #185642; }
+.preserve { white-space: pre; }
+.collapse { white-space: normal; }
+</style>
+<h1>SVG text whitespace</h1>
+<h2>CSS collapse / reference</h2>
+<div class="pair">
+<svg id="collapse"><text x="12" y="38" class="collapse">  A   B  </text></svg>
+<svg id="collapse-reference"><text x="12" y="38">A B</text></svg>
+</div>
+<h2>Cross-span collapse / reference</h2>
+<div class="pair">
+<svg id="spans"><text x="12" y="38" class="collapse"> A <tspan>  B  </tspan> C </text></svg>
+<svg id="spans-reference"><text x="12" y="38">A B C</text></svg>
+</div>
+<h2>Inherited XML preservation / reference</h2>
+<div class="pair">
+<svg id="xml" xml:space="preserve"><text x="12" y="38">A  B</text></svg>
+<svg id="xml-reference"><text x="12" y="38" class="preserve">A  B</text></svg>
+</div>
+<h2>Author CSS overrides XML preservation / reference</h2>
+<div class="pair">
+<svg id="override" xml:space="preserve"><text x="12" y="38" class="collapse"> A  B </text></svg>
+<svg id="override-reference"><text x="12" y="38">A B</text></svg>
+</div>
+<h2>Collapsed characters do not consume position lists / reference</h2>
+<div class="pair">
+<svg id="positions"><text x="12 50 90" y="38" class="collapse">  A   B  </text></svg>
+<svg id="positions-reference"><text x="12 50 90" y="38">A B</text></svg>
+</div>
+<h2>Text path cross-span collapse / reference</h2>
+<div class="pair">
+<svg id="path"><defs><path id="line" d="M12 38H270"/></defs><text class="collapse"><textPath href="#line"> A <tspan>  B  </tspan> C </textPath></text></svg>
+<svg id="path-reference"><defs><path id="line-reference" d="M12 38H270"/></defs><text><textPath href="#line-reference">A B C</textPath></text></svg>
+</div>
+</html>

@@ -1,0 +1,61 @@
+<!doctype html>
+<title>wcdriver assertion contracts</title>
+<script src="/resources/testharness.js"></script>
+<script>
+test(() => {
+  assert_throws_js(TypeError, () => { throw new TypeError("expected"); });
+}, "exact error constructor");
+test(() => {
+  assert_throws_js(TypeError, () => { throw new RangeError("wrong"); });
+}, "wrong error constructor");
+test(() => {
+  assert_throws_js(Error, () => { throw new TypeError("derived"); });
+}, "derived error constructor");
+test(() => {
+  assert_throws_js(Error, () => { assert_unreached("nested assertion"); });
+}, "nested assertion propagates");
+test(() => {
+  const token = Symbol("token");
+  assert_equals(token, token);
+  assert_throws_exactly(token, () => { throw token; });
+  assert_throws_exactly(NaN, () => { throw NaN; });
+}, "exact thrown values");
+test(() => {
+  assert_throws_exactly(-0, () => { throw 0; });
+}, "signed zero mismatch");
+test(() => {
+  const key = Symbol("key");
+  const obj = Object.create({ inherited: 1 });
+  Object.defineProperty(obj, key, { get() { assert_unreached("getter invoked"); } });
+  assert_own_property(obj, key);
+  assert_not_own_property(obj, "inherited");
+  assert_inherits(obj, "inherited");
+}, "own and inherited property keys");
+test(() => { assert_inherits({ x: 1 }, "x"); }, "own property is not inherited");
+promise_test(t => promise_rejects_js(t, TypeError, Promise.reject(new TypeError())), "correct rejection constructor");
+promise_test(t => promise_rejects_js(t, TypeError, Promise.reject(new RangeError())), "wrong rejection constructor");
+promise_test(t => promise_rejects_js(t, TypeError, Promise.resolve(5)), "fulfilled promise");
+promise_test(t => {
+  const reason = Object.create(null);
+  return promise_rejects_exactly(t, reason, Promise.reject(reason));
+}, "exact rejection identity");
+promise_test(t => promise_rejects_exactly(t, {}, Promise.reject({})), "wrong rejection identity");
+promise_test(t => promise_rejects_dom(t, "InvalidStateError",
+    Promise.reject(new DOMException("expected", "InvalidStateError"))), "correct DOM rejection name");
+promise_test(t => promise_rejects_dom(t, 11, DOMException,
+    Promise.reject(new DOMException("expected", "InvalidStateError"))), "explicit DOM rejection constructor");
+promise_test(t => promise_rejects_dom(t, "INVALID_STATE_ERR",
+    Promise.reject(new DOMException("expected", "InvalidStateError"))), "legacy DOM rejection code name");
+promise_test(t => promise_rejects_dom(t, "InvalidStateError",
+    Promise.reject(new DOMException("wrong", "AbortError"))), "wrong DOM rejection name");
+promise_test(t => {
+  const error = new Error("wrong interface");
+  error.name = "InvalidStateError";
+  return promise_rejects_dom(t, "InvalidStateError", Promise.reject(error));
+}, "same-name JavaScript error is rejected");
+promise_test(t => promise_rejects_dom(t, "InvalidStateError", Promise.resolve("wrong")),
+    "fulfilled DOM assertion promise");
+promise_test(t => promise_rejects_dom(t, "InvalidStateError", Promise.resolve().then(() => {
+  assert_unreached("nested DOM rejection assertion");
+})), "nested DOM rejection assertion propagates");
+</script>

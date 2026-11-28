@@ -1,0 +1,43 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Writing Mode Contexts</title>
+<style>
+body { margin:24px; font:16px/24px sans-serif; }
+main { display:grid; grid-template-columns:340px 340px; gap:20px; }
+h2 { font-size:18px; line-height:24px; margin:12px 0; }
+.parent { width:320px; height:160px; padding:12px; border:1px solid #687778; }
+.vertical { writing-mode:vertical-rl; }
+.contents { display:contents; writing-mode:horizontal-tb; }
+.stack { writing-mode:horizontal-tb; width:280px; }
+.row { height:36px; margin:4px; padding-inline:8px; background:#13775a; color:white; }
+#bypass .contents { writing-mode:vertical-rl; }
+#changing:hover { writing-mode:vertical-rl; }
+@media (max-width:760px) { main { grid-template-columns:340px; } }
+</style>
+<h1>Writing Mode Contexts</h1>
+<main>
+<section>
+ <h2>Vertical Parent</h2>
+ <div class="parent vertical">
+  <div class="contents"><div class="stack" id="vertical-stack">
+   <div class="row">First</div><div class="row">Second</div><div class="row">Third</div>
+  </div></div>
+ </div>
+</section>
+<section>
+ <h2>Transparent Wrapper</h2>
+ <div class="parent" id="bypass">
+  <div class="contents"><div class="stack" id="bypass-stack">
+   <div class="row">First</div><div class="row">Second</div><div class="row">Third</div>
+  </div></div>
+ </div>
+</section>
+<section>
+ <h2>Hover Boundary</h2>
+ <div class="parent" id="changing">
+  <div class="contents"><div class="stack" id="hover-stack">
+   <div class="row">First</div><div class="row">Second</div><div class="row">Third</div>
+  </div></div>
+ </div>
+</section>
+</main>

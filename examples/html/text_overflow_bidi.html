@@ -1,0 +1,56 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<title>Bidi text-overflow comparison</title>
+<style>
+  body { margin: 24px; font: 16px/24px Arial, sans-serif; color: #123456; background: white; }
+  h1 { font-size: 22px; }
+  h2 { margin: 20px 0 6px; font-size: 16px; }
+  .case { width: 144px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+    outline: 1px solid #999; margin-bottom: 8px; }
+  .rtl { direction: rtl; }
+  .red { color: #b32030; }
+  .green { color: #087847; }
+  .narrow { width: 2px; }
+  .first-whitespace { width: 1.5ch; font-family: monospace; }
+  .first-tab { width: 8.5ch; }
+  .wide { width: 320px; text-overflow: clip; }
+  .scrolled { width: 112px; }
+</style>
+<h1>Bidi text-overflow</h1>
+<h2>CSS Overflow 4 examples</h2>
+<div id="spec-ltr" class="case" style="width:9ch;font-family:monospace">&#x5e9;&#x5dc;&#x5d5;&#x5dd; 123456</div>
+<div id="spec-rtl" class="case rtl" style="width:9ch;font-family:monospace">&#x5e9;&#x5dc;&#x5d5;&#x5dd; 123456</div>
+<h2>Mixed visual runs</h2>
+<div id="mixed-ltr" class="case">abc&#x5d0;&#x5d1;&#x5d2;&#x5d3;&#x5d4;&#x5d5;123456789</div>
+<div id="mixed-rtl" class="case rtl">abc&#x5d0;&#x5d1;&#x5d2;&#x5d3;&#x5d4;&#x5d5;123456789</div>
+<div id="mixed-control" class="case wide">abc&#x5d0;&#x5d1;&#x5d2;&#x5d3;&#x5d4;&#x5d5;123456789</div>
+<div id="rtl-latin" class="case rtl">abcdefghijklmnopqrstuvwxyz</div>
+<div id="rtl-left-aligned" class="case rtl" style="text-align:left">abcdefghijklmnopqrstuvwxyz</div>
+<h2>Arabic joining context</h2>
+<div id="arabic-rtl" class="case rtl" lang="ar">&#x645;&#x631;&#x62d;&#x628;&#x627; &#x628;&#x627;&#x644;&#x639;&#x627;&#x644;&#x645; &#x627;&#x644;&#x62c;&#x645;&#x64a;&#x644; ABC123</div>
+<div id="arabic-ltr" class="case" lang="ar">ABC123 &#x645;&#x631;&#x62d;&#x628;&#x627; &#x628;&#x627;&#x644;&#x639;&#x627;&#x644;&#x645; &#x627;&#x644;&#x62c;&#x645;&#x64a;&#x644;</div>
+<div id="arabic-control" class="case wide rtl" lang="ar">&#x645;&#x631;&#x62d;&#x628;&#x627; &#x628;&#x627;&#x644;&#x639;&#x627;&#x644;&#x645; &#x627;&#x644;&#x62c;&#x645;&#x64a;&#x644; ABC123</div>
+<h2>Styled runs and combining graphemes</h2>
+<div id="styled-ltr" class="case">ab<span class="red">&#x5d0;&#x5b7;&#x5d1;</span><span class="green">&#x5d2;&#x5d3;&#x5d4;</span>123456789</div>
+<div id="styled-rtl" class="case rtl">ab<span class="red">&#x5d0;&#x5b7;&#x5d1;</span><span class="green">&#x5d2;&#x5d3;&#x5d4;</span>123456789</div>
+<div id="split-grapheme" class="case" style="width:67px">ab<span class="red">c</span><span class="green">&#x301;d</span>&#x5d0;&#x5d1;&#x5d2;&#x5d3;&#x5d4;123456789</div>
+<div id="marker-block-paint" class="case">ab&#x5d0;&#x5d1;<span class="red" style="font-size:24px;font-weight:bold">&#x5d2;&#x5d3;&#x5d4;123456789</span></div>
+<h2>First visual item, clipped marker</h2>
+<div id="narrow-ltr" class="case narrow">&#x5e9;&#x5dc;&#x5d5;&#x5dd; 123456</div>
+<div id="narrow-rtl" class="case narrow rtl">&#x5e9;&#x5dc;&#x5d5;&#x5dd; 123456</div>
+<h2>Leading whitespace and first-character clipping</h2>
+<div id="first-space-ltr" class="case first-whitespace" style="white-space:pre"> ABC&#x5d0;&#x5d1;123456</div>
+<div id="first-space-rtl" class="case first-whitespace rtl" style="white-space:pre"> &#x5d0;&#x5d1;&#x5d2;ABC123456</div>
+<div id="first-tab-ltr" class="case first-whitespace first-tab" style="white-space:pre;tab-size:8">&#9;ABC&#x5d0;&#x5d1;1234567890123456</div>
+<div id="first-tab-rtl" class="case first-whitespace first-tab rtl" style="white-space:pre;tab-size:8">&#9;&#x5d0;&#x5d1;&#x5d2;ABC1234567890123456</div>
+<div id="first-nbsp-ltr" class="case first-whitespace">&nbsp;ABC&#x5d0;&#x5d1;123456</div>
+<div id="first-nbsp-rtl" class="case first-whitespace rtl">&nbsp;&#x5d0;&#x5d1;&#x5d2;ABC123456</div>
+<div id="first-collapsed-ltr" class="case narrow"> &#9;  ABC&#x5d0;&#x5d1;123456</div>
+<div id="first-collapsed-rtl" class="case narrow rtl"> &#9;  &#x5d0;&#x5d1;&#x5d2;ABC123456</div>
+<h2>Plain and marked physical edges</h2>
+<div id="plain-left" class="case scrolled">abc&#x5d0;&#x5d1;&#x5d2;&#x5d3;&#x5d4;&#x5d5;123456789</div>
+<div id="two-markers" class="case scrolled" style="text-overflow:ellipsis ellipsis">abc&#x5d0;&#x5d1;&#x5d2;&#x5d3;&#x5d4;&#x5d5;123456789</div>
+<div id="physical-right" class="case rtl" style="text-overflow:clip ellipsis">abc&#x5d0;&#x5d1;&#x5d2;&#x5d3;&#x5d4;&#x5d5;123456789</div>
+<div id="resize-target" class="case" style="width:40vw;max-width:240px">abc<span class="red">&#x5d0;&#x5d1;&#x5d2;&#x5d3;&#x5d4;</span>123456789</div>
+</html>

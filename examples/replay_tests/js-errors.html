@@ -1,0 +1,17 @@
+<!DOCTYPE html>
+<title>replay fixture: page errors and console calls (the pixels pass)</title>
+<link rel="match" href="script-box-ref.html">
+<style>body { margin: 0 } .box { width: 100px; height: 100px; background: green; margin-left: 20px }</style>
+<body>
+<div class="box"></div>
+<script>
+  console.log("loaded", 1 + 1);
+  console.warn("careful");
+  Promise.reject("nope");
+  setTimeout(function () {
+    var missing;
+    console.error("about to fail");
+    missing.x;
+  }, 0);
+</script>
+</body>

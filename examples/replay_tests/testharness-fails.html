@@ -1,0 +1,8 @@
+<!DOCTYPE html>
+<title>replay fixture: a failing testharness.js subtest</title>
+<script src="/resources/testharness.js"></script>
+<script src="/resources/testharnessreport.js"></script>
+<script>
+  test(function () { assert_equals(1 + 1, 2); }, "passes");
+  test(function () { assert_equals("a", "b", "letters"); }, "fails on purpose");
+</script>

@@ -1,0 +1,30 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Decoration Owner Units</title>
+<style>
+body { margin:24px; color:#18343a; background:white; font:20px/1.5 monospace; }
+h1 { font:24px/1.5 sans-serif; }
+h2 { font:18px/1.5 sans-serif; }
+.source { font-size:20px; line-height:100px; }
+.target { font-size:40px; text-decoration:underline #b52b55;
+  text-decoration-thickness:inherit; text-decoration-skip-ink:none; }
+.probe { display:inline-block; height:4px; background:#18343a; }
+#ch-source { text-decoration-thickness:1ch; }
+#ch-probe { width:1ch; }
+#mixed-source { text-decoration-thickness:calc(10% + 1ch); }
+#root-source { text-decoration-thickness:1rch; }
+#root-probe { width:1rch; }
+.outer { width:300px; container-type:inline-size; }
+.inner { width:100px; container-type:inline-size; text-decoration-thickness:inherit; }
+#container-source { text-decoration-thickness:10cqi; }
+#container-mixed-source { text-decoration-thickness:calc(10% + 1ch + 10cqi); }
+.target { white-space:nowrap; }
+</style>
+<h1>Decoration Owner Units</h1>
+<h2>Measured declaring font</h2>
+<div class=source id=ch-source><i class=probe id=ch-probe></i><span class=target id=ch-inherited>Inherited ch</span></div>
+<div class=source id=mixed-source><span class=target id=mixed-inherited>Mixed percent and ch</span></div>
+<div class=source id=root-source><i class=probe id=root-probe></i><span class=target id=root-inherited>Inherited root ch</span></div>
+<h2>Nested query containers</h2>
+<div class=outer id=outer><div class=source id=container-source><div class=inner id=inner><span class=target id=container-inherited>Inherited cqi</span></div></div></div>
+<div class=outer id=mixed-outer><div class=source id=container-mixed-source><div class=inner><span class=target id=container-mixed-inherited>Mixed owner contexts</span></div></div></div>

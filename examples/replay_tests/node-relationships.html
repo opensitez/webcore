@@ -1,0 +1,40 @@
+<!doctype html>
+<title>Node identity, containment and normalization</title>
+<script src="/resources/testharness.js"></script>
+<body><section id="parent"><i></i><b></b></section>
+<script>
+test(() => {
+    const parent = document.getElementById("parent");
+    const [a, b] = parent.children;
+    assert_true(document instanceof Node);
+    assert_true(a instanceof Node);
+    assert_equals(document.documentElement.parentNode, document);
+    assert_equals(a.getRootNode(), document);
+    assert_true(document.contains(a));
+    assert_false(a.contains(document));
+    assert_true(parent.hasChildNodes());
+    assert_true(a.isSameNode(parent.firstChild));
+    assert_false(a.isSameNode(null));
+    assert_equals(a.compareDocumentPosition(b), Node.DOCUMENT_POSITION_FOLLOWING);
+    assert_equals(parent.compareDocumentPosition(a),
+        Node.DOCUMENT_POSITION_CONTAINED_BY | Node.DOCUMENT_POSITION_FOLLOWING);
+    assert_true(a.isEqualNode(a.cloneNode()));
+    a.appendChild(document.createTextNode("one"));
+    a.appendChild(document.createTextNode("two"));
+    a.normalize();
+    assert_equals(a.childNodes.length, 1);
+    assert_equals(a.textContent, "onetwo");
+}, "Connected nodes use the document identity and Webcore tree operations");
+test(() => {
+    const xml = document.implementation.createDocument(null, "root");
+    const child = xml.createElement("leaf");
+    xml.documentElement.appendChild(child);
+    assert_equals(child.getRootNode(), xml);
+    assert_true(xml.contains(child));
+    assert_false(document.contains(child));
+    assert_equals(xml.compareDocumentPosition(child), 20);
+    child.remove();
+    assert_equals(child.getRootNode(), child);
+    assert_true((xml.compareDocumentPosition(child) & Node.DOCUMENT_POSITION_DISCONNECTED) !== 0);
+}, "Detached documents and detached elements keep distinct roots");
+</script>

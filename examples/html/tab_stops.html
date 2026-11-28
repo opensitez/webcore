@@ -16,6 +16,11 @@ body { margin:24px; font:16px sans-serif; }
 #break { white-space:break-spaces; width:60px; }
 #hang-overflow { white-space:pre-wrap; text-align:right; width:20px; }
 #minimum { white-space:pre-wrap; width:min-content; }
+.rtl { direction:rtl; }
+#rtl-number { tab-size:4; }
+#rtl-zero { tab-size:0; }
+#rtl-normal { white-space:normal; }
+#rtl-nowrap { white-space:nowrap; }
 </style>
 <h1>Tab stops</h1>
 <div id="length" class="probe">A&#9;<span id="length-stop" class="marker"></span>B</div>
@@ -31,3 +36,11 @@ body { margin:24px; font:16px sans-serif; }
 <div id="break" class="probe">A&#9;BB&#9;C</div>
 <div id="hang-overflow" class="probe">A  </div>
 <div id="minimum" class="probe">A&#9;BB&#9;C</div>
+<div id="rtl-number" class="probe rtl"><span id="rtl-number-before">&#1488;&#1489;</span>&#9;<span id="rtl-number-after">&#1490;&#1491;</span></div>
+<div id="rtl-length" class="probe rtl"><span id="rtl-length-before">&#1488;&#1489;</span>&#9;<span id="rtl-length-after">&#1490;&#1491;</span></div>
+<div id="rtl-zero" class="probe rtl"><span id="rtl-zero-before">&#1488;&#1489;</span>&#9;<span id="rtl-zero-after">&#1490;&#1491;</span></div>
+<div id="rtl-latin" class="probe rtl"><span id="rtl-latin-before">AB</span>&#9;<span id="rtl-latin-after">CD</span></div>
+<div id="rtl-mixed" class="probe rtl"><span id="rtl-mixed-before">AB</span>&#9;<span id="rtl-mixed-after">&#1488;&#1489;</span></div>
+<div id="rtl-mixed-reverse" class="probe rtl"><span id="rtl-mixed-reverse-before">&#1488;&#1489;</span>&#9;<span id="rtl-mixed-reverse-after">CD</span></div>
+<div id="rtl-normal" class="probe rtl"><span id="rtl-normal-before">AB</span>&#9;<span id="rtl-normal-after">CD</span></div>
+<div id="rtl-nowrap" class="probe rtl"><span id="rtl-nowrap-before">AB</span>&#9;<span id="rtl-nowrap-after">CD</span></div>

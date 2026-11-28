@@ -1,0 +1,76 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>Grid line integer math</title>
+  <style>
+    body { margin:24px; color:#18343a; background:white; font:16px/24px Arial,sans-serif; }
+    h1 { font-size:26px; }
+    h2 { margin:24px 0 8px; font-size:18px; }
+    .grid { display:grid; grid-template-columns:repeat(12,minmax(0,1fr)); gap:8px; max-width:960px;
+      background:#e4ebed; padding:8px; }
+    .item { min-height:48px; background:#a6d9ca; padding:8px; }
+    #math { grid-column:2 / calc(2 * -1); }
+    #literal { grid-column:2 / -2; }
+    #balanced { grid-column:calc(8 / 4) / calc(-8 / 4); background:#f0ce8c; }
+    #atomic { grid-column:2 / -2; grid-column:2 / calc(2 +); background:#f0ce8c; }
+    #names { grid-template-columns:[content] 1fr [content] 1fr [content] 1fr [content]; }
+    #numbered { grid-column:calc(1 + 1) content / calc(1 + 3) content; }
+    #variable { --end:calc(2 * -1); grid-column:2 / var(--end); }
+    #span { grid-column:2 / span calc(6 / 2); background:#f0ce8c; }
+    .named-case { margin:12px 0 20px; }
+    .named-case h3 { margin:0 0 4px; font-size:14px; }
+    .abc { display:grid; width:256px; grid-template-columns:
+      [A]32px [B]32px [C]32px [A]32px [B]32px [C]32px [A]32px [B]32px [C];
+      grid-auto-columns:32px; grid-auto-rows:24px; background:#e4ebed; outline:1px solid #83969c; }
+    .probe { min-width:0; height:24px; background:#a6d9ca; font:12px/24px Arial,sans-serif; }
+    #named-forward { grid-column:C / span C; }
+    #named-backward { grid-column:span C / -1 C; }
+    #named-forward-two { grid-column:C / span 2 C; }
+    #named-backward-two { grid-column:span 2 C / -1 C; }
+    #named-both-spans { grid-column:span C / span C; }
+    #named-unanchored { grid-column:span 3 C; }
+    #named-positive-implicit { grid-column:4 C / span 1; }
+    #named-negative-implicit { grid-column:-4 C / span 1; }
+    #named-absent-positive { grid-column:2 Missing / span 1; }
+    #named-absent-negative { grid-column:-2 Missing / span 1; }
+    .single { grid-template-columns:32px; width:32px; }
+    #named-search-side { grid-column:span Missing / 4; }
+    .abc-rows { grid-template-columns:128px; width:128px; grid-template-rows:
+      [A]24px [B]24px [C]24px [A]24px [B]24px [C]24px [A]24px [B]24px [C]; }
+    #named-row-forward { grid-row:C / span C; height:auto; }
+    #named-row-backward { grid-row:span C / -1 C; height:auto; }
+  </style>
+</head>
+<body>
+  <h1>Grid line integer math</h1>
+  <h2>Negative end line</h2>
+  <div class="grid"><div class="item" id="math">Calculated negative line</div></div>
+  <div class="grid"><div class="item" id="literal">Literal reference</div></div>
+  <h2>Balanced division and invalid replacement</h2>
+  <div class="grid"><div class="item" id="balanced">Division inside components</div></div>
+  <div class="grid"><div class="item" id="atomic">Invalid later declaration preserves placement</div></div>
+  <h2>Numbered named lines</h2>
+  <div class="grid" id="names"><div class="item" id="numbered">Second through fourth content line</div></div>
+  <h2>Variable and numeric span</h2>
+  <div class="grid"><div class="item" id="variable">Variable endpoint</div></div>
+  <div class="grid"><div class="item" id="span">Three tracks</div></div>
+  <h2>Named placement: spec A/B/C lines</h2>
+  <section class="named-case"><h3>C / span C</h3><div class="abc" id="case-forward"><div class="probe" id="named-forward">Forward</div></div></section>
+  <section class="named-case"><h3>span C / -1 C</h3><div class="abc" id="case-backward"><div class="probe" id="named-backward">Backward</div></div></section>
+  <section class="named-case"><h3>C / span 2 C</h3><div class="abc" id="case-forward-two"><div class="probe" id="named-forward-two">Two matches</div></div></section>
+  <section class="named-case"><h3>span 2 C / -1 C</h3><div class="abc" id="case-backward-two"><div class="probe" id="named-backward-two">Two matches</div></div></section>
+  <section class="named-case"><h3>Two named spans</h3><div class="abc" id="case-both-spans"><div class="probe" id="named-both-spans">Both</div></div></section>
+  <section class="named-case"><h3>Unanchored span 3 C</h3><div class="abc" id="case-unanchored"><div class="probe" id="named-unanchored">Auto</div></div></section>
+  <h2>Implicit named occurrences</h2>
+  <section class="named-case"><h3>4 C: positive exhaustion</h3><div class="abc" id="case-positive-implicit"><div class="probe" id="named-positive-implicit">+4</div></div></section>
+  <section class="named-case"><h3>-4 C: negative exhaustion</h3><div class="abc" id="case-negative-implicit"><div class="probe" id="named-negative-implicit">-4</div></div></section>
+  <section class="named-case"><h3>2 Missing</h3><div class="abc" id="case-absent-positive"><div class="probe" id="named-absent-positive">+2</div></div></section>
+  <section class="named-case"><h3>-2 Missing</h3><div class="abc" id="case-absent-negative"><div class="probe" id="named-absent-negative">-2</div></div></section>
+  <section class="named-case"><h3>Startward search ignores endward implicit lines</h3><div class="abc single" id="case-search-side"><div class="probe" id="named-search-side">Startward</div></div></section>
+  <h2>Block axis</h2>
+  <section class="named-case"><h3>C / span C</h3><div class="abc abc-rows" id="case-row-forward"><div class="probe" id="named-row-forward">Forward</div></div></section>
+  <section class="named-case"><h3>span C / -1 C</h3><div class="abc abc-rows" id="case-row-backward"><div class="probe" id="named-row-backward">Backward</div></div></section>
+</body>
+</html>

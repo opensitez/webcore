@@ -1,0 +1,79 @@
+<!DOCTYPE html>
+<title>replay fixture: testharness.js subtests</title>
+<script src="/resources/testharness.js"></script>
+<script src="/resources/testharnessreport.js"></script>
+<style>#target { width: 50px; height: 30px; padding: 5px }</style>
+<div id="target"></div>
+<script>
+  var setupOrder = [];
+  test(function () {
+    var target = document.getElementById("target");
+    assert_equals(target.offsetWidth, 60, "offsetWidth");
+    assert_true(target.offsetHeight > 0);
+  }, "layout is readable");
+
+  test(function () {
+    assert_approx_equals(0.1 + 0.2, 0.3, 1e-9);
+    assert_array_equals([1, 2, 3], [1, 2, 3]);
+  }, "numbers and arrays");
+
+  async_test(function (t) {
+    setTimeout(t.step_func_done(function () {
+      assert_equals(getComputedStyle(document.getElementById("target")).width, "50px");
+    }), 50);
+  }, "async_test after a timeout");
+
+  promise_test(function () {
+    return new Promise(function (resolve) { setTimeout(resolve, 10); }).then(function () {
+      assert_false(false);
+    });
+  }, "promise_test resolves");
+
+  test(function () {
+    assert_implements(document.body, "body exists");
+    assert_implements_optional(window.CSS, "CSS exists");
+    var target = document.getElementById("target");
+    assert_equals(target.title, "");
+    target.title = "hello";
+    assert_equals(target.title, "hello");
+    assert_equals(target.getAttribute("title"), "hello");
+  }, "assert_implements and element.title");
+
+  promise_test(function () {
+    var r = Promise.withResolvers();
+    setTimeout(function () { r.resolve(7); }, 5);
+    var fns = [function () { return 3; }];
+    assert_equals(fns[0](), 3);
+    return r.promise.then(function (v) {
+      assert_equals(v, 7);
+      setupOrder.push("prior test");
+    });
+  }, "Promise.withResolvers and array element call");
+
+  promise_setup(function () {
+    assert_array_equals(setupOrder, ["prior test"]);
+    return new Promise(function (resolve) {
+      setTimeout(function () {
+        setupOrder.push("first setup");
+        resolve();
+      }, 15);
+    });
+  }, { explicit_done: true });
+
+  promise_test(function () {
+    assert_array_equals(setupOrder, ["prior test", "first setup"]);
+    setupOrder.push("interleaved test");
+    return Promise.resolve();
+  }, "promise test waits for setup");
+
+  promise_setup(function () {
+    assert_array_equals(setupOrder, ["prior test", "first setup", "interleaved test"]);
+    return Promise.resolve().then(function () { setupOrder.push("second setup"); });
+  });
+
+  promise_test(function () {
+    assert_array_equals(setupOrder, ["prior test", "first setup", "interleaved test", "second setup"]);
+    done();
+    return Promise.resolve();
+  }, "setup and promise tests retain registration order");
+</script>
