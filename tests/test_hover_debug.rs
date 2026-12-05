@@ -6,8 +6,8 @@ fn find_box_with_hover(node: &webcore::types::WebCore, depth: usize) {
             "  ".repeat(depth),
             node.tag,
             node.attributes.get("class"),
-            hs.border_top_color,
-            hs.background_color
+            hs.border.border_top_color,
+            hs.background.background_color
         );
     }
     for child in &node.children {

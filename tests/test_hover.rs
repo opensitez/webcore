@@ -31,7 +31,7 @@ fn hover_background_color_parsed() {
         .hover_style
         .as_ref()
         .expect("expected hover_style");
-    assert_eq!(hs.background_color, Color::rgb(255, 0, 0));
+    assert_eq!(hs.background.background_color, Color::rgb(255, 0, 0));
 }
 
 #[test]
@@ -49,7 +49,7 @@ fn hover_color_parsed() {
         .hover_style
         .as_ref()
         .expect("expected hover_style");
-    assert_eq!(hs.color, Color::rgb(0, 0, 255));
+    assert_eq!(hs.text.color, Color::rgb(0, 0, 255));
 }
 
 // ============================================================
@@ -103,11 +103,11 @@ fn hover_style_applied_to_box() {
         .as_ref()
         .expect("Expected hover_style on .box element");
     assert_eq!(
-        hs.background_color,
+        hs.background.background_color,
         Color::rgb(255, 255, 0),
         "Expected yellow background"
     );
-    assert_eq!(hs.color, Color::rgb(0, 128, 0), "Expected green text");
+    assert_eq!(hs.text.color, Color::rgb(0, 128, 0), "Expected green text");
 }
 
 // ============================================================
@@ -142,7 +142,7 @@ fn hover_background_color_green() {
         .as_ref()
         .expect("expected hover_style");
     assert_eq!(
-        hs.background_color.g, 128,
+        hs.background.background_color.g, 128,
         "expected green=128 for named 'green'"
     );
 }
@@ -162,7 +162,7 @@ fn hover_color_red() {
         .hover_style
         .as_ref()
         .expect("expected hover_style");
-    assert_eq!(hs.color, Color::rgb(255, 0, 0));
+    assert_eq!(hs.text.color, Color::rgb(255, 0, 0));
 }
 
 #[test]
@@ -227,7 +227,7 @@ fn hover_border_color_stored_in_hover_style() {
         .hover_style
         .as_ref()
         .expect("expected hover_style with border-color");
-    assert_eq!(hs.border_top_color, Color::rgb(0x58, 0xa6, 0xff));
+    assert_eq!(hs.border.border_top_color, Color::rgb(0x58, 0xa6, 0xff));
 }
 
 #[test]
@@ -247,5 +247,5 @@ fn visited_style_stored_in_visited_style() {
         .visited_style
         .as_ref()
         .expect("expected visited_style on <a>");
-    assert_eq!(vs.color, Color::rgb(128, 0, 128));
+    assert_eq!(vs.text.color, Color::rgb(128, 0, 128));
 }

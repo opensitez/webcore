@@ -281,25 +281,25 @@ fn click_does_not_fire_on_different_target() {
            <div id="b" style="width:100px;height:40px">B</div>"#,
         400.0,
     );
-    let click_count = Arc::new(AtomicUsize::new(0));
-    let cc = click_count.clone();
+    let targets = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let seen = targets.clone();
     add_doc_listener(
         &mut doc,
         "*",
         HtmlEventType::Click,
         Box::new(move |evt, _root| {
             evt.stop_propagation();
-            cc.fetch_add(1, Ordering::SeqCst);
+            seen.lock().unwrap().push(evt.target);
         }),
     );
-    // Down on A, up on B — no click.
+    // Down on A, up on B: UI Events / HTML dispatch `click` to the nearest
+    // common inclusive ancestor of both targets (here <body>), never to A or B.
     doc.process_mouse_event(HtmlEventType::MouseDown, (50.0, 20.0), 0);
     doc.process_mouse_event(HtmlEventType::MouseUp, (50.0, 60.0), 0);
-    assert_eq!(
-        click_count.load(Ordering::SeqCst),
-        0,
-        "Click should not fire across targets"
-    );
+    let (a, b) = (doc.get_element_by_id("a").unwrap(), doc.get_element_by_id("b").unwrap());
+    let targets = targets.lock().unwrap();
+    assert_eq!(targets.len(), 1, "one click at the common ancestor");
+    assert!(targets[0] != a && targets[0] != b, "click must not target either half: {targets:?}");
 }
 
 // ─── client_pos is set correctly ─────────────────────────────────────────────
@@ -547,7 +547,9 @@ fn mouseenter_does_not_bubble() {
     // Start on A so hovered_box is set to A, then move to child inside B.
     doc.process_mouse_event(HtmlEventType::MouseMove, (50.0, 25.0), 0); // hover A
     doc.dispatch_over_out((40.0, 70.0)); // move to child inside B
-    // Child should get MouseEnter; #b should NOT (non-bubbling means parent doesn't get child's Enter).
+    // UI Events §mouseenter: entering the child from A also enters #b, so
+    // each gets exactly its own non-bubbling event — #b does not receive a
+    // second, bubbled copy of the child's.
     assert_eq!(
         child_enter.load(Ordering::SeqCst),
         1,
@@ -555,8 +557,8 @@ fn mouseenter_does_not_bubble() {
     );
     assert_eq!(
         parent_enter.load(Ordering::SeqCst),
-        0,
-        "Parent #b should not get MouseEnter from child (non-bubbling)"
+        1,
+        "Parent #b gets only its own MouseEnter, not the child's bubbled one"
     );
 }
 

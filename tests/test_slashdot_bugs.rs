@@ -53,7 +53,7 @@ fn dump(root: &WebCore, depth: usize) {
         "{}{} pos={:?} c=({:.0},{:.0} {:.0}x{:.0}) m=({:.0},{:.0} {:.0}x{:.0})",
         indent,
         root.tag,
-        root.style.position,
+        root.style.box_.position,
         root.layout.content_rect.x,
         root.layout.content_rect.y,
         root.layout.content_rect.w,
@@ -83,7 +83,7 @@ fn abs_child_of_relative_parent_not_at_viewport_origin() {
         800.0,
     );
     let span = find(&doc.root, &|b| {
-        b.tag == "span" && b.style.position == Position::Absolute
+        b.tag == "span" && b.style.box_.position == Position::Absolute
     });
     assert!(span.is_some(), "absolute span not found");
     let span = span.unwrap();
@@ -137,7 +137,7 @@ fn abs_skips_static_ancestors_to_positioned() {
         800.0,
     );
     let span = find(&doc.root, &|b| {
-        b.tag == "span" && b.style.position == Position::Absolute
+        b.tag == "span" && b.style.box_.position == Position::Absolute
     });
     assert!(span.is_some());
     let span = span.unwrap();
@@ -160,7 +160,7 @@ fn abs_no_positioned_ancestor_uses_viewport() {
         800.0,
     );
     let span = find(&doc.root, &|b| {
-        b.tag == "span" && b.style.position == Position::Absolute
+        b.tag == "span" && b.style.box_.position == Position::Absolute
     });
     assert!(span.is_some());
     let span = span.unwrap();
@@ -306,15 +306,12 @@ fn float_negative_margin_left_nonzero_margin_width() {
     let rail = find_attr(&doc.root, "id", "rail");
     assert!(rail.is_some(), "rail div not found");
     let rail = rail.unwrap();
-    assert!(
-        rail.layout.margin_rect.w > 0.0,
-        "float with margin-left:-320px has margin_rect.w=0, expected 320"
-    );
-    assert!(
-        (rail.layout.margin_rect.w - 320.0).abs() < 5.0,
-        "float margin_rect.w={} expected 320",
-        rail.layout.margin_rect.w
-    );
+    // CSS 2.1 §8.1: the margin box is border width + margins = 320 - 320 = 0;
+    // the border box keeps its 320px and is placed 320px left of the
+    // float's normal position after `main` (x = 8 + 480 - 320).
+    assert_eq!(rail.layout.border_rect.w, 320.0);
+    assert_eq!(rail.layout.margin_rect.w, 0.0);
+    assert_eq!(rail.layout.border_rect.x, 168.0);
 }
 
 // After the negative-margin float, the wrapper div should wrap both columns.
@@ -356,13 +353,10 @@ fn float_negative_margin_rail_positioned_at_right() {
     assert!(rail.is_some());
     let rail = rail.unwrap();
     // margin-left:-320 moves the rail 320px left from its natural position (x≈480),
-    // so border_rect.x ≈ 480-320 = 160 (+ body margin = ~168).
-    // The margin_rect must have the correct width = 320 (not 0).
-    assert!(
-        rail.layout.margin_rect.w >= 300.0,
-        "rail margin_rect.w={} expected ~320",
-        rail.layout.margin_rect.w
-    );
+    // so border_rect.x = 480-320 = 160 (+ body margin = 168); its border box
+    // keeps the full 320px (the margin box is 320 - 320 = 0).
+    assert_eq!(rail.layout.border_rect.w, 320.0);
+    assert_eq!(rail.layout.border_rect.x, 168.0);
     // The border/content should be between 0 and 480 (it overlaps main).
     assert!(
         rail.layout.content_rect.x >= 0.0 && rail.layout.content_rect.x < 480.0,
@@ -458,15 +452,15 @@ fn test_diagnose_slashdot() {
     let footer_logo = find_attr(&doc.root, "id", "logo_nf");
     if let Some(logo) = footer_logo {
         eprintln!("footer logo_nf rect: {:?}", logo.layout.border_rect);
-        eprintln!("footer logo_nf style display: {:?}", logo.style.display);
+        eprintln!("footer logo_nf style display: {:?}", logo.style.box_.display);
         for c in &logo.children {
             eprintln!(
                 "  logo_nf child tag={} class={} rect={:?} style={:?} bg_img={:?}",
                 c.tag,
                 c.get_attr("class").unwrap_or(""),
                 c.layout.border_rect,
-                c.style.display,
-                c.style.background_image_url
+                c.style.box_.display,
+                c.style.background.background_image_url
             );
             for gc in &c.children {
                 eprintln!(
@@ -516,7 +510,7 @@ fn test_diagnose_slashdot() {
 
     // 3. Footer logo size
     let logo_a = find(&doc.root, &|b| {
-        b.tag == "a" && b.style.background_image_url.contains("sdlogo.svg")
+        b.tag == "a" && b.style.background.background_image_url.contains("sdlogo.svg")
     })
     .unwrap();
     let ow = logo_a.layout.border_rect.w;
@@ -530,16 +524,13 @@ fn test_diagnose_slashdot() {
 
 #[test]
 fn test_svg_ratio_only_background_size() {
-    let mut doc = load_html(
-        r#"<a style="display:block; width:138px; height:20px; background-size:auto;"></a>"#,
+    // CSS Backgrounds 3 §3.9: `auto` sizing of an image with only a natural
+    // ratio (an SVG with just a viewBox) behaves like `contain`: 138 × 19.9.
+    let doc = load_html(
+        r#"<a style="display:block; width:138px; height:20px; background-size:auto; background-repeat:no-repeat;
+            background-image:url(&quot;data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 374 54'><rect width='374' height='54'/></svg>&quot;)"></a>"#,
         800.0,
     );
-    let a = find_mut(&mut doc.root, &|b| b.tag == "a").unwrap();
-    let dummy_pixels = vec![0u8; 374 * 54 * 4];
-    a.bg_image_data = Some(std::sync::Arc::new(dummy_pixels));
-    a.bg_image_width = 374;
-    a.bg_image_height = 54;
-    a.bg_image_ratio_only = true;
 
     let list = webcore::renderer::display_list_builder::build_display_list(&doc.root, 800.0, 600.0);
     let mut found_bg = false;

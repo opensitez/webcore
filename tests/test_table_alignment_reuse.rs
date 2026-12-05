@@ -124,8 +124,8 @@ fn leaderboard_orphan_cells_center_name_inside_inline_block_wrapper() {
         for width in [800.0, 801.0, 800.0] {
             let name = doc.get_node(doc.get_element_by_id("name").unwrap()).unwrap();
             let text = doc.get_node(doc.get_element_by_id("text").unwrap()).unwrap();
-            assert_eq!(name.style.display, webcore::types::Display::TableCell);
-            assert_eq!(name.style.vertical_align, webcore::types::VerticalAlign::Middle);
+            assert_eq!(name.style.box_.display, webcore::types::Display::TableCell);
+            assert_eq!(name.style.box_.vertical_align, webcore::types::VerticalAlign::Middle);
             assert!((text.layout.border_rect.h - 24.0).abs() < 0.1,
                 "{link_display}: unexpected name height {:?}", text.layout.border_rect);
             assert_alignment(&doc, 12.0);

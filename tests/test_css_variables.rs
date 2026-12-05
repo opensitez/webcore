@@ -23,15 +23,6 @@ fn by_id<'a>(root: &'a WebCore, id: &str) -> Option<&'a WebCore> {
     })
 }
 
-fn by_class<'a>(root: &'a WebCore, cls: &str) -> Option<&'a WebCore> {
-    find_box(root, &|b| {
-        b.attributes
-            .get("class")
-            .map(|v| v.contains(cls))
-            .unwrap_or(false)
-    })
-}
-
 // ╔══════════════════════════════════════════════════════════════╗
 // ║  :root variables — basic definition and use                 ║
 // ╚══════════════════════════════════════════════════════════════╝
@@ -47,7 +38,7 @@ fn var_root_color() {
     );
     let t = by_id(&doc.root, "t").unwrap();
     assert_eq!(
-        (t.style.color.r, t.style.color.g, t.style.color.b),
+        (t.style.text.color.r, t.style.text.color.g, t.style.text.color.b),
         (255, 0, 0),
         "color should be red from var(--brand)"
     );
@@ -63,8 +54,8 @@ fn var_root_background_color() {
         800.0,
     );
     let t = by_id(&doc.root, "t").unwrap();
-    assert_eq!(t.style.background_color.b, 255, "bg should be blue");
-    assert!(t.style.background_color.a > 0, "bg should be opaque");
+    assert_eq!(t.style.background.background_color.b, 255, "bg should be blue");
+    assert!(t.style.background.background_color.a > 0, "bg should be opaque");
 }
 
 #[test]
@@ -150,7 +141,7 @@ fn var_fallback_when_undefined() {
     );
     let t = by_id(&doc.root, "t").unwrap();
     assert_eq!(
-        (t.style.color.r, t.style.color.g, t.style.color.b),
+        (t.style.text.color.r, t.style.text.color.g, t.style.text.color.b),
         (0, 255, 0),
         "should use fallback green when var undefined"
     );
@@ -166,8 +157,8 @@ fn var_fallback_not_used_when_defined() {
         800.0,
     );
     let t = by_id(&doc.root, "t").unwrap();
-    assert_eq!(t.style.color.r, 255, "should use defined var, not fallback");
-    assert_eq!(t.style.color.g, 0, "green should be 0");
+    assert_eq!(t.style.text.color.r, 255, "should use defined var, not fallback");
+    assert_eq!(t.style.text.color.g, 0, "green should be 0");
 }
 
 #[test]
@@ -198,7 +189,7 @@ fn var_fallback_is_another_var() {
     );
     let t = by_id(&doc.root, "t").unwrap();
     assert_eq!(
-        t.style.color.b, 255,
+        t.style.text.color.b, 255,
         "nested fallback should resolve to blue"
     );
 }
@@ -218,7 +209,7 @@ fn var_chain_two_levels() {
     );
     let t = by_id(&doc.root, "t").unwrap();
     assert_eq!(
-        (t.style.color.r, t.style.color.g, t.style.color.b),
+        (t.style.text.color.r, t.style.text.color.g, t.style.text.color.b),
         (255, 0, 255),
         "chained var should resolve to magenta"
     );
@@ -268,7 +259,7 @@ fn var_element_level_definition() {
     );
     let t = by_id(&doc.root, "t").unwrap();
     assert_eq!(
-        t.style.background_color.r, 0xee,
+        t.style.background.background_color.r, 0xee,
         "should inherit var from parent .card"
     );
 }
@@ -289,9 +280,9 @@ fn var_element_level_overrides_root() {
     );
     let normal = by_id(&doc.root, "normal").unwrap();
     let over = by_id(&doc.root, "override").unwrap();
-    assert_eq!(normal.style.color.r, 255, "normal should be red");
+    assert_eq!(normal.style.text.color.r, 255, "normal should be red");
     assert_eq!(
-        over.style.color.b, 255,
+        over.style.text.color.b, 255,
         "override should be blue from .special"
     );
 }
@@ -310,11 +301,11 @@ fn var_element_level_inherited_to_grandchild() {
     );
     let t = by_id(&doc.root, "t").unwrap();
     assert_eq!(
-        t.style.color.r, 0x33,
+        t.style.text.color.r, 0x33,
         "grandchild should inherit var from .theme"
     );
-    assert_eq!(t.style.color.g, 0x66, "green component");
-    assert_eq!(t.style.color.b, 0x99, "blue component");
+    assert_eq!(t.style.text.color.g, 0x66, "green component");
+    assert_eq!(t.style.text.color.b, 0x99, "blue component");
 }
 
 #[test]
@@ -332,9 +323,9 @@ fn var_element_level_not_inherited_to_sibling() {
     );
     let inside = by_id(&doc.root, "inside").unwrap();
     let outside = by_id(&doc.root, "outside").unwrap();
-    assert_eq!(inside.style.color.r, 255, "inside should get --local red");
+    assert_eq!(inside.style.text.color.r, 255, "inside should get --local red");
     assert_eq!(
-        outside.style.color.r, 0,
+        outside.style.text.color.r, 0,
         "outside should use fallback black"
     );
 }
@@ -353,7 +344,7 @@ fn var_inline_style_definition() {
         800.0,
     );
     let t = by_id(&doc.root, "t").unwrap();
-    assert_eq!(t.style.color.g, 0xcc, "should pick up inline style var");
+    assert_eq!(t.style.text.color.g, 0xcc, "should pick up inline style var");
 }
 
 #[test]
@@ -366,7 +357,7 @@ fn var_inline_overrides_stylesheet() {
         800.0,
     );
     let t = by_id(&doc.root, "t").unwrap();
-    assert_eq!(t.style.color.g, 255, "inline --c should override :root --c");
+    assert_eq!(t.style.text.color.g, 255, "inline --c should override :root --c");
 }
 
 // ╔══════════════════════════════════════════════════════════════╗
@@ -435,9 +426,9 @@ fn var_in_display() {
     );
     let t = by_id(&doc.root, "t").unwrap();
     assert!(
-        matches!(t.style.display, Display::Flex),
+        matches!(t.style.box_.display, Display::Flex),
         "display should be flex from var, got {:?}",
-        t.style.display
+        t.style.box_.display
     );
 }
 
@@ -463,8 +454,8 @@ fn var_dark_theme_pattern() {
         800.0,
     );
     let t = by_id(&doc.root, "t").unwrap();
-    assert_eq!(t.style.background_color.r, 0x1a, "bg-r from dark theme");
-    assert_eq!(t.style.color.r, 0xe0, "text-r from dark theme");
+    assert_eq!(t.style.background.background_color.r, 0x1a, "bg-r from dark theme");
+    assert_eq!(t.style.text.color.r, 0xe0, "text-r from dark theme");
 }
 
 #[test]
@@ -486,10 +477,10 @@ fn var_component_scoped_theme() {
     );
     let light = by_id(&doc.root, "light").unwrap();
     let dark = by_id(&doc.root, "dark").unwrap();
-    assert_eq!(light.style.background_color.r, 0xff, "light card bg white");
-    assert_eq!(light.style.color.r, 0x00, "light card text black");
-    assert_eq!(dark.style.background_color.r, 0x22, "dark card bg dark");
-    assert_eq!(dark.style.color.r, 0xff, "dark card text white");
+    assert_eq!(light.style.background.background_color.r, 0xff, "light card bg white");
+    assert_eq!(light.style.text.color.r, 0x00, "light card text black");
+    assert_eq!(dark.style.background.background_color.r, 0x22, "dark card bg dark");
+    assert_eq!(dark.style.text.color.r, 0xff, "dark card text white");
 }
 
 // ╔══════════════════════════════════════════════════════════════╗
@@ -513,11 +504,11 @@ fn var_dark_variant_chain() {
     );
     let t = by_id(&doc.root, "t").unwrap();
     assert_eq!(
-        t.style.background_color.r, 0x1a,
+        t.style.background.background_color.r, 0x1a,
         "bg should resolve through chain: var(--bgDefault) → var(--bgDefault--DARK) → #1a1a2e"
     );
-    assert!(t.style.background_color.a > 0, "bg should be opaque");
-    assert_eq!(t.style.color.r, 0xe8, "text color from DARK variant");
+    assert!(t.style.background.background_color.a > 0, "bg should be opaque");
+    assert_eq!(t.style.text.color.r, 0xe8, "text color from DARK variant");
 }
 
 #[test]
@@ -548,8 +539,8 @@ fn var_multiple_dark_variants_on_same_element() {
     );
     let text = by_id(&doc.root, "text").unwrap();
     let link = by_id(&doc.root, "link").unwrap();
-    assert_eq!(text.style.color.r, 0xe1, "text inherits --color-on-surface");
-    assert_eq!(link.style.color.r, 0xbb, "link uses --color-primary");
+    assert_eq!(text.style.text.color.r, 0xe1, "text inherits --color-on-surface");
+    assert_eq!(link.style.text.color.r, 0xbb, "link uses --color-primary");
 }
 
 // ╔══════════════════════════════════════════════════════════════╗
@@ -633,7 +624,7 @@ fn var_html_class_selector() {
     );
     let body = find_box(&doc.root, &|b| b.tag == "body").unwrap();
     assert_eq!(
-        body.style.background_color.r, 0x1e,
+        body.style.background.background_color.r, 0x1e,
         "body bg from html.dark-mode var"
     );
 }
@@ -653,7 +644,7 @@ fn var_empty_value_is_valid_and_does_not_use_fallback() {
     );
     let t = by_id(&doc.root, "t").unwrap();
     // An empty custom property is valid; the substituted color is not.
-    assert_eq!(t.style.color, webcore::types::Color::rgb(0x12, 0x34, 0x56));
+    assert_eq!(t.style.text.color, webcore::types::Color::rgb(0x12, 0x34, 0x56));
 }
 
 #[test]
@@ -670,7 +661,7 @@ fn var_undefined_no_fallback_inherits() {
     // This is actually spec-specified behavior, but engines differ
     // At minimum, should not crash and should have some color
     assert!(
-        t.style.color.a > 0 || true,
+        t.style.text.color.a > 0 || true,
         "should not crash on undefined var without fallback"
     );
 }
@@ -759,8 +750,8 @@ fn var_case_sensitive() {
     );
     let upper = by_id(&doc.root, "upper").unwrap();
     let lower = by_id(&doc.root, "lower").unwrap();
-    assert_eq!(upper.style.color.r, 255, "--MyColor should be red");
-    assert_eq!(lower.style.color.b, 255, "--mycolor should be blue");
+    assert_eq!(upper.style.text.color.r, 255, "--MyColor should be red");
+    assert_eq!(lower.style.text.color.b, 255, "--mycolor should be blue");
 }
 
 // ╔══════════════════════════════════════════════════════════════╗
@@ -822,15 +813,15 @@ fn var_light_dark_honors_element_color_scheme() {
     let t = by_id(&doc.root, "t").unwrap();
     assert_eq!(
         (
-            t.style.background_color.r,
-            t.style.background_color.g,
-            t.style.background_color.b
+            t.style.background.background_color.r,
+            t.style.background.background_color.g,
+            t.style.background.background_color.b
         ),
         (0x21, 0x24, 0x26),
         "light-dark() inside var() should use the dark arm when color-scheme:dark is on the element"
     );
     assert_eq!(
-        (t.style.color.r, t.style.color.g, t.style.color.b),
+        (t.style.text.color.r, t.style.text.color.g, t.style.text.color.b),
         (255, 255, 255),
         "text color should use the dark-scheme light foreground"
     );
@@ -852,15 +843,15 @@ fn var_light_dark_uses_final_color_scheme_across_rules() {
     let t = by_id(&doc.root, "t").unwrap();
     assert_eq!(
         (
-            t.style.background_color.r,
-            t.style.background_color.g,
-            t.style.background_color.b
+            t.style.background.background_color.r,
+            t.style.background.background_color.g,
+            t.style.background.background_color.b
         ),
         (0x21, 0x24, 0x26),
         "var(light-dark()) should resolve with the final color-scheme even when color-scheme is declared in a later matching rule"
     );
     assert_eq!(
-        (t.style.color.r, t.style.color.g, t.style.color.b),
+        (t.style.text.color.r, t.style.text.color.g, t.style.text.color.b),
         (255, 255, 255),
         "foreground should use the same final dark scheme"
     );
@@ -894,18 +885,18 @@ fn supports_light_dark_root_vars_skip_polyfill_fallback() {
     let content = by_id(&doc.root, "content").unwrap();
     assert_eq!(
         (
-            content.style.background_color.r,
-            content.style.background_color.g,
-            content.style.background_color.b
+            content.style.background.background_color.r,
+            content.style.background.background_color.g,
+            content.style.background.background_color.b
         ),
         (0x21, 0x24, 0x26),
         "native @supports light-dark() vars should win over the fallback block"
     );
     assert_eq!(
         (
-            content.style.color.r,
-            content.style.color.g,
-            content.style.color.b
+            content.style.text.color.r,
+            content.style.text.color.g,
+            content.style.text.color.b
         ),
         (255, 255, 255),
         "MDN-style dark shell should compute white text"

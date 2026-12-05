@@ -150,7 +150,7 @@ fn md_bold() {
         .layout
         .inline_runs
         .iter()
-        .any(|r| r.style.font_weight == FontWeight::Bold);
+        .any(|r| r.style.font.font_weight == FontWeight::Bold);
     assert!(found, "No bold run found");
 }
 
@@ -162,7 +162,7 @@ fn md_italic() {
         .layout
         .inline_runs
         .iter()
-        .any(|r| r.style.font_style == FontStyle::Italic);
+        .any(|r| r.style.font.font_style == FontStyle::Italic);
     assert!(found, "No italic run found");
 }
 
@@ -171,7 +171,7 @@ fn md_bold_italic() {
     let doc = parse_markdown("***bold italic***");
     let p = find_tag(&doc, "p").expect("p not found");
     let found = p.layout.inline_runs.iter().any(|r| {
-        r.style.font_weight == FontWeight::Bold && r.style.font_style == FontStyle::Italic
+        r.style.font.font_weight == FontWeight::Bold && r.style.font.font_style == FontStyle::Italic
     });
     assert!(found, "No bold+italic run found");
 }
@@ -184,7 +184,7 @@ fn md_strikethrough() {
         .layout
         .inline_runs
         .iter()
-        .any(|r| r.style.text_decoration.strikethrough);
+        .any(|r| r.style.box_.text_decoration.strikethrough);
     assert!(found, "No strikethrough run found");
 }
 
@@ -196,7 +196,7 @@ fn md_inline_code() {
         .layout
         .inline_runs
         .iter()
-        .any(|r| r.style.font_family == "monospace");
+        .any(|r| r.style.font.font_family == "monospace");
     assert!(found, "No monospace run found");
 }
 
@@ -208,7 +208,7 @@ fn md_underscore_bold() {
         .layout
         .inline_runs
         .iter()
-        .any(|r| r.style.font_weight == FontWeight::Bold);
+        .any(|r| r.style.font.font_weight == FontWeight::Bold);
     assert!(found, "No bold run found");
 }
 
@@ -220,7 +220,7 @@ fn md_underscore_italic() {
         .layout
         .inline_runs
         .iter()
-        .any(|r| r.style.font_style == FontStyle::Italic);
+        .any(|r| r.style.font.font_style == FontStyle::Italic);
     assert!(found, "No italic run found");
 }
 
@@ -431,7 +431,7 @@ fn md_escaped_asterisk() {
         !p.layout
             .inline_runs
             .iter()
-            .any(|r| r.style.font_style == FontStyle::Italic)
+            .any(|r| r.style.font.font_style == FontStyle::Italic)
     );
 }
 
@@ -830,7 +830,7 @@ fn md_highlight() {
         .layout
         .inline_runs
         .iter()
-        .any(|r| r.style.background_color == Color::rgb(255, 255, 0));
+        .any(|r| r.style.background.background_color == Color::rgb(255, 255, 0));
     assert!(found, "No highlighted run found");
 }
 
@@ -1158,11 +1158,11 @@ fn md_heading_font_sizes_are_em_based() {
     // The style before layout uses Em; after layout the computed px value is set.
     // We check the pre-layout style directly.
     assert!(
-        matches!(h1.style.font_size, CssLength::Em(_)),
+        matches!(h1.style.font.font_size, CssLength::Em(_)),
         "h1 font_size should be Em, got: {:?}",
-        h1.style.font_size
+        h1.style.font.font_size
     );
-    if let CssLength::Em(v) = h1.style.font_size {
+    if let CssLength::Em(v) = h1.style.font.font_size {
         assert!(
             (v - 2.0).abs() < 0.01,
             "h1 Em factor should be 2.0, got {}",
@@ -1179,10 +1179,10 @@ fn md_h5_h6_different_sizes() {
     let h5 = find_tag(&doc5, "h5").expect("h5 not found");
     let h6 = find_tag(&doc6, "h6").expect("h6 not found");
     // Both must use Em.
-    assert!(matches!(h5.style.font_size, CssLength::Em(_)), "h5 not Em");
-    assert!(matches!(h6.style.font_size, CssLength::Em(_)), "h6 not Em");
+    assert!(matches!(h5.style.font.font_size, CssLength::Em(_)), "h5 not Em");
+    assert!(matches!(h6.style.font.font_size, CssLength::Em(_)), "h6 not Em");
     // h5 (0.83em) must be larger than h6 (0.67em).
-    if let (CssLength::Em(v5), CssLength::Em(v6)) = (&h5.style.font_size, &h6.style.font_size) {
+    if let (CssLength::Em(v5), CssLength::Em(v6)) = (&h5.style.font.font_size, &h6.style.font.font_size) {
         assert!(v5 > v6, "h5 ({}) should be larger than h6 ({})", v5, v6);
     }
 }
@@ -1193,9 +1193,9 @@ fn md_ul_padding_matches_ua() {
     let doc = parse_markdown("- item");
     let ul = find_tag(&doc, "ul").expect("ul not found");
     assert!(
-        matches!(ul.style.padding_left, CssLength::Px(px) if (px - 40.0).abs() < 0.1),
+        matches!(ul.style.spacing.padding_left, CssLength::Px(px) if (px - 40.0).abs() < 0.1),
         "ul padding_left should be 40px, got: {:?}",
-        ul.style.padding_left
+        ul.style.spacing.padding_left
     );
 }
 
@@ -1251,7 +1251,7 @@ fn md_layout_heading_display_is_block() {
     let doc = parse_and_layout("# Heading");
     let h1 = find_tag(&doc, "h1").expect("h1 not found");
     assert_eq!(
-        h1.style.display,
+        h1.style.box_.display,
         Display::Block,
         "h1 display should be Block after layout"
     );
@@ -1302,7 +1302,7 @@ fn md_layout_ul_display_is_block() {
     let doc = parse_and_layout("- item");
     let ul = find_tag(&doc, "ul").expect("ul not found");
     assert_eq!(
-        ul.style.display,
+        ul.style.box_.display,
         Display::Block,
         "ul display should be Block after layout"
     );
@@ -1313,7 +1313,7 @@ fn md_layout_pre_display_is_block() {
     let doc = parse_and_layout("```\ncode\n```");
     let pre = find_tag(&doc, "pre").expect("pre not found");
     assert_eq!(
-        pre.style.display,
+        pre.style.box_.display,
         Display::Block,
         "pre display should be Block after layout"
     );
@@ -1324,7 +1324,7 @@ fn md_layout_blockquote_display_is_block() {
     let doc = parse_and_layout("> quote");
     let bq = find_tag(&doc, "blockquote").expect("blockquote not found");
     assert_eq!(
-        bq.style.display,
+        bq.style.box_.display,
         Display::Block,
         "blockquote display should be Block after layout"
     );
@@ -1356,7 +1356,7 @@ fn md_layout_table_display_is_table() {
     let doc = parse_and_layout("| A | B |\n|---|---|\n| 1 | 2 |");
     let table = find_tag(&doc, "table").expect("table not found");
     assert_eq!(
-        table.style.display,
+        table.style.box_.display,
         Display::Table,
         "table display should be Table after layout"
     );
@@ -1411,21 +1411,21 @@ fn md_roundtrip_inline_formatting() {
         .layout
         .inline_runs
         .iter()
-        .any(|r| r.style.font_weight == FontWeight::Bold);
+        .any(|r| r.style.font.font_weight == FontWeight::Bold);
     assert!(has_bold, "bold lost in roundtrip; serialized: {}", md2);
     // Italic run present
     let has_italic = p
         .layout
         .inline_runs
         .iter()
-        .any(|r| r.style.font_style == FontStyle::Italic);
+        .any(|r| r.style.font.font_style == FontStyle::Italic);
     assert!(has_italic, "italic lost in roundtrip; serialized: {}", md2);
     // Strikethrough run present
     let has_strike = p
         .layout
         .inline_runs
         .iter()
-        .any(|r| r.style.text_decoration.strikethrough);
+        .any(|r| r.style.box_.text_decoration.strikethrough);
     assert!(
         has_strike,
         "strikethrough lost in roundtrip; serialized: {}",
@@ -1436,7 +1436,7 @@ fn md_roundtrip_inline_formatting() {
         .layout
         .inline_runs
         .iter()
-        .any(|r| r.style.font_family == "monospace");
+        .any(|r| r.style.font.font_family == "monospace");
     assert!(has_code, "code lost in roundtrip; serialized: {}", md2);
 }
 
@@ -1512,7 +1512,7 @@ fn md_layout_preserves_bold() {
         .layout
         .inline_runs
         .iter()
-        .find(|r| r.style.font_weight == FontWeight::Bold);
+        .find(|r| r.style.font.font_weight == FontWeight::Bold);
     assert!(
         bold_run.is_some(),
         "bold run missing after layout; runs: {:?}",
@@ -1521,7 +1521,7 @@ fn md_layout_preserves_bold() {
             .iter()
             .map(|r| (
                 &p.text[r.text_offset..r.text_offset + r.length],
-                r.style.font_weight
+                r.style.font.font_weight
             ))
             .collect::<Vec<_>>()
     );
@@ -1535,7 +1535,7 @@ fn md_layout_preserves_italic() {
         .layout
         .inline_runs
         .iter()
-        .find(|r| r.style.font_style == FontStyle::Italic);
+        .find(|r| r.style.font.font_style == FontStyle::Italic);
     assert!(run.is_some(), "italic run missing after layout");
 }
 
@@ -1547,7 +1547,7 @@ fn md_layout_preserves_strikethrough() {
         .layout
         .inline_runs
         .iter()
-        .find(|r| r.style.text_decoration.strikethrough);
+        .find(|r| r.style.box_.text_decoration.strikethrough);
     assert!(run.is_some(), "strikethrough run missing after layout");
 }
 
@@ -1559,7 +1559,7 @@ fn md_layout_preserves_code_font() {
         .layout
         .inline_runs
         .iter()
-        .find(|r| r.style.font_family == "monospace");
+        .find(|r| r.style.font.font_family == "monospace");
     assert!(run.is_some(), "code (monospace) run missing after layout");
 }
 
@@ -1576,7 +1576,7 @@ fn md_layout_preserves_link_color() {
     let run = run.unwrap();
     assert_eq!(run.style.href, "https://example.com");
     assert!(
-        run.style.text_decoration.underline,
+        run.style.box_.text_decoration.underline,
         "link should be underlined"
     );
 }
@@ -1590,7 +1590,7 @@ fn md_layout_heading_preserves_bold_italic() {
         .layout
         .inline_runs
         .iter()
-        .find(|r| r.style.font_style == FontStyle::Italic);
+        .find(|r| r.style.font.font_style == FontStyle::Italic);
     assert!(
         italic_run.is_some(),
         "italic inside h1 missing after layout; runs: {:?}",
@@ -1599,7 +1599,7 @@ fn md_layout_heading_preserves_bold_italic() {
             .iter()
             .map(|r| (
                 &h1.text[r.text_offset..r.text_offset + r.length],
-                r.style.font_style
+                r.style.font.font_style
             ))
             .collect::<Vec<_>>()
     );

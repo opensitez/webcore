@@ -50,20 +50,20 @@ fn find_all<'a, F: Fn(&WebCore) -> bool>(root: &'a WebCore, pred: &F, out: &mut 
 #[test]
 fn layout_adv_min_height_parsed() {
     let s = style_with("min-height", "100px");
-    assert_eq!(s.min_height, CssLength::Px(100.0));
+    assert_eq!(s.box_.min_height, CssLength::Px(100.0));
 }
 
 #[test]
 fn layout_adv_max_height_parsed() {
     let s = style_with("max-height", "200px");
-    assert_eq!(s.max_height, CssLength::Px(200.0));
+    assert_eq!(s.box_.max_height, CssLength::Px(200.0));
 }
 
 #[test]
 fn layout_adv_min_height_percent() {
     let s = style_with("min-height", "50%");
     assert!(
-        matches!(s.min_height, CssLength::Percent(_)),
+        matches!(s.box_.min_height, CssLength::Percent(_)),
         "min-height: 50% should parse as Percent"
     );
 }
@@ -72,7 +72,7 @@ fn layout_adv_min_height_percent() {
 fn layout_adv_max_height_percent() {
     let s = style_with("max-height", "75%");
     assert!(
-        matches!(s.max_height, CssLength::Percent(_)),
+        matches!(s.box_.max_height, CssLength::Percent(_)),
         "max-height: 75% should parse as Percent"
     );
 }
@@ -85,7 +85,7 @@ fn layout_adv_max_height_percent() {
 fn layout_adv_min_height_enforced() {
     let doc = parse_and_layout("<div style='min-height: 200px;'>Short</div>", 800.0);
     let div = find_box(&doc.root, &|b: &WebCore| {
-        b.tag == "div" && b.style.min_height == CssLength::Px(200.0)
+        b.tag == "div" && b.style.box_.min_height == CssLength::Px(200.0)
     });
     assert!(div.is_some(), "div with min-height: 200px not found");
     assert!(
@@ -104,7 +104,7 @@ fn layout_adv_max_height_enforced() {
         800.0,
     );
     let div = find_box(&doc.root, &|b: &WebCore| {
-        b.tag == "div" && b.style.max_height != CssLength::None
+        b.tag == "div" && b.style.box_.max_height != CssLength::None
     });
     assert!(div.is_some(), "div with max-height not found");
     assert!(
@@ -172,7 +172,7 @@ fn layout_adv_article_is_block() {
     let article = find_box(&doc.root, &|b: &WebCore| b.tag == "article");
     assert!(article.is_some(), "article element not found");
     assert_eq!(
-        article.unwrap().style.display,
+        article.unwrap().style.box_.display,
         Display::Block,
         "article should be Display::Block"
     );
@@ -183,7 +183,7 @@ fn layout_adv_section_is_block() {
     let doc = parse("<section>Content</section>");
     let section = find_box(&doc.root, &|b: &WebCore| b.tag == "section");
     assert!(section.is_some(), "section element not found");
-    assert_eq!(section.unwrap().style.display, Display::Block);
+    assert_eq!(section.unwrap().style.box_.display, Display::Block);
 }
 
 #[test]
@@ -191,7 +191,7 @@ fn layout_adv_header_is_block() {
     let doc = parse("<header>Content</header>");
     let header = find_box(&doc.root, &|b: &WebCore| b.tag == "header");
     assert!(header.is_some(), "header element not found");
-    assert_eq!(header.unwrap().style.display, Display::Block);
+    assert_eq!(header.unwrap().style.box_.display, Display::Block);
 }
 
 #[test]
@@ -199,7 +199,7 @@ fn layout_adv_footer_is_block() {
     let doc = parse("<footer>Content</footer>");
     let footer = find_box(&doc.root, &|b: &WebCore| b.tag == "footer");
     assert!(footer.is_some(), "footer element not found");
-    assert_eq!(footer.unwrap().style.display, Display::Block);
+    assert_eq!(footer.unwrap().style.box_.display, Display::Block);
 }
 
 #[test]
@@ -207,7 +207,7 @@ fn layout_adv_nav_is_block() {
     let doc = parse("<nav>Content</nav>");
     let nav = find_box(&doc.root, &|b: &WebCore| b.tag == "nav");
     assert!(nav.is_some(), "nav element not found");
-    assert_eq!(nav.unwrap().style.display, Display::Block);
+    assert_eq!(nav.unwrap().style.box_.display, Display::Block);
 }
 
 #[test]
@@ -215,7 +215,7 @@ fn layout_adv_aside_is_block() {
     let doc = parse("<aside>Content</aside>");
     let aside = find_box(&doc.root, &|b: &WebCore| b.tag == "aside");
     assert!(aside.is_some(), "aside element not found");
-    assert_eq!(aside.unwrap().style.display, Display::Block);
+    assert_eq!(aside.unwrap().style.box_.display, Display::Block);
 }
 
 #[test]
@@ -223,7 +223,7 @@ fn layout_adv_main_is_block() {
     let doc = parse("<main>Content</main>");
     let main_el = find_box(&doc.root, &|b: &WebCore| b.tag == "main");
     assert!(main_el.is_some(), "main element not found");
-    assert_eq!(main_el.unwrap().style.display, Display::Block);
+    assert_eq!(main_el.unwrap().style.box_.display, Display::Block);
 }
 
 #[test]
@@ -231,7 +231,7 @@ fn layout_adv_figure_is_block() {
     let doc = parse("<figure><figcaption>Caption</figcaption></figure>");
     let figure = find_box(&doc.root, &|b: &WebCore| b.tag == "figure");
     assert!(figure.is_some(), "figure element not found");
-    assert_eq!(figure.unwrap().style.display, Display::Block);
+    assert_eq!(figure.unwrap().style.box_.display, Display::Block);
 }
 
 #[test]
@@ -239,7 +239,7 @@ fn layout_adv_figcaption_is_block() {
     let doc = parse("<figure><figcaption>Caption</figcaption></figure>");
     let figcaption = find_box(&doc.root, &|b: &WebCore| b.tag == "figcaption");
     assert!(figcaption.is_some(), "figcaption element not found");
-    assert_eq!(figcaption.unwrap().style.display, Display::Block);
+    assert_eq!(figcaption.unwrap().style.box_.display, Display::Block);
 }
 
 // ============================================================
@@ -249,19 +249,19 @@ fn layout_adv_figcaption_is_block() {
 #[test]
 fn layout_adv_inline_block_parsed() {
     let s = style_with("display", "inline-block");
-    assert_eq!(s.display, Display::InlineBlock);
+    assert_eq!(s.box_.display, Display::InlineBlock);
 }
 
 #[test]
 fn layout_adv_inline_flex_parsed() {
     let s = style_with("display", "inline-flex");
-    assert_eq!(s.display, Display::InlineFlex);
+    assert_eq!(s.box_.display, Display::InlineFlex);
 }
 
 #[test]
 fn layout_adv_inline_grid_parsed() {
     let s = style_with("display", "inline-grid");
-    assert_eq!(s.display, Display::InlineGrid);
+    assert_eq!(s.box_.display, Display::InlineGrid);
 }
 
 // DeeplyNestedLayout — SKIPPED: uses wxBitmap/wxMemoryDC rendering infrastructure

@@ -133,7 +133,7 @@ fn ce_toggle_bold_turns_on() {
     let range = TextRange { start: 0, end: 11 };
     toggle_bold(&mut b, &range);
     assert!(
-        b.layout.inline_runs[0].style.font_weight.is_bold(),
+        b.layout.inline_runs[0].style.font.font_weight.is_bold(),
         "should be bold after toggle"
     );
 }
@@ -143,7 +143,7 @@ fn ce_toggle_bold_turns_off_when_all_bold() {
     let mut b = WebCore::new("p");
     b.text = "Hello".to_string();
     let mut style = ComputedStyle::default();
-    style.font_weight = FontWeight::Bold;
+    style.font.font_weight = FontWeight::Bold;
     b.layout.inline_runs = vec![InlineRun {
         text_offset: 0,
         length: 5,
@@ -154,7 +154,7 @@ fn ce_toggle_bold_turns_off_when_all_bold() {
     let range = TextRange { start: 0, end: 5 };
     toggle_bold(&mut b, &range);
     assert!(
-        !b.layout.inline_runs[0].style.font_weight.is_bold(),
+        !b.layout.inline_runs[0].style.font.font_weight.is_bold(),
         "should be normal after un-toggle"
     );
 }
@@ -184,11 +184,11 @@ fn ce_toggle_bold_partial_range() {
     let range = TextRange { start: 6, end: 11 };
     toggle_bold(&mut b, &range);
     assert!(
-        !b.layout.inline_runs[0].style.font_weight.is_bold(),
+        !b.layout.inline_runs[0].style.font.font_weight.is_bold(),
         "Hello run should remain normal"
     );
     assert!(
-        b.layout.inline_runs[1].style.font_weight.is_bold(),
+        b.layout.inline_runs[1].style.font.font_weight.is_bold(),
         "World run should be bold"
     );
 }
@@ -210,7 +210,7 @@ fn ce_toggle_italic_turns_on() {
     }];
     let range = TextRange { start: 0, end: 4 };
     toggle_italic(&mut b, &range);
-    assert_eq!(b.layout.inline_runs[0].style.font_style, FontStyle::Italic);
+    assert_eq!(b.layout.inline_runs[0].style.font.font_style, FontStyle::Italic);
 }
 
 #[test]
@@ -218,7 +218,7 @@ fn ce_toggle_italic_turns_off() {
     let mut b = WebCore::new("p");
     b.text = "Test".to_string();
     let mut style = ComputedStyle::default();
-    style.font_style = FontStyle::Italic;
+    style.font.font_style = FontStyle::Italic;
     b.layout.inline_runs = vec![InlineRun {
         text_offset: 0,
         length: 4,
@@ -228,7 +228,7 @@ fn ce_toggle_italic_turns_off() {
     }];
     let range = TextRange { start: 0, end: 4 };
     toggle_italic(&mut b, &range);
-    assert_eq!(b.layout.inline_runs[0].style.font_style, FontStyle::Normal);
+    assert_eq!(b.layout.inline_runs[0].style.font.font_style, FontStyle::Normal);
 }
 
 // ============================================================
@@ -249,7 +249,7 @@ fn ce_toggle_underline_turns_on() {
     let range = TextRange { start: 0, end: 4 };
     toggle_underline(&mut b, &range);
     assert!(
-        b.layout.inline_runs[0].style.text_decoration.underline,
+        b.layout.inline_runs[0].style.box_.text_decoration.underline,
         "underline should be on"
     );
 }
@@ -259,7 +259,7 @@ fn ce_toggle_underline_turns_off() {
     let mut b = WebCore::new("p");
     b.text = "Test".to_string();
     let mut style = ComputedStyle::default();
-    style.text_decoration.underline = true;
+    style.box_.text_decoration.underline = true;
     b.layout.inline_runs = vec![InlineRun {
         text_offset: 0,
         length: 4,
@@ -270,7 +270,7 @@ fn ce_toggle_underline_turns_off() {
     let range = TextRange { start: 0, end: 4 };
     toggle_underline(&mut b, &range);
     assert!(
-        !b.layout.inline_runs[0].style.text_decoration.underline,
+        !b.layout.inline_runs[0].style.box_.text_decoration.underline,
         "underline should be off"
     );
 }
@@ -292,7 +292,7 @@ fn ce_set_font_size() {
     }];
     let range = TextRange { start: 0, end: 5 };
     set_font_size(&mut b, &range, 24.0);
-    assert_eq!(b.layout.inline_runs[0].style.font_size, CssLength::Px(24.0));
+    assert_eq!(b.layout.inline_runs[0].style.font.font_size, CssLength::Px(24.0));
 }
 
 #[test]
@@ -320,10 +320,10 @@ fn ce_set_font_size_partial() {
     set_font_size(&mut b, &range, 18.0);
     // "Hello" run should be unchanged (default font size)
     assert!(
-        !matches!(b.layout.inline_runs[0].style.font_size, CssLength::Px(v) if (v - 18.0).abs() < 0.1),
+        !matches!(b.layout.inline_runs[0].style.font.font_size, CssLength::Px(v) if (v - 18.0).abs() < 0.1),
         "Hello run should not have size 18"
     );
-    assert_eq!(b.layout.inline_runs[1].style.font_size, CssLength::Px(18.0));
+    assert_eq!(b.layout.inline_runs[1].style.font.font_size, CssLength::Px(18.0));
 }
 
 // ============================================================
@@ -343,7 +343,7 @@ fn ce_set_text_color() {
     }];
     let range = TextRange { start: 0, end: 5 };
     set_text_color(&mut b, &range, Color::rgb(255, 0, 0));
-    assert_eq!(b.layout.inline_runs[0].style.color, Color::rgb(255, 0, 0));
+    assert_eq!(b.layout.inline_runs[0].style.text.color, Color::rgb(255, 0, 0));
 }
 
 #[test]
@@ -370,11 +370,11 @@ fn ce_set_text_color_partial() {
     let range = TextRange { start: 6, end: 11 };
     set_text_color(&mut b, &range, Color::rgb(0, 0, 255));
     assert_eq!(
-        b.layout.inline_runs[0].style.color,
+        b.layout.inline_runs[0].style.text.color,
         Color::BLACK,
         "Hello should remain black"
     );
-    assert_eq!(b.layout.inline_runs[1].style.color, Color::rgb(0, 0, 255));
+    assert_eq!(b.layout.inline_runs[1].style.text.color, Color::rgb(0, 0, 255));
 }
 
 // ============================================================
@@ -439,7 +439,7 @@ fn ce_indent_survives_recascade() {
     }
     doc.editor.increase_indent(&mut doc.root, 40.0);
 
-    let margin_before = match query_selector(&doc.root, "p").unwrap().style.margin_left {
+    let margin_before = match query_selector(&doc.root, "p").unwrap().style.spacing.margin_left {
         webcore::types::CssLength::Px(v) => v,
         _ => panic!("expected Px margin after indent"),
     };
@@ -450,7 +450,7 @@ fn ce_indent_survives_recascade() {
 
     doc.recascade();
 
-    match &query_selector(&doc.root, "p").unwrap().style.margin_left {
+    match &query_selector(&doc.root, "p").unwrap().style.spacing.margin_left {
         webcore::types::CssLength::Px(v) => assert!(
             (*v - margin_before).abs() < 0.01,
             "margin-left must survive recascade; before={} after={}",
@@ -473,7 +473,7 @@ fn ce_decrease_indent_survives_recascade() {
     doc.editor.increase_indent(&mut doc.root, 40.0);
     doc.editor.decrease_indent(&mut doc.root, 40.0);
 
-    let margin_before = match query_selector(&doc.root, "p").unwrap().style.margin_left {
+    let margin_before = match query_selector(&doc.root, "p").unwrap().style.spacing.margin_left {
         webcore::types::CssLength::Px(v) => v,
         webcore::types::CssLength::Zero => 0.0,
         _ => panic!("expected Px or Zero margin"),
@@ -481,7 +481,7 @@ fn ce_decrease_indent_survives_recascade() {
 
     doc.recascade();
 
-    let margin_after = match query_selector(&doc.root, "p").unwrap().style.margin_left {
+    let margin_after = match query_selector(&doc.root, "p").unwrap().style.spacing.margin_left {
         webcore::types::CssLength::Px(v) => v,
         webcore::types::CssLength::Zero => 0.0,
         _ => panic!("expected Px or Zero margin after recascade"),

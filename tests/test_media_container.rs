@@ -2,7 +2,6 @@
 // complex conditions, nesting, container queries, and responsive patterns.
 
 use webcore::load_html;
-use webcore::load_html_vp;
 use webcore::types::*;
 
 fn by_id<'a>(root: &'a WebCore, id: &str) -> Option<&'a WebCore> {
@@ -28,7 +27,7 @@ fn media_min_width_px() {
         800.0,
     );
     assert_eq!(
-        by_id(&d.root, "t").unwrap().style.color.r,
+        by_id(&d.root, "t").unwrap().style.text.color.r,
         255,
         "800>500 matches"
     );
@@ -41,7 +40,7 @@ fn media_min_width_no_match() {
         800.0,
     );
     assert_ne!(
-        by_id(&d.root, "t").unwrap().style.color.r,
+        by_id(&d.root, "t").unwrap().style.text.color.r,
         255,
         "800<1000 no match"
     );
@@ -54,7 +53,7 @@ fn media_max_width_px() {
         800.0,
     );
     assert_eq!(
-        by_id(&d.root, "t").unwrap().style.color.r,
+        by_id(&d.root, "t").unwrap().style.text.color.r,
         255,
         "800<1000 matches"
     );
@@ -67,7 +66,7 @@ fn media_max_width_no_match() {
         800.0,
     );
     assert_ne!(
-        by_id(&d.root, "t").unwrap().style.color.r,
+        by_id(&d.root, "t").unwrap().style.text.color.r,
         255,
         "800>500 no match"
     );
@@ -81,7 +80,7 @@ fn media_exact_width() {
     );
     // exact width match is rare but valid
     assert_eq!(
-        by_id(&d.root, "t").unwrap().style.color.r,
+        by_id(&d.root, "t").unwrap().style.text.color.r,
         255,
         "exact width"
     );
@@ -95,7 +94,7 @@ fn media_min_width_em() {
         800.0,
     );
     assert_eq!(
-        by_id(&d.root, "t").unwrap().style.color.r,
+        by_id(&d.root, "t").unwrap().style.text.color.r,
         255,
         "rem unit in @media"
     );
@@ -109,7 +108,7 @@ fn media_min_width_em_unit() {
         800.0,
     );
     assert_eq!(
-        by_id(&d.root, "t").unwrap().style.color.r,
+        by_id(&d.root, "t").unwrap().style.text.color.r,
         255,
         "em unit in @media"
     );
@@ -126,7 +125,7 @@ fn media_and_both_match() {
         800.0,
     );
     assert_eq!(
-        by_id(&d.root, "t").unwrap().style.color.r,
+        by_id(&d.root, "t").unwrap().style.text.color.r,
         255,
         "both match"
     );
@@ -138,7 +137,7 @@ fn media_and_one_fails() {
         "<style>@media(min-width:500px) and (max-width:700px){#t{color:red}}</style><div id='t'>X</div>",
         800.0,
     );
-    assert_ne!(by_id(&d.root, "t").unwrap().style.color.r, 255, "max fails");
+    assert_ne!(by_id(&d.root, "t").unwrap().style.text.color.r, 255, "max fails");
 }
 
 #[test]
@@ -148,7 +147,7 @@ fn media_screen_and_width() {
         800.0,
     );
     assert_eq!(
-        by_id(&d.root, "t").unwrap().style.color.r,
+        by_id(&d.root, "t").unwrap().style.text.color.r,
         255,
         "screen + width"
     );
@@ -161,7 +160,7 @@ fn media_all_and_width() {
         800.0,
     );
     assert_eq!(
-        by_id(&d.root, "t").unwrap().style.color.r,
+        by_id(&d.root, "t").unwrap().style.text.color.r,
         255,
         "all + width"
     );
@@ -178,7 +177,7 @@ fn media_comma_or_first_matches() {
         800.0,
     );
     assert_eq!(
-        by_id(&d.root, "t").unwrap().style.color.r,
+        by_id(&d.root, "t").unwrap().style.text.color.r,
         255,
         "first of OR matches"
     );
@@ -191,7 +190,7 @@ fn media_comma_or_second_matches() {
         800.0,
     );
     assert_eq!(
-        by_id(&d.root, "t").unwrap().style.color.r,
+        by_id(&d.root, "t").unwrap().style.text.color.r,
         255,
         "second of OR matches"
     );
@@ -204,7 +203,7 @@ fn media_comma_or_none_match() {
         800.0,
     );
     assert_ne!(
-        by_id(&d.root, "t").unwrap().style.color.r,
+        by_id(&d.root, "t").unwrap().style.text.color.r,
         255,
         "neither OR matches"
     );
@@ -221,7 +220,7 @@ fn media_not_print() {
         800.0,
     );
     assert_eq!(
-        by_id(&d.root, "t").unwrap().style.color.r,
+        by_id(&d.root, "t").unwrap().style.text.color.r,
         255,
         "not print = screen"
     );
@@ -237,7 +236,7 @@ fn media_screen() {
         "<style>@media screen{#t{color:red}}</style><div id='t'>X</div>",
         800.0,
     );
-    assert_eq!(by_id(&d.root, "t").unwrap().style.color.r, 255);
+    assert_eq!(by_id(&d.root, "t").unwrap().style.text.color.r, 255);
 }
 
 #[test]
@@ -246,7 +245,7 @@ fn media_all() {
         "<style>@media all{#t{color:red}}</style><div id='t'>X</div>",
         800.0,
     );
-    assert_eq!(by_id(&d.root, "t").unwrap().style.color.r, 255);
+    assert_eq!(by_id(&d.root, "t").unwrap().style.text.color.r, 255);
 }
 
 #[test]
@@ -256,7 +255,7 @@ fn media_print_ignored() {
         800.0,
     );
     assert_ne!(
-        by_id(&d.root, "t").unwrap().style.color.r,
+        by_id(&d.root, "t").unwrap().style.text.color.r,
         255,
         "print ignored"
     );
@@ -276,7 +275,7 @@ fn media_nested_in_media() {
         800.0,
     );
     assert_eq!(
-        by_id(&d.root, "t").unwrap().style.color.r,
+        by_id(&d.root, "t").unwrap().style.text.color.r,
         255,
         "nested @media"
     );
@@ -292,7 +291,7 @@ fn media_in_supports() {
         800.0,
     );
     assert_eq!(
-        by_id(&d.root, "t").unwrap().style.color.r,
+        by_id(&d.root, "t").unwrap().style.text.color.r,
         255,
         "@media in @supports"
     );
@@ -308,7 +307,7 @@ fn supports_in_media() {
         800.0,
     );
     assert_eq!(
-        by_id(&d.root, "t").unwrap().style.color.r,
+        by_id(&d.root, "t").unwrap().style.text.color.r,
         255,
         "@supports in @media"
     );
@@ -331,13 +330,13 @@ fn media_multiple_rules_inside() {
         ),
         800.0,
     );
-    assert_eq!(by_id(&d.root, "a").unwrap().style.color.r, 255, "rule 1");
+    assert_eq!(by_id(&d.root, "a").unwrap().style.text.color.r, 255, "rule 1");
     assert!(
         (by_id(&d.root, "b").unwrap().style.font_size_px(16.0, 16.0) - 24.0).abs() < 2.0,
         "rule 2"
     );
     assert_eq!(
-        by_id(&d.root, "cc").unwrap().style.background_color.b,
+        by_id(&d.root, "cc").unwrap().style.background.background_color.b,
         255,
         "rule 3"
     );
@@ -411,10 +410,10 @@ fn responsive_hide_show() {
     let m = by_id(&d.root, "m").unwrap();
     let dd = by_id(&d.root, "d").unwrap();
     assert!(
-        matches!(m.style.display, Display::None),
+        matches!(m.style.box_.display, Display::None),
         "mobile hidden on desktop"
     );
-    assert!(matches!(dd.style.display, Display::Block), "desktop shown");
+    assert!(matches!(dd.style.box_.display, Display::Block), "desktop shown");
 }
 
 #[test]
@@ -456,7 +455,7 @@ fn responsive_sidebar_collapse() {
     );
     let sb = by_id(&d.root, "sb").unwrap();
     assert!(
-        matches!(sb.style.display, Display::Block),
+        matches!(sb.style.box_.display, Display::Block),
         "sidebar visible on desktop"
     );
     assert!(
@@ -486,7 +485,7 @@ fn media_changes_grid_to_flex() {
         1024.0,
     );
     let t = by_id(&d.root, "t").unwrap();
-    assert!(matches!(t.style.display, Display::Flex), "flex on desktop");
+    assert!(matches!(t.style.box_.display, Display::Flex), "flex on desktop");
     let a = by_id(&d.root, "a").unwrap();
     let b = by_id(&d.root, "b").unwrap();
     assert!(
@@ -603,8 +602,8 @@ fn container_query_no_match() {
     );
     let t = by_id(&d.root, "t").unwrap();
     // Container is 300px < 500px → color stays blue
-    assert_eq!(t.style.color.b, 255, "container query no match stays blue");
-    assert_ne!(t.style.color.r, 255, "not red");
+    assert_eq!(t.style.text.color.b, 255, "container query no match stays blue");
+    assert_ne!(t.style.text.color.r, 255, "not red");
 }
 
 #[test]
@@ -667,7 +666,7 @@ fn container_query_card_responsive() {
     );
     let card = by_id(&d.root, "card").unwrap();
     // Container 600px > 400px → card should be flex
-    if matches!(card.style.display, Display::Flex) {
+    if matches!(card.style.box_.display, Display::Flex) {
         let img = by_id(&d.root, "img").unwrap();
         assert!(
             (img.layout.content_rect.w - 200.0).abs() < 10.0,
@@ -754,7 +753,7 @@ fn media_only_screen_no_crash() {
         800.0,
     );
     assert_eq!(
-        by_id(&d.root, "t").unwrap().style.color.r,
+        by_id(&d.root, "t").unwrap().style.text.color.r,
         255,
         "only screen"
     );
@@ -792,7 +791,7 @@ fn container_no_type_no_query() {
     );
     let t = by_id(&d.root, "t").unwrap();
     // No container-type → @container shouldn't match
-    assert_ne!(t.style.color.r, 255, "no container-type = no match");
+    assert_ne!(t.style.text.color.r, 255, "no container-type = no match");
 }
 
 #[test]

@@ -2,7 +2,6 @@
 // combinators, pseudo-classes, attribute selectors, and responsive layout.
 
 use webcore::load_html;
-use webcore::load_html_vp;
 use webcore::types::*;
 
 fn by_id<'a>(root: &'a WebCore, id: &str) -> Option<&'a WebCore> {
@@ -16,23 +15,6 @@ fn by_id<'a>(root: &'a WebCore, id: &str) -> Option<&'a WebCore> {
     }
     None
 }
-fn by_class<'a>(root: &'a WebCore, cls: &str) -> Option<&'a WebCore> {
-    if root
-        .attributes
-        .get("class")
-        .map(|v| v.split_whitespace().any(|c| c == cls))
-        .unwrap_or(false)
-    {
-        return Some(root);
-    }
-    for child in &root.children {
-        if let Some(f) = by_class(child, cls) {
-            return Some(f);
-        }
-    }
-    None
-}
-
 // ╔══════════════════════════════════════════════════════════════╗
 // ║  BASIC SELECTORS                                            ║
 // ╚══════════════════════════════════════════════════════════════╝
@@ -40,7 +22,7 @@ fn by_class<'a>(root: &'a WebCore, cls: &str) -> Option<&'a WebCore> {
 #[test]
 fn selector_tag() {
     let d = load_html("<style>p { color: red; }</style><p id='t'>X</p>", 800.0);
-    assert_eq!(by_id(&d.root, "t").unwrap().style.color.r, 255);
+    assert_eq!(by_id(&d.root, "t").unwrap().style.text.color.r, 255);
 }
 
 #[test]
@@ -49,7 +31,7 @@ fn selector_class() {
         "<style>.red { color: red; }</style><div class='red' id='t'>X</div>",
         800.0,
     );
-    assert_eq!(by_id(&d.root, "t").unwrap().style.color.r, 255);
+    assert_eq!(by_id(&d.root, "t").unwrap().style.text.color.r, 255);
 }
 
 #[test]
@@ -64,7 +46,7 @@ fn selector_id() {
         800.0,
     );
     let t = by_id(&d.root, "special").unwrap();
-    assert_eq!(t.style.color.b, 255, "id selector blue");
+    assert_eq!(t.style.text.color.b, 255, "id selector blue");
 }
 
 #[test]
@@ -87,12 +69,12 @@ fn selector_multiple_classes() {
         800.0,
     );
     assert_eq!(
-        by_id(&d.root, "t").unwrap().style.color.r,
+        by_id(&d.root, "t").unwrap().style.text.color.r,
         255,
         "both classes match"
     );
     assert_ne!(
-        by_id(&d.root, "no").unwrap().style.color.r,
+        by_id(&d.root, "no").unwrap().style.text.color.r,
         255,
         "single class no match"
     );
@@ -109,12 +91,12 @@ fn combinator_descendant() {
         800.0,
     );
     assert_eq!(
-        by_id(&d.root, "t").unwrap().style.color.r,
+        by_id(&d.root, "t").unwrap().style.text.color.r,
         255,
         "descendant matches"
     );
     assert_ne!(
-        by_id(&d.root, "no").unwrap().style.color.r,
+        by_id(&d.root, "no").unwrap().style.text.color.r,
         255,
         "outside no match"
     );
@@ -127,12 +109,12 @@ fn combinator_child() {
         800.0,
     );
     assert_eq!(
-        by_id(&d.root, "direct").unwrap().style.color.r,
+        by_id(&d.root, "direct").unwrap().style.text.color.r,
         255,
         "direct child matches"
     );
     assert_ne!(
-        by_id(&d.root, "deep").unwrap().style.color.r,
+        by_id(&d.root, "deep").unwrap().style.text.color.r,
         255,
         "grandchild no match"
     );
@@ -145,12 +127,12 @@ fn combinator_adjacent_sibling() {
         800.0,
     );
     assert_eq!(
-        by_id(&d.root, "adj").unwrap().style.color.r,
+        by_id(&d.root, "adj").unwrap().style.text.color.r,
         255,
         "adjacent matches"
     );
     assert_ne!(
-        by_id(&d.root, "far").unwrap().style.color.r,
+        by_id(&d.root, "far").unwrap().style.text.color.r,
         255,
         "non-adjacent no match"
     );
@@ -163,7 +145,7 @@ fn combinator_general_sibling() {
         800.0,
     );
     assert_eq!(
-        by_id(&d.root, "sib").unwrap().style.color.r,
+        by_id(&d.root, "sib").unwrap().style.text.color.r,
         255,
         "general sibling matches"
     );
@@ -180,12 +162,12 @@ fn pseudo_first_child() {
         800.0,
     );
     assert_eq!(
-        by_id(&d.root, "first").unwrap().style.color.r,
+        by_id(&d.root, "first").unwrap().style.text.color.r,
         255,
         "first-child red"
     );
     assert_ne!(
-        by_id(&d.root, "second").unwrap().style.color.r,
+        by_id(&d.root, "second").unwrap().style.text.color.r,
         255,
         "second not red"
     );
@@ -198,12 +180,12 @@ fn pseudo_last_child() {
         800.0,
     );
     assert_ne!(
-        by_id(&d.root, "first").unwrap().style.color.b,
+        by_id(&d.root, "first").unwrap().style.text.color.b,
         255,
         "first not blue"
     );
     assert_eq!(
-        by_id(&d.root, "last").unwrap().style.color.b,
+        by_id(&d.root, "last").unwrap().style.text.color.b,
         255,
         "last-child blue"
     );
@@ -216,17 +198,17 @@ fn pseudo_nth_child_even() {
         800.0,
     );
     assert_ne!(
-        by_id(&d.root, "a").unwrap().style.color.r,
+        by_id(&d.root, "a").unwrap().style.text.color.r,
         255,
         "1st not even"
     );
-    assert_eq!(by_id(&d.root, "b").unwrap().style.color.r, 255, "2nd even");
+    assert_eq!(by_id(&d.root, "b").unwrap().style.text.color.r, 255, "2nd even");
     assert_ne!(
-        by_id(&d.root, "c").unwrap().style.color.r,
+        by_id(&d.root, "c").unwrap().style.text.color.r,
         255,
         "3rd not even"
     );
-    assert_eq!(by_id(&d.root, "dd").unwrap().style.color.r, 255, "4th even");
+    assert_eq!(by_id(&d.root, "dd").unwrap().style.text.color.r, 255, "4th even");
 }
 
 #[test]
@@ -235,13 +217,13 @@ fn pseudo_nth_child_odd() {
         "<style>li:nth-child(odd) { color: blue; }</style><ul><li id='a'>1</li><li id='b'>2</li><li id='c'>3</li></ul>",
         800.0,
     );
-    assert_eq!(by_id(&d.root, "a").unwrap().style.color.b, 255, "1st odd");
+    assert_eq!(by_id(&d.root, "a").unwrap().style.text.color.b, 255, "1st odd");
     assert_ne!(
-        by_id(&d.root, "b").unwrap().style.color.b,
+        by_id(&d.root, "b").unwrap().style.text.color.b,
         255,
         "2nd not odd"
     );
-    assert_eq!(by_id(&d.root, "c").unwrap().style.color.b, 255, "3rd odd");
+    assert_eq!(by_id(&d.root, "c").unwrap().style.text.color.b, 255, "3rd odd");
 }
 
 #[test]
@@ -250,12 +232,12 @@ fn pseudo_nth_child_3n() {
         "<style>li:nth-child(3n) { color: red; }</style><ul><li id='a'>1</li><li id='b'>2</li><li id='c'>3</li><li id='dd'>4</li><li id='e'>5</li><li id='f'>6</li></ul>",
         800.0,
     );
-    assert_ne!(by_id(&d.root, "a").unwrap().style.color.r, 255);
-    assert_ne!(by_id(&d.root, "b").unwrap().style.color.r, 255);
-    assert_eq!(by_id(&d.root, "c").unwrap().style.color.r, 255, "3rd");
-    assert_ne!(by_id(&d.root, "dd").unwrap().style.color.r, 255);
-    assert_ne!(by_id(&d.root, "e").unwrap().style.color.r, 255);
-    assert_eq!(by_id(&d.root, "f").unwrap().style.color.r, 255, "6th");
+    assert_ne!(by_id(&d.root, "a").unwrap().style.text.color.r, 255);
+    assert_ne!(by_id(&d.root, "b").unwrap().style.text.color.r, 255);
+    assert_eq!(by_id(&d.root, "c").unwrap().style.text.color.r, 255, "3rd");
+    assert_ne!(by_id(&d.root, "dd").unwrap().style.text.color.r, 255);
+    assert_ne!(by_id(&d.root, "e").unwrap().style.text.color.r, 255);
+    assert_eq!(by_id(&d.root, "f").unwrap().style.text.color.r, 255, "6th");
 }
 
 #[test]
@@ -265,12 +247,12 @@ fn pseudo_not() {
         800.0,
     );
     assert_eq!(
-        by_id(&d.root, "yes").unwrap().style.color.r,
+        by_id(&d.root, "yes").unwrap().style.text.color.r,
         255,
         ":not matches"
     );
     assert_ne!(
-        by_id(&d.root, "no").unwrap().style.color.r,
+        by_id(&d.root, "no").unwrap().style.text.color.r,
         255,
         ":not excludes"
     );
@@ -283,12 +265,12 @@ fn pseudo_first_of_type() {
         800.0,
     );
     assert_eq!(
-        by_id(&d.root, "first").unwrap().style.color.r,
+        by_id(&d.root, "first").unwrap().style.text.color.r,
         255,
         "first-of-type"
     );
     assert_ne!(
-        by_id(&d.root, "second").unwrap().style.color.r,
+        by_id(&d.root, "second").unwrap().style.text.color.r,
         255,
         "not first-of-type"
     );
@@ -305,12 +287,12 @@ fn attr_exists() {
         800.0,
     );
     assert_eq!(
-        by_id(&d.root, "t").unwrap().style.color.r,
+        by_id(&d.root, "t").unwrap().style.text.color.r,
         255,
         "[attr] matches"
     );
     assert_ne!(
-        by_id(&d.root, "no").unwrap().style.color.r,
+        by_id(&d.root, "no").unwrap().style.text.color.r,
         255,
         "no attr no match"
     );
@@ -326,12 +308,12 @@ fn attr_equals() {
         800.0,
     );
     assert_eq!(
-        by_id(&d.root, "yes").unwrap().style.color.r,
+        by_id(&d.root, "yes").unwrap().style.text.color.r,
         255,
         "[type=submit]"
     );
     assert_ne!(
-        by_id(&d.root, "no").unwrap().style.color.r,
+        by_id(&d.root, "no").unwrap().style.text.color.r,
         255,
         "[type=text] no match"
     );
@@ -344,12 +326,12 @@ fn attr_starts_with() {
         800.0,
     );
     assert_eq!(
-        by_id(&d.root, "t").unwrap().style.color.r,
+        by_id(&d.root, "t").unwrap().style.text.color.r,
         255,
         "^= matches"
     );
     assert_ne!(
-        by_id(&d.root, "no").unwrap().style.color.r,
+        by_id(&d.root, "no").unwrap().style.text.color.r,
         255,
         "^= no match"
     );
@@ -362,12 +344,12 @@ fn attr_ends_with() {
         800.0,
     );
     assert_eq!(
-        by_id(&d.root, "t").unwrap().style.color.r,
+        by_id(&d.root, "t").unwrap().style.text.color.r,
         255,
         "$= matches"
     );
     assert_ne!(
-        by_id(&d.root, "no").unwrap().style.color.r,
+        by_id(&d.root, "no").unwrap().style.text.color.r,
         255,
         "$= no match"
     );
@@ -380,12 +362,12 @@ fn attr_contains() {
         800.0,
     );
     assert_eq!(
-        by_id(&d.root, "t").unwrap().style.color.r,
+        by_id(&d.root, "t").unwrap().style.text.color.r,
         255,
         "*= matches"
     );
     assert_ne!(
-        by_id(&d.root, "no").unwrap().style.color.r,
+        by_id(&d.root, "no").unwrap().style.text.color.r,
         255,
         "*= no match"
     );
@@ -402,7 +384,7 @@ fn specificity_class_beats_tag() {
         800.0,
     );
     assert_eq!(
-        by_id(&d.root, "t").unwrap().style.color.r,
+        by_id(&d.root, "t").unwrap().style.text.color.r,
         255,
         "class > tag"
     );
@@ -420,7 +402,7 @@ fn specificity_id_beats_class() {
         800.0,
     );
     assert_eq!(
-        by_id(&d.root, "t").unwrap().style.color.r,
+        by_id(&d.root, "t").unwrap().style.text.color.r,
         255,
         "id > class"
     );
@@ -438,7 +420,7 @@ fn specificity_inline_beats_id() {
         800.0,
     );
     assert_eq!(
-        by_id(&d.root, "t").unwrap().style.color.r,
+        by_id(&d.root, "t").unwrap().style.text.color.r,
         255,
         "inline > id"
     );
@@ -454,7 +436,7 @@ fn specificity_important_beats_inline() {
         800.0,
     );
     assert_eq!(
-        by_id(&d.root, "t").unwrap().style.color.b,
+        by_id(&d.root, "t").unwrap().style.text.color.b,
         255,
         "!important > inline"
     );
@@ -467,7 +449,7 @@ fn specificity_later_rule_wins_same_specificity() {
         800.0,
     );
     assert_eq!(
-        by_id(&d.root, "t").unwrap().style.color.r,
+        by_id(&d.root, "t").unwrap().style.text.color.r,
         255,
         "later wins"
     );
@@ -484,17 +466,17 @@ fn selector_group() {
         800.0,
     );
     assert_eq!(
-        by_id(&d.root, "a").unwrap().style.color.r,
+        by_id(&d.root, "a").unwrap().style.text.color.r,
         255,
         "h1 matches"
     );
     assert_eq!(
-        by_id(&d.root, "b").unwrap().style.color.r,
+        by_id(&d.root, "b").unwrap().style.text.color.r,
         255,
         "h2 matches"
     );
     assert_ne!(
-        by_id(&d.root, "no").unwrap().style.color.r,
+        by_id(&d.root, "no").unwrap().style.text.color.r,
         255,
         "p no match"
     );
@@ -581,9 +563,9 @@ fn media_breakpoint_mobile_tablet_desktop() {
     let t = by_id(&d.root, "t").unwrap();
     // viewport=1024 > 768 → flex applies
     assert!(
-        matches!(t.style.display, Display::Flex),
+        matches!(t.style.box_.display, Display::Flex),
         "desktop=flex {:?}",
-        t.style.display
+        t.style.box_.display
     );
 }
 
@@ -621,7 +603,7 @@ fn media_multiple_conditions() {
         800.0,
     );
     let t = by_id(&d.root, "t").unwrap();
-    assert_eq!(t.style.color.r, 255, "compound @media matches");
+    assert_eq!(t.style.text.color.r, 255, "compound @media matches");
 }
 
 #[test]
@@ -636,7 +618,7 @@ fn media_screen_keyword() {
         800.0,
     );
     let t = by_id(&d.root, "t").unwrap();
-    assert_eq!(t.style.color.r, 255, "@media screen matches");
+    assert_eq!(t.style.text.color.r, 255, "@media screen matches");
 }
 
 #[test]
@@ -651,7 +633,7 @@ fn media_print_ignored() {
         800.0,
     );
     let t = by_id(&d.root, "t").unwrap();
-    assert_ne!(t.style.color.r, 255, "@media print ignored on screen");
+    assert_ne!(t.style.text.color.r, 255, "@media print ignored on screen");
 }
 
 // ╔══════════════════════════════════════════════════════════════╗
@@ -701,7 +683,7 @@ fn responsive_hide_on_mobile() {
     );
     let t = by_id(&d.root, "t").unwrap();
     assert!(
-        matches!(t.style.display, Display::Block),
+        matches!(t.style.box_.display, Display::Block),
         "visible on desktop"
     );
 }
@@ -720,7 +702,7 @@ fn complex_selector_chain() {
         800.0,
     );
     assert_eq!(
-        by_id(&d.root, "t").unwrap().style.color.r,
+        by_id(&d.root, "t").unwrap().style.text.color.r,
         255,
         "complex chain"
     );
@@ -733,7 +715,7 @@ fn selector_with_pseudo_and_class() {
         800.0,
     );
     assert_eq!(
-        by_id(&d.root, "t").unwrap().style.color.r,
+        by_id(&d.root, "t").unwrap().style.text.color.r,
         255,
         "class + pseudo"
     );
@@ -746,12 +728,12 @@ fn selector_type_and_class() {
         800.0,
     );
     assert_eq!(
-        by_id(&d.root, "yes").unwrap().style.color.r,
+        by_id(&d.root, "yes").unwrap().style.text.color.r,
         255,
         "div.special"
     );
     assert_ne!(
-        by_id(&d.root, "no").unwrap().style.color.r,
+        by_id(&d.root, "no").unwrap().style.text.color.r,
         255,
         "span.special no match"
     );
@@ -794,5 +776,5 @@ fn many_selectors_performance() {
     css.push_str("</style><div class='c50' id='t'>X</div>");
     let d = load_html(&css, 800.0);
     let t = by_id(&d.root, "t").unwrap();
-    assert_eq!(t.style.color.r, 50, "100 rules resolved");
+    assert_eq!(t.style.text.color.r, 50, "100 rules resolved");
 }

@@ -153,34 +153,34 @@ fn collect_matching<'a, F: Fn(&WebCore) -> bool>(
 fn float_left_parsed() {
     let mut style = ComputedStyle::default();
     apply_property(&mut style, "float", "left");
-    assert_eq!(style.float, Float::Left);
+    assert_eq!(style.box_.float, Float::Left);
 }
 
 #[test]
 fn float_right_parsed() {
     let mut style = ComputedStyle::default();
     apply_property(&mut style, "float", "right");
-    assert_eq!(style.float, Float::Right);
+    assert_eq!(style.box_.float, Float::Right);
 }
 
 #[test]
 fn float_none_parsed() {
     let mut style = ComputedStyle::default();
     apply_property(&mut style, "float", "none");
-    assert_eq!(style.float, Float::None);
+    assert_eq!(style.box_.float, Float::None);
 }
 
 #[test]
 fn float_clear_parsed() {
     let mut style = ComputedStyle::default();
     apply_property(&mut style, "clear", "left");
-    assert_eq!(style.clear, Clear::Left);
+    assert_eq!(style.box_.clear, Clear::Left);
     apply_property(&mut style, "clear", "right");
-    assert_eq!(style.clear, Clear::Right);
+    assert_eq!(style.box_.clear, Clear::Right);
     apply_property(&mut style, "clear", "both");
-    assert_eq!(style.clear, Clear::Both);
+    assert_eq!(style.box_.clear, Clear::Both);
     apply_property(&mut style, "clear", "none");
-    assert_eq!(style.clear, Clear::None);
+    assert_eq!(style.box_.clear, Clear::None);
 }
 
 // ============================================================
@@ -195,7 +195,7 @@ fn float_left_positioned() {
         800.0,
     );
     let float_box = find_box(&doc.root, &|b| {
-        b.style.float == Float::Left
+        b.style.box_.float == Float::Left
             && b.layout.content_rect.w > 95.0
             && b.layout.content_rect.w < 105.0
     });
@@ -211,7 +211,7 @@ fn float_right_positioned() {
         800.0,
     );
     let float_box = find_box(&doc.root, &|b| {
-        b.style.float == Float::Right
+        b.style.box_.float == Float::Right
             && b.layout.content_rect.w > 95.0
             && b.layout.content_rect.w < 105.0
     });
@@ -231,7 +231,7 @@ fn float_two_column() {
         800.0,
     );
     let count = count_boxes(&doc.root, &|b| {
-        b.style.float == Float::Left
+        b.style.box_.float == Float::Left
             && b.layout.content_rect.w > 200.0
             && b.layout.content_rect.w < 280.0
     });
@@ -246,7 +246,7 @@ fn float_three_column() {
         <div style="float: left; width: 30%;">Col3</div>"#,
         800.0,
     );
-    let count = count_boxes(&doc.root, &|b| b.style.float == Float::Left);
+    let count = count_boxes(&doc.root, &|b| b.style.box_.float == Float::Left);
     assert_eq!(count, 3);
 }
 
@@ -258,7 +258,7 @@ fn float_do_not_overlap() {
         800.0,
     );
     let floats = find_all_boxes(&doc.root, &|b| {
-        b.style.float == Float::Left
+        b.style.box_.float == Float::Left
             && b.layout.content_rect.w > 195.0
             && b.layout.content_rect.w < 205.0
     });
@@ -274,8 +274,8 @@ fn float_clear_left_pushes_down() {
         <div style="clear: left;">Below float</div>"#,
         800.0,
     );
-    let cleared = find_box(&doc.root, &|b| b.style.clear == Clear::Left);
-    let float_box = find_box(&doc.root, &|b| b.style.float == Float::Left);
+    let cleared = find_box(&doc.root, &|b| b.style.box_.clear == Clear::Left);
+    let float_box = find_box(&doc.root, &|b| b.style.box_.float == Float::Left);
     assert!(cleared.is_some());
     assert!(float_box.is_some());
     let cleared = cleared.unwrap();
@@ -296,12 +296,12 @@ fn float_clear_both() {
         <div style="clear: both;">Below both</div>"#,
         800.0,
     );
-    let cleared = find_box(&doc.root, &|b| b.style.clear == Clear::Both);
+    let cleared = find_box(&doc.root, &|b| b.style.box_.clear == Clear::Both);
     assert!(cleared.is_some());
     let cleared = cleared.unwrap();
     let mut max_bottom: f32 = 0.0;
     walk_boxes(&doc.root, &mut |b| {
-        if b.style.float != Float::None {
+        if b.style.box_.float != Float::None {
             let bot = b.layout.margin_rect.bottom();
             if bot > max_bottom {
                 max_bottom = bot;
@@ -319,7 +319,7 @@ fn float_clear_both() {
 #[test]
 fn float_percent_width() {
     let doc = parse_and_layout(r#"<div style="float: left; width: 50%;">Half</div>"#, 800.0);
-    let b = find_box(&doc.root, &|b| b.style.float == Float::Left);
+    let b = find_box(&doc.root, &|b| b.style.box_.float == Float::Left);
     assert!(b.is_some());
     let b = b.unwrap();
     assert!(
@@ -340,7 +340,7 @@ fn float_with_margin() {
         800.0,
     );
     let b = find_box(&doc.root, &|b| {
-        b.style.float == Float::Left
+        b.style.box_.float == Float::Left
             && b.layout.content_rect.w > 195.0
             && b.layout.content_rect.w < 205.0
     });
@@ -366,7 +366,7 @@ fn float_shrink_to_fit_auto_width() {
         </div>"#,
         800.0,
     );
-    let float_box = find_box(&doc.root, &|b| b.style.float == Float::Right);
+    let float_box = find_box(&doc.root, &|b| b.style.box_.float == Float::Right);
     assert!(float_box.is_some());
     assert!(
         float_box.unwrap().layout.content_rect.w < 400.0,
@@ -383,7 +383,7 @@ fn float_shrink_to_fit_with_padding() {
         </div>"#,
         800.0,
     );
-    let float_box = find_box(&doc.root, &|b| b.style.float == Float::Left);
+    let float_box = find_box(&doc.root, &|b| b.style.box_.float == Float::Left);
     assert!(float_box.is_some());
     let float_box = float_box.unwrap();
     assert!(float_box.layout.content_rect.w < 400.0);
@@ -403,7 +403,7 @@ fn float_shrink_to_fit_with_child_block() {
         </div>"#,
         800.0,
     );
-    let float_box = find_box(&doc.root, &|b| b.style.float == Float::Left);
+    let float_box = find_box(&doc.root, &|b| b.style.box_.float == Float::Left);
     assert!(float_box.is_some());
     let float_box = float_box.unwrap();
     assert!(
@@ -427,7 +427,7 @@ fn float_shrink_to_fit_does_not_shrink_explicit_width() {
         800.0,
     );
     let float_box = find_box(&doc.root, &|b| {
-        b.style.float == Float::Left && (b.layout.content_rect.w - 500.0).abs() < 1.0
+        b.style.box_.float == Float::Left && (b.layout.content_rect.w - 500.0).abs() < 1.0
     });
     assert!(float_box.is_some());
 }
@@ -446,7 +446,7 @@ fn float_two_half_width_fit_on_one_line() {
         800.0,
     );
     let floats = find_all_boxes(&doc.root, &|b| {
-        b.style.float == Float::Left && b.layout.content_rect.w > 300.0
+        b.style.box_.float == Float::Left && b.layout.content_rect.w > 300.0
     });
     assert_eq!(floats.len(), 2);
     assert!(floats[0].layout.content_rect.w >= 380.0 && floats[0].layout.content_rect.w <= 420.0);
@@ -470,10 +470,10 @@ fn float_two_half_width_left_and_right() {
         800.0,
     );
     let left = find_box(&doc.root, &|b| {
-        b.style.float == Float::Left && b.layout.content_rect.w > 300.0
+        b.style.box_.float == Float::Left && b.layout.content_rect.w > 300.0
     });
     let right = find_box(&doc.root, &|b| {
-        b.style.float == Float::Right && b.layout.content_rect.w > 300.0
+        b.style.box_.float == Float::Right && b.layout.content_rect.w > 300.0
     });
     assert!(left.is_some());
     assert!(right.is_some());
@@ -494,7 +494,7 @@ fn float_three_third_width_fit() {
         900.0,
     );
     let floats = find_all_boxes(&doc.root, &|b| {
-        b.style.float == Float::Left && b.layout.content_rect.w > 250.0
+        b.style.box_.float == Float::Left && b.layout.content_rect.w > 250.0
     });
     assert_eq!(floats.len(), 3);
     // All on same line
@@ -518,7 +518,7 @@ fn float_two_exceeding_100_percent_wrap() {
         800.0,
     );
     let floats = find_all_boxes(&doc.root, &|b| {
-        b.style.float == Float::Left && b.layout.content_rect.w > 400.0
+        b.style.box_.float == Float::Left && b.layout.content_rect.w > 400.0
     });
     assert_eq!(floats.len(), 2);
     // Second float should be below the first
@@ -538,7 +538,7 @@ fn float_right_aligned_to_right_edge() {
         600.0,
     );
     let float_box = find_box(&doc.root, &|b| {
-        b.style.float == Float::Right && (b.layout.content_rect.w - 100.0).abs() < 1.0
+        b.style.box_.float == Float::Right && (b.layout.content_rect.w - 100.0).abs() < 1.0
     });
     assert!(float_box.is_some());
     let float_box = float_box.unwrap();
@@ -559,7 +559,7 @@ fn float_shrink_to_fit_right() {
         </div>"#,
         600.0,
     );
-    let float_box = find_box(&doc.root, &|b| b.style.float == Float::Right);
+    let float_box = find_box(&doc.root, &|b| b.style.box_.float == Float::Right);
     assert!(float_box.is_some());
     let float_box = float_box.unwrap();
     assert!(float_box.layout.content_rect.w < 300.0);
@@ -584,7 +584,7 @@ fn float_dashboard_stat_card_with_float_right() {
         </div>"#,
         800.0,
     );
-    let float_box = find_box(&doc.root, &|b| b.style.float == Float::Right);
+    let float_box = find_box(&doc.root, &|b| b.style.box_.float == Float::Right);
     assert!(float_box.is_some());
     let float_box = float_box.unwrap();
     assert!(float_box.layout.content_rect.w < 100.0);
@@ -612,7 +612,7 @@ fn float_sidebar_layout() {
     );
     // Sidebar float should exist on the left
     let sidebar = find_box(&doc.root, &|b| {
-        b.style.float == Float::Left && (b.layout.content_rect.w - 200.0).abs() < 1.0
+        b.style.box_.float == Float::Left && (b.layout.content_rect.w - 200.0).abs() < 1.0
     });
     assert!(sidebar.is_some(), "expected left-float sidebar");
     assert!(
@@ -621,7 +621,7 @@ fn float_sidebar_layout() {
     );
 
     // Footer cleared below the sidebar
-    let footer = find_box(&doc.root, &|b| b.style.clear == Clear::Both);
+    let footer = find_box(&doc.root, &|b| b.style.box_.clear == Clear::Both);
     assert!(footer.is_some(), "expected clear:both footer");
     assert!(
         footer.unwrap().layout.content_rect.y >= 300.0,
@@ -646,7 +646,7 @@ fn float_wrapping_floats() {
         800.0,
     );
     let floats = find_all_boxes(&doc.root, &|b| {
-        b.style.float == Float::Left && (b.layout.content_rect.w - 250.0).abs() < 1.0
+        b.style.box_.float == Float::Left && (b.layout.content_rect.w - 250.0).abs() < 1.0
     });
     assert_eq!(floats.len(), 4, "expected 4 floated divs");
     // A, B, C all fit on row 1 (750px < 800px). D (fourth) wraps.

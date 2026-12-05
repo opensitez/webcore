@@ -8,9 +8,8 @@
 // Tests that exercise APIs that *do* exist in Rust are fully ported.
 
 use webcore::dom::{
-    Editor, TextRange, get_text_content, query_selector, query_selector_all, query_selector_mut,
+    Editor, get_text_content, query_selector, query_selector_mut,
 };
-use webcore::layout::LayoutEngine;
 use webcore::types::*;
 use webcore::{load_html, parse_html};
 
@@ -99,9 +98,9 @@ fn heading_has_bold_font_weight() {
     // h1 should have bold font weight per UA stylesheet
     let h = h.unwrap();
     assert!(
-        h.style.font_weight.is_bold(),
+        h.style.font.font_weight.is_bold(),
         "h1 should have bold font-weight; got {:?}",
-        h.style.font_weight
+        h.style.font.font_weight
     );
 }
 
@@ -160,7 +159,7 @@ fn ordered_list_decimal_parsed() {
     let doc = parse("<ol><li>Item one</li></ol>");
     let li = find_box(&doc.root, &|b| b.tag == "li");
     assert!(li.is_some());
-    assert_eq!(li.unwrap().style.display, Display::ListItem);
+    assert_eq!(li.unwrap().style.box_.display, Display::ListItem);
 }
 
 #[test]
@@ -170,7 +169,7 @@ fn ordered_list_list_style_type_decimal() {
     assert!(li.is_some());
     let li = li.unwrap();
     assert_eq!(
-        li.style.list_style_type,
+        li.style.text.list_style_type,
         ListStyleType::Decimal,
         "ol > li should default to decimal list-style-type"
     );
@@ -181,7 +180,7 @@ fn ordered_list_lower_alpha_via_style() {
     let doc = parse_and_layout(r#"<ol style="list-style-type: lower-alpha"><li>Item</li></ol>"#);
     let li = find_box(&doc.root, &|b| b.tag == "li");
     assert!(li.is_some());
-    assert_eq!(li.unwrap().style.list_style_type, ListStyleType::LowerAlpha);
+    assert_eq!(li.unwrap().style.text.list_style_type, ListStyleType::LowerAlpha);
 }
 
 #[test]
@@ -189,7 +188,7 @@ fn ordered_list_upper_roman_via_style() {
     let doc = parse_and_layout(r#"<ol style="list-style-type: upper-roman"><li>Item</li></ol>"#);
     let li = find_box(&doc.root, &|b| b.tag == "li");
     assert!(li.is_some());
-    assert_eq!(li.unwrap().style.list_style_type, ListStyleType::UpperRoman);
+    assert_eq!(li.unwrap().style.text.list_style_type, ListStyleType::UpperRoman);
 }
 
 // ToggleBulletList via Editor API (does exist in Rust)
@@ -240,7 +239,7 @@ fn increase_indent_adds_margin() {
     }
     doc.editor.increase_indent(&mut doc.root, 40.0);
     let p = query_selector(&doc.root, "p").unwrap();
-    match p.style.margin_left {
+    match p.style.spacing.margin_left {
         CssLength::Px(v) => assert!(
             v > 0.0,
             "margin-left should be positive after increase_indent"
@@ -258,7 +257,7 @@ fn decrease_indent_does_not_go_below_zero() {
     }
     doc.editor.decrease_indent(&mut doc.root, 40.0);
     let p = query_selector(&doc.root, "p").unwrap();
-    match &p.style.margin_left {
+    match &p.style.spacing.margin_left {
         CssLength::Px(v) => assert!(*v >= 0.0, "margin-left must not go negative"),
         CssLength::Zero => {} // ok
         CssLength::Auto => {} // ok — unchanged
@@ -297,7 +296,7 @@ fn superscript_parsed_from_sup_tag() {
     let sup = find_box(&doc.root, &|b| b.tag == "sup");
     assert!(sup.is_some(), "sup element should be parsed");
     // vertical-align: super should be set
-    assert_eq!(sup.unwrap().style.vertical_align, VerticalAlign::Super);
+    assert_eq!(sup.unwrap().style.box_.vertical_align, VerticalAlign::Super);
 }
 
 #[test]
@@ -305,7 +304,7 @@ fn subscript_parsed_from_sub_tag() {
     let doc = parse_and_layout("<p>H<sub>2</sub>O</p>");
     let sub = find_box(&doc.root, &|b| b.tag == "sub");
     assert!(sub.is_some(), "sub element should be parsed");
-    assert_eq!(sub.unwrap().style.vertical_align, VerticalAlign::Sub);
+    assert_eq!(sub.unwrap().style.box_.vertical_align, VerticalAlign::Sub);
 }
 
 // ============================================================
@@ -331,7 +330,7 @@ fn pre_whitespace_pre() {
     let pre = find_box(&doc.root, &|b| b.tag == "pre");
     assert!(pre.is_some());
     assert_eq!(
-        pre.unwrap().style.white_space,
+        pre.unwrap().style.text.white_space,
         WhiteSpace::Pre,
         "pre element should have white-space: pre"
     );
@@ -370,7 +369,7 @@ fn table_structure_parsed() {
     assert!(table.is_some());
     let td = find_box(&doc.root, &|b| b.tag == "td");
     assert!(td.is_some());
-    assert_eq!(td.unwrap().style.display, Display::TableCell);
+    assert_eq!(td.unwrap().style.box_.display, Display::TableCell);
 }
 
 #[test]
@@ -392,7 +391,7 @@ fn table_th_display_table_cell() {
     let doc = parse_and_layout("<table><tr><th>A</th><th>B</th></tr></table>");
     let th = find_box(&doc.root, &|b| b.tag == "th");
     assert!(th.is_some());
-    assert_eq!(th.unwrap().style.display, Display::TableCell);
+    assert_eq!(th.unwrap().style.box_.display, Display::TableCell);
 }
 
 #[test]
@@ -481,7 +480,7 @@ fn find_whole_word_match() {
 
 #[test]
 fn replace_all_count() {
-    let mut text = String::from("cat and cat and cat");
+    let text = String::from("cat and cat and cat");
     let count = text.matches("cat").count();
     assert_eq!(count, 3);
     let replaced = text.replace("cat", "dog");
@@ -670,7 +669,7 @@ fn supersub_toggle_superscript_off_via_style() {
     // Toggle superscript on
     set_style_property(span, "vertical-align", "super");
     assert_eq!(
-        span.style.vertical_align,
+        span.style.box_.vertical_align,
         VerticalAlign::Super,
         "vertical-align should be Super after setting it"
     );
@@ -678,7 +677,7 @@ fn supersub_toggle_superscript_off_via_style() {
     // Toggle superscript off (reset to baseline)
     set_style_property(span, "vertical-align", "baseline");
     assert_eq!(
-        span.style.vertical_align,
+        span.style.box_.vertical_align,
         VerticalAlign::Baseline,
         "vertical-align should return to Baseline after toggling off"
     );
@@ -710,7 +709,7 @@ fn code_block_has_mono_font() {
     let doc = parse_and_layout("<pre><code>fn main() {}</code></pre>");
     let code = find_box(&doc.root, &|b| b.tag == "code");
     assert!(code.is_some(), "<code> element should be parsed");
-    let font = &code.unwrap().style.font_family;
+    let font = &code.unwrap().style.font.font_family;
     // Should contain a monospace family name
     assert!(
         font.contains("monospace") || font.contains("Courier") || font.contains("mono"),
@@ -731,7 +730,7 @@ fn code_block_has_background_via_style() {
     apply_inline_style_str(pre, "background-color: #f5f5f5");
     // background_color must not be fully transparent (alpha == 0)
     assert_ne!(
-        pre.style.background_color.a, 0,
+        pre.style.background.background_color.a, 0,
         "pre should have a non-transparent background after applying background-color"
     );
 }

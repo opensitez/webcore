@@ -25,12 +25,12 @@ fn badge_align_center_no_stretch() {
 
     // Check parent's align-items
     let parent = find_box(&doc.root, &|b| {
-        b.style.display == webcore::types::Display::Flex
+        b.style.box_.display == webcore::types::Display::Flex
     })
     .unwrap();
-    println!("parent align_items: {:?}", parent.style.align_items);
+    println!("parent align_items: {:?}", parent.style.layout.align_items);
     assert_eq!(
-        parent.style.align_items,
+        parent.style.layout.align_items,
         AlignItems::Center,
         "align-items should be Center"
     );
@@ -42,7 +42,7 @@ fn badge_align_center_no_stretch() {
     );
     println!(
         "badge height style: is_auto={}",
-        badge.style.height.is_auto()
+        badge.style.box_.height.is_auto()
     );
 
     if !badge.layout.line_cache.is_empty() {

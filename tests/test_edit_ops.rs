@@ -443,7 +443,7 @@ fn increase_indent_adds_margin_left() {
         style_attr
     );
     // Computed style should reflect 40px
-    match &p.style.margin_left {
+    match &p.style.spacing.margin_left {
         webcore::types::CssLength::Px(v) => assert!((*v - 40.0).abs() < 0.01),
         other => panic!("expected Px(40), got {:?}", other),
     }
@@ -460,7 +460,7 @@ fn increase_indent_accumulates() {
     doc.editor.increase_indent(&mut doc.root, 40.0);
 
     let p = query_selector(&doc.root, "p").unwrap();
-    match &p.style.margin_left {
+    match &p.style.spacing.margin_left {
         webcore::types::CssLength::Px(v) => assert!((*v - 80.0).abs() < 0.01),
         other => panic!("expected Px(80), got {:?}", other),
     }
@@ -476,7 +476,7 @@ fn decrease_indent_reduces_margin_left() {
     doc.editor.decrease_indent(&mut doc.root, 40.0);
 
     let p = query_selector(&doc.root, "p").unwrap();
-    match &p.style.margin_left {
+    match &p.style.spacing.margin_left {
         webcore::types::CssLength::Px(v) => assert!((*v - 40.0).abs() < 0.01),
         other => panic!("expected Px(40), got {:?}", other),
     }
@@ -492,7 +492,7 @@ fn decrease_indent_does_not_go_below_zero() {
     doc.editor.decrease_indent(&mut doc.root, 40.0);
 
     let p = query_selector(&doc.root, "p").unwrap();
-    match &p.style.margin_left {
+    match &p.style.spacing.margin_left {
         webcore::types::CssLength::Px(v) => assert!(*v >= 0.0, "margin-left must not go negative"),
         webcore::types::CssLength::Zero => {} // ok
         other => panic!("unexpected {:?}", other),
@@ -512,7 +512,7 @@ fn indent_survives_recascade() {
     doc.recascade();
 
     let p = query_selector(&doc.root, "p").unwrap();
-    match &p.style.margin_left {
+    match &p.style.spacing.margin_left {
         webcore::types::CssLength::Px(v) => assert!((*v - 40.0).abs() < 0.01),
         other => panic!("indent should survive recascade; got {:?}", other),
     }
@@ -712,7 +712,7 @@ fn toggle_bold_on_range_after_layout() {
         p.layout
             .inline_runs
             .iter()
-            .any(|r| r.style.font_weight.is_bold())
+            .any(|r| r.style.font.font_weight.is_bold())
     );
 }
 
@@ -917,7 +917,7 @@ fn absolute_child_excluded_from_parent_flat_text() {
         normal text
         <span id="abs" style="position: absolute; top: 0; left: 0;">abs text</span>
     </div>"#;
-    let mut doc = parse_and_layout(html);
+    let doc = parse_and_layout(html);
 
     let rel = query_selector(&doc.root, "#rel").unwrap();
     let flat = collect_flat_text(rel);

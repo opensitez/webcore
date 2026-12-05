@@ -32,5 +32,5 @@ fn ready_stylesheet_burst_yields_and_eventually_applies_the_tail() {
     assert!(frame.doc.pending_stylesheets.is_none(), "queued tail must finish without new input");
     assert_eq!(frame.doc.loaded_stylesheet_slots.len(), 24);
     let ready = frame.doc.get_node(frame.doc.get_element_by_id("ready").unwrap()).unwrap();
-    assert_eq!(ready.style.color, webcore::Color::rgb(185, 34, 51));
+    assert_eq!(ready.style.text.color, webcore::Color::rgb(185, 34, 51));
 }

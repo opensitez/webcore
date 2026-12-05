@@ -43,7 +43,7 @@ fn auto_grid_track_measures_nested_percentage_height_image_at_used_ratio() {
 fn grid_display_parse() {
     let mut style = ComputedStyle::default();
     apply_property(&mut style, "display", "grid");
-    assert_eq!(style.display, Display::Grid);
+    assert_eq!(style.box_.display, Display::Grid);
 }
 
 #[test]
@@ -182,8 +182,8 @@ fn grid_decoded_image_ratio_keeps_authored_non_auto_ratio() {
         let mut engine = webcore::layout::LayoutEngine::new();
         engine.layout(&mut doc, 1280.0);
         let image = find_box(&doc.root, &is_image).unwrap();
-        assert_eq!(image.style.aspect_ratio, Some(1.0));
-        assert_eq!(image.style.aspect_ratio_auto, ratio.starts_with("auto"));
+        assert_eq!(image.style.box_.aspect_ratio, Some(1.0));
+        assert_eq!(image.style.box_.aspect_ratio_auto, ratio.starts_with("auto"));
         assert!((image.layout.border_rect.w - 288.0).abs() < 0.1);
         assert!((image.layout.border_rect.h - expected_height).abs() < 0.1, "{ratio}: {:?}", image.layout.border_rect);
     }
@@ -197,28 +197,28 @@ fn grid_decoded_image_ratio_keeps_authored_non_auto_ratio() {
 fn grid_auto_flow_row() {
     let mut style = ComputedStyle::default();
     apply_property(&mut style, "grid-auto-flow", "row");
-    assert_eq!(style.grid_auto_flow, GridAutoFlow::Row);
+    assert_eq!(style.layout.grid_auto_flow, GridAutoFlow::Row);
 }
 
 #[test]
 fn grid_auto_flow_column() {
     let mut style = ComputedStyle::default();
     apply_property(&mut style, "grid-auto-flow", "column");
-    assert_eq!(style.grid_auto_flow, GridAutoFlow::Column);
+    assert_eq!(style.layout.grid_auto_flow, GridAutoFlow::Column);
 }
 
 #[test]
 fn grid_auto_flow_row_dense() {
     let mut style = ComputedStyle::default();
     apply_property(&mut style, "grid-auto-flow", "row dense");
-    assert_eq!(style.grid_auto_flow, GridAutoFlow::RowDense);
+    assert_eq!(style.layout.grid_auto_flow, GridAutoFlow::RowDense);
 }
 
 #[test]
 fn grid_auto_flow_column_dense() {
     let mut style = ComputedStyle::default();
     apply_property(&mut style, "grid-auto-flow", "column dense");
-    assert_eq!(style.grid_auto_flow, GridAutoFlow::ColumnDense);
+    assert_eq!(style.layout.grid_auto_flow, GridAutoFlow::ColumnDense);
 }
 
 // ============================================================
@@ -229,28 +229,28 @@ fn grid_auto_flow_column_dense() {
 fn grid_column_start_number() {
     let mut style = ComputedStyle::default();
     apply_property(&mut style, "grid-column-start", "2");
-    assert_eq!(style.grid_column_start, 2);
+    assert_eq!(style.layout.grid_column_start, 2);
 }
 
 #[test]
 fn grid_column_end_number() {
     let mut style = ComputedStyle::default();
     apply_property(&mut style, "grid-column-end", "4");
-    assert_eq!(style.grid_column_end, 4);
+    assert_eq!(style.layout.grid_column_end, 4);
 }
 
 #[test]
 fn grid_row_start_number() {
     let mut style = ComputedStyle::default();
     apply_property(&mut style, "grid-row-start", "1");
-    assert_eq!(style.grid_row_start, 1);
+    assert_eq!(style.layout.grid_row_start, 1);
 }
 
 #[test]
 fn grid_column_span() {
     let mut style = ComputedStyle::default();
     apply_property(&mut style, "grid-column-start", "span 2");
-    assert_eq!(style.grid_column_start, -10002);
+    assert_eq!(style.layout.grid_column_start, -10002);
 }
 
 // ============================================================
@@ -568,19 +568,23 @@ fn grid_fit_content_percent() {
 
 #[test]
 fn grid_area_named() {
-    let mut style = ComputedStyle::default();
-    apply_property(&mut style, "grid-area", "header");
-    assert_eq!(style.grid_area, "header");
+    // `grid-area: header` places the item in the named template area.
+    let doc = load_html("<style>body{margin:0}#g{display:grid;width:300px;grid-template-columns:100px 200px;\
+        grid-template-rows:20px 30px;grid-template-areas:'side side' '. header'}#h{grid-area:header}</style>\
+        <div id=g><div id=h></div></div>", 800.0);
+    let h = doc.get_box_by_id(doc.get_element_by_id("h").unwrap()).unwrap();
+    let r = h.layout.border_rect;
+    assert_eq!((r.x, r.y, r.w, r.h), (100.0, 20.0, 200.0, 30.0));
 }
 
 #[test]
 fn grid_area_numeric_four_values() {
     let mut style = ComputedStyle::default();
     apply_property(&mut style, "grid-area", "1 / 2 / 3 / 4");
-    assert_eq!(style.grid_row_start, 1);
-    assert_eq!(style.grid_column_start, 2);
-    assert_eq!(style.grid_row_end, 3);
-    assert_eq!(style.grid_column_end, 4);
+    assert_eq!(style.layout.grid_row_start, 1);
+    assert_eq!(style.layout.grid_column_start, 2);
+    assert_eq!(style.layout.grid_row_end, 3);
+    assert_eq!(style.layout.grid_column_end, 4);
 }
 
 #[test]
@@ -611,24 +615,24 @@ fn grid_template_areas_parsed() {
 fn grid_column_shorthand_start_end() {
     let mut style = ComputedStyle::default();
     apply_property(&mut style, "grid-column", "2 / 4");
-    assert_eq!(style.grid_column_start, 2);
-    assert_eq!(style.grid_column_end, 4);
+    assert_eq!(style.layout.grid_column_start, 2);
+    assert_eq!(style.layout.grid_column_end, 4);
 }
 
 #[test]
 fn grid_row_shorthand_start_span() {
     let mut style = ComputedStyle::default();
     apply_property(&mut style, "grid-row", "1 / span 2");
-    assert_eq!(style.grid_row_start, 1);
-    assert_eq!(style.grid_row_end, -10002);
+    assert_eq!(style.layout.grid_row_start, 1);
+    assert_eq!(style.layout.grid_row_end, -10002);
 }
 
 #[test]
 fn grid_column_span_parsing() {
     let mut style = ComputedStyle::default();
     apply_property(&mut style, "grid-column", "1 / span 3");
-    assert_eq!(style.grid_column_start, 1);
-    assert_eq!(style.grid_column_end, -10003);
+    assert_eq!(style.layout.grid_column_start, 1);
+    assert_eq!(style.layout.grid_column_end, -10003);
 }
 
 // ============================================================
@@ -639,45 +643,45 @@ fn grid_column_span_parsing() {
 fn grid_auto_rows_fixed() {
     let mut style = ComputedStyle::default();
     apply_property(&mut style, "grid-auto-rows", "60px");
-    assert_eq!(style.grid_auto_rows.kind, GridTrackKind::Fixed);
-    assert!((style.grid_auto_rows.value - 60.0).abs() < 1.0);
+    assert_eq!(style.layout.grid_auto_rows.kind, GridTrackKind::Fixed);
+    assert!((style.layout.grid_auto_rows.value - 60.0).abs() < 1.0);
 }
 
 #[test]
 fn grid_auto_columns_fixed() {
     let mut style = ComputedStyle::default();
     apply_property(&mut style, "grid-auto-columns", "120px");
-    assert_eq!(style.grid_auto_columns.kind, GridTrackKind::Fixed);
-    assert!((style.grid_auto_columns.value - 120.0).abs() < 1.0);
+    assert_eq!(style.layout.grid_auto_columns.kind, GridTrackKind::Fixed);
+    assert!((style.layout.grid_auto_columns.value - 120.0).abs() < 1.0);
 }
 
 #[test]
 fn grid_auto_rows_percent() {
     let mut style = ComputedStyle::default();
     apply_property(&mut style, "grid-auto-rows", "25%");
-    assert_eq!(style.grid_auto_rows.kind, GridTrackKind::Percent);
-    assert!(style.grid_auto_rows.value > 24.0 && style.grid_auto_rows.value < 26.0);
+    assert_eq!(style.layout.grid_auto_rows.kind, GridTrackKind::Percent);
+    assert!(style.layout.grid_auto_rows.value > 24.0 && style.layout.grid_auto_rows.value < 26.0);
 }
 
 #[test]
 fn grid_auto_columns_percent() {
     let mut style = ComputedStyle::default();
     apply_property(&mut style, "grid-auto-columns", "50%");
-    assert_eq!(style.grid_auto_columns.kind, GridTrackKind::Percent);
+    assert_eq!(style.layout.grid_auto_columns.kind, GridTrackKind::Percent);
 }
 
 #[test]
 fn grid_auto_columns_min_content() {
     let mut style = ComputedStyle::default();
     apply_property(&mut style, "grid-auto-columns", "min-content");
-    assert_eq!(style.grid_auto_columns.kind, GridTrackKind::MinContent);
+    assert_eq!(style.layout.grid_auto_columns.kind, GridTrackKind::MinContent);
 }
 
 #[test]
 fn grid_auto_rows_max_content() {
     let mut style = ComputedStyle::default();
     apply_property(&mut style, "grid-auto-rows", "max-content");
-    assert_eq!(style.grid_auto_rows.kind, GridTrackKind::MaxContent);
+    assert_eq!(style.layout.grid_auto_rows.kind, GridTrackKind::MaxContent);
 }
 
 // ============================================================
@@ -735,16 +739,11 @@ fn grid_auto_fill_parses_pattern() {
         "grid-template-columns",
         "repeat(auto-fill, 150px)",
     );
-    assert_eq!(style.rare().auto_repeat_columns.len(), 1);
-    assert_eq!(
-        style.rare().auto_repeat_columns[0].kind,
-        GridTrackKind::Fixed
-    );
-    assert!(
-        style.rare().auto_repeat_columns[0].value > 149.0
-            && style.rare().auto_repeat_columns[0].value < 151.0
-    );
-    assert_eq!(style.rare().grid_template_columns.len(), 0); // no explicit columns
+    // css-grid-1 §7.2.3.2: auto-fill repeats as many 150px tracks as fit.
+    let doc = load_html("<style>body{margin:0}#g{display:grid;width:600px;grid-template-columns:repeat(auto-fill,150px)}</style>\
+        <div id=g><div id=a></div><div id=b></div><div id=c></div><div id=d></div><div id=e></div></div>", 800.0);
+    let x = |id: &str| doc.get_box_by_id(doc.get_element_by_id(id).unwrap()).unwrap().layout.border_rect.x;
+    assert_eq!([x("a"), x("b"), x("c"), x("d"), x("e")], [0.0, 150.0, 300.0, 450.0, 0.0]);
 }
 
 // ============================================================
@@ -755,21 +754,21 @@ fn grid_auto_fill_parses_pattern() {
 fn grid_justify_items_start() {
     let mut style = ComputedStyle::default();
     apply_property(&mut style, "justify-items", "start");
-    assert_eq!(style.justify_items, AlignItems::FlexStart);
+    assert_eq!(style.layout.justify_items, AlignItems::FlexStart);
 }
 
 #[test]
 fn grid_justify_items_center() {
     let mut style = ComputedStyle::default();
     apply_property(&mut style, "justify-items", "center");
-    assert_eq!(style.justify_items, AlignItems::Center);
+    assert_eq!(style.layout.justify_items, AlignItems::Center);
 }
 
 #[test]
 fn grid_justify_items_end() {
     let mut style = ComputedStyle::default();
     apply_property(&mut style, "justify-items", "end");
-    assert_eq!(style.justify_items, AlignItems::FlexEnd);
+    assert_eq!(style.layout.justify_items, AlignItems::FlexEnd);
 }
 
 // ============================================================
@@ -784,7 +783,7 @@ fn grid_two_column_layout() {
          </div>",
         800.0,
     );
-    let grid = find_box(&doc.root, &|b| b.style.display == Display::Grid);
+    let grid = find_box(&doc.root, &|b| b.style.box_.display == Display::Grid);
     assert!(grid.is_some());
     let grid = grid.unwrap();
     assert!(grid.children.len() >= 2);
@@ -805,7 +804,7 @@ fn grid_three_column_equal() {
          </div>",
         900.0,
     );
-    let grid = find_box(&doc.root, &|b| b.style.display == Display::Grid).unwrap();
+    let grid = find_box(&doc.root, &|b| b.style.box_.display == Display::Grid).unwrap();
     assert!(grid.children.len() >= 3);
     let a = &grid.children[0];
     let b = &grid.children[1];
@@ -824,7 +823,7 @@ fn grid_fixed_plus_fr() {
          </div>",
         600.0,
     );
-    let grid = find_box(&doc.root, &|b| b.style.display == Display::Grid).unwrap();
+    let grid = find_box(&doc.root, &|b| b.style.box_.display == Display::Grid).unwrap();
     assert!(grid.children.len() >= 2);
     let fixed = &grid.children[0];
     let flex = &grid.children[1];
@@ -842,7 +841,7 @@ fn grid_two_by_two() {
          </div>",
         400.0,
     );
-    let grid = find_box(&doc.root, &|b| b.style.display == Display::Grid).unwrap();
+    let grid = find_box(&doc.root, &|b| b.style.box_.display == Display::Grid).unwrap();
     assert!(grid.children.len() >= 4);
     let a = &grid.children[0];
     let c = &grid.children[2];
@@ -860,7 +859,7 @@ fn grid_gap_property() {
          </div>",
         420.0,
     );
-    let grid = find_box(&doc.root, &|b| b.style.display == Display::Grid).unwrap();
+    let grid = find_box(&doc.root, &|b| b.style.box_.display == Display::Grid).unwrap();
     let a = &grid.children[0];
     let b = &grid.children[1];
     let gap = b.layout.margin_rect.x - (a.layout.margin_rect.x + a.layout.margin_rect.w);
@@ -877,7 +876,7 @@ fn grid_row_and_column_gap() {
          </div>",
         400.0,
     );
-    let grid = find_box(&doc.root, &|b| b.style.display == Display::Grid).unwrap();
+    let grid = find_box(&doc.root, &|b| b.style.box_.display == Display::Grid).unwrap();
     let a = &grid.children[0];
     let b = &grid.children[1];
     let c = &grid.children[2];
@@ -901,7 +900,7 @@ fn grid_column_start_end_layout() {
          </div>",
         600.0,
     );
-    let grid = find_box(&doc.root, &|b| b.style.display == Display::Grid).unwrap();
+    let grid = find_box(&doc.root, &|b| b.style.box_.display == Display::Grid).unwrap();
     let wide = &grid.children[0];
     // Spans columns 2-3, so ~400px
     assert!(wide.layout.margin_rect.w > 350.0);
@@ -920,7 +919,7 @@ fn grid_template_rows_layout() {
          </div>",
         400.0,
     );
-    let grid = find_box(&doc.root, &|b| b.style.display == Display::Grid).unwrap();
+    let grid = find_box(&doc.root, &|b| b.style.box_.display == Display::Grid).unwrap();
     let elems: Vec<&WebCore> = grid.children.iter().filter(|c| c.tag != "#text").collect();
     let a = elems[0];
     let b = elems[1];
@@ -953,7 +952,7 @@ fn grid_area_layout() {
          </div>",
         600.0,
     );
-    let grid = find_box(&doc.root, &|b| b.style.display == Display::Grid).unwrap();
+    let grid = find_box(&doc.root, &|b| b.style.box_.display == Display::Grid).unwrap();
     let header = &grid.children[0];
     let left = &grid.children[1];
     let right = &grid.children[2];
@@ -978,7 +977,7 @@ fn grid_template_areas_complex() {
          </div>",
         600.0,
     );
-    let grid = find_box(&doc.root, &|b| b.style.display == Display::Grid).unwrap();
+    let grid = find_box(&doc.root, &|b| b.style.box_.display == Display::Grid).unwrap();
     let header = &grid.children[0];
     let sidebar = &grid.children[1];
     let main = &grid.children[2];
@@ -1004,7 +1003,7 @@ fn grid_percent_columns_layout() {
          </div>",
         400.0,
     );
-    let grid = find_box(&doc.root, &|b| b.style.display == Display::Grid).unwrap();
+    let grid = find_box(&doc.root, &|b| b.style.box_.display == Display::Grid).unwrap();
     let a = &grid.children[0];
     let b = &grid.children[1];
     assert!(a.layout.margin_rect.w >= 195.0 && a.layout.margin_rect.w <= 205.0);
@@ -1019,7 +1018,7 @@ fn grid_mixed_percent_and_fr() {
          </div>",
         400.0,
     );
-    let grid = find_box(&doc.root, &|b| b.style.display == Display::Grid).unwrap();
+    let grid = find_box(&doc.root, &|b| b.style.box_.display == Display::Grid).unwrap();
     let a = &grid.children[0];
     // 30% of 400 = 120
     assert!(a.layout.margin_rect.w >= 115.0 && a.layout.margin_rect.w <= 125.0);
@@ -1037,7 +1036,7 @@ fn grid_auto_fill_repeat_layout() {
          </div>",
         400.0,
     );
-    let grid = find_box(&doc.root, &|b| b.style.display == Display::Grid).unwrap();
+    let grid = find_box(&doc.root, &|b| b.style.box_.display == Display::Grid).unwrap();
     assert!(grid.children.len() >= 4);
     let a = &grid.children[0];
     let d = &grid.children[3];
@@ -1053,7 +1052,7 @@ fn grid_auto_fill_repeat_overflow() {
          </div>",
         500.0,
     );
-    let grid = find_box(&doc.root, &|b| b.style.display == Display::Grid).unwrap();
+    let grid = find_box(&doc.root, &|b| b.style.box_.display == Display::Grid).unwrap();
     let a = &grid.children[0];
     let c = &grid.children[2];
     // C wraps to next row
@@ -1072,7 +1071,7 @@ fn grid_min_content_layout() {
          </div>",
         400.0,
     );
-    let grid = find_box(&doc.root, &|b| b.style.display == Display::Grid).unwrap();
+    let grid = find_box(&doc.root, &|b| b.style.box_.display == Display::Grid).unwrap();
     // The fr column should get most space
     let b = &grid.children[1];
     assert!(b.layout.margin_rect.w > 200.0);
@@ -1090,7 +1089,7 @@ fn grid_minmax_row_height() {
          </div>",
         200.0,
     );
-    let grid = find_box(&doc.root, &|b| b.style.display == Display::Grid).unwrap();
+    let grid = find_box(&doc.root, &|b| b.style.box_.display == Display::Grid).unwrap();
     let child = &grid.children[0];
     assert!(child.layout.margin_rect.h >= 50.0);
 }
@@ -1107,7 +1106,7 @@ fn grid_justify_items_center_layout() {
          </div>",
         800.0,
     );
-    let grid = find_box(&doc.root, &|b| b.style.display == Display::Grid).unwrap();
+    let grid = find_box(&doc.root, &|b| b.style.box_.display == Display::Grid).unwrap();
     if grid.children.len() >= 1 {
         let child = &grid.children[0];
         // Centered in 800px column
@@ -1124,7 +1123,7 @@ fn grid_justify_items_end_layout() {
          </div>",
         800.0,
     );
-    let grid = find_box(&doc.root, &|b| b.style.display == Display::Grid).unwrap();
+    let grid = find_box(&doc.root, &|b| b.style.box_.display == Display::Grid).unwrap();
     if grid.children.len() >= 1 {
         let child = &grid.children[0];
         assert!(child.layout.margin_rect.x > 500.0);
@@ -1139,7 +1138,7 @@ fn grid_justify_self_override() {
          </div>",
         800.0,
     );
-    let grid = find_box(&doc.root, &|b| b.style.display == Display::Grid).unwrap();
+    let grid = find_box(&doc.root, &|b| b.style.box_.display == Display::Grid).unwrap();
     if grid.children.len() >= 1 {
         let child = &grid.children[0];
         assert!(child.layout.margin_rect.x > 500.0);
@@ -1159,7 +1158,7 @@ fn grid_align_items_center() {
          </div>",
         800.0,
     );
-    let grid = find_box(&doc.root, &|b| b.style.display == Display::Grid).unwrap();
+    let grid = find_box(&doc.root, &|b| b.style.box_.display == Display::Grid).unwrap();
     if grid.children.len() >= 1 {
         let child = &grid.children[0];
         assert!(child.layout.margin_rect.y > 50.0);
@@ -1175,7 +1174,7 @@ fn grid_align_self_end() {
          </div>",
         800.0,
     );
-    let grid = find_box(&doc.root, &|b| b.style.display == Display::Grid).unwrap();
+    let grid = find_box(&doc.root, &|b| b.style.box_.display == Display::Grid).unwrap();
     if grid.children.len() >= 1 {
         let child = &grid.children[0];
         let bottom = child.layout.margin_rect.y + child.layout.margin_rect.h;
@@ -1195,7 +1194,7 @@ fn grid_justify_content_center() {
          </div>",
         800.0,
     );
-    let grid = find_box(&doc.root, &|b| b.style.display == Display::Grid).unwrap();
+    let grid = find_box(&doc.root, &|b| b.style.box_.display == Display::Grid).unwrap();
     if grid.children.len() >= 1 {
         let a = &grid.children[0];
         assert!(a.layout.content_rect.x > 150.0);
@@ -1211,7 +1210,7 @@ fn grid_justify_content_space_between() {
          </div>",
         800.0,
     );
-    let grid = find_box(&doc.root, &|b| b.style.display == Display::Grid).unwrap();
+    let grid = find_box(&doc.root, &|b| b.style.box_.display == Display::Grid).unwrap();
     if grid.children.len() >= 2 {
         let a = &grid.children[0];
         let b = &grid.children[1];
@@ -1229,7 +1228,7 @@ fn grid_space_evenly_justify_content() {
          </div>",
         200.0,
     );
-    let grid = find_box(&doc.root, &|b| b.style.display == Display::Grid).unwrap();
+    let grid = find_box(&doc.root, &|b| b.style.box_.display == Display::Grid).unwrap();
     let a = &grid.children[0];
     let b = &grid.children[1];
     assert!(a.layout.margin_rect.x > 25.0);
@@ -1245,8 +1244,8 @@ fn grid_align_content_center() {
          </div>",
         800.0,
     );
-    let grid = find_box(&doc.root, &|b| b.style.display == Display::Grid).unwrap();
-    assert_eq!(grid.style.align_content, AlignContent::Center);
+    let grid = find_box(&doc.root, &|b| b.style.box_.display == Display::Grid).unwrap();
+    assert_eq!(grid.style.layout.align_content, AlignContent::Center);
 }
 
 #[test]
@@ -1258,7 +1257,7 @@ fn grid_align_content_space_between() {
          </div>",
         400.0,
     );
-    let grid = find_box(&doc.root, &|b| b.style.display == Display::Grid).unwrap();
+    let grid = find_box(&doc.root, &|b| b.style.box_.display == Display::Grid).unwrap();
     let a = &grid.children[0];
     let b = &grid.children[1];
     assert!(b.layout.margin_rect.y > a.layout.margin_rect.h + 10.0);
@@ -1277,7 +1276,7 @@ fn grid_place_items_center() {
          </div>",
         800.0,
     );
-    let grid = find_box(&doc.root, &|b| b.style.display == Display::Grid).unwrap();
+    let grid = find_box(&doc.root, &|b| b.style.box_.display == Display::Grid).unwrap();
     if grid.children.len() >= 1 {
         let child = &grid.children[0];
         assert!(child.layout.margin_rect.x > 200.0);
@@ -1293,7 +1292,7 @@ fn grid_place_self_center() {
          </div>",
         400.0,
     );
-    let grid = find_box(&doc.root, &|b| b.style.display == Display::Grid).unwrap();
+    let grid = find_box(&doc.root, &|b| b.style.box_.display == Display::Grid).unwrap();
     let x = &grid.children[0];
     assert!(x.layout.margin_rect.x > 50.0);
     assert!(x.layout.margin_rect.y > 20.0);
@@ -1312,7 +1311,7 @@ fn grid_auto_flow_column_layout() {
          </div>",
         800.0,
     );
-    let grid = find_box(&doc.root, &|b| b.style.display == Display::Grid).unwrap();
+    let grid = find_box(&doc.root, &|b| b.style.box_.display == Display::Grid).unwrap();
     if grid.children.len() >= 4 {
         let a = &grid.children[0];
         let b = &grid.children[1];
@@ -1341,7 +1340,7 @@ fn grid_dense_packing_fills_gaps() {
          </div>",
         900.0,
     );
-    let grid = find_box(&doc.root, &|b| b.style.display == Display::Grid).unwrap();
+    let grid = find_box(&doc.root, &|b| b.style.box_.display == Display::Grid).unwrap();
     if grid.children.len() >= 3 {
         let a = &grid.children[0];
         let c = &grid.children[2];
@@ -1362,7 +1361,7 @@ fn grid_sparse_packing_leaves_gaps() {
          </div>",
         900.0,
     );
-    let grid = find_box(&doc.root, &|b| b.style.display == Display::Grid).unwrap();
+    let grid = find_box(&doc.root, &|b| b.style.box_.display == Display::Grid).unwrap();
     if grid.children.len() >= 3 {
         let b = &grid.children[1];
         let c = &grid.children[2];
@@ -1381,7 +1380,7 @@ fn grid_explicit_items_dont_overlap_auto() {
          </div>",
         600.0,
     );
-    let grid = find_box(&doc.root, &|b| b.style.display == Display::Grid).unwrap();
+    let grid = find_box(&doc.root, &|b| b.style.box_.display == Display::Grid).unwrap();
     if grid.children.len() >= 3 {
         let a = &grid.children[0];
         let expl = &grid.children[1];
@@ -1405,7 +1404,7 @@ fn grid_order_property() {
          </div>",
         400.0,
     );
-    let grid = find_box(&doc.root, &|b| b.style.display == Display::Grid).unwrap();
+    let grid = find_box(&doc.root, &|b| b.style.box_.display == Display::Grid).unwrap();
     let dom_first = &grid.children[0]; // order: 2
     let dom_second = &grid.children[1]; // order: 1
     assert!(dom_second.layout.margin_rect.x < dom_first.layout.margin_rect.x);
@@ -1421,7 +1420,7 @@ fn grid_order_default_zero() {
          </div>",
         600.0,
     );
-    let grid = find_box(&doc.root, &|b| b.style.display == Display::Grid).unwrap();
+    let grid = find_box(&doc.root, &|b| b.style.box_.display == Display::Grid).unwrap();
     let b = &grid.children[1]; // order: -1
     let a = &grid.children[0]; // order: 0
     assert!(b.layout.margin_rect.x < a.layout.margin_rect.x);
@@ -1439,7 +1438,7 @@ fn grid_auto_rows_layout() {
          </div>",
         400.0,
     );
-    let grid = find_box(&doc.root, &|b| b.style.display == Display::Grid).unwrap();
+    let grid = find_box(&doc.root, &|b| b.style.box_.display == Display::Grid).unwrap();
     let b = &grid.children[1];
     assert!(b.layout.margin_rect.h >= 80.0);
 }
@@ -1456,7 +1455,7 @@ fn grid_inline_grid_display() {
          </span>",
         400.0,
     );
-    let grid = find_box(&doc.root, &|b| b.style.display == Display::InlineGrid);
+    let grid = find_box(&doc.root, &|b| b.style.box_.display == Display::InlineGrid);
     assert!(grid.is_some());
 }
 
@@ -1473,7 +1472,7 @@ fn grid_col_span_with_auto_place() {
          </div>",
         600.0,
     );
-    let grid = find_box(&doc.root, &|b| b.style.display == Display::Grid).unwrap();
+    let grid = find_box(&doc.root, &|b| b.style.box_.display == Display::Grid).unwrap();
     let wide = &grid.children[0];
     let b = &grid.children[1];
     assert!(wide.layout.margin_rect.w > 350.0);
@@ -1490,7 +1489,7 @@ fn grid_row_span_with_explicit() {
          </div>",
         400.0,
     );
-    let grid = find_box(&doc.root, &|b| b.style.display == Display::Grid).unwrap();
+    let grid = find_box(&doc.root, &|b| b.style.box_.display == Display::Grid).unwrap();
     let tall = &grid.children[0];
     assert!(tall.layout.margin_rect.h >= 100.0);
 }
@@ -1509,7 +1508,7 @@ fn grid_auto_flow_column_dense_layout() {
          </div>",
         400.0,
     );
-    let grid = find_box(&doc.root, &|b| b.style.display == Display::Grid).unwrap();
+    let grid = find_box(&doc.root, &|b| b.style.box_.display == Display::Grid).unwrap();
     let tall = &grid.children[0];
     let b = &grid.children[1];
     assert!(b.layout.margin_rect.x > tall.layout.margin_rect.x);
@@ -1523,7 +1522,7 @@ fn grid_cell_stretch_border_box() {
     use webcore::types::{Display, WebCore};
 
     fn find_grid<'a>(root: &'a WebCore) -> Option<&'a WebCore> {
-        if root.style.display == Display::Grid {
+        if root.style.box_.display == Display::Grid {
             return Some(root);
         }
         for c in &root.children {

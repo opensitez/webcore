@@ -307,7 +307,7 @@ fn native_button_press_paints_ua_feedback_and_preserves_author_override() {
         let id = handle.read().get_element_by_id("b").unwrap();
         let input = handle.read().get_element_by_id("i").unwrap();
         assert_eq!(
-            handle.read().get_node(input).unwrap().style.vertical_align,
+            handle.read().get_node(input).unwrap().style.box_.vertical_align,
             webcore::types::VerticalAlign::Baseline
         );
         let rect = handle.read().get_node(id).unwrap().layout.border_rect;
@@ -373,6 +373,8 @@ fn textarea_vertical_navigation_preserves_visual_column_and_shift_anchor() {
             assert_eq!(doc.layout_generation, generation);
         }
         assert!(view.handle_key(HtmlEventType::KeyDown, 40, None, false, false, false, false));
+        // The caret is revealed by the frame that presents the keystroke.
+        view.paint_into(&mut pixels, 0, 0, scale);
         let doc = handle.read();
         let node = doc.get_node(id).unwrap();
         assert_eq!((node.input_cursor, node.input_sel_anchor), (10, 10));
@@ -486,16 +488,17 @@ fn single_line_keyboard_reveals_caret_without_page_scroll_or_relayout() {
         handle.write().focused_box = id;
         let generation = handle.read().layout_generation;
         assert!(view.handle_key(HtmlEventType::KeyDown, 35, None, false, false, false, false));
+        // The caret is revealed by the frame that presents the keystroke.
+        view.paint_into(&mut pixels, 0, 0, scale);
         {
             let doc = handle.read();
             assert!(doc.get_node(id).unwrap().layout.scroll_left > 0.0);
             assert_eq!((doc.scroll_x, doc.scroll_y), (0.0, 0.0));
         }
-        view.paint_into(&mut pixels, 0, 0, scale);
         assert_eq!(handle.read().layout_generation, generation);
         assert!(view.handle_key(HtmlEventType::KeyDown, 36, None, false, false, false, false));
-        assert_eq!(handle.read().get_node(id).unwrap().layout.scroll_left, 0.0);
         view.paint_into(&mut pixels, 0, 0, scale);
+        assert_eq!(handle.read().get_node(id).unwrap().layout.scroll_left, 0.0);
         assert_eq!(handle.read().layout_generation, generation);
     }
 }
@@ -884,6 +887,8 @@ fn textarea_enter_scrolls_to_caret_and_shift_click_keeps_anchor() {
     for _ in 0..6 {
         assert!(view.handle_key(HtmlEventType::KeyDown, 13, None, false, false, false, false));
     }
+    // The caret is revealed by the frame that presents the keystrokes.
+    view.paint_into(&mut pixels, 0, 0, 2.0);
     let doc = handle.read();
     assert!(doc.get_node(id).unwrap().layout.scroll_top > 0.0);
     assert_eq!(doc.scroll_y, 0.0);

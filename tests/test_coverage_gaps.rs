@@ -61,7 +61,7 @@ fn cell_blocks_multiple_block_children_stack() {
     let blocks: Vec<&WebCore> = td
         .children
         .iter()
-        .filter(|ch| ch.style.display != Display::None)
+        .filter(|ch| ch.style.box_.display != Display::None)
         .collect();
     assert!(
         blocks.len() >= 3,
@@ -513,7 +513,7 @@ fn cell_valign_middle_with_block_children() {
         800.0,
     );
     let cell = find_box(&doc.root, &|b: &WebCore| {
-        b.style.vertical_align == VerticalAlign::Middle
+        b.style.box_.vertical_align == VerticalAlign::Middle
     });
     assert!(cell.is_some(), "cell with vertical-align:middle not found");
     let cell = cell.unwrap();
@@ -543,7 +543,7 @@ fn cell_valign_bottom_with_block_children() {
         800.0,
     );
     let cell = find_box(&doc.root, &|b: &WebCore| {
-        b.style.vertical_align == VerticalAlign::Bottom
+        b.style.box_.vertical_align == VerticalAlign::Bottom
     });
     assert!(cell.is_some(), "cell with vertical-align:bottom not found");
     let cell = cell.unwrap();
@@ -582,7 +582,7 @@ fn cell_valign_top_with_block_children() {
     let first_child = td
         .children
         .iter()
-        .find(|ch| ch.style.display != Display::None);
+        .find(|ch| ch.style.box_.display != Display::None);
     if let Some(child) = first_child {
         assert!(
             child.layout.content_rect.y < 30.0,

@@ -112,7 +112,7 @@ fn scoped_style_applies_inside() {
     let mut r = webcore::renderer::Renderer::new();
     r.layout_engine().layout(&mut doc, 500.0);
     if let Some(sp) = by_id(&doc.root, "sp") {
-        assert_eq!(sp.style.color.r, 255, "scoped red");
+        assert_eq!(sp.style.text.color.r, 255, "scoped red");
     }
 }
 
@@ -131,7 +131,7 @@ fn scoped_style_no_leak() {
     let mut r = webcore::renderer::Renderer::new();
     r.layout_engine().layout(&mut doc, 500.0);
     let out = by_id(&doc.root, "out").unwrap();
-    assert_ne!(out.style.color.r, 255, "no leak");
+    assert_ne!(out.style.text.color.r, 255, "no leak");
 }
 
 // === SLOTS ===
@@ -211,9 +211,9 @@ fn css_vars_cross_boundary() {
     r.layout_engine().layout(&mut doc, 500.0);
     if let Some(sp) = by_id(&doc.root, "sp") {
         assert_eq!(
-            sp.style.color.r, 0xff,
+            sp.style.text.color.r, 0xff,
             "var crosses shadow r={}",
-            sp.style.color.r
+            sp.style.text.color.r
         );
     }
 }
@@ -230,7 +230,7 @@ fn inherited_styles_cross() {
     let mut r = webcore::renderer::Renderer::new();
     r.layout_engine().layout(&mut doc, 500.0);
     if let Some(sp) = by_id(&doc.root, "sp") {
-        assert_eq!(sp.style.color.r, 0x33, "color inherited");
+        assert_eq!(sp.style.text.color.r, 0x33, "color inherited");
     }
 }
 

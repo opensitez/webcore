@@ -31,7 +31,7 @@ fn fixed_center_plus() {
     .unwrap();
     println!("border_rect: {:?}", btn.layout.border_rect);
     println!("content_rect: {:?}", btn.layout.content_rect);
-    println!("text_align: {:?}", btn.style.text_align);
+    println!("text_align: {:?}", btn.style.text.text_align);
     let flat = webcore::dom::get_text_content(btn);
     println!("flat text: {:?}", flat);
     println!("num lines: {}", btn.layout.line_cache.len());

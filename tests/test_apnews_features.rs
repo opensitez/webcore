@@ -23,21 +23,6 @@ fn find_box<'a, F: Fn(&WebCore) -> bool>(root: &'a WebCore, pred: &F) -> Option<
     None
 }
 
-fn find_box_mut<'a, F: Fn(&WebCore) -> bool>(
-    root: &'a mut WebCore,
-    pred: &F,
-) -> Option<&'a mut WebCore> {
-    if pred(root) {
-        return Some(root);
-    }
-    for child in &mut root.children {
-        if let Some(b) = find_box_mut(child, pred) {
-            return Some(b);
-        }
-    }
-    None
-}
-
 fn collect_boxes<'a, F: Fn(&WebCore) -> bool>(root: &'a WebCore, pred: &F) -> Vec<&'a WebCore> {
     let mut result = Vec::new();
     if pred(root) {
@@ -89,7 +74,7 @@ fn picture_falls_back_to_img_src_when_no_source_matches() {
     let doc = parse_html(
         r#"
         <picture>
-            <source type="image/avif" srcset="photo.avif">
+            <source type="image/heic" srcset="photo.heic">
             <img src="fallback.jpg">
         </picture>
     "#,
@@ -98,6 +83,10 @@ fn picture_falls_back_to_img_src_when_no_source_matches() {
     // The unsupported source does not replace the fallback image.
     assert_eq!(img.get_attr("src"), Some("fallback.jpg"));
     assert!(img.resolved_src.ends_with("fallback.jpg"));
+    // A supported type (AVIF decodes) is selected over the fallback.
+    let doc = parse_html(r#"<picture><source type="image/avif" srcset="photo.avif"><img src="fallback.jpg"></picture>"#);
+    let img = find_box(&doc.root, &|b| b.tag == "img").unwrap();
+    assert!(img.resolved_src.ends_with("photo.avif"), "{}", img.resolved_src);
 }
 
 #[test]
@@ -216,7 +205,7 @@ fn source_element_is_hidden() {
         800.0,
     );
     let source = find_box(&doc.root, &|b| b.tag == "source").unwrap();
-    assert_eq!(source.style.display, Display::None);
+    assert_eq!(source.style.box_.display, Display::None);
 }
 
 // ============================================================
@@ -227,8 +216,8 @@ fn source_element_is_hidden() {
 fn clip_rect_parsed_with_commas() {
     let mut style = ComputedStyle::default();
     apply_property(&mut style, "clip", "rect(0, 0, 0, 0)");
-    assert!(style.clip_rect.is_some());
-    let cr = style.clip_rect.unwrap();
+    assert!(style.box_.clip_rect.is_some());
+    let cr = style.box_.clip_rect.unwrap();
     assert_eq!(cr, [0.0, 0.0, 0.0, 0.0]);
 }
 
@@ -236,14 +225,14 @@ fn clip_rect_parsed_with_commas() {
 fn clip_rect_parsed_with_spaces() {
     let mut style = ComputedStyle::default();
     apply_property(&mut style, "clip", "rect(0 0 0 0)");
-    assert!(style.clip_rect.is_some());
+    assert!(style.box_.clip_rect.is_some());
 }
 
 #[test]
 fn clip_rect_with_px_values() {
     let mut style = ComputedStyle::default();
     apply_property(&mut style, "clip", "rect(10px, 20px, 30px, 40px)");
-    let cr = style.clip_rect.unwrap();
+    let cr = style.box_.clip_rect.unwrap();
     assert_eq!(cr, [10.0, 20.0, 30.0, 40.0]);
 }
 
@@ -251,7 +240,7 @@ fn clip_rect_with_px_values() {
 fn clip_rect_with_auto() {
     let mut style = ComputedStyle::default();
     apply_property(&mut style, "clip", "rect(0, auto, auto, 0)");
-    let cr = style.clip_rect.unwrap();
+    let cr = style.box_.clip_rect.unwrap();
     assert_eq!(cr[0], 0.0);
     assert_eq!(cr[1], f32::MAX); // auto
     assert_eq!(cr[2], f32::MAX); // auto
@@ -262,9 +251,9 @@ fn clip_rect_with_auto() {
 fn clip_auto_clears_rect() {
     let mut style = ComputedStyle::default();
     apply_property(&mut style, "clip", "rect(0, 0, 0, 0)");
-    assert!(style.clip_rect.is_some());
+    assert!(style.box_.clip_rect.is_some());
     apply_property(&mut style, "clip", "auto");
-    assert!(style.clip_rect.is_none());
+    assert!(style.box_.clip_rect.is_none());
 }
 
 #[test]
@@ -277,10 +266,10 @@ fn clip_rect_zero_hides_element() {
         800.0,
     );
     let div = find_box(&doc.root, &|b| {
-        b.tag == "div" && b.style.clip_rect.is_some()
+        b.tag == "div" && b.style.box_.clip_rect.is_some()
     })
     .unwrap();
-    let cr = div.style.clip_rect.unwrap();
+    let cr = div.style.box_.clip_rect.unwrap();
     // clip width = right - left = 0 - 0 = 0
     assert_eq!(cr[1] - cr[3], 0.0);
 }
@@ -305,7 +294,7 @@ fn custom_property_resolves_in_stylesheet_rule() {
         b.tag == "div" && b.children.iter().any(|c| c.text.contains("Hello"))
     })
     .unwrap();
-    assert_eq!(div.style.color, Color::rgb(255, 0, 0));
+    assert_eq!(div.style.text.color, Color::rgb(255, 0, 0));
 }
 
 #[test]
@@ -325,7 +314,7 @@ fn custom_property_camelcase_resolves() {
     })
     .unwrap();
     // CSS custom properties are case-sensitive — --myColor must match --myColor
-    assert_eq!(div.style.color, Color::rgb(255, 0, 0));
+    assert_eq!(div.style.text.color, Color::rgb(255, 0, 0));
 }
 
 #[test]
@@ -348,7 +337,7 @@ fn custom_property_case_mismatch_does_not_resolve() {
     })
     .unwrap();
     // --mycolor (lowercase) != --myColor — should NOT resolve to red
-    assert_ne!(div.style.color, Color::rgb(255, 0, 0));
+    assert_ne!(div.style.text.color, Color::rgb(255, 0, 0));
 }
 
 #[test]
@@ -369,7 +358,7 @@ fn standard_property_is_case_insensitive() {
             .unwrap_or(false)
     })
     .unwrap();
-    assert_eq!(div.style.color, Color::rgb(255, 0, 0));
+    assert_eq!(div.style.text.color, Color::rgb(255, 0, 0));
 }
 
 // ============================================================
@@ -740,17 +729,17 @@ fn descendant_selector_class_class() {
     })
     .unwrap();
     assert_eq!(
-        target.style.color.r, 255,
+        target.style.text.color.r, 255,
         "Descendant .Parent .Child should apply color:red"
     );
-    assert_eq!(target.style.color.g, 0);
+    assert_eq!(target.style.text.color.g, 0);
 
     let non_target = find_box(&doc.root, &|b| {
         b.attributes.get("id").map_or(false, |v| v == "non-target")
     })
     .unwrap();
     assert_ne!(
-        non_target.style.color.r, 255,
+        non_target.style.text.color.r, 255,
         ".Child outside .Parent should NOT get color:red"
     );
 }
@@ -782,7 +771,7 @@ fn descendant_selector_nested_deep() {
     .unwrap();
     assert!(
         matches!(
-            deep.style.font_weight,
+            deep.style.font.font_weight,
             webcore::types::FontWeight::Bold | webcore::types::FontWeight::Value(700)
         ),
         "Deeply nested descendant should match"
@@ -810,8 +799,8 @@ fn descendant_selector_tag_class() {
         b.attributes.get("id").map_or(false, |v| v == "inside")
     })
     .unwrap();
-    assert_eq!(inside.style.color.r, 0);
-    assert_eq!(inside.style.color.g, 128);
+    assert_eq!(inside.style.text.color.r, 0);
+    assert_eq!(inside.style.text.color.g, 128);
 }
 
 #[test]
@@ -837,7 +826,7 @@ fn child_combinator_direct() {
     })
     .unwrap();
     assert_eq!(
-        direct.style.color.b, 255,
+        direct.style.text.color.b, 255,
         "Direct child should match > combinator"
     );
 
@@ -846,7 +835,7 @@ fn child_combinator_direct() {
     })
     .unwrap();
     assert_ne!(
-        indirect.style.color.b, 255,
+        indirect.style.text.color.b, 255,
         "Non-direct child should NOT match > combinator"
     );
 }
@@ -897,7 +886,7 @@ fn inherit_overrides_lower_specificity_rule() {
         "h1 with font-size:inherit should be 16px, got {fs}"
     );
     assert!(
-        matches!(hdr.style.display, webcore::types::Display::Inline),
+        matches!(hdr.style.box_.display, webcore::types::Display::Inline),
         "h1 with display:inline from descendant selector"
     );
 }
@@ -919,8 +908,8 @@ fn img_width_height_attributes() {
         b.attributes.get("id").map_or(false, |v| v == "pic")
     })
     .unwrap();
-    let w = pic.style.width.resolve(16.0, 800.0, 16.0);
-    let h = pic.style.height.resolve(16.0, 600.0, 16.0);
+    let w = pic.style.box_.width.resolve(16.0, 800.0, 16.0);
+    let h = pic.style.box_.height.resolve(16.0, 600.0, 16.0);
     assert!(
         (w - 200.0).abs() < 1.0,
         "img width should be 200px from attribute, got {w}"
@@ -1059,7 +1048,7 @@ fn descendant_selector_multi_level() {
     })
     .unwrap();
     assert_eq!(
-        abc.style.color.r, 255,
+        abc.style.text.color.r, 255,
         "Multi-level descendant .A .B .C should match"
     );
 }
@@ -1087,11 +1076,11 @@ fn li_display_inline_renders_horizontally() {
     // All items should be display:inline from CSS override
     for (i, item) in items.iter().enumerate() {
         assert_eq!(
-            item.style.display,
+            item.style.box_.display,
             Display::Inline,
             "li[{}] should be display:inline, got {:?}",
             i,
-            item.style.display
+            item.style.box_.display
         );
     }
     // All items should be on the same line (same Y position)
@@ -1171,7 +1160,7 @@ fn sibling_blocks_do_not_overlap_vertically() {
     "#;
     let doc = load_html(html, 800.0);
     let container = find_all_boxes(&doc.root, &|b| {
-        b.tag == "div" && b.style.width == CssLength::Px(400.0)
+        b.tag == "div" && b.style.box_.width == CssLength::Px(400.0)
     });
     assert!(!container.is_empty(), "container div not found");
     let divs: Vec<&WebCore> = container[0]
@@ -1410,7 +1399,7 @@ fn inline_ul_li_text_renders_with_width() {
     assert!(!hlist.is_empty(), "hlist div not found");
     eprintln!(
         "hlist div: display={:?} x={:.1} y={:.1} w={:.1} h={:.1} lines={}",
-        hlist[0].style.display,
+        hlist[0].style.box_.display,
         hlist[0].layout.content_rect.x,
         hlist[0].layout.content_rect.y,
         hlist[0].layout.content_rect.w,
@@ -1422,7 +1411,7 @@ fn inline_ul_li_text_renders_with_width() {
     if !ul.is_empty() {
         eprintln!(
             "  ul: display={:?} w={:.1} h={:.1} lines={}",
-            ul[0].style.display,
+            ul[0].style.box_.display,
             ul[0].layout.content_rect.w,
             ul[0].layout.content_rect.h,
             ul[0].layout.line_cache.len()
@@ -1442,7 +1431,7 @@ fn inline_ul_li_text_renders_with_width() {
             .unwrap_or("?");
         eprintln!(
             "  li[{}] display={:?} y={:.1} h={:.1} text={}",
-            i, li.style.display, li.layout.content_rect.y, li.layout.content_rect.h, text
+            i, li.style.box_.display, li.layout.content_rect.y, li.layout.content_rect.h, text
         );
     }
 
@@ -1583,8 +1572,8 @@ fn wikipedia_exact_tabs_structure() {
         eprintln!(
             "li[{}] display={:?} float={:?} x={:.1} y={:.1} w={:.1} h={:.1}",
             i,
-            item.style.display,
-            item.style.float,
+            item.style.box_.display,
+            item.style.box_.float,
             item.layout.border_rect.x,
             item.layout.border_rect.y,
             item.layout.border_rect.w,
@@ -1643,8 +1632,6 @@ fn text_after_float_does_not_overlap() {
 
     // Each paragraph's border_rect must not overlap the previous
     for i in 1..paras.len() {
-        let prev_bottom = paras[i - 1].layout.border_rect.y + paras[i - 1].layout.border_rect.h;
-        let curr_top = paras[i].layout.border_rect.y;
         // Allow margin collapsing: use content_rect for tighter check
         let prev_content_bottom =
             paras[i - 1].layout.content_rect.y + paras[i - 1].layout.content_rect.h;
@@ -1801,7 +1788,7 @@ fn inline_elements_with_dir_no_overlap() {
     let doc = load_html(html, 800.0);
 
     let container = find_all_boxes(&doc.root, &|b| {
-        b.tag == "div" && b.style.width == CssLength::Px(400.0)
+        b.tag == "div" && b.style.box_.width == CssLength::Px(400.0)
     });
     assert!(!container.is_empty());
     let divs: Vec<&WebCore> = container[0]
@@ -1935,7 +1922,7 @@ fn wikipedia_real_page_no_major_overlaps() {
     let mut overlaps = Vec::new();
     check_block_overlaps(&doc.root, &mut overlaps);
 
-    for (i, overlap) in overlaps.iter().enumerate().take(20) {
+    for overlap in overlaps.iter().take(20) {
         eprintln!("[OVERLAP] {}", overlap);
     }
 
@@ -1955,8 +1942,8 @@ fn check_block_overlaps(node: &WebCore, overlaps: &mut Vec<String>) {
         .filter(|c| {
             c.tag != "#text"
                 && c.style.is_block_level()
-                && c.style.float == Float::None
-                && !matches!(c.style.position, Position::Absolute | Position::Fixed)
+                && c.style.box_.float == Float::None
+                && !matches!(c.style.box_.position, Position::Absolute | Position::Fixed)
                 && c.layout.content_rect.h > 0.0
         })
         .collect();
@@ -2038,7 +2025,7 @@ fn rtl_flex_row_items_flow_right_to_left() {
     );
     let doc = load_html(html, 800.0);
     let items: Vec<&WebCore> = find_all_boxes(&doc.root, &|b| {
-        b.style.width == CssLength::Px(100.0) && b.style.height == CssLength::Px(50.0)
+        b.style.box_.width == CssLength::Px(100.0) && b.style.box_.height == CssLength::Px(50.0)
     });
     assert_eq!(items.len(), 3, "expected 3 flex items");
     // In RTL flex row, first item should be on the RIGHT
@@ -2070,7 +2057,7 @@ fn inline_text_in_nested_spans_has_width() {
         "</div>",
     );
     let doc = load_html(html, 800.0);
-    let container = find_all_boxes(&doc.root, &|b| b.style.width == CssLength::Px(400.0));
+    let container = find_all_boxes(&doc.root, &|b| b.style.box_.width == CssLength::Px(400.0));
     assert!(!container.is_empty());
     // The container should have line cache with text
     assert!(
@@ -2094,7 +2081,7 @@ fn inline_text_in_nested_spans_has_width() {
 fn newlines_between_inline_elements_render_as_spaces() {
     let html = "<div style='width:400px'>\n<span>Hello</span>\n<span>World</span>\n</div>";
     let doc = load_html(html, 800.0);
-    let container = find_all_boxes(&doc.root, &|b| b.style.width == CssLength::Px(400.0));
+    let container = find_all_boxes(&doc.root, &|b| b.style.box_.width == CssLength::Px(400.0));
     assert!(!container.is_empty());
     assert!(!container[0].layout.line_cache.is_empty());
     let line = &container[0].layout.line_cache[0];
@@ -2128,7 +2115,7 @@ fn absolute_child_does_not_inflate_flex_parent() {
         "</div>",
     );
     let doc = load_html(html, 800.0);
-    let flex = find_all_boxes(&doc.root, &|b| b.style.display == Display::Flex);
+    let flex = find_all_boxes(&doc.root, &|b| b.style.box_.display == Display::Flex);
     assert!(!flex.is_empty());
     // Flex container height should be ~1 line of text (~20px), NOT 300px+
     assert!(
@@ -2158,9 +2145,9 @@ fn visibility_hidden_opacity_zero_not_painted() {
     // The hidden div should be absolute and not affect flow
     let visible_divs: Vec<&WebCore> = find_all_boxes(&doc.root, &|b| {
         b.tag == "div"
-            && b.style.visibility
+            && b.style.text.visibility
             && b.layout.content_rect.h > 0.0
-            && !matches!(b.style.position, Position::Absolute | Position::Fixed)
+            && !matches!(b.style.box_.position, Position::Absolute | Position::Fixed)
     });
     // "Visible text" and "More visible text" should not overlap
     let texts: Vec<&WebCore> = visible_divs
@@ -2201,7 +2188,7 @@ fn rtl_inline_text_has_visible_position() {
         "</body></html>",
     );
     let doc = load_html(html, 800.0);
-    let container = find_all_boxes(&doc.root, &|b| b.style.width == CssLength::Px(600.0));
+    let container = find_all_boxes(&doc.root, &|b| b.style.box_.width == CssLength::Px(600.0));
     assert!(!container.is_empty());
     // Container must have line cache with content
     assert!(
@@ -2302,7 +2289,7 @@ fn text_in_link_inside_flex_item_is_on_screen() {
         // Inline spans may have 0x0 content_rect — check their parent <a>
         // or check the containing flex item's position
         let li = find_all_boxes(&doc.root, &|b| {
-            b.tag == "li" && b.style.display == Display::Flex
+            b.tag == "li" && b.style.box_.display == Display::Flex
         });
         if i < li.len() {
             assert!(
@@ -2369,7 +2356,7 @@ fn rtl_grid_columns_flow_right_to_left() {
         side[0].layout.content_rect.x
     );
     // Both must be within the 900px container — no overflow
-    let grid = find_all_boxes(&doc.root, &|b| b.style.display == Display::Grid);
+    let grid = find_all_boxes(&doc.root, &|b| b.style.box_.display == Display::Grid);
     assert!(!grid.is_empty());
     let grid_right = grid[0].layout.content_rect.x + grid[0].layout.content_rect.w;
     let main_right = main[0].layout.content_rect.x + main[0].layout.content_rect.w;
@@ -2378,6 +2365,12 @@ fn rtl_grid_columns_flow_right_to_left() {
         main_right <= grid_right + 1.0,
         "RTL grid: main right edge ({:.0}) must not exceed grid right ({:.0})",
         main_right,
+        grid_right
+    );
+    assert!(
+        side_right <= grid_right + 1.0,
+        "RTL grid: side right edge ({:.0}) must not exceed grid right ({:.0})",
+        side_right,
         grid_right
     );
     assert!(
@@ -2417,7 +2410,7 @@ fn css_var_background_color_applied() {
     });
     assert!(!header.is_empty());
     // Background color should be resolved from the CSS variable
-    let bg = header[0].style.background_color;
+    let bg = header[0].style.background.background_color;
     assert!(
         bg.a > 0,
         "header background should be opaque (from CSS var), got alpha={}",
@@ -2470,7 +2463,7 @@ fn rtl_grid_12col_items_within_container() {
         "</body></html>",
     );
     let doc = load_html(html, 1280.0);
-    let grid = find_all_boxes(&doc.root, &|b| b.style.display == Display::Grid);
+    let grid = find_all_boxes(&doc.root, &|b| b.style.box_.display == Display::Grid);
     let hero = find_all_boxes(&doc.root, &|b| {
         b.attributes.get("id").map(|v| v == "hero").unwrap_or(false)
     });
@@ -2600,7 +2593,7 @@ fn dark_header_background_renders() {
             .unwrap_or(false)
     });
     assert!(!container.is_empty());
-    let bg = container[0].style.background_color;
+    let bg = container[0].style.background.background_color;
     assert!(bg.a > 0, "header bg should be opaque, got alpha={}", bg.a);
     assert!(
         bg.r < 50 && bg.g < 50 && bg.b < 80,
@@ -2664,7 +2657,7 @@ fn inline_text_with_block_before_pseudo_renders() {
     for (i, c) in h2[0].children.iter().enumerate() {
         eprintln!(
             "  h2 child[{}] tag={} display={:?} y={:.1} h={:.1}",
-            i, c.tag, c.style.display, c.layout.content_rect.y, c.layout.content_rect.h
+            i, c.tag, c.style.box_.display, c.layout.content_rect.y, c.layout.content_rect.h
         );
     }
     // h2 height should account for both the ::before block and the text
@@ -2714,8 +2707,8 @@ fn absolute_before_pseudo_does_not_hide_text() {
             "  child[{}] tag={} display={:?} pos={:?} w={:.1} h={:.1}",
             i,
             c.tag,
-            c.style.display,
-            c.style.position,
+            c.style.box_.display,
+            c.style.box_.position,
             c.layout.content_rect.w,
             c.layout.content_rect.h
         );
@@ -2888,11 +2881,11 @@ fn supports_display_grid_applies_styles() {
     });
     assert!(!grid.is_empty());
     // @supports should override flex to grid
-    eprintln!("grid display={:?}", grid[0].style.display);
+    eprintln!("grid display={:?}", grid[0].style.box_.display);
     assert!(
-        grid[0].style.display == Display::Grid,
+        grid[0].style.box_.display == Display::Grid,
         "grid should be display:Grid from @supports, got {:?}",
-        grid[0].style.display
+        grid[0].style.box_.display
     );
     // Each item should be ~25% of 1248 = ~300px (4 columns)
     let items: Vec<&WebCore> = find_all_boxes(&doc.root, &|b| b.tag == "li");

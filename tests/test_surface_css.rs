@@ -6,7 +6,7 @@ fn lab_feature_query_enables_translucent_variable_overlay() {
     let mut renderer = Renderer::new();
     let mut doc = renderer.load_html_vp("<style>body{margin:0;background:white}.overlay{width:100px;height:100px;background-color:#000;--color-black:#000;--overlay-to:20%}@supports (color:color-mix(in lab,red,red)){.overlay{background-color:color-mix(in oklab,var(--color-black) var(--overlay-to),transparent)}}</style><div id=overlay class=overlay></div>", 100.0, 100.0);
     let id = doc.get_element_by_id("overlay").unwrap();
-    assert_eq!(doc.get_node(id).unwrap().style.background_color.a, 51);
+    assert_eq!(doc.get_node(id).unwrap().style.background.background_color.a, 51);
     let mut pixels = Pixmap::new(100, 100).unwrap();
     renderer.render(&mut doc, &mut pixels, 1.0);
     let center = pixels.pixel(50, 50).unwrap();
@@ -37,7 +37,9 @@ fn registered_length_percentage_validates_initial_and_cascaded_values() {
         assert!((target.layout.content_rect.w - 37.0).abs() < 0.1, "initial={initial}: {:?}", target.layout.content_rect);
     }
     for (declaration, expected) in [
-        ("--position:20%;--position:red", 20.0),
+        // css-properties-values-api-1 §2.4/§2.5: no parse-time syntax check,
+        // so the later `red` wins and is invalid at computed-value time → initial.
+        ("--position:20%;--position:red", 5.0),
         ("--position:20%;--bad:red;--position:var(--bad)", 5.0),
         ("--position:30%;--position:initial", 5.0),
         ("--position:30%;--position:var(--position)", 5.0),

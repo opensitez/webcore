@@ -34,28 +34,28 @@ fn find_box<'a, F: Fn(&WebCore) -> bool>(root: &'a WebCore, pred: &F) -> Option<
 #[test]
 fn box_model_margin_shorthand_four() {
     let s = style_with("margin", "10px 20px 30px 40px");
-    assert_eq!(s.margin_top, CssLength::Px(10.0));
-    assert_eq!(s.margin_right, CssLength::Px(20.0));
-    assert_eq!(s.margin_bottom, CssLength::Px(30.0));
-    assert_eq!(s.margin_left, CssLength::Px(40.0));
+    assert_eq!(s.spacing.margin_top, CssLength::Px(10.0));
+    assert_eq!(s.spacing.margin_right, CssLength::Px(20.0));
+    assert_eq!(s.spacing.margin_bottom, CssLength::Px(30.0));
+    assert_eq!(s.spacing.margin_left, CssLength::Px(40.0));
 }
 
 #[test]
 fn box_model_margin_shorthand_two() {
     let s = style_with("margin", "10px 20px");
-    assert_eq!(s.margin_top, CssLength::Px(10.0));
-    assert_eq!(s.margin_right, CssLength::Px(20.0));
-    assert_eq!(s.margin_bottom, CssLength::Px(10.0));
-    assert_eq!(s.margin_left, CssLength::Px(20.0));
+    assert_eq!(s.spacing.margin_top, CssLength::Px(10.0));
+    assert_eq!(s.spacing.margin_right, CssLength::Px(20.0));
+    assert_eq!(s.spacing.margin_bottom, CssLength::Px(10.0));
+    assert_eq!(s.spacing.margin_left, CssLength::Px(20.0));
 }
 
 #[test]
 fn box_model_margin_shorthand_one() {
     let s = style_with("margin", "15px");
-    assert_eq!(s.margin_top, CssLength::Px(15.0));
-    assert_eq!(s.margin_right, CssLength::Px(15.0));
-    assert_eq!(s.margin_bottom, CssLength::Px(15.0));
-    assert_eq!(s.margin_left, CssLength::Px(15.0));
+    assert_eq!(s.spacing.margin_top, CssLength::Px(15.0));
+    assert_eq!(s.spacing.margin_right, CssLength::Px(15.0));
+    assert_eq!(s.spacing.margin_bottom, CssLength::Px(15.0));
+    assert_eq!(s.spacing.margin_left, CssLength::Px(15.0));
 }
 
 #[test]
@@ -65,10 +65,10 @@ fn box_model_margin_individual() {
     apply_property(&mut s, "margin-right", "10px");
     apply_property(&mut s, "margin-bottom", "15px");
     apply_property(&mut s, "margin-left", "20px");
-    assert_eq!(s.margin_top, CssLength::Px(5.0));
-    assert_eq!(s.margin_right, CssLength::Px(10.0));
-    assert_eq!(s.margin_bottom, CssLength::Px(15.0));
-    assert_eq!(s.margin_left, CssLength::Px(20.0));
+    assert_eq!(s.spacing.margin_top, CssLength::Px(5.0));
+    assert_eq!(s.spacing.margin_right, CssLength::Px(10.0));
+    assert_eq!(s.spacing.margin_bottom, CssLength::Px(15.0));
+    assert_eq!(s.spacing.margin_left, CssLength::Px(20.0));
 }
 
 #[test]
@@ -128,7 +128,7 @@ fn box_model_margin_auto_does_not_affect_defaults() {
 fn box_model_margin_percent() {
     let doc = parse_and_layout("<div style='margin-left: 10%;'>Offset</div>", 800.0);
     let div = find_box(&doc.root, &|b: &WebCore| {
-        b.tag == "div" && matches!(b.style.margin_left, CssLength::Percent(_))
+        b.tag == "div" && matches!(b.style.spacing.margin_left, CssLength::Percent(_))
     });
     assert!(div.is_some(), "div with percent margin not found");
     // 10% of 800 = 80px margin-left; resolved_margin_left should be ~80
@@ -147,19 +147,19 @@ fn box_model_margin_percent() {
 #[test]
 fn box_model_padding_shorthand_four() {
     let s = style_with("padding", "10px 20px 30px 40px");
-    assert_eq!(s.padding_top, CssLength::Px(10.0));
-    assert_eq!(s.padding_right, CssLength::Px(20.0));
-    assert_eq!(s.padding_bottom, CssLength::Px(30.0));
-    assert_eq!(s.padding_left, CssLength::Px(40.0));
+    assert_eq!(s.spacing.padding_top, CssLength::Px(10.0));
+    assert_eq!(s.spacing.padding_right, CssLength::Px(20.0));
+    assert_eq!(s.spacing.padding_bottom, CssLength::Px(30.0));
+    assert_eq!(s.spacing.padding_left, CssLength::Px(40.0));
 }
 
 #[test]
 fn box_model_padding_shorthand_one() {
     let s = style_with("padding", "15px");
-    assert_eq!(s.padding_top, CssLength::Px(15.0));
-    assert_eq!(s.padding_right, CssLength::Px(15.0));
-    assert_eq!(s.padding_bottom, CssLength::Px(15.0));
-    assert_eq!(s.padding_left, CssLength::Px(15.0));
+    assert_eq!(s.spacing.padding_top, CssLength::Px(15.0));
+    assert_eq!(s.spacing.padding_right, CssLength::Px(15.0));
+    assert_eq!(s.spacing.padding_bottom, CssLength::Px(15.0));
+    assert_eq!(s.spacing.padding_left, CssLength::Px(15.0));
 }
 
 #[test]
@@ -169,10 +169,10 @@ fn box_model_padding_individual() {
     apply_property(&mut s, "padding-right", "10px");
     apply_property(&mut s, "padding-bottom", "15px");
     apply_property(&mut s, "padding-left", "20px");
-    assert_eq!(s.padding_top, CssLength::Px(5.0));
-    assert_eq!(s.padding_right, CssLength::Px(10.0));
-    assert_eq!(s.padding_bottom, CssLength::Px(15.0));
-    assert_eq!(s.padding_left, CssLength::Px(20.0));
+    assert_eq!(s.spacing.padding_top, CssLength::Px(5.0));
+    assert_eq!(s.spacing.padding_right, CssLength::Px(10.0));
+    assert_eq!(s.spacing.padding_bottom, CssLength::Px(15.0));
+    assert_eq!(s.spacing.padding_left, CssLength::Px(20.0));
 }
 
 #[test]
@@ -201,12 +201,12 @@ fn box_model_padding_affects_layout() {
 #[test]
 fn box_model_border_shorthand() {
     let s = style_with("border", "2px solid red");
-    assert_eq!(s.border_top_width, CssLength::Px(2.0));
-    assert_eq!(s.border_right_width, CssLength::Px(2.0));
-    assert_eq!(s.border_bottom_width, CssLength::Px(2.0));
-    assert_eq!(s.border_left_width, CssLength::Px(2.0));
-    assert_eq!(s.border_top_style, BorderStyle::Solid);
-    assert_eq!(s.border_top_color, Color::rgb(255, 0, 0));
+    assert_eq!(s.border.border_top_width, CssLength::Px(2.0));
+    assert_eq!(s.border.border_right_width, CssLength::Px(2.0));
+    assert_eq!(s.border.border_bottom_width, CssLength::Px(2.0));
+    assert_eq!(s.border.border_left_width, CssLength::Px(2.0));
+    assert_eq!(s.border.border_top_style, BorderStyle::Solid);
+    assert_eq!(s.border.border_top_color, Color::rgb(255, 0, 0));
 }
 
 #[test]
@@ -214,25 +214,25 @@ fn box_model_border_individual_sides() {
     let mut s = ComputedStyle::default();
     apply_property(&mut s, "border-top", "1px solid black");
     apply_property(&mut s, "border-bottom", "3px dashed blue");
-    assert_eq!(s.border_top_width, CssLength::Px(1.0));
-    assert_eq!(s.border_top_style, BorderStyle::Solid);
-    assert_eq!(s.border_bottom_width, CssLength::Px(3.0));
-    assert_eq!(s.border_bottom_style, BorderStyle::Dashed);
+    assert_eq!(s.border.border_top_width, CssLength::Px(1.0));
+    assert_eq!(s.border.border_top_style, BorderStyle::Solid);
+    assert_eq!(s.border.border_bottom_width, CssLength::Px(3.0));
+    assert_eq!(s.border.border_bottom_style, BorderStyle::Dashed);
 }
 
 #[test]
 fn box_model_border_width_only() {
     let s = style_with("border-width", "4px");
-    assert_eq!(s.border_top_width, CssLength::Px(4.0));
-    assert_eq!(s.border_right_width, CssLength::Px(4.0));
-    assert_eq!(s.border_bottom_width, CssLength::Px(4.0));
-    assert_eq!(s.border_left_width, CssLength::Px(4.0));
+    assert_eq!(s.border.border_top_width, CssLength::Px(4.0));
+    assert_eq!(s.border.border_right_width, CssLength::Px(4.0));
+    assert_eq!(s.border.border_bottom_width, CssLength::Px(4.0));
+    assert_eq!(s.border.border_left_width, CssLength::Px(4.0));
 }
 
 #[test]
 fn box_model_border_style_only() {
     let s = style_with("border-style", "dotted");
-    assert_eq!(s.border_top_style, BorderStyle::Dotted);
+    assert_eq!(s.border.border_top_style, BorderStyle::Dotted);
 }
 
 #[test]
@@ -265,7 +265,7 @@ fn box_model_content_box_default() {
         800.0,
     );
     let div = find_box(&doc.root, &|b: &WebCore| {
-        b.tag == "div" && b.style.box_sizing == BoxSizing::ContentBox
+        b.tag == "div" && b.style.box_.box_sizing == BoxSizing::ContentBox
     });
     assert!(div.is_some(), "content-box div not found");
     let div = div.unwrap();
@@ -289,7 +289,7 @@ fn box_model_border_box_sizing() {
         800.0,
     );
     let div = find_box(&doc.root, &|b: &WebCore| {
-        b.tag == "div" && b.style.box_sizing == BoxSizing::BorderBox
+        b.tag == "div" && b.style.box_.box_sizing == BoxSizing::BorderBox
     });
     assert!(div.is_some(), "border-box div not found");
     let div = div.unwrap();
@@ -345,7 +345,7 @@ fn box_model_min_width() {
         800.0,
     );
     let div = find_box(&doc.root, &|b: &WebCore| {
-        b.tag == "div" && b.style.min_width == CssLength::Px(200.0)
+        b.tag == "div" && b.style.box_.min_width == CssLength::Px(200.0)
     });
     assert!(div.is_some(), "div with min-width: 200px not found");
     assert!(
@@ -358,7 +358,7 @@ fn box_model_min_width() {
 fn box_model_max_width() {
     let doc = parse_and_layout("<div style='max-width: 300px;'>Max</div>", 800.0);
     let div = find_box(&doc.root, &|b: &WebCore| {
-        b.tag == "div" && b.style.max_width != CssLength::None
+        b.tag == "div" && b.style.box_.max_width != CssLength::None
     });
     assert!(div.is_some(), "div with max-width not found");
     assert!(
@@ -384,54 +384,54 @@ fn box_model_explicit_height() {
 fn box_model_named_colors() {
     let mut s = ComputedStyle::default();
     apply_property(&mut s, "color", "red");
-    assert_eq!(s.color, Color::rgb(255, 0, 0));
+    assert_eq!(s.text.color, Color::rgb(255, 0, 0));
     apply_property(&mut s, "color", "blue");
-    assert_eq!(s.color, Color::rgb(0, 0, 255));
+    assert_eq!(s.text.color, Color::rgb(0, 0, 255));
     apply_property(&mut s, "color", "green");
-    assert_eq!(s.color, Color::rgb(0, 128, 0));
+    assert_eq!(s.text.color, Color::rgb(0, 128, 0));
     apply_property(&mut s, "color", "white");
-    assert_eq!(s.color, Color::rgb(255, 255, 255));
+    assert_eq!(s.text.color, Color::rgb(255, 255, 255));
     apply_property(&mut s, "color", "black");
-    assert_eq!(s.color, Color::rgb(0, 0, 0));
+    assert_eq!(s.text.color, Color::rgb(0, 0, 0));
 }
 
 #[test]
 fn box_model_hex_colors_3() {
     let s = style_with("color", "#f00");
-    assert_eq!(s.color, Color::rgb(255, 0, 0));
+    assert_eq!(s.text.color, Color::rgb(255, 0, 0));
 }
 
 #[test]
 fn box_model_hex_colors_6() {
     let s = style_with("color", "#00ff00");
-    assert_eq!(s.color, Color::rgb(0, 255, 0));
+    assert_eq!(s.text.color, Color::rgb(0, 255, 0));
 }
 
 #[test]
 fn box_model_rgb_colors() {
     let s = style_with("color", "rgb(128, 64, 32)");
-    assert_eq!(s.color, Color::rgb(128, 64, 32));
+    assert_eq!(s.text.color, Color::rgb(128, 64, 32));
 }
 
 #[test]
 fn box_model_rgba_colors() {
     let s = style_with("color", "rgba(255, 0, 0, 0.5)");
-    assert_eq!(s.color.r, 255);
-    assert_eq!(s.color.g, 0);
-    assert_eq!(s.color.b, 0);
+    assert_eq!(s.text.color.r, 255);
+    assert_eq!(s.text.color.g, 0);
+    assert_eq!(s.text.color.b, 0);
 }
 
 #[test]
 fn box_model_background_color() {
     let s = style_with("background-color", "#336699");
-    assert_eq!(s.background_color, Color::rgb(0x33, 0x66, 0x99));
+    assert_eq!(s.background.background_color, Color::rgb(0x33, 0x66, 0x99));
 }
 
 #[test]
 fn box_model_background_color_from_html() {
     let doc = parse_html("<div style='background-color: yellow;'>Yellow</div>");
     let div = find_box(&doc.root, &|b: &WebCore| {
-        b.style.background_color == Color::rgb(255, 255, 0)
+        b.style.background.background_color == Color::rgb(255, 255, 0)
     });
     assert!(div.is_some(), "div with yellow background not found");
 }
@@ -445,7 +445,7 @@ fn box_model_color_inheritance_via_stylesheet() {
     );
     // Parent div should have red color applied
     let parent = find_box(&doc.root, &|b: &WebCore| {
-        b.style.color == Color::rgb(255, 0, 0)
+        b.style.text.color == Color::rgb(255, 0, 0)
             && b.attributes
                 .get("class")
                 .map(|v| v == "parent")
@@ -454,7 +454,7 @@ fn box_model_color_inheritance_via_stylesheet() {
     assert!(parent.is_some(), "parent div with red color not found");
     // Child p should inherit red from parent
     let child = find_box(&doc.root, &|b: &WebCore| {
-        b.tag == "p" && b.style.color == Color::rgb(255, 0, 0)
+        b.tag == "p" && b.style.text.color == Color::rgb(255, 0, 0)
     });
     assert!(child.is_some(), "child p should inherit red color");
 }
@@ -469,7 +469,7 @@ fn box_model_display_none() {
         "<div style='display: none;'>Hidden</div><div>Visible</div>",
         800.0,
     );
-    let hidden = find_box(&doc.root, &|b: &WebCore| b.style.display == Display::None);
+    let hidden = find_box(&doc.root, &|b: &WebCore| b.style.box_.display == Display::None);
     assert!(hidden.is_some(), "display:none div should be in tree");
     let hidden = hidden.unwrap();
     assert_eq!(

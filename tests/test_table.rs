@@ -84,7 +84,7 @@ fn th_elements() {
 #[test]
 fn border_collapse_parsed() {
     let doc = parse_html("<table style=\"border-collapse: collapse;\"><tr><td>A</td></tr></table>");
-    let table = find_box(&doc.root, &|b| b.tag == "table" && b.style.border_collapse);
+    let table = find_box(&doc.root, &|b| b.tag == "table" && b.style.text.border_collapse);
     assert!(table.is_some());
 }
 
@@ -217,7 +217,7 @@ fn border_collapse_layout() {
         800.0,
     );
     let table = find_box(&doc.root, &|b| b.tag == "table").unwrap();
-    assert!(table.style.border_collapse);
+    assert!(table.style.text.border_collapse);
     assert!(table.layout.content_rect.w > 0.0);
     assert!(table.layout.content_rect.h > 0.0);
 }
@@ -230,7 +230,7 @@ fn border_collapse_layout() {
 fn empty_cells_hide_parsed() {
     let doc = parse_html("<table style='empty-cells: hide;'><tr><td>A</td></tr></table>");
     let table = find_box(&doc.root, &|b| b.tag == "table").unwrap();
-    assert!(table.style.empty_cells_hide);
+    assert!(table.style.text.empty_cells_hide);
 }
 
 // ============================================================
@@ -244,8 +244,8 @@ fn caption_side_top() {
          <tr><td>A</td></tr></table>",
         400.0,
     );
-    let caption = find_box(&doc.root, &|b| b.style.display == Display::TableCaption);
-    let row = find_box(&doc.root, &|b| b.style.display == Display::TableRow);
+    let caption = find_box(&doc.root, &|b| b.style.box_.display == Display::TableCaption);
+    let row = find_box(&doc.root, &|b| b.style.box_.display == Display::TableRow);
     assert!(caption.is_some());
     assert!(row.is_some());
     assert!(caption.unwrap().layout.margin_rect.y < row.unwrap().layout.content_rect.y);
@@ -258,8 +258,8 @@ fn caption_side_bottom() {
          <tr><td>A</td></tr></table>",
         400.0,
     );
-    let caption = find_box(&doc.root, &|b| b.style.display == Display::TableCaption);
-    let row = find_box(&doc.root, &|b| b.style.display == Display::TableRow);
+    let caption = find_box(&doc.root, &|b| b.style.box_.display == Display::TableCaption);
+    let row = find_box(&doc.root, &|b| b.style.box_.display == Display::TableRow);
     assert!(caption.is_some());
     assert!(row.is_some());
     assert!(caption.unwrap().layout.margin_rect.y > row.unwrap().layout.content_rect.y);
@@ -282,8 +282,8 @@ fn tfoot_rendered_after_tbody() {
     let tbody = find_box(&doc.root, &|b| b.tag == "tbody");
     assert!(tfoot.is_some());
     assert!(tbody.is_some());
-    let tfoot_row = find_box(tfoot.unwrap(), &|b| b.style.display == Display::TableRow);
-    let tbody_row = find_box(tbody.unwrap(), &|b| b.style.display == Display::TableRow);
+    let tfoot_row = find_box(tfoot.unwrap(), &|b| b.style.box_.display == Display::TableRow);
+    let tbody_row = find_box(tbody.unwrap(), &|b| b.style.box_.display == Display::TableRow);
     assert!(tfoot_row.is_some());
     assert!(tbody_row.is_some());
     assert!(tbody_row.unwrap().layout.content_rect.y < tfoot_row.unwrap().layout.content_rect.y);
@@ -296,7 +296,7 @@ fn tfoot_rendered_after_tbody() {
 #[test]
 fn col_display_type() {
     let doc = parse_html("<table><col><tr><td>A</td></tr></table>");
-    let col = find_box(&doc.root, &|b| b.style.display == Display::TableColumn);
+    let col = find_box(&doc.root, &|b| b.style.box_.display == Display::TableColumn);
     assert!(col.is_some());
 }
 
@@ -321,7 +321,7 @@ fn bare_cols_with_whitespace_share_implied_colgroup() {
 #[test]
 fn colgroup_display_type() {
     let doc = parse_html("<table><colgroup><col></colgroup><tr><td>A</td></tr></table>");
-    let cg = find_box(&doc.root, &|b| b.style.display == Display::TableColumnGroup);
+    let cg = find_box(&doc.root, &|b| b.style.box_.display == Display::TableColumnGroup);
     assert!(cg.is_some());
 }
 
@@ -579,7 +579,7 @@ fn vertical_align_middle() {
     );
     // Check that the cell with vertical-align:middle has VerticalAlign::Middle style
     let middle_cell = find_box(&doc.root, &|b| {
-        b.tag == "td" && b.style.vertical_align == VerticalAlign::Middle
+        b.tag == "td" && b.style.box_.vertical_align == VerticalAlign::Middle
     });
     assert!(
         middle_cell.is_some(),
@@ -726,11 +726,11 @@ fn empty_cells_hide() {
     let table = find_box(&doc.root, &|b| b.tag == "table");
     assert!(table.is_some());
     assert!(
-        table.unwrap().style.empty_cells_hide,
+        table.unwrap().style.text.empty_cells_hide,
         "table with empty-cells:hide should have empty_cells_hide=true"
     );
     // Cells must still be laid out (no crash)
-    let cells = find_all_boxes(&doc.root, &|b| b.style.display == Display::TableCell);
+    let cells = find_all_boxes(&doc.root, &|b| b.style.box_.display == Display::TableCell);
     assert!(cells.len() >= 2, "should have 2 cells");
 }
 
@@ -747,19 +747,19 @@ fn empty_cells_show() {
     let table = find_box(&doc.root, &|b| b.tag == "table");
     assert!(table.is_some());
     assert!(
-        !table.unwrap().style.empty_cells_hide,
+        !table.unwrap().style.text.empty_cells_hide,
         "table without empty-cells: hide should have empty_cells_hide=false"
     );
-    let cells = find_all_boxes(&doc.root, &|b| b.style.display == Display::TableCell);
+    let cells = find_all_boxes(&doc.root, &|b| b.style.box_.display == Display::TableCell);
     assert!(cells.len() >= 2);
     // Both cells keep their border style (Solid from inline style)
     assert_eq!(
-        cells[0].style.border_top_style,
+        cells[0].style.border.border_top_style,
         BorderStyle::Solid,
         "content cell keeps border style"
     );
     assert_eq!(
-        cells[1].style.border_top_style,
+        cells[1].style.border.border_top_style,
         BorderStyle::Solid,
         "empty cell also keeps border style with default empty-cells: show"
     );
@@ -774,7 +774,7 @@ fn empty_cells_hide_not_in_collapse() {
          </table>",
         400.0,
     );
-    let cells = find_all_boxes(&doc.root, &|b| b.style.display == Display::TableCell);
+    let cells = find_all_boxes(&doc.root, &|b| b.style.box_.display == Display::TableCell);
     assert!(cells.len() >= 2);
     // In collapse mode, empty-cells: hide should be ignored at the table level.
     // Both cells should have been laid out.
@@ -799,7 +799,7 @@ fn border_collapse_spacing_zero() {
          <tr><td>A</td><td>B</td></tr></table>",
         400.0,
     );
-    let cells = find_all_boxes(&doc.root, &|b| b.style.display == Display::TableCell);
+    let cells = find_all_boxes(&doc.root, &|b| b.style.box_.display == Display::TableCell);
     assert!(cells.len() >= 2);
     // In collapse mode, cells should be adjacent (gap <= 0)
     let gap = cells[1].layout.padding_rect.x
@@ -820,11 +820,11 @@ fn border_collapse_adjacent_border_resolution() {
          </table>",
         400.0,
     );
-    let cells = find_all_boxes(&doc.root, &|b| b.style.display == Display::TableCell);
+    let cells = find_all_boxes(&doc.root, &|b| b.style.box_.display == Display::TableCell);
     assert!(cells.len() >= 2);
     // Cell A's right border (3px) should win over Cell B's left border (1px)
     assert_eq!(
-        cells[0].style.border_right_width,
+        cells[0].style.border.border_right_width,
         CssLength::Px(3.0),
         "winning border (3px) should be kept"
     );
@@ -847,10 +847,10 @@ fn border_collapse_vertical_resolution() {
          </table>",
         400.0,
     );
-    let cells = find_all_boxes(&doc.root, &|b| b.style.display == Display::TableCell);
+    let cells = find_all_boxes(&doc.root, &|b| b.style.box_.display == Display::TableCell);
     assert!(cells.len() >= 2);
     // Top cell's bottom border (4px) wins
-    assert_eq!(cells[0].style.border_bottom_width, CssLength::Px(4.0));
+    assert_eq!(cells[0].style.border.border_bottom_width, CssLength::Px(4.0));
     assert!(
         cells[0]
             .layout
@@ -870,7 +870,7 @@ fn border_collapse_style_priority() {
          </table>",
         400.0,
     );
-    let cells = find_all_boxes(&doc.root, &|b| b.style.display == Display::TableCell);
+    let cells = find_all_boxes(&doc.root, &|b| b.style.box_.display == Display::TableCell);
     assert!(cells.len() >= 2);
     // Cell B's double border wins over Cell A's solid (same width)
     assert!(
@@ -883,7 +883,7 @@ fn border_collapse_style_priority() {
                 && segment.style == BorderStyle::Double)
     );
     assert_eq!(
-        cells[1].style.border_left_width,
+        cells[1].style.border.border_left_width,
         CssLength::Px(2.0),
         "double winner should be kept"
     );
@@ -897,7 +897,7 @@ fn collapsed_hidden_border_suppresses_a_wider_neighbor() {
          <td style='border-left:8px solid blue'>B</td></tr></table>",
         400.0,
     );
-    let cells = find_all_boxes(&doc.root, &|b| b.style.display == Display::TableCell);
+    let cells = find_all_boxes(&doc.root, &|b| b.style.box_.display == Display::TableCell);
     assert_eq!(cells.len(), 2);
     assert!(
         cells[0]
@@ -923,7 +923,7 @@ fn collapsed_border_style_priority_follows_css_tables_order() {
          <td style='border-left:3px dotted blue'>B</td></tr></table>",
         400.0,
     );
-    let cells = find_all_boxes(&doc.root, &|b| b.style.display == Display::TableCell);
+    let cells = find_all_boxes(&doc.root, &|b| b.style.box_.display == Display::TableCell);
     assert!(
         cells[1]
             .layout
@@ -940,7 +940,7 @@ fn collapsed_cell_border_wins_equal_table_border() {
          <td style='border-top:3px solid blue'>A</td></tr></table>",
         400.0,
     );
-    let cells = find_all_boxes(&doc.root, &|b| b.style.display == Display::TableCell);
+    let cells = find_all_boxes(&doc.root, &|b| b.style.box_.display == Display::TableCell);
     assert!(
         cells[0]
             .layout
@@ -960,11 +960,11 @@ fn border_collapse_separate_noop() {
          </table>",
         400.0,
     );
-    let cells = find_all_boxes(&doc.root, &|b| b.style.display == Display::TableCell);
+    let cells = find_all_boxes(&doc.root, &|b| b.style.box_.display == Display::TableCell);
     assert!(cells.len() >= 2);
     // Both cells keep their original borders
-    assert_eq!(cells[0].style.border_right_width, CssLength::Px(2.0));
-    assert_eq!(cells[1].style.border_left_width, CssLength::Px(1.0));
+    assert_eq!(cells[0].style.border.border_right_width, CssLength::Px(2.0));
+    assert_eq!(cells[1].style.border.border_left_width, CssLength::Px(1.0));
 }
 
 // ============================================================
@@ -981,7 +981,7 @@ fn tfoot_at_end_in_source() {
          </table>",
         400.0,
     );
-    let rows = find_all_boxes(&doc.root, &|b| b.style.display == Display::TableRow);
+    let rows = find_all_boxes(&doc.root, &|b| b.style.box_.display == Display::TableRow);
     assert!(rows.len() >= 3, "expected at least 3 rows");
     assert!(
         rows[0].layout.content_rect.y < rows[1].layout.content_rect.y,
@@ -1010,9 +1010,9 @@ fn thead_tbody_tfoot_order() {
     assert!(thead.is_some());
     assert!(tbody.is_some());
     assert!(tfoot.is_some());
-    let thead_row = find_box(thead.unwrap(), &|b| b.style.display == Display::TableRow);
-    let tbody_row = find_box(tbody.unwrap(), &|b| b.style.display == Display::TableRow);
-    let tfoot_row = find_box(tfoot.unwrap(), &|b| b.style.display == Display::TableRow);
+    let thead_row = find_box(thead.unwrap(), &|b| b.style.box_.display == Display::TableRow);
+    let tbody_row = find_box(tbody.unwrap(), &|b| b.style.box_.display == Display::TableRow);
+    let tfoot_row = find_box(tfoot.unwrap(), &|b| b.style.box_.display == Display::TableRow);
     assert!(thead_row.is_some());
     assert!(tbody_row.is_some());
     assert!(tfoot_row.is_some());
@@ -1039,7 +1039,7 @@ fn col_width_attribute() {
          </table>",
         400.0,
     );
-    let cells = find_all_boxes(&doc.root, &|b| b.style.display == Display::TableCell);
+    let cells = find_all_boxes(&doc.root, &|b| b.style.box_.display == Display::TableCell);
     assert!(cells.len() >= 2);
     let col1w = cells[0].layout.padding_rect.w;
     assert!(
@@ -1058,7 +1058,7 @@ fn col_width_css() {
          </table>",
         400.0,
     );
-    let cells = find_all_boxes(&doc.root, &|b| b.style.display == Display::TableCell);
+    let cells = find_all_boxes(&doc.root, &|b| b.style.box_.display == Display::TableCell);
     assert!(cells.len() >= 2);
     let col1w = cells[0].layout.padding_rect.w;
     assert!(
@@ -1077,7 +1077,7 @@ fn colgroup_with_cols() {
          </table>",
         400.0,
     );
-    let cells = find_all_boxes(&doc.root, &|b| b.style.display == Display::TableCell);
+    let cells = find_all_boxes(&doc.root, &|b| b.style.box_.display == Display::TableCell);
     assert!(cells.len() >= 2);
     // Both cells should have positive width (basic layout sanity check)
     assert!(
@@ -1096,7 +1096,7 @@ fn col_width_percent() {
          </table>",
         400.0,
     );
-    let cells = find_all_boxes(&doc.root, &|b| b.style.display == Display::TableCell);
+    let cells = find_all_boxes(&doc.root, &|b| b.style.box_.display == Display::TableCell);
     assert!(cells.len() >= 2);
     // 50% of available space should be > 150px
     let col1w = cells[0].layout.padding_rect.w;

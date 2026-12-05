@@ -39,7 +39,7 @@ fn doc_text(doc: &Document) -> String {
 }
 
 fn visible_text(node: &WebCore) -> String {
-    if node.style.display == Display::None {
+    if node.style.box_.display == Display::None {
         return String::new();
     }
     let mut text = node.text.clone();
@@ -86,7 +86,7 @@ fn html_inline_style() {
     // InlineStyle: inline style color parsed into ComputedStyle.
     let doc = parse(r#"<p style="color: red;">Red text</p>"#);
     let b = find_box(&doc.root, &|b: &WebCore| {
-        b.style.color == Color::rgb(255, 0, 0)
+        b.style.text.color == Color::rgb(255, 0, 0)
     });
     assert!(b.is_some());
 }
@@ -285,26 +285,26 @@ fn html_css_matches_root() {
     // HtmlCSSMatchesRoot: html { color: red } applied to root box.
     // C++ checks doc.root->style.color.Red() == 255.
     let doc = parse(r#"<style>html { color: red; }</style><p>Text</p>"#);
-    assert_eq!(doc.root.style.color.r, 255);
+    assert_eq!(doc.root.style.text.color.r, 255);
 }
 
 #[test]
 fn html_css_background_matches_root() {
     // HtmlCSSBackgroundMatchesRoot: html { background-color: blue } applied to root.
     let doc = parse(r#"<style>html { background-color: blue; }</style><p>Text</p>"#);
-    assert_eq!(doc.root.style.background_color.b, 255);
+    assert_eq!(doc.root.style.background.background_color.b, 255);
 }
 
 #[test]
 fn html_body_css_matches_body() {
     // BodyCSSMatchesBody: html gets red, body gets blue.
     let doc = parse(r#"<style>html { color: red; } body { color: blue; }</style><p>Text</p>"#);
-    assert_eq!(doc.root.style.color.r, 255);
+    assert_eq!(doc.root.style.text.color.r, 255);
     let body = get_body(&doc);
     assert!(body.is_some());
     let body = body.unwrap();
-    assert_eq!(body.style.color.b, 255);
-    assert_eq!(body.style.color.r, 0);
+    assert_eq!(body.style.text.color.b, 255);
+    assert_eq!(body.style.text.color.r, 0);
 }
 
 #[test]
@@ -315,8 +315,8 @@ fn html_body_css_matches_without_explicit_tag() {
     assert!(body.is_some());
     let body = body.unwrap();
     assert_eq!(body.tag, "body");
-    assert_eq!(body.style.color.r, 255);
-    assert_eq!(body.style.background_color.r, 0x0d);
+    assert_eq!(body.style.text.color.r, 255);
+    assert_eq!(body.style.background.background_color.r, 0x0d);
 }
 
 #[test]
@@ -328,9 +328,9 @@ fn html_body_css_color_matches() {
     let body = get_body(&doc);
     assert!(body.is_some());
     let body = body.unwrap();
-    assert_eq!(body.style.color.r, 255);
-    assert_eq!(body.style.color.g, 0);
-    assert_eq!(body.style.color.b, 0);
+    assert_eq!(body.style.text.color.r, 255);
+    assert_eq!(body.style.text.color.g, 0);
+    assert_eq!(body.style.text.color.b, 0);
 }
 
 #[test]
@@ -343,8 +343,8 @@ fn html_body_css_color_inherits() {
     let p = find_box(&doc.root, &|b: &WebCore| b.tag == "p");
     assert!(p.is_some());
     let p = p.unwrap();
-    assert_eq!(p.style.color.b, 255);
-    assert_eq!(p.style.color.r, 0);
+    assert_eq!(p.style.text.color.b, 255);
+    assert_eq!(p.style.text.color.r, 0);
 }
 
 #[test]
@@ -356,9 +356,9 @@ fn html_body_css_background_color() {
     let body = get_body(&doc);
     assert!(body.is_some());
     let body = body.unwrap();
-    assert_eq!(body.style.background_color.r, 0x1e);
-    assert_eq!(body.style.background_color.g, 0x29);
-    assert_eq!(body.style.background_color.b, 0x3b);
+    assert_eq!(body.style.background.background_color.r, 0x1e);
+    assert_eq!(body.style.background.background_color.g, 0x29);
+    assert_eq!(body.style.background.background_color.b, 0x3b);
 }
 
 #[test]
@@ -371,10 +371,10 @@ fn html_body_css_margin() {
     let body = get_body(&doc);
     assert!(body.is_some());
     let body = body.unwrap();
-    assert_eq!(body.style.margin_top.resolve(16.0, 0.0, 16.0), 0.0);
-    assert_eq!(body.style.margin_right.resolve(16.0, 0.0, 16.0), 0.0);
-    assert_eq!(body.style.margin_bottom.resolve(16.0, 0.0, 16.0), 0.0);
-    assert_eq!(body.style.margin_left.resolve(16.0, 0.0, 16.0), 0.0);
+    assert_eq!(body.style.spacing.margin_top.resolve(16.0, 0.0, 16.0), 0.0);
+    assert_eq!(body.style.spacing.margin_right.resolve(16.0, 0.0, 16.0), 0.0);
+    assert_eq!(body.style.spacing.margin_bottom.resolve(16.0, 0.0, 16.0), 0.0);
+    assert_eq!(body.style.spacing.margin_left.resolve(16.0, 0.0, 16.0), 0.0);
 }
 
 #[test]
@@ -387,10 +387,10 @@ fn html_body_css_padding() {
     let body = get_body(&doc);
     assert!(body.is_some());
     let body = body.unwrap();
-    assert_eq!(body.style.padding_top.resolve(16.0, 0.0, 16.0), 20.0);
-    assert_eq!(body.style.padding_right.resolve(16.0, 0.0, 16.0), 20.0);
-    assert_eq!(body.style.padding_bottom.resolve(16.0, 0.0, 16.0), 20.0);
-    assert_eq!(body.style.padding_left.resolve(16.0, 0.0, 16.0), 20.0);
+    assert_eq!(body.style.spacing.padding_top.resolve(16.0, 0.0, 16.0), 20.0);
+    assert_eq!(body.style.spacing.padding_right.resolve(16.0, 0.0, 16.0), 20.0);
+    assert_eq!(body.style.spacing.padding_bottom.resolve(16.0, 0.0, 16.0), 20.0);
+    assert_eq!(body.style.spacing.padding_left.resolve(16.0, 0.0, 16.0), 20.0);
 }
 
 #[test]
@@ -401,7 +401,7 @@ fn html_body_css_font_family() {
     );
     let body = get_body(&doc);
     assert!(body.is_some());
-    assert!(!body.unwrap().style.font_family.is_empty());
+    assert!(!body.unwrap().style.font.font_family.is_empty());
 }
 
 #[test]
@@ -416,8 +416,8 @@ fn html_body_css_font_size() {
     let p_big = find_box(&doc_big.root, &|b: &WebCore| b.tag == "p");
     assert!(p_default.is_some());
     assert!(p_big.is_some());
-    let size_default = p_default.unwrap().style.font_size.resolve(16.0, 0.0, 16.0);
-    let size_big = p_big.unwrap().style.font_size.resolve(16.0, 0.0, 16.0);
+    let size_default = p_default.unwrap().style.font.font_size.resolve(16.0, 0.0, 16.0);
+    let size_big = p_big.unwrap().style.font.font_size.resolve(16.0, 0.0, 16.0);
     assert!(
         size_big > size_default,
         "big font ({}) should exceed default ({})",
@@ -435,10 +435,10 @@ fn html_body_css_multiple_properties() {
     let body = get_body(&doc);
     assert!(body.is_some());
     let body = body.unwrap();
-    assert_eq!(body.style.color.r, 0xc9);
-    assert_eq!(body.style.background_color.r, 0x0d);
-    assert_eq!(body.style.margin_top.resolve(16.0, 0.0, 16.0), 0.0);
-    assert_eq!(body.style.padding_top.resolve(16.0, 0.0, 16.0), 10.0);
+    assert_eq!(body.style.text.color.r, 0xc9);
+    assert_eq!(body.style.background.background_color.r, 0x0d);
+    assert_eq!(body.style.spacing.margin_top.resolve(16.0, 0.0, 16.0), 0.0);
+    assert_eq!(body.style.spacing.padding_top.resolve(16.0, 0.0, 16.0), 10.0);
 }
 
 #[test]
@@ -447,7 +447,7 @@ fn html_body_legacy_bgcolor() {
     let doc = parse(r##"<body bgcolor="#ff0000"><p>Text</p></body>"##);
     let body = get_body(&doc);
     assert!(body.is_some());
-    assert_eq!(body.unwrap().style.background_color.r, 255);
+    assert_eq!(body.unwrap().style.background.background_color.r, 255);
 }
 
 #[test]
@@ -456,7 +456,7 @@ fn html_body_legacy_text_attr() {
     let doc = parse(r##"<body text="#00ff00"><p>Text</p></body>"##);
     let body = get_body(&doc);
     assert!(body.is_some());
-    assert_eq!(body.unwrap().style.color.g, 255);
+    assert_eq!(body.unwrap().style.text.color.g, 255);
 }
 
 #[test]
@@ -466,9 +466,9 @@ fn html_body_inline_style() {
     let body = get_body(&doc);
     assert!(body.is_some());
     let body = body.unwrap();
-    assert_eq!(body.style.color.r, 255);
-    assert!(body.style.color.g > 100);
-    assert_eq!(body.style.color.b, 0);
+    assert_eq!(body.style.text.color.r, 255);
+    assert!(body.style.text.color.g > 100);
+    assert_eq!(body.style.text.color.b, 0);
 }
 
 #[test]
@@ -479,7 +479,7 @@ fn html_body_css_overrides_legacy() {
     );
     let body = get_body(&doc);
     assert!(body.is_some());
-    assert_eq!(body.unwrap().style.color.b, 255);
+    assert_eq!(body.unwrap().style.text.color.b, 255);
 }
 
 #[test]
@@ -492,8 +492,8 @@ fn html_body_child_overrides_color() {
     let p = find_box(&doc.root, &|b: &WebCore| b.tag == "p");
     assert!(p.is_some());
     let p = p.unwrap();
-    assert_eq!(p.style.color.g, 128); // CSS "green" = #008000
-    assert_eq!(p.style.color.r, 0);
+    assert_eq!(p.style.text.color.g, 128); // CSS "green" = #008000
+    assert_eq!(p.style.text.color.r, 0);
 }
 
 #[test]
@@ -505,8 +505,8 @@ fn html_body_css_border() {
     let body = get_body(&doc);
     assert!(body.is_some());
     let body = body.unwrap();
-    assert_eq!(body.style.border_top_width.resolve(16.0, 0.0, 16.0), 2.0);
-    assert_eq!(body.style.border_top_color.r, 255);
+    assert_eq!(body.style.border.border_top_width.resolve(16.0, 0.0, 16.0), 2.0);
+    assert_eq!(body.style.border.border_top_color.r, 255);
 }
 
 #[test]
@@ -518,9 +518,9 @@ fn html_body_css_background_shorthand() {
     let body = get_body(&doc);
     assert!(body.is_some());
     let body = body.unwrap();
-    assert_eq!(body.style.background_color.r, 0x0d);
-    assert_eq!(body.style.background_color.g, 0x11);
-    assert_eq!(body.style.background_color.b, 0x17);
+    assert_eq!(body.style.background.background_color.r, 0x0d);
+    assert_eq!(body.style.background.background_color.g, 0x11);
+    assert_eq!(body.style.background.background_color.b, 0x17);
 }
 
 #[test]
@@ -542,7 +542,7 @@ fn html_body_background_used_for_canvas() {
     );
     let body = get_body(&doc);
     assert!(body.is_some());
-    assert_eq!(body.unwrap().style.background_color.r, 0x0d);
+    assert_eq!(body.unwrap().style.background.background_color.r, 0x0d);
 }
 
 #[test]
@@ -553,8 +553,8 @@ fn html_html_body_separate_margin() {
     let body = get_body(&doc);
     assert!(body.is_some());
     let body = body.unwrap();
-    assert_eq!(body.style.margin_top.resolve(16.0, 0.0, 16.0), 20.0);
-    assert_eq!(body.style.margin_left.resolve(16.0, 0.0, 16.0), 20.0);
+    assert_eq!(body.style.spacing.margin_top.resolve(16.0, 0.0, 16.0), 20.0);
+    assert_eq!(body.style.spacing.margin_left.resolve(16.0, 0.0, 16.0), 20.0);
 }
 
 #[test]
@@ -563,12 +563,12 @@ fn html_html_background_body_margin() {
     let doc = parse(
         r#"<style>html { background-color: red; } body { background-color: blue; margin: 20px; }</style><p>Text</p>"#,
     );
-    assert_eq!(doc.root.style.background_color.r, 255);
+    assert_eq!(doc.root.style.background.background_color.r, 255);
     let body = get_body(&doc);
     assert!(body.is_some());
     let body = body.unwrap();
-    assert_eq!(body.style.background_color.b, 255);
-    assert_eq!(body.style.margin_top.resolve(16.0, 0.0, 16.0), 20.0);
+    assert_eq!(body.style.background.background_color.b, 255);
+    assert_eq!(body.style.spacing.margin_top.resolve(16.0, 0.0, 16.0), 20.0);
 }
 
 #[test]
@@ -589,8 +589,8 @@ fn html_ua_body_margin() {
     let body = get_body(&doc);
     assert!(body.is_some());
     let body = body.unwrap();
-    assert_eq!(body.style.margin_top.resolve(16.0, 0.0, 16.0), 8.0);
-    assert_eq!(body.style.margin_left.resolve(16.0, 0.0, 16.0), 8.0);
+    assert_eq!(body.style.spacing.margin_top.resolve(16.0, 0.0, 16.0), 8.0);
+    assert_eq!(body.style.spacing.margin_left.resolve(16.0, 0.0, 16.0), 8.0);
 }
 
 #[test]
@@ -742,7 +742,7 @@ fn html_table_full_width_in_body_with_padding() {
     let body = get_body(&doc);
     assert!(body.is_some());
     assert_eq!(body.unwrap().layout.content_rect.w, 752.0);
-    let table = find_box(&doc.root, &|b: &WebCore| b.style.display == Display::Table);
+    let table = find_box(&doc.root, &|b: &WebCore| b.style.box_.display == Display::Table);
     assert!(table.is_some());
     assert_eq!(table.unwrap().layout.margin_rect.w, 752.0);
 }
@@ -758,7 +758,7 @@ fn html_table_full_width_in_body_with_padding_and_box_sizing() {
     let body = get_body(&doc);
     assert!(body.is_some());
     assert_eq!(body.unwrap().layout.content_rect.w, 752.0);
-    let table = find_box(&doc.root, &|b: &WebCore| b.style.display == Display::Table);
+    let table = find_box(&doc.root, &|b: &WebCore| b.style.box_.display == Display::Table);
     assert!(table.is_some());
     assert_eq!(table.unwrap().layout.margin_rect.w, 752.0);
 }
@@ -774,7 +774,7 @@ fn html_table_in_body_with_margin_and_padding() {
     assert!(body.is_some());
     // contentWidth = 800 - 8 - 8 - 16 - 16 = 752
     assert_eq!(body.unwrap().layout.content_rect.w, 752.0);
-    let table = find_box(&doc.root, &|b: &WebCore| b.style.display == Display::Table);
+    let table = find_box(&doc.root, &|b: &WebCore| b.style.box_.display == Display::Table);
     assert!(table.is_some());
     assert_eq!(table.unwrap().layout.margin_rect.w, 752.0);
 }
@@ -790,7 +790,7 @@ fn html_canvas_bg_from_html() {
         r#"<html style="background-color: red;"><body><p>X</p></body></html>"#,
         800.0,
     );
-    assert_eq!(doc.root.style.background_color, Color::rgb(255, 0, 0));
+    assert_eq!(doc.root.style.background.background_color, Color::rgb(255, 0, 0));
 }
 
 #[test]
@@ -802,8 +802,8 @@ fn html_canvas_bg_fallback_from_body() {
     );
     let body = get_body(&doc);
     assert!(body.is_some());
-    assert_eq!(doc.root.style.background_color, Color::TRANSPARENT);
-    assert_eq!(body.unwrap().style.background_color, Color::rgb(0, 0, 255));
+    assert_eq!(doc.root.style.background.background_color, Color::TRANSPARENT);
+    assert_eq!(body.unwrap().style.background.background_color, Color::rgb(0, 0, 255));
 }
 
 #[test]
@@ -813,11 +813,11 @@ fn html_canvas_bg_html_overrides_body() {
         r#"<html style="background-color: green;"><body style="background-color: yellow;"><p>X</p></body></html>"#,
         800.0,
     );
-    assert_eq!(doc.root.style.background_color, Color::rgb(0, 128, 0));
+    assert_eq!(doc.root.style.background.background_color, Color::rgb(0, 128, 0));
     let body = get_body(&doc);
     assert!(body.is_some());
     assert_eq!(
-        body.unwrap().style.background_color,
+        body.unwrap().style.background.background_color,
         Color::rgb(255, 255, 0)
     );
 }
@@ -826,10 +826,10 @@ fn html_canvas_bg_html_overrides_body() {
 fn html_canvas_bg_neither_set() {
     // CanvasBgNeitherSet: both html and body have transparent background.
     let doc = parse_and_layout("<p>Plain text</p>", 800.0);
-    assert_eq!(doc.root.style.background_color, Color::TRANSPARENT);
+    assert_eq!(doc.root.style.background.background_color, Color::TRANSPARENT);
     let body = get_body(&doc);
     assert!(body.is_some());
-    assert_eq!(body.unwrap().style.background_color, Color::TRANSPARENT);
+    assert_eq!(body.unwrap().style.background.background_color, Color::TRANSPARENT);
 }
 
 // ============================================================
@@ -894,12 +894,12 @@ fn html_double_layout_table_in_body_with_padding() {
     let html = r#"<body style="padding: 16px;"><table style="width: 100%;"><tr><td>A</td><td>B</td><td>C</td></tr></table></body>"#;
 
     let doc1 = parse_and_layout(html, 800.0);
-    let table1 = find_box(&doc1.root, &|b: &WebCore| b.style.display == Display::Table);
+    let table1 = find_box(&doc1.root, &|b: &WebCore| b.style.box_.display == Display::Table);
     assert!(table1.is_some());
     let tw1 = table1.unwrap().layout.margin_rect.w;
 
     let doc2 = parse_and_layout(html, 800.0);
-    let table2 = find_box(&doc2.root, &|b: &WebCore| b.style.display == Display::Table);
+    let table2 = find_box(&doc2.root, &|b: &WebCore| b.style.box_.display == Display::Table);
     assert!(table2.is_some());
     assert_eq!(table2.unwrap().layout.margin_rect.w, tw1);
     assert_eq!(tw1, 752.0); // 800 - 2*8px UA margin - 2*16px body padding
@@ -927,7 +927,7 @@ fn html_title_content_suppressed() {
     assert!(visible_text(&doc.root).contains("Hello"));
     assert!(!visible_text(&doc.root).contains("Secret Title"));
     let title = find_box(&doc.root, &|b: &WebCore| b.tag == "title").unwrap();
-    assert_eq!(title.style.display, Display::None);
+    assert_eq!(title.style.box_.display, Display::None);
 }
 
 #[test]
@@ -957,7 +957,7 @@ fn html_meta_charset_does_not_create_box() {
     // Meta is retained in the DOM but creates no visual box.
     let doc = parse(r#"<html><head><meta charset="utf-8"></head><body><p>Text</p></body></html>"#);
     let meta = find_box(&doc.root, &|b: &WebCore| b.tag == "meta").unwrap();
-    assert_eq!(meta.style.display, Display::None);
+    assert_eq!(meta.style.box_.display, Display::None);
 }
 
 #[test]
@@ -967,7 +967,7 @@ fn html_meta_viewport_ignored() {
         r#"<html><head><meta name="viewport" content="width=device-width, initial-scale=1"></head><body><p>Text</p></body></html>"#,
     );
     let meta = find_box(&doc.root, &|b: &WebCore| b.tag == "meta").unwrap();
-    assert_eq!(meta.style.display, Display::None);
+    assert_eq!(meta.style.box_.display, Display::None);
     assert!(doc_text(&doc).contains("Text"));
 }
 
@@ -978,7 +978,7 @@ fn html_link_tag_does_not_create_box() {
         r#"<html><head><link rel="stylesheet" href="style.css"></head><body><p>Text</p></body></html>"#,
     );
     let link = find_box(&doc.root, &|b: &WebCore| b.tag == "link").unwrap();
-    assert_eq!(link.style.display, Display::None);
+    assert_eq!(link.style.box_.display, Display::None);
 }
 
 #[test]
@@ -1011,7 +1011,7 @@ fn html_multiple_style_blocks_merge() {
     assert!(doc.stylesheet.rules.len() >= 3);
     let p = find_box(&doc.root, &|b: &WebCore| b.tag == "p");
     assert!(p.is_some());
-    assert_eq!(p.unwrap().style.color.b, 255);
+    assert_eq!(p.unwrap().style.text.color.b, 255);
 }
 
 #[test]
@@ -1022,7 +1022,7 @@ fn html_head_before_body_order() {
     );
     let p = find_box(&doc.root, &|b: &WebCore| b.tag == "p");
     assert!(p.is_some());
-    assert_eq!(p.unwrap().style.color.g, 128); // CSS "green" = #008000
+    assert_eq!(p.unwrap().style.text.color.g, 128); // CSS "green" = #008000
 }
 
 #[test]
@@ -1032,7 +1032,7 @@ fn html_style_in_body_still_works() {
     assert!(doc.stylesheet.rules.len() >= 1);
     let p = find_box(&doc.root, &|b: &WebCore| b.tag == "p");
     assert!(p.is_some());
-    assert_eq!(p.unwrap().style.color.r, 255);
+    assert_eq!(p.unwrap().style.text.color.r, 255);
 }
 
 // ============================================================
@@ -1079,17 +1079,22 @@ fn html_title_not_in_text() {
 
 #[test]
 fn html_details_closed_hides_content() {
-    // DetailsClosedHidesContent: non-summary children are display:none when closed.
-    let doc = parse(r#"<details><summary>Click me</summary><p>Hidden content</p></details>"#);
+    // DetailsClosedHidesContent: HTML §4.11.1 — a closed details element's
+    // content (its ::details-content slot) is not rendered; its computed
+    // `display` is unchanged, as in Blink.
+    let doc = parse_and_layout(r#"<details><summary>Click me</summary><p>Hidden content</p></details>"#, 400.0);
     let details = find_box(&doc.root, &|b: &WebCore| b.tag == "details");
     assert!(details.is_some());
     let details = details.unwrap();
     let summary = find_box(details, &|b: &WebCore| b.tag == "summary");
     assert!(summary.is_some());
-    assert_ne!(summary.unwrap().style.display, Display::None);
-    let p = find_box(details, &|b: &WebCore| b.tag == "p");
-    assert!(p.is_some());
-    assert_eq!(p.unwrap().style.display, Display::None);
+    assert_ne!(summary.unwrap().style.box_.display, Display::None);
+    let p = find_box(details, &|b: &WebCore| b.tag == "p").unwrap();
+    assert_eq!(p.style.box_.display, Display::Block);
+    assert_eq!((p.layout.border_rect.w, p.layout.border_rect.h), (0.0, 0.0), "closed content has no box");
+    let summary = find_box(details, &|b: &WebCore| b.tag == "summary").unwrap();
+    assert!(summary.layout.border_rect.h > 0.0);
+    assert_eq!(details.layout.content_rect.h, summary.layout.border_rect.h, "only the summary is laid out");
 }
 
 #[test]
@@ -1101,7 +1106,7 @@ fn html_details_open_shows_content() {
     let details = details.unwrap();
     let p = find_box(details, &|b: &WebCore| b.tag == "p");
     assert!(p.is_some());
-    assert_ne!(p.unwrap().style.display, Display::None);
+    assert_ne!(p.unwrap().style.box_.display, Display::None);
 }
 
 #[test]
@@ -1110,7 +1115,7 @@ fn html_summary_is_list_item() {
     let doc = parse(r#"<details><summary>Title</summary><p>Body</p></details>"#);
     let summary = find_box(&doc.root, &|b: &WebCore| b.tag == "summary");
     assert!(summary.is_some());
-    assert_eq!(summary.unwrap().style.display, Display::ListItem);
+    assert_eq!(summary.unwrap().style.box_.display, Display::ListItem);
 }
 
 #[test]
@@ -1120,7 +1125,7 @@ fn html_summary_disclosure_marker_closed() {
     let summary = find_box(&doc.root, &|b: &WebCore| b.tag == "summary");
     assert!(summary.is_some());
     assert_eq!(
-        summary.unwrap().style.list_style_type,
+        summary.unwrap().style.text.list_style_type,
         ListStyleType::DisclosureClosed
     );
 }
@@ -1132,7 +1137,7 @@ fn html_summary_disclosure_marker_open() {
     let summary = find_box(&doc.root, &|b: &WebCore| b.tag == "summary");
     assert!(summary.is_some());
     assert_eq!(
-        summary.unwrap().style.list_style_type,
+        summary.unwrap().style.text.list_style_type,
         ListStyleType::DisclosureOpen
     );
 }
@@ -1147,9 +1152,10 @@ fn html_details_summary_text_rendered() {
 
 #[test]
 fn html_details_multiple_children() {
-    // DetailsMultipleChildren: all non-summary children hidden when closed.
-    let doc = parse(
+    // DetailsMultipleChildren: all non-summary children are skipped when closed.
+    let doc = parse_and_layout(
         r#"<details><summary>More info</summary><p>Para 1</p><p>Para 2</p><div>Div content</div></details>"#,
+        400.0,
     );
     let details = find_box(&doc.root, &|b: &WebCore| b.tag == "details");
     assert!(details.is_some());
@@ -1157,7 +1163,7 @@ fn html_details_multiple_children() {
     let hidden_count = details
         .children
         .iter()
-        .filter(|ch| ch.tag != "summary" && ch.style.display == Display::None)
+        .filter(|ch| ch.tag != "summary" && ch.layout.border_rect.w == 0.0 && ch.layout.border_rect.h == 0.0)
         .count();
     assert_eq!(hidden_count, 3);
 }
@@ -1286,5 +1292,5 @@ fn html_attributes_map_css_selector() {
         b.attributes.contains_key("data-active")
     });
     assert!(div.is_some());
-    assert_eq!(div.unwrap().style.color, Color::rgb(255, 0, 0));
+    assert_eq!(div.unwrap().style.text.color, Color::rgb(255, 0, 0));
 }

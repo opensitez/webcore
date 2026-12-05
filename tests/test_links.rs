@@ -28,8 +28,7 @@ fn link_hit_test() {
     );
 
     // Find the link text position
-    let text = doc.root.text_content();
-    let pos = text.find("Link").unwrap();
+    assert!(doc.root.text_content().contains("Link"));
 
     // offset_to_point requires (root, box_ptr, local_offset, scroll_x, scroll_y)
     // For simplicity, let's find the box containing the link

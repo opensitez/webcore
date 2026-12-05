@@ -16,17 +16,6 @@ fn find_box<'a>(root: &'a WebCore, pred: &dyn Fn(&WebCore) -> bool) -> Option<&'
     None
 }
 
-fn find_all<'a>(root: &'a WebCore, pred: &dyn Fn(&WebCore) -> bool) -> Vec<&'a WebCore> {
-    let mut result = Vec::new();
-    if pred(root) {
-        result.push(root);
-    }
-    for child in &root.children {
-        result.extend(find_all(child, pred));
-    }
-    result
-}
-
 fn by_id<'a>(root: &'a WebCore, id: &str) -> Option<&'a WebCore> {
     find_box(root, &|b| {
         b.attributes.get("id").map(|v| v == id).unwrap_or(false)
@@ -191,7 +180,7 @@ fn supports_grid_overrides_flex_fallback() {
     })
     .unwrap();
     assert_eq!(
-        container.style.display,
+        container.style.box_.display,
         Display::Grid,
         "should be Grid from @supports"
     );
@@ -256,7 +245,7 @@ fn css_unset_resets_non_inherited() {
     .unwrap();
     // background-color:unset = initial for non-inherited = transparent
     assert_eq!(
-        b.style.background_color.a, 0,
+        b.style.background.background_color.a, 0,
         "background-color:unset should be transparent"
     );
 }
@@ -358,7 +347,7 @@ fn grid_items_within_container_bounds() {
         ),
         1000.0,
     );
-    let grid = find_box(&doc.root, &|b| b.style.display == Display::Grid).unwrap();
+    let grid = find_box(&doc.root, &|b| b.style.box_.display == Display::Grid).unwrap();
     let grid_right = grid.layout.content_rect.x + grid.layout.content_rect.w;
     let grid_left = grid.layout.content_rect.x;
     for id in &["a", "b", "c", "d", "e", "f"] {
@@ -585,7 +574,7 @@ fn grid_empty_no_crash() {
         "<div style='display:grid; grid-template-columns:1fr 1fr; width:400px'></div>",
         500.0,
     );
-    let grid = find_box(&doc.root, &|b| b.style.display == Display::Grid).unwrap();
+    let grid = find_box(&doc.root, &|b| b.style.box_.display == Display::Grid).unwrap();
     assert!(
         grid.layout.content_rect.h >= 0.0,
         "empty grid should have non-negative height"
@@ -630,7 +619,7 @@ fn grid_items_wrap_to_rows() {
         ),
         1000.0,
     );
-    let grid = find_box(&doc.root, &|b| b.style.display == Display::Grid).unwrap();
+    let grid = find_box(&doc.root, &|b| b.style.box_.display == Display::Grid).unwrap();
     let seven = by_id(&doc.root, "seven").unwrap();
     // Item 7 should be on row 3
     assert!(
@@ -1004,7 +993,7 @@ fn grid_container_with_padding() {
         600.0,
     );
     let a = by_id(&doc.root, "a").unwrap();
-    let grid = find_box(&doc.root, &|b| b.style.display == Display::Grid).unwrap();
+    let grid = find_box(&doc.root, &|b| b.style.box_.display == Display::Grid).unwrap();
     // Content area = 500px, each col = 250px
     assert!(
         (a.layout.content_rect.w - 250.0).abs() < 5.0,
@@ -1155,7 +1144,6 @@ fn grid_visibility_hidden_takes_space() {
         ),
         700.0,
     );
-    let a = by_id(&doc.root, "a").unwrap();
     let hidden = by_id(&doc.root, "hidden").unwrap();
     let c = by_id(&doc.root, "c").unwrap();
     // visibility:hidden still takes space
@@ -1414,7 +1402,7 @@ fn grid_single_column_many_rows() {
         400.0,
     );
     let last = by_id(&doc.root, "last").unwrap();
-    let grid = find_box(&doc.root, &|b| b.style.display == Display::Grid).unwrap();
+    let grid = find_box(&doc.root, &|b| b.style.box_.display == Display::Grid).unwrap();
     assert!(
         last.layout.content_rect.y > grid.layout.content_rect.y + 50.0,
         "10th item should be well below grid start"
@@ -1433,7 +1421,7 @@ fn grid_zero_width_container() {
         100.0,
     );
     // Should not crash
-    let grid = find_box(&doc.root, &|b| b.style.display == Display::Grid).unwrap();
+    let grid = find_box(&doc.root, &|b| b.style.box_.display == Display::Grid).unwrap();
     assert!(grid.layout.content_rect.w <= 1.0, "zero width grid");
 }
 

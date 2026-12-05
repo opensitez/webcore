@@ -27,14 +27,6 @@ fn find_box<'a, F: Fn(&WebCore) -> bool>(root: &'a WebCore, pred: &F) -> Option<
     None
 }
 
-fn count_boxes<F: Fn(&WebCore) -> bool>(root: &WebCore, pred: &F) -> usize {
-    let mut n = if pred(root) { 1 } else { 0 };
-    for child in &root.children {
-        n += count_boxes(child, pred);
-    }
-    n
-}
-
 fn style_with(prop: &str, val: &str) -> ComputedStyle {
     let mut style = ComputedStyle::default();
     apply_property(&mut style, prop, val);
@@ -48,13 +40,13 @@ fn style_with(prop: &str, val: &str) -> ComputedStyle {
 #[test]
 fn display_ruby_parsed() {
     let s = style_with("display", "ruby");
-    assert_eq!(s.display, Display::Ruby);
+    assert_eq!(s.box_.display, Display::Ruby);
 }
 
 #[test]
 fn display_ruby_text_parsed() {
     let s = style_with("display", "ruby-text");
-    assert_eq!(s.display, Display::RubyText);
+    assert_eq!(s.box_.display, Display::RubyText);
 }
 
 #[test]
@@ -62,7 +54,7 @@ fn display_ruby_html_tag() {
     let doc = parse("<div><ruby>base<rt>text</rt></ruby></div>");
     let ruby = find_box(&doc.root, &|b: &WebCore| b.tag == "ruby");
     assert!(ruby.is_some());
-    assert_eq!(ruby.unwrap().style.display, Display::Ruby);
+    assert_eq!(ruby.unwrap().style.box_.display, Display::Ruby);
 }
 
 #[test]
@@ -70,7 +62,7 @@ fn display_rt_html_tag() {
     let doc = parse("<div><ruby>base<rt>annotation</rt></ruby></div>");
     let rt = find_box(&doc.root, &|b: &WebCore| b.tag == "rt");
     assert!(rt.is_some());
-    assert_eq!(rt.unwrap().style.display, Display::RubyText);
+    assert_eq!(rt.unwrap().style.box_.display, Display::RubyText);
 }
 
 // ============================================================
@@ -80,7 +72,7 @@ fn display_rt_html_tag() {
 #[test]
 fn display_inline_block_parsed() {
     let s = style_with("display", "inline-block");
-    assert_eq!(s.display, Display::InlineBlock);
+    assert_eq!(s.box_.display, Display::InlineBlock);
 }
 
 #[test]
@@ -168,7 +160,7 @@ fn display_inline_block_multiple_same_line() {
 #[test]
 fn display_contents_parsed() {
     let s = style_with("display", "contents");
-    assert_eq!(s.display, Display::Contents);
+    assert_eq!(s.box_.display, Display::Contents);
 }
 
 // display_contents_children_promoted — SKIPPED: display:contents child promotion
@@ -189,7 +181,7 @@ fn display_contents_parsed() {
 #[test]
 fn display_flow_root_parsed() {
     let s = style_with("display", "flow-root");
-    assert_eq!(s.display, Display::FlowRoot);
+    assert_eq!(s.box_.display, Display::FlowRoot);
 }
 
 #[test]

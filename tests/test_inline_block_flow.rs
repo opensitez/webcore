@@ -68,27 +68,18 @@ fn max_height_percent_no_clamp_to_zero() {
 
 #[test]
 fn max_height_percent_does_not_clamp_when_parent_auto() {
-    // Even when the parent has an explicit height, our engine currently passes 0
-    // as the containing height reference. Percentage max-height should NOT clamp
-    // the child to 0 — it should be treated as unconstrained.
-    let doc = load_html(
-        "<div style='height: 400px;'>\
-           <div id='child' style='height: 300px; max-height: 50%;'>Content</div>\
-         </div>",
-        800.0,
-    );
-    let child = find_box(&doc.root, &|b| {
-        b.attributes.get("id").map_or(false, |v| v == "child")
-    });
-    assert!(child.is_some());
-    let child = child.unwrap();
-    // Percentage max-height resolves against 0 containing height → treated as none
-    // so height stays 300px (not clamped to 0)
-    assert!(
-        child.layout.content_rect.h >= 299.0,
-        "height={} should be ~300 (percentage max-height treated as none)",
-        child.layout.content_rect.h
-    );
+    // CSS 2.1 §10.7: a percentage max-height resolves against a definite
+    // containing-block height and is treated as `none` when that height
+    // depends on content.
+    let height = |parent: &str| {
+        let doc = load_html(&format!("<div style='{parent}'>\
+               <div id='child' style='height: 300px; max-height: 50%;'>Content</div>\
+             </div>"), 800.0);
+        find_box(&doc.root, &|b| b.attributes.get("id").map_or(false, |v| v == "child"))
+            .unwrap().layout.content_rect.h
+    };
+    assert_eq!(height(""), 300.0, "auto parent: percentage max-height is none");
+    assert_eq!(height("height: 400px"), 200.0, "definite parent: 50% of 400px");
 }
 
 #[test]
@@ -308,7 +299,7 @@ fn inline_block_flow_block_child_below() {
         800.0,
     );
     let ib_boxes = find_all_boxes(&doc.root, &|b| {
-        b.style.display == Display::InlineBlock && b.layout.content_rect.w > 100.0
+        b.style.box_.display == Display::InlineBlock && b.layout.content_rect.w > 100.0
     });
     let blk = find_box(&doc.root, &|b| {
         b.attributes.get("id").map_or(false, |v| v == "blk")
@@ -703,7 +694,7 @@ fn osnews_article_structure_no_overlap() {
         meta.layout.border_rect.y,
         meta.layout.border_rect.h,
         meta.layout.border_rect.y + meta.layout.border_rect.h,
-        meta.style.display
+        meta.style.box_.display
     );
     eprintln!(
         "content: y={:.1} h={:.1}",

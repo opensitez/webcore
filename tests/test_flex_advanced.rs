@@ -508,7 +508,7 @@ fn flex_align_items_center() {
     );
     let a = by_id(&d.root, "a").unwrap();
     // Centered vertically: y ≈ (200-50)/2 = 75
-    let container = find(&d.root, &|b| b.style.display == Display::Flex).unwrap();
+    let container = find(&d.root, &|b| b.style.box_.display == Display::Flex).unwrap();
     let expected_y = container.layout.content_rect.y + (200.0 - 50.0) / 2.0;
     assert!(
         (a.layout.content_rect.y - expected_y).abs() < 10.0,
@@ -529,7 +529,7 @@ fn flex_align_items_flex_end() {
         700.0,
     );
     let a = by_id(&d.root, "a").unwrap();
-    let container = find(&d.root, &|b| b.style.display == Display::Flex).unwrap();
+    let container = find(&d.root, &|b| b.style.box_.display == Display::Flex).unwrap();
     let expected_y = container.layout.content_rect.y + 200.0 - 50.0;
     assert!(
         (a.layout.content_rect.y - expected_y).abs() < 10.0,
@@ -575,7 +575,7 @@ fn flex_margin_auto_vertical_center() {
         500.0,
     );
     let a = by_id(&d.root, "a").unwrap();
-    let container = find(&d.root, &|b| b.style.display == Display::Flex).unwrap();
+    let container = find(&d.root, &|b| b.style.box_.display == Display::Flex).unwrap();
     let expected = container.layout.content_rect.y + 75.0;
     assert!(
         (a.layout.content_rect.y - expected).abs() < 10.0,
@@ -825,7 +825,7 @@ fn flex_overflow_hidden_clips() {
 #[test]
 fn flex_empty_container() {
     let d = load_html("<div style='display:flex;width:400px'></div>", 500.0);
-    let f = find(&d.root, &|b| b.style.display == Display::Flex).unwrap();
+    let f = find(&d.root, &|b| b.style.box_.display == Display::Flex).unwrap();
     assert!(f.layout.content_rect.h >= 0.0, "empty flex");
 }
 

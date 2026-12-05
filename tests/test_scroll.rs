@@ -104,8 +104,8 @@ fn overflow_hidden_parsed() {
         400.0,
     );
     let div = find_box(&doc.root, &|b| b.tag == "div").expect("div");
-    assert_eq!(div.style.overflow_x, Overflow::Hidden);
-    assert_eq!(div.style.overflow_y, Overflow::Hidden);
+    assert_eq!(div.style.box_.overflow_x, Overflow::Hidden);
+    assert_eq!(div.style.box_.overflow_y, Overflow::Hidden);
 }
 
 #[test]
@@ -115,8 +115,8 @@ fn overflow_scroll_parsed() {
         400.0,
     );
     let div = find_box(&doc.root, &|b| b.tag == "div").expect("div");
-    assert_eq!(div.style.overflow_x, Overflow::Scroll);
-    assert_eq!(div.style.overflow_y, Overflow::Scroll);
+    assert_eq!(div.style.box_.overflow_x, Overflow::Scroll);
+    assert_eq!(div.style.box_.overflow_y, Overflow::Scroll);
 }
 
 #[test]
@@ -126,8 +126,8 @@ fn overflow_auto_parsed() {
         400.0,
     );
     let div = find_box(&doc.root, &|b| b.tag == "div").expect("div");
-    assert_eq!(div.style.overflow_x, Overflow::Auto);
-    assert_eq!(div.style.overflow_y, Overflow::Auto);
+    assert_eq!(div.style.box_.overflow_x, Overflow::Auto);
+    assert_eq!(div.style.box_.overflow_y, Overflow::Auto);
 }
 
 #[test]
@@ -137,8 +137,8 @@ fn overflow_xy_independent() {
         400.0,
     );
     let div = find_box(&doc.root, &|b| b.tag == "div").expect("div");
-    assert_eq!(div.style.overflow_x, Overflow::Hidden);
-    assert_eq!(div.style.overflow_y, Overflow::Auto);
+    assert_eq!(div.style.box_.overflow_x, Overflow::Hidden);
+    assert_eq!(div.style.box_.overflow_y, Overflow::Auto);
 }
 
 // ── Scroll extent calculation ─────────────────────────────────────────────────

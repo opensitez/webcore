@@ -26,17 +26,6 @@ fn find<'a>(root: &'a WebCore, pred: &dyn Fn(&WebCore) -> bool) -> Option<&'a We
     }
     None
 }
-fn find_all<'a>(root: &'a WebCore, pred: &dyn Fn(&WebCore) -> bool) -> Vec<&'a WebCore> {
-    let mut r = Vec::new();
-    if pred(root) {
-        r.push(root);
-    }
-    for c in &root.children {
-        r.extend(find_all(c, pred));
-    }
-    r
-}
-
 // ╔══════════════════════════════════════════════════════════════╗
 // ║  CSS UNITS: px, em, rem, %, vw, vh, vmin, vmax, pt, cm     ║
 // ╚══════════════════════════════════════════════════════════════╝
@@ -637,9 +626,9 @@ fn before_display_inline_default() {
     let t = by_id(&d.root, "t").unwrap();
     if let Some(bs) = &t.style.before_style {
         assert!(
-            matches!(bs.display, Display::Inline),
+            matches!(bs.box_.display, Display::Inline),
             "::before defaults to inline, got {:?}",
-            bs.display
+            bs.box_.display
         );
     }
 }
@@ -763,7 +752,7 @@ fn before_own_color() {
     );
     let t = by_id(&d.root, "t").unwrap();
     if let Some(bs) = &t.style.before_style {
-        assert_eq!(bs.color.r, 255, "::before has own red color");
+        assert_eq!(bs.text.color.r, 255, "::before has own red color");
     }
 }
 
@@ -796,7 +785,7 @@ fn before_background_color() {
     );
     let t = by_id(&d.root, "t").unwrap();
     if let Some(bs) = &t.style.before_style {
-        assert!(bs.background_color.a > 0, "::before has background");
+        assert!(bs.background.background_color.a > 0, "::before has background");
     }
 }
 
@@ -1367,7 +1356,7 @@ fn calc_in_top_left() {
         ),
         500.0,
     );
-    let parent = find(&d.root, &|b| b.style.position == Position::Relative).unwrap();
+    let parent = find(&d.root, &|b| b.style.box_.position == Position::Relative).unwrap();
     let t = by_id(&d.root, "t").unwrap();
     // top: 150-25=125, left: 200-50=150
     let ey = parent.layout.padding_rect.y + 125.0;
@@ -1822,7 +1811,6 @@ fn after_on_a_link() {
         800.0,
     );
     let t = by_id(&d.root, "t").unwrap();
-    let has = !t.style.after_content.is_empty() || t.children.iter().any(|c| c.tag == "::after");
     // attr selector may not match, but shouldn't crash
     assert!(t.layout.content_rect.w >= 0.0, "no crash");
 }
@@ -2097,7 +2085,7 @@ fn before_higher_specificity_wins() {
     let t = by_id(&d.root, "t").unwrap();
     // Higher specificity should win
     if let Some(bs) = &t.style.before_style {
-        assert_eq!(bs.color.r, 255, "higher specificity ::before color red");
+        assert_eq!(bs.text.color.r, 255, "higher specificity ::before color red");
     }
     let bc = if !t.style.before_content.is_empty() {
         t.style.before_content.clone()
@@ -2151,7 +2139,6 @@ fn before_not_on_img() {
     let t = by_id(&d.root, "t").unwrap();
     // Void elements (img, input, br, hr) should NOT generate ::before/::after
     // The spec says replaced elements don't have ::before/::after
-    let has = !t.style.before_content.is_empty() || t.children.iter().any(|c| c.tag == "::before");
     // This is spec behavior — many engines differ. At minimum, shouldn't crash.
     assert!(t.layout.content_rect.w >= 0.0, "no crash on img::before");
 }
@@ -2237,7 +2224,7 @@ fn marker_pseudo_color() {
     );
     let t = by_id(&d.root, "t").unwrap();
     if let Some(ms) = &t.style.marker_style {
-        assert_eq!(ms.color.r, 255, "::marker color red");
+        assert_eq!(ms.text.color.r, 255, "::marker color red");
     }
 }
 
@@ -2352,8 +2339,8 @@ fn before_color_from_var() {
     );
     let t = by_id(&d.root, "t").unwrap();
     if let Some(bs) = &t.style.before_style {
-        assert_eq!(bs.color.r, 0xff, "::before color from var r={}", bs.color.r);
-        assert_eq!(bs.color.g, 0x66, "::before color from var g={}", bs.color.g);
+        assert_eq!(bs.text.color.r, 0xff, "::before color from var r={}", bs.text.color.r);
+        assert_eq!(bs.text.color.g, 0x66, "::before color from var g={}", bs.text.color.g);
     }
 }
 

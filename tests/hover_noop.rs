@@ -35,7 +35,7 @@ fn unchanged_hover_never_suppresses_content_or_stylesheet_changes() {
     let generation = frame.doc.layout_generation;
     assert!(frame.update_frame());
     assert!(frame.doc.layout_generation > generation);
-    assert_eq!(frame.doc.get_node(b).unwrap().style.color, Color::rgb(0, 0, 255));
+    assert_eq!(frame.doc.get_node(b).unwrap().style.text.color, Color::rgb(0, 0, 255));
     frame.set_text_content(b, "Changed content");
     frame.doc.hover_changed = true;
     let generation = frame.doc.layout_generation;
@@ -70,7 +70,7 @@ fn academy_relative_color_hover_tints_instead_of_blanking_card() {
         doc.process_mouse_event(webcore::dom::HtmlEventType::MouseMove,
             if hovered { (8.0, 8.0) } else { (150.0, 110.0) }, 0);
         renderer.layout_engine().layout(&mut doc, 160.0);
-        assert_eq!(doc.get_node(overlay).unwrap().style.background_color,
+        assert_eq!(doc.get_node(overlay).unwrap().style.background.background_color,
             Color::rgba(11, 11, 11, 19));
         renderer.render(&mut doc, &mut pixels, 1.0);
         let pixel = pixels.pixel(8, 8).unwrap();

@@ -71,7 +71,7 @@ fn completed_cascade_does_not_apply_styles_twice_or_take_hover_noop() {
     assert!(Arc::ptr_eq(&style, &doc.get_node(leaf).unwrap().style));
     assert!(doc.layout_generation > generation);
     assert_eq!(doc.prev_hovered_box, leaf);
-    assert_eq!(doc.get_node(leaf).unwrap().style.background_color, webcore::Color::rgb(0, 0, 255));
+    assert_eq!(doc.get_node(leaf).unwrap().style.background.background_color, webcore::Color::rgb(0, 0, 255));
     let generation = doc.layout_generation;
     engine.layout(&mut doc, 320.0);
     assert!(Arc::ptr_eq(&style, &doc.get_node(leaf).unwrap().style));

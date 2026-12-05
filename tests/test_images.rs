@@ -26,7 +26,7 @@ fn img_element_parsed() {
     let doc = parse_html("<img src=\"test.png\" width=\"100\" height=\"50\">");
     let b = find_box(&doc.root, &|b| b.tag == "img");
     assert!(b.is_some());
-    assert_eq!(b.unwrap().style.display, Display::Inline);
+    assert_eq!(b.unwrap().style.box_.display, Display::Inline);
 }
 
 #[test]
@@ -59,35 +59,35 @@ fn img_is_void() {
 fn object_fit_contain() {
     let mut style = ComputedStyle::default();
     apply_property(&mut style, "object-fit", "contain");
-    assert_eq!(style.object_fit, ObjectFit::Contain);
+    assert_eq!(style.box_.object_fit, ObjectFit::Contain);
 }
 
 #[test]
 fn object_fit_cover() {
     let mut style = ComputedStyle::default();
     apply_property(&mut style, "object-fit", "cover");
-    assert_eq!(style.object_fit, ObjectFit::Cover);
+    assert_eq!(style.box_.object_fit, ObjectFit::Cover);
 }
 
 #[test]
 fn object_fit_none() {
     let mut style = ComputedStyle::default();
     apply_property(&mut style, "object-fit", "none");
-    assert_eq!(style.object_fit, ObjectFit::None);
+    assert_eq!(style.box_.object_fit, ObjectFit::None);
 }
 
 #[test]
 fn object_fit_scale_down() {
     let mut style = ComputedStyle::default();
     apply_property(&mut style, "object-fit", "scale-down");
-    assert_eq!(style.object_fit, ObjectFit::ScaleDown);
+    assert_eq!(style.box_.object_fit, ObjectFit::ScaleDown);
 }
 
 #[test]
 fn object_fit_fill() {
     let mut style = ComputedStyle::default();
     apply_property(&mut style, "object-fit", "fill");
-    assert_eq!(style.object_fit, ObjectFit::Fill);
+    assert_eq!(style.box_.object_fit, ObjectFit::Fill);
 }
 
 // ============================================================
@@ -98,8 +98,8 @@ fn object_fit_fill() {
 fn img_with_inline_style() {
     let doc = parse_html("<img src=\"test.png\" style=\"width: 300px; height: 150px;\">");
     let b = find_box(&doc.root, &|b| b.tag == "img").unwrap();
-    assert_eq!(b.style.width, webcore::types::CssLength::Px(300.0));
-    assert_eq!(b.style.height, webcore::types::CssLength::Px(150.0));
+    assert_eq!(b.style.box_.width, webcore::types::CssLength::Px(300.0));
+    assert_eq!(b.style.box_.height, webcore::types::CssLength::Px(150.0));
 }
 
 #[test]
@@ -139,8 +139,8 @@ fn img_explicit_layout_dimensions() {
     );
     let b = find_box(&doc.root, &|b| b.tag == "img").unwrap();
     // Style must retain the specified values
-    assert_eq!(b.style.width, webcore::types::CssLength::Px(200.0));
-    assert_eq!(b.style.height, webcore::types::CssLength::Px(100.0));
+    assert_eq!(b.style.box_.width, webcore::types::CssLength::Px(200.0));
+    assert_eq!(b.style.box_.height, webcore::types::CssLength::Px(100.0));
 }
 
 #[test]

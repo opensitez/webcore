@@ -27,17 +27,6 @@ fn find<'a>(root: &'a WebCore, pred: &dyn Fn(&WebCore) -> bool) -> Option<&'a We
     }
     None
 }
-fn find_all<'a>(root: &'a WebCore, pred: &dyn Fn(&WebCore) -> bool) -> Vec<&'a WebCore> {
-    let mut r = Vec::new();
-    if pred(root) {
-        r.push(root);
-    }
-    for c in &root.children {
-        r.extend(find_all(c, pred));
-    }
-    r
-}
-
 // ╔══════════════════════════════════════════════════════════════╗
 // ║  INLINE-BLOCK                                               ║
 // ╚══════════════════════════════════════════════════════════════╝
@@ -405,7 +394,7 @@ fn list_item_has_marker() {
         500.0,
     );
     let li = by_id(&d.root, "li").unwrap();
-    assert_eq!(li.style.display, Display::ListItem);
+    assert_eq!(li.style.box_.display, Display::ListItem);
     assert!(li.layout.content_rect.h > 10.0, "list item has height");
 }
 
@@ -424,7 +413,8 @@ fn list_item_display_inline_overrides() {
     );
     let a = by_id(&d.root, "a").unwrap();
     let b = by_id(&d.root, "b").unwrap();
-    assert_eq!(a.style.display, Display::Inline, "CSS overrides to inline");
+    assert_eq!(a.style.box_.display, Display::Inline, "CSS overrides to inline");
+    assert_eq!(b.style.box_.display, Display::Inline, "every item is overridden");
 }
 
 // ╔══════════════════════════════════════════════════════════════╗
@@ -695,6 +685,13 @@ fn avatar_name_inline_block() {
     assert!(
         (avatar.layout.content_rect.h - 40.0).abs() < 5.0,
         "avatar h=40"
+    );
+    let avatar_right = avatar.layout.border_rect.x + avatar.layout.border_rect.w;
+    assert!(
+        name.layout.border_rect.x >= avatar_right + 9.0,
+        "name ({:.1}) follows the avatar ({:.1}) and its 10px margin",
+        name.layout.border_rect.x,
+        avatar_right
     );
 }
 

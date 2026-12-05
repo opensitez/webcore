@@ -254,7 +254,7 @@ fn text_wraps_around_left_float() {
         400.0,
     );
     let f = by_id(&d.root, "f").unwrap();
-    let container = find_all(&d.root, &|b| b.style.width == CssLength::Px(300.0));
+    let container = find_all(&d.root, &|b| b.style.box_.width == CssLength::Px(300.0));
     assert!(!container.is_empty());
     // Container should have lines, first line starts after float
     assert!(!container[0].layout.line_cache.is_empty(), "has text lines");
@@ -278,7 +278,7 @@ fn text_wraps_around_right_float() {
         ),
         400.0,
     );
-    let container = find_all(&d.root, &|b| b.style.width == CssLength::Px(300.0));
+    let container = find_all(&d.root, &|b| b.style.box_.width == CssLength::Px(300.0));
     assert!(!container.is_empty());
     assert!(!container[0].layout.line_cache.is_empty(), "has text lines");
     let first_line = &container[0].layout.line_cache[0];
@@ -301,7 +301,7 @@ fn text_expands_after_float_ends() {
         ),
         500.0,
     );
-    let container = find_all(&d.root, &|b| b.style.width == CssLength::Px(400.0));
+    let container = find_all(&d.root, &|b| b.style.box_.width == CssLength::Px(400.0));
     assert!(!container.is_empty());
     let lines = &container[0].layout.line_cache;
     assert!(lines.len() >= 3, "should have at least 3 lines");
@@ -465,7 +465,7 @@ fn absolute_ignores_float() {
     );
     let abs = by_id(&d.root, "abs").unwrap();
     // position:absolute overrides float
-    assert_eq!(abs.style.position, Position::Absolute);
+    assert_eq!(abs.style.box_.position, Position::Absolute);
 }
 
 // ╔══════════════════════════════════════════════════════════════╗
@@ -767,7 +767,7 @@ fn float_display_none_ignored() {
         ),
         500.0,
     );
-    let container = find_all(&d.root, &|b| b.style.width == CssLength::Px(400.0));
+    let container = find_all(&d.root, &|b| b.style.box_.width == CssLength::Px(400.0));
     assert!(!container.is_empty());
     if !container[0].layout.line_cache.is_empty() {
         let line = &container[0].layout.line_cache[0];
@@ -856,7 +856,7 @@ fn white_space_pre_preserves_newlines() {
         500.0,
     );
     let t = by_id(&d.root, "t").unwrap();
-    assert_eq!(t.style.white_space, WhiteSpace::Pre);
+    assert_eq!(t.style.text.white_space, WhiteSpace::Pre);
     let text_nodes = find_all(t, &|child| child.is_text_node());
     assert_eq!(
         text_nodes
@@ -868,7 +868,7 @@ fn white_space_pre_preserves_newlines() {
     assert!(
         text_nodes
             .iter()
-            .all(|child| child.style.white_space == WhiteSpace::Pre)
+            .all(|child| child.style.text.white_space == WhiteSpace::Pre)
     );
     assert!(
         t.layout.line_cache.len() >= 3,
@@ -884,7 +884,7 @@ fn text_overflow_ellipsis_parsed() {
         200.0,
     );
     let t = by_id(&d.root, "t").unwrap();
-    assert_eq!(t.style.text_overflow, TextOverflow::Ellipsis);
+    assert_eq!(t.style.box_.text_overflow, TextOverflow::Ellipsis);
 }
 
 #[test]

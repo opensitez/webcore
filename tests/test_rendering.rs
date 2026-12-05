@@ -11,7 +11,7 @@
 //   - Overflow tests: verify box dimensions after layout.
 use tiny_skia::Pixmap;
 use webcore::types::*;
-use webcore::{Renderer, load_html, parse_html};
+use webcore::{Renderer, load_html};
 
 #[test]
 fn nested_transformed_scroller_retains_visible_text_after_snap() {
@@ -74,14 +74,14 @@ fn hidden_box_layout_no_panic() {
         800.0,
     );
     // Hidden box exists in tree
-    let hidden = find_box(&doc.root, &|b| b.tag == "div" && !b.style.visibility);
+    let hidden = find_box(&doc.root, &|b| b.tag == "div" && !b.style.text.visibility);
     assert!(
         hidden.is_some(),
         "visibility:hidden div should exist in tree"
     );
     // Visible box also exists
     let visible = find_box(&doc.root, &|b| {
-        b.tag == "div" && b.style.visibility && b.layout.content_rect.h > 0.0
+        b.tag == "div" && b.style.text.visibility && b.layout.content_rect.h > 0.0
     });
     assert!(
         visible.is_some(),
@@ -98,7 +98,7 @@ fn display_none_box_skipped_in_layout() {
     );
     // display:none box should have zero dimensions or be excluded from layout
     let none_box = find_box(&doc.root, &|b| {
-        b.tag == "div" && b.style.display == Display::None
+        b.tag == "div" && b.style.box_.display == Display::None
     });
     assert!(
         none_box.is_some(),
@@ -106,7 +106,7 @@ fn display_none_box_skipped_in_layout() {
     );
     // Visible div should have positive height
     let visible = find_box(&doc.root, &|b| {
-        b.tag == "div" && b.style.display != Display::None && b.layout.content_rect.h > 0.0
+        b.tag == "div" && b.style.box_.display != Display::None && b.layout.content_rect.h > 0.0
     });
     assert!(visible.is_some(), "visible div should have positive height");
 }
@@ -124,7 +124,7 @@ fn overflow_hidden_layout() {
         800.0,
     );
     let box_ = find_box(&doc.root, &|b| {
-        b.style.overflow_x == Overflow::Hidden && b.tag == "div"
+        b.style.box_.overflow_x == Overflow::Hidden && b.tag == "div"
     });
     assert!(box_.is_some(), "overflow:hidden div not found");
     // Width should be close to 200px
@@ -144,7 +144,7 @@ fn overflow_scroll_layout() {
          </div>",
         800.0,
     );
-    let box_ = find_box(&doc.root, &|b| b.style.overflow_x == Overflow::Scroll);
+    let box_ = find_box(&doc.root, &|b| b.style.box_.overflow_x == Overflow::Scroll);
     assert!(box_.is_some(), "overflow:scroll div not found");
 }
 
@@ -163,8 +163,8 @@ fn border_render_smoke() {
     });
     assert!(b.is_some());
     let b = b.unwrap();
-    assert_eq!(b.style.border_top_style, BorderStyle::Solid);
-    assert_eq!(b.style.border_top_width, CssLength::Px(2.0));
+    assert_eq!(b.style.border.border_top_style, BorderStyle::Solid);
+    assert_eq!(b.style.border.border_top_width, CssLength::Px(2.0));
 }
 
 #[test]
@@ -177,7 +177,7 @@ fn dashed_border_smoke() {
         b.tag == "div" && b.layout.content_rect.w > 0.0
     });
     assert!(b.is_some());
-    assert_eq!(b.unwrap().style.border_top_style, BorderStyle::Dashed);
+    assert_eq!(b.unwrap().style.border.border_top_style, BorderStyle::Dashed);
 }
 
 #[test]
@@ -190,7 +190,7 @@ fn dotted_border_smoke() {
         b.tag == "div" && b.layout.content_rect.w > 0.0
     });
     assert!(b.is_some());
-    assert_eq!(b.unwrap().style.border_top_style, BorderStyle::Dotted);
+    assert_eq!(b.unwrap().style.border.border_top_style, BorderStyle::Dotted);
 }
 
 #[test]
@@ -206,7 +206,7 @@ fn rounded_border_smoke() {
     assert!(b.is_some());
     let b = b.unwrap();
     // border-radius should be parsed
-    let radius_px = b.style.border_radius.resolve(16.0, 200.0, 16.0);
+    let radius_px = b.style.border.border_radius.resolve(16.0, 200.0, 16.0);
     assert!(radius_px > 0.0, "border-radius should be > 0");
 }
 
@@ -224,7 +224,7 @@ fn box_shadow_render_smoke() {
     assert!(b.is_some());
     // box-shadow should be parsed
     assert!(
-        !b.unwrap().style.box_shadow.is_empty(),
+        !b.unwrap().style.effects.box_shadow.is_empty(),
         "box-shadow should be parsed"
     );
 }
@@ -245,7 +245,7 @@ fn linear_gradient_render_smoke() {
     });
     assert!(b.is_some());
     assert_eq!(
-        b.unwrap().style.gradient_type,
+        b.unwrap().style.background.gradient_type,
         GradientType::Linear,
         "gradient_type should be Linear"
     );
@@ -266,7 +266,7 @@ fn opacity_render_smoke() {
         b.tag == "div" && b.layout.content_rect.w > 0.0
     });
     assert!(b.is_some());
-    let opacity = b.unwrap().style.opacity;
+    let opacity = b.unwrap().style.effects.opacity;
     assert!(
         (opacity - 0.5).abs() < 0.01,
         "opacity should be ~0.5, got {}",
@@ -282,7 +282,7 @@ fn zero_opacity_render_smoke() {
     );
     let b = find_box(&doc.root, &|b| b.tag == "div");
     assert!(b.is_some());
-    assert_eq!(b.unwrap().style.opacity, 0.0, "opacity should be 0.0");
+    assert_eq!(b.unwrap().style.effects.opacity, 0.0, "opacity should be 0.0");
 }
 
 // ============================================================
@@ -299,7 +299,7 @@ fn background_color_render_smoke() {
         b.tag == "div" && b.layout.content_rect.w > 0.0
     });
     assert!(b.is_some());
-    let bg = b.unwrap().style.background_color;
+    let bg = b.unwrap().style.background.background_color;
     assert_eq!(bg.r, 0x33);
     assert_eq!(bg.g, 0x66);
     assert_eq!(bg.b, 0x99);
@@ -339,8 +339,8 @@ fn outline_render_smoke() {
     assert!(b.is_some());
     let b = b.unwrap();
     // Outline should be parsed
-    assert!(b.style.outline_width.resolve(ComputedStyle::INITIAL_FONT_SIZE_PX, 0.0, ComputedStyle::INITIAL_FONT_SIZE_PX) > 0.0, "outline_width should be > 0");
-    assert_eq!(b.style.outline_style, BorderStyle::Solid);
+    assert!(b.style.border.outline_width.resolve(ComputedStyle::INITIAL_FONT_SIZE_PX, 0.0, ComputedStyle::INITIAL_FONT_SIZE_PX) > 0.0, "outline_width should be > 0");
+    assert_eq!(b.style.border.outline_style, BorderStyle::Solid);
     // Outline does NOT affect content_rect width (unlike border)
     let w = b.layout.content_rect.w;
     assert!(
@@ -386,11 +386,11 @@ fn positioned_with_borders_smoke() {
         800.0,
     );
     let outer = find_box(&doc.root, &|b| {
-        b.tag == "div" && b.style.position == Position::Relative
+        b.tag == "div" && b.style.box_.position == Position::Relative
     });
     assert!(outer.is_some(), "relative-positioned div must exist");
     let abs_box = find_box(&doc.root, &|b| {
-        b.tag == "div" && b.style.position == Position::Absolute
+        b.tag == "div" && b.style.box_.position == Position::Absolute
     });
     assert!(abs_box.is_some(), "absolute-positioned div must exist");
 }
@@ -505,7 +505,7 @@ fn gradient_background_covers_element_at_scale_2() {
     // At scale 2 the physical size is 400×200; physical pixel (100,50) is the center.
     // That should NOT be pure white (which would indicate the gradient was drawn
     // at the wrong (unscaled) position).
-    let (r2, g2, b2, _) = pixel_at(&pixmap, 50, 25, 2.0);
+    let (r2, _, b2, _) = pixel_at(&pixmap, 50, 25, 2.0);
     assert!(
         r2 > 0 || b2 > 0,
         "gradient at scale 2 should not be white at logical center"

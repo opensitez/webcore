@@ -41,7 +41,7 @@ fn unordered_list_structure() {
     let doc = parse_html("<ul><li>A</li><li>B</li><li>C</li></ul>");
     let ul = find_box(&doc.root, &|b| b.tag == "ul");
     assert!(ul.is_some());
-    assert_eq!(ul.unwrap().style.display, Display::Block);
+    assert_eq!(ul.unwrap().style.box_.display, Display::Block);
 }
 
 #[test]
@@ -56,7 +56,7 @@ fn li_display_list_item() {
     let doc = parse_html("<ul><li>Item</li></ul>");
     let li = find_box(&doc.root, &|b| b.tag == "li");
     assert!(li.is_some());
-    assert_eq!(li.unwrap().style.display, Display::ListItem);
+    assert_eq!(li.unwrap().style.box_.display, Display::ListItem);
 }
 
 #[test]
@@ -75,14 +75,14 @@ fn default_disc_style() {
     let doc = parse_html("<ul><li>Item</li></ul>");
     let li = find_box(&doc.root, &|b| b.tag == "li");
     assert!(li.is_some());
-    assert_eq!(li.unwrap().style.list_style_type, ListStyleType::Disc);
+    assert_eq!(li.unwrap().style.text.list_style_type, ListStyleType::Disc);
 }
 
 #[test]
 fn ordered_list_decimal() {
     let doc = parse_html("<ol><li>First</li><li>Second</li></ol>");
     let li = find_box(&doc.root, &|b| {
-        b.tag == "li" && b.style.list_style_type == ListStyleType::Decimal
+        b.tag == "li" && b.style.text.list_style_type == ListStyleType::Decimal
     });
     assert!(li.is_some());
 }
@@ -91,14 +91,14 @@ fn ordered_list_decimal() {
 fn custom_list_style_square() {
     let mut style = ComputedStyle::default();
     apply_property(&mut style, "list-style-type", "square");
-    assert_eq!(style.list_style_type, ListStyleType::Square);
+    assert_eq!(style.text.list_style_type, ListStyleType::Square);
 }
 
 #[test]
 fn custom_list_style_none() {
     let mut style = ComputedStyle::default();
     apply_property(&mut style, "list-style-type", "none");
-    assert_eq!(style.list_style_type, ListStyleType::None);
+    assert_eq!(style.text.list_style_type, ListStyleType::None);
 }
 
 // ============================================================
@@ -127,7 +127,7 @@ fn definition_list() {
     let doc = parse_html("<dl><dt>Term</dt><dd>Definition</dd></dl>");
     let dl = find_box(&doc.root, &|b| b.tag == "dl");
     assert!(dl.is_some());
-    assert_eq!(dl.unwrap().style.display, Display::Block);
+    assert_eq!(dl.unwrap().style.box_.display, Display::Block);
 }
 
 #[test]
@@ -170,7 +170,7 @@ fn ordered_list_index() {
     let doc = parse_html("<ol><li>A</li><li>B</li><li>C</li></ol>");
     let mut items = Vec::new();
     walk_boxes(&doc.root, &mut items, &|b| {
-        b.tag == "li" && b.style.list_style_type == ListStyleType::Decimal
+        b.tag == "li" && b.style.text.list_style_type == ListStyleType::Decimal
     });
     assert!(items.len() >= 2);
     // Second item should have a higher index than first

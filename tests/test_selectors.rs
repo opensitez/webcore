@@ -54,8 +54,8 @@ fn deferred_relational_terms_apply_in_the_production_cascade() {
         </style><main class=owner><span class=outside></span><p class=before></p>\
         <section id=anchor><span class=inside>Inside</span></section></main>", 400.0);
     let anchor = doc.get_node(doc.get_element_by_id("anchor").unwrap()).unwrap();
-    assert_eq!(anchor.style.color, webcore::types::Color::rgb(0, 128, 0));
-    assert_eq!(anchor.style.background_color, webcore::types::Color::rgb(0, 0, 255));
+    assert_eq!(anchor.style.text.color, webcore::types::Color::rgb(0, 128, 0));
+    assert_eq!(anchor.style.background.background_color, webcore::types::Color::rgb(0, 0, 255));
 }
 
 #[test]
@@ -80,7 +80,7 @@ fn filtered_nth_uses_shared_attribute_structural_and_complex_matching() {
     let doc = webcore::load_html("<style>span:nth-child(2 of [data-on]){color:green}p:nth-child(2 of :nth-last-child(odd)){color:green}</style><section><p data-on></p><span id=two data-on>Second</span><p id=excluded>Third</p><label data-on></label><p data-on></p></section>", 400.0);
     for id in ["two", "excluded"] {
         let node = doc.get_element_by_id(id).unwrap();
-        assert_eq!(doc.get_node(node).unwrap().style.color, webcore::types::Color::rgb(0, 128, 0), "{id}");
+        assert_eq!(doc.get_node(node).unwrap().style.text.color, webcore::types::Color::rgb(0, 128, 0), "{id}");
     }
 }
 
@@ -99,7 +99,7 @@ fn filtered_nth_keeps_live_control_state_and_ancestor_positions() {
     let doc = webcore::load_html(html, 400.0);
     let target = doc.get_element_by_id("target").unwrap();
     assert_eq!(doc.query_selector_all("section:nth-child(2 of [data-row]) > span"), vec![target]);
-    assert_eq!(doc.get_node(target).unwrap().style.color, webcore::types::Color::rgb(0, 128, 0));
+    assert_eq!(doc.get_node(target).unwrap().style.text.color, webcore::types::Color::rgb(0, 128, 0));
 }
 
 #[test]
@@ -152,7 +152,7 @@ fn has_sibling_chains_preserve_anchor_and_real_positions() {
         }
     }
     let doc = webcore::load_html("<style>#anchor:has(+ .next + .after){color:green}#anchor:has(+ em){color:red}</style><section><p id=anchor>Anchor</p><div class=next><em>Nested</em></div><p class=after>After</p></section>", 400.0);
-    assert_eq!(doc.get_node(doc.get_element_by_id("anchor").unwrap()).unwrap().style.color,
+    assert_eq!(doc.get_node(doc.get_element_by_id("anchor").unwrap()).unwrap().style.text.color,
         webcore::types::Color::rgb(0, 128, 0));
 }
 
@@ -169,7 +169,7 @@ fn ancestor_has_preserves_following_sibling_nodes() {
         assert!(doc.query_selector_all(".card:has(+ .last) em").is_empty());
     }
     let doc = webcore::load_html("<style>.card:has(+ .card) > em{color:green}</style><main><section class=card><em id=target>Target</em></section><section class=card></section></main>", 400.0);
-    assert_eq!(doc.get_node(doc.get_element_by_id("target").unwrap()).unwrap().style.color,
+    assert_eq!(doc.get_node(doc.get_element_by_id("target").unwrap()).unwrap().style.text.color,
         webcore::types::Color::rgb(0, 128, 0));
 }
 
@@ -212,8 +212,8 @@ fn ancestor_has_forward_dependency_keeps_wrapped_and_descendant_matches() {
     }
     let doc = webcore::load_html(html, 400.0);
     let target = doc.get_node(doc.get_element_by_id("target").unwrap()).unwrap();
-    assert_eq!(target.style.color, webcore::types::Color::rgb(0, 128, 0));
-    assert_eq!(target.style.background_color, webcore::types::Color::rgb(0, 0, 255));
+    assert_eq!(target.style.text.color, webcore::types::Color::rgb(0, 128, 0));
+    assert_eq!(target.style.background.background_color, webcore::types::Color::rgb(0, 0, 255));
 }
 
 #[test]
@@ -249,7 +249,7 @@ fn ancestor_has_forward_dependency_keeps_independent_cascade_matches() {
             } else {
                 webcore::types::Color::rgb(255, 0, 0)
             };
-            assert_eq!(target.style.color, expected, "{selector}");
+            assert_eq!(target.style.text.color, expected, "{selector}");
         }
     }
 }
@@ -261,7 +261,7 @@ fn container_rules_use_element_only_filtered_sibling_positions() {
         let node = doc.get_element_by_id(id).unwrap();
         let parent = doc.get_node(doc.parent_node(node)).unwrap();
         assert!(doc.stylesheet.has_sibling_sensitive_rules);
-        assert_eq!(doc.get_node(node).unwrap().style.color, webcore::types::Color::rgb(0, 128, 0), "{id}: siblings {:?}",
+        assert_eq!(doc.get_node(node).unwrap().style.text.color, webcore::types::Color::rgb(0, 128, 0), "{id}: siblings {:?}",
             parent.children.iter().map(|child| (&child.tag, child.node_id)).collect::<Vec<_>>());
     }
 }
@@ -290,7 +290,7 @@ fn filtered_nth_compiles_real_selector_lists_once() {
     }
     let doc = webcore::load_html("<style>span:nth-child(2 of .pick,label){color:green}</style><section><p class=pick></p><span id=two class=pick>Second</span><label></label></section>", 400.0);
     let node = doc.get_element_by_id("two").unwrap();
-    assert_eq!(doc.get_node(node).unwrap().style.color, webcore::types::Color::rgb(0, 128, 0));
+    assert_eq!(doc.get_node(node).unwrap().style.text.color, webcore::types::Color::rgb(0, 128, 0));
     let hovered = parse_selector("p:nth-child(1 of :hover,.pick)");
     assert!(hovered.has_hover);
     assert!(!hovered.is_simple);
@@ -316,7 +316,7 @@ fn selector_lists_preserve_escaped_commas_and_string_brackets() {
     let doc = webcore::load_html(r#"<style>.a\,b, [data-label="]"], .plain { color: green; }</style><section><p id=comma class='a,b'></p><p id=bracket data-label=']'></p><p id=plain class=plain></p></section>"#, 400.0);
     for id in ["comma", "bracket", "plain"] {
         let node = doc.get_element_by_id(id).unwrap();
-        assert_eq!(doc.get_node(node).unwrap().style.color, webcore::types::Color::rgb(0, 128, 0), "{id}");
+        assert_eq!(doc.get_node(node).unwrap().style.text.color, webcore::types::Color::rgb(0, 128, 0), "{id}");
     }
 }
 
@@ -344,7 +344,7 @@ fn filtered_nth_specificity_controls_the_real_cascade() {
     ] {
         let doc = webcore::load_html(&format!("<style>p:nth-child(1 of {filter}){{color:green}}.pick.pick{{color:red}}</style><section><p id=target class=pick>Target</p></section>"), 400.0);
         let id = doc.get_element_by_id("target").unwrap();
-        assert_eq!(doc.get_node(id).unwrap().style.color, expected, "{filter}");
+        assert_eq!(doc.get_node(id).unwrap().style.text.color, expected, "{filter}");
     }
 }
 
@@ -404,7 +404,7 @@ fn compiled_nth_variants_keep_positions_and_cssom_roundtrips() {
     let doc = webcore::load_html("<style>p:nth-last-of-type(2) + label { color: green; } p:nth-last-of-type(1) + span { color: green; }</style><section><p></p><p></p><label id=label></label><p></p><span id=last></span></section>", 400.0);
     for id in ["label", "last"] {
         let node = doc.get_element_by_id(id).unwrap();
-        assert_eq!(doc.get_node(node).unwrap().style.color, webcore::types::Color::rgb(0, 128, 0), "{id}");
+        assert_eq!(doc.get_node(node).unwrap().style.text.color, webcore::types::Color::rgb(0, 128, 0), "{id}");
     }
 }
 
@@ -465,6 +465,7 @@ fn ancestor_info(
 ) -> webcore::css::AncestorInfo {
     webcore::css::AncestorInfo {
         tag: b.tag.clone(),
+        namespaces: b.namespaces.clone(),
         attributes: b.attributes.clone().into(),
         child_index,
         sibling_count,
@@ -474,6 +475,8 @@ fn ancestor_info(
         auto_direction: None,
         siblings: Default::default(),
         prev_siblings: Vec::new().into(),
+        shadow_host: false,
+        focus_host: false,
     }
 }
 
@@ -592,7 +595,7 @@ fn adjacent_sibling_then_child_first_child_applies() {
         b.attributes.get("id").is_some_and(|id| id == "hero")
     })
     .expect("hero section");
-    assert_eq!(hero.style.padding_top, CssLength::Px(120.0));
+    assert_eq!(hero.style.spacing.padding_top, CssLength::Px(120.0));
 }
 
 #[test]
@@ -1311,12 +1314,12 @@ fn child_combinator_class_applies_to_direct_child() {
     let direct = find_by_id(&doc.root, "direct").expect("direct child");
     let indirect = find_by_id(&doc.root, "indirect").expect("indirect child");
     assert_eq!(
-        direct.style.color,
+        direct.style.text.color,
         Color::rgb(255, 0, 0),
         "direct child should be red"
     );
     assert_ne!(
-        indirect.style.color,
+        indirect.style.text.color,
         Color::rgb(255, 0, 0),
         "grandchild should NOT be red"
     );
@@ -1338,7 +1341,7 @@ fn child_combinator_wrong_parent_not_matched() {
     );
     let s = find_by_id(&doc.root, "s").expect("span");
     assert_ne!(
-        s.style.color,
+        s.style.text.color,
         Color::rgb(0, 0, 255),
         "wrong parent class should not apply child rule"
     );
@@ -1362,7 +1365,7 @@ fn child_combinator_not_grandchild() {
     );
     let t = find_by_id(&doc.root, "t").expect("target");
     assert_ne!(
-        t.style.color,
+        t.style.text.color,
         Color::rgb(0, 128, 0),
         "grandchild should not match .outer > .target"
     );
@@ -1388,12 +1391,12 @@ fn child_combinator_compound_parent_class() {
     let yes = find_by_id(&doc.root, "yes").expect("yes span");
     let no = find_by_id(&doc.root, "no").expect("no span");
     assert_eq!(
-        yes.style.font_weight,
+        yes.style.font.font_weight,
         FontWeight::Bold,
         ".wrap.mod > .item should be bold"
     );
     assert_ne!(
-        no.style.font_weight,
+        no.style.font.font_weight,
         FontWeight::Bold,
         ".wrap (without .mod) > .item should not be bold"
     );
@@ -1417,17 +1420,17 @@ fn child_combinator_multi_selector_rule() {
     let cd = find_by_id(&doc.root, "cd").expect("cd");
     let ad = find_by_id(&doc.root, "ad").expect("ad");
     assert_eq!(
-        ab.style.color,
+        ab.style.text.color,
         Color::rgb(0, 0, 255),
         ".a > .b should be blue"
     );
     assert_eq!(
-        cd.style.color,
+        cd.style.text.color,
         Color::rgb(0, 0, 255),
         ".c > .d should be blue"
     );
     assert_ne!(
-        ad.style.color,
+        ad.style.text.color,
         Color::rgb(0, 0, 255),
         ".a > .d should NOT be blue"
     );
@@ -1455,12 +1458,12 @@ fn child_combinator_chained() {
     let direct = find_by_id(&doc.root, "direct").expect("direct li");
     let no_div = find_by_id(&doc.root, "no-div").expect("no-div li");
     assert_eq!(
-        direct.style.color,
+        direct.style.text.color,
         Color::rgb(255, 0, 0),
         "div > ul > li should be red"
     );
     assert_ne!(
-        no_div.style.color,
+        no_div.style.text.color,
         Color::rgb(255, 0, 0),
         "ul > li without div should not be red"
     );
@@ -1486,12 +1489,12 @@ fn child_combinator_tag_parent_class_child() {
     let yes = find_by_id(&doc.root, "yes").expect("yes");
     let no = find_by_id(&doc.root, "no").expect("no");
     assert_eq!(
-        yes.style.color,
+        yes.style.text.color,
         Color::rgb(255, 0, 0),
         "nav > .item should be red"
     );
     assert_ne!(
-        no.style.color,
+        no.style.text.color,
         Color::rgb(255, 0, 0),
         "div > .item should not be red"
     );
@@ -1517,12 +1520,12 @@ fn child_combinator_float_left_applied() {
     let mw = find_by_id(&doc.root, "mw").expect("main-wrap in container");
     let nomw = find_by_id(&doc.root, "nomw").expect("main-wrap in other");
     assert_eq!(
-        mw.style.float,
+        mw.style.box_.float,
         Float::Left,
         ".container > .main-wrap should be float:left"
     );
     assert_eq!(
-        nomw.style.float,
+        nomw.style.box_.float,
         Float::None,
         ".other > .main-wrap should not be float:left"
     );

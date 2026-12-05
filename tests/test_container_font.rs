@@ -3,7 +3,7 @@ use webcore::types::CssLength;
 
 fn font_px(doc: &webcore::Document, id: &str) -> f32 {
     let node = doc.get_node(doc.get_element_by_id(id).unwrap()).unwrap();
-    match node.style.font_size {
+    match node.style.font.font_size {
         CssLength::Px(value) => value,
         ref other => panic!("expected computed font pixels, got {other:?}"),
     }

@@ -60,7 +60,6 @@ fn margin_collapse_parent_first_child() {
         ),
         500.0,
     );
-    let parent = by_id(&d.root, "parent").unwrap();
     let child = by_id(&d.root, "child").unwrap();
     // Parent has no border/padding → margin collapses through
     // Child margin-top should collapse with parent
@@ -316,8 +315,8 @@ fn overflow_hidden_parsed() {
         400.0,
     );
     let t = by_id(&d.root, "t").unwrap();
-    assert!(matches!(t.style.overflow_x, Overflow::Hidden));
-    assert!(matches!(t.style.overflow_y, Overflow::Hidden));
+    assert!(matches!(t.style.box_.overflow_x, Overflow::Hidden));
+    assert!(matches!(t.style.box_.overflow_y, Overflow::Hidden));
 }
 
 #[test]
@@ -327,7 +326,7 @@ fn overflow_auto_parsed() {
         400.0,
     );
     let t = by_id(&d.root, "t").unwrap();
-    assert!(matches!(t.style.overflow_x, Overflow::Auto));
+    assert!(matches!(t.style.box_.overflow_x, Overflow::Auto));
 }
 
 #[test]
@@ -337,8 +336,8 @@ fn overflow_xy_separate() {
         400.0,
     );
     let t = by_id(&d.root, "t").unwrap();
-    assert!(matches!(t.style.overflow_x, Overflow::Scroll));
-    assert!(matches!(t.style.overflow_y, Overflow::Hidden));
+    assert!(matches!(t.style.box_.overflow_x, Overflow::Scroll));
+    assert!(matches!(t.style.box_.overflow_y, Overflow::Hidden));
 }
 
 #[test]
@@ -424,7 +423,7 @@ fn before_inherits_color() {
     );
     let t = by_id(&d.root, "t").unwrap();
     if let Some(bs) = &t.style.before_style {
-        assert_eq!(bs.color.r, 255, "::before inherits red");
+        assert_eq!(bs.text.color.r, 255, "::before inherits red");
     }
 }
 
@@ -476,9 +475,9 @@ fn bootstrap_navbar_flex_with_pseudo() {
     let nav = by_id(&d.root, "nav").unwrap();
     // navbar-nav should have display:flex from the descendant selector
     assert!(
-        matches!(nav.style.display, Display::Flex),
+        matches!(nav.style.box_.display, Display::Flex),
         "navbar-nav should be flex, got {:?}",
-        nav.style.display
+        nav.style.box_.display
     );
     // nav items should be laid out horizontally (second item x > first item x)
     let items: Vec<&WebCore> = nav.children.iter().filter(|c| c.tag == "li").collect();
@@ -523,9 +522,9 @@ fn bootstrap_navbar_media_query_descendant() {
     );
     let nav = by_id(&d.root, "nav").unwrap();
     assert!(
-        matches!(nav.style.display, Display::Flex),
+        matches!(nav.style.box_.display, Display::Flex),
         "navbar-nav should be flex via @media descendant rule, got {:?}",
-        nav.style.display
+        nav.style.box_.display
     );
 }
 
@@ -692,8 +691,8 @@ fn background_shorthand_color() {
         400.0,
     );
     let t = by_id(&d.root, "t").unwrap();
-    assert_eq!(t.style.background_color.r, 255, "bg red");
-    assert!(t.style.background_color.a > 0, "bg opaque");
+    assert_eq!(t.style.background.background_color.r, 255, "bg red");
+    assert!(t.style.background.background_color.a > 0, "bg opaque");
 }
 
 #[test]
@@ -771,9 +770,9 @@ fn opacity_parsed() {
     let d = load_html("<div id='t' style='opacity:0.5'>Half</div>", 400.0);
     let t = by_id(&d.root, "t").unwrap();
     assert!(
-        (t.style.opacity - 0.5).abs() < 0.01,
+        (t.style.effects.opacity - 0.5).abs() < 0.01,
         "opacity=0.5 got {:.2}",
-        t.style.opacity
+        t.style.effects.opacity
     );
 }
 
@@ -844,7 +843,7 @@ fn text_transform_uppercase() {
         400.0,
     );
     let t = by_id(&d.root, "t").unwrap();
-    assert_eq!(t.style.text_transform, TextTransform::Uppercase);
+    assert_eq!(t.style.text.text_transform, TextTransform::Uppercase);
 }
 
 #[test]
@@ -854,7 +853,7 @@ fn text_decoration_underline() {
         400.0,
     );
     let t = by_id(&d.root, "t").unwrap();
-    assert!(t.style.text_decoration.underline, "underline set");
+    assert!(t.style.box_.text_decoration.underline, "underline set");
 }
 
 #[test]
@@ -974,21 +973,21 @@ fn scroll_height_exceeds_100vh_wrapper() {
 fn color_hex_short() {
     let d = load_html("<div id='t' style='color:#f00'>Red</div>", 400.0);
     let t = by_id(&d.root, "t").unwrap();
-    assert_eq!(t.style.color.r, 255, "short hex red");
+    assert_eq!(t.style.text.color.r, 255, "short hex red");
 }
 
 #[test]
 fn color_hex_long() {
     let d = load_html("<div id='t' style='color:#00ff00'>Green</div>", 400.0);
     let t = by_id(&d.root, "t").unwrap();
-    assert_eq!(t.style.color.g, 255, "long hex green");
+    assert_eq!(t.style.text.color.g, 255, "long hex green");
 }
 
 #[test]
 fn color_rgb_function() {
     let d = load_html("<div id='t' style='color:rgb(0,0,255)'>Blue</div>", 400.0);
     let t = by_id(&d.root, "t").unwrap();
-    assert_eq!(t.style.color.b, 255, "rgb blue");
+    assert_eq!(t.style.text.color.b, 255, "rgb blue");
 }
 
 #[test]
@@ -998,11 +997,11 @@ fn color_rgba_function() {
         400.0,
     );
     let t = by_id(&d.root, "t").unwrap();
-    assert_eq!(t.style.background_color.r, 255, "rgba red");
+    assert_eq!(t.style.background.background_color.r, 255, "rgba red");
     assert!(
-        t.style.background_color.a < 200 && t.style.background_color.a > 100,
+        t.style.background.background_color.a < 200 && t.style.background.background_color.a > 100,
         "rgba alpha ~128 a={}",
-        t.style.background_color.a
+        t.style.background.background_color.a
     );
 }
 
@@ -1010,7 +1009,7 @@ fn color_rgba_function() {
 fn color_named() {
     let d = load_html("<div id='t' style='color:blue'>Blue</div>", 400.0);
     let t = by_id(&d.root, "t").unwrap();
-    assert_eq!(t.style.color.b, 255, "named blue");
+    assert_eq!(t.style.text.color.b, 255, "named blue");
 }
 
 #[test]
@@ -1020,5 +1019,5 @@ fn color_hsl() {
         400.0,
     );
     let t = by_id(&d.root, "t").unwrap();
-    assert!(t.style.color.r > 200, "hsl red r={}", t.style.color.r);
+    assert!(t.style.text.color.r > 200, "hsl red r={}", t.style.text.color.r);
 }

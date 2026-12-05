@@ -1,8 +1,6 @@
 // Tests for navigation: hit testing, offset-to-point, and line collection.
 
-use webcore::layout::LayoutEngine;
 use webcore::layout::hit_test::*;
-use webcore::parse_html;
 use webcore::types::*;
 
 fn layout(html: &str, width: f32) -> Document {

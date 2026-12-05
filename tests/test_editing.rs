@@ -11,7 +11,7 @@ fn editing_toggle_bold() {
     let mut engine = LayoutEngine::new();
     engine.layout(&mut doc, 800.0);
 
-    let mut p = query_selector_mut(&mut doc.root, "p").unwrap();
+    let p = query_selector_mut(&mut doc.root, "p").unwrap();
     let range = TextRange { start: 0, end: 5 };
 
     // Initial state: not bold
@@ -19,7 +19,7 @@ fn editing_toggle_bold() {
         !p.layout
             .inline_runs
             .iter()
-            .any(|r| r.style.font_weight.is_bold())
+            .any(|r| r.style.font.font_weight.is_bold())
     );
 
     toggle_bold(p, &range);
@@ -27,7 +27,7 @@ fn editing_toggle_bold() {
         p.layout
             .inline_runs
             .iter()
-            .any(|r| r.style.font_weight.is_bold())
+            .any(|r| r.style.font.font_weight.is_bold())
     );
 
     toggle_bold(p, &range);
@@ -35,7 +35,7 @@ fn editing_toggle_bold() {
         !p.layout
             .inline_runs
             .iter()
-            .any(|r| r.style.font_weight.is_bold())
+            .any(|r| r.style.font.font_weight.is_bold())
     );
 }
 
@@ -45,7 +45,7 @@ fn editing_toggle_italic() {
     let mut engine = LayoutEngine::new();
     engine.layout(&mut doc, 800.0);
 
-    let mut p = query_selector_mut(&mut doc.root, "p").unwrap();
+    let p = query_selector_mut(&mut doc.root, "p").unwrap();
     let range = TextRange { start: 0, end: 5 };
 
     toggle_italic(p, &range);
@@ -53,7 +53,7 @@ fn editing_toggle_italic() {
         p.layout
             .inline_runs
             .iter()
-            .any(|r| r.style.font_style == FontStyle::Italic)
+            .any(|r| r.style.font.font_style == FontStyle::Italic)
     );
 
     toggle_italic(p, &range);
@@ -61,7 +61,7 @@ fn editing_toggle_italic() {
         !p.layout
             .inline_runs
             .iter()
-            .any(|r| r.style.font_style == FontStyle::Italic)
+            .any(|r| r.style.font.font_style == FontStyle::Italic)
     );
 }
 
@@ -71,7 +71,7 @@ fn editing_set_font_size() {
     let mut engine = LayoutEngine::new();
     engine.layout(&mut doc, 800.0);
 
-    let mut p = query_selector_mut(&mut doc.root, "p").unwrap();
+    let p = query_selector_mut(&mut doc.root, "p").unwrap();
     let range = TextRange { start: 0, end: 5 };
 
     set_font_size(p, &range, 24.0);
@@ -79,7 +79,7 @@ fn editing_set_font_size() {
         p.layout
             .inline_runs
             .iter()
-            .any(|r| r.style.font_size == CssLength::Px(24.0))
+            .any(|r| r.style.font.font_size == CssLength::Px(24.0))
     );
 }
 
@@ -89,7 +89,7 @@ fn editing_set_text_color() {
     let mut engine = LayoutEngine::new();
     engine.layout(&mut doc, 800.0);
 
-    let mut p = query_selector_mut(&mut doc.root, "p").unwrap();
+    let p = query_selector_mut(&mut doc.root, "p").unwrap();
     let range = TextRange { start: 0, end: 5 };
     let color = Color {
         r: 255,
@@ -99,7 +99,7 @@ fn editing_set_text_color() {
     };
 
     set_text_color(p, &range, color);
-    assert!(p.layout.inline_runs.iter().any(|r| r.style.color == color));
+    assert!(p.layout.inline_runs.iter().any(|r| r.style.text.color == color));
 }
 
 #[test]

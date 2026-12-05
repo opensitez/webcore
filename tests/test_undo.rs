@@ -5,7 +5,6 @@
 
 use webcore::dom::*;
 use webcore::parse_html;
-use webcore::types::*;
 
 #[test]
 fn undo_push_and_restore() {
@@ -61,7 +60,7 @@ fn undo_redo_stack_cleared_on_push() {
     assert!(stack.can_redo());
 
     // Pushing a new state clears redo
-    stack.push(d1.clone(), 0, 0, 0);
+    stack.push(d2.clone(), 0, 0, 0);
     assert!(!stack.can_redo());
 }
 

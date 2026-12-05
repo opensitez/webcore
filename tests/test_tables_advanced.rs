@@ -99,6 +99,9 @@ fn table_auto_equal_columns() {
         a.layout.content_rect.w,
         b.layout.content_rect.w
     );
+    let diff_c = (a.layout.content_rect.w - c.layout.content_rect.w).abs();
+    assert!(diff_c < 30.0, "auto cols should be roughly equal a={:.0} c={:.0}",
+        a.layout.content_rect.w, c.layout.content_rect.w);
 }
 
 #[test]
@@ -654,9 +657,9 @@ fn table_inside_flex() {
         t.layout.content_rect.w > 400.0,
         "table flex:1 w={:.0} should fill space; grow={}, shrink={}, basis={:?}, side_x={side:?}",
         t.layout.content_rect.w,
-        t.style.flex_grow,
-        t.style.flex_shrink,
-        t.style.flex_basis,
+        t.style.layout.flex_grow,
+        t.style.layout.flex_shrink,
+        t.style.layout.flex_basis,
     );
 }
 
@@ -862,7 +865,6 @@ fn table_empty_cells() {
         ),
         500.0,
     );
-    let a = by_id(&d.root, "a").unwrap();
     let empty = by_id(&d.root, "empty").unwrap();
     let c = by_id(&d.root, "c").unwrap();
     // Empty cell still takes space
@@ -951,9 +953,9 @@ fn table_margin_auto_centers() {
         "centered table x={:.0}, width={:.0} should be ~200; margins={:?}/{:?}, display={:?}",
         t.layout.border_rect.x,
         t.layout.border_rect.w,
-        t.style.margin_left,
-        t.style.margin_right,
-        t.style.display,
+        t.style.spacing.margin_left,
+        t.style.spacing.margin_right,
+        t.style.box_.display,
     );
 }
 

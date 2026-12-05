@@ -58,7 +58,7 @@ fn css_adv_text_shadow_default_color() {
 #[test]
 fn css_adv_box_shadow_with_spread() {
     let s = style_with("box-shadow", "2px 3px 4px 5px black");
-    let bs = s.box_shadow.first().expect("box-shadow should be set");
+    let bs = s.effects.box_shadow.first().expect("box-shadow should be set");
     assert_eq!(bs.offset_x, 2.0);
     assert_eq!(bs.offset_y, 3.0);
     assert_eq!(bs.blur, 4.0);
@@ -68,7 +68,7 @@ fn css_adv_box_shadow_with_spread() {
 #[test]
 fn css_adv_box_shadow_inset() {
     let s = style_with("box-shadow", "inset 2px 3px 4px black");
-    let bs = s.box_shadow.first().expect("box-shadow should be set");
+    let bs = s.effects.box_shadow.first().expect("box-shadow should be set");
     assert!(bs.inset);
     assert_eq!(bs.offset_x, 2.0);
     assert_eq!(bs.offset_y, 3.0);
@@ -78,9 +78,9 @@ fn css_adv_box_shadow_inset() {
 fn css_adv_box_shadow_none() {
     let mut s = ComputedStyle::default();
     apply_property(&mut s, "box-shadow", "2px 3px black");
-    assert!(!s.box_shadow.is_empty());
+    assert!(!s.effects.box_shadow.is_empty());
     apply_property(&mut s, "box-shadow", "none");
-    assert!(s.box_shadow.is_empty());
+    assert!(s.effects.box_shadow.is_empty());
 }
 
 // ============================================================
@@ -90,40 +90,40 @@ fn css_adv_box_shadow_none() {
 #[test]
 fn css_adv_flex_shorthand_none() {
     let s = style_with("flex", "none");
-    assert_eq!(s.flex_grow as i32, 0);
-    assert_eq!(s.flex_shrink as i32, 0);
-    assert!(s.flex_basis.is_auto());
+    assert_eq!(s.layout.flex_grow as i32, 0);
+    assert_eq!(s.layout.flex_shrink as i32, 0);
+    assert!(s.layout.flex_basis.is_auto());
 }
 
 #[test]
 fn css_adv_flex_shorthand_auto() {
     let s = style_with("flex", "auto");
-    assert_eq!(s.flex_grow as i32, 1);
-    assert_eq!(s.flex_shrink as i32, 1);
-    assert!(s.flex_basis.is_auto());
+    assert_eq!(s.layout.flex_grow as i32, 1);
+    assert_eq!(s.layout.flex_shrink as i32, 1);
+    assert!(s.layout.flex_basis.is_auto());
 }
 
 #[test]
 fn css_adv_flex_shorthand_single_number() {
     let s = style_with("flex", "2");
-    assert_eq!(s.flex_grow as i32, 2);
-    assert_eq!(s.flex_shrink as i32, 1);
-    assert_eq!(s.flex_basis, CssLength::Zero);
+    assert_eq!(s.layout.flex_grow as i32, 2);
+    assert_eq!(s.layout.flex_shrink as i32, 1);
+    assert_eq!(s.layout.flex_basis, CssLength::Zero);
 }
 
 #[test]
 fn css_adv_flex_shorthand_two_values() {
     let s = style_with("flex", "1 0");
-    assert_eq!(s.flex_grow as i32, 1);
-    assert_eq!(s.flex_shrink as i32, 0);
+    assert_eq!(s.layout.flex_grow as i32, 1);
+    assert_eq!(s.layout.flex_shrink as i32, 0);
 }
 
 #[test]
 fn css_adv_flex_shorthand_three_values() {
     let s = style_with("flex", "2 1 100px");
-    assert_eq!(s.flex_grow as i32, 2);
-    assert_eq!(s.flex_shrink as i32, 1);
-    assert_eq!(s.flex_basis, CssLength::Px(100.0));
+    assert_eq!(s.layout.flex_grow as i32, 2);
+    assert_eq!(s.layout.flex_shrink as i32, 1);
+    assert_eq!(s.layout.flex_basis, CssLength::Px(100.0));
 }
 
 // ============================================================
@@ -133,31 +133,31 @@ fn css_adv_flex_shorthand_three_values() {
 #[test]
 fn css_adv_background_color() {
     let s = style_with("background", "red");
-    assert_eq!(s.background_color, Color::rgb(255, 0, 0));
+    assert_eq!(s.background.background_color, Color::rgb(255, 0, 0));
 }
 
 #[test]
 fn css_adv_background_no_repeat() {
     let s = style_with("background", "#fff no-repeat");
-    assert_eq!(s.background_repeat, BackgroundRepeat::NoRepeat);
+    assert_eq!(s.background.background_repeat, BackgroundRepeat::NoRepeat);
 }
 
 #[test]
 fn css_adv_background_repeat_x() {
     let s = style_with("background", "#fff repeat-x");
-    assert_eq!(s.background_repeat, BackgroundRepeat::RepeatX);
+    assert_eq!(s.background.background_repeat, BackgroundRepeat::RepeatX);
 }
 
 #[test]
 fn css_adv_background_repeat_y() {
     let s = style_with("background", "#fff repeat-y");
-    assert_eq!(s.background_repeat, BackgroundRepeat::RepeatY);
+    assert_eq!(s.background.background_repeat, BackgroundRepeat::RepeatY);
 }
 
 #[test]
 fn css_adv_background_image_url() {
     let s = style_with("background-image", "url('test.png')");
-    assert_eq!(s.background_image_url, "test.png");
+    assert_eq!(s.background.background_image_url, "test.png");
 }
 
 // ============================================================
@@ -167,7 +167,7 @@ fn css_adv_background_image_url() {
 #[test]
 fn css_adv_background_repeat_property() {
     let s = style_with("background-repeat", "no-repeat");
-    assert_eq!(s.background_repeat, BackgroundRepeat::NoRepeat);
+    assert_eq!(s.background.background_repeat, BackgroundRepeat::NoRepeat);
 }
 
 // ============================================================
@@ -177,13 +177,13 @@ fn css_adv_background_repeat_property() {
 #[test]
 fn css_adv_background_size_cover() {
     let s = style_with("background-size", "cover");
-    assert_eq!(s.background_size, BackgroundSize::Cover);
+    assert_eq!(s.background.background_size, BackgroundSize::Cover);
 }
 
 #[test]
 fn css_adv_background_size_contain() {
     let s = style_with("background-size", "contain");
-    assert_eq!(s.background_size, BackgroundSize::Contain);
+    assert_eq!(s.background.background_size, BackgroundSize::Contain);
 }
 
 // ============================================================
@@ -193,15 +193,15 @@ fn css_adv_background_size_contain() {
 #[test]
 fn css_adv_font_variant_small_caps() {
     let s = style_with("font-variant", "small-caps");
-    assert!(s.small_caps);
+    assert!(s.font.small_caps);
 }
 
 #[test]
 fn css_adv_font_variant_normal() {
     let mut s = ComputedStyle::default();
-    s.small_caps = true;
+    s.font.small_caps = true;
     apply_property(&mut s, "font-variant", "normal");
-    assert!(!s.small_caps);
+    assert!(!s.font.small_caps);
 }
 
 // ============================================================
@@ -211,15 +211,15 @@ fn css_adv_font_variant_normal() {
 #[test]
 fn css_adv_visibility_hidden() {
     let s = style_with("visibility", "hidden");
-    assert!(!s.visibility);
+    assert!(!s.text.visibility);
 }
 
 #[test]
 fn css_adv_visibility_visible() {
     let mut s = ComputedStyle::default();
-    s.visibility = false;
+    s.text.visibility = false;
     apply_property(&mut s, "visibility", "visible");
-    assert!(s.visibility);
+    assert!(s.text.visibility);
 }
 
 // ============================================================
@@ -229,25 +229,25 @@ fn css_adv_visibility_visible() {
 #[test]
 fn css_adv_border_top_width() {
     let s = style_with("border-top-width", "3px");
-    assert_eq!(s.border_top_width, CssLength::Px(3.0));
+    assert_eq!(s.border.border_top_width, CssLength::Px(3.0));
 }
 
 #[test]
 fn css_adv_border_right_width() {
     let s = style_with("border-right-width", "4px");
-    assert_eq!(s.border_right_width, CssLength::Px(4.0));
+    assert_eq!(s.border.border_right_width, CssLength::Px(4.0));
 }
 
 #[test]
 fn css_adv_border_bottom_width() {
     let s = style_with("border-bottom-width", "5px");
-    assert_eq!(s.border_bottom_width, CssLength::Px(5.0));
+    assert_eq!(s.border.border_bottom_width, CssLength::Px(5.0));
 }
 
 #[test]
 fn css_adv_border_left_width() {
     let s = style_with("border-left-width", "6px");
-    assert_eq!(s.border_left_width, CssLength::Px(6.0));
+    assert_eq!(s.border.border_left_width, CssLength::Px(6.0));
 }
 
 // ============================================================
@@ -257,16 +257,16 @@ fn css_adv_border_left_width() {
 #[test]
 fn css_adv_border_top_color() {
     let s = style_with("border-top-color", "red");
-    assert_eq!(s.border_top_color, Color::rgb(255, 0, 0));
+    assert_eq!(s.border.border_top_color, Color::rgb(255, 0, 0));
 }
 
 #[test]
 fn css_adv_border_color_all() {
     let s = style_with("border-color", "blue");
-    assert_eq!(s.border_top_color, Color::rgb(0, 0, 255));
-    assert_eq!(s.border_right_color, Color::rgb(0, 0, 255));
-    assert_eq!(s.border_bottom_color, Color::rgb(0, 0, 255));
-    assert_eq!(s.border_left_color, Color::rgb(0, 0, 255));
+    assert_eq!(s.border.border_top_color, Color::rgb(0, 0, 255));
+    assert_eq!(s.border.border_right_color, Color::rgb(0, 0, 255));
+    assert_eq!(s.border.border_bottom_color, Color::rgb(0, 0, 255));
+    assert_eq!(s.border.border_left_color, Color::rgb(0, 0, 255));
 }
 
 // ============================================================
@@ -276,13 +276,13 @@ fn css_adv_border_color_all() {
 #[test]
 fn css_adv_border_top_style() {
     let s = style_with("border-top-style", "dashed");
-    assert_eq!(s.border_top_style, BorderStyle::Dashed);
+    assert_eq!(s.border.border_top_style, BorderStyle::Dashed);
 }
 
 #[test]
 fn css_adv_border_bottom_style() {
     let s = style_with("border-bottom-style", "dotted");
-    assert_eq!(s.border_bottom_style, BorderStyle::Dotted);
+    assert_eq!(s.border.border_bottom_style, BorderStyle::Dotted);
 }
 
 // ============================================================
@@ -292,15 +292,15 @@ fn css_adv_border_bottom_style() {
 #[test]
 fn css_adv_border_collapse_collapse() {
     let s = style_with("border-collapse", "collapse");
-    assert!(s.border_collapse);
+    assert!(s.text.border_collapse);
 }
 
 #[test]
 fn css_adv_border_collapse_separate() {
     let mut s = ComputedStyle::default();
-    s.border_collapse = true;
+    s.text.border_collapse = true;
     apply_property(&mut s, "border-collapse", "separate");
-    assert!(!s.border_collapse);
+    assert!(!s.text.border_collapse);
 }
 
 // ============================================================
@@ -310,13 +310,13 @@ fn css_adv_border_collapse_separate() {
 #[test]
 fn css_adv_text_decoration_line_underline() {
     let s = style_with("text-decoration-line", "underline");
-    assert!(s.text_decoration.underline);
+    assert!(s.box_.text_decoration.underline);
 }
 
 #[test]
 fn css_adv_text_decoration_line_through() {
     let s = style_with("text-decoration-line", "line-through");
-    assert!(s.text_decoration.strikethrough);
+    assert!(s.box_.text_decoration.strikethrough);
 }
 
 // ============================================================
@@ -326,15 +326,15 @@ fn css_adv_text_decoration_line_through() {
 #[test]
 fn css_adv_grid_column_shorthand() {
     let s = style_with("grid-column", "1 / 3");
-    assert_eq!(s.grid_column_start, 1);
-    assert_eq!(s.grid_column_end, 3);
+    assert_eq!(s.layout.grid_column_start, 1);
+    assert_eq!(s.layout.grid_column_end, 3);
 }
 
 #[test]
 fn css_adv_grid_row_shorthand() {
     let s = style_with("grid-row", "2 / 4");
-    assert_eq!(s.grid_row_start, 2);
-    assert_eq!(s.grid_row_end, 4);
+    assert_eq!(s.layout.grid_row_start, 2);
+    assert_eq!(s.layout.grid_row_end, 4);
 }
 
 // ============================================================
@@ -344,25 +344,25 @@ fn css_adv_grid_row_shorthand() {
 #[test]
 fn css_adv_list_style_type_decimal() {
     let s = style_with("list-style-type", "decimal");
-    assert_eq!(s.list_style_type, ListStyleType::Decimal);
+    assert_eq!(s.text.list_style_type, ListStyleType::Decimal);
 }
 
 #[test]
 fn css_adv_list_style_type_lower_alpha() {
     let s = style_with("list-style-type", "lower-alpha");
-    assert_eq!(s.list_style_type, ListStyleType::LowerAlpha);
+    assert_eq!(s.text.list_style_type, ListStyleType::LowerAlpha);
 }
 
 #[test]
 fn css_adv_list_style_type_upper_roman() {
     let s = style_with("list-style-type", "upper-roman");
-    assert_eq!(s.list_style_type, ListStyleType::UpperRoman);
+    assert_eq!(s.text.list_style_type, ListStyleType::UpperRoman);
 }
 
 #[test]
 fn css_adv_list_style_shorthand() {
     let s = style_with("list-style", "square");
-    assert_eq!(s.list_style_type, ListStyleType::Square);
+    assert_eq!(s.text.list_style_type, ListStyleType::Square);
 }
 
 // ============================================================
@@ -372,14 +372,14 @@ fn css_adv_list_style_shorthand() {
 #[test]
 fn css_adv_linear_gradient_two_stops() {
     let s = style_with("background-image", "linear-gradient(to right, red, blue)");
-    assert_eq!(s.gradient_type, GradientType::Linear);
+    assert_eq!(s.background.gradient_type, GradientType::Linear);
     assert!(s.rare().gradient_stops.len() >= 2);
 }
 
 #[test]
 fn css_adv_linear_gradient_angle() {
     let s = style_with("background-image", "linear-gradient(45deg, red, blue)");
-    assert_eq!(s.gradient_type, GradientType::Linear);
+    assert_eq!(s.background.gradient_type, GradientType::Linear);
 }
 
 // ============================================================
@@ -389,10 +389,10 @@ fn css_adv_linear_gradient_angle() {
 #[test]
 fn css_adv_margin_shorthand_three() {
     let s = style_with("margin", "10px 20px 30px");
-    assert_eq!(s.margin_top, CssLength::Px(10.0));
-    assert_eq!(s.margin_right, CssLength::Px(20.0));
-    assert_eq!(s.margin_bottom, CssLength::Px(30.0));
-    assert_eq!(s.margin_left, CssLength::Px(20.0)); // left = right
+    assert_eq!(s.spacing.margin_top, CssLength::Px(10.0));
+    assert_eq!(s.spacing.margin_right, CssLength::Px(20.0));
+    assert_eq!(s.spacing.margin_bottom, CssLength::Px(30.0));
+    assert_eq!(s.spacing.margin_left, CssLength::Px(20.0)); // left = right
 }
 
 // ============================================================
@@ -402,10 +402,10 @@ fn css_adv_margin_shorthand_three() {
 #[test]
 fn css_adv_padding_shorthand_three() {
     let s = style_with("padding", "5px 10px 15px");
-    assert_eq!(s.padding_top, CssLength::Px(5.0));
-    assert_eq!(s.padding_right, CssLength::Px(10.0));
-    assert_eq!(s.padding_bottom, CssLength::Px(15.0));
-    assert_eq!(s.padding_left, CssLength::Px(10.0)); // left = right
+    assert_eq!(s.spacing.padding_top, CssLength::Px(5.0));
+    assert_eq!(s.spacing.padding_right, CssLength::Px(10.0));
+    assert_eq!(s.spacing.padding_bottom, CssLength::Px(15.0));
+    assert_eq!(s.spacing.padding_left, CssLength::Px(10.0)); // left = right
 }
 
 // ============================================================
@@ -415,10 +415,10 @@ fn css_adv_padding_shorthand_three() {
 #[test]
 fn css_adv_padding_shorthand_two() {
     let s = style_with("padding", "10px 20px");
-    assert_eq!(s.padding_top, CssLength::Px(10.0));
-    assert_eq!(s.padding_right, CssLength::Px(20.0));
-    assert_eq!(s.padding_bottom, CssLength::Px(10.0));
-    assert_eq!(s.padding_left, CssLength::Px(20.0));
+    assert_eq!(s.spacing.padding_top, CssLength::Px(10.0));
+    assert_eq!(s.spacing.padding_right, CssLength::Px(20.0));
+    assert_eq!(s.spacing.padding_bottom, CssLength::Px(10.0));
+    assert_eq!(s.spacing.padding_left, CssLength::Px(20.0));
 }
 
 // ============================================================
@@ -428,13 +428,13 @@ fn css_adv_padding_shorthand_two() {
 #[test]
 fn css_adv_font_size_em() {
     let s = style_with("width", "2em");
-    assert_eq!(s.width, CssLength::Em(2.0));
+    assert_eq!(s.box_.width, CssLength::Em(2.0));
 }
 
 #[test]
 fn css_adv_font_size_rem() {
     let s = style_with("width", "1.5rem");
-    assert_eq!(s.width, CssLength::Rem(1.5));
+    assert_eq!(s.box_.width, CssLength::Rem(1.5));
 }
 
 // ============================================================
@@ -491,29 +491,29 @@ fn css_adv_container_shorthand_size_only() {
 #[test]
 fn css_adv_margin_inline_shorthand() {
     let s = style_with("margin-inline", "10px");
-    assert_eq!(s.margin_left, CssLength::Px(10.0));
-    assert_eq!(s.margin_right, CssLength::Px(10.0));
+    assert_eq!(s.spacing.margin_left, CssLength::Px(10.0));
+    assert_eq!(s.spacing.margin_right, CssLength::Px(10.0));
 }
 
 #[test]
 fn css_adv_padding_inline_shorthand() {
     let s = style_with("padding-inline", "15px");
-    assert_eq!(s.padding_left, CssLength::Px(15.0));
-    assert_eq!(s.padding_right, CssLength::Px(15.0));
+    assert_eq!(s.spacing.padding_left, CssLength::Px(15.0));
+    assert_eq!(s.spacing.padding_right, CssLength::Px(15.0));
 }
 
 #[test]
 fn css_adv_margin_block_shorthand() {
     let s = style_with("margin-block", "20px");
-    assert_eq!(s.margin_top, CssLength::Px(20.0));
-    assert_eq!(s.margin_bottom, CssLength::Px(20.0));
+    assert_eq!(s.spacing.margin_top, CssLength::Px(20.0));
+    assert_eq!(s.spacing.margin_bottom, CssLength::Px(20.0));
 }
 
 #[test]
 fn css_adv_padding_block_shorthand() {
     let s = style_with("padding-block", "25px");
-    assert_eq!(s.padding_top, CssLength::Px(25.0));
-    assert_eq!(s.padding_bottom, CssLength::Px(25.0));
+    assert_eq!(s.spacing.padding_top, CssLength::Px(25.0));
+    assert_eq!(s.spacing.padding_bottom, CssLength::Px(25.0));
 }
 
 // ============================================================
@@ -523,31 +523,31 @@ fn css_adv_padding_block_shorthand() {
 #[test]
 fn css_adv_inset_inline_start_ltr() {
     let mut s = ComputedStyle::default();
-    s.direction = Direction::LTR;
+    s.text.direction = Direction::LTR;
     apply_property(&mut s, "inset-inline-start", "10px");
     finalize_logical(&mut s);
-    assert_eq!(s.left, CssLength::Px(10.0));
+    assert_eq!(s.box_.left, CssLength::Px(10.0));
 }
 
 #[test]
 fn css_adv_inset_inline_end_ltr() {
     let mut s = ComputedStyle::default();
-    s.direction = Direction::LTR;
+    s.text.direction = Direction::LTR;
     apply_property(&mut s, "inset-inline-end", "20px");
     finalize_logical(&mut s);
-    assert_eq!(s.right, CssLength::Px(20.0));
+    assert_eq!(s.box_.right, CssLength::Px(20.0));
 }
 
 #[test]
 fn css_adv_inset_block_start() {
     let s = style_with("inset-block-start", "15px");
-    assert_eq!(s.top, CssLength::Px(15.0));
+    assert_eq!(s.box_.top, CssLength::Px(15.0));
 }
 
 #[test]
 fn css_adv_inset_block_end() {
     let s = style_with("inset-block-end", "25px");
-    assert_eq!(s.bottom, CssLength::Px(25.0));
+    assert_eq!(s.box_.bottom, CssLength::Px(25.0));
 }
 
 // ============================================================
@@ -576,7 +576,7 @@ fn css_adv_hover_background_color() {
     }
     let div = find(&doc.root, "div").expect("div");
     let hs = div.style.hover_style.as_ref().expect("hover_style");
-    assert_eq!(hs.background_color, Color::rgb(255, 255, 0));
+    assert_eq!(hs.background.background_color, Color::rgb(255, 255, 0));
 }
 
 #[test]
@@ -600,7 +600,7 @@ fn css_adv_hover_color() {
     let div = find(&doc.root, "div").expect("div");
     let hs = div.style.hover_style.as_ref().expect("hover_style");
     // CSS "green" is #008000
-    assert_eq!(hs.color, Color::rgb(0, 128, 0));
+    assert_eq!(hs.text.color, Color::rgb(0, 128, 0));
 }
 
 // ============================================================
@@ -620,27 +620,27 @@ fn css_adv_cell_padding_parsed() {
 #[test]
 fn css_adv_border_top_left_radius() {
     let s = style_with("border-top-left-radius", "10px");
-    assert_eq!(s.border_top_left_radius, CssLength::Px(10.0));
+    assert_eq!(s.border.border_top_left_radius, CssLength::Px(10.0));
     // Also sets the uniform border_radius shortcut
-    assert_eq!(s.border_radius, CssLength::Px(10.0));
+    assert_eq!(s.border.border_radius, CssLength::Px(10.0));
 }
 
 #[test]
 fn css_adv_border_top_right_radius() {
     let s = style_with("border-top-right-radius", "8px");
-    assert_eq!(s.border_top_right_radius, CssLength::Px(8.0));
+    assert_eq!(s.border.border_top_right_radius, CssLength::Px(8.0));
 }
 
 #[test]
 fn css_adv_border_bottom_left_radius() {
     let s = style_with("border-bottom-left-radius", "6px");
-    assert_eq!(s.border_bottom_left_radius, CssLength::Px(6.0));
+    assert_eq!(s.border.border_bottom_left_radius, CssLength::Px(6.0));
 }
 
 #[test]
 fn css_adv_border_bottom_right_radius() {
     let s = style_with("border-bottom-right-radius", "4px");
-    assert_eq!(s.border_bottom_right_radius, CssLength::Px(4.0));
+    assert_eq!(s.border.border_bottom_right_radius, CssLength::Px(4.0));
 }
 
 // ============================================================
@@ -705,12 +705,12 @@ fn css_adv_media_query_nested() {
 #[test]
 fn css_adv_margin_inline_start_ltr() {
     let mut s = ComputedStyle::default();
-    s.direction = Direction::LTR;
+    s.text.direction = Direction::LTR;
     apply_property(&mut s, "margin-inline-start", "10px");
     apply_property(&mut s, "margin-inline-end", "20px");
     finalize_logical(&mut s);
-    assert_eq!(s.margin_left, CssLength::Px(10.0));
-    assert_eq!(s.margin_right, CssLength::Px(20.0));
+    assert_eq!(s.spacing.margin_left, CssLength::Px(10.0));
+    assert_eq!(s.spacing.margin_right, CssLength::Px(20.0));
 }
 
 #[test]
@@ -719,8 +719,8 @@ fn css_adv_padding_block_start_end() {
     apply_property(&mut s, "padding-block-start", "5px");
     apply_property(&mut s, "padding-block-end", "15px");
     finalize_logical(&mut s);
-    assert_eq!(s.padding_top, CssLength::Px(5.0));
-    assert_eq!(s.padding_bottom, CssLength::Px(15.0));
+    assert_eq!(s.spacing.padding_top, CssLength::Px(5.0));
+    assert_eq!(s.spacing.padding_bottom, CssLength::Px(15.0));
 }
 
 #[test]
@@ -729,8 +729,8 @@ fn css_adv_margin_block_start_end() {
     apply_property(&mut s, "margin-block-start", "10px");
     apply_property(&mut s, "margin-block-end", "20px");
     finalize_logical(&mut s);
-    assert_eq!(s.margin_top, CssLength::Px(10.0));
-    assert_eq!(s.margin_bottom, CssLength::Px(20.0));
+    assert_eq!(s.spacing.margin_top, CssLength::Px(10.0));
+    assert_eq!(s.spacing.margin_bottom, CssLength::Px(20.0));
 }
 
 // ============================================================

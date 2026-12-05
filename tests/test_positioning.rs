@@ -125,7 +125,7 @@ fn abs_relative_to_parent() {
         600.0,
     );
     let p = find(&d.root, &|b| {
-        b.style.position == Position::Relative && b.style.width == CssLength::Px(400.0)
+        b.style.box_.position == Position::Relative && b.style.box_.width == CssLength::Px(400.0)
     })
     .unwrap();
     let a = by_id(&d.root, "a").unwrap();
@@ -138,7 +138,7 @@ fn abs_bottom_right() {
         "<div style='position:relative;width:400px;height:300px'><div id='a' style='position:absolute;bottom:10px;right:20px;width:100px;height:50px'>A</div></div>",
         500.0,
     );
-    let p = find(&d.root, &|b| b.style.position == Position::Relative).unwrap();
+    let p = find(&d.root, &|b| b.style.box_.position == Position::Relative).unwrap();
     let a = by_id(&d.root, "a").unwrap();
     let ey = p.layout.padding_rect.y + p.layout.padding_rect.h - 50.0 - 10.0;
     let ex = p.layout.padding_rect.x + p.layout.padding_rect.w - 100.0 - 20.0;
@@ -186,7 +186,7 @@ fn abs_nested_containing_block() {
         800.0,
     );
     let inner = find(&d.root, &|b| {
-        b.style.position == Position::Relative && b.style.width == CssLength::Px(300.0)
+        b.style.box_.position == Position::Relative && b.style.box_.width == CssLength::Px(300.0)
     })
     .unwrap();
     let a = by_id(&d.root, "a").unwrap();
@@ -293,7 +293,7 @@ fn z_index_positive() {
         "<div id='t' style='position:relative;z-index:10'>Z</div>",
         500.0,
     );
-    assert_eq!(by_id(&d.root, "t").unwrap().style.z_index, 10);
+    assert_eq!(by_id(&d.root, "t").unwrap().style.box_.z_index, 10);
 }
 #[test]
 fn z_index_neg() {
@@ -301,12 +301,12 @@ fn z_index_neg() {
         "<div id='t' style='position:relative;z-index:-5'>Z</div>",
         500.0,
     );
-    assert_eq!(by_id(&d.root, "t").unwrap().style.z_index, -5);
+    assert_eq!(by_id(&d.root, "t").unwrap().style.box_.z_index, -5);
 }
 #[test]
 fn z_index_auto() {
     let d = load_html("<div id='t' style='position:relative'>Z</div>", 500.0);
-    assert_eq!(by_id(&d.root, "t").unwrap().style.z_index, 0);
+    assert_eq!(by_id(&d.root, "t").unwrap().style.box_.z_index, 0);
 }
 
 // === REAL-WORLD: AP News dropdown ===
@@ -447,8 +447,8 @@ fn overlapping_z_order() {
         "<div style='position:relative;width:400px;height:400px'><div id='a' style='position:absolute;top:50px;left:50px;width:200px;height:200px;z-index:1'>A</div><div id='b' style='position:absolute;top:100px;left:100px;width:200px;height:200px;z-index:2'>B</div></div>",
         500.0,
     );
-    assert_eq!(by_id(&d.root, "a").unwrap().style.z_index, 1);
-    assert_eq!(by_id(&d.root, "b").unwrap().style.z_index, 2);
+    assert_eq!(by_id(&d.root, "a").unwrap().style.box_.z_index, 1);
+    assert_eq!(by_id(&d.root, "b").unwrap().style.box_.z_index, 2);
 }
 
 // === Transform containing block ===
@@ -458,7 +458,7 @@ fn transform_containing_block() {
         "<div style='transform:translateX(0);width:400px;height:300px;margin:50px'><div id='a' style='position:absolute;top:10px;left:10px;width:80px;height:60px'>A</div></div>",
         600.0,
     );
-    let p = find(&d.root, &|b| !b.style.transform.is_empty()).unwrap();
+    let p = find(&d.root, &|b| !b.style.effects.transform.is_empty()).unwrap();
     let a = by_id(&d.root, "a").unwrap();
     assert!((a.layout.content_rect.x - (p.layout.padding_rect.x + 10.0)).abs() < 5.0);
 }
@@ -661,7 +661,7 @@ fn relative_creates_containing_block_for_abs_child() {
         700.0,
     );
     let rel = find(&d.root, &|b| {
-        b.style.position == Position::Relative && b.style.width == CssLength::Px(300.0)
+        b.style.box_.position == Position::Relative && b.style.box_.width == CssLength::Px(300.0)
     })
     .unwrap();
     let abs = by_id(&d.root, "abs").unwrap();
@@ -731,7 +731,7 @@ fn inset_zero_fills_parent() {
         ),
         600.0,
     );
-    let p = find(&d.root, &|b| b.style.position == Position::Relative).unwrap();
+    let p = find(&d.root, &|b| b.style.box_.position == Position::Relative).unwrap();
     let a = by_id(&d.root, "a").unwrap();
     assert!(
         (a.layout.content_rect.w - p.layout.content_rect.w).abs() < 5.0,
@@ -757,7 +757,7 @@ fn abs_inside_fixed_relative_to_fixed() {
         ),
         500.0,
     );
-    let fixed = find(&d.root, &|b| b.style.position == Position::Fixed).unwrap();
+    let fixed = find(&d.root, &|b| b.style.box_.position == Position::Fixed).unwrap();
     let abs = by_id(&d.root, "abs").unwrap();
     // abs relative to fixed parent
     let ey = fixed.layout.padding_rect.y + fixed.layout.padding_rect.h - 30.0 - 5.0;
@@ -790,9 +790,9 @@ fn three_layer_positioned_stack() {
     let bg = by_id(&d.root, "bg").unwrap();
     let content = by_id(&d.root, "content").unwrap();
     let overlay = by_id(&d.root, "overlay").unwrap();
-    assert_eq!(bg.style.z_index, 0);
-    assert_eq!(content.style.z_index, 1);
-    assert_eq!(overlay.style.z_index, 2);
+    assert_eq!(bg.style.box_.z_index, 0);
+    assert_eq!(content.style.box_.z_index, 1);
+    assert_eq!(overlay.style.box_.z_index, 2);
     // All should have dimensions
     assert!(bg.layout.content_rect.w > 400.0, "bg has width");
     assert!(content.layout.content_rect.w > 400.0, "content has width");
@@ -838,7 +838,7 @@ fn abs_over_float() {
     let abs = by_id(&d.root, "abs").unwrap();
     // Abs overlays the float (z-index:10)
     assert!(abs.layout.content_rect.w > 350.0, "abs covers full width");
-    assert_eq!(abs.style.z_index, 10);
+    assert_eq!(abs.style.box_.z_index, 10);
 }
 
 // ╔══════════════════════════════════════════════════════════════╗
@@ -977,7 +977,7 @@ fn position_not_inherited() {
     );
     let child = by_id(&d.root, "child").unwrap();
     assert_eq!(
-        child.style.position,
+        child.style.box_.position,
         Position::Static,
         "position not inherited"
     );
@@ -1050,6 +1050,6 @@ fn aol_layered_layout() {
     // Badge absolute inside article, doesn't push content
     assert!(badge1.layout.content_rect.w > 0.0, "badge renders");
     // Floating ad fixed
-    assert_eq!(fad.style.position, Position::Fixed);
-    assert_eq!(fad.style.z_index, 50);
+    assert_eq!(fad.style.box_.position, Position::Fixed);
+    assert_eq!(fad.style.box_.z_index, 50);
 }

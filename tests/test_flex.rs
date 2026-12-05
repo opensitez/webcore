@@ -51,13 +51,6 @@ fn find_box<'a, F: Fn(&WebCore) -> bool>(root: &'a WebCore, pred: &F) -> Option<
     None
 }
 
-fn walk_boxes<F: FnMut(&WebCore)>(root: &WebCore, visitor: &mut F) {
-    visitor(root);
-    for child in &root.children {
-        walk_boxes(child, visitor);
-    }
-}
-
 // ============================================================
 // Flex Card Sizing Diagnostic
 // ============================================================
@@ -79,11 +72,11 @@ fn flex_three_cards_equal_sizing() {
     // And again — this is the pattern that degrades on repeated layout
     engine.layout(&mut doc, 800.0);
 
-    let flex = find_box(&doc.root, &|b| b.style.display == Display::Flex).expect("flex container");
+    let flex = find_box(&doc.root, &|b| b.style.box_.display == Display::Flex).expect("flex container");
     let cards: Vec<&WebCore> = flex
         .children
         .iter()
-        .filter(|c| c.style.display != Display::None && c.tag != "#text")
+        .filter(|c| c.style.box_.display != Display::None && c.tag != "#text")
         .collect();
     assert_eq!(cards.len(), 3, "expected 3 flex cards");
     let w0 = cards[0].layout.border_rect.w;
@@ -138,76 +131,76 @@ fn flex_three_cards_equal_sizing() {
 fn flex_direction_row() {
     let mut style = ComputedStyle::default();
     apply_property(&mut style, "flex-direction", "row");
-    assert_eq!(style.flex_direction, FlexDirection::Row);
+    assert_eq!(style.layout.flex_direction, FlexDirection::Row);
 }
 
 #[test]
 fn flex_direction_column() {
     let mut style = ComputedStyle::default();
     apply_property(&mut style, "flex-direction", "column");
-    assert_eq!(style.flex_direction, FlexDirection::Column);
+    assert_eq!(style.layout.flex_direction, FlexDirection::Column);
 }
 
 #[test]
 fn flex_direction_row_reverse() {
     let mut style = ComputedStyle::default();
     apply_property(&mut style, "flex-direction", "row-reverse");
-    assert_eq!(style.flex_direction, FlexDirection::RowReverse);
+    assert_eq!(style.layout.flex_direction, FlexDirection::RowReverse);
 }
 
 #[test]
 fn flex_direction_column_reverse() {
     let mut style = ComputedStyle::default();
     apply_property(&mut style, "flex-direction", "column-reverse");
-    assert_eq!(style.flex_direction, FlexDirection::ColumnReverse);
+    assert_eq!(style.layout.flex_direction, FlexDirection::ColumnReverse);
 }
 
 #[test]
 fn flex_wrap_property() {
     let mut style = ComputedStyle::default();
     apply_property(&mut style, "flex-wrap", "wrap");
-    assert_eq!(style.flex_wrap, FlexWrap::Wrap);
+    assert_eq!(style.layout.flex_wrap, FlexWrap::Wrap);
     apply_property(&mut style, "flex-wrap", "nowrap");
-    assert_eq!(style.flex_wrap, FlexWrap::Nowrap);
+    assert_eq!(style.layout.flex_wrap, FlexWrap::Nowrap);
     apply_property(&mut style, "flex-wrap", "wrap-reverse");
-    assert_eq!(style.flex_wrap, FlexWrap::WrapReverse);
+    assert_eq!(style.layout.flex_wrap, FlexWrap::WrapReverse);
 }
 
 #[test]
 fn flex_justify_content() {
     let mut style = ComputedStyle::default();
     apply_property(&mut style, "justify-content", "center");
-    assert_eq!(style.justify_content, JustifyContent::Center);
+    assert_eq!(style.layout.justify_content, JustifyContent::Center);
     apply_property(&mut style, "justify-content", "space-between");
-    assert_eq!(style.justify_content, JustifyContent::SpaceBetween);
+    assert_eq!(style.layout.justify_content, JustifyContent::SpaceBetween);
     apply_property(&mut style, "justify-content", "space-around");
-    assert_eq!(style.justify_content, JustifyContent::SpaceAround);
+    assert_eq!(style.layout.justify_content, JustifyContent::SpaceAround);
     apply_property(&mut style, "justify-content", "flex-start");
-    assert_eq!(style.justify_content, JustifyContent::FlexStart);
+    assert_eq!(style.layout.justify_content, JustifyContent::FlexStart);
     apply_property(&mut style, "justify-content", "flex-end");
-    assert_eq!(style.justify_content, JustifyContent::FlexEnd);
+    assert_eq!(style.layout.justify_content, JustifyContent::FlexEnd);
 }
 
 #[test]
 fn flex_align_items() {
     let mut style = ComputedStyle::default();
     apply_property(&mut style, "align-items", "center");
-    assert_eq!(style.align_items, AlignItems::Center);
+    assert_eq!(style.layout.align_items, AlignItems::Center);
     apply_property(&mut style, "align-items", "flex-start");
-    assert_eq!(style.align_items, AlignItems::FlexStart);
+    assert_eq!(style.layout.align_items, AlignItems::FlexStart);
     apply_property(&mut style, "align-items", "flex-end");
-    assert_eq!(style.align_items, AlignItems::FlexEnd);
+    assert_eq!(style.layout.align_items, AlignItems::FlexEnd);
     apply_property(&mut style, "align-items", "stretch");
-    assert_eq!(style.align_items, AlignItems::Stretch);
+    assert_eq!(style.layout.align_items, AlignItems::Stretch);
     apply_property(&mut style, "align-items", "baseline");
-    assert_eq!(style.align_items, AlignItems::Baseline);
+    assert_eq!(style.layout.align_items, AlignItems::Baseline);
 }
 
 #[test]
 fn flex_gap_property() {
     let mut style = ComputedStyle::default();
     apply_property(&mut style, "gap", "10px");
-    assert_eq!(style.gap.resolve(16.0, 0.0, 16.0) as i32, 10);
+    assert_eq!(style.layout.gap.resolve(16.0, 0.0, 16.0) as i32, 10);
 }
 
 #[test]
@@ -215,8 +208,8 @@ fn flex_row_column_gap() {
     let mut style = ComputedStyle::default();
     apply_property(&mut style, "row-gap", "10px");
     apply_property(&mut style, "column-gap", "20px");
-    assert_eq!(style.row_gap.resolve(16.0, 0.0, 16.0) as i32, 10);
-    assert_eq!(style.column_gap.resolve(16.0, 0.0, 16.0) as i32, 20);
+    assert_eq!(style.layout.row_gap.resolve(16.0, 0.0, 16.0) as i32, 10);
+    assert_eq!(style.layout.column_gap.resolve(16.0, 0.0, 16.0) as i32, 20);
 }
 
 // ============================================================
@@ -227,37 +220,37 @@ fn flex_row_column_gap() {
 fn flex_grow() {
     let mut style = ComputedStyle::default();
     apply_property(&mut style, "flex-grow", "2");
-    assert!(style.flex_grow > 1.99 && style.flex_grow < 2.01);
+    assert!(style.layout.flex_grow > 1.99 && style.layout.flex_grow < 2.01);
 }
 
 #[test]
 fn flex_shrink() {
     let mut style = ComputedStyle::default();
     apply_property(&mut style, "flex-shrink", "0");
-    assert!(style.flex_shrink < 0.01);
+    assert!(style.layout.flex_shrink < 0.01);
 }
 
 #[test]
 fn flex_basis() {
     let mut style = ComputedStyle::default();
     apply_property(&mut style, "flex-basis", "200px");
-    assert_eq!(style.flex_basis.resolve(16.0, 0.0, 16.0) as i32, 200);
+    assert_eq!(style.layout.flex_basis.resolve(16.0, 0.0, 16.0) as i32, 200);
 }
 
 #[test]
 fn flex_align_self_property() {
     let mut style = ComputedStyle::default();
     apply_property(&mut style, "align-self", "center");
-    assert_eq!(style.align_self, AlignSelf::Center);
+    assert_eq!(style.layout.align_self, AlignSelf::Center);
     apply_property(&mut style, "align-self", "flex-start");
-    assert_eq!(style.align_self, AlignSelf::FlexStart);
+    assert_eq!(style.layout.align_self, AlignSelf::FlexStart);
 }
 
 #[test]
 fn flex_order_property() {
     let mut style = ComputedStyle::default();
     apply_property(&mut style, "order", "3");
-    assert_eq!(style.order, 3);
+    assert_eq!(style.layout.order, 3);
 }
 
 // ============================================================
@@ -273,7 +266,7 @@ fn flex_basic_row_layout() {
         </div>"#,
         800.0,
     );
-    let flex = find_box(&doc.root, &|b| b.style.display == Display::Flex);
+    let flex = find_box(&doc.root, &|b| b.style.box_.display == Display::Flex);
     assert!(flex.is_some());
     let flex = flex.unwrap();
     let items: Vec<&WebCore> = flex.children.iter().filter(|c| c.tag == "div").collect();
@@ -291,7 +284,7 @@ fn flex_grow_distribution() {
         </div>"#,
         900.0,
     );
-    let flex = find_box(&doc.root, &|b| b.style.display == Display::Flex);
+    let flex = find_box(&doc.root, &|b| b.style.box_.display == Display::Flex);
     assert!(flex.is_some());
     let flex = flex.unwrap();
     let items: Vec<&WebCore> = flex.children.iter().filter(|c| c.tag == "div").collect();
@@ -311,7 +304,7 @@ fn flex_column_layout() {
         800.0,
     );
     let flex = find_box(&doc.root, &|b| {
-        b.style.display == Display::Flex && b.style.flex_direction == FlexDirection::Column
+        b.style.box_.display == Display::Flex && b.style.layout.flex_direction == FlexDirection::Column
     });
     assert!(flex.is_some());
     let flex = flex.unwrap();
@@ -331,7 +324,7 @@ fn flex_gap_between_items() {
         </div>"#,
         800.0,
     );
-    let flex = find_box(&doc.root, &|b| b.style.display == Display::Flex);
+    let flex = find_box(&doc.root, &|b| b.style.box_.display == Display::Flex);
     assert!(flex.is_some());
     let flex = flex.unwrap();
     let items: Vec<&WebCore> = flex
@@ -357,23 +350,23 @@ fn flex_gap_between_items() {
 fn flex_flow_row_wrap() {
     let mut style = ComputedStyle::default();
     apply_property(&mut style, "flex-flow", "row wrap");
-    assert_eq!(style.flex_direction, FlexDirection::Row);
-    assert_eq!(style.flex_wrap, FlexWrap::Wrap);
+    assert_eq!(style.layout.flex_direction, FlexDirection::Row);
+    assert_eq!(style.layout.flex_wrap, FlexWrap::Wrap);
 }
 
 #[test]
 fn flex_flow_column_reverse() {
     let mut style = ComputedStyle::default();
     apply_property(&mut style, "flex-flow", "column-reverse nowrap");
-    assert_eq!(style.flex_direction, FlexDirection::ColumnReverse);
-    assert_eq!(style.flex_wrap, FlexWrap::Nowrap);
+    assert_eq!(style.layout.flex_direction, FlexDirection::ColumnReverse);
+    assert_eq!(style.layout.flex_wrap, FlexWrap::Nowrap);
 }
 
 #[test]
 fn flex_flow_wrap_only() {
     let mut style = ComputedStyle::default();
     apply_property(&mut style, "flex-flow", "wrap-reverse");
-    assert_eq!(style.flex_wrap, FlexWrap::WrapReverse);
+    assert_eq!(style.layout.flex_wrap, FlexWrap::WrapReverse);
 }
 
 // ============================================================
@@ -384,36 +377,36 @@ fn flex_flow_wrap_only() {
 fn flex_shorthand_none() {
     let mut style = ComputedStyle::default();
     apply_property(&mut style, "flex", "none");
-    assert!(style.flex_grow < 0.01);
-    assert!(style.flex_shrink < 0.01);
-    assert!(style.flex_basis.is_auto());
+    assert!(style.layout.flex_grow < 0.01);
+    assert!(style.layout.flex_shrink < 0.01);
+    assert!(style.layout.flex_basis.is_auto());
 }
 
 #[test]
 fn flex_shorthand_auto() {
     let mut style = ComputedStyle::default();
     apply_property(&mut style, "flex", "auto");
-    assert!(style.flex_grow > 0.99);
-    assert!(style.flex_shrink > 0.99);
-    assert!(style.flex_basis.is_auto());
+    assert!(style.layout.flex_grow > 0.99);
+    assert!(style.layout.flex_shrink > 0.99);
+    assert!(style.layout.flex_basis.is_auto());
 }
 
 #[test]
 fn flex_shorthand_single_number() {
     let mut style = ComputedStyle::default();
     apply_property(&mut style, "flex", "3");
-    assert!(style.flex_grow > 2.99 && style.flex_grow < 3.01);
-    assert!(style.flex_shrink > 0.99);
-    assert_eq!(style.flex_basis.resolve(16.0, 0.0, 16.0) as i32, 0);
+    assert!(style.layout.flex_grow > 2.99 && style.layout.flex_grow < 3.01);
+    assert!(style.layout.flex_shrink > 0.99);
+    assert_eq!(style.layout.flex_basis.resolve(16.0, 0.0, 16.0) as i32, 0);
 }
 
 #[test]
 fn flex_shorthand_three_values() {
     let mut style = ComputedStyle::default();
     apply_property(&mut style, "flex", "2 0 100px");
-    assert!(style.flex_grow > 1.99);
-    assert!(style.flex_shrink < 0.01);
-    assert_eq!(style.flex_basis.resolve(16.0, 0.0, 16.0) as i32, 100);
+    assert!(style.layout.flex_grow > 1.99);
+    assert!(style.layout.flex_shrink < 0.01);
+    assert_eq!(style.layout.flex_basis.resolve(16.0, 0.0, 16.0) as i32, 100);
 }
 
 // ============================================================
@@ -424,11 +417,11 @@ fn flex_shorthand_three_values() {
 fn flex_align_content_parsed() {
     let mut style = ComputedStyle::default();
     apply_property(&mut style, "align-content", "center");
-    assert_eq!(style.align_content, AlignContent::Center);
+    assert_eq!(style.layout.align_content, AlignContent::Center);
     apply_property(&mut style, "align-content", "space-between");
-    assert_eq!(style.align_content, AlignContent::SpaceBetween);
+    assert_eq!(style.layout.align_content, AlignContent::SpaceBetween);
     apply_property(&mut style, "align-content", "stretch");
-    assert_eq!(style.align_content, AlignContent::Stretch);
+    assert_eq!(style.layout.align_content, AlignContent::Stretch);
 }
 
 #[test]
@@ -442,10 +435,10 @@ fn flex_align_content_center_layout() {
         800.0,
     );
     let flex = find_box(&doc.root, &|b| {
-        b.style.display == Display::Flex && b.style.flex_wrap == FlexWrap::Wrap
+        b.style.box_.display == Display::Flex && b.style.layout.flex_wrap == FlexWrap::Wrap
     });
     assert!(flex.is_some());
-    assert_eq!(flex.unwrap().style.align_content, AlignContent::Center);
+    assert_eq!(flex.unwrap().style.layout.align_content, AlignContent::Center);
 }
 
 #[test]
@@ -459,11 +452,11 @@ fn flex_align_content_space_between_layout() {
         800.0,
     );
     let flex = find_box(&doc.root, &|b| {
-        b.style.display == Display::Flex && b.style.flex_wrap == FlexWrap::Wrap
+        b.style.box_.display == Display::Flex && b.style.layout.flex_wrap == FlexWrap::Wrap
     });
     assert!(flex.is_some());
     assert_eq!(
-        flex.unwrap().style.align_content,
+        flex.unwrap().style.layout.align_content,
         AlignContent::SpaceBetween
     );
 }
@@ -481,7 +474,7 @@ fn flex_margin_auto_main_axis() {
         </div>"#,
         800.0,
     );
-    let flex = find_box(&doc.root, &|b| b.style.display == Display::Flex);
+    let flex = find_box(&doc.root, &|b| b.style.box_.display == Display::Flex);
     assert!(flex.is_some());
     let flex = flex.unwrap();
     let items: Vec<&WebCore> = flex.children.iter().filter(|c| c.tag == "div").collect();
@@ -505,7 +498,7 @@ fn flex_margin_auto_main_axis() {
 fn flex_space_evenly_parsed() {
     let mut style = ComputedStyle::default();
     apply_property(&mut style, "justify-content", "space-evenly");
-    assert_eq!(style.justify_content, JustifyContent::SpaceEvenly);
+    assert_eq!(style.layout.justify_content, JustifyContent::SpaceEvenly);
 }
 
 // ============================================================
@@ -522,7 +515,7 @@ fn flex_row_reverse_layout() {
         800.0,
     );
     let flex = find_box(&doc.root, &|b| {
-        b.style.display == Display::Flex && b.style.flex_direction == FlexDirection::RowReverse
+        b.style.box_.display == Display::Flex && b.style.layout.flex_direction == FlexDirection::RowReverse
     });
     assert!(flex.is_some());
     let flex = flex.unwrap();
@@ -552,7 +545,7 @@ fn flex_wrap_second_line_below() {
         800.0,
     );
     let flex = find_box(&doc.root, &|b| {
-        b.style.display == Display::Flex && b.style.flex_wrap == FlexWrap::Wrap
+        b.style.box_.display == Display::Flex && b.style.layout.flex_wrap == FlexWrap::Wrap
     });
     assert!(flex.is_some());
     let flex = flex.unwrap();
@@ -576,7 +569,7 @@ fn flex_shrink_layout() {
         </div>"#,
         800.0,
     );
-    let flex = find_box(&doc.root, &|b| b.style.display == Display::Flex);
+    let flex = find_box(&doc.root, &|b| b.style.box_.display == Display::Flex);
     assert!(flex.is_some());
     let flex = flex.unwrap();
     let items: Vec<&WebCore> = flex.children.iter().filter(|c| c.tag == "div").collect();
@@ -597,28 +590,28 @@ fn flex_shrink_layout() {
 fn flex_justify_content_start() {
     let mut style = ComputedStyle::default();
     apply_property(&mut style, "justify-content", "start");
-    assert_eq!(style.justify_content, JustifyContent::FlexStart);
+    assert_eq!(style.layout.justify_content, JustifyContent::FlexStart);
 }
 
 #[test]
 fn flex_justify_content_end() {
     let mut style = ComputedStyle::default();
     apply_property(&mut style, "justify-content", "end");
-    assert_eq!(style.justify_content, JustifyContent::FlexEnd);
+    assert_eq!(style.layout.justify_content, JustifyContent::FlexEnd);
 }
 
 #[test]
 fn flex_align_items_start_alias() {
     let mut style = ComputedStyle::default();
     apply_property(&mut style, "align-items", "start");
-    assert_eq!(style.align_items, AlignItems::FlexStart);
+    assert_eq!(style.layout.align_items, AlignItems::FlexStart);
 }
 
 #[test]
 fn flex_align_self_end_alias() {
     let mut style = ComputedStyle::default();
     apply_property(&mut style, "align-self", "end");
-    assert_eq!(style.align_self, AlignSelf::FlexEnd);
+    assert_eq!(style.layout.align_self, AlignSelf::FlexEnd);
 }
 
 // ============================================================
@@ -629,7 +622,7 @@ fn flex_align_self_end_alias() {
 fn flex_align_content_space_evenly_parsed() {
     let mut style = ComputedStyle::default();
     apply_property(&mut style, "align-content", "space-evenly");
-    assert_eq!(style.align_content, AlignContent::SpaceEvenly);
+    assert_eq!(style.layout.align_content, AlignContent::SpaceEvenly);
 }
 
 #[test]
@@ -642,7 +635,7 @@ fn flex_align_content_space_evenly_layout() {
         </div>"#,
         400.0,
     );
-    let flex = find_box(&doc.root, &|b| b.style.display == Display::Flex);
+    let flex = find_box(&doc.root, &|b| b.style.box_.display == Display::Flex);
     assert!(flex.is_some());
     let flex = flex.unwrap();
     let items: Vec<&WebCore> = flex.children.iter().filter(|c| c.tag == "div").collect();
@@ -672,7 +665,7 @@ fn flex_column_stretch_width() {
         </div>"#,
         400.0,
     );
-    let flex = find_box(&doc.root, &|b| b.style.display == Display::Flex);
+    let flex = find_box(&doc.root, &|b| b.style.box_.display == Display::Flex);
     assert!(flex.is_some());
     let flex = flex.unwrap();
     let items: Vec<&WebCore> = flex.children.iter().filter(|c| c.tag == "div").collect();
@@ -694,16 +687,16 @@ fn flex_column_stretch_width() {
 fn flex_place_self_parsed() {
     let mut style = ComputedStyle::default();
     apply_property(&mut style, "place-self", "center end");
-    assert_eq!(style.align_self, AlignSelf::Center);
-    assert_eq!(style.justify_self, AlignSelf::FlexEnd);
+    assert_eq!(style.layout.align_self, AlignSelf::Center);
+    assert_eq!(style.layout.justify_self, AlignSelf::FlexEnd);
 }
 
 #[test]
 fn flex_place_self_single_value() {
     let mut style = ComputedStyle::default();
     apply_property(&mut style, "place-self", "center");
-    assert_eq!(style.align_self, AlignSelf::Center);
-    assert_eq!(style.justify_self, AlignSelf::Center);
+    assert_eq!(style.layout.align_self, AlignSelf::Center);
+    assert_eq!(style.layout.justify_self, AlignSelf::Center);
 }
 
 // ============================================================
@@ -714,16 +707,16 @@ fn flex_place_self_single_value() {
 fn flex_place_content_parsed() {
     let mut style = ComputedStyle::default();
     apply_property(&mut style, "place-content", "space-between center");
-    assert_eq!(style.align_content, AlignContent::SpaceBetween);
-    assert_eq!(style.justify_content, JustifyContent::Center);
+    assert_eq!(style.layout.align_content, AlignContent::SpaceBetween);
+    assert_eq!(style.layout.justify_content, JustifyContent::Center);
 }
 
 #[test]
 fn flex_place_content_space_evenly() {
     let mut style = ComputedStyle::default();
     apply_property(&mut style, "place-content", "space-evenly space-evenly");
-    assert_eq!(style.align_content, AlignContent::SpaceEvenly);
-    assert_eq!(style.justify_content, JustifyContent::SpaceEvenly);
+    assert_eq!(style.layout.align_content, AlignContent::SpaceEvenly);
+    assert_eq!(style.layout.justify_content, JustifyContent::SpaceEvenly);
 }
 
 // ============================================================
@@ -734,22 +727,22 @@ fn flex_place_content_space_evenly() {
 fn flex_shorthand_two_values() {
     let mut style = ComputedStyle::default();
     apply_property(&mut style, "flex", "2 0");
-    assert!(style.flex_grow > 1.9 && style.flex_grow < 2.1);
-    assert!(style.flex_shrink < 0.1);
+    assert!(style.layout.flex_grow > 1.9 && style.layout.flex_grow < 2.1);
+    assert!(style.layout.flex_shrink < 0.1);
 }
 
 #[test]
 fn flex_basis_content() {
     let mut style = ComputedStyle::default();
     apply_property(&mut style, "flex-basis", "content");
-    assert_eq!(style.flex_basis, CssLength::Content);
+    assert_eq!(style.layout.flex_basis, CssLength::Content);
 }
 
 #[test]
 fn flex_basis_percent() {
     let mut style = ComputedStyle::default();
     apply_property(&mut style, "flex-basis", "50%");
-    assert!(!style.flex_basis.is_auto());
+    assert!(!style.layout.flex_basis.is_auto());
 }
 
 // ============================================================
@@ -764,7 +757,7 @@ fn flex_inline_flex_display() {
         </span>"#,
         400.0,
     );
-    let flex = find_box(&doc.root, &|b| b.style.display == Display::InlineFlex);
+    let flex = find_box(&doc.root, &|b| b.style.box_.display == Display::InlineFlex);
     assert!(flex.is_some());
 }
 
@@ -781,7 +774,7 @@ fn flex_wrap_reverse_layout() {
         </div>"#,
         400.0,
     );
-    let flex = find_box(&doc.root, &|b| b.style.display == Display::Flex);
+    let flex = find_box(&doc.root, &|b| b.style.box_.display == Display::Flex);
     assert!(flex.is_some());
     let flex = flex.unwrap();
     let items: Vec<&WebCore> = flex.children.iter().filter(|c| c.tag == "div").collect();
@@ -805,7 +798,7 @@ fn flex_wrap_with_grow() {
         </div>"#,
         400.0,
     );
-    let flex = find_box(&doc.root, &|b| b.style.display == Display::Flex);
+    let flex = find_box(&doc.root, &|b| b.style.box_.display == Display::Flex);
     assert!(flex.is_some());
     let flex = flex.unwrap();
     let items: Vec<&WebCore> = flex.children.iter().filter(|c| c.tag == "div").collect();
@@ -831,7 +824,7 @@ fn flex_column_reverse_layout() {
         </div>"#,
         400.0,
     );
-    let flex = find_box(&doc.root, &|b| b.style.display == Display::Flex);
+    let flex = find_box(&doc.root, &|b| b.style.box_.display == Display::Flex);
     assert!(flex.is_some());
     let flex = flex.unwrap();
     let items: Vec<&WebCore> = flex.children.iter().filter(|c| c.tag == "div").collect();
@@ -855,7 +848,7 @@ fn flex_column_with_explicit_height() {
         </div>"#,
         400.0,
     );
-    let flex = find_box(&doc.root, &|b| b.style.display == Display::Flex);
+    let flex = find_box(&doc.root, &|b| b.style.box_.display == Display::Flex);
     assert!(flex.is_some());
     let flex = flex.unwrap();
     let items: Vec<&WebCore> = flex.children.iter().filter(|c| c.tag == "div").collect();
@@ -882,7 +875,7 @@ fn flex_min_width_constraint() {
         </div>"#,
         400.0,
     );
-    let flex = find_box(&doc.root, &|b| b.style.display == Display::Flex);
+    let flex = find_box(&doc.root, &|b| b.style.box_.display == Display::Flex);
     assert!(flex.is_some());
     let flex = flex.unwrap();
     let items: Vec<&WebCore> = flex.children.iter().filter(|c| c.tag == "div").collect();
@@ -904,7 +897,7 @@ fn flex_max_width_constraint() {
         </div>"#,
         400.0,
     );
-    let flex = find_box(&doc.root, &|b| b.style.display == Display::Flex);
+    let flex = find_box(&doc.root, &|b| b.style.box_.display == Display::Flex);
     assert!(flex.is_some());
     let flex = flex.unwrap();
     let items: Vec<&WebCore> = flex.children.iter().filter(|c| c.tag == "div").collect();
@@ -929,7 +922,7 @@ fn flex_justify_content_center_single() {
         </div>"#,
         400.0,
     );
-    let flex = find_box(&doc.root, &|b| b.style.display == Display::Flex);
+    let flex = find_box(&doc.root, &|b| b.style.box_.display == Display::Flex);
     assert!(flex.is_some());
     let flex = flex.unwrap();
     let items: Vec<&WebCore> = flex.children.iter().filter(|c| c.tag == "div").collect();
@@ -945,7 +938,7 @@ fn flex_justify_content_center_single() {
 fn flex_align_items_baseline_parsed() {
     let mut style = ComputedStyle::default();
     apply_property(&mut style, "align-items", "baseline");
-    assert_eq!(style.align_items, AlignItems::Baseline);
+    assert_eq!(style.layout.align_items, AlignItems::Baseline);
 }
 
 #[test]
@@ -957,7 +950,7 @@ fn flex_space_around_layout() {
         </div>"#,
         400.0,
     );
-    let flex = find_box(&doc.root, &|b| b.style.display == Display::Flex);
+    let flex = find_box(&doc.root, &|b| b.style.box_.display == Display::Flex);
     assert!(flex.is_some());
     let flex = flex.unwrap();
     let items: Vec<&WebCore> = flex.children.iter().filter(|c| c.tag == "div").collect();
@@ -984,7 +977,7 @@ fn flex_space_evenly_layout() {
         </div>"#,
         400.0,
     );
-    let flex = find_box(&doc.root, &|b| b.style.display == Display::Flex);
+    let flex = find_box(&doc.root, &|b| b.style.box_.display == Display::Flex);
     assert!(flex.is_some());
     let flex = flex.unwrap();
     let items: Vec<&WebCore> = flex.children.iter().filter(|c| c.tag == "div").collect();
@@ -1014,7 +1007,7 @@ fn flex_cross_auto_margin_center() {
         </div>"#,
         400.0,
     );
-    let flex = find_box(&doc.root, &|b| b.style.display == Display::Flex);
+    let flex = find_box(&doc.root, &|b| b.style.box_.display == Display::Flex);
     assert!(flex.is_some());
     let flex = flex.unwrap();
     let items: Vec<&WebCore> = flex.children.iter().filter(|c| c.tag == "div").collect();
@@ -1036,8 +1029,8 @@ fn flex_cross_auto_margin_center() {
 fn flex_flow_column_wrap() {
     let mut style = ComputedStyle::default();
     apply_property(&mut style, "flex-flow", "column wrap");
-    assert_eq!(style.flex_direction, FlexDirection::Column);
-    assert_eq!(style.flex_wrap, FlexWrap::Wrap);
+    assert_eq!(style.layout.flex_direction, FlexDirection::Column);
+    assert_eq!(style.layout.flex_wrap, FlexWrap::Wrap);
 }
 
 // ============================================================
@@ -1054,7 +1047,7 @@ fn flex_different_grow_ratios() {
         </div>"#,
         400.0,
     );
-    let flex = find_box(&doc.root, &|b| b.style.display == Display::Flex);
+    let flex = find_box(&doc.root, &|b| b.style.box_.display == Display::Flex);
     assert!(flex.is_some());
     let flex = flex.unwrap();
     let items: Vec<&WebCore> = flex.children.iter().filter(|c| c.tag == "div").collect();
@@ -1080,7 +1073,7 @@ fn flex_shrink_with_flex_basis() {
         </div>"#,
         400.0,
     );
-    let flex = find_box(&doc.root, &|b| b.style.display == Display::Flex);
+    let flex = find_box(&doc.root, &|b| b.style.box_.display == Display::Flex);
     assert!(flex.is_some());
     let flex = flex.unwrap();
     let items: Vec<&WebCore> = flex.children.iter().filter(|c| c.tag == "div").collect();
@@ -1226,15 +1219,16 @@ fn flex_toolbar_all_buttons_on_one_line() {
 // ============================================================
 
 #[test]
-fn button_is_inline_flex_by_ua_stylesheet() {
-    // <button> gets display:inline-flex from UA stylesheet
+fn button_is_inline_block_by_ua_stylesheet() {
+    // HTML §15.5.2: a button is expected to render as an 'inline-block' box
+    // (Blink computes `inline-block`); its content box is laid out internally.
     let doc = parse_html("<button>Click me</button>");
     let btn = find_box(&doc.root, &|b| b.tag == "button");
     assert!(btn.is_some(), "button element not found");
     assert_eq!(
-        btn.unwrap().style.display,
-        Display::InlineFlex,
-        "button UA stylesheet should set display:inline-flex"
+        btn.unwrap().style.box_.display,
+        Display::InlineBlock,
+        "button UA stylesheet should set display:inline-block"
     );
 }
 

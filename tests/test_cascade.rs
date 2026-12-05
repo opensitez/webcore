@@ -1,17 +1,15 @@
 // Ported from cpptests/test_cascade.cpp
 // CSS Cascade Priority Tests: UA stylesheet < author <style> < inline style=""
 
-use webcore::css::apply_property;
 
 #[test]
 fn label_ua_display_is_inline_and_author_display_still_wins() {
     let doc = webcore::load_html("<style>#explicit{display:inline-block}</style><div>Before<label id=plain>Ordinary label</label>After<label id=explicit>Explicit label</label></div>", 400.0);
     for (id, expected) in [("plain", webcore::types::Display::Inline), ("explicit", webcore::types::Display::InlineBlock)] {
         let node = doc.get_node(doc.get_element_by_id(id).unwrap()).unwrap();
-        assert_eq!(node.style.display, expected, "{id}");
+        assert_eq!(node.style.box_.display, expected, "{id}");
     }
 }
-use webcore::layout::LayoutEngine;
 use webcore::types::*;
 use webcore::{load_html, parse_html};
 
@@ -63,18 +61,6 @@ fn walk_boxes<F: FnMut(&WebCore)>(root: &WebCore, visitor: &mut F) {
     }
 }
 
-fn count_boxes<F: Fn(&WebCore) -> bool>(root: &WebCore, pred: &F) -> usize {
-    let mut n = if pred(root) { 1 } else { 0 };
-    for child in &root.children {
-        n += count_boxes(child, pred);
-    }
-    n
-}
-
-fn doc_text(doc: &Document) -> String {
-    doc.root.text_content()
-}
-
 // ============================================================
 // UA stylesheet defaults
 // ============================================================
@@ -84,7 +70,7 @@ fn cascade_heading_is_bold() {
     let doc = parse_and_layout("<h1>Title</h1>", 800.0);
     let h1 = find_box(&doc.root, &|b: &WebCore| b.tag == "h1");
     assert!(h1.is_some(), "h1 box not found");
-    assert!(h1.unwrap().style.font_weight.is_bold());
+    assert!(h1.unwrap().style.font.font_weight.is_bold());
 }
 
 #[test]
@@ -93,8 +79,8 @@ fn cascade_paragraph_has_margin() {
     let p = find_box(&doc.root, &|b: &WebCore| b.tag == "p");
     assert!(p.is_some(), "p box not found");
     let s = &p.unwrap().style;
-    assert!(!s.margin_top.is_none(), "p should have top margin");
-    assert!(!s.margin_bottom.is_none(), "p should have bottom margin");
+    assert!(!s.spacing.margin_top.is_none(), "p should have top margin");
+    assert!(!s.spacing.margin_bottom.is_none(), "p should have bottom margin");
 }
 
 // ============================================================
@@ -106,7 +92,7 @@ fn cascade_author_style_overrides_ua_heading() {
     let doc = parse("<style>h1 { font-weight: normal; }</style><h1>Title</h1>");
     let h1 = find_box(&doc.root, &|b: &WebCore| b.tag == "h1");
     assert!(h1.is_some());
-    assert!(!h1.unwrap().style.font_weight.is_bold());
+    assert!(!h1.unwrap().style.font.font_weight.is_bold());
 }
 
 #[test]
@@ -124,8 +110,8 @@ fn cascade_author_class_overrides_ua() {
     });
     assert!(p.is_some());
     let s = &p.unwrap().style;
-    assert_eq!(s.margin_top, CssLength::Px(0.0));
-    assert_eq!(s.margin_bottom, CssLength::Px(0.0));
+    assert_eq!(s.spacing.margin_top, CssLength::Px(0.0));
+    assert_eq!(s.spacing.margin_bottom, CssLength::Px(0.0));
 }
 
 // ============================================================
@@ -140,7 +126,7 @@ fn cascade_inline_style_overrides_author() {
     );
     let div = find_box(&doc.root, &|b: &WebCore| b.tag == "div");
     assert!(div.is_some());
-    assert_eq!(div.unwrap().style.color, Color::rgb(0, 128, 0));
+    assert_eq!(div.unwrap().style.text.color, Color::rgb(0, 128, 0));
 }
 
 #[test]
@@ -148,7 +134,7 @@ fn cascade_inline_style_overrides_ua() {
     let doc = parse("<h1 style=\"font-weight: normal;\">Title</h1>");
     let h1 = find_box(&doc.root, &|b: &WebCore| b.tag == "h1");
     assert!(h1.is_some());
-    assert!(!h1.unwrap().style.font_weight.is_bold());
+    assert!(!h1.unwrap().style.font.font_weight.is_bold());
 }
 
 #[test]
@@ -159,7 +145,7 @@ fn cascade_inline_style_overrides_author_and_ua() {
     );
     let p = find_box(&doc.root, &|b: &WebCore| b.tag == "p");
     assert!(p.is_some());
-    assert_eq!(p.unwrap().style.margin_top, CssLength::Px(5.0));
+    assert_eq!(p.unwrap().style.spacing.margin_top, CssLength::Px(5.0));
 }
 
 // ============================================================
@@ -171,7 +157,7 @@ fn cascade_color_inherited_from_parent() {
     let doc = parse("<div style=\"color: purple;\"><p>text</p></div>");
     let p = find_box(&doc.root, &|b: &WebCore| b.tag == "p");
     assert!(p.is_some());
-    assert_eq!(p.unwrap().style.color, Color::rgb(128, 0, 128));
+    assert_eq!(p.unwrap().style.text.color, Color::rgb(128, 0, 128));
 }
 
 #[test]
@@ -179,7 +165,7 @@ fn cascade_inline_style_beats_inheritance() {
     let doc = parse("<div style=\"color: red;\"><p style=\"color: blue;\">text</p></div>");
     let p = find_box(&doc.root, &|b: &WebCore| b.tag == "p");
     assert!(p.is_some());
-    assert_eq!(p.unwrap().style.color, Color::rgb(0, 0, 255));
+    assert_eq!(p.unwrap().style.text.color, Color::rgb(0, 0, 255));
 }
 
 // ============================================================
@@ -200,7 +186,7 @@ fn cascade_class_beats_tag() {
                 .unwrap_or(false)
     });
     assert!(p.is_some());
-    assert_eq!(p.unwrap().style.color, Color::rgb(255, 0, 0));
+    assert_eq!(p.unwrap().style.text.color, Color::rgb(255, 0, 0));
 }
 
 #[test]
@@ -216,7 +202,7 @@ fn cascade_id_beats_class() {
             .unwrap_or(false)
     });
     assert!(p.is_some());
-    assert_eq!(p.unwrap().style.color, Color::rgb(0, 128, 0));
+    assert_eq!(p.unwrap().style.text.color, Color::rgb(0, 128, 0));
 }
 
 // ============================================================
@@ -228,7 +214,7 @@ fn cascade_font_inherited_from_parent() {
     let doc = parse("<div style=\"font-size: 20px;\"><p>text</p></div>");
     let p = find_box(&doc.root, &|b: &WebCore| b.tag == "p");
     assert!(p.is_some());
-    assert_eq!(p.unwrap().style.font_size, CssLength::Px(20.0));
+    assert_eq!(p.unwrap().style.font.font_size, CssLength::Px(20.0));
 }
 
 #[test]
@@ -236,7 +222,7 @@ fn cascade_inline_style_font_overrides_inheritance() {
     let doc = parse("<div style=\"font-size: 20px;\"><p style=\"font-size: 10px;\">text</p></div>");
     let p = find_box(&doc.root, &|b: &WebCore| b.tag == "p");
     assert!(p.is_some());
-    assert_eq!(p.unwrap().style.font_size, CssLength::Px(10.0));
+    assert_eq!(p.unwrap().style.font.font_size, CssLength::Px(10.0));
 }
 
 // ============================================================
@@ -252,7 +238,7 @@ fn cascade_deep_inheritance() {
     );
     let p = find_box(&doc.root, &|b: &WebCore| b.tag == "p");
     assert!(p.is_some());
-    assert_eq!(p.unwrap().style.color, Color::rgb(255, 0, 0));
+    assert_eq!(p.unwrap().style.text.color, Color::rgb(255, 0, 0));
 }
 
 #[test]
@@ -264,7 +250,7 @@ fn cascade_deep_override() {
     );
     let p = find_box(&doc.root, &|b: &WebCore| b.tag == "p");
     assert!(p.is_some());
-    assert_eq!(p.unwrap().style.color, Color::rgb(0, 0, 255));
+    assert_eq!(p.unwrap().style.text.color, Color::rgb(0, 0, 255));
 }
 
 // ============================================================
@@ -276,7 +262,7 @@ fn cascade_named_color_red() {
     let doc = parse("<div style=\"color: red;\">r</div>");
     let d = find_box(&doc.root, &|b: &WebCore| b.tag == "div");
     assert!(d.is_some());
-    assert_eq!(d.unwrap().style.color, Color::rgb(255, 0, 0));
+    assert_eq!(d.unwrap().style.text.color, Color::rgb(255, 0, 0));
 }
 
 #[test]
@@ -284,7 +270,7 @@ fn cascade_named_color_navy() {
     let doc = parse("<div style=\"color: navy;\">n</div>");
     let d = find_box(&doc.root, &|b: &WebCore| b.tag == "div");
     assert!(d.is_some());
-    assert_eq!(d.unwrap().style.color, Color::rgb(0, 0, 128));
+    assert_eq!(d.unwrap().style.text.color, Color::rgb(0, 0, 128));
 }
 
 #[test]
@@ -292,7 +278,7 @@ fn cascade_named_color_darkred() {
     let doc = parse("<div style=\"color: darkred;\">t</div>");
     let d = find_box(&doc.root, &|b: &WebCore| b.tag == "div");
     assert!(d.is_some());
-    assert_eq!(d.unwrap().style.color, Color::rgb(139, 0, 0));
+    assert_eq!(d.unwrap().style.text.color, Color::rgb(139, 0, 0));
 }
 
 #[test]
@@ -300,7 +286,7 @@ fn cascade_named_color_green() {
     let doc = parse("<div style=\"color: green;\">g</div>");
     let d = find_box(&doc.root, &|b: &WebCore| b.tag == "div");
     assert!(d.is_some());
-    assert_eq!(d.unwrap().style.color, Color::rgb(0, 128, 0));
+    assert_eq!(d.unwrap().style.text.color, Color::rgb(0, 128, 0));
 }
 
 #[test]
@@ -308,7 +294,7 @@ fn cascade_named_color_white() {
     let doc = parse("<div style=\"color: white;\">w</div>");
     let d = find_box(&doc.root, &|b: &WebCore| b.tag == "div");
     assert!(d.is_some());
-    assert_eq!(d.unwrap().style.color, Color::rgb(255, 255, 255));
+    assert_eq!(d.unwrap().style.text.color, Color::rgb(255, 255, 255));
 }
 
 #[test]
@@ -317,8 +303,8 @@ fn cascade_named_color_in_border() {
     let p = find_box(&doc.root, &|b: &WebCore| b.tag == "p");
     assert!(p.is_some());
     let s = &p.unwrap().style;
-    assert_eq!(s.border_top_color, Color::rgb(0, 0, 255));
-    assert_eq!(s.border_top_width, CssLength::Px(2.0));
+    assert_eq!(s.border.border_top_color, Color::rgb(0, 0, 255));
+    assert_eq!(s.border.border_top_width, CssLength::Px(2.0));
 }
 
 // ============================================================
@@ -331,8 +317,8 @@ fn cascade_th_is_bold_and_center() {
     let th = find_box(&doc.root, &|b: &WebCore| b.tag == "th");
     assert!(th.is_some());
     let s = &th.unwrap().style;
-    assert!(s.font_weight.is_bold());
-    assert_eq!(s.text_align, TextAlign::Center);
+    assert!(s.font.font_weight.is_bold());
+    assert_eq!(s.text.text_align, TextAlign::Center);
 }
 
 #[test]
@@ -340,7 +326,7 @@ fn cascade_pre_has_white_space_pre() {
     let doc = parse("<pre>  spaces  </pre>");
     let pre = find_box(&doc.root, &|b: &WebCore| b.tag == "pre");
     assert!(pre.is_some());
-    assert_eq!(pre.unwrap().style.white_space, WhiteSpace::Pre);
+    assert_eq!(pre.unwrap().style.text.white_space, WhiteSpace::Pre);
 }
 
 #[test]
@@ -348,7 +334,7 @@ fn cascade_center_has_text_align_center() {
     let doc = parse("<center>text</center>");
     let c = find_box(&doc.root, &|b: &WebCore| b.tag == "center");
     assert!(c.is_some());
-    assert_eq!(c.unwrap().style.text_align, TextAlign::Center);
+    assert_eq!(c.unwrap().style.text.text_align, TextAlign::Center);
 }
 
 // ============================================================
@@ -360,7 +346,7 @@ fn cascade_clip_path_polygon_no_duplication() {
     let doc = parse("<div style='clip-path: polygon(50% 0%, 100% 100%, 0% 100%);'>T</div>");
     let d = find_box(&doc.root, &|b: &WebCore| b.tag == "div");
     assert!(d.is_some());
-    assert_eq!(d.unwrap().style.clip_path.points.len(), 3);
+    assert_eq!(d.unwrap().style.effects.clip_path.points.len(), 3);
 }
 
 // ============================================================
@@ -520,10 +506,11 @@ fn cascade_empty_block_margins_collapse() {
         800.0,
     );
     let divs = find_all_boxes(&doc.root, &|b: &WebCore| b.tag == "div");
-    assert!(!divs.is_empty());
-    let empty = divs[0];
-    assert!(empty.layout.collapsed_margin_top >= 25.0);
-    assert_eq!(empty.layout.collapsed_margin_bottom, 0.0);
+    assert_eq!(divs.len(), 2);
+    // CSS 2.1 §8.3.1: an empty block's top and bottom margins collapse
+    // through it, and with body's 8px top margin: max(8, 20, 30) = 30.
+    assert_eq!(divs[0].layout.border_rect.h, 0.0);
+    assert_eq!(divs[1].layout.border_rect.y, 30.0, "next block after the collapsed-through margins");
 }
 
 #[test]
@@ -550,8 +537,8 @@ fn cascade_heading_has_margins() {
     let h1 = find_box(&doc.root, &|b: &WebCore| b.tag == "h1");
     assert!(h1.is_some());
     let s = &h1.unwrap().style;
-    assert!(!s.margin_top.is_none());
-    assert!(!s.margin_bottom.is_none());
+    assert!(!s.spacing.margin_top.is_none());
+    assert!(!s.spacing.margin_bottom.is_none());
 }
 
 // ============================================================
@@ -583,7 +570,7 @@ fn cascade_page_break_before_parsed() {
     let doc = parse("<style>h2 { page-break-before: always; }</style><h2>Heading</h2>");
     let h2 = find_box(&doc.root, &|b: &WebCore| b.tag == "h2");
     assert!(h2.is_some());
-    assert_eq!(h2.unwrap().style.break_before, BreakValue::Always);
+    assert_eq!(h2.unwrap().style.break_before, BreakValue::Page); // css-break-3 §3.4: legacy `always` maps to `page`
 }
 
 #[test]
@@ -617,8 +604,8 @@ fn cascade_orphans_widows_parsed() {
     let p = find_box(&doc.root, &|b: &WebCore| b.tag == "p");
     assert!(p.is_some());
     let s = &p.unwrap().style;
-    assert_eq!(s.orphans, 4);
-    assert_eq!(s.widows, 3);
+    assert_eq!(s.text.orphans, 4);
+    assert_eq!(s.text.widows, 3);
 }
 
 #[test]
@@ -626,7 +613,7 @@ fn cascade_inline_page_break_before() {
     let doc = parse("<div style=\"page-break-before: always;\">content</div>");
     let d = find_box(&doc.root, &|b: &WebCore| b.tag == "div");
     assert!(d.is_some());
-    assert_eq!(d.unwrap().style.break_before, BreakValue::Always);
+    assert_eq!(d.unwrap().style.break_before, BreakValue::Page); // css-break-3 §3.4: legacy `always` maps to `page`
 }
 
 #[test]
@@ -634,7 +621,7 @@ fn cascade_break_before_page_value() {
     let doc = parse("<style>div { break-before: page; }</style><div>content</div>");
     let d = find_box(&doc.root, &|b: &WebCore| b.tag == "div");
     assert!(d.is_some());
-    assert_eq!(d.unwrap().style.break_before, BreakValue::Always);
+    assert_eq!(d.unwrap().style.break_before, BreakValue::Page);
 }
 
 // ============================================================
@@ -646,7 +633,7 @@ fn cascade_reapply_preserves_dir_attribute() {
     let doc = parse("<div dir=\"rtl\">text</div>");
     let d = find_box(&doc.root, &|b: &WebCore| b.tag == "div");
     assert!(d.is_some());
-    assert_eq!(d.unwrap().style.direction, Direction::RTL);
+    assert_eq!(d.unwrap().style.text.direction, Direction::RTL);
 }
 
 // ============================================================
@@ -660,7 +647,7 @@ fn cascade_link_gets_ua_blue() {
     let mut found_blue = false;
     walk_boxes(&doc.root, &mut |b: &WebCore| {
         for run in &b.layout.inline_runs {
-            if !run.style.href.is_empty() && run.style.color == Color::rgb(0, 0, 238) {
+            if !run.style.href.is_empty() && run.style.text.color == Color::rgb(0, 0, 238) {
                 found_blue = true;
             }
         }
@@ -678,7 +665,7 @@ fn cascade_author_style_overrides_ua() {
     let mut found_red = false;
     walk_boxes(&doc.root, &mut |b: &WebCore| {
         for run in &b.layout.inline_runs {
-            if !run.style.href.is_empty() && run.style.color == Color::rgb(255, 0, 0) {
+            if !run.style.href.is_empty() && run.style.text.color == Color::rgb(255, 0, 0) {
                 found_red = true;
             }
         }
@@ -703,7 +690,7 @@ fn cascade_link_color_beats_body_color() {
             if !run.style.href.is_empty() {
                 found_link_run = true;
                 // Should NOT be the body's inherited color
-                if run.style.color == Color::rgb(0x2c, 0x3e, 0x50) {
+                if run.style.text.color == Color::rgb(0x2c, 0x3e, 0x50) {
                     not_body_color = false;
                 }
             }
@@ -726,7 +713,7 @@ fn cascade_inline_style_on_link_beats_ua() {
     let mut found = false;
     walk_boxes(&doc.root, &mut |b: &WebCore| {
         for run in &b.layout.inline_runs {
-            if !run.style.href.is_empty() && run.style.color == Color::rgb(255, 255, 255) {
+            if !run.style.href.is_empty() && run.style.text.color == Color::rgb(255, 255, 255) {
                 found = true;
             }
         }
@@ -749,7 +736,7 @@ fn cascade_span_class_styled() {
     let mut found_green = false;
     walk_boxes(&doc.root, &mut |b: &WebCore| {
         for run in &b.layout.inline_runs {
-            if run.style.color == Color::rgb(0, 128, 0) {
+            if run.style.text.color == Color::rgb(0, 128, 0) {
                 found_green = true;
             }
         }
@@ -767,7 +754,7 @@ fn cascade_em_gets_css_italic() {
     let mut found_italic = false;
     walk_boxes(&doc.root, &mut |b: &WebCore| {
         for run in &b.layout.inline_runs {
-            if run.style.font_style == FontStyle::Italic {
+            if run.style.font.font_style == FontStyle::Italic {
                 found_italic = true;
             }
         }
@@ -782,7 +769,7 @@ fn cascade_strong_gets_css_bold() {
     let mut found_bold = false;
     walk_boxes(&doc.root, &mut |b: &WebCore| {
         for run in &b.layout.inline_runs {
-            if run.style.font_weight.is_bold() {
+            if run.style.font.font_weight.is_bold() {
                 found_bold = true;
             }
         }
@@ -801,7 +788,7 @@ fn cascade_inline_class_specificity() {
     let mut found_blue = false;
     walk_boxes(&doc.root, &mut |b: &WebCore| {
         for run in &b.layout.inline_runs {
-            if run.style.color == Color::rgb(0, 0, 255) {
+            if run.style.text.color == Color::rgb(0, 0, 255) {
                 found_blue = true;
             }
         }
@@ -819,7 +806,7 @@ fn cascade_nested_inline_elements() {
     let mut found_linked_italic = false;
     walk_boxes(&doc.root, &mut |b: &WebCore| {
         for run in &b.layout.inline_runs {
-            if !run.style.href.is_empty() && run.style.font_style == FontStyle::Italic {
+            if !run.style.href.is_empty() && run.style.font.font_style == FontStyle::Italic {
                 found_linked_italic = true;
             }
         }
@@ -846,11 +833,11 @@ fn cascade_h1_run_gets_bold_font() {
         "h1 should have inline runs"
     );
     assert!(
-        h1.layout.inline_runs[0].style.font_weight.is_bold(),
+        h1.layout.inline_runs[0].style.font.font_weight.is_bold(),
         "h1 run should be bold"
     );
     // h1 font-size is 2em = 32px (default 16px * 2)
-    let font_px = match h1.layout.inline_runs[0].style.font_size {
+    let font_px = match h1.layout.inline_runs[0].style.font.font_size {
         CssLength::Px(px) => px,
         _ => 0.0,
     };
@@ -871,10 +858,10 @@ fn cascade_h2_run_gets_bold_font() {
         "h2 should have inline runs"
     );
     assert!(
-        h2.layout.inline_runs[0].style.font_weight.is_bold(),
+        h2.layout.inline_runs[0].style.font.font_weight.is_bold(),
         "h2 run should be bold"
     );
-    let font_px = match h2.layout.inline_runs[0].style.font_size {
+    let font_px = match h2.layout.inline_runs[0].style.font.font_size {
         CssLength::Px(px) => px,
         _ => 0.0,
     };
@@ -894,7 +881,7 @@ fn cascade_pre_run_gets_monospace() {
         !pre.layout.inline_runs.is_empty(),
         "pre should have inline runs"
     );
-    assert_eq!(pre.layout.inline_runs[0].style.font_family, "monospace");
+    assert_eq!(pre.layout.inline_runs[0].style.font.font_family, "monospace");
 }
 
 #[test]
@@ -908,7 +895,7 @@ fn cascade_block_run_inherits_color() {
         !p.layout.inline_runs.is_empty(),
         "p should have inline runs"
     );
-    assert_eq!(p.layout.inline_runs[0].style.color, Color::rgb(255, 0, 0));
+    assert_eq!(p.layout.inline_runs[0].style.text.color, Color::rgb(255, 0, 0));
 }
 
 #[test]
@@ -923,7 +910,7 @@ fn cascade_body_text_color_inherits_to_runs() {
         "p should have inline runs"
     );
     assert_eq!(
-        p.layout.inline_runs[0].style.color,
+        p.layout.inline_runs[0].style.text.color,
         Color::rgb(0x2c, 0x3e, 0x50)
     );
 }
@@ -938,7 +925,7 @@ fn cascade_inline_span_color_in_flattened_run() {
     let mut found_red = false;
     walk_boxes(&doc.root, &mut |b: &WebCore| {
         for run in &b.layout.inline_runs {
-            if run.style.color == Color::rgb(255, 0, 0) {
+            if run.style.text.color == Color::rgb(255, 0, 0) {
                 found_red = true;
             }
         }
@@ -952,7 +939,7 @@ fn cascade_bold_tag_run_in_flattened_run() {
     let mut found_bold = false;
     walk_boxes(&doc.root, &mut |b: &WebCore| {
         for run in &b.layout.inline_runs {
-            if run.style.font_weight.is_bold() {
+            if run.style.font.font_weight.is_bold() {
                 found_bold = true;
             }
         }
@@ -966,7 +953,7 @@ fn cascade_italic_tag_run_in_flattened_run() {
     let mut found_italic = false;
     walk_boxes(&doc.root, &mut |b: &WebCore| {
         for run in &b.layout.inline_runs {
-            if run.style.font_style == FontStyle::Italic {
+            if run.style.font.font_style == FontStyle::Italic {
                 found_italic = true;
             }
         }
@@ -980,7 +967,7 @@ fn cascade_underline_tag_run_in_flattened_run() {
     let mut found_underline = false;
     walk_boxes(&doc.root, &mut |b: &WebCore| {
         for run in &b.layout.inline_runs {
-            if run.style.text_decoration.underline {
+            if run.style.box_.text_decoration.underline {
                 found_underline = true;
             }
         }
@@ -994,7 +981,7 @@ fn cascade_strike_tag_run_in_flattened_run() {
     let mut found_strike = false;
     walk_boxes(&doc.root, &mut |b: &WebCore| {
         for run in &b.layout.inline_runs {
-            if run.style.text_decoration.strikethrough {
+            if run.style.box_.text_decoration.strikethrough {
                 found_strike = true;
             }
         }
@@ -1008,7 +995,7 @@ fn cascade_code_tag_run_gets_monospace() {
     let mut found_mono = false;
     walk_boxes(&doc.root, &mut |b: &WebCore| {
         for run in &b.layout.inline_runs {
-            if run.style.font_family == "monospace" {
+            if run.style.font.font_family == "monospace" {
                 found_mono = true;
             }
         }
@@ -1024,7 +1011,7 @@ fn cascade_mark_tag_run_gets_yellow_bg() {
     let mark = find_box(&doc.root, &|b: &WebCore| b.tag == "mark");
     assert!(mark.is_some(), "mark element not found");
     assert_eq!(
-        mark.unwrap().style.background_color,
+        mark.unwrap().style.background.background_color,
         Color::rgb(255, 255, 0),
         "mark should have yellow background from UA"
     );
@@ -1037,7 +1024,7 @@ fn cascade_named_color_yellow() {
     let mark = find_box(&doc.root, &|b: &WebCore| b.tag == "mark");
     assert!(mark.is_some(), "mark element not found");
     assert_eq!(
-        mark.unwrap().style.background_color,
+        mark.unwrap().style.background.background_color,
         Color::rgb(255, 255, 0),
         "mark element should have yellow background from UA"
     );
@@ -1051,12 +1038,12 @@ fn cascade_link_run_gets_url_and_blue() {
         for run in &b.layout.inline_runs {
             if !run.style.href.is_empty() {
                 assert_eq!(
-                    run.style.color,
+                    run.style.text.color,
                     Color::rgb(0, 0, 238),
                     "link should be UA blue"
                 );
                 assert!(
-                    run.style.text_decoration.underline,
+                    run.style.box_.text_decoration.underline,
                     "link should be underlined"
                 );
                 found = true;
@@ -1080,8 +1067,8 @@ fn cascade_bold_does_not_prevent_font_size_inheritance() {
     let mut found = false;
     walk_boxes(&doc.root, &mut |b: &WebCore| {
         for run in &b.layout.inline_runs {
-            if run.style.font_weight.is_bold() {
-                let px = match run.style.font_size {
+            if run.style.font.font_weight.is_bold() {
+                let px = match run.style.font.font_size {
                     CssLength::Px(px) => px,
                     _ => 0.0,
                 };
@@ -1101,7 +1088,7 @@ fn cascade_italic_does_not_prevent_font_family_inheritance() {
     let mut found = false;
     walk_boxes(&doc.root, &mut |b: &WebCore| {
         for run in &b.layout.inline_runs {
-            if run.style.font_style == FontStyle::Italic && run.style.font_family == "monospace" {
+            if run.style.font.font_style == FontStyle::Italic && run.style.font.font_family == "monospace" {
                 found = true;
             }
         }
@@ -1116,7 +1103,7 @@ fn cascade_monospace_does_not_prevent_bold_inheritance() {
     let mut found = false;
     walk_boxes(&doc.root, &mut |b: &WebCore| {
         for run in &b.layout.inline_runs {
-            if run.style.font_weight.is_bold() && run.style.font_family == "monospace" {
+            if run.style.font.font_weight.is_bold() && run.style.font.font_family == "monospace" {
                 found = true;
             }
         }
@@ -1135,8 +1122,8 @@ fn cascade_hr_has_border() {
     assert!(hr.is_some(), "hr not found");
     let s = &hr.unwrap().style;
     // UA now uses border-top: 1px solid silver (not inset)
-    assert_eq!(s.border_top_style, BorderStyle::Solid);
-    let w = match s.border_top_width {
+    assert_eq!(s.border.border_top_style, BorderStyle::Solid);
+    let w = match s.border.border_top_width {
         CssLength::Px(px) => px,
         _ => 0.0,
     };
@@ -1150,18 +1137,18 @@ fn cascade_blockquote_has_margins() {
     assert!(bq.is_some(), "blockquote not found");
     let s = &bq.unwrap().style;
     assert!(
-        !s.margin_left.is_none(),
+        !s.spacing.margin_left.is_none(),
         "blockquote should have left margin"
     );
     assert!(
-        !s.margin_right.is_none(),
+        !s.spacing.margin_right.is_none(),
         "blockquote should have right margin"
     );
     // margin-left: 40px
-    if let CssLength::Px(v) = s.margin_left {
+    if let CssLength::Px(v) = s.spacing.margin_left {
         assert!(v > 0.0);
     }
-    if let CssLength::Px(v) = s.margin_right {
+    if let CssLength::Px(v) = s.spacing.margin_right {
         assert!(v > 0.0);
     }
 }
@@ -1177,7 +1164,7 @@ fn cascade_th_run_is_bold() {
         "th should have inline runs"
     );
     assert!(
-        th.layout.inline_runs[0].style.font_weight.is_bold(),
+        th.layout.inline_runs[0].style.font.font_weight.is_bold(),
         "th run should be bold"
     );
 }
@@ -1190,7 +1177,7 @@ fn cascade_sub_has_vertical_align_sub() {
     let sub = find_box(&doc.root, &|b: &WebCore| b.tag == "sub");
     assert!(sub.is_some(), "sub element not found");
     assert_eq!(
-        sub.unwrap().style.vertical_align,
+        sub.unwrap().style.box_.vertical_align,
         VerticalAlign::Sub,
         "sub should have vertical-align: sub from UA"
     );
@@ -1204,7 +1191,7 @@ fn cascade_sup_has_vertical_align_super() {
     let sup = find_box(&doc.root, &|b: &WebCore| b.tag == "sup");
     assert!(sup.is_some(), "sup element not found");
     assert_eq!(
-        sup.unwrap().style.vertical_align,
+        sup.unwrap().style.box_.vertical_align,
         VerticalAlign::Super,
         "sup should have vertical-align: super from UA"
     );
@@ -1258,7 +1245,7 @@ fn cascade_float_before_first_child_blocks_collapse() {
     );
     // Find the outer non-floated div
     let parent = find_box(&doc.root, &|b: &WebCore| {
-        b.tag == "div" && matches!(b.style.float, Float::None)
+        b.tag == "div" && matches!(b.style.box_.float, Float::None)
     });
     assert!(parent.is_some(), "outer non-float div not found");
     let parent = parent.unwrap();
@@ -1342,7 +1329,7 @@ fn pseudo_element_selector_does_not_match_real_elements() {
     assert!(p.is_some(), "p#p1 not found");
     // p should have black color (from `p { color: black }`), not red from ::placeholder
     assert_eq!(
-        p.unwrap().style.color,
+        p.unwrap().style.text.color,
         Color::rgb(0, 0, 0),
         "::placeholder color leaked to <p>"
     );

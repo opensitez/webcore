@@ -40,18 +40,6 @@ fn repeated_text_content_updates_do_not_retain_rendered_text() {
     }
 }
 
-fn find_box<'a, F: Fn(&WebCore) -> bool>(root: &'a WebCore, pred: &F) -> Option<&'a WebCore> {
-    if pred(root) {
-        return Some(root);
-    }
-    for child in &root.children {
-        if let Some(b) = find_box(child, pred) {
-            return Some(b);
-        }
-    }
-    None
-}
-
 fn prepend_child(parent: &mut WebCore, child: WebCore) {
     parent.children.insert(0, child);
     webcore::dom::mark_layout_dirty(parent);
@@ -528,10 +516,10 @@ fn dom_hide_and_show() {
     assert!(is_visible(t));
     hide(t);
     assert!(!is_visible(t));
-    assert_eq!(t.style.display, Display::None);
+    assert_eq!(t.style.box_.display, Display::None);
     show(t);
     assert!(is_visible(t));
-    assert!(t.style.display != Display::None);
+    assert!(t.style.box_.display != Display::None);
 }
 
 // ============================================================
@@ -599,7 +587,7 @@ fn dom_set_style_property_color() {
     let t = query_selector_mut(&mut doc.root, "#t").unwrap();
     set_style_property(t, "color", "red");
     assert_eq!(
-        t.style.color,
+        t.style.text.color,
         Color {
             r: 255,
             g: 0,
@@ -615,7 +603,7 @@ fn dom_set_style_property_background() {
     let t = query_selector_mut(&mut doc.root, "#t").unwrap();
     set_style_property(t, "background-color", "#00ff00");
     assert_eq!(
-        t.style.background_color,
+        t.style.background.background_color,
         Color {
             r: 0,
             g: 255,

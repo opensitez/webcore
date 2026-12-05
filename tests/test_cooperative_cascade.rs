@@ -69,7 +69,7 @@ fn completed_leaf_is_not_recomputed_on_resume() {
     while !cursor.is_complete() {
         cursor.step(1, Duration::ZERO);
         let tail = webcore::dom::query_selector(cursor.root(), "#tail").unwrap();
-        if tail.style.color == webcore::Color::rgb(0x12, 0x34, 0x56) {
+        if tail.style.text.color == webcore::Color::rgb(0x12, 0x34, 0x56) {
             if let Some(previous) = &retained {
                 assert!(Arc::ptr_eq(previous, &tail.style));
             } else {

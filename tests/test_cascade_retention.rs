@@ -239,7 +239,7 @@ fn final_style_comparison_keeps_display_subtree_invalidation() {
             doc.set_attribute(id, "style", &format!("display:{display}"));
             clear_layout_flags(&mut doc.root);
             recascade(&mut doc, precomputed);
-            assert_eq!(doc.get_node(id).unwrap().style.display,
+            assert_eq!(doc.get_node(id).unwrap().style.box_.display,
                 if display == "none" { Display::None } else { Display::Block });
             assert!(doc.get_node(child).unwrap().layout.layout_dirty);
             assert!(doc.get_node(child).unwrap().layout.intrinsic_dirty);
@@ -280,7 +280,7 @@ fn final_style_comparison_keeps_shadow_host_display_invalidation() {
             clear_layout_flags(&mut doc.root);
             recascade(&mut doc, precomputed);
             let node = doc.get_node(host).unwrap();
-            assert_eq!(node.style.display,
+            assert_eq!(node.style.box_.display,
                 if class == "hidden" { Display::None } else { Display::Block });
             let shadow = node.shadow_root.as_ref().unwrap();
             assert!(!shadow.children.is_empty());

@@ -17,14 +17,6 @@ fn find_box<'a>(root: &'a WebCore, pred: &dyn Fn(&WebCore) -> bool) -> Option<&'
     None
 }
 
-fn count_boxes(root: &WebCore, pred: &dyn Fn(&WebCore) -> bool) -> usize {
-    let mut n = if pred(root) { 1 } else { 0 };
-    for child in &root.children {
-        n += count_boxes(child, pred);
-    }
-    n
-}
-
 // ============================================================
 // position: sticky — parsing and in-flow treatment
 // ============================================================
@@ -32,7 +24,7 @@ fn count_boxes(root: &WebCore, pred: &dyn Fn(&WebCore) -> bool) -> usize {
 #[test]
 fn sticky_parsed() {
     let doc = parse_html("<div style=\"position: sticky; top: 20px;\">Sticky</div>");
-    let b = find_box(&doc.root, &|b| b.style.position == Position::Sticky);
+    let b = find_box(&doc.root, &|b| b.style.box_.position == Position::Sticky);
     assert!(b.is_some(), "position:sticky should be parsed");
 }
 
@@ -44,8 +36,8 @@ fn sticky_has_top_offset() {
         apply_property(&mut s, "top", "30px");
         s
     };
-    assert_eq!(s.position, Position::Sticky);
-    assert_eq!(s.top, CssLength::Px(30.0));
+    assert_eq!(s.box_.position, Position::Sticky);
+    assert_eq!(s.box_.top, CssLength::Px(30.0));
 }
 
 #[test]
@@ -57,7 +49,7 @@ fn sticky_stays_in_flow() {
          <div id=\"sibling\" style=\"height: 50px;\">Content</div>",
         800.0,
     );
-    let header = find_box(&doc.root, &|b| b.style.position == Position::Sticky);
+    let header = find_box(&doc.root, &|b| b.style.box_.position == Position::Sticky);
     let sibling = find_box(&doc.root, &|b| {
         b.attributes
             .get("id")
@@ -84,7 +76,7 @@ fn sticky_stays_in_flow() {
 fn aspect_ratio_parsed() {
     let mut s = ComputedStyle::default();
     apply_property(&mut s, "aspect-ratio", "16 / 9");
-    let ratio = s.aspect_ratio.expect("aspect_ratio should be Some");
+    let ratio = s.box_.aspect_ratio.expect("aspect_ratio should be Some");
     assert!((ratio - 16.0 / 9.0).abs() < 0.01, "ratio={}", ratio);
 }
 
@@ -92,7 +84,7 @@ fn aspect_ratio_parsed() {
 fn aspect_ratio_plain_number() {
     let mut s = ComputedStyle::default();
     apply_property(&mut s, "aspect-ratio", "2");
-    let ratio = s.aspect_ratio.expect("aspect_ratio should be Some");
+    let ratio = s.box_.aspect_ratio.expect("aspect_ratio should be Some");
     assert!((ratio - 2.0).abs() < 0.01);
 }
 
@@ -101,7 +93,7 @@ fn aspect_ratio_auto_resets() {
     let mut s = ComputedStyle::default();
     apply_property(&mut s, "aspect-ratio", "2");
     apply_property(&mut s, "aspect-ratio", "auto");
-    assert!(s.aspect_ratio.is_none(), "auto should clear aspect_ratio");
+    assert!(s.box_.aspect_ratio.is_none(), "auto should clear aspect_ratio");
 }
 
 #[test]
@@ -111,7 +103,7 @@ fn aspect_ratio_drives_height() {
         "<div style=\"width: 200px; aspect-ratio: 2;\">Box</div>",
         800.0,
     );
-    let b = find_box(&doc.root, &|b| b.style.aspect_ratio.is_some());
+    let b = find_box(&doc.root, &|b| b.style.box_.aspect_ratio.is_some());
     assert!(b.is_some(), "box with aspect-ratio not found");
     let b = b.unwrap();
     let h = b.layout.content_rect.h;
@@ -129,7 +121,7 @@ fn aspect_ratio_square() {
         "<div style=\"width: 150px; aspect-ratio: 1;\">Square</div>",
         800.0,
     );
-    let b = find_box(&doc.root, &|b| b.style.aspect_ratio == Some(1.0));
+    let b = find_box(&doc.root, &|b| b.style.box_.aspect_ratio == Some(1.0));
     assert!(b.is_some());
     let b = b.unwrap();
     assert!(
@@ -148,21 +140,21 @@ fn aspect_ratio_square() {
 fn column_count_parsed() {
     let mut s = ComputedStyle::default();
     apply_property(&mut s, "column-count", "3");
-    assert_eq!(s.column_count, Some(3));
+    assert_eq!(s.layout.column_count, Some(3));
 }
 
 #[test]
 fn column_width_parsed() {
     let mut s = ComputedStyle::default();
     apply_property(&mut s, "column-width", "200px");
-    assert_eq!(s.column_width, CssLength::Px(200.0));
+    assert_eq!(s.layout.column_width, CssLength::Px(200.0));
 }
 
 #[test]
 fn column_gap_parsed() {
     let mut s = ComputedStyle::default();
     apply_property(&mut s, "column-gap", "20px");
-    assert_eq!(s.column_gap, CssLength::Px(20.0));
+    assert_eq!(s.layout.column_gap, CssLength::Px(20.0));
 }
 
 #[test]
@@ -174,7 +166,7 @@ fn multi_column_children_spread_horizontally() {
          </div>",
         800.0,
     );
-    let container = find_box(&doc.root, &|b| b.style.column_count == Some(3));
+    let container = find_box(&doc.root, &|b| b.style.layout.column_count == Some(3));
     assert!(container.is_some(), "multi-column container not found");
     let container = container.unwrap();
 
@@ -216,7 +208,7 @@ fn multi_column_two_cols_stack_vertically() {
          </div>",
         800.0,
     );
-    let container = find_box(&doc.root, &|b| b.style.column_count == Some(2));
+    let container = find_box(&doc.root, &|b| b.style.layout.column_count == Some(2));
     assert!(container.is_some());
     let container = container.unwrap();
     let ps: Vec<&WebCore> = container.children.iter().filter(|c| c.tag == "p").collect();
@@ -301,21 +293,21 @@ fn font_face_mixed_with_normal_rules() {
 fn will_change_transform_parsed() {
     let mut s = ComputedStyle::default();
     apply_property(&mut s, "will-change", "transform");
-    assert!(s.will_change_transform);
+    assert!(s.effects.will_change_transform);
 }
 
 #[test]
 fn will_change_auto_does_not_set_flag() {
     let mut s = ComputedStyle::default();
     apply_property(&mut s, "will-change", "auto");
-    assert!(!s.will_change_transform);
+    assert!(!s.effects.will_change_transform);
 }
 
 #[test]
 fn will_change_opacity_does_not_set_transform_flag() {
     let mut s = ComputedStyle::default();
     apply_property(&mut s, "will-change", "opacity");
-    assert!(!s.will_change_transform);
+    assert!(!s.effects.will_change_transform);
 }
 
 // ============================================================
@@ -326,21 +318,21 @@ fn will_change_opacity_does_not_set_transform_flag() {
 fn contain_layout_parsed() {
     let mut s = ComputedStyle::default();
     apply_property(&mut s, "contain", "layout");
-    assert!(s.contain_layout);
+    assert!(s.box_.contain_layout);
 }
 
 #[test]
 fn contain_paint_parsed() {
     let mut s = ComputedStyle::default();
     apply_property(&mut s, "contain", "paint");
-    assert!(s.contain_paint);
+    assert!(s.box_.contain_paint);
 }
 
 #[test]
 fn contain_size_parsed() {
     let mut s = ComputedStyle::default();
     apply_property(&mut s, "contain", "size");
-    assert!(s.contain_size);
+    assert!(s.box_.contain_size);
 }
 
 #[test]
@@ -348,7 +340,7 @@ fn contain_strict_sets_all() {
     let mut s = ComputedStyle::default();
     apply_property(&mut s, "contain", "strict");
     assert!(
-        s.contain_size && s.contain_layout && s.contain_paint,
+        s.box_.contain_size && s.box_.contain_layout && s.box_.contain_paint,
         "strict should set size, layout, and paint"
     );
 }
@@ -358,7 +350,7 @@ fn contain_content_sets_layout_and_paint() {
     let mut s = ComputedStyle::default();
     apply_property(&mut s, "contain", "content");
     assert!(
-        s.contain_layout && s.contain_paint,
+        s.box_.contain_layout && s.box_.contain_paint,
         "content should set layout and paint"
     );
 }
@@ -397,13 +389,6 @@ fn scroll_padding_individual_sides() {
 
 // ── <br> in block context produces vertical space ────────────────────────────
 
-fn walk_boxes_t<F: FnMut(&WebCore)>(root: &WebCore, f: &mut F) {
-    f(root);
-    for child in &root.children {
-        walk_boxes_t(child, f);
-    }
-}
-
 #[test]
 fn br_between_block_containers_creates_vertical_gap() {
     // The <br> between two flex containers must produce a line-height of vertical
@@ -436,12 +421,11 @@ fn br_between_block_containers_creates_vertical_gap() {
     let row2_top = row2.layout.border_rect.y;
     let gap = row2_top - row1_bottom;
 
-    // The <br> should contribute at least font_px * 1.2 (default 16px * 1.2 = 19.2px)
-    assert!(
-        gap >= 19.0,
-        "expected vertical gap >= 19px between rows, got {:.1}px",
-        gap
-    );
+    // The <br> forms one line box: exactly one line of the same font, which
+    // row1 (one line of text) also is. `line-height: normal` is font-defined,
+    // not 1.2em.
+    assert!(gap > 0.0, "the br must separate the rows");
+    assert_eq!(gap, row1.layout.border_rect.h, "one line of vertical space");
 }
 
 #[test]
@@ -456,8 +440,7 @@ fn br_in_block_has_nonzero_height() {
     let row1 = find_box(&doc.root, &|b| b.text == "Row 1").expect("first row not found");
     let row2 = find_box(&doc.root, &|b| b.text == "Row 2").expect("second row not found");
     let gap = row2.layout.border_rect.y - (row1.layout.border_rect.y + row1.layout.border_rect.h);
-    assert!(
-        gap >= 19.0,
-        "br in block context must create a line-height gap, got {gap}"
-    );
+    // One line box of the same font as the one-line rows.
+    assert!(gap > 0.0, "br in block context must create a line gap, got {gap}");
+    assert_eq!(gap, row1.layout.border_rect.h, "br line is one line of the row font");
 }
