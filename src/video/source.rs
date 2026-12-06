@@ -97,24 +97,26 @@ fn is_hls_source(node: &WebCore, url: &str, base_url: &str) -> bool {
 }
 
 pub(crate) fn current_src(node: &WebCore, base_url: &str) -> Option<String> {
+    Some(candidate_sources(node, base_url)?.next().unwrap_or_default())
+}
+
+/// The eligible resource URLs in author order, before loading or decoding.
+pub(crate) fn candidate_sources<'a>(
+    node: &'a WebCore,
+    base_url: &'a str,
+) -> Option<impl Iterator<Item = String> + 'a> {
     let kind = media_kind(&node.tag)?;
-    if let Some(src) = node.attributes.get("src") {
-        return Some(crate::html::resolve_url(src, base_url));
-    }
-    for child in &node.children {
-        if child.tag != "source" {
-            continue;
+    let direct = node.attributes.get("src");
+    let nested = node.children.iter().filter_map(move |child| {
+        if direct.is_some() || child.tag != "source"
+            || child.attributes.get("type").is_some_and(|media_type|
+                can_play_type_for_kind(kind, media_type).is_empty())
+        {
+            return None;
         }
-        if let Some(media_type) = child.attributes.get("type") {
-            if can_play_type_for_kind(kind, media_type).is_empty() {
-                continue;
-            }
-        }
-        if let Some(src) = child.attributes.get("src") {
-            return Some(crate::html::resolve_url(src, base_url));
-        }
-    }
-    Some(String::new())
+        child.attributes.get("src")
+    });
+    Some(direct.into_iter().chain(nested).map(move |src| crate::html::resolve_url(src, base_url)))
 }
 
 pub(crate) fn can_play_type(tag: &str, media_type: &str) -> Option<&'static str> {

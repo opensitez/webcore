@@ -4,8 +4,7 @@
 //! display-list representation of controls and poster frames.
 
 use crate::renderer::display_list::{DisplayList, ImageRef, PaintCmd, TextDecoration};
-use crate::renderer::display_list_builder::object_fit_rect;
-use crate::types::{Color, ComputedStyle, FontStyle, Rect, TextDecorationStyle, WebCore};
+use crate::types::{Color, ComputedStyle, FontStyle, Overflow, Rect, TextDecorationStyle, WebCore};
 
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct MediaControlLayout {
@@ -52,7 +51,7 @@ pub(crate) fn media_control_layout(node: &WebCore) -> Option<MediaControlLayout>
 }
 
 pub(crate) fn build_media_element(node: &WebCore, list: &mut DisplayList, sx: f32, sy: f32,
-    context: crate::types::TransformCtx,
+    context: crate::types::TransformCtx, picture_clip: Option<(Rect, [f32; 4], [f32; 4])>,
 ) {
     let cr = node.layout.content_rect;
     if cr.w <= 0.0 || cr.h <= 0.0 {
@@ -78,8 +77,12 @@ pub(crate) fn build_media_element(node: &WebCore, list: &mut DisplayList, sx: f3
         "Audio"
     };
 
+    // A video's poster paints like an image (HTML §4.8.9.1, `object-fit`
+    // applies) over the element's own transparent background. The dark media
+    // frame belongs to the controls UI, to decoded frames without a poster,
+    // and to the native overlay's letterbox.
     let has_video_pixels = node.image_data.is_some() || node.svg_document.is_some();
-    if !is_video || controls || has_video_pixels {
+    if !is_video || controls || node.external_video_overlay || (has_video_pixels && !poster) {
         list.push(PaintCmd::FillRect {
             rect,
             color: if is_video {
@@ -93,7 +96,11 @@ pub(crate) fn build_media_element(node: &WebCore, list: &mut DisplayList, sx: f3
     }
 
     if is_video && !node.external_video_overlay {
-        paint_video_poster(node, list, sx, sy, cr, rect, font_px);
+        let clip = picture_clip.or_else(|| (controls
+            && node.style.box_.overflow_x != Overflow::Visible
+            && node.style.box_.overflow_y != Overflow::Visible)
+            .then_some((rect, [4.0; 4], [4.0; 4])));
+        paint_video_picture(node, list, sx, sy, clip, context.root_font_px);
     }
 
     if is_video
@@ -115,7 +122,9 @@ pub(crate) fn build_media_element(node: &WebCore, list: &mut DisplayList, sx: f3
         );
     }
 
-    if is_video && node.media_paused && cr.w >= 72.0 && cr.h >= 72.0 {
+    // The paused overlay is part of the UA controls, shown only with
+    // `controls` (HTML §4.8.11.13 user interface; Chrome draws none without).
+    if is_video && controls && node.media_paused && cr.w >= 72.0 && cr.h >= 72.0 {
         let size = cr.w.min(cr.h).min(64.0).max(40.0);
         let cx = x + cr.w * 0.5;
         let cy = y + cr.h * 0.5;
@@ -148,41 +157,51 @@ pub(crate) fn build_media_element(node: &WebCore, list: &mut DisplayList, sx: f3
     }
 }
 
-fn paint_video_poster(
+pub(crate) fn video_picture_rect(node: &WebCore, root_font_px: f32) -> Option<Rect> {
+    let content = node.layout.content_rect;
+    if content.w <= 0.0 || content.h <= 0.0 { return None; }
+    let natural = if node.image_data.is_some() {
+        let (width, height) = (node.image_width as f32, node.image_height as f32);
+        if width <= 0.0 || height <= 0.0 { return None; }
+        (Some(width), Some(height), Some(width / height))
+    } else {
+        crate::svg::geometry::natural_dimensions(node.svg_document.as_deref()?)
+    };
+    let font_px = node.style.font_size_px(root_font_px, root_font_px).clamp(10.0, 18.0);
+    Some(crate::renderer::display_list_builder::replaced_object_rect(
+        &node.style, content, natural, font_px, 16.0).0)
+}
+
+fn paint_video_picture(
     node: &WebCore,
     list: &mut DisplayList,
     sx: f32,
     sy: f32,
-    cr: Rect,
-    rect: Rect,
-    font_px: f32,
+    clip: Option<(Rect, [f32; 4], [f32; 4])>,
+    root_font_px: f32,
 ) {
+    // The box painter applies per-axis overflow to replaced content. Only
+    // additional rounded corners need a local clip here.
+    let Some(dst) = video_picture_rect(node, root_font_px) else { return; };
+    let dst = Rect::new(dst.x - sx, dst.y - sy, dst.w, dst.h);
     if let Some(ref data) = node.image_data {
-        if node.image_width > 0 && node.image_height > 0 {
-            let (dst, _clip) = object_fit_rect(
-                &node.style,
-                cr,
-                node.image_width as f32,
-                node.image_height as f32,
-                font_px,
-                16.0,
-            );
-            list.push(PaintCmd::PushClip {
-                rect,
-                radius: [4.0; 4],
-                radius_y: [4.0; 4],
-            });
-            list.push(PaintCmd::Image {
-                rect: Rect::new(dst.x - sx, dst.y - sy, dst.w, dst.h),
-                data: ImageRef::Shared(data.clone(),
-                    if node.image_data_width > 0 { node.image_data_width } else { node.image_width },
-                    if node.image_data_height > 0 { node.image_data_height } else { node.image_height }),
-            });
-            list.push(PaintCmd::PopClip);
+        if let Some((rect, radius, radius_y)) = clip {
+            list.push(PaintCmd::PushClip { rect, radius, radius_y });
         }
+        list.push(PaintCmd::Image {
+            rect: dst,
+            data: ImageRef::Shared(data.clone(),
+                if node.image_data_width > 0 { node.image_data_width } else { node.image_width },
+                if node.image_data_height > 0 { node.image_data_height } else { node.image_height })
+                .with_rendering(node.style.rare().image_rendering),
+        });
+        if clip.is_some() { list.push(PaintCmd::PopClip); }
     } else if let Some(ref svg_doc) = node.svg_document {
-        let raster_w = cr.w.round() as u32;
-        let raster_h = cr.h.round() as u32;
+        // css-images-3 §5.5: an SVG poster is fitted like any replaced
+        // image (WPT css-images `object-fit-*-svg-*p`), from its own natural
+        // dimensions, and rasterized at that concrete size.
+        let raster_w = dst.w.round() as u32;
+        let raster_h = dst.h.round() as u32;
         if raster_w > 0 && raster_h > 0 {
             if let Some(rgba) = crate::svg::rasterize_svg_document_to_rgba(
                 svg_doc,
@@ -193,16 +212,14 @@ fn paint_video_poster(
                 Some(Color::BLACK),
                 None,
             ) {
-                list.push(PaintCmd::PushClip {
-                    rect,
-                    radius: [4.0; 4],
-                    radius_y: [4.0; 4],
-                });
+                if let Some((rect, radius, radius_y)) = clip {
+                    list.push(PaintCmd::PushClip { rect, radius, radius_y });
+                }
                 list.push(PaintCmd::Image {
-                    rect,
+                    rect: Rect::new(dst.x.round(), dst.y.round(), raster_w as f32, raster_h as f32),
                     data: ImageRef::Owned(rgba, raster_w, raster_h),
                 });
-                list.push(PaintCmd::PopClip);
+                if clip.is_some() { list.push(PaintCmd::PopClip); }
             }
         }
     }
@@ -375,37 +392,37 @@ fn emit_media_text(
         return;
     }
     let fp = font_px.max(1.0);
-    let letter_sp = base.letter_spacing.resolve_vp(fp, 0.0, context.root_font_px, context.viewport_w, context.viewport_h);
-    let word_sp = base.word_spacing.resolve_vp(fp, 0.0, context.root_font_px, context.viewport_w, context.viewport_h);
-    let deco_t = base.text_decoration_thickness.resolve_vp(fp, 0.0, context.root_font_px, context.viewport_w, context.viewport_h);
+    let letter_sp = base.font.letter_spacing.resolve_vp(fp, 0.0, context.root_font_px, context.viewport_w, context.viewport_h);
+    let word_sp = base.font.word_spacing.resolve_vp(fp, 0.0, context.root_font_px, context.viewport_w, context.viewport_h);
+    let deco_t = base.box_.text_decoration_thickness.resolve_vp(fp, 0.0, context.root_font_px, context.viewport_w, context.viewport_h);
     let underline_offset = TextDecoration::resolve_underline_offset(
-        &base.text_underline_offset, fp, context,
+        &base.text.text_underline_offset, fp, context,
     );
     list.push(PaintCmd::Text {
         selection: None,
         x,
         y,
         text: text.to_string(),
-        font_family: base.font_family.clone(),
+        font_family: base.font.font_family.clone(),
         font_synthesis: base.font_synthesis(),
         font_features: base.shaping_font_features(),
         font_size: fp,
         font_weight: base.used_font_weight().value(),
-        font_style: match base.font_style {
+        font_style: match base.font.font_style {
             FontStyle::Italic => 1,
             FontStyle::Oblique => 2,
             _ => 0,
         },
-        font_stretch: base.font_stretch,
+        font_stretch: base.font.font_stretch,
         line_height: fp * 1.2,
         color,
         decoration: TextDecoration {
             thickness_source: TextDecoration::thickness_source(base),
-            underline: base.text_decoration.underline,
-            overline: base.text_decoration.overline,
-            strikethrough: base.text_decoration.strikethrough,
-            color: base.text_decoration_color.unwrap_or(color),
-            style: match base.text_decoration_style {
+            underline: base.box_.text_decoration.underline,
+            overline: base.box_.text_decoration.overline,
+            strikethrough: base.box_.text_decoration.strikethrough,
+            color: base.box_.text_decoration_color.unwrap_or(color),
+            style: match base.box_.text_decoration_style {
                 TextDecorationStyle::Double => 1,
                 TextDecorationStyle::Dotted => 2,
                 TextDecorationStyle::Dashed => 3,
@@ -414,12 +431,14 @@ fn emit_media_text(
             },
             thickness: if deco_t > 0.0 { deco_t } else { 1.0 },
             underline_offset,
-            underline_position: base.text_underline_position,
-            skip_ink: !base.text_decoration_skip_ink.eq_ignore_ascii_case("none"),
+            underline_position: base.text.text_underline_position,
+            skip_ink: !base.text.text_decoration_skip_ink.eq_ignore_ascii_case("none"),
+            skip_ink_all: base.text.text_decoration_skip_ink.eq_ignore_ascii_case("all"),
+            ..Default::default()
         },
         letter_spacing: letter_sp,
         word_spacing: word_sp,
-        small_caps: base.small_caps,
+        small_caps: base.font.small_caps,
     });
 }
 

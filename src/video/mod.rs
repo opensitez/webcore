@@ -5,7 +5,7 @@
 //! decoding can sit behind the same state later; pages and SVG eventbase timing
 //! already need the DOM contract even when the renderer has no demuxer.
 
-mod controls;
+pub(crate) mod controls;
 mod source;
 mod tracks;
 pub(crate) mod playback;
@@ -22,8 +22,10 @@ use std::time::Instant;
 
 pub mod audio_output;
 
-pub(crate) use controls::build_media_element;
+pub(crate) use controls::{build_media_element, video_picture_rect};
 pub(crate) use source::{source_container, SourceContainer};
+#[cfg(any(test, feature = "replay"))]
+pub(crate) use source::candidate_sources;
 pub(crate) use source::is_hls_mime as source_hls_mime;
 pub use tracks::TextTrackInfo;
 pub use webmedia::video::{
@@ -50,6 +52,7 @@ pub struct MediaElementState {
     pub metadata_loaded: bool,
     pub last_tick: Option<Instant>,
     pub pending_video_frames: VecDeque<VideoFrame>,
+    fallback_source: Option<String>,
     pub(crate) startup_presentation: Option<StartupPresentation>,
     pub(crate) presentation_background: bool,
 }
@@ -59,6 +62,14 @@ pub(crate) struct StartupPresentation {
     pub source: String,
     pub pending: bool,
     pub preview: Option<(u64, std::sync::Arc<Vec<u8>>)>,
+}
+
+impl MediaElementState {
+    /// HTML §4.16.3 `:buffering`.
+    pub(crate) fn buffering(&self) -> bool {
+        !self.paused && self.network_state == MEDIA_NETWORK_LOADING
+            && self.ready_state <= MEDIA_HAVE_CURRENT_DATA
+    }
 }
 
 impl Default for MediaElementState {
@@ -78,6 +89,7 @@ impl Default for MediaElementState {
             metadata_loaded: false,
             last_tick: None,
             pending_video_frames: VecDeque::new(),
+            fallback_source: None,
             startup_presentation: None,
             presentation_background: false,
         }
@@ -127,7 +139,19 @@ impl Document {
 
     pub fn media_current_src(&self, id: u32) -> Option<String> {
         let node = self.find_webcore(id)?;
+        if let Some(source) = self.media_states.get(&id).and_then(|state| state.fallback_source.as_ref())
+            && source::candidate_sources(node, &self.base_url)?.any(|candidate| &candidate == source)
+        {
+            return Some(source.clone());
+        }
         source::current_src(node, &self.base_url)
+    }
+
+    #[cfg(any(test, feature = "replay"))]
+    pub(crate) fn record_presented_media_source(&mut self, id: u32, fallback: Option<String>) {
+        if let Some(state) = self.media_states.get_mut(&id) {
+            state.fallback_source = fallback;
+        }
     }
 
     pub fn media_can_play_type(&self, id: u32, media_type: &str) -> Option<&'static str> {
@@ -267,6 +291,7 @@ impl Document {
         let has_source = self.media_has_source(id);
         {
             let state = self.media_states.get_mut(&id).expect("checked above");
+            state.fallback_source = None;
             state.current_time = 0.0;
             state.paused = true;
             state.ended = false;
@@ -713,8 +738,11 @@ impl Document {
             self.fire_media_event(id, event);
         }
         let mut pixels = Vec::new();
-        // Event handlers can change the source, styles or even replace a frame.
-        // Validate the accepted slot again after events, before publishing proof.
+        // Presenting can change the slot (new dimensions, a dropped payload).
+        // Media events are queued tasks (HTML §4.8.11), so no handler runs
+        // before this batch is consumed; their changes go through the next
+        // turn's normal invalidation. Validate the accepted slot before
+        // publishing proof.
         for (id, source, style, content, border, attrs, sizes, update) in captured {
             let valid = self.find_webcore(id).is_some_and(|node|
                 !node.external_video_overlay && !node.attributes.contains_key("controls")
@@ -772,7 +800,8 @@ impl Document {
             selector_state_changed = node.media_paused != state.paused
                 || node.media_ended != state.ended
                 || node.media_seeking != state.seeking
-                || node.media_muted != state.muted;
+                || node.media_muted != state.muted
+                || node.media_buffering != state.buffering();
             node.media_current_time = if node.attributes.contains_key("loop") {
                 state
                     .duration
@@ -787,6 +816,7 @@ impl Document {
             node.media_ended = state.ended;
             node.media_seeking = state.seeking;
             node.media_muted = state.muted;
+            node.media_buffering = state.buffering();
             if selector_state_changed {
                 node.cascade_dirty = true;
             }
@@ -810,7 +840,14 @@ impl Document {
         None
     }
 
+    /// HTML §4.8.11: media events are fired by "queue a media element
+    /// task"; state changes are synchronous, the event waits for the next
+    /// event-loop turn (`Document::run_queued_tasks`).
     fn fire_media_event(&mut self, id: u32, event_type: &'static str) {
+        self.queue_element_task(crate::types::task_queue::TaskSource::MediaElement, id, event_type);
+    }
+
+    pub(crate) fn dispatch_media_event_now(&mut self, id: u32, event_type: &'static str) {
         self.svg_trigger_event_from_dom_id(id, event_type);
         let mut event = crate::dom::events::DomEvent::new(event_type, id);
         self.dispatch_dom_event(&mut event);
@@ -883,7 +920,14 @@ mod inline_video_pixel_tests {
 
     #[test]
     fn inline_video_pixels_first_dimensions_controls_overlay_and_event_changes_fail_closed() {
+        // The plain accepted frame, for the event modes below.
+        let plain_updates = {
+            let (mut doc, id, now, _) = fixture();
+            doc.media_states.get_mut(&id).unwrap().pending_video_frames.push_back(pixels(1.0, [20, 70, 230, 255]));
+            doc.tick_media_with_external_clocks_and_pixels(now + Duration::from_millis(10), &[(id, 1.0)]).2.len()
+        };
         for mode in 0..8 {
+            let ran = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
             let (mut doc, id, now, _) = fixture();
             let mut next = pixels(1.0, [20, 70, 230, 255]);
             match mode {
@@ -893,7 +937,9 @@ mod inline_video_pixel_tests {
                 3 => { doc.set_attribute(id, "controls", ""); },
                 4 => doc.find_webcore_mut(id).unwrap().external_video_overlay = true,
                 _ => {
+                    let ran = ran.clone();
                     doc.add_event_listener(id, "timeupdate", Box::new(move |_, doc| {
+                        ran.store(true, std::sync::atomic::Ordering::Relaxed);
                         match mode {
                             5 => { doc.set_attribute(id, "src", "test:replacement"); },
                             6 => { doc.set_attribute(id, "style", "opacity:.5"); },
@@ -908,6 +954,16 @@ mod inline_video_pixel_tests {
             let (_, presented, updates, complete) = doc.tick_media_with_external_clocks_and_pixels(
                 now + Duration::from_millis(10), &[(id, 1.0)]);
             assert_eq!(presented, vec![id], "accepted frame mode={mode}");
+            if mode >= 5 {
+                // `timeupdate` is a queued media element task (HTML
+                // §4.8.11): no listener runs inside the tick, so the batch
+                // is the plain frame's; the listener runs on the next turn.
+                assert!(!ran.load(std::sync::atomic::Ordering::Relaxed), "mode={mode}");
+                assert_eq!(updates.len(), plain_updates, "mode={mode}");
+                doc.run_queued_tasks();
+                assert!(ran.load(std::sync::atomic::Ordering::Relaxed), "mode={mode}");
+                continue;
+            }
             assert!(updates.is_empty(), "unproven payload mode={mode}");
             assert_eq!(complete, mode == 4, "external overlays are outside the inline batch; mode={mode}");
         }

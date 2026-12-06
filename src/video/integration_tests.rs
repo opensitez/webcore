@@ -1,4 +1,4 @@
-use super::{MediaMetadata, StreamingVideoDecoder, y4m::Y4mStream};
+use super::{MediaMetadata, y4m::Y4mStream};
 
 #[test]
 fn paused_preload_metadata_duration_survives_getters_play_and_pause() {
@@ -301,6 +301,43 @@ fn streamed_frame_is_painted_by_video_element() {
 }
 
 #[test]
+fn native_video_picture_follows_replaced_overflow_clip_and_culling() {
+    for (overflow, left, paints_right, paints_below) in [
+        ("overflow:visible", 0, true, true),
+        ("overflow:hidden", 0, false, false),
+        ("", 0, false, false),
+        ("overflow-x:visible;overflow-y:clip", 0, true, false),
+        ("overflow:visible", -400, true, true),
+    ] {
+        let html = format!("<style>body{{margin:0;background:white}}
+            video{{display:block;width:64px;height:64px;margin-left:{left}px;
+            object-fit:none;object-position:0 0;{overflow}}}</style><video id=movie></video>");
+        let mut renderer = crate::renderer::Renderer::new();
+        let mut doc = renderer.load_html_vp(&html, 128.0, 96.0);
+        let id = doc.get_element_by_id("movie").unwrap();
+        let rgba = std::sync::Arc::new([220, 30, 50, 255].repeat(560 * 100));
+        assert!(doc.media_present_video_frame(id, super::VideoFrame {
+            presentation_size: None, width: 560, height: 100, rgba, timestamp: 0.0,
+        }));
+        let mut pixels = tiny_skia::Pixmap::new(128, 96).unwrap();
+        renderer.render(&mut doc, &mut pixels, 1.0);
+        let is_picture = |x, y| {
+            let pixel = pixels.pixel(x, y).unwrap();
+            (pixel.red(), pixel.green(), pixel.blue()) == (220, 30, 50)
+        };
+        assert!(is_picture(16, 16), "{overflow}, margin {left}");
+        assert_eq!(is_picture(90, 16), paints_right, "right: {overflow}, margin {left}");
+        assert_eq!(is_picture(16, 80), paints_below, "below: {overflow}, margin {left}");
+        let right_band = crate::types::Rect::new(84.0, 0.0, 44.0, 64.0);
+        let below_band = crate::types::Rect::new(0.0, 84.0, 64.0, 12.0);
+        assert_eq!(crate::types::rendered_native_resource_rect(&doc.root, id, right_band).is_some(), paints_right,
+            "right damage: {overflow}, margin {left}");
+        assert_eq!(crate::types::rendered_native_resource_rect(&doc.root, id, below_band).is_some(), paints_below,
+            "below damage: {overflow}, margin {left}");
+    }
+}
+
+#[test]
 fn external_video_layer_omits_software_frame_and_keeps_background() {
     let doc = crate::html::parse_html("<video id=movie width=100 height=80></video>");
     let mut engine = crate::frame::EngineFrame::new(doc, 200.0, 150.0);
@@ -336,7 +373,8 @@ fn external_video_layer_omits_software_frame_and_keeps_background() {
 
 #[test]
 fn video_shows_center_play_affordance_only_when_paused() {
-    let doc = crate::html::parse_html("<video id=movie width=100 height=80 src=clip.y4m></video>");
+    // The affordance belongs to the UA controls (HTML §4.8.11.13).
+    let doc = crate::html::parse_html("<video id=movie width=100 height=80 src=clip.y4m controls></video>");
     let mut engine = crate::frame::EngineFrame::new(doc, 200.0, 150.0);
     let id = engine.doc.get_element_by_id("movie").unwrap();
     engine.update_frame();
